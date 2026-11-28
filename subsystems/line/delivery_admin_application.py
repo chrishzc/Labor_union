@@ -138,8 +138,6 @@ class LineDeliveryTaskAdminApplication:
                 raise LineDeliveryTaskNotFoundError(
                     f"找不到 LINE 發送任務 #{command.task_id.value}"
                 )
-            if existing is not None:
-                return current
             if action != "cancel" and current.request.source_aggregate_type in RETIRED_CONTRACT_DELIVERY_SOURCES:
                 raise LineDeliveryTaskStateConflictError("契約 LINE 投遞已停用，無法發送或重試。")
             if action != "cancel" and current.request.source_aggregate_type in RETIRED_PAYMENT_RECEIPT_DELIVERY_SOURCES:
@@ -148,6 +146,8 @@ class LineDeliveryTaskAdminApplication:
                 raise LineDeliveryTaskStateConflictError("客服工單通知已停用，請於官方帳號處理對話。")
             if action != 'cancel' and retired_delivery_reason(current.request) is not None:
                 raise LineDeliveryTaskStateConflictError('此通知來源已停用，無法發送或重試。')
+            if existing is not None:
+                return current
             if action in {'retry', 'run_now'} and current.request.source_aggregate_type in CANDIDATE_INFORMATION_DELIVERY_SOURCES:
                 raise LineDeliveryTaskStateConflictError('請回到原案件的候選卡片重新寄送最新資料。')
             if action == 'retry':
