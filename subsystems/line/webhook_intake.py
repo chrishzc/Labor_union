@@ -44,7 +44,7 @@ class LineWebhookIntake:
         wakeup_publisher: LineWakeupPublisherPort,
         *,
         reply_consumer: Callable[[LineWebhookInboxSnapshot], RegisteredReply] | None = None,
-        reply_delivery: Callable[[LineDeliveryTaskSnapshot], None] | None = None,
+        reply_delivery: Callable[[LineDeliveryTaskSnapshot, LineWebhookInboxSnapshot], None] | None = None,
         release_after_reply: Callable[[LineWebhookInboxSnapshot], None] | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
@@ -73,13 +73,13 @@ class LineWebhookIntake:
         replies = []
         for event in reserved:
             try:
-                replies.append(self._reply_consumer(event))
+                replies.append((event, self._reply_consumer(event)))
             except Exception as error:
                 print(f"[LINE Webhook] Reply processing unavailable: {type(error).__name__}")
-        for reply in replies:
+        for event, reply in replies:
             for task in reply.tasks:
                 try:
-                    self._reply_delivery(task)
+                    self._reply_delivery(task, event)
                 except Exception as error:
                     print(f"[LINE Webhook] Reply delivery unavailable: {type(error).__name__}")
             if reply.deferred_event is not None and self._release_after_reply is not None:
@@ -109,7 +109,7 @@ class LineWebhookIntake:
         try:
             self._wakeup_publisher.publish()
         except Exception as error:
-            print(f"[LINE Webhook] Redis wake signal failed; DB fallback remains active: {error}")
+            print(f"[LINE Webhook] Redis wake signal failed; DB fallback remains active: {type(error).__name__}")
 
 
 def _parse_envelope(raw_body: bytes) -> Mapping[str, object]:
@@ -135,7 +135,10 @@ def _canonical_events(envelope: Mapping[str, object]):
 def _canonical_event(raw_event: object, destination: str):
     if not isinstance(raw_event, dict):
         raise InvalidLineWebhookPayloadError("LINE webhook event must be an object")
-    raw_event = {key: value for key, value in raw_event.items() if key != "immediate_reply_sent"}
+    raw_event = {
+        key: value for key, value in raw_event.items()
+        if key not in {"immediate_reply_sent", "_webhook_receipt"}
+    }
     event_type = raw_event.get("type")
     timestamp = raw_event.get("timestamp")
     if not isinstance(event_type, str) or not isinstance(timestamp, int):

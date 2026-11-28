@@ -43,6 +43,7 @@ from subsystems.line.delivery_contracts import (
     REPLY_ONLY_WEBHOOK_SOURCE,
     RecordLineDeliveryAttemptCommand,
     RecordLineDeliveryAttemptResult,
+    line_reply_opportunity,
     provider_attempt_outcome,
 )
 from subsystems.line.delivery_admin_contracts import (
@@ -181,26 +182,13 @@ class MySqlLineDeliveryTaskRepository:
         if row is None:
             return None
         try:
-            payload = json.loads(canonical_json_value(row["payload_snapshot"]))
+            payload_json = canonical_json_value(row["payload_snapshot"])
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             return None
-        reply_token = payload.get("replyToken") if isinstance(payload, dict) else None
-        if not isinstance(reply_token, str) or not reply_token.strip():
+        try:
+            return line_reply_opportunity(payload_json, aware_utc(row["received_at_utc"]), recipient)
+        except json.JSONDecodeError:
             return None
-        if payload.get("mode") == "standby":
-            return None
-        source = payload.get("source")
-        source_type = recipient.recipient_type.value
-        identity_key = {"user": "userId", "group": "groupId", "room": "roomId"}[source_type]
-        if (payload.get("immediate_reply_sent") is True
-                or not isinstance(source, dict)
-                or source.get("type") != source_type
-                or source.get(identity_key) != recipient.identity.value):
-            return None
-        return LineReplyOpportunity(
-            reply_token.strip(),
-            aware_utc(row["received_at_utc"]) + timedelta(seconds=45),
-        )
 
     def claim(
         self,
@@ -310,10 +298,13 @@ class MySqlLineDeliveryTaskRepository:
             )
             self._insert_attempt(cursor, command, completed_attempts)
             self._finish_attempt(cursor, command, completed_attempts, plan)
-            if plan.resulting_status in {
-                LineDeliveryStatus.SENT,
-                LineDeliveryStatus.FAILED,
-            }:
+            if plan.resulting_status is LineDeliveryStatus.SENT:
+                cursor.execute(
+                    "UPDATE line_delivery_tasks SET payload_snapshot=%s WHERE id=%s",
+                    (_completed_payload(canonical_json_value(row["payload_snapshot"])),
+                     command.task.task_id.value),
+                )
+            elif plan.resulting_status is LineDeliveryStatus.FAILED:
                 self._redact_invitation(cursor, command.task.task_id)
         return RecordLineDeliveryAttemptResult(command.task.task_id, plan)
 
@@ -436,7 +427,10 @@ class MySqlLineDeliveryTaskRepository:
         return normalized
 
     def list_admin(self, query: LineDeliveryAdminQuery) -> LineDeliveryAdminPage:
-        clauses: list[str] = ["COALESCE(JSON_UNQUOTE(JSON_EXTRACT(payload_snapshot,'$._retention_expired')),'false')<>'true'"]
+        clauses: list[str] = [
+            "processing_status<>'sent'",
+            "COALESCE(JSON_UNQUOTE(JSON_EXTRACT(payload_snapshot,'$._retention_expired')),'false')<>'true'",
+        ]
         parameters: list[object] = []
         if query.statuses:
             clauses.append(
@@ -655,7 +649,7 @@ class MySqlLineDeliveryTaskRepository:
                 outcome.outcome_type.value,
                 outcome.provider_message_id.value if outcome.provider_message_id else None,
                 outcome.error_code,
-                outcome.error_message,
+                None,
                 outcome.retry_after_seconds,
                 database_utc(command.lease.acquired_at),
                 database_utc(command.completed_at),
@@ -674,7 +668,7 @@ class MySqlLineDeliveryTaskRepository:
                 database_utc(plan.next_attempt_at) if plan.next_attempt_at else None,
                 outcome.provider_message_id.value if outcome.provider_message_id else None,
                 outcome.error_code,
-                outcome.error_message,
+                None,
                 database_utc(command.completed_at)
                 if plan.resulting_status is LineDeliveryStatus.SENT else None,
                 database_utc(command.completed_at)
@@ -748,18 +742,21 @@ def _admin_record(row: object) -> LineDeliveryAdminRecord:
     if not isinstance(row, dict):
         row = dict(row)
     _require_row_shape(row, _ADMIN_ROW_KEYS)
-    payload = canonical_json_value(row["payload_snapshot"])
-    from subsystems.line.table_image_messages import admin_picture_payload
-    payload = admin_picture_payload(payload)
-    if str(row["source_aggregate_type"]) in {"line_order_group_invitation", "service_start_invitation"}:
-        payload = _redact_invitation_payload(payload)
+    status = LineDeliveryStatus(str(row["processing_status"]))
+    payload = "{}"
+    if status is not LineDeliveryStatus.SENT:
+        from subsystems.line.table_image_messages import admin_picture_payload
+
+        payload = admin_picture_payload(canonical_json_value(row["payload_snapshot"]))
+        if str(row["source_aggregate_type"]) in {"line_order_group_invitation", "service_start_invitation"}:
+            payload = _redact_invitation_payload(payload)
     return LineDeliveryAdminRecord(
         LineDeliveryTaskId(int(row["id"])),
         str(row["recipient_type"]),
         str(row["recipient_identity"]),
         str(row["message_kind"]),
         payload,
-        LineDeliveryStatus(str(row["processing_status"])),
+        status,
         aware_utc(row["scheduled_at_utc"]),
         str(row["source_aggregate_type"]),
         str(row["source_aggregate_identity"]),
@@ -819,6 +816,22 @@ def _valid_notification_task_cancellation_row(
 
 
 def _redact_invitation_payload(payload_json: str) -> str:
+def _completed_payload(payload_json: str) -> str:
+    from subsystems.line.table_image_messages import DOCUMENTS_KEY
+
+    payload = json.loads(payload_json)
+    completed: dict[str, object] = {"_delivery_completed": True}
+    documents = payload.get(DOCUMENTS_KEY)
+    if isinstance(documents, list):
+        # The signed image endpoint addresses these items by their original index.
+        completed[DOCUMENTS_KEY] = [
+            {name: item[name] for name in ("document", "png") if name in item}
+            if isinstance(item, dict) else {}
+            for item in documents
+        ]
+    return canonical_json_value(completed)
+
+
     import json
 
     payload = json.loads(payload_json)

@@ -3,7 +3,7 @@ File: test_line_notification_rule_api.py
 Description: 驗證通知規則透過既有版本化 LINE 設定 API 進行預覽與啟用。
 """
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.testclient import TestClient
 
 from api.dependencies.admin_auth import (
@@ -118,7 +118,7 @@ def test_retired_completion_push_with_custom_template_is_hidden_and_cannot_be_ed
     catalog = LineMessagePreviewApplication._catalog(templates, rules, include_unlisted=True)
     assert rule_id not in {entry.id for entry in catalog}
     with pytest.raises(HTTPException) as lookup:
-        line_notification_rules.get_notification_rule_message_template(rule_id, _principal())
+        line_notification_rules.get_notification_rule_message_template(rule_id, Response(), _principal())
     assert lookup.value.status_code == 404
     with pytest.raises(HTTPException) as update:
         line_notification_rules.update_notification_rule_message_template(
@@ -506,6 +506,7 @@ def test_notification_rule_message_template_can_be_queried_and_updated(monkeypat
         "/api/v1/line/notification-rules/deposit_notice/message-template"
     )
     assert queried.status_code == 200
+    assert queried.headers["cache-control"] == "no-store"
     assert queried.json()["data"] == {
         "rule_id": "deposit_notice",
         "template_id": "deposit_template",

@@ -6,6 +6,7 @@ Description: 驗證 LINE 訊息唯讀公版目錄、主體查詢、退役模板�
 from contextlib import contextmanager
 from dataclasses import asdict
 import json
+import logging
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -107,6 +108,9 @@ def test_render_uses_selected_facts_and_ephemeral_copy_without_saving():
     assert configuration.content == "案件 {case_no}"
     assert ("客戶", "林小姐") in [(f.id, f.label) for f in result.facts]
 
+    recreated = app(Configuration(variables=("case_no",), content=configuration.content))
+    assert recreated.render("notice", None, "CASE-1", None, actor()).text == "案件 CASE-1"
+    assert "選擇案件" not in caplog.text
 
 def test_general_question_preview_is_current_self_service_menu():
     application = app()

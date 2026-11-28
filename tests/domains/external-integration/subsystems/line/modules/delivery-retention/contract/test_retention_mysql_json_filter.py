@@ -34,9 +34,13 @@ def test_native_json_marker_excluded_from_count_items_and_candidate_batch():
         for index in range(25):
             expired.append(repository.enqueue(request(index,'{"_retention_expired":true}')).task_id.value)
         active=repository.enqueue(request(25,'{"text":"synthetic","type":"text"}')).task_id
+        pending=repository.enqueue(request(26,'{"text":"pending","type":"text"}')).task_id
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE line_delivery_tasks SET processing_status='pending' WHERE id=%s", (pending.value,))
+            cursor.execute("UPDATE line_delivery_tasks SET processing_status='cancelled' WHERE id<=25")
         page=repository.list_admin(LineDeliveryAdminQuery(page=1,page_size=100))
         assert page.total==1
-        assert [item.task_id for item in page.items]==[active]
+        assert [item.task_id for item in page.items]==[pending]
         candidates=repository.retention_candidates(datetime(2026,1,1,tzinfo=timezone.utc),25)
         assert candidates==(active,), 'expired first batch must not starve the next eligible task'
         assert not set(expired).intersection(task.value for task in candidates)

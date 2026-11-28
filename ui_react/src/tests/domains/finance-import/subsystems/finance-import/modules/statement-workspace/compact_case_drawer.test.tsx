@@ -467,14 +467,15 @@ describe('精簡案件抽屜',()=>{
     expect(screen.getByRole('button',{name:'查看第二期通知'})).toBeEnabled();
     expect(screen.getByRole('button',{name:'設定補助退款方案'})).toBeEnabled();
   });
- it('已繳齊仍可開啟同一期通知紀錄，不能再寄送',async()=>{
+ it('已繳齊仍可核對同一期最近成功時間，不能再寄送',async()=>{
   const rows=[notice('deposit'),notice(),notice('second')];
-  rows[0].history=[{task_id:9,requested_at:'2026-11-03T01:00:00Z',sent_at:'2026-11-03T02:30:00Z',status:'sent',content:'原訂金提醒',actor:'合成人員'}];
+  rows[0].last_sent_at='2026-11-03T02:30:00Z';
   vi.mocked(paymentOverdueReminderClient.case).mockResolvedValue(rows);
   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
   fireEvent.click(await screen.findByRole('button',{name:'查看訂金通知'}));
   expect(screen.getByRole('region',{name:'本期繳款通知'})).toBeVisible();
-  expect(screen.getByText('原訂金提醒')).toBeVisible();
+  expect(screen.getByText(/最近已發送時間：2026-11-03 10:30/)).toBeVisible();
+  expect(screen.queryByText('原訂金提醒')).not.toBeInTheDocument();
   expect(screen.getByText('本期已繳齊')).toBeVisible();
   expect(screen.getByRole('button',{name:'發送通知'})).toBeDisabled();
   expect(paymentOverdueReminderClient.sendCase).not.toHaveBeenCalled();
@@ -482,7 +483,7 @@ describe('精簡案件抽屜',()=>{
  it('排隊時間不能冒充成功通知，成功時間以台灣時區顯示',async()=>{
   const rows=[notice('deposit'),notice(),notice('second')];
   rows[1].history=[{task_id:1,requested_at:'2026-11-04T02:00:00Z',sent_at:null,status:'pending',content:'待送',actor:null}];
-  rows[2].history=[{task_id:2,requested_at:'2026-11-03T01:00:00Z',sent_at:'2026-11-03T02:30:00Z',status:'sent',content:'已送',actor:'合成人員'}];
+  rows[2].last_sent_at='2026-11-03T02:30:00Z';
   vi.mocked(paymentOverdueReminderClient.case).mockResolvedValue(rows);
   wrapper(<FinanceCaseAccounting initialCase={caseNo}/>);
   expect(await screen.findByText('尚無成功通知')).toBeVisible();

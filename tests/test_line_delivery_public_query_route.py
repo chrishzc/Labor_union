@@ -43,7 +43,7 @@ def _record() -> LineDeliveryAdminRecord:
         recipient_identity="U-secret",
         message_kind="text",
         payload_json='{"text":"secret"}',
-        status=LineDeliveryStatus.SENT,
+        status=LineDeliveryStatus.FAILED,
         scheduled_at=datetime(2026, 8, 20, 1, tzinfo=timezone.utc),
         source_aggregate_type="customer_service_ticket",
         source_aggregate_identity="CASE-secret",
@@ -143,9 +143,18 @@ def test_expired_delivery_detail_is_typed_gone_and_does_not_expose_history(monke
     assert response.status_code == 410
     assert 'line_delivery_history_expired' in response.text
     assert response.json()['detail']['error']['category']=='not_found'
-    assert '六個月' in response.text
+    assert '完整寄送內容與嘗試明細已清除' in response.text
     assert 'attempts' not in response.json()
     assert 'payload_json' not in response.text
+
+
+def test_successful_delivery_detail_redirects_to_the_chat_without_exposing_history(monkeypatch):
+    application = _Application()
+    application.get = lambda *_: (replace(_record(), status=LineDeliveryStatus.SENT), ())
+    response = _client(monkeypatch, application).get('/api/v1/line/tasks/7')
+    assert response.status_code == 410
+    assert 'LINE 聊天室' in response.json()['detail']['error']['message']
+    assert 'secret' not in response.text
 
 
 def test_delivery_source_groups_are_safe_and_bounded() -> None:
@@ -823,7 +832,6 @@ def test_delivery_query_g7_uses_production_app_and_real_repository(monkeypatch, 
             with monkeypatch.context() as query_patch:
                 query_patch.setattr(mysql_adapter, "get_connection", tracked_connection)
                 query_patch.setattr(line_unit_of_work, "get_connection", tracked_connection)
-                query_patch.setattr(line_tasks, "get_connection", tracked_connection)
                 query_patch.setattr(line_tasks, "get_line_wakeup_publisher", fail_wakeup)
                 query_patch.setattr(line_runtime, "publish_line_wakeup_best_effort", fail_wakeup)
 

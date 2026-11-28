@@ -1,4 +1,4 @@
-"""Own runtime-monitoring persistence transactions behind typed applications."""
+"""Read runtime dependency state for the process-local monitor."""
 
 from __future__ import annotations
 
@@ -7,18 +7,11 @@ import shutil
 import time
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
-from typing import Iterable, Protocol
+from collections.abc import Callable, Iterable
+from typing import Protocol
 
+from subsystems.line.runtime_contracts import LineWorkerHeartbeat
 from subsystems.line.runtime_monitoring import RuntimeHealthObservation, RuntimeHealthStatus
-
-
-class RuntimeIdentity(Protocol):
-    service_name: str
-    instance_id: str
-    process_id: int
-    hostname: str
-    release_version: str
-    started_at: datetime
 
 
 class RuntimeMonitorObservation(Protocol):
@@ -31,41 +24,10 @@ class RuntimeMonitorObservation(Protocol):
     latency_ms: int | None
 
 
-class RuntimeHeartbeatRepository(Protocol):
-    def record_heartbeat(
-        self,
-        service_name: str,
-        instance_id: str,
-        process_id: int,
-        host_name: str,
-        status: str,
-        details: dict[str, object],
-        now: datetime,
-    ) -> None: ...
-
-
-class RuntimeMonitorUnitOfWork(Protocol):
-    runtime_monitor: RuntimeHeartbeatRepository
-
-    def __enter__(self): ...
-
-    def __exit__(self, exception_type, exception, traceback) -> bool: ...
-
-    def commit(self) -> None: ...
-
-
 class RuntimeLineRepository(Protocol):
-    def latest_heartbeat(self): ...
+    def latest_heartbeat(self) -> LineWorkerHeartbeat | None: ...
 
     def queue_counts(self) -> dict[str, int]: ...
-
-
-def _heartbeat_details(identity: RuntimeIdentity, processed: int) -> dict[str, object]:
-    return {
-        "processed_last_cycle": processed,
-        "release_version": identity.release_version,
-        "caller_started_at": identity.started_at.isoformat(),
-    }
 
 
 def _external_observations(
@@ -77,8 +39,8 @@ def _external_observations(
             item.component,
             RuntimeHealthStatus(item.status),
             item.message,
-            item.details,
-            item.observed_at,
+            {},
+            item.observed_at if item.observed_at.tzinfo is not None else item.observed_at.replace(tzinfo=timezone.utc),
             item.latency_ms,
         )
         for item in observations
@@ -92,7 +54,6 @@ def _database_observations(
 ) -> list[RuntimeHealthObservation]:
     observations = [_database_readiness_observation(connection, now)]
     observations.extend(_line_runtime_observations(runtime, now))
-    observations.extend(_optional_worker_observations(connection, now))
     return observations
 
 
@@ -191,7 +152,7 @@ def _unknown_observation(
 def _required_line_table_count(connection) -> int:
     required_tables = (
         "line_delivery_tasks",
-        "runtime_health_status",
+        "line_inbox_events",
         "line_alert_notification_targets",
         "matching_notification_intents",
         "matching_response_events",
@@ -267,7 +228,9 @@ def _line_runtime_observations(
     ]
 
 
-def _optional_worker_observations(connection, now: datetime) -> list[RuntimeHealthObservation]:
+def _optional_worker_observations(
+    latest_heartbeat: Callable[[str], datetime | None], now: datetime,
+) -> list[RuntimeHealthObservation]:
     enabled = os.getenv("KNOWLEDGE_RETRIEVAL_RUNTIME_ENABLED", "false").strip().lower()
     if enabled not in {"1", "true", "yes", "on"}:
         return [
@@ -280,15 +243,9 @@ def _optional_worker_observations(connection, now: datetime) -> list[RuntimeHeal
                 now,
             )
         ]
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT last_seen_at_utc,service_status FROM runtime_service_heartbeats "
-            "WHERE service_name=%s ORDER BY last_seen_at_utc DESC LIMIT 1",
-            ("knowledge-retrieval-worker",),
-        )
-        row = cursor.fetchone()
-    age = None if row is None else (now - row["last_seen_at_utc"].replace(tzinfo=timezone.utc)).total_seconds()
-    healthy = row is not None and row["service_status"] == "running" and age is not None and age <= 60
+    heartbeat = latest_heartbeat("knowledge-retrieval-worker")
+    age = None if heartbeat is None else (now - heartbeat).total_seconds()
+    healthy = age is not None and 0 <= age <= 60
     return [
         RuntimeHealthObservation(
             "knowledge-retrieval-worker",
@@ -301,28 +258,12 @@ def _optional_worker_observations(connection, now: datetime) -> list[RuntimeHeal
     ]
 
 
-def _record_observations(repository, delivery_tasks, observations) -> int:
-    from subsystems.line.runtime_alert_application import RuntimeLineAlertProjector
-
-    projector = RuntimeLineAlertProjector(lambda: datetime.now(timezone.utc))
-    projected_count = 0
-    for observation in observations:
-        event_id = repository.record_observation(observation)
-        if event_id is None:
-            continue
-        projector.project(event_id, repository, delivery_tasks)
-        projected_count += 1
-    return projected_count
-
-
 __all__ = [
-    "RuntimeIdentity",
     "RuntimeMonitorObservation",
     "_database_observations",
     "_database_readiness_observation",
     "_external_observations",
-    "_heartbeat_details",
     "_media_storage_observation",
-    "_record_observations",
+    "_optional_worker_observations",
     "_redis_observation",
 ]

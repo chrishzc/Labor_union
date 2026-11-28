@@ -241,11 +241,12 @@ def mobile_delivery_control(identity:int,action:Literal['cancel','retry'],body:M
 
 
 from api.schemas.runtime_health import SystemStatusResponse
+from infrastructure.runtime.monitor_state import runtime_monitor_state
 from subsystems.line.runtime_status_query import RuntimeStatusQuery
 
 
 def get_runtime_status_query():
-    return RuntimeStatusQuery(open_line_unit_of_work)
+    return RuntimeStatusQuery(open_line_unit_of_work, runtime_monitor_state.list_status)
 
 
 @mobile_router.post('/runtime/query', response_model=BaseResponse[SystemStatusResponse])

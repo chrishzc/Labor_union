@@ -1150,7 +1150,7 @@ _CANCEL_INTENTS_BY_ID_SQL = (
     "WHERE id IN ({placeholders}) AND intent_status='scheduled'"
 )
 _MARK_PROVIDER_ACCEPTED_SQL = (
-    "UPDATE line_notification_intents SET intent_status='provider_accepted' "
+    "UPDATE line_notification_intents SET intent_status='provider_accepted',payload_snapshot=JSON_OBJECT() "
     "WHERE delivery_task_id=%s AND intent_status='scheduled'"
 )
 _CANCEL_SERVICE_DAY_INTENTS_SQL = (

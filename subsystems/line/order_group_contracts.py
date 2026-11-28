@@ -38,6 +38,7 @@ class GroupBindingReplyStage(StrEnum):
 class GroupBindingPreviousReply:
     stage: GroupBindingReplyStage
     event: CanonicalLineWebhookEvent = field(repr=False)
+    case_no: str | None = None
 
 
 def group_binding_reply_key_prefix(event: CanonicalLineWebhookEvent) -> str:
@@ -49,6 +50,10 @@ def group_binding_reply_key_prefix(event: CanonicalLineWebhookEvent) -> str:
         separators=(",", ":"),
     )
     return f"group-bind-flow:{sha256(scope.encode('utf-8')).hexdigest()}:"
+
+
+def group_binding_reply_key(event: CanonicalLineWebhookEvent, stage: GroupBindingReplyStage) -> str:
+    return f"{group_binding_reply_key_prefix(event)}{sha256(event.event_id.value.encode()).hexdigest()}:{stage.value}"
 
 
 class LineOrderGroupCommandOutcome(StrEnum):
@@ -288,6 +293,7 @@ __all__ = [
     "GROUP_BINDING_REPLY_TTL",
     "GroupBindingPreviousReply",
     "GroupBindingReplyStage",
+    "group_binding_reply_key",
     "group_binding_reply_key_prefix",
     "PaidOrderGroupTodo",
     "PaidOrderGroupTodoPage",

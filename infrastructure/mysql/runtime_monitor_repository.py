@@ -1,20 +1,15 @@
 """
 File: runtime_monitor_repository.py
-Description: 提供 runtime health 與 LINE alert target 的 MySQL projection、鎖與 receipt 存取。
+Description: 查閱 LINE 佇列與歷史恢復證據，管理 LINE alert target 鎖與 receipt。
 """
 
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime
 
 from infrastructure.mysql.line_repository_support import aware_utc, database_utc
-from subsystems.line.runtime_monitoring import (
-    RuntimeHealthEvent,
-    RuntimeHealthObservation,
-    RuntimeHealthRecord,
-    RuntimeHealthStatus,
-)
+from infrastructure.runtime.monitor_state import runtime_monitor_state
 
 
 class MySqlRuntimeMonitorRepository:
@@ -46,74 +41,8 @@ class MySqlRuntimeMonitorRepository:
     def __init__(self, connection) -> None:
         self._connection = connection
 
-    def record_heartbeat(self, service_name, instance_id, process_id, host_name, status, details, now):
-        with self._connection.cursor() as cursor:
-            cursor.execute(
-                _UPSERT_SERVICE_HEARTBEAT,
-                (service_name, instance_id, process_id, host_name, status,
-                 json.dumps(details, ensure_ascii=False, separators=(",", ":")),
-                 database_utc(now), database_utc(now),
-                 database_utc(now) if status == "stopped" else None),
-            )
-
-    def record_observation(self, observation: RuntimeHealthObservation, failure_threshold=2, recovery_threshold=2):
-        with self._connection.cursor() as cursor:
-            cursor.execute(_LOCK_HEALTH, (observation.check_name,))
-            previous = cursor.fetchone()
-            prior_status = str(previous["health_status"]) if previous else None
-            failures = int(previous["consecutive_failures"]) if previous else 0
-            successes = int(previous["consecutive_successes"]) if previous else 0
-            raw = observation.status.value
-            if raw == RuntimeHealthStatus.HEALTHY.value:
-                successes += 1
-                failures = 0
-                effective = raw if previous is None or successes >= recovery_threshold else prior_status
-            elif raw in {RuntimeHealthStatus.WARNING.value, RuntimeHealthStatus.CRITICAL.value}:
-                failures += 1
-                successes = 0
-                effective = raw if previous is None or failures >= failure_threshold else prior_status
-            else:
-                failures = successes = 0
-                effective = raw
-            effective = effective or raw
-            changed = previous is None or effective != prior_status
-            changed_at = observation.checked_at if changed else aware_utc(previous["status_changed_at_utc"])
-            cursor.execute(
-                _UPSERT_HEALTH,
-                (observation.check_name, observation.component, effective, raw,
-                 observation.message,
-                 json.dumps(observation.details, ensure_ascii=False, separators=(",", ":")),
-                 observation.response_ms, failures, successes,
-                 database_utc(observation.checked_at),
-                 database_utc(observation.checked_at) if raw == "healthy" else None,
-                 database_utc(changed_at)),
-            )
-            if not changed:
-                return None
-            transition = _transition(prior_status, effective)
-            cursor.execute(
-                _INSERT_EVENT,
-                (observation.check_name, observation.component, transition, prior_status,
-                 effective, observation.message,
-                 json.dumps(observation.details, ensure_ascii=False, separators=(",", ":")),
-                 observation.fingerprint, database_utc(observation.checked_at)),
-            )
-            return int(cursor.lastrowid)
-
-    def list_status(self):
-        with self._connection.cursor() as cursor:
-            cursor.execute(_LIST_HEALTH)
-            rows = cursor.fetchall() or ()
-        return tuple(_health_record(row) for row in rows)
-
-    def list_events(self, limit=100):
-        with self._connection.cursor() as cursor:
-            cursor.execute(_LIST_EVENTS, (limit,))
-            rows = cursor.fetchall() or ()
-        return tuple(_health_event(row) for row in rows)
-
     def can_release(self, escalation: object) -> bool:
-        """Require a later committed recovery for the exact LINE Worker event."""
+        """Require evidence of recovery for the exact historical LINE Worker event."""
 
         source_kind = _object_field(escalation, "source_kind")
         trigger_code = _object_field(escalation, "trigger_code")
@@ -137,7 +66,17 @@ class MySqlRuntimeMonitorRepository:
                 _LOCK_LATER_RUNTIME_RECOVERY,
                 (source["check_name"], source["component"], int(source["id"])),
             )
-            return cursor.fetchone() is not None
+            if cursor.fetchone() is not None:
+                return True
+        occurred_at = source.get("occurred_at_utc")
+        if not isinstance(occurred_at, datetime):
+            return False
+        return any(
+            check.check_name == "line_worker" and check.status == "healthy"
+            and check.consecutive_successes >= 2
+            and check.checked_at > aware_utc(occurred_at)
+            for check in runtime_monitor_state.list_status()
+        )
 
     def upsert_group_target(self, group_id: str, display_name: str, actor_id: str) -> bool:
         raise RuntimeError("line_alert_target_legacy_upsert_retired")
@@ -301,50 +240,14 @@ class MySqlRuntimeMonitorRepository:
             cursor.execute(_INSERT_ALERT_INTENT, (event_id, target_id, task_id, status, target_type, target_id_value, error_code))
 
 
-def _transition(before, after):
-    if before is None or before in {"healthy", "unknown", "maintenance"} and after in {"warning", "critical"}:
-        return "opened"
-    if after == "healthy":
-        return "recovered"
-    if before == "warning" and after == "critical":
-        return "escalated"
-    return "test"
-
-
-def _health_record(row):
-    return RuntimeHealthRecord(str(row["check_name"]), str(row["component"]), str(row["health_status"]),
-        str(row["raw_status"]), str(row["message"]), row.get("response_ms"),
-        int(row["consecutive_failures"]), int(row["consecutive_successes"]),
-        aware_utc(row["checked_at_utc"]), aware_utc(row["status_changed_at_utc"]),
-        _json_object(row.get("details_snapshot")))
-
-
-def _health_event(row):
-    return RuntimeHealthEvent(int(row["id"]), str(row["check_name"]), str(row["component"]),
-        str(row["transition_type"]), str(row["before_status"]) if row.get("before_status") else None,
-        str(row["resulting_status"]), str(row["message"]), aware_utc(row["occurred_at_utc"]))
-
-
 def _object_field(value, name):
     if isinstance(value, dict):
         return value.get(name)
     return getattr(value, name, None)
 
 
-_UPSERT_SERVICE_HEARTBEAT = """INSERT INTO runtime_service_heartbeats
-(service_name,instance_id,process_id,host_name,service_status,details_snapshot,started_at_utc,last_seen_at_utc,stopped_at_utc)
-VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE process_id=VALUES(process_id),
-host_name=VALUES(host_name),service_status=VALUES(service_status),details_snapshot=VALUES(details_snapshot),
-last_seen_at_utc=VALUES(last_seen_at_utc),stopped_at_utc=VALUES(stopped_at_utc)"""
-_LOCK_HEALTH = "SELECT health_status,consecutive_failures,consecutive_successes,status_changed_at_utc FROM runtime_health_status WHERE check_name=%s FOR UPDATE"
-_UPSERT_HEALTH = """INSERT INTO runtime_health_status
-(check_name,component,health_status,raw_status,message,details_snapshot,response_ms,consecutive_failures,consecutive_successes,checked_at_utc,last_success_at_utc,status_changed_at_utc)
-VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE component=VALUES(component),health_status=VALUES(health_status),raw_status=VALUES(raw_status),message=VALUES(message),details_snapshot=VALUES(details_snapshot),response_ms=VALUES(response_ms),consecutive_failures=VALUES(consecutive_failures),consecutive_successes=VALUES(consecutive_successes),checked_at_utc=VALUES(checked_at_utc),last_success_at_utc=COALESCE(VALUES(last_success_at_utc),last_success_at_utc),status_changed_at_utc=VALUES(status_changed_at_utc)"""
-_INSERT_EVENT = "INSERT INTO runtime_health_events (check_name,component,transition_type,before_status,resulting_status,message,details_snapshot,event_fingerprint,occurred_at_utc) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)"
-_LIST_HEALTH = "SELECT * FROM runtime_health_status ORDER BY component,check_name"
-_LIST_EVENTS = "SELECT * FROM runtime_health_events ORDER BY occurred_at_utc DESC,id DESC LIMIT %s"
 _LOCK_RUNTIME_CRITICAL_SOURCE = (
-    "SELECT id,check_name,component,resulting_status FROM runtime_health_events "
+    "SELECT id,check_name,component,resulting_status,occurred_at_utc FROM runtime_health_events "
     "WHERE event_fingerprint=%s FOR UPDATE"
 )
 _LOCK_LATER_RUNTIME_RECOVERY = (

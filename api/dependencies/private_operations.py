@@ -24,10 +24,11 @@ from infrastructure.mysql.background_job_repository import BackgroundJobReposito
 from infrastructure.mysql.knowledge_retrieval_unit_of_work import (
     open_knowledge_retrieval_unit_of_work,
 )
-from infrastructure.mysql.line_delivery_task_repository import MySqlLineDeliveryTaskRepository
 from infrastructure.mysql.line_runtime_repository import MySqlLineRuntimeRepository
 from infrastructure.mysql.line_unit_of_work import open_line_unit_of_work
 from infrastructure.mysql.mysql_adapter import get_connection
+from infrastructure.runtime.failure_log import RuntimeFailureSource, record_runtime_failure
+from infrastructure.runtime.monitor_state import runtime_monitor_state
 from subsystems.jobs.durable_job_worker import DurableJobWorker
 from subsystems.jobs.command_application import DurableJobCommandApplication
 from subsystems.orders.auto_completion_job_dispatch import AutoCompletionJobDispatcher
@@ -82,6 +83,7 @@ def run_durable_job_cycle(
             worker_id,
             lease_seconds,
             retry_delay_seconds,
+            failure_log=lambda code, job_id: record_runtime_failure(RuntimeFailureSource.DURABLE_JOB, code, job_id),
         )
         processed = int(worker.recover_and_run_once())
         processed += _finalize_new_nas_files(worker_id)
@@ -148,6 +150,6 @@ def _runtime_monitoring_application() -> RuntimeMonitoringApplication:
     return RuntimeMonitoringApplication(
         open_line_unit_of_work,
         lambda unit_of_work: MySqlLineRuntimeRepository(unit_of_work._connection),
-        lambda unit_of_work: MySqlLineDeliveryTaskRepository(unit_of_work._connection),
         lambda unit_of_work: unit_of_work._connection,
+        runtime_monitor_state,
     )

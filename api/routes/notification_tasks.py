@@ -35,7 +35,7 @@ from subsystems.line.identity_management_contracts import LineIdentityCandidateQ
 from domains.line.delivery import LineDeliveryStatus
 from infrastructure.mysql.line_unit_of_work import open_line_unit_of_work
 from infrastructure.mysql.mysql_adapter import get_connection
-from infrastructure.mysql.runtime_monitor_repository import MySqlRuntimeMonitorRepository
+from infrastructure.runtime.monitor_state import runtime_monitor_state
 from shared_kernel.clock import SystemBusinessClock
 from subsystems.line.capabilities import LineCapability as Cap
 from subsystems.line.review_contracts import LineReviewListQuery
@@ -288,18 +288,12 @@ def _read_source(source, cursor, principal):
     elif source == Source.DELIVERY:
         return _delivery_notifications(LineDeliveryAdminQuery(statuses=_ATTENTION_STATUSES, page=page, page_size=SIZE), principal)
     elif source == Source.RUNTIME:
-        connection = get_connection()
-        try:
-            repository = MySqlRuntimeMonitorRepository(connection)
-            statuses = repository.list_status()
-            for r in statuses:
-                if r.status in ('warning', 'critical'):
-                    items.append(_item(source, r.check_name, '系統狀態需要處理', r.message,
-                                       '依目前監控結果顯示；恢復正常後重新整理即移除。', person=r.component, time=str(r.checked_at)))
-            total = len(items)
-            items = items[cursor*SIZE:(cursor+1)*SIZE]
-        finally:
-            connection.close()
+        for r in runtime_monitor_state.list_status():
+            if r.status in ('warning', 'critical'):
+                items.append(_item(source, r.check_name, '系統狀態需要處理', r.message,
+                                   '依目前監控結果顯示；恢復正常後重新整理即移除。', person=r.component, time=str(r.checked_at)))
+        total = len(items)
+        items = items[cursor*SIZE:(cursor+1)*SIZE]
     return NotificationPage(items=items, total=total, next_cursor=page if total is not None and page*SIZE < total else None)
 
 

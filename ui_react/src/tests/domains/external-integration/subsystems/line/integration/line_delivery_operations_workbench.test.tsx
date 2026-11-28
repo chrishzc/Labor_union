@@ -92,7 +92,7 @@ it('舊寄送連結可查看系統自動重試狀態，且不能再人工重送'
 });
 
 it.each([
-  [410, 'line_delivery_history_expired', /內容與嘗試明細已清除/],
+  [410, 'line_delivery_history_expired', /完整內容與嘗試明細已清除/],
   [409, 'line_delivery_history_expired', /目前無法完成操作/],
 ])('舊單筆入口讀取失敗 %s 以封閉原因提示且無寄送按鈕', async (status, code, message) => {
   window.location.hash = '#line-notifications?tab=delivery&task=7';

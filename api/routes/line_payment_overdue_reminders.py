@@ -73,6 +73,7 @@ class CaseReminderView(BaseModel):
     unavailable_reason: str | None
     message: str | None
     history: list[ReminderHistoryView]
+    last_sent_at: datetime | None = None
 
 
 class ReminderPageView(BaseModel):
