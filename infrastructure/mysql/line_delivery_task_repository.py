@@ -815,7 +815,6 @@ def _valid_notification_task_cancellation_row(
     )
 
 
-def _redact_invitation_payload(payload_json: str) -> str:
 def _completed_payload(payload_json: str) -> str:
     from subsystems.line.table_image_messages import DOCUMENTS_KEY
 
@@ -832,6 +831,7 @@ def _completed_payload(payload_json: str) -> str:
     return canonical_json_value(completed)
 
 
+def _redact_invitation_payload(payload_json: str) -> str:
     import json
 
     payload = json.loads(payload_json)
