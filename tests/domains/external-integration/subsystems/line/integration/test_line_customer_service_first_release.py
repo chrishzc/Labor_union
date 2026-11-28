@@ -3,7 +3,7 @@ File: test_line_customer_service_first_release.py
 Description: 驗證客服、Rich Menu、LIFF 與 durable LINE delivery 第一版 canonical 邊界。
 """
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from contextlib import nullcontext
 import hashlib
 import inspect
@@ -435,7 +435,7 @@ def test_customer_service_preview_apply_routes_keep_legacy_patch_as_retired_guar
     ) in routes
 
 
-def test_customer_menu_case_information_postback_replies_flex_card():
+def test_customer_menu_case_information_postback_replies_flex_card(monkeypatch):
     """實際點擊客戶選單時回覆案情，輸入相同文字時不查詢。"""
     from domains.line.identities import LineWebhookEventId, LineSourceType
     from domains.line.delivery import LineMessageKind
@@ -461,9 +461,14 @@ def test_customer_menu_case_information_postback_replies_flex_card():
         "altText": "案件 115000179 服務條件與費用約定",
         "contents": {"type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": []}},
     }
+    monkeypatch.setattr("subsystems.line.webhook_identity_handlers.load_case_information_card",
+                        lambda _, case_no: card_payload if case_no == "115000179" else None)
+    rows = iter(({"subject_reference": "21"}, {"case_no": "115000179"}))
     uow = SimpleNamespace(
         delivery_tasks=DeliveryTasks(),
-        customer_case_information=lambda uid: {"card": card_payload},
+        _connection=SimpleNamespace(cursor=lambda: nullcontext(SimpleNamespace(
+            execute=lambda *_: None, fetchone=lambda: next(rows),
+        ))),
         platform_users=SimpleNamespace(apply_friend_event=lambda _: None),
     )
 
@@ -510,6 +515,116 @@ def test_customer_menu_case_information_unbound_and_no_case_guidance():
     req = uow_unbound.delivery_tasks.requests[0]
     assert req.message_kind is LineMessageKind.TEXT
     assert "預約與登記" in req.payload_json
+
+
+@pytest.mark.parametrize("contract_completed", [False, True], ids=["before-signing", "signed"])
+def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(monkeypatch, contract_completed):
+    from domains.line.identities import LineWebhookEventId
+    from domains.line.order_group import LineOrderGroupBindingStatus
+    from infrastructure.mysql import order_information_repository
+    from infrastructure.mysql.deposit_notification_repository import MySqlDepositNotificationRepository
+    from subsystems.client_finance import virtual_account_resolution
+    from subsystems.line.delivery_contracts import REPLY_ONLY_WEBHOOK_SOURCE
+    from subsystems.line.group_helper_application import LineGroupHelperApplication
+
+    case_no = "116000001"
+    account = "7" * 14
+    case = {
+        "case_no": case_no, "client_name": "測試客戶", "client_address": "測試服務地址",
+        "planned_start_date": date(2027, 3, 5), "planned_end_date": date(2027, 3, 20),
+    }
+    queries = []
+
+    class Cursor:
+        def execute(self, sql, params):
+            queries.append((sql, params))
+            self.sql = sql
+
+        def fetchone(self):
+            if self.sql.startswith("SELECT subject_reference"):
+                return {"subject_reference": "21"}
+            if self.sql.startswith("SELECT o.case_no FROM orders o WHERE o.client_id="):
+                return {"case_no": case_no}
+            if self.sql == order_information_repository._CASE_SQL:
+                return case
+            if "event_type='contract_completed'" in self.sql:
+                assert "flow.contract_identity=o.contract_identity" in self.sql
+                return {"case_no": case_no} if contract_completed else None
+            pytest.fail(f"Unexpected query {self.sql}")
+
+        def fetchall(self):
+            if self.sql == order_information_repository._ASSIGNMENTS_SQL:
+                if contract_completed:
+                    return [{"staff_name": "測試月嫂", "status": "active",
+                             "assigned_start_date": case["planned_start_date"],
+                             "assigned_end_date": case["planned_end_date"]}]
+                return []
+            if self.sql == order_information_repository._ACTIVE_PLAN_STAFF_SQL:
+                return [{"staff_name": "測試月嫂"}]
+            pytest.fail(f"Unexpected query {self.sql}")
+
+    monkeypatch.setattr(order_information_repository, "_apply_explicit_rate_correction", lambda _, row, __: row)
+    monkeypatch.setattr(order_information_repository, "_merge_contract_payment_facts",
+                        lambda _, __, facts: facts.update(deposit_amount=5000))
+    monkeypatch.setattr(virtual_account_resolution, "resolve_case_virtual_account",
+                        lambda _, value: {"virtual_account": account} if value == case_no else {})
+
+    connection = SimpleNamespace(cursor=lambda: nullcontext(Cursor()))
+    uow = SimpleNamespace(
+        _connection=connection,
+        order_information=order_information_repository.MySqlOrderInformationRepository(connection),
+        deposit_notifications=MySqlDepositNotificationRepository(connection),
+        delivery_tasks=DeliveryTasks(),
+    )
+    now = datetime(2026, 11, 16, 8, 30, tzinfo=timezone.utc)
+    handlers = LineWebhookIdentityHandlers(lambda: now, lambda *_: "")
+    inbox = SimpleNamespace(event=SimpleNamespace(
+        event_id=LineWebhookEventId("evt-case-info-sheets"),
+        source=SimpleNamespace(source_type=LineSourceType.USER, user_id=LineUserId("U-customer-test")),
+        occurred_at=now,
+        payload_json=json.dumps({"postback": {"data": "customer:case-information"}}),
+    ))
+
+    assert handlers.handle_reply_postback(inbox, uow) is True
+    request, = uow.delivery_tasks.requests
+    assert request.source_aggregate_type == REPLY_ONLY_WEBHOOK_SOURCE
+    assert queries[1][1] == (21,)
+    view = json.loads(request.payload_json)["contents"]
+    assert view["type"] == "carousel"
+    first, second = (json.dumps(bubble, ensure_ascii=False) for bubble in view["contents"])
+    status = "目前狀態:已簽約已定案" if contract_completed else "目前狀態:未簽約未定案"
+    assert status in first and status in second
+    assert "訂單資訊－1" in first and "測試服務地址" in first and "NT$ 5,000" in first
+    assert "匯款帳號" in first and '"type": "clipboard"' in first and account in first
+    assert "訂單資訊－2" in second and "代購食材" in second and account not in second
+    assert "table-images" not in request.payload_json
+    assert "2027-03-05" in first
+
+    uow.order_groups = SimpleNamespace(get_by_group=lambda group_id: (
+        SimpleNamespace(case_no=case_no, status=LineOrderGroupBindingStatus.ACTIVE)
+        if group_id == "G-case-info" else None
+    ))
+    uow.group_helper_context = lambda bound_case, _: {"case_no": bound_case}
+    group_app = LineGroupHelperApplication(lambda: now)
+
+    def group_inbox(group_id):
+        return SimpleNamespace(event=SimpleNamespace(
+            event_id=LineWebhookEventId("evt-group-case-info"),
+            source=SimpleNamespace(source_type=LineSourceType.GROUP, source_id=group_id,
+                                   user_id=LineUserId("U-group-member")),
+            occurred_at=now,
+            payload_json=json.dumps({"postback": {"data": "group-helper:case-information"}}),
+        ))
+
+    assert group_app.handle_postback(group_inbox("G-case-info"), uow)
+    group_request = uow.delivery_tasks.requests[-1]
+    assert group_request.payload_json == request.payload_json
+    assert group_request.recipient.identity.value == "G-case-info"
+    assert group_request.source_aggregate_type == REPLY_ONLY_WEBHOOK_SOURCE
+    before = len(queries)
+    assert group_app.handle_postback(group_inbox("G-unbound"), uow)
+    assert uow.delivery_tasks.requests == [request, group_request]
+    assert len(queries) == before
 
 
 def test_case_bank_account_resolution_by_year_rules():

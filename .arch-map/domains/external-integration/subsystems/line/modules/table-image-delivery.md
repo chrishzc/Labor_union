@@ -10,7 +10,7 @@
 
 ## Implementation
 - `subsystems/line/table_image_contracts.py` — immutable display documents from owner projections.
-- `subsystems/line/table_image_messages.py` — a single initial candidate Flex task contains three image bubbles and one shared action bubble; private document metadata never reaches provider.
+- `subsystems/line/table_image_messages.py` — projects standalone Order Info 1 and 2 image messages alongside the remaining Flex content in one Push for both audiences. Private document metadata stays in the snapshot.
 - `domains/line/canonical_payload.py` — validates the canonical payload and bounds the private PNG data carried by a confirmation snapshot.
 - `subsystems/line/table_image_links.py` — purpose-bound opaque bearer reference, same seven-day lifetime and existing confirmation secret configuration.
 - `subsystems/line/table_image_query.py` — verify reference before readonly committed snapshot lookup.
