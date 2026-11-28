@@ -5,14 +5,14 @@ import json
 from typing import Literal
 
 from domains.line.canonical_payload import canonical_line_payload_json
-from domains.line.delivery import LineDeliveryRequest, LineMessageKind, LineRecipient, LineRecipientType
+from domains.line.delivery import LineDeliveryRequest, LineDeliveryTaskSnapshot, LineMessageKind, LineRecipient, LineRecipientType
 from domains.line.identities import LineUserId
 from shared_kernel.identities import CorrelationId, IdempotencyKey
 from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientCancellationAccounting
 from subsystems.line.capabilities import LineCapability, require_line_capability
 from subsystems.line.message_configuration import LineMessageConfigurationError
 from subsystems.line.message_copy_catalog import configured_payload
-from subsystems.line.ports import LineAuditIntent
+from subsystems.line.ports import LineAuditIntent, LineUnitOfWorkPort
 
 
 NoticeKind = Literal["settlement", "refund", "collection"]
@@ -194,15 +194,26 @@ class CancellationNotificationApplication:
             return result.task_id.value, result.status.value
 
 
-def cancellation_notice_delivery_is_current(unit, task):
+def cancellation_notice_delivery_is_current(
+    unit: LineUnitOfWorkPort, task: LineDeliveryTaskSnapshot, *, lock: bool = True,
+) -> bool:
     case_no, _, suffix = task.request.source_aggregate_identity.partition(":")
     _, _, kind = suffix.partition(":")
     repo = unit.payment_receipt_notifications
-    source = repo.cancellation_source(case_no, lock=True)
-    recipient = repo.cancellation_recipient(case_no, lock=True) if source else None
+    source = repo.cancellation_source(case_no, lock=lock)
+    recipient = repo.cancellation_recipient(case_no, lock=lock) if source else None
     return bool(
         source and kind in DEFAULT_COPY and not source.blocker(kind) and recipient
         and task.request.source_aggregate_identity == source.reference(kind)
         and task.request.recipient == LineRecipient(LineRecipientType.USER, LineUserId(recipient))
         and task.request.correlation_id.value == _source_fingerprint(source, kind, recipient, notice_details(source, kind))
     )
+
+
+def current_cancellation_notice_delivery(
+    unit: LineUnitOfWorkPort, task: LineDeliveryTaskSnapshot,
+) -> CancellationNoticeDelivery | None:
+    if not cancellation_notice_delivery_is_current(unit, task, lock=False):
+        return None
+    latest = unit.payment_receipt_notifications.cancellation_delivery(task.request.source_aggregate_identity)
+    return latest if latest is not None and latest.task_id == task.task_id.value else None

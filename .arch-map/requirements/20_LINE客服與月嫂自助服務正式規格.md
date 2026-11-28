@@ -147,7 +147,7 @@ LINE 流程圖按觸發方式標示自動推播、人工發送或聊天室回覆
 
 LINE 管理介面依 [`19_Global_Entry_Point_Governance.md`](19_Global_Entry_Point_Governance.md) 拆分為四個獨立桌面入口，另整合 `#notifications` 全域通知中心：
 - **`#line-management`（LINE 營運）**：整合身分綁定查詢／撤銷與審核（`binding`）及服務群組作業（`order_groups`）。舊 `tab=tickets` 連結回到身分與授權。電腦與手機的通知事項移除客服工單來源。
-- **`#line-notifications`（通知與寄送）**：整合統一通知與發送工作台（`push_queue`，支援 `?tab=push_queue&message=<id>` 定位）與寄送追蹤／異常，並維護含 Flex 在內之通知文案／設計公版；繳款收據深連結（`#notifications?subtab=payment_receipt`）於通知事項頁跟催。
+- **`#line-notifications`（通知與發送）**：維護通知文案與設計公版（`push_queue`，支援 `?tab=push_queue&message=<id>` 定位）。需要處理的寄送異常由桌面「通知事項」與原業務畫面承接。繳款收據深連結（`#notifications?subtab=payment_receipt`）於通知事項頁跟催。
 - **`#line-interface`（LINE 介面設定）** 與 **`#line-faq`（LINE 常見問答）**：
   - `#line-interface` 包含圖文選單（`visitor`／`customer`／`staff`／`union_staff` 四角色草稿）、**LINE 表單工作室（`LiffCardStudio`）** 與 LINE 流程圖；表單工作室提供現行官方 LIFF 表單與行動工作面預覽（含 `gateway.html` 兩步導流、`register.html` 需求調查、`non_citizen_registration` 非市民服務申請與三個 `mobile_admin` 視圖，不含 `staff_baby_log.html` 與 Flex 訊息卡片），其中 `gateway` 與 `non_citizen_registration` 透過同源唯讀預覽端點 `/api/v1/line/identity/studio-preview/{gateway|non-citizen-registration}`（經 `applicationUrl` 支援前綴代理）載入互動預覽，右側僅呈現唯讀預覽與官方入口操作。
   - [LINE 介面設定的引導動作分頁](19_Global_Entry_Point_Governance.md#21-現行導航與頁面清冊)提供觸發指令編輯與唯讀預覽。不執行模型問答。清單依系統內建流程標示「僅手動輸入」與「有其他入口」，並可篩出只靠聊天室手動送出文字的動作。系統按鈕會代送文字或可從其他入口完成同一動作時，詳情須指出該入口，例如「常見問題」的圖文選單按鈕。
@@ -159,7 +159,7 @@ LINE 管理介面依 [`19_Global_Entry_Point_Governance.md`](19_Global_Entry_Poi
 
 - `#notifications` 依目前帳號權限查詢各來源。每筆提醒由原 owner 依自身業務條件判定。其他提醒是否出現、已處理或已移除，都不影響此筆資格。回到通知頁或手動刷新時，以目前資格和共用移除結果更新清單及計數。來源讀取失敗須明示，不能以零筆代替。搜尋只涵蓋已載入事項，各來源保留分頁及完整總數。
 - 桌面與手機依同一份來源目錄篩選，依序呈現「申請與資料」、「LINE 身分」、「媒合、簽約與交接」、「款項」、「案件群組」。目錄提供每個來源的分類識別及名稱。各端只列含有權限可見來源的分類，分類計數與頂部待辦總數只納入該端可見待辦。原 API 的 `review`／`reminder` 識別保留供既有呼叫端使用。
-- 日誌缺漏、客服工單、申請請假、系統狀態以及系統與寄送異常（`delivery`、`notification_failure`）不列入待辦清單與頂部待辦總數。系統狀態沿既有獨立摘要，寄送與通知建立異常由 `#line-notifications`（通知與寄送）工作台統一查詢與處理。「寄送紀錄」分頁保留 `support` 篩選。
+- 桌面「通知事項」向具原查詢權限者列出仍需處理的寄送或通知建立異常（`delivery`、`notification_failure`），同一原通知只計一次，可由該事項核對及操作，或前往可確定的原工作位置。行動目錄沿原權限及來源範圍。日誌缺漏、客服工單、申請請假及系統狀態仍不列入待辦與頂部件數；系統狀態沿獨立摘要。
 - 各來源沿用原 owner 的業務條件與作業入口。寄送與通知建立異常共用 [LINE 處理投影及結清契約](17A_LINE_Gateway_Inbox與通知投遞正式規格.md#41-共用待辦判定與操作資格)。歷史案件資格依 [歷史通知接續責任分界](27_歷史訂單生命週期與服務天數帳務正式規格.md#81-歷史案件接續通知的責任分界)。
 
 | 分類 | 來源 | 處理入口 |

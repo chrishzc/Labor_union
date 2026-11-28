@@ -1,0 +1,17 @@
+.line-notification-work-alert {
+  margin: .75rem 0;
+  padding: .75rem 1rem;
+  border: 1px solid currentColor;
+  border-inline-start-width: 4px;
+  border-radius: .5rem;
+  color: var(--md-sys-color-error, #8c271f);
+  background: var(--md-sys-color-error-container, #fff1ed);
+}
+
+.line-notification-work-alert > strong {
+  display: block;
+}
+
+.line-notification-work-waiting {
+  font-weight: 600;
+}

@@ -36,8 +36,7 @@ from api.schemas.candidate_contact_pool import (
     CaseInformationPreviewView,
     CaseWeeklyServicePreviewView,
 )
-from subsystems.access.authentication_session import AdminPrincipal, has_required_capability
-from subsystems.line.capabilities import LineCapability
+from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.scheduling import candidate_contact_pool_workflow as workflow
 from infrastructure.mysql.mysql_adapter import get_connection
 from infrastructure.mysql.segmented_availability_repository import MySqlSegmentedAvailabilityFactsRepository
@@ -134,13 +133,9 @@ def preview_case_weekly_dates(case_no: str, req: CandidateWeeklyServiceDatesPrev
     "/orders/{case_no}/candidate-contact-pool",
     response_model=BaseResponse[CandidateContactPoolView],
 )
-def query_candidate_contact_pool(case_no: str, principal: AdminPrincipal = Depends(require_line_matching_reader),
-                                 compare_sent_information: bool = False):
-    can_compare = compare_sent_information and has_required_capability(principal, LineCapability.MATCHING_SEND.value)
+def query_candidate_contact_pool(case_no: str, principal: AdminPrincipal = Depends(require_line_matching_reader)):
     return BaseResponse(
-        data=CandidateContactPoolView.model_validate(workflow.query_pool(
-            case_no, compare_sent_information=True,
-        ) if can_compare else workflow.query_pool(case_no)),
+        data=CandidateContactPoolView.model_validate(workflow.query_pool(case_no)),
         message="成功讀取候選聯繫池",
     )
 

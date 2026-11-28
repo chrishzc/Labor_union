@@ -17,7 +17,9 @@ from subsystems.line.delivery_admin_contracts import (
     LineDeliveryAdminQuery,
 )
 from subsystems.line.delivery_contracts import (
+    CANDIDATE_INFORMATION_DELIVERY_SOURCES,
     CancelLineDeliveryTaskCommand,
+    LineProviderOutcomeType,
     RETIRED_CONTRACT_DELIVERY_SOURCES,
     RETIRED_PAYMENT_RECEIPT_DELIVERY_SOURCES,
     customer_service_delivery_retired,
@@ -79,9 +81,18 @@ class LineDeliveryTaskAdminApplication:
             return self._handling(unit, task, actor, snapshot)
 
     def _handling(self, unit, task, actor, snapshot):
-        target = current_failure_target(unit, task.task_id.value)
+        targets = unit.notification_rules.line006_recheck_targets_for_delivery_task(task.task_id.value)
+        target = current_failure_target(unit, task.task_id.value, targets=targets)
         result = delivery_handling(task, actor, target=target, request=snapshot.request)
+        if task.status.value == 'failed' and any(
+            attempt.provider_outcome_type in (LineProviderOutcomeType.TIMEOUT, LineProviderOutcomeType.UNAVAILABLE)
+            for attempt in unit.delivery_tasks.attempts(task.task_id)
+        ):
+            return replace(result, allowed_actions=(), blocked_reason='寄送結果尚未確認，請先核對結果。')
         if target is None:
+            if targets and 'retry' in result.allowed_actions:
+                return replace(result, needs_attention=False, allowed_actions=(),
+                    blocked_reason='原通知已處理或範圍已變動，請重新核對原通知。')
             return result
         projection = unit.anomaly_rechecks.query_current(target)
         if projection is None:
@@ -95,8 +106,6 @@ class LineDeliveryTaskAdminApplication:
         group = failure_handling(current, records, actor, target, can_replay=False)
         if group.blocked_reason:
             return replace(result, allowed_actions=(), blocked_reason=group.blocked_reason)
-        if any(record.task_id != task.task_id and record.status.value in ('pending','processing','retryable_failed') for record in records):
-            return replace(result, allowed_actions=tuple(action for action in result.allowed_actions if action!='retry'))
         return result
 
     def run_now(self, command: ControlLineDeliveryTaskCommand):
@@ -116,6 +125,7 @@ class LineDeliveryTaskAdminApplication:
         )
         result_reference = f"line-delivery:{command.task_id.value}:{action}"
         with self._unit_of_work_factory() as unit_of_work:
+            current = unit_of_work.delivery_tasks.get(command.task_id, lock=True)
             existing = unit_of_work.receipts.get(command.idempotency_key)
             if existing is not None and (
                 existing.payload_fingerprint != fingerprint
@@ -124,11 +134,12 @@ class LineDeliveryTaskAdminApplication:
                 raise LineDeliveryTaskStateConflictError(
                     "LINE delivery control idempotency conflict"
                 )
-            current = unit_of_work.delivery_tasks.get(command.task_id, lock=True)
             if current is None:
                 raise LineDeliveryTaskNotFoundError(
                     f"找不到 LINE 發送任務 #{command.task_id.value}"
                 )
+            if existing is not None:
+                return current
             if action != "cancel" and current.request.source_aggregate_type in RETIRED_CONTRACT_DELIVERY_SOURCES:
                 raise LineDeliveryTaskStateConflictError("契約 LINE 投遞已停用，無法發送或重試。")
             if action != "cancel" and current.request.source_aggregate_type in RETIRED_PAYMENT_RECEIPT_DELIVERY_SOURCES:
@@ -137,11 +148,16 @@ class LineDeliveryTaskAdminApplication:
                 raise LineDeliveryTaskStateConflictError("客服工單通知已停用，請於官方帳號處理對話。")
             if action != 'cancel' and retired_delivery_reason(current.request) is not None:
                 raise LineDeliveryTaskStateConflictError('此通知來源已停用，無法發送或重試。')
-            if existing is not None:
-                return current
+            if action in {'retry', 'run_now'} and current.request.source_aggregate_type in CANDIDATE_INFORMATION_DELIVERY_SOURCES:
+                raise LineDeliveryTaskStateConflictError('請回到原案件的候選卡片重新寄送最新資料。')
             if action == 'retry':
                 record = unit_of_work.delivery_tasks.get_admin(command.task_id)
-                handling = self._handling(unit_of_work, record, command.actor, current)
+                if record is None:
+                    raise LineDeliveryTaskNotFoundError(f"找不到 LINE 發送任務 #{command.task_id.value}")
+                try:
+                    handling = self._handling(unit_of_work, record, command.actor, current)
+                except RuntimeError as error:
+                    raise LineDeliveryTaskStateConflictError('無法完整核對原通知，請重新查詢。') from error
                 if 'retry' not in handling.allowed_actions:
                     raise LineDeliveryTaskStateConflictError(handling.blocked_reason or '此來源已有其他工作或目前不允許重試。')
             if action == 'cancel':

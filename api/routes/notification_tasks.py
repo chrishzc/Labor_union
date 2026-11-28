@@ -2,7 +2,9 @@
 File: notification_tasks.py
 Description: 提供桌面與 LIFF 共用的唯讀通知待辦分頁與單筆操作投影。
 """
-from dataclasses import asdict
+from dataclasses import asdict, replace
+import re
+from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from api.dependencies.admin_auth import require_admin, admin_actor_context, has_required_capability
 from api.dependencies.import_field_issues import build_import_field_issues_query
@@ -18,10 +20,15 @@ from api.schemas.base import BaseResponse
 from api.schemas.errors import GlobalTypedErrorResponseView
 from api.schemas.notification_tasks import (
     MobileNotificationQuery, NotificationCategory, NotificationCursor, NotificationItem as Item,
-    NotificationPage, NotificationSource as Source, NotificationSourceView,
+    NotificationPage, NotificationSource as Source, NotificationSourceView, NotificationWorkSource,
 )
+from domains.anomalies.current_issue import CurrentIssueProjection
 from subsystems.anomalies.current_issue_query import CurrentIssueCursorCodec, CurrentIssueListRequest
-from subsystems.line.notification_failure_current_fact import LineNotificationFailureCurrentFactQuery, LineNotificationFailureReason
+from subsystems.line.notification_failure_current_fact import (
+    LineNotificationFailureCurrentFactQuery, LineNotificationFailureCurrentFactReadback,
+    LineNotificationFailureReason, LineNotificationUnresolvedReason,
+    build_line_notification_failure_recheck_intent,
+)
 from domains.line.review import LineReviewStatus
 from domains.line.identity_binding import LineBindingSubjectType
 from subsystems.line.identity_management_contracts import LineIdentityCandidateQuery
@@ -34,6 +41,11 @@ from subsystems.line.capabilities import LineCapability as Cap
 from subsystems.line.review_contracts import LineReviewListQuery
 from subsystems.line.candidate_contact_coordination_worker import query_manual_followups
 from subsystems.line.delivery_admin_contracts import LineDeliveryAdminQuery
+from subsystems.line.delivery_contracts import LineProviderOutcomeType
+from subsystems.line.cancellation_notifications import current_cancellation_notice_delivery
+from subsystems.line.order_group_application import current_group_invitation_delivery
+from subsystems.line.ports import LineUnitOfWorkPort
+from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.line.payment_overdue_reminders import reminder_text as payment_text
 from subsystems.line.deposit_notifications import deposit_notification_payload, REMINDER
 from api.routes.line_deposit_payment import deposit_reminder_blocker
@@ -76,8 +88,10 @@ _WORK_CATEGORIES: tuple[tuple[NotificationCategory, str, tuple[Source, ...]], ..
     ('coordination', '媒合、簽約與交接', (Source.FOLLOWUP, Source.RECOMMENDATION, Source.SERVICE_START)),
     ('payments', '款項', (Source.DEPOSIT, Source.RECEIPT, Source.OVERDUE)),
     ('groups', '案件群組', (Source.GROUP,)),
+    ('delivery_issues', '通知寄送異常', (Source.DELIVERY, Source.NOTIFICATION_FAILURE)),
 )
 _DESKTOP_ONLY_SOURCES = frozenset({Source.STAFF_PROFILE, Source.IMPORT_FIELDS})
+_DESKTOP_ONLY_CATALOG_SOURCES = _DESKTOP_ONLY_SOURCES | {Source.DELIVERY, Source.NOTIFICATION_FAILURE}
 
 
 def _catalog(principal, *, mobile=False):
@@ -86,7 +100,7 @@ def _catalog(principal, *, mobile=False):
                                category_id=category_id, category_label=category_label)
         for category_id, category_label, sources in _WORK_CATEGORIES
         for source in sources
-        if not (mobile and source in _DESKTOP_ONLY_SOURCES) and _allowed(principal, source)
+        if not (mobile and source in _DESKTOP_ONLY_CATALOG_SOURCES) and _allowed(principal, source)
     ]
 
 
@@ -272,17 +286,7 @@ def _read_source(source, cursor, principal):
                        unavailable_reason=r.unavailable_reason, delivery_status=r.last_reminder.status if r.last_reminder else None,
                        time=str(r.payment.due_date)) for r in rows]
     elif source == Source.DELIVERY:
-        result = get_line_delivery_task_admin_application().list(LineDeliveryAdminQuery(
-            statuses=(LineDeliveryStatus.FAILED, LineDeliveryStatus.RETRYABLE_FAILED), page=page, page_size=SIZE), actor)
-        with open_line_unit_of_work() as unit:
-            unresolved_ids = set(unit.notification_rules.unresolved_delivery_task_ids(tuple(r.task_id.value for r in result.items)))
-        items = [_item(source, r.task_id.value, 'LINE 寄送異常', '請查看原寄送工作及可用處理方式。',
-                       '寄送異常不撤銷原本的核銷或案件結果。', reference_id=r.task_id.value, delivery_status=r.status.value,
-                       time=str(r.updated_at)) for r in result.items if r.task_id.value in unresolved_ids]
-        # Fresh source filtering may leave an empty candidate page. Preserve the
-        # original cursor, but do not present its unfiltered count as a total.
-        return NotificationPage(items=items, total=0 if result.total == 0 else None,
-                                next_cursor=page if page*SIZE < result.total else None)
+        return _delivery_notifications(LineDeliveryAdminQuery(statuses=_ATTENTION_STATUSES, page=page, page_size=SIZE), principal)
     elif source == Source.RUNTIME:
         connection = get_connection()
         try:
@@ -306,6 +310,154 @@ def _read_source(source, cursor, principal):
 )
 def source_catalog(principal=Depends(require_admin)):
     return BaseResponse(data=_catalog(principal))
+
+
+_ATTENTION_STATUSES = (LineDeliveryStatus.FAILED, LineDeliveryStatus.RETRYABLE_FAILED)
+_WORK_SOURCE_PREFIXES = {
+    NotificationWorkSource.GROUP_INVITATION: r'^[^:\s]+$',
+    NotificationWorkSource.CANCELLATION: r'^[^:\s]+$',
+    NotificationWorkSource.STAFF_INVITATION: r'^[1-9][0-9]*$',
+    NotificationWorkSource.STAFF_EXPIRY: r'^[1-9][0-9]*:[1-9][0-9]*$',
+}
+_WORK_TITLES = {
+    NotificationWorkSource.CANDIDATE: '候選月嫂案件通知',
+    NotificationWorkSource.CONFIRMATION: '客戶推薦確認包',
+    NotificationWorkSource.GROUP_INVITATION: '案件群組邀請',
+    NotificationWorkSource.STAFF_INVITATION: '月嫂群組邀請',
+    NotificationWorkSource.GREETING: '開工當天群組問候',
+    NotificationWorkSource.SCHEDULE: '服務日期表通知',
+    NotificationWorkSource.PAYMENT_INITIAL: '各期繳款提醒',
+    NotificationWorkSource.PAYMENT_FOLLOWUP: '繳款自動追蹤',
+    NotificationWorkSource.PAYMENT_MANUAL: '人工繳款提醒',
+    NotificationWorkSource.DEPOSIT: '訂金逾期提醒',
+    NotificationWorkSource.CANCELLATION: '取消結算通知',
+    NotificationWorkSource.STAFF_EXPIRY: '月嫂項目到期提醒',
+}
+
+
+def _delivery_notifications(query: LineDeliveryAdminQuery, principal: AdminPrincipal) -> NotificationPage:
+    result = get_line_delivery_task_admin_application().list(
+        replace(query, latest_group_invitation_per_recipient=True), admin_actor_context(principal),
+    )
+    current_statuses: dict[int, str] = {}
+    with open_line_unit_of_work() as unit:
+        unresolved = set(unit.notification_rules.unresolved_delivery_task_ids(tuple(row.task_id.value for row in result.items)))
+        for row in result.items:
+            task_id = row.task_id.value
+            if task_id not in unresolved:
+                continue
+            source_type = getattr(row, 'source_aggregate_type', None)
+            status = row.status.value
+            if source_type in (NotificationWorkSource.GROUP_INVITATION, NotificationWorkSource.CANCELLATION):
+                task = unit.delivery_tasks.get(row.task_id)
+                if (task is None or task.request.source_aggregate_type != source_type
+                        or task.request.source_aggregate_identity != row.source_aggregate_identity):
+                    raise RuntimeError('line_delivery_work_readback_incomplete')
+                if task.status not in query.statuses:
+                    continue
+                status = task.status.value
+                if source_type == NotificationWorkSource.GROUP_INVITATION:
+                    if not current_group_invitation_delivery(unit, task):
+                        continue
+                else:
+                    current = current_cancellation_notice_delivery(unit, task)
+                    if current is None:
+                        continue
+                    status = current.status
+                    if status != 'uncertain' and status not in {value.value for value in query.statuses}:
+                        continue
+            if getattr(row, 'error_code', None) == 'line_reply_outcome_uncertain' or (
+                status == 'failed' and getattr(row, 'completed_attempts', 0) > 0 and any(
+                    attempt.provider_outcome_type in (LineProviderOutcomeType.TIMEOUT, LineProviderOutcomeType.UNAVAILABLE)
+                    for attempt in unit.delivery_tasks.attempts(row.task_id)
+                )
+            ):
+                status = 'uncertain'
+            current_statuses[task_id] = status
+    items = []
+    for row in result.items:
+        status = current_statuses.get(row.task_id.value)
+        if status is None:
+            continue
+        summary = {
+            'pending': '通知已排入，等待寄送。',
+            'processing': '通知寄送中，請等待結果。',
+            'retryable_failed': '寄送尚未完成，正在等待系統重試。',
+            'failed': '寄送失敗，請核對原通知及可用操作。',
+            'uncertain': '寄送結果尚未確認，請重新核對。',
+        }[status]
+        source_type = getattr(row, 'source_aggregate_type', None)
+        case_no = None
+        work_area: Literal['groups', 'scheduling', 'payments'] | None = None
+        if source_type == NotificationWorkSource.GREETING:
+            case_no = row.source_aggregate_identity
+            work_area = 'scheduling'
+        elif source_type in (NotificationWorkSource.GROUP_INVITATION, NotificationWorkSource.CANCELLATION):
+            subject, separator, _ = row.source_aggregate_identity.partition(':')
+            if separator and subject:
+                case_no = subject
+                work_area = 'groups' if source_type == NotificationWorkSource.GROUP_INVITATION else 'payments'
+        items.append(_item(
+            Source.DELIVERY, row.task_id.value, _WORK_TITLES.get(source_type, 'LINE 寄送異常'), summary,
+            '請核對通知是否仍適用及目前可執行的操作。',
+            case_no=case_no, work_area=work_area, reference_id=row.task_id.value,
+            delivery_status=status, time=str(row.updated_at),
+        ))
+    return NotificationPage(
+        items=items,
+        total=0 if result.total == 0 else None,
+        next_cursor=query.page if query.page * query.page_size < result.total else None,
+    )
+
+
+@router.get(
+    '/api/v1/line/notification-tasks/work-status',
+    response_model=BaseResponse[NotificationPage],
+    responses=_ADMIN_QUERY_ERRORS,
+)
+def work_status(
+    case_no: Annotated[str | None, Query(min_length=1, max_length=190, pattern=r'^[^:\s]+$')] = None,
+    source_type: NotificationWorkSource | None = None,
+    source_identity: Annotated[str | None, Query(min_length=1, max_length=190, pattern=r'^\S+$')] = None,
+    cursor: Annotated[int, Query(ge=0)] = 0,
+    principal: AdminPrincipal = Depends(require_admin),
+) -> BaseResponse[NotificationPage]:
+    if (source_type is None) != (source_identity is None) or (case_no is None) == (source_type is None):
+        raise typed_http_error(422, 'validation', 'notification_scope_invalid',
+                               '請指定一個案件或有效的作業來源。', 'notification-workbench')
+    if ((case_no is not None and not _allowed(principal, Source.NOTIFICATION_FAILURE))
+            or (source_type is not None and not _allowed(principal, Source.DELIVERY))):
+        raise typed_http_error(403, 'forbidden', 'notification_source_forbidden',
+                               '目前帳號沒有查看此類事項的權限。', 'notification-workbench')
+    if cursor and source_type is None:
+        raise typed_http_error(422, 'validation', 'notification_cursor_invalid', '分頁已失效，請重新整理。', 'notification-workbench')
+    try:
+        if case_no is not None:
+            failures = _case_notification_failures(case_no)
+            return BaseResponse(data=NotificationPage(items=failures, total=len(failures)))
+        assert source_type is not None and source_identity is not None
+        return BaseResponse(data=_work_delivery_page(source_type, source_identity, cursor, principal))
+    except HTTPException:
+        raise
+    except Exception:
+        raise typed_http_error(503, 'unavailable', 'notification_source_unavailable',
+                               '目前無法讀取寄送狀態，請重新核對。', 'notification-workbench', retryable=True) from None
+
+
+def _work_delivery_page(
+    source_type: NotificationWorkSource, source_identity: str, cursor: int, principal: AdminPrincipal,
+) -> NotificationPage:
+    prefix_format = _WORK_SOURCE_PREFIXES.get(source_type)
+    if prefix_format is not None and re.fullmatch(prefix_format, source_identity) is None:
+        raise typed_http_error(422, 'validation', 'notification_scope_invalid',
+                               '請指定有效的作業來源。', 'notification-workbench')
+    return _delivery_notifications(LineDeliveryAdminQuery(
+        statuses=(*_ATTENTION_STATUSES, LineDeliveryStatus.PENDING, LineDeliveryStatus.PROCESSING),
+        source_aggregate_type=source_type.value,
+        source_aggregate_identity=source_identity if prefix_format is None else None,
+        source_aggregate_identity_prefix=f'{source_identity}:' if prefix_format is not None else None,
+        page=cursor + 1, page_size=SIZE,
+    ), principal)
 
 
 @router.get(
@@ -345,12 +497,58 @@ def failure_readback(unit, projection):
     if projection is None or projection.candidate.definition_code != 'LINE-006':
         return None
     subject = projection.candidate.subject_identity
-    result = unit.notification_rules.current_failure_fact(LineNotificationFailureCurrentFactQuery(
+    result = _read_current_failure(unit, LineNotificationFailureCurrentFactQuery(
         subject['case_no'], LineNotificationFailureReason(subject['notification_reason'])))
+    return result if result.predicate_active else None
+
+
+def _read_current_failure(
+    unit: LineUnitOfWorkPort, query: LineNotificationFailureCurrentFactQuery,
+) -> LineNotificationFailureCurrentFactReadback:
+    result = unit.notification_rules.current_failure_fact(query)
     if not result.authoritative_complete:
         raise typed_http_error(503, 'unavailable', 'notification_failure_readback_unavailable',
             '通知異常暫時無法完整核對，請重新整理。', 'notification-workbench', retryable=True)
-    return result if result.predicate_active else None
+    return result
+
+
+def _failure_item(
+    projection: CurrentIssueProjection, current: LineNotificationFailureCurrentFactReadback,
+) -> Item:
+    summary = ('通知收件對象尚不可用。'
+               if current.notification_reason is LineNotificationFailureReason.RECIPIENT_UNAVAILABLE
+               else '通知內容或排程設定需要修正。')
+    if current.unresolved_reason_codes == (LineNotificationUnresolvedReason.REPLAY_IN_PROGRESS,):
+        summary = '原通知已排入補送，等待寄送結果。'
+    elif current.unresolved_reason_codes == (LineNotificationUnresolvedReason.DELIVERY_OUTCOME_UNKNOWN,):
+        summary = '寄送結果尚未確認，請重新核對。'
+    return _item(
+        Source.NOTIFICATION_FAILURE, projection.issue_key, 'LINE 通知建立異常', summary,
+        '補好設定後仍需核對原通知；補送完成或原通知不再適用後才移除。',
+        case_no=current.case_no, time=str(projection.last_verified_at),
+        failure={'issue_key': projection.issue_key, 'notification_reason': current.notification_reason.value,
+                 'related_task_ids': list(current.related_task_ids)},
+    )
+
+
+def _case_notification_failures(case_no: str) -> list[Item]:
+    items: list[Item] = []
+    with open_line_unit_of_work() as unit:
+        for reason in LineNotificationFailureReason:
+            current = _read_current_failure(unit, LineNotificationFailureCurrentFactQuery(case_no, reason))
+            if not current.predicate_active:
+                continue
+            scope = build_line_notification_failure_recheck_intent(current, cause_identity='work-status-query').scope
+            matches = [
+                projection for projection in unit.anomaly_rechecks.list_current(scope)
+                if projection.candidate.definition_code == 'LINE-006'
+                and projection.candidate.subject_identity == {'case_no': case_no, 'notification_reason': reason.value}
+            ]
+            if len(matches) != 1:
+                raise typed_http_error(503, 'unavailable', 'notification_failure_readback_unavailable',
+                    '通知異常尚未完成更新，請重新整理。', 'notification-workbench', retryable=True)
+            items.append(_failure_item(matches[0], current))
+    return items
 
 
 def _notification_failures(cursor):
@@ -368,11 +566,6 @@ def _notification_failures(cursor):
             current = failure_readback(unit, projection)
             if current is None:
                 continue
-            recipient = current.notification_reason is LineNotificationFailureReason.RECIPIENT_UNAVAILABLE
-            items.append(_item(Source.NOTIFICATION_FAILURE, projection.issue_key, 'LINE 通知建立異常',
-                '通知收件對象尚不可用。' if recipient else '通知內容或排程設定需要修正。',
-                '補好設定後仍需核對原通知；補送完成或原通知不再適用後才移除。',
-                case_no=current.case_no, time=str(projection.last_verified_at),
-                failure={'issue_key':projection.issue_key,'notification_reason':current.notification_reason.value,'related_task_ids':list(current.related_task_ids)}))
+            items.append(_failure_item(projection, current))
         next_cursor = codec.encode(request, visible[-1]) if len(rows) > SIZE and visible else None
         return NotificationPage(items=items, next_cursor=next_cursor)

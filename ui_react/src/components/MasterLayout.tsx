@@ -93,7 +93,7 @@ export const NAV_ITEMS: NavItem[] = [
 
   // LINE Section
   { id: 'line-management', icon: ClipboardList, label: 'LINE 營運', section: 'line' },
-  { id: 'line-notifications', icon: Send, label: '通知與寄送', section: 'line' },
+  { id: 'line-notifications', icon: Send, label: '通知與發送', section: 'line' },
   { id: 'line-interface', icon: PanelTop, label: 'LINE 介面設定', section: 'line' },
   { id: 'line-faq', icon: BookOpenText, label: 'LINE 常見問答', section: 'line' },
 

@@ -5,11 +5,15 @@ from typing import Literal
 from domains.line.delivery import LineDeliveryStatus
 from subsystems.line.capabilities import LineCapability
 from subsystems.line.delivery_contracts import (
+    CANDIDATE_INFORMATION_DELIVERY_SOURCES,
     REPLY_ONLY_WEBHOOK_SOURCE, RETIRED_CONTRACT_DELIVERY_SOURCES,
     RETIRED_PAYMENT_RECEIPT_DELIVERY_SOURCES,
     retired_delivery_reason,
 )
-from subsystems.line.notification_failure_current_fact import build_line_notification_failure_recheck_intent
+from subsystems.line.notification_failure_current_fact import (
+    LineNotificationFailureRecheckTarget,
+    build_line_notification_failure_recheck_intent,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,18 +39,27 @@ def delivery_handling(task, actor, *, request, target=None):
         'customer_service_ticket', 'runtime_health_event') or (
             retired_delivery_reason(request) is not None)
     if not blocked and active:
-        if task.status in (LineDeliveryStatus.FAILED, LineDeliveryStatus.RETRYABLE_FAILED) and not retired:
+        invitation = task.source_aggregate_type in {'line_order_group_invitation', 'service_start_invitation'}
+        candidate_information = task.source_aggregate_type in CANDIDATE_INFORMATION_DELIVERY_SOURCES
+        if task.status is LineDeliveryStatus.FAILED and not (retired or invitation or candidate_information) and target is None:
             actions.append('retry')
         actions.append('close' if target is not None else 'cancel')
+        if task.status is LineDeliveryStatus.RETRYABLE_FAILED:
+            blocked = '系統將自動重試，請等待寄送結果。'
+        elif task.status is LineDeliveryStatus.FAILED and invitation:
+            blocked = '請回到原案件核對最新群組及收件人，再重新發送邀請。'
+        elif task.status is LineDeliveryStatus.FAILED and candidate_information:
+            blocked = '請回到原案件的候選卡片，用目前已儲存的資料重新寄送。'
     return NotificationHandling('notification_failure' if target else 'delivery_task',
         target or str(task.task_id.value), active and task.status is LineDeliveryStatus.FAILED,
         tuple(actions), blocked)
 
 
-def current_failure_target(unit, task_id):
+def current_failure_target(unit, task_id, *, targets: tuple[LineNotificationFailureRecheckTarget, ...] | None = None):
     """Resolve the canonical current issue through its typed owner scope."""
     matches = set()
-    for target in unit.notification_rules.line006_recheck_targets_for_delivery_task(task_id):
+    source_targets = unit.notification_rules.line006_recheck_targets_for_delivery_task(task_id) if targets is None else targets
+    for target in source_targets:
         from subsystems.line.notification_failure_current_fact import LineNotificationFailureCurrentFactQuery
         current = unit.notification_rules.current_failure_fact(
             LineNotificationFailureCurrentFactQuery(target.case_no, target.notification_reason))
@@ -70,7 +83,7 @@ def failure_handling(current, tasks, actor, issue_key, *, can_replay):
     blocked = ('原通知資料尚未完整核對，請稍後重試。' if not current.authoritative_complete else
                '有工作正在寄送或結果未確認，請先核對寄送結果。'
                if any(t.status is LineDeliveryStatus.PROCESSING or t.error_code == 'line_reply_outcome_uncertain' for t in tasks) else
-               '目前帳號沒有結清此範圍所需的權限。' if not manage or not control else None)
+               '目前帳號沒有處理原通知所需的權限。' if not manage or not control else None)
     actions = []
     if current.predicate_active and not blocked:
         if can_replay:

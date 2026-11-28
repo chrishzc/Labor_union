@@ -47,6 +47,9 @@ RETIRED_CANDIDATE_COORDINATION_SOURCES = (
     "candidate_contact_staff_review",
 )
 CANDIDATE_RECONTACT_SOURCE_PREFIX = "mobile-matching-followup:"
+CANDIDATE_INFORMATION_DELIVERY_SOURCES = frozenset({
+    "candidate_matching_willingness_card", "candidate_weekly_service_information",
+})
 
 
 def retired_delivery_reason(request: LineDeliveryRequest) -> str | None:

@@ -39,6 +39,7 @@ class ReminderRecipient:
 class LastPaymentReminder:
     requested_at: datetime
     status: str
+    task_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

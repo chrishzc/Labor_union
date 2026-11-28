@@ -657,6 +657,10 @@ class LineDeliveryTaskRepositoryPort(Protocol):
         task_id: LineDeliveryTaskId,
     ) -> LineDeliveryAdminRecord | None: ...
 
+    def latest_group_invitation(
+        self, source_identity: str, recipient: LineUserId,
+    ) -> LineDeliveryTaskId | None: ...
+
     def attempts(
         self,
         task_id: LineDeliveryTaskId,

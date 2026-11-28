@@ -56,3 +56,8 @@ jobs:
           tests/domains/external-integration/subsystems/line/subsystems/test_line_delivery_friend_regressions.py
           tests/domains/external-integration/subsystems/line/subsystems/test_line_delivery_notification_intent_state.py
           tests/domains/external-integration/subsystems/line/subsystems/test_line_notification_reconciliation.py
+          tests/domains/external-integration/subsystems/line/subsystems/test_line_messaging_publication_stage5.py
+          tests/domains/external-integration/subsystems/line/modules/order-group-coordination/contract/test_order_group_workspace.py
+          tests/domains/external-integration/subsystems/line/modules/delivery-retention/contract/test_delivery_retention_repository.py
+          tests/domains/external-integration/subsystems/line/modules/table-image-delivery/test_table_images.py
+          tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/unit/test_shared_weekly_information.py

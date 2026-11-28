@@ -37,6 +37,7 @@ class ReminderSend(PaymentSnapshot):
 class LastReminderView(BaseModel):
     requested_at: datetime
     status: str
+    task_id: int | None = Field(default=None, gt=0)
 
 
 class ReminderItemView(BaseModel):

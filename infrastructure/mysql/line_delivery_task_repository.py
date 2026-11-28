@@ -155,6 +155,8 @@ class MySqlLineDeliveryTaskRepository:
         if row is None:
             raise LookupError('table image not found')
         payload = json.loads(canonical_json_value(row['payload_snapshot']))
+        if payload.get('_retention_expired') is True:
+            raise LookupError('table image not found')
         try:
             picture = payload[DOCUMENTS_KEY][index]
             if index >= 3 and 'png' in picture:
@@ -453,6 +455,23 @@ class MySqlLineDeliveryTaskRepository:
                 + ")"
             )
             parameters.extend(source_types)
+        if query.source_aggregate_identity is not None:
+            clauses.append("source_aggregate_identity=%s")
+            parameters.append(query.source_aggregate_identity)
+        if query.source_aggregate_identity_prefix is not None:
+            clauses.append("source_aggregate_identity LIKE %s ESCAPE '!'")
+            prefix = query.source_aggregate_identity_prefix
+            parameters.append(prefix.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%")
+        if query.latest_group_invitation_per_recipient:
+            clauses.append(
+                "(source_aggregate_type<>'line_order_group_invitation' OR NOT EXISTS ("
+                "SELECT 1 FROM line_delivery_tasks successor "
+                "WHERE successor.source_aggregate_type=line_delivery_tasks.source_aggregate_type "
+                "AND successor.source_aggregate_identity=line_delivery_tasks.source_aggregate_identity "
+                "AND successor.recipient_type=line_delivery_tasks.recipient_type "
+                "AND successor.recipient_identity=line_delivery_tasks.recipient_identity "
+                "AND successor.id>line_delivery_tasks.id))"
+            )
         if query.recipient_identity is not None:
             clauses.append("recipient_identity=%s")
             parameters.append(query.recipient_identity)
@@ -517,6 +536,19 @@ class MySqlLineDeliveryTaskRepository:
         result["next_run_at"] = _optional_utc(row.get("next_run_at"))
         return result
 
+    def latest_group_invitation(
+        self, source_identity: str, recipient: LineUserId,
+    ) -> LineDeliveryTaskId | None:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT id FROM line_delivery_tasks WHERE source_aggregate_type='line_order_group_invitation' "
+                "AND BINARY source_aggregate_identity=BINARY %s AND recipient_type='user' "
+                "AND BINARY recipient_identity=BINARY %s ORDER BY id DESC LIMIT 1 FOR UPDATE",
+                (source_identity, recipient.value),
+            )
+            row = optional_row(cursor.fetchone())
+        return LineDeliveryTaskId(int(row["id"])) if row is not None else None
+
     def run_now(self, task_id: LineDeliveryTaskId, now) -> LineDeliveryTaskSnapshot:
         with self._connection.cursor() as cursor:
             row = self._locked_task(cursor, task_id)
@@ -541,6 +573,8 @@ class MySqlLineDeliveryTaskRepository:
             if str(row["source_aggregate_type"]) in {"line_order_group_invitation", "service_start_invitation"}:
                 raise ValueError("line_group_invitation_requires_new_command")
             status = LineDeliveryStatus(str(row["processing_status"]))
+            if status is not LineDeliveryStatus.FAILED:
+                raise RuntimeError("line_delivery_retry_state_conflict")
             transition_delivery_status(status, LineDeliveryStatus.PENDING)
             cursor.execute(_RETRY_FAILED_SQL, (database_utc(now), task_id.value))
             cursor.execute(_SELECT_SQL, (task_id.value,))

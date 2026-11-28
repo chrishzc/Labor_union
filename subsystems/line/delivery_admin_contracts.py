@@ -26,6 +26,9 @@ class LineDeliveryAdminQuery:
     scheduled_to: datetime | None = None
     page: int = 1
     page_size: int = 25
+    source_aggregate_identity: str | None = None
+    source_aggregate_identity_prefix: str | None = None
+    latest_group_invitation_per_recipient: bool = False
 
     def __post_init__(self) -> None:
         if any(not isinstance(item, LineDeliveryStatus) for item in self.statuses):
@@ -46,6 +49,13 @@ class LineDeliveryAdminQuery:
             require_canonical_text(source_type, "LINE source aggregate type", 191)
         if len(set(self.source_aggregate_types)) != len(self.source_aggregate_types):
             raise ValueError("LINE delivery source filters must be unique")
+        if self.source_aggregate_identity is not None and self.source_aggregate_identity_prefix is not None:
+            raise ValueError("LINE delivery source identity filters are ambiguous")
+        for identity in (self.source_aggregate_identity, self.source_aggregate_identity_prefix):
+            if identity is not None:
+                if self.source_aggregate_type is None:
+                    raise ValueError("LINE delivery identity filter requires a single source type")
+                require_canonical_text(identity, "LINE source aggregate identity", 191)
         if self.recipient_identity is not None:
             require_canonical_text(
                 self.recipient_identity,

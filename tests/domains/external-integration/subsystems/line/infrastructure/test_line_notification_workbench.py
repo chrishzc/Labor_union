@@ -420,18 +420,22 @@ def test_recommendation_notifications_use_owner_page_and_plan_status_identity(mo
 
 def test_catalog_does_not_grant_inaccessible_source(monkeypatch):
     monkeypatch.setattr(query,'has_required_capability',lambda principal,cap:cap=='line.task.read')
-    assert {r.source for r in query._catalog(PRINCIPAL)}=={NotificationSource.REGISTRATION,NotificationSource.DEPOSIT}
+    assert {r.source for r in query._catalog(PRINCIPAL)} == {
+        NotificationSource.REGISTRATION, NotificationSource.DEPOSIT, NotificationSource.DELIVERY,
+    }
     with pytest.raises(HTTPException) as failure:query.query_source(NotificationSource.OVERDUE,0,PRINCIPAL)
     assert failure.value.status_code==403
 
 
-def test_catalog_excludes_delivery_and_notification_failure_from_todo(monkeypatch):
+def test_catalog_includes_delivery_issues_on_desktop_and_preserves_mobile(monkeypatch):
     monkeypatch.setattr(query, 'has_required_capability', lambda principal, cap: True)
     desktop_sources = {r.source for r in query._catalog(PRINCIPAL)}
     mobile_sources = {r.source for r in query._catalog(PRINCIPAL, mobile=True)}
-    for excluded in (NotificationSource.DELIVERY, NotificationSource.NOTIFICATION_FAILURE, NotificationSource.RUNTIME):
-        assert excluded not in desktop_sources
+    assert NotificationSource.RUNTIME not in desktop_sources
+    for excluded in (NotificationSource.DELIVERY, NotificationSource.NOTIFICATION_FAILURE):
+        assert excluded in desktop_sources
         assert excluded not in mobile_sources
+    assert NotificationSource.RUNTIME not in mobile_sources
 
 
 def test_work_categories_share_order_and_keep_legacy_groups(monkeypatch):
@@ -442,6 +446,7 @@ def test_work_categories_share_order_and_keep_legacy_groups(monkeypatch):
         'coordination': ('媒合、簽約與交接', 'review', ('followup', 'recommendation', 'service_start')),
         'payments': ('款項', 'reminder', ('deposit', 'payment_receipt', 'overdue')),
         'groups': ('案件群組', 'reminder', ('group',)),
+        'delivery_issues': ('通知寄送異常', 'support', ('delivery', 'notification_failure')),
     }
     desktop = [
         (source, category, label, group)
@@ -451,7 +456,8 @@ def test_work_categories_share_order_and_keep_legacy_groups(monkeypatch):
     for mobile in (False, True):
         catalog = query._catalog(PRINCIPAL, mobile=mobile)
         assert [(r.source.value, r.category_id, r.category_label, r.group) for r in catalog] == [
-            row for row in desktop if not mobile or row[0] not in {'staff_profile', 'import_fields'}
+            row for row in desktop
+            if not mobile or row[0] not in {'staff_profile', 'import_fields', 'delivery', 'notification_failure'}
         ]
 
 
@@ -885,6 +891,162 @@ def test_delivery_incomplete_source_is_typed_unavailable_instead_of_silent_remov
     monkeypatch.setattr(query,'open_line_unit_of_work',lambda:nullcontext(SimpleNamespace(notification_rules=SimpleNamespace(unresolved_delivery_task_ids=incomplete))))
     with pytest.raises(HTTPException) as failure:query.query_source(NotificationSource.DELIVERY,0,PRINCIPAL)
     assert failure.value.status_code==503 and failure.value.detail['error']['retryable']
+
+
+def test_work_status_uses_owner_scoped_group_query_and_closed_status_text(monkeypatch):
+    from contextlib import nullcontext
+    from domains.line.delivery import LineRecipient, LineRecipientType
+    from domains.line.identities import LineGroupId, LineUserId
+    from domains.line.order_group import LineGroupInvitationRelay
+    from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion
+
+    app = FastAPI()
+    app.include_router(query.router)
+    app.dependency_overrides[require_admin] = lambda: PRINCIPAL
+    request_log = []
+    recipient = LineUserId('U' + '1' * 32)
+    group = LineGroupId('C' + '2' * 32)
+    invitation_url = 'https://line.me/R/ti/g/synthetic-invite'
+    correlation_id = CorrelationId('synthetic-origin')
+    relay = LineGroupInvitationRelay(
+        'CASE-7', group, invitation_url, (recipient,), ActorContext('synthetic'), correlation_id,
+    )
+    fingerprint = relay.invitation_fingerprint.value
+    failed = SimpleNamespace(
+        task_id=SimpleNamespace(value=7), status=LineDeliveryStatus.FAILED,
+        source_aggregate_type='line_order_group_invitation', source_aggregate_identity=f'CASE-7:2:{fingerprint}',
+        updated_at=datetime(2026, 11, 28, tzinfo=UTC), error_code='line_reply_outcome_uncertain',
+        recipient_identity='must-not-leak-recipient', payload_json='must-not-leak-payload',
+    )
+    stale = SimpleNamespace(**(vars(failed) | {
+        'task_id': SimpleNamespace(value=8),
+        'source_aggregate_identity': f'CASE-7:1:{fingerprint}',
+    }))
+
+    def owner_list(request, actor):
+        request_log.append(request)
+        return SimpleNamespace(items=(failed, stale), total=26)
+
+    def read_task(task_id):
+        row = {7: failed, 8: stale}[task_id.value]
+        return SimpleNamespace(status=row.status, request=SimpleNamespace(
+            source_aggregate_type=row.source_aggregate_type,
+            source_aggregate_identity=row.source_aggregate_identity,
+            recipient=LineRecipient(LineRecipientType.USER, recipient),
+            correlation_id=correlation_id,
+        ))
+
+    def read_invitation(case_no, *, lock=False):
+        assert case_no == 'CASE-7' and not lock
+        return SimpleNamespace(binding=SimpleNamespace(group_id=group, version=ExpectedVersion(2)),
+                               invitation_url=invitation_url)
+
+    monkeypatch.setattr(query, 'get_line_delivery_task_admin_application', lambda: SimpleNamespace(list=owner_list))
+    unit = SimpleNamespace(
+        notification_rules=SimpleNamespace(unresolved_delivery_task_ids=lambda ids: ids),
+        delivery_tasks=SimpleNamespace(get=read_task),
+        order_audiences=SimpleNamespace(get=lambda _: SimpleNamespace(
+            customer_line_user_id=recipient, staff_line_user_ids=(),
+        )),
+        order_groups=SimpleNamespace(get_invitation=read_invitation),
+    )
+    monkeypatch.setattr(query, 'open_line_unit_of_work', lambda: nullcontext(unit))
+    client = TestClient(app)
+    path = '/api/v1/line/notification-tasks/work-status'
+    response = client.get(path, params={'source_type': 'line_order_group_invitation', 'source_identity': 'CASE-7'})
+    assert response.status_code == 200, response.text
+    data = response.json()['data']
+    assert len(data['items']) == 1
+    result = data['items'][0]
+    assert (result['case_no'], result['reference_id'], result['title']) == ('CASE-7', 7, '案件群組邀請')
+    assert result['work_area'] == 'groups'
+    assert result['summary'] == '寄送結果尚未確認，請重新核對。'
+    assert result['delivery_status'] == 'uncertain'
+    assert 'must-not-leak' not in response.text
+    assert data['next_cursor'] == 1 and data['total'] is None
+    assert request_log[0].source_aggregate_identity is None
+    assert request_log[0].source_aggregate_identity_prefix == 'CASE-7:'
+    assert request_log[0].latest_group_invitation_per_recipient
+    assert set(request_log[0].statuses) == {
+        LineDeliveryStatus.FAILED, LineDeliveryStatus.RETRYABLE_FAILED,
+        LineDeliveryStatus.PENDING, LineDeliveryStatus.PROCESSING,
+    }
+
+    assert client.get(path, params={'source_type': 'line_order_group_invitation'}).status_code == 422
+    assert client.get(path, params={
+        'source_type': 'line_order_group_invitation', 'source_identity': 'CASE-7:2',
+    }).status_code == 422
+    assert client.get(path, params={
+        'case_no': 'CASE-8', 'source_type': 'line_order_group_invitation', 'source_identity': 'CASE-7',
+    }).status_code == 422
+    monkeypatch.setattr(query, 'has_required_capability', lambda *_: False)
+    assert client.get(path, params={
+        'source_type': 'line_order_group_invitation', 'source_identity': 'CASE-7',
+    }).status_code == 403
+    assert len(request_log) == 1
+
+
+def test_work_status_readback_failure_does_not_hide_group_alert(monkeypatch):
+    from contextlib import nullcontext
+
+    row = SimpleNamespace(
+        task_id=SimpleNamespace(value=7), status=LineDeliveryStatus.FAILED,
+        source_aggregate_type='line_order_group_invitation', source_aggregate_identity='CASE-7:2:invitation',
+    )
+    monkeypatch.setattr(query, 'get_line_delivery_task_admin_application',
+                        lambda: SimpleNamespace(list=lambda *_: SimpleNamespace(items=(row,), total=1)))
+    unit = SimpleNamespace(
+        notification_rules=SimpleNamespace(unresolved_delivery_task_ids=lambda ids: ids),
+        delivery_tasks=SimpleNamespace(get=lambda _: None),
+    )
+    monkeypatch.setattr(query, 'open_line_unit_of_work', lambda: nullcontext(unit))
+    with pytest.raises(HTTPException) as unavailable:
+        query.work_status(
+            source_type=query.NotificationWorkSource.GROUP_INVITATION, source_identity='CASE-7', principal=PRINCIPAL,
+        )
+    assert unavailable.value.status_code == 503
+    assert unavailable.value.detail['error']['retryable']
+
+
+def test_case_work_status_detects_active_failure_before_projection_is_available(monkeypatch):
+    from contextlib import nullcontext
+    from subsystems.line.notification_failure_current_fact import (
+        LineNotificationFailedSourceFact, LineNotificationFailureReason, evaluate_line_notification_failure_current_fact,
+    )
+
+    def read_owner(request):
+        assert request.case_no == 'CASE-7'
+        rows = (LineNotificationFailedSourceFact(7, True, True, ()),) if (
+            request.notification_reason is LineNotificationFailureReason.RECIPIENT_UNAVAILABLE
+        ) else ()
+        return evaluate_line_notification_failure_current_fact(
+            request, rows, owner_version=1, authoritative_complete=True,
+        )
+
+    issue_key = 'ci_' + '7' * 64
+    projection = SimpleNamespace(
+        issue_key=issue_key, last_verified_at=datetime(2026, 11, 28, tzinfo=UTC),
+        candidate=SimpleNamespace(
+            definition_code='LINE-006', subject_identity={'case_no': 'CASE-7', 'notification_reason': 'recipient_unavailable'},
+        ),
+    )
+    projections = []
+    unit = SimpleNamespace(
+        notification_rules=SimpleNamespace(current_failure_fact=read_owner),
+        anomaly_rechecks=SimpleNamespace(list_current=lambda scope: tuple(projections)),
+    )
+    monkeypatch.setattr(query, 'open_line_unit_of_work', lambda: nullcontext(unit))
+    with pytest.raises(HTTPException) as unavailable:
+        query.work_status(case_no='CASE-7', principal=PRINCIPAL)
+    assert unavailable.value.status_code == 503
+    assert unavailable.value.detail['error']['code'] == 'notification_failure_readback_unavailable'
+
+    projections.append(projection)
+    result = query.work_status(case_no='CASE-7', principal=PRINCIPAL).data
+    assert result is not None and result.total == 1
+    item = result.items[0]
+    assert item.failure is not None and item.failure.issue_key == issue_key
+    assert item.case_no == 'CASE-7' and item.source == NotificationSource.NOTIFICATION_FAILURE
 
 
 def test_deposit_missing_details_share_exact_readonly_reason_between_desktop_and_liff(monkeypatch):

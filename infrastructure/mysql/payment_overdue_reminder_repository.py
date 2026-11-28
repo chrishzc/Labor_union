@@ -81,11 +81,11 @@ class MySqlPaymentOverdueReminderRepository:
 
     def last(self, identity):
         with self.connection.cursor() as cursor:
-            cursor.execute('SELECT scheduled_at_utc,processing_status FROM line_delivery_tasks '
+            cursor.execute('SELECT id,scheduled_at_utc,processing_status FROM line_delivery_tasks '
                 'WHERE source_aggregate_type IN (%s,%s,%s,%s) AND source_aggregate_identity=%s ORDER BY id DESC LIMIT 1',
                 (SOURCE_TYPE,CASE_SOURCE_TYPE,'client_payment_initial_reminder','client_payment_automatic_followup',identity))
             row = cursor.fetchone()
-        return LastPaymentReminder(aware_utc(row['scheduled_at_utc']),str(row['processing_status'])) if row else None
+        return LastPaymentReminder(aware_utc(row['scheduled_at_utc']),str(row['processing_status']),int(row['id'])) if row else None
 
     def delivery_is_current(self, task, now):
         payment = self.payment(task.request.source_aggregate_identity,lock=True)

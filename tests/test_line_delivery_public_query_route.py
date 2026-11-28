@@ -363,6 +363,23 @@ def test_provisional_registration_projects_to_bounded_identity_label(
     assert "CASE-secret" not in response.text
 
 
+@pytest.mark.parametrize(("source", "public_type"), [
+    ("manual_client_cancellation_notice", "finance"),
+    ("staff_web_expiry_reminder", "identity"),
+])
+def test_work_surface_delivery_recovery_can_read_supported_source(monkeypatch, source, public_type) -> None:
+    class _ScopedApplication(_Application):
+        def get(self, task_id, actor):
+            record, attempts = super().get(task_id, actor)
+            return replace(record, source_aggregate_type=source), attempts
+
+    response = _client(monkeypatch, _ScopedApplication()).get("/api/v1/line/tasks/7")
+    assert response.status_code == 200
+    assert response.json()["data"]["task"]["source_type"] == public_type
+    assert "CASE-secret" not in response.text
+    assert "U-secret" not in response.text
+
+
 def test_delivery_query_malformed_public_record_fails_closed(monkeypatch) -> None:
     class _MalformedApplication(_Application):
         def list(self, _query, _actor):

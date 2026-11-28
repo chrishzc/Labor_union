@@ -21,6 +21,7 @@ const CandidateInformationDeliverySchema = z.strictObject({
     'sent',
     'manually_confirmed',
     'retryable_failed',
+    'outcome_unknown',
     'failed',
     'cancelled',
   ]),
@@ -41,10 +42,7 @@ const CandidateContactSchema = z.strictObject({
   willingness: z.enum(['pending', 'willing', 'unwilling']),
   reason: z.string().max(500).nullable(),
   latest_willingness_event_id: z.number().int().positive().nullable(),
-  information_changes: z.array(z.strictObject({
-    document: z.string(), section: z.string(), field: z.string(),
-    before: z.string().nullable(), after: z.string().nullable(),
-  })).nullable().optional(),
+  line_recipient_ready: z.boolean().nullable().optional(),
   information: z.strictObject({
     '1': CandidateInformationDeliverySchema.nullable(),
     '2': CandidateInformationDeliverySchema.nullable(),
@@ -220,7 +218,6 @@ export interface CandidateWillingnessCommand {
 
 export interface CandidateContactPoolQueryOptions {
   signal?: AbortSignal;
-  compareSentInformation?: boolean;
 }
 
 function mutationIdentity(): { actor: string; token: string } {
@@ -370,7 +367,7 @@ export const candidateContactPoolClient = {
     const envelope = decodePayload(
       CandidateContactPoolEnvelopeSchema,
       await transport.get(
-        `/api/v1/orders/${encodeURIComponent(canonicalCaseNo)}/candidate-contact-pool${options?.compareSentInformation ? '?compare_sent_information=true' : ''}`,
+        `/api/v1/orders/${encodeURIComponent(canonicalCaseNo)}/candidate-contact-pool`,
         requestOptions,
       ),
     );

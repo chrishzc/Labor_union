@@ -9,27 +9,32 @@ from subsystems.line.delivery_contracts import REPLY_ONLY_WEBHOOK_SOURCE
 
 import json
 import re
-from datetime import datetime
+from dataclasses import replace
+from datetime import datetime, timezone
 from hashlib import sha256
 from typing import Callable
 
 from domains.line.canonical_payload import canonical_line_payload_json
 from domains.line.delivery import (
     LineDeliveryRequest,
+    LineDeliveryStatus,
+    LineDeliveryTaskSnapshot,
     LineMessageKind,
     LineRecipient,
     LineRecipientType,
 )
-from domains.line.identities import LineGroupId, LineSourceType, LineUserId
+from domains.line.identities import LineDeliveryTaskId, LineGroupId, LineSourceType, LineUserId
 from domains.line.order_group import (
     LineGroupInvitationRelay, LineOrderGroupBindingConflict, LineOrderGroupBindingNotFound,
     validate_invitation_url,
 )
+from shared_kernel.fingerprints import fingerprint_payload
 from shared_kernel.identities import (
     ActorContext,
     CorrelationId,
     ExpectedVersion,
     IdempotencyKey,
+    IdempotencyReceipt,
 )
 from subsystems.line.capabilities import (
     LineCapability,
@@ -51,7 +56,8 @@ from subsystems.line.order_group_contracts import (
     DeleteLineOrderGroupHistoryCommand,
     group_binding_reply_key_prefix,
 )
-from subsystems.line.ports import LineAuditIntent
+from subsystems.line.ports import LineAuditIntent, LineUnitOfWorkPort
+from subsystems.line.delivery_admin_contracts import LineDeliveryAdminRecord
 from subsystems.line.delivery_contracts import CancelLineDeliveryTaskCommand
 from subsystems.line.message_configuration import LineMessageConfigurationError
 from subsystems.line.message_copy import message_definition
@@ -380,8 +386,64 @@ class LineOrderGroupApplication:
 
 
 class LineOrderGroupAdminApplication:
-    def __init__(self, unit_of_work_factory) -> None:
+    def __init__(
+        self, unit_of_work_factory, clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ) -> None:
         self._unit_of_work_factory = unit_of_work_factory
+        self._clock = clock
+
+    def resend_invitation(
+        self, case_no: str, original_id: LineDeliveryTaskId, actor: ActorContext,
+    ) -> tuple[LineDeliveryTaskId, LineDeliveryStatus]:
+        require_line_capability(actor, LineCapability.ORDER_GROUP_BIND)
+        retry_key = IdempotencyKey(f"group-invite-resend:{original_id.value}")
+        fingerprint = fingerprint_payload({"case_no": case_no, "original_task_id": original_id.value})
+        with self._unit_of_work_factory() as unit:
+            original = unit.delivery_tasks.get(original_id, lock=True)
+            if (original is None
+                or original.request.source_aggregate_type != "line_order_group_invitation"
+                or original.request.source_aggregate_identity.partition(":")[0] != case_no):
+                raise LineOrderGroupBindingNotFound(case_no)
+
+            receipt = unit.receipts.get(retry_key)
+            if receipt is not None:
+                prefix, _, task_id = receipt.result_reference.partition(":")
+                if receipt.payload_fingerprint != fingerprint or prefix != "group-invite-resend" or not task_id.isdecimal():
+                    raise LineOrderGroupBindingConflict("group_invitation_resend_receipt_conflict")
+                successor = unit.delivery_tasks.get(LineDeliveryTaskId(int(task_id)))
+                if successor is None:
+                    raise LineOrderGroupBindingConflict("group_invitation_resend_receipt_unavailable")
+                return successor.task_id, successor.status
+
+            record = unit.delivery_tasks.get_admin(original_id)
+            request = original.request
+            recipient = request.recipient.identity
+            context = _current_group_invitation_context(unit, original, lock=True)
+            if (record is None or not group_invitation_confirmed_failure(unit, original, record)
+                or request.recipient.recipient_type is not LineRecipientType.USER
+                or not isinstance(recipient, LineUserId)
+                or context is None
+                or unit.delivery_tasks.latest_group_invitation(request.source_aggregate_identity, recipient) != original_id):
+                raise LineOrderGroupBindingConflict("group_invitation_resend_not_current")
+
+            relay, label, version = context
+            correlation_id = CorrelationId(retry_key.value)
+            successor = unit.delivery_tasks.enqueue(replace(
+                _invitation_delivery(relay, recipient, str(original_id.value), self._clock(), label, version, unit),
+                idempotency_key=retry_key, correlation_id=correlation_id,
+            ))
+            unit.delivery_tasks.cancel(CancelLineDeliveryTaskCommand(
+                original_id, actor, IdempotencyKey(f"group-invite-replaced:{original_id.value}"), correlation_id,
+            ))
+            unit.receipts.append(
+                IdempotencyReceipt(retry_key, fingerprint, f"group-invite-resend:{successor.task_id.value}"),
+                result_snapshot={"original_task_id": original_id.value, "task_id": successor.task_id.value},
+            )
+            unit.audit.append(LineAuditIntent(
+                "order_group.invitation_resend", actor.actor_id, "order_group_invitation", str(successor.task_id.value),
+            ))
+            unit.commit()
+            return successor.task_id, successor.status
 
     def unbind(self, command: UnbindLineOrderGroupCommand) -> LineOrderGroupWorkspaceRecord:
         require_line_capability(command.actor, LineCapability.ORDER_GROUP_BIND)
@@ -574,29 +636,62 @@ def _parse_binding(text: str, bind_prefixes: tuple[str, ...] = ("綁定訂單",)
     return args[0], args[1]
 
 
-def group_invitation_delivery_is_current(unit_of_work, task) -> bool:
+def group_invitation_confirmed_failure(
+    unit: LineUnitOfWorkPort, task: LineDeliveryTaskSnapshot, record: LineDeliveryAdminRecord,
+) -> bool:
+    if task.status is not LineDeliveryStatus.FAILED or record.error_code == "line_reply_outcome_uncertain":
+        return False
+    attempts = unit.delivery_tasks.attempts(task.task_id)
+    return bool(attempts) and len(attempts) == task.completed_attempts and all(
+        attempt.provider_message_id is None and attempt.provider_outcome_type in {"rejected", "rate_limited"}
+        for attempt in attempts
+    )
+
+
+def current_group_invitation_delivery(
+    unit_of_work: LineUnitOfWorkPort, task: LineDeliveryTaskSnapshot, *, lock: bool = False,
+) -> bool:
+    """Check the original invitation scope against the current case and recipient."""
+    return _current_group_invitation_context(unit_of_work, task, lock=lock) is not None
+
+
+def _current_group_invitation_context(
+    unit_of_work: LineUnitOfWorkPort, task: LineDeliveryTaskSnapshot, *, lock: bool,
+) -> tuple[LineGroupInvitationRelay, str, int] | None:
+    request = task.request
+    if request.source_aggregate_type != "line_order_group_invitation":
+        return None
+    case_no, separator, _ = request.source_aggregate_identity.partition(":")
+    if not separator:
+        return None
+    try:
+        audience = unit_of_work.order_audiences.get(case_no)
+    except RuntimeError as error:
+        if str(error) not in _SAFE_RUNTIME_ERRORS:
+            raise
+        audience = None
+    settings = unit_of_work.order_groups.get_invitation(case_no, lock=lock)
+    if audience is None or settings is None or not settings.binding.group_id or not settings.invitation_url:
+        return None
+    recipients = tuple(sorted({audience.customer_line_user_id, *audience.staff_line_user_ids}, key=lambda item: item.value))
+    relay = LineGroupInvitationRelay(case_no, settings.binding.group_id, settings.invitation_url, recipients,
+                                    ActorContext("line-group-worker"), request.correlation_id)
+    version = settings.binding.version.value
+    identity = f"{case_no}:{version}:{relay.invitation_fingerprint.value}"
+    if (identity != request.source_aggregate_identity
+            or request.recipient.recipient_type is not LineRecipientType.USER
+            or request.recipient.identity not in recipients):
+        return None
+    label = "媽媽" if request.recipient.identity == audience.customer_line_user_id else "月嫂"
+    return relay, label, version
+
+
+def group_invitation_delivery_is_current(unit_of_work: LineUnitOfWorkPort, task: LineDeliveryTaskSnapshot) -> bool:
     """Suppress queued invitations after URL, group, payment or audience changes."""
     request = task.request
     if request.source_aggregate_type != "line_order_group_invitation":
         return True
-    case_no, separator, _ = request.source_aggregate_identity.partition(":")
-    valid = False
-    if separator:
-        try:
-            audience = unit_of_work.order_audiences.get(case_no)
-        except RuntimeError as error:
-            if str(error) not in _SAFE_RUNTIME_ERRORS:
-                raise
-            audience = None
-        settings = unit_of_work.order_groups.get_invitation(case_no, lock=True)
-        if audience is not None and settings is not None and settings.binding.group_id and settings.invitation_url:
-            recipients = tuple(sorted({audience.customer_line_user_id, *audience.staff_line_user_ids}, key=lambda item: item.value))
-            relay = LineGroupInvitationRelay(case_no, settings.binding.group_id, settings.invitation_url, recipients,
-                                            ActorContext("line-group-worker"), request.correlation_id)
-            identity = f"{case_no}:{settings.binding.version.value}:{relay.invitation_fingerprint.value}"
-            valid = (identity == request.source_aggregate_identity
-                     and request.recipient.recipient_type is LineRecipientType.USER
-                     and request.recipient.identity in recipients)
+    valid = current_group_invitation_delivery(unit_of_work, task, lock=True)
     if not valid:
         unit_of_work.delivery_tasks.cancel(CancelLineDeliveryTaskCommand(
             task.task_id, ActorContext("line-group-worker"),

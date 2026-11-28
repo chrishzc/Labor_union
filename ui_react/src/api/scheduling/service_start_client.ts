@@ -9,6 +9,7 @@ export const serviceStartViewSchema = z.object({ request_id:z.number().int(),cas
   segment_id:z.number().nullable(),order_version:z.number(),version:z.number(),status:z.enum(['awaiting_peers','substitute_required','applied']),
   requested_start_date:z.string().nullable(),selected_staff_id:z.number().nullable(),selected_staff_name:z.string().nullable(),
   willingness:z.enum(['pending','willing','unwilling']).nullable(),invitation_status:z.string().nullable(),joined:z.boolean(),result:resultSchema.nullable(),
+  invitation_blocker:z.enum(['substitute_line_not_bound','service_group_not_ready','deposit_required']).nullable().optional(),
   proposed_start_date:z.string().nullable(),proposed_end_date:z.string().nullable(),
   workflow_kind:z.enum(['service_start','leave','handover']).default('service_start'),
   leave_dates:z.array(z.object({original_date:z.string(),new_date:z.string().nullable()})).default([]),
