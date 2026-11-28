@@ -11,6 +11,11 @@ import { paymentOverdueReminderClient, type CasePaymentReminder } from '../api/l
 import { lastNotification, notificationTime, notificationStatus } from './FinanceCaseNotice';
 
 type Row = { order: OrderSummaryItem; accounting?: CaseAccounting; notices?: CasePaymentReminder[]; timeline?: OrderCoreStageTimeline };
+type Snapshot = { rows: Row[]; unknownScope: number };
+type ListView =
+  | { kind: 'loading'; rows: Row[]; total: number | null }
+  | { kind: 'ready' | 'refreshing'; snapshot: Snapshot }
+  | { kind: 'failed'; snapshot: Snapshot | null };
 type Stage = 'deposit' | 'first' | 'second' | 'scheme';
 const stageLabels = { deposit: '訂金', first: '第一期', second: '第二期', scheme: '設定補助退款方案' };
 const money = (value: number | null | undefined) => value == null ? '待確認' : financeMoney(value);
@@ -41,25 +46,23 @@ export function FinanceCaseList({
   const [subTab, setSubTab] = useState<'ongoing' | 'all'>(initialSubTab);
   const [input, setInput] = useState('');
   const [query, setQuery] = useState('');
-  const [rows, setRows] = useState<Row[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const [view, setView] = useState<ListView>({ kind: 'loading', rows: [], total: null });
   const [stage, setStage] = useState('all');
   const [timing, setTiming] = useState('all');
   const [request, setRequest] = useState(0);
-  const [unknownScope, setUnknownScope] = useState(0);
-  const scopeRef = useRef('');
+  const completed = useRef<{ query: string; snapshot: Snapshot } | null>(null);
+  const rows = view.kind === 'loading' ? view.rows : view.snapshot?.rows ?? [];
+  const loading = view.kind === 'loading' || view.kind === 'refreshing';
+  const stale = view.kind === 'refreshing' || (view.kind === 'failed' && view.snapshot !== null);
+  const unknownScope = view.kind === 'loading' ? 0 : view.snapshot?.unknownScope ?? 0;
   const today = taipeiDate();
 
   useEffect(() => {
-    if (scopeRef.current !== query) {
-      scopeRef.current = query;
-      setRows([]);
-    }
+    const previous = completed.current?.query === query ? completed.current.snapshot : null;
+    if (!previous) completed.current = null;
     const controller = new AbortController();
-    setLoading(true);
-    setError('');
-    setUnknownScope(0);
+    let frame: number | undefined;
+    setView(previous ? { kind: 'refreshing', snapshot: previous } : { kind: 'loading', rows: [], total: null });
     void Promise.all([
       loadAllOrderSummaries(
         (params, options) => ordersQueryClient.getOrderSummaries(params, options),
@@ -71,8 +74,18 @@ export function FinanceCaseList({
       if (controller.signal.aborted) return;
       const byCase = new Map(timelines.items.map(item => [item.case_no, item]));
       const eligible = page.items;
-      setUnknownScope(page.items.filter(order => !byCase.has(order.case_no)).length);
-      const collected: Row[] = new Array(eligible.length);
+      const unknownScope = page.items.filter(order => !byCase.has(order.case_no)).length;
+      const collected: (Row | undefined)[] = new Array(eligible.length);
+      const publishInitial = () => {
+        if (previous || frame !== undefined || controller.signal.aborted) return;
+        frame = window.requestAnimationFrame(() => {
+          frame = undefined;
+          if (!controller.signal.aborted) {
+            setView({ kind: 'loading', rows: collected.filter((row): row is Row => row !== undefined), total: eligible.length });
+          }
+        });
+      };
+      publishInitial();
       let index = 0;
       await Promise.all(Array.from({ length: Math.min(4, eligible.length) }, async () => {
         while (index < eligible.length && !controller.signal.aborted) {
@@ -98,15 +111,25 @@ export function FinanceCaseList({
           } else {
             collected[current] = { order, timeline };
           }
+          publishInitial();
         }
       }));
-      if (!controller.signal.aborted) setRows(collected);
+      if (!controller.signal.aborted) {
+        if (frame !== undefined) window.cancelAnimationFrame(frame);
+        const snapshot = { rows: collected.filter((row): row is Row => row !== undefined), unknownScope };
+        completed.current = { query, snapshot };
+        setView({ kind: 'ready', snapshot });
+      }
     }).catch(() => {
-      if (!controller.signal.aborted) setError('暫時無法讀取案件帳務或案件進度。請按「查詢案件」重試。');
-    }).finally(() => {
-      if (!controller.signal.aborted) setLoading(false);
+      if (!controller.signal.aborted) {
+        if (frame !== undefined) window.cancelAnimationFrame(frame);
+        setView({ kind: 'failed', snapshot: previous });
+      }
     });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      if (frame !== undefined) window.cancelAnimationFrame(frame);
+    };
   }, [query, revision, request]);
 
   const matched = rows.filter(row => {
@@ -193,13 +216,13 @@ export function FinanceCaseList({
         </div>
       </form>
 
-      {loading && <p role="status">正在讀取{subTab === 'ongoing' ? '進行中案件' : '所有案件'}與正式帳務…</p>}
-      {error && <p role="alert">{error}</p>}
+      {loading && <p role="status">{stale ? '正在更新案件與正式帳務，目前顯示上次完整結果，資料尚未更新。' : '正在讀取案件與正式帳務，結果尚未齊全，已讀取的案件可先查閱。'}</p>}
+      {view.kind === 'failed' && <p role="alert">暫時無法讀取案件帳務或案件進度。{stale ? '目前保留上次完整結果，資料尚未更新。' : ''}請按「查詢案件」重試。</p>}
       {!loading && unknownScope > 0 && (
         <p role="status">有 {unknownScope} 案暫時無法確認進度，未列入此清單。請到「待辦看板」核對案件進度。</p>
       )}
 
-      {!error && (
+      {(view.kind !== 'failed' || view.snapshot !== null) && (
         <div
           className="finance-table-container"
           aria-busy={loading}
@@ -298,7 +321,7 @@ export function FinanceCaseList({
               })}
             </tbody>
           </table>
-          {!loading && !shown.length && (
+          {view.kind === 'ready' && !shown.length && (
             <p className="finance-state">
               {subTab === 'ongoing' ? '目前沒有符合條件的進行中案件。' : '目前沒有符合條件的案件。'}
             </p>
@@ -307,7 +330,13 @@ export function FinanceCaseList({
       )}
 
       <div className="finance-row-actions">
-        <span>搜尋範圍共 {matched.length} 案；已顯示全部{subTab === 'ongoing' ? '進行中案件' : '案件'}</span>
+        <span>{view.kind === 'loading'
+          ? `結果尚未齊全，已讀取 ${rows.length} 案${view.total === null ? '' : `，共 ${view.total} 案待核對篩選`}。`
+          : view.kind === 'failed' && !view.snapshot
+          ? '案件尚未讀取完成。'
+          : stale
+          ? `上次完整結果符合篩選共 ${matched.length} 案，資料尚未更新。`
+          : `搜尋範圍共 ${matched.length} 案；已顯示全部${subTab === 'ongoing' ? '進行中案件' : '案件'}`}</span>
       </div>
     </section>
   );
