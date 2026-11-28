@@ -1,0 +1,324 @@
+name: R3 700ab0 isolated UI oracle
+
+on:
+  push:
+    branches:
+      - experiment/pstack-r3-700ab0-ui-oracle
+
+permissions:
+  contents: read
+
+concurrency:
+  group: r3-700ab0-ui-oracle-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ui-oracle:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/experiment/pstack-r3-700ab0-ui-oracle'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CI: 'true'
+      REACT_ADMIN_ARTIFACT_BUILD: '1'
+      CARRIER_SHA: ${{ github.sha }}
+      CARRIER_WORKFLOW_REF: ${{ github.workflow_ref }}
+      CARRIER_WORKFLOW_SHA: ${{ github.workflow_sha }}
+    steps:
+      - name: Checkout exact reviewed candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 700ab0b4e6e57f8590d434b56af3313dd238bb86
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Set up Node 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Install locked frontend dependencies without lifecycle hooks
+        working-directory: ui_react
+        shell: bash
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund > "$RUNNER_TEMP/r3-npm-install.log" 2>&1 || { echo 'Dependency installation failed; target cases are not_run.'; exit 1; }
+      - name: Verify declaration snapshot and run designated positive and negative cases
+        shell: bash
+        run: |
+          node --input-type=module <<'R3_JS'
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import crypto from 'node:crypto';
+          import { spawnSync } from 'node:child_process';
+
+          const manifest = {"candidate": "700ab0b4e6e57f8590d434b56af3313dd238bb86", "base": "b824811496dd86895c6c7b29004d3ad80470f012", "report_sha256": "9bc0be9ffb858d4b73e3bea48ff896f3b5c8301c5faa7fc7c156b45cfd56bddc", "snapshot": {".github/workflows/candidate-pool-frontend.yml": "f241e9e02c071d65e0c88e2ee80934d3bb650f439f22e4a55bb4ba4a1bbe5c90", ".github/workflows/historical-accounting.yml": "ee36560d0d6227c628b73de1c660754989d182ae35237e9293e1915e3b80fd9a", ".github/workflows/import-field-issues.yml": "a328efd5358b8e92f09fd1e87e8876d5bb121b4176f05132de864fc563a16999", ".github/workflows/line-rich-menu.yml": "9076c1ef6187ba20180c3b4ec700e6e59ef65b1bc2b05182f733d6bff52dcd93", ".github/workflows/line-worker-and-delivery.yml": "b5f7696be37870ea84146b7ed0393b4eee8ca8eefc2c7b6f40bf22dfad62bbb5", ".github/workflows/notification-workbench.yml": "617fd44a7918e557cc25ca20734f4cc27b29bb85a91187d9ca688b67798d80a1", ".github/workflows/python-app.yml": "d29b71f9fa19db1082bfcbe871097bbff3a3bbff9df78fe0689366467baef114", ".github/workflows/shared-line-faq.yml": "c74c53134a5d5302c9b70362048c2d5374ec38f2df1d3e4409281f4db0c81968", ".github/workflows/windows-management-routing.yml": "5f68d7fa3cc74d128eec063919958331834b7e42396556d88e7ae2114d707a8f", "ui_react/package.json": "e9e4742bcddb71ce72d236ce01670b3b3c6620e19a6816b88a597354b246d666", "ui_react/package-lock.json": "73217faa1f3b9b16b45bb53f997d83f573acd582aaff3b1117d3a9cfc493974a", "ui_react/vite.config.ts": "6bcb1994298469f4ffeb4ddf29b4fb67b53f0dd8af47e593bad8e22750bcf3a7", "ui_react/src/tests/setup.ts": "1160ed662a2d0dcef196a1c054b46e812d1bb7f7d839edc914ed480b7bda8e22", "ui_react/src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/case_list_loading.test.tsx": "d06c0dfd6882f7f0114b49e2111a4343ab9ef048d17ada7a2c993e42f211a5aa", "ui_react/src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/case_list_transport.test.tsx": "42113b4a69128395b23b5e868e0e8d9b2b75903895078c47e9aaa98c57283611", "ui_react/src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/case_list_fixtures.ts": "f2056d6b567c75eb25efff0521fbcb39671cc16e645d072f9b22b399c822cfe8", "ui_react/src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/workspace.test.tsx": "e3387f42bd99a08a22a6f833c0cab0db175fc5bbd34c818d9c75adab381986b3", "ui_react/src/components/FinanceCaseList.tsx": "cf34bfaafebf1609f84a687a58f2a9cd14122cfbd6b813c2b4dfd33563127d4c", "ui_react/src/api/orders/order_query_client.ts": "fe0e6089c2c34c881a1963e1a1ae75ea1b9dbaffea11d8b2bc2f09ed2456cd5b", "ui_react/src/api/orders/load_all_core_stage_timelines.ts": "578908fa36c947886311da290bda3516862d01e880ba6a213abd71fad02fdef0"}, "registry": {"case_list_loading.test.tsx": ["A1-first-readable exposes settled accounting before the other cases finish without claiming completeness", "A8b keeps visible new facts after two committed notifications overlap and cancelled old accounting still arrives", "A6c-initial distinguishes a failed first load from an empty successful result", "A9 retains owner amounts when only notices fail", "A6b keeps the old full view until both sources and accounting finish, last source summary", "A6b keeps the old full view until both sources and accounting finish, last source stages", "A6c-A6d preserves a readable complete old view after summary-page-2, then replaces only on successful retry", "A6c-A6d preserves a readable complete old view after summary-page-3, then replaces only on successful retry", "A6c-A6d preserves a readable complete old view after stage-page-2, then replaces only on successful retry", "A6c-A6d preserves a readable complete old view after stage-counts, then replaces only on successful retry", "A6c-A6d preserves a readable complete old view after substatus-counts, then replaces only on successful retry", "A6c-A6d preserves a readable complete old view after historical-counts, then replaces only on successful retry", "A6c-A6d preserves a readable complete old view after stage-duplicate, then replaces only on successful retry", "A6c-A6d preserves a readable complete old view after stage-descending, then replaces only on successful retry", "A6c-A6d preserves a readable complete old view after stage-empty-continuation, then replaces only on successful retry", "A6c-A6d preserves a readable complete old view after stage-wrong-cursor, then replaces only on successful retry", "A6c-A6d preserves a readable complete old view after summary-repeated-cursor, then replaces only on successful retry", "A6c-A6d preserves a readable complete old view after summary-wrong-cursor, then replaces only on successful retry"], "case_list_transport.test.tsx": ["A8b-real-client dispatches the same committed query twice and retains new facts after cancelled old HTTP succeeds"], "workspace.test.tsx": ["allows the same query to retry after a failure without changing the search", "keeps missing dates, source failure and zero-net pending cases visible without asserting completion", "filters the complete ongoing scope with six columns and displays all ongoing cases without page limits", "uses the canonical step8 projection without treating service dates as entry evidence", "switches between ongoing cases and all cases tabs in case accounting workspace"]}};
+          const testRoot = "src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/";
+          const candidate = process.cwd();
+          const ui = path.join(candidate, 'ui_react');
+          const root = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'r3-ui-oracle-'));
+          const evidenceReporter = path.join(root, 'runtime-evidence.mjs');
+          const reporterSource = String.raw`
+          import fs from 'node:fs';
+          export default class RuntimeEvidence {
+            endCalls = 0;
+            timeoutCount = 0;
+            parentUnhandledCount = 0;
+            parentUncaughtCount = 0;
+            diagnosticErrorCount = 0;
+            onInit(ctx) {
+              this.ctx = ctx;
+              for (const method of ['error', 'printError']) {
+                const original = ctx.logger[method];
+                if (typeof original !== 'function') throw new Error('missing diagnostic method');
+                ctx.logger[method] = (...args) => {
+                  this.diagnosticErrorCount++;
+                  return Reflect.apply(original, ctx.logger, args);
+                };
+              }
+              process.prependListener('unhandledRejection', () => { this.parentUnhandledCount++; });
+              process.on('uncaughtExceptionMonitor', () => { this.parentUncaughtCount++; });
+              process.once('exit', code => {
+                const finalErrors = ctx.state.getUnhandledErrors();
+                if (!Array.isArray(finalErrors)) throw new Error('missing final unhandled evidence');
+                const evidence = {
+                  schema: 1, version: ctx.version,
+                  label: process.env.R3_EVIDENCE_LABEL, token: process.env.R3_EVIDENCE_TOKEN,
+                  cwd: process.cwd(), reportPath: process.env.R3_JSON_FILE,
+                  exitCode: code, endCalls: this.endCalls, reason: this.reason,
+                  endUnhandledCount: this.endUnhandledCount, finalUnhandledCount: finalErrors.length,
+                  timeoutCount: this.timeoutCount, parentUnhandledCount: this.parentUnhandledCount,
+                  parentUncaughtCount: this.parentUncaughtCount, diagnosticErrorCount: this.diagnosticErrorCount,
+                  files: this.files,
+                };
+                fs.writeFileSync(process.env.R3_EVIDENCE_FILE, JSON.stringify(evidence), {flag: 'wx', mode: 0o600});
+              });
+            }
+            onProcessTimeout() { this.timeoutCount++; }
+            onTestRunEnd(modules, errors, reason) {
+              this.endCalls++;
+              if (!Array.isArray(modules) || !Array.isArray(errors)) throw new Error('missing run-end evidence');
+              this.reason = reason;
+              this.endUnhandledCount = errors.length;
+              this.files = modules.map(module => {
+                const summarize = entity => {
+                  const errors = entity.errors();
+                  if (!Array.isArray(errors)) throw new Error('missing suite error evidence');
+                  return {state: entity.state(), errorCount: errors.length,
+                    failedTests: [...entity.children.allTests()].filter(test => test.result().state === 'failed').length};
+                };
+                return {name: module.moduleId, ...summarize(module),
+                  suites: [...module.children.allSuites()].map(summarize),
+                  tests: [...module.children.allTests()].map(test => ({title: test.name, state: test.result().state}))};
+              });
+            }
+          }
+          `;
+          fs.writeFileSync(evidenceReporter, reporterSource, {flag: 'wx', mode: 0o600});
+          const registry = manifest.registry;
+          const rows = [];
+          class ReceiptError extends Error {}
+          function invariant(condition, id) { if (!condition) throw new ReceiptError(id); }
+          function hash(file) { return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'); }
+          function command(program, args, cwd, label, environment = {}) {
+            const log = fs.openSync(path.join(root, `${label}.raw.log`), 'w', 0o600);
+            try {
+              const result = spawnSync(program, args, {cwd, env: {...process.env, ...environment}, stdio: ['ignore', log, log], timeout: 600000});
+              invariant(!result.error && result.signal === null && Number.isInteger(result.status), `${label}: process incomplete`);
+              return result.status;
+            } finally { fs.closeSync(log); }
+          }
+          function report(file) {
+            invariant(fs.existsSync(file), 'report missing; execution not established');
+            const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+            invariant(parsed && Array.isArray(parsed.testResults), 'invalid Vitest report');
+            invariant(Number.isInteger(parsed.numFailedTests) && parsed.numFailedTests >= 0, 'missing test counters');
+            return parsed;
+          }
+          function cases(result) {
+            return result.testResults.flatMap(suite => {
+              invariant(typeof suite.name === 'string' && Array.isArray(suite.assertionResults), 'invalid suite');
+              return suite.assertionResults.map(item => {
+                invariant(typeof item.title === 'string' && typeof item.status === 'string' && Array.isArray(item.failureMessages) && item.failureMessages.every(message => typeof message === 'string'), 'invalid assertion');
+                return {...item, file: path.basename(suite.name)};
+              });
+            });
+          }
+          function confirmExecution(data, evidence, status, cwd, filenames, output, label, token) {
+            invariant(evidence && evidence.schema === 1 && evidence.version === '4.1.12', 'invalid runtime evidence version');
+            invariant(evidence.label === label && evidence.token === token && evidence.cwd === cwd && evidence.reportPath === output, 'runtime evidence binding mismatch');
+            invariant(evidence.exitCode === status && evidence.endCalls === 1 && ['passed', 'failed'].includes(evidence.reason), 'runtime execution incomplete');
+            for (const key of ['endUnhandledCount', 'finalUnhandledCount', 'timeoutCount', 'parentUnhandledCount', 'parentUncaughtCount', 'diagnosticErrorCount']) {
+              invariant(evidence[key] === 0, 'runtime errors or missing evidence: ' + key);
+            }
+            if (Object.hasOwn(data, 'numRuntimeErrorTestSuites')) invariant(data.numRuntimeErrorTestSuites === 0, 'runtime errors reported');
+            invariant(Array.isArray(evidence.files), 'missing file execution evidence');
+            const expectedFiles = filenames.map(file => path.resolve(cwd, testRoot, file)).sort();
+            for (const files of [data.testResults, evidence.files]) {
+              invariant(files.every(file => typeof file.name === 'string' && path.isAbsolute(file.name)), 'invalid result file path');
+              invariant(JSON.stringify(files.map(file => file.name).sort()) === JSON.stringify(expectedFiles), 'wrong, duplicate or missing result file');
+            }
+            for (const file of data.testResults) {
+              invariant(['passed', 'failed'].includes(file.status) && file.message === '', 'file load/setup error or invalid file result');
+              const observed = evidence.files.find(item => item.name === file.name);
+              invariant(observed.state === file.status && Array.isArray(observed.suites) && Array.isArray(observed.tests), 'file execution mismatch');
+              const assertions = cases({testResults: [file]});
+              invariant(assertions.every(item => ['passed', 'failed', 'skipped', 'todo', 'disabled'].includes(item.status)), 'unknown or unfinished assertion');
+              invariant(new Set(assertions.map(item => item.title)).size === assertions.length, 'duplicate assertion identity');
+              invariant(assertions.every(item => item.status === 'failed' ? item.failureMessages.length > 0 : item.failureMessages.length === 0), 'ambiguous assertion errors');
+              const identities = assertions.map(item => JSON.stringify([item.title, ['todo', 'disabled'].includes(item.status) ? 'skipped' : item.status])).sort();
+              const observedIdentities = observed.tests.map(item => JSON.stringify([item.title, item.state])).sort();
+              invariant(JSON.stringify(identities) === JSON.stringify(observedIdentities), 'JSON and reporter case mismatch');
+              for (const suite of [observed, ...observed.suites]) {
+                invariant(suite.errorCount === 0 && ['passed', 'failed', 'skipped'].includes(suite.state), 'suite load/setup error or incomplete suite');
+                invariant(Number.isInteger(suite.failedTests) && suite.failedTests >= 0, 'missing suite failure attribution');
+                invariant(suite.state === 'failed' ? suite.failedTests > 0 : suite.failedTests === 0, 'unexplained suite failure');
+              }
+              invariant(observed.failedTests === assertions.filter(item => item.status === 'failed').length, 'file failure attribution mismatch');
+            }
+            invariant(data.numFailedTests === cases(data).filter(item => item.status === 'failed').length, 'failed test counter mismatch');
+            return {...data, execution: evidence};
+          }
+          function expectedKeys(selected = registry) {
+            return Object.entries(selected).flatMap(([file, titles]) => titles.map(title => `${file}::${title}`));
+          }
+          function actualKeys(results) {
+            return results.flatMap(cases).filter(item => item.status === 'passed').map(item => `${item.file}::${item.title}`);
+          }
+          function confirmPositive(results, selected = registry) {
+            invariant(results.every(value => value.success === true && value.numFailedTests === 0 && value.execution.exitCode === 0 && value.execution.reason === 'passed' && value.testResults.every(file => file.status === 'passed')), 'positive execution failed or runtime errors reported');
+            invariant(results.flatMap(cases).every(item => ['passed', 'skipped', 'todo', 'disabled'].includes(item.status)), 'unexpected positive status');
+            const expected = expectedKeys(selected).sort();
+            const actual = actualKeys(results).sort();
+            invariant(JSON.stringify(actual) === JSON.stringify(expected), 'required test ID mismatch, duplicate or omission');
+          }
+          function confirmNegative(result, mutant) {
+            const assertions = cases(result.data);
+            const failures = assertions.filter(item => item.status === 'failed');
+            invariant(result.status === 1 && result.data.success === false && result.data.numFailedTests === 1 && result.data.execution.reason === 'failed' && result.data.testResults.length === 1 && result.data.testResults[0].status === 'failed' && failures.length === 1, `${mutant.id}: not one assertion failure without runtime errors`);
+            invariant(assertions.filter(item => !['skipped', 'todo', 'disabled'].includes(item.status)).length === 1, `${mutant.id}: wrong selected count`);
+            const failure = failures[0];
+            invariant(failure.file === mutant.testFile && failure.title === mutant.title, `${mutant.id}: wrong failed test`);
+            invariant(failure.failureMessages.length === 1, `${mutant.id}: ambiguous multiple assertion errors`);
+            const message = failure.failureMessages.join('\n').replace(/\u001b\[[0-9;]*m/g, '');
+            invariant(message.includes(mutant.testFile + ':' + mutant.line + ':') && message.includes(mutant.signature), `${mutant.id}: designated assertion not reached`);
+            if (mutant.id === 'N1') invariant(!message.includes('case_list_transport.test.tsx:103:'), 'N1: failed before Rnew');
+          }
+          function regex(title) { return '(?:^| )' + Array.from(title, char => '^$.*+?()[]{}|'.includes(char) || char.charCodeAt(0) === 92 ? String.fromCharCode(92) + char : char).join('') + '$'; }
+          function runFiles(cwd, filenames, label, filter) {
+            const output = path.join(root, `${label}.json`);
+            const args = ['test', '--', '--reporter=json', `--reporter=${evidenceReporter}`, `--outputFile.json=${output}`, '--maxWorkers=1', ...filenames.map(file => testRoot + file)];
+            if (filter) args.push('-t', filter);
+            const proofFile = path.join(root, `${label}.runtime.json`);
+            const token = crypto.randomBytes(16).toString('hex');
+            const status = command('npm', args, cwd, label, {R3_EVIDENCE_FILE: proofFile, R3_JSON_FILE: output, R3_EVIDENCE_LABEL: label, R3_EVIDENCE_TOKEN: token});
+            invariant(fs.existsSync(proofFile), 'runtime evidence missing; execution not established');
+            const evidence = JSON.parse(fs.readFileSync(proofFile, 'utf8'));
+            return {status, data: confirmExecution(report(output), evidence, status, cwd, filenames, output, label, token)};
+          }
+          function positive(cwd, label, omitTransport = false) {
+            const first = runFiles(cwd, omitTransport ? ['case_list_loading.test.tsx'] : ['case_list_loading.test.tsx', 'case_list_transport.test.tsx'], label + '-list');
+            const second = runFiles(cwd, ['workspace.test.tsx'], label + '-workspace', registry['workspace.test.tsx'].map(regex).join('|'));
+            invariant(first.status === 0 && second.status === 0, `${label}: Vitest did not succeed`);
+            return [first.data, second.data];
+          }
+          function fresh(id) {
+            const directory = path.join(root, id);
+            fs.mkdirSync(directory);
+            const archive = path.join(root, `${id}.tar`);
+            const fd = fs.openSync(archive, 'w', 0o600);
+            try {
+              const result = spawnSync('git', ['archive', manifest.candidate, 'ui_react'], {cwd: candidate, stdio: ['ignore', fd, 'pipe']});
+              invariant(result.status === 0, `${id}: archive failed`);
+            } finally { fs.closeSync(fd); }
+            invariant(command('tar', ['-xf', archive, '-C', directory], candidate, id + '-extract') === 0, `${id}: extract failed`);
+            fs.symlinkSync(path.join(ui, 'node_modules'), path.join(directory, 'ui_react/node_modules'), 'dir');
+            return path.join(directory, 'ui_react');
+          }
+          const mutants = [
+            {
+              id: 'N1', file: 'src/api/orders/order_query_client.ts',
+              before: `  if (resolvedOptions.signal) {\n    return readResolved(\n      '/api/v1/orders/summaries',\n      OrderSummaryPageSchema,\n      resolvedOptions,\n      undefined,\n      queryParams\n    );\n  }`,
+              after: `  if (resolvedOptions.signal) {\n    const key = 'pending-signal:' + summaryFlightKey(resolvedOptions, queryParams);\n    const existing = summaryFlights.get(key);\n    if (existing) return existing;\n    const pending = readResolved(\n      '/api/v1/orders/summaries',\n      OrderSummaryPageSchema,\n      resolvedOptions,\n      undefined,\n      queryParams\n    );\n    summaryFlights.set(key, pending);\n    const clear = () => {\n      if (summaryFlights.get(key) === pending) summaryFlights.delete(key);\n    };\n    void pending.then(clear, clear);\n    return pending;\n  }`,
+              testFile: 'case_list_transport.test.tsx', title: registry['case_list_transport.test.tsx'][0],
+              line: 119, signature: 'length of 1',
+            },
+            {
+              id: 'N2', file: 'src/components/FinanceCaseList.tsx',
+              before: `      if (!controller.signal.aborted) {\n        if (frame !== undefined) window.cancelAnimationFrame(frame);\n        const snapshot =`,
+              after: `      {\n        if (frame !== undefined) window.cancelAnimationFrame(frame);\n        const snapshot =`,
+              testFile: 'case_list_loading.test.tsx', title: registry['case_list_loading.test.tsx'].find(name => name.startsWith('A8b ')),
+              line: 58, signature: '201',
+            },
+            {
+              id: 'N3', file: 'src/api/orders/order_query_client.ts',
+              before: 'page.items.length === 0 || seenCursors.has(nextCursor) || (lastCursor !== undefined && nextCursor <= lastCursor)',
+              after: 'page.items.length === 0',
+              testFile: 'case_list_loading.test.tsx', title: registry['case_list_loading.test.tsx'].find(name => name.includes('after summary-repeated-cursor,')),
+              line: 268, signature: 'alert',
+            },
+            {
+              id: 'N4', file: 'src/api/orders/load_all_core_stage_timelines.ts',
+              before: 'page.items.length === 0 || page.next_cursor !== page.items.at(-1)?.case_no',
+              after: 'page.items.length === 0',
+              testFile: 'case_list_loading.test.tsx', title: registry['case_list_loading.test.tsx'].find(name => name.includes('after stage-wrong-cursor,')),
+              line: 268, signature: 'alert',
+            },
+            {
+              id: 'N5', file: 'src/components/FinanceCaseList.tsx',
+              before: "view.kind === 'ready' && !shown.length && (",
+              after: '!shown.length && (',
+              testFile: 'case_list_loading.test.tsx', title: registry['case_list_loading.test.tsx'].find(name => name.startsWith('A1-first-readable ')),
+              line: 89, signature: 'not to contain element',
+            },
+          ];
+          try {
+            const head = spawnSync('git', ['rev-parse', 'HEAD'], {encoding: 'utf8'});
+            invariant(head.status === 0 && head.stdout.trim() === manifest.candidate, 'checkout mismatch');
+            for (const [file, digest] of Object.entries(manifest.snapshot)) invariant(hash(path.join(candidate, file)) === digest, 'snapshot mismatch: ' + file);
+            const provenance = {candidate: manifest.candidate, base: manifest.base, actualCheckout: head.stdout.trim(), carrier: process.env.CARRIER_SHA, workflow: process.env.CARRIER_WORKFLOW_REF, workflowSha: process.env.CARRIER_WORKFLOW_SHA, run: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT, job: process.env.GITHUB_JOB, ref: process.env.GITHUB_REF, event: process.env.GITHUB_EVENT_NAME};
+            console.log(JSON.stringify({declarationSnapshot: manifest, provenance}));
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '```json\n' + JSON.stringify(provenance, null, 2) + '\n```\n');
+            confirmPositive(positive(ui, 'P0'));
+            for (const key of expectedKeys()) rows.push({case: key, scenario: 'P0', result: 'passed'});
+            rows.push({case: 'P0', result: 'passed', required: 24});
+            let accepted = true;
+            for (const mutant of mutants) {
+              try {
+                invariant(typeof mutant.title === 'string', `${mutant.id}: target ID unresolved`);
+                const directory = fresh(mutant.id);
+                const target = path.join(directory, mutant.file);
+                const original = fs.readFileSync(target, 'utf8');
+                invariant(original.split(mutant.before).length === 2, `${mutant.id}: anchor not unique`);
+                fs.writeFileSync(target, original.replace(mutant.before, mutant.after));
+                for (const file of Object.keys(registry)) invariant(hash(path.join(directory, testRoot, file)) === manifest.snapshot['ui_react/' + testRoot + file], `${mutant.id}: oracle changed`);
+                const result = runFiles(directory, [mutant.testFile], mutant.id, regex(mutant.title));
+                confirmNegative(result, mutant);
+                rows.push({case: mutant.id, status: 'passed', result: 'designated_fault_detected', observedTestResult: 'failed', test: mutant.title, assertionLine: mutant.line, sourceSha256: hash(target)});
+              } catch (error) {
+                accepted = false;
+                rows.push({case: mutant.id, status: 'failed', result: 'failed_or_inconclusive', gate: error instanceof ReceiptError ? error.message : 'process_or_report_exception', required: 'Diagnose under a separately approved CI step; raw runner evidence is deleted and no process failure counts as a detected fault.'});
+              }
+            }
+            try {
+              const results = positive(fresh('S1'), 'S1', true);
+              const selected = {...registry};
+              delete selected['case_list_transport.test.tsx'];
+              confirmPositive(results, selected);
+              const actual = new Set(actualKeys(results));
+              const missing = expectedKeys().filter(key => !actual.has(key));
+              invariant(missing.length === 1 && missing[0] === 'case_list_transport.test.tsx::' + registry['case_list_transport.test.tsx'][0], 'S1: wrong omission');
+              let rejected = false;
+              try { confirmPositive(results); } catch { rejected = true; }
+              invariant(rejected, 'S1: complete receipt accepted omission');
+              rows.push({case: 'S1', status: 'passed', result: 'green_run_omission_detected', observedTestResult: 'passed', completeReceiptRejected: true, missing});
+            } catch (error) { accepted = false; rows.push({case: 'S1', status: 'failed', result: 'failed_or_inconclusive', gate: error instanceof ReceiptError ? error.message : 'process_or_report_exception'}); }
+            invariant(accepted, 'negative evidence incomplete');
+          } catch (error) {
+            process.exitCode = 1;
+            rows.push({case: 'acceptance', result: 'failed_or_incomplete', gate: error instanceof ReceiptError ? error.message : 'process_or_report_exception', note: 'P0 without an accepted receipt is UNKNOWN. Negative cases not attempted remain not_run. No raw test output is published.'});
+          } finally {
+            for (const id of ['P0', 'N1', 'N2', 'N3', 'N4', 'N5', 'S1']) {
+              if (!rows.some(row => row.case === id)) rows.push({case: id, result: id === 'P0' ? 'UNKNOWN' : 'not_run'});
+            }
+            for (const row of rows) console.log(JSON.stringify(row));
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '```json\n' + JSON.stringify(rows, null, 2) + '\n```\n');
+            fs.rmSync(root, {recursive: true, force: true});
+          }
+          R3_JS
