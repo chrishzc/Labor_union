@@ -101,7 +101,8 @@ def test_candidate_information_flow_preview_renders_three_images_and_one_shared_
     assert [button.text for button in reply.children[-1].children] == ["可以接案", "無法接案"]
 
 
-def test_render_uses_selected_facts_and_ephemeral_copy_without_saving():
+def test_render_uses_selected_facts_and_ephemeral_copy_without_saving(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
     configuration = Configuration(variables=("case_no",))
     result = app(configuration).render("notice", "選擇案件 {case_no}", "CASE-1", None, actor())
     assert result.text == "選擇案件 CASE-1"
