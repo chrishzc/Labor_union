@@ -223,6 +223,14 @@ def test_matching_schedule_sources_project_to_bounded_matching_label(
     source_aggregate_type: str,
     expected_type: str,
 ) -> None:
+    case_reads: list[tuple[int, str]] = []
+
+    def case_for_information_delivery(task_id: int, source_identity: str) -> str:
+        case_reads.append((task_id, source_identity))
+        return '115000999'
+
+    monkeypatch.setattr(line_tasks, 'case_for_information_delivery', case_for_information_delivery)
+
     class _MatchingApplication(_Application):
         def list(self, _query, _actor):
             record = replace(_record(), source_aggregate_type=source_aggregate_type)
@@ -241,12 +249,22 @@ def test_matching_schedule_sources_project_to_bounded_matching_label(
     assert "U-secret" not in response.text
     assert "CASE-secret" not in response.text
     assert "provider-secret" not in response.text
-    detail=client.get('/api/v1/line/tasks/7')
-    assert detail.status_code==200 and detail.json()['data']['task']['source_type']==expected_type
+    assert case_reads == []
+    detail = client.get('/api/v1/line/tasks/7')
+    assert detail.status_code == 200
+    data = detail.json()['data']
+    assert data['task']['source_type'] == expected_type
+    if source_aggregate_type == 'candidate_weekly_service_information':
+        assert case_reads == [(7, 'CASE-secret')]
+        assert data['candidate_case_no'] == '115000999'
+        assert data['retry_allowed'] is False
+    else:
+        assert case_reads == []
+        assert data['candidate_case_no'] is None
     if source_aggregate_type in (
         'line_webhook_reply', 'manual_client_payment_receipt', 'client_deposit_settled', 'client_second_payment_settled',
     ):
-        assert detail.json()['data']['retry_allowed'] is False
+        assert data['retry_allowed'] is False
 
 
 @pytest.mark.parametrize('category,required,excluded',[
