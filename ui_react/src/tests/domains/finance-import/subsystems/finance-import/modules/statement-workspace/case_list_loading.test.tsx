@@ -6,12 +6,7 @@ import { financeAccountingClient, type CaseAccounting } from '../../../../../../
 import { paymentOverdueReminderClient } from '../../../../../../../api/line_order_groups/payment_overdue_reminder_client';
 import { ordersQueryClient } from '../../../../../../../api/orders/order_query_client';
 import { orderCoreStageProjectionClient } from '../../../../../../../api/orders/order_core_stage_projection_client';
-import {
-  CORE_STAGE_CODES,
-  SUBSTATUS_BY_STAGE_STATUS,
-  OrderCoreStageTimelinePageSchema,
-  type OrderCoreStageTimelinePage,
-} from '../../../../../../../api/orders/order_core_stage_projection_schemas';
+import type { OrderCoreStageTimelinePage } from '../../../../../../../api/orders/order_core_stage_projection_schemas';
 import { notifyCaseAccountingChanged, subscribeCaseAccountingChanges } from '../../../../../../../api/shared/case_accounting_changes';
 
 vi.mock('../../../../../../../api/orders/order_query_client', async importOriginal => ({
@@ -28,65 +23,12 @@ vi.mock('../../../../../../../api/line_order_groups/payment_overdue_reminder_cli
   paymentOverdueReminderClient: { case: vi.fn() },
 }));
 
-type SummaryPage = Awaited<ReturnType<typeof ordersQueryClient.getOrderSummaries>>;
-type Version = 'v' | 'old' | 'new';
+import {
+  accounting, cases, deferred, firstCase, lastCase, stagePage, summaryPage,
+  type SummaryPage, type Version,
+} from './case_list_fixtures';
+
 type Source = 'summary' | 'stages';
-const cases = Array.from({ length: 201 }, (_, index) => `CASE-${String(index + 1).padStart(3, '0')}`);
-const lastCase = 'CASE-201';
-const firstCase = 'CASE-001';
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>(done => { resolve = done; });
-  return { promise, resolve };
-}
-
-function summaryPage(items: string[], version: Version, next_cursor: string | null = null): SummaryPage {
-  return {
-    items: items.map(case_no => ({
-      case_no, client_name: version === 'new' ? '合成新版客戶' : '合成舊版客戶', order_status: '訂單成立',
-      staff_name: null, identity_status: null, start_date: null, end_date: null,
-      actual_start_date: null, actual_end_date: null, service_days: null, total_employer_self_pay_payable: null,
-    })),
-    next_cursor, etag: 'a'.repeat(64),
-  };
-}
-
-function stagePage(items: string[], version: Version, next_cursor: string | null = null): OrderCoreStageTimelinePage {
-  const newCount = version === 'new' ? 201 : 200;
-  return OrderCoreStageTimelinePageSchema.parse({
-    items: items.map(case_no => {
-      const current = case_no === lastCase && version !== 'new' ? 7 : 8;
-      return {
-        case_no, base_revision: version === 'new' ? 1 : 0, lifecycle_status: '訂單成立', branch_type: 'normal',
-        current_core_stage_code: current === 7 ? 'external_signing_completion' : 'deposit_settlement',
-        current_core_stage_ordinal: current, historical_current_owner_stage_code: null, historical_current_owner_stage_ordinal: null,
-        source_projection_digest: 'b'.repeat(64),
-        core_stages: CORE_STAGE_CODES.map((code, index) => {
-          const status = index + 1 < current ? 'completed' : index + 1 === current ? 'in_progress' : 'not_started';
-          return {
-            ordinal: index + 1, code, label: code, owner: 'Synthetic owner', status,
-            substatus_code: SUBSTATUS_BY_STAGE_STATUS[code][status],
-            source: { owner: 'Synthetic owner', identity: case_no, version: version === 'new' ? 1 : 0 },
-            occurred_at: null, blockers: [], warnings: [], available_read_actions: [], availability_reason: null,
-          };
-        }),
-      };
-    }),
-    stage_counts: Object.fromEntries(CORE_STAGE_CODES.map(code => [code, code === 'deposit_settlement' ? newCount : code === 'external_signing_completion' ? 201 - newCount : 0])),
-    substatus_counts: {}, historical_lifecycle_counts: { unserved: 0, in_service: 0, service_completed: 0, accounting_completed: 0 },
-    next_cursor, etag: 'b'.repeat(64),
-  });
-}
-
-function accounting(case_no: string): CaseAccounting {
-  return {
-    case_no, client_name: '合成客戶', receivable_ntd: 6000, received_ntd: 0, payable_ntd: null, paid_ntd: null,
-    staff_receivable_ntd: 12000, pending_warning_count: 0, client_items: [], staff_items: [], transactions: [], warnings: [],
-    ongoing_completed: false,
-    collection_progress: { stage: 'deposit', sources_complete: true, expected_ntd: 6000, received_ntd: 0, remaining_ntd: 6000, due_date: '2099-11-05' },
-  };
-}
 
 function NotifiedList() {
   const [revision, setRevision] = useState(0);
@@ -135,11 +77,31 @@ describe('案件列表初載及完整刷新', () => {
     const initialCases = cases.slice(0, 5);
     const held = initialCases.slice(1).map(caseNo => ({ caseNo, result: deferred<CaseAccounting>() }));
     const onCase = vi.fn();
-    vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValue(summaryPage(initialCases, 'v'));
-    vi.mocked(orderCoreStageProjectionClient.getCoreStageTimelines).mockResolvedValue(stagePage(initialCases, 'v'));
-    vi.mocked(financeAccountingClient.query).mockImplementation(caseNo => held.find(item => item.caseNo === caseNo)?.result.promise ?? Promise.resolve(accounting(caseNo)));
+    const summaries = deferred<SummaryPage>();
+    const timelines = deferred<OrderCoreStageTimelinePage>();
+    const firstAccounting = deferred<CaseAccounting>();
+    vi.mocked(ordersQueryClient.getOrderSummaries).mockReturnValue(summaries.promise);
+    vi.mocked(orderCoreStageProjectionClient.getCoreStageTimelines).mockReturnValue(timelines.promise);
+    vi.mocked(financeAccountingClient.query).mockImplementation(caseNo =>
+      held.find(item => item.caseNo === caseNo)?.result.promise ?? firstAccounting.promise);
+    const expectIncomplete = (count: number) => {
+      expect(screen.getByText(new RegExp(`結果尚未齊全，已讀取 ${count} 案`))).toBeInTheDocument();
+      expect(screen.queryByText('目前沒有符合條件的進行中案件。')).not.toBeInTheDocument();
+      expect(screen.queryByText(/已顯示全部/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/搜尋範圍共/)).not.toBeInTheDocument();
+    };
     render(<FinanceCaseList onCase={onCase} />);
     expect(screen.getByPlaceholderText('案件編號、客戶或月嫂')).toBeInTheDocument();
+    expectIncomplete(0);
+    expect(screen.getAllByRole('row')).toHaveLength(1);
+    await act(async () => {
+      summaries.resolve(summaryPage(initialCases, 'v'));
+      timelines.resolve(stagePage(initialCases, 'v'));
+    });
+    await waitFor(() => expect(financeAccountingClient.query).toHaveBeenCalledTimes(4));
+    expectIncomplete(0);
+    expect(screen.getAllByRole('row')).toHaveLength(1);
+    await act(async () => firstAccounting.resolve(accounting(firstCase)));
     const open = await screen.findByRole('button', { name: firstCase });
     expect(screen.getByRole('row', { name: new RegExp(firstCase) })).toHaveTextContent('12,000');
     expect(screen.getByText(/結果尚未齊全，已讀取 1 案/)).toBeInTheDocument();
@@ -147,7 +109,23 @@ describe('案件列表初載及完整刷新', () => {
     expect(screen.queryByText('目前沒有符合條件的進行中案件。')).not.toBeInTheDocument();
     fireEvent.click(open);
     expect(onCase).toHaveBeenCalledWith(firstCase);
-    await act(async () => { held.forEach(item => item.result.resolve(accounting(item.caseNo))); });
+    const stageFilter = screen.getByLabelText('目前階段');
+    fireEvent.change(stageFilter, { target: { value: 'first' } });
+    expectIncomplete(1);
+    expect(screen.getAllByRole('row')).toHaveLength(1);
+    await act(async () => held[0].result.resolve({
+      ...accounting(held[0].caseNo),
+      collection_progress: { stage: 'first', sources_complete: true, expected_ntd: 6000, received_ntd: 0, remaining_ntd: 6000, due_date: '2099-11-05' },
+    }));
+    expect(await screen.findByRole('button', { name: held[0].caseNo })).toBeInTheDocument();
+    expectIncomplete(2);
+    await act(async () => { held.slice(1).forEach(item => item.result.resolve(accounting(item.caseNo))); });
+    await screen.findByText(/搜尋範圍共 1 案/);
+    fireEvent.change(stageFilter, { target: { value: 'second' } });
+    expect(screen.getByText('目前沒有符合條件的進行中案件。')).toBeInTheDocument();
+    expect(screen.getByText(/搜尋範圍共 0 案；已顯示全部/)).toBeInTheDocument();
+    expect(screen.queryByText(/結果尚未齊全/)).not.toBeInTheDocument();
+    fireEvent.change(stageFilter, { target: { value: 'all' } });
     await screen.findByText(/搜尋範圍共 5 案/);
     expect(screen.getByRole('button', { name: initialCases[4] })).toBeInTheDocument();
   });
@@ -260,16 +238,21 @@ describe('案件列表初載及完整刷新', () => {
     render(<NotifiedList />);
     await screen.findByText(/搜尋範圍共 200 案/);
     queries.update('new');
+    let repeatedSummaryDelivered = false;
     vi.mocked(ordersQueryClient.getOrderSummaries).mockImplementation(async (params, options) => {
       if (fault === 'summary-page-2' && params?.after_case_no === cases[99]) throw new Error('Synthetic page failure');
       if (fault === 'summary-page-3' && params?.after_case_no === cases[199]) throw new Error('Synthetic page failure');
       const page = await summary(params, options);
-      if (params?.after_case_no === cases[99] && fault === 'summary-repeated-cursor') return { ...page, next_cursor: cases[99] };
+      if (params?.after_case_no === cases[99] && fault === 'summary-repeated-cursor' && !repeatedSummaryDelivered) {
+        repeatedSummaryDelivered = true;
+        return summaryPage([cases[99]], 'new', cases[99]);
+      }
       if (params?.after_case_no === cases[99] && fault === 'summary-wrong-cursor') return { ...page, next_cursor: cases[198] };
       return page;
     });
     vi.mocked(orderCoreStageProjectionClient.getCoreStageTimelines).mockImplementation(async (params, options) => {
       if (fault === 'stage-page-2' && params?.after_case_no) throw new Error('Synthetic page failure');
+      if (fault === 'stage-wrong-cursor' && params?.after_case_no === 'CASE-202') return stagePage([], 'new');
       const page = await stages(params, options);
       if (!params?.after_case_no) return page;
       if (fault === 'stage-counts') return { ...page, stage_counts: { ...page.stage_counts, deposit_settlement: 200 } };

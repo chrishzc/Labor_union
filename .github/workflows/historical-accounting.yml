@@ -334,5 +334,17 @@ jobs:
           src/tests/domains/client-finance/subsystems/client-finance/modules/pricing-configuration/accounting_parameters_components.test.tsx
           src/tests/domains/clients/subsystems/client-profile/modules/profile-change/client_registry_accounting_summary.test.tsx
           src/tests/domains/clients/subsystems/client-profile/modules/profile-change/client_registry_page.test.tsx
+      - name: Verify finance case loading and real-client refresh
+        run: >-
+          npm test --
+          src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/case_list_loading.test.tsx
+          src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/case_list_transport.test.tsx
+          --reporter=verbose
+      - name: Verify existing finance case list regressions
+        run: >-
+          npm test --
+          src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/workspace.test.tsx
+          -t '(?:^| )(allows the same query to retry after a failure without changing the search|keeps missing dates, source failure and zero-net pending cases visible without asserting completion|filters the complete ongoing scope with six columns and displays all ongoing cases without page limits|uses the canonical step8 projection without treating service dates as entry evidence|switches between ongoing cases and all cases tabs in case accounting workspace)$'
+          --reporter=verbose
       - run: npm run lint
       - run: npm run build
