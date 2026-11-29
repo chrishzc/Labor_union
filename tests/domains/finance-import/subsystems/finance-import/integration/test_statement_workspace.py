@@ -539,8 +539,8 @@ def test_batched_client_receivables_keep_historical_recovery_in_ongoing_membersh
             "obligation_type": "adjustment",
             "direction": "receivable_from_client",
             "due_date": "2026-11-01",
-            "status": "open",
-            "amount_due_ntd": 30,
+            "status": "settled",
+            "amount_due_ntd": 0,
             "projection_version": 1,
             "after_amount_ntd": 30,
             "source_event_identity": f"source:adjustment:{case_no}",
@@ -636,6 +636,9 @@ def test_batched_client_receivables_keep_historical_recovery_in_ongoing_membersh
     closed_items = (*stage_items["CASE-CLOSED"], *projected["CASE-CLOSED"])
     assert len(projected["CASE-OPEN"]) == len(projected["CASE-CLOSED"]) == 2
     assert projected["CASE-OPEN"][0].obligation_type == "adjustment"
+    for case_no in cases:
+        adjustment = projected[case_no][0]
+        assert (adjustment.expected_ntd, adjustment.actual_ntd, adjustment.remaining_ntd) == (30, 30, 0)
     assert all(item.payment_stage is None for item in projected["CASE-OPEN"])
     assert not {item.identity for item in stage_items["CASE-OPEN"]} & {
         item.identity for item in projected["CASE-OPEN"]
