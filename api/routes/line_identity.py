@@ -10,8 +10,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pymysql import MySQLError
 
 from api.dependencies.admin_auth import (
     admin_actor_context,
@@ -49,6 +51,8 @@ from api.schemas.line_identity import (
     LineIdentityFlowValidationRequest,
     LineIdentityFlowValidationResponse,
     LineIdentityPreviewResponse,
+    LineIdentityReviewStatusRequest,
+    LineIdentityReviewStatusResponse,
     LineIdentityRuntimeConfigResponse,
     ProvisionalRegistrationRequest,
     ProvisionalRegistrationPreviewRequest,
@@ -63,6 +67,7 @@ from domains.case_import.provisional_registration import (
 )
 from api.schemas.line_identity_management import LineIdentityBindingActionRequest
 from domains.line.identities import LineIdentityFlowId, LineReviewRequestId, LineUserId
+from domains.line.identity_binding import LineBindingSubjectType
 from domains.line.identity_flow import LineIdentityFlowPurpose
 from domains.line.review import LineReviewDecision, LineReviewStatus, LineReviewType
 from infrastructure.line.liff_token_verifier import (
@@ -109,6 +114,8 @@ page_router = APIRouter(tags=["LINE Identity"])
 _IDENTITY_PAGE = Path(__file__).resolve().parents[2] / "line" / "static" / "identity.html"
 _GATEWAY_PAGE = Path(__file__).resolve().parents[2] / "line" / "static" / "gateway.html"
 _BIND_PAGE = Path(__file__).resolve().parents[2] / "line" / "static" / "bind.html"
+_IDENTITY_REVIEW_SCRIPT = _IDENTITY_PAGE.with_name("identity_review_status.js")
+_IDENTITY_REVIEW_SCRIPT_TAG = '<script src="/static/identity_review_status.js"></script>'
 _REGISTRATION_PAGE = Path(__file__).resolve().parents[2] / "line" / "static" / "register.html"
 _STAFF_ORDERS_PAGE = Path(__file__).resolve().parents[2] / "line" / "static" / "staff_order_search.html"
 _STAFF_SCHEDULE_PAGE = Path(__file__).resolve().parents[2] / "line" / "static" / "staff_schedule.html"
@@ -118,12 +125,22 @@ _STAFF_WEB_PROFILE_PAGE = _STAFF_PROFILE_UPDATE_PAGE.with_name("staff_web_profil
 
 
 _NO_CACHE_HEADERS = {"Cache-Control": "no-cache, no-store, must-revalidate"}
+_LIFF_BEARER = HTTPBearer(auto_error=False)
+
+
+def _identity_binding_page(path: Path) -> HTMLResponse:
+    html = path.read_text(encoding="utf-8")
+    script = _IDENTITY_REVIEW_SCRIPT.read_text(encoding="utf-8")
+    return HTMLResponse(
+        html.replace(_IDENTITY_REVIEW_SCRIPT_TAG, f"<script>\n{script}\n</script>", 1),
+        headers=_NO_CACHE_HEADERS,
+    )
 
 
 @page_router.get("/line-identity/", include_in_schema=False)
 @page_router.get("/line-identity")
 def identity_page():
-    return FileResponse(_IDENTITY_PAGE, headers=_NO_CACHE_HEADERS)
+    return _identity_binding_page(_IDENTITY_PAGE)
 
 
 @page_router.get("/line-gateway")
@@ -133,7 +150,7 @@ def gateway_page():
 
 @page_router.get("/line-bind")
 def bind_page():
-    return FileResponse(_BIND_PAGE, headers=_NO_CACHE_HEADERS)
+    return _identity_binding_page(_BIND_PAGE)
 
 
 @page_router.get("/line-registration")
@@ -143,7 +160,6 @@ def registration_page():
 
 @page_router.get("/line-non-citizen-registration")
 def non_citizen_registration_page():
-    from fastapi.responses import HTMLResponse
     html = _REGISTRATION_PAGE.read_text(encoding="utf-8").replace(
         "<body>", '<body data-registration-kind="non_citizen">', 1
     )
@@ -283,6 +299,36 @@ def read_identity_binding_result(payload: LineIdentityBindingResultRequest):
     status, receipt_identity = result or ("unconfirmed", None)
     return BaseResponse(data=LineIdentityBindingResultResponse(
         status=status, receipt_identity=receipt_identity,
+    ))
+
+
+@public_router.post(
+    "/review/status",
+    response_model=BaseResponse[LineIdentityReviewStatusResponse],
+)
+def read_own_identity_review_status(
+    payload: LineIdentityReviewStatusRequest,
+    response: Response,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_LIFF_BEARER),
+):
+    token = credentials.credentials.strip() if credentials is not None else ""
+    line_user_id = _verify_liff_token(token)
+    try:
+        status = get_line_identity_review_application().latest_status_for_user(
+            line_user_id, LineBindingSubjectType(payload.subject_type),
+        )
+    except MySQLError as error:
+        raise typed_http_error(
+            503,
+            "unavailable",
+            "line_identity_review_status_unavailable",
+            "暫時無法查詢工會審核結果，請稍後再試。",
+            _correlation_id("line-identity-review-status").value,
+            retryable=True,
+        ) from error
+    response.headers.update(_NO_CACHE_HEADERS)
+    return BaseResponse(data=LineIdentityReviewStatusResponse(
+        status=status.value if status is not None else "none",
     ))
 
 
@@ -712,46 +758,54 @@ def _review_http_conflict(code, message):
 def _verified_line_user_id(payload) -> LineUserId:
     token = payload.line_id_token.strip()
     if token:
-        try:
-            verifier = get_liff_token_verifier()
-        except ValueError as error:
-            raise typed_http_error(
-                503,
-                "unavailable",
-                "liff_verification_not_configured",
-                "LINE 身分驗證服務尚未完成設定。",
-                _correlation_id("liff-verification-config").value,
-            ) from error
-        try:
-            return verifier.verify(token).line_user_id
-        except InvalidLiffTokenError as error:
-            raise typed_http_error(
-                401,
-                "forbidden",
-                "liff_token_invalid",
-                "LINE 登入狀態已失效或與此 LIFF 不一致，請重新登入 LINE。",
-                _correlation_id("liff-token-invalid").value,
-            ) from error
-        except LiffVerificationUnavailableError as error:
-            raise typed_http_error(
-                503,
-                "unavailable",
-                "liff_verification_unavailable",
-                "LINE 身分驗證服務暫時無法連線，請稍後再試。",
-                _correlation_id("liff-verification-unavailable").value,
-                retryable=True,
-            ) from error
+        return _verify_liff_token(token)
     if _development_identity_fallback_enabled():
         fallback = payload.development_line_user_id.strip()
         if fallback:
             return LineUserId(fallback)
-    raise typed_http_error(
-        401,
-        "forbidden",
-        "liff_token_required",
-        "缺少有效的 LINE 登入狀態，請重新從 LINE 開啟此頁。",
-        _correlation_id("liff-token-required").value,
-    )
+    return _verify_liff_token("")
+
+
+def _verify_liff_token(token: str) -> LineUserId:
+    if not token:
+        raise typed_http_error(
+            401,
+            "forbidden",
+            "liff_token_required",
+            "缺少有效的 LINE 登入狀態，請重新從 LINE 開啟此頁。",
+            _correlation_id("liff-token-required").value,
+        )
+    try:
+        verifier = get_liff_token_verifier()
+    except ValueError as error:
+        raise typed_http_error(
+            503,
+            "unavailable",
+            "liff_verification_not_configured",
+            "LINE 身分驗證服務尚未完成設定。",
+            _correlation_id("liff-verification-config").value,
+        ) from error
+    try:
+        if len(token) > 4096:
+            raise InvalidLiffTokenError("token exceeds maximum length")
+        return verifier.verify(token).line_user_id
+    except InvalidLiffTokenError as error:
+        raise typed_http_error(
+            401,
+            "forbidden",
+            "liff_token_invalid",
+            "LINE 登入狀態已失效或與此 LIFF 不一致，請重新登入 LINE。",
+            _correlation_id("liff-token-invalid").value,
+        ) from error
+    except LiffVerificationUnavailableError as error:
+        raise typed_http_error(
+            503,
+            "unavailable",
+            "liff_verification_unavailable",
+            "LINE 身分驗證服務暫時無法連線，請稍後再試。",
+            _correlation_id("liff-verification-unavailable").value,
+            retryable=True,
+        ) from error
 
 
 def _development_identity_fallback_enabled() -> bool:

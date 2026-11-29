@@ -1,8 +1,7 @@
 """Historical projection/lineage and cancellation regression; old log rules stay retired.
 
-Synthetic projection fixtures retain immutable-history mechanics. Current manual
-group-reminder acceptance lives in test_service_day_log_reminders.py and its MySQL
-companion; those fixtures do not authorize automatic private delivery.
+Synthetic projection fixtures exercise immutable history. The retired route and
+pre-send cancellation checks live in test_service_day_log_reminders.py.
 """
 
 from datetime import datetime, timezone
@@ -34,6 +33,12 @@ _RULE = {
     "schedule": {"kind": "service_end"},
     "frequency": {"kind": "once"},
     "predicates": ["baby_log_missing"],
+}
+_SERVICE_TIME_RULE = {
+    **_RULE,
+    "id": "service-time-checkpoint",
+    "template_id": "service-time-checkpoint",
+    "predicates": [],
 }
 _TEMPLATE = {
     "templates": [
@@ -72,12 +77,14 @@ class _ProjectionRepository(MySqlLineNotificationRepository):
         templates=None,
         existing_decision=False,
         fresh_applicable=True,
+        source_closed=False,
     ):
         super().__init__(object())
         self.rules = {"rules": [_RULE]} if rules is None else rules
         self.templates = _TEMPLATE if templates is None else templates
         self.existing_decision = existing_decision
         self.fresh_applicable = fresh_applicable
+        self.source_closed = source_closed
         self.sources = []
         self.decisions = []
         self.intents = []
@@ -96,6 +103,14 @@ class _ProjectionRepository(MySqlLineNotificationRepository):
     def _source_has_decision(self, source_event_id):
         assert source_event_id == 51
         return self.existing_decision
+
+    def _source_closed(self, source_event_id):
+        assert source_event_id == 51
+        return self.source_closed
+
+    def _source_history_expired(self, source_event_id):
+        assert source_event_id == 51
+        return False
 
     def _rule_source_currently_applicable(self, _source, _rule, *, for_update=False):
         if "baby_log_missing" in _rule.get("predicates", []):
@@ -194,7 +209,9 @@ def test_completed_service_day_is_legally_not_applicable_to_missing_log_rule():
 
 
 def test_fresh_completed_or_replaced_source_is_cancelled_stale_before_new_intent():
-    repository = _ProjectionRepository(fresh_applicable=False)
+    repository = _ProjectionRepository(
+        rules={"rules": [_SERVICE_TIME_RULE]}, fresh_applicable=False
+    )
 
     repository.register_and_project(_event())
 
@@ -204,13 +221,21 @@ def test_fresh_completed_or_replaced_source_is_cancelled_stale_before_new_intent
     assert repository.intents == []
 
 
-def test_manual_replay_rejects_source_after_completion_or_rebuild_invalidation():
-    repository = _ProjectionRepository(fresh_applicable=False)
+@pytest.mark.parametrize(
+    ("source_closed", "reason"),
+    [
+        (False, "notification_source_not_currently_applicable"),
+        (True, "notification_source_closed"),
+    ],
+)
+def test_manual_replay_rejects_stale_or_closed_source(source_closed, reason):
+    repository = _ProjectionRepository(
+        rules={"rules": [_SERVICE_TIME_RULE]},
+        fresh_applicable=False,
+        source_closed=source_closed,
+    )
 
-    with pytest.raises(
-        LineNotificationManualReplayValidationError,
-        match="notification_source_not_currently_applicable",
-    ):
+    with pytest.raises(LineNotificationManualReplayValidationError, match=reason):
         repository._validate_manual_replay(51, _event(), _OCCURRED_AT)
 
 
@@ -373,8 +398,9 @@ def test_completion_cancellation_sql_is_exact_assignment_and_service_date_scope(
 
 class _CurrentApplicabilityCursor:
     def __init__(self, row, calls):
-        self._row = row
+        self._assignment_row = row
         self._calls = calls
+        self._row = None
 
     def __enter__(self):
         return self
@@ -384,6 +410,16 @@ class _CurrentApplicabilityCursor:
 
     def execute(self, sql, params):
         self._calls.append((sql, params))
+        if " FROM orders o WHERE o.case_no=%s" in sql:
+            self._row = {
+                "notification_historical": False,
+                "notification_eligible": True,
+                "notification_continuation_day": None,
+            }
+        elif "FROM case_staff_assignments csa " in sql:
+            self._row = self._assignment_row
+        else:
+            raise AssertionError("unexpected SQL in source applicability")
 
     def fetchone(self):
         return self._row
@@ -406,11 +442,14 @@ def test_fresh_applicability_reads_exact_assignment_and_service_date():
 
     # The old missing-log rule is retired; unrelated service-time rules still
     # use exact assignment/date freshness checks.
-    applicable = repository._rule_source_currently_applicable(_event(), {**_RULE, "predicates": []})
+    applicable = repository._rule_source_currently_applicable(_event(), _SERVICE_TIME_RULE)
 
     assert applicable is True
-    assert len(connection.calls) == 1
-    sql, params = connection.calls[0]
+    assert len(connection.calls) == 2
+    continuation_sql, continuation_params = connection.calls[0]
+    assert " FROM orders o WHERE o.case_no=%s" in continuation_sql
+    assert continuation_params == ("CASE-311",)
+    sql, params = connection.calls[1]
     assert params == ("2026-09-18", 8)
     assert "csa.id=%s" in sql
     assert "csa.status NOT IN ('cancelled','replaced')" in sql
@@ -423,7 +462,7 @@ def test_fresh_applicability_blocks_replaced_or_cancelled_assignment():
         _CurrentApplicabilityConnection(None)
     )
 
-    assert repository._rule_source_currently_applicable(_event(), _RULE) is False
+    assert repository._rule_source_currently_applicable(_event(), _SERVICE_TIME_RULE) is False
 
 
 def test_fresh_applicability_blocks_missing_log_rule_after_log_completed():
@@ -441,9 +480,8 @@ def test_old_missing_log_rule_is_retired_even_if_enabled_and_day_incomplete():
 
 
 def test_fresh_log_completion_does_not_block_unrelated_service_time_rule():
-    rule = {**_RULE, "predicates": []}
     repository = MySqlLineNotificationRepository(
         _CurrentApplicabilityConnection({"id": 8, "service_day_log_id": 501})
     )
 
-    assert repository._rule_source_currently_applicable(_event(), rule) is True
+    assert repository._rule_source_currently_applicable(_event(), _SERVICE_TIME_RULE) is True

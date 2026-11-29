@@ -37,17 +37,27 @@
   <section class="panel">
     <label for="keyword">篩選案件編號或客戶姓名（選填）</label>
     <input id="keyword" autocomplete="off" placeholder="例如：115000035 或 王小美">
-    <button id="searchBtn">篩選訂單</button>
+    <button id="searchBtn" disabled>篩選訂單</button>
     <div id="status" class="message" style="display:none;"></div>
     <button id="reauthenticate" class="secondary" type="button" hidden>重新登入 LINE</button>
   </section>
   <section id="results"></section>
 </main>
-<script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
 <script>
 let lineIdToken = "";
 let flowId = "";
 let identityReady = false;
+
+function loadLiffSdk() {
+  if (typeof liff !== "undefined") return Promise.resolve(liff);
+  return new Promise(resolve => {
+    const script = document.createElement("script");
+    script.src = "https://static.line-scdn.net/liff/edge/2/sdk.js";
+    script.onload = () => resolve(window.liff);
+    script.onerror = () => resolve(null);
+    document.head.append(script);
+  });
+}
 
 async function captureLineIdentity() {
   try { lineIdToken = liff.getIDToken() || ""; } catch (_) {}
@@ -147,18 +157,22 @@ async function init() {
   const params = new URLSearchParams(location.search);
   flowId = params.get("flow_id") || "";
   try {
-    const result = await fetch("/api/v1/line/identity/runtime-config").then(r => r.json());
+    const [result, sdk] = await Promise.all([
+      fetch("/api/v1/line/identity/runtime-config").then(r => r.json()),
+      loadLiffSdk(),
+    ]);
     const config = result.data || {};
     if (config.liff_id) {
-      await liff.init({ liffId: config.liff_id });
-      if (!liff.isLoggedIn()) {
+      if (!sdk) throw new Error("無法載入 LINE 身分驗證。");
+      await sdk.init({ liffId: config.liff_id });
+      if (!sdk.isLoggedIn()) {
         if (flowId) {
           identityReady = true;
           return;
         }
         const redirect = new URL("/line-identity", location.origin);
         redirect.searchParams.set("target", "staff_order_search");
-        liff.login({redirectUri: redirect.toString()});
+        sdk.login({redirectUri: redirect.toString()});
         return;
       }
       await captureLineIdentity();
@@ -169,14 +183,15 @@ async function init() {
   } catch (err) {
     showStatus("無法確認 LINE 身分。請關閉此頁，再從 LINE 圖文選單重新開啟。", true);
   } finally {
-    searchButton.disabled = false;
+    identityReady = Boolean(lineIdToken || flowId);
+    searchButton.disabled = !identityReady;
     searchButton.textContent = "篩選訂單";
-    if (identityReady || flowId || lineIdToken) { await loadOrders(); }
+    if (identityReady) await loadOrders();
   }
 }
 
 async function loadOrders(keyword = "") {
-  if (!identityReady && !flowId && !lineIdToken) {
+  if (!identityReady) {
     showStatus("LINE 身分尚未載入完成，請稍候再查詢；若仍失敗，請關閉此頁後從 LINE 圖文選單重新開啟。", true);
     return;
   }

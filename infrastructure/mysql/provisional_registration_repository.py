@@ -13,19 +13,8 @@ from typing import Callable, Iterator, Mapping
 from pymysql.err import IntegrityError, OperationalError
 
 from domains.case_import.provisional_registration import ProvisionalRegistrationCandidate
-from domains.line.canonical_payload import canonical_line_payload_json
-from domains.line.delivery import (
-    LineDeliveryRequest,
-    LineMessageKind,
-    LineRecipient,
-    LineRecipientType,
-)
-from domains.line.identities import LineUserId
-from infrastructure.mysql.line_delivery_task_repository import MySqlLineDeliveryTaskRepository
-from infrastructure.mysql.line_message_copy import configured_message_payload
 from shared_kernel.identities import CorrelationId, IdempotencyKey
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
-from subsystems.case_import.provisional_registration_application import registration_confirmation_text
 from subsystems.case_import.provisional_registration_types import (
     ProvisionalRegistrationConflict,
     ProvisionalRegistrationConflictError,
@@ -52,7 +41,6 @@ class MySqlProvisionalRegistrationRepository:
     ) -> None:
         self._connection = connection
         self._now = now or (lambda: datetime.now(timezone.utc))
-        self._delivery_tasks = MySqlLineDeliveryTaskRepository(connection)
 
     def apply(self, candidate) -> ProvisionalRegistrationReceipt | ProvisionalRegistrationConflict:
         with _cursor(self._connection) as cursor:
@@ -62,14 +50,9 @@ class MySqlProvisionalRegistrationRepository:
             if _is_complete(record):
                 return _receipt(record, candidate, replayed=True)
             replayed = bool(record.get("already_submitted"))
-            # Intake and its durable reply are committed by the same outer UoW.
-            # Replaying an existing intake must not regenerate a timestamped
-            # delivery fingerprint for the already committed idempotency key.
-            if not replayed:
-                self._enqueue_confirmation(candidate, int(record["id"]), approved=False)
             return ProvisionalRegistrationReceipt(
                 int(record["id"]), None, None,
-                str(candidate.client_payload["name"]), replayed, not replayed,
+                str(candidate.client_payload["name"]), replayed, False,
             )
 
     def pending_applications(self, *, after_id=0, limit=50) -> tuple[RegistrationApplicationSnapshot, ...]:
@@ -169,9 +152,8 @@ class MySqlProvisionalRegistrationRepository:
             if cursor.rowcount != 1:
                 raise ProvisionalRegistrationConflictError("registration_application_stale")
         case_no = self._issue_non_citizen_case(registration_id, candidate, actor, approved_at) if candidate.registration_kind == "non_citizen" else None
-        self._enqueue_confirmation(candidate, registration_id, approved=True, case_no=case_no)
         return ProvisionalRegistrationReceipt(registration_id, client_id, beclass_id,
-                                               str(candidate.client_payload["name"]), False, True, case_no)
+                                              str(candidate.client_payload["name"]), False, False, case_no)
 
     def _issue_non_citizen_case(self, registration_id, candidate, actor, approved_at) -> str:
         from infrastructure.mysql.case_import_repository import MySqlCaseImportRepository
@@ -193,20 +175,6 @@ class MySqlProvisionalRegistrationRepository:
             "工會核准非市民服務申請", correlation,
         ))
         return receipt.case_no
-
-    def _enqueue_confirmation(self, candidate, registration_id, *, approved, case_no=None) -> None:
-        name = str(candidate.client_payload["name"])
-        text = registration_confirmation_text(name, approved=approved, case_no=case_no)
-        if approved:
-            copy_key = "registration-approved-non-citizen" if case_no else "registration-approved-citizen"
-            variables = {"name": name, **({"case_no": case_no} if case_no else {})}
-            text = configured_message_payload(
-                self._connection, copy_key, {"type": "text", "text": text}, variables
-            )["text"]
-        self._delivery_tasks.enqueue(
-            _confirmation_request(candidate, registration_id, self._now(), approved=approved, case_no=case_no, text=text)
-        )
-
 
 @contextmanager
 def _cursor(connection) -> Iterator[object]:
@@ -291,23 +259,6 @@ def _insert_beclass_record(cursor, candidate) -> int:
            json.dumps(survey, ensure_ascii=False, sort_keys=True, separators=(",", ":"))),
     )
     return _last_insert_id(cursor, "provisional_registration_beclass_insert_failed")
-
-
-def _confirmation_request(candidate, registration_id, scheduled_at, *, approved, case_no=None, text=None):
-    stage = "approved" if approved else "submitted"
-    rendered_text = text if text is not None else registration_confirmation_text(
-        str(candidate.client_payload["name"]), approved=approved, case_no=case_no
-    )
-    return LineDeliveryRequest(
-        LineRecipient(LineRecipientType.USER, LineUserId(candidate.line_user_id)),
-        LineMessageKind.TEXT,
-        canonical_line_payload_json({"type": "text", "text": rendered_text}),
-        scheduled_at,
-        IdempotencyKey(f"line-registration:{registration_id}:{stage}"),
-        CorrelationId(f"line-registration:{registration_id}"),
-        "provisional_registration",
-        str(registration_id),
-    )
 
 
 def _complete_registration(cursor, registration_id, client_id, beclass_record_id) -> None:

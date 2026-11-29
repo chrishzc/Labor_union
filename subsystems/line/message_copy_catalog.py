@@ -153,11 +153,12 @@ def default_copy_templates():
     """Virtual genesis entries; reads never persist or replace existing settings."""
     from subsystems.line.deposit_notifications import ASSISTANCE_ACK
     from subsystems.line.order_group_application import GROUP_OPERATOR_REPLY_COPY
+    from subsystems.line.payment_reminder_notifications import OVERDUE_DUE_DATE_TEXT
     from subsystems.line.service_help_application import _unbound_progress_reply
     from subsystems.line.service_start_messages import GROUP_ASSISTANCE_DIRECTIONS
     from subsystems.scheduling.matching_line_cards import MATCHING_ASSISTANCE_DIRECTIONS
 
-    fixed_guidance = {ASSISTANCE_ACK, GROUP_ASSISTANCE_DIRECTIONS, MATCHING_ASSISTANCE_DIRECTIONS}
+    fixed_text = {ASSISTANCE_ACK, GROUP_ASSISTANCE_DIRECTIONS, MATCHING_ASSISTANCE_DIRECTIONS, OVERDUE_DUE_DATE_TEXT}
     result = {}
     for key, content in _text_defaults().items():
         result[key] = _template(copy_template_id(key), key, content)
@@ -171,7 +172,7 @@ def default_copy_templates():
     for key, payload in _card_defaults().items():
         if key == 'card-candidate-information-3':
             continue  # The weekly picture contains owner data, not editable copy.
-        fields = copy_fields(payload, fixed_text=fixed_guidance)
+        fields = copy_fields(payload, fixed_text=fixed_text)
         if key == "service-menu":
             # Do not reapply old AI promotions from persisted service-menu copy.
             fields = [field for field in fields if field["id"] not in {

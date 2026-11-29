@@ -19,7 +19,7 @@
 - 開工文字問候 `order_service_start_greeting` 歸 order 分類。舊開工、完工問卷及第二期群組寄送紀錄沿用 order 或 finance 分類供查閱。
 
 ## Contracts
-- 已到期整理的 task 不列清單或總數；舊 detail typed 410，六個月及例外依 `delivery-retention` owner。
+- 已整理的 task 不列清單或總數；舊 detail typed 410，保存條件依 `delivery-retention` owner。
 - `.arch-map/requirements/20_LINE客服與月嫂自助服務正式規格.md` — LINE delivery與provider邊界。
 - `.arch-map/requirements/12_Global_效能與UX體感架構.md` — 一般畫面資訊層級與closed error boundary。
 

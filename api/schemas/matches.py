@@ -142,6 +142,7 @@ class FormalPlanContactStateView(_ClosedModel):
     customer_decision: Literal["pending", "accepted", "declined", "contact_requested"]
     customer_profiles_status: DeliveryStatus | None
     customer_confirmation_status: DeliveryStatus | None
+    customer_confirmation_task_id: PositiveInt | None = None
     customer_profiles_manual_confirmation: ManualProfilesEvidenceView | None
 
 

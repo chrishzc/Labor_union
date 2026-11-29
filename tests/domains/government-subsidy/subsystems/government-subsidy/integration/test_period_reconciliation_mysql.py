@@ -171,6 +171,8 @@ def payout(http,case,paid_on):
 
 
 def test_each_month_can_advance_and_whole_period_receipt_recovers_without_second_payout(http):
+    from io import BytesIO
+    import pandas as pd
     year=2070
     from subsystems.client_finance.virtual_account_resolution import build_client_virtual_account
 
@@ -199,9 +201,28 @@ def test_each_month_can_advance_and_whole_period_receipt_recovers_without_second
         obligation = rows("SELECT obligation_identity FROM client_obligations WHERE case_no=%s "
                           "AND obligation_type='subsidy_return'", (case,))[0]['obligation_identity']
         paid_on = date(year, month + 2, 15)
-        bank_row = bank(-12000, paid_on, classification='client_subsidy_return')
         memo = 'HC' + build_client_virtual_account(case)[-6:] + '雇主補助款'
-        write("UPDATE finance_import_rows SET format_id='taishin',memo=%s WHERE id=%s", (memo, bank_row))
+        if month == 1:
+            columns = ['序號', '交易日期', '交易時間', '帳務日期', '摘要', '支出金額', '存入金額', '帳戶餘額', '備註']
+            day = paid_on.strftime('%Y/%m/%d')
+            transaction = ['0001', day, '09:00:00', day, '轉帳', 12000, None, 90000, memo]
+            contents = BytesIO()
+            pd.DataFrame([columns, transaction]).to_excel(contents, index=False, header=False)
+            receipt = checked(http.post(
+                '/api/v1/finance-import/workbooks/ingest',
+                files={'workbook': ('subsidy-payout.xlsx', contents.getvalue(),
+                                    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')},
+                headers={'Idempotency-Key': case + ':period-advance-payout-source'},
+            ))
+            batch = checked(http.post('/api/v1/finance-import/batches/preview',
+                                      json={'batch_identity': receipt['batch_identity']}))
+            assert batch['counts']['canonical_created'] == 1
+            assert len(batch['rows']) == 1
+            assert batch['rows'][0]['classification_type'] == 'client_subsidy_return'
+            bank_row = int(batch['rows'][0]['row_identity'].split(':')[-1])
+        else:
+            bank_row = bank(-12000, paid_on, classification='client_subsidy_return')
+            write("UPDATE finance_import_rows SET format_id='taishin',memo=%s WHERE id=%s", (memo, bank_row))
         body = {'finance_import_row_ids': [bank_row], 'obligation_identities': [obligation]}
         url = f'/api/v1/orders/{case}/client-finance/subsidy-return'
         preview = checked(http.post(url + '/preview', json=body))

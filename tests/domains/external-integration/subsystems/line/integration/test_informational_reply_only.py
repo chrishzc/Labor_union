@@ -225,6 +225,32 @@ def test_faq_menu_does_not_reply_or_push_to_a_group_participant():
     sender.reply.assert_not_called()
 
 
+@pytest.mark.parametrize(("text", "group"), [
+    ("有幫助", False), ("有解決", False), ("👍 有幫助", False),
+    ("有解決", True), ("修改資料", True), ("查詢服務進度", True), ("繼續使用AI", True),
+])
+def test_retired_feedback_and_group_service_help_keywords_do_not_enqueue(text, group):
+    from subsystems.line.group_helper_application import LineGroupHelperApplication
+
+    unit, sender = Unit(), provider()
+    event = inbox(text, group=group)
+    handlers = LineWebhookIdentityHandlers(
+        lambda: NOW,
+        lambda *_: "https://example.invalid/identity",
+        group_application=LineOrderGroupApplication(lambda: NOW),
+        group_helper_application=LineGroupHelperApplication(lambda: NOW),
+        service_help_application=LineServiceHelpApplication(lambda: NOW),
+    )
+    assert not handlers.handle_reply_message(event, unit)
+    handlers.handle_message(event, unit)
+    assert unit.delivery_tasks.tasks == {}
+    if group:
+        unit.customer_service.latest_client_case.assert_not_called()
+    assert LineDeliveryWorker(lambda: unit, sender, "synthetic-worker", lambda: NOW).run_once() == 0
+    sender.send.assert_not_called()
+    sender.reply.assert_not_called()
+
+
 @pytest.mark.parametrize("suffix", ["error", "bound", "invite-queued"])
 def test_all_group_operator_feedback_uses_reply_only(suffix):
     unit = Unit()
@@ -259,9 +285,30 @@ def test_reply_only_failures_never_push_or_automatically_retry(outcome):
     assert unit.delivery_tasks.attempts[0].retry_allowed is False
 
 
+@pytest.mark.parametrize("source,key", [
+    ("line_identity", "identity-result"),
+    ("line_review_request", "identity-review-result"),
+    ("provisional_registration", "registration-approved"),
+    ("line_webhook_event", "feedback-resolved:synthetic-event"),
+    ("line_webhook_event", "service-help:profile-update-form:synthetic-event"),
+    ("line_webhook_event", "service-help:service_progress:synthetic-event"),
+    ("line_webhook_event", "service-help:retired-ai-action:synthetic-event"),
+])
+def test_retired_liff_and_legacy_push_tasks_are_cancelled_before_sending(source, key):
+    unit, sender = Unit(), provider()
+    unit.delivery_tasks.cancel = Mock()
+    unit.delivery_tasks.enqueue(request(source, key=key))
+
+    assert LineDeliveryWorker(lambda: unit, sender, "synthetic-worker", lambda: NOW).run_once() == 1
+
+    unit.delivery_tasks.cancel.assert_called_once()
+    sender.send.assert_not_called()
+    sender.reply.assert_not_called()
+
+
 @pytest.mark.parametrize("source,key", [("line_webhook_event", "service-help:menu:synthetic-event"),
     ("matching_response_event", "matching-confirmation"),
-    ("line_identity", "identity-result"), ("customer_service_assistance_ack", "deposit-assistance")])
+    ("customer_service_assistance_ack", "deposit-assistance")])
 def test_old_queue_and_business_result_sources_keep_their_push_policy(source, key):
     unit, sender = Unit(), provider()
     unit.delivery_tasks.enqueue(request(source, key=key))

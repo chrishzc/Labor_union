@@ -1,6 +1,6 @@
 """
 File: test_customer_service_reply_preview_apply.py
-Description: 驗證客服回覆 Preview／Apply、冪等 receipt、delivery queued 與退役 direct 路由。
+Description: 驗證客服回覆 application 行為與已退役的桌面、行動 HTTP 入口。
 """
 
 from __future__ import annotations
@@ -9,14 +9,12 @@ from dataclasses import replace
 from datetime import datetime, timezone
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from api.routes.customer_service import retired_reply, router as customer_service_router
-from api.routes.line_mobile_admin import (
-    retired_customer_service_reply,
-    router as mobile_admin_router,
-)
+from api.dependencies.admin_auth import admin_actor_context, require_customer_service_handler
+from api.routes import customer_service, line_mobile_admin
 from api.schemas.customer_service import (
     CustomerServiceReplyApplyRequest,
     CustomerServiceReplyPreviewRequest,
@@ -29,6 +27,7 @@ from domains.customer_service.ticket import (
 )
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.identities import CorrelationId, ExpectedVersion, IdempotencyKey
+from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.customer_service.application import (
     CustomerServiceApplication,
     CustomerServiceIdempotencyMismatchError,
@@ -357,27 +356,29 @@ def test_reply_http_requests_are_strict_and_apply_adds_receipt_fields():
         CustomerServiceReplyApplyRequest(**preview, preview_fingerprint="A" * 64)
 
 
-def test_canonical_and_mobile_routes_expose_preview_apply_and_retire_direct_reply():
-    canonical = {
-        (route.path, method)
-        for route in customer_service_router.routes
-        for method in route.methods
-    }
-    mobile = {
-        (route.path, method)
-        for route in mobile_admin_router.routes
-        for method in route.methods
-    }
-    assert ("/api/v1/customer-service/tickets/{ticket_id}/reply/preview", "POST") in canonical
-    assert ("/api/v1/customer-service/tickets/{ticket_id}/reply/apply", "POST") in canonical
-    assert ("/api/v1/customer-service/tickets/{ticket_id}/reply", "POST") in canonical
-    assert ("/api/v1/line/mobile-admin/customer-service/tickets/{ticket_id}/reply/preview", "POST") in mobile
-    assert ("/api/v1/line/mobile-admin/customer-service/tickets/{ticket_id}/reply/apply", "POST") in mobile
-    assert ("/api/v1/line/mobile-admin/customer-service/tickets/{ticket_id}/reply", "POST") in mobile
+@pytest.mark.parametrize("suffix", ("", "/preview", "/apply"))
+def test_desktop_and_mobile_reply_routes_return_gone(
+    monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    principal = AdminPrincipal(7, "test-admin", "合成工會人員", "admin")
+    monkeypatch.setattr(
+        line_mobile_admin,
+        "_mobile_admin_context",
+        lambda _token, _capability: (principal, admin_actor_context(principal)),
+    )
+    app = FastAPI()
+    app.include_router(customer_service.router)
+    app.include_router(line_mobile_admin.router)
+    app.dependency_overrides[require_customer_service_handler] = lambda: principal
 
-    with pytest.raises(HTTPException) as canonical_retired:
-        retired_reply(51, object())
-    with pytest.raises(HTTPException) as mobile_retired:
-        retired_customer_service_reply(51)
-    assert canonical_retired.value.status_code == 410
-    assert mobile_retired.value.status_code == 410
+    reply_path = f"/customer-service/tickets/51/reply{suffix}"
+    with TestClient(app) as client:
+        desktop = client.post(f"/api/v1{reply_path}")
+        mobile = client.post(
+            f"/api/v1/line/mobile-admin{reply_path}",
+            json={"line_id_token": "synthetic-token"},
+        )
+
+    for response in (desktop, mobile):
+        assert response.status_code == 410
+        assert response.json()["detail"]["code"] == "customer_service_retired"
