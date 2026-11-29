@@ -41,10 +41,104 @@ CARE_ANSWERS = (
 )
 
 
+@pytest.mark.parametrize(("path", "page_id", "has_token"), [
+    ("/?entry=gateway", "gateway", True),
+    ("/line-gateway", "gateway", False),
+    ("/line-bind", "bind", True),
+    ("/line-registration", "registration", True),
+])
+def test_liff_startup_renders_before_identity_and_keeps_actions_gated(path, page_id, has_token):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from playwright.sync_api import expect, sync_playwright
+
+    from api.routes.line_identity import page_router
+    from line.line_bot import router as line_router
+
+    pages = FastAPI()
+    pages.include_router(page_router)
+    pages.include_router(line_router)
+    origin = "https://registration.example.test"
+    config = json.loads((ROOT / "config/liff_settings.json").read_text(encoding="utf-8"))
+    runtime_url = f"{origin}/api/config/liff/runtime?page={page_id}"
+    identity_url = f"{origin}/api/v1/line/identity/runtime-config"
+    sdk_url = "https://static.line-scdn.net/liff/edge/2/sdk.js"
+    prefill_url = f"{origin}/api/line/client-info"
+    deferred = {}
+    writes: list[str] = []
+
+    def handle(route):
+        url = route.request.url
+        if url == origin + path:
+            response = client.get(path)
+            route.fulfill(status=response.status_code, body=response.content, content_type="text/html")
+        elif url == runtime_url:
+            route.fulfill(json={"revision": "synthetic", "theme": config["theme"], "page": config["pages"][page_id]})
+        elif url == identity_url:
+            route.fulfill(json={"data": {"liff_id": "synthetic-liff"}})
+        elif url in {sdk_url, prefill_url}:
+            deferred[url] = route
+        elif route.request.method == "POST":
+            writes.append(url)
+            route.abort()
+        elif not url.startswith("https://fonts.googleapis.com/"):
+            route.abort()
+
+    with TestClient(pages) as client, sync_playwright() as playwright, closing(playwright.chromium.launch()) as browser:
+        page = browser.new_page()
+        page.route("**/*", handle)
+        with page.expect_request(runtime_url), page.expect_request(identity_url), page.expect_request(sdk_url):
+            page.goto(origin + path, wait_until="domcontentloaded")
+
+        if page_id == "gateway":
+            expect(page.locator("#gatewayLoginStatus")).to_be_visible()
+            page.get_by_role("button", name="新竹市民", exact=True).click()
+            page.get_by_role("button", name="已在市府平台登記", exact=True).click()
+            survey_choice = page.get_by_text("還沒填", exact=True).locator("..")
+            expect(survey_choice).to_have_attribute("aria-disabled", "true")
+            survey_choice.dispatch_event("click")
+            expect(page).to_have_url(origin + path)
+        else:
+            form_id = "#bindForm" if page_id == "bind" else "#registerForm"
+            submit = page.locator(f"{form_id} button[type=submit]")
+            expect(submit).to_be_disabled()
+            if page_id == "bind":
+                page.locator("#userName").fill("測試輸入")
+            else:
+                page.locator("#name").fill("測試輸入")
+            page.locator(form_id).dispatch_event("submit")
+        assert writes == []
+        token = "synthetic-token" if has_token else ""
+        sdk = f"""window.liff = {{
+          init: async () => {{}}, isLoggedIn: () => true, getIDToken: () => {json.dumps(token)},
+          getProfile: async () => ({{userId: 'synthetic-user'}})
+        }};"""
+        if page_id == "bind":
+            with page.expect_request(prefill_url):
+                deferred[sdk_url].fulfill(body=sdk, content_type="application/javascript")
+            expect(submit).to_be_enabled()
+            deferred[prefill_url].fulfill(json={"status": "success", "client": {"name": "既有資料", "phone": "0900000000"}})
+            expect(page.locator("#userPhone")).to_have_value("0900000000")
+            expect(page.locator("#userName")).to_have_value("測試輸入")
+        else:
+            deferred[sdk_url].fulfill(body=sdk, content_type="application/javascript")
+            if page_id == "registration":
+                expect(submit).to_be_enabled()
+                expect(page.locator("#name")).to_have_value("測試輸入")
+            elif has_token:
+                expect(page.get_by_role("link", name="還沒填")).to_have_attribute("href", "/line-registration?entry=survey_first")
+                expect(page).to_have_url(origin + path)
+            else:
+                expect(page.locator("#gatewayLoginStatus")).to_contain_text("無法確認您的 LINE 身分")
+                expect(survey_choice).to_have_attribute("aria-disabled", "true")
+        assert writes == []
+
+
 @pytest.mark.parametrize(
     ("path", "kind", "studio", "interruption"),
     [
         pytest.param("/line-registration", "subsidy", False, None, id="subsidy"),
+        pytest.param("/line-gateway", "subsidy", False, None, id="citizen-survey-first"),
         pytest.param("/line-non-citizen-registration", "non_citizen", False, None, id="non-citizen"),
         pytest.param("/line-non-citizen-registration", "non_citizen", False, "receipt_lost", id="receipt-lost"),
         pytest.param("/line-non-citizen-registration", "non_citizen", False, "conflict", id="receipt-conflict"),
@@ -73,6 +167,7 @@ def test_registration_passbook_controls_and_submission_in_browser(
     pages.include_router(public_router)
     origin = "https://registration.example.test"
     registration_api = "/api/v1/line/identity/registration"
+    survey_first = path == "/line-gateway"
     conflict = interruption in {"conflict", "conflict_not_received"}
     requests: list[tuple[str, str | None]] = []
     apply_keys: list[str] = []
@@ -94,14 +189,16 @@ def test_registration_passbook_controls_and_submission_in_browser(
                         "options": [{"value": "女", "label": "女"}]}],
         },
     }
+    gateway_page = json.loads((ROOT / "config/liff_settings.json").read_text(encoding="utf-8"))["pages"]["gateway"]
 
     def route_request(route: Route) -> None:
         url = urlsplit(route.request.url)
         if route.request.is_navigation_request() and url.netloc == "registration.example.test":
-            response = page_client.get(path)
+            page_path = url.path + (f"?{url.query}" if url.query else "")
+            response = page_client.get(page_path)
             route.fulfill(status=response.status_code, body=response.content, content_type="text/html; charset=utf-8")
         elif url.path == "/api/config/liff/runtime":
-            route.fulfill(json=runtime)
+            route.fulfill(json={**runtime, "page": gateway_page} if url.query == "page=gateway" else runtime)
         elif url.path == "/api/v1/line/identity/runtime-config":
             route.fulfill(json={"data": {"liff_id": "synthetic-liff"}})
         elif url.path.startswith(registration_api + "/"):
@@ -144,8 +241,37 @@ def test_registration_passbook_controls_and_submission_in_browser(
         page.add_init_script("""
             window.liff = { init: async () => {}, isLoggedIn: () => true, getIDToken: () => 'synthetic-token' };
         """)
+        if survey_first:
+            preview_path = "/api/v1/line/identity/studio-preview/gateway?studio_preview=1"
+            page.goto(origin + preview_path)
+            page.get_by_role("button", name="非新竹市民", exact=True).click()
+            expect(page.get_by_role("button", name="尚未申請", exact=False)).to_be_visible()
+            page.get_by_role("button", name="返回選擇身分").click()
+            page.get_by_role("button", name="新竹市民", exact=True).click()
+            page.get_by_role("button", name="已在市府平台登記", exact=True).click()
+            expect(page.get_by_role("heading", name="你填過工會的需求調查嗎？")).to_be_focused()
+            page.get_by_role("button", name="填過", exact=True).click()
+            expect(page.locator("#previewDestination")).to_have_text("目的地：/line-bind")
+            page.get_by_role("button", name="返回上一步").click()
+            page.get_by_role("button", name="已在市府平台登記", exact=True).click()
+            page.get_by_role("button", name="還沒填", exact=True).click()
+            expect(page.locator("#previewDestination")).to_have_text("目的地：/line-registration?entry=survey_first")
+            expect(page).to_have_url(origin + preview_path)
         page.goto(origin + path)
+        if survey_first:
+            page.get_by_role("button", name="新竹市民", exact=True).click()
+            page.get_by_role("button", name="已在市府平台登記", exact=True).click()
+            page.get_by_role("link", name="填過", exact=True).click()
+            expect(page).to_have_url(origin + "/line-bind")
+            page.goto(origin + path)
+            page.get_by_role("button", name="新竹市民", exact=True).click()
+            page.get_by_role("button", name="已在市府平台登記", exact=True).click()
+            page.get_by_role("link", name="還沒填", exact=True).click()
+            expect(page).to_have_url(origin + "/line-registration?entry=survey_first")
+            assert requests == []
         submit = page.locator("#registrationPreviewButton")
+        continue_binding = page.get_by_role("button", name="繼續核對姓名與手機")
+        expect(continue_binding).to_be_hidden()
         passbook = page.locator("#passbook_cover")
         expect(page.locator("#refund_bank_code")).to_be_visible()
         expect(page.locator("#refund_bank_account")).to_be_visible()
@@ -341,10 +467,19 @@ def test_registration_passbook_controls_and_submission_in_browser(
             else:
                 assert payload.get("registration_kind", "subsidy") == "subsidy"
                 assert payload["passbook_image_id"] == "pbk_synthetic_cover"
+                if survey_first:
+                    assert payload["flow_id"] is None
             assert payload["survey_details"]["補助款退款:銀行代號+分行代號"] == "0000000"
             assert payload["survey_details"]["銀行帳號"] == "0000000000"
             for _, key, answer in CARE_ANSWERS:
                 assert payload["survey_details"][key] == answer
+
+        if survey_first:
+            expect(continue_binding).to_be_visible()
+            continue_binding.click()
+            expect(page).to_have_url(origin + "/line-bind?entry=survey_followup")
+        else:
+            expect(continue_binding).to_be_hidden()
 
 
 def test_non_citizen_service_choices_match_manual_case_form():
@@ -435,6 +570,7 @@ const nodes = new Map();
 const element = id => {if(!nodes.has(id))nodes.set(id,{style:{display:'block'},textContent:''});return nodes.get(id)};
 const document={getElementById:element,querySelector:element};
 let runtimePage = null;
+let surveyFirstEntry = false;
 let registrationResultUnknown = true;
 let pendingRegistrationApply = {body:'synthetic'};
 ''' + renderer + preview_validator + error_renderer + r'''
@@ -474,10 +610,13 @@ for(const invalid of [null,{}, {...pending,registration_id:0},{...pending,regist
   assert.equal(element('registerForm').style.display,'block');
 }
 runtimePage={success_title:'設定成功標題',success_description:'設定成功說明'};
+surveyFirstEntry = true;
 renderRegistrationSuccess(pending);
+assert.equal(element('continueBindingButton').hidden, false);
 assert.equal(element('.success-title').textContent,'申請已收到');
 assert.equal(element('.success-desc').textContent,'您可以關閉頁面，後續由工會審核。\n設定成功說明\n申請編號：42');
 renderRegistrationSuccess({...pending,status:'expired',identity_status:'expired'});
+assert.equal(element('continueBindingButton').hidden, true);
 assert(!element('.success-desc').textContent.includes('設定成功說明'));
 console.log('registration receipt rendering passed');
 '''

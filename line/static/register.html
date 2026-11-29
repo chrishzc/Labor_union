@@ -10,7 +10,7 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
     <title>新竹市月子工會 - 需求調查</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600&family=Noto+Sans+TC:wght@300;400;500;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600&family=Noto+Sans+TC:wght@300;400;500;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
     
     <style>
         :root {
@@ -117,6 +117,7 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
             box-shadow: 0 4px 15px rgba(74, 144, 226, 0.2); transition: all 0.3s ease; margin-top: 20px;
         }
         .btn-submit:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(74, 144, 226, 0.3); }
+        .btn-submit:disabled { opacity: 0.6; cursor: default; transform: none; box-shadow: none; }
 
         .preview-card {
             display: none;
@@ -554,7 +555,7 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
             <div id="customFieldsContainer"></div>
         </div>
 
-        <button type="submit" class="btn-submit" id="registrationPreviewButton">送出資料</button>
+        <button type="submit" class="btn-submit" id="registrationPreviewButton" disabled>送出資料</button>
         <div class="preview-card" id="registrationPreviewPanel" aria-live="polite">
             <div class="preview-summary" id="registrationPreviewSummary"></div>
             <div class="preview-actions">
@@ -569,6 +570,7 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
         <div class="success-icon">✓</div>
         <div class="success-title">登記已受理</div>
         <div class="success-desc">登記結果將顯示於此。</div>
+        <button type="button" class="btn-submit" id="continueBindingButton" hidden onclick="window.location.assign('/line-bind?entry=survey_followup')">繼續核對姓名與手機</button>
         <button type="button" class="btn-submit" id="reapplyButton" style="display:none" onclick="startNewRegistration()">重新申請</button>
         <button class="btn-submit" id="closeButton" onclick="liff.closeWindow()">關閉視窗</button>
     </div>
@@ -606,6 +608,7 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
     let runtimePage = null;
     const isNonCitizen = document.body.dataset.registrationKind === 'non_citizen';
     const studioPreview = isNonCitizen && new URLSearchParams(location.search).get('studio_preview') === '1';
+    const surveyFirstEntry = !isNonCitizen && new URLSearchParams(location.search).get('entry') === 'survey_first';
     const nonCitizenFields = ['service_start_date', 'service_time', 'residence_type', 'delivery_type', 'service_type', 'notes'];
     let refundPolicyAccepted = false;
     let pendingRegistrationApply = null;
@@ -642,39 +645,51 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
         return true;
     }
 
+    async function loadRegistrationPage() {
+        const studioPreviewMatch = (window.location?.pathname || '').match(/^(.*)\/api\/v1\/line\/identity\/studio-preview(?:\/|$)/);
+        const studioApiPrefix = studioPreviewMatch ? studioPreviewMatch[1] : '';
+        const page = isNonCitizen ? 'non_citizen_registration' : 'registration';
+        const configRes = await fetch(`${studioApiPrefix}/api/config/liff/runtime?page=${page}`);
+        if (!configRes.ok) throw new Error('目前無法開啟申請表。請稍後從 LINE 重新開啟。');
+        const appConfig = await configRes.json();
+        liffConfigRevision = appConfig.revision || '';
+        runtimePage = appConfig.page;
+        applyRuntime(appConfig);
+        renderRegistrationHourlyRates(appConfig.registration_hourly_rates);
+        if (studioPreview) document.getElementById('registrationPreviewButton').textContent = '預覽模式';
+        updateRegistrationControls();
+    }
+
+    function loadRegistrationLiff() {
+        if (window.liff) return Promise.resolve(window.liff);
+        return new Promise((resolve, reject) => {
+            const script = document.createElement('script');
+            script.src = 'https://static.line-scdn.net/liff/edge/2/sdk.js';
+            script.onload = () => resolve(window.liff);
+            script.onerror = () => reject(new Error('目前無法載入 LINE 登入功能，請稍後重試。'));
+            document.head.append(script);
+        });
+    }
+
+    async function initializeRegistrationIdentity() {
+        const [liffId, sdk] = await Promise.all([loadLiffId(), loadRegistrationLiff()]);
+        await sdk.init({liffId});
+        return sdk;
+    }
+
     async function initializeLiff() {
         try {
             if (!isNonCitizen && redirectIdentityEntryIfNeeded()) return;
-            const studioPreviewMatch = (window.location?.pathname || '').match(/^(.*)\/api\/v1\/line\/identity\/studio-preview(?:\/|$)/);
-            const studioApiPrefix = studioPreviewMatch ? studioPreviewMatch[1] : '';
-            const configRes = await fetch(
-                `${studioApiPrefix}${isNonCitizen ? '/api/config/liff/runtime?page=non_citizen_registration' : '/api/config/liff/runtime?page=registration'}`
-            );
-            if (!configRes.ok) throw new Error('目前無法開啟申請表。請稍後從 LINE 重新開啟。');
-            const appConfig = await configRes.json();
-            liffConfigRevision = appConfig.revision || '';
-            runtimePage = appConfig.page;
-            applyRuntime(appConfig);
-            renderRegistrationHourlyRates(appConfig.registration_hourly_rates);
             if (studioPreview) {
-                document.getElementById('registrationPreviewButton').textContent = '預覽模式';
+                await loadRegistrationPage();
                 return;
             }
-            const liffId = await loadLiffId();
-            if (!window.liff) {
-                await new Promise((resolve, reject) => {
-                    const script = document.createElement('script');
-                    script.src = 'https://static.line-scdn.net/liff/edge/2/sdk.js';
-                    script.onload = resolve;
-                    script.onerror = () => reject(new Error('目前無法載入 LINE 登入功能，請稍後重試。'));
-                    document.head.append(script);
-                });
-            }
-            await liff.init({liffId});
-            if (!liff.isLoggedIn()) { liff.login({ redirectUri: window.location.href }); return; }
-            currentIdToken = liff.getIDToken() || '';
-            if (hadSubmission && currentIdToken) await queryRegistrationStatus();
+            const [, sdk] = await Promise.all([loadRegistrationPage(), initializeRegistrationIdentity()]);
+            if (!sdk.isLoggedIn()) { sdk.login({ redirectUri: window.location.href }); return; }
+            currentIdToken = sdk.getIDToken() || '';
             if (!currentIdToken) throw new Error('無法確認您的 LINE 身分。請關閉此頁，再從 LINE 重新開啟申請表。');
+            updateRegistrationControls();
+            if (hadSubmission) await queryRegistrationStatus();
         } catch (error) {
             console.error("初始化失敗", error);
             showInitializationError(error);
@@ -792,6 +807,7 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
             passbookTemplate.replaceWith(passbookTemplate.content);
             setupPassbookCoverPreview();
         }
+        updateRegistrationControls();
         initializeLiff();
         document.getElementById('registrationStatusButton').addEventListener('click', queryRegistrationStatus);
         setupRefundPolicyAgreement();
@@ -1574,11 +1590,11 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
     function updateRegistrationControls() {
         const form = document.getElementById('registerForm');
         const retry = document.getElementById('registrationStatusButton');
-        const formLocked = registrationSubmissionPending || registrationResultUnknown || registrationConflict;
+        const formLocked = !runtimePage || registrationSubmissionPending || registrationResultUnknown || registrationConflict;
         form.inert = formLocked;
-        document.getElementById('registrationPreviewButton').disabled = studioPreview || formLocked;
+        document.getElementById('registrationPreviewButton').disabled = studioPreview || !currentIdToken || formLocked;
         retry.textContent = registrationConflict ? '查詢原申請' : '確認送出結果';
-        retry.hidden = !registrationResultUnknown || studioPreview;
+        retry.hidden = !registrationResultUnknown || studioPreview || !currentIdToken;
         retry.disabled = registrationSubmissionPending;
     }
 
@@ -1634,6 +1650,7 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
         pendingRegistrationApply = null;
         document.getElementById('statusMessage').style.display = 'none';
         const terminal = ['rejected', 'expired'].includes(receipt.identity_status);
+        document.getElementById('continueBindingButton').hidden = !surveyFirstEntry || terminal;
         document.getElementById('reapplyButton').style.display = terminal ? 'block' : 'none';
         const lifecycle = {pending_approval: '您可以關閉頁面，後續由工會審核。', approving: '工會正在處理這筆申請，您可以關閉頁面。', approved: '工會已核准你的申請。', rejected: '這次申請沒有通過。你可以聯絡工會，或重新申請。', expired: '這份申請已到期。請按「重新申請」。'};
         const successDescription = document.querySelector('.success-desc');

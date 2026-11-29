@@ -3,9 +3,11 @@ File: test_line_liff_entrypoint.py
 Description: 驗證 LIFF 身分入口、Rich Menu 導向與月嫂自助服務靜態契約。
 """
 
+from contextlib import closing
 import json
 from pathlib import Path
 import subprocess
+from urllib.parse import urlsplit
 
 import pytest
 from fastapi import HTTPException
@@ -46,7 +48,7 @@ def test_identity_page_reads_flow_context_after_liff_initialization() -> None:
     source = (ROOT / "line" / "static" / "identity.html").read_text(encoding="utf-8")
     initialize_source = source.split("async function initialize()", 1)[1]
 
-    initialization = initialize_source.index("await liff.init")
+    initialization = initialize_source.index("await sdk.init")
     context_read = initialize_source.index("readIdentityFlowContext()")
 
     assert initialization < context_read
@@ -195,6 +197,87 @@ def test_gateway_and_mobile_admin_use_canonical_liff_config_without_url_identity
     assert "urlUserId" not in gateway
     assert "?userId=" not in gateway
     assert "/api/line/config" not in mobile_admin
+
+
+@pytest.mark.parametrize(("path", "shell"), [
+    ("/line-identity?target=staff_verification", "#form"),
+    ("/line-mobile-admin", "#authLoading"),
+    ("/line-deposit-payment?case_no=synthetic", "#status"),
+    ("/line-staff-orders", "#keyword"),
+    ("/line-staff-schedule", "#pageMainHeading"),
+    ("/line-staff-payout", "#monthInput"),
+    ("/line-staff-profile-update", "h1"),
+    ("/line-staff-web-profile?staff_id=1&interaction=synthetic", "#status"),
+])
+def test_liff_shows_shell_and_starts_config_and_sdk_before_requesting_protected_data(path, shell):
+    from fastapi import FastAPI
+    from fastapi.staticfiles import StaticFiles
+    from fastapi.testclient import TestClient
+    from playwright.sync_api import expect, sync_playwright
+
+    from api.routes import line_deposit_payment, line_mobile_admin
+
+    pages = FastAPI()
+    for router in (line_identity.page_router, line_deposit_payment.page_router, line_mobile_admin.page_router):
+        pages.include_router(router)
+    pages.mount("/static", StaticFiles(directory=ROOT / "line/static"))
+    origin = "https://liff.example.test"
+    sdk_url = "https://static.line-scdn.net/liff/edge/2/sdk.js"
+    config_url = origin + "/api/v1/line/identity/runtime-config"
+    stalled = {}
+    protected_requests = []
+    sdk = """
+        window.liff = {
+            async init() {},
+            isLoggedIn: () => true,
+            getIDToken: () => { window.checkedToken = true; return window.testIdToken || ''; }
+        };
+    """
+
+    def respond(route):
+        url = route.request.url
+        pathname = urlsplit(url).path
+        if url in {config_url, sdk_url}:
+            stalled[url] = route
+        elif url == origin + path or (url.startswith(origin + "/") and pathname.startswith("/static/")):
+            result = client.get(path if url == origin + path else pathname)
+            route.fulfill(status=result.status_code, body=result.content, content_type=result.headers["content-type"])
+        elif url.startswith(origin + "/api/"):
+            protected_requests.append(pathname)
+            data = {"flow_id": "synthetic-flow"} if pathname.endswith("/flow/open") else {"status": "not_found"}
+            route.fulfill(json={"data": data})
+        else:
+            route.abort()
+
+    with TestClient(pages) as client, sync_playwright() as playwright, closing(playwright.chromium.launch()) as browser:
+        page = browser.new_page()
+        page.route("**/*", respond)
+        with page.expect_request(config_url), page.expect_request(sdk_url):
+            page.goto(origin + path, wait_until="domcontentloaded")
+        expect(page.locator(shell)).to_be_visible()
+        early_form = shell == "#form"
+        if early_form:
+            page.locator("#name").fill("合成月嫂")
+            expect(page.locator("#form button[type=submit]")).to_be_disabled()
+            page.locator("#form").dispatch_event("submit")
+        assert protected_requests == []
+
+        stalled[config_url].fulfill(json={"data": {"liff_id": "synthetic-liff"}})
+        stalled[sdk_url].fulfill(body=sdk, content_type="application/javascript")
+        page.wait_for_function("window.checkedToken")
+        assert protected_requests == []
+        if early_form:
+            expect(page.locator("#form button[type=submit]")).to_be_disabled()
+            page.add_init_script("window.testIdToken = 'synthetic-token'")
+            stalled.clear()
+            with page.expect_request(config_url), page.expect_request(sdk_url):
+                page.reload(wait_until="domcontentloaded")
+            page.locator("#name").fill("合成月嫂")
+            stalled[config_url].fulfill(json={"data": {"liff_id": "synthetic-liff"}})
+            stalled[sdk_url].fulfill(body=sdk, content_type="application/javascript")
+            expect(page.locator("#form button[type=submit]")).to_be_enabled()
+            expect(page.locator("#name")).to_have_value("合成月嫂")
+            assert "/api/v1/line/identity/flow/open" in protected_requests
 
 
 def test_identity_page_routes_mobile_admin_targets_without_opening_staff_flow() -> None:
