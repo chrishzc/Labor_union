@@ -8,6 +8,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Callable
 
+from domains.line.delivery import LineDeliveryStatus
 from domains.line.identities import LineDeliveryTaskId
 from shared_kernel.fingerprints import fingerprint_payload
 from shared_kernel.identities import IdempotencyReceipt
@@ -67,7 +68,7 @@ class LineDeliveryTaskAdminApplication:
                 raise LineDeliveryTaskNotFoundError(
                     f"找不到 LINE 發送任務 #{task_id.value}"
                 )
-            attempts = unit_of_work.delivery_tasks.attempts(task_id)
+            attempts = () if task.status is LineDeliveryStatus.SENT else unit_of_work.delivery_tasks.attempts(task_id)
             return task, attempts
 
     def cancel(self, command: ControlLineDeliveryTaskCommand):

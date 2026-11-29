@@ -5,7 +5,6 @@ Description: 統一受控管理端 namespace 的 correlation 與 Global typed er
 
 from __future__ import annotations
 
-import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -29,9 +28,9 @@ from api.schemas.errors import (
     GlobalTypedErrorResponseView,
     GlobalTypedErrorView,
 )
+from infrastructure.runtime.failure_log import RuntimeFailureSource, record_runtime_failure
 
 
-LOGGER = logging.getLogger("labor_union.api.typed_errors")
 CORRELATION_HEADER: Final = "X-Correlation-ID"
 CORRELATION_PATTERN: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$")
 CONTROLLED_PREFIXES: Final = ("/api/v1", "/internal/v1")
@@ -212,11 +211,11 @@ async def _handle_request_validation(request: Request, exc: Exception) -> Respon
 
 
 async def _handle_response_validation(request: Request, exc: Exception) -> Response:
+    _log_internal_failure(request, "response_contract_mismatch")
     if not isinstance(exc, ResponseValidationError):
         return PlainTextResponse("Internal Server Error", status_code=500)
     if not is_controlled_namespace(request.url.path):
         return PlainTextResponse("Internal Server Error", status_code=500)
-    LOGGER.error("Controlled API response validation failed")
     return _typed_response(
         500,
         _error_view(
@@ -229,9 +228,9 @@ async def _handle_response_validation(request: Request, exc: Exception) -> Respo
 
 
 async def _handle_unexpected_exception(request: Request, exc: Exception) -> Response:
+    _log_internal_failure(request, "internal_error")
     if not is_controlled_namespace(request.url.path):
         return PlainTextResponse("Internal Server Error", status_code=500)
-    LOGGER.error("Unhandled exception at controlled API boundary")
     return _typed_response(
         500,
         _error_view(
@@ -243,6 +242,14 @@ async def _handle_unexpected_exception(request: Request, exc: Exception) -> Resp
     )
 
 
+def _log_internal_failure(request: Request, error_code: str) -> None:
+    if not getattr(request.state, "correlation_id_provided", True):
+        job_id = _request_correlation(request)
+    else:
+        job_id = uuid4().hex
+    record_runtime_failure(RuntimeFailureSource.API, error_code, job_id)
+
+
 def _http_error_response(request: Request, exc: StarletteHTTPException) -> JSONResponse:
     correlation_id = _request_correlation(request)
     typed = _strict_typed_error(exc.detail)
@@ -250,6 +257,8 @@ def _http_error_response(request: Request, exc: StarletteHTTPException) -> JSONR
         error = typed.model_copy(update={"correlation_id": correlation_id})
     else:
         error = _legacy_or_fallback_error(exc.status_code, exc.detail, correlation_id, exc.headers)
+    if exc.status_code >= 500:
+        _log_internal_failure(request, error.code)
     return _typed_response(exc.status_code, error, headers=exc.headers)
 
 

@@ -108,7 +108,7 @@ async def _record_receipt(fingerprint, signature_present, outcome, count, correl
             correlation_id.value,
         )
     except Exception as error:
-        print(f"[LINE Webhook] Security receipt unavailable: {error}")
+        print(f"[LINE Webhook] Security receipt unavailable: {type(error).__name__}")
 
 
 __all__ = ["canonical_line_webhook"]

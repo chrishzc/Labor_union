@@ -11,7 +11,6 @@ import json
 import re
 from dataclasses import replace
 from datetime import datetime, timezone
-from hashlib import sha256
 from typing import Callable
 
 from domains.line.canonical_payload import canonical_line_payload_json
@@ -54,7 +53,7 @@ from subsystems.line.order_group_contracts import (
     LineOrderGroupWorkspaceEventPage,
     UnbindLineOrderGroupCommand,
     DeleteLineOrderGroupHistoryCommand,
-    group_binding_reply_key_prefix,
+    group_binding_reply_key,
 )
 from subsystems.line.ports import LineAuditIntent, LineUnitOfWorkPort
 from subsystems.line.delivery_admin_contracts import LineDeliveryAdminRecord
@@ -217,7 +216,7 @@ class LineOrderGroupApplication:
             self._reply_to_group(inbox, unit_of_work, _URL_PROMPT, GroupBindingReplyStage.URL)
             return True
 
-        case_no = _message_text(previous.event)
+        case_no = previous.case_no or _message_text(previous.event)
         if case_no is None:
             raise RuntimeError("group_binding_case_reply_missing_input")
         try:
@@ -366,8 +365,7 @@ class LineOrderGroupApplication:
         event_identity = inbox.event.event_id.value
         key = f"group-reply:{event_identity}:{suffix}"
         if isinstance(suffix, GroupBindingReplyStage):
-            prefix = group_binding_reply_key_prefix(inbox.event)
-            key = f"{prefix}{sha256(event_identity.encode()).hexdigest()}:{suffix.value}"
+            key = group_binding_reply_key(inbox.event, suffix)
         unit_of_work.delivery_tasks.enqueue(
             LineDeliveryRequest(
                 LineRecipient(

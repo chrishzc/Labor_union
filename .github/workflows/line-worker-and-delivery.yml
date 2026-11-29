@@ -66,3 +66,70 @@ jobs:
           tests/domains/external-integration/subsystems/line/modules/delivery-retention/contract/test_delivery_retention_repository.py
           tests/domains/external-integration/subsystems/line/modules/table-image-delivery/test_table_images.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/unit/test_shared_weekly_information.py
+
+  retention-contracts:
+    name: LINE retention, previews and runtime observation
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      APP_ENV: test
+      EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Confirm the exact candidate checkout
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD_SHA"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: python -m pip install -r requirements.txt pytest httpx2==2.10.0
+      - name: Install CJK font for table-image contracts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+          test -r /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+      - name: Verify Webhook recovery, completed delivery, previews and memory observation
+        run: >-
+          python -m pytest -q --junitxml=retention-api.xml
+          tests/domains/external-integration/subsystems/line/infrastructure/test_line_mysql_repositories.py
+          tests/domains/external-integration/subsystems/line/integration/test_informational_reply_only.py
+          tests/domains/external-integration/subsystems/line/modules/order-group-coordination/contract/test_order_group_commands.py
+          tests/domains/external-integration/subsystems/line/modules/delivery-retention/contract/test_delivery_retention.py
+          tests/domains/external-integration/subsystems/line/modules/delivery-retention/contract/test_delivery_retention_repository.py
+          tests/domains/external-integration/subsystems/line/modules/payment-overdue-reminders/test_payment_overdue_reminders.py
+          tests/domains/external-integration/subsystems/line/modules/worker-runtime-monitoring/contract/
+          tests/domains/external-integration/subsystems/line/subsystems/test_line_message_preview.py
+          tests/domains/external-integration/subsystems/line/subsystems/test_line_notification_rule_api.py
+          tests/domains/global/subsystems/runtime-governance/test_runtime_failure_log.py
+          tests/test_api_performance_middleware.py
+          tests/test_durable_job_worker.py
+          tests/test_line_delivery_public_query_route.py
+          tests/test_performance_snapshot.py
+          tests/test_private_runtime_operations.py
+      - run: python scripts/validate_spec_hygiene.py
+      - run: npm ci --ignore-scripts
+        working-directory: ui_react
+      - name: Verify application shell, notification preview and finance readback
+        working-directory: ui_react
+        run: >-
+          npm test -- --reporter=default --reporter=junit --outputFile.junit=retention-ui.xml
+          src/tests/domains/external-integration/subsystems/line/integration/line_rules_query_flow.test.tsx
+          src/tests/domains/external-integration/subsystems/line/integration/line_delivery_operations_workbench.test.tsx
+          src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/compact_case_drawer.test.tsx
+          src/tests/domains/global/subsystems/application-shell/modules/react-application-shell/system_status_entry_cutover.test.tsx
+      - run: npx --no-install tsc -b
+        working-directory: ui_react
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: line-retention-contract-reports
+          path: |
+            retention-api.xml
+            ui_react/retention-ui.xml

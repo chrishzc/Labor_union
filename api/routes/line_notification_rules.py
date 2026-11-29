@@ -18,7 +18,7 @@ from subsystems.line.message_copy import validate_copy_content, copy_fields, app
 from subsystems.line.notification_policy import RETIRED_ADMIN_NOTIFICATION_EVENTS
 from subsystems.line.service_completion_notifications import RETIRED_SERVICE_COMPLETION_PUSH_EVENT_CODE
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Path as ApiPath
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, Path as ApiPath
 from pymysql.err import InterfaceError, OperationalError
 
 from api.dependencies.admin_auth import (
@@ -126,8 +126,10 @@ def get_notification_rules(
 )
 def get_notification_rule_message_template(
     rule_id: str,
+    response: Response,
     principal: AdminPrincipal = Depends(require_line_configuration_reader),
 ):
+    response.headers["Cache-Control"] = "no-store"
     application = get_line_configuration_application()
     actor = admin_actor_context(principal)
     rule_snapshot = application.get(LineConfigurationKind.NOTIFICATION_RULES, actor)

@@ -1153,8 +1153,9 @@ SELECT p.id AS plan_id,p.case_no,
 FROM matching_line_interactions interaction
 JOIN line_inbox_events inbox ON inbox.source_user_id=interaction.recipient_line_user_id
 AND inbox.event_type='postback'
-AND JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$.postback.data')) REGEXP '^matching:[A-Za-z0-9_-]+:accepted$'
-AND SHA2(SUBSTRING_INDEX(SUBSTRING_INDEX(JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$.postback.data')),':',2),':',-1),256)=interaction.token_hash
+AND (JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$._webhook_receipt.matching_accepted_token_sha256'))=interaction.token_hash
+OR (JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$.postback.data')) REGEXP '^matching:[A-Za-z0-9_-]+:accepted$'
+AND SHA2(SUBSTRING_INDEX(SUBSTRING_INDEX(JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$.postback.data')),':',2),':',-1),256)=interaction.token_hash))
 WHERE interaction.plan_id=p.id AND interaction.action_scope='customer_decision'
 AND interaction.interaction_status<>'revoked'
 ORDER BY inbox.id DESC LIMIT 1) AS response_failure,

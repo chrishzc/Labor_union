@@ -72,6 +72,7 @@ class CasePaymentReminder:
     unavailable_reason: str | None
     message: str | None
     history: tuple[CaseReminderRecord, ...]
+    last_sent_at: datetime | None = None
 
 
 class PaymentOverdueReminderPort(Protocol):
@@ -117,8 +118,17 @@ class PaymentOverdueReminderApplication:
                     "本期已有寄送工作，請先確認原工作結果" if pending else None)
                 p_load = self._payload(unit,payment) if payment is not None else None
                 message = (p_load.get('altText') or p_load.get('text')) if isinstance(p_load, dict) else None
+                records = repo.history(case_no, stage)
+                sent = tuple(record for record in records if record.status == 'sent')
+                last_sent_at = max((record.sent_at for record in sent if record.sent_at is not None), default=None)
+                latest_sent_order = max(((record.requested_at, record.task_id) for record in sent), default=None)
+                open_work = tuple(record for record in records if record.status != 'sent' and (
+                    record.status in {'pending', 'processing', 'retryable_failed'}
+                    or latest_sent_order is None
+                    or (record.requested_at, record.task_id) > latest_sent_order
+                ))
                 result.append(CasePaymentReminder(case_no,stage,payment,'客戶私人聊天室',reason is None,
-                    reason,message,repo.history(case_no,stage)))
+                    reason,message,open_work,last_sent_at))
             return tuple(result)
 
     @staticmethod

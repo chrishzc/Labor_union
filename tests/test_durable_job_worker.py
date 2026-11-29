@@ -132,15 +132,18 @@ def test_terminal_domain_error_is_preserved_as_queryable_job_error():
 
 def test_unexpected_handler_error_is_redacted_and_never_persists_str_error():
     repository = FakeRepository(_lease())
+    transaction = FakeTransaction()
+    failures = []
 
     def leaking_handler(_payload):
         raise RuntimeError("secret-token-must-not-escape")
 
     worker = DurableJobWorker(
         repository,
-        FakeTransaction(),
+        transaction,
         {"test.command": leaking_handler},
         "worker-1",
+        failure_log=lambda code, job_id: failures.append((code, job_id, transaction.calls[-1])),
     )
 
     assert worker.recover_and_run_once() is True
@@ -148,6 +151,7 @@ def test_unexpected_handler_error_is_redacted_and_never_persists_str_error():
     assert payload["schema_version"] == 1
     assert payload["error"]["message"] == "Durable job execution failed."
     assert "secret-token" not in str(payload)
+    assert failures == [("durable_job_execution_failed", "job-1", "commit")]
 
 
 def test_terminal_transition_failure_is_not_reclassified_as_handler_failure():

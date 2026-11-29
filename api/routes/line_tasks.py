@@ -39,8 +39,7 @@ from api.schemas.line_tasks import (
 )
 from domains.line.delivery import LineDeliveryStatus, LineDeliveryTaskSnapshot
 from domains.line.identities import LineDeliveryTaskId
-from infrastructure.mysql.line_runtime_repository import MySqlLineRuntimeRepository
-from infrastructure.mysql.mysql_adapter import get_connection
+from infrastructure.runtime.monitor_state import runtime_monitor_state
 from shared_kernel.identities import CorrelationId, IdempotencyKey
 from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.line.delivery_admin_application import (
@@ -204,7 +203,9 @@ def task_detail(
     try:
         import json
         if json.loads(task.payload_json).get('_retention_expired') is True:
-            _raise_query_error(410, "line_delivery_history_expired", "此寄送紀錄已超過六個月，內容與嘗試明細已清除；必要處理憑證仍保留。", retryable=False)
+            _raise_query_error(410, "line_delivery_history_expired", "完整寄送內容與嘗試明細已清除。必要處理憑證仍保留。", retryable=False)
+        if task.status is LineDeliveryStatus.SENT:
+            _raise_query_error(410, "line_delivery_history_expired", "已完成的寄送內容請至 LINE 聊天室查看。", retryable=False)
         is_candidate_information = task.source_aggregate_type in CANDIDATE_INFORMATION_DELIVERY_SOURCES
         data = LineDeliveryPublicDetailView(
             handling=asdict(application.handling(task, admin_actor_context(principal))),
@@ -555,15 +556,8 @@ def _publish_wakeup() -> None:
 
 
 def _worker_health() -> dict[str, object]:
-    connection = get_connection()
-    try:
-        heartbeat = MySqlLineRuntimeRepository(connection).latest_heartbeat()
-    except Exception:
-        return {"status": "unknown", "running": False}
-    finally:
-        connection.close()
     return classify_line_worker_health(
-        heartbeat,
+        runtime_monitor_state.latest_line_heartbeat(),
         stale_after_seconds=float(os.getenv("LINE_WORKER_STALE_SECONDS", "90")),
     )
 

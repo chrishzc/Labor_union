@@ -5,7 +5,7 @@
 - subsystem: `line`
 
 ## Responsibility
-LINE 寄送內容與嘗試明細依六個臺灣日曆月到期整理，保留精簡 task 防重送與結清憑證；未完成、結果不明及租約中的工作不得清理。每筆 owner fresh lock、精確 command receipt、attempt 刪除與 linked intent/task 去內容化共用單一 outer UoW，不產生 provider effect。
+LINE 確認成功時移除 task 與 linked intent 的寄送正文及網址，保留精簡工作、防重送憑證及必要圖片來源。既有存量內容和嘗試明細依六個台灣日曆月到期整理。未完成、結果不明及租約中的工作不得清理。每筆 fresh lock、清理憑證、attempt 刪除與 linked intent/task 去內容化共用單一 outer UoW，零 LINE 發送。
 
 ## Implementation
 - primary: `subsystems/line/delivery_retention.py`
@@ -16,7 +16,7 @@ LINE 寄送內容與嘗試明細依六個臺灣日曆月到期整理，保留精
 - `api/routes/line_tasks.py` — 到期 detail typed 410，不回傳已清除內容。
 
 ## Contracts
-- `.arch-map/requirements/17A_LINE_Gateway_Inbox與通知投遞正式規格.md` §4.4、LINE-RET-01～04。
+- `.arch-map/requirements/17A_LINE_Gateway_Inbox與通知投遞正式規格.md` §4.4、LINE-RET-01～05。
 - attempt DELETE guard 的 fresh／preserve migration 歸 Global migration；保留原 registry-delete 邊界，新增精確 retention receipt 例外。
 
 ## Verification

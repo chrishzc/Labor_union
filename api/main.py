@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from api.exception_handlers import CorrelationBoundaryMiddleware, install_typed_error_handlers
 from api.middleware.compression import ResponseCompressionMiddleware
 from api.middleware.performance import ApiPerformanceMiddleware
+from infrastructure.runtime.failure_log import suppress_unsafe_asgi_logs
 from api.routes import (
     database_backup,
     admin_audit,
@@ -253,9 +254,10 @@ app.add_middleware(
     minimum_size=1024,
     compresslevel=5,
 )
-app.add_middleware(ApiPerformanceMiddleware)
 app.add_middleware(CorrelationBoundaryMiddleware)
+app.add_middleware(ApiPerformanceMiddleware)
 install_typed_error_handlers(app)
+suppress_unsafe_asgi_logs()
 
 
 @app.get("/static/bind.html", include_in_schema=False)

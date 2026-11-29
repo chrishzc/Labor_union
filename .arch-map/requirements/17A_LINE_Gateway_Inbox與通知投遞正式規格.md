@@ -13,6 +13,8 @@
 - **Webhook Inbox（`received → processing → completed | retry_pending | failed | ignored`）**：同 HTTP 批內事件共保存於單一 ingestion 交易，個別 event 獨立處理與交易隔離；缺 `webhookEventId` 以版本指紋識別。dispatch 任一步業務失敗整筆業務 UoW 回滾，再另開交易記 `retryable_failed`／`terminal_failed`。`follow / unfollow` 為官方帳號好友事件：僅維護目前好友狀態（時間早於 `last_event_at` 之晚到事件僅留歷史而不倒退目前好友狀態），系統不於 `follow` 建立身分流程或發送歡迎訊息（加入好友歡迎訊息改由 LINE 官方帳號設定）。
 - **M2 路由優先序**：採用確定性規則處理明確自助指令。一般詢問、客服及客訴由工會在 LINE 官方帳號直接處理。Webhook 完成驗簽及收件後，提交即時 Reply 所需的業務寫入與投遞紀錄，再呼叫 LINE Reply。其餘業務交背景處理，背景不補發 Reply 或以 Push 替代。詳見 [LINE Reply 規格](20_LINE客服與月嫂自助服務正式規格.md#32-line_webhook_reply-執行與驗證契約)。
 - **同事件即時與背景處理**。同一事件兼有即時 Reply 與背景業務時，保留 Inbox 租約至 Reply 嘗試結束後交回背景。程序中斷時沿既有租約逾期回收，詳見 [LINE Reply 規格](20_LINE客服與月嫂自助服務正式規格.md#32-line_webhook_reply-執行與驗證契約)。
+- **Webhook 內容保留（#455）**。HTTP 原始本文與驗簽資料只在請求記憶體。`line_inbox_events.payload_snapshot` 在 `pending`、`processing` 與 `retryable_failed` 保有正規化事件，讓 worker 依既有 MySQL 租約及到期時間恢復。`processed`／`ignored` 在完成交易中以精簡憑證取代事件，連同原訊息、附件網址、Reply Token 及 Postback Token 一起移除。即時 Reply 使用本次已驗簽請求的記憶體，沿用原聊天室、事件及 45 秒時限驗證。Redis 沿用通知 worker 醒來的用途，重啟恢復仍由 MySQL Inbox 負責。
+- **Inbox 完成憑證**。保留既有事件、來源及處理識別欄位、接收／發生／完成時間、版本、嘗試數與原 payload 指紋。另存去除易變欄位後的指紋以驗證 provider 重送。有效三步綁定的案號僅供原操作人於 10 分鐘內接下一步。客戶接受推薦使用 Postback 憑證的雜湊關聯目前的處理狀態。正式群組綁定、客服、媒合回覆與簽約證據仍由原 owner 提供查詢。終態失敗沿用既有未完成紀錄與客戶回覆待核對，既有終態資料需另行確認整理。Inbox 另有既有驗簽憑證，保存請求指紋、簽章存在與否、驗證結果、事件數、關聯 ID 與時間。Webhook 排錯主機 log 記錯誤代碼及內部 Inbox 列 ID。
 - **Delivery Task（`pending → processing → sent | retryable_failed | failed | cancelled`）**：
   - Worker 每輪逐筆取得短效未過期租約（預設批大小 25 筆）並於送前重驗未取消；同鍵入列必回既有 task／receipt。
   - 重試、取消與最終失敗工作之結清依 [LINE 異常處理契約](#42-不再寄送與結清)。
@@ -34,6 +36,13 @@
 |---|---|---|---|---|
 | DELIVERY-QUERY-01 | 工作集合固定且跨越一頁，後頁含首次付款提醒及自動追蹤。 | 查看完整寄送紀錄及款項提醒。 | 依序查第一頁、第二頁、末頁與超出末頁，另查 `category=reminder`、`source_type=finance`。 | 合法提醒均呈現為 `finance`，各頁總數與同一資格集合一致，無工作重複或遺漏，超出末頁回空集合；Query 零寫入、零發送，回應持續遮罩敏感內容。 |
 | DELIVERY-QUERY-02 | 查詢結果含未定義的來源。 | 判斷清單是否完整可用。 | 查詢包含該工作的頁面。 | 整次 Query 回 typed unavailable，不洩漏 raw recipient、payload、來源內容或 provider detail，不送訊息、不改 task／receipt。 |
+
+### 2.2 Webhook 恢復與完成憑證驗收
+
+| ID | S：情境與前提 | T：人員任務 | A：操作 | R：可判定結果 |
+|---|---|---|---|---|
+| LINE-INBOX-RET-01 | 合成事件已入列，包含測試附件網址。 | 確認中斷後能繼續處理。 | 在事件有租約時停止 worker。租約到期後啟動新 worker，先模擬一次可重試失敗，再讓同一事件處理成功。 | 租約到期後可從 DB 讀回原事件。等待重試期間內容仍可用。成功提交後只留下完成憑證，既有業務寫入可回讀。 |
+| LINE-INBOX-RET-02 | 已完成的事件有 provider 事件 ID。 | 阻止同一事件再次寫入。 | 使用原事件 ID 及新 Reply Token 重送，再以同 ID 更改業務內容重送。 | 正常重送回既有事件，修改內容回傳衝突，兩次都未重複執行業務。主機 log 與完成憑證均無原事件、附件網址或權杖。 |
 
 ## 3. 服務群組綁定、待辦與代班邀請
 
@@ -106,12 +115,21 @@
 | LINE-RESEND-02 | 工作正在排送、等待自動重試、結果不明、來源已失效或權限不足 | 知道原因並避免誤發 | 開啟提示並嘗試直接提交，另模擬來源查詢失敗 | 提示區分狀態並提供適用的核對入口；未授權或不適用的提交零額外發送；來源失敗時不當作無待辦 |
 
 
-### 4.4 寄送紀錄六個月滾動保存
+### 4.4 寄送狀態與完整內容整理
 
-- 使用者核定完整寄送內容與嘗試明細滾動保留六個月。以目前時間轉 Asia/Taipei 後向前六個日曆月計算 cutoff，月末不存在同日則取該月最後一日，保留時分秒；轉 UTC 與資料庫比較。嚴格早於 cutoff 才到期，恰在邊界仍保留。
+- LINE 確認送達 provider 時，同一交易提交 `sent`、嘗試回執及 linked intent 的 `provider_accepted` 狀態，移除 task 與 intent 的訊息正文及投遞連結。待送、處理中、等待重試及結果不明仍保留工作所需資料。經辦在 LINE 聊天室查看已寄出的內容。管理列表及逐筆詳情不提供已完成寄送歷史，財務原畫面只取得該期最近成功時間與待處理工作。
+- 既有六個台灣日曆月清理繼續整理符合條件的終態嘗試明細與存量內容。以目前時間轉 Asia/Taipei 後向前六個月計算截止時間。月末不存在同日則取該月最後一日，保留時分秒，再轉 UTC 比較。嚴格早於截止時間才到期，恰在邊界仍保留。依 #458 撤除本輪提案的 1089 與另加的七天清理，不新增 migration 或清理排程。圖片簽名網址沿用原發行時的有效期，該期限不作為寄送資料清理依據。正式存量刪除與部署另依專案流程授權。
 - 只有 `sent`／`cancelled` 且最後更新時間與所有 attempt 完成時間均早於 cutoff、所有租約欄位空、寄送結果已確認者可整理。`pending`／`processing`／`retryable_failed`／未解決 `failed`、目前或最後 attempt 尚有 `line_reply_outcome_uncertain`、linked intent 尚未到相符終態及未來時間一律保留。例如一筆待重試工作即使已建立超過六個月，也仍保留；只有符合本段全部條件才可整理，不只看建立時間。
 - 到期同交易刪除該工作 attempt 明細，將 task 與所有 linked notification intent 完整 payload 替換為明確 `_retention_expired=true` 標記，移除 task 長錯誤說明。不得僅隱藏 UI 而保留相同正文副本。line inbox 的入站內容、業務來源與其他 Domain facts 不屬本次寄送紀錄清理範圍。 候選卡片移除上次寄送比較。已到期的舊比較快照不再由候選查詢或 LINE 圖片端點讀取，存量實體刪除另依正式資料清理流程授權。
 - task 精簡主列保留原 ID、recipient/source 身分、原 payload fingerprint、idempotency/correlation key、終態、時間與累計嘗試數，供既有 source linkage、付款已通知及防重送核對；不變更原 fingerprint 或原最後更新時間。LINE command receipts、audit、人工結清原因、綁定誤報消除及來源停送憑證不刪除。這些是必要操作證據，不能當成可復原完整內容的歷史。
+- 寄送時渲染文案及 provider 請求在程序記憶體。DB 的 `line_delivery_tasks` 在成功後只留下前述操作欄位與必要圖片來源。`line_notification_intents` 留下來源關聯、終態及原指紋，payload 清空。`line_delivery_attempt_events` 沿用 append-only 回執和六個月清理，包括結果代碼、時間、操作鍵與 provider 訊息識別。主機 log 的排錯事件使用工作 ID 與安全錯誤代碼。Redis 沿用既有通知喚醒用途。
+
+| 業務用途 | 最小資料、來源與保留條件 |
+|---|---|
+| LINE 圖片取檔 | `line_delivery_tasks.payload_snapshot` 依原索引保留表格文件與需取用的履歷 PNG。已簽發網址按原期限驗簽，DB 不保留 URL 本身。圖片取檔與候選比較退場分別由 #456 與 #457 驗收。既有只供比較的到期快照停讀，存量實體刪除另依正式資料清理流程授權。 |
+| 客戶確認 | `matching_notification_intents` 的正式確認包、確認版本及相關互動記錄按 Scheduling 現行契約，由原確認入口讀取，不以 LINE 投遞正文重建。 |
+| 付款時點 | 原期款、義務與來源由財務 owner 提供，送出時點從對應 `sent` 工作的 `sent_at_utc` 取最近一次。 |
+| 同一操作回讀 | task ID、原 idempotency key／指紋、終態、命令與 attempt 回執支援讀回及防重送。已送成功的原操作可讀回既有結果，訊息內容由 LINE 聊天室提供。 |
 - 清理屬 LINE owner 維護工作，沿 canonical worker 的 additional worker 接線，每輪有界最多 25 筆候選，每筆 fresh lock task、attempt 與 intent，由一個 outer UoW 保存精確 task/cutoff 清理憑證、執行刪除與去內容化、提交；失敗 rollback 該筆，不產生 provider call。舊資料庫須先套正式 additive guard migration，禁止關閉既有 append-only trigger。
 - attempt DELETE 只接受精確 session command key 對應 durable `line_command_receipts` 的 `line-delivery-retention:<task_id>` result_reference，snapshot task_id/cutoff 一致，且 DB fresh task 仍為無租約的合法終態、最後更新及該 attempt 完成時間早於 cutoff；保留原 registry-delete 例外。session command key 於 finally 清除，不以無憑證旗標開放刪除。
 - 清理後列表及總數同時排除到期標記，直接開啟舊 detail 回 typed `410 line_delivery_history_expired`，顯示內容與明細已到期，而非假空白或泛用 500。既有工作鍵 enqueue 仍回同 task，不重建、不重新發送；原圖片下載不再提供已清除內容；原來源或其精確 replay 內容已到期時，Preview／Apply 拒絕以舊來源補送，回 `notification_source_history_expired`，新業務事件仍按目前資格判斷。尚未處理的異常不受六個月限制。
@@ -119,6 +137,7 @@
 
 | ID | S | T | A | R |
 |---|---|---|---|---|
+| LINE-RET-05 | 待送工作含訊息及有效圖片來源 | 確認成功並讀回原操作 | 以測試 provider 回覆成功，重新開 repository，查詢 task、intent、圖片、原鍵與寄送列表 | task 與 intent 無寄送正文／網址，圖片仍可取回，原鍵讀回同工作 ID，列表無已完成工作 |
 | LINE-RET-01 | 六個月前後及月底、跨年工作同時存在 | 按六個日曆月整理已完成歷史 | 固定臺灣時鐘，執行 worker 並讀回 task、attempt、intent | 嚴格早於 cutoff 的合法終態去正文及明細，邊界與新工作不變；所有正文副本同步整理 |
 | LINE-RET-02 | 待送、處理中、重試、未解決失敗或結果不明已超過六個月 | 保留仍需處理的工作 | 執行相同清理 | payload、attempt、狀態與待辦不變；不發送 LINE |
 | LINE-RET-03 | 工作已到期整理、來源已人工結清 | 防止清理後重送與誤報復活 | 用原鍵 enqueue、重跑清理、查詢兩份待辦與舊 detail | enqueue 回同 task，重跑零重複整理；停送／消除憑證保留；舊 detail typed410，列表count/items一致排除 |
@@ -134,6 +153,7 @@
 - **通知文案編輯器與公版預覽（`LINE-PREVIEW-01～08`、`LINE-COPY-01～05`、`LINE-COPY-EDITOR-01～02`、`LINE-COPY-CATALOG-01`）**：
   - 由 `GET /api/v1/line/message-previews/catalog`、`GET /api/v1/line/message-previews/subjects` 與 `POST /api/v1/line/message-previews/preview` 提供公版索引、對象搜尋與即時渲染；目錄依 `MESSAGE_TEMPLATES` 維護全部通知文字與確認卡片（內文編輯框預設高度 `504px`、正式媒合僅列「正式媒合－客戶完整推薦確認包」，保留各身分獨立成功文案 `identity_bound_customer | _staff | _admin` 與 `PUT` CAS 版本防衝突）。
   - 「通知與發送」工作台使用零寫入公版 `data_source=sample`（`Cache-Control: no-store`，固定範例不含真實個資或發送動作）。「寄送案件資訊」節點以整包呈現，頁面內容見 [媒合候選池規格](02A_媒合候選池與客戶決定及通勤規格.md#31-寄送案件資訊候選詢問與更新詢問期間)。
+  - 載入狀態、試改預覽及公版渲染結果只存於當次前端或後端程序記憶體，資料庫與主機 log 不保存這些結果。含 `sample_preview` 的文案查詢與公版預覽皆回 `Cache-Control: no-store`。重載畫面或重啟服務後，以已保存的正式設定與適用的唯讀來源重新產生結果。
   - 編輯區依卡片實際欄位提供標題、說明及按鈕名稱的定位入口。即時預覽保留原卡支援的顏色、間距與按鈕樣式。重新渲染草稿時顯示更新狀態，沿用同一則訊息的上次預覽直到新結果到達。預覽中的按鈕只顯示用途，無法執行正式動作。
   - 「通知與發送」的編輯工作台左側呈現直式 LINE 流程圖，依媒合到服務、登記與身分、自助服務與留言及取消與結算分類，各分類按業務步驟排列。展開步驟可直接選擇訊息，中央開啟文案編輯或唯讀內容，右側直接以公版資料呈現即時手機預覽。工作台的中央區僅提供訊息內容維護。切換訊息套用既有草稿保護。流程圖深連結開啟同一工作台，訊息深連結直接定位對應範本與左側步驟。簽約使用外部平台。工會人員回收簽署文件，並可在 LINE 官方帳號聊天後台選用範本手動發送簽署提醒。
   - 未對應流程的範本可在「其他通知」查看。帳務範本深連結定位對應流程與原範本。帳務頁的排程與通知條件入口見 [LINE-PAY-05～07](20_LINE客服與月嫂自助服務正式規格.md#62-繳款提醒與人工收據規範)。

@@ -28,6 +28,8 @@ class DurableJobWorker:
         worker_id: str,
         lease_seconds: int = 60,
         retry_delay_seconds: int = 15,
+        *,
+        failure_log: Callable[[str, str], None] | None = None,
     ):
         self._repository = repository
         self._transaction = transaction
@@ -35,6 +37,7 @@ class DurableJobWorker:
         self._worker_id = worker_id
         self._lease_seconds = lease_seconds
         self._retry_delay_seconds = retry_delay_seconds
+        self._failure_log = failure_log
 
     def recover_and_run_once(self) -> bool:
         self._in_transaction(
@@ -61,10 +64,7 @@ class DurableJobWorker:
         try:
             _private_receipt, reference = handler(lease.command.payload)
         except TerminalDurableJobError as error:
-            outcome = DurableJobFailureOutcome.from_typed_error(error.error)
-            self._in_transaction(
-                lambda: self._repository.fail_canonical_claim(lease, outcome)
-            )
+            self._record_failure(lease, DurableJobFailureOutcome.from_typed_error(error.error))
         except RetryableDurableJobError as error:
             outcome = DurableJobFailureOutcome(
                 "unavailable",
@@ -72,22 +72,14 @@ class DurableJobWorker:
                 error.message,
                 retryable=True,
             )
-            self._in_transaction(
-                lambda: self._repository.fail_canonical_claim(
-                    lease,
-                    outcome,
-                    self._retry_delay_seconds,
-                )
-            )
+            self._record_failure(lease, outcome, self._retry_delay_seconds)
         except Exception:
             outcome = DurableJobFailureOutcome(
                 "internal",
                 "durable_job_execution_failed",
                 "Durable job execution failed.",
             )
-            self._in_transaction(
-                lambda: self._repository.fail_canonical_claim(lease, outcome)
-            )
+            self._record_failure(lease, outcome)
         else:
             outcome = DurableJobSuccessOutcome(reference)
             self._in_transaction(
@@ -100,9 +92,14 @@ class DurableJobWorker:
             "durable_job_handler_not_registered",
             "No durable worker handler is registered for this command.",
         )
-        self._in_transaction(
-            lambda: self._repository.fail_canonical_claim(lease, outcome)
-        )
+        self._record_failure(lease, outcome)
+
+    def _record_failure(
+        self, lease: DurableJobLease, outcome: DurableJobFailureOutcome, retry_after_seconds: int | None = None,
+    ) -> None:
+        self._in_transaction(lambda: self._repository.fail_canonical_claim(lease, outcome, retry_after_seconds))
+        if self._failure_log is not None:
+            self._failure_log(outcome.code, lease.job_id)
 
     def _in_transaction(self, operation):
         self._transaction.begin()
