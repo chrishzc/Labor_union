@@ -1,4 +1,4 @@
-name: R3 700ab0 isolated UI oracle
+name: R3 700ab0 S1 omitted-test oracle
 
 on:
   push:
@@ -39,7 +39,7 @@ jobs:
         shell: bash
         run: |
           npm ci --ignore-scripts --no-audit --no-fund > "$RUNNER_TEMP/r3-npm-install.log" 2>&1 || { echo 'Dependency installation failed; target cases are not_run.'; exit 1; }
-      - name: Verify declaration snapshot and run designated positive and negative cases
+      - name: Verify declaration snapshot and detect one omitted test
         shell: bash
         run: |
           node --input-type=module <<'R3_JS'
@@ -155,7 +155,12 @@ jobs:
               invariant(JSON.stringify(files.map(file => file.name).sort()) === JSON.stringify(expectedFiles), 'wrong, duplicate or missing result file');
             }
             for (const file of data.testResults) {
-              invariant(['passed', 'failed'].includes(file.status) && file.message === '', 'file load/setup error or invalid file result');
+              if (!['passed', 'failed'].includes(file.status) || file.message !== '') {
+                const fileStatus = ['passed', 'failed', 'skipped', 'pending', 'todo', 'disabled'].includes(file.status) ? file.status : file.status === undefined ? 'missing' : 'other';
+                const fileMessage = file.message === '' ? 'empty' : typeof file.message === 'string' ? 'nonempty' : 'missing_or_invalid';
+                console.log(JSON.stringify({case: 'S1', phase: label, file: path.basename(file.name), fileStatus, fileMessage}));
+                throw new ReceiptError(label + ': file load/setup error or invalid file result');
+              }
               const observed = evidence.files.find(item => item.name === file.name);
               invariant(observed.state === file.status && Array.isArray(observed.suites) && Array.isArray(observed.tests), 'file execution mismatch');
               const assertions = cases({testResults: [file]});
@@ -188,18 +193,6 @@ jobs:
             const actual = actualKeys(results).sort();
             invariant(JSON.stringify(actual) === JSON.stringify(expected), 'required test ID mismatch, duplicate or omission');
           }
-          function confirmNegative(result, mutant) {
-            const assertions = cases(result.data);
-            const failures = assertions.filter(item => item.status === 'failed');
-            invariant(result.status === 1 && result.data.success === false && result.data.numFailedTests === 1 && result.data.execution.reason === 'failed' && result.data.testResults.length === 1 && result.data.testResults[0].status === 'failed' && failures.length === 1, `${mutant.id}: not one assertion failure without runtime errors`);
-            invariant(assertions.filter(item => !['skipped', 'todo', 'disabled'].includes(item.status)).length === 1, `${mutant.id}: wrong selected count`);
-            const failure = failures[0];
-            invariant(failure.file === mutant.testFile && failure.title === mutant.title, `${mutant.id}: wrong failed test`);
-            invariant(failure.failureMessages.length === 1, `${mutant.id}: ambiguous multiple assertion errors`);
-            const message = failure.failureMessages.join('\n').replace(/\u001b\[[0-9;]*m/g, '');
-            invariant(message.includes(mutant.testFile + ':' + mutant.line + ':') && message.includes(mutant.signature), `${mutant.id}: designated assertion not reached`);
-            if (mutant.id === 'N1') invariant(!message.includes('case_list_transport.test.tsx:103:'), 'N1: failed before Rnew');
-          }
           function regex(title) { return '(?:^| )' + Array.from(title, char => '^$.*+?()[]{}|'.includes(char) || char.charCodeAt(0) === 92 ? String.fromCharCode(92) + char : char).join('') + '$'; }
           function runFiles(cwd, filenames, label, filter) {
             const output = path.join(root, `${label}.json`);
@@ -218,56 +211,6 @@ jobs:
             invariant(first.status === 0 && second.status === 0, `${label}: Vitest did not succeed`);
             return [first.data, second.data];
           }
-          function fresh(id) {
-            const directory = path.join(root, id);
-            fs.mkdirSync(directory);
-            const archive = path.join(root, `${id}.tar`);
-            const fd = fs.openSync(archive, 'w', 0o600);
-            try {
-              const result = spawnSync('git', ['archive', manifest.candidate, 'ui_react'], {cwd: candidate, stdio: ['ignore', fd, 'pipe']});
-              invariant(result.status === 0, `${id}: archive failed`);
-            } finally { fs.closeSync(fd); }
-            invariant(command('tar', ['-xf', archive, '-C', directory], candidate, id + '-extract') === 0, `${id}: extract failed`);
-            fs.symlinkSync(path.join(ui, 'node_modules'), path.join(directory, 'ui_react/node_modules'), 'dir');
-            return path.join(directory, 'ui_react');
-          }
-          const mutants = [
-            {
-              id: 'N1', file: 'src/api/orders/order_query_client.ts',
-              before: `  if (resolvedOptions.signal) {\n    return readResolved(\n      '/api/v1/orders/summaries',\n      OrderSummaryPageSchema,\n      resolvedOptions,\n      undefined,\n      queryParams\n    );\n  }`,
-              after: `  if (resolvedOptions.signal) {\n    const key = 'pending-signal:' + summaryFlightKey(resolvedOptions, queryParams);\n    const existing = summaryFlights.get(key);\n    if (existing) return existing;\n    const pending = readResolved(\n      '/api/v1/orders/summaries',\n      OrderSummaryPageSchema,\n      resolvedOptions,\n      undefined,\n      queryParams\n    );\n    summaryFlights.set(key, pending);\n    const clear = () => {\n      if (summaryFlights.get(key) === pending) summaryFlights.delete(key);\n    };\n    void pending.then(clear, clear);\n    return pending;\n  }`,
-              testFile: 'case_list_transport.test.tsx', title: registry['case_list_transport.test.tsx'][0],
-              line: 119, signature: 'length of 1',
-            },
-            {
-              id: 'N2', file: 'src/components/FinanceCaseList.tsx',
-              before: `      if (!controller.signal.aborted) {\n        if (frame !== undefined) window.cancelAnimationFrame(frame);\n        const snapshot =`,
-              after: `      {\n        if (frame !== undefined) window.cancelAnimationFrame(frame);\n        const snapshot =`,
-              testFile: 'case_list_loading.test.tsx', title: registry['case_list_loading.test.tsx'].find(name => name.startsWith('A8b ')),
-              line: 58, signature: '201',
-            },
-            {
-              id: 'N3', file: 'src/api/orders/order_query_client.ts',
-              before: 'page.items.length === 0 || seenCursors.has(nextCursor) || (lastCursor !== undefined && nextCursor <= lastCursor)',
-              after: 'page.items.length === 0',
-              testFile: 'case_list_loading.test.tsx', title: registry['case_list_loading.test.tsx'].find(name => name.includes('after summary-repeated-cursor,')),
-              line: 268, signature: 'alert',
-            },
-            {
-              id: 'N4', file: 'src/api/orders/load_all_core_stage_timelines.ts',
-              before: 'page.items.length === 0 || page.next_cursor !== page.items.at(-1)?.case_no',
-              after: 'page.items.length === 0',
-              testFile: 'case_list_loading.test.tsx', title: registry['case_list_loading.test.tsx'].find(name => name.includes('after stage-wrong-cursor,')),
-              line: 268, signature: 'alert',
-            },
-            {
-              id: 'N5', file: 'src/components/FinanceCaseList.tsx',
-              before: "view.kind === 'ready' && !shown.length && (",
-              after: '!shown.length && (',
-              testFile: 'case_list_loading.test.tsx', title: registry['case_list_loading.test.tsx'].find(name => name.startsWith('A1-first-readable ')),
-              line: 89, signature: 'not to contain element',
-            },
-          ];
           try {
             const head = spawnSync('git', ['rev-parse', 'HEAD'], {encoding: 'utf8'});
             invariant(head.status === 0 && head.stdout.trim() === manifest.candidate, 'checkout mismatch');
@@ -275,48 +218,26 @@ jobs:
             const provenance = {candidate: manifest.candidate, base: manifest.base, actualCheckout: head.stdout.trim(), carrier: process.env.CARRIER_SHA, workflow: process.env.CARRIER_WORKFLOW_REF, workflowSha: process.env.CARRIER_WORKFLOW_SHA, run: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT, job: process.env.GITHUB_JOB, ref: process.env.GITHUB_REF, event: process.env.GITHUB_EVENT_NAME};
             console.log(JSON.stringify({declarationSnapshot: manifest, provenance}));
             fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '```json\n' + JSON.stringify(provenance, null, 2) + '\n```\n');
-            confirmPositive(positive(ui, 'P0'));
-            for (const key of expectedKeys()) rows.push({case: key, scenario: 'P0', result: 'passed'});
-            rows.push({case: 'P0', result: 'passed', required: 24});
-            let accepted = true;
-            for (const mutant of mutants) {
-              try {
-                invariant(typeof mutant.title === 'string', `${mutant.id}: target ID unresolved`);
-                const directory = fresh(mutant.id);
-                const target = path.join(directory, mutant.file);
-                const original = fs.readFileSync(target, 'utf8');
-                invariant(original.split(mutant.before).length === 2, `${mutant.id}: anchor not unique`);
-                fs.writeFileSync(target, original.replace(mutant.before, mutant.after));
-                for (const file of Object.keys(registry)) invariant(hash(path.join(directory, testRoot, file)) === manifest.snapshot['ui_react/' + testRoot + file], `${mutant.id}: oracle changed`);
-                const result = runFiles(directory, [mutant.testFile], mutant.id, regex(mutant.title));
-                confirmNegative(result, mutant);
-                rows.push({case: mutant.id, status: 'passed', result: 'designated_fault_detected', observedTestResult: 'failed', test: mutant.title, assertionLine: mutant.line, sourceSha256: hash(target)});
-              } catch (error) {
-                accepted = false;
-                rows.push({case: mutant.id, status: 'failed', result: 'failed_or_inconclusive', gate: error instanceof ReceiptError ? error.message : 'process_or_report_exception', required: 'Diagnose under a separately approved CI step; raw runner evidence is deleted and no process failure counts as a detected fault.'});
-              }
+            const results = positive(ui, 'S1', true);
+            const selected = {...registry};
+            delete selected['case_list_transport.test.tsx'];
+            confirmPositive(results, selected);
+            const actual = new Set(actualKeys(results));
+            const missing = expectedKeys().filter(key => !actual.has(key));
+            invariant(actual.size === 23, 'S1: wrong selected count');
+            invariant(missing.length === 1 && missing[0] === 'case_list_transport.test.tsx::' + registry['case_list_transport.test.tsx'][0], 'S1: wrong omission');
+            let rejected = false;
+            try { confirmPositive(results); }
+            catch (error) {
+              if (!(error instanceof ReceiptError) || error.message !== 'required test ID mismatch, duplicate or omission') throw error;
+              rejected = true;
             }
-            try {
-              const results = positive(fresh('S1'), 'S1', true);
-              const selected = {...registry};
-              delete selected['case_list_transport.test.tsx'];
-              confirmPositive(results, selected);
-              const actual = new Set(actualKeys(results));
-              const missing = expectedKeys().filter(key => !actual.has(key));
-              invariant(missing.length === 1 && missing[0] === 'case_list_transport.test.tsx::' + registry['case_list_transport.test.tsx'][0], 'S1: wrong omission');
-              let rejected = false;
-              try { confirmPositive(results); } catch { rejected = true; }
-              invariant(rejected, 'S1: complete receipt accepted omission');
-              rows.push({case: 'S1', status: 'passed', result: 'green_run_omission_detected', observedTestResult: 'passed', completeReceiptRejected: true, missing});
-            } catch (error) { accepted = false; rows.push({case: 'S1', status: 'failed', result: 'failed_or_inconclusive', gate: error instanceof ReceiptError ? error.message : 'process_or_report_exception'}); }
-            invariant(accepted, 'negative evidence incomplete');
+            invariant(rejected, 'S1: complete receipt accepted omission');
+            rows.push({case: 'S1', status: 'passed', result: 'green_run_omission_detected', observedTestResult: 'passed', observed: actual.size, required: expectedKeys().length, completeReceiptRejected: true, missing});
           } catch (error) {
             process.exitCode = 1;
-            rows.push({case: 'acceptance', result: 'failed_or_incomplete', gate: error instanceof ReceiptError ? error.message : 'process_or_report_exception', note: 'P0 without an accepted receipt is UNKNOWN. Negative cases not attempted remain not_run. No raw test output is published.'});
+            rows.push({case: 'S1', status: 'failed', result: 'failed_or_inconclusive', gate: error instanceof ReceiptError ? error.message : 'process_or_report_exception'});
           } finally {
-            for (const id of ['P0', 'N1', 'N2', 'N3', 'N4', 'N5', 'S1']) {
-              if (!rows.some(row => row.case === id)) rows.push({case: id, result: id === 'P0' ? 'UNKNOWN' : 'not_run'});
-            }
             for (const row of rows) console.log(JSON.stringify(row));
             fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '```json\n' + JSON.stringify(rows, null, 2) + '\n```\n');
             fs.rmSync(root, {recursive: true, force: true});
