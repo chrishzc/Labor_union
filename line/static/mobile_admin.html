@@ -261,7 +261,6 @@ Description: 提供 LINE 工會人員獨立的待辦、客服、訂單狀態與�
     <div id="operationsMetrics" class="metric-grid"></div>
   </section>
 </main>
-<script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
 <script>
 let idToken = "";
 let target = "staff_review";
@@ -489,6 +488,17 @@ async function postJson(url, body) {
   return result.data;
 }
 
+function loadLiffSdk() {
+  if (typeof liff !== "undefined") return Promise.resolve(liff);
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "https://static.line-scdn.net/liff/edge/2/sdk.js";
+    script.onload = () => resolve(window.liff);
+    script.onerror = () => reject(new Error("手機工作台暫時無法載入 LINE 登入。請稍後重試。"));
+    document.head.append(script);
+  });
+}
+
 async function init() {
   try {
     target = supportedTargets.includes(targetFromUrl()) ? targetFromUrl() : "staff_review";
@@ -497,11 +507,14 @@ async function init() {
       revealMobileAdmin();
       return;
     }
-    const configResponse = await fetch("/api/v1/line/identity/runtime-config");
+    const [configResponse, sdk] = await Promise.all([
+      fetch("/api/v1/line/identity/runtime-config"),
+      loadLiffSdk(),
+    ]);
     const configResult = await configResponse.json();
     const liffId = configResult.data?.liff_id;
     if (!configResponse.ok || !liffId) throw new Error("手機工作台暫時無法開啟。請聯絡工會確認 LINE 入口設定。");
-    await liff.init({liffId});
+    await sdk.init({liffId});
     if (!liff.isLoggedIn()) {
       const redirect = new URL("/line-identity", location.origin);
       redirect.searchParams.set("target", target);

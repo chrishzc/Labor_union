@@ -9,6 +9,7 @@
 
 ## Implementation
 - primary: `line/static/register.html`
+- 市民由 `line/static/gateway.html` 選「還沒填」後開啟一般需求調查。取得原申請的有效收件回執後，由申請結果頁接到 `line/static/bind.html` 的姓名與手機核對。
 - 非市民頁面共用表單 presentation，以 server-owned body marker 切換 HCM＋BeClass 合併必填及 typed payload；不由 query string 決定正式身分。
 - entrypoints:
   - `/line-registration`

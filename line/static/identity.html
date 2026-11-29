@@ -10,7 +10,6 @@ Description: 提供 LIFF 身分與登記前導流程，安全顯示 typed flow �
   <title>LINE 身分確認</title>
   <meta property="og:title" content="新竹市月子工會｜LINE 身分確認與帳號綁定">
   <meta property="og:description" content="請開啟此官方安全頁面完成客戶、月嫂或工會帳號驗證綁定。">
-  <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
   <style>
     body { margin: 0; min-height: 100vh; background: linear-gradient(135deg,#eef2f7,#d9e2ec); color: #334e68; font-family: 'Noto Sans TC',sans-serif; }
     main { max-width: 480px; margin: 0 auto; padding: 28px 18px; }
@@ -174,6 +173,7 @@ function buildForm(definition) {
   }
   const button = document.createElement("button");
   button.type = "submit";
+  button.disabled = true;
   button.textContent = "確認送出身分驗證";
   const previewBox = document.getElementById("identity-preview");
   form.append(button);
@@ -184,7 +184,9 @@ function buildForm(definition) {
 function showIdentityEntry(definition, purpose) {
   buildForm(definition);
   if (purpose !== "customer_binding") {
-    document.getElementById("form").hidden = false;
+    const form = document.getElementById("form");
+    form.querySelector("button[type=submit]").disabled = false;
+    form.hidden = false;
     return;
   }
   document.getElementById("description").textContent = "已在新竹市政府平台完成申請登記嗎？";
@@ -365,7 +367,7 @@ async function recoverPendingBinding(definition) {
 
 async function submitForm(event, definition, button, previewBox) {
   event.preventDefault();
-  if (bindingResultUnknown || button.disabled) return;
+  if (!idToken || !flowId || bindingResultUnknown || button.disabled) return;
   let applySubmitted = false;
   button.disabled = true;
   document.getElementById("binding-help").hidden = true;
@@ -461,6 +463,17 @@ function requireIdentityApply(result, preview) {
     throw new Error('綁定結果讀回不完整，請勿重複送出；請聯絡工會確認。');
   }
   return receipt;
+}
+
+function loadLiffSdk() {
+  if (typeof liff !== "undefined") return Promise.resolve(liff);
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "https://static.line-scdn.net/liff/edge/2/sdk.js";
+    script.onload = () => resolve(window.liff);
+    script.onerror = () => reject(new Error("目前無法載入 LINE 登入功能，請稍後重試。"));
+    document.head.append(script);
+  });
 }
 
 async function loadLiffId() {
@@ -601,15 +614,26 @@ async function initialize() {
   }
   const standalonePage = requestedStandalonePage();
   if (standalonePage) { location.replace(standalonePage); return; }
-  const liffId = await loadLiffId();
-  await liff.init({liffId});
   const mobileAdminPage = requestedMobileAdminPage();
   const staffPage = requestedStaffPage();
+  const purposeParam = parameters.get("purpose") || stateParameters.get("purpose");
+  const flowIdParam = parameters.get("flow_id") || stateParameters.get("flow_id") || "";
+  const staffVerification = target === "staff_verification" || purposeParam === "staff_verification";
+  if (staffVerification && !mobileAdminPage && !staffPage) {
+    bindingEntryFlow = flowIdParam;
+    const definition = definitions.staff_verification;
+    document.getElementById("title").textContent = definition.title;
+    if (!sessionStorage.getItem(bindingAttemptKey(definition.purpose))) {
+      buildForm(definition);
+      document.getElementById("form").hidden = false;
+      document.getElementById("description").textContent = "正在確認 LINE 登入。您可以先填寫核對資料。";
+    }
+  }
+  const [liffId, sdk] = await Promise.all([loadLiffId(), loadLiffSdk()]);
+  await sdk.init({liffId});
   if (!liff.isLoggedIn()) { liff.login(); return; }
   if (mobileAdminPage) { location.replace(mobileAdminPage); return; }
   if (staffPage) { await openStaffPage(staffPage); return; }
-  const purposeParam = parameters.get("purpose") || stateParameters.get("purpose");
-  const flowIdParam = parameters.get("flow_id") || stateParameters.get("flow_id") || "";
   const modeParam = parameters.get("mode") || stateParameters.get("mode") || "";
   const caseNoParam = parameters.get("case_no") || stateParameters.get("case_no") || "";
   if (!purposeParam && flowIdParam && (modeParam || caseNoParam)) {
@@ -620,7 +644,7 @@ async function initialize() {
     location.replace(scheduleTarget.toString());
     return;
   }
-  if (target === "staff_verification" || purposeParam === "staff_verification") {
+  if (staffVerification) {
     await ensureLineIdToken();
     const definition = definitions.staff_verification;
     bindingEntryFlow = flowIdParam;
