@@ -66,6 +66,10 @@ jobs:
           tests/domains/external-integration/subsystems/line/modules/delivery-retention/contract/test_delivery_retention_repository.py
           tests/domains/external-integration/subsystems/line/modules/table-image-delivery/test_table_images.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/unit/test_shared_weekly_information.py
+      - name: Verify formal recommendation and follow-up queries
+        run: >-
+          python -m pytest -vv
+          tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/integration/test_customer_recommendation_confirmation.py
 
   retention-contracts:
     name: LINE retention, previews and runtime observation
