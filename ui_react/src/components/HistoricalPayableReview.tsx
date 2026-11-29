@@ -216,6 +216,7 @@ const historicalRecheckSourceMessages: Record<string, string> = {
 };
 
 const historicalSyncMessages: Record<string, string> = {
+  historical_payroll_no_eligible_case: '本案目前不符合歷史應付同步條件，未進行同步。請先核對案件狀態。',
   historical_payroll_unique_assignment_required: '請確認本案唯一的歷史月嫂指派。',
   historical_payroll_obligation_binding_conflict: '現有應付與歷史指派不一致，請查核原應付歸屬。',
   historical_payroll_original_payment_preserved: '本案已有付款或結清紀錄，請查核原付款證據。',

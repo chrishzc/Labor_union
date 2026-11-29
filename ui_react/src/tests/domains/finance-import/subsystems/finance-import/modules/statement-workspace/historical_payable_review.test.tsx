@@ -107,6 +107,43 @@ it('顯示歷史歸屬更正的待核對原因，無成功回報或清冊重讀'
   expect(onSaved).not.toHaveBeenCalled();
 });
 
+it('正式回執確認未找到符合條件的案件時，顯示未同步及核對位置', async () => {
+  const post = vi.spyOn(transport, 'post').mockResolvedValue({
+    success: true,
+    data: { details: [], scanned_orders: 0, created_count: 0, updated_count: 0, skipped_count: 0 },
+  });
+  const query = vi.spyOn(financeAccountingClient, 'query');
+  const onSaved = vi.fn();
+  render(<HistoricalPayableEditor item={pending} onSaved={onSaved} />);
+
+  fireEvent.click(screen.getByRole('button', { name: '同步月嫂應付' }));
+
+  expect(await screen.findByRole('status')).toHaveTextContent('本案目前不符合歷史應付同步條件，未進行同步。請先核對案件狀態。');
+  expect(screen.queryByRole('button', { name: '重新查核' })).not.toBeInTheDocument();
+  expect(post).toHaveBeenCalledTimes(1);
+  expect(query).not.toHaveBeenCalled();
+  expect(onSaved).not.toHaveBeenCalled();
+});
+
+it.each([
+  { scanned_orders: 0 },
+  { scanned_orders: 0, created_count: 1, updated_count: 0, skipped_count: 0 },
+])('空明細缺少完整的未同步證據時，維持唯讀查核', async counts => {
+  const post = vi.spyOn(transport, 'post').mockResolvedValue({
+    success: true,
+    data: { details: [], ...counts },
+  });
+  const onSaved = vi.fn();
+  render(<HistoricalPayableEditor item={pending} onSaved={onSaved} />);
+
+  fireEvent.click(screen.getByRole('button', { name: '同步月嫂應付' }));
+
+  expect(await screen.findByRole('button', { name: '重新查核' })).toBeInTheDocument();
+  expect(screen.getByRole('status')).toHaveTextContent('未取得正式同步回執，請重新查核本案。');
+  expect(post).toHaveBeenCalledTimes(1);
+  expect(onSaved).not.toHaveBeenCalled();
+});
+
 it.each([17, 99])('同步回執逐人讀回應付，驗證指派 %s 與另一人的缺項', async assignmentId => {
   vi.spyOn(transport, 'post').mockResolvedValue({
     success: true,
