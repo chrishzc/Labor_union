@@ -239,6 +239,110 @@ def test_historical_accounting_subsidy_evidence_batch_matches_single_case_reads_
         connection.close()
 
 
+def test_historical_accounting_recorded_stage_batch_matches_canonical_mysql_query(database):
+    from infrastructure.mysql.client_payments_query_repository import (
+        query_case_accounting,
+        query_recorded_collection_stage_items_batch,
+    )
+
+    case_no = '466STAGEBATCH01'
+    empty_case_no = '466STAGEEMPTY01'
+    seed_case(case_no)
+    seed_case(empty_case_no)
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute('INSERT INTO client_finance_accounts(case_no) VALUES(%s)', (case_no,))
+            identities = {
+                'first': case_no + ':first',
+                'second': case_no + ':second',
+            }
+            # Insert in reverse identity order; both readers must return canonical identity order.
+            for stage, amount, due_date in (
+                ('second', 2500, '2026-10-19'),
+                ('first', 1000, '2026-10-12'),
+            ):
+                identity = identities[stage]
+                cursor.execute(
+                    "INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,event_type,"
+                    "before_amount_ntd,after_amount_ntd,after_due_date,source_event_identity,expected_account_version,"
+                    "idempotency_key,actor,reason) VALUES(%s,%s,%s,'receivable_from_client','established',0,%s,%s,%s,0,%s,"
+                    "'synthetic','recorded stage batch parity')",
+                    (identity, case_no, stage, amount, due_date, identity + ':source', identity + ':event'),
+                )
+                event_id = cursor.lastrowid
+                cursor.execute(
+                    "INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,amount_due_ntd,"
+                    "due_date,status,current_event_id,projection_version) "
+                    "VALUES(%s,%s,%s,'receivable_from_client',%s,%s,'open',%s,0)",
+                    (identity, case_no, stage, amount, due_date, event_id),
+                )
+
+            cursor.execute(
+                "INSERT INTO client_ledger_entries(case_no,entry_type,amount_ntd,occurred_on,reconciliation_reference,"
+                "idempotency_key,actor,reason) VALUES(%s,'receipt',400,'2026-10-20',%s,%s,'synthetic','batch parity receipt')",
+                (case_no, case_no + ':receipt', case_no + ':receipt'),
+            )
+            receipt_id = cursor.lastrowid
+            cursor.execute(
+                "INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,amount_ntd,allocation_ordinal) "
+                "VALUES(%s,%s,400,1)", (receipt_id, identities['first']),
+            )
+            cursor.execute(
+                "INSERT INTO client_ledger_entries(case_no,entry_type,amount_ntd,occurred_on,reconciliation_reference,"
+                "reversal_of_entry_id,idempotency_key,actor,reason) "
+                "VALUES(%s,'reversal',100,'2026-10-21',%s,%s,%s,'synthetic','batch parity reversal')",
+                (case_no, case_no + ':reversal', receipt_id, case_no + ':reversal'),
+            )
+            reversal_id = cursor.lastrowid
+            cursor.execute(
+                "INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,amount_ntd,allocation_ordinal) "
+                "VALUES(%s,%s,100,1)", (reversal_id, identities['first']),
+            )
+        connection.commit()
+
+        def touched_rows():
+            with connection.cursor() as cursor:
+                rows = {}
+                cursor.execute('SELECT * FROM orders WHERE case_no IN (%s,%s) ORDER BY case_no', (case_no, empty_case_no))
+                rows['orders'] = tuple(cursor.fetchall())
+                cursor.execute(
+                    'SELECT c.* FROM clients c JOIN orders o ON o.client_id=c.id '
+                    'WHERE o.case_no IN (%s,%s) ORDER BY o.case_no', (case_no, empty_case_no),
+                )
+                rows['clients'] = tuple(cursor.fetchall())
+                for table in ('client_finance_accounts', 'client_obligation_events', 'client_obligations', 'client_ledger_entries'):
+                    cursor.execute(f'SELECT * FROM {table} WHERE case_no=%s ORDER BY 1', (case_no,))
+                    rows[table] = tuple(cursor.fetchall())
+                cursor.execute(
+                    'SELECT a.* FROM client_ledger_obligation_allocations a '
+                    'JOIN client_ledger_entries l ON l.id=a.ledger_entry_id WHERE l.case_no=%s ORDER BY a.id',
+                    (case_no,),
+                )
+                rows['client_ledger_obligation_allocations'] = tuple(cursor.fetchall())
+                return rows
+
+        before = touched_rows()
+        canonical = query_case_accounting(connection, case_no)[0]
+        batch = query_recorded_collection_stage_items_batch(connection, (case_no, empty_case_no))
+
+        assert batch[case_no] == canonical
+        assert batch[empty_case_no] == ()
+        assert [item.identity for item in batch[case_no]] == [identities['first'], identities['second']]
+        first, second = batch[case_no]
+        assert (first.label, first.expected_ntd, first.actual_ntd, first.has_payment, first.due_date,
+                first.payment_stage, first.source_event_identity) == (
+            '第一期', 1300, 300, True, '2026-10-12', 'first', identities['first'] + ':source',
+        )
+        assert (second.label, second.expected_ntd, second.actual_ntd, second.has_payment, second.due_date,
+                second.payment_stage, second.source_event_identity) == (
+            '第二期', 2500, 0, False, '2026-10-19', 'second', identities['second'] + ':source',
+        )
+        assert touched_rows() == before
+    finally:
+        connection.close()
+
+
 def save_historical_accounting_contract(key, envelope):
     destination = os.getenv('HISTORICAL_ACCOUNTING_CONTRACT_PATH')
     if not destination:
