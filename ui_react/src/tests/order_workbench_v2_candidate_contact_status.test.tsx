@@ -66,6 +66,18 @@ function pool(
 }
 
 describe('待辦看板 Beta 第 3～4 階候選聯絡狀態', () => {
+  it('寄送前在指定候選月嫂卡片提示缺少 LINE 綁定', async () => {
+    const data = pool();
+    data.candidates[0].line_recipient_ready = false;
+    data.candidates[1].line_recipient_ready = true;
+    mocks.query.mockResolvedValue(data);
+    render(<OrderCandidateContactStatusPanel caseNo="CASE-CONTACT" />);
+    expect(await screen.findByText(/這位月嫂尚無可用的 LINE 綁定/)).toBeVisible();
+    expect(screen.getAllByRole('link', { name: '前往 LINE 身分綁定核對' })).toHaveLength(1);
+    expect(screen.getByRole('button', { name: '寄送通知（月嫂甲）' })).toBeDisabled();
+    expect(mocks.sendInformation).not.toHaveBeenCalled();
+  });
+
   it('uses canonical union numbers for candidate card labels and ordering', async () => {
     const data = pool();
     data.candidates[0].staff_union_no = 'A10';

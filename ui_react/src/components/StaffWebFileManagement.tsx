@@ -7,6 +7,7 @@ import {
 import { mapWithConcurrency, optimizeImageForUpload } from '../api/shared/image_upload_optimizer';
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { useUnsavedDraft, useUnsavedNavigation } from './UnsavedChanges';
+import { LineScopedNotificationStatus } from './LineNotificationWorkStatus';
 import './StaffWebFileManagement.css';
 
 const supportedPhotos = 'image/jpeg,image/png,image/webp';
@@ -258,6 +259,8 @@ export function StaffWebFileManagement({ staffId, staffName, canWrite }: {
             setDeleting(file);
             setDialogMessage(null);
           }}>刪除照片</button>}
+          {editedFolder.category === 'other' && <LineScopedNotificationStatus
+            source="staff_web_expiry_reminder" sourceIdentity={`${staffId}:${file.entry_id}`} />}
         </li>)}</ul>
         {deleting && <div className="staff-web-files-confirm">
           <p>確認刪除「{deleting.filename}」？刪除後，履歷網頁將移除這張照片。</p>

@@ -5,12 +5,12 @@
 - subsystem: `line`
 
 ## Responsibility
-初步候選與正式推薦的資訊一、資訊二及每週服務各產生一張系統資料圖片。初步候選的共用回覆卡獨立；正式推薦的客戶按鈕位於每週服務圖片同頁。圖片顯示資料保存於原 delivery snapshot，初步候選的去識別投影由 Orders owner 保留。
+初步候選與正式推薦的資訊一、資訊二及每週服務各產生一張獨立的 LINE 圖片。候選月嫂的接案意願按鈕及正式推薦的客戶確認按鈕均位於隨後的 Flex 卡片。LINE 取檔使用投遞工作保存的圖片資料。候選卡片查詢目前資料，不讀取已寄出圖片做比較。
 資訊一依受眾分流：月嫂版是 Payroll 單價、預估總薪資及預計付款日；客戶版是 Client Finance 費用與繳款約定，不互相複用財務內容。
 
 ## Implementation
 - `subsystems/line/table_image_contracts.py` — immutable display documents from owner projections.
-- `subsystems/line/table_image_messages.py` — projects standalone Order Info 1 and 2 image messages alongside the remaining Flex content in one Push for both audiences. Private document metadata stays in the snapshot.
+- `subsystems/line/table_image_messages.py` — sends both order sheets and the weekly schedule as standalone images in one Push with the remaining Flex content. Private document metadata stays in the snapshot.
 - `domains/line/canonical_payload.py` — validates the canonical payload and bounds the private PNG data carried by a confirmation snapshot.
 - `subsystems/line/table_image_links.py` — purpose-bound opaque bearer reference, same seven-day lifetime and existing confirmation secret configuration.
 - `subsystems/line/table_image_query.py` — verify reference before readonly committed snapshot lookup.

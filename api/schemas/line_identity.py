@@ -90,6 +90,16 @@ class LineIdentityBindingResultResponse(BaseModel):
     receipt_identity: str | None = None
 
 
+class LineIdentityReviewStatusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    subject_type: Literal["customer", "staff", "admin"]
+
+
+class LineIdentityReviewStatusResponse(BaseModel):
+    status: Literal["none", "pending", "approved", "rejected", "cancelled", "expired"]
+
+
 class CustomerIdentityRequest(LiffIdentityContext):
     name: str = Field(min_length=1, max_length=100)
     phone: str = Field(min_length=1, max_length=30)

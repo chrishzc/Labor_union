@@ -26,6 +26,11 @@ const task = {
   created_at: '2026-08-23T09:00:00+08:00', updated_at: '2026-08-23T10:01:00+08:00',
 };
 
+const handling = {
+  target_kind: 'delivery_task', target_identity: '17', needs_attention: false,
+  allowed_actions: [], blocked_reason: null,
+};
+
 function setSession(token = 'delivery-token-a'): void {
   sessionClient.setSession(token, {
     id: 7, username: 'delivery-reader', display_name: '發送查詢', role: 'operator',
@@ -41,7 +46,7 @@ describe('LINE delivery query client', () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(response(envelope(summary)))
       .mockResolvedValueOnce(response(envelope({ items: [task], page: 1, page_size: 20, total: 1, total_pages: 1 })))
-      .mockResolvedValueOnce(response(envelope({ task, attempts: [{
+      .mockResolvedValueOnce(response(envelope({ task, handling, attempts: [{
         attempt_number: 1, outcome: 'success', retry_after_seconds: null,
         started_at: '2026-08-23T10:00:00+08:00', completed_at: '2026-08-23T10:01:00+08:00',
       }] })));
@@ -62,6 +67,7 @@ describe('LINE delivery query client', () => {
     expect(fetchMock.mock.calls.every((call) => call[1]?.method === 'GET')).toBe(true);
     expect(page.items).toHaveLength(1);
     expect(detail.attempts).toHaveLength(1);
+    expect(detail.handling).toEqual(handling);
     const adapted = adaptLineDeliveryItem(page.items[0]);
     expect(JSON.stringify(adapted)).not.toContain('recipient');
     expect(adapted.statusLabel).toBe('已送出');
@@ -69,13 +75,17 @@ describe('LINE delivery query client', () => {
   });
 
   it('拒絕 extra/raw sensitive payload、aggregate 漂移與 request identity 漂移', async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue(response(envelope({ ...task, recipient_identity: 'raw-user' })));
+    globalThis.fetch = vi.fn().mockResolvedValue(response(envelope({
+      task: { ...task, recipient_identity: 'raw-user' }, handling, attempts: [],
+    })));
     await expect(lineDeliveryQueryClient.detail(17)).rejects.toMatchObject({ code: 'LINE_DELIVERY_SCHEMA_MISMATCH' });
 
     globalThis.fetch = vi.fn().mockResolvedValue(response(envelope({ ...summary, total: 99 })));
     await expect(lineDeliveryQueryClient.summary()).rejects.toMatchObject({ code: 'LINE_DELIVERY_AGGREGATE_MISMATCH' });
 
-    globalThis.fetch = vi.fn().mockResolvedValue(response(envelope({ task: { ...task, id: 18, task_id: 18 }, attempts: [] })));
+    globalThis.fetch = vi.fn().mockResolvedValue(response(envelope({
+      task: { ...task, id: 18, task_id: 18 }, handling: { ...handling, target_identity: '18' }, attempts: [],
+    })));
     await expect(lineDeliveryQueryClient.detail(17)).rejects.toMatchObject({ code: 'LINE_DELIVERY_IDENTITY_MISMATCH' });
   });
 

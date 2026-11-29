@@ -7,11 +7,12 @@ const payment = z.object({case_no:z.string(),payment_stage:z.enum(['deposit','fi
   obligation_identity:z.string(),projection_version:z.number().int().nonnegative(),obligation_event_id:z.number().int().positive(),
   due_date:z.string(),remaining_amount_ntd:z.number().int().positive()}).strict();
 const item = z.object({payment,overdue_days:z.number().int().positive(),recipient_label:z.string(),can_send:z.boolean(),
-  unavailable_reason:z.string().nullable(),last_reminder:z.object({requested_at:z.string(),status:z.string()}).strict().nullable()}).strict();
+  unavailable_reason:z.string().nullable(),last_reminder:z.object({requested_at:z.string(),status:z.string(),
+    task_id:z.number().int().positive().nullable().optional()}).strict().nullable()}).strict();
 const page = z.object({items:z.array(item),total:z.number().int().nonnegative(),page:z.number().int().positive(),page_size:z.number().int().positive()}).strict();
 const receipt = z.object({task_id:z.number().int().positive(),status:z.string()}).strict();
 const noticeHistory=z.strictObject({task_id:z.number().int().positive(),requested_at:z.string(),sent_at:z.string().nullable(),status:z.string(),content:z.string().nullable(),actor:z.string().nullable()});
-const caseNotice=z.strictObject({case_no:z.string(),payment_stage:z.enum(['deposit','first','second']),payment:payment.extend({remaining_amount_ntd:z.number().int().nonnegative()}).nullable(),recipient_label:z.string(),can_send:z.boolean(),unavailable_reason:z.string().nullable(),message:z.string().nullable(),history:z.array(noticeHistory)});
+const caseNotice=z.strictObject({case_no:z.string(),payment_stage:z.enum(['deposit','first','second']),payment:payment.extend({remaining_amount_ntd:z.number().int().nonnegative()}).nullable(),recipient_label:z.string(),can_send:z.boolean(),unavailable_reason:z.string().nullable(),message:z.string().nullable(),history:z.array(noticeHistory),last_sent_at:z.string().nullable().optional()});
 export type CasePaymentReminder=z.infer<typeof caseNotice>;
 export type PaymentOverdueTodo = z.infer<typeof item>;
 export type PaymentOverduePage = z.infer<typeof page>;

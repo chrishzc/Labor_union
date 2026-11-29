@@ -1,6 +1,6 @@
 /**
  * File: notification_destinations.test.tsx
- * Description: 驗證通知中心深連結導向、人工指引及入帳待辦標記已通知操作。
+ * Description: 驗證通知中心深連結、指定寄送異常核對、人工指引及入帳標記。
  */
 import { cleanup,fireEvent,render,screen,waitFor } from '@testing-library/react';
 import { afterEach,beforeEach,expect,it,vi } from 'vitest';
@@ -44,8 +44,6 @@ it('入帳待辦帶齊快照欄位時，可直接點選已於官方帳號發送�
 it.each([
  ['registration','查看申請','#clients?tab=applications&registration=73'],
  ['service_start','處理換人交接','#scheduling?tab=coordination&case_no=116000001&request=73'],
- ['delivery','查看寄送工作','#line-management?tab=delivery&task=73'],
- ['notification_failure','處理通知建立異常',`#line-management?tab=delivery&view=failures&issue=${key}`],
 ] as const)('%s 只跳轉指定事項，不在通知頁查詢或執行原操作',async(source,button,href)=>{
  vi.mocked(client.catalog).mockResolvedValue([{source,label:'指定來源',group:'review'}]);
  vi.mocked(client.list).mockResolvedValue({items:[item(source)],total:1,next_cursor:null});
@@ -56,6 +54,53 @@ it.each([
  expect(document.querySelector('.notification-task-operation')).toBeNull();
  expect(get).not.toHaveBeenCalled();expect(post).not.toHaveBeenCalled();
 });
+it('寄送異常只在開啟後核對原工作，保留本案帳務入口', async () => {
+ const value: NotificationItem = { ...item('delivery'), delivery_status: 'failed', work_area: 'payments' };
+ const time = '2026-11-02T00:00:00Z';
+ vi.mocked(client.catalog).mockResolvedValue([{ source: 'delivery', label: '寄送異常', group: 'review' }]);
+ vi.mocked(client.list).mockResolvedValue({ items: [value], total: 1, next_cursor: null });
+ const detail = vi.spyOn(lineDeliveryQueryClient, 'detail').mockResolvedValue({
+  task: { id: 73, task_id: 73, task_type: 'finance', source_type: 'finance', status: 'failed',
+   scheduled_at: time, created_at: time, updated_at: time, completed_attempts: 1, max_attempts: 3,
+   next_retry_at: null, sent_at: null, failed_at: time },
+  attempts: [],
+  handling: { target_kind: 'delivery_task', target_identity: '73', needs_attention: true,
+   allowed_actions: [], blocked_reason: null },
+ });
+ const post = vi.spyOn(transport, 'post');
+ render(<NotificationTasksPage />);
+ expect(await screen.findByRole('link', { name: '前往原作業' })).toHaveAttribute('href', '#finance?tab=client-receipts&case_no=116000001');
+ expect(detail).not.toHaveBeenCalled();
+ fireEvent.click(screen.getByRole('button', { name: '核對與重送' }));
+ expect(await screen.findByRole('heading', { name: '帳務通知' })).toBeVisible();
+ expect(detail).toHaveBeenCalledExactlyOnceWith(73, { signal: expect.any(AbortSignal) });
+ expect(screen.queryByRole('button', { name: '重送訊息' })).not.toBeInTheDocument();
+ expect(window.location.hash).toBe('');
+ expect(post).not.toHaveBeenCalled();
+});
+
+it('通知建立異常只在開啟後核對原異常，且不自行送出或跳頁', async () => {
+ vi.spyOn(sessionClient, 'getToken').mockReturnValue('synthetic-token');
+ vi.mocked(client.catalog).mockResolvedValue([{ source: 'notification_failure', label: '通知建立異常', group: 'review' }]);
+ vi.mocked(client.list).mockResolvedValue({ items: [item('notification_failure')], total: 1, next_cursor: null });
+ const get = vi.spyOn(transport, 'get').mockResolvedValue({ data: {
+  case_no: '116000001', notification_reason: 'recipient_unavailable', related_task_ids: [], sources: [],
+  handling: { target_kind: 'notification_failure', target_identity: key, needs_attention: true,
+   allowed_actions: [], blocked_reason: null },
+ } });
+ const post = vi.spyOn(transport, 'post');
+ render(<NotificationTasksPage />);
+ const open = await screen.findByRole('button', { name: '核對與補送' });
+ expect(get).not.toHaveBeenCalled();
+ fireEvent.click(open);
+ expect(await screen.findByRole('heading', { name: '收件對象待確認' })).toBeVisible();
+ expect(get).toHaveBeenCalledExactlyOnceWith(`/api/v1/line/notification-task-actions/notification-failures/${key}/query`, {
+  token: 'synthetic-token', signal: expect.any(AbortSignal),
+ });
+ expect(window.location.hash).toBe('');
+ expect(post).not.toHaveBeenCalled();
+});
+
 it('客戶未綁定提醒只顯示單案移除操作，開啟時不執行異動',async()=>{
  vi.mocked(client.catalog).mockResolvedValue([{source:'customer_binding',label:'客戶未綁定',group:'review'}]);
  vi.mocked(client.list).mockResolvedValue({items:[{...item('customer_binding'),can_dismiss:true,recipient:'0900000000'}],total:1,next_cursor:null});

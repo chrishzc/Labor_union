@@ -131,7 +131,7 @@ def _seed_payout_roots(connection, staff_id: int) -> tuple[int, str]:
             "INSERT INTO finance_import_rows (dedup_fingerprint,format_id,transaction_date,debit,credit,"
             "direction,currency,resolved_counterparty_account,bank_references,warnings,raw_payload,"
             "classification_type,reconciliation_status) "
-            "VALUES (%s,'legacy',%s,2400,0,'outgoing','TWD','PAYOUT-ACCOUNT',JSON_ARRAY(),JSON_ARRAY(),"
+            "VALUES (%s,'legacy',%s,2400,0,'outgoing','TWD','PAYOUT-ACCOUNT',JSON_OBJECT(),JSON_ARRAY(),"
             "JSON_OBJECT(),'staff_payout','pending')",
             ("b" * 64, date(2026, 8, 16)),
         )
@@ -182,7 +182,7 @@ def _seed_return_bank_fact(connection) -> int:
             "INSERT INTO finance_import_rows (dedup_fingerprint,format_id,transaction_date,debit,credit,"
             "direction,currency,resolved_counterparty_account,bank_references,warnings,raw_payload,"
             "classification_type,reconciliation_status) "
-            "VALUES (%s,'legacy',%s,0,2400,'incoming','TWD','PAYOUT-ACCOUNT',JSON_ARRAY(),JSON_ARRAY(),"
+            "VALUES (%s,'legacy',%s,0,2400,'incoming','TWD','PAYOUT-ACCOUNT',JSON_OBJECT(),JSON_ARRAY(),"
             "JSON_OBJECT(),'staff_payout_return','pending')",
             ("c" * 64, date(2026, 8, 17)),
         )

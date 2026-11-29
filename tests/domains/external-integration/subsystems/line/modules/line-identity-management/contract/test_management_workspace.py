@@ -145,16 +145,24 @@ def test_delete_revoked_binding_removes_role_records_in_foreign_key_order():
 def reminder_repository():
     conn = sqlite3.connect(':memory:')
     conn.row_factory = sqlite3.Row
+    conn.create_function('CONCAT', -1, lambda *parts: None if None in parts else ''.join(map(str, parts)))
     conn.executescript('''
       CREATE TABLE clients(id INTEGER PRIMARY KEY,name TEXT,phone TEXT,case_no TEXT,line_user_id TEXT);
-      CREATE TABLE orders(case_no TEXT,client_id INTEGER,status TEXT);
+      CREATE TABLE orders(case_no TEXT,client_id INTEGER,status TEXT,actual_start_date TEXT);
       CREATE TABLE staff(id INTEGER PRIMARY KEY,name TEXT,phone TEXT,status TEXT,line_user_id TEXT);
       CREATE TABLE staff_lifecycle_states(staff_id INTEGER,lifecycle_state TEXT);
       CREATE TABLE line_identity_role_bindings(subject_type TEXT,subject_reference TEXT,binding_status TEXT);
+      CREATE TABLE historical_order_adoption_receipts(case_no TEXT,outcome TEXT);
+      CREATE TABLE order_lifecycle_state_events(id INTEGER,case_no TEXT,trigger_event TEXT,before_status TEXT,after_status TEXT);
+      CREATE TABLE scheduling_aggregates(case_no TEXT,effective_generation_id INTEGER);
+      CREATE TABLE scheduling_generations(id INTEGER,case_no TEXT,status TEXT,effective_marker INTEGER);
+      CREATE TABLE case_staff_assignments(id INTEGER,case_no TEXT,generation_id INTEGER,status TEXT);
+      CREATE TABLE staff_schedule(assignment_id INTEGER,case_no TEXT,generation_id INTEGER,effective_marker INTEGER,is_work_day INTEGER);
+      CREATE TABLE line_command_receipts(result_reference TEXT);
     ''')
     for i, status in enumerate(('待補件','洽談中','訂單成立','服務中','訂單完成','訂單取消','歷史訂單－服務中'), 1):
         conn.execute('INSERT INTO clients VALUES(?,?,?,?,NULL)', (i,f'客戶{i}','0987654321',f'115{i:06}'))
-        conn.execute('INSERT INTO orders VALUES(?,?,?)', (f'115{i:06}',i,status))
+        conn.execute('INSERT INTO orders(case_no,client_id,status) VALUES(?,?,?)', (f'115{i:06}',i,status))
     for i, status in enumerate(('active','active','paused','retired'), 1):
         conn.execute('INSERT INTO staff VALUES(?,?,?,?,NULL)', (i,f'月嫂{i}','0987654321',status))
     repo = MySqlLineIdentityManagementRepository(SimpleNamespace(cursor=lambda: ReadCursor(conn)))

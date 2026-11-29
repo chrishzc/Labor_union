@@ -34,6 +34,7 @@ class ServiceStartView:
     leave_dates: tuple[dict, ...] = ()
     conflict_message: str | None = None
     handover_dates: tuple[str, ...] = ()
+    invitation_blocker: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

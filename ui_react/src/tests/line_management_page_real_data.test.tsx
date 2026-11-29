@@ -262,11 +262,12 @@ describe('LINE 管理頁真實資料呈現', () => {
       getNotificationRules: vi.fn(() => new Promise<never>(() => {})),
       getRichMenuConfiguration: vi.fn(), listRichMenuPublications: vi.fn(), getRichMenuPublication: vi.fn(),
     };
-    render(<LineManagementPage scope="notifications" lineIdentity={identity} lineConfiguration={lineConfiguration} />);
+    const page = render(<LineManagementPage scope="notifications" lineIdentity={identity} lineConfiguration={lineConfiguration} />);
     fireEvent.click(screen.getByRole('button', { name: '通知與發送' }));
     await waitFor(() => expect(lineConfiguration.getNotificationRules).toHaveBeenCalled());
     const options = vi.mocked(lineConfiguration.getNotificationRules).mock.calls[0] as unknown as [{ signal: AbortSignal }];
-    fireEvent.click(screen.getByRole('button', { name: '寄送與異常' }));
+    expect(screen.queryByRole('button', { name: '寄送與異常' })).not.toBeInTheDocument();
+    page.unmount();
     expect(options[0].signal.aborted).toBe(true);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });

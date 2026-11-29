@@ -779,7 +779,8 @@ def test_active_liff_pages_offer_manual_reauthentication_without_url_identity() 
 def test_line_bind_page_route_serves_bind_html() -> None:
     response = line_identity.bind_page()
     assert response.status_code == 200
-    assert response.path.name == "bind.html"
+    assert response.media_type == "text/html"
+    assert b'id="bindForm"' in response.body
 
 
 def test_line_profile_pages_are_retired_and_not_routed() -> None:

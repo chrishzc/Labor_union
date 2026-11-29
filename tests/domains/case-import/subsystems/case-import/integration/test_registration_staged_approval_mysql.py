@@ -66,6 +66,11 @@ def test_approval_commits_minimal_parent_account_and_binding_once(nc_database, n
         cursor.execute("SELECT application_payload,application_version FROM provisional_client_registrations WHERE id=%s", (item.registration_id,))
         parent = cursor.fetchone()
         assert parent["application_payload"] is None and parent["application_version"] == 2
+        cursor.execute(
+            "SELECT COUNT(*) n FROM line_delivery_tasks WHERE source_aggregate_type=%s AND source_aggregate_identity=%s",
+            ("provisional_registration", str(item.registration_id)),
+        )
+        assert cursor.fetchone()["n"] == 0
         cursor.execute("SELECT refund_bank_code,refund_account_no,survey_details FROM beclass_records WHERE id=%s", (first["beclass_record_id"],))
         account = cursor.fetchone()
         assert account["refund_bank_code"] == item.candidate.beclass_payload["refund_bank_code"]

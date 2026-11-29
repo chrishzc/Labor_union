@@ -45,12 +45,15 @@ class LineWebhookEventConsumer:
         worker_identity: str,
         now: Callable[[], datetime],
         batch_size: int = 25,
+        *,
+        failure_log: Callable[[str, int], None] | None = None,
     ) -> None:
         self._unit_of_work_factory = unit_of_work_factory
         self._dispatcher = dispatcher
         self._worker_identity = worker_identity
         self._now = now
         self._batch_size = batch_size
+        self._failure_log = failure_log
 
     def consume_registered(
         self,
@@ -124,7 +127,7 @@ class LineWebhookEventConsumer:
             self._record_failure(event, "retryable_failed", error)
             return
 
-    def _record_failure(self, event, status: str, error: Exception) -> None:
+    def _record_failure(self, event: LineWebhookInboxSnapshot, status: str, error: Exception) -> None:
         """Persist only failure completion after the business UoW has rolled back."""
 
         with self._unit_of_work_factory() as unit_of_work:
@@ -132,6 +135,8 @@ class LineWebhookEventConsumer:
                 _completion(event, self._now(), status, error)
             )
             unit_of_work.commit()
+        if self._failure_log is not None and event.row_id is not None:
+            self._failure_log(type(error).__name__, event.row_id)
 
 
 def _completion(event, completed_at, status: str, error: Exception | None = None):

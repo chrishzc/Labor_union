@@ -570,6 +570,8 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
         <div class="success-icon">✓</div>
         <div class="success-title">登記已受理</div>
         <div class="success-desc">登記結果將顯示於此。</div>
+        <div id="registrationReceiptStatus" role="status"></div>
+        <button type="button" class="btn-secondary" id="registrationReceiptStatusButton">查詢最新狀態</button>
         <button type="button" class="btn-submit" id="continueBindingButton" hidden onclick="window.location.assign('/line-bind?entry=survey_followup')">繼續核對姓名與手機</button>
         <button type="button" class="btn-submit" id="reapplyButton" style="display:none" onclick="startNewRegistration()">重新申請</button>
         <button class="btn-submit" id="closeButton" onclick="liff.closeWindow()">關閉視窗</button>
@@ -614,16 +616,36 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
     let pendingRegistrationApply = null;
     let registrationSubmissionPending = false;
     const submissionStorageKey = `registration-submission:${isNonCitizen ? 'non-citizen' : 'subsidy'}`;
-    let registrationSubmissionId = studioPreview ? '' : sessionStorage.getItem(submissionStorageKey);
+    const sessionSubmissionId = studioPreview ? '' : sessionStorage.getItem(submissionStorageKey);
+    let registrationSubmissionId = studioPreview ? '' : sessionSubmissionId || readRegistrationReference();
     const hadSubmission = Boolean(registrationSubmissionId);
     const registrationConflictStorageKey = submissionStorageKey + ':conflict';
     let registrationConflict = hadSubmission && sessionStorage.getItem(registrationConflictStorageKey) === registrationSubmissionId;
     let registrationResultUnknown = hadSubmission;
-    if (!studioPreview && !hadSubmission) {
-        registrationSubmissionId = crypto.randomUUID();
+    if (!studioPreview && !sessionSubmissionId) {
+        registrationSubmissionId ||= crypto.randomUUID();
         sessionStorage.setItem(submissionStorageKey, registrationSubmissionId);
     }
 
+    function readRegistrationReference() {
+        try {
+            return localStorage.getItem(submissionStorageKey);
+        } catch {
+            return null;
+        }
+    }
+
+    function saveRegistrationReference(submissionId) {
+        try {
+            if (submissionId) {
+                localStorage.setItem(submissionStorageKey, submissionId);
+            } else {
+                localStorage.removeItem(submissionStorageKey);
+            }
+        } catch {
+            // The current page can still query using its session reference.
+        }
+    }
 
     function liffStateParameters(parameters) {
         const rawState = parameters.get("liff.state") || "";
@@ -810,6 +832,8 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
         updateRegistrationControls();
         initializeLiff();
         document.getElementById('registrationStatusButton').addEventListener('click', queryRegistrationStatus);
+        document.getElementById('registrationReceiptStatusButton').addEventListener('click',
+            () => queryRegistrationStatus({ fromCompletion: true }));
         setupRefundPolicyAgreement();
         if (!studioPreview) autofillFromQueryParams();
         setupIdNumberAutoUppercase();
@@ -1596,6 +1620,8 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
         retry.textContent = registrationConflict ? '查詢原申請' : '確認送出結果';
         retry.hidden = !registrationResultUnknown || studioPreview || !currentIdToken;
         retry.disabled = registrationSubmissionPending;
+        document.getElementById('registrationReceiptStatusButton').disabled = registrationSubmissionPending;
+        document.getElementById('reapplyButton').disabled = registrationSubmissionPending;
     }
 
     async function postRegistrationResult(path, body, headers = {}) {
@@ -1648,17 +1674,25 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
         }
         registrationResultUnknown = false;
         pendingRegistrationApply = null;
+        saveRegistrationReference(registrationSubmissionId);
         document.getElementById('statusMessage').style.display = 'none';
         const terminal = ['rejected', 'expired'].includes(receipt.identity_status);
         document.getElementById('continueBindingButton').hidden = !surveyFirstEntry || terminal;
         document.getElementById('reapplyButton').style.display = terminal ? 'block' : 'none';
-        const lifecycle = {pending_approval: '您可以關閉頁面，後續由工會審核。', approving: '工會正在處理這筆申請，您可以關閉頁面。', approved: '工會已核准你的申請。', rejected: '這次申請沒有通過。你可以聯絡工會，或重新申請。', expired: '這份申請已到期。請按「重新申請」。'};
+        const lifecycle = {
+            pending_approval: '工會將審核您的申請。您可以關閉此頁，之後從 LINE 重新開啟同一申請頁查詢結果。',
+            approving: '工會正在處理這筆申請。您可以關閉此頁，之後從 LINE 重新開啟同一申請頁查詢結果。',
+            approved: '工會已核准您的申請。',
+            rejected: '這次申請沒有通過。您可以聯絡工會，或重新申請。',
+            expired: '這份申請已到期。請按「重新申請」。',
+        };
         const successDescription = document.querySelector('.success-desc');
         successDescription.style.whiteSpace = 'pre-line';
         successDescription.textContent = [...new Set([
             lifecycle[receipt.identity_status],
             receipt.identity_status === 'pending_approval' ? runtimePage?.success_description : '',
             `申請編號：${receipt.registration_id}`,
+            receipt.identity_status === 'approved' && receipt.case_no ? `案件編號：${receipt.case_no}` : '',
         ])].filter(Boolean).join('\n');
         document.querySelector('.success-title').textContent = terminal ? (receipt.identity_status === 'expired' ? '申請已到期' : '申請已拒絕') : receipt.identity_status === 'approved' ? '申請已核准' : '申請已收到';
         document.getElementById('formHeader').style.display = 'none';
@@ -1666,29 +1700,32 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
         document.getElementById('successCard').style.display = 'block';
     }
 
-    async function queryRegistrationStatus() {
+    async function queryRegistrationStatus({ fromCompletion = false } = {}) {
         if (studioPreview || !currentIdToken || registrationSubmissionPending || (registrationConflict && !registrationResultUnknown)) return;
         registrationSubmissionPending = true;
-        registrationResultUnknown = true;
+        if (!fromCompletion) registrationResultUnknown = true;
         updateRegistrationControls();
-        showRegistrationMessage('正在確認原申請，請稍候。', false);
+        const receiptStatus = document.getElementById('registrationReceiptStatus');
+        if (fromCompletion) {
+            receiptStatus.textContent = '正在查詢最新狀態，請稍候。';
+        } else {
+            showRegistrationMessage('正在確認原申請，請稍候。', false);
+        }
         try {
             const {response, result} = await postRegistrationResult('/api/v1/line/identity/registration/status', JSON.stringify({
                 line_id_token: currentIdToken,
                 submission_id: registrationSubmissionId,
             }));
-            if (!response.ok || !result.data) {
-                showRegistrationRetry();
-                return;
-            }
+            if (!response.ok || !result.data) throw new Error('無法查詢申請狀態。');
             if (result.data.status !== 'not_received') {
                 renderRegistrationSuccess(result.data);
+                if (fromCompletion) receiptStatus.textContent = '已更新申請狀態。';
                 if (registrationConflict) {
                     registrationConflict = false;
                     sessionStorage.removeItem(registrationConflictStorageKey);
                 }
-            } else if (Object.keys(result.data).length !== 1) {
-                showRegistrationRetry();
+            } else if (fromCompletion || Object.keys(result.data).length !== 1) {
+                throw new Error('無法讀回原申請。');
             } else if (registrationConflict) {
                 registrationResultUnknown = false;
                 showRegistrationMessage('本次申請未送出。已有待審申請或申請狀態已變更，請聯絡工會確認。', true);
@@ -1696,11 +1733,20 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
                 showRegistrationMessage('正在重新送出，請稍候。', false);
                 await applyRegistration(pendingRegistrationApply);
             } else {
+                // A saved reference can belong to a different signed-in LINE account.
+                if (registrationSubmissionId === readRegistrationReference()) {
+                    registrationSubmissionId = crypto.randomUUID();
+                    sessionStorage.setItem(submissionStorageKey, registrationSubmissionId);
+                }
                 registrationResultUnknown = false;
                 showRegistrationMessage('目前尚未收到這筆申請，請填妥表單後送出。', false);
             }
         } catch {
-            showRegistrationRetry();
+            if (fromCompletion) {
+                receiptStatus.textContent = '目前無法查到最新狀態，請稍後再試。';
+            } else {
+                showRegistrationRetry();
+            }
         } finally {
             registrationSubmissionPending = false;
             updateRegistrationControls();
@@ -1708,12 +1754,14 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
     }
 
     function startNewRegistration() {
-        if (registrationConflict) return;
+        if (registrationConflict || registrationSubmissionPending) return;
+        if (registrationSubmissionId === readRegistrationReference()) saveRegistrationReference(null);
         registrationSubmissionId = crypto.randomUUID();
         sessionStorage.setItem(submissionStorageKey, registrationSubmissionId);
         registrationResultUnknown = false;
         refundPolicyAccepted = false;
         document.getElementById('registerForm').reset();
+        document.getElementById('registrationReceiptStatus').textContent = '';
         document.getElementById('successCard').style.display = 'none';
         document.getElementById('formHeader').style.display = 'block';
         document.getElementById('registerForm').style.display = 'block';

@@ -13,15 +13,22 @@ def apply(http,view,action,*,identity='',amount=None,source=None,handling='',rea
 
 
 def test_first_partial_freezes_members_and_original_settlement_is_independent_of_later_corrections(http):
-    year=int(rows('SELECT COALESCE(MAX(YEAR(end_date)),2080)+1 y FROM orders')[0]['y']);case=seed_case(http,year,1,days=20);view=query(http,'month',year,1);assert view['total_ntd']==12000
-    source=bank(11900,date(2026,10,1));key=uuid4().hex
+    year=int(rows('SELECT COALESCE(MAX(YEAR(end_date)),2080)+1 y FROM orders')[0]['y']);case=seed_case(http,year,1,days=20);view=query(http,'month',year,1)
+    period_total = view['total_ntd']
+    assert period_total > 100
+    initial_receipt_amount = period_total - 100
+    source = bank(initial_receipt_amount, date(2026, 10, 1))
+    key = uuid4().hex
     assert apply(http,view,'initial_receipt',source=source).status_code==409
     initial=checked(apply(http,view,'initial_receipt',source=source,handling='partial',key=key))
     assert checked(apply(http,view,'initial_receipt',source=source,handling='partial',key=key))==initial
-    original=initial['balances'][0];assert original['expected_ntd']==12000 and original['received_ntd']==11900 and original['remaining_ntd']==100
+    original = initial['balances'][0]
+    assert original['expected_ntd'] == period_total
+    assert original['received_ntd'] == initial_receipt_amount
+    assert original['remaining_ntd'] == 100
     assert initial['coverage'][0]['settled'] is False
-    corrected=checked(apply(http,initial,'manual_amount',identity=case,amount=12100,reason='核對後更正'))
-    assert corrected['recorded_lines'][0]['amount_ntd']==12000
+    corrected=checked(apply(http,initial,'manual_amount',identity=case,amount=period_total + 100,reason='核對後更正'))
+    assert corrected['recorded_lines'][0]['amount_ntd'] == period_total
     correction=next(b for b in corrected['balances'] if b['kind']=='correction');assert correction['expected_ntd']==100
     assert apply(http,initial,'loss',identity=original['identity'],amount=100,reason='stale').status_code==409
     settled=checked(apply(http,corrected,'loss',identity=original['identity'],amount=100,reason='工會確認收不回'))
@@ -33,20 +40,28 @@ def test_first_partial_freezes_members_and_original_settlement_is_independent_of
     adopted=checked(apply(http,paid,'adopt_calculation',identity=case,reason='恢復最新計算'))
     assert adopted['amount_controls'][0]['mode']=='automatic'
     assert any(b['direction']=='payable' and b['expected_ntd']==100 for b in adopted['balances'])
-    assert rows('SELECT amount_ntd FROM government_subsidy_period_members WHERE receipt_id=%s AND case_no=%s',(original['root_receipt_id'],case))[0]['amount_ntd']==12000
-    assert rows('SELECT credit FROM finance_import_rows WHERE id=%s',(source,))[0]['credit']==11900
+    assert rows('SELECT amount_ntd FROM government_subsidy_period_members WHERE receipt_id=%s AND case_no=%s',(original['root_receipt_id'],case))[0]['amount_ntd'] == period_total
+    assert rows('SELECT credit FROM finance_import_rows WHERE id=%s',(source,))[0]['credit'] == initial_receipt_amount
     assert query(http,'quarter',year,1)['can_reconcile'] is False
 
 
 def test_excess_is_pending_refund_until_actual_outgoing_bank_fact_and_cannot_be_silently_waived(http):
     year=int(rows('SELECT COALESCE(MAX(YEAR(end_date)),2080)+1 y FROM orders')[0]['y']);seed_case(http,year,1,days=20);view=query(http,'month',year,1)
-    source=bank(12100,date(2026,11,1))
+    assert view['total_ntd'] > 0
+    incoming_amount = view['total_ntd'] + 100
+    source = bank(incoming_amount, date(2026, 11, 1))
+    outgoing_row_id = bank(-100, date(2026, 11, 2))
     assert apply(http,view,'initial_receipt',source=source,handling='partial').status_code==409
-    excess=checked(apply(http,view,'initial_receipt',source=source,handling='refund_excess'))
+    excess_key = uuid4().hex
+    excess = checked(apply(http, view, 'initial_receipt', source=source, handling='refund_excess', key=excess_key))
+    assert checked(apply(http, view, 'initial_receipt', source=source, handling='refund_excess', key=excess_key)) == excess
+    assert len(excess['operations']) == 1
     balance=excess['balances'][0];assert balance['refund_due_ntd']==100 and excess['coverage'][0]['settled'] is False
     assert apply(http,excess,'loss',identity=balance['identity'],amount=100,reason='不能用損失免退').status_code==409
     assert apply(http,excess,'refund',identity=balance['identity'],source=bank(-101,date(2026,11,2))).status_code==409
-    settled=checked(apply(http,excess,'refund',identity=balance['identity'],source=bank(-100,date(2026,11,2))))
+    refund_key = uuid4().hex
+    settled = checked(apply(http, excess, 'refund', identity=balance['identity'], source=outgoing_row_id, key=refund_key))
+    assert checked(apply(http, excess, 'refund', identity=balance['identity'], source=outgoing_row_id, key=refund_key)) == settled
     assert settled['balances'][0]['refund_due_ntd']==0 and settled['coverage'][0]['settled'] is True
     assert len(settled['coverage'])==1 and len(settled['operations'])==2
     from infrastructure.mysql.mysql_adapter import get_connection
@@ -54,6 +69,6 @@ def test_excess_is_pending_refund_until_actual_outgoing_bank_fact_and_cannot_be_
     connection=get_connection()
     try:
         facts=MySqlMonthlyAccountingSource(connection).bank_facts(date(2026,11,1),date(2026,11,1))
-        assert any(f.amount_ntd==12100 and f.direction=='in' for f in facts)
+        assert any(f.amount_ntd == incoming_amount and f.direction == 'in' for f in facts)
         assert any(f.amount_ntd==100 and f.direction=='out' for f in facts)
     finally:connection.close()

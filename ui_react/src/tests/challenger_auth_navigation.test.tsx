@@ -188,7 +188,7 @@ describe('Adversarial Challenge: URL Hash Navigation & Routing', () => {
   });
 
   it.each([
-    { hash: '#line-notifications', title: '通知與寄送' },
+    { hash: '#line-notifications', title: '通知與發送' },
     { hash: '#line-interface', title: 'LINE 介面設定' },
   ])('[Hash-7] $hash 選中側欄 $title', async ({ hash, title }) => {
     authenticateSession();
@@ -222,7 +222,7 @@ describe('Adversarial Challenge: URL Hash Navigation & Routing', () => {
     try {
       await waitFor(() => {
         expect(screen.getByRole('region', { name: 'LINE 流程圖' })).toBeVisible();
-        expect(screen.getByTitle('通知與寄送')).toHaveClass('active');
+        expect(screen.getByTitle('通知與發送')).toHaveClass('active');
         expect(replace).toHaveBeenCalledWith(null, '', expect.stringMatching(/#line-notifications\?tab=push_queue$/));
       }, { timeout: 5000 });
       expect(screen.queryByRole('button', { name: '完整流程圖' })).not.toBeInTheDocument();
@@ -236,7 +236,7 @@ describe('Adversarial Challenge: URL Hash Navigation & Routing', () => {
   it.each([
     { alias: '#line-ai-events', page: 'LINE 常見問答' },
     { alias: '#line-liff-studio', page: 'LINE 介面設定', region: '表單清單' },
-    { alias: '#line-management?tab=push_queue', page: '通知與寄送' },
+    { alias: '#line-management?tab=push_queue', page: '通知與發送' },
     { alias: '#line-management?tab=richmenu', page: 'LINE 介面設定' },
   ])('[Hash-8] 舊連結 $alias 開啟 $page', async ({ alias, page, region }) => {
     authenticateSession();

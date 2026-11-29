@@ -37,15 +37,11 @@ def with_table_images(payload, documents, key=None, now=None, *, candidate=False
         result['contents'] = {'type': 'carousel', 'contents': pictures + actions}
     else:
         cards = container['contents']
-        decision = cards[-1]
-        pictures[-1]['body']['contents'].extend(decision['body']['contents'][1:])
-        if decision.get('footer'):
-            pictures[-1]['footer'] = decision['footer']
-        result['contents']['contents'] = cards[:customer_profile_count] + pictures
+        result['contents']['contents'] = cards[:customer_profile_count] + pictures + [cards[-1]]
     result[DOCUMENTS_KEY] = [{'url': url, 'document': asdict(document)} for document, url in zip(documents, links)]
     if key is not None and len(documents) == 3:
-        for order_information in result[DOCUMENTS_KEY][:2]:
-            order_information['standalone'] = True
+        for document in result[DOCUMENTS_KEY]:
+            document['standalone'] = True
     return result
 
 

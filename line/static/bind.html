@@ -356,8 +356,13 @@
         </div>
         <button class="btn-close" id="closeButton" onclick="closeLiffWindow()">關閉視窗</button>
     </div>
+    <div id="identity-review" hidden style="margin-top: 18px;">
+        <p id="identity-review-status" class="status-message info" role="status"></p>
+        <button id="identity-review-refresh" class="btn-close" type="button">重新查詢審核結果</button>
+    </div>
 </div>
 
+<script src="/static/identity_review_status.js"></script>
 <script>
     // 預設配置與狀態
     let isTestMode = false;
@@ -517,6 +522,7 @@
             currentIdToken = token;
             statusMessage.className = 'status-message';
             statusMessage.textContent = '';
+            startIdentityReviewStatus(() => sdk.getIDToken(), 'customer');
             if (await recoverPendingBinding()) return;
 
             document.getElementById('btnSubmit').disabled = false;

@@ -3,10 +3,12 @@ import { useState } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LineOrderGroupWorkbench } from '../../../../../../components/LineOrderGroupWorkbench';
+import { OpeningGreetingGroupCheck } from '../../../../../../components/LineNotificationWorkStatus';
 import { LineOrderGroupQueryError } from '../../../../../../api/line_order_groups/line_order_group_query_errors';
 import type { LineOrderGroupWorkspaceClient } from '../../../../../../api/line_order_groups/line_order_group_query_client';
 import { lineOrderGroupQueryClient } from '../../../../../../api/line_order_groups/line_order_group_query_client';
 import { sessionClient } from '../../../../../../api/auth/session_client';
+import { transport } from '../../../../../../api/shared/transport';
 import type { LineOrderGroupStatus, LineOrderGroupWorkspaceRecord, LineOrderGroupWorkspaceEvent } from '../../../../../../api/line_order_groups/line_order_group_query_schemas';
 
 const event: LineOrderGroupWorkspaceEvent = { event_key: 'runtime:1', case_no: 'CASE-1', event_type: 'member_left', occurred_at: '2026-10-15T02:00:00Z', participant_role: 'staff', participant_name: '測試月嫂' };
@@ -25,16 +27,74 @@ function client(): LineOrderGroupWorkspaceClient {
     workspaceDeleteHistory: vi.fn().mockResolvedValue({ deleted_events: 3 }),
   };
 }
-function mount(api = client(), startPage = 1) {
+function mount(api = client(), startPage = 1, initialCaseNo?: string) {
   function Workspace() {
     const [search, setSearch] = useState(''); const [status, setStatus] = useState<LineOrderGroupStatus | 'all'>('all'); const [number, setNumber] = useState(startPage);
-    return <LineOrderGroupWorkbench client={api} search={search} status={status} page={number} onSearchChange={setSearch} onStatusChange={setStatus} onPageChange={setNumber} />;
+    return <LineOrderGroupWorkbench client={api} initialCaseNo={initialCaseNo} search={search} status={status} page={number} onSearchChange={setSearch} onStatusChange={setStatus} onPageChange={setNumber} />;
   }
   return { api, ...render(<Workspace />) };
 }
 afterEach(() => vi.restoreAllMocks());
 
 describe('案件群組精簡工作區', () => {
+  it('開工前核對同案群組，尚未綁定時顯示精確修正入口', async () => {
+    vi.spyOn(sessionClient, 'getToken').mockReturnValue('fixture-session');
+    const read = vi.spyOn(lineOrderGroupQueryClient, 'workspaceDetail').mockResolvedValue(released);
+    const commit = vi.spyOn(transport, 'post');
+    const page = render(<OpeningGreetingGroupCheck caseNo="CASE-1" revision={1} />);
+    expect(await screen.findByText('開工前請先綁定 LINE 案件群組')).toBeVisible();
+    expect(screen.getByRole('link', { name: '前往本案群組核對' })).toHaveAttribute('href', '#line-management?tab=order_groups&group_q=CASE-1&group_open=CASE-1');
+    expect(read).toHaveBeenCalledExactlyOnceWith('CASE-1', expect.any(Object));
+    read.mockResolvedValue(record);
+    page.rerender(<OpeningGreetingGroupCheck caseNo="CASE-1" revision={2} />);
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText('開工前請先綁定 LINE 案件群組')).not.toBeInTheDocument();
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it('opens a notification deep link only after reading back the exact case', async () => {
+    const api = client();
+    mount(api, 1, 'CASE-1');
+    expect(await screen.findByRole('dialog', { name: '案件 CASE-1' })).toBeVisible();
+    expect(api.workspaceDetail).toHaveBeenCalledExactlyOnceWith('CASE-1', expect.any(Object));
+  });
+
+  it('only resends the selected failed invitation and does not offer resend for an unknown result', async () => {
+    vi.spyOn(sessionClient, 'getToken').mockReturnValue('fixture-session');
+    vi.spyOn(sessionClient, 'getCurrentUser').mockReturnValue({
+      id: 7, username: 'fixture', display_name: '測試人員', role: 'staff',
+      is_root: false, access_control_version: 1, capabilities: ['line.order_group.bind'],
+    });
+    let queued = false;
+    const post = vi.spyOn(transport, 'post').mockImplementation(async () => {
+      queued = true;
+      return { data: { task_id: 18, status: 'pending' } };
+    });
+    vi.spyOn(transport, 'get').mockImplementation(async (_url, options) => ({
+      data: {
+        items: options?.params?.source_type !== 'line_order_group_invitation' ? [] : [
+          { id: 'delivery:17', source: 'delivery', reference_id: 17, title: '群組邀請', person: '測試月嫂',
+            delivery_status: 'uncertain' },
+          { id: queued ? 'delivery:18' : 'delivery:16', source: 'delivery', reference_id: queued ? 18 : 16,
+            title: '群組邀請', person: '測試客戶', delivery_status: queued ? 'pending' : 'failed' },
+        ],
+        next_cursor: null,
+      },
+    }));
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: '查看案件 CASE-1 群組歷程' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    expect(await dialog.findByText('群組邀請 · 測試月嫂結果尚未確認')).toBeVisible();
+    const resend = await dialog.findByRole('button', { name: '重送這筆邀請' });
+    expect(dialog.getAllByRole('button', { name: '重送這筆邀請' })).toEqual([resend]);
+    fireEvent.click(resend);
+    await dialog.findByText('群組邀請已重新排入寄送。');
+    expect(post).toHaveBeenCalledExactlyOnceWith(
+      '/api/v1/line/order-groups/workspace/CASE-1/invitations/16/resend', {}, expect.any(Object),
+    );
+    expect(await dialog.findByText('群組邀請 · 測試客戶：已排入，等待寄送。')).toBeVisible();
+  });
+
   it('does not display retired service-day log gap or send reminder button', async () => {
     mount(client(), 1);
     await screen.findByRole('button', { name: '查看案件 CASE-1 群組歷程' });

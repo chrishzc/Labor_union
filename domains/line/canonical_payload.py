@@ -40,13 +40,16 @@ def validate_canonical_line_payload_json(payload_json: str) -> None:
         # Only the private PNG bytes are exempt from the normal message cap.
         documents = parsed.get("_table_documents")
         pictures = documents[3:] if isinstance(documents, list) else ()
-        if (
-            parsed.get("type") == "flex"
-            and 1 <= len(pictures) <= 4
-            and all(isinstance(item, dict) and set(item) == {"url", "png"}
-                    and isinstance(item["url"], str) and len(item["url"]) <= 2000
-                    and isinstance(item["png"], str) and len(item["png"]) <= 1_333_336
-                    for item in pictures)
+        outbound = parsed.get("type") == "flex"
+        completed = (parsed.get("_delivery_completed") is True
+                     and set(parsed) == {"_delivery_completed", "_table_documents"})
+        if 1 <= len(pictures) <= 4 and (outbound or completed) and all(
+            isinstance(item, dict) and isinstance(item.get("png"), str)
+            and len(item["png"]) <= 1_333_336
+            and (set(item) == {"png"} if completed else
+                 set(item) == {"url", "png"}
+                 and isinstance(item["url"], str) and len(item["url"]) <= 2000)
+            for item in pictures
         ):
             payload_json = canonical_line_payload_json_without_validation({
                 **parsed, "_table_documents": documents[:3],

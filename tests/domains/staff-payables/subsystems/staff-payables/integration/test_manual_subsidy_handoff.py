@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 from openpyxl import load_workbook
 
+from domains.finance_import.statement_archive import ReconciledSubsidyEvidence
 from domains.staff_payables.subsidy_handoff import SubsidyHandoffFacts, decide_subsidy_handoff
 from domains.staff_payables.reconciliation import StaffPayableStatus
 from infrastructure.mysql.accounts_payable_export_sources import (
@@ -263,7 +264,9 @@ def test_full_subsidy_handoff_and_original_readers_feed_the_same_list_and_excel_
     target_date = date(2026, 11, 15)
     case = SimpleNamespace(
         funding=SimpleNamespace(full_subsidy=True, total_ntd=30000),
-        staff_receivable_ntd=30000, subsidy_ntd=30000, customer_amount_ntd=0, customer_paid_ntd=0,
+        staff_receivable_ntd=30000, subsidy_ntd=30000, customer_amount_ntd=0,
+        scheme_case_total_ntd=None, reconciled_subsidy_evidence=ReconciledSubsidyEvidence(),
+        full_subsidy=True, arrangement=None,
         subsidy_plan=None, scheme='split', scheme_conflict=False,
         cash_by_flow={'C': 0, 'G': 0, 'PS': 0, 'PT': paid, 'RS': 0, 'RT': 0},
         staff_items=(SimpleNamespace(direction='payable', summary_included=True, actual_ntd=paid),),
@@ -296,8 +299,9 @@ def test_full_subsidy_handoff_and_original_readers_feed_the_same_list_and_excel_
 
     connection = SimpleNamespace(reader=ReadOnlyCursor(()))
     connection.cursor = lambda: connection.reader
-    def workspace(actual):
+    def workspace(actual, *, include_staff_availability=True):
         assert actual is connection
+        assert include_staff_availability is False
         return SimpleNamespace(query=lambda case_no: case)
 
     monkeypatch.setattr(workspace_repository, 'build_accounting_workspace', workspace)
@@ -340,24 +344,31 @@ def test_full_subsidy_handoff_and_original_readers_feed_the_same_list_and_excel_
     assert (case, staff_rows, refunds) == before
 
 
-@pytest.mark.parametrize("received,subsidy,funding_total,expected,conflict", [
-    (True, 5000, None, "split", False),
-    (False, 5000, None, "waiting", False),
-    (True, None, None, "unknown", False),
-    (True, 5000, 12000, "split", False),
-    (True, 5000, 13000, "unknown", True),
-    (True, 0, 13000, "unknown", True),
+@pytest.mark.parametrize("received,subsidy,formal_total,scheme,source_conflict,payroll_candidate_total", [
+    pytest.param(True, 5000, None, 'unknown', False, 12000, id='receipt-without-formal-case-total'),
+    pytest.param(False, 5000, None, 'unknown', False, 12000, id='subsidy-without-formal-receipt'),
+    pytest.param(True, None, None, 'unknown', False, 12000, id='receipt-without-formal-subsidy'),
+    pytest.param(True, 5000, 12000, 'unknown', False, 12000, id='matching-money-without-scheme'),
+    pytest.param(True, 5000, 12000, 'split', False, 12000, id='formal-split'),
+    pytest.param(True, 5000, 12000, 'split', False, 13000, id='formal-split-payroll-mismatch'),
+    pytest.param(True, 5000, 13000, 'unknown', True, 12000, id='conflicting-formal-sources'),
+    pytest.param(True, 0, 13000, 'unknown', True, 12000, id='conflict-with-zero-subsidy'),
 ])
-def test_historical_handoff_can_classify_verified_sources_before_first_payable(
-    monkeypatch, received, subsidy, funding_total, expected, conflict,
+def test_historical_handoff_reads_formal_scheme_before_first_payable(
+    monkeypatch, received, subsidy, formal_total, scheme, source_conflict, payroll_candidate_total,
 ):
     from infrastructure.mysql import accounting_workspace_repository as workspace_repository
 
     case = SimpleNamespace(
-        funding=SimpleNamespace(total_ntd=funding_total, full_subsidy=False) if funding_total is not None else None,
+        funding=SimpleNamespace(total_ntd=formal_total, full_subsidy=False) if formal_total is not None else None,
         staff_receivable_ntd=None, subsidy_ntd=subsidy, customer_amount_ntd=7000,
-        customer_paid_ntd=7000 if received else 0, customer_fully_received=received,
-        subsidy_plan=None, scheme='unknown', scheme_conflict=False, arrangement=None,
+        scheme_case_total_ntd=formal_total,
+        reconciled_subsidy_evidence=ReconciledSubsidyEvidence(
+            receipts=(('finance-import-row:1', 7000),) if received else (),
+        ),
+        full_subsidy=False,
+        subsidy_plan=SimpleNamespace(confirmation_source='bank') if scheme == 'split' else None,
+        scheme=scheme, scheme_conflict=source_conflict, arrangement=None,
         cash_by_flow=None, staff_items=(),
     )
 
@@ -370,18 +381,23 @@ def test_historical_handoff_can_classify_verified_sources_before_first_payable(
 
     connection = SimpleNamespace(cursor=lambda: OrderCursor(()))
     monkeypatch.setattr(workspace_repository, 'build_accounting_workspace',
-        lambda _: SimpleNamespace(query=lambda case_no: case))
+        lambda _, *, include_staff_availability=True: SimpleNamespace(query=lambda case_no: case))
 
     current = workspace_repository.query_subsidy_payable_handoff(connection, 'CASE')
-    candidate = workspace_repository.query_subsidy_payable_handoff(connection, 'CASE', payroll_candidate_total=12000)
+    candidate = workspace_repository.query_subsidy_payable_handoff(
+        connection, 'CASE', payroll_candidate_total=payroll_candidate_total,
+    )
 
-    assert current.scheme == 'unknown'
-    assert current.staff_subsidy_reason is None
-    assert candidate.scheme == expected
-    if conflict:
-        assert candidate.staff_subsidy_reason == '歷史補助方案或金額來源互相衝突，請由原帳務流程核對。'
+    assert current.scheme == candidate.scheme == scheme
+    assert current.confirmed == candidate.confirmed == (scheme == 'split')
+    if source_conflict:
+        reason = '歷史補助方案或金額來源互相衝突，請由原帳務流程核對。'
+        assert current.staff_subsidy_reason == candidate.staff_subsidy_reason == reason
+    elif scheme == 'split' and payroll_candidate_total != formal_total:
+        assert current.staff_subsidy_reason is None
+        assert candidate.staff_subsidy_reason == '正式客戶計價與月嫂應收來源互相矛盾，請由原帳務流程核對。'
     else:
-        assert candidate.staff_subsidy_reason is None
+        assert current.staff_subsidy_reason is None and candidate.staff_subsidy_reason is None
 
 
 def test_established_unserved_order_is_treated_as_completed_for_subsidy_handoff() -> None:

@@ -1,21 +1,16 @@
 """File: test_staff_service_day_log_api.py
-Description: 驗證月嫂寶寶日誌 API 已依 2026-11-10 裁決全數退役並回傳 410 GONE。"""
+Description: 驗證月嫂寶寶日誌 API 已從應用程式移除。"""
 
 import pytest
-from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
-from api.routes import staff_service_day_logs
+from api.main import app
+from api.nas_apps import line_app
 
 
-def test_service_day_log_endpoints_are_retired() -> None:
-    for handler, args in (
-        (staff_service_day_logs.retired_direct_service_day_log, ()),
-        (staff_service_day_logs.preview_service_day_log, ()),
-        (staff_service_day_logs.apply_service_day_log, ()),
-        (staff_service_day_logs.service_day_log_options, ()),
-        (staff_service_day_logs.query_service_day_log, ()),
-    ):
-        with pytest.raises(HTTPException) as captured:
-            handler(*args)
-        assert captured.value.status_code == 410
-        assert captured.value.detail["code"] == "service_day_log_retired"
+@pytest.mark.parametrize("suffix", ("", "/preview", "/apply", "/options", "/51/query"))
+def test_service_day_log_endpoints_are_removed(suffix: str) -> None:
+    path = f"/api/v1/line/staff-self-service/service-day-logs{suffix}"
+    for application in (app, line_app()):
+        response = TestClient(application).post(path, json={"line_id_token": "synthetic-token"})
+        assert response.status_code == 404

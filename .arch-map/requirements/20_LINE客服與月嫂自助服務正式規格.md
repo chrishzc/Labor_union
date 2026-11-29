@@ -38,7 +38,7 @@ LINE 官方帳號回應依是否具備有效一次性 `replyToken` 嚴格區分�
 
 ### 3.3 `line_push_worker` 保留範圍
 
-LINE 流程圖按觸發方式標示自動推播、人工發送或聊天室回覆。需求申請核准、請假排班完成、滿意度問卷及結算依各自正式流程維護公版。
+LINE 流程圖按觸發方式標示自動推播、人工發送或聊天室回覆。請假排班完成、滿意度問卷及結算依各自正式流程維護公版。客戶申請及身分確認結果依 [需求申請](17B_Case_Import與非市民Redis待審正式規格.md#送件欄位與原申請查詢)及 [LINE 身分管理](23_LINE身分管理與解除正式規格.md#41-唯一-root-與共用契約)於原 LIFF 查閱。
 
 主動通知、定時提醒、LIFF 送出後跨請求確認、卡片主體與多氣泡組合仍維持 durable outbox → `line_push_worker`：含 Flex 媒合／推薦／請假卡片、訂金／各期催繳提醒及取消／退款／追償通知；訂金、第一期、第二期確認入帳通知已移除系統 LINE Push 與後台範本編輯，改由工會人員於 LINE 官方帳號聊天後台使用預設訊息手動發送，系統內僅保留入帳待辦提醒與「已於官方帳號發送／標記已通知」確認結案。
 
@@ -147,7 +147,7 @@ LINE 流程圖按觸發方式標示自動推播、人工發送或聊天室回覆
 
 LINE 管理介面依 [`19_Global_Entry_Point_Governance.md`](19_Global_Entry_Point_Governance.md) 拆分為四個獨立桌面入口，另整合 `#notifications` 全域通知中心：
 - **`#line-management`（LINE 營運）**：整合身分綁定查詢／撤銷與審核（`binding`）及服務群組作業（`order_groups`）。舊 `tab=tickets` 連結回到身分與授權。電腦與手機的通知事項移除客服工單來源。
-- **`#line-notifications`（通知與寄送）**：整合統一通知與發送工作台（`push_queue`，支援 `?tab=push_queue&message=<id>` 定位）與寄送追蹤／異常，並維護含 Flex 在內之通知文案／設計公版；繳款收據深連結（`#notifications?subtab=payment_receipt`）於通知事項頁跟催。
+- **`#line-notifications`（通知與發送）**：維護通知文案與設計公版（`push_queue`，支援 `?tab=push_queue&message=<id>` 定位）。需要處理的寄送異常由桌面「通知事項」與原業務畫面承接。繳款收據深連結（`#notifications?subtab=payment_receipt`）於通知事項頁跟催。
 - **`#line-interface`（LINE 介面設定）** 與 **`#line-faq`（LINE 常見問答）**：
   - `#line-interface` 包含圖文選單（`visitor`／`customer`／`staff`／`union_staff` 四角色草稿）、**LINE 表單工作室（`LiffCardStudio`）** 與 LINE 流程圖；表單工作室提供現行官方 LIFF 表單與行動工作面預覽（含 `gateway.html` 服務分流、`register.html` 需求調查、`non_citizen_registration` 非市民服務申請與三個 `mobile_admin` 視圖，不含 `staff_baby_log.html` 與 Flex 訊息卡片），其中 `gateway` 與 `non_citizen_registration` 透過同源唯讀預覽端點 `/api/v1/line/identity/studio-preview/{gateway|non-citizen-registration}`（經 `applicationUrl` 支援前綴代理）載入互動預覽，右側僅呈現唯讀預覽與官方入口操作。
   - [LINE 介面設定的引導動作分頁](19_Global_Entry_Point_Governance.md#21-現行導航與頁面清冊)提供觸發指令編輯與唯讀預覽。不執行模型問答。清單依系統內建流程標示「僅手動輸入」與「有其他入口」，並可篩出只靠聊天室手動送出文字的動作。系統按鈕會代送文字或可從其他入口完成同一動作時，詳情須指出該入口，例如「常見問題」的圖文選單按鈕。
@@ -159,7 +159,7 @@ LINE 管理介面依 [`19_Global_Entry_Point_Governance.md`](19_Global_Entry_Poi
 
 - `#notifications` 依目前帳號權限查詢各來源。每筆提醒由原 owner 依自身業務條件判定。其他提醒是否出現、已處理或已移除，都不影響此筆資格。回到通知頁或手動刷新時，以目前資格和共用移除結果更新清單及計數。來源讀取失敗須明示，不能以零筆代替。搜尋只涵蓋已載入事項，各來源保留分頁及完整總數。
 - 桌面與手機依同一份來源目錄篩選，依序呈現「申請與資料」、「LINE 身分」、「媒合、簽約與交接」、「款項」、「案件群組」。目錄提供每個來源的分類識別及名稱。各端只列含有權限可見來源的分類，分類計數與頂部待辦總數只納入該端可見待辦。原 API 的 `review`／`reminder` 識別保留供既有呼叫端使用。
-- 日誌缺漏、客服工單、申請請假、系統狀態以及系統與寄送異常（`delivery`、`notification_failure`）不列入待辦清單與頂部待辦總數。系統狀態沿既有獨立摘要，寄送與通知建立異常由 `#line-notifications`（通知與寄送）工作台統一查詢與處理。「寄送紀錄」分頁保留 `support` 篩選。
+- 桌面「通知事項」向具原查詢權限者列出仍需處理的寄送或通知建立異常（`delivery`、`notification_failure`），同一原通知只計一次，可由該事項核對及操作，或前往可確定的原工作位置。行動目錄沿原權限及來源範圍。日誌缺漏、客服工單、申請請假及系統狀態仍不列入待辦與頂部件數；系統狀態沿獨立摘要。
 - 各來源沿用原 owner 的業務條件與作業入口。寄送與通知建立異常共用 [LINE 處理投影及結清契約](17A_LINE_Gateway_Inbox與通知投遞正式規格.md#41-共用待辦判定與操作資格)。歷史案件資格依 [歷史通知接續責任分界](27_歷史訂單生命週期與服務天數帳務正式規格.md#81-歷史案件接續通知的責任分界)。
 
 | 分類 | 來源 | 處理入口 |
@@ -210,8 +210,8 @@ LINE 管理介面依 [`19_Global_Entry_Point_Governance.md`](19_Global_Entry_Poi
 - 客戶綁定提醒沿用 `IDENTITY_BINDING_MANAGE`、既有 LINE 綁定單案移除命令與收據。原 owner 核對客戶與案件的對應關係。已可見的提醒不依訂單狀態加設移除條件。
 - 客戶未綁定提醒詳情只呈現本案待辦資訊及適用的移除操作，不顯示客戶聯絡區、電話提示、「複製綁定提醒」、「查看綁定狀態」或「查看本案資料」。月嫂綁定提醒沿原處理入口。LINE 結清一般畫面只呈現中文範圍、原因及逐項結果，不顯示環境網址、原始狀態或冗長操作識別碼。
 - 頂部通知事項顯示目前權限可讀的待辦筆數。完整讀取所有來源分頁並去重同筆事項，原通知異常已涵蓋的寄送工作不重複計數。查詢中及任一來源失敗須顯示未確認狀態，不當成零；進出通知頁、重新聚焦及處理後刷新。
-- 寄送紀錄完整內容及嘗試明細依 [六個月保存契約](17A_LINE_Gateway_Inbox與通知投遞正式規格.md#44-寄送紀錄六個月滾動保存) 滾動整理，已清理者不列清單或總數，舊連結明示到期；待處理及結果不明工作保留，防重送與停送憑證不隨正文移除。
-- 帳務列表保留單一「查看案件」，各期提供「查看通知」。無法寄送或已繳齊仍可查閱原因與歷史；真正寄送沿 owner 的 `can_send` 判定。
+- 寄送完整內容及嘗試明細依 [寄送狀態與完整內容整理](17A_LINE_Gateway_Inbox與通知投遞正式規格.md#44-寄送狀態與完整內容整理) 辦理。
+- 帳務列表保留單一「查看案件」，各期提供「查看通知」。無法寄送或已繳齊仍可查閱目前原因與必要狀態；真正寄送沿 owner 的 `can_send` 判定。
 
 <a id="line-todo-binding-reminder-dismiss"></a>
 

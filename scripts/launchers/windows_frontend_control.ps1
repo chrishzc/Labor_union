@@ -135,7 +135,7 @@ function Start-RemoteFrontendChild {
     $env:ENABLE_ADMIN_AUTH = 'true'
     $entry = Start-Owned -Label 'Remote React' -FilePath $PythonPath -ArgumentList @(
         '-m', 'uvicorn', 'scripts.windows_remote_runtime:create_app', '--factory',
-        '--host', '127.0.0.1', '--port', "$ReactPort", '--no-proxy-headers'
+        '--host', '127.0.0.1', '--port', "$ReactPort", '--no-proxy-headers', '--no-access-log'
     )
     $managementPrefix = Get-WindowsManagementPrefix
     Wait-HttpReady -Url "http://127.0.0.1:$ReactPort$managementPrefix/" -Label 'Remote React' -RequireHtmlRoot -OwnedEntry $entry

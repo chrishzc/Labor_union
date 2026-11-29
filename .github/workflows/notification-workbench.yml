@@ -48,3 +48,6 @@ jobs:
           npm test -- --reporter=verbose
           src/tests/domains/external-integration/subsystems/line/integration/notification_tasks_page.test.tsx
           src/tests/domains/external-integration/subsystems/line/integration/notification_tasks_sync.test.tsx
+          src/tests/domains/external-integration/subsystems/line/integration/line_delivery_operations_workbench.test.tsx
+          src/tests/domains/external-integration/subsystems/line/integration/line_order_group_workbench.test.tsx
+          src/tests/domains/scheduling/subsystems/scheduling/modules/service-start/service_start_workbench.test.tsx

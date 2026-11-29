@@ -78,6 +78,11 @@ def test_liff_startup_renders_before_identity_and_keeps_actions_gated(path, page
             route.fulfill(json={"data": {"liff_id": "synthetic-liff"}})
         elif url in {sdk_url, prefill_url}:
             deferred[url] = route
+        elif url == f"{origin}/static/identity_review_status.js":
+            helper = ROOT / "line/static/identity_review_status.js"
+            route.fulfill(body=helper.read_text(encoding="utf-8"), content_type="application/javascript")
+        elif url == f"{origin}/api/v1/line/identity/review/status":
+            route.fulfill(json={"data": {"status": "none"}})
         elif route.request.method == "POST":
             writes.append(url)
             route.abort()
@@ -220,7 +225,13 @@ def test_registration_passbook_controls_and_submission_in_browser(
                     route.fulfill(json={"data": receipt})
             elif endpoint == "status":
                 status_requests.append(route.request.post_data_json)
-                if interruption in {"receipt_lost", "conflict"}:
+                if not interruption and len(status_requests) > 1:
+                    route.fulfill(json={"data": {
+                        **receipt, "status": "approved", "identity_status": "approved",
+                        "client_id": 10, "beclass_record_id": 11,
+                        "case_no": "A1150001" if kind == "non_citizen" else None,
+                    }})
+                elif interruption in {"receipt_lost", "conflict"}:
                     route.fulfill(json={"data": receipt})
                 elif interruption == "conflict_not_received":
                     route.fulfill(json={"data": {"status": "not_received"}})
@@ -236,7 +247,7 @@ def test_registration_passbook_controls_and_submission_in_browser(
             route.abort()
 
     with TestClient(pages) as page_client, sync_playwright() as playwright, closing(playwright.chromium.launch()) as browser:
-        page = browser.new_page()
+        page = browser.new_context().new_page()
         page.route("**/*", route_request)
         page.add_init_script("""
             window.liff = { init: async () => {}, isLoggedIn: () => true, getIDToken: () => 'synthetic-token' };
@@ -454,8 +465,34 @@ def test_registration_passbook_controls_and_submission_in_browser(
 
         if interruption not in {"reload", "conflict_not_received"}:
             expect(page.locator(".success-title")).to_have_text("申請已收到")
-            expect(page.locator(".success-desc")).to_contain_text("您可以關閉頁面")
+            expect(page.locator(".success-desc")).to_contain_text("重新開啟同一申請頁查詢結果")
             expect(retry).to_be_hidden()
+        if interruption is None:
+            refresh = page.get_by_role("button", name="查詢最新狀態")
+            refresh.click()
+            expect(page.locator("#registrationReceiptStatus")).to_contain_text("目前無法查到最新狀態")
+            expect(page.locator(".success-title")).to_have_text("申請已收到")
+            refresh.click()
+            expect(page.locator("#registrationReceiptStatus")).to_have_text("已更新申請狀態。")
+            expect(page.locator(".success-title")).to_have_text("申請已核准")
+            if kind == "non_citizen":
+                expect(page.locator(".success-desc")).to_contain_text("案件編號：A1150001")
+            else:
+                expect(page.locator(".success-desc")).not_to_contain_text("案件編號")
+
+            storage_key = "registration-submission:non-citizen" if kind == "non_citizen" else "registration-submission:subsidy"
+            assert page.evaluate("Object.entries(localStorage)") == [[storage_key, apply_keys[0]]]
+            reopened = page.context.new_page()
+            reopened.route("**/*", route_request)
+            reopened.add_init_script("""
+                window.liff = { init: async () => {}, isLoggedIn: () => true, getIDToken: () => 'synthetic-token' };
+            """)
+            reopened.goto(page.url)
+            expect(reopened.locator(".success-title")).to_have_text("申請已核准")
+            expect(reopened.locator(".success-desc")).to_contain_text("申請編號：234")
+            assert status_requests == [{"line_id_token": "synthetic-token", "submission_id": apply_keys[0]}] * 3
+            assert len(apply_keys) == 1
+            reopened.close()
         for endpoint, raw_payload in requests:
             if endpoint not in {"apply", "preview"}:
                 continue
@@ -573,6 +610,9 @@ let runtimePage = null;
 let surveyFirstEntry = false;
 let registrationResultUnknown = true;
 let pendingRegistrationApply = {body:'synthetic'};
+const registrationSubmissionId = 'synthetic-reference';
+let savedReference = null;
+function saveRegistrationReference(reference) { savedReference = reference; }
 ''' + renderer + preview_validator + error_renderer + r'''
 assert.equal(registrationErrorMessage({detail:{code:'internal_preview_error',message:'請確認姓名。'}},422),'請確認姓名。');
 assert(!registrationErrorMessage({detail:'internal_preview_error'},422).includes('internal_preview_error'));
@@ -581,16 +621,18 @@ assert.equal(requireRegistrationPreview(preview),preview);
 assert.throws(()=>requireRegistrationPreview({...preview,status:'pending'}),/這次沒有送出/);
 const pending={registration_id:42,status:'pending',identity_status:'pending_approval',client_id:null,beclass_record_id:null,case_no:null,expires_at_utc:'2026-12-10T03:00:00Z'};
 renderRegistrationSuccess(pending);
-assert.equal(element('.success-desc').textContent,'您可以關閉頁面，後續由工會審核。\n申請編號：42');
+const pendingMessage = '工會將審核您的申請。您可以關閉此頁，之後從 LINE 重新開啟同一申請頁查詢結果。';
+assert.equal(element('.success-desc').textContent,pendingMessage+'\n申請編號：42');
 assert.equal(element('.success-title').textContent,'申請已收到');
 assert.equal(element('successCard').style.display,'block');
 assert.equal(element('registerForm').style.display,'none');
 assert.equal(registrationResultUnknown,false);
 assert.equal(pendingRegistrationApply,null);
+assert.equal(savedReference,registrationSubmissionId);
 const outcomes = {
-  approving: '工會正在處理這筆申請，您可以關閉頁面。',
-  approved: '工會已核准你的申請。',
-  rejected: '這次申請沒有通過。你可以聯絡工會，或重新申請。',
+  approving: '工會正在處理這筆申請。您可以關閉此頁，之後從 LINE 重新開啟同一申請頁查詢結果。',
+  approved: '工會已核准您的申請。',
+  rejected: '這次申請沒有通過。您可以聯絡工會，或重新申請。',
   expired: '這份申請已到期。請按「重新申請」。',
 };
 for(const [status, message] of Object.entries(outcomes)){
@@ -600,6 +642,10 @@ for(const [status, message] of Object.entries(outcomes)){
   assert(!element('.success-desc').textContent.includes('待工會核准'));
   assert(!element('.success-desc').textContent.includes('10'));
 }
+renderRegistrationSuccess({...pending,status:'approving',identity_status:'approving',case_no:'A115001'});
+assert(!element('.success-desc').textContent.includes('A115001'));
+renderRegistrationSuccess({...pending,status:'approved',identity_status:'approved',case_no:'A115001'});
+assert(element('.success-desc').textContent.includes('案件編號：A115001'));
 for(const invalid of [null,{}, {...pending,registration_id:0},{...pending,registration_id:'42'},
   {...pending,identity_status:null},{...pending,identity_status:'unrecognized'},
   {...pending,identity_status:'bound'},{...pending,identity_status:'existing'},
@@ -614,7 +660,7 @@ surveyFirstEntry = true;
 renderRegistrationSuccess(pending);
 assert.equal(element('continueBindingButton').hidden, false);
 assert.equal(element('.success-title').textContent,'申請已收到');
-assert.equal(element('.success-desc').textContent,'您可以關閉頁面，後續由工會審核。\n設定成功說明\n申請編號：42');
+assert.equal(element('.success-desc').textContent,pendingMessage+'\n設定成功說明\n申請編號：42');
 renderRegistrationSuccess({...pending,status:'expired',identity_status:'expired'});
 assert.equal(element('continueBindingButton').hidden, true);
 assert(!element('.success-desc').textContent.includes('設定成功說明'));

@@ -3,7 +3,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { FinanceMonthlyAccounting } from '../../../../../../../components/FinanceMonthlyAccounting';
 import { FinanceReceivableItems } from '../../../../../../../components/FinanceReceivableItems';
 import { monthlyAccountingClient, type MonthlyAccountingReport } from '../../../../../../../api/finance_import/monthly_accounting_client';
-vi.mock('../../../../../../../api/finance_import/monthly_accounting_client', () => ({ monthlyAccountingClient: { query:vi.fn(), receivables:vi.fn(), download:vi.fn(), marker:vi.fn(), mark:vi.fn() } }));
+vi.mock(import('../../../../../../../api/finance_import/monthly_accounting_client'), async importOriginal => ({
+  ...await importOriginal(),
+  monthlyAccountingClient: { query:vi.fn(), receivables:vi.fn(), download:vi.fn(), marker:vi.fn(), mark:vi.fn() },
+}));
 
 function report(): MonthlyAccountingReport {
   return {start_month:'2026-09',end_month:'2026-10',category:'subsidy',as_of:'2026-10-30',excluded_cases:['H1'],undated_item_count:1,rows:[

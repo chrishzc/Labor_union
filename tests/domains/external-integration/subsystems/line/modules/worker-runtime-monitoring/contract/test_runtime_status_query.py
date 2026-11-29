@@ -29,8 +29,8 @@ def test_snapshot_uses_existing_health_freshness_and_sanitizes_details(monkeypat
     @contextmanager
     def unit():
         yield SimpleNamespace(runtime_monitor=SimpleNamespace(
-            list_status=lambda: [record], notification_queue_counts=lambda: NotificationQueueCounts(3, failed)))
-    view = RuntimeStatusQuery(unit, lambda: NOW).query()
+            notification_queue_counts=lambda: NotificationQueueCounts(3, failed)))
+    view = RuntimeStatusQuery(unit, lambda: (record,), lambda: NOW).query()
     assert view.status == expected and view.pending_count == 3 and view.failed_count == failed
     assert 'secret' not in str(asdict(view)) and 'private-path' not in str(asdict(view))
     assert view.checks[0].label == 'LINE 訊息發送服務'
@@ -40,8 +40,8 @@ def test_missing_monitoring_is_unknown_and_never_opens_a_writer():
     @contextmanager
     def unit():
         yield SimpleNamespace(runtime_monitor=SimpleNamespace(
-            list_status=lambda: [], notification_queue_counts=lambda: NotificationQueueCounts(0, 0)))
-    view = RuntimeStatusQuery(unit, lambda: NOW).query()
+            notification_queue_counts=lambda: NotificationQueueCounts(0, 0)))
+    view = RuntimeStatusQuery(unit, tuple, lambda: NOW).query()
     assert view.status == view.worker_status == 'unknown'
     assert view.last_checked_at is None and view.checks == ()
 

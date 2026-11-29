@@ -23,6 +23,7 @@ Preview／Apply。永久 denylist、production enablement、schema migration 與
   - `subsystems/runtime_governance/__init__.py`
   - `subsystems/runtime_governance/operational_retention.py`
   - `infrastructure/runtime/operational_retention.py`
+  - `infrastructure/runtime/failure_log.py` — 排錯 log 只保存代碼與工作 ID 等欄位，由 API writer 輪替，已關閉備份由本模組清理。
   - `infrastructure/knowledge/chroma_gateway.py`
   - `api/dependencies/maintenance_operation.py`
   - `ui_react/src/pages/StorageManagementPage.tsx`
@@ -47,6 +48,7 @@ Preview／Apply。永久 denylist、production enablement、schema migration 與
 - integration_root: `ui_react/src/tests/domains/global/subsystems/runtime-governance/`
 - default_boundary: Subsystem
 - mandatory_oracles: `RET-AC-01..07`
+- `test_runtime_failure_log.py` — 合成 API 失敗、欄位白名單、檔案大小與輪替淘汰。
 
 ## Change triggers
 

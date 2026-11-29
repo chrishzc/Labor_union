@@ -55,7 +55,7 @@ from subsystems.client_finance.deposit_payment_query import DepositPaymentQueryP
 from subsystems.line.deposit_notifications import DepositNotificationPort
 from domains.line.media_asset import RichMenuMediaAsset
 from domains.line.order_group import LineOrderGroupBindingSnapshot
-from domains.line.review import LineReviewDecisionCandidate, LineReviewSnapshot
+from domains.line.review import LineReviewDecisionCandidate, LineReviewSnapshot, LineReviewStatus
 from domains.line.platform_user import LineFriendEvent, LinePlatformUserSnapshot
 from domains.line.rich_menu import (
     LineRichMenuPublicationSnapshot,
@@ -426,8 +426,6 @@ class LineWakeupSubscriberPort(Protocol):
 
 
 class LineRuntimeRepositoryPort(Protocol):
-    def record_heartbeat(self, heartbeat: LineWorkerHeartbeat) -> None: ...
-
     def latest_heartbeat(self) -> LineWorkerHeartbeat | None: ...
 
     def append_security_receipt(self, receipt: LineWebhookSecurityReceipt) -> None: ...
@@ -582,6 +580,10 @@ class LineIdentityReviewRepositoryPort(Protocol):
 
     def get(self, request_id: LineReviewRequestId) -> LineReviewSnapshot | None: ...
 
+    def latest_status_for_user(
+        self, line_user_id: LineUserId, subject_type: LineBindingSubjectType,
+    ) -> LineReviewStatus | None: ...
+
     def list(self, query: LineReviewListQuery) -> LineReviewPage: ...
 
     def summary(self, stale_hours: int) -> LineReviewQueueSummary: ...
@@ -656,6 +658,10 @@ class LineDeliveryTaskRepositoryPort(Protocol):
         self,
         task_id: LineDeliveryTaskId,
     ) -> LineDeliveryAdminRecord | None: ...
+
+    def latest_group_invitation(
+        self, source_identity: str, recipient: LineUserId,
+    ) -> LineDeliveryTaskId | None: ...
 
     def attempts(
         self,

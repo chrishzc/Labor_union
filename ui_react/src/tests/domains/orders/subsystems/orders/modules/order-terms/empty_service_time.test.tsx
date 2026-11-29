@@ -236,7 +236,7 @@ describe('Issue #337 empty service time', () => {
     fireEvent.click(await screen.findByRole('button', { name: '更正結案樓層費' }));
     fireEvent.change(screen.getByRole('spinbutton', { name: '樓層加給' }), { target: { value: '1200' } });
     fireEvent.change(screen.getByLabelText('條款變更原因'), { target: { value: '補登樓層費' } });
-    fireEvent.click(screen.getByRole('button', { name: '儲存樓層費更正' }));
+    fireEvent.click(await screen.findByRole('button', { name: '儲存樓層費更正' }));
 
     await waitFor(() => expect(onObserved).toHaveBeenCalledOnce());
     expect(screen.queryByText(/服務條件已儲存並重新讀取確認/)).not.toBeInTheDocument();

@@ -39,6 +39,7 @@ class LineDeliveryRetentionFacts:
     latest_attempt_error_code: str | None
     intent_statuses: tuple[str, ...]
     expired: bool
+    has_uncertain_provider_attempt: bool
 
     def eligible(self, cutoff: datetime) -> bool:
         expected_intent = {LineDeliveryStatus.SENT: 'provider_accepted',
@@ -47,6 +48,7 @@ class LineDeliveryRetentionFacts:
             and self.updated_at < cutoff
             and self.error_code != 'line_reply_outcome_uncertain'
             and self.latest_attempt_error_code != 'line_reply_outcome_uncertain'
+            and not (self.status is LineDeliveryStatus.CANCELLED and self.has_uncertain_provider_attempt)
             and len(self.attempt_completed_at) == self.completed_attempts
             and all(completed_at < cutoff for completed_at in self.attempt_completed_at)
             and all(status == expected_intent for status in self.intent_statuses))
