@@ -34,6 +34,12 @@ let server;
 let browser;
 let completed = false;
 const staleOnly = process.env.FINANCE_BROWSER_MODE === 'stale';
+const reminderPath = '/api/v1/line/payment-overdue-reminders/cases/';
+const batchPath = `${reminderPath}batch`;
+const usesBatch = process.env.FINANCE_SIDE === 'candidate';
+const batchRequest = z.object({ case_nos: z.array(z.string()).min(1).max(100) });
+const noticeDeniedPath = `${reminderPath}SYN-0004`;
+const accountingDeniedPath = '/api/v1/finance-import/cases/SYN-0002/accounting';
 const staleOracle = { status: 'not_run', failure: null, observations: [] };
 
 function syntheticReply(url, fixture, accounting, notices) {
@@ -78,13 +84,22 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
     active++;
     maxConcurrent = Math.max(maxConcurrent, active);
     try {
-      assert.equal(request.method(), 'GET', 'Synthetic fixture is read-only');
+      assert.equal(request.method(), url.pathname === batchPath ? 'POST' : 'GET', 'Unexpected synthetic request method');
+      if (url.pathname === batchPath) trace.caseNos = batchRequest.parse(request.postDataJSON()).case_nos;
       await new Promise(done => setTimeout(done, 20));
       const gate = gates.get(url.pathname);
       if (gate) await gate.promise;
       const authorized = request.headers().authorization === 'Bearer synthetic-session';
       const status = authorized ? denied.has(url.pathname) ? 403 : 200 : 401;
-      const payload = status === 200 ? { success: true, message: 'Synthetic only', error: null, data: syntheticReply(url, fixture, accounting, notices) } : { detail: 'Synthetic denied' };
+      const responseData = status !== 200 ? undefined : url.pathname === batchPath
+        ? trace.caseNos.map(case_no => {
+          assert(notices.has(case_no));
+          return denied.has(`${reminderPath}${case_no}`)
+            ? { status: 'error', case_no, error_code: 'reminder_read_failed' }
+            : { status: 'success', case_no, notices: notices.get(case_no) };
+        })
+        : syntheticReply(url, fixture, accounting, notices);
+      const payload = status === 200 ? { success: true, message: 'Synthetic only', error: null, data: responseData } : { detail: 'Synthetic denied' };
       trace.status = status;
       await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(payload) });
       trace.outcome = status === 200 ? 'success' : 'failure';
@@ -142,7 +157,16 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
     });
     assert(timing.firstRowMs >= 0, 'First complete correct row must be observed');
     assert.deepEqual(await rows(), expected);
-    assert.equal(traces.length, 2 * Math.ceil(fixture.size / 13) + 2 * (fixture.size - 1), 'Consume every synthetic summary/timeline page and eligible accounting/notice response');
+    const expectedCases = fixture.orders.slice(1).map(order => order.case_no).sort();
+    const reminderRequests = traces.filter(trace => trace.path.startsWith(reminderPath));
+    if (usesBatch) {
+      assert.equal(reminderRequests.length, Math.ceil(expectedCases.length / 100));
+      assert(reminderRequests.every(trace => trace.path === batchPath));
+      assert.deepEqual(reminderRequests.flatMap(trace => trace.caseNos).sort(), expectedCases);
+    } else {
+      assert.deepEqual(reminderRequests.map(trace => trace.path).sort(), expectedCases.map(caseNo => `${reminderPath}${caseNo}`));
+    }
+    assert.equal(traces.length - reminderRequests.length, 2 * Math.ceil(fixture.size / 13) + expectedCases.length, 'Consume every synthetic summary/timeline page and eligible accounting response');
     assert(traces.every(trace => trace.outcome === 'success' && trace.ended >= trace.started));
     measurements.push({ scenario: phase, size: fixture.size, ...timing, requests: traces.length, success: traces.filter(trace => trace.outcome === 'success').length, failures: traces.filter(trace => trace.outcome === 'failure').length, maxConcurrent, trace: structuredClone(traces) });
   }
@@ -186,7 +210,7 @@ async function verifyStaleRefresh(source) {
     current.accounting.set(slow, { ...oldSlow, staff_receivable_ntd: 65432 });
     for (const id of [fast, slow]) {
       releases.push(current.hold(`/api/v1/finance-import/cases/${id}/accounting`));
-      releases.push(current.hold(`/api/v1/line/payment-overdue-reminders/cases/${id}`));
+      if (!usesBatch) releases.push(current.hold(`${reminderPath}${id}`));
     }
     current.traces.length = 0;
     await current.page.evaluate(() => {
@@ -200,7 +224,8 @@ async function verifyStaleRefresh(source) {
     await current.page.waitForFunction(() => document.querySelector('button.finance-btn-primary')?.disabled);
     await check(fast, true, 'before-fast');
     await check(slow, true, 'before-fast');
-    releases[0](); releases[1]();
+    const perCaseGates = usesBatch ? 1 : 2;
+    for (const release of releases.slice(0, perCaseGates)) release();
     await current.page.locator(`[data-accounting-case="${fast}"]`).getByText('NT$ 76,544', { exact: true }).waitFor();
     await check(fast, false, 'after-fast');
     await check(slow, true, 'after-fast');
@@ -212,7 +237,7 @@ async function verifyStaleRefresh(source) {
       assert.equal(row.description.includes(staleText), row.stale, `${row.phase}: old mark is the accessible row description`);
     }
     assert.equal((await current.rows()).some(row => row.caseNo === 'SYN-0001'), false, 'Already settled case must never flash in ongoing refresh');
-    releases[2](); releases[3]();
+    for (const release of releases.slice(perCaseGates)) release();
     await current.settled();
     await check(fast, false, 'complete');
     await check(slow, false, 'complete');
@@ -293,13 +318,13 @@ window.financeRefresh=()=>{revision++;render();};
   const small = data.fixtures.find(fixture => fixture.size === 16);
   assert(small);
   for (const mode of ['individual-denied', 'list-denied', 'no-token', 'refresh-accounting-denied', 'refresh-notice-denied']) {
-    const denied = new Set(mode === 'individual-denied' ? ['/api/v1/finance-import/cases/SYN-0002/accounting', '/api/v1/line/payment-overdue-reminders/cases/SYN-0004'] : mode === 'list-denied' ? ['/api/v1/orders/summaries'] : []);
+    const denied = new Set(mode === 'individual-denied' ? [accountingDeniedPath, noticeDeniedPath] : mode === 'list-denied' ? ['/api/v1/orders/summaries'] : []);
     const current = await scenario(small, { denied });
     try {
       await current.mount({ drainVisibleError: true });
       if (mode.startsWith('refresh-')) {
         assert.deepEqual(await current.rows(), small.expectedRows);
-        current.denied.add(mode === 'refresh-accounting-denied' ? '/api/v1/finance-import/cases/SYN-0002/accounting' : '/api/v1/line/payment-overdue-reminders/cases/SYN-0004');
+        current.denied.add(mode === 'refresh-accounting-denied' ? accountingDeniedPath : noticeDeniedPath);
         await current.page.evaluate(() => window.financeRefresh());
         await current.settled();
       }
@@ -316,7 +341,8 @@ window.financeRefresh=()=>{revision++;render();};
         assert(notice?.status.includes('通知紀錄待確認'));
         assert(!accounting.actions.includes('發出提醒'));
         assert(!notice.actions.includes('發出提醒'));
-        assert.equal(current.traces.filter(trace => trace.outcome === 'failure').length, 2);
+        assert.deepEqual(current.traces.filter(trace => trace.outcome === 'failure').map(trace => trace.path).sort(),
+          [accountingDeniedPath, ...(usesBatch ? [] : [noticeDeniedPath])].sort());
       } else if (mode.startsWith('refresh-')) {
         const accountingDenied = mode === 'refresh-accounting-denied';
         const caseNo = accountingDenied ? 'SYN-0002' : 'SYN-0004';
@@ -326,7 +352,8 @@ window.financeRefresh=()=>{revision++;render();};
         assert(!row.actions.includes('發出提醒'));
         assert(!row.status.includes('尚無成功通知紀錄'));
         if (accountingDenied) assert.notEqual(row.amount, small.expectedRows.find(row => row.caseNo === caseNo)?.amount);
-        assert.equal(current.traces.filter(trace => trace.outcome === 'failure').length, 1);
+        assert.deepEqual(current.traces.filter(trace => trace.outcome === 'failure').map(trace => trace.path),
+          accountingDenied ? [accountingDeniedPath] : usesBatch ? [] : [noticeDeniedPath]);
       } else {
         assert.equal(await current.page.getByRole('alert').count(), 1);
         assert.equal((await current.rows()).length, 0);

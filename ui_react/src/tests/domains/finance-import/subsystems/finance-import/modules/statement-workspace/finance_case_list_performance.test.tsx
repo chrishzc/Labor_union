@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { z } from 'zod';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FinanceCaseList } from '../../../../../../../components/FinanceCaseList';
 import { sessionClient } from '../../../../../../../api/auth/session_client';
@@ -14,7 +15,10 @@ type Measurement = { scenario: string; size: number; firstRowMs: number; complet
 const measurements: Measurement[] = [];
 const digest = 'a'.repeat(64);
 const stages = ['deposit', 'first', 'second', 'scheme'] satisfies NonNullable<CaseAccounting['collection_progress']>['stage'][];
-const batchRequest = z.object({ case_nos: z.array(z.string()) });
+const reminderPath = '/api/v1/line/payment-overdue-reminders/cases/';
+const batchPath = `${reminderPath}batch`;
+const usesBatch = process.env.FINANCE_SIDE !== 'baseline';
+const batchRequest = z.object({ case_nos: z.array(z.string()).min(1).max(100) });
 let fixture: Fixture;
 let traces: RequestTrace[];
 let denied: Set<string>;
@@ -61,7 +65,7 @@ function reply(url: URL, init?: RequestInit): unknown {
   if (url.pathname === '/api/orders/core-stage-timelines') {
     return OrderCoreStageTimelinePageSchema.parse({ ...page(fixture.timelines, cursor), stage_counts: Object.fromEntries(CORE_STAGE_CODES.map(code => [code, 0])), substatus_counts: {}, historical_lifecycle_counts: { unserved: 0, in_service: 0, service_completed: 0, accounting_completed: 0 } });
   }
-  if (url.pathname === '/api/v1/line/payment-overdue-reminders/cases/batch') {
+  if (url.pathname === batchPath) {
     if (typeof init?.body !== 'string') throw new Error('Missing synthetic batch body');
     const request = batchRequest.parse(JSON.parse(init.body));
     return request.case_nos.map(case_no => failedReminderCases.has(case_no)
@@ -74,7 +78,7 @@ function reply(url: URL, init?: RequestInit): unknown {
     if (!data) throw new Error(`Missing synthetic accounting ${caseNo}`);
     return data;
   }
-  if (url.pathname.includes('/payment-overdue-reminders/cases/')) {
+  if (url.pathname.startsWith(reminderPath)) {
     const data = fixture.notices.get(caseNo);
     if (!data) throw new Error(`Missing synthetic notices ${caseNo}`);
     return data;
@@ -84,9 +88,10 @@ function reply(url: URL, init?: RequestInit): unknown {
 async function syntheticFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, 'http://synthetic.invalid');
   const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-  if (init?.method && !['GET', 'POST'].includes(init.method)) throw new Error('Synthetic fixture is read-only');
+  const wantedMethod = url.pathname === batchPath ? 'POST' : 'GET';
+  if ((init?.method ?? 'GET') !== wantedMethod) throw new Error(`Unexpected method for ${url.pathname}; expected ${wantedMethod}`);
   const trace: RequestTrace = { path: url.pathname + url.search, started: performance.now() };
-  if (url.pathname === '/api/v1/line/payment-overdue-reminders/cases/batch' && typeof init?.body === 'string') {
+  if (url.pathname === batchPath && typeof init?.body === 'string') {
     trace.caseNos = batchRequest.parse(JSON.parse(init.body)).case_nos;
   }
   traces.push(trace);
@@ -102,7 +107,8 @@ async function syntheticFetch(input: RequestInfo | URL, init?: RequestInit): Pro
       trace.outcome = 'failure';
       return new Response(JSON.stringify({ detail: 'Synthetic unauthorized' }), { status: 401, headers: { 'Content-Type': 'application/json' } });
     }
-    if (denied.has(url.pathname)) {
+    if (denied.has(url.pathname) || (url.pathname.startsWith(reminderPath) && url.pathname !== batchPath
+      && failedReminderCases.has(decodeURIComponent(url.pathname.slice(reminderPath.length))))) {
       trace.outcome = 'failure';
       return new Response(JSON.stringify({ detail: 'Synthetic denied' }), { status: 403, headers: { 'Content-Type': 'application/json' } });
     }
@@ -151,22 +157,6 @@ function visibleRows(): VisibleRow[] {
     actions: Array.from(row.querySelectorAll('.finance-ongoing-actions button')).map(element => element.textContent),
   }));
 }
-function expectedReminderCaseNos(): string[] {
-  const timelines = new Map(fixture.timelines.map(item => [item.case_no, item]));
-  return fixture.orders.flatMap(order => {
-    const timeline = timelines.get(order.case_no);
-    const facts = fixture.accounting.get(order.case_no);
-    const progress = facts?.collection_progress;
-    const entered = Boolean(timeline && ((timeline.current_core_stage_ordinal ?? 0) >= 8
-      || (timeline.historical_current_owner_stage_ordinal ?? 0) >= 8 || timeline.core_stages[7]?.status === 'completed'));
-    const needsReminder = entered && facts !== undefined && !facts.ongoing_completed
-      && progress !== null && progress !== undefined
-      && progress.sources_complete && progress.stage !== 'scheme';
-    return needsReminder
-      ? [order.case_no]
-      : [];
-  });
-}
 async function measure(scenario: string, size: number, action: () => void, updatedAmount?: number): Promise<void> {
   const expectedMoney = `NT$ ${(updatedAmount ?? 10002).toLocaleString('zh-TW')}`;
   traces = [];
@@ -189,13 +179,16 @@ async function measure(scenario: string, size: number, action: () => void, updat
     expect(trace.ended).toBeGreaterThanOrEqual(trace.started);
     expect(trace.outcome).toBe('success');
   }
-  const reminderRequests = traces.filter(trace => trace.path === '/api/v1/line/payment-overdue-reminders/cases/batch');
-  const expectedCases = expectedReminderCaseNos();
-  expect(reminderRequests).toHaveLength(Math.ceil(expectedCases.length / 100));
-  expect(traces.filter(trace => trace.path.includes('/payment-overdue-reminders/cases/'))).toHaveLength(reminderRequests.length);
-  expect(reminderRequests.flatMap(trace => trace.caseNos ?? []).sort()).toEqual(
-    expectedCases.sort()
-  );
+  const reminderRequests = traces.filter(trace => trace.path.startsWith(reminderPath));
+  // The fixture puts only SYN-0000 before the deposit stage, regardless of row visibility.
+  const expectedCases = fixture.orders.slice(1).map(order => order.case_no).sort();
+  if (usesBatch) {
+    expect(reminderRequests).toHaveLength(Math.ceil(expectedCases.length / 100));
+    expect(reminderRequests.every(trace => trace.path === batchPath)).toBe(true);
+    expect(reminderRequests.flatMap(trace => trace.caseNos ?? []).sort()).toEqual(expectedCases);
+  } else {
+    expect(reminderRequests.map(trace => trace.path).sort()).toEqual(expectedCases.map(caseNo => `${reminderPath}${caseNo}`));
+  }
   expect(visibleRows()).toEqual(expectedRows(size, updatedAmount));
   const result: Measurement = { scenario, size, firstRowMs, completeMs, requests: traces.length, success: traces.filter(trace => trace.outcome === 'success').length, failures: traces.filter(trace => trace.outcome === 'failure').length, aborted: traces.filter(trace => trace.outcome === 'abort').length, maxConcurrent, rows: rowIds(), trace: structuredClone(traces) };
   measurements.push(result);
@@ -283,8 +276,11 @@ describe('Finance case list synthetic behavior and latency', () => {
     expect(failedNotice.getByText('通知紀錄待確認')).toBeVisible();
     expect(failedNotice.queryByText('尚無成功通知紀錄')).not.toBeInTheDocument();
     expect(failedNotice.queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
-    expect(within(screen.getByRole('row', { name: /SYN-0003/ })).getByText('尚無成功通知紀錄')).toBeVisible();
-    expect(traces.filter(trace => trace.outcome === 'failure')).toHaveLength(1);
+    expect(within(screen.getByRole('row', { name: /SYN-0005/ })).getByText('尚無成功通知紀錄')).toBeVisible();
+    expect(traces.filter(trace => trace.outcome === 'failure').map(trace => trace.path).sort()).toEqual([
+      '/api/v1/finance-import/cases/SYN-0002/accounting',
+      ...(usesBatch ? [] : [`${reminderPath}SYN-0004`]),
+    ].sort());
   });
   it('distinguishes empty from denied and fresh token revocation', async () => {
     fixture = synthetic(0);

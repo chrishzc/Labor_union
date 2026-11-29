@@ -23,6 +23,7 @@ jobs:
     timeout-minutes: 30
     env:
       REVIEWED_SHA: 5bc4dd82eca8f74e5426f070b7970a9045d20957
+      STALE_ORACLE_SHA: f771cf6b8959e421005cdba9d225095e06104418
       BASELINE_SHA: e6bc4adc1919127884b7672c62adaff650188ec3
       REACT_ADMIN_ARTIFACT_BUILD: '1'
       VITE_PUBLIC_PATH_PREFIX: ''
@@ -46,7 +47,9 @@ jobs:
           sha256sum "$RUNNER_TEMP/finance-harness/finance_case_list_performance.test.tsx" | tee "$RUNNER_TEMP/finance-evidence/harness-sha256.txt"
           cp ui_react/src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/finance_case_list_browser.mjs "$RUNNER_TEMP/finance-harness/"
           sha256sum "$RUNNER_TEMP/finance-harness/finance_case_list_browser.mjs" | tee "$RUNNER_TEMP/finance-evidence/browser-harness-sha256.txt"
-          cp ui_react/src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/finance_case_list_progressive.test.tsx "$RUNNER_TEMP/finance-harness/"
+          # The historical negative control uses the single-case GET contract.
+          progressive_path=ui_react/src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/finance_case_list_progressive.test.tsx
+          git show "$STALE_ORACLE_SHA:$progressive_path" > "$RUNNER_TEMP/finance-harness/finance_case_list_progressive.test.tsx"
           sha256sum "$RUNNER_TEMP/finance-harness/finance_case_list_progressive.test.tsx" | tee "$RUNNER_TEMP/finance-evidence/progressive-harness-sha256.txt"
           uptime | tee "$RUNNER_TEMP/finance-evidence/runner-uptime.txt"
           nproc | tee "$RUNNER_TEMP/finance-evidence/runner-cores.txt"
@@ -92,7 +95,7 @@ jobs:
           git checkout --detach "$REVIEWED_SHA"
           actual="$(git rev-parse HEAD)"
           test "$actual" = "$REVIEWED_SHA"
-          printf 'stale-negative reviewed %s\n' "$actual" | tee -a "$FINANCE_EVIDENCE_DIR/checkouts.txt"
+          printf 'stale-negative reviewed %s oracle %s\n' "$actual" "$STALE_ORACLE_SHA" | tee -a "$FINANCE_EVIDENCE_DIR/checkouts.txt"
           cp "$RUNNER_TEMP/finance-harness/finance_case_list_progressive.test.tsx" "$progressive_path"
           set +e
           (cd ui_react && npm test -- "${progressive_path#ui_react/}" -t 'marks stale refresh rows accessibly' --reporter=default --reporter=json --outputFile="$FINANCE_EVIDENCE_DIR/stale-negative-progressive.json") > "$FINANCE_EVIDENCE_DIR/stale-negative-progressive.log" 2>&1
@@ -146,6 +149,7 @@ jobs:
         run: >-
           npm test --
           src/tests/finance_request_lifecycle.test.tsx
+          src/tests/transport.test.ts
           src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/finance_case_list_progressive.test.tsx
           src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/compact_case_drawer.test.tsx
           src/tests/domains/client-finance/subsystems/client-finance/integration/finance_workspaces.test.tsx
