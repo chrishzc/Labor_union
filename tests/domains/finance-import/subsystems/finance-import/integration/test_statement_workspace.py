@@ -1567,3 +1567,124 @@ def test_case_manual_supplement_api_endpoint_success(monkeypatch):
     assert res.json()["data"]["manual_supplement_receipt"]["row_id"] == 101
     assert repository.reconcile.call_args.args[0].actor == 'admin_user_id:1'
     mock_conn.commit.assert_called_once()
+
+
+def test_case_list_query_filters_all_21_candidates_before_paging():
+    from datetime import date
+
+    from subsystems.finance_import.case_list_query import (
+        CaseListFact,
+        CaseListFilter,
+        CaseListPage,
+        CaseListSuccess,
+        query_case_list,
+    )
+
+    rows = tuple(
+        CaseListFact(
+            case_no=f"CASE-{number:03}",
+            timeline_known=True,
+            deposit_eligible=True,
+            ongoing_completed=False,
+            stage="scheme" if number == 21 else "first",
+            sources_complete=True,
+            due_date=date(2026, 11, 30),
+        )
+        for number in range(1, 22)
+    )
+    result = query_case_list(
+        CaseListSuccess(rows),
+        CaseListFilter("ongoing", "scheme", "all", date(2026, 11, 30)),
+        offset=0,
+        limit=1,
+    )
+
+    assert isinstance(result, CaseListPage)
+    assert result.rows[0].case_no == "CASE-021"
+    assert result.total_count == 1
+    assert result.unknown_timeline_count == 0
+
+
+def test_case_list_query_distinguishes_source_failure_and_keeps_partial_case_facts():
+    from datetime import date
+
+    from subsystems.finance_import.case_list_query import (
+        CaseListFailure,
+        CaseListFact,
+        CaseListFilter,
+        CaseListQueryFailure,
+        CaseListPage,
+        CaseListSuccess,
+        query_case_list,
+    )
+
+    filters = CaseListFilter("all", None, "action", date(2026, 11, 30))
+    failure = query_case_list(CaseListFailure("owner_read_failed"), filters, offset=0, limit=10)
+    empty = query_case_list(CaseListSuccess(()), filters, offset=0, limit=10)
+    assert isinstance(failure, CaseListQueryFailure)
+    assert failure == CaseListQueryFailure("owner_read_failed")
+    assert isinstance(empty, CaseListPage)
+    assert empty.total_count == 0 and empty.rows == ()
+
+    partial = CaseListFact("CASE-PARTIAL", True, True, None, None, None, None)
+    partial_result = query_case_list(CaseListSuccess((partial,)), filters, offset=0, limit=10)
+    assert isinstance(partial_result, CaseListPage)
+    assert partial_result.rows == (partial,)
+    assert partial_result.total_count == 1
+
+
+def test_case_list_query_uses_known_due_date_when_completion_is_unknown():
+    from datetime import date
+
+    from subsystems.finance_import.case_list_query import (
+        CaseListFact,
+        CaseListFilter,
+        CaseListPage,
+        CaseListSuccess,
+        query_case_list,
+    )
+
+    today = date(2026, 11, 30)
+    known_future = CaseListFact("CASE-FUTURE", True, True, None, "first", True, date(2026, 12, 1))
+    pending_unknown_date = CaseListFact("CASE-PENDING", True, True, None, "first", None, None)
+    completed = CaseListFact("CASE-COMPLETE", True, True, True, "first", True, date(2026, 12, 1))
+    source = CaseListSuccess((known_future, pending_unknown_date, completed))
+
+    future_result = query_case_list(
+        source, CaseListFilter("all", None, "future", today), offset=0, limit=10
+    )
+    action_result = query_case_list(
+        source, CaseListFilter("all", None, "action", today), offset=0, limit=10
+    )
+
+    assert isinstance(future_result, CaseListPage)
+    assert future_result.rows == (known_future,)
+    assert isinstance(action_result, CaseListPage)
+    assert action_result.rows == (pending_unknown_date,)
+
+
+def test_case_list_query_returns_final_offset_page_with_full_filtered_count():
+    from datetime import date
+
+    from subsystems.finance_import.case_list_query import (
+        CaseListFact,
+        CaseListFilter,
+        CaseListPage,
+        CaseListSuccess,
+        query_case_list,
+    )
+
+    rows = tuple(
+        CaseListFact(f"CASE-{number:03}", True, True, False, "first", True, date(2026, 11, 30))
+        for number in range(1, 22)
+    )
+    result = query_case_list(
+        CaseListSuccess(rows),
+        CaseListFilter("all", None, "all", date(2026, 11, 30)),
+        offset=20,
+        limit=10,
+    )
+
+    assert isinstance(result, CaseListPage)
+    assert result.total_count == 21
+    assert tuple(row.case_no for row in result.rows) == ("CASE-021",)
