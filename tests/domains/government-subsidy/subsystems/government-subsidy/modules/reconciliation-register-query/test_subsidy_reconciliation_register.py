@@ -11,6 +11,7 @@ from openpyxl import load_workbook
 
 from domains.government_subsidy.claim_schedule import project_claim_schedule
 from subsystems.government_subsidy import reconciliation_register_query as register
+from infrastructure.mysql import government_subsidy_period_repository as period_repository
 
 
 def test_invalid_effective_schedule_is_unknown_and_cannot_be_exported_as_payable_subsidy():
@@ -87,6 +88,21 @@ class FakeConnection:
         self.closed = True
 
 
+class SequencedCursor(FakeCursor):
+    def __init__(self, result_sets):
+        super().__init__([])
+        self.result_sets = list(result_sets)
+
+    def fetchall(self):
+        return self.result_sets.pop(0)
+
+
+class SequencedConnection(FakeConnection):
+    def __init__(self, result_sets):
+        self.cursor_instance = SequencedCursor(result_sets)
+        self.closed = False
+
+
 def _order_row(**overrides):
     row = {
         "case_no": "115000002", "identity_status": "一般市民",
@@ -101,6 +117,86 @@ def _order_row(**overrides):
     if "payroll_hourly_rate_ntd" not in overrides and row["identity_status"] == "補助市民":
         row["payroll_hourly_rate_ntd"] = Decimal("350")
     return row
+
+
+def test_select_established_cases_bounds_case_number_batches_and_skips_empty_scope():
+    direct_connection = FakeConnection([])
+    register._select_established_cases(
+        direct_connection, None, None, case_no="DIRECT", lock=True,
+    )
+    direct_sql, direct_params = direct_connection.cursor_instance.executed[0]
+    assert "WHERE o.case_no=%s" in direct_sql
+    assert direct_sql.endswith("FOR UPDATE")
+    assert direct_params[0] == "DIRECT"
+
+    range_connection = FakeConnection([])
+    register._select_established_cases(
+        range_connection,
+        date(2026, 1, 1),
+        date(2026, 4, 1),
+        lock=True,
+    )
+    range_sql, range_params = range_connection.cursor_instance.executed[0]
+    assert "o.status IN (" in range_sql
+    assert "COALESCE(o.actual_end_date, o.end_date) >= %s" in range_sql
+    assert range_sql.endswith("FOR UPDATE")
+    assert range_params[-2:] == (date(2026, 1, 1), date(2026, 4, 1))
+
+    case_nos = [f"CASE-{number:03}" for number in range(101)]
+    connection = FakeConnection([])
+
+    assert register._select_established_cases(connection, None, None, case_nos=case_nos) == []
+    statements = connection.cursor_instance.executed
+    assert len(statements) == 2
+    assert all("o.case_no IN (" in sql for sql, _ in statements)
+    assert [len(params) - 2 for _, params in statements] == [100, 1]
+    assert "LEFT JOIN (" in statements[0][0]
+    assert "c.identity_status" in statements[0][0]
+
+    empty_connection = FakeConnection([])
+    assert register._select_established_cases(empty_connection, None, None, case_nos=[]) == []
+    assert empty_connection.cursor_instance.executed == []
+
+
+def test_query_case_subsidy_amounts_projects_frozen_rates_and_applies_manual_overrides(monkeypatch):
+    sources = [
+        {"case_no": "CASE-1", "order_status": "訂單成立"},
+        {"case_no": "CASE-2", "order_status": "服務中"},
+        {"case_no": "CASE-3", "order_status": "歷史訂單－服務完成"},
+    ]
+    controls = [
+        {"case_no": "CASE-2", "amount_mode": "manual", "effective_ntd": 55},
+        {"case_no": "CASE-4", "amount_mode": "manual", "effective_ntd": 0},
+    ]
+    connection = SequencedConnection([sources, controls])
+    projected = []
+
+    def estimate(source, *, require_frozen_rate=False):
+        projected.append((source["case_no"], require_frozen_rate))
+        amounts = {"CASE-1": 1200, "CASE-2": 0, "CASE-3": 700}
+        return register.SubsidyReceivableEstimate(amounts[source["case_no"]], None)
+
+    monkeypatch.setattr(period_repository, "project_receivable_estimate", estimate)
+
+    result = period_repository.query_case_subsidy_amounts(
+        connection,
+        ["CASE-1", "CASE-2", "CASE-3", "CASE-4", "CASE-1"],
+        lock=True,
+    )
+
+    assert tuple(result) == ("CASE-1", "CASE-2", "CASE-3", "CASE-4")
+    assert result == {
+        "CASE-1": register.SubsidyReceivableEstimate(1200, None),
+        "CASE-2": register.SubsidyReceivableEstimate(55, None),
+        "CASE-3": register.SubsidyReceivableEstimate(700, None),
+        "CASE-4": register.SubsidyReceivableEstimate(0, None),
+    }
+    assert projected == [("CASE-1", False), ("CASE-2", False), ("CASE-3", True)]
+    assert len(connection.cursor_instance.executed) == 2
+    assert "o.case_no IN (%s, %s, %s, %s)" in connection.cursor_instance.executed[0][0]
+    assert "amount_mode,effective_ntd" in connection.cursor_instance.executed[1][0]
+    assert connection.cursor_instance.executed[1][1] == ("CASE-1", "CASE-2", "CASE-3", "CASE-4")
+    assert all(sql.endswith("FOR UPDATE") for sql, _ in connection.cursor_instance.executed)
 
 
 def test_established_unserved_is_zero_without_registered_volume_or_missing_rate_fallback():
