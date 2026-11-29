@@ -9,23 +9,17 @@ import json
 from datetime import datetime, timezone
 from typing import Iterable, Protocol
 
-from subsystems.line.runtime_contracts import LineWebhookSecurityReceipt, LineWorkerHeartbeat
+from subsystems.line.runtime_contracts import LineWebhookSecurityReceipt
 from subsystems.line.runtime_monitoring import RuntimeHealthObservation
+from subsystems.line.runtime_monitoring_application import RuntimeMonitorObservation
 
 
 class _RuntimeIdentity(Protocol):
     service_name: str
-    instance_id: str
-    process_id: int
-    hostname: str
-    release_version: str
-    started_at: datetime
 
 
 class _LineRuntimeRepository(Protocol):
     def append_security_receipt(self, receipt: LineWebhookSecurityReceipt) -> None: ...
-
-    def record_heartbeat(self, heartbeat: LineWorkerHeartbeat) -> None: ...
 
 
 class _LineRuntimeUnitOfWork(Protocol):
@@ -63,86 +57,62 @@ class LineRuntimeApplication:
             self._repository_factory(unit_of_work).append_security_receipt(receipt)
             unit_of_work.commit()
 
-    def record_heartbeat(self, heartbeat: LineWorkerHeartbeat) -> None:
-        with self._unit_of_work_factory() as unit_of_work:
-            self._repository_factory(unit_of_work).record_heartbeat(heartbeat)
-            unit_of_work.commit()
+class RuntimeMonitorState(Protocol):
+    def record_service_heartbeat(self, service_name: str, now: datetime) -> None: ...
+
+    def latest_service_heartbeat(self, service_name: str) -> datetime | None: ...
+
+    def record_observations(self, observations: tuple[RuntimeHealthObservation, ...]) -> tuple[int, int]: ...
 
 
 class RuntimeHeartbeatApplication:
-    """Persist a service heartbeat in one application-owned UoW."""
+    """Record the latest service heartbeat in the API process."""
 
-    def __init__(self, unit_of_work_factory, repository_factory) -> None:
-        self._unit_of_work_factory = unit_of_work_factory
-        self._repository_factory = repository_factory
+    def __init__(self, monitor_state: RuntimeMonitorState) -> None:
+        self._monitor_state = monitor_state
 
-    def record(self, identity: _RuntimeIdentity, processed: int) -> None:
-        with self._unit_of_work_factory() as unit_of_work:
-            self._repository_factory(unit_of_work).record_heartbeat(
-                identity.service_name,
-                identity.instance_id,
-                identity.process_id,
-                identity.hostname,
-                "running",
-                _runtime_heartbeat_details(identity, processed),
-                datetime.now(timezone.utc),
-            )
-            unit_of_work.commit()
+    def record(self, identity: _RuntimeIdentity, _processed: int) -> None:
+        self._monitor_state.record_service_heartbeat(identity.service_name, datetime.now(timezone.utc))
 
 
 class RuntimeMonitoringApplication:
-    """Run one monitor cycle and persist its health projection atomically."""
+    """Read current dependencies and publish one process-local health snapshot."""
 
     def __init__(
         self,
         unit_of_work_factory,
         line_runtime_repository_factory,
-        delivery_task_repository_factory,
         connection_factory,
+        monitor_state: RuntimeMonitorState,
     ) -> None:
         self._unit_of_work_factory = unit_of_work_factory
         self._line_runtime_repository_factory = line_runtime_repository_factory
-        self._delivery_task_repository_factory = delivery_task_repository_factory
         self._connection_factory = connection_factory
+        self._monitor_state = monitor_state
 
-    def record_cycle(self, runtime_identity: _RuntimeIdentity, observations: Iterable[object]):
+    def record_cycle(self, runtime_identity: _RuntimeIdentity, observations: Iterable[RuntimeMonitorObservation]) -> tuple[int, int]:
         from subsystems.line.runtime_monitoring_application import (
             _database_observations,
             _external_observations,
-            _heartbeat_details,
             _media_storage_observation,
-            _record_observations,
+            _optional_worker_observations,
             _redis_observation,
         )
 
         with self._unit_of_work_factory() as unit_of_work:
             connection = self._connection_factory(unit_of_work)
             now = datetime.now(timezone.utc)
-            application_checks = (_redis_observation(now), _media_storage_observation(now))
-            runtime_monitor = unit_of_work.runtime_monitor
-            runtime_monitor.record_heartbeat(
-                runtime_identity.service_name,
-                runtime_identity.instance_id,
-                runtime_identity.process_id,
-                runtime_identity.hostname,
-                "running",
-                _heartbeat_details(runtime_identity, 0),
-                now,
-            )
-            projected_observations = [
+            projected_observations = (
                 *_external_observations(observations),
                 *_database_observations(
                     connection, self._line_runtime_repository_factory(unit_of_work), now
                 ),
-                *application_checks,
-            ]
-            projected_count = _record_observations(
-                runtime_monitor,
-                self._delivery_task_repository_factory(unit_of_work),
-                projected_observations,
+                *_optional_worker_observations(self._monitor_state.latest_service_heartbeat, now),
+                _redis_observation(now),
+                _media_storage_observation(now),
             )
-            unit_of_work.commit()
-            return len(projected_observations), projected_count
+        self._monitor_state.record_service_heartbeat(runtime_identity.service_name, now)
+        return self._monitor_state.record_observations(projected_observations)
 
     def inspect_readiness(self) -> tuple[RuntimeHealthObservation, ...]:
         from subsystems.line.runtime_monitoring_application import (
@@ -159,14 +129,6 @@ class RuntimeMonitoringApplication:
                 _redis_observation(now),
                 _media_storage_observation(now),
             )
-
-
-def _runtime_heartbeat_details(identity: _RuntimeIdentity, processed: int) -> dict[str, object]:
-    return {
-        "processed_last_cycle": processed,
-        "release_version": identity.release_version,
-        "caller_started_at": identity.started_at.isoformat(),
-    }
 
 
 class RuntimeLineAlertProjector:

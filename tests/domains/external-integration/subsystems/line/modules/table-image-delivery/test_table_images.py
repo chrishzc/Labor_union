@@ -206,7 +206,7 @@ def test_formal_composition_enqueues_one_snapshot_whose_capabilities_resolve_its
     command = SimpleNamespace(plan=MatchingPlanReference('DEMO-001', 1, 0),
         idempotency_key=IdempotencyKey('demo-confirmation'), fingerprint=SimpleNamespace(value='preview'),
         actor=ActorContext('test'), correlation_id=CorrelationId('demo-confirmation'))
-    snapshot = dict(package_type='customer_confirmation', order_information_1=({'line_sections': (
+    snapshot = dict(package_type='customer_confirmation', staff_web_profile_ids=[], order_information_1=({'line_sections': (
         {'title': '客戶付款約定', 'rows': (('客戶應付總額', 'NT$ 99,999'),)},)},),
         order_information_2=(), weekly_service_rows=())
     payload = customer_confirmation_card('DEMO-001', ({'id': 1, 'name': '範例月嫂'},), (), (), (), 'interaction', '確認說明')

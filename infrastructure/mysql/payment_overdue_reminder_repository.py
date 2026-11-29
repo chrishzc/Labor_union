@@ -27,7 +27,9 @@ class MySqlPaymentOverdueReminderRepository:
     def history(self, case_no, stage):
         import json
         with self.connection.cursor() as cursor:
-            cursor.execute("SELECT t.id,t.processing_status,t.scheduled_at_utc,t.sent_at_utc,t.payload_snapshot, (SELECT a.actor_id FROM line_domain_audit_events a WHERE a.action='payment_overdue_reminder_queued' AND BINARY a.aggregate_type=BINARY t.source_aggregate_type AND BINARY a.aggregate_identity=BINARY CAST(t.id AS CHAR) ORDER BY a.id LIMIT 1) actor FROM line_delivery_tasks t "
+            cursor.execute("SELECT t.id,t.processing_status,t.scheduled_at_utc,t.sent_at_utc,"
+                "CASE WHEN t.processing_status<>'sent' THEN t.payload_snapshot END AS payload_snapshot, "
+                "(SELECT a.actor_id FROM line_domain_audit_events a WHERE a.action='payment_overdue_reminder_queued' AND BINARY a.aggregate_type=BINARY t.source_aggregate_type AND BINARY a.aggregate_identity=BINARY CAST(t.id AS CHAR) ORDER BY a.id LIMIT 1) actor FROM line_delivery_tasks t "
                 "WHERE (source_aggregate_type IN (%s,%s,%s,%s) AND BINARY source_aggregate_identity IN "
                 "(SELECT BINARY obligation_identity FROM client_obligations WHERE case_no=%s AND obligation_type=%s) "
                 "OR source_aggregate_type=%s AND %s='first' AND source_aggregate_identity=%s "
@@ -81,11 +83,11 @@ class MySqlPaymentOverdueReminderRepository:
 
     def last(self, identity):
         with self.connection.cursor() as cursor:
-            cursor.execute('SELECT scheduled_at_utc,processing_status FROM line_delivery_tasks '
+            cursor.execute('SELECT id,scheduled_at_utc,processing_status FROM line_delivery_tasks '
                 'WHERE source_aggregate_type IN (%s,%s,%s,%s) AND source_aggregate_identity=%s ORDER BY id DESC LIMIT 1',
                 (SOURCE_TYPE,CASE_SOURCE_TYPE,'client_payment_initial_reminder','client_payment_automatic_followup',identity))
             row = cursor.fetchone()
-        return LastPaymentReminder(aware_utc(row['scheduled_at_utc']),str(row['processing_status'])) if row else None
+        return LastPaymentReminder(aware_utc(row['scheduled_at_utc']),str(row['processing_status']),int(row['id'])) if row else None
 
     def delivery_is_current(self, task, now):
         payment = self.payment(task.request.source_aggregate_identity,lock=True)

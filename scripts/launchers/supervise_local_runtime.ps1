@@ -733,7 +733,7 @@ try {
     if ($remoteMode) { Publish-FrontendControlState -RuntimeStatus 'starting' }
     Write-RuntimeEvent -Event "supervision_started" -Detail ("api_port=" + $ApiPort + ";react_port=" + $ReactPort)
     $api = Start-Owned -Label "FastAPI" -FilePath $PythonPath -ArgumentList @(
-        "-m", "uvicorn", "api.main:app", "--host", "127.0.0.1", "--port", "$ApiPort"
+        "-m", "uvicorn", "api.main:app", "--host", "127.0.0.1", "--port", "$ApiPort", "--no-access-log"
     )
     Wait-HttpReady -Url "http://127.0.0.1:$ApiPort/health" -Label "FastAPI" -OwnedEntry $api
     Assert-PrivateApiAuthentication
@@ -752,7 +752,7 @@ try {
         $env:WINDOWS_REMOTE_API_PORT = "$ApiPort"
         $react = Start-Owned -Label "Remote React" -FilePath $PythonPath -ArgumentList @(
             "-m", "uvicorn", "scripts.windows_remote_runtime:create_app", "--factory",
-            "--host", "127.0.0.1", "--port", "$ReactPort", "--no-proxy-headers"
+            "--host", "127.0.0.1", "--port", "$ReactPort", "--no-proxy-headers", "--no-access-log"
         )
     }
     elseif ($null -ne $npm) {

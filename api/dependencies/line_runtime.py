@@ -55,8 +55,11 @@ def line_webhook_runtime_mode() -> LineRuntimeMode:
 
 @lru_cache(maxsize=1)
 def get_line_webhook_intake() -> LineWebhookIntake:
-    from api.dependencies.line_worker_operation import webhook_reply_dispatcher
+    from api.dependencies.line_worker_operation import record_delivery_failure, webhook_reply_dispatcher
+    from domains.line.delivery import LineDeliveryTaskSnapshot
+    from domains.line.webhook import LineWebhookInboxSnapshot
     from infrastructure.line.messaging_api_adapter import LineMessagingApiAdapter
+    from infrastructure.runtime.failure_log import RuntimeFailureSource, record_runtime_failure
     from subsystems.line.delivery_worker import LineDeliveryWorker
     from subsystems.line.event_dispatcher import LineEventDispatcher
     from subsystems.line.webhook_event_consumer import LineWebhookEventConsumer
@@ -65,14 +68,18 @@ def get_line_webhook_intake() -> LineWebhookIntake:
     channel_secret = os.getenv("LINE_CHANNEL_SECRET", "").strip()
     token = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
     now = lambda: datetime.now(timezone.utc)
-    consumer = LineWebhookEventConsumer(open_line_unit_of_work, LineEventDispatcher(), "webhook-reply", now)
+    consumer = LineWebhookEventConsumer(
+        open_line_unit_of_work, LineEventDispatcher(), "webhook-reply", now,
+        failure_log=lambda code, row_id: record_runtime_failure(RuntimeFailureSource.LINE_WEBHOOK, code, row_id),
+    )
     dispatch = webhook_reply_dispatcher(now, enqueue_retired_handoff_reply)
 
-    def deliver_reply(task):
+    def deliver_reply(task: LineDeliveryTaskSnapshot, event: LineWebhookInboxSnapshot) -> None:
         delivery = LineDeliveryWorker(
             open_line_unit_of_work, LineMessagingApiAdapter(token) if token else None, "webhook-reply", now,
+            failure_log=record_delivery_failure,
         )
-        delivery.deliver_webhook_reply(task)
+        delivery.deliver_webhook_reply(task, event=event)
 
     return LineWebhookIntake(
         LineWebhookSignatureVerifier(channel_secret),
@@ -179,7 +186,7 @@ def publish_line_wakeup_best_effort() -> None:
     try:
         get_line_wakeup_publisher().publish()
     except Exception as error:
-        print(f"[LINE Runtime] Redis wake signal failed; DB fallback remains active: {error}")
+        print(f"[LINE Runtime] Redis wake signal failed; DB fallback remains active: {type(error).__name__}")
     try:
         from api.dependencies.line_worker_operation import run_line_cycle
         from api.schemas.private_operations import WorkerRuntimeIdentity

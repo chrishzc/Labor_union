@@ -192,16 +192,22 @@ def test_manual_case_notice_does_not_enqueue_paid_or_stale_periods():
     unit.delivery_tasks.enqueue.assert_not_called()
 
 
-def test_case_notice_query_returns_period_history_and_does_not_enqueue():
+def test_case_notice_exposes_last_success_time_and_current_work_without_enqueue():
     from subsystems.client_finance.payment_reminder_query import ClientPaymentReminderFacts
     from subsystems.line.payment_overdue_reminders import CaseReminderRecord
     unit=Unit();repo=unit.payment_overdue_reminders
     repo.case_facts=Mock(return_value=(ClientPaymentReminderFacts(PAYMENT,None,True,'訂單成立'),))
-    repo.history=Mock(return_value=(CaseReminderRecord(7,NOW,None,'pending','queued'),))
+    repo.history=Mock(return_value=(
+        CaseReminderRecord(9,NOW,NOW,'sent','completed body'),
+        CaseReminderRecord(8,NOW,None,'failed','superseded failure'),
+        CaseReminderRecord(7,NOW,None,'pending','queued'),
+    ))
     rows=PaymentOverdueReminderApplication(lambda:unit,lambda:NOW).case(PAYMENT.case_no)
     assert [row.payment_stage for row in rows]==['deposit','first','second']
     current=next(row for row in rows if row.payment_stage==PAYMENT.payment_stage)
-    assert current.can_send and current.history[0].sent_at is None and current.message
+    assert current.can_send and current.message
+    assert current.last_sent_at == NOW
+    assert [record.task_id for record in current.history] == [7]
     unit.delivery_tasks.enqueue.assert_not_called();unit.commit.assert_not_called()
 
 

@@ -43,7 +43,7 @@ def _record() -> LineDeliveryAdminRecord:
         recipient_identity="U-secret",
         message_kind="text",
         payload_json='{"text":"secret"}',
-        status=LineDeliveryStatus.SENT,
+        status=LineDeliveryStatus.FAILED,
         scheduled_at=datetime(2026, 8, 20, 1, tzinfo=timezone.utc),
         source_aggregate_type="customer_service_ticket",
         source_aggregate_identity="CASE-secret",
@@ -143,9 +143,18 @@ def test_expired_delivery_detail_is_typed_gone_and_does_not_expose_history(monke
     assert response.status_code == 410
     assert 'line_delivery_history_expired' in response.text
     assert response.json()['detail']['error']['category']=='not_found'
-    assert '六個月' in response.text
+    assert '完整寄送內容與嘗試明細已清除' in response.text
     assert 'attempts' not in response.json()
     assert 'payload_json' not in response.text
+
+
+def test_successful_delivery_detail_redirects_to_the_chat_without_exposing_history(monkeypatch):
+    application = _Application()
+    application.get = lambda *_: (replace(_record(), status=LineDeliveryStatus.SENT), ())
+    response = _client(monkeypatch, application).get('/api/v1/line/tasks/7')
+    assert response.status_code == 410
+    assert 'LINE 聊天室' in response.json()['detail']['error']['message']
+    assert 'secret' not in response.text
 
 
 def test_delivery_source_groups_are_safe_and_bounded() -> None:
@@ -214,6 +223,14 @@ def test_matching_schedule_sources_project_to_bounded_matching_label(
     source_aggregate_type: str,
     expected_type: str,
 ) -> None:
+    case_reads: list[tuple[int, str]] = []
+
+    def case_for_information_delivery(task_id: int, source_identity: str) -> str:
+        case_reads.append((task_id, source_identity))
+        return '115000999'
+
+    monkeypatch.setattr(line_tasks, 'case_for_information_delivery', case_for_information_delivery)
+
     class _MatchingApplication(_Application):
         def list(self, _query, _actor):
             record = replace(_record(), source_aggregate_type=source_aggregate_type)
@@ -232,12 +249,22 @@ def test_matching_schedule_sources_project_to_bounded_matching_label(
     assert "U-secret" not in response.text
     assert "CASE-secret" not in response.text
     assert "provider-secret" not in response.text
-    detail=client.get('/api/v1/line/tasks/7')
-    assert detail.status_code==200 and detail.json()['data']['task']['source_type']==expected_type
+    assert case_reads == []
+    detail = client.get('/api/v1/line/tasks/7')
+    assert detail.status_code == 200
+    data = detail.json()['data']
+    assert data['task']['source_type'] == expected_type
+    if source_aggregate_type == 'candidate_weekly_service_information':
+        assert case_reads == [(7, 'CASE-secret')]
+        assert data['candidate_case_no'] == '115000999'
+        assert data['retry_allowed'] is False
+    else:
+        assert case_reads == []
+        assert data['candidate_case_no'] is None
     if source_aggregate_type in (
         'line_webhook_reply', 'manual_client_payment_receipt', 'client_deposit_settled', 'client_second_payment_settled',
     ):
-        assert detail.json()['data']['retry_allowed'] is False
+        assert data['retry_allowed'] is False
 
 
 @pytest.mark.parametrize('category,required,excluded',[
@@ -361,6 +388,23 @@ def test_provisional_registration_projects_to_bounded_identity_label(
     assert item["task_type"] == "identity"
     assert "U-secret" not in response.text
     assert "CASE-secret" not in response.text
+
+
+@pytest.mark.parametrize(("source", "public_type"), [
+    ("manual_client_cancellation_notice", "finance"),
+    ("staff_web_expiry_reminder", "identity"),
+])
+def test_work_surface_delivery_recovery_can_read_supported_source(monkeypatch, source, public_type) -> None:
+    class _ScopedApplication(_Application):
+        def get(self, task_id, actor):
+            record, attempts = super().get(task_id, actor)
+            return replace(record, source_aggregate_type=source), attempts
+
+    response = _client(monkeypatch, _ScopedApplication()).get("/api/v1/line/tasks/7")
+    assert response.status_code == 200
+    assert response.json()["data"]["task"]["source_type"] == public_type
+    assert "CASE-secret" not in response.text
+    assert "U-secret" not in response.text
 
 
 def test_delivery_query_malformed_public_record_fails_closed(monkeypatch) -> None:
@@ -806,7 +850,6 @@ def test_delivery_query_g7_uses_production_app_and_real_repository(monkeypatch, 
             with monkeypatch.context() as query_patch:
                 query_patch.setattr(mysql_adapter, "get_connection", tracked_connection)
                 query_patch.setattr(line_unit_of_work, "get_connection", tracked_connection)
-                query_patch.setattr(line_tasks, "get_connection", tracked_connection)
                 query_patch.setattr(line_tasks, "get_line_wakeup_publisher", fail_wakeup)
                 query_patch.setattr(line_runtime, "publish_line_wakeup_best_effort", fail_wakeup)
 

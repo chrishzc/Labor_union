@@ -381,6 +381,23 @@ class MySqlLineNotificationRepository:
                 (source_event_id, f'manual-replay:{source_event_id}:%'))
             return cursor.fetchone() is not None
 
+    def _source_replay_outcome_unconfirmed(self, source_event_id: int) -> bool:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT 1 FROM line_notification_source_events source "
+                "JOIN line_notification_decisions decision ON decision.source_event_id=source.id "
+                "JOIN line_notification_intents intent ON intent.decision_id=decision.id "
+                "JOIN line_delivery_tasks task ON task.id=intent.delivery_task_id "
+                "JOIN line_delivery_attempt_events attempt ON attempt.task_id=task.id "
+                "WHERE (source.id=%s OR (source.source_domain='manual_replay' "
+                "AND source.source_event_identity LIKE %s)) "
+                "AND task.processing_status<>'sent' "
+                "AND (attempt.provider_outcome_type IN ('timeout','unavailable') "
+                "OR attempt.error_code='line_reply_outcome_uncertain') LIMIT 1",
+                (source_event_id, f'manual-replay:{source_event_id}:%'),
+            )
+            return cursor.fetchone() is not None
+
     def _apply_warning_disposition(self, readback):
         from dataclasses import replace
         from shared_kernel.fingerprints import fingerprint_payload
@@ -705,12 +722,17 @@ class MySqlLineNotificationRepository:
             raise LineNotificationManualReplayValidationError(
                 "notification_source_not_currently_applicable"
             )
-        for target in self.line006_recheck_targets_for_source(source_event_id):
+        targets = self.line006_recheck_targets_for_source(source_event_id)
+        for target in targets:
             current = self.current_failure_fact(LineNotificationFailureCurrentFactQuery(target.case_no, target.notification_reason))
             if not current.authoritative_complete:
                 raise LineNotificationManualReplayValidationError('notification_configuration_unavailable')
             if source_event_id in current.replay_in_progress_source_ids:
                 raise LineNotificationManualReplayValidationError('notification_replay_in_progress')
+            if source_event_id not in current.unresolved_source_ids:
+                raise LineNotificationManualReplayValidationError('notification_source_not_currently_applicable')
+        if targets and self._source_replay_outcome_unconfirmed(source_event_id):
+            raise LineNotificationManualReplayValidationError('notification_replay_outcome_unconfirmed')
         rule_snapshot = self._current_configuration("notification_rules")
         template_snapshot = self._current_configuration("message_templates")
         if rule_snapshot is None or template_snapshot is None:
@@ -1128,7 +1150,7 @@ _CANCEL_INTENTS_BY_ID_SQL = (
     "WHERE id IN ({placeholders}) AND intent_status='scheduled'"
 )
 _MARK_PROVIDER_ACCEPTED_SQL = (
-    "UPDATE line_notification_intents SET intent_status='provider_accepted' "
+    "UPDATE line_notification_intents SET intent_status='provider_accepted',payload_snapshot=JSON_OBJECT() "
     "WHERE delivery_task_id=%s AND intent_status='scheduled'"
 )
 _CANCEL_SERVICE_DAY_INTENTS_SQL = (

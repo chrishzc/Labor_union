@@ -9,11 +9,14 @@ from pymysql.err import IntegrityError
 import pytest
 
 from domains.line.delivery import LineDeliveryRequest, LineDeliveryStatus, LineMessageKind, LineRecipient, LineRecipientType
-from domains.line.identities import LineDeliveryTaskId, LineUserId
+from domains.line.identities import LineDeliveryTaskId, LineProviderMessageId, LineUserId
 from infrastructure.mysql.line_delivery_task_repository import MySqlLineDeliveryTaskRepository
+from infrastructure.mysql.line_notification_repository import MySqlLineNotificationRepository
 from infrastructure.mysql.line_receipt_outbox_audit import MySqlLineIdempotencyReceiptRepository
 from shared_kernel.identities import CorrelationId, IdempotencyKey
-from subsystems.line.delivery_retention import LineDeliveryRetentionApplication, RETENTION_PAYLOAD
+from subsystems.line.delivery_admin_contracts import LineDeliveryAdminQuery
+from subsystems.line.delivery_contracts import LineProviderOutcome, LineProviderOutcomeType, RecordLineDeliveryAttemptCommand
+from subsystems.line.delivery_retention import LineDeliveryRetentionApplication, RETENTION_PAYLOAD, delivery_retention_cutoff
 
 
 NOW=datetime(2026,11,18,1,2,tzinfo=timezone.utc)
@@ -71,9 +74,12 @@ def connection():
       source_aggregate_type TEXT,source_aggregate_identity TEXT,idempotency_key TEXT UNIQUE,correlation_id TEXT,
       processing_status TEXT DEFAULT 'pending',completed_attempts INTEGER DEFAULT 0,max_attempts INTEGER DEFAULT 3,
       next_attempt_at_utc TEXT,lease_owner TEXT,lease_acquired_at_utc TEXT,lease_expires_at_utc TEXT,
-      updated_at_utc TEXT,error_code TEXT,error_message TEXT);
+      updated_at_utc TEXT,error_code TEXT,error_message TEXT,provider_message_id TEXT,
+      sent_at_utc TEXT,failed_at_utc TEXT,created_at_utc TEXT DEFAULT '2026-01-01 00:00:00');
     CREATE TABLE line_delivery_attempt_events(id INTEGER PRIMARY KEY,task_id INTEGER,attempt_number INTEGER,
-      error_code TEXT,completed_at_utc TEXT);
+      error_code TEXT,provider_outcome_type TEXT,completed_at_utc TEXT,
+      outcome TEXT,provider_message_id TEXT,error_message TEXT,retry_after_seconds INTEGER,
+      started_at_utc TEXT,idempotency_key TEXT,correlation_id TEXT,created_at_utc TEXT);
     CREATE TABLE line_notification_intents(id INTEGER PRIMARY KEY,delivery_task_id INTEGER,intent_status TEXT,
       payload_snapshot TEXT,payload_fingerprint TEXT);
     CREATE TABLE line_command_receipts(idempotency_key TEXT PRIMARY KEY,command_family TEXT,payload_fingerprint TEXT,
@@ -93,12 +99,59 @@ def seed(connection,key='synthetic-original',**changes):
             'error_message':'synthetic detailed provider error',**changes}
     connection.db.execute('UPDATE line_delivery_tasks SET '+','.join(name+'=?' for name in values)+' WHERE id=?',
         (*values.values(),task_id.value))
-    connection.db.execute('INSERT INTO line_delivery_attempt_events VALUES(?,?,?,?,?)',
-        (task_id.value,task_id.value,1,None,OLD.isoformat(sep=' ')))
+    connection.db.execute('INSERT INTO line_delivery_attempt_events '
+        '(id,task_id,attempt_number,error_code,provider_outcome_type,completed_at_utc) VALUES(?,?,?,?,?,?)',
+        (task_id.value,task_id.value,1,None,'success',values['updated_at_utc']))
     connection.db.execute('INSERT INTO line_notification_intents VALUES(?,?,?,?,?)',
         (task_id.value,task_id.value,'provider_accepted',request.payload_json,request.fingerprint.value))
     connection.db.commit()
     return task_id,request
+
+
+def test_success_keeps_image_source_and_replay_receipts_but_discards_message(connection):
+    repo = MySqlLineDeliveryTaskRepository(connection)
+    documents = [{'title': 'Synthetic document', 'reference': str(index),
+                  'sections': [{'title': 'Section', 'columns': ['Item'], 'rows': [['Synthetic']]}]}
+                 for index in range(3)]
+    payload = json.dumps({
+        'type': 'flex', 'altText': 'full message', 'contents': {'action': 'secret-link'},
+        '_table_documents': [{'url': 'signed-url', 'document': document} for document in documents]
+                            + [{'url': 'signed-resume', 'png': 'YQ=='}],
+    }, sort_keys=True, separators=(',', ':'))
+    request = LineDeliveryRequest(LineRecipient(LineRecipientType.USER, LineUserId('U' + '1' * 32)),
+        LineMessageKind.FLEX, payload, NOW, IdempotencyKey('success'), CorrelationId('success'),
+        'matching', 'SYNTH')
+    task_id = repo.enqueue(request).task_id
+    connection.db.execute("UPDATE line_delivery_tasks SET processing_status='processing',lease_owner='worker',"
+        "lease_acquired_at_utc=?,lease_expires_at_utc=?,updated_at_utc=? WHERE id=?",
+        (NOW.replace(tzinfo=None), (NOW + timedelta(seconds=60)).replace(tzinfo=None),
+         NOW.replace(tzinfo=None), task_id.value))
+    connection.db.execute("INSERT INTO line_notification_intents VALUES(1,?,'scheduled',?,?)",
+        (task_id.value, payload, request.fingerprint.value))
+    task = repo.get(task_id)
+    assert task is not None and task.lease is not None
+    assert task.request.payload_json == payload
+    attempt = RecordLineDeliveryAttemptCommand(task, task.lease,
+        LineProviderOutcome(LineProviderOutcomeType.SUCCESS, LineProviderMessageId('provider-success')),
+        NOW, IdempotencyKey('attempt-success'), CorrelationId('success'))
+    repo.record_attempt(attempt)
+    MySqlLineNotificationRepository(connection).mark_delivery_task_provider_accepted(task_id.value)
+    connection.db.commit()
+
+    result = MySqlLineDeliveryTaskRepository(connection)
+    completed = result.get(task_id)
+    assert completed is not None and completed.status is LineDeliveryStatus.SENT
+    assert json.loads(completed.request.payload_json) == {'_delivery_completed': True,
+        '_table_documents': [{'document': document} for document in documents] + [{'png': 'YQ=='}]}
+    assert result.table_image_document(request.idempotency_key.value, 0).reference == '0'
+    assert result.table_image_document(request.idempotency_key.value, 3) == b'a'
+    admin_record = result.get_admin(task_id)
+    assert admin_record is not None and admin_record.payload_json == '{}'
+    assert result.list_admin(LineDeliveryAdminQuery()).total == 0
+    assert result.enqueue(request).task_id == task_id
+    assert result.record_attempt(attempt).plan.resulting_status is LineDeliveryStatus.SENT
+    assert connection.db.execute('SELECT intent_status,payload_snapshot,payload_fingerprint FROM line_notification_intents').fetchone() == (
+        'provider_accepted', '{}', request.fingerprint.value)
 
 
 class Unit:
@@ -159,3 +212,37 @@ def test_candidate_sql_excludes_unconfirmed_or_inconsistent_terminal_details(con
     assert LineDeliveryRetentionApplication(lambda:Unit(connection),lambda:NOW,'synthetic-worker').run_once()==0
     assert connection.db.execute('SELECT COUNT(*) FROM line_command_receipts').fetchone()[0]==0
     assert connection.db.execute('SELECT COUNT(*) FROM line_delivery_attempt_events').fetchone()[0]==1
+
+
+def test_six_month_retention_preserves_recent_content_and_drops_candidate_comparison(connection):
+    cutoff = delivery_retention_cutoff(NOW)
+    candidate, request = seed(connection, key='old-candidate', source_aggregate_type='candidate_matching_willingness_card')
+    pictures = [{'document':{'reference':str(index)}, 'url':'private-image-link'} for index in range(3)]
+    original = json.dumps({'type':'flex','altText':'full message','_table_documents':pictures})
+    connection.db.execute('UPDATE line_delivery_tasks SET payload_snapshot=? WHERE id=?',
+                          (original,candidate.value))
+    recent, recent_request = seed(connection, key='recent-sent',
+        updated_at_utc=(NOW-timedelta(days=8)).replace(tzinfo=None).isoformat(sep=' '))
+    waiting, _ = seed(connection, key='old-waiting', processing_status='retryable_failed')
+    boundary, _ = seed(connection, key='cutoff-boundary', updated_at_utc=cutoff.replace(tzinfo=None).isoformat(sep=' '))
+
+    app = LineDeliveryRetentionApplication(lambda:Unit(connection),lambda:NOW,'synthetic-worker')
+    assert app.run_once()==1
+    compacted = connection.db.execute('SELECT payload_snapshot,payload_fingerprint FROM line_delivery_tasks WHERE id=?',
+                                     (candidate.value,)).fetchone()
+    assert json.loads(compacted[0]) == {'_retention_expired': True}
+    assert compacted[1] == request.fingerprint.value
+    for task in (recent, waiting, boundary):
+        assert connection.db.execute('SELECT COUNT(*) FROM line_delivery_attempt_events WHERE task_id=?',
+                                     (task.value,)).fetchone()[0] == 1
+    snapshot = json.loads(connection.db.execute('SELECT result_snapshot FROM line_command_receipts').fetchone()[0])
+    stored_recent = connection.db.execute('SELECT payload_snapshot FROM line_delivery_tasks WHERE id=?', (recent.value,)).fetchone()
+    assert stored_recent[0] == recent_request.payload_json
+    assert datetime.fromisoformat(snapshot['cutoff']) == cutoff.replace(tzinfo=None)
+    assert app.run_once() == 0
+
+    legacy_payload = json.dumps({'_retention_expired': True, '_table_documents': pictures})
+    connection.db.execute('UPDATE line_delivery_tasks SET payload_snapshot=? WHERE id=?',
+                          (legacy_payload, candidate.value))
+    with pytest.raises(LookupError, match='table image not found'):
+        MySqlLineDeliveryTaskRepository(connection).table_image_document('old-candidate', 0)

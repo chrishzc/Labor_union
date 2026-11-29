@@ -2,6 +2,7 @@
 import { useEffect,useRef,useState } from 'react';
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { paymentOverdueReminderClient,type PaymentOverdueReminderClient,type PaymentOverdueTodo,type PaymentOverduePage } from '../api/line_order_groups/payment_overdue_reminder_client';
+import { LineNotificationTaskAlert, LineNotificationWorkAlert } from './LineNotificationWorkStatus';
 import './PaymentOverdueReminderWorkbench.css';
 
 const names={deposit:'訂金',first:'第一期款',second:'第二期款'};
@@ -58,9 +59,15 @@ export function PaymentOverdueReminderWorkbench({client=paymentOverdueReminderCl
           <td>{item.payment.case_no}<br/>{names[item.payment.payment_stage]}</td><td>{item.payment.due_date}<br/>逾期 {item.overdue_days} 天</td>
           <td>NT$ {item.payment.remaining_amount_ntd.toLocaleString('zh-TW')}</td><td>{item.recipient_label}</td>
           <td>{item.last_reminder?<>{new Date(item.last_reminder.requested_at).toLocaleString('zh-TW',{timeZone:'Asia/Taipei'})}<br/>{statuses[item.last_reminder.status]??'結果待確認'}</>:'尚未提醒'}</td>
-          <td><button type="button" className="line-primary-btn" disabled={!item.can_send||!!pending||!!item.last_reminder&&inQueue.has(item.last_reminder.status)} onClick={()=>void send(item)}>
+          <td><LineNotificationTaskAlert taskId={item.last_reminder?.task_id} status={item.last_reminder?.status} title={`${names[item.payment.payment_stage]}提醒`}
+            canRetry={item.can_send && !keys.current.has(identity(item))} onCommitted={async () => { setReload(value => value + 1); }} />
+            <button type="button" className="line-primary-btn"
+            disabled={!item.can_send||!!pending||!!item.last_reminder&&inQueue.has(item.last_reminder.status)}
+            onClick={()=>void send(item)}>
             {pending===identity(item)?'建立中…':item.last_reminder&&inQueue.has(item.last_reminder.status)?'已建立寄送工作':keys.current.has(identity(item))?'確認原操作結果':'發送提醒'}</button>
-            {item.unavailable_reason&&<p>{item.unavailable_reason}</p>}
+            {item.unavailable_reason&&(item.last_reminder && inQueue.has(item.last_reminder.status)
+              ? <p role="status">{item.unavailable_reason}</p>
+              : <LineNotificationWorkAlert title={item.unavailable_reason} />)}
             <p><a href={`#finance?tab=finance-import&case_no=${encodeURIComponent(item.payment.case_no)}`} onClick={event=>{if(onOpenBank){event.preventDefault();onOpenBank(item.payment.case_no);}}}>核對銀行入款</a></p></td>
         </tr>)}</tbody></table></div>}
       {data.total>data.page_size&&<nav aria-label="繳款逾期待辦分頁"><button type="button" disabled={page===1||!!pending} onClick={()=>setPage(value=>value-1)}>上一頁</button>

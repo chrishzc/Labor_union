@@ -23,7 +23,7 @@
 - `data-import`
 - `reports`
 - `line-management` — LINE 營運（身分與授權、案件群組）
-- `line-notifications` — 通知與寄送（[通知與發送及範本分類](17A_LINE_Gateway_Inbox與通知投遞正式規格.md#5-rich-menu通知文案編輯與表格圖片)、寄送與異常）
+- `line-notifications` — [通知與發送及範本分類](17A_LINE_Gateway_Inbox與通知投遞正式規格.md#5-rich-menu通知文案編輯與表格圖片)
 - `line-interface` — LINE 介面設定（圖文選單、表單、LINE 流程圖、引導動作）。引導動作分頁可用 `#line-interface?tab=guidance` 直接開啟。
 - `line-faq` — LINE 常見問答（題庫、聊天室版面）
 - `finance`
@@ -37,7 +37,8 @@
 
 - `#line-ai`／`#line-ai-events` → `line-faq`；`#line-llm`／`#line-llm-settings` 退役，沿未知 hash 規則。
 - `#line-studio`／`#line-liff-studio` → `line-interface` 表單分頁。
-- `#line-management?tab=push_queue|delivery|richmenu|message_flow|liff` → 依責任導向 `line-notifications` 或 `line-interface`。
+- `#line-management?tab=push_queue|richmenu|message_flow|liff` → 依責任導向 `line-notifications` 或 `line-interface`。
+- 舊 `#line`、`#line-management`、`#line-notifications` 的 `tab=delivery` 改由桌面「通知事項」承接。具合法單筆識別者沿原查詢權限核對；無法定位者顯示指引。獨立寄送與異常分頁及批次結清入口退役。
 - `#finance?tab=payment-destination` → 導向 `finance` 每月帳務。
 - 排班的 `leave_sub` 分頁與開工、延期、局部代班需求的 `#scheduling?tab=coordination&case_no=<case>&request=<id>` 連結不開啟代班工作面。需求類型與案件由服務端授權查詢結果判定，不以 query string 推測。能確認原案件且具權限時導向 [案件人力配置](31_MultiCaregiver_Admin_UI正式規格.md#case-staffing)；無法確認案件或無權限時沿現行查詢與授權規則顯示阻擋，不自動建立、續辦或提交需求。服務中換人連結仍依其原案件入口處理。
 - 已移除側欄入口之未知或 retired hash（包含 `#anomalies`、`#storage-management`、`#file-settings`、`#historical-service-accounting`、`#line-security`、`#order-tracker`、`#orders`、`#system-status`）：沿用 App 未知 hash 預設規則顯示待辦看板，不建立替代獨立頁面。

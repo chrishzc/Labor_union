@@ -25,6 +25,7 @@ except ImportError:
 from infrastructure.runtime.react_admin_artifact import (
     ReactAdminStaticApplication, validate_react_admin_artifact,
 )
+from infrastructure.runtime.failure_log import suppress_unsafe_asgi_logs
 
 ROOT = Path(__file__).resolve().parents[1]
 LEGACY_PREFIX = '/test'
@@ -249,6 +250,7 @@ def create_gateway(artifact, *, api_port: int = 8000, transport=None, prefix: st
 
 
 def create_app() -> Starlette:
+    suppress_unsafe_asgi_logs()
     if (os.environ.get('ACCESS_CONTROL_PROFILE') != 'production'
             or os.environ.get('ENABLE_ADMIN_AUTH') != 'true'):
         raise RuntimeError('Remote entry refuses development authentication profiles')

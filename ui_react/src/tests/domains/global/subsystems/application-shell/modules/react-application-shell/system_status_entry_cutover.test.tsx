@@ -85,7 +85,7 @@ describe('System Status entry cutover contract', () => {
   it('system-status 不再是 canonical page 或 audit navigation，shell 仍使用原 snapshot contract', async () => {
     authenticate();
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      jsonResponse(snapshotEnvelope())
+      jsonResponse(snapshotEnvelope({ recent_error_count: 3, error_window_seconds: 300 }))
     );
 
     expect(PAGE_SECTION_MAP).not.toHaveProperty('system-status');
@@ -105,6 +105,7 @@ describe('System Status entry cutover contract', () => {
 
     expect(screen.queryByRole('button', { name: /系統狀態/ })).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByTestId('system-status-indicator')).toHaveTextContent('系統在線'));
+    expect(screen.getByTestId('system-status-indicator')).toHaveTextContent('近 5 分鐘有 3 筆 HTTP 錯誤。');
     expect(fetchSpy).toHaveBeenCalledOnce();
     expect(fetchSpy).toHaveBeenCalledWith(
       SYSTEM_STATUS_ENDPOINT,

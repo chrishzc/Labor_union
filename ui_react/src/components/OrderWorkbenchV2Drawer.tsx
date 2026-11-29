@@ -30,6 +30,8 @@ import { OrderServiceAttributionPanel } from './OrderServiceAttributionPanel';
 import { OrderAttributionFundingReview } from './OrderAttributionFundingReview';
 import { HistoricalServiceAttributionPanel } from './HistoricalServiceAttributionPanel';
 import { OrderCandidateContactStatusPanel } from './OrderCandidateContactStatusPanel';
+import { LineScopedNotificationStatus, OpeningGreetingGroupCheck } from './LineNotificationWorkStatus';
+import { taipeiDate } from '../shared/taipeiTime';
 import { OrderCandidateQueryPanel } from './OrderCandidateQueryPanel';
 import { OrderMultiCaregiverPlanPanel } from './OrderMultiCaregiverPlanPanel';
 import { defaultMatchingFilterPolicy, type MatchingFilterPolicy } from '../api/scheduling/matching_candidate_workflow_client';
@@ -426,6 +428,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
     : currentSummary ? currentSummary.startDate ?? '尚未設定' : summaryReadError;
   const actualStart = detail.status === 'ready' ? detail.data.actual_start_date ?? '尚未確認'
     : currentSummary ? currentSummary.actualStartDate ?? '尚未確認' : summaryReadError;
+  const openingDate = detail.status === 'ready' ? detail.data.actual_start_date ?? detail.data.start_date : null;
   const serviceVolume = detail.status === 'ready'
     ? `${detail.data.service_days} 日 · 每日 ${detail.data.service_hours_per_day} 小時`
     : currentSummary ? currentSummary.serviceDays === null ? '待補服務天數' : `${currentSummary.serviceDays} 日` : summaryReadError;
@@ -549,6 +552,14 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
           </>,
         }}
       />
+      {timeline.status === 'ready' && <LineScopedNotificationStatus caseNo={caseNo} revision={refreshRevision}
+        onCommitted={async () => refreshFacts()} />}
+      {timeline.status === 'ready' && activeGroup === 'service' && currentBranch !== 'historical' && !terminalStatus && <>
+        {openingDate && openingDate >= taipeiDate() && /^\d{4}-\d{2}-\d{2}$/.test(openingDate)
+          && <OpeningGreetingGroupCheck caseNo={caseNo} revision={refreshRevision} />}
+        <LineScopedNotificationStatus source="order_service_start_greeting" sourceIdentity={caseNo} revision={refreshRevision}
+          onCommitted={async () => refreshFacts()} />
+      </>}
       {factsRefreshing && <p role="status" className="order-case-read-status">正在更新案件資料…</p>}
       {timeline.status === 'error' && <div role="alert" className="order-v2-drawer-error">案件進度暫時無法取得，請稍後重新整理。</div>}
       {establishedUnserved ? <section className="order-v2-drawer-section" aria-label="零服務終止帳務">

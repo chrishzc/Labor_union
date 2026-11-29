@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import json
 import sqlite3
 
 import pytest
@@ -54,10 +56,12 @@ from shared_kernel.identities import (
 )
 from subsystems.line.delivery_contracts import ClaimLineDeliveryTasksQuery
 from subsystems.line.delivery_admin_contracts import LineDeliveryAdminQuery
-from subsystems.line.webhook_contracts import ClaimLineWebhookEventsQuery
+from subsystems.line.webhook_contracts import ClaimLineWebhookEventsQuery, CompleteLineWebhookEventCommand
 from subsystems.line.order_group_contracts import (
     BindLineOrderGroupCommand,
+    GroupBindingReplyStage,
     LineOrderGroupCommandOutcome,
+    group_binding_reply_key,
 )
 from subsystems.line.rich_menu_contracts import (
     ClaimLineRichMenuPublicationsQuery,
@@ -730,6 +734,136 @@ def test_webhook_redelivery_ignores_new_token_but_rejects_changed_action(monkeyp
     assert repository._existing_registration(redelivered).outcome.value == "existing"
     with pytest.raises(RuntimeError, match="line_webhook_idempotency_conflict"):
         repository._existing_registration(event({**payload, "postback": {"data": "changed-action"}}))
+
+
+def test_webhook_payload_survives_expired_lease_and_retry_then_compacts_on_success(tmp_path):
+    class InboxConnection:
+        def __init__(self, path):
+            self.database = sqlite3.connect(path, detect_types=sqlite3.PARSE_DECLTYPES)
+            self.database.row_factory = sqlite3.Row
+
+        def cursor(self):
+            return self
+
+        def __enter__(self):
+            self.statement = self.database.cursor()
+            return self
+
+        def __exit__(self, *_args):
+            self.statement.close()
+
+        def execute(self, sql, params=()):
+            sql = sql.replace(" FOR UPDATE SKIP LOCKED", "").replace(" FOR UPDATE", "")
+            try:
+                self.statement.execute(sql.replace("%s", "?"), params)
+            except sqlite3.IntegrityError as error:
+                raise IntegrityError(1062, "duplicate test event") from error
+
+        def fetchone(self):
+            row = self.statement.fetchone()
+            return None if row is None else dict(row)
+
+        def fetchall(self):
+            return [dict(row) for row in self.statement.fetchall()]
+
+        @property
+        def rowcount(self):
+            return self.statement.rowcount
+
+        @property
+        def lastrowid(self):
+            return self.statement.lastrowid
+
+    state_path = tmp_path / "line-inbox.sqlite3"
+    first = InboxConnection(state_path)
+    first.database.executescript("""
+        CREATE TABLE line_inbox_events (
+            id INTEGER PRIMARY KEY, event_identity TEXT UNIQUE, provider_event_id TEXT,
+            destination_id TEXT, event_type TEXT, source_type TEXT, source_identity TEXT,
+            source_user_id TEXT, occurred_at_utc TIMESTAMP, payload_fingerprint TEXT,
+            payload_snapshot TEXT, identity_source TEXT, is_redelivery INTEGER,
+            processing_status TEXT DEFAULT 'pending', aggregate_version INTEGER DEFAULT 0,
+            attempt_count INTEGER DEFAULT 0, max_attempts INTEGER DEFAULT 5,
+            lease_owner TEXT, lease_acquired_at_utc TIMESTAMP, lease_expires_at_utc TIMESTAMP,
+            received_at_utc TIMESTAMP DEFAULT CURRENT_TIMESTAMP, next_attempt_at_utc TIMESTAMP,
+            processed_at_utc TIMESTAMP, error_code TEXT, error_message TEXT
+        );
+    """)
+    token = "synthetic-matching-reference"
+    payload = {"replyToken": "synthetic-reply", "postback": {"data": f"matching:{token}:accepted"},
+               "attachment": {"url": "https://example.test/private"}}
+
+    def event(body):
+        return build_line_webhook_event(
+            provider_event_id="webhook-restart", destination_id=LineDestinationId("test-bot"), event_type="postback",
+            source=LineSourceIdentity(LineSourceType.USER, "U-user", LineUserId("U-user")),
+            occurred_at=NOW, canonical_payload=body,
+        )
+
+    raw = event(payload)
+    repository = MySqlLineWebhookInboxRepository(first)
+    assert repository.register(raw).outcome.value == "created"
+    assert repository.claim(ClaimLineWebhookEventsQuery("stopped-worker", NOW, 1))
+    first.database.commit()
+    first.database.close()
+
+    reopened = InboxConnection(state_path)
+    try:
+        repository = MySqlLineWebhookInboxRepository(reopened)
+        resumed_at = NOW + timedelta(seconds=61)
+        resumed, = repository.claim(ClaimLineWebhookEventsQuery("replacement-worker", resumed_at, 1))
+        assert resumed.event.payload_json == raw.payload_json
+        assert resumed.lease is not None and resumed.lease.owner == "replacement-worker"
+        retry = repository.complete(CompleteLineWebhookEventCommand(
+            resumed, resumed.lease, LineWebhookProcessingStatus.RETRYABLE_FAILED, resumed_at, retry_after_seconds=15,
+        ))
+        assert retry.event.payload_json == raw.payload_json
+        assert repository.claim(ClaimLineWebhookEventsQuery("replacement-worker", resumed_at, 1)) == ()
+        retry_at = resumed_at + timedelta(seconds=15)
+        claimed, = repository.claim(ClaimLineWebhookEventsQuery("replacement-worker", retry_at, 1))
+        assert claimed.lease is not None
+        completed = repository.complete(CompleteLineWebhookEventCommand(
+            claimed, claimed.lease, LineWebhookProcessingStatus.PROCESSED, retry_at,
+        ))
+        reopened.database.commit()
+        assert completed.event.payload_fingerprint == raw.payload_fingerprint
+        retained = json.loads(completed.event.payload_json)["_webhook_receipt"]
+        assert set(retained) == {"redelivery_fingerprint", "matching_accepted_token_sha256"}
+        assert retained["matching_accepted_token_sha256"] == sha256(token.encode()).hexdigest()
+        assert repository.register(event({**payload, "replyToken": "new-reply"})).outcome.value == "existing"
+        with pytest.raises(RuntimeError, match="line_webhook_idempotency_conflict"):
+            repository.register(event({**payload, "attachment": {"url": "https://example.test/changed"}}))
+        assert repository.claim(ClaimLineWebhookEventsQuery("replacement-worker", retry_at, 1)) == ()
+    finally:
+        reopened.database.close()
+
+
+def test_webhook_group_binding_keeps_only_validated_next_step_input():
+    row = {
+        **_webhook_row("processing", 1),
+        "source_type": "group", "source_identity": "C-group",
+        "lease_owner": "webhook", "lease_acquired_at_utc": NOW,
+        "lease_expires_at_utc": NOW + timedelta(seconds=60),
+        "payload_snapshot": {"message": {"type": "text", "text": " CASE-1 "}, "replyToken": "synthetic"},
+    }
+    compact = {**row, "processing_status": "processed", "aggregate_version": 2,
+               "payload_snapshot": {"_webhook_receipt": {"binding_case_no": "CASE-1"}},
+               "binding_reply_stage": "url", "lease_owner": None}
+    cursor = ScriptedCursor(one_rows=(row, row, {"1": 1}, compact, compact, compact))
+    repository = MySqlLineWebhookInboxRepository(FakeConnection(cursor))
+    snapshot = repository.get(LineWebhookEventId("event-1"))
+    assert snapshot is not None and snapshot.lease is not None
+
+    repository.complete(CompleteLineWebhookEventCommand(
+        snapshot, snapshot.lease, LineWebhookProcessingStatus.PROCESSED, NOW,
+    ))
+
+    assert cursor.executed[2][1][0] == group_binding_reply_key(snapshot.event, GroupBindingReplyStage.URL)
+    receipt = json.loads(cursor.executed[3][1][5])["_webhook_receipt"]
+    assert set(receipt) == {"binding_case_no", "redelivery_fingerprint"}
+    assert receipt["binding_case_no"] == "CASE-1"
+    previous = repository.latest_group_binding_reply(snapshot.event)
+    assert previous is not None and previous.case_no == "CASE-1"
 
 
 def test_role_claim_inserts_when_successor_role_is_absent() -> None:
