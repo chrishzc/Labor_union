@@ -26,6 +26,23 @@ class SubsidyPlanApplyResult:
     plan: CaseSubsidyPlan
 
 
+def project_collection_stage_sources(
+    stages: tuple[ClientAccountingItem, ...], terms: ClientCasePaymentTerms,
+) -> tuple[CollectionStageSource, ...]:
+    """Project effective collection-stage facts without reconstructing finance rules.
+
+    A formal zero stage has no obligation row or identity. Historical terms keep
+    their original obligation grain; callers must retain the historical flag.
+    """
+    recorded_stages = {item.payment_stage for item in stages}
+    return (
+        *(CollectionStageSource(item.payment_stage, item.expected_ntd, item.actual_ntd, item.due_date)
+          for item in stages),
+        *(CollectionStageSource(stage.value, 0, 0, None) for stage in terms.zero_stages
+          if stage.value not in recorded_stages),
+    )
+
+
 @dataclass(frozen=True)
 class SubsidyPlanPayable:
     identity: str
@@ -395,14 +412,11 @@ class AccountingWorkspace:
         outgoing = [item for item in items if item.direction == "payable" and getattr(item, "summary_included", True)]
         unallocated = sum(item.unallocated_surplus_ntd for item in staff_items)
         banks = self.bank(case_no) if include_sources and self.bank is not None else ()
-        stages = [item for item in client_items if item.payment_stage in {"deposit", "first", "second"}]
         terms = self.payment_terms(case_no) if include_sources and self.payment_terms is not None else ClientCasePaymentTerms()
-        customer_items = [item for item in client_items if item.direction == 'receivable'] if terms.historical_stages else stages
+        stages = tuple(item for item in client_items if item.payment_stage in {"deposit", "first", "second"})
         recorded_stages = {item.payment_stage for item in stages}
-        collection_sources = (
-            *(CollectionStageSource(item.payment_stage, item.expected_ntd, item.actual_ntd, item.due_date) for item in stages),
-            *(CollectionStageSource(stage.value, 0, 0, None) for stage in terms.zero_stages if stage not in recorded_stages),
-        )
+        customer_items = [item for item in client_items if item.direction == 'receivable'] if terms.historical_stages else list(stages)
+        collection_sources = project_collection_stage_sources(stages, terms)
         complete_terms = bool(customer_items) if terms.historical_stages else (
             len(collection_sources) == 3 and {item.stage for item in collection_sources} == {"deposit", "first", "second"})
         if terms.historical_stages:

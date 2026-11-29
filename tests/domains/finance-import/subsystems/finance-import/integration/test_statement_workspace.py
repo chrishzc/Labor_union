@@ -410,6 +410,44 @@ def test_receipt_surplus_does_not_use_payment_threshold():
     assert accounting_warning("receivable", 10000, 9000, True) is None
 
 
+def test_collection_stage_projection_preserves_effective_facts_zero_and_history():
+    from domains.client_finance.reconciliation import PaymentStage
+    from domains.finance_import.statement_archive import CollectionStageSource
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientCasePaymentTerms
+    from subsystems.finance_import.accounting_workspace import project_collection_stage_sources
+
+    items = (
+        ClientAccountingItem("deposit:case", "receivable", "訂金", "Synthetic", 5000, 5000, True, "1", "2026-10-01", payment_stage="deposit"),
+        # The 8,000 is the effective net after a 2,000 receipt reversal.
+        ClientAccountingItem("first:case", "receivable", "第一期", "Synthetic", 12000, 8000, True, "1", "2026-11-01", payment_stage="first"),
+    )
+    normal = project_collection_stage_sources(items, ClientCasePaymentTerms(zero_stages=frozenset({PaymentStage.SECOND})))
+    assert normal == (
+        CollectionStageSource("deposit", 5000, 5000, "2026-10-01"),
+        CollectionStageSource("first", 12000, 8000, "2026-11-01"),
+        CollectionStageSource("second", 0, 0, None),
+    )
+
+    historical = project_collection_stage_sources(
+        (items[0],), ClientCasePaymentTerms(historical_stages=True),
+    )
+    assert historical == (CollectionStageSource("deposit", 5000, 5000, "2026-10-01"),)
+    assert project_collection_stage_sources((), ClientCasePaymentTerms()) == ()
+
+
+def test_accounting_query_failure_is_not_projected_as_empty_collection():
+    from subsystems.finance_import.accounting_workspace import AccountingWorkspace
+
+    class State:
+        def case_client(self, _): return "Synthetic"
+
+    def unavailable_client(*_, **__):
+        raise RuntimeError("client query unavailable")
+
+    with pytest.raises(RuntimeError, match="client query unavailable"):
+        AccountingWorkspace(State(), unavailable_client, lambda *_, **__: ((), ())).query("case")
+
+
 def test_opposing_differences_never_cancel_individual_warnings():
     from subsystems.client_finance.case_accounting_query import ClientAccountingItem
     from subsystems.finance_import.accounting_workspace import AccountingWorkspace
@@ -858,6 +896,33 @@ def test_full_subsidy_conflicting_existing_customer_charge_is_preserved_for_revi
     assert result.scheme == 'unknown' and result.scheme_conflict
     assert result.client_items[0].expected_ntd == result.client_items[0].actual_ntd == 500
     assert result.full_subsidy is False and result.zero_stages == ()
+
+
+def test_full_subsidy_query_keeps_noncash_period_value_as_conflict():
+    from decimal import Decimal
+    from subsystems.client_finance.case_accounting_query import (
+        ClientAccountingItem, ClientCaseFunding, ClientCasePaymentTerms,
+    )
+    from subsystems.finance_import.accounting_workspace import AccountingWorkspace
+
+    class State:
+        def case_client(self, _): return 'Synthetic'
+        def dismissed(self, _, **kwargs): return {}
+
+    item = ClientAccountingItem(
+        'waiver', 'receivable', '第一期減免', 'Synthetic', 0, 0, True, '1', None,
+        payment_stage='first', recognized_ntd=500,
+    )
+    terms = ClientCasePaymentTerms(
+        ClientCaseFunding('CASE-FULL', '原住民', Decimal(80), Decimal(80), 12000),
+    )
+    result = AccountingWorkspace(
+        State(), lambda *a, **kw: ((item,), ()), lambda *a, **kw: ((), ()),
+        payment_terms=lambda _: terms,
+    ).query('CASE-FULL')
+    assert result.client_items == (item,)
+    assert item.noncash_ntd == 500
+    assert result.scheme_conflict and result.full_subsidy is False
 
 
 @pytest.mark.parametrize('kind', ['adjustment', 'receipt', 'historical_paid', 'unknown_sources'])
