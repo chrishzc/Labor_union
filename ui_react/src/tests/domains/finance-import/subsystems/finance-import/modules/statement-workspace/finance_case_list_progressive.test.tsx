@@ -22,6 +22,10 @@ const cases = ['SYN-P-001', 'SYN-P-002', 'SYN-P-003', 'SYN-P-004'];
 const digest = 'b'.repeat(64);
 let pending: Map<string, PendingCase>;
 let noticeResults: Map<string, CasePaymentReminderBatchResult>;
+const sentNotice: CasePaymentReminder = {
+  case_no: 'SYN-P-001', payment_stage: 'deposit', payment: null, recipient_label: '合成收件者', can_send: false,
+  unavailable_reason: null, message: null, history: [], last_sent_at: '2026-01-01T00:00:00Z',
+};
 
 function order(case_no: string): OrderSummaryItem {
   return { case_no, client_name: `合成客戶 ${case_no}`, order_status: '訂單成立', staff_name: '合成人員', identity_status: null, start_date: null, end_date: null, actual_start_date: null, actual_end_date: null, service_days: null, total_employer_self_pay_payable: null };
@@ -130,8 +134,6 @@ describe('Finance case list progressive owner results', () => {
 
   it('shows a fast completed row with its successful reminder while another accounting case is pending', async () => {
     const batch = deferred<CasePaymentReminderBatchResult[]>();
-    const sentNotice: CasePaymentReminder = { case_no: 'SYN-P-001', payment_stage: 'deposit', payment: null, recipient_label: '合成收件者', can_send: false,
-      unavailable_reason: null, message: null, history: [{ task_id: 1, requested_at: '2026-01-01T00:00:00Z', sent_at: '2026-01-01T00:00:00Z', status: 'sent', content: null, actor: null }] };
     vi.mocked(paymentOverdueReminderClient.cases).mockReturnValue(batch.promise);
     render(<FinanceCaseList onCase={vi.fn()} />);
     await started();
@@ -152,8 +154,6 @@ describe('Finance case list progressive owner results', () => {
   });
 
   it('maps a partial batch by case number and keeps successful notices when another case fails', async () => {
-    const sentNotice: CasePaymentReminder = { case_no: 'SYN-P-001', payment_stage: 'deposit', payment: null, recipient_label: '合成收件者', can_send: false,
-      unavailable_reason: null, message: null, history: [{ task_id: 1, requested_at: '2026-01-01T00:00:00Z', sent_at: '2026-01-01T00:00:00Z', status: 'sent', content: null, actor: null }] };
     noticeResults.set('SYN-P-001', { status: 'success', case_no: 'SYN-P-001', notices: [sentNotice] });
     noticeResults.set('SYN-P-002', { status: 'error', case_no: 'SYN-P-002', error_code: 'reminder_read_failed' });
     vi.mocked(paymentOverdueReminderClient.cases).mockImplementation(async caseNos => [...caseNos].reverse().map(case_no =>
@@ -239,9 +239,7 @@ describe('Finance case list progressive owner results', () => {
 
 
   it.each(['accounting', 'notices'])('does not reuse successful sensitive %s data after refresh denies that owner', async owner => {
-    const priorNotice: CasePaymentReminder = { case_no: 'SYN-P-001', payment_stage: 'deposit', payment: null, recipient_label: '合成收件者', can_send: false,
-      unavailable_reason: null, message: null, history: [{ task_id: 1, requested_at: '2026-01-01T00:00:00Z', sent_at: '2026-01-01T00:00:00Z', status: 'sent', content: null, actor: null }] };
-    noticeResults.set('SYN-P-001', { status: 'success', case_no: 'SYN-P-001', notices: [priorNotice] });
+    noticeResults.set('SYN-P-001', { status: 'success', case_no: 'SYN-P-001', notices: [sentNotice] });
     const view = render(<FinanceCaseList onCase={vi.fn()} />);
     await started();
     for (const id of cases) {
