@@ -218,7 +218,14 @@ def test_subsidy_evidence_batch_returns_empty_evidence_and_propagates_query_erro
         query_reconciled_subsidy_evidence_batch(OwnerQueryFailingConnection(), ['CASE-FAIL'])
 
 
-def test_subsidy_evidence_batch_chunks_derived_ids_without_losing_cross_case_owners():
+@pytest.mark.parametrize('foreign_bank,foreign_allocation,ambiguous', [
+    (False, False, False),
+    (True, False, True),
+    (False, True, True),
+], ids=['same-case', 'foreign-bank-only', 'foreign-allocation-only'])
+def test_subsidy_evidence_batch_chunks_derived_ids_without_losing_cross_case_owners(
+    foreign_bank, foreign_allocation, ambiguous,
+):
     from infrastructure.mysql.accounting_workspace_repository import (
         SUBSIDY_EVIDENCE_ID_QUERY_LIMIT,
         query_reconciled_subsidy_evidence_batch,
@@ -232,12 +239,14 @@ def test_subsidy_evidence_batch_chunks_derived_ids_without_losing_cross_case_own
         for identity in range(1, count + 1)
     ]
     queries = []
+    executions = []
 
     class Cursor:
         def __init__(self): self.rows = []
         def __enter__(self): return self
         def __exit__(self, *_): pass
         def execute(self, sql, params=()):
+            executions.append((sql, tuple(params)))
             queries.append((sql, tuple(params)))
             if 'e.case_no IN' in sql: self.rows = ledger
             elif 'SELECT DISTINCT o.case_no,e.id' in sql: self.rows = []
@@ -245,10 +254,12 @@ def test_subsidy_evidence_batch_chunks_derived_ids_without_losing_cross_case_own
             elif 'SELECT i.case_no FROM government_subsidy_transactions' in sql: self.rows = []
             elif 'SELECT row_id,case_no FROM (' in sql:
                 ids = set(params)
-                self.rows = [{'row_id':count,'case_no':'CASE-OTHER'}] if count in ids else []
+                owner = 'CASE-OTHER' if foreign_bank else 'CASE-A'
+                self.rows = [{'row_id':count,'case_no':owner}] if count in ids else []
             elif 'SELECT a.ledger_entry_id,o.case_no' in sql:
                 ids = set(params)
-                self.rows = [{'ledger_entry_id':count,'case_no':'CASE-OTHER'}] if count in ids else []
+                owner = 'CASE-OTHER' if foreign_allocation else 'CASE-A'
+                self.rows = [{'ledger_entry_id':count,'case_no':owner}] if count in ids else []
             else: raise AssertionError(f'unexpected SQL: {sql}')
         def fetchall(self): return self.rows
 
@@ -257,12 +268,16 @@ def test_subsidy_evidence_batch_chunks_derived_ids_without_losing_cross_case_own
 
     result = query_reconciled_subsidy_evidence_batch(Connection(), ['CASE-A'])
     assert len(result['CASE-A'].receipts) == count
-    assert result['CASE-A'].ambiguous is True
+    assert result['CASE-A'].ambiguous is ambiguous
+    assert len(executions) == 8
     owner_queries = [
         params for sql, params in queries
         if 'SELECT row_id,case_no FROM (' in sql or 'SELECT a.ledger_entry_id,o.case_no' in sql
     ]
-    assert len(owner_queries) == 4
+    bank_queries = [params for sql, params in queries if 'SELECT row_id,case_no FROM (' in sql]
+    allocation_queries = [params for sql, params in queries if 'SELECT a.ledger_entry_id,o.case_no' in sql]
+    assert [len(params) for params in bank_queries] == [1000, 1]
+    assert [len(params) for params in allocation_queries] == [1000, 1]
     assert all(0 < len(params) <= SUBSIDY_EVIDENCE_ID_QUERY_LIMIT for params in owner_queries)
 
 
