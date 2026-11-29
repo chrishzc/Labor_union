@@ -64,8 +64,10 @@ def test_liff_startup_renders_before_identity_and_keeps_actions_gated(path, page
     identity_url = f"{origin}/api/v1/line/identity/runtime-config"
     sdk_url = "https://static.line-scdn.net/liff/edge/2/sdk.js"
     prefill_url = f"{origin}/api/line/client-info"
+    review_status_url = f"{origin}/api/v1/line/identity/review/status"
     deferred = {}
     writes: list[str] = []
+    review_reads: list[tuple[str, str | None, dict]] = []
 
     def handle(route):
         url = route.request.url
@@ -76,6 +78,9 @@ def test_liff_startup_renders_before_identity_and_keeps_actions_gated(path, page
             route.fulfill(json={"revision": "synthetic", "theme": config["theme"], "page": config["pages"][page_id]})
         elif url == identity_url:
             route.fulfill(json={"data": {"liff_id": "synthetic-liff"}})
+        elif url == review_status_url:
+            review_reads.append((route.request.method, route.request.headers.get("authorization"), route.request.post_data_json))
+            route.fulfill(json={"data": {"status": "none"}})
         elif url in {sdk_url, prefill_url}:
             deferred[url] = route
         elif route.request.method == "POST":
@@ -107,14 +112,14 @@ def test_liff_startup_renders_before_identity_and_keeps_actions_gated(path, page
             else:
                 page.locator("#name").fill("測試輸入")
             page.locator(form_id).dispatch_event("submit")
-        assert writes == []
+        assert writes == review_reads == []
         token = "synthetic-token" if has_token else ""
         sdk = f"""window.liff = {{
           init: async () => {{}}, isLoggedIn: () => true, getIDToken: () => {json.dumps(token)},
           getProfile: async () => ({{userId: 'synthetic-user'}})
         }};"""
         if page_id == "bind":
-            with page.expect_request(prefill_url):
+            with page.expect_request(prefill_url), page.expect_response(review_status_url):
                 deferred[sdk_url].fulfill(body=sdk, content_type="application/javascript")
             expect(submit).to_be_enabled()
             deferred[prefill_url].fulfill(json={"status": "success", "client": {"name": "既有資料", "phone": "0900000000"}})
@@ -132,6 +137,8 @@ def test_liff_startup_renders_before_identity_and_keeps_actions_gated(path, page
                 expect(page.locator("#gatewayLoginStatus")).to_contain_text("無法確認您的 LINE 身分")
                 expect(survey_choice).to_have_attribute("aria-disabled", "true")
         assert writes == []
+        expected_reviews = [("POST", "Bearer synthetic-token", {"subject_type": "customer"})] if page_id == "bind" else []
+        assert review_reads == expected_reviews
 
 
 @pytest.mark.parametrize(
