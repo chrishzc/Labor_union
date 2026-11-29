@@ -38,6 +38,42 @@ def build_accounting_workspace(connection, *, include_staff_availability: bool =
                             if include_staff_availability else None))
 
 
+def _reconcile_subsidy_evidence_rows(
+    ledger: list[dict], staff: tuple[dict, ...] | list[dict], government_received: bool,
+) -> tuple[ReconciledSubsidyEvidence, set[int]]:
+    """Apply the existing single-case ledger, reversal, and direction rules."""
+    entries: dict[int, dict] = {}
+    reversed_amounts: dict[int, int] = {}
+    for row in ledger:
+        identity = int(row["id"])
+        entries[identity] = row
+        reversed_amounts[identity] = reversed_amounts.get(identity, 0) + int(row["reversed_ntd"] or 0)
+    receipts: list[tuple[str, int]] = []
+    refunds: list[str] = []
+    staff_payouts = [f"bank:{item['finance_import_row_id']}" for item in staff]
+    bank_ids = {int(item["finance_import_row_id"]) for item in staff}
+    ambiguous = False
+    for identity, row in entries.items():
+        net = int(row["amount_ntd"]) - reversed_amounts[identity]
+        if net < 0:
+            ambiguous = True
+        if net <= 0:
+            continue
+        bank_id = row["finance_import_row_id"]
+        if bank_id is not None:
+            bank_ids.add(int(bank_id))
+        if row["entry_type"] == "receipt":
+            if bank_id is not None and row["direction"] != "incoming":
+                ambiguous = True
+            receipts.append((f"client:{identity}", net))
+        else:
+            refunds.append(f"bank:{bank_id}")
+    return ReconciledSubsidyEvidence(
+        tuple(receipts), tuple(dict.fromkeys(staff_payouts)), tuple(dict.fromkeys(refunds)),
+        government_received, ambiguous,
+    ), bank_ids
+
+
 def query_reconciled_subsidy_evidence(
     connection, case_no: str, *, for_update: bool = False,
 ) -> ReconciledSubsidyEvidence:
@@ -95,32 +131,8 @@ def query_reconciled_subsidy_evidence(
             )
             government_received = cursor.fetchone() is not None
 
-        entries = {}
-        reversed_amounts: dict[int, int] = {}
-        for row in ledger:
-            identity = int(row['id'])
-            entries[identity] = row
-            reversed_amounts[identity] = reversed_amounts.get(identity, 0) + int(row['reversed_ntd'] or 0)
-        receipts = []
-        refunds = []
-        staff_payouts = [f"bank:{item['finance_import_row_id']}" for item in staff]
-        bank_ids = {int(item['finance_import_row_id']) for item in staff}
-        ambiguous = False
-        for identity, row in entries.items():
-            net = int(row['amount_ntd']) - reversed_amounts[identity]
-            if net < 0:
-                ambiguous = True
-            if net <= 0:
-                continue
-            bank_id = row['finance_import_row_id']
-            if bank_id is not None:
-                bank_ids.add(int(bank_id))
-            if row['entry_type'] == 'receipt':
-                if bank_id is not None and row['direction'] != 'incoming':
-                    ambiguous = True
-                receipts.append((f'client:{identity}', net))
-            else:
-                refunds.append(f'bank:{bank_id}')
+        evidence, bank_ids = _reconcile_subsidy_evidence_rows(ledger, staff, government_received)
+        ambiguous = evidence.ambiguous
         if bank_ids:
             marks = ','.join(['%s'] * len(bank_ids))
             cursor.execute(
@@ -129,8 +141,8 @@ def query_reconciled_subsidy_evidence(
                 (*sorted(bank_ids), case_no),
             )
             ambiguous |= cursor.fetchone() is not None
-        if receipts:
-            receipt_ids = tuple(int(identity.split(':')[1]) for identity, _ in receipts)
+        if evidence.receipts:
+            receipt_ids = tuple(int(identity.split(':')[1]) for identity, _ in evidence.receipts)
             marks = ','.join(['%s'] * len(receipt_ids))
             cursor.execute(
                 "SELECT o.case_no FROM client_ledger_obligation_allocations a "
@@ -140,9 +152,144 @@ def query_reconciled_subsidy_evidence(
             )
             ambiguous |= cursor.fetchone() is not None
     return ReconciledSubsidyEvidence(
-        tuple(receipts), tuple(dict.fromkeys(staff_payouts)), tuple(dict.fromkeys(refunds)),
-        government_received, ambiguous,
+        evidence.receipts, evidence.staff_payouts, evidence.refunds,
+        evidence.government_received, ambiguous,
     )
+
+
+SUBSIDY_EVIDENCE_BATCH_LIMIT = 100
+SUBSIDY_EVIDENCE_ID_QUERY_LIMIT = 1000
+
+
+def query_reconciled_subsidy_evidence_batch(
+    connection, case_numbers: tuple[str, ...] | list[str],
+) -> dict[str, ReconciledSubsidyEvidence]:
+    """Read subsidy evidence for bounded case groups.
+
+    Empty evidence is returned for every requested case with no matching rows.
+    Each case group uses four base queries plus ceil(unique bank IDs / 1000)
+    bank-owner queries and ceil(unique receipt IDs / 1000) receipt-owner queries.
+    Query errors propagate to the caller. Ownership checks intentionally include
+    all cases in a chunk so evidence attached to another case remains ambiguous.
+    """
+    from subsystems.finance_import.query import BANK_CASE_PROOFS_SQL
+
+    requested = tuple(dict.fromkeys(case_numbers))
+    if not requested:
+        return {}
+    result: dict[str, ReconciledSubsidyEvidence] = {}
+    for start in range(0, len(requested), SUBSIDY_EVIDENCE_BATCH_LIMIT):
+        cases = requested[start:start + SUBSIDY_EVIDENCE_BATCH_LIMIT]
+        marks = ",".join(["%s"] * len(cases))
+        ledger_by_case: dict[str, list[dict]] = {case: [] for case in cases}
+        staff_by_case: dict[str, list[dict]] = {case: [] for case in cases}
+        government_by_case: dict[str, bool] = {case: False for case in cases}
+        ambiguous_by_case: dict[str, bool] = {case: False for case in cases}
+        facts_by_case: dict[str, tuple[ReconciledSubsidyEvidence, set[int]]] = {}
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT e.case_no,e.id,e.amount_ntd,e.finance_import_row_id,e.entry_type,"
+                "r.id reversal_id,r.amount_ntd reversed_ntd,b.format_id,b.direction "
+                "FROM client_ledger_entries e LEFT JOIN client_ledger_entries r "
+                "ON r.reversal_of_entry_id=e.id AND r.case_no=e.case_no "
+                "AND r.entry_type IN ('reversal','refund_reversal','subsidy_return_reversal','subsidy_advance_reversal') "
+                "LEFT JOIN finance_import_rows b ON b.id=e.finance_import_row_id "
+                f"WHERE e.case_no IN ({marks}) AND (e.entry_type='receipt' OR "
+                "(e.entry_type IN ('subsidy_return','subsidy_advance') "
+                "AND b.format_id='taishin' AND b.direction='outgoing')) "
+                "AND e.reversal_of_entry_id IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM client_over_refund_recovery_events adjustment "
+                "WHERE adjustment.receipt_ledger_entry_id=e.id AND adjustment.event_type='collected') "
+                "ORDER BY e.case_no,e.id,r.id", cases,
+            )
+            for row in cursor.fetchall():
+                ledger_by_case[row["case_no"]].append(row)
+            cursor.execute(
+                "SELECT DISTINCT o.case_no,e.id,e.finance_import_row_id FROM staff_obligations o "
+                "JOIN staff_payout_obligation_links l ON l.obligation_identity=o.obligation_identity "
+                "JOIN staff_payout_events e ON e.id=l.payout_event_id AND e.staff_id=o.staff_id "
+                "JOIN finance_import_rows b ON b.id=e.finance_import_row_id "
+                f"WHERE o.case_no IN ({marks}) AND e.event_type='payout' "
+                "AND b.format_id='taishin' AND b.direction='outgoing' "
+                "AND COALESCE(b.summary,'')<>'人工補登' "
+                "AND EXISTS (SELECT 1 FROM staff_obligation_installments i "
+                "WHERE i.obligation_identity=o.obligation_identity AND i.funding_kind='subsidy') "
+                "AND NOT EXISTS (SELECT 1 FROM staff_payout_events r WHERE r.reversal_of_event_id=e.id "
+                "AND r.event_type IN ('return','reversal')) ORDER BY o.case_no,e.id", cases,
+            )
+            for row in cursor.fetchall():
+                staff_by_case[row["case_no"]].append(row)
+            cursor.execute(
+                "SELECT m.case_no,e.id FROM government_subsidy_period_members m "
+                "JOIN government_subsidy_period_entries e ON e.id=m.receipt_id "
+                f"WHERE m.case_no IN ({marks}) AND e.reversal_of_id IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM government_subsidy_period_entries r WHERE r.reversal_of_id=e.id)",
+                cases,
+            )
+            for row in cursor.fetchall():
+                government_by_case[row["case_no"]] = True
+            cursor.execute(
+                "SELECT i.case_no FROM government_subsidy_transactions t "
+                "JOIN government_subsidy_allocations a ON a.transaction_id=t.id "
+                "JOIN subsidy_claim_batch_items i ON i.id=a.claim_item_id "
+                f"WHERE i.case_no IN ({marks}) AND t.transaction_status='succeeded' "
+                "AND a.allocation_type IN ('receipt','reversal') "
+                "GROUP BY i.case_no,i.id HAVING SUM(CASE WHEN a.allocation_type='receipt' "
+                "THEN a.allocated_amount ELSE -a.allocated_amount END)>0", cases,
+            )
+            for row in cursor.fetchall():
+                government_by_case[row["case_no"]] = True
+
+            receipt_ids_by_case: dict[str, set[int]] = {case: set() for case in cases}
+            bank_ids_by_case: dict[str, set[int]] = {case: set() for case in cases}
+            for case in cases:
+                facts_by_case[case] = _reconcile_subsidy_evidence_rows(
+                    ledger_by_case[case], staff_by_case[case], government_by_case[case],
+                )
+                evidence, bank_ids_by_case[case] = facts_by_case[case]
+                receipt_ids_by_case[case] = {
+                    int(identity.split(":")[1]) for identity, _ in evidence.receipts
+                }
+            all_bank_ids = sorted({item for values in bank_ids_by_case.values() for item in values})
+            proof_owners: dict[int, set[str]] = {}
+            for start_id in range(0, len(all_bank_ids), SUBSIDY_EVIDENCE_ID_QUERY_LIMIT):
+                bank_ids = all_bank_ids[start_id:start_id + SUBSIDY_EVIDENCE_ID_QUERY_LIMIT]
+                bank_marks = ",".join(["%s"] * len(bank_ids))
+                cursor.execute(
+                    "SELECT row_id,case_no FROM (" + BANK_CASE_PROOFS_SQL + ") proofs "
+                    f"WHERE row_id IN ({bank_marks})", tuple(bank_ids),
+                )
+                for row in cursor.fetchall():
+                    proof_owners.setdefault(int(row["row_id"]), set()).add(str(row["case_no"]))
+            for case, ids in bank_ids_by_case.items():
+                if any(owner != case for bank_id in ids for owner in proof_owners.get(bank_id, set())):
+                    ambiguous_by_case[case] = True
+
+            all_receipt_ids = sorted({item for values in receipt_ids_by_case.values() for item in values})
+            allocation_owners: dict[int, set[str]] = {}
+            for start_id in range(0, len(all_receipt_ids), SUBSIDY_EVIDENCE_ID_QUERY_LIMIT):
+                receipt_ids = all_receipt_ids[start_id:start_id + SUBSIDY_EVIDENCE_ID_QUERY_LIMIT]
+                receipt_marks = ",".join(["%s"] * len(receipt_ids))
+                cursor.execute(
+                    "SELECT a.ledger_entry_id,o.case_no FROM client_ledger_obligation_allocations a "
+                    "JOIN client_obligations o ON o.obligation_identity=a.obligation_identity "
+                    f"WHERE a.ledger_entry_id IN ({receipt_marks})", tuple(receipt_ids),
+                )
+                for row in cursor.fetchall():
+                    allocation_owners.setdefault(int(row["ledger_entry_id"]), set()).add(str(row["case_no"]))
+            for case, rows in ledger_by_case.items():
+                if any(row["entry_type"] == "receipt" and any(
+                    owner != case for owner in allocation_owners.get(int(row["id"]), set())
+                ) for row in rows):
+                    ambiguous_by_case[case] = True
+
+        for case in cases:
+            evidence, _ = facts_by_case[case]
+            result[case] = ReconciledSubsidyEvidence(
+                evidence.receipts, evidence.staff_payouts, evidence.refunds,
+                evidence.government_received, evidence.ambiguous or ambiguous_by_case[case],
+            )
+    return result
 
 
 def query_case_bank_memos(connection, case_no):

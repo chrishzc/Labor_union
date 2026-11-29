@@ -72,6 +72,192 @@ def test_case_original_bank_memos_use_unique_canonical_case_without_payment(suff
     assert note.identity == 'finance-import-row:1'
 
 
+def test_subsidy_evidence_batch_matches_single_case_results_and_keeps_cross_case_ownership():
+    from infrastructure.mysql.accounting_workspace_repository import (
+        query_reconciled_subsidy_evidence,
+        query_reconciled_subsidy_evidence_batch,
+    )
+
+    cases = ('CASE-A', 'CASE-B')
+    ledger = [
+        {'case_no':'CASE-A','id':1,'amount_ntd':100,'finance_import_row_id':77,'entry_type':'receipt',
+         'reversal_id':None,'reversed_ntd':None,'format_id':'taishin','direction':'incoming'},
+        {'case_no':'CASE-A','id':4,'amount_ntd':50,'finance_import_row_id':None,'entry_type':'receipt',
+         'reversal_id':5,'reversed_ntd':20,'format_id':None,'direction':None},
+        {'case_no':'CASE-B','id':3,'amount_ntd':200,'finance_import_row_id':None,'entry_type':'receipt',
+         'reversal_id':None,'reversed_ntd':None,'format_id':None,'direction':None},
+    ]
+    proof_owners = [{'row_id':77,'case_no':'CASE-B'}]
+    allocation_owners = [
+        {'ledger_entry_id':1,'case_no':'CASE-B'},
+        {'ledger_entry_id':3,'case_no':'CASE-B'},
+        {'ledger_entry_id':4,'case_no':'CASE-A'},
+    ]
+
+    class Cursor:
+        def __init__(self):
+            self.rows = []
+            self.one = None
+            self.calls = 0
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def execute(self, sql, params=()):
+            self.calls += 1
+            if 'e.case_no IN' in sql:
+                self.rows = ledger
+            elif 'SELECT e.id,e.amount_ntd' in sql:
+                self.rows = [row for row in ledger if row['case_no'] == params[0]]
+            elif 'SELECT DISTINCT o.case_no,e.id' in sql or 'SELECT DISTINCT e.id' in sql:
+                self.rows = []
+            elif 'SELECT m.case_no,e.id' in sql:
+                self.rows = []
+            elif 'SELECT e.id FROM government_subsidy_period_members' in sql:
+                self.one = None
+            elif 'SELECT i.case_no FROM government_subsidy_transactions' in sql:
+                self.rows = [{'case_no':'CASE-B'}]
+            elif 'SELECT i.id FROM government_subsidy_transactions' in sql:
+                self.one = {'id':1} if params[0] == 'CASE-B' else None
+            elif 'SELECT row_id' in sql and 'FROM (' in sql:
+                self.rows = proof_owners if 'case_no<>%s' not in sql else [
+                    row for row in proof_owners if row['case_no'] != params[-1]
+                ]
+            elif 'SELECT a.ledger_entry_id,o.case_no' in sql:
+                self.rows = allocation_owners
+            elif 'SELECT o.case_no FROM client_ledger_obligation_allocations' in sql:
+                self.rows = [
+                    {'case_no':row['case_no']} for row in allocation_owners
+                    if row['ledger_entry_id'] in params[:-1] and row['case_no'] != params[-1]
+                ]
+            else:
+                raise AssertionError(f'unexpected SQL: {sql}')
+        def fetchall(self): return self.rows
+        def fetchone(self): return self.one if self.one is not None else (self.rows[0] if self.rows else None)
+
+    class Connection:
+        def __init__(self): self.cursors = []
+        def cursor(self):
+            cursor = Cursor()
+            self.cursors.append(cursor)
+            return cursor
+
+    connection = Connection()
+    batch = query_reconciled_subsidy_evidence_batch(connection, list(cases))
+    assert len(connection.cursors) == 1 and connection.cursors[0].calls == 6
+    assert len(batch) == 2
+    assert batch['CASE-A'].receipts == (('client:1', 100), ('client:4', 30))
+    assert batch['CASE-A'].ambiguous is True  # full receipt evidence belongs to CASE-B
+    assert batch['CASE-B'].receipts == (('client:3', 200),)
+    assert batch['CASE-B'].government_received is True
+    assert batch['CASE-B'].ambiguous is False
+    assert batch == {
+        case: query_reconciled_subsidy_evidence(connection, case)
+        for case in cases
+    }
+
+
+def test_subsidy_evidence_batch_returns_empty_evidence_and_propagates_query_errors():
+    from infrastructure.mysql.accounting_workspace_repository import query_reconciled_subsidy_evidence_batch
+    from domains.finance_import.statement_archive import ReconciledSubsidyEvidence
+
+    class Cursor:
+        def __init__(self): self.calls = 0
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def execute(self, sql, params=()):
+            self.calls += 1
+            if 'SELECT i.case_no FROM government_subsidy_transactions' in sql:
+                self.rows = []
+            else:
+                self.rows = []
+        def fetchall(self): return self.rows
+
+    class Connection:
+        def __init__(self): self.cursors = []
+        def cursor(self):
+            cursor = Cursor()
+            self.cursors.append(cursor)
+            return cursor
+
+    empty = ReconciledSubsidyEvidence((), (), (), False, False)
+    connection = Connection()
+    cases = [f'CASE-EMPTY-{index}' for index in range(101)]
+    result = query_reconciled_subsidy_evidence_batch(connection, cases)
+    assert result == {case:empty for case in cases}
+    assert len(connection.cursors) == 2
+    assert [cursor.calls for cursor in connection.cursors] == [4, 4]
+
+    class FailingCursor(Cursor):
+        def execute(self, _sql, _params=()): raise RuntimeError('query_failed')
+    class FailingConnection:
+        def cursor(self): return FailingCursor()
+    with pytest.raises(RuntimeError, match='query_failed'):
+        query_reconciled_subsidy_evidence_batch(FailingConnection(), ['CASE-FAIL'])
+
+    class OwnerQueryFailingCursor(Cursor):
+        def execute(self, sql, _params=()):
+            if 'e.case_no IN' in sql:
+                self.rows = [{'case_no':'CASE-FAIL','id':1,'amount_ntd':1,
+                              'finance_import_row_id':8,'entry_type':'receipt',
+                              'reversal_id':None,'reversed_ntd':None,
+                              'format_id':'taishin','direction':'incoming'}]
+            elif 'SELECT row_id,case_no FROM (' in sql:
+                raise RuntimeError('owner_query_failed')
+            else:
+                self.rows = []
+    class OwnerQueryFailingConnection:
+        def cursor(self): return OwnerQueryFailingCursor()
+    with pytest.raises(RuntimeError, match='owner_query_failed'):
+        query_reconciled_subsidy_evidence_batch(OwnerQueryFailingConnection(), ['CASE-FAIL'])
+
+
+def test_subsidy_evidence_batch_chunks_derived_ids_without_losing_cross_case_owners():
+    from infrastructure.mysql.accounting_workspace_repository import (
+        SUBSIDY_EVIDENCE_ID_QUERY_LIMIT,
+        query_reconciled_subsidy_evidence_batch,
+    )
+
+    count = SUBSIDY_EVIDENCE_ID_QUERY_LIMIT + 1
+    ledger = [
+        {'case_no':'CASE-A','id':identity,'amount_ntd':1,'finance_import_row_id':identity,
+         'entry_type':'receipt','reversal_id':None,'reversed_ntd':None,
+         'format_id':'taishin','direction':'incoming'}
+        for identity in range(1, count + 1)
+    ]
+    queries = []
+
+    class Cursor:
+        def __init__(self): self.rows = []
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def execute(self, sql, params=()):
+            queries.append((sql, tuple(params)))
+            if 'e.case_no IN' in sql: self.rows = ledger
+            elif 'SELECT DISTINCT o.case_no,e.id' in sql: self.rows = []
+            elif 'SELECT m.case_no,e.id' in sql: self.rows = []
+            elif 'SELECT i.case_no FROM government_subsidy_transactions' in sql: self.rows = []
+            elif 'SELECT row_id,case_no FROM (' in sql:
+                ids = set(params)
+                self.rows = [{'row_id':count,'case_no':'CASE-OTHER'}] if count in ids else []
+            elif 'SELECT a.ledger_entry_id,o.case_no' in sql:
+                ids = set(params)
+                self.rows = [{'ledger_entry_id':count,'case_no':'CASE-OTHER'}] if count in ids else []
+            else: raise AssertionError(f'unexpected SQL: {sql}')
+        def fetchall(self): return self.rows
+
+    class Connection:
+        def cursor(self): return Cursor()
+
+    result = query_reconciled_subsidy_evidence_batch(Connection(), ['CASE-A'])
+    assert len(result['CASE-A'].receipts) == count
+    assert result['CASE-A'].ambiguous is True
+    owner_queries = [
+        params for sql, params in queries
+        if 'SELECT row_id,case_no FROM (' in sql or 'SELECT a.ledger_entry_id,o.case_no' in sql
+    ]
+    assert len(owner_queries) == 4
+    assert all(0 < len(params) <= SUBSIDY_EVIDENCE_ID_QUERY_LIMIT for params in owner_queries)
+
+
 def test_case_get_preserves_original_memos_as_strict_typed_list():
     from types import SimpleNamespace
     from subsystems.finance_import.accounting_workspace import CaseAccounting, CaseBankMemo
