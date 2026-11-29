@@ -7,6 +7,7 @@ import { staffDisplayLabel } from '../../adapters/staff/staff_directory_adapter'
 import React, { useEffect, useRef, useState } from 'react';
 import '../../pages/ReportsPage.css';
 import { WorkbenchCaseStatistics } from '../WorkbenchCaseStatistics';
+import { sessionClient } from '../../api/auth/session_client';
 import { subsidyReportQueryClient } from '../../api/reports/subsidy_report_query_client';
 import { subsidyReportExportClient } from '../../api/reports/subsidy_report_export_client';
 import {
@@ -29,6 +30,19 @@ type ReportState =
   | { kind: 'weekly-ready'; data: ReturnType<typeof adaptWeeklyOperationsReport> }
   | { kind: 'subsidy-ready'; data: ReturnType<typeof adaptSubsidyReport> }
   | { kind: 'error'; message: string };
+
+type AnnualPreview = {
+  year: number;
+  revision: number;
+  token: string;
+  data: ReturnType<typeof adaptSubsidyReport>;
+};
+
+function currentAnnualPreview(preview: AnnualPreview | null, year: number, revision: number) {
+  return preview?.year === year && preview.revision === revision && preview.token === sessionClient.getToken()
+    ? preview.data
+    : null;
+}
 
 function currentPeriod() {
   const [year, month] = taipeiDate().split('-').map(Number);
@@ -292,6 +306,7 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
   const [state, setState] = useState<ReportState>({ kind: 'idle' });
   const [reload, setReload] = useState(0);
   const [exportState, setExportState] = useState<'idle' | 'loading' | 'success' | { error: string }>('idle');
+  const annualPreview = useRef<AnnualPreview | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
   const exportControllerRef = useRef<AbortController | null>(null);
   const sequenceRef = useRef(0);
@@ -313,7 +328,11 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
   const changeReportKind = (next: ReportKind) => {
     if (next === reportKind) return;
     clearExportState();
-    setState({kind: 'loading'});
+    if (next === 'weekly') annualPreview.current = null;
+    const retained = reportKind === 'quarterly' && next === 'annual'
+      ? currentAnnualPreview(annualPreview.current, year, revision)
+      : null;
+    setState(retained ? {kind: 'subsidy-ready', data: retained} : {kind: 'loading'});
     setReportKind(next);
   };
 
@@ -328,6 +347,7 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
 
   const changeYear = (next: number) => {
     if (next === year) return;
+    annualPreview.current = null;
     clearExportState();
     setState({kind: 'loading'});
     setYear(next);
@@ -343,6 +363,7 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
   const reloadReport = () => {
     clearExportState();
     if (!validQuery || draftPending) return;
+    annualPreview.current = null;
     setState({kind: 'loading'});
     setReload((value) => value + 1);
   };
@@ -351,6 +372,14 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
     controllerRef.current?.abort();
     clearExportState();
     if (reportKind !== 'weekly' && !validYear) return;
+    const token = reportKind === 'annual' ? sessionClient.getToken() : null;
+    if (annualPreview.current && !currentAnnualPreview(annualPreview.current, year, revision)) {
+      annualPreview.current = null;
+    }
+    if (subsidyOnly && reportKind === 'annual' && annualPreview.current) {
+      setState({kind: 'subsidy-ready', data: annualPreview.current.data});
+      return;
+    }
     const controller = new AbortController();
     controllerRef.current = controller;
     const sequence = ++sequenceRef.current;
@@ -373,7 +402,11 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
             const data = adaptWeeklyOperationsReport(result);
             setState({ kind: 'weekly-ready', data });
           } else if ('total_row_count' in result) {
-            setState({ kind: 'subsidy-ready', data: adaptSubsidyReport(result) });
+            const data = adaptSubsidyReport(result);
+            if (subsidyOnly && reportKind === 'annual' && token && token === sessionClient.getToken()) {
+              annualPreview.current = {year, revision, token, data};
+            }
+            setState({kind: 'subsidy-ready', data});
           }
         })
         .catch((error: unknown) => {
@@ -385,7 +418,7 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
       cancelled = true;
       controller.abort();
     };
-  }, [reportKind, startDate, endDate, year, quarter, reload, revision]);
+  }, [reportKind, startDate, endDate, year, quarter, reload, revision, subsidyOnly]);
 
   useEffect(() => () => exportControllerRef.current?.abort(), []);
 
