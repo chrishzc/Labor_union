@@ -156,6 +156,10 @@ describe('Finance case list progressive owner results', () => {
   it('maps a partial batch by case number and keeps successful notices when another case fails', async () => {
     noticeResults.set('SYN-P-001', { status: 'success', case_no: 'SYN-P-001', notices: [sentNotice] });
     noticeResults.set('SYN-P-002', { status: 'error', case_no: 'SYN-P-002', error_code: 'reminder_read_failed' });
+    noticeResults.set('SYN-P-003', {
+      status: 'success', case_no: 'SYN-P-003',
+      notices: [{ ...sentNotice, case_no: 'SYN-P-003', last_sent_at: null }],
+    });
     vi.mocked(paymentOverdueReminderClient.cases).mockImplementation(async caseNos => [...caseNos].reverse().map(case_no =>
       noticeResults.get(case_no) ?? { status: 'success', case_no, notices: [] }));
     render(<FinanceCaseList onCase={vi.fn()} />);
