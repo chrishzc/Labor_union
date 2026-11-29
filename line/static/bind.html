@@ -6,7 +6,7 @@
     <title>新竹市月子工會 - LINE 帳號綁定</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600&family=Noto+Sans+TC:wght@300;400;500;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600&family=Noto+Sans+TC:wght@300;400;500;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
     
     <style>
         :root {
@@ -309,7 +309,7 @@
 
 <div class="container" id="mainCard">
     <!-- 載入中遮罩 -->
-    <div class="loader-overlay" id="loader">
+    <div class="loader-overlay" id="loader" style="display:none">
         <div class="spinner"></div>
         <div class="loader-text" id="loaderText">正在初始化系統...</div>
     </div>
@@ -322,7 +322,7 @@
             <div class="subtitle" id="formSubtitle">請核對姓名與電話。已完成登記即可綁定；尚未完成者，請填寫需求調查，送出後由工會審核。</div>
         </div>
 
-        <div class="status-message" id="statusMessage"></div>
+        <div class="status-message info" id="statusMessage" role="status">正在確認 LINE 登入，您可以先輸入姓名與手機。</div>
         <button type="button" id="bindingResultLookup" hidden>查詢原綁定</button>
         <a id="restartBinding" href="/line-bind" hidden>重新開啟客戶登記與綁定</a>
 
@@ -340,7 +340,7 @@
                 <input class="form-input" type="tel" id="userPhone" placeholder="請輸入聯絡電話（例 0912345678）" required inputmode="numeric" maxlength="20" autocomplete="tel">
             </div>
 
-            <button class="btn-submit" type="submit" id="btnSubmit">確認綁定</button>
+            <button class="btn-submit" type="submit" id="btnSubmit" disabled>確認綁定</button>
         </form>
         <div id="bindingFailureActions" style="display:none; gap:10px; margin-top:14px;">
             <button type="button" class="btn-close" style="flex:1;" onclick="dismissBindingFailure()">返回修改</button>
@@ -356,10 +356,13 @@
         </div>
         <button class="btn-close" id="closeButton" onclick="closeLiffWindow()">關閉視窗</button>
     </div>
+    <div id="identity-review" hidden style="margin-top: 18px;">
+        <p id="identity-review-status" class="status-message info" role="status"></p>
+        <button id="identity-review-refresh" class="btn-close" type="button">重新查詢審核結果</button>
+    </div>
 </div>
 
-<!-- 載入 LINE LIFF SDK -->
-<script charset="utf-8" src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+<script src="/static/identity_review_status.js"></script>
 <script>
     // 預設配置與狀態
     let isTestMode = false;
@@ -462,64 +465,68 @@
     }
 
     const existingCaseEntry = getQueryParam('entry') === 'existing_case';
+    const surveyFollowupEntry = getQueryParam('entry') === 'survey_followup';
     const bindingAttemptKey = 'line-binding-attempt:bind:' + (getQueryParam('flow_id') || '');
 
-    // 初始化頁面
+    function loadBindingLiff() {
+        if (window.liff) return Promise.resolve(window.liff);
+        return new Promise((resolve, reject) => {
+            const script = document.createElement('script');
+            script.src = 'https://static.line-scdn.net/liff/edge/2/sdk.js';
+            script.onload = () => resolve(window.liff);
+            script.onerror = () => reject(new Error('目前無法載入 LINE 登入功能，請稍後重試。'));
+            document.head.append(script);
+        });
+    }
+
+    async function initializeBindingIdentity() {
+        const [response, sdk] = await Promise.all([
+            fetch('/api/v1/line/identity/runtime-config'),
+            loadBindingLiff(),
+        ]);
+        const config = await response.json();
+        const liffId = config.data?.liff_id;
+        if (!response.ok || !liffId) throw new Error('目前無法使用 LINE 登入。請從 LINE 重新開啟此頁。');
+        await sdk.init({liffId});
+        return sdk;
+    }
+
+    async function loadBindingPage() {
+        const response = await fetch('/api/config/liff/runtime?page=bind');
+        if (!response.ok) throw new Error('目前無法開啟綁定頁面。請稍後從 LINE 重新開啟。');
+        const runtime = await response.json();
+        runtimePage = runtime.page;
+        applyRuntime(runtime);
+    }
+
     window.addEventListener('DOMContentLoaded', async () => {
         if (existingCaseEntry) {
             document.getElementById('restartBinding').href = '/line-bind?entry=existing_case';
         }
+        if (surveyFollowupEntry) {
+            document.getElementById('restartBinding').href = '/line-bind?entry=survey_followup';
+        }
+        for (const id of ['userName', 'userPhone']) {
+            const input = document.getElementById(id);
+            input.addEventListener('input', () => { input.dataset.edited = 'true'; }, {once: true});
+        }
         try {
-            // 取得現行標準 LIFF runtime 配置
-            let liffId = '';
-            try {
-                const configRes = await fetch('/api/v1/line/identity/runtime-config');
-                if (configRes.ok) {
-                    const configData = await configRes.json();
-                    liffId = configData.data?.liff_id || '';
-                }
-            } catch (e) {
-                console.warn('讀取 runtime-config 失敗:', e);
-            }
-
-            const runtimeRes = await fetch('/api/config/liff/runtime?page=bind');
-            if (!runtimeRes.ok) throw new Error('目前無法讀取 LIFF 設定，請稍後重試。');
-            const runtime = await runtimeRes.json();
-            runtimePage = runtime.page;
-            applyRuntime(runtime);
-
-            if (!liffId || liffId === 'your_liff_id_here' || liffId.trim() === '') {
-                hideLoader();
+            const [sdk] = await Promise.all([initializeBindingIdentity(), loadBindingPage()]);
+            if (!sdk.isLoggedIn() && sdk.isInClient()) {
+                showMessage('正在導向 LINE 登入授權。');
+                sdk.login({ redirectUri: window.location.href });
                 return;
             }
+            const token = sdk.isLoggedIn() ? sdk.getIDToken() : '';
+            if (!token) throw new Error('無法確認您的 LINE 身分。請從 LINE 重新開啟此頁。');
+            currentIdToken = token;
+            statusMessage.className = 'status-message';
+            statusMessage.textContent = '';
+            startIdentityReviewStatus(() => sdk.getIDToken(), 'customer');
+            if (await recoverPendingBinding()) return;
 
-            await liff.init({ liffId: liffId });
-
-            // 檢查登入狀態，若在 LINE client 未登入則自動登入
-            if (!liff.isLoggedIn()) {
-                if (liff.isInClient()) {
-                    showLoader('正在導向 LINE 登入授權...');
-                    liff.login({ redirectUri: window.location.href });
-                    return;
-                } else {
-                    hideLoader();
-                    return;
-                }
-            }
-
-            currentIdToken = liff.getIDToken() || '';
-            if (await recoverPendingBinding()) {
-                hideLoader();
-                return;
-            }
-            // 已登入，背景自動獲取 User Profile（不需使用者手動填寫）
-            const profile = await liff.getProfile();
-            if (profile && profile.userId) {
-                lineUserIdInput.value = profile.userId;
-                await fetchAndFillClientInfo(profile.userId, currentIdToken);
-            }
-            hideLoader();
-
+            document.getElementById('btnSubmit').disabled = false;
+            void prefillClientInfo(sdk, token);
         } catch (error) {
             console.warn('LIFF 載入提示:', error);
             hideLoader();
@@ -527,6 +534,15 @@
             document.querySelectorAll('#bindForm input, #bindForm button').forEach(control => control.disabled = true);
         }
     });
+
+    async function prefillClientInfo(sdk, token) {
+        try {
+            const profile = await sdk.getProfile();
+            if (profile?.userId) await fetchAndFillClientInfo(profile.userId, token);
+        } catch (error) {
+            console.warn('無法自動帶入用戶資料:', error);
+        }
+    }
 
     function applyRuntime(runtime) {
         const theme = runtime.theme;
@@ -540,9 +556,10 @@
         document.body.style.fontFamily = theme.font_family;
         document.getElementById('pageLogo').textContent = page.content.logo || '';
         document.getElementById('formTitle').textContent = page.title;
-        document.getElementById('formSubtitle').textContent = existingCaseEntry
-            ? '請填你向工會登記時用的姓名和手機號碼。'
-            : page.subtitle;
+        const formSubtitle = document.getElementById('formSubtitle');
+        formSubtitle.textContent = page.subtitle;
+        if (existingCaseEntry) formSubtitle.textContent = '請填你向工會登記時用的姓名和手機號碼。';
+        if (surveyFollowupEntry) formSubtitle.textContent = '請填寫需求調查上使用的姓名和手機號碼。';
         document.getElementById('btnSubmit').textContent = page.submit_button;
         document.getElementById('successTitle').textContent = page.success_title;
         successDesc.textContent = page.success_description;
@@ -574,10 +591,17 @@
             });
             if (res.ok) {
                 const data = await res.json();
-                if (data.status === 'success' && data.client) {
-                    document.getElementById('userName').value = data.client.name || '';
-                    document.getElementById('userPhone').value = data.client.phone || '';
-                    showMessage(runtimePage?.content?.client_prefill_message || '已自動帶入您先前綁定之姓名與電話。', 'info');
+                if (data.status === 'success' && data.client && !bindingOperationPending
+                    && !bindingResultUnknown && formContent.style.display !== 'none') {
+                    let filled = false;
+                    for (const [id, value] of [['userName', data.client.name], ['userPhone', data.client.phone]]) {
+                        const input = document.getElementById(id);
+                        if (!input.dataset.edited && !input.value && value) {
+                            input.value = value;
+                            filled = true;
+                        }
+                    }
+                    if (filled && !statusMessage.textContent) showMessage('已帶入先前綁定的聯絡資料。', 'info');
                 }
             }
         } catch (e) {
@@ -657,7 +681,7 @@
             showBindingResult('您已完成綁定', '您已完成綁定，可直接返回 LINE 使用。', caseNo);
             return;
         }
-        showBindingResult('綁定成功', '綁定成功，專屬選單將稍後更新。若同時具有客戶與月嫂身分，請返回聊天室輸入「切換客戶」或「切換月嫂」，明確選擇要使用的身分。', caseNo);
+        showBindingResult('綁定成功', '請返回 LINE 聊天室。若您只有客戶身分，系統會稍後更新客戶選單。若要更換身分，請聯繫工會人員解除原有綁定後，再重新綁定。', caseNo);
     }
 
     function showBindingLookup(message) {
@@ -681,9 +705,9 @@
                 renderBindingReceipt(result.data);
                 return;
             }
-            showBindingLookup('尚未確認綁定結果。請稍後查詢原綁定或聯絡工會。');
+            showBindingLookup('還不能確認 LINE 是否已綁定。請稍後按「查詢原綁定」，或聯絡工會。');
         } catch {
-            showBindingLookup('暫時無法確認綁定結果，請稍後查詢原綁定。');
+            showBindingLookup('暫時無法確認綁定結果。請稍後按「查詢原綁定」。');
         } finally {
             lookup.disabled = false;
         }
@@ -736,7 +760,7 @@
 
     async function handleFormSubmit(event) {
         event.preventDefault();
-        if (bindingOperationPending || bindingResultUnknown) return;
+        if (!currentIdToken || !runtimePage || bindingOperationPending || bindingResultUnknown) return;
         const nameInput = document.getElementById('userName');
         const phoneInput = document.getElementById('userPhone');
         const validation = validateBindForm(nameInput, phoneInput, lineUserIdInput.value.trim());
@@ -792,6 +816,9 @@
                 return;
             }
             if (preview.status === 'not_found' || (preview.status === 'matched' && preview.candidate)) {
+                if (surveyFollowupEntry) {
+                    throw new Error('目前無法完成綁定。請確認姓名與手機號碼。如果剛送出需求調查，請等候工會審核後再試。');
+                }
                 const target = new URL('/line-registration', window.location.origin);
                 target.searchParams.set('flow_id', flowId);
                 target.searchParams.set('name', name);

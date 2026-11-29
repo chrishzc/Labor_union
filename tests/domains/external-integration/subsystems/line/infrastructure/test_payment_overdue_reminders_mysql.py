@@ -18,8 +18,12 @@ from subsystems.line.payment_overdue_reminders import PaymentOverdueReminderConf
 from subsystems.client_finance.overdue_payment_query import OverdueClientPayment
 from shared_kernel.identities import ActorContext
 
-support=runpy.run_path('tests/domains/external-integration/subsystems/line/infrastructure/test_service_start_day_mysql.py')
-http=support['http'];rows,write,checked=support['rows'],support['write'],support['checked']
+support = runpy.run_path(
+    'tests/domains/scheduling/subsystems/scheduling/modules/service-start/test_service_start_mysql.py'
+)
+http = support['http']
+rows, write, checked = support['rows'], support['write'], support['checked']
+bank = support['h']['bank']
 pytestmark=pytest.mark.skipif(not os.getenv('SERVICE_START_TEST_DB'),reason='explicit synthetic localhost DB required')
 NOW=datetime(2032,5,10,16,tzinfo=timezone.utc)
 DAY=date(2032,5,11)
@@ -99,6 +103,20 @@ def all_due(case):
     write("UPDATE client_obligations SET due_date=%s WHERE case_no=%s AND obligation_type IN ('deposit','first','second')",(DAY-timedelta(days=1),case))
 
 
+def assert_overdue_card(payload, case, payment):
+    stage = payment['payment_stage']
+    labels = {'deposit': '訂金', 'first': '第一期', 'second': '第二期'}
+    assert payload['type'] == 'flex'
+    summary = payload['altText']
+    assert case in summary and labels[stage] in summary
+    assert f"{payment['remaining_amount_ntd']:,}" in summary
+    assert all(label not in summary for other, label in labels.items() if other != stage)
+    actions = [button['action'] for button in payload['contents']['footer']['contents']]
+    assert len(actions) == 1
+    assert actions[0]['type'] == 'postback'
+    assert actions[0]['data'] == f'payment-ack:{stage}:{case}'
+
+
 def test_only_deposit_overdue_never_exposes_future_stage_amounts_and_queries_do_not_write(http):
     case,user,_=prepare(http)
     before=rows('SELECT COUNT(*) n FROM line_delivery_tasks')[0]['n']
@@ -107,23 +125,23 @@ def test_only_deposit_overdue_never_exposes_future_stage_amounts_and_queries_do_
     assert rows('SELECT COUNT(*) n FROM line_delivery_tasks')[0]['n']==before
     result=checked(send(http,item,'key-'+case));assert checked(send(http,item,'key-'+case))==result
     work=tasks(case);assert len(work)==1 and work[0]['recipient_identity']==user and work[0]['recipient_type']=='user'
-    copy=json.loads(work[0]['payload_snapshot'])['text']
-    assert '訂金' in copy and '第一期' not in copy and '第二期' not in copy
-    assert f"{item['payment']['remaining_amount_ntd']:,}" in copy
+    assert work[0]['message_kind'] == 'flex'
+    assert_overdue_card(json.loads(work[0]['payload_snapshot']), case, item['payment'])
     assert listing(http,case)[0]['last_reminder']['status']=='pending'
     assert len(deliver(result['task_id']))==1
     assert listing(http,case)[0]['last_reminder']['status']=='sent'
 
 
-def test_all_stages_have_separate_tasks_amounts_and_recipients(http):
-    case,user,group=prepare(http);all_due(case)
+def test_all_stages_have_separate_flex_tasks_and_use_the_customer_private_chat(http):
+    case,user,_=prepare(http,group=False);all_due(case)
     items=listing(http,case);assert {x['payment']['payment_stage'] for x in items}=={'deposit','first','second'}
     for item in items:
         result=checked(send(http,item));calls=deliver(result['task_id']);assert len(calls)==1
-        request=calls[0];stage=item['payment']['payment_stage']
-        assert request.recipient.identity.value==(user if stage=='deposit' else group)
-        assert request.recipient.recipient_type.value==('user' if stage=='deposit' else 'group')
-        assert f"{item['payment']['remaining_amount_ntd']:,}" in json.loads(request.payload_json)['text']
+        request = calls[0]
+        assert request.recipient.identity.value == user
+        assert request.recipient.recipient_type.value == 'user'
+        assert request.message_kind.value == 'flex'
+        assert_overdue_card(json.loads(request.payload_json), case, item['payment'])
     assert len(tasks(case))==3
 
 
@@ -149,26 +167,37 @@ def test_concurrent_different_operations_queue_only_one_obligation_reminder(http
     assert not item['can_send'] and item['unavailable_reason']
 
 
-@pytest.mark.parametrize('change',['amount','date','stage','binding','group'])
+@pytest.mark.parametrize('change',['amount','date','stage','binding'])
 def test_provider_gate_never_sends_old_amount_date_stage_or_recipient(http,change):
     case,_,_=prepare(http);all_due(case)
-    stage='first' if change=='group' else 'deposit'
-    item=next(x for x in listing(http,case) if x['payment']['payment_stage']==stage)
+    item=next(x for x in listing(http,case) if x['payment']['payment_stage']=='deposit')
     work=checked(send(http,item));identity=item['payment']['obligation_identity']
     if change=='amount':write('UPDATE client_obligations SET amount_due_ntd=amount_due_ntd-1 WHERE obligation_identity=%s',(identity,))
     elif change=='date':write('UPDATE client_obligations SET due_date=%s WHERE obligation_identity=%s',(DAY,identity))
     elif change=='stage':write("UPDATE client_obligations SET obligation_type='adjustment' WHERE obligation_identity=%s",(identity,))
     elif change=='binding':write("UPDATE line_identity_role_bindings SET binding_status='revoked' WHERE line_user_id=(SELECT line_user_id FROM clients WHERE id=(SELECT client_id FROM orders WHERE case_no=%s))",(case,))
-    else:write('UPDATE line_order_group_bindings SET aggregate_version=aggregate_version+1 WHERE case_no=%s',(case,))
     assert deliver(work['task_id'])==[]
     assert tasks(case)[0]['processing_status']=='cancelled'
+
+
+def test_group_binding_change_keeps_queued_private_reminder_deliverable(http):
+    case, user, _ = prepare(http)
+    all_due(case)
+    item = next(row for row in listing(http, case) if row['payment']['payment_stage'] == 'first')
+    queued = checked(send(http, item))
+    write('UPDATE line_order_group_bindings SET aggregate_version=aggregate_version+1 WHERE case_no=%s', (case,))
+
+    request, = deliver(queued['task_id'])
+    assert request.recipient.recipient_type.value == 'user'
+    assert request.recipient.identity.value == user
+    assert tasks(case)[0]['processing_status'] == 'sent'
 
 
 def test_formal_bank_receipt_removes_only_deposit_todo_and_cancels_queued_notice(http):
     case,_,_=prepare(http);all_due(case)
     original=listing(http,case);item=next(x for x in original if x['payment']['payment_stage']=='deposit')
     work=checked(send(http,item))
-    support['existing']['h']['bank'](http,case,item['payment']['remaining_amount_ntd'],1)
+    bank(http,case,item['payment']['remaining_amount_ntd'],1)
     remaining=listing(http,case)
     assert {x['payment']['payment_stage'] for x in remaining}=={'first','second'}
     assert {x['payment']['payment_stage']:x['payment']['remaining_amount_ntd'] for x in remaining}=={
@@ -177,10 +206,10 @@ def test_formal_bank_receipt_removes_only_deposit_todo_and_cancels_queued_notice
     assert not deliver(work['task_id'])
 
 
-def test_missing_customer_or_group_retains_todo_without_fallback(http):
-    case,_,_=prepare(http,bound=False,group=False);all_due(case)
+def test_missing_customer_binding_retains_todo_without_group_fallback(http):
+    case,_,_=prepare(http,bound=False,group=True);all_due(case)
     items=listing(http,case);assert len(items)==3 and all(not x['can_send'] for x in items)
-    assert {x['unavailable_reason'] for x in items}=={'尚未綁定客戶 LINE','尚無可用案件群組'}
+    assert {x['unavailable_reason'] for x in items}=={'尚未綁定客戶 LINE'}
     for item in items:assert send(http,item).status_code==409
     assert not tasks(case)
 
@@ -188,7 +217,6 @@ def test_missing_customer_or_group_retains_todo_without_fallback(http):
 def test_formal_receipts_clear_first_then_second_without_mixing_balances(http):
     case,_,_=prepare(http);all_due(case)
     original={item['payment']['payment_stage']:item for item in listing(http,case)}
-    bank=support['existing']['h']['bank']
     bank(http,case,original['deposit']['payment']['remaining_amount_ntd'],1)
     bank(http,case,original['first']['payment']['remaining_amount_ntd'],2)
     remaining=listing(http,case)
@@ -257,7 +285,7 @@ def test_compact_case_future_queue_replay_history_success_time_and_actor(http):
     assert event['actor']=='admin:1'
     assert len(deliver(queued['task_id']))==1  # task-scoped fake, never actual LINE
     sent=next(row for row in checked(http.get(url)) if row['payment_stage']=='deposit')
-    assert sent['history'][0]['status']=='sent' and sent['history'][0]['sent_at']
+    assert sent['history'] == [] and sent['last_sent_at']
     assert compact_finance_image(case)==before
 
 
@@ -267,7 +295,7 @@ def test_compact_case_paid_snapshot_zero_readable_and_send_rejected(http):
     source=next(row for row in checked(http.get(url)) if row['payment_stage']=='deposit')
     payment=source['payment']; assert payment['remaining_amount_ntd']>0
     # Formal bank/receipt writer, not a fabricated balance or projection edit.
-    support['existing']['h']['bank'](http,case,payment['remaining_amount_ntd'],1)
+    bank(http,case,payment['remaining_amount_ntd'],1)
     before=compact_finance_image(case)
     paid=next(row for row in checked(http.get(url)) if row['payment_stage']=='deposit')
     assert paid['payment']['remaining_amount_ntd']==0 and not paid['can_send']
@@ -283,8 +311,13 @@ def test_compact_manual_plan_can_save_before_deposit_cas_replay_and_immutable(ht
     command={'scheme':'advance','expected_version':0}
     first=checked(http.post(url,json=command,headers={'Idempotency-Key':case+':plan1'}))
     assert first['applied_version']==1 and first['plan']['events'][0]['actor']=='admin_user_id:1'
-    second=checked(http.post(url,json={'scheme':'direct','expected_version':1},headers={'Idempotency-Key':case+':plan2'}))
-    assert second['plan']['version']==2
+    direct=http.post(url,json={'scheme':'direct','expected_version':1},headers={'Idempotency-Key':case+':plan2'})
+    assert direct.status_code==422
+    assert direct.json()['detail']['error']['code']=='direct_arrangement_confirmation_required'
+    assert checked(http.get(url))==first['plan']
+    assert compact_finance_image(case)==before
+    second=checked(http.post(url,json={'scheme':'split','expected_version':1},headers={'Idempotency-Key':case+':plan2'}))
+    assert second['applied_version']==2 and second['plan']['version']==2
     replay=checked(http.post(url,json=command,headers={'Idempotency-Key':case+':plan1'}))
     assert replay['applied_version']==1 and replay['plan']['version']==2
     assert http.post(url,json=command,headers={'Idempotency-Key':case+':stale'}).status_code==409
@@ -292,7 +325,7 @@ def test_compact_manual_plan_can_save_before_deposit_cas_replay_and_immutable(ht
     assert compact_finance_image(case)==before
     connection=mysql_adapter.get_connection()
     try:
-        for statement in ("UPDATE finance_case_subsidy_plan_events SET scheme='split' WHERE case_no=%s",
+        for statement in ("UPDATE finance_case_subsidy_plan_events SET scheme='split' WHERE case_no=%s AND scheme='advance'",
                           "DELETE FROM finance_case_subsidy_plan_events WHERE case_no=%s"):
             with pytest.raises(Exception,match='immutable'):
                 with connection.cursor() as cursor: cursor.execute(statement,(case,))

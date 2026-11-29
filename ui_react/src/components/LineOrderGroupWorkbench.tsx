@@ -6,6 +6,7 @@ import { staffDisplayLabel } from '../adapters/staff/staff_directory_adapter';
 import { useEffect, useId, useRef, useState, type FC } from 'react';
 import { RefreshCw, Search } from 'lucide-react';
 import { Drawer } from './Drawer';
+import { LineScopedNotificationStatus } from './LineNotificationWorkStatus';
 import { lineOrderGroupQueryClient, type LineOrderGroupWorkspaceClient } from '../api/line_order_groups/line_order_group_query_client';
 import { LineOrderGroupQueryError } from '../api/line_order_groups/line_order_group_query_errors';
 import type { LineOrderGroupStatus, LineOrderGroupWorkspacePage, LineOrderGroupWorkspaceRecord, LineOrderGroupWorkspaceEventPage } from '../api/line_order_groups/line_order_group_query_schemas';
@@ -14,6 +15,7 @@ import './LineOrderGroupWorkbench.css';
 
 interface Props {
   client?: LineOrderGroupWorkspaceClient;
+  initialCaseNo?: string;
   search: string;
   status: LineOrderGroupStatus | 'all';
   page: number;
@@ -28,13 +30,13 @@ const pending = <T,>(): QueryState<T> => ({ loading: true, value: null, error: n
 const states: LineOrderGroupStatus[] = ['attention', 'inviting', 'bound', 'active', 'unbound', 'replaced', 'released'];
 const memberLabels = { joined: '已加入', left: '已離開', pending: '尚未確認加入', unknown: '無法確認' };
 
-function queryError(error: unknown): string {
+function queryError(error: unknown, fallback: string): string {
   if (error instanceof LineOrderGroupQueryError) {
     if (error.status === 401) return '登入已失效，請重新登入後再試。';
     if (error.status === 403) return '目前帳號沒有查詢案件群組的權限。';
     if (error.status === 404) return '找不到此案件的案件群組，請重新整理清單。';
   }
-  return '案件群組資料讀取失敗，請稍後再試。';
+  return fallback;
 }
 function actionError(error: unknown): string {
   if (error instanceof LineOrderGroupQueryError) {
@@ -52,7 +54,7 @@ function Status({ value }: { value: LineOrderGroupStatus }) {
   return <span className={`order-group-status order-group-status-${value}`}>{lineOrderGroupStatusLabel(value)}</span>;
 }
 
-export const LineOrderGroupWorkbench: FC<Props> = ({ client = lineOrderGroupQueryClient, search, status, page, onSearchChange, onStatusChange, onPageChange }) => {
+export const LineOrderGroupWorkbench: FC<Props> = ({ client = lineOrderGroupQueryClient, initialCaseNo, search, status, page, onSearchChange, onStatusChange, onPageChange }) => {
   const [list, setList] = useState<QueryState<LineOrderGroupWorkspacePage>>(pending);
   const [reload, setReload] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
@@ -67,6 +69,21 @@ export const LineOrderGroupWorkbench: FC<Props> = ({ client = lineOrderGroupQuer
   const eventGeneration = useRef(0);
 
   useEffect(() => {
+    if (!initialCaseNo || !/^[A-Za-z0-9_-]{1,50}$/.test(initialCaseNo)) return;
+    const controller = new AbortController();
+    void client.workspaceDetail(initialCaseNo, { signal: controller.signal }).then(record => {
+      if (controller.signal.aborted) return;
+      if (record.case_no !== initialCaseNo) throw new Error('群組案件識別不一致。');
+      setSelected(current => current ?? record.case_no);
+    }).catch(error => {
+      if (!controller.signal.aborted) {
+        setActionFeedback({ kind: 'error', message: queryError(error, '目前無法定位通知的案件群組。') });
+      }
+    });
+    return () => controller.abort();
+  }, [client, initialCaseNo]);
+
+  useEffect(() => {
     const controller = new AbortController();
     const generation = ++listGeneration.current;
     setList(pending());
@@ -76,7 +93,7 @@ export const LineOrderGroupWorkbench: FC<Props> = ({ client = lineOrderGroupQuer
         if (page > Math.max(1, value.total_pages)) { onPageChange(Math.max(1, value.total_pages)); return; }
         setList({ loading: false, value, error: null });
       }).catch(error => {
-        if (!controller.signal.aborted && generation === listGeneration.current) setList({ loading: false, value: null, error: queryError(error) });
+        if (!controller.signal.aborted && generation === listGeneration.current) setList({ loading: false, value: null, error: queryError(error, '案件群組資料讀取失敗，請按上方「重新整理」。') });
       });
     }, 150);
     return () => { window.clearTimeout(timer); controller.abort(); };
@@ -92,7 +109,7 @@ export const LineOrderGroupWorkbench: FC<Props> = ({ client = lineOrderGroupQuer
       if (eventPage > Math.max(1, value.total_pages)) { setEventPage(Math.max(1, value.total_pages)); return; }
       setEvents({ loading: false, value, error: null });
     }).catch(error => {
-      if (!controller.signal.aborted && generation === eventGeneration.current) setEvents({ loading: false, value: null, error: queryError(error) });
+      if (!controller.signal.aborted && generation === eventGeneration.current) setEvents({ loading: false, value: null, error: queryError(error, '群組歷程讀取失敗，請按「重試歷程」。') });
     });
     return () => controller.abort();
   }, [client, selected, eventPage, eventReload]);
@@ -200,6 +217,9 @@ export const LineOrderGroupWorkbench: FC<Props> = ({ client = lineOrderGroupQuer
     </div>
     <Drawer isOpen={selected !== null} onClose={() => setSelected(null)} title={selected ? `案件 ${selected}` : '案件群組'} className="order-group-drawer" size="normal" closeLabel="關閉群組明細">
       {selected && <>
+        <LineScopedNotificationStatus caseNo={selected} revision={reload} />
+        <LineScopedNotificationStatus source="line_order_group_invitation" sourceIdentity={selected} revision={reload} />
+        <LineScopedNotificationStatus source="order_service_start_greeting" sourceIdentity={selected} revision={reload} />
         <section className="order-group-history">
           <h3>群組歷程</h3>
           {events.loading && <p role="status">正在載入群組歷程…</p>}

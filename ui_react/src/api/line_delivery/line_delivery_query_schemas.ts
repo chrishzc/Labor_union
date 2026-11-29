@@ -79,6 +79,7 @@ export const LineDeliveryDetailSchema = z.strictObject({
   task: LineDeliveryItemSchema,
   attempts: z.array(LineDeliveryAttemptSchema),
   retry_allowed: z.boolean().optional(),
+  candidate_case_no: z.string().min(1).nullable().optional(),
 });
 
 function envelope<T extends z.ZodTypeAny>(data: T) {

@@ -18,7 +18,7 @@ from subsystems.line.message_copy import validate_copy_content, copy_fields, app
 from subsystems.line.notification_policy import RETIRED_ADMIN_NOTIFICATION_EVENTS
 from subsystems.line.service_completion_notifications import RETIRED_SERVICE_COMPLETION_PUSH_EVENT_CODE
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Path as ApiPath
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, Path as ApiPath
 from pymysql.err import InterfaceError, OperationalError
 
 from api.dependencies.admin_auth import (
@@ -68,6 +68,7 @@ from subsystems.line.message_configuration import (
     LineMessageConfigurationError,
     validate_message_templates,
 )
+from subsystems.line.order_group_application import GROUP_OPERATOR_REPLY_COPY, render_group_operator_reply_copy
 from subsystems.line.notification_manual_replay_application import LineNotificationWarningSkipConflict
 from infrastructure.mysql.current_anomaly_issue_repository import CurrentIssueOwnerSnapshotUnavailable
 from infrastructure.mysql.line_notification_repository import LineNotificationManualReplayValidationError
@@ -125,8 +126,10 @@ def get_notification_rules(
 )
 def get_notification_rule_message_template(
     rule_id: str,
+    response: Response,
     principal: AdminPrincipal = Depends(require_line_configuration_reader),
 ):
+    response.headers["Cache-Control"] = "no-store"
     application = get_line_configuration_application()
     actor = admin_actor_context(principal)
     rule_snapshot = application.get(LineConfigurationKind.NOTIFICATION_RULES, actor)
@@ -171,6 +174,12 @@ def update_notification_rule_message_template(
             template["content"] = payload.content
         elif len(payload.content) > 5000:
             raise LineMessageConfigurationError("通知文案不可超過 5000 字。")
+        elif rule_id in GROUP_OPERATOR_REPLY_COPY:
+            from subsystems.line.message_preview_samples import group_operator_reply_sample_values
+            render_group_operator_reply_copy(
+                definition, rule_id, group_operator_reply_sample_values(rule_id), content=payload.content,
+            )
+            template["content"] = payload.content
         else:
             from subsystems.line.service_start_day import GREETING_COPY_KEYS, PAYMENT_COPY_VARIABLES, greeting_directions
             if rule_id == 'payment-first-reminder' and not all(variable in payload.content for variable in PAYMENT_COPY_VARIABLES):
@@ -245,7 +254,7 @@ def preview_notification_manual_replay(
         raise HTTPException(status_code=422, detail=str(error)) from error
     if result.get('unavailable_reason') == 'notification_source_history_expired':
         raise typed_http_error(409, 'conflict', 'notification_source_history_expired',
-            '原通知的六個月保存期限已過，不再提供原來源補送。新業務事件仍依目前資格處理。',
+            '原通知的完整內容已清除。新業務事件仍依目前資格處理。',
             'notification-manual-replay')
     return BaseResponse(data=PreviewLineNotificationManualReplayView.model_validate({key: result[key] for key in PreviewLineNotificationManualReplayView.model_fields}))
 
@@ -270,7 +279,8 @@ def apply_notification_manual_replay(
     except LineNotificationManualReplayValidationError as error:
         messages = {
             'notification_replay_in_progress':'原通知已有待完成的寄送工作，請查看寄送狀況。',
-            'notification_source_history_expired':'原通知的六個月保存期限已過，不再提供原來源補送。新業務事件仍依目前資格處理。',
+            'notification_replay_outcome_unconfirmed':'原通知的寄送結果尚未確認，請先核對結果。',
+            'notification_source_history_expired':'原通知的完整內容已清除。新業務事件仍依目前資格處理。',
             'recipient_unavailable':'收件對象尚不可用，請核對 LINE 綁定或案件群組。',
             'template_or_schedule_invalid':'通知內容或排程設定需要修正。',
             'notification_configuration_unavailable':'通知設定暫時無法完整核對，請稍後重試。',

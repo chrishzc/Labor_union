@@ -37,6 +37,7 @@ class ReminderSend(PaymentSnapshot):
 class LastReminderView(BaseModel):
     requested_at: datetime
     status: str
+    task_id: int | None = Field(default=None, gt=0)
 
 
 class ReminderItemView(BaseModel):
@@ -72,6 +73,7 @@ class CaseReminderView(BaseModel):
     unavailable_reason: str | None
     message: str | None
     history: list[ReminderHistoryView]
+    last_sent_at: datetime | None = None
 
 
 class ReminderPageView(BaseModel):

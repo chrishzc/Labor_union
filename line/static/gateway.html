@@ -9,7 +9,7 @@
     <meta property="og:description" content="請透過 LINE 開啟官方安全入口進行帳號綁定、服務登記或查詢。">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600&family=Noto+Sans+TC:wght@300;400;500;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600&family=Noto+Sans+TC:wght@300;400;500;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
     
     <style>
         :root {
@@ -182,6 +182,7 @@
     </div>
 
     <div id="actionsContainer"></div>
+    <p id="gatewayLoginStatus" class="pending-hint" role="status" hidden>正在確認 LINE 登入，可以先選擇身分及申請方式。</p>
     <div id="previewDestination" class="preview-destination" role="status"></div>
 
     <!-- 載入中遮罩 -->
@@ -256,6 +257,7 @@
     }
     let actions = [];
     let twoStep = false;
+    let navigationReady = false;
     let navigationPending = false;
     const registrationGroups = {
         citizen: {
@@ -281,19 +283,40 @@
         });
     }
 
+    async function initializeGatewayIdentity() {
+        const [response, liff] = await Promise.all([
+            fetch('/api/v1/line/identity/runtime-config'),
+            loadLiff(),
+        ]);
+        const result = await response.json();
+        const liffId = result.data?.liff_id;
+        if (!response.ok || !liffId) throw new Error('目前無法使用 LINE 登入。請回 LINE 官方帳號聊天室聯絡工會。');
+        await liff.init({ liffId });
+        return liff;
+    }
+
     async function initLiff() {
         if (!studioPreview && (targetPage === 'staff_leave_apply' || entryParam === 'staff_leave_apply')) {
             document.getElementById('loaderText').textContent = '請假登記已停用。請從案件群組的小幫手發起「雙方合意延期」。';
             return;
         }
         if (!studioPreview && (targetPage === 'matching_resume' || /^\/line-matching-resume(?:\?|$)/.test(directPath))) {
-            document.getElementById('loaderText').textContent = '履歷下載已退役。請向工會索取新版確認資訊。';
+            document.getElementById('loaderText').textContent = '這個連結已停止提供月嫂履歷下載。如需查看履歷，請回 LINE 聯絡工會。';
             return;
         }
+        const loginStatus = document.getElementById('gatewayLoginStatus');
+        const loader = document.getElementById('loaderOverlay');
+        const canShowChoices = !directPath && !flowPurpose && !flowId && !scheduleMode && !scheduleCaseNo
+            && (!targetPage || targetPage === 'gateway') && (!entryParam || entryParam === 'gateway');
         try {
             const studioPreviewMatch = (window.location?.pathname || '').match(/^(.*)\/api\/v1\/line\/identity\/studio-preview(?:\/|$)/);
             const studioApiPrefix = studioPreviewMatch ? studioPreviewMatch[1] : '';
-            const pageResponse = await fetch(`${studioApiPrefix}/api/config/liff/runtime?page=gateway`);
+            const runtimeRequest = fetch(`${studioApiPrefix}/api/config/liff/runtime?page=gateway`);
+            const identity = studioPreview ? null : initializeGatewayIdentity().then(
+                liff => ({liff}),
+                error => ({error}),
+            );
+            const pageResponse = await runtimeRequest;
             if (!pageResponse.ok) throw new Error('暫時無法開啟服務，請稍後再試。');
             const runtime = await pageResponse.json();
             const root = document.documentElement.style;
@@ -311,22 +334,22 @@
             if (studioPreview) {
                 document.body.classList.add('studio-preview');
                 renderActions();
-                document.getElementById('loaderOverlay').style.display = 'none';
+                loader.style.display = 'none';
                 return;
             }
-            const response = await fetch('/api/v1/line/identity/runtime-config');
-            const result = await response.json();
-            const liffId = result.data?.liff_id;
-            if (!response.ok || !liffId) throw new Error('LIFF 尚未完成設定，請聯絡工會人員。');
-            const liff = await loadLiff();
-            await liff.init({ liffId });
-            
+            if (canShowChoices) {
+                renderActions();
+                loader.style.display = 'none';
+                loginStatus.hidden = false;
+            }
+            const {liff, error} = await identity;
+            if (error) throw error;
             if (!liff.isLoggedIn()) {
                 liff.login({ redirectUri: window.location.href });
                 return;
             }
 
-            if (!liff.getIDToken()) throw new Error('無法取得 LINE 登入憑證，請確認 LIFF 已啟用 openid。');
+            if (!liff.getIDToken()) throw new Error('無法確認您的 LINE 身分。請關閉此頁，再從原本的 LINE 選單或訊息開啟。');
             if (flowPurpose === 'staff_web_profile') {
                 if (!webProfileStaff || !webProfileInteraction) throw new Error('這個連結打不開。請回到工會傳給你的 LINE 訊息，再點一次月嫂連結。');
                 const query = new URLSearchParams({ staff_id: webProfileStaff, interaction: webProfileInteraction });
@@ -352,7 +375,7 @@
                 navigateTo(`/line-staff-schedule?${scheduleQuery.toString()}`, false);
                 return;
             }
-            if (targetPaths[targetPage]) {
+            if (!canShowChoices && targetPaths[targetPage]) {
                 let destination = targetPaths[targetPage];
                 if (targetPage === 'staff_schedule' && (flowId || scheduleCaseNo || scheduleMode)) {
                     const extra = new URLSearchParams();
@@ -364,15 +387,29 @@
                 navigateTo(destination, false);
                 return;
             }
-            if (entryParam && targetPaths[entryParam]) {
+            if (!canShowChoices && entryParam && targetPaths[entryParam]) {
                 navigateTo(targetPaths[entryParam], false);
                 return;
             }
-            renderActions();
-            document.getElementById('loaderOverlay').style.display = 'none';
+            navigationReady = true;
+            loginStatus.hidden = true;
+            if (canShowChoices) {
+                for (const link of document.querySelectorAll('#actionsContainer a[data-navigation-path]')) {
+                    link.href = link.dataset.navigationPath;
+                    link.removeAttribute('aria-disabled');
+                }
+            } else {
+                renderActions();
+            }
+            loader.style.display = 'none';
         } catch (err) {
             console.error('LIFF Initialization failed', err);
-            document.getElementById('loaderText').textContent = err instanceof Error ? err.message : '載入失敗，請嘗試重新整理。';
+            const message = err instanceof Error ? err.message : '載入失敗，請嘗試重新整理。';
+            if (loginStatus.hidden === false) {
+                loginStatus.textContent = message;
+            } else {
+                document.getElementById('loaderText').textContent = message;
+            }
         }
     }
 
@@ -385,11 +422,14 @@
             return;
         }
 
-        const selected = registrationGroups[group];
+        const surveyStep = group === 'citizenSurvey';
+        const selected = registrationGroups[surveyStep ? 'citizen' : group];
         const heading = document.createElement('h2');
         heading.className = 'step-heading';
         heading.tabIndex = -1;
-        heading.textContent = selected ? selected.heading : '請選擇您的身分';
+        heading.textContent = surveyStep
+            ? '你填過工會的需求調查嗎？'
+            : selected?.heading || '請選擇您的身分';
         container.append(heading);
         if (!selected) {
             for (const [key, option] of Object.entries(registrationGroups)) {
@@ -401,9 +441,17 @@
                 container.append(choice);
             }
         } else {
-            for (const id of selected.actions) {
-                const action = actions.find(item => item.id === id);
-                if (action) container.append(createAction(action));
+            if (surveyStep) {
+                const binding = actions.find(action => action.id === 'registered_city');
+                container.append(
+                    createAction({label: '填過', path: binding.path}),
+                    createAction({label: '還沒填', path: '/line-registration?entry=survey_first'}),
+                );
+            } else {
+                for (const id of selected.actions) {
+                    const action = actions.find(item => item.id === id);
+                    if (action) container.append(createAction(action, id === 'registered_city'));
+                }
             }
             if (group === 'nonCitizen') {
                 const hint = document.createElement('p');
@@ -414,23 +462,31 @@
             const back = document.createElement('button');
             back.type = 'button';
             back.className = 'back-button';
-            back.textContent = '返回選擇身分';
-            back.addEventListener('click', () => renderActions(undefined, true));
+            back.textContent = surveyStep ? '返回上一步' : '返回選擇身分';
+            back.addEventListener('click', () => renderActions(surveyStep ? 'citizen' : undefined, true));
             container.append(back);
         }
         if (focusHeading) heading.focus();
     }
 
-    function createAction(action) {
-        const card = document.createElement(studioPreview ? 'button' : 'a');
-        if (studioPreview) card.type = 'button';
-        else card.href = action.path;
+    function createAction(action, opensSurveyStep = false) {
+        const card = document.createElement(studioPreview || opensSurveyStep ? 'button' : 'a');
+        if (studioPreview || opensSurveyStep) {
+            card.type = 'button';
+        } else if (navigationReady) {
+            card.href = action.path;
+        } else {
+            card.dataset.navigationPath = action.path;
+            card.setAttribute('aria-disabled', 'true');
+        }
         card.className = 'option-card';
         card.addEventListener('click', event => {
             event.preventDefault();
-            if (studioPreview) {
+            if (opensSurveyStep) {
+                renderActions('citizenSurvey', true);
+            } else if (studioPreview) {
                 document.getElementById('previewDestination').textContent = `目的地：${action.path}`;
-            } else {
+            } else if (navigationReady) {
                 navigateTo(action.path, action.path.startsWith('https://'));
             }
         });
@@ -444,10 +500,13 @@
         const title = document.createElement('span');
         title.className = 'option-title';
         title.textContent = action.label;
-        const description = document.createElement('span');
-        description.className = 'option-desc';
-        description.textContent = action.description;
-        card.append(title, description);
+        card.append(title);
+        if (!opensSurveyStep && action.description) {
+            const description = document.createElement('span');
+            description.className = 'option-desc';
+            description.textContent = action.description;
+            card.append(description);
+        }
         return card;
     }
 
@@ -469,7 +528,7 @@
         document.getElementById('loaderOverlay').style.display = 'none';
     });
 
-    window.onload = initLiff;
+    window.addEventListener('DOMContentLoaded', initLiff);
 </script>
 </body>
 </html>

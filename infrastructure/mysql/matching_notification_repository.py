@@ -689,6 +689,14 @@ class MySqlMatchingNotificationRepository:
 def _contact_state(plan, segments, responses, deliveries, manual_profiles=()):
     response_map = _response_map(responses)
     delivery_map = _delivery_map(deliveries)
+    confirmation_task_id = next(
+        (
+            row.get("delivery_task_id")
+            for row in deliveries
+            if row.get("segment_id") is None and row["notification_kind"] == "customer_profiles"
+        ),
+        None,
+    )
     contact_segments = tuple(
         _segment_contact(row, response_map, delivery_map) for row in segments
     )
@@ -707,6 +715,7 @@ def _contact_state(plan, segments, responses, deliveries, manual_profiles=()):
         _manual_profile_evidence(manual_profiles, segments),
         bool(plan.get("replacement_matching_open", False)),
         plan.get("matching_blocker"),
+        customer_confirmation_task_id=LineDeliveryTaskId(int(confirmation_task_id)) if confirmation_task_id is not None else None,
     )
 
 
@@ -1020,7 +1029,7 @@ AND staff_binding.line_user_id=st.line_user_id
 WHERE s.plan_id=%s AND st.status='active' AND COALESCE(lifecycle.lifecycle_state,'active')='active' ORDER BY s.segment_order"""
 _RESPONSES_SQL = """SELECT segment_id,response_type,response_value FROM
 matching_response_events WHERE plan_id=%s ORDER BY occurred_at_utc DESC,id DESC"""
-_DELIVERIES_SQL = """SELECT i.segment_id,i.notification_kind,t.processing_status
+_DELIVERIES_SQL = """SELECT i.segment_id,i.notification_kind,t.processing_status,t.id AS delivery_task_id
 FROM matching_notification_intents i JOIN line_delivery_tasks t ON t.id=i.delivery_task_id
 WHERE i.plan_id=%s ORDER BY i.created_at_utc DESC,i.id DESC"""
 _MANUAL_PROFILE_EVENTS_SQL = """SELECT e.id,e.plan_id,e.segment_id,
@@ -1144,8 +1153,9 @@ SELECT p.id AS plan_id,p.case_no,
 FROM matching_line_interactions interaction
 JOIN line_inbox_events inbox ON inbox.source_user_id=interaction.recipient_line_user_id
 AND inbox.event_type='postback'
-AND JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$.postback.data')) REGEXP '^matching:[A-Za-z0-9_-]+:accepted$'
-AND SHA2(SUBSTRING_INDEX(SUBSTRING_INDEX(JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$.postback.data')),':',2),':',-1),256)=interaction.token_hash
+AND (JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$._webhook_receipt.matching_accepted_token_sha256'))=interaction.token_hash
+OR (JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$.postback.data')) REGEXP '^matching:[A-Za-z0-9_-]+:accepted$'
+AND SHA2(SUBSTRING_INDEX(SUBSTRING_INDEX(JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$.postback.data')),':',2),':',-1),256)=interaction.token_hash))
 WHERE interaction.plan_id=p.id AND interaction.action_scope='customer_decision'
 AND interaction.interaction_status<>'revoked'
 ORDER BY inbox.id DESC LIMIT 1) AS response_failure,

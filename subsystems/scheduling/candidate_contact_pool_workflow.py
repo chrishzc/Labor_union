@@ -8,7 +8,7 @@ from domains.line.canonical_payload import canonical_line_payload_json
 
 import hashlib
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, Callable, Mapping
 
@@ -28,8 +28,8 @@ from infrastructure.mysql.matching_notification_repository import MySqlMatchingN
 from shared_kernel.clock import SystemBusinessClock
 from shared_kernel.fingerprints import fingerprint_payload
 from shared_kernel.identities import CorrelationId, IdempotencyKey
-from subsystems.line.table_image_contracts import TableDocument, candidate_information_document
-from subsystems.line.table_image_messages import DOCUMENTS_KEY, candidate_action_bubble, with_table_images
+from subsystems.line.table_image_contracts import candidate_information_document
+from subsystems.line.table_image_messages import candidate_action_bubble, with_table_images
 from subsystems.orders.order_information import CandidateInformationPreview
 from subsystems.scheduling.ports import unconfigured_connection_factory
 from subsystems.scheduling.matching_line_cards import candidate_contact_information_card
@@ -69,6 +69,7 @@ class CandidateInformationDelivery:
             "sent",
             "manually_confirmed",
             "retryable_failed",
+            "outcome_unknown",
             "failed",
             "cancelled",
         }:
@@ -155,15 +156,6 @@ class CandidateContactEventState:
 
 
 @dataclass(frozen=True, slots=True)
-class CandidateInformationChange:
-    document: str
-    section: str
-    field: str
-    before: str | None
-    after: str | None
-
-
-@dataclass(frozen=True, slots=True)
 class CandidateContactEntryState:
     id: int
     staff_id: int
@@ -177,7 +169,7 @@ class CandidateContactEntryState:
     information: CandidateInformationState
     latest_willingness_event_id: int | None = None
     staff_union_no: str | None = None
-    information_changes: tuple[CandidateInformationChange, ...] | None = None
+    line_recipient_ready: bool | None = None
 
     def __post_init__(self) -> None:
         _positive_int(self.id, "candidate_id")
@@ -417,12 +409,31 @@ def _add_candidates_in_transaction(
         pass
 
 
+def case_for_information_delivery(task_id: int, event_key: str) -> str | None:
+    connection = get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT pool.case_no FROM caregiver_candidate_contact_events event "
+                "JOIN caregiver_candidate_contact_pools pool ON pool.id=event.pool_id "
+                "JOIN caregiver_candidate_contact_entries entry "
+                "ON entry.id=event.candidate_id AND entry.pool_id=pool.id "
+                "WHERE event.event_key=%s AND event.event_type IN ('info_1_sent','info_2_sent','info_3_sent') "
+                "AND CAST(JSON_UNQUOTE(JSON_EXTRACT(event.payload,'$.line_task_id')) AS UNSIGNED)=%s "
+                "AND entry.active_marker=1",
+                (event_key, task_id),
+            )
+            row = cursor.fetchone()
+            return _required_text(row["case_no"], "case_no", 50) if isinstance(row, Mapping) else None
+    finally:
+        _close(connection)
+
+
 def query_pool(
     case_no: Any,
     *,
     connection: Any | None = None,
     for_update: bool = False,
-    compare_sent_information: bool = False,
 ) -> CandidateContactPoolState:
     """Read a typed pool; borrowed connections are never committed or closed."""
 
@@ -443,11 +454,25 @@ def query_pool(
         if not isinstance(pool, Mapping):
             return CandidateContactPoolState(pool_id=None, case_no=case_no, candidates=())
         pool_id = _positive_int(pool["id"], "pool_id")
-        cursor.execute("SELECT e.id, e.staff_id, e.service_start_date, e.service_end_date, e.status, e.created_at, s.name AS staff_name, s.union_no AS staff_union_no FROM caregiver_candidate_contact_entries e JOIN staff s ON s.id=e.staff_id WHERE e.pool_id=%s AND e.active_marker=1 ORDER BY e.id" + lock_clause, (pool_id,))
+        cursor.execute(
+            "SELECT e.id, e.staff_id, e.service_start_date, e.service_end_date, e.status, e.created_at, "
+            "s.name AS staff_name, s.union_no AS staff_union_no, EXISTS ("
+            "SELECT 1 FROM line_identity_role_bindings binding WHERE binding.subject_type='staff' "
+            "AND binding.subject_reference=CAST(s.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci "
+            "AND binding.binding_status='bound' AND binding.line_user_id=s.line_user_id "
+            "AND TRIM(binding.line_user_id) <> ''"
+            ") AS line_recipient_ready "
+            "FROM caregiver_candidate_contact_entries e JOIN staff s ON s.id=e.staff_id "
+            "WHERE e.pool_id=%s AND e.active_marker=1 ORDER BY e.id" + lock_clause,
+            (pool_id,),
+        )
         entries = [dict(row) for row in cursor.fetchall() or []]
         cursor.execute(
             "SELECT event.id,event.candidate_id,event.event_type,event.event_key,event.actor,event.payload,event.occurred_at,"
-            "task.processing_status AS current_delivery_status,task.sent_at_utc AS current_sent_at_utc "
+            "CASE WHEN task.processing_status='failed' AND (task.error_code='line_reply_outcome_uncertain' OR EXISTS ("
+            "SELECT 1 FROM line_delivery_attempt_events attempt WHERE attempt.task_id=task.id "
+            "AND attempt.provider_outcome_type IN ('timeout','unavailable'))) THEN 'outcome_unknown' "
+            "ELSE task.processing_status END AS current_delivery_status,task.sent_at_utc AS current_sent_at_utc "
             "FROM caregiver_candidate_contact_events event LEFT JOIN line_delivery_tasks task "
             "ON task.id=CAST(JSON_UNQUOTE(JSON_EXTRACT(event.payload,'$.line_task_id')) AS UNSIGNED) "
             "AND task.source_aggregate_identity=event.event_key "
@@ -502,17 +527,13 @@ def query_pool(
                     created_at=created_at,
                     staff_name=entry["staff_name"],
                     staff_union_no=entry.get("staff_union_no"),
+                    line_recipient_ready=bool(entry["line_recipient_ready"]) if "line_recipient_ready" in entry else None,
                     willingness=willingness,
                     reason=reason,
                     information=information,
                     latest_willingness_event_id=latest_willingness_event_id,
                 )
             )
-        if compare_sent_information:
-            repository = MySqlOrderInformationRepository(connection)
-            candidates = [replace(candidate, information_changes=_sent_information_changes(
-                cursor, repository, case_no, candidate.id, by_candidate.get(candidate.id, []),
-            )) for candidate in candidates]
         return CandidateContactPoolState(
             pool_id=pool_id,
             case_no=case_no,
@@ -1142,58 +1163,6 @@ def _record_willingness_in_transaction(
         pass
 
 
-def _sent_information_changes(cursor, repository, case_no, candidate_id, events):
-    sent = [event for event in events if event.get('current_delivery_status') == 'sent'
-            and _event_payload(event['payload']).get('information_package') is True]
-    if not sent:
-        return None
-    latest = max(sent, key=lambda event: (event.get('current_sent_at_utc') or event['occurred_at'], event['id']))
-    cursor.execute(
-        "SELECT payload_snapshot FROM line_delivery_tasks WHERE id=%s AND source_aggregate_identity=%s "
-        "AND source_aggregate_type='candidate_matching_willingness_card' AND processing_status='sent'",
-        (_event_payload(latest['payload']).get('line_task_id'), latest['event_key']),
-    )
-    row = cursor.fetchone()
-    try:
-        pictures = _event_payload(row['payload_snapshot']).get(DOCUMENTS_KEY) if row else None
-        if not pictures or len(pictures) != 3:
-            return None
-        before = tuple(TableDocument.from_mapping(picture['document']) for picture in pictures)
-        after = tuple(
-            candidate_information_document(case_no, kind, tuple((section.title, section.rows) for section in
-                repository.preview_candidate_information(case_no, candidate_id, kind, require_saved_dates=False).line_sections))
-            for kind in (1, 2, 3)
-        )
-    except (KeyError, TypeError, ValueError):
-        return None
-    return _compare_information_documents(before, after)
-
-
-def _compare_information_documents(before, after):
-    def fields(documents):
-        values = {}
-        for index, document in enumerate(documents):
-            occurrences = {}
-            for section in document.sections:
-                for row in section.rows:
-                    for label, value in zip(row[::2], row[1::2]):
-                        if label:
-                            key = (section.title, label)
-                            occurrences[key] = occurrences.get(key, 0) + 1
-                            values[(index, *key, occurrences[key])] = value
-        return values
-
-    previous = fields(before)
-    current = fields(after)
-    changes = []
-    for key in dict.fromkeys((*previous, *current)):
-        old, new = previous.get(key), current.get(key)
-        if old != new:
-            index, section, label, _ = key
-            changes.append(CandidateInformationChange(after[index].title, section, label, old, new))
-    return tuple(changes)
-
-
 def _candidate_projection(events: list[dict[str, Any]]):
     willingness, reason = "pending", None
     latest_willingness_event_id: int | None = None
@@ -1218,7 +1187,8 @@ def _candidate_projection(events: list[dict[str, Any]]):
         status = payload["delivery_status"]
         if event.get("current_delivery_status") is not None:
             status = {"pending": "queued", "processing": "pending", "sent": "sent",
-                      "retryable_failed": "retryable_failed", "failed": "failed", "cancelled": "cancelled"}[event["current_delivery_status"]]
+                      "retryable_failed": "retryable_failed", "failed": "failed", "cancelled": "cancelled",
+                      "outcome_unknown": "outcome_unknown"}[event["current_delivery_status"]]
         occurred_at = event.get("current_sent_at_utc") if status == "sent" else None
         info_dict: dict[str, Any] = {
             "status": status,

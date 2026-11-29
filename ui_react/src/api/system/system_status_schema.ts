@@ -11,6 +11,8 @@ export const PerformanceSnapshotSchema = z.object({
   p50_response_time_upper_bound_ms: z.number().int().min(0).nullable(),
   p95_response_time_upper_bound_ms: z.number().int().min(0).nullable(),
   maximum_response_time_ms: z.number().min(0).nullable(),
+  recent_error_count: z.number().int().min(0).optional(),
+  error_window_seconds: z.number().int().positive().optional(),
 });
 
 export type PerformanceSnapshot = z.infer<typeof PerformanceSnapshotSchema>;

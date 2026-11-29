@@ -204,12 +204,11 @@
       </div>
     </div>
     <div class="submit-panel">
-      <button id="send" type="submit" aria-describedby="submit-status">送出整張申請</button>
+      <button id="send" type="submit" aria-describedby="submit-status" disabled>送出整張申請</button>
       <p id="submit-status" class="help" role="status"></p>
     </div>
   </form>
 </main>
-<script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
 <script src="/static/staff_profile_web_photos.js"></script>
 <script>
 const profileLabels = {
@@ -556,7 +555,7 @@ function showReceipt(receipt) {
   form.reset();
   photoForm.clear();
   form.hidden = true;
-  show("申請 #" + receipt.id + "，" + applicationStatuses[receipt.status], "receipt");
+  show("申請 #" + receipt.id + "，" + applicationStatuses[receipt.status] + "。重新開啟此頁後，可在「我的申請紀錄」查看進度。", "receipt");
   window.scrollTo(0, 0);
 }
 
@@ -654,16 +653,31 @@ form.addEventListener("submit", async event => {
 
 recovery.addEventListener("click", recoverSubmission);
 
+function loadLiffSdk() {
+  if (typeof liff !== "undefined") return Promise.resolve(liff);
+  return new Promise(resolve => {
+    const script = document.createElement("script");
+    script.src = "https://static.line-scdn.net/liff/edge/2/sdk.js";
+    script.onload = () => resolve(window.liff);
+    script.onerror = () => resolve(null);
+    document.head.append(script);
+  });
+}
+
 async function init() {
   try {
     const flow = new URLSearchParams(location.search).get("flow_id") || "";
-    const response = await fetch("/api/v1/line/identity/runtime-config", { cache: "no-store" });
+    const [response, sdk] = await Promise.all([
+      fetch("/api/v1/line/identity/runtime-config", { cache: "no-store" }),
+      loadLiffSdk(),
+    ]);
     const { data } = await response.json();
     let token = "";
     if (data?.liff_id) {
-      await liff.init({ liffId: data.liff_id });
-      if (liff.isLoggedIn()) token = liff.getIDToken() || "";
-      else if (!flow) { liff.login({ redirectUri: location.href }); return; }
+      if (!sdk) throw new Error("無法載入 LINE 身分驗證。請從 LINE 圖文選單重新開啟。");
+      await sdk.init({ liffId: data.liff_id });
+      if (sdk.isLoggedIn()) token = sdk.getIDToken() || "";
+      else if (!flow) { sdk.login({ redirectUri: location.href }); return; }
     }
     if (!token && !flow) throw new Error("請從 LINE 圖文選單開啟此頁。");
     identity = token ? { line_id_token: token } : { flow_id: flow };
@@ -673,7 +687,7 @@ async function init() {
     } else {
       await loadForm();
     }
-  } catch (error) { show(error.message || "無法載入資料，請重新開啟。", "error"); }
+  } catch (error) { show(error.message || "無法開啟資料更新申請。請從 LINE 圖文選單重新開啟。", "error"); }
 }
 init();
 </script>

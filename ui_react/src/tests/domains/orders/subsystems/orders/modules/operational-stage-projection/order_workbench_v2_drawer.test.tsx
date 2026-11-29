@@ -610,8 +610,9 @@ describe('待辦看板 唯讀工作 Drawer', () => {
     }
   });
 
-  it('typed query 失敗時只在對應區顯示明確錯誤，仍保留正式 core-stage；返回後晚到 response 不會重開案件', async () => {
-    const row = timeline('CASE-STRICT', 'intake_validation');
+  it.each(['案件連結', '待辦清單'])('由%s進入時，typed query 失敗保留正式階段；返回後晚到的回應不會重開案件', async (entry) => {
+    const opensFromLink = entry === '案件連結';
+    const row = timeline('CASE-STRICT', opensFromLink ? 'intake_validation' : 'matching_pool');
     clientMocks.getCoreStageTimelines.mockImplementation(async (params: OrderCoreStageProjectionQueryParams) => (
       params.case_no_search === 'CASE-STRICT'
         ? page([row])
@@ -627,14 +628,19 @@ describe('待辦看板 唯讀工作 Drawer', () => {
       resolveAssignment = resolve;
     }));
 
-    window.history.replaceState(null, '', '#order-workbench-v2?case=CASE-STRICT');
+    if (opensFromLink) window.history.replaceState(null, '', '#order-workbench-v2?case=CASE-STRICT');
     render(<OrderWorkbenchV2Page />);
+    if (!opensFromLink) {
+      await screen.findByText('CASE-STRICT');
+      fireEvent.click(cardFor('CASE-STRICT'));
+    }
 
     const dialog = await screen.findByRole('region', { name: '案件 CASE-STRICT' });
     await within(dialog).findByText('嚴格解碼客戶');
     const caseContext = dialog.querySelector('.order-case-context');
     expect(caseContext).toHaveTextContent('約定服務開始日1999-01-01');
     expect(caseContext).toHaveTextContent('服務量20 日 · 每日 9 小時');
+    fireEvent.click(within(dialog).getByRole('button', { name: /確認客戶與服務需求/ }));
     expect(await within(dialog).findByRole('region', { name: '正式補件入口' })).toBeInTheDocument();
     expect(within(dialog).getByRole('button', { name: /確認客戶與服務需求/ })).toHaveAttribute('aria-current', 'page');
     expect(within(dialog).queryByRole('button', { name: '案件異動' })).not.toBeInTheDocument();

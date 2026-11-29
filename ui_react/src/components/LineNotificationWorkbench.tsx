@@ -7,7 +7,15 @@ import { useRef as useValidationRef } from 'react';
 import { useSaveValidation } from './useSaveValidation';
 import { useEffect, useId, useRef, useState, type FC } from 'react';
 import { ChevronDown, LayoutPanelTop, MessageSquare, RefreshCw, Search, ShieldCheck } from 'lucide-react';
-import { FLOW_MANAGED_NOTIFICATION_EVENTS as FLOW_MANAGED_EVENTS, FLOW_PREVIEW_ONLY_IDS, LINE_MESSAGE_FLOWS, messageStageOrder, type FlowJourneyId } from '../adapters/line_configuration/line_message_flow_adapter';
+import {
+  FLOW_MANAGED_NOTIFICATION_EVENTS as FLOW_MANAGED_EVENTS,
+  FLOW_PREVIEW_ONLY_IDS,
+  LINE_MESSAGE_FLOWS,
+  messageStageOrder,
+  ORDER_GROUP_BIND_REPLY_TEMPLATES,
+  ORDER_GROUP_INVITE_REPLY_TEMPLATES,
+  type FlowJourneyId,
+} from '../adapters/line_configuration/line_message_flow_adapter';
 import { LineMessagePreviewWorkspace } from './LineMessagePreviewWorkspace';
 import { LineCardCopyEditor, cardCopyFieldId, type CardCopyField } from './LineCardCopyEditor';
 import { lineMessagePreviewClient, type LineMessagePreviewClient, type PreviewDescriptor } from '../api/line_notification_rules/line_message_preview_client';
@@ -68,6 +76,9 @@ const BUILTIN_RECIPIENTS: Record<string, string> = {
   'card-candidate-information-3': '候選月嫂私人聊天室', 'card-caregiver-information': '正式媒合月嫂私人聊天室',
   'card-caregiver-information-2': '正式媒合月嫂私人聊天室',
   'group-invitation-customer': '客戶私人聊天室', 'group-invitation-staff': '月嫂私人聊天室',
+  ...Object.fromEntries(
+    [...ORDER_GROUP_BIND_REPLY_TEMPLATES, ...ORDER_GROUP_INVITE_REPLY_TEMPLATES].map(({ id }) => [id, '案件服務群組']),
+  ),
   'helper-menu-card': '案件服務群組', 'helper-menu-completed': '案件服務群組', 'helper-confirm-start-card': '案件服務群組',
   'helper-postponement-card': '案件服務群組', 'helper-guidelines-card': '案件服務群組',
 };
@@ -392,7 +403,7 @@ export const LineNotificationWorkbench: FC<LineNotificationWorkbenchProps> = ({
           <h3 ref={sidebarHeading} tabIndex={-1} className="notification-sidebar-heading">LINE 流程圖</h3>
           <label className="notification-search"><span className="sr-only">搜尋通知名稱或內容</span><Search aria-hidden="true" /><input type="search" value={search} maxLength={100} placeholder="搜尋訊息名稱或內容" onChange={event => onSearchChange(event.target.value)} /></label>
           {sidebarLoading ? <p className="notification-feedback" role="status">正在載入通知內容…</p>
-            : query && !allEntries.some(matchesSearch) ? <p className="notification-help" role="status">沒有符合條件的通知</p>
+            : query && !allEntries.some(matchesSearch) ? <p className="notification-help" role="status">沒有符合條件的通知。請調整搜尋文字。</p>
             : <div className="notification-sidebar-journeys">{sidebar.map(group => {
               if (query && !group.stages.some(stage => stage.entries.some(matchesSearch))) return null;
               const groupOpen = Boolean(query) || expandedGroup === group.id;

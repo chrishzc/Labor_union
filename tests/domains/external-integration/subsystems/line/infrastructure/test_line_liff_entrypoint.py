@@ -3,9 +3,11 @@ File: test_line_liff_entrypoint.py
 Description: 驗證 LIFF 身分入口、Rich Menu 導向與月嫂自助服務靜態契約。
 """
 
+from contextlib import closing
 import json
 from pathlib import Path
 import subprocess
+from urllib.parse import urlsplit
 
 import pytest
 from fastapi import HTTPException
@@ -46,7 +48,7 @@ def test_identity_page_reads_flow_context_after_liff_initialization() -> None:
     source = (ROOT / "line" / "static" / "identity.html").read_text(encoding="utf-8")
     initialize_source = source.split("async function initialize()", 1)[1]
 
-    initialization = initialize_source.index("await liff.init")
+    initialization = initialize_source.index("await sdk.init")
     context_read = initialize_source.index("readIdentityFlowContext()")
 
     assert initialization < context_read
@@ -197,6 +199,87 @@ def test_gateway_and_mobile_admin_use_canonical_liff_config_without_url_identity
     assert "/api/line/config" not in mobile_admin
 
 
+@pytest.mark.parametrize(("path", "shell"), [
+    ("/line-identity?target=staff_verification", "#form"),
+    ("/line-mobile-admin", "#authLoading"),
+    ("/line-deposit-payment?case_no=synthetic", "#status"),
+    ("/line-staff-orders", "#keyword"),
+    ("/line-staff-schedule", "#pageMainHeading"),
+    ("/line-staff-payout", "#monthInput"),
+    ("/line-staff-profile-update", "h1"),
+    ("/line-staff-web-profile?staff_id=1&interaction=synthetic", "#status"),
+])
+def test_liff_shows_shell_and_starts_config_and_sdk_before_requesting_protected_data(path, shell):
+    from fastapi import FastAPI
+    from fastapi.staticfiles import StaticFiles
+    from fastapi.testclient import TestClient
+    from playwright.sync_api import expect, sync_playwright
+
+    from api.routes import line_deposit_payment, line_mobile_admin
+
+    pages = FastAPI()
+    for router in (line_identity.page_router, line_deposit_payment.page_router, line_mobile_admin.page_router):
+        pages.include_router(router)
+    pages.mount("/static", StaticFiles(directory=ROOT / "line/static"))
+    origin = "https://liff.example.test"
+    sdk_url = "https://static.line-scdn.net/liff/edge/2/sdk.js"
+    config_url = origin + "/api/v1/line/identity/runtime-config"
+    stalled = {}
+    protected_requests = []
+    sdk = """
+        window.liff = {
+            async init() {},
+            isLoggedIn: () => true,
+            getIDToken: () => { window.checkedToken = true; return window.testIdToken || ''; }
+        };
+    """
+
+    def respond(route):
+        url = route.request.url
+        pathname = urlsplit(url).path
+        if url in {config_url, sdk_url}:
+            stalled[url] = route
+        elif url == origin + path or (url.startswith(origin + "/") and pathname.startswith("/static/")):
+            result = client.get(path if url == origin + path else pathname)
+            route.fulfill(status=result.status_code, body=result.content, content_type=result.headers["content-type"])
+        elif url.startswith(origin + "/api/"):
+            protected_requests.append(pathname)
+            data = {"flow_id": "synthetic-flow"} if pathname.endswith("/flow/open") else {"status": "not_found"}
+            route.fulfill(json={"data": data})
+        else:
+            route.abort()
+
+    with TestClient(pages) as client, sync_playwright() as playwright, closing(playwright.chromium.launch()) as browser:
+        page = browser.new_page()
+        page.route("**/*", respond)
+        with page.expect_request(config_url), page.expect_request(sdk_url):
+            page.goto(origin + path, wait_until="domcontentloaded")
+        expect(page.locator(shell)).to_be_visible()
+        early_form = shell == "#form"
+        if early_form:
+            page.locator("#name").fill("合成月嫂")
+            expect(page.locator("#form button[type=submit]")).to_be_disabled()
+            page.locator("#form").dispatch_event("submit")
+        assert protected_requests == []
+
+        stalled[config_url].fulfill(json={"data": {"liff_id": "synthetic-liff"}})
+        stalled[sdk_url].fulfill(body=sdk, content_type="application/javascript")
+        page.wait_for_function("window.checkedToken")
+        assert protected_requests == []
+        if early_form:
+            expect(page.locator("#form button[type=submit]")).to_be_disabled()
+            page.add_init_script("window.testIdToken = 'synthetic-token'")
+            stalled.clear()
+            with page.expect_request(config_url), page.expect_request(sdk_url):
+                page.reload(wait_until="domcontentloaded")
+            page.locator("#name").fill("合成月嫂")
+            stalled[config_url].fulfill(json={"data": {"liff_id": "synthetic-liff"}})
+            stalled[sdk_url].fulfill(body=sdk, content_type="application/javascript")
+            expect(page.locator("#form button[type=submit]")).to_be_enabled()
+            expect(page.locator("#name")).to_have_value("合成月嫂")
+            assert "/api/v1/line/identity/flow/open" in protected_requests
+
+
 def test_identity_page_routes_mobile_admin_targets_without_opening_staff_flow() -> None:
     source = (ROOT / "line" / "static" / "identity.html").read_text(encoding="utf-8")
     mobile_admin_route = source.split("function requestedMobileAdminPage()", 1)[1].split(
@@ -279,7 +362,7 @@ def test_staff_schedule_page_uses_mutual_postponement_without_legacy_leave_submi
     assert 'liff.login({redirectUri: redirect.toString()})' in source
 
 
-@pytest.mark.parametrize("fail_send", [False, True], ids=["one-tap", "retry-same-message"])
+@pytest.mark.parametrize("fail_send", [False, True], ids=["one-tap", "read-original-after-ambiguous-send"])
 def test_staff_schedule_postpone_can_send_revised_proposal_from_same_page(fail_send: bool) -> None:
     source = (ROOT / "line/static/staff_schedule.html").read_text(encoding="utf-8")
     script = source.split("<script>", 1)[1].split(
@@ -293,8 +376,8 @@ const node = () => ({ style: {}, append() {}, appendChild() {}, replaceChildren(
 const messages = [];
 let lineContext = 'external';
 let writeScope = true;
-const expectRetry = FAIL_SEND;
-let failSend = expectRetry;
+let failSend = FAIL_SEND;
+const storage = new Map();
 const context = vm.createContext({
   document: {
     createElement: node,
@@ -303,7 +386,12 @@ const context = vm.createContext({
       return nodes.get(id);
     },
   },
-  AbortController, crypto,
+  AbortController, crypto, setTimeout, clearTimeout,
+  sessionStorage: {
+    getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
+    removeItem: key => storage.delete(key),
+  },
   liff: {
     isInClient: () => lineContext !== 'external',
     getContext: () => ({type: lineContext, scope: writeScope ? ['chat_message.write'] : []}),
@@ -318,6 +406,7 @@ const context = vm.createContext({
 const evaluate = (script) => vm.runInContext(script, context);
 evaluate(SOURCE);
 evaluate(`
+  focusCaseNo = 'TEST';
   postponeCase = {case_no: 'TEST', assignment_id: 12, service_dates: ['2027-01-05', '2027-01-08']};
   requirePostponeGroupReply = true;
   postponeSelectedDates = new Set(postponeCase.service_dates);
@@ -326,8 +415,15 @@ evaluate(`
   let closeCount = 0;
   closeLiffWindow = () => { closeCount++; };
   const calls = [];
-  leaveResultPost = (path, payload, signal) =>
-    new Promise((resolve, reject) => calls.push({path, payload, signal, resolve, reject}));
+  const statusCalls = [];
+  let groupReceived = ${!failSend};
+  leaveResultPost = (path, payload, signal) => {
+    if (path === 'proposal-status') {
+      statusCalls.push(payload);
+      return Promise.resolve({status: groupReceived ? 'group_received' : 'draft_saved', ...payload});
+    }
+    return new Promise((resolve, reject) => calls.push({path, payload, signal, resolve, reject}));
+  };
   handlePostponeDateClick('2027-01-06');
 `);
 const settle = () => new Promise(setImmediate);
@@ -381,23 +477,39 @@ const settle = () => new Promise(setImmediate);
   evaluate("calls[2].resolve({conflict: false, case_no: 'TEST', assignment_id: 12, group_message: '延期提案通知'})");
   await settle();
   assert.deepEqual(messages, ['延期提案通知']);
-  if (expectRetry) {
+  const originalStatusQuery = JSON.parse(evaluate('JSON.stringify(statusCalls[0])'));
+  assert.deepEqual(originalStatusQuery, {
+    case_no: 'TEST', assignment_id: 12, idempotency_key: evaluate('calls[2].payload.idempotency_key'),
+  });
+  if (failSend) {
     assert.equal(nodes.get('postponeSubmitBtn').disabled, false);
-    assert.equal(nodes.get('postponeSubmitBtn').textContent, '重試送出延期申請');
+    assert.equal(nodes.get('postponeSubmitBtn').textContent, '查詢原提案');
+    assert.equal(nodes.get('postponeReturnToGroup').hidden, true);
     assert.equal(evaluate('closeCount'), 0);
-    assert.equal(nodes.get('postponeActionNotice').textContent, '日期已儲存，LINE 尚未確認送出。請重試送出同一筆申請。');
+    assert.match(nodes.get('postponeActionNotice').textContent, /還不確定.*查詢原提案.*不要再送一次/);
+    assert.deepEqual(JSON.parse(storage.get('line-postpone-awaiting-group:TEST')), {
+      assignment_id: 12, idempotency_key: originalStatusQuery.idempotency_key,
+    });
     evaluate("handlePostponeDateClick('2027-01-07')");
     assert.equal(evaluate("postponeSelectedDates.has('2027-01-07')"), true);
 
-    failSend = false;
     await evaluate('Promise.all([submitPostponeProposal(), submitPostponeProposal()])');
-    assert.deepEqual(messages, ['延期提案通知', '延期提案通知']);
+    assert.equal(nodes.get('postponeSubmitBtn').textContent, '查詢原提案');
+    assert.match(nodes.get('postponeActionNotice').textContent, /還不確定/);
+    evaluate('groupReceived = true');
+    await evaluate('submitPostponeProposal()');
+    assert.deepEqual(JSON.parse(evaluate('JSON.stringify(statusCalls)')), [
+      originalStatusQuery, originalStatusQuery, originalStatusQuery,
+    ]);
+    assert.deepEqual(messages, ['延期提案通知']);
+    failSend = false;
   }
+  assert.equal(storage.size, 0);
   assert.equal(evaluate('calls.map(call => call.path).join()'), 'preview,preview,propose');
   assert.equal(evaluate('closeCount'), 0);
   assert.equal(nodes.get('postponeSubmitBtn').disabled, true);
   assert.equal(nodes.get('postponeReturnToGroup').hidden, false);
-  assert.equal(nodes.get('postponeActionNotice').textContent, '延期申請已送出。可繼續調整日期，或回群組查看確認卡。');
+  assert.equal(nodes.get('postponeActionNotice').textContent, '延期提案已送到 LINE 群組。請回群組查看。客戶同意後，班表才會改。');
   assert.equal(evaluate("postponeSelectedDates.has('2027-01-07')"), true);
   await evaluate('submitPostponeProposal()');
   evaluate("handlePostponeDateClick('2027-01-07'); handlePostponeDateClick('2027-01-07');");
@@ -419,7 +531,7 @@ const settle = () => new Promise(setImmediate);
   assert.equal(evaluate('closeCount'), 0);
 
   evaluate("handlePostponeDateClick('2027-01-09'); handlePostponeDateClick('2027-01-10');");
-  const staleCode = expectRetry ? 'leave_result_forbidden' : 'leave_result_dates_changed';
+  const staleCode = FAIL_SEND ? 'leave_result_forbidden' : 'leave_result_dates_changed';
   evaluate(`calls[5].reject({httpStatus: 409, code: '${staleCode}'})`);
   await settle();
   assert.equal(nodes.get('postponeSubmitBtn').disabled, true);
@@ -444,7 +556,7 @@ const settle = () => new Promise(setImmediate);
   await settle();
   assert.equal(evaluate('closeCount'), 0);
   assert.equal(messages.at(-1), '舊入口的新提案');
-  assert.equal(nodes.get('postponeActionNotice').textContent, '延期申請已送出。可繼續調整日期，或回群組查看確認卡。');
+  assert.match(nodes.get('postponeActionNotice').textContent, /延期提案已送到 LINE 群組/);
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 """.replace("FAIL_SEND", json.dumps(fail_send)).replace("SOURCE", json.dumps(script))
     subprocess.run(["node"], input=runner, text=True, encoding="utf-8", check=True, timeout=10)
@@ -516,6 +628,7 @@ def test_postponement_page_switches_formal_assignments_before_submit() -> None:
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const nodes = new Map();
+const storage = new Map();
 const node = () => ({
   style: {},
   append() {},
@@ -523,7 +636,12 @@ const node = () => ({
   replaceChildren(...children) { this.children = children; },
 });
 const context = vm.createContext({
-  AbortController, crypto,
+  AbortController, crypto, setTimeout, clearTimeout,
+  sessionStorage: {
+    getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
+    removeItem: key => storage.delete(key),
+  },
   document: {
     createElement: node,
     getElementById(id) {
@@ -552,9 +670,14 @@ evaluate(`
     {case_no: 'TEST-ORDER', assignment_id: 27, service_dates: ['2027-01-12']},
   ];
   const calls = [];
-  leaveResultPost = (path, payload, signal) => path === 'cases'
-    ? Promise.resolve({items: assignments})
-    : new Promise(resolve => calls.push({path, payload, signal, resolve}));
+  leaveResultPost = (path, payload, signal) => {
+    if (path === 'cases') return Promise.resolve({items: assignments});
+    if (path === 'proposal-status') {
+      calls.push({path, payload, signal});
+      return Promise.resolve({status: 'group_received', ...payload});
+    }
+    return new Promise(resolve => calls.push({path, payload, signal, resolve}));
+  };
 `);
 const settle = () => new Promise(setImmediate);
 
@@ -590,6 +713,9 @@ const settle = () => new Promise(setImmediate);
   assert.equal(evaluate('calls[2].payload.assignment_id'), 27);
   evaluate("calls[2].resolve({conflict: false, case_no: 'TEST-ORDER', assignment_id: 27, group_message: '延期提案'})");
   await settle();
+  assert.equal(evaluate('calls[3].path'), 'proposal-status');
+  assert.equal(evaluate('calls[3].payload.assignment_id'), 27);
+  assert.equal(evaluate('calls[3].payload.idempotency_key'), evaluate('calls[2].payload.idempotency_key'));
   assert.equal(selector.disabled, false);
   assert.equal(nodes.get('postponeReturnToGroup').hidden, false);
 
@@ -653,7 +779,9 @@ def test_active_liff_pages_offer_manual_reauthentication_without_url_identity() 
 def test_line_bind_page_route_serves_bind_html() -> None:
     response = line_identity.bind_page()
     assert response.status_code == 200
-    assert response.path.name == "bind.html"
+    assert response.media_type == "text/html"
+    assert b'id="bindForm"' in response.body
+    assert b"function startIdentityReviewStatus(" in response.body
 
 
 def test_line_profile_pages_are_retired_and_not_routed() -> None:
@@ -953,6 +1081,14 @@ def test_all_active_liff_pages_reference_existing_routes_and_static_assets() -> 
         base_prefixes = {ref for _, ref in base_var_re.findall(text)}
         for _, ref in literal_re.findall(text):
             if ref.endswith("/static/") or ref.endswith("/api/"):
+                continue
+            if ref == "/api/v1/line/mobile-admin/notification-task-actions/${command}":
+                commands = re.search(r"const command = customerBinding \? '([^']+)' : '([^']+)';", text)
+                assert commands is not None, f"{asset.name}: cannot resolve {ref}"
+                for command in commands.groups():
+                    concrete_ref = ref.replace("${command}", command)
+                    if not _route_exists(concrete_ref):
+                        missing.append(f"{asset.name}: {concrete_ref}")
                 continue
             if not _route_exists(ref, allow_prefix=(ref in base_prefixes)):
                 missing.append(f"{asset.name}: {ref}")

@@ -7,7 +7,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { LineNotificationRulesCatalog } from '../api/line_configuration/line_configuration_query_schemas';
 import type { LineNotificationRulesMutationClient } from '../api/line_notification_rules/line_notification_rules_mutation_client';
-import type { LineNotificationTemplateClient } from '../api/line_notification_rules/line_notification_template_client';
+import type { LineNotificationTemplateClient, LineNotificationTemplateData } from '../api/line_notification_rules/line_notification_template_client';
 import { LineNotificationRulesMutationError } from '../api/line_notification_rules/line_notification_rules_mutation_errors';
 import { LineNotificationRulesMutationPanel } from '../components/LineNotificationRulesMutationPanel';
 import { useState } from 'react';
@@ -121,7 +121,7 @@ describe('LINE 精簡流程圖與正式訊息定位', () => {
     await findFlowMessage('編輯訂金確認通知內容');
     expect(vi.mocked(templates.get).mock.calls.map(([id]) => id)).toEqual(['deposit_notice']);
     fireEvent.change(screen.getByRole('searchbox', { name: '搜尋通知名稱或內容' }), { target: { value: '告警' } });
-    expect(await screen.findByText('沒有符合條件的通知')).toBeInTheDocument();
+    expect(await screen.findByText('沒有符合條件的通知。請調整搜尋文字。')).toBeInTheDocument();
   });
 
 
@@ -720,34 +720,54 @@ function contentWorkbench(catalog: LineNotificationRulesCatalog = CATALOG) {
 
 describe('通知內容統一工作區', () => {
   const paymentMessages = [
-    ['deposit-reminder', '訂金繳費提醒卡'],
-    ['payment-first-reminder', '第一期繳款提醒'],
-    ['payment-first-greeting', '第一期結清問候'],
-    ['payment-second-reminder', '第二期到期提醒'],
-    ['payment-overdue-deposit', '訂金逾期提醒'],
-    ['payment-overdue-first', '第一期款逾期提醒'],
-    ['payment-overdue-second', '第二期款逾期提醒'],
-  ];
+    ['deposit-reminder', '訂金繳費提醒卡', 'flex'],
+    ['payment-first-reminder', '第一期繳款提醒', 'text'],
+    ['payment-first-greeting', '第一期結清問候', 'text'],
+    ['payment-second-reminder', '第二期到期提醒', 'flex'],
+    ['payment-overdue-deposit', '訂金逾期提醒', 'flex'],
+    ['payment-overdue-first', '第一期款逾期提醒', 'flex'],
+    ['payment-overdue-second', '第二期款逾期提醒', 'flex'],
+  ] as const;
   const retiredReceiptDescriptors = [
     { id: 'deposit-settled', name: '訂金已確認入帳卡', template_id: null, format: 'flex' as const, requires_case: false, requires_staff: false, builtin: true, allows_draft: false },
     { id: 'payment-first-settled', name: '第一期款已確認入帳通知', template_id: null, format: 'text' as const, requires_case: false, requires_staff: false, builtin: true, allows_draft: false },
     { id: 'retired-second-receipt', name: '第二期款已入帳通知', template_id: 'LINE-SECOND-PAYMENT-SETTLED-TEXT-V1', format: 'text' as const, requires_case: false, requires_staff: false, builtin: false, allows_draft: false },
   ];
-  const paymentDescriptors = paymentMessages.map(([id, name]) => ({ id, name, template_id: null, format: id==='deposit-reminder' ? 'flex' as const : 'text' as const, requires_case: false, requires_staff: false, builtin: true, allows_draft: false }));
+  const paymentDescriptors = paymentMessages.map(([id, name, format]) => ({ id, name, template_id: null, format, requires_case: false, requires_staff: false, builtin: true, allows_draft: false }));
 
-  it.each(paymentMessages)('通知與發送內的帳務範本 %s 沿原版本化 writer 儲存', async (id) => {
+  it.each(paymentMessages)('通知與發送內的帳務範本 %s 沿原版本化 writer 儲存', async (id, name, format) => {
     const clients = flowWorkbench();
-    vi.mocked(clients.templates.update).mockResolvedValue({rule_id:id,template_id:'LINE-COPY-'+id,name:'逾期提醒',content:'請協助確認本期款項 {case_no}',revision:20,variables:['case_no'],sample_preview:'公版範例'});
+    const original = '案件 {case_no} 的原通知內容。';
+    const revised = '請協助確認本期款項 {case_no}';
+    const bodyId = 'contents/body/contents/0/text';
+    const buttonId = 'contents/footer/contents/0/action/label';
+    const cardCopy = { [bodyId]: original, [buttonId]: '已經匯款' };
+    const fields: LineNotificationTemplateData['fields'] = format === 'flex' ? [
+      { id: bodyId, label: '說明內容', content: original, max_length: 5000, kind: 'body' },
+      { id: buttonId, label: '按鈕名稱', content: cardCopy[buttonId], max_length: 20, kind: 'button' },
+    ] : undefined;
+    let template: LineNotificationTemplateData = {
+      rule_id: id, template_id: 'LINE-COPY-' + id, name, revision: 19,
+      content: format === 'flex' ? JSON.stringify(cardCopy) : original,
+      variables: ['case_no'], sample_preview: '公版範例', fields,
+    };
+    const getOriginal = vi.mocked(clients.templates.get).getMockImplementation()!;
+    vi.mocked(clients.templates.get).mockImplementation(async (key, options) => key === id ? template : getOriginal(key, options));
+    vi.mocked(clients.templates.update).mockImplementation(async (_key, payload) => {
+      template = { ...template, content: payload.content, revision: 20 };
+      return template;
+    });
     const descriptors = await clients.previews.catalog();
     vi.spyOn(lineMessagePreviewClient, 'catalog').mockResolvedValue([...descriptors.filter(row=>!paymentMessages.some(([key])=>key===row.id)), ...paymentDescriptors, ...retiredReceiptDescriptors]);
     vi.spyOn(lineMessagePreviewClient, 'render').mockImplementation(clients.previews.render);
     window.history.replaceState(null, '', '#line-notifications?tab=push_queue&category=accounting&message='+id);
     render(<UnsavedChangesProvider><LineManagementPage scope="notifications" lineConfiguration={clients.configuration} notificationTemplateClient={clients.templates} /></UnsavedChangesProvider>);
-    const field = await screen.findByRole('textbox', {name:'通知內容'});
+    const workspace = within(await screen.findByRole('region', { name: '通知內容設定' }));
+    const field = await workspace.findByRole('textbox', { name: format === 'flex' ? '說明內容' : '通知內容' });
     const sidebar = screen.getByRole('region', { name: 'LINE 流程圖' });
     expect(within(sidebar).getByRole('button', { name: '媒合到服務' })).toHaveAttribute('aria-expanded', 'true');
     expect(within(sidebar).getByRole('button', { pressed: true })).toHaveAttribute('data-notification-id', id);
-    expect(screen.getByRole('heading',{name:'通知與發送'})).toBeInTheDocument();
+    expect(workspace.getByRole('heading', { name: '通知與發送' })).toBeInTheDocument();
     expect(screen.queryByRole('button',{name:'發送設定'})).not.toBeInTheDocument();
     expect(clients.configuration.getNotificationRules).toHaveBeenCalledTimes(1);
     expect(clients.templates.get).toHaveBeenCalledWith(id, expect.any(Object));
@@ -755,9 +775,12 @@ describe('通知內容統一工作區', () => {
     for (const item of retiredReceiptDescriptors) {
       expect(screen.queryByRole('button', { name: new RegExp(item.name) })).not.toBeInTheDocument();
     }
-    fireEvent.change(field, {target:{value:'請協助確認本期款項 {case_no}'}});
-    fireEvent.click(screen.getByRole('button',{name:'儲存內容'}));
-    await waitFor(()=>expect(clients.templates.update).toHaveBeenCalledExactlyOnceWith(id, {content:'請協助確認本期款項 {case_no}',expected_revision:19},expect.any(Object)));
+    fireEvent.change(field, { target: { value: revised } });
+    fireEvent.click(workspace.getByRole('button', { name: '儲存內容' }));
+    await waitFor(() => expect(clients.templates.update).toHaveBeenCalledExactlyOnceWith(id, {
+      content: format === 'flex' ? JSON.stringify({ ...cardCopy, [bodyId]: revised }) : revised,
+      expected_revision: 19,
+    }, expect.any(Object)));
     await screen.findByText('通知內容已儲存。');
     expect(clients.previews.subjects).not.toHaveBeenCalled();
   });

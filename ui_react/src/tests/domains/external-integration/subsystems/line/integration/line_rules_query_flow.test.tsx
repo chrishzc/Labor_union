@@ -29,27 +29,30 @@ function response(data: unknown): Response {
 }
 
 describe('LINE 通知工作台接線', () => {
-  it('進入工作台只查一次規則，以已載入規則的文案產生手機預覽', async () => {
+  it('每次開啟工作台都以當前正式文案重新產生手機預覽', async () => {
     sessionClient.setSession('synthetic-line-rules-session', { id: 7, username: 'line-rules-test', display_name: '測試管理員', role: 'admin' });
+    const storageWrites = vi.spyOn(Storage.prototype, 'setItem');
     const catalogPath = '/api/v1/line/message-previews/catalog';
     const templatePath = '/api/v1/line/notification-rules/deposit_notice/message-template';
     const previewPath = '/api/v1/line/message-previews/preview';
+    let savedCopy = '訂金確認通知';
     const fetchSpy = vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
       switch (String(input)) {
         case catalogPath:
           return response([{ id: 'deposit_notice', template_id: 'deposit_message', name: '訂金確認', format: 'text', requires_case: false, requires_staff: false, builtin: false, allows_draft: true }]);
         case templatePath:
           return response({ rule_id: 'deposit_notice', template_id: 'deposit_message', name: '訂金確認',
-            content: '訂金確認通知', revision: 1, variables: [], sample_preview: '訂金確認通知' });
+            content: savedCopy, revision: 1, variables: [], sample_preview: savedCopy });
         case previewPath:
-          return response({ status: 'ready', format: 'text', text: '訂金確認通知', note: '', bubbles: [], facts: [] });
+          return response({ status: 'ready', format: 'text', text: savedCopy, note: '', bubbles: [], facts: [] });
         default:
           throw new Error(`Unexpected request ${options?.method} ${String(input)}`);
       }
     });
     vi.stubGlobal('fetch', fetchSpy);
     const { identity, configuration } = dependencies();
-    render(<LineManagementPage scope="notifications" lineIdentity={identity} lineConfiguration={configuration} />);
+    const page = <LineManagementPage scope="notifications" lineIdentity={identity} lineConfiguration={configuration} />;
+    const firstMount = render(page);
     const flow = within(screen.getByRole('region', { name: 'LINE 流程圖' }));
     fireEvent.click(await flow.findByRole('button', { name: '其他通知' }));
     fireEvent.click(flow.getByRole('button', { name: '未歸入流程' }));
@@ -65,15 +68,33 @@ describe('LINE 通知工作台接線', () => {
     const phone = within(screen.getByRole('complementary', { name: 'LINE 對話預覽' }));
     expect(await phone.findByText('訂金確認通知')).toBeVisible();
     expect(fetchSpy).toHaveBeenCalledTimes(3);
-    expect(fetchSpy).toHaveBeenCalledWith(catalogPath, expect.objectContaining({ method: 'GET' }));
-    expect(fetchSpy).toHaveBeenCalledWith(templatePath, expect.objectContaining({ method: 'GET' }));
+    expect(fetchSpy).toHaveBeenCalledWith(catalogPath, expect.objectContaining({ method: 'GET', cache: 'no-store' }));
+    expect(fetchSpy).toHaveBeenCalledWith(templatePath, expect.objectContaining({ method: 'GET', cache: 'no-store' }));
     const preview = fetchSpy.mock.calls.find(([input]) => String(input) === previewPath)?.[1];
-    expect(preview?.method).toBe('POST');
+    expect(preview).toEqual(expect.objectContaining({ method: 'POST', cache: 'no-store' }));
     expect(JSON.parse(String(preview?.body))).toEqual({ id: 'deposit_notice', data_source: 'sample', content: '訂金確認通知' });
     fireEvent.click(screen.getByRole('button', { name: '取消' }));
     fireEvent.click(flow.getByRole('button', { name: '編輯訂金確認內容' }));
     expect(screen.getByRole('textbox', { name: '通知內容' })).toHaveValue('訂金確認通知');
     expect(configuration.getNotificationRules).toHaveBeenCalledTimes(1);
+
+    firstMount.unmount();
+    savedCopy = '新版訂金確認通知';
+    fetchSpy.mockClear();
+    render(page);
+    const reloadedFlow = within(screen.getByRole('region', { name: 'LINE 流程圖' }));
+    fireEvent.click(await reloadedFlow.findByRole('button', { name: '其他通知' }));
+    fireEvent.click(reloadedFlow.getByRole('button', { name: '未歸入流程' }));
+    fireEvent.click(reloadedFlow.getByRole('button', { name: '編輯訂金確認內容' }));
+    const reloadedPhone = within(screen.getByRole('complementary', { name: 'LINE 對話預覽' }));
+    expect(await reloadedPhone.findByText('正在產生預覽…')).toBeVisible();
+    expect(await reloadedPhone.findByText(savedCopy)).toBeVisible();
+    expect(screen.getByRole('textbox', { name: '通知內容' })).toHaveValue(savedCopy);
+    expect(configuration.getNotificationRules).toHaveBeenCalledTimes(2);
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    const reloadedPreview = fetchSpy.mock.calls.find(([input]) => String(input) === previewPath)?.[1];
+    expect(JSON.parse(String(reloadedPreview?.body))).toEqual({ id: 'deposit_notice', data_source: 'sample', content: savedCopy });
+    expect(storageWrites).not.toHaveBeenCalled();
   });
 
   it('revision 0 的空 definition 顯示真實空狀態而不是 mock 規則或歡迎詞', async () => {

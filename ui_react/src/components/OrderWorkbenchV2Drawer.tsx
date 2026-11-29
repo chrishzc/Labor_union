@@ -30,6 +30,8 @@ import { OrderServiceAttributionPanel } from './OrderServiceAttributionPanel';
 import { OrderAttributionFundingReview } from './OrderAttributionFundingReview';
 import { HistoricalServiceAttributionPanel } from './HistoricalServiceAttributionPanel';
 import { OrderCandidateContactStatusPanel } from './OrderCandidateContactStatusPanel';
+import { LineScopedNotificationStatus, OpeningGreetingGroupCheck } from './LineNotificationWorkStatus';
+import { taipeiDate } from '../shared/taipeiTime';
 import { OrderCandidateQueryPanel } from './OrderCandidateQueryPanel';
 import { OrderMultiCaregiverPlanPanel } from './OrderMultiCaregiverPlanPanel';
 import { defaultMatchingFilterPolicy, type MatchingFilterPolicy } from '../api/scheduling/matching_candidate_workflow_client';
@@ -442,6 +444,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
     : currentSummary ? currentSummary.startDate ?? '尚未設定' : summaryReadError;
   const actualStart = detail.status === 'ready' ? detail.data.actual_start_date ?? '尚未確認'
     : currentSummary ? currentSummary.actualStartDate ?? '尚未確認' : summaryReadError;
+  const openingDate = detail.status === 'ready' ? detail.data.actual_start_date ?? detail.data.start_date : null;
   const serviceVolume = detail.status === 'ready'
     ? `${detail.data.service_days} 日 · 每日 ${detail.data.service_hours_per_day} 小時`
     : currentSummary ? currentSummary.serviceDays === null ? '待補服務天數' : `${currentSummary.serviceDays} 日` : summaryReadError;
@@ -565,6 +568,14 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
           </>,
         }}
       />
+      {timeline.status === 'ready' && <LineScopedNotificationStatus caseNo={caseNo} revision={refreshRevision}
+        onCommitted={async () => refreshFacts()} />}
+      {timeline.status === 'ready' && activeGroup === 'service' && currentBranch !== 'historical' && !terminalStatus && <>
+        {openingDate && openingDate >= taipeiDate() && /^\d{4}-\d{2}-\d{2}$/.test(openingDate)
+          && <OpeningGreetingGroupCheck caseNo={caseNo} revision={refreshRevision} />}
+        <LineScopedNotificationStatus source="order_service_start_greeting" sourceIdentity={caseNo} revision={refreshRevision}
+          onCommitted={async () => refreshFacts()} />
+      </>}
       {factsRefreshing && <p role="status" className="order-case-read-status">正在更新案件資料…</p>}
       {timeline.status === 'error' && <div role="alert" className="order-v2-drawer-error">案件進度暫時無法取得，請稍後重新整理。</div>}
       {establishedUnserved ? <section className="order-v2-drawer-section" aria-label="零服務終止帳務">
@@ -642,7 +653,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
                 {multiOpened && <div hidden={matchingView !== 'multi'}>
                   <h3>多月嫂分段</h3>
                   <p>指定 2–4 位月嫂，查詢可銜接的服務日期。採用組合後會建立正式推薦方案，再接續各段意願與客戶確認。</p>
-                  {datesPending && <p role="status">開始日與服務日期尚未完成接續確認，請先到「服務安排 → 設定服務日期」完成，再規劃分段。</p>}
+                  {datesPending && <p role="status">開始日與服務日期尚未確認。請到「確認服務日期與排班」的「設定服務日期」完成確認，再規劃分段。</p>}
                   <fieldset disabled={multiBusy || datesPending} aria-label="分段媒合篩選條件"><legend>媒合篩選條件</legend>
                     {([
                       ['region', '服務地區'], ['cooking', '下廚料理'],
@@ -657,7 +668,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
                 </div>}
               </div>}
               {(activeGroup === 'recommendation' || visitedGroups.includes('recommendation')) && <div hidden={activeGroup !== 'recommendation'}>
-                {datesPending && <p role="status">開始日與服務日期尚未完成接續確認，請先到「服務安排 → 設定服務日期」完成；目前不能以舊日期繼續推薦確認。</p>}
+                {datesPending && <p role="status">開始日與服務日期尚未確認。請到「確認服務日期與排班」的「設定服務日期」確認新日期，再回到這裡辦理推薦。</p>}
                 <fieldset disabled={datesPending}>
                 <OrderFormalRecommendationPanel
                   caseNo={caseNo}

@@ -167,6 +167,7 @@ class CandidateInformationDeliveryView(BaseModel):
         "sent",
         "manually_confirmed",
         "retryable_failed",
+        "outcome_unknown",
         "failed",
         "cancelled",
     ]
@@ -190,16 +191,6 @@ class CandidateInformationMap(BaseModel):
     package: CandidateInformationDeliveryView | None = None
 
 
-class CandidateInformationChangeView(BaseModel):
-    model_config = ConfigDict(extra='forbid', from_attributes=True)
-
-    document: str
-    section: str
-    field: str
-    before: str | None
-    after: str | None
-
-
 class CandidateContactView(BaseModel):
     model_config = ConfigDict(extra="forbid", from_attributes=True)
 
@@ -215,7 +206,7 @@ class CandidateContactView(BaseModel):
     reason: str | None = Field(default=None, max_length=500)
     latest_willingness_event_id: int | None = Field(default=None, gt=0)
     information: CandidateInformationMap
-    information_changes: list[CandidateInformationChangeView] | None = None
+    line_recipient_ready: bool | None = None
 
     @model_validator(mode="after")
     def validate_service_date_range(self) -> "CandidateContactView":

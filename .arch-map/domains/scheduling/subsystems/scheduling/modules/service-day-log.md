@@ -1,37 +1,31 @@
 # Module: service-day-log
 
-> **Status: Retired / Compatibility Mode (2026-11-10)**
-> 依據高齡友善決策，月嫂寶寶日誌與餐食照片改維持於 LINE 案件群組相簿，免除網頁表單操作；日誌不再作為排班卡控或催繳依據，公開 API 端點退役回傳 HTTP 410 GONE。歷史日誌與檔案關聯於資料庫完整保留。
+> **Status: Retired / Historical Data (2026-11-10)**
+> 月嫂在 LINE 案件群組相簿分享寶寶日誌與餐食照片。舊日誌 API 已從主要應用與 LINE 應用移除，原路徑回應 HTTP 404。資料庫保留歷史日誌與檔案關聯。
 
 ## Parent
 - domain: `scheduling`
 - subsystem: `scheduling`
 
 ## Responsibility
-[RETIRED / HISTORICAL] 原月嫂服務日日誌 typed options／直接 Apply、requires_cooking 門禁、服務結束 checkpoint／outbox，以及受控寶寶／餐食照片在同一 Scheduling UoW 的登錄與 fresh readback。現行流程下，寶寶日誌與餐食照片回歸 LINE 案件群組相簿由月嫂自行拍照上傳，系統不強制料理日餐食照片驗證，公開 API 端點退役回傳 410。資料庫保留歷史日誌記錄。
+[RETIRED / HISTORICAL] 原日誌提交與受控照片登錄已退役。系統不以日誌或照片作為排班、完工、請款或付款前置條件。服務日 checkpoint 由既有 worker 處理。歷史日誌提醒的取消規則見 [日誌提醒模組](../../../../external-integration/subsystems/line/modules/service-day-reminder.md)。
 
 ## Implementation
-- primary:
-  - `domains/scheduling/service_day_log.py` (放寬日誌卡控)
-  - `subsystems/scheduling/service_day_log_workflow.py`
+- retained checkpoint processing:
   - `subsystems/scheduling/service_day_checkpoint_workflow.py`
-  - `infrastructure/mysql/service_day_log_repository.py`
   - `infrastructure/mysql/service_day_checkpoint_repository.py`
   - `infrastructure/mysql/service_day_checkpoint_worker.py`
+- retained schema:
   - `db/schema_parts/204_scheduling_service_day_logs.sql`
   - `db/schema_parts/205_scheduling_service_day_checkpoints.sql`
   - `db/schema_parts/213_scheduling_service_day_attachment_kind.sql`
-- entrypoints:
-  - `api/routes/staff_service_day_logs.py` (HTTP 410 GONE: `service_day_log_retired`)
-  - `api/dependencies/service_day_logs.py`
-  - `api/schemas/line_staff_self_service.py`
+- removed entrypoint: `/api/v1/line/staff-self-service/service-day-logs`
 
 ## Verification
 - test_root: `tests/domains/scheduling/subsystems/scheduling/modules/service-day-log/`
-- integration: `tests/domains/scheduling/subsystems/scheduling/integration/test_service_day_log_controlled_media.py`
-- legacy focused: `tests/test_service_day_log_workflow.py`
-- api test: `tests/domains/scheduling/subsystems/scheduling/modules/service-day-log/test_staff_service_day_log_api.py` (驗證 410 GONE)
+- historical attachment schema: `tests/domains/scheduling/subsystems/scheduling/integration/test_service_day_log_controlled_media.py`
+- api test: `tests/domains/scheduling/subsystems/scheduling/modules/service-day-log/test_staff_service_day_log_api.py` (驗證舊入口未掛載)
 - routing: `.arch-map/domains/scheduling/subsystems/scheduling/index.md`
 
 ## Provenance
-- retirement decision (2026-11-10) — `architecture_declared` — `.arch-map/requirements/15_正式規格索引與裁決總表.md` §19, `20_LINE客服與月嫂自助服務正式規格.md` §5.4。
+- retirement decision (2026-11-10) — `architecture_declared` — [LINE 客服與月嫂自助服務 §4.3](../../../../../requirements/20_LINE客服與月嫂自助服務正式規格.md#43-寶寶日誌與餐食照片移除規則)。

@@ -34,13 +34,18 @@ it('切換待辦分類不查詢歷史寄送紀錄',async()=>{
  expect(screen.queryByRole('button',{name:/寄送紀錄/})).not.toBeInTheDocument();
  expect(delivery.list).not.toHaveBeenCalled();
 });
-it('寄送異常待辦仍前往正式寄送工作',async()=>{
+it('寄送異常待辦可在原地核對或前往已確認的原作業',async()=>{
  vi.mocked(client.catalog).mockResolvedValue([{source:'delivery',label:'寄送異常',group:'support'}]);
- vi.mocked(client.list).mockResolvedValue({items:[{...item('delivery'),id:'delivery:1',reference_id:1,title:'LINE 寄送異常',delivery_status:'failed'}],total:1,next_cursor:null});
+ vi.mocked(client.list).mockResolvedValue({items:[{...item('delivery'),id:'delivery:1',reference_id:1,title:'LINE 寄送異常',delivery_status:'failed',work_area:'payments'}],total:1,next_cursor:null});
+ vi.spyOn(delivery,'detail').mockResolvedValue({task,attempts:[],handling:{
+  target_kind:'delivery_task',target_identity:'1',needs_attention:true,allowed_actions:[],blocked_reason:'寄送結果尚未確認',
+ }});
  render(<NotificationTasksPage/>);await screen.findByRole('heading',{name:'LINE 寄送異常'});
- fireEvent.click(screen.getByRole('button',{name:'查看寄送工作'}));
- expect(window.location.hash).toBe('#line-management?tab=delivery&task=1');
- expect(screen.queryByRole('button',{name:'重試寄送工作'})).not.toBeInTheDocument();
+ expect(screen.getByRole('link',{name:'前往原作業'})).toHaveAttribute('href','#finance?tab=client-receipts&case_no=115000001');
+ fireEvent.click(screen.getByRole('button',{name:'核對與重送'}));
+ expect(await screen.findByText('寄送結果尚未確認')).toBeVisible();
+ expect(window.location.hash).not.toContain('tab=delivery');
+ expect(screen.queryByRole('button',{name:'重送訊息'})).not.toBeInTheDocument();
  expect(delivery.list).not.toHaveBeenCalled();
 });
 

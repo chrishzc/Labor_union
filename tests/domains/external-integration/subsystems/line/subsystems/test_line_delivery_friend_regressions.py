@@ -182,8 +182,9 @@ class DeliveryRegressionTests(unittest.TestCase):
                         fingerprint_payload({"action": action, "task_id": 1, "reason": ""}),
                         f"line-delivery:1:{action}",
                     )
+                    self.assertEqual(getattr(application, action)(command), task)
                     with self.assertRaises(LineDeliveryTaskStateConflictError):
-                        getattr(application, action)(command)
+                        getattr(application, action)(replace(command, reason="different reason"))
 
                     repository.retry_failed.assert_not_called()
                     repository.run_now.assert_not_called()

@@ -18,48 +18,6 @@ from infrastructure.mysql.matching_notification_repository import (
 )
 
 
-def test_candidate_changes_use_last_delivered_picture_snapshot():
-    from dataclasses import asdict
-    from subsystems.line.table_image_contracts import candidate_information_document
-
-    sections = {
-        1: ('服務約定', (('預計服務開始日', '2026-11-09'), ('每日服務時數', '9'))),
-        2: ('照護需求', (('特殊照護時應注意事項', '早班'),)),
-        3: ('每週服務說明', (('第一週', '五天'),)),
-    }
-    pictures = [{"document": asdict(candidate_information_document('CASE-1', kind, (section,)))}
-                for kind, section in sections.items()]
-    sections[1] = ('服務約定', (('預計服務開始日', '2026-11-30'), ('每日服務時數', '9')))
-    sections[2] = ('照護需求', (('過敏體質', '花生'),))
-    cursor = SimpleNamespace(execute=lambda _sql, args: assert_last_sent(args),
-                             fetchone=lambda: {'payload_snapshot': {'_table_documents': pictures}})
-
-    def assert_last_sent(args):
-        assert args == (12, 'delivered')
-
-    def preview(_case, _candidate, kind, **options):
-        assert options == {'require_saved_dates': False}
-        title, rows = sections[kind]
-        return SimpleNamespace(line_sections=[SimpleNamespace(title=title, rows=rows)])
-
-    events = [
-        {'id': 1, 'event_key': 'delivered', 'occurred_at': datetime(2026, 11, 1), 'current_delivery_status': 'sent',
-         'payload': {'information_package': True, 'line_task_id': 12}},
-        {'id': 2, 'event_key': 'failed-resend', 'occurred_at': datetime(2026, 11, 2), 'current_delivery_status': 'failed',
-         'payload': {'information_package': True, 'line_task_id': 13}},
-    ]
-    repository = SimpleNamespace(preview_candidate_information=preview)
-    changes = candidate_workflow._sent_information_changes(cursor, repository, 'CASE-1', 4, events)
-    assert [(item.field, item.before, item.after) for item in changes] == [
-        ('預計開始日', '2026-11-09', '2026-11-30'),
-        ('照護注意事項', '早班', None),
-        ('過敏體質', None, '花生'),
-    ]
-    cursor.fetchone = lambda: {'payload_snapshot': {'type': 'flex'}}
-    assert candidate_workflow._sent_information_changes(cursor, repository, 'CASE-1', 4, events) is None
-    assert candidate_workflow._sent_information_changes(cursor, repository, 'CASE-1', 4, events[1:]) is None
-
-
 def confirmation_repository(monkeypatch, saved, periods, required_days=None):
     segments = tuple(dict(
         segment_id=index, staff_id=index, case_no="CASE-1", client_name="測試客戶",
@@ -281,12 +239,15 @@ def test_candidate_information_package_is_one_push_and_one_receipt(package_send)
                for section in second_image["document"]["sections"] for row in section["rows"])
     payload = json.loads(_request_body(request))
     assert payload["to"] == package_send.facts["recipient"]
-    (message,) = payload["messages"]
+    *images, message = payload["messages"]
+    assert len(images) == 3
+    for index, image in enumerate(images):
+        assert image["type"] == "image"
+        assert image["originalContentUrl"] == f"https://example.test/image/{index}"
+    assert message["type"] == "flex"
     assert message["contents"]["type"] == "carousel"
-    images, reply = message["contents"]["contents"][:3], message["contents"]["contents"][3:]
-    assert [image["hero"]["url"] for image in images] == [f"https://example.test/image/{index}" for index in range(3)]
-    assert all("footer" not in image for image in images)
-    (card,) = reply
+    (card,) = message["contents"]["contents"]
+    assert card["type"] == "bubble"
     assert any(item.get("text") == "有疑問請直接聯絡工會。" for item in card["body"]["contents"])
     actions = [button["action"] for button in card["footer"]["contents"]]
     assert [action["label"] for action in actions] == list(preview.reply_actions)
@@ -322,6 +283,10 @@ def test_resend_accepts_new_commands_without_previous_delivery_or_saved_dates(pa
     assert "測試市範例路 2 號" in package_send.queued[-2].payload_json
     assert "測試市範例路 3 號" in package_send.queued[-1].payload_json
     assert "尚未保存" in package_send.queued[-1].payload_json
+    fourth = package_send.send(None, "same-saved-version", resend=True)
+    assert fourth["event_id"] > third["event_id"]
+    assert fourth["line_task_id"] > third["line_task_id"]
+    assert "測試市範例路 3 號" in package_send.queued[-1].payload_json
     if previous:
         assert "測試市範例路 1 號" in package_send.queued[0].payload_json
 

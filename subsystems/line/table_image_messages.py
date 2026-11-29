@@ -1,8 +1,9 @@
-"""Project committed picture data into the existing single Flex delivery task."""
+"""Project committed picture data into one LINE Push."""
 from base64 import b64encode
 from copy import deepcopy
 from dataclasses import asdict
 import json
+from itertools import groupby
 from struct import unpack
 
 from subsystems.line.table_image_links import image_url
@@ -36,12 +37,11 @@ def with_table_images(payload, documents, key=None, now=None, *, candidate=False
         result['contents'] = {'type': 'carousel', 'contents': pictures + actions}
     else:
         cards = container['contents']
-        decision = cards[-1]
-        pictures[-1]['body']['contents'].extend(decision['body']['contents'][1:])
-        if decision.get('footer'):
-            pictures[-1]['footer'] = decision['footer']
-        result['contents']['contents'] = cards[:customer_profile_count] + pictures
+        result['contents']['contents'] = cards[:customer_profile_count] + pictures + [cards[-1]]
     result[DOCUMENTS_KEY] = [{'url': url, 'document': asdict(document)} for document, url in zip(documents, links)]
+    if key is not None and len(documents) == 3:
+        for document in result[DOCUMENTS_KEY]:
+            document['standalone'] = True
     return result
 
 
@@ -67,16 +67,33 @@ def with_resume_images(payload, pages, key, now):
     return payload
 
 
+def _image_message(url):
+    return {'type': 'image', 'originalContentUrl': url, 'previewImageUrl': url}
+
+
 def provider_messages(payload):
     message = provider_message(payload)
-    # Keep the original provider request for jobs already committed before
-    # resumes moved into the carousel, including retries with the same key.
+    documents = payload.get(DOCUMENTS_KEY, ())
+    standalone_urls = {document['url'] for document in documents if document.get('standalone')}
     contents = message.get('contents', {})
     carousel = contents.get('contents', ()) if isinstance(contents, dict) and contents.get('type') == 'carousel' else ()
+    if standalone_urls:
+        messages = []
+        def is_standalone(bubble):
+            return bubble.get('hero', {}).get('url') in standalone_urls
+
+        for standalone, bubbles in groupby(carousel, key=is_standalone):
+            if standalone:
+                messages.extend(_image_message(bubble['hero']['url']) for bubble in bubbles)
+            else:
+                messages.append({**message, 'contents': {**contents, 'contents': list(bubbles)}})
+        return messages
+
+    # Keep the original provider request for jobs already committed before
+    # resumes moved into the carousel, including retries with the same key.
     embedded = {bubble.get('hero', {}).get('url') for bubble in carousel}
     return [message, *(
-        {'type': 'image', 'originalContentUrl': image['url'], 'previewImageUrl': image['url']}
-        for image in payload.get(DOCUMENTS_KEY, ()) if 'png' in image and image['url'] not in embedded
+        _image_message(image['url']) for image in documents if 'png' in image and image['url'] not in embedded
     )]
 
 

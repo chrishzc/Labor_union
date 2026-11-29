@@ -10,6 +10,7 @@ import { transport } from '../../../../../../../api/shared/transport';
 import { sessionClient } from '../../../../../../../api/auth/session_client';
 import { orderMutationFlowStore } from '../../../../../../../adapters/orders/order_mutation_flow_store';
 import type { MatchingScheduleState } from '../../../../../../../api/scheduling/matching_schedule_confirmation_client';
+import type { CustomerConfirmationPreview } from '../../../../../../../api/scheduling/matching_plan_communication_client';
 
 const mocks = vi.hoisted(() => ({ queryPlan: vi.fn(), queryContactState: vi.fn(), confirmationPreview: vi.fn(), preview: vi.fn(), apply: vi.fn(),
   querySchedule: vi.fn(), send: vi.fn(), prepare: vi.fn(), confirm: vi.fn(), assignment: vi.fn() }));
@@ -83,8 +84,9 @@ describe('待辦看板目前自動等待訂金鎖及正式排班', () => {
     mocks.queryContactState.mockImplementation(async () => contactState());
     mocks.confirmationPreview.mockResolvedValue({ case_no: CASE, plan_id: 51, expected_version: 5,
       order_information_1_ready: true, order_information_2_ready: true, weekly_service_ready: true,
-      weekly_service_row_count: 1, order_information_1: [], order_information_2: [], weekly_service_rows: [],
-      caregiver_resumes: [], blockers: [], send_allowed: true });
+      weekly_service_row_count: 0, order_information_1: [], order_information_2: [], weekly_service_rows: [],
+      caregiver_web_profiles: [{ staff_id: 8892, staff_name: '測試月嫂', admin_preview_url: '/api/v1/admin/staff-web-profile/8892/preview' }],
+      blockers: [], send_allowed: true } satisfies CustomerConfirmationPreview);
     mocks.querySchedule.mockImplementation(async () => schedule());
     mocks.assignment.mockResolvedValue({ case_no: CASE, order_version: 3, scheduling_version: 2, scheduling_generation: 2,
       assignments: [{ staff_id: 8892, assigned_start_date: dates[0], assigned_end_date: dates[4], official_service_dates: dates }] });

@@ -11,9 +11,9 @@ ROOT = next(parent for parent in Path(__file__).resolve().parents if (parent / "
 REBIND_BLOCKED_MESSAGE = "拒絕重新綁定，請聯絡工會人員確認身分解除舊綁定。在用新帳號綁定"
 
 
-def _run_page(status, actions="await handleFormSubmit(event);", *, apply_status="bound", preview_ok=True, in_client=True, survey_complete=True, existing_case=False, case_no=None, rebind_blocked_at=None, apply_lost=False):
+def _run_page(status, actions="await handleFormSubmit(event);", *, apply_status="bound", preview_ok=True, in_client=True, survey_complete=True, existing_case=False, case_no=None, rebind_blocked_at=None, apply_lost=False, survey_followup=False):
     source = (ROOT / "line/static/bind.html").read_text(encoding="utf-8").split("<script>", 1)[1].split("</script>", 1)[0]
-    settings = json.dumps({"status": status, "apply_status": apply_status, "preview_ok": preview_ok, "in_client": in_client, "survey_complete": survey_complete, "existing_case": existing_case, "case_no": case_no, "rebind_blocked_at": rebind_blocked_at, "apply_lost": apply_lost, "rebind_blocked_message": REBIND_BLOCKED_MESSAGE})
+    settings = json.dumps({"status": status, "apply_status": apply_status, "preview_ok": preview_ok, "in_client": in_client, "survey_complete": survey_complete, "existing_case": existing_case, "case_no": case_no, "rebind_blocked_at": rebind_blocked_at, "apply_lost": apply_lost, "rebind_blocked_message": REBIND_BLOCKED_MESSAGE, "survey_followup": survey_followup})
     harness = r"""
 const vm = require('node:vm');
 const settings = SETTINGS;
@@ -35,7 +35,8 @@ get('lineUserId').value = 'U-test'; get('formContent').style.display = 'block';
 const calls = [], messages = [], redirects = [];
 let closes = 0;
 const storage = new Map();
-const search = '?flow_id=flow-test' + (settings.existing_case ? '&entry=existing_case' : '');
+const search = '?flow_id=flow-test' + (settings.existing_case ? '&entry=existing_case' : '')
+  + (settings.survey_followup ? '&entry=survey_followup' : '');
 const location = {search, origin: 'https://line.example.test', replace: url => redirects.push(url)};
 const context = vm.createContext({
   document: {getElementById: get, querySelectorAll: () => [], createElement: () => new Element()},
@@ -137,6 +138,23 @@ def test_only_successful_lookup_can_enter_the_registration_form(status, survey_c
         assert len(result["calls"]) == 1
     else:
         assert result["redirects"] == []
+
+
+@pytest.mark.parametrize(("status", "survey_complete", "call_count"), [
+    ("not_found", False, 1),
+    ("matched", False, 1),
+    ("matched", True, 2),
+    ("already_bound", True, 1),
+])
+def test_survey_followup_verifies_without_returning_to_the_survey(status, survey_complete, call_count):
+    result = _run_page(status, survey_complete=survey_complete, survey_followup=True)
+    assert result["redirects"] == result["messages"] == []
+    assert len(result["calls"]) == call_count
+    if survey_complete:
+        assert result["elements"]["successContent"]["display"] == "block"
+    else:
+        assert "等候工會審核" in result["elements"]["statusMessage"]["text"]
+        assert result["elements"]["successContent"]["display"] == "none"
 
 
 @pytest.mark.parametrize(("status", "call_count"), [("matched", 2), ("already_bound", 1)])

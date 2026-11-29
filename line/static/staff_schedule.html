@@ -619,7 +619,6 @@ Description: 提供月嫂查班、不接案日期，以及雙方合意延期的�
   </section>
 </main>
 
-<script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
 <script>
 let lineIdToken = "";
 let flowId = "";
@@ -647,6 +646,17 @@ function closeLiffWindow() {
     try { liff.closeWindow(); return; } catch (_) {}
   }
   window.close();
+}
+
+function loadLiffSdk() {
+  if (typeof liff !== "undefined") return Promise.resolve(liff);
+  return new Promise(resolve => {
+    const script = document.createElement("script");
+    script.src = "https://static.line-scdn.net/liff/edge/2/sdk.js";
+    script.onload = () => resolve(window.liff);
+    script.onerror = () => resolve(null);
+    document.head.append(script);
+  });
 }
 
 async function captureLineIdentity() {
@@ -1200,6 +1210,7 @@ function renderCalendar(schedule) {
 }
 
 async function loadSchedule() {
+  if (!identityReady) return;
   const monthInput = document.getElementById("monthInput");
   const value = monthInput.value;
   if (!value) {
@@ -1224,7 +1235,7 @@ async function loadSchedule() {
     const data = await responseData(response);
     if (!response.ok || data.success === false || !data.data) {
       document.getElementById("calendar").replaceChildren();
-      show("calendarStatus", responseMessage(data, "查詢失敗"), true);
+      show("calendarStatus", responseMessage(data, "無法讀取班表。請稍後點上方的年月，再選一次要查的月份。"), true);
       showReauthenticationFor(data);
       return;
     }
@@ -1233,7 +1244,7 @@ async function loadSchedule() {
     renderCalendar(schedule);
   } catch (_) {
     document.getElementById("calendar").replaceChildren();
-    show("calendarStatus", "班表無法載入或資料格式不正確，請稍後重試；持續發生時請聯絡工會人員。", true);
+    show("calendarStatus", "無法讀取班表。請稍後點上方的年月，再選一次要查的月份。若仍無法查看，請聯絡工會。", true);
   } finally {
     button.disabled = !identityReady && !flowId;
     monthInput.disabled = false;
@@ -2025,7 +2036,7 @@ async function submitUnavailability() {
       throw new Error("目前查不到本次登記的有效紀錄。");
     }
     pendingUnavailability = null;
-    show("unavailStatus", "不接案日期已登記，您可以關閉頁面。");
+    show("unavailStatus", "不接案日期已登記。請在下方「已登記不接案紀錄」核對日期。");
     await loadSchedule();
   } catch (error) {
     if (pendingUnavailability?.receipt) {
@@ -2090,23 +2101,27 @@ async function init() {
   }
 
   try {
-    const result = await fetch("/api/v1/line/identity/runtime-config").then(r => r.json());
+    const [result, sdk] = await Promise.all([
+      fetch("/api/v1/line/identity/runtime-config").then(r => r.json()),
+      loadLiffSdk(),
+    ]);
     const config = result.data || {};
     if (config.liff_id) {
-      await liff.init({ liffId: config.liff_id });
-      if (!liff.isLoggedIn()) {
+      if (!sdk) throw new Error("無法載入 LINE 身分驗證。");
+      await sdk.init({ liffId: config.liff_id });
+      if (!sdk.isLoggedIn()) {
         if (flowId) identityReady = true;
         else if (scheduleMode === 'postpone' && requirePostponeGroupReply) {
           const redirect = new URL("/line-staff-schedule", location.origin);
           redirect.searchParams.set("case_no", focusCaseNo);
           redirect.searchParams.set("mode", "postpone");
           redirect.searchParams.set("group_reply", "1");
-          liff.login({redirectUri: redirect.toString()});
+          sdk.login({redirectUri: redirect.toString()});
           return;
         } else {
           const redirect = new URL("/line-identity", location.origin);
           redirect.searchParams.set("target", "staff_schedule");
-          liff.login({redirectUri: redirect.toString()});
+          sdk.login({redirectUri: redirect.toString()});
           return;
         }
       } else {
@@ -2122,7 +2137,7 @@ async function init() {
         return;
       }
     } else {
-      show("calendarStatus", "LIFF 初始化失敗，請重新開啟頁面。", true);
+      show("calendarStatus", "無法確認 LINE 身分。請按「重新登入 LINE」。", true);
       document.getElementById("reauthenticate").hidden = false;
     }
   }

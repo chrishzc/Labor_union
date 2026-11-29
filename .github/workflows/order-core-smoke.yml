@@ -1,0 +1,193 @@
+name: Orders core workflow smoke
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/order-core-smoke.yml'
+      - 'api/**'
+      - 'config/**'
+      - 'db/**'
+      - 'domains/**'
+      - 'infrastructure/**'
+      - 'line/**'
+      - 'scripts/**'
+      - 'shared_kernel/**'
+      - 'subsystems/**'
+      - 'tests/conftest.py'
+      - 'tests/domains/orders/subsystems/orders/modules/operational-stage-projection/**'
+      - 'ui_react/**'
+      - 'validation/datasets/dataset_v1_foundation.json'
+      - 'pyproject.toml'
+      - 'requirements.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  stages:
+    name: Thirteen-stage order contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: python -m pip install -r requirements.txt
+      - run: >-
+          python -m pytest -q
+          tests/domains/orders/subsystems/orders/modules/operational-stage-projection/test_core_stage_projection.py
+          tests/domains/orders/subsystems/orders/modules/operational-stage-projection/test_core_stage_filter_query.py::test_completed_service_with_open_client_settlement_remains_in_progress_step_twelve
+
+  browser:
+    name: Multi-caregiver recommendation smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      mysql:
+        image: mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
+          MYSQL_ROOT_HOST: '%'
+        ports:
+          - '127.0.0.1:3307:3306'
+        options: >-
+          --health-cmd="mysqladmin ping --host=127.0.0.1 --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+      redis:
+        image: redis:7-alpine@sha256:858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499
+        ports:
+          - '127.0.0.1:6380:6379'
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=5
+    env:
+      APP_ENV: development
+      PYTHON_DOTENV_DISABLED: '1'
+      ACCESS_CONTROL_PROFILE: local_developer_session
+      ENABLE_ADMIN_AUTH: 'true'
+      ACCESS_CONTROL_TOTP_ACTIVE_KEY_VERSION: ci
+      DEV_ROOT_USERNAME: order_smoke_admin
+      DB_HOST: 127.0.0.1
+      DB_PORT: '3307'
+      DB_USER: lu_order_smoke
+      DB_DATABASE: lu_test_dataset_order_${{ github.run_id }}_${{ github.run_attempt }}
+      DB_SSL_MODE: disabled
+      REDIS_URL: redis://127.0.0.1:6380/0
+      REGISTRATION_REDIS_URL: redis://127.0.0.1:6380/0
+      KNOWLEDGE_RETRIEVAL_RUNTIME_ENABLED: 'false'
+      LINE_CHANNEL_SECRET: ''
+      LINE_CHANNEL_ACCESS_TOKEN: ''
+      ALLOWED_ORIGINS: http://127.0.0.1:5173
+      VITE_DEV_API_TARGET: http://127.0.0.1:8000
+      LABOR_UNION_ORDER_SMOKE_URL: http://127.0.0.1:5173/admin/
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: ui_react/package-lock.json
+      - run: python -m pip install -r requirements.txt
+      - run: python -m playwright install --with-deps chromium
+      - run: npm ci --ignore-scripts
+        working-directory: ui_react
+      - name: Bootstrap a disposable schema, case and local test account
+        env:
+          CONTROLLED_FILE_STORAGE_ROOT: ${{ runner.temp }}/order-smoke-files
+        run: |
+          python - <<'PY'
+          import os
+          import secrets
+          from argparse import Namespace
+
+          import pymysql
+          from cryptography.fernet import Fernet
+
+          host = os.environ["DB_HOST"]
+          port = int(os.environ["DB_PORT"])
+          database = os.environ["DB_DATABASE"]
+          user = os.environ["DB_USER"]
+          password = secrets.token_urlsafe(24)
+          admin_password = secrets.token_urlsafe(32)
+          totp_key = Fernet.generate_key().decode()
+          print(f"::add-mask::{password}")
+          print(f"::add-mask::{admin_password}")
+          print(f"::add-mask::{totp_key}")
+          # Project imports can capture database settings at import time.
+          os.environ.update(DB_PASSWORD=password, DEV_ROOT_PASSWORD=admin_password,
+                            ACCESS_CONTROL_TOTP_KEYRING=f"ci:{totp_key}")
+
+          from infrastructure.mysql.mysql_adapter import get_connection
+          from scripts.bootstrap_disposable_mysql_schema import bootstrap
+          from scripts.seed_validation_dataset import DEFAULT_MANIFEST, seed
+          from subsystems.access.authentication_session import bootstrap_root_admin
+
+          bootstrap(Namespace(host=host, port=port, user="root", password="",
+                              database=database, confirm_database=database))
+          with pymysql.connect(host=host, port=port, user="root", autocommit=True) as connection:
+              with connection.cursor() as cursor:
+                  cursor.execute("CREATE USER %s@'%%' IDENTIFIED BY %s", (user, password))
+                  cursor.execute(f"GRANT ALL ON `{database}`.* TO %s@'%%'", (user,))
+
+          seed(Namespace(host=host, port=port, user=user, password=password,
+                         database=database, confirm_database=database, manifest=DEFAULT_MANIFEST))
+
+          bootstrap_root_admin(connection_factory=get_connection, username=os.environ["DEV_ROOT_USERNAME"],
+                               password=admin_password, display_name="Order Smoke")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+              for name in ("DB_PASSWORD", "DEV_ROOT_PASSWORD", "ACCESS_CONTROL_TOTP_KEYRING",
+                           "CONTROLLED_FILE_STORAGE_ROOT"):
+                  print(f"{name}={os.environ[name]}", file=output)
+          PY
+      - name: Run the browser smoke against the local API
+        run: |
+          python -B -m uvicorn api.main:app --host 127.0.0.1 --port 8000 --no-access-log > "$RUNNER_TEMP/order-smoke-api.log" 2>&1 &
+          api_pid=$!
+          (cd ui_react && exec node node_modules/vite/bin/vite.js --host 127.0.0.1 --port 5173 --strictPort) > "$RUNNER_TEMP/order-smoke-ui.log" 2>&1 &
+          vite_pid=$!
+          trap 'kill "$api_pid" "$vite_pid" 2>/dev/null || true' EXIT
+
+          curl --silent --show-error --fail --retry-connrefused --retry 20 --retry-delay 1 --max-time 3 http://127.0.0.1:8000/health > /dev/null
+          curl --silent --show-error --fail --retry-connrefused --retry 20 --retry-delay 1 --max-time 3 "$LABOR_UNION_ORDER_SMOKE_URL" > /dev/null
+          python -m pytest -q --junitxml="$RUNNER_TEMP/order-smoke.xml" \
+            tests/domains/orders/subsystems/orders/modules/operational-stage-projection/test_order_core_workflow_browser.py::test_recommendation_readback_retries_without_recreating_the_plan
+
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          report = Path(os.environ["RUNNER_TEMP"]) / "order-smoke.xml"
+          cases = list(ElementTree.parse(report).iter("testcase"))
+          if len(cases) != 1 or cases[0].find("skipped") is not None:
+              raise SystemExit("Expected exactly one published browser smoke result without a skip")
+          PY
+      - name: Publish browser smoke result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: order-core-browser-smoke
+          path: ${{ runner.temp }}/order-smoke.xml
+          if-no-files-found: ignore

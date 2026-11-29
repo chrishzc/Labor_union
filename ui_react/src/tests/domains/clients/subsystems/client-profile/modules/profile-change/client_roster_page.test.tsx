@@ -145,7 +145,7 @@ describe('ClientRosterPage', () => {
     expect(warning.closest('td')).toHaveTextContent('未登錄');
   });
 
-  it('顯示 BeClass 煮食鎖定警示在案件詳情的下廚料理欄', async () => {
+  it('服務資料已鎖定時仍可獨立補填 BeClass 下廚料理需求', async () => {
     const detail = await mocks.query();
     const lockedTerms = { ...orderTerms, service_data_locked: true, terms: { ...orderTerms.terms, requires_cooking: null } };
     termsQuery.mockResolvedValue(lockedTerms);
@@ -161,6 +161,9 @@ describe('ClientRosterPage', () => {
     const serviceDays = screen.getByLabelText('服務天數');
     expect(serviceDays).toBeDisabled();
     expect(serviceDays).not.toHaveAttribute('aria-invalid');
+    fireEvent.change(cooking, { target: { value: 'yes' } });
+    expect(cooking).toHaveValue('yes');
+    expect(serviceDays).toBeDisabled();
   });
 
   it('opens the formal cancellation for a non-root operator from the selected roster case', async () => {
@@ -369,6 +372,27 @@ describe('ClientRosterPage', () => {
     } finally {
       user.mockRestore();
     }
+  });
+
+  it('labels the previous page and its filters while a different search is pending', async () => {
+    let finishSearch!: (result: { items: []; next_cursor: null; next_offset: null }) => void;
+    mocks.list.mockResolvedValueOnce({ items: [item], next_cursor: null, next_offset: null });
+    mocks.list.mockImplementationOnce(() => new Promise(resolve => { finishSearch = resolve; }));
+    render(<ClientRosterPage />);
+    const row = await screen.findByRole('row', { name: '開啟案件 CASE-001 詳細資料' });
+    fireEvent.change(screen.getByLabelText('搜尋客戶名冊清單'), { target: { value: '查無此人' } });
+    fireEvent.click(screen.getByRole('button', { name: '搜尋' }));
+
+    const region = screen.getByRole('region', { name: '客戶名冊，可上下及左右捲動' });
+    expect(region).toHaveAccessibleDescription(/暫時顯示上次查詢的第 1 頁與原篩選條件/);
+    expect(row).toBeInTheDocument();
+    expect(screen.queryByText(/搜尋文字已變更/)).not.toBeInTheDocument();
+    expect(screen.queryByText('沒有符合篩選條件的案件。')).not.toBeInTheDocument();
+
+    finishSearch({ items: [], next_cursor: null, next_offset: null });
+    await screen.findByText('沒有符合篩選條件的案件。');
+    expect(region).not.toHaveAccessibleDescription();
+    expect(row).not.toBeInTheDocument();
   });
 
   it('requests server filters, displays roster fields, and exposes no mutation controls', async () => {

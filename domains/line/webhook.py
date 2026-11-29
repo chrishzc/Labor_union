@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Mapping
@@ -75,7 +75,7 @@ class CanonicalLineWebhookEvent:
     payload_fingerprint: PreviewFingerprint
     is_redelivery: bool = False
     uses_provider_event_id: bool = True
-    payload_json: str = "{}"
+    payload_json: str = field(default="{}", repr=False)
 
     def __post_init__(self) -> None:
         require_canonical_text(
@@ -97,6 +97,8 @@ class LineWebhookInboxSnapshot:
     attempt_count: int = 0
     lease: LineWebhookLease | None = None
     max_attempts: int = 5
+    row_id: int | None = None
+    received_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.status, LineWebhookProcessingStatus):

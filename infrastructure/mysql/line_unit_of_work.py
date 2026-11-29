@@ -81,6 +81,7 @@ from infrastructure.mysql.current_anomaly_issue_repository import (
 )
 from infrastructure.mysql.line_feedback_repository import MySqlLineFeedbackRepository
 from infrastructure.mysql.line_safe_review_link_repository import MySqlLineSafeReviewLinkRepository
+from infrastructure.mysql.order_information_repository import MySqlOrderInformationRepository
 from infrastructure.mysql.line_matching_coordination_delivery_source import (
     MySqlLineMatchingCoordinationDeliverySource,
 )
@@ -114,6 +115,7 @@ class LineMySqlUnitOfWork(MySqlUnitOfWork):
         self.delivery_tasks = MySqlLineDeliveryTaskRepository(connection)
         self.deposit_payments = MySqlDepositPaymentQueryRepository(connection)
         self.deposit_notifications = MySqlDepositNotificationRepository(connection)
+        self.order_information = MySqlOrderInformationRepository(connection)
         from infrastructure.mysql.payment_receipt_notification_repository import MySqlPaymentReceiptNotificationRepository
         self.payment_receipt_notifications = MySqlPaymentReceiptNotificationRepository(connection)
         self.notification_rules = MySqlLineNotificationRepository(connection)

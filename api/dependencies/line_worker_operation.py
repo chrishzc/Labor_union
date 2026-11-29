@@ -36,6 +36,8 @@ from infrastructure.mysql.service_day_log_notification_stop_worker import (
 )
 from infrastructure.mysql.line_unit_of_work import open_line_unit_of_work
 from infrastructure.mysql.mysql_adapter import get_connection
+from infrastructure.runtime.failure_log import RuntimeFailureSource, record_runtime_failure
+from infrastructure.runtime.monitor_state import runtime_monitor_state
 from infrastructure.mysql.segmented_availability_repository import (
     MySqlSegmentedAvailabilityFactsRepository,
 )
@@ -62,7 +64,6 @@ from subsystems.line.candidate_contact_coordination_worker import (
 )
 from subsystems.line.matching_postback_application import LineMatchingPostbackApplication
 from subsystems.line.media_application import LineMediaArchiveWorker, schedule_line_media_archive
-from subsystems.line.menu_command_application import LineMenuCommandApplication
 from subsystems.line.order_group_application import LineOrderGroupApplication
 from subsystems.line.group_helper_application import LineGroupHelperApplication
 from subsystems.line.rich_menu_binding import (
@@ -85,7 +86,6 @@ from subsystems.line.notification_reconciliation import (
     LineNotificationReconciliationApplication,
 )
 from subsystems.scheduling.matching_notification_application import MatchingNotificationApplication
-from api.dependencies.line_runtime import get_line_runtime_application
 from api.dependencies.service_start import build_service_start_application
 
 
@@ -128,6 +128,7 @@ def _canonical_runtime(
         LineMessagingApiAdapter(_required_access_token()),
         worker_identity,
         now,
+        failure_log=record_delivery_failure,
     )
     event_consumer = _event_consumer(worker_identity, now)
     rich_menu_images = FileSystemRichMenuImageStore(_rich_menu_storage_root())
@@ -178,10 +179,8 @@ def _event_handlers(now):
         knowledge_question_scheduler=None,
         service_help_application=LineServiceHelpApplication(
             now,
-            _identity_flow_url,
             faq_reader=get_service_help_faq_readers(),
         ),
-        menu_command_application=LineMenuCommandApplication(),
         feedback_application=LineFeedbackApplication(open_line_unit_of_work, now),
     )
     handlers = identity_handlers.registry()
@@ -209,12 +208,15 @@ def _event_handlers(now):
 
 
 def _event_consumer(worker_identity: str, now) -> LineWebhookEventConsumer:
+    from infrastructure.runtime.failure_log import RuntimeFailureSource, record_runtime_failure
+
     handlers, _ = _event_handlers(now)
     return LineWebhookEventConsumer(
         open_line_unit_of_work,
         LineEventDispatcher(handlers),
         worker_identity,
         now,
+        failure_log=lambda code, row_id: record_runtime_failure(RuntimeFailureSource.LINE_WEBHOOK, code, row_id),
     )
 
 
@@ -333,7 +335,11 @@ def _next_due_at():
 
 
 def _write_heartbeat(heartbeat: LineWorkerHeartbeat) -> None:
-    get_line_runtime_application().record_heartbeat(heartbeat)
+    runtime_monitor_state.record_line_heartbeat(heartbeat)
+
+
+def record_delivery_failure(error_code: str, task_id: int) -> None:
+    record_runtime_failure(RuntimeFailureSource.LINE_DELIVERY, error_code, task_id)
 
 
 def _heartbeat_from_caller(

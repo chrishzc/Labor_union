@@ -130,8 +130,22 @@ def test_picture_reads_only_the_committed_delivery_snapshot_without_mutation():
     content = LineTableImageQuery(unit, render_table_image, lambda: NOW).read(token())
     assert calls == [('delivery:demo', 0)]
     image = Image.open(BytesIO(content))
-    assert image.format == 'PNG' and image.width == 1100
-    assert 300 < image.height < 10000
+    assert image.format == 'PNG'
+    assert 300 < image.width <= 1024
+    assert 300 < image.height <= 1024
+
+
+def test_long_table_image_fits_line_flex_size_without_cropping():
+    long_table = TableDocument('訂單資訊－2', 'DEMO-001', (
+        TableSection('服務約定', ('項目', '內容'), (('項目', '內容'),) * 32),
+    ))
+    content = render_table_image(long_table)
+    assert len(content) <= 1_000_000
+    image = Image.open(BytesIO(content)).convert('RGB')
+    assert image.height == 1024
+    assert image.width < image.height
+    # A complete render keeps the white margin beneath the last row.
+    assert image.getpixel((image.width // 2, image.height - 2)) == (255, 255, 255)
 
 
 def test_candidate_picture_keeps_willingness_actions_in_a_separate_card():
@@ -173,17 +187,20 @@ def test_weekly_picture_has_no_spurious_action_card():
     assert len(result['contents']['contents']) == 1
 
 
-def test_formal_package_removes_profile_text_and_attaches_customer_actions_to_third_picture():
+@pytest.mark.parametrize('key', [None, 'delivery:demo'], ids=['preview', 'delivery'])
+def test_formal_package_keeps_customer_actions_in_a_separate_card(key):
     old = json.loads(customer_confirmation_card('DEMO-001', ({'id': 1, 'name': '範例月嫂'},), (), (), (), 'interaction', '確認說明'))
-    result = with_table_images(old, (document(), document(), document()), 'delivery:demo', NOW)
+    result = with_table_images(old, (document(), document(), document()), key, NOW)
     cards = result['contents']['contents']
-    assert [card['hero']['type'] for card in cards] == ['image'] * 3
+    assert [card['hero']['type'] for card in cards[:-1]] == ['image'] * 3
     assert '範例月嫂' not in str(cards)
-    assert cards[-1]['footer'] == old['contents']['contents'][-1]['footer']
+    assert cards[-1] == old['contents']['contents'][-1]
     assert len(result[DOCUMENTS_KEY]) == 3
 
 
-def test_formal_composition_enqueues_one_snapshot_whose_capabilities_resolve_its_documents():
+@pytest.mark.parametrize('profile_count', [1, 4])
+def test_formal_composition_enqueues_one_snapshot_whose_capabilities_resolve_its_documents(profile_count):
+    from infrastructure.line.messaging_api_adapter import _request_body
     from subsystems.line.message_copy_catalog import default_copy_templates
     from domains.line.identities import LineUserId
     from domains.scheduling.matching_communication import MatchingPlanReference, MatchingNotificationKind
@@ -206,10 +223,14 @@ def test_formal_composition_enqueues_one_snapshot_whose_capabilities_resolve_its
     command = SimpleNamespace(plan=MatchingPlanReference('DEMO-001', 1, 0),
         idempotency_key=IdempotencyKey('demo-confirmation'), fingerprint=SimpleNamespace(value='preview'),
         actor=ActorContext('test'), correlation_id=CorrelationId('demo-confirmation'))
-    snapshot = dict(package_type='customer_confirmation', order_information_1=({'line_sections': (
+    profile_ids = list(range(1, profile_count + 1))
+    snapshot = dict(package_type='customer_confirmation', staff_web_profile_ids=profile_ids, order_information_1=({'line_sections': (
         {'title': '客戶付款約定', 'rows': (('客戶應付總額', 'NT$ 99,999'),)},)},),
         order_information_2=(), weekly_service_rows=())
-    payload = customer_confirmation_card('DEMO-001', ({'id': 1, 'name': '範例月嫂'},), (), (), (), 'interaction', '確認說明')
+    profiles = tuple({'id': profile_id, 'name': f'範例月嫂 {profile_id}',
+                      'staff_web_url': f'https://pictures.example.invalid/staff/{profile_id}'}
+                     for profile_id in profile_ids)
+    payload = customer_confirmation_card('DEMO-001', profiles, (), (), (), 'interaction', '確認說明')
     application = MatchingNotificationApplication(None, lambda: NOW, availability_validator=lambda _: None)
     application._append_notification(unit, command, LineUserId('U-demo'), None,
         MatchingNotificationKind.CUSTOMER_PROFILES, snapshot, payload, 'interaction', 'customer_decision')
@@ -218,14 +239,21 @@ def test_formal_composition_enqueues_one_snapshot_whose_capabilities_resolve_its
     result = json.loads(delivery.payload_json)
     cards = result['contents']['contents']
     assert len(result[DOCUMENTS_KEY]) == 3
-    for index, card in enumerate(cards):
+    for index, card in enumerate(cards[profile_count:-1]):
         claim = image_claim(urlsplit(card['hero']['url']).path.rsplit('/', 1)[-1], NOW)
         assert (claim['key'], claim['index']) == (delivery.idempotency_key.value, index)
     original = json.loads(payload)['contents']['contents'][-1]
     assert cards[-1]['footer'] == original['footer']
-    assert cards[-1]['body']['contents'][1:-1] == original['body']['contents'][1:]
+    assert cards[-1]['body']['contents'][:-1] == original['body']['contents']
     assert cards[-1]['body']['contents'][-1]['text'] == '本案 DEMO-001 的額外說明。\n\n請先核對服務日期。'
     assert 'NT$ 99,999' in str(result[DOCUMENTS_KEY])
+    profile_message, first, second, weekly_message, decision_message = json.loads(_request_body(delivery))['messages']
+    profile_links = [bubble['footer']['contents'][0]['action']['uri']
+                     for bubble in profile_message['contents']['contents']]
+    assert profile_links == [profile['staff_web_url'] for profile in profiles]
+    assert [first['type'], second['type'], weekly_message['type']] == ['image'] * 3
+    assert weekly_message['originalContentUrl'] == cards[-2]['hero']['url']
+    assert decision_message['contents']['contents'] == [cards[-1]]
 
 
 def test_snapshot_repository_uses_parameterized_key_and_closed_document_index():
@@ -254,21 +282,95 @@ def test_compact_service_and_payment_layout_keeps_owner_values_without_recalcula
         assert value in visible
 
 
-def test_provider_receives_pictures_and_actions_but_never_private_document_metadata():
-    from infrastructure.line.messaging_api_adapter import _request_body
-    old = json.loads(customer_confirmation_card('DEMO-001', ({'id': 1, 'name': '範例月嫂'},), (), (), (), 'interaction', '確認說明'))
-    result = with_table_images(old, (document(), document(), document()), 'delivery:demo', NOW)
-    request = SimpleNamespace(payload_json=json.dumps(result), recipient=SimpleNamespace(identity=SimpleNamespace(value='U-demo')))
-    wire = json.loads(_request_body(request))
-    assert DOCUMENTS_KEY not in wire['messages'][0]
+@pytest.mark.parametrize('candidate', [True, False], ids=['candidate', 'customer'])
+def test_provider_sends_package_in_one_push_with_the_expected_native_images(candidate):
+    from unittest.mock import Mock
+    from api.routes import line_table_images as routes
+    from infrastructure.line.messaging_api_adapter import LineMessagingApiAdapter, _request_body
+    from infrastructure.mysql.line_delivery_task_repository import MySqlLineDeliveryTaskRepository
+    from shared_kernel.identities import IdempotencyKey
+    from subsystems.line.table_image_contracts import weekly_document
+    if candidate:
+        card = candidate_contact_information_card('DEMO-001', 1, (('服務約定', (('每日時數', '8'),)),), 'interaction')
+    else:
+        card = customer_confirmation_card('DEMO-001', ({'id': 1, 'name': '範例月嫂'},), (), (), (), 'interaction', '確認說明')
+    weekly = weekly_document('DEMO-001', ({
+        'week_number': 1, 'week_start_date': '2026-12-09', 'week_end_date': '2026-12-15',
+        'service_hours_per_day': 8, 'weekly_work_days': 5, 'weekly_hours': 40,
+    },))
+    result = with_table_images(json.loads(card), (document(), document(), weekly), 'delivery:demo', NOW, candidate=candidate)
+    request = SimpleNamespace(
+        payload_json=json.dumps(result), idempotency_key=IdempotencyKey('delivery:demo'),
+        recipient=SimpleNamespace(identity=SimpleNamespace(value='U-demo')),
+    )
+    session = Mock()
+    session.post.return_value = SimpleNamespace(status_code=200, headers={'x-line-request-id': 'demo-request'})
+    LineMessagingApiAdapter('fixture-token', session=session).send(request)
+    session.post.assert_called_once()
+    assert session.post.call_args.args == ('https://api.line.me/v2/bot/message/push',)
+    wire = json.loads(session.post.call_args.kwargs['data'])
+    assert wire['to'] == 'U-demo'
+    *images, remaining = wire['messages']
+    assert len(images) == 3
+    for index, message in enumerate(images):
+        url = result[DOCUMENTS_KEY][index]['url']
+        assert message == {'type': 'image', 'originalContentUrl': url, 'previewImageUrl': url}
+        claim = image_claim(urlsplit(url).path.rsplit('/', 1)[-1], NOW)
+        assert (claim['key'], claim['index']) == ('delivery:demo', index)
+    assert remaining['type'] == 'flex'
+    assert remaining['contents']['contents'] == result['contents']['contents'][len(images):]
+    assert 'footer' in remaining['contents']['contents'][-1]
+    assert DOCUMENTS_KEY not in json.dumps(wire)
     assert '完整長內容' not in json.dumps(wire, ensure_ascii=False)
-    assert 'hero' in json.dumps(wire)
     assert DOCUMENTS_KEY in json.loads(request.payload_json)
     from subsystems.line.table_image_messages import admin_picture_payload
     display = admin_picture_payload(request.payload_json)
     assert DOCUMENTS_KEY not in display
     assert '/table-images/lti_' not in display
     assert DOCUMENTS_KEY in request.payload_json  # Original committed request is unchanged.
+
+    @contextmanager
+    def cursor():
+        yield SimpleNamespace(execute=lambda *_: None, fetchone=lambda: {'payload_snapshot': request.payload_json})
+
+    @contextmanager
+    def unit():
+        yield SimpleNamespace(delivery_tasks=MySqlLineDeliveryTaskRepository(SimpleNamespace(cursor=cursor)))
+
+    now = NOW
+    query = LineTableImageQuery(unit, render_table_image, lambda: now)
+    web = FastAPI()
+    web.include_router(routes.router)
+    web.dependency_overrides[routes.get_table_image_query] = lambda: query
+    with TestClient(web) as client:
+        for message in images:
+            response = client.get(urlsplit(message['previewImageUrl']).path)
+            assert response.status_code == 200
+            assert response.headers['content-type'] == 'image/png'
+            assert len(response.content) <= 1_000_000
+            assert max(Image.open(BytesIO(response.content)).size) <= 1024
+        now += timedelta(days=7)
+        assert client.get(urlsplit(images[0]['originalContentUrl']).path).status_code == 404
+
+    # A job with two native images keeps its committed format on retry.
+    del result[DOCUMENTS_KEY][2]['standalone']
+    if not candidate:
+        cards = result['contents']['contents']
+        decision = cards.pop()
+        cards[-1]['body']['contents'].extend(decision['body']['contents'][1:])
+        cards[-1]['footer'] = decision['footer']
+    request.payload_json = json.dumps(result)
+    previous = json.loads(_request_body(request))['messages']
+    assert previous[:2] == images[:2]
+    assert previous[2]['contents']['contents'] == result['contents']['contents'][2:]
+
+    # A job created before native images keeps the same wire format on retry.
+    for item in result[DOCUMENTS_KEY]:
+        item.pop('standalone', None)
+    request.payload_json = json.dumps(result)
+    assert json.loads(_request_body(request))['messages'] == [
+        {key: value for key, value in result.items() if key != DOCUMENTS_KEY},
+    ]
 
 
 def test_confirmation_pdf_pages_reuse_committed_image_read_and_single_push():
@@ -295,11 +397,11 @@ def test_confirmation_pdf_pages_reuse_committed_image_read_and_single_push():
     stored = canonical_line_payload_json(with_resume_images(pictured, pages, 'delivery:demo', NOW))
     request = SimpleNamespace(payload_json=stored, recipient=SimpleNamespace(identity=SimpleNamespace(value='U-demo')))
     messages = json.loads(_request_body(request))['messages']
-    assert [message['type'] for message in messages] == ['flex']
+    assert [message['type'] for message in messages] == ['flex', 'image', 'image', 'image', 'flex']
     slides = messages[0]['contents']['contents']
-    assert len(slides) == 5
+    assert len(slides) == 2
     assert all(slide['hero']['type'] == 'image' for slide in slides)
-    assert slides[-1]['footer'] == payload['contents']['contents'][-1]['footer']
+    assert messages[-1]['contents']['contents'][-1]['footer'] == payload['contents']['contents'][-1]['footer']
     assert DOCUMENTS_KEY not in messages[0]
     assert '下載履歷' not in json.dumps(messages, ensure_ascii=False)
 
@@ -318,7 +420,9 @@ def test_confirmation_pdf_pages_reuse_committed_image_read_and_single_push():
         assert query.read(url.rsplit('/', 1)[1]) == page
 
     previous = json.loads(stored)
-    previous['contents']['contents'] = [payload['contents']['contents'][0], *slides[2:]]
+    for item in previous[DOCUMENTS_KEY][:3]:
+        del item['standalone']
+    previous['contents']['contents'] = [payload['contents']['contents'][0], *previous['contents']['contents'][2:]]
     request.payload_json = canonical_line_payload_json(previous)
     previous_messages = json.loads(_request_body(request))['messages']
     assert previous_messages == [

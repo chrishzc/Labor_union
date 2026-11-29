@@ -203,8 +203,15 @@ class _FakeGroupHelperUoW:
         self.service_commenced = is_started if service_commenced is None else service_commenced
         self.schedule_rows = schedule_rows
         self.service_completed = service_completed
-        self.order_information_sections = order_information_sections
         self.client_name = client_name or "林小姐"
+        if order_information_sections is not None:
+            from subsystems.line.case_information_query import CustomerCaseInformation
+            self.order_information = SimpleNamespace(
+                load_customer_case_information=lambda _: CustomerCaseInformation(
+                    "王淑芬", self.client_name, order_information_sections, (),
+                )
+            )
+            self.deposit_notifications = SimpleNamespace(contract_completed=lambda _: False)
 
     def group_helper_context(self, case_no: str, user_id: str) -> dict[str, Any] | None:
         if case_no != self.order_groups.case_no:
@@ -234,8 +241,6 @@ class _FakeGroupHelperUoW:
             "is_admin": user_id == "U-admin-1",
             "admin_user_id": 5 if user_id == "U-admin-1" else None,
         }
-        if self.order_information_sections is not None:
-            ctx["order_information_sections"] = self.order_information_sections
         return ctx
 
 
@@ -354,8 +359,9 @@ def test_satisfaction_survey_default_replies_plain_text_without_link() -> None:
 
 
 def test_menu_aliases_pre_start_shows_datetimepicker_and_post_start_hides_confirm_start() -> None:
-    app = _make_app()
-    for idx, alias in enumerate(("小幫手", "工會", "月嫂選單", "服務選單")):
+    menu_aliases = ["小幫手", "工會", "月嫂選單", "服務選單"]
+    app = _make_app(custom_aliases={"group_helper_menu": menu_aliases})
+    for idx, alias in enumerate(menu_aliases):
         uow = _FakeGroupHelperUoW(is_started=False)
         handled = app.handle_message(
             _make_inbox(f"evt-menu-{idx}", {"type": "message", "message": {"type": "text", "text": alias}}),
@@ -634,8 +640,19 @@ def test_workflow2_postponement_liff_conflict_and_in_group_agreement_zero_push(m
     else:
         monkeypatch.delenv("LINE_STAFF_SCHEDULE_LIFF_ID", raising=False)
     monkeypatch.setenv("LINE_LIFF_ID", "synthetic-shared-liff")
-    app = _make_app()
+    app = _make_app(custom_aliases={"group_postponement": ["順延日期"]})
     uow = _FakeGroupHelperUoW(is_started=True)
+
+    assert not app.handle_message(
+        _make_inbox(
+            "evt-postpone-retired-alias",
+            {"type": "message", "message": {"type": "text", "text": "順延日期：2026-06-12→2026-06-15"}},
+            user_id="U-staff-1",
+        ),
+        uow,
+    )
+    assert not uow.delivery_tasks.requests
+    assert not uow._helper_proposals
 
     # 1. Each menu opening returns the same case-specific LIFF entry.
     def open_entry(event_id):
@@ -1375,6 +1392,7 @@ def test_group_helper_case_information_postback_and_text_reply() -> None:
 
     app = _make_app()
     uow = _FakeGroupHelperUoW(is_started=False, order_information_sections=sample_sections)
+    uow._connection = SimpleNamespace(cursor=lambda: nullcontext(object()))
 
     # 1. 客戶點擊 Postback 按鈕
     assert (
@@ -1393,8 +1411,9 @@ def test_group_helper_case_information_postback_and_text_reply() -> None:
     payload = json.loads(req.payload_json)
     assert payload["type"] == "flex"
     assert "C-2026-01" in payload["altText"]
-    bubble = payload["contents"]
-    assert bubble["header"]["contents"][1]["text"] == "服務條件與費用約定"
+    bubble, details = payload["contents"]["contents"]
+    assert bubble["header"]["contents"][1]["text"] == "訂單資訊－1｜服務條件與費用"
+    assert details["header"]["contents"][1]["text"] == "訂單資訊－2｜飲食與照護需求"
     assert "王淑芬" in bubble["header"]["contents"][2]["text"]
 
     body_nodes = bubble["body"]["contents"]
@@ -1430,6 +1449,7 @@ def test_group_helper_case_information_postback_and_text_reply() -> None:
 
     # 3. 無 sections 時優雅降級
     empty_uow = _FakeGroupHelperUoW(is_started=False, order_information_sections=())
+    empty_uow._connection = uow._connection
     assert (
         app.handle_postback(
             _make_inbox(
@@ -1442,7 +1462,7 @@ def test_group_helper_case_information_postback_and_text_reply() -> None:
         is True
     )
     empty_payload = json.loads(empty_uow.delivery_tasks.requests[-1].payload_json)
-    assert "目前無此案件之服務條件與費用約定資料" in str(empty_payload)
+    assert "目前無此案件資料" in str(empty_payload)
 
 
 @pytest.mark.parametrize(
@@ -1496,7 +1516,7 @@ def test_group_helper_case_information_displays_effective_virtual_account(
 
     payload = json.loads(uow.delivery_tasks.requests[-1].payload_json)
     assert case_no in payload["altText"]
-    body = json.dumps(payload["contents"]["body"], ensure_ascii=False)
+    body = json.dumps(payload["contents"]["contents"][0]["body"], ensure_ascii=False)
     assert f'"text": "{expected_account}"' in body
     if expected_account.isdigit():
         assert f'"clipboardText": "{expected_account}"' in body

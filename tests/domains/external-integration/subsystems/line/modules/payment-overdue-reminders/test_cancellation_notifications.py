@@ -18,6 +18,7 @@ from subsystems.client_finance.case_accounting_query import ClientAccountingItem
 from subsystems.line.cancellation_notifications import (
     CancellationNoticeConflict, CancellationNoticeDelivery, CancellationNoticeSource,
     CancellationNotificationApplication, cancellation_notice_delivery_is_current,
+    current_cancellation_notice_delivery,
 )
 from subsystems.line.capabilities import LineCapability
 from subsystems.line.delivery_worker import LineDeliveryWorker
@@ -180,6 +181,25 @@ def test_worker_stops_stale_recipient_without_provider(service):
     worker = LineDeliveryWorker(lambda: nullcontext(unit), None, "test", lambda: now)
     assert not worker._still_sendable(task)
     assert len(unit.cancellations) == 1
+
+
+def test_readonly_delivery_alert_excludes_old_case_version_and_replaced_task(service):
+    unit, app = service
+    preview, = app.previews(SOURCE.case_no, ACTOR)
+    task_id, _ = app.send(SOURCE.case_no, preview.kind, preview.fingerprint, ACTOR)
+    request, = unit.requests.values()
+    task = SimpleNamespace(request=request, task_id=SimpleNamespace(value=task_id))
+    reference = request.source_aggregate_identity
+    unit.deliveries[reference] = CancellationNoticeDelivery(task_id, 'uncertain')
+    expected_commits = unit.commits
+
+    assert current_cancellation_notice_delivery(unit, task).status == 'uncertain'
+    unit.deliveries[reference] = CancellationNoticeDelivery(task_id + 1, 'pending')
+    assert current_cancellation_notice_delivery(unit, task) is None
+    unit.deliveries[reference] = CancellationNoticeDelivery(task_id, 'failed')
+    unit.source = replace(SOURCE, event_id=SOURCE.event_id + 1)
+    assert current_cancellation_notice_delivery(unit, task) is None
+    assert unit.commits == expected_commits and not unit.cancellations
 
 
 def test_closed_command_rejects_client_text_or_recipient_and_read_only_actor(service):

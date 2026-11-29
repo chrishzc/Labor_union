@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import timedelta
-from typing import Any
+from hashlib import sha256
+from typing import Any, Mapping
 
 from pymysql.err import IntegrityError
 
@@ -27,13 +29,14 @@ from infrastructure.mysql.line_repository_support import (
     optional_row,
     source_identity,
 )
-from shared_kernel.fingerprints import PreviewFingerprint
+from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.identities import ExpectedVersion
 from subsystems.line.delivery_contracts import REPLY_ONLY_WEBHOOK_SOURCE
 from subsystems.line.order_group_contracts import (
     GROUP_BINDING_REPLY_TTL,
     GroupBindingPreviousReply,
     GroupBindingReplyStage,
+    group_binding_reply_key,
     group_binding_reply_key_prefix,
 )
 from subsystems.line.webhook_contracts import (
@@ -90,6 +93,7 @@ class MySqlLineWebhookInboxRepository:
         return GroupBindingPreviousReply(
             GroupBindingReplyStage(row["binding_reply_stage"]),
             _snapshot(row).event,
+            _optional_text(_retained_fields(canonical_json_value(row["payload_snapshot"])).get("binding_case_no")),
         )
 
     def transition(
@@ -110,6 +114,7 @@ class MySqlLineWebhookInboxRepository:
                 (
                     target_status.value,
                     target_status.value,
+                    _retained_payload(cursor, _snapshot(row).event, target_status),
                     event_id.value,
                     expected_version.value,
                 ),
@@ -163,14 +168,16 @@ class MySqlLineWebhookInboxRepository:
             if row is None:
                 raise LookupError("line_webhook_event_not_found")
             _require_matching_lease(row, command)
+            retained_payload = _retained_payload(cursor, _snapshot(row).event, command.target_status)
             cursor.execute(
                 _COMPLETE_SQL,
                 (
                     command.target_status.value,
                     database_utc(next_attempt_at) if next_attempt_at else None,
-                    command.error_code,
-                    command.error_message,
+                    command.error_code if retained_payload is None else None,
+                    command.error_message if retained_payload is None else None,
                     _processed_at(command),
+                    retained_payload,
                     command.event.event.event_id.value,
                     command.lease.owner,
                     command.event.version.value,
@@ -266,15 +273,52 @@ def _same_provider_event(stored: CanonicalLineWebhookEvent, received: CanonicalL
     if not (stored.uses_provider_event_id and received.uses_provider_event_id
             and stored.destination_id == received.destination_id):
         return False
+    previous = _retained_fields(stored.payload_json).get("redelivery_fingerprint")
+    if previous is None:
+        previous = _redelivery_fingerprint(json.loads(stored.payload_json))
+    return previous == _redelivery_fingerprint(json.loads(received.payload_json))
+
+
+def _redelivery_fingerprint(payload: dict[str, object]) -> str:
     volatile = {"replyToken", "deliveryContext", "immediate_reply_sent"}
-    previous = {key: value for key, value in json.loads(stored.payload_json).items() if key not in volatile}
-    current = {key: value for key, value in json.loads(received.payload_json).items() if key not in volatile}
-    return previous == current
+    return fingerprint_payload({key: value for key, value in payload.items() if key not in volatile}).value
 
 
-def _snapshot(row: object) -> LineWebhookInboxSnapshot:
-    if not isinstance(row, dict):
-        row = dict(row)
+def _retained_fields(payload_json: str) -> dict[str, object]:
+    retained = json.loads(payload_json).get("_webhook_receipt")
+    return retained if isinstance(retained, dict) else {}
+
+
+def _retained_payload(
+    cursor: Any,
+    event: CanonicalLineWebhookEvent,
+    status: LineWebhookProcessingStatus,
+) -> str | None:
+    if status not in {LineWebhookProcessingStatus.PROCESSED, LineWebhookProcessingStatus.IGNORED}:
+        return None
+    payload = json.loads(event.payload_json)
+    retained: dict[str, str] = {}
+    if event.uses_provider_event_id:
+        retained["redelivery_fingerprint"] = _redelivery_fingerprint(payload)
+    postback = payload.get("postback")
+    if event.event_type == "postback" and isinstance(postback, dict):
+        data = postback.get("data")
+        accepted = re.fullmatch(r"matching:([A-Za-z0-9_-]{20,191}):accepted", data.strip()) if isinstance(data, str) else None
+        if accepted is not None:
+            retained["matching_accepted_token_sha256"] = sha256(accepted.group(1).encode()).hexdigest()
+    message = payload.get("message")
+    if event.source.source_type.value == "group" and event.source.user_id and isinstance(message, dict):
+        text = message.get("text")
+        case_no = text.strip() if message.get("type") == "text" and isinstance(text, str) else ""
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,50}", case_no):
+            key = group_binding_reply_key(event, GroupBindingReplyStage.URL)
+            cursor.execute(_GROUP_BINDING_CASE_REPLY_SQL, (key, REPLY_ONLY_WEBHOOK_SOURCE, event.event_id.value))
+            if cursor.fetchone() is not None:
+                retained["binding_case_no"] = case_no
+    return json.dumps({"_webhook_receipt": retained}, sort_keys=True, separators=(",", ":"))
+
+
+def _snapshot(row: Mapping[str, Any]) -> LineWebhookInboxSnapshot:
     event = CanonicalLineWebhookEvent(
         event_id=LineWebhookEventId(str(row["event_identity"])),
         destination_id=LineDestinationId(str(row["destination_id"])),
@@ -297,10 +341,12 @@ def _snapshot(row: object) -> LineWebhookInboxSnapshot:
         int(row.get("attempt_count", 0)),
         _lease(row, event.event_id),
         int(row.get("max_attempts", 5)),
+        int(row["id"]) if "id" in row else None,
+        aware_utc(row["received_at_utc"]) if "received_at_utc" in row else None,
     )
 
 
-def _lease(row: dict[str, object], event_id: LineWebhookEventId):
+def _lease(row: Mapping[str, Any], event_id: LineWebhookEventId) -> LineWebhookLease | None:
     owner = _optional_text(row.get("lease_owner"))
     if owner is None:
         return None
@@ -355,7 +401,7 @@ _INSERT_SQL = (
     "is_redelivery) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
 )
 _SELECT_SQL = (
-    "SELECT event_identity,destination_id,event_type,source_type,source_identity,"
+    "SELECT id,received_at_utc,event_identity,destination_id,event_type,source_type,source_identity,"
     "source_user_id,occurred_at_utc,payload_fingerprint,payload_snapshot,"
     "identity_source,is_redelivery,processing_status,aggregate_version,attempt_count,max_attempts,"
     "lease_owner,lease_acquired_at_utc,lease_expires_at_utc "
@@ -367,6 +413,10 @@ _LATEST_GROUP_BINDING_REPLY_SQL = (
     "STRAIGHT_JOIN line_inbox_events inbox ON inbox.event_identity=task.source_aggregate_identity "
     "WHERE task.idempotency_key LIKE %s AND task.source_aggregate_type=%s "
     "AND task.scheduled_at_utc>=%s ORDER BY task.id DESC LIMIT 1 FOR UPDATE"
+)
+_GROUP_BINDING_CASE_REPLY_SQL = (
+    "SELECT 1 FROM line_delivery_tasks WHERE idempotency_key=%s "
+    "AND source_aggregate_type=%s AND source_aggregate_identity=%s"
 )
 _CLAIM_CANDIDATES_SQL = (
     _SELECT_SQL.replace(" WHERE event_identity=%s", "")
@@ -394,6 +444,7 @@ _COMPLETE_SQL = (
     "UPDATE line_inbox_events SET processing_status=%s,next_attempt_at_utc=%s,"
     "error_code=%s,error_message=%s,processed_at_utc=%s,lease_owner=NULL,"
     "lease_acquired_at_utc=NULL,lease_expires_at_utc=NULL,"
+    "payload_snapshot=COALESCE(%s,payload_snapshot),"
     "aggregate_version=aggregate_version+1 WHERE event_identity=%s "
     "AND lease_owner=%s AND aggregate_version=%s"
 )
@@ -408,8 +459,9 @@ _NEXT_DUE_SQL = (
 _TRANSITION_SQL = (
     "UPDATE line_inbox_events SET processing_status=%s,"
     "aggregate_version=aggregate_version+1,"
-    "processed_at_utc=CASE WHEN %s IN ('processed','terminal_failed') "
-    "THEN CURRENT_TIMESTAMP(6) ELSE processed_at_utc END "
+    "processed_at_utc=CASE WHEN %s IN ('processed','ignored','terminal_failed') "
+    "THEN CURRENT_TIMESTAMP(6) ELSE processed_at_utc END,"
+    "payload_snapshot=COALESCE(%s,payload_snapshot) "
     "WHERE event_identity=%s AND aggregate_version=%s"
 )
 

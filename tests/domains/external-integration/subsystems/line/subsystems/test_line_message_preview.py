@@ -6,6 +6,7 @@ Description: 驗證 LINE 訊息唯讀公版目錄、主體查詢、退役模板�
 from contextlib import contextmanager
 from dataclasses import asdict
 import json
+import logging
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -100,12 +101,16 @@ def test_candidate_information_flow_preview_renders_three_images_and_one_shared_
     assert [button.text for button in reply.children[-1].children] == ["可以接案", "無法接案"]
 
 
-def test_render_uses_selected_facts_and_ephemeral_copy_without_saving():
+def test_render_uses_selected_facts_and_ephemeral_copy_without_saving(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
     configuration = Configuration(variables=("case_no",))
     result = app(configuration).render("notice", "選擇案件 {case_no}", "CASE-1", None, actor())
     assert result.text == "選擇案件 CASE-1"
     assert configuration.content == "案件 {case_no}"
     assert ("客戶", "林小姐") in [(f.id, f.label) for f in result.facts]
+    recreated = app(Configuration(variables=("case_no",), content=configuration.content))
+    assert recreated.render("notice", None, "CASE-1", None, actor()).text == "案件 CASE-1"
+    assert "選擇案件" not in caplog.text
 
 
 def test_general_question_preview_is_current_self_service_menu():
@@ -316,15 +321,19 @@ def test_catalog_includes_formal_sources_without_retired_or_unowned_test_templat
     ids = {entry.id for entry in catalog}
     assert {"card-customer-confirmation", "card-candidate-information-package",
             "card-candidate-information-1", "card-candidate-information-2", "card-candidate-information-3",
-            "service-menu", "identity-bound-customer", "identity-bound-staff", "identity-bound-admin",
-            "template-client_rebind_rejected", "template-staff_verification_rejected"} <= ids
+            "service-menu", "identity-customer-link", "identity-staff-link", "identity-admin-link"} <= ids
+    assert ids.isdisjoint({
+        "registration-approved-citizen", "registration-approved-non-citizen", "identity-pending",
+        "identity-bound-customer", "identity-bound-staff", "identity-bound-admin",
+        "template-client_rebind_rejected", "template-staff_verification_rejected",
+    })
     assert not {"retired", "template-new_user_d1", "template-new_user_d2", "template-new_user_d3", "template-v"} & ids
     assert {entry.id for entry in catalog if entry.format == 'flex' and entry.name.startswith('正式媒合－')} == {'card-customer-confirmation'}
     assert not {'card-caregiver-information', 'card-caregiver-information-2', 'card-customer-profiles'} & ids
     assert not {'runtime-system-health', 'old-admin-health', 'old-complaint'} & ids
 
 
-def test_unused_identity_templates_are_hidden_without_removing_rule_backed_notifications():
+def test_liff_result_templates_are_hidden_even_when_a_saved_rule_references_them():
     from subsystems.line.configuration_store import read_raw_config
     from copy import deepcopy
     templates = read_raw_config('message_templates')
@@ -335,7 +344,7 @@ def test_unused_identity_templates_are_hidden_without_removing_rule_backed_notif
     catalog = LineMessagePreviewApplication._catalog(templates, {'rules': [
         {'id': 'configured-active-notification', 'template_id': 'register_success'}]})
     assert not {'template-' + key for key in unused} & {item.id for item in catalog}
-    assert 'configured-active-notification' in {item.id for item in catalog}
+    assert 'configured-active-notification' not in {item.id for item in catalog}
     assert templates == before
 
 
@@ -558,9 +567,10 @@ def test_substitute_and_date_record_preview_disclose_sparse_dates_and_caregiver(
 
 
 def test_current_group_preview_names_use_case_group_terminology():
-    names = [item.name for item in app().catalog(actor()) if item.id.startswith('group-')]
-    assert names and all('服務群組' not in name for name in names)
-    assert set(names) == {'案件群組邀請卡－客戶', '案件群組邀請卡－月嫂'}
+    names = {item.id: item.name for item in app().catalog(actor()) if item.id.startswith('group-')}
+    assert all('服務群組' not in name for name in names.values())
+    assert names['group-invitation-customer'] == '案件群組邀請卡－客戶'
+    assert names['group-invitation-staff'] == '案件群組邀請卡－月嫂'
 
 
 def test_group_helper_only_completed_sample_shows_survey():
@@ -649,47 +659,6 @@ def test_all_editable_builtin_messages_have_copy_and_genesis_is_not_mutated():
     assert next(iter(defaults.values()))["content"] != "只修改候選設定"
 
 
-@pytest.mark.parametrize("reviewed", [False, True])
-def test_each_identity_success_uses_its_own_saved_copy_and_keeps_existing_tasks(reviewed):
-    from datetime import datetime, timezone
-    from types import SimpleNamespace
-    from domains.line.identities import LineUserId, LineReviewRequestId
-    from domains.line.identity_binding import LineBindingSubjectType
-    from domains.line.review import LineReviewStatus
-    from shared_kernel.identities import CorrelationId
-    from subsystems.line.identity_application import _enqueue_result_message
-    from subsystems.line.identity_review_application import _enqueue_decision_message
-    from subsystems.line.identity_contracts import LineIdentityApplyResult, LineIdentityApplyStatus
-    from subsystems.line.message_copy import IDENTITY_SUCCESS_TEMPLATES
-    from subsystems.line.message_copy_catalog import effective_copy_definition
-    definition = effective_copy_definition({"templates": []})
-    texts = {"customer": "客戶：請查看案件進度", "staff": "月嫂：請補齊可服務時段", "admin": "工會：請查看待辦"}
-    for template in definition["templates"]:
-        role = next((role for role, identifier in IDENTITY_SUCCESS_TEMPLATES.items() if identifier == template["id"]), None)
-        if role:
-            template["content"] = texts[role]
-    tasks = []
-    unit = SimpleNamespace(configurations=SimpleNamespace(get=lambda kind: LineConfigurationSnapshot(kind, LineConfigurationRevision(8), canonical_line_payload_json(definition))),
-                           delivery_tasks=SimpleNamespace(enqueue=tasks.append, exists_for_key=lambda key: any(task.idempotency_key == key for task in tasks)))
-    now = datetime(2026, 11, 1, tzinfo=timezone.utc)
-    for role in LineBindingSubjectType:
-        if reviewed:
-            snapshot = SimpleNamespace(status=LineReviewStatus.APPROVED, subject_type=role, line_user_id=LineUserId("U" + role.value))
-            command = SimpleNamespace(request_id=LineReviewRequestId(1), idempotency_key=SimpleNamespace(value="review-" + role.value), correlation_id=CorrelationId("review-copy"))
-            _enqueue_decision_message(unit, snapshot, command, now)
-        else:
-            result = LineIdentityApplyResult(LineIdentityApplyStatus.BOUND, LineUserId("U" + role.value), role, "1")
-            _enqueue_result_message(unit, result, CorrelationId("identity-copy"), now)
-    assert [json.loads(task.payload_json)["text"] for task in tasks] == list(texts.values())
-    frozen = tasks[0].payload_json
-    next(t for t in definition["templates"] if t["id"] == IDENTITY_SUCCESS_TEMPLATES["customer"])["content"] = "新的客戶文案"
-    assert tasks[0].payload_json == frozen
-    if not reviewed:
-        result = LineIdentityApplyResult(LineIdentityApplyStatus.BOUND, LineUserId("Ucustomer"), LineBindingSubjectType.CUSTOMER, "1")
-        _enqueue_result_message(unit, result, CorrelationId("identity-copy-replay"), now)
-        assert len(tasks) == 3
-
-
 def test_card_copy_handles_multiple_profiles_without_overwriting_data_or_actions():
     from copy import deepcopy
     from subsystems.scheduling.matching_line_cards import customer_profiles_card
@@ -758,9 +727,31 @@ def test_progress_without_owner_context_does_not_invent_case_facts_from_copy_def
     definition = effective_copy_definition({"templates": []})
     unit = SimpleNamespace(customer_service=SimpleNamespace(latest_client_case=lambda user: None),
         configurations=SimpleNamespace(get=lambda kind: LineConfigurationSnapshot(kind, LineConfigurationRevision(1), canonical_line_payload_json(definition))))
-    result = LineServiceHelpApplication(lambda: None)._progress_payload(None, unit, SimpleNamespace(value="U-copy-test"))
+    result = LineServiceHelpApplication(lambda: None)._progress_payload(unit, SimpleNamespace(value="U-copy-test"))
     assert result == _progress_payload(None)
     assert "最新案件" not in result["text"]
+
+
+def test_unbound_progress_uses_menu_instead_of_saved_identity_link_copy():
+    from types import SimpleNamespace
+    from subsystems.line.message_copy import copy_template_id
+    from subsystems.line.message_copy_catalog import default_copy_templates
+    from subsystems.line.service_help_application import LineServiceHelpApplication
+
+    key = "service-progress-unbound"
+    archived = Configuration(copy_template_id(key), ("identity_url",), "舊綁定連結 {identity_url}")
+    current = Configuration(default_copy_templates()[key]["id"], (), "請點選圖文選單「預約與登記」完成綁定。")
+    for configuration, expected in (
+        (archived, "目前尚未找到您綁定的服務資料。請從訪客圖文選單點選「預約與登記」。"),
+        (current, current.content),
+    ):
+        unit = SimpleNamespace(
+            customer_service=SimpleNamespace(latest_client_case=lambda _: None),
+            configurations=SimpleNamespace(get=lambda kind: configuration.get(kind, actor())),
+        )
+        result = LineServiceHelpApplication(lambda: None)._progress_payload(unit, SimpleNamespace(value="U-copy-test"))
+        preview = app(configuration).render(key, None, None, None, actor(), sample=True)
+        assert result["text"] == preview.text == expected
 
 
 def test_every_builtin_card_supports_free_paragraphs_without_changing_provider_actions():
@@ -826,21 +817,39 @@ def test_old_card_copy_preserves_its_saved_title_while_the_new_description_is_em
     assert original == before
 
 
-def test_fixed_operator_feedback_and_admin_alerts_have_no_catalog_or_default_copy():
+def test_group_reply_public_previews_render_saved_and_draft_copy():
+    from subsystems.line.message_configuration import LineMessageConfigurationError
     from subsystems.line.message_copy_catalog import default_copy_templates
     from subsystems.line.configuration_store import read_raw_config
-    keys = {'group-bound','group-invitations-queued','group-error-invitation-url','group-format-invite',
-            'group-error-admin','group-error-order','group-error-unbound','group-error-identity',
-            'group-error-cancelled','group-error-unpaid','group-error-occupied','group-format-empty',
-            'group-format-case','group-format-url','group-format-spacing','group-format-split',
-            'group-format-invalid-case','group-format-invalid-url','runtime-system-health'}
+    from subsystems.line.order_group_application import GROUP_OPERATOR_REPLY_COPY
+
+    fixed = {'group-error-invitation-url', 'group-error-admin', 'group-error-order', 'group-error-unbound',
+             'group-error-identity', 'group-error-cancelled', 'group-error-unpaid', 'group-error-occupied',
+             'runtime-system-health'}
     from pathlib import Path
     rules = json.loads(Path('config/notification_rules.json').read_text(encoding='utf-8'))
-    catalog = LineMessagePreviewApplication._catalog(read_raw_config('message_templates'),rules)
+    catalog = LineMessagePreviewApplication._catalog(read_raw_config('message_templates'), rules)
     ids = {item.id for item in catalog}
-    assert not keys & ids and not keys & set(default_copy_templates())
+    defaults = default_copy_templates()
+    assert not fixed & ids and not fixed & defaults.keys()
+    assert GROUP_OPERATOR_REPLY_COPY.keys() <= ids
     assert {'group-invitation-customer','group-invitation-staff'} <= ids
     assert not {'LU96-M4-SAFE-ALERT-RULE-V1','LU96-M4-COMPLAINT-HIGH-RULE-V1'} & ids
-    for key in keys:
+    for key in fixed:
         with pytest.raises(MessagePreviewNotFound):
-            app().render(key,None,None,None,actor(),sample=True)
+            app().render(key, None, None, None, actor(), sample=True)
+
+    for key, default in GROUP_OPERATOR_REPLY_COPY.items():
+        selected = defaults[key]
+        variables = tuple(variable['name'] for variable in selected['variables'])
+        configuration = Configuration(selected['id'], variables, '已儲存。\n' + default)
+        application = app(configuration)
+        saved = application.render(key, None, None, None, actor(), sample=True)
+        draft = application.render(key, content='未儲存。\n' + default, case_no=None, staff_id=None, actor=actor(), sample=True)
+        assert saved.status == draft.status == 'ready'
+        assert saved.text.startswith('已儲存。\n')
+        assert draft.text.startswith('未儲存。\n')
+        assert all('{' + variable + '}' not in draft.text for variable in variables)
+    with pytest.raises(LineMessageConfigurationError, match='LINE 字數上限'):
+        app().render('group-format-invite', 'A' * 4984 + '{binding_format}', None, None, actor(), sample=True)
+    assert app().render('group-bound', None, None, None, actor()).status == 'unavailable'

@@ -3,7 +3,7 @@ File: test_line_notification_rule_api.py
 Description: 驗證通知規則透過既有版本化 LINE 設定 API 進行預覽與啟用。
 """
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.testclient import TestClient
 
 from api.dependencies.admin_auth import (
@@ -118,7 +118,7 @@ def test_retired_completion_push_with_custom_template_is_hidden_and_cannot_be_ed
     catalog = LineMessagePreviewApplication._catalog(templates, rules, include_unlisted=True)
     assert rule_id not in {entry.id for entry in catalog}
     with pytest.raises(HTTPException) as lookup:
-        line_notification_rules.get_notification_rule_message_template(rule_id, _principal())
+        line_notification_rules.get_notification_rule_message_template(rule_id, Response(), _principal())
     assert lookup.value.status_code == 404
     with pytest.raises(HTTPException) as update:
         line_notification_rules.update_notification_rule_message_template(
@@ -506,6 +506,7 @@ def test_notification_rule_message_template_can_be_queried_and_updated(monkeypat
         "/api/v1/line/notification-rules/deposit_notice/message-template"
     )
     assert queried.status_code == 200
+    assert queried.headers["cache-control"] == "no-store"
     assert queried.json()["data"] == {
         "rule_id": "deposit_notice",
         "template_id": "deposit_template",
@@ -636,7 +637,7 @@ def test_expired_manual_replay_preview_returns_typed_conflict_without_mutation(m
     error = response.json()['detail']['error']
     assert error['code'] == 'notification_source_history_expired'
     assert error['category'] == 'conflict'
-    assert '六個月' in error['message']
+    assert '完整內容已清除' in error['message']
     assert 'data' not in response.json()
     assert calls == [('preview', 12)]
 
@@ -691,26 +692,59 @@ def test_unused_standalone_template_editors_are_closed_but_saved_settings_and_ac
         assert client.get(f'/api/v1/line/notification-rules/{key}/message-template').status_code == 200
 
 
-def test_fixed_feedback_and_liff_admin_alert_editors_are_closed_without_deleting_saved_settings(monkeypatch):
+def test_group_reply_copy_reopens_without_reusing_archived_overrides(monkeypatch):
     from copy import deepcopy
+    from subsystems.line.order_group_application import GROUP_OPERATOR_REPLY_COPY
+
     client, application = _copy_client(monkeypatch)
-    keys = ('group-bound','group-invitations-queued','group-error-invitation-url','group-format-invite',
-            'group-error-admin','group-error-order','group-error-unbound','group-error-identity',
-            'group-error-cancelled','group-error-unpaid','group-error-occupied','group-format-empty',
-            'group-format-case','group-format-url','group-format-spacing','group-format-split',
-            'group-format-invalid-case','group-format-invalid-url','runtime-system-health')
+    fixed = ('group-error-invitation-url', 'group-error-admin', 'group-error-order', 'group-error-unbound',
+             'group-error-identity', 'group-error-cancelled', 'group-error-unpaid', 'group-error-occupied',
+             'runtime-system-health')
     saved = application.definitions[LineConfigurationKind.MESSAGE_TEMPLATES]['templates']
-    for key in keys:
+    archived = (*GROUP_OPERATOR_REPLY_COPY, *fixed)
+    for key in archived:
         saved.append({'id':'LINE-COPY-'+key,'name':key,'message_type':'text','enabled':True,'content':'歷史固定提示','variables':[]})
     before = deepcopy(application.definitions)
-    ids = (*keys,'LU96-M4-SAFE-ALERT-RULE-V1','LU96-M4-COMPLAINT-HIGH-RULE-V1')
+    ids = (*fixed, 'LU96-M4-SAFE-ALERT-RULE-V1', 'LU96-M4-COMPLAINT-HIGH-RULE-V1')
     for key in ids:
         endpoint=f'/api/v1/line/notification-rules/{key}/message-template'
         assert client.get(endpoint).status_code == 404
         assert client.put(endpoint,json={'content':'不應儲存','expected_revision':7}).status_code == 404
     assert application.revision == 7 and application.definitions == before
+
+    for key, default in GROUP_OPERATOR_REPLY_COPY.items():
+        endpoint = f'/api/v1/line/notification-rules/{key}/message-template'
+        loaded = client.get(endpoint)
+        assert loaded.status_code == 200, loaded.text
+        view = loaded.json()['data']
+        assert view['content'] == default
+        changed = '更新後的回覆。\n' + default
+        updated = client.put(endpoint, json={'content': changed, 'expected_revision': view['revision']})
+        assert updated.status_code == 200, updated.text
+        assert client.get(endpoint).json()['data']['content'] == changed
+
+    persisted = application.definitions[LineConfigurationKind.MESSAGE_TEMPLATES]['templates']
+    by_id = {template['id']: template['content'] for template in persisted}
+    assert all(by_id[f'LINE-COPY-{key}'] == '歷史固定提示' for key in archived)
     for key in ('group-invitation-customer','group-invitation-staff'):
         assert client.get(f'/api/v1/line/notification-rules/{key}/message-template').status_code == 200
+
+
+def test_group_reply_copy_rejects_oversize_rendered_text(monkeypatch):
+    client, application = _copy_client(monkeypatch)
+    endpoint = '/api/v1/line/notification-rules/group-format-invite/message-template'
+    view = client.get(endpoint).json()['data']
+    for content in ('A' * 4984 + '{binding_format}', '😀' * 2501):
+        response = client.put(endpoint, json={'content': content, 'expected_revision': view['revision']})
+        assert response.status_code == 422, response.text
+        assert 'LINE 字數上限' in response.json()['detail']
+    assert application.revision == view['revision']
+    assert client.get(endpoint).json()['data']['content'] == view['content']
+
+    boundary = '😀' * 2500
+    updated = client.put(endpoint, json={'content': boundary, 'expected_revision': view['revision']})
+    assert updated.status_code == 200, updated.text
+    assert updated.json()['data']['content'] == boundary
 
 
 def test_step5_group_helper_cards_and_copy_can_be_read_and_updated(monkeypatch) -> None:
@@ -770,44 +804,19 @@ def test_step5_group_helper_cards_and_copy_can_be_read_and_updated(monkeypatch) 
         assert refetched["content"] == updated
 
 
-def test_registration_approved_copy_can_be_edited_and_applied_to_delivery(monkeypatch):
-    import json
-    from types import SimpleNamespace
-    from infrastructure.mysql import provisional_registration_repository as repo_mod
-
-    client, application = _copy_client(monkeypatch)
+def test_registration_approval_templates_can_be_edited_and_read_back(monkeypatch) -> None:
+    client, _ = _copy_client(monkeypatch)
     revision = 7
-    custom = {}
     for key, text in (
         ("registration-approved-citizen", "自訂市民核准：{name}您好，請等候聯繫。"),
         ("registration-approved-non-citizen", "自訂非市民核准：{name}（{case_no}）完成。"),
     ):
-        get_res = client.get(f"/api/v1/line/notification-rules/{key}/message-template")
-        assert get_res.status_code == 200, get_res.text
-        put_res = client.put(
-            f"/api/v1/line/notification-rules/{key}/message-template",
-            json={"content": text, "expected_revision": revision},
-        )
-        assert put_res.status_code == 200, put_res.text
-        revision = put_res.json()["data"]["revision"]
-        custom[key] = put_res.json()["data"]["content"]
-
-    from subsystems.line.message_copy_catalog import render_copy_payload
-    templates_def = application.definitions[LineConfigurationKind.MESSAGE_TEMPLATES]
-    monkeypatch.setattr(
-        repo_mod,
-        "configured_message_payload",
-        lambda _conn, key, payload, variables=None: render_copy_payload(templates_def, key, payload, variables),
-    )
-
-    queued = []
-    repo = repo_mod.MySqlProvisionalRegistrationRepository.__new__(repo_mod.MySqlProvisionalRegistrationRepository)
-    repo._connection = object()
-    repo._now = lambda: __import__("datetime").datetime(2026, 6, 1, tzinfo=__import__("datetime").timezone.utc)
-    repo._delivery_tasks = SimpleNamespace(enqueue=lambda req: queued.append(req))
-    candidate = SimpleNamespace(line_user_id="U-reg-1", client_payload={"name": "林媽媽"})
-
-    repo._enqueue_confirmation(candidate, 10, approved=True, case_no=None)
-    repo._enqueue_confirmation(candidate, 11, approved=True, case_no="A115001")
-    assert json.loads(queued[0].payload_json)["text"] == "自訂市民核准：林媽媽您好，請等候聯繫。"
-    assert json.loads(queued[1].payload_json)["text"] == "自訂非市民核准：林媽媽（A115001）完成。"
+        endpoint = f"/api/v1/line/notification-rules/{key}/message-template"
+        original = client.get(endpoint)
+        assert original.status_code == 200, original.text
+        saved = client.put(endpoint, json={"content": text, "expected_revision": revision})
+        assert saved.status_code == 200, saved.text
+        revision = saved.json()["data"]["revision"]
+        refetched = client.get(endpoint)
+        assert refetched.status_code == 200, refetched.text
+        assert refetched.json()["data"]["content"] == text

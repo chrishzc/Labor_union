@@ -66,6 +66,7 @@ class ServiceStartView(BaseModel):
     leave_dates: list[LeaveDateChangeBody] = Field(default_factory=list)
     conflict_message: str | None = None
     handover_dates: list[str] = Field(default_factory=list)
+    invitation_blocker: Literal['substitute_line_not_bound', 'service_group_not_ready', 'deposit_required'] | None = None
 
 
 class HandoverContext(BaseModel):

@@ -40,11 +40,13 @@ jobs:
       - name: Install locked frontend dependencies without lifecycle hooks
         id: dependencies
         run: npm ci --ignore-scripts
-      - name: Verify candidate query and addition
+      - name: Verify candidate query, addition and notification recovery
         run: >-
           npm test -- --reporter=verbose
           src/tests/order_workbench_v2_candidate_query.test.tsx
           src/tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/candidate_single_add.test.tsx
+          src/tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/candidate_information_send.test.tsx
+          src/tests/order_workbench_v2_candidate_contact_status.test.tsx
       - name: Verify workbench navigation and freshness
         run: >-
           npm test -- --reporter=verbose --reporter=junit --outputFile=workbench-refresh-frontend.xml
