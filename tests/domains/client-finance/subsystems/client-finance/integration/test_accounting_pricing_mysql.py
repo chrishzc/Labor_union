@@ -605,7 +605,10 @@ def test_historical_accounting_preserves_refund_and_refund_reversal_kinds(databa
 
 
 def test_historical_accounting_keeps_over_refund_and_recovery_collection_in_their_formal_grains(database):
-    from infrastructure.mysql.client_payments_query_repository import query_case_accounting
+    from infrastructure.mysql.client_payments_query_repository import (
+        query_case_accounting,
+        query_case_accounting_receivable_items_batch,
+    )
 
     case_no = 'history-recovery-' + uuid4().hex[:12]
     seed_historical_accounting_case(case_no, '補助市民', 80, 120)
@@ -631,6 +634,27 @@ def test_historical_accounting_keeps_over_refund_and_recovery_collection_in_thei
         recovered = next(item for item in items if item.identity == recovery)
         assert recovered.actual_ntd == 150 and recovered.remaining_ntd == 50
         assert [row.amount_ntd for row in transactions if row.item_identity == recovery] == [150]
+
+        def read_recovery_rows():
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    'SELECT * FROM client_over_refund_recoveries WHERE recovery_identity=%s',
+                    (recovery,),
+                )
+                projection = tuple(cursor.fetchall())
+                cursor.execute(
+                    'SELECT * FROM client_over_refund_recovery_events WHERE recovery_identity=%s ORDER BY id',
+                    (recovery,),
+                )
+                return projection, tuple(cursor.fetchall())
+
+        before = read_recovery_rows()
+        absent = case_no + '-absent'
+        assert query_case_accounting_receivable_items_batch(connection, (case_no, absent)) == {
+            case_no: (recovered,),
+            absent: (),
+        }
+        assert read_recovery_rows() == before
     finally:
         connection.close()
 
