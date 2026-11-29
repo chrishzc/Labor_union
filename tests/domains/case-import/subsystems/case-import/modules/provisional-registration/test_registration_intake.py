@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -24,7 +25,9 @@ from domains.line.identities import LineUserId
 from subsystems.case_import.provisional_registration_types import (
     ProvisionalRegistrationConflictError, ProvisionalRegistrationStorageError,
 )
-from subsystems.case_import.registration_staging import StagedRegistration
+from subsystems.case_import.registration_staging import (
+    FormalRegistrationApprovalPort, RegistrationReviewApplication, RegistrationStagingPort, StagedRegistration,
+)
 
 
 REQUIRED_CARE_ANSWERS = {
@@ -116,6 +119,17 @@ def test_non_citizen_without_passbook_can_preview_apply_and_read_original_submis
             assert (line_user_id, key) == ("U-verified-synthetic", submission_id)
             return saved[0] if saved else None
 
+        def get(self, registration_id: int) -> StagedRegistration:
+            snapshot = saved[0]
+            assert snapshot.registration_id == registration_id
+            return snapshot
+
+        def reject(self, registration_id: int, expected_version: int, actor: str) -> StagedRegistration:
+            snapshot = self.get(registration_id)
+            assert snapshot.version == expected_version and actor == "synthetic-admin"
+            saved[0] = replace(snapshot, status="rejected", version=snapshot.version + 1, candidate=None)
+            return saved[0]
+
     app.dependency_overrides[get_staging] = Staging
     app.dependency_overrides[get_verifier] = _verified_test_verifier
     try:
@@ -140,6 +154,16 @@ def test_non_citizen_without_passbook_can_preview_apply_and_read_original_submis
             assert receipt["registration_id"] == 234
             assert all(receipt[field] is None for field in ("client_id", "beclass_record_id", "case_no"))
             assert client.post(f"{base}/status", json=query).json()["data"] == receipt
+
+            formal = Mock(spec_set=FormalRegistrationApprovalPort)
+            review_staging = Mock(spec_set=RegistrationStagingPort, wraps=Staging())
+            review = RegistrationReviewApplication(review_staging, formal)
+            rejected = review.reject_registration(receipt["registration_id"], 1, "synthetic-admin")
+            assert rejected.status == "rejected"
+            assert formal.mock_calls == []
+            readback = client.post(f"{base}/status", json=query)
+            assert readback.status_code == 200, readback.text
+            assert readback.json()["data"] == {**receipt, "status": "rejected", "identity_status": "rejected"}
             assert len(saved) == 1
     finally:
         app.dependency_overrides.clear()

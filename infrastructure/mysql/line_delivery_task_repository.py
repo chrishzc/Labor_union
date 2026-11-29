@@ -5,7 +5,7 @@ Description: 實作 LINE Delivery 任務的 MySQL 讀寫、租約、重試與查
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 from typing import Any
 
@@ -100,7 +100,7 @@ class MySqlLineDeliveryTaskRepository:
             row = optional_row(cursor.fetchone())
         return None if row is None else _snapshot(row)
 
-    def retention_candidates(self, cutoff, limit: int) -> tuple[LineDeliveryTaskId, ...]:
+    def retention_candidates(self, cutoff: datetime, limit: int) -> tuple[LineDeliveryTaskId, ...]:
         if not 1 <= limit <= 25:
             raise ValueError('delivery retention batch size must be between 1 and 25')
         instant = database_utc(cutoff)
@@ -116,7 +116,7 @@ class MySqlLineDeliveryTaskRepository:
             row = cursor.fetchone()
             if row is None:
                 return None
-            cursor.execute('SELECT error_code,completed_at_utc FROM line_delivery_attempt_events '
+            cursor.execute('SELECT error_code,provider_outcome_type,completed_at_utc FROM line_delivery_attempt_events '
                 'WHERE task_id=%s ORDER BY attempt_number FOR UPDATE', (task_id.value,))
             attempts = tuple(cursor.fetchall())
             cursor.execute('SELECT intent_status FROM line_notification_intents '
@@ -129,7 +129,8 @@ class MySqlLineDeliveryTaskRepository:
             row['error_code'], int(row['completed_attempts']),
             tuple(aware_utc(attempt['completed_at_utc']) for attempt in attempts),
             attempts[-1]['error_code'] if attempts else None,
-            tuple(intent['intent_status'] for intent in intents), payload.get('_retention_expired') is True)
+            tuple(intent['intent_status'] for intent in intents), payload.get('_retention_expired') is True,
+            any(attempt['provider_outcome_type'] in ('timeout', 'unavailable') for attempt in attempts))
 
     def expire_retention_details(self, facts: LineDeliveryRetentionFacts, key: IdempotencyKey) -> None:
         with self._connection.cursor() as cursor:
@@ -857,6 +858,9 @@ _RETENTION_CANDIDATES_SQL = (
     "AND NOT EXISTS(SELECT 1 FROM line_delivery_attempt_events a WHERE a.task_id=task.id AND a.completed_at_utc>=%s) "
     "AND COALESCE((SELECT a.error_code FROM line_delivery_attempt_events a WHERE a.task_id=task.id "
     "ORDER BY a.attempt_number DESC LIMIT 1),'')<>'line_reply_outcome_uncertain' "
+    "AND (task.processing_status='sent' OR NOT EXISTS("
+    "SELECT 1 FROM line_delivery_attempt_events a WHERE a.task_id=task.id "
+    "AND a.provider_outcome_type IN ('timeout','unavailable'))) "
     "AND NOT EXISTS(SELECT 1 FROM line_notification_intents i WHERE i.delivery_task_id=task.id "
     "AND i.intent_status<>CASE task.processing_status WHEN 'sent' THEN 'provider_accepted' ELSE 'cancelled' END)"
     ") AS candidates ORDER BY candidates.updated_at_utc, candidates.id LIMIT %s"

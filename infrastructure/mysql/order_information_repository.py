@@ -19,6 +19,7 @@ from infrastructure.mysql.contract_full_preview_repository import (
     MySqlFullContractProjectionRepository,
 )
 from shared_kernel.money import MoneyNTD
+from subsystems.line.case_information_query import CustomerCaseInformation
 from subsystems.orders.order_information import (
     OrderInformationOwnerSnapshot,
     projection_fingerprint,
@@ -90,6 +91,38 @@ class MySqlOrderInformationRepository:
             facts=facts,
             owner_fingerprints=owners,
             field_issues=field_issues,
+        )
+
+    def load_customer_case_information(self, case_no: str) -> CustomerCaseInformation | None:
+        """Read both customer sheets even before the case has an assignment."""
+        with self._connection.cursor() as cursor:
+            cursor.execute(_CASE_SQL, (case_no,))
+            case = cursor.fetchone()
+            if not isinstance(case, Mapping):
+                return None
+            case = _apply_explicit_rate_correction(cursor, case, case_no)
+            cursor.execute(_ASSIGNMENTS_SQL, (case_no,))
+            assignments = tuple(row for row in cursor.fetchall() or () if row.get("status") != "replaced")
+            staff_rows = assignments
+            if not staff_rows:
+                cursor.execute(_ACTIVE_PLAN_STAFF_SQL, (case_no,))
+                staff_rows = tuple(cursor.fetchall() or ())
+
+        staff_name = "、".join(dict.fromkeys(
+            str(row["staff_name"]).strip() for row in staff_rows if row.get("staff_name")
+        )) or "待指派月嫂"
+        period = _select_assignment(assignments, None) or {
+            "assigned_start_date": case.get("planned_start_date"),
+            "assigned_end_date": case.get("planned_end_date"),
+        }
+        facts, issues = _facts(case, period)
+        _merge_contract_payment_facts(self._connection, case_no, facts)
+        facts["staff_name"] = staff_name
+        return CustomerCaseInformation(
+            staff_name=staff_name,
+            client_name=str(case.get("client_name") or "").strip() or None,
+            information_one=build_formal_information_sections(1, facts, issues),
+            information_two=build_formal_information_sections(2, facts, issues),
         )
 
     def preview_case_information(self, case_no: str, info_type: int, *, for_update: bool = False):
@@ -629,6 +662,15 @@ SELECT segment.id AS assignment_id,segment.staff_id,segment.assigned_start_date,
   JOIN caregiver_matching_plan_segments segment ON segment.plan_id=plan.id
   JOIN staff ON staff.id=segment.staff_id
  WHERE plan.id=%s AND plan.case_no=%s
+ ORDER BY segment.segment_order,segment.id
+"""
+
+_ACTIVE_PLAN_STAFF_SQL = """
+SELECT staff.name AS staff_name
+  FROM caregiver_matching_plans plan
+  JOIN caregiver_matching_plan_segments segment ON segment.plan_id=plan.id
+  JOIN staff ON staff.id=segment.staff_id
+ WHERE plan.case_no=%s AND plan.is_active=1
  ORDER BY segment.segment_order,segment.id
 """
 

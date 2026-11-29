@@ -164,12 +164,14 @@ function loadLiff() {
 }
 
 async function customerRequest(interaction, signal) {
-  const config = await fetch("./api/v1/line/identity/runtime-config", { cache: "no-store", signal });
-  const { data } = await config.json();
-  if (!config.ok || !data?.liff_id) throw new Error("暫時無法使用 LINE 登入。請稍後從 LINE 推薦訊息重新開啟。");
-  const liff = await loadLiff();
+  const config = fetch("./api/v1/line/identity/runtime-config", { cache: "no-store", signal }).then(async response => {
+    const { data } = await response.json();
+    if (!response.ok || !data?.liff_id) throw new Error("暫時無法使用 LINE 登入。請稍後從 LINE 推薦訊息重新開啟。");
+    return data.liff_id;
+  });
+  const [liffId, liff] = await Promise.all([config, loadLiff()]);
   if (signal.aborted) return null;
-  await liff.init({ liffId: data.liff_id });
+  await liff.init({ liffId });
   if (signal.aborted) return null;
   if (!liff.isLoggedIn()) {
     liff.login({ redirectUri: location.href });

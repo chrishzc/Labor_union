@@ -25,6 +25,7 @@ _FIXED_ROUTE_COMMANDS = {
 }
 _RESERVED_COMMANDS = frozenset(_FIXED_ROUTE_COMMANDS.values())
 _RETIRED_UNION_SWITCH_ALIASES = frozenset({"工會選單", "切換工會", "工會客服"})
+RETIRED_FEEDBACK_RESOLVED_COMMANDS = frozenset({"有幫助", "👍 有幫助", "很有幫助", "有解決"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,11 +112,6 @@ _ROUTE_METADATA: dict[str, dict[str, str | None]] = {
         "public_route": None,
         "postback_identity": "customer-service:handoff:resume-ai",
     },
-    "feedback_resolved": {
-        "tier": "navigation",
-        "public_route": None,
-        "postback_identity": None,
-    },
     "feedback_unresolved": {
         "tier": "navigation",
         "public_route": None,
@@ -170,7 +166,6 @@ _BASE_ALIASES: dict[str, list[str]] = {
         "恢復機器人回答",
         "繼續讓機器人回答",
     ],
-    "feedback_resolved": ["有幫助", "👍 有幫助", "很有幫助", "有解決"],
     "feedback_unresolved": ["未解決", "👎 未解決", "沒解決", "沒有幫助", "未解決（通報專人客服）"],
     "group_helper_menu": ["小幫手", "工會", "月嫂選單", "服務選單"],
     **{route: [command] for route, command in _FIXED_ROUTE_COMMANDS.items()},
@@ -191,7 +186,7 @@ def load_persisted_aliases(
             result: dict[str, list[str]] = {}
             for k, default_aliases in _BASE_ALIASES.items():
                 if k not in _FIXED_ROUTE_COMMANDS and k in routes and isinstance(routes[k], list):
-                    excluded = _RESERVED_COMMANDS
+                    excluded = _RESERVED_COMMANDS | RETIRED_FEEDBACK_RESOLVED_COMMANDS
                     if k == "union_menu":
                         excluded |= _RETIRED_UNION_SWITCH_ALIASES
                     cleaned = [alias for raw in routes[k] if (alias := str(raw).strip()) and alias not in excluded]
@@ -304,6 +299,8 @@ def update_route_aliases(
         raise ValueError("aliases_cannot_be_empty")
     if route_key == "union_menu" and _RETIRED_UNION_SWITCH_ALIASES.intersection(cleaned):
         raise ValueError("retired_menu_switch_alias")
+    if RETIRED_FEEDBACK_RESOLVED_COMMANDS.intersection(cleaned):
+        raise ValueError("retired_feedback_alias")
 
     revision, current_routes = load_persisted_aliases(path)
     for other_route, other_aliases in current_routes.items():
@@ -343,6 +340,7 @@ __all__ = [
     "CATALOG_STORAGE_PATH",
     "FAQ_MENU_COMMAND",
     "GROUP_POSTPONEMENT_COMMAND",
+    "RETIRED_FEEDBACK_RESOLVED_COMMANDS",
     "SERVICE_PROGRESS_COMMAND",
     "LineNavigationEntry",
     "LineNavigationReplyReadback",

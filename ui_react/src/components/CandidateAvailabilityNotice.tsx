@@ -15,6 +15,24 @@ const reasonLabels: Record<string, string> = {
   buffer: '七天緩衝期重疊，僅提醒',
 };
 
+function formatConflictDate(conflict: MatchingAvailability['conflicts'][number]) {
+  const { reason_code, work_date, case_no, service_start_at, service_end_at } = conflict;
+  const period = calendarServicePeriod(service_start_at, service_end_at);
+  const dateWithUnknownTime = case_no || reason_code === 'active_lock' ? `${work_date}（服務時段待確認）` : work_date;
+  const servicePeriod = period?.full ?? dateWithUnknownTime;
+  const source = case_no ? `案件 ${case_no}，${servicePeriod}` : servicePeriod;
+  const assignmentDates = candidateAssignmentDateRange(conflict);
+  return assignmentDates ? `${source}，重疊日 ${work_date}，排班期間 ${assignmentDates}` : source;
+}
+
+export function CandidateDepositHoldDates({ depositHolds }: { depositHolds: MatchingAvailability['conflicts'] }) {
+  const dates = [...new Set(depositHolds.map(formatConflictDate))].sort();
+  return <details>
+    <summary>查看等待訂金保留日期</summary>
+    <ul><li>{reasonLabels.active_lock}：{dates.join('、')}</li></ul>
+  </details>;
+}
+
 export function CandidateAvailabilityNotice({ availability, staffId, showAdvisories = true }: {
   availability: MatchingAvailability;
   staffId: number;
@@ -28,14 +46,9 @@ export function CandidateAvailabilityNotice({ availability, staffId, showAdvisor
   const hasConflict = candidateDateStatus(option, conflicts) === 'conflict';
   const datesByReason = new Map<string, Set<string>>();
   for (const conflict of conflicts) {
-    const { reason_code, work_date, case_no, service_start_at, service_end_at } = conflict;
+    const { reason_code } = conflict;
     const dates = datesByReason.get(reason_code) ?? new Set<string>();
-    const period = calendarServicePeriod(service_start_at, service_end_at);
-    const dateWithUnknownTime = case_no || reason_code === 'active_lock' ? `${work_date}（服務時段待確認）` : work_date;
-    const servicePeriod = period?.full ?? dateWithUnknownTime;
-    const source = case_no ? `案件 ${case_no}，${servicePeriod}` : servicePeriod;
-    const assignmentDates = candidateAssignmentDateRange(conflict);
-    dates.add(assignmentDates ? `${source}，重疊日 ${work_date}，排班期間 ${assignmentDates}` : source);
+    dates.add(formatConflictDate(conflict));
     datesByReason.set(reason_code, dates);
   }
 

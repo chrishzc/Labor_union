@@ -106,6 +106,11 @@ def render_table_image(document: TableDocument) -> bytes:
                 for line, content in enumerate(text):
                     draw.text((x+10, top+9+line*37), content, font=normal, fill='#514a42' if label_column else '#262522')
                 x += size
+    image.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
     output = BytesIO()
     image.save(output, format='PNG', optimize=True)
+    if output.tell() > 1_000_000:
+        # The same PNG also serves as the native LINE image preview (1 MB).
+        output = BytesIO()
+        image.quantize(colors=16).save(output, format='PNG', optimize=True, bits=4)
     return output.getvalue()

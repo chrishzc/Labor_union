@@ -167,24 +167,56 @@ describe('人工指定多月嫂服務日期', () => {
     ]);
   });
 
-  it('建立後同一人選但日期回讀不一致不報完成，只能重讀', async () => {
-    mocks.queryPlan.mockRejectedValueOnce(new ApiHttpError(404, 'not_found', 'no plan')).mockImplementation(async () => {
-      const result = observed();
-      result.segments[0]!.assignedEndDate = '2026-09-09';
-      return result;
-    });
+  it('正式方案回讀中只顯示進度，日期不一致後可重讀原方案', async () => {
+    let finishReadback!: (result: ReturnType<typeof observed>) => void;
+    const pendingReadback = new Promise<ReturnType<typeof observed>>((resolve) => { finishReadback = resolve; });
+    mocks.queryPlan.mockRejectedValueOnce(new ApiHttpError(404, 'not_found', 'no plan')).mockReturnValueOnce(pendingReadback);
     const onObserved = vi.fn();
     render(<OrderMultiCaregiverPlanPanel caseNo={CASE} filters={filters} onObserved={onObserved} />);
     fireEvent.click(await fillForm());
+    expect(await screen.findByText('正在讀取推薦進度…')).toHaveAttribute('role', 'status');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '重新讀取' })).not.toBeInTheDocument();
+    const result = observed();
+    result.segments[0]!.assignedEndDate = '2026-09-09';
+    await act(async () => { finishReadback(result); });
     await screen.findByText(/多月嫂方案建立收據與正式分段回讀不一致/);
     expect(onObserved).not.toHaveBeenCalled();
     expect(mocks.create).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('button', { name: '儲存 2 段服務安排' })).toBeDisabled();
     expect(screen.getByLabelText('第 1 段服務結束日')).toBeDisabled();
-    mocks.queryPlan.mockImplementation(async () => observed());
+    let finishRetry!: (result: ReturnType<typeof observed>) => void;
+    mocks.queryPlan.mockImplementationOnce(() => new Promise<ReturnType<typeof observed>>((resolve) => { finishRetry = resolve; }));
     fireEvent.click(screen.getByRole('button', { name: '重新讀取' }));
+    expect(await screen.findByText('正在讀取推薦進度…')).toHaveAttribute('role', 'status');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    await act(async () => { finishRetry(observed()); });
     await waitFor(() => expect(onObserved).toHaveBeenCalledTimes(1));
     expect(mocks.create).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('回讀中重新開啟面板仍可重讀原方案，舊查詢結果不會再次完成', async () => {
+    let finishReadback!: (result: ReturnType<typeof observed>) => void;
+    const pendingReadback = new Promise<ReturnType<typeof observed>>((resolve) => { finishReadback = resolve; });
+    mocks.queryPlan.mockRejectedValueOnce(new ApiHttpError(404, 'not_found', 'no plan')).mockReturnValueOnce(pendingReadback);
+    const onObserved = vi.fn();
+    const previous = render(<OrderMultiCaregiverPlanPanel caseNo={CASE} filters={filters} onObserved={onObserved} />);
+    fireEvent.click(await fillForm());
+    await screen.findByText('正在讀取推薦進度…');
+
+    previous.unmount();
+    render(<OrderMultiCaregiverPlanPanel caseNo={CASE} filters={filters} onObserved={onObserved} />);
+    const retry = await screen.findByRole('button', { name: '重新讀取' });
+    expect(retry).toBeEnabled();
+    fireEvent.click(retry);
+    await screen.findByText(/正式 2 段多月嫂方案 #51 已建立並完成回讀/);
+    await act(async () => { finishReadback(observed()); });
+
+    expect(onObserved).toHaveBeenCalledTimes(1);
+    expect(mocks.create).toHaveBeenCalledTimes(1);
+    expect(mocks.queryPlan).toHaveBeenCalledTimes(3);
+    expect(screen.queryByRole('button', { name: '重新讀取' })).not.toBeInTheDocument();
   });
 
   it.each([true, false])('儲存結果未明時保留原日期與操作識別，receipt 存在=%s', async (receiptExists) => {

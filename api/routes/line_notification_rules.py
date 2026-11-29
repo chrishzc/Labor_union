@@ -254,7 +254,7 @@ def preview_notification_manual_replay(
         raise HTTPException(status_code=422, detail=str(error)) from error
     if result.get('unavailable_reason') == 'notification_source_history_expired':
         raise typed_http_error(409, 'conflict', 'notification_source_history_expired',
-            '原通知的六個月保存期限已過，不再提供原來源補送。新業務事件仍依目前資格處理。',
+            '原通知的完整內容已清除。新業務事件仍依目前資格處理。',
             'notification-manual-replay')
     return BaseResponse(data=PreviewLineNotificationManualReplayView.model_validate({key: result[key] for key in PreviewLineNotificationManualReplayView.model_fields}))
 
@@ -280,7 +280,7 @@ def apply_notification_manual_replay(
         messages = {
             'notification_replay_in_progress':'原通知已有待完成的寄送工作，請查看寄送狀況。',
             'notification_replay_outcome_unconfirmed':'原通知的寄送結果尚未確認，請先核對結果。',
-            'notification_source_history_expired':'原通知的六個月保存期限已過，不再提供原來源補送。新業務事件仍依目前資格處理。',
+            'notification_source_history_expired':'原通知的完整內容已清除。新業務事件仍依目前資格處理。',
             'recipient_unavailable':'收件對象尚不可用，請核對 LINE 綁定或案件群組。',
             'template_or_schedule_invalid':'通知內容或排程設定需要修正。',
             'notification_configuration_unavailable':'通知設定暫時無法完整核對，請稍後重試。',

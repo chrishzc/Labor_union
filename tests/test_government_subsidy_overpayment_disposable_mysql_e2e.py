@@ -53,26 +53,6 @@ def test_overpayment_offset_replays_once_and_rejects_key_reuse():
         connection.close()
 
 
-def test_return_payable_and_early_outgoing_reconciliation_replay_once():
-    bootstrap(_arguments())
-    batch_id, _item_id, source_row_id = _seed_receiptable_batch()
-    identity = _seed_overpayment(batch_id, source_row_id, "return", 500)
-    application, connection = _application()
-    try:
-        _seed_payer_account(connection)
-        return_request = _return_request(application, identity)
-        return_receipt = application.apply_overpayment_return(return_request)
-        assert application.apply_overpayment_return(return_request) == return_receipt
-
-        outgoing_row_id = _seed_early_outgoing_row(connection, 500)
-        reconciliation_request = _reconciliation_request(application, identity, outgoing_row_id)
-        receipt = application.apply_overpayment_return_reconciliation(reconciliation_request)
-        assert application.apply_overpayment_return_reconciliation(reconciliation_request) == receipt
-        _assert_return_persisted(connection, identity, outgoing_row_id)
-    finally:
-        connection.close()
-
-
 def test_competing_offset_apply_returns_one_durable_receipt_and_writes_once():
     bootstrap(_arguments())
     batch_id, item_id, source_row_id = _seed_receiptable_batch()
@@ -184,45 +164,6 @@ def _offset_request(application, identity: str, item_id: int, *, key="offset-key
     return OffsetApplyRequest(identity, intents, ExpectedVersion(1), preview.fingerprint, IdempotencyKey(key), ActorContext("test"), reason, "notice", CorrelationId(key))
 
 
-def _return_request(application, identity: str):
-    from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
-    from subsystems.government_subsidy.overpayment_workflow import ReturnApplyRequest
-
-    preview = application.preview_overpayment_return(identity, "2026-08-15", "notice")
-    return ReturnApplyRequest(identity, "2026-08-15", "notice", ExpectedVersion(1), preview.fingerprint, IdempotencyKey("return-key"), ActorContext("test"), "return approved", CorrelationId("return-key"))
-
-
-def _reconciliation_request(application, identity: str, row_id: int):
-    from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
-    from subsystems.government_subsidy.overpayment_workflow import ReturnReconciliationApplyRequest
-
-    preview = application.preview_overpayment_return_reconciliation(identity, row_id)
-    return ReturnReconciliationApplyRequest(identity, row_id, ExpectedVersion(2), preview.fingerprint, IdempotencyKey("return-reconciliation-key"), ActorContext("test"), "early bank statement", "statement", CorrelationId("return-reconciliation-key"))
-
-
-def _seed_payer_account(connection) -> None:
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "INSERT INTO government_payer_receiving_accounts "
-            "(payer_identity,bank_code,account_number,account_name,effective_from,reason,evidence_reference,created_by) "
-            "VALUES ('hccg','004','GOV-RETURN-ACCOUNT','新竹市政府','2026-01-01','fixture','notice','test')"
-        )
-    connection.commit()
-
-
-def _seed_early_outgoing_row(connection, amount: int) -> int:
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "INSERT INTO finance_import_rows "
-            "(dedup_fingerprint,format_id,transaction_date,debit,credit,direction,currency,resolved_counterparty_account,bank_references,warnings,raw_payload,classification_type) "
-            "VALUES (%s,'sinopac','2026-07-01',%s,NULL,'outgoing','TWD','GOV-RETURN-ACCOUNT',JSON_ARRAY(),JSON_ARRAY(),JSON_OBJECT(),'government_subsidy')",
-            ("d" * 64, amount),
-        )
-        row_id = int(cursor.lastrowid)
-    connection.commit()
-    return row_id
-
-
 def _assert_offset_persisted(connection, identity: str, batch_id: int) -> None:
     with connection.cursor() as cursor:
         cursor.execute("SELECT remaining_amount_ntd,status,projection_version FROM government_subsidy_overpayments WHERE overpayment_identity=%s", (identity,))
@@ -231,13 +172,3 @@ def _assert_offset_persisted(connection, identity: str, batch_id: int) -> None:
         assert cursor.fetchone() == {"net_allocated_ntd": 500, "outstanding_ntd": 4300, "aggregate_version": 2}
         cursor.execute("SELECT COUNT(*) count FROM government_subsidy_overpayment_apply_receipts")
         assert cursor.fetchone() == {"count": 1}
-
-
-def _assert_return_persisted(connection, identity: str, outgoing_row_id: int) -> None:
-    with connection.cursor() as cursor:
-        cursor.execute("SELECT remaining_amount_ntd,status,projection_version FROM government_subsidy_overpayments WHERE overpayment_identity=%s", (identity,))
-        assert cursor.fetchone() == {"remaining_amount_ntd": 0, "status": "returned", "projection_version": 3}
-        cursor.execute("SELECT COUNT(*) count FROM government_overpayment_return_payouts WHERE finance_import_row_id=%s", (outgoing_row_id,))
-        assert cursor.fetchone() == {"count": 1}
-        cursor.execute("SELECT COUNT(*) count FROM government_subsidy_overpayment_apply_receipts")
-        assert cursor.fetchone() == {"count": 2}

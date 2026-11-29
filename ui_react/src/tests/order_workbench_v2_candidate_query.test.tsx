@@ -252,11 +252,11 @@ describe('待辦看板 Beta 第 2 階正式候選查詢、候選池寫入與回�
       },
       { ...partial, staff_id: 6, staff_name: '未覆蓋服務日', staff_union_no: 'A6' },
     ], conflicts: [
-      { segment_index: 0, staff_id: 4, work_date: '2026-09-01', reason_code: 'active_lock' },
-      { segment_index: 0, staff_id: 5, work_date: '2026-09-02', reason_code: 'buffer' },
+      { segment_index: 0, staff_id: 4, work_date: '2026-09-01', reason_code: 'active_lock', case_no: null },
+      { segment_index: 0, staff_id: 5, work_date: '2026-09-02', reason_code: 'buffer', case_no: null },
       { segment_index: 0, staff_id: 5, work_date: '2026-09-03', reason_code: 'schedule', case_no: '115000205',
         assignment_start_date: '2026-08-25', assignment_end_date: '2026-09-10' },
-      { segment_index: 1, staff_id: 3, work_date: '2026-09-04', reason_code: 'assignment' },
+      { segment_index: 1, staff_id: 3, work_date: '2026-09-04', reason_code: 'assignment', case_no: '115000206' },
     ] }));
 
     render(<OrderCandidateQueryPanel caseNo="115000204" includeMultiCaregiver={false} presentation="workbench" />);
@@ -272,8 +272,21 @@ describe('待辦看板 Beta 第 2 階正式候選查詢、候選池寫入與回�
     expect(within(groups[2]).getByText('空閒 4/5 天')).toBeVisible();
     expect(within(groups[2]).getByText('已有正式排班：案件 115000205、重疊日 2026-09-03、排班期間 2026-08-25 ～ 2026-09-10')).toBeVisible();
     expect(within(list).getAllByText(/^已有正式排班：/)).toHaveLength(1);
-    expect(list).not.toHaveTextContent(/影響日期|查看(?:衝突|檔期)日期與原因|待公會協調|尚缺可用人選|僅提醒|2026-09-0[1245]/);
+    const clearGroup = within(groups[0]);
+    expect(clearGroup.queryByText('查看等待訂金保留日期')).not.toBeInTheDocument();
+    expect(groups[0]).not.toHaveTextContent(/僅提醒|2026-09-04|115000206/);
+
+    const advisoryGroup = within(groups[1]);
+    const retainedDates = advisoryGroup.getByText('查看等待訂金保留日期', { selector: 'summary' });
+    expect(retainedDates.closest('details')).not.toHaveAttribute('open');
+    fireEvent.click(retainedDates);
+    expect(advisoryGroup.getByRole('listitem')).toHaveTextContent('其他案件等待訂金保留，僅提醒：2026-09-01（服務時段待確認）');
+
+    expect(groups[2]).not.toHaveTextContent(/查看等待訂金保留日期|七天緩衝期重疊/);
+    expect(list).not.toHaveTextContent(/查看(?:衝突|檔期)日期與原因|115000206|影響日期|尚缺可用人選/);
     for (const button of buttons) expect(button).toBeEnabled();
+    expect(mocks.addCandidates).not.toHaveBeenCalled();
+    expect(mocks.sendInformation).not.toHaveBeenCalled();
   });
 
   it('日期未備妥不會顯示綠燈候選', async () => {
