@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import { OrderCandidateQueryPanel } from '../../../../../../../components/OrderCandidateQueryPanel';
 import { orderMutationFlowStore } from '../../../../../../../adapters/orders/order_mutation_flow_store';
@@ -27,21 +27,21 @@ it('offers an explicit period update for an existing candidate and verifies the 
   expect(await screen.findByRole('button', { name: '已加入候選池（測試月嫂）' })).toBeDisabled();
 });
 
-it('explains retained dates separately from buffer reminders without excluding a candidate', async () => {
+it('shows waiting-deposit dates in a disclosure and keeps the candidate eligible', async () => {
   orderMutationFlowStore.clearAll();
   mocks.pool.mockReset().mockResolvedValue({ case_no: 'CONFLICT', pool_id: 1, candidates: [] });
   mocks.search.mockResolvedValue({ case_no: 'CONFLICT', planned_start_date: '2026-11-15', planned_end_date: '2026-12-05',
     conflicts: [
-      { staff_id: 1, work_date: '2026-11-15', reason_code: 'active_lock' },
-      { staff_id: 1, work_date: '2026-12-01', reason_code: 'buffer' },
-    ], candidate_options: [{ segment_index: 0, staff_id: 1, staff_name: '衝突測試月嫂', matching_conditions: { region: { status: 'pending', required_value: null, staff_values: [] }, preferred_service_days: { status: 'pending', required_value: null, staff_values: [] } }, full_case_coverage: false,
-      supported_day_count: 5, required_day_count: 21 }] });
+      { segment_index: 0, staff_id: 1, work_date: '2026-11-15', reason_code: 'active_lock', case_no: null },
+      { segment_index: 0, staff_id: 1, work_date: '2026-12-01', reason_code: 'buffer' },
+    ], candidate_options: [{ segment_index: 0, staff_id: 1, staff_name: '檔期提醒測試月嫂', matching_conditions: { region: { status: 'pending', required_value: null, staff_values: [] }, preferred_service_days: { status: 'pending', required_value: null, staff_values: [] } }, full_case_coverage: true,
+      supported_day_count: 21, required_day_count: 21 }] });
   render(<OrderCandidateQueryPanel caseNo="CONFLICT" presentation="workbench" includeMultiCaregiver={false} />);
   await waitFor(() => expect(mocks.search).toHaveBeenCalled());
-  await screen.findByText('未設定 衝突測試月嫂');
-  fireEvent.click(screen.getByText('查看衝突日期與原因'));
-  const conflictDates = screen.getAllByRole('listitem');
-  expect(conflictDates.find(item => item.textContent?.includes('2026-11-15'))).toHaveTextContent('其他案件等待訂金保留（黃色鎖）');
-  expect(conflictDates.find(item => item.textContent?.includes('2026-12-01'))).toHaveTextContent('七天緩衝期重疊，僅提醒');
-  expect(screen.getByRole('button', { name: '加入候選池（衝突測試月嫂）' })).toBeEnabled();
+  const advisoryGroup = within(await screen.findByRole('region', { name: '有日期警示' }));
+  expect(advisoryGroup.getByText('未設定 檔期提醒測試月嫂')).toBeVisible();
+  fireEvent.click(advisoryGroup.getByText('查看等待訂金保留日期'));
+  expect(advisoryGroup.getByRole('listitem')).toHaveTextContent('其他案件等待訂金保留，僅提醒：2026-11-15（服務時段待確認）');
+  expect(advisoryGroup.queryByText(/七天緩衝期重疊|2026-12-01/)).not.toBeInTheDocument();
+  expect(advisoryGroup.getByRole('button', { name: '加入候選池（檔期提醒測試月嫂）' })).toBeEnabled();
 });
