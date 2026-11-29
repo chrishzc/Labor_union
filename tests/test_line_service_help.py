@@ -391,7 +391,10 @@ def test_faq_05_postback_uses_verified_private_reply_and_paginates_menu(faq_repo
     for payload in (first, second, card, _reply_payload(handlers, postback="faq:v1:question:qa-one")):
         body = json.dumps(payload, ensure_ascii=False)
         assert "target=ai_assistant" not in body and "詢問 AI 客服" not in body
-    assert _reply_payload(handlers, text="AI客服") == first
+    assert _reply_payload(handlers, text="AI客服") == {
+        "type": "text",
+        "text": "此功能已停用。請在本聊天室輸入「常見問題」，或直接留言由工會人員協助。",
+    }
     assert _reply_payload(handlers, postback="faq:v1:question:qa-one", group=True) is None
     assert _reply_payload(handlers, text="常見問題", group=True) is None
 

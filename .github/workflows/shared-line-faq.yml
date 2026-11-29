@@ -179,12 +179,19 @@ jobs:
           tests/test_access_knowledge_disposable_mysql_e2e.py::test_faq_04_mysql_compatible_upgrade_rerun
           tests/test_access_knowledge_disposable_mysql_e2e.py::test_faq_04_mysql_publication_and_receipt_rollback
           tests/test_access_knowledge_disposable_mysql_e2e.py::test_faq_04_mysql_legacy_audit_and_backfill_rerun
+      - name: Verify guarded FAQ schema upgrade
+        if: matrix.suite == 'regression'
+        run: |
+          upgrade_db="${DB_DATABASE}_delete_upgrade"
+          # The disposable MySQL admin installs the trigger with binary logging enabled.
+          DB_DATABASE="$upgrade_db" LABOR_UNION_TEST_MYSQL_DATABASE="$upgrade_db" \
+            LABOR_UNION_TEST_MYSQL_USER=root LABOR_UNION_TEST_MYSQL_PASSWORD='' python -m pytest -vv \
+            tests/test_access_knowledge_disposable_mysql_e2e.py::test_faq_delete_guard_upgrade_preserves_1087_rows_and_reruns
       - name: Verify permanent FAQ deletion on fresh and upgraded MySQL
         if: matrix.suite == 'regression'
         run: |
           upgrade_db="${DB_DATABASE}_delete_upgrade"
           DB_DATABASE="$upgrade_db" LABOR_UNION_TEST_MYSQL_DATABASE="$upgrade_db" python -m pytest -vv \
-            tests/test_access_knowledge_disposable_mysql_e2e.py::test_faq_delete_guard_upgrade_preserves_1087_rows_and_reruns \
             tests/test_access_knowledge_disposable_mysql_e2e.py::test_faq_delete_mysql_permanent_purge_and_active_answer_guard
           fresh_db="${DB_DATABASE}_fresh"
           DB_DATABASE="$fresh_db" LABOR_UNION_TEST_MYSQL_DATABASE="$fresh_db" python -m pytest -vv \
