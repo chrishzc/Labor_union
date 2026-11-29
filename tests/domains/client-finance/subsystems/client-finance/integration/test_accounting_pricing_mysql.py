@@ -147,6 +147,98 @@ def seed_historical_accounting_case(case_no, identity, hours, cap, *, with_staff
     return staff_assignment
 
 
+def test_historical_accounting_subsidy_evidence_batch_matches_single_case_reads_real_mysql(database):
+    from infrastructure.mysql.accounting_workspace_repository import (
+        query_reconciled_subsidy_evidence,
+        query_reconciled_subsidy_evidence_batch,
+    )
+
+    bank_case = '466EVIDBANK01'
+    allocation_case = '466EVIDALLOC01'
+    seed_case(bank_case)
+    seed_case(allocation_case)
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            receipt_before = {}
+            bank_fingerprint = 'e' * 63 + '1'
+            for case_no, with_bank in ((bank_case, True), (allocation_case, False)):
+                if with_bank:
+                    cursor.execute(
+                        "INSERT INTO finance_import_rows(dedup_fingerprint,format_id,direction,bank_references,warnings,raw_payload) "
+                        "VALUES(%s,'taishin','incoming',JSON_ARRAY(),JSON_ARRAY(),JSON_OBJECT())",
+                        (bank_fingerprint,),
+                    )
+                    bank_row_id = cursor.lastrowid
+                else:
+                    bank_row_id = None
+                cursor.execute(
+                    "INSERT INTO client_ledger_entries(case_no,finance_import_row_id,entry_type,amount_ntd,occurred_on,"
+                    "reconciliation_reference,idempotency_key,actor,reason) "
+                    "VALUES(%s,%s,'receipt',100,'2026-10-20',%s,%s,'synthetic','batch parity fixture')",
+                    (case_no, bank_row_id, case_no + ':reference', case_no + ':receipt'),
+                )
+                receipt_before[case_no] = cursor.lastrowid
+                if not with_bank:
+                    entry_id = cursor.lastrowid
+                    obligation_identity = case_no + ':obligation'
+                    cursor.execute(
+                        "INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,event_type,"
+                        "before_amount_ntd,after_amount_ntd,source_event_identity,expected_account_version,idempotency_key,actor,reason) "
+                        "VALUES(%s,%s,'first','receivable_from_client','established',0,100,%s,0,%s,'synthetic','batch parity fixture')",
+                        (obligation_identity, case_no, obligation_identity + ':source', obligation_identity + ':event'),
+                    )
+                    event_id = cursor.lastrowid
+                    cursor.execute(
+                        "INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,amount_due_ntd,"
+                        "due_date,status,current_event_id,projection_version) "
+                        "VALUES(%s,%s,'first','receivable_from_client',100,'2026-10-20','open',%s,0)",
+                        (obligation_identity, case_no, event_id),
+                    )
+                    cursor.execute(
+                        "INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,amount_ntd,allocation_ordinal) "
+                        "VALUES(%s,%s,100,1)", (entry_id, obligation_identity),
+                    )
+        connection.commit()
+
+        def touched_rows():
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT e.case_no,e.id,e.amount_ntd,e.finance_import_row_id,e.entry_type,e.reconciliation_reference,e.idempotency_key "
+                    "FROM client_ledger_entries e WHERE e.id IN (%s,%s) ORDER BY e.case_no,e.id",
+                    (receipt_before[bank_case], receipt_before[allocation_case]),
+                )
+                receipts = tuple(cursor.fetchall())
+                cursor.execute("SELECT id,dedup_fingerprint,direction FROM finance_import_rows WHERE dedup_fingerprint=%s",
+                               (bank_fingerprint,))
+                banks = tuple(cursor.fetchall())
+                cursor.execute("SELECT obligation_identity,case_no,amount_due_ntd,status FROM client_obligations "
+                               "WHERE obligation_identity=%s", (allocation_case + ':obligation',))
+                obligations = tuple(cursor.fetchall())
+                cursor.execute("SELECT obligation_identity,case_no,event_type,before_amount_ntd,after_amount_ntd "
+                               "FROM client_obligation_events WHERE obligation_identity=%s",
+                               (allocation_case + ':obligation',))
+                events = tuple(cursor.fetchall())
+                cursor.execute("SELECT ledger_entry_id,obligation_identity,amount_ntd,allocation_ordinal "
+                               "FROM client_ledger_obligation_allocations WHERE ledger_entry_id=%s",
+                               (receipt_before[allocation_case],))
+                allocations = tuple(cursor.fetchall())
+            return receipts, banks, obligations, events, allocations
+
+        before = touched_rows()
+        cases = (bank_case, allocation_case)
+        single = {case_no: query_reconciled_subsidy_evidence(connection, case_no) for case_no in cases}
+        batch = query_reconciled_subsidy_evidence_batch(connection, list(cases))
+        assert batch == single
+        assert batch[bank_case].receipts == ((f'client:{receipt_before[bank_case]}', 100),)
+        assert batch[allocation_case].receipts == ((f'client:{receipt_before[allocation_case]}', 100),)
+        assert batch[bank_case].ambiguous is False
+        assert batch[allocation_case].ambiguous is False
+        assert touched_rows() == before
+    finally:
+        connection.close()
+
+
 def save_historical_accounting_contract(key, envelope):
     destination = os.getenv('HISTORICAL_ACCOUNTING_CONTRACT_PATH')
     if not destination:
