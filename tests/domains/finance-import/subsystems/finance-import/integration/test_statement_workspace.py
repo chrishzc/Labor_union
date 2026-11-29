@@ -86,6 +86,8 @@ def test_subsidy_evidence_batch_matches_single_case_results_and_keeps_cross_case
          'reversal_id':5,'reversed_ntd':20,'format_id':None,'direction':None},
         {'case_no':'CASE-B','id':3,'amount_ntd':200,'finance_import_row_id':None,'entry_type':'receipt',
          'reversal_id':None,'reversed_ntd':None,'format_id':None,'direction':None},
+        {'case_no':'CASE-B','id':6,'amount_ntd':40,'finance_import_row_id':88,'entry_type':'subsidy_return',
+         'reversal_id':None,'reversed_ntd':None,'format_id':'taishin','direction':'outgoing'},
     ]
     proof_owners = [{'row_id':77,'case_no':'CASE-B'}]
     allocation_owners = [
@@ -103,6 +105,8 @@ def test_subsidy_evidence_batch_matches_single_case_results_and_keeps_cross_case
         def __exit__(self, *_): pass
         def execute(self, sql, params=()):
             self.calls += 1
+            self.rows = []
+            self.one = None
             if 'e.case_no IN' in sql:
                 self.rows = ledger
             elif 'SELECT e.id,e.amount_ntd' in sql:
@@ -118,8 +122,11 @@ def test_subsidy_evidence_batch_matches_single_case_results_and_keeps_cross_case
             elif 'SELECT i.id FROM government_subsidy_transactions' in sql:
                 self.one = {'id':1} if params[0] == 'CASE-B' else None
             elif 'SELECT row_id' in sql and 'FROM (' in sql:
-                self.rows = proof_owners if 'case_no<>%s' not in sql else [
-                    row for row in proof_owners if row['case_no'] != params[-1]
+                ids = set(params[:-1]) if 'case_no<>%s' in sql else set(params)
+                excluded_case = params[-1] if 'case_no<>%s' in sql else None
+                self.rows = [
+                    row for row in proof_owners
+                    if row['row_id'] in ids and row['case_no'] != excluded_case
                 ]
             elif 'SELECT a.ledger_entry_id,o.case_no' in sql:
                 self.rows = allocation_owners
@@ -147,6 +154,7 @@ def test_subsidy_evidence_batch_matches_single_case_results_and_keeps_cross_case
     assert batch['CASE-A'].receipts == (('client:1', 100), ('client:4', 30))
     assert batch['CASE-A'].ambiguous is True  # full receipt evidence belongs to CASE-B
     assert batch['CASE-B'].receipts == (('client:3', 200),)
+    assert batch['CASE-B'].customer_refunds == ('bank:88',)
     assert batch['CASE-B'].government_received is True
     assert batch['CASE-B'].ambiguous is False
     assert batch == {

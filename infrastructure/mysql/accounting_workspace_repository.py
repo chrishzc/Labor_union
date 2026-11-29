@@ -152,7 +152,7 @@ def query_reconciled_subsidy_evidence(
             )
             ambiguous |= cursor.fetchone() is not None
     return ReconciledSubsidyEvidence(
-        evidence.receipts, evidence.staff_payouts, evidence.refunds,
+        evidence.receipts, evidence.staff_payouts, evidence.customer_refunds,
         evidence.government_received, ambiguous,
     )
 
@@ -286,7 +286,7 @@ def query_reconciled_subsidy_evidence_batch(
         for case in cases:
             evidence, _ = facts_by_case[case]
             result[case] = ReconciledSubsidyEvidence(
-                evidence.receipts, evidence.staff_payouts, evidence.refunds,
+                evidence.receipts, evidence.staff_payouts, evidence.customer_refunds,
                 evidence.government_received, evidence.ambiguous or ambiguous_by_case[case],
             )
     return result
