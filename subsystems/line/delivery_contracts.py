@@ -5,8 +5,8 @@ Description: 定義 LINE 永續投遞任務的應用層契約與停用來源常�
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from enum import StrEnum
 import json
 
@@ -17,6 +17,7 @@ from domains.line.delivery import (
     LineDeliveryRequest,
     LineDeliveryStatus,
     LineDeliveryTaskSnapshot,
+    LineRecipient,
 )
 from domains.line.identities import LineDeliveryTaskId, LineProviderMessageId
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
@@ -47,10 +48,15 @@ RETIRED_CANDIDATE_COORDINATION_SOURCES = (
     "candidate_contact_staff_review",
 )
 CANDIDATE_RECONTACT_SOURCE_PREFIX = "mobile-matching-followup:"
+CANDIDATE_INFORMATION_DELIVERY_SOURCES = frozenset({
+    "candidate_matching_willingness_card", "candidate_weekly_service_information",
+})
 
 
 def retired_delivery_reason(request: LineDeliveryRequest) -> str | None:
     source = request.source_aggregate_type
+    if source in {"line_identity", "line_review_request", "provisional_registration"}:
+        return "liff_completion_push_retired"
     if source in RETIRED_CONTRACT_DELIVERY_SOURCES:
         return 'contract_document_delivery_retired' if source == 'contract_document_version' else 'contract_signing_reminder_retired'
     if source in RETIRED_PAYMENT_RECEIPT_DELIVERY_SOURCES:
@@ -90,8 +96,14 @@ def customer_service_delivery_retired(request: LineDeliveryRequest) -> bool:
     if key.startswith((
         "service-handoff-reply:", "service-help:complaint-empathy:", "service-help:ticket:",
         "service-help:profile_update:", "service-help:order-update:",
-        "feedback-unresolved:", "knowledge-feedback-ack:",
+        "feedback-resolved:", "feedback-unresolved:", "knowledge-feedback-ack:",
         "deposit-assistance:", "payment-assistance:",
+    )):
+        return True
+    if request.source_aggregate_type == "line_webhook_event" and key.startswith((
+        "service-help:profile-update-form:",
+        "service-help:service_progress:",
+        "service-help:retired-ai-action:",
     )):
         return True
     if key.startswith("group-helper:") and key.endswith((":staff-assistance-ack", ":staff-assistance-closed")):
@@ -116,7 +128,7 @@ class LineProviderOutcomeType(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class LineReplyOpportunity:
-    reply_token: str
+    reply_token: str = field(repr=False)
     expires_at: datetime
 
     def __post_init__(self) -> None:
@@ -126,6 +138,28 @@ class LineReplyOpportunity:
             _REPLY_TOKEN_MAXIMUM_LENGTH,
         )
         _require_aware_datetime(self.expires_at)
+
+
+def line_reply_opportunity(
+    payload_json: str,
+    received_at: datetime,
+    recipient: LineRecipient,
+) -> LineReplyOpportunity | None:
+    payload = json.loads(payload_json)
+    if not isinstance(payload, dict) or payload.get("mode") == "standby":
+        return None
+    reply_token = payload.get("replyToken")
+    if not isinstance(reply_token, str) or not reply_token.strip():
+        return None
+    source = payload.get("source")
+    source_type = recipient.recipient_type.value
+    identity_key = {"user": "userId", "group": "groupId", "room": "roomId"}[source_type]
+    if (payload.get("immediate_reply_sent") is True
+            or not isinstance(source, dict)
+            or source.get("type") != source_type
+            or source.get(identity_key) != recipient.identity.value):
+        return None
+    return LineReplyOpportunity(reply_token.strip(), received_at + timedelta(seconds=45))
 
 
 @dataclass(frozen=True, slots=True)

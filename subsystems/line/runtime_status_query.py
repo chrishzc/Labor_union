@@ -1,8 +1,11 @@
 """Read-only, bounded system status for the administrator LIFF workbench."""
 
 from dataclasses import dataclass
+from collections.abc import Callable
 from datetime import datetime, timezone
 import os
+
+from subsystems.line.runtime_monitoring import RuntimeHealthRecord
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,14 +44,20 @@ _SEVERITY = {"healthy": 0, "maintenance": 1, "unknown": 2, "warning": 3, "critic
 
 
 class RuntimeStatusQuery:
-    def __init__(self, unit_of_work_factory, now=lambda: datetime.now(timezone.utc)):
+    def __init__(
+        self,
+        unit_of_work_factory,
+        list_status: Callable[[], tuple[RuntimeHealthRecord, ...]],
+        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ) -> None:
         self._unit_of_work_factory = unit_of_work_factory
+        self._list_status = list_status
         self._now = now
 
     def query(self) -> SystemStatusView:
         with self._unit_of_work_factory() as unit:
-            records = unit.runtime_monitor.list_status()
             counts = unit.runtime_monitor.notification_queue_counts()
+        records = self._list_status()
         now = self._now()
         freshness = float(os.getenv("LINE_WORKER_STALE_SECONDS", "90"))
         checks = tuple(SystemCheckView(

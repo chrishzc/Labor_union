@@ -149,7 +149,7 @@ class CanonicalLineWorkerRuntime:
         try:
             self._record_failure(error)
         except Exception as heartbeat_error:
-            print(f"[LINE Worker] Heartbeat unavailable: {heartbeat_error}")
+            print(f"[LINE Worker] Heartbeat unavailable: {type(heartbeat_error).__name__}")
 
 
 def _heartbeat(worker_identity, now, counts, error: Exception | None = None):

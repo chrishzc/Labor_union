@@ -24,5 +24,7 @@ def query_performance_snapshot(
             p50_response_time_upper_bound_ms=snapshot.p50_response_time_upper_bound_ms,
             p95_response_time_upper_bound_ms=snapshot.p95_response_time_upper_bound_ms,
             maximum_response_time_ms=snapshot.maximum_response_time_ms,
+            recent_error_count=snapshot.recent_error_count,
+            error_window_seconds=snapshot.error_window_seconds,
         )
     )

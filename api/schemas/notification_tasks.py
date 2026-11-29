@@ -70,7 +70,22 @@ class NotificationSource(StrEnum):
     RUNTIME = 'runtime'
 
 
-NotificationCategory = Literal['applications', 'identity', 'coordination', 'payments', 'groups']
+NotificationCategory = Literal['applications', 'identity', 'coordination', 'payments', 'groups', 'delivery_issues']
+
+
+class NotificationWorkSource(StrEnum):
+    CANDIDATE = 'candidate_matching_willingness_card'
+    CONFIRMATION = 'matching_notification_intent'
+    GROUP_INVITATION = 'line_order_group_invitation'
+    STAFF_INVITATION = 'service_start_invitation'
+    GREETING = 'order_service_start_greeting'
+    SCHEDULE = 'service_start_schedule'
+    PAYMENT_INITIAL = 'client_payment_initial_reminder'
+    PAYMENT_FOLLOWUP = 'client_payment_automatic_followup'
+    PAYMENT_MANUAL = 'manual_payment_overdue_reminder'
+    DEPOSIT = 'client_deposit_reminder'
+    CANCELLATION = 'manual_client_cancellation_notice'
+    STAFF_EXPIRY = 'staff_web_expiry_reminder'
 
 
 class ReceiptNotificationContext(BaseModel):
@@ -100,6 +115,7 @@ class NotificationItem(BaseModel):
     unavailable_reason: str | None = None
     expected_version: int | None = None
     delivery_status: str | None = None
+    work_area: Literal['groups', 'scheduling', 'payments'] | None = None
     can_dismiss: bool = False
     payment: PaymentSnapshot | None = None
     log: LogReminderContext | None = None

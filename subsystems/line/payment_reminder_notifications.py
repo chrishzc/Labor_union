@@ -22,6 +22,7 @@ from subsystems.line.payment_reminder_schedule import at_time, followup_at, foll
 
 INITIAL='client_payment_initial_reminder'
 FOLLOWUP='client_payment_automatic_followup'
+OVERDUE_DUE_DATE_TEXT = '到期日：{due_date}'
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +153,8 @@ def payment_reminder_card_payload(
     if bank_box:
         body_contents.append(bank_box)
     body_contents.append({'type': 'text', 'text': ASSISTANCE_ACK, 'size': 'sm', 'wrap': True})
+    if is_overdue and due_date:
+        body_contents.append({'type': 'text', 'text': OVERDUE_DUE_DATE_TEXT.format(due_date=due_date), 'wrap': True})
 
     return {
         'type': 'flex',

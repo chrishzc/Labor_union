@@ -435,7 +435,7 @@ def followups():
     connection.create_function("SUBSTRING_INDEX", 3, lambda value, separator, count:
         separator.join(value.split(separator)[:count] if count > 0 else value.split(separator)[count:]) if value else None)
     connection.executescript("""
-    CREATE TABLE orders(case_no TEXT,status TEXT);
+    CREATE TABLE orders(case_no TEXT,status TEXT,contract_identity TEXT);
     CREATE TABLE caregiver_matching_plans(id INTEGER,case_no TEXT,is_active INTEGER,status TEXT);
     CREATE TABLE caregiver_matching_plan_segments(id INTEGER,plan_id INTEGER);
     CREATE TABLE matching_response_events(id INTEGER,plan_id INTEGER,response_type TEXT,response_value TEXT,occurred_at_utc TIMESTAMP);
@@ -447,7 +447,9 @@ def followups():
     CREATE TABLE customer_service_ticket_events(ticket_id INTEGER,event_key TEXT);
     CREATE TABLE contract_document_versions(id INTEGER,document_scope TEXT);
     CREATE TABLE contract_signing_events(document_version_id INTEGER,matching_plan_id INTEGER,matching_segment_id INTEGER,event_type TEXT);
-    INSERT INTO orders VALUES('CASE-SYNTHETIC','洽談中');
+    CREATE TABLE order_contract_flow_events(case_no TEXT,event_type TEXT,contract_identity TEXT);
+    CREATE TABLE line_domain_audit_events(aggregate_type TEXT,aggregate_identity TEXT,action TEXT);
+    INSERT INTO orders VALUES('CASE-SYNTHETIC','洽談中','contract:current');
     INSERT INTO caregiver_matching_plans VALUES(10,'CASE-SYNTHETIC',1,'proposed');
     INSERT INTO caregiver_matching_plan_segments VALUES(20,10);
     INSERT INTO matching_notification_intents VALUES(10,'customer_profiles',41);
@@ -471,7 +473,9 @@ def test_reminder_uses_actual_delivery_and_changes_to_signing_until_both_sides_s
     assert len(query()) == 1 and query()[0].status == "awaiting_signing"
     connection.executescript("INSERT INTO contract_document_versions VALUES(1,'client_contract'); INSERT INTO contract_signing_events VALUES(1,10,NULL,'signed_received');")
     assert query()[0].status == "awaiting_signing"
-    connection.executescript("INSERT INTO contract_document_versions VALUES(2,'staff_segment'); INSERT INTO contract_signing_events VALUES(2,10,20,'signed_received');")
+    connection.execute("INSERT INTO order_contract_flow_events VALUES('CASE-SYNTHETIC','contract_completed','contract:prior')")
+    assert query()[0].status == "awaiting_signing"
+    connection.execute("INSERT INTO order_contract_flow_events VALUES('CASE-SYNTHETIC','contract_completed','contract:current')")
     assert query() == ()
 
 
@@ -529,7 +533,7 @@ def test_recommendation_pages_cover_more_than_one_hundred_without_truncating_tot
     connection, _ = followups
     for index in range(100):
         plan_id = 100 + index
-        connection.execute("INSERT INTO orders VALUES (?,'洽談中')", (f'PUBLIC-{index:03d}',))
+        connection.execute("INSERT INTO orders(case_no,status) VALUES (?,'洽談中')", (f'PUBLIC-{index:03d}',))
         connection.execute("INSERT INTO caregiver_matching_plans VALUES (?,?,1,'proposed')", (plan_id, f'PUBLIC-{index:03d}'))
         connection.execute("INSERT INTO matching_notification_intents VALUES (?,'customer_profiles',41)", (plan_id,))
     repository = MySqlMatchingNotificationRepository(SimpleNamespace(cursor=lambda: _Cursor(connection)))

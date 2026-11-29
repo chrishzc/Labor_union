@@ -12,7 +12,6 @@ import sqlite3
 import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from domains.customer_service.ticket import (
@@ -21,18 +20,25 @@ from domains.customer_service.ticket import (
     CustomerServiceTransitionError,
     CustomerServiceVersionConflictError,
 )
-from domains.line.delivery import LineDeliveryLease, LineDeliveryStatus, LineDeliveryTaskSnapshot
-from domains.line.identities import LineDeliveryTaskId, LineProviderMessageId
+from domains.line.canonical_payload import canonical_line_payload_json
+from domains.line.delivery import (
+    LineDeliveryLease,
+    LineDeliveryRequest,
+    LineDeliveryStatus,
+    LineDeliveryTaskSnapshot,
+    LineMessageKind,
+    LineRecipient,
+    LineRecipientType,
+)
+from domains.line.identities import LineDeliveryTaskId, LineGroupId, LineUserId
 from infrastructure.mysql.customer_service_repository import MySqlCustomerServiceRepository
 from infrastructure.mysql.customer_service_escalation_repository import MySqlCustomerServiceEscalationRepository
 from infrastructure.mysql.line_safe_review_link_repository import MySqlLineSafeReviewLinkRepository
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from subsystems.customer_service.contracts import CreateCustomerServiceMessage
-from subsystems.customer_service.escalation_application import _admin_resolution_delivery
-from subsystems.line.delivery_contracts import LineProviderOutcome, LineProviderOutcomeType
 from subsystems.line.delivery_worker import LineDeliveryWorker
 from subsystems.line.human_escalation_delivery import HumanEscalationDeliveryError, HumanEscalationOutboxItem, _request
-from subsystems.line.runtime_alert_target_application import RuntimeAlertTargetApplication, RuntimeAlertTargetError, _target_view
+from subsystems.line.runtime_alert_target_application import RuntimeAlertTargetApplication, RuntimeAlertTargetError
 from subsystems.line.runtime_alert_target_contracts import ResetLineAlertGroupCommand
 from subsystems.line.safe_review_link_application import SafeReviewLinkApplication
 from subsystems.line.safe_review_link_contracts import IssueSafeReviewLink, RedeemSafeReviewLink, SafeReviewLinkError
@@ -488,13 +494,13 @@ class SafeLinkFreshTargetTests(unittest.TestCase):
 
 
 class DeliveryRepo:
-    def __init__(self, request, resulting_status):
+    def __init__(self, request):
         task_id = LineDeliveryTaskId(1)
         self.task = LineDeliveryTaskSnapshot(task_id, request, LineDeliveryStatus.PROCESSING, 0,
             LineDeliveryLease(task_id, "worker:m4", NOW, NOW + timedelta(seconds=60)))
         self.claimed = False
-        self.recorded = []
-        self.resulting_status = resulting_status
+        self.cancellations = []
+        self.attempts = []
 
     def claim(self, query):
         if self.claimed:
@@ -506,58 +512,64 @@ class DeliveryRepo:
         return self.task
 
     def record_attempt(self, command):
-        self.recorded.append(command)
-        return SimpleNamespace(plan=SimpleNamespace(resulting_status=self.resulting_status))
+        self.attempts.append(command)
+
+    def cancel(self, command):
+        self.cancellations.append(command)
+        self.task = replace(self.task, status=LineDeliveryStatus.CANCELLED, lease=None)
 
 
-class ResolutionDeliveryTests(unittest.TestCase):
-    def request(self):
-        return _admin_resolution_delivery(
-            SimpleNamespace(ticket_id=31, line_user_id="U-requester"),
-            SimpleNamespace(expected_escalation_version=2, correlation_id=CorrelationId("corr:resolve")), 9, NOW,
-        )
-
-    def test_resolution_success_and_failure_do_not_write_group_alert_outcome(self):
-        for outcome, status in (
-            (LineProviderOutcome(LineProviderOutcomeType.SUCCESS, provider_message_id=LineProviderMessageId("message:m4")), LineDeliveryStatus.SENT),
-            (LineProviderOutcome(LineProviderOutcomeType.REJECTED, error_code="line_http_400", error_message="synthetic failure"), LineDeliveryStatus.FAILED),
-        ):
-            with self.subTest(status=status):
-                request = self.request()
-                self.assertEqual((request.source_aggregate_type, request.source_aggregate_identity), ("customer_service_ticket", "31"))
-                repository = DeliveryRepo(request, status)
-                provider = Mock()
-                provider.send.return_value = outcome
-                connection = SqlConnection()
-                try:
-                    escalations = MySqlCustomerServiceEscalationRepository(connection)
-                    units = []
-                    def factory():
-                        unit = Uow(delivery_tasks=repository, escalations=escalations)
-                        units.append(unit)
-                        return unit
-                    worker = LineDeliveryWorker(factory, provider, "worker:m4", lambda: NOW, batch_size=1)
-                    self.assertEqual(worker.run_once(), 1)
-                    self.assertEqual(len(repository.recorded), 1)
-                    self.assertTrue(units[-1].committed)
-                    self.assertEqual(connection.statements, [])
-                finally:
-                    connection.db.close()
-
-    def test_actual_group_alert_still_records_its_outcome(self):
-        request = replace(self.request(), source_aggregate_type="customer_service_escalation", source_aggregate_identity="escalation:9")
-        repository = DeliveryRepo(request, LineDeliveryStatus.SENT)
-        escalations = Mock()
+class RetiredDeliveryTests(unittest.TestCase):
+    def assert_cancelled_without_alert_outcome(self, request, cancellation_key):
+        repository = DeliveryRepo(request)
         provider = Mock()
-        provider.send.return_value = LineProviderOutcome(LineProviderOutcomeType.SUCCESS, provider_message_id=LineProviderMessageId("message:alert"))
-        worker = LineDeliveryWorker(lambda: Uow(delivery_tasks=repository, escalations=escalations), provider, "worker:m4", lambda: NOW, batch_size=1)
-        self.assertEqual(worker.run_once(), 1)
-        escalations.record_alert_delivery_outcome.assert_called_once_with("escalation:9", "line-delivery-attempt:1:1", "sent")
+        connection = SqlConnection()
+        self.addCleanup(connection.db.close)
+        escalations = MySqlCustomerServiceEscalationRepository(connection)
+        units = []
 
-    def test_resolution_key_retains_escalation_lineage_with_ticket_source(self):
-        request = self.request()
-        self.assertEqual((request.source_aggregate_type, request.source_aggregate_identity), ("customer_service_ticket", "31"))
-        self.assertEqual(request.idempotency_key.value, "human-escalation-resolution:9:3")
+        def factory():
+            unit = Uow(delivery_tasks=repository, escalations=escalations)
+            units.append(unit)
+            return unit
+
+        worker = LineDeliveryWorker(factory, provider, "worker:m4", lambda: NOW, batch_size=1)
+        self.assertEqual(worker.run_once(), 1)
+        provider.send.assert_not_called()
+        self.assertEqual(repository.attempts, [])
+        cancellation, = repository.cancellations
+        self.assertEqual(cancellation.task_id, repository.task.task_id)
+        self.assertEqual(cancellation.idempotency_key.value, cancellation_key)
+        self.assertIs(repository.task.status, LineDeliveryStatus.CANCELLED)
+        self.assertEqual(repository.task.request, request)
+        self.assertTrue(units[-1].committed)
+        self.assertEqual(connection.statements, [])
+
+    def test_queued_resolution_notice_is_cancelled_before_provider(self):
+        request = LineDeliveryRequest(
+            LineRecipient(LineRecipientType.USER, LineUserId("U-requester")),
+            LineMessageKind.TEXT,
+            canonical_line_payload_json({"type": "text", "text": "Historical resolution notice"}),
+            NOW,
+            IdempotencyKey("human-escalation-resolution:9:3"),
+            CorrelationId("corr:resolve"),
+            "customer_service_ticket",
+            "31",
+        )
+        self.assert_cancelled_without_alert_outcome(request, "retired-customer-service-delivery:1")
+
+    def test_queued_group_alert_is_cancelled_before_provider(self):
+        request = LineDeliveryRequest(
+            LineRecipient(LineRecipientType.GROUP, LineGroupId("C-group-1")),
+            LineMessageKind.TEXT,
+            canonical_line_payload_json({"type": "text", "text": "Historical group alert"}),
+            NOW,
+            IdempotencyKey("human-escalation-delivery:escalation:9"),
+            CorrelationId("corr:alert"),
+            "customer_service_escalation",
+            "escalation:9",
+        )
+        self.assert_cancelled_without_alert_outcome(request, "retired-admin-push:1")
 
 
 class AlertNavigationTests(unittest.TestCase):
@@ -568,11 +580,11 @@ class AlertNavigationTests(unittest.TestCase):
                                 "configuration": {"minimum_status": "warning"}},
         }, 0, 3, "worker:m4", NOW + timedelta(seconds=60))
 
-    def test_alert_contains_existing_authenticated_management_entry_not_identity_token(self):
+    def test_historical_alert_preview_points_to_authenticated_workbench(self):
         with patch.dict(os.environ, {"LINE_PUBLIC_BASE_URL": "https://example.test", "BASE_URL": ""}):
             request, _ = _request(self.item(), NOW)
         text = json.loads(request.payload_json)["text"]
-        self.assertIn("https://example.test/line-mobile-admin?target=customer_service", text)
+        self.assertEqual(text.splitlines()[-1], "https://example.test/line-mobile-admin")
         self.assertNotIn("C-group-1", text)
         self.assertNotIn("token", text)
         self.assertEqual(request.source_aggregate_identity, "escalation:9")

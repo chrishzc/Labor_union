@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from api.dependencies import internal_service_auth
 from api.dependencies import private_operations as private_operation_dependencies
+from api.dependencies import line_worker_operation
 from api.dependencies.line_worker_operation import _heartbeat_from_caller
 from api.schemas.base import BaseResponse
 from api.schemas.private_operations import WorkerRuntimeIdentity
@@ -27,6 +28,7 @@ from infrastructure.http.private_operations_client import (
     discard_database_credentials,
 )
 import infrastructure.http.private_operations_client as private_operations_client
+from infrastructure.runtime.monitor_state import InMemoryRuntimeMonitor
 from subsystems.line.runtime_contracts import LineRuntimeMode, LineWorkerHeartbeat
 from subsystems.line.runtime_monitoring import RuntimeHealthObservation, RuntimeHealthStatus
 from subsystems.line.runtime_alert_application import (
@@ -205,7 +207,8 @@ def test_durable_composition_delegates_heartbeat_to_typed_application_after_work
             calls.append("schema")
 
     class Worker:
-        def __init__(self, repository, transaction, _handlers, worker_id, lease_seconds, retry_delay):
+        def __init__(self, repository, transaction, _handlers, worker_id, lease_seconds, retry_delay, *, failure_log):
+            assert callable(failure_log)
             assert isinstance(repository, Repository)
             assert transaction is connection
             assert (worker_id, lease_seconds, retry_delay) == ("worker-1", 60, 15)
@@ -230,8 +233,8 @@ def test_durable_composition_delegates_heartbeat_to_typed_application_after_work
     monkeypatch.setattr(private_operation_dependencies, "BackgroundJobRepository", Repository)
     monkeypatch.setattr(private_operation_dependencies, "DurableJobWorker", Worker)
     monkeypatch.setattr(private_operation_dependencies, "default_job_handlers", lambda: {})
-    # This oracle isolates worker/heartbeat ordering from the independent
-    # service-arrangement and due-order discovery adapters.
+    # Keep the ordering test independent of the service-arrangement,
+    # due-order discovery and storage configuration on this host.
     monkeypatch.setattr(private_operation_dependencies, "build_service_arrangement_automation",
         lambda _: SimpleNamespace(dispatch_pending=lambda: None))
     monkeypatch.setattr("subsystems.orders.service_start_lifecycle.ServiceStartLifecycleWorkflow",
@@ -240,6 +243,13 @@ def test_durable_composition_delegates_heartbeat_to_typed_application_after_work
     monkeypatch.setattr(private_operation_dependencies, "DurableJobCommandApplication", lambda *_: object())
     monkeypatch.setattr(private_operation_dependencies, "AutoCompletionJobDispatcher",
         lambda *_: SimpleNamespace(dispatch_due_orders=lambda _: None))
+
+    def finalize_files(worker_id: str) -> int:
+        assert worker_id == "worker-1"
+        calls.append("file-finalizer-finished")
+        return 0
+
+    monkeypatch.setattr(private_operation_dependencies, "_finalize_new_nas_files", finalize_files)
     monkeypatch.setattr(
         private_operation_dependencies,
         "get_runtime_heartbeat_application",
@@ -252,101 +262,19 @@ def test_durable_composition_delegates_heartbeat_to_typed_application_after_work
     assert calls == [
         "schema",
         "worker-terminal-committed",
+        "file-finalizer-finished",
         ("heartbeat-application", "durable-job-worker", 321, 1),
         "close",
     ]
 
 
-def test_runtime_heartbeat_application_commits_after_repository_write() -> None:
-    calls = []
-    identity = WorkerRuntimeIdentity.model_validate(_runtime_identity())
+def test_runtime_heartbeat_only_lives_until_api_restart() -> None:
+    memory = InMemoryRuntimeMonitor()
+    application = RuntimeHeartbeatApplication(memory)
+    application.record(WorkerRuntimeIdentity.model_validate(_runtime_identity()), 1)
 
-    class UnitOfWork:
-        def __enter__(self):
-            calls.append("uow-enter")
-            return self
-
-        def __exit__(self, exception_type, _exception, _traceback):
-            calls.append("uow-exit")
-            return False
-
-        def commit(self):
-            calls.append("uow-commit")
-
-    class Repository:
-        def record_heartbeat(self, *args):
-            calls.append(
-                (
-                    "heartbeat-write",
-                    args[0],
-                    args[1],
-                    args[2],
-                    args[3],
-                    args[4],
-                    args[5],
-                )
-            )
-
-    application = RuntimeHeartbeatApplication(
-        lambda: UnitOfWork(),
-        lambda _unit_of_work: Repository(),
-    )
-
-    application.record(identity, 1)
-
-    assert calls[0] == "uow-enter"
-    assert calls[1][:6] == (
-        "heartbeat-write",
-        "durable-job-worker",
-        "durable-job-worker:instance-1",
-        321,
-        "worker-host",
-        "running",
-    )
-    assert calls[1][6] == {
-        "processed_last_cycle": 1,
-        "release_version": "test-release",
-        "caller_started_at": identity.started_at.isoformat(),
-    }
-    assert calls[2:] == ["uow-commit", "uow-exit"]
-
-
-def test_runtime_heartbeat_application_rolls_back_on_repository_failure() -> None:
-    calls = []
-
-    class UnitOfWork:
-        def __enter__(self):
-            calls.append("uow-enter")
-            return self
-
-        def __exit__(self, exception_type, _exception, _traceback):
-            if exception_type is not None:
-                calls.append("uow-rollback")
-            calls.append("uow-exit")
-            return False
-
-        def commit(self):
-            calls.append("uow-commit")
-
-    class Repository:
-        def record_heartbeat(self, *_args):
-            calls.append("heartbeat-write-failed")
-            raise RuntimeError("heartbeat unavailable")
-
-    application = RuntimeHeartbeatApplication(
-        lambda: UnitOfWork(),
-        lambda _unit_of_work: Repository(),
-    )
-
-    with pytest.raises(RuntimeError, match="heartbeat unavailable"):
-        application.record(WorkerRuntimeIdentity.model_validate(_runtime_identity()), 1)
-
-    assert calls == [
-        "uow-enter",
-        "heartbeat-write-failed",
-        "uow-rollback",
-        "uow-exit",
-    ]
+    assert memory.latest_service_heartbeat("durable-job-worker") is not None
+    assert InMemoryRuntimeMonitor().latest_service_heartbeat("durable-job-worker") is None
 
 
 def test_endpoint_rejects_authenticated_service_for_another_operation(monkeypatch) -> None:
@@ -625,86 +553,67 @@ def test_monitor_does_not_probe_api_internal_redis_or_storage() -> None:
     assert "MEDIA_STORAGE_ROOT" in application_source
 
 
-def test_runtime_monitoring_application_commits_heartbeat_and_observations_in_order(
-    monkeypatch,
-) -> None:
-    calls = []
-    identity = WorkerRuntimeIdentity.model_validate(_runtime_identity("runtime-monitor"))
+def test_private_worker_and_monitor_use_api_process_memory_without_db_writes(monkeypatch) -> None:
+    from subsystems.line.worker_runtime import CanonicalLineWorkerRuntime
 
-    class RuntimeRepository:
-        def record_heartbeat(self, *args):
-            calls.append(("heartbeat", args[0], args[1], args[2], args[3], args[4]))
+    memory = InMemoryRuntimeMonitor()
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("INTERNAL_SERVICE_SHARED_KEY", LOCAL_KEY)
+    monkeypatch.delenv("KNOWLEDGE_RETRIEVAL_RUNTIME_ENABLED", raising=False)
+    monkeypatch.setattr(line_worker_operation, "runtime_monitor_state", memory)
+    monkeypatch.setattr(line_worker_operation, "validate_line_worker_runtime",
+                        lambda _: SimpleNamespace(worker_mode=LineRuntimeMode.CANONICAL))
+    monkeypatch.setattr(line_worker_operation, "record_runtime_heartbeat", RuntimeHeartbeatApplication(memory).record)
+    monkeypatch.setattr(
+        line_worker_operation, "_canonical_runtime",
+        lambda worker_id, identity: CanonicalLineWorkerRuntime(
+            SimpleNamespace(run_once=lambda: 0), SimpleNamespace(run_once=lambda: 0),
+            SimpleNamespace(wait=lambda _: None), lambda: None,
+            lambda heartbeat: line_worker_operation._write_heartbeat(_heartbeat_from_caller(heartbeat, identity)),
+            worker_id,
+        ),
+    )
 
-        def record_observation(self, observation):
-            calls.append(("observation", observation.check_name))
-            return None
-
-    class UnitOfWork:
-        runtime_monitor = RuntimeRepository()
-
+    class ReadOnlyUnit:
         def __enter__(self):
-            calls.append("uow-enter")
             return self
 
-        def __exit__(self, exception_type, _exception, _traceback):
-            calls.append("uow-exit")
+        def __exit__(self, *_details):
             return False
 
         def commit(self):
-            calls.append("uow-commit")
+            pytest.fail("monitoring cannot write a database transaction")
 
-    def application_check(name):
+    def dependency_check(name):
         def build(now):
-            calls.append(name)
-            return RuntimeHealthObservation(
-                name,
-                name,
-                RuntimeHealthStatus.UNKNOWN,
-                name,
-                {},
-                now,
-            )
-
+            return RuntimeHealthObservation(name, name, RuntimeHealthStatus.HEALTHY, name, {}, now)
         return build
 
-    monkeypatch.setattr(
-        runtime_monitoring_application,
-        "_redis_observation",
-        application_check("redis"),
-    )
-    monkeypatch.setattr(
-        runtime_monitoring_application,
-        "_media_storage_observation",
-        application_check("media-storage"),
-    )
-    monkeypatch.setattr(
-        runtime_monitoring_application,
-        "_database_observations",
-        lambda *_args: [],
-    )
-    application = RuntimeMonitoringApplication(
-        lambda: UnitOfWork(),
-        lambda _unit_of_work: calls.append("line-repository") or object(),
-        lambda _unit_of_work: calls.append("delivery-repository") or object(),
-        lambda _unit_of_work: calls.append("connection") or object(),
-    )
+    monkeypatch.setattr(runtime_monitoring_application, "_database_readiness_observation", lambda _, now: dependency_check("database")(now))
+    monkeypatch.setattr(runtime_monitoring_application, "_redis_observation", dependency_check("redis"))
+    monkeypatch.setattr(runtime_monitoring_application, "_media_storage_observation", dependency_check("media_storage"))
+    runtime_reader = SimpleNamespace(latest_heartbeat=memory.latest_line_heartbeat, queue_counts=dict)
+    monitor = RuntimeMonitoringApplication(ReadOnlyUnit, lambda _: runtime_reader, lambda _: object(), memory)
+    monkeypatch.setattr(private_operation_dependencies, "_runtime_monitoring_application", lambda: monitor)
+    client = _client()
+    try:
+        worker_result = client.post("/internal/v1/runtime/line/run-once", json={
+            "worker_id": "synthetic-worker", "runtime_identity": _runtime_identity("line-worker"),
+        }, headers={**LOCAL_HEADERS, "X-Internal-Service-Name": "line-worker"})
+        monitor_result = client.post("/internal/v1/runtime/monitor/record-cycle", json={
+            "runtime_identity": _runtime_identity("runtime-monitor"), "observations": [],
+        }, headers={**LOCAL_HEADERS, "X-Internal-Service-Name": "runtime-monitor"})
+    finally:
+        client.close()
 
-    result = application.record_cycle(identity, ())
-
-    assert result == (2, 0)
-    assert calls == [
-        "uow-enter",
-        "connection",
-        "redis",
-        "media-storage",
-        ("heartbeat", "runtime-monitor", "runtime-monitor:instance-1", 321, "worker-host", "running"),
-        "line-repository",
-        "delivery-repository",
-        ("observation", "redis"),
-        ("observation", "media-storage"),
-        "uow-commit",
-        "uow-exit",
-    ]
+    assert worker_result.status_code == 200
+    assert monitor_result.status_code == 200
+    assert monitor_result.json()["data"]["observations_recorded"] == 7
+    assert next(row for row in memory.list_status() if row.check_name == "line_worker").status == "healthy"
+    assert memory.latest_service_heartbeat("runtime-monitor") is not None
+    restarted_memory = InMemoryRuntimeMonitor()
+    assert restarted_memory.latest_line_heartbeat() is None
+    assert restarted_memory.list_status() == restarted_memory.list_events(10) == ()
 
 
 def test_api_media_readiness_does_not_create_missing_storage(monkeypatch, tmp_path) -> None:

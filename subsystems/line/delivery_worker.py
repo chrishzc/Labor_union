@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Callable
 
 from domains.line.delivery import LineDeliveryStatus, LineDeliveryTaskSnapshot
+from domains.line.webhook import LineWebhookInboxSnapshot
 from shared_kernel.identities import IdempotencyKey
 from subsystems.line.delivery_contracts import (
     CancelLineDeliveryTaskCommand,
@@ -20,6 +21,7 @@ from subsystems.line.delivery_contracts import (
     REPLY_ONLY_WEBHOOK_SOURCE,
     RETIRED_CONTRACT_DELIVERY_SOURCES,
     RecordLineDeliveryAttemptCommand,
+    line_reply_opportunity,
     retired_delivery_reason,
     customer_service_delivery_retired,
 )
@@ -65,12 +67,15 @@ class LineDeliveryWorker:
         worker_identity: str,
         now: Callable[[], datetime],
         batch_size: int = 25,
+        *,
+        failure_log: Callable[[str, int], None] | None = None,
     ) -> None:
         self._unit_of_work_factory = unit_of_work_factory
         self._provider = provider
         self._worker_identity = worker_identity
         self._now = now
         self._batch_size = batch_size
+        self._failure_log = failure_log
 
     def run_once(self) -> int:
         # Preserve the existing claim contract's bounds for each cycle.
@@ -88,12 +93,23 @@ class LineDeliveryWorker:
             self._deliver_claimed(task)
         return processed
 
-    def deliver_webhook_reply(self, task: LineDeliveryTaskSnapshot) -> None:
+    def deliver_webhook_reply(
+        self,
+        task: LineDeliveryTaskSnapshot,
+        *,
+        event: LineWebhookInboxSnapshot | None = None,
+    ) -> None:
         if task.request.source_aggregate_type != REPLY_ONLY_WEBHOOK_SOURCE or task.lease is None:
             raise ValueError("webhook Reply requires a Reply-only task")
-        self._deliver_claimed(task, webhook_reply=True)
+        self._deliver_claimed(task, webhook_reply=True, reply_event=event)
 
-    def _deliver_claimed(self, task: LineDeliveryTaskSnapshot, *, webhook_reply: bool = False) -> None:
+    def _deliver_claimed(
+        self,
+        task: LineDeliveryTaskSnapshot,
+        *,
+        webhook_reply: bool = False,
+        reply_event: LineWebhookInboxSnapshot | None = None,
+    ) -> None:
         validation_failure = self._manual_replay_validation_failure(task)
         if not self._still_sendable(task):
             return
@@ -103,6 +119,7 @@ class LineDeliveryWorker:
             "contract_signing_reminder_retired": "retired-contract-signing-reminder",
             "contract_document_delivery_retired": "retired-contract-document-delivery",
             "customer_service_delivery_retired": "retired-customer-service-delivery",
+            "liff_completion_push_retired": "retired-liff-completion-push",
             "notification_source_closed": "closed-notification-source",
         }.get(validation_failure)
         if retired_key_prefix is not None:
@@ -120,7 +137,7 @@ class LineDeliveryWorker:
                 error_message="manual replay fresh validation failed",
             )
             if validation_failure is not None
-            else self._send(task, webhook_reply=webhook_reply)
+            else self._send(task, webhook_reply=webhook_reply, reply_event=reply_event)
         )
         self._record(task, outcome)
 
@@ -135,10 +152,16 @@ class LineDeliveryWorker:
             unit_of_work.commit()
         return tasks
 
-    def _send(self, task: LineDeliveryTaskSnapshot, *, webhook_reply: bool = False) -> LineProviderOutcome:
+    def _send(
+        self,
+        task: LineDeliveryTaskSnapshot,
+        *,
+        webhook_reply: bool = False,
+        reply_event: LineWebhookInboxSnapshot | None = None,
+    ) -> LineProviderOutcome:
         if task.request.source_aggregate_type == REPLY_ONLY_WEBHOOK_SOURCE:
             if webhook_reply:
-                reply = self._reply_opportunity(task)
+                reply = self._reply_opportunity(task, reply_event)
                 if reply is not None and self._now() < reply.expires_at:
                     return self._reply(task, reply)
             return LineProviderOutcome(
@@ -158,11 +181,16 @@ class LineDeliveryWorker:
     def _reply_opportunity(
         self,
         task: LineDeliveryTaskSnapshot,
+        event: LineWebhookInboxSnapshot | None = None,
     ) -> LineReplyOpportunity | None:
         if task.completed_attempts != 0:
             return None
         if task.request.correlation_id.value != f"line-event:{task.request.source_aggregate_identity}":
             return None
+        if event is not None:
+            if event.event.event_id.value != task.request.source_aggregate_identity or event.received_at is None:
+                return None
+            return line_reply_opportunity(event.event.payload_json, event.received_at, task.request.recipient)
         with self._unit_of_work_factory() as unit_of_work:
             resolver = getattr(unit_of_work.delivery_tasks, "reply_opportunity", None)
             if not callable(resolver):
@@ -295,7 +323,7 @@ class LineDeliveryWorker:
             )
             return validator(task.task_id.value) if callable(validator) else None
 
-    def _record(self, task, outcome: LineProviderOutcome) -> None:
+    def _record(self, task: LineDeliveryTaskSnapshot, outcome: LineProviderOutcome) -> None:
         if task.lease is None:
             raise RuntimeError("claimed LINE delivery task has no lease")
         command = RecordLineDeliveryAttemptCommand(
@@ -344,6 +372,8 @@ class LineDeliveryWorker:
                 cause_identity=command.idempotency_key.value,
             )
             unit_of_work.commit()
+        if outcome.error_code is not None and self._failure_log is not None:
+            self._failure_log(outcome.error_code, task.task_id.value)
 
 
 def _attempt_key(task: LineDeliveryTaskSnapshot) -> IdempotencyKey:

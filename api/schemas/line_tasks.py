@@ -113,6 +113,7 @@ class LineDeliveryPublicDetailView(_StrictModel):
     task: LineDeliveryPublicItemView
     attempts: list[LineDeliveryPublicAttemptView]
     retry_allowed: bool
+    candidate_case_no: str | None = None
 
 
 class LineDeliveryTaskActionResultView(_StrictModel):

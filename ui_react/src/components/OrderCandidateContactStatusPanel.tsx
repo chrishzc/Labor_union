@@ -1,6 +1,7 @@
 import { useUnsavedChanges } from './UnsavedChanges';
 import { useSaveValidation } from './useSaveValidation';
 import { useEffect, useId, useRef, useState, type FC } from 'react';
+import { z } from 'zod';
 import {
   candidateContactPoolClient,
   createCandidateInformationSendCommand,
@@ -12,6 +13,7 @@ import {
   type CaseWeeklyServicePreview,
 } from '../api/scheduling/candidate_contact_pool_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
+import { sessionClient } from '../api/auth/session_client';
 import { defaultMatchingFilterPolicy, matchingCandidateWorkflowClient, type MatchingAvailability } from '../api/scheduling/matching_candidate_workflow_client';
 import { subscribeStaffAvailabilityChanges } from '../api/staff_availability/staff_availability_changes';
 import { orderMutationFlowStore } from '../adapters/orders/order_mutation_flow_store';
@@ -20,6 +22,7 @@ import { CandidatePlannedServiceDates } from './CandidatePlannedServiceDates';
 import { compareStaffUnionNumbers, staffDisplayLabel } from '../adapters/staff/staff_directory_adapter';
 import { CaregiverCommuteQuery } from './CaregiverCommute';
 import { CandidateAvailabilityNotice } from './CandidateAvailabilityNotice';
+import { LineNotificationWorkAlert } from './LineNotificationWorkStatus';
 
 interface OrderCandidateContactStatusPanelProps {
   caseNo: string;
@@ -42,6 +45,18 @@ type ContactStatusState =
 
 type CandidateContact = CandidateContactPool['candidates'][number];
 
+const savedInformationCommand = z.strictObject({
+  caseNo: z.string().min(1).max(50),
+  candidateId: z.number().int().positive(),
+  actor: z.string().min(1).max(100),
+  eventKey: z.string().min(1).max(100),
+  resend: z.literal(true),
+});
+
+function informationCommandKey(caseNo: string, candidateId: number, actor: string): string {
+  return `candidate-information-command:${JSON.stringify([actor, caseNo, candidateId])}`;
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error && error.message.trim()
     ? error.message.trim()
@@ -60,7 +75,7 @@ const deliveryTimeFormatter = new Intl.DateTimeFormat('sv-SE', {
 
 function deliveryStatus(delivery: CandidateContact['information']['package'] | undefined): string {
   if (delivery == null) return '尚無紀錄';
-  const labels = { queued: '等待發送', pending: '處理中', sent: '已發送', manually_confirmed: '已人工確認', retryable_failed: '發送未完成', failed: '發送失敗', cancelled: '已取消發送' };
+  const labels = { queued: '等待發送', pending: '處理中', sent: '已發送', manually_confirmed: '已人工確認', retryable_failed: '發送未完成', outcome_unknown: '寄送結果尚未確認', failed: '發送失敗', cancelled: '已取消發送' };
   // Delivery timestamps without an offset are stored in UTC.
   const timestamp = /(?:Z|[+-]\d{2}:\d{2})$/.test(delivery.sent_at)
     ? delivery.sent_at
@@ -180,7 +195,7 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
     const presentationGeneration = ++poolPresentationGeneration.current;
     statusQueryController.current = controller;
     setState({ status: 'loading' });
-    void candidateContactPoolClient.query(requestedCaseNo, { signal: controller.signal, ...(workbench ? { compareSentInformation: true } : {}) })
+    void candidateContactPoolClient.query(requestedCaseNo, { signal: controller.signal })
       .then((data) => {
         if (
           !controller.signal.aborted
@@ -189,6 +204,21 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
           && poolPresentationGeneration.current === presentationGeneration
           && activeCaseNo.current === requestedCaseNo
         ) {
+          const actor = sessionClient.getUser()?.username;
+          if (actor) {
+            for (const candidate of data.candidates) {
+              if (orderMutationFlowStore.getCandidateInformation(requestedCaseNo, candidate.id)) continue;
+              const raw = sessionStorage.getItem(informationCommandKey(requestedCaseNo, candidate.id, actor));
+              if (!raw) continue;
+              const command = savedInformationCommand.parse(JSON.parse(raw));
+              if (command.caseNo !== requestedCaseNo || command.candidateId !== candidate.id || command.actor !== actor) {
+                throw new Error('前次寄送指令與目前人選不符，請先核對寄送結果。');
+              }
+              orderMutationFlowStore.setCandidateInformation(requestedCaseNo, {
+                status: 'outcome_unknown', command, receipt: null, error: '前次寄送結果尚未確認。',
+              });
+            }
+          }
           setState({ status: 'ready', data });
         }
       })
@@ -278,7 +308,7 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
       ...current, status: 'observing', error: null,
     });
     try {
-      const readback = await candidateContactPoolClient.query(command.caseNo, workbench ? { compareSentInformation: true } : undefined);
+      const readback = await candidateContactPoolClient.query(command.caseNo);
       const candidates = readback.candidates.filter((candidate) => candidate.id === command.candidateId);
       const delivery = candidates[0]?.information.package;
       if (readback.case_no !== command.caseNo || candidates.length !== 1 || !delivery) {
@@ -291,6 +321,7 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
       )) {
         throw new Error('寄送結果與剛才的寄送不一致；請重新讀取投遞狀態。');
       }
+      sessionStorage.removeItem(informationCommandKey(command.caseNo, command.candidateId, command.actor));
       orderMutationFlowStore.clearCandidateInformation(
         command.caseNo, command.candidateId,
       );
@@ -319,6 +350,8 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
     );
     if (informationInFlight.current.has(key) || (current && (current.command.eventKey !== key || current.status !== 'outcome_unknown'))) return;
     const recoveringUnknown = current?.status === 'outcome_unknown';
+    const storageKey = informationCommandKey(command.caseNo, command.candidateId, command.actor);
+    sessionStorage.setItem(storageKey, JSON.stringify(command));
     informationInFlight.current.add(key);
     if (mounted.current && activeCaseNo.current === command.caseNo) setMutationError(null);
     orderMutationFlowStore.setCandidateInformation(command.caseNo, {
@@ -334,7 +367,10 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
     } catch (error) {
       const rejected = error instanceof ApiHttpError
         && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429;
-      if (rejected && !recoveringUnknown) {
+      // This rejection follows the owner lookup for the original event key.
+      const confirmedAbsent = error instanceof ApiHttpError && error.code === 'caregiver_has_no_line_delivery_identity';
+      if (rejected && (!recoveringUnknown || confirmedAbsent)) {
+        sessionStorage.removeItem(storageKey);
         orderMutationFlowStore.clearCandidateInformation(command.caseNo, command.candidateId);
         if (mounted.current && activeCaseNo.current === command.caseNo) {
           if (presentation === 'workbench' || command.resend) {
@@ -361,7 +397,9 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
 
   const retryInformation = (candidateId: number) => {
     const current = orderMutationFlowStore.getCandidateInformation(caseNo, candidateId);
-    if (current?.status === 'outcome_unknown') void submitInformation(current.command);
+    if (current?.status === 'outcome_unknown') {
+      void submitInformation(current.command).catch(error => setSendError({ candidateId, message: errorMessage(error) }));
+    }
   };
 
   const resendInformation = async (candidateId: number) => {
@@ -397,7 +435,7 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
       ...current, status: 'observing', error: null,
     });
     try {
-      const readback = await candidateContactPoolClient.query(command.caseNo, { signal: controller.signal, ...(workbench ? { compareSentInformation: true } : {}) });
+      const readback = await candidateContactPoolClient.query(command.caseNo, { signal: controller.signal });
       if (
         controller.signal.aborted
         || !mounted.current
@@ -557,11 +595,28 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
   };
   const renderSendButton = (candidate: CandidateContact) => {
     const pending = orderMutationFlowStore.getCandidateInformation(caseNo, candidate.id);
+    const label = candidate.information.package?.status === 'failed' ? '重送通知' : '寄送通知';
     return <button type="button" className="btn-primary-action"
-      aria-label={`寄送通知（${candidate.staff_name}）`} disabled={pending !== undefined}
+      aria-label={`${label}（${candidate.staff_name}）`}
+      disabled={pending !== undefined || candidate.line_recipient_ready === false}
       onClick={() => { void resendInformation(candidate.id); }}>
-      {pending?.status === 'applying' || pending?.status === 'observing' ? '寄送處理中…' : '寄送通知'}
+      {pending?.status === 'applying' || pending?.status === 'observing' ? '寄送處理中…' : label}
     </button>;
+  };
+  const renderDeliveryAlert = (candidate: CandidateContact) => {
+    const status = candidate.information.package?.status;
+    return <>
+      {candidate.line_recipient_ready === false && <LineNotificationWorkAlert title="這位月嫂尚無可用的 LINE 綁定">
+        <a href="#line-management?tab=binding">前往 LINE 身分綁定核對</a>
+      </LineNotificationWorkAlert>}
+      {status === 'failed' && <LineNotificationWorkAlert title="案件資訊寄送失敗">
+        {renderSendButton(candidate)}
+      </LineNotificationWorkAlert>}
+      {status === 'retryable_failed' && <p role="status">案件資訊尚未送出，等待系統重試。</p>}
+      {status === 'outcome_unknown' && <LineNotificationWorkAlert title="案件資訊寄送結果尚未確認">
+        <button type="button" onClick={loadStatus}>重新查詢寄送狀態</button>
+      </LineNotificationWorkAlert>}
+    </>;
   };
   const renderInformation = (candidate: CandidateContact) => <>
     <div className="candidate-package-entry">
@@ -570,8 +625,9 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
         <p>訂單資訊一、訂單資訊二、每週服務說明、共用回覆卡</p>
         {candidate.information.package && <p>{deliveryStatus(candidate.information.package)}</p>}
       </div>
-      {renderSendButton(candidate)}
+      {candidate.information.package?.status !== 'failed' && renderSendButton(candidate)}
     </div>
+    {renderDeliveryAlert(candidate)}
     {sendError?.candidateId === candidate.id && <p role="alert">{sendError.message}</p>}
     {renderInformationHistory(candidate)}
   </>;
@@ -659,7 +715,7 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
         if (information.status === 'outcome_unknown') return <div key={command.eventKey} className="order-v2-notice blocked" role="alert">
           <strong>{deliveryLabel}</strong>
           <span>{information.error}</span>
-          <button type="button" onClick={() => retryInformation(command.candidateId)}>確認{deliveryLabel}結果</button>
+          <button type="button" onClick={() => retryInformation(command.candidateId)}>確認寄送結果</button>
         </div>;
         if (information.status === 'observation_failed') return <div key={command.eventKey} className="order-v2-notice blocked" role="alert">
           <strong>{deliveryLabel}</strong>
@@ -728,16 +784,10 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
                     {candidate.status === 'active' && candidate.willingness === 'willing' && (
                       <button type="button" className="candidate-confirmation-link" disabled={protectedOperation} onClick={() => onOpenCustomerConfirmation?.(candidate.id)}>前往客戶確認準備 →</button>
                     )}
-                    {renderSendButton(candidate)}
+                    {candidate.information.package?.status !== 'failed' && renderSendButton(candidate)}
                   </div>
                 </div>
-                {candidate.information_changes && candidate.information_changes.length > 0 && <div className="order-v2-drawer-error" role="status">
-                  <strong>資料已改變，請重新寄送確認意願</strong>
-                  <ul>{candidate.information_changes.map((change, index) => <li key={index}>
-                    <strong>{change.document}／{change.section}／{change.field}</strong>{' '}
-                    <span>{change.before ?? '未列出'} → {change.after ?? '未列出'}</span>
-                  </li>)}</ul>
-                </div>}
+                {renderDeliveryAlert(candidate)}
                 {renderInformationHistory(candidate)}
                 {candidate.reason && <p>詢問備註：{candidate.reason}</p>}
                 {responseTarget?.id === candidate.id && <form noValidate className="candidate-willingness-form" id={`candidate-willingness-${caseNo}-${candidate.id}`}

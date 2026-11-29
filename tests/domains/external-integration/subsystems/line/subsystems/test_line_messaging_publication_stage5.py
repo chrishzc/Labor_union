@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from domains.line.canonical_payload import canonical_line_payload_json
 from domains.line.delivery import (
@@ -36,7 +39,7 @@ from shared_kernel.identities import (
     ExpectedVersion,
     IdempotencyKey,
 )
-from subsystems.line.delivery_admin_application import LineDeliveryTaskAdminApplication
+from subsystems.line.delivery_admin_application import LineDeliveryTaskAdminApplication, LineDeliveryTaskStateConflictError
 from subsystems.line.delivery_admin_contracts import ControlLineDeliveryTaskCommand
 from subsystems.line.media_application import schedule_line_media_archive
 from subsystems.line.rich_menu_definition import rich_menu_provider_definition
@@ -66,7 +69,7 @@ class Receipts:
     def get(self, key):
         return self.items.get(key.value)
 
-    def append(self, receipt):
+    def append(self, receipt, *, result_snapshot):
         self.items[receipt.key.value] = receipt
 
 
@@ -79,12 +82,22 @@ class Recording:
 
 
 class DeliveryTasks:
-    def __init__(self, task):
+    def __init__(self, task, attempts=()):
         self.task = task
         self.retry_calls = 0
+        self.prior_attempts = attempts
 
-    def get(self, _task_id):
+    def get(self, _task_id, *, lock=False):
         return self.task
+
+    def get_admin(self, _task_id):
+        return SimpleNamespace(
+            task_id=self.task.task_id, status=self.task.status,
+            error_code=None, source_aggregate_type=self.task.request.source_aggregate_type,
+        )
+
+    def attempts(self, _task_id):
+        return self.prior_attempts
 
     def retry_failed(self, _task_id, _now):
         self.retry_calls += 1
@@ -99,7 +112,8 @@ class DeliveryTasks:
 
 def test_manual_failed_delivery_retry_is_idempotent_and_audited() -> None:
     repository = DeliveryTasks(_failed_task())
-    uow = FakeUow(delivery_tasks=repository, receipts=Receipts(), audit=Recording())
+    uow = FakeUow(delivery_tasks=repository, receipts=Receipts(), audit=Recording(),
+        notification_rules=SimpleNamespace(line006_recheck_targets_for_delivery_task=lambda _: ()))
     application = LineDeliveryTaskAdminApplication(lambda: uow, clock=lambda: NOW)
     command = ControlLineDeliveryTaskCommand(
         LineDeliveryTaskId(1),
@@ -117,6 +131,39 @@ def test_manual_failed_delivery_retry_is_idempotent_and_audited() -> None:
     assert repository.retry_calls == 1
     assert uow.audit.items[0].action == "line.delivery.retry"
     assert transition_delivery_status(LineDeliveryStatus.FAILED, LineDeliveryStatus.PENDING)
+    with pytest.raises(LineDeliveryTaskStateConflictError):
+        application.retry(replace(command, idempotency_key=IdempotencyKey("retry-delivery:another-operator")))
+    assert repository.retry_calls == 1
+
+
+def test_manual_retry_waits_for_automatic_retry():
+    repository = DeliveryTasks(replace(_failed_task(), status=LineDeliveryStatus.RETRYABLE_FAILED))
+    uow = FakeUow(delivery_tasks=repository, receipts=Receipts(), audit=Recording(),
+        notification_rules=SimpleNamespace(line006_recheck_targets_for_delivery_task=lambda _: ()))
+    application = LineDeliveryTaskAdminApplication(lambda: uow, clock=lambda: NOW)
+    command = ControlLineDeliveryTaskCommand(
+        LineDeliveryTaskId(1), ActorContext("admin:1", ("line.task.control",)),
+        "人工確認後重送", IdempotencyKey("retry-delivery:1"), CorrelationId("retry-delivery:1"),
+    )
+    with pytest.raises(LineDeliveryTaskStateConflictError, match="系統將自動重試"):
+        application.retry(command)
+    assert repository.retry_calls == 0
+    assert not uow.committed
+
+
+def test_manual_retry_preserves_previous_unknown_provider_outcome():
+    repository = DeliveryTasks(_failed_task(), attempts=(SimpleNamespace(provider_outcome_type='timeout'),))
+    uow = FakeUow(delivery_tasks=repository, receipts=Receipts(), audit=Recording(),
+        notification_rules=SimpleNamespace(line006_recheck_targets_for_delivery_task=lambda _: ()))
+    application = LineDeliveryTaskAdminApplication(lambda: uow, clock=lambda: NOW)
+    command = ControlLineDeliveryTaskCommand(
+        LineDeliveryTaskId(1), ActorContext("admin:1", ("line.task.control",)),
+        "人工確認後重送", IdempotencyKey("retry-delivery:1"), CorrelationId("retry-delivery:1"),
+    )
+    with pytest.raises(LineDeliveryTaskStateConflictError, match="寄送結果尚未確認"):
+        application.retry(command)
+    assert repository.retry_calls == 0
+    assert not uow.committed
 
 
 def test_image_message_creates_durable_media_outbox_intent() -> None:

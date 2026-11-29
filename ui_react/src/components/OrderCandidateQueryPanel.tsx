@@ -18,7 +18,7 @@ import { orderMutationFlowStore } from '../adapters/orders/order_mutation_flow_s
 import { OrderMultiCaregiverPlanPanel } from './OrderMultiCaregiverPlanPanel';
 import { CaregiverCommuteQuery, CommuteUsagePanel } from './CaregiverCommute';
 import { candidateAssignmentDateRange, candidateDateStatus, type CandidateDateStatus } from '../adapters/scheduling/candidate_date_status';
-import { CandidateAvailabilityNotice } from './CandidateAvailabilityNotice';
+import { CandidateAvailabilityNotice, CandidateDepositHoldDates } from './CandidateAvailabilityNotice';
 import { compareStaffUnionNumbers, staffDisplayLabel } from '../adapters/staff/staff_directory_adapter';
 
 interface OrderCandidateQueryPanelProps {
@@ -148,6 +148,7 @@ function groupWorkbenchCandidates(
       candidate,
       status: candidateDateStatus(candidate, evidence),
       assignmentConflicts: [...new Set(assignmentConflicts)].sort(),
+      depositHolds: evidence.filter(conflict => conflict.reason_code === 'active_lock'),
     };
   }).sort((left, right) => preferencePriority(right.candidate) - preferencePriority(left.candidate));
 
@@ -444,7 +445,7 @@ const CandidateQueryForCase: FC<OrderCandidateQueryPanelProps> = ({ caseNo, onPo
                 {presentation === 'workbench' ? groupWorkbenchCandidates(candidates, queryState.data.conflicts).map(group => (
                   <section key={group.status} className="candidate-date-group" aria-label={group.label}>
                     <h3>{group.label}（{group.entries.length}）</h3>
-                    {group.entries.map(({ candidate, assignmentConflicts }) => <div key={candidate.staff_id} className="candidate-add-row">
+                    {group.entries.map(({ candidate, assignmentConflicts, depositHolds }) => <div key={candidate.staff_id} className="candidate-add-row">
                         <div className="candidate-add-details">
                           <div className="candidate-name-and-preferences">
                             <strong>{staffDisplayLabel(candidate.staff_union_no, candidate.staff_name)}</strong>
@@ -455,6 +456,7 @@ const CandidateQueryForCase: FC<OrderCandidateQueryPanelProps> = ({ caseNo, onPo
                           {assignmentConflicts.map(conflict => (
                             <p key={conflict} className="candidate-date-summary">已有正式排班：{conflict}</p>
                           ))}
+                          {depositHolds.length > 0 && <CandidateDepositHoldDates depositHolds={depositHolds} />}
                           <CaregiverCommuteQuery caseNo={caseNo} staffId={candidate.staff_id} staffName={candidate.staff_name} />
                         </div>
                         {outdatedStaffIds.has(candidate.staff_id) && <p role="status">原詢問期間與本次不同；更新後須重新記錄接案意願。</p>}

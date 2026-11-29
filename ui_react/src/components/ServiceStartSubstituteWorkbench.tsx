@@ -2,12 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { serviceStartClient, type ServiceStartView, type StartCommand, type HandoverContext, type HandoverInquiry } from '../api/scheduling/service_start_client';
 import { ordersQueryClient } from '../api/orders/order_query_client';
+import { LineNotificationWorkAlert, LineScopedNotificationStatus } from './LineNotificationWorkStatus';
 import './ServiceStartSubstituteWorkbench.css';
 
 interface Pending {id:number;action:'inquire'|'invite'|'dates';body:StartCommand;observeOnly?:boolean}
 const storageKey=(id:number)=>`service-start-command:${id}`;
 const willingness={pending:'等待月嫂回覆',willing:'願意代班',unwilling:'無法代班'};
-const invitationLabels:Record<string,string>={pending:'待寄送',processing:'寄送中',sent:'已寄送',failed:'寄送失敗',cancelled:'已取消'};
+const invitationLabels:Record<string,string>={pending:'待寄送',processing:'寄送中',sent:'已寄送',retryable_failed:'等待系統重試',failed:'寄送失敗',outcome_unknown:'寄送結果尚未確認',cancelled:'已取消'};
 
 async function verifyCompletedAssignment(result:ServiceStartView, initial:ServiceStartView, signal:AbortSignal) {
   const receipt=result.result;
@@ -178,7 +179,12 @@ function SubstituteCard({initial,options}:{initial:ServiceStartView;options:{sta
     <p>原區段剩餘服務日：{item.handover_dates.join('、')}</p>
     {item.conflict_message && <p role="status">{item.conflict_message}</p>}
     {item.status==='applied'?(observed?<><strong>正式排班已完成</strong><p>開始日：{item.result?.actual_start_date} · 第一期款期限：{item.result?.first_payment_due_date}</p>
-      {item.result?.assignments.map((assignment,index)=><p key={index}>{assignment.staff_name}：{assignment.service_dates.join('、')}</p>)}</>:<p>排班已處理，尚未確認最新結果。{!pending && <button type="button" disabled={busy} onClick={()=>void refresh()}>查詢排班結果</button>}</p>):<>
+      {item.result?.assignments.map((assignment,index)=><p key={index}>{assignment.staff_name}：{assignment.service_dates.join('、')}</p>)}
+      {item.result?.group_record_queued ? <LineScopedNotificationStatus
+        source="service_start_schedule" sourceIdentity={String(item.request_id)} revision={item.version}
+        onCommitted={refresh} /> : <LineNotificationWorkAlert title="日期表尚未送出：本案缺少服務群組">
+        <a href={`#line-management?tab=order_groups&group_q=${encodeURIComponent(item.case_no)}`}>查看本案群組設定</a>
+      </LineNotificationWorkAlert>}</>:<p>排班已處理，尚未確認最新結果。{!pending && <button type="button" disabled={busy} onClick={()=>void refresh()}>查詢排班結果</button>}</p>):<>
       <p>選定代班月嫂：{item.selected_staff_name??'尚未選定'} · {item.willingness?willingness[item.willingness]:'請先選人並詢問意願'}</p>
       {item.proposed_start_date && <p>需替代區段：{item.proposed_start_date} ～ {item.proposed_end_date}</p>}
       {(!item.selected_staff_id || item.willingness==='unwilling' || choosing) && <fieldset disabled={frozen}>
@@ -190,7 +196,22 @@ function SubstituteCard({initial,options}:{initial:ServiceStartView;options:{sta
       </fieldset>}
       {item.selected_staff_id && !choosing && <button type="button" disabled={frozen} onClick={()=>setChoosing(true)}>改問其他月嫂</button>}
       <p>邀請：{item.invitation_status?(invitationLabels[item.invitation_status]??'待查核'):'尚未寄送'} · 加入狀態：{item.joined?'已加入原案件群組':'待加入'}</p>
-      {item.willingness==='willing' && !item.joined && <button type="button" disabled={frozen || ['pending','processing','sent'].includes(item.invitation_status??'')} onClick={()=>run('invite')}>寄送本案群組邀請連結</button>}
+      {item.invitation_status === 'failed' && <LineNotificationWorkAlert title={`${item.selected_staff_name ?? '選定月嫂'}的群組邀請寄送失敗`} />}
+      {item.invitation_status === 'outcome_unknown' && <LineNotificationWorkAlert title="上次群組邀請寄送結果尚未確認">
+        <button type="button" disabled={busy} onClick={() => void refresh()}>重新查詢寄送狀態</button>
+      </LineNotificationWorkAlert>}
+      {item.willingness==='willing' && !item.joined && <>
+        {item.invitation_blocker === 'substitute_line_not_bound' && <LineNotificationWorkAlert title="代班月嫂尚未完成 LINE 綁定">
+          <a href="#line-management?tab=binding">前往 LINE 身分綁定核對</a>
+        </LineNotificationWorkAlert>}
+        {item.invitation_blocker === 'service_group_not_ready' && <LineNotificationWorkAlert title="本案服務群組或邀請網址尚未設定">
+          <a href={`#line-management?tab=order_groups&group_q=${encodeURIComponent(item.case_no)}`}>查看本案群組設定</a>
+        </LineNotificationWorkAlert>}
+        {item.invitation_blocker === 'deposit_required' && <LineNotificationWorkAlert title="訂金尚未確認入帳">
+          <a href={`#finance?tab=client-receipts&case_no=${encodeURIComponent(item.case_no)}`}>前往核對本案款項</a>
+        </LineNotificationWorkAlert>}
+        <button type="button" disabled={frozen || !!item.invitation_blocker || ['pending','processing','retryable_failed','sent','outcome_unknown'].includes(item.invitation_status??'')} onClick={()=>run('invite')}>{item.invitation_status === 'failed' ? '重送本案群組邀請連結' : '寄送本案群組邀請連結'}</button>
+      </>}
       <button type="button" disabled={busy} onClick={()=>void refresh()}>重新查詢加入狀態</button>
       {item.willingness==='willing' && item.joined && !choosing && <fieldset disabled={frozen}><legend>記錄雙方已協調的交接日</legend>
         <label>交接日<input type="date" value={start} onChange={e=>setStart(e.target.value)}/></label>

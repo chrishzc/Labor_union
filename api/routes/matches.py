@@ -812,6 +812,10 @@ def _contact_state_data(state) -> dict[str, Any]:
             state.customer_profiles_status.value
             if state.customer_profiles_status else None
         ),
+        "customer_confirmation_task_id": (
+            state.customer_confirmation_task_id.value
+            if state.customer_confirmation_task_id is not None else None
+        ),
         "customer_profiles_manual_confirmation": (
             _manual_profiles_evidence_data(
                 state.customer_profiles_manual_confirmation

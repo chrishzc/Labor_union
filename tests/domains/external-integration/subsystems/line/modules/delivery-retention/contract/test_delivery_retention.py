@@ -19,7 +19,7 @@ CUTOFF = datetime(2026, 5, 18, 1, 2, 3, 456789, tzinfo=UTC)
 def facts(**changes):
     original = LineDeliveryRetentionFacts(LineDeliveryTaskId(7), LineDeliveryStatus.SENT,
         CUTOFF-timedelta(days=1), False, None, 1, (CUTOFF-timedelta(days=1),),
-        None, ('provider_accepted',), False)
+        None, ('provider_accepted',), False, False)
     return replace(original, **changes)
 
 
@@ -63,6 +63,9 @@ def test_confirmed_sent_and_cancelled_without_intents_can_expire():
     assert facts().eligible(CUTOFF)
     assert facts(status=LineDeliveryStatus.CANCELLED,intent_statuses=('cancelled',)).eligible(CUTOFF)
     assert facts(completed_attempts=0,attempt_completed_at=(),intent_statuses=()).eligible(CUTOFF)
+    assert facts(has_uncertain_provider_attempt=True).eligible(CUTOFF)
+    assert not facts(status=LineDeliveryStatus.CANCELLED, intent_statuses=('cancelled',),
+                     has_uncertain_provider_attempt=True).eligible(CUTOFF)
 
 
 class Unit:

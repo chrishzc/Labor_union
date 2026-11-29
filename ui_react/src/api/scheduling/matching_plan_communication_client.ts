@@ -42,6 +42,7 @@ const FormalPlanContactStateSchema = z.strictObject({
   customer_decision: z.enum(['pending', 'accepted', 'declined', 'contact_requested']),
   customer_profiles_status: z.string().nullable(),
   customer_confirmation_status: z.string().nullable().optional(),
+  customer_confirmation_task_id: z.number().int().positive().nullable().optional(),
   customer_profiles_manual_confirmation: z.strictObject({
     event_ids: z.array(z.number().int().positive()).min(1).max(4),
     confirmation_method: z.enum(['phone', 'in_person', 'paper', 'other']),

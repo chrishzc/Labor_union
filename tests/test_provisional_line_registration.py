@@ -68,8 +68,6 @@ class _Cursor:
             self.lastrowid = 17
         elif normalized.startswith("INSERT INTO beclass_records"):
             self.lastrowid = 23
-        elif normalized.startswith("INSERT INTO line_delivery_tasks"):
-            self.lastrowid = 31
         elif normalized.startswith("INSERT IGNORE INTO provisional_registration_conflicts"):
             self.lastrowid = 29
 
@@ -104,7 +102,7 @@ def _application(connection):
     )
 
 
-def test_first_submission_writes_only_provisional_roots_and_one_task():
+def test_first_submission_writes_only_provisional_roots_without_push():
     connection = _Connection(
         {
             "id": 5,
@@ -121,11 +119,11 @@ def test_first_submission_writes_only_provisional_roots_and_one_task():
     receipt = _application(connection).apply(_intent())
 
     statements = [statement for statement, _ in connection.cursor_instance.statements]
-    assert receipt == ProvisionalRegistrationReceipt(5, None, None, "王小美", False, True)
+    assert receipt == ProvisionalRegistrationReceipt(5, None, None, "王小美", False, False)
     assert connection.commits == 1
     assert not any(statement.startswith("INSERT INTO clients") for statement in statements)
     assert not any(statement.startswith("INSERT INTO beclass_records") for statement in statements)
-    assert any("INSERT INTO line_delivery_tasks" in statement for statement in statements)
+    assert not any("INSERT INTO line_delivery_tasks" in statement for statement in statements)
     assert not any("INSERT INTO orders" in statement for statement in statements)
 
 

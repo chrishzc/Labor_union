@@ -3,6 +3,7 @@ import {
   cancellationNotificationClient, type CancellationNotice, type CancellationNoticeKind,
 } from '../api/line_order_groups/cancellation_notification_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
+import { LineNotificationWorkAlert, LineScopedNotificationStatus } from './LineNotificationWorkStatus';
 
 const labels: Record<CancellationNoticeKind, string> = {
   settlement: '通知客戶結算明細',
@@ -79,6 +80,9 @@ export function CancellationSettlementNotices({
   const preview = notices.find(item => item.kind === selected);
   return <section aria-label="取消結算 LINE 通知">
     <h4>LINE 通知</h4>
+    {!loading && !error && notices.length > 0 && <LineScopedNotificationStatus
+      source="manual_client_cancellation_notice" sourceIdentity={caseNo} revision={revision}
+      onCommitted={async () => refresh()} />}
     {loading && <p role="status">正在查詢通知狀態…</p>}
     {error && <p role="alert">{error}</p>}
     {settlementOnly && !loading && !error && !notices.length && <p>本案沒有可通知的正式取消結算。</p>}
@@ -89,7 +93,7 @@ export function CancellationSettlementNotices({
         setSendFeedback('');
       }}>{labels[notice.kind]}</button>
       {notice.delivery_status && <span role="status"> · {statuses[notice.delivery_status] ?? '寄送結果待確認'}</span>}
-      {notice.unavailable_reason && <small> · {notice.unavailable_reason}</small>}
+      {notice.unavailable_reason && <LineNotificationWorkAlert title={notice.unavailable_reason} />}
     </div>)}
     {preview && !loading && <div role="region" aria-label="LINE 通知預覽">
       <p><strong>LINE 通知預覽</strong> · {caseNo} · 本案客戶 LINE 私訊</p>

@@ -51,6 +51,21 @@ it('尚未願意或加入時沒有填日期與邀請旁路',async()=>{
  expect(screen.queryByRole('button',{name:'寄送本案群組邀請連結'})).not.toBeInTheDocument();
 });
 
+it('代班群組邀請在寄送前顯示綁定入口，結果不明時只可查詢',async()=>{
+ const missing = {...item, joined:false, invitation_status:null, invitation_blocker:'service_group_not_ready' as const};
+ const detail=vi.spyOn(serviceStartClient,'detail').mockResolvedValue({...missing, invitation_blocker:null, invitation_status:'outcome_unknown'});
+ const command=vi.spyOn(serviceStartClient,'command');
+ vi.spyOn(serviceStartClient,'options').mockResolvedValue({items:[]});
+ render(<ServiceStartSubstituteWorkbench initial={missing}/>);
+ expect(screen.getByRole('link',{name:'查看本案群組設定'})).toHaveAttribute('href','#line-management?tab=order_groups&group_q=CASE');
+ expect(screen.getByRole('button',{name:'寄送本案群組邀請連結'})).toBeDisabled();
+ fireEvent.click(screen.getByRole('button',{name:'重新查詢加入狀態'}));
+ await screen.findByText('上次群組邀請寄送結果尚未確認');
+ expect(screen.getByRole('button',{name:'寄送本案群組邀請連結'})).toBeDisabled();
+ expect(detail).toHaveBeenCalledWith(8);
+ expect(command).not.toHaveBeenCalled();
+});
+
 it.each(['service_start','leave'] as const)('舊 %s 需求導向已核對案件的多月嫂排班，開頁零寫入',async(workflow_kind)=>{
  sessionClient.setSession('synthetic-token', {id:1,username:'fixture',display_name:'Fixture',role:'system_admin',capabilities:['system.administration']});
  window.history.replaceState(null, '', '#scheduling?tab=coordination&case_no=CASE&request=8');

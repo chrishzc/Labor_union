@@ -23,6 +23,7 @@ const reasonLabel=(reason:string)=>reason==='recipient_unavailable'?'收件對�
 export function LineNotificationFailureActions({issueKey,onCommitted,showRelatedTasks=true}:{issueKey:string;onCommitted:()=>Promise<void>;showRelatedTasks?:boolean}) {
   const [detail,setDetail]=useState<z.infer<typeof failureDetailSchema>|null>(null);
   const [error,setError]=useState('');const [busy,setBusy]=useState(false);const [revision,setRevision]=useState(0);
+  const [notice,setNotice]=useState('');
   const [preview,setPreview]=useState<z.infer<typeof closePreviewSchema>|null>(null),[reason,setReason]=useState('');
   const closeIntent=useRef<{key:string;reason:string;preview:z.infer<typeof closePreviewSchema>}|null>(null);
   const [recoveryError,setRecoveryError]=useState('');
@@ -74,37 +75,48 @@ export function LineNotificationFailureActions({issueKey,onCommitted,showRelated
     finally{locked.current=false;if(current.current)setBusy(false);}
   };
   const replay=async(id:number)=>{
-    if(locked.current)return;locked.current=true;setBusy(true);setError('');
+    const source = detail?.sources.find(item => item.source_event_id === id);
+    if(locked.current || !detail?.handling.allowed_actions.includes('replay') || !source?.can_replay)return;
+    locked.current=true;setBusy(true);setError('');setNotice('');
     const storageKey=`notification-replay:${issueKey}:${id}`;
-    intents.current[id]??=sessionStorage.getItem(storageKey) ?? crypto.randomUUID();sessionStorage.setItem(storageKey,intents.current[id]);
-    try {await transport.post(`/api/v1/line/notification-rules/sources/${id}/manual-replay`,{
+    try {
+      const savedKey = sessionStorage.getItem(storageKey);
+      intents.current[id]??=savedKey ? z.string().uuid().parse(savedKey) : crypto.randomUUID();
+      sessionStorage.setItem(storageKey,intents.current[id]);
+      const raw = await transport.post<{data:unknown}>(`/api/v1/line/notification-rules/sources/${id}/manual-replay`,{
       reason:'',idempotency_key:intents.current[id],correlation_id:intents.current[id]},notificationOptions());
+      const receipt = z.object({source_event_id:z.number().int().positive(),replayed_source_event_id:z.number().int().positive()}).parse(raw.data);
+      if (receipt.source_event_id !== id) throw new Error('scope mismatch');
       sessionStorage.removeItem(storageKey);delete intents.current[id];
       if(!current.current)return;
+      setNotice('已受理補送，請核對最新寄送狀態。');
       await onCommitted();if(current.current)setRevision(v=>v+1);
     }catch(e){if(current.current)setError(notificationFailure(e));}finally{locked.current=false;if(current.current)setBusy(false);}
   };
-  return <section aria-label="通知建立異常處理"><h3>核對原通知</h3>
-    <p>設定補齊後仍需核對原通知。補送只建立寄送工作，尚不代表送達。</p>
+  return <section aria-label="通知建立異常處理"><h3>{detail ? reasonLabel(detail.notification_reason) : '核對原通知'}</h3>
+    {notice && <p role="status">{notice}</p>}
     {error && <p role="alert">{error}</p>}{!detail && !error && <p role="status">正在核對通知…</p>}
     {recoveryError && <p role="alert">{recoveryError}</p>}
-    <a className="np-button" href={`#line-management?tab=order_groups&group_q=${encodeURIComponent(detail?.case_no ?? '')}`}>本案案件群組設定</a>
-    <a className="np-button" href="#line-management?tab=binding">LINE 身分綁定</a>
-    <a className="np-button" href="#line-management?tab=push_queue">通知內容與規則設定</a>
+    {detail?.notification_reason === 'recipient_unavailable' && <>
+      <a className="np-button" href={`#line-management?tab=order_groups&group_q=${encodeURIComponent(detail.case_no)}`}>本案案件群組設定</a>
+      <a className="np-button" href="#line-management?tab=binding">LINE 身分綁定</a>
+    </>}
+    {detail?.notification_reason === 'template_or_schedule_invalid' && <a className="np-button" href="#line-management?tab=push_queue">通知內容與規則設定</a>}
     <button type="button" className="np-button" disabled={busy} onClick={()=>setRevision(v=>v+1)}>重新核對通知</button>
     {detail?.handling.blocked_reason && <p role="status">{detail.handling.blocked_reason}</p>}
     {detail?.handling.allowed_actions.includes('close') && <button className="np-button" disabled={busy || !!recoveryError || closeIntent.current!==null} onClick={()=>void close(false)}>不再寄送／結清</button>}
     {preview && <div aria-label="原通知結清範圍">
-      <p>案件 {preview.case_no}，原通知 {reasonLabel(preview.notification_reason)}。停止以下範圍的後續寄送，保留通知與寄送歷史。</p>
+      <p>案件 {preview.case_no}，原通知 {reasonLabel(preview.notification_reason)}。停止以下範圍的後續寄送，並留下停止寄送的原因。</p>
       <p>來源事件：{preview.source_event_ids.join('、') || '無'}</p>
       {preview.tasks.map(task=><p key={task.task_id}>寄送工作 #{task.task_id}：{statusLabel(task.status)}</p>)}
       <label>結清原因<input value={reason} disabled={busy || closeIntent.current!==null} onChange={event=>setReason(event.target.value)} /></label>
       <button className="np-button" disabled={busy || !!recoveryError || !reason.trim()} onClick={()=>void close(true)}>確認結清原通知</button>
     </div>}
-    {detail?.sources.map(source=><div key={source.source_event_id}><p>原通知 #{source.source_event_id}</p>
+    {detail?.sources.map((source, index)=><div key={source.source_event_id}>
+      {detail.sources.length > 1 && <p>通知項目 {index + 1}</p>}
       {source.unavailable_reason && <p>{source.unavailable_reason}</p>}
-      <button type="button" className="np-button primary" disabled={busy || !detail.handling.allowed_actions.includes('replay') || !source.can_replay} onClick={()=>void replay(source.source_event_id)}>補送原通知 #{source.source_event_id}</button>
+      {detail.handling.allowed_actions.includes('replay') && source.can_replay && <button type="button" className="np-button primary" disabled={busy} onClick={()=>void replay(source.source_event_id)}>補送通知</button>}
     </div>)}
-    {showRelatedTasks && detail?.related_task_ids.map(id=><LineDeliveryTaskActions key={id} id={id} onCommitted={async()=>{await onCommitted();if(current.current)setRevision(v=>v+1);}} />)}
+    {showRelatedTasks && detail?.related_task_ids.map(id=><LineDeliveryTaskActions key={id} id={id} surface="inline" onCommitted={async()=>{await onCommitted();if(current.current)setRevision(v=>v+1);}} />)}
   </section>;
 }

@@ -240,6 +240,59 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
     expect(mocks.createSingleCaregiverPlan).toHaveBeenCalledTimes(1);
   });
 
+  it('正式方案回讀中只顯示讀取狀態，失敗後可重新讀取原方案', async () => {
+    let rejectRead!: (reason: Error) => void;
+    mocks.queryContactState.mockImplementationOnce(() => new Promise<FormalPlanContactState>((_resolve, reject) => {
+      rejectRead = reject;
+    }));
+    const onObserved = vi.fn();
+    render(<OrderFormalRecommendationPanel caseNo={CASE} onObserved={onObserved} />);
+    await loadCandidates();
+    const create = screen.getByRole('button', { name: '以 月嫂甲 建立正式媒合方案' });
+    fireEvent.click(create);
+
+    await waitFor(() => expect(mocks.queryContactState).toHaveBeenCalledWith(CASE, 51));
+    expect(await screen.findByText('正在讀取推薦進度…')).toHaveAttribute('role', 'status');
+    expect(screen.queryByText('方案已建立，請重新讀取最新狀態。')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^重新讀取$/ })).not.toBeInTheDocument();
+    expect(create).toBeDisabled();
+    expect(onObserved).not.toHaveBeenCalled();
+
+    await act(async () => { rejectRead(new Error('聯繫狀態暫時無法讀取')); });
+    expect(screen.getByText('方案已建立，請重新讀取最新狀態。')).toHaveAttribute('role', 'alert');
+    expect(screen.getByText('原因：聯繫狀態暫時無法讀取')).toBeVisible();
+    expect(screen.queryByText('正在讀取推薦進度…')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^重新讀取$/ }));
+
+    await screen.findByText('正式媒合方案已建立：#51');
+    expect(screen.queryByRole('button', { name: /^重新讀取$/ })).not.toBeInTheDocument();
+    expect(mocks.queryContactState).toHaveBeenCalledTimes(2);
+    expect(mocks.queryContactState).toHaveBeenLastCalledWith(CASE, 51);
+    expect(mocks.createSingleCaregiverPlan).toHaveBeenCalledTimes(1);
+    expect(onObserved).toHaveBeenCalledTimes(1);
+  });
+
+  it('回讀中離開畫面後返回，仍可重新讀取原方案並忽略舊查詢結果', async () => {
+    let finishRead!: (data: FormalPlanContactState) => void;
+    mocks.queryContactState.mockImplementationOnce(() => new Promise<FormalPlanContactState>(resolve => {
+      finishRead = resolve;
+    }));
+    const firstView = render(<OrderFormalRecommendationPanel caseNo={CASE} />);
+    await loadCandidates();
+    fireEvent.click(screen.getByRole('button', { name: '以 月嫂甲 建立正式媒合方案' }));
+    await waitFor(() => expect(mocks.queryContactState).toHaveBeenCalledWith(CASE, 51));
+    firstView.unmount();
+
+    render(<OrderFormalRecommendationPanel caseNo={CASE} />);
+    fireEvent.click(await screen.findByRole('button', { name: /^重新讀取$/ }));
+    await screen.findByText('正式媒合方案已建立：#51');
+    await act(async () => { finishRead(structuredClone(contact)); });
+
+    expect(orderMutationFlowStore.getFormalPlanCreation(CASE, 'single')).toBeUndefined();
+    expect(screen.queryByRole('button', { name: /^重新讀取$/ })).not.toBeInTheDocument();
+    expect(mocks.createSingleCaregiverPlan).toHaveBeenCalledTimes(1);
+  });
+
   it('將 Stage 5 current willing candidate 的 server dates 原樣交給正式方案 client', async () => {
     const candidate = {
       ...pool().candidates[0],

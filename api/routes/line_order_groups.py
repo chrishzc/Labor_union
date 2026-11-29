@@ -33,6 +33,8 @@ from domains.line.order_group import (
     LineOrderGroupBindingNotFound,
     LineOrderGroupBindingStatus,
 )
+from domains.line.delivery import LineDeliveryStatus
+from domains.line.identities import LineDeliveryTaskId
 from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion
 from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.line.capabilities import LineCapability
@@ -221,6 +223,35 @@ def _workspace_record(result: LineOrderGroupWorkspaceRecord, actor: ActorContext
         "can_unbind": can_manage and result.group_bound,
         "can_delete_history": can_manage and not result.group_bound and result.latest_event is not None,
     })
+
+
+class GroupInvitationResendView(BaseModel):
+    task_id: int
+    status: LineDeliveryStatus
+
+
+@router.post("/workspace/{case_no}/invitations/{task_id}/resend", response_model=BaseResponse[GroupInvitationResendView])
+def resend_order_group_invitation(
+    case_no: str = Path(min_length=1, max_length=50, pattern=r"^[A-Za-z0-9_-]+$"),
+    task_id: int = Path(gt=0),
+    principal: AdminPrincipal = Depends(require_line_order_group_binder),
+):
+    try:
+        successor, status = get_line_order_group_admin_application().resend_invitation(
+            case_no, LineDeliveryTaskId(task_id), admin_actor_context(principal),
+        )
+    except LineOrderGroupBindingNotFound as error:
+        raise typed_http_error(
+            404, "not_found", "line_group_invitation_not_found", "找不到本案的原群組邀請。",
+            f"group-invite-resend:{task_id}",
+        ) from error
+    except LineOrderGroupBindingConflict as error:
+        raise typed_http_error(
+            409, "conflict", "line_group_invitation_resend_conflict",
+            "群組邀請狀態、收件人或群組設定已變更，請重新查詢。",
+            f"group-invite-resend:{task_id}",
+        ) from error
+    return BaseResponse[GroupInvitationResendView](data=GroupInvitationResendView(task_id=successor.value, status=status))
 
 
 @router.get("/workspace/{case_no}/events/numbered", response_model=LineOrderGroupWorkspaceEventPageResponse)

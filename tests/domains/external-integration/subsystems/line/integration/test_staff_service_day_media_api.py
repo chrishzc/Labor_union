@@ -1,24 +1,18 @@
-"""驗證月嫂服務日照片上傳 API 依 2026-11-10 裁決退役並回傳 410 GONE。"""
+"""Verify the removed staff service-day photo routes are no longer mounted."""
 
-import asyncio
 import pytest
-from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
-from api.routes import staff_service_day_media
+from api.main import app
+from api.nas_apps import line_app
 
 
-def test_service_day_media_endpoints_are_retired() -> None:
-    with pytest.raises(HTTPException) as captured:
-        staff_service_day_media.service_day_media_settings()
-    assert captured.value.status_code == 410
-    assert captured.value.detail["code"] == "service_day_media_retired"
-
-    with pytest.raises(HTTPException) as captured:
-        asyncio.run(staff_service_day_media.upload_service_day_meal_photo())
-    assert captured.value.status_code == 410
-    assert captured.value.detail["code"] == "service_day_media_retired"
-
-    with pytest.raises(HTTPException) as captured:
-        asyncio.run(staff_service_day_media.download_service_day_photo())
-    assert captured.value.status_code == 410
-    assert captured.value.detail["code"] == "service_day_media_retired"
+@pytest.mark.parametrize(
+    "suffix",
+    ("/service-day-media/settings", "/service-day-media", "/service-day-logs/51/photos/23/download"),
+)
+def test_service_day_media_endpoints_are_removed(suffix: str) -> None:
+    path = f"/api/v1/line/staff-self-service{suffix}"
+    for application in (app, line_app()):
+        response = TestClient(application).post(path, json={"line_id_token": "synthetic-token"})
+        assert response.status_code == 404

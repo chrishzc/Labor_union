@@ -167,6 +167,8 @@ jobs:
                   cursor.execute("CREATE USER 'lu_faq_ci'@'%%' IDENTIFIED BY %s", (password,))
                   cursor.execute(f"GRANT ALL ON `{database}`.* TO 'lu_faq_ci'@'%'")
                   if os.environ["FAQ_SUITE"] == "regression":
+                      # The disposable CI server permits trigger DDL with binary logging enabled.
+                      cursor.execute("SET GLOBAL log_bin_trust_function_creators = 1")
                       for target in (database + "_fresh", database + "_delete_upgrade"):
                           cursor.execute(f"GRANT ALL ON `{target}`.* TO 'lu_faq_ci'@'%'")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
@@ -179,12 +181,17 @@ jobs:
           tests/test_access_knowledge_disposable_mysql_e2e.py::test_faq_04_mysql_compatible_upgrade_rerun
           tests/test_access_knowledge_disposable_mysql_e2e.py::test_faq_04_mysql_publication_and_receipt_rollback
           tests/test_access_knowledge_disposable_mysql_e2e.py::test_faq_04_mysql_legacy_audit_and_backfill_rerun
+      - name: Verify guarded FAQ schema upgrade
+        if: matrix.suite == 'regression'
+        run: |
+          upgrade_db="${DB_DATABASE}_delete_upgrade"
+          DB_DATABASE="$upgrade_db" LABOR_UNION_TEST_MYSQL_DATABASE="$upgrade_db" python -m pytest -vv \
+            tests/test_access_knowledge_disposable_mysql_e2e.py::test_faq_delete_guard_upgrade_preserves_1087_rows_and_reruns
       - name: Verify permanent FAQ deletion on fresh and upgraded MySQL
         if: matrix.suite == 'regression'
         run: |
           upgrade_db="${DB_DATABASE}_delete_upgrade"
           DB_DATABASE="$upgrade_db" LABOR_UNION_TEST_MYSQL_DATABASE="$upgrade_db" python -m pytest -vv \
-            tests/test_access_knowledge_disposable_mysql_e2e.py::test_faq_delete_guard_upgrade_preserves_1087_rows_and_reruns \
             tests/test_access_knowledge_disposable_mysql_e2e.py::test_faq_delete_mysql_permanent_purge_and_active_answer_guard
           fresh_db="${DB_DATABASE}_fresh"
           DB_DATABASE="$fresh_db" LABOR_UNION_TEST_MYSQL_DATABASE="$fresh_db" python -m pytest -vv \

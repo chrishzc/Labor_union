@@ -20,6 +20,7 @@ from subsystems.line.message_copy_catalog import (
     RETIRED_SIGNING_REMINDER_TEMPLATE_IDS, RETIRED_START_DAY_REPORT_TEMPLATE_IDS,
     default_copy_templates, effective_copy_definition, render_copy_payload,
 )
+from subsystems.line.order_group_application import GROUP_OPERATOR_REPLY_COPY, render_group_operator_reply_copy
 from subsystems.line.service_completion_notifications import RETIRED_SERVICE_COMPLETION_PUSH_EVENT_CODE
 
 
@@ -158,6 +159,16 @@ _RETIRED = {"LU96-M4-SAFE-ALERT-CARD-V1", "LU96-M4-COMPLAINT-HIGH-CARD-V1", "LU9
             "LINE-SERVICE-DAY-LOG-REMINDER-TEXT-V1", "service-day-log-reminder",
             "customer_onboarding_welcome", "welcome"}
 _UNLISTED_RULE_TEMPLATES = {"LINE-SECOND-PAYMENT-DUE-TEXT-V1"}
+_LIFF_RESULT_PUSH_TEMPLATES = {
+    "register_success", "bind_success_existing", "bind_success_new_order", "staff_switch_success",
+    "identity_bound_customer", "identity_bound_staff", "identity_bound_admin",
+    "client_rebind_approved", "client_rebind_rejected",
+    "staff_verification_requested", "staff_verification_rejected",
+}
+_LIFF_RESULT_PUSH_PREVIEWS = {
+    "registration-approved-citizen", "registration-approved-non-citizen", "identity-pending",
+    "identity-bound-customer", "identity-bound-staff", "identity-bound-admin",
+}
 _IDENTITY_TEMPLATES = (
     "staff_switch_success", "bind_success_new_order", "client_rebind_rejected",
     "staff_verification_rejected",
@@ -178,6 +189,20 @@ _CURRENT_FLOW_PREVIEWS = (
     ("payment-second-reminder", "第二期款繳費提醒卡", "flex"),
     ("deposit-reminder", "訂金繳費提醒卡", "flex"),
     ("payment-reminder-ack", "繳費提醒回覆－已匯款確認", "text"),
+    ("group-bound", "案件群組－單行綁定完成", "text"),
+    ("group-guided-bound", "案件群組－三步綁定完成", "text"),
+    ("group-invitations-queued", "案件群組－邀請排入發送", "text"),
+    ("group-format-empty", "群組指令－缺案件與網址", "text"),
+    ("group-format-case", "群組指令－缺案件編號", "text"),
+    ("group-format-url", "群組指令－缺邀請網址", "text"),
+    ("group-format-spacing", "群組指令－指令後缺空白", "text"),
+    ("group-format-case-url-spacing", "群組指令－案件編號與網址缺空白", "text"),
+    ("group-format-split", "群組指令－網址被拆開", "text"),
+    ("group-format-invalid-case", "群組指令－案件編號格式錯誤", "text"),
+    ("group-format-invalid-url", "群組指令－邀請網址格式錯誤", "text"),
+    ("group-format-guided-case", "三步綁定－案件編號格式錯誤", "text"),
+    ("group-format-guided-url", "三步綁定－邀請連結格式錯誤", "text"),
+    ("group-format-invite", "群組指令－發送邀請格式錯誤", "text"),
     ("group-invitation-customer", "案件群組邀請卡－客戶", "flex"),
     ("helper-menu-card", "案件群組－月嫂小幫手選單卡", "flex"),
     ("helper-menu-completed", "案件群組－服務已完成小幫手選單卡", "flex"),
@@ -280,7 +305,13 @@ class LineMessagePreviewApplication:
                            if include_unlisted or key not in _UNLISTED_FORMAL_CARDS)
         descriptors.extend(PreviewDescriptor(key, None, name, fmt, False, False, True)
                            for key, name, fmt in _CURRENT_FLOW_PREVIEWS)
-        return tuple(descriptors)
+        return tuple(
+            descriptor for descriptor in descriptors
+            if include_unlisted or (
+                descriptor.id not in _LIFF_RESULT_PUSH_PREVIEWS
+                and descriptor.template_id not in _LIFF_RESULT_PUSH_TEMPLATES
+            )
+        )
 
     def options(self, kind: str, search: str, after: str | None, actor: ActorContext) -> PreviewOptionPage:
         require_line_capability(actor, LineCapability.CONFIG_READ)
@@ -417,7 +448,12 @@ class LineMessagePreviewApplication:
         else:
             payload = rendered_payload
         copy_key = "helper-menu-card" if key == "helper-menu-completed" else key
-        if copy_key in default_copy_templates():
+        if copy_key in GROUP_OPERATOR_REPLY_COPY:
+            from subsystems.line.message_preview_samples import group_operator_reply_sample_values
+            payload["text"] = render_group_operator_reply_copy(
+                templates, copy_key, group_operator_reply_sample_values(copy_key), content=content,
+            )
+        elif copy_key in default_copy_templates():
             if sample:
                 from subsystems.line.message_preview_samples import VALUES, CASE, STAFF
                 copy_values = {**VALUES, "staff_name": STAFF.name, "identity_url": VALUES["bind_url"], "registration_url": VALUES["url"],

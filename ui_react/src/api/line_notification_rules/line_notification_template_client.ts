@@ -75,7 +75,7 @@ export class DefaultLineNotificationTemplateClient implements LineNotificationTe
     ruleId: string,
     options?: LineNotificationTemplateClientOptions,
   ): Promise<LineNotificationTemplateData> {
-    const raw = await transport.get<object>(rulePath(ruleId), requestOptions(options));
+    const raw = await transport.get<object>(rulePath(ruleId), { ...requestOptions(options), cache: 'no-store' });
     return decodePayload(LineNotificationTemplateEnvelopeSchema, raw).data;
   }
 

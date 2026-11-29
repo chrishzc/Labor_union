@@ -81,10 +81,12 @@ export const OrderMultiCaregiverPlanPanel: FC<Props> = ({ caseNo, filters, onObs
     subscribeFormalPlanCreation,
     () => orderMutationFlowStore.getFormalPlanCreation(caseNo, 'multi'),
   );
+  const creationNeedsReadback = formalPlanCreation?.status === 'observation_failed'
+    || formalPlanCreation?.status === 'observing';
+  const creationReading = saving && creationNeedsReadback && formalPlanCreation.error === null;
   const creationProtected = formalPlanCreation?.status === 'applying'
     || formalPlanCreation?.status === 'outcome_unknown'
-    || formalPlanCreation?.status === 'observation_failed'
-    || formalPlanCreation?.status === 'observing';
+    || creationNeedsReadback;
 
   useEffect(() => {
     if (saving || creationProtected) return;
@@ -222,6 +224,7 @@ export const OrderMultiCaregiverPlanPanel: FC<Props> = ({ caseNo, filters, onObs
     const { command, receipt } = state;
     const observationToken = crypto.randomUUID();
     const ownsObservation = () => orderMutationFlowStore.getFormalPlanCreation(caseNo, 'multi')?.observationToken === observationToken;
+    if (request === sequence.current) setError(null);
     orderMutationFlowStore.setFormalPlanCreation(caseNo, { ...state, status: 'observing', error: null, observationToken });
     try {
       if (receipt === null || receipt.case_no !== command.caseNo || receipt.actor !== command.actor
@@ -384,7 +387,7 @@ export const OrderMultiCaregiverPlanPanel: FC<Props> = ({ caseNo, filters, onObs
           儲存 {segmentCount} 段服務安排
         </button>
       </form>
-      {saving && <p role="status">建立並回讀正式多月嫂方案中…</p>}
+      {saving && <p role="status">{creationReading ? '正在讀取推薦進度…' : '建立並回讀正式多月嫂方案中…'}</p>}
       {message && <p role="status">{message}</p>}
       {error && <p role="alert">{error}</p>}
       {formalPlanCreation?.status === 'outcome_unknown' && (
@@ -393,7 +396,7 @@ export const OrderMultiCaregiverPlanPanel: FC<Props> = ({ caseNo, filters, onObs
           <button type="button" data-control-id="orders.multi-plan-creation.reconcile-original" disabled={saving} onClick={confirmOriginalCreation}>確認建立結果</button>
         </section>
       )}
-      {(formalPlanCreation?.status === 'observation_failed' || formalPlanCreation?.status === 'observing') && (
+      {creationNeedsReadback && !creationReading && (
         <section aria-label="多月嫂方案建立回讀失敗">
           <p role="alert">方案已建立，請重新讀取最新狀態。</p>
           <button type="button" data-control-id="orders.multi-plan-creation.readback" disabled={saving} onClick={retryCreationReadback}>重新讀取</button>

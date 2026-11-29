@@ -10,7 +10,6 @@ Description: 提供 LIFF 身分與登記前導流程，安全顯示 typed flow �
   <title>LINE 身分確認</title>
   <meta property="og:title" content="新竹市月子工會｜LINE 身分確認與帳號綁定">
   <meta property="og:description" content="請開啟此官方安全頁面完成客戶、月嫂或工會帳號驗證綁定。">
-  <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
   <style>
     body { margin: 0; min-height: 100vh; background: linear-gradient(135deg,#eef2f7,#d9e2ec); color: #334e68; font-family: 'Noto Sans TC',sans-serif; }
     main { max-width: 480px; margin: 0 auto; padding: 28px 18px; }
@@ -27,6 +26,8 @@ Description: 提供 LIFF 身分與登記前導流程，安全顯示 typed flow �
     #customer-choice button strong { display: block; font-size: 17px; margin-bottom: 5px; }
     #customer-choice button span { display: block; color: #627d98; font-size: 13px; line-height: 1.5; }
     #message { margin-top: 16px; white-space: pre-wrap; line-height: 1.5; }
+    #identity-review { margin-top: 18px; padding: 12px; border: 1px solid #c9d1d9; border-radius: 9px; line-height: 1.5; }
+    #identity-review p { margin: 0; }
     #message:empty { display: none; }
     .error { color: #b42318; }
     #staff-binding-mismatch { color: #243b53; font-size: 18px; line-height: 1.6; }
@@ -51,6 +52,10 @@ Description: 提供 LIFF 身分與登記前導流程，安全顯示 typed flow �
   <div id="identity-preview" hidden></div>
   <button id="binding-result-lookup" class="secondary" type="button" hidden>查詢原綁定</button>
   <div id="message" role="status"></div>
+  <div id="identity-review" hidden>
+    <p id="identity-review-status" role="status"></p>
+    <button id="identity-review-refresh" class="secondary" type="button">重新查詢審核結果</button>
+  </div>
   <div id="staff-binding-mismatch" hidden>
     <h2 tabindex="-1">找不到您的月嫂資料</h2>
     <p>請檢查這三項是否和您在工會登記的資料一樣：</p>
@@ -66,6 +71,7 @@ Description: 提供 LIFF 身分與登記前導流程，安全顯示 typed flow �
     <button id="edit-binding" class="secondary" type="button">返回修改</button>
   </div>
 </section></main>
+<script src="/static/identity_review_status.js"></script>
 <script>
 const definitions = {
   customer_binding: {
@@ -167,6 +173,7 @@ function buildForm(definition) {
   }
   const button = document.createElement("button");
   button.type = "submit";
+  button.disabled = true;
   button.textContent = "確認送出身分驗證";
   const previewBox = document.getElementById("identity-preview");
   form.append(button);
@@ -177,7 +184,9 @@ function buildForm(definition) {
 function showIdentityEntry(definition, purpose) {
   buildForm(definition);
   if (purpose !== "customer_binding") {
-    document.getElementById("form").hidden = false;
+    const form = document.getElementById("form");
+    form.querySelector("button[type=submit]").disabled = false;
+    form.hidden = false;
     return;
   }
   document.getElementById("description").textContent = "已在新竹市政府平台完成申請登記嗎？";
@@ -358,7 +367,7 @@ async function recoverPendingBinding(definition) {
 
 async function submitForm(event, definition, button, previewBox) {
   event.preventDefault();
-  if (bindingResultUnknown || button.disabled) return;
+  if (!idToken || !flowId || bindingResultUnknown || button.disabled) return;
   let applySubmitted = false;
   button.disabled = true;
   document.getElementById("binding-help").hidden = true;
@@ -438,7 +447,7 @@ function showBindingReceipt(definition, previewBox, receipt) {
     previewBox.textContent = endpoint === "admin"
       ? "請返回 LINE 聊天室。系統會稍後更新" + menu + "。"
       : "請返回 LINE 聊天室。若您只有" + roleLabel + "身分，系統會稍後更新" + menu
-        + "。若同時綁定客戶與月嫂身分，請輸入「切換客戶」或「切換月嫂」選擇身分。";
+        + "。若要更換身分，請聯繫工會人員解除原有綁定後，再重新綁定。";
   }
   previewBox.hidden = false;
 }
@@ -454,6 +463,17 @@ function requireIdentityApply(result, preview) {
     throw new Error('綁定結果讀回不完整，請勿重複送出；請聯絡工會確認。');
   }
   return receipt;
+}
+
+function loadLiffSdk() {
+  if (typeof liff !== "undefined") return Promise.resolve(liff);
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "https://static.line-scdn.net/liff/edge/2/sdk.js";
+    script.onload = () => resolve(window.liff);
+    script.onerror = () => reject(new Error("目前無法載入 LINE 登入功能，請稍後重試。"));
+    document.head.append(script);
+  });
 }
 
 async function loadLiffId() {
@@ -594,15 +614,26 @@ async function initialize() {
   }
   const standalonePage = requestedStandalonePage();
   if (standalonePage) { location.replace(standalonePage); return; }
-  const liffId = await loadLiffId();
-  await liff.init({liffId});
   const mobileAdminPage = requestedMobileAdminPage();
   const staffPage = requestedStaffPage();
+  const purposeParam = parameters.get("purpose") || stateParameters.get("purpose");
+  const flowIdParam = parameters.get("flow_id") || stateParameters.get("flow_id") || "";
+  const staffVerification = target === "staff_verification" || purposeParam === "staff_verification";
+  if (staffVerification && !mobileAdminPage && !staffPage) {
+    bindingEntryFlow = flowIdParam;
+    const definition = definitions.staff_verification;
+    document.getElementById("title").textContent = definition.title;
+    if (!sessionStorage.getItem(bindingAttemptKey(definition.purpose))) {
+      buildForm(definition);
+      document.getElementById("form").hidden = false;
+      document.getElementById("description").textContent = "正在確認 LINE 登入。您可以先填寫核對資料。";
+    }
+  }
+  const [liffId, sdk] = await Promise.all([loadLiffId(), loadLiffSdk()]);
+  await sdk.init({liffId});
   if (!liff.isLoggedIn()) { liff.login(); return; }
   if (mobileAdminPage) { location.replace(mobileAdminPage); return; }
   if (staffPage) { await openStaffPage(staffPage); return; }
-  const purposeParam = parameters.get("purpose") || stateParameters.get("purpose");
-  const flowIdParam = parameters.get("flow_id") || stateParameters.get("flow_id") || "";
   const modeParam = parameters.get("mode") || stateParameters.get("mode") || "";
   const caseNoParam = parameters.get("case_no") || stateParameters.get("case_no") || "";
   if (!purposeParam && flowIdParam && (modeParam || caseNoParam)) {
@@ -613,11 +644,12 @@ async function initialize() {
     location.replace(scheduleTarget.toString());
     return;
   }
-  if (target === "staff_verification" || purposeParam === "staff_verification") {
+  if (staffVerification) {
     await ensureLineIdToken();
     const definition = definitions.staff_verification;
     bindingEntryFlow = flowIdParam;
     document.getElementById("title").textContent = definition.title;
+    startIdentityReviewStatus(() => liff.getIDToken(), definition.endpoint);
     if (await recoverPendingBinding(definition)) return;
     await openIdentityFlow("staff_verification");
     document.getElementById("description").textContent = definition.description;
@@ -634,6 +666,7 @@ async function initialize() {
   document.getElementById("description").textContent = definition.description;
   await ensureLineIdToken();
   bindingEntryFlow = flowId;
+  startIdentityReviewStatus(() => liff.getIDToken(), definition.endpoint);
   if (await recoverPendingBinding(definition)) return;
   await validateIdentityFlow(purpose);
   configureCustomerChoice(definition);

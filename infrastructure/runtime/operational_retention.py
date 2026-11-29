@@ -14,6 +14,7 @@ from infrastructure.knowledge.chroma_gateway import ChromaKnowledgeGateway
 from infrastructure.mysql.line_repository_support import aware_utc, database_utc
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from infrastructure.mysql.nas_mutations import call_mutation
+from infrastructure.runtime.failure_log import FAILURE_LOG_FILE_LOCK, FAILURE_LOG_NAME, FAILURE_LOG_ROOT
 from subsystems.runtime_governance.operational_retention import (
     RetentionCandidate,
     RetentionDeleteResult,
@@ -345,35 +346,32 @@ class ManagedLogRetentionSource:
         limit: int,
     ) -> tuple[RetentionCandidate, ...]:
         candidates = []
-        for path, closed, occurred_at, size, root in self._scan():
-            if not closed or occurred_at > aware_utc(cutoff_at_utc):
-                continue
-            relative = path.relative_to(root).as_posix()
-            identity = "file:" + hashlib.sha256(f"{root}|{relative}".encode("utf-8")).hexdigest()
-            candidates.append(
-                RetentionCandidate(identity, _file_version(relative, size, path.stat().st_mtime_ns), occurred_at, size)
-            )
+        with FAILURE_LOG_FILE_LOCK:
+            for candidate, _ in self._candidate_paths():
+                if candidate.occurred_at_utc <= aware_utc(cutoff_at_utc):
+                    candidates.append(candidate)
         return tuple(sorted(candidates, key=lambda item: (item.occurred_at_utc, item.identity))[:limit])
 
     def delete(self, candidates: tuple[RetentionCandidate, ...]) -> RetentionDeleteResult:
-        current = {candidate.identity: (candidate, path) for candidate, path in self._candidate_paths()}
         deleted = deleted_bytes = failed = 0
-        for candidate in candidates:
-            match = current.get(candidate.identity)
-            if match is None:
-                deleted += 1
-                deleted_bytes += candidate.estimated_bytes
-                continue
-            observed, path = match
-            if observed.version != candidate.version:
-                failed += 1
-                continue
-            try:
-                path.unlink()
-                deleted += 1
-                deleted_bytes += candidate.estimated_bytes
-            except OSError:
-                failed += 1
+        with FAILURE_LOG_FILE_LOCK:
+            current = {candidate.identity: (candidate, path) for candidate, path in self._candidate_paths()}
+            for candidate in candidates:
+                match = current.get(candidate.identity)
+                if match is None:
+                    deleted += 1
+                    deleted_bytes += candidate.estimated_bytes
+                    continue
+                observed, path = match
+                if observed.version != candidate.version:
+                    failed += 1
+                    continue
+                try:
+                    path.unlink()
+                    deleted += 1
+                    deleted_bytes += candidate.estimated_bytes
+                except OSError:
+                    failed += 1
         return RetentionDeleteResult(
             deleted,
             deleted_bytes,
@@ -387,7 +385,7 @@ class ManagedLogRetentionSource:
         rotated = 0
         stamp = aware_utc(now).strftime("%Y%m%dT%H%M%SZ")
         for path, closed, _, size, root in self._scan():
-            if closed or size <= self._segment_max:
+            if closed or size <= self._segment_max or path == FAILURE_LOG_ROOT / FAILURE_LOG_NAME:
                 continue
             target = path.with_name(f"{path.name}.{stamp}.{hashlib.sha256(path.name.encode()).hexdigest()[:8]}.closed")
             try:

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from infrastructure.knowledge.chroma_gateway import ChromaKnowledgeGateway
 from infrastructure.mysql.mysql_adapter import get_connection
+from infrastructure.runtime.failure_log import FAILURE_LOG_ROOT
 from infrastructure.runtime.operational_retention import (
     ManagedLogRetentionSource,
     MySqlKnowledgeRetentionSource,
@@ -61,13 +62,16 @@ def run_automatic_retention_cycle(*, connection_factory=None) -> int:
 
 def _log_roots() -> tuple[Path, ...]:
     raw = os.getenv("OPERATIONAL_RETENTION_LOG_ROOTS", "").strip()
-    if not raw:
-        return ()
-    return tuple(
+    configured = tuple(
         _configured_path(value)
         for value in (part.strip() for part in raw.split(os.pathsep))
         if value
     )
+    if FAILURE_LOG_ROOT.resolve() != FAILURE_LOG_ROOT or any(
+        FAILURE_LOG_ROOT.is_relative_to(root.resolve()) for root in configured
+    ):
+        return configured
+    return (FAILURE_LOG_ROOT, *configured)
 
 
 def _configured_path(value: str) -> Path:

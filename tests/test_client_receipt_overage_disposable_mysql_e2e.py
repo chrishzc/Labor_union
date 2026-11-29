@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import os
 from argparse import Namespace
-from uuid import uuid4
 
 import pymysql
 import pytest
@@ -22,6 +21,7 @@ from subsystems.client_finance.reconciliation_workflow import (
     ClientReconciliationWorkflow,
     ReconciliationSelection,
 )
+from subsystems.client_finance.virtual_account_resolution import build_client_virtual_account
 
 
 DATABASE = os.getenv("LABOR_UNION_TEST_MYSQL_DATABASE")
@@ -33,7 +33,7 @@ pytestmark = pytest.mark.skipif(
 
 def test_confirmed_client_overreceipt_creates_only_the_refund_remaining() -> None:
     bootstrap(_arguments())
-    case_no = f"OVER-{uuid4().hex[:16]}"
+    case_no = "116000321"
     connection = _connection()
     try:
         row_id, obligation_identity = _seed_root_facts(connection, case_no)
@@ -71,13 +71,15 @@ def _connection():
 
 def _seed_root_facts(connection, case_no: str) -> tuple[int, str]:
     obligation_identity = f"{case_no}:deposit"
+    virtual_account = build_client_virtual_account(case_no)
+    assert virtual_account is not None
     with connection.cursor() as cursor:
         cursor.execute("INSERT INTO clients(case_no,name) VALUES (%s,'Overage Client')", (case_no,))
         client_id = int(cursor.lastrowid)
         cursor.execute(
-            "INSERT INTO beclass_records(query_no,refund_bank_code,refund_account_no) "
-            "VALUES (%s,'812','test-client-refund-account')",
-            (case_no,),
+            "INSERT INTO beclass_records(query_no,bound_case_no,refund_bank_code,refund_account_no) "
+            "VALUES (%s,%s,'8120001','000000000000321')",
+            (case_no, case_no),
         )
         cursor.execute("INSERT INTO orders(case_no,client_id,status) VALUES (%s,%s,'洽談中')", (case_no, client_id))
         cursor.execute("INSERT INTO client_finance_accounts(case_no,aggregate_version) VALUES (%s,0)", (case_no,))
@@ -95,15 +97,18 @@ def _seed_root_facts(connection, case_no: str) -> tuple[int, str]:
         )
         batch_id = int(cursor.lastrowid)
         cursor.execute(
-            "INSERT INTO finance_import_rows(dedup_fingerprint,batch_id,format_id,transaction_date,debit,credit,direction,currency,cancellation_code,bank_references,warnings,raw_payload,classification_type) VALUES (%s,%s,'sinopac','2026-08-05',NULL,3000,'incoming','TWD',%s,JSON_OBJECT(),JSON_ARRAY(),JSON_OBJECT(),'client_receipt')",
-            (hashlib.sha256(case_no.encode()).hexdigest(), batch_id, f"99781699{case_no[-3:]}001"),
+            "INSERT INTO finance_import_rows(dedup_fingerprint,batch_id,format_id,transaction_date,"
+            "debit,credit,direction,currency,cancellation_code,bank_references,warnings,raw_payload,"
+            "classification_type) VALUES (%s,%s,'sinopac','2026-08-05',NULL,3000,'incoming','TWD',"
+            "%s,JSON_OBJECT('銷帳編號',%s),JSON_ARRAY(),JSON_OBJECT(),'client_receipt')",
+            (hashlib.sha256(case_no.encode()).hexdigest(), batch_id, virtual_account, virtual_account),
         )
         row_id = int(cursor.lastrowid)
         cursor.execute(
             "INSERT INTO finance_import_classification_events "
             "(batch_id,finance_import_row_id,classification_version,canonical_fact_version,classification_type,disposition,decision_facts_fingerprint,target_identities,evidence,available_actions,actor,reason) "
             "VALUES (%s,%s,1,1,'client_receipt','create',%s,JSON_ARRAY(%s),JSON_ARRAY(),JSON_ARRAY('reconcile'),'test',%s)",
-            (batch_id, row_id, hashlib.sha256(f"classification:{case_no}".encode()).hexdigest(), f"client:{client_id}", f"client_receipt_heuristic:{case_no}"),
+            (batch_id, row_id, hashlib.sha256(f"classification:{case_no}".encode()).hexdigest(), obligation_identity, f"client_receipt_heuristic:{case_no}"),
         )
     connection.commit()
     return row_id, obligation_identity
