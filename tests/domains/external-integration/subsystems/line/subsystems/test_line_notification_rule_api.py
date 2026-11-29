@@ -637,7 +637,7 @@ def test_expired_manual_replay_preview_returns_typed_conflict_without_mutation(m
     error = response.json()['detail']['error']
     assert error['code'] == 'notification_source_history_expired'
     assert error['category'] == 'conflict'
-    assert '六個月' in error['message']
+    assert '完整內容已清除' in error['message']
     assert 'data' not in response.json()
     assert calls == [('preview', 12)]
 

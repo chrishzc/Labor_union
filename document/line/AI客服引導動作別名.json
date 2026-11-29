@@ -1,10 +1,9 @@
 {
-  "revision": 5,
+  "revision": 6,
   "routes": {
     "admin_binding": [
       "綁定後台帳號",
-      "綁定工會帳號",
-      "綁定system_admin"
+      "綁定工會帳號"
     ],
     "union_menu": [
       "開啟客服系統",
@@ -70,9 +69,7 @@
     ],
     "group_helper_menu": [
       "小幫手",
-      "工會",
-      "月嫂選單",
-      "服務選單"
+      "月嫂選單"
     ],
     "service_help_menu": [
       "常見問題"

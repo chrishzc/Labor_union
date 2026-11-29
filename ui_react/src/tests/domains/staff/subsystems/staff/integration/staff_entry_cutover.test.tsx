@@ -22,6 +22,7 @@ import { STAFF_QUALIFICATION_RESPONSE } from '../../../../../fixtures/staff/staf
 import { STAFF_PROFILE } from '../modules/staff-roster-profile/fixtures/staff_profile_contract_fixtures';
 
 const STAFF_ROSTER_ENDPOINT = '/api/v1/staff/roster';
+const NOTIFICATION_CATALOG_ENDPOINT = '/api/v1/line/notification-tasks';
 const STAFF_LIFECYCLE_ENDPOINT = '/api/v1/staff/11/lifecycle';
 const STAFF_QUALIFICATION_ENDPOINT = '/api/v1/staff/11/qualification-master';
 const PREFERENCE_MANUAL_ENDPOINT = '/api/v1/staff/case-preference-manual/11';
@@ -94,6 +95,9 @@ function installFetchStub(): FetchRecord[] {
     if (url.pathname === SYSTEM_STATUS_ENDPOINT) {
       return jsonResponse(PERFORMANCE_RESPONSE);
     }
+    if (url.pathname === NOTIFICATION_CATALOG_ENDPOINT) {
+      return jsonResponse({ success: true, message: '成功取得通知事項來源', data: [], error: null });
+    }
     if (url.pathname === STAFF_ROSTER_ENDPOINT) {
       return jsonResponse({ ...STAFF_RESPONSE_ONE, data: { ...STAFF_RESPONSE_ONE.data, next_cursor: null, items: STAFF_RESPONSE_ONE.data.items.map(item => ({ ...item, profile: { ...STAFF_PROFILE, staff_id: item.id }, service_profile: { ...STAFF_QUALIFICATION_RESPONSE.data.service_profile, cooking_skills: [] } })) } });
     }
@@ -152,8 +156,8 @@ describe('Staff #staff entry cutover candidate', () => {
 
     await waitFor(() => expect(screen.getByText('去敏人員甲')).toBeInTheDocument());
     expect(window.location.hash).toBe('#staff');
-    expect(countPath(requests, STAFF_ROSTER_ENDPOINT)).toBe(1);
-    expect(requests.filter((request) => request.path !== SYSTEM_STATUS_ENDPOINT)).toHaveLength(1);
+    expect(requests.filter(({ path }) => path !== SYSTEM_STATUS_ENDPOINT && path !== NOTIFICATION_CATALOG_ENDPOINT))
+      .toEqual([{ path: STAFF_ROSTER_ENDPOINT, method: 'GET' }]);
     expectOnlyGet(requests);
   });
 

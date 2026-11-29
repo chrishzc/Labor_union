@@ -318,7 +318,7 @@ function schedulingAssignmentOptionsResponse(staffId: number): Response {
 
 function installFetchStub(mode: FetchMode): FetchRecord[] {
   const requests: FetchRecord[] = [];
-  let calendarCalls = 0;
+  let failedFirstStaffRequest = false;
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
     const url = new URL(String(input), 'http://admin.test');
     const method = String(init?.method ?? 'GET').toUpperCase();
@@ -348,8 +348,29 @@ function installFetchStub(mode: FetchMode): FetchRecord[] {
     if (url.pathname === ELIGIBILITY_ENDPOINT) {
       return eligibilityResponse(url);
     }
+    const historicalMatch = url.pathname.match(/^\/api\/v1\/staff\/(\d+)\/monthly-schedule$/);
+    if (historicalMatch) {
+      const staffId = Number(historicalMatch[1]);
+      const year = Number(url.searchParams.get('year'));
+      const month = Number(url.searchParams.get('month'));
+      const yearMonth = `${year}-${String(month).padStart(2, '0')}`;
+      const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+      return jsonResponse({
+        success: true,
+        message: '成功取得歷史指派月曆',
+        data: {
+          staff_id: staffId,
+          year,
+          month,
+          days: datesInRange(`${yearMonth}-01`, `${yearMonth}-${lastDay}`).map(workDate => ({
+            work_date: workDate, status: 'available', staff_id: staffId, is_work_day: false, is_double_pay: false,
+          })),
+          schedule_map: {},
+        },
+        error: null,
+      });
+    }
     if (url.pathname.startsWith(CALENDAR_ENDPOINT_PREFIX)) {
-      calendarCalls += 1;
       const match = url.pathname.match(/\/staff\/(\d+)\/current-calendar$/);
       const staffId = Number(match?.[1]);
       const rangeStart = url.searchParams.get('range_start') ?? '';
@@ -362,7 +383,8 @@ function installFetchStub(mode: FetchMode): FetchRecord[] {
           'domain_blocked'
         );
       }
-      if (mode === 'unavailable' || (mode === 'retry' && calendarCalls === 1)) {
+      if (mode === 'unavailable' || (mode === 'retry' && staffId === 11 && !failedFirstStaffRequest)) {
+        failedFirstStaffRequest = true;
         return typedErrorResponse(
           'SCHEDULING_UNAVAILABLE',
           '目前排班投影暫時無法取得。',
@@ -442,7 +464,8 @@ describe('Scheduling #scheduling query entry cutover candidate', () => {
     const requests = installFetchStub('terms_incomplete');
 
     render(<StrictMode><App /></StrictMode>);
-    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('每日服務時段尚未完整'));
+    expect(await screen.findByText(/^該服務人員所屬訂單的每日服務時段尚未完整。/, { selector: '[role="alert"]' })).toBeVisible();
+    expect(screen.getByText(/^2 位服務人員的排班資料載入失敗/, { selector: '[role="alert"]' })).toBeVisible();
 
     expect(document.querySelectorAll('.gantt-month-group-col')).toHaveLength(12);
     expect(document.querySelectorAll('.gantt-day-header-col[data-date]')).toHaveLength(36);
@@ -506,11 +529,17 @@ describe('Scheduling #scheduling query entry cutover candidate', () => {
     const requests = installFetchStub('retry');
 
     render(<StrictMode><App /></StrictMode>);
-    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/1 位服務人員的排班資料載入失敗/));
+    const retry = await screen.findByRole('button', { name: '重試月曆查詢' });
+    expect(retry.closest('[role="alert"]')).toHaveTextContent(/1 位服務人員的排班資料載入失敗/);
+    expect(screen.getAllByText('CASE-SCH-012').length).toBeGreaterThan(0);
     expect(calendarRequests(requests)).toHaveLength(2);
 
-    fireEvent.click(screen.getByRole('button', { name: '重試月曆查詢' }));
-    await waitFor(() => expect(screen.getAllByText('CASE-SCH-011').length).toBeGreaterThan(0));
+    fireEvent.click(retry);
+    await waitFor(() => {
+      expect(screen.getAllByText('CASE-SCH-011').length).toBeGreaterThan(0);
+      expect(screen.getAllByText('CASE-SCH-012').length).toBeGreaterThan(0);
+      expect(screen.queryByRole('button', { name: '重試月曆查詢' })).not.toBeInTheDocument();
+    });
     expect(calendarRequests(requests)).toHaveLength(3);
     expect(calendarRequests(requests).filter((request) => request.path.includes('/staff/11/'))).toHaveLength(2);
     expect(calendarRequests(requests).filter((request) => request.path.includes('/staff/12/'))).toHaveLength(1);

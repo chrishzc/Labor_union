@@ -120,7 +120,7 @@
 - LINE 確認送達 provider 時，同一交易提交 `sent`、嘗試回執及 linked intent 的 `provider_accepted` 狀態，移除 task 與 intent 的訊息正文及投遞連結。待送、處理中、等待重試及結果不明仍保留工作所需資料。經辦在 LINE 聊天室查看已寄出的內容。管理列表及逐筆詳情不提供已完成寄送歷史，財務原畫面只取得該期最近成功時間與待處理工作。
 - 既有六個台灣日曆月清理繼續整理符合條件的終態嘗試明細與存量內容。以目前時間轉 Asia/Taipei 後向前六個月計算截止時間。月末不存在同日則取該月最後一日，保留時分秒，再轉 UTC 比較。嚴格早於截止時間才到期，恰在邊界仍保留。依 #458 撤除本輪提案的 1089 與另加的七天清理，不新增 migration 或清理排程。圖片簽名網址沿用原發行時的有效期，該期限不作為寄送資料清理依據。正式存量刪除與部署另依專案流程授權。
 - 只有 `sent`／`cancelled` 且最後更新時間與所有 attempt 完成時間均早於 cutoff、所有租約欄位空、寄送結果已確認者可整理。`pending`／`processing`／`retryable_failed`／未解決 `failed`、目前或最後 attempt 尚有 `line_reply_outcome_uncertain`、linked intent 尚未到相符終態及未來時間一律保留。例如一筆待重試工作即使已建立超過六個月，也仍保留；只有符合本段全部條件才可整理，不只看建立時間。
-- 到期同交易刪除該工作 attempt 明細，將 task 與所有 linked notification intent 完整 payload 替換為明確 `_retention_expired=true` 標記，移除 task 長錯誤說明。不得僅隱藏 UI 而保留相同正文副本。line inbox 的入站內容、業務來源與其他 Domain facts 不屬本次寄送紀錄清理範圍。 候選卡片移除上次寄送比較。已到期的舊比較快照不再由候選查詢或 LINE 圖片端點讀取，存量實體刪除另依正式資料清理流程授權。
+- 到期同交易刪除該工作 attempt 明細，將 task 與所有 linked notification intent 完整 payload 替換為明確 `_retention_expired=true` 標記，移除 task 長錯誤說明。候選卡片取消上次寄送比較，後續到期整理只保留到期標記。已整理的舊比較資料不再由候選查詢或圖片端點讀取。LINE Inbox、媒合確認包、有效圖片憑證、業務來源及其他 Domain facts 依各自契約保存。
 - task 精簡主列保留原 ID、recipient/source 身分、原 payload fingerprint、idempotency/correlation key、終態、時間與累計嘗試數，供既有 source linkage、付款已通知及防重送核對；不變更原 fingerprint 或原最後更新時間。LINE command receipts、audit、人工結清原因、綁定誤報消除及來源停送憑證不刪除。這些是必要操作證據，不能當成可復原完整內容的歷史。
 - 寄送時渲染文案及 provider 請求在程序記憶體。DB 的 `line_delivery_tasks` 在成功後只留下前述操作欄位與必要圖片來源。`line_notification_intents` 留下來源關聯、終態及原指紋，payload 清空。`line_delivery_attempt_events` 沿用 append-only 回執和六個月清理，包括結果代碼、時間、操作鍵與 provider 訊息識別。主機 log 的排錯事件使用工作 ID 與安全錯誤代碼。Redis 沿用既有通知喚醒用途。
 

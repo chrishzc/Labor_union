@@ -5,10 +5,19 @@ from __future__ import annotations
 from argparse import Namespace
 from datetime import date, datetime
 import os
+from typing import TYPE_CHECKING
 
 import pytest
 
 from scripts.bootstrap_disposable_mysql_schema import bootstrap
+
+if TYPE_CHECKING:
+    from domains.scheduling.leave_substitution import LeaveSubstitutionBatchIntent
+    from subsystems.scheduling.leave_substitution_workflow import (
+        LeaveSubstitutionApplyRequest,
+        LeaveSubstitutionPreview,
+        LeaveSubstitutionReceipt,
+    )
 
 
 DATABASE = os.getenv("LABOR_UNION_TEST_MYSQL_DATABASE")
@@ -34,21 +43,25 @@ def _arguments():
 def test_auto_completion_first_rejects_the_real_stale_leave_apply_without_writes():
     bootstrap(_arguments())
     _seed_case()
-    leave_preview = _leave_preview()
+    leave_intent = _leave_intent()
+    leave_preview = _leave_preview(leave_intent)
     before_auto = _snapshot()
 
     receipt = _auto_apply(expected_version=0, key="g05-auto-first", evaluation_at="2026-08-04T17:00:00+08:00")
     after_auto = _snapshot()
 
     assert receipt.order_version == 1
-    _assert_auto_delta(before_auto, after_auto, status="訂單完成", actual_end="2026-08-04")
+    _assert_auto_delta(
+        before_auto, after_auto, status="訂單完成", actual_end="2026-08-04",
+        new_payroll_obligations=1,
+    )
 
     from subsystems.scheduling.leave_substitution_workflow import (
         LeaveSubstitutionWorkflowError,
     )
 
     with pytest.raises(LeaveSubstitutionWorkflowError) as error:
-        _leave_apply(leave_preview, key="g05-stale-leave")
+        _leave_apply(leave_intent, leave_preview, key="g05-stale-leave")
     assert error.value.error.code == "stale_version"
     assert _snapshot() == after_auto
 
@@ -56,10 +69,11 @@ def test_auto_completion_first_rejects_the_real_stale_leave_apply_without_writes
 def test_real_leave_apply_stales_old_completion_then_recomputed_completion_succeeds():
     bootstrap(_arguments())
     _seed_case()
-    leave_preview = _leave_preview()
+    leave_intent = _leave_intent()
+    leave_preview = _leave_preview(leave_intent)
     before_leave = _snapshot()
 
-    leave_receipt = _leave_apply(leave_preview, key="g05-leave-first")
+    leave_receipt = _leave_apply(leave_intent, leave_preview, key="g05-leave-first")
     after_leave = _snapshot()
 
     assert leave_receipt.order_version == 1
@@ -130,18 +144,29 @@ def _auto_request(expected_version, key, evaluation_at):
     )
 
 
-def _leave_preview():
+def _leave_preview(intent: LeaveSubstitutionBatchIntent) -> LeaveSubstitutionPreview:
+    from shared_kernel.identities import CorrelationId
+    from subsystems.scheduling.leave_substitution_workflow import (
+        LeaveSubstitutionPreviewRequest,
+    )
+
     workflow, connection = _leave_workflow()
     try:
-        return workflow.preview(_leave_preview_request())
+        preview = workflow.preview(
+            LeaveSubstitutionPreviewRequest(_CASE_NO, intent, CorrelationId("g05-leave-preview"))
+        )
+        assert preview.apply_readiness.status == "ready", preview.apply_readiness.blockers
+        return preview
     finally:
         connection.close()
 
 
-def _leave_apply(preview, *, key):
+def _leave_apply(
+    intent: LeaveSubstitutionBatchIntent, preview: LeaveSubstitutionPreview, *, key: str,
+) -> LeaveSubstitutionReceipt:
     workflow, connection = _leave_workflow()
     try:
-        return workflow.apply(_leave_apply_request(preview, key))
+        return workflow.apply(_leave_apply_request(intent, preview, key))
     finally:
         connection.close()
 
@@ -164,32 +189,24 @@ def _leave_workflow():
     from infrastructure.mysql.scheduling_holiday_query import MySqlSchedulingHolidayQuery
 
     connection = get_connection()
+    clock = FixedBusinessClock(datetime(2026, 8, 4, 9, tzinfo=TAIPEI_TIME_ZONE))
     return (
         LeaveSubstitutionWorkflow(
             MySqlLeaveSubstitutionRepository(connection),
             MySqlClientFinanceLeaveImpactPort(connection),
             MySqlPayrollLeaveImpactPort(connection),
-            MySqlOrdersLeaveImpactPort(
-                connection,
-                FixedBusinessClock(datetime(2026, 8, 4, 9, tzinfo=TAIPEI_TIME_ZONE)),
-            ),
+            MySqlOrdersLeaveImpactPort(connection, clock),
             MySqlSchedulingHolidayQuery(connection),
             lambda: MySqlUnitOfWork(connection),
+            clock=clock,
         ),
         connection,
     )
 
 
-def _leave_preview_request():
-    from shared_kernel.identities import CorrelationId
-    from subsystems.scheduling.leave_substitution_workflow import (
-        LeaveSubstitutionPreviewRequest,
-    )
-
-    return LeaveSubstitutionPreviewRequest(_CASE_NO, _leave_intent(), CorrelationId("g05-leave-preview"))
-
-
-def _leave_apply_request(preview, key):
+def _leave_apply_request(
+    intent: LeaveSubstitutionBatchIntent, preview: LeaveSubstitutionPreview, key: str,
+) -> LeaveSubstitutionApplyRequest:
     from shared_kernel.identities import (
         ActorContext,
         CorrelationId,
@@ -202,7 +219,7 @@ def _leave_apply_request(preview, key):
 
     return LeaveSubstitutionApplyRequest(
         _CASE_NO,
-        _leave_intent(),
+        intent,
         ExpectedVersion(preview.order_version),
         ExpectedVersion(preview.scheduling_version),
         ExpectedVersion(preview.client_finance_version),
@@ -215,7 +232,7 @@ def _leave_apply_request(preview, key):
     )
 
 
-def _leave_intent():
+def _leave_intent() -> LeaveSubstitutionBatchIntent:
     from domains.scheduling.leave_substitution import (
         LeaveResolutionType,
         LeaveSubstitutionBatchIntent,
@@ -230,6 +247,7 @@ def _leave_intent():
                 schedule_id,
                 date(2026, 8, 4),
                 LeaveResolutionType.DEFER_FOLLOWING_ASSIGNMENTS,
+                replacement_work_date=date(2026, 8, 5),
             ),
         ),
     )
@@ -253,13 +271,31 @@ def _official_schedule_identity():
     return int(row["assignment_id"]), int(row["id"])
 
 
-def _seed_case():
-    from infrastructure.mysql.mysql_adapter import get_connection
+def _seed_case() -> None:
+    from infrastructure.mysql.mysql_adapter import DB_CONFIG, get_connection
+    from infrastructure.mysql.nas_mutations import PROCEDURES
 
+    assert DATABASE is not None and DATABASE.startswith("lu_test_")
+    assert DB_CONFIG["host"] in ("127.0.0.1", "localhost")
+    assert DB_CONFIG["database"] == DATABASE
+    assert DB_CONFIG["port"] == _arguments().port
     connection = get_connection()
     try:
         with connection.cursor() as cursor:
-            cursor.execute("INSERT INTO clients(case_no,name,service_type) VALUES (%s,'G05 Client','連續服務')", (_CASE_NO,))
+            routine = "lu_nas_cancel_occupancy_v1"
+            cursor.execute(
+                "SELECT routine_name FROM information_schema.routines "
+                "WHERE routine_schema=DATABASE() AND routine_type='PROCEDURE' AND routine_name=%s",
+                (routine,),
+            )
+            if cursor.fetchone() is None:
+                parameters, body, _ = PROCEDURES[routine]
+                cursor.execute(f"CREATE PROCEDURE {routine} ({parameters}) SQL SECURITY INVOKER BEGIN {body} END")
+            cursor.execute(
+                "INSERT INTO clients(case_no,name,identity_status,service_type) "
+                "VALUES (%s,'G05 Client','一般市民','連續服務')",
+                (_CASE_NO,),
+            )
             client_id = cursor.lastrowid
             cursor.execute("INSERT INTO staff(name,status) VALUES ('G05 Staff','active')")
             staff_id = cursor.lastrowid
@@ -268,7 +304,7 @@ def _seed_case():
                 "(case_no,client_id,status,lifecycle_version,start_date,service_days,"
                 "service_hours_per_day,floor_fee,service_start_time,service_end_time,"
                 "service_end_day_offset,actual_start_date,actual_end_date,staff_payment_due_date) "
-                "VALUES (%s,%s,'服務中',0,'2026-08-01',1,8,0,'09:00:00','17:00:00',0,'2026-08-01','2026-08-04','2026-08-15')",
+                "VALUES (%s,%s,'服務中',0,'2026-08-01',1,8,0,'09:00:00','17:00:00',0,'2026-08-04','2026-08-04','2026-08-15')",
                 (_CASE_NO, client_id),
             )
             cursor.execute(
@@ -323,17 +359,22 @@ def _insert_client_finance_root(cursor):
 
 
 def _insert_payroll_root(cursor, assignment_id):
+    from domains.payroll.calculation import PayrollPolicyKind, standard_hourly_rate
+
+    policy = PayrollPolicyKind.CITIZEN
+    hourly_rate = standard_hourly_rate(policy).amount
     cursor.execute("INSERT INTO payroll_case_accounts(case_no,aggregate_version) VALUES (%s,0)", (_CASE_NO,))
     cursor.execute(
         "INSERT INTO payroll_rate_policies "
         "(policy_version,policy_kind,hourly_rate_ntd,effective_from) "
-        "VALUES ('g05-policy','citizen',150,'2026-01-01')"
+        "VALUES ('g05-policy',%s,%s,'2026-01-01')",
+        (policy.value, hourly_rate),
     )
     cursor.execute(
         "INSERT INTO assignment_payroll_rate_snapshots "
         "(assignment_id,policy_version,policy_kind,hourly_rate_ntd,source_identity_status) "
-        "VALUES (%s,'g05-policy','citizen',150,'fixture')",
-        (assignment_id,),
+        "VALUES (%s,'g05-policy',%s,%s,'一般市民')",
+        (assignment_id, policy.value, hourly_rate),
     )
 
 
@@ -348,6 +389,7 @@ def _snapshot():
                 "auto_receipts": _count(cursor, "order_auto_completion_apply_receipts", "case_no=%s", (_CASE_NO,)),
                 "lifecycle_events": _count(cursor, "order_lifecycle_state_events", "case_no=%s", (_CASE_NO,)),
                 "orders_outbox": _count(cursor, "orders_domain_outbox", "case_no=%s", (_CASE_NO,)),
+                "service_data_locks": _count(cursor, "order_service_data_locks", "case_no=%s", (_CASE_NO,)),
                 "generations": _count(cursor, "scheduling_generations", "case_no=%s", (_CASE_NO,)),
                 "rebuild_events": _count(cursor, "scheduling_rebuild_events", "case_no=%s", (_CASE_NO,)),
                 "scheduling_receipts": _count(cursor, "scheduling_command_receipts", "case_no=%s", (_CASE_NO,)),
@@ -397,12 +439,19 @@ def _order_state(cursor):
     return str(row["status"]), int(row["lifecycle_version"]), row["actual_end_date"].isoformat()
 
 
-def _assert_auto_delta(before, after, *, status, actual_end):
+def _assert_auto_delta(
+    before, after, *, status: str, actual_end: str, new_payroll_obligations: int = 0,
+) -> None:
     expected = dict(before)
     expected["claims"] += 1
     expected["auto_receipts"] += 1
     expected["lifecycle_events"] += 1
     expected["orders_outbox"] += 1
+    expected["service_data_locks"] += 1
+    expected["staff_events"] += new_payroll_obligations
+    expected["staff_obligations"] += new_payroll_obligations
+    expected["payroll_outbox"] += new_payroll_obligations
+    expected["payroll_version"] += new_payroll_obligations
     expected["order"] = (status, before["order"][1] + 1, actual_end)
     assert after == expected
 

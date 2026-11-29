@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from argparse import Namespace
 from datetime import date
+import json
 import os
 
 import pytest
@@ -110,16 +111,17 @@ def _seed_payroll_and_contract(cursor, case_no, terms_event_id) -> None:
 
 
 def _seed_waiting_lock(cursor, case_no, staff_id) -> None:
+    service_dates = (date(2026, 8, 1), date(2026, 8, 2))
     cursor.execute(
         "INSERT INTO caregiver_matching_plans (case_no,version,status,is_active,start_date,end_date,created_by) "
         "VALUES (%s,1,'proposed',1,%s,%s,'test')",
-        (case_no, date(2026, 8, 1), date(2026, 8, 2)),
+        (case_no, *service_dates),
     )
     plan_id = cursor.lastrowid
     cursor.execute(
         "INSERT INTO caregiver_matching_plan_segments (plan_id,segment_order,staff_id,assigned_start_date,assigned_end_date) "
         "VALUES (%s,1,%s,%s,%s)",
-        (plan_id, staff_id, date(2026, 8, 1), date(2026, 8, 2)),
+        (plan_id, staff_id, *service_dates),
     )
     segment_id = cursor.lastrowid
     cursor.execute(
@@ -129,7 +131,7 @@ def _seed_waiting_lock(cursor, case_no, staff_id) -> None:
         (case_no, plan_id, f"{case_no}-commitment", "c" * 64),
     )
     commitment_id = cursor.lastrowid
-    for service_date in (date(2026, 8, 1), date(2026, 8, 2)):
+    for service_date in service_dates:
         cursor.execute(
             "INSERT INTO precontract_service_commitment_days "
             "(commitment_id,matching_segment_id,staff_id,service_date) VALUES (%s,%s,%s,%s)",
@@ -140,7 +142,7 @@ def _seed_waiting_lock(cursor, case_no, staff_id) -> None:
         (plan_id,),
     )
     lock_id = cursor.lastrowid
-    for lock_date in (date(2026, 8, 1), date(2026, 8, 2)):
+    for lock_date in service_dates:
         cursor.execute(
             "INSERT INTO caregiver_availability_lock_days (lock_id,segment_id,staff_id,lock_date,active_marker) "
             "VALUES (%s,%s,%s,%s,1)",
@@ -154,12 +156,27 @@ def _seed_waiting_lock(cursor, case_no, staff_id) -> None:
         (case_no, "d" * 64),
     )
     confirmed_version_id = cursor.lastrowid
-    for ordinal, service_date in enumerate((date(2026, 8, 1), date(2026, 8, 2)), start=1):
+    for ordinal, service_date in enumerate(service_dates, start=1):
         cursor.execute(
             "INSERT INTO confirmed_service_date_days "
             "(confirmed_version_id,ordinal,service_date) VALUES (%s,%s,%s)",
             (confirmed_version_id, ordinal, service_date),
         )
+    # Seed the accepted execution facts at the assignment boundary. Running the
+    # service-start workflow here would also apply the assignment under test.
+    execution_dates = json.dumps([{
+        "staff_id": staff_id,
+        "start_date": service_dates[0].isoformat(),
+        "dates": [service_date.isoformat() for service_date in service_dates],
+    }])
+    cursor.execute(
+        "INSERT INTO scheduling_service_start_requests "
+        "(case_no,staff_id,plan_id,segment_id,decision,requested_start_date,source_order_version,"
+        "status,execution_dates,confirmed_version_id,submit_key,submit_fingerprint) "
+        "VALUES (%s,%s,%s,%s,'accepted',%s,0,'awaiting_peers',%s,%s,%s,%s)",
+        (case_no, staff_id, plan_id, segment_id, service_dates[0], execution_dates,
+         confirmed_version_id, f"{case_no}-service-start", "f" * 64),
+    )
     cursor.execute(
         "INSERT INTO matching_schedule_snapshots "
         "(case_no,plan_id,confirmed_version_id,snapshot_fingerprint,status,current_marker,"

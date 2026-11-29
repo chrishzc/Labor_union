@@ -206,12 +206,18 @@ describe('Finance case list progressive owner results', () => {
         const value = pendingCase(id);
         await act(async () => {
           value.accounting.resolve(accounting(id, 41000));
-          value.notices.resolve([{ case_no: id, payment_stage: 'deposit', payment: null, recipient_label: '合成收件者', can_send: false,
-            unavailable_reason: null, message: null, history: [{ task_id: 1, requested_at: '2026-01-01T00:00:00Z', sent_at: '2026-01-01T00:00:00Z', status: 'sent', content: null, actor: null }] }]);
+          value.notices.resolve([{
+            case_no: id, payment_stage: 'deposit', recipient_label: '合成收件者', can_send: true,
+            payment: { case_no: id, payment_stage: 'deposit', obligation_identity: 'synthetic-deposit',
+              projection_version: 1, obligation_event_id: 1, due_date: '2099-12-31', remaining_amount_ntd: 4000 },
+            unavailable_reason: null, message: null, history: [], last_sent_at: '2026-01-01T00:00:00Z',
+          }]);
         });
       } else await finish(id, 41000, id === 'SYN-P-004');
     }
     expect(screen.getByText('已發送 2026-01-01 08:00')).toBeVisible();
+    expect(screen.getByRole('button', { name: '發出提醒' })).toBeVisible();
+    expectAmount('SYN-P-001', 'NT$ 41,000');
     await loaded();
     expect(rowIds()).not.toContain('SYN-P-004');
     generation();
