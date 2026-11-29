@@ -356,8 +356,13 @@
         </div>
         <button class="btn-close" id="closeButton" onclick="closeLiffWindow()">關閉視窗</button>
     </div>
+    <div id="identity-review" hidden style="margin-top: 18px;">
+        <p id="identity-review-status" class="status-message info" role="status"></p>
+        <button id="identity-review-refresh" class="btn-close" type="button">重新查詢審核結果</button>
+    </div>
 </div>
 
+<script src="/static/identity_review_status.js"></script>
 <!-- 載入 LINE LIFF SDK -->
 <script charset="utf-8" src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
 <script>
@@ -508,6 +513,7 @@
             }
 
             currentIdToken = liff.getIDToken() || '';
+            if (currentIdToken) startIdentityReviewStatus(() => liff.getIDToken(), 'customer');
             if (await recoverPendingBinding()) {
                 hideLoader();
                 return;

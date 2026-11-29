@@ -27,6 +27,8 @@ Description: 提供 LIFF 身分與登記前導流程，安全顯示 typed flow �
     #customer-choice button strong { display: block; font-size: 17px; margin-bottom: 5px; }
     #customer-choice button span { display: block; color: #627d98; font-size: 13px; line-height: 1.5; }
     #message { margin-top: 16px; white-space: pre-wrap; line-height: 1.5; }
+    #identity-review { margin-top: 18px; padding: 12px; border: 1px solid #c9d1d9; border-radius: 9px; line-height: 1.5; }
+    #identity-review p { margin: 0; }
     #message:empty { display: none; }
     .error { color: #b42318; }
     #staff-binding-mismatch { color: #243b53; font-size: 18px; line-height: 1.6; }
@@ -51,6 +53,10 @@ Description: 提供 LIFF 身分與登記前導流程，安全顯示 typed flow �
   <div id="identity-preview" hidden></div>
   <button id="binding-result-lookup" class="secondary" type="button" hidden>查詢原綁定</button>
   <div id="message" role="status"></div>
+  <div id="identity-review" hidden>
+    <p id="identity-review-status" role="status"></p>
+    <button id="identity-review-refresh" class="secondary" type="button">重新查詢審核結果</button>
+  </div>
   <div id="staff-binding-mismatch" hidden>
     <h2 tabindex="-1">找不到您的月嫂資料</h2>
     <p>請檢查這三項是否和您在工會登記的資料一樣：</p>
@@ -66,6 +72,7 @@ Description: 提供 LIFF 身分與登記前導流程，安全顯示 typed flow �
     <button id="edit-binding" class="secondary" type="button">返回修改</button>
   </div>
 </section></main>
+<script src="/static/identity_review_status.js"></script>
 <script>
 const definitions = {
   customer_binding: {
@@ -618,6 +625,7 @@ async function initialize() {
     const definition = definitions.staff_verification;
     bindingEntryFlow = flowIdParam;
     document.getElementById("title").textContent = definition.title;
+    startIdentityReviewStatus(() => liff.getIDToken(), definition.endpoint);
     if (await recoverPendingBinding(definition)) return;
     await openIdentityFlow("staff_verification");
     document.getElementById("description").textContent = definition.description;
@@ -634,6 +642,7 @@ async function initialize() {
   document.getElementById("description").textContent = definition.description;
   await ensureLineIdToken();
   bindingEntryFlow = flowId;
+  startIdentityReviewStatus(() => liff.getIDToken(), definition.endpoint);
   if (await recoverPendingBinding(definition)) return;
   await validateIdentityFlow(purpose);
   configureCustomerChoice(definition);

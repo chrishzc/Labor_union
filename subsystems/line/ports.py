@@ -55,7 +55,7 @@ from subsystems.client_finance.deposit_payment_query import DepositPaymentQueryP
 from subsystems.line.deposit_notifications import DepositNotificationPort
 from domains.line.media_asset import RichMenuMediaAsset
 from domains.line.order_group import LineOrderGroupBindingSnapshot
-from domains.line.review import LineReviewDecisionCandidate, LineReviewSnapshot
+from domains.line.review import LineReviewDecisionCandidate, LineReviewSnapshot, LineReviewStatus
 from domains.line.platform_user import LineFriendEvent, LinePlatformUserSnapshot
 from domains.line.rich_menu import (
     LineRichMenuPublicationSnapshot,
@@ -581,6 +581,10 @@ class LineIdentityReviewRepositoryPort(Protocol):
     def create(self, command: CreateLineReviewCommand) -> CreateLineReviewResult: ...
 
     def get(self, request_id: LineReviewRequestId) -> LineReviewSnapshot | None: ...
+
+    def latest_status_for_user(
+        self, line_user_id: LineUserId, subject_type: LineBindingSubjectType,
+    ) -> LineReviewStatus | None: ...
 
     def list(self, query: LineReviewListQuery) -> LineReviewPage: ...
 

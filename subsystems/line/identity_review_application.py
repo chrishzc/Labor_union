@@ -8,15 +8,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Callable
 
-from domains.line.canonical_payload import canonical_line_payload_json
-from domains.line.delivery import (
-    LineDeliveryRequest,
-    LineMessageKind,
-    LineRecipient,
-    LineRecipientType,
-)
-from domains.line.identities import LineReviewRequestId
-from domains.line.identity_binding import LineIdentityBindingStatus, LineIdentityClaim
+from domains.line.identities import LineReviewRequestId, LineUserId
+from domains.line.identity_binding import LineBindingSubjectType, LineIdentityBindingStatus, LineIdentityClaim
 from domains.line.review import (
     LineReviewDecision,
     LineReviewSnapshot,
@@ -74,6 +67,12 @@ class LineIdentityReviewApplication:
     def list(self, query: LineReviewListQuery):
         with self._unit_of_work_factory() as unit_of_work:
             return unit_of_work.reviews.list(query)
+
+    def latest_status_for_user(
+        self, line_user_id: LineUserId, subject_type: LineBindingSubjectType,
+    ) -> LineReviewStatus | None:
+        with self._unit_of_work_factory() as unit_of_work:
+            return unit_of_work.reviews.latest_status_for_user(line_user_id, subject_type)
 
     def summary(self, stale_hours: int) -> LineReviewQueueSummary:
         if stale_hours < 1 or stale_hours > 720:
@@ -160,7 +159,6 @@ class LineIdentityReviewApplication:
             reviewed_at = self._now()
             resulting = _resulting_snapshot(snapshot, candidate, reviewed_at)
             _append_decision_facts(unit_of_work, command, candidate, resulting)
-            _enqueue_decision_message(unit_of_work, resulting, command, reviewed_at)
             unit_of_work.commit()
         return ApplyLineReviewDecisionResult(LineReviewCommandOutcome.CREATED, resulting)
 
@@ -313,30 +311,6 @@ def _append_decision_facts(unit_of_work, command, candidate, snapshot):
             str(command.request_id.value),
         )
     )
-
-
-def _enqueue_decision_message(unit_of_work, snapshot, command, scheduled_at):
-    from subsystems.line.message_copy import configured_text, IDENTITY_SUCCESS_DEFAULTS, IDENTITY_SUCCESS_TEMPLATES
-    approved = snapshot.status is LineReviewStatus.APPROVED
-    text = "您的 LINE 身分申請已審核通過。" if approved else "您的 LINE 身分申請未通過，請聯絡工會人員。"
-    if approved:
-        role = snapshot.subject_type.value
-        text = configured_text(unit_of_work, IDENTITY_SUCCESS_TEMPLATES[role], IDENTITY_SUCCESS_DEFAULTS[role])
-    elif snapshot.review_type is LineReviewType.STAFF_VERIFICATION:
-        text = configured_text(unit_of_work, "staff_verification_rejected", text)
-    elif snapshot.review_type is LineReviewType.CLIENT_REBIND:
-        text = configured_text(unit_of_work, "client_rebind_rejected", text)
-    request = LineDeliveryRequest(
-        LineRecipient(LineRecipientType.USER, snapshot.line_user_id),
-        LineMessageKind.TEXT,
-        canonical_line_payload_json({"type": "text", "text": text}),
-        scheduled_at,
-        _derived_key(command, "notification"),
-        command.correlation_id,
-        "line_review_request",
-        str(command.request_id.value),
-    )
-    unit_of_work.delivery_tasks.enqueue(request)
 
 
 def _resulting_snapshot(snapshot, candidate, reviewed_at):

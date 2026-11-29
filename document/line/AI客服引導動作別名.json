@@ -1,5 +1,5 @@
 {
-  "revision": 4,
+  "revision": 5,
   "routes": {
     "admin_binding": [
       "綁定後台帳號",
@@ -60,12 +60,6 @@
       "恢復機器人",
       "恢復機器人回答",
       "繼續讓機器人回答"
-    ],
-    "feedback_resolved": [
-      "有幫助",
-      "👍 有幫助",
-      "很有幫助",
-      "有解決"
     ],
     "feedback_unresolved": [
       "未解決",

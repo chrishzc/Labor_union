@@ -26,7 +26,13 @@ from subsystems.line.deterministic_ai_router import LEGACY_AI_MENU_COMMANDS
 from subsystems.line.feedback_contracts import FeedbackOutcome, RecordLineFeedback
 from subsystems.line.identity_contracts import OpenLineIdentityFlowCommand
 from subsystems.line.identity_management_contracts import LineIdentityCurrentFactQuery
-from subsystems.line.navigation_catalog import CATALOG_REVISION, FAQ_MENU_COMMAND, SERVICE_PROGRESS_COMMAND, route_aliases
+from subsystems.line.navigation_catalog import (
+    CATALOG_REVISION,
+    FAQ_MENU_COMMAND,
+    RETIRED_FEEDBACK_RESOLVED_COMMANDS,
+    SERVICE_PROGRESS_COMMAND,
+    route_aliases,
+)
 from subsystems.line.message_copy_catalog import configured_payload
 from subsystems.line.delivery_contracts import REPLY_ONLY_WEBHOOK_SOURCE
 from subsystems.line.case_information_query import load_case_information_card
@@ -54,7 +60,6 @@ _SERVICE_HELP_CATEGORY_KEYS = {
 _KNOWLEDGE_FEEDBACK_POSTBACK = re.compile(
     r"^feedback:knowledge:([1-9][0-9]*):(resolved|unresolved)$"
 )
-_FEEDBACK_RESOLVED_TEXTS = {"有幫助", "👍 有幫助", "很有幫助", "有解決"}
 _FEEDBACK_UNRESOLVED_TEXTS = {"未解決", "👎 未解決", "沒解決", "沒有幫助", "未解決（通報專人客服）"}
 
 
@@ -131,16 +136,12 @@ class LineWebhookIdentityHandlers:
         if self._media_scheduler is not None and self._media_scheduler(inbox, unit_of_work):
             return
         text = _message_text(inbox)
-        if text is None:
+        if text is None or text.strip() in RETIRED_FEEDBACK_RESOLVED_COMMANDS:
             return
         purpose = _identity_purpose_for_text(text)
         if purpose is None:
             normalized = text.strip()
-            resolved_aliases = set(route_aliases("feedback_resolved")) or _FEEDBACK_RESOLVED_TEXTS
             unresolved_aliases = set(route_aliases("feedback_unresolved")) or _FEEDBACK_UNRESOLVED_TEXTS
-            if normalized in resolved_aliases:
-                self._handle_feedback_resolved(inbox, unit_of_work, line_user_id)
-                return
             if normalized in unresolved_aliases:
                 self._handle_feedback_unresolved(inbox, unit_of_work, line_user_id)
                 return
@@ -170,14 +171,13 @@ class LineWebhookIdentityHandlers:
         if line_user_id is None or text is None or inbox.event.source.source_type is not LineSourceType.USER:
             return False
         stripped = text.strip()
-        resolved_aliases = set(route_aliases("feedback_resolved")) or _FEEDBACK_RESOLVED_TEXTS
+        if stripped in RETIRED_FEEDBACK_RESOLVED_COMMANDS:
+            return False
         unresolved_aliases = set(route_aliases("feedback_unresolved")) or _FEEDBACK_UNRESOLVED_TEXTS
         if stripped in unresolved_aliases:
             self._handle_feedback_unresolved(inbox, unit_of_work, line_user_id)
             unit_of_work.platform_users.apply_friend_event(_friend_event(inbox, line_user_id, LineFriendEventType.ACTIVITY))
             return True
-        if stripped in resolved_aliases:
-            return False
         purpose = _identity_purpose_for_text(text)
         if purpose is not None:
             self._open_and_notify(inbox, unit_of_work, line_user_id, purpose)
@@ -225,6 +225,8 @@ class LineWebhookIdentityHandlers:
                 line_user_id,
                 text,
             )
+        if inbox.event.source.source_type is not LineSourceType.USER:
+            return False
         return _handle_service_help_text(
             inbox,
             unit_of_work,
@@ -318,19 +320,6 @@ class LineWebhookIdentityHandlers:
             )
         )
         return True
-
-    def _handle_feedback_resolved(self, inbox, unit_of_work, line_user_id) -> None:
-        event_identity = inbox.event.event_id.value
-        correlation_id = CorrelationId(f"line-event:{event_identity}")
-        delivery = _text_delivery(
-            line_user_id,
-            _text_message_payload("感謝您的肯定與回饋！很高興能為您解答 😊 若還有其他疑問，歡迎隨時告訴小幫手。"),
-            event_identity,
-            correlation_id,
-            self._now(),
-            f"feedback-resolved:{event_identity}",
-        )
-        unit_of_work.delivery_tasks.enqueue(delivery)
 
     def _handle_feedback_unresolved(self, inbox, unit_of_work, line_user_id) -> None:
         if inbox.event.source.source_type is not LineSourceType.USER:

@@ -159,6 +159,16 @@ _RETIRED = {"LU96-M4-SAFE-ALERT-CARD-V1", "LU96-M4-COMPLAINT-HIGH-CARD-V1", "LU9
             "LINE-SERVICE-DAY-LOG-REMINDER-TEXT-V1", "service-day-log-reminder",
             "customer_onboarding_welcome", "welcome"}
 _UNLISTED_RULE_TEMPLATES = {"LINE-SECOND-PAYMENT-DUE-TEXT-V1"}
+_LIFF_RESULT_PUSH_TEMPLATES = {
+    "register_success", "bind_success_existing", "bind_success_new_order", "staff_switch_success",
+    "identity_bound_customer", "identity_bound_staff", "identity_bound_admin",
+    "client_rebind_approved", "client_rebind_rejected",
+    "staff_verification_requested", "staff_verification_rejected",
+}
+_LIFF_RESULT_PUSH_PREVIEWS = {
+    "registration-approved-citizen", "registration-approved-non-citizen", "identity-pending",
+    "identity-bound-customer", "identity-bound-staff", "identity-bound-admin",
+}
 _IDENTITY_TEMPLATES = (
     "staff_switch_success", "bind_success_new_order", "client_rebind_rejected",
     "staff_verification_rejected",
@@ -295,7 +305,13 @@ class LineMessagePreviewApplication:
                            if include_unlisted or key not in _UNLISTED_FORMAL_CARDS)
         descriptors.extend(PreviewDescriptor(key, None, name, fmt, False, False, True)
                            for key, name, fmt in _CURRENT_FLOW_PREVIEWS)
-        return tuple(descriptors)
+        return tuple(
+            descriptor for descriptor in descriptors
+            if include_unlisted or (
+                descriptor.id not in _LIFF_RESULT_PUSH_PREVIEWS
+                and descriptor.template_id not in _LIFF_RESULT_PUSH_TEMPLATES
+            )
+        )
 
     def options(self, kind: str, search: str, after: str | None, actor: ActorContext) -> PreviewOptionPage:
         require_line_capability(actor, LineCapability.CONFIG_READ)

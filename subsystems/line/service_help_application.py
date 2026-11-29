@@ -97,6 +97,8 @@ class LineServiceHelpApplication:
         self._router = DeterministicLineRouter()
 
     def handle(self, inbox, unit_of_work, line_user_id, text: str, *, reply_only: bool = False) -> bool:
+        if not _same_private_chat(inbox, line_user_id):
+            return False
         normalized = text.strip()
         resume_aliases = {
             _normalized_resume_command(alias)
@@ -117,8 +119,6 @@ class LineServiceHelpApplication:
             if outcome.route_key == "service_help_menu":
                 return self._handle_faq_action(inbox, unit_of_work, line_user_id, "menu", "0")
             if outcome.route_key == "ai_assistant_menu":
-                if not _same_private_chat(inbox, line_user_id):
-                    return False
                 self._retired_ai_action(inbox, unit_of_work, line_user_id)
                 return True
             if outcome.route_key in {"order_update_menu", "order_update_request"}:
