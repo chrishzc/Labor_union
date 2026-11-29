@@ -281,6 +281,86 @@ def test_subsidy_evidence_batch_chunks_derived_ids_without_losing_cross_case_own
     assert all(0 < len(params) <= SUBSIDY_EVIDENCE_ID_QUERY_LIMIT for params in owner_queries)
 
 
+def test_saved_subsidy_plan_and_arrangement_batch_matches_single_case_state():
+    from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
+
+    plans = [
+        {'case_no':'CASE-A','version':2,'scheme':'direct','actor':'admin:2',
+         'operation_key':'manual-two','created_epoch':100},
+        {'case_no':'CASE-A','version':1,'scheme':'split','actor':'admin:1',
+         'operation_key':'bank-subsidy:17:digest','created_epoch':200},
+    ]
+    arrangements = [
+        {'case_no':'CASE-A','version':2,'action':'confirm_direct','reason':'最新依據','actor':'admin:2',
+         'created_epoch':100},
+        {'case_no':'CASE-A','version':1,'action':'revoke_direct','reason':'舊依據','actor':'admin:1',
+         'created_epoch':200},
+    ]
+
+    class Cursor:
+        def __init__(self):
+            self.rows = []
+            self.calls = []
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+            cases = set(params if 'case_no IN' in sql else (params[0],))
+            rows = plans if 'finance_case_subsidy_plan_events' in sql else arrangements
+            self.rows = sorted(
+                (row for row in rows if row['case_no'] in cases),
+                key=lambda row: (row['case_no'], row['version']) if 'case_no IN' in sql else row['version'],
+            )
+        def fetchall(self): return self.rows
+
+    class Connection:
+        def __init__(self): self.cursor_instance = Cursor()
+        def cursor(self): return self.cursor_instance
+
+    connection = Connection()
+    state = MySqlAccountingWorkspaceState(connection)
+    cases = ('CASE-A', 'CASE-B')
+    batch = state.subsidy_plans_and_arrangements_batch(cases)
+
+    assert tuple(batch) == cases
+    assert batch == {
+        case_no: (state.subsidy_plan(case_no), state.arrangement(case_no))
+        for case_no in cases
+    }
+    plan, arrangement = batch['CASE-A']
+    assert plan.selected_scheme == 'direct'
+    assert plan.confirmation_source == 'manual'
+    assert plan.events[0].bank_row_identity == 'finance-import-row:17'
+    assert arrangement.direct_confirmed is True
+    assert arrangement.events[-1].reason == '最新依據'
+    assert batch['CASE-B'][0].version == batch['CASE-B'][1].version == 0
+    assert batch['CASE-B'][0].events == batch['CASE-B'][1].events == ()
+    batch_reads = connection.cursor_instance.calls[:2]
+    assert all('ORDER BY case_no,version' in sql and 'FOR UPDATE' not in sql for sql, _ in batch_reads)
+
+
+def test_saved_subsidy_plan_and_arrangement_batch_chunks_at_one_hundred_cases():
+    from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
+
+    calls = []
+
+    class Cursor:
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def execute(self, sql, params): calls.append((sql, params))
+        def fetchall(self): return []
+
+    class Connection:
+        def cursor(self): return Cursor()
+
+    cases = tuple(f'CASE-{index:03}' for index in range(101))
+    result = MySqlAccountingWorkspaceState(Connection()).subsidy_plans_and_arrangements_batch(cases)
+
+    assert tuple(result) == cases
+    assert [len(params) for _sql, params in calls] == [100, 100, 1, 1]
+    assert all('ORDER BY case_no,version' in sql for sql, _ in calls)
+
+
 def test_case_get_preserves_original_memos_as_strict_typed_list():
     from types import SimpleNamespace
     from subsystems.finance_import.accounting_workspace import CaseAccounting, CaseBankMemo

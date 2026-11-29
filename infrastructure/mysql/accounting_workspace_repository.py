@@ -325,6 +325,60 @@ class MySqlAccountingWorkspaceState:
     def __init__(self, connection):
         self.connection = connection
 
+    def subsidy_plans_and_arrangements_batch(
+        self, case_numbers: tuple[str, ...] | list[str],
+    ) -> dict[str, tuple[CaseSubsidyPlan, CaseArrangement]]:
+        """Read canonical subsidy plans and arrangements for bounded case groups."""
+        requested = tuple(dict.fromkeys(case_numbers))
+        result = {
+            case_no: (CaseSubsidyPlan(case_no), CaseArrangement(case_no))
+            for case_no in requested
+        }
+        for offset in range(0, len(requested), SUBSIDY_EVIDENCE_BATCH_LIMIT):
+            cases = requested[offset:offset + SUBSIDY_EVIDENCE_BATCH_LIMIT]
+            placeholders = ",".join(["%s"] * len(cases))
+            plans: dict[str, list[SubsidyPlanEvent]] = {case_no: [] for case_no in cases}
+            arrangements: dict[str, list[ArrangementEvent]] = {case_no: [] for case_no in cases}
+            with self.connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT case_no,version,scheme,actor,operation_key,UNIX_TIMESTAMP(created_at) created_epoch "
+                    "FROM finance_case_subsidy_plan_events "
+                    f"WHERE case_no IN ({placeholders}) ORDER BY case_no,version",
+                    cases,
+                )
+                for row in cursor.fetchall():
+                    case_no = row["case_no"]
+                    namespace, _, source_key = str(row["operation_key"]).partition(":")
+                    source_id = source_key.partition(":")[0]
+                    source = {"bank-subsidy": "bank", "receipt-subsidy": "receipt"}.get(namespace, "manual")
+                    plans[case_no].append(SubsidyPlanEvent(
+                        int(row["version"]), row["scheme"], row["actor"],
+                        datetime.fromtimestamp(int(row["created_epoch"]), timezone.utc).isoformat(), source,
+                        f"finance-import-row:{source_id}" if source == "bank" else None,
+                        f"client:{source_id}" if source == "receipt" else None,
+                    ))
+                cursor.execute(
+                    "SELECT case_no,version,action,reason,actor,UNIX_TIMESTAMP(created_at) created_epoch "
+                    "FROM finance_case_arrangement_events "
+                    f"WHERE case_no IN ({placeholders}) ORDER BY case_no,version",
+                    cases,
+                )
+                for row in cursor.fetchall():
+                    arrangements[row["case_no"]].append(ArrangementEvent(
+                        int(row["version"]), row["action"], row["reason"], row["actor"],
+                        datetime.fromtimestamp(int(row["created_epoch"]), timezone.utc).isoformat(),
+                    ))
+            for case_no in cases:
+                plan_events = tuple(plans[case_no])
+                arrangement_events = tuple(arrangements[case_no])
+                result[case_no] = (
+                    CaseSubsidyPlan(case_no, plan_events[-1].version if plan_events else 0, plan_events),
+                    CaseArrangement(
+                        case_no, arrangement_events[-1].version if arrangement_events else 0, arrangement_events,
+                    ),
+                )
+        return result
+
     def case_client(self, case_no):
         with self.connection.cursor() as cursor:
             cursor.execute("SELECT c.name FROM orders o JOIN clients c ON c.id=o.client_id WHERE o.case_no=%s", (case_no,))
