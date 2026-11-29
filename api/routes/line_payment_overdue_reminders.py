@@ -1,16 +1,16 @@
 """Union-only overdue list and one-click durable manual reminder commands."""
 from dataclasses import asdict
 from datetime import date, datetime
-from typing import Literal
+from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from api.dependencies.admin_auth import admin_actor_context, require_customer_service_handler
 from api.dependencies.payment_overdue_reminders import get_payment_overdue_reminders
 from api.error_contracts import typed_http_error
 from api.schemas.base import BaseResponse
 from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.client_finance.overdue_payment_query import OverdueClientPayment
-from subsystems.line.payment_overdue_reminders import PaymentOverdueReminderConflict
+from subsystems.line.payment_overdue_reminders import PaymentOverdueReminderApplication, PaymentOverdueReminderConflict
 
 router = APIRouter(prefix='/api/v1/line/payment-overdue-reminders',tags=['LINE Payment Overdue Reminders'])
 from api.routes.line_payment_reminder_settings import router as settings_router
@@ -32,6 +32,9 @@ class PaymentSnapshot(BaseModel):
 
 class ReminderSend(PaymentSnapshot):
     idempotency_key: str = Field(min_length=1,max_length=100)
+
+
+CaseNumber = Annotated[str, Field(min_length=1, max_length=50)]
 
 
 class LastReminderView(BaseModel):
@@ -76,6 +79,38 @@ class CaseReminderView(BaseModel):
     last_sent_at: datetime | None = None
 
 
+class CaseReminderBatchRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    case_nos: list[CaseNumber] = Field(min_length=1, max_length=100)
+
+    @field_validator('case_nos')
+    @classmethod
+    def require_unique_case_numbers(cls, value: list[CaseNumber]) -> list[CaseNumber]:
+        if len(value) != len(set(value)):
+            raise ValueError('case_nos must be unique')
+        return value
+
+
+class CaseReminderBatchSuccessView(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    status: Literal['success']
+    case_no: str
+    notices: list[CaseReminderView]
+
+
+class CaseReminderBatchFailureView(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    status: Literal['error']
+    case_no: str
+    error_code: Literal['reminder_read_failed']
+
+
+CaseReminderBatchResultView = Annotated[
+    CaseReminderBatchSuccessView | CaseReminderBatchFailureView,
+    Field(discriminator='status'),
+]
+
+
 class ReminderPageView(BaseModel):
     items: list[ReminderItemView]
     total: int
@@ -109,6 +144,12 @@ def send_reminder(body: ReminderSend,principal: AdminPrincipal=Depends(require_c
 @router.get('/cases/{case_no}', response_model=BaseResponse[list[CaseReminderView]])
 def case_reminders(case_no: str,principal: AdminPrincipal=Depends(require_customer_service_handler),application=Depends(get_payment_overdue_reminders)):
     return BaseResponse(data=[asdict(row) for row in application.case(case_no)])
+
+
+@router.post('/cases/batch', response_model=BaseResponse[list[CaseReminderBatchResultView]])
+def case_reminders_batch(body: CaseReminderBatchRequest,principal: AdminPrincipal=Depends(require_customer_service_handler),
+                         application: PaymentOverdueReminderApplication=Depends(get_payment_overdue_reminders)) -> BaseResponse[list[CaseReminderBatchResultView]]:
+    return BaseResponse(data=[asdict(row) for row in application.cases(body.case_nos)])
 
 
 @router.post('/cases/send', response_model=BaseResponse[ReminderReceiptView])

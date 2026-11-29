@@ -74,6 +74,17 @@ export function FinanceCaseList({
       if (controller.signal.aborted) return;
       const byCase = new Map(timelines.items.map(item => [item.case_no, item]));
       const eligible = page.items;
+      const reminderCaseNos = eligible.flatMap(order => {
+        const timeline = byCase.get(order.case_no);
+        return timeline && hasEnteredDeposit(timeline) ? [order.case_no] : [];
+      });
+      const reminderIndexes = new Map(eligible.map((order, index) => [order.case_no, index]));
+      const reminderCases = new Set<string>();
+      const reminderResultsByCase = new Map<string, CasePaymentReminder[]>();
+      const reminderResultsReady = new Set<string>();
+      const remindersPromise = reminderCaseNos.length
+        ? paymentOverdueReminderClient.cases(reminderCaseNos, controller.signal)
+        : Promise.resolve([] as Awaited<ReturnType<typeof paymentOverdueReminderClient.cases>>);
       setUnknownScope(page.items.filter(order => !byCase.has(order.case_no)).length);
       const collected: Array<Row | undefined> = new Array(eligible.length);
       let completed = 0;
@@ -81,15 +92,37 @@ export function FinanceCaseList({
       const publishCompletedRows = (): void => {
         if (controller.signal.aborted) return;
         const snapshot = collected.slice();
+        const pendingReminderCases = new Set(reminderCases);
+        const readyReminderCases = new Set(reminderResultsReady);
         setRows(previous => {
           if (controller.signal.aborted) return previous;
           const previousByCase = new Map(previous.map(row => [row.order.case_no, row]));
           return eligible.flatMap((order, current) => {
+            if (pendingReminderCases.has(order.case_no) && !readyReminderCases.has(order.case_no)) {
+              const stale = previousByCase.get(order.case_no);
+              return stale ? [stale] : [];
+            }
             const row = snapshot[current] ?? previousByCase.get(order.case_no);
             return row ? [row] : [];
           });
         });
       };
+      const reminderCompletion = remindersPromise.then(results => {
+        for (const caseNo of reminderCaseNos) reminderResultsReady.add(caseNo);
+        for (const result of results) {
+          if (result.status === 'success') reminderResultsByCase.set(result.case_no, result.notices);
+          const current = reminderIndexes.get(result.case_no);
+          if (current === undefined) continue;
+          const row = collected[current];
+          const notices = reminderResultsByCase.get(result.case_no);
+          if (row && notices) collected[current] = { ...row, notices };
+        }
+        publishCompletedRows();
+      }).catch(error => {
+        if (controller.signal.aborted) throw error;
+        for (const caseNo of reminderCaseNos) reminderResultsReady.add(caseNo);
+        publishCompletedRows();
+      });
       let index = 0;
       await Promise.all(Array.from({ length: Math.min(4, eligible.length) }, async () => {
         while (index < eligible.length && !controller.signal.aborted) {
@@ -99,22 +132,25 @@ export function FinanceCaseList({
           const entered = timeline ? hasEnteredDeposit(timeline) : false;
           if (entered) {
             try {
-              const [accounting, notices] = await Promise.allSettled([
-                financeAccountingClient.query(order.case_no, controller.signal),
-                paymentOverdueReminderClient.case(order.case_no, controller.signal)
-              ]);
+              const accounting = await financeAccountingClient.query(order.case_no, controller.signal);
+              const progress = accounting.collection_progress;
+              if (!accounting.ongoing_completed && progress?.sources_complete && progress.stage !== 'scheme') {
+                reminderCases.add(order.case_no);
+              }
               collected[current] = {
                 order,
-                accounting: accounting.status === 'fulfilled' ? accounting.value : undefined,
-                notices: notices.status === 'fulfilled' ? notices.value : undefined,
+                accounting,
+                ...(reminderResultsByCase.has(order.case_no) ? { notices: reminderResultsByCase.get(order.case_no) } : {}),
                 timeline,
                 freshness: 'current'
               };
             } catch {
               collected[current] = { order, timeline, freshness: 'current' };
             }
+            publishCompletedRows();
           } else {
             collected[current] = { order, timeline, freshness: 'current' };
+            publishCompletedRows();
           }
           completed += 1;
           if (completed >= nextPublication) {
@@ -123,6 +159,7 @@ export function FinanceCaseList({
           }
         }
       }));
+      await reminderCompletion;
       if (!controller.signal.aborted) setRows(collected.filter((row): row is Row => row !== undefined));
     }).catch(() => {
       if (!controller.signal.aborted) setError('暫時無法讀取案件帳務或案件進度。請按「查詢案件」重試。');

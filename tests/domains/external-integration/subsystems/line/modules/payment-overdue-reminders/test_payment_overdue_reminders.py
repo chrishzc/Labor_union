@@ -5,6 +5,7 @@ Description: 驗證期別隔離、客戶私人推播、自訂文案與過期事�
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
+from typing import Self
 from unittest.mock import Mock
 import json
 import pytest
@@ -39,6 +40,39 @@ def test_query_uses_taipei_next_day_without_enqueue_or_commit():
     assert app.list()==((),0)
     unit.payment_overdue_reminders.list.assert_called_once_with(date(2032,5,11),1,25)
     unit.delivery_tasks.enqueue.assert_not_called();unit.commit.assert_not_called()
+
+
+def test_case_batch_isolates_read_failures_and_never_queues_or_commits():
+    units=[]
+
+    class CaseReadUnit:
+        def __init__(self) -> None:
+            def case_facts(case_no: str) -> tuple[object, ...]:
+                if case_no=='CASE-2':raise RuntimeError('synthetic reminder read failure')
+                return ()
+            self.payment_overdue_reminders=SimpleNamespace(
+                case_facts=Mock(side_effect=case_facts),
+                history=Mock(return_value=()),has_pending=Mock(return_value=False))
+            self.delivery_tasks=SimpleNamespace(enqueue=Mock())
+            self.audit=SimpleNamespace(append=Mock())
+            self.commit=Mock()
+            units.append(self)
+        def __enter__(self) -> Self:return self
+        def __exit__(self, *_: object) -> bool:return False
+
+    def unit_factory() -> CaseReadUnit:
+        return CaseReadUnit()
+
+    outcomes=PaymentOverdueReminderApplication(unit_factory,lambda:NOW).cases(('CASE-1','CASE-2','CASE-3'))
+
+    assert [outcome.case_no for outcome in outcomes]==['CASE-1','CASE-2','CASE-3']
+    assert outcomes[0].status=='success' and [row.case_no for row in outcomes[0].notices]==['CASE-1']*3
+    assert outcomes[1].status=='error' and outcomes[1].error_code=='reminder_read_failed'
+    assert outcomes[2].status=='success' and [row.case_no for row in outcomes[2].notices]==['CASE-3']*3
+    for unit in units:
+        unit.delivery_tasks.enqueue.assert_not_called()
+        unit.audit.append.assert_not_called()
+        unit.commit.assert_not_called()
 
 
 @pytest.mark.parametrize('change',[
