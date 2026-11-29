@@ -26,9 +26,16 @@ from subsystems.line.deterministic_ai_router import LEGACY_AI_MENU_COMMANDS
 from subsystems.line.feedback_contracts import FeedbackOutcome, RecordLineFeedback
 from subsystems.line.identity_contracts import OpenLineIdentityFlowCommand
 from subsystems.line.identity_management_contracts import LineIdentityCurrentFactQuery
-from subsystems.line.navigation_catalog import CATALOG_REVISION, FAQ_MENU_COMMAND, SERVICE_PROGRESS_COMMAND, route_aliases
+from subsystems.line.navigation_catalog import (
+    CATALOG_REVISION,
+    FAQ_MENU_COMMAND,
+    RETIRED_FEEDBACK_RESOLVED_COMMANDS,
+    SERVICE_PROGRESS_COMMAND,
+    route_aliases,
+)
 from subsystems.line.message_copy_catalog import configured_payload
 from subsystems.line.delivery_contracts import REPLY_ONLY_WEBHOOK_SOURCE
+from subsystems.line.case_information_query import load_case_information_card
 from subsystems.line.service_help_application import RETIRED_AI_GUIDANCE_TEXT
 
 _ADMIN_COMMANDS = {"綁定system_admin", "綁定工會帳號", "綁定後台帳號"}
@@ -53,7 +60,6 @@ _SERVICE_HELP_CATEGORY_KEYS = {
 _KNOWLEDGE_FEEDBACK_POSTBACK = re.compile(
     r"^feedback:knowledge:([1-9][0-9]*):(resolved|unresolved)$"
 )
-_FEEDBACK_RESOLVED_TEXTS = {"有幫助", "👍 有幫助", "很有幫助", "有解決"}
 _FEEDBACK_UNRESOLVED_TEXTS = {"未解決", "👎 未解決", "沒解決", "沒有幫助", "未解決（通報專人客服）"}
 
 
@@ -130,16 +136,12 @@ class LineWebhookIdentityHandlers:
         if self._media_scheduler is not None and self._media_scheduler(inbox, unit_of_work):
             return
         text = _message_text(inbox)
-        if text is None:
+        if text is None or text.strip() in RETIRED_FEEDBACK_RESOLVED_COMMANDS:
             return
         purpose = _identity_purpose_for_text(text)
         if purpose is None:
             normalized = text.strip()
-            resolved_aliases = set(route_aliases("feedback_resolved")) or _FEEDBACK_RESOLVED_TEXTS
             unresolved_aliases = set(route_aliases("feedback_unresolved")) or _FEEDBACK_UNRESOLVED_TEXTS
-            if normalized in resolved_aliases:
-                self._handle_feedback_resolved(inbox, unit_of_work, line_user_id)
-                return
             if normalized in unresolved_aliases:
                 self._handle_feedback_unresolved(inbox, unit_of_work, line_user_id)
                 return
@@ -169,14 +171,13 @@ class LineWebhookIdentityHandlers:
         if line_user_id is None or text is None or inbox.event.source.source_type is not LineSourceType.USER:
             return False
         stripped = text.strip()
-        resolved_aliases = set(route_aliases("feedback_resolved")) or _FEEDBACK_RESOLVED_TEXTS
+        if stripped in RETIRED_FEEDBACK_RESOLVED_COMMANDS:
+            return False
         unresolved_aliases = set(route_aliases("feedback_unresolved")) or _FEEDBACK_UNRESOLVED_TEXTS
         if stripped in unresolved_aliases:
             self._handle_feedback_unresolved(inbox, unit_of_work, line_user_id)
             unit_of_work.platform_users.apply_friend_event(_friend_event(inbox, line_user_id, LineFriendEventType.ACTIVITY))
             return True
-        if stripped in resolved_aliases:
-            return False
         purpose = _identity_purpose_for_text(text)
         if purpose is not None:
             self._open_and_notify(inbox, unit_of_work, line_user_id, purpose)
@@ -224,6 +225,8 @@ class LineWebhookIdentityHandlers:
                 line_user_id,
                 text,
             )
+        if inbox.event.source.source_type is not LineSourceType.USER:
+            return False
         return _handle_service_help_text(
             inbox,
             unit_of_work,
@@ -318,19 +321,6 @@ class LineWebhookIdentityHandlers:
         )
         return True
 
-    def _handle_feedback_resolved(self, inbox, unit_of_work, line_user_id) -> None:
-        event_identity = inbox.event.event_id.value
-        correlation_id = CorrelationId(f"line-event:{event_identity}")
-        delivery = _text_delivery(
-            line_user_id,
-            _text_message_payload("感謝您的肯定與回饋！很高興能為您解答 😊 若還有其他疑問，歡迎隨時告訴小幫手。"),
-            event_identity,
-            correlation_id,
-            self._now(),
-            f"feedback-resolved:{event_identity}",
-        )
-        unit_of_work.delivery_tasks.enqueue(delivery)
-
     def _handle_feedback_unresolved(self, inbox, unit_of_work, line_user_id) -> None:
         if inbox.event.source.source_type is not LineSourceType.USER:
             return
@@ -381,39 +371,6 @@ class LineWebhookIdentityHandlers:
         event_identity = inbox.event.event_id.value
         correlation_id = CorrelationId(f"line-event:{event_identity}")
 
-        # 優先支援自訂 mock / loader (方便單元測試)
-        loader = getattr(unit_of_work, "customer_case_information", None)
-        if callable(loader):
-            result = loader(line_user_id.value)
-            if isinstance(result, dict) and result.get("card"):
-                card = result["card"]
-                unit_of_work.delivery_tasks.enqueue(
-                    LineDeliveryRequest(
-                        LineRecipient(LineRecipientType.USER, line_user_id),
-                        LineMessageKind.FLEX,
-                        canonical_line_payload_json(card),
-                        self._now(),
-                        IdempotencyKey(f"customer-case-info:{event_identity}"),
-                        correlation_id,
-                        REPLY_ONLY_WEBHOOK_SOURCE,
-                        event_identity,
-                    )
-                )
-                return True
-            if isinstance(result, str):
-                unit_of_work.delivery_tasks.enqueue(
-                    _text_delivery(
-                        line_user_id,
-                        _text_message_payload(result),
-                        event_identity,
-                        correlation_id,
-                        self._now(),
-                        f"customer-case-info-text:{event_identity}",
-                        source_type=REPLY_ONLY_WEBHOOK_SOURCE,
-                    )
-                )
-                return True
-
         conn = getattr(unit_of_work, "_connection", None)
         if conn is None:
             return False
@@ -447,8 +404,7 @@ class LineWebhookIdentityHandlers:
 
             client_id = int(binding["subject_reference"])
             cursor.execute(
-                "SELECT o.case_no, o.status, c.name AS client_name "
-                "FROM orders o JOIN clients c ON c.id=o.client_id "
+                "SELECT o.case_no FROM orders o "
                 "WHERE o.client_id=%s "
                 "ORDER BY CASE o.status "
                 "  WHEN '服務中' THEN 1 "
@@ -481,47 +437,9 @@ class LineWebhookIdentityHandlers:
                 )
                 return True
 
-            case_no = str(order_row["case_no"])
-            cursor.execute(
-                "SELECT s.name AS staff_name FROM case_staff_assignments a "
-                "JOIN staff s ON s.id=a.staff_id WHERE a.case_no=%s ORDER BY a.assignment_sequence, a.id",
-                (case_no,),
-            )
-            staff_rows = list(cursor.fetchall() or ())
-            if not staff_rows:
-                cursor.execute(
-                    "SELECT s.name AS staff_name FROM caregiver_matching_plans p "
-                    "JOIN caregiver_matching_plan_segments ps ON ps.plan_id=p.id "
-                    "JOIN staff s ON s.id=ps.staff_id WHERE p.case_no=%s AND p.is_active=1 ORDER BY ps.segment_order, ps.id",
-                    (case_no,),
-                )
-                staff_rows = list(cursor.fetchall() or ())
-
-            from subsystems.line.service_start_messages import resolve_case_bank_account_info
-            bank_account_info = resolve_case_bank_account_info(cursor, case_no)
-
-        staff_names = "、".join(dict.fromkeys(str(r["staff_name"]).strip() for r in staff_rows if r.get("staff_name"))) or "待指派月嫂"
-
-        from infrastructure.mysql.order_information_repository import MySqlOrderInformationRepository
-        from subsystems.orders.order_information import build_formal_information_sections
-        from subsystems.line.service_start_messages import case_information_card
-
-        mysql_repo = MySqlOrderInformationRepository(conn)
-        snapshot = mysql_repo.load_owner_snapshot(case_no)
-        if snapshot is not None:
-            facts = dict(snapshot.facts)
-            facts["staff_name"] = staff_names
-            sections = build_formal_information_sections(1, facts, snapshot.field_issues)
-        else:
-            sections = ()
-
-        card = case_information_card(
-            case_no,
-            staff_names,
-            sections,
-            client_name=order_row.get("client_name"),
-            bank_account_info=bank_account_info,
-        )
+        card = load_case_information_card(unit_of_work, str(order_row["case_no"]))
+        if card is None:
+            return True
         unit_of_work.delivery_tasks.enqueue(
             LineDeliveryRequest(
                 LineRecipient(LineRecipientType.USER, line_user_id),

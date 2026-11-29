@@ -9,7 +9,9 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+from pymysql import OperationalError
 
 from api.routes import line_identity
 from api.schemas.line_identity import (
@@ -33,11 +35,13 @@ from domains.line.review import (
     LineReviewType,
     build_review_decision_candidate,
 )
+from infrastructure.mysql.line_identity_review_repository import MySqlLineIdentityReviewRepository
 from shared_kernel.identities import CorrelationId, ExpectedVersion
 from subsystems.line.identity_application import LineIdentityApplication, LineIdentityAuthenticationError, LineIdentityConflictError
 from subsystems.line.identity_contracts import (
     AdminCredentialProof, CustomerIdentityProof, LineIdentityApplyStatus, LineIdentityCandidate,
 )
+from subsystems.line.identity_review_application import LineIdentityReviewApplication
 
 
 @pytest.mark.parametrize("blocked_by", [None, "password", "stale", "exclusive_role"])
@@ -103,7 +107,6 @@ def test_admin_rebind_has_no_review_and_preserves_binding_on_conflict(blocked_by
             ),
             audit=SimpleNamespace(append=lambda _intent: None),
             outbox=SimpleNamespace(append=lambda _intent: None),
-            delivery_tasks=SimpleNamespace(enqueue=lambda _intent: None),
             commit=lambda: durable.update(staged),
         )
 
@@ -515,7 +518,6 @@ def test_binding_result_readback_requires_exact_verified_original_operation(monk
             ),
             audit=SimpleNamespace(append=lambda _: None),
             outbox=SimpleNamespace(append=lambda _: None),
-            delivery_tasks=SimpleNamespace(enqueue=lambda _: None),
             commit=commit,
         )
 
@@ -548,6 +550,97 @@ def test_binding_result_readback_requires_exact_verified_original_operation(monk
         missing = query(**overrides)
         assert missing.status == "unconfirmed" and missing.receipt_identity is None
     assert len(commits) == 1
+
+
+def test_own_review_status_uses_verified_user_and_requested_role(monkeypatch):
+    class Cursor:
+        unavailable = False
+
+        def execute(self, sql, parameters):
+            if self.unavailable:
+                raise OperationalError(2003, "fixture database detail")
+            assert "SELECT review_status" in sql
+            assert "BINARY line_user_id" in sql
+            assert "ORDER BY id DESC LIMIT 1" in sql
+            user_id, exact_user_id, role = parameters
+            assert user_id == exact_user_id
+            self.row = rows.get((exact_user_id, role))
+
+        def fetchone(self):
+            return None if self.row is None else {"review_status": self.row}
+
+    cursor = Cursor()
+    rows = {("U-owner", "staff"): "pending", ("U-owner", "customer"): "approved"}
+
+    @contextmanager
+    def open_cursor():
+        yield cursor
+
+    repository = MySqlLineIdentityReviewRepository(SimpleNamespace(cursor=open_cursor))
+
+    @contextmanager
+    def unit_of_work():
+        yield SimpleNamespace(reviews=repository)
+
+    def verify(token):
+        if token == "owner-token":
+            return SimpleNamespace(line_user_id=LineUserId("U-owner"))
+        if token == "other-token":
+            return SimpleNamespace(line_user_id=LineUserId("U-OWNER"))
+        raise InvalidLiffTokenError("fixture token detail")
+
+    monkeypatch.setattr(line_identity, "get_liff_token_verifier", lambda: SimpleNamespace(verify=verify))
+    monkeypatch.setattr(
+        line_identity, "get_line_identity_review_application",
+        lambda: LineIdentityReviewApplication(unit_of_work, lambda: None),
+    )
+    app = FastAPI()
+    app.include_router(line_identity.public_router)
+    client = TestClient(app)
+
+    def query(token="owner-token", **overrides):
+        return client.post(
+            "/api/v1/line/identity/review/status",
+            json={"subject_type": "staff", **overrides},
+            headers={"Authorization": f"Bearer {token}"} if token else {},
+        )
+
+    pending = query()
+    assert pending.status_code == 200
+    assert pending.json()["data"] == {"status": "pending"}
+    assert "no-store" in pending.headers["Cache-Control"]
+    assert query(subject_type="customer").json()["data"] == {"status": "approved"}
+    assert query(subject_type="admin").json()["data"] == {"status": "none"}
+    assert query("other-token").json()["data"] == {"status": "none"}
+    assert query("other-token", line_user_id="U-owner").status_code == 422
+    assert query("other-token", review_request_id=17).status_code == 422
+    assert query(subject_type="invalid").status_code == 422
+    assert query(None).status_code == 401
+    invalid = query("invalid-token")
+    assert invalid.status_code == 401
+    assert "fixture token detail" not in invalid.text
+
+    rows[("U-owner", "staff")] = "rejected"
+    assert query().json()["data"] == {"status": "rejected"}
+    cursor.unavailable = True
+    unavailable = query()
+    assert unavailable.status_code == 503
+    assert "line_identity_review_status_unavailable" in unavailable.text
+    assert "fixture database detail" not in unavailable.text
+
+
+def test_identity_binding_pages_serve_the_shared_review_status_script():
+    app = FastAPI()
+    app.include_router(line_identity.page_router)
+    client = TestClient(app)
+
+    for path in ("/line-identity", "/line-bind"):
+        page = client.get(path)
+        assert page.status_code == 200
+        assert "no-store" in page.headers["Cache-Control"]
+        assert 'id="identity-review-status"' in page.text
+        assert "function startIdentityReviewStatus(" in page.text
+        assert 'src="/static/identity_review_status.js"' not in page.text
 
 
 @pytest.mark.parametrize("error,detail", [

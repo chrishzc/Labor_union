@@ -22,21 +22,35 @@
     <section id="settled" hidden><dl><dt>入帳日期</dt><dd id="received"></dd></dl><p>工會已確認收到訂金。</p></section>
   </section>
 </main>
-<script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
 <script>
 let virtualAccount = "";
 function show(text, error=false) { const node=document.getElementById("status"); node.textContent=text; node.classList.toggle("error",error); }
 function put(id,text){document.getElementById(id).textContent=text;}
+
+function loadLiffSdk() {
+  if (typeof liff !== "undefined") return Promise.resolve(liff);
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "https://static.line-scdn.net/liff/edge/2/sdk.js";
+    script.onload = () => resolve(window.liff);
+    script.onerror = reject;
+    document.head.append(script);
+  });
+}
+
 async function initialize(){
   const caseNo = new URLSearchParams(location.search).get("case_no") || "";
   if(!/^[A-Za-z0-9_-]{1,50}$/.test(caseNo)){show("繳費連結缺少有效的案件編號。請回到 LINE 的訂金通知重新開啟。",true);return;}
   try{
-    const configResponse=await fetch("/api/v1/line/identity/runtime-config",{cache:"no-store"});
+    const [configResponse, sdk] = await Promise.all([
+      fetch("/api/v1/line/identity/runtime-config", {cache: "no-store"}),
+      loadLiffSdk(),
+    ]);
     const config=await configResponse.json();
     if(!configResponse.ok || !config.data?.liff_id)throw new Error("目前無法開啟繳費資訊。");
-    await liff.init({liffId:config.data.liff_id});
-    if(!liff.isLoggedIn()){liff.login({redirectUri:location.href});return;}
-    const token=liff.getIDToken(); if(!token)throw new Error("請重新從 LINE 開啟此頁。");
+    await sdk.init({liffId:config.data.liff_id});
+    if(!sdk.isLoggedIn()){sdk.login({redirectUri:location.href});return;}
+    const token=sdk.getIDToken(); if(!token)throw new Error("請重新從 LINE 開啟此頁。");
     const response=await fetch("/api/v1/line/deposit-payment/query",{method:"POST",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify({case_no:caseNo,line_id_token:token})});
     const result=await response.json();
     if(!response.ok)throw new Error("目前查不到繳費資料。");

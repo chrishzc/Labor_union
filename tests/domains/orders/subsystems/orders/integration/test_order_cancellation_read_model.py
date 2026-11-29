@@ -215,6 +215,7 @@ def cancellation_without_assignment_rate(monkeypatch, request):
     order_row = {
         "case_no": case_no, "status": status.value, "actual_start_date": None,
         "actual_end_date": None, "staff_payment_due_date": None,
+        "client_identity_status": "一般市民",
     }
     terms = OrderTerms(start, 2, 8, MoneyNTD(1000), ServiceTimeTerms(time(8), time(17), 0))
     establishment = OrderEstablishmentEvidence(
@@ -235,6 +236,10 @@ def cancellation_without_assignment_rate(monkeypatch, request):
         present.add("case_payroll_rate_policy_snapshots")
 
     class Cursor(PresenceCursor):
+        def __init__(self, connection):
+            super().__init__(present)
+            self.connection = connection
+
         def __enter__(self):
             return self
 
@@ -242,6 +247,8 @@ def cancellation_without_assignment_rate(monkeypatch, request):
             return False
 
         def fetchone(self):
+            if self.table == "order_lifecycle_state_events":
+                return None
             if self.table in self.present:
                 if self.table == "payroll_case_accounts":
                     return {"case_no": case_no, "aggregate_version": 3}
@@ -252,8 +259,14 @@ def cancellation_without_assignment_rate(monkeypatch, request):
         def fetchall(self):
             if self.table == "staff":
                 return [{"id": 7}]
-            assert self.table == "staff_overpayment_recoveries"
-            return []
+            if self.table == "staff_overpayment_recoveries":
+                return [{"staff_id": 7, "remaining_ntd": 120}]
+            assert self.table == "holidays"
+            return [{"holiday_date": date(2026, 8, 4), "holiday_name": "合成國定假日", "is_double_pay_default": True}]
+
+    class Connection:
+        def cursor(self):
+            return Cursor(self)
 
     monkeypatch.setattr(read_model, "select_order", lambda *_, **__: order_row)
     monkeypatch.setattr(read_model, "_historical_cancellation_origin", lambda *_: True)
@@ -286,7 +299,7 @@ def cancellation_without_assignment_rate(monkeypatch, request):
     monkeypatch.setattr(terms_read_model, "_select_staff_obligations", lambda *_: (obligation,))
     monkeypatch.setattr(terms_read_model, "load_explicit_case_service_rate", lambda *_, **__: None)
     monkeypatch.setattr(pricing, "load_case_pricing", lambda *_, **__: None)
-    repository = MySqlOrderCancellationRepository(SimpleNamespace(cursor=lambda: Cursor(present)))
+    repository = MySqlOrderCancellationRepository(Connection())
     monkeypatch.setattr(repository, "list_caregiver_options", lambda _: ())
     workflow = OrderCancellationWorkflow(
         repository, lambda: pytest.fail("Preview must not open a write unit of work"),
@@ -300,13 +313,19 @@ def cancellation_without_assignment_rate(monkeypatch, request):
     indirect=True, ids=["missing-assignment-rate", "missing-case-rate-without-effective-assignment"],
 )
 def test_historical_unserved_query_and_preview_work_without_assignment_rate(cancellation_without_assignment_rate):
+    from datetime import date
+
     from domains.orders.historical_unserved_correction import HistoricalUnservedCorrectionIntent
+    from shared_kernel.money import MoneyNTD
+    from subsystems.payroll.terms_impact import PayrollRecoveryBalance
 
     application, _ = cancellation_without_assignment_rate
     query = application.query("CASE-1")
     assert query.facts.payroll.payroll_version == 3
     assert query.facts.payroll.source_terms == ()
     assert query.facts.payroll.existing_obligations[0].obligation_identity == "payable:11"
+    assert query.facts.payroll.recovery_balances == (PayrollRecoveryBalance(7, MoneyNTD(120)),)
+    assert query.facts.payroll.double_pay_dates == (date(2026, 8, 4),)
 
     preview = application.preview("CASE-1", (), historical_correction=HistoricalUnservedCorrectionIntent())
     assert preview.candidate.official_service_day_count == 0

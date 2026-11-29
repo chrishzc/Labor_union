@@ -713,14 +713,110 @@ describe('精簡案件抽屜',()=>{
  });
 });
 describe('同案通知與方案保存防重',()=>{
+ it('送出後回讀同一期的成功時間，停止等待且不重複寄送',async()=>{
+  const priorSentAt='2026-11-03T02:30:00Z';
+  const newSentAt='2026-11-04T02:02:00Z';
+  let first:CasePaymentReminder={...notice(),last_sent_at:priorSentAt};
+  vi.mocked(paymentOverdueReminderClient.case).mockImplementation(async()=>[notice('deposit'),first,notice('second')]);
+  vi.mocked(paymentOverdueReminderClient.sendCase).mockImplementationOnce(async()=>{
+   first={...first,can_send:false,history:[{task_id:8,requested_at:'2026-11-04T02:00:00Z',sent_at:null,status:'pending',content:null,actor:null}]};
+   return {task_id:8,status:'pending'};
+  });
+  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+  fireEvent.click(await screen.findByRole('button',{name:'查看第一期通知'}));
+  vi.useFakeTimers();
+  try {
+   await act(async()=>fireEvent.click(screen.getByRole('button',{name:'發送通知'})));
+   expect(screen.getByRole('button',{name:'已建立寄送工作'})).toBeDisabled();
+   expect(screen.getByText(/最近已發送時間：2026-11-03 10:30/)).toBeVisible();
+   expect(screen.queryByText(/最近已發送時間：2026-11-04 10:02/)).not.toBeInTheDocument();
+   expect(paymentOverdueReminderClient.case).toHaveBeenCalledTimes(2);
+
+   first={...first,can_send:true,history:[],last_sent_at:newSentAt};
+   await act(async()=>{await vi.advanceTimersByTimeAsync(5000);});
+   expect(screen.getByText(/最近已發送時間：2026-11-04 10:02/)).toBeVisible();
+   expect(screen.queryByText('已建立通知工作，等待寄送結果。')).not.toBeInTheDocument();
+   expect(screen.getByRole('button',{name:'發送通知'})).toBeEnabled();
+   expect(paymentOverdueReminderClient.sendCase).toHaveBeenCalledOnce();
+   expect(financeAccountingClient.query).toHaveBeenCalledOnce();
+
+   const readbacks=vi.mocked(paymentOverdueReminderClient.case).mock.calls.length;
+   await act(async()=>{await vi.advanceTimersByTimeAsync(5000);});
+   expect(paymentOverdueReminderClient.case).toHaveBeenCalledTimes(readbacks);
+   expect(paymentOverdueReminderClient.sendCase).toHaveBeenCalledOnce();
+  } finally {
+   vi.useRealTimers();
+  }
+ });
+ it('原寄送工作消失時不能沿用舊成功紀錄，離開詳情後停止回讀',async()=>{
+  const priorSentAt='2026-11-03T02:30:00Z';
+  const pending:CasePaymentReminder={...notice(),can_send:false,last_sent_at:priorSentAt,
+   history:[{task_id:8,requested_at:'2026-11-04T02:00:00Z',sent_at:null,status:'pending',content:null,actor:null}]};
+  let first=pending;
+  vi.mocked(paymentOverdueReminderClient.case).mockImplementation(async()=>[first]);
+  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+  const open=await screen.findByRole('button',{name:'查看第一期通知'});
+  first={...notice(),last_sent_at:priorSentAt};
+  vi.useFakeTimers();
+  try {
+   await act(async()=>fireEvent.click(open));
+   expect(screen.getByText(/無法確認原寄送工作的結果/)).toBeVisible();
+   expect(screen.getByRole('button',{name:'發送通知'})).toBeDisabled();
+
+   first=pending;
+   await act(async()=>fireEvent.click(screen.getByRole('button',{name:'重新讀取通知'})));
+   expect(within(screen.getByRole('region',{name:'本期繳款通知'})).getByText('排隊中')).toBeVisible();
+   const reads=vi.mocked(paymentOverdueReminderClient.case).mock.calls;
+   const readbackSignal=reads.at(-1)?.[1];
+   const readbacks=reads.length;
+   await act(async()=>fireEvent.click(screen.getByRole('button',{name:'返回案件'})));
+   expect(readbackSignal?.aborted).toBe(true);
+   await act(async()=>{await vi.advanceTimersByTimeAsync(5000);});
+   expect(paymentOverdueReminderClient.case).toHaveBeenCalledTimes(readbacks);
+   expect(paymentOverdueReminderClient.sendCase).not.toHaveBeenCalled();
+  } finally {
+   vi.useRealTimers();
+  }
+ });
+ it('首次寄送回讀尚未完成就返回，重新開啟同一期會接續查詢',async()=>{
+  const initial:CasePaymentReminder={...notice(),last_sent_at:'2026-11-03T02:30:00Z'};
+  const sent:CasePaymentReminder={...initial,last_sent_at:'2026-11-04T02:02:00Z'};
+  let firstReadAborted=false;
+  vi.mocked(paymentOverdueReminderClient.case)
+   .mockResolvedValueOnce([initial])
+   .mockImplementationOnce((_caseNo,signal)=>new Promise(resolve=>{
+    signal?.addEventListener('abort',()=>{
+     firstReadAborted=true;
+     resolve([initial]);
+    },{once:true});
+   }))
+   .mockResolvedValueOnce([sent]);
+  vi.mocked(paymentOverdueReminderClient.sendCase).mockResolvedValueOnce({task_id:8,status:'pending'});
+  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+  fireEvent.click(await screen.findByRole('button',{name:'查看第一期通知'}));
+  fireEvent.click(screen.getByRole('button',{name:'發送通知'}));
+  expect(await screen.findByRole('button',{name:'已建立寄送工作'})).toBeDisabled();
+  fireEvent.click(screen.getByRole('button',{name:'返回案件'}));
+  expect(firstReadAborted).toBe(true);
+
+  fireEvent.click(await screen.findByRole('button',{name:'查看第一期通知'}));
+  expect(await screen.findByText(/最近已發送時間：2026-11-04 10:02/)).toBeVisible();
+  expect(screen.queryByText(/最近已發送時間：2026-11-03 10:30/)).not.toBeInTheDocument();
+  expect(screen.getByRole('button',{name:'發送通知'})).toBeEnabled();
+  expect(paymentOverdueReminderClient.sendCase).toHaveBeenCalledOnce();
+  expect(financeAccountingClient.query).toHaveBeenCalledOnce();
+ });
  it('通知結果未知沿原鍵查回；排隊成功不顯示已發送',async()=>{
   vi.mocked(paymentOverdueReminderClient.sendCase).mockRejectedValueOnce(new Error('lost response')).mockResolvedValueOnce({task_id:8,status:'pending'});
-  const onChanged=vi.fn();wrapper(<FinanceCaseNotice item={notice()} onBack={vi.fn()} onChanged={onChanged}/>);
+  const pending: CasePaymentReminder={...notice(),can_send:false,history:[{task_id:8,requested_at:'2026-11-04T02:00:00Z',sent_at:null,status:'pending',content:null,actor:null}]};
+  vi.mocked(paymentOverdueReminderClient.case).mockResolvedValueOnce([notice()]).mockResolvedValue([pending]);
+  const onChanged=vi.fn();wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded onChanged={onChanged}/>);
+  fireEvent.click(await screen.findByRole('button',{name:'查看第一期通知'}));
   expect(screen.getByText('請繳納剩餘 1,000 元。')).toBeVisible();
   fireEvent.click(screen.getByRole('button',{name:'發送通知'}));
   fireEvent.click(await screen.findByRole('button',{name:'確認原操作結果'}));
   await waitFor(()=>expect(onChanged).toHaveBeenCalledOnce());
-  expect(screen.getByRole('status')).toHaveTextContent('已建立通知工作；仍須等待成功結果，不代表已發送');
+  expect(screen.getByText('已建立通知工作，等待寄送結果。')).toBeVisible();
   const calls=vi.mocked(paymentOverdueReminderClient.sendCase).mock.calls;
   expect(calls[1][1]).toEqual(calls[0][1]);expect(calls[1][0]).toEqual(calls[0][0]);
   expect(screen.getByRole('button',{name:'已建立寄送工作'})).toBeDisabled();
@@ -1442,7 +1538,7 @@ it('退款通知沒有可點擊但無handler的操作',async()=>{
 });
 it.each(['zero','unknown','pending'] as const)('通知%s即使can_send true也不得放行',async mode=>{
  const source=notice('first');source.can_send=true;if(mode==='zero'&&source.payment)source.payment.remaining_amount_ntd=0;if(mode==='unknown')source.payment=null;if(mode==='pending')source.history=[{task_id:1,requested_at:'2026-11-01T00:00:00Z',sent_at:null,status:'pending',content:'通知',actor:'synthetic'},{task_id:2,requested_at:'2026-10-01T00:00:00Z',sent_at:'2026-10-01T00:01:00Z',status:'sent',content:'舊通知',actor:'synthetic'}];
- wrapper(<FinanceCaseNotice item={source} onBack={vi.fn()} onChanged={vi.fn()}/>);expect(screen.getByRole('button',{name:'發送通知'})).toBeDisabled();
+ wrapper(<FinanceCaseNotice item={source} onBack={vi.fn()} onChanged={vi.fn()} onReadback={vi.fn()} submittedTask={null} onSubmittedTaskChange={vi.fn()}/>);expect(screen.getByRole('button',{name:'發送通知'})).toBeDisabled();
 });
 
 

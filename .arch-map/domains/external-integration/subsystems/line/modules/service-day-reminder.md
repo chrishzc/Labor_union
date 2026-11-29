@@ -44,8 +44,7 @@
 - test_root: `tests/domains/external-integration/subsystems/line/subsystems/test_scheduling_checkpoint_notification_source.py`
 - test_root: `tests/domains/external-integration/subsystems/line/subsystems/test_scheduling_rebuild_notification_invalidation.py`
 - test_root: `tests/domains/external-integration/subsystems/line/modules/service-day-reminder/`
-  - `test_service_day_log_reminders.py` — 人工決定、唯讀、退役自動提醒與寄送前門禁。
-  - `test_service_day_log_reminder_mysql.py` — current generation、連續日、補填及 fake provider 整合。
+  - `test_service_day_log_reminders.py` — 舊入口授權與 410 回應、歷史人工及自動提醒的寄送前取消。
 - ui_test_root: `ui_react/src/tests/domains/external-integration/subsystems/line/modules/service-day-reminder/`
 - test_root: `tests/domains/external-integration/subsystems/line/modules/service-day-reminder/test_line_service_day_reminder_acceptance.py`
 - integration: `tests/domains/external-integration/subsystems/line/integration/test_service_day_reminder_disposable_mysql.py`

@@ -115,6 +115,8 @@ def test_send_commits_task_and_human_audit_without_provider():
     assert task.source_aggregate_identity==PAYMENT.obligation_identity
     assert task.correlation_id.value==payment_reference(PAYMENT)+':0'
     assert '18,000' in task.payload_json and '第一期' not in task.payload_json
+    body = json.loads(task.payload_json)['contents']['body']['contents']
+    assert any(item.get('text') == f'到期日：{PAYMENT.due_date}' for item in body)
     unit.commit.assert_called_once();unit.audit.append.assert_called_once()
 
 
@@ -157,6 +159,8 @@ def test_configured_copy_survives_delivery_guard_but_stale_facts_still_cancel(st
     request=unit.delivery_tasks.enqueue.call_args.args[0]
     assert '感謝您的協助。' in request.payload_json
     assert f'{payment.remaining_amount_ntd:,}' in request.payload_json
+    body = json.loads(request.payload_json)['contents']['body']['contents']
+    assert any(item.get('text') == f'到期日：{payment.due_date}' for item in body)
     repository=MySqlPaymentOverdueReminderRepository(None)
     repository.payments=SimpleNamespace(get=Mock(return_value=payment))
     repository.recipient=unit.payment_overdue_reminders.recipient

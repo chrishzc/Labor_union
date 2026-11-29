@@ -168,7 +168,7 @@ def test_dirty_hcm_workbook_writes_parseable_client_fields_and_keeps_invalid_fie
                 "service_type": "週休2日",
             }
             cursor.execute("SELECT status,service_days FROM orders WHERE case_no=%s", (case_no,))
-            assert cursor.fetchone() == {"status": "待補件", "service_days": None}
+            assert cursor.fetchone() == {"status": "洽談中", "service_days": 5}
             cursor.execute(
                 "SELECT issue_codes FROM case_import_hcm_review_rows "
                 "ORDER BY id DESC LIMIT 1",

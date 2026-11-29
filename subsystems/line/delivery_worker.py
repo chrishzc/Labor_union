@@ -119,6 +119,7 @@ class LineDeliveryWorker:
             "contract_signing_reminder_retired": "retired-contract-signing-reminder",
             "contract_document_delivery_retired": "retired-contract-document-delivery",
             "customer_service_delivery_retired": "retired-customer-service-delivery",
+            "liff_completion_push_retired": "retired-liff-completion-push",
             "notification_source_closed": "closed-notification-source",
         }.get(validation_failure)
         if retired_key_prefix is not None:

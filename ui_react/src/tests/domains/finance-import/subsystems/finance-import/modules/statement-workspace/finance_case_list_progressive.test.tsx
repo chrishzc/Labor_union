@@ -243,17 +243,20 @@ describe('Finance case list progressive owner results', () => {
 
 
   it.each(['accounting', 'notices'])('does not reuse successful sensitive %s data after refresh denies that owner', async owner => {
-    noticeResults.set('SYN-P-001', { status: 'success', case_no: 'SYN-P-001', notices: [sentNotice] });
+    noticeResults.set('SYN-P-001', {
+      status: 'success', case_no: 'SYN-P-001', notices: [{
+        ...sentNotice, can_send: true,
+        payment: { case_no: 'SYN-P-001', payment_stage: 'deposit', obligation_identity: 'synthetic-deposit',
+          projection_version: 1, obligation_event_id: 1, due_date: '2099-12-31', remaining_amount_ntd: 4000 },
+      }],
+    });
     const view = render(<FinanceCaseList onCase={vi.fn()} />);
     await started();
-    for (const id of cases) {
-      if (id === 'SYN-P-001') {
-        const value = pendingCase(id);
-        await act(async () => { value.accounting.resolve(accounting(id, 41000)); });
-      } else await finish(id, 41000, id === 'SYN-P-004');
-    }
+    for (const id of cases) await finish(id, 41000, id === 'SYN-P-004');
     await loaded();
     expect(screen.getByText('已發送 2026-01-01 08:00')).toBeVisible();
+    expect(screen.getByRole('button', { name: '發出提醒' })).toBeVisible();
+    expectAmount('SYN-P-001', 'NT$ 41,000');
     expect(rowIds()).not.toContain('SYN-P-004');
     generation();
     if (owner === 'notices') noticeResults.set('SYN-P-001', { status: 'error', case_no: 'SYN-P-001', error_code: 'reminder_read_failed' });

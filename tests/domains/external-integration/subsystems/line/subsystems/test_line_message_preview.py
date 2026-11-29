@@ -321,15 +321,19 @@ def test_catalog_includes_formal_sources_without_retired_or_unowned_test_templat
     ids = {entry.id for entry in catalog}
     assert {"card-customer-confirmation", "card-candidate-information-package",
             "card-candidate-information-1", "card-candidate-information-2", "card-candidate-information-3",
-            "service-menu", "identity-bound-customer", "identity-bound-staff", "identity-bound-admin",
-            "template-client_rebind_rejected", "template-staff_verification_rejected"} <= ids
+            "service-menu", "identity-customer-link", "identity-staff-link", "identity-admin-link"} <= ids
+    assert ids.isdisjoint({
+        "registration-approved-citizen", "registration-approved-non-citizen", "identity-pending",
+        "identity-bound-customer", "identity-bound-staff", "identity-bound-admin",
+        "template-client_rebind_rejected", "template-staff_verification_rejected",
+    })
     assert not {"retired", "template-new_user_d1", "template-new_user_d2", "template-new_user_d3", "template-v"} & ids
     assert {entry.id for entry in catalog if entry.format == 'flex' and entry.name.startswith('正式媒合－')} == {'card-customer-confirmation'}
     assert not {'card-caregiver-information', 'card-caregiver-information-2', 'card-customer-profiles'} & ids
     assert not {'runtime-system-health', 'old-admin-health', 'old-complaint'} & ids
 
 
-def test_unused_identity_templates_are_hidden_without_removing_rule_backed_notifications():
+def test_liff_result_templates_are_hidden_even_when_a_saved_rule_references_them():
     from subsystems.line.configuration_store import read_raw_config
     from copy import deepcopy
     templates = read_raw_config('message_templates')
@@ -340,7 +344,7 @@ def test_unused_identity_templates_are_hidden_without_removing_rule_backed_notif
     catalog = LineMessagePreviewApplication._catalog(templates, {'rules': [
         {'id': 'configured-active-notification', 'template_id': 'register_success'}]})
     assert not {'template-' + key for key in unused} & {item.id for item in catalog}
-    assert 'configured-active-notification' in {item.id for item in catalog}
+    assert 'configured-active-notification' not in {item.id for item in catalog}
     assert templates == before
 
 
@@ -653,47 +657,6 @@ def test_all_editable_builtin_messages_have_copy_and_genesis_is_not_mutated():
     effective["templates"][0]["content"] = "只修改候選設定"
     assert original == {"templates": []}
     assert next(iter(defaults.values()))["content"] != "只修改候選設定"
-
-
-@pytest.mark.parametrize("reviewed", [False, True])
-def test_each_identity_success_uses_its_own_saved_copy_and_keeps_existing_tasks(reviewed):
-    from datetime import datetime, timezone
-    from types import SimpleNamespace
-    from domains.line.identities import LineUserId, LineReviewRequestId
-    from domains.line.identity_binding import LineBindingSubjectType
-    from domains.line.review import LineReviewStatus
-    from shared_kernel.identities import CorrelationId
-    from subsystems.line.identity_application import _enqueue_result_message
-    from subsystems.line.identity_review_application import _enqueue_decision_message
-    from subsystems.line.identity_contracts import LineIdentityApplyResult, LineIdentityApplyStatus
-    from subsystems.line.message_copy import IDENTITY_SUCCESS_TEMPLATES
-    from subsystems.line.message_copy_catalog import effective_copy_definition
-    definition = effective_copy_definition({"templates": []})
-    texts = {"customer": "客戶：請查看案件進度", "staff": "月嫂：請補齊可服務時段", "admin": "工會：請查看待辦"}
-    for template in definition["templates"]:
-        role = next((role for role, identifier in IDENTITY_SUCCESS_TEMPLATES.items() if identifier == template["id"]), None)
-        if role:
-            template["content"] = texts[role]
-    tasks = []
-    unit = SimpleNamespace(configurations=SimpleNamespace(get=lambda kind: LineConfigurationSnapshot(kind, LineConfigurationRevision(8), canonical_line_payload_json(definition))),
-                           delivery_tasks=SimpleNamespace(enqueue=tasks.append, exists_for_key=lambda key: any(task.idempotency_key == key for task in tasks)))
-    now = datetime(2026, 11, 1, tzinfo=timezone.utc)
-    for role in LineBindingSubjectType:
-        if reviewed:
-            snapshot = SimpleNamespace(status=LineReviewStatus.APPROVED, subject_type=role, line_user_id=LineUserId("U" + role.value))
-            command = SimpleNamespace(request_id=LineReviewRequestId(1), idempotency_key=SimpleNamespace(value="review-" + role.value), correlation_id=CorrelationId("review-copy"))
-            _enqueue_decision_message(unit, snapshot, command, now)
-        else:
-            result = LineIdentityApplyResult(LineIdentityApplyStatus.BOUND, LineUserId("U" + role.value), role, "1")
-            _enqueue_result_message(unit, result, CorrelationId("identity-copy"), now)
-    assert [json.loads(task.payload_json)["text"] for task in tasks] == list(texts.values())
-    frozen = tasks[0].payload_json
-    next(t for t in definition["templates"] if t["id"] == IDENTITY_SUCCESS_TEMPLATES["customer"])["content"] = "新的客戶文案"
-    assert tasks[0].payload_json == frozen
-    if not reviewed:
-        result = LineIdentityApplyResult(LineIdentityApplyStatus.BOUND, LineUserId("Ucustomer"), LineBindingSubjectType.CUSTOMER, "1")
-        _enqueue_result_message(unit, result, CorrelationId("identity-copy-replay"), now)
-        assert len(tasks) == 3
 
 
 def test_card_copy_handles_multiple_profiles_without_overwriting_data_or_actions():

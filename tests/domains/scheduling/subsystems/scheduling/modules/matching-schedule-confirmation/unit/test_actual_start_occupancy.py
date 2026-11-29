@@ -1,5 +1,6 @@
 """Orders actual-start facts determine cross-case scheduling occupancy in the current UoW."""
 
+from dataclasses import replace
 from datetime import date, time
 from types import SimpleNamespace
 
@@ -7,12 +8,16 @@ import pytest
 
 from domains.orders.terms import ServiceTimeTerms
 from domains.scheduling.assignment_plan import first_shift_conflict
+from domains.scheduling.generation import AssignmentCandidate
 from infrastructure.mysql.scheduling_occupancy_facts import historical_reservation_occupancy, load_occupancy_snapshot
 
 
 DAY = date(2026, 11, 23)
 TERMS = ServiceTimeTerms(time(8), time(12), 0)
-ASSIGNMENTS = (SimpleNamespace(staff_id=7, service_dates=(DAY,)),)
+ASSIGNMENTS = (AssignmentCandidate(
+    candidate_key="assignment:1", source_assignment_id=None, staff_id=7, sequence=1,
+    assigned_start_date=DAY, assigned_end_date=DAY, service_dates=(DAY,), actual_hours=4,
+),)
 
 
 class _Cursor:
@@ -100,7 +105,9 @@ def test_historical_last_day_cross_midnight_shift_retains_next_day_overlap():
         "service_end_time": time(9), "service_end_day_offset": 1,
     }, DAY)
     next_day = date(2026, 11, 24)
-    assignments = (SimpleNamespace(staff_id=7, service_dates=(next_day,)),)
+    assignments = (replace(
+        ASSIGNMENTS[0], assigned_start_date=next_day, assigned_end_date=next_day, service_dates=(next_day,),
+    ),)
     assert first_shift_conflict("CURRENT", TERMS, assignments, (occupied,)) is occupied
 
 

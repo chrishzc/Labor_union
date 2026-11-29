@@ -630,6 +630,19 @@ class MySqlLineIdentityReviewRepository:
             row = optional_row(cursor.fetchone())
         return None if row is None else _review_snapshot(row)
 
+    def latest_status_for_user(
+        self, line_user_id: LineUserId, subject_type: LineBindingSubjectType,
+    ) -> LineReviewStatus | None:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT review_status FROM line_review_requests "
+                "WHERE line_user_id = %s AND BINARY line_user_id = BINARY %s AND subject_type = %s "
+                "ORDER BY id DESC LIMIT 1",
+                (line_user_id.value, line_user_id.value, subject_type.value),
+            )
+            row = optional_row(cursor.fetchone())
+        return None if row is None else LineReviewStatus(row["review_status"])
+
     def delete_pending(self, request_id: LineReviewRequestId, version: ExpectedVersion) -> None:
         with self._connection.cursor() as cursor:
             try:

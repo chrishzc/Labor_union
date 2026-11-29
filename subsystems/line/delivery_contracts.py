@@ -55,6 +55,8 @@ CANDIDATE_INFORMATION_DELIVERY_SOURCES = frozenset({
 
 def retired_delivery_reason(request: LineDeliveryRequest) -> str | None:
     source = request.source_aggregate_type
+    if source in {"line_identity", "line_review_request", "provisional_registration"}:
+        return "liff_completion_push_retired"
     if source in RETIRED_CONTRACT_DELIVERY_SOURCES:
         return 'contract_document_delivery_retired' if source == 'contract_document_version' else 'contract_signing_reminder_retired'
     if source in RETIRED_PAYMENT_RECEIPT_DELIVERY_SOURCES:
@@ -94,8 +96,14 @@ def customer_service_delivery_retired(request: LineDeliveryRequest) -> bool:
     if key.startswith((
         "service-handoff-reply:", "service-help:complaint-empathy:", "service-help:ticket:",
         "service-help:profile_update:", "service-help:order-update:",
-        "feedback-unresolved:", "knowledge-feedback-ack:",
+        "feedback-resolved:", "feedback-unresolved:", "knowledge-feedback-ack:",
         "deposit-assistance:", "payment-assistance:",
+    )):
+        return True
+    if request.source_aggregate_type == "line_webhook_event" and key.startswith((
+        "service-help:profile-update-form:",
+        "service-help:service_progress:",
+        "service-help:retired-ai-action:",
     )):
         return True
     if key.startswith("group-helper:") and key.endswith((":staff-assistance-ack", ":staff-assistance-closed")):

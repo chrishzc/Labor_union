@@ -198,6 +198,40 @@ def test_redaction_failure_rolls_back_attempt_delete_intent_payload_and_receipt(
     assert connection.db.execute('SELECT payload_snapshot FROM line_delivery_tasks').fetchone()[0]==request.payload_json
 
 
+def test_six_month_retention_preserves_recent_content_and_drops_candidate_comparison(connection):
+    cutoff = delivery_retention_cutoff(NOW)
+    candidate, request = seed(connection, key='old-candidate', source_aggregate_type='candidate_matching_willingness_card')
+    pictures = [{'document':{'reference':str(index)}, 'url':'private-image-link'} for index in range(3)]
+    original = json.dumps({'type':'flex','altText':'full message','_table_documents':pictures})
+    connection.db.execute('UPDATE line_delivery_tasks SET payload_snapshot=? WHERE id=?',
+                          (original,candidate.value))
+    recent, recent_request = seed(connection, key='recent-sent',
+        updated_at_utc=(NOW-timedelta(days=8)).replace(tzinfo=None).isoformat(sep=' '))
+    waiting, _ = seed(connection, key='old-waiting', processing_status='retryable_failed')
+    boundary, _ = seed(connection, key='cutoff-boundary', updated_at_utc=cutoff.replace(tzinfo=None).isoformat(sep=' '))
+
+    app = LineDeliveryRetentionApplication(lambda:Unit(connection),lambda:NOW,'synthetic-worker')
+    assert app.run_once()==1
+    compacted = connection.db.execute('SELECT payload_snapshot,payload_fingerprint FROM line_delivery_tasks WHERE id=?',
+                                     (candidate.value,)).fetchone()
+    assert json.loads(compacted[0]) == {'_retention_expired': True}
+    assert compacted[1] == request.fingerprint.value
+    for task in (recent, waiting, boundary):
+        assert connection.db.execute('SELECT COUNT(*) FROM line_delivery_attempt_events WHERE task_id=?',
+                                     (task.value,)).fetchone()[0] == 1
+    snapshot = json.loads(connection.db.execute('SELECT result_snapshot FROM line_command_receipts').fetchone()[0])
+    stored_recent = connection.db.execute('SELECT payload_snapshot FROM line_delivery_tasks WHERE id=?', (recent.value,)).fetchone()
+    assert stored_recent[0] == recent_request.payload_json
+    assert datetime.fromisoformat(snapshot['cutoff']) == cutoff.replace(tzinfo=None)
+    assert app.run_once() == 0
+
+    legacy_payload = json.dumps({'_retention_expired': True, '_table_documents': pictures})
+    connection.db.execute('UPDATE line_delivery_tasks SET payload_snapshot=? WHERE id=?',
+                          (legacy_payload, candidate.value))
+    with pytest.raises(LookupError, match='table image not found'):
+        MySqlLineDeliveryTaskRepository(connection).table_image_document('old-candidate', 0)
+
+
 @pytest.mark.parametrize('change',[
     "UPDATE line_notification_intents SET intent_status='scheduled'",
     "UPDATE line_delivery_tasks SET completed_attempts=2",

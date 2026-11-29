@@ -24,7 +24,7 @@ import {financeMoney} from './FinanceReceiptsWorkspace';
 import {useUnsavedChanges,useUnsavedNavigation} from './UnsavedChanges';
 import {ApiHttpError} from '../api/shared/typed_errors';
 import {FinanceSubsidyPlanForm,FinanceCaseBankMemos,subsidyPlanLabels,subsidyPlanTargets} from './FinanceSubsidyPlanForm';
-import {FinanceCaseNotice,lastNotification,notificationTime,notificationStatus} from './FinanceCaseNotice';
+import {FinanceCaseNotice,lastNotification,notificationTime,notificationStatus,type SubmittedNoticeTask} from './FinanceCaseNotice';
 import {CaseManualSupplementWorkbench} from './CaseManualSupplementWorkbench';
 import { HistoricalPayableLookup } from './HistoricalPayableReview';
 import type { HistoricalPayableAuditItem } from '../api/accounts_payable/accounts_payable_query_schemas';
@@ -582,6 +582,7 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
 export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,initialNoticeStage,onIdentity,bankReconciliation,onPayableReview,reviewObligation,settlementFocus,onOpenGovernmentList}: {initialCase?:string;embedded?:boolean;onChanged?:()=>void;initialNoticeStage?:Stage;onIdentity?:(caseNo:string,name:string)=>void;onBank?:()=>void;onSubsidy?:(caseNo:string)=>void;onLegacy?:(caseNo:string)=>void;bankReconciliation?:{row:FinanceBankTransaction;onPosted:()=>void;onBusyChange:(busy:boolean)=>void;onViewCase?:()=>void;externalPurposeReview?:boolean;previewRefundOnMount?:boolean};onPayableReview?:(item:HistoricalPayableAuditItem)=>void;reviewObligation?:string;settlementFocus?:'client_settlement'|'staff_payout';onOpenGovernmentList?:()=>void}){
  const {requestLeave}=useUnsavedNavigation();
  const[state,setState]=useState<{caseNo:string;data?:CaseAccounting;order?:OrderDetail;notices?:CasePaymentReminder[];registry?:ClientRegistryDetail;accountView?:CaseVirtualAccountView;pricing?:CasePricing;error?:string;noticeError?:boolean;loading?:boolean}>({caseNo:initialCase,loading:true});
+ const noticeReadbackRevision = useRef(0);
  const[recoveries,setRecoveries]=useState<StaffRecoveryView|null>(null);
  const[recoveryError,setRecoveryError]=useState(false);
  const[recoveryTarget,setRecoveryTarget]=useState<{staffId:number;identity:string}|null>(null);
@@ -590,6 +591,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
  const isSubsidyRefundReview = bankReconciliation?.row.classification_type === 'client_subsidy_return' && !showFullCase;
  const[paramsDrawerOpen,setParamsDrawerOpen]=useState(false);
  const[revision,setRevision]=useState(0),[view,setView]=useState<Stage|'plan'|null>(initialNoticeStage??null);
+ const [submittedNotices, setSubmittedNotices] = useState<ReadonlyMap<string, SubmittedNoticeTask>>(() => new Map());
  useEffect(()=>{const controller=new AbortController();setRecoveries(null);setRecoveryError(false);setRecoveryTarget(null);if(initialCase&&!isSubsidyRefundReview)void differenceResolutionClient.staff(initialCase,controller.signal).then(value=>{if(!controller.signal.aborted&&value.case_no===initialCase)setRecoveries(value);}).catch(()=>{if(!controller.signal.aborted)setRecoveryError(true);});return()=>controller.abort();},[initialCase,isSubsidyRefundReview,revision]);
  const[showSupplement,setShowSupplement]=useState(false);
  const[reconciliationBusy,setReconciliationBusy]=useState(false);
@@ -619,7 +621,42 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
  },[initialCase,bankReconciliation?.row.row_id,revision]);
  const[copied,setCopied]=useState(false);
  const section=useRef<HTMLElement>(null),returnScroll=useRef(0),returnFocus=useRef<HTMLElement|null>(null);
- useEffect(()=>{const controller=new AbortController();setState(old=>old.caseNo===initialCase?{...old,loading:true,error:undefined}:{caseNo:initialCase,loading:true});if(!initialCase)return()=>controller.abort();void Promise.allSettled([financeAccountingClient.query(initialCase,controller.signal),ordersQueryClient.getOrderDetail(initialCase,{signal:controller.signal}),paymentOverdueReminderClient.case(initialCase,controller.signal),clientRegistryClient.query(initialCase,controller.signal,true),caseVirtualAccountClient.query(initialCase,controller.signal),accountingPricingClient.queryCase(initialCase)]).then(([accounting,order,notices,registry,accountView,pricing])=>{if(controller.signal.aborted)return;if(accounting.status==='rejected'){const status=accounting.reason instanceof ApiHttpError?accounting.reason.status:0;setState({caseNo:initialCase,error:status===404?'找不到此案件，請確認案件編號。':status===401?'登入已失效，請重新登入後查詢。':status===403?'目前沒有查閱帳務的權限。':'帳務資料暫時無法取得，請稍後重新查詢。'});return;}setState({caseNo:initialCase,data:accounting.value,order:order.status==='fulfilled'?order.value:undefined,notices:notices.status==='fulfilled'?notices.value:undefined,registry:registry.status==='fulfilled'?registry.value:undefined,accountView:accountView.status==='fulfilled'?accountView.value:undefined,pricing:pricing.status==='fulfilled'?pricing.value:undefined,noticeError:notices.status==='rejected',loading:false});});return()=>controller.abort();},[initialCase,revision]);
+ useEffect(() => {
+  const controller = new AbortController();
+  const noticeRevisionAtStart = noticeReadbackRevision.current;
+  setState(old => old.caseNo === initialCase ? { ...old, loading: true, error: undefined } : { caseNo: initialCase, loading: true });
+  if (initialCase) void Promise.allSettled([
+   financeAccountingClient.query(initialCase, controller.signal),
+   ordersQueryClient.getOrderDetail(initialCase, { signal: controller.signal }),
+   paymentOverdueReminderClient.case(initialCase, controller.signal),
+   clientRegistryClient.query(initialCase, controller.signal, true),
+   caseVirtualAccountClient.query(initialCase, controller.signal),
+   accountingPricingClient.queryCase(initialCase),
+  ]).then(([accounting, order, notices, registry, accountView, pricing]) => {
+   if (controller.signal.aborted) return;
+   if (accounting.status === 'rejected') {
+    const status = accounting.reason instanceof ApiHttpError ? accounting.reason.status : 0;
+    setState({ caseNo: initialCase, error: status===404?'找不到此案件，請確認案件編號。':status===401?'登入已失效，請重新登入後查詢。':status===403?'目前沒有查閱帳務的權限。':'帳務資料暫時無法取得，請稍後重新查詢。' });
+    return;
+   }
+   const readbackCompleted = noticeRevisionAtStart !== noticeReadbackRevision.current;
+   setState(old => {
+    const keepReadback = readbackCompleted && old.caseNo === initialCase;
+    return {
+     caseNo: initialCase,
+     data: accounting.value,
+     order: order.status === 'fulfilled' ? order.value : undefined,
+     notices: keepReadback ? old.notices : notices.status === 'fulfilled' ? notices.value : undefined,
+     registry: registry.status === 'fulfilled' ? registry.value : undefined,
+     accountView: accountView.status === 'fulfilled' ? accountView.value : undefined,
+     pricing: pricing.status === 'fulfilled' ? pricing.value : undefined,
+     noticeError: keepReadback ? old.noticeError : notices.status === 'rejected',
+     loading: false,
+    };
+   });
+  });
+  return () => controller.abort();
+ }, [initialCase, revision]);
  useLayoutEffect(()=>{if(view!==null){section.current?.querySelector<HTMLElement>('.finance-case-subview h3')?.focus();return;}if(view===null&&returnFocus.current){const body=section.current?.closest('.drawer-body');if(body)body.scrollTop=returnScroll.current;const trigger=returnFocus.current;const target=trigger.isConnected?trigger:section.current?.querySelector('summary');target?.focus({preventScroll:true});returnFocus.current=null;}},[view,!!state.data]);
  useEffect(()=>{if(state.caseNo===initialCase&&state.data)onIdentity?.(initialCase,state.data.client_name);},[initialCase,state.caseNo,state.data,onIdentity]);
  const caseLoaded = state.caseNo === initialCase && state.data !== undefined;
@@ -628,10 +665,24 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
    section.current?.querySelector<HTMLElement>(`[data-settlement-focus="${settlementFocus}"]`)?.focus();
  }, [caseLoaded, initialCase, settlementFocus]);
  function refresh(){setRevision(v=>v+1);onChanged?.();}
+ function applyNoticeReadback(notices: CasePaymentReminder[]): void {
+  noticeReadbackRevision.current += 1;
+  setState(old => old.caseNo === initialCase ? { ...old, notices, noticeError: false } : old);
+ }
+ function updateSubmittedNotice(key: string, task: SubmittedNoticeTask | null): void {
+  setSubmittedNotices(previous => {
+   const next = new Map(previous);
+   if (task) next.set(key, task);
+   else next.delete(key);
+   return next;
+  });
+ }
  function open(next:Stage|'plan'){returnFocus.current=document.activeElement instanceof HTMLElement?document.activeElement:null;returnScroll.current=section.current?.closest('.drawer-body')?.scrollTop??0;requestLeave(()=>setView(next));}
  function back(){requestLeave(()=>setView(null));}
  function copyVirtual(val:string){if(!val)return;if(typeof navigator!=='undefined'&&navigator.clipboard){void navigator.clipboard.writeText(val).then(()=>{setCopied(true);setTimeout(()=>setCopied(false),2000);});}}
  const data=state.caseNo===initialCase?state.data:undefined;
+ const activeNotice = view && view !== 'plan' ? state.notices?.find(row => row.payment_stage === view) : undefined;
+ const noticeKey = `${initialCase}:${view}`;
  const today=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Taipei',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
  if(!initialCase)return <p>請從案件清單選擇案件。</p>;
  const planEvent = data?.subsidy_plan?.events.at(-1);
@@ -1205,7 +1256,12 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
   {onOpenGovernmentList && <button type="button" className="finance-btn-link" disabled={accountingBusy}
     onClick={onOpenGovernmentList}>前往政府補助清單</button>}
  </div></details>
- </div>{view==='plan'&&data.subsidy_plan&&<FinanceSubsidyPlanForm key={initialCase} caseNo={initialCase} source={data.subsidy_plan} subsidyAmount={data.subsidy_ntd} bankMemos={data.bank_memos??[]} arrangement={data.arrangement} canConfirmDirect={data.can_confirm_direct === true} onBack={back} onSaved={()=>{setView(null);refresh();}}/>}{view&&view!=='plan'&&(state.notices?.find(row=>row.payment_stage===view)?<FinanceCaseNotice key={initialCase+view} item={state.notices.find(row=>row.payment_stage===view)!} onBack={back} onChanged={refresh}/>:<div><p>本期通知來源待確認。</p><button onClick={back}>返回案件</button></div>)}</>}
+ </div>{view==='plan'&&data.subsidy_plan&&<FinanceSubsidyPlanForm key={initialCase} caseNo={initialCase} source={data.subsidy_plan} subsidyAmount={data.subsidy_ntd} bankMemos={data.bank_memos??[]} arrangement={data.arrangement} canConfirmDirect={data.can_confirm_direct === true} onBack={back} onSaved={()=>{setView(null);refresh();}}/>}
+ {view && view !== 'plan' && (activeNotice ? <FinanceCaseNotice
+  key={noticeKey} item={activeNotice} onBack={back} onChanged={()=>onChanged?.()} onReadback={applyNoticeReadback}
+  submittedTask={submittedNotices.get(noticeKey) ?? null} onSubmittedTaskChange={task => updateSubmittedNotice(noticeKey, task)}
+ /> : <div><p>本期通知來源待確認。</p><button onClick={back}>返回案件</button></div>)}
+ </>}
  {data && paramsDrawerOpen && (
    <AccountingParametersDrawer
      key={initialCase}

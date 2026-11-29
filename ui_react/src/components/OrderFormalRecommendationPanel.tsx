@@ -163,10 +163,12 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
     || formalManualResponse?.status === 'outcome_unknown'
     || formalManualResponse?.status === 'observation_failed'
     || formalManualResponse?.status === 'observing';
+  const formalPlanCreationNeedsReadback = formalPlanCreation?.status === 'observation_failed'
+    || formalPlanCreation?.status === 'observing';
+  const formalPlanCreationReading = busy && formalPlanCreationNeedsReadback && formalPlanCreation.error === null;
   const formalPlanCreationProtected = formalPlanCreation?.status === 'applying'
     || formalPlanCreation?.status === 'outcome_unknown'
-    || formalPlanCreation?.status === 'observation_failed'
-    || formalPlanCreation?.status === 'observing';
+    || formalPlanCreationNeedsReadback;
   const submittedManualKind = formalManualProtected ? formalManualResponse?.command.kind : undefined;
   const hasDraft = (submittedManualKind !== 'willingness' && (willingnessChoice !== '' || willingnessReason.trim().length > 0))
     || (submittedManualKind !== 'customer_decision' && decisionReason.trim().length > 0)
@@ -839,7 +841,7 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
           </button>
         </section>
       )}
-      {(formalPlanCreation?.status === 'observation_failed' || formalPlanCreation?.status === 'observing') && (
+      {formalPlanCreationNeedsReadback && !formalPlanCreationReading && (
         <section aria-label="正式媒合方案建立回讀失敗" className="formal-recommendation-next">
           <p role="alert">方案已建立，請重新讀取最新狀態。</p>
           {formalPlanCreation.error && <p role="alert">原因：{formalPlanCreation.error}</p>}
@@ -848,7 +850,7 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
           </button>
         </section>
       )}
-      {busy && <p role="status">正式媒合操作／回讀中…</p>}
+      {busy && <p role="status">{formalPlanCreationReading ? '正在讀取推薦進度…' : '正式媒合操作／回讀中…'}</p>}
       {notice && <p role="status">{notice}</p>}
       {error && !formalPlanCreation?.error && <p role="alert">{error}</p>}
     </section>

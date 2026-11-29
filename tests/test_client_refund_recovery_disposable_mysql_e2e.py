@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import os
-from uuid import uuid4
 
 import pytest
+
+from subsystems.client_finance.virtual_account_resolution import build_client_virtual_account
 
 
 DATABASE = os.getenv("LABOR_UNION_TEST_MYSQL_DATABASE")
@@ -17,7 +18,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_refund_requires_exact_settlement_unless_the_operator_confirms_recovery():
-    case_no = f"CFR-{uuid4().hex[:16]}"
+    case_no = "116000322"
     first_row_id, second_row_id = _seed_refund_roots(case_no)
     application, connection = _application()
     try:
@@ -166,13 +167,15 @@ def _seed_refund_roots(case_no: str) -> tuple[int, int]:
 
 def _insert_refund_bank_row(cursor, case_no: str, amount: int, suffix: str) -> int:
     digest = hashlib.sha256(f"{case_no}:{suffix}".encode()).hexdigest()
+    virtual_account = build_client_virtual_account(case_no)
+    assert virtual_account is not None
     cursor.execute(
         "INSERT INTO finance_import_rows("
-        "dedup_fingerprint,format_id,transaction_date,debit,credit,direction,currency,"
-        "bank_references,warnings,raw_payload,classification_type,resolved_counterparty_account) "
-        "VALUES (%s,'taishin','2026-08-01',%s,NULL,'outgoing','TWD',"
-        "JSON_OBJECT(),JSON_ARRAY(),JSON_OBJECT(),'client_refund','test-client-refund-account')",
-        (digest, amount),
+        "dedup_fingerprint,format_id,transaction_date,debit,credit,direction,currency,memo,"
+        "bank_references,warnings,raw_payload,classification_type) "
+        "VALUES (%s,'sinopac','2026-08-01',%s,NULL,'outgoing','TWD',%s,"
+        "JSON_OBJECT(),JSON_ARRAY(),JSON_OBJECT(),'client_refund')",
+        (digest, amount, f"HC{virtual_account[-6:]}雇主退款"),
     )
     return int(cursor.lastrowid)
 

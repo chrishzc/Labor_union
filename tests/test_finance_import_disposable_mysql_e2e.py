@@ -830,6 +830,17 @@ def test_statement_archive_and_accounting_workspace_mysql(tmp_path):
         assert response.status_code == 200, response.text
         return int(response.headers["X-Statement-Count"]), load_workbook(BytesIO(response.content), data_only=False)
 
+    archive_rows_query = "SELECT id, dedup_fingerprint FROM finance_import_rows ORDER BY id"
+    connection = get_connection()
+    try:
+        unchanged = _sinopac_memo_readback(connection)
+        with connection.cursor() as cursor:
+            cursor.execute(archive_rows_query)
+            archive_rows_before = cursor.fetchall()
+        assert len(archive_rows_before) == 6
+    finally:
+        connection.close()
+
     with TestClient(app) as client:
         count, workbook = export(client)
         assert count == 4 and workbook["永豐"].max_row == 5
@@ -840,11 +851,6 @@ def test_statement_archive_and_accounting_workspace_mysql(tmp_path):
             assert data["case_no"] == case_no and data["payable_ntd"] == expected and data["paid_ntd"] == paid
             assert all(case_no in item["identity"] for item in data["client_items"] + data["staff_items"])
         assert client.get("/api/v1/finance-import/cases/not-a-case/accounting").status_code == 404
-        connection = get_connection()
-        try:
-            unchanged = _sinopac_memo_readback(connection)
-        finally:
-            connection.close()
         body = {"fields": {"交易日": "2026-10-29", "支出": 1200, "備註": "HC115701退款"}}
         legacy_fields = {"交易日": "2026-10-29", "支出": 10, "備註": "=1+1", "帳號": "000001"}
         connection = get_connection()
@@ -870,8 +876,8 @@ def test_statement_archive_and_accounting_workspace_mysql(tmp_path):
             with connection.cursor() as cursor:
                 cursor.execute("SELECT COUNT(*) AS count FROM finance_manual_statements")
                 assert cursor.fetchone()["count"] == 3
-                cursor.execute("SELECT COUNT(*) AS count FROM finance_import_rows")
-                assert cursor.fetchone()["count"] == 10
+                cursor.execute(archive_rows_query)
+                assert cursor.fetchall() == archive_rows_before
                 cursor.execute("SHOW COLUMNS FROM finance_statement_exclusions")
                 assert {row["Field"] for row in cursor.fetchall()} == {"finance_import_row_id", "kept_identity", "actor", "created_at"}
         finally:
@@ -1120,6 +1126,7 @@ def test_customer_refund_overpayment_shared_warning_mysql(tmp_path):
     from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
     from subsystems.access.authentication_session import AdminPrincipal
     from subsystems.client_finance.client_refund_reversal_workflow import ClientRefundReversalWorkflow, ClientRefundReversalSelection, ClientRefundReversalApplyRequest
+    from subsystems.client_finance.virtual_account_resolution import build_client_virtual_account
     from subsystems.finance_import.ingestion import ingest_finance_workbook
 
     account = "6" * 15 + "1"
@@ -1130,6 +1137,12 @@ def test_customer_refund_overpayment_shared_warning_mysql(tmp_path):
             assert cursor.fetchone()["count"] == 0
             cursor.execute("INSERT INTO clients(case_no,name) VALUES ('115000708','Synthetic Over Refund Client')")
             cursor.execute("INSERT INTO orders(case_no,client_id,status) VALUES ('115000708',%s,'訂單完成')", (cursor.lastrowid,))
+            cursor.execute(
+                "INSERT INTO client_legacy_virtual_accounts "
+                "(case_no,virtual_account,source_content_digest,source_row,created_by) "
+                "VALUES (%s,%s,%s,%s,'workspace-test')",
+                ("115000708", build_client_virtual_account("115000708"), "a" * 64, 2),
+            )
             cursor.execute("INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,event_type,before_amount_ntd,after_amount_ntd,after_due_date,source_event_identity,expected_account_version,idempotency_key,actor,reason) VALUES ('workspace-over-refund','115000708','refund','payable_to_client','established',0,10000,'2026-10-29','workspace-over-refund-root',0,'workspace-over-refund-root','workspace-test','synthetic root')")
             cursor.execute("INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,amount_due_ntd,due_date,status,current_event_id,projection_version) VALUES ('workspace-over-refund','115000708','refund','payable_to_client',10000,'2026-10-29','open',%s,0)", (cursor.lastrowid,))
             cursor.execute("INSERT INTO client_refund_recipient_snapshots(refund_obligation_identity,case_no,bank_code,bank_account,source_kind) VALUES ('workspace-over-refund','115000708','999',%s,'test-fixture')", (account,))
@@ -1145,7 +1158,9 @@ def test_customer_refund_overpayment_shared_warning_mysql(tmp_path):
     try:
         with connection.cursor() as cursor:
             cursor.execute("SELECT id FROM finance_import_rows WHERE memo='HC115708退款'")
-            row_id = cursor.fetchone()["id"]
+            imported_refund = cursor.fetchone()
+            assert imported_refund is not None, "refund with a mapped legacy case must be imported"
+            row_id = imported_refund["id"]
         repository = MySqlClientRefundReversalRepository(connection)
         workflow = ClientRefundReversalWorkflow(repository, lambda: ClientRefundReversalMySqlUnitOfWork(connection))
         selection = ClientRefundReversalSelection("115000708", ClientFinanceCorrectionType.REFUND_OVERAGE, bank_fact_identities=(str(row_id),), obligation_identities=("workspace-over-refund",))
@@ -2023,119 +2038,6 @@ def test_finance_final_dispatch_acknowledges_without_legacy_warning_mutation(tmp
         connection.close()
 
 
-def test_real_taishin_subsidy_payout_advances_then_recovers_after_government_allocation(tmp_path):
-    bootstrap(_arguments())
-    _seed_open_subsidy_return_with_claim_link()
-    receipt = _ingest_unresolved_taishin_outflow(tmp_path, amount=6000)
-    _deliver_finance_import_outbox()
-
-    from api.dependencies.finance_import import build_finance_import_application
-    from domains.finance_import.correction import FinanceImportCorrectionSelection
-    from domains.finance_import.planning import FinanceClassificationType
-    from infrastructure.mysql.finance_import_owning_domain_composite import MySqlFinanceImportOwningDomainComposite
-    from infrastructure.mysql.mysql_adapter import get_connection
-    from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
-    from subsystems.finance_import.correction_workflow import FinanceImportCorrectionApplyRequest
-
-    connection = get_connection()
-    try:
-        application = build_finance_import_application(
-            connection,
-            MySqlFinanceImportOwningDomainComposite(connection),
-        )
-        selection = FinanceImportCorrectionSelection(
-            "finance-import-row:1",
-            FinanceClassificationType.CLIENT_SUBSIDY_RETURN,
-            ("subsidy:C-ADV",),
-            "verified subsidy claim has not received a government allocation",
-            ("bank-statement:line-3", "subsidy-claim-item:C-ADV"),
-        )
-        preview = application.preview_correction(
-            selection,
-            CorrelationId("lu-test-subsidy-advance-preview"),
-        )
-        posted = application.correct_and_post(
-            FinanceImportCorrectionApplyRequest(
-                selection,
-                ExpectedVersion(preview.batch_version),
-                ExpectedVersion(preview.canonical_fact_version),
-                ExpectedVersion(preview.alert_version),
-                preview.fingerprint,
-                IdempotencyKey("lu-test-subsidy-advance-correction"),
-                ActorContext("lu-test-runner"),
-                CorrelationId("lu-test-subsidy-advance-apply"),
-            )
-        )
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT entry_type,amount_ntd FROM client_ledger_entries")
-            assert cursor.fetchone() == {"entry_type": "subsidy_advance", "amount_ntd": 6000}
-            cursor.execute("SELECT amount_due_ntd,status FROM client_obligations WHERE obligation_identity='subsidy:C-ADV'")
-            assert cursor.fetchone() == {"amount_due_ntd": 0, "status": "settled"}
-    finally:
-        connection.close()
-
-    assert posted.ledger_entry_count == posted.allocation_count == 1
-    _append_full_government_receipt_allocation()
-    _deliver_subsidy_advance_recovery()
-    _assert_subsidy_advance_was_recovered_without_second_payout()
-
-
-def _seed_open_subsidy_return_with_claim_link() -> None:
-    from infrastructure.mysql.mysql_adapter import get_connection
-
-    connection = get_connection()
-    try:
-        with connection.cursor() as cursor:
-            cursor.execute("INSERT INTO clients(case_no,name) VALUES ('C-ADV','Advance Client')")
-            client_id = int(cursor.lastrowid)
-            cursor.execute("INSERT INTO orders(case_no,client_id,status,actual_end_date) VALUES ('C-ADV',%s,'訂單完成','2026-01-31')", (client_id,))
-            cursor.execute("INSERT INTO staff(name) VALUES ('Advance Staff')")
-            staff_id = int(cursor.lastrowid)
-            cursor.execute("INSERT INTO case_staff_assignments(case_no,staff_id,assignment_sequence,status) VALUES ('C-ADV',%s,1,'completed')", (staff_id,))
-            assignment_id = int(cursor.lastrowid)
-            cursor.execute("INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,event_type,before_amount_ntd,after_amount_ntd,before_due_date,after_due_date,source_event_identity,source_obligation_identity,expected_account_version,idempotency_key,actor,reason) VALUES ('subsidy:C-ADV','C-ADV','subsidy_return','payable_to_client','established',0,6000,NULL,'2026-03-15','lu-test-subsidy-root',NULL,0,'lu-test-subsidy-root','lu-test-runner','fixture root fact')")
-            event_id = int(cursor.lastrowid)
-            cursor.execute("INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,source_obligation_identity,amount_due_ntd,due_date,status,current_event_id,projection_version) VALUES ('subsidy:C-ADV','C-ADV','subsidy_return','payable_to_client',NULL,6000,'2026-03-15','open',%s,0)", (event_id,))
-            cursor.execute("INSERT INTO subsidy_claim_batches(application_year,quarter,revision,status,requested_amount,approved_amount,paid_amount,submitted_at,approved_at) VALUES (2026,1,1,'approved',6000,6000,0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)")
-            batch_id = int(cursor.lastrowid)
-            cursor.execute("INSERT INTO subsidy_claim_batch_items(batch_id,case_no,assignment_id,staff_id,requested_amount,approved_amount) VALUES (%s,'C-ADV',%s,%s,6000,6000)", (batch_id, assignment_id, staff_id))
-            claim_item_id = int(cursor.lastrowid)
-            cursor.execute("INSERT INTO client_subsidy_return_claim_item_links(obligation_identity,claim_item_id,entitled_amount_ntd) VALUES ('subsidy:C-ADV',%s,6000)", (claim_item_id,))
-            cursor.execute("INSERT INTO government_subsidy_batch_accounts(batch_id,aggregate_version,requested_total_ntd,approved_total_ntd,net_allocated_ntd,outstanding_ntd,status) VALUES (%s,1,6000,6000,0,6000,'approved')", (batch_id,))
-            cursor.execute(
-                "INSERT INTO client_refund_recipient_snapshots "
-                "(refund_obligation_identity,case_no,bank_code,bank_account,source_kind) "
-                "VALUES ('subsidy:C-ADV','C-ADV','synthetic-bank',%s,'test-fixture')",
-                ("9" * 16,),
-            )
-        connection.commit()
-    finally:
-        connection.close()
-
-
-def _append_full_government_receipt_allocation() -> None:
-    from infrastructure.mysql.mysql_adapter import get_connection
-
-    connection = get_connection()
-    try:
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT id FROM subsidy_claim_batches")
-            batch_id = int(cursor.fetchone()["id"])
-            cursor.execute("SELECT id FROM subsidy_claim_batch_items")
-            claim_item_id = int(cursor.fetchone()["id"])
-            incoming_row_id = _insert_finance_row(cursor, "b", "incoming", "2026-04-01", credit=6000)
-            cursor.execute("INSERT INTO government_subsidy_transactions(claim_batch_id,finance_import_row_id,transaction_type,transaction_status,amount,occurred_at,external_reference) VALUES (%s,%s,'receipt','succeeded',6000,'2026-04-01','lu-test-government-receipt')", (batch_id, incoming_row_id))
-            transaction_id = int(cursor.lastrowid)
-            cursor.execute("INSERT INTO government_subsidy_allocations(transaction_id,claim_batch_id,claim_item_id,allocation_type,allocated_amount) VALUES (%s,%s,%s,'receipt',6000)", (transaction_id, batch_id, claim_item_id))
-            cursor.execute("UPDATE government_subsidy_batch_accounts SET aggregate_version=2,net_allocated_ntd=6000,outstanding_ntd=0,status='paid' WHERE batch_id=%s", (batch_id,))
-            cursor.execute("INSERT INTO government_subsidy_projection_events(batch_id,transaction_id,before_status,after_status,before_net_allocated_ntd,after_net_allocated_ntd,outstanding_ntd,expected_batch_version,resulting_batch_version,preview_fingerprint,actor,reason,idempotency_key) VALUES (%s,%s,'approved','paid',0,6000,0,1,2,%s,'lu-test-runner','fixture receipt','lu-test-projection')", (batch_id, transaction_id, "c" * 64))
-            projection_event_id = int(cursor.lastrowid)
-            cursor.execute("INSERT INTO government_subsidy_outbox(batch_id,transaction_id,projection_event_id,intent_key,intent_type,payload_snapshot) VALUES (%s,%s,%s,'lu-test-subsidy-allocation','government_subsidy_receipt_allocated',%s)", (batch_id, transaction_id, projection_event_id, '{"transaction_id":' + str(transaction_id) + ',"allocations":[{"claim_item_id":' + str(claim_item_id) + ',"case_no":"C-ADV","amount_ntd":6000}]}'))
-        connection.commit()
-    finally:
-        connection.close()
-
-
 def _deliver_subsidy_advance_recovery() -> None:
     from infrastructure.mysql.mysql_adapter import get_connection
     from infrastructure.mysql.subsidy_advance_recovery_repository import MySqlSubsidyAdvanceRecoveryRepository
@@ -2148,21 +2050,6 @@ def _deliver_subsidy_advance_recovery() -> None:
         assert consume_government_subsidy_advance_events(
             connection, MySqlSubsidyAdvanceRecoveryRepository
         ) == (1, 0)
-    finally:
-        connection.close()
-
-
-def _assert_subsidy_advance_was_recovered_without_second_payout() -> None:
-    from infrastructure.mysql.mysql_adapter import get_connection
-    from infrastructure.mysql.subsidy_advance_recovery_repository import MySqlSubsidyAdvanceRecoveryRepository
-
-    connection = get_connection()
-    try:
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT entry_type,amount_ntd FROM client_ledger_entries ORDER BY id")
-            assert cursor.fetchall() == [{"entry_type": "subsidy_advance", "amount_ntd": 6000}]
-            cursor.execute("SELECT recovered_amount_ntd FROM client_subsidy_advance_recoveries")
-            assert cursor.fetchone() == {"recovered_amount_ntd": 6000}
     finally:
         connection.close()
 

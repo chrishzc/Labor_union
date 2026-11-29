@@ -869,6 +869,11 @@ def test_faq_delete_guard_upgrade_preserves_1087_rows_and_reruns():
         os.environ["LABOR_UNION_TEST_MYSQL_USER"], os.environ["LABOR_UNION_TEST_MYSQL_PASSWORD"],
     )
     assert config.host == "127.0.0.1"
+    migration_config = DatabaseConfig(
+        config.host, config.port,
+        os.getenv("LABOR_UNION_TEST_MYSQL_MIGRATION_USER", config.user),
+        os.getenv("LABOR_UNION_TEST_MYSQL_MIGRATION_PASSWORD", config.password),
+    )
     sql = Path(__file__).resolve().parents[1] / "db/schema_parts/1088_faq_permanent_delete_guard.sql"
     descriptor = _canonical_artifact_descriptor(sql.name)
     actor = ActorContext(str(_seed_admin_users()["author"]))
@@ -885,7 +890,7 @@ def test_faq_delete_guard_upgrade_preserves_1087_rows_and_reruns():
         snapshot = _schema_snapshot(config, DATABASE)
         status = local_additive_descriptor_state(snapshot, descriptor, sql.name)
         if status == "absent":
-            with config.connect(DATABASE) as connection, connection.cursor() as cursor:
+            with migration_config.connect(DATABASE) as connection, connection.cursor() as cursor:
                 for statement in schema_statements_for_state(sql, status, snapshot):
                     cursor.execute(statement)
         else:

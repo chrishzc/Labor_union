@@ -893,10 +893,15 @@ def _load_payroll(cursor, order_row, assignment_rows, lock, *, allow_missing_pay
 
         "GROUP BY recovery.staff_id" + _lock_clause(lock), (case_no,),
     )
-    return replace(source, double_pay_dates=_enabled_holiday_dates(cursor, order_row, lock), recovery_balances=tuple(
+    recovery_balances = tuple(
         PayrollRecoveryBalance(int(row["staff_id"]), MoneyNTD(_integer_ntd(row["remaining_ntd"])))
         for row in cursor.fetchall()
-    ))
+    )
+    return replace(
+        source,
+        double_pay_dates=_enabled_holiday_dates(cursor, order_row, lock),
+        recovery_balances=recovery_balances,
+    )
 
 
 def _select_payroll_assignment_ancestry(cursor, case_no, assignments, lock):
