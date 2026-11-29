@@ -163,6 +163,11 @@ def test_no_passbook_non_citizen_approval_completes_and_replays_original_case(
         assert cursor.fetchone()["n"] == 1
         cursor.execute("SELECT COUNT(*) n FROM clients WHERE line_user_id=%s", (candidate.line_user_id,))
         assert cursor.fetchone()["n"] == 1
+        cursor.execute(
+            "SELECT COUNT(*) n FROM line_delivery_tasks WHERE source_aggregate_type=%s AND source_aggregate_identity=%s",
+            ("provisional_registration", str(item.registration_id)),
+        )
+        assert cursor.fetchone()["n"] == 0
 
 
 def test_downstream_failure_rolls_back_parent_roots_and_receipt(nc_database, monkeypatch):

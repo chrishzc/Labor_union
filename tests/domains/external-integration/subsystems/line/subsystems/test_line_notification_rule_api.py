@@ -804,44 +804,19 @@ def test_step5_group_helper_cards_and_copy_can_be_read_and_updated(monkeypatch) 
         assert refetched["content"] == updated
 
 
-def test_registration_approved_copy_can_be_edited_and_applied_to_delivery(monkeypatch):
-    import json
-    from types import SimpleNamespace
-    from infrastructure.mysql import provisional_registration_repository as repo_mod
-
-    client, application = _copy_client(monkeypatch)
+def test_registration_approval_templates_can_be_edited_and_read_back(monkeypatch) -> None:
+    client, _ = _copy_client(monkeypatch)
     revision = 7
-    custom = {}
     for key, text in (
         ("registration-approved-citizen", "自訂市民核准：{name}您好，請等候聯繫。"),
         ("registration-approved-non-citizen", "自訂非市民核准：{name}（{case_no}）完成。"),
     ):
-        get_res = client.get(f"/api/v1/line/notification-rules/{key}/message-template")
-        assert get_res.status_code == 200, get_res.text
-        put_res = client.put(
-            f"/api/v1/line/notification-rules/{key}/message-template",
-            json={"content": text, "expected_revision": revision},
-        )
-        assert put_res.status_code == 200, put_res.text
-        revision = put_res.json()["data"]["revision"]
-        custom[key] = put_res.json()["data"]["content"]
-
-    from subsystems.line.message_copy_catalog import render_copy_payload
-    templates_def = application.definitions[LineConfigurationKind.MESSAGE_TEMPLATES]
-    monkeypatch.setattr(
-        repo_mod,
-        "configured_message_payload",
-        lambda _conn, key, payload, variables=None: render_copy_payload(templates_def, key, payload, variables),
-    )
-
-    queued = []
-    repo = repo_mod.MySqlProvisionalRegistrationRepository.__new__(repo_mod.MySqlProvisionalRegistrationRepository)
-    repo._connection = object()
-    repo._now = lambda: __import__("datetime").datetime(2026, 6, 1, tzinfo=__import__("datetime").timezone.utc)
-    repo._delivery_tasks = SimpleNamespace(enqueue=lambda req: queued.append(req))
-    candidate = SimpleNamespace(line_user_id="U-reg-1", client_payload={"name": "林媽媽"})
-
-    repo._enqueue_confirmation(candidate, 10, approved=True, case_no=None)
-    repo._enqueue_confirmation(candidate, 11, approved=True, case_no="A115001")
-    assert json.loads(queued[0].payload_json)["text"] == "自訂市民核准：林媽媽您好，請等候聯繫。"
-    assert json.loads(queued[1].payload_json)["text"] == "自訂非市民核准：林媽媽（A115001）完成。"
+        endpoint = f"/api/v1/line/notification-rules/{key}/message-template"
+        original = client.get(endpoint)
+        assert original.status_code == 200, original.text
+        saved = client.put(endpoint, json={"content": text, "expected_revision": revision})
+        assert saved.status_code == 200, saved.text
+        revision = saved.json()["data"]["revision"]
+        refetched = client.get(endpoint)
+        assert refetched.status_code == 200, refetched.text
+        assert refetched.json()["data"]["content"] == text
