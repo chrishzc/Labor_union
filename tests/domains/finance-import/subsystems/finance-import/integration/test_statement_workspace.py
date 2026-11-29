@@ -503,6 +503,185 @@ def test_historical_completion_counts_open_customer_refund_recovery_after_comple
     assert closed_recovery.ongoing_completed is True
 
 
+def test_batched_client_receivables_keep_historical_recovery_in_ongoing_membership():
+    from domains.finance_import.statement_archive import accounting_workspace_ongoing_completed
+    from infrastructure.mysql.client_payments_query_repository import query_case_accounting_receivable_items_batch
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem
+
+    cases = ("CASE-OPEN", "CASE-CLOSED")
+    obligations = [
+        {
+            "case_no": case_no,
+            "obligation_identity": f"{stage}:{case_no}",
+            "obligation_type": stage,
+            "direction": "receivable_from_client",
+            "due_date": "2026-11-01",
+            "status": "open",
+            "amount_due_ntd": amount,
+            "projection_version": 1,
+            "after_amount_ntd": amount,
+            "source_event_identity": f"source:{stage}:{case_no}",
+            "account_version": 1,
+            "client_name": "Synthetic",
+            "confirmation_kind": None,
+            "amount_snapshot_ntd": None,
+            "historical_event": None,
+            "historical_payment_date": None,
+            "recognized_ntd": 0,
+        }
+        for case_no in cases
+        for stage, amount in (("deposit", 20), ("first", 40), ("second", 40))
+    ]
+    obligations.extend(
+        {
+            "case_no": case_no,
+            "obligation_identity": f"adjustment:{case_no}",
+            "obligation_type": "adjustment",
+            "direction": "receivable_from_client",
+            "due_date": "2026-11-01",
+            "status": "open",
+            "amount_due_ntd": 30,
+            "projection_version": 1,
+            "after_amount_ntd": 30,
+            "source_event_identity": f"source:adjustment:{case_no}",
+            "account_version": 1,
+            "client_name": "Synthetic",
+            "confirmation_kind": None,
+            "amount_snapshot_ntd": None,
+            "historical_event": None,
+            "historical_payment_date": None,
+            "recognized_ntd": 0,
+        }
+        for case_no in cases
+    )
+    allocations = [
+        {
+            "case_no": case_no,
+            "id": index,
+            "entry_type": "receipt",
+            "reversed_type": None,
+            "obligation_identity": f"{stage}:{case_no}",
+            "amount_ntd": amount,
+        }
+        for index, (case_no, stage, amount) in enumerate(
+            ((case_no, stage, amount) for case_no in cases for stage, amount in
+             (("deposit", 20), ("first", 40), ("second", 40))),
+            start=1,
+        )
+    ]
+    allocations.extend(
+        {
+            "case_no": case_no,
+            "id": len(allocations) + index,
+            "entry_type": "receipt",
+            "reversed_type": None,
+            "obligation_identity": f"adjustment:{case_no}",
+            "amount_ntd": 30,
+        }
+        for index, case_no in enumerate(cases, start=1)
+    )
+    recoveries = [
+        {
+            "case_no": case_no,
+            "recovery_identity": f"client-over-refund-recovery:{case_no}",
+            "projection_version": 3,
+            "status": "open" if case_no == "CASE-OPEN" else "recovered",
+            "original": 200,
+            "client_name": "Synthetic",
+            "collected": 150 if case_no == "CASE-OPEN" else 200,
+            "recognized": 0,
+        }
+        for case_no in cases
+    ]
+
+    class Cursor:
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def execute(self, sql, params):
+            case_scope = set(params)
+            if "FROM client_obligations o JOIN client_obligation_events" in sql:
+                self.rows = [
+                    row for row in obligations
+                    if row["case_no"] in case_scope and row["obligation_type"] == "adjustment"
+                ]
+            elif "FROM client_obligations o JOIN client_ledger_entries" in sql:
+                self.rows = [
+                    row for row in allocations
+                    if row["case_no"] in case_scope and row["obligation_identity"].startswith("adjustment:")
+                ]
+            elif "FROM client_receipt_overage_dispositions" in sql:
+                self.rows = []
+            elif "FROM client_over_refund_recoveries recovery" in sql and "AS original" in sql:
+                self.rows = [row for row in recoveries if row["case_no"] in case_scope]
+            else:
+                raise AssertionError(f"Unexpected bounded accounting query: {sql}")
+        def fetchall(self): return self.rows
+
+    class Connection:
+        def cursor(self): return Cursor()
+
+    projected = query_case_accounting_receivable_items_batch(Connection(), cases)
+
+    stage_items = {
+        case_no: tuple(
+            ClientAccountingItem(
+                f"{stage}:{case_no}", "receivable", stage, "Synthetic", amount, amount, True, "v1",
+                "2026-11-01", payment_stage=stage,
+            )
+            for stage, amount in (("deposit", 20), ("first", 40), ("second", 40))
+        )
+        for case_no in cases
+    }
+    open_items = (*stage_items["CASE-OPEN"], *projected["CASE-OPEN"])
+    closed_items = (*stage_items["CASE-CLOSED"], *projected["CASE-CLOSED"])
+    assert len(projected["CASE-OPEN"]) == len(projected["CASE-CLOSED"]) == 2
+    assert projected["CASE-OPEN"][0].obligation_type == "adjustment"
+    assert all(item.payment_stage is None for item in projected["CASE-OPEN"])
+    assert not {item.identity for item in stage_items["CASE-OPEN"]} & {
+        item.identity for item in projected["CASE-OPEN"]
+    }
+    assert all(item.remaining_ntd == 0 for item in stage_items["CASE-OPEN"] + stage_items["CASE-CLOSED"])
+    assert open_items[-1].remaining_ntd == 50
+    assert closed_items[-1].remaining_ntd == 0
+    assert accounting_workspace_ongoing_completed(
+        all(item.remaining_ntd == 0 for item in open_items),
+        direct_confirmed=False, scheme="split", saved_scheme="split",
+    ) is False
+    assert accounting_workspace_ongoing_completed(
+        all(item.remaining_ntd == 0 for item in closed_items),
+        direct_confirmed=False, scheme="split", saved_scheme="split",
+    ) is True
+
+
+def test_batched_client_receivable_query_skips_empty_scope_and_bounds_case_ids():
+    from infrastructure.mysql.client_payments_query_repository import query_case_accounting_receivable_items_batch
+
+    calls = []
+
+    class Cursor:
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def execute(self, sql, params):
+            calls.append((sql, params))
+        def fetchall(self): return []
+
+    class Connection:
+        def cursor(self): return Cursor()
+
+    connection = Connection()
+    assert query_case_accounting_receivable_items_batch(connection, ()) == {}
+    assert calls == []
+
+    cases = tuple(f"CASE-{index:03}" for index in range(101))
+    result = query_case_accounting_receivable_items_batch(connection, cases)
+
+    assert tuple(result) == cases
+    assert len(calls) == 8
+    # This bounds unique case IDs per SQL statement; it does not estimate rows scanned or database cost.
+    assert all(len(set(params)) <= 100 for _sql, params in calls)
+    assert [len(set(params)) for _sql, params in calls] == [100] * 4 + [1] * 4
+
+
 @pytest.mark.parametrize('with_bank,with_marker', [(False, False), (True, False), (True, True)])
 def test_case_get_projects_bank_and_historical_collections_to_strict_http_lists(with_bank, with_marker):
     from types import SimpleNamespace
