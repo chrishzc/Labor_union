@@ -17,6 +17,7 @@ const paymentSchema = z.object({case_no:z.string(),payment_stage:z.enum(['deposi
   projection_version:z.number().int(),obligation_event_id:z.number().int(),due_date:z.string(),remaining_amount_ntd:z.number().int()}).strict();
 const logSchema = z.object({case_no:z.string(),staff_id:z.number().int(),missing_from:z.string(),missing_through:z.string()}).strict();
 const itemSchema = z.object({id:z.string(),source:sourceSchema,group:groupSchema,title:z.string(),case_no:z.string().nullable(),
+  work_area:z.enum(['groups','scheduling','payments']).nullable().optional(),
   reference_id:z.number().int().nullable(),person:z.string(),summary:z.string(),reason:z.string(),time:z.string(),tag:z.string(),
   recipient:z.string().nullable(),message:z.string().nullable(),unavailable_reason:z.string().nullable(),expected_version:z.number().int().nullable(),
   delivery_status:z.string().nullable(),payment:paymentSchema.nullable(),log:logSchema.nullable(),can_dismiss:z.boolean().optional(),
@@ -126,7 +127,7 @@ export const notificationTasksClient = {
 };
 export function notificationFailure(error:unknown):string {
   if(error instanceof LineDeliveryQueryError && error.status===410 && error.code==='line_delivery_history_expired') {
-    return '此寄送紀錄已超過六個月，內容與嘗試明細已清除；必要處理憑證仍保留。';
+    return '此寄送紀錄的完整內容與嘗試明細已清除。必要處理憑證仍保留。';
   }
   if (error instanceof ApiHttpError) {
     if(error.code==='line_binding_current_fact_incomplete')return '客戶的 LINE 綁定資料不完整，請先至身分綁定核對。';

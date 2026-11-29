@@ -89,6 +89,21 @@ Preflight 強制檢核 target identity、secret、DB principal、schema drift／
 
 分別觀測 FastAPI、React `/admin/`、Worker heartbeat／queue lag／dead letter、inbox oldest pending、MySQL connectivity／pool、public edge／TLS／signature、controlled storage 可用性與容量、backup／restore rehearsal age。Private Operations client 僅依 typed `retryable` 有上限重試；Logs 須含 correlation identity、service、release version 與 error code，嚴禁洩漏敏感內容。
 
+#### 即時監測與排錯紀錄（#459）
+
+- API 程序在記憶體保留每個已知元件最新健康狀態、最後一次 heartbeat、最多 500 筆狀態變化、程序啟動後的請求耗時彙總，以及最近 5 分鐘 HTTP 4xx／5xx 次數。管理員從既有系統狀態及效能快照入口讀取。背景程序經 authenticated Private Operations API 回報到同一個 API 程序，並由該程序讀取即時觀測。重啟後以新 heartbeat、健康探測及請求重新累積。
+- `runtime_health_status`、`runtime_health_events`、`runtime_service_heartbeats`、`line_worker_heartbeats` 停止接收新觀測。既存資料由歷史流程按原用途讀取。LINE Worker 的歷史異常待解除時，沿用同來源既存恢復證據，或查核更新且仍在有效期內的連續兩次健康觀測。佇列狀態與業務結果仍讀各自正式來源。若未來增加長期趨勢，只保留需要的彙總數字。
+- API、Durable Job、LINE 投遞與 Webhook Inbox 的排錯 log 只保存 UTC 時間、服務、版本、錯誤代碼和內部工作識別。禁止寫入請求內容、原始 Webhook、附件網址、訊息全文、外部傳入的 correlation ID、權杖或例外字串。單一部署 API writer 負責輪替。API 與 Windows 閘道關閉 HTTP access log，避免保留帶能力網址的 request target。
+
+| 目前的 log | 用途及位置 | 上限及清理 |
+| --- | --- | --- |
+| Runtime 排錯 | `logs/runtime-failures/runtime-failures.log` 和 `.1` 至 `.4`，查代碼與工作 ID | 單檔 2 MiB，現用和四個備份總計最多 10 MiB。滿檔時 writer 輪替並淘汰最舊備份。備份納入 `managed-logs` 的既有 30 天／容量政策。 |
+| Windows runtime 管理 | `scratch/windows-remote/runtime-<run>.log`、`runtime-<run>.stderr.log`，以及 frontend-control 採用工作輸出，供本機啟動、程序退出及換版核對 | 依管理器 run 建檔。倉庫未設定固定容量，依主機管理或顯式登記的 managed-log root 清理。先核對作用中 writer。 |
+| 其他受管應用程式／worker logs | `OPERATIONAL_RETENTION_LOG_ROOTS` 所列主機目錄 | 使用設置的 segment 上限、高低水位及 30 天到期政策。清理只適用已分類及關閉的檔案。 |
+| Docker service 輸出 | Compose 容器日誌，從 `docker logs` 查啟動和基礎服務事件 | 由部署主機 Docker logging driver 管理。倉庫的 Compose 未固定 driver 或上限，應以實際 daemon 設定查核。 |
+
+驗收使用正常請求、HTTP 錯誤、具工作 ID 的合成失敗及連續多筆 log。確認錯誤計數與耗時在新程序重新累積，觀測週期無 DB 寫入，錯誤碼及工作 ID 可查且敏感資料缺席。縮小測試 segment 容量後，確認超限時淘汰最舊的備份。
+
 ## 7. Operational retention 與容量治理（30 天政策）
 
 本節由 Global `runtime-governance / operational-retention` 擁有。

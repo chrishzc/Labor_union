@@ -43,6 +43,7 @@ from subsystems.line.delivery_contracts import (
     REPLY_ONLY_WEBHOOK_SOURCE,
     RecordLineDeliveryAttemptCommand,
     RecordLineDeliveryAttemptResult,
+    line_reply_opportunity,
     provider_attempt_outcome,
 )
 from subsystems.line.delivery_admin_contracts import (
@@ -155,6 +156,8 @@ class MySqlLineDeliveryTaskRepository:
         if row is None:
             raise LookupError('table image not found')
         payload = json.loads(canonical_json_value(row['payload_snapshot']))
+        if payload.get('_retention_expired') is True:
+            raise LookupError('table image not found')
         try:
             picture = payload[DOCUMENTS_KEY][index]
             if index >= 3 and 'png' in picture:
@@ -179,26 +182,13 @@ class MySqlLineDeliveryTaskRepository:
         if row is None:
             return None
         try:
-            payload = json.loads(canonical_json_value(row["payload_snapshot"]))
+            payload_json = canonical_json_value(row["payload_snapshot"])
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             return None
-        reply_token = payload.get("replyToken") if isinstance(payload, dict) else None
-        if not isinstance(reply_token, str) or not reply_token.strip():
+        try:
+            return line_reply_opportunity(payload_json, aware_utc(row["received_at_utc"]), recipient)
+        except json.JSONDecodeError:
             return None
-        if payload.get("mode") == "standby":
-            return None
-        source = payload.get("source")
-        source_type = recipient.recipient_type.value
-        identity_key = {"user": "userId", "group": "groupId", "room": "roomId"}[source_type]
-        if (payload.get("immediate_reply_sent") is True
-                or not isinstance(source, dict)
-                or source.get("type") != source_type
-                or source.get(identity_key) != recipient.identity.value):
-            return None
-        return LineReplyOpportunity(
-            reply_token.strip(),
-            aware_utc(row["received_at_utc"]) + timedelta(seconds=45),
-        )
 
     def claim(
         self,
@@ -308,10 +298,13 @@ class MySqlLineDeliveryTaskRepository:
             )
             self._insert_attempt(cursor, command, completed_attempts)
             self._finish_attempt(cursor, command, completed_attempts, plan)
-            if plan.resulting_status in {
-                LineDeliveryStatus.SENT,
-                LineDeliveryStatus.FAILED,
-            }:
+            if plan.resulting_status is LineDeliveryStatus.SENT:
+                cursor.execute(
+                    "UPDATE line_delivery_tasks SET payload_snapshot=%s WHERE id=%s",
+                    (_completed_payload(canonical_json_value(row["payload_snapshot"])),
+                     command.task.task_id.value),
+                )
+            elif plan.resulting_status is LineDeliveryStatus.FAILED:
                 self._redact_invitation(cursor, command.task.task_id)
         return RecordLineDeliveryAttemptResult(command.task.task_id, plan)
 
@@ -434,7 +427,10 @@ class MySqlLineDeliveryTaskRepository:
         return normalized
 
     def list_admin(self, query: LineDeliveryAdminQuery) -> LineDeliveryAdminPage:
-        clauses: list[str] = ["COALESCE(JSON_UNQUOTE(JSON_EXTRACT(payload_snapshot,'$._retention_expired')),'false')<>'true'"]
+        clauses: list[str] = [
+            "processing_status<>'sent'",
+            "COALESCE(JSON_UNQUOTE(JSON_EXTRACT(payload_snapshot,'$._retention_expired')),'false')<>'true'",
+        ]
         parameters: list[object] = []
         if query.statuses:
             clauses.append(
@@ -453,6 +449,23 @@ class MySqlLineDeliveryTaskRepository:
                 + ")"
             )
             parameters.extend(source_types)
+        if query.source_aggregate_identity is not None:
+            clauses.append("source_aggregate_identity=%s")
+            parameters.append(query.source_aggregate_identity)
+        if query.source_aggregate_identity_prefix is not None:
+            clauses.append("source_aggregate_identity LIKE %s ESCAPE '!'")
+            prefix = query.source_aggregate_identity_prefix
+            parameters.append(prefix.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%")
+        if query.latest_group_invitation_per_recipient:
+            clauses.append(
+                "(source_aggregate_type<>'line_order_group_invitation' OR NOT EXISTS ("
+                "SELECT 1 FROM line_delivery_tasks successor "
+                "WHERE successor.source_aggregate_type=line_delivery_tasks.source_aggregate_type "
+                "AND successor.source_aggregate_identity=line_delivery_tasks.source_aggregate_identity "
+                "AND successor.recipient_type=line_delivery_tasks.recipient_type "
+                "AND successor.recipient_identity=line_delivery_tasks.recipient_identity "
+                "AND successor.id>line_delivery_tasks.id))"
+            )
         if query.recipient_identity is not None:
             clauses.append("recipient_identity=%s")
             parameters.append(query.recipient_identity)
@@ -517,6 +530,19 @@ class MySqlLineDeliveryTaskRepository:
         result["next_run_at"] = _optional_utc(row.get("next_run_at"))
         return result
 
+    def latest_group_invitation(
+        self, source_identity: str, recipient: LineUserId,
+    ) -> LineDeliveryTaskId | None:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT id FROM line_delivery_tasks WHERE source_aggregate_type='line_order_group_invitation' "
+                "AND BINARY source_aggregate_identity=BINARY %s AND recipient_type='user' "
+                "AND BINARY recipient_identity=BINARY %s ORDER BY id DESC LIMIT 1 FOR UPDATE",
+                (source_identity, recipient.value),
+            )
+            row = optional_row(cursor.fetchone())
+        return LineDeliveryTaskId(int(row["id"])) if row is not None else None
+
     def run_now(self, task_id: LineDeliveryTaskId, now) -> LineDeliveryTaskSnapshot:
         with self._connection.cursor() as cursor:
             row = self._locked_task(cursor, task_id)
@@ -541,6 +567,8 @@ class MySqlLineDeliveryTaskRepository:
             if str(row["source_aggregate_type"]) in {"line_order_group_invitation", "service_start_invitation"}:
                 raise ValueError("line_group_invitation_requires_new_command")
             status = LineDeliveryStatus(str(row["processing_status"]))
+            if status is not LineDeliveryStatus.FAILED:
+                raise RuntimeError("line_delivery_retry_state_conflict")
             transition_delivery_status(status, LineDeliveryStatus.PENDING)
             cursor.execute(_RETRY_FAILED_SQL, (database_utc(now), task_id.value))
             cursor.execute(_SELECT_SQL, (task_id.value,))
@@ -621,7 +649,7 @@ class MySqlLineDeliveryTaskRepository:
                 outcome.outcome_type.value,
                 outcome.provider_message_id.value if outcome.provider_message_id else None,
                 outcome.error_code,
-                outcome.error_message,
+                None,
                 outcome.retry_after_seconds,
                 database_utc(command.lease.acquired_at),
                 database_utc(command.completed_at),
@@ -640,7 +668,7 @@ class MySqlLineDeliveryTaskRepository:
                 database_utc(plan.next_attempt_at) if plan.next_attempt_at else None,
                 outcome.provider_message_id.value if outcome.provider_message_id else None,
                 outcome.error_code,
-                outcome.error_message,
+                None,
                 database_utc(command.completed_at)
                 if plan.resulting_status is LineDeliveryStatus.SENT else None,
                 database_utc(command.completed_at)
@@ -714,18 +742,21 @@ def _admin_record(row: object) -> LineDeliveryAdminRecord:
     if not isinstance(row, dict):
         row = dict(row)
     _require_row_shape(row, _ADMIN_ROW_KEYS)
-    payload = canonical_json_value(row["payload_snapshot"])
-    from subsystems.line.table_image_messages import admin_picture_payload
-    payload = admin_picture_payload(payload)
-    if str(row["source_aggregate_type"]) in {"line_order_group_invitation", "service_start_invitation"}:
-        payload = _redact_invitation_payload(payload)
+    status = LineDeliveryStatus(str(row["processing_status"]))
+    payload = "{}"
+    if status is not LineDeliveryStatus.SENT:
+        from subsystems.line.table_image_messages import admin_picture_payload
+
+        payload = admin_picture_payload(canonical_json_value(row["payload_snapshot"]))
+        if str(row["source_aggregate_type"]) in {"line_order_group_invitation", "service_start_invitation"}:
+            payload = _redact_invitation_payload(payload)
     return LineDeliveryAdminRecord(
         LineDeliveryTaskId(int(row["id"])),
         str(row["recipient_type"]),
         str(row["recipient_identity"]),
         str(row["message_kind"]),
         payload,
-        LineDeliveryStatus(str(row["processing_status"])),
+        status,
         aware_utc(row["scheduled_at_utc"]),
         str(row["source_aggregate_type"]),
         str(row["source_aggregate_identity"]),
@@ -782,6 +813,22 @@ def _valid_notification_task_cancellation_row(
         and isinstance(row["processing_status"], str)
         and row["processing_status"] in {"pending", "retryable_failed", "processing"}
     )
+
+
+def _completed_payload(payload_json: str) -> str:
+    from subsystems.line.table_image_messages import DOCUMENTS_KEY
+
+    payload = json.loads(payload_json)
+    completed: dict[str, object] = {"_delivery_completed": True}
+    documents = payload.get(DOCUMENTS_KEY)
+    if isinstance(documents, list):
+        # The signed image endpoint addresses these items by their original index.
+        completed[DOCUMENTS_KEY] = [
+            {name: item[name] for name in ("document", "png") if name in item}
+            if isinstance(item, dict) else {}
+            for item in documents
+        ]
+    return canonical_json_value(completed)
 
 
 def _redact_invitation_payload(payload_json: str) -> str:

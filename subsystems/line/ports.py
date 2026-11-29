@@ -426,8 +426,6 @@ class LineWakeupSubscriberPort(Protocol):
 
 
 class LineRuntimeRepositoryPort(Protocol):
-    def record_heartbeat(self, heartbeat: LineWorkerHeartbeat) -> None: ...
-
     def latest_heartbeat(self) -> LineWorkerHeartbeat | None: ...
 
     def append_security_receipt(self, receipt: LineWebhookSecurityReceipt) -> None: ...
@@ -660,6 +658,10 @@ class LineDeliveryTaskRepositoryPort(Protocol):
         self,
         task_id: LineDeliveryTaskId,
     ) -> LineDeliveryAdminRecord | None: ...
+
+    def latest_group_invitation(
+        self, source_identity: str, recipient: LineUserId,
+    ) -> LineDeliveryTaskId | None: ...
 
     def attempts(
         self,

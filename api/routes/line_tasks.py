@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from api.dependencies.admin_auth import (
     admin_actor_context,
+    has_required_capability,
     require_line_task_controller,
     require_line_task_reader,
 )
@@ -38,8 +39,7 @@ from api.schemas.line_tasks import (
 )
 from domains.line.delivery import LineDeliveryStatus, LineDeliveryTaskSnapshot
 from domains.line.identities import LineDeliveryTaskId
-from infrastructure.mysql.line_runtime_repository import MySqlLineRuntimeRepository
-from infrastructure.mysql.mysql_adapter import get_connection
+from infrastructure.runtime.monitor_state import runtime_monitor_state
 from shared_kernel.identities import CorrelationId, IdempotencyKey
 from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.line.delivery_admin_application import (
@@ -51,11 +51,14 @@ from subsystems.line.delivery_admin_contracts import (
     LineDeliveryAdminQuery,
 )
 from subsystems.line.delivery_contracts import (
+    CANDIDATE_INFORMATION_DELIVERY_SOURCES,
     REPLY_ONLY_WEBHOOK_SOURCE,
     RETIRED_CONTRACT_DELIVERY_SOURCES,
     RETIRED_PAYMENT_RECEIPT_DELIVERY_SOURCES,
 )
 from subsystems.line.runtime_health import classify_line_worker_health
+from subsystems.line.capabilities import LineCapability
+from subsystems.scheduling.candidate_contact_pool_workflow import case_for_information_delivery
 
 LOGGER = logging.getLogger(__name__)
 
@@ -200,7 +203,10 @@ def task_detail(
     try:
         import json
         if json.loads(task.payload_json).get('_retention_expired') is True:
-            _raise_query_error(410, "line_delivery_history_expired", "此寄送紀錄已超過六個月，內容與嘗試明細已清除；必要處理憑證仍保留。", retryable=False)
+            _raise_query_error(410, "line_delivery_history_expired", "完整寄送內容與嘗試明細已清除。必要處理憑證仍保留。", retryable=False)
+        if task.status is LineDeliveryStatus.SENT:
+            _raise_query_error(410, "line_delivery_history_expired", "已完成的寄送內容請至 LINE 聊天室查看。", retryable=False)
+        is_candidate_information = task.source_aggregate_type in CANDIDATE_INFORMATION_DELIVERY_SOURCES
         data = LineDeliveryPublicDetailView(
             handling=asdict(application.handling(task, admin_actor_context(principal))),
             task=_public_item(task),
@@ -209,6 +215,12 @@ def task_detail(
                 task.source_aggregate_type != REPLY_ONLY_WEBHOOK_SOURCE
                 and task.source_aggregate_type not in RETIRED_CONTRACT_DELIVERY_SOURCES
                 and task.source_aggregate_type not in RETIRED_PAYMENT_RECEIPT_DELIVERY_SOURCES
+                and not is_candidate_information
+            ),
+            candidate_case_no=(
+                case_for_information_delivery(task.task_id.value, task.source_aggregate_identity)
+                if is_candidate_information and has_required_capability(principal, LineCapability.MATCHING_READ.value)
+                else None
             ),
         )
     except HTTPException:
@@ -254,6 +266,7 @@ _SOURCE_TYPE_GROUPS = {
     LineDeliveryPublicSourceType.IDENTITY: (
         "line_identity",
         "provisional_registration",
+        "staff_web_expiry_reminder",
     ),
     LineDeliveryPublicSourceType.IDENTITY_REVIEW: ("line_review_request",),
     LineDeliveryPublicSourceType.RICH_MENU: ("rich_menu_link", "rich_menu_unlink"),
@@ -280,6 +293,7 @@ _SOURCE_TYPE_GROUPS = {
     ),
     LineDeliveryPublicSourceType.FINANCE: (
         "client_finance_account", "client_deposit_reminder", "client_deposit_settled",
+        "manual_client_cancellation_notice",
         "manual_client_payment_receipt",
         "manual_payment_overdue_reminder",
         "client_second_payment_reminder", "client_second_payment_settled",
@@ -542,15 +556,8 @@ def _publish_wakeup() -> None:
 
 
 def _worker_health() -> dict[str, object]:
-    connection = get_connection()
-    try:
-        heartbeat = MySqlLineRuntimeRepository(connection).latest_heartbeat()
-    except Exception:
-        return {"status": "unknown", "running": False}
-    finally:
-        connection.close()
     return classify_line_worker_health(
-        heartbeat,
+        runtime_monitor_state.latest_line_heartbeat(),
         stale_after_seconds=float(os.getenv("LINE_WORKER_STALE_SECONDS", "90")),
     )
 

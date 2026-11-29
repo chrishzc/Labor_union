@@ -4,7 +4,9 @@ from __future__ import annotations
 import re
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime
+from dataclasses import replace
+from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -12,13 +14,96 @@ from fastapi.testclient import TestClient
 
 from api.dependencies.admin_auth import require_line_order_group_binder, require_line_order_group_reader
 from api.routes import line_order_groups
-from domains.line.order_group import LineOrderGroupBindingConflict, LineOrderGroupBindingNotFound
+from domains.line.delivery import LineDeliveryRequest, LineDeliveryStatus, LineDeliveryTaskSnapshot, LineMessageKind, LineRecipient, LineRecipientType
+from domains.line.identities import LineDeliveryTaskId, LineGroupId, LineUserId
+from domains.line.order_group import LineGroupInvitationRelay, LineOrderGroupBindingConflict, LineOrderGroupBindingNotFound, LineOrderGroupBindingSnapshot, LineOrderGroupBindingStatus
 from infrastructure.mysql.line_media_order_group_repository import MySqlLineOrderGroupBindingRepository
-from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion
+from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
 from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.line.capabilities import LineCapabilityDeniedError
 from subsystems.line.order_group_application import LineOrderGroupAdminApplication, LineOrderGroupQueryApplication
-from subsystems.line.order_group_contracts import DeleteLineOrderGroupHistoryCommand, UnbindLineOrderGroupCommand
+from subsystems.line.order_group_contracts import DeleteLineOrderGroupHistoryCommand, OrderLineAudience, UnbindLineOrderGroupCommand
+
+
+@pytest.mark.parametrize("blocked", [None, "stale", "newer", "timeout"])
+def test_group_invitation_resend_queues_only_the_exact_recipient_once(blocked):
+    case_no = "CASE-1"
+    now = datetime(2026, 11, 28, tzinfo=timezone.utc)
+    original_id, successor_id = LineDeliveryTaskId(21), LineDeliveryTaskId(22)
+    customer, caregiver = LineUserId("Ucustomer"), LineUserId("Ustaff")
+    audience = OrderLineAudience(case_no, customer, (caregiver,))
+    group = LineGroupId("Ccase")
+    version = ExpectedVersion(2)
+    invitation_url = "https://line.me/R/ti/g/example"
+    actor = ActorContext("admin:7", ("line.order_group.bind",))
+    correlation = CorrelationId("fixture-group")
+    scope = LineGroupInvitationRelay(case_no, group, invitation_url, (customer, caregiver), actor, correlation)
+    request = LineDeliveryRequest(
+        LineRecipient(LineRecipientType.USER, caregiver), LineMessageKind.TEXT,
+        '{"text":"test","type":"text"}', now, IdempotencyKey("fixture-group-invite"),
+        correlation, "line_order_group_invitation", f"{case_no}:{version.value}:{scope.invitation_fingerprint.value}",
+    )
+    original = LineDeliveryTaskSnapshot(original_id, request, LineDeliveryStatus.FAILED, 1)
+    tasks = {original_id: original}
+    enqueued = []
+    receipts = {}
+    commits = []
+
+    def enqueue(candidate):
+        enqueued.append(candidate)
+        tasks[successor_id] = LineDeliveryTaskSnapshot(successor_id, candidate, LineDeliveryStatus.PENDING, 0)
+        return tasks[successor_id]
+
+    def cancel(command):
+        tasks[command.task_id] = replace(tasks[command.task_id], status=LineDeliveryStatus.CANCELLED)
+
+    def append(receipt, *, result_snapshot):
+        assert result_snapshot == {"original_task_id": original_id.value, "task_id": successor_id.value}
+        receipts[receipt.key] = receipt
+
+    @contextmanager
+    def unit():
+        yield SimpleNamespace(
+            delivery_tasks=SimpleNamespace(
+                get=lambda task_id, **_: tasks.get(task_id),
+                get_admin=lambda _: SimpleNamespace(error_code="line_http_400"),
+                latest_group_invitation=lambda identity, recipient: successor_id if blocked == "newer" else original_id,
+                attempts=lambda _: [SimpleNamespace(
+                    provider_message_id=None, provider_outcome_type="timeout" if blocked == "timeout" else "rejected",
+                )],
+                enqueue=enqueue, cancel=cancel,
+            ),
+            order_audiences=SimpleNamespace(get=lambda _: audience),
+            order_groups=SimpleNamespace(get_invitation=lambda _, **__: SimpleNamespace(
+                binding=LineOrderGroupBindingSnapshot(
+                    case_no, group, LineOrderGroupBindingStatus.BOUND,
+                    ExpectedVersion(3) if blocked == "stale" else version,
+                ),
+                invitation_url=invitation_url,
+            )),
+            receipts=SimpleNamespace(get=receipts.get, append=append),
+            audit=SimpleNamespace(append=lambda _: None),
+            commit=lambda: commits.append(True),
+        )
+
+    application = LineOrderGroupAdminApplication(unit, lambda: now)
+    if blocked is not None:
+        with pytest.raises(LineOrderGroupBindingConflict, match="group_invitation_resend_not_current"):
+            application.resend_invitation(case_no, original_id, actor)
+        assert tasks[original_id].status is LineDeliveryStatus.FAILED
+        assert enqueued == [] and commits == []
+        return
+
+    expected = (successor_id, LineDeliveryStatus.PENDING)
+    assert application.resend_invitation(case_no, original_id, actor) == expected
+    assert application.resend_invitation(case_no, original_id, actor) == expected
+    assert len(enqueued) == 1
+    assert enqueued[0].recipient == request.recipient
+    assert enqueued[0].message_kind is LineMessageKind.FLEX
+    assert invitation_url in enqueued[0].payload_json
+    assert '月嫂' in enqueued[0].payload_json
+    assert tasks[original_id].status is LineDeliveryStatus.CANCELLED
+    assert commits == [True]
 
 
 def prepare_paid_group_todos(connection):

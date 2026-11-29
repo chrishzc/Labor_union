@@ -15,6 +15,8 @@ import { importFieldIssueHref } from '../api/case_import/import_field_issues';
 import { NotificationTaskActions, notificationHref, OptionalImportFieldSkip } from '../components/NotificationTaskActions';
 import { useUnsavedNavigation } from '../components/UnsavedChanges';
 import { formatTaipeiDateTime } from '../shared/taipeiTime';
+import { LineDeliveryTaskActions } from '../components/LineDeliveryTaskActions';
+import { LineNotificationFailureActions } from '../components/LineNotificationFailureActions';
 import './NotificationTasksPreviewPage.css';
 
 const ALL_TASKS = { id: 'all', label: '全部事項', icon: Inbox };
@@ -22,15 +24,17 @@ const LEGACY_GROUP_LABELS = { review: '審核與協調', reminder: '款項與群
 const CATEGORY_ICONS = new Map([
   ['applications', ClipboardCheck], ['identity', ShieldCheck], ['coordination', Clock3],
   ['payments', Wallet], ['groups', MessageCircle], ['review', ClipboardCheck], ['reminder', Wallet],
+  ['delivery_issues', TriangleAlert],
 ]);
 const categoryId = (source: NotificationCatalog[number]) => source.category_id ?? source.group;
 const DELIVERY_LABELS: Record<string, string> = {
   pending: '待寄送。請等待系統處理。',
   processing: '寄送中。請等待系統回報結果。',
-  retryable_failed: '等待重試。請到「通知與寄送」查看後續進度。',
+  retryable_failed: '等待系統重試。',
   sent: '已送出。',
-  failed: '寄送失敗。請到「通知與寄送」核對失敗原因。',
-  cancelled: '已取消。請到「通知與寄送」查看原寄送紀錄。',
+  failed: '寄送失敗。',
+  uncertain: '寄送結果尚未確認。請先核對結果。',
+  cancelled: '已停止寄送。',
 };
 const PRIMARY:Record<NotificationSource,string> = {
   registration:'查看申請',identity:'審核身分綁定',
@@ -38,13 +42,35 @@ const PRIMARY:Record<NotificationSource,string> = {
   customer_binding:'查看人工提醒方式',staff_binding:'查看人工提醒方式',
   followup:'查看月嫂回覆',recommendation:'開啟案件工作區',service_start:'處理換人交接',
   deposit:'發送繳費提醒',payment_receipt:'前往帳務確認',group:'查看建群指令',overdue:'發送提醒',
-  delivery:'查看寄送工作',runtime:'前往通知對象設定',
-  notification_failure:'處理通知建立異常',
+  delivery:'核對與重送',runtime:'前往通知對象設定',
+  notification_failure:'核對與補送',
 };
 type Row = NotificationItem & {caseLabel:string;personLabel:string;primary:string;secondary?:string;tone?:'attention'|'danger'};
 type SourceRead = {kind: 'refreshing' | 'ready'} | {kind: 'refresh-failed' | 'page-failed'; message: string};
 const REFRESHING_ROW = '更新中，顯示上次資料';
 const FAILED_ROW = '更新失敗，顯示上次資料';
+
+type LegacyDeliveryTarget =
+  | { kind: 'task'; id: number }
+  | { kind: 'failure'; issueKey: string }
+  | { kind: 'invalid' }
+  | { kind: 'list' };
+
+function legacyDeliveryTarget(hash: string): LegacyDeliveryTarget | null {
+  const [path, query] = hash.replace(/^#\/?/, '').split('?', 2);
+  const params = new URLSearchParams(query);
+  if (!['line', 'line-management', 'line-notifications'].includes(path) || params.get('tab') !== 'delivery') return null;
+  const task = params.get('task');
+  const issue = params.get('issue');
+  if (issue !== null || params.get('view') === 'failures') {
+    if (issue === null) return { kind: 'list' };
+    if (task !== null || !/^ci_[0-9a-f]{64}$/.test(issue)) return { kind: 'invalid' };
+    return { kind: 'failure', issueKey: issue };
+  }
+  if (task === null) return { kind: 'list' };
+  const id = Number(task);
+  return /^\d+$/.test(task) && Number.isSafeInteger(id) && id > 0 ? { kind: 'task', id } : { kind: 'invalid' };
+}
 
 function sourceAccessLost(error: unknown): boolean {
   return error instanceof ApiHttpError && (error.status === 401 || error.status === 403 || error.status === 410);
@@ -59,11 +85,12 @@ function row(item:NotificationItem):Row {
     secondary:item.source==='payment_receipt' && item.receipt?.amount_ntd != null && item.receipt.source_version != null && item.receipt.source_reference != null
       ? '已於官方帳號發送／標記已通知'
       : item.case_no && ['overdue','deposit'].includes(item.source)?'前往核對款項':item.unavailable_reason?'前往身分與群組設定':undefined,
-    tone:item.unavailable_reason || item.source==='delivery' || item.source==='runtime'?'danger':item.source==='overdue'?'attention':undefined};
+    tone:item.unavailable_reason || ['delivery','notification_failure','runtime'].includes(item.source)?'danger':item.source==='overdue'?'attention':undefined};
 }
 const PAGE_SIZE = 6;
 export function NotificationTasksPage() {
   const {requestLeave}=useUnsavedNavigation();
+  const legacyTarget = legacyDeliveryTarget(window.location.hash);
   const [group,setGroup]=useState('all');
   const [search,setSearch]=useState('');
   const [page,setPage]=useState(1);const [selectedId,setSelectedId]=useState('');const [notice,setNotice]=useState('');
@@ -220,6 +247,10 @@ export function NotificationTasksPage() {
   };
   const act=async(item:Row)=>{
     if(locked.current)return;
+    if (item.source === 'delivery' || item.source === 'notification_failure') {
+      setExpanded(item.id);
+      return;
+    }
     if(item.unavailable_reason && ['overdue','deposit'].includes(item.source) && item.tag!=='已核銷待通知')return;
     const href=notificationHref(item);if(href){window.location.hash=href;return;}
     if(item.source==='overdue' || (item.source==='deposit' && item.tag!=='已核銷待通知')) {
@@ -249,6 +280,12 @@ export function NotificationTasksPage() {
       </div>
     </ManagementPageHeader>
     <div className="notification-preview-page">
+    {legacyTarget && <section className="notification-preview-banner" aria-label="原寄送入口">
+      {legacyTarget.kind === 'invalid' && <p role="alert">此寄送連結無法定位。請在下方通知事項核對目前需要處理的通知。</p>}
+      {legacyTarget.kind === 'list' && <p>請在下方「通知寄送異常」查看目前需要處理的通知。</p>}
+      {legacyTarget.kind === 'task' && <LineDeliveryTaskActions key={legacyTarget.id} id={legacyTarget.id} onCommitted={refreshAfterCommit} />}
+      {legacyTarget.kind === 'failure' && <LineNotificationFailureActions key={legacyTarget.issueKey} issueKey={legacyTarget.issueKey} onCommitted={refreshAfterCommit} />}
+    </section>}
 
     {(queryError || failedSources.length>0) && <div className="notification-preview-banner" role="alert"><strong>{queryError || failedSources.length===scopedSources.length?'目前無法讀取事項':'部分事項未能載入'}</strong>{queryError && <p>{queryError}</p>}{failedSources.map(s=><p key={s.source}>{s.label}：{failureMessage(s.source)} <button type="button" className="np-button" onClick={()=>void refreshSource(s.source)}>重試{s.label}</button></p>)}</div>}
     {emptyLoading && <p role="status">正在讀取待處理事項…</p>}
@@ -304,13 +341,17 @@ export function NotificationTasksPage() {
             {selected.source==='deposit' && <><a href={`#finance?tab=client-receipts&case_no=${encodeURIComponent(selected.case_no ?? '')}`}>核對繳費資料與到期日</a><a href="#line-management?tab=push_queue">核對通知及繳費頁面設定</a><p>銀行代碼需由系統設定補齊；案件專屬虛擬帳號沿原規則產生。</p></>}
           </div>}
           {selected.delivery_status && <p>最近寄送狀態：{Object.hasOwn(DELIVERY_LABELS, selected.delivery_status)
-            ? DELIVERY_LABELS[selected.delivery_status] : '目前無法判讀。請到「通知與寄送」核對最新紀錄。'}</p>}
+            ? DELIVERY_LABELS[selected.delivery_status] : '目前無法判讀，請重新核對寄送狀態。'}</p>}
           <div className="notification-preview-actions">{!['customer_binding','staff_binding'].includes(selected.source) && <button type="button" className="np-button primary" disabled={busy || loading || !!selectedPreviousData || (!!selected.unavailable_reason && selected.primary.includes('發送'))} onClick={()=>void act(selected)}>{selected.primary.includes('發送')?<Send size={16} aria-hidden="true" />:<ExternalLink size={16} aria-hidden="true" />}{busy?'處理中…':selected.primary}</button>}
+            {selected.source === 'delivery' && notificationHref(selected) && <a className="np-button" href={notificationHref(selected) ?? undefined}>前往原作業</a>}
             {selected.secondary && selected.source!=='customer_binding' && selected.source!=='registration' && <button type="button" className="np-button" disabled={busy || !!selectedPreviousData} onClick={()=>void secondary(selected)}>{selected.secondary}<ChevronRight size={15} aria-hidden="true" /></button>}
           </div>
           {(selected.can_dismiss || expanded===selected.id || selected.source==='customer_binding' || (selected.source==='staff_binding' && !selectedPreviousData)) && <div className="notification-task-operation" key={selected.id}>
             <fieldset className="notification-preview-operation-guard" disabled={!!selectedPreviousData}>
-              <NotificationTaskActions item={selected} expanded={expanded===selected.id && !selectedPreviousData} onCommitted={refreshAfterCommit} />
+              <NotificationTaskActions item={selected} expanded={expanded===selected.id && !selectedPreviousData} onCommitted={async () => {
+                if (selected.source === 'delivery' || selected.source === 'notification_failure') setNotice('操作已受理。請查看最新通知狀態。');
+                await refreshAfterCommit();
+              }} />
             </fieldset>
           </div>}
           <p className="notification-preview-footnote"><ShieldCheck size={14} aria-hidden="true" />處理完成後，待辦會自動更新。</p>

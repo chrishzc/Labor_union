@@ -5,8 +5,8 @@ Description: 定義 LINE 永續投遞任務的應用層契約與停用來源常�
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from enum import StrEnum
 import json
 
@@ -17,6 +17,7 @@ from domains.line.delivery import (
     LineDeliveryRequest,
     LineDeliveryStatus,
     LineDeliveryTaskSnapshot,
+    LineRecipient,
 )
 from domains.line.identities import LineDeliveryTaskId, LineProviderMessageId
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
@@ -47,6 +48,9 @@ RETIRED_CANDIDATE_COORDINATION_SOURCES = (
     "candidate_contact_staff_review",
 )
 CANDIDATE_RECONTACT_SOURCE_PREFIX = "mobile-matching-followup:"
+CANDIDATE_INFORMATION_DELIVERY_SOURCES = frozenset({
+    "candidate_matching_willingness_card", "candidate_weekly_service_information",
+})
 
 
 def retired_delivery_reason(request: LineDeliveryRequest) -> str | None:
@@ -124,7 +128,7 @@ class LineProviderOutcomeType(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class LineReplyOpportunity:
-    reply_token: str
+    reply_token: str = field(repr=False)
     expires_at: datetime
 
     def __post_init__(self) -> None:
@@ -134,6 +138,28 @@ class LineReplyOpportunity:
             _REPLY_TOKEN_MAXIMUM_LENGTH,
         )
         _require_aware_datetime(self.expires_at)
+
+
+def line_reply_opportunity(
+    payload_json: str,
+    received_at: datetime,
+    recipient: LineRecipient,
+) -> LineReplyOpportunity | None:
+    payload = json.loads(payload_json)
+    if not isinstance(payload, dict) or payload.get("mode") == "standby":
+        return None
+    reply_token = payload.get("replyToken")
+    if not isinstance(reply_token, str) or not reply_token.strip():
+        return None
+    source = payload.get("source")
+    source_type = recipient.recipient_type.value
+    identity_key = {"user": "userId", "group": "groupId", "room": "roomId"}[source_type]
+    if (payload.get("immediate_reply_sent") is True
+            or not isinstance(source, dict)
+            or source.get("type") != source_type
+            or source.get(identity_key) != recipient.identity.value):
+        return None
+    return LineReplyOpportunity(reply_token.strip(), received_at + timedelta(seconds=45))
 
 
 @dataclass(frozen=True, slots=True)

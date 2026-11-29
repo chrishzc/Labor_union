@@ -33,8 +33,7 @@ from api.schemas.runtime_health import (
     SafeReviewLinkReceiptResponse,
 )
 from infrastructure.mysql.line_unit_of_work import open_line_unit_of_work
-from infrastructure.mysql.mysql_adapter import get_connection
-from infrastructure.mysql.runtime_monitor_repository import MySqlRuntimeMonitorRepository
+from infrastructure.runtime.monitor_state import runtime_monitor_state
 from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from subsystems.line.runtime_alert_target_application import RuntimeAlertTargetApplication
@@ -142,12 +141,12 @@ def revoke_safe_review_link(link_id: str, payload: SafeReviewLinkRevokeRequest, 
 
 @router.get("/health-status", response_model=list[RuntimeHealthRecordResponse])
 def health_status(_=Depends(require_line_monitor_reader)):
-    return [_record(item) for item in _query("list_status")]
+    return [_record(item) for item in runtime_monitor_state.list_status()]
 
 
 @router.get("/health-events", response_model=list[RuntimeHealthEventResponse])
 def health_events(limit: int = Query(100, ge=1, le=500), _=Depends(require_line_monitor_reader)):
-    return [_event(item) for item in _query("list_events", limit)]
+    return [_event(item) for item in runtime_monitor_state.list_events(limit)]
 
 
 @router.get("/line-alert-targets", response_model=BaseResponse[list[AlertTargetViewResponse]])
@@ -335,14 +334,6 @@ def _set_alert_target_audit(request: Request, action: str, target_id: int) -> No
     request.state.audit_action = f"line.alert_target.{action}"
     request.state.audit_resource_type = "line_alert_target"
     request.state.audit_resource_id = str(target_id)
-
-
-def _query(method, *args):
-    connection = get_connection()
-    try:
-        return getattr(MySqlRuntimeMonitorRepository(connection), method)(*args)
-    finally:
-        connection.close()
 
 
 def _app() -> RuntimeAlertTargetApplication:

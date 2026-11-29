@@ -76,7 +76,6 @@ import type {
   LineRuntimeTargetPreview,
 } from '../api/line_runtime_targets/line_runtime_target_schemas';
 import { LineIdentityWorkbench } from '../components/LineIdentityWorkbench';
-import { LineDeliveryOperationsWorkbench } from '../components/LineDeliveryOperationsWorkbench';
 import { LineNotificationWorkbench } from '../components/LineNotificationWorkbench';
 import type { LineNotificationTemplateClient } from '../api/line_notification_rules/line_notification_template_client';
 import { LineRichMenuPublicationActions } from '../components/LineRichMenuPublicationActions';
@@ -97,7 +96,7 @@ import { AiEventStudio } from './line_management/AiEventStudio';
 import './LineManagementPage.css';
 import './line_management/LineRichMenuWorkspace.css';
 
-type LineTab = 'richmenu' | 'liff' | 'binding' | 'push_queue' | 'delivery' | 'guidance' | 'order_groups' | 'payment_overdue' | 'runtime';
+type LineTab = 'richmenu' | 'liff' | 'binding' | 'push_queue' | 'guidance' | 'order_groups' | 'payment_overdue' | 'runtime';
 /** 依責任邊界切分的頁面範圍：客服受理、通知寄送、LINE 介面設定。 */
 export type LineScope = 'service' | 'notifications' | 'interface';
 const LiffCardStudio = lazy(() => import('./line_management/LiffCardStudio').then((m) => ({ default: m.LiffCardStudio })));
@@ -180,7 +179,6 @@ const TABS: ReadonlyArray<readonly [LineTab, string, string]> = [
   ['binding', '身分與授權', 'line.tab.binding'],
   ['order_groups', '案件群組', 'line.tab.order-groups'],
   ['push_queue', '通知與發送', 'line.tab.push-queue'],
-  ['delivery', '寄送與異常', 'line.tab.delivery'],
   ['richmenu', '圖文選單', 'line.tab.richmenu'],
   ['liff', '表單', 'line.tab.liff'],
   ['guidance', '引導動作', 'line.tab.guidance'],
@@ -188,7 +186,7 @@ const TABS: ReadonlyArray<readonly [LineTab, string, string]> = [
 
 const SCOPE_VIEWS: Record<LineScope, { title: string; subtitle: string; tabs: readonly LineTab[]; fallback: LineTab }> = {
   service: { title: 'LINE 營運', subtitle: '管理身分授權與案件群組。', tabs: ['binding', 'order_groups'], fallback: 'binding' },
-  notifications: { title: '通知與寄送', subtitle: '維護通知文案，查看寄送進度與失敗紀錄。', tabs: ['push_queue', 'delivery'], fallback: 'push_queue' },
+  notifications: { title: '通知與發送', subtitle: '維護通知文案及公版預覽。', tabs: ['push_queue'], fallback: 'push_queue' },
   interface: { title: 'LINE 介面設定', subtitle: '維護圖文選單、表單與引導動作。', tabs: ['richmenu', 'liff', 'guidance'], fallback: 'richmenu' },
 };
 
@@ -620,7 +618,6 @@ export const LineManagementPage: React.FC<LineManagementPageProps> = ({
         </div>)}
       </nav>}
 
-      {activeTab === 'delivery' && <LineDeliveryOperationsWorkbench/>}
       {activeTab === 'payment_overdue' && <a href="#finance?tab=receipts&view=overdue">前往帳務作業的逾期提醒</a>}
 
       {activeTab === 'richmenu' && (() => {
@@ -1092,6 +1089,7 @@ export const LineManagementPage: React.FC<LineManagementPageProps> = ({
         />}
 
       {activeTab === 'order_groups' && <LineOrderGroupWorkbench
+        initialCaseNo={initialHashParams.get('group_open') ?? undefined}
         page={orderGroupPageNumber}
         search={orderGroupSearch}
         status={orderGroupStatus}

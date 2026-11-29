@@ -187,17 +187,15 @@ class MySqlServiceStartRepository:
             staff = c.fetchone()
             c.execute('SELECT lifecycle_version FROM orders WHERE case_no=%s'+(' FOR UPDATE' if lock else ''), (request['case_no'],))
             order = c.fetchone()
-            delivery = None
-            if candidate and candidate['invitation_identity']:
-                c.execute('SELECT processing_status FROM line_delivery_tasks '
-                    "WHERE source_aggregate_type='service_start_invitation' AND source_aggregate_identity=%s ORDER BY id DESC LIMIT 1"+(' FOR UPDATE' if lock else ''),
-                    (candidate['invitation_identity'],))
-                delivery = c.fetchone()
+        delivery_status = self._invitation_delivery_status(candidate, lock=lock)
+        invitation_blocker = None
+        if staff_id is None and handover_context(request) and request['status'] == 'substitute_required' and candidate and candidate['willingness'] == 'willing':
+            _, invitation_blocker = self._invitation_prerequisites(request, candidate, lock=lock)
         return ServiceStartView(int(request['id']), request['case_no'], int(request['staff_id']), staff['name'],
             request['segment_id'], int(order['lifecycle_version']), int(request['aggregate_version']), request['status'],
             str(request['requested_start_date']) if request['requested_start_date'] else None,
             int(candidate['staff_id']) if candidate else None, candidate['staff_name'] if candidate else None,
-            candidate['willingness'] if candidate else None, delivery['processing_status'] if delivery else None,
+            candidate['willingness'] if candidate else None, delivery_status,
             self.joined(request, candidate,lock=lock), _decoded(request['result_snapshot']),
             str(candidate['proposed_start_date']) if candidate else None,
             str(candidate['proposed_end_date']) if candidate else None,
@@ -205,7 +203,24 @@ class MySqlServiceStartRepository:
             tuple(leave_context(request)['dates']) if leave_context(request) else (),
             (handover_context(request) or leave_context(request) or {}).get('conflict_message'),
             tuple(day for day in handover_context(request)['dates']
-                if request['status']=='applied' or day>=str(SystemBusinessClock().today())) if handover_context(request) else ())
+                if request['status']=='applied' or day>=str(SystemBusinessClock().today())) if handover_context(request) else (),
+            invitation_blocker)
+
+    def _invitation_delivery_status(self, candidate, *, lock: bool) -> str | None:
+        if not candidate or not candidate['invitation_identity']:
+            return None
+        with self.connection.cursor() as c:
+            c.execute(
+                "SELECT CASE WHEN task.processing_status='failed' AND (task.error_code='line_reply_outcome_uncertain' OR EXISTS ("
+                "SELECT 1 FROM line_delivery_attempt_events attempt WHERE attempt.task_id=task.id "
+                "AND attempt.provider_outcome_type IN ('timeout','unavailable'))) THEN 'outcome_unknown' "
+                "ELSE task.processing_status END AS processing_status FROM line_delivery_tasks task "
+                "WHERE task.source_aggregate_type='service_start_invitation' AND task.source_aggregate_identity=%s "
+                "ORDER BY task.id DESC LIMIT 1" + (' FOR UPDATE' if lock else ''),
+                (candidate['invitation_identity'],),
+            )
+            delivery = c.fetchone()
+        return str(delivery['processing_status']) if delivery else None
 
     def todos(self, page, page_size, case_no=None):
         if page < 1 or not 1 <= page_size <= 100:
@@ -341,21 +356,40 @@ class MySqlServiceStartRepository:
     def invite(self, request_id, version, actor, key):
         request = self.require_pending(request_id,version)
         candidate = self.candidate(request,lock=True)
-        if not candidate or candidate['willingness']!='willing' or not candidate['line_user_id']:
+        if not candidate or candidate['willingness']!='willing':
             raise ServiceStartConflict('substitute_not_willing', '需先收到這位月嫂願意代班的回覆。')
-        group = self.group(request['case_no'],lock=True)
-        if not group or not group['group_id'] or not group['invitation_url']:
-            raise ServiceStartConflict('service_group_not_ready','本案服務群組或邀請網址尚未設定。')
-        validate_invitation_url(group['invitation_url'])
+        group, blocker = self._invitation_prerequisites(request, candidate, lock=True)
+        if blocker is not None:
+            message = {
+                'substitute_line_not_bound': '代班月嫂尚未完成 LINE 綁定，請先核對月嫂身分。',
+                'service_group_not_ready': '本案服務群組或邀請網址尚未設定。',
+                'deposit_required': '訂金尚未確認入帳，不能寄送群組邀請。',
+            }[blocker]
+            raise ServiceStartConflict(blocker, message)
+        if self._invitation_delivery_status(candidate, lock=True) == 'outcome_unknown':
+            raise ServiceStartConflict('service_invitation_outcome_unknown', '上次群組邀請寄送結果尚未確認。')
         with self.connection.cursor() as c:
-            c.execute("SELECT 1 FROM client_deposit_settlement_projection WHERE case_no=%s AND settlement_state='settled'", (request['case_no'],))
-            if c.fetchone() is None:
-                raise ServiceStartConflict('deposit_required','訂金尚未確認入帳，不能寄送群組邀請。')
             identity = self.invitation_identity(candidate,group)
             c.execute('UPDATE scheduling_service_start_candidates SET invitation_identity=%s WHERE id=%s',(identity,candidate['id']))
             c.execute('UPDATE scheduling_service_start_requests SET aggregate_version=aggregate_version+1 WHERE id=%s',(request_id,))
         self._enqueue(LineRecipientType.USER,candidate['line_user_id'],
             configured_message_payload(self.connection, 'group-invitation-staff', group_invitation_payload(request['case_no'],'月嫂',group['invitation_url']), {'case_no': request['case_no']}), 'service_start_invitation',identity,'invite:'+key)
+
+    def _invitation_prerequisites(self, request, candidate, *, lock: bool):
+        if not candidate['line_user_id']:
+            return None, 'substitute_line_not_bound'
+        group = self.group(request['case_no'], lock=lock)
+        if not group or not group['group_id'] or not group['invitation_url']:
+            return None, 'service_group_not_ready'
+        try:
+            validate_invitation_url(group['invitation_url'])
+        except ValueError:
+            return None, 'service_group_not_ready'
+        with self.connection.cursor() as c:
+            c.execute("SELECT 1 FROM client_deposit_settlement_projection WHERE case_no=%s AND settlement_state='settled'", (request['case_no'],))
+            if c.fetchone() is None:
+                return None, 'deposit_required'
+        return group, None
 
     @staticmethod
     def invitation_identity(candidate,group):

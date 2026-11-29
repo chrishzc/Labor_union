@@ -130,10 +130,10 @@ def request(source=REPLY_ONLY_WEBHOOK_SOURCE, *, key="new-information"):
         CorrelationId("line-event:synthetic-event"), source, "synthetic-event")
 
 
-def deliver_reply(unit, sender):
+def deliver_reply(unit, sender, event=None):
     from subsystems.line.delivery_contracts import ClaimLineDeliveryTasksQuery
     task = unit.delivery_tasks.claim_webhook_reply(LineDeliveryTaskId(1), ClaimLineDeliveryTasksQuery("webhook-reply", NOW, 1))
-    LineDeliveryWorker(lambda: unit, sender, "webhook-reply", lambda: NOW).deliver_webhook_reply(task)
+    LineDeliveryWorker(lambda: unit, sender, "webhook-reply", lambda: NOW).deliver_webhook_reply(task, event=event)
 
 
 def provider():
@@ -453,9 +453,10 @@ def test_webhook_records_both_candidate_choices_and_replies_without_background_w
 
     def claim_registered(event_id, query):
         event = persisted[event_id]
-        snapshot = LineWebhookInboxSnapshot(event, LineWebhookProcessingStatus.PROCESSING, ExpectedVersion(1), 1,
-            LineWebhookLease(event_id, query.lease_owner, query.now, query.now + timedelta(seconds=60)))
-        return snapshot
+        received_at = NOW - timedelta(seconds=45) if failure == "expired" else NOW
+        return LineWebhookInboxSnapshot(event, LineWebhookProcessingStatus.PROCESSING, ExpectedVersion(1), 1,
+            LineWebhookLease(event_id, query.lease_owner, query.now, query.now + timedelta(seconds=60)),
+            received_at=received_at)
 
     def complete(command):
         trace.append(command.target_status.value)
@@ -473,6 +474,7 @@ def test_webhook_records_both_candidate_choices_and_replies_without_background_w
 
     def reply(token, message):
         assert trace[-1] == "commit"
+        assert token == "synthetic-token"
         assert message == {"type": "text", "text": "感謝回復!!已記錄"}
         trace.append("reply")
         if failure == "rejected":
@@ -483,8 +485,7 @@ def test_webhook_records_both_candidate_choices_and_replies_without_background_w
     unit.candidate_contact_pool_replies = SimpleNamespace(record_willingness=record_willingness)
     unit.commit = commit
     sender.reply.side_effect = reply
-    if failure == "expired":
-        unit.delivery_tasks.opportunity = LineReplyOpportunity("synthetic-token", NOW)
+    unit.delivery_tasks.opportunity = None
     import infrastructure.line.messaging_api_adapter as adapter_module
     monkeypatch.setattr(adapter_module, "LineMessagingApiAdapter", lambda token: sender)
     monkeypatch.setenv("LINE_CHANNEL_ACCESS_TOKEN", "synthetic-channel")
@@ -493,6 +494,7 @@ def test_webhook_records_both_candidate_choices_and_replies_without_background_w
     monkeypatch.setattr(line_runtime, "open_line_unit_of_work", lambda: unit)
     monkeypatch.setattr(line_runtime, "_wakeup_publisher", lambda: SimpleNamespace(publish=lambda: None))
     monkeypatch.setattr(line_runtime, "datetime", SimpleNamespace(now=lambda timezone: NOW))
+    monkeypatch.setattr("api.dependencies.line_worker_operation.record_delivery_failure", Mock())
     line_runtime.get_line_webhook_intake.cache_clear()
     try:
         intake = line_runtime.get_line_webhook_intake()
@@ -508,6 +510,7 @@ def test_webhook_records_both_candidate_choices_and_replies_without_background_w
         line_runtime.get_line_webhook_intake.cache_clear()
     assert trace.count(choice) == 1
     assert sender.reply.call_count == int(failure in {None, "rejected"})
+    assert unit.delivery_tasks.reply_reads == []
     sender.send.assert_not_called()
     if failure == "commit":
         assert "retryable_failed" in trace
@@ -618,8 +621,9 @@ def test_deferred_inbox_event_remains_leased_until_reply_attempt_finishes():
     )
     consumer = LineWebhookEventConsumer(lambda: unit, LineEventDispatcher(), "test", lambda: NOW)
 
-    def fail_reply(claimed):
+    def fail_reply(claimed, event):
         assert claimed is task
+        assert event is reserved
         assert order == []
         order.append(("reply", claimed))
         raise RuntimeError("provider unavailable")
@@ -632,6 +636,24 @@ def test_deferred_inbox_event_remains_leased_until_reply_attempt_finishes():
     intake._store = lambda _events: (1, (reserved,))
     intake.accept(b'{"events":[]}', None, CorrelationId("ordering"))
     assert order == [("reply", task), ("defer", reserved)]
+
+
+def test_immediate_reply_uses_verified_in_memory_event_after_inbox_payload_is_discarded():
+    unit, sender = Unit(), provider()
+    unit.delivery_tasks.opportunity = None
+    unit.delivery_tasks.enqueue(request())
+    original = inbox()
+    original.received_at = NOW
+    original.event.payload_json = json.dumps({
+        "replyToken": "request-memory-token",
+        "source": {"type": "user", "userId": USER.value},
+    })
+
+    deliver_reply(unit, sender, original)
+
+    sender.reply.assert_called_once_with("request-memory-token", {"type": "text", "text": "synthetic copy"})
+    sender.send.assert_not_called()
+    assert unit.delivery_tasks.reply_reads == []
 
 
 def test_batch2_postback_acks_use_reply_only_without_push_fallback(monkeypatch):
@@ -723,35 +745,37 @@ def test_batch2_postback_acks_use_reply_only_without_push_fallback(monkeypatch):
     assert all(t.status is LineDeliveryStatus.FAILED for t in unit.delivery_tasks.tasks.values())
 
 
-def test_substitute_willingness_postback_uses_reply_only():
+@pytest.mark.parametrize("execution_dates", ['{"kind":"handover-v1","dates":["2026-11-02"]}', '{}'])
+def test_substitute_willingness_postback_uses_reply_only_for_active_handover(execution_dates):
     from infrastructure.mysql.service_start_repository import MySqlServiceStartRepository
 
     class FakeCursor:
-        def __init__(self):
-            self.rows = [
-                {"id": 9, "request_id": 4, "staff_id": 12, "willingness": "pending",
-                 "case_no": "CASE-1", "status": "substitute_required", "selected_candidate_id": 9},
-                {"id": 4, "case_no": "CASE-1", "status": "substitute_required", "created_by": "admin:1",
-                 "request_type": "substitute", "request_kind": "leave", "confirmed_version_id": None, "execution_dates": "{}"},
-                {"ok": 1},
-            ]
-            self.i = 0
         def __enter__(self): return self
         def __exit__(self, *_): return False
-        def execute(self, *_args): pass
-        def fetchone(self):
-            if self.i < len(self.rows):
-                r = self.rows[self.i]; self.i += 1; return r
-            return None
 
-    class FakeRepo(MySqlServiceStartRepository):
-        def is_current_request(self, request):
-            return True
+        def execute(self, sql, _params):
+            if "FROM scheduling_service_start_candidates c " in sql:
+                self.row = {"id": 9, "request_id": 4, "staff_id": 12, "willingness": "pending",
+                            "case_no": "CASE-1", "status": "substitute_required", "selected_candidate_id": 9}
+            elif "FROM scheduling_service_start_requests WHERE id=" in sql:
+                self.row = {"id": 4, "execution_dates": execution_dates}
+            elif "FROM line_identity_role_bindings b " in sql:
+                self.row = {"ok": 1}
+            else:
+                assert sql.startswith("UPDATE scheduling_service_start_")
+
+        def fetchone(self):
+            return self.row
 
     unit = Unit()
-    repo = FakeRepo(SimpleNamespace(cursor=lambda: FakeCursor()))
+    repo = MySqlServiceStartRepository(SimpleNamespace(cursor=FakeCursor))
     repo.deliveries = unit.delivery_tasks
-    assert repo.record_willingness("tok-12345678901234567890", USER.value, "willing", "service-start-reply:ev-sub-1") is True
+    recorded = repo.record_willingness("tok-12345678901234567890", USER.value, "willing", "service-start-reply:ev-sub-1")
+    if execution_dates == '{}':
+        assert recorded is False
+        assert not unit.delivery_tasks.tasks
+        return
+    assert recorded is True
     task = unit.delivery_tasks.tasks[1]
     assert task.request.source_aggregate_type == REPLY_ONLY_WEBHOOK_SOURCE
     assert task.request.source_aggregate_identity == "ev-sub-1"

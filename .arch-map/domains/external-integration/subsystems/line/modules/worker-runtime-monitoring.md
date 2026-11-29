@@ -14,11 +14,12 @@
   - `infrastructure/mysql/line_webhook_inbox_repository.py` — Webhook 事件保存、租約、轉交背景與結果記錄。
   - `subsystems/line/webhook_event_consumer.py` — 逐事件業務提交與失敗隔離，原交易保留新 Reply 任務供 Webhook 提交後發送。
   - `subsystems/line/runtime_monitoring_application.py`
-  - `subsystems/line/runtime_alert_application.py` — heartbeat／health observation 持久化與 RuntimeLineAlertProjector；2026-10-30 全部管理員告警退役後只保留監測與事件，projector 不產生 delivery intent／task。
+  - `subsystems/line/runtime_alert_application.py` — 將 heartbeat 與探測結果交由 API 程序內狀態保存，管理員告警退役後不產生 delivery intent／task。
+  - `infrastructure/runtime/monitor_state.py` — 每個已知元件的最新觀測、兩次觀測防抖與最多 500 筆近期狀態變化。
 - primary: `subsystems/line/runtime_status_query.py` — 給已驗證管理員 LIFF 的唯讀去敏摘要、既有 freshness 與未知狀態；不探測外部服務或寫入。
-- persistence adapter: `infrastructure/mysql/runtime_monitor_repository.py`
+- persistence adapter: `infrastructure/mysql/runtime_monitor_repository.py` — 正式佇列與歷史恢復證據的唯讀查詢，告警對象維護沿用既有實作。
 - Production media capacity observations read the configured shared NAS root; missing configuration is unknown, never a healthy local fallback. Development observations retain their existing MEDIA_STORAGE_ROOT.
-- 狀態摘要與佇列計數只使用既有監測／delivery 資料表，計數排除已退役管理員告警；不依賴個別偏好表，不吞掉必要資料表的權限／缺表錯誤。
+- 狀態摘要讀 API 程序記憶體。佇列計數讀 MySQL 正式 delivery 資料並排除已退役管理員告警；不依賴個別偏好表，不吞掉必要資料表的權限／缺表錯誤。
 
 ## Contracts
 - `subsystems/line/runtime_contracts.py::LineWorkerHeartbeat` — success／failure heartbeat typed fact。

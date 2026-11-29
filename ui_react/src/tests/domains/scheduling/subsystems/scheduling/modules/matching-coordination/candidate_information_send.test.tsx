@@ -7,6 +7,7 @@ import { matchingCandidateWorkflowClient, type MatchingAvailability } from '../.
 import { publishStaffAvailabilityChange } from '../../../../../../../api/staff_availability/staff_availability_changes';
 import { queryOrderInformation } from '../../../../../../../api/orders/order_information_client';
 import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
+import { sessionClient } from '../../../../../../../api/auth/session_client';
 import { orderMutationFlowStore } from '../../../../../../../adapters/orders/order_mutation_flow_store';
 
 const { createInformationCommand, createWillingnessCommand } = vi.hoisted(() => ({ createInformationCommand: vi.fn(), createWillingnessCommand: vi.fn() }));
@@ -172,7 +173,7 @@ it.each([null, 'sent', 'failed', 'queued', 'pending', 'retryable_failed', 'cance
   }] });
   render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" />);
   const card = within(await screen.findByRole('article'));
-  fireEvent.click(card.getByRole('button', { name: '寄送通知（測試月嫂）' }));
+  fireEvent.click(card.getByRole('button', { name: status === 'failed' ? '重送通知（測試月嫂）' : '寄送通知（測試月嫂）' }));
   await waitFor(() => expect(client.sendInformation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     candidateId: 3, resend: true, previewFingerprint: undefined,
   })));
@@ -200,22 +201,21 @@ it.each(['workbench', 'legacy'] as const)('shows a single enabled 寄送通知 b
   expect(screen.queryByRole('button', { name: /確認寄送|再次寄送|預覽並寄送/ })).not.toBeInTheDocument();
 });
 
-it('shows only changed information on the candidate card without opening another preview', async () => {
+it('reads the current candidate without requesting a comparison after a successful send', async () => {
   const initial = await client.query('CASE-1');
   vi.mocked(client.query).mockResolvedValueOnce({ ...initial, candidates: [{
-    ...initial.candidates[0], information_changes: [
-      { document: '訂單資訊－1｜月嫂薪資', section: '服務約定', field: '預計開始日', before: '2026-10-01', after: '2026-10-02' },
-      { document: '訂單資訊－2', section: '飲食需求', field: '過敏體質', before: null, after: '花生' },
-    ],
+    ...initial.candidates[0],
+    information: { ...initial.candidates[0].information, package: {
+      status: 'sent', sent_at: '2026-10-01T00:00:00Z', event_id: 11, line_task_id: 4,
+    } },
   }] });
   render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" />);
   const card = within(await screen.findByRole('article'));
-  expect(card.getByText('資料已改變，請重新寄送確認意願')).toBeVisible();
-  expect(card.getByText('2026-10-01 → 2026-10-02')).toBeVisible();
-  expect(card.getByText('未列出 → 花生')).toBeVisible();
+  expect(card.getByRole('button', { name: '寄送通知（測試月嫂）' })).toBeEnabled();
+  expect(card.queryByText('資料已改變，請重新寄送確認意願')).not.toBeInTheDocument();
   expect(card.queryByRole('region', { name: '寄送預覽' })).not.toBeInTheDocument();
   expect(client.sendInformation).not.toHaveBeenCalled();
-  expect(client.query).toHaveBeenCalledWith('CASE-1', expect.objectContaining({ compareSentInformation: true }));
+  expect(client.query).toHaveBeenCalledWith('CASE-1', { signal: expect.any(AbortSignal) });
 });
 
 it('previews all four pages before the candidate cards and sends only from the named card', async () => {
@@ -308,6 +308,28 @@ it('shows the send failure for caregiver_has_no_line_delivery_identity without r
   expect(await screen.findByRole('alert')).toHaveTextContent(message);
   expect(screen.queryByText('寄送結果尚未確認；請確認寄送結果。')).not.toBeInTheDocument();
   expect(client.sendInformation).toHaveBeenCalledTimes(1);
+});
+
+it('recovers an unknown candidate send with the same key before accepting a fresh send', async () => {
+  sessionClient.setSession('synthetic-token', { id: 1, username: 'operator-1', display_name: 'Fixture', role: 'system_admin' });
+  vi.mocked(client.sendInformation).mockRejectedValueOnce(new Error('connection lost'));
+  try {
+    const first = render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" />);
+    fireEvent.click(await screen.findByRole('button', { name: '寄送通知（測試月嫂）' }));
+    await screen.findByRole('button', { name: '確認寄送結果' });
+    first.unmount();
+    orderMutationFlowStore.clearAll();
+    render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" />);
+    const send = await screen.findByRole('button', { name: '寄送通知（測試月嫂）' });
+    expect(send).toBeDisabled();
+    fireEvent.click(await screen.findByRole('button', { name: '確認寄送結果' }));
+    await waitFor(() => expect(send).toBeEnabled());
+    expect(createInformationCommand).toHaveBeenCalledTimes(1);
+    expect(client.sendInformation).toHaveBeenNthCalledWith(2, vi.mocked(client.sendInformation).mock.calls[0][0]);
+  } finally {
+    sessionClient.clearSession();
+    sessionStorage.clear();
+  }
 });
 
 it('retains the existing willingness note and explains an unchanged confirmation', async () => {

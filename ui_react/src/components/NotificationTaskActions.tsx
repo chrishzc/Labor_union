@@ -3,6 +3,8 @@ import { useRef, useState } from 'react';
 import { hcmResubmissionClient, type HcmReviewSkipPreview } from '../api/case_import/hcm_resubmission_client';
 import { importFieldIssueHref } from '../api/case_import/import_field_issues';
 import { notificationTasksClient, notificationFailure, type NotificationItem } from '../api/line_notifications/notification_tasks_client';
+import { LineDeliveryTaskActions } from './LineDeliveryTaskActions';
+import { LineNotificationFailureActions } from './LineNotificationFailureActions';
 export function notificationHref(item:NotificationItem):string | null {
   const caseNo = encodeURIComponent(item.case_no ?? '');
   switch(item.source) {
@@ -10,10 +12,15 @@ export function notificationHref(item:NotificationItem):string | null {
     case 'staff_profile': return `#staff?profile_request=${item.reference_id}`;
     case 'import_fields': return item.case_no ? importFieldIssueHref(item.case_no, item.import_field_issues?.[0]) : null;
     case 'service_start': return `#scheduling?tab=coordination&case_no=${caseNo}&request=${item.reference_id}`;
-    case 'delivery': return `#line-management?tab=delivery&task=${item.reference_id}`;
+    case 'delivery': {
+      if (!item.case_no) return null;
+      if (item.work_area === 'groups') return `#line-management?tab=order_groups&group_q=${caseNo}&group_open=${caseNo}`;
+      if (item.work_area === 'scheduling') return `#order-workbench-v2?case=${caseNo}&work=service&staffing=upcoming`;
+      if (item.work_area === 'payments') return `#finance?tab=client-receipts&case_no=${caseNo}`;
+      return null;
+    }
     case 'payment_receipt': return '#finance?'+new URLSearchParams({tab:'accounting-warnings',case_no:item.case_no??'',
       ...(item.receipt?{receipt_stage:item.receipt.payment_stage,settlement_identity:item.receipt.settlement_identity}:{})});
-    case 'notification_failure': return `#line-management?tab=delivery&view=failures&issue=${encodeURIComponent(item.failure!.issue_key)}`;
     case 'identity': return `#line-management?tab=binding&identity=reviews&review=${item.reference_id}`;
     case 'runtime': return '/line-mobile-admin?target=staff_review';
     case 'followup': return `#order-workbench-v2?case=${caseNo}&work=matching`;
@@ -29,6 +36,12 @@ export function NotificationTaskActions({ item, onCommitted, expanded }: {
   return <>
     {canDismiss && <ReminderDismissal key={item.id} item={item} onCommitted={onCommitted} />}
     {item.source === 'staff_binding' && <StaffBindingReminder key={item.id} item={item} />}
+    {item.source === 'delivery' && expanded && item.reference_id !== null && (
+      <LineDeliveryTaskActions id={item.reference_id} onCommitted={onCommitted} />
+    )}
+    {item.source === 'notification_failure' && expanded && item.failure && (
+      <LineNotificationFailureActions issueKey={item.failure.issue_key} onCommitted={onCommitted} />
+    )}
     {item.source === 'group' && expanded && <section aria-label="案件建群方式"><h3>建立與綁定案件群組</h3><pre style={{whiteSpace:'pre-wrap',font:'inherit'}}>{item.message}</pre><a className="np-button" href={`#line-management?tab=order_groups&group_q=${encodeURIComponent(item.case_no!)}`}>查看本案群組設定</a></section>}
   </>;
 }

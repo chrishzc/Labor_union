@@ -358,12 +358,18 @@ describe('Route Guard & Shell Hash Navigation', () => {
       ['#line-management?tab=toString', 'LINE 營運'],
       ['#line?tab=__proto__', 'LINE 營運'],
       ['#line?tab=unknown-tab', 'LINE 營運'],
-      ['#line?tab=delivery', '通知與寄送'],
     ])('%s 選取「%s」', (hash, navTitle) => {
       window.history.replaceState(null, '', hash);
       render(<App />);
 
       expect(screen.getByTitle(navTitle)).toHaveClass('active');
+    });
+
+    it('舊寄送分頁改由通知事項承接', async () => {
+      window.history.replaceState(null, '', '#line?tab=delivery');
+      render(<App />);
+      expect(await screen.findByRole('heading', { name: '通知事項' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '寄送與異常' })).not.toBeInTheDocument();
     });
   });
 

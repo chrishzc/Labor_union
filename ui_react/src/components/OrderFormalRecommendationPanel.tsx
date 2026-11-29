@@ -13,6 +13,7 @@ import { sessionClient } from '../api/auth/session_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { OrderMultiCaregiverPlanPanel } from './OrderMultiCaregiverPlanPanel';
 import { CANDIDATE_INFORMATION_LABELS, OrderPreviewPages, OrderPreviewSections } from './OrderCandidateInformationPanel';
+import { LineNotificationTaskAlert } from './LineNotificationWorkStatus';
 import { StaffWebProfilePreview } from './StaffWebProfilePreview';
 import { OrderRecommendationReplacementPanel } from './OrderRecommendationReplacementPanel';
 import { compareStaffUnionNumbers, staffDisplayLabel } from '../adapters/staff/staff_directory_adapter';
@@ -745,6 +746,10 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
           {current.contact.customer_decision === 'declined' && <div role="alert"><strong>客戶未接受本次推薦</strong><p>請確認客戶需求後，在上方「更換月嫂」選擇新的人選。</p></div>}
           {current.contact.customer_decision === 'contact_requested' && <div role="status"><strong>客戶希望進一步聯絡</strong><p>請查看客戶留言並回覆；客戶仍可由原 LINE 卡片接受配對，也可由人員記錄決定。</p></div>}
           {current.contact.customer_decision !== 'accepted' && <section className="formal-recommendation-customer-info" aria-label="客戶確認資訊"><div className="formal-recommendation-summary"><div><h4>客戶確認資訊</h4><p>本次推薦方案的確認內容與寄送狀態。</p></div><span>{profileStatusLabel(confirmationDeliveryStatus)}</span></div>
+            <LineNotificationTaskAlert taskId={current.contact.customer_confirmation_task_id}
+              status={confirmationDeliveryStatus} title="客戶確認包"
+              canRetry={!protectedOperation && current.contact.customer_decision === 'pending'}
+              onCommitted={reload} />
             {confirmationPreview.status === 'loading' && <p role="status">正在檢查確認資訊…</p>}
             {confirmationPreview.status === 'ready' && confirmationPreview.data.service_period_start && confirmationPreview.data.service_period_end && <p className="formal-recommendation-hint">
               已保存服務日期：{confirmationPreview.data.service_period_start} ～ {confirmationPreview.data.service_period_end}
@@ -788,7 +793,13 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
                 </OrderPreviewPages>
               </>}
             </section>
-            {confirmationPreview.status === 'ready' && canCommunicate && confirmationPreview.data.blockers.length > 0 && <div className="formal-recommendation-blockers" role="alert"><strong>尚不能寄送</strong><ul>{confirmationPreview.data.blockers.map(blocker => <li key={blocker}>{blocker}</li>)}</ul></div>}
+            {confirmationPreview.status === 'ready' && canCommunicate && confirmationPreview.data.blockers.length > 0 && <div className="formal-recommendation-blockers" role="alert">
+              <strong>尚不能寄送</strong>
+              <ul>{confirmationPreview.data.blockers.map(blocker => <li key={blocker}>
+                {blocker}
+                {blocker === '客戶尚未完成 LINE 綁定。' && <a href="#line-management?tab=binding">前往 LINE 身分綁定核對</a>}
+              </li>)}</ul>
+            </div>}
             {canCommunicate && current.contact.all_willing && <>
               <details><summary>調整寄送訊息</summary><label>確認資訊備註<textarea aria-label={`方案 ${current.plan.planId} 確認資訊備註`} value={resumeNote} maxLength={1000} disabled={protectedOperation} onChange={event => setResumeNote(event.target.value)} /></label></details>
               <button className="formal-recommendation-primary" type="button" disabled={protectedOperation || confirmationPreview.status !== 'ready' || !confirmationPreview.data.send_allowed || !resumeNote.trim()} onClick={() => void sendProfiles()}>{current.contact.customer_profiles_status === null ? '寄送確認資訊給客戶' : '重新寄送確認資訊給客戶'}</button>

@@ -93,7 +93,7 @@ export const NAV_ITEMS: NavItem[] = [
 
   // LINE Section
   { id: 'line-management', icon: ClipboardList, label: 'LINE 營運', section: 'line' },
-  { id: 'line-notifications', icon: Send, label: '通知與寄送', section: 'line' },
+  { id: 'line-notifications', icon: Send, label: '通知與發送', section: 'line' },
   { id: 'line-interface', icon: PanelTop, label: 'LINE 介面設定', section: 'line' },
   { id: 'line-faq', icon: BookOpenText, label: 'LINE 常見問答', section: 'line' },
 
@@ -138,6 +138,7 @@ export const MasterLayout: React.FC<MasterLayoutProps> = ({
 }) => {
   const [systemOnline, setSystemOnline] = useState<boolean | null>(null);
   const [latencyText, setLatencyText] = useState<string>('查詢中');
+  const [recentErrorsText, setRecentErrorsText] = useState('');
   const [isDegraded, setIsDegraded] = useState<boolean>(false);
   const [showLogoutModal, setShowLogoutModal] = useState<boolean>(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
@@ -200,6 +201,9 @@ export const MasterLayout: React.FC<MasterLayoutProps> = ({
         setSystemOnline(true);
         const p95 = snapshot.p95_response_time_upper_bound_ms;
         const avg = snapshot.average_response_time_ms;
+        const { recent_error_count: count, error_window_seconds: windowSeconds } = snapshot;
+        setRecentErrorsText(count === undefined || windowSeconds === undefined
+          ? '' : `近 ${windowSeconds / 60} 分鐘有 ${count} 筆 HTTP 錯誤。`);
 
         if (p95 !== null && p95 >= 2000) {
           setIsDegraded(true);
@@ -219,6 +223,7 @@ export const MasterLayout: React.FC<MasterLayoutProps> = ({
         setSystemOnline(false);
         setIsDegraded(false);
         setLatencyText('離線');
+        setRecentErrorsText('');
       }
     }
 
@@ -322,14 +327,14 @@ export const MasterLayout: React.FC<MasterLayoutProps> = ({
             className="system-status-indicator"
             data-testid="system-status-indicator"
             title={systemOnline === null ? '正在確認系統連線，請稍候。'
-              : systemOnline ? (isDegraded ? '系統已連線，回應較慢，請等候處理結果。' : '系統連線正常。')
+              : systemOnline ? `${isDegraded ? '系統已連線，回應較慢，請等候處理結果。' : '系統連線正常。'}${recentErrorsText}`
               : '目前無法連線。若剛送出操作，連線恢復後請先核對原操作結果。'}
           >
             <span
               className={`status-dot ${systemOnline === null ? 'pending' : systemOnline ? (isDegraded ? 'degraded' : 'online') : 'offline'}`}
             />
             <span className="system-status-label">{systemOnline === null ? '查詢中' : systemOnline ? '系統在線' : '系統離線'}</span>
-            <span className="sr-only">{systemOnline ? `，目前延遲 ${latencyText}` : ''}</span>
+            <span className="sr-only">{systemOnline ? `，目前延遲 ${latencyText}。${recentErrorsText}` : ''}</span>
           </div>
 
           <button

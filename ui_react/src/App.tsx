@@ -85,7 +85,6 @@ export const HASH_ALIASES: Record<string, PageType> = {
 /** 舊版 #line-management?tab= 深連結依分頁責任導向新頁面。 */
 const LINE_TAB_PAGES: Record<string, PageType> = {
   push_queue: 'line-notifications',
-  delivery: 'line-notifications',
   richmenu: 'line-interface',
   message_flow: 'line-notifications',
   liff: 'line-interface',
@@ -96,6 +95,7 @@ const DEFAULT_PAGE: PageType = 'order-workbench-v2';
 function getPageFromHash(): PageType {
   const [hashPath, hashQuery = ''] = window.location.hash.replace(/^#\/?/, '').split('?', 2);
   const tab = new URLSearchParams(hashQuery).get('tab') ?? '';
+  if (tab === 'delivery' && ['line', 'line-management', 'line-notifications'].includes(hashPath)) return 'notifications';
   if (hashPath === 'line-interface' && tab === 'message_flow') return 'line-notifications';
   if (hashPath === 'line-management' || hashPath === 'line') {
     const tabPage = Object.hasOwn(LINE_TAB_PAGES, tab) ? LINE_TAB_PAGES[tab] : undefined;
@@ -117,6 +117,7 @@ const AppContent: React.FC = () => {
   const sessionScope = useSyncExternalStore(subscribeAdminSessionScope, getAdminSessionScopeRevision);
   const [requestedPage, setRequestedPage] = useState<PageType>(getPageFromHash);
   const [notificationNavigation, setNotificationNavigation] = useState(0);
+  const [notificationTasksNavigation, setNotificationTasksNavigation] = useState(0);
   const [workbenchHomeRequest, setWorkbenchHomeRequest] = useState(0);
   const isRoot = sessionClient.getUser()?.is_root === true;
   const currentPage = canNavigateToPage(requestedPage, isRoot) ? requestedPage : DEFAULT_PAGE;
@@ -128,7 +129,7 @@ const AppContent: React.FC = () => {
     const handleHashChange = (event: HashChangeEvent) => {
       const nextHash = window.location.hash;
       const page = getPageFromHash();
-      if (page === 'line-notifications' && event.newURL && new URL(event.newURL).hash !== nextHash) return;
+      if ((page === 'line-notifications' || page === 'notifications') && event.newURL && new URL(event.newURL).hash !== nextHash) return;
       const previousHash = event.oldURL ? new URL(event.oldURL).hash : committedHash.current;
       if (nextHash === committedHash.current && (page !== 'line-notifications' || nextHash === previousHash)) return;
       window.history.replaceState(null, '', previousHash || '#order-workbench-v2');
@@ -137,6 +138,9 @@ const AppContent: React.FC = () => {
         window.history.replaceState(null, '', nextHash);
         setRequestedPage(page);
         if (page === 'line-notifications') setNotificationNavigation(value => value + 1);
+        if (page === 'notifications' && new URLSearchParams(nextHash.split('?')[1]).get('tab') === 'delivery') {
+          setNotificationTasksNavigation(value => value + 1);
+        }
         window.dispatchEvent(new HashChangeEvent('hashchange'));
       });
     };
@@ -234,7 +238,7 @@ const AppContent: React.FC = () => {
         <StaffIdentityProvider key={currentPage} enabled={['order-workbench-v2', 'clients', 'finance', 'payment-reminder-settings', 'line-management', 'line-notifications', 'line-interface'].includes(currentPage)}>
         <Suspense fallback={<div className="app-route-loading" role="status" aria-live="polite">載入頁面中…</div>}>
         {/* Operations Section */}
-        {currentPage === 'notifications' && <NotificationTasksPage />}
+        {currentPage === 'notifications' && <NotificationTasksPage key={notificationTasksNavigation} />}
         {currentPage === 'order-workbench-v2' && <OrderWorkbenchV2Page homeNavigationRequest={workbenchHomeRequest} />}
         {currentPage === 'scheduling' && <SchedulingPage />}
         {currentPage === 'staff' && <StaffPage />}
