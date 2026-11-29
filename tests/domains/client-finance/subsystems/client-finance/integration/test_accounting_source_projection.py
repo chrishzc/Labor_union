@@ -1,4 +1,8 @@
 from subsystems.client_finance import accounting_source_query as projection
+from infrastructure.mysql.client_payments_query_repository import (
+    query_case_accounting,
+    query_recorded_collection_stage_items_batch,
+)
 
 
 class FakeCursor:
@@ -54,6 +58,123 @@ class FakeConnection:
 
     def close(self):
         self.closed = True
+
+
+class FakeAccountingCursor:
+    def __init__(self):
+        self.calls = []
+        self._result = []
+        self.obligation = {
+            "case_no": "115000001", "obligation_identity": "first:115000001",
+            "obligation_type": "first", "direction": "receivable_from_client",
+            "due_date": "2026-05-10", "status": "open", "amount_due_ntd": 10000,
+            "projection_version": 3, "after_amount_ntd": 10000, "source_event_identity": "event-3",
+            "account_version": 5, "client_name": "Client", "confirmation_kind": "paid",
+            "amount_snapshot_ntd": 500, "historical_event": 12,
+            "historical_payment_date": "2026-05-11", "recognized_ntd": 200,
+        }
+        self.allocations = [
+            {"case_no": "115000001", "id": 1, "entry_type": "receipt", "reversed_type": None,
+             "obligation_identity": "first:115000001", "amount_ntd": 3000,
+             "occurred_on": "2026-05-11", "allocation_ordinal": 1,
+             "format_id": "bank", "reconciliation_reference": None, "summary": None,
+             "bank_amount_ntd": 3000, "transfer_fee_ntd": 0},
+            {"case_no": "115000001", "id": 2, "entry_type": "reversal", "reversed_type": "receipt",
+             "obligation_identity": "first:115000001", "amount_ntd": 500,
+             "occurred_on": "2026-05-12", "allocation_ordinal": 1,
+             "format_id": "bank", "reconciliation_reference": None, "summary": None,
+             "bank_amount_ntd": None, "transfer_fee_ntd": None},
+        ]
+        self.overages = [
+            {"case_no": "115000001", "receivable_obligation_identity": "first:115000001",
+             "overage_amount_ntd": 400},
+            {"case_no": "115000001", "receivable_obligation_identity": "first:115000001",
+             "overage_amount_ntd": 250},
+        ]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def execute(self, sql, params):
+        self.calls.append((sql, params))
+        requested_cases = set(params if isinstance(params, tuple) else (params,))
+        if "FROM client_obligations o JOIN client_obligation_events e" in sql:
+            self._result = [self.obligation] if self.obligation["case_no"] in requested_cases else []
+        elif "UNION ALL" in sql and "client_over_refund_recoveries recovery" in sql:
+            self._result = [row for row in self.overages if row["case_no"] in requested_cases]
+        elif "AS unallocated_ntd" in sql:
+            self._result = []
+        elif "FROM client_ledger_entries l JOIN client_ledger_obligation_allocations x" in sql:
+            self._result = [row for row in self.allocations if row["case_no"] in requested_cases]
+        elif "FROM client_obligations o JOIN client_ledger_entries l" in sql:
+            self._result = [row for row in self.allocations if row["case_no"] in requested_cases]
+        elif "FROM client_receipt_overage_dispositions d" in sql:
+            self._result = [row for row in self.overages[:1] if row["case_no"] in requested_cases]
+        elif "SELECT recovery.refund_obligation_identity" in sql:
+            self._result = [row for row in self.overages[1:] if row["case_no"] in requested_cases]
+        elif "SELECT r.*,e.after_amount_ntd original" in sql:
+            self._result = []
+        elif "SELECT e.id,e.recovery_identity" in sql:
+            self._result = []
+        else:
+            raise AssertionError(f"unexpected accounting query: {sql}")
+
+    def fetchone(self):
+        return self._result[0] if self._result else None
+
+    def fetchall(self):
+        return self._result
+
+
+class FakeAccountingConnection:
+    def __init__(self):
+        self.cursor_instance = FakeAccountingCursor()
+
+    def cursor(self):
+        return self.cursor_instance
+
+
+def test_recorded_collection_stage_batch_matches_single_case_accounting():
+    connection = FakeAccountingConnection()
+
+    single_items, _transactions = query_case_accounting(connection, "115000001")
+    batch = query_recorded_collection_stage_items_batch(connection, ("115000001", "115000002"))
+
+    assert set(batch) == {"115000001", "115000002"}
+    assert batch["115000001"] == single_items
+    assert batch["115000002"] == ()
+    item = batch["115000001"][0]
+    assert item.expected_ntd == 12700
+    assert item.actual_ntd == 3650
+    assert item.recognized_ntd == 200
+    assert item.has_payment is True
+    assert item.payment_evidence == "historical_paid"
+    assert item.payment_date == "2026-05-11"
+    batch_sql = "\n".join(sql for sql, _params in connection.cursor_instance.calls if "IN (%s,%s)" in sql)
+    assert "o.obligation_type IN ('deposit','first','second')" in batch_sql
+    assert "h.obligation_projection_version=o.projection_version" in batch_sql
+    assert "n.target_identity=o.obligation_identity" in batch_sql
+    assert "x.obligation_identity=o.obligation_identity" in batch_sql
+    assert "JOIN client_ledger_entries l ON l.case_no=o.case_no" in batch_sql
+    assert "ON o.case_no=recovery.case_no" in batch_sql
+    assert "UNION ALL" in batch_sql
+
+
+def test_recorded_collection_stage_batch_chunks_at_one_hundred_cases():
+    connection = FakeAccountingConnection()
+    cases = tuple(f"case-{index:03}" for index in range(101))
+
+    result = query_recorded_collection_stage_items_batch(connection, cases)
+
+    assert tuple(result) == cases
+    obligation_queries = [
+        (sql, params) for sql, params in connection.cursor_instance.calls
+        if "FROM client_obligations o JOIN client_obligation_events e" in sql
+    ]
+    assert [len(params) for _sql, params in obligation_queries] == [100, 1]
 
 
 def test_projects_raw_source_tables_and_explicit_gaps():

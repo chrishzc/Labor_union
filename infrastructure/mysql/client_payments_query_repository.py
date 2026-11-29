@@ -10,7 +10,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterator, Mapping, Sequence
 
 from pymysql.err import OperationalError
 from infrastructure.mysql.case_category_query import CASE_CATEGORY_SQL
@@ -671,7 +671,7 @@ def query_case_accounting(
             'JOIN client_ledger_entries l ON l.id=e.receipt_ledger_entry_id LEFT JOIN finance_import_rows b ON b.id=e.finance_import_row_id '
             "WHERE r.case_no=%s AND e.event_type='collected' ORDER BY e.id",(case_no,))
         recovery_transactions=cursor.fetchall()
-    sums, transactions = {}, []
+    transactions = []
     for row in unallocated_rows:
         kind = row['entry_type']
         amount = int(row['unallocated_ntd']) * (-1 if kind in {'reversal', 'refund_reversal'} else 1)
@@ -688,7 +688,6 @@ def query_case_accounting(
             continue
         identity = row["obligation_identity"]
         amount = int(row["amount_ntd"]) * (-1 if kind in {"reversal", "refund_reversal", "subsidy_return_reversal"} else 1)
-        sums[identity] = sums.get(identity, 0) + amount
         bank = "manual" if ((row.get("reconciliation_reference") or "").startswith("manual") or row.get("summary") == "人工補登") else row["format_id"]
         transactions.append(ClientAccountingTransaction(
             f"client-entry:{row['id']}:{identity}", identity, str(row["occurred_on"]), kind,
@@ -696,41 +695,7 @@ def query_case_accounting(
             None if row.get('bank_amount_ntd') is None else int(row['bank_amount_ntd']),
             None if row.get('transfer_fee_ntd') is None else int(row['transfer_fee_ntd']),
         ))
-    allocated = dict(sums)
-    for row in (*overages, *refund_overages):
-        identity = row["receivable_obligation_identity"]
-        sums[identity] = sums.get(identity, 0) + int(row["overage_amount_ntd"])
-    labels = {"deposit": "訂金", "first": "第一期", "second": "第二期", "refund": "客戶退款", "subsidy_return": "補助退款／工會代墊", "adjustment": "帳務調整"}
-    items = []
-    for row in obligations:
-        identity = row["obligation_identity"]
-        # Client obligations are remaining-balance projections, including after
-        # date-only owner events. Nominal amount is remaining plus effective
-        # allocated cash; explicit surplus is displayed only in actual cash.
-        recognized = int(row.get('recognized_ntd') or 0)
-        expected = int(row["amount_due_ntd"]) + allocated.get(identity, 0) + recognized
-        if row['status']=='settled':
-            expected = max(expected,int(row['after_amount_ntd']))
-        paid = sums.get(identity, 0)
-        if row["confirmation_kind"] == "paid":
-            paid += int(row["amount_snapshot_ntd"])
-        label = labels.get(row["obligation_type"], "帳務款項")
-        if identity.startswith("client-cancellation:"):
-            label = "取消結算退款" if row["direction"] == "payable_to_client" else "取消結算補收"
-        items.append(ClientAccountingItem(
-            identity, "receivable" if row["direction"] == "receivable_from_client" else "payable",
-            label, str(row["client_name"]), expected,
-            paid, identity in sums or row["confirmation_kind"] == "paid",
-            f"{row['account_version']}:{row['projection_version']}:{row['historical_event'] or 0}",
-            None if row["due_date"] is None else str(row["due_date"]),
-            settled=row["confirmation_kind"] == "settled" or row["status"] == "settled",
-            recognized_ntd=recognized,
-            payment_stage=row["obligation_type"] if row["obligation_type"] in {"deposit", "first", "second"} else None,
-            obligation_type=row["obligation_type"],
-            source_event_identity=row.get('source_event_identity'),
-            payment_evidence=('historical_' + row['confirmation_kind']) if row.get('confirmation_kind') else None,
-            payment_date=str(row['historical_payment_date']) if row.get('historical_payment_date') else None,
-        ))
+    items = list(_project_accounting_items(obligations, allocations, overages, refund_overages))
     valid = {item.identity for item in items}
     for row in recovery_rows:
         items.append(ClientAccountingItem(row['recovery_identity'],'receivable','客戶退款超付追償',row['client_name'],int(row['original']),int(row['collected']),int(row['collected'])>0,
@@ -738,3 +703,144 @@ def query_case_accounting(
     transactions.extend(ClientAccountingTransaction(f"client-recovery:{r['id']}",r['recovery_identity'],str(r['occurred_on']),'receipt',int(r['amount']),r['format_id']) for r in recovery_transactions)
     valid.update(row['recovery_identity'] for row in recovery_rows)
     return tuple(items), tuple(row for row in transactions if row.item_identity in valid or row.item_identity == 'unallocated')
+
+
+def query_recorded_collection_stage_items_batch(
+    connection: Any, case_nos: Sequence[str],
+) -> dict[str, tuple[ClientAccountingItem, ...]]:
+    """Read recorded collection-stage obligations in chunks of at most 100 cases."""
+    cases = tuple(dict.fromkeys(_case_no(case_no) for case_no in case_nos))
+    result: dict[str, tuple[ClientAccountingItem, ...]] = {case_no: () for case_no in cases}
+    for offset in range(0, len(cases), 100):
+        chunk = cases[offset:offset + 100]
+        placeholders = ",".join("%s" for _ in chunk)
+        params = tuple(chunk)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT o.case_no,o.obligation_identity,o.obligation_type,o.direction,o.due_date,o.status,"
+                "o.amount_due_ntd,o.projection_version,e.after_amount_ntd,e.source_event_identity,"
+                "COALESCE(a.aggregate_version,0) AS account_version,c.name AS client_name,"
+                "h.confirmation_kind,h.amount_snapshot_ntd,h.current_event_id AS historical_event,"
+                "he.payment_date AS historical_payment_date,"
+                "COALESCE((SELECT SUM(n.amount_ntd) FROM client_finance_noncash_events n "
+                "WHERE n.target_identity=o.obligation_identity),0) AS recognized_ntd "
+                "FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id "
+                "JOIN orders r ON r.case_no=o.case_no JOIN clients c ON c.id=r.client_id "
+                "LEFT JOIN client_finance_accounts a ON a.case_no=o.case_no "
+                "LEFT JOIN historical_client_payment_projections h ON h.obligation_identity=o.obligation_identity "
+                "AND h.case_no=o.case_no AND h.amount_snapshot_ntd=o.amount_due_ntd "
+                "AND h.obligation_projection_version=o.projection_version "
+                "AND h.account_version=COALESCE(a.aggregate_version,0) "
+                "LEFT JOIN historical_client_payment_events he ON he.id=h.current_event_id AND he.case_no=o.case_no "
+                f"WHERE o.case_no IN ({placeholders}) AND o.obligation_type IN ('deposit','first','second') "
+                "AND o.status<>'cancelled' ORDER BY o.case_no,o.obligation_identity",
+                params,
+            )
+            obligations = cursor.fetchall()
+            cursor.execute(
+                "SELECT o.case_no,l.id,l.entry_type,base.entry_type AS reversed_type,"
+                "x.obligation_identity,x.amount_ntd FROM client_obligations o "
+                "JOIN client_ledger_entries l ON l.case_no=o.case_no "
+                "JOIN client_ledger_obligation_allocations x ON x.ledger_entry_id=l.id "
+                "AND x.obligation_identity=o.obligation_identity "
+                "LEFT JOIN client_ledger_entries base ON base.id=l.reversal_of_entry_id "
+                f"WHERE o.case_no IN ({placeholders}) AND o.obligation_type IN ('deposit','first','second') "
+                "AND o.status<>'cancelled' ORDER BY o.case_no,l.id,x.allocation_ordinal",
+                params,
+            )
+            allocations = cursor.fetchall()
+            cursor.execute(
+                "SELECT o.case_no,d.receivable_obligation_identity,d.overage_amount_ntd "
+                "FROM client_receipt_overage_dispositions d JOIN client_obligations o "
+                "ON o.case_no=d.case_no AND o.obligation_identity=d.receivable_obligation_identity "
+                f"WHERE o.case_no IN ({placeholders}) AND o.obligation_type IN ('deposit','first','second') "
+                "AND o.status<>'cancelled' AND NOT EXISTS(SELECT 1 FROM client_ledger_entries r "
+                "WHERE r.reversal_of_entry_id=d.receipt_ledger_entry_id) "
+                "UNION ALL "
+                "SELECT o.case_no,recovery.refund_obligation_identity,event.after_amount_ntd AS overage_amount_ntd "
+                "FROM client_over_refund_recoveries recovery "
+                "JOIN client_over_refund_recovery_events event "
+                "ON event.recovery_identity=recovery.recovery_identity AND event.event_type='established' "
+                "JOIN client_obligations o ON o.case_no=recovery.case_no "
+                "AND o.obligation_identity=recovery.refund_obligation_identity "
+                f"WHERE o.case_no IN ({placeholders}) AND o.obligation_type IN ('deposit','first','second') "
+                "AND o.status<>'cancelled' AND NOT EXISTS(SELECT 1 FROM client_ledger_entries reversal "
+                "WHERE reversal.reversal_of_entry_id=recovery.refund_ledger_entry_id)",
+                (*params, *params),
+            )
+            overages = cursor.fetchall()
+        obligations_by_case: dict[str, list[Mapping[str, Any]]] = {case_no: [] for case_no in chunk}
+        allocations_by_case: dict[str, list[Mapping[str, Any]]] = {case_no: [] for case_no in chunk}
+        overages_by_case: dict[str, list[Mapping[str, Any]]] = {case_no: [] for case_no in chunk}
+        for row in obligations:
+            obligations_by_case[str(row["case_no"])].append(row)
+        for row in allocations:
+            allocations_by_case[str(row["case_no"])].append(row)
+        for row in overages:
+            overages_by_case[str(row["case_no"])].append(row)
+        for case_no in chunk:
+            result[case_no] = _project_accounting_items(
+                obligations_by_case[case_no], allocations_by_case[case_no], overages_by_case[case_no], (),
+            )
+    return result
+
+
+def _allocation_deltas(
+    allocations: Sequence[Mapping[str, Any]],
+    overages: Sequence[Mapping[str, Any]],
+    refund_overages: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, int], dict[str, int]]:
+    allocated: dict[str, int] = {}
+    for row in allocations:
+        kind = row["entry_type"]
+        if kind not in {"receipt", "refund", "subsidy_return", "subsidy_advance", "reversal", "refund_reversal", "subsidy_return_reversal"}:
+            continue
+        if kind in {"reversal", "refund_reversal", "subsidy_return_reversal"} and row["reversed_type"] not in {"receipt", "refund", "subsidy_return", "subsidy_advance"}:
+            continue
+        identity = str(row["obligation_identity"])
+        amount = int(row["amount_ntd"]) * (-1 if kind in {"reversal", "refund_reversal", "subsidy_return_reversal"} else 1)
+        allocated[identity] = allocated.get(identity, 0) + amount
+    actual = dict(allocated)
+    for row in (*overages, *refund_overages):
+        identity = str(row["receivable_obligation_identity"])
+        actual[identity] = actual.get(identity, 0) + int(row["overage_amount_ntd"])
+    return allocated, actual
+
+
+def _project_accounting_items(
+    obligations: Sequence[Mapping[str, Any]],
+    allocations: Sequence[Mapping[str, Any]],
+    overages: Sequence[Mapping[str, Any]],
+    refund_overages: Sequence[Mapping[str, Any]],
+) -> tuple[ClientAccountingItem, ...]:
+    allocated, actual = _allocation_deltas(allocations, overages, refund_overages)
+    labels = {"deposit": "訂金", "first": "第一期", "second": "第二期", "refund": "客戶退款", "subsidy_return": "補助退款／工會代墊", "adjustment": "帳務調整"}
+    items: list[ClientAccountingItem] = []
+    for row in obligations:
+        identity = str(row["obligation_identity"])
+        recognized = int(row.get("recognized_ntd") or 0)
+        expected = int(row["amount_due_ntd"]) + allocated.get(identity, 0) + recognized
+        if row["status"] == "settled":
+            expected = max(expected, int(row["after_amount_ntd"]))
+        paid = actual.get(identity, 0)
+        confirmation = row["confirmation_kind"]
+        if confirmation == "paid":
+            paid += int(row["amount_snapshot_ntd"])
+        label = labels.get(str(row["obligation_type"]), "帳務款項")
+        if identity.startswith("client-cancellation:"):
+            label = "取消結算退款" if row["direction"] == "payable_to_client" else "取消結算補收"
+        items.append(ClientAccountingItem(
+            identity, "receivable" if row["direction"] == "receivable_from_client" else "payable",
+            label, str(row["client_name"]), expected,
+            paid, identity in actual or confirmation == "paid",
+            f"{row['account_version']}:{row['projection_version']}:{row['historical_event'] or 0}",
+            None if row["due_date"] is None else str(row["due_date"]),
+            settled=confirmation == "settled" or row["status"] == "settled",
+            recognized_ntd=recognized,
+            payment_stage=str(row["obligation_type"]) if row["obligation_type"] in {"deposit", "first", "second"} else None,
+            obligation_type=str(row["obligation_type"]),
+            source_event_identity=row.get("source_event_identity"),
+            payment_evidence=("historical_" + str(confirmation)) if confirmation else None,
+            payment_date=str(row["historical_payment_date"]) if row.get("historical_payment_date") else None,
+        ))
+    return tuple(items)
