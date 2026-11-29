@@ -442,6 +442,67 @@ def test_accounting_workspace_completion_requires_the_saved_plan_evidence_to_rem
     assert unsupported.ongoing_completed is False
 
 
+def test_historical_completion_counts_open_customer_refund_recovery_after_complete_stages():
+    from decimal import Decimal
+    from domains.finance_import.statement_archive import CaseSubsidyPlan, SubsidyPlanEvent
+    from subsystems.client_finance.case_accounting_query import (
+        ClientAccountingItem, ClientCaseFunding, ClientCasePaymentTerms,
+    )
+    from subsystems.finance_import.accounting_workspace import AccountingWorkspace
+
+    class State:
+        def case_client(self, case_no: str) -> str:
+            return 'Synthetic'
+
+        def dismissed(self, case_no: str, *, for_update: bool = False) -> dict[tuple[str, str, int], tuple[str, str]]:
+            return {}
+
+    stages = tuple(
+        ClientAccountingItem(
+            stage, 'receivable', stage, 'Synthetic', amount, amount, True, 'v1', '2026-11-01',
+            payment_stage=stage,
+        )
+        for stage, amount in (('deposit', 20), ('first', 40), ('second', 40))
+    )
+    funding = ClientCaseFunding('CASE', '一般市民', Decimal(80), Decimal(50), 100)
+    terms = ClientCasePaymentTerms(funding=funding, historical_stages=True)
+    plan = CaseSubsidyPlan('CASE', 1, (SubsidyPlanEvent(
+        1, 'split', 'admin', '2026-11-01T00:00:00+00:00', source='manual',
+    ),))
+
+    def project_recovery(actual_ntd: int):
+        recovery = ClientAccountingItem(
+            'client-over-refund-recovery:1', 'receivable', '客戶退款超付追償', 'Synthetic',
+            200, actual_ntd, actual_ntd > 0, 'v1', '2026-11-01',
+            obligation_type='over_refund_recovery',
+        )
+        items = (*stages, recovery)
+        return AccountingWorkspace(
+            State(), lambda *_args, **_kwargs: (items, ()), lambda *_args, **_kwargs: ((), ()),
+            subsidy=lambda _: 40, payment_terms=lambda _: terms, plan=lambda _: plan,
+        ).query('CASE')
+
+    open_recovery = project_recovery(150)
+    closed_recovery = project_recovery(200)
+
+    assert all(item.expected_ntd == item.actual_ntd for item in stages)
+    assert open_recovery.client_items[:-1] == closed_recovery.client_items[:-1] == stages
+    assert (open_recovery.customer_amount_ntd, open_recovery.customer_paid_ntd) == (300, 250)
+    assert (closed_recovery.customer_amount_ntd, closed_recovery.customer_paid_ntd) == (300, 300)
+    assert open_recovery.client_items[-1].remaining_ntd == 50
+    assert closed_recovery.client_items[-1].remaining_ntd == 0
+    assert open_recovery.scheme == closed_recovery.scheme == 'split'
+    assert not open_recovery.scheme_conflict and not closed_recovery.scheme_conflict
+    assert not open_recovery.full_subsidy and not closed_recovery.full_subsidy
+    assert open_recovery.collection_progress == closed_recovery.collection_progress
+    assert open_recovery.collection_progress.stage == 'scheme'
+    assert open_recovery.collection_progress.sources_complete is True
+    assert open_recovery.customer_fully_received is False
+    assert closed_recovery.customer_fully_received is True
+    assert open_recovery.ongoing_completed is False
+    assert closed_recovery.ongoing_completed is True
+
+
 @pytest.mark.parametrize('with_bank,with_marker', [(False, False), (True, False), (True, True)])
 def test_case_get_projects_bank_and_historical_collections_to_strict_http_lists(with_bank, with_marker):
     from types import SimpleNamespace
