@@ -105,6 +105,54 @@ from domains.finance_import.statement_archive import accounting_warning, bank_im
 from subsystems.finance_import.statement_archive import StatementExportRow
 
 
+def test_accounting_workspace_completion_requires_the_saved_plan_evidence_to_remain_valid():
+    from domains.finance_import.statement_archive import (
+        CaseSubsidyPlan, ReconciledSubsidyEvidence, SubsidyPlanEvent,
+    )
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem
+    from subsystems.finance_import.accounting_workspace import AccountingWorkspace, CaseAccounting
+
+    class State:
+        def case_client(self, case_no: str) -> str:
+            return 'Synthetic'
+
+        def dismissed(self, case_no: str, *, for_update: bool = False) -> dict[tuple[str, str, int], tuple[str, str]]:
+            return {}
+
+    stages = tuple(
+        ClientAccountingItem(
+            stage, 'receivable', stage, 'Synthetic', amount, amount, True, 'v1', '2026-11-01',
+            payment_stage=stage,
+        )
+        for stage, amount in (('deposit', 20), ('first', 40), ('second', 40))
+    )
+    evidence = ReconciledSubsidyEvidence(receipts=(('client:1', 60),))
+
+    def project(plan: CaseSubsidyPlan) -> CaseAccounting:
+        workspace = AccountingWorkspace(
+            State(), lambda *_args, **_kwargs: (stages, ()),
+            lambda *_args, **_kwargs: ((), ()), subsidy=lambda _: 40,
+            plan=lambda _: plan, case_total=lambda _: 100,
+            subsidy_evidence=lambda *_args, **_kwargs: evidence,
+        )
+        return workspace.query('CASE')
+
+    confirmed = project(CaseSubsidyPlan('CASE', 1, (SubsidyPlanEvent(
+        1, 'split', 'admin', '2026-11-01', 'receipt', receipt_identity='client:1',
+    ),)))
+    unsupported = project(CaseSubsidyPlan('CASE', 1, (SubsidyPlanEvent(
+        1, 'split', 'admin', '2026-11-01', 'receipt', receipt_identity='client:2',
+    ),)))
+
+    assert confirmed.customer_fully_received is True
+    assert confirmed.collection_progress.stage == 'scheme'
+    assert confirmed.scheme == 'split' and confirmed.ongoing_completed is True
+    assert unsupported.customer_fully_received is True
+    assert unsupported.collection_progress.stage == 'scheme'
+    assert unsupported.scheme == 'unknown' and unsupported.scheme_conflict is True
+    assert unsupported.ongoing_completed is False
+
+
 @pytest.mark.parametrize('with_bank,with_marker', [(False, False), (True, False), (True, True)])
 def test_case_get_projects_bank_and_historical_collections_to_strict_http_lists(with_bank, with_marker):
     from types import SimpleNamespace

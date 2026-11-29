@@ -8,7 +8,7 @@ from domains.payroll.installments import PayrollInstallment
 from shared_kernel.fingerprints import PreviewFingerprint
 
 from domains.finance_import.statement_archive import (
-    accounting_warning, case_accounting_scheme, ReconciledSubsidyEvidence,
+    accounting_warning, accounting_workspace_ongoing_completed, case_accounting_scheme, ReconciledSubsidyEvidence,
     direct_arrangement_ready, ArrangementEvent, CaseArrangement,
     CaseSubsidyPlan,
 )
@@ -516,8 +516,8 @@ class AccountingWorkspace:
                 staff_total - subsidy if staff_total is not None and subsidy is not None else None),
             arrangement, conflict, direct_ready and saved_scheme in (None, "direct"),
             CollectionProgress("scheme", True) if full_subsidy and not funding_conflict else current_collection_progress(collection_sources, historical=terms.historical_stages),
-            plan, fully_received is True and (
-                (direct and scheme == "direct") or (saved_scheme is not None and scheme == saved_scheme)
+            plan, accounting_workspace_ongoing_completed(
+                fully_received, direct_confirmed=direct, scheme=scheme, saved_scheme=saved_scheme,
             ),
             scheme_pending_reason=scheme_reason, scheme_evidence_identities=scheme_sources,
             reconciled_subsidy_evidence=evidence if include_sources else None,

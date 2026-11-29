@@ -185,3 +185,17 @@ class CaseSubsidyPlan:
 
 def ongoing_case_completed(fully_received: bool | None, plan: CaseSubsidyPlan | None) -> bool:
     return fully_received is True and plan is not None and plan.selected_scheme in {"split", "advance", "direct"}
+
+
+def accounting_workspace_ongoing_completed(
+    fully_received: bool | None,
+    *,
+    direct_confirmed: bool,
+    scheme: str,
+    saved_scheme: str | None,
+) -> bool:
+    """Use the AccountingWorkspace completion rule for list projections."""
+    return fully_received is True and (
+        (direct_confirmed and scheme == "direct")
+        or (saved_scheme is not None and scheme == saved_scheme)
+    )
