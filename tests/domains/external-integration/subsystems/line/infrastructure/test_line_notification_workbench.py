@@ -330,8 +330,7 @@ def test_source_failure_is_closed_error_instead_of_zero_or_sql_leak(monkeypatch)
 
 
 def test_runtime_is_a_readonly_workbench_card_without_recipient_setup_todo(monkeypatch):
-    monkeypatch.setattr(query,'get_connection',lambda:SimpleNamespace(close=lambda:None))
-    monkeypatch.setattr(query,'MySqlRuntimeMonitorRepository',lambda conn:SimpleNamespace(list_status=lambda:()))
+    monkeypatch.setattr(query.runtime_monitor_state, "list_status", lambda: ())
     result=query._read_source(NotificationSource.RUNTIME,0,PRINCIPAL)
     assert result.total == 0 and result.items == []
     assert NotificationSource.RUNTIME not in [entry.source for entry in query._catalog(PRINCIPAL)]
