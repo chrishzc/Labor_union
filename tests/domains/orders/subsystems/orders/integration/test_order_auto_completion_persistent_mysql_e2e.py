@@ -99,6 +99,84 @@ def test_auto_completion_worker_creates_one_formal_payable_without_bank_rematch(
         observation.close()
 
 
+def test_competing_payroll_backfills_create_one_payable_without_replaying_completion():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from infrastructure.mysql.case_staff_accounting_repository import query_case_staff_accounting
+    from infrastructure.mysql.mysql_adapter import get_connection
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+    from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
+    from subsystems.payroll.historical_baseline_obligation_sync import synchronize_missing_completed_payroll
+
+    case_no = f"OAC-{uuid4().hex[:16]}"
+    _seed_in_service_completion_roots(case_no, staff_due_date=None, floor_fee=300)
+    connection = get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE orders SET status='訂單完成',lifecycle_version=1 WHERE case_no=%s",
+                (case_no,),
+            )
+            cursor.execute("SELECT id,staff_id FROM case_staff_assignments WHERE case_no=%s", (case_no,))
+            assignment = cursor.fetchone()
+        connection.commit()
+        assert query_case_staff_accounting(connection, case_no) == ((), ())
+        before = _snapshot(connection, case_no)
+    finally:
+        connection.close()
+
+    contenders = Barrier(2, timeout=10)
+
+    def backfill(source: str, *, exact_owner: bool):
+        contender = get_connection()
+        try:
+            contenders.wait()
+            with MySqlUnitOfWork(contender) as uow:
+                result = synchronize_missing_completed_payroll(
+                    contender, case_no,
+                    actor=ActorContext(source),
+                    key=IdempotencyKey(f"{source}:{case_no}"),
+                    correlation_id=CorrelationId(f"{source}:{case_no}"),
+                    assignment_id=int(assignment["id"]) if exact_owner else None,
+                    staff_id=int(assignment["staff_id"]) if exact_owner else None,
+                )
+                uow.commit()
+            return result
+        finally:
+            contender.close()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        background = executor.submit(backfill, "test:background", exact_owner=False)
+        rematch = executor.submit(backfill, "test:rematch", exact_owner=True)
+        results = (background.result(timeout=30), rematch.result(timeout=30))
+    assert sorted(result.action for result in results) == ["created", "unchanged"]
+    assert [result.created_assignment_ids for result in results if result.action == "created"] == [
+        (int(assignment["id"]),),
+    ]
+
+    observation = get_connection()
+    try:
+        assert _snapshot(observation, case_no) == before
+        items, transactions = query_case_staff_accounting(observation, case_no)
+        payable, = (item for item in items if item.direction == "payable" and item.summary_included)
+        assert (payable.expected_ntd, payable.actual_ntd, payable.remaining_ntd) == (2700, 0, 2700)
+        assert not transactions
+        with observation.cursor() as cursor:
+            cursor.execute("SELECT status,lifecycle_version,staff_payment_due_date FROM orders WHERE case_no=%s", (case_no,))
+            assert cursor.fetchone() == {"status": "訂單完成", "lifecycle_version": 1, "staff_payment_due_date": None}
+            cursor.execute(
+                "SELECT assignment_id,staff_id FROM staff_obligations "
+                "WHERE case_no=%s AND obligation_kind='service_pay' AND direction='payable_to_staff'",
+                (case_no,),
+            )
+            assert list(cursor.fetchall()) == [
+                {"assignment_id": assignment["id"], "staff_id": assignment["staff_id"]},
+            ]
+    finally:
+        observation.close()
+
+
 @pytest.mark.parametrize("operation", ["merge", "split"])
 def test_adjusted_hours_are_discovered_and_completed_only_at_day_end(operation):
     from infrastructure.mysql.order_auto_completion_job_repository import MySqlDueOrderAutoCompletionRepository

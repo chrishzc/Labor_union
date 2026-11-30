@@ -87,6 +87,54 @@ class _VirtualAccountConnection:
         return self.cursor_instance
 
 
+def test_pending_payroll_backfill_uses_exact_case_and_recipient_without_bank_amount(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import infrastructure.mysql.finance_import_owning_domain_composite as composite
+    import subsystems.finance_import.identity_maps as identity_maps
+    import subsystems.finance_import.staging as staging
+    import subsystems.payroll.historical_baseline_obligation_sync as payroll
+    from subsystems.finance_import.import_workflow import PendingReconciliationRequest
+
+    def pending(row_id, evidence=(), staff_id=7):
+        return CanonicalFinanceImportRow(
+            f"finance-import-row:{row_id}", 0, MoneyNTD(1), FinanceClassificationType.STAFF_PAYOUT,
+            FinanceImportDisposition.BUSINESS_PENDING, PreviewFingerprint("a" * 64),
+            target_identities=(f"staff:{staff_id}",), evidence=evidence,
+        )
+
+    source = {"format_id": "sinopac", "direction": "outgoing", "memo": "synthetic"}
+    connection = _VirtualAccountConnection((source, source, source, source))
+    monkeypatch.setattr(identity_maps, "load_finance_identity_maps", Mock(return_value={}))
+    monkeypatch.setattr(composite, "sinopac_memo_case_suffixes", Mock(return_value={"000007"}))
+    monkeypatch.setattr(composite, "resolve_client_virtual_account_suffix",
+                        Mock(return_value={"result": "resolved", "case_no": "CASE-7"}))
+    monkeypatch.setattr(staging, "bank_case_name_evidence", Mock(side_effect=[
+        (("staff_salary", (7,)),),
+        (("staff_salary", (7, 8)),),
+        (("staff_salary", (7,)),),
+    ]))
+    write = Mock(return_value=SimpleNamespace(created_assignment_ids=(31,)))
+    monkeypatch.setattr(payroll, "synchronize_missing_completed_payroll", write)
+    posting = MySqlFinanceImportOwningDomainComposite(connection)
+    request = PendingReconciliationRequest(IdempotencyKey("backfill:test"), ActorContext("test"), CorrelationId("test"))
+    posting.bind_request(request)
+
+    count = posting.backfill_pending_payroll((
+        pending(1, ("bank-paired-case:CASE-7",)),
+        pending(2),
+        pending(3, ("staff_payout_disambiguated_by_month_and_amount",)),
+        pending(4, staff_id=8),
+    ))
+
+    assert count == 1
+    write.assert_called_once()
+    assert write.call_args.args == (connection, "CASE-7")
+    assert write.call_args.kwargs["staff_id"] == 7
+    assert all("amount" not in sql for sql, _ in connection.cursor_instance.executions)
+
+
 @pytest.mark.parametrize('split,total,missing', [(False, 18000, False), (True, 30000, False), (True, 30000, True)])
 def test_65_fee_auto_matching_uses_bank_funding_portion_before_owner_preview(monkeypatch, split, total, missing):
     from unittest.mock import Mock

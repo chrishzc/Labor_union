@@ -41,6 +41,7 @@ const pendingReconciliationSchema = z.strictObject({
   reconciled_count: z.number().int().nonnegative(),
   existing_count: z.number().int().nonnegative(),
   pending_count: z.number().int().nonnegative(),
+  payroll_backfilled_count: z.number().int().nonnegative().optional(),
 });
 const envelope = <T extends z.ZodType>(data: T) => z.strictObject({ success: z.literal(true), message: z.string(), data, error: z.null() });
 

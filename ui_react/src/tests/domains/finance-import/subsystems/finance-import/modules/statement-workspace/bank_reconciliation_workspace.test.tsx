@@ -792,13 +792,13 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
 
   it('runs one rematch and refreshes the bank list after showing the counts', async () => {
     const rematch = vi.spyOn(financeImportMutationClient, 'reconcilePending').mockResolvedValue({
-      checked_count: 5, reconciled_count: 3, existing_count: 0, pending_count: 2,
+      checked_count: 5, reconciled_count: 3, existing_count: 0, pending_count: 2, payroll_backfilled_count: 1,
     });
     render(<FinanceBankReconciliationWorkspace {...defaultProps} />);
     await screen.findByLabelText('銀行對帳統計摘要');
     const initialRequests = vi.mocked(financeImportQueryClient.listBankTransactions).mock.calls.length;
     fireEvent.click(screen.getByRole('button', { name: '重新配對並核銷' }));
-    expect(await screen.findByText('已查核 5 筆，核銷 3 筆，仍待核對 2 筆。')).toBeInTheDocument();
+    expect(await screen.findByText('已查核 5 筆，核銷 3 筆，仍待核對 2 筆。已補建 1 筆月嫂應付。')).toBeInTheDocument();
     expect(rematch).toHaveBeenCalledOnce();
     await waitFor(() => expect(financeImportQueryClient.listBankTransactions).toHaveBeenCalledTimes(initialRequests + 1));
     rematch.mockRestore();

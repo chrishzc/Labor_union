@@ -172,6 +172,10 @@ def build_finance_import_application(
             repository,
             posting_port,
             unit_of_work_factory,
+            backfill_pending_payroll=(
+                posting_port.backfill_pending_payroll
+                if isinstance(posting_port, MySqlFinanceImportOwningDomainComposite) else None
+            ),
         ),
         FinanceImportCorrectionWorkflow(
             repository,

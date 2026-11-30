@@ -864,6 +864,7 @@ def test_pending_rematch_resolves_across_batches_and_keeps_contested_targets_pen
         FinanceClassificationType.STAFF_PAYOUT, FinanceClassificationType.CLIENT_RECEIPT,
         FinanceClassificationType.CLIENT_REFUND, FinanceClassificationType.GOVERNMENT_SUBSIDY,
         FinanceClassificationType.STAFF_PAYOUT,
+        FinanceClassificationType.STAFF_PAYOUT,
     )
     rows = tuple(CanonicalFinanceImportRow(
         f"finance-import-row:{number}", 0, MoneyNTD(12000), kind,
@@ -871,27 +872,39 @@ def test_pending_rematch_resolves_across_batches_and_keeps_contested_targets_pen
     ) for number, kind in enumerate(kinds, 1))
     repository = MagicMock()
     repository.load_pending_batches.return_value = tuple(
-        (FinanceImportBatchFacts(f"finance-import-batch:{number}", 0, 1, 1, 0, "b" * 64, "v1", "v1", (row,)),
+        (FinanceImportBatchFacts(f"finance-import-batch:{number}", 0, 1, 1, 0, "b" * 64, "v1", "v1", (row,),
+                                 integrity_violations=("manifest_integrity_unknown",) if number == 6 else ()),
          frozenset({row.row_identity}))
         for number, row in enumerate(rows, 1)
     )
-    targets = ("staff-obligation:shared", "client-receipt:unique", "client-refund:unique", None, "staff-obligation:shared")
+    targets = ("staff-obligation:shared", "client-receipt:unique", "client-refund:unique", None,
+               "staff-obligation:shared", "staff-obligation:blocked-batch")
     posting = MagicMock()
-    posting.resolve.side_effect = [
+    decisions = iter([
         replace(row, disposition=FinanceImportDisposition.CREATE, target_identities=(target,))
         for row, target in zip(rows, targets, strict=True)
         if target is not None
-    ]
+    ])
+    backfill = MagicMock(return_value=1)
+
+    def resolve(row):
+        backfill.assert_called_once_with((rows[0], rows[4]))
+        decision = next(decisions)
+        assert decision.row_identity == row.row_identity
+        return decision
+
+    posting.resolve.side_effect = resolve
     posting.resolve_pending_government.return_value = rows[3]
     posting.post.side_effect = lambda row: FinanceImportDispatchResult(
         row.row_identity, FinanceDispatchOutcome.RECONCILED, "formal-payment",
     )
     unit = MagicMock()
     unit.__enter__.return_value = unit
-    receipt = FinanceImportWorkflow(repository, posting, lambda: unit).reconcile_pending(
+    receipt = FinanceImportWorkflow(repository, posting, lambda: unit, backfill_pending_payroll=backfill).reconcile_pending(
         PendingReconciliationRequest(IdempotencyKey("rematch:test"), ActorContext("test"), CorrelationId("test")),
     )
-    assert (receipt.checked_count, receipt.reconciled_count, receipt.pending_count) == (5, 2, 3)
+    assert (receipt.checked_count, receipt.reconciled_count, receipt.pending_count) == (6, 2, 4)
+    assert receipt.payroll_backfilled_count == 1
     assert [call.args[0].row_identity for call in posting.post.call_args_list] == [rows[1].row_identity, rows[2].row_identity]
     unit.commit.assert_called_once()
 
