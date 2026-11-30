@@ -460,10 +460,35 @@ def _service_stage(row: Mapping[str, object], case_no: str, evaluated_at: dateti
     return _stage(6, "active_service", "正式服務履約", "Scheduling / Orders", status, source, _optional_datetime(row, "assignment_updated_at"), actions=(_get("orders.assignment_plan.query", f"/api/v1/orders/{case_no}/assignment-plan"),))
 
 
+_COMPLETED_COMPLETION_STATUSES = frozenset(
+    {
+        OrderLifecycleStatus.COMPLETED,
+        OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+        OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
+    }
+)
+
+
 def _settlement_stage(row: Mapping[str, object], case_no: str) -> StageProjection:
-    established_unserved = _lifecycle_status(row) is OrderLifecycleStatus.ESTABLISHED_UNSERVED
+    lifecycle_status = _lifecycle_status(row)
+    established_unserved = lifecycle_status is OrderLifecycleStatus.ESTABLISHED_UNSERVED
     completion_identity = None if established_unserved else row["service_completion_identity"]
-    service = _settlement_part("service_completion", "Orders", completion_identity, 1 if completion_identity is not None else None, _optional_datetime(row, "service_completed_at"), "established_unserved" if established_unserved else None)
+    missing_status: StageStatus = (
+        "unavailable"
+        if established_unserved
+        or lifecycle_status is OrderLifecycleStatus.CANCELLED
+        or lifecycle_status in _COMPLETED_COMPLETION_STATUSES
+        else "not_started"
+    )
+    service = _settlement_part(
+        "service_completion",
+        "Orders",
+        completion_identity,
+        1 if completion_identity is not None else None,
+        _optional_datetime(row, "service_completed_at"),
+        "established_unserved" if established_unserved else None,
+        missing_status=missing_status,
+    )
     client = _obligation_part("client_settlement", "Client Finance", row, "client_obligation_count", "client_open_count", "finance_version", "client_updated_at", empty_is_settled=established_unserved)
     staff = _obligation_part("staff_payout", "Staff Payables", row, "staff_obligation_count", "staff_open_count", "staff_payables_version", "staff_updated_at", empty_is_settled=established_unserved)
     parts = (service, client, staff)
@@ -502,8 +527,19 @@ def _obligation_part(code: str, owner: str, row: Mapping[str, object], count_fie
     return SettlementProjection(code, status, _source(owner, f"{code}-obligations" if count else None, _optional_int(row, version_field)), _optional_datetime(row, at_field), None)  # type: ignore[arg-type]
 
 
-def _settlement_part(code: str, owner: str, identity: object, version: int | None, at: datetime | None, reason: str | None) -> SettlementProjection:
+def _settlement_part(
+    code: str,
+    owner: str,
+    identity: object,
+    version: int | None,
+    at: datetime | None,
+    reason: str | None,
+    *,
+    missing_status: StageStatus = "unavailable",
+) -> SettlementProjection:
     if identity is None:
+        if missing_status == "not_started":
+            return SettlementProjection(code, "not_started", _source(owner, None, version), None, None)  # type: ignore[arg-type]
         return SettlementProjection(code, "unavailable", _source(owner, None, version), None, reason or "service_completion_projection_missing")  # type: ignore[arg-type]
     return SettlementProjection(code, "completed", _source(owner, str(identity), version), at, None)  # type: ignore[arg-type]
 

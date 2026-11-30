@@ -34,7 +34,7 @@ export function NotificationTaskActions({ item, onCommitted, expanded }: {
 }) {
   const canDismiss = item.can_dismiss && (item.source !== 'customer_binding' || Boolean(item.reference_id && item.case_no));
   return <>
-    {canDismiss && <ReminderDismissal key={item.id} item={item} onCommitted={onCommitted} />}
+    {canDismiss && <ReminderDismissal key={item.dismissal_id ?? item.id} item={item} onCommitted={onCommitted} />}
     {item.source === 'staff_binding' && <StaffBindingReminder key={item.id} item={item} />}
     {item.source === 'delivery' && expanded && item.reference_id !== null && (
       <LineDeliveryTaskActions id={item.reference_id} onCommitted={onCommitted} />

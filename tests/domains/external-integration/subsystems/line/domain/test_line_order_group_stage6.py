@@ -12,6 +12,7 @@ from domains.line.order_group import LineGroupInvitationRelay
 from shared_kernel.identities import ActorContext, CorrelationId
 from infrastructure.mysql.line_order_group_adapters import MySqlOrdersLineAudienceAdapter
 from subsystems.line.capabilities import LineCapability, line_capabilities_for_role
+from subsystems.line.order_group_contracts import LineOrderGroupAudienceNotReady
 from subsystems.line.runtime_monitoring import RuntimeHealthObservation, RuntimeHealthStatus
 
 NOW = datetime(2026, 8, 8, tzinfo=timezone.utc)
@@ -83,6 +84,29 @@ def test_order_group_audience_requires_a_truly_settled_deposit() -> None:
     assert audience is not None
     assert audience.customer_line_user_id == LineUserId("U-customer")
     assert audience.staff_line_user_ids == (LineUserId("U-caregiver"),)
+
+
+@pytest.mark.parametrize(
+    ("customer_line_user_id", "staff_rows", "affected_side"),
+    [
+        (None, ({"line_user_id": "U-caregiver"},), "customer"),
+        ("U-customer", (), "staff"),
+        (None, (), "both"),
+    ],
+)
+def test_order_group_audience_reports_which_side_has_no_verified_binding(
+    customer_line_user_id: str | None, staff_rows: tuple[dict[str, str], ...], affected_side: str,
+) -> None:
+    order = {
+        "case_no": "1150729",
+        "order_status": "訂單成立",
+        "customer_line_user_id": customer_line_user_id,
+        "deposit_settlement_state": "settled",
+    }
+    adapter = MySqlOrdersLineAudienceAdapter(_Connection(_Cursor(order, staff_rows)))
+    with pytest.raises(LineOrderGroupAudienceNotReady, match="order_line_audience_not_ready") as rejected:
+        adapter.get("1150729")
+    assert rejected.value.affected_side == affected_side
 
 
 @pytest.mark.parametrize("status", ["訂單取消", "成立後未服務"])

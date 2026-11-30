@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 
 from infrastructure.mysql.line_identity_review_repository import MySqlLineIdentityRepository
 from infrastructure.mysql.line_repository_support import aware_utc
@@ -309,7 +309,10 @@ class MySqlLineNotificationRepository:
             related_task_ids=tuple(sorted({task for _, tasks in source_tasks for task in tasks})))
         return self._apply_warning_disposition(readback)
 
-    def unresolved_delivery_task_ids(self, task_ids: tuple[int, ...]) -> tuple[int, ...]:
+    def unresolved_delivery_task_ids(
+        self, task_ids: tuple[int, ...], *,
+        dismisses_failure: Callable[[LineNotificationFailureCurrentFactReadback, int, int], bool] | None = None,
+    ) -> tuple[int, ...]:
         """Filter one bounded failure page; immutable delivery history is unchanged."""
         if not task_ids:
             return ()
@@ -346,7 +349,12 @@ class MySqlLineNotificationRepository:
                 current = readbacks[query]
                 if not current.authoritative_complete:
                     raise RuntimeError('line_failure_task_readback_incomplete')
-                needs_attention = needs_attention or (current.predicate_active and original_id in current.unresolved_source_ids)
+                if current.predicate_active and original_id in current.unresolved_source_ids:
+                    if (dismisses_failure is not None and task_id in current.related_task_ids
+                            and dismisses_failure(current, original_id, task_id)):
+                        needs_attention = False
+                        break
+                    needs_attention = True
             if needs_attention:
                 unresolved.append(task_id)
         return tuple(unresolved)

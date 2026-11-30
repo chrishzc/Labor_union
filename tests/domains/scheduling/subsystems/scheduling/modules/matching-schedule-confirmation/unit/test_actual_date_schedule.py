@@ -77,9 +77,21 @@ def test_assignment_requires_exact_confirmed_child_dates_instead_of_old_proposed
 
 
 def test_automatic_assignment_reads_explicit_caregiver_result(monkeypatch):
-    monkeypatch.setattr('infrastructure.mysql.service_start_arrangement.current_service_start_execution',
-        lambda *_args,**_kwargs: ({'confirmed_version_id':3},(ExecutionServiceDay(1,date(2027,1,4)),)))
-    source=MySqlAutomaticServiceArrangementSource(connection(Cursor()),SimpleNamespace(query=lambda _:SimpleNamespace(assignment_plan=SimpleNamespace(effective_assignments=()))))
+    import infrastructure.mysql.automatic_service_arrangement_repository as source_module
+    import infrastructure.mysql.client_payments_query_repository as payments_module
+
+    day = date(2027, 1, 4)
+    monkeypatch.setattr(source_module, 'select_order', lambda *_args, **_kwargs: {
+        'case_no': 'CASE', 'status': '訂單成立', 'service_data_locked': False,
+        'start_date': date(2026, 10, 26), 'actual_start_date': day, 'service_days': 1,
+    })
+    monkeypatch.setattr(payments_module, 'first_schedule_deposit_satisfied', lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(source_module, '_select_confirmed_service_dates', lambda *_args: (3, (day,)))
+    cursor = Cursor(many=[
+        [{'id': 4, 'version': 1}],
+        [{'staff_id': 1, 'assigned_start_date': day, 'assigned_end_date': day}],
+    ])
+    source=MySqlAutomaticServiceArrangementSource(connection(cursor),SimpleNamespace(query=lambda _:SimpleNamespace(assignment_plan=SimpleNamespace(effective_assignments=()))))
     assert source.proposal('CASE',4).intent.segments[0].official_service_dates==(date(2027,1,4),)
 
 

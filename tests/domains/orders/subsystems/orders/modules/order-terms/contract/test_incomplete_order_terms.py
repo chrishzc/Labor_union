@@ -31,6 +31,8 @@ class _OrderCursor:
             self.current = self.row.get("finance_account")
         elif "FROM payroll_case_accounts " in sql:
             self.current = self.row.get("payroll_account")
+        elif "FROM order_terms_change_events " in sql:
+            self.current = self.row.get("historical_terms_accounting")
         else:
             raise AssertionError("registry must not read mutation impact facts")
 
@@ -147,7 +149,8 @@ def test_historical_terms_remain_visible_without_daily_schedule(registry_client,
     assert section["data"]["client_finance_version"] == 7
     assert section["data"]["payroll_version"] == 8
     assert section["data"]["service_data_locked"] is locked
-    assert section["field_capabilities"]["planned_start_date"]["editable"] is not locked
+    assert section["data"]["historical_terms_correction_available"] is True
+    assert all(field["editable"] for field in section["field_capabilities"].values())
 
 
 class _QueryCursor(_OrderCursor):
@@ -189,17 +192,19 @@ class _QueryCursor(_OrderCursor):
         return self.current
 
 
-@pytest.mark.parametrize("accounts,locked,scheduled,started", [
-    (False, False, False, False),
-    (True, False, False, False),
-    (True, True, False, False),
-    (True, False, True, False),
-    (True, False, True, True),
+@pytest.mark.parametrize("accounts,locked,scheduled,started,formal_start", [
+    (False, False, False, False, None),
+    (True, False, False, False, None),
+    (True, True, False, False, None),
+    (True, False, True, False, None),
+    (True, False, True, True, date(2026, 10, 1)),
+    (True, False, True, False, date(2099, 10, 1)),
+    (True, False, True, False, date(2026, 10, 1)),
 ])
 def test_terms_query_reads_saved_facts_without_mutation_eligibility(
-    order_row, accounts, locked, scheduled, started,
+    order_row, accounts, locked, scheduled, started, formal_start,
 ):
-    order_row.update(service_data_locked=locked, scheduled=scheduled)
+    order_row.update(service_data_locked=locked, scheduled=scheduled, actual_start_date=formal_start)
     if started:
         order_row.update(status="服務中", actual_start_date=date(2026, 10, 1))
     if accounts:
@@ -226,7 +231,7 @@ def test_terms_query_reads_saved_facts_without_mutation_eligibility(
     assert payload["terms"]["service_days"] == 5
     assert payload["service_data_locked"] is locked
     assert payload["service_quantity_lock_reason"] == ("service_started" if started else None)
-    assert payload["actual_start_date"] == ("2026-10-01" if started else None)
+    assert payload["actual_start_date"] == (formal_start.isoformat() if formal_start else None)
     assert payload["client_finance_version"] == (7 if accounts else None)
     assert payload["payroll_version"] == (8 if accounts else None)
     assert payload["confirmed_service_date_version"] == 2
@@ -236,3 +241,28 @@ def test_terms_query_reads_saved_facts_without_mutation_eligibility(
         "assignment_id": 21, "staff_id": 9, "service_days": 5,
         "service_dates": [f"2026-10-{day:02d}" for day in range(1, 6)],
     }] if scheduled else [])
+
+
+@pytest.mark.parametrize("status,started", [
+    ("訂單成立", False),
+    ("服務中", True),
+    ("訂單完成", True),
+    ("成立後未服務", False),
+])
+def test_mutation_facts_use_lifecycle_for_started_schedule(order_row, status, started):
+    from infrastructure.mysql.order_terms_read_model import _facts_from_rows
+
+    year = 2026 if started else 2099
+    order_row.update(status=status, actual_start_date=date(year, 10, 1), end_date=date(year, 10, 5))
+    result = _facts_from_rows(
+        order_row,
+        {"aggregate_version": 3},
+        {"generation_number": 1},
+        ({"id": 21, "staff_id": 9, "assignment_sequence": 1,
+          "assigned_start_date": date(year, 10, 1), "assigned_end_date": date(year, 10, 5)},),
+        ({"assignment_id": 21, "work_date": date(year, 10, 1), "is_work_day": True},),
+        None, None, None, None, (),
+    )
+
+    assert result.scheduling.segments
+    assert result.scheduling.service_started is started

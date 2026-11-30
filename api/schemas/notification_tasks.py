@@ -5,7 +5,7 @@ Description: 定義桌面與 LIFF 待辦工作台之唯讀投影與入帳待辦�
 from enum import StrEnum
 from datetime import date
 from typing import Annotated, Literal
-from pydantic import BaseModel, ConfigDict, Field, BeforeValidator
+from pydantic import BaseModel, ConfigDict, Field, BeforeValidator, PrivateAttr
 from api.routes.line_payment_overdue_reminders import PaymentSnapshot
 from api.schemas.import_field_issues import ImportFieldIssueView
 from api.schemas.line_tasks import NotificationHandlingView
@@ -117,6 +117,8 @@ class NotificationItem(BaseModel):
     delivery_status: str | None = None
     work_area: Literal['groups', 'scheduling', 'payments'] | None = None
     can_dismiss: bool = False
+    dismissal_id: str | None = None
+    _dismissal_member_ids: tuple[str, ...] = PrivateAttr(default=())
     payment: PaymentSnapshot | None = None
     log: LogReminderContext | None = None
     failure: NotificationFailureContext | None = None

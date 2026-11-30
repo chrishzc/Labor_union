@@ -5,7 +5,7 @@ Description: 提供 Orders Terms transaction 與 borrowed owner facts 的嚴格 
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import date, time, timedelta
 from decimal import Decimal
@@ -43,6 +43,7 @@ from infrastructure.mysql.effective_case_service_rate import (
     load_explicit_case_service_rate,
 )
 from subsystems.orders.terms_workflow import (
+    HistoricalFinancialVersions,
     OrderTermsQueryFacts, OrderTermsRegistryFacts, TermsWorkflowFacts,
     service_quantity_lock_reason,
 )
@@ -73,7 +74,8 @@ def load_actual_start_preview_facts(cursor: Any, case_no: str) -> TermsWorkflowF
     )
 
 
-def load_terms_preview_facts(cursor: Any, case_no: str, proposed_terms=None) -> TermsWorkflowFacts:
+def load_terms_preview_facts(cursor: Any, case_no: str, proposed_terms=None, *,
+                             floor_fee_correction: bool = False) -> TermsWorkflowFacts:
     """Load only downstream facts that an Orders Terms preview can affect."""
 
     order_row = select_order(cursor, case_no, lock=False)
@@ -85,6 +87,7 @@ def load_terms_preview_facts(cursor: Any, case_no: str, proposed_terms=None) -> 
         lock=False,
         omit_preassignment_downstream=True,
         proposed_terms=proposed_terms,
+        floor_fee_correction=floor_fee_correction,
     )
 
 
@@ -106,7 +109,7 @@ def load_terms_query_facts(cursor: Any, case_no: str) -> OrderTermsQueryFacts:
         confirmed_service_date_version=confirmed_version,
         confirmed_service_dates=confirmed_dates,
         service_quantity_lock_reason=service_quantity_lock_reason(
-            _service_started(order_row["actual_start_date"], segments), order_row["status"],
+            _service_started(order_row["actual_start_date"], segments, order_row["status"]), order_row["status"],
         ),
         actual_start_date=order_row["actual_start_date"],
     )
@@ -129,24 +132,33 @@ def load_registry_terms_facts(cursor: Any, case_no: str) -> OrderTermsRegistryFa
     return _registry_terms_facts(cursor, order_row, aggregate, generation)
 
 
-def _registry_terms_facts(cursor, order_row, aggregate, generation):
+def _registry_terms_facts(cursor, order_row, aggregate, generation, *, lock: bool = False):
     case_no = str(order_row["case_no"])
+    suffix = " FOR UPDATE" if lock else ""
     cursor.execute(
-        "SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s",
+        "SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s" + suffix,
         (case_no,),
     )
     finance = cursor.fetchone()
     cursor.execute(
-        "SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s",
+        "SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s" + suffix,
         (case_no,),
     )
     payroll = cursor.fetchone()
+    order = _order_facts(order_row)
+    pending: tuple[str, ...] = ()
+    if order.historical_terms_correction_available:
+        from infrastructure.mysql.pricing_configuration_repository import load_historical_terms_accounting
+
+        accounting = load_historical_terms_accounting(cursor, order_row, lock=lock)
+        pending = tuple(accounting.get("pending", ()))
     return OrderTermsRegistryFacts(
-        order=_order_facts(order_row),
+        order=order,
         scheduling_version=int(aggregate["aggregate_version"]),
         scheduling_generation=int(generation["generation_number"]) if generation else 0,
         client_finance_version=int(finance["aggregate_version"]) if finance else None,
         payroll_version=int(payroll["aggregate_version"]) if payroll else None,
+        historical_accounting_pending=pending,
     )
 
 
@@ -349,6 +361,7 @@ def load_terms_locked_facts(
     preflight_staff_ids: tuple[int, ...],
     after_staff_lock: Callable[[Any], None] | None = None,
     proposed_terms: OrderTerms | None = None,
+    floor_fee_correction: bool = False,
 ) -> TermsWorkflowFacts:
     """Lock the current Terms impact set without requiring unrelated roots."""
 
@@ -364,6 +377,7 @@ def load_terms_locked_facts(
         lock=True,
         omit_preassignment_downstream=True,
         proposed_terms=proposed_terms,
+        floor_fee_correction=floor_fee_correction,
     )
 
 
@@ -422,13 +436,15 @@ def _assemble_facts(
     omit_payroll_details: bool = False,
     proposed_terms: OrderTerms | None = None,
     office_first_schedule: bool = False,
+    floor_fee_correction: bool = False,
 ) -> TermsWorkflowFacts:
     current_order = _order_facts(order_row) if proposed_terms is not None else None
     if (current_order is not None and (current_order.service_data_locked or current_order.historical_service_completed)
-            and is_unique_cooking_requirement_correction(current_order.terms, proposed_terms)):
-        from subsystems.orders.terms_workflow import HistoricalFinancialVersions
+            and is_unique_cooking_requirement_correction(current_order.terms, proposed_terms)
+            and (not current_order.historical_terms_correction_available
+                or current_order.terms.requires_cooking != proposed_terms.requires_cooking)):
         generation = _select_generation(cursor, aggregate_row, lock)
-        versions = _registry_terms_facts(cursor, order_row, aggregate_row, generation)
+        versions = _registry_terms_facts(cursor, order_row, aggregate_row, generation, lock=lock)
         finance = (HistoricalFinancialVersions(versions.client_finance_version, None)
                    if versions.client_finance_version is not None else None)
         payroll = (HistoricalFinancialVersions(0, versions.payroll_version)
@@ -440,12 +456,30 @@ def _assemble_facts(
         column = cursor.fetchone()
         if column is None or any(status not in column['COLUMN_TYPE'] for status in ('歷史訂單－服務完成','歷史訂單－帳務完成')):
             raise ValueError('historical_floor_fee_schema_upgrade_required')
-        from infrastructure.mysql.pricing_configuration_repository import historical_deposit_floor_fee_plan
-        from subsystems.orders.terms_workflow import HistoricalFinancialVersions
+        from infrastructure.mysql.pricing_configuration_repository import (
+            historical_deposit_floor_fee_plan,
+            historical_terms_accounting_plan,
+        )
         terms = proposed_terms if proposed_terms is not None else _order_facts(order_row).terms
-        plan = historical_deposit_floor_fee_plan(cursor, order_row, terms.floor_fee, lock=lock)
-        versions = HistoricalFinancialVersions(plan.client_version, plan.payroll_version)
-        facts = _facts_from_rows(order_row, aggregate_row, None, (), (), versions, versions,
+        generation = _select_generation(cursor, aggregate_row, lock)
+        schedule_rows = ()
+        if current_order is not None and current_order.historical_terms_correction_available and not floor_fee_correction:
+            schedule_rows = _select_schedules(cursor, generation, lock)
+            registry = _registry_terms_facts(cursor, order_row, aggregate_row, generation, lock=lock)
+            plan = historical_terms_accounting_plan(
+                cursor, order_row, current_order.terms, terms,
+                client_version=registry.client_finance_version,
+                payroll_version=registry.payroll_version, lock=lock,
+            )
+            finance = (HistoricalFinancialVersions(registry.client_finance_version, None)
+                       if registry.client_finance_version is not None else None)
+            payroll_version = plan.payroll_version if plan is not None else registry.payroll_version
+            payroll = HistoricalFinancialVersions(0, payroll_version) if payroll_version is not None else None
+        else:
+            plan = historical_deposit_floor_fee_plan(cursor, order_row, terms.floor_fee, lock=lock)
+            finance = HistoricalFinancialVersions(plan.client_version, plan.payroll_version)
+            payroll = finance
+        facts = _facts_from_rows(order_row, aggregate_row, generation, (), schedule_rows, finance, payroll,
             _load_lifecycle(cursor, order_row, lock), None, ())
         return replace(facts, historical_correction=plan)
     generation_row = _select_generation(cursor, aggregate_row, lock)
@@ -455,22 +489,29 @@ def _assemble_facts(
         _select_confirmed_service_dates(cursor, str(order_row["case_no"]), lock)
     )
     if omit_preassignment_downstream and not assignment_rows:
-        payment_inputs_changed = (
-            proposed_terms is not None
-            and payment_terms_inputs_changed(_order_facts(order_row).terms, proposed_terms)
-        )
-        finance_present = _validate_preassignment_downstream_state(
-            cursor,
-            str(order_row["case_no"]),
-            lock,
-            allow_client_obligations=payment_inputs_changed,
-        )
-        client_finance = (
-            _load_client_finance(cursor, order_row, lock)
-            if finance_present and payment_inputs_changed
-            else None
-        )
+        client_finance = None
         payroll = None
+        current_terms = current_order.terms if current_order is not None else None
+        service_time_only_changed = (
+            current_terms is not None
+            and proposed_terms is not None
+            and current_terms.service_time != proposed_terms.service_time
+            and replace(current_terms, service_time=proposed_terms.service_time) == proposed_terms
+        )
+        if not service_time_only_changed:
+            payment_inputs_changed = (
+                current_terms is not None
+                and proposed_terms is not None
+                and payment_terms_inputs_changed(current_terms, proposed_terms)
+            )
+            finance_present = _validate_preassignment_downstream_state(
+                cursor,
+                str(order_row["case_no"]),
+                lock,
+                allow_client_obligations=payment_inputs_changed,
+            )
+            if finance_present and payment_inputs_changed:
+                client_finance = _load_client_finance(cursor, order_row, lock)
     else:
         client_finance = _load_client_finance(cursor, order_row, lock)
         payroll = (
@@ -717,6 +758,7 @@ def _facts_from_rows(
             service_started=_service_started(
                 order_row["actual_start_date"],
                 segments,
+                order_row["status"],
             ),
         ),
         planned_service_dates=official_dates,
@@ -739,8 +781,18 @@ def _empty_scheduling_aggregate(case_no: str) -> dict[str, object]:
     }
 
 
-def _service_started(actual_start_date, segments) -> bool:
-    return actual_start_date is not None and bool(segments)
+def _service_started(
+    actual_start_date: date | None,
+    segments: Sequence[object],
+    status: str,
+) -> bool:
+    return actual_start_date is not None and bool(segments) and status in {
+        OrderLifecycleStatus.IN_SERVICE,
+        OrderLifecycleStatus.COMPLETED,
+        OrderLifecycleStatus.HISTORICAL_IN_SERVICE,
+        OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+        OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
+    }
 
 
 def validate_scheduling_aggregate_state(aggregate_row: Mapping[str, Any]) -> None:
@@ -1316,6 +1368,7 @@ def _order_facts(row: Mapping[str, Any]) -> OrderAggregateFacts:
         bool(row["service_data_locked"]),
         str(row["client_identity_status"]),
         str(row.get('status')) in ('歷史訂單－服務完成','歷史訂單－帳務完成'),
+        row.get("status") == OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
     )
 
 

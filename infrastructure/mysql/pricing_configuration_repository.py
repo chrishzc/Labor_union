@@ -6,7 +6,7 @@ Description: 管理 MySQL 帳務計價政策、個案覆寫與歷史案件重算
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 import json
 from typing import Any, Literal, TypedDict
 from zoneinfo import ZoneInfo
@@ -17,6 +17,7 @@ from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates,
 from domains.client_finance.subsidy_coverage import normalize_subsidy_policy_identity
 from domains.orders.floor_fee import prorate_historical_floor_fee
 from domains.orders.lifecycle import OrderLifecycleStatus
+from domains.orders.terms import OrderTerms
 from domains.payroll.calculation import PayrollPolicyKind, standard_hourly_rate
 from domains.payroll.historical_calculation import historical_service_salary
 from domains.payroll.tiered_rates import TieredPayrollRate
@@ -296,7 +297,7 @@ def query_case_pricing_total(connection, case_no: str, *, for_update: bool = Fal
                 pricing = CasePricingTerms(identity, rule, cap, rates, rates)
             if str(order["status"]).startswith('歷史'):
                 cursor.execute(
-                    "SELECT p.total_actual_service_hours,e.historical_floor_fee_ntd "
+                    "SELECT p.total_actual_service_hours,p.total_actual_service_days,e.historical_floor_fee_ntd "
                     "FROM historical_service_day_projections p JOIN historical_service_day_events e "
                     "ON e.id=p.current_event_id AND e.case_no=p.case_no WHERE p.case_no=%s" + lock,
                     (case_no,),
@@ -306,6 +307,12 @@ def query_case_pricing_total(connection, case_no: str, *, for_update: bool = Fal
                     if volume['total_actual_service_hours'] is None or volume['historical_floor_fee_ntd'] is None:
                         return None
                     hours, floor = Decimal(str(volume['total_actual_service_hours'])), int(volume['historical_floor_fee_ntd'])
+                    if (order["status"] in ("歷史訂單－服務完成", "歷史訂單－帳務完成")
+                            and order.get("floor_fee") is not None and order.get("service_days") is not None):
+                        floor = prorate_historical_floor_fee(
+                            MoneyNTD(int(order["floor_fee"])), int(order["service_days"]),
+                            int(volume["total_actual_service_days"]),
+                        ).amount
                     return calculate_case_total_amount(pricing, ((hours, False),), floor)
                 cursor.execute("SELECT id FROM historical_order_adoption_receipts "
                                "WHERE case_no=%s AND outcome='adopted' LIMIT 1" + lock, (case_no,))
@@ -526,7 +533,8 @@ def citizen_reclassification_terms(cursor, order_row, *, lock=False):
     return CasePricingTerms(citizen, IdentityRule.CITIZEN, default_subsidy_hour_cap(citizen), rates, rates, 5)
 
 
-def load_historical_pricing_facts(connection, case_no, *, lock=False, order=None, readback=False):
+def load_historical_pricing_facts(connection, case_no, *, lock=False, order=None, readback=False,
+                                  contract_terms: OrderTerms | None = None):
     """Borrow confirmed historical volume, without manufacturing calendar days."""
     from infrastructure.mysql.order_terms_read_model import select_order
     from infrastructure.mysql.historical_service_accounting_repository import (
@@ -542,10 +550,13 @@ def load_historical_pricing_facts(connection, case_no, *, lock=False, order=None
             'FROM historical_service_day_projections p JOIN historical_service_day_items i '
             'ON i.event_id=p.current_event_id WHERE p.case_no=%s ORDER BY i.item_ordinal' + suffix, (case_no,))
         items = tuple(cursor.fetchall())
-        days = sum(int(item['actual_service_days']) for item in items) if items else source.contracted_service_days
+        contracted_days = contract_terms.service_days if contract_terms else source.contracted_service_days
+        daily_hours = Decimal(str(contract_terms.service_hours_per_day)) if contract_terms else source.service_hours_per_day
+        fee = contract_terms.floor_fee if contract_terms else source.contractual_floor_fee
+        days = sum(int(item['actual_service_days']) for item in items) if items else contracted_days
         hours = (sum((Decimal(str(item['actual_service_hours'])) for item in items), Decimal(0))
                  if items and all(item['actual_service_hours'] is not None for item in items)
-                 else Decimal(days) * Decimal(source.service_hours_per_day))
+                 else Decimal(days) * daily_hours)
         indexed = {f"assignment:{item['assignment_id']}": item for item in items}
         cursor.execute('SELECT a.id,COALESCE(r.hourly_rate_ntd,c.hourly_rate_ntd) original_hourly_rate '
             'FROM case_staff_assignments a '
@@ -558,7 +569,7 @@ def load_historical_pricing_facts(connection, case_no, *, lock=False, order=None
             assignment.assignment_identity, assignment.staff_id, assignment.staff_name,
             Decimal(str(indexed[assignment.assignment_identity]['actual_service_hours']))
             if assignment.assignment_identity in indexed and indexed[assignment.assignment_identity]['actual_service_hours'] is not None
-            else Decimal(int(indexed[assignment.assignment_identity]['actual_service_days'])) * source.service_hours_per_day
+            else Decimal(int(indexed[assignment.assignment_identity]['actual_service_days'])) * daily_hours
             if assignment.assignment_identity in indexed else hours if len(source.assignments) == 1 else None,
             int(indexed[assignment.assignment_identity]['actual_service_days']) if assignment.assignment_identity in indexed
             else days if len(source.assignments) == 1 else None, assignment.effective_adjustment.amount,
@@ -566,7 +577,7 @@ def load_historical_pricing_facts(connection, case_no, *, lock=False, order=None
             for assignment in source.assignments)
         if any(person.hours is None for person in people):
             hours = None
-        floor = int((Decimal(source.contractual_floor_fee.amount) * days / source.contracted_service_days).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+        floor = prorate_historical_floor_fee(fee, contracted_days, days).amount
         terms = load_case_pricing(cursor, order, lock=lock)
         if terms is None:
             rule, cap = _legacy_rule_and_cap(source.client_identity_status)
@@ -600,6 +611,12 @@ def load_historical_pricing_facts(connection, case_no, *, lock=False, order=None
             pricing_versions = accounting.get('source_versions', ())
             if service_plan and (not pricing_versions or int(service_event['resulting_day_revision']) > int(pricing_versions[4])):
                 accounting = service_plan
+        terms_accounting = load_historical_terms_accounting(cursor, order, lock=lock)
+        if terms_accounting:
+            terms_versions = terms_accounting.get('source_versions', ())
+            if (len(terms_versions) == 6 and (terms_versions[4] == source.historical_day_revision
+                    and terms_versions[5] == source.adoption_receipt_id)):
+                accounting = terms_accounting
         standard_rate = (standard_hourly_rate(PayrollPolicyKind.TWINS)
             if rate_authority == 'legacy' and _is_twins(cursor, case_no, lock) else None)
         carry = tuple(HistoricalAccountingCarry(
@@ -619,15 +636,13 @@ def load_historical_pricing_facts(connection, case_no, *, lock=False, order=None
         return facts
 
 
-def historical_deposit_floor_fee_plan(cursor, order, proposed_fee, *, lock):
+def historical_deposit_floor_fee_plan(cursor, order, proposed_fee, *, lock,
+                                      proposed_days: int | None = None, pending_basis: int | None = None):
     """Use recorded service days to plan the customer-side floor-fee delta."""
     case_no = str(order['case_no'])
     suffix = ' FOR UPDATE' if lock else ''
     cursor.execute('SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s' + suffix, (case_no,))
     account = cursor.fetchone()
-    if account is None:
-        raise PricingConflict('client_finance_bootstrap_required')
-    version = int(account['aggregate_version'])
     cursor.execute('SELECT day_revision,total_actual_service_days FROM historical_service_day_projections '
                    'WHERE case_no=%s' + suffix, (case_no,))
     volume = cursor.fetchone()
@@ -635,8 +650,17 @@ def historical_deposit_floor_fee_plan(cursor, order, proposed_fee, *, lock):
     adopted_days = int(volume['total_actual_service_days']) if volume else contracted_days
     revision = int(volume['day_revision']) if volume else 0
     before = prorate_historical_floor_fee(MoneyNTD(int(order['floor_fee'])), contracted_days, adopted_days)
-    after = prorate_historical_floor_fee(proposed_fee, contracted_days, adopted_days)
-    delta = after.amount - before.amount
+    corrected_days = proposed_days if proposed_days is not None else contracted_days
+    after = prorate_historical_floor_fee(proposed_fee, corrected_days, adopted_days if volume else corrected_days)
+    delta = after.amount - (before.amount if pending_basis is None else pending_basis)
+    if not delta:
+        return HistoricalRepricingPlan(
+            case_no, int(account['aggregate_version']) if account else 0, None, (), (),
+            (contracted_days, adopted_days, revision),
+        )
+    if account is None:
+        raise PricingConflict('client_finance_bootstrap_required')
+    version = int(account['aggregate_version'])
     rows = _historical_client_amount_rows(cursor, case_no, ('deposit',), suffix)
     if len(rows) > 1:
         raise PricingConflict('historical_pricing_original_installments_required')
@@ -650,6 +674,170 @@ def historical_deposit_floor_fee_plan(cursor, order, proposed_fee, *, lock):
         case_no, version, (contracted_days, adopted_days, revision),
         _historical_amount_facts(rows[0]) if rows else None, new_deposit, delta,
     )
+
+
+def load_historical_terms_accounting(cursor: DictCursor, order: Mapping[str, object], *,
+                                     lock: bool) -> dict:
+    cursor.execute(
+        "SELECT JSON_EXTRACT(after_terms,'$.historical_accounting') AS accounting "
+        "FROM order_terms_change_events WHERE case_no=%s "
+        "AND JSON_CONTAINS_PATH(after_terms,'one','$.historical_accounting') "
+        "ORDER BY resulting_order_version DESC LIMIT 1" + (" FOR UPDATE" if lock else ""),
+        (order["case_no"],),
+    )
+    row = cursor.fetchone()
+    if not row:
+        return {}
+    accounting = _object(row["accounting"])
+    if accounting.get("terms_pricing_revision") != order.get("pricing_revision", 0):
+        floor_basis = accounting.get("pending_floor_fee_basis")
+        service_basis = accounting.get("pending_service_basis")
+        return {
+            "pending_floor_fee_basis": floor_basis,
+            "pending_service_basis": service_basis,
+            "pending": (
+                *(("historical_terms_deposit_pending",) if floor_basis is not None else ()),
+                *(("historical_pricing_original_calculation_basis_required",) if service_basis else ()),
+            ),
+        }
+    return accounting
+
+
+def historical_terms_accounting_plan(
+    cursor: DictCursor, order: Mapping[str, object], current: OrderTerms, proposed: OrderTerms,
+    *, client_version: int | None, payroll_version: int | None, lock: bool,
+) -> HistoricalRepricingPlan | None:
+    volume_changed = (current.service_days, current.service_hours_per_day) != (
+        proposed.service_days, proposed.service_hours_per_day,
+    )
+    floor_changed = current.floor_fee != proposed.floor_fee or current.service_days != proposed.service_days
+    case_no = str(order["case_no"])
+    revision = int(str(order.get("pricing_revision", 0)))
+    prior = load_historical_terms_accounting(cursor, order, lock=lock)
+    pending_service_basis = prior.get("pending_service_basis")
+    pending_basis = prior.get("pending_floor_fee_basis")
+    if not (volume_changed or floor_changed or pending_service_basis or pending_basis is not None
+            or prior.get("carry")):
+        return None
+    plan = HistoricalRepricingPlan(case_no, client_version or 0, None, (), ())
+    if volume_changed or pending_service_basis or prior.get("carry"):
+        connection = cursor.connection
+        baseline_terms = (
+            replace(current, service_days=pending_service_basis[0], service_hours_per_day=pending_service_basis[1])
+            if pending_service_basis else current
+        )
+        try:
+            before = load_historical_pricing_facts(connection, case_no, lock=lock, order=order,
+                contract_terms=baseline_terms if pending_service_basis else None)
+            after = load_historical_pricing_facts(connection, case_no, lock=lock, order=order, contract_terms=proposed)
+        except ValueError as error:
+            if str(error) not in {
+                "historical_order_not_found", "historical_client_payment_terms_missing",
+                "historical_payroll_rate_policy_missing", "historical_order_completion_date_missing",
+                "case_pricing_payroll_snapshot_required",
+            }:
+                raise
+            before = after = None
+        if before is None or after is None:
+            plan = replace(plan, payroll_version=payroll_version,
+                pending=("historical_pricing_original_calculation_basis_required",))
+            pending_service_basis = (baseline_terms.service_days, baseline_terms.service_hours_per_day)
+        else:
+            if (before.historical_service_hours == after.historical_service_hours
+                    and before.historical_people == after.historical_people
+                    and before.historical_service_hours is not None and not before.accounting_carry):
+                plan = replace(plan, payroll_version=payroll_version, source_versions=before.versions,
+                    pending=before.accounting_pending, carry=before.accounting_carry)
+            else:
+                plan = historical_repricing_plan(
+                    connection, before, before.terms, lock=lock,
+                    after_facts=after, include_payroll=payroll_version is not None,
+                    use_legacy_person_rates=before.source == "legacy", separate_client_floor=True,
+                )
+            if client_version is None:
+                plan = _defer_historical_terms_client_amounts(plan, before, after)
+            if payroll_version is None:
+                marker = "payroll_bootstrap_required"
+                carried_payroll = {item.identity for item in plan.carry if item.component == "payroll"}
+                plan = replace(plan, payroll_version=None, pending=(*plan.pending, marker),
+                    carry=(*plan.carry, *(HistoricalAccountingCarry(
+                        "payroll", person.assignment_identity, None, (marker,), plan.financial_sources_digest,
+                    ) for person in after.historical_people if person.assignment_identity not in carried_payroll)))
+            pending_service_basis = None
+
+    floor_pending = "historical_terms_deposit_pending"
+    if floor_changed or pending_basis is not None:
+        try:
+            floor = historical_deposit_floor_fee_plan(
+                cursor, order, proposed.floor_fee, lock=lock,
+                proposed_days=proposed.service_days, pending_basis=pending_basis,
+            )
+            plan = _combine_historical_terms_floor_plan(plan, floor)
+            pending_basis = None
+        except PricingConflict as error:
+            if str(error) not in {
+                "client_finance_bootstrap_required", "historical_pricing_original_installments_required",
+                "historical_pricing_amount_conflict",
+            }:
+                raise
+            if pending_basis is None:
+                cursor.execute(
+                    "SELECT total_actual_service_days FROM historical_service_day_projections WHERE case_no=%s"
+                    + (" FOR UPDATE" if lock else ""), (case_no,),
+                )
+                row = cursor.fetchone()
+                days = int(row["total_actual_service_days"]) if row else current.service_days
+                pending_basis = prorate_historical_floor_fee(current.floor_fee, current.service_days, days).amount
+            plan = replace(plan, pending=tuple(dict.fromkeys((*plan.pending, floor_pending))))
+
+    if not (volume_changed or prior.get("pending_service_basis") or prior.get("carry")) and prior:
+        retained = tuple(item for item in prior.get("pending", ()) if item != floor_pending)
+        plan = replace(plan, pending=tuple(dict.fromkeys((*retained, *plan.pending))),
+            carry=tuple(HistoricalAccountingCarry(item["component"], item["identity"], item["basis_amount"],
+                tuple(item["pending"]), item["financial_sources_digest"], item.get("subsidy_claim_basis"))
+                for item in prior.get("carry", ())),
+            source_versions=tuple(prior.get("source_versions", ())) or plan.source_versions)
+    return replace(plan, terms_pricing_revision=revision, pending_floor_fee_basis=pending_basis,
+        pending_service_basis=pending_service_basis)
+
+
+def _defer_historical_terms_client_amounts(
+    plan: HistoricalRepricingPlan, before: CasePricingFacts, after: CasePricingFacts,
+) -> HistoricalRepricingPlan:
+    marker = "client_finance_bootstrap_required"
+    before_impact = pricing_impact(before.terms, before)
+    client_basis = before_impact.client_amount
+    if client_basis is not None and before.historical_service_hours is not None and after.historical_service_hours is not None:
+        old_floor = 0 if before.terms.is_full_subsidy(before.historical_service_hours) else before.floor_fee
+        new_floor = 0 if after.terms.is_full_subsidy(after.historical_service_hours) else after.floor_fee
+        client_basis += new_floor - old_floor
+    carry = [*plan.carry]
+    components = {item.component for item in carry}
+    if "client" not in components:
+        carry.append(HistoricalAccountingCarry("client", plan.case_no, client_basis,
+            (marker,), plan.financial_sources_digest))
+    if "subsidy" not in components:
+        carry.append(HistoricalAccountingCarry("subsidy", plan.case_no, before_impact.subsidy_return_amount,
+            (marker,), plan.financial_sources_digest, before_impact.subsidy_amount))
+    return replace(plan, client_updates=(), pending=tuple(dict.fromkeys((*plan.pending, marker))), carry=tuple(carry))
+
+
+def _combine_historical_terms_floor_plan(
+    service: HistoricalRepricingPlan, floor: HistoricalRepricingPlan,
+) -> HistoricalRepricingPlan:
+    updates = {item.identity: item for item in service.client_updates}
+    for item in floor.client_updates:
+        prior = updates.get(item.identity)
+        if prior is None:
+            updates[item.identity] = item
+            continue
+        computed = prior.computed + item.computed - item.before_computed
+        effective = prior.effective + item.effective - item.before_effective
+        if min(computed, effective) < 0:
+            raise PricingConflict("historical_pricing_amount_conflict")
+        updates[item.identity] = replace(prior, computed=computed, effective=effective)
+    return replace(service, client_updates=tuple(updates.values()), new_deposit=floor.new_deposit,
+        floor_source_versions=floor.source_versions)
 
 
 def _historical_client_amount_rows(cursor, case_no, stages, suffix):
@@ -747,7 +935,8 @@ def _historical_twins_payroll_readback(cursor, facts: CasePricingFacts, accounti
 def historical_repricing_plan(connection, facts: CasePricingFacts, terms: CasePricingTerms, *, lock: bool = True,
                               after_facts: CasePricingFacts | None = None,
                               include_payroll: bool = True,
-                              use_legacy_person_rates: bool = False) -> HistoricalRepricingPlan:
+                              use_legacy_person_rates: bool = False,
+                              separate_client_floor: bool = False) -> HistoricalRepricingPlan:
     """Apply a price delta to evidenced original installments, never regenerate them."""
     suffix = ' FOR UPDATE' if lock else ''
     with connection.cursor() as cursor:
@@ -807,7 +996,8 @@ def historical_repricing_plan(connection, facts: CasePricingFacts, terms: CasePr
                 tuple(client_rows), tuple(staff_rows), tuple(subsidy_rows),
                 bool(period_sources or claim_sources), digest, include_payroll,
                 client_exempt=client_exempt, unknown_client_sources=bool(unknown_client_sources),
-                client_source_pending=client_source_pending, use_legacy_person_rates=use_legacy_person_rates)
+                client_source_pending=client_source_pending, use_legacy_person_rates=use_legacy_person_rates,
+                separate_client_floor=separate_client_floor)
     return build_historical_repricing_plan(facts, terms, tuple(_historical_amount_facts(r) for r in client_rows),
         _historical_amount_facts(staff_rows[0]),
         subsidy_source=_historical_amount_facts(subsidy_rows[0]) if subsidy_rows else None)
@@ -855,7 +1045,8 @@ def _partial_historical_repricing_plan(facts: CasePricingFacts, terms: CasePrici
         settled_subsidy: bool, digest: str, include_payroll: bool, *,
         client_exempt: bool = False, unknown_client_sources: bool = False,
         client_source_pending: tuple[str, ...] = (),
-        use_legacy_person_rates: bool = False) -> HistoricalRepricingPlan:
+        use_legacy_person_rates: bool = False,
+        separate_client_floor: bool = False) -> HistoricalRepricingPlan:
     before = pricing_impact(facts.terms, facts)
     after = pricing_impact(terms, after_facts, use_legacy_person_rates=use_legacy_person_rates)
     pending: list[str] = []
@@ -877,7 +1068,12 @@ def _partial_historical_repricing_plan(facts: CasePricingFacts, terms: CasePrici
     client_basis = client_prior.basis_amount if client_prior else (
         before.client_amount if facts.historical_service_hours is not None else None)
     volume_known = after_facts.historical_service_hours is not None
-    client_delta = (after.client_amount - client_basis
+    before_billed_floor = (facts.floor_fee if separate_client_floor and facts.historical_service_hours is not None
+        and not facts.terms.is_full_subsidy(facts.historical_service_hours) else 0)
+    after_billed_floor = (after_facts.floor_fee if separate_client_floor and after_facts.historical_service_hours is not None
+        and not terms.is_full_subsidy(after_facts.historical_service_hours) else 0)
+    client_floor_change = after_billed_floor - before_billed_floor
+    client_delta = (after.client_amount - client_basis - client_floor_change
         if client_basis is not None and after.client_amount is not None else None)
     client_exempt = client_exempt and volume_known and terms.is_full_subsidy(after_facts.historical_service_hours) is True
     if client_prior and (client_basis is None or birth_blockers.intersection(client_prior.pending)):
@@ -935,7 +1131,8 @@ def _partial_historical_repricing_plan(facts: CasePricingFacts, terms: CasePrici
     elif subsidy_delta:
         defer('subsidy', facts.case_no, subsidy_basis,
             ('historical_pricing_original_subsidy_return_required',), claim_basis)
-    after_people = _person_amounts(terms, after_facts, use_legacy_person_rates=use_legacy_person_rates)
+    payroll_facts = replace(after_facts, floor_fee=facts.floor_fee) if separate_client_floor else after_facts
+    after_people = _person_amounts(terms, payroll_facts, use_legacy_person_rates=use_legacy_person_rates)
     standard_rate = after_facts.historical_payroll_rate if use_legacy_person_rates else None
     persons: list[HistoricalPersonPricing] = []
     for person in after_facts.historical_people:
@@ -982,6 +1179,12 @@ def _partial_historical_repricing_plan(facts: CasePricingFacts, terms: CasePrici
                 item.identity not in {person.assignment_identity for person in after_facts.historical_people}):
             carry.append(item)
             pending.extend(item.pending)
+    if separate_client_floor and volume_known and facts.historical_service_hours is not None and client_floor_change:
+        carry = [
+            replace(item, basis_amount=item.basis_amount + client_floor_change)
+            if item.component == 'client' and item.basis_amount is not None else item
+            for item in carry
+        ]
     return HistoricalRepricingPlan(facts.case_no, facts.versions[1], facts.versions[2],
         tuple(client_updates), tuple(staff_updates), facts.versions, None, tuple(persons),
         tuple(dict.fromkeys(pending)), client_exempt, client_delta, subsidy_delta, digest, tuple(carry))

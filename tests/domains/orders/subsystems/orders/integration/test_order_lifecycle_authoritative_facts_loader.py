@@ -5,6 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from subsystems.orders.lifecycle_authoritative_facts import (
+    validate_order_lifecycle_facts,
+)
 from subsystems.orders.lifecycle_authoritative_facts_loader import (
     load_order_lifecycle_authoritative_facts,
 )
@@ -183,3 +186,32 @@ def test_coordinated_final_day_ignores_inapplicable_original_partial_times():
     facts = _facts(_Cursor(_rows(order=order)))
     assert facts["completion_instant"] is None
     assert "auto_complete.service_time_terms_incomplete" in facts["transition_blockers"]["auto_complete"]
+
+
+def test_duplicated_official_dates_pass_schema_validation_and_keep_blocker():
+    rows = _rows(
+        order=_order(service_days=2),
+        schedules=(
+            {"id": 21, "assignment_id": 11, "work_date": date(2026, 8, 4)},
+            {"id": 22, "assignment_id": 11, "work_date": date(2026, 8, 4)},
+        ),
+    )
+
+    facts = _facts(_Cursor(rows))
+    validated = validate_order_lifecycle_facts("服務中", "evaluation_time_reached", facts).validated_facts
+
+    assert validated.official_service_dates == (date(2026, 8, 4),)
+    assert "auto_complete.official_service_days_duplicated" in validated.transition_blockers["auto_complete"]
+
+
+def test_cancelled_order_without_active_control_row_passes_schema_validation():
+    order = _order()
+    order["status"] = "訂單取消"
+    order["cancel_reason"] = "客戶取消"
+    rows = _rows(order=order)
+
+    facts = _facts(_Cursor(rows))
+    validated = validate_order_lifecycle_facts("訂單取消", "evaluation_time_reached", facts).validated_facts
+
+    assert validated.cancellation is True
+    assert validated.cancellation_reason == "客戶取消"

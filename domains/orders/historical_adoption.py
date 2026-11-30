@@ -41,6 +41,13 @@ class HistoricalOrderSourceFacts:
     actual_start_date: date | None
     actual_end_date: date | None
     issue_codes: tuple[str, ...] = ()
+    fingerprint: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalOrderStartCorrectionSource:
+    fingerprint: str
+    actual_start_date: date | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +60,7 @@ class HistoricalOrderCurrentFacts:
     actual_start_date: date | None
     actual_end_date: date | None
     service_time: ServiceTimeTerms | None = None
+    start_correction_source: HistoricalOrderStartCorrectionSource | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,8 +95,23 @@ def build_historical_order_candidate(
         issues.add("historical_order_confirmed_zero_service_conflict")
     outcome = _outcome(current.status, source.asserted_status, issues)
     result = _result(current, source, outcome, business_date)
+    correction_source = current.start_correction_source
+    if correction_source is not None and outcome is HistoricalOrderOutcome.ADOPTED:
+        compatible_start = (
+            source.actual_start_date == current.actual_start_date
+            or source.fingerprint == correction_source.fingerprint
+            or (source.actual_start_date is not None and source.actual_start_date == correction_source.actual_start_date)
+        )
+        corrected_start = current.actual_start_date
+        if (not compatible_start or result is not HistoricalOrderResult.HISTORICAL_SERVICE_COMPLETED
+                or (corrected_start is not None and source.actual_end_date is not None
+                    and source.actual_end_date < corrected_start)):
+            issues.add("historical_order_corrected_start_date_conflict")
+            outcome = HistoricalOrderOutcome.REVIEW_REQUIRED
+            result = HistoricalOrderResult.NOT_ADOPTED
     date_patch = _date_patch(current, source, outcome, result)
-    after_status = _lifecycle_status(current.status, result)
+    after_status = (current.status if correction_source is not None
+                    else _lifecycle_status(current.status, result))
     order_changed = outcome is HistoricalOrderOutcome.ADOPTED and (
         after_status != current.status or bool(date_patch)
     )
@@ -192,7 +215,7 @@ def _date_patch(current, source, outcome, result):
     actual_start = source.actual_start_date
     actual_end = source.actual_end_date
     patch = []
-    if current.actual_start_date != actual_start:
+    if current.start_correction_source is None and current.actual_start_date != actual_start:
         patch.append(("actual_start_date", actual_start))
     if current.actual_end_date != actual_end:
         patch.append(("actual_end_date", actual_end))
@@ -206,5 +229,6 @@ __all__ = [
     "HistoricalOrderResult",
     "HistoricalOrderSourceStatus",
     "HistoricalOrderSourceFacts",
+    "HistoricalOrderStartCorrectionSource",
     "build_historical_order_candidate",
 ]

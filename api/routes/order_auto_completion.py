@@ -5,6 +5,7 @@ Description: 提供 Orders 服務完成的 typed Preview 與 canonical Apply API
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from datetime import datetime
 from typing import Annotated
 
@@ -18,12 +19,12 @@ from api.dependencies.order_auto_completion import (
     get_order_auto_completion_application,
 )
 from api.schemas.base import BaseResponse
+from api.schemas.errors import GlobalErrorCategory, GlobalFieldErrorView, GlobalTypedErrorView
 from api.schemas.order_auto_completion import (
     OrderAutoCompletionStatusView,
     OrderAutoCompletionPreviewView,
     OrderAutoCompletionReceiptView,
 )
-from dataclasses import asdict
 from shared_kernel.clock import TAIPEI_TIME_ZONE
 from shared_kernel.errors import ErrorCategory, TypedError
 from shared_kernel.fingerprints import PreviewFingerprint
@@ -148,13 +149,31 @@ def apply_order_auto_completion(
         raise _typed_http_error(typed) from error
 
 
-def _typed_http_error(error):
-    status = 409 if error.category in {ErrorCategory.DOMAIN_BLOCKED, ErrorCategory.CONFLICT, ErrorCategory.IDEMPOTENCY_MISMATCH} else 422
-    if error.category is ErrorCategory.UNAVAILABLE:
-        status = 503
-    if error.category is ErrorCategory.INTERNAL:
-        status = 500
-    return HTTPException(status_code=status, detail={"error": {"category": error.category.value, "code": error.code, "message": error.message, "correlation_id": error.correlation_id.value, "domain_blockers": list(error.domain_blockers)}})
+def _typed_http_error(error: TypedError) -> HTTPException:
+    status = {
+        ErrorCategory.VALIDATION: 422,
+        ErrorCategory.FORBIDDEN: 403,
+        ErrorCategory.NOT_FOUND: 404,
+        ErrorCategory.DOMAIN_BLOCKED: 409,
+        ErrorCategory.CONFLICT: 409,
+        ErrorCategory.IDEMPOTENCY_MISMATCH: 409,
+        ErrorCategory.UNAVAILABLE: 503,
+        ErrorCategory.INTERNAL: 500,
+    }[error.category]
+    view = GlobalTypedErrorView(
+        category=GlobalErrorCategory(error.category.value),
+        code=error.code,
+        message=error.message,
+        field_errors=[
+            GlobalFieldErrorView(field=field.field, code=field.code, message=field.message)
+            for field in error.field_errors
+        ],
+        domain_blockers=list(error.domain_blockers),
+        retryable=error.retryable,
+        correlation_id=error.correlation_id.value,
+        current_version=error.current_version.value if error.current_version is not None else None,
+    )
+    return HTTPException(status_code=status, detail={"error": view.model_dump(mode="json")})
 
 
 def _mysql_http_error(error, correlation_id):

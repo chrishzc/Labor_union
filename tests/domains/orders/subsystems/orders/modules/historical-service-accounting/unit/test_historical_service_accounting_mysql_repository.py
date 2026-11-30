@@ -10,6 +10,7 @@ import pytest
 from domains.orders.historical_service_accounting import HistoricalActualServiceDaysInput
 from domains.orders.historical_service_accounting import HistoricalAssignmentServiceFact
 from domains.orders.lifecycle import OrderLifecycleStatus
+from domains.orders.terms import ServiceTimeTerms
 from domains.payroll.calculation import PayrollPolicyKind, rate_snapshot
 from infrastructure.mysql.historical_service_accounting_repository import MySqlHistoricalServiceAccountingRepository
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
@@ -17,10 +18,12 @@ from shared_kernel.money import MoneyNTD
 from subsystems.orders.historical_service_accounting_workflow import (
     ApplyHistoricalServiceAccounting,
     ConfirmHistoricalServiceDaysIntent,
+    HistoricalFormalScheduleFacts,
     HistoricalServiceAccountingAssignmentFacts,
     HistoricalServiceAccountingFacts,
     HistoricalServiceAccountingBaseline,
     HistoricalServiceFactsCorrectionCandidate,
+    HistoricalStaffServiceDates,
     _candidate,
     HistoricalAttributionIntent, HistoricalServiceAccountingWorkflow,
 )
@@ -155,6 +158,45 @@ def test_load_uses_case_client_terms_and_assignment_owned_payroll_facts():
     assert any("JOIN case_payroll_rate_policy_snapshots case_rate" in statement for statement in statements)
     assert any("FROM payroll_adjustment_allocations" in statement for statement in statements)
     assert all(statement.endswith("FOR UPDATE") for statement in statements)
+
+
+@pytest.mark.parametrize(
+    "status",
+    [OrderLifecycleStatus.HISTORICAL_UNSERVED, OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED],
+)
+def test_actual_start_preview_handles_an_unknown_actual_end_date(status):
+    class ActualStartCursor(_LoadCursor):
+        def execute(self, statement, parameters):
+            assert "o.actual_end_date AS completed_on" in statement
+            super().execute(statement, parameters)
+            self._one = {
+                "status": status.value,
+                "lifecycle_version": 3,
+                "adoption_receipt_id": 19,
+                "actual_start_date": None,
+                "completed_on": None,
+                "schedule_generation_id": None,
+                "historical_day_revision": 1,
+                "client_finance_version": 2,
+                "payroll_version": 4,
+            }
+
+    def no_write():
+        raise AssertionError("Preview must run without opening a write transaction")
+
+    connection = _LoadConnection()
+    connection.cursor_instance = ActualStartCursor()
+    workflow = HistoricalServiceAccountingWorkflow(MySqlHistoricalServiceAccountingRepository(connection), no_write)
+    proposed = date(2020, 4, 4)
+    intent = HistoricalAttributionIntent("CASE-19", (), "首次服務紀錄", order_actual_start_date=proposed)
+
+    if status is OrderLifecycleStatus.HISTORICAL_UNSERVED:
+        with pytest.raises(ValueError, match="^historical_order_actual_start_date_status_blocked$"):
+            workflow.preview_attribution(intent)
+    else:
+        preview = workflow.preview_attribution(intent)
+        assert preview.order_actual_start_date_change is not None
+        assert preview.order_actual_start_date_change.after == proposed
 
 
 def test_persist_writes_only_service_day_revision_and_comparison_snapshot():
@@ -384,6 +426,53 @@ def _partial_completed_facts():
                       actual_service_days=None, actual_service_hours=None)
     return replace(candidate.facts, historical_day_revision=1, assignments=(known, unknown),
                    service_baseline=HistoricalServiceAccountingBaseline(41, 40, Decimal("360"), 4000, 99000, 108000)), request
+
+
+def test_historical_formal_schedule_uses_only_selected_dates_and_rejects_duplicate_dates():
+    facts, _ = _partial_completed_facts()
+    first, second = facts.assignments
+    facts = replace(
+        facts,
+        assignments=(first, replace(second, actual_service_days=2, actual_service_hours=Decimal("18"))),
+        formal_schedule=HistoricalFormalScheduleFacts(
+            date(2026, 4, 1), date(2026, 4, 20), ServiceTimeTerms(time(8), time(17), 0), 4, 3, (), (), True,
+        ),
+        order_actual_start_date=date(2026, 4, 1),
+    )
+
+    class Repository:
+        def load_attribution(self, case_no, staff_ids, *, for_update):
+            assert case_no == facts.case_no
+            assert staff_ids == (3, 4)
+            return facts, None, 5, {}, (), (), (), ("historical_attribution_actual_payout_evidence_missing",)
+
+        def validate_formal_schedule(self, schedule, schedule_facts, *, for_update):
+            assert schedule_facts == facts.formal_schedule
+            assert not for_update
+
+    first_dates = (date(2026, 4, 2), date(2026, 4, 4), date(2026, 4, 5))
+    second_dates = (date(2026, 4, 7), date(2026, 4, 9))
+    intent = HistoricalAttributionIntent(
+        facts.case_no, ((3, 3), (4, 2)), "逐人服務紀錄", service_dates_by_staff=(
+            HistoricalStaffServiceDates(4, second_dates[::-1]),
+            HistoricalStaffServiceDates(3, first_dates[::-1]),
+        ),
+    )
+    workflow = HistoricalServiceAccountingWorkflow(Repository(), lambda: None)
+    result = workflow.preview_attribution(intent)
+    assert result.formal_schedule is not None
+    assert result.formal_schedule.expected_aggregate_version == 4
+    assert result.formal_schedule.generation_number == 4
+    assert result.formal_schedule.buffers == ()
+    assert result.order_actual_start_date_change.payload() == {"before": "2026-04-01", "after": "2026-04-02"}
+    assert [(item.staff_id, item.service_dates, item.double_pay_dates) for item in result.formal_schedule.assignments] == [
+        (3, first_dates, ()), (4, second_dates, ()),
+    ]
+    with pytest.raises(ValueError, match="historical_formal_schedule_duplicate_date"):
+        workflow.preview_attribution(replace(intent, service_dates_by_staff=(
+            HistoricalStaffServiceDates(3, first_dates),
+            HistoricalStaffServiceDates(4, (first_dates[0], second_dates[1])),
+        )))
 
 
 @pytest.mark.parametrize("selected_staff", [3, 4])

@@ -31,6 +31,7 @@
 
 ## Verification
 - test_root: `tests/domains/scheduling/subsystems/scheduling/modules/attendance-schedule-precision/`
+- test_root: `tests/test_scheduling_eligibility_collision.py` — 既有逐日 eligibility、撞班明細與 API 回應契約測試。
 - layout_status: `custom_current`
 - higher_boundary:
   - `tests/domains/scheduling/subsystems/scheduling/integration/test_service_end_date_calculation_correctness.py` — 既有案例核對明確指定休息星期時，優先於服務方式的預設休息星期。

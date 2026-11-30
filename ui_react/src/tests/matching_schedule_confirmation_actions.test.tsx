@@ -23,12 +23,12 @@ describe('正式排班 canonical job failure transport', () => {
 });
 
 afterEach(()=>vi.restoreAllMocks());
-it('顯示開始日期協調指引，無舊日期表操作或待辦查詢',()=>{
+it('顯示訂金或免收自動首排指引，無舊日期表操作或待辦查詢',()=>{
  const todos = vi.spyOn(serviceStartClient,'todos').mockResolvedValue({items:[],total:0,page:1,page_size:25});
  const options = vi.spyOn(serviceStartClient,'options').mockResolvedValue({items:[]});
  render(<MatchingScheduleAndAssignmentActions caseNo="CASE" planId={1} planSegments={[]} waitingLockAcquired={false} assignmentExists={false} onAssignmentCompleted={async()=>{}}/>);
  const result = within(screen.getByRole('region', { name: '服務開始與排班結果' }));
- expect(result.getByText(/由月嫂提交開始日期/)).toBeVisible();
+ expect(result.getByText(/訂金入帳或正式免收後，系統依原案服務條件自動建立班表/)).toBeVisible();
  expect(result.queryByRole('button',{name:/發送日期表|人工確認|確認排班/})).not.toBeInTheDocument();
  expect(todos).not.toHaveBeenCalled();
  expect(options).not.toHaveBeenCalled();

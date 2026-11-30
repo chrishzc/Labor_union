@@ -135,6 +135,8 @@ def test_client_overage_uses_real_refund_owner_and_replay(connection, bank):
     with connection.cursor() as cursor:
         cursor.execute("SELECT SUM(a.amount_ntd) amount FROM client_ledger_obligation_allocations a JOIN client_ledger_entries e ON e.id=a.ledger_entry_id WHERE e.finance_import_row_id=%s", (result.row_id,))
         assert int(cursor.fetchone()["amount"]) == 10000
+        cursor.execute("SELECT source_kind FROM client_refund_recipient_snapshots WHERE case_no=%s", (case,))
+        assert cursor.fetchall() == [{"source_kind": "receipt_overage"}]
     assert service.execute(**request) == result
     connection.commit()
     assert snapshot(connection, case, target, "client_receipt") == state
@@ -153,7 +155,7 @@ def test_equal_partial_payments_with_distinct_keys_are_distinct_transactions(con
     assert snapshot(connection,case,target,"client_receipt")==dict(remaining=0,paid=None,entries=2,cash=10000,refunds=0)
 
 
-def test_http_failure_rolls_back_source_command_and_owner_writes(connection):
+def test_http_overage_without_refund_account_saves_pending_refund(connection):
     case, target = seed(connection, "client_receipt")
     application = build_accounting_workspace(connection)
     app = FastAPI()
@@ -165,13 +167,21 @@ def test_http_failure_rolls_back_source_command_and_owner_writes(connection):
     body.pop("actor"); body.pop("case_no")
     with TestClient(app) as client:
         response = client.post(f"/cases/{case}/manual-supplement", json=body, headers={"Idempotency-Key": key})
-    assert response.status_code == 422
-    assert snapshot(connection, case, target, "client_receipt")["entries"] == 0
+        assert response.status_code == 200, response.text
+        replay = client.post(f"/cases/{case}/manual-supplement", json=body, headers={"Idempotency-Key": key})
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["data"]["manual_supplement_receipt"] == response.json()["data"]["manual_supplement_receipt"]
+    assert snapshot(connection, case, target, "client_receipt") == dict(
+        remaining=0, paid=None, entries=1, cash=12000, refunds=2000
+    )
     with connection.cursor() as cursor:
-        cursor.execute("SELECT COUNT(*) n FROM finance_statement_commands WHERE idempotency_key=%s", (key,))
-        assert cursor.fetchone()["n"] == 0
-        cursor.execute("SELECT COUNT(*) n FROM finance_import_rows WHERE JSON_UNQUOTE(JSON_EXTRACT(bank_references,'$.manual_supplement.key'))=%s", (key,))
-        assert cursor.fetchone()["n"] == 0
+        cursor.execute(
+            "SELECT o.status, s.source_kind FROM client_obligations o "
+            "LEFT JOIN client_refund_recipient_snapshots s ON s.refund_obligation_identity=o.obligation_identity "
+            "WHERE o.case_no=%s AND o.direction='payable_to_client'",
+            (case,),
+        )
+        assert cursor.fetchall() == [{"status": "open", "source_kind": None}]
 
 
 def test_unbound_json_flag_cannot_supply_manual_recipient_proof(connection):
@@ -277,6 +287,8 @@ def test_failure_after_owner_apply_rolls_back_all_effects(connection, monkeypatc
     with connection.cursor() as cursor:
         cursor.execute("SELECT COUNT(*) n FROM finance_statement_commands WHERE idempotency_key=%s",(key,))
         assert cursor.fetchone()["n"]==0
+        cursor.execute("SELECT COUNT(*) n FROM finance_import_rows WHERE JSON_UNQUOTE(JSON_EXTRACT(bank_references,'$.manual_supplement.key'))=%s", (key,))
+        assert cursor.fetchone()["n"] == 0
 
 
 @pytest.mark.parametrize("different_case",[False,True])

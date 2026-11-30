@@ -274,8 +274,8 @@ describe('Client registry owner editing', () => {
     expect(screen.getByRole('tab', { name: '虛擬帳號匯入' })).toBeInTheDocument();
   });
 
-  it('reads historical staff through the canonical assignment query without a parallel source lookup', async () => {
-    staffMocks.orderDetail.mockResolvedValue({ case_no: 'CASE-001', order_status: '歷史訂單－服務完成' });
+  it.each(['歷史訂單－服務完成', '歷史訂單－帳務完成'])('%s 從客戶名冊點選更正排班與薪資，沿原案件服務入口且不寫入', async orderStatus => {
+    staffMocks.orderDetail.mockResolvedValue({ case_no: 'CASE-001', order_status: orderStatus });
     const evidence = vi.spyOn(historicalAdoptionEvidenceClient, 'queryByCase').mockRejectedValue(new Error('名冊不得另讀來源配對'));
     staffMocks.assignment.mockResolvedValue({ ...assignmentPlan, scheduling_generation: 0, assignments: [{
       assignment_id: 91, candidate_key: null, staff_id: 9, sequence: 1,
@@ -293,7 +293,21 @@ describe('Client registry owner editing', () => {
     expect(within(staff).queryByRole('button', { name: '選擇接任月嫂' })).not.toBeInTheDocument();
     expect(within(staff).getByText('未建立逐日排班')).toBeInTheDocument();
     expect(within(staff).queryByText('0 天')).not.toBeInTheDocument();
+    const action = within(staff).getByRole('link', { name: '更正排班與薪資' });
+    expect(action).toHaveAttribute('href', '#order-workbench-v2?case=CASE-001&work=service&from=clients');
+    fireEvent.click(action);
+    expect(window.location.hash).toBe('#order-workbench-v2?case=CASE-001&work=service&from=clients');
+    expect(staffMocks.apply).not.toHaveBeenCalled();
     evidence.mockRestore();
+  });
+
+  it.each(['歷史訂單－未服務', '歷史訂單－服務中', '成立後未服務'])('%s does not expose the historical completed-case correction', async orderStatus => {
+    staffMocks.orderDetail.mockResolvedValue({ case_no: 'CASE-001', order_status: orderStatus });
+    window.location.hash = '#clients?case=CASE-001';
+    render(<ClientRegistryPage />);
+    const staff = await screen.findByRole('region', { name: '服務安排與月嫂' });
+    await within(staff).findByText('尚未建立正式指派。');
+    expect(within(staff).queryByRole('link', { name: '更正排班與薪資' })).not.toBeInTheDocument();
   });
 
   it('shows every effective caregiver with directory names, union numbers and service periods', async () => {

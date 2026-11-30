@@ -99,6 +99,9 @@ describe('本案客戶入款核銷',()=>{
     expect(screen.queryByText(/案件已結清/)).not.toBeInTheDocument();
     expect(clientReceiptReconciliationClient.apply).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button',{name:'確認核銷本次收款'}));
+    if (scenario.mode === 'overage') {
+      expect(await screen.findByText(/本次選取期款已核銷，多收款另列待退款。/)).toBeInTheDocument();
+    }
     if(scenario.selectedRemaining+scenario.otherRemaining===0)expect(await screen.findByText(/已核銷本次收款。 案件已結清。/)).toBeInTheDocument();
     else{
       expect(await screen.findByText(new RegExp(`案件尚有待收 NT\\$ ${(scenario.selectedRemaining+scenario.otherRemaining).toLocaleString()}。`))).toBeInTheDocument();
@@ -307,30 +310,6 @@ describe('本案客戶入款核銷',()=>{
       { finance_import_row_id: 9, codes: [] },
       { finance_import_row_id: 9, codes: ['bank_currency_not_twd'], raw_account: 'private' },
     ]) expect(ClientReceiptQuerySchema.safeParse({ ...facts, bank_fact_blockers: [item] }).success).toBe(false);
-  });
-  it('blocks an overage preview with the actual missing-refund-account reason and offers no confirmation',async()=>{
-    vi.mocked(clientReceiptReconciliationClient.preview).mockResolvedValueOnce({...preview('review_required'),candidate:{...preview('review_required').candidate,bank_total:{amount:11000}}})
-      .mockRejectedValueOnce(new ApiHttpError(422,'client_refund_recipient_snapshot_missing','validation'));
-    const changed=vi.fn();render(<ClientReceiptReconciliationPanel caseNo="CASE" onChanged={changed}/>);
-    fireEvent.click(await screen.findByRole('button',{name:'核對本案入款'}));
-    fireEvent.change(await screen.findByRole('combobox',{name:'選擇差額處理'}),{target:{value:'overage'}});
-    expect(await screen.findByRole('alert')).toHaveTextContent('報名資料缺少客戶退款帳戶，本次未核銷。請先補齊退款帳戶資料，再回本案核對。');
-    expect(screen.queryByRole('button',{name:'確認核銷本次收款'})).not.toBeInTheDocument();
-    expect(screen.queryByText(/合計相符|案件已結清/)).not.toBeInTheDocument();
-    expect(clientReceiptReconciliationClient.apply).not.toHaveBeenCalled();
-    expect(changed).not.toHaveBeenCalled();
-  });
-
-  it('shows the same missing-refund-account reason if the account disappears after preview',async()=>{
-    vi.mocked(clientReceiptReconciliationClient.preview).mockResolvedValue(preview('overage'));
-    vi.mocked(clientReceiptReconciliationClient.apply).mockRejectedValue(new ApiHttpError(422,'client_refund_recipient_snapshot_missing','validation'));
-    const changed=vi.fn();render(<ClientReceiptReconciliationPanel caseNo="CASE" onChanged={changed}/>);
-    fireEvent.click(await screen.findByRole('button',{name:'核對本案入款'}));
-    fireEvent.click(await screen.findByRole('button',{name:'確認核銷本次收款'}));
-    expect(await screen.findByRole('alert')).toHaveTextContent('報名資料缺少客戶退款帳戶，本次未核銷。');
-    expect(screen.queryByRole('link',{name:/客戶名冊/})).not.toBeInTheDocument();
-    expect(screen.queryByRole('button',{name:'確認原操作結果'})).not.toBeInTheDocument();
-    expect(changed).not.toHaveBeenCalled();
   });
   it('shows both bank sources and reconciles the total across stages without a phase picker',async()=>{
     vi.mocked(clientReceiptReconciliationClient.apply).mockResolvedValue({case_no:'CASE',account_version:2,status:'exact',settlement_identity:'d'.repeat(64),ledger_entry_count:2,allocation_count:3,blockers:[]});

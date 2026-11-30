@@ -47,6 +47,8 @@ jobs:
           src/tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/candidate_single_add.test.tsx
           src/tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/candidate_information_send.test.tsx
           src/tests/order_workbench_v2_candidate_contact_status.test.tsx
+          src/tests/scheduling_current_page.test.tsx
+          src/tests/domains/orders/subsystems/orders/modules/operational-stage-projection/order_candidate_period_refresh.test.tsx
       - name: Verify workbench navigation and freshness
         run: >-
           npm test -- --reporter=verbose --reporter=junit --outputFile=workbench-refresh-frontend.xml
@@ -134,7 +136,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 0
       - name: Record candidate and actual checkout
         env:
           EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}

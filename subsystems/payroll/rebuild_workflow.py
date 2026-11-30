@@ -5,7 +5,7 @@ Description: 以正式服務、費率、到期日與既有付款歷史重建 Pay
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from enum import StrEnum
 from typing import Callable, Literal, Protocol
@@ -36,6 +36,7 @@ from shared_kernel.validation import (
 )
 
 _IDENTITY_MAXIMUM_LENGTH = 191
+_SOURCE_SYNC_REASON = "系統依已確認服務資料同步月嫂應付"
 
 
 class StaffObligationActionKind(StrEnum):
@@ -128,6 +129,7 @@ class PayrollRebuildReceipt:
     action_count: int
     total_payable: MoneyNTD
     preview_fingerprint: PreviewFingerprint
+    backfill_result: CompletedPayrollBackfillResult | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +152,12 @@ class CompletedPayrollBackfillResult:
     action: Literal["created", "unchanged", "skipped"]
     reason: str | None = None
     created_assignment_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class DurablePayrollBackfillIdentity:
+    key: IdempotencyKey
+    correlation_id: CorrelationId
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,9 +206,15 @@ class PayrollRebuildRepository(Protocol):
 
     def find_receipt(self, key: IdempotencyKey) -> StoredPayrollReceipt | None: ...
 
+    def find_legacy_backfill_created_assignment_ids(
+        self, key: IdempotencyKey, receipt: PayrollRebuildReceipt,
+    ) -> tuple[int, ...]: ...
+
     def persist_rebuild(self, persistence: PayrollRebuildPersistence) -> None: ...
 
-    def resolve_handover_obligations(self, facts: PayrollRebuildFacts) -> PayrollRebuildFacts: ...
+    def resolve_handover_obligations(
+        self, facts: PayrollRebuildFacts, *, for_update: bool,
+    ) -> PayrollRebuildFacts: ...
 
 
 class PayrollRebuildError(Exception):
@@ -247,22 +261,38 @@ class PayrollRebuildWorkflow:
         facts = self._repository.load(case_no, for_update=True)
         if facts.order_status is OrderLifecycleStatus.ESTABLISHED_UNSERVED:
             return facts.staff_payment_due_date
-        if any(item.handover_corrections_exist for item in facts.existing_obligations):
-            facts = self._repository.resolve_handover_obligations(facts)
-            payroll = build_case_payroll_candidate(facts.service_facts, facts.rate_snapshots, facts.terms, facts.adjustments)
-            actions = _build_actions(payroll, facts.existing_obligations, facts.staff_payment_due_date)
-            if any(action.action is not StaffObligationActionKind.UNCHANGED for action in actions):
-                raise ValueError("payroll_handover_settlement_required")
-            if any(item.tiered_pricing for item in payroll.assignments):
-                self._repository.synchronize_installments(case_no, payroll)
-            return facts.staff_payment_due_date
-        preview = _build_preview(facts)
+        preview = self._synchronization_preview(facts, for_update=True)
         if all(action.action is StaffObligationActionKind.UNCHANGED for action in preview.actions):
             if any(item.tiered_pricing for item in preview.payroll.assignments):
                 self._repository.synchronize_installments(case_no, preview.payroll)
             return facts.staff_payment_due_date
         self.persist_source_preview(case_no, preview, actor=actor, key=key, correlation_id=correlation_id)
         return facts.staff_payment_due_date
+
+    def completion_sources_are_ready(self, case_no: str) -> bool:
+        """Read current synchronization prerequisites without locking or writing."""
+        try:
+            facts = self._repository.load(case_no, for_update=False)
+            if facts.order_status is not OrderLifecycleStatus.IN_SERVICE or not facts.service_facts:
+                return False
+            self._synchronization_preview(facts, for_update=False)
+        except (PayrollRebuildError, ValueError):
+            return False
+        return True
+
+    def _synchronization_preview(
+        self, facts: PayrollRebuildFacts, *, for_update: bool,
+    ) -> PayrollRebuildPreview:
+        if not any(item.handover_corrections_exist for item in facts.existing_obligations):
+            return _build_preview(facts)
+        facts = self._repository.resolve_handover_obligations(facts, for_update=for_update)
+        payroll = build_case_payroll_candidate(
+            facts.service_facts, facts.rate_snapshots, facts.terms, facts.adjustments,
+        )
+        actions = _build_actions(payroll, facts.existing_obligations, facts.staff_payment_due_date)
+        if any(action.action is not StaffObligationActionKind.UNCHANGED for action in actions):
+            raise ValueError("payroll_handover_settlement_required")
+        return _preview_result(facts, payroll, actions)
 
     def backfill_completed_in_unit_of_work(
         self,
@@ -274,6 +304,7 @@ class PayrollRebuildWorkflow:
         correlation_id: CorrelationId,
         assignment_id: int | None,
         staff_id: int | None,
+        record_durable_result: bool = False,
     ) -> CompletedPayrollBackfillResult:
         if facts.order_status is not OrderLifecycleStatus.COMPLETED:
             return CompletedPayrollBackfillResult("skipped", "payroll_backfill_order_not_completed")
@@ -306,20 +337,55 @@ class PayrollRebuildWorkflow:
         created = tuple(identities[action.assignment_identity] for action in actions)
         if len(created) != len(missing) and reason is None:
             reason = "payroll_backfill_no_positive_service_pay"
+        result = CompletedPayrollBackfillResult("created", reason, created)
         self.persist_source_preview(
             facts.case_no, _preview_result(facts, payroll, actions),
             actor=actor, key=key, correlation_id=correlation_id, created_assignments_only=True,
+            backfill_result=result if record_durable_result else None,
         )
-        return CompletedPayrollBackfillResult("created", reason, created)
+        return result
 
-    def persist_source_preview(self, case_no, preview, *, actor, key, correlation_id, created_assignments_only=False):
+    def find_durable_backfill_replay(
+        self, case_no: str, *, actor: ActorContext, identity: DurablePayrollBackfillIdentity,
+    ) -> CompletedPayrollBackfillResult | None:
+        stored = self._repository.find_receipt(identity.key)
+        if stored is None:
+            return None
+        receipt = stored.receipt
+        if receipt.case_no == case_no and receipt.payroll_version > 0:
+            request = PayrollRebuildRequest(
+                case_no, ExpectedVersion(receipt.payroll_version - 1), receipt.preview_fingerprint,
+                identity.key, actor, _SOURCE_SYNC_REASON, identity.correlation_id,
+            )
+            if stored.command_fingerprint == _command_fingerprint(request):
+                if receipt.backfill_result is not None:
+                    return receipt.backfill_result
+                created = self._repository.find_legacy_backfill_created_assignment_ids(identity.key, receipt)
+                if created and len(created) == receipt.action_count:
+                    return CompletedPayrollBackfillResult("created", created_assignment_ids=created)
+        raise PayrollRebuildError(TypedError(
+            ErrorCategory.IDEMPOTENCY_MISMATCH, "idempotency_conflict",
+            "Idempotency key was used by another Payroll command.", identity.correlation_id,
+        ))
+
+    def persist_source_preview(
+        self,
+        case_no: str,
+        preview: PayrollRebuildPreview,
+        *,
+        actor: ActorContext,
+        key: IdempotencyKey,
+        correlation_id: CorrelationId,
+        created_assignments_only: bool = False,
+        backfill_result: CompletedPayrollBackfillResult | None = None,
+    ) -> None:
         request = PayrollRebuildRequest(case_no, ExpectedVersion(preview.payroll_version), preview.fingerprint,
-            key, actor, "系統依已確認服務資料同步月嫂應付", correlation_id)
+            key, actor, _SOURCE_SYNC_REASON, correlation_id)
         command = _command_fingerprint(request)
         replay = self._find_replay(request, command)
         if replay is None:
             self._persist(
-                request, preview, command, _receipt(request, preview),
+                request, preview, command, replace(_receipt(request, preview), backfill_result=backfill_result),
                 created_assignments_only=created_assignments_only,
             )
 

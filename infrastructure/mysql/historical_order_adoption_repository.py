@@ -10,7 +10,9 @@ from datetime import date
 import json
 from uuid import uuid4
 
-from domains.orders.historical_adoption import HistoricalOrderCurrentFacts, HistoricalOrderOutcome
+from domains.orders.historical_adoption import (
+    HistoricalOrderCurrentFacts, HistoricalOrderOutcome, HistoricalOrderStartCorrectionSource,
+)
 from domains.orders.lifecycle import OrderLifecycleStatus
 from infrastructure.mysql.order_terms_read_model import read_service_time_terms
 from shared_kernel.fingerprints import fingerprint_payload
@@ -20,6 +22,7 @@ from subsystems.orders.historical_adoption_workflow import (
     HistoricalOrderAdoptionPreview,
     HistoricalPairingResolution,
 )
+from subsystems.orders.historical_service_accounting_workflow import HISTORICAL_ORDER_ACTUAL_START_FAMILY
 
 
 class MySqlHistoricalOrderAdoptionRepository:
@@ -39,18 +42,32 @@ class MySqlHistoricalOrderAdoptionRepository:
                 (case_no,),
             )
             rows = cursor.fetchall()
-        if len(rows) != 1:
-            return None
-        row = rows[0]
+            if len(rows) != 1:
+                return None
+            row = rows[0]
+            status = OrderLifecycleStatus(str(row["status"]))
+            actual_start = _optional_date(row.get("actual_start_date"))
+            correction_source = None
+            if actual_start is not None and status in {
+                OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+                OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
+            }:
+                cursor.execute(_CORRECTED_START_SOURCE_SQL + suffix, (case_no, HISTORICAL_ORDER_ACTUAL_START_FAMILY, actual_start))
+                source = cursor.fetchone()
+                if source is not None:
+                    correction_source = HistoricalOrderStartCorrectionSource(
+                        str(source["source_fingerprint"]), _optional_date(source["source_start_date"]),
+                    )
         return HistoricalOrderCurrentFacts(
             str(row["case_no"]),
             str(row["name"]),
-            OrderLifecycleStatus(str(row["status"])),
+            status,
             int(row["lifecycle_version"]),
             _optional_date(row.get("start_date")),
-            _optional_date(row.get("actual_start_date")),
+            actual_start,
             _optional_date(row.get("actual_end_date")),
             read_service_time_terms(row),
+            correction_source,
         )
 
     def resolve_staff(self, name, *, for_update):
@@ -92,7 +109,7 @@ class MySqlHistoricalOrderAdoptionRepository:
             )
             source = cursor.fetchone()
             if (source is None or source["source_fingerprint"] != preview.source_fingerprint
-                    or source["resulting_version"] != preview.expected_version):
+                    or (not preview.preserves_corrected_start and source["resulting_version"] != preview.expected_version)):
                 return False
             snapshot = json.loads(source["result_snapshot"])
             service_time = preview.service_time.canonical_payload() if preview.service_time is not None else None
@@ -257,6 +274,8 @@ class MySqlHistoricalOrderAdoptionRepository:
         }
         if request.row.service_time is not None:
             snapshot["historical_service_time"] = request.row.service_time.canonical_payload()
+        if request.row.actual_start_date is not None:
+            snapshot["historical_source_actual_start_date"] = request.row.actual_start_date.isoformat()
         with _cursor(self._connection) as cursor:
             cursor.execute(
                 "INSERT INTO historical_order_adoption_receipts "
@@ -329,6 +348,27 @@ class MySqlHistoricalOrderAdoptionRepository:
                 _insert_outbox(cursor, receipt_id, request.idempotency_key, "historical_order_adopted", payload)
             if review_identity:
                 _insert_outbox(cursor, receipt_id, request.idempotency_key, "historical_order_review_required", payload)
+
+
+_CORRECTED_START_SOURCE_SQL = (
+    "SELECT adopted.source_fingerprint,COALESCE("
+    "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(adopted.result_snapshot,'$.historical_source_actual_start_date')),'null'),"
+    "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(adopted.result_snapshot,'$.operational_baseline_actual_start_date')),'null')"
+    ") AS source_start_date FROM historical_order_adoption_receipts adopted "
+    "WHERE adopted.case_no=%s AND adopted.outcome='adopted' AND (EXISTS ("
+    "SELECT 1 FROM application_command_claims claim JOIN admin_command_receipts correction "
+    "ON correction.idempotency_key=claim.idempotency_key AND correction.command_family=claim.command_family "
+    "WHERE claim.aggregate_identity=adopted.case_no AND claim.command_family=%s "
+    "AND JSON_UNQUOTE(JSON_EXTRACT(correction.result_snapshot,'$.order_actual_start_date'))=CAST(%s AS CHAR)"
+    ") OR EXISTS ("
+    "SELECT 1 FROM scheduling_aggregates schedule_root JOIN case_staff_assignments assignment "
+    "ON assignment.case_no=schedule_root.case_no AND assignment.generation_id=schedule_root.effective_generation_id "
+    "JOIN staff_schedule service_day ON service_day.assignment_id=assignment.id "
+    "AND service_day.generation_id=assignment.generation_id "
+    "WHERE schedule_root.case_no=adopted.case_no AND assignment.status IN ('planned','active','completed') "
+    "AND service_day.effective_marker=1 AND service_day.is_work_day=1"
+    ")) ORDER BY adopted.id DESC LIMIT 1"
+)
 
 
 @contextmanager

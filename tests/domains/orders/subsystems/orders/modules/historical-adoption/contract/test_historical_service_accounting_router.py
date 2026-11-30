@@ -6,6 +6,7 @@ from decimal import Decimal
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+import pytest
 
 from api.dependencies.admin_auth import require_system_admin
 from api.dependencies.historical_service_accounting import get_historical_service_accounting_workflow
@@ -15,11 +16,15 @@ from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.payroll.calculation import PayrollPolicyKind, rate_snapshot
 from shared_kernel.money import MoneyNTD
 from subsystems.orders.historical_service_accounting_workflow import (
+    HistoricalFormalScheduleFacts,
+    HistoricalOrderActualStartDateFacts,
     HistoricalServiceAccountingAssignmentFacts,
     HistoricalServiceAccountingFacts,
     HistoricalServiceAccountingBaseline,
     HistoricalServiceAccountingReceipt,
     HistoricalServiceAccountingWorkflow,
+    HistoricalStaffServiceDates,
+    StoredHistoricalServiceAccountingReceipt,
 )
 
 
@@ -91,6 +96,116 @@ def _client():
     app.dependency_overrides[require_system_admin] = lambda: type("Principal", (), {"username": "operator"})()
     app.dependency_overrides[get_historical_service_accounting_workflow] = lambda: workflow
     return TestClient(app)
+
+
+class _ActualStartRepository(_Repository):
+    stored: StoredHistoricalServiceAccountingReceipt | None = None
+
+    def load_order_actual_start_date(self, case_no, *, for_update):
+        facts = self.load(case_no, for_update=for_update)
+        return HistoricalOrderActualStartDateFacts(
+            case_no, facts.lifecycle_status, facts.lifecycle_version, facts.adoption_receipt_id,
+            facts.order_actual_start_date, facts.completed_on, not facts.can_correct_order_actual_start_date,
+            facts.historical_day_revision, facts.client_finance_version, facts.payroll_version,
+        )
+
+    def lock_attribution_order(self, case_no):
+        assert case_no == self.facts.case_no
+
+    def find_receipt(self, key):
+        return self.stored
+
+    def persist_attribution(self, intent, preview, command, **kwargs):
+        change = preview.order_actual_start_date_change
+        assert change is not None
+        assert preview.volume_repricing is None
+        assert preview.formal_schedule is None
+        facts = self.facts
+        self.facts = replace(facts, order_actual_start_date=change.after, lifecycle_version=facts.lifecycle_version + 1)
+        receipt = HistoricalServiceAccountingReceipt(
+            facts.case_no, facts.historical_day_revision, facts.client_finance_version, facts.payroll_version,
+            None, None, None, preview.fingerprint, order_actual_start_date=change.after,
+        )
+        self.stored = StoredHistoricalServiceAccountingReceipt(command, receipt)
+        return receipt
+
+
+def test_whole_order_actual_start_correction_round_trip_without_schedule_period():
+    client = _client()
+    repository = _ActualStartRepository()
+    client.app.dependency_overrides[get_historical_service_accounting_workflow] = lambda: HistoricalServiceAccountingWorkflow(repository, _Unit)
+    path = "/api/v1/orders/CASE-19/historical-service-accounting"
+    before = client.get(path).json()["data"]
+    assert before["order_actual_start_date"] is None
+    assert before["can_correct_order_actual_start_date"] is True
+    assert "schedule_period" not in before
+
+    body = {"caregivers": [], "evidence": "紙本首次服務紀錄", "order_actual_start_date": "2026-04-04"}
+    preview = client.post(path + "/attribution/preview", json=body)
+    assert preview.status_code == 200
+    preview_data = preview.json()["data"]
+    assert preview_data["order_actual_start_date_change"] == {"before": None, "after": "2026-04-04"}
+    assert preview_data["service_facts"] == preview_data["caregivers"] == []
+    assert client.get(path).json()["data"] == before
+
+    apply_body = {**body, "preview_fingerprint": preview_data["preview_fingerprint"], "reason": "依首次服務紀錄補正"}
+    headers = {"X-Correlation-ID": "correct-start", "Idempotency-Key": "correct-start:19"}
+    applied = client.post(path + "/attribution/apply", headers=headers, json=apply_body)
+    assert applied.status_code == 200
+    receipt = applied.json()["data"]
+    assert receipt["order_actual_start_date"] == "2026-04-04"
+    assert receipt["client_obligation_amount_ntd"] is receipt["staff_obligation_amount_ntd"] is None
+    assert client.get(path).json()["data"] == {
+        **before, "lifecycle_version": before["lifecycle_version"] + 1, "order_actual_start_date": "2026-04-04",
+    }
+    replay = client.post(path + "/attribution/apply", headers=headers, json=apply_body)
+    assert replay.status_code == 200
+    assert replay.json()["data"] == {**receipt, "replayed": True}
+
+
+def test_whole_order_actual_start_correction_rejects_formal_schedule_created_after_preview():
+    client = _client()
+    repository = _ActualStartRepository()
+    client.app.dependency_overrides[get_historical_service_accounting_workflow] = lambda: HistoricalServiceAccountingWorkflow(repository, _Unit)
+    path = "/api/v1/orders/CASE-19/historical-service-accounting"
+    body = {"caregivers": [], "evidence": "紙本首次服務紀錄", "order_actual_start_date": "2026-04-04"}
+    preview = client.post(path + "/attribution/preview", json=body)
+    assert preview.status_code == 200
+    repository.facts = replace(repository.facts, formal_schedule=HistoricalFormalScheduleFacts(
+        date(2026, 4, 1), date(2026, 4, 20), None, 1, 1, ((3, 19),),
+        (HistoricalStaffServiceDates(3, (date(2026, 4, 4),)),), True,
+    ))
+    blocked = client.post(path + "/attribution/preview", json=body)
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["error"]["code"] == "historical_order_actual_start_date_formal_schedule_exists"
+    assert client.get(path).json()["data"]["can_correct_order_actual_start_date"] is False
+
+    applied = client.post(
+        path + "/attribution/apply",
+        headers={"X-Correlation-ID": "correct-start", "Idempotency-Key": "correct-start:19"},
+        json={**body, "preview_fingerprint": preview.json()["data"]["preview_fingerprint"], "reason": "封存原紙本"},
+    )
+    assert applied.status_code == 409
+    assert applied.json()["detail"]["error"]["code"] == "historical_attribution_preview_stale"
+    assert repository.stored is None
+
+
+@pytest.mark.parametrize(("fields", "status", "code"), [
+    ({"order_actual_start_date": "2026-04-21"}, 409, "historical_order_actual_start_date_after_completion"),
+    ({"order_actual_start_date": "9999-01-01"}, 409, "historical_order_actual_start_date_future"),
+    ({"order_actual_start_date": "20260404"}, 422, None),
+    ({"caregivers": [{"staff_id": 3, "actual_service_days": 3}]}, 422, None),
+])
+def test_whole_order_actual_start_correction_enforces_exclusive_date_bounds(fields, status, code):
+    client = _client()
+    repository = _ActualStartRepository()
+    client.app.dependency_overrides[get_historical_service_accounting_workflow] = lambda: HistoricalServiceAccountingWorkflow(repository, _Unit)
+    body = {"caregivers": [], "evidence": "紙本首次服務紀錄", "order_actual_start_date": "2026-04-04", **fields}
+    response = client.post("/api/v1/orders/CASE-19/historical-service-accounting/attribution/preview", json=body)
+    assert response.status_code == status
+    if code is not None:
+        assert response.json()["detail"]["error"]["code"] == code
+    assert repository.stored is None
 
 
 def test_query_preview_apply_expose_server_owned_count_accounting():

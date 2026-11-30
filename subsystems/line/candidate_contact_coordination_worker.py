@@ -15,6 +15,7 @@ class CandidateManualFollowup:
     candidate_count: int
     reminder_count: int
     reminder_due_at: datetime
+    information_event_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,11 +82,12 @@ def query_manual_followups(connection_factory, now, *, limit=100, page=1):
             )
             groups = {}
             for row in cursor.fetchall() or ():
-                item = groups.setdefault(int(row['pool_id']), {'case_no': row['case_no'], 'candidates': set(), 'due': []})
+                item = groups.setdefault(int(row['pool_id']), {'case_no': row['case_no'], 'candidates': set(), 'due': [], 'events': set()})
                 item['candidates'].add(int(row['candidate_id']))
                 item['due'].append(_aware_utc(row['sent_at_utc']) + timedelta(hours=24))
+                item['events'].add(int(row['information_event_id']))
         items = tuple(CandidateManualFollowup(pool_id, str(item['case_no']), len(item['candidates']),
-                      len(item['candidates']), min(item['due'])) for pool_id, item in groups.items())
+                      len(item['candidates']), min(item['due']), tuple(sorted(item['events']))) for pool_id, item in groups.items())
         start = (page - 1) * limit
         return CandidateManualFollowupPage(items[start:start + limit], len(items))
     finally:

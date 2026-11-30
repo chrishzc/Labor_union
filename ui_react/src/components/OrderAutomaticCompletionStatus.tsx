@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
 import { serviceArrangementStatusClient, type AutomaticCompletionStatus } from '../api/scheduling/service_arrangement_status_client';
+import { ApiHttpError } from '../api/shared/typed_errors';
 
 type CompletionProps = { caseNo: string; revision: number; onObserved?: () => void };
 
 type CompletionRead = { revision: number } & (
   | { kind: 'ready'; status: AutomaticCompletionStatus }
-  | { kind: 'refreshing' | 'error'; status: AutomaticCompletionStatus | null }
+  | { kind: 'refreshing' | 'error' | 'invalid_facts'; status: AutomaticCompletionStatus | null }
 );
 
 const completionMessages = {
@@ -40,8 +41,9 @@ const completionMessages = {
 } satisfies Record<AutomaticCompletionStatus['state'], { label: string; detail: string }>;
 
 const schedulePanel = '請在「確認服務日期與排班」核對排班資料。';
+const missingScheduleBlocker = 'auto_complete.effective_generation_missing';
 const completionBlockers = new Map([
-  ['auto_complete.effective_generation_missing', '尚無正式排班。請在「確認服務日期與排班」核對排班進度。'],
+  [missingScheduleBlocker, '尚無正式排班。請在「確認服務日期與排班」核對排班進度。'],
   ['auto_complete.effective_assignment_facts_inconsistent', '正式排班的月嫂指派缺漏或狀態異常。請在「確認服務日期與排班」核對指派。'],
   ['auto_complete.official_service_days_missing', '正式排班缺少服務日。' + schedulePanel],
   ['auto_complete.official_service_owner_inconsistent', '正式服務日與月嫂指派不符。' + schedulePanel],
@@ -78,9 +80,18 @@ function CaseAutomaticCompletionStatus({ caseNo, revision, onObserved }: Complet
   useEffect(() => {
     const controller = new AbortController();
     let polling = false;
+    let stopped = false;
     let previousStatus: string | null = null;
+    let timer: number | undefined;
+    const stopPolling = () => {
+      stopped = true;
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
     const read = async () => {
-      if (polling) return;
+      if (polling || stopped) return;
       polling = true;
       setReadResult(previous => ({ kind: 'refreshing', revision, status: previous?.status ?? null }));
       try {
@@ -89,21 +100,27 @@ function CaseAutomaticCompletionStatus({ caseNo, revision, onObserved }: Complet
         setReadResult({ kind: 'ready', revision, status: result });
         if (previousStatus !== null && result.current_status !== previousStatus) onObserved?.();
         previousStatus = result.current_status;
-      } catch {
+      } catch (error) {
         if (!controller.signal.aborted) {
-          setReadResult(previous => ({ kind: 'error', revision, status: previous?.status ?? null }));
+          const invalidFacts = error instanceof ApiHttpError
+            && error.status === 409 && error.code === 'auto_completion_authoritative_facts_invalid';
+          if (invalidFacts) stopPolling();
+          const kind = invalidFacts ? 'invalid_facts' : 'error';
+          setReadResult(previous => ({ kind, revision, status: previous?.status ?? null }));
         }
       } finally {
         polling = false;
       }
     };
     void read();
-    const timer = window.setInterval(() => void read(), 10000);
-    return () => { controller.abort(); window.clearInterval(timer); };
+    if (!stopped) timer = window.setInterval(() => void read(), 10000);
+    return () => { controller.abort(); stopPolling(); };
   }, [caseNo, revision, onObserved]);
   const readKind = readResult?.revision === revision ? readResult.kind : 'refreshing';
   const status = readResult?.status ?? null;
   const message = status ? completionMessages[status.state] : null;
+  const awaitingFirstSchedule = status?.state === 'awaiting_schedule' && status.current_status === '訂單成立'
+    && status.blockers.includes(missingScheduleBlocker);
   const blockerLabels = status && (status.state === 'blocked' || status.state === 'awaiting_schedule')
     ? [...new Set(status.blockers.map(code => completionBlockers.get(code) ?? unknownBlocker))]
     : [];
@@ -113,9 +130,10 @@ function CaseAutomaticCompletionStatus({ caseNo, revision, onObserved }: Complet
     <section className="service-arrangement-completion" aria-label="自動完工狀態">
       {readKind === 'refreshing' && <p role="status">{status ? '正在更新自動完工狀態。下方顯示上次查詢結果。' : '正在讀取自動完工狀態…'}</p>}
       {readKind === 'error' && <p role="alert">暫時無法讀取最新自動完工狀態。{status && '下方顯示上次查詢結果。'}系統會自動重試。若持續失敗，請提供案號給系統管理員查核。</p>}
+      {readKind === 'invalid_facts' && <p role="alert">服務完成資料需核對。請在「確認服務日期與排班」查看本案資料，並提供案號給系統管理員查核。{status && '下方顯示上次查詢結果。'}</p>}
       {status && message && <>
         <dl className="order-v2-business-summary">
-          <div><dt>自動完工狀態</dt><dd>{message.label}</dd></div>
+          <div><dt>自動完工狀態</dt><dd>{awaitingFirstSchedule ? '等待正式排班' : message.label}</dd></div>
           {status.state !== 'cancelled' && status.state !== 'completed' && (
             <div><dt>最早可自動完工時間（台北）</dt><dd>{status.completion_instant ? formatCompletionTime(status.completion_instant) : '尚無法確認'}</dd></div>
           )}

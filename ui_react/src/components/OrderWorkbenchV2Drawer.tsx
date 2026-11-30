@@ -112,6 +112,18 @@ function errorMessage(error: unknown): string {
     : '正式唯讀資料查詢失敗';
 }
 
+function historicalAccountingReadErrorMessage(error: unknown): string {
+  if (error instanceof ApiHttpError && error.status === 409) {
+    switch (error.code) {
+      case 'historical_client_payment_terms_missing':
+        return '本案缺少客戶付款條款，請先核對個案計價。';
+      case 'historical_payroll_rate_policy_missing':
+        return '本案缺少月嫂薪資費率，請先核對月嫂計薪費率。';
+    }
+  }
+  return errorMessage(error);
+}
+
 function timelineForCase(
   page: Awaited<ReturnType<typeof orderCoreStageProjectionClient.getCoreStageTimelines>>,
   caseNo: string,
@@ -190,8 +202,10 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
   const [operation, setOperation] = useState<'cancellation' | 'historical-unserved' | 'reopen' | 'actual-start' | null>(null);
   const [operationBusy, setOperationBusy] = useState(false);
   const [editingCompletedDates, setEditingCompletedDates] = useState(false);
+  const [historicalSaveMessage, setHistoricalSaveMessage] = useState('');
   const [attributionOpenOverride, setAttributionOpenOverride] = useState<boolean | null>(null);
   useEffect(() => {
+    setHistoricalSaveMessage('');
     setEditingCompletedDates(false);
     setAttributionOpenOverride(null);
   }, [caseNo]);
@@ -322,7 +336,9 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
     if (branchType === 'historical') {
       void historicalServiceAccountingClient.query(caseNo)
         .then((data) => { if (current()) setHistoricalAccounting({ status: 'ready', data }); })
-        .catch((error) => { if (current()) setHistoricalAccounting({ status: 'error', message: errorMessage(error) }); })
+        .catch((error) => {
+          if (current()) setHistoricalAccounting({ status: 'error', message: historicalAccountingReadErrorMessage(error) });
+        })
         .finally(finished);
       void historicalAdoptionEvidenceClient.queryByCase(caseNo, { signal: controller.signal })
         .then((data) => { if (current()) setHistoricalEvidence({ status: 'ready', data }); })
@@ -474,19 +490,28 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
           refreshSchedulingFacts();
         }} />
     : null;
-  const historicalAttribution = currentBranch === 'historical' && historicalAccounting.status === 'ready'
-    && ['歷史訂單－服務中', '歷史訂單－服務完成', '歷史訂單－帳務完成'].includes(historicalAccounting.data.lifecycle_status)
+  const historicalScheduledDays = historicalAccounting.status === 'ready'
+    ? historicalAccounting.data.official_service_dates?.reduce((sum, item) => sum + item.service_dates.length, 0) ?? 0
+    : 0;
+  const historicalAttribution = currentBranch === 'historical'
     ? <div className="order-case-action-row">
+        {historicalSaveMessage && <p role="status">{historicalSaveMessage}</p>}
+        {historicalAccounting.status === 'ready'
+          && ['歷史訂單－服務中', '歷史訂單－服務完成', '歷史訂單－帳務完成'].includes(historicalAccounting.data.lifecycle_status) && <>
+        {historicalScheduledDays > 0 && <p role="status">已建立正式班表，共 {historicalScheduledDays} 個服務日。</p>}
         {historicalAccounting.data.accounting_pending?.includes('historical_attribution_actual_payout_evidence_missing') &&
           <p role="status">服務天數已更正，帳務待核對。請補齊原出款與核銷連結，再預覽帳務。</p>}
         <button type="button" disabled={navigationLocked || factsRefreshing}
           onClick={() => setAttributionOpenOverride(!attributionOpen)}>
-          {attributionOpen ? '返回歷史服務摘要' : historicalAccounting.data.assignments.length === 1
-            ? '轉換為多月嫂' : '調整各月嫂服務天數'}
+          {attributionOpen ? '返回歷史服務摘要' : historicalScheduledDays > 0 && !historicalAccounting.data.schedule_period ? '查看正式班表'
+            : historicalAccounting.data.lifecycle_status === '歷史訂單－服務完成' ? '更正排班與薪資'
+            : historicalAccounting.data.assignments.length === 1 ? '轉換為多月嫂'
+              : historicalAccounting.data.schedule_period ? '多月嫂排班' : '調整各月嫂服務天數'}
         </button>
         {attributionOpen && <HistoricalServiceAttributionPanel key={caseNo}
           facts={historicalAccounting.data} onBusyChange={onOperationBusyChange}
-          onSaved={() => { setAttributionOpenOverride(false); refreshSchedulingFacts(); }} />}
+          onSaved={message => { setHistoricalSaveMessage(message); setAttributionOpenOverride(false); refreshSchedulingFacts(); }} />}
+        </>}
       </div>
     : null;
 
@@ -505,6 +530,16 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
 
   const hasOfficialSchedule = assignmentPlan.status === 'ready'
     && assignmentPlan.data.assignments.some(segment => segment.official_service_dates.length > 0);
+  const actualStartReached = detail.status === 'ready'
+    && detail.data.actual_start_date !== null
+    && detail.data.actual_start_date <= taipeiDate();
+  const canStartHandover = assignmentPlan.status === 'ready'
+    && currentServiceSegments.length > 0
+    && (assignmentPlan.data.service_started || actualStartReached);
+  const canReplaceBeforeService = assignmentPlan.status === 'ready'
+    && !assignmentPlan.data.service_started
+    && !actualStartReached
+    && intakeOrderStatus !== '服務中';
   const editingOfficialSchedule = activeGroup === 'service' && hasOfficialSchedule
     && !completedService && attributionPanel !== null;
   const canChangeActualStart = !terminalStatus && currentBranch !== 'cancelled'
@@ -784,24 +819,25 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
                 }
               }} onBusyChange={onOperationBusyChange} onLeavePending={() => requestLeave(() => onClose('unconfirmed-operation'))} onOpenServiceDates={() => openGroup('service')} />}
               {!showCompletion && <OrderAutomaticCompletionStatus caseNo={caseNo} revision={refreshRevision} onObserved={refreshSchedulingFacts} />}
-              {currentBranch === 'normal' && !terminalStatus && assignmentPlan.status === 'ready' && (hasOfficialSchedule || assignmentPlan.data.service_started)
-                ? <>
-                    {attributionPanel}
-                    {currentBranch === 'normal' && currentServiceSegments.length > 0 &&
-                      <OrderAttributionFundingReview key={`funding:${caseNo}`} caseNo={caseNo} revision={refreshRevision} onSaved={refreshFacts} />}
-                    {currentServiceSegments.length > 0 && <details className="order-case-action-row">
-                      <summary>服務中換人</summary>
-                      <div className="order-case-action-row">
-                        {currentServiceSegments.map(segment => <a key={segment.assignment_id}
-                          aria-disabled={navigationLocked || factsRefreshing || undefined}
-                          onClick={event => { if (navigationLocked || factsRefreshing) event.preventDefault(); }}
-                          href={serviceHandoverHref(caseNo, segment.assignment_id ?? undefined)}>
-                          服務中換人 · {staffIdentity.label(segment.staff_id)} · {segment.assigned_start_date} ～ {segment.assigned_end_date} →
-                        </a>)}
-                      </div>
-                    </details>}
-                  </>
-                : currentBranch === 'normal' && !terminalStatus && assignmentPlan.status === 'ready' && !assignmentPlan.data.service_started && <button type="button" disabled={navigationLocked || factsRefreshing} onClick={() => { setReplacementRequest(value => value + 1); openGroup('recommendation'); }}>服務前更換月嫂 →</button>}
+              {currentBranch === 'normal' && !terminalStatus && assignmentPlan.status === 'ready' && <>
+                {(hasOfficialSchedule || assignmentPlan.data.service_started) && <>
+                  {attributionPanel}
+                  {currentServiceSegments.length > 0 &&
+                    <OrderAttributionFundingReview key={`funding:${caseNo}`} caseNo={caseNo} revision={refreshRevision} onSaved={refreshFacts} />}
+                  {canStartHandover && <details className="order-case-action-row">
+                    <summary>服務中換人</summary>
+                    <div className="order-case-action-row">
+                      {currentServiceSegments.map(segment => <a key={segment.assignment_id}
+                        aria-disabled={navigationLocked || factsRefreshing || undefined}
+                        onClick={event => { if (navigationLocked || factsRefreshing) event.preventDefault(); }}
+                        href={serviceHandoverHref(caseNo, segment.assignment_id ?? undefined)}>
+                        服務中換人 · {staffIdentity.label(segment.staff_id)} · {segment.assigned_start_date} ～ {segment.assigned_end_date} →
+                      </a>)}
+                    </div>
+                  </details>}
+                </>}
+                {canReplaceBeforeService && <button type="button" disabled={navigationLocked || factsRefreshing} onClick={() => { setReplacementRequest(value => value + 1); openGroup('recommendation'); }}>服務前更換月嫂 →</button>}
+              </>}
 
             </section>}
           </div>}

@@ -10,6 +10,7 @@ from shared_kernel.errors import ErrorCategory
 
 _JobCommandType = Literal[
     "assignment_plan_apply",
+    "automatic_first_assignment_plan_apply",
     "finance_import_historical_reprocess_apply",
     "finance_import_batch_apply",
     "finance_import_correction_apply",

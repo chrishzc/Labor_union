@@ -26,7 +26,7 @@ def _inputs(identity, payable, *, hours=8, floor=0, existing=None):
             'CASE-DATE', 0, (), (), existing,
             CasePayrollPolicyTerms('approved-rates-v1', PayrollPolicyKind.CITIZEN),
         ),
-        client_finance=SimpleNamespace(identity_status=identity),
+        client_finance=SimpleNamespace(identity_status=identity, pricing=None),
         order_terms=OrderTerms(days[0], 2, hours, MoneyNTD(floor), ServiceTimeTerms(None, None, None)),
     )
     finance = SimpleNamespace(payload=SimpleNamespace(
@@ -56,6 +56,36 @@ def test_established_payment_date_survives_later_schedule_changes():
     assert _staff_payment_due_date(facts, scheduling, finance) == date(2026, 11, 15)
 
 
+@pytest.mark.parametrize('identity,limit,hours,payable,expected', [
+    ('原住民', 16, 8, 0, date(2027, 3, 15)),
+    ('補助市民', 200, 80, 0, date(2027, 3, 15)),
+    ('原住民', 8, 8, 1000, date(2027, 2, 15)),
+])
+def test_first_payment_date_uses_the_cases_formal_subsidy_limit(identity, limit, hours, payable, expected):
+    from decimal import Decimal
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+
+    facts, scheduling, finance = _inputs(identity, payable, hours=hours)
+    facts.client_finance.pricing = CasePricingTerms(
+        identity, IdentityRule.SOCIAL, Decimal(limit), HourlyRates(350, 350), HourlyRates(350, 350),
+    )
+
+    assert _staff_payment_due_date(facts, scheduling, finance) == expected
+
+
+def test_zero_client_amount_without_formal_full_subsidy_does_not_invent_payment_date():
+    from decimal import Decimal
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+
+    facts, scheduling, finance = _inputs('原住民', 0)
+    facts.client_finance.pricing = CasePricingTerms(
+        '原住民', IdentityRule.SOCIAL, Decimal(8), HourlyRates(350, 350), HourlyRates(350, 350),
+    )
+
+    with pytest.raises(ValueError, match='zero client payable requires a full subsidy order'):
+        _staff_payment_due_date(facts, scheduling, finance)
+
+
 def test_no_assignment_does_not_invent_payment_date():
     facts, scheduling, finance = _inputs('一般市民', 4800)
     assert _staff_payment_due_date(facts, replace(scheduling, assignments=()), finance) is None
@@ -82,7 +112,8 @@ def test_existing_assignment_save_aligns_order_and_finance_to_first_workday():
     )
     terms = ClientPaymentTerms(1, MoneyNTD(300), date(2026, 12, 20), previous_start, None)
     facts = AssignmentPlanWorkflowFacts(
-        SimpleNamespace(current_waiting_lock_ids=(), effective_assignments=(existing,), order_version=7, office_schedule=False),
+        SimpleNamespace(current_waiting_lock_ids=(), effective_assignments=(existing,), order_version=7, office_schedule=False,
+                        automatic_first_schedule=False),
         replace(inputs.order_terms, service_time=ServiceTimeTerms(time(9), time(17), 0)),
         ClientFinanceTermsSourceFacts(
             'CASE-DATE', 0, terms, (), (),
@@ -122,7 +153,8 @@ def test_formal_assignment_preserves_only_current_unpaid_override(
                                     True, date(2026, 12, 30), True, False, False,
                                     deposit_gate_override_active=True)
     facts = AssignmentPlanWorkflowFacts(
-        SimpleNamespace(current_waiting_lock_ids=(1,), effective_assignments=(), order_version=7, office_schedule=False),
+        SimpleNamespace(current_waiting_lock_ids=(1,), effective_assignments=(), order_version=7, office_schedule=False,
+                        automatic_first_schedule=False),
         replace(inputs.order_terms, service_time=ServiceTimeTerms(time(9), time(17), 0)),
         source, inputs.payroll, roots,
     )

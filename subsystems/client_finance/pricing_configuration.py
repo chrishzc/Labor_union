@@ -207,6 +207,10 @@ class HistoricalRepricingPlan:
     financial_sources_digest: str = ""
     carry: tuple[HistoricalAccountingCarry, ...] = ()
     rate_authority: HistoricalRateAuthority | None = None
+    terms_pricing_revision: int | None = None
+    pending_floor_fee_basis: int | None = None
+    pending_service_basis: tuple[int, float] | None = None
+    floor_source_versions: tuple[int, ...] = ()
 
     @property
     def fingerprint(self) -> str:

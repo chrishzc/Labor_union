@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Literal, cast
 
+from infrastructure.mysql.background_job_repository import BackgroundJobRepository
 from shared_kernel.clock import TAIPEI_TIME_ZONE
+from shared_kernel.errors import ErrorCategory
+from subsystems.jobs.contracts import TERMINAL_OUTCOME_SCHEMA_VERSION
 from subsystems.orders.auto_completion_job_dispatch import DueOrderAutoCompletion
+from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
+
+
+_RECOVERABLE_PAYROLL_FAILURES = frozenset({
+    "payroll_case_account_missing",
+    "payroll_rate_policy_not_found",
+})
 
 
 class MySqlDueOrderAutoCompletionRepository:
@@ -29,6 +40,37 @@ class MySqlDueOrderAutoCompletionRepository:
             )
             rows = cursor.fetchall()
         return tuple(_due_order(row) for row in rows)
+
+
+class MySqlAutoCompletionPayrollRecovery:
+    def __init__(
+        self, jobs: BackgroundJobRepository, payroll: PayrollRebuildWorkflow,
+    ) -> None:
+        self._jobs = jobs
+        self._payroll = payroll
+
+    def can_recover_payroll_failure(self, job_id: str, case_no: str) -> bool:
+        job = self._jobs.get_job(job_id)
+        if job is None or job.status != "failed" or job.command_type != "orders_auto_completion_apply":
+            return False
+        outcome = job.error_payload
+        if (
+            outcome is None or outcome.get("kind") != "failure"
+            or outcome.get("schema_version") != TERMINAL_OUTCOME_SCHEMA_VERSION
+        ):
+            return False
+        raw_error: object = outcome.get("error")
+        if not isinstance(raw_error, dict):
+            return False
+        error = cast(Mapping[object, object], raw_error)
+        code = error.get("code")
+        return (
+            error.get("category") == ErrorCategory.DOMAIN_BLOCKED.value
+            and error.get("retryable") is False
+            and isinstance(code, str)
+            and code in _RECOVERABLE_PAYROLL_FAILURES
+            and self._payroll.completion_sources_are_ready(case_no)
+        )
 
 
 def _naive_taipei_instant(value: datetime) -> datetime:

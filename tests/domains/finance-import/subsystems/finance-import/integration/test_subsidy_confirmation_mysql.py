@@ -148,6 +148,25 @@ def snapshot(c, case):
     return result
 
 
+def original_receipt_snapshot(
+    connection: pymysql.connections.Connection, case: str,
+) -> tuple[tuple[dict[str, object], ...], tuple[dict[str, object], ...]]:
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT * FROM client_ledger_entries WHERE case_no=%s AND entry_type='receipt' ORDER BY id",
+            (case,),
+        )
+        entries = tuple(cursor.fetchall())
+        cursor.execute(
+            "SELECT a.* FROM client_ledger_obligation_allocations a "
+            "JOIN client_ledger_entries e ON e.id=a.ledger_entry_id "
+            "WHERE e.case_no=%s AND e.entry_type='receipt' ORDER BY a.id",
+            (case,),
+        )
+        allocations = tuple(cursor.fetchall())
+    return entries, allocations
+
+
 @pytest.mark.parametrize('scenario', ['unique_month', 'same_month', 'no_month', 'suffix', 'wrong_suffix', 'missing_date', 'rematch'])
 def test_shared_client_name_refund_uses_the_unique_eligible_case(connection, tmp_path, scenario):
     from contextlib import closing
@@ -159,6 +178,7 @@ def test_shared_client_name_refund_uses_the_unique_eligible_case(connection, tmp
     first, _, _ = seed(connection, False, 'advance', client_name=name)
     second, _, _ = seed(connection, True, 'advance', client_name=name, subsidy=8000,
                        actual_end=date(2026, 9 if scenario in {'same_month', 'suffix'} else 10, 20))
+    before_receipts = {case: original_receipt_snapshot(connection, case) for case in (first, second)}
     date_on = date(2026, 10 if scenario == 'no_month' else 11, 15)
     memo = name + ' GB,轉入0000000000000003'
     if scenario in {'suffix', 'wrong_suffix'}:
@@ -169,6 +189,7 @@ def test_shared_client_name_refund_uses_the_unique_eligible_case(connection, tmp
     receipt = bank_workbook(connection, tmp_path, [(None if scenario == 'missing_date' else date_on, 11970, memo)])
     if scenario == 'missing_date':
         assert receipt.canonical_created_count == 0 and receipt.source_warning_count == 1
+        assert {case: original_receipt_snapshot(connection, case) for case in (first, second)} == before_receipts
         return
     assert receipt.canonical_created_count == 1
     before = {case: snapshot(connection, case) for case in (first, second)}
@@ -192,6 +213,7 @@ def test_shared_client_name_refund_uses_the_unique_eligible_case(connection, tmp
         assert plan.dispatchable_rows == (row,) and row.subsidy_preflight.case_no == first
         assert listed['cases'] == [first]
     assert {case: snapshot(connection, case) for case in (first, second)} == before
+    assert {case: original_receipt_snapshot(connection, case) for case in (first, second)} == before_receipts
 
     request = FinanceImportApplyRequest(receipt.batch_identity, ExpectedVersion(plan.batch_version), plan.fingerprint,
         IdempotencyKey('shared-client:' + uuid4().hex), ActorContext('synthetic'), '', correlation)
@@ -200,15 +222,20 @@ def test_shared_client_name_refund_uses_the_unique_eligible_case(connection, tmp
         assert applied.reconciled_count >= 1
         assert snapshot(connection, second) == before[second]
         assert snapshot(connection, first)['client_ledger_entries'] == before[first]['client_ledger_entries'] + 1
+        assert {case: original_receipt_snapshot(connection, case) for case in (first, second)} == before_receipts
         return
     applied = app.apply_batch(request)
+    assert {case: original_receipt_snapshot(connection, case) for case in (first, second)} == before_receipts
     assert applied.reconciled_count == (0 if reason else 1)
     assert snapshot(connection, second) == before[second]
     if reason:
         assert snapshot(connection, first) == before[first]
     else:
         assert snapshot(connection, first)['client_ledger_entries'] == before[first]['client_ledger_entries'] + 1
+        after = {case: snapshot(connection, case) for case in (first, second)}
         assert app.apply_batch(request) == applied
+        assert {case: snapshot(connection, case) for case in (first, second)} == after
+        assert {case: original_receipt_snapshot(connection, case) for case in (first, second)} == before_receipts
 
 
 def test_mixed_statement_continues_with_eligible_rows_and_corrected_workbook(connection, tmp_path):
@@ -309,12 +336,14 @@ def test_mixed_shared_name_statement_respects_order_and_refund_state(connection,
         transactions.append((november, 11970, name + ' GB,轉入0000000000000003'))
 
     before = {case: snapshot(connection, case) for case in cases}
+    before_receipts = {case: original_receipt_snapshot(connection, case) for case in cases}
     imported = bank_workbook(connection, tmp_path, transactions)
     assert imported.canonical_created_count == 4
     plan = app.preview_batch(imported.batch_identity, correlation)
     assert {row.subsidy_preflight.case_no for row in plan.dispatchable_rows} == targets
     assert [row.pending_reason for row in plan.rows if row.pending_reason] == ['outgoing_client_refund_month_no_match']
     assert {case: snapshot(connection, case) for case in cases} == before
+    assert {case: original_receipt_snapshot(connection, case) for case in cases} == before_receipts
     request = FinanceImportApplyRequest(imported.batch_identity, ExpectedVersion(plan.batch_version), plan.fingerprint,
         IdempotencyKey('status-matrix:' + uuid4().hex), ActorContext('synthetic'), '', correlation)
     receipt = app.apply_batch(request)
@@ -325,7 +354,11 @@ def test_mixed_shared_name_statement_respects_order_and_refund_state(connection,
             assert after['client_ledger_entries'] == before[case]['client_ledger_entries'] + 1
         else:
             assert after == before[case]
+    assert {case: original_receipt_snapshot(connection, case) for case in cases} == before_receipts
+    after_apply = {case: snapshot(connection, case) for case in cases}
     assert app.apply_batch(request) == receipt
+    assert {case: snapshot(connection, case) for case in cases} == after_apply
+    assert {case: original_receipt_snapshot(connection, case) for case in cases} == before_receipts
 
 
 def test_shared_name_with_suffix_cannot_manually_reconcile_another_month(connection, tmp_path):

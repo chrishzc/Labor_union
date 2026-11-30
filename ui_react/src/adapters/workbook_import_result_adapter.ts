@@ -52,6 +52,7 @@ const REASON_LABELS: Record<string, string> = {
   historical_staff_ambiguous: '月嫂姓名對應多人，無法確定對象',
   historical_calendar_staff_missing: '缺少可採納的月嫂指派',
   historical_calendar_valid_dates_missing: '缺少有效的歷史服務起迄日期',
+  historical_order_corrected_start_date_conflict: '工作簿與已更正的實際開始日不一致，請核對原案服務日期',
   historical_calendar_completed_assignment_missing: '缺少已完成的歷史服務指派',
   historical_order_source_schedule_conflict: '與同檔案其他案件的月嫂服務時段重疊',
   historical_order_source_schedule_unconfirmed: '原判定沒有留下具體的時段或服務日阻塞原因。',

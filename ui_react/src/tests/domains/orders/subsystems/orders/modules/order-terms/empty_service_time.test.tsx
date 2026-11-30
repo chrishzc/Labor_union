@@ -185,6 +185,79 @@ it('saves 15 to 10 service days from the registry and reads back the replacement
 });
 
 describe('Issue #337 empty service time', () => {
+  it('saves every historical contract field directly without replacing existing dates or assignments', async () => {
+    const pending = ['historical_pricing_original_payable_required'];
+    const current = OrderTermsQuerySchema.parse({
+      ...queryFixture(),
+      service_data_locked: true,
+      floor_fee_correction_available: true,
+      historical_terms_correction_available: true,
+      service_quantity_lock_reason: 'service_started_replacement_blocked',
+      confirmed_service_dates: ['2026-10-01'],
+      assignments: [{ assignment_id: 42, staff_id: 7, service_days: 1, service_dates: ['2026-10-01'] }],
+    });
+    const correctedTerms = {
+      planned_start_date: '2026-10-02',
+      service_days: 6,
+      service_hours_per_day: 7.5,
+      requires_cooking: true,
+      floor_fee_ntd: 1200,
+      service_time: { start_time: '22:00:00', end_time: '06:00:00', end_day_offset: 1 },
+    };
+    const refreshed = OrderTermsQuerySchema.parse({
+      ...current,
+      terms: correctedTerms,
+      order_version: 4,
+      client_finance_version: 5,
+      historical_accounting_pending: pending,
+    });
+    const preview = vi.mocked(orderTermsMutationClient.preview).getMockImplementation()!;
+    vi.mocked(orderTermsMutationClient.preview).mockImplementation(async (...args) => OrderTermsPreviewSchema.parse({
+      ...await preview(...args), requires_formal_apply: true, historical_accounting_pending: pending,
+    }));
+    vi.mocked(orderTermsMutationClient.query).mockResolvedValueOnce(current).mockResolvedValueOnce(refreshed);
+    vi.mocked(orderTermsMutationClient.apply).mockResolvedValue(OrderTermsReceiptSchema.parse({
+      case_no: current.case_no, order_version: 4, scheduling_version: 2, scheduling_generation: 1,
+      client_finance_version: 5, payroll_version: 5, lifecycle_status: '歷史訂單－服務完成',
+      service_data_lock_formed: false, cancelled_assignment_ids: [], created_assignment_keys: [],
+      official_service_day_count: 1, official_service_hours: 8, preview_fingerprint: 'a'.repeat(64),
+    }));
+    const calculate = vi.spyOn(schedulePrecisionClient, 'calculate');
+    const onObserved = vi.fn();
+    render(<OrderTermsMutationPanel caseNo={current.case_no} query={current} fromRegistry onObserved={onObserved} />);
+
+    await screen.findByRole('button', { name: '儲存服務條件' });
+    expect(screen.queryByRole('button', { name: /更正結案樓層費|解除鎖定/ })).not.toBeInTheDocument();
+    for (const [label, value] of Object.entries({
+      約定服務開始日: '2026-10-02', 服務天數: '6', 每日服務時數: '7.5', 下廚料理需求: 'yes',
+      樓層加給: '1200', 每日開始時間: '22:00', 每日結束時間: '06:00', 結束時間是否跨日: '1',
+    })) {
+      const field = screen.getByLabelText(label);
+      expect(field).toBeEnabled();
+      fireEvent.change(field, { target: { value } });
+    }
+    expect(screen.queryByLabelText('替代日期排休方式')).not.toBeInTheDocument();
+    expect(previewButton()).toBeEnabled();
+    fireEvent.click(previewButton());
+
+    await screen.findByText('服務條件已儲存並重新讀取確認；合約服務 6 日。');
+    expect(screen.getByText('缺少可唯一辨識的原月嫂應付，該人差額待核對。')).toBeVisible();
+    expect(calculate).not.toHaveBeenCalled();
+    expect(orderTermsMutationClient.preview).toHaveBeenCalledExactlyOnceWith(current.case_no, { proposed_terms: correctedTerms }, expect.anything());
+    expect(orderTermsMutationClient.apply).toHaveBeenCalledExactlyOnceWith(current.case_no, {
+      proposed_terms: correctedTerms,
+      expected_order_version: 3,
+      expected_scheduling_version: 2,
+      expected_client_finance_version: 4,
+      expected_payroll_version: 5,
+      preview_fingerprint: 'a'.repeat(64),
+      requires_formal_apply: true,
+      reason: '',
+    }, { idempotencyKey: expect.any(String) });
+    expect(orderTermsMutationClient.query).toHaveBeenCalledTimes(2);
+    expect(onObserved).toHaveBeenCalledOnce();
+  });
+
   it.each([
     {service_data_locked:true},
     {service_data_locked:false,floor_fee_correction_available:true},
@@ -212,7 +285,7 @@ describe('Issue #337 empty service time', () => {
     }).success).toBe(false);
   });
 
-  it('waits for the registry readback before confirming the floor fee', async () => {
+  it('confirms the floor fee after the registry refresh updates the parent revision', async () => {
     const current = { ...queryFixture(), floor_fee_correction_available: true };
     const refreshed = {
       ...current, order_version: 4, client_finance_version: 5, payroll_version: 6,
@@ -222,7 +295,7 @@ describe('Issue #337 empty service time', () => {
     vi.mocked(orderTermsMutationClient.preview).mockImplementation(async (...args) => ({
       ...await preview(...args), requires_formal_apply: true,
     }));
-    vi.mocked(orderTermsMutationClient.query).mockResolvedValueOnce(current).mockResolvedValueOnce(refreshed);
+    vi.mocked(orderTermsMutationClient.query).mockResolvedValueOnce(current).mockResolvedValue(refreshed);
     vi.mocked(orderTermsMutationClient.apply).mockResolvedValue(OrderTermsReceiptSchema.parse({
       case_no: current.case_no, order_version: 4, scheduling_version: 2, scheduling_generation: 1,
       client_finance_version: 5, payroll_version: 6, lifecycle_status: '歷史訂單－服務完成',
@@ -231,7 +304,9 @@ describe('Issue #337 empty service time', () => {
     }));
     let completeRefresh!: () => void;
     const onObserved = vi.fn(() => new Promise<void>((resolve) => { completeRefresh = resolve; }));
-    render(<OrderTermsMutationPanel caseNo={current.case_no} query={current} fromRegistry onObserved={onObserved} />);
+    const { rerender } = render(
+      <OrderTermsMutationPanel caseNo={current.case_no} query={current} fromRegistry onObserved={onObserved} />,
+    );
 
     fireEvent.click(await screen.findByRole('button', { name: '更正結案樓層費' }));
     fireEvent.change(screen.getByRole('spinbutton', { name: '樓層加給' }), { target: { value: '1200' } });
@@ -239,10 +314,37 @@ describe('Issue #337 empty service time', () => {
     fireEvent.click(await screen.findByRole('button', { name: '儲存樓層費更正' }));
 
     await waitFor(() => expect(onObserved).toHaveBeenCalledOnce());
+    rerender(<OrderTermsMutationPanel caseNo={current.case_no} query={refreshed} fromRegistry onObserved={onObserved} />);
+    await waitFor(() => expect(orderTermsMutationClient.query).toHaveBeenCalledTimes(3));
+    expect(screen.getByText('服務條件已送出，尚未確認儲存結果。')).toBeVisible();
     expect(screen.queryByText(/服務條件已儲存並重新讀取確認/)).not.toBeInTheDocument();
     completeRefresh();
     await screen.findByText(/服務條件已儲存並重新讀取確認/);
     expect(screen.getByRole('spinbutton', { name: '樓層加給' })).toHaveValue(1200);
+  });
+
+  it('reloads the complete service terms on a registry revision change and permits retry', async () => {
+    const current = queryFixture();
+    const registry = { ...current, scheduling_generation: 2 };
+    const refreshed = { ...registry, terms: { ...current.terms, service_days: 6 } };
+    vi.mocked(orderTermsMutationClient.query)
+      .mockResolvedValueOnce(current)
+      .mockRejectedValueOnce(new Error('無法讀取完整服務條件。'))
+      .mockResolvedValueOnce(refreshed);
+    const { rerender } = render(<OrderTermsMutationPanel caseNo={current.case_no} query={current} fromRegistry />);
+
+    const days = await screen.findByLabelText('服務天數');
+    expect(days).toHaveValue(5);
+    rerender(<OrderTermsMutationPanel caseNo={current.case_no} query={registry} fromRegistry />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('無法讀取完整服務條件。');
+    expect(days).toBeDisabled();
+    expect(previewButton()).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('button', { name: '重新讀取服務條件' }));
+    await waitFor(() => expect(days).toHaveValue(6));
+    expect(days).toBeEnabled();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(orderTermsMutationClient.query).toHaveBeenCalledTimes(3);
   });
 
   it('lets a date-only edit reach preview without inventing service times', async () => {

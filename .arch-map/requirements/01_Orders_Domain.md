@@ -55,7 +55,7 @@
   - **達到時刻**：同一案件在次日 05:00 或之後接受系統評估，且無完工阻擋時，訂單轉為「訂單完成」，服務日期、時數、服務單價與樓層費同時鎖定。承辦人不需在工作台另行確認完工。
 - **唯一正式持久化入口**：`AutoCompleteOrderService` 於單一 outer UoW 鎖定 lifecycle aggregate、effective Scheduling generation、assignment-owned 正式服務日、`actual_end_date`、完整時段 tuple 與 active controls，當 `evaluation_at >= completion_instant` 且無 `auto_complete` blocker（與 Scheduling 請假代班原子序列化 CAS Orders version），轉為 `訂單完成` 並立即建立 `order_service_data_locks` 凍結服務日期、時數、服務單價與樓層費（非財務聯絡個資仍可獨立更正）。完工 outbox 保留 `line_service_completion_notification=true` 標記。LINE 投遞依 [Gateway 正式規格](17A_LINE_Gateway_Inbox與通知投遞正式規格.md#2-line-webhook-inbox-與-delivery-task-骨架)。
 - **完工帳務交接**：同一交易先同步正式月嫂應付，再由原帳務規則檢查已確認的補助方案。轉付月嫂承接有效補助分期，先墊後退須有客戶實際墊款才建立正式退款，政府直付或方案未確認時不建立客戶補助退款。
-- **唯讀狀態查詢**：`GET /api/v1/orders/{case_no}/service-completion` 回報權威完成時刻與目前進度，不設一般工作台人工「辦理完工確認」步驟（由背景 durable discovery 委派 canonical handler 自動評估）。
+- **唯讀狀態查詢**：`GET /api/v1/orders/{case_no}/service-completion` 回報權威完成時刻與目前進度。已成立且尚未首排的正常案件回 `200`、`awaiting_schedule`，完成時刻留空並指出缺少正式排班。權威事實不一致時按共同錯誤契約回傳錯誤代碼及阻擋原因。一般工作台無人工「辦理完工確認」，由背景工作委派正式完工處理。
 - **完工後服務日更正（`official-service-dates`）**：已完成案件若只需更正服務日期，且服務天數不變、不涉及調整、補助退還等價格變動，可走正式服務日更正。Scheduling 以 replacement 更新各 assignment 的服務日並推進 `actual_end_date`，不解除原資料鎖、不改寫原完工事件，也不新增金融義務。
 - **服務人員或區段更正**。見 [Scheduling 多月嫂調整](02_Assignments_Scheduling_Domain.md#multi-caregiver-service-correction)。歷史結清狀態依 [歷史帳務完成投影](27_歷史訂單生命週期與服務天數帳務正式規格.md#7-帳務完成投影) 處理。
 
@@ -82,6 +82,7 @@
 - **開工後全案影響**。畫面在解除與確認前顯示，新條件會套用到全案，包含已服務日期的有效排班及統計，並可能重算客戶應付與月嫂薪資。由承辦人先核對影響並選擇是否儲存。新班表須保留異動前的首個正式服務日，實際開始日依 [§3.5](#35-actual-start-previewapply) 保存。沿用 [Scheduling 世代](02_Assignments_Scheduling_Domain.md#2-核心不變量與資料模型ssot) 及既有 Finance／Payroll 差額規則，保留舊排班及收付紀錄。日期或時段改變時才依排班形狀重建。未提供解鎖、資料或檔期衝突、版本過期、帳務阻擋均不得留下部分寫入。
 - **月曆分配**。解鎖後可開啟重新排班，改總天數時必須完成。直接在月曆選取新班表日期，保留原實際開工日。初始沿用現行正式日期，縮減天數時預先取原班表最早的對應天數，增加天數時由承辦人補選。畫面顯示首日、末日與已選天數，每個既有指派以一張月曆顯示負責日期，並預填仍在新班表中的現行分配。點選可將日期分配給該指派，包含把已分配的日期轉給另一既有指派。單一指派承接全部日期。解鎖替換須在每筆 `replacement_allocations` 帶入 `service_dates`，每個替代服務日恰分配一次、每段至少一日，筆數與該段服務天數一致。未啟用解鎖的既有按天數分配契約可繼續使用。解鎖後未選擇替換日期時，沿用各指派的現行正式服務日。
 - **已結案漏填樓層費更正**：具完工服務資料鎖（`order_service_data_locks`）或符合 [規格 27 §6.3](27_歷史訂單生命週期與服務天數帳務正式規格.md#63-人工發起服務天數更正與已結案樓層費個案計價更正) 的已完成案件，可發起樓層費更正（`floor_fee_correction=true`；Query 回報 `floor_fee_correction_available`）。正式儲存後保留服務鎖、服務日期與原排班 generation。適用規格 27 的歷史案件，由 Orders 與 Client Finance 在同一交易把樓層費差額反映到客戶訂金應收；儲存後，承辦人可在客戶名冊查到更正後的正式訂金應收總額，原收款與核銷紀錄仍保留。一般訂單結案後的樓層費更正，由 Finance 與 Payroll 在同一交易承接各自差額。
+- **歷史服務完成的原契約更正**。Terms Query 回報 `historical_terms_correction_available`。承辦人可直接編輯並儲存本案服務條件，沿用既有權限與 Preview／Apply。更正與帳務結果依[歷史服務完成後更正案件資料](27_歷史訂單生命週期與服務天數帳務正式規格.md#historical-completed-fact-correction)保存。
 - **每日服務時間與下廚需求**：每日服務時段由開始時間、結束時間與是否跨日三欄共同表示。三欄可全空或全有；修改時段須一次填齊。新案進入等待鎖定（waiting lock）或訂金核銷前，三欄必須完整。每日服務時數可直接輸入，以 0.5 小時為單位且不得超過 24 小時。調整起訖時段只更新畫面的建議時數，承辦人可採用建議或保留輸入值，畫面同時顯示兩者。選取常用班次時明確填入時段與時數。HCM 與 BeClass 唯一配對後可經 typed command 補寫 `requires_cooking`（即使已有 `actual_start_date` 但無正式排班時亦同）；問卷模糊維持 `case_import_cooking_requirement_ambiguous` review 而不回滾 HCM 匯入。
   - 下廚料理需求可在服務資料鎖定或歷史服務完成後獨立補填與更正，沿用 Orders version 與正式 Terms Query／Preview／Apply；僅更新下廚欄位，不改服務日期、時數、費用、排班或帳務。Case Import 的未知值補正亦不受服務資料鎖阻擋，已知值異動仍走 Terms。
   - **正例**：承辦人設定當晚 21:00 到隔天 05:00 的班次，填 21:00、05:00 並明示跨日。訂單條件接受這組時段，班次於次日 05:00 結束。
@@ -96,7 +97,7 @@
 
 ### 3.5 Actual Start Preview／Apply
 
-- 首次確認與更正皆須 Preview／Apply（正常案件開工與代班流程依 [Scheduling §3.3 SSTART-01～08](02_Assignments_Scheduling_Domain.md#service-start-and-substitution) 自動同步並保存群組結果日曆；禁止以 `planned_start` 或預設日 fallback）。
+- 首次確認與更正皆須 Preview／Apply。正常案件開工與代班流程依 [Scheduling §3.3 SSTART-01～08](02_Assignments_Scheduling_Domain.md#service-start-and-substitution) 自動同步並保存群組結果日曆，不以 `planned_start` 或預設日替代缺漏的合意結果。同節的訂金條件自動首排明確採原案服務條件建立正式班表，由首個正式服務日保存 `actual_start_date`，不建立群組合意或人工確認事實。未到開工生命週期時，已有該日期及班次仍屬待服務，不提前啟用服務條件鎖定。
 - **尚無有效正式 assignment（日期-only 路徑）**：一般情況僅更新 `actual_start_date` 與 `lifecycle_version`（Finance／Payroll／Scheduling 不存在時傳 `NULL`，不建空事件或假排班；此狀態不代表已開始服務）。已有合併／分裂結果而變更開始日，依 [Scheduling §3.4.2](02_Assignments_Scheduling_Domain.md#service-date-merge-split) 的取消結果及正常日期重排契約處理。若 Preview 後已有有效排班則回 typed conflict 關閉重取。
   - **正例**：案件尚無有效正式排班，其他檢查皆通過。承辦人輸入實際開始日，預覽後確認儲存；再查案件時可看到新日期，但不新增正式排班，也不因此把案件標為「服務中」。
   - **反例**：承辦人預覽日期後、確認儲存前，另一筆操作已建立有效正式排班。舊預覽不能套用，這次確認不會改寫實際開始日。承辦人須關閉舊預覽，重新讀取案件並預覽逐段排班。
@@ -144,6 +145,7 @@
 | ORDER-EARLY-END-02 | 已有實際服務，卻從取消入口嘗試結束案件。 | 選擇正確處理入口。 | 送出非零實際服務量的取消請求。 | 回傳可判讀的拒絕與 Terms 修改引導，不保存取消狀態或部分帳務。 |
 | ORDER-CATCHUP-01 | 原班表尚有未來服務；昨日其實已是最後服務日，背景完工工作正常運行且無 blocker。 | 今日補登提前結束，接續完工及結算。 | 今日由 Terms 同步縮短天數與班表至昨日，執行一輪既有到期發現及完工處理，再讀回看板。 | 依昨日實際班次結束時刻辦理「訂單完成」與第 11 步，接續未完成的第 12／13 步；無須改成今日、重存或取消，未收付項目不假稱結清。 |
 | ORDER-CATCHUP-02 | 回填後班次尚未結束、服務量不一致，或存在有效完工 blocker。 | 檢查能否完工。 | 查詢完工狀態並執行相同完工評估。 | 不提前完工；明示未到時間或阻擋原因，不建立完工事件或服務資料鎖。 |
+| ORDER-COMPLETION-WAIT-SCHEDULE-01 | 案件已成立且待服務，尚無正式排班。 | 查閱自動完工狀態。 | 從案件頁查詢自動完工狀態。 | 查詢回 `200`，案件頁顯示等待正式排班，無完成時刻、不建立完工事件或服務資料鎖。 |
 | ACTUAL-START-REPLAN-01 | 已有正式排班、人員有效，輸入 12/1 且當天排休。重算的正式首日為 12/2，無檔期衝突。 | 更正實際開始日並核對逐段排班。 | 預覽 12/1 的重排結果，確認後重新讀取本案日期與正式班表。 | Preview 顯示實際開始日為 12/2 且零寫入。Apply 同交易保存正式班表與 12/2，讀回一致，人員順序、服務日數及原費率快照沿既有契約。 |
 | ACTUAL-START-SCHEDULE-01 | 案件符合正式首排或正式日期異動的條件，候選有生效工作班次。 | 保存班表並核對全案實際服務開始日。 | 分別提交首次排班、移動首個服務日的合法異動，以及服務日期相同的換人，再讀回訂單與全案班次。 | 每次成功後，實際開始日等於全案最早生效的正式工作班次日期。版本或檔期衝突時兩者均無部分寫入。 |
 | ACTUAL-START-REPLAN-02 | 更正後的月嫂日期與其他案件的有效占用衝突。 | 確認更正是否可辦理。 | 送出 Preview，另驗證 Apply 提交前新增衝突的情境。 | 回傳可辨識的檔期衝突，無日期、排班或帳務部分寫入；畫面顯示拒絕原因。 |

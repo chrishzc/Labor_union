@@ -68,6 +68,7 @@
 - **Commands**：`CreateCustomerRefundObligation`、`AdjustRefundObligation`、`ApplyClientReceiptWithOverage`、`ApplyClientRefundWithOverage`。
 - **來源**：一般退款源自提交後的取消結算／調整單；客戶補助退還由確認屬方案二（`R台`）之案件於正式服務／帳務成立條件具備時按 [補助應付交接規則](16A_Accounts_Payable_Export與現金需求清冊規格.md#manual-subsidy-plan-payables-handoff) 承接，禁止僅憑身分或 `S` 直接自動建單。
 - **`ApplyClientReceiptWithOverage`**：須選定銀行入款、唯一案件、唯一應收義務及人員確認，於同一 outer UoW 內：(1) append 全額實收 receipt → (2) 原應收額度內建立 allocation → (3) 差額建立 `customer_refund` payable（關聯該 receipt）→ (4) 寫入 receipt、version 與 outbox。不得僅留超收警示而遺漏實收現金事實。
+- **超收退款帳戶**：預覽、入款核銷與建立待退款均可在帳戶待補時進行。正式建立待退款時，有同案有效 BeClass 退款帳戶才保存快照。缺完整有效帳戶時先保留待退款，經辦補登後依[退款快照自動連動](33_案件與月嫂整合名冊正式規格.md#53-客戶名冊欄位權威唯讀邊界與退款帳戶連動)補入快照。
 
 ### 3.3 Refund／Reversal Preview、Apply、手續費與超退追償
 

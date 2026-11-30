@@ -1,10 +1,14 @@
 from datetime import date
 from dataclasses import replace
 from types import SimpleNamespace
+from contextlib import nullcontext
 import pytest
 
 from domains.scheduling.assignment_plan import AssignmentPlanIntent, AssignmentPlanSegmentIntent
-from infrastructure.mysql.automatic_service_arrangement_repository import MySqlAutomaticServiceArrangementSource
+from infrastructure.mysql.automatic_service_arrangement_repository import (
+    MySqlAutomaticServiceArrangementSource, OriginalArrangementSegment, original_first_schedule_intent,
+    read_original_first_schedule, require_automatic_first_schedule_intent,
+)
 from shared_kernel.errors import ErrorCategory, TypedError
 from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.identities import CorrelationId
@@ -41,7 +45,7 @@ class Preview:
     def preview(self, request):
         self.calls += 1
         if self.blocked:
-            raise AssignmentPlanWorkflowError(TypedError(ErrorCategory.DOMAIN_BLOCKED, 'waiting_lock_conversion_blocked', 'blocked', CorrelationId('test'), domain_blockers=('waiting_lock_conversion.deposit_required',)))
+            raise AssignmentPlanWorkflowError(TypedError(ErrorCategory.DOMAIN_BLOCKED, 'automatic_first_schedule_deposit_required', 'blocked', CorrelationId('test'), domain_blockers=('automatic_first_schedule_deposit_required',)))
         return SimpleNamespace(order_version=4, scheduling_version=2, client_finance_version=3, payroll_version=1, fingerprint=PreviewFingerprint('a' * 64))
 
 
@@ -77,26 +81,31 @@ def test_dispatch_does_not_recreate_old_waiting_confirmation_locks():
     assert len(jobs.commands)==1
 
 
-def test_incomplete_confirmations_do_not_preview_or_dispatch():
+def test_unsettled_deposit_does_not_preview_or_dispatch():
     app, _, preview, jobs = ports(confirmed=False)
-    assert app.dispatch_case('CASE-1', 7).state == 'awaiting_service_start'
+    status = app.dispatch_case('CASE-1', 7)
+    assert status.state == 'awaiting_conditions'
+    assert status.blockers == ('automatic_first_schedule_deposit_required',)
     assert preview.calls == 0
     assert jobs.commands == []
 
 
-def test_effective_assignment_without_service_days_is_not_an_effective_schedule():
+def test_undated_assignment_uses_original_case_source_for_first_schedule(monkeypatch):
+    import infrastructure.mysql.automatic_service_arrangement_repository as source_module
+
     app, _, preview, jobs = ports()
     query = SimpleNamespace(assignment_plan=SimpleNamespace(
         effective_assignments=(SimpleNamespace(official_service_dates=()),),
     ))
-    app.source = MySqlAutomaticServiceArrangementSource(
-        None, SimpleNamespace(query=lambda case_no: query),
-    )
+    connection = SimpleNamespace(cursor=lambda: nullcontext(object()))
+    app.source = MySqlAutomaticServiceArrangementSource(connection, SimpleNamespace(query=lambda case_no: query))
+    app.source.job_state = lambda _identity: None
+    monkeypatch.setattr(source_module, 'select_order', lambda *_args, **_kwargs: {'case_no': 'CASE-1'})
+    monkeypatch.setattr(source_module, 'read_original_first_schedule', lambda *_args, **_kwargs: Source().proposal_value)
     status = app.dispatch_case('CASE-1', 7)
-    assert status.state == 'awaiting_conditions'
-    assert status.blockers == ('effective_assignment_missing_service_days',)
-    assert preview.calls == 0
-    assert jobs.commands == []
+    assert status.state == 'queued'
+    assert preview.calls == 1
+    assert len(jobs.commands) == 1
 
 
 def test_financial_gate_preserves_confirmation_and_resumes_on_fresh_facts():
@@ -104,7 +113,7 @@ def test_financial_gate_preserves_confirmation_and_resumes_on_fresh_facts():
     preview.blocked = True
     status = app.dispatch_case('CASE-1', 7)
     assert status.state == 'awaiting_conditions'
-    assert status.blockers == ('waiting_lock_conversion.deposit_required',)
+    assert status.blockers == ('automatic_first_schedule_deposit_required',)
     assert jobs.commands == []
     preview.blocked = False
     assert app.dispatch_case('CASE-1', 7).state == 'queued'
@@ -118,7 +127,7 @@ def test_repeated_discovery_keeps_one_canonical_identity_and_actor():
     assert first.job_id == second.job_id
     assert len(jobs.commands) == 1
     command = jobs.commands[0]
-    assert command.command_type == 'assignment_plan_apply'
+    assert command.command_type == 'automatic_first_assignment_plan_apply'
     assert command.submitted_by == 'system:automatic-service-arrangement'
     assert command.payload['idempotency_key'] == command.command_identity
     assert command.payload['expected_scheduling_version'] == 2
@@ -144,6 +153,67 @@ def test_failed_command_is_not_blindly_reenqueued():
     source.jobs[identity] = (status.job_id, 'failed')
     assert app.dispatch_case('CASE-1', 7).state == 'failed'
     assert len(jobs.commands) == 1
+
+
+def test_original_case_calendar_preserves_weekly_holiday_and_special_rest():
+    intent = original_first_schedule_intent(
+        date(2030, 1, 4), 4, '週休2日', (date(2030, 1, 8),), (date(2030, 1, 7),),
+        (OriginalArrangementSegment(9, date(2030, 1, 4), date(2030, 1, 11)),),
+    )
+    assert intent.segments[0].official_service_dates == tuple(date(2030, 1, day) for day in (4, 9, 10, 11))
+
+
+def test_original_case_calendar_keeps_selected_staff_for_each_segment():
+    intent = original_first_schedule_intent(
+        date(2030, 1, 1), 4, '連續服務', (), (),
+        (OriginalArrangementSegment(9, date(2030, 1, 1), date(2030, 1, 2)),
+         OriginalArrangementSegment(10, date(2030, 1, 3), date(2030, 1, 4))),
+    )
+    assert tuple((segment.staff_id, segment.official_service_dates) for segment in intent.segments) == (
+        (9, (date(2030, 1, 1), date(2030, 1, 2))),
+        (10, (date(2030, 1, 3), date(2030, 1, 4))),
+    )
+
+
+def test_original_multi_staff_calendar_allows_gaps_containing_only_rest_days():
+    intent = original_first_schedule_intent(
+        date(2030, 1, 4), 2, '週休2日', (), (),
+        (OriginalArrangementSegment(9, date(2030, 1, 4), date(2030, 1, 4)),
+         OriginalArrangementSegment(10, date(2030, 1, 7), date(2030, 1, 7))),
+    )
+    assert intent.office_day_allocation is True
+    assert tuple(segment.official_service_dates for segment in intent.segments) == (
+        (date(2030, 1, 4),), (date(2030, 1, 7),),
+    )
+
+
+def test_only_server_automatic_handler_restores_daily_allocation_for_weekend_gaps():
+    from api.dependencies.durable_job_handlers import _assignment_plan_request
+    from subsystems.scheduling.automatic_service_arrangement import build_automatic_arrangement_command
+
+    intent = original_first_schedule_intent(
+        date(2030, 1, 4), 2, '週休2日', (), (),
+        (OriginalArrangementSegment(9, date(2030, 1, 4), date(2030, 1, 4)),
+         OriginalArrangementSegment(10, date(2030, 1, 7), date(2030, 1, 7))),
+    )
+    proposal = AutomaticArrangementProposal('CASE-1', 7, 3, True, 0, intent)
+    command = build_automatic_arrangement_command(proposal, Preview().preview(None))
+    request = _assignment_plan_request(command.payload, automatic_first_schedule=True)
+    assert request.intent == intent
+    assert 'automatic_first_schedule' not in command.payload
+    assert 'office_day_allocation' not in command.payload
+    with pytest.raises(ValueError):
+        _assignment_plan_request(command.payload)
+
+
+@pytest.mark.parametrize('segments', [
+    (OriginalArrangementSegment(9, date(2030, 1, 1), date(2030, 1, 2)),),
+    (OriginalArrangementSegment(9, date(2030, 1, 1), date(2030, 1, 3)),
+     OriginalArrangementSegment(10, date(2030, 1, 3), date(2030, 1, 4))),
+])
+def test_incomplete_or_ambiguous_original_staffing_fails_explicitly(segments):
+    with pytest.raises(ValueError, match='automatic_first_schedule_staffing_coverage_invalid'):
+        original_first_schedule_intent(date(2030, 1, 1), 4, '連續服務', (), (), segments)
 
 
 @pytest.mark.parametrize('field,value', [('case_no', 'CASE-2'), ('plan_id', 8), ('confirmed_version', 4)])
@@ -189,3 +259,213 @@ def test_job_success_without_owner_readback_is_not_effective_or_reenqueued():
     assert app.query('CASE-1', 7).state == 'effective'
     assert app.query('CASE-1', 7).assignment_count == 1
     assert len(jobs.commands) == 1
+
+
+class OriginalSourceCursor:
+    def __init__(self, *, segment_end=date(2030, 1, 2), confirmed_dates=None):
+        self.statements = []
+        self.rows = []
+        self.segment_end = segment_end
+        self.confirmed_dates = confirmed_dates
+
+    def execute(self, statement, _parameters=()):
+        self.statements.append(statement)
+        if 'FROM caregiver_matching_plans' in statement:
+            self.rows = [{'id': 7, 'version': 3}]
+        elif 'FROM caregiver_matching_plan_segments' in statement:
+            self.rows = [{'staff_id': 9, 'assigned_start_date': date(2030, 1, 1), 'assigned_end_date': self.segment_end}]
+        elif 'FROM confirmed_service_date_versions' in statement:
+            self.rows = [] if self.confirmed_dates is None else [{'id': 12, 'version': 4}]
+        elif 'FROM confirmed_service_date_days' in statement:
+            self.rows = [{'service_date': day} for day in self.confirmed_dates]
+        elif 'JOIN clients c' in statement:
+            assert 'o.custom_rest_dates' in statement
+            assert 'c.custom_rest_dates' not in statement
+            self.rows = [{'service_type': '連續服務', 'custom_rest_dates': None}]
+        else:
+            raise AssertionError(statement)
+
+    def fetchall(self):
+        return self.rows
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+
+@pytest.mark.parametrize('lock', [False, True])
+def test_original_source_only_requires_deposit_proof_and_original_case_data(monkeypatch, lock):
+    import infrastructure.mysql.automatic_service_arrangement_repository as source_module
+    import infrastructure.mysql.client_payments_query_repository as payments_module
+
+    cursor = OriginalSourceCursor()
+    calls = []
+    def deposit(_cursor, _order, *, lock):
+        calls.append(lock)
+        return True
+    monkeypatch.setattr(payments_module, 'first_schedule_deposit_satisfied', deposit)
+    monkeypatch.setattr(source_module, 'MySqlSchedulingHolidayQuery', lambda _connection: SimpleNamespace(
+        query=lambda *_args, **_kwargs: SimpleNamespace(holidays=()),
+    ))
+    proposal = read_original_first_schedule(None, cursor, {
+        'case_no': 'CASE-1', 'status': '訂單成立', 'service_data_locked': False,
+        'start_date': date(2030, 1, 1), 'service_days': 2,
+    }, lock=lock)
+    assert proposal.confirmed is True
+    assert proposal.intent.segments[0].staff_id == 9
+    assert calls == [lock]
+    assert all(('FOR UPDATE' in statement) == lock for statement in cursor.statements)
+    assert not any(token in statement for statement in cursor.statements
+                   for token in ('contract_completed', 'commitment', 'service_start_request', 'customer_decision'))
+
+
+def test_unpaid_case_does_not_attempt_execution_source(monkeypatch):
+    import infrastructure.mysql.client_payments_query_repository as payments_module
+
+    monkeypatch.setattr(payments_module, 'first_schedule_deposit_satisfied', lambda *_args, **_kwargs: False)
+    cursor = OriginalSourceCursor()
+    proposal = read_original_first_schedule(None, cursor, {
+        'case_no': 'CASE-1', 'status': '訂單成立', 'service_data_locked': False,
+    }, lock=False, expected_plan_id=7)
+    assert proposal.confirmed is False
+    assert proposal.intent is None
+    assert cursor.statements == []
+
+
+@pytest.mark.parametrize('lock', [False, True])
+def test_original_source_preserves_an_explicit_actual_start(monkeypatch, lock):
+    import infrastructure.mysql.automatic_service_arrangement_repository as source_module
+    import infrastructure.mysql.client_payments_query_repository as payments_module
+
+    monkeypatch.setattr(payments_module, 'first_schedule_deposit_satisfied', lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(source_module, 'MySqlSchedulingHolidayQuery', lambda _connection: SimpleNamespace(
+        query=lambda *_args, **_kwargs: SimpleNamespace(holidays=()),
+    ))
+    order = {
+        'case_no': 'CASE-1', 'status': '訂單成立', 'service_data_locked': False,
+        'start_date': date(2030, 1, 1), 'actual_start_date': date(2030, 1, 2), 'service_days': 2,
+    }
+    cursor = OriginalSourceCursor(segment_end=date(2030, 1, 3))
+    proposal = read_original_first_schedule(None, cursor, order, lock=lock)
+
+    assert proposal.intent.segments[0].official_service_dates == (date(2030, 1, 2), date(2030, 1, 3))
+    assert order['actual_start_date'] == date(2030, 1, 2)
+    assert all(('FOR UPDATE' in statement) == lock for statement in cursor.statements)
+
+    with pytest.raises(ValueError, match='automatic_first_schedule_staffing_coverage_invalid'):
+        read_original_first_schedule(None, OriginalSourceCursor(), order, lock=lock)
+    assert order['actual_start_date'] == date(2030, 1, 2)
+
+
+@pytest.mark.parametrize('lock', [False, True])
+@pytest.mark.parametrize('actual_start', [None, date(2030, 1, 1)])
+def test_original_source_preserves_current_confirmed_date_sequence(monkeypatch, lock, actual_start):
+    import infrastructure.mysql.automatic_service_arrangement_repository as source_module
+    import infrastructure.mysql.client_payments_query_repository as payments_module
+
+    monkeypatch.setattr(payments_module, 'first_schedule_deposit_satisfied', lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(source_module, 'MySqlSchedulingHolidayQuery',
+                        lambda *_args: pytest.fail('confirmed dates must not be rebuilt from the default calendar'))
+    dates = (date(2030, 1, 1), date(2030, 1, 3))
+    cursor = OriginalSourceCursor(segment_end=dates[-1], confirmed_dates=dates)
+    order = {
+        'case_no': 'CASE-1', 'status': '訂單成立', 'service_data_locked': False,
+        'start_date': date(2029, 12, 31), 'actual_start_date': actual_start, 'service_days': 2,
+    }
+    proposal = read_original_first_schedule(None, cursor, order, lock=lock)
+
+    assert proposal.intent.segments[0].official_service_dates == dates
+    assert not any('JOIN clients c' in statement for statement in cursor.statements)
+    assert all(('FOR UPDATE' in statement) == lock for statement in cursor.statements)
+
+
+@pytest.mark.parametrize('actual_start,confirmed_dates', [
+    (date(2030, 1, 2), (date(2030, 1, 1), date(2030, 1, 3))),
+    (None, ()),
+    (None, (date(2030, 1, 1),)),
+])
+def test_conflicting_or_incomplete_date_authority_never_falls_back_to_original_dates(
+    monkeypatch, actual_start, confirmed_dates,
+):
+    import infrastructure.mysql.client_payments_query_repository as payments_module
+
+    monkeypatch.setattr(payments_module, 'first_schedule_deposit_satisfied', lambda *_args, **_kwargs: True)
+    order = {
+        'case_no': 'CASE-1', 'status': '訂單成立', 'service_data_locked': False,
+        'start_date': date(2030, 1, 1), 'actual_start_date': actual_start, 'service_days': 2,
+    }
+    cursor = OriginalSourceCursor(segment_end=date(2030, 1, 3), confirmed_dates=confirmed_dates)
+    with pytest.raises(ValueError, match='automatic_first_schedule_source_changed'):
+        read_original_first_schedule(None, cursor, order, lock=True)
+
+    assert order['actual_start_date'] == actual_start
+    assert not any('JOIN clients c' in statement for statement in cursor.statements)
+
+
+def test_original_source_reads_custom_rest_from_the_order_schema(monkeypatch):
+    import sqlite3
+    import infrastructure.mysql.automatic_service_arrangement_repository as source_module
+    import infrastructure.mysql.client_payments_query_repository as payments_module
+
+    connection = sqlite3.connect(':memory:', detect_types=sqlite3.PARSE_DECLTYPES)
+    connection.row_factory = sqlite3.Row
+    connection.executescript('''
+        CREATE TABLE orders (case_no TEXT, custom_rest_dates TEXT);
+        CREATE TABLE clients (case_no TEXT, service_type TEXT);
+        CREATE TABLE caregiver_matching_plans (id INTEGER,case_no TEXT,version INTEGER,is_active INTEGER,status TEXT);
+        CREATE TABLE caregiver_matching_plan_segments (id INTEGER,plan_id INTEGER,segment_order INTEGER,
+            staff_id INTEGER,assigned_start_date DATE,assigned_end_date DATE);
+        CREATE TABLE confirmed_service_date_versions (id INTEGER,case_no TEXT,version INTEGER,is_current INTEGER);
+        CREATE TABLE confirmed_service_date_days (confirmed_version_id INTEGER,ordinal INTEGER,service_date DATE);
+        INSERT INTO orders VALUES ('CASE-1','["2030-01-02"]');
+        INSERT INTO clients VALUES ('CASE-1','連續服務');
+        INSERT INTO caregiver_matching_plans VALUES (7,'CASE-1',3,1,'proposed');
+        INSERT INTO caregiver_matching_plan_segments VALUES (8,7,1,9,'2030-01-01','2030-01-03');
+    ''')
+    class Cursor:
+        def __init__(self):
+            self.cursor = connection.cursor()
+        def execute(self, statement, parameters):
+            self.cursor.execute(statement.replace('%s', '?'), parameters)
+        def fetchall(self):
+            return [dict(row) for row in self.cursor.fetchall()]
+        def fetchone(self):
+            row = self.cursor.fetchone()
+            return dict(row) if row else None
+    monkeypatch.setattr(payments_module, 'first_schedule_deposit_satisfied', lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(source_module, 'MySqlSchedulingHolidayQuery', lambda _connection: SimpleNamespace(
+        query=lambda *_args, **_kwargs: SimpleNamespace(holidays=()),
+    ))
+    try:
+        proposal = read_original_first_schedule(None, Cursor(), {
+            'case_no': 'CASE-1', 'status': '訂單成立', 'service_data_locked': False,
+            'start_date': date(2030, 1, 1), 'service_days': 2,
+        }, lock=False)
+        assert proposal.intent.segments[0].official_service_dates == (date(2030, 1, 1), date(2030, 1, 3))
+    finally:
+        connection.close()
+
+
+def test_fresh_formal_schedule_stops_automatic_apply_before_source_or_write(monkeypatch):
+    import infrastructure.mysql.automatic_service_arrangement_repository as source_module
+
+    cursor = SimpleNamespace(execute=lambda *_args: None, fetchone=lambda: {'id': 55})
+    monkeypatch.setattr(source_module, 'select_order', lambda *_args, **_kwargs: {'case_no': 'CASE-1'})
+    monkeypatch.setattr(source_module, 'read_original_first_schedule',
+                        lambda *_args, **_kwargs: pytest.fail('existing formal schedule must be preserved'))
+    with pytest.raises(ValueError, match='automatic_first_schedule_already_effective'):
+        require_automatic_first_schedule_intent(None, cursor, 'CASE-1', Source().proposal_value.intent, lock=True)
+
+
+def test_fresh_original_data_change_stops_automatic_apply(monkeypatch):
+    import infrastructure.mysql.automatic_service_arrangement_repository as source_module
+
+    cursor = SimpleNamespace(execute=lambda *_args: None, fetchone=lambda: None)
+    monkeypatch.setattr(source_module, 'select_order', lambda *_args, **_kwargs: {'case_no': 'CASE-1'})
+    original = Source().proposal_value
+    changed = replace(original, intent=AssignmentPlanIntent((
+        AssignmentPlanSegmentIntent(10, date(2026, 11, 1), date(2026, 11, 2),
+                                    (date(2026, 11, 1), date(2026, 11, 2))),
+    )))
+    monkeypatch.setattr(source_module, 'read_original_first_schedule', lambda *_args, **_kwargs: changed)
+    with pytest.raises(ValueError, match='automatic_first_schedule_source_changed'):
+        require_automatic_first_schedule_intent(None, cursor, 'CASE-1', original.intent, lock=True)

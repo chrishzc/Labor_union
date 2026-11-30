@@ -21,6 +21,11 @@ export const LineOrderGroupRecordSchema = z.strictObject({
   version: z.number().int().nonnegative(),
 });
 
+export const LineOrderGroupCaseStatusSchema = z.strictObject({
+  case_no: z.string().min(1),
+  status: z.enum(['bound', 'unbound']),
+});
+
 export const LineOrderGroupPageSchema = z.strictObject({
   items: z.array(LineOrderGroupRecordSchema),
   page: z.number().int().positive(),
@@ -47,6 +52,7 @@ export const LineOrderGroupEventPageSchema = z.strictObject({
 });
 
 export type LineOrderGroupStatus = z.infer<typeof LineOrderGroupStatusSchema>;
+export type LineOrderGroupCaseStatus = z.infer<typeof LineOrderGroupCaseStatusSchema>;
 export type LineOrderGroupRecord = z.infer<typeof LineOrderGroupRecordSchema>;
 export type LineOrderGroupPage = z.infer<typeof LineOrderGroupPageSchema>;
 export type LineOrderGroupEvent = z.infer<typeof LineOrderGroupEventSchema>;

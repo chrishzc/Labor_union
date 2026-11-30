@@ -327,6 +327,17 @@ def _snapshot(connection):
     return order, counts
 
 
+def _client_finance_snapshot(connection):
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT * FROM client_payment_terms WHERE case_no=%s", (_CASE_NO,))
+        payment_terms = cursor.fetchone()
+        cursor.execute(
+            "SELECT * FROM client_obligations WHERE case_no=%s ORDER BY obligation_identity",
+            (_CASE_NO,),
+        )
+        return payment_terms, cursor.fetchall()
+
+
 def _client(connection) -> TestClient:
     repository = MySqlOrderTermsRepository(connection)
     application = OrderTermsApplication(
@@ -450,11 +461,11 @@ def test_empty_service_time_round_trips_through_http_application_and_mysql():
                 )
             },
         }
-        assert permanent_counts["client_obligations"] == before[1]["client_obligations"] == 2
+        assert permanent_counts["client_obligations"] == before[1]["client_obligations"] == 1
         assert permanent_counts["staff_obligations"] == 0
         with connection.cursor() as cursor:
             cursor.execute("SELECT obligation_type FROM client_obligations WHERE case_no=%s", (_CASE_NO,))
-            assert {row["obligation_type"] for row in cursor.fetchall()} == {"deposit", "subsidy_return"}
+            assert {row["obligation_type"] for row in cursor.fetchall()} == {"deposit"}
             cursor.execute(
                 "SELECT terms.policy_version,terms.client_hourly_rate_ntd,"
                 "terms.deposit_service_days,terms.deposit_due_date,"
@@ -475,24 +486,30 @@ def test_empty_service_time_round_trips_through_http_application_and_mysql():
                 "event_first_payment_due_date": date(2026, 10, 2),
                 "reason": "Issue 337 disposable acceptance",
             }
+    finally:
+        connection.close()
+        _drop_database()
 
-        complete = {
-            **readback["terms"],
-            "service_hours_per_day": 8,
-            "service_time": {
-                "start_time": "21:00:00",
-                "end_time": "05:00:00",
-                "end_day_offset": 1,
-            },
+
+def test_service_time_change_with_existing_client_obligations_round_trips() -> None:
+    bootstrap(_arguments())
+    connection = _connect()
+    try:
+        _seed(connection)
+        client = _client(connection)
+        readback = _data(client.get(f"/api/v1/orders/{_CASE_NO}/terms"))
+        assert readback["terms"]["service_time"] == {
+            "start_time": None,
+            "end_time": None,
+            "end_day_offset": None,
         }
-        # Existing obligations retain the non-pricing integrity gate. The
-        # legal no-root clock-completion lane is exercised below separately.
-        blocked = client.post(f"/api/v1/orders/{_CASE_NO}/terms/preview", json={"proposed_terms": complete})
-        assert blocked.status_code == 409
-        assert blocked.json()["detail"]["error"]["code"] == "preassignment_client_finance_obligation_conflict"
-        assert _snapshot(connection)[1] == permanent_counts
+        assert readback["terms"]["service_hours_per_day"] == 8
+        before = _snapshot(connection)
+        finance_before = _client_finance_snapshot(connection)
+        payment_terms, obligations = finance_before
+        assert payment_terms is not None
+        assert any(row["obligation_type"] == "deposit" for row in obligations)
 
-        failed_before = _snapshot(connection)
         partial = {
             **readback["terms"],
             "service_time": {
@@ -507,7 +524,40 @@ def test_empty_service_time_round_trips_through_http_application_and_mysql():
             headers={"X-Correlation-ID": "issue337-partial"},
         )
         assert response.status_code == 422, response.text
-        assert _snapshot(connection) == failed_before
+        assert _snapshot(connection) == before
+        assert _client_finance_snapshot(connection) == finance_before
+
+        for end_time in ("17:30:00", "17:00:00"):
+            clock_change = {
+                **readback["terms"],
+                "service_time": {
+                    "start_time": "09:00:00",
+                    "end_time": end_time,
+                    "end_day_offset": 0,
+                },
+            }
+            before_preview = _snapshot(connection)
+            clock_preview = _preview(client, clock_change)
+            assert clock_preview["requires_formal_apply"] is False
+            assert clock_preview["client_finance_impact"] is None
+            assert clock_preview["payroll_impact"] is None
+            assert _snapshot(connection) == before_preview
+            assert _client_finance_snapshot(connection) == finance_before
+
+            clock_receipt = _data(_apply(
+                client, readback, clock_preview, clock_change, f"issue337-clock-{end_time[:5]}",
+            ))
+            assert clock_receipt["order_version"] == readback["order_version"] + 1
+            expected_readback = {
+                **readback,
+                "order_version": clock_receipt["order_version"],
+                "terms": clock_change,
+            }
+            readback = _data(client.get(f"/api/v1/orders/{_CASE_NO}/terms"))
+            assert readback == expected_readback
+            assert readback["terms"]["service_hours_per_day"] == 8
+            assert _snapshot(connection)[1] == before[1]
+            assert _client_finance_snapshot(connection) == finance_before
     finally:
         connection.close()
         _drop_database()

@@ -115,7 +115,7 @@ def _load_deposit_ledger(cursor: Any, case_no: str) -> tuple[bool, str | None, d
     return True, identity, settlement_date, []
 
 
-def _control_facts(rows: list[Mapping[str, Any]], *, current_status: str, actual_start_date: date | None, deposit_reconciled: bool, settlement_identity: str | None, settlement_date: date | None) -> tuple[bool, str | None, bool, dict[str, list[str]]]:
+def _control_facts(rows: list[Mapping[str, Any]], *, current_status: str, actual_start_date: date | None, deposit_reconciled: bool, settlement_identity: str | None, settlement_date: date | None, fallback_cancel_reason: object = None) -> tuple[bool, str | None, bool, dict[str, list[str]]]:
     cancellation, reason, reconfirmed = current_status in {"訂單取消", "成立後未服務"}, None, False
     blockers: dict[str, list[str]] = {"enter_service": [], "auto_complete": []}
     for row in rows:
@@ -131,6 +131,8 @@ def _control_facts(rows: list[Mapping[str, Any]], *, current_status: str, actual
             required = row.get("confirmed_start_date")
             reconfirmed = actual_start_date is not None and deposit_reconciled and settlement_identity is not None and settlement_date is not None and required == actual_start_date
     if cancellation:
+        if reason is None:
+            reason = fallback_cancel_reason.strip() if isinstance(fallback_cancel_reason, str) else ""
         blockers["enter_service"].append("enter_service.order_cancelled")
     return cancellation, reason, reconfirmed, blockers
 
@@ -311,7 +313,8 @@ def load_order_lifecycle_authoritative_facts(cursor: Any, command_envelope: obje
     completion, time_blockers = _completion_instant(
         actual_end, order, final_day_is_coordinated=final_day_is_coordinated
     )
-    cancellation, reason, reconfirmed, blockers = _control_facts(controls, current_status=status, actual_start_date=actual_start, deposit_reconciled=deposit.reconciled, settlement_identity=deposit.settlement_identity, settlement_date=deposit.settlement_date)
+    cancellation, reason, reconfirmed, blockers = _control_facts(controls, current_status=status, actual_start_date=actual_start, deposit_reconciled=deposit.reconciled, settlement_identity=deposit.settlement_identity, settlement_date=deposit.settlement_date, fallback_cancel_reason=order.get("cancel_reason"))
     blockers["enter_service"].extend(deposit.blockers); blockers["auto_complete"].extend(completion_blockers + time_blockers)
-    facts = {"cancellation":cancellation,"cancellation_reason":reason,"deposit_reconciled":deposit.reconciled,"deposit_settlement_identity":deposit.settlement_identity,"actual_start_date":actual_start.isoformat() if actual_start else None,"actual_end_date":actual_end.isoformat() if actual_end else None,"evaluation_at":evaluation.isoformat(),"completion_instant":completion.isoformat() if completion else None,"completion_facts_consistent":not completion_blockers and not time_blockers,"actual_start_reconfirmed":reconfirmed,"effective_scheduling_generation_id":generation_id,"official_service_dates":tuple(value.isoformat() for value in official_dates),"transition_blockers":{key:tuple(sorted(set(value))) for key,value in blockers.items()},"manual_correction_target":manual_correction_target}
+    unique_official_dates = tuple(sorted(set(official_dates)))
+    facts = {"cancellation":cancellation,"cancellation_reason":reason,"deposit_reconciled":deposit.reconciled,"deposit_settlement_identity":deposit.settlement_identity,"actual_start_date":actual_start.isoformat() if actual_start else None,"actual_end_date":actual_end.isoformat() if actual_end else None,"evaluation_at":evaluation.isoformat(),"completion_instant":completion.isoformat() if completion else None,"completion_facts_consistent":not completion_blockers and not time_blockers,"actual_start_reconfirmed":reconfirmed,"effective_scheduling_generation_id":generation_id,"official_service_dates":tuple(value.isoformat() for value in unique_official_dates),"transition_blockers":{key:tuple(sorted(set(value))) for key,value in blockers.items()},"manual_correction_target":manual_correction_target}
     return {"locked_order":dict(order), "authoritative_facts":facts, "existing_event":getattr(command_envelope, "existing_lifecycle_event", None)}

@@ -209,6 +209,23 @@ class ArchivedCommitmentPort(Protocol):
     def ensure_archived_commitment(self, command: FinalSigningPrerequisiteCommand) -> int: ...
 
 
+@dataclass(frozen=True, slots=True)
+class GroupStartCommitmentSegment:
+    matching_segment_id: int
+    staff_id: int
+    service_days: int
+
+
+class GroupStartCommitmentPort(Protocol):
+    def load_group_start_commitment_segments(
+        self, case_no: str, plan_id: int,
+    ) -> tuple[GroupStartCommitmentSegment, ...]: ...
+
+    def ensure_group_start_commitment(
+        self, command: FinalSigningPrerequisiteCommand, days: tuple[ArchivedCommitmentDay, ...],
+    ) -> int: ...
+
+
 class FinalDocumentWorkflowError(RuntimeError):
     def __init__(
         self,

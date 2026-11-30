@@ -362,10 +362,15 @@ def current_message_sample(key):
         payload = text(_INVITATION_URL_REQUIRED if key == "group-error-invitation-url" else _INVITE_COMMAND_FORMAT)
     elif key.startswith("group-error-"):
         from subsystems.line.order_group_application import _safe_error_message
+        from subsystems.line.order_group_contracts import LineOrderGroupAudienceNotReady
         codes = {"admin": "linked_admin_required", "order": "order_not_found", "unbound": "group_not_bound",
-                 "identity": "order_line_audience_not_ready", "cancelled": "cancelled_order_cannot_bind_line_group",
+                 "cancelled": "cancelled_order_cannot_bind_line_group",
                  "unpaid": "settled_deposit_required_for_line_group", "occupied": "line_group_already_bound_to_another_order"}
-        payload = text(_safe_error_message(RuntimeError(codes[key.removeprefix("group-error-")])))
+        error = (
+            LineOrderGroupAudienceNotReady("both") if key == "group-error-identity"
+            else RuntimeError(codes[key.removeprefix("group-error-")])
+        )
+        payload = text(_safe_error_message(error))
     elif key.startswith("group-format-"):
         from subsystems.line.order_group_application import GROUP_OPERATOR_REPLY_COPY
         commands = {"empty": "綁定案件群組", "case": "綁定訂單 https://line.me/R/ti/g/example",

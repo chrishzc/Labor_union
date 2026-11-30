@@ -35,13 +35,18 @@ from subsystems.jobs.durable_job_worker import DurableJobWorker
 from subsystems.jobs.command_application import DurableJobCommandApplication
 from subsystems.payroll.completed_backfill_jobs import CompletedBackfillPage, dispatch_completed_backfill_page
 from subsystems.orders.auto_completion_job_dispatch import AutoCompletionJobDispatcher
-from infrastructure.mysql.order_auto_completion_job_repository import MySqlDueOrderAutoCompletionRepository
+from infrastructure.mysql.order_auto_completion_job_repository import (
+    MySqlAutoCompletionPayrollRecovery,
+    MySqlDueOrderAutoCompletionRepository,
+)
+from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
 from api.dependencies.service_arrangement_automation import build_service_arrangement_automation
 from shared_kernel.clock import TAIPEI_TIME_ZONE
 from datetime import datetime
 from subsystems.knowledge_retrieval.application import KnowledgeWorker
 from subsystems.line.runtime_monitoring import RuntimeHealthObservation
 from subsystems.line.runtime_alert_application import RuntimeMonitoringApplication
+from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
 
 
 def inspect_react_admin_artifact_health(request: Request) -> Mapping[str, object]:
@@ -78,6 +83,12 @@ def run_durable_job_cycle(
         AutoCompletionJobDispatcher(
             MySqlDueOrderAutoCompletionRepository(connection),
             DurableJobCommandApplication(repository, connection),
+            MySqlAutoCompletionPayrollRecovery(
+                repository,
+                PayrollRebuildWorkflow(
+                    MySqlPayrollRebuildRepository(connection), lambda: MySqlUnitOfWork(connection),
+                ),
+            ),
         ).dispatch_due_orders(datetime.now(TAIPEI_TIME_ZONE))
         worker = DurableJobWorker(
             repository,

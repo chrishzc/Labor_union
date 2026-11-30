@@ -51,6 +51,13 @@ class MySqlLineIdempotencyReceiptRepository:
         )
 
     def append(self, receipt: IdempotencyReceipt, *, result_snapshot=None) -> None:
+        if self.append_new(receipt, result_snapshot=result_snapshot):
+            return
+        existing = self.get(receipt.key)
+        if existing != receipt:
+            raise RuntimeError("line_idempotency_receipt_conflict")
+
+    def append_new(self, receipt: IdempotencyReceipt, *, result_snapshot=None) -> bool:
         try:
             with self._connection.cursor() as cursor:
                 cursor.execute(
@@ -67,9 +74,8 @@ class MySqlLineIdempotencyReceiptRepository:
         except IntegrityError as error:
             if mysql_error_code(error) != 1062:
                 raise
-            existing = self.get(receipt.key)
-            if existing != receipt:
-                raise RuntimeError("line_idempotency_receipt_conflict") from error
+            return False
+        return True
 
 
 class MySqlLineOutboxWriter:
@@ -292,6 +298,14 @@ class MySqlLineAuditRepository:
                     intent.aggregate_identity,
                 ),
             )
+
+    def list_aggregate_identities(self, aggregate_type: str, action: str) -> frozenset[str]:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT aggregate_identity FROM line_domain_audit_events WHERE aggregate_type=%s AND action=%s",
+                (aggregate_type, action),
+            )
+            return frozenset(str(row["aggregate_identity"]) for row in cursor.fetchall())
 
 
 _RECEIPT_SELECT_SQL = (

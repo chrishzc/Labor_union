@@ -28,10 +28,8 @@ export function OpeningGreetingGroupCheck({ caseNo, revision }: { caseNo: string
     const blocked = (state: 'unbound' | 'unavailable') => {
       if (!controller.signal.aborted) setResult({ caseNo, revision, state });
     };
-    void lineOrderGroupQueryClient.workspaceDetail(caseNo, { signal: controller.signal }).then(group => {
-      if (group.case_no !== caseNo) {
-        blocked('unavailable');
-      } else if (group.status === 'unbound' || group.status === 'released') {
+    void lineOrderGroupQueryClient.caseStatus(caseNo, { signal: controller.signal }).then(group => {
+      if (group.status === 'unbound') {
         blocked('unbound');
       } else if (!controller.signal.aborted) {
         setResult(null);
@@ -43,8 +41,12 @@ export function OpeningGreetingGroupCheck({ caseNo, revision }: { caseNo: string
     return () => controller.abort();
   }, [caseNo, revision]);
   if (!result || result.caseNo !== caseNo || result.revision !== revision) return null;
+  if (result.state === 'unbound') return <aside className="line-notification-work-status" role="status">
+    <strong>開工前請先綁定 LINE 案件群組</strong>
+    在 LINE 案件群組輸入「綁定訂單」，再依提示輸入本案編號。
+  </aside>;
   const query = new URLSearchParams({ tab: 'order_groups', group_q: caseNo, group_open: caseNo });
-  return <LineNotificationWorkAlert title={result.state === 'unbound' ? '開工前請先綁定 LINE 案件群組' : '目前無法確認本案 LINE 群組狀態'}>
+  return <LineNotificationWorkAlert title="目前無法確認本案 LINE 群組狀態">
     <a href={`#line-management?${query}`}>前往本案群組核對</a>
   </LineNotificationWorkAlert>;
 }

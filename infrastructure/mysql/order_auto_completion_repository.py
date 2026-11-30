@@ -9,6 +9,7 @@ from typing import Any
 from pymysql.err import IntegrityError
 
 from domains.orders.auto_completion import AutoCompletionCandidate
+from shared_kernel.errors import ErrorCategory, TypedError
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.identities import IdempotencyKey
 from subsystems.orders.auto_completion_workflow import (
@@ -19,6 +20,7 @@ from subsystems.orders.auto_completion_workflow import (
     AutoCompletionRepositoryConflictError,
     AutoCompletionRepositoryIntegrityError,
     AutoCompletionRepositoryNotFoundError,
+    AutoCompletionWorkflowError,
     StoredAutoCompletionReceipt,
 )
 from subsystems.orders.lifecycle_authoritative_facts_loader import (
@@ -29,6 +31,15 @@ from subsystems.orders.order_lifecycle_command_envelope import (
 )
 
 _COMMAND_FAMILY = "orders_auto_completion"
+_PAYROLL_COMPLETION_BLOCKERS = {
+    "payroll_case_account_missing": "案件缺少 Payroll 帳務資料，請核對案件薪資帳務。",
+    "payroll_scheduling_aggregate_missing": "案件缺少正式排班資料，請核對正式排班。",
+    "payroll_effective_generation_missing": "案件缺少有效排班版本，請核對正式排班。",
+    "effective_assignment_service_days_required": "指派缺少正式服務日，請核對排班與服務歸屬。",
+    "official_service_ownership_conflict": "正式服務歸屬有衝突，請核對排班與指派。",
+    "payroll_rate_policy_not_found": "指派缺少可用的薪資費率快照，請核對指派費率。",
+    "payroll_handover_settlement_required": "交班差額需先核對原應付與核銷。",
+}
 
 
 class MySqlOrderAutoCompletionRepository:
@@ -135,8 +146,26 @@ class MySqlOrderAutoCompletionRepository:
         from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
         from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
         with self._connection.cursor() as cursor:
-            due_date = PayrollRebuildWorkflow(MySqlPayrollRebuildRepository(self._connection), None).synchronize_in_unit_of_work(
-                request.case_no, actor=request.actor, key=request.idempotency_key, correlation_id=request.correlation_id)
+            payroll = PayrollRebuildWorkflow(MySqlPayrollRebuildRepository(self._connection), None)
+            try:
+                due_date = payroll.synchronize_in_unit_of_work(
+                    request.case_no,
+                    actor=request.actor,
+                    key=request.idempotency_key,
+                    correlation_id=request.correlation_id,
+                )
+            except ValueError as error:
+                code = str(error)
+                message = _PAYROLL_COMPLETION_BLOCKERS.get(code)
+                if message is None:
+                    raise
+                raise AutoCompletionWorkflowError(TypedError(
+                    ErrorCategory.DOMAIN_BLOCKED,
+                    code,
+                    message,
+                    request.correlation_id,
+                    domain_blockers=(code,),
+                )) from error
             if due_date is not None:
                 cursor.execute("UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s AND staff_payment_due_date IS NULL",
                                (due_date, request.case_no))

@@ -5,6 +5,7 @@ Description: 在外部簽約回報的 borrowed 交易內建立 commitment 與 de
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import date
 
 import hashlib
@@ -19,9 +20,11 @@ from infrastructure.mysql.client_finance_terms_writer import (
     persist_client_finance_terms_impact,
 )
 from infrastructure.mysql.order_terms_read_model import (
+    _select_client_payment_terms,
     load_contract_client_finance_facts,
     select_order,
 )
+from infrastructure.mysql.order_contract_completion_repository import _select_deposit_settlement
 from infrastructure.mysql.assignment_plan_repository import load_occupancy_snapshot
 from subsystems.scheduling.segmented_availability import derive_segment_availability
 from subsystems.scheduling.segmented_availability_query import _expand_staff_unavailability_days
@@ -31,7 +34,7 @@ from subsystems.contract_signing.external_signing_contracts import (
     RecordExternalStaffSigningReport,
 )
 from subsystems.contract_signing.external_signing_workflow import (
-    StaffCompletionPrerequisites,
+    CaseSigningContext, StaffCompletionPrerequisites,
 )
 from subsystems.contract_signing.staff_contract_application import (
     _commitment_service_days,
@@ -42,6 +45,7 @@ from subsystems.orders.contract_completion_workflow import (
 from infrastructure.db.contract_external_signing_repository import MySqlContractExternalSigningRepository
 from subsystems.contract_signing.final_document_workflow import (
     ArchivedCommitmentCandidate, ArchivedCommitmentDay, FinalSigningPrerequisiteCommand,
+    GroupStartCommitmentSegment,
 )
 
 
@@ -67,6 +71,18 @@ class MySqlExternalStaffCompletionPort:
                 if existing["terminal_event_id"] is not None:
                     raise ValueError("office_schedule_commitment_blocked")
                 return None
+        context = self._require_archived_signing_context(case_no, for_update=for_update)
+        with self._connection.cursor() as cursor:
+            segments = self._archived_matching_segments(cursor, context.matching_plan_id, for_update=for_update)
+            current = self._archived_confirmed_dates(cursor, case_no, segments, for_update=for_update)
+        return ArchivedCommitmentCandidate(case_no, context.matching_plan_id, tuple(
+            ArchivedCommitmentDay(int(row["segment_id"]), int(row["staff_id"]), date.fromisoformat(row["lock_date"]))
+            for row in current["lock_rows"]
+        ))
+
+    def _require_archived_signing_context(self, case_no: str, *, for_update: bool) -> CaseSigningContext:
+        suffix = " FOR UPDATE" if for_update else ""
+        with self._connection.cursor() as cursor:
             cursor.execute(
                 "SELECT case_no FROM orders WHERE case_no=%s AND status='訂單成立' "
                 "AND EXISTS (SELECT 1 FROM order_contract_flow_events event "
@@ -84,26 +100,98 @@ class MySqlExternalStaffCompletionPort:
         files = [] if stored is None else stored[1]["files"]
         if len(files) != len(targets) or {item.get("target") for item in files} != targets:
             raise ValueError("office_schedule_signed_archive_blocked")
+        return context
+
+    @staticmethod
+    def _archived_matching_segments(cursor, plan_id: int, *, for_update: bool):
+        cursor.execute(
+            "SELECT id,staff_id,assigned_start_date,assigned_end_date "
+            "FROM caregiver_matching_plan_segments WHERE plan_id=%s ORDER BY segment_order,id"
+            + (" FOR UPDATE" if for_update else ""), (plan_id,),
+        )
+        return tuple(cursor.fetchall())
+
+    @staticmethod
+    def _archived_confirmed_dates(cursor, case_no: str, segments, *, for_update: bool):
+        snapshot = {"segments": [
+            {"segment_id": row["id"], "staff_id": row["staff_id"],
+             "assigned_start_date": row["assigned_start_date"].isoformat(),
+             "assigned_end_date": row["assigned_end_date"].isoformat()} for row in segments
+        ]}
+        try:
+            return _with_current_confirmed_service_dates(cursor, case_no, snapshot, for_update=for_update)
+        except ValueError as error:
+            raise ValueError("office_schedule_confirmed_dates_blocked") from error
+
+    def load_group_start_commitment_segments(
+        self, case_no: str, plan_id: int,
+    ) -> tuple[GroupStartCommitmentSegment, ...]:
+        context = self._require_archived_signing_context(case_no, for_update=True)
+        if context.matching_plan_id != plan_id:
+            raise ValueError("office_schedule_accepted_plan_conflict")
         with self._connection.cursor() as cursor:
+            order = select_order(cursor, case_no, lock=True)
+            if not _select_deposit_settlement(cursor, case_no, lock=True):
+                try:
+                    finance = _select_client_payment_terms(cursor, case_no, True)
+                except ValueError as error:
+                    if str(error) != 'client_finance_bootstrap_required':
+                        raise
+                    raise ValueError('service_start_deposit_required') from error
+                cursor.execute(
+                    "SELECT obligation_identity FROM client_obligations WHERE case_no=%s AND obligation_type='deposit' "
+                    "AND status<>'cancelled' FOR UPDATE", (case_no,),
+                )
+                no_deposit_due = finance['deposit_service_days'] == 0 and cursor.fetchone() is None
+                if not finance['deposit_gate_override_active'] and not no_deposit_due:
+                    raise ValueError("service_start_deposit_required")
+            target_days = int(order["service_days"])
+            segments = self._archived_matching_segments(cursor, plan_id, for_update=True)
+            if len(segments) == 1 and target_days > 0:
+                segment = segments[0]
+                return (GroupStartCommitmentSegment(int(segment["id"]), int(segment["staff_id"]), target_days),)
             cursor.execute(
-                "SELECT id,staff_id,assigned_start_date,assigned_end_date "
-                "FROM caregiver_matching_plan_segments WHERE plan_id=%s ORDER BY segment_order,id" + suffix,
-                (context.matching_plan_id,),
+                "SELECT d.segment_id,d.staff_id FROM caregiver_availability_locks h "
+                "JOIN caregiver_availability_lock_days d ON d.lock_id=h.id "
+                "JOIN caregiver_matching_plan_segments s ON s.id=d.segment_id AND s.plan_id=h.plan_id "
+                "WHERE h.plan_id=%s AND h.status='active' AND h.is_active=1 "
+                "AND d.active_marker=1 AND d.lock_date BETWEEN s.assigned_start_date AND s.assigned_end_date FOR UPDATE",
+                (plan_id,),
             )
-            segments = tuple(cursor.fetchall())
-            snapshot = {"segments": [
-                {"segment_id": row["id"], "staff_id": row["staff_id"],
-                 "assigned_start_date": row["assigned_start_date"].isoformat(),
-                 "assigned_end_date": row["assigned_end_date"].isoformat()} for row in segments
-            ]}
-            try:
-                current = _with_current_confirmed_service_dates(cursor, case_no, snapshot, for_update=for_update)
-            except ValueError as error:
-                raise ValueError("office_schedule_confirmed_dates_blocked") from error
-        return ArchivedCommitmentCandidate(case_no, context.matching_plan_id, tuple(
-            ArchivedCommitmentDay(int(row["segment_id"]), int(row["staff_id"]), date.fromisoformat(row["lock_date"]))
-            for row in current["lock_rows"]
-        ))
+            locked_days = tuple(cursor.fetchall())
+            if locked_days:
+                quantities = Counter((int(row["segment_id"]), int(row["staff_id"])) for row in locked_days)
+            else:
+                cursor.execute(
+                    "SELECT 1 FROM confirmed_service_date_versions WHERE case_no=%s AND is_current=1 FOR UPDATE",
+                    (case_no,),
+                )
+                if cursor.fetchone() is not None:
+                    confirmed = self._archived_confirmed_dates(cursor, case_no, segments, for_update=True)
+                    quantities = Counter((int(row["segment_id"]), int(row["staff_id"])) for row in confirmed["lock_rows"])
+                else:
+                    quantities = Counter(
+                        (int(row["id"]), int(row["staff_id"]))
+                        for row, _ in _commitment_service_days(self._connection, case_no, segments)
+                    )
+        roster = tuple((int(row["id"]), int(row["staff_id"])) for row in segments)
+        if set(quantities) != set(roster) or sum(quantities.values()) != target_days or target_days <= 0:
+            raise ValueError("precontract_service_days_mismatch")
+        return tuple(GroupStartCommitmentSegment(*identity, quantities[identity]) for identity in roster)
+
+    def ensure_group_start_commitment(
+        self, command: FinalSigningPrerequisiteCommand, days: tuple[ArchivedCommitmentDay, ...],
+    ) -> int:
+        expected = self.load_group_start_commitment_segments(command.case_no, command.matching_plan_id)
+        quantities = Counter((day.matching_segment_id, day.staff_id) for day in days)
+        if (quantities != {(item.matching_segment_id, item.staff_id): item.service_days for item in expected}
+                or len({day.service_date for day in days}) != len(days)):
+            raise ValueError("precontract_service_days_mismatch")
+        with self._connection.cursor() as cursor:
+            cursor.execute("SELECT id FROM precontract_service_commitments WHERE case_no=%s FOR UPDATE", (command.case_no,))
+            if cursor.fetchone() is not None:
+                raise ValueError("office_schedule_commitment_blocked")
+        return self._persist_archived_days(command, days)
 
     def ensure_archived_commitment(self, command: FinalSigningPrerequisiteCommand) -> int:
         candidate = self.preview_archived_commitment(command.case_no, for_update=True)
@@ -114,16 +202,21 @@ class MySqlExternalStaffCompletionPort:
             return identity
         if candidate.matching_plan_id != command.matching_plan_id:
             raise ValueError("office_schedule_accepted_plan_conflict")
+        return self._persist_archived_days(command, candidate.days)
+
+    def _persist_archived_days(
+        self, command: FinalSigningPrerequisiteCommand, days: tuple[ArchivedCommitmentDay, ...],
+    ) -> int:
         segments = []
-        for identity in sorted({day.matching_segment_id for day in candidate.days}):
-            days = tuple(day for day in candidate.days if day.matching_segment_id == identity)
-            segments.append({"id": identity, "staff_id": days[0].staff_id,
-                             "assigned_start_date": min(day.service_date for day in days),
-                             "assigned_end_date": max(day.service_date for day in days),
-                             "service_dates": tuple(day.service_date for day in days)})
+        for identity in sorted({day.matching_segment_id for day in days}):
+            segment_days = tuple(day for day in days if day.matching_segment_id == identity)
+            segments.append({"id": identity, "staff_id": segment_days[0].staff_id,
+                             "assigned_start_date": min(day.service_date for day in segment_days),
+                             "assigned_end_date": max(day.service_date for day in segment_days),
+                             "service_dates": tuple(day.service_date for day in segment_days)})
         by_id = {segment["id"]: segment for segment in segments}
         return self._persist_commitment(command, segments, tuple(
-            (by_id[day.matching_segment_id], day.service_date) for day in candidate.days
+            (by_id[day.matching_segment_id], day.service_date) for day in days
         ))
 
     def signing_blockers(self, facts, *, for_update: bool = False) -> tuple[str, ...]:

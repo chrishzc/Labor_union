@@ -61,6 +61,54 @@ def test_commitment_mismatch_stops_before_execution_persistence(monkeypatch):
     assert all(not statement.lstrip().upper().startswith(("INSERT", "UPDATE")) for statement in connection.cursor_instance.statements)
 
 
+def test_automatic_first_schedule_uses_canonical_writer_without_fabricating_commitment(monkeypatch):
+    connection = _Connection()
+    repository = MySqlAssignmentPlanRepository(connection, automatic_first_schedule=True)
+    checked = []
+    persisted = []
+    monkeypatch.setattr(repository, '_require_automatic_source',
+                        lambda cursor, case_no, intent, **options: checked.append((case_no, intent, options['lock'])))
+    monkeypatch.setattr(assignment_repository, '_require_exact_commitment_execution',
+                        lambda *_args, **_kwargs: pytest.fail('automatic first schedule must not require a signed commitment'))
+    monkeypatch.setattr(assignment_repository, '_append_commitment_conversion',
+                        lambda *_args, **_kwargs: pytest.fail('automatic first schedule must not fabricate commitment events'))
+    monkeypatch.setattr(assignment_repository, '_convert_waiting_locks', lambda *_args: None)
+    result = object()
+    monkeypatch.setattr(assignment_repository, 'persist_scheduling_replacement',
+                        lambda cursor, command: persisted.append(command) or result)
+    candidate = SimpleNamespace(case_no='CASE-1', assignments=(SimpleNamespace(
+        staff_id=7, assigned_start_date=date(2030, 1, 1), assigned_end_date=date(2030, 1, 1),
+        service_dates=(date(2030, 1, 1),),
+    ),))
+    assert repository.replace_scheduling_generation(candidate, _context()) is result
+    assert checked[0][0] == 'CASE-1'
+    assert checked[0][2] is True
+    assert len(persisted) == 1
+    assert persisted[0].command_family == 'scheduling_assignment_plan'
+
+
+def test_automatic_source_conflict_stops_before_canonical_write(monkeypatch):
+    from shared_kernel.errors import ErrorCategory, TypedError
+    from subsystems.scheduling.assignment_plan_workflow import AssignmentPlanWorkflowError
+
+    repository = MySqlAssignmentPlanRepository(_Connection(), automatic_first_schedule=True)
+    def conflict(*_args, **_kwargs):
+        raise AssignmentPlanWorkflowError(TypedError(
+            ErrorCategory.CONFLICT, 'automatic_first_schedule_already_effective', 'manual schedule won',
+            CorrelationId('automatic-conflict'),
+        ))
+    monkeypatch.setattr(repository, '_require_automatic_source', conflict)
+    monkeypatch.setattr(assignment_repository, 'persist_scheduling_replacement',
+                        lambda *_args: pytest.fail('concurrent formal schedule must be preserved'))
+    candidate = SimpleNamespace(case_no='CASE-1', assignments=(SimpleNamespace(
+        staff_id=7, assigned_start_date=date(2030, 1, 1), assigned_end_date=date(2030, 1, 1),
+        service_dates=(date(2030, 1, 1),),
+    ),))
+    with pytest.raises(AssignmentPlanWorkflowError) as raised:
+        repository.replace_scheduling_generation(candidate, _context())
+    assert raised.value.error.code == 'automatic_first_schedule_already_effective'
+
+
 def test_office_preview_requires_reason_when_signed_allocation_changes():
     cursor = _Cursor()
     days = tuple(date(2030, 1, day) for day in (1, 2, 3))

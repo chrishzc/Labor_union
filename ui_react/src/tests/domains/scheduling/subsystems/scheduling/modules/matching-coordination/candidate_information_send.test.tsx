@@ -119,14 +119,18 @@ it('shows current reservations before LINE inquiry or manual willingness and ref
   const search = vi.mocked(matchingCandidateWorkflowClient.searchInquiryCandidates);
   search.mockResolvedValueOnce({ ...inquiryAvailability, conflicts: [
     { staff_id: 2, segment_index: 0, work_date: '2026-10-01', reason_code: 'active_lock' },
+    { staff_id: 2, segment_index: 0, work_date: '2026-10-02', reason_code: 'buffer' },
     { staff_id: 8, segment_index: 0, work_date: '2026-10-02', reason_code: 'staff_unavailability' },
   ] });
   render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" />);
 
   const card = within(await screen.findByRole('article'));
   fireEvent.click(await card.findByText('查看檔期日期與原因'));
+  expect(card.getByText('有日期警示')).toHaveClass('candidate-date-badge', 'advisory');
   expect(card.getByText('其他案件等待訂金保留，僅提醒：2026-10-01（服務時段待確認）')).toBeInTheDocument();
+  expect(card.getByText('七天緩衝期重疊，僅提醒：2026-10-02')).toHaveClass('candidate-date-advisory');
   expect(card.queryByText(/月嫂不可服務/)).not.toBeInTheDocument();
+  expect(card.queryByText(/空閒|無日期衝突/)).not.toBeInTheDocument();
   fireEvent.click(card.getByRole('button', { name: '手動記錄接案意願（測試月嫂）' }));
   expect(card.getByRole('radio', { name: '願意承接' })).toBeEnabled();
   expect(card.queryByText('其他案件等待訂金保留，僅提醒。')).not.toBeInTheDocument();
@@ -138,15 +142,35 @@ it('shows current reservations before LINE inquiry or manual willingness and ref
   search.mockResolvedValueOnce({ ...inquiryAvailability, planned_start_date: '2026-10-02', planned_end_date: '2026-10-03', conflicts: [
     { staff_id: 2, segment_index: 0, work_date: '2026-10-02', reason_code: 'schedule', case_no: 'CASE-2',
       assignment_start_date: '2026-09-25', assignment_end_date: '2026-10-10' },
+    { staff_id: 2, segment_index: 0, work_date: '2026-10-02', reason_code: 'schedule', case_no: 'CASE-3',
+      service_start_at: '2026-10-01T20:00:00+08:00', service_end_at: '2026-10-02T04:00:00+08:00' },
     { staff_id: 2, segment_index: 0, work_date: '2026-10-03', reason_code: 'buffer' },
   ] });
   publishStaffAvailabilityChange(2);
   expect(await card.findByText('預計服務期間：2026-10-02 ～ 2026-10-03')).toBeVisible();
   expect(card.getByText('七天緩衝期重疊，僅提醒：2026-10-03')).toBeInTheDocument();
+  expect(card.queryByText('有日期警示', { exact: true })).not.toBeInTheDocument();
   expect(card.queryByText('七天緩衝期重疊，僅提醒', { exact: true })).not.toBeInTheDocument();
-  expect(card.getByText('有檔期衝突，待公會協調')).toBeVisible();
+  expect(card.getByText('有檔期衝突，待公會協調')).toHaveClass('candidate-date-badge', 'conflict');
   expect(card.getByText(/案件 CASE-2，.*重疊日 2026-10-02，排班期間 2026-09-25 ～ 2026-10-10/)).toBeInTheDocument();
+  expect(card.getByText(/案件 CASE-3，2026-10-01 20:00 至 2026-10-02 04:00，重疊日 2026-10-02/)).toBeInTheDocument();
   expect(card.queryByText('其他案件等待訂金保留，僅提醒。')).not.toBeInTheDocument();
+});
+
+it('shows review dates in the joined candidate without treating unverified service as a red conflict', async () => {
+  vi.mocked(matchingCandidateWorkflowClient.searchInquiryCandidates).mockResolvedValue({ ...inquiryAvailability,
+    candidate_options: inquiryAvailability.candidate_options.map(option => ({ ...option, full_case_coverage: false,
+      full_selected_segment_coverage: false, uncovered_segment_dates: ['2026-10-02'], supported_day_count: 1 })),
+    conflicts: [
+      { staff_id: 2, segment_index: 0, work_date: '2026-10-02', reason_code: 'requires_review' },
+      { staff_id: 2, segment_index: 0, work_date: '2026-10-02', reason_code: 'coverage_gap' },
+    ],
+  });
+  render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" />);
+  const card = within(await screen.findByRole('article'));
+  fireEvent.click(await card.findByText('查看檔期日期與原因'));
+  expect(card.getByText('既有排程的生效來源或服務時段待核對：2026-10-02')).toBeVisible();
+  expect(card.queryByText(/所需服務日未覆蓋|有檔期衝突，待公會協調|無日期衝突|空閒/)).not.toBeInTheDocument();
 });
 
 it('offers a retry when the current availability cannot be checked', async () => {

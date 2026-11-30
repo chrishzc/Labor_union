@@ -174,6 +174,10 @@ export function NotificationTasksPage() {
     notifyNotificationTasksChanged();
     await Promise.all(catalog.map(({source}) => refreshSource(source)));
   },[catalog,refreshSource]);
+  const reloadNotifications = () => {
+    setRevision(value => value + 1);
+    notifyNotificationTasksChanged();
+  };
   const sourceIsRefreshing = (source: NotificationSource): boolean => (
     sourceReads[source]?.kind === 'refreshing' || (loading && !sourceReads[source])
   );
@@ -276,7 +280,7 @@ export function NotificationTasksPage() {
     <ManagementPageHeader className="notification-preview-heading" title={<><Bell size={24} aria-hidden="true" />通知事項</>} description="集中查看需要處理的事項，接續原有工作流程。">
       <div className="notification-preview-heading-actions">
         <span className="notification-preview-eyebrow">工會工作</span>
-        <button type="button" className="np-button" disabled={loading || busy} onClick={() => requestLeave(() => { setNotice('');setPage(1);setRevision(value=>value+1); })}><RefreshCw size={16} aria-hidden="true" />重新整理</button>
+        <button type="button" className="np-button" disabled={loading || busy} onClick={() => requestLeave(() => { setNotice('');setPage(1);reloadNotifications(); })}><RefreshCw size={16} aria-hidden="true" />重新整理</button>
       </div>
     </ManagementPageHeader>
     <div className="notification-preview-page">
@@ -307,7 +311,7 @@ export function NotificationTasksPage() {
             <ChevronRight className="notification-preview-row-arrow" size={17} aria-hidden="true" />
           </button>;
         })}</div> : <div className="notification-preview-empty"><Inbox size={34} aria-hidden="true" /><h2>{emptyTitle}</h2><p>{emptyMessage}</p>
-          {!emptyLoading && emptyError && <button type="button" className="np-button" onClick={()=>requestLeave(()=>{setRevision(value=>value+1);})}>重新讀取事項</button>}
+          {!emptyLoading && emptyError && <button type="button" className="np-button" onClick={()=>requestLeave(reloadNotifications)}>重新讀取事項</button>}
           {search.trim() && <button type="button" className="np-button" onClick={()=>requestLeave(reset)}>清除篩選</button>}</div>}
         {filtered.length > PAGE_SIZE && <nav className="notification-preview-pagination" aria-label="通知事項分頁"><span>第 {currentPage}／{pages} 頁</span><div><button type="button" aria-label="上一頁" disabled={currentPage <= 1} onClick={() => requestLeave(() => { setPage(currentPage-1); setNotice(''); })}><ChevronLeft size={16} /></button><button type="button" aria-label="下一頁" disabled={currentPage >= pages} onClick={() => requestLeave(() => { setPage(currentPage+1); setNotice(''); })}><ChevronRight size={16} /></button></div></nav>}
         {pendingMore.length>0 && <div className="notification-preview-pagination"><span>還有事項尚未載入</span><button type="button" className="np-button" disabled={moreBusy || loading} onClick={()=>void loadMore()}>{moreBusy?'載入中…':'載入更多事項'}</button></div>}

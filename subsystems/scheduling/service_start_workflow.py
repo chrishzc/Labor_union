@@ -8,6 +8,7 @@ from datetime import date
 from typing import Callable, Literal, Protocol
 
 from domains.scheduling.service_start import ServiceStartConflict, ServiceStartSubmission
+from shared_kernel.errors import ErrorCategory, TypedError
 from shared_kernel.fingerprints import fingerprint_payload
 
 
@@ -83,6 +84,7 @@ class ServiceStartRepository(Protocol):
     def replay_submission(self, submission: ServiceStartSubmission) -> ServiceStartView | None: ...
     def lock_subject(self, submission: ServiceStartSubmission): ...
     def create_submission(self, submission: ServiceStartSubmission, subject): ...
+    def mark_group_bilateral_confirmation(self, request_id: int) -> None: ...
     def view(self, request_id: int, *, staff_id: int | None = None) -> ServiceStartView: ...
 
 
@@ -105,6 +107,7 @@ class ServiceStartWorkflow:
         submission: ServiceStartSubmission,
         *,
         enqueue_group_schedule: bool = True,
+        group_bilateral_confirmation: bool = False,
     ):
         replay = self.repository.replay_submission(submission)
         if replay is not None:
@@ -119,6 +122,8 @@ class ServiceStartWorkflow:
         self.repository.arrangement_savepoint()
         try:
             request_id = self.repository.create_submission(submission, subject)
+            if group_bilateral_confirmation:
+                self.repository.mark_group_bilateral_confirmation(request_id)
             self._arrange(
                 request_id,
                 submission.start_date,
@@ -128,6 +133,11 @@ class ServiceStartWorkflow:
             )
         except ServiceStartConflict:
             self.repository.rollback_arrangement()
+            raise
+        except Exception as error:
+            if group_bilateral_confirmation and (conflict := _group_arrangement_conflict(error)) is not None:
+                self.repository.rollback_arrangement()
+                raise conflict from error
             raise
         return self.repository.view(request_id, staff_id=submission.staff_id, lock=True)
 
@@ -283,3 +293,19 @@ class ServiceStartWorkflow:
                 key,
                 enqueue_group_schedule=enqueue_group_schedule,
             )
+
+
+def _group_arrangement_conflict(error: Exception) -> ServiceStartConflict | None:
+    typed = getattr(error, 'error', None)
+    code = typed.code if isinstance(typed, TypedError) else str(error)
+    if code in {'commitment_execution_mismatch', 'commitment_not_effective', 'service_start_execution_mismatch'}:
+        return ServiceStartConflict(code, '本案的確認結果與簽約承諾不符，請聯繫工會。')
+    if code == 'service_date_confirmation_date_outside_selectable_range':
+        return ServiceStartConflict(code, '區段日期超出可排班範圍，請與工會核對日期。')
+    if (isinstance(typed, TypedError) and typed.category is ErrorCategory.CONFLICT) or code in {
+        'service_date_confirmation_stale_version', 'service_date_confirmation_preview_stale',
+    }:
+        return ServiceStartConflict(code, '本案資料已更新，請重新確認開工日。')
+    if isinstance(typed, TypedError) and typed.category in {ErrorCategory.DOMAIN_BLOCKED, ErrorCategory.VALIDATION}:
+        return ServiceStartConflict(code, '本案的日期或排班條件有誤，請聯繫工會核對。')
+    return None

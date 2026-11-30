@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ordersQueryClient } from '../api/orders/order_query_client';
-import type { AssignmentPlan } from '../api/orders/order_query_schemas';
+import type { AssignmentPlan, OrderDetail } from '../api/orders/order_query_schemas';
 import { createStaffDirectoryClient } from '../api/staff_directory/staff_directory_client';
 import type { StaffDirectorySummary } from '../api/staff_directory/staff_directory_schemas';
 import { ClientRegistryReplacementCandidates } from './ClientRegistryReplacementCandidates';
@@ -20,7 +20,10 @@ interface Props {
 export function ClientRegistryServiceStaff({ caseNo, revision, disabled, onCommitted, onStateChange, onOpenServiceArrangement }: Props) {
   const views = useAdminOperationsViews();
   const [plan, setPlan] = useState<AssignmentPlan | null>(null);
-  const [historicalOrder, setHistoricalOrder] = useState<boolean | null>(null);
+  const [orderFacts, setOrderFacts] = useState<Pick<OrderDetail, 'case_no' | 'order_status'> | null>(null);
+  const orderStatus = orderFacts?.case_no === caseNo ? orderFacts.order_status : null;
+  const historicalOrder = orderStatus === null ? null : ['歷史訂單－未服務', '歷史訂單－服務中', '歷史訂單－服務完成', '歷史訂單－帳務完成'].includes(orderStatus);
+  const completedHistoricalOrder = orderStatus === '歷史訂單－服務完成' || orderStatus === '歷史訂單－帳務完成';
   const [people, setPeople] = useState<Record<number, StaffDirectorySummary>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -44,8 +47,7 @@ export function ClientRegistryServiceStaff({ caseNo, revision, disabled, onCommi
         const order = await ordersQueryClient.getOrderDetail(caseNo, { signal: controller.signal });
         if (order.case_no !== caseNo) throw new Error('服務月嫂資料的案件編號不一致。');
         if (!active) return;
-        const isHistorical = ['歷史訂單－未服務', '歷史訂單－服務中', '歷史訂單－服務完成', '歷史訂單－帳務完成'].includes(order.order_status);
-        setHistoricalOrder(isHistorical);
+        setOrderFacts({ case_no: order.case_no, order_status: order.order_status });
         const current = await ordersQueryClient.getAssignmentPlan(caseNo, { signal: controller.signal });
         if (current.case_no !== caseNo) throw new Error('服務月嫂資料的案件編號不一致。');
         if (!active) return;
@@ -85,6 +87,12 @@ export function ClientRegistryServiceStaff({ caseNo, revision, disabled, onCommi
     })}</div>)}
     {nameError && <p role="alert">部分月嫂姓名或公會編號無法讀取，目前保留服務指派資料。</p>}
     {(error || nameError) && <button type="button" disabled={loading} onClick={() => setRetry((value) => value + 1)}>重新讀取服務月嫂</button>}
+    {completedHistoricalOrder && (
+      <a aria-disabled={disabled || undefined} onClick={event => {
+        if (disabled) { event.preventDefault(); return; }
+        if (onOpenServiceArrangement) { event.preventDefault(); onOpenServiceArrangement(false); }
+      }} href={`#order-workbench-v2?case=${encodeURIComponent(caseNo)}&work=service&from=clients`}>更正排班與薪資</a>
+    )}
     {historicalOrder === false && <><section className="registry-start-correction" aria-label="實際開始日更正">
       {!correctingStart && <button type="button" disabled={disabled || candidateState.busy || loading} onClick={() => setCorrectingStart(true)}>更正實際開始日</button>}
       {correctingStart && <><fieldset className="registry-terms-fieldset" disabled={disabled || candidateState.busy}>

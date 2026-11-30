@@ -3,6 +3,7 @@ File: notification_tasks.py
 Description: 提供桌面與 LIFF 共用的唯讀通知待辦分頁與單筆操作投影。
 """
 from dataclasses import asdict, replace
+from collections.abc import Callable, Iterator, Sequence
 import re
 from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -32,7 +33,7 @@ from subsystems.line.notification_failure_current_fact import (
 from domains.line.review import LineReviewStatus
 from domains.line.identity_binding import LineBindingSubjectType
 from subsystems.line.identity_management_contracts import LineIdentityCandidateQuery
-from domains.line.delivery import LineDeliveryStatus
+from domains.line.delivery import LineDeliveryStatus, LineDeliveryTaskId
 from infrastructure.mysql.line_unit_of_work import open_line_unit_of_work
 from infrastructure.mysql.mysql_adapter import get_connection
 from infrastructure.runtime.monitor_state import runtime_monitor_state
@@ -40,11 +41,14 @@ from shared_kernel.clock import SystemBusinessClock
 from subsystems.line.capabilities import LineCapability as Cap
 from subsystems.line.review_contracts import LineReviewListQuery
 from subsystems.line.candidate_contact_coordination_worker import query_manual_followups
-from subsystems.line.delivery_admin_contracts import LineDeliveryAdminQuery
+from subsystems.line.delivery_admin_contracts import LineDeliveryAdminQuery, LineDeliveryAdminRecord
 from subsystems.line.delivery_contracts import LineProviderOutcomeType
 from subsystems.line.cancellation_notifications import current_cancellation_notice_delivery
 from subsystems.line.order_group_application import current_group_invitation_delivery
 from subsystems.line.ports import LineUnitOfWorkPort
+from subsystems.line.reminder_dismissal import (
+    REMINDER_DISMISSED, is_reminder_dismissed, reminder_aggregate_type, reminder_member_id, reminder_occurrence_id,
+)
 from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.line.payment_overdue_reminders import reminder_text as payment_text
 from subsystems.line.deposit_notifications import deposit_notification_payload, REMINDER
@@ -92,6 +96,23 @@ _WORK_CATEGORIES: tuple[tuple[NotificationCategory, str, tuple[Source, ...]], ..
 )
 _DESKTOP_ONLY_SOURCES = frozenset({Source.STAFF_PROFILE, Source.IMPORT_FIELDS})
 _DESKTOP_ONLY_CATALOG_SOURCES = _DESKTOP_ONLY_SOURCES | {Source.DELIVERY, Source.NOTIFICATION_FAILURE}
+REMINDER_MANAGEMENT_CAPABILITIES: dict[Source, str] = {
+    Source.REGISTRATION: Cap.REVIEW_DECIDE,
+    Source.IDENTITY: Cap.REVIEW_DECIDE,
+    Source.CUSTOMER_BINDING: Cap.IDENTITY_BINDING_MANAGE,
+    Source.STAFF_BINDING: Cap.IDENTITY_BINDING_MANAGE,
+    Source.STAFF_PROFILE: 'data_browser.write',
+    Source.IMPORT_FIELDS: 'data_browser.write',
+    Source.FOLLOWUP: Cap.MATCHING_OVERRIDE,
+    Source.RECOMMENDATION: Cap.MATCHING_OVERRIDE,
+    Source.SERVICE_START: Cap.MATCHING_OVERRIDE,
+    Source.DEPOSIT: Cap.TASK_SEND,
+    Source.RECEIPT: Cap.CUSTOMER_SERVICE_HANDLE,
+    Source.GROUP: Cap.ORDER_GROUP_BIND,
+    Source.OVERDUE: Cap.CUSTOMER_SERVICE_HANDLE,
+    Source.DELIVERY: Cap.TASK_CONTROL,
+    Source.NOTIFICATION_FAILURE: Cap.CONFIG_MANAGE,
+}
 
 
 def _catalog(principal, *, mobile=False):
@@ -104,9 +125,93 @@ def _catalog(principal, *, mobile=False):
     ]
 
 
-def _item(source, identity, title, summary, reason, **kwargs):
-    return Item(id=f'{source.value}:{identity}', source=source, group=SOURCES[source][1],
-                title=title, summary=summary, reason=reason, **kwargs)
+def _item(source, identity, title, summary, reason, *, occurrence: Sequence[str | int | None] | None = None,
+          members: Sequence[str | int] = (), **kwargs):
+    dismissal_id = (reminder_occurrence_id(source.value, str(identity), (*(occurrence or ()), *members))
+                    if occurrence is not None or members else None)
+    item = Item(id=f'{source.value}:{identity}', source=source, group=SOURCES[source][1],
+                title=title, summary=summary, reason=reason, dismissal_id=dismissal_id, **kwargs)
+    item._dismissal_member_ids = tuple(reminder_member_id(source.value, str(identity), member) for member in members)
+    return item
+
+
+def can_manage_reminders(principal: AdminPrincipal, source: Source) -> bool:
+    capability = REMINDER_MANAGEMENT_CAPABILITIES.get(source)
+    return capability is not None and _allowed(principal, source) and has_required_capability(principal, capability)
+
+
+def require_reminder_manager(principal: AdminPrincipal, source: Source, *, mobile: bool = False) -> None:
+    if source not in REMINDER_MANAGEMENT_CAPABILITIES or (mobile and source in _DESKTOP_ONLY_CATALOG_SOURCES):
+        raise typed_http_error(404, 'not_found', 'notification_source_not_found',
+                               '此來源沒有移除提醒入口。', 'notification-workbench')
+    if not can_manage_reminders(principal, source):
+        raise typed_http_error(403, 'forbidden', 'notification_source_forbidden',
+                               '目前帳號沒有移除這類提醒的權限。', 'notification-workbench')
+
+
+def _dismissed_reminder_ids(source: Source) -> frozenset[str]:
+    with open_line_unit_of_work() as unit:
+        return unit.audit.list_aggregate_identities(reminder_aggregate_type(source.value), REMINDER_DISMISSED)
+
+
+def _raw_pages(source: Source, principal: AdminPrincipal) -> Iterator[NotificationPage]:
+    cursor: int | str | None = 0
+    visited: set[int | str] = set()
+    while cursor is not None:
+        if cursor in visited:
+            raise RuntimeError('notification_source_cursor_repeated')
+        visited.add(cursor)
+        page = _read_source(source, cursor, principal)
+        yield page
+        cursor = page.next_cursor
+
+
+def current_reminder_occurrence(
+    source: Source, occurrence_id: str, principal: AdminPrincipal,
+) -> tuple[str, ...] | None:
+    for page in _raw_pages(source, principal):
+        for item in page.items:
+            if item.dismissal_id != occurrence_id:
+                continue
+            recorded = _dismissed_reminder_ids(source)
+            if is_reminder_dismissed(occurrence_id, item._dismissal_member_ids, recorded):
+                return None
+            members = item._dismissal_member_ids
+            if item.failure is not None and item.failure.related_task_ids:
+                with open_line_unit_of_work() as unit:
+                    aliases = (
+                        unit.delivery_tasks.get_admin(LineDeliveryTaskId(task_id))
+                        for task_id in item.failure.related_task_ids
+                    )
+                    members += tuple(
+                        _delivery_reminder_id(task)
+                        for task in aliases if task is not None and task.status in _ATTENTION_STATUSES
+                    )
+            return tuple(member for member in members if member not in recorded)
+    return None
+
+
+def _project_reminder_page(source: Source, cursor: int | str, principal: AdminPrincipal) -> NotificationPage:
+    page = _read_source(source, cursor, principal)
+    if source not in REMINDER_MANAGEMENT_CAPABILITIES or source == Source.CUSTOMER_BINDING:
+        return page
+    if not page.items and not page.total:
+        return page
+    dismissed = _dismissed_reminder_ids(source)
+    can_manage = can_manage_reminders(principal, source)
+
+    def is_dismissed(item: Item) -> bool:
+        return is_reminder_dismissed(item.dismissal_id, item._dismissal_member_ids, dismissed)
+
+    items = [
+        item.model_copy(update={'can_dismiss': can_manage and (item.can_dismiss or item.dismissal_id is not None)})
+        for item in page.items if not is_dismissed(item)
+    ]
+    total = page.total
+    if total and dismissed:
+        pages = (page,) if cursor == 0 and page.next_cursor is None else _raw_pages(source, principal)
+        total = sum(not is_dismissed(item) for raw_page in pages for item in raw_page.items)
+    return page.model_copy(update={'items': items, 'total': total})
 
 
 def query_source(source, cursor, principal):
@@ -127,7 +232,7 @@ def query_source(source, cursor, principal):
     if source == Source.NOTIFICATION_FAILURE and isinstance(cursor, int) and cursor != 0:
         raise typed_http_error(422, 'validation', 'notification_cursor_invalid', '分頁已失效，請重新整理。', 'notification-workbench')
     try:
-        return _read_source(source, cursor, principal)
+        return _project_reminder_page(source, cursor, principal)
     except HTTPException:
         raise
     except Exception:
@@ -150,7 +255,8 @@ def _read_source(source, cursor, principal):
             _item(source, row.registration_id,
                   '非市民申請待審核' if row.registration_kind == 'non_citizen' else '服務登記待審核',
                   '已提交需求表單，請核對申請內容。', '請從原申請進入審核。',
-                  reference_id=row.registration_id, time=row.submitted_at_utc.isoformat())
+                  reference_id=row.registration_id, time=row.submitted_at_utc.isoformat(),
+                  occurrence=(row.submitted_at_utc.isoformat(),))
             for row in rows if row.status == 'pending'
         ]
         return NotificationPage(items=items, next_cursor=rows[-1].registration_id if len(rows) == SIZE else None)
@@ -159,7 +265,7 @@ def _read_source(source, cursor, principal):
             statuses=(LineReviewStatus.PENDING,), page=page, page_size=SIZE))
         total = result.total
         items = [_item(source, r.request_id.value, '身分綁定待審核', '請核對申請身分及目前綁定。',
-                       '此申請仍在原身分審核佇列。', reference_id=r.request_id.value,
+                       '此申請仍在原身分審核佇列。', reference_id=r.request_id.value, occurrence=(),
                        person={'customer':'客戶','staff':'月嫂','admin':'工會人員'}.get(r.subject_type.value if r.subject_type else '', '申請人')) for r in result.items]
     elif source in (Source.CUSTOMER_BINDING, Source.STAFF_BINDING):
         from api.routes.line_identity_management import _application
@@ -168,7 +274,7 @@ def _read_source(source, cursor, principal):
         result = _application().binding_reminders(LineIdentityCandidateQuery(role, page=page, page_size=SIZE))
         total = result.total
         if is_customer:
-            can_manage = has_required_capability(principal, str(Cap.IDENTITY_BINDING_MANAGE))
+            can_manage = can_manage_reminders(principal, source)
             for row in result.items:
                 reference_id = int(row.subject_reference)
                 case_no = row.case_no or ''
@@ -184,6 +290,7 @@ def _read_source(source, cursor, principal):
                       '尚未綁定 LINE，需透過其他方式聯絡。完成綁定，或月嫂停用、暫停、退役後，此事項自動移除。',
                       reference_id=int(row.subject_reference), case_no=row.case_no, person=row.subject_name,
                       tag='待人工提醒', recipient=row.phone,
+                      occurrence=(row.last_revocation_event_id, row.last_reactivation_event_id),
                       message='請加入工會 LINE 官方帳號並完成月嫂身分綁定。月嫂請核對姓名、身分證字號與生日。')
                 for row in result.items
             ]
@@ -191,7 +298,7 @@ def _read_source(source, cursor, principal):
         rows, next_cursor = staff_profile_change_staging().pending(cursor, SIZE)
         items = [_item(source, row['id'], '月嫂資料異動待審核', '月嫂已提出資料異動。',
                        '請核對異動前後內容。', reference_id=row['id'],
-                       person=f"月嫂 #{row['staff_id']}", expected_version=row['version']) for row in rows]
+                       person=f"月嫂 #{row['staff_id']}", expected_version=row['version'], occurrence=(row['version'],)) for row in rows]
         return NotificationPage(items=items, next_cursor=next_cursor)
     elif source == Source.IMPORT_FIELDS:
         connection = get_connection()
@@ -201,6 +308,9 @@ def _read_source(source, cursor, principal):
             items = [
                 _item(source, entry.case_no, '進件資料待修正', f'{len(entry.issues)} 項欄位問題待修正。',
                       '請至客戶名冊核對同案欄位。', case_no=entry.case_no,
+                      members=tuple(sorted({
+                          f'{issue.source}:{issue.source_generation or ""}' for issue in entry.issues
+                      })),
                       import_field_issues=[issue.as_dict() if can_skip else
                                             issue.as_dict() | {"optional_skip_review_identity": None}
                                             for issue in entry.issues])
@@ -215,7 +325,7 @@ def _read_source(source, cursor, principal):
         total = result.total
         items = [_item(source, r.pool_id, '月嫂回覆待跟進', f'{r.reminder_count} 位月嫂待跟進。',
                        '24 小時只作內部提醒，不阻擋月嫂回覆。', case_no=r.case_no, reference_id=r.pool_id,
-                       time=str(r.reminder_due_at)) for r in result.items]
+                       time=str(r.reminder_due_at), occurrence=(), members=r.information_event_ids) for r in result.items]
     elif source == Source.RECOMMENDATION:
         with open_line_unit_of_work() as unit:
             total = unit.matching_notifications.customer_recommendation_followup_count(now)
@@ -227,6 +337,7 @@ def _read_source(source, cursor, principal):
                        '7 天只作內部提醒，仍可接受配對；簽約與訂金付款可先後發生。', case_no=r.case_no,
                        tag='待簽約' if r.status=='awaiting_signing' else '待跟進',
                        can_dismiss=can_manage and r.signing_reminder_occurrence is not None,
+                       occurrence=(r.notification_occurrence,) if r.status != 'awaiting_signing' else None,
                        time=str(r.reminder_due_at or '')) for r in rows]
     elif source == Source.SERVICE_START:
         dependency = get_service_start_application()
@@ -236,7 +347,7 @@ def _read_source(source, cursor, principal):
             items = [_item(source, r.request_id, '換人交接待處理',
                            r.conflict_message or '請接續詢問意願、邀請入群及記錄交接日。',
                            '本案有尚未完成的服務中換人。', case_no=r.case_no, reference_id=r.request_id,
-                           person=r.staff_name, expected_version=r.version) for r in rows]
+                           person=r.staff_name, expected_version=r.version, occurrence=()) for r in rows]
         finally:
             # The existing dependency is a generator and owns its connection.
             dependency.close()
@@ -252,6 +363,7 @@ def _read_source(source, cursor, principal):
                                f'訂金 NT$ {p.amount_ntd:,}'+('，已核銷。' if p.settled else '，尚未核銷。'),
                                '核銷通知由原有工作自動處理；不重複核銷。' if p.settled else '寄送前由原流程重新核對繳費資訊及收件人。',
                                case_no=p.case_no, expected_version=p.obligation_version, tag='已核銷待通知' if p.settled else '待提醒',
+                               occurrence=(p.obligation_identity, p.obligation_version),
                                recipient='客戶私人聊天室', unavailable_reason=unavailable, delivery_status=r.delivery_status,
                                message='請由人員於 LINE 官方帳號聊天室使用預設訊息手動通知訂金已入帳。' if p.settled else (deposit_notification_payload(p.case_no,p.amount_ntd,p.due_date,REMINDER,'')['altText'] if p.due_date else None)))
     elif source == Source.RECEIPT:
@@ -262,6 +374,7 @@ def _read_source(source, cursor, principal):
             f'本期 NT$ {r.payment.amount_ntd:,} 已正式核銷。',
             '請由人員於 LINE 官方帳號聊天室使用預設訊息手動通知客戶後，點選「已於官方帳號發送／標記已通知」消除待辦。',
             case_no=r.payment.case_no,tag='待帳務確認',recipient='客戶私人聊天室',
+            occurrence=(r.payment.case_no,),
             unavailable_reason=r.unavailable_reason,delivery_status=r.delivery_status,
             receipt={
                 'payment_stage':r.payment.payment_stage,
@@ -275,6 +388,7 @@ def _read_source(source, cursor, principal):
         total = result.total
         items = [_item(source, r.case_no, '訂金已付，尚未建群', '請建立並綁定本案案件群組。',
                        '訂金正式核銷且尚無案件群組；不以簽約完成為門檻。', case_no=r.case_no,
+                       occurrence=(r.settlement_identity, r.last_release_event_id),
                        message=f'在案件群組輸入：\n綁定訂單 {r.case_no} 邀請網址\n\n貼上完整邀請網址，各項可用空白或換行。\n綁定成功後輸入：發送邀請') for r in result.items]
     elif source == Source.OVERDUE:
         rows, total = get_payment_overdue_reminders().list(page, SIZE)
@@ -284,7 +398,7 @@ def _read_source(source, cursor, principal):
                        '各期獨立判斷；寄送前重新核對本期金額、到期日及對象。', case_no=r.payment.case_no,
                        recipient=r.recipient_label, message=payment_text(r.payment), payment=asdict(r.payment),
                        unavailable_reason=r.unavailable_reason, delivery_status=r.last_reminder.status if r.last_reminder else None,
-                       time=str(r.payment.due_date)) for r in rows]
+                       time=str(r.payment.due_date), occurrence=(r.payment.obligation_event_id,)) for r in rows]
     elif source == Source.DELIVERY:
         return _delivery_notifications(LineDeliveryAdminQuery(statuses=_ATTENTION_STATUSES, page=page, page_size=SIZE), principal)
     elif source == Source.RUNTIME:
@@ -334,8 +448,19 @@ def _delivery_notifications(query: LineDeliveryAdminQuery, principal: AdminPrinc
         replace(query, latest_group_invitation_per_recipient=True), admin_actor_context(principal),
     )
     current_statuses: dict[int, str] = {}
+    workbench = query.statuses == _ATTENTION_STATUSES
+    dismissed_failures = _dismissed_reminder_ids(Source.NOTIFICATION_FAILURE) if workbench and result.items else frozenset()
+    dismissed_aliases = {
+        row.task_id.value for row in result.items
+        if dismissed_failures and _delivery_reminder_id(row) in dismissed_failures
+    }
     with open_line_unit_of_work() as unit:
-        unresolved = set(unit.notification_rules.unresolved_delivery_task_ids(tuple(row.task_id.value for row in result.items)))
+        task_ids = tuple(row.task_id.value for row in result.items)
+        if dismissed_aliases:
+            unresolved = set(unit.notification_rules.unresolved_delivery_task_ids(task_ids,
+                dismisses_failure=_dismissed_failure_in_current_scope(unit, dismissed_failures, dismissed_aliases)))
+        else:
+            unresolved = set(unit.notification_rules.unresolved_delivery_task_ids(task_ids))
         for row in result.items:
             task_id = row.task_id.value
             if task_id not in unresolved:
@@ -396,12 +521,23 @@ def _delivery_notifications(query: LineDeliveryAdminQuery, principal: AdminPrinc
             '請核對通知是否仍適用及目前可執行的操作。',
             case_no=case_no, work_area=work_area, reference_id=row.task_id.value,
             delivery_status=status, time=str(row.updated_at),
+            occurrence=_delivery_occurrence(row) if workbench else None,
         ))
     return NotificationPage(
         items=items,
         total=0 if result.total == 0 else None,
         next_cursor=query.page if query.page * query.page_size < result.total else None,
     )
+
+
+def _delivery_occurrence(row: LineDeliveryAdminRecord) -> tuple[int, str | None]:
+    # A manual retry resets the attempt count and assigns a new scheduled time.
+    scheduled_at = getattr(row, 'scheduled_at', None)
+    return getattr(row, 'completed_attempts', 0), scheduled_at.isoformat() if scheduled_at is not None else None
+
+
+def _delivery_reminder_id(row: LineDeliveryAdminRecord) -> str:
+    return reminder_occurrence_id(Source.DELIVERY.value, str(row.task_id.value), _delivery_occurrence(row))
 
 
 @router.get(
@@ -520,9 +656,40 @@ def _failure_item(
         Source.NOTIFICATION_FAILURE, projection.issue_key, 'LINE 通知建立異常', summary,
         '補好設定後仍需核對原通知；補送完成或原通知不再適用後才移除。',
         case_no=current.case_no, time=str(projection.last_verified_at),
+        occurrence=(projection.episode_started_at.isoformat(),),
+        members=tuple(f'{projection.episode_started_at.isoformat()}:{source_id}'
+                      for source_id in sorted(current.unresolved_source_ids)),
         failure={'issue_key': projection.issue_key, 'notification_reason': current.notification_reason.value,
                  'related_task_ids': list(current.related_task_ids)},
     )
+
+
+def _dismissed_failure_in_current_scope(
+    unit: LineUnitOfWorkPort, dismissed: frozenset[str], dismissed_aliases: set[int],
+) -> Callable[[LineNotificationFailureCurrentFactReadback, int, int], bool]:
+    checked: dict[tuple[str, LineNotificationFailureReason], set[int]] = {}
+
+    def matches(current: LineNotificationFailureCurrentFactReadback, original_source_id: int, task_id: int) -> bool:
+        if task_id not in dismissed_aliases:
+            return False
+        scope_key = (current.case_no, current.notification_reason)
+        if scope_key not in checked:
+            scope = build_line_notification_failure_recheck_intent(current, cause_identity='workbench-query').scope
+            matching = (
+                projection for projection in unit.anomaly_rechecks.list_current(scope)
+                if projection.candidate.definition_code == 'LINE-006'
+                and projection.candidate.subject_identity == {
+                    'case_no': current.case_no, 'notification_reason': current.notification_reason.value,
+                }
+            )
+            checked[scope_key] = {
+                source_id for projection in matching for source_id in current.unresolved_source_ids
+                if reminder_member_id(Source.NOTIFICATION_FAILURE.value, projection.issue_key,
+                    f'{projection.episode_started_at.isoformat()}:{source_id}') in dismissed
+            }
+        return original_source_id in checked[scope_key]
+
+    return matches
 
 
 def _case_notification_failures(case_no: str) -> list[Item]:

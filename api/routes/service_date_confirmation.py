@@ -553,6 +553,10 @@ def _raise_value_error(
         category = ErrorCategory.CONFLICT
         status_code = 409
         message = "月嫂檔期衝突，無法儲存班表。請核對月嫂的檔期並調整服務日期。"
+    elif code == "historical_service_date_adjustment_blocked":
+        category = ErrorCategory.DOMAIN_BLOCKED
+        status_code = 409
+        message = "歷史案件的正式班表請從原案的多月嫂排班核對或更正。"
     elif "stale" in code or "conflict" in code:
         category = ErrorCategory.CONFLICT
         status_code = 409

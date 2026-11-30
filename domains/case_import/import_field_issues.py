@@ -24,9 +24,12 @@ class ImportFieldIssue:
     message: str
 
     optional_skip_review_identity: str | None = None
+    source_generation: str | None = None
 
     def as_dict(self) -> dict[str, str | None]:
-        return asdict(self)
+        value = asdict(self)
+        del value['source_generation']
+        return value
 
 
 BECLASS_FIELD_TARGETS = {
@@ -96,4 +99,5 @@ def current_hcm_field_issue(label: str, code: str, *, review_identity: str | Non
     owner, field = HCM_FIELD_TARGETS.get(label, ("client_profile", label))
     return ImportFieldIssue("hcm", owner, field, label, code,
                             f"{label}尚未完成，請核對此欄位。",
-                            review_identity if hcm_notification_can_skip(label) else None)
+                            review_identity if hcm_notification_can_skip(label) else None,
+                            review_identity)

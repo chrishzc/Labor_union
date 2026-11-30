@@ -5,6 +5,7 @@ Description: 驗證歷史狀態、nullable日期、六欄工作簿、唯一案�
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 from types import SimpleNamespace
 
@@ -18,6 +19,7 @@ from domains.orders.historical_adoption import (
     HistoricalOrderResult,
     HistoricalOrderSourceFacts,
     HistoricalOrderSourceStatus,
+    HistoricalOrderStartCorrectionSource,
     build_historical_order_candidate,
 )
 from domains.orders.actual_start import calculate_service_dates
@@ -486,6 +488,67 @@ def test_clean_cancelled_source_does_not_overwrite_confirmed_zero_service():
     assert candidate.after_status is current.status
     assert not candidate.mutates_order
     assert candidate.issue_codes == ()
+
+
+def test_reimport_preserves_corrected_order_start_and_reviews_new_source_date(tmp_path):
+    source_start = date(2026, 8, 3)
+    corrected_start = date(2026, 8, 1)
+    end = date(2026, 8, 10)
+    headers = ["客戶姓名", "案件編號", "開始日期", "結束日期", "狀態", "月嫂姓名"]
+    path = _workbook(tmp_path, headers, ["客戶甲", "CASE-1", source_start, end, 1, "月嫂甲"])
+    original = load_historical_order_workbook(path).rows[0]
+    current = replace(
+        _current(OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED, actual_start=corrected_start, actual_end=end),
+        start_correction_source=HistoricalOrderStartCorrectionSource(original.source_fingerprint, source_start),
+    )
+
+    class CorrectedRepository(_Repository):
+        def load_order(self, case_no, client_name, *, for_update):
+            return current
+
+        def active_assignments(self, case_no, *, for_update):
+            return ({"id": 11, "staff_id": 11, "status": "completed", "assigned_start_date": source_start,
+                     "assigned_end_date": end},)
+
+        def has_current_adoption(self, preview):
+            assert preview.preserves_corrected_start
+            return preview.source_fingerprint == original.source_fingerprint
+
+        def synchronize_completed_payroll(self, case_no):
+            return {"action": "skipped", "reason": "already_synced"}
+
+        def persist(self, request, preview, assignment_ids):
+            assert assignment_ids == ()
+            assert preview.date_patch == ()
+            assert preview.resulting_version == current.lifecycle_version
+            self.persist_count += 1
+            return HistoricalOrderAdoptionReceipt(
+                preview.outcome, preview.case_no, preview.resulting_version, 0,
+                "review-reference", False, preview.fingerprint,
+            )
+
+    repository = CorrectedRepository(original)
+    workflow = HistoricalOrderAdoptionWorkflow(repository, _UnitOfWork, _SchedulingHistoricalAssignment())
+    preview = workflow.preview(original)
+    saved = workflow.apply(HistoricalOrderAdoptionRequest(
+        original, preview.fingerprint, "historical-order-row:corrected-original",
+        "test-operator", "historical workbook", "historical-reimport", workbook_import=True,
+    ))
+    assert saved.outcome is HistoricalOrderOutcome.ADOPTED
+    assert saved.unchanged
+    assert preview.date_patch == ()
+    assert repository.persist_count == 0
+
+    path = _workbook(tmp_path, headers, ["客戶甲", "CASE-1", date(2026, 8, 5), end, 1, "月嫂甲"])
+    changed = load_historical_order_workbook(path).rows[0]
+    conflict = workflow.preview(changed)
+    reviewed = workflow.apply(HistoricalOrderAdoptionRequest(
+        changed, conflict.fingerprint, "historical-order-row:corrected-conflict",
+        "test-operator", "historical workbook", "historical-reimport", workbook_import=True,
+    ))
+    assert reviewed.outcome is HistoricalOrderOutcome.REVIEW_REQUIRED
+    assert conflict.issue_codes == ("historical_order_corrected_start_date_conflict",)
+    assert repository.persist_count == 1
 
 
 def test_repository_skips_lifecycle_write_for_unchanged_adoption_preview():

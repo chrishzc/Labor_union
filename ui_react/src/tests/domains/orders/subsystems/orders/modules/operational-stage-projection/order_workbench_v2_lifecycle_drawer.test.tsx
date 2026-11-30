@@ -314,4 +314,32 @@ describe('Beta Drawer 受控操作整合與跨支線回讀', () => {
     fireEvent.click(screen.getByRole('button', { name: '返回案件處理' }));
     expect(screen.queryByRole('button', { name: '重開訂單' })).not.toBeInTheDocument();
   });
+
+  it('待服務且實際開始日尚未到達時不顯示服務中換人，保留服務前更換月嫂入口', async () => {
+    const timeline = page();
+    timeline.items[0]!.lifecycle_status = '訂單成立';
+    timeline.items[0]!.current_core_stage_code = 'confirmed_service_dates';
+    mocks.core.mockResolvedValue(timeline);
+    mocks.detail.mockResolvedValue({
+      case_no: CASE, client_name: '測試客戶', client_id: 1,
+      order_status: '訂單成立', identity_status: null, actual_start_date: '2099-12-17',
+    });
+    mocks.assignment.mockResolvedValue({
+      case_no: CASE,
+      service_started: false,
+      assignments: [{
+        assignment_id: 124, candidate_key: null, staff_id: 7, sequence: 1,
+        assigned_start_date: '2099-12-17', assigned_end_date: '2100-01-08',
+        official_service_dates: ['2099-12-17'], actual_hours: null, lineage_source_assignment_ids: [],
+      }],
+    });
+
+    render(<OrderWorkbenchV2Drawer caseNo={CASE} branchType="normal" onClose={vi.fn()} />);
+
+    const replaceBeforeService = await screen.findByRole('button', { name: '服務前更換月嫂 →' });
+    expect(replaceBeforeService).toBeVisible();
+    const related = within(screen.getByRole('region', { name: '服務安排相關操作' }));
+    expect(related.queryByText('服務中換人', { selector: 'summary' })).not.toBeInTheDocument();
+    expect(related.queryByRole('link', { name: /服務中換人/ })).not.toBeInTheDocument();
+  });
 });

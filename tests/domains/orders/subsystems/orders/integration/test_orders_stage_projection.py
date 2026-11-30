@@ -1089,3 +1089,31 @@ def test_mysql_repository_uses_one_bounded_select_and_never_commits() -> None:
     assert "FROM case_architecture_bootstrap_events" in connection.last_cursor.sql
     assert "LIMIT %s" in connection.last_cursor.sql
     assert not hasattr(connection, "commit")
+
+
+def test_in_service_without_completion_receipt_marks_completion_pending_not_missing() -> None:
+    in_service_row = _row()
+    in_service_row.update({
+        "lifecycle_status": "服務中",
+        "service_completion_identity": None,
+        "service_completed_at": None,
+    })
+    completed_row = _row("CASE-COMPLETED-MISSING")
+    completed_row.update({
+        "lifecycle_status": "訂單完成",
+        "service_completion_identity": None,
+        "service_completed_at": None,
+    })
+
+    items = OrderStageProjectionQueryService(
+        _Repository((in_service_row, completed_row)),
+        BUSINESS_CLOCK,
+    ).query(StageProjectionQuery(50)).items
+
+    in_service_completion = items[0].stages[6].settlement[0]
+    assert in_service_completion.status == "not_started"
+    assert in_service_completion.availability_reason is None
+
+    completed_missing = items[1].stages[6].settlement[0]
+    assert completed_missing.status == "unavailable"
+    assert completed_missing.availability_reason == "service_completion_projection_missing"

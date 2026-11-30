@@ -46,6 +46,26 @@ describe('通知事項實際接線',()=>{
     expect(window.location.hash).toBe('#clients?case=CASE-1&field=email&from=workbench');
     expect(send).not.toHaveBeenCalled();
   });
+  it('移除歷史案件的進件提醒後讀回清單，保留另一案的欄位待辦', async () => {
+    const historical = {...importTodo('CASE-HISTORY'), can_dismiss: true, dismissal_id: `rd_${'a'.repeat(64)}`};
+    const other = importTodo('CASE-OTHER');
+    vi.mocked(client.catalog).mockResolvedValue([importSource]);
+    vi.mocked(client.list).mockResolvedValue({items: [historical, other], total: 2, next_cursor: null});
+    vi.spyOn(sessionClient, 'getToken').mockReturnValue('synthetic');
+    const post = vi.spyOn(transport, 'post').mockImplementation(async () => {
+      vi.mocked(client.list).mockResolvedValue({items: [other], total: 1, next_cursor: null});
+      return {data: {dismissed: true, replayed: false}};
+    });
+
+    render(<NotificationTasksPage />);
+    fireEvent.click(await screen.findByRole('button', {name: /CASE-HISTORY/}));
+    fireEvent.click(screen.getByRole('button', {name: '移除提醒'}));
+    await waitFor(() => expect(screen.queryByRole('button', {name: /CASE-HISTORY/})).not.toBeInTheDocument());
+    expect(screen.getByRole('button', {name: /CASE-OTHER/})).toBeInTheDocument();
+    expect(post).toHaveBeenCalledExactlyOnceWith('/api/v1/line/notification-task-actions/reminders/dismiss', {
+      source: 'import_fields', item_id: historical.dismissal_id, idempotency_key: expect.any(String),
+    }, expect.objectContaining({token: 'synthetic'}));
+  });
   it('選填 email 略過須確認，成功讀回後仍保留必修欄位', async () => {
     vi.mocked(client.catalog).mockResolvedValue([importSource]);
     const task = importTodo('CASE-1');

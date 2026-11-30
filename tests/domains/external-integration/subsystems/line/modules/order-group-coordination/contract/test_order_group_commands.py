@@ -3,6 +3,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from types import SimpleNamespace as NS
+from typing import Literal
 
 import pytest
 
@@ -16,6 +17,7 @@ from subsystems.line.order_group_application import LineOrderGroupApplication
 from subsystems.line.order_group_contracts import (
     GroupBindingPreviousReply,
     GroupBindingReplyStage,
+    LineOrderGroupAudienceNotReady,
     LineOrderGroupInvitationSettings,
     OrderLineAudience,
     group_binding_reply_key_prefix,
@@ -136,7 +138,7 @@ def guided_message(uow, text, seconds, *, group='C-group', sender='U-admin', inl
 def test_guided_binding_replies_at_each_step_then_queues_private_invitations_once(start_command: str) -> None:
     uow = Uow()
     assert guided_message(uow, start_command, 1)
-    case_prompt = '請輸入案件標號。'
+    case_prompt = '請輸入案件編號。'
     assert replies(uow) == [case_prompt]
     assert uow.order_groups.settings is None and invitations(uow) == []
     assert guided_message(uow, CASE, 3, inline=False)
@@ -157,6 +159,35 @@ def test_guided_binding_replies_at_each_step_then_queues_private_invitations_onc
     assert not guided_message(uow, URL, 5)
     assert not guided_message(uow, URL, 6)
     assert len(invitations(uow)) == 2
+
+
+@pytest.mark.parametrize(
+    ('affected_side', 'expected_reply'),
+    [
+        ('customer', '本案媽媽的 LINE 綁定未通過核對。請到後台「身分綁定」確認。'),
+        ('staff', '本案沒有通過 LINE 綁定核對的指派月嫂。請到後台確認本案的月嫂指派及「身分綁定」。'),
+        ('both', '本案媽媽的 LINE 綁定未通過核對，也沒有通過核對的指派月嫂。請到後台確認月嫂指派及雙方的「身分綁定」。'),
+    ],
+)
+def test_guided_case_number_replies_with_the_side_that_failed_binding_verification(
+    affected_side: Literal['customer', 'staff', 'both'], expected_reply: str,
+) -> None:
+    uow = Uow()
+
+    def reject(_case_no: str) -> OrderLineAudience:
+        raise LineOrderGroupAudienceNotReady(affected_side)
+
+    uow.order_audiences.get = reject
+    assert guided_message(uow, '綁定訂單', 1)
+    assert guided_message(uow, CASE, 3)
+    assert replies(uow) == ['請輸入案件編號。', expected_reply]
+    assert all(request.source_aggregate_type == REPLY_ONLY_WEBHOOK_SOURCE
+               for request in uow.delivery_tasks.requests.values())
+    assert uow.order_groups.settings is None and not uow.audits and not invitations(uow)
+
+    uow.order_audiences.get = lambda _case_no: uow.audience
+    assert guided_message(uow, CASE, 5)
+    assert replies(uow)[-1].startswith('請輸入邀請連結。')
 
 
 def test_guided_binding_ignores_other_sources_and_expired_messages_and_retries_invalid_url():
@@ -273,12 +304,16 @@ def test_setup_and_invite_keep_staff_payment_and_current_identity_gates(text, ga
     if gate == 'unauthorized':
         uow.admins.get_linked_admin = lambda _: None
     else:
-        def reject(_): raise RuntimeError('settled_deposit_required_for_line_group' if gate == 'unpaid' else 'order_line_audience_not_ready')
+        def reject(_case_no: str) -> OrderLineAudience:
+            if gate == 'unpaid':
+                raise RuntimeError('settled_deposit_required_for_line_group')
+            raise LineOrderGroupAudienceNotReady('customer')
+
         uow.order_audiences.get = reject
     if text == '發送邀請':
         uow.order_groups.bind(NS(case_no=CASE, group_id=LineGroupId('C-group'), expected_version=ExpectedVersion(0)))
     command(uow, text)
-    assert any(word in replies(uow)[0] for word in ('工會人員','尚未確認入帳','尚未完成 LINE 綁定'))
+    assert any(word in replies(uow)[0] for word in ('工會人員','尚未確認入帳','媽媽的 LINE 綁定未通過核對'))
     assert not invitations(uow) and not uow.order_groups.relays
 
 
@@ -291,7 +326,7 @@ def test_unexpected_save_failure_reaches_outer_rollback_and_never_acknowledges_s
     assert not replies(uow) and not invitations(uow)
 
 
-@pytest.mark.parametrize('change', ['none','url','group','recipient','unpaid','cancelled','legacy'])
+@pytest.mark.parametrize('change', ['none','url','group','recipient','unpaid','cancelled','identity','legacy'])
 def test_worker_rechecks_saved_configuration_and_eligibility_before_provider(change):
     uow = Uow()
     command(uow, f'綁定訂單 {CASE} {URL}')
@@ -304,6 +339,11 @@ def test_worker_rechecks_saved_configuration_and_eligibility_before_provider(cha
     if change in ('unpaid','cancelled'):
         def reject(_): raise RuntimeError('settled_deposit_required_for_line_group' if change == 'unpaid' else 'cancelled_order_cannot_bind_line_group')
         uow.order_audiences.get = reject
+    if change == 'identity':
+        def reject_identity(_case_no: str) -> OrderLineAudience:
+            raise LineOrderGroupAudienceNotReady('staff')
+
+        uow.order_audiences.get = reject_identity
     if change == 'legacy': request = replace(request, source_aggregate_identity=CASE+':legacy')
     lease = LineDeliveryLease(LineDeliveryTaskId(1), 'test', NOW, NOW+timedelta(seconds=60))
     task = NS(task_id=LineDeliveryTaskId(1), request=request, lease=lease)
