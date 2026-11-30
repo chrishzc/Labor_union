@@ -78,6 +78,17 @@ class SubsidyConfirmationPreflight:
 
 
 @dataclass(frozen=True, slots=True)
+class SubsidyClientObligationSelection:
+    review_row_identity: str
+    case_no: str
+    original_client_obligation_identity: str
+
+    def __post_init__(self) -> None:
+        for value in (self.review_row_identity, self.case_no, self.original_client_obligation_identity):
+            require_canonical_text(value, "subsidy review identity", _IDENTITY_MAXIMUM_LENGTH)
+
+
+@dataclass(frozen=True, slots=True)
 class CanonicalFinanceImportRow:
     row_identity: str
     canonical_fact_version: int
@@ -96,6 +107,7 @@ class CanonicalFinanceImportRow:
     subsidy_preflight: SubsidyConfirmationPreflight | None = None
     staff_subsidy_cases: tuple[StaffSubsidyCaseCandidate, ...] | None = None
     selected_staff_subsidy_case: str | None = None
+    subsidy_client_obligation_selection: SubsidyClientObligationSelection | None = None
 
     def __post_init__(self) -> None:
         _validate_row_identity(self)
@@ -428,6 +440,8 @@ def _row_payload(row):
         ]
     if row.selected_staff_subsidy_case is not None:
         payload["selected_staff_subsidy_case"] = row.selected_staff_subsidy_case
+    if row.subsidy_client_obligation_selection is not None:
+        payload["subsidy_client_obligation_selection"] = asdict(row.subsidy_client_obligation_selection)
     if row.pending_reason is not None:
         payload["pending_reason"] = row.pending_reason
     return payload

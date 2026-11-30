@@ -29,7 +29,9 @@ def finance_import_batch_apply_handler(payload: dict[str, Any]) -> tuple[dict[st
     from infrastructure.mysql.mysql_adapter import get_connection
     from shared_kernel.fingerprints import PreviewFingerprint
     from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
-    from subsystems.finance_import.import_workflow import FinanceImportApplyRequest, FinanceImportWorkflowError
+    from subsystems.finance_import.import_workflow import (
+        FinanceImportApplyRequest, FinanceImportWorkflowError, SubsidyClientObligationSelection,
+    )
 
     connection = get_connection()
     try:
@@ -48,6 +50,8 @@ def finance_import_batch_apply_handler(payload: dict[str, Any]) -> tuple[dict[st
             tuple(sorted(payload.get("staff_subsidy_selections", {}).items())),
             payload.get("automatic", False),
             payload.get("review_row_identity"),
+            SubsidyClientObligationSelection(**payload["subsidy_client_obligation_selection"])
+            if "subsidy_client_obligation_selection" in payload else None,
         )
         receipt = _materialize(application.apply_batch(request))
         reference = "finance_import_batch:" + receipt["batch_identity"]

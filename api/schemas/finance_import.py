@@ -349,11 +349,18 @@ class CaseAccountingView(_StrictModel):
     cancellation_settlement: CaseCancellationSettlementView | None = None
 
 
+class SubsidyClientObligationSelectionBody(_StrictModel):
+    review_row_identity: str = Field(min_length=1, max_length=191, pattern=r"^\S(?:.*\S)?$")
+    case_no: str = Field(min_length=1, max_length=191, pattern=r"^\S(?:.*\S)?$")
+    original_client_obligation_identity: str = Field(min_length=1, max_length=191, pattern=r"^\S(?:.*\S)?$")
+
+
 class FinanceImportBatchPreviewBody(_StrictModel):
     batch_identity: str = Field(min_length=1, max_length=191)
     staff_subsidy_selections: dict[str, str] = Field(default_factory=dict)
     automatic: bool = False
     review_row_identity: str | None = Field(default=None, min_length=1, max_length=191)
+    subsidy_client_obligation_selection: SubsidyClientObligationSelectionBody | None = None
 
 
 class FinanceImportBatchSummaryView(_StrictModel):

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from collections import Counter
 from enum import StrEnum
 import re
@@ -10,7 +10,7 @@ from typing import Callable, Protocol
 
 from domains.finance_import.planning import (
     CanonicalFinanceImportRow, ClientReceiptReviewDiagnostic, FinanceClassificationType, FinanceImportBatchFacts, FinanceImportDisposition, FinanceImportPlan,
-    build_finance_import_plan, defer_conflicting_subsidy_schemes, defer_overlapping_client_receipts,
+    SubsidyClientObligationSelection, build_finance_import_plan, defer_conflicting_subsidy_schemes, defer_overlapping_client_receipts,
     defer_overlapping_outgoing_payments,
 )
 from domains.finance_import.transaction_classifier import TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON
@@ -39,6 +39,7 @@ class FinanceImportApplyRequest:
     staff_subsidy_selections: tuple[tuple[str, str], ...] = ()
     automatic: bool = False
     review_row_identity: str | None = None
+    subsidy_client_obligation_selection: SubsidyClientObligationSelection | None = None
 
     def __post_init__(self):
         require_canonical_text(self.batch_identity, "finance import batch identity", _IDENTITY_MAXIMUM_LENGTH)
@@ -94,6 +95,7 @@ class FinanceImportRepository(Protocol):
 
 class FinanceImportFormalPostingPort(Protocol):
     def resolve(self, candidate: CanonicalFinanceImportRow) -> CanonicalFinanceImportRow: ...
+    def validate_subsidy_client_obligation(self, case_no: str, obligation_identity: str) -> bool: ...
     def resolve_pending_government(self, candidate: CanonicalFinanceImportRow) -> CanonicalFinanceImportRow: ...
     def post(self, candidate: CanonicalFinanceImportRow) -> FinanceImportDispatchResult: ...
 
@@ -126,8 +128,8 @@ class FinanceImportWorkflow:
             if result == "paired":
                 unit_of_work.commit()
             return result
-    def preview(self, batch_identity: str, correlation_id: CorrelationId, staff_subsidy_selections=(), automatic=False, review_row_identity=None) -> FinanceImportPlan:
-        try: return self._build_resolved_plan(self._repository.load(batch_identity, for_update=False), staff_subsidy_selections, automatic, review_row_identity)
+    def preview(self, batch_identity: str, correlation_id: CorrelationId, staff_subsidy_selections=(), automatic=False, review_row_identity=None, subsidy_client_obligation_selection=None) -> FinanceImportPlan:
+        try: return self._build_resolved_plan(self._repository.load(batch_identity, for_update=False), staff_subsidy_selections, automatic, review_row_identity, subsidy_client_obligation_selection)
         except FinanceImportWorkflowError: raise
         except FinanceImportRepositoryUnavailable as error: raise _preview_transaction_error(correlation_id, error) from error
         except ValueError as error: raise _validation_error(correlation_id, str(error)) from error
@@ -221,16 +223,22 @@ class FinanceImportWorkflow:
     def _fresh_plan(self, request, facts):
         _validate_batch_version(request, facts)
         try:
-            plan = self._build_resolved_plan(facts, request.staff_subsidy_selections, request.automatic, request.review_row_identity)
+            plan = self._build_resolved_plan(facts, request.staff_subsidy_selections, request.automatic, request.review_row_identity, request.subsidy_client_obligation_selection)
         except ValueError as error:
-            if str(error) not in {"staff_subsidy_case_selection_invalid", "finance_import_review_row_invalid"}:
+            if str(error) not in {"staff_subsidy_case_selection_invalid", "finance_import_review_row_invalid", "subsidy_client_obligation_selection_invalid"}:
                 raise
             raise _stale_error(request, facts.batch_version) from error
         _validate_plan_is_applicable(request, plan)
         if plan.fingerprint != request.preview_fingerprint: raise _stale_error(request, facts.batch_version)
         return plan
-    def _build_resolved_plan(self, facts, staff_subsidy_selections=(), automatic=False, review_row_identity=None):
+    def _build_resolved_plan(self, facts, staff_subsidy_selections=(), automatic=False, review_row_identity=None, subsidy_client_obligation_selection=None):
         selections = dict(staff_subsidy_selections)
+        proof = subsidy_client_obligation_selection
+        if proof is not None and (
+            automatic or proof.review_row_identity != review_row_identity
+            or staff_subsidy_selections != ((proof.review_row_identity, proof.case_no),)
+        ):
+            raise ValueError("subsidy_client_obligation_selection_invalid")
         if review_row_identity is not None:
             if review_row_identity not in {row.row_identity for row in facts.rows} or selections.keys() - {review_row_identity}:
                 raise ValueError("finance_import_review_row_invalid")
@@ -256,7 +264,21 @@ class FinanceImportWorkflow:
                 continue
             if row.row_identity in selections:
                 row = replace(row, selected_staff_subsidy_case=selections[row.row_identity])
-            resolved_rows.append(self._posting_port.resolve(row))
+            resolved = self._posting_port.resolve(row)
+            if proof is not None:
+                preflight = resolved.subsidy_preflight
+                if (
+                    row.classification_type is not FinanceClassificationType.STAFF_PAYOUT
+                    or resolved.classification_type is not FinanceClassificationType.STAFF_PAYOUT
+                    or preflight is None or preflight.scheme != "split" or preflight.case_no != proof.case_no
+                    or preflight.confirmation_only or preflight.blocker is not None
+                    or not self._posting_port.validate_subsidy_client_obligation(
+                        proof.case_no, proof.original_client_obligation_identity
+                    )
+                ):
+                    raise ValueError("subsidy_client_obligation_selection_invalid")
+                resolved = replace(resolved, subsidy_client_obligation_selection=proof)
+            resolved_rows.append(resolved)
         resolved_rows = tuple(resolved_rows)
         if automatic:
             resolved_rows = tuple(
@@ -279,6 +301,9 @@ class FinanceImportWorkflow:
             )
         )
     def _dispatch(self, plan, request):
+        if request.subsidy_client_obligation_selection is not None:
+            # Remove this guard only when the owning coordinator handles the selection atomically.
+            raise _dispatch_error(request, "subsidy_client_obligation_not_enabled", ())
         results = tuple(self._posting_port.post(row) for row in plan.dispatchable_rows); _validate_dispatch_results(plan, results, request); return results
     def _persist(self, request, plan, results, command_fingerprint, receipt):
         self._repository.append_dispatch_audit(plan, results); self._repository.append_outbox(plan, results)
@@ -334,6 +359,8 @@ def _command_fingerprint(request):
         payload["review_row_identity"] = request.review_row_identity
     if request.staff_subsidy_selections:
         payload["staff_subsidy_selections"] = dict(request.staff_subsidy_selections)
+    if request.subsidy_client_obligation_selection is not None:
+        payload["subsidy_client_obligation_selection"] = asdict(request.subsidy_client_obligation_selection)
     return fingerprint_payload(payload)
 def _stale_error(request, current_version): return _workflow_error(request.correlation_id, ErrorCategory.CONFLICT, "stale_preview", "Finance Import facts changed after Preview.", current_version=current_version)
 def _dispatch_error(request, code, row_blockers): return _workflow_error(request.correlation_id, ErrorCategory.DOMAIN_BLOCKED, code, "Owning Finance Domain rejected the proposed dispatch.", blockers=(code, *row_blockers))

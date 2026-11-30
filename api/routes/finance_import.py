@@ -5,7 +5,7 @@ Description: 提供Finance Import唯讀批次查詢與受控匯入命令端點�
 
 from __future__ import annotations
 
-from dataclasses import fields, is_dataclass
+from dataclasses import asdict, fields, is_dataclass
 from datetime import date, datetime
 from enum import Enum
 from pathlib import Path
@@ -93,6 +93,7 @@ from subsystems.finance_import.correction_workflow import (
 )
 from subsystems.finance_import.import_workflow import (
     FinanceImportApplyRequest,
+    SubsidyClientObligationSelection,
     FinanceImportWorkflowError,
     PendingReconciliationRequest,
 )
@@ -591,6 +592,12 @@ def preview_finance_import_batch(
     correlation = CorrelationId(correlation_id)
     return _call_endpoint(
         lambda: _plan_payload(
+            application.preview_batch(
+                body.batch_identity.strip(), correlation, tuple(sorted(body.staff_subsidy_selections.items())),
+                body.automatic, body.review_row_identity,
+                SubsidyClientObligationSelection(**body.subsidy_client_obligation_selection.model_dump()),
+            )
+            if body.subsidy_client_obligation_selection is not None else
             application.preview_batch(body.batch_identity.strip(), correlation, tuple(sorted(body.staff_subsidy_selections.items())), body.automatic, body.review_row_identity)
             if body.automatic or body.review_row_identity else application.preview_batch(body.batch_identity.strip(), correlation, tuple(sorted(body.staff_subsidy_selections.items())))
             if body.staff_subsidy_selections else application.preview_batch(body.batch_identity.strip(), correlation)
@@ -666,6 +673,8 @@ def _historical_reprocess_apply_job_command(job_id, request) -> DurableJobComman
         command_type="finance_import_historical_reprocess_apply",
         command_version=1,
         payload={
+            **({"subsidy_client_obligation_selection": asdict(request.subsidy_client_obligation_selection)}
+               if request.subsidy_client_obligation_selection is not None else {}),
             "batch_identity": request.batch_identity,
             "expected_batch_version": request.expected_batch_version.value,
             "preview_fingerprint": request.preview_fingerprint.value,
@@ -742,6 +751,8 @@ def apply_finance_import_batch(
         tuple(sorted(body.staff_subsidy_selections.items())),
         body.automatic,
         body.review_row_identity,
+        SubsidyClientObligationSelection(**body.subsidy_client_obligation_selection.model_dump())
+        if body.subsidy_client_obligation_selection is not None else None,
     )
     
     return _durable_acceptance(
@@ -762,6 +773,8 @@ def _batch_apply_job_command(job_id, request) -> DurableJobCommand:
             **({"staff_subsidy_selections": dict(request.staff_subsidy_selections)} if request.staff_subsidy_selections else {}),
             **({"automatic": True} if request.automatic else {}),
             **({"review_row_identity": request.review_row_identity} if request.review_row_identity else {}),
+            **({"subsidy_client_obligation_selection": asdict(request.subsidy_client_obligation_selection)}
+               if request.subsidy_client_obligation_selection is not None else {}),
             "batch_identity": request.batch_identity,
             "expected_batch_version": request.expected_batch_version.value,
             "preview_fingerprint": request.preview_fingerprint.value,
