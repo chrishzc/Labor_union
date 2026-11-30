@@ -2827,3 +2827,87 @@ def test_historical_accounting_completed_birth_forward_reverse_uses_bound_policy
             assert historical_completed_immutable_snapshot(case_no) == immutable
     finally:
         connection.close()
+
+
+def test_historical_accounting_subsidy_coverage_receipts_keep_exact_lineage_and_outer_rollback(database):
+    from dataclasses import replace
+
+    from infrastructure.mysql.client_subsidy_coverage_receipt_repository import (
+        CoverageReceiptPayload,
+        CoverageReceiptReversal,
+        CoverageReceiptTarget,
+        MySqlClientSubsidyCoverageReceipts,
+        SubsidyCoverageReceiptConflict,
+    )
+
+    case_no = "COVER-" + uuid4().hex[:12]
+    other_case = "COVER-" + uuid4().hex[:12]
+    for case in (case_no, other_case):
+        seed_case(case)
+
+    payload = CoverageReceiptPayload(
+        case_no=case_no,
+        payout_allocation_id=123,
+        government_period_receipt_id=456,
+        targets=(CoverageReceiptTarget("fixture:second", 2000), CoverageReceiptTarget("fixture:first", 10000)),
+        actor="fixture-operator",
+        reason="fixture verified exact owner allocation",
+    )
+    metadata = {"preview_fingerprint": "a" * 64, "resulting_account_version": 1}
+    connection = mysql_adapter.get_connection()
+    try:
+        adapter = MySqlClientSubsidyCoverageReceipts(connection)
+        assert adapter.load(case_no, 123) is None
+        original = adapter.record(payload, **metadata)
+        assert adapter.load(case_no, 123) == original
+        assert adapter.record(replace(payload, targets=payload.targets[::-1]), **metadata) == original
+        assert adapter.load(other_case, 123) is None
+        with pytest.raises(SubsidyCoverageReceiptConflict, match="subsidy_coverage_receipt_conflict"):
+            adapter.record(replace(payload, government_period_receipt_id=457), **metadata)
+        reversal = replace(
+            payload, reversal=CoverageReceiptReversal(original.id, "fixture:staff-reversal:7"),
+            reason="fixture original payout reversed",
+        )
+        reverse_meta = {**metadata, "resulting_account_version": 2}
+        with pytest.raises(SubsidyCoverageReceiptConflict, match="subsidy_coverage_reversal_lineage_mismatch"):
+            adapter.record(replace(reversal, case_no=other_case), **reverse_meta)
+        with pytest.raises(SubsidyCoverageReceiptConflict, match="subsidy_coverage_reversal_lineage_mismatch"):
+            adapter.record(replace(reversal, targets=(CoverageReceiptTarget("fixture:first", 10000),)), **reverse_meta)
+        reverse = adapter.record(reversal, **reverse_meta)
+        assert adapter.load(case_no, 123, reversal=True) == reverse
+        assert adapter.record(reversal, **reverse_meta) == reverse
+        first_page = adapter.list_for_case(case_no, limit=1)
+        assert first_page.receipts == (original,) and first_page.next_key == original.idempotency_key
+        assert adapter.list_for_case(case_no, after_key=first_page.next_key).receipts == (reverse,)
+        assert adapter.list_for_case(other_case).receipts == ()
+        with pytest.raises(SubsidyCoverageReceiptConflict, match="invalid_subsidy_coverage_page"):
+            adapter.list_for_case(other_case, after_key=first_page.next_key)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "EXPLAIN SELECT idempotency_key FROM client_finance_apply_receipts "
+                "FORCE INDEX (uq_client_finance_receipt_key) "
+                "WHERE idempotency_key LIKE %s AND idempotency_key>%s "
+                "ORDER BY idempotency_key LIMIT 2",
+                (original.idempotency_key.rsplit(":", 2)[0] + ":%", original.idempotency_key),
+            )
+            plan = cursor.fetchone()
+            assert plan["key"] == "uq_client_finance_receipt_key" and plan["type"] == "range"
+            cursor.execute(
+                "INSERT INTO client_finance_apply_receipts "
+                "(idempotency_key, command_fingerprint, preview_fingerprint, case_no, "
+                "resulting_account_version, result_snapshot) VALUES (%s,%s,%s,%s,1,%s)",
+                (original.idempotency_key.replace(":123:", ":124:"), "b" * 64, "a" * 64, other_case, "{}"),
+            )
+        with pytest.raises(SubsidyCoverageReceiptConflict, match="invalid_subsidy_coverage_receipt"):
+            adapter.load(case_no, 124)
+        with pytest.raises(SubsidyCoverageReceiptConflict, match="invalid_subsidy_coverage_receipt"):
+            adapter.list_for_case(case_no)
+        connection.rollback()
+    finally:
+        connection.close()
+
+    second_connection = mysql_adapter.get_connection()
+    try:
+        assert MySqlClientSubsidyCoverageReceipts(second_connection).list_for_case(case_no).receipts == ()
+    finally:
+        second_connection.close()
