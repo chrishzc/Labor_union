@@ -30,6 +30,7 @@ from shared_kernel.money import MoneyNTD
 from shared_kernel.validation import require_positive_half_hour
 from subsystems.payroll.rebuild_workflow import (
     CompletedPayrollBackfillResult,
+    DurablePayrollBackfillIdentity,
     PayrollRebuildWorkflow,
     StaffObligationAction,
     StaffObligationActionKind,
@@ -102,45 +103,62 @@ def synchronize_missing_completed_payroll(
     correlation_id: CorrelationId,
     assignment_id: int | None = None,
     staff_id: int | None = None,
+    record_durable_result: bool = False,
 ) -> CompletedPayrollBackfillResult:
     with connection.cursor() as cursor:
         cursor.execute("SELECT status FROM orders WHERE case_no=%s FOR UPDATE", (case_no,))
         current = cursor.fetchone()
     if current is None:
         return CompletedPayrollBackfillResult("skipped", "payroll_backfill_order_missing")
+    repository = MySqlPayrollRebuildRepository(connection)
+    workflow = PayrollRebuildWorkflow(repository, cast(Any, None))
+    durable_identity = None
+    if record_durable_result:
+        if assignment_id is not None or staff_id is not None:
+            raise ValueError("durable Payroll backfill requires whole-case scope")
+        durable_identity = DurablePayrollBackfillIdentity(key, correlation_id)
+        replay = workflow.find_durable_backfill_replay(case_no, actor=actor, identity=durable_identity)
+        if replay is not None:
+            return replay
     status = current["status"]
     if status == OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED:
         return CompletedPayrollBackfillResult("skipped", "historical_payroll_settled_source_required")
     if status == OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED:
         observed = synchronize_historical_payroll(
             connection, case_no, actor=actor, _backfill_scope=(assignment_id, staff_id),
+            _durable_backfill_identity=durable_identity,
         )
-        items = observed.get("items") or (observed,)
-        created = tuple(sorted(int(item["assignment_id"]) for item in items if item["action"] == "created"))
-        reason = observed.get("reason")
-        if created:
-            return CompletedPayrollBackfillResult("created", reason, created)
-        if reason == "already_synced":
-            return CompletedPayrollBackfillResult("unchanged")
-        return CompletedPayrollBackfillResult("skipped", reason or "payroll_backfill_source_unavailable")
+        return _historical_backfill_result(observed)
     if status != OrderLifecycleStatus.COMPLETED:
         return CompletedPayrollBackfillResult("skipped", "payroll_backfill_order_not_completed")
 
-    repository = MySqlPayrollRebuildRepository(connection)
     try:
         facts = repository.load(case_no, for_update=True)
     except ValueError as error:
         return CompletedPayrollBackfillResult("skipped", payroll_backfill_source_reason(error))
     existing = lock_service_pay_owners(connection, case_no)
-    return PayrollRebuildWorkflow(repository, cast(Any, None)).backfill_completed_in_unit_of_work(
+    return workflow.backfill_completed_in_unit_of_work(
         facts, existing, actor=actor, key=key, correlation_id=correlation_id,
         assignment_id=assignment_id, staff_id=staff_id,
+        record_durable_result=record_durable_result,
     )
+
+
+def _historical_backfill_result(observed: Mapping[str, Any]) -> CompletedPayrollBackfillResult:
+    items = observed.get("items") or (observed,)
+    created = tuple(sorted(int(item["assignment_id"]) for item in items if item["action"] == "created"))
+    reason = observed.get("reason")
+    if created:
+        return CompletedPayrollBackfillResult("created", reason, created)
+    if reason == "already_synced":
+        return CompletedPayrollBackfillResult("unchanged")
+    return CompletedPayrollBackfillResult("skipped", reason or "payroll_backfill_source_unavailable")
 
 
 def synchronize_historical_payroll(
     connection, case_no, *, dry_run=False, actor=None,
     _backfill_scope: tuple[int | None, int | None] | None = None,
+    _durable_backfill_identity: DurablePayrollBackfillIdentity | None = None,
 ) -> dict[str, Any]:
     """Borrow the caller's transaction. The order lock serializes first establishment."""
     with connection.cursor() as cursor:
@@ -208,18 +226,18 @@ def synchronize_historical_payroll(
             return _synchronize_single_assignment(
                 connection, cursor, case_no, order, assignments[0], existing, dry_run=dry_run, actor=actor,
                 missing_only=only_create is not None,
+                durable_backfill_identity=_durable_backfill_identity,
             )
-        result = _synchronize_multiple_assignments(
+        return _synchronize_multiple_assignments(
             connection, cursor, case_no, order, assignments, existing, dry_run=dry_run, actor=actor,
-            only_create=only_create,
+            only_create=only_create, backfill_issue=backfill_issue,
+            durable_backfill_identity=_durable_backfill_identity,
         )
-        if backfill_issue and result["action"] == "created" and result.get("reason") is None:
-            result["reason"] = backfill_issue
-        return result
 
 
 def _synchronize_single_assignment(
     connection, cursor, case_no, order, assignment, existing, *, dry_run, actor, missing_only=False,
+    durable_backfill_identity: DurablePayrollBackfillIdentity | None = None,
 ):
     assignment_id = assignment.get("id")
     staff_id = assignment.get("staff_id")
@@ -301,6 +319,8 @@ def _synchronize_single_assignment(
         actor=actor,
         case_due_date=None if missing_only else funding.due_date,
         installments=((obligation_identity, funding.portions),) if funding.portions else (),
+        durable_backfill_identity=durable_backfill_identity,
+        backfill_result=_historical_backfill_result(result) if durable_backfill_identity else None,
     )
     return result
 
@@ -308,6 +328,8 @@ def _synchronize_single_assignment(
 def _synchronize_multiple_assignments(
     connection, cursor, case_no, order, assignments, existing, *, dry_run, actor,
     only_create: frozenset[int] | None = None,
+    backfill_issue: str | None = None,
+    durable_backfill_identity: DurablePayrollBackfillIdentity | None = None,
 ):
     existing_by_assignment: dict[int, list[dict[str, Any]]] = {}
     orphans: list[dict[str, Any]] = []
@@ -522,39 +544,6 @@ def _synchronize_multiple_assignments(
             **_skipped("historical_payroll_obligation_binding_conflict"),
         })
 
-    if planned and service_hours is not None and not dry_run:
-        ordered = sorted(planned, key=lambda item: item.service_fact.assignment_identity)
-        batch_terms = (
-            PayrollTerms(int(order.get("service_days") or sum(i.service_fact.actual_service_days for i in ordered)),
-                         service_hours, MoneyNTD(floor_fee_ntd))
-            if floor_fee_ntd > 0 and not floor_fee_blocked and len(ordered) == len(valid_entries)
-            else PayrollTerms(ordered[0].service_fact.actual_service_days, service_hours, MoneyNTD(0))
-        )
-        batch_adjustments = _payroll_adjustments({
-            item.service_fact.assignment_identity: adjustments_by_identity[item.service_fact.assignment_identity]
-            for item in ordered
-            if item.service_fact.assignment_identity in adjustments_by_identity
-        })
-        batch_payroll = build_historical_case_payroll_candidate(
-            tuple(item.service_fact for item in ordered),
-            tuple(item.rate_snapshot for item in ordered),
-            batch_terms,
-            batch_adjustments,
-        )
-        all_dates = {item.action.due_date for item in ordered}
-        has_skipped = any(item["action"] == "skipped" for item in items)
-        case_due_date = next(iter(all_dates)) if only_create is None and not has_skipped and len(all_dates) == 1 else None
-        _persist_historical_batch(
-            connection,
-            cursor,
-            case_no,
-            payroll=batch_payroll,
-            actions=tuple(item.action for item in ordered),
-            actor=actor,
-            case_due_date=case_due_date,
-            installments=(),
-        )
-
     created_or_updated = [item for item in items if item["action"] in {"created", "updated"}]
     if any(item["action"] == "created" for item in created_or_updated):
         summary_action = "created"
@@ -610,6 +599,43 @@ def _synchronize_multiple_assignments(
             summary["detail"] = "已有部分月嫂款項同步，其餘仍待查核。" + (detail or "")
         elif detail:
             summary["detail"] = detail
+    if backfill_issue and summary_action == "created" and summary.get("reason") is None:
+        summary["reason"] = backfill_issue
+
+    if planned and service_hours is not None and not dry_run:
+        ordered = sorted(planned, key=lambda item: item.service_fact.assignment_identity)
+        batch_terms = (
+            PayrollTerms(int(order.get("service_days") or sum(i.service_fact.actual_service_days for i in ordered)),
+                         service_hours, MoneyNTD(floor_fee_ntd))
+            if floor_fee_ntd > 0 and not floor_fee_blocked and len(ordered) == len(valid_entries)
+            else PayrollTerms(ordered[0].service_fact.actual_service_days, service_hours, MoneyNTD(0))
+        )
+        batch_adjustments = _payroll_adjustments({
+            item.service_fact.assignment_identity: adjustments_by_identity[item.service_fact.assignment_identity]
+            for item in ordered
+            if item.service_fact.assignment_identity in adjustments_by_identity
+        })
+        batch_payroll = build_historical_case_payroll_candidate(
+            tuple(item.service_fact for item in ordered),
+            tuple(item.rate_snapshot for item in ordered),
+            batch_terms,
+            batch_adjustments,
+        )
+        all_dates = {item.action.due_date for item in ordered}
+        has_skipped = any(item["action"] == "skipped" for item in items)
+        case_due_date = next(iter(all_dates)) if only_create is None and not has_skipped and len(all_dates) == 1 else None
+        _persist_historical_batch(
+            connection,
+            cursor,
+            case_no,
+            payroll=batch_payroll,
+            actions=tuple(item.action for item in ordered),
+            actor=actor,
+            case_due_date=case_due_date,
+            installments=(),
+            durable_backfill_identity=durable_backfill_identity,
+            backfill_result=_historical_backfill_result(summary) if durable_backfill_identity else None,
+        )
     return summary
 
 
@@ -623,6 +649,8 @@ def _persist_historical_batch(
     actor,
     case_due_date,
     installments,
+    durable_backfill_identity: DurablePayrollBackfillIdentity | None = None,
+    backfill_result: CompletedPayrollBackfillResult | None = None,
 ):
     cursor.execute("INSERT IGNORE INTO payroll_case_accounts (case_no) VALUES (%s)", (case_no,))
     cursor.execute("SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s FOR UPDATE", (case_no,))
@@ -633,13 +661,18 @@ def _persist_historical_batch(
             (case_due_date, case_no),
         )
     preview = build_source_preview(case_no, version, payroll, actions)
-    key = f"historical-payroll:{case_no}:{version}"
+    default_key = f"historical-payroll:{case_no}:{version}"
+    identity = durable_backfill_identity or DurablePayrollBackfillIdentity(
+        IdempotencyKey(default_key), CorrelationId(default_key),
+    )
     PayrollRebuildWorkflow(MySqlPayrollRebuildRepository(connection), cast(Any, None)).persist_source_preview(
         case_no,
         preview,
         actor=actor or ActorContext("system:historical-payroll"),
-        key=IdempotencyKey(key),
-        correlation_id=CorrelationId(key),
+        key=identity.key,
+        correlation_id=identity.correlation_id,
+        created_assignments_only=backfill_result is not None,
+        backfill_result=backfill_result,
     )
     if installments:
         from infrastructure.mysql.payroll_installments import establish_confirmed_subsidy_installments

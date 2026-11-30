@@ -17,6 +17,7 @@ from api.dependencies.line_runtime import (
     get_line_order_group_query_application,
 )
 from api.schemas.line_order_groups import (
+    LineOrderGroupCaseStatusResponse,
     LineOrderGroupEventPageResponse,
     LineOrderGroupEventResponse,
     LineOrderGroupNumberedPageResponse,
@@ -267,6 +268,17 @@ def get_order_group_workspace_events(
     if result is None:
         raise HTTPException(status_code=404, detail="找不到案件的服務群組")
     return LineOrderGroupWorkspaceEventPageResponse.model_validate(result)
+
+
+@router.get("/{case_no}/status", response_model=LineOrderGroupCaseStatusResponse)
+def get_order_group_case_status(
+    case_no: str = Path(min_length=1, max_length=50, pattern=r"^\S(?:.*\S)?$"),
+    principal: AdminPrincipal = Depends(require_line_order_group_reader),
+) -> LineOrderGroupCaseStatusResponse:
+    result = get_line_order_group_query_application().case_status(admin_actor_context(principal), case_no)
+    if result is None:
+        raise typed_http_error(404, "not_found", "order_not_found", "找不到此案件。", uuid4().hex)
+    return LineOrderGroupCaseStatusResponse.model_validate(result)
 
 
 @router.get("/{case_no}", response_model=LineOrderGroupRecord)

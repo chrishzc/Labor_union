@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 from domains.case_import.import_field_issues import current_beclass_field_issues
 from domains.case_import.refund_account import REFUND_FIELDS
@@ -45,7 +46,8 @@ class MySqlImportFieldIssuesRepository:
         issues = list(self._hcm.query_current_field_issues(case_no))
         with self._connection.cursor() as cursor:
             cursor.execute(
-                "SELECT source.id,source.email,source.city,source.refund_bank_code,source.refund_account_no,review.issue_codes"
+                "SELECT source.id,source.email,source.city,source.refund_bank_code,source.refund_account_no,"
+                "review.issue_codes,review.review_identity"
                 + _ACCEPTED_BECLASS + "AND source.bound_case_no=%s ORDER BY source.id,receipt.id", (case_no,),
             )
             warnings = tuple(cursor.fetchall())
@@ -87,7 +89,10 @@ class MySqlImportFieldIssuesRepository:
             values = {field: warning.get(field) for field in ("refund_bank_code", "refund_account_no")}
             values.update({field: corrections[field] for field in corrected_fields if field in corrections})
             values["requires_cooking"] = profile.get("requires_cooking")
-            issues.extend(current_beclass_field_issues(tuple(_json(warning["issue_codes"], [])), values, profile, cleared_fields=corrected_fields & frozenset(corrections)))
+            current = current_beclass_field_issues(tuple(_json(warning["issue_codes"], [])), values, profile,
+                                                  cleared_fields=corrected_fields & frozenset(corrections))
+            generation = f"{warning['id']}:{warning['review_identity']}"
+            issues.extend(replace(issue, source_generation=generation) for issue in current)
         return tuple({(issue.source, issue.owner, issue.field, issue.code): issue for issue in issues}.values())
 
 

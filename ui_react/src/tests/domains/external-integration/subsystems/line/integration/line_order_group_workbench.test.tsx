@@ -37,19 +37,31 @@ function mount(api = client(), startPage = 1, initialCaseNo?: string) {
 afterEach(() => vi.restoreAllMocks());
 
 describe('案件群組精簡工作區', () => {
-  it('開工前核對同案群組，尚未綁定時顯示精確修正入口', async () => {
+  it('開工前查詢建群狀態，尚未綁定時顯示 LINE 操作提示', async () => {
     vi.spyOn(sessionClient, 'getToken').mockReturnValue('fixture-session');
-    const read = vi.spyOn(lineOrderGroupQueryClient, 'workspaceDetail').mockResolvedValue(released);
+    const read = vi.spyOn(transport, 'get').mockResolvedValue({ case_no: 'CASE-1', status: 'unbound' });
     const commit = vi.spyOn(transport, 'post');
     const page = render(<OpeningGreetingGroupCheck caseNo="CASE-1" revision={1} />);
     expect(await screen.findByText('開工前請先綁定 LINE 案件群組')).toBeVisible();
-    expect(screen.getByRole('link', { name: '前往本案群組核對' })).toHaveAttribute('href', '#line-management?tab=order_groups&group_q=CASE-1&group_open=CASE-1');
-    expect(read).toHaveBeenCalledExactlyOnceWith('CASE-1', expect.any(Object));
-    read.mockResolvedValue(record);
+    expect(screen.getByRole('status')).toHaveTextContent('在 LINE 案件群組輸入「綁定訂單」');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(read).toHaveBeenCalledExactlyOnceWith('/api/v1/line/order-groups/CASE-1/status', expect.any(Object));
+    read.mockResolvedValue({ case_no: 'CASE-1', status: 'bound' });
     page.rerender(<OpeningGreetingGroupCheck caseNo="CASE-1" revision={2} />);
     await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
     expect(screen.queryByText('開工前請先綁定 LINE 案件群組')).not.toBeInTheDocument();
     expect(commit).not.toHaveBeenCalled();
+  });
+
+  it('群組狀態讀取失敗時保留無法確認與本案核對入口', async () => {
+    vi.spyOn(sessionClient, 'getToken').mockReturnValue('fixture-session');
+    vi.spyOn(lineOrderGroupQueryClient, 'caseStatus').mockRejectedValue(
+      new LineOrderGroupQueryError('order_not_found', '找不到此案件。', false, 404),
+    );
+    render(<OpeningGreetingGroupCheck caseNo="CASE-1" revision={1} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('目前無法確認本案 LINE 群組狀態');
+    expect(screen.getByRole('link', { name: '前往本案群組核對' })).toHaveAttribute('href', '#line-management?tab=order_groups&group_q=CASE-1&group_open=CASE-1');
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
   });
 
   it('opens a notification deep link only after reading back the exact case', async () => {

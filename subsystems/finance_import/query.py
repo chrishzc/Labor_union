@@ -13,6 +13,8 @@ import json
 import re
 import unicodedata
 from typing import Any
+
+from pymysql.cursors import DictCursor
 from domains.finance_import.cancellation_code import (
     extract_sinopac_memo_case_suffix,
     sinopac_memo_case_suffixes,
@@ -542,7 +544,10 @@ class FinanceImportQueryService:
                         )
                         terminal_receipt_allocations(end_receipt)
                     except ValueError as error:
-                        _preserve_unserved_receipt_blocker(cursor, item, error)
+                        blocker = _unserved_receipt_blocker(cursor, item["cases"][0], error)
+                        if blocker is not None:
+                            item["reconciliation_target"] = None
+                            item["reconciliation_unavailable_reason"] = blocker
                     else:
                         item["service_end_receipt_case_no"] = end_receipt.case_no
                 if (row_id is not None and row['format_id'] == 'taishin' and row['direction'] == 'outgoing'
@@ -1562,20 +1567,21 @@ def _enrich_bank_transactions(
     return enriched
 
 
-def _preserve_unserved_receipt_blocker(cursor, item, error: ValueError) -> None:
+def _unserved_receipt_blocker(
+    cursor: DictCursor, case_no: str, error: ValueError,
+) -> str | None:
     from domains.orders.lifecycle import OrderLifecycleStatus
 
-    cursor.execute("SELECT status FROM orders WHERE case_no=%s", (item["cases"][0],))
+    cursor.execute("SELECT status FROM orders WHERE case_no=%s", (case_no,))
     order = cursor.fetchone()
     if order is None or order["status"] != OrderLifecycleStatus.ESTABLISHED_UNSERVED.value:
-        return
+        return None
     code = str(error)
     if code == "client_finance_bootstrap_required":
         code = "late_service_end_receipt_finance_owner_missing"
     elif not code.startswith("late_service_end_receipt_"):
         code = "late_service_end_receipt_accounting_requires_review"
-    item["reconciliation_target"] = None
-    item["reconciliation_unavailable_reason"] = code
+    return code
 
 
 def _bank_transaction(row, cases, reconciliation_target=None, reconciliation_unavailable_reason=None):

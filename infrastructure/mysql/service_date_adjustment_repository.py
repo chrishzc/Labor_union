@@ -12,7 +12,7 @@ from decimal import Decimal
 
 from pymysql.err import IntegrityError
 
-from domains.scheduling.assignment_plan import service_shift_may_overlap
+from domains.scheduling.assignment_plan import shift_occupancy_conflict
 from domains.scheduling.service_date_adjustment import ServiceDateAdjustment, ServiceDay
 from infrastructure.mysql.matching_schedule_confirmation_repository import MySqlMatchingScheduleConfirmationRepository
 from infrastructure.mysql.order_terms_read_model import lock_staff_mutexes, select_scheduling_aggregate
@@ -34,7 +34,7 @@ class MySqlServiceDateAdjustmentRepository:
         with self._connection.cursor() as cursor:
             cursor.execute(
                 "SELECT o.lifecycle_version,o.service_hours_per_day,COALESCE(a.aggregate_version,0) AS scheduling_version,"
-                "a.effective_generation_id,o.service_days,o.start_date,o.actual_start_date "
+                "a.effective_generation_id,o.service_days,o.start_date,o.actual_start_date,o.status "
                 "FROM orders o LEFT JOIN scheduling_aggregates a ON a.case_no=o.case_no "
                 "WHERE o.case_no=%s" + suffix, (case_no,),
             )
@@ -78,6 +78,7 @@ class MySqlServiceDateAdjustmentRepository:
             (HolidayCaseRepricingResult(**{**latest_result, "missing_mapping": tuple(latest_result.get("missing_mapping", ()))}) if receipts and
                 (latest_result := _parse_snapshot(receipts[-1]["result_snapshot"]).get("case_result")) else None),
             actual_start_date=order["actual_start_date"],
+            order_status=order["status"],
         )
 
     def lock_case_and_staff(self, case_no, staff_ids):
@@ -113,14 +114,8 @@ class MySqlServiceDateAdjustmentRepository:
 
     def validate_availability(self, facts, change, *, lock):
         with self._connection.cursor() as cursor:
-            days = change.inserted
-            actual_start_date = None
-            if facts.generation_id is not None:
-                actual_start_date = min(day.service_date for day in change.days)
-                if facts.actual_start_date is None:
-                    days = change.days
             _validate_formal_targets(
-                cursor, facts.case_no, days, lock=lock, actual_start_date=actual_start_date,
+                cursor, facts.case_no, facts.generation_id, change.removed, change.inserted, lock=lock,
             )
 
     def save(self, preview, request, *, key, fingerprint, actor):
@@ -480,23 +475,22 @@ def _cancellation_floor_identities(cursor, generation_id, service_days, rows, *,
 
 
 def _validate_formal_targets(
-    cursor, case_no: str, days: tuple[ServiceDay, ...], *, lock: bool,
-    actual_start_date: date | None = None,
+    cursor: DictCursor, case_no: str, generation_id: int | None,
+    removed: tuple[ServiceDay, ...], days: tuple[ServiceDay, ...], *, lock: bool,
 ) -> None:
     staff_ids = tuple(sorted({day.staff_id for day in days if day.staff_id is not None}))
-    current, _ = load_occupancy_snapshot(
-        cursor, staff_ids, case_no, lock=lock, actual_start_date=actual_start_date,
-    )
+    current, _ = load_occupancy_snapshot(cursor, staff_ids, case_no, lock=lock)
     terms = load_case_service_time(cursor, case_no, lock=lock)
+    replaced = {(day.staff_id, day.service_date, day.hours_override) for day in removed}
     for day in days:
         for item in current:
-            if item.staff_id != day.staff_id or item.source_case_no == case_no or item.reservation_only:
+            if item.staff_id != day.staff_id:
                 continue
-            if day.hours_override is not None:
-                blocked = item.all_day and item.occupancy_date <= day.service_date <= (item.block_end or date.max)
-            else:
-                blocked = service_shift_may_overlap(day.service_date, terms, item)
-            if blocked:
+            if (item.source_confirmed and generation_id is not None and item.generation_id == generation_id
+                    and item.source_case_no == case_no
+                    and (item.staff_id, item.occupancy_date, item.service_hours_override) in replaced):
+                continue
+            if shift_occupancy_conflict(day.service_date, None if day.hours_override is not None else terms, item):
                 raise ValueError("service_date_adjustment_staff_availability_conflict")
 
 
@@ -700,7 +694,7 @@ def carry_first_schedule_dates(cursor, case_no, generation_id, days):
         after = {key: day if day.staff_id is not None else before.get(key, day) for key, day in after.items()}
     removed = tuple(day for key, day in before.items() if day != after.get(key))
     inserted = tuple(day for key, day in after.items() if day != before.get(key))
-    _validate_formal_targets(cursor, case_no, inserted, lock=True, actual_start_date=min(after))
+    _validate_formal_targets(cursor, case_no, generation_id, removed, inserted, lock=True)
     _write_formal(cursor, case_no, generation_id, ServiceDateAdjustment(removed, inserted, (), Decimal(0)), restore=False)
 
 

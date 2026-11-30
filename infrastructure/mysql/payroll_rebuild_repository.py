@@ -41,8 +41,10 @@ from infrastructure.mysql.staff_payable_correction_sql import (
 from infrastructure.mysql.service_date_adjustment_repository import load_holiday_priced_service_dates, load_payroll_service_dates
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
+from shared_kernel.identities import IdempotencyKey
 from shared_kernel.money import MoneyNTD
 from subsystems.payroll.rebuild_workflow import (
+    CompletedPayrollBackfillResult,
     ExistingServicePayOwner,
     ExistingStaffObligation,
     PayrollRebuildFacts,
@@ -117,13 +119,31 @@ class MySqlPayrollRebuildRepository:
             row = cursor.fetchone()
         return None if row is None else _stored_receipt(row)
 
-    def resolve_handover_obligations(self, facts: PayrollRebuildFacts) -> PayrollRebuildFacts:
+    def find_legacy_backfill_created_assignment_ids(
+        self, key: IdempotencyKey, receipt: PayrollRebuildReceipt,
+    ) -> tuple[int, ...]:
+        event_keys = tuple(_payroll_child_key(key, "event", index) for index in range(1, receipt.action_count + 1))
+        if not event_keys:
+            return ()
+        placeholders = ",".join(["%s"] * len(event_keys))
+        with _cursor(self._connection) as cursor:
+            cursor.execute(
+                "SELECT assignment_id FROM staff_obligation_events "
+                "WHERE case_no=%s AND resulting_payroll_version=%s AND event_type='established' "
+                f"AND idempotency_key IN ({placeholders}) ORDER BY id",
+                (receipt.case_no, receipt.payroll_version, *event_keys),
+            )
+            return tuple(int(row["assignment_id"]) for row in cursor.fetchall())
+
+    def resolve_handover_obligations(
+        self, facts: PayrollRebuildFacts, *, for_update: bool,
+    ) -> PayrollRebuildFacts:
         """Match immutable paid roots to their current same-caregiver family."""
         from infrastructure.mysql.order_terms_read_model import _select_payroll_assignment_ancestry
         assignments = tuple({"id": _parse_assignment_identity(item.assignment_identity), "staff_id": item.staff_id}
                             for item in facts.service_facts)
         with _cursor(self._connection) as cursor:
-            ancestry = _select_payroll_assignment_ancestry(cursor, facts.case_no, assignments, True)
+            ancestry = _select_payroll_assignment_ancestry(cursor, facts.case_no, assignments, for_update)
         resolved = []
         for obligation in facts.existing_obligations:
             source = _parse_assignment_identity(obligation.assignment_identity)
@@ -237,10 +257,15 @@ def _load_root(cursor, case_no, lock):
     row = cursor.fetchone()
     if not isinstance(row, Mapping):
         raise ValueError("invalid_payroll_facts")
+    if row["aggregate_version"] is None:
+        raise ValueError("payroll_case_account_missing")
+    if row["scheduling_case_no"] is None:
+        raise ValueError("payroll_scheduling_aggregate_missing")
     if row["effective_generation_id"] is None:
-        return dict(row)
-    if row["generation_status"] != "effective":
-        raise ValueError("invalid_payroll_facts")
+        if row["order_status"] == OrderLifecycleStatus.COMPLETED:
+            raise ValueError("payroll_effective_generation_missing")
+    elif row["generation_status"] != "effective":
+        raise ValueError("payroll_effective_generation_missing")
     return dict(row)
 
 
@@ -826,11 +851,17 @@ def _append_outbox(cursor, persistence) -> None:
     )
 
 
-def _insert_receipt(cursor, persistence) -> None:
-    result = {
+def _insert_receipt(cursor, persistence: PayrollRebuildPersistence) -> None:
+    result: dict[str, object] = {
         "action_count": persistence.receipt.action_count,
         "total_payable_ntd": persistence.receipt.total_payable.amount,
     }
+    backfill = persistence.receipt.backfill_result
+    if backfill is not None:
+        result["completed_backfill"] = {
+            "created_assignment_ids": backfill.created_assignment_ids,
+            "reason": backfill.reason,
+        }
     cursor.execute(
         _RECEIPT_INSERT_SQL,
         (
@@ -854,11 +885,28 @@ def _stored_receipt(row):
         preview_fingerprint=PreviewFingerprint(
             str(row["preview_fingerprint"])
         ),
+        backfill_result=_stored_backfill_result(result.get("completed_backfill")),
     )
     return StoredPayrollReceipt(
         PreviewFingerprint(str(row["command_fingerprint"])),
         receipt,
     )
+
+
+def _stored_backfill_result(value: object) -> CompletedPayrollBackfillResult | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("invalid_payroll_facts")
+    assignment_ids = value.get("created_assignment_ids")
+    reason = value.get("reason")
+    if not isinstance(assignment_ids, list) or not assignment_ids or any(
+        type(assignment_id) is not int or assignment_id <= 0 for assignment_id in assignment_ids
+    ):
+        raise ValueError("invalid_payroll_facts")
+    if reason is not None and not isinstance(reason, str):
+        raise ValueError("invalid_payroll_facts")
+    return CompletedPayrollBackfillResult("created", reason, tuple(assignment_ids))
 
 
 def _monthly_fact(row):
@@ -904,9 +952,13 @@ def _due_date_successor_identity(persistence, action):
 
 
 def _child_idempotency_key(persistence, purpose, ordinal):
+    return _payroll_child_key(persistence.request.idempotency_key, purpose, ordinal)
+
+
+def _payroll_child_key(key: IdempotencyKey, purpose: str, ordinal: int) -> str:
     fingerprint = fingerprint_payload(
         {
-            "parent_key": persistence.request.idempotency_key.value,
+            "parent_key": key.value,
             "purpose": purpose,
             "ordinal": ordinal,
         }
@@ -967,10 +1019,10 @@ _ROOT_SELECT_SQL = (
     "WHERE obligation.case_no=o.case_no AND obligation.status IN ('open','settled') "
     "AND obligation.obligation_type IN ('deposit','first','second','adjustment')) AS client_payable_ntd,"
     "o.staff_payment_due_date,account.aggregate_version,"
-    "aggregate.effective_generation_id,generation.status AS generation_status "
+    "aggregate.case_no AS scheduling_case_no,aggregate.effective_generation_id,generation.status AS generation_status "
     "FROM orders o JOIN clients c ON c.case_no=o.case_no "
-    "JOIN payroll_case_accounts account ON account.case_no=o.case_no "
-    "JOIN scheduling_aggregates aggregate ON aggregate.case_no=o.case_no "
+    "LEFT JOIN payroll_case_accounts account ON account.case_no=o.case_no "
+    "LEFT JOIN scheduling_aggregates aggregate ON aggregate.case_no=o.case_no "
     "LEFT JOIN scheduling_generations generation "
     "ON generation.id=aggregate.effective_generation_id "
     "WHERE o.case_no=%s"

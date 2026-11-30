@@ -495,6 +495,41 @@ class AccountingWorkspace:
                 conflict = True
         elif decision.source is not None:
             scheme_reason = "subsidy_confirmation_receipt_required"
+        cancellation_settlement = (
+            self.cancellation(case_no) if include_sources and self.cancellation else None
+        )
+        if (
+            terms.historical_stages
+            and not full_subsidy
+            and gross_total is not None
+            and customer_items
+            and cancellation_settlement is None
+        ):
+            net_client_billed = (
+                sum(item.expected_ntd for item in customer_items)
+                - sum(
+                    item.expected_ntd
+                    for item in client_items
+                    if item.direction == "payable" and item.obligation_type == "refund"
+                )
+            )
+            if (
+                net_client_billed > gross_total
+                or (subsidy is not None and subsidy == 0 and net_client_billed != gross_total)
+                or (
+                    subsidy is not None
+                    and subsidy > 0
+                    and scheme in ("advance", "direct")
+                    and net_client_billed != gross_total
+                )
+                or (
+                    subsidy is not None
+                    and subsidy > 0
+                    and scheme == "split"
+                    and net_client_billed != max(0, gross_total - subsidy)
+                )
+            ):
+                pending_reasons.append("historical_client_obligations_total_mismatch")
         from domains.client_finance.subsidy_advance import subsidy_advance_due_date
         estimated_subsidy_payment_date = (
             subsidy_advance_due_date(terms.service_end_date).isoformat()
@@ -524,7 +559,7 @@ class AccountingWorkspace:
             reconciled_subsidy_evidence=evidence if include_sources else None,
             scheme_case_total_ntd=scheme_total,
             customer_paid_ntd=customer_paid, funding=funding,
-            cancellation_settlement=self.cancellation(case_no) if include_sources and self.cancellation else None,
+            cancellation_settlement=cancellation_settlement,
             bank_memos=self.bank_memos(case_no) if include_sources and self.bank_memos else (),
             subsidy_payments=_subsidy_payments(
                 scheme, subsidy, terms.service_end_date, client_name, client_items, staff_due,

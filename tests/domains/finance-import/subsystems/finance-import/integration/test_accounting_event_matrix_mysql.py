@@ -700,12 +700,15 @@ def test_ordinary_completion_materializes_confirmed_customer_subsidy_after_payro
 
 
 @pytest.mark.parametrize("import_before,prior_cancellation", [(True, True), (False, False)])
-def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(import_before, prior_cancellation):
+def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(
+    import_before: bool, prior_cancellation: bool,
+) -> None:
+    assert http is not None
+    row: int | None = None
     case, _ = new_case()
     if prior_cancellation:
         cancel(case, [])
     else:
-        # Set the starting legacy status only; the terminal correction must be formal.
         write("UPDATE orders SET status='歷史訂單－未服務' WHERE case_no=%s", (case,))
     if import_before:
         row, _ = stage(case, 5000, 19, incoming=True)
@@ -713,7 +716,9 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(im
     correction = {"confirmed_service_days": [], "historical_unserved_correction": {
         "reason": "Synthetic workbook correction", "confirmed_actual_service_day_count": 0,
     }}
+    before_correction = snapshot(case)
     plan = checked(http.post(url + "/preview", json=correction))
+    assert snapshot(case) == before_correction
     assert plan["historical_unserved_correction"]["classification_only"] is prior_cancellation
     correction.update({f"expected_{owner}_version": plan[f"{owner}_version"] for owner in (
         "order", "scheduling", "client_finance", "payroll",
@@ -722,8 +727,12 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(im
     key = {"Idempotency-Key": case + ":historical-unserved"}
     corrected = checked(http.post(url + "/apply", json=correction, headers=key))
     assert corrected["lifecycle_status"] == "成立後未服務"
+    correction_after = snapshot(case)
+    assert checked(http.post(url + "/apply", json=correction, headers=key)) == corrected
+    assert snapshot(case) == correction_after
     if not import_before:
         row, _ = stage(case, 5000, 19, incoming=True)
+    assert row is not None
 
     before = snapshot(case)
     assert before["ledger"] == []
@@ -742,6 +751,7 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(im
     other_before = snapshot(other)
     assert http.post(url + "/preview", json={**selection, "service_end_case_no": other}).status_code == 409
     assert snapshot(other) == other_before
+    assert snapshot(case) == before
 
     preview = checked(http.post(url + "/preview", json=selection))
     assert preview["candidate"]["allocations"] == []
@@ -759,6 +769,10 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(im
     for unchanged in ("order", "schedule", "payroll"):
         assert after[unchanged] == before[unchanged]
     assert [(item["entry_type"], item["amount_ntd"]) for item in after["ledger"]] == [("receipt", 5000)]
+    original_cash, = rows(
+        "SELECT finance_import_row_id FROM client_ledger_entries WHERE case_no=%s", (case,),
+    )
+    assert original_cash["finance_import_row_id"] == row
     assert [item for item in after["client"] if item["direction"] == "receivable_from_client"] == [
         item for item in before["client"] if item["direction"] == "receivable_from_client"
     ]
@@ -771,16 +785,18 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(im
     connection = mysql_adapter.get_connection()
     try:
         settlement = query_cancellation_accounting(connection, case)
-        assert settlement is not None and settlement.refund_due_ntd == 5000 and settlement.bank_refunded_ntd == 0
+        assert settlement is not None and settlement.net_received_ntd == 5000
+        assert settlement.refund_due_ntd == 5000 and settlement.bank_refunded_ntd == 0
     finally:
         connection.close()
     assert checked(http.post(url + "/apply", json=body, headers=key), 202)["replayed"] is True
+    assert http.post(url + "/preview", json=selection).status_code == 409
     assert snapshot(case) == after
 
 
-def test_terminal_sinopac_receipt_reports_unverified_termination_without_installment_fallback():
+def test_terminal_sinopac_receipt_reports_unverified_termination_without_installment_fallback() -> None:
+    assert http is not None
     case, _ = new_case()
-    # A legacy terminal label alone does not provide formal zero-service evidence.
     write("UPDATE orders SET status='成立後未服務' WHERE case_no=%s", (case,))
     row, _ = stage(case, 5000, 21, incoming=True)
     before = snapshot(case)
@@ -792,7 +808,8 @@ def test_terminal_sinopac_receipt_reports_unverified_termination_without_install
     assert snapshot(case) == before
 
 
-def test_terminal_sinopac_receipt_reports_missing_finance_owner_without_bootstrap():
+def test_terminal_sinopac_receipt_reports_missing_finance_owner_without_bootstrap() -> None:
+    assert http is not None
     case = next_case()
     client = write(
         "INSERT INTO clients(case_no,name,identity_status,service_type,created_at) "

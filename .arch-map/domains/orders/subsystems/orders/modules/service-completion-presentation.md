@@ -18,6 +18,7 @@
 ## Contracts
 - `.arch-map/requirements/01_Orders_Domain.md` — Orders服務完成與lifecycle owner規則。
 - `.arch-map/requirements/12_Global_效能與UX體感架構.md` — 一般畫面資訊層級與closed error boundary。
+- 已成立且尚未首排的案件以 `awaiting_schedule` 與空白完成時刻顯示等待正式排班。資料確實不一致時，查詢沿 Global typed error 回報原代碼與阻擋原因。
 
 ## Verification
 - layout_status: `custom_current`

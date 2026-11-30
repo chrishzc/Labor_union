@@ -6,9 +6,14 @@ Description: 產生 Scheduling 月嫂資格、占用衝突與覆蓋的唯讀 typ
 from __future__ import annotations
 
 from domains.orders.terms import ServiceTimeTerms
-from domains.scheduling.assignment_plan import StaffOccupancyFact, service_shift_may_overlap
+from domains.scheduling.assignment_plan import (
+    ShiftOccupancyConflict,
+    StaffOccupancyFact,
+    service_shift_may_overlap,
+    shift_occupancy_conflict,
+)
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from enum import StrEnum
@@ -131,7 +136,6 @@ class SchedulingAssignmentFact:
     end_date: date | None
     temporal_state: TemporalFactState | str = TemporalFactState.VALID
     actual_start_date: date | None = None
-    owner_known: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +151,8 @@ class SchedulingScheduleFact:
     service_time: ServiceTimeTerms | None = None
     actual_start_date: date | None = None
     owner_known: bool = False
+    source_confirmed: bool = False
+    coordinated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -735,8 +741,8 @@ def _collisions(
         for collision_date in _iter_dates(start, end):
             collisions.append(
                 CollisionResult(
-                    CollisionKind.HISTORICAL_RESERVATION if assignment.owner_known and not (facts.case.actual_start_date and assignment.actual_start_date) else CollisionKind.ASSIGNMENT_INTERVAL,
-                    CollisionSeverity.ADVISORY if assignment.owner_known and not (facts.case.actual_start_date and assignment.actual_start_date) else CollisionSeverity.REQUIRES_REVIEW,
+                    CollisionKind.ASSIGNMENT_INTERVAL,
+                    CollisionSeverity.REQUIRES_REVIEW,
                     staff_id,
                     assignment.case_no,
                     assignment.assignment_id,
@@ -756,7 +762,7 @@ def _collisions(
             schedule.staff_id != staff_id
             or not schedule.is_work_day
             or not schedule.effective
-            or schedule.case_no == case_no
+            or (schedule.owner_known and schedule.case_no == case_no)
         ):
             continue
         if schedule.work_date is None:
@@ -775,21 +781,20 @@ def _collisions(
             if schedule.assignment_id is None
             else CollisionKind.OFFICIAL_SCHEDULE
         )
-        shift_collisions = _shift_collisions(
-            facts.case.service_time, period, schedule.work_date,
-            schedule.service_time if schedule.assignment_id is not None else None,
-            kind, staff_id, schedule.case_no, schedule.assignment_id,
-            schedule.schedule_id, f"staff_schedule:{schedule.schedule_id}",
+        occupied = StaffOccupancyFact(
+            staff_id,
+            schedule.work_date,
+            schedule.case_no or "legacy_schedule",
+            service_time=schedule.service_time,
+            actual_start_date=schedule.actual_start_date,
+            coordinated=schedule.coordinated,
+            source_confirmed=schedule.source_confirmed,
         )
-        for item in shift_collisions:
-            tentative = schedule.owner_known and schedule.assignment_id is not None and not (facts.case.actual_start_date and schedule.actual_start_date)
-            interval = schedule.service_time.service_interval(schedule.work_date) if schedule.service_time else None
-            collisions.append(replace(item,
-                kind=CollisionKind.HISTORICAL_RESERVATION if tentative else item.kind,
-                severity=CollisionSeverity.ADVISORY if tentative else item.severity,
-                actual_start_date=schedule.actual_start_date,
-                service_start_at=interval[0] if interval else None,
-                service_end_at=interval[1] if interval else None))
+        collisions.extend(_shift_collisions(
+            facts.case.service_time, period, occupied,
+            kind, schedule.case_no, schedule.assignment_id,
+            schedule.schedule_id, f"staff_schedule:{schedule.schedule_id}",
+        ))
 
     for buffer in facts.buffers:
         if buffer.staff_id != staff_id or buffer.case_no == case_no:
@@ -808,7 +813,7 @@ def _collisions(
         collisions.append(
             CollisionResult(
                 CollisionKind.SEVEN_DAY_BUFFER,
-                CollisionSeverity.REQUIRES_REVIEW,
+                CollisionSeverity.ADVISORY,
                 staff_id,
                 buffer.case_no,
                 buffer.assignment_id,
@@ -818,7 +823,7 @@ def _collisions(
                 buffer.buffer_date,
                 "Scheduling",
                 f"scheduling_buffer_days:{buffer.buffer_id}",
-                "其他案件七日 buffer；需人工確認後才能承接",
+                "其他案件的七天排班緩衝期",
             )
         )
 
@@ -836,12 +841,12 @@ def _collisions(
                 )
             )
             continue
-        interval = lock.service_time.service_interval(lock.lock_date) if lock.service_time else None
-        collisions.extend(replace(item, severity=CollisionSeverity.ADVISORY,
-            service_start_at=interval[0] if interval else None,
-            service_end_at=interval[1] if interval else None) for item in _shift_collisions(
-            facts.case.service_time, period, lock.lock_date, lock.service_time,
-            CollisionKind.WAITING_DEPOSIT_LOCK, staff_id, lock.case_no, None,
+        occupied = StaffOccupancyFact(
+            staff_id, lock.lock_date, lock.case_no or "waiting_deposit_lock", service_time=lock.service_time,
+        )
+        collisions.extend(replace(item, severity=CollisionSeverity.ADVISORY) for item in _shift_collisions(
+            facts.case.service_time, period, occupied,
+            CollisionKind.WAITING_DEPOSIT_LOCK, lock.case_no, None,
             lock.lock_day_id, f"caregiver_availability_lock_days:{lock.lock_day_id}",
         ))
 
@@ -867,12 +872,14 @@ def _collisions(
             staff_id, block.start_date, "staff_unavailability", all_day=True, block_end=block.end_date,
         )
         for collision_date in _iter_dates(start, end):
-            if not service_shift_may_overlap(collision_date, facts.case.service_time, block_fact):
+            comparison = shift_occupancy_conflict(collision_date, facts.case.service_time, block_fact)
+            if comparison is None:
                 continue
+            confirmed = comparison is ShiftOccupancyConflict.BLOCKING
             collisions.append(
                 CollisionResult(
                     CollisionKind.STAFF_UNAVAILABILITY,
-                    CollisionSeverity.HARD_BLOCK,
+                    CollisionSeverity.HARD_BLOCK if confirmed else CollisionSeverity.REQUIRES_REVIEW,
                     staff_id,
                     None,
                     None,
@@ -882,7 +889,7 @@ def _collisions(
                     end,
                     "Scheduling Staff Availability",
                     f"scheduling_staff_unavailability_blocks:{block.block_id}",
-                    "人員在該日為長假或暫停接案",
+                    "人員在該日為長假或暫停接案" if confirmed else "需求時段待確認，可能與不可服務期間相交",
                 )
             )
 
@@ -890,22 +897,24 @@ def _collisions(
         occupied = reservation.occupancy
         if occupied.staff_id != staff_id or occupied.source_case_no == facts.case.case_no:
             continue
-        overlap = _overlap(occupied.occupancy_date - timedelta(days=1), occupied.block_end + timedelta(days=1), period)
+        occupied_end = occupied.block_end or occupied.occupancy_date
+        overlap = _overlap(occupied.occupancy_date - timedelta(days=1), occupied_end + timedelta(days=1), period)
         if overlap is None:
             continue
+        first_shift = occupied.service_time.service_interval(occupied.occupancy_date) if occupied.service_time else None
+        last_shift = occupied.service_time.service_interval(occupied_end) if occupied.service_time else None
         for collision_date in _iter_dates(*overlap):
             if service_shift_may_overlap(collision_date, facts.case.service_time, occupied):
                 collisions.append(CollisionResult(
                     CollisionKind.HISTORICAL_RESERVATION,
-                    CollisionSeverity.ADVISORY if occupied.reservation_only else (
-                        CollisionSeverity.HARD_BLOCK if occupied.service_time and facts.case.service_time else CollisionSeverity.REQUIRES_REVIEW),
+                    CollisionSeverity.ADVISORY,
                     staff_id, occupied.source_case_no, None, reservation.source_id, collision_date,
-                    occupied.occupancy_date, occupied.block_end, "Scheduling",
+                    occupied.occupancy_date, occupied_end, "Scheduling",
                     f"historical_order_adoption_receipts:{reservation.source_id}",
-                    "服務時段待確認" if not (occupied.service_time and facts.case.service_time) else "其他案件已保留歷史預定檔期",
-                      actual_start_date=occupied.actual_start_date,
-                      service_start_at=occupied.service_time.service_interval(occupied.occupancy_date)[0] if occupied.service_time else None,
-                      service_end_at=occupied.service_time.service_interval(occupied.block_end)[1] if occupied.service_time else None,
+                    "其他案件的歷史預定檔期" if first_shift else "歷史預定的服務時段待確認",
+                    actual_start_date=occupied.actual_start_date,
+                    service_start_at=first_shift[0] if first_shift else None,
+                    service_end_at=last_shift[1] if last_shift else None,
                 ))
 
     service_dates = frozenset(facts.case.confirmed_service_dates)
@@ -915,28 +924,40 @@ def _collisions(
     )
 
 
-def _shift_collisions(wanted_time, period, occupied_date, occupied_time,
-                      kind, staff_id, case_no, assignment_id, source_id, source):
-    occupied = occupied_time.service_interval(occupied_date) if occupied_time else None
+def _shift_collisions(
+    wanted_time: ServiceTimeTerms | None,
+    period: tuple[date, date],
+    occupied: StaffOccupancyFact,
+    kind: CollisionKind,
+    case_no: str | None,
+    assignment_id: int | None,
+    source_id: int,
+    source: str,
+) -> Iterator[CollisionResult]:
+    occupied_date = occupied.occupancy_date
+    interval = occupied.service_time.service_interval(occupied_date) if occupied.service_time else None
     for offset in (-1, 0, 1):
         day = occupied_date + timedelta(days=offset)
         if not period[0] <= day <= period[1]:
             continue
-        wanted = wanted_time.service_interval(day) if wanted_time else None
-        if wanted is None or occupied is None:
-            if day != occupied_date:
-                continue
+        comparison = shift_occupancy_conflict(day, wanted_time, occupied)
+        if comparison is None:
+            continue
+        if comparison is ShiftOccupancyConflict.REQUIRES_REVIEW:
             severity = CollisionSeverity.REQUIRES_REVIEW
-            detail = "服務時段待確認"
+            detail = "服務時段待確認" if occupied.source_confirmed else "正式排班來源待核對"
         else:
-            start, end = max(wanted[0], occupied[0]), min(wanted[1], occupied[1])
-            if start >= end:
-                continue
+            wanted = wanted_time.service_interval(day) if wanted_time else None
+            assert wanted is not None and interval is not None
+            start, end = max(wanted[0], interval[0]), min(wanted[1], interval[1])
             severity = CollisionSeverity.HARD_BLOCK
             detail = f"重疊時段 {start:%m/%d %H:%M}–{end:%m/%d %H:%M}"
         yield CollisionResult(
-            kind, severity, staff_id, case_no, assignment_id, source_id,
+            kind, severity, occupied.staff_id, case_no, assignment_id, source_id,
             day, occupied_date, occupied_date, "Scheduling", source, detail,
+            actual_start_date=occupied.actual_start_date,
+            service_start_at=interval[0] if interval else None,
+            service_end_at=interval[1] if interval else None,
         )
 
 
@@ -948,7 +969,7 @@ def _data_integrity_collision(
 ) -> CollisionResult:
     return CollisionResult(
         CollisionKind.DATA_INTEGRITY,
-        CollisionSeverity.HARD_BLOCK,
+        CollisionSeverity.REQUIRES_REVIEW,
         staff_id,
         None,
         None,
@@ -963,7 +984,7 @@ def _data_integrity_collision(
 
 
 def _dedupe_collisions(
-    collisions: list[CollisionResult],
+    collisions: Iterator[CollisionResult],
 ) -> tuple[CollisionResult, ...]:
     seen: set[tuple[object, ...]] = set()
     result: list[CollisionResult] = []

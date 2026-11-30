@@ -9,6 +9,7 @@ import runpy
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
 from uuid import uuid4
@@ -112,16 +113,18 @@ def apply_confirmed_postponement(submission):
 
 
 def seed_case(http,*,count=1, shared_staff=None, clock=("08:00:00", "17:00:00"), hours=8,
-              with_commitment=True, with_contract_event=True):
+              with_commitment=True, with_contract_event=True, with_deposit: bool = True,
+              service_type: str = '連續服務', segment_workday_bounds: list[tuple[date, date]] | None = None):
     case='116'+str(rows('SELECT COUNT(*) n FROM orders')[0]['n']+1).zfill(6)
-    client=write("INSERT INTO clients(case_no,name,identity_status,service_type,created_at) VALUES (%s,'Synthetic service start','一般市民','連續服務','2026-10-01')",(case,))
+    client=write("INSERT INTO clients(case_no,name,identity_status,service_type,created_at) VALUES (%s,'Synthetic service start','一般市民',%s,'2026-10-01')",(case,service_type))
     write("INSERT INTO orders(case_no,client_id,status,lifecycle_version,start_date,service_days,service_hours_per_day,floor_fee,service_start_time,service_end_time,service_end_day_offset) VALUES (%s,%s,'待補件',0,'2027-01-01',%s,%s,0,%s,%s,0)",(case,client,count*30,hours,*clock))
     base=f'/api/v1/orders/{case}/intake-completion'
     p=checked(http.post(base+'/preview',json={}))
     checked(http.post(base+'/apply',json={'expected_lifecycle_version':p['lifecycle_version'],'preview_fingerprint':p['preview_fingerprint'],'reason':''},headers={'Idempotency-Key':case+':init'}))
     # Real Finance bank/receipt owner settles the prerequisite deposit.
-    amount=rows("SELECT amount_due_ntd FROM client_obligations WHERE case_no=%s AND obligation_type='deposit'",(case,))[0]['amount_due_ntd']
-    h['bank'](http,case,amount,1)
+    if with_deposit:
+        amount=rows("SELECT amount_due_ntd FROM client_obligations WHERE case_no=%s AND obligation_type='deposit'",(case,))[0]['amount_due_ntd']
+        h['bank'](http,case,amount,1)
     staff=[]
     for index in range(count+2):
         if index == 0 and shared_staff is not None:
@@ -132,13 +135,17 @@ def seed_case(http,*,count=1, shared_staff=None, clock=("08:00:00", "17:00:00"),
         write("INSERT INTO line_platform_users(line_user_id,friend_status) VALUES (%s,'active')",(line,))
         write("INSERT INTO line_identity_role_bindings(line_user_id,subject_type,binding_status,subject_reference) VALUES (%s,'staff','bound',%s)",(line,str(identity)))
         staff.append((identity,line))
-    plan=write("INSERT INTO caregiver_matching_plans(case_no,status,is_active,start_date,end_date,created_by) VALUES (%s,'proposed',1,'2027-01-01',%s,'synthetic signed prerequisite')",(case,date(2027,1,1)+timedelta(days=count*30-1)))
+    bounds = segment_workday_bounds or [
+        (date(2027, 1, 1) + timedelta(days=index * 30), date(2027, 1, 1) + timedelta(days=index * 30 + 29))
+        for index in range(count)
+    ]
+    plan=write("INSERT INTO caregiver_matching_plans(case_no,status,is_active,start_date,end_date,created_by) VALUES (%s,'proposed',1,%s,%s,'synthetic signed prerequisite')",(case,bounds[0][0],bounds[-1][1]))
     if with_commitment:
         commitment=write('INSERT INTO precontract_service_commitments(case_no,matching_plan_id,commitment_key,plan_snapshot_sha256,created_by) VALUES (%s,%s,%s,%s,%s)',(case,plan,case+':commitment','0'*64,'synthetic signed prerequisite'))
     segments=[]
     for index,(staff_id,line) in enumerate(staff[:count]):
-        start=date(2027,1,1)+timedelta(days=index*30)
-        segment=write('INSERT INTO caregiver_matching_plan_segments(plan_id,segment_order,staff_id,assigned_start_date,assigned_end_date) VALUES (%s,%s,%s,%s,%s)',(plan,index+1,staff_id,start,start+timedelta(days=29)))
+        start, end = bounds[index]
+        segment=write('INSERT INTO caregiver_matching_plan_segments(plan_id,segment_order,staff_id,assigned_start_date,assigned_end_date) VALUES (%s,%s,%s,%s,%s)',(plan,index+1,staff_id,start,end))
         segments.append(segment)
         if with_commitment:
             for i in range(30):write('INSERT INTO precontract_service_commitment_days(commitment_id,matching_segment_id,staff_id,service_date) VALUES (%s,%s,%s,%s)',(commitment,segment,staff_id,start+timedelta(days=i)))
@@ -645,6 +652,283 @@ def owner_state(case):
             ('client_ledger_entries', 'id'), ('staff_obligations', 'obligation_identity'),
         )
     }
+
+
+def archive_group_start_contract(
+    http: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str, segments: list[int],
+) -> None:
+    from api.dependencies import contract_external_signing as dependencies
+    from api.routes import contract_external_signing
+
+    if not getattr(http.app.state, 'archive_registered', False):
+        http.app.include_router(contract_external_signing.router)
+        http.app.state.archive_registered = True
+    monkeypatch.setattr(dependencies, '_controlled_file_storage_root', lambda: tmp_path)
+    monkeypatch.setattr(dependencies, '_contract_archive_root', lambda: tmp_path)
+    pdf = b'%PDF-1.4\nTEST ONLY - NOT A SIGNED CONTRACT\n%%EOF\n'
+    files = [('client', ('client-test.pdf', pdf, 'application/pdf'))]
+    files.extend(('staff', (f'staff-{segment}.pdf', pdf, 'application/pdf')) for segment in segments)
+    archive = checked(http.post(f'/api/v1/orders/{case}/contract-external-signing/signed-archive',
+        files=files, data={'staff_segment_ids': [str(segment) for segment in segments]},
+        headers={'Idempotency-Key': case + ':archive'}))
+    assert {entry['target'] for entry in archive['files']} == {'client', *(f'staff:{segment}' for segment in segments)}
+
+
+def group_start_identities(case: str) -> tuple[str, str]:
+    group_id = rows('SELECT group_id FROM line_order_group_bindings WHERE case_no=%s', (case,))[0]['group_id']
+    client_id = rows('SELECT client_id FROM orders WHERE case_no=%s', (case,))[0]['client_id']
+    customer = 'U' + uuid4().hex
+    write("INSERT INTO line_platform_users(line_user_id,friend_status) VALUES (%s,'active')", (customer,))
+    write("INSERT INTO line_identity_role_bindings(line_user_id,subject_type,binding_status,subject_reference) "
+          "VALUES (%s,'customer','bound',%s)", (customer, str(client_id)))
+    return group_id, customer
+
+
+def group_start_postback(
+    group_id: str, user_id: str, action: str, *, proposed_date: str | None = None, event_id: str | None = None,
+) -> str:
+    from api.dependencies.service_start import build_service_start_application
+    from domains.line.identities import LineDestinationId, LineSourceIdentity, LineSourceType, LineUserId
+    from domains.line.webhook import LineWebhookInboxSnapshot, LineWebhookProcessingStatus, build_line_webhook_event
+    from infrastructure.mysql.line_unit_of_work import LineMySqlUnitOfWork
+    from shared_kernel.identities import ExpectedVersion
+    from subsystems.line.group_helper_application import LineGroupHelperApplication
+
+    postback: dict[str, object] = {'data': action}
+    if proposed_date is not None:
+        postback['params'] = {'date': proposed_date}
+    occurred_at = datetime(2026, 11, 30, 4, tzinfo=timezone.utc)
+    event = build_line_webhook_event(
+        provider_event_id=event_id or uuid4().hex, destination_id=LineDestinationId('U-synthetic-destination'),
+        event_type='postback', source=LineSourceIdentity(LineSourceType.GROUP, group_id, LineUserId(user_id)),
+        occurred_at=occurred_at, canonical_payload={'postback': postback}, is_redelivery=event_id is not None,
+    )
+    inbox = LineWebhookInboxSnapshot(event, LineWebhookProcessingStatus.PROCESSING, ExpectedVersion(1))
+    application = LineGroupHelperApplication(now=lambda: occurred_at, service_start_factory=build_service_start_application)
+    connection = mysql_adapter.get_connection()
+    try:
+        with LineMySqlUnitOfWork(connection) as unit:
+            assert application.handle_postback(inbox, unit)
+            unit.commit()
+    finally:
+        connection.close()
+    return event.event_id.value
+
+
+def assert_first_group_start_unwritten(case: str) -> None:
+    assert not rows('SELECT id FROM confirmed_service_date_versions WHERE case_no=%s', (case,))
+    assert not rows('SELECT id FROM precontract_service_commitments WHERE case_no=%s', (case,))
+    assert not rows('SELECT id FROM scheduling_generations WHERE case_no=%s', (case,))
+    assert not rows('SELECT id FROM case_staff_assignments WHERE case_no=%s', (case,))
+    assert not rows('SELECT id FROM staff_schedule WHERE case_no=%s', (case,))
+    assert rows('SELECT actual_start_date FROM orders WHERE case_no=%s', (case,))[0]['actual_start_date'] is None
+
+
+def group_start_plan_bounds(count: int, *, weekly_rest_day: int | None = None) -> list[tuple[date, date]]:
+    planned_start = date(2027, 1, 1)
+    planned_holidays = {row['holiday_date'] for row in rows(
+        'SELECT holiday_date FROM holidays WHERE holiday_date BETWEEN %s AND %s',
+        (planned_start, date(2027, 4, 30)),
+    )}
+    candidates = [planned_start + timedelta(days=offset) for offset in range(120)]
+    accepted_days = [day for day in candidates if day.weekday() != weekly_rest_day and day not in planned_holidays]
+    return [(accepted_days[offset], accepted_days[offset + 29]) for offset in range(0, count * 30, 30)]
+
+
+def group_start_card_actions(proposal_event: str) -> tuple[str, str]:
+    [delivery] = rows(
+        'SELECT payload_snapshot FROM line_delivery_tasks WHERE correlation_id=%s', (f'line-event:{proposal_event}',),
+    )
+    payload = json.loads(delivery['payload_snapshot'])
+    agree, reselect = payload['contents']['footer']['contents']
+    return agree['action']['data'], reselect['action']['data']
+
+
+def test_group_first_schedule_saves_proposed_dates_and_caregivers_once(
+    http: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from subsystems.line.delivery_contracts import REPLY_ONLY_WEBHOOK_SOURCE
+
+    case, staff, segments = seed_case(
+        http, count=2, with_commitment=False, with_contract_event=False,
+        service_type='休周日', segment_workday_bounds=group_start_plan_bounds(2, weekly_rest_day=6),
+    )
+    first_start = holiday = date(2027, 5, 12)
+    special_rest = first_start + timedelta(days=1)
+    existing_holiday = rows('SELECT holiday_date FROM holidays WHERE holiday_date=%s', (holiday,))
+    if not existing_holiday:
+        write("INSERT INTO holidays(holiday_date,holiday_name,is_double_pay_default) "
+              "VALUES (%s,'Synthetic group start holiday',0)", (holiday,))
+    try:
+        calendar_days = [first_start + timedelta(days=offset) for offset in range(100)]
+        holidays = {row['holiday_date'] for row in rows(
+            'SELECT holiday_date FROM holidays WHERE holiday_date BETWEEN %s AND %s',
+            (calendar_days[0], calendar_days[-1]),
+        )}
+        workdays = [day for day in calendar_days if day.weekday() != 6 and day not in holidays and day != special_rest]
+        interval_rest = workdays[29] + timedelta(days=1)
+        expected_dates = [day for day in workdays if day != interval_rest][:60]
+        second_start = expected_dates[30]
+        write('UPDATE orders SET custom_rest_dates=%s WHERE case_no=%s',
+              (json.dumps([special_rest.isoformat(), interval_rest.isoformat()]), case))
+        archive_group_start_contract(http, monkeypatch, tmp_path, case, segments)
+        assert rows('SELECT status FROM orders WHERE case_no=%s', (case,))[0]['status'] == '訂單成立'
+        group_id, customer = group_start_identities(case)
+        assert_first_group_start_unwritten(case)
+        first_proposal = group_start_postback(group_id, staff[0][1], 'group-helper:confirm-start-date',
+                                              proposed_date=first_start.isoformat())
+        first_agree, first_reselect = group_start_card_actions(first_proposal)
+        first_confirmation = group_start_postback(group_id, customer, first_agree)
+        requests = rows('SELECT staff_id,segment_id,status FROM scheduling_service_start_requests WHERE case_no=%s', (case,))
+        assert [(row['staff_id'], row['segment_id'], row['status']) for row in requests] == [
+            (staff[0][0], segments[0], 'awaiting_peers'),
+        ]
+        assert_first_group_start_unwritten(case)
+
+        gap_proposal = group_start_postback(group_id, staff[1][1], 'group-helper:confirm-start-date',
+                                            proposed_date=expected_dates[31].isoformat())
+        gap_agree, _ = group_start_card_actions(gap_proposal)
+        before_confirmation = owner_state(case)
+        gap_confirmation = group_start_postback(group_id, customer, gap_agree)
+        assert owner_state(case) == before_confirmation
+        assert_first_group_start_unwritten(case)
+        [gap_reply] = rows(
+            'SELECT source_aggregate_type,payload_snapshot FROM line_delivery_tasks WHERE correlation_id=%s',
+            (f'line-event:{gap_confirmation}',),
+        )
+        assert gap_reply['source_aggregate_type'] == REPLY_ONLY_WEBHOOK_SOURCE
+        assert f'漏排 {second_start} 的服務' in json.loads(gap_reply['payload_snapshot'])['text']
+
+        second_proposal = group_start_postback(group_id, staff[1][1], 'group-helper:confirm-start-date',
+                                               proposed_date=second_start.isoformat())
+        second_agree, _ = group_start_card_actions(second_proposal)
+        before_confirmation = owner_state(case)
+        group_start_postback('C' + uuid4().hex, customer, second_agree)
+        assert owner_state(case) == before_confirmation
+        for stale_action in (first_agree, first_reselect, 'confirm-start:agree'):
+            stale_event = group_start_postback(group_id, customer, stale_action)
+            assert owner_state(case) == before_confirmation
+            [stale_reply] = rows(
+                'SELECT source_aggregate_type,payload_snapshot FROM line_delivery_tasks WHERE correlation_id=%s',
+                (f'line-event:{stale_event}',),
+            )
+            assert stale_reply['source_aggregate_type'] == REPLY_ONLY_WEBHOOK_SOURCE
+            assert '確認單已失效' in json.loads(stale_reply['payload_snapshot'])['text']
+        confirmation = group_start_postback(group_id, customer, second_agree)
+
+        confirmed = rows('SELECT v.id,v.is_current FROM confirmed_service_date_versions v WHERE v.case_no=%s', (case,))
+        assert len(confirmed) == 1 and confirmed[0]['is_current'] == 1
+        dates = [row['service_date'] for row in rows(
+            'SELECT service_date FROM confirmed_service_date_days WHERE confirmed_version_id=%s ORDER BY ordinal',
+            (confirmed[0]['id'],),
+        )]
+        commitments = rows('SELECT id FROM precontract_service_commitments WHERE case_no=%s', (case,))
+        assert len(commitments) == 1
+        committed = [(row['staff_id'], row['service_date']) for row in rows(
+            'SELECT staff_id,service_date FROM precontract_service_commitment_days '
+            'WHERE commitment_id=%s ORDER BY service_date', (commitments[0]['id'],),
+        )]
+        shifts = [(row['staff_id'], row['work_date']) for row in rows(
+            'SELECT staff_id,work_date FROM staff_schedule WHERE case_no=%s '
+            'AND effective_marker=1 AND is_work_day=1 ORDER BY work_date', (case,),
+        )]
+        assert shifts == committed
+        assert dates == [day for _, day in shifts]
+        assert len(dates) == 60 and dates == expected_dates
+        assert shifts == [(staff[index // 30][0], day) for index, day in enumerate(expected_dates)]
+        assignments = rows(
+            'SELECT staff_id,assigned_start_date,assigned_end_date FROM case_staff_assignments '
+            'WHERE case_no=%s ORDER BY assignment_sequence', (case,),
+        )
+        assert [(row['staff_id'], row['assigned_start_date'], row['assigned_end_date']) for row in assignments] == [
+            (staff[0][0], first_start, expected_dates[29]),
+            (staff[1][0], interval_rest, expected_dates[-1]),
+        ]
+        order = rows('SELECT actual_start_date,actual_end_date FROM orders WHERE case_no=%s', (case,))[0]
+        assert order['actual_start_date'] == dates[0] and order['actual_end_date'] == dates[-1]
+        assert order['actual_start_date'] > first_start
+        assert len(rows('SELECT id FROM scheduling_generations WHERE case_no=%s', (case,))) == 1
+        assert [row['status'] for row in rows(
+            'SELECT status FROM scheduling_service_start_requests WHERE case_no=%s ORDER BY id', (case,),
+        )] == ['applied', 'applied']
+
+        saved = owner_state(case)
+        group_start_postback(group_id, customer, second_agree, event_id=confirmation)
+        assert owner_state(case) == saved
+        assert rows('SELECT id FROM precontract_service_commitments WHERE case_no=%s', (case,)) == commitments
+        for event_id, message in ((first_confirmation, '等候其他區段'), (confirmation, '已自動完成排班')):
+            deliveries = rows('SELECT source_aggregate_type,payload_snapshot FROM line_delivery_tasks WHERE correlation_id=%s',
+                              (f'line-event:{event_id}',))
+            assert [row['source_aggregate_type'] for row in deliveries] == [REPLY_ONLY_WEBHOOK_SOURCE]
+            assert message in json.loads(deliveries[0]['payload_snapshot'])['text']
+    finally:
+        if not existing_holiday:
+            write('DELETE FROM holidays WHERE holiday_date=%s AND holiday_name=%s', (holiday, 'Synthetic group start holiday'))
+
+
+@pytest.mark.parametrize('blocker', [
+    'missing-caretaker-archive', 'unpaid-deposit', 'occupied-staff', 'late-conflict', 'stale-order', 'stale-proposer',
+])
+def test_group_first_schedule_rejects_blockers_without_owner_writes(
+    http: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, blocker: str,
+) -> None:
+    from subsystems.line.delivery_contracts import REPLY_ONLY_WEBHOOK_SOURCE
+
+    case, staff, segments = seed_case(
+        http, with_commitment=False, with_contract_event=blocker == 'missing-caretaker-archive',
+        with_deposit=blocker != 'unpaid-deposit', segment_workday_bounds=group_start_plan_bounds(1),
+    )
+    if blocker == 'missing-caretaker-archive':
+        write("UPDATE orders SET status='訂單成立' WHERE case_no=%s", (case,))
+    else:
+        archive_group_start_contract(http, monkeypatch, tmp_path, case, segments)
+    group_id, customer = group_start_identities(case)
+    proposed_date = '2027-05-11'
+    proposal = group_start_postback(group_id, staff[0][1], 'group-helper:confirm-start-date', proposed_date=proposed_date)
+    agree, _ = group_start_card_actions(proposal)
+    if blocker == 'occupied-staff':
+        write("INSERT INTO scheduling_staff_unavailability_blocks(staff_id,block_kind,start_date,end_date,status,reason,created_by) "
+              "VALUES (%s,'long_leave',%s,%s,'effective','synthetic','synthetic')", (staff[0][0], proposed_date, proposed_date))
+    if blocker == 'stale-order':
+        write('UPDATE orders SET lifecycle_version=lifecycle_version+1 WHERE case_no=%s', (case,))
+    if blocker == 'stale-proposer':
+        write("DELETE FROM line_identity_role_bindings WHERE line_user_id=%s AND subject_type='staff'", (staff[0][1],))
+    if blocker == 'late-conflict':
+        from domains.scheduling.service_start import ServiceStartConflict
+        from infrastructure.mysql.service_start_repository import MySqlServiceStartRepository
+
+        def reject_after_writes(
+            repository: MySqlServiceStartRepository, request_id: int, result: dict[str, object],
+            actor: str, key: str, *, enqueue_group_schedule: bool = True,
+        ) -> None:
+            with repository.connection.cursor() as cursor:
+                for table in ('confirmed_service_date_versions', 'precontract_service_commitments', 'staff_schedule'):
+                    cursor.execute(f'SELECT id FROM {table} WHERE case_no=%s LIMIT 1', (case,))
+                    assert cursor.fetchone() is not None, table
+            raise ServiceStartConflict('test_late_group_conflict', '測試：保存後交易衝突')
+
+        monkeypatch.setattr(MySqlServiceStartRepository, 'complete', reject_after_writes)
+    assert_first_group_start_unwritten(case)
+    before = owner_state(case)
+    confirmation = group_start_postback(group_id, customer, agree)
+    assert owner_state(case) == before
+    assert_first_group_start_unwritten(case)
+    assert checked(http.get('/api/v1/scheduling/service-start/todos', params={'case_no': case}))['total'] == 0
+    deliveries = rows('SELECT source_aggregate_type,payload_snapshot FROM line_delivery_tasks WHERE correlation_id=%s',
+                      (f'line-event:{confirmation}',))
+    assert [row['source_aggregate_type'] for row in deliveries] == [REPLY_ONLY_WEBHOOK_SOURCE]
+    message = json.loads(deliveries[0]['payload_snapshot'])['text']
+    assert '開工確認未完成' in message
+    if blocker == 'missing-caretaker-archive':
+        assert '簽約文件尚未完整歸檔' in message
+    if blocker == 'occupied-staff':
+        assert '不可排班' in message
+    if blocker == 'late-conflict':
+        assert '保存後交易衝突' in message
+    if blocker == 'stale-order':
+        assert '確認單已失效' in message
+    if blocker == 'stale-proposer':
+        assert '提案方的案件身分已變更' in message
 
 
 def seed_legacy_pending(case, staff_id, *, assignment_id=None, execution=None):

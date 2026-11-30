@@ -41,7 +41,6 @@ def test_combined_same_case_receipt_preview_apply_and_replay_preserve_each_sourc
         def update_projection(self,selection,version): self.version=version
         def append_orders_deposit_intent(self,candidate): pass
         def append_anomaly_intent(self,candidate): raise AssertionError('exact combined cash is not an anomaly')
-        def validate_overage_refund_recipient(self,case): raise AssertionError('exact collection does not require a refund account')
         def save_receipt(self,key,receipt): self.receipts[key.value]=receipt
         def bind_apply_request(self,request): pass
         def clear_apply_request(self): pass
@@ -171,7 +170,7 @@ def test_case_level_preview_api_accepts_multiple_stages_without_a_phase_picker()
     assert response.json()['data']['candidate']['status']=='exact'
 
 
-def test_missing_refund_account_has_the_same_preview_and_fresh_apply_reason_before_writes():
+def test_overage_preview_and_apply_create_pending_refund_without_an_account() -> None:
     from unittest.mock import MagicMock, Mock
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -180,67 +179,45 @@ def test_missing_refund_account_has_the_same_preview_and_fresh_apply_reason_befo
     from api.dependencies.admin_auth import require_system_admin
     from types import SimpleNamespace
 
-    repository=Mock()
-    repository.load.return_value=ClientReconciliationFacts(1,_bank_facts(3000),_obligations(2500))
-    repository.find_receipt.return_value=None
-    unit=MagicMock()
-    workflow=ClientReconciliationWorkflow(repository,lambda:unit)
-    selection=ReconciliationSelection('case-1',PaymentStage.DEPOSIT,('row-1',),('case-1:deposit',),allow_overage_disposition=True)
-    valid=workflow.preview(selection)
-    repository.validate_overage_refund_recipient.side_effect=ValueError('client_refund_recipient_snapshot_missing')
-    # A preview accepted before the account disappeared must still fail before the first writer.
-    request=ClientReconciliationApplyRequest(selection,ExpectedVersion(1),valid.fingerprint,IdempotencyKey('missing-account'),ActorContext('synthetic'),'多收另列退款',CorrelationId('missing-account'))
-    with pytest.raises(ValueError,match='^client_refund_recipient_snapshot_missing$'):
-        workflow.preview(selection)
-    with pytest.raises(ValueError,match='^client_refund_recipient_snapshot_missing$'):
-        workflow.apply(request)
-    for name in ('append_ledger_entries','append_allocations','update_projection','establish_overage_refund','save_receipt'):
-        getattr(repository,name).assert_not_called()
-    unit.commit.assert_not_called()
-
-    # Exercise the public API error envelope too, preserving the original formal failure code.
-    repository.load.return_value=ClientReconciliationFacts(1,(IncomingBankFact('9',MoneyNTD(3000),PaymentStage.DEPOSIT),),_obligations(2500))
-    application=ClientReceiptReconciliationApplication(repository,workflow)
-    app=FastAPI();app.include_router(router)
-    app.dependency_overrides[require_system_admin]=lambda:SimpleNamespace(username='synthetic')
-    app.dependency_overrides[get_client_receipt_reconciliation_application]=lambda:application
-    body={'payment_stage':'deposit','finance_import_row_ids':[9],'obligation_identities':['case-1:deposit']}
+    repository = Mock()
+    repository.load.return_value = ClientReconciliationFacts(
+        1, (IncomingBankFact("9", MoneyNTD(3000), PaymentStage.DEPOSIT),), _obligations(2500)
+    )
+    repository.find_receipt.return_value = None
+    repository.validate_overage_refund_recipient.side_effect = ValueError("client_refund_recipient_snapshot_missing")
+    unit = MagicMock()
+    unit.__enter__.return_value = unit
+    workflow = ClientReconciliationWorkflow(repository, lambda: unit)
+    application = ClientReceiptReconciliationApplication(repository, workflow)
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_system_admin] = lambda: SimpleNamespace(username="synthetic")
+    app.dependency_overrides[get_client_receipt_reconciliation_application] = lambda: application
+    base = "/api/v1/orders/case-1/client-finance/receipt-reconciliation/overage"
+    body = {"payment_stage": "deposit", "finance_import_row_ids": [9], "obligation_identities": ["case-1:deposit"]}
     with TestClient(app) as client:
-        preview=client.post('/api/v1/orders/case-1/client-finance/receipt-reconciliation/overage/preview',json=body)
-        applied=client.post('/api/v1/orders/case-1/client-finance/receipt-reconciliation/overage/apply',json={**body,'expected_account_version':1,'preview_fingerprint':'c'*64,'reason':''},headers={'Idempotency-Key':'api-missing-account','X-Correlation-ID':'api-missing-account'})
-    assert preview.status_code==applied.status_code==422
-    assert preview.json()['detail']['error']['code']==applied.json()['detail']['error']['code']=='client_refund_recipient_snapshot_missing'
-    repository.append_ledger_entries.assert_not_called()
+        preview = client.post(base + "/preview", json=body)
+        assert preview.status_code == 200, preview.text
+        payload = preview.json()["data"]
+        assert payload["candidate"]["status"] == "overage"
+        assert payload["candidate"]["overage_amount"] == {"amount": 500}
+        repository.append_ledger_entries.assert_not_called()
+        repository.establish_overage_refund.assert_not_called()
+        unit.commit.assert_not_called()
 
-
-@pytest.mark.parametrize('amount,allow_partial,allow_overage,expected',[
-    (2500,False,False,'exact'),(2000,True,False,'partial'),
-    (3000,False,False,'review_required'),(2500,False,True,'exact'),
-])
-def test_account_check_only_runs_when_the_preview_actually_creates_an_overage_refund(amount,allow_partial,allow_overage,expected):
-    from unittest.mock import Mock
-    repository=Mock()
-    repository.load.return_value=ClientReconciliationFacts(1,_bank_facts(amount),_obligations(2500))
-    repository.validate_overage_refund_recipient.side_effect=AssertionError('No refund is being created')
-    selection=ReconciliationSelection('case-1',PaymentStage.DEPOSIT,('row-1',),('case-1:deposit',),allow_overage_disposition=allow_overage,allow_partial_receipt=allow_partial)
-    assert ClientReconciliationWorkflow(repository,lambda:None).preview(selection).candidate.status.value==expected
-    repository.validate_overage_refund_recipient.assert_not_called()
-
-
-@pytest.mark.parametrize('rows',[
-    (),({'refund_bank_code':'0000000','refund_account_no':None},),
-    ({'refund_bank_code':None,'refund_account_no':'000000001'},),
-    ({'refund_bank_code':'0000000','refund_account_no':'000000001'},)*2,
-])
-def test_overage_preflight_and_snapshot_writer_use_the_same_effective_account_reader_without_preview_writes(rows):
-    from unittest.mock import MagicMock
-    from infrastructure.mysql.client_receipt_reconciliation_repository import MySqlClientReceiptReconciliationRepository,_insert_refund_recipient_snapshot
-    cursor=MagicMock();cursor.fetchall.return_value=rows;cursor.fetchone.return_value=None
-    connection=MagicMock();connection.cursor.return_value.__enter__.return_value=cursor
-    repository=MySqlClientReceiptReconciliationRepository(connection)
-    with pytest.raises(ValueError,match='^client_refund_recipient_snapshot_missing$'):
-        repository.validate_overage_refund_recipient('case-1')
-    assert all(call.args[0].startswith('SELECT') for call in cursor.execute.call_args_list)
-    with pytest.raises(ValueError,match='^client_refund_recipient_snapshot_missing$'):
-        _insert_refund_recipient_snapshot(cursor,'refund:case-1','case-1','receipt_overage')
-    assert all(call.args[0].startswith('SELECT') for call in cursor.execute.call_args_list)
+        request = {
+            **body,
+            "expected_account_version": payload["account_version"],
+            "preview_fingerprint": payload["preview_fingerprint"],
+            "reason": "多收另列退款",
+        }
+        headers = {"Idempotency-Key": "missing-account", "X-Correlation-ID": "missing-account"}
+        applied = client.post(base + "/apply", json=request, headers=headers)
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["data"]["status"] == "overage"
+    candidate, version = repository.establish_overage_refund.call_args.args
+    assert candidate.overage_amount == MoneyNTD(500)
+    assert version == 2
+    repository.append_ledger_entries.assert_called_once_with(candidate)
+    repository.append_allocations.assert_called_once_with(candidate)
+    unit.commit.assert_called_once()

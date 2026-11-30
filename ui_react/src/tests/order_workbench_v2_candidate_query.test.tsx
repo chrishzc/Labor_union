@@ -251,23 +251,26 @@ describe('待辦看板 Beta 第 2 階正式候選查詢、候選池寫入與回�
         full_case_coverage: false, full_selected_segment_coverage: false, uncovered_segment_dates: ['2026-09-03'],
       },
       { ...partial, staff_id: 6, staff_name: '未覆蓋服務日', staff_union_no: 'A6' },
+      { ...partial, staff_id: 7, staff_name: '來源待核對', staff_union_no: 'A7', supported_day_count: 4, uncovered_segment_dates: ['2026-09-04'] },
     ], conflicts: [
       { segment_index: 0, staff_id: 4, work_date: '2026-09-01', reason_code: 'active_lock', case_no: null },
       { segment_index: 0, staff_id: 5, work_date: '2026-09-02', reason_code: 'buffer', case_no: null },
       { segment_index: 0, staff_id: 5, work_date: '2026-09-03', reason_code: 'schedule', case_no: '115000205',
         assignment_start_date: '2026-08-25', assignment_end_date: '2026-09-10' },
+      { segment_index: 0, staff_id: 7, work_date: '2026-09-04', reason_code: 'requires_review' },
+      { segment_index: 0, staff_id: 7, work_date: '2026-09-04', reason_code: 'coverage_gap' },
       { segment_index: 1, staff_id: 3, work_date: '2026-09-04', reason_code: 'assignment', case_no: '115000206' },
     ] }));
 
     render(<OrderCandidateQueryPanel caseNo="115000204" includeMultiCaregiver={false} presentation="workbench" />);
     const list = await screen.findByLabelText('可詢問月嫂');
     const groups = within(list).getAllByRole('region');
-    expect(groups.map(group => group.getAttribute('aria-label'))).toEqual(['無日期衝突', '有日期警示', '有日期衝突']);
+    expect(groups.map(group => group.getAttribute('aria-label'))).toEqual(['無日期衝突', '有日期警示', '有日期衝突', '檔期待核對']);
     expect(within(groups[0]).getByRole('heading')).toHaveTextContent('無日期衝突（5）');
     const buttons = within(list).getAllByRole('button', { name: /^加入候選池/ });
     expect(buttons.map(button => button.getAttribute('aria-label'))).toEqual([
       '加入候選池（兩項符合乙）', '加入候選池（兩項符合甲）', '加入候選池（只有週間）', '加入候選池（只有地區）',
-      '加入候選池（兩項未符合）', '加入候選池（等待訂金警示）', '加入候選池（有正式排班）', '加入候選池（未覆蓋服務日）',
+      '加入候選池（兩項未符合）', '加入候選池（等待訂金警示）', '加入候選池（有正式排班）', '加入候選池（未覆蓋服務日）', '加入候選池（來源待核對）',
     ]);
     expect(within(groups[2]).getByText('空閒 4/5 天')).toBeVisible();
     expect(within(groups[2]).getByText('已有正式排班：案件 115000205、重疊日 2026-09-03、排班期間 2026-08-25 ～ 2026-09-10')).toBeVisible();
@@ -282,8 +285,12 @@ describe('待辦看板 Beta 第 2 階正式候選查詢、候選池寫入與回�
     fireEvent.click(retainedDates);
     expect(advisoryGroup.getByRole('listitem')).toHaveTextContent('其他案件等待訂金保留，僅提醒：2026-09-01（服務時段待確認）');
 
-    expect(groups[2]).not.toHaveTextContent(/查看等待訂金保留日期|七天緩衝期重疊/);
-    expect(list).not.toHaveTextContent(/查看(?:衝突|檔期)日期與原因|115000206|影響日期|尚缺可用人選/);
+    expect(groups[1]).not.toHaveTextContent(/空閒/);
+    expect(within(groups[2]).getByText('七天緩衝期重疊，僅提醒：2026-09-02')).toHaveClass('candidate-date-advisory');
+    expect(groups[2]).toHaveTextContent('所需服務日未覆蓋：2026-09-01');
+    expect(groups[3]).toHaveTextContent('既有排程的生效來源或服務時段待核對：2026-09-04');
+    expect(groups[3]).not.toHaveTextContent(/所需服務日未覆蓋|空閒/);
+    expect(list).not.toHaveTextContent(/115000206/);
     for (const button of buttons) expect(button).toBeEnabled();
     expect(mocks.addCandidates).not.toHaveBeenCalled();
     expect(mocks.sendInformation).not.toHaveBeenCalled();
@@ -302,7 +309,7 @@ describe('待辦看板 Beta 第 2 階正式候選查詢、候選池寫入與回�
     mocks.searchInquiryCandidates.mockResolvedValue(availability({ candidate_options: [eligible], conflicts: [] }));
     render(<OrderCandidateQueryPanel caseNo="115000204" includeMultiCaregiver={false} />);
     await screen.findByRole('checkbox', { name: '選擇正式候選 正式合格月嫂' });
-    mocks.searchInquiryCandidates.mockResolvedValue(availability({ candidate_options: [partial], conflicts: [{ staff_id: partial.staff_id, work_date: '2026-09-01', reason_code: 'staff_unavailability' }] }));
+    mocks.searchInquiryCandidates.mockResolvedValue(availability({ candidate_options: [partial], conflicts: [{ segment_index: 0, staff_id: partial.staff_id, work_date: '2026-09-01', reason_code: 'staff_unavailability' }] }));
     act(() => publishStaffAvailabilityChange(partial.staff_id));
     await screen.findByText(/有檔期衝突，待公會協調/);
     mocks.searchInquiryCandidates.mockResolvedValue(availability({ candidate_options: [eligible], conflicts: [] }));

@@ -6,7 +6,7 @@ Description: 掃描到期 Orders 並透過 canonical Durable Job Bridge 持久�
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import hashlib
 from typing import Literal, Protocol
@@ -63,6 +63,10 @@ class DurableCommandEnqueuer(Protocol):
     def enqueue(self, command: DurableJobCommand) -> DurableJobAcceptance: ...
 
 
+class AutoCompletionPayrollRecoveryReader(Protocol):
+    def can_recover_payroll_failure(self, job_id: str, case_no: str) -> bool: ...
+
+
 class AutoCompletionJobDispatcher:
     """Pages stable candidate keys; the canonical workflow remains the final authority."""
 
@@ -70,9 +74,11 @@ class AutoCompletionJobDispatcher:
         self,
         due_order_reader: DueOrderAutoCompletionReader,
         job_enqueuer: DurableCommandEnqueuer,
+        payroll_recovery: AutoCompletionPayrollRecoveryReader | None = None,
     ) -> None:
         self._due_order_reader = due_order_reader
         self._job_enqueuer = job_enqueuer
+        self._payroll_recovery = payroll_recovery
 
     def dispatch_due_orders(
         self,
@@ -105,7 +111,19 @@ class AutoCompletionJobDispatcher:
             after_case_no = page[-1].case_no
 
     def _enqueue_due_order(self, due_order: DueOrderAutoCompletion) -> bool:
-        acceptance = self._job_enqueuer.enqueue(build_auto_completion_job_command(due_order))
+        command = build_auto_completion_job_command(due_order)
+        acceptance = self._job_enqueuer.enqueue(command)
+        if due_order.completion_kind == "normal" and self._payroll_recovery is not None:
+            while acceptance.replayed and self._payroll_recovery.can_recover_payroll_failure(
+                acceptance.job_id, due_order.case_no,
+            ):
+                # Each proven failed job has one successor. The Orders command is unchanged.
+                recovery = replace(
+                    command,
+                    job_id=str(uuid4()),
+                    command_identity=f"{command.command_identity}:payroll-recovery:{acceptance.job_id}",
+                )
+                acceptance = self._job_enqueuer.enqueue(recovery)
         return not acceptance.replayed
 
 

@@ -26,6 +26,6 @@ interface Props {
 
 export const MatchingScheduleAndAssignmentActions: React.FC<Props> = ({assignmentExists,scheduleComplete}) => (
   <section aria-label="服務開始與排班結果">
-    <p>{scheduleComplete ? '正式排班已生效。' : assignmentExists ? '已有月嫂指派，但缺少正式逐日班次。' : '客戶與月嫂在服務群組協調後，由月嫂提交開始日期；通過檢查即自動更新排班。'}</p>
+    <p>{scheduleComplete ? '正式排班已生效。' : assignmentExists ? '已有月嫂指派，但缺少正式逐日班次。' : '訂金入帳或正式免收後，系統依原案服務條件自動建立班表。日期或人員有異動時，可從原案調整排班。'}</p>
   </section>
 );

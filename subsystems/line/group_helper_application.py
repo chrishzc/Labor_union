@@ -278,7 +278,7 @@ def load_latest_group_helper_proposal(
 
 
 def lock_group_postponement(unit_of_work: Any, case_no: str) -> None:
-    """Serialize proposal replacement and a customer's decision for the same case."""
+    """Serialize group scheduling proposals and decisions for the same case."""
     repository = getattr(unit_of_work, "service_starts", None)
     if repository is not None:
         repository.lock_case(case_no)
@@ -429,7 +429,9 @@ class LineGroupHelperApplication:
 
         ctx = self._resolve_group_context(
             unit_of_work, group_id, user_id,
-            customer_audience_fallback=not data.startswith(("postponement:", "group-helper:mutual-postponement")),
+            customer_audience_fallback=not data.startswith(
+                ("confirm-start:", "postponement:", "group-helper:mutual-postponement")
+            ),
         )
         if ctx is None:
             return True
@@ -444,10 +446,20 @@ class LineGroupHelperApplication:
         if data.startswith("group-helper:confirm-start-date"):
             self._handle_confirm_start_pick(inbox, unit_of_work, group_id, ctx, data, params)
             return True
-        if data == "confirm-start:agree":
-            self._handle_confirm_start_agree(inbox, unit_of_work, group_id, ctx)
+        start_action, separator, start_ref = data.removeprefix("confirm-start:").partition(":")
+        if data.startswith("confirm-start:") and start_action == "agree":
+            if start_ref or not separator:
+                self._handle_confirm_start_agree(inbox, unit_of_work, group_id, ctx, start_ref)
             return True
-        if data == "confirm-start:reselect":
+        if data.startswith("confirm-start:") and start_action == "reselect":
+            if separator and not start_ref:
+                return True
+            current = self._current_start_proposal(inbox, unit_of_work, group_id, ctx, start_ref)
+            if current is None:
+                return True
+            _, ctx = current
+            if start_ref and not (ctx["is_admin"] or ctx["is_staff"] or ctx["is_customer"]):
+                return True
             save_group_helper_proposal(
                 unit_of_work, _FAMILY_START_PROPOSAL, ctx["case_no"], event.event_id.value, {"cleared": True}
             )
@@ -527,7 +539,6 @@ class LineGroupHelperApplication:
     def _resolve_group_context(
         self, unit_of_work: Any, group_id: str, user_id: str, *, customer_audience_fallback: bool,
     ) -> dict[str, Any] | None:
-        loader = getattr(unit_of_work, "group_helper_context", None)
         binding_repo = getattr(unit_of_work, "order_groups", None)
         binding = None
         if binding_repo is not None:
@@ -540,7 +551,15 @@ class LineGroupHelperApplication:
         status = getattr(binding, "status", None) or getattr(binding, "binding_status", None)
         if status not in _ACTIVE_BINDING_STATUSES and str(status) not in {s.value for s in _ACTIVE_BINDING_STATUSES}:
             return None
-        case_no = str(binding.case_no)
+        return self._load_case_context(
+            unit_of_work, str(binding.case_no), user_id, customer_audience_fallback=customer_audience_fallback,
+        )
+
+    def _load_case_context(
+        self, unit_of_work: Any, case_no: str, user_id: str, *,
+        customer_audience_fallback: bool = False, current_read: bool = False,
+    ) -> dict[str, Any] | None:
+        loader = getattr(unit_of_work, "group_helper_context", None)
         if callable(loader):
             return loader(case_no, user_id)
 
@@ -549,16 +568,19 @@ class LineGroupHelperApplication:
             return None
         return self._load_mysql_context(
             conn, unit_of_work, case_no, user_id, customer_audience_fallback=customer_audience_fallback,
+            current_read=current_read,
         )
 
     def _load_mysql_context(
-        self, conn: Any, unit_of_work: Any, case_no: str, user_id: str, *, customer_audience_fallback: bool = True,
+        self, conn: Any, unit_of_work: Any, case_no: str, user_id: str, *,
+        customer_audience_fallback: bool = True, current_read: bool = False,
     ) -> dict[str, Any] | None:
+        lock = " FOR SHARE" if current_read else ""
         with conn.cursor() as cursor:
             cursor.execute(
                 "SELECT o.case_no,o.status,o.start_date,o.actual_start_date,o.actual_end_date,"
                 "o.service_days,o.lifecycle_version,o.client_id,c.service_type,c.name AS client_name "
-                "FROM orders o LEFT JOIN clients c ON c.id=o.client_id WHERE o.case_no=%s",
+                "FROM orders o LEFT JOIN clients c ON c.id=o.client_id WHERE o.case_no=%s" + lock,
                 (case_no,),
             )
             order = cursor.fetchone()
@@ -570,7 +592,7 @@ class LineGroupHelperApplication:
                 "FROM case_staff_assignments a "
                 "JOIN scheduling_aggregates g ON g.effective_generation_id=a.generation_id "
                 "JOIN staff s ON s.id=a.staff_id "
-                "WHERE a.case_no=%s ORDER BY a.assignment_sequence,a.id",
+                "WHERE a.case_no=%s ORDER BY a.assignment_sequence,a.id" + lock,
                 (case_no,),
             )
             formal_rows = list(cursor.fetchall() or ())
@@ -580,7 +602,7 @@ class LineGroupHelperApplication:
                 "FROM caregiver_matching_plans p "
                 "JOIN caregiver_matching_plan_segments ps ON ps.plan_id=p.id "
                 "JOIN staff s ON s.id=ps.staff_id "
-                "WHERE p.case_no=%s AND p.is_active=1 ORDER BY ps.segment_order,ps.id",
+                "WHERE p.case_no=%s AND p.is_active=1 ORDER BY ps.segment_order,ps.id" + lock,
                 (case_no,),
             )
             segment_rows = list(cursor.fetchall() or ())
@@ -588,7 +610,7 @@ class LineGroupHelperApplication:
             cursor.execute(
                 "SELECT 1 FROM scheduling_service_start_requests "
                 "WHERE case_no=%s AND status='applied' "
-                "AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(execution_dates,'$.kind')),'')='' LIMIT 1",
+                "AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(execution_dates,'$.kind')),'')='' LIMIT 1" + lock,
                 (case_no,),
             )
             has_applied_start = cursor.fetchone() is not None
@@ -598,14 +620,14 @@ class LineGroupHelperApplication:
                 "JOIN case_staff_assignments a ON a.id=day.assignment_id "
                 "LEFT JOIN staff s ON s.id=a.staff_id "
                 "JOIN scheduling_aggregates g ON g.effective_generation_id=a.generation_id "
-                "WHERE a.case_no=%s AND day.effective_marker=1 ORDER BY day.work_date",
+                "WHERE a.case_no=%s AND day.effective_marker=1 ORDER BY day.work_date" + lock,
                 (case_no,),
             )
             schedule_rows = list(cursor.fetchall() or ())
 
             cursor.execute(
                 "SELECT subject_type,subject_reference FROM line_identity_role_bindings "
-                "WHERE line_user_id=%s AND binding_status='bound'",
+                "WHERE line_user_id=%s AND binding_status='bound'" + lock,
                 (user_id,),
             )
             bindings = list(cursor.fetchall() or ())
@@ -620,7 +642,7 @@ class LineGroupHelperApplication:
             if b.get("subject_type") == "staff" and str(b.get("subject_reference")) in assigned_staff_ids:
                 matched_staff_id = int(b.get("subject_reference"))
                 break
-        if matched_staff_id is None and getattr(unit_of_work, "customer_service", None) is not None:
+        if not current_read and matched_staff_id is None and getattr(unit_of_work, "customer_service", None) is not None:
             sub = unit_of_work.customer_service.staff_subject(user_id)
             if sub and str(sub.get("staff_id")) in assigned_staff_ids:
                 matched_staff_id = int(sub["staff_id"])
@@ -653,12 +675,12 @@ class LineGroupHelperApplication:
         is_admin = any(b.get("subject_type") == "admin" for b in bindings)
         admin_ref = next((b.get("subject_reference") for b in bindings if b.get("subject_type") == "admin"), None)
         admin_user_id = int(admin_ref) if isinstance(admin_ref, str) and admin_ref.isdigit() else None
-        if not is_staff:
+        if not current_read and not is_staff:
             is_staff = any(
                 b.get("subject_type") == "staff" and (staff_id is None or str(b.get("subject_reference")) == str(staff_id))
                 for b in bindings
             )
-        if not is_staff and getattr(unit_of_work, "customer_service", None) is not None:
+        if not current_read and not is_staff and getattr(unit_of_work, "customer_service", None) is not None:
             sub = unit_of_work.customer_service.staff_subject(user_id)
             is_staff = bool(sub and (staff_id is None or int(sub["staff_id"]) == staff_id))
 
@@ -671,7 +693,7 @@ class LineGroupHelperApplication:
         client_id = order.get("client_id")
         is_customer = any(
             b.get("subject_type") == "customer"
-            and (client_id is None or str(b.get("subject_reference")) == str(client_id))
+            and ((not current_read and client_id is None) or str(b.get("subject_reference")) == str(client_id))
             for b in bindings
         )
         if customer_audience_fallback and not is_customer and getattr(unit_of_work, "order_audiences", None) is not None:
@@ -766,9 +788,18 @@ class LineGroupHelperApplication:
             or (_iso_date_or_none(parts[2]) if len(parts) >= 3 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", parts[-1]) else None)
             or ctx["planned_start_date"]
         )
+        case_no = ctx["case_no"]
+        lock_group_postponement(unit_of_work, case_no)
+        binding = postponement_group_binding(unit_of_work, case_no)
+        if binding is None or binding.group_id is None or binding.group_id.value != group_id:
+            return
+        proposal_ref = inbox.event.event_id.value
         end_day = _compute_expected_end_date(picked, ctx["service_days"], ctx.get("service_type"))
         proposal = {
-            "case_no": ctx["case_no"],
+            "case_no": case_no,
+            "proposal_ref": proposal_ref,
+            "group_binding_version": binding.version.value,
+            "order_version": ctx["order_version"],
             "staff_id": ctx["staff_id"],
             "staff_name": ctx["staff_name"],
             "segment_id": ctx.get("segment_id"),
@@ -778,13 +809,8 @@ class LineGroupHelperApplication:
             "proposed_by": proposed_by,
             "proposer_user_id": user_id,
         }
-        save_group_helper_proposal(
-            unit_of_work,
-            _FAMILY_START_PROPOSAL,
-            ctx["case_no"],
-            inbox.event.event_id.value,
-            proposal,
-        )
+        if save_group_helper_proposal(unit_of_work, _FAMILY_START_PROPOSAL, case_no, proposal_ref, proposal) != proposal:
+            return
         card = configured_payload(
             unit_of_work,
             "helper-confirm-start-card",
@@ -794,6 +820,7 @@ class LineGroupHelperApplication:
                 picked.isoformat(),
                 end_day.isoformat(),
                 proposed_by=proposed_by,
+                proposal_ref=proposal_ref,
             ),
             {
                 "case_no": ctx["case_no"],
@@ -821,12 +848,46 @@ class LineGroupHelperApplication:
                     )
         self._reply_flex(inbox, unit_of_work, group_id, card, "confirm-start-card")
 
+    def _current_start_proposal(
+        self, inbox: Any, unit_of_work: Any, group_id: str, ctx: dict[str, Any], proposal_ref: str,
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        case_no = ctx["case_no"]
+        lock_group_postponement(unit_of_work, case_no)
+        proposal = load_latest_group_helper_proposal(unit_of_work, _FAMILY_START_PROPOSAL, case_no, current_read=True)
+        if not proposal and not proposal_ref:
+            return None
+        if proposal and proposal.get("start_date") and proposal.get("proposal_ref", "") == proposal_ref:
+            if not proposal_ref:
+                return proposal, ctx
+            binding = postponement_group_binding(unit_of_work, case_no)
+            if (binding and binding.group_id and binding.group_id.value == group_id
+                    and binding.version.value == proposal.get("group_binding_version")):
+                current_ctx = self._load_case_context(
+                    unit_of_work, case_no, inbox.event.source.user_id.value, current_read=True,
+                )
+                if (current_ctx and not current_ctx.get("service_commenced")
+                        and current_ctx["order_version"] == proposal.get("order_version")):
+                    return proposal, current_ctx
+        if proposal_ref:
+            decision = load_group_helper_proposal(
+                unit_of_work, _FAMILY_START_PROPOSAL, case_no, inbox.event.event_id.value, current_read=True,
+            )
+            if decision and decision.get("cleared"):
+                return None
+        self._reply_text(
+            inbox, unit_of_work, group_id,
+            "開工確認未完成：這張開工日期確認單已失效，請從小幫手重新選擇日期。",
+            "confirm-start-stale-card",
+        )
+        return None
+
     def _handle_confirm_start_agree(
         self,
         inbox: Any,
         unit_of_work: Any,
         group_id: str,
         ctx: dict[str, Any],
+        proposal_ref: str = "",
     ) -> None:
         user_id_obj = getattr(inbox.event.source, "user_id", None)
         user_id = getattr(user_id_obj, "value", str(user_id_obj or ""))
@@ -841,9 +902,10 @@ class LineGroupHelperApplication:
             )
             return
 
-        proposal = load_latest_group_helper_proposal(unit_of_work, _FAMILY_START_PROPOSAL, ctx["case_no"])
-        if not proposal or proposal.get("cleared") or not proposal.get("start_date"):
+        current = self._current_start_proposal(inbox, unit_of_work, group_id, ctx, proposal_ref)
+        if current is None:
             return
+        proposal, ctx = current
 
         proposed_by = str(proposal.get("proposed_by") or "staff")
         proposer_user_id = str(proposal.get("proposer_user_id") or "")
@@ -863,9 +925,30 @@ class LineGroupHelperApplication:
                     return
 
         start_day = _iso_date_or_none(proposal["start_date"])
-        if not ctx["staff_id"] or start_day is None:
+        subject = proposal if proposal_ref else ctx
+        staff_id = subject.get("staff_id")
+        if not staff_id or start_day is None:
             return
-
+        if not ctx["is_admin"] and ctx["is_staff"] and not ctx["is_customer"] and ctx["staff_id"] != staff_id:
+            return
+        bilateral = bool(proposal_ref and proposer_user_id) and not ctx["is_admin"] and (
+            (proposed_by == "staff" and ctx["is_customer"])
+            or (proposed_by == "customer" and ctx["is_staff"])
+        )
+        if bilateral:
+            if proposed_by == "customer" and ctx["staff_id"] != staff_id:
+                return
+            proposer = self._load_case_context(unit_of_work, ctx["case_no"], proposer_user_id, current_read=True)
+            if proposer is None or not (
+                (proposed_by == "staff" and proposer["is_staff"] and proposer["staff_id"] == staff_id)
+                or (proposed_by == "customer" and proposer["is_customer"])
+            ):
+                self._reply_text(
+                    inbox, unit_of_work, group_id,
+                    "開工確認未完成：提案方的案件身分已變更，請從小幫手重新選擇日期。",
+                    "confirm-start-stale-proposer",
+                )
+                return
         app = self._service_start_app(unit_of_work)
         if app is None:
             raise RuntimeError("group_helper_service_start_workflow_missing")
@@ -874,15 +957,16 @@ class LineGroupHelperApplication:
             view = app.submit_in_current_unit_of_work(
                 ServiceStartSubmission(
                     ctx["case_no"],
-                    int(ctx["staff_id"]),
-                    ctx.get("segment_id"),
+                    int(staff_id),
+                    subject.get("segment_id"),
                     ServiceStartDecision.ACCEPTED,
                     start_day,
-                    int(ctx["order_version"]),
+                    int(proposal["order_version"] if proposal_ref else ctx["order_version"]),
                     key,
-                    assignment_id=ctx.get("assignment_id"),
+                    assignment_id=subject.get("assignment_id"),
                 ),
                 enqueue_group_schedule=False,
+                group_bilateral_confirmation=bilateral,
             )
             if view.status == "substitute_required":
                 raise ServiceStartConflict("service_start_coordination_retired", "請從原案件的多月嫂排班調整。")

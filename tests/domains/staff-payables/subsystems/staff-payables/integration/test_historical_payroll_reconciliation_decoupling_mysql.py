@@ -532,6 +532,35 @@ def test_historical_baseline_sync_admin_entry_reads_back_undated_48000_once(mysq
         mysql_connection.commit()
 
 
+def test_historical_completed_payroll_replays_the_committed_creation(mysql_connection):
+    from api.dependencies.durable_job_handlers import completed_payroll_backfill_handler
+    from subsystems.payroll.completed_backfill_jobs import build_completed_backfill_command
+
+    case_no = "115994521"
+    with mysql_connection.cursor() as cursor:
+        _, staff = _seed_historical_case(
+            cursor, case_no=case_no, client_name="Synthetic historical backfill replay",
+            staff_specs=({"name": "Synthetic historical replay caregiver", "identity_card": "F223456111"},),
+        )
+    mysql_connection.commit()
+    command = build_completed_backfill_command(uuid4(), case_no)
+    created, reference = completed_payroll_backfill_handler(command.payload)
+    assert created["action"] == "created"
+    assert created["created_assignment_ids"] == (staff[0]["assignment_id"],)
+    assert reference.endswith(":created")
+
+    scope = {"case_nos": (case_no,), "staff_ids": (staff[0]["staff_id"],)}
+    before = _snapshot_tables(mysql_connection, **scope)
+    mysql_connection.commit()
+    assert len(before["staff_obligations"]) == 1
+    assert completed_payroll_backfill_handler(command.payload) == (created, reference)
+
+    other = build_completed_backfill_command(uuid4(), case_no)
+    unchanged, _ = completed_payroll_backfill_handler(other.payload)
+    assert unchanged["action"] == "unchanged"
+    assert _snapshot_tables(mysql_connection, **scope) == before
+
+
 @pytest.mark.parametrize(
     "case_no,has_assignment,has_rate_snapshot,accounting_closed,reason",
     [

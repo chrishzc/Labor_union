@@ -457,6 +457,11 @@ class OrderTermsWorkflow:
             if historical_contract and (replacement_service_dates is not None or replacement_allocations
                     or replacement_assignment_dates or allow_started_service_change):
                 raise ValueError("historical_terms_scheduling_change_conflict")
+            if historical_contract and facts.planned_service_dates and (
+                proposed_terms.service_time != facts.order.terms.service_time
+                or proposed_terms.service_hours_per_day != facts.order.terms.service_hours_per_day
+            ):
+                raise ValueError("historical_terms_scheduling_change_conflict")
             scheduling = build_preassignment_terms_candidate(
                 replace(facts.scheduling, segments=(), service_started=False),
                 facts.order.terms, proposed_terms,

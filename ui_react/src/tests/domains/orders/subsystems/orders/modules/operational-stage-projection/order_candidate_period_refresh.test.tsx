@@ -42,6 +42,7 @@ it('shows waiting-deposit dates in a disclosure and keeps the candidate eligible
   expect(advisoryGroup.getByText('未設定 檔期提醒測試月嫂')).toBeVisible();
   fireEvent.click(advisoryGroup.getByText('查看等待訂金保留日期'));
   expect(advisoryGroup.getByRole('listitem')).toHaveTextContent('其他案件等待訂金保留，僅提醒：2026-11-15（服務時段待確認）');
-  expect(advisoryGroup.queryByText(/七天緩衝期重疊|2026-12-01/)).not.toBeInTheDocument();
+  expect(advisoryGroup.getByText('七天緩衝期重疊，僅提醒：2026-12-01')).toHaveClass('candidate-date-advisory');
+  expect(advisoryGroup.queryByText(/空閒/)).not.toBeInTheDocument();
   expect(advisoryGroup.getByRole('button', { name: '加入候選池（檔期提醒測試月嫂）' })).toBeEnabled();
 });

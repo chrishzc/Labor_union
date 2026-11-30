@@ -69,6 +69,10 @@
 
 - **未付訂金人工放行（`GET /api/v1/orders/{case_no}/client-finance/deposit-skip`、`POST /api/v1/orders/{case_no}/client-finance/deposit-skip/preview`、`POST /api/v1/orders/{case_no}/client-finance/deposit-skip/apply`）**：遇突發狀況時，admin 可經專用 Preview／Apply 放行一般市民、補助市民、原住民及非市民案件。身分別名依 `IDENTITY-FIX-01／02／04` 對照，案件須有尚未付清的訂金應收。放行透過 outbox 交 Orders 推至 `訂單成立`，Operational Stage 標示「定金未付，已人工放行」。Payment terms 異動使放行失效。LINE 案件群組綁定仍要求 `settlement_state = settled`。
 
+<a id="automatic-first-schedule-deposit"></a>
+
+- **自動首排的訂金義務已滿足**。Client Finance 提供正式唯讀判定，訂金已正式核銷至 `settled`，或依完整現行付款條件及正式身分／補助方案確認本案訂金應付為零，皆符合。補助市民及原住民須依本案 [全額免自備資格](22A_案件帳務三方案與補助流向正式規格.md#full-subsidy-no-advance) 判定，不能只按身分類別一律免收。正式免訂金不要求建立零元付款義務、核銷或虛構收款。付款條件缺漏、查無義務、未付款及未付訂金人工放行均不得當成已滿足。Scheduling 自動首排在寫入交易內重讀此判定，不能用舊 Query 結果授權寫入。
+
 <a id="client-cancellation-settlement"></a>
 
 ### 3.2 取消結算、違約金與 `direction` 契約

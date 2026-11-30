@@ -101,7 +101,7 @@ def test_paid_second_stage_refund_preserves_its_source_due_date(original_due):
 
 
 @pytest.mark.parametrize("before_amount", [0, 5000])
-def test_zero_service_correction_only_cancels_an_outstanding_stage(before_amount):
+def test_zero_service_correction_only_cancels_an_outstanding_stage(before_amount: int) -> None:
     planned_start = date(2026, 10, 1)
     original_due_date = planned_start + timedelta(days=15)
     source = ClientFinanceTermsSourceFacts(
@@ -846,6 +846,83 @@ def test_late_sinopac_owner_preview_requires_real_case_and_prices_earned_service
     bank["direction"] = "outgoing"
     with pytest.raises(ValueError, match="late_service_end_receipt_requires_sinopac_income"):
         module.preview_client_service_end_receipt(connection, row_id=10, case_no=order["case_no"])
+
+
+@pytest.mark.parametrize("prior_event", [None, 12])
+def test_historical_classification_only_receipt_requires_same_case_formal_prior_settlement(
+    monkeypatch: pytest.MonkeyPatch, prior_event: int | None,
+) -> None:
+    from infrastructure.mysql import client_service_end_receipt_preview as module
+
+    case = "116000001"
+    occurred = date(2026, 10, 1)
+    calls: list[tuple[str, int | None]] = []
+
+    class Cursor:
+        row: dict[str, object] | None = None
+
+        def __enter__(self) -> "Cursor":
+            return self
+
+        def __exit__(self, *_: object) -> bool:
+            return False
+
+        def execute(self, sql: str, parameters: tuple[object, ...]) -> None:
+            assert sql.startswith("SELECT")
+            if "FROM client_finance_accounts" in sql:
+                self.row = {"aggregate_version": 2}
+            elif "FROM finance_import_rows" in sql:
+                self.row = {
+                    "format_id": "sinopac", "direction": "incoming", "transaction_date": occurred,
+                    "currency": "TWD", "credit": 5000, "debit": 0, "reconciliation_status": "pending",
+                    "canonical_fact_version": 3, "effective_classification_type": "client_receipt",
+                    "bank_references": {"銷帳編號": "99781699116001"},
+                }
+            elif "AS confirmation" in sql and "FROM order_lifecycle_control_state" in sql:
+                self.row = {
+                    "id": 31, "cancellation_event_id": 23, "cancellation_control_event_id": 22,
+                    "order_version": 4, "official_service_day_count": 0, "event_service_days": 0,
+                    "confirmation": {"confirmed_established": True, "confirmed_actual_service_day_count": 0,
+                                     "classification_only": True},
+                }
+            elif "FROM order_cancellation_apply_receipts" in sql:
+                assert parameters == (case, 22, 4)
+                self.row = {"cancellation_event_id": prior_event} if prior_event is not None else None
+            elif "FROM client_obligations" in sql:
+                self.row = None
+            else:
+                raise AssertionError(sql)
+
+        def fetchone(self) -> dict[str, object] | None:
+            return self.row
+
+        def fetchall(self) -> tuple[()]:
+            return ()
+
+    def original_settlement(
+        connection: object, case_no: str, *, cancellation_event_id: int | None = None,
+    ) -> SimpleNamespace:
+        calls.append((case_no, cancellation_event_id))
+        return SimpleNamespace(service_due_ntd=0, fee_ntd=0)
+
+    monkeypatch.setattr(module, "select_order", lambda *args, **kwargs: {
+        "case_no": case, "status": "成立後未服務", "lifecycle_version": 4,
+        "service_days": 30, "actual_start_date": None, "actual_end_date": None,
+    })
+    monkeypatch.setattr(module, "resolve_client_virtual_account",
+                        lambda *args: {"result": "resolved", "case_no": case})
+    monkeypatch.setattr(module, "query_case_net_cash", lambda *args: 0)
+    monkeypatch.setattr(module, "query_cancellation_accounting", original_settlement)
+    connection = SimpleNamespace(cursor=Cursor)
+    if prior_event is None:
+        with pytest.raises(ValueError, match="late_service_end_receipt_finance_settlement_missing"):
+            module.preview_client_service_end_receipt(connection, row_id=10, case_no=case)
+        assert calls == []
+    else:
+        preview = module.preview_client_service_end_receipt(connection, row_id=10, case_no=case)
+        assert preview.cancellation_event_id == prior_event
+        assert preview.balance.new_refund_ntd == 5000
+        assert calls == [(case, prior_event)]
 
 
 @pytest.mark.parametrize("earned", [0, 2000])

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from domains.line.identities import LineUserId
-from subsystems.line.order_group_contracts import OrderLineAudience
+from subsystems.line.order_group_contracts import LineOrderGroupAudienceNotReady, OrderLineAudience
 
 
 class MySqlOrdersLineAudienceAdapter:
@@ -23,7 +23,7 @@ class MySqlOrdersLineAudienceAdapter:
             if str(order.get("deposit_settlement_state") or "") != "settled":
                 raise RuntimeError("settled_deposit_required_for_line_group")
             customer_id = str(order.get("customer_line_user_id") or "").strip()
-            cursor.execute(_ASSIGNED_STAFF_SQL, (case_no, case_no))
+            cursor.execute(_ASSIGNED_STAFF_SQL, (case_no,))
             staff_rows = tuple(cursor.fetchall() or ())
         staff_ids = tuple(
             sorted(
@@ -34,8 +34,10 @@ class MySqlOrdersLineAudienceAdapter:
                 }
             )
         )
-        if not customer_id or not staff_ids:
-            raise RuntimeError("order_line_audience_not_ready")
+        if not customer_id:
+            raise LineOrderGroupAudienceNotReady("customer" if staff_ids else "both")
+        if not staff_ids:
+            raise LineOrderGroupAudienceNotReady("staff")
         return OrderLineAudience(
             case_no,
             LineUserId(customer_id),
@@ -52,13 +54,71 @@ _ORDER_AUDIENCE_SQL = (
     "AND binding.binding_status='bound' AND binding.line_user_id=c.line_user_id "
     "WHERE o.case_no=%s FOR UPDATE"
 )
+# Shared by the group and staff-order reads. The matching plan alias is p.
+CURRENT_ACCEPTED_MATCHING_PLAN_PREDICATE = """
+    p.is_active=1 AND p.status IN ('proposed','accepted')
+    AND (SELECT response.response_value FROM matching_response_events response
+         WHERE response.plan_id=p.id AND response.segment_id IS NULL
+           AND response.response_type='customer_decision'
+         ORDER BY response.occurred_at_utc DESC, response.id DESC LIMIT 1)='accepted'
+    AND NOT EXISTS (
+        SELECT 1
+        FROM caregiver_matching_plan_segments candidate_segment
+        WHERE candidate_segment.plan_id=p.id
+          AND (SELECT response.response_value FROM matching_response_events response
+               WHERE response.plan_id=p.id AND response.segment_id=candidate_segment.id
+                 AND response.response_type='caregiver_willingness'
+               ORDER BY response.occurred_at_utc DESC, response.id DESC LIMIT 1)='unwilling'
+    )
+"""
+
+# Use the same staff for invitations and workspace membership. An effective
+# generation takes precedence, including when it has no eligible staff.
+ORDER_GROUP_STAFF_CTES = f"""
+    formal_staff AS (
+        SELECT DISTINCT a.case_no, a.staff_id
+        FROM scoped_orders o
+        JOIN case_staff_assignments a ON a.case_no=o.case_no
+        LEFT JOIN scheduling_aggregates g ON g.case_no=o.case_no
+        WHERE a.status IN ('planned','active')
+          AND (a.generation_id=g.effective_generation_id
+               OR (a.generation_id IS NULL AND g.effective_generation_id IS NULL))
+    ),
+    first_schedule_orders AS (
+        SELECT o.case_no, o.staff_id
+        FROM scoped_orders o
+        LEFT JOIN scheduling_aggregates g ON g.case_no=o.case_no
+        WHERE g.effective_generation_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM formal_staff f WHERE f.case_no=o.case_no)
+    ),
+    order_group_staff AS (
+        SELECT case_no, staff_id FROM formal_staff
+        UNION ALL
+        SELECT p.case_no, segment.staff_id
+        FROM first_schedule_orders o
+        JOIN caregiver_matching_plans p ON p.case_no=o.case_no
+        JOIN caregiver_matching_plan_segments segment ON segment.plan_id=p.id
+        WHERE {CURRENT_ACCEPTED_MATCHING_PLAN_PREDICATE}
+        UNION ALL
+        SELECT o.case_no, o.staff_id
+        FROM first_schedule_orders o
+        WHERE o.staff_id IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM caregiver_matching_plans p WHERE p.case_no=o.case_no)
+    )
+"""
+
 _ASSIGNED_STAFF_SQL = (
-    "SELECT DISTINCT binding.line_user_id FROM staff s "
+    "WITH scoped_orders AS (SELECT case_no, staff_id FROM orders WHERE case_no=%s), "
+    + ORDER_GROUP_STAFF_CTES
+    + "SELECT DISTINCT binding.line_user_id FROM order_group_staff assigned "
+    "JOIN staff s ON s.id=assigned.staff_id "
     "JOIN line_identity_role_bindings binding ON binding.subject_type='staff' "
     "AND binding.subject_reference=CAST(s.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci "
-    "AND binding.binding_status='bound' AND binding.line_user_id=s.line_user_id JOIN ("
-    "SELECT a.staff_id FROM case_staff_assignments a WHERE a.case_no=%s "
-    "AND a.status IN ('planned','active') UNION SELECT o.staff_id FROM orders o "
-    "WHERE o.case_no=%s AND o.staff_id IS NOT NULL) assigned ON assigned.staff_id=s.id"
+    "AND binding.binding_status='bound' AND binding.line_user_id=s.line_user_id"
 )
-__all__ = ["MySqlOrdersLineAudienceAdapter"]
+
+__all__ = [
+    "CURRENT_ACCEPTED_MATCHING_PLAN_PREDICATE",
+    "MySqlOrdersLineAudienceAdapter",
+    "ORDER_GROUP_STAFF_CTES",
+]

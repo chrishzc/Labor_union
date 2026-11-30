@@ -3,7 +3,7 @@
 from datetime import date, time
 from decimal import Decimal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 
 class HistoricalCaregiverDaysBody(BaseModel):
@@ -35,6 +35,29 @@ class HistoricalAttributionDaysBody(BaseModel):
     actual_service_days: StrictInt = Field(gt=0)
 
 
+class HistoricalStaffServiceDates(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    staff_id: StrictInt = Field(gt=0)
+    service_dates: list[date] = Field(min_length=1)
+
+    @field_validator("service_dates", mode="before")
+    @classmethod
+    def require_calendar_dates(cls, dates):
+        if not isinstance(dates, list):
+            raise ValueError("service_dates must be a list")
+        for day in dates:
+            if type(day) is date:
+                continue
+            if not isinstance(day, str) or date.fromisoformat(day).isoformat() != day:
+                raise ValueError("service_dates must contain ISO calendar dates")
+        return dates
+
+
+class HistoricalSchedulePeriod(BaseModel):
+    start_date: date
+    end_date: date
+
+
 class HistoricalAssignmentServiceFactBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     assignment_identity: str = Field(min_length=1, max_length=191)
@@ -52,10 +75,26 @@ class HistoricalAttributionPreviewBody(BaseModel):
     caregivers: list[HistoricalAttributionDaysBody] = Field(max_length=20)
     evidence: str = Field(min_length=1, max_length=500)
     service_facts: list[HistoricalAssignmentServiceFactBody] = Field(default_factory=list, max_length=20)
+    service_dates_by_staff: list[HistoricalStaffServiceDates] | None = Field(default=None, min_length=1, max_length=20)
+    order_actual_start_date: date | None = None
+
+    @field_validator("order_actual_start_date", mode="before")
+    @classmethod
+    def require_order_actual_start_date(cls, value: object) -> date | None:
+        if value is None or type(value) is date:
+            return value
+        if isinstance(value, str):
+            parsed = date.fromisoformat(value)
+            if parsed.isoformat() == value:
+                return parsed
+        raise ValueError("order_actual_start_date must be an ISO calendar date")
 
     @model_validator(mode="after")
     def require_days_or_service_facts(self) -> "HistoricalAttributionPreviewBody":
-        if not self.caregivers and not self.service_facts:
+        if self.order_actual_start_date is not None:
+            if self.caregivers or self.service_facts or self.service_dates_by_staff is not None:
+                raise ValueError("historical_order_actual_start_date_separate")
+        elif not self.caregivers and not self.service_facts:
             raise ValueError("historical_attribution_days_required")
         return self
 
@@ -99,6 +138,10 @@ class HistoricalServiceAccountingQueryView(BaseModel):
     client_identity_status: str
     assignments: list[HistoricalServiceAccountingAssignmentView]
     accounting_pending: list[str] = Field(default_factory=list)
+    schedule_period: HistoricalSchedulePeriod | None = None
+    official_service_dates: list[HistoricalStaffServiceDates] = Field(default_factory=list)
+    order_actual_start_date: date | None = None
+    can_correct_order_actual_start_date: bool = False
 
 
 class HistoricalServiceDaysAllocationView(BaseModel):
@@ -143,6 +186,9 @@ class HistoricalServiceAccountingPreviewView(BaseModel):
     client_subsidy_hours: float
     client_self_pay_service_hours: float
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    client_delta_ntd: int | None = None
+    subsidy_delta_ntd: int | None = None
+    accounting_pending: list[str] = Field(default_factory=list)
 
 
 class HistoricalServiceAccountingReceiptView(BaseModel):
@@ -157,6 +203,7 @@ class HistoricalServiceAccountingReceiptView(BaseModel):
     staff_obligation_amount_ntd: int
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     replayed: bool
+    accounting_pending: list[str] = Field(default_factory=list)
 
 
 class HistoricalPrecisionRestartPreviewBody(BaseModel):

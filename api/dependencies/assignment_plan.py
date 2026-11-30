@@ -42,8 +42,9 @@ def get_assignment_plan_application():
         connection.close()
 
 
-def build_assignment_plan_application(connection, *, office_execution=None):
-    repository = MySqlAssignmentPlanRepository(connection, office_execution=office_execution)
+def build_assignment_plan_application(connection, *, office_execution=None, automatic_first_schedule: bool = False):
+    repository = MySqlAssignmentPlanRepository(connection, office_execution=office_execution,
+                                              automatic_first_schedule=automatic_first_schedule)
     clock = SystemBusinessClock()
     workflow = AssignmentPlanWorkflow(
         repository,

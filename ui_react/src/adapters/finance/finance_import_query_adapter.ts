@@ -103,6 +103,7 @@ const RECONCILIATION_UNAVAILABLE_LABELS: Readonly<Record<string, string>> = {
   items_not_unique: '本案同月有多筆待核銷款項，無法唯一指定。',
   no_eligible_item: '找不到可帶入核對的款項。',
   subsidy_service_not_completed: '本案尚未完成服務，請先至案件帳務確認服務與款項狀態。',
+  late_service_end_receipt_accounting_requires_review: '本案原入款的帳務資料需先核對。',
   late_service_end_receipt_finance_owner_missing: '本案缺少客戶帳務資料，無法核銷這筆原入款。',
   late_service_end_receipt_finance_settlement_missing: '本案找不到與正式終止紀錄相符的帳務結算，無法核銷原入款。',
   late_service_end_receipt_cancellation_not_verified: '本案缺少可核對的正式零服務終止紀錄，無法核銷原入款。',

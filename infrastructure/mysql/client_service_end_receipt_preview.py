@@ -8,6 +8,10 @@ from decimal import Decimal
 from collections.abc import Mapping
 from typing import Any
 
+from pydantic import TypeAdapter, ValidationError
+from pymysql.connections import Connection
+from pymysql.cursors import DictCursor
+
 from domains.client_finance.obligation_planning import (
     LateServiceEndReceiptBalance,
     _build_stage_plans,
@@ -177,7 +181,7 @@ def _terminal_charge_facts(
 
 
 def _historical_terminal_charge_facts(
-    connection: Any, cursor: Any, case_no: str,
+    connection: Connection, cursor: DictCursor, case_no: str,
 ) -> tuple[int, int, str, int] | None:
     cursor.execute(
         "SELECT r.id,r.cancellation_event_id,r.cancellation_control_event_id,r.order_version,"
@@ -198,10 +202,14 @@ def _historical_terminal_charge_facts(
     if historical is None or historical["confirmation"] in (None, "null", b"null"):
         return None
     raw = historical["confirmation"]
-    confirmation = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    try:
+        confirmation = TypeAdapter(dict[str, object]).validate_python(
+            json.loads(raw) if isinstance(raw, (str, bytes)) else raw, strict=True,
+        )
+    except ValidationError as error:
+        raise ValueError("late_service_end_receipt_cancellation_not_verified") from error
     if (
-        not isinstance(confirmation, Mapping)
-        or confirmation.get("confirmed_established") is not True
+        confirmation.get("confirmed_established") is not True
         or type(confirmation.get("confirmed_actual_service_day_count")) is not int
         or confirmation["confirmed_actual_service_day_count"] != 0
         or historical["official_service_day_count"] != 0

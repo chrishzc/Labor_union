@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+import logging
 from typing import Any, Callable, Literal, Mapping, Protocol
 
 from domains.orders.auto_completion import (
@@ -152,24 +153,34 @@ class AutoCompleteOrderService:
             status = str(envelope['locked_order']['status'])
             facts = validate_order_lifecycle_facts(status, 'evaluation_time_reached', envelope['authoritative_facts']).validated_facts
             blockers = facts.transition_blockers['auto_complete']
+            completion_instant = facts.completion_instant
+            if status == '訂單成立' and facts.effective_scheduling_generation_id is None:
+                completion_instant = None
             if status in {'訂單完成', '歷史訂單－服務完成'}:
                 state = 'completed'
             elif status in {'訂單取消', '成立後未服務'}:
                 state = 'cancelled'
-            elif facts.completion_instant is None:
+            elif completion_instant is None:
                 state = 'awaiting_schedule'
             elif blockers:
                 state = 'blocked'
             elif status not in {'服務中', '歷史訂單－服務中'}:
                 state = 'awaiting_service'
-            elif request.evaluation_at < facts.completion_instant:
+            elif request.evaluation_at < completion_instant:
                 state = 'waiting'
             else:
                 state = 'due'
-            return AutoCompletionStatus(request.case_no, status, facts.completion_instant, state, blockers)
+            return AutoCompletionStatus(request.case_no, status, completion_instant, state, blockers)
         except AutoCompletionRepositoryNotFoundError as error:
             raise _error(request, ErrorCategory.NOT_FOUND, 'order_not_found', '找不到此訂單。') from error
+        except AutoCompletionRepositoryConflictError as error:
+            raise _error(request, ErrorCategory.CONFLICT, 'order_version_conflict', '訂單資料已更新，請重新查詢。') from error
         except (AutoCompletionRepositoryIntegrityError, ValueError, TypeError) as error:
+            logging.getLogger(__name__).warning(
+                "auto_completion_authoritative_facts_invalid for case %s: %s",
+                request.case_no,
+                error,
+            )
             raise _error(request, ErrorCategory.DOMAIN_BLOCKED, 'auto_completion_authoritative_facts_invalid', '服務完成資料尚未齊備或不一致。', ('auto_complete.authoritative_facts_invalid',)) from error
 
     def apply(self, request: AutoCompletionApplyRequest) -> AutoCompletionReceipt:

@@ -5,15 +5,19 @@ Description: 驗證 Orders Auto Completion 以 canonical Bridge 分頁enqueue、
 
 from datetime import datetime
 import hashlib
+from unittest.mock import Mock
 
 import pytest
 
+from infrastructure.mysql.background_job_repository import BackgroundJob, BackgroundJobRepository
+from infrastructure.mysql.order_auto_completion_job_repository import MySqlAutoCompletionPayrollRecovery
 from shared_kernel.clock import TAIPEI_TIME_ZONE
 from subsystems.jobs.command_application import DurableJobAcceptance
 from subsystems.orders.auto_completion_job_dispatch import (
     AutoCompletionJobDispatcher,
     DueOrderAutoCompletion,
 )
+from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
 
 
 class DueOrderReader:
@@ -89,6 +93,35 @@ def test_dispatcher_records_an_existing_durable_command_as_a_duplicate_not_succe
     assert receipt.enqueued_count == 0
     assert receipt.duplicate_count == 1
     assert enqueuer.commands == []
+
+
+def test_dispatcher_does_not_recover_a_terminal_non_payroll_blocker():
+    reader = DueOrderReader({None: (_due("CASE-A"),), "CASE-A": ()})
+    enqueuer = CommandEnqueuer(("CASE-A",))
+    jobs = Mock(spec=BackgroundJobRepository)
+    jobs.get_job.return_value = BackgroundJob(
+        "existing-CASE-A", "original-completion", "failed", None,
+        {
+            "kind": "failure",
+            "schema_version": 1,
+            "error": {
+                "category": "domain_blocked",
+                "code": "auto_completion_blocked",
+                "retryable": False,
+            },
+        },
+        "orders_auto_completion_apply",
+    )
+    payroll = Mock(spec=PayrollRebuildWorkflow)
+    recovery = MySqlAutoCompletionPayrollRecovery(jobs, payroll)
+
+    receipt = AutoCompletionJobDispatcher(reader, enqueuer, recovery).dispatch_due_orders(
+        datetime(2026, 8, 4, 17, tzinfo=TAIPEI_TIME_ZONE),
+    )
+
+    assert receipt.duplicate_count == 1
+    assert enqueuer.commands == []
+    payroll.completion_sources_are_ready.assert_not_called()
 
 
 def test_dispatcher_rejects_a_non_advancing_or_unsorted_reader_page():

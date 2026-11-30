@@ -18,11 +18,12 @@ from domains.line.delivery import LineDeliveryRequest, LineDeliveryStatus, LineD
 from domains.line.identities import LineDeliveryTaskId, LineGroupId, LineUserId
 from domains.line.order_group import LineGroupInvitationRelay, LineOrderGroupBindingConflict, LineOrderGroupBindingNotFound, LineOrderGroupBindingSnapshot, LineOrderGroupBindingStatus
 from infrastructure.mysql.line_media_order_group_repository import MySqlLineOrderGroupBindingRepository
+from infrastructure.mysql.line_order_group_adapters import MySqlOrdersLineAudienceAdapter
 from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
 from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.line.capabilities import LineCapabilityDeniedError
 from subsystems.line.order_group_application import LineOrderGroupAdminApplication, LineOrderGroupQueryApplication
-from subsystems.line.order_group_contracts import DeleteLineOrderGroupHistoryCommand, OrderLineAudience, UnbindLineOrderGroupCommand
+from subsystems.line.order_group_contracts import DeleteLineOrderGroupHistoryCommand, LineOrderGroupAudienceNotReady, OrderLineAudience, UnbindLineOrderGroupCommand
 
 
 @pytest.mark.parametrize("blocked", [None, "stale", "newer", "timeout"])
@@ -107,8 +108,6 @@ def test_group_invitation_resend_queues_only_the_exact_recipient_once(blocked):
 
 
 def prepare_paid_group_todos(connection):
-    connection.db.execute("ALTER TABLE orders ADD COLUMN status TEXT DEFAULT '訂單成立'")
-    connection.db.execute('CREATE TABLE client_deposit_settlement_projection (case_no TEXT PRIMARY KEY,settlement_state TEXT,contracted_amount_ntd INT)')
     for case, order_status, state, amount, group in (
         ('PAID-1','訂單成立','settled',12000,None),
         ('PAID-2','洽談中','settled',18000,None),
@@ -235,10 +234,15 @@ class Connection:
         self.db.create_function('CONCAT', -1, lambda *values: ''.join(str(value) for value in values))
         self.executed = []
         self.db.executescript('''
-          CREATE TABLE orders (case_no TEXT PRIMARY KEY, client_id INT, staff_id INT);
+          CREATE TABLE orders (case_no TEXT PRIMARY KEY, client_id INT, staff_id INT, status TEXT DEFAULT '訂單成立');
           CREATE TABLE clients (id INT PRIMARY KEY, name TEXT, line_user_id TEXT);
           CREATE TABLE staff (id INT PRIMARY KEY, name TEXT, line_user_id TEXT, union_no TEXT);
-          CREATE TABLE case_staff_assignments (case_no TEXT, staff_id INT, status TEXT);
+          CREATE TABLE case_staff_assignments (case_no TEXT, staff_id INT, status TEXT, generation_id INT);
+          CREATE TABLE scheduling_aggregates (case_no TEXT PRIMARY KEY, effective_generation_id INT);
+          CREATE TABLE caregiver_matching_plans (id INT PRIMARY KEY, case_no TEXT, is_active INT, status TEXT);
+          CREATE TABLE caregiver_matching_plan_segments (id INT PRIMARY KEY, plan_id INT, staff_id INT);
+          CREATE TABLE matching_response_events (id INT PRIMARY KEY, plan_id INT, segment_id INT, response_type TEXT, response_value TEXT, occurred_at_utc TEXT);
+          CREATE TABLE client_deposit_settlement_projection (case_no TEXT PRIMARY KEY, settlement_state TEXT, contracted_amount_ntd INT);
           CREATE TABLE line_identity_role_bindings (subject_type TEXT, subject_reference TEXT, binding_status TEXT, line_user_id TEXT);
           CREATE TABLE line_order_group_bindings (case_no TEXT PRIMARY KEY, group_id TEXT, binding_status TEXT, aggregate_version INT, updated_at_utc TEXT, last_invitation_at_utc TEXT);
           CREATE TABLE line_order_group_binding_events (id INTEGER PRIMARY KEY, case_no TEXT, action TEXT, resulting_group_id TEXT, resulting_version INT, occurred_at_utc TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -251,14 +255,14 @@ class Connection:
         connection = self
         class Cursor:
             def execute(self, sql, args=()):
-                assert connection.writes or sql.lstrip().startswith('SELECT'), 'workspace attempted a mutation'
+                assert connection.writes or sql.lstrip().startswith(('SELECT', 'WITH scoped_orders AS')), 'workspace attempted a mutation'
                 connection.executed.append((sql, tuple(args)))
                 if connection.writes and sql.startswith('SET @line_group_history_delete_'):
                     return  # MySQL session state and immutable triggers are exercised by the schema tests.
-                sql = sql.replace('%s', '?')
+                sql = sql.removesuffix(' FOR UPDATE').replace('%s', '?')
                 sql = re.sub(r'CAST\((\w+\.id) AS CHAR CHARACTER SET utf8mb4\)\s*COLLATE utf8mb4_unicode_ci', r'CAST(\1 AS TEXT)', sql)
                 if connection.writes:
-                    sql = sql.removesuffix(' FOR UPDATE').replace('INSERT IGNORE', 'INSERT OR IGNORE')
+                    sql = sql.replace('INSERT IGNORE', 'INSERT OR IGNORE')
                 cursor.execute(sql, args)
 
             @property
@@ -282,7 +286,7 @@ def seed(connection, index=1, *, status='bound'):
     db.execute('INSERT INTO clients VALUES (?,?,?)', (index, f'客戶{index}', f'U-c{index}'))
     db.execute('INSERT INTO staff (id,name,line_user_id) VALUES (?,?,?)', (index, f'月嫂{index}', f'U-s{index}'))
     db.execute('UPDATE staff SET union_no=? WHERE id=?', (f'A{index:03d}', index))
-    db.execute('INSERT INTO orders VALUES (?,?,?)', (case,index,index))
+    db.execute('INSERT INTO orders(case_no,client_id,staff_id) VALUES (?,?,?)', (case,index,index))
     db.executemany('INSERT INTO line_identity_role_bindings VALUES (?,?,?,?)', [('customer',str(index),'bound',f'U-c{index}'),('staff',str(index),'bound',f'U-s{index}')])
     db.execute('INSERT INTO line_order_group_bindings VALUES (?,?,?,?,?,?)', (case,f'C-group-{index}',status,1,'2026-10-15 01:00:00',None))
     db.execute('INSERT INTO line_order_group_binding_events VALUES (?,?,?,?,?,?)', (index,case,'bound',f'C-group-{index}',1,'2026-10-15 01:00:00'))
@@ -345,11 +349,87 @@ def test_rebinding_never_reuses_old_group_membership_or_invitation(store):
 def test_current_assignments_include_multiple_staff_and_exclude_ended_assignment(store):
     connection,repository=store;case=seed(connection)
     connection.db.executemany('INSERT INTO staff (id,name,line_user_id) VALUES (?,?,?)',[(2,'支援月嫂','U-s2'),(3,'已結束月嫂','U-s3')])
-    connection.db.executemany('INSERT INTO case_staff_assignments VALUES (?,?,?)',[(case,2,'planned'),(case,1,'active'),(case,3,'ended')])
+    connection.db.executemany('INSERT INTO case_staff_assignments(case_no,staff_id,status) VALUES (?,?,?)',[(case,2,'planned'),(case,1,'active'),(case,3,'ended')])
     connection.db.execute("INSERT INTO line_identity_role_bindings VALUES ('staff','2','bound','U-s2')")
     members=repository.workspace_get(case).members
     assert len(members)==3 and {member.name for member in members}=={'客戶1','月嫂1','支援月嫂'}
     assert {member.membership_status for member in members}=={'pending'}
+
+
+@pytest.mark.parametrize(
+    'plan_state,latest_decision,latest_willingness,formal_binding,expected_name,expected_line_id',
+    [
+        ('proposed', 'accepted', None, None, '媒合月嫂', 'U-plan'),
+        ('accepted', 'accepted', 'willing', None, '媒合月嫂', 'U-plan'),
+        ('accepted', 'accepted', 'unwilling', None, None, None),
+        ('proposed', 'declined', None, None, None, None),
+        ('proposed', None, None, None, None, None),
+        ('superseded', 'accepted', None, None, None, None),
+        ('accepted', 'accepted', 'unwilling', 'U-formal', '正式指派月嫂', 'U-formal'),
+        ('accepted', 'accepted', None, 'U-previous-binding', '正式指派月嫂', None),
+        (None, None, None, None, '月嫂1', 'U-s1'),
+    ],
+)
+def test_invitation_and_workspace_share_current_staff_scope(
+    store: tuple[Connection, MySqlLineOrderGroupBindingRepository],
+    plan_state: str | None,
+    latest_decision: str | None,
+    latest_willingness: str | None,
+    formal_binding: str | None,
+    expected_name: str | None,
+    expected_line_id: str | None,
+) -> None:
+    connection, repository = store
+    case_no = seed(connection)
+    db = connection.db
+    db.execute("INSERT INTO client_deposit_settlement_projection VALUES (?,'settled',12000)", (case_no,))
+    db.executemany(
+        'INSERT INTO staff (id,name,line_user_id) VALUES (?,?,?)',
+        [(2, '媒合月嫂', 'U-plan'), (3, '正式指派月嫂', 'U-formal')],
+    )
+    db.execute("INSERT INTO line_identity_role_bindings VALUES ('staff','2','bound','U-plan')")
+    if plan_state is not None:
+        # A legacy order field and an earlier accepted response both remain on purpose.
+        db.execute("INSERT INTO caregiver_matching_plans VALUES (1,?,NULL,'superseded')", (case_no,))
+        db.execute('INSERT INTO caregiver_matching_plan_segments VALUES (10,1,1)')
+        db.execute("INSERT INTO matching_response_events VALUES (1,1,NULL,'customer_decision','accepted','2026-11-18 10:00:00')")
+        db.execute("INSERT INTO matching_response_events VALUES (4,1,10,'caregiver_willingness','unwilling','2026-11-20 10:00:00')")
+        db.execute('INSERT INTO caregiver_matching_plans VALUES (2,?,?,?)',
+                   (case_no, None if plan_state == 'superseded' else 1, plan_state))
+        db.execute('INSERT INTO caregiver_matching_plan_segments VALUES (20,2,2)')
+        if latest_decision is not None:
+            db.execute("INSERT INTO matching_response_events VALUES (2,2,NULL,'customer_decision','accepted','2026-11-19 10:00:00')")
+            db.execute("INSERT INTO matching_response_events VALUES (3,2,NULL,'customer_decision',?,'2026-11-19 10:00:00')", (latest_decision,))
+        if latest_willingness is not None:
+            # In the withdrawal case, the other segment is still eligible alone.
+            segment_id = 21 if latest_willingness == 'unwilling' else 20
+            if segment_id == 21:
+                db.execute('INSERT INTO caregiver_matching_plan_segments VALUES (21,2,3)')
+            earlier_willingness = 'willing' if latest_willingness == 'unwilling' else 'unwilling'
+            db.executemany(
+                "INSERT INTO matching_response_events VALUES (?,2,?,'caregiver_willingness',?,'2026-11-19 11:00:00')",
+                [(5, segment_id, earlier_willingness), (6, segment_id, latest_willingness)],
+            )
+    if formal_binding is not None:
+        db.execute('INSERT INTO scheduling_aggregates VALUES (?,7)', (case_no,))
+        db.execute("INSERT INTO case_staff_assignments VALUES (?,3,'planned',7)", (case_no,))
+        db.execute("INSERT INTO case_staff_assignments VALUES (?,1,'planned',6)", (case_no,))
+        db.execute("INSERT INTO line_identity_role_bindings VALUES ('staff','3','bound',?)", (formal_binding,))
+
+    record = repository.workspace_get(case_no)
+    assert record is not None
+    members = [member for member in record.members if member.role == 'staff']
+    assert [member.name for member in members] == ([] if expected_name is None else [expected_name])
+
+    audience_reader = MySqlOrdersLineAudienceAdapter(connection)
+    if expected_line_id is None:
+        with pytest.raises(LineOrderGroupAudienceNotReady) as error:
+            audience_reader.get(case_no)
+        assert error.value.affected_side == 'staff'
+    else:
+        audience = audience_reader.get(case_no)
+        assert audience is not None
+        assert audience.staff_line_user_ids == (LineUserId(expected_line_id),)
 
 
 def test_missing_binding_evidence_is_unknown_and_unknown_actor_remains_unidentified(store):
@@ -404,6 +484,29 @@ def test_http_workspace_is_typed_minimal_and_readonly(monkeypatch,store):
     assert client.get('/api/v1/line/order-groups/workspace/missing/events/numbered').status_code==404
 
 
+def test_case_status_distinguishes_never_bound_released_bound_and_missing_orders(monkeypatch, store):
+    connection, repository = store
+    bound_case = seed(connection, 1, status='attention')
+    released_case = seed(connection, 2)
+    connection.db.execute("INSERT INTO orders(case_no) VALUES ('CASE-003')")
+    connection.db.execute(
+        "UPDATE line_order_group_bindings SET group_id=NULL,binding_status='released' WHERE case_no=?",
+        (released_case,),
+    )
+    client = make_client(monkeypatch, repository)
+    path = '/api/v1/line/order-groups'
+    for case_no, status in ((bound_case, 'bound'), (released_case, 'unbound'), ('CASE-003', 'unbound')):
+        response = client.get(f'{path}/{case_no}/status')
+        assert response.status_code == 200
+        assert response.json() == {'case_no': case_no, 'status': status}
+
+    absent = client.get(f'{path}/MISSING/status')
+    assert absent.status_code == 404
+    assert absent.json()['detail']['error']['code'] == 'order_not_found'
+    assert client.get(f'{path}/workspace/CASE-003').status_code == 404
+    assert all(sql.lstrip().startswith('SELECT') for sql, _ in connection.executed)
+
+
 @pytest.mark.parametrize('suffix',['numbered?page=0','numbered?page_size=201','numbered?status=unknown','numbered?search='+('x'*51),'CASE-001/events/numbered?page=0'])
 def test_http_rejects_invalid_query_before_read(monkeypatch,store,suffix):
     connection,repository=store
@@ -417,6 +520,7 @@ def test_unprivileged_reader_cannot_open_workspace(store):
     actor=ActorContext('admin:7',())
     with pytest.raises(LineCapabilityDeniedError): application.workspace_list(actor,search=None,status=None,page=1,page_size=25)
     with pytest.raises(LineCapabilityDeniedError): application.workspace_get(actor,'CASE-001')
+    with pytest.raises(LineCapabilityDeniedError): application.case_status(actor,'CASE-001')
     with pytest.raises(LineCapabilityDeniedError): application.workspace_events(actor,'CASE-001',page=1,page_size=25)
     assert not connection.executed
 

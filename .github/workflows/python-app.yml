@@ -369,6 +369,23 @@ jobs:
           tests/global/integration/test_historical_restart_to_weekly_report_mysql.py::test_historical_restart_reenters_canonical_scheduling_and_weekly_report
           tests/global/integration/test_historical_restart_to_weekly_report_mysql.py::test_holiday_precise_restart_keeps_historical_origin_excluded_mysql
 
+      - name: Verify completed historical schedule occupancy on disposable MySQL
+        if: ${{ !cancelled() && steps.database.outcome == 'success' }}
+        env:
+          APP_ENV: development
+        run: >-
+          python -m pytest -vv
+          tests/domains/orders/subsystems/orders/modules/historical-service-accounting/integration/test_historical_formal_schedule_disposable_mysql.py
+
+      - name: Verify formal assignment Apply and replay on disposable MySQL
+        if: ${{ !cancelled() && steps.database.outcome == 'success' }}
+        env:
+          APP_ENV: development
+          DB_DATABASE: lu_test_assignment_${{ github.run_id }}_${{ github.run_attempt }}
+          LABOR_UNION_TEST_MYSQL_DATABASE: lu_test_assignment_${{ github.run_id }}_${{ github.run_attempt }}
+        run: >-
+          python -m pytest -vv
+          tests/test_assignment_plan_durable_mysql_e2e.py
       - name: Run disposable MySQL holiday repricing and payment protection
         if: ${{ !cancelled() && steps.database.outcome == 'success' }}
         env:
@@ -610,6 +627,15 @@ jobs:
         run: |
           ruff check --select E9,F63,F7,F82 domains/client_finance/pricing_policy.py infrastructure/mysql/holiday_repricing.py subsystems/client_finance/pricing_configuration.py
           pyright domains/client_finance/pricing_policy.py infrastructure/mysql/holiday_repricing.py infrastructure/mysql/holiday_accounting_results.py
+      - name: Verify scheduling occupancy and fresh Apply
+        run: >-
+          python -m pytest -q
+          tests/test_scheduling_eligibility_collision.py
+          tests/domains/scheduling/subsystems/scheduling/modules/attendance-schedule-precision/test_actual_start_eligibility.py
+          tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/unit/test_segmented_availability_coverage.py
+          tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/unit/test_formal_plan_willing_candidate.py
+          tests/domains/scheduling/subsystems/scheduling/modules/matching-schedule-confirmation/unit/test_actual_start_occupancy.py
+          tests/domains/scheduling/subsystems/scheduling/modules/matching-schedule-confirmation/unit/test_assignment_plan_conflict_apply.py
       - name: Verify holiday pricing and historical exclusions
         id: holiday_contracts
         run: >-

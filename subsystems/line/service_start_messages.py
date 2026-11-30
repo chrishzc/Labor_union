@@ -399,6 +399,7 @@ def confirm_start_date_card(
     end_date,
     *,
     proposed_by: str = 'staff',
+    proposal_ref: str | None = None,
 ):
     if proposed_by == 'customer':
         badge = '客戶已發起'
@@ -413,6 +414,7 @@ def confirm_start_date_card(
         subtitle = '月嫂已選定日期，請客戶確認'
         hint = '客戶確認日期後系統將自動建立正式排程'
 
+    action_suffix = f':{proposal_ref}' if proposal_ref else ''
     return {
         'type': 'flex',
         'altText': '開工日期確認單',
@@ -452,7 +454,10 @@ def confirm_start_date_card(
                     {'type': 'text', 'text': hint, 'size': 'xxs', 'color': '#94A3B8', 'align': 'center', 'wrap': True},
                 ],
             },
-            'footer': _cta_footer('確認日期', 'confirm-start:agree', '日期有誤，重新選擇', 'confirm-start:reselect'),
+            'footer': _cta_footer(
+                '確認日期', f'confirm-start:agree{action_suffix}',
+                '日期有誤，重新選擇', f'confirm-start:reselect{action_suffix}',
+            ),
         },
     }
 

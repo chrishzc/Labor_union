@@ -9,7 +9,7 @@ from subsystems.scheduling.automatic_service_arrangement import AutomaticService
 
 
 def build_service_arrangement_automation(connection):
-    assignments = build_assignment_plan_application(connection)
+    assignments = build_assignment_plan_application(connection, automatic_first_schedule=True)
     return AutomaticServiceArrangement(MySqlAutomaticServiceArrangementSource(connection, assignments), assignments, DurableJobCommandApplication(BackgroundJobRepository(connection), connection))
 
 

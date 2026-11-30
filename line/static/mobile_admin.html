@@ -1122,11 +1122,12 @@ async function openNotificationItem(item,cursor) {
   if (item.can_dismiss && (!customerBinding || (item.reference_id && item.case_no))) {
     let idempotencyKey;
     root.appendChild(notificationButton('移除提醒', async () => {
+      if (!current()) return;
       idempotencyKey ??= crypto.randomUUID();
       const command = customerBinding ? 'customer-binding-reminder/dismiss' : 'reminders/dismiss';
       const body = customerBinding
         ? { subject_reference: item.reference_id, case_no: item.case_no, reason: '使用者移除提醒' }
-        : { source: item.source, item_id: item.id };
+        : { source: item.source, item_id: item.dismissal_id ?? item.id };
       const receipt = await postJson(`/api/v1/line/mobile-admin/notification-task-actions/${command}`, {
         ...body, idempotency_key: idempotencyKey,
       });

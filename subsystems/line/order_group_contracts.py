@@ -162,10 +162,18 @@ class OrderLineAudience:
             raise ValueError("order staff LINE user IDs must be sorted and unique")
 
 
+class LineOrderGroupAudienceNotReady(RuntimeError):
+    def __init__(self, affected_side: Literal["customer", "staff", "both"]) -> None:
+        super().__init__("order_line_audience_not_ready")
+        self.affected_side = affected_side
+
+
 @dataclass(frozen=True, slots=True)
 class PaidOrderGroupTodo:
     case_no: str
     deposit_amount_ntd: int
+    settlement_identity: str | None = None
+    last_release_event_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,6 +264,12 @@ class LineOrderGroupWorkspaceEvent:
     participant_role: Literal["customer", "staff"] | None = None
     participant_name: str | None = None
     participant_union_no: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LineOrderGroupCaseStatus:
+    case_no: str
+    status: Literal["bound", "unbound"]
 
 
 @dataclass(frozen=True, slots=True)

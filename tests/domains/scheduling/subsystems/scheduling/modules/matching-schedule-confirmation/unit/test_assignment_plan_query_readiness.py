@@ -9,8 +9,12 @@ from api.routes.assignment_plan import _query_payload
 from infrastructure.mysql import assignment_plan_repository as repository
 
 
-@pytest.mark.parametrize("assigned", [False, True])
-def test_query_reports_missing_roots_without_mutation_readiness(monkeypatch, assigned):
+@pytest.mark.parametrize("assigned,status,started", [
+    (False, "訂單成立", False),
+    (True, "服務中", True),
+    (True, "訂單成立", False),
+])
+def test_query_reports_missing_roots_without_mutation_readiness(monkeypatch, assigned, status, started):
     class Cursor:
         def __enter__(self): return self
         def __exit__(self, *args): pass
@@ -20,7 +24,8 @@ def test_query_reports_missing_roots_without_mutation_readiness(monkeypatch, ass
 
     cursor = Cursor()
     day = date(2026, 11, 16)
-    order = {"lifecycle_version": 2, "service_days": 20, "service_hours_per_day": None, "actual_start_date": day}
+    order = {"lifecycle_version": 2, "service_days": 20, "service_hours_per_day": None,
+             "actual_start_date": day, "status": status}
     rows = ({"id": 5, "staff_id": 2, "assignment_sequence": 1, "assigned_start_date": day, "assigned_end_date": day},) if assigned else ()
     monkeypatch.setattr(repository, "select_order", lambda *a, **k: order)
     monkeypatch.setattr(repository, "select_scheduling_aggregate", lambda *a, **k: {"aggregate_version": 3})
@@ -32,7 +37,7 @@ def test_query_reports_missing_roots_without_mutation_readiness(monkeypatch, ass
     view = AssignmentPlanQueryView.model_validate(_query_payload(result))
     assert view.client_finance_version is None and view.payroll_version is None
     assert view.service_hours_per_day is None
-    assert view.service_started is assigned
+    assert view.service_started is started
     assert [item.official_service_dates for item in view.assignments] == [[day]] if assigned else view.assignments == []
 
 
@@ -51,6 +56,7 @@ def test_saved_historical_assignment_is_the_same_identity_used_by_accounting(mon
         CREATE TABLE historical_order_pairing_evidence (receipt_id INTEGER,assignment_id INTEGER,staff_id INTEGER);
         CREATE TABLE historical_service_day_projections (case_no TEXT PRIMARY KEY,current_event_id INTEGER);
         CREATE TABLE historical_service_day_items (event_id INTEGER,assignment_id INTEGER,staff_id INTEGER,
+            actual_service_days INTEGER,actual_service_hours REAL,
             PRIMARY KEY (event_id,assignment_id));
         CREATE TABLE staff (id INTEGER,name TEXT);
         CREATE TABLE case_payroll_rate_policy_snapshots (case_no TEXT,policy_version TEXT,policy_kind TEXT,hourly_rate_ntd INTEGER);
@@ -85,6 +91,7 @@ def test_saved_historical_assignment_is_the_same_identity_used_by_accounting(mon
 
     monkeypatch.setattr(repository, "select_order", lambda *a, **k: {
         "lifecycle_version": 3, "service_days": 30, "service_hours_per_day": 8, "actual_start_date": date(2026, 8, 1),
+        "status": status,
     })
     monkeypatch.setattr(repository, "select_scheduling_aggregate", lambda *a, **k: {"aggregate_version": 0})
     monkeypatch.setattr(repository, "_select_generation", lambda *a, **k: None)

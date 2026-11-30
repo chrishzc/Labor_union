@@ -126,7 +126,7 @@ class _Repository:
     def __init__(self, facts):
         self.facts = facts
 
-    def load_for_preview(self, _case_no, *, proposed_terms=None):
+    def load_for_preview(self, _case_no, *, proposed_terms=None, floor_fee_correction=False):
         return self.facts
 
 
@@ -367,7 +367,7 @@ class _AssignedPersistenceRepository(_Repository):
             return self.stored_receipts.get(key.value)
         return self.stored_receipt
 
-    def load_for_apply(self, _case_no, staff_ids, *, proposed_terms=None):
+    def load_for_apply(self, _case_no, staff_ids, *, proposed_terms=None, floor_fee_correction=False):
         assert staff_ids == (3,)
         return self.facts
 

@@ -81,6 +81,9 @@ class _Repository:
     def find_receipt(self, key):
         return self.stored
 
+    def preview_day_count_repricing(self, facts, candidate, *, for_update):
+        return None
+
     def persist(self, request, candidate):
         self.persist_calls += 1
         receipt = HistoricalServiceAccountingReceipt(
@@ -204,3 +207,52 @@ def test_confirmed_historical_service_days_can_be_revised_with_a_new_preview() -
     receipt = workflow.apply(_request(preview))
 
     assert receipt.resulting_historical_day_revision == 2
+
+
+def test_workflow_binds_repricing_fingerprint_and_propagates_pending_and_versions() -> None:
+    from subsystems.client_finance.pricing_configuration import HistoricalRepricingPlan
+
+    class RepricingRepository(_Repository):
+        def __init__(self):
+            super().__init__()
+            self.pending: tuple[str, ...] = ("historical_pricing_original_installments_required",)
+            self.client_delta = -3600
+
+        def preview_day_count_repricing(self, facts, candidate, *, for_update):
+            return HistoricalRepricingPlan(
+                facts.case_no, facts.client_finance_version, facts.payroll_version,
+                (), (), pending=self.pending, client_delta=self.client_delta,
+            )
+
+        def persist(self, request, candidate):
+            self.persist_calls += 1
+            plan = candidate.volume_repricing
+            assert plan is not None
+            return HistoricalServiceAccountingReceipt(
+                "CASE-19",
+                candidate.facts.historical_day_revision + 1,
+                plan.client_version + 1,
+                (plan.payroll_version or 0) + 1,
+                candidate.service_days.total_actual_service_days,
+                candidate.client_finance.total_receivable.amount,
+                candidate.payroll.total_payable.amount,
+                candidate.fingerprint,
+                accounting_pending=plan.pending,
+            )
+
+    repository = RepricingRepository()
+    workflow = HistoricalServiceAccountingWorkflow(repository, lambda: _Unit([]))
+    preview = workflow.preview(_intent())
+    assert preview.volume_repricing is not None
+
+    repository.client_delta = -1200
+    with pytest.raises(HistoricalServiceAccountingError) as stale:
+        workflow.apply(_request(preview))
+    assert stale.value.error.code == "historical_actual_service_days_candidate_stale"
+    assert repository.persist_calls == 0
+
+    repository.client_delta = -3600
+    receipt = workflow.apply(_request(preview))
+    assert receipt.resulting_client_finance_version == preview.facts.client_finance_version + 1
+    assert receipt.resulting_payroll_version == preview.facts.payroll_version + 1
+    assert receipt.accounting_pending == ("historical_pricing_original_installments_required",)

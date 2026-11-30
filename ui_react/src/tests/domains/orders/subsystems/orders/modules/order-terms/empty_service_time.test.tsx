@@ -285,7 +285,7 @@ describe('Issue #337 empty service time', () => {
     }).success).toBe(false);
   });
 
-  it('waits for the registry readback before confirming the floor fee', async () => {
+  it('confirms the floor fee after the registry refresh updates the parent revision', async () => {
     const current = { ...queryFixture(), floor_fee_correction_available: true };
     const refreshed = {
       ...current, order_version: 4, client_finance_version: 5, payroll_version: 6,
@@ -295,7 +295,7 @@ describe('Issue #337 empty service time', () => {
     vi.mocked(orderTermsMutationClient.preview).mockImplementation(async (...args) => ({
       ...await preview(...args), requires_formal_apply: true,
     }));
-    vi.mocked(orderTermsMutationClient.query).mockResolvedValueOnce(current).mockResolvedValueOnce(refreshed);
+    vi.mocked(orderTermsMutationClient.query).mockResolvedValueOnce(current).mockResolvedValue(refreshed);
     vi.mocked(orderTermsMutationClient.apply).mockResolvedValue(OrderTermsReceiptSchema.parse({
       case_no: current.case_no, order_version: 4, scheduling_version: 2, scheduling_generation: 1,
       client_finance_version: 5, payroll_version: 6, lifecycle_status: '歷史訂單－服務完成',
@@ -304,7 +304,9 @@ describe('Issue #337 empty service time', () => {
     }));
     let completeRefresh!: () => void;
     const onObserved = vi.fn(() => new Promise<void>((resolve) => { completeRefresh = resolve; }));
-    render(<OrderTermsMutationPanel caseNo={current.case_no} query={current} fromRegistry onObserved={onObserved} />);
+    const { rerender } = render(
+      <OrderTermsMutationPanel caseNo={current.case_no} query={current} fromRegistry onObserved={onObserved} />,
+    );
 
     fireEvent.click(await screen.findByRole('button', { name: '更正結案樓層費' }));
     fireEvent.change(screen.getByRole('spinbutton', { name: '樓層加給' }), { target: { value: '1200' } });
@@ -312,10 +314,37 @@ describe('Issue #337 empty service time', () => {
     fireEvent.click(await screen.findByRole('button', { name: '儲存樓層費更正' }));
 
     await waitFor(() => expect(onObserved).toHaveBeenCalledOnce());
+    rerender(<OrderTermsMutationPanel caseNo={current.case_no} query={refreshed} fromRegistry onObserved={onObserved} />);
+    await waitFor(() => expect(orderTermsMutationClient.query).toHaveBeenCalledTimes(3));
+    expect(screen.getByText('服務條件已送出，尚未確認儲存結果。')).toBeVisible();
     expect(screen.queryByText(/服務條件已儲存並重新讀取確認/)).not.toBeInTheDocument();
     completeRefresh();
     await screen.findByText(/服務條件已儲存並重新讀取確認/);
     expect(screen.getByRole('spinbutton', { name: '樓層加給' })).toHaveValue(1200);
+  });
+
+  it('reloads the complete service terms on a registry revision change and permits retry', async () => {
+    const current = queryFixture();
+    const registry = { ...current, scheduling_generation: 2 };
+    const refreshed = { ...registry, terms: { ...current.terms, service_days: 6 } };
+    vi.mocked(orderTermsMutationClient.query)
+      .mockResolvedValueOnce(current)
+      .mockRejectedValueOnce(new Error('無法讀取完整服務條件。'))
+      .mockResolvedValueOnce(refreshed);
+    const { rerender } = render(<OrderTermsMutationPanel caseNo={current.case_no} query={current} fromRegistry />);
+
+    const days = await screen.findByLabelText('服務天數');
+    expect(days).toHaveValue(5);
+    rerender(<OrderTermsMutationPanel caseNo={current.case_no} query={registry} fromRegistry />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('無法讀取完整服務條件。');
+    expect(days).toBeDisabled();
+    expect(previewButton()).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('button', { name: '重新讀取服務條件' }));
+    await waitFor(() => expect(days).toHaveValue(6));
+    expect(days).toBeEnabled();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(orderTermsMutationClient.query).toHaveBeenCalledTimes(3);
   });
 
   it('lets a date-only edit reach preview without inventing service times', async () => {

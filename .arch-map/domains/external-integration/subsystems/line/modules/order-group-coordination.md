@@ -29,7 +29,9 @@
 - display adapter: `ui_react/src/adapters/line_order_groups/line_order_group_query_adapter.ts`
 
 ## Contracts
+- 案件頁以 `GET /api/v1/line/order-groups/{case_no}/status` 唯讀查詢建群狀態。已存在案件回 `bound` 或 `unbound`；群組工作區各明細及歷程查詢維持其紀錄範圍。
 - 不帶參數的 `綁定訂單` 用 Reply 引導同一操作人員依序輸入案號與邀請網址，最後用 Reply 回報結果。前兩步由原群組、原事件的 Reply 工作記錄進度。有效網址通過資格重查後，綁定、網址與私人邀請工作一併提交。見 [群組指令與驗收](../../../../../requirements/17A_LINE_Gateway_Inbox與通知投遞正式規格.md#3-服務群組綁定待辦與代班邀請)。
+- 首排前的服務月嫂由現行已接受媒合方案提供，已有正式指派時依有效指派。LINE 僅讀取這些歸屬事實並核對身分，綁定及邀請不建立正式排班。
 - 單行群組設定指令為 `綁定訂單 案件編號 邀請網址`，空白／全形空白／換行分隔；格式錯誤回覆原因與範例，零設定寫入。私有網址與綁定同交易保存，更新網址不清成員歷史。
 - `發送邀請` 讀取保存網址並重新驗證付清／身分資格，經 committed delivery 投遞；provider 前核對群組版本、網址及 audience，失效工作取消。
 - nullable `invitation_url` 由 `db/schema_parts/1053_line_order_group_invitation_url.sql` additive 保存；舊綁定不回填網址，管理 Query 不暴露。
@@ -44,6 +46,7 @@
 
 ## Dependencies
 - outbound: `orders` — 提供訂單狀態與指派對象。
+- outbound: `scheduling` — 提供現行已接受媒合方案與正式指派。
 - outbound: `client-finance` — 只讀正式訂金核銷 projection；未核銷或僅有未付款人工放行時禁止綁定群組與發送邀請。
 - outbound: `line-identity-management` — 只接受 canonical bound role 與 owner projection 一致的收件人。
 - outbound: `delivery-provider-transport` — 邀請訊息只經 committed delivery intent 投遞。

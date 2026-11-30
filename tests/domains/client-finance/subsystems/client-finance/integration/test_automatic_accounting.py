@@ -98,6 +98,77 @@ def test_zero_stage_proof_excludes_positive_missing_and_conflicting_obligations(
     assert not confirmed_zero_payment_stages(replace(short_case, existing_obligations=(recorded_deposit,)))
 
 
+@pytest.mark.parametrize("settlement", (None, "unsettled", "skipped", "settled"))
+def test_first_schedule_deposit_gate_only_accepts_settled_payment(settlement, monkeypatch):
+    from unittest.mock import Mock
+    import infrastructure.mysql.client_payments_query_repository as query
+    from subsystems.client_finance.case_accounting_query import ClientCasePaymentTerms
+
+    cursor = Mock()
+    cursor.fetchone.return_value = None if settlement is None else {"settlement_state": settlement}
+    zero_terms = Mock(return_value=ClientCasePaymentTerms())
+    monkeypatch.setattr(query, "_query_current_case_payment_terms", zero_terms)
+
+    assert query.first_schedule_deposit_satisfied(cursor, {"case_no": "AUTO-1"}, lock=True) is (settlement == "settled")
+    assert cursor.execute.call_args.args[0].endswith(" FOR UPDATE")
+    assert zero_terms.call_count == (0 if settlement == "settled" else 1)
+
+
+@pytest.mark.parametrize("identity,hours,deposit_days,floor_fee,expected", (
+    ("補助市民", 12, 5, 500, True), ("原住民", 12, 5, 500, True),
+    ("原住民", 13, 5, 500, False), ("原住民", 13, 0, 0, True),
+))
+def test_first_schedule_deposit_gate_uses_formal_zero_amount(identity, hours, deposit_days, floor_fee, expected, monkeypatch):
+    from decimal import Decimal
+    from unittest.mock import Mock
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    import infrastructure.mysql.client_payments_query_repository as query
+    import infrastructure.mysql.order_terms_read_model as reader
+
+    pricing = CasePricingTerms(identity, IdentityRule.SOCIAL, Decimal(12), HourlyRates(300, 350), HourlyRates(300, 350))
+    source = replace(facts(paid=False), service_hours_per_day=1, identity_status=identity,
+        pricing=pricing, floor_fee=MoneyNTD(floor_fee), existing_obligations=(),
+        payment_terms=replace(facts().payment_terms, deposit_service_days=deposit_days),
+        charge_days=tuple(ClientChargeDay(date(2026, 9, 1) + timedelta(days=i), False) for i in range(hours)))
+    order = {"case_no": "AUTO-1", "status": "訂單成立", "actual_end_date": None,
+        "end_date": date(2026, 9, hours), "start_date": date(2026, 9, 1), "service_days": hours,
+        "service_hours_per_day": 1, "floor_fee": floor_fee, "client_identity_status": identity,
+        "pricing_policy_id": 2, "pricing_override_event_id": None}
+    cursor = Mock()
+    cursor.fetchone.side_effect = (None, {"1": 1})
+    load = Mock(return_value=(source, None))
+    monkeypatch.setattr(reader, "load_calculable_client_finance_facts", load)
+
+    assert query.first_schedule_deposit_satisfied(cursor, order, lock=True) is expected
+    assert all(call.args[0].endswith(" FOR UPDATE") for call in cursor.execute.call_args_list)
+    load.assert_called_once_with(cursor, order, lock=True, allow_planned=True)
+
+
+def test_first_schedule_deposit_gate_does_not_infer_exemption_from_missing_terms(monkeypatch):
+    from unittest.mock import Mock
+    import infrastructure.mysql.client_payments_query_repository as query
+    import infrastructure.mysql.order_terms_read_model as reader
+
+    order = {"case_no": "AUTO-1", "status": "訂單成立", "actual_end_date": None,
+        "end_date": date(2026, 9, 20), "start_date": date(2026, 9, 1), "service_days": 20,
+        "service_hours_per_day": 4, "floor_fee": 0, "client_identity_status": "原住民",
+        "pricing_policy_id": 2, "pricing_override_event_id": None, "deposit_gate_override_active": True}
+    cursor = Mock()
+    cursor.fetchone.return_value = None
+    load = Mock()
+    monkeypatch.setattr(reader, "load_calculable_client_finance_facts", load)
+
+    assert not query.first_schedule_deposit_satisfied(cursor, order, lock=False)
+    load.assert_not_called()
+
+    order["pricing_policy_id"] = None
+    cursor.reset_mock()
+    cursor.fetchone.return_value = None
+    assert not query.first_schedule_deposit_satisfied(cursor, order, lock=False)
+    assert cursor.execute.call_count == 1
+    load.assert_not_called()
+
+
 def test_pending_terms_candidate_contains_current_refund_and_tracks_end_date():
     source=replace(facts(paid=False),identity_status='一般市民',existing_obligations=(),existing_subsidy_return_count=1,subsidy_return_confirmed=True,confirmed_subsidy_amount=MoneyNTD(12000))
     candidate=build_client_finance_terms_candidate(source,'auto:pending')

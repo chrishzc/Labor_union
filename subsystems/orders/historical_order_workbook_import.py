@@ -740,6 +740,8 @@ def _historical_issue_fields(issue_code: str) -> tuple[str, ...]:
         return ("訂單狀態",)
     if issue_code == "historical_order_confirmed_zero_service_conflict":
         return ("訂單狀態", "開始日期", "結束日期")
+    if issue_code == "historical_order_corrected_start_date_conflict":
+        return ("開始日期",)
     if issue_code.startswith(("historical_order_source_schedule_", "historical_service_time_")):
         return ("服務時段",)
     if "staff" in issue_code:

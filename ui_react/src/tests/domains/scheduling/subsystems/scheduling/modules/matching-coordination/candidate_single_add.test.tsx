@@ -42,7 +42,7 @@ async function search(onPoolReadback = vi.fn(), presentation: 'workbench' | 'leg
   return onPoolReadback;
 }
 
-it.each(['workbench', 'legacy'] as const)('shows the waiting-deposit state and keeps all candidate days available in %s', async presentation => {
+it.each(['workbench', 'legacy'] as const)('shows the waiting-deposit advisory without claiming an entirely free period in %s', async presentation => {
   mocks.query.mockResolvedValue(pool([]));
   mocks.search.mockResolvedValueOnce({ case_no: 'CASE-ADD', planned_start_date: '2026-09-01', planned_end_date: '2026-09-05',
     candidate_options: [option(11, '月嫂甲')], conflicts: [
@@ -50,7 +50,7 @@ it.each(['workbench', 'legacy'] as const)('shows the waiting-deposit state and k
         service_start_at: '2026-09-01T20:00:00+08:00', service_end_at: '2026-09-02T04:00:00+08:00' },
     ] });
   await search(vi.fn(), presentation);
-  expect(screen.getByText(/空閒 5\/5 天/)).toBeVisible();
+  expect(screen.queryByText(/空閒/)).not.toBeInTheDocument();
   expect(screen.queryByText('有檔期衝突，待公會協調')).not.toBeInTheDocument();
   if (presentation === 'workbench') {
     const warningGroup = screen.getByRole('region', { name: '有日期警示' });
@@ -114,7 +114,8 @@ it('groups a historical reservation as a date advisory without blocking candidat
   await search();
   const warningGroup = screen.getByRole('region', { name: '有日期警示' });
   expect(warningGroup).toBeVisible();
-  expect(warningGroup).not.toHaveTextContent(/歷史／暫定檔期|CASE-HISTORY|查看檔期日期與原因|查看等待訂金保留日期|影響日期/);
+  expect(warningGroup).toHaveTextContent('其他案件歷史／暫定檔期，僅供參考：案件 CASE-HISTORY，2026-09-01');
+  expect(warningGroup).not.toHaveTextContent(/空閒|查看等待訂金保留日期/);
   expect(screen.queryByRole('region', { name: '有日期衝突' })).not.toBeInTheDocument();
   expect(screen.getByRole('button', { name: '加入候選池（月嫂甲）' })).toBeEnabled();
 });

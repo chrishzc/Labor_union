@@ -21,6 +21,7 @@ const itemSchema = z.object({id:z.string(),source:sourceSchema,group:groupSchema
   reference_id:z.number().int().nullable(),person:z.string(),summary:z.string(),reason:z.string(),time:z.string(),tag:z.string(),
   recipient:z.string().nullable(),message:z.string().nullable(),unavailable_reason:z.string().nullable(),expected_version:z.number().int().nullable(),
   delivery_status:z.string().nullable(),payment:paymentSchema.nullable(),log:logSchema.nullable(),can_dismiss:z.boolean().optional(),
+  dismissal_id:z.string().regex(/^rd_[0-9a-f]{64}$/).nullable().optional(),
   import_field_issues:z.array(ImportFieldIssueSchema).optional(),
   failure:z.object({issue_key:z.string().regex(/^ci_[0-9a-f]{64}$/),notification_reason:z.enum(['recipient_unavailable','template_or_schedule_invalid']),related_task_ids:z.array(z.number().int().positive())}).strict().nullable().optional(),
   receipt:z.object({
@@ -59,10 +60,10 @@ export const notificationTasksClient = {
     notifyNotificationTasksChanged();
     return result;
   },
-  async dismissReminder(item: Pick<NotificationItem, 'source' | 'id'>, key: string) {
+  async dismissReminder(item: Pick<NotificationItem, 'source' | 'id' | 'dismissal_id'>, key: string) {
     const raw = await transport.post<{data: unknown}>('/api/v1/line/notification-task-actions/reminders/dismiss', {
       source: item.source,
-      item_id: item.id,
+      item_id: item.dismissal_id ?? item.id,
       idempotency_key: key,
     }, notificationOptions());
     return dismissReceiptSchema.parse(raw.data);
