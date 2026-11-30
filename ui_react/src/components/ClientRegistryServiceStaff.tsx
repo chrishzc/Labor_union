@@ -20,7 +20,9 @@ interface Props {
 export function ClientRegistryServiceStaff({ caseNo, revision, disabled, onCommitted, onStateChange, onOpenServiceArrangement }: Props) {
   const views = useAdminOperationsViews();
   const [plan, setPlan] = useState<AssignmentPlan | null>(null);
-  const [historicalOrder, setHistoricalOrder] = useState<boolean | null>(null);
+  const [orderStatus, setOrderStatus] = useState<string | null>(null);
+  const historicalOrder = orderStatus === null ? null : ['歷史訂單－未服務', '歷史訂單－服務中', '歷史訂單－服務完成', '歷史訂單－帳務完成'].includes(orderStatus);
+  const completedHistoricalOrder = orderStatus === '歷史訂單－服務完成' || orderStatus === '歷史訂單－帳務完成';
   const [people, setPeople] = useState<Record<number, StaffDirectorySummary>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -38,14 +40,13 @@ export function ClientRegistryServiceStaff({ caseNo, revision, disabled, onCommi
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
-    setPlan(null); setPeople({}); setLoading(true); setError(''); setNameError(false);
+    setOrderStatus(null); setPlan(null); setPeople({}); setLoading(true); setError(''); setNameError(false);
     void (async () => {
       try {
         const order = await ordersQueryClient.getOrderDetail(caseNo, { signal: controller.signal });
         if (order.case_no !== caseNo) throw new Error('服務月嫂資料的案件編號不一致。');
         if (!active) return;
-        const isHistorical = ['歷史訂單－未服務', '歷史訂單－服務中', '歷史訂單－服務完成', '歷史訂單－帳務完成'].includes(order.order_status);
-        setHistoricalOrder(isHistorical);
+        setOrderStatus(order.order_status);
         const current = await ordersQueryClient.getAssignmentPlan(caseNo, { signal: controller.signal });
         if (current.case_no !== caseNo) throw new Error('服務月嫂資料的案件編號不一致。');
         if (!active) return;
@@ -85,6 +86,12 @@ export function ClientRegistryServiceStaff({ caseNo, revision, disabled, onCommi
     })}</div>)}
     {nameError && <p role="alert">部分月嫂姓名或公會編號無法讀取，目前保留服務指派資料。</p>}
     {(error || nameError) && <button type="button" disabled={loading} onClick={() => setRetry((value) => value + 1)}>重新讀取服務月嫂</button>}
+    {completedHistoricalOrder && (
+      <a aria-disabled={disabled || undefined} onClick={event => {
+        if (disabled) { event.preventDefault(); return; }
+        if (onOpenServiceArrangement) { event.preventDefault(); onOpenServiceArrangement(false); }
+      }} href={`#order-workbench-v2?case=${encodeURIComponent(caseNo)}&work=service&from=clients`}>更正月嫂與服務天數</a>
+    )}
     {historicalOrder === false && <><section className="registry-start-correction" aria-label="實際開始日更正">
       {!correctingStart && <button type="button" disabled={disabled || candidateState.busy || loading} onClick={() => setCorrectingStart(true)}>更正實際開始日</button>}
       {correctingStart && <><fieldset className="registry-terms-fieldset" disabled={disabled || candidateState.busy}>
