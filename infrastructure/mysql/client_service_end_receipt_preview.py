@@ -8,6 +8,7 @@ from decimal import Decimal
 from collections.abc import Mapping
 from typing import Any
 
+from pydantic import TypeAdapter, ValidationError
 from pymysql.connections import Connection
 from pymysql.cursors import DictCursor
 
@@ -201,10 +202,14 @@ def _historical_terminal_charge_facts(
     if historical is None or historical["confirmation"] in (None, "null", b"null"):
         return None
     raw = historical["confirmation"]
-    confirmation: Mapping[str, object] = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    try:
+        confirmation = TypeAdapter(dict[str, object]).validate_python(
+            json.loads(raw) if isinstance(raw, (str, bytes)) else raw, strict=True,
+        )
+    except ValidationError as error:
+        raise ValueError("late_service_end_receipt_cancellation_not_verified") from error
     if (
-        not isinstance(confirmation, Mapping)
-        or confirmation.get("confirmed_established") is not True
+        confirmation.get("confirmed_established") is not True
         or type(confirmation.get("confirmed_actual_service_day_count")) is not int
         or confirmation["confirmed_actual_service_day_count"] != 0
         or historical["official_service_day_count"] != 0
