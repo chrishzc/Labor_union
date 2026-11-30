@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial
 from typing import Protocol, overload
 from fastapi import Depends
@@ -276,33 +276,45 @@ def get_accounting_workspace():
 
 def get_finance_case_list_query():
     from api.dependencies.orders_stage_projection import build_orders_stage_projection_application
-    from infrastructure.mysql.accounting_workspace_repository import query_case_list_accounting_batch
-    from infrastructure.mysql.case_staff_accounting_repository import query_formal_staff_names_for_case_list
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
     from infrastructure.mysql.order_summary_query_repository import MySqlOrderSummaryQueryRepository
-    from subsystems.finance_import.case_list_query import query_finance_case_list_page
+    from subsystems.finance_import.case_list_query import CaseListAccounting, CaseListSource, query_finance_case_list_page
     from subsystems.orders.summary_query import OrderSummaryQueryService
 
     connection = get_connection()
     try:
         with connection.cursor() as cursor:
             cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-        read_page = partial(
+        workspace = build_accounting_workspace(connection, include_staff_availability=False)
+
+        def read_cases(cases: dict[str, str]) -> dict[str, CaseListSource | None]:
+            result: dict[str, CaseListSource | None] = {}
+            for case_no, status in cases.items():
+                try:
+                    case = workspace.query(case_no)
+                except ValueError:
+                    result[case_no] = None
+                    continue
+                if case.collection_progress is None:
+                    result[case_no] = None
+                    continue
+                payables = tuple(item for item in case.staff_items if item.direction == "payable")
+                total = (
+                    sum(item.expected_ntd for item in payables)
+                    if status == "成立後未服務" else case.scheme_case_total_ntd
+                )
+                result[case_no] = CaseListSource(
+                    CaseListAccounting(total, case.collection_progress, case.ongoing_completed),
+                    "、".join(dict.fromkeys(item.party for item in payables)) or None,
+                )
+            return result
+
+        yield partial(
             query_finance_case_list_page,
             OrderSummaryQueryService(MySqlOrderSummaryQueryRepository(connection)).query,
             build_orders_stage_projection_application(connection).query,
-            partial(query_case_list_accounting_batch, connection),
+            read_cases,
         )
-
-        def read_with_staff_parties(filters, **params):
-            page = read_page(filters, **params)
-            parties = query_formal_staff_names_for_case_list(connection, tuple(row.order.case_no for row in page.items))
-            return replace(page, items=tuple(
-                replace(row, order=replace(
-                    row.order, staff_display_label=parties.get(row.order.case_no) or row.order.staff_name,
-                )) for row in page.items
-            ))
-
-        yield read_with_staff_parties
     finally:
         connection.close()
 

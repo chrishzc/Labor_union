@@ -176,10 +176,10 @@ def load_contract_client_finance_facts(
     schedule_rows = _select_schedules(cursor, generation_row, lock)
     charge_days = _contract_charge_days(cursor, case_no, schedule_rows, lock)
     source = _load_client_finance(cursor, order_row, lock, historical_registry=historical_registry)
-    return materialize_contract_client_finance_facts(order_row, charge_days, source)
+    return _materialize_contract_client_finance_facts(order_row, charge_days, source)
 
 
-def materialize_contract_client_finance_facts(
+def _materialize_contract_client_finance_facts(
     order_row: Mapping[str, Any],
     charge_days: tuple[ClientChargeDay, ...],
     source: ClientFinanceTermsSourceFacts,
@@ -237,7 +237,7 @@ def load_calculable_client_finance_facts(
         from dataclasses import replace
         source = replace(source, effective_start_date=order_row["actual_start_date"],
             payment_terms=replace(source.payment_terms, first_payment_due_date=order_row["actual_start_date"]))
-    return materialize_contract_client_finance_facts(order_row, days, source), source
+    return _materialize_contract_client_finance_facts(order_row, days, source), source
 
 
 def find_formal_service_shortening_receipt_id(cursor, case_no: str, service_days: int) -> int | None:
@@ -264,38 +264,13 @@ def load_client_pricing_charge_days(cursor, order_row, *, lock: bool, allow_plan
     aggregate = select_scheduling_aggregate(cursor, case_no, lock=lock)
     generation = _select_generation(cursor, aggregate, lock)
     schedules = _select_schedules(cursor, generation, lock)
-
-    def financial_days() -> tuple[Mapping[str, Any], ...]:
-        from infrastructure.mysql.service_date_adjustment_repository import load_holiday_priced_service_dates
-        assignments = _select_assignments(cursor, generation, lock)
-        return load_holiday_priced_service_dates(
-            cursor, int(generation["id"]), assignments, int(order_row["service_days"]),
-            Decimal(str(order_row["service_hours_per_day"])), lock=lock,
-        )
-
-    return resolve_client_pricing_charge_days(
-        order_row, generation, schedules, allow_planned=allow_planned,
-        committed_days=lambda: _contract_charge_days(cursor, case_no, schedules, lock),
-        confirmed_dates=lambda: _select_confirmed_service_dates(cursor, case_no, lock)[1],
-        holiday_excluded=lambda: is_holiday_pricing_excluded(cursor, order_row, lock=lock),
-        financial_days=financial_days,
-    )
-
-
-def resolve_client_pricing_charge_days(
-    order_row: Mapping[str, Any], generation: Mapping[str, Any] | None,
-    schedules: tuple[Mapping[str, Any], ...], *, allow_planned: bool,
-    committed_days: Callable[[], tuple[ClientChargeDay, ...]],
-    confirmed_dates: Callable[[], tuple[date, ...]], holiday_excluded: Callable[[], bool],
-    financial_days: Callable[[], tuple[Mapping[str, Any], ...]],
-) -> tuple[ClientChargeDay, ...]:
-    days = tuple(ClientChargeDay(row["work_date"], False) for row in schedules if bool(row["is_work_day"]))
-    if not days and allow_planned:
-        days = committed_days()
+    days = (_contract_charge_days(cursor, case_no, schedules, lock) if allow_planned else
+            tuple(ClientChargeDay(row["work_date"], False)
+                  for row in schedules if bool(row["is_work_day"])))
     if not days and not allow_planned:
         return ()
     if not days:
-        dates = confirmed_dates()
+        _, dates = _select_confirmed_service_dates(cursor, case_no, lock)
         if not dates:
             start_date = order_row.get("start_date")
             service_days = order_row.get("service_days")
@@ -305,9 +280,14 @@ def resolve_client_pricing_charge_days(
                 raise ValueError("order_terms_service_days_required")
             dates = tuple(start_date + timedelta(days=i) for i in range(int(service_days)))
         days = tuple(ClientChargeDay(value, False) for value in dates)
-    if generation is not None and not holiday_excluded():
-        days = tuple(ClientChargeDay(row["work_date"], False, row["holiday_hours"], row["holiday_hour_segments"])
-                     for row in financial_days())
+    if generation is not None and not is_holiday_pricing_excluded(cursor, order_row, lock=lock):
+        from infrastructure.mysql.service_date_adjustment_repository import load_holiday_priced_service_dates
+        assignments = _select_assignments(cursor, generation, lock)
+        financial_days = load_holiday_priced_service_dates(
+            cursor, int(generation["id"]), assignments, int(order_row["service_days"]),
+            Decimal(str(order_row["service_hours_per_day"])), lock=lock,
+        )
+        days = tuple(ClientChargeDay(row["work_date"], False, row["holiday_hours"], row["holiday_hour_segments"]) for row in financial_days)
     return days
 
 
@@ -401,7 +381,7 @@ def select_scheduling_aggregate(
     aggregate_row = cursor.fetchone()
     if not isinstance(aggregate_row, Mapping):
         return _empty_scheduling_aggregate(case_no)
-    validate_scheduling_aggregate_state(aggregate_row)
+    _validate_scheduling_aggregate_state(aggregate_row)
     return aggregate_row
 
 
@@ -795,7 +775,7 @@ def _service_started(
     }
 
 
-def validate_scheduling_aggregate_state(aggregate_row: Mapping[str, Any]) -> None:
+def _validate_scheduling_aggregate_state(aggregate_row) -> None:
     if aggregate_row["effective_generation_id"] is not None:
         return
     if (
@@ -842,7 +822,7 @@ def _enabled_holiday_dates(cursor: Any, order_row: Mapping[str, object], lock: b
 
 def _select_client_payment_terms(cursor, case_no, lock):
     cursor.execute(
-        _CLIENT_PAYMENT_TERMS_SQL + "WHERE a.case_no=%s" + _lock_clause(lock),
+        _CLIENT_PAYMENT_TERMS_SQL + _lock_clause(lock),
         (case_no,),
     )
     row = cursor.fetchone()
@@ -853,7 +833,7 @@ def _select_client_payment_terms(cursor, case_no, lock):
 
 def _select_client_obligations(cursor, case_no, lock):
     cursor.execute(
-        _CLIENT_OBLIGATIONS_SQL + "WHERE o.case_no=%s " + _CLIENT_OBLIGATION_STAGE_SUFFIX + _lock_clause(lock),
+        _CLIENT_OBLIGATIONS_SQL + _lock_clause(lock),
         (case_no,),
     )
     return tuple(cursor.fetchall())
@@ -914,30 +894,6 @@ def _client_obligation(row):
         manual_amount=(MoneyNTD(_integer_ntd(row["manual_amount_ntd"]))
                        if row["manual_amount_ntd"] is not None else None),
     )
-
-
-def load_client_finance_sources_batch(
-    cursor: Any, case_nos: tuple[str, ...], rate_overrides: Mapping[str, Any],
-) -> dict[str, ClientFinanceTermsSourceFacts]:
-    """Use the terms and stage projections from the single-case reader."""
-    if len(case_nos) > 100:
-        raise ValueError("client_finance_calculation_source_batch_too_large")
-    if not case_nos:
-        return {}
-    placeholders = ",".join("%s" for _ in case_nos)
-    cursor.execute(_CLIENT_PAYMENT_TERMS_SQL + f"WHERE a.case_no IN ({placeholders})", case_nos)
-    terms = {str(row["case_no"]): row for row in cursor.fetchall()}
-    cursor.execute(
-        _CLIENT_OBLIGATIONS_SQL + f"WHERE o.case_no IN ({placeholders}) " + _CLIENT_OBLIGATION_STAGE_SUFFIX,
-        case_nos,
-    )
-    obligations: dict[str, list[Mapping[str, Any]]] = {}
-    for row in cursor.fetchall():
-        obligations.setdefault(str(row["case_no"]), []).append(row)
-    return {
-        case_no: _client_finance_source(row, obligations.get(case_no, ()), rate_overrides.get(case_no))
-        for case_no, row in terms.items()
-    }
 
 
 def _load_payroll(cursor, order_row, assignment_rows, lock, *, allow_missing_payroll_rates: bool = False):
@@ -1447,6 +1403,7 @@ _CLIENT_PAYMENT_TERMS_SQL = (
     "JOIN client_payment_terms t ON t.case_no=a.case_no "
     "JOIN clients ON clients.case_no=a.case_no "
     "JOIN client_payment_terms_events e ON e.id=t.current_event_id "
+    "WHERE a.case_no=%s"
 )
 
 # An amount correction preserves allocations made before that correction.
@@ -1468,7 +1425,7 @@ _CLIENT_NET_RECEIPT_AMOUNT_SQL = (
     "WHERE a.obligation_identity=o.obligation_identity AND l.case_no=o.case_no),0)"
 )
 _CLIENT_OBLIGATIONS_SQL = (
-    "SELECT o.case_no,o.obligation_identity,o.obligation_type,o.direction,o.due_date,"
+    "SELECT o.obligation_identity,o.obligation_type,o.direction,o.due_date,"
     "CASE WHEN c.amount_mode='automatic' THEN c.effective_ntd END AS automatic_amount_ntd,"
     "CASE WHEN c.amount_mode='manual' THEN c.effective_ntd END AS manual_amount_ntd,"
     + _CLIENT_NET_RECEIPT_AMOUNT_SQL + " AS net_receipt_amount_ntd,"
@@ -1479,10 +1436,8 @@ _CLIENT_OBLIGATIONS_SQL = (
     "OR EXISTS(SELECT 1 FROM client_finance_noncash_events n WHERE n.target_identity=o.obligation_identity)) AS formal_history_exists "
     "FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id "
     "LEFT JOIN client_finance_amount_controls c ON c.obligation_identity=o.obligation_identity "
-)
-_CLIENT_OBLIGATION_STAGE_SUFFIX = (
-    "AND o.obligation_type IN ('deposit','first','second') "
-    "ORDER BY o.case_no,o.obligation_type,o.obligation_identity"
+    "WHERE o.case_no=%s AND o.obligation_type IN ('deposit','first','second') "
+    "ORDER BY o.obligation_type,o.obligation_identity"
 )
 
 _STAFF_OBLIGATIONS_SQL = (

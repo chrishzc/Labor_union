@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from io import BytesIO
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
@@ -54,7 +54,6 @@ COMPLETED_ORDER_STATUSES = (
 HISTORICAL_ORDER_STATUSES = frozenset(
     status for status in ESTABLISHED_ORDER_STATUSES if status.startswith("歷史訂單－")
 )
-_CASE_NO_QUERY_CHUNK_SIZE = 100
 RECONCILIATION_QUARTER_LABELS = ("第一季", "第二季", "第三季", "第四季")
 
 
@@ -194,16 +193,12 @@ def _select_established_cases(
     period_end: date | None,
     order_statuses: tuple[str, ...] = ESTABLISHED_ORDER_STATUSES,
     *, lock: bool = False, case_no: str | None = None,
-    case_nos: Sequence[str] | None = None,
-) -> list[dict[str, Any]]:
+) -> list[dict]:
     if (period_start is None) != (period_end is None):
         raise ValueError("period_start and period_end must both be provided or omitted")
-    if case_no is not None and case_nos is not None:
-        raise ValueError("case_no and case_nos are mutually exclusive")
-    selected_case_nos = tuple(sorted(set(case_nos))) if case_nos is not None else None
-    if selected_case_nos == ():
-        return []
     status_placeholders = ", ".join("%s" for _ in order_statuses)
+    scope_clause = f"o.status IN ({status_placeholders})" if case_no is None else "o.case_no=%s"
+    scope_params = order_statuses if case_no is None else (case_no,)
     period_clause = ""
     period_params: tuple[date, ...] = ()
     if period_start is not None and period_end is not None:
@@ -211,27 +206,8 @@ def _select_established_cases(
                   AND COALESCE(o.actual_end_date, o.end_date) >= %s
                   AND COALESCE(o.actual_end_date, o.end_date) < %s"""
         period_params = (period_start, period_end)
-    if selected_case_nos is not None:
-        case_chunks = [
-            selected_case_nos[index:index + _CASE_NO_QUERY_CHUNK_SIZE]
-            for index in range(0, len(selected_case_nos), _CASE_NO_QUERY_CHUNK_SIZE)
-        ]
-    elif case_no is not None:
-        case_chunks = [(case_no,)]
-    else:
-        case_chunks = [None]
-    rows: list[dict[str, Any]] = []
     with conn.cursor() as cursor:
-        for case_chunk in case_chunks:
-            if case_chunk is None:
-                scope_clause = f"o.status IN ({status_placeholders})"
-                scope_params: tuple[str, ...] = order_statuses
-            else:
-                scope_clause = "o.case_no=%s" if len(case_chunk) == 1 and case_no is not None else (
-                    "o.case_no IN (" + ", ".join("%s" for _ in case_chunk) + ")"
-                )
-                scope_params = case_chunk
-            cursor.execute(
+        cursor.execute(
                 f"""
                 SELECT o.case_no, o.status AS order_status, c.identity_status,
                        pricing.pricing_active,pricing.pricing_rule,pricing.pricing_subsidy_hours,
@@ -296,9 +272,8 @@ def _select_established_cases(
                     SUBSIDIZED_CITIZEN,
                     *period_params,
                 ),
-            )
-            rows.extend(cursor.fetchall())
-    return rows
+        )
+        return cursor.fetchall()
 
 
 def build_operations_report_subsidy_rows_by_case(

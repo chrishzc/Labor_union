@@ -27,7 +27,7 @@ from .order_terms_read_model import (
     _select_assignments,
     _select_schedules,
     _lock_dated_occupancy,
-    validate_scheduling_aggregate_state,
+    _validate_scheduling_aggregate_state,
     _SCHEDULING_AGGREGATE_SQL,
     preflight_staff_ids,
     select_order,
@@ -256,7 +256,7 @@ def _select_cancellation_aggregate(cursor, case_no, *, lock):
     cursor.execute(_SCHEDULING_AGGREGATE_SQL + _lock_clause(lock), (case_no,))
     row = cursor.fetchone()
     if row is not None:
-        validate_scheduling_aggregate_state(row)
+        _validate_scheduling_aggregate_state(row)
     return row
 
 

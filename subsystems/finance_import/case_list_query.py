@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from typing import Literal, TypeAlias
 
@@ -32,44 +32,11 @@ class CaseListFact:
 
 
 @dataclass(frozen=True)
-class CaseListSuccess:
-    rows: tuple[CaseListFact, ...]
-
-
-@dataclass(frozen=True)
-class CaseListFailure:
-    """The full source read failed; this must not be confused with zero rows."""
-
-    reason: str
-
-
-CaseListRead: TypeAlias = CaseListSuccess | CaseListFailure
-
-
-@dataclass(frozen=True)
 class CaseListFilter:
     sub_tab: SubTab
     stage: CollectionStage | None
     timing: TimingFilter
     today: date
-
-
-@dataclass(frozen=True)
-class CaseListPage:
-    rows: tuple[CaseListFact, ...]
-    total_count: int
-    unknown_timeline_count: int
-    unresolved_accounting_count: int
-    offset: int
-    limit: int
-
-
-@dataclass(frozen=True)
-class CaseListQueryFailure:
-    reason: str
-
-
-CaseListQueryResult: TypeAlias = CaseListPage | CaseListQueryFailure
 
 
 def _is_match(row: CaseListFact, filters: CaseListFilter) -> bool:
@@ -100,35 +67,17 @@ def _is_match(row: CaseListFact, filters: CaseListFilter) -> bool:
     return True
 
 
-def query_case_list(
-    source: CaseListRead,
-    filters: CaseListFilter,
-    *,
-    offset: int,
-    limit: int,
-) -> CaseListQueryResult:
-    """Filter all source rows before calculating count and slicing one page."""
-    if isinstance(source, CaseListFailure):
-        return CaseListQueryFailure(source.reason)
-    if offset < 0 or limit < 0:
-        raise ValueError("offset and limit must be non-negative")
-
-    matching = tuple(row for row in source.rows if _is_match(row, filters))
-    unknown_timeline_count = sum(not row.timeline_known for row in source.rows)
-    return CaseListPage(
-        rows=matching[offset : offset + limit],
-        total_count=len(matching),
-        unknown_timeline_count=unknown_timeline_count,
-        unresolved_accounting_count=sum(row.accounting_read_failed for row in source.rows),
-        offset=offset,
-        limit=limit,
-    )
-
 @dataclass(frozen=True, slots=True)
 class CaseListAccounting:
     case_total_ntd: int | None
     collection_progress: CollectionProgress
     ongoing_completed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class CaseListSource:
+    accounting: CaseListAccounting
+    staff_parties: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,18 +132,29 @@ def _deposit_entered(source: OrderOperationalTimeline) -> bool:
 def query_finance_case_list_page(
     orders: Callable[[OrderSummaryQueryRequest], OrderSummaryPage],
     timelines: Callable[[StageProjectionQuery], OrderOperationalTimelinePage],
-    accounting: Callable[[dict[str, str]], dict[str, CaseListAccounting | None]],
+    accounting: Callable[[dict[str, str]], dict[str, CaseListSource | None]],
     filters: CaseListFilter,
     *, query_text: str | None, after_case_no: str | None, page_size: int,
 ) -> FinanceCaseListPage:
     """Stream searched owner pages in case order, keeping only the requested display page."""
     if not 1 <= page_size <= 100:
         raise ValueError("case_list_page_size_invalid")
+    membership_needs_accounting = filters.sub_tab == "ongoing" or filters.stage is not None or filters.timing != "all"
     timeline_source = _walk_timelines(timelines)
     timeline = None
     timeline_started = False
     rows: list[CaseListEntry] = []
+    page_sources: dict[str, str] = {}
     total = unknown_timeline = unresolved_accounting = 0
+
+    def entry(order: OrderSummaryItem, source: CaseListSource | None, failed: bool) -> CaseListEntry:
+        label = (source.staff_parties if source is not None else None) or order.staff_name
+        return CaseListEntry(
+            replace(order, staff_display_label=label),
+            source.accounting if source is not None else None,
+            failed,
+        )
+
     for order_batch in _walk_order_summaries(orders, query_text):
         status_by_case: dict[str, bool | None] = {}
         if order_batch and not timeline_started:
@@ -204,20 +164,23 @@ def query_finance_case_list_page(
             key = order.case_no.casefold()
             while timeline is not None and timeline.case_no.casefold() < key:
                 timeline = next(timeline_source, None)
-            known = timeline is not None and timeline.case_no == order.case_no
+            known = timeline is not None and timeline.case_no.casefold() == key
             status_by_case[order.case_no] = _deposit_entered(timeline) if known and timeline is not None else None
-        sources = accounting({item.case_no: item.order_status for item in order_batch if status_by_case[item.case_no] is True})
+        sources = accounting({
+            item.case_no: item.order_status for item in order_batch if status_by_case[item.case_no] is True
+        }) if membership_needs_accounting else {}
         for order in order_batch:
             entered = status_by_case[order.case_no]
-            snapshot = sources.get(order.case_no)
+            source = sources.get(order.case_no)
+            snapshot = source.accounting if source is not None else None
             progress = snapshot.collection_progress if snapshot is not None else None
-            failed = entered is True and snapshot is None
+            failed = membership_needs_accounting and entered is True and snapshot is None
             unknown_timeline += entered is None
             unresolved_accounting += failed
             fact = CaseListFact(
                 order.case_no, entered is not None, entered is True,
                 snapshot.ongoing_completed if snapshot is not None else None,
-                progress.stage if progress is not None else None,  # original stages are validated on output
+                progress.stage if progress is not None else None,
                 progress.sources_complete if progress is not None else None,
                 date.fromisoformat(progress.due_date) if progress is not None and progress.due_date else None,
                 accounting_read_failed=failed,
@@ -228,6 +191,17 @@ def query_finance_case_list_page(
             if after_case_no is not None and order.case_no.casefold() <= after_case_no.casefold():
                 continue
             if len(rows) <= page_size:
-                rows.append(CaseListEntry(order, snapshot, failed))
+                if not membership_needs_accounting and entered is True and len(rows) < page_size:
+                    page_sources[order.case_no] = order.order_status
+                rows.append(entry(order, source, failed))
     next_cursor = rows[page_size - 1].order.case_no if len(rows) > page_size else None
-    return FinanceCaseListPage(tuple(rows[:page_size]), total, unknown_timeline, unresolved_accounting, next_cursor)
+    shown = rows[:page_size]
+    if page_sources:
+        sources = accounting(page_sources)
+        unresolved_accounting = sum(sources.get(case_no) is None for case_no in page_sources)
+        shown = [
+            entry(row.order, sources.get(row.order.case_no), sources.get(row.order.case_no) is None)
+            if row.order.case_no in page_sources else row
+            for row in shown
+        ]
+    return FinanceCaseListPage(tuple(shown), total, unknown_timeline, unresolved_accounting, next_cursor)

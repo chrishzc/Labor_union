@@ -55,8 +55,8 @@ export function FinanceCaseList({
   const cursor = cursorHistory.at(-1) ?? null;
   const hasNextPage = nextCursor !== null;
   const shown = rows;
-  const unresolvedEligibility = unknownScope > 0 && (subTab === 'ongoing' || stage !== 'all' || timing !== 'all');
-  const incompleteResults = unresolvedAccounting > 0 || unresolvedEligibility;
+  const membershipNeedsAccounting = subTab === 'ongoing' || stage !== 'all' || timing !== 'all';
+  const incompleteResults = membershipNeedsAccounting && (unresolvedAccounting > 0 || unknownScope > 0);
 
   useEffect(() => {
     const scope = JSON.stringify([query, subTab, stage, timing, cursor]);
@@ -181,7 +181,9 @@ export function FinanceCaseList({
       {loading && <p role="status">正在讀取{subTab === 'ongoing' ? '進行中案件' : '所有案件'}與正式帳務…</p>}
       {error && <p role="alert">{error}</p>}
       {!loading && !error && unresolvedAccounting > 0 && (
-        <p role="status">有 {unresolvedAccounting} 案期別待確認，搜尋結果尚未完整。請按「查詢案件」重試。</p>
+        <p role="status">{membershipNeedsAccounting
+          ? `有 ${unresolvedAccounting} 案期別待確認，搜尋結果尚未完整。`
+          : `本頁有 ${unresolvedAccounting} 案帳務待確認，案件總數不受影響。`}請按「查詢案件」重試。</p>
       )}
       {!loading && !error && unknownScope > 0 && (
         <p role="status">有 {unknownScope} 案暫時無法確認進度，{subTab === 'ongoing' ? '未列入此清單。請到「待辦看板」核對案件進度。' : '可在全部階段與全部狀態中查看。請到「待辦看板」核對案件進度。'}</p>

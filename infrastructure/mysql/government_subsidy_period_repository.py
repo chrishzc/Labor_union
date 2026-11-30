@@ -3,14 +3,12 @@ File: government_subsidy_period_repository.py
 Description: 政府補助整期核銷 MySQL repository，由上層單一交易擁有 commit。
 """
 from dataclasses import replace
-from typing import Any, Sequence
 from domains.government_subsidy.period_reconciliation import (
     PeriodReconciliationConflict, SubsidyPeriod, SubsidyPeriodLine,
 )
 from subsystems.government_subsidy.period_reconciliation import CasePeriodCoverage, PeriodBankRow, PeriodCoverage, SubsidyPeriodView,GovernmentAmountChange
 from subsystems.government_subsidy.reconciliation_register_query import (
-    ESTABLISHED_ORDER_STATUSES, SubsidyReceivableEstimate, _CASE_NO_QUERY_CHUNK_SIZE,
-    _select_established_cases, project_receivable_estimate,
+    ESTABLISHED_ORDER_STATUSES, _select_established_cases, project_receivable_estimate,
 )
 
 
@@ -18,13 +16,9 @@ _ACTIVE = "entry.reversal_of_id IS NULL AND NOT EXISTS (SELECT 1 FROM government
 _RECOVERED = "(SELECT COALESCE(SUM(ledger.amount_ntd-COALESCE((SELECT SUM(reversed.amount_ntd) FROM client_ledger_entries reversed WHERE reversed.reversal_of_entry_id=ledger.id),0)),0) FROM government_subsidy_period_members member JOIN client_ledger_entries ledger ON ledger.case_no=member.case_no AND ledger.entry_type='subsidy_advance' WHERE member.receipt_id=entry.id AND ledger.occurred_on<=entry.paid_on)"
 
 
-def query_case_subsidy_amount(
-    connection: Any,
-    case_no: str,
-    *,
-    lock: bool = False,
-) -> SubsidyReceivableEstimate:
+def query_case_subsidy_amount(connection, case_no, *, lock=False):
     """S uses the government owner's calculation, independent of scheme/payables."""
+    from subsystems.government_subsidy.reconciliation_register_query import SubsidyReceivableEstimate
     sources = _select_established_cases(connection, None, None, case_no=case_no, lock=lock)
     estimate = (project_receivable_estimate(sources[0],
                 require_frozen_rate=str(sources[0]['order_status']).startswith('歷史')) if len(sources) == 1
@@ -36,60 +30,6 @@ def query_case_subsidy_amount(
     if control and control['amount_mode'] == 'manual':
         return SubsidyReceivableEstimate(int(control['effective_ntd']), None)
     return estimate
-
-
-def query_case_subsidy_amounts(
-    connection: Any,
-    case_nos: Sequence[str],
-    *,
-    lock: bool = False,
-) -> dict[str, SubsidyReceivableEstimate]:
-    """Return official S per requested case, applying saved manual controls."""
-    requested_case_nos = tuple(dict.fromkeys(case_nos))
-    if not requested_case_nos:
-        return {}
-
-    sources = _select_established_cases(connection, None, None, case_nos=requested_case_nos, lock=lock)
-    sources_by_case: dict[str, list[dict[str, Any]]] = {case_no: [] for case_no in requested_case_nos}
-    for source in sources:
-        case_no = str(source.get('case_no') or '')
-        if case_no in sources_by_case:
-            sources_by_case[case_no].append(source)
-
-    estimates: dict[str, SubsidyReceivableEstimate] = {}
-    for case_no in requested_case_nos:
-        case_sources = sources_by_case[case_no]
-        if len(case_sources) == 1:
-            source = case_sources[0]
-            estimates[case_no] = project_receivable_estimate(
-                source,
-                require_frozen_rate=str(source['order_status']).startswith('歷史'),
-            )
-        else:
-            estimates[case_no] = SubsidyReceivableEstimate(None, 'subsidy_case_source_missing')
-
-    controls: dict[str, dict[str, Any]] = {}
-    control_case_nos = tuple(sorted(requested_case_nos))
-    with connection.cursor() as cursor:
-        for offset in range(0, len(control_case_nos), _CASE_NO_QUERY_CHUNK_SIZE):
-            case_chunk = control_case_nos[offset:offset + _CASE_NO_QUERY_CHUNK_SIZE]
-            cursor.execute(
-                'SELECT case_no,amount_mode,effective_ntd FROM government_subsidy_amount_controls '
-                'WHERE case_no IN (' + ','.join('%s' for _ in case_chunk) + ')'
-                ' ORDER BY case_no'
-                + (' FOR UPDATE' if lock else ''),
-                case_chunk,
-            )
-            controls.update({str(row['case_no']): row for row in cursor.fetchall()})
-
-    return {
-        case_no: (
-            SubsidyReceivableEstimate(int(controls[case_no]['effective_ntd']), None)
-            if case_no in controls and controls[case_no]['amount_mode'] == 'manual'
-            else estimates[case_no]
-        )
-        for case_no in requested_case_nos
-    }
 
 
 class MySqlGovernmentSubsidyPeriodRepository:

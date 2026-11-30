@@ -32,7 +32,7 @@ from infrastructure.mysql.client_finance_terms_writer import (
     persist_client_finance_terms_impact,
 )
 from infrastructure.mysql.order_terms_read_model import (
-    materialize_contract_client_finance_facts,
+    _materialize_contract_client_finance_facts,
 )
 from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
@@ -299,7 +299,7 @@ def test_shared_contract_finance_reader_preserves_full_subsidy_waiver() -> None:
         identity_status="社福",
     )
 
-    facts = materialize_contract_client_finance_facts(
+    facts = _materialize_contract_client_finance_facts(
         {"case_no": "115000010", "service_hours_per_day": 8, "floor_fee": 0},
         charge_days,
         source,

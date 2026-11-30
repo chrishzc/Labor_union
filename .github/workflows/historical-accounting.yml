@@ -83,31 +83,14 @@ jobs:
           tests/domains/payroll/subsystems/payroll/integration/test_completed_payroll_backfill_jobs.py
           tests/test_private_runtime_operations.py
           tests/domains/client-finance/subsystems/client-finance/modules/pricing-configuration/test_pricing_policy.py
-          tests/domains/client-finance/subsystems/client-finance/modules/pricing-configuration/test_historical_pricing_totals.py
           tests/domains/client-finance/subsystems/client-finance/modules/receipt-reconciliation/unit/test_difference_resolution.py
           tests/domains/orders/subsystems/orders/modules/order-terms/contract/test_incomplete_order_terms.py
-      - name: Verify preserved migration boundary guards remain fail closed
-        run: >-
-          python -m pytest -vv tests/test_preserved_database_additive_upgrade_cutover.py
-          -k faq_delete_guard_requires_the_original_candidate_ddl_boundary
       - name: Verify isolated MySQL query to accounting API and read-only snapshots
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: |
-          python -m pytest -vv -s tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_pricing_mysql.py -k historical_accounting
+          python -m pytest -vv tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_pricing_mysql.py -k historical_accounting
           python -m pytest -vv tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py
-      - name: Archive 1088 schema and birth lookup evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: historical-birth-lookup-${{ github.run_id }}
-          path: |
-            db/fresh_schema/labor_union_fresh_current.sql
-            db/fresh_schema/labor_union_fresh_current.json
-            scratch/historical-birth-lookup/
-            scratch/formal-adjustment-receipts-source/
-          if-no-files-found: error
-
-      - name: Verify completion creates payroll without bank rematch and with unknown historical funding
+      - name: Verify completion creates payroll without bank rematch
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: |
           password="$(python -c 'import secrets; print(secrets.token_hex(24))')"
@@ -338,54 +321,6 @@ jobs:
         run: |
           ruff check --select E9,F63,F7,F82 domains/orders/historical_service_accounting.py domains/payroll/historical_calculation.py domains/client_finance/historical_obligation_calculation.py subsystems/case_import/beclass_correction_workflow.py subsystems/orders/historical_service_accounting_workflow.py subsystems/client_finance/pricing_configuration.py infrastructure/mysql/beclass_correction_repository.py infrastructure/mysql/beclass_financial_sync.py infrastructure/mysql/historical_service_accounting_repository.py infrastructure/mysql/pricing_configuration_repository.py api/routes/client_registry.py api/routes/historical_service_accounting.py api/routes/accounting_pricing.py api/schemas/client_registry.py api/schemas/historical_service_accounting.py api/schemas/accounting_pricing.py
           pyright domains/orders/historical_service_accounting.py domains/payroll/historical_calculation.py domains/client_finance/historical_obligation_calculation.py subsystems/case_import/beclass_correction_workflow.py subsystems/orders/historical_service_accounting_workflow.py subsystems/client_finance/pricing_configuration.py api/schemas/client_registry.py api/schemas/historical_service_accounting.py api/schemas/accounting_pricing.py
-      - name: Check bounded current pricing sources
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
-        run: |
-          ruff check infrastructure/mysql/current_case_pricing_terms.py infrastructure/mysql/current_case_financial_days.py
-          ruff check --select E9,F63,F7,F82 tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_pricing_mysql.py
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          import subprocess
-          from pydantic import BaseModel, Field
-
-          class PyrightSummary(BaseModel):
-              filesAnalyzed: int = Field(strict=True, ge=0)
-              errorCount: int = Field(strict=True, ge=0)
-              warningCount: int = Field(strict=True, ge=0)
-
-          class PyrightReport(BaseModel):
-              summary: PyrightSummary
-
-          failed = False
-          for target in ('current_case_pricing_terms.py', 'current_case_financial_days.py'):
-              source = (Path('infrastructure/mysql') / target).resolve()
-              config = Path(os.environ['RUNNER_TEMP']) / f'{source.stem}-pyright.json'
-              report_path = config.with_name(f'{source.stem}-pyright-report.json')
-              config.write_text(json.dumps({
-                  'typeCheckingMode': 'strict',
-                  'include': [os.path.relpath(source, config.parent)],
-                  'extraPaths': [str(Path.cwd())],
-              }), encoding='utf-8')
-              result = subprocess.run(
-                  ['pyright', '--project', str(config), '--outputjson'],
-                  capture_output=True, text=True,
-              )
-              report_path.write_text(result.stdout, encoding='utf-8')
-              print(result.stdout)
-              print(result.stderr)
-              summary = PyrightReport.model_validate_json(result.stdout).summary
-              print(
-                  f'Pyright target={source} filesAnalyzed={summary.filesAnalyzed} '
-                  f'errors={summary.errorCount} warnings={summary.warningCount} '
-                  f'returncode={result.returncode} report={report_path}'
-              )
-              if summary.filesAnalyzed != 1 or summary.errorCount != 0 or result.returncode != 0:
-                  failed = True
-          if failed:
-              raise SystemExit('Strict Pyright must analyze each target with zero errors and exit successfully')
-          PY
       - name: Check the owning specification and whitespace
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: |
@@ -393,7 +328,6 @@ jobs:
           python scripts/validate_spec_hygiene.py --path .arch-map/requirements/22B_帳務差額處置與工作台UI正式規格.md
           python scripts/validate_spec_hygiene.py --path .arch-map/requirements/22_銀行流水匯入與帳務異常處理正式規格.md
           git diff --check ${{ github.event.pull_request.base.sha || 'HEAD^' }} HEAD
-
 
   frontend:
     name: Historical accounting React
@@ -413,15 +347,15 @@ jobs:
       - name: Verify historical drawer and normal order regressions
         run: >-
           npm test --
-          src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/workspace.test.tsx
-          src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/finance_case_list_progressive.test.tsx
-          src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/finance_case_list_backend.test.tsx
-          src/tests/finance_request_lifecycle.test.tsx
           src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/compact_case_drawer.test.tsx
           src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/bank_reconciliation_workspace.test.tsx
           src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/import_retry.test.tsx
           src/tests/domains/finance-import/subsystems/finance-import/modules/finance-import-correction/finance_import_correction_form.test.tsx
           src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/historical_payable_review.test.tsx
+          src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/workspace.test.tsx
+          src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/finance_case_list_progressive.test.tsx
+          src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/finance_case_list_backend.test.tsx
+          src/tests/finance_request_lifecycle.test.tsx
           src/tests/domains/client-finance/subsystems/client-finance/modules/pricing-configuration/accounting_pricing.test.tsx
           src/tests/domains/client-finance/subsystems/client-finance/modules/pricing-configuration/accounting_parameters_components.test.tsx
           src/tests/domains/clients/subsystems/client-profile/modules/profile-change/client_registry_accounting_summary.test.tsx

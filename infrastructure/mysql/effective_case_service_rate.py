@@ -102,87 +102,6 @@ def load_explicit_case_service_rate(
     )
 
 
-def _case_birth_counts_sql(placeholders: str) -> str:
-    return (
-        "SELECT source_record.bound_case_no AS case_no, COUNT(*) AS source_count, MIN(source_record.id) AS source_id "
-        "FROM beclass_records source_record "
-        f"WHERE source_record.bound_case_no IN ({placeholders}) GROUP BY source_record.bound_case_no"
-    )
-
-
-def query_case_birth_sources(
-    cursor: Any, case_nos: tuple[str, ...],
-) -> dict[str, Mapping[str, Any]]:
-    """Read one grouped source scan, with detail JSON only for a unique same-case record."""
-    if len(case_nos) > 100:
-        raise ValueError("case_birth_sources_batch_too_large")
-    if not case_nos:
-        return {}
-    placeholders = ",".join("%s" for _ in case_nos)
-    cursor.execute(
-        "SELECT canonical.case_no,source.source_count,payload_record.survey_details,payload_correction.effective_values_json "
-        f"FROM ({_case_birth_counts_sql(placeholders)}) source "
-        "JOIN orders canonical ON canonical.case_no=source.case_no "
-        "LEFT JOIN beclass_records payload_record ON payload_record.id=CASE WHEN source.source_count=1 THEN source.source_id END "
-        "LEFT JOIN beclass_record_correction_states payload_correction ON payload_correction.beclass_record_id=payload_record.id",
-        case_nos,
-    )
-    return {str(row["case_no"]): row for row in cursor.fetchall()}
-
-
-def query_explicit_collection_rates_batch(
-    cursor: Any, case_nos: tuple[str, ...],
-) -> tuple[dict[str, EffectiveCaseServiceRate], frozenset[str]]:
-    """Read only the explicit corrections needed by collection terms with a planned start."""
-    if len(case_nos) > 100:
-        raise ValueError("explicit_collection_rates_batch_too_large")
-    if not case_nos:
-        return {}, frozenset()
-
-    cases = ",".join("%s" for _ in case_nos)
-    cursor.execute(
-        "SELECT o.case_no,o.start_date,c.identity_status,state.effective_values_json "
-        "FROM orders o JOIN clients c ON c.id=o.client_id "
-        f"LEFT JOIN ({_case_birth_counts_sql(cases)}) source ON source.case_no=o.case_no "
-        "LEFT JOIN beclass_record_correction_states state ON state.beclass_record_id="
-        "CASE WHEN source.source_count=1 THEN source.source_id END "
-        f"WHERE o.case_no IN ({cases})", (*case_nos, *case_nos),
-    )
-    requests: list[tuple[str, str, str, date]] = []
-    for row in cursor.fetchall():
-        birth_count = _mapping(row["effective_values_json"]).get("multi_birth_count")
-        if birth_count in {"單胞胎", "雙胞胎"} and isinstance(row["start_date"], date):
-            kind = payroll_policy_kind_for_case(str(row["identity_status"]), str(birth_count)).value
-            requests.append((str(row["case_no"]), str(birth_count), kind, row["start_date"]))
-    if not requests:
-        return {}, frozenset()
-
-    statements = " UNION ALL ".join(
-        f"SELECT {index} AS request_index, rates_{index}.* FROM ("
-        "SELECT policy_version,policy_kind,hourly_rate_ntd FROM payroll_rate_policies "
-        "WHERE policy_kind=%s AND effective_from<=%s AND (effective_until IS NULL OR effective_until>=%s) "
-        f"ORDER BY effective_from DESC,policy_version DESC LIMIT 2) rates_{index}"
-        for index in range(len(requests))
-    )
-    cursor.execute(statements, tuple(value for _, _, kind, start in requests for value in (kind, start, start)))
-    by_request: dict[int, list[Mapping[str, Any]]] = {}
-    for row in cursor.fetchall():
-        by_request.setdefault(int(row["request_index"]), []).append(row)
-    rates: dict[str, EffectiveCaseServiceRate] = {}
-    invalid: set[str] = set()
-    for index, (case_no, birth_count, _, _) in enumerate(requests):
-        matches = by_request.get(index, ())
-        if len(matches) != 1:
-            invalid.add(case_no)
-            continue
-        policy = matches[0]
-        rates[case_no] = EffectiveCaseServiceRate(
-            str(policy["policy_version"]), str(policy["policy_kind"]),
-            int(policy["hourly_rate_ntd"]), birth_count,
-        )
-    return rates, frozenset(invalid)
-
-
 def _mapping(value: object) -> dict[str, object]:
     if isinstance(value, Mapping):
         return dict(value)
@@ -195,4 +114,4 @@ def _mapping(value: object) -> dict[str, object]:
     return dict(decoded) if isinstance(decoded, Mapping) else {}
 
 
-__all__ = ["EffectiveCaseServiceRate", "load_explicit_case_service_rate", "query_explicit_collection_rates_batch"]
+__all__ = ["EffectiveCaseServiceRate", "load_explicit_case_service_rate"]

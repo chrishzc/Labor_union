@@ -406,11 +406,11 @@ def test_holiday_merge_prices_both_original_financial_owners(monkeypatch, enable
 
 
 def test_holiday_mapping_exact_reverse_restores_each_original_source():
-    from infrastructure.mysql.service_date_adjustment_repository import resolve_holiday_priced_rows
+    from infrastructure.mysql.service_date_adjustment_repository import _holiday_priced_rows
     first, second, target = date(2026, 11, 9), date(2026, 11, 12), date(2026, 11, 10)
     originals = (ServiceDay(first, 3, None), ServiceDay(second, 7, None))
     merged = (ServiceDay(target, 3, 8),)
-    rows = resolve_holiday_priced_rows(
+    rows = _holiday_priced_rows(
         ({"assignment_id": 101, "work_date": first}, {"assignment_id": 202, "work_date": second}),
         ({"assignment_id": 101, "staff_id": 3, "work_date": first, "service_hours_override": None},
          {"assignment_id": 202, "staff_id": 7, "work_date": second, "service_hours_override": None}),
@@ -422,14 +422,14 @@ def test_holiday_mapping_exact_reverse_restores_each_original_source():
 
 
 def test_holiday_mapping_rejects_missing_per_source_split_instead_of_guessing():
-    from infrastructure.mysql.service_date_adjustment_repository import resolve_holiday_priced_rows, HolidayServiceAttributionError
+    from infrastructure.mysql.service_date_adjustment_repository import _holiday_priced_rows, HolidayServiceAttributionError
     first, second, merged, left, right = (date(2026, 11, value) for value in range(1, 6))
     receipt = _holiday_mapping_receipt(1,
         (ServiceDay(first, 3, None), ServiceDay(second, 7, None)), (ServiceDay(merged, 3, 8),))
     split = _holiday_mapping_receipt(2, (ServiceDay(merged, 3, 8),),
         (ServiceDay(left, 3, 4), ServiceDay(right, 7, 4)))
     with pytest.raises(HolidayServiceAttributionError) as failure:
-        resolve_holiday_priced_rows(
+        _holiday_priced_rows(
             ({"assignment_id": 101, "work_date": first}, {"assignment_id": 202, "work_date": second}),
             ({"assignment_id": 101, "staff_id": 3, "work_date": left, "service_hours_override": 4},
              {"assignment_id": 202, "staff_id": 7, "work_date": right, "service_hours_override": 4}),
@@ -437,270 +437,3 @@ def test_holiday_mapping_rejects_missing_per_source_split_instead_of_guessing():
         )
     assert failure.value.code == "holiday_service_attribution_ambiguous"
     assert failure.value.missing_mapping == ("per_financial_source_to_target_hour_mapping",)
-
-
-class FormalReceiptBatchConnection:
-    def __init__(self, rows=(), error=None):
-        self.rows = rows
-        self.error = error
-        self.calls = []
-        self.cursor_count = 0
-
-    def cursor(self):
-        self.cursor_count += 1
-        return self
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_args):
-        return False
-
-    def execute(self, sql, params):
-        self.calls.append((sql, params))
-        assert sql.lstrip().upper().startswith(("SELECT", "WITH"))
-        assert "FOR UPDATE" not in sql.upper()
-        if self.error is not None:
-            raise self.error
-
-    def fetchall(self):
-        return self.rows
-
-    def commit(self):
-        raise AssertionError("a receipt source must not commit")
-
-    def rollback(self):
-        raise AssertionError("a receipt source must not own rollback")
-
-
-def formal_receipt_batch_row(receipt_id=None, *, requested="CASE-A", canonical="CASE-A",
-                             scheduling=9, confirmed=8, confirmation_scheduling=9,
-                             barrier=6, planned=False, reverse=None, removed=None,
-                             inserted=None, receipt_scheduling=9, receipt_confirmed=None,
-                             command_count=0, payload_valid=1):
-    return {
-        "requested_case_no": requested, "case_no": canonical,
-        "aggregate_version": scheduling,
-        "current_confirmed_version": confirmed,
-        "current_confirmation_scheduling_version": confirmation_scheduling,
-        "reset_scheduling_version": barrier,
-        "command_history_count": command_count,
-        "receipt_id": receipt_id, "reverse_receipt_id": reverse,
-        "receipt_is_planned": int(planned), "receipt_payload_valid": payload_valid,
-        "receipt_snapshot": {
-            "scheduling_version": receipt_scheduling,
-            "confirmed_version": receipt_confirmed,
-            "removed": [formal_receipt_snapshot_day(date(2026, 11, 1), 3, 4),
-                        formal_receipt_snapshot_day(date(2026, 11, 2), 7, 4)] if removed is None else removed,
-            "inserted": [formal_receipt_snapshot_day(date(2026, 11, 3), 7, 8)] if inserted is None else inserted,
-        },
-    }
-
-
-def formal_receipt_snapshot_day(day, staff, hours):
-    return {"service_date": day.isoformat(), "staff_id": staff, "hours_override": hours}
-
-
-def legacy_formal_receipt_ids(rows, confirmation_versions):
-    first = rows[0]
-    legacy = tuple({"id": row["receipt_id"], "reverse_receipt_id": row["reverse_receipt_id"],
-                    "result_snapshot": row["receipt_snapshot"]} for row in rows
-                   if row["receipt_id"] is not None)
-    cursor = Mock()
-    barrier = first["reset_scheduling_version"]
-    cursor.fetchone.return_value = None if barrier is None else {"resulting_scheduling_version": barrier}
-    cursor.fetchall.side_effect = [legacy, confirmation_versions]
-    current = None if first["current_confirmed_version"] is None else {
-        "version": first["current_confirmed_version"],
-        "scheduling_version": first["current_confirmation_scheduling_version"],
-    }
-    return tuple(row["id"] for row in _load_formal_receipts(cursor, first["case_no"], current, ""))
-
-
-def test_formal_receipt_batch_preserves_reset_and_current_planned_chain(monkeypatch):
-    import json
-    from infrastructure.mysql import service_date_adjustment_repository as repository
-
-    rows = [
-        formal_receipt_batch_row(1, planned=True, receipt_scheduling=0, receipt_confirmed=2),
-        formal_receipt_batch_row(2, receipt_scheduling=5, receipt_confirmed=3),
-        formal_receipt_batch_row(3, receipt_scheduling=6, receipt_confirmed=4),
-        formal_receipt_batch_row(4, receipt_scheduling=7, receipt_confirmed=4),
-        formal_receipt_batch_row(5, planned=True, receipt_scheduling=9, receipt_confirmed=4),
-        formal_receipt_batch_row(6, planned=True, receipt_scheduling=9, receipt_confirmed=7),
-        formal_receipt_batch_row(7, planned=True, receipt_scheduling=9, receipt_confirmed=8),
-    ]
-    confirmations = [
-        {"version": 2, "scheduling_version": 0},
-        {"version": 3, "scheduling_version": 3},
-        {"version": 4, "scheduling_version": 9},
-        {"version": 7, "scheduling_version": 9},
-        {"version": 8, "scheduling_version": 9},
-    ]
-    expected = legacy_formal_receipt_ids(rows, confirmations)
-    assert expected == (4, 6, 7)
-    rows[3] = dict(rows[3], receipt_snapshot=json.dumps(rows[3]["receipt_snapshot"]))
-    monkeypatch.setattr(repository, "_load_formal_receipts", Mock(side_effect=AssertionError("per-case SQL")))
-    monkeypatch.setattr(repository, "_load_receipts", Mock(side_effect=AssertionError("per-case SQL")))
-    connection = FormalReceiptBatchConnection(rows)
-
-    result = repository.query_formal_service_date_adjustment_receipts_batch(connection, ("CASE-A",))
-
-    source = result["CASE-A"]
-    assert source.case_no == "CASE-A"
-    assert source.scheduling_version == 9
-    assert source.confirmed_version == 8
-    assert source.current_confirmation_scheduling_version == 9
-    assert source.reset_scheduling_version == 6
-    assert source.missing_reasons == ()
-    assert tuple(receipt.receipt_id for receipt in source.receipts) == expected
-    assert len(connection.calls) == connection.cursor_count == 1
-
-
-def test_formal_receipt_batch_retains_exact_source_people_dates_and_reverse_identity():
-    from infrastructure.mysql.service_date_adjustment_repository import query_formal_service_date_adjustment_receipts_batch
-
-    first, second, merged = date(2026, 11, 9), date(2026, 12, 12), date(2027, 1, 10)
-    original = [formal_receipt_snapshot_day(first, 3, None), formal_receipt_snapshot_day(second, 7, 4)]
-    target = [formal_receipt_snapshot_day(merged, 7, 8)]
-    rows = [
-        formal_receipt_batch_row(11, removed=original, inserted=target),
-        formal_receipt_batch_row(12, reverse=11, removed=target, inserted=original),
-        formal_receipt_batch_row(21, requested="CASE-B", canonical="CASE-B", reverse=11,
-                                 removed=target, inserted=original),
-    ]
-    result = query_formal_service_date_adjustment_receipts_batch(FormalReceiptBatchConnection(rows),
-                                                               ("CASE-A", "CASE-B"))
-
-    merged_receipt, restored = result["CASE-A"].receipts
-    assert merged_receipt.removed == (ServiceDay(first, 3, None), ServiceDay(second, 7, 4))
-    assert merged_receipt.inserted == (ServiceDay(merged, 7, 8),)
-    assert restored.reverse_receipt_id == 11
-    assert restored.removed == merged_receipt.inserted
-    assert restored.inserted == merged_receipt.removed
-    assert tuple(receipt.receipt_id for receipt in result["CASE-B"].receipts) == (21,)
-    assert result["CASE-B"].receipts[0].reverse_receipt_id == 11
-    assert restored.scheduling_version == 9
-    assert restored.confirmed_version is None
-
-
-@pytest.mark.parametrize("barrier", [None, 6])
-def test_formal_receipt_batch_matches_single_case_without_current_confirmation(barrier):
-    from infrastructure.mysql.service_date_adjustment_repository import query_formal_service_date_adjustment_receipts_batch
-
-    rows = [
-        formal_receipt_batch_row(1, confirmed=None, confirmation_scheduling=None, barrier=barrier,
-                                 receipt_scheduling=4, receipt_confirmed=1, planned=True),
-        formal_receipt_batch_row(2, confirmed=None, confirmation_scheduling=None, barrier=barrier,
-                                 receipt_scheduling=7, receipt_confirmed=None),
-    ]
-    expected = legacy_formal_receipt_ids(rows, [{"version": 1, "scheduling_version": 4}])
-    assert expected == (2,)
-    source = query_formal_service_date_adjustment_receipts_batch(FormalReceiptBatchConnection(rows),
-                                                               ("CASE-A",))["CASE-A"]
-    assert tuple(receipt.receipt_id for receipt in source.receipts) == expected
-    assert source.confirmed_version is None
-
-
-def test_formal_receipt_batch_bounds_aliases_missing_and_unadjusted_cases():
-    from infrastructure.mysql.service_date_adjustment_repository import query_formal_service_date_adjustment_receipts_batch
-
-    empty = FormalReceiptBatchConnection()
-    assert query_formal_service_date_adjustment_receipts_batch(empty, ()) == {}
-    assert empty.calls == [] and empty.cursor_count == 0
-    cases = tuple(f"CASE-{number}" for number in range(98)) + ("case-a", "CASE-A")
-    rows = [formal_receipt_batch_row(requested=alias) for alias in ("case-a", "CASE-A")]
-    connection = FormalReceiptBatchConnection(rows)
-    result = query_formal_service_date_adjustment_receipts_batch(connection, cases)
-    assert tuple(result) == cases
-    assert len(connection.calls) == 1
-    assert result["CASE-0"] is None
-    for alias in ("case-a", "CASE-A"):
-        assert result[alias].case_no == "CASE-A"
-        assert result[alias].receipts == ()
-        assert result[alias].missing_reasons == ()
-    with pytest.raises(ValueError, match="batch_too_large"):
-        query_formal_service_date_adjustment_receipts_batch(empty, ("CASE-A",) * 101)
-    assert empty.calls == []
-
-
-@pytest.mark.parametrize("count,expected_reason", [(1000, None), (1001, "receipt_history_limit")])
-def test_formal_receipt_batch_never_exposes_a_partial_receipt_chain(count, expected_reason):
-    from infrastructure.mysql.service_date_adjustment_repository import query_formal_service_date_adjustment_receipts_batch
-
-    connection = FormalReceiptBatchConnection([formal_receipt_batch_row(number) for number in range(1, count + 1)])
-    source = query_formal_service_date_adjustment_receipts_batch(connection, ("CASE-A",))["CASE-A"]
-    assert len(connection.calls) == 1
-    if expected_reason is None:
-        assert len(source.receipts) == count and source.missing_reasons == ()
-    else:
-        assert source.receipts == ()
-        assert expected_reason in source.missing_reasons
-
-
-def test_formal_receipt_batch_reset_limit_is_unknown_and_database_error_is_preserved():
-    from infrastructure.mysql.service_date_adjustment_repository import query_formal_service_date_adjustment_receipts_batch
-
-    source = query_formal_service_date_adjustment_receipts_batch(
-        FormalReceiptBatchConnection([formal_receipt_batch_row(1, command_count=1001)]), ("CASE-A",))["CASE-A"]
-    assert source.receipts == () and "reset_history_limit" in source.missing_reasons
-    failure = RuntimeError("database unavailable")
-    with pytest.raises(RuntimeError) as error:
-        query_formal_service_date_adjustment_receipts_batch(FormalReceiptBatchConnection(error=failure), ("CASE-A",))
-    assert error.value is failure
-
-
-@pytest.mark.parametrize("kind", ["limit", "malformed_json", "not_object", "not_array", "three_days", "bad_date", "boolean_staff", "bad_override"])
-def test_formal_receipt_batch_invalid_payload_leaves_the_whole_case_unknown(kind):
-    from infrastructure.mysql.service_date_adjustment_repository import query_formal_service_date_adjustment_receipts_batch
-
-    valid = formal_receipt_batch_row(1)
-    invalid = formal_receipt_batch_row(2)
-    expected_reason = "receipt_payload_invalid"
-    if kind == "limit":
-        invalid["receipt_payload_valid"] = 0
-        expected_reason = "receipt_payload_limit"
-    elif kind == "malformed_json":
-        invalid["receipt_snapshot"] = "{"
-    elif kind == "not_object":
-        invalid["receipt_snapshot"] = []
-    elif kind == "not_array":
-        invalid["receipt_snapshot"]["removed"] = {}
-    elif kind == "three_days":
-        invalid["receipt_snapshot"]["inserted"] *= 3
-    elif kind == "bad_date":
-        invalid["receipt_snapshot"]["removed"][0]["service_date"] = "not-a-date"
-    elif kind == "boolean_staff":
-        invalid["receipt_snapshot"]["removed"][0]["staff_id"] = True
-    else:
-        invalid["receipt_snapshot"]["removed"][0]["hours_override"] = 6
-    result = query_formal_service_date_adjustment_receipts_batch(
-        FormalReceiptBatchConnection((valid, invalid, formal_receipt_batch_row(3, requested="CASE-B", canonical="CASE-B"))),
-        ("CASE-A", "CASE-B"),
-    )
-    assert result["CASE-A"].receipts == ()
-    assert result["CASE-A"].missing_reasons == (expected_reason,)
-    assert tuple(receipt.receipt_id for receipt in result["CASE-B"].receipts) == (3,)
-    assert result["CASE-B"].missing_reasons == ()
-
-
-@pytest.mark.parametrize("invalid", [None, 7, "", "   ", "A" * 51])
-def test_formal_receipt_batch_rejects_invalid_case_identity_before_query(invalid):
-    from infrastructure.mysql.service_date_adjustment_repository import query_formal_service_date_adjustment_receipts_batch
-
-    connection = FormalReceiptBatchConnection()
-    with pytest.raises(ValueError, match="invalid_case_no"):
-        query_formal_service_date_adjustment_receipts_batch(connection, (invalid,))
-    assert connection.calls == [] and connection.cursor_count == 0
-
-
-def test_formal_receipt_batch_preserves_nullable_planned_source_staff():
-    from infrastructure.mysql.service_date_adjustment_repository import query_formal_service_date_adjustment_receipts_batch
-
-    removed = [formal_receipt_snapshot_day(date(2026, 11, 1), None, None)]
-    rows = [formal_receipt_batch_row(3, planned=True, receipt_scheduling=9, receipt_confirmed=8, removed=removed)]
-    expected = legacy_formal_receipt_ids(rows, [{"version": 8, "scheduling_version": 9}])
-    source = query_formal_service_date_adjustment_receipts_batch(FormalReceiptBatchConnection(rows), ("CASE-A",))["CASE-A"]
-    assert tuple(receipt.receipt_id for receipt in source.receipts) == expected == (3,)
-    assert source.receipts[0].removed == (ServiceDay(date(2026, 11, 1), None, None),)
-    assert source.missing_reasons == ()

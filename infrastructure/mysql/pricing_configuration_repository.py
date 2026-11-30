@@ -3,12 +3,12 @@ File: pricing_configuration_repository.py
 Description: 管理 MySQL 帳務計價政策、個案覆寫與歷史案件重算計畫持久化。
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
-from typing import Any, Literal, TypedDict
+from typing import Literal, TypedDict
 from zoneinfo import ZoneInfo
 
 from pymysql.cursors import DictCursor
@@ -21,7 +21,6 @@ from domains.orders.terms import OrderTerms
 from domains.payroll.calculation import PayrollPolicyKind, standard_hourly_rate
 from domains.payroll.historical_calculation import historical_service_salary
 from domains.payroll.tiered_rates import TieredPayrollRate
-from domains.client_finance.obligation_planning import ClientChargeDay
 from infrastructure.mysql.case_category_query import BOUND_POLICY_IDENTITY_SQL
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from shared_kernel.money import MoneyNTD
@@ -236,46 +235,17 @@ def find_service_shortening_pricing_basis(
         (order['case_no'],),
     )
     receipt = cursor.fetchone()
-    return resolve_service_shortening_pricing_basis(order, receipt)
-
-
-def resolve_service_shortening_pricing_basis(
-    order: Mapping[str, Any], receipt: Mapping[str, Any] | None,
-) -> ServiceShorteningPricingBasis | None:
-    service_days = order.get('service_days')
-    if not isinstance(service_days, int) or order['status'] not in (
-        OrderLifecycleStatus.IN_SERVICE, OrderLifecycleStatus.COMPLETED,
-    ):
-        return None
     if (receipt is None or receipt['after_days'] != service_days or receipt['before_days'] <= service_days
             or receipt['lifecycle_status'] not in (OrderLifecycleStatus.IN_SERVICE, OrderLifecycleStatus.COMPLETED)):
         return None
     return ServiceShorteningPricingBasis(int(receipt['id']), int(receipt['scheduling_version']))
 
 
-def valid_service_shortening_charge_days(order_row: Mapping[str, Any], days: Sequence[ClientChargeDay]) -> bool:
-    start, end = order_row.get('actual_start_date'), order_row.get('actual_end_date')
-    if start is None or end is None or len(days) != order_row.get('service_days'):
-        return False
-    if any(not start <= day.service_date <= end for day in days):
-        return False
-    return True
-
-
-def calculate_current_case_pricing_total(
-    pricing: CasePricingTerms, daily_hours: Decimal, floor_fee: int, days: Sequence[ClientChargeDay],
-) -> int:
-    from domains.client_finance.pricing_policy import calculate_case_total_amount, calculate_holiday_premium
-
-    gross = calculate_case_total_amount(pricing, tuple((daily_hours, day.is_double_pay) for day in days), floor_fee)
-    return gross + calculate_holiday_premium(pricing, tuple(
-        (daily_hours, day.holiday_hour_segments or ((Decimal(0), day.holiday_hours),)) for day in days
-    ))
-
-
 def query_case_pricing_total(connection, case_no: str, *, for_update: bool = False) -> int | None:
     """Case total from formal pricing and service facts, independent of payment terms."""
-    from domains.client_finance.pricing_policy import calculate_case_total_amount
+    from domains.client_finance.pricing_policy import (
+        calculate_case_total_amount, calculate_holiday_premium,
+    )
     from infrastructure.mysql.holiday_repricing import load_frozen_holiday_case_total
     from infrastructure.mysql.order_terms_read_model import load_client_pricing_charge_days, select_order
 
@@ -322,6 +292,7 @@ def query_case_pricing_total(connection, case_no: str, *, for_update: bool = Fal
                     return None
                 hours = Decimal(str(order['service_hours_per_day'])) * int(order['service_days'])
                 return calculate_case_total_amount(pricing, ((hours, False),), int(order['floor_fee']))
+            service_days = order.get('service_days')
             shortening = find_service_shortening_pricing_basis(cursor, order, lock=for_update)
             frozen = load_frozen_holiday_case_total(cursor, case_no, shortening=shortening)
             if frozen is not None:
@@ -333,163 +304,18 @@ def query_case_pricing_total(connection, case_no: str, *, for_update: bool = Fal
             days = load_client_pricing_charge_days(cursor, order, lock=for_update, allow_planned=shortening is None)
             if not days:
                 return None
-            if shortening is not None and not valid_service_shortening_charge_days(order, days):
-                return None
-            return calculate_current_case_pricing_total(pricing, daily_hours, floor, days)
+            if shortening is not None:
+                start, end = order.get('actual_start_date'), order.get('actual_end_date')
+                if start is None or end is None or len(days) != service_days:
+                    return None
+                if any(not start <= day.service_date <= end for day in days):
+                    return None
+            gross = calculate_case_total_amount(pricing, tuple((daily_hours, day.is_double_pay) for day in days), floor)
+            return gross + calculate_holiday_premium(pricing, tuple(
+                (daily_hours, day.holiday_hour_segments or ((Decimal(0), day.holiday_hours),)) for day in days
+            ))
     except ValueError:
         return None
-
-
-@dataclass(frozen=True, slots=True)
-class HistoricalCasePricingTotal:
-    case_no: str
-    status: Literal['historical', 'not_historical', 'missing']
-    total_ntd: int | None
-
-
-def query_historical_case_pricing_totals(
-    connection: Any, case_nos: tuple[str, ...],
-) -> dict[str, HistoricalCasePricingTotal]:
-    """Read only historical T for at most 100 canonical case IDs, in at most two queries."""
-    if len(case_nos) > 100:
-        raise ValueError('historical_pricing_batch_too_large')
-    if not case_nos:
-        return {}
-    if (any(not isinstance(case_no, str) or not case_no.strip() for case_no in case_nos)
-            or len(set(case_nos)) != len(case_nos)):
-        raise ValueError('historical_pricing_case_ids_invalid')
-    placeholders = ','.join('%s' for _ in case_nos)
-    with connection.cursor() as cursor:
-        cursor.execute(
-            'SELECT o.case_no,o.status,o.service_days,o.service_hours_per_day,o.floor_fee,'
-            'o.pricing_policy_id,o.pricing_override_event_id,c.identity_status AS client_identity_status,'
-            'p.id AS bound_policy_id,p.policy_json,e.id AS override_event_id,e.pricing_json,'
-            't.client_hourly_rate_ntd,h.id AS historical_volume_event_id,'
-            'd.total_actual_service_hours,d.total_actual_service_days,h.historical_floor_fee_ntd,'
-            'EXISTS(SELECT 1 FROM historical_order_adoption_receipts ar '
-            "WHERE ar.case_no=o.case_no AND ar.outcome='adopted') AS has_adoption "
-            'FROM orders o JOIN clients c ON c.case_no=o.case_no '
-            'LEFT JOIN accounting_pricing_policies p ON p.id=o.pricing_policy_id '
-            'LEFT JOIN case_pricing_events e ON e.id=o.pricing_override_event_id AND e.case_no=o.case_no '
-            'LEFT JOIN client_payment_terms t ON t.case_no=o.case_no '
-            'LEFT JOIN (historical_service_day_projections d JOIN historical_service_day_events h '
-            'ON h.id=d.current_event_id AND h.case_no=d.case_no) ON d.case_no=o.case_no '
-            f'WHERE o.case_no IN ({placeholders})',
-            case_nos,
-        )
-        by_case = {str(row['case_no']): row for row in cursor.fetchall()}
-
-    result: dict[str, HistoricalCasePricingTotal] = {}
-    policies: dict[str, PricingPolicy] = {}
-    for case_no in case_nos:
-        row = by_case.get(case_no)
-        if row is None:
-            result[case_no] = HistoricalCasePricingTotal(case_no, 'missing', None)
-            continue
-        if not str(row['status']).startswith('歷史'):
-            result[case_no] = HistoricalCasePricingTotal(case_no, 'not_historical', None)
-            continue
-        result[case_no] = HistoricalCasePricingTotal(case_no, 'historical', None)
-        try:
-            pricing = resolve_case_pricing_terms_from_sources(row)
-            if isinstance(pricing, PricingPolicy):
-                policies[case_no] = pricing
-            elif pricing is not None:
-                result[case_no] = HistoricalCasePricingTotal(
-                    case_no, 'historical', _historical_batch_total(row, pricing),
-                )
-        except ValueError:
-            continue
-
-    if policies:
-        from infrastructure.mysql.case_architecture_bootstrap_repository import _effective_multi_birth_count
-
-        from infrastructure.mysql.effective_case_service_rate import query_case_birth_sources
-
-        with connection.cursor() as cursor:
-            births = query_case_birth_sources(cursor, tuple(policies))
-        for case_no, policy in policies.items():
-            birth = births.get(case_no, {'source_count': 0})
-            if int(birth['source_count']) > 1:
-                continue
-            try:
-                twins = bool(birth['source_count'] and _effective_multi_birth_count(birth) == '雙胞胎')
-                row = by_case[case_no]
-                pricing = policy.for_case(str(row['client_identity_status']), twins=twins)
-                result[case_no] = HistoricalCasePricingTotal(
-                    case_no, 'historical', _historical_batch_total(row, pricing),
-                )
-            except ValueError:
-                continue
-    return result
-
-
-def resolve_case_pricing_terms_from_sources(
-    row: Mapping[str, Any], *, include_legacy_rate: bool = True,
-) -> CasePricingTerms | PricingPolicy | None:
-    override = None
-    if row['pricing_override_event_id'] is not None:
-        if row['override_event_id'] is None:
-            raise ValueError('case_pricing_override_missing')
-        payload = _object(row['pricing_json'])
-        if _event_rate_authority(payload) != 'legacy':
-            override = terms_from_payload(payload)
-    if row['pricing_policy_id'] is not None:
-        if row['bound_policy_id'] is None:
-            raise ValueError('case_pricing_bound_policy_missing')
-        policy = policy_from_payload(row['policy_json'])
-        if override is not None:
-            return replace(override, deposit_service_days=policy.for_case(
-                str(row['client_identity_status']),
-            ).deposit_service_days)
-        return policy
-    if override is not None:
-        return override
-    if not include_legacy_rate:
-        return None
-    raw_rate = row['client_hourly_rate_ntd']
-    if not raw_rate:
-        return None
-    identity = str(row['client_identity_status'])
-    rule, cap = _legacy_rule_and_cap(identity)
-    rate = int(raw_rate)
-    rates = HourlyRates(rate, rate)
-    return CasePricingTerms(identity, rule, cap, rates, rates)
-
-
-def resolve_case_pricing_policy_birth(
-    policy: PricingPolicy, identity: str, birth: Mapping[str, Any],
-) -> CasePricingTerms:
-    from infrastructure.mysql.case_architecture_bootstrap_repository import _effective_multi_birth_count
-
-    count = int(birth['source_count'])
-    if count > 1:
-        raise ValueError('case_pricing_birth_source_ambiguous')
-    twins = bool(count and _effective_multi_birth_count(birth) == '雙胞胎')
-    return policy.for_case(identity, twins=twins)
-
-
-def _historical_batch_total(row: Mapping[str, Any], pricing: CasePricingTerms) -> int | None:
-    from domains.client_finance.pricing_policy import calculate_case_total_amount
-
-    if row['historical_volume_event_id'] is not None:
-        hours, floor = row['total_actual_service_hours'], row['historical_floor_fee_ntd']
-        if hours is None or floor is None:
-            return None
-        floor = int(floor)
-        if (row['status'] in ('歷史訂單－服務完成', '歷史訂單－帳務完成')
-                and row['floor_fee'] is not None and row['service_days'] is not None):
-            floor = prorate_historical_floor_fee(
-                MoneyNTD(int(row['floor_fee'])), int(row['service_days']),
-                int(row['total_actual_service_days']),
-            ).amount
-        return calculate_case_total_amount(pricing, ((Decimal(str(hours)), False),), floor)
-    if not row['has_adoption']:
-        return None
-    if any(row.get(key) is None for key in ('floor_fee', 'service_hours_per_day', 'service_days')):
-        return None
-    hours = Decimal(str(row['service_hours_per_day'])) * int(row['service_days'])
-    return calculate_case_total_amount(pricing, ((hours, False),), int(row['floor_fee']))
 
 
 def payroll_tiers(terms):

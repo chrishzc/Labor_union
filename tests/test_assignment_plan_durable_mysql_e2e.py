@@ -337,14 +337,28 @@ def test_assignment_plan_durable_job_crash_recovery_and_duplicate_apply():
         worker_connection.close()
 
 
-def test_automatic_first_schedule_uses_original_paid_case_without_manual_gates():
+@pytest.fixture
+def automatic_first_database(monkeypatch):
+    from infrastructure.mysql import mysql_adapter
+    from tests.domains.orders.subsystems.orders.integration.historical_accounting_scenarios import scenario_database
+
+    with scenario_database() as connection:
+        database = connection.db.decode()
+        monkeypatch.setitem(mysql_adapter.DB_CONFIG, "database", database)
+        monkeypatch.setenv("DB_DATABASE", database)
+        try:
+            yield
+        finally:
+            mysql_adapter.close_connection_pools()
+
+
+def test_automatic_first_schedule_uses_original_paid_case_without_manual_gates(automatic_first_database):
     from api.dependencies.service_arrangement_automation import build_service_arrangement_automation
     from api.dependencies.durable_job_handlers import default_job_handlers
     from infrastructure.mysql.background_job_repository import BackgroundJobRepository
     from infrastructure.mysql.mysql_adapter import get_connection
     from subsystems.jobs.durable_job_worker import DurableJobWorker
 
-    bootstrap(_arguments())
     connection = get_connection()
     case_no = "AP-AUTO-FIRST-1"
     try:

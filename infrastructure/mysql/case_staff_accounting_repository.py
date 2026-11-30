@@ -1,9 +1,7 @@
 """Staff owner projection for one case, including effective historical facts."""
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
-from typing import Any, Sequence
 
-from pydantic import BaseModel
 from pymysql.connections import Connection
 
 from domains.payroll.tiered_rates import funding_due_date
@@ -11,121 +9,6 @@ from infrastructure.mysql.staff_payable_correction_sql import effective_staff_ob
 from subsystems.staff_payables.case_accounting_query import (
     StaffAccountingAvailability, StaffAccountingItem, StaffAccountingTransaction,
 )
-
-
-class _StaffExpectedTotalRow(BaseModel):
-    requested_case_no: str
-    expected_ntd: int
-
-
-def query_case_staff_expected_totals_batch(
-    connection: Connection, case_nos: Sequence[str],
-) -> dict[str, int | None]:
-    """Read formal payable totals; absence is unknown and does not prove settlement."""
-    if len(case_nos) > 100:
-        raise ValueError("staff_expected_totals_batch_too_large")
-    result: dict[str, int | None] = {}
-    for case_no in case_nos:
-        if not isinstance(case_no, str) or not case_no.strip() or len(case_no.strip()) > 50:
-            raise ValueError("staff_expected_totals_case_no_invalid")
-        result[case_no.strip()] = None
-    if not result:
-        return result
-    requested_sql = " UNION ALL ".join(
-        f"SELECT {ordinal} AS request_ordinal,"
-        "CONVERT(%s USING utf8mb4) COLLATE utf8mb4_unicode_ci AS requested_case_no"
-        for ordinal in range(len(result))
-    )
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT requested.requested_case_no,SUM("
-            + effective_staff_obligation_amount("o") + ") AS expected_ntd "
-            f"FROM ({requested_sql}) requested "
-            "STRAIGHT_JOIN case_staff_assignments assignment FORCE INDEX (idx_case_assignment_case_no) "
-            "ON assignment.case_no=requested.requested_case_no "
-            "STRAIGHT_JOIN staff_obligations o FORCE INDEX (fk_staff_obligation_owner) "
-            "ON o.assignment_id=assignment.id AND o.case_no=assignment.case_no "
-            "AND o.staff_id=assignment.staff_id "
-            "STRAIGHT_JOIN staff s ON s.id=o.staff_id "
-            "WHERE o.direction='payable_to_staff' AND o.status<>'cancelled' AND "
-            + selectable_staff_obligation("o")
-            + " GROUP BY requested.request_ordinal,requested.requested_case_no",
-            tuple(result),
-        )
-        for raw_row in cursor.fetchall():
-            row = _StaffExpectedTotalRow.model_validate(raw_row)
-            result[row.requested_case_no] = row.expected_ntd
-    return result
-
-
-def query_formal_staff_names_for_case_list(
-    connection: Any, case_nos: tuple[str, ...],
-) -> dict[str, str]:
-    """Read the same payable parties as the drawer, for the displayed page only."""
-    if len(case_nos) > 100:
-        raise ValueError("staff_names_page_too_large")
-    if not case_nos:
-        return {}
-    placeholders = ",".join("%s" for _ in case_nos)
-    names: dict[str, dict[str, None]] = {}
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT assignment.case_no, s.name AS staff_name "
-            "FROM case_staff_assignments assignment FORCE INDEX (idx_case_assignment_case_no) "
-            "STRAIGHT_JOIN staff_obligations o FORCE INDEX (fk_staff_obligation_owner) "
-            "ON o.assignment_id=assignment.id AND o.case_no=assignment.case_no AND o.staff_id=assignment.staff_id "
-            "STRAIGHT_JOIN staff s ON s.id=o.staff_id "
-            f"WHERE assignment.case_no IN ({placeholders}) "
-            "AND o.direction='payable_to_staff' AND o.status<>'cancelled' AND "
-            + selectable_staff_obligation("o") + " ORDER BY assignment.case_no,o.obligation_identity",
-            case_nos,
-        )
-        for row in cursor.fetchall():
-            names.setdefault(row["case_no"], {})[str(row["staff_name"])] = None
-    return {case_no: "、".join(parties) for case_no, parties in names.items()}
-
-
-def _load_staff_payout_overages(cursor, case_nos: tuple[str, ...], lock: str):
-    placeholders = ",".join("%s" for _ in case_nos)
-    cursor.execute(
-        "SELECT o.case_no,d.payout_difference_identity,d.bank_total_ntd,d.obligation_total_ntd,"
-        "x.obligation_identity,d.staff_id,d.resulting_staff_payables_version,"
-        "(SELECT GROUP_CONCAT(DISTINCT all_o.case_no ORDER BY all_o.case_no) "
-        "FROM staff_payout_difference_source_obligations all_x JOIN staff_obligations all_o "
-        "ON all_o.obligation_identity=all_x.obligation_identity "
-        "WHERE all_x.payout_difference_identity=d.payout_difference_identity) AS related_cases,"
-        "(SELECT COUNT(*) FROM staff_payout_difference_source_obligations all_x "
-        "WHERE all_x.payout_difference_identity=d.payout_difference_identity) AS source_count "
-        "FROM staff_payout_difference_sources d "
-        "JOIN staff_payout_difference_source_obligations x ON x.payout_difference_identity=d.payout_difference_identity "
-        "JOIN staff_obligations o ON o.obligation_identity=x.obligation_identity "
-        f"WHERE o.case_no IN ({placeholders}) AND d.difference_mode='overpayment' "
-        "AND NOT EXISTS (SELECT 1 FROM staff_payout_difference_source_bank_rows source_row "
-        "JOIN staff_payout_events payout ON payout.finance_import_row_id=source_row.finance_import_row_id "
-        "JOIN staff_payout_events reversal ON reversal.reversal_of_event_id=payout.id "
-        "WHERE source_row.payout_difference_identity=d.payout_difference_identity)" + lock,
-        case_nos,
-    )
-    return cursor.fetchall()
-
-
-def query_unserved_staff_display_totals_batch(
-    connection: Connection, case_nos: tuple[str, ...],
-) -> dict[str, int]:
-    """Preserve the unserved view's cross-item payable display, not the funding summary."""
-    totals = {case_no: value or 0 for case_no, value in
-              query_case_staff_expected_totals_batch(connection, case_nos).items()}
-    if not totals:
-        return totals
-    seen: set[tuple[str, str]] = set()
-    with connection.cursor() as cursor:
-        for row in _load_staff_payout_overages(cursor, tuple(totals), ""):
-            case_no = str(row["case_no"])
-            identity = (case_no, str(row["payout_difference_identity"]))
-            if int(row["source_count"]) > 1 and identity not in seen:
-                totals[case_no] += int(row["obligation_total_ntd"])
-                seen.add(identity)
-    return totals
 
 
 def query_case_staff_accounting_availability(
@@ -345,7 +228,26 @@ def query_case_staff_accounting(connection, case_no, *, for_update=False):
             "WHERE o.case_no=%s ORDER BY e.id,l.obligation_identity" + lock, (case_no,),
         )
         rows = cursor.fetchall()
-        overages = _load_staff_payout_overages(cursor, (case_no,), lock)
+        cursor.execute(
+            "SELECT d.payout_difference_identity,d.bank_total_ntd,d.obligation_total_ntd,"
+            "x.obligation_identity,d.staff_id,d.resulting_staff_payables_version,"
+            "(SELECT GROUP_CONCAT(DISTINCT all_o.case_no ORDER BY all_o.case_no) "
+            "FROM staff_payout_difference_source_obligations all_x JOIN staff_obligations all_o "
+            "ON all_o.obligation_identity=all_x.obligation_identity "
+            "WHERE all_x.payout_difference_identity=d.payout_difference_identity) AS related_cases,"
+            "(SELECT COUNT(*) FROM staff_payout_difference_source_obligations all_x "
+            "WHERE all_x.payout_difference_identity=d.payout_difference_identity) AS source_count "
+            "FROM staff_payout_difference_sources d "
+            "JOIN staff_payout_difference_source_obligations x ON x.payout_difference_identity=d.payout_difference_identity "
+            "JOIN staff_obligations o ON o.obligation_identity=x.obligation_identity "
+            "WHERE o.case_no=%s AND d.difference_mode='overpayment' "
+            "AND NOT EXISTS (SELECT 1 FROM staff_payout_difference_source_bank_rows source_row "
+            "JOIN staff_payout_events payout ON payout.finance_import_row_id=source_row.finance_import_row_id "
+            "JOIN staff_payout_events reversal ON reversal.reversal_of_event_id=payout.id "
+            "WHERE source_row.payout_difference_identity=d.payout_difference_identity)" + lock,
+            (case_no,),
+        )
+        overages = cursor.fetchall()
     surplus = {}
     for row in overages:
         if int(row["source_count"]) == 1:

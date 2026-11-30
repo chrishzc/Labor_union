@@ -17,9 +17,6 @@
 - calculation: `domains/client_finance/order_amount_calculation.py`
 - adapter: `infrastructure/mysql/client_finance_terms_writer.py`
 - query: `subsystems/client_finance/accounting_source_query.py` — reads case accounting inputs and collection terms, with BeClass source resolved by its bound case.
-- recorded terms batch: `infrastructure/mysql/client_payments_query_repository.py::query_recorded_collection_terms_batch` — 最多 100 案，唯讀 scalar 付款條款原值、帳戶／current event 存在與一般／歷史標記；尚未接清單。不替換義務到期日，不證明零額、不計算完整 funding／歷史付款證據；型別與已計算的 `ClientCasePaymentTerms` 分開。
-- normal zero-stage producer: `subsystems/client_finance/case_accounting_query.py::confirm_normal_zero_payment_stages_batch` — 最多 100 案的已備齊 `ClientFinanceTermsFacts`，重用 Domain `confirmed_zero_payment_stages`；單案 `query_case_payment_terms` 共用同一 producer。唯讀且無 I/O，不把 scalar 條款當計算結果，不替換日期。歷史／取消／缺 facts／服務日不完整回 `None`，正式義務金額不符沿 Domain 不提供零額證明。完整 MySQL 批次 facts reader 與清單消費尚未接線。
-- effective service-date source batch: `infrastructure/mysql/client_payments_query_repository.py::query_effective_service_dates_batch` — 最多 100 個 requested cases，沿 current effective generation 讀取正式逐日班次、實際身分、指派及 4／8 小時覆寫；不截斷服務日或補助上限。`complete_service_hours` 只在逐日唯一、指派有效且全案時數相符時可用；11×8 小時只讀到 10 日不能當作 80 小時全量，合法拆併則按時數守恆判斷。未排班、歷史與取消保留具體 unknown；承諾／確認／允許的計畫日期尚未批次讀取，不冒充無資料或免繳。此來源不提供改期回執至原財務日期的配對、假日／費率／有效上限／正式義務，不等於完整 `ClientFinanceTermsFacts`，尚未接清單或零額 producer。
 - automatic adapter: `infrastructure/mysql/automatic_client_accounting.py` — 沿 caller transaction，同步應付與應退補助；不 commit、不發送。
 
 ## Contracts
