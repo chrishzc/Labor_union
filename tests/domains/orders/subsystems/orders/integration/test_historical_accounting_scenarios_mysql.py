@@ -1,6 +1,6 @@
 """Missing historical scenarios: no daily schedule, real original cash, explicit corrections."""
 from dataclasses import replace
-from datetime import date
+from datetime import date, time
 from decimal import Decimal
 from pathlib import Path
 import os
@@ -19,6 +19,7 @@ from subsystems.client_finance.pricing_configuration import PricingConfiguration
 from subsystems.orders.terms_workflow import OrderTermsWorkflow
 from subsystems.orders.historical_service_accounting_workflow import HistoricalServiceAccountingWorkflow,ConfirmHistoricalServiceDaysIntent,ApplyHistoricalServiceAccounting
 from domains.orders.historical_service_accounting import HistoricalActualServiceDaysInput
+from domains.orders.terms import ServiceTimeTerms
 from subsystems.finance_import.query import FinanceImportQueryService
 from infrastructure.mysql.client_receipt_reconciliation_repository import MySqlClientReceiptReconciliationRepository
 from api.dependencies.client_receipt_reconciliation import ClientReceiptReconciliationApplication
@@ -37,6 +38,7 @@ pytestmark=pytest.mark.skipif(os.getenv('ACCOUNTING_SYNC_MYSQL')!='1',reason='op
 def scenarios():
     with _scenario['scenario_database']() as connection:
         cases={
+            'contract_terms':_scenario['create_historical_scenario'](connection,'115990019'),
             'shortened':_scenario['create_historical_scenario'](connection,'115990001'),
             'closed_fee':_scenario['create_historical_scenario'](connection,'115990002',paid=72000,waiting=1000),
             'subsidy_hours':_scenario['create_historical_scenario'](connection,'115990003',waiting=64000,excess_rate=400,subsidy_return=True),
@@ -215,6 +217,48 @@ def test_historical_closed_fee_formal_preview_does_not_require_daily_schedule(sc
     assert bank_candidate(connection,case)['status']=='posted'
     assert_payroll_expected(connection,case,72000)
     assert_original_cash_preserved(connection,case,before)
+
+
+def test_historical_contract_terms_save_updates_service_amounts_and_deposit(scenarios):
+    from infrastructure.mysql.client_payments_query_repository import query_case_accounting
+    from subsystems.orders.terms_workflow import OrderTermsApplyRequest
+
+    connection, cases = scenarios
+    case = cases['contract_terms']
+    original_cash = _scenario['cash_snapshot'](connection, case)
+    repository = MySqlOrderTermsRepository(connection)
+    workflow = OrderTermsWorkflow(repository, lambda: MySqlUnitOfWork(connection), SystemBusinessClock())
+    original = repository.load_for_query(case.case_no).registry.order.terms
+    proposed = replace(
+        original, planned_start_date=date(2025, 1, 3), service_days=25,
+        service_hours_per_day=7.5, requires_cooking=True, floor_fee=MoneyNTD(1200),
+        service_time=ServiceTimeTerms(time(20), time(4), 1),
+    )
+
+    preview = workflow.preview(case.case_no, proposed)
+    assert preview.requires_formal_apply
+    assert not preview.scheduling_replacement_required
+    assert repository.load_for_query(case.case_no).registry.order.terms == original
+    request = OrderTermsApplyRequest(
+        case.case_no, proposed, ExpectedVersion(preview.order_version),
+        ExpectedVersion(preview.scheduling_version), ExpectedVersion(preview.client_finance_version),
+        ExpectedVersion(preview.payroll_version), preview.fingerprint,
+        IdempotencyKey(case.case_no + '-terms'), ActorContext('synthetic'), '',
+        CorrelationId(case.case_no + '-terms'),
+    )
+    receipt = workflow.apply(request)
+
+    assert workflow.apply(request) == receipt
+    assert repository.load_for_query(case.case_no).registry.order.terms == proposed
+    assert_historical_service_preserved(connection, case)
+    assert _scenario['cash_snapshot'](connection, case) == original_cash
+    assert_payroll_expected(connection, case, 56250)
+    items, _ = query_case_accounting(connection, case.case_no)
+    (first,) = (item for item in items if item.payment_stage == "first")
+    assert first.identity == case.client_obligation
+    assert (first.expected_ntd, first.actual_ntd, first.remaining_ntd) == (56250, 24000, 32250)
+    (deposit,) = (item for item in items if item.payment_stage == "deposit")
+    assert (deposit.expected_ntd, deposit.actual_ntd, deposit.remaining_ntd) == (1200, 0, 1200)
 
 
 @pytest.mark.parametrize(('identity', 'new_case', 'original_case'), [

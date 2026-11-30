@@ -531,11 +531,14 @@ def _order_terms_section(application, case_no: str) -> dict[str, Any]:
             "payroll_version": facts.payroll_version,
             "service_data_locked": facts.order.service_data_locked,
             "floor_fee_correction_available": facts.order.service_data_locked or facts.order.historical_service_completed,
+            "historical_terms_correction_available": facts.order.historical_terms_correction_available,
+            "historical_accounting_pending": facts.historical_accounting_pending,
             "terms": facts.order.terms.canonical_payload(),
         }),
         "field_capabilities": _field_capabilities(
-            facts.order.terms.canonical_payload(), "order_terms", not facts.order.service_data_locked,
-            "order_terms_locked" if facts.order.service_data_locked else None,
+            facts.order.terms.canonical_payload(), "order_terms",
+            not facts.order.service_data_locked or facts.order.historical_terms_correction_available,
+            "order_terms_locked" if facts.order.service_data_locked and not facts.order.historical_terms_correction_available else None,
         ),
     }
 

@@ -56,10 +56,11 @@ class MySqlOrderTermsRepository:
         with self._connection.cursor() as cursor:
             return load_terms_query_facts(cursor, case_no)
 
-    def load_for_preview(self, case_no: str, *, proposed_terms=None) -> TermsWorkflowFacts:
+    def load_for_preview(self, case_no: str, *, proposed_terms=None, floor_fee_correction: bool = False) -> TermsWorkflowFacts:
         with self._connection.cursor() as cursor:
-            facts = load_terms_preview_facts(cursor, case_no, proposed_terms)
-            if proposed_terms is not None and facts.order.terms.service_time != proposed_terms.service_time:
+            facts = load_terms_preview_facts(cursor, case_no, proposed_terms, floor_fee_correction=floor_fee_correction)
+            if (proposed_terms is not None and not facts.order.historical_terms_correction_available
+                    and facts.order.terms.service_time != proposed_terms.service_time):
                 _validate_active_reservation_time(
                     cursor, case_no, proposed_terms.service_time, preflight_staff_ids(cursor, case_no), lock=False,
                 )
@@ -116,13 +117,15 @@ class MySqlOrderTermsRepository:
         self,
         case_no: str,
         preflight_staff_ids: tuple[int, ...],
-        *, proposed_terms=None,
+        *, proposed_terms=None, floor_fee_correction: bool = False,
     ) -> TermsWorkflowFacts:
         with self._connection.cursor() as cursor:
             facts = load_terms_locked_facts(
                 cursor, case_no, preflight_staff_ids, proposed_terms=proposed_terms,
+                floor_fee_correction=floor_fee_correction,
             )
-            if proposed_terms is not None and facts.order.terms.service_time != proposed_terms.service_time:
+            if (proposed_terms is not None and not facts.order.historical_terms_correction_available
+                    and facts.order.terms.service_time != proposed_terms.service_time):
                 _validate_active_reservation_time(
                     cursor, case_no, proposed_terms.service_time, preflight_staff_ids, lock=True,
                 )
@@ -294,6 +297,19 @@ def _claim_state(request, command_fingerprint, claim_row) -> CommandClaimState:
 
 
 def _terms_event_values(request, preview) -> tuple[object, ...]:
+    after = preview.after.canonical_payload()
+    plan = preview.historical_correction
+    if plan is not None and plan.terms_pricing_revision is not None:
+        from subsystems.client_finance.pricing_configuration import pricing_payload
+
+        after["historical_accounting"] = pricing_payload({
+            "source_versions": plan.source_versions,
+            "terms_pricing_revision": plan.terms_pricing_revision,
+            "pending": plan.pending,
+            "carry": plan.carry,
+            "pending_floor_fee_basis": plan.pending_floor_fee_basis,
+            "pending_service_basis": plan.pending_service_basis,
+        })
     return (
         request.case_no,
         preview.order_version,
@@ -304,7 +320,7 @@ def _terms_event_values(request, preview) -> tuple[object, ...]:
         request.reason,
         request.correlation_id.value,
         _canonical_json(preview.before.canonical_payload()),
-        _canonical_json(preview.after.canonical_payload()),
+        _canonical_json(after),
     )
 
 

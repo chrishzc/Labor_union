@@ -31,6 +31,8 @@ class _OrderCursor:
             self.current = self.row.get("finance_account")
         elif "FROM payroll_case_accounts " in sql:
             self.current = self.row.get("payroll_account")
+        elif "FROM order_terms_change_events " in sql:
+            self.current = self.row.get("historical_terms_accounting")
         else:
             raise AssertionError("registry must not read mutation impact facts")
 
@@ -147,7 +149,8 @@ def test_historical_terms_remain_visible_without_daily_schedule(registry_client,
     assert section["data"]["client_finance_version"] == 7
     assert section["data"]["payroll_version"] == 8
     assert section["data"]["service_data_locked"] is locked
-    assert section["field_capabilities"]["planned_start_date"]["editable"] is not locked
+    assert section["data"]["historical_terms_correction_available"] is True
+    assert all(field["editable"] for field in section["field_capabilities"].values())
 
 
 class _QueryCursor(_OrderCursor):

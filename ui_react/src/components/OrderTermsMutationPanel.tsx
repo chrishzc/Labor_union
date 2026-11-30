@@ -2,6 +2,7 @@ import { useUnsavedDraft } from './UnsavedChanges';
 import { useStaffIdentityLabels } from './StaffIdentityProvider';
 import { OrderCaregiverScheduleCalendars } from './OrderCaregiverScheduleCalendars';
 import { OrderServiceDateCalendar } from './OrderServiceDateCalendar';
+import { HistoricalAccountingPending } from './HistoricalCorrectionAccounting';
 import './OrderWorkbenchV2Drawer.css';
 /**
  * File: OrderTermsMutationPanel.tsx
@@ -329,9 +330,12 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
   }, [caseNo, query, queryRevision, observedRevision, receipt, readback]);
 
   const assignments = currentQuery.assignments ?? [];
+  const historicalTermsCorrection = currentQuery.historical_terms_correction_available === true;
   const dayCountChanged = Number(draft.serviceDays) !== currentQuery.terms.service_days;
-  const needsReplacement = (dayCountChanged && (!!currentQuery.confirmed_service_dates?.length || !!assignments.length))
-    || (startedServiceUnlocked && replanDates);
+  const needsReplacement = !historicalTermsCorrection && (
+    (dayCountChanged && (!!currentQuery.confirmed_service_dates?.length || !!assignments.length))
+    || (startedServiceUnlocked && replanDates)
+  );
   const actualStart = currentQuery.actual_start_date;
   const targetDays = Number(draft.serviceDays);
   const startedDateRangeReady = !!actualStart && Number.isInteger(targetDays) && targetDays > 0;
@@ -446,14 +450,15 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
     : serviceMode !== '' && (!assignments.length || (assignments.every((a) => Number.isInteger(Number(allocations[a.assignment_id])) && Number(allocations[a.assignment_id]) > 0)
       && assignments.reduce((sum, a) => sum + Number(allocations[a.assignment_id]), 0) === targetDays)));
   const savingLocked = status !== 'idle' || (receipt !== null && readback === null) || outcomeUnknown;
-  const closedService = currentQuery.service_data_locked || currentQuery.floor_fee_correction_available === true;
+  const closedService = !historicalTermsCorrection
+    && (currentQuery.service_data_locked || currentQuery.floor_fee_correction_available === true);
   const locked = closedService || savingLocked;
   const cookingOnlyChange = draft.requiresCooking !== ''
     && draft.requiresCooking !== draftFromQuery(currentQuery).requiresCooking
     && Object.entries(draft).every(([key, value]) => key === 'requiresCooking'
       || value === draftFromQuery(currentQuery)[key as keyof OrderTermsDraft]);
   const submitLocked = savingLocked || (closedService && !cookingOnlyChange);
-  const lockReason = currentQuery.service_quantity_lock_reason;
+  const lockReason = historicalTermsCorrection ? null : currentQuery.service_quantity_lock_reason;
   const quantityLocked = locked || (lockReason === 'service_started' && !startedServiceUnlocked);
   const replacementLocked = quantityLocked || lockReason === 'service_started_replacement_blocked';
   const startedChangeReady = !startedServiceUnlocked || termsDirty || needsReplacement;
@@ -644,7 +649,9 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
   return (
     <section className="order-v2-drawer-section order-terms-editor" aria-labelledby="order-v2-terms-mutation-heading">
       <h3 id="order-v2-terms-mutation-heading">預覽與儲存服務條件</h3>
-      <p className="order-v2-drawer-note">先調整總天數、每日時數和時段。若已有服務日期或排班，改總天數後請先安排新日期，再一併儲存。</p>
+      <p className="order-v2-drawer-note">{historicalTermsCorrection
+        ? '儲存後會依更正的服務條件重新計算帳務。'
+        : '先調整總天數、每日時數和時段。若已有服務日期或排班，改總天數後請先安排新日期，再一併儲存。'}</p>
       {closedService && (
         <div><p role="status">目前鎖定原因：本案服務已完成。漏填或誤填樓層費可正式更正，差額由帳務承接。</p>
           {!floorCorrection && <button type="button" disabled={savingLocked} onClick={()=>{setDraft(draftFromQuery(currentQuery));setFloorCorrection(true);}}>更正結案樓層費</button>}
@@ -771,7 +778,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
         </label>
         <div style={{ gridColumn: 'span 2' }}>
           <p id="terms-hours-help" className="order-v2-drawer-note">
-            時數可直接輸入，每 0.5 小時一格。起訖時間用於排班，常用班次會一併填入時間與時數。
+            時數可直接輸入，每 0.5 小時一格。{!historicalTermsCorrection && '起訖時間用於排班，'}常用班次會一併填入時間與時數。
             {suggestedHours !== null && ` 目前時段建議 ${suggestedHours} 小時。`}
           </p>
           {suggestedHours !== null && suggestedHours !== Number(draft.serviceHoursPerDay) &&
@@ -872,6 +879,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
       {ordinaryApplied && readback && (
         <p role="status">服務條件已儲存並重新讀取確認；合約服務 {readback.terms.service_days} 日。</p>
       )}
+      {historicalTermsCorrection && <HistoricalAccountingPending pending={currentQuery.historical_accounting_pending ?? []} />}
       {receipt && !readback && (
         <div><p role="status">服務條件已送出，尚未確認儲存結果。</p>
           <button type="button" disabled={status !== 'idle'} onClick={() => void observeReceipt(receipt)}>重新讀取已提交條款</button></div>
