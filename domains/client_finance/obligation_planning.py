@@ -1086,10 +1086,14 @@ def _open_stage_action(stage_plan, existing):
     )
 
 
-def _open_action_kind(stage_plan, existing):
+def _open_action_kind(
+    stage_plan: ClientStagePlan, existing: ExistingClientStageObligation,
+) -> ClientObligationActionKind:
     if _stage_is_unchanged(stage_plan, existing):
         return ClientObligationActionKind.UNCHANGED
     if stage_plan.amount.is_zero:
+        if existing.contracted_amount.is_zero:
+            return ClientObligationActionKind.UNCHANGED
         return ClientObligationActionKind.CANCEL_OPEN
     return ClientObligationActionKind.REPLACE_OPEN
 

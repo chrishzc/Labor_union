@@ -12,6 +12,8 @@
 月份查詢組合各 owner 正式到期款與已提交銀行事實；銀行來源單筆只計一次，人工原始明細不列現金，歷史案件標記整案排除統計。跨統計範圍而無正式分配金額的銀行款不拆算，現金結果回 unavailable/null，到期款查詢可繼續。案件歷史人工核銷僅寫 application metadata，保存當下原金額快照、原因、人員與時間，不改 owner 金額或 Orders。
 
 ## Implementation
+- `infrastructure/mysql/client_service_end_receipt_preview.py` — 沿原永豐入款預覽核實正式歷史零服務更正與同案原取消結算；只讀既有 receipt／event，不補造收款或期款。
+- `ui_react/src/adapters/finance/finance_import_query_adapter.ts` — 原核對抽屜以既有原因碼顯示歷史原入款缺項，不提供通用配對繞過。
 - `ui_react/src/api/shared/case_accounting_changes.ts` — 本頁及跨分頁的 committed case invalidation；Terms／個案計價／取消沿正式成功收據發布，Finance Page／案件抽屜重查。抽屜借用既有 Terms 與個案計價面板，不擁有重算；依銀行 `row_id` 精確重查候選，儲存／未知核銷保留原命令，重新同步使舊預覽失效。
 - `ui_react/src/components/HistoricalPayableReview.tsx` — 每月帳務及案件抽屜查核歷史月嫂款，帶入同案、同月嫂，委派缺少的應付或付款日同步至 Payroll，並保留已有應付的更正入口。同步未能確認時，改走「重新查核」：保留原選取列的案號與月嫂 ID，用既有單案帳務 GET 對同案、同人、唯一指派及正式應付義務，只讀回金額與原付款日，不重送 Payroll POST。業務行為見[清冊規格 §3.2](../../../../../requirements/16A_Accounts_Payable_Export與現金需求清冊規格.md#historical-payables-review-entry)。
 - `domains/finance_import/statement_archive.py`
@@ -118,10 +120,11 @@
 - Client Finance 的 Apply 在同一外層交易重驗來源、案件、結算版本及既有收付，沿原收款與差額／退款 writer 保存可追溯的正式入款與待退款，回傳正式結果。以同一銀行流水與既有命令規則防重；同一操作鍵同內容回原收據，異內容回衝突。失敗不留下單邊紀錄。
 - 寫入定位：`FinanceImportCorrectionWorkflow.correct_and_post` 擁有外層交易；Client Finance 由 `client_service_end_receipt_preview.py` 核對歸屬及正式服務證據，再由 `client_service_end_receipt_writer.py` 寫原入款與待退款。現行 writer 重用超收退款投影 SQL，新增待退款的 `due_date` 寫 `NULL`；不把銀行交易日當退款到期日，也不據此宣稱出款配對已驗。既有出款核對仍只結清正式退款，不把這一路徑當退款出款。
 - 前端維持「核對交易」單一入口，預覽分列入款、服務應付、適用費用及待退款；確認後重讀原流水及案件帳務。後端驗匯入順序、重送及錯案拒絕；前端驗入款方向不變、待退款與已出款不混淆。業務計算先用替身測試，只對新增持久化行為補交易回滾與防重契約驗證。
+- 歷史狀態更正的有效結果及 Client Finance 可核對的結算，依 [CF-SINOPAC-END-04／05](../../../../../requirements/04_Client_Finance_Domain.md#sinopac-late-receipt-refund) 接入原單筆路由。只更正分類時，原結算限同案、同一有效取消控制、較早版本且正式帳務回執指向同一零服務事件；缺少正式原結算時保留待核對。服務結束預檢保留既有 typed 拒絕，普通入款仍走原核銷路徑。
 
 ## Verification
 - layout_status: `custom_current`
-- `integration_root`: `tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_event_matrix_mysql.py`：`test_terminal_sinopac_receipt_cancels_without_inventing_receivable`、`test_terminal_sinopac_receipt_uses_formally_shortened_service_without_cancellation`，用隔離 MySQL 驗證取消與提前結束的兩種匯入順序、原入款／待退款落帳，以及不新增出款。
+- `integration_root`: `tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_event_matrix_mysql.py`：`test_terminal_sinopac_receipt_cancels_without_inventing_receivable`、`test_terminal_sinopac_receipt_uses_formally_shortened_service_without_cancellation`，用隔離 MySQL 驗證取消與提前結束的兩種匯入順序、原入款／待退款落帳，以及不新增出款。`test_terminal_sinopac_receipt_after_formal_historical_unserved_correction` 沿正式歷史更正及原入款入口，核對同案來源、錯案拒絕、預覽零寫入與重送。
 - `test_root`: `ui_react/src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/bank_reconciliation_workspace.test.tsx`：`keeps one terminal Sinopac review mounted from bank selection to a verified receipt`，以模擬 API 驗證單一表單、預覽與手動確認；不代表真實 Chrome 或正式部署驗收。
 - test_root: `tests/domains/finance-import/subsystems/finance-import/integration/test_statement_workspace.py` — 既有模擬案例核對現金無法跨統計範圍加總時，到期款查詢與匯出仍可使用。
 - integration_root: `tests/domains/finance-import/subsystems/finance-import/integration/test_case_manual_supplement.py`
