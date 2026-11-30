@@ -5558,7 +5558,7 @@ def test_historical_accounting_current_collection_terms_batch_matches_single_mys
 
 def test_historical_accounting_case_list_route_paginates_past_first_page_real_mysql(database: str) -> None:
     from api.dependencies.admin_auth import require_admin
-    from api.routes.finance_statement_workspace import router as finance_router
+    from api.routes.finance_import import router as finance_router
 
     prefix = 'list466-' + uuid4().hex[:8]
     early, late = prefix + '-01', prefix + '-02'
