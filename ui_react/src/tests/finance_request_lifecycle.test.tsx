@@ -94,12 +94,20 @@ describe('Finance query request lifecycle', () => {
   });
 
   it('cancels the discarded initial generation under StrictMode', async () => {
+    const discarded = deferred<Awaited<ReturnType<typeof ordersQueryClient.getOrderSummaries>>>();
+    vi.mocked(ordersQueryClient.getOrderSummaries)
+      .mockResolvedValue({ ...ORDER_PAGE, items: [] })
+      .mockReturnValueOnce(discarded.promise);
     window.history.replaceState(null, '', '#finance');
     render(<StrictMode><FinancePage /></StrictMode>);
     expect(await screen.findByText('目前沒有符合條件的進行中案件。')).toBeVisible();
     const signals = vi.mocked(ordersQueryClient.getOrderSummaries).mock.calls.map(([, options]) => options?.signal);
     expect(signals).toHaveLength(2);
     expect(signals.map(signal => signal?.aborted)).toEqual([true, false]);
+    await act(async () => { discarded.resolve(ORDER_PAGE); });
+    expect(screen.getByText('目前沒有符合條件的進行中案件。')).toBeVisible();
+    expect(screen.queryByText(/案暫時無法確認進度/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/搜尋結果尚未完整/)).not.toBeInTheDocument();
     expect(financeAccountingClient.query).not.toHaveBeenCalled();
   });
 
