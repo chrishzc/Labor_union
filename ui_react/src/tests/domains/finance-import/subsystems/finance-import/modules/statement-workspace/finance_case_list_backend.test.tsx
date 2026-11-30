@@ -60,7 +60,7 @@ describe('original finance case list with the backend page', () => {
       .mockResolvedValueOnce(result([], 0, null, 1))
       .mockResolvedValueOnce(result([], 0, null));
     render(<FinanceCaseList onCase={vi.fn()}/>);
-    await screen.findByText(/搜尋結果尚未完整/);
+    await screen.findByText(/有 1 案期別待確認/);
     expect(screen.queryByText('目前沒有符合條件的進行中案件。')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '查詢案件' }));
     expect(await screen.findByText('目前沒有符合條件的進行中案件。')).toBeVisible();

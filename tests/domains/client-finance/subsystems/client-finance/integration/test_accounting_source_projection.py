@@ -117,7 +117,7 @@ class FakeAccountingCursor:
             self._result = [row for row in self.overages[1:] if row["case_no"] in requested_cases]
         elif "SELECT r.*,e.after_amount_ntd original" in sql:
             self._result = []
-        elif "SELECT e.id,e.recovery_identity" in sql:
+        elif "FROM client_over_refund_recovery_events e JOIN client_over_refund_recoveries r" in sql:
             self._result = []
         else:
             raise AssertionError(f"unexpected accounting query: {sql}")

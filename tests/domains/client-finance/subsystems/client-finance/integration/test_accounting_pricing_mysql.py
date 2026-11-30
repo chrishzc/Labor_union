@@ -5554,3 +5554,53 @@ def test_historical_accounting_current_collection_terms_batch_matches_single_mys
         connection.rollback()
     finally:
         connection.close()
+
+
+def test_historical_accounting_case_list_route_paginates_past_first_page_real_mysql(database: str) -> None:
+    from api.dependencies.admin_auth import require_admin
+    from api.routes.finance_statement_workspace import router as finance_router
+
+    prefix = 'list466-' + uuid4().hex[:8]
+    early, late = prefix + '-01', prefix + '-02'
+    for case_no in (early, late):
+        seed_historical_accounting_case(case_no, '一般市民', 80, 40)
+
+    app = FastAPI()
+    app.include_router(finance_router)
+    def principal():
+        return AdminPrincipal(
+            id=None, username='list-test', display_name='Synthetic finance list', role='system_admin',
+        )
+
+    app.dependency_overrides[require_system_admin] = principal
+    app.dependency_overrides[require_admin] = principal
+    path = '/api/v1/finance-import/accounting/case-list'
+    with TestClient(app) as http:
+        def get_page(**params):
+            response = http.get(path, params={'sub_tab': 'all', 'page_size': 1, **params})
+            assert response.status_code == 200, response.text
+            return response.json()['data']
+
+        first = get_page(query_text=prefix)
+        assert first['total_count'] == 2
+        assert first['next_cursor'] == early
+        assert [row['order']['case_no'] for row in first['items']] == [early]
+
+        second = get_page(query_text=prefix, after_case_no=first['next_cursor'])
+        assert second['total_count'] == 2
+        assert second['next_cursor'] is None
+        assert [row['order']['case_no'] for row in second['items']] == [late]
+
+        matched = get_page(query_text=late)
+        assert matched['total_count'] == 1
+        assert matched['items'] == second['items']
+        assert matched['unknown_timeline_count'] == matched['unresolved_accounting_count'] == 0
+
+        detail = http.get(f'/api/v1/finance-import/cases/{late}/accounting')
+        assert detail.status_code == 200, detail.text
+        item = matched['items'][0]['accounting']
+        assert item is not None
+        original = detail.json()['data']
+        assert item['case_total_ntd'] == original['case_total_ntd']
+        assert item['collection_progress'] == original['collection_progress']
+        assert item['ongoing_completed'] == original['ongoing_completed']
