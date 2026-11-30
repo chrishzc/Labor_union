@@ -91,19 +91,21 @@ it('已結清款項只顯示查核原因', () => {
 });
 
 it('顯示歷史歸屬更正的待核對原因，無成功回報或清冊重讀', async () => {
+  const reason = '請核對原出款證據，並回到歷史服務歸屬更正。';
   vi.spyOn(transport, 'post').mockResolvedValue({
     success: true,
     data: { details: [{
       case_no: pending.case_no, action: 'skipped', reason: 'historical_payroll_attribution_pending',
-      detail: '請核對原出款證據，並回到歷史服務歸屬更正。',
+      detail: reason,
     }] },
   });
   const onSaved = vi.fn();
-  render(<HistoricalPayableEditor item={pending} onSaved={onSaved} />);
+  render(<HistoricalPayableEditor item={{ ...pending, reason }} onSaved={onSaved} />);
 
   fireEvent.click(screen.getByRole('button', { name: '同步月嫂應付' }));
 
-  expect(await screen.findByRole('status')).toHaveTextContent('請核對原出款證據，並回到歷史服務歸屬更正。');
+  expect(await screen.findByRole('status')).toHaveTextContent(reason);
+  expect(screen.getAllByText(reason)).toHaveLength(1);
   expect(onSaved).not.toHaveBeenCalled();
 });
 
@@ -164,9 +166,11 @@ it.each([17, 99])('同步回執逐人讀回應付，驗證指派 %s 與另一人
   const onSaved = vi.fn();
   render(<HistoricalPayableEditor item={pending} onSaved={onSaved} />);
 
+  expect(screen.getByText(pending.reason)).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: '同步月嫂應付' }));
 
   const status = await screen.findByRole('status');
+  expect(screen.queryByText(pending.reason)).not.toBeInTheDocument();
   expect(query).toHaveBeenCalledWith(pending.case_no);
   expect(status).toHaveTextContent('合成月嫂乙 · 請查核本案保存的月嫂時薪。');
   if (assignmentId === 17) {

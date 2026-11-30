@@ -564,10 +564,12 @@ def _historical_service_completion_request(payload: dict[str, Any]):
 def completed_payroll_backfill_handler(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
     """Recheck and fill one completed case in its own Payroll transaction."""
     from infrastructure.mysql.mysql_adapter import get_connection
+    from infrastructure.mysql.payroll_rebuild_repository import PayrollRebuildRepositoryUnavailable
     from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
     from pymysql.err import OperationalError
     from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
     from subsystems.payroll.historical_baseline_obligation_sync import synchronize_missing_completed_payroll
+    from subsystems.payroll.rebuild_workflow import PayrollRebuildError
 
     case_no = payload["case_no"]
     with get_connection() as connection:
@@ -579,13 +581,17 @@ def completed_payroll_backfill_handler(payload: dict[str, Any]) -> tuple[dict[st
                     actor=ActorContext(payload["actor"]),
                     key=IdempotencyKey(payload["idempotency_key"]),
                     correlation_id=CorrelationId(payload["correlation_id"]),
+                    record_durable_result=True,
                 )
                 reference = ":".join(filter(None, (
                     COMPLETED_PAYROLL_BACKFILL_COMMAND, case_no, result.action, result.reason,
                 )))
                 unit_of_work.commit()
-        except OperationalError as error:
-            if _is_retryable_mysql_error(error):
+        except PayrollRebuildError as error:
+            raise TerminalDurableJobError(error.error) from error
+        except (OperationalError, PayrollRebuildRepositoryUnavailable) as error:
+            retryable = error.retryable if isinstance(error, PayrollRebuildRepositoryUnavailable) else _is_retryable_mysql_error(error)
+            if retryable:
                 raise RetryableDurableJobError(
                     "completed_payroll_backfill_transaction_temporarily_unavailable",
                     "Completed Payroll backfill transaction is temporarily unavailable.",
