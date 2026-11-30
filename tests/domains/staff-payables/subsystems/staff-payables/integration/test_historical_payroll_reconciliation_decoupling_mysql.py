@@ -276,6 +276,7 @@ def _seed_bank_row(
     reason: str,
     matched_staff_id: int | None = None,
     target_identities: list[str] | None = None,
+    classification_evidence: tuple[str, ...] = (),
     reconciliation_status: str = "pending",
     source_reference: str | None = None,
 ) -> int:
@@ -321,7 +322,7 @@ def _seed_bank_row(
         "batch_id,finance_import_row_id,classification_version,canonical_fact_version,"
         "classification_type,disposition,decision_facts_fingerprint,target_identities,"
         "evidence,available_actions,actor,reason"
-        ") VALUES(%s,%s,1,1,%s,%s,%s,%s,'[]','[]','synthetic',%s)",
+        ") VALUES(%s,%s,1,1,%s,%s,%s,%s,%s,'[]','synthetic',%s)",
         (
             batch_id,
             row_id,
@@ -329,6 +330,7 @@ def _seed_bank_row(
             disposition,
             _fingerprint(f"evt:{row_id}"),
             targets_json,
+            json.dumps(classification_evidence),
             reason,
         ),
     )
@@ -839,10 +841,7 @@ def test_bank_rematch_backfills_historical_payroll_via_real_browser(mysql_connec
             memo="Synthetic manual staff pairing", classification_type="staff_payout",
             disposition="business_pending", reason="manual_bank_case_pairing",
             matched_staff_id=staff_id, source_reference=reference,
-        )
-        cursor.execute(
-            "UPDATE finance_import_classification_events SET evidence=%s WHERE finance_import_row_id=%s",
-            (json.dumps([f"bank-paired-case:{case_no}"]), row_id),
+            classification_evidence=(f"bank-paired-case:{case_no}",),
         )
         cursor.execute("UPDATE finance_import_batches SET status='completed' WHERE id=%s", (batch_id,))
         cursor.execute(
