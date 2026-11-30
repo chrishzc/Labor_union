@@ -20,6 +20,7 @@ from subsystems.orders.terms_workflow import OrderTermsWorkflow
 from subsystems.orders.historical_service_accounting_workflow import HistoricalServiceAccountingWorkflow,ConfirmHistoricalServiceDaysIntent,ApplyHistoricalServiceAccounting
 from domains.orders.historical_service_accounting import HistoricalActualServiceDaysInput
 from domains.orders.terms import ServiceTimeTerms
+from subsystems.finance_import.accounting_workspace import ArrangementNotReady
 from subsystems.finance_import.query import FinanceImportQueryService
 from infrastructure.mysql.client_receipt_reconciliation_repository import MySqlClientReceiptReconciliationRepository
 from api.dependencies.client_receipt_reconciliation import ClientReceiptReconciliationApplication
@@ -43,10 +44,18 @@ def scenarios():
             'closed_fee':_scenario['create_historical_scenario'](connection,'115990002',paid=72000,waiting=1000),
             'subsidy_hours':_scenario['create_historical_scenario'](connection,'115990003',waiting=64000,excess_rate=400,subsidy_return=True),
             'subsidy_rates':_scenario['create_historical_scenario'](connection,'115990004',waiting=72000,subsidy_return=True),
+            'plan_direct':_scenario['create_historical_scenario'](connection,'115990007',waiting=48000),
             'legacy_identity':_scenario['create_historical_scenario'](connection,'115990008',legacy_identity=True),
             **{f'plan_{scheme}':_scenario['create_historical_scenario'](connection,f'11599000{index}',waiting=48000)
-               for index,scheme in enumerate(('advance','split','direct'),5)},
+               for index,scheme in enumerate(('advance','split'),5)},
         }
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE government_subsidy_amount_controls SET computed_ntd=%s,effective_ntd=%s WHERE case_no=%s",
+                (12000, 12000, cases['plan_direct'].case_no),
+            )
+            assert cursor.rowcount == 1
+        connection.commit()
         yield connection,cases
 
 
@@ -409,7 +418,9 @@ def test_historical_subsidy_rates_reconcile_original_source(scenarios):
     application=PricingConfigurationApplication(MySqlPricingConfigurationRepository(connection),lambda:MySqlUnitOfWork(connection))
     current,_=application.query_case(case.case_no)
     terms=replace(current.terms,client=HourlyRates(400,400),payroll=HourlyRates(400,400))
-    application.apply_case(case.case_no,terms,current.revision,None,'synthetic','歷史費率更正',case.case_no+'-rate')
+    preview = application.preview_case(case.case_no, terms, current.revision)
+    assert _scenario['cash_snapshot'](connection, case) == before
+    application.apply_case(case.case_no,terms,current.revision,preview.fingerprint,'synthetic','歷史費率更正',case.case_no+'-rate')
     assert _scenario['cash_snapshot'](connection,case)==before
     assert_payroll_expected(connection,case,96000)
     reconcile_original_source(connection,case)
@@ -421,7 +432,7 @@ def test_historical_subsidy_rates_reconcile_original_source(scenarios):
         assert cursor.fetchone()['amount_due_ntd']==16000
 
 
-@pytest.mark.parametrize('scheme',('advance','split','direct'))
+@pytest.mark.parametrize('scheme',('advance','split'))
 def test_historical_manual_plan_versions_preserve_money_and_original_bank_candidate(scenarios,scheme):
     connection,cases=scenarios;case=cases[f'plan_{scheme}']
     before=_scenario['cash_snapshot'](connection,case)
@@ -438,3 +449,39 @@ def test_historical_manual_plan_versions_preserve_money_and_original_bank_candid
     assert_payroll_expected(connection,case,72000)
     reconcile_original_source(connection,case)
     assert_original_cash_preserved(connection,case,before)
+
+
+def test_historical_direct_arrangement_preserves_money_and_original_bank_candidate(scenarios):
+    connection, cases = scenarios
+    case = cases['plan_direct']
+    workspace = build_accounting_workspace(connection)
+    original_cash = _scenario['cash_snapshot'](connection, case)
+    original = workspace.query(case.case_no)
+    assert (original.scheme_case_total_ntd, original.customer_paid_ntd, original.subsidy_ntd) == (72000, 24000, 12000)
+    assert not original.can_confirm_direct
+    with pytest.raises(ArrangementNotReady, match='direct_arrangement_confirmation_required'):
+        workspace.save_subsidy_plan(case.case_no, 'direct', 0, case.case_no + '-plan', 'synthetic')
+    command = (case.case_no, 'confirm_direct', '確認政府直接退客戶', 0, case.case_no + '-direct', 'synthetic')
+    with pytest.raises(ArrangementNotReady, match='direct_arrangement_not_ready'):
+        workspace.confirm_arrangement(*command)
+    assert workspace.arrangement_history(case.case_no).version == 0
+    assert _scenario['cash_snapshot'](connection, case) == original_cash
+
+    reconcile_original_source(connection, case)
+    assert_original_cash_preserved(connection, case, original_cash)
+    reconciled_cash = _scenario['cash_snapshot'](connection, case)
+    ready = workspace.query(case.case_no)
+    assert ready.customer_paid_ntd == ready.scheme_case_total_ntd == 72000
+    assert ready.can_confirm_direct
+
+    receipt = workspace.confirm_arrangement(*command)
+    assert receipt.applied_version == 1
+    assert workspace.confirm_arrangement(*command) == receipt
+    confirmed = workspace.query(case.case_no)
+    assert confirmed.scheme == 'direct'
+    assert confirmed.arrangement == receipt.arrangement
+    assert tuple(event.action for event in receipt.arrangement.events) == ('confirm_direct',)
+    assert confirmed.subsidy_plan == original.subsidy_plan
+    assert _scenario['cash_snapshot'](connection, case) == reconciled_cash
+    assert bank_candidate(connection, case)['status'] == 'posted'
+    assert_payroll_expected(connection, case, 72000)
