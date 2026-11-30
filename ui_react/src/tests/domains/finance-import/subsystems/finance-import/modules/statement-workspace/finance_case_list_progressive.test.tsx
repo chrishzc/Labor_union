@@ -120,9 +120,11 @@ describe('Finance case list cursor pages over complete owner results', () => {
       items: [...ids].reverse().map(id => ({ ...order(id), client_name: '同名客戶', staff_name: '同名月嫂', actual_start_date: '2026-01-01' })),
       next_cursor: null, etag: digest,
     });
-    vi.mocked(financeAccountingClient.query).mockImplementation(async id => {
+    vi.mocked(financeAccountingClient.query).mockImplementation(async (id): Promise<CaseAccounting> => {
       const result = accounting(id);
-      return id === ids[40] ? { ...result, collection_progress: { stage: 'scheme', sources_complete: true } } : result;
+      return id === ids[40] ? { ...result, collection_progress: {
+        stage: 'scheme', sources_complete: true, expected_ntd: null, received_ntd: null, remaining_ntd: null, due_date: null,
+      } } : result;
     });
     const onCase = vi.fn();
     render(<FinanceCaseList onCase={onCase} />);

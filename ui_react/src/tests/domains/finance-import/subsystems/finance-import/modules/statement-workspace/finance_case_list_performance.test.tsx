@@ -162,7 +162,7 @@ async function allPageRows(): Promise<VisibleRow[]> {
   const pages: string[][] = [];
   const cases = new Set<string>();
   const rows: VisibleRow[] = [];
-  const previous = screen.queryByRole('button', { name: '上一頁', exact: true });
+  const previous = screen.queryByRole('button', { name: '上一頁' });
   if (previous) expect(previous).toBeDisabled();
   while (true) {
     const current = visibleRows();
@@ -176,19 +176,19 @@ async function allPageRows(): Promise<VisibleRow[]> {
       rows.push(row);
     }
     expect(rows.length).toBeLessThanOrEqual(fixture.orders.length);
-    const next = screen.queryByRole('button', { name: '下一頁', exact: true });
+    const next = screen.queryByRole('button', { name: '下一頁' });
     if (!next || next.hasAttribute('disabled')) break;
     expect(current.length).toBeGreaterThan(0);
     fireEvent.click(next);
     await waitFor(() => expect(rowIds()).not.toEqual(ids));
   }
   for (const ids of pages.slice(0, -1).reverse()) {
-    const previous = screen.getByRole('button', { name: '上一頁', exact: true });
+    const previous = screen.getByRole('button', { name: '上一頁' });
     expect(previous).toBeEnabled();
     fireEvent.click(previous);
     await waitFor(() => expect(rowIds()).toEqual(ids));
   }
-  const firstPrevious = screen.queryByRole('button', { name: '上一頁', exact: true });
+  const firstPrevious = screen.queryByRole('button', { name: '上一頁' });
   if (firstPrevious) expect(firstPrevious).toBeDisabled();
   expect(traces).toHaveLength(requestCount);
   expect(active).toBe(0);

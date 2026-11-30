@@ -309,6 +309,6 @@ describe('案件免繳唯讀 API 解碼契約', () => {
 it('列表提醒開啟正確期別預覽，不在列表發送',async()=>{
  vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValue(orderPage(['115000701']));
  vi.mocked(financeAccountingClient.query).mockResolvedValue({...detail(),collection_progress:{stage:'first',sources_complete:true,expected_ntd:1000,received_ntd:0,remaining_ntd:1000,due_date:'2026-11-01'}});
- vi.mocked(paymentOverdueReminderClient.case).mockResolvedValue([{case_no:'115000701',payment_stage:'first',payment:{case_no:'115000701',payment_stage:'first',obligation_identity:'first',projection_version:1,obligation_event_id:1,due_date:'2026-11-01',remaining_amount_ntd:1000},recipient_label:'合成客戶',can_send:true,unavailable_reason:null,message:'繳款提醒',history:[]}]);
+ vi.mocked(paymentOverdueReminderClient.cases).mockResolvedValue([{status:'success',case_no:'115000701',notices:[{case_no:'115000701',payment_stage:'first',payment:{case_no:'115000701',payment_stage:'first',obligation_identity:'first',projection_version:1,obligation_event_id:1,due_date:'2026-11-01',remaining_amount_ntd:1000},recipient_label:'合成客戶',can_send:true,unavailable_reason:null,message:'繳款提醒',history:[]}]}]);
  const open=vi.fn();render(<FinanceCaseList onCase={open}/>);fireEvent.click(await screen.findByRole('button',{name:'發出提醒'}));expect(open).toHaveBeenCalledWith('115000701','first');expect(paymentOverdueReminderClient.sendCase).not.toHaveBeenCalled();
 });
