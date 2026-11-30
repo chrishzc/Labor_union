@@ -686,6 +686,7 @@ def test_effective_service_dates_keep_missing_cancelled_history_and_assignment_u
     assert 'committed_confirmed_or_planned_dates_not_loaded' not in result['COMPLETED'].unknown_reasons
     assert result['CANCELLED'].unknown_reasons == ('cancelled_service_source_required',)
     assert result['HISTORY'].unknown_reasons == ('historical_actual_service_source_required',)
+    assert not result['HISTORY'].allow_planned
     assert result['BAD-ASSIGNMENT'].unknown_reasons == ('effective_service_assignment_unverified',)
     assert result['NO-IDENTITY'].identity_status is None
     assert result['NO-IDENTITY'].complete_service_hours == 80

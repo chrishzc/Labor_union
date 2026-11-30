@@ -111,7 +111,7 @@ class ClientEffectiveServiceDatesSource:
 
     @property
     def allow_planned(self) -> bool:
-        return self.status not in ('訂單完成', '訂單取消', '成立後未服務')
+        return not self.status.startswith('歷史') and self.status not in ('訂單完成', '訂單取消', '成立後未服務')
 
     @property
     def observed_service_hours(self) -> Decimal | None:
