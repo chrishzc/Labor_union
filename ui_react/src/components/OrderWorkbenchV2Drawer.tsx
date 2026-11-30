@@ -530,6 +530,16 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
 
   const hasOfficialSchedule = assignmentPlan.status === 'ready'
     && assignmentPlan.data.assignments.some(segment => segment.official_service_dates.length > 0);
+  const actualStartReached = detail.status === 'ready'
+    && detail.data.actual_start_date !== null
+    && detail.data.actual_start_date <= taipeiDate();
+  const canStartHandover = assignmentPlan.status === 'ready'
+    && currentServiceSegments.length > 0
+    && (assignmentPlan.data.service_started || actualStartReached);
+  const canReplaceBeforeService = assignmentPlan.status === 'ready'
+    && !assignmentPlan.data.service_started
+    && !actualStartReached
+    && intakeOrderStatus !== '服務中';
   const editingOfficialSchedule = activeGroup === 'service' && hasOfficialSchedule
     && !completedService && attributionPanel !== null;
   const canChangeActualStart = !terminalStatus && currentBranch !== 'cancelled'
@@ -809,24 +819,25 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
                 }
               }} onBusyChange={onOperationBusyChange} onLeavePending={() => requestLeave(() => onClose('unconfirmed-operation'))} onOpenServiceDates={() => openGroup('service')} />}
               {!showCompletion && <OrderAutomaticCompletionStatus caseNo={caseNo} revision={refreshRevision} onObserved={refreshSchedulingFacts} />}
-              {currentBranch === 'normal' && !terminalStatus && assignmentPlan.status === 'ready' && (hasOfficialSchedule || assignmentPlan.data.service_started)
-                ? <>
-                    {attributionPanel}
-                    {currentBranch === 'normal' && currentServiceSegments.length > 0 &&
-                      <OrderAttributionFundingReview key={`funding:${caseNo}`} caseNo={caseNo} revision={refreshRevision} onSaved={refreshFacts} />}
-                    {currentServiceSegments.length > 0 && <details className="order-case-action-row">
-                      <summary>服務中換人</summary>
-                      <div className="order-case-action-row">
-                        {currentServiceSegments.map(segment => <a key={segment.assignment_id}
-                          aria-disabled={navigationLocked || factsRefreshing || undefined}
-                          onClick={event => { if (navigationLocked || factsRefreshing) event.preventDefault(); }}
-                          href={serviceHandoverHref(caseNo, segment.assignment_id ?? undefined)}>
-                          服務中換人 · {staffIdentity.label(segment.staff_id)} · {segment.assigned_start_date} ～ {segment.assigned_end_date} →
-                        </a>)}
-                      </div>
-                    </details>}
-                  </>
-                : currentBranch === 'normal' && !terminalStatus && assignmentPlan.status === 'ready' && !assignmentPlan.data.service_started && <button type="button" disabled={navigationLocked || factsRefreshing} onClick={() => { setReplacementRequest(value => value + 1); openGroup('recommendation'); }}>服務前更換月嫂 →</button>}
+              {currentBranch === 'normal' && !terminalStatus && assignmentPlan.status === 'ready' && <>
+                {(hasOfficialSchedule || assignmentPlan.data.service_started) && <>
+                  {attributionPanel}
+                  {currentServiceSegments.length > 0 &&
+                    <OrderAttributionFundingReview key={`funding:${caseNo}`} caseNo={caseNo} revision={refreshRevision} onSaved={refreshFacts} />}
+                  {canStartHandover && <details className="order-case-action-row">
+                    <summary>服務中換人</summary>
+                    <div className="order-case-action-row">
+                      {currentServiceSegments.map(segment => <a key={segment.assignment_id}
+                        aria-disabled={navigationLocked || factsRefreshing || undefined}
+                        onClick={event => { if (navigationLocked || factsRefreshing) event.preventDefault(); }}
+                        href={serviceHandoverHref(caseNo, segment.assignment_id ?? undefined)}>
+                        服務中換人 · {staffIdentity.label(segment.staff_id)} · {segment.assigned_start_date} ～ {segment.assigned_end_date} →
+                      </a>)}
+                    </div>
+                  </details>}
+                </>}
+                {canReplaceBeforeService && <button type="button" disabled={navigationLocked || factsRefreshing} onClick={() => { setReplacementRequest(value => value + 1); openGroup('recommendation'); }}>服務前更換月嫂 →</button>}
+              </>}
 
             </section>}
           </div>}
