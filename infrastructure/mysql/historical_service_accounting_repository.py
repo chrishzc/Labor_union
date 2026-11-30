@@ -19,21 +19,27 @@ from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.orders.lifecycle import LifecycleImpactCandidate
 from domains.orders.historical_service_accounting import HistoricalAssignmentServiceFact
 from domains.payroll.calculation import DEFAULT_PAYROLL_POLICY_VERSION, AssignmentRateSnapshot, PayrollPolicyKind
-from domains.scheduling.generation import AssignmentIdentityResolution
+from domains.scheduling.assignment_plan import AssignmentPlanDomainError, AssignmentPlanIssue, first_shift_conflict
+from domains.scheduling.generation import AssignmentIdentityResolution, SchedulingGenerationCandidate
+from infrastructure.mysql.assignment_plan_repository import ensure_scheduling_aggregate
 from infrastructure.mysql.effective_case_service_rate import BIRTH_COUNT_JOINS, BIRTH_COUNT_SQL
 from infrastructure.mysql.historical_assignment_writer import MySqlHistoricalAssignmentWriter
 from infrastructure.mysql.order_lifecycle_impact_writer import persist_order_lifecycle_impact, persist_order_lifecycle_projection
 from infrastructure.mysql.order_terms_read_model import (
     _select_case_payroll_policy, _select_staff_obligations, _staff_obligation,
-    lock_staff_mutexes, select_current_assignments, select_order,
+    lock_staff_mutexes, read_service_time_terms, select_current_assignments, select_order,
 )
 from infrastructure.mysql.payroll_terms_writer import persist_payroll_terms_impact
+from infrastructure.mysql.scheduling_occupancy_facts import load_occupancy_snapshot
+from infrastructure.mysql.scheduling_replacement_writer import persist_scheduling_replacement
 from infrastructure.mysql.staff_payout_repository import query_staff_funding_portions
 from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_amount
 from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from shared_kernel.money import MoneyNTD
 from subsystems.orders.historical_service_accounting_workflow import (
+    HISTORICAL_COMPLETED_SCHEDULE_FAMILY,
+    HistoricalFormalScheduleFacts,
     HistoricalServiceAccountingAssignmentFacts,
     HistoricalAttributionIntent,
     HistoricalAttributionPreview,
@@ -41,10 +47,13 @@ from subsystems.orders.historical_service_accounting_workflow import (
     HistoricalServiceFactsCorrectionCandidate,
     HistoricalServiceAccountingFacts,
     HistoricalServiceAccountingReceipt,
+    HistoricalStaffServiceDates,
     StoredHistoricalServiceAccountingReceipt,
     _command_fingerprint,
 )
-from subsystems.orders.terms_workflow import LifecycleImpactPersistenceCommand, PayrollImpactPersistenceCommand
+from subsystems.orders.terms_workflow import (
+    LifecycleImpactPersistenceCommand, PayrollImpactPersistenceCommand, SchedulingReplacementCommand,
+)
 from subsystems.payroll.terms_impact import CasePayrollPolicyTerms, PayrollTermsSourceFacts, SourceAssignmentPayrollTerms
 from subsystems.client_finance.pricing_configuration import pricing_payload
 
@@ -108,6 +117,7 @@ class MySqlHistoricalServiceAccountingRepository:
                     (_PARTIAL_SERVICE_FAMILY, case_no, int(root["adoption_receipt_id"])),
                 )
                 partial = cursor.fetchone()
+            schedule = self._load_formal_schedule(cursor, root, for_update=for_update)
         adjustments = {
             int(row["assignment_id"]): MoneyNTD(int(row["amount_ntd"]))
             for row in adjustment_rows
@@ -167,7 +177,62 @@ class MySqlHistoricalServiceAccountingRepository:
                 int(root["day_client_obligation_amount_ntd"]), int(root["day_staff_obligation_amount_ntd"]),
             ) if root.get("day_event_id") is not None else None),
             int(partial["id"]) if partial is not None else None,
+            schedule,
         )
+
+    def _load_formal_schedule(self, cursor, root, *, for_update: bool) -> HistoricalFormalScheduleFacts | None:
+        if root["status"] not in {
+            OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+            OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
+        }:
+            return None
+        generation_id = root.get("schedule_generation_id")
+        dates: dict[int, list[date]] = {}
+        assignment_ids: dict[int, int] = {}
+        can_replace = True
+        if generation_id is not None:
+            cursor.execute(
+                "SELECT assignment.id,assignment.staff_id,service_day.work_date,"
+                "EXISTS(SELECT 1 FROM scheduling_command_receipts receipt "
+                "WHERE receipt.resulting_generation_id=assignment.generation_id AND receipt.case_no=assignment.case_no "
+                "AND receipt.command_family=%s) AS historical_completed_schedule "
+                "FROM case_staff_assignments assignment "
+                "LEFT JOIN staff_schedule service_day ON service_day.assignment_id=assignment.id "
+                "AND service_day.generation_id=assignment.generation_id "
+                "AND service_day.effective_marker=1 AND service_day.is_work_day=1 "
+                "WHERE assignment.case_no=%s AND assignment.generation_id=%s "
+                "AND assignment.status IN ('planned','active','completed') "
+                "ORDER BY assignment.staff_id,assignment.id,service_day.work_date" + (" FOR UPDATE" if for_update else ""),
+                (HISTORICAL_COMPLETED_SCHEDULE_FAMILY, root["case_no"], generation_id),
+            )
+            for row in cursor.fetchall():
+                staff_id, assignment_id = int(row["staff_id"]), int(row["id"])
+                can_replace = (can_replace and bool(row["historical_completed_schedule"])
+                               and assignment_ids.get(staff_id, assignment_id) == assignment_id)
+                assignment_ids[staff_id] = assignment_id
+                if row["work_date"] is not None:
+                    dates.setdefault(staff_id, []).append(_date_value(row["work_date"]))
+        return HistoricalFormalScheduleFacts(
+            _optional_date_value(root.get("schedule_start_date")),
+            _optional_date_value(root.get("schedule_end_date")),
+            read_service_time_terms(root),
+            int(root.get("schedule_aggregate_version") or 0),
+            int(root.get("schedule_generation_number") or 0),
+            tuple(sorted(assignment_ids.items())),
+            tuple(HistoricalStaffServiceDates(staff_id, tuple(sorted(days))) for staff_id, days in sorted(dates.items())),
+            can_replace,
+        )
+
+    def validate_formal_schedule(
+        self, schedule: SchedulingGenerationCandidate, facts: HistoricalFormalScheduleFacts, *, for_update: bool,
+    ) -> None:
+        staff_ids = tuple(sorted({assignment.staff_id for assignment in schedule.assignments}))
+        with _cursor(self._connection) as cursor:
+            occupancy, _ = load_occupancy_snapshot(
+                cursor, staff_ids, schedule.case_no, lock=for_update, actual_start_date=facts.start_date,
+            )
+            if first_shift_conflict(schedule.case_no, facts.service_time, schedule.assignments, occupancy):
+                raise ValueError("historical_formal_schedule_occupancy_conflict")
 
     def find_receipt(self, key):
         with _cursor(self._connection) as cursor:
@@ -205,6 +270,11 @@ class MySqlHistoricalServiceAccountingRepository:
     def lock_attribution_order(self, case_no):
         with _cursor(self._connection) as cursor:
             select_order(cursor, case_no, lock=True)
+
+    def lock_formal_schedule_for_apply(self, case_no: str) -> None:
+        # The existing Orders lock serializes bootstrapping before staff mutexes.
+        with _cursor(self._connection) as cursor:
+            ensure_scheduling_aggregate(cursor, case_no)
 
     def preview_service_volume(self, case_no: str, before: dict[str, Decimal], after: dict[str, Decimal], *, for_update: bool):
         from infrastructure.mysql.pricing_configuration_repository import preview_historical_service_volume_correction
@@ -359,6 +429,9 @@ class MySqlHistoricalServiceAccountingRepository:
             for item in facts.assignments:
                 if item.assignment_identity not in assignments:
                     assignments[item.assignment_identity] = _assignment_id(item.assignment_identity)
+            by_staff = {item.staff_id: assignments[item.assignment_identity] for item in facts.assignments}
+            if preview.formal_schedule is not None:
+                self._persist_formal_schedule(cursor, preview, by_staff, command, actor, reason, key, correlation)
             mapped = {key: f"assignment:{value}" for key, value in assignments.items()}
             mapped_candidate = replace(
                 candidate,
@@ -395,7 +468,6 @@ class MySqlHistoricalServiceAccountingRepository:
             cursor.execute("INSERT IGNORE INTO payroll_case_accounts(case_no) VALUES(%s)", (facts.case_no,))
             cursor.execute("SELECT current_event_id FROM historical_service_day_projections WHERE case_no=%s FOR UPDATE", (facts.case_no,))
             source_event_id = int(cursor.fetchone()["current_event_id"])
-            by_staff = {item.staff_id: assignments[item.assignment_identity] for item in facts.assignments}
             resolution = AssignmentIdentityResolution({
                 item.assignment_identity: by_staff[item.staff_id] for item in preview.payroll.payroll.assignments
             })
@@ -419,6 +491,35 @@ class MySqlHistoricalServiceAccountingRepository:
                     (roots[0]["obligation_identity"], funding_kind, amount, due_date),
                 )
         return receipt
+
+    def _persist_formal_schedule(self, cursor, preview, historical_assignments_by_staff,
+                                 command, actor, reason, key, correlation) -> None:
+        facts = preview.comparison.facts
+        schedule_facts = facts.formal_schedule
+        assert schedule_facts is not None
+        schedule = preview.formal_schedule
+        assert schedule is not None
+        schedule = replace(schedule, assignments=tuple(
+            replace(item, lineage_source_assignment_ids=tuple(sorted({
+                *item.lineage_source_assignment_ids, historical_assignments_by_staff[item.staff_id],
+            })))
+            for item in schedule.assignments
+        ))
+        try:
+            persist_scheduling_replacement(cursor, SchedulingReplacementCommand(
+                schedule, HISTORICAL_COMPLETED_SCHEDULE_FAMILY, facts.lifecycle_version, command,
+                preview.fingerprint, key, actor, reason, correlation,
+                service_time=schedule_facts.service_time, actual_start_date=schedule_facts.start_date,
+            ))
+        except AssignmentPlanDomainError as error:
+            if error.issue is AssignmentPlanIssue.STAFF_OCCUPANCY_CONFLICT:
+                raise ValueError("historical_formal_schedule_occupancy_conflict") from error
+            raise
+        except RuntimeError as error:
+            if str(error) in {"scheduling_version_conflict", "scheduling_generation_conflict",
+                              "scheduling_assignment_set_conflict"}:
+                raise ValueError("historical_formal_schedule_generation_conflict") from error
+            raise
 
     def _reopen_attribution(self, cursor, order, facts, preview, key, actor, reason, correlation):
         locked = bool(order["service_data_locked"])
@@ -756,6 +857,11 @@ def _service_fact(value: dict[str, object]) -> HistoricalAssignmentServiceFact:
 _ROOT_SQL = (
     "SELECT o.case_no,o.status,o.lifecycle_version,o.service_days,o.service_hours_per_day,o.floor_fee,"
     "COALESCE(o.actual_end_date,o.end_date) AS completed_on,o.staff_payment_due_date,"
+    "o.actual_start_date AS schedule_start_date,o.actual_end_date AS schedule_end_date,"
+    "o.service_start_time,o.service_end_time,o.service_end_day_offset,"
+    "schedule_root.aggregate_version AS schedule_aggregate_version,"
+    "schedule_root.generation_counter AS schedule_generation_number,"
+    "schedule_root.effective_generation_id AS schedule_generation_id,"
     "c.identity_status,COALESCE(client_account.aggregate_version,0) AS client_finance_version,"
     "COALESCE(payroll_account.aggregate_version,0) AS payroll_version,receipt.id AS adoption_receipt_id,"
     "receipt.source_event_identity,COALESCE(day_projection.day_revision,0) AS historical_day_revision,"
@@ -770,6 +876,7 @@ _ROOT_SQL = (
     "FROM orders o JOIN clients c ON c.id=o.client_id "
     "LEFT JOIN client_finance_accounts client_account ON client_account.case_no=o.case_no "
     "LEFT JOIN payroll_case_accounts payroll_account ON payroll_account.case_no=o.case_no "
+    "LEFT JOIN scheduling_aggregates schedule_root ON schedule_root.case_no=o.case_no "
     "LEFT JOIN client_payment_terms client_terms ON client_terms.case_no=o.case_no "
     "JOIN historical_order_adoption_receipts receipt ON receipt.id=("
     "SELECT MAX(r.id) FROM historical_order_adoption_receipts r WHERE r.case_no=o.case_no AND r.outcome='adopted') "

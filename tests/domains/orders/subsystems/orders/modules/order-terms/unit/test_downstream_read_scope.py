@@ -1,9 +1,18 @@
 """Issue #336: preassignment Terms reads only the downstream integrity boundary."""
 
-from infrastructure.mysql import order_terms_read_model
-from domains.orders.lifecycle import OrderLifecycleRootFacts, OrderLifecycleStatus
+from dataclasses import replace
+from datetime import date, time
 from types import SimpleNamespace
+
 import pytest
+
+from infrastructure.mysql import order_terms_read_model
+from infrastructure.mysql import pricing_configuration_repository
+from domains.orders.lifecycle import OrderLifecycleRootFacts, OrderLifecycleStatus
+from domains.orders.terms import OrderAggregateFacts, OrderTerms, ServiceTimeTerms
+from shared_kernel.clock import SystemBusinessClock
+from shared_kernel.money import MoneyNTD
+from subsystems.orders.terms_workflow import OrderTermsWorkflow
 
 
 def test_preassignment_terms_reader_omits_full_finance_and_payroll(monkeypatch):
@@ -124,3 +133,58 @@ def test_assigned_terms_reader_keeps_full_downstream_facts(monkeypatch, override
     assert result[6] is payroll
     assert result[7].deposit_gate_override_active is override_active
     assert result[7].current_status is lifecycle.current_status
+
+
+@pytest.mark.parametrize(
+    "formal_dates,change,blocked",
+    [
+        (True, {"service_time": ServiceTimeTerms(time(10), time(18), 0)}, True),
+        (True, {"service_hours_per_day": 7.5}, True),
+        (True, {"floor_fee": MoneyNTD(100)}, False),
+        (False, {"service_time": ServiceTimeTerms(time(10), time(18), 0)}, False),
+        (False, {"service_hours_per_day": 7.5}, False),
+    ],
+)
+def test_historical_terms_protect_formal_workdays_from_clock_and_hours_changes(monkeypatch, formal_dates, change, blocked):
+    case_no = "HISTORICAL-FORMAL-SCHEDULE"
+    work_date = date(2026, 10, 1)
+    status = OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED
+    current = OrderTerms(work_date, 1, 8, MoneyNTD(0), ServiceTimeTerms(time(9), time(17), 0))
+    order = OrderAggregateFacts(case_no, 1, current, True, "一般市民", True, True)
+    lifecycle = OrderLifecycleRootFacts(case_no, status, True, work_date, True, False, True)
+    order_row = {"case_no": case_no, "status": status.value, "actual_start_date": work_date,
+                 "end_date": work_date, "actual_end_date": work_date}
+    schedule_rows = ({"assignment_id": 1, "work_date": work_date, "is_work_day": True},) if formal_dates else ()
+    monkeypatch.setattr(order_terms_read_model, "_order_facts", lambda *_: order)
+    monkeypatch.setattr(order_terms_read_model, "_select_generation", lambda *_: {"generation_number": 1})
+    monkeypatch.setattr(order_terms_read_model, "_select_schedules", lambda *_: schedule_rows)
+    monkeypatch.setattr(order_terms_read_model, "_load_lifecycle", lambda *_: lifecycle)
+    monkeypatch.setattr(order_terms_read_model, "_registry_terms_facts", lambda *_, **__: SimpleNamespace(
+        client_finance_version=None, payroll_version=None,
+    ))
+    monkeypatch.setattr(pricing_configuration_repository, "historical_terms_accounting_plan", lambda *_, **__: None)
+
+    class Cursor:
+        def execute(self, sql):
+            assert "information_schema.columns" in sql
+
+        def fetchone(self):
+            return {"COLUMN_TYPE": "enum('歷史訂單－服務完成','歷史訂單－帳務完成')"}
+
+    class Repository:
+        def load_for_preview(self, case_no, *, proposed_terms):
+            assert case_no == order.case_no
+            return order_terms_read_model._assemble_facts(
+                Cursor(), order_row, {"aggregate_version": 1}, lock=False,
+                omit_preassignment_downstream=True, proposed_terms=proposed_terms,
+            )
+
+    workflow = OrderTermsWorkflow(Repository(), None, SystemBusinessClock())
+    proposed = replace(current, **change)
+    if blocked:
+        with pytest.raises(ValueError, match="^historical_terms_scheduling_change_conflict$"):
+            workflow.preview(case_no, proposed)
+    else:
+        preview = workflow.preview(case_no, proposed)
+        assert preview.after == proposed
+        assert preview.scheduling_replacement_required is False

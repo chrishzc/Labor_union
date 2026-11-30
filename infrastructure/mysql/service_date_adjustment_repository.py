@@ -34,7 +34,7 @@ class MySqlServiceDateAdjustmentRepository:
         with self._connection.cursor() as cursor:
             cursor.execute(
                 "SELECT o.lifecycle_version,o.service_hours_per_day,COALESCE(a.aggregate_version,0) AS scheduling_version,"
-                "a.effective_generation_id,o.service_days,o.start_date,o.actual_start_date "
+                "a.effective_generation_id,o.service_days,o.start_date,o.actual_start_date,o.status "
                 "FROM orders o LEFT JOIN scheduling_aggregates a ON a.case_no=o.case_no "
                 "WHERE o.case_no=%s" + suffix, (case_no,),
             )
@@ -78,6 +78,7 @@ class MySqlServiceDateAdjustmentRepository:
             (HolidayCaseRepricingResult(**{**latest_result, "missing_mapping": tuple(latest_result.get("missing_mapping", ()))}) if receipts and
                 (latest_result := _parse_snapshot(receipts[-1]["result_snapshot"]).get("case_result")) else None),
             actual_start_date=order["actual_start_date"],
+            order_status=order["status"],
         )
 
     def lock_case_and_staff(self, case_no, staff_ids):

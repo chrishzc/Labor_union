@@ -442,7 +442,9 @@ def _assemble_facts(
         )
         terms = proposed_terms if proposed_terms is not None else _order_facts(order_row).terms
         generation = _select_generation(cursor, aggregate_row, lock)
+        schedule_rows = ()
         if current_order is not None and current_order.historical_terms_correction_available and not floor_fee_correction:
+            schedule_rows = _select_schedules(cursor, generation, lock)
             registry = _registry_terms_facts(cursor, order_row, aggregate_row, generation, lock=lock)
             plan = historical_terms_accounting_plan(
                 cursor, order_row, current_order.terms, terms,
@@ -457,7 +459,7 @@ def _assemble_facts(
             plan = historical_deposit_floor_fee_plan(cursor, order_row, terms.floor_fee, lock=lock)
             finance = HistoricalFinancialVersions(plan.client_version, plan.payroll_version)
             payroll = finance
-        facts = _facts_from_rows(order_row, aggregate_row, generation, (), (), finance, payroll,
+        facts = _facts_from_rows(order_row, aggregate_row, generation, (), schedule_rows, finance, payroll,
             _load_lifecycle(cursor, order_row, lock), None, ())
         return replace(facts, historical_correction=plan)
     generation_row = _select_generation(cursor, aggregate_row, lock)

@@ -1,6 +1,6 @@
 from datetime import date
 from decimal import Decimal
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +10,7 @@ from domains.scheduling.service_date_adjustment import (
     ServiceDay,
     plan_service_date_adjustment,
 )
+from domains.orders.lifecycle import OrderLifecycleStatus
 from infrastructure.mysql.service_date_adjustment_repository import (
     MySqlServiceDateAdjustmentRepository,
     _active_pairs,
@@ -176,6 +177,50 @@ def test_formal_adjustment_pairs_exclude_retired_receipts_even_when_dates_match(
     receipts = _load_formal_receipts(cursor, "CASE-1", {"version": 4, "scheduling_version": 6}, "")
     days = tuple(ServiceDay(day, 7, 8) for day in (first, second, third))
     assert [pair.receipt_id for pair in _active_pairs(receipts, days)] == [3]
+
+
+@pytest.mark.parametrize("status", [
+    OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+    OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
+])
+def test_historical_formal_dates_can_be_read_but_not_merged(status, monkeypatch):
+    first, second, target = (date(2025, 1, day) for day in (1, 2, 3))
+    order = {
+        "lifecycle_version": 3, "scheduling_version": 4, "effective_generation_id": 12,
+        "service_hours_per_day": 4, "service_days": 2, "actual_start_date": first,
+        "status": status.value,
+    }
+    cursor = Mock()
+    cursor.fetchone.side_effect = [order, None, None] * 4
+    cursor.fetchall.side_effect = [
+        [{"staff_id": 3, "name": "甲"}, {"staff_id": 7, "name": "乙"}],
+        [{"service_date": first, "staff_id": 3, "service_hours_override": None},
+         {"service_date": second, "staff_id": 7, "service_hours_override": None}],
+        [],
+    ] * 4
+    connection = MagicMock()
+    connection.cursor.return_value.__enter__.return_value = cursor
+    repository = MySqlServiceDateAdjustmentRepository(connection)
+    for name, method in {
+        "replay": Mock(return_value=None), "lock_case_and_staff": Mock(),
+        "validate_availability": Mock(), "save": Mock(),
+    }.items():
+        monkeypatch.setattr(repository, name, method)
+    unit = MagicMock()
+    workflow = ServiceDateAdjustmentWorkflow(repository, lambda: unit)
+
+    facts = workflow.query("CASE-1")
+    assert facts.days == (ServiceDay(first, 3, None), ServiceDay(second, 7, None))
+    intent = ServiceDateAdjustmentIntent((first, second), (AdjustmentTarget(target, 7),))
+    with pytest.raises(ValueError, match="^historical_service_date_adjustment_blocked$"):
+        workflow.preview("CASE-1", intent)
+    with pytest.raises(ValueError, match="^historical_service_date_adjustment_blocked$"):
+        workflow.apply("CASE-1", intent, versions=facts.versions, preview_fingerprint="a" * 64,
+                       key="blocked-historical-merge", actor="admin")
+
+    repository.validate_availability.assert_not_called()
+    repository.save.assert_not_called()
+    unit.__enter__.return_value.commit.assert_not_called()
 
 
 @pytest.mark.parametrize("restore", [False, True])
