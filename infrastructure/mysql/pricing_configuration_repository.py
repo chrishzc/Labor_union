@@ -3,7 +3,7 @@ File: pricing_configuration_repository.py
 Description: 管理 MySQL 帳務計價政策、個案覆寫與歷史案件重算計畫持久化。
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -20,6 +20,7 @@ from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.payroll.calculation import PayrollPolicyKind, standard_hourly_rate
 from domains.payroll.historical_calculation import historical_service_salary
 from domains.payroll.tiered_rates import TieredPayrollRate
+from domains.client_finance.obligation_planning import ClientChargeDay
 from infrastructure.mysql.case_category_query import BOUND_POLICY_IDENTITY_SQL
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from shared_kernel.money import MoneyNTD
@@ -234,10 +235,30 @@ def find_service_shortening_pricing_basis(
         (order['case_no'],),
     )
     receipt = cursor.fetchone()
+    return _service_shortening_pricing_basis(order, receipt)
+
+
+def _service_shortening_pricing_basis(
+    order: Mapping[str, Any], receipt: Mapping[str, Any] | None,
+) -> ServiceShorteningPricingBasis | None:
+    service_days = order.get('service_days')
+    if not isinstance(service_days, int) or order['status'] not in (
+        OrderLifecycleStatus.IN_SERVICE, OrderLifecycleStatus.COMPLETED,
+    ):
+        return None
     if (receipt is None or receipt['after_days'] != service_days or receipt['before_days'] <= service_days
             or receipt['lifecycle_status'] not in (OrderLifecycleStatus.IN_SERVICE, OrderLifecycleStatus.COMPLETED)):
         return None
     return ServiceShorteningPricingBasis(int(receipt['id']), int(receipt['scheduling_version']))
+
+
+def valid_service_shortening_charge_days(order_row: Mapping[str, Any], days: Sequence[ClientChargeDay]) -> bool:
+    start, end = order_row.get('actual_start_date'), order_row.get('actual_end_date')
+    if start is None or end is None or len(days) != order_row.get('service_days'):
+        return False
+    if any(not start <= day.service_date <= end for day in days):
+        return False
+    return True
 
 
 def query_case_pricing_total(connection, case_no: str, *, for_update: bool = False) -> int | None:
@@ -285,7 +306,6 @@ def query_case_pricing_total(connection, case_no: str, *, for_update: bool = Fal
                     return None
                 hours = Decimal(str(order['service_hours_per_day'])) * int(order['service_days'])
                 return calculate_case_total_amount(pricing, ((hours, False),), int(order['floor_fee']))
-            service_days = order.get('service_days')
             shortening = find_service_shortening_pricing_basis(cursor, order, lock=for_update)
             frozen = load_frozen_holiday_case_total(cursor, case_no, shortening=shortening)
             if frozen is not None:
@@ -297,12 +317,8 @@ def query_case_pricing_total(connection, case_no: str, *, for_update: bool = Fal
             days = load_client_pricing_charge_days(cursor, order, lock=for_update, allow_planned=shortening is None)
             if not days:
                 return None
-            if shortening is not None:
-                start, end = order.get('actual_start_date'), order.get('actual_end_date')
-                if start is None or end is None or len(days) != service_days:
-                    return None
-                if any(not start <= day.service_date <= end for day in days):
-                    return None
+            if shortening is not None and not valid_service_shortening_charge_days(order, days):
+                return None
             gross = calculate_case_total_amount(pricing, tuple((daily_hours, day.is_double_pay) for day in days), floor)
             return gross + calculate_holiday_premium(pricing, tuple(
                 (daily_hours, day.holiday_hour_segments or ((Decimal(0), day.holiday_hours),)) for day in days

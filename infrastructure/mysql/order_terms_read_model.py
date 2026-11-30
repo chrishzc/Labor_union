@@ -252,13 +252,38 @@ def load_client_pricing_charge_days(cursor, order_row, *, lock: bool, allow_plan
     aggregate = select_scheduling_aggregate(cursor, case_no, lock=lock)
     generation = _select_generation(cursor, aggregate, lock)
     schedules = _select_schedules(cursor, generation, lock)
-    days = (_contract_charge_days(cursor, case_no, schedules, lock) if allow_planned else
-            tuple(ClientChargeDay(row["work_date"], False)
-                  for row in schedules if bool(row["is_work_day"])))
+
+    def financial_days() -> tuple[Mapping[str, Any], ...]:
+        from infrastructure.mysql.service_date_adjustment_repository import load_holiday_priced_service_dates
+        assignments = _select_assignments(cursor, generation, lock)
+        return load_holiday_priced_service_dates(
+            cursor, int(generation["id"]), assignments, int(order_row["service_days"]),
+            Decimal(str(order_row["service_hours_per_day"])), lock=lock,
+        )
+
+    return _resolve_client_pricing_charge_days(
+        order_row, generation, schedules, allow_planned=allow_planned,
+        committed_days=lambda: _committed_charge_days(cursor, case_no, lock),
+        confirmed_dates=lambda: _select_confirmed_service_dates(cursor, case_no, lock)[1],
+        holiday_excluded=lambda: is_holiday_pricing_excluded(cursor, order_row, lock=lock),
+        financial_days=financial_days,
+    )
+
+
+def _resolve_client_pricing_charge_days(
+    order_row: Mapping[str, Any], generation: Mapping[str, Any] | None,
+    schedules: tuple[Mapping[str, Any], ...], *, allow_planned: bool,
+    committed_days: Callable[[], tuple[ClientChargeDay, ...]],
+    confirmed_dates: Callable[[], tuple[date, ...]], holiday_excluded: Callable[[], bool],
+    financial_days: Callable[[], tuple[Mapping[str, Any], ...]],
+) -> tuple[ClientChargeDay, ...]:
+    days = tuple(ClientChargeDay(row["work_date"], False) for row in schedules if bool(row["is_work_day"]))
+    if not days and allow_planned:
+        days = committed_days()
     if not days and not allow_planned:
         return ()
     if not days:
-        _, dates = _select_confirmed_service_dates(cursor, case_no, lock)
+        dates = confirmed_dates()
         if not dates:
             start_date = order_row.get("start_date")
             service_days = order_row.get("service_days")
@@ -268,14 +293,9 @@ def load_client_pricing_charge_days(cursor, order_row, *, lock: bool, allow_plan
                 raise ValueError("order_terms_service_days_required")
             dates = tuple(start_date + timedelta(days=i) for i in range(int(service_days)))
         days = tuple(ClientChargeDay(value, False) for value in dates)
-    if generation is not None and not is_holiday_pricing_excluded(cursor, order_row, lock=lock):
-        from infrastructure.mysql.service_date_adjustment_repository import load_holiday_priced_service_dates
-        assignments = _select_assignments(cursor, generation, lock)
-        financial_days = load_holiday_priced_service_dates(
-            cursor, int(generation["id"]), assignments, int(order_row["service_days"]),
-            Decimal(str(order_row["service_hours_per_day"])), lock=lock,
-        )
-        days = tuple(ClientChargeDay(row["work_date"], False, row["holiday_hours"], row["holiday_hour_segments"]) for row in financial_days)
+    if generation is not None and not holiday_excluded():
+        days = tuple(ClientChargeDay(row["work_date"], False, row["holiday_hours"], row["holiday_hour_segments"])
+                     for row in financial_days())
     return days
 
 

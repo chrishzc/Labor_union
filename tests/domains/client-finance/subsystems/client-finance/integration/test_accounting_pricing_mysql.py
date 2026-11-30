@@ -7,6 +7,8 @@ from pathlib import Path
 import os
 import json
 from uuid import uuid4
+from typing import Any
+from dataclasses import dataclass
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -4437,5 +4439,497 @@ def test_historical_accounting_current_terms_max_batch_actual_source_work_mysql(
             rows, loops = _birth_plan_metrics(reads[0])
             assert rows * loops <= (98.1 if alias == 'payload_record' else 1.1), birth_plan
         assert _historical_total_snapshot(connection) == before
+    finally:
+        connection.close()
+
+
+@dataclass(frozen=True)
+class _CurrentFinancialGeneration:
+    generation_id: int
+    assignment_ids: tuple[int, ...]
+    staff_ids: tuple[int, ...]
+
+
+def _seed_current_financial_generation(
+    cursor: Any, case_no: str, number: int, staff_ids: tuple[int, ...],
+    rows: tuple[tuple[int, date, int | None, bool], ...], *, effective: bool = True,
+) -> _CurrentFinancialGeneration:
+    cursor.execute(
+        'INSERT INTO scheduling_generations(case_no,generation_number,resulting_aggregate_version,'
+        'status,effective_marker,created_by,change_reason,cancelled_at) '
+        "VALUES(%s,%s,%s,%s,%s,'synthetic','financial day parity',%s)",
+        (case_no, number, number, 'effective' if effective else 'cancelled',
+         1 if effective else None, None if effective else datetime(2040, 1, 1)),
+    )
+    generation = int(cursor.lastrowid)
+    assignments = []
+    for ordinal, staff in enumerate(staff_ids, 1):
+        cursor.execute(
+            'INSERT INTO case_staff_assignments(case_no,generation_id,staff_id,assignment_sequence,'
+            'assigned_start_date,assigned_end_date,status) '
+            "VALUES(%s,%s,%s,%s,'2040-01-01','2049-12-31','active')",
+            (case_no, generation, staff, ordinal),
+        )
+        assignments.append(int(cursor.lastrowid))
+    cursor.executemany(
+        'INSERT INTO staff_schedule(case_no,generation_id,assignment_id,staff_id,work_date,'
+        'is_work_day,effective_marker,service_hours_override) VALUES(%s,%s,%s,%s,%s,1,%s,%s)',
+        [(case_no, generation, assignments[owner], staff_ids[owner], day, 1 if current else None, hours)
+         for owner, day, hours, current in rows],
+    )
+    if effective:
+        cursor.execute(
+            'INSERT INTO scheduling_aggregates(case_no,aggregate_version,generation_counter,effective_generation_id) '
+            'VALUES(%s,%s,%s,%s)', (case_no, number, number, generation),
+        )
+    return _CurrentFinancialGeneration(generation, tuple(assignments), staff_ids)
+
+
+def _seed_current_financial_lineage(
+    cursor: Any, case_no: str, parent: _CurrentFinancialGeneration,
+    current: _CurrentFinancialGeneration, number: int, family: str,
+) -> None:
+    key = f'{case_no}:lineage:{number}'
+    cursor.execute(
+        'INSERT INTO scheduling_rebuild_events(case_no,previous_generation_id,new_generation_id,'
+        'expected_order_version,expected_scheduling_version,resulting_scheduling_version,'
+        'preview_fingerprint,idempotency_key,actor,reason,correlation_id) '
+        "VALUES(%s,%s,%s,0,%s,%s,%s,%s,'synthetic','financial lineage',%s)",
+        (case_no, parent.generation_id, current.generation_id, number - 1, number, 'a' * 64, key, key),
+    )
+    event = int(cursor.lastrowid)
+    cursor.executemany(
+        'INSERT INTO scheduling_rebuild_lineage(rebuild_event_id,old_assignment_identity,new_assignment_id,'
+        'new_generation_id,lineage_ordinal) VALUES(%s,%s,%s,%s,%s)',
+        [(event, f'assignment:{old}', new, current.generation_id, ordinal)
+         for ordinal, (old, new) in enumerate(zip(parent.assignment_ids, current.assignment_ids), 1)],
+    )
+    cursor.execute(
+        'INSERT INTO scheduling_command_receipts(idempotency_key,command_family,command_fingerprint,'
+        'preview_fingerprint,case_no,expected_scheduling_version,resulting_scheduling_version,'
+        'resulting_generation_id,rebuild_event_id,correlation_id,result_snapshot) '
+        "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'{}')",
+        (key, family, 'a' * 64, 'b' * 64, case_no, number - 1, number,
+         current.generation_id, event, key),
+    )
+
+
+def _seed_current_financial_receipt(
+    cursor: Any, case_no: str, removed: tuple[tuple[date, int, int | None], ...],
+    inserted: tuple[tuple[date, int, int | None], ...], *, reverse: int | None = None,
+) -> int:
+    def days(values: tuple[tuple[date, int, int | None], ...]) -> list[dict[str, object]]:
+        return [{'service_date': day.isoformat(), 'staff_id': staff, 'hours_override': hours}
+                for day, staff, hours in values]
+
+    cursor.execute(
+        'INSERT INTO service_date_adjustment_receipts(case_no,idempotency_key,command_fingerprint,'
+        'actor_id,reverse_receipt_id,result_snapshot) VALUES(%s,%s,%s,\'synthetic\',%s,%s)',
+        (case_no, case_no + ':' + uuid4().hex, 'a' * 64, reverse,
+         json.dumps({'scheduling_version': 1, 'confirmed_version': None,
+                     'removed': days(removed), 'inserted': days(inserted)})),
+    )
+    return int(cursor.lastrowid)
+
+
+def _current_financial_snapshot(connection: Any) -> dict[str, object]:
+    with connection.cursor() as cursor:
+        result = {}
+        for table in ('orders', 'clients', 'staff', 'holidays', 'scheduling_aggregates',
+                      'scheduling_generations', 'case_staff_assignments', 'staff_schedule',
+                      'scheduling_rebuild_events', 'scheduling_rebuild_lineage', 'scheduling_command_receipts',
+                      'service_date_adjustment_receipts', 'order_terms_change_events',
+                      'order_terms_apply_receipts', 'order_lifecycle_state_events',
+                      'confirmed_service_date_versions', 'confirmed_service_date_days'):
+            cursor.execute('SELECT * FROM ' + table + ' ORDER BY ' + (
+                'case_no' if table in ('orders', 'scheduling_aggregates') else
+                'holiday_date' if table == 'holidays' else 'id'))
+            result[table] = cursor.fetchall()
+        return result
+
+
+def test_historical_accounting_current_financial_days_same_snapshot_parity_mysql(database: str) -> None:
+    from domains.client_finance.pricing_policy import calculate_case_total_amount, calculate_holiday_premium
+    from infrastructure.mysql.current_case_financial_days import query_current_case_financial_days_batch
+    from infrastructure.mysql.order_terms_read_model import load_client_pricing_charge_days, select_order
+    from infrastructure.mysql.pricing_configuration_repository import load_case_pricing, query_case_pricing_total
+    from infrastructure.mysql.service_date_adjustment_repository import load_payroll_service_dates
+
+    labels = ('merge', 'reverse', 'staff-mismatch', 'hours-mismatch', 'actual-start', 'cancellation',
+              'history', 'restart', 'zero', 'short-valid', 'short-start', 'short-end', 'short-count',
+              'short-range', 'short-no-effective', 'no-generation')
+    cases = {label: '466FD' + label.replace('-', '').upper() for label in labels}
+    for case_no in cases.values():
+        seed_case(case_no, '補助市民')
+    connection = mysql_adapter.get_connection()
+    generations: dict[str, _CurrentFinancialGeneration] = {}
+    original_ancestor: dict[str, _CurrentFinancialGeneration] = {}
+    try:
+        with connection.cursor() as cursor:
+            for case_no in cases.values():
+                cursor.execute(
+                    "UPDATE orders SET status='服務中',start_date='2040-01-01',service_days=2,"
+                    'service_hours_per_day=4,floor_fee=17,pricing_policy_id=NULL WHERE case_no=%s', (case_no,),
+                )
+                cursor.execute(
+                    'INSERT INTO case_pricing_events(case_no,resulting_revision,pricing_json,actor,reason,created_at_utc) '
+                    "VALUES(%s,1,%s,'synthetic','financial source parity',UTC_TIMESTAMP(6))",
+                    (case_no, json.dumps({'identity_name': '補助市民', 'rule': 'social', 'subsidy_hours': 6,
+                                        'client': {'covered': 350, 'excess': 300},
+                                        'payroll': {'covered': 350, 'excess': 300}})),
+                )
+                cursor.execute('UPDATE orders SET pricing_override_event_id=%s WHERE case_no=%s',
+                               (cursor.lastrowid, case_no))
+            cursor.executemany(
+                "INSERT INTO holidays(holiday_date,holiday_name,is_double_pay_default) VALUES(%s,'Synthetic financial day',1)",
+                [(date(2040, 1, 1),), (date(2040, 1, 3),), (date(2040, 5, 1),)],
+            )
+            for label, case_no in cases.items():
+                cursor.execute("INSERT INTO staff(name) VALUES('Synthetic financial day staff')")
+                staff = int(cursor.lastrowid)
+                if label == 'no-generation':
+                    continue
+                if label in ('merge', 'reverse', 'staff-mismatch', 'hours-mismatch'):
+                    cursor.execute("INSERT INTO staff(name) VALUES('Synthetic second financial owner')")
+                    other = int(cursor.lastrowid)
+                    reversed_case = label == 'reverse'
+                    generations[label] = _seed_current_financial_generation(cursor, case_no, 1, (staff, other), (
+                        (0, date(2040, 1, 1), None, reversed_case),
+                        (1, date(2040, 1, 2), None, reversed_case),
+                        (1, date(2040, 1, 3), 8, not reversed_case),
+                    ))
+                    original_hours = None if reversed_case else 4
+                    removed = ((date(2040, 1, 1), other if label == 'staff-mismatch' else staff, original_hours),
+                               (date(2040, 1, 2), other, original_hours))
+                    inserted = ((date(2040, 1, 3), other, 8),)
+                    receipt = _seed_current_financial_receipt(cursor, case_no, removed, inserted)
+                    if reversed_case:
+                        _seed_current_financial_receipt(cursor, case_no, inserted, removed, reverse=receipt)
+                    if label == 'hours-mismatch':
+                        cursor.execute('UPDATE orders SET service_hours_per_day=8 WHERE case_no=%s', (case_no,))
+                    continue
+                if label in ('actual-start', 'cancellation'):
+                    ancestor = _seed_current_financial_generation(cursor, case_no, 1, (staff,), (
+                        (0, date(2040, 2, 1), None, False), (0, date(2040, 2, 2), None, False),
+                    ), effective=False)
+                    original_ancestor[label] = ancestor
+                    if label == 'actual-start':
+                        middle = _seed_current_financial_generation(cursor, case_no, 2, (staff,), (
+                            (0, date(2040, 3, 1), 4, False), (0, date(2040, 3, 2), 4, False),
+                        ), effective=False)
+                        _seed_current_financial_lineage(cursor, case_no, ancestor, middle, 2, 'orders_actual_start_rebuild')
+                        current = _seed_current_financial_generation(cursor, case_no, 3, (staff,), (
+                            (0, date(2040, 4, 1), 4, True), (0, date(2040, 4, 2), 4, True),
+                        ))
+                        _seed_current_financial_lineage(cursor, case_no, middle, current, 3, 'orders_actual_start_rebuild')
+                    else:
+                        current = _seed_current_financial_generation(cursor, case_no, 2, (staff,), (
+                            (0, date(2040, 3, 1), 4, True), (0, date(2040, 3, 2), 4, True),
+                        ))
+                        _seed_current_financial_lineage(cursor, case_no, ancestor, current, 2, 'orders_cancellation')
+                    generations[label] = current
+                    continue
+                rows = ((0, date(2040, 6, 1), None, True), (0, date(2040, 6, 2), None, True))
+                if label == 'restart':
+                    rows = ((0, date(2040, 5, 1), 8, True), (0, date(2040, 5, 2), 8, True),
+                            (0, date(2040, 5, 11), None, False), (0, date(2040, 5, 12), None, False))
+                    cursor.execute(
+                        'INSERT INTO order_lifecycle_state_events(case_no,trigger_event,before_status,after_status,'
+                        'actor,business_date,expected_version,idempotency_key,facts_snapshot) '
+                        "VALUES(%s,'orders_historical_precision_restart','歷史訂單－服務完成','訂單成立',"
+                        "'synthetic','2040-05-01',0,%s,'{}')", (case_no, case_no + ':restart'),
+                    )
+                if label == 'history':
+                    cursor.execute("UPDATE orders SET status='歷史訂單－服務完成' WHERE case_no=%s", (case_no,))
+                if label == 'short-count':
+                    rows = rows[:1]
+                if label == 'short-no-effective':
+                    rows = tuple((owner, day, hours, False) for owner, day, hours, _ in rows)
+                generations[label] = _seed_current_financial_generation(cursor, case_no, 1, (staff,), rows)
+                if label.startswith('short-'):
+                    _seed_current_freeze_terms(cursor, case_no, 3, 2, 1, scheduling=1)
+                    cursor.execute(
+                        "UPDATE orders SET actual_start_date='2040-06-01',actual_end_date='2040-06-02' WHERE case_no=%s",
+                        (case_no,),
+                    )
+                    if label in ('short-start', 'short-end'):
+                        field = 'actual_start_date' if label == 'short-start' else 'actual_end_date'
+                        cursor.execute('UPDATE orders SET ' + field + '=NULL WHERE case_no=%s', (case_no,))
+                    if label == 'short-range':
+                        cursor.execute("UPDATE orders SET actual_end_date='2040-06-01' WHERE case_no=%s", (case_no,))
+                    cursor.execute(
+                        'INSERT INTO confirmed_service_date_versions(case_no,version,order_version,scheduling_version,'
+                        'service_day_count,service_date_fingerprint,is_current,confirmed_by_actor_id) '
+                        "VALUES(%s,1,0,1,2,%s,1,'synthetic')", (case_no, 'a' * 64),
+                    )
+                    confirmed = int(cursor.lastrowid)
+                    cursor.executemany(
+                        'INSERT INTO confirmed_service_date_days(confirmed_version_id,ordinal,service_date) VALUES(%s,%s,%s)',
+                        [(confirmed, i + 1, date(2040, 6, 1) + timedelta(days=i)) for i in range(2)],
+                    )
+        connection.commit()
+        with connection.cursor() as cursor:
+            cursor.execute('START TRANSACTION READ ONLY')
+        before = _current_financial_snapshot(connection)
+        recording = _HistoricalTotalReadConnection(connection)
+        requested = (*cases.values(), cases['merge'].lower(), '466FDABSENT')
+        batch = query_current_case_financial_days_batch(recording, requested)
+        assert tuple(batch) == requested and batch['466FDABSENT'] is None
+        assert batch[cases['merge'].lower()] == batch[cases['merge']]
+        assert query_current_case_financial_days_batch(recording, tuple(reversed(requested))) == batch
+        present = {case_no: source for case_no, source in batch.items() if source is not None}
+        assert set(cases.values()) <= present.keys()
+        known = ('merge', 'reverse', 'actual-start', 'cancellation', 'restart', 'zero', 'short-valid')
+        with connection.cursor() as cursor:
+            for label in known:
+                case_no = cases[label]
+                source = batch[case_no]
+                assert source is not None and source.case_no == case_no and source.missing == ()
+                order = select_order(cursor, case_no, lock=False)
+                single = load_client_pricing_charge_days(cursor, order, lock=False, allow_planned=label != 'short-valid')
+                assert source.charge_days == single
+                assert tuple((day.service_date, day.holiday_hours, day.holiday_hour_segments) for day in source.charge_days) == tuple(
+                    (day.service_date, day.holiday_hours, day.holiday_hour_segments) for day in single)
+                pricing = load_case_pricing(cursor, order)
+                assert pricing is not None
+                hours = Decimal(str(order['service_hours_per_day']))
+                total = calculate_case_total_amount(pricing, tuple((hours, day.is_double_pay) for day in source.charge_days), int(order['floor_fee']))
+                total += calculate_holiday_premium(pricing, tuple(
+                    (hours, day.holiday_hour_segments or ((Decimal(0), day.holiday_hours),)) for day in source.charge_days))
+                assert total == query_case_pricing_total(connection, case_no)
+            for label in ('staff-mismatch', 'hours-mismatch'):
+                with pytest.raises(ValueError):
+                    load_client_pricing_charge_days(cursor, select_order(cursor, cases[label], lock=False), lock=False)
+                assert present[cases[label]].charge_days == ()
+                assert present[cases[label]].missing[:2] == (
+                    'holiday_service_attribution_ambiguous', 'receipt_source_financial_pair')
+                assert query_case_pricing_total(connection, cases[label]) is None
+            for label in ('short-start', 'short-end', 'short-count', 'short-range', 'short-no-effective'):
+                assert present[cases[label]].charge_days == ()
+                assert present[cases[label]].missing == ('shortening_actual_service_dates_required',)
+                assert query_case_pricing_total(connection, cases[label]) is None
+            assert present[cases['history']].missing == ('historical_actual_service_source_required',)
+            assert present[cases['no-generation']].missing == ('formal_generation_required',)
+            for label in ('history', 'no-generation'):
+                assert present[cases[label]].charge_days == ()
+            cancellation = generations['cancellation']
+            ancestor = original_ancestor['cancellation']
+            financial = load_payroll_service_dates(cursor, cancellation.generation_id,
+                ({'id': cancellation.assignment_ids[0], 'staff_id': cancellation.staff_ids[0]},), 2, lock=False)
+            assert all(row['financial_assignment_identity'] == f'assignment:{ancestor.assignment_ids[0]}' for row in financial)
+        assert tuple(day.service_date for day in present[cases['merge']].charge_days) == (date(2040, 1, 1), date(2040, 1, 2))
+        assert tuple(day.holiday_hours for day in present[cases['merge']].charge_days) == (Decimal(4), Decimal(4))
+        assert tuple(day.holiday_hour_segments for day in present[cases['merge']].charge_days) == (((Decimal(0), Decimal(4)),),) * 2
+        assert tuple(day.holiday_hours for day in present[cases['reverse']].charge_days) == (Decimal(4), Decimal(0))
+        assert tuple(day.service_date for day in present[cases['actual-start']].charge_days) == (date(2040, 2, 1), date(2040, 2, 2))
+        assert tuple(day.service_date for day in present[cases['cancellation']].charge_days) == (date(2040, 3, 1), date(2040, 3, 2))
+        assert tuple(day.service_date for day in present[cases['restart']].charge_days) == (date(2040, 5, 1), date(2040, 5, 2))
+        for label in ('restart', 'zero'):
+            assert present[cases[label]].missing == ()
+            assert all(day.holiday_hours == 0 and day.holiday_hour_segments == () for day in present[cases[label]].charge_days)
+        assert any(original_ancestor['cancellation'].generation_id in params for _, params in recording.statements)
+        assert _current_financial_snapshot(connection) == before
+        connection.rollback()
+    finally:
+        connection.close()
+
+
+def test_historical_accounting_current_financial_days_input_and_database_error_mysql(database: str) -> None:
+    from infrastructure.mysql.current_case_financial_days import query_current_case_financial_days_batch
+
+    class NoSqlConnection:
+        def cursor(self) -> Any:
+            raise AssertionError('input must be rejected before SQL')
+
+    no_sql = NoSqlConnection()
+    assert query_current_case_financial_days_batch(no_sql, ()) == {}
+    with pytest.raises(ValueError, match='current_financial_days_batch_too_large'):
+        query_current_case_financial_days_batch(no_sql, tuple(f'466FDBOUND{i:03}' for i in range(101)))
+    invalid: tuple[Any, ...]
+    for invalid in (('',), ('   ',), (None,), (42,)):
+        with pytest.raises(ValueError):
+            query_current_case_financial_days_batch(no_sql, invalid)
+
+    class FailedDatabaseConnection:
+        def cursor(self) -> Any:
+            raise pymysql.err.OperationalError(2013, 'synthetic disconnected read')
+
+    with pytest.raises(pymysql.err.OperationalError, match='synthetic disconnected read'):
+        query_current_case_financial_days_batch(FailedDatabaseConnection(), ('466FDBOUND000',))
+
+
+def _current_financial_explain(
+    connection: Any, statements: list[tuple[str, tuple[object, ...]]], label: str,
+) -> None:
+    directory = Path('scratch/formal-adjustment-receipts-source/current-case-financial-days')
+    directory.mkdir(parents=True, exist_ok=True)
+    for index, (sql, params) in enumerate(statements):
+        with connection.cursor() as cursor:
+            before_reads = _birth_read_counters(cursor)
+            cursor.execute(sql, params)
+            returned = cursor.fetchall()
+            after_reads = _birth_read_counters(cursor)
+            cursor.execute('EXPLAIN ANALYZE ' + sql, params)
+            text_plan = '\n'.join(str(next(iter(row.values()))) for row in cursor.fetchall())
+            cursor.execute('EXPLAIN FORMAT=JSON ' + sql, params)
+            plan = json.loads(next(iter(cursor.fetchone().values())))
+        stem = f'plan-{label}-{index:02}'
+        (directory / (stem + '.txt')).write_text(text_plan + '\n', encoding='utf-8')
+        (directory / (stem + '.json')).write_text(json.dumps(plan, indent=2), encoding='utf-8')
+        evidence = {
+            'label': label, 'query': index, 'returned_rows': len(returned),
+            'returned_serialized_bytes': len(json.dumps(returned, default=str).encode('utf-8')),
+            'handler_reads': {key: after_reads[key] - before_reads[key] for key in before_reads},
+            'returned_bytes_are_not_original_json_read_bytes': True,
+        }
+        (directory / (stem + '-work.json')).write_text(json.dumps(evidence, indent=2), encoding='utf-8')
+        print(f'Current financial days {label} query {index}, 128 unrelated populated cases:\n{text_plan}')
+        print(f'Current financial days {label} query {index}, JSON:\n{json.dumps(plan, indent=2)}')
+        probes: list[dict[str, Any]] = []
+
+        def visit(value: object) -> None:
+            if isinstance(value, dict):
+                if ('table_name' in value and 'access_type' in value
+                        and 'materialized_from_subquery' not in value and 'table_function' not in value
+                        and not value['table_name'].startswith('<')):
+                    probes.append(value)
+                for child in value.values():
+                    visit(child)
+            elif isinstance(value, list):
+                for child in value:
+                    visit(child)
+
+        visit(plan)
+        assert probes, plan
+        assert all(probe['access_type'] in ('const', 'eq_ref', 'ref', 'range', 'system') for probe in probes), plan
+        assert not any('Table scan on ' + str(probe['table_name']) in text_plan for probe in probes), text_plan
+
+
+def test_historical_accounting_current_financial_days_hundred_and_source_work_mysql(database: str) -> None:
+    from infrastructure.mysql.current_case_financial_days import query_current_case_financial_days_batch
+    from infrastructure.mysql.order_terms_read_model import load_client_pricing_charge_days, select_order
+
+    requested = tuple(f'466FDBOUND{i:03}' for i in range(100))
+    unrelated = tuple(f'466FDUNRELATED{i:03}' for i in range(128))
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO holidays(holiday_date,holiday_name,is_double_pay_default) "
+                "VALUES('2041-01-01','Synthetic bounded financial holiday',1)")
+            for case_no in (*requested, *unrelated):
+                cursor.execute("INSERT INTO clients(case_no,name,identity_status) VALUES(%s,'Synthetic source bound','非市民')", (case_no,))
+                cursor.execute(
+                    'INSERT INTO orders(case_no,client_id,status,start_date,service_days,service_hours_per_day) '
+                    "VALUES(%s,%s,'服務中','2041-01-01',1,8)", (case_no, cursor.lastrowid),
+                )
+                cursor.execute("INSERT INTO staff(name) VALUES('Synthetic bounded source staff')")
+                staff = int(cursor.lastrowid)
+                parent = _seed_current_financial_generation(cursor, case_no, 1, (staff,),
+                    ((0, date(2040, 12, 31), None, False),), effective=False)
+                current = _seed_current_financial_generation(cursor, case_no, 2, (staff,),
+                    ((0, date(2041, 1, 1), 8, True),))
+                _seed_current_financial_lineage(cursor, case_no, parent, current, 2, 'orders_actual_start_rebuild')
+                cursor.execute(
+                    'INSERT INTO confirmed_service_date_versions(case_no,version,order_version,scheduling_version,'
+                    'service_day_count,service_date_fingerprint,is_current,confirmed_by_actor_id) '
+                    "VALUES(%s,1,0,2,1,%s,1,'synthetic')", (case_no, 'a' * 64),
+                )
+                _seed_current_financial_receipt(cursor, case_no,
+                    ((date(2040, 12, 31), staff, 8),), ((date(2041, 1, 1), staff, 8),))
+        connection.commit()
+        with connection.cursor() as cursor:
+            cursor.execute('START TRANSACTION READ ONLY')
+        before = _current_financial_snapshot(connection)
+        recording = _HistoricalTotalReadConnection(connection)
+        batch = query_current_case_financial_days_batch(recording, requested)
+        hundred_statements = list(recording.statements)
+        assert tuple(batch) == requested
+        present = {case_no: source for case_no, source in batch.items() if source is not None}
+        assert tuple(present) == requested
+        assert all(source is not None and source.missing == () and len(source.charge_days) == 1 for source in batch.values())
+        with connection.cursor() as cursor:
+            for case_no in requested:
+                assert present[case_no].charge_days == load_client_pricing_charge_days(
+                    cursor, select_order(cursor, case_no, lock=False), lock=False)
+        assert query_current_case_financial_days_batch(recording, requested[:1]) == {requested[0]: batch[requested[0]]}
+        singleton_statements = recording.statements[len(hundred_statements):]
+        assert _current_financial_snapshot(connection) == before
+        _current_financial_explain(connection, singleton_statements, 'one')
+        _current_financial_explain(connection, hundred_statements, 'hundred')
+        assert _current_financial_snapshot(connection) == before
+        connection.rollback()
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize('source,reason', [
+    ('generation', 'generation_history_limit'),
+    ('schedule', 'schedule_history_limit'),
+    ('assignment', 'assignment_history_limit'),
+    ('receipt', 'receipt_history_limit'),
+    ('payload', 'receipt_payload_limit'),
+])
+def test_historical_accounting_current_financial_days_source_overflow_unknown_mysql(
+    database: str, source: str, reason: str,
+) -> None:
+    from infrastructure.mysql.current_case_financial_days import query_current_case_financial_days_batch
+
+    case_no = '466FDCAP' + source.upper()
+    seed_case(case_no)
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE orders SET status='服務中',start_date='2042-01-01',service_days=1,"
+                'service_hours_per_day=8 WHERE case_no=%s', (case_no,),
+            )
+            cursor.execute("INSERT INTO staff(name) VALUES('Synthetic source overflow staff')")
+            staff = int(cursor.lastrowid)
+            if source == 'generation':
+                parent = _seed_current_financial_generation(cursor, case_no, 1, (staff,),
+                    ((0, date(2042, 1, 1), None, False),), effective=False)
+                for number in range(2, 34):
+                    current = _seed_current_financial_generation(cursor, case_no, number, (staff,),
+                        ((0, date(2042, 1, 1) + timedelta(days=number), 8, number == 33),), effective=number == 33)
+                    _seed_current_financial_lineage(cursor, case_no, parent, current, number, 'orders_actual_start_rebuild')
+                    parent = current
+            else:
+                owners = [staff]
+                if source == 'assignment':
+                    for _ in range(128):
+                        cursor.execute("INSERT INTO staff(name) VALUES('Synthetic overflow owner')")
+                        owners.append(int(cursor.lastrowid))
+                schedule = tuple((0, date(2042, 1, 1) + timedelta(days=day), None, True)
+                                 for day in range(1001 if source == 'schedule' else 1))
+                _seed_current_financial_generation(cursor, case_no, 1, tuple(owners), schedule)
+                if source in ('receipt', 'payload'):
+                    cursor.execute(
+                        "INSERT INTO holidays(holiday_date,holiday_name,is_double_pay_default) "
+                        "VALUES('2042-01-01','Synthetic overflow holiday',1) ON DUPLICATE KEY UPDATE "
+                        'is_double_pay_default=VALUES(is_double_pay_default)')
+                    if source == 'receipt':
+                        for _ in range(1001):
+                            _seed_current_financial_receipt(cursor, case_no,
+                                ((date(2042, 1, 1), staff, 8),), ((date(2042, 1, 1), staff, 8),))
+                    else:
+                        payload = {'scheduling_version': 1, 'confirmed_version': None,
+                                   'removed': [{'service_date': '2042-01-01', 'staff_id': staff, 'hours_override': 8}],
+                                   'inserted': [{'service_date': '2042-01-01', 'staff_id': staff, 'hours_override': 8}],
+                                   'padding': '中' * 8193}
+                        cursor.execute(
+                            'INSERT INTO service_date_adjustment_receipts(case_no,idempotency_key,command_fingerprint,'
+                            "actor_id,result_snapshot) VALUES(%s,%s,%s,'synthetic',%s)",
+                            (case_no, case_no + ':payload', 'a' * 64, json.dumps(payload, ensure_ascii=False)),
+                        )
+        connection.commit()
+        with connection.cursor() as cursor:
+            cursor.execute('START TRANSACTION READ ONLY')
+        before = _current_financial_snapshot(connection)
+        recording = _HistoricalTotalReadConnection(connection)
+        result = query_current_case_financial_days_batch(recording, (case_no,))[case_no]
+        assert result is not None and result.charge_days == () and result.missing == (reason,)
+        assert _current_financial_snapshot(connection) == before
+        connection.rollback()
     finally:
         connection.close()
