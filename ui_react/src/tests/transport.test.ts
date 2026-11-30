@@ -4,6 +4,8 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { ADMIN_SESSION_UNAUTHORIZED_EVENT, transport, UPLOAD_TIMEOUT_MS } from '../api/shared/transport';
+import { sessionClient } from '../api/auth/session_client';
+import { paymentOverdueReminderClient } from '../api/line_order_groups/payment_overdue_reminder_client';
 import {
   ApiAbortError,
   ApiHttpError,
@@ -35,6 +37,7 @@ describe('Shared API Transport Client', () => {
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
+    sessionClient.clearSession();
   });
 
   it('應成功執行 GET 請求並正確編碼 URL 查詢參數', async () => {
@@ -87,6 +90,26 @@ describe('Shared API Transport Client', () => {
     expect(options.headers['Content-Type']).toBe('application/json');
     expect(options.body).toBe(JSON.stringify(payload));
     expect(res.message).toBe('登入成功');
+  });
+
+  it('通知批次 chunk 後段資料格式錯誤時，整個 chunk 只回傳逐案錯誤', async () => {
+    sessionClient.setSession('transport-reminder-token', { id: 7, username: 'transport', display_name: 'Transport', role: 'admin' });
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => ({ data: [
+        { status: 'success', case_no: 'CASE-A', notices: [] },
+        { status: 'success', case_no: 'CASE-B', notices: [{ case_no: 'WRONG-CASE', payment_stage: 'deposit', payment: null,
+          recipient_label: '合成收件者', can_send: false, unavailable_reason: null, message: null, history: [], last_sent_at: null }] },
+      ] }),
+    });
+
+    await expect(paymentOverdueReminderClient.cases(['CASE-A', 'CASE-B'])).resolves.toEqual([
+      { status: 'error', case_no: 'CASE-A', error_code: 'reminder_read_failed' },
+      { status: 'error', case_no: 'CASE-B', error_code: 'reminder_read_failed' },
+    ]);
   });
 
   it('應自動注入 Bearer Token 至 Authorization 標頭', async () => {

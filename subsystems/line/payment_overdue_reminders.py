@@ -2,9 +2,10 @@
 File: payment_overdue_reminders.py
 Description: 人工催繳清單與案件催繳 Flex 卡片發送，零寫入財務主檔。
 """
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Protocol
+from typing import Literal, Protocol, Sequence
 
 from domains.line.canonical_payload import canonical_line_payload_json
 from domains.line.delivery import LineDeliveryRequest, LineMessageKind, LineRecipient
@@ -75,6 +76,23 @@ class CasePaymentReminder:
     last_sent_at: datetime | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class CaseReminderBatchSuccess:
+    case_no: str
+    notices: tuple[CasePaymentReminder, ...]
+    status: Literal['success'] = 'success'
+
+
+@dataclass(frozen=True, slots=True)
+class CaseReminderBatchFailure:
+    case_no: str
+    error_code: Literal['reminder_read_failed'] = 'reminder_read_failed'
+    status: Literal['error'] = 'error'
+
+
+CaseReminderBatchResult = CaseReminderBatchSuccess | CaseReminderBatchFailure
+
+
 class PaymentOverdueReminderPort(Protocol):
     def case_facts(self, case_no: str): ...
     def history(self, case_no: str, stage: str) -> tuple[CaseReminderRecord, ...]: ...
@@ -99,7 +117,7 @@ class PaymentOverdueReminderApplication:
         with self._unit() as unit:
             return unit.payment_overdue_reminders.list(self._now().astimezone(TAIPEI_TIME_ZONE).date(),page,page_size)
 
-    def case(self, case_no: str):
+    def case(self, case_no: str) -> tuple[CasePaymentReminder, ...]:
         with self._unit() as unit:
             repo = unit.payment_overdue_reminders
             facts = repo.case_facts(case_no)
@@ -130,6 +148,19 @@ class PaymentOverdueReminderApplication:
                 result.append(CasePaymentReminder(case_no,stage,payment,'客戶私人聊天室',reason is None,
                     reason,message,open_work,last_sent_at))
             return tuple(result)
+
+    def cases(self, case_nos: Sequence[str]) -> tuple[CaseReminderBatchResult, ...]:
+        if not case_nos:
+            return ()
+
+        def read_case(case_no: str) -> CaseReminderBatchResult:
+            try:
+                return CaseReminderBatchSuccess(case_no, self.case(case_no))
+            except Exception:
+                return CaseReminderBatchFailure(case_no)
+
+        with ThreadPoolExecutor(max_workers=min(4, len(case_nos))) as executor:
+            return tuple(executor.map(read_case, case_nos))
 
     @staticmethod
     def _payload(unit, payment):
