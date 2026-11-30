@@ -101,6 +101,18 @@ class FinanceImportFormalPostingPort(Protocol):
     def post(self, candidate: CanonicalFinanceImportRow) -> FinanceImportDispatchResult: ...
 
 
+class SubsidyCoverageRejected(ValueError):
+    """A selected subsidy cannot be credited inside the current Apply."""
+
+
+class SubsidyCoverageCoordinator(Protocol):
+    def prepare(
+        self,
+        selection: SubsidyClientObligationSelection,
+        request: FinanceImportApplyRequest,
+    ) -> Callable[[FinanceImportDispatchResult], None]: ...
+
+
 class FinanceImportRepositoryUnavailable(RuntimeError): pass
 
 
@@ -111,12 +123,17 @@ class FinanceImportWorkflowError(Exception):
 
 class FinanceImportWorkflow:
     def __init__(
-        self, repository: FinanceImportRepository, posting_port: FinanceImportFormalPostingPort,
-        unit_of_work_factory: Callable[[], UnitOfWork], *,
+        self,
+        repository: FinanceImportRepository,
+        posting_port: FinanceImportFormalPostingPort,
+        unit_of_work_factory: Callable[[], UnitOfWork],
+        *,
         backfill_pending_payroll: Callable[[tuple[CanonicalFinanceImportRow, ...]], int] | None = None,
+        subsidy_coverage: SubsidyCoverageCoordinator | None = None,
     ) -> None:
         self._repository = repository; self._posting_port = posting_port; self._unit_of_work_factory = unit_of_work_factory
         self._backfill_pending_payroll = backfill_pending_payroll
+        self._subsidy_coverage = subsidy_coverage
 
     def exclude_unreconciled_bank_row(self, row_id, reason, actor):
         with self._unit_of_work_factory() as unit_of_work:
@@ -317,11 +334,29 @@ class FinanceImportWorkflow:
                 )),
             )
         )
-    def _dispatch(self, plan, request):
-        if request.subsidy_client_obligation_selection is not None:
-            # Remove this guard only when the owning coordinator handles the selection atomically.
+    def _dispatch(self, plan: FinanceImportPlan, request: FinanceImportApplyRequest | PendingReconciliationRequest):
+        selection = request.subsidy_client_obligation_selection if isinstance(request, FinanceImportApplyRequest) else None
+        rows = plan.dispatchable_rows
+        if selection is None:
+            results = tuple(self._posting_port.post(row) for row in rows)
+            _validate_dispatch_results(plan, results, request)
+            return results
+        if self._subsidy_coverage is None:
             raise _dispatch_error(request, "subsidy_client_obligation_not_enabled", ())
-        results = tuple(self._posting_port.post(row) for row in plan.dispatchable_rows); _validate_dispatch_results(plan, results, request); return results
+        if (len(rows) != 1 or rows[0].row_identity != selection.review_row_identity
+                or rows[0].classification_type is not FinanceClassificationType.STAFF_PAYOUT
+                or rows[0].subsidy_client_obligation_selection != selection):
+            raise _dispatch_error(request, "subsidy_coverage_dispatch_scope_mismatch", ())
+        try:
+            complete = self._subsidy_coverage.prepare(selection, request)
+            result = self._posting_port.post(rows[0])
+            _validate_dispatch_results(plan, (result,), request)
+            if result.outcome is not FinanceDispatchOutcome.RECONCILED:
+                raise SubsidyCoverageRejected("subsidy_coverage_payout_not_newly_posted")
+            complete(result)
+        except SubsidyCoverageRejected as error:
+            raise _dispatch_error(request, str(error), ()) from error
+        return (result,)
     def _persist(self, request, plan, results, command_fingerprint, receipt):
         self._repository.append_dispatch_audit(plan, results); self._repository.append_outbox(plan, results)
         self._repository.advance_batch_version(plan.batch_identity, plan.batch_version, receipt.resulting_batch_version)

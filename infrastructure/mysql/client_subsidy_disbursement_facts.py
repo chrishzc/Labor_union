@@ -89,8 +89,20 @@ def _matches_bank(row, direction):
             and row['summary'] != '人工補登' and row[amount] == row['amount_ntd'] and not row[opposite])
 
 
-def _allocations(cursor, case_no, sql):
-    cursor.execute(sql, (case_no, case_no))
+def read_selected_bank_staff_payout(
+    cursor, case_no: str, bank_row_id: int,
+) -> PayoutAllocation | None:
+    """Tie one net, same-case formal payout link to the selected bank row.
+
+    Staff Payables persists the event/link, not a reconciliation_status update.
+    Its event is the owner proof; do not require an unrelated transport flag.
+    """
+    rows, conflict = _allocations(cursor, case_no, _SELECTED_STAFF_SQL, (bank_row_id,))
+    return rows[0] if len(rows) == 1 and not conflict else None
+
+
+def _allocations(cursor, case_no, sql, extra_params=()):
+    cursor.execute(sql, (case_no, case_no, *extra_params))
     results = []
     conflict = False
     for row in cursor.fetchall():
@@ -109,7 +121,7 @@ def _allocations(cursor, case_no, sql):
     return tuple(results), conflict
 
 
-_STAFF_SQL = """
+_STAFF_BASE_SQL = """
 SELECT link.id, link.allocated_amount_ntd allocated, bank.format_id, bank.direction,
        (COALESCE(bank.summary,'')='人工補登'
         OR COALESCE(JSON_UNQUOTE(JSON_EXTRACT(bank.bank_references, '$.source')),'')='manual_supplement') manual_source,
@@ -130,8 +142,12 @@ JOIN staff_payout_obligation_links link ON link.obligation_identity=o.obligation
 JOIN staff_payout_events e ON e.id=link.payout_event_id
 LEFT JOIN finance_import_rows bank ON bank.id=e.finance_import_row_id
 WHERE o.case_no=%s AND e.event_type='payout' AND e.reversal_of_event_id IS NULL
-ORDER BY link.id
 """
+
+_STAFF_SQL = _STAFF_BASE_SQL + "ORDER BY link.id"
+_SELECTED_STAFF_SQL = (
+    _STAFF_BASE_SQL + "AND bank.id=%s ORDER BY link.id"
+)
 
 _REFUND_SQL = """
 SELECT allocation.id, allocation.amount_ntd allocated, bank.format_id, bank.direction,
