@@ -18,7 +18,7 @@ No query writes; one outer transaction and typed stale/idempotency conflicts.
 - `domains/client_finance/pricing_policy.py`
 - `subsystems/client_finance/pricing_configuration.py`
 - `infrastructure/mysql/pricing_configuration_repository.py` — `CASE_PRICING_FACTS_SQL` 以人工設定優先、綁定政策次之提供唯讀計價投影；新舊政策名稱依綁定版本判別，不修改既有 schema view 或政策版本。
-- `query_historical_case_pricing_totals` 只讀歷史總額，每批最多 100 案／兩次 SELECT。胎數按 `bound_case_no` 以 `idx_beclass_bound_case` 覆蓋讀取依主鍵排序的最多兩個 ID；只有唯一來源讀取問卷與更正 JSON，多筆仍未知。單案相容讀取與人工計價優先規則保留。MySQL 8.0.16+ 支援 LATERAL；實際列數證據使用支援 EXPLAIN ANALYZE 的隔離 MySQL 8.0.18+。驗收在既有 MySQL 入口的 `historical_accounting_birth_lookup` 案例。
+- `query_historical_case_pricing_totals` 只讀歷史總額，每批最多 100 案／兩次 SELECT。胎數按 `bound_case_no` 以 `idx_beclass_bound_case` 覆蓋讀取依主鍵排序的最多兩個 ID；只有唯一來源讀取問卷與更正 JSON，多筆仍未知。單案相容讀取與人工計價優先規則保留。使用 MySQL 8.0.16+ 的衍生表／UNION ALL／GROUP BY，每案常數索引查詢先 LIMIT 2，再彙整最多 200 個 ID；不依賴 LATERAL 的外部參照排序最佳化。實際列數證據使用支援 EXPLAIN ANALYZE 的隔離 MySQL 8.0.18+。驗收在既有 MySQL 入口的 `historical_accounting_birth_lookup` 案例。
 - `infrastructure/mysql/current_case_pricing_freezes.py` — 現行案件的縮短與凍結收據批次來源切片；每批最多 100 案、最多四個唯讀查詢，全域假日收據 family 每批只讀一次。尚未提供完整 `T` 或接入清單：凍結候選仍須通過原計價來源驗證，無凍結值仍須由正式服務日、時數、樓層費及政策計價；歷史案件只回非本切片範圍。既有 `test_accounting_pricing_mysql.py` 的 `holiday_current_pricing_freeze_batch` 案例核對原單案收據讀取、順序與歸屬、零值、批次邊界及歷史隔離；此處不宣稱實跑結果。
 - `infrastructure/mysql/holiday_repricing.py` — 借用正式計價投影與原帳務 writer；待核對金額維持未知，缺計算依據時沿既有 savepoint 回滾該案。
 - `infrastructure/mysql/case_category_query.py` — read-only category expression from the bound per-case pricing rule, selected policy identity rule and legacy identity fallback; it creates no classification root or mutation.

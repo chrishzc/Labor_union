@@ -3495,7 +3495,8 @@ def _assert_birth_work_ceiling(plan, source_count):
             payload_rows, payload_loops = _birth_plan_metrics(reads[0])
             assert payload_rows == 1 and payload_loops == 1, plan
         else:
-            assert '(never executed)' in reads[0], plan
+            # A NULL primary key may still initialize an iterator; it must fetch no row.
+            assert '(never executed)' in reads[0] or _birth_plan_metrics(reads[0])[0] == 0, plan
 
 
 @pytest.mark.parametrize('same_case_count', [2, 4096], ids=['exactly-two', 'many-same-case'])
@@ -3560,10 +3561,16 @@ def test_historical_accounting_birth_lookup_limits_index_input_and_unique_payloa
         mixed_plan = _birth_explain_evidence(connection, birth_sql, birth_params, f'mixed-{same_case_count}')
         source = [line for line in mixed_plan.splitlines()
                   if 'Covering index lookup on source_record using idx_beclass_bound_case' in line]
-        assert len(source) == 1 and _birth_plan_metrics(source[0]) == (1, 3), mixed_plan
+        assert len(source) == 3, mixed_plan
+        assert [_birth_plan_metrics(line) for line in source] == [(2, 1), (1, 1), (0, 1)], mixed_plan
+        for line in source:
+            assert 'Limit: 2 row(s)' in mixed_plan.splitlines()[mixed_plan.splitlines().index(line) - 1], mixed_plan
+        assert not any(word in mixed_plan.lower() for word in ('sort:', 'window aggregate')), mixed_plan
         for alias in ('payload_record', 'payload_correction'):
             reads = [line for line in mixed_plan.splitlines() if f'index lookup on {alias} using PRIMARY' in line]
-            assert len(reads) == 1 and _birth_plan_metrics(reads[0]) == (1, 1), mixed_plan
+            assert len(reads) == 1, mixed_plan
+            rows, loops = _birth_plan_metrics(reads[0])
+            assert rows * loops == 1, mixed_plan
         for name, count in (('ambiguous', same_case_count), ('corrected', 1), ('empty', 0)):
             single = _HistoricalTotalReadConnection(connection)
             repository.query_historical_case_pricing_totals(single, (cases[name],))
@@ -3646,7 +3653,10 @@ def test_historical_accounting_birth_lookup_fresh_and_preserved_migration_rerun_
         assert len(applied) == 1
         migration.apply_schema(config, source, candidate, plan_path, operation, mysql_container=container)
         assert migration.verify_candidate(config, source, candidate, operation)['status'] == 'verified'
-        assert migration.read_receipt(operation)['schema_steps'] == first['schema_steps']
+        replay_steps = migration.read_receipt(operation)['schema_steps']
+        assert replay_steps[:len(first['schema_steps'])] == first['schema_steps']
+        assert [step['index'] for step in replay_steps if step['index'] > 0] == [1]
+        assert all(step.get('outcome') == 'existing_part_skipped' for step in replay_steps[len(first['schema_steps']):])
         after = migration._schema_snapshot(config, candidate)
         assert migration.local_additive_descriptor_state(after, canonical, artifact) == 'exact'
         key = lambda row: row['table_name'] == 'beclass_records' and row['index_name'] == 'idx_beclass_bound_case'

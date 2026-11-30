@@ -375,30 +375,32 @@ def query_historical_case_pricing_totals(
     if policies:
         from infrastructure.mysql.case_architecture_bootstrap_repository import _effective_multi_birth_count
 
-        # LATERAL is available since MySQL 8.0.14 (project minimum: 8.0.16).
-        requested_births = ' UNION ALL '.join(
-            'SELECT CONVERT(%s USING utf8mb4) COLLATE utf8mb4_unicode_ci AS case_no' for _ in policies
+        # Each constant-key branch is index-covered and limited before aggregation.
+        # At most 100 cases contribute at most 200 IDs to this one SELECT.
+        policy_cases = tuple(policies)
+        limited_sources = ' UNION ALL '.join(
+            f'SELECT {index} AS request_index,limited_{index}.id FROM ('
+            'SELECT source_record.id FROM beclass_records source_record '
+            'FORCE INDEX (idx_beclass_bound_case) '
+            'WHERE source_record.bound_case_no=%s ORDER BY source_record.id LIMIT 2'
+            f') limited_{index}'
+            for index in range(len(policy_cases))
         )
         with connection.cursor() as cursor:
             cursor.execute(
-                'SELECT requested.case_no,source.source_count,'
-                'payload.survey_details,payload.effective_values_json '
-                f'FROM ({requested_births}) requested '
-                'JOIN LATERAL ('
-                'SELECT COUNT(*) AS source_count,MIN(limited.id) AS source_id FROM ('
-                'SELECT source_record.id FROM beclass_records source_record FORCE INDEX (idx_beclass_bound_case) '
-                'WHERE source_record.bound_case_no=requested.case_no ORDER BY source_record.id LIMIT 2'
-                ') limited) source ON TRUE '
-                'LEFT JOIN LATERAL ('
-                'SELECT payload_record.survey_details,payload_correction.effective_values_json FROM beclass_records payload_record '
-                'LEFT JOIN beclass_record_correction_states payload_correction ON payload_correction.beclass_record_id=payload_record.id '
-                'WHERE source.source_count=1 AND payload_record.id=source.source_id LIMIT 1'
-                ') payload ON TRUE',
-                tuple(policies),
+                'SELECT source.request_index,source.source_count,'
+                'payload_record.survey_details,payload_correction.effective_values_json FROM ('
+                'SELECT bounded.request_index,COUNT(*) AS source_count,MIN(bounded.id) AS source_id '
+                f'FROM ({limited_sources}) bounded GROUP BY bounded.request_index'
+                ') source LEFT JOIN beclass_records payload_record '
+                'ON payload_record.id=CASE WHEN source.source_count=1 THEN source.source_id END '
+                'LEFT JOIN beclass_record_correction_states payload_correction '
+                'ON payload_correction.beclass_record_id=payload_record.id',
+                policy_cases,
             )
-            births = {str(birth['case_no']): birth for birth in cursor.fetchall()}
+            births = {policy_cases[int(birth['request_index'])]: birth for birth in cursor.fetchall()}
         for case_no, policy in policies.items():
-            birth = births[case_no]
+            birth = births.get(case_no, {'source_count': 0})
             if int(birth['source_count']) > 1:
                 continue
             try:

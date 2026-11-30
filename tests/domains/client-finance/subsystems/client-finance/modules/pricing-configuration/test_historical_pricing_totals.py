@@ -63,9 +63,11 @@ class _Cursor:
                 self.rows = self.connection.rows
             else:
                 self.rows = []
-                for case_no in params:
+                for index, case_no in enumerate(params):
                     sources = [row for row in self.connection.births if row['case_no'] == case_no]
-                    self.rows.append({'case_no': case_no, 'source_count': min(len(sources), 2),
+                    if not sources:
+                        continue
+                    self.rows.append({'case_no': case_no, 'request_index': index, 'source_count': min(len(sources), 2),
                                       **(sources[0] if len(sources) == 1 else {})})
             return
         row = self.connection.single
