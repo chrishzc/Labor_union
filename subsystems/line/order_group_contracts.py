@@ -172,6 +172,8 @@ class LineOrderGroupAudienceNotReady(RuntimeError):
 class PaidOrderGroupTodo:
     case_no: str
     deposit_amount_ntd: int
+    settlement_identity: str | None = None
+    last_release_event_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

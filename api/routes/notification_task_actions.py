@@ -5,20 +5,22 @@ These endpoints never execute a provider or publish menus.
 """
 from typing import Annotated, Literal
 from dataclasses import asdict
+import re
 from subsystems.line.notification_handling import failure_handling
-from fastapi import APIRouter, Depends, Path, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Request
 from pydantic import BaseModel, ConfigDict, Field
-from api.dependencies.admin_auth import AdminPrincipal, require_capability, admin_actor_context, has_required_capability
+from api.dependencies.admin_auth import AdminPrincipal, require_admin, require_capability, admin_actor_context, has_required_capability
 from subsystems.line.capabilities import LineCapability
 from api.dependencies.line_deposit import get_deposit_notifications
 from api.schemas.base import BaseResponse
 from api.schemas.line_identity import CanonicalLineReviewResponse
-from api.schemas.notification_tasks import NotificationFailureDetailView
+from api.schemas.notification_tasks import NotificationFailureDetailView, NotificationSource
 from api.routes.line_deposit_payment import DepositReminderReceipt
 from api.error_contracts import typed_http_error
 from shared_kernel.identities import IdempotencyKey
 from subsystems.line.deposit_notifications import DepositNotificationConflict
 from subsystems.line.signing_reminder_dismissal import SigningReminderConflict, dismiss_signing_reminder
+from subsystems.line.reminder_dismissal import DISMISSAL_REASON, ReminderDismissalConflict, record_reminder_dismissal
 from infrastructure.mysql.line_unit_of_work import open_line_unit_of_work
 from domains.line.identities import LineDeliveryTaskId
 
@@ -34,26 +36,53 @@ class DismissCustomerBindingReminder(BaseModel):
     idempotency_key: str = Field(min_length=1, max_length=128)
 
 
-class DismissSigningReminder(BaseModel):
+class DismissReminder(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
-    source: Literal['recommendation']
-    item_id: str = Field(pattern=r'^recommendation:[1-9][0-9]{0,19}:awaiting_signing:[0-9a-f]{64}$')
+    source: NotificationSource
+    item_id: str = Field(min_length=1, max_length=128)
     idempotency_key: str = Field(min_length=1, max_length=128)
 
 
 @router.post('/reminders/dismiss')
-def dismiss_reminder(body: DismissSigningReminder,
-                     principal: AdminPrincipal = Depends(require_capability(LineCapability.MATCHING_OVERRIDE))):
-    if not has_required_capability(principal, str(LineCapability.MATCHING_READ)):
-        raise typed_http_error(403, 'forbidden', 'notification_source_forbidden',
-                               '目前帳號沒有查看此類事項的權限。', 'notification-workbench')
-    _, plan_id, _, occurrence = body.item_id.split(':')
+def dismiss_reminder(body: DismissReminder, principal: AdminPrincipal = Depends(require_admin)):
+    return _dismiss_reminder(body, principal, mobile=False)
+
+
+def _dismiss_reminder(body: DismissReminder, principal: AdminPrincipal, *, mobile: bool) -> BaseResponse[dict[str, bool]]:
+    from api.routes.notification_tasks import current_reminder_occurrence, require_reminder_manager
+
+    source = body.source
+    require_reminder_manager(principal, source, mobile=mobile)
+    actor = admin_actor_context(principal)
+    request_key = IdempotencyKey(body.idempotency_key)
+    signing = re.fullmatch(r'recommendation:([1-9][0-9]{0,19}):awaiting_signing:([0-9a-f]{64})', body.item_id)
+    customer = re.fullmatch(r'customer_binding:([1-9][0-9]{0,19}):([^\s]{1,50})', body.item_id)
     try:
-        replayed = dismiss_signing_reminder(open_line_unit_of_work, int(plan_id), occurrence,
-                                           IdempotencyKey(body.idempotency_key), admin_actor_context(principal))
-    except SigningReminderConflict as error:
+        if source == NotificationSource.RECOMMENDATION and signing:
+            replayed = dismiss_signing_reminder(open_line_unit_of_work, int(signing[1]), signing[2], request_key, actor)
+        elif source == NotificationSource.CUSTOMER_BINDING and customer:
+            return dismiss_customer_binding_reminder(
+                DismissCustomerBindingReminder(subject_reference=int(customer[1]), case_no=customer[2],
+                                               reason=DISMISSAL_REASON, idempotency_key=body.idempotency_key),
+                principal,
+            )
+        elif source != NotificationSource.CUSTOMER_BINDING and re.fullmatch(r'rd_[0-9a-f]{64}', body.item_id):
+            with open_line_unit_of_work() as unit:
+                replayed = record_reminder_dismissal(unit.receipts, unit.audit, source.value, body.item_id,
+                    request_key, actor, lambda: current_reminder_occurrence(source, body.item_id, principal))
+                if not replayed:
+                    unit.commit()
+        else:
+            raise typed_http_error(422, 'validation', 'notification_reminder_identity_invalid',
+                                   '提醒識別已失效，請重新整理待辦。', 'notification-workbench')
+    except (SigningReminderConflict, ReminderDismissalConflict) as error:
         raise typed_http_error(409, 'conflict', str(error),
                                '此提醒已更新，請重新整理待辦。', 'notification-workbench') from error
+    except HTTPException:
+        raise
+    except Exception:
+        raise typed_http_error(503, 'unavailable', 'notification_reminder_dismissal_unavailable',
+                               '目前無法確認移除結果，請以原操作重試。', 'notification-workbench', retryable=True) from None
     return BaseResponse(data={'dismissed': True, 'replayed': replayed})
 
 
@@ -61,6 +90,8 @@ def dismiss_reminder(body: DismissSigningReminder,
 def dismiss_customer_binding_reminder(body: DismissCustomerBindingReminder,
         principal=Depends(require_capability(LineCapability.IDENTITY_BINDING_MANAGE))):
     from api.dependencies.line_identity import get_line_identity_management_application
+    from api.routes.notification_tasks import require_reminder_manager
+    require_reminder_manager(principal, NotificationSource.CUSTOMER_BINDING)
     try:
         replayed = get_line_identity_management_application().dismiss_customer_binding_reminder(
             body.subject_reference, body.case_no, body.reason,
@@ -139,14 +170,14 @@ class MobileDismissCustomerBindingReminder(DismissCustomerBindingReminder, Mobil
     pass
 
 
-class MobileDismissSigningReminder(DismissSigningReminder, MobileAuth):
+class MobileDismissReminder(DismissReminder, MobileAuth):
     pass
 
 
 @mobile_router.post('/reminders/dismiss')
-def mobile_dismiss_reminder(body: MobileDismissSigningReminder):
-    principal = _mobile(body.line_id_token, LineCapability.MATCHING_OVERRIDE)
-    return dismiss_reminder(body, principal)
+def mobile_dismiss_reminder(body: MobileDismissReminder):
+    principal = _mobile(body.line_id_token, None)
+    return _dismiss_reminder(body, principal, mobile=True)
 
 
 @mobile_router.post('/customer-binding-reminder/dismiss')

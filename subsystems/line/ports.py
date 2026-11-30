@@ -702,7 +702,8 @@ class LineNotificationRuleRepositoryPort(Protocol):
     ) -> LineNotificationFailureCurrentFactReadback: ...
 
     def unresolved_delivery_task_ids(
-        self, task_ids: tuple[int, ...]
+        self, task_ids: tuple[int, ...], *,
+        dismisses_failure: Callable[[LineNotificationFailureCurrentFactReadback, int, int], bool] | None = None,
     ) -> tuple[int, ...]: ...
 
     def list_line006_recheck_targets(

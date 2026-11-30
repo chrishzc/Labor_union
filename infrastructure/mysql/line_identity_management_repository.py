@@ -53,6 +53,7 @@ class MySqlLineIdentityManagementRepository:
             from domains.orders.lifecycle import OrderLifecycleStatus
             root = 'clients t JOIN orders o ON o.client_id=t.id AND o.case_no=t.case_no'
             case_column = 'o.case_no'
+            activity_columns = 'NULL AS last_revocation_event_id,NULL AS last_reactivation_event_id'
             from infrastructure.mysql.order_notification_continuation_query_repository import notification_continuation_eligible_sql
             active = 'o.status IN (%s,%s,%s,%s) AND '+notification_continuation_eligible_sql('o')
             active += (" AND NOT EXISTS (SELECT 1 FROM line_command_receipts dismissed "
@@ -63,6 +64,14 @@ class MySqlLineIdentityManagementRepository:
             root, case_column, parameters = 'staff t', 'NULL', []
             active = ("t.status='active' AND NOT EXISTS (SELECT 1 FROM staff_lifecycle_states lifecycle "
                       "WHERE lifecycle.staff_id=t.id AND lifecycle.lifecycle_state<>'active')")
+            activity_columns = (
+                "(SELECT MAX(event.id) FROM line_identity_role_binding_events event "
+                "WHERE event.subject_type='staff' AND event.action='revoked' "
+                "AND event.subject_reference=CAST(t.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci) "
+                "AS last_revocation_event_id,"
+                "(SELECT MAX(lifecycle.id) FROM staff_lifecycle_events lifecycle "
+                "WHERE lifecycle.staff_id=t.id AND lifecycle.event_type='reactivated') AS last_reactivation_event_id"
+            )
         else:
             raise ValueError('line_binding_reminder_role_invalid')
         where = (active + " AND (t.line_user_id IS NULL OR t.line_user_id='') "
@@ -73,11 +82,12 @@ class MySqlLineIdentityManagementRepository:
         with self._connection.cursor() as cursor:
             cursor.execute(f'SELECT COUNT(*) AS total FROM {root} WHERE {where}', tuple(parameters))
             total = int(cursor.fetchone()['total'])
-            cursor.execute(f'SELECT t.id AS subject_reference,t.name AS subject_name,t.phone,{case_column} AS case_no '
+            cursor.execute(f'SELECT t.id AS subject_reference,t.name AS subject_name,t.phone,{case_column} AS case_no,{activity_columns} '
                 f'FROM {root} WHERE {where} ORDER BY t.id LIMIT %s OFFSET %s',
                 (*parameters, query.page_size, (query.page - 1) * query.page_size))
             items = tuple(LineIdentityBindingReminder(str(r['subject_reference']), str(r['subject_name'] or ''),
-                r['phone'] or None, r['case_no']) for r in cursor.fetchall())
+                r['phone'] or None, r['case_no'], r['last_revocation_event_id'], r['last_reactivation_event_id'])
+                for r in cursor.fetchall())
         return LineIdentityBindingReminderPage(items, total)
 
     def lock_customer_reminder_subject(self, subject_reference: int, case_no: str) -> bool:

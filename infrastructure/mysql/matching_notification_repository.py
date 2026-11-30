@@ -595,6 +595,8 @@ class MySqlMatchingNotificationRepository:
             ticket_id=None,
             failure_reason=None if row["decision"] == "accepted" else row["response_failure"],
             signing_reminder_occurrence=(row["signing_reminder_occurrence"] if row["decision"] == "accepted" else None),
+            notification_occurrence=(f"{row['decision_event_id'] or ''}:"
+                                     f"{row['response_failure_event_id'] or ''}:{row['sent_at_utc'] or ''}"),
         ) for row in rows)
 
     def lock_recommendation_plan(self, plan_id: int) -> None:
@@ -1139,7 +1141,8 @@ __all__ = ["MySqlMatchingNotificationRepository"]
 
 _CUSTOMER_FOLLOWUPS_SOURCE_SQL = f"""FROM (
 SELECT p.id AS plan_id,p.case_no,
-(SELECT CASE WHEN inbox.processing_status='terminal_failed' THEN
+CASE WHEN inbox.processing_status='terminal_failed' THEN inbox.id END AS response_failure_event_id,
+CASE WHEN inbox.processing_status='terminal_failed' THEN
   CASE WHEN inbox.error_message IN ('automatic_waiting_deposit_occupancy_conflict','正式方案中的月嫂目前檔期已有衝突，請重新確認。')
        THEN '月嫂檔期已被占用，請核對衝突及推薦方案。'
        WHEN inbox.error_message LIKE '正式方案中的月嫂目前檔期已有衝突：%%'
@@ -1149,17 +1152,9 @@ SELECT p.id AS plan_id,p.case_no,
        THEN inbox.error_message
        WHEN inbox.error_message='客戶確認內容已變更，請重新寄送後再請客戶確認。'
        THEN inbox.error_message
-       ELSE '客戶回覆未能完成處理，請核對案件與收件紀錄。' END END
-FROM matching_line_interactions interaction
-JOIN line_inbox_events inbox ON inbox.source_user_id=interaction.recipient_line_user_id
-AND inbox.event_type='postback'
-AND (JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$._webhook_receipt.matching_accepted_token_sha256'))=interaction.token_hash
-OR (JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$.postback.data')) REGEXP '^matching:[A-Za-z0-9_-]+:accepted$'
-AND SHA2(SUBSTRING_INDEX(SUBSTRING_INDEX(JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$.postback.data')),':',2),':',-1),256)=interaction.token_hash))
-WHERE interaction.plan_id=p.id AND interaction.action_scope='customer_decision'
-AND interaction.interaction_status<>'revoked'
-ORDER BY inbox.id DESC LIMIT 1) AS response_failure,
+       ELSE '客戶回覆未能完成處理，請核對案件與收件紀錄。' END END AS response_failure,
 COALESCE(latest_decision.response_value,'pending') AS decision,
+latest_decision.id AS decision_event_id,
 SHA2(CONCAT(p.id, ':', latest_decision.id, ':', COALESCE(orders.contract_identity,'')),256) AS signing_reminder_occurrence,
 (SELECT MAX(task.sent_at_utc) FROM matching_notification_intents i
 JOIN line_delivery_tasks task ON task.id=i.delivery_task_id
@@ -1172,6 +1167,16 @@ FROM caregiver_matching_plans p JOIN orders ON orders.case_no=p.case_no
 LEFT JOIN matching_response_events latest_decision ON latest_decision.id=(
 SELECT r.id FROM matching_response_events r WHERE r.plan_id=p.id AND r.response_type='customer_decision'
 ORDER BY r.occurred_at_utc DESC,r.id DESC LIMIT 1)
+LEFT JOIN line_inbox_events inbox ON inbox.id=(
+SELECT matched.id FROM matching_line_interactions interaction
+JOIN line_inbox_events matched ON matched.source_user_id=interaction.recipient_line_user_id
+AND matched.event_type='postback'
+AND (JSON_UNQUOTE(JSON_EXTRACT(matched.payload_snapshot,'$._webhook_receipt.matching_accepted_token_sha256'))=interaction.token_hash
+OR (JSON_UNQUOTE(JSON_EXTRACT(matched.payload_snapshot,'$.postback.data')) REGEXP '^matching:[A-Za-z0-9_-]+:accepted$'
+AND SHA2(SUBSTRING_INDEX(SUBSTRING_INDEX(JSON_UNQUOTE(JSON_EXTRACT(matched.payload_snapshot,'$.postback.data')),':',2),':',-1),256)=interaction.token_hash))
+WHERE interaction.plan_id=p.id AND interaction.action_scope='customer_decision'
+AND interaction.interaction_status<>'revoked'
+ORDER BY matched.id DESC LIMIT 1)
 WHERE p.is_active=1 AND p.status IN ('proposed','accepted')
 AND orders.status IN ('洽談中','訂單成立')
 ) followup WHERE ((response_failure IS NOT NULL AND decision IN ('pending','contact_requested'))
