@@ -6,6 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 import os
 import json
+import re
 from uuid import uuid4
 from typing import Any
 from dataclasses import dataclass
@@ -4803,7 +4804,10 @@ def _current_financial_explain(
         visit(plan)
         assert probes, plan
         assert all(probe['access_type'] in ('const', 'eq_ref', 'ref', 'range', 'system') for probe in probes), plan
-        assert not any('Table scan on ' + str(probe['table_name']) in text_plan for probe in probes), text_plan
+        assert not any(
+            re.search(r'Table scan on ' + re.escape(str(probe['table_name'])) + r'(?=\s|$)', text_plan)
+            for probe in probes
+        ), text_plan
 
 
 def test_historical_accounting_current_financial_days_hundred_and_source_work_mysql(database: str) -> None:
