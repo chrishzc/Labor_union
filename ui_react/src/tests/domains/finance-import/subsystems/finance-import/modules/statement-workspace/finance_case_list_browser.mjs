@@ -35,6 +35,8 @@ let browser;
 let completed = false;
 const staleOnly = process.env.FINANCE_BROWSER_MODE === 'stale';
 const reminderPath = '/api/v1/line/payment-overdue-reminders/cases/';
+const listPath = '/api/v1/finance-import/accounting/case-list';
+const usesList = process.env.FINANCE_SIDE === 'candidate';
 const batchPath = `${reminderPath}batch`;
 const usesBatch = process.env.FINANCE_SIDE === 'candidate';
 const batchRequest = z.object({ case_nos: z.array(z.string()).min(1).max(100) });
@@ -42,7 +44,42 @@ const noticeDeniedPath = `${reminderPath}SYN-0004`;
 const accountingDeniedPath = '/api/v1/finance-import/cases/SYN-0002/accounting';
 const staleOracle = { status: 'not_run', failure: null, observations: [] };
 
-function syntheticReply(url, fixture, accounting, notices) {
+function listReply(url, orders, timelines, accounting, denied) {
+  const query = url.searchParams.get('query_text') ?? '';
+  const stage = url.searchParams.get('stage');
+  const timing = url.searchParams.get('timing');
+  const cursor = url.searchParams.get('after_case_no');
+  const limit = Number(url.searchParams.get('page_size'));
+  const ongoing = url.searchParams.get('sub_tab') === 'ongoing';
+  const byId = new Map(timelines.map(row => [row.case_no, Number(row.current_core_stage_ordinal ?? 0)]));
+  const matching = [];
+  let unresolved = 0;
+  let unknown = 0;
+  for (const order of orders) {
+    if (query && ![order.case_no, order.client_name, order.staff_name ?? ''].some(value => value.includes(query))) continue;
+    const ordinal = byId.get(order.case_no);
+    if (ordinal === undefined) unknown++;
+    const eligible = (ordinal ?? 0) >= 8;
+    const failed = eligible && denied.has(`/api/v1/finance-import/cases/${order.case_no}/accounting`);
+    const source = eligible && !failed ? accounting.get(order.case_no) : undefined;
+    if (failed) unresolved++;
+    if (ongoing && (!eligible || source?.ongoing_completed)) continue;
+    const progress = source?.collection_progress;
+    if (stage && stage !== progress?.stage) continue;
+    const future = Boolean(progress?.sources_complete && progress.due_date && progress.due_date > '2026-11-28' && progress.stage !== 'scheme');
+    if (timing === 'future' && (!future || source?.ongoing_completed)) continue;
+    if (timing === 'action' && (future || source?.ongoing_completed)) continue;
+    matching.push({ order, accounting_read_failed: failed, accounting: source ? {
+      case_total_ntd: source.case_total_ntd ?? null, collection_progress: progress, ongoing_completed: source.ongoing_completed,
+    } : null });
+  }
+  const above = matching.filter(item => !cursor || item.order.case_no > cursor);
+  const items = above.slice(0, limit);
+  return { items, total_count: matching.length, unknown_timeline_count: unknown, unresolved_accounting_count: unresolved,
+    next_cursor: above.length > limit ? items.at(-1)?.order.case_no ?? null : null };
+}
+function syntheticReply(url, fixture, accounting, notices, denied) {
+  if (url.pathname === listPath) return listReply(url, fixture.orders, fixture.timelines, accounting, denied);
   const cursor = url.searchParams.get('after_case_no');
   function page(items) {
     const selected = items.filter(item => !cursor || item.case_no > cursor).slice(0, 13);
@@ -98,7 +135,7 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
             ? { status: 'error', case_no, error_code: 'reminder_read_failed' }
             : { status: 'success', case_no, notices: notices.get(case_no) };
         })
-        : syntheticReply(url, fixture, accounting, notices);
+        : syntheticReply(url, fixture, accounting, notices, denied);
       const payload = status === 200 ? { success: true, message: 'Synthetic only', error: null, data: responseData } : { detail: 'Synthetic denied' };
       trace.status = status;
       await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(payload) });
@@ -148,15 +185,18 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
       if (!(await next.count()) || await next.isDisabled()) break;
       assert(current.length > 0, 'An enabled next page must advance from nonempty rows');
       await next.click();
+      await settled();
       await page.waitForFunction(prior => JSON.stringify(Array.from(document.querySelectorAll('[data-accounting-case]')).map(row => row.getAttribute('data-accounting-case'))) !== JSON.stringify(prior), ids);
     }
     for (const ids of pages.slice(0, -1).reverse()) {
       assert(await previous.isEnabled(), 'Previous page must restore each visited page');
       await previous.click();
+      await settled();
       await page.waitForFunction(expected => JSON.stringify(Array.from(document.querySelectorAll('[data-accounting-case]')).map(row => row.getAttribute('data-accounting-case'))) === JSON.stringify(expected), ids);
     }
     if (await previous.count()) assert(await previous.isDisabled(), 'Traversal restores the first page');
-    assert.equal(traces.length, requestCount, 'Local page traversal makes no source requests');
+    if (usesList) assert.equal(traces.slice(requestCount).filter(trace => trace.path.startsWith(listPath)).length, 2 * (pages.length - 1));
+    else assert.equal(traces.length, requestCount, 'Local page traversal makes no source requests');
     assert.equal(active, 0);
     return collected;
   }
@@ -191,19 +231,26 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
       return { firstRowMs: window.financeTiming.firstRowMs, completeMs: performance.now() - window.financeTiming.start };
     });
     assert(timing.firstRowMs >= 0, 'First complete correct row must be observed');
+    const initialTrace = structuredClone(traces);
     assert.deepEqual(await allPageRows(), expected);
     const expectedCases = fixture.orders.slice(1).map(order => order.case_no).sort();
-    const reminderRequests = traces.filter(trace => trace.path.startsWith(reminderPath));
-    if (usesBatch) {
+    const reminderRequests = initialTrace.filter(trace => trace.path.startsWith(reminderPath));
+    if (usesList) {
+      const nonReminder = initialTrace.filter(trace => !trace.path.startsWith(reminderPath));
+      assert.equal(nonReminder.length, 1);
+      assert(nonReminder[0].path.startsWith(listPath));
+      assert.equal(reminderRequests.length, 1);
+      assert.deepEqual(reminderRequests[0].caseNos, expected.slice(0, 20).filter(row => row.actions.includes('發出提醒')).map(row => row.caseNo));
+    } else if (usesBatch) {
       assert.equal(reminderRequests.length, Math.ceil(expectedCases.length / 100));
       assert(reminderRequests.every(trace => trace.path === batchPath));
       assert.deepEqual(reminderRequests.flatMap(trace => trace.caseNos).sort(), expectedCases);
     } else {
       assert.deepEqual(reminderRequests.map(trace => trace.path).sort(), expectedCases.map(caseNo => `${reminderPath}${caseNo}`));
     }
-    assert.equal(traces.length - reminderRequests.length, 2 * Math.ceil(fixture.size / 13) + expectedCases.length, 'Consume every synthetic summary/timeline page and eligible accounting response');
+    if (!usesList) assert.equal(initialTrace.length - reminderRequests.length, 2 * Math.ceil(fixture.size / 13) + expectedCases.length, 'Consume every synthetic summary/timeline page and eligible accounting response');
     assert(traces.every(trace => trace.outcome === 'success' && trace.ended >= trace.started));
-    measurements.push({ scenario: phase, size: fixture.size, ...timing, requests: traces.length, success: traces.filter(trace => trace.outcome === 'success').length, failures: traces.filter(trace => trace.outcome === 'failure').length, maxConcurrent, trace: structuredClone(traces) });
+    measurements.push({ scenario: phase, size: fixture.size, ...timing, requests: initialTrace.length, traversalRequests: traces.length - initialTrace.length, success: initialTrace.filter(trace => trace.outcome === 'success').length, failures: initialTrace.filter(trace => trace.outcome === 'failure').length, maxConcurrent, trace: initialTrace });
   }
   return { page, context, rows, settled, measure, accounting, notices, denied, traces, errors, hold: path => {
     let release;
@@ -243,7 +290,8 @@ async function verifyStaleRefresh(source) {
     assert(oldFast && oldSlow);
     current.accounting.set(fast, { ...oldFast, staff_receivable_ntd: 76544, case_total_ntd: 76544 });
     current.accounting.set(slow, { ...oldSlow, staff_receivable_ntd: 65432, case_total_ntd: 65432 });
-    for (const id of [fast, slow]) {
+    if (usesList) releases.push(current.hold(listPath));
+    else for (const id of [fast, slow]) {
       releases.push(current.hold(`/api/v1/finance-import/cases/${id}/accounting`));
       if (!usesBatch) releases.push(current.hold(`${reminderPath}${id}`));
     }
@@ -259,6 +307,23 @@ async function verifyStaleRefresh(source) {
     await current.page.waitForFunction(() => document.querySelector('button.finance-btn-primary')?.disabled);
     await check(fast, true, 'before-fast');
     await check(slow, true, 'before-fast');
+    if (usesList) {
+      if (staleOracle.observations.some(row => !row.visible || !row.description.includes(staleText))) throw new Error('STALE_ROW_MARK_MISSING');
+      assert.equal(await current.page.getByRole('button', { name: '發出提醒', exact: true }).count(), 0, 'Stale data must not authorize sending');
+      releases[0]();
+      await current.settled();
+      await check(fast, false, 'complete');
+      await check(slow, false, 'complete');
+      assert(staleOracle.observations.filter(row => row.phase === 'complete').every(row => !row.visible && !row.description.includes(staleText)));
+      assert.equal((await current.rows()).find(row => row.caseNo === fast)?.amount, 'NT$ 76,544');
+      assert.equal((await current.rows()).find(row => row.caseNo === slow)?.amount, 'NT$ 65,432');
+      assert.equal(await current.page.evaluate(() => {
+        window.financeSettledObserver.disconnect();
+        return window.financeSettledFlash;
+      }), false, 'Settled case must never transiently appear');
+      staleOracle.status = 'passed';
+      return;
+    }
     const perCaseGates = usesBatch ? 1 : 2;
     for (const release of releases.slice(0, perCaseGates)) release();
     await current.page.locator(`[data-accounting-case="${fast}"]`).getByText('NT$ 76,544', { exact: true }).waitFor();
@@ -333,13 +398,17 @@ window.financeRefresh=()=>{revision++;render();};
       await current.measure('manual-refresh', fixture.expectedRefreshRows);
       if (fixture.size === 16) {
         await current.page.getByRole('tab', { name: '所有案件', exact: true }).click();
+        await current.settled();
         assert.equal((await current.rows()).length, 16);
         await current.page.getByLabel('目前階段', { exact: true }).selectOption('second');
+        await current.settled();
         assert.deepEqual((await current.rows()).map(row => row.caseNo), ['SYN-0002', 'SYN-0006', 'SYN-0010', 'SYN-0014']);
         await current.page.getByLabel('時效篩選', { exact: true }).selectOption('future');
+        await current.settled();
         assert.deepEqual((await current.rows()).map(row => row.caseNo), ['SYN-0006']);
         await current.page.getByLabel('目前階段', { exact: true }).selectOption('all');
         await current.page.getByLabel('時效篩選', { exact: true }).selectOption('all');
+        await current.settled();
         await current.page.getByPlaceholder('案件編號、客戶或月嫂').fill('SYN-0004');
         await current.page.getByRole('button', { name: '查詢案件', exact: true }).click();
         await current.settled();
@@ -380,7 +449,7 @@ window.financeRefresh=()=>{revision++;render();};
     } finally { await totals.context.close(); }
   }
   for (const mode of ['individual-denied', 'list-denied', 'no-token', 'refresh-accounting-denied', 'refresh-notice-denied']) {
-    const denied = new Set(mode === 'individual-denied' ? [accountingDeniedPath, noticeDeniedPath] : mode === 'list-denied' ? ['/api/v1/orders/summaries'] : []);
+    const denied = new Set(mode === 'individual-denied' ? [accountingDeniedPath, noticeDeniedPath] : mode === 'list-denied' ? [usesList ? listPath : '/api/v1/orders/summaries'] : []);
     const current = await scenario(small, { denied });
     try {
       await current.mount({ drainVisibleError: true });
@@ -404,7 +473,7 @@ window.financeRefresh=()=>{revision++;render();};
         assert(!accounting.actions.includes('發出提醒'));
         assert(!notice.actions.includes('發出提醒'));
         assert.deepEqual(current.traces.filter(trace => trace.outcome === 'failure').map(trace => trace.path).sort(),
-          [accountingDeniedPath, ...(usesBatch ? [] : [noticeDeniedPath])].sort());
+          [...(usesList ? [] : [accountingDeniedPath]), ...(usesBatch ? [] : [noticeDeniedPath])].sort());
       } else if (mode.startsWith('refresh-')) {
         const accountingDenied = mode === 'refresh-accounting-denied';
         const caseNo = accountingDenied ? 'SYN-0002' : 'SYN-0004';
@@ -415,7 +484,7 @@ window.financeRefresh=()=>{revision++;render();};
         assert(!row.status.includes('尚無成功通知紀錄'));
         if (accountingDenied) assert.notEqual(row.amount, small.expectedRows.find(row => row.caseNo === caseNo)?.amount);
         assert.deepEqual(current.traces.filter(trace => trace.outcome === 'failure').map(trace => trace.path),
-          accountingDenied ? [accountingDeniedPath] : usesBatch ? [] : [noticeDeniedPath]);
+          accountingDenied && !usesList ? [accountingDeniedPath] : usesBatch ? [] : [noticeDeniedPath]);
       } else {
         assert.equal(await current.page.getByRole('alert').count(), 1);
         assert.equal((await current.rows()).length, 0);

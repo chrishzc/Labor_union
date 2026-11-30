@@ -113,7 +113,7 @@ class FakeAccountingCursor:
             self._result = [row for row in self.allocations if row["case_no"] in requested_cases]
         elif "FROM client_receipt_overage_dispositions d" in sql:
             self._result = [row for row in self.overages[:1] if row["case_no"] in requested_cases]
-        elif "SELECT recovery.refund_obligation_identity" in sql:
+        elif "FROM client_over_refund_recoveries recovery" in sql:
             self._result = [row for row in self.overages[1:] if row["case_no"] in requested_cases]
         elif "SELECT r.*,e.after_amount_ntd original" in sql:
             self._result = []
