@@ -1,7 +1,9 @@
+from dataclasses import replace
 from datetime import date
 from types import SimpleNamespace
 
 import pytest
+from domains.orders.lifecycle import OrderLifecycleStatus
 import infrastructure.mysql.payroll_rebuild_repository as mysql_rebuild
 
 from domains.payroll.calculation import (
@@ -19,6 +21,8 @@ from shared_kernel.identities import (
 )
 from shared_kernel.money import MoneyNTD
 from subsystems.payroll.rebuild_workflow import (
+    CompletedPayrollBackfillResult,
+    ExistingServicePayOwner,
     ExistingStaffObligation,
     PayrollRebuildError,
     PayrollRebuildFacts,
@@ -111,6 +115,74 @@ def test_zero_service_termination_blocks_rebuild_and_automatic_sync_preserves_ob
     ) == facts.staff_payment_due_date
     assert repository.persisted == []
     assert repository.facts.existing_obligations == (existing,)
+    assert not uow.committed
+
+
+def test_completed_payroll_backfill_only_creates_the_missing_owner_and_leaves_paid_owner():
+    paid = ExistingStaffObligation("assignment:8", "paid:8", MoneyNTD(2400), True, date(2026, 9, 15))
+    other = OfficialAssignmentServiceFacts("assignment:9", 18, (date(2026, 8, 2),))
+    original = _facts((paid,), due_date=None)
+    facts = replace(
+        original,
+        order_status=OrderLifecycleStatus.COMPLETED,
+        service_facts=(*original.service_facts, other),
+        rate_snapshots=(*original.rate_snapshots, rate_snapshot("assignment:9", "policy-1", PayrollPolicyKind.CITIZEN)),
+        terms=PayrollTerms(2, 8, MoneyNTD(1000)),
+    )
+    repository, uow = _Repository(facts), _UnitOfWork()
+    workflow = PayrollRebuildWorkflow(repository, lambda: uow)
+    actor = ActorContext("system:backfill")
+    key = IdempotencyKey("payroll-backfill-test")
+    correlation = CorrelationId("payroll-backfill-test")
+    existing = (ExistingServicePayOwner(8, 17, False),)
+
+    result = workflow.backfill_completed_in_unit_of_work(
+        facts, existing, actor=actor, key=key, correlation_id=correlation,
+        assignment_id=None, staff_id=18,
+    )
+
+    assert result == CompletedPayrollBackfillResult("created", created_assignment_ids=(9,))
+    persistence, = repository.persisted
+    action, = persistence.preview.actions
+    assert persistence.created_assignments_only
+    assert action.action is StaffObligationActionKind.CREATE
+    assert action.assignment_identity == "assignment:9"
+    assert action.after_amount == MoneyNTD(2900)
+    assert action.due_date is None
+    assert not uow.committed
+
+    result = workflow.backfill_completed_in_unit_of_work(
+        facts, (*existing, ExistingServicePayOwner(9, 18, False)),
+        actor=actor, key=key, correlation_id=correlation, assignment_id=9, staff_id=18,
+    )
+    assert result == CompletedPayrollBackfillResult("unchanged")
+    assert len(repository.persisted) == 1
+
+
+@pytest.mark.parametrize(("status", "rates_present", "existing", "staff_id", "reason"), [
+    (OrderLifecycleStatus.ESTABLISHED_UNSERVED, True, (), 17, "payroll_backfill_order_not_completed"),
+    (OrderLifecycleStatus.COMPLETED, True, (ExistingServicePayOwner(8, 17, True),), 17,
+     "payroll_backfill_original_obligation_conflict"),
+    (OrderLifecycleStatus.COMPLETED, True, (ExistingServicePayOwner(8, 18, False),), 17,
+     "payroll_backfill_original_obligation_conflict"),
+    (OrderLifecycleStatus.COMPLETED, True, (ExistingServicePayOwner(99, 17, False),), 17,
+     "payroll_backfill_original_obligation_conflict"),
+    (OrderLifecycleStatus.COMPLETED, False, (), 17, "payroll_rate_policy_not_found"),
+    (OrderLifecycleStatus.COMPLETED, True, (), 99, "payroll_backfill_assignment_unconfirmed"),
+])
+def test_payroll_backfill_leaves_unsafe_or_unproven_service_untouched(status, rates_present, existing, staff_id, reason):
+    original = _facts()
+    facts = replace(original, order_status=status, rate_snapshots=original.rate_snapshots if rates_present else ())
+    repository, uow = _Repository(facts), _UnitOfWork()
+
+    result = PayrollRebuildWorkflow(repository, lambda: uow).backfill_completed_in_unit_of_work(
+        facts, existing,
+        actor=ActorContext("system:backfill"), key=IdempotencyKey("payroll-backfill-refusal"),
+        correlation_id=CorrelationId("payroll-backfill-refusal"), assignment_id=None, staff_id=staff_id,
+    )
+
+    assert result == CompletedPayrollBackfillResult("skipped", reason)
+    assert not repository.persisted
     assert not uow.committed
 
 

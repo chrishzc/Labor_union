@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+
+_CaseCursor = Annotated[str, StringConstraints(min_length=1, max_length=50, strip_whitespace=True)]
 
 
 class WorkerRuntimeIdentity(BaseModel):
@@ -23,6 +27,32 @@ class DurableWorkerCycleRequest(BaseModel):
     lease_seconds: int = Field(default=60, ge=5, le=3600)
     retry_delay_seconds: int = Field(default=15, ge=1, le=3600)
     check_only: bool = False
+
+
+class CompletedPayrollBackfillPageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    runtime_identity: WorkerRuntimeIdentity
+    sweep_id: UUID
+    after_case_no: _CaseCursor | None = None
+    through_case_no: _CaseCursor | None = None
+    page_size: int = Field(default=20, strict=True, ge=1, le=100)
+
+
+class CompletedPayrollBackfillJobView(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    case_no: str
+    job_id: str
+    replayed: bool
+
+
+class CompletedPayrollBackfillPageView(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    sweep_id: UUID
+    jobs: tuple[CompletedPayrollBackfillJobView, ...]
+    next_after_case_no: str | None
 
 
 class WorkerCycleRequest(BaseModel):

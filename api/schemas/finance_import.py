@@ -719,6 +719,7 @@ class PendingFinanceReconciliationView(_StrictModel):
     reconciled_count: int = Field(ge=0)
     existing_count: int = Field(ge=0)
     pending_count: int = Field(ge=0)
+    payroll_backfilled_count: int = Field(default=0, ge=0)
 
 
 class FinanceImportBatchReceiptView(_StrictModel):

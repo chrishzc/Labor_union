@@ -439,7 +439,10 @@ export function FinanceBankReconciliationWorkspace({
     setRematch({ kind: 'loading' });
     try {
       const result = await financeImportMutationClient.reconcilePending();
-      setRematch({ kind: 'ready', data: `已查核 ${result.checked_count} 筆，核銷 ${result.reconciled_count} 筆，仍待核對 ${result.pending_count} 筆。` });
+      const backfilled = result.payroll_backfilled_count
+        ? `已補建 ${result.payroll_backfilled_count} 筆月嫂應付。`
+        : '';
+      setRematch({ kind: 'ready', data: `已查核 ${result.checked_count} 筆，核銷 ${result.reconciled_count} 筆，仍待核對 ${result.pending_count} 筆。${backfilled}` });
     } catch {
       setRematch({ kind: 'error', message: '無法確認批次核銷結果，請查核明細後再試。' });
     } finally {

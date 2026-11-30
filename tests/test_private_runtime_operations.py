@@ -9,6 +9,7 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 from fastapi import FastAPI
@@ -191,6 +192,75 @@ def test_durable_endpoint_delegates_one_complete_cycle(monkeypatch) -> None:
     assert runtime.service_name == "durable-job-worker"
     assert runtime.process_id == 321
     assert runtime.hostname == "worker-host"
+
+
+def test_completed_payroll_backfill_page_requires_durable_worker_and_dispatches_only_requested_page(monkeypatch) -> None:
+    from subsystems.payroll.completed_backfill_jobs import CompletedBackfillJob, CompletedBackfillPage
+
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("INTERNAL_SERVICE_SHARED_KEY", LOCAL_KEY)
+    sweep_id = UUID(int=467)
+    calls = []
+
+    def enqueue(sweep, *, after_case_no, through_case_no, page_size):
+        calls.append((sweep, after_case_no, through_case_no, page_size))
+        return CompletedBackfillPage(sweep, (CompletedBackfillJob("CASE-002", "job-2", False),), "CASE-002")
+
+    monkeypatch.setattr(private_operations, "enqueue_completed_payroll_backfill_page", enqueue)
+    client = _client()
+    path = "/internal/v1/runtime/durable-jobs/completed-payroll-backfill-page"
+    body = {
+        "runtime_identity": _runtime_identity(), "sweep_id": str(sweep_id),
+        "after_case_no": "CASE-001", "through_case_no": "CASE-030", "page_size": 1,
+    }
+    assert client.post(path, json=body, headers={**LOCAL_HEADERS, "X-Internal-Service-Name": "line-worker"}).status_code == 403
+    assert client.post(path, json={**body, "runtime_identity": _runtime_identity("line-worker")}, headers=LOCAL_HEADERS).status_code == 403
+    assert client.post(path, json={**body, "page_size": 101}, headers=LOCAL_HEADERS).status_code == 422
+    assert not calls
+
+    response = client.post(path, json=body, headers=LOCAL_HEADERS)
+    assert response.status_code == 200
+    assert calls == [(sweep_id, "CASE-001", "CASE-030", 1)]
+    assert response.json()["data"] == {
+        "sweep_id": str(sweep_id),
+        "jobs": [{"case_no": "CASE-002", "job_id": "job-2", "replayed": False}],
+        "next_after_case_no": "CASE-002",
+    }
+
+
+def test_durable_worker_cli_enqueues_one_backfill_page_without_running_cycle(monkeypatch, capsys) -> None:
+    import json
+    import sys
+
+    from scripts import run_durable_job_worker
+
+    sweep_id = str(UUID(int=467))
+    path = "scripts/run_durable_job_worker.py"
+    monkeypatch.setattr(sys, "argv", [
+        path, "--completed-payroll-backfill-sweep", sweep_id,
+        "--backfill-after-case-no", "CASE-001", "--backfill-through-case-no", "CASE-005",
+        "--backfill-page-size", "2",
+    ])
+    events = []
+    monkeypatch.setattr(run_durable_job_worker, "discard_database_credentials", lambda: events.append("discard"))
+
+    class Client:
+        def __init__(self, service_name):
+            assert events == ["discard"]
+            assert service_name == "durable-job-worker"
+
+        def enqueue_completed_payroll_backfill(self, payload):
+            assert payload.pop("runtime_identity")["service_name"] == "durable-job-worker"
+            assert payload == {
+                "sweep_id": sweep_id, "after_case_no": "CASE-001", "through_case_no": "CASE-005", "page_size": 2,
+            }
+            events.append("enqueue")
+            return {"sweep_id": sweep_id, "jobs": [], "next_after_case_no": None}
+
+    monkeypatch.setattr(run_durable_job_worker, "PrivateOperationsClient", Client)
+    assert run_durable_job_worker.main() == 0
+    assert events == ["discard", "enqueue"]
+    assert json.loads(capsys.readouterr().out)["sweep_id"] == sweep_id
 
 
 def test_durable_composition_delegates_heartbeat_to_typed_application_after_worker(monkeypatch) -> None:
@@ -669,6 +739,7 @@ def test_worker_once_returns_failure_for_retryable_error(monkeypatch, module_nam
 class _OnceArguments:
     once = True
     check = False
+    completed_payroll_backfill_sweep = None
     worker_id = "worker-1"
     poll_seconds = 0
     lease_seconds = 60

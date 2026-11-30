@@ -161,6 +161,9 @@ class PrivateOperationsClient:
     def run_durable_cycle(self, payload: dict[str, Any]) -> int:
         return int(self._post("/internal/v1/runtime/durable-jobs/run-once", payload)["processed"])
 
+    def enqueue_completed_payroll_backfill(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._post("/internal/v1/runtime/durable-jobs/completed-payroll-backfill-page", payload)
+
     def run_line_cycle(self, payload: dict[str, Any]) -> int:
         return int(self._post("/internal/v1/runtime/line/run-once", payload)["processed"])
 

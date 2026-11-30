@@ -6,10 +6,12 @@ from decimal import Decimal
 import pytest
 
 from domains.staff_payables.subsidy_handoff import SubsidyPayableHandoff
+from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from subsystems.payroll.historical_baseline_obligation_sync import (
     HistoricalFundingSchedule,
     _funding_schedule,
     synchronize_historical_payroll,
+    synchronize_missing_completed_payroll,
 )
 
 
@@ -95,6 +97,49 @@ class ReadOnlyConnection:
 
     def fetchall(self):
         return next(self.results)
+
+
+
+def test_historical_backfill_preserves_existing_unpaid_root_and_selects_only_missing_owner(monkeypatch):
+    from subsystems.payroll import historical_baseline_obligation_sync as historical
+    from subsystems.payroll.rebuild_workflow import (
+        CompletedPayrollBackfillResult,
+        ExistingServicePayOwner,
+        StaffObligationActionKind,
+    )
+
+    assignments = (
+        {**_ASSIGNMENT, "item_service_days": 2},
+        {**_ASSIGNMENT, "id": 18, "staff_id": 4, "item_service_days": 3},
+    )
+    connection = ReadOnlyConnection(
+        {"status": _ORDER["status"]}, _ORDER, None, assignments, (_UNPAID,),
+    )
+    persisted = []
+    monkeypatch.setattr(historical, "lock_service_pay_owners", lambda *_: (ExistingServicePayOwner(17, 3, False),))
+    monkeypatch.setattr(historical, "_load_adjustments", lambda *_: ())
+    monkeypatch.setattr(
+        historical, "_funding_schedule",
+        lambda *_, **__: HistoricalFundingSchedule(None, pending_reason="historical_payroll_funding_unknown"),
+    )
+    monkeypatch.setattr(historical, "_persist_historical_batch", lambda *_, **values: persisted.append(values))
+
+    result = synchronize_missing_completed_payroll(
+        connection, "CASE-1", actor=ActorContext("system:backfill"),
+        key=IdempotencyKey("historical-missing"), correlation_id=CorrelationId("historical-missing"),
+        staff_id=4,
+    )
+
+    assert result == CompletedPayrollBackfillResult("created", created_assignment_ids=(18,))
+    saved, = persisted
+    action, = saved["actions"]
+    assert action.assignment_identity == "assignment:18"
+    assert action.action is StaffObligationActionKind.CREATE
+    assert action.after_amount.amount == 7200
+    assert action.due_date is None
+    assert saved["case_due_date"] is None
+    assert saved["installments"] == ()
+    assert connection.selects[0][0].endswith("FOR UPDATE")
 
 
 def _availability_source(**values):
