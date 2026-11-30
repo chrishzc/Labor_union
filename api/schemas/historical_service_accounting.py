@@ -98,7 +98,7 @@ class HistoricalServiceAccountingQueryView(BaseModel):
     contractual_floor_fee_ntd: int
     client_identity_status: str
     assignments: list[HistoricalServiceAccountingAssignmentView]
-    accounting_pending: list[str] | None = None
+    accounting_pending: list[str] = Field(default_factory=list)
 
 
 class HistoricalServiceDaysAllocationView(BaseModel):
