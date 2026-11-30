@@ -7,6 +7,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { sessionClient } from '../api/auth/session_client';
+import { notifyCaseAccountingChanged } from '../api/shared/case_accounting_changes';
 import type { SubsidyReportPreview } from '../api/reports/subsidy_report_query_schemas';
 import { SUBSIDY_REPORT_RESPONSE } from './fixtures/reports/subsidy_report_query_contract_fixtures';
 import { WEEKLY_OPERATIONS_REPORT } from './fixtures/reports/weekly_operations_report_contract_fixtures';
@@ -269,9 +270,31 @@ describe('Reports #reports cross-owner entry static subgate', () => {
     expect(document.querySelector('[data-control-id="reports.export.annual-xlsx"]')).toBeEnabled();
     expect(screen.queryByText(/未開放|後端尚未提供/)).not.toBeInTheDocument();
 
+    fireEvent.change(screen.getByLabelText('報表範圍'), { target: { value: 'quarterly' } });
+    await screen.findByRole('table', { name: '一般市民季度補助明細' });
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText('報表範圍'), { target: { value: 'annual' } });
+    });
+    expect(screen.getByRole('table', { name: '一般市民年度補助明細' })).toBeInTheDocument();
+    expect(countPath(requests, ANNUAL_ENDPOINT)).toBe(1);
+
+    fireEvent.click(screen.getByRole('button', { name: '重新載入' }));
+    await waitFor(() => expect(countPath(requests, ANNUAL_ENDPOINT)).toBe(2));
+    await screen.findByRole('table', { name: '一般市民年度補助明細' });
+
+    fireEvent.change(screen.getByLabelText('報表範圍'), { target: { value: 'quarterly' } });
+    await screen.findByRole('table', { name: '一般市民季度補助明細' });
+    act(() => notifyCaseAccountingChanged('CASE-RPT-001'));
+    fireEvent.change(screen.getByLabelText('報表範圍'), { target: { value: 'annual' } });
+    await waitFor(() => expect(countPath(requests, ANNUAL_ENDPOINT)).toBe(3));
+    await screen.findByRole('table', { name: '一般市民年度補助明細' });
+    expect(requests.filter((request) => request.path === ANNUAL_ENDPOINT).every(
+      ({search}) => new URLSearchParams(search).get('application_year') === '2026',
+    )).toBe(true);
+
     // Neither the quarterly nor the annual view should fetch another weekly report.
     expect(countPath(requests, WEEKLY_ENDPOINT)).toBe(2);
-    expect(countPath(requests, QUARTERLY_ENDPOINT)).toBe(1);
+    expect(countPath(requests, QUARTERLY_ENDPOINT)).toBeGreaterThanOrEqual(3);
     expect(requests.every((request) => request.method === 'GET')).toBe(true);
     // The authenticated shell reads its badge catalog independently of the current page.
     expect(requests.filter((request) => !isAppShellNotificationCatalogRequest(request) && ![

@@ -85,6 +85,12 @@
 - inbound: authenticated React Reports page、Finance 政府補助唯一入口、Orders 待辦看板統計列。
 - storage: current `weekly_report_metrics` uses Monday `week_start_date` as its key and nullable promotion／inquiry counts; fresh `218` and preserve `1035` provide the table. Released `1031` batch objects are historical compatibility only and have no current runtime reader／writer.
 
+<a id="finance-annual-preview-return"></a>
+
+### Finance 年度補助預覽回切接線
+
+Finance 季度與年度補助畫面沿用 [WF-05](../../../../../requirements/22B_帳務差額處置與工作台UI正式規格.md#35-wf-05-政府補助清單與-wf-06-每月帳務) 的年度回切規則。前端只在當前畫面暫存成功的年度預覽，經由 `subscribeCaseAccountingChanges` 收到 `case-accounting-committed` 後，`FinancePage` 更新交給政府補助清單的 `revision`，已保留的年度結果失效。通知適用於目前視窗及可收到同源廣播的分頁；`revision` 不是全系統資料版本。手動重新載入也使暫存失效。報表預覽和 XLSX 沿 [Government Subsidy 報表契約](../../../../government-subsidy/subsystems/government-subsidy/modules/reconciliation-register-query.md#contracts)，不接整期核銷工作台 Query。
+
 ## Contracts
 - HCM 審核不符合優先於訂單狀況，六項資格欄位每筆至多一個；資格來源缺漏保留待確認。確認符合並歸一般市民的案件只計一般市民符合；原住民及其來源別名（`原民`、`原住民市民`）依審查結果計入原住民符合或原住民不符合；實為非市民誤報、原 HCM 作廢者依 `QUAL-STAT-03` 維持計入一般市民不符合且不轉換成 `A` 案。週報畫面、同候選 Excel 與待辦看板共用分類。
 - 2026-11-04 核准搬移：營運畫面只留案件／工時兩分頁，補助統計及季度／年度移至 Finance 唯一入口；原三 worksheet、typed API／owner formula／XLSX 不變。案件操作仍使用 Finance 原抽屜，原查詢條件與來源位置保留；不維護第二套 CSV。
