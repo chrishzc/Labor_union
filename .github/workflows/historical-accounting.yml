@@ -356,6 +356,24 @@ jobs:
         run: |
           ruff check --select E9,F63,F7,F82 domains/orders/historical_service_accounting.py domains/payroll/historical_calculation.py domains/client_finance/historical_obligation_calculation.py subsystems/case_import/beclass_correction_workflow.py subsystems/orders/historical_service_accounting_workflow.py subsystems/client_finance/pricing_configuration.py infrastructure/mysql/beclass_correction_repository.py infrastructure/mysql/beclass_financial_sync.py infrastructure/mysql/historical_service_accounting_repository.py infrastructure/mysql/pricing_configuration_repository.py api/routes/client_registry.py api/routes/historical_service_accounting.py api/routes/accounting_pricing.py api/schemas/client_registry.py api/schemas/historical_service_accounting.py api/schemas/accounting_pricing.py
           pyright domains/orders/historical_service_accounting.py domains/payroll/historical_calculation.py domains/client_finance/historical_obligation_calculation.py subsystems/case_import/beclass_correction_workflow.py subsystems/orders/historical_service_accounting_workflow.py subsystems/client_finance/pricing_configuration.py api/schemas/client_registry.py api/schemas/historical_service_accounting.py api/schemas/accounting_pricing.py
+      - name: Check bounded current pricing terms
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: |
+          ruff check infrastructure/mysql/current_case_pricing_terms.py
+          ruff check --select E9,F63,F7,F82 tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_pricing_mysql.py
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          config = Path(os.environ['RUNNER_TEMP']) / 'current-pricing-terms-pyright.json'
+          config.write_text(json.dumps({
+              'typeCheckingMode': 'strict',
+              'include': [str(Path('infrastructure/mysql/current_case_pricing_terms.py').resolve())],
+              'extraPaths': [str(Path.cwd())],
+          }), encoding='utf-8')
+          subprocess.run(['pyright', '--project', str(config)], check=True)
+          PY
       - name: Check the owning specification and whitespace
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: |

@@ -362,7 +362,7 @@ def query_historical_case_pricing_totals(
             continue
         result[case_no] = HistoricalCasePricingTotal(case_no, 'historical', None)
         try:
-            pricing = _historical_batch_pricing(row)
+            pricing = resolve_case_pricing_terms_from_sources(row)
             if isinstance(pricing, PricingPolicy):
                 policies[case_no] = pricing
             elif pricing is not None:
@@ -415,7 +415,7 @@ def query_historical_case_pricing_totals(
     return result
 
 
-def _historical_batch_pricing(row: Mapping[str, Any]) -> CasePricingTerms | PricingPolicy | None:
+def resolve_case_pricing_terms_from_sources(row: Mapping[str, Any]) -> CasePricingTerms | PricingPolicy | None:
     override = None
     if row['pricing_override_event_id'] is not None:
         if row['override_event_id'] is None:
@@ -442,6 +442,18 @@ def _historical_batch_pricing(row: Mapping[str, Any]) -> CasePricingTerms | Pric
     rate = int(raw_rate)
     rates = HourlyRates(rate, rate)
     return CasePricingTerms(identity, rule, cap, rates, rates)
+
+
+def resolve_case_pricing_policy_birth(
+    policy: PricingPolicy, identity: str, birth: Mapping[str, Any],
+) -> CasePricingTerms:
+    from infrastructure.mysql.case_architecture_bootstrap_repository import _effective_multi_birth_count
+
+    count = int(birth['source_count'])
+    if count > 1:
+        raise ValueError('case_pricing_birth_source_ambiguous')
+    twins = bool(count and _effective_multi_birth_count(birth) == '雙胞胎')
+    return policy.for_case(identity, twins=twins)
 
 
 def _historical_batch_total(row: Mapping[str, Any], pricing: CasePricingTerms) -> int | None:

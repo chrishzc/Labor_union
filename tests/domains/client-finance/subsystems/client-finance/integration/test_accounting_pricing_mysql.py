@@ -4207,3 +4207,235 @@ def test_historical_accounting_formal_receipt_batch_readonly_mysql(database):
         connection.rollback()
     finally:
         connection.close()
+
+
+def _current_terms_single(connection, case_no):
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates
+    from infrastructure.mysql import pricing_configuration_repository as repository
+    from infrastructure.mysql.order_terms_read_model import select_order
+
+    try:
+        with connection.cursor() as cursor:
+            order = select_order(cursor, case_no, lock=False)
+            terms = repository.load_case_pricing(cursor, order)
+            if terms is not None:
+                return terms
+            cursor.execute('SELECT client_hourly_rate_ntd FROM client_payment_terms WHERE case_no=%s', (case_no,))
+            original = cursor.fetchone()
+            if not original or not original['client_hourly_rate_ntd']:
+                return None
+            identity = str(order['client_identity_status'])
+            rule, cap = repository._legacy_rule_and_cap(identity)
+            rate = int(original['client_hourly_rate_ntd'])
+            return CasePricingTerms(identity, rule, cap, HourlyRates(rate, rate), HourlyRates(rate, rate))
+    except ValueError:
+        return None
+
+
+def test_historical_accounting_current_terms_bound_sources_match_single_mysql(database, monkeypatch):
+    from infrastructure.mysql import pricing_configuration_repository as repository
+    from infrastructure.mysql.current_case_pricing_terms import query_current_case_pricing_terms
+
+    prefix = 'curr-terms-' + uuid4().hex[:6]
+    names = ('policy', 'manual', 'manual-unbound', 'legacy-policy', 'legacy-rate', 'unbound',
+             'foreign-override', 'bad-authority', 'bad-policy', 'manual-bad-policy',
+             'bad-identity', 'manual-bad-identity', 'bad-override', 'corrected', 'ambiguous', 'empty', 'zero', 'policy-zero', 'history')
+    cases = {name: prefix + '-' + name for name in names}
+    for case_no in cases.values():
+        seed_case(case_no, '一般市民')
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            payload = policy()
+            payload['identities'][0]['deposit_service_days'] = 7
+            cursor.execute('SELECT COALESCE(MAX(id),0)+1 AS id FROM accounting_pricing_policies')
+            policy_id = cursor.fetchone()['id']
+            zero_policy = json.loads(json.dumps(payload))
+            zero_policy['identities'][0].update(subsidy_hours=0, client={'covered': 0, 'excess': 500},
+                                                payroll={'covered': 0, 'excess': 500})
+            for offset, body in enumerate((payload, {**payload, 'effective_on': 'invalid'}, zero_policy)):
+                cursor.execute("INSERT INTO accounting_pricing_policies(id,effective_on,policy_json,actor,reason,created_at_utc) "
+                               "VALUES(%s,'1990-01-01',%s,'synthetic','current terms parity',UTC_TIMESTAMP(6))",
+                               (policy_id + offset, json.dumps(body)))
+            for name, case_no in cases.items():
+                _seed_historical_total_original_rate(cursor, case_no)
+                binding = None if name in ('manual-unbound', 'legacy-rate', 'unbound', 'foreign-override', 'zero') else policy_id
+                if name == 'policy-zero':
+                    binding = policy_id + 2
+                if name in ('bad-policy', 'manual-bad-policy'):
+                    binding = policy_id + 1
+                cursor.execute('UPDATE orders SET pricing_policy_id=%s,pricing_override_event_id=NULL WHERE case_no=%s',
+                               (binding, case_no))
+            manual = {'identity_name': '一般市民', 'rule': 'citizen', 'subsidy_hours': 40,
+                      'client': {'covered': 250, 'excess': 500}, 'payroll': {'covered': 250, 'excess': 500}}
+            event_names = ('manual', 'manual-unbound', 'legacy-policy', 'legacy-rate', 'bad-authority',
+                           'manual-bad-policy', 'manual-bad-identity', 'bad-override', 'zero')
+            for name in event_names:
+                body = {**manual}
+                if name in ('legacy-policy', 'legacy-rate', 'bad-authority'):
+                    body['historical_accounting'] = {'rate_authority': 'invalid' if name == 'bad-authority' else 'legacy'}
+                if name == 'bad-override':
+                    body['identity_name'] = ''
+                if name == 'zero':
+                    body = {**manual, 'subsidy_hours': 0, 'client': {'covered': 0, 'excess': 500},
+                            'payroll': {'covered': 0, 'excess': 500}}
+                cursor.execute("INSERT INTO case_pricing_events(case_no,resulting_revision,pricing_json,actor,reason,created_at_utc) "
+                               "VALUES(%s,1,%s,'synthetic','current terms parity',UTC_TIMESTAMP(6))",
+                               (cases[name], json.dumps(body)))
+                event_id = cursor.lastrowid
+                cursor.execute('UPDATE orders SET pricing_override_event_id=%s WHERE case_no=%s', (event_id, cases[name]))
+                if name == 'manual':
+                    cursor.execute('UPDATE orders SET pricing_override_event_id=%s WHERE case_no=%s', (event_id, cases['foreign-override']))
+            cursor.execute("UPDATE clients SET identity_status='原住民' WHERE case_no IN (%s,%s,%s)",
+                           (cases['bad-identity'], cases['manual-bad-identity'], cases['manual-unbound']))
+            cursor.execute('SELECT id FROM clients WHERE case_no=%s', (cases['bad-identity'],))
+            cursor.execute('UPDATE orders SET client_id=%s WHERE case_no=%s', (cursor.fetchone()['id'], cases['policy']))
+            cursor.execute("UPDATE orders SET status='歷史訂單－未服務' WHERE case_no=%s", (cases['history'],))
+            cursor.execute("INSERT INTO beclass_record_correction_states(beclass_record_id,aggregate_version,effective_values_json,updated_by) "
+                           "SELECT id,1,%s,'synthetic' FROM beclass_records WHERE bound_case_no=%s",
+                           (json.dumps({'multi_birth_count': '雙胞胎'}), cases['corrected']))
+            cursor.execute("INSERT INTO beclass_records(bound_case_no,record_origin,survey_details) VALUES(%s,'admin_manual','{}')",
+                           (cases['ambiguous'],))
+            cursor.execute('UPDATE beclass_records SET bound_case_no=%s WHERE bound_case_no=%s',
+                           (prefix + '-outside', cases['empty']))
+        connection.commit()
+        before = _historical_total_snapshot(connection)
+        expected = {name: _current_terms_single(connection, case_no) for name, case_no in cases.items() if name != 'history'}
+        for name in ('foreign-override', 'bad-authority', 'bad-policy', 'manual-bad-policy', 'bad-identity',
+                     'manual-bad-identity', 'bad-override', 'ambiguous'):
+            assert expected[name] is None
+        assert expected['manual-unbound'] is not None
+        assert expected['zero'].client.covered == expected['policy-zero'].client.covered == 0
+        assert expected['manual'].deposit_service_days == 7
+        assert expected['corrected'].client == repository.policy_from_payload(payload).twins_client
+        counted = _HistoricalTotalReadConnection(connection)
+        with monkeypatch.context() as patch:
+            def forbidden(*args, **kwargs):
+                raise AssertionError('batch must not call single-case pricing')
+            patch.setattr(repository, 'load_case_pricing', forbidden)
+            patch.setattr(repository, 'query_case_pricing_total', forbidden)
+            result = query_current_case_pricing_terms(counted, (*cases.values(), prefix + '-missing'))
+        assert len(counted.statements) == 2
+        assert cases['manual'] not in counted.statements[1][1]
+        assert cases['manual-unbound'] not in counted.statements[1][1]
+        assert {name: result[case_no].pricing for name, case_no in cases.items() if name != 'history'} == expected
+        assert result[cases['history']].status == 'not_current' and result[cases['history']].pricing is None
+        assert result[prefix + '-missing'].status == 'missing'
+        assert all(result[case_no].status == 'current' for name, case_no in cases.items() if name != 'history')
+        assert _historical_total_snapshot(connection) == before
+    finally:
+        connection.close()
+
+
+def test_historical_accounting_current_terms_limits_and_missing_sources():
+    from infrastructure.mysql.current_case_pricing_terms import query_current_case_pricing_terms
+
+    class Rows:
+        def __init__(self, rows=(), error=None):
+            self.rows, self.error, self.statements = rows, error, []
+        def cursor(self):
+            return self
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def execute(self, sql, params):
+            self.statements.append((sql, params))
+            if self.error:
+                raise self.error
+        def fetchall(self):
+            return self.rows
+
+    empty = Rows()
+    assert query_current_case_pricing_terms(empty, ()) == {}
+    for invalid in (('',), (' ',), (' spaced',), ('same', 'same'), (None,), (1,), tuple(map(str, range(101)))):
+        with pytest.raises(ValueError):
+            query_current_case_pricing_terms(empty, invalid)
+    assert empty.statements == []
+    base = dict(case_no='case', status='洽談中', pricing_policy_id=None, pricing_override_event_id=None,
+                client_identity_status='一般市民', bound_policy_id=None, policy_json=None,
+                override_event_id=None, pricing_json=None, client_hourly_rate_ntd=200)
+    for changes in ({'pricing_override_event_id': 1}, {'pricing_policy_id': 1}, {'client_hourly_rate_ntd': 0}, {'client_hourly_rate_ntd': None}):
+        source = Rows(({**base, **changes},))
+        assert query_current_case_pricing_terms(source, ('case',))['case'].pricing is None
+        assert len(source.statements) == 1
+    for changes in ({'status': '歷史訂單－未服務'},):
+        source = Rows(({**base, **changes},))
+        assert query_current_case_pricing_terms(source, ('case',))['case'].status == 'not_current'
+        assert len(source.statements) == 1
+    failed = Rows(error=RuntimeError('database unavailable'))
+    with pytest.raises(RuntimeError, match='database unavailable'):
+        query_current_case_pricing_terms(failed, ('case',))
+
+
+def test_historical_accounting_current_terms_max_batch_actual_source_work_mysql(database):
+    from infrastructure.mysql.current_case_pricing_terms import query_current_case_pricing_terms
+
+    prefix = 'curr-work-' + uuid4().hex[:6]
+    cases = tuple(prefix + '-' + str(index) for index in range(100))
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.executemany(
+                "INSERT INTO clients(case_no,name,identity_status,service_type) VALUES(%s,'Synthetic source noise','一般市民','連續服務')",
+                [(prefix + '-noise-' + str(index),) for index in range(1024)])
+            cursor.execute("INSERT INTO orders(case_no,client_id,status) SELECT case_no,id,'洽談中' FROM clients WHERE case_no LIKE %s",
+                           (prefix + '-noise-%',))
+            cursor.executemany(
+                "INSERT INTO beclass_records(bound_case_no,record_origin,survey_details) VALUES(%s,'admin_manual',%s)",
+                [(prefix + '-noise-' + str(index), json.dumps({'synthetic_padding': 'n' * 4096})) for index in range(1024)])
+        connection.commit()
+        for case_no in cases:
+            seed_case(case_no, '一般市民')
+        with connection.cursor() as cursor:
+            payload = policy()
+            cursor.execute('SELECT COALESCE(MAX(id),0)+1 AS id FROM accounting_pricing_policies')
+            policy_id = cursor.fetchone()['id']
+            cursor.execute("INSERT INTO accounting_pricing_policies(id,effective_on,policy_json,actor,reason,created_at_utc) "
+                           "VALUES(%s,'1990-01-01',%s,'synthetic','current source work',UTC_TIMESTAMP(6))",
+                           (policy_id, json.dumps(payload)))
+            cursor.executemany('UPDATE orders SET pricing_policy_id=%s,pricing_override_event_id=NULL WHERE case_no=%s',
+                               [(policy_id, case_no) for case_no in cases])
+            cursor.executemany("INSERT INTO beclass_records(bound_case_no,record_origin,survey_details) VALUES(%s,'admin_manual',%s)",
+                               [(cases[0], json.dumps({'synthetic_padding': 'a' * 4096}))] * 2047)
+            cursor.execute("INSERT INTO beclass_record_correction_states(beclass_record_id,aggregate_version,effective_values_json,updated_by) "
+                           "SELECT id,1,%s,'synthetic' FROM beclass_records WHERE bound_case_no=%s",
+                           (json.dumps({'multi_birth_count': '雙胞胎'}), cases[1]))
+            cursor.execute('UPDATE beclass_records SET bound_case_no=%s WHERE bound_case_no=%s', (prefix + '-outside', cases[2]))
+        connection.commit()
+        before = _historical_total_snapshot(connection)
+        counted = _HistoricalTotalReadConnection(connection)
+        result = query_current_case_pricing_terms(counted, cases)
+        assert len(result) == 100 and len(counted.statements) == 2
+        assert result[cases[0]].pricing is None
+        assert result[cases[1]].pricing.client.excess == payload['twins_client']['excess']
+        assert all(result[case_no].pricing == _current_terms_single(connection, case_no) for case_no in cases)
+        root_sql, root_params = counted.statements[0]
+        root_plan = _birth_explain_evidence(connection, root_sql, root_params, 'current-terms-root-100')
+        assert not any(f'table scan on {alias} ' in root_plan.lower() for alias in ('o', 'c', 'p', 'e', 't')), root_plan
+        for alias, index in (('o', 'PRIMARY'), ('c', 'case_no'), ('p', 'PRIMARY'), ('e', 'PRIMARY'), ('t', 'PRIMARY')):
+            source_lines = [line for line in root_plan.splitlines() if f'on {alias} using {index}' in line]
+            assert source_lines, (alias, root_plan)
+            for line in source_lines:
+                if '(never executed)' not in line:
+                    rows, loops = _birth_plan_metrics(line)
+                    assert rows * loops <= 100, (alias, root_plan)
+        birth_sql, birth_params = counted.statements[1]
+        birth_plan = _birth_explain_evidence(connection, birth_sql, birth_params, 'current-terms-birth-100')
+        lines = birth_plan.splitlines()
+        lookups = [line for line in lines if 'Covering index lookup on source_record using idx_beclass_bound_case' in line]
+        assert len(lookups) == 100, birth_plan
+        assert sum(_birth_plan_metrics(line)[0] * _birth_plan_metrics(line)[1] for line in lookups) == 100
+        for line in lookups:
+            assert 'Limit: 2 row(s)' in lines[lines.index(line) - 1], birth_plan
+            rows, loops = _birth_plan_metrics(line)
+            assert rows <= 2 and loops == 1, birth_plan
+        assert not any(word in birth_plan.lower() for word in ('sort:', 'window aggregate', 'table scan on source_record')), birth_plan
+        for alias in ('payload_record', 'payload_correction'):
+            reads = [line for line in lines if f'index lookup on {alias} using PRIMARY' in line]
+            assert len(reads) == 1, birth_plan
+            rows, loops = _birth_plan_metrics(reads[0])
+            assert rows * loops <= (98.1 if alias == 'payload_record' else 1.1), birth_plan
+        assert _historical_total_snapshot(connection) == before
+    finally:
+        connection.close()
