@@ -37,6 +37,67 @@ def test_auto_completion_enforces_time_and_version_then_replays_the_receipt():
         connection.close()
 
 
+def test_auto_completion_worker_creates_one_formal_payable_without_bank_rematch():
+    from api.dependencies.durable_job_handlers import default_job_handlers
+    from infrastructure.mysql.background_job_repository import BackgroundJobRepository
+    from infrastructure.mysql.case_staff_accounting_repository import query_case_staff_accounting
+    from infrastructure.mysql.mysql_adapter import get_connection
+    from infrastructure.mysql.order_auto_completion_job_repository import MySqlDueOrderAutoCompletionRepository
+    from subsystems.jobs.command_application import DurableJobCommandApplication
+    from subsystems.jobs.durable_job_worker import DurableJobWorker
+    from subsystems.orders.auto_completion_job_dispatch import build_auto_completion_job_command
+
+    case_no = f"OAC-{uuid4().hex[:16]}"
+    _seed_in_service_completion_roots(case_no, staff_due_date=None)
+    connection = get_connection()
+    try:
+        before, _ = query_case_staff_accounting(connection, case_no)
+        assert before == ()
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT id,staff_id FROM case_staff_assignments WHERE case_no=%s", (case_no,))
+            selected = cursor.fetchone()
+            expected_assignment = selected["id"]
+            expected_staff = selected["staff_id"]
+        due = _discovered_case(
+            MySqlDueOrderAutoCompletionRepository(connection), case_no, "2026-08-04T17:00:00+08:00",
+        )
+        assert due is not None
+        repository = BackgroundJobRepository(connection)
+        enqueuer = DurableJobCommandApplication(repository, connection)
+        command = build_auto_completion_job_command(due)
+        assert not enqueuer.enqueue(command).replayed
+        worker = DurableJobWorker(repository, connection, default_job_handlers(), "synthetic-payroll-completion")
+        assert worker.recover_and_run_once() is True
+        replay = enqueuer.enqueue(build_auto_completion_job_command(due))
+        assert replay.replayed and replay.job_id == command.job_id
+    finally:
+        connection.close()
+
+    observation = get_connection()
+    try:
+        _assert_completed(observation, case_no)
+        items, transactions = query_case_staff_accounting(observation, case_no)
+        payable, = (item for item in items if item.direction == "payable" and item.summary_included)
+        assert payable.expected_ntd == 2400
+        assert payable.actual_ntd == 0
+        assert payable.remaining_ntd == 2400
+        assert not transactions
+        with observation.cursor() as cursor:
+            cursor.execute("SELECT status FROM background_jobs WHERE job_id=%s", (command.job_id,))
+            assert cursor.fetchone() == {"status": "succeeded"}
+            cursor.execute(
+                "SELECT assignment_id,staff_id FROM staff_obligations "
+                "WHERE case_no=%s AND obligation_kind='service_pay' "
+                "AND direction='payable_to_staff' AND status<>'cancelled'",
+                (case_no,),
+            )
+            assert list(cursor.fetchall()) == [
+                {"assignment_id": expected_assignment, "staff_id": expected_staff},
+            ]
+    finally:
+        observation.close()
+
+
 @pytest.mark.parametrize("operation", ["merge", "split"])
 def test_adjusted_hours_are_discovered_and_completed_only_at_day_end(operation):
     from infrastructure.mysql.order_auto_completion_job_repository import MySqlDueOrderAutoCompletionRepository
@@ -191,7 +252,9 @@ def _assert_stale_version_has_no_writes(service, case_no: str) -> None:
     assert error.value.error.code == "order_version_conflict"
 
 
-def _seed_in_service_completion_roots(case_no: str) -> None:
+def _seed_in_service_completion_roots(
+    case_no: str, *, staff_due_date: date | None = date(2026, 8, 15),
+) -> None:
     from infrastructure.mysql.mysql_adapter import get_connection
 
     policy_version = f"auto-completion:{case_no}"
@@ -208,8 +271,8 @@ def _seed_in_service_completion_roots(case_no: str) -> None:
                 "service_hours_per_day,floor_fee,service_start_time,service_end_time,"
                 "service_end_day_offset,actual_start_date,actual_end_date,staff_payment_due_date) "
                 "VALUES (%s,%s,'服務中',0,'2026-08-01',1,8,0,'09:00:00','17:00:00',"
-                "0,'2026-08-01','2026-08-04','2026-08-15')",
-                (case_no, client_id),
+                "0,'2026-08-01','2026-08-04',%s)",
+                (case_no, client_id, staff_due_date),
             )
             generation_id = _insert_scheduling_roots(cursor, case_no, staff_id)
             assignment_id = _insert_assignment_root(cursor, case_no, generation_id, staff_id)

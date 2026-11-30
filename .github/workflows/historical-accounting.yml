@@ -87,7 +87,7 @@ jobs:
         run: |
           python -m pytest -vv tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_pricing_mysql.py -k historical_accounting
           python -m pytest -vv tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py
-      - name: Verify historical completion writes payroll with unknown funding
+      - name: Verify completion creates payroll without bank rematch
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: |
           password="$(python -c 'import secrets; print(secrets.token_hex(24))')"
@@ -111,6 +111,7 @@ jobs:
                   cursor.execute(f"GRANT ALL PRIVILEGES ON `{database}`.* TO 'lu_historical_fixture'@'%'")
           PY
           export DB_USER="$LABOR_UNION_TEST_MYSQL_USER" DB_PASSWORD="$LABOR_UNION_TEST_MYSQL_PASSWORD"
+          python -m pytest -vv tests/domains/orders/subsystems/orders/integration/test_order_auto_completion_persistent_mysql_e2e.py::test_auto_completion_worker_creates_one_formal_payable_without_bank_rematch
           python -m pytest -vv tests/domains/orders/subsystems/orders/modules/historical-adoption/integration/test_wp80_disposable_mysql_e2e.py::test_rollover_creates_undated_payroll_and_preserves_unknown_funding_reason
       - name: Verify refunds from confirmed service shortening
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
