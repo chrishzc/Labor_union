@@ -3785,9 +3785,11 @@ def test_historical_accounting_recorded_collection_terms_batch_single_source_par
             cursor.execute('START TRANSACTION READ ONLY')
             before = snapshot(cursor)
         recording = RecordingConnection()
-        requested = (no_terms, historical, '466TERMSABSENT', normal, no_account)
+        requested = (no_terms, historical, '466TERMSABSENT', normal.lower(), normal, no_account)
         batch = query_recorded_collection_terms_batch(recording, requested)
         assert tuple(batch) == requested and batch['466TERMSABSENT'] is None
+        assert batch[normal.lower()] == batch[normal]
+        assert batch[normal.lower()].case_no == normal
         assert len(recording.calls) == 1
         for direction in (requested, tuple(reversed(requested))):
             assert query_recorded_collection_terms_batch(recording, direction) == batch
@@ -3819,8 +3821,26 @@ def test_historical_accounting_recorded_collection_terms_batch_single_source_par
             sql, params = recording.calls[0]
             cursor.execute('EXPLAIN ANALYZE ' + sql, params)
             plan = '\n'.join(str(next(iter(row.values()))) for row in cursor.fetchall())
-            assert 'Table scan' not in plan, plan
-            assert 'Index lookup' in plan or 'Index range scan' in plan, plan
+            # Scanning the <=100-row requested relation is bounded; source roots
+            # must each use a unique indexed probe rather than scan unrelated cases.
+            cursor.execute('EXPLAIN FORMAT=JSON ' + sql, params)
+            plan_json = json.loads(next(iter(cursor.fetchone().values())))
+            root_nodes = []
+
+            def visit_plan(value):
+                if isinstance(value, dict):
+                    if value.get('table_name') in {'o', 'c', 'a', 't', 'e'}:
+                        root_nodes.append(value)
+                    for child in value.values():
+                        visit_plan(child)
+                elif isinstance(value, list):
+                    for child in value:
+                        visit_plan(child)
+
+            visit_plan(plan_json)
+            assert {node['table_name'] for node in root_nodes} == {'o', 'c', 'a', 't', 'e'}
+            assert all(node['access_type'] in {'eq_ref', 'const'}
+                       and node['rows_examined_per_scan'] <= 1 for node in root_nodes), plan_json
             directory = Path('scratch/collection-terms-source')
             directory.mkdir(parents=True, exist_ok=True)
             (directory / 'terms-plan.txt').write_text(plan + '\n', encoding='utf-8')

@@ -279,7 +279,8 @@ class CollectionTermsConnection:
         self.calls.append((sql, params))
         if self.error is not None:
             raise self.error
-        self.result = [row for row in self.rows if row['case_no'] in params]
+        self.result = [dict(row, requested_case_no=case_no) for case_no in params
+                       for row in self.rows if row['case_no'].casefold() == case_no.casefold()]
 
     def fetchall(self):
         return self.result
@@ -378,3 +379,17 @@ def test_recorded_collection_terms_source_failure_propagates():
     with pytest.raises(RuntimeError) as caught:
         query_recorded_collection_terms_batch(CollectionTermsConnection(error=error), ('NORMAL',))
     assert caught.value is error
+
+
+
+def test_recorded_collection_terms_keep_each_requested_alias_and_canonical_case_identity():
+    from infrastructure.mysql.client_payments_query_repository import query_recorded_collection_terms_batch
+
+    connection = CollectionTermsConnection((collection_terms_row('NORMAL'),))
+    sources = query_recorded_collection_terms_batch(connection, ('normal', 'ABSENT', 'NORMAL'))
+    assert tuple(sources) == ('normal', 'ABSENT', 'NORMAL')
+    assert sources['normal'] is not None
+    assert sources['normal'].case_no == 'NORMAL'
+    assert sources['NORMAL'] == sources['normal']
+    assert sources['ABSENT'] is None
+    assert len(connection.calls) == 1

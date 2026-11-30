@@ -94,18 +94,23 @@ def query_recorded_collection_terms_batch(
     result: dict[str, ClientCollectionTermsSource | None] = {case_no: None for case_no in cases}
     if not cases:
         return result
-    placeholders = ",".join("%s" for _ in cases)
+    requested_sql = " UNION ALL ".join(
+        "SELECT CONVERT(%s USING utf8mb4) COLLATE utf8mb4_unicode_ci AS requested_case_no"
+        for _ in cases
+    )
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT o.case_no,o.status,o.end_date,o.actual_end_date,a.aggregate_version,"
+            "SELECT requested.requested_case_no,o.case_no,o.status,o.end_date,o.actual_end_date,a.aggregate_version,"
             "t.case_no AS terms_case_no,t.policy_version,t.client_hourly_rate_ntd,"
             "t.deposit_service_days,t.deposit_due_date,t.first_payment_due_date,"
             "t.second_payment_due_date,t.current_event_id,e.id AS terms_event_id "
-            "FROM orders o JOIN clients c ON c.case_no=o.case_no "
+            f"FROM ({requested_sql}) requested "
+            "JOIN orders o ON o.case_no=requested.requested_case_no "
+            "JOIN clients c ON c.case_no=o.case_no "
             "LEFT JOIN client_finance_accounts a ON a.case_no=o.case_no "
             "LEFT JOIN client_payment_terms t ON t.case_no=o.case_no "
             "LEFT JOIN client_payment_terms_events e ON e.id=t.current_event_id "
-            f"WHERE o.case_no IN ({placeholders}) ORDER BY o.case_no", cases,
+            "ORDER BY requested.requested_case_no", cases,
         )
         for row in cursor.fetchall():
             terms = None
@@ -117,7 +122,7 @@ def query_recorded_collection_terms_batch(
                     int(row["current_event_id"]), row["terms_event_id"] is not None,
                 )
             case_no = str(row["case_no"])
-            result[case_no] = ClientCollectionTermsSource(
+            result[str(row["requested_case_no"])] = ClientCollectionTermsSource(
                 case_no, str(row["status"]).startswith("歷史"),
                 row["actual_end_date"] or row["end_date"],
                 int(row["aggregate_version"]) if row["aggregate_version"] is not None else None,
