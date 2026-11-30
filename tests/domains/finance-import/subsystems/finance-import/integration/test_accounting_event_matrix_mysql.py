@@ -700,7 +700,11 @@ def test_ordinary_completion_materializes_confirmed_customer_subsidy_after_payro
 
 
 @pytest.mark.parametrize("import_before,prior_cancellation", [(True, True), (False, False)])
-def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(import_before, prior_cancellation):
+def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(
+    import_before: bool, prior_cancellation: bool,
+) -> None:
+    assert http is not None
+    row: int | None = None
     case, _ = new_case()
     if prior_cancellation:
         cancel(case, [])
@@ -728,6 +732,7 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(im
     assert snapshot(case) == correction_after
     if not import_before:
         row, _ = stage(case, 5000, 19, incoming=True)
+    assert row is not None
 
     before = snapshot(case)
     assert before["ledger"] == []
@@ -789,7 +794,8 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(im
     assert snapshot(case) == after
 
 
-def test_terminal_sinopac_receipt_reports_unverified_termination_without_installment_fallback():
+def test_terminal_sinopac_receipt_reports_unverified_termination_without_installment_fallback() -> None:
+    assert http is not None
     case, _ = new_case()
     write("UPDATE orders SET status='成立後未服務' WHERE case_no=%s", (case,))
     row, _ = stage(case, 5000, 21, incoming=True)
@@ -802,7 +808,8 @@ def test_terminal_sinopac_receipt_reports_unverified_termination_without_install
     assert snapshot(case) == before
 
 
-def test_terminal_sinopac_receipt_reports_missing_finance_owner_without_bootstrap():
+def test_terminal_sinopac_receipt_reports_missing_finance_owner_without_bootstrap() -> None:
+    assert http is not None
     case = next_case()
     client = write(
         "INSERT INTO clients(case_no,name,identity_status,service_type,created_at) "

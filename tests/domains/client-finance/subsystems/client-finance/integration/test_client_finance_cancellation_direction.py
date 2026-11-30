@@ -101,7 +101,7 @@ def test_paid_second_stage_refund_preserves_its_source_due_date(original_due):
 
 
 @pytest.mark.parametrize("before_amount", [0, 5000])
-def test_zero_service_correction_only_cancels_an_outstanding_stage(before_amount):
+def test_zero_service_correction_only_cancels_an_outstanding_stage(before_amount: int) -> None:
     planned_start = date(2026, 10, 1)
     original_due_date = planned_start + timedelta(days=15)
     source = ClientFinanceTermsSourceFacts(
@@ -849,21 +849,25 @@ def test_late_sinopac_owner_preview_requires_real_case_and_prices_earned_service
 
 
 @pytest.mark.parametrize("prior_event", [None, 12])
-def test_historical_classification_only_receipt_requires_same_case_formal_prior_settlement(monkeypatch, prior_event):
+def test_historical_classification_only_receipt_requires_same_case_formal_prior_settlement(
+    monkeypatch: pytest.MonkeyPatch, prior_event: int | None,
+) -> None:
     from infrastructure.mysql import client_service_end_receipt_preview as module
 
     case = "116000001"
     occurred = date(2026, 10, 1)
-    calls = []
+    calls: list[tuple[str, int | None]] = []
 
     class Cursor:
-        def __enter__(self):
+        row: dict[str, object] | None = None
+
+        def __enter__(self) -> "Cursor":
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: object) -> bool:
             return False
 
-        def execute(self, sql, parameters):
+        def execute(self, sql: str, parameters: tuple[object, ...]) -> None:
             assert sql.startswith("SELECT")
             if "FROM client_finance_accounts" in sql:
                 self.row = {"aggregate_version": 2}
@@ -889,13 +893,15 @@ def test_historical_classification_only_receipt_requires_same_case_formal_prior_
             else:
                 raise AssertionError(sql)
 
-        def fetchone(self):
+        def fetchone(self) -> dict[str, object] | None:
             return self.row
 
-        def fetchall(self):
+        def fetchall(self) -> tuple[()]:
             return ()
 
-    def original_settlement(connection, case_no, *, cancellation_event_id=None):
+    def original_settlement(
+        connection: object, case_no: str, *, cancellation_event_id: int | None = None,
+    ) -> SimpleNamespace:
         calls.append((case_no, cancellation_event_id))
         return SimpleNamespace(service_due_ntd=0, fee_ntd=0)
 
