@@ -6,6 +6,7 @@ Description: 保存客服需求，並僅依 canonical LINE binding 查詢客戶�
 from __future__ import annotations
 
 from infrastructure.mysql.effective_case_service_rate import BIRTH_COUNT_JOINS, BIRTH_COUNT_SQL
+from infrastructure.mysql.line_order_group_adapters import CURRENT_ACCEPTED_MATCHING_PLAN_PREDICATE
 
 from typing import Any
 from datetime import datetime, timezone
@@ -333,7 +334,7 @@ class MySqlCustomerServiceRepository:
     def staff_orders(self, staff_id: int, keyword: str) -> list[dict[str, Any]]:
         pattern = f"%{keyword}%"
         with self._connection.cursor() as cursor:
-            cursor.execute(_STAFF_ORDER_SQL, (staff_id, pattern, pattern))
+            cursor.execute(_STAFF_ORDER_SQL, (staff_id, staff_id, pattern, pattern))
             return list(cursor.fetchall() or ())
 
     def _ticket_for_event(self, event_key: str) -> CustomerServiceTicket | None:
@@ -486,14 +487,26 @@ _STAFF_SUBJECT_SQL = (
     "LIMIT 1"
 )
 _STAFF_ORDER_SQL = (
+    "WITH visible_cases AS ("
+    "SELECT a.case_no FROM case_staff_assignments a "
+    "WHERE a.staff_id=%s AND (a.status IS NULL OR a.status<>'cancelled') "
+    "UNION "
+    "SELECT p.case_no FROM caregiver_matching_plan_segments segment "
+    "JOIN caregiver_matching_plans p ON p.id=segment.plan_id "
+    "JOIN orders pending_order ON pending_order.case_no=p.case_no "
+    "LEFT JOIN scheduling_aggregates g ON g.case_no=p.case_no "
+    "WHERE segment.staff_id=%s AND pending_order.status='訂單成立' "
+    "AND g.effective_generation_id IS NULL "
+    "AND NOT EXISTS (SELECT 1 FROM case_staff_assignments a "
+    "WHERE a.case_no=p.case_no AND (a.status IS NULL OR a.status<>'cancelled')) "
+    "AND " + CURRENT_ACCEPTED_MATCHING_PLAN_PREDICATE + ") "
     "SELECT o.case_no,c.name client_name,c.phone client_phone,c.city,c.address,"
     "o.status order_status,o.start_date,o.end_date,o.service_days,o.service_hours_per_day,"
     "c.due_month,c.service_start_date,c.service_time,c.residence_type,c.delivery_type,c.service_type,"
     + BIRTH_COUNT_SQL + " AS multi_birth_count,c.notes "
-    "FROM case_staff_assignments a JOIN orders o ON o.case_no=a.case_no JOIN clients c ON c.id=o.client_id"
+    "FROM visible_cases v JOIN orders o ON o.case_no=v.case_no JOIN clients c ON c.id=o.client_id"
     + BIRTH_COUNT_JOINS
-    + "WHERE a.staff_id=%s AND (a.status IS NULL OR a.status<>'cancelled') "
-    "AND (o.case_no LIKE %s OR c.name LIKE %s) ORDER BY o.start_date DESC,o.case_no DESC LIMIT 20"
+    + "WHERE (o.case_no LIKE %s OR c.name LIKE %s) ORDER BY o.start_date DESC,o.case_no DESC LIMIT 20"
 )
 
 

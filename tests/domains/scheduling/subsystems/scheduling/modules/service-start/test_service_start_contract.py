@@ -105,11 +105,88 @@ def test_missing_service_type_is_a_typed_block_before_schedule_or_finance_writes
    self.sql=sql
   def fetchall(self):
    return [{'id':1,'staff_id':1,'segment_order':1,'service_days':6}] if 'COUNT(day.id)' in self.sql else []
-  def fetchone(self):return {'service_type':service_type}
+  def fetchone(self):
+   if 'FROM precontract_service_commitments' in self.sql:
+    return {'id':1,'matching_plan_id':1,'terminal_event_id':None}
+   return {'service_type':service_type}
  repository=SimpleNamespace(connection=SimpleNamespace(cursor=Cursor))
  arrangement=MySqlServiceStartArrangement(repository,None,None,None,None)
  with pytest.raises(HTTPException) as caught:
-  call(lambda:arrangement._initial({'plan_id':1,'case_no':'CASE','id':1},None,None,None,'original-key'))
+  call(lambda:arrangement._initial({'plan_id':1,'case_no':'CASE','id':1,'execution_dates':None},None,None,None,'original-key'))
  assert caught.value.status_code==409
  assert caught.value.detail['error']['code']=='service_start_service_type_required'
  assert '服務方式' in caught.value.detail['error']['message']
+
+
+@pytest.mark.parametrize('proof,paid,completed,reconfirmed,future,expected', [
+    (True, False, True, True, False, True),
+    (False, True, True, True, False, True),
+    (False, False, True, True, False, False),
+    (True, False, True, True, True, False),
+    (True, False, False, True, False, False),
+    (True, False, True, False, False, False),
+])
+def test_service_day_uses_locked_deposit_exemption_without_fabricating_payment(
+    monkeypatch, proof, paid, completed, reconfirmed, future, expected,
+):
+    from contextlib import nullcontext
+    from datetime import date, datetime, time
+    from unittest.mock import Mock
+    from domains.client_finance.reconciliation import PaymentStage
+    from domains.orders.lifecycle import OrderLifecycleRootFacts, OrderLifecycleStatus
+    from domains.orders.terms import OrderTerms, ServiceTimeTerms
+    from domains.scheduling.generation import EffectiveAssignmentSegment, SchedulingGenerationFacts
+    from shared_kernel.clock import TAIPEI_TIME_ZONE
+    from shared_kernel.money import MoneyNTD
+    import infrastructure.mysql.service_start_lifecycle_repository as module
+
+    first, last = date(2030, 1, 1), date(2030, 1, 2)
+    terms = OrderTerms(first, 2, 4, MoneyNTD(0), ServiceTimeTerms(time(9), time(13), 0))
+    obligations = ((SimpleNamespace(
+        payment_stage=PaymentStage.DEPOSIT, formal_history_exists=True,
+        net_settled_amount=MoneyNTD(2400), contracted_amount=MoneyNTD(2400),
+    ),) if paid else ())
+    finance = SimpleNamespace(
+        case_no='EXEMPT-START', existing_obligations=obligations,
+        payment_terms=SimpleNamespace(deposit_service_days=5),
+        deposit_gate_override_active=False, open_nonstage_obligation_count=0,
+    )
+    facts = SimpleNamespace(
+        lifecycle=OrderLifecycleRootFacts('EXEMPT-START', OrderLifecycleStatus.ESTABLISHED,
+            completed, first, reconfirmed, False, False),
+        order=SimpleNamespace(terms=terms, version=4), client_finance=finance,
+        scheduling=SchedulingGenerationFacts('EXEMPT-START', 1, 1, (
+            EffectiveAssignmentSegment(1, 9, 1, 2, first, last, (first, last)),
+        )),
+    )
+    cursor, order = object(), {'case_no': 'EXEMPT-START'}
+    monkeypatch.setattr(module, 'preflight_staff_ids', lambda *_: (9,))
+    monkeypatch.setattr(module, 'load_locked_facts', lambda *_: facts)
+    select = Mock(return_value=order)
+    deposit = Mock(return_value=proof)
+    monkeypatch.setattr(module, 'select_order', select)
+    monkeypatch.setattr(module, 'first_schedule_deposit_satisfied', deposit)
+    writes = []
+    monkeypatch.setattr(module, 'persist_order_lifecycle_impact', lambda _, command: writes.append(command))
+    monkeypatch.setattr(module, 'persist_order_lifecycle_projection', lambda _, command: writes.append(command))
+    original = module._existing_client_settlement(facts)
+    repository = module.MySqlServiceStartLifecycleRepository(SimpleNamespace(cursor=lambda: nullcontext(cursor)))
+    at = datetime(2029, 12, 31, tzinfo=TAIPEI_TIME_ZONE) if future else datetime(2030, 1, 1, tzinfo=TAIPEI_TIME_ZONE)
+
+    assert repository.advance('EXEMPT-START', at) is expected
+
+    if not paid and not future:
+        select.assert_called_once_with(cursor, 'EXEMPT-START', lock=True)
+        deposit.assert_called_once_with(cursor, order, lock=True)
+    else:
+        deposit.assert_not_called()
+    assert len(writes) == (2 if expected else 0)
+    if expected:
+        assert writes[0] is writes[1]
+        assert writes[0].candidate.after_status is OrderLifecycleStatus.IN_SERVICE
+        if paid:
+            assert writes[0].client_settlement_fingerprint == original.fingerprint
+        else:
+            assert writes[0].client_settlement_fingerprint != original.fingerprint
+    assert finance.existing_obligations is obligations
+    assert finance.payment_terms.deposit_service_days == 5

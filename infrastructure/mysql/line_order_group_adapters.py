@@ -54,9 +54,27 @@ _ORDER_AUDIENCE_SQL = (
     "AND binding.binding_status='bound' AND binding.line_user_id=c.line_user_id "
     "WHERE o.case_no=%s FOR UPDATE"
 )
+# Shared by the group and staff-order reads. The matching plan alias is p.
+CURRENT_ACCEPTED_MATCHING_PLAN_PREDICATE = """
+    p.is_active=1 AND p.status IN ('proposed','accepted')
+    AND (SELECT response.response_value FROM matching_response_events response
+         WHERE response.plan_id=p.id AND response.segment_id IS NULL
+           AND response.response_type='customer_decision'
+         ORDER BY response.occurred_at_utc DESC, response.id DESC LIMIT 1)='accepted'
+    AND NOT EXISTS (
+        SELECT 1
+        FROM caregiver_matching_plan_segments candidate_segment
+        WHERE candidate_segment.plan_id=p.id
+          AND (SELECT response.response_value FROM matching_response_events response
+               WHERE response.plan_id=p.id AND response.segment_id=candidate_segment.id
+                 AND response.response_type='caregiver_willingness'
+               ORDER BY response.occurred_at_utc DESC, response.id DESC LIMIT 1)='unwilling'
+    )
+"""
+
 # Use the same staff for invitations and workspace membership. An effective
 # generation takes precedence, including when it has no eligible staff.
-ORDER_GROUP_STAFF_CTES = """
+ORDER_GROUP_STAFF_CTES = f"""
     formal_staff AS (
         SELECT DISTINCT a.case_no, a.staff_id
         FROM scoped_orders o
@@ -78,22 +96,9 @@ ORDER_GROUP_STAFF_CTES = """
         UNION ALL
         SELECT p.case_no, segment.staff_id
         FROM first_schedule_orders o
-        JOIN caregiver_matching_plans p ON p.case_no=o.case_no AND p.is_active=1
+        JOIN caregiver_matching_plans p ON p.case_no=o.case_no
         JOIN caregiver_matching_plan_segments segment ON segment.plan_id=p.id
-        WHERE p.status IN ('proposed','accepted')
-          AND (SELECT response.response_value FROM matching_response_events response
-               WHERE response.plan_id=p.id AND response.segment_id IS NULL
-                 AND response.response_type='customer_decision'
-               ORDER BY response.occurred_at_utc DESC, response.id DESC LIMIT 1)='accepted'
-          AND NOT EXISTS (
-              SELECT 1
-              FROM caregiver_matching_plan_segments candidate_segment
-              WHERE candidate_segment.plan_id=p.id
-                AND (SELECT response.response_value FROM matching_response_events response
-                     WHERE response.plan_id=p.id AND response.segment_id=candidate_segment.id
-                       AND response.response_type='caregiver_willingness'
-                     ORDER BY response.occurred_at_utc DESC, response.id DESC LIMIT 1)='unwilling'
-          )
+        WHERE {CURRENT_ACCEPTED_MATCHING_PLAN_PREDICATE}
         UNION ALL
         SELECT o.case_no, o.staff_id
         FROM first_schedule_orders o
@@ -112,4 +117,8 @@ _ASSIGNED_STAFF_SQL = (
     "AND binding.binding_status='bound' AND binding.line_user_id=s.line_user_id"
 )
 
-__all__ = ["MySqlOrdersLineAudienceAdapter", "ORDER_GROUP_STAFF_CTES"]
+__all__ = [
+    "CURRENT_ACCEPTED_MATCHING_PLAN_PREDICATE",
+    "MySqlOrdersLineAudienceAdapter",
+    "ORDER_GROUP_STAFF_CTES",
+]

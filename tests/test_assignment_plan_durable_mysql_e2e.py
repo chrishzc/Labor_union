@@ -40,6 +40,7 @@ def _seed_waiting_lock_case(
     staff_id: int | None = None,
     service_dates: tuple[date, date] = (date(2026, 8, 1), date(2026, 8, 2)),
     service_time: tuple[str, str, int] = ("09:00:00", "17:00:00", 0),
+    original_only: bool = False,
 ) -> int:
     """Keep this explicit because the proof starts from canonical domain facts."""
     first_day, last_day = service_dates
@@ -82,14 +83,26 @@ def _seed_waiting_lock_case(
             "current_event_id) VALUES (%s,'terms-v1',300,1,%s,%s,%s,%s)",
             (case_no, deposit_due, first_day, last_day, terms_event_id),
         )
-        _seed_payroll_and_contract(cursor, case_no, terms_event_id)
-        _seed_waiting_lock(cursor, case_no, staff_id, service_dates)
+        _seed_payroll_and_contract(cursor, case_no, terms_event_id, completed=not original_only)
+        if original_only:
+            cursor.execute("UPDATE clients SET service_type='連續服務' WHERE case_no=%s", (case_no,))
+            cursor.execute(
+                "INSERT INTO caregiver_matching_plans (case_no,version,status,is_active,start_date,end_date,created_by) "
+                "VALUES (%s,1,'proposed',1,%s,%s,'test')", (case_no, *service_dates),
+            )
+            plan_id = cursor.lastrowid
+            cursor.execute(
+                "INSERT INTO caregiver_matching_plan_segments (plan_id,segment_order,staff_id,assigned_start_date,assigned_end_date) "
+                "VALUES (%s,1,%s,%s,%s)", (plan_id, staff_id, *service_dates),
+            )
+        else:
+            _seed_waiting_lock(cursor, case_no, staff_id, service_dates)
         _seed_settled_deposit(cursor, case_no, deposit_due)
     connection.commit()
     return staff_id
 
 
-def _seed_payroll_and_contract(cursor, case_no, terms_event_id) -> None:
+def _seed_payroll_and_contract(cursor, case_no, terms_event_id, *, completed: bool = True) -> None:
     cursor.execute(
         "INSERT INTO case_architecture_bootstrap_events (case_no,order_version,"
         "client_payment_terms_event_id,client_policy_version,client_hourly_rate_ntd,"
@@ -112,11 +125,12 @@ def _seed_payroll_and_contract(cursor, case_no, terms_event_id) -> None:
         "INSERT INTO scheduling_aggregates (case_no,aggregate_version,generation_counter) VALUES (%s,0,0)",
         (case_no,),
     )
-    cursor.execute(
-        "INSERT INTO order_contract_flow_events (case_no,contract_identity,event_type,actor,reason,idempotency_key) "
-        "VALUES (%s,%s,'contract_completed','test','fixture',%s)",
-        (case_no, f"{case_no}-contract", f"{case_no}-contract-idem"),
-    )
+    if completed:
+        cursor.execute(
+            "INSERT INTO order_contract_flow_events (case_no,contract_identity,event_type,actor,reason,idempotency_key) "
+            "VALUES (%s,%s,'contract_completed','test','fixture',%s)",
+            (case_no, f"{case_no}-contract", f"{case_no}-contract-idem"),
+        )
 
 
 def _seed_waiting_lock(cursor, case_no, staff_id, service_dates) -> None:
@@ -321,6 +335,59 @@ def test_assignment_plan_durable_job_crash_recovery_and_duplicate_apply():
             assert cursor.fetchone() == {"count": 1}
     finally:
         worker_connection.close()
+
+
+def test_automatic_first_schedule_uses_original_paid_case_without_manual_gates():
+    from api.dependencies.service_arrangement_automation import build_service_arrangement_automation
+    from api.dependencies.durable_job_handlers import default_job_handlers
+    from infrastructure.mysql.background_job_repository import BackgroundJobRepository
+    from infrastructure.mysql.mysql_adapter import get_connection
+    from subsystems.jobs.durable_job_worker import DurableJobWorker
+
+    bootstrap(_arguments())
+    connection = get_connection()
+    case_no = "AP-AUTO-FIRST-1"
+    try:
+        staff_id = _seed_waiting_lock_case(
+            connection, case_no=case_no, original_only=True,
+            service_dates=(date(2030, 1, 1), date(2030, 1, 2)),
+        )
+        automation = build_service_arrangement_automation(connection)
+        pending = automation.source.pending("", 100)
+        plan_id = next(plan for case, plan in pending if case == case_no)
+        assert automation.dispatch_pending() == 1
+        queued = automation.query(case_no, plan_id)
+        assert queued.state == "queued", queued
+        assert automation.dispatch_case(case_no, queued.plan_id).job_id == queued.job_id
+
+        worker = DurableJobWorker(
+            BackgroundJobRepository(connection), connection, default_job_handlers(), "automatic-first-test",
+        )
+        assert worker.recover_and_run_once() is True
+        job = BackgroundJobRepository(connection).get_job(queued.job_id)
+        assert job.status == "succeeded", job.error_payload
+        assert automation.query(case_no, queued.plan_id).state == "effective"
+        assert automation.dispatch_pending() == 0
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT status,actual_start_date FROM orders WHERE case_no=%s", (case_no,))
+            assert cursor.fetchone() == {"status": "訂單成立", "actual_start_date": date(2030, 1, 1)}
+            cursor.execute(
+                "SELECT a.staff_id,s.work_date FROM staff_schedule s JOIN case_staff_assignments a "
+                "ON a.id=s.assignment_id WHERE a.case_no=%s AND s.effective_marker=1 AND s.is_work_day=1 "
+                "ORDER BY s.work_date", (case_no,),
+            )
+            assert cursor.fetchall() == [
+                {"staff_id": staff_id, "work_date": date(2030, 1, 1)},
+                {"staff_id": staff_id, "work_date": date(2030, 1, 2)},
+            ]
+            for table in ("order_contract_flow_events", "confirmed_service_date_versions",
+                          "precontract_service_commitments", "scheduling_service_start_requests"):
+                cursor.execute(f"SELECT COUNT(*) AS count FROM {table} WHERE case_no=%s", (case_no,))
+                assert cursor.fetchone() == {"count": 0}, table
+            cursor.execute("SELECT COUNT(*) AS count FROM assignment_plan_apply_receipts WHERE case_no=%s", (case_no,))
+            assert cursor.fetchone() == {"count": 1}
+    finally:
+        connection.close()
 
 
 def test_assignment_plan_rechecks_a_completed_historical_shift_before_apply():

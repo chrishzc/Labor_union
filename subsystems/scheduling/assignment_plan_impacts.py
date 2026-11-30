@@ -154,20 +154,29 @@ def _first_formal_service_date(
     return min((day for item in scheduling.assignments for day in item.service_dates), default=None)
 
 
-def _staff_payment_due_date(facts, scheduling, client_finance):
+def _staff_payment_due_date(
+    facts: AssignmentPlanWorkflowFacts,
+    scheduling: SchedulingGenerationCandidate,
+    client_finance: VersionedImpactCandidate,
+) -> date | None:
     existing = facts.payroll.staff_payment_due_date
     if existing is not None:
         return existing
     dates = tuple(day for item in scheduling.assignments for day in item.service_dates)
     if not dates:
         return None
-    coverage = derive_subsidy_coverage(
-        facts.client_finance.identity_status,
-        Decimal(len(dates)) * Decimal(str(facts.order_terms.service_hours_per_day)),
-        Decimal(facts.order_terms.floor_fee.amount),
-    )
+    hours = sum((Decimal(str(item.actual_hours)) for item in scheduling.assignments), Decimal(0))
+    pricing = facts.client_finance.pricing
+    if pricing is not None:
+        full_subsidy = pricing.is_full_subsidy(hours) is True
+    else:
+        full_subsidy = derive_subsidy_coverage(
+            facts.client_finance.identity_status,
+            hours,
+            Decimal(facts.order_terms.floor_fee.amount),
+        ).is_full_subsidy_order
     client_payable = sum(stage.amount.amount for stage in client_finance.payload.stage_plans)
-    return calculate_staff_payment_due_date(max(dates), client_payable, coverage.is_full_subsidy_order)
+    return calculate_staff_payment_due_date(max(dates), client_payable, full_subsidy)
 
 
 def _build_lifecycle_candidate(
@@ -201,15 +210,17 @@ def _assignment_plan_readiness_blockers(
     first_assignment = facts.assignment_plan.office_schedule or not facts.assignment_plan.effective_assignments
     if not first_assignment and not waiting_lock_ids:
         return ()
-    if first_assignment and not waiting_lock_ids and not facts.assignment_plan.explicit_service_start_result:
+    if (first_assignment and not waiting_lock_ids and not facts.assignment_plan.explicit_service_start_result
+            and not facts.assignment_plan.automatic_first_schedule):
         return ("assignment_plan_bootstrap.waiting_lock_required",)
     blockers: list[str] = []
-    if not facts.lifecycle.contract_completed:
+    if not facts.lifecycle.contract_completed and not facts.assignment_plan.automatic_first_schedule:
         blockers.append("waiting_lock_conversion.contract_required")
     if not facts.order_terms.service_time.complete:
         blockers.append("waiting_lock_conversion.service_time_required")
     if (
-        not settlement.deposit_settled
+        not facts.assignment_plan.automatic_first_schedule
+        and not settlement.deposit_settled
         and not getattr(
             facts.client_finance,
             "deposit_gate_override_active",

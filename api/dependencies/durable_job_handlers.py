@@ -65,6 +65,7 @@ def default_job_handlers() -> dict[str, JobHandler]:
     return {
         "anomaly.recheck": anomaly_recheck_handler,
         "assignment_plan_apply": assignment_plan_apply_handler,
+        "automatic_first_assignment_plan_apply": automatic_first_assignment_plan_apply_handler,
         "finance_import_batch_apply": finance_import_batch_apply_handler,
         "finance_import_correction_apply": finance_import_correction_apply_handler,
         "finance_import_historical_reprocess_apply": historical_reprocess_apply_handler,
@@ -248,6 +249,14 @@ def _government_subsidy_request(payload):
 
 
 def assignment_plan_apply_handler(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    return _run_assignment_plan_apply(payload, automatic_first_schedule=False)
+
+
+def automatic_first_assignment_plan_apply_handler(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    return _run_assignment_plan_apply(payload, automatic_first_schedule=True)
+
+
+def _run_assignment_plan_apply(payload: dict[str, Any], *, automatic_first_schedule: bool) -> tuple[dict[str, Any], str]:
     """Reconstruct Assignment Plan Apply through its existing owning UoW."""
     from api.dependencies.assignment_plan import build_assignment_plan_application
     from infrastructure.mysql.mysql_adapter import get_connection
@@ -259,7 +268,9 @@ def assignment_plan_apply_handler(payload: dict[str, Any]) -> tuple[dict[str, An
 
     connection = get_connection()
     try:
-        receipt = _materialize(build_assignment_plan_application(connection).apply(_assignment_plan_request(payload)))
+        receipt = _materialize(build_assignment_plan_application(
+            connection, automatic_first_schedule=automatic_first_schedule,
+        ).apply(_assignment_plan_request(payload, automatic_first_schedule=automatic_first_schedule)))
         return receipt, "assignment_plan:" + receipt["case_no"]
     except AssignmentPlanWorkflowError as error:
         if error.error.category is ErrorCategory.UNAVAILABLE and error.error.retryable:
@@ -273,7 +284,7 @@ def assignment_plan_apply_handler(payload: dict[str, Any]) -> tuple[dict[str, An
         connection.close()
 
 
-def _assignment_plan_request(payload: dict[str, Any]):
+def _assignment_plan_request(payload: dict[str, Any], *, automatic_first_schedule: bool = False):
     from domains.scheduling.assignment_plan import AssignmentPlanIntent, AssignmentPlanSegmentIntent
     from shared_kernel.fingerprints import PreviewFingerprint
     from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
@@ -289,7 +300,7 @@ def _assignment_plan_request(payload: dict[str, Any]):
         for item in payload["segments"]
     )
     return AssignmentPlanApplyRequest(
-        payload["case_no"], AssignmentPlanIntent(segments),
+        payload["case_no"], AssignmentPlanIntent(segments, office_day_allocation=automatic_first_schedule),
         ExpectedVersion(payload["expected_order_version"]),
         ExpectedVersion(payload["expected_scheduling_version"]),
         ExpectedVersion(payload["expected_client_finance_version"]),

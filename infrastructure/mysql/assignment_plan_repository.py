@@ -22,6 +22,7 @@ from domains.scheduling.assignment_plan import (
     AssignmentPlanDomainError,
     AssignmentPlanFacts,
     AssignmentPlanIntent,
+    AssignmentPlanSegmentIntent,
     EffectiveAssignmentFact,
     StaffOccupancyFact,
 )
@@ -183,9 +184,24 @@ def _require_retired_staff_assignment_preservation(cursor, source, intent, *, lo
 
 
 class MySqlAssignmentPlanRepository:
-    def __init__(self, connection: Any, *, office_execution=None) -> None:
+    def __init__(self, connection: Any, *, office_execution=None, automatic_first_schedule: bool = False) -> None:
         self._connection = connection
         self._office_execution = office_execution
+        self._automatic_first_schedule = automatic_first_schedule
+
+    def _require_automatic_source(self, cursor: Any, case_no: str, intent: AssignmentPlanIntent, *, lock: bool,
+                                  correlation_id: CorrelationId) -> None:
+        from infrastructure.mysql.automatic_service_arrangement_repository import require_automatic_first_schedule_intent
+
+        try:
+            require_automatic_first_schedule_intent(self._connection, cursor, case_no, intent, lock=lock)
+        except ValueError as error:
+            code = str(error)
+            raise AssignmentPlanWorkflowError(TypedError(
+                ErrorCategory.CONFLICT if code in {'automatic_first_schedule_source_changed', 'automatic_first_schedule_already_effective'} else ErrorCategory.DOMAIN_BLOCKED,
+                code, '無法依原案件資料自動建立首份班表，請核對訂金、人力及服務日期。', correlation_id,
+                domain_blockers=(code,),
+            )) from error
 
     def load_for_query(self, case_no: str) -> AssignmentPlanQueryResult:
         # Query reports existing roots; downstream mutation readiness belongs to Preview.
@@ -215,7 +231,7 @@ class MySqlAssignmentPlanRepository:
             payroll_version=int(payroll["aggregate_version"]) if payroll else None,
             contracted_service_days=int(order["service_days"]),
             service_hours_per_day=float(order["service_hours_per_day"]) if order["service_hours_per_day"] is not None else None,
-            service_started=_service_started(order["actual_start_date"], assignments), effective_assignments=assignments,
+            service_started=_service_started(order["actual_start_date"], assignments, order["status"]), effective_assignments=assignments,
         ))
 
     def load_current_assignments(
@@ -253,8 +269,12 @@ class MySqlAssignmentPlanRepository:
         intent: AssignmentPlanIntent,
     ) -> AssignmentPlanWorkflowFacts:
         with self._connection.cursor() as cursor:
-            _require_schedule_confirmation_gate(cursor, case_no, intent, execution_reader=self._office_execution)
-            source = load_preview_facts(cursor, case_no, office_first_schedule=True) if self._office_execution else load_preview_facts(cursor, case_no)
+            if self._automatic_first_schedule:
+                self._require_automatic_source(cursor, case_no, intent, lock=False,
+                                               correlation_id=CorrelationId('automatic-first-schedule-preview'))
+            else:
+                _require_schedule_confirmation_gate(cursor, case_no, intent, execution_reader=self._office_execution)
+            source = load_preview_facts(cursor, case_no, office_first_schedule=True) if self._office_execution or self._automatic_first_schedule else load_preview_facts(cursor, case_no)
             _require_retired_staff_assignment_preservation(
                 cursor, source, intent, lock=False
             )
@@ -273,7 +293,7 @@ class MySqlAssignmentPlanRepository:
                 include_completed=True,
             )
             facts = self._execution_facts(cursor, source, occupancy, lock_ids, lock=False)
-            if self._office_execution is not None or not facts.assignment_plan.effective_assignments:
+            if not self._automatic_first_schedule and (self._office_execution is not None or not facts.assignment_plan.effective_assignments):
                 _require_exact_commitment_days(cursor, case_no, tuple(
                     ExecutionServiceDay(segment.staff_id, service_date)
                     for segment in intent.segments for service_date in segment.official_service_dates
@@ -310,21 +330,21 @@ class MySqlAssignmentPlanRepository:
 
         with self._connection.cursor() as cursor:
             ensure_scheduling_aggregate(cursor, request.case_no)
-            _require_schedule_confirmation_gate(
-                cursor,
-                request.case_no,
-                request.intent,
-                lock=True,
-                execution_reader=self._office_execution,
-            )
+            if not self._automatic_first_schedule:
+                _require_schedule_confirmation_gate(
+                    cursor, request.case_no, request.intent, lock=True, execution_reader=self._office_execution,
+                )
             source = load_locked_facts(
                 cursor,
                 request.case_no,
                 preflight_staff_ids,
                 load_replay,
-                **({"office_first_schedule": True} if self._office_execution else {}),
+                **({"office_first_schedule": True} if self._office_execution or self._automatic_first_schedule else {}),
             )
             if stored_receipt is None:
+                if self._automatic_first_schedule:
+                    self._require_automatic_source(cursor, request.case_no, request.intent, lock=True,
+                                                   correlation_id=request.correlation_id)
                 _require_retired_staff_assignment_preservation(
                     cursor, source, request.intent, lock=True
                 )
@@ -349,10 +369,11 @@ class MySqlAssignmentPlanRepository:
         waiting_lock_ids: tuple[int, ...], *, lock: bool,
     ) -> AssignmentPlanWorkflowFacts:
         facts = build_assignment_plan_workflow_facts(source, occupancy, waiting_lock_ids)
-        plan = replace(facts.assignment_plan, explicit_service_start_result=True)
-        if self._office_execution is not None:
+        plan = replace(facts.assignment_plan, explicit_service_start_result=not self._automatic_first_schedule,
+                       automatic_first_schedule=self._automatic_first_schedule)
+        if self._office_execution is not None or self._automatic_first_schedule:
             assignments = self.load_for_query(plan.case_no).assignment_plan.effective_assignments
-            if any(row.official_service_dates for row in assignments):
+            if not self._automatic_first_schedule and any(row.official_service_dates for row in assignments):
                 raise ValueError("office_schedule_not_pending_blocked")
             plan = replace(plan, office_schedule=True, effective_assignments=tuple(
                 EffectiveAssignmentFact(row.assignment_id, row.staff_id, row.sequence) for row in assignments
@@ -404,12 +425,19 @@ class MySqlAssignmentPlanRepository:
             actual_start_date=min((day for item in candidate.assignments for day in item.service_dates), default=None),
         )
         with self._connection.cursor() as cursor:
-            commitment_id = _require_exact_commitment_execution(
-                cursor,
-                command.candidate,
-                context.waiting_lock_ids,
-                execution_reader=self._office_execution,
-            )
+            if self._automatic_first_schedule:
+                intent = AssignmentPlanIntent(tuple(
+                    AssignmentPlanSegmentIntent(assignment.staff_id, assignment.assigned_start_date,
+                                                assignment.assigned_end_date, assignment.service_dates)
+                    for assignment in candidate.assignments
+                ), office_day_allocation=True)
+                self._require_automatic_source(cursor, candidate.case_no, intent, lock=True,
+                                               correlation_id=context.correlation_id)
+                commitment_id = None
+            else:
+                commitment_id = _require_exact_commitment_execution(
+                    cursor, command.candidate, context.waiting_lock_ids, execution_reader=self._office_execution,
+                )
             try:
                 result = persist_scheduling_replacement(cursor, command)
             except CompletedOccupancyReadConflict as error:
@@ -423,9 +451,10 @@ class MySqlAssignmentPlanRepository:
                     domain_blockers=(error.issue.value,),
                 )) from error
             _convert_waiting_locks(cursor, command, result, context)
-            _append_commitment_conversion(
-                cursor, command, result, context, commitment_id, execution_reader=self._office_execution
-            )
+            if commitment_id is not None:
+                _append_commitment_conversion(
+                    cursor, command, result, context, commitment_id, execution_reader=self._office_execution
+                )
             return result
 
     def save_receipt(

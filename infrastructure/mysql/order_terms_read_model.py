@@ -5,7 +5,7 @@ Description: 提供 Orders Terms transaction 與 borrowed owner facts 的嚴格 
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import date, time, timedelta
 from decimal import Decimal
@@ -109,7 +109,7 @@ def load_terms_query_facts(cursor: Any, case_no: str) -> OrderTermsQueryFacts:
         confirmed_service_date_version=confirmed_version,
         confirmed_service_dates=confirmed_dates,
         service_quantity_lock_reason=service_quantity_lock_reason(
-            _service_started(order_row["actual_start_date"], segments), order_row["status"],
+            _service_started(order_row["actual_start_date"], segments, order_row["status"]), order_row["status"],
         ),
         actual_start_date=order_row["actual_start_date"],
     )
@@ -738,6 +738,7 @@ def _facts_from_rows(
             service_started=_service_started(
                 order_row["actual_start_date"],
                 segments,
+                order_row["status"],
             ),
         ),
         planned_service_dates=official_dates,
@@ -760,8 +761,18 @@ def _empty_scheduling_aggregate(case_no: str) -> dict[str, object]:
     }
 
 
-def _service_started(actual_start_date, segments) -> bool:
-    return actual_start_date is not None and bool(segments)
+def _service_started(
+    actual_start_date: date | None,
+    segments: Sequence[object],
+    status: str,
+) -> bool:
+    return actual_start_date is not None and bool(segments) and status in {
+        OrderLifecycleStatus.IN_SERVICE,
+        OrderLifecycleStatus.COMPLETED,
+        OrderLifecycleStatus.HISTORICAL_IN_SERVICE,
+        OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+        OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
+    }
 
 
 def _validate_scheduling_aggregate_state(aggregate_row) -> None:

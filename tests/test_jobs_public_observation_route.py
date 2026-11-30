@@ -23,15 +23,16 @@ def _job(command_type: str):
     )
 
 
-def test_observation_excludes_receipt_and_error_payload() -> None:
+@pytest.mark.parametrize('command_type', ['assignment_plan_apply', 'automatic_first_assignment_plan_apply'])
+def test_observation_excludes_receipt_and_error_payload(command_type: str) -> None:
     class Repository:
         def get_job(self, _):
-            return _job("assignment_plan_apply")
+            return _job(command_type)
 
     response = get_job_observation("job-observation-1", None, Repository())
     assert response.data.model_dump() == {
         "job_id": "job-observation-1",
-        "command_type": "assignment_plan_apply",
+        "command_type": command_type,
         "status": "running",
         "attempt_count": 1,
         "max_attempts": 3,

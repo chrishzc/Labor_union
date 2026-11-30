@@ -1,4 +1,4 @@
-"""Dispatch confirmed service arrangements through the existing canonical job writer."""
+"""Dispatch deposit-eligible first schedules through the canonical job writer."""
 
 from dataclasses import dataclass
 from hashlib import sha256
@@ -36,7 +36,6 @@ class AutomaticArrangementStatus:
 
 
 class AutomaticArrangementSource(Protocol):
-    def reserve_waiting_deposit(self, case_no: str) -> None: ...
     def proposal(self, case_no: str, plan_id: int) -> AutomaticArrangementProposal: ...
     def pending(self, after_case_no: str, limit: int) -> tuple[tuple[str, int], ...]: ...
     def job_state(self, identity: str) -> tuple[str, str] | None: ...
@@ -83,16 +82,17 @@ class AutomaticServiceArrangement:
             if proposal.assignment_count:
                 return AutomaticArrangementStatus(case_no, plan_id, 'effective', assignment_count=proposal.assignment_count), None
             if not proposal.confirmed:
-                return AutomaticArrangementStatus(case_no, plan_id, 'awaiting_service_start'), None
+                return AutomaticArrangementStatus(case_no, plan_id, 'awaiting_conditions', ('automatic_first_schedule_deposit_required',)), None
             if proposal.intent is None:
-                raise ValueError('service_start_result_required')
+                raise ValueError('automatic_first_schedule_source_incomplete')
             preview = self.assignments.preview(AssignmentPlanPreviewRequest(case_no, proposal.intent, CorrelationId('automatic-service-arrangement-query')))
         except AssignmentPlanWorkflowError as error:
             if error.error.category not in {ErrorCategory.DOMAIN_BLOCKED, ErrorCategory.CONFLICT, ErrorCategory.VALIDATION}:
                 raise
-            return AutomaticArrangementStatus(case_no, plan_id, 'awaiting_conditions', error.error.domain_blockers or (error.error.code,)), None
+            state = 'awaiting_conditions' if error.error.code == 'automatic_first_schedule_deposit_required' else 'failed'
+            return AutomaticArrangementStatus(case_no, plan_id, state, error.error.domain_blockers or (error.error.code,)), None
         except ValueError as error:
-            return AutomaticArrangementStatus(case_no, plan_id, 'awaiting_conditions', (str(error),)), None
+            return AutomaticArrangementStatus(case_no, plan_id, 'failed', (str(error),)), None
         command = build_automatic_arrangement_command(proposal, preview)
         job = self.source.job_state(command.command_identity)
         if job:
@@ -104,6 +104,8 @@ class AutomaticServiceArrangement:
 
 
 def build_automatic_arrangement_command(proposal: AutomaticArrangementProposal, preview: AssignmentPlanPreview) -> DurableJobCommand:
+    if proposal.intent is None:
+        raise ValueError('automatic_first_schedule_source_incomplete')
     identity = 'auto-assignment:' + sha256(f'{proposal.case_no}:{proposal.plan_id}:{proposal.confirmed_version}:{preview.fingerprint.value}'.encode('utf-8')).hexdigest()
     actor = 'system:automatic-service-arrangement'
     payload = {
@@ -116,7 +118,7 @@ def build_automatic_arrangement_command(proposal: AutomaticArrangementProposal, 
         'preview_fingerprint': preview.fingerprint.value,
         'idempotency_key': identity,
         'actor': actor,
-        'reason': '月嫂已回報雙方協調結果，條件齊備後自動排班',
+        'reason': '訂金已到帳或已確認免付，依原案件服務資料自動建立首份正式班表',
         'correlation_id': identity,
     }
-    return DurableJobCommand(str(uuid4()), identity, 'assignment_plan_apply', 1, payload, actor, identity)
+    return DurableJobCommand(str(uuid4()), identity, 'automatic_first_assignment_plan_apply', 1, payload, actor, identity)

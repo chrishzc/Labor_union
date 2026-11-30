@@ -205,6 +205,7 @@ class AssignmentPlanFacts:
     explicit_service_start_result: bool = False
     service_time: ServiceTimeTerms | None = None
     office_schedule: bool = False
+    automatic_first_schedule: bool = False
 
     def __post_init__(self) -> None:
         require_canonical_text(
@@ -618,6 +619,7 @@ def _candidate_payload(
     return {
         "case_no": facts.case_no,
         **({"office_schedule": True} if facts.office_schedule else {}),
+        **({"automatic_first_schedule": True} if facts.automatic_first_schedule else {}),
         "versions": _version_payload(facts),
         "service_started": facts.service_started,
         "contracted_service_days": facts.contracted_service_days,

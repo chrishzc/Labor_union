@@ -35,31 +35,57 @@ class ClientFinanceCaseNotFound(ValueError):
 
 def query_case_payment_terms(connection, case_no: str) -> ClientCasePaymentTerms:
     """Use formal terms to prove zero stages without creating ledger or obligation rows."""
+    from infrastructure.mysql.order_terms_read_model import select_order
+    with connection.cursor() as cursor:
+        order = select_order(cursor, case_no, lock=False)
+        return _query_current_case_payment_terms(cursor, order, lock=False)
+
+
+def first_schedule_deposit_satisfied(
+    cursor: Any, order_row: Mapping[str, Any], *, lock: bool,
+) -> bool:
+    """Read paid or formally zero deposit facts in the caller's transaction."""
+    from domains.client_finance.reconciliation import PaymentStage
+
+    suffix = " FOR UPDATE" if lock else ""
+    cursor.execute(
+        "SELECT settlement_state FROM client_deposit_settlement_projection "
+        "WHERE case_no=%s" + suffix, (str(order_row["case_no"]),),
+    )
+    settlement = cursor.fetchone()
+    if isinstance(settlement, Mapping) and settlement["settlement_state"] == "settled":
+        return True
+    terms = _query_current_case_payment_terms(cursor, order_row, lock=lock)
+    return PaymentStage.DEPOSIT in terms.zero_stages
+
+
+def _query_current_case_payment_terms(
+    cursor: Any, order: Mapping[str, Any], *, lock: bool,
+) -> ClientCasePaymentTerms:
     from decimal import Decimal
     from domains.client_finance.obligation_planning import confirmed_zero_payment_stages
     from domains.client_finance.pricing_policy import calculate_case_total_amount
-    from infrastructure.mysql.order_terms_read_model import select_order, load_calculable_client_finance_facts
+    from infrastructure.mysql.order_terms_read_model import load_calculable_client_finance_facts
     from subsystems.client_finance.case_accounting_query import ClientCaseFunding, ClientCasePaymentTerms
-    with connection.cursor() as cursor:
-        order = select_order(cursor, case_no, lock=False)
-        status = str(order['status'])
-        service_end_date = order["actual_end_date"] or order["end_date"]
-        if status.startswith('歷史'):
-            # Historical obligations retain their original legal period grain;
-            # do not require or manufacture the normal three-period schedule.
-            return _historical_payment_terms(cursor, order, service_end_date)
-        if any(order.get(key) is None for key in
-                ('start_date', 'service_days', 'service_hours_per_day', 'floor_fee', 'client_identity_status')):
-            return ClientCasePaymentTerms(service_end_date=service_end_date)
-        if (order['pricing_policy_id'] is None and order['pricing_override_event_id'] is None
-                and order['client_identity_status'] not in {'一般市民', '非市民'}):
-            return ClientCasePaymentTerms(service_end_date=service_end_date)
-        cursor.execute('SELECT 1 FROM client_finance_accounts a JOIN client_payment_terms t ON t.case_no=a.case_no '
-            'JOIN client_payment_terms_events e ON e.id=t.current_event_id WHERE a.case_no=%s', (case_no,))
-        if cursor.fetchone() is None:
-            return ClientCasePaymentTerms(service_end_date=service_end_date)
-        facts, _ = load_calculable_client_finance_facts(cursor, order, lock=False,
-            allow_planned=status not in ('訂單完成', '訂單取消', '成立後未服務'))
+    case_no = str(order["case_no"])
+    status = str(order['status'])
+    service_end_date = order["actual_end_date"] or order["end_date"]
+    if status.startswith('歷史'):
+        # Historical obligations retain their original legal period grain.
+        return _historical_payment_terms(cursor, order, service_end_date)
+    if any(order.get(key) is None for key in
+            ('start_date', 'service_days', 'service_hours_per_day', 'floor_fee', 'client_identity_status')):
+        return ClientCasePaymentTerms(service_end_date=service_end_date)
+    if (order['pricing_policy_id'] is None and order['pricing_override_event_id'] is None
+            and order['client_identity_status'] not in {'一般市民', '非市民'}):
+        return ClientCasePaymentTerms(service_end_date=service_end_date)
+    cursor.execute('SELECT 1 FROM client_finance_accounts a JOIN client_payment_terms t ON t.case_no=a.case_no '
+        'JOIN client_payment_terms_events e ON e.id=t.current_event_id WHERE a.case_no=%s'
+        + (' FOR UPDATE' if lock else ''), (case_no,))
+    if cursor.fetchone() is None:
+        return ClientCasePaymentTerms(service_end_date=service_end_date)
+    facts, _ = load_calculable_client_finance_facts(cursor, order, lock=lock,
+        allow_planned=status not in ('訂單完成', '訂單取消', '成立後未服務'))
     if facts is None or not facts.charge_days:
         return ClientCasePaymentTerms(service_end_date=service_end_date)
     pricing = facts.pricing

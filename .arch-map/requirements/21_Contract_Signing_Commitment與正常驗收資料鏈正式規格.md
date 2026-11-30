@@ -19,7 +19,7 @@
 → commitment exact conversion → execution assignment／schedule
 ```
 
-上圖是一般作業順序，不是歸檔的前置條件。送交紀錄只供追蹤；就算沒有送交紀錄，人員也可從回收區直接歸檔已簽 PDF，依 §3.4 取得完約結果。
+上圖描述簽署及承諾轉換的作業順序。一般案件的自動首排依 [Scheduling §3.3](02_Assignments_Scheduling_Domain.md#service-start-and-substitution) 僅以訂金義務已滿足觸發，可在完約或服務承諾建立前先保存原案正式班表。此作業不建立簽署、客戶同意或完約事實。歸檔亦不以上圖順序為前置條件。送交紀錄只供追蹤；沒有送交紀錄時，人員仍可從回收區直接歸檔已簽 PDF，依 §3.4 取得完約結果。
 
 ### 2.1 分責與 SSOT
 
@@ -91,7 +91,7 @@
 
 ### 3.5 Execution Conversion、Idempotency 與 Typed Errors
 
-- **Execution Conversion**：僅在 `訂單成立 AND contract_completed AND commitment_ready` 下執行。鎖定 commitment、Orders、Finance settlement、matching plan 與相關 staff occupancy，驗證同案方案、分配結果與總服務日數。月嫂回報及代班沿 [Scheduling SSTART](02_Assignments_Scheduling_Domain.md#service-start-and-substitution) 核對人員與人日。工會依 [多月嫂排班](02_Assignments_Scheduling_Domain.md#multi-caregiver-service-correction) 以預覽及具原因的確認分配首份班表，記錄新分配並保留原 commitment days、已簽文件及原簽回人員。
+- **Execution Conversion**：從簽約承諾轉換排班時，僅在 `訂單成立 AND contract_completed AND commitment_ready` 下執行。鎖定 commitment、Orders、Finance settlement、matching plan 與相關 staff occupancy，驗證同案方案、分配結果與總服務日數。月嫂回報及代班沿 [Scheduling SSTART](02_Assignments_Scheduling_Domain.md#service-start-and-substitution) 核對人員與人日。工會依 [多月嫂排班](02_Assignments_Scheduling_Domain.md#multi-caregiver-service-correction) 以預覽及具原因的確認分配首份班表，記錄新分配並保留原 commitment days、已簽文件及原簽回人員。訂金條件自動首排依 Scheduling §3.3 的獨立資格辦理，不要求補建承諾或簽約事實。
 - **直接歸檔後的一般首排**：文件歸檔仍依 §3.4 辦理，不新增服務承諾或帳務就緒前置。正常案件已成立且完約、已有現行已接受方案與完整確認日期，但尚無承諾時，首排 Apply 在原 outer UoW 鎖定並重讀上述事實，由 Contract owner 依現行文件及方案建立精確人日承諾，再沿原 Execution Conversion 檢核與 writer 建立正式排班。Preview 只投影相同候選，不建立承諾；缺少合法方案、確認日期或現行必要文件時回 typed blocker。既有承諾保留原內容，不覆寫、不偽造舊 `signed_received` 事件，不重建 Finance 期款。任何步驟失敗須一併回滾新建承諾與排班。
 - **首排缺件錯誤**：完約、已接受方案、現行必要歸檔與確認日期缺件，分別回 `office_schedule_contract_completion_blocked`、`office_schedule_accepted_plan_blocked`、`office_schedule_signed_archive_blocked`、`office_schedule_confirmed_dates_blocked`。畫面沿伺服器原因引導補齊；不得將所有缺件混成不明的可排班狀態。
 - **群組首次確認後的承諾**。符合 [Scheduling 群組首次確認](02_Assignments_Scheduling_Domain.md#service-start-and-substitution) 的案件，Contract owner 可依現行已接受方案、已歸檔的必要簽署文件及本次雙方合意建立的逐月嫂服務日期，在首排交易建立缺少的服務承諾。逐月嫂服務量須符合方案，任一步驟失敗時一併回滾。已有有效承諾時沿既有轉換規則驗證服務量與新確認結果。

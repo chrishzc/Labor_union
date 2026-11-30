@@ -4,7 +4,8 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OrderFormalRecommendationPanel } from '../../../../../../../components/OrderFormalRecommendationPanel';
 import { serviceStartClient } from '../../../../../../../api/scheduling/service_start_client';
-import { serviceArrangementStatusClient } from '../../../../../../../api/scheduling/service_arrangement_status_client';
+import { serviceArrangementBlockerLabel, serviceArrangementStatusClient } from '../../../../../../../api/scheduling/service_arrangement_status_client';
+import { JobObservationSchema } from '../../../../../../../api/jobs/job_observation_schemas';
 import { assignmentPlanMutationClient } from '../../../../../../../api/scheduling/assignment_plan_mutation_client';
 import { transport } from '../../../../../../../api/shared/transport';
 import { sessionClient } from '../../../../../../../api/auth/session_client';
@@ -23,6 +24,25 @@ vi.mock('../../../../../../../api/scheduling/matching_schedule_confirmation_clie
 } }));
 vi.mock('../../../../../../../api/orders/order_query_client', () => ({ ordersQueryClient: { getAssignmentPlan: mocks.assignment } }));
 const CASE = 'CASE-DEPOSIT-LOCK';
+
+it.each([
+  'automatic_first_schedule_deposit_required', 'automatic_first_schedule_case_not_pending',
+  'automatic_first_schedule_source_incomplete', 'automatic_first_schedule_staffing_source_invalid',
+  'automatic_first_schedule_staffing_coverage_invalid', 'automatic_first_schedule_source_changed',
+  'automatic_first_schedule_already_effective', 'automatic_first_schedule_calendar_unavailable',
+  'automatic_first_schedule_calendar_horizon',
+])('自動首排問題顯示承辦人可核對的中文原因 %s', code => {
+  const label = serviceArrangementBlockerLabel(code);
+  expect(label).not.toContain(code);
+  expect(label).toMatch(/請/);
+});
+
+it('自動首排背景工作可以讀取安全執行狀態', () => {
+  expect(JobObservationSchema.parse({
+    job_id: 'auto-first-1', command_type: 'automatic_first_assignment_plan_apply', status: 'queued',
+    attempt_count: 0, max_attempts: 3,
+  }).command_type).toBe('automatic_first_assignment_plan_apply');
+});
 const dates = ['2026-09-01', '2026-09-02', '2026-09-03', '2026-09-04', '2026-09-05'];
 let lockId: number | null;
 let accepted: boolean;
