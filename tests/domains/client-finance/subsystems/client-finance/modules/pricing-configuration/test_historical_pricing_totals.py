@@ -238,3 +238,44 @@ def test_historical_birth_index_release_uses_minimal_exact_nonunique_contract():
     assert state() == 'drift'
     snapshot['indexes'][0].update(non_unique=1, columns='client_id,bound_case_no')
     assert state() == 'drift'
+
+
+@pytest.mark.parametrize('mutation', [None, 'missing', 'statement', 'order', 'status', 'shape', 'ddl'],
+                         ids=['exact', 'missing-journal', 'wrong-hash', 'wrong-order', 'unverified', 'wrong-index', 'wrong-ddl'])
+def test_historical_birth_index_successor_preserves_prior_guard_boundary(mutation):
+    from pathlib import Path
+    from scripts import migrate_preserved_database_additive_schema as migration
+
+    name = '1089_beclass_bound_case_lookup.sql'
+    part = Path(__file__).resolve().parents[7] / 'db/schema_parts' / name
+    (statement,) = migration.split_sql(part.read_text(encoding='utf-8'))
+    create = {'part': '1088_faq_permanent_delete_guard.sql', 'index': 2, 'status': 'exact'}
+    applied = {'part': name, 'index': 1, 'status': 'exact', 'verification_status': 'exact',
+               'before_part_state': 'absent', 'after_part_state': 'exact',
+               'statement_sha256': migration._sha256_bytes(statement.encode('utf-8'))}
+    row = {'table_name': 'beclass_records', 'index_name': 'idx_beclass_bound_case',
+           'non_unique': 1, 'columns': 'bound_case_no'}
+    neighbour = {**row, 'index_name': 'retained_existing_index', 'columns': 'id'}
+    ddl = ('CREATE TABLE `beclass_records` (\n  `id` int NOT NULL,\n  PRIMARY KEY (`id`),'
+           '\n  KEY `idx_beclass_bound_case` (`bound_case_no`),\n  KEY `retained_existing_index` (`id`)\n) ENGINE=InnoDB;')
+    snapshot = {'columns': [], 'indexes': [row, neighbour], 'constraints': [], 'key_columns': [],
+                'foreign_keys': [], 'triggers': [], 'views': [], 'show_create_tables': {'beclass_records': ddl}}
+    plan = {'source_objects': {name: 'absent'}}
+    receipt = {'schema_steps': [create, applied]}
+    if mutation == 'missing': receipt['schema_steps'].pop()
+    if mutation == 'statement': applied['statement_sha256'] = 'a' * 64
+    if mutation == 'order': receipt['schema_steps'].reverse()
+    if mutation == 'status': applied['verification_status'] = 'pending_part_completion'
+    if mutation == 'shape': row['columns'] = 'client_id,bound_case_no'
+    if mutation == 'ddl': snapshot['show_create_tables']['beclass_records'] = ddl.replace('(`bound_case_no`)', '(`bound_case_no`) INVISIBLE')
+    original = deepcopy(snapshot)
+    if mutation:
+        with pytest.raises(migration.UpgradeBlocked):
+            migration._faq_guard_before_case_lookup(snapshot, plan, receipt, create)
+    else:
+        before = migration._faq_guard_before_case_lookup(snapshot, plan, receipt, create)
+        assert before['indexes'] == [neighbour]
+        assert before['show_create_tables']['beclass_records'] == ddl.replace('\n  KEY `idx_beclass_bound_case` (`bound_case_no`),', '')
+        assert before['views'] == snapshot['views'] and before['triggers'] == snapshot['triggers']
+        assert migration._faq_guard_before_case_lookup(snapshot, {'source_objects': {name: 'exact'}}, receipt, create) == snapshot
+    assert snapshot == original

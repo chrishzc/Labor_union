@@ -3623,7 +3623,7 @@ def test_historical_accounting_birth_lookup_fresh_and_preserved_migration_rerun_
     created = False
     try:
         bootstrap(Namespace(**{key: settings[key] for key in ('host','port','user','password')},
-                            database=source, confirm_database=source, max_schema_part=1088))
+                            database=source, confirm_database=source, max_schema_part=1087))
         created = True
         with admin.connect(source) as connection, connection.cursor() as cursor:
             cursor.execute("INSERT INTO beclass_records(bound_case_no,record_origin,survey_details) "
@@ -3639,7 +3639,8 @@ def test_historical_accounting_birth_lookup_fresh_and_preserved_migration_rerun_
             migration.DatabaseDescriptor('candidate-write', candidate, admin))
         for name in ('RELEASE_MANIFEST','SCHEMA_PARTS','OWNED_OBJECTS','MANIFEST_DRIVEN_RELEASE'):
             monkeypatch.setattr(migration, name, getattr(migration, name))
-        migration.configure_release_manifests((manifest,))
+        predecessor = root / 'db/migration_releases/labor_union_2026_11_27_faq_permanent_delete_guard_v1.json'
+        migration.configure_release_manifests((predecessor, manifest))
         canonical = migration._canonical_artifact_descriptor(artifact)
         released = load_migration_release_manifest(manifest, root).owned_object_descriptors(root)[artifact]
         assert released['indexes'] == canonical['indexes']
@@ -3655,6 +3656,20 @@ def test_historical_accounting_birth_lookup_fresh_and_preserved_migration_rerun_
         migration.write_receipt(plan_path, plan)
         migration.create_source_dump(reader, source, dump_path, backup_path, mysql_container=container)
         migration.restore_candidate(config, source, candidate, dump_path, backup_path, operation, mysql_container=container)
+        class Interrupted(BaseException):
+            pass
+        original_write = migration.write_receipt
+        def interrupt_after_guard_drop(path, receipt):
+            original_write(path, receipt)
+            steps = receipt.get('schema_steps', [])
+            if (path == operation and steps and steps[-1].get('part') == '1088_faq_permanent_delete_guard.sql'
+                    and steps[-1].get('index') == 1 and steps[-1].get('status') == 'applied'):
+                raise Interrupted
+        with monkeypatch.context() as crash:
+            crash.setattr(migration, 'write_receipt', interrupt_after_guard_drop)
+            with pytest.raises(Interrupted):
+                migration.apply_schema(config, source, candidate, plan_path, operation, mysql_container=container)
+        assert migration.local_additive_descriptor_state(migration._schema_snapshot(config, candidate), canonical, artifact) == 'absent'
         migration.apply_schema(config, source, candidate, plan_path, operation, mysql_container=container)
         assert migration.verify_candidate(config, source, candidate, operation)['status'] == 'verified'
         first = migration.read_receipt(operation)
@@ -3664,7 +3679,7 @@ def test_historical_accounting_birth_lookup_fresh_and_preserved_migration_rerun_
         assert migration.verify_candidate(config, source, candidate, operation)['status'] == 'verified'
         replay_steps = migration.read_receipt(operation)['schema_steps']
         assert replay_steps[:len(first['schema_steps'])] == first['schema_steps']
-        assert [step['index'] for step in replay_steps if step['index'] > 0] == [1]
+        assert [step['index'] for step in replay_steps if step['part'] == artifact and step['index'] > 0] == [1]
         assert all(step.get('outcome') == 'existing_part_skipped' for step in replay_steps[len(first['schema_steps']):])
         after = migration._schema_snapshot(config, candidate)
         assert migration.local_additive_descriptor_state(after, canonical, artifact) == 'exact'
@@ -3676,7 +3691,7 @@ def test_historical_accounting_birth_lookup_fresh_and_preserved_migration_rerun_
         evidence = {'plan': plan, 'operation': migration.read_receipt(operation),
                     'fresh_index': [row for row in fresh['indexes'] if key(row)],
                     'upgraded_index': [row for row in after['indexes'] if key(row)],
-                    'source_unchanged': True, 'candidate_rows_unchanged': True, 'rerun': 'verified'}
+                    'source_unchanged': True, 'candidate_rows_unchanged': True, 'rerun': 'verified', 'guard_interruption_recovered': True}
         directory = Path('scratch/historical-birth-lookup')
         directory.mkdir(parents=True, exist_ok=True)
         (directory / 'migration.json').write_text(json.dumps(evidence, ensure_ascii=False, default=str, indent=2), encoding='utf-8')

@@ -104,6 +104,10 @@ jobs:
           tests/domains/client-finance/subsystems/client-finance/modules/pricing-configuration/test_historical_pricing_totals.py
           tests/domains/client-finance/subsystems/client-finance/modules/receipt-reconciliation/unit/test_difference_resolution.py
           tests/domains/orders/subsystems/orders/modules/order-terms/contract/test_incomplete_order_terms.py
+      - name: Verify preserved migration boundary guards remain fail closed
+        run: >-
+          python -m pytest -vv tests/test_preserved_database_additive_upgrade_cutover.py
+          -k faq_delete_guard_requires_the_original_candidate_ddl_boundary
       - name: Verify isolated MySQL query to accounting API and read-only snapshots
         env:
           BIRTH_LOOKUP_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
