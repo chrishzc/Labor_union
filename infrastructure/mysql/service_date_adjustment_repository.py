@@ -28,7 +28,7 @@ from subsystems.scheduling.service_date_adjustment import (
 
 
 def query_formal_service_date_adjustment_receipts_batch(
-    connection, case_nos: Sequence[str],
+    connection: Any, case_nos: Sequence[str],
 ) -> dict[str, FormalServiceDateAdjustmentReceiptsSource | None]:
     """Read same-case receipt chains, not original financial assignment attribution.
 
@@ -326,7 +326,7 @@ def _formal_days(cursor, generation_id, suffix):
 
 def load_payroll_service_dates(cursor, generation_id, assignments, service_days, *, lock):
     """Keep date-only adjustments separate from the assignment's financial basis."""
-    return _resolve_payroll_service_dates(
+    return resolve_payroll_service_dates(
         _sql_financial_service_date_source(cursor, lock), generation_id, assignments, service_days,
     )
 
@@ -392,7 +392,7 @@ def load_holiday_priced_service_dates(
                    "WHERE case_no=%s AND is_current=1" + suffix, (case["case_no"],))
     confirmation = cursor.fetchone()
     receipts = _load_formal_receipts(cursor, case["case_no"], confirmation, suffix)
-    return _holiday_priced_rows(financial, effective,
+    return resolve_holiday_priced_rows(financial, effective,
         {int(row["id"]): int(row["staff_id"]) for row in assignments}, receipts, hours_per_day, enabled)
 
 
@@ -435,7 +435,7 @@ def _receipt_attribution_days(value: object) -> tuple[ServiceDay, ...]:
     return tuple(days)
 
 
-def _holiday_priced_rows(
+def resolve_holiday_priced_rows(
     financial: Sequence[Mapping[str, object]], effective: Sequence[Mapping[str, object]],
     assignment_staff: Mapping[int, int], receipts: Sequence[Mapping[str, object]],
     hours_per_day: Decimal, enabled_dates: frozenset[date],
@@ -524,7 +524,7 @@ FinancialDateRows = tuple[Mapping[str, Any], ...]
 
 
 @dataclass(frozen=True, slots=True)
-class _FinancialServiceDateSource:
+class FinancialServiceDateSource:
     normal_rows: Callable[[int], FinancialDateRows]
     effective_rows: Callable[[int], FinancialDateRows]
     actual_start_lineage: Callable[[int], FinancialDateRows]
@@ -532,7 +532,7 @@ class _FinancialServiceDateSource:
     all_assignments: Callable[[int], FinancialDateRows]
 
 
-def _sql_financial_service_date_source(cursor: DictCursor, lock: bool) -> _FinancialServiceDateSource:
+def _sql_financial_service_date_source(cursor: DictCursor, lock: bool) -> FinancialServiceDateSource:
     suffix = " FOR UPDATE" if lock else ""
 
     def normal_rows(generation_id: int) -> FinancialDateRows:
@@ -584,7 +584,7 @@ def _sql_financial_service_date_source(cursor: DictCursor, lock: bool) -> _Finan
         )
         return tuple(cursor.fetchall())
 
-    return _FinancialServiceDateSource(
+    return FinancialServiceDateSource(
         normal_rows, effective_rows, actual_start_lineage, cancellation_lineage, all_assignments,
     )
 
@@ -597,7 +597,7 @@ def load_unadjusted_service_dates(cursor, generation_id, assignment_ids, service
 
 
 def _resolve_unadjusted_service_dates(
-    source: _FinancialServiceDateSource, generation_id: int,
+    source: FinancialServiceDateSource, generation_id: int,
     assignment_ids: Sequence[int], service_days: int,
 ) -> FinancialDateRows:
     current_generation = generation_id
@@ -624,8 +624,8 @@ def _resolve_unadjusted_service_dates(
     return ()
 
 
-def _resolve_payroll_service_dates(
-    source: _FinancialServiceDateSource, generation_id: int,
+def resolve_payroll_service_dates(
+    source: FinancialServiceDateSource, generation_id: int,
     assignments: Sequence[Mapping[str, Any]], service_days: int,
 ) -> FinancialDateRows:
     original = _resolve_unadjusted_service_dates(
@@ -645,7 +645,7 @@ def _cancellation_floor_identities(cursor, generation_id, service_days, rows, *,
 
 
 def _resolve_cancellation_floor_identities(
-    source: _FinancialServiceDateSource, generation_id: int, service_days: int, rows: FinancialDateRows,
+    source: FinancialServiceDateSource, generation_id: int, service_days: int, rows: FinancialDateRows,
 ) -> FinancialDateRows:
     lineage = source.cancellation_lineage(generation_id)
     if not lineage:
@@ -658,7 +658,7 @@ def _resolve_cancellation_floor_identities(
     if parent_generation >= generation_id:
         raise ValueError("payroll_assignment_lineage_invalid")
     assignments = source.all_assignments(parent_generation)
-    basis = _resolve_payroll_service_dates(source, parent_generation, assignments, service_days)
+    basis = resolve_payroll_service_dates(source, parent_generation, assignments, service_days)
     identities = {int(row["assignment_id"]): row.get("financial_assignment_identity", f"assignment:{row['assignment_id']}")
                   for row in basis}
     return tuple(dict(row, financial_assignment_identity=identities.get(

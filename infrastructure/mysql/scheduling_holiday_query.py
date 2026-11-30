@@ -8,6 +8,7 @@ from __future__ import annotations
 from infrastructure.mysql.nas_mutations import call_mutation
 
 import json
+from collections.abc import Mapping
 from datetime import date
 
 from shared_kernel.fingerprints import fingerprint_payload
@@ -43,7 +44,7 @@ class MySqlSchedulingHolidayQuery:
                     _HOLIDAYS_SQL + (" FOR UPDATE" if lock else ""),
                     (service_start_date, service_end_date),
                 )
-                holidays = tuple(_holiday_fact(row) for row in cursor.fetchall())
+                holidays = tuple(parse_holiday_fact(row) for row in cursor.fetchall())
         except HolidayCalendarUnavailable:
             raise
         except Exception as error:
@@ -121,7 +122,7 @@ class MySqlSchedulingHolidayQuery:
             call_mutation(cursor, "lu_nas_delete_holiday_v1", holiday_date)
 
 
-def _holiday_fact(row) -> HolidayFact:
+def parse_holiday_fact(row: Mapping[str, object]) -> HolidayFact:
     holiday_date = row["holiday_date"]
     holiday_name = row["holiday_name"]
     double_pay = row["is_double_pay_default"]

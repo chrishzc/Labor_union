@@ -332,11 +332,11 @@ def test_holiday_merge_prices_both_original_financial_owners(monkeypatch, enable
 
 
 def test_holiday_mapping_exact_reverse_restores_each_original_source():
-    from infrastructure.mysql.service_date_adjustment_repository import _holiday_priced_rows
+    from infrastructure.mysql.service_date_adjustment_repository import resolve_holiday_priced_rows
     first, second, target = date(2026, 11, 9), date(2026, 11, 12), date(2026, 11, 10)
     originals = (ServiceDay(first, 3, None), ServiceDay(second, 7, None))
     merged = (ServiceDay(target, 3, 8),)
-    rows = _holiday_priced_rows(
+    rows = resolve_holiday_priced_rows(
         ({"assignment_id": 101, "work_date": first}, {"assignment_id": 202, "work_date": second}),
         ({"assignment_id": 101, "staff_id": 3, "work_date": first, "service_hours_override": None},
          {"assignment_id": 202, "staff_id": 7, "work_date": second, "service_hours_override": None}),
@@ -348,14 +348,14 @@ def test_holiday_mapping_exact_reverse_restores_each_original_source():
 
 
 def test_holiday_mapping_rejects_missing_per_source_split_instead_of_guessing():
-    from infrastructure.mysql.service_date_adjustment_repository import _holiday_priced_rows, HolidayServiceAttributionError
+    from infrastructure.mysql.service_date_adjustment_repository import resolve_holiday_priced_rows, HolidayServiceAttributionError
     first, second, merged, left, right = (date(2026, 11, value) for value in range(1, 6))
     receipt = _holiday_mapping_receipt(1,
         (ServiceDay(first, 3, None), ServiceDay(second, 7, None)), (ServiceDay(merged, 3, 8),))
     split = _holiday_mapping_receipt(2, (ServiceDay(merged, 3, 8),),
         (ServiceDay(left, 3, 4), ServiceDay(right, 7, 4)))
     with pytest.raises(HolidayServiceAttributionError) as failure:
-        _holiday_priced_rows(
+        resolve_holiday_priced_rows(
             ({"assignment_id": 101, "work_date": first}, {"assignment_id": 202, "work_date": second}),
             ({"assignment_id": 101, "staff_id": 3, "work_date": left, "service_hours_override": 4},
              {"assignment_id": 202, "staff_id": 7, "work_date": right, "service_hours_override": 4}),

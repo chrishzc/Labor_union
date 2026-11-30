@@ -3423,6 +3423,10 @@ def test_holiday_current_pricing_freeze_batch_100_empty_invalid_and_historical_a
         assert len(counted.statements) == 4
         assert len(batch) == 100
         assert batch[cases[0]].frozen_total_ntd == query_case_pricing_total(connection, cases[0]) == 0
+        from infrastructure.mysql.current_case_pricing_totals import query_current_case_pricing_totals
+
+        totals = query_current_case_pricing_totals(connection, cases[:2])
+        assert totals[cases[0]] == 0 and totals[cases[1]] == 32100
         assert batch[cases[1]].frozen_total_ntd is None
         # The slice must not replace a calculable unfrozen T with zero or with a receipt value.
         assert query_case_pricing_total(connection, cases[1]) == 32100
@@ -4558,7 +4562,7 @@ def test_historical_accounting_current_financial_days_unsigned_aggregate_project
     from pymysql.constants import FIELD_TYPE
 
     from infrastructure.mysql.current_case_financial_days import _Order, query_current_case_financial_days_batch
-    from infrastructure.mysql.order_terms_read_model import _validate_scheduling_aggregate_state
+    from infrastructure.mysql.order_terms_read_model import validate_scheduling_aggregate_state
 
     present, empty, absent, conflict = cases = ('466TYPEACTIVE', '466TYPEEMPTY', '466TYPEABSENT', '466TYPECONFLICT')
     for case_no in cases:
@@ -4627,9 +4631,9 @@ def test_historical_accounting_current_financial_days_unsigned_aggregate_project
             assert (order.aggregate_version, order.generation_counter, order.effective_generation_id) == expected[case_no]
             if case_no == conflict:
                 with pytest.raises(ValueError, match='^scheduling_generation_conflict$'):
-                    _validate_scheduling_aggregate_state(order.model_dump())
+                    validate_scheduling_aggregate_state(order.model_dump())
             else:
-                _validate_scheduling_aggregate_state(order.model_dump())
+                validate_scheduling_aggregate_state(order.model_dump())
         for case_no in (present, empty, absent):
             source = batch[case_no]
             assert source is not None and source.missing == ()
@@ -4771,6 +4775,13 @@ def test_historical_accounting_current_financial_days_same_snapshot_parity_mysql
         requested = (*cases.values(), cases['merge'].lower(), '466FDABSENT')
         batch = query_current_case_financial_days_batch(recording, requested)
         assert tuple(batch) == requested and batch['466FDABSENT'] is None
+        from infrastructure.mysql.current_case_pricing_totals import query_current_case_pricing_totals
+
+        totals = query_current_case_pricing_totals(recording, (*cases.values(), '466FDABSENT'))
+        assert totals == {
+            case_no: (None if label == 'history' else query_case_pricing_total(connection, case_no))
+            for label, case_no in cases.items()
+        } | {'466FDABSENT': None}
         assert batch[cases['merge'].lower()] == batch[cases['merge']]
         assert query_current_case_financial_days_batch(recording, tuple(reversed(requested))) == batch
         present = {case_no: source for case_no, source in batch.items() if source is not None}

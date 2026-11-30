@@ -261,7 +261,7 @@ def load_client_pricing_charge_days(cursor, order_row, *, lock: bool, allow_plan
             Decimal(str(order_row["service_hours_per_day"])), lock=lock,
         )
 
-    return _resolve_client_pricing_charge_days(
+    return resolve_client_pricing_charge_days(
         order_row, generation, schedules, allow_planned=allow_planned,
         committed_days=lambda: _contract_charge_days(cursor, case_no, schedules, lock),
         confirmed_dates=lambda: _select_confirmed_service_dates(cursor, case_no, lock)[1],
@@ -270,7 +270,7 @@ def load_client_pricing_charge_days(cursor, order_row, *, lock: bool, allow_plan
     )
 
 
-def _resolve_client_pricing_charge_days(
+def resolve_client_pricing_charge_days(
     order_row: Mapping[str, Any], generation: Mapping[str, Any] | None,
     schedules: tuple[Mapping[str, Any], ...], *, allow_planned: bool,
     committed_days: Callable[[], tuple[ClientChargeDay, ...]],
@@ -387,7 +387,7 @@ def select_scheduling_aggregate(
     aggregate_row = cursor.fetchone()
     if not isinstance(aggregate_row, Mapping):
         return _empty_scheduling_aggregate(case_no)
-    _validate_scheduling_aggregate_state(aggregate_row)
+    validate_scheduling_aggregate_state(aggregate_row)
     return aggregate_row
 
 
@@ -743,7 +743,7 @@ def _service_started(actual_start_date, segments) -> bool:
     return actual_start_date is not None and bool(segments)
 
 
-def _validate_scheduling_aggregate_state(aggregate_row) -> None:
+def validate_scheduling_aggregate_state(aggregate_row: Mapping[str, Any]) -> None:
     if aggregate_row["effective_generation_id"] is not None:
         return
     if (

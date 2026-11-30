@@ -9,21 +9,21 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from domains.client_finance.obligation_planning import ClientChargeDay
 from domains.orders.lifecycle import OrderLifecycleStatus
 from infrastructure.mysql.order_terms_read_model import (
-    _resolve_client_pricing_charge_days,
-    _validate_scheduling_aggregate_state,
+    resolve_client_pricing_charge_days,
+    validate_scheduling_aggregate_state,
 )
 from infrastructure.mysql.pricing_configuration_repository import (
     ServiceShorteningPricingBasis,
-    _service_shortening_pricing_basis,
+    resolve_service_shortening_pricing_basis,
     valid_service_shortening_charge_days,
 )
-from infrastructure.mysql.scheduling_holiday_query import _holiday_fact
+from infrastructure.mysql.scheduling_holiday_query import parse_holiday_fact
 from infrastructure.mysql.service_date_adjustment_repository import (
     FinancialDateRows,
     HolidayServiceAttributionError,
-    _FinancialServiceDateSource,
-    _holiday_priced_rows,
-    _resolve_payroll_service_dates,
+    FinancialServiceDateSource,
+    resolve_holiday_priced_rows,
+    resolve_payroll_service_dates,
     query_formal_service_date_adjustment_receipts_batch,
 )
 
@@ -175,7 +175,7 @@ def query_current_case_financial_days_batch(
             result[case_no] = CurrentCaseFinancialDaysSource(case_no, missing=(missing,))
             continue
         try:
-            _validate_scheduling_aggregate_state(order.model_dump())
+            validate_scheduling_aggregate_state(order.model_dump())
         except ValueError:
             result[case_no] = CurrentCaseFinancialDaysSource(case_no, missing=("formal_generation_required",))
             continue
@@ -205,7 +205,7 @@ def query_current_case_financial_days_batch(
         if row["effective_marker"] == 1 and row["is_work_day"] == 1
     ))
     receipts = query_formal_service_date_adjustment_receipts_batch(connection, needs_receipts)
-    source = _FinancialServiceDateSource(
+    source = FinancialServiceDateSource(
         normal_rows=lambda gid: tuple(sorted((row for row in generations[gid].schedules
             if row["is_work_day"] == 1 and row["service_hours_override"] is None),
             key=lambda row: (row["assignment_id"], row["work_date"]))),
@@ -232,7 +232,7 @@ def query_current_case_financial_days_batch(
         ) -> FinancialDateRows:
             service_days = order.service_days
             assert service_days is not None
-            financial = _resolve_payroll_service_dates(source, generation_id, assignments, service_days)
+            financial = resolve_payroll_service_dates(source, generation_id, assignments, service_days)
             effective = tuple(row for row in schedules if row["is_work_day"] == 1)
             if not effective or not any(row["work_date"] in enabled for row in effective):
                 return tuple(dict(row, holiday_hours=Decimal(0), holiday_hour_segments=()) for row in financial)
@@ -252,7 +252,7 @@ def query_current_case_financial_days_batch(
                                   "hours_override": day.hours_override} for day in receipt.inserted],
                 },
             } for receipt in receipt_source.receipts)
-            return _holiday_priced_rows(financial, effective,
+            return resolve_holiday_priced_rows(financial, effective,
                 {int(row["id"]): int(row["staff_id"]) for row in assignments}, raw_receipts,
                 Decimal(str(order.service_hours_per_day)), enabled)
 
@@ -260,7 +260,7 @@ def query_current_case_financial_days_batch(
             raise _SourceUnavailable("formal_effective_days_required")
 
         try:
-            days = _resolve_client_pricing_charge_days(
+            days = resolve_client_pricing_charge_days(
                 order.model_dump(), {"id": generation_id}, schedules,
                 allow_planned=shortening[case_no] is None,
                 committed_days=unavailable_fallback, confirmed_dates=unavailable_fallback,
@@ -390,7 +390,7 @@ def _load_no_generation_sources(
             raise _SourceUnavailable("formal_generation_required")
 
         try:
-            days = _resolve_client_pricing_charge_days(
+            days = resolve_client_pricing_charge_days(
                 order.model_dump(), None, (), allow_planned=True,
                 committed_days=lambda case_no=case_no: committed[case_no],
                 confirmed_dates=lambda case_no=case_no: confirmed[case_no],
@@ -433,7 +433,7 @@ def _load_shortening_sources(connection: Any, cases: tuple[str, ...], orders: Ma
         changed = [row for row in history if row["before_days"] is not None and row["after_days"] is not None
                    and row["before_days"] != row["after_days"]]
         receipt = max(changed, key=lambda row: row["order_version"], default=None)
-        result[case_no] = _service_shortening_pricing_basis(orders[case_no].model_dump(), receipt)
+        result[case_no] = resolve_service_shortening_pricing_basis(orders[case_no].model_dump(), receipt)
     return result, failures
 
 
@@ -576,6 +576,6 @@ def _load_enabled_holidays(connection: Any, service_dates: tuple[date, ...]) -> 
                 f"WHERE holiday_date IN ({','.join('%s' for _ in part)})", part,
             )
             rows: FinancialDateRows = cursor.fetchall()
-            facts = tuple(_holiday_fact(row) for row in rows)
+            facts = tuple(parse_holiday_fact(row) for row in rows)
         enabled.update(item.holiday_date for item in facts if item.is_double_pay_default)
     return frozenset(enabled)

@@ -235,10 +235,10 @@ def find_service_shortening_pricing_basis(
         (order['case_no'],),
     )
     receipt = cursor.fetchone()
-    return _service_shortening_pricing_basis(order, receipt)
+    return resolve_service_shortening_pricing_basis(order, receipt)
 
 
-def _service_shortening_pricing_basis(
+def resolve_service_shortening_pricing_basis(
     order: Mapping[str, Any], receipt: Mapping[str, Any] | None,
 ) -> ServiceShorteningPricingBasis | None:
     service_days = order.get('service_days')
@@ -261,11 +261,20 @@ def valid_service_shortening_charge_days(order_row: Mapping[str, Any], days: Seq
     return True
 
 
+def calculate_current_case_pricing_total(
+    pricing: CasePricingTerms, daily_hours: Decimal, floor_fee: int, days: Sequence[ClientChargeDay],
+) -> int:
+    from domains.client_finance.pricing_policy import calculate_case_total_amount, calculate_holiday_premium
+
+    gross = calculate_case_total_amount(pricing, tuple((daily_hours, day.is_double_pay) for day in days), floor_fee)
+    return gross + calculate_holiday_premium(pricing, tuple(
+        (daily_hours, day.holiday_hour_segments or ((Decimal(0), day.holiday_hours),)) for day in days
+    ))
+
+
 def query_case_pricing_total(connection, case_no: str, *, for_update: bool = False) -> int | None:
     """Case total from formal pricing and service facts, independent of payment terms."""
-    from domains.client_finance.pricing_policy import (
-        calculate_case_total_amount, calculate_holiday_premium,
-    )
+    from domains.client_finance.pricing_policy import calculate_case_total_amount
     from infrastructure.mysql.holiday_repricing import load_frozen_holiday_case_total
     from infrastructure.mysql.order_terms_read_model import load_client_pricing_charge_days, select_order
 
@@ -319,10 +328,7 @@ def query_case_pricing_total(connection, case_no: str, *, for_update: bool = Fal
                 return None
             if shortening is not None and not valid_service_shortening_charge_days(order, days):
                 return None
-            gross = calculate_case_total_amount(pricing, tuple((daily_hours, day.is_double_pay) for day in days), floor)
-            return gross + calculate_holiday_premium(pricing, tuple(
-                (daily_hours, day.holiday_hour_segments or ((Decimal(0), day.holiday_hours),)) for day in days
-            ))
+            return calculate_current_case_pricing_total(pricing, daily_hours, floor, days)
     except ValueError:
         return None
 
