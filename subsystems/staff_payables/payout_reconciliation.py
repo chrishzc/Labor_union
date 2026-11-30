@@ -156,9 +156,11 @@ class StaffPayoutReconciliationWorkflow:
         self._repository = repository
         self._unit_of_work_factory = unit_of_work_factory
 
-    def preview(self, selection: StaffPayoutSelection, correlation_id: CorrelationId) -> StaffPayoutReconciliationPreview:
+    def preview(
+        self, selection: StaffPayoutSelection, correlation_id: CorrelationId, *, for_update: bool = False,
+    ) -> StaffPayoutReconciliationPreview:
         try:
-            facts = self._repository.load(selection, for_update=False)
+            facts = self._repository.load(selection, for_update=for_update)
         except ValueError as error:
             raise _domain_error(correlation_id, str(error)) from error
         return _build_typed_preview(selection, facts, correlation_id)

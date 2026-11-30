@@ -116,6 +116,10 @@ export function BankTransactionReviewActions({ row, offerPairing, disabled, onBu
           <input type="radio" name="bank-case-candidate" checked={selected === candidate} onChange={() => setSelected(candidate)} />
           {candidate.case_no} · {purposeLabels[candidate.purpose]}
           {candidate.purpose === 'staff_salary' && ` · ${candidate.person_name ?? `月嫂編號 ${candidate.person_id}`}`}
+          {' · 待核銷金額 '}
+          {candidate.outstanding_amount?.status === 'known'
+            ? financeMoney(candidate.outstanding_amount.amount_ntd)
+            : candidate.outstanding_amount?.status === 'not_established' ? '尚未建帳' : '金額待確認'}
           {!reviewPurpose && <> · 預估補助入帳 {candidate.estimated_subsidy_payment_date ?? '—'}
             {candidate.purpose === 'staff_salary' && <> · 預估薪資入帳 {candidate.estimated_self_funded_staff_due_date ?? '—'}</>}
           </>}
@@ -435,7 +439,10 @@ export function FinanceBankReconciliationWorkspace({
     setRematch({ kind: 'loading' });
     try {
       const result = await financeImportMutationClient.reconcilePending();
-      setRematch({ kind: 'ready', data: `已查核 ${result.checked_count} 筆，核銷 ${result.reconciled_count} 筆，仍待核對 ${result.pending_count} 筆。` });
+      const backfilled = result.payroll_backfilled_count
+        ? `已補建 ${result.payroll_backfilled_count} 筆月嫂應付。`
+        : '';
+      setRematch({ kind: 'ready', data: `已查核 ${result.checked_count} 筆，核銷 ${result.reconciled_count} 筆，仍待核對 ${result.pending_count} 筆。${backfilled}` });
     } catch {
       setRematch({ kind: 'error', message: '無法確認批次核銷結果，請查核明細後再試。' });
     } finally {

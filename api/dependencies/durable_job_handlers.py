@@ -18,6 +18,7 @@ from shared_kernel.durable_job_queue import (
     TerminalDurableJobError,
 )
 from subsystems.jobs.durable_job_worker import JobHandler
+from subsystems.payroll.completed_backfill_jobs import COMPLETED_PAYROLL_BACKFILL_COMMAND
 
 
 def finance_import_batch_apply_handler(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
@@ -75,6 +76,7 @@ def default_job_handlers() -> dict[str, JobHandler]:
         "orders_auto_completion_apply": order_auto_completion_handler,
         "orders_historical_service_completion_apply": historical_service_completion_handler,
         "payroll_rebuild_apply": payroll_rebuild_apply_handler,
+        COMPLETED_PAYROLL_BACKFILL_COMMAND: completed_payroll_backfill_handler,
         "staff_payout_apply": staff_payout_apply_handler,
     }
 
@@ -561,6 +563,39 @@ def _historical_service_completion_request(payload: dict[str, Any]):
         payload["reason"],
         CorrelationId(payload["correlation_id"]),
     )
+
+
+def completed_payroll_backfill_handler(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """Recheck and fill one completed case in its own Payroll transaction."""
+    from infrastructure.mysql.mysql_adapter import get_connection
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+    from pymysql.err import OperationalError
+    from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
+    from subsystems.payroll.historical_baseline_obligation_sync import synchronize_missing_completed_payroll
+
+    case_no = payload["case_no"]
+    with get_connection() as connection:
+        try:
+            with MySqlUnitOfWork(connection) as unit_of_work:
+                result = synchronize_missing_completed_payroll(
+                    connection,
+                    case_no,
+                    actor=ActorContext(payload["actor"]),
+                    key=IdempotencyKey(payload["idempotency_key"]),
+                    correlation_id=CorrelationId(payload["correlation_id"]),
+                )
+                reference = ":".join(filter(None, (
+                    COMPLETED_PAYROLL_BACKFILL_COMMAND, case_no, result.action, result.reason,
+                )))
+                unit_of_work.commit()
+        except OperationalError as error:
+            if _is_retryable_mysql_error(error):
+                raise RetryableDurableJobError(
+                    "completed_payroll_backfill_transaction_temporarily_unavailable",
+                    "Completed Payroll backfill transaction is temporarily unavailable.",
+                ) from error
+            raise
+    return asdict(result), reference
 
 
 def finance_import_correction_apply_handler(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:

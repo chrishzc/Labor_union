@@ -191,7 +191,7 @@ class FinanceImportPlan:
 def build_finance_import_plan(
     facts: FinanceImportBatchFacts,
 ) -> FinanceImportPlan:
-    blocking_codes = _batch_blocking_codes(facts)
+    blocking_codes = finance_import_batch_blocking_codes(facts)
     planned_rows = tuple(_planned_row(row) for row in facts.rows)
     counts = _preview_counts(facts, planned_rows)
     summaries = _dispatch_summaries(planned_rows)
@@ -334,7 +334,7 @@ def _row_blocking_codes(row: CanonicalFinanceImportRow) -> tuple[str, ...]:
     return tuple(sorted(blockers))
 
 
-def _batch_blocking_codes(
+def finance_import_batch_blocking_codes(
     facts: FinanceImportBatchFacts,
 ) -> tuple[str, ...]:
     blockers = set(facts.integrity_violations)

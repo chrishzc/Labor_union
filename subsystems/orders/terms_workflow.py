@@ -43,6 +43,7 @@ from shared_kernel.fingerprints import fingerprint_payload
 from shared_kernel.identities import CorrelationId, ExpectedVersion
 from shared_kernel.ports import UnitOfWork
 from shared_kernel.validation import require_canonical_text
+from subsystems.client_finance.pricing_configuration import HistoricalRepricingPlan
 from subsystems.payroll.terms_impact import (
     build_payroll_terms_impact,
     build_payroll_rate_correction_impact,
@@ -76,6 +77,7 @@ class OrderTermsRegistryFacts:
     scheduling_generation: int
     client_finance_version: int | None
     payroll_version: int | None
+    historical_accounting_pending: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +102,7 @@ class TermsWorkflowFacts:
     confirmed_service_date_version: int | None = None
     confirmed_service_dates: tuple[Any, ...] = ()
     actual_end_date: date | None = None
-    historical_correction: Any | None = None
+    historical_correction: HistoricalRepricingPlan | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,7 +158,7 @@ class OrderTermsPreview:
     scheduling_replacement_required: bool
     fingerprint: Any
     requires_formal_apply: bool = True
-    historical_correction: Any | None = None
+    historical_correction: HistoricalRepricingPlan | None = None
     actual_start_date: date | None = None
 
 
@@ -319,8 +321,9 @@ class OrderTermsWorkflow:
     def preview(self, case_no: str, proposed_terms: Any, *,
                 replacement_service_dates=None, replacement_allocations=(), floor_fee_correction=False,
                 allow_started_service_change=False, replacement_assignment_dates=()) -> Any:
+        options = {"floor_fee_correction": True} if floor_fee_correction else {}
         return self._build_preview(
-            self._repository.load_for_preview(case_no, proposed_terms=proposed_terms), proposed_terms,
+            self._repository.load_for_preview(case_no, proposed_terms=proposed_terms, **options), proposed_terms,
             replacement_service_dates, replacement_allocations, floor_fee_correction,
             allow_started_service_change, replacement_assignment_dates,
         )
@@ -347,6 +350,7 @@ class OrderTermsWorkflow:
                 return replay
         facts = self._repository.load_for_apply(
             request.case_no, staff_ids, proposed_terms=request.proposed_terms,
+            **({"floor_fee_correction": True} if request.floor_fee_correction else {}),
         )
         preview = self._fresh_preview(request, facts, staff_ids)
         receipt = _build_receipt(preview)
@@ -417,6 +421,8 @@ class OrderTermsWorkflow:
         validate_terms_change(facts.order, proposed_terms, floor_fee_correction=floor_fee_correction)
         if ((facts.order.service_data_locked or facts.order.historical_service_completed) and not floor_fee_correction
                 and is_unique_cooking_requirement_correction(facts.order.terms, proposed_terms)
+                and (not facts.order.historical_terms_correction_available
+                    or facts.order.terms.requires_cooking != proposed_terms.requires_cooking)
                 and replacement_service_dates is None and not replacement_allocations
                 and not replacement_assignment_dates and not allow_started_service_change):
             scheduling = build_preassignment_cooking_correction_candidate(
@@ -436,23 +442,34 @@ class OrderTermsWorkflow:
                     'order_version': facts.order.version,
                     'scheduling_version': facts.scheduling.aggregate_version}), False,
             )
-        _validate_started_service_change(
-            facts, proposed_terms, replacement_service_dates, allow_started_service_change,
-        )
+        historical_contract = facts.order.historical_terms_correction_available and not floor_fee_correction
+        if not historical_contract:
+            _validate_started_service_change(
+                facts, proposed_terms, replacement_service_dates, allow_started_service_change,
+            )
         if replacement_assignment_dates and (not allow_started_service_change or replacement_service_dates is None):
             raise ValueError("started_service_change_scope")
         if floor_fee_correction and (replacement_service_dates is not None or replacement_allocations):
             raise ValueError("floor_fee_correction_must_only_change_fee")
-        if facts.historical_correction is not None:
-            if not floor_fee_correction:
+        if historical_contract or facts.historical_correction is not None:
+            if not floor_fee_correction and not historical_contract:
                 raise ValueError('historical_closed_service_requires_floor_fee_correction')
-            scheduling = _scheduling_candidate(facts, proposed_terms)
+            if historical_contract and (replacement_service_dates is not None or replacement_allocations
+                    or replacement_assignment_dates or allow_started_service_change):
+                raise ValueError("historical_terms_scheduling_change_conflict")
+            scheduling = build_preassignment_terms_candidate(
+                replace(facts.scheduling, segments=(), service_started=False),
+                facts.order.terms, proposed_terms,
+            )
             lifecycle = build_financial_correction_lifecycle_impact(facts.lifecycle, facts.actual_end_date, self._clock.now())
             plan = facts.historical_correction
+            client_version = facts.client_finance.account_version if facts.client_finance is not None else None
+            payroll_version = facts.payroll.payroll_version if facts.payroll is not None else None
             return OrderTermsPreview(facts.order.terms, proposed_terms, scheduling, facts.order.version,
-                facts.scheduling.aggregate_version, facts.scheduling.generation_number, plan.client_version, plan.payroll_version,
+                facts.scheduling.aggregate_version, facts.scheduling.generation_number, client_version, payroll_version,
                 None, None, lifecycle, facts.planned_end_date, None, facts.confirmed_service_date_version, False,
-                fingerprint_payload({'historical_floor_fee_correction': asdict(plan), 'before': facts.order.terms.canonical_payload(),
+                fingerprint_payload({('historical_terms_correction' if historical_contract else 'historical_floor_fee_correction'):
+                    asdict(plan) if plan is not None else None, 'before': facts.order.terms.canonical_payload(),
                     'after': proposed_terms.canonical_payload(), 'order_version': facts.order.version,
                     'scheduling_version': facts.scheduling.aggregate_version}), True, plan)
         replacement_start = min(facts.planned_service_dates, default=facts.lifecycle.actual_start_date)
@@ -949,8 +966,8 @@ def _build_receipt(preview):
         scheduling_version,
         scheduling_generation,
         (
-            preview.historical_correction.client_version + int(preview.historical_correction.client_changed)
-            if preview.historical_correction is not None else
+            preview.client_finance_version + int(preview.historical_correction.client_changed)
+            if preview.historical_correction is not None and preview.client_finance_version is not None else
             preview.client_finance_impact.resulting_account_version
             if preview.requires_formal_apply and preview.client_finance_impact is not None
             else preview.client_finance_version

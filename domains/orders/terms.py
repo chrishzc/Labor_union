@@ -134,6 +134,7 @@ class OrderAggregateFacts:
     service_data_locked: bool
     client_identity_status: str
     historical_service_completed: bool = False
+    historical_terms_correction_available: bool = False
 
     def __post_init__(self) -> None:
         require_canonical_text(
@@ -204,7 +205,7 @@ def validate_terms_change(
         if proposed_terms.floor_fee == current.terms.floor_fee:
             raise ValueError("floor_fee_correction_requires_change")
         return
-    if current.service_data_locked:
+    if current.service_data_locked and not current.historical_terms_correction_available:
         if not is_unique_cooking_requirement_correction(current.terms, proposed_terms):
             raise ValueError("service_data_locked")
     if (

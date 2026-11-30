@@ -10,6 +10,7 @@ from api.dependencies.internal_service_auth import (
     require_operation_service,
 )
 from api.dependencies.private_operations import (
+    enqueue_completed_payroll_backfill_page,
     inspect_react_admin_artifact_health,
     inspect_runtime_readiness,
     record_monitor_cycle,
@@ -20,6 +21,8 @@ from api.dependencies.line_worker_operation import run_line_cycle
 from api.dependencies.maintenance_operation import run_incident_maintenance_cycle
 from api.schemas.base import BaseResponse
 from api.schemas.private_operations import (
+    CompletedPayrollBackfillPageRequest,
+    CompletedPayrollBackfillPageView,
     DurableWorkerCycleRequest,
     MonitorCycleRequest,
     MonitorCycleResponse,
@@ -108,6 +111,27 @@ def run_durable_job_once(
     except Exception as error:
         raise _operation_unavailable("durable_job_cycle_failed", error) from error
     return BaseResponse(data=WorkerCycleResponse(processed=processed, operation="durable_job"))
+
+
+@router.post(
+    "/durable-jobs/completed-payroll-backfill-page",
+    response_model=BaseResponse[CompletedPayrollBackfillPageView],
+)
+def dispatch_completed_payroll_backfill_page(
+    request: CompletedPayrollBackfillPageRequest,
+    principal: InternalServicePrincipal = Depends(require_internal_service),
+) -> BaseResponse[CompletedPayrollBackfillPageView]:
+    _require_bound_service(principal, request.runtime_identity, "durable-job-worker")
+    try:
+        page = enqueue_completed_payroll_backfill_page(
+            request.sweep_id,
+            after_case_no=request.after_case_no,
+            through_case_no=request.through_case_no,
+            page_size=request.page_size,
+        )
+    except Exception as error:
+        raise _operation_unavailable("completed_payroll_backfill_enqueue_failed", error) from error
+    return BaseResponse(data=CompletedPayrollBackfillPageView.model_validate(page))
 
 
 @router.post("/knowledge/run-once", response_model=BaseResponse[WorkerCycleResponse])

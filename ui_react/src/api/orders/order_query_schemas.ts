@@ -98,6 +98,8 @@ export const OrderTermsSchema = z.strictObject({
   service_quantity_lock_reason: z.enum(['service_started', 'service_started_replacement_blocked']).nullish(),
   actual_start_date: DateOnlySchema.nullish(),
   floor_fee_correction_available: z.boolean().optional(),
+  historical_terms_correction_available: z.boolean().optional(),
+  historical_accounting_pending: z.array(z.string().min(1)).optional(),
   terms: OrderTermsDetailSchema,
   confirmed_service_dates: z.array(DateOnlySchema).optional(),
   confirmed_service_date_version: z.number().int().nonnegative().nullable().optional(),

@@ -276,6 +276,7 @@ def _seed_bank_row(
     reason: str,
     matched_staff_id: int | None = None,
     target_identities: list[str] | None = None,
+    classification_evidence: tuple[str, ...] = (),
     reconciliation_status: str = "pending",
     source_reference: str | None = None,
 ) -> int:
@@ -321,7 +322,7 @@ def _seed_bank_row(
         "batch_id,finance_import_row_id,classification_version,canonical_fact_version,"
         "classification_type,disposition,decision_facts_fingerprint,target_identities,"
         "evidence,available_actions,actor,reason"
-        ") VALUES(%s,%s,1,1,%s,%s,%s,%s,'[]','[]','synthetic',%s)",
+        ") VALUES(%s,%s,1,1,%s,%s,%s,%s,%s,'[]','synthetic',%s)",
         (
             batch_id,
             row_id,
@@ -329,6 +330,7 @@ def _seed_bank_row(
             disposition,
             _fingerprint(f"evt:{row_id}"),
             targets_json,
+            json.dumps(classification_evidence),
             reason,
         ),
     )
@@ -797,6 +799,126 @@ def test_historical_payroll_via_real_browser(mysql_connection, monkeypatch, tmp_
             except Exception:
                 print("Browser document text unavailable.")
             raise
+        finally:
+            browser.close()
+
+
+@pytest.mark.skipif(os.getenv("PAYROLL_BROWSER_E2E") != "1", reason="requires the dedicated CI Chromium step")
+def test_bank_rematch_backfills_historical_payroll_via_real_browser(mysql_connection, monkeypatch, tmp_path):
+    from playwright.sync_api import expect, sync_playwright
+
+    password = secrets.token_urlsafe(32)
+    username = "payroll-rematch-browser-fixture"
+    for name, value in {
+        "PYTHON_DOTENV_DISABLED": "1",
+        "APP_ENV": "development",
+        "ACCESS_CONTROL_PROFILE": "local_developer_session",
+        "ENABLE_ADMIN_AUTH": "true",
+        "DEV_ROOT_USERNAME": username,
+        "DEV_ROOT_PASSWORD": password,
+    }.items():
+        monkeypatch.setenv(name, value)
+
+    case_no = "115994467"
+    recipient = "Browser rematch caregiver"
+    reference = "REF-BROWSER-REMATCH-467"
+    with mysql_connection.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO admin_users(username,password_hash,display_name,role) "
+            "VALUES(%s,%s,'Browser Rematch Verifier','system_admin')",
+            (username, hash_admin_password(password)),
+        )
+        cursor.execute("INSERT INTO admin_root_account(singleton_key,admin_user_id) VALUES(1,%s)", (cursor.lastrowid,))
+        _, staff = _seed_historical_case(
+            cursor, case_no=case_no, client_name="Browser rematch case",
+            staff_specs=({"name": recipient, "identity_card": "F223456097"},),
+        )
+        staff_id = staff[0]["staff_id"]
+        batch_id = _seed_bank_batch(cursor)
+        row_id = _seed_bank_row(
+            cursor, batch_id=batch_id, format_id="sinopac", direction="outgoing",
+            amount_ntd=1, tx_date=date(2026, 8, 20), counterparty_name=recipient,
+            memo="Synthetic manual staff pairing", classification_type="staff_payout",
+            disposition="business_pending", reason="manual_bank_case_pairing",
+            matched_staff_id=staff_id, source_reference=reference,
+            classification_evidence=(f"bank-paired-case:{case_no}",),
+        )
+        cursor.execute("UPDATE finance_import_batches SET status='completed' WHERE id=%s", (batch_id,))
+        cursor.execute(
+            "INSERT INTO finance_import_batch_contracts(batch_id,batch_identity,source_content_digest,"
+            "classifier_version,fingerprint_version,batch_version) VALUES(%s,%s,%s,'fixture','fixture',1)",
+            (batch_id, f"finance-import-batch:{batch_id}", _fingerprint("browser-rematch-backfill")),
+        )
+    mysql_connection.commit()
+
+    def snapshot():
+        result = _snapshot_tables(mysql_connection, case_nos=(case_no,), staff_ids=(staff_id,), bank_row_ids=(row_id,))
+        mysql_connection.commit()
+        return result
+
+    before = snapshot()
+    assert not before["staff_obligations"]
+    assert before["bank_rows"][0]["reconciliation_status"] == "pending"
+    reconcile_path = "/api/v1/finance-import/pending/reconcile"
+    with _browser_payroll_app(tmp_path) as base, sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        writes = []
+        try:
+            page.goto(f"{base}/api/v1/admin/auth/development-session", wait_until="domcontentloaded")
+            assert page.evaluate("""async () => {
+                const response = await fetch('/api/v1/admin/auth/development-session', {method: 'POST'});
+                if (response.ok) {
+                    const {data} = await response.json();
+                    sessionStorage.setItem('union_admin_session_token', data.access_token);
+                    sessionStorage.setItem('union_admin_session_user', JSON.stringify(data.admin));
+                }
+                return response.status;
+            }""") == 200
+            page.on("request", lambda request: writes.append(urlsplit(request.url).path)
+                    if request.method in {"POST", "PUT", "PATCH", "DELETE"}
+                    and request.url.startswith(f"{base}/api/") else None)
+            page.goto(f"{base}/admin/#finance?tab=bank", wait_until="domcontentloaded")
+            entry = page.get_by_role("button", name=f"核對交易 {reference}")
+            expect(entry).to_be_visible(timeout=20000)
+            page.reload(wait_until="domcontentloaded")
+            expect(entry).to_be_visible(timeout=20000)
+            assert not writes
+            assert snapshot() == before
+
+            def rematch():
+                def is_bank_list(response):
+                    request = response.request
+                    return request.method == "GET" and urlsplit(response.url).path == "/api/v1/finance-import/bank-transactions"
+
+                with page.expect_response(is_bank_list, timeout=30000) as refreshed:
+                    with page.expect_response(lambda response: response.url.endswith(reconcile_path)
+                                              and response.request.method == "POST", timeout=30000) as posted:
+                        page.get_by_role("button", name="重新配對並核銷").click()
+                assert posted.value.ok, posted.value.text()
+                assert refreshed.value.ok, refreshed.value.text()
+                assert row_id in {item["row_id"] for item in refreshed.value.json()["data"]["items"]}
+                expect(entry).to_be_visible()
+                return posted.value.json()["data"]
+
+            receipt = rematch()
+            assert receipt["payroll_backfilled_count"] == 1
+            assert receipt["reconciled_count"] == 0 and receipt["pending_count"] == 1
+            expect(page.get_by_text("已補建 1 筆月嫂應付。", exact=False)).to_be_visible()
+            after = snapshot()
+            payable, = after["staff_obligations"]
+            assert payable["staff_id"] == staff_id and payable["amount_due_ntd"] == 48000
+            assert payable["due_date"] is None and payable["status"] == "open"
+            assert after["orders"] == before["orders"]
+            assert after["bank_rows"] == before["bank_rows"]
+            assert not after["staff_payout_events"] and not after["staff_payout_links"]
+
+            repeated = rematch()
+            assert repeated["payroll_backfilled_count"] == repeated["reconciled_count"] == 0
+            assert repeated["pending_count"] == 1
+            expect(page.get_by_text("已補建 1 筆月嫂應付。", exact=False)).to_have_count(0)
+            assert writes == [reconcile_path, reconcile_path]
+            assert snapshot() == after
         finally:
             browser.close()
 
@@ -1624,3 +1746,41 @@ def test_star_case5_ap_export_guardrails_for_undated_and_missing_account_mysql(m
             (staff_undated, staff_no_acct),
         )
         assert int(cursor.fetchone()["cnt"]) == 0
+
+
+def test_bank_pairing_amount_lookup_reads_only_exact_scopes_mysql(mysql_connection):
+    from infrastructure.mysql.bank_pairing_candidate_amounts import load_bank_pairing_candidate_amounts
+    from subsystems.finance_import.query import BankPairingAmountScope
+
+    payable_case = "115009468"
+    unsynced_case = "115009469"
+    with mysql_connection.cursor() as cursor:
+        client_id, staff = _seed_historical_case(
+            cursor, case_no=payable_case, client_name="Synthetic bank candidate payable",
+            staff_specs=({"name": "Synthetic bank candidate caregiver", "identity_card": "F223457468"},),
+        )
+        _, unsynced_staff = _seed_historical_case(
+            cursor, case_no=unsynced_case, client_name="Synthetic bank candidate unsynced",
+            staff_specs=({"name": "Synthetic bank candidate unsynced caregiver", "identity_card": "F223457469"},),
+        )
+    assert synchronize_historical_payroll(mysql_connection, payable_case)["action"] == "created"
+    mysql_connection.commit()
+
+    staff_id = staff[0]["staff_id"]
+    unsynced_id = unsynced_staff[0]["staff_id"]
+    snapshot_scope = {"case_nos": (payable_case, unsynced_case), "staff_ids": (staff_id, unsynced_id)}
+    snapshot = _snapshot_tables(mysql_connection, **snapshot_scope)
+    same_person = BankPairingAmountScope(payable_case, "staff_salary", staff_id, "sinopac")
+    other_case_person = BankPairingAmountScope(payable_case, "staff_salary", unsynced_id, "sinopac")
+    unsynced = BankPairingAmountScope(unsynced_case, "staff_salary", unsynced_id, "sinopac")
+    other_purpose = BankPairingAmountScope(payable_case, "client_refund", client_id, "sinopac")
+    with mysql_connection.cursor() as cursor:
+        amounts = load_bank_pairing_candidate_amounts(cursor, (same_person, other_case_person, unsynced, other_purpose))
+    assert amounts == {
+        same_person: {"status": "known", "amount_ntd": 48000},
+        other_case_person: {"status": "not_established"},
+        unsynced: {"status": "not_established"},
+        other_purpose: {"status": "not_established"},
+    }
+    assert _snapshot_tables(mysql_connection, **snapshot_scope) == snapshot
+    mysql_connection.commit()

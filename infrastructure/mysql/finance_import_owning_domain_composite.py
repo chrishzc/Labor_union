@@ -5,10 +5,11 @@ Description: 在單一借用交易中透過各責任 Domain 執行 Finance Impor
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 import hashlib
 import json
-from typing import overload
+from typing import Any, overload
 
 from domains.client_finance.reconciliation import (
     PaymentStage,
@@ -148,6 +149,7 @@ class MySqlFinanceImportOwningDomainComposite:
     def __init__(self, connection) -> None:
         self._connection = connection
         self._context: _PostingContext | None = None
+        self._payroll_backfill_rows: set[str] = set()
 
     def bind_request(self, request) -> None:
         self._context = _PostingContext(
@@ -159,6 +161,55 @@ class MySqlFinanceImportOwningDomainComposite:
 
     def clear_request(self) -> None:
         self._context = None
+        self._payroll_backfill_rows.clear()
+
+    def backfill_pending_payroll(self, candidates: tuple[CanonicalFinanceImportRow, ...]) -> int:
+        from subsystems.finance_import.identity_maps import load_finance_identity_maps
+        from subsystems.payroll.historical_baseline_obligation_sync import synchronize_missing_completed_payroll
+
+        context = self._context
+        if context is None:
+            raise RuntimeError("pending payroll backfill requires an active rematch")
+        targets: dict[tuple[str, int], CanonicalFinanceImportRow] = {}
+        with self._connection.cursor() as cursor:
+            identity_maps = None
+            for candidate in candidates:
+                staff_id = _single_prefixed_identity(candidate, "staff:")
+                if staff_id is None:
+                    continue
+                cursor.execute(
+                    "SELECT format_id,direction,memo,bank_references FROM finance_import_rows "
+                    "WHERE id=%s AND reconciliation_status='pending'",
+                    (_row_id(candidate.row_identity),),
+                )
+                source = cursor.fetchone()
+                if not source or source["format_id"] not in {"sinopac", "taishin"} or source["direction"] != "outgoing":
+                    continue
+                paired = tuple(item.removeprefix("bank-paired-case:") for item in candidate.evidence
+                               if item.startswith("bank-paired-case:"))
+                if len(paired) == 1 and candidate.evidence == (f"bank-paired-case:{paired[0]}",):
+                    case_no = paired[0]
+                else:
+                    # The original Taishin resolver needs an explicit case pairing here.
+                    if paired or source["format_id"] != "sinopac":
+                        continue
+                    if identity_maps is None:
+                        identity_maps = load_finance_identity_maps(cursor)
+                    case_no = _unique_unpaired_staff_case(cursor, source, staff_id, identity_maps)
+                if not case_no:
+                    continue
+                targets.setdefault((case_no, staff_id), candidate)
+                self._payroll_backfill_rows.add(candidate.row_identity)
+
+        backfilled = 0
+        for (case_no, staff_id), candidate in sorted(targets.items()):
+            receipt = synchronize_missing_completed_payroll(
+                self._connection, case_no,
+                actor=context.actor, key=_child_key(context, candidate, "payroll-backfill"),
+                correlation_id=context.correlation_id, staff_id=staff_id,
+            )
+            backfilled += len(receipt.created_assignment_ids)
+        return backfilled
 
     def validate_client_refund(self, candidate, correlation_id) -> None:
         self._preview_client_refund_owner(candidate, correlation_id)
@@ -243,7 +294,9 @@ class MySqlFinanceImportOwningDomainComposite:
         if candidate.classification_type is _GOVERNMENT_SUBSIDY:
             return _resolve_government_subsidy(self._connection, candidate)
         if candidate.classification_type is _STAFF_PAYOUT:
-            return _resolve_staff_payout(self._connection, candidate)
+            return _resolve_staff_payout(
+                self._connection, candidate, for_update=candidate.row_identity in self._payroll_backfill_rows,
+            )
         return candidate
 
     def resolve_pending_government(self, candidate: CanonicalFinanceImportRow) -> CanonicalFinanceImportRow:
@@ -366,7 +419,9 @@ class MySqlFinanceImportOwningDomainComposite:
             repository,
             BorrowedTransactionUnitOfWork,
         )
-        preview = workflow.preview(selection, context.correlation_id)
+        preview = workflow.preview(
+            selection, context.correlation_id, for_update=candidate.row_identity in self._payroll_backfill_rows,
+        )
         request = _staff_request(candidate, selection, preview, context)
         repository.bind_apply_request(request)
         try:
@@ -1002,6 +1057,21 @@ def _json_object(value):
     return decoded if isinstance(decoded, dict) else {}
 
 
+def _unique_unpaired_staff_case(
+    cursor: Any, source: Mapping[str, Any], staff_id: int, identity_maps: Mapping[str, Any],
+) -> str | None:
+    from subsystems.finance_import.staging import bank_case_name_evidence
+
+    suffixes = sinopac_memo_case_suffixes(source.get("memo"))
+    if len(suffixes) != 1:
+        return None
+    recipients = bank_case_name_evidence(source, identity_maps)
+    if len(recipients) != 1 or recipients[0][0] != "staff_salary" or tuple(recipients[0][1]) != (staff_id,):
+        return None
+    resolution = resolve_client_virtual_account_suffix(cursor, next(iter(suffixes)))
+    return str(resolution["case_no"]) if resolution["result"] == "resolved" else None
+
+
 def _sinopac_outgoing_case_info(connection, row_identity, *, taishin_staff=False, evidence=()):
     with connection.cursor() as cursor:
         cursor.execute(
@@ -1093,7 +1163,7 @@ def _monthly_payout_target_candidates(rows, trans_date, amount, *, by_case=False
     return tuple(eligible)
 
 
-def _resolve_staff_payout(connection, candidate):
+def _resolve_staff_payout(connection, candidate, *, for_update: bool = False):
     from infrastructure.mysql.staff_payable_correction_sql import (
         effective_staff_obligation_amount, selectable_staff_obligation, staff_obligation_funding_not_held,
     )
@@ -1138,7 +1208,7 @@ def _resolve_staff_payout(connection, candidate):
             + "AND " + selectable_staff_obligation("obligation") + " "
             + "AND " + staff_obligation_funding_not_held("obligation") + " "
             + case_predicate +
-            "ORDER BY obligation.obligation_identity",
+            "ORDER BY obligation.obligation_identity" + (" FOR UPDATE" if for_update else ""),
             parameters,
         )
         rows = _filter_competing_obligations(
@@ -1167,7 +1237,7 @@ def _resolve_staff_payout(connection, candidate):
                     scoped_rows.append(row)
                     continue
                 try:
-                    portions = query_staff_funding_portions(cursor, row['obligation_identity'],
+                    portions = query_staff_funding_portions(cursor, row['obligation_identity'], lock=for_update,
                         settled_total=row.get('settled_total_ntd'), amount_total=row.get('full_amount_ntd'))
                     if any(p.remaining_ntd is None for p in portions):
                         raise ValueError('staff_installment_funding_unconfirmed')
@@ -1237,7 +1307,8 @@ def _resolve_staff_payout(connection, candidate):
         StaffPayoutEventType.PAYOUT, (_row_id(candidate.row_identity),), ready.target_identities,
     )
     try:
-        workflow.preview(selection, CorrelationId(f"finance-import-staff-preview:{candidate.row_identity}"))
+        workflow.preview(selection, CorrelationId(f"finance-import-staff-preview:{candidate.row_identity}"),
+                         for_update=for_update)
     except StaffPayoutReconciliationError as error:
         if error.error.category is not ErrorCategory.DOMAIN_BLOCKED:
             raise

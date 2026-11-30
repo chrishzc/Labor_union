@@ -98,6 +98,7 @@ def test_query_preview_apply_expose_server_owned_count_accounting():
     query = client.get("/api/v1/orders/CASE-19/historical-service-accounting")
     assert query.status_code == 200
     assert query.json()["data"]["assignments"][0]["staff_name"] == "月嫂甲"
+    assert "accounting_pending" not in query.json()["data"]
 
     body = {
         "caregivers": [
@@ -111,6 +112,7 @@ def test_query_preview_apply_expose_server_owned_count_accounting():
     )
     assert preview.status_code == 200
     candidate = preview.json()["data"]
+    assert candidate["facts"]["accounting_pending"] == []
     assert candidate["total_actual_service_days"] == 3
     assert candidate["historical_double_pay_days"] == 0
     assert candidate["staff_obligation_amount_ntd"] == 8_400

@@ -239,6 +239,8 @@ def _query_payload(facts) -> dict[str, Any]:
         "service_quantity_lock_reason": facts.service_quantity_lock_reason,
         "actual_start_date": facts.actual_start_date,
         "floor_fee_correction_available": registry.order.service_data_locked or registry.order.historical_service_completed,
+        "historical_terms_correction_available": registry.order.historical_terms_correction_available,
+        "historical_accounting_pending": registry.historical_accounting_pending,
         "terms": registry.order.terms.canonical_payload(),
         "confirmed_service_dates": list(facts.confirmed_service_dates),
         "confirmed_service_date_version": facts.confirmed_service_date_version,
@@ -262,6 +264,9 @@ def _preview_payload(preview) -> dict[str, Any]:
         "payroll_impact": _materialize(preview.payroll_impact),
         "lifecycle_impact": _materialize(preview.lifecycle_impact),
         "requires_formal_apply": preview.requires_formal_apply,
+        "historical_accounting_pending": (
+            preview.historical_correction.pending if preview.historical_correction else ()
+        ),
         "preview_fingerprint": preview.fingerprint.value,
     }
 

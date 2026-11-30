@@ -145,6 +145,7 @@
 - **資料來源**：Client Finance 的個案計價提供案件總額，Government Subsidy 提供正式補助。Client Finance 原收款核銷與沖正提供有效實收。台新補助出款以原 Staff Payables 或 Client Finance 核對成功證據確認案件與受款對象。客戶期款進度、工會應繳和月嫂應付仍由各 owner 投影供抽屜查閱。
 - **正式觸發**：原收款或補助出款命令在成功路徑讀取當下有效事實，依 22A §2.2 判定。預檢可試算同案擬建款和核銷。Apply 經原 owner 重驗，在同一 outer UoW 記錄核銷與符合條件的方案確認。原冪等鍵重送沿用收據。已核銷款項仍由既有 writer 負責。
 - **提前完工**：Orders Terms Apply 確認縮短後的天數及正式替代班表，Client Finance 同次承接已入帳實收的差額。若永豐入款在提前完工後才核銷，原 Client Finance 補收 writer 回傳的 ledger 來源在同一 outer UoW 觸發方案判定。用 Pricing owner 依有效班表提供的案件總額，並以正式成功回執重查同案抽屜。零服務取消仍由原取消結算承接。
+- **候選案件金額**：單筆銀行交易 Query 在既有 `pairing_candidates` 和 `purpose_review.candidates` 上附加唯讀金額狀態。比對鍵是 `case_no + purpose + person_id`；有正式薪資分期時另按銀行資金來源確認餘額，款項來源由 Staff Payables 或 Client Finance 提供；銀行候選蒐集、日期估算及 mutation payload 不變。只有正式來源能確認的金額才顯示數字（含零）。確認無正式款項與無法確認金額分開；來源讀取須以既有候選範圍批次查詢，不逐候選組裝案件帳務頁；普通流水清單不查候選金額。
 - **查詢及前端**：案件 Query 提供目前正式方案、`scheme_pending_reason` 與 `scheme_evidence_identities`。單筆預檢另提供明細候選。有效證據變更時重新判讀。失效來源及既有人工決定仍可從歷史查閱。前端收到正式成功回執後重查原單筆及同案，進行中清單依 22B §3.2 使用方案結果與收款進度。
 - **設計候選（非現行能力）**：補助款確認跨域接線依 [受款人與正式觸發](../../../../../requirements/22A_案件帳務三方案與補助流向正式規格.md#scheme-classification)。Finance Import 協調原核銷命令；Government Subsidy 提供有效資金，Staff Payables 提供正式月嫂出款，Client Finance 擁有連結原來源的非現金結算及退款。API／前端讀 owner 的餘額與進度，不依差額或轉帳備註自行造帳。
 - **逐案直付及其他款項**：逐案直付沿原 append-only `confirm_direct` 與 `withdraw_direct` 事件。前端依 Query 隱藏該筆工會補助退款的操作，一般退款仍走原入口。Payroll 月嫂應付與 Staff Payables 出款資格分別讀取。
@@ -154,6 +155,7 @@
 
 - 延續單筆原流水身分、主責 writer 及成功回執分工。Finance Import 提供原交易和預檢；Staff Payables 核對方案一月嫂出款，Client Finance 核對方案二客戶退款。只能在已有正式收付款結果或原命令成功提交時按 [方案辨識](../../../../../requirements/22A_案件帳務三方案與補助流向正式規格.md#scheme-classification) 記錄確認。Query、Preview 與 HTTP 202 均不等同正式核銷。
 - `subsystems/finance_import/import_workflow.py` 的 `_build_resolved_plan` 自動模式與 `reconcile_pending` 保留各自的背景選入條件。`infrastructure/mysql/subsidy_confirmation_repository.py::resolve_subsidy_confirmation` 與各 owner 預檢提供候選、缺項、既有正式款及擬建款證據。方案二尚無正式退款時，依 [22A §2.4.1](../../../../../requirements/22A_案件帳務三方案與補助流向正式規格.md#subsidy-classification-and-auto-reconciliation) 只在原同名退補助特例符合背景選入條件時自動核銷。人工 Preview／Apply 沿原入口，正式 Apply 沿同一 outer UoW、來源防重及原收據讀回。
+- `reconcile_pending` 在原 outer UoW 先依已有人工配對，或永豐可唯一解析的案號及收款人證據，委派 Payroll 補缺席應付，再以原條件重跑各批次核銷及競用判定。結果的 `payroll_backfilled_count` 按新增應付計數，銀行未核銷筆數仍按流水計數。
 - 單案抽屜依 [顯示契約](../../../../../requirements/22B_帳務差額處置與工作台UI正式規格.md#case-drawer-payroll-and-subsidy-readback) 呈現，不承擔 Government Subsidy 整期核銷。方案三沿既有人工確認，不從銀行候選推論；相反方向或一般款項維持各自用途。
 
 ## 國定假日計價接線 ^statement-workspace-holiday-pricing

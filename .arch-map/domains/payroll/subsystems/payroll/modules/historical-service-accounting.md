@@ -17,6 +17,7 @@
   - **接線契約**：查核使用 `GET /api/v1/finance-reports/accounts-payable/historical-lookup`，傳 `keyword`、`target_month`，同案核對案號與月嫂；參考 [應付清冊查核](../../../../staff-payables/subsystems/staff-payables/modules/accounts-payable-export.md)。同步的 `POST` 由管理員提交，案號在路徑，不需要 request body。寫入範圍是該案，不是畫面上單一月嫂；按該案已採納指派逐筆查核。
   - **正式讀回**：同步回應的 `data.details` 可能為空；以相同 `case_no` 找到案件結果。多人時看 `items` 的各筆結果、理由與付款安排，不把摘要的 `created`／`updated` 當成全員成功。空結果、請求失敗或回應案號不符都不能判建帳成功。重新查核同案同人，讀正式應付和金額；原已存在或付款安排未定要分開判讀。清冊未列入不等於無正式應付。
 - `infrastructure/mysql/historical_service_accounting_repository.py` — reads calculation inputs and persists the Orders comparison snapshot.
+- `synchronize_missing_completed_payroll` 共用一般及歷史完工的正式計薪與應付 writer。背景工作逐案執行，銀行重配可指定已確認的月嫂。寫入前鎖定案件、確認指派與原帳，只補可證實的缺席應付，保留既有應付、付款證據及已形成安排。
 - `infrastructure/mysql/case_staff_accounting_repository.py::query_case_staff_accounting_availability` — 逐人唯讀查核正式應付、原日期與歷史計薪來源（含已採納指派與 `staff_schedule` 出席日數），分開呈現已建帳缺日期、來源齊全尚未建立及具體缺項。既有應付不因他人缺件消失，無逐日班表不構成單人歷史計薪缺項；查詢不呼叫同步 writer。
   - 預計付款日須有適用該應付的唯一、可證實服務結束日及資金來源。採納或服務量投影的指派來源缺失／歧義時，不以整案結束日補推日期；保留正式金額、原到期日與原已保存付款日期，並按人回傳具體缺項。唯一來源的正例僅補原缺席的唯讀預計日，不改已形成日期。
 

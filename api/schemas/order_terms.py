@@ -47,6 +47,8 @@ class OrderTermsQueryView(BaseModel):
     service_quantity_lock_reason: Literal["service_started", "service_started_replacement_blocked"] | None = None
     actual_start_date: date | None = None
     floor_fee_correction_available: bool = False
+    historical_terms_correction_available: bool = False
+    historical_accounting_pending: list[str] = Field(default_factory=list)
     terms: OrderTermsView
     confirmed_service_dates: list[date] = Field(default_factory=list)
     confirmed_service_date_version: int | None = None
@@ -68,6 +70,7 @@ class OrderTermsPreviewView(BaseModel):
     payroll_impact: dict[str, Any] | None
     lifecycle_impact: dict[str, Any]
     requires_formal_apply: bool
+    historical_accounting_pending: list[str] = Field(default_factory=list)
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 

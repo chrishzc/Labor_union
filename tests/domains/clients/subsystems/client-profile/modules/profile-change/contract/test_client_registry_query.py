@@ -258,6 +258,7 @@ def test_registry_http_composition_identifies_each_field_owner_and_editability(v
     terms = SimpleNamespace(
         order=SimpleNamespace(
             case_no="CASE-001", version=4, service_data_locked=False, historical_service_completed=historical_completed,
+            historical_terms_correction_available=historical_completed,
             terms=SimpleNamespace(canonical_payload=lambda: {
                 "planned_start_date": "2026-10-01", "service_days": 20,
                 "service_hours_per_day": 8, "requires_cooking": None,
@@ -267,6 +268,7 @@ def test_registry_http_composition_identifies_each_field_owner_and_editability(v
         ),
         scheduling_version=5, scheduling_generation=2,
         client_finance_version=6, payroll_version=7,
+        historical_accounting_pending=(),
     )
     response = get_client_registry(
         response=Response(),
@@ -348,6 +350,7 @@ def test_registry_http_composition_allows_preassignment_terms_without_downstream
     terms = SimpleNamespace(
         order=SimpleNamespace(
             case_no="CASE-001", version=4, service_data_locked=False, historical_service_completed=False,
+            historical_terms_correction_available=False,
             terms=SimpleNamespace(canonical_payload=lambda: {
                 "planned_start_date": "2026-10-01", "service_days": 20,
                 "service_hours_per_day": 8, "requires_cooking": None,
@@ -357,6 +360,7 @@ def test_registry_http_composition_allows_preassignment_terms_without_downstream
         ),
         scheduling_version=5, scheduling_generation=2,
         client_finance_version=None, payroll_version=None,
+        historical_accounting_pending=(),
     )
 
     response = get_client_registry(
