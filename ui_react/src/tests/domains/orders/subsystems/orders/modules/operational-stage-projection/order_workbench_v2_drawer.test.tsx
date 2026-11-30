@@ -1,5 +1,5 @@
 import { OrderWorkbenchV2Drawer } from '../../../../../../../components/OrderWorkbenchV2Drawer';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CORE_STAGE_CODES,
@@ -610,8 +610,9 @@ describe('待辦看板 唯讀工作 Drawer', () => {
     }
   });
 
-  it('typed query 失敗時只在對應區顯示明確錯誤，仍保留正式 core-stage；Escape 關閉後晚到 response 不會重開 Drawer', async () => {
-    const row = timeline('CASE-STRICT', 'matching_pool');
+  it.each(['案件連結', '待辦清單'])('由%s進入時，typed query 失敗保留正式階段；返回後晚到的回應不會重開案件', async (entry) => {
+    const opensFromLink = entry === '案件連結';
+    const row = timeline('CASE-STRICT', opensFromLink ? 'intake_validation' : 'matching_pool');
     clientMocks.getCoreStageTimelines.mockImplementation(async (params: OrderCoreStageProjectionQueryParams) => (
       params.case_no_search === 'CASE-STRICT'
         ? page([row])
@@ -627,11 +628,15 @@ describe('待辦看板 唯讀工作 Drawer', () => {
       resolveAssignment = resolve;
     }));
 
+    if (opensFromLink) window.history.replaceState(null, '', '#order-workbench-v2?case=CASE-STRICT');
     render(<OrderWorkbenchV2Page />);
-    await waitFor(() => expect(screen.getByText('CASE-STRICT')).toBeInTheDocument());
-    fireEvent.click(cardFor('CASE-STRICT'));
+    if (!opensFromLink) {
+      await screen.findByText('CASE-STRICT');
+      fireEvent.click(cardFor('CASE-STRICT'));
+    }
 
     const dialog = await screen.findByRole('region', { name: '案件 CASE-STRICT' });
+    await within(dialog).findByText('嚴格解碼客戶');
     const caseContext = dialog.querySelector('.order-case-context');
     expect(caseContext).toHaveTextContent('約定服務開始日1999-01-01');
     expect(caseContext).toHaveTextContent('服務量20 日 · 每日 9 小時');
@@ -643,9 +648,8 @@ describe('待辦看板 唯讀工作 Drawer', () => {
 
     fireEvent.click(within(dialog).getByRole('button', { name: '← 返回待辦看板' }));
     await waitFor(() => expect(screen.queryByRole('region', { name: '案件 CASE-STRICT' })).not.toBeInTheDocument());
-    resolveAssignment(assignment('CASE-STRICT', 66));
-    await Promise.resolve();
-    await Promise.resolve();
+    await act(async () => { resolveAssignment(assignment('CASE-STRICT', 66)); });
     expect(screen.queryByRole('region', { name: '案件 CASE-STRICT' })).not.toBeInTheDocument();
+    window.history.replaceState(null, '', '/');
   });
 });
