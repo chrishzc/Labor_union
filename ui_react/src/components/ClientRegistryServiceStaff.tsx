@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ordersQueryClient } from '../api/orders/order_query_client';
-import type { AssignmentPlan } from '../api/orders/order_query_schemas';
+import type { AssignmentPlan, OrderDetail } from '../api/orders/order_query_schemas';
 import { createStaffDirectoryClient } from '../api/staff_directory/staff_directory_client';
 import type { StaffDirectorySummary } from '../api/staff_directory/staff_directory_schemas';
 import { ClientRegistryReplacementCandidates } from './ClientRegistryReplacementCandidates';
@@ -20,7 +20,8 @@ interface Props {
 export function ClientRegistryServiceStaff({ caseNo, revision, disabled, onCommitted, onStateChange, onOpenServiceArrangement }: Props) {
   const views = useAdminOperationsViews();
   const [plan, setPlan] = useState<AssignmentPlan | null>(null);
-  const [orderStatus, setOrderStatus] = useState<string | null>(null);
+  const [orderFacts, setOrderFacts] = useState<Pick<OrderDetail, 'case_no' | 'order_status'> | null>(null);
+  const orderStatus = orderFacts?.case_no === caseNo ? orderFacts.order_status : null;
   const historicalOrder = orderStatus === null ? null : ['歷史訂單－未服務', '歷史訂單－服務中', '歷史訂單－服務完成', '歷史訂單－帳務完成'].includes(orderStatus);
   const completedHistoricalOrder = orderStatus === '歷史訂單－服務完成' || orderStatus === '歷史訂單－帳務完成';
   const [people, setPeople] = useState<Record<number, StaffDirectorySummary>>({});
@@ -40,13 +41,13 @@ export function ClientRegistryServiceStaff({ caseNo, revision, disabled, onCommi
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
-    setOrderStatus(null); setPlan(null); setPeople({}); setLoading(true); setError(''); setNameError(false);
+    setPlan(null); setPeople({}); setLoading(true); setError(''); setNameError(false);
     void (async () => {
       try {
         const order = await ordersQueryClient.getOrderDetail(caseNo, { signal: controller.signal });
         if (order.case_no !== caseNo) throw new Error('服務月嫂資料的案件編號不一致。');
         if (!active) return;
-        setOrderStatus(order.order_status);
+        setOrderFacts({ case_no: order.case_no, order_status: order.order_status });
         const current = await ordersQueryClient.getAssignmentPlan(caseNo, { signal: controller.signal });
         if (current.case_no !== caseNo) throw new Error('服務月嫂資料的案件編號不一致。');
         if (!active) return;
