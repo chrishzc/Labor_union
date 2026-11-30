@@ -336,7 +336,7 @@ def query_historical_case_pricing_totals(
             'o.pricing_policy_id,o.pricing_override_event_id,c.identity_status AS client_identity_status,'
             'p.id AS bound_policy_id,p.policy_json,e.id AS override_event_id,e.pricing_json,'
             't.client_hourly_rate_ntd,h.id AS historical_volume_event_id,'
-            'd.total_actual_service_hours,h.historical_floor_fee_ntd,'
+            'd.total_actual_service_hours,d.total_actual_service_days,h.historical_floor_fee_ntd,'
             'EXISTS(SELECT 1 FROM historical_order_adoption_receipts ar '
             "WHERE ar.case_no=o.case_no AND ar.outcome='adopted') AS has_adoption "
             'FROM orders o JOIN clients c ON c.case_no=o.case_no '
@@ -451,7 +451,14 @@ def _historical_batch_total(row: Mapping[str, Any], pricing: CasePricingTerms) -
         hours, floor = row['total_actual_service_hours'], row['historical_floor_fee_ntd']
         if hours is None or floor is None:
             return None
-        return calculate_case_total_amount(pricing, ((Decimal(str(hours)), False),), int(floor))
+        floor = int(floor)
+        if (row['status'] in ('歷史訂單－服務完成', '歷史訂單－帳務完成')
+                and row['floor_fee'] is not None and row['service_days'] is not None):
+            floor = prorate_historical_floor_fee(
+                MoneyNTD(int(row['floor_fee'])), int(row['service_days']),
+                int(row['total_actual_service_days']),
+            ).amount
+        return calculate_case_total_amount(pricing, ((Decimal(str(hours)), False),), floor)
     if not row['has_adoption']:
         return None
     if any(row.get(key) is None for key in ('floor_fee', 'service_hours_per_day', 'service_days')):

@@ -3228,7 +3228,7 @@ def test_historical_accounting_total_batch_matching_volume_adoption_zero_and_sco
                     (projection_case, event_id, adoption_id))
         connection.commit()
         before = _historical_total_snapshot(connection)
-        expected = {'formal': 770, 'mismatched-event': 16100, 'adopted': 16100, 'zero': 0, 'incomplete': None}
+        expected = {'formal': 720, 'mismatched-event': 16100, 'adopted': 16100, 'zero': 0, 'incomplete': None}
         requested = tuple(cases[name] for name in expected) + (no_adoption, current, missing)
         for name, total in expected.items():
             assert query_case_pricing_total(connection, cases[name]) == total

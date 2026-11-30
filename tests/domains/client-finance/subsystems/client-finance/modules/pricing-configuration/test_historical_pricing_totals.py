@@ -38,6 +38,7 @@ def _row(case_no='H', **changes):
         'override_event_id': None, 'pricing_json': None,
         'client_identity_status': '一般市民', 'client_hourly_rate_ntd': 200,
         'historical_volume_event_id': None, 'total_actual_service_hours': None,
+        'total_actual_service_days': None,
         'historical_floor_fee_ntd': None, 'has_adoption': 1,
         **changes,
     }
@@ -84,6 +85,7 @@ class _Cursor:
         elif 'FROM historical_service_day_projections p JOIN historical_service_day_events e' in sql:
             self.rows = [] if row['historical_volume_event_id'] is None else [{
                 'total_actual_service_hours': row['total_actual_service_hours'],
+                'total_actual_service_days': row['total_actual_service_days'],
                 'historical_floor_fee_ntd': row['historical_floor_fee_ntd'],
             }]
         elif sql.startswith('SELECT id FROM historical_order_adoption_receipts'):
@@ -146,8 +148,18 @@ def test_historical_total_batch_binding_and_manual_precedence_match_single_case(
 
 
 @pytest.mark.parametrize('case_no,changes,expected', [
-    ('formal', {'historical_volume_event_id': 7, 'total_actual_service_hours': 3.5, 'historical_floor_fee_ntd': 70}, 770),
-    ('formal-zero', {'historical_volume_event_id': 7, 'total_actual_service_hours': 0, 'historical_floor_fee_ntd': 0}, 0),
+    ('formal', {'historical_volume_event_id': 7, 'total_actual_service_hours': 3.5,
+                'total_actual_service_days': 7, 'historical_floor_fee_ntd': 90}, 770),
+    ('formal-accounting-completed', {'status': '歷史訂單－帳務完成', 'historical_volume_event_id': 7,
+                                     'total_actual_service_hours': 3.5, 'total_actual_service_days': 7,
+                                     'historical_floor_fee_ntd': 90}, 770),
+    ('formal-in-service', {'status': '歷史訂單－服務中', 'historical_volume_event_id': 7,
+                           'total_actual_service_hours': 3.5, 'total_actual_service_days': 7,
+                           'historical_floor_fee_ntd': 90}, 790),
+    ('formal-zero', {'historical_volume_event_id': 7, 'total_actual_service_hours': 0,
+                     'total_actual_service_days': 1, 'historical_floor_fee_ntd': 90, 'floor_fee': 0}, 0),
+    ('formal-invalid-days', {'historical_volume_event_id': 7, 'total_actual_service_hours': 3.5,
+                             'total_actual_service_days': 0, 'historical_floor_fee_ntd': 90}, None),
     ('formal-missing-hours', {'historical_volume_event_id': 7, 'historical_floor_fee_ntd': 70}, None),
     ('formal-missing-floor', {'historical_volume_event_id': 7, 'total_actual_service_hours': 4}, None),
     ('no-formal-adopted', {}, 16100), ('no-adoption', {'has_adoption': 0}, None),
