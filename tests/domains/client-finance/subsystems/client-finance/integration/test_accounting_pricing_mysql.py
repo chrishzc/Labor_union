@@ -4174,14 +4174,15 @@ def test_historical_accounting_formal_receipt_batch_readonly_mysql(database):
                         visit(child)
 
             visit(parsed)
-            assert {node['table_name'] for node in probes} == {'o', 'a', 'confirmation', 'actual_row', 'command', 'receipt', 'history'}, parsed
-            assert all(node['access_type'] in {'eq_ref', 'ref', 'const'} for node in probes), parsed
-            assert next(node for node in probes if node['table_name'] == 'receipt')['key'] == 'idx_service_date_adjustment_case', parsed
             directory = Path('scratch/formal-adjustment-receipts-source')
             directory.mkdir(parents=True, exist_ok=True)
             (directory / f'plan-{label}.txt').write_text(plan + '\n', encoding='utf-8')
             (directory / f'plan-{label}.json').write_text(json.dumps(parsed, indent=2), encoding='utf-8')
             print(f'Formal receipt source {label}, 128 unrelated populated receipt/reset cases, readonly plan:\n{plan}')
+            print(f'Formal receipt source {label}, JSON plan:\n{json.dumps(parsed, indent=2)}')
+            assert {node['table_name'] for node in probes} == {'o', 'a', 'confirmation', 'actual_row', 'command', 'receipt', 'history'}, parsed
+            assert all(node['access_type'] in {'eq_ref', 'ref', 'const'} for node in probes), parsed
+            assert next(node for node in probes if node['table_name'] == 'receipt')['key'] == 'idx_service_date_adjustment_case', parsed
 
         explain(*recording.statements[0], 'mixed')
         hundred = (first, second, *unrelated[:98])

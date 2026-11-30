@@ -126,6 +126,7 @@ jobs:
             db/fresh_schema/labor_union_fresh_current.sql
             db/fresh_schema/labor_union_fresh_current.json
             scratch/historical-birth-lookup/
+            scratch/formal-adjustment-receipts-source/
           if-no-files-found: error
 
       - name: Verify completion creates payroll without bank rematch and with unknown historical funding
