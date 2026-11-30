@@ -809,6 +809,8 @@ def test_late_sinopac_owner_preview_requires_real_case_and_prices_earned_service
                 self.row = bank
             elif "FROM order_terms_apply_receipts" in sql:
                 self.row = {"id": 1}
+            elif "AS confirmation" in sql and "FROM order_lifecycle_control_state" in sql:
+                self.row = {"confirmation": None}
             elif "FROM order_lifecycle_control_state" in sql:
                 self.row = {"cancellation_event_id": 12}
             elif "FROM client_obligations" not in sql:
@@ -833,6 +835,7 @@ def test_late_sinopac_owner_preview_requires_real_case_and_prices_earned_service
     result = module.preview_client_service_end_receipt(connection, row_id=10, case_no=order["case_no"])
     assert result.bank_amount_ntd == 5000
     assert result.balance.pending_refund_ntd == (3000 if terminal == "訂單完成" else 5000)
+    assert result.cancellation_event_id == (None if terminal == "訂單完成" else 12)
     changed = module.preview_client_service_end_receipt(connection, row_id=10, case_no=order["case_no"], lock=True)
     assert changed.fingerprint == result.fingerprint
 
