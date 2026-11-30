@@ -112,6 +112,18 @@ function errorMessage(error: unknown): string {
     : '正式唯讀資料查詢失敗';
 }
 
+function historicalAccountingReadErrorMessage(error: unknown): string {
+  if (error instanceof ApiHttpError && error.status === 409) {
+    switch (error.code) {
+      case 'historical_client_payment_terms_missing':
+        return '本案缺少客戶付款條款，請先核對個案計價。';
+      case 'historical_payroll_rate_policy_missing':
+        return '本案缺少月嫂薪資費率，請先核對月嫂計薪費率。';
+    }
+  }
+  return errorMessage(error);
+}
+
 function timelineForCase(
   page: Awaited<ReturnType<typeof orderCoreStageProjectionClient.getCoreStageTimelines>>,
   caseNo: string,
@@ -322,7 +334,9 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
     if (branchType === 'historical') {
       void historicalServiceAccountingClient.query(caseNo)
         .then((data) => { if (current()) setHistoricalAccounting({ status: 'ready', data }); })
-        .catch((error) => { if (current()) setHistoricalAccounting({ status: 'error', message: errorMessage(error) }); })
+        .catch((error) => {
+          if (current()) setHistoricalAccounting({ status: 'error', message: historicalAccountingReadErrorMessage(error) });
+        })
         .finally(finished);
       void historicalAdoptionEvidenceClient.queryByCase(caseNo, { signal: controller.signal })
         .then((data) => { if (current()) setHistoricalEvidence({ status: 'ready', data }); })
