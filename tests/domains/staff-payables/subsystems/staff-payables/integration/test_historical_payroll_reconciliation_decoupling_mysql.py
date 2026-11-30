@@ -1624,3 +1624,41 @@ def test_star_case5_ap_export_guardrails_for_undated_and_missing_account_mysql(m
             (staff_undated, staff_no_acct),
         )
         assert int(cursor.fetchone()["cnt"]) == 0
+
+
+def test_bank_pairing_amount_lookup_reads_only_exact_scopes_mysql(mysql_connection):
+    from infrastructure.mysql.bank_pairing_candidate_amounts import load_bank_pairing_candidate_amounts
+    from subsystems.finance_import.query import BankPairingAmountScope
+
+    payable_case = "115009468"
+    unsynced_case = "115009469"
+    with mysql_connection.cursor() as cursor:
+        client_id, staff = _seed_historical_case(
+            cursor, case_no=payable_case, client_name="Synthetic bank candidate payable",
+            staff_specs=({"name": "Synthetic bank candidate caregiver", "identity_card": "F223457468"},),
+        )
+        _, unsynced_staff = _seed_historical_case(
+            cursor, case_no=unsynced_case, client_name="Synthetic bank candidate unsynced",
+            staff_specs=({"name": "Synthetic bank candidate unsynced caregiver", "identity_card": "F223457469"},),
+        )
+    assert synchronize_historical_payroll(mysql_connection, payable_case)["action"] == "created"
+    mysql_connection.commit()
+
+    staff_id = staff[0]["staff_id"]
+    unsynced_id = unsynced_staff[0]["staff_id"]
+    snapshot_scope = {"case_nos": (payable_case, unsynced_case), "staff_ids": (staff_id, unsynced_id)}
+    snapshot = _snapshot_tables(mysql_connection, **snapshot_scope)
+    same_person = BankPairingAmountScope(payable_case, "staff_salary", staff_id, "sinopac")
+    other_case_person = BankPairingAmountScope(payable_case, "staff_salary", unsynced_id, "sinopac")
+    unsynced = BankPairingAmountScope(unsynced_case, "staff_salary", unsynced_id, "sinopac")
+    other_purpose = BankPairingAmountScope(payable_case, "client_refund", client_id, "sinopac")
+    with mysql_connection.cursor() as cursor:
+        amounts = load_bank_pairing_candidate_amounts(cursor, (same_person, other_case_person, unsynced, other_purpose))
+    assert amounts == {
+        same_person: {"status": "known", "amount_ntd": 48000},
+        other_case_person: {"status": "not_established"},
+        unsynced: {"status": "not_established"},
+        other_purpose: {"status": "not_established"},
+    }
+    assert _snapshot_tables(mysql_connection, **snapshot_scope) == snapshot
+    mysql_connection.commit()

@@ -441,6 +441,15 @@ class FinanceBankClientReceiptReviewView(_StrictModel):
     candidates: list[FinanceBankClientReceiptReviewCandidateView]
 
 
+class FinanceBankPairingKnownAmountView(_StrictModel):
+    status: Literal["known"]
+    amount_ntd: ExactNtd = Field(strict=True, ge=0)
+
+
+class FinanceBankPairingUnavailableAmountView(_StrictModel):
+    status: Literal["not_established", "unknown"]
+
+
 class FinanceBankPairingCandidateView(_StrictModel):
     case_no: str
     purpose: Literal["staff_salary", "client_refund", "client_subsidy_return"]
@@ -448,6 +457,7 @@ class FinanceBankPairingCandidateView(_StrictModel):
     person_name: str | None = None
     estimated_subsidy_payment_date: str | None = None
     estimated_self_funded_staff_due_date: str | None = None
+    outstanding_amount: FinanceBankPairingKnownAmountView | FinanceBankPairingUnavailableAmountView | None = None
 
 
 class FinanceBankPurposeReviewView(_StrictModel):
