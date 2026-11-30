@@ -1165,3 +1165,71 @@ def test_case_manual_supplement_api_endpoint_success(monkeypatch):
     assert res.json()["data"]["manual_supplement_receipt"]["row_id"] == 101
     assert repository.reconcile.call_args.args[0].actor == 'admin_user_id:1'
     mock_conn.commit.assert_called_once()
+
+
+@pytest.mark.parametrize("phase", ["no_receipt", "covered", "reversed", "corrupt"])
+def test_client_accounting_coverage_is_not_cash_and_reversal_restores_due(phase):
+    from infrastructure.mysql.client_payments_query_repository import (
+        ClientCoverageReconciliationRequired, query_case_accounting,
+    )
+    from infrastructure.mysql.client_subsidy_coverage_receipt_repository import (
+        CoverageReceiptPayload, CoverageReceiptReversal, CoverageReceiptTarget,
+        _fingerprint, _key, _snapshot,
+    )
+
+    def receipt(receipt_id, reversal=None):
+        payload = CoverageReceiptPayload(
+            "case", 7, 3, (CoverageReceiptTarget("first:case", 12000),), "worker", "verified", reversal,
+        )
+        snapshot = _snapshot(payload)
+        return dict(
+            id=receipt_id, idempotency_key=_key("case", 7, reversal is not None), case_no="case",
+            command_fingerprint=_fingerprint(snapshot), result_snapshot=snapshot, resulting_account_version=3,
+        )
+
+    original = receipt(1)
+    receipts = [original] if phase != "no_receipt" else []
+    if phase in {"reversed", "corrupt"}:
+        receipts.append(receipt(2, CoverageReceiptReversal(1 if phase == "reversed" else 9, "rev:7")))
+
+    class Cursor:
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+
+        def execute(self, sql, _):
+            if "FROM client_finance_apply_receipts" in sql:
+                self.rows = [original] if "WHERE idempotency_key=%s" in sql else receipts
+            elif "FROM client_obligations o" in sql:
+                self.rows = [dict(
+                    obligation_identity="first:case", obligation_type="first", direction="receivable_from_client",
+                    due_date=None, status="settled" if phase == "covered" else "open",
+                    amount_due_ntd=0 if phase == "covered" else 12000, projection_version=3,
+                    after_amount_ntd=48000, account_version=3, client_name="Synthetic",
+                    confirmation_kind=None, historical_event=None,
+                )]
+            elif "HAVING unallocated_ntd>0" not in sql and "FROM client_ledger_entries l" in sql:
+                self.rows = [dict(
+                    id=1, entry_type="receipt", occurred_on="2026-10-29", reversal_of_entry_id=None,
+                    reversed_type=None, obligation_identity="first:case", amount_ntd=36000, format_id="sinopac",
+                )]
+            else:
+                self.rows = []
+
+        def fetchall(self): return self.rows
+        def fetchone(self): return next(iter(self.rows), None)
+
+    class Connection:
+        def cursor(self): return Cursor()
+
+    if phase == "corrupt":
+        with pytest.raises(ClientCoverageReconciliationRequired, match="invalid_coverage_lineage"):
+            query_case_accounting(Connection(), "case")
+        return
+
+    (item,), (cash,) = query_case_accounting(Connection(), "case")
+    assert item.expected_ntd == 48000
+    assert item.actual_ntd == cash.amount_ntd == 36000
+    assert item.noncash_ntd == 0
+    assert item.subsidy_covered_ntd == (12000 if phase == "covered" else 0)
+    assert item.remaining_ntd == (0 if phase == "covered" else 12000)
+    assert item.settled == (phase == "covered")

@@ -578,6 +578,10 @@ def query_cancellation_accounting(connection, case_no, *, cancellation_event_id=
     )
 
 
+class ClientCoverageReconciliationRequired(ValueError):
+    """Do not present corrupt or inconsistent stored coverage as settled."""
+
+
 def query_case_accounting(
     connection, case_no: str, *, for_update: bool = False,
 ) -> tuple[tuple[ClientAccountingItem, ...], tuple[ClientAccountingTransaction, ...]]:
@@ -700,6 +704,31 @@ def query_case_accounting(
     for row in (*overages, *refund_overages):
         identity = row["receivable_obligation_identity"]
         sums[identity] = sums.get(identity, 0) + int(row["overage_amount_ntd"])
+    from domains.client_finance.obligation_balance_projection import BalanceReconciliationNeeded, ObligationBalanceFacts
+    from infrastructure.mysql.client_subsidy_coverage_receipt_repository import MySqlClientSubsidyCoverageReceipts
+    from infrastructure.mysql.client_subsidy_obligation_balance import load_case_obligation_balances
+    from shared_kernel.money import MoneyNTD
+
+    facts = tuple(
+        ObligationBalanceFacts(case_no, row["obligation_identity"], "gross",
+                               MoneyNTD(int(row["after_amount_ntd"])),
+                               MoneyNTD(allocated.get(row["obligation_identity"], 0)),
+                               MoneyNTD(int(row.get("recognized_ntd") or 0)))
+        for row in obligations
+        if row["direction"] == "receivable_from_client"
+        and row["obligation_type"] in {"deposit", "first", "second"}
+        and row["status"] in {"open", "settled"}
+        and not row.get("historical_event")
+        and min(int(row["after_amount_ntd"]), allocated.get(row["obligation_identity"], 0),
+                int(row.get("recognized_ntd") or 0)) >= 0
+    )
+    projected = load_case_obligation_balances(
+        MySqlClientSubsidyCoverageReceipts(connection), case_no, facts, lock=for_update,
+    )
+    if isinstance(projected, BalanceReconciliationNeeded):
+        raise ClientCoverageReconciliationRequired(projected.reason.value)
+    covered = {item.facts.identity: item for item in projected if not item.subsidy_coverage.is_zero}
+
     labels = {"deposit": "訂金", "first": "第一期", "second": "第二期", "refund": "客戶退款", "subsidy_return": "補助退款／工會代墊", "adjustment": "帳務調整"}
     items = []
     for row in obligations:
@@ -711,6 +740,14 @@ def query_case_accounting(
         expected = int(row["amount_due_ntd"]) + allocated.get(identity, 0) + recognized
         if row['status']=='settled':
             expected = max(expected,int(row['after_amount_ntd']))
+        coverage_balance = covered.get(identity)
+        coverage = 0
+        if coverage_balance is not None:
+            if (coverage_balance.due.amount != int(row["amount_due_ntd"])
+                    or coverage_balance.settled != (row["status"] == "settled")):
+                raise ClientCoverageReconciliationRequired("subsidy_coverage_projection_stale")
+            expected = coverage_balance.facts.nominal.amount
+            coverage = coverage_balance.subsidy_coverage.amount
         paid = sums.get(identity, 0)
         if row["confirmation_kind"] == "paid":
             paid += int(row["amount_snapshot_ntd"])
@@ -725,6 +762,7 @@ def query_case_accounting(
             None if row["due_date"] is None else str(row["due_date"]),
             settled=row["confirmation_kind"] == "settled" or row["status"] == "settled",
             recognized_ntd=recognized,
+            subsidy_covered_ntd=coverage,
             payment_stage=row["obligation_type"] if row["obligation_type"] in {"deposit", "first", "second"} else None,
             obligation_type=row["obligation_type"],
             source_event_identity=row.get('source_event_identity'),

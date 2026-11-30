@@ -115,6 +115,7 @@ class AccountingItemView(_StrictModel):
 
 
 class ClientAccountingItemView(AccountingItemView):
+    subsidy_covered_ntd: ExactNtd = 0
     obligation_type: str | None = None
     source_event_identity: str | None = None
     payment_evidence: Literal["historical_paid", "historical_settled"] | None = None

@@ -217,6 +217,20 @@ def _set_client_amount(cursor,case_no,identity,effective,before,key,actor,reason
     row=cursor.fetchone()
     if not row:
         raise ClientDifferenceConflict('client_difference_target_missing')
+    if (effective != before and row["direction"] == "receivable_from_client"
+            and row["obligation_type"] in {"deposit", "first", "second"}):
+        from infrastructure.mysql.client_payments_query_repository import (
+            ClientCoverageReconciliationRequired, query_case_accounting,
+        )
+
+        try:
+            items, _ = query_case_accounting(cursor.connection, case_no, for_update=True)
+        except ClientCoverageReconciliationRequired as error:
+            raise ClientDifferenceConflict(str(error)) from error
+        if any(item.identity == identity and item.subsidy_covered_ntd for item in items):
+            # Coverage is not cash and cannot produce a customer refund. Keep
+            # the current event and coverage intact pending reconciliation.
+            raise ClientDifferenceConflict("subsidy_coverage_reprice_requires_review")
     cash,noncash=_cash(cursor,identity),_noncash(cursor,identity)
     target=ClientDifferenceTarget(identity,row['obligation_type'],row['direction'],before,cash,int(row['amount_due_ntd']),noncash)
     frozen=row['status']=='settled' or _has_separate_correction(cursor,identity)

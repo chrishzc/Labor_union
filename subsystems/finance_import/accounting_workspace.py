@@ -400,7 +400,8 @@ class AccountingWorkspace:
         customer_items = [item for item in client_items if item.direction == 'receivable'] if terms.historical_stages else stages
         recorded_stages = {item.payment_stage for item in stages}
         collection_sources = (
-            *(CollectionStageSource(item.payment_stage, item.expected_ntd, item.actual_ntd, item.due_date) for item in stages),
+            *(CollectionStageSource(item.payment_stage, item.expected_ntd, item.actual_ntd, item.due_date,
+                                    item.subsidy_covered_ntd) for item in stages),
             *(CollectionStageSource(stage.value, 0, 0, None) for stage in terms.zero_stages if stage not in recorded_stages),
         )
         complete_terms = bool(customer_items) if terms.historical_stages else (
