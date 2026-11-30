@@ -849,6 +849,8 @@ def test_bank_rematch_backfills_historical_payroll_via_real_browser(mysql_connec
         monkeypatch.setenv(name, value)
 
     case_no = "115994467"
+    no_bank_case_no = "115994480"
+    closed_case_no = "115994481"
     recipient = "Browser rematch caregiver"
     reference = "REF-BROWSER-REMATCH-467"
     with mysql_connection.cursor() as cursor:
@@ -863,6 +865,15 @@ def test_bank_rematch_backfills_historical_payroll_via_real_browser(mysql_connec
             staff_specs=({"name": recipient, "identity_card": "F223456097"},),
         )
         staff_id = staff[0]["staff_id"]
+        _, no_bank_staff = _seed_historical_case(
+            cursor, case_no=no_bank_case_no, client_name="No bank row yet",
+            staff_specs=({"name": "No bank row caregiver", "identity_card": "F223456098"},),
+        )
+        _, closed_staff = _seed_historical_case(
+            cursor, case_no=closed_case_no, client_name="Historical accounting closed",
+            staff_specs=({"name": "Closed case caregiver", "identity_card": "F223456099"},),
+        )
+        cursor.execute("UPDATE orders SET status='歷史訂單－帳務完成' WHERE case_no=%s", (closed_case_no,))
         batch_id = _seed_bank_batch(cursor)
         row_id = _seed_bank_row(
             cursor, batch_id=batch_id, format_id="sinopac", direction="outgoing",
@@ -881,7 +892,10 @@ def test_bank_rematch_backfills_historical_payroll_via_real_browser(mysql_connec
     mysql_connection.commit()
 
     def snapshot():
-        result = _snapshot_tables(mysql_connection, case_nos=(case_no,), staff_ids=(staff_id,), bank_row_ids=(row_id,))
+        result = _snapshot_tables(
+            mysql_connection, case_nos=(case_no, no_bank_case_no, closed_case_no),
+            staff_ids=(staff_id, no_bank_staff[0]["staff_id"], closed_staff[0]["staff_id"]), bank_row_ids=(row_id,),
+        )
         mysql_connection.commit()
         return result
 
@@ -930,14 +944,32 @@ def test_bank_rematch_backfills_historical_payroll_via_real_browser(mysql_connec
                 expect(entry).to_be_visible()
                 return posted.value.json()["data"]
 
+            def read_accounting(number):
+                response = page.evaluate("""async (caseNo) => {
+                    const token = sessionStorage.getItem('union_admin_session_token');
+                    const response = await fetch('/api/v1/finance-import/cases/' + caseNo + '/accounting', {
+                        headers: { Authorization: 'Bearer ' + token }
+                    });
+                    return [response.status, await response.json()];
+                }""", number)
+                assert response[0] == 200
+                return response[1]["data"]
+
+            before_unpaired = read_accounting(no_bank_case_no)
+            assert before_unpaired["staff_items"] == []
+            assert before_unpaired["staff_accounting_availability"][0]["estimated_amount_ntd"] == 48000
             receipt = rematch()
-            assert receipt["payroll_backfilled_count"] == 1
+            assert receipt["payroll_backfilled_count"] == 2
             assert receipt["reconciled_count"] == 0 and receipt["pending_count"] == 1
-            expect(page.get_by_text("已補建 1 筆月嫂應付。", exact=False)).to_be_visible()
+            expect(page.get_by_text("已補建 2 筆月嫂應付。", exact=False)).to_be_visible()
             after = snapshot()
-            payable, = after["staff_obligations"]
-            assert payable["staff_id"] == staff_id and payable["amount_due_ntd"] == 48000
-            assert payable["due_date"] is None and payable["status"] == "open"
+            assert {item["staff_id"] for item in after["staff_obligations"]} == {staff_id, no_bank_staff[0]["staff_id"]}
+            assert len(after["staff_obligations"]) == 2
+            for payable in after["staff_obligations"]:
+                assert payable["amount_due_ntd"] == 48000
+                assert payable["due_date"] is None and payable["status"] == "open"
+            formal, = read_accounting(no_bank_case_no)["staff_items"]
+            assert formal["expected_ntd"] == 48000 and formal["has_payment"] is False
             assert after["orders"] == before["orders"]
             assert after["bank_rows"] == before["bank_rows"]
             assert not after["staff_payout_events"] and not after["staff_payout_links"]
@@ -945,7 +977,7 @@ def test_bank_rematch_backfills_historical_payroll_via_real_browser(mysql_connec
             repeated = rematch()
             assert repeated["payroll_backfilled_count"] == repeated["reconciled_count"] == 0
             assert repeated["pending_count"] == 1
-            expect(page.get_by_text("已補建 1 筆月嫂應付。", exact=False)).to_have_count(0)
+            expect(page.get_by_text("已補建 2 筆月嫂應付。", exact=False)).to_have_count(0)
             assert writes == [reconcile_path, reconcile_path]
             assert snapshot() == after
         finally:

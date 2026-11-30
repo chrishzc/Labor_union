@@ -164,13 +164,13 @@ class MySqlFinanceImportOwningDomainComposite:
         self._payroll_backfill_rows.clear()
 
     def backfill_pending_payroll(self, candidates: tuple[CanonicalFinanceImportRow, ...]) -> int:
+        from infrastructure.mysql.completed_payroll_backfill_repository import MySqlCompletedPayrollBackfillRepository
         from subsystems.finance_import.identity_maps import load_finance_identity_maps
         from subsystems.payroll.historical_baseline_obligation_sync import synchronize_missing_completed_payroll
 
         context = self._context
         if context is None:
             raise RuntimeError("pending payroll backfill requires an active rematch")
-        targets: dict[tuple[str, int], CanonicalFinanceImportRow] = {}
         with self._connection.cursor() as cursor:
             identity_maps = None
             for candidate in candidates:
@@ -196,19 +196,25 @@ class MySqlFinanceImportOwningDomainComposite:
                     if identity_maps is None:
                         identity_maps = load_finance_identity_maps(cursor)
                     case_no = _unique_unpaired_staff_case(cursor, source, staff_id, identity_maps)
-                if not case_no:
-                    continue
-                targets.setdefault((case_no, staff_id), candidate)
-                self._payroll_backfill_rows.add(candidate.row_identity)
+                if case_no:
+                    self._payroll_backfill_rows.add(candidate.row_identity)
 
+        # Case/Payroll facts authorize establishing the payable; bank evidence
+        # still controls whether the bank row can be reconciled afterward.
+        reader = MySqlCompletedPayrollBackfillRepository(self._connection)
         backfilled = 0
-        for (case_no, staff_id), candidate in sorted(targets.items()):
-            receipt = synchronize_missing_completed_payroll(
-                self._connection, case_no,
-                actor=context.actor, key=_child_key(context, candidate, "payroll-backfill"),
-                correlation_id=context.correlation_id, staff_id=staff_id,
-            )
-            backfilled += len(receipt.created_assignment_ids)
+        after_case_no = None
+        while cases := reader.find_cases(after_case_no, None, limit=20):
+            for case_no in cases:
+                payload = f"{context.idempotency_key.value}\0payroll-backfill\0{case_no}"
+                digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+                receipt = synchronize_missing_completed_payroll(
+                    self._connection, case_no,
+                    actor=context.actor, key=IdempotencyKey(f"finance-import:{digest}"),
+                    correlation_id=context.correlation_id,
+                )
+                backfilled += len(receipt.created_assignment_ids)
+            after_case_no = cases[-1]
         return backfilled
 
     def validate_client_refund(self, candidate, correlation_id) -> None:
