@@ -4553,6 +4553,97 @@ def _current_financial_snapshot(connection: Any) -> dict[str, object]:
         return result
 
 
+def test_historical_accounting_current_financial_days_unsigned_aggregate_projection_mysql(database: str) -> None:
+    from pydantic import ValidationError
+    from pymysql.constants import FIELD_TYPE
+
+    from infrastructure.mysql.current_case_financial_days import _Order, query_current_case_financial_days_batch
+    from infrastructure.mysql.order_terms_read_model import _validate_scheduling_aggregate_state
+
+    present, empty, absent, conflict = cases = ('466TYPEACTIVE', '466TYPEEMPTY', '466TYPEABSENT', '466TYPECONFLICT')
+    for case_no in cases:
+        seed_case(case_no)
+    max_version = 2**64 - 1
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE orders SET status='服務中',start_date='2047-05-10',service_days=1 WHERE case_no=%s",
+                (present,),
+            )
+            cursor.execute("INSERT INTO staff(name) VALUES('Synthetic aggregate projection staff')")
+            staff_id = int(cursor.lastrowid)
+            generation = _seed_current_financial_generation(
+                cursor, present, 1, (staff_id,), ((0, date(2047, 5, 10), None, True),),
+            )
+            cursor.executemany(
+                'INSERT INTO scheduling_aggregates(case_no,aggregate_version,generation_counter) VALUES(%s,%s,0)',
+                ((empty, 0), (conflict, max_version)),
+            )
+        connection.commit()
+        with connection.cursor() as cursor:
+            cursor.execute('START TRANSACTION READ ONLY')
+            cursor.execute(
+                'SELECT COLUMN_NAME AS name, COLUMN_TYPE AS kind FROM INFORMATION_SCHEMA.COLUMNS '
+                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='scheduling_aggregates' "
+                "AND COLUMN_NAME IN ('aggregate_version','generation_counter')",
+            )
+            schema_types = {row['name']: row['kind'] for row in cursor.fetchall()}
+            assert schema_types == {'aggregate_version': 'bigint unsigned', 'generation_counter': 'int unsigned'}
+
+        recording = _HistoricalTotalReadConnection(connection)
+        batch = query_current_case_financial_days_batch(recording, cases)
+        sql, params = recording.statements[0]
+        projection = 'CAST(COALESCE(a.aggregate_version,0) AS UNSIGNED)'
+        assert projection in sql
+        baseline_sql = sql.replace(projection, 'COALESCE(a.aggregate_version,0)', 1)
+
+        with connection.cursor() as cursor:
+            cursor.execute(baseline_sql, params)
+            baseline_types = {column[0]: column[1] for column in cursor.description}
+            baseline_rows = cursor.fetchall()
+            cursor.execute(sql, params)
+            projected_types = {column[0]: column[1] for column in cursor.description}
+            projected_rows = {row['case_no']: row for row in cursor.fetchall()}
+        assert baseline_types['aggregate_version'] == FIELD_TYPE.NEWDECIMAL
+        assert projected_types['aggregate_version'] == FIELD_TYPE.LONGLONG
+        assert len(baseline_rows) == len(projected_rows) == len(cases)
+        for raw in baseline_rows:
+            assert type(raw['aggregate_version']) is Decimal
+            assert type(raw['generation_counter']) is int
+            with pytest.raises(ValidationError) as invalid:
+                _Order.model_validate(raw)
+            errors = invalid.value.errors(include_input=False)
+            assert [(error['loc'], error['type']) for error in errors] == [(('aggregate_version',), 'int_type')]
+
+        expected = {
+            present: (1, 1, generation.generation_id), empty: (0, 0, None),
+            absent: (0, 0, None), conflict: (max_version, 0, None),
+        }
+        for case_no, raw in projected_rows.items():
+            assert type(raw['aggregate_version']) is int
+            assert type(raw['generation_counter']) is int
+            order = _Order.model_validate(raw)
+            assert (order.aggregate_version, order.generation_counter, order.effective_generation_id) == expected[case_no]
+            if case_no == conflict:
+                with pytest.raises(ValueError, match='^scheduling_generation_conflict$'):
+                    _validate_scheduling_aggregate_state(order.model_dump())
+            else:
+                _validate_scheduling_aggregate_state(order.model_dump())
+        for case_no in (present, empty, absent):
+            source = batch[case_no]
+            assert source is not None and source.missing == ()
+        source = batch[conflict]
+        assert source is not None and source.missing == ('formal_generation_required',)
+        print(
+            'aggregate_version BIGINT UNSIGNED: COALESCE NEWDECIMAL/Decimal rejected as int_type, '
+            'unsigned projection LONGLONG/int preserves full range; generation_counter INT UNSIGNED decoded as int'
+        )
+        connection.rollback()
+    finally:
+        connection.close()
+
+
 def test_historical_accounting_current_financial_days_same_snapshot_parity_mysql(database: str) -> None:
     from domains.client_finance.pricing_policy import calculate_case_total_amount, calculate_holiday_premium
     from infrastructure.mysql.current_case_financial_days import query_current_case_financial_days_batch

@@ -136,7 +136,8 @@ def query_current_case_financial_days_batch(
         cursor.execute(
             "SELECT requested.case_no AS requested_case_no,o.case_no,o.status,o.start_date,o.actual_start_date,o.actual_end_date,"
             "o.service_days,o.service_hours_per_day,a.effective_generation_id,g.id AS generation_id,"
-            "COALESCE(a.aggregate_version,0) AS aggregate_version,COALESCE(a.generation_counter,0) AS generation_counter,"
+            "CAST(COALESCE(a.aggregate_version,0) AS UNSIGNED) AS aggregate_version,"
+            "COALESCE(a.generation_counter,0) AS generation_counter,"
             "lifecycle.lifecycle_count,lifecycle.precision_restarted "
             f"FROM ({requested}) requested JOIN orders o ON o.case_no=requested.case_no "
             "LEFT JOIN scheduling_aggregates a ON a.case_no=o.case_no "
@@ -149,7 +150,7 @@ def query_current_case_financial_days_batch(
             f"WHERE history.case_no=o.case_no LIMIT {MAX_CASE_HISTORY + 1}) event) lifecycle ON TRUE",
             cases + (OrderLifecycleStatus.ESTABLISHED.value,),
         )
-        raw_orders = cursor.fetchall()
+        raw_orders: FinancialDateRows = cursor.fetchall()
     orders: dict[str, _Order] = {}
     aliases = {str(raw["requested_case_no"]): str(raw["case_no"]) for raw in raw_orders}
     for raw in raw_orders:
@@ -185,15 +186,17 @@ def query_current_case_financial_days_batch(
         return {case_no: result.get(aliases.get(case_no, case_no)) for case_no in cases}
     generations, acquisition_failures = _load_generation_closure(connection, orders)
     failures.update(acquisition_failures)
-    active = tuple(case_no for case_no in orders if case_no not in failures)
+    active = {case_no: order.generation_id for case_no, order in orders.items()
+              if case_no not in failures and order.generation_id is not None}
     enabled = _load_enabled_holidays(connection, tuple(
-        row["work_date"] for case_no in active
-        for row in generations[int(orders[case_no].generation_id)].schedules
+        row["work_date"] for case_no, generation_id in active.items()
+        for row in generations[generation_id].schedules
         if row["effective_marker"] == 1 and row["is_work_day"] == 1
         and not orders[case_no].precision_restarted
     ))
-    needs_receipts = tuple(case_no for case_no in active if not orders[case_no].precision_restarted and any(
-        row["work_date"] in enabled for row in generations[int(orders[case_no].generation_id)].schedules
+    needs_receipts = tuple(case_no for case_no, generation_id in active.items()
+        if not orders[case_no].precision_restarted and any(
+        row["work_date"] in enabled for row in generations[generation_id].schedules
         if row["effective_marker"] == 1 and row["is_work_day"] == 1
     ))
     receipts = query_formal_service_date_adjustment_receipts_batch(connection, needs_receipts)
@@ -212,13 +215,15 @@ def query_current_case_financial_days_batch(
         if case_no in failures:
             result[case_no] = CurrentCaseFinancialDaysSource(case_no, missing=(failures[case_no],))
             continue
-        generation_id = int(order.generation_id)
+        generation_id = active[case_no]
         generation = generations[generation_id]
         schedules = tuple(row for row in generation.schedules if row["effective_marker"] == 1)
         assignments = tuple(row for row in generation.assignments if row["status"] not in ("cancelled", "replaced"))
 
         def financial_days() -> FinancialDateRows:
-            financial = _resolve_payroll_service_dates(source, generation_id, assignments, int(order.service_days))
+            service_days = order.service_days
+            assert service_days is not None
+            financial = _resolve_payroll_service_dates(source, generation_id, assignments, service_days)
             effective = tuple(row for row in schedules if row["is_work_day"] == 1)
             if not effective or not any(row["work_date"] in enabled for row in effective):
                 return tuple(dict(row, holiday_hours=Decimal(0), holiday_hour_segments=()) for row in financial)
@@ -287,7 +292,8 @@ def _load_no_generation_sources(
                 f"WHERE commitment.case_no=requested.case_no LIMIT {MAX_CASE_HISTORY + 1}) header ON TRUE "
                 "GROUP BY requested.case_no", cases,
             )
-            for row in cursor.fetchall():
+            headers: FinancialDateRows = cursor.fetchall()
+            for row in headers:
                 try:
                     header = _CommitmentCount.model_validate(row)
                 except ValueError:
@@ -314,7 +320,7 @@ def _load_no_generation_sources(
                     "ON day.commitment_id=header.id "
                     f"LIMIT {MAX_CASE_HISTORY + 1}) selected ON TRUE", bounded,
                 )
-                committed_rows = cursor.fetchall()
+                committed_rows: FinancialDateRows = cursor.fetchall()
             grouped: dict[str, list[_FallbackDay]] = {case_no: [] for case_no in bounded}
             for row in committed_rows:
                 if row["ordinal"] is None:
@@ -346,7 +352,7 @@ def _load_no_generation_sources(
                     "FORCE INDEX (PRIMARY) WHERE confirmed_day.confirmed_version_id=confirmation.id "
                     f"LIMIT {MAX_CASE_HISTORY + 1}) day ON TRUE", needs_confirmation,
                 )
-                confirmed_rows = cursor.fetchall()
+                confirmed_rows: FinancialDateRows = cursor.fetchall()
             grouped = {case_no: [] for case_no in needs_confirmation}
             for row in confirmed_rows:
                 if row["ordinal"] is None:
@@ -403,7 +409,7 @@ def _load_shortening_sources(connection: Any, cases: tuple[str, ...], orders: Ma
             ") receipt ON TRUE LEFT JOIN order_terms_change_events event "
             "ON event.id=receipt.order_terms_event_id AND event.case_no=receipt.case_no", cases,
         )
-        rows = cursor.fetchall()
+        rows: FinancialDateRows = cursor.fetchall()
     grouped: dict[str, list[Mapping[str, Any]]] = {case_no: [] for case_no in cases}
     for row in rows:
         if row["id"] is not None:
@@ -424,7 +430,8 @@ def _load_shortening_sources(connection: Any, cases: tuple[str, ...], orders: Ma
 def _load_generation_closure(connection: Any, orders: Mapping[str, _Order]) -> tuple[dict[int, _Generation], dict[str, str]]:
     generations: dict[int, _Generation] = {}
     failures: dict[str, str] = {}
-    pending = {case_no: {int(order.generation_id)} for case_no, order in orders.items()}
+    pending = {case_no: {order.generation_id} for case_no, order in orders.items()
+               if order.generation_id is not None}
     seen: dict[str, set[int]] = {case_no: set() for case_no in orders}
     for _ in range(MAX_GENERATIONS_PER_CASE):
         wave = tuple((case_no, min(ids)) for case_no, ids in pending.items() if ids and case_no not in failures)
@@ -450,7 +457,7 @@ def _load_generation_closure(connection: Any, orders: Mapping[str, _Order]) -> t
                 "ON schedule_owner.id=s.assignment_id AND schedule_owner.generation_id=g.id "
                 "AND schedule_owner.case_no=requested.case_no AND schedule_owner.staff_id=s.staff_id", params,
             )
-            schedule_rows = cursor.fetchall()
+            schedule_rows: FinancialDateRows = cursor.fetchall()
             cursor.execute(
                 "SELECT requested.case_no,requested.generation_id,a.id,a.staff_id,a.status,"
                 "(a.case_no=requested.case_no) AS assignment_case_matches "
@@ -460,7 +467,7 @@ def _load_generation_closure(connection: Any, orders: Mapping[str, _Order]) -> t
                 "FROM case_staff_assignments assignment FORCE INDEX (uq_case_assignment_generation_sequence) "
                 f"WHERE assignment.generation_id=g.id LIMIT {MAX_ASSIGNMENTS_PER_GENERATION + 1}) a ON TRUE", params,
             )
-            assignment_rows = cursor.fetchall()
+            assignment_rows: FinancialDateRows = cursor.fetchall()
             cursor.execute(
                 "SELECT requested.case_no,requested.generation_id,a.id AS current_assignment_id,"
                 "lineage.id AS lineage_id,lineage.lineage_ordinal,lineage.new_assignment_id,"
@@ -483,7 +490,7 @@ def _load_generation_closure(connection: Any, orders: Mapping[str, _Order]) -> t
                 f"WHERE c.rebuild_event_id=lineage.rebuild_event_id LIMIT {MAX_COMMAND_RECEIPTS_PER_REBUILD + 1}"
                 ") command ON TRUE", params,
             )
-            lineage_rows = cursor.fetchall()
+            lineage_rows: FinancialDateRows = cursor.fetchall()
         for case_no, generation_id in wave:
             pending[case_no].discard(generation_id)
             seen[case_no].add(generation_id)
@@ -550,7 +557,7 @@ def _load_generation_closure(connection: Any, orders: Mapping[str, _Order]) -> t
 
 def _load_enabled_holidays(connection: Any, service_dates: tuple[date, ...]) -> frozenset[date]:
     dates = tuple(sorted(set(service_dates)))
-    enabled = set()
+    enabled: set[date] = set()
     for offset in range(0, len(dates), MAX_SCHEDULE_ROWS_PER_GENERATION):
         part = dates[offset:offset + MAX_SCHEDULE_ROWS_PER_GENERATION]
         with connection.cursor() as cursor:
@@ -558,6 +565,7 @@ def _load_enabled_holidays(connection: Any, service_dates: tuple[date, ...]) -> 
                 "SELECT holiday_date,holiday_name,is_double_pay_default FROM holidays "
                 f"WHERE holiday_date IN ({','.join('%s' for _ in part)})", part,
             )
-            facts = tuple(_holiday_fact(row) for row in cursor.fetchall())
+            rows: FinancialDateRows = cursor.fetchall()
+            facts = tuple(_holiday_fact(row) for row in rows)
         enabled.update(item.holiday_date for item in facts if item.is_double_pay_default)
     return frozenset(enabled)

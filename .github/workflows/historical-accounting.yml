@@ -356,10 +356,10 @@ jobs:
         run: |
           ruff check --select E9,F63,F7,F82 domains/orders/historical_service_accounting.py domains/payroll/historical_calculation.py domains/client_finance/historical_obligation_calculation.py subsystems/case_import/beclass_correction_workflow.py subsystems/orders/historical_service_accounting_workflow.py subsystems/client_finance/pricing_configuration.py infrastructure/mysql/beclass_correction_repository.py infrastructure/mysql/beclass_financial_sync.py infrastructure/mysql/historical_service_accounting_repository.py infrastructure/mysql/pricing_configuration_repository.py api/routes/client_registry.py api/routes/historical_service_accounting.py api/routes/accounting_pricing.py api/schemas/client_registry.py api/schemas/historical_service_accounting.py api/schemas/accounting_pricing.py
           pyright domains/orders/historical_service_accounting.py domains/payroll/historical_calculation.py domains/client_finance/historical_obligation_calculation.py subsystems/case_import/beclass_correction_workflow.py subsystems/orders/historical_service_accounting_workflow.py subsystems/client_finance/pricing_configuration.py api/schemas/client_registry.py api/schemas/historical_service_accounting.py api/schemas/accounting_pricing.py
-      - name: Check bounded current pricing terms
+      - name: Check bounded current pricing sources
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: |
-          ruff check infrastructure/mysql/current_case_pricing_terms.py
+          ruff check infrastructure/mysql/current_case_pricing_terms.py infrastructure/mysql/current_case_financial_days.py
           ruff check --select E9,F63,F7,F82 tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_pricing_mysql.py
           python - <<'PY'
           import json
@@ -376,29 +376,33 @@ jobs:
           class PyrightReport(BaseModel):
               summary: PyrightSummary
 
-          source = Path('infrastructure/mysql/current_case_pricing_terms.py').resolve()
-          config = Path(os.environ['RUNNER_TEMP']) / 'current-pricing-terms-pyright.json'
-          report_path = config.with_name('current-pricing-terms-pyright-report.json')
-          config.write_text(json.dumps({
-              'typeCheckingMode': 'strict',
-              'include': [os.path.relpath(source, config.parent)],
-              'extraPaths': [str(Path.cwd())],
-          }), encoding='utf-8')
-          result = subprocess.run(
-              ['pyright', '--project', str(config), '--outputjson'],
-              capture_output=True, text=True,
-          )
-          report_path.write_text(result.stdout, encoding='utf-8')
-          print(result.stdout)
-          print(result.stderr)
-          summary = PyrightReport.model_validate_json(result.stdout).summary
-          print(
-              f'Pyright target={source} filesAnalyzed={summary.filesAnalyzed} '
-              f'errors={summary.errorCount} warnings={summary.warningCount} '
-              f'returncode={result.returncode} report={report_path}'
-          )
-          if summary.filesAnalyzed != 1 or summary.errorCount != 0 or result.returncode != 0:
-              raise SystemExit('Strict Pyright must analyze exactly one target with zero errors and exit successfully')
+          failed = False
+          for target in ('current_case_pricing_terms.py', 'current_case_financial_days.py'):
+              source = (Path('infrastructure/mysql') / target).resolve()
+              config = Path(os.environ['RUNNER_TEMP']) / f'{source.stem}-pyright.json'
+              report_path = config.with_name(f'{source.stem}-pyright-report.json')
+              config.write_text(json.dumps({
+                  'typeCheckingMode': 'strict',
+                  'include': [os.path.relpath(source, config.parent)],
+                  'extraPaths': [str(Path.cwd())],
+              }), encoding='utf-8')
+              result = subprocess.run(
+                  ['pyright', '--project', str(config), '--outputjson'],
+                  capture_output=True, text=True,
+              )
+              report_path.write_text(result.stdout, encoding='utf-8')
+              print(result.stdout)
+              print(result.stderr)
+              summary = PyrightReport.model_validate_json(result.stdout).summary
+              print(
+                  f'Pyright target={source} filesAnalyzed={summary.filesAnalyzed} '
+                  f'errors={summary.errorCount} warnings={summary.warningCount} '
+                  f'returncode={result.returncode} report={report_path}'
+              )
+              if summary.filesAnalyzed != 1 or summary.errorCount != 0 or result.returncode != 0:
+                  failed = True
+          if failed:
+              raise SystemExit('Strict Pyright must analyze each target with zero errors and exit successfully')
           PY
       - name: Check the owning specification and whitespace
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
