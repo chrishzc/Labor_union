@@ -90,8 +90,9 @@ def _review_unresolved_outgoing(cursor, row, identity_maps):
 def _taishin_pairing_required(cursor, row, classification, identity_maps):
     if row["format_id"] != "taishin" or sinopac_memo_case_suffixes(row.get("memo")):
         return False
-    if classification["reason"] == TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON:
-        return True
+    if (classification["classification_type"] == "client_subsidy_return"
+            and classification["reason"] == TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON):
+        return False
     if classification["classification_type"] not in {"staff_salary", "staff_legacy_subsidy", "client_subsidy_return"}:
         return False
     return len(bank_case_candidates(cursor, row, identity_maps)) > 1
