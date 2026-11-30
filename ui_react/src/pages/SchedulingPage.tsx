@@ -22,6 +22,7 @@ import type { HolidayCaseRepricing } from '../api/scheduling/holiday_schemas';
 import { HolidayRepricingResults } from '../components/HolidayRepricingResults';
 import { staffMonthlyScheduleClient, type StaffMonthlySchedule } from '../api/scheduling/staff_monthly_schedule_client';
 import { coordinatedServiceTime } from '../components/OrderServiceDateCalendar';
+import { calendarServicePeriod } from '../../../line/static/service-date-calendar.js';
 import { SchedulingCurrentError } from '../api/scheduling/scheduling_current_errors';
 import { schedulingEligibilityCollisionClient } from '../api/scheduling/eligibility_collision_client';
 import {
@@ -857,12 +858,15 @@ function eligibilityDisplay(data: SchedulingEligibilityCollisionViewModel) {
     partial: '資格資料待補正',
     unavailable: '資格主檔待建立',
   }[data.eligibility];
+  const outcome = fullIntervalOutcome({ kind: 'ready', data });
   const availability = {
     available: '檔期可用',
-    blocked: '檔期衝突阻擋',
-    requires_review: '檔期需人工確認（資料待補正）',
-    unknown: '檔期狀態未知（資料待補正）',
-  }[data.availability];
+    hard_conflict: '檔期衝突阻擋',
+    reservation_conflict: '檔期有警示',
+    requires_review: '檔期待核對',
+    checking: '檔期確認中',
+    unknown: '檔期狀態未知',
+  }[outcome];
   const coverage = {
     complete: '完整',
     incomplete: '不完整',
@@ -877,7 +881,7 @@ function eligibilityDisplay(data: SchedulingEligibilityCollisionViewModel) {
     || data.qualificationChecks.some((check) => check.status === 'unknown')
     || data.collisions.some((collision) => collision.severity === 'requires_review')
     || data.coverage.status !== 'complete';
-  return { eligibility, availability, coverage, needsCorrection };
+  return { eligibility, availability, coverage, needsCorrection, outcome };
 }
 
 function qualificationStatusLabel(status: SchedulingEligibilityCollisionViewModel['qualificationChecks'][number]['status']): string {
@@ -887,7 +891,7 @@ function qualificationStatusLabel(status: SchedulingEligibilityCollisionViewMode
 }
 
 function collisionSeverityLabel(severity: SchedulingEligibilityCollisionViewModel['collisions'][number]['severity']): string {
-  return severity === 'hard_block' ? '排班阻擋' : '資料待補正（需人工確認）';
+  return { hard_block: '排班阻擋', advisory: '檔期警示', requires_review: '資料待補正（需人工確認）' }[severity];
 }
 
 function qualificationCheckLabel(code: string): string {
@@ -905,7 +909,7 @@ function qualificationCheckLabel(code: string): string {
 function collisionKindLabel(kind: SchedulingEligibilityCollisionViewModel['collisions'][number]['kind']): string {
   const labels: Record<SchedulingEligibilityCollisionViewModel['collisions'][number]['kind'], string> = {
     assignment_interval: '既有指派期間',
-    official_schedule: '服務日',
+    official_schedule: '正式班次',
     waiting_deposit_lock: '等待定金確認，檔期暫時保留',
     seven_day_buffer: '7 天排班緩衝期',
     staff_unavailability: '不可服務期間',
@@ -935,18 +939,21 @@ const NO_OCCUPANCY_DIAGNOSTIC: SchedulingDiagnosticBadge = {
   text: '⚪ 本月無排班占用',
 };
 
-// 只將 server occupancy／typed error 映射為標籤，或在 Ghost 模式下計算預留區間撞期診斷
 function getStaffDiagnosticBadge(
   state: CalendarRowState | undefined,
-  ghostConfig?: GhostProjectionConfig | null
+  caseOutcome?: FullIntervalOutcome,
 ): SchedulingDiagnosticBadge {
+  if (caseOutcome) {
+    if (caseOutcome === 'hard_conflict') return { tone: 'leave', text: '🔴 整段檔期有衝突' };
+    if (caseOutcome === 'reservation_conflict') return { tone: 'waiting', text: '🟡 服務日有檔期警示' };
+    if (caseOutcome === 'available') return { tone: 'active', text: '🟢 完整檔期可排' };
+    if (caseOutcome === 'checking') return { tone: 'unavailable', text: '⚪ 正在確認整段檔期' };
+    return { tone: 'unavailable', text: '⚪ 整段檔期待核對' };
+  }
   if (!state) {
     return LOADING_DIAGNOSTIC;
   }
   if (state.kind === 'empty') {
-    if (ghostConfig?.active) {
-      return { tone: 'active', text: '🟢 檔期完全空閒 (可接單)' };
-    }
     return NO_OCCUPANCY_DIAGNOSTIC;
   }
   if (state.kind === 'terms_incomplete') {
@@ -956,15 +963,6 @@ function getStaffDiagnosticBadge(
     return { tone: 'unavailable', text: '⚪ 查詢異常／無法判定' };
   }
   const row = state.row;
-
-  // 案件完整檔期由逐人 typed eligibility 結果決定，不由月曆回傳的稀疏日期陣列反推。
-  if (ghostConfig?.active && ghostConfig.startDay && ghostConfig.endDay) {
-    if (ghostConfig.outcome === 'hard_conflict') return { tone: 'leave', text: '🔴 整段檔期有衝突' };
-    if (ghostConfig.outcome === 'reservation_conflict') return { tone: 'waiting', text: '🟡 整段受預約／排班緩衝期影響' };
-    if (ghostConfig.outcome === 'available') return { tone: 'active', text: '🟢 完整檔期可排' };
-    if (ghostConfig.outcome === 'checking') return { tone: 'unavailable', text: '⚪ 正在確認整段檔期' };
-    return { tone: 'unavailable', text: '⚪ 整段檔期待確認' };
-  }
 
   const hasLeave = row.days.some((d) => d.tone === 'leave');
   const hasBuffer = row.days.some((d) => d.tone === 'buffer');
@@ -1003,38 +1001,24 @@ function getStaffDiagnosticBadge(
   return NO_OCCUPANCY_DIAGNOSTIC;
 }
 
-export interface GhostProjectionConfig {
-  active: boolean;
-  caseNo: string;
-  year: number;
-  month: number;
+interface CaseDemandMonth extends MonthSelection {
   startDay: number;
   endDay: number;
-  fullStartDate: string;
-  fullEndDate: string;
-  outcome: FullIntervalOutcome;
 }
 
 function fullIntervalOutcome(state: CaseEligibilityRowState | undefined): FullIntervalOutcome {
   if (!state || state.kind === 'loading') return 'checking';
   if (state.kind === 'error') return 'unknown';
-  const hardCollisions = state.data.collisions.filter((collision) => collision.severity === 'hard_block');
-  const reservationKinds = new Set(['waiting_deposit_lock', 'seven_day_buffer']);
-  if (hardCollisions.some((collision) => !reservationKinds.has(collision.kind))) return 'hard_conflict';
-  if (hardCollisions.length > 0) return 'reservation_conflict';
-  if (state.data.availability === 'blocked') return 'hard_conflict';
-  if (
-    state.data.availability === 'requires_review'
-    || state.data.availability === 'unknown'
-    || state.data.coverage.status !== 'complete'
-  ) return 'requires_review';
-  return 'available';
+  const { availability, collisions, coverage } = state.data;
+  if (coverage.missing_dates.length || collisions.some(item => item.severity === 'hard_block')) return 'hard_conflict';
+  if (availability !== 'available' || coverage.status !== 'complete') return 'requires_review';
+  return collisions.some(item => item.severity === 'advisory') ? 'reservation_conflict' : 'available';
 }
 
 function visibleCaseInterval(
   option: CalendarCaseOption | undefined,
   selection: MonthSelection,
-): Pick<GhostProjectionConfig, 'year' | 'month' | 'startDay' | 'endDay' | 'fullStartDate' | 'fullEndDate'> | null {
+): CaseDemandMonth | null {
   if (!option) return null;
   const range = monthRange(selection);
   if (option.endDate < range.rangeStart || option.startDate > range.rangeEnd) return null;
@@ -1045,8 +1029,6 @@ function visibleCaseInterval(
     month: selection.month,
     startDay: Number(visibleStart.slice(8, 10)),
     endDay: Number(visibleEnd.slice(8, 10)),
-    fullStartDate: option.startDate,
-    fullEndDate: option.endDate,
   };
 }
 
@@ -1072,7 +1054,8 @@ interface GanttSpan {
   visualStartDate: string;
   visualEndDate: string;
   assignmentRange?: OrderServiceRange;
-  tone: 'active' | 'rest' | 'buffer' | 'leave' | 'waiting' | 'available' | 'unavailable' | 'conflict' | 'deposit-conflict' | 'free' | 'historical';
+  tone: 'active' | 'rest' | 'buffer' | 'leave' | 'waiting' | 'available' | 'unavailable' | 'conflict' | 'deposit-conflict' | 'historical';
+  caseProjection?: 'demand' | 'impact';
   icon?: string;
   clientName?: string;
   caseText: string;
@@ -1452,97 +1435,65 @@ function monthlyShiftSpans(
   });
 }
 
-function caseShiftSpans(config: GhostProjectionConfig, state: CaseEligibilityRowState | undefined, lane: number, month: string): GanttSpan[] {
+function caseShiftSpans(
+  option: CalendarCaseOption,
+  intervals: readonly CaseDemandMonth[],
+  state: CaseEligibilityRowState | undefined,
+  lane: number,
+): GanttSpan[] {
+  const data = state?.kind === 'ready' ? state.data : undefined;
+  const collisionsByDate = new Map<string, SchedulingEligibilityCollisionViewModel['collisions']>();
+  for (const collision of data?.collisions ?? []) {
+    if (!collision.collision_date) continue;
+    const collisions = collisionsByDate.get(collision.collision_date) ?? [];
+    collisions.push(collision);
+    collisionsByDate.set(collision.collision_date, collisions);
+  }
+  const missingDates = new Set(data?.coverage.missing_dates);
+  const reviewDates = new Set(data?.coverage.review_dates);
+  const dateRangeText = `${option.startDate} ～ ${option.endDate}`;
   const result: GanttSpan[] = [];
-  for (let day = config.startDay; day <= config.endDay; day += 1) {
-    let outcome = config.outcome;
-    if (state?.kind === 'ready') {
-      const date = `${month}-${String(day).padStart(2, '0')}`;
-      const blocked = state.data.coverage.missing_dates.includes(date)
-        || state.data.collisions.some(item => item.severity === 'hard_block' && item.collision_date === date);
-      const review = state.data.coverage.review_dates.includes(date);
-      if (blocked) outcome = 'hard_conflict';
-      else if (review || state.data.availability === 'requires_review') outcome = 'requires_review';
-      else if (state.data.availability === 'available' || state.data.coverage.missing_dates.length > 0) outcome = 'available';
-      else if (state.data.availability === 'blocked') outcome = 'requires_review';
-    }
-    const dayIso = `${month}-${String(day).padStart(2, '0')}`;
-    const prior = result.at(-1);
-    const span = ghostCaseSpan({ ...config, outcome }, day, day, month);
-    if (prior?.tone === span.tone) {
-      prior.endDay = day;
-      prior.visualEndDate = dayIso;
-    } else {
+  for (const { year, month, startDay, endDay } of intervals) {
+    const dateForDay = (day: number) => `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    result.push({
+      id: `case-demand-${dateForDay(startDay)}`,
+      startDay, endDay, lane,
+      visualStartDate: dateForDay(startDay),
+      visualEndDate: dateForDay(endDay),
+      tone: 'unavailable',
+      caseProjection: 'demand',
+      caseText: `${option.caseNo} · 服務需求`,
+      dateRangeText,
+    });
+    for (let day = startDay; day <= endDay; day += 1) {
+      const date = dateForDay(day);
+      const evidence = collisionsByDate.get(date) ?? [];
+      const hard = missingDates.has(date) || evidence.some(item => item.severity === 'hard_block');
+      const review = reviewDates.has(date) || evidence.some(item => item.severity === 'requires_review');
+      const advisory = evidence.some(item => item.severity === 'advisory');
+      if (!hard && !review && !advisory) continue;
+      const impact: { tone: GanttSpan['tone']; label: string; fallback: string } = hard
+        ? { tone: 'conflict', label: '時段衝突', fallback: '服務日未覆蓋' }
+        : review
+          ? { tone: 'unavailable', label: '檔期待核對', fallback: '服務資料待核對' }
+          : { tone: 'deposit-conflict', label: '檔期警示', fallback: '服務日有檔期警示' };
+      const reasons = [...new Set(evidence.map(item => collisionKindLabel(item.kind)))];
       result.push({
-        ...span,
-        lane,
-        visualStartDate: dayIso,
-        visualEndDate: dayIso,
-        dateRangeText: `${config.fullStartDate} ～ ${config.fullEndDate}`,
-        caseText: `${config.caseNo} · ${{ available: '可排', hard_conflict: '時段衝突', reservation_conflict: '時段衝突', requires_review: '時段待確認', checking: '確認中', unknown: '時段待確認' }[outcome]}`,
-        statusLabel: undefined,
+        id: `case-impact-${date}`,
+        startDay: day,
+        endDay: day,
+        lane: lane + 1,
+        visualStartDate: date,
+        visualEndDate: date,
+        tone: impact.tone,
+        caseProjection: 'impact',
+        caseText: `${option.caseNo} · ${impact.label}`,
+        dateRangeText,
+        statusLabel: `${date} ${reasons.length ? reasons.join('、') : impact.fallback}`,
       });
     }
   }
   return result;
-}
-
-function ghostCaseSpan(
-  config: GhostProjectionConfig,
-  startDay: number,
-  endDay: number,
-  monthStr?: string,
-): GanttSpan {
-  const ym = monthStr ?? `${config.year}-${String(config.month).padStart(2, '0')}`;
-  const visualStartDate = `${ym}-${String(startDay).padStart(2, '0')}`;
-  const visualEndDate = `${ym}-${String(endDay).padStart(2, '0')}`;
-  const common = {
-    startDay,
-    endDay,
-    visualStartDate,
-    visualEndDate,
-    dateRangeText: `${config.fullStartDate} ～ ${config.fullEndDate}`,
-  };
-  if (config.outcome === 'hard_conflict') {
-    return {
-      ...common,
-      id: `ghost-conflict-${startDay}-${endDay}`,
-      tone: 'conflict',
-      icon: '⚠️',
-      caseText: '整段檔期有衝突',
-      statusLabel: `案件 ${config.caseNo} 完整檔期 ${config.fullStartDate} ～ ${config.fullEndDate} 均標示衝突`,
-    };
-  }
-  if (config.outcome === 'reservation_conflict') {
-    return {
-      ...common,
-      id: `ghost-reservation-conflict-${startDay}-${endDay}`,
-      tone: 'deposit-conflict',
-      icon: '⚠️',
-      caseText: '整段檔期受預約／排班緩衝期影響',
-      statusLabel: `案件 ${config.caseNo} 完整檔期 ${config.fullStartDate} ～ ${config.fullEndDate} 均標示受影響`,
-    };
-  }
-  if (config.outcome === 'available') {
-    return {
-      ...common,
-      id: `ghost-free-${startDay}-${endDay}`,
-      tone: 'free',
-      icon: '✨',
-      caseText: `檔期完全空閒：預估 ${endDay - startDay + 1} 日完工`,
-      statusLabel: `案件 ${config.caseNo} 完整檔期可排`,
-    };
-  }
-  return {
-    ...common,
-    id: `ghost-unavailable-${startDay}-${endDay}`,
-    tone: 'unavailable',
-    icon: '⏳',
-    caseText: config.outcome === 'checking' ? '正在確認整段檔期' : '整段檔期待確認',
-    statusLabel: config.outcome === 'unknown'
-      ? `案件 ${config.caseNo} 完整檔期查詢失敗，未推定可排`
-      : `案件 ${config.caseNo} 完整檔期尚未能判定`,
-  };
 }
 
 const SchedulingWorkbench: React.FC = () => {
@@ -2132,13 +2083,16 @@ const SchedulingWorkbench: React.FC = () => {
   const activeCaseOption = caseOptionsState.kind === 'ready'
     ? caseOptionsState.options.find((option) => option.caseNo === selectedCaseNo.trim())
     : undefined;
-  const visibleInterval = visibleCaseInterval(activeCaseOption, month);
+  const caseDemandMonths = useMemo(() => Array.from({ length: 12 }, (_, index) =>
+    visibleCaseInterval(activeCaseOption, { year: month.year, month: index + 1 }),
+  ).filter(interval => interval !== null), [activeCaseOption, month.year]);
+  const visibleInterval = caseDemandMonths.find(interval => interval.month === month.month);
   const ghostSummary = activeCaseOption
     ? `${activeCaseOption.startDate} ～ ${activeCaseOption.endDate}`
     : '';
-  const isMatchingGhostMonth = visibleInterval !== null;
-  const [ghostYear = 0, ghostMonth = 0, ghostStartDay = 0] = activeCaseOption?.startDate.split('-').map(Number) ?? [];
-  const ghostEndDay = Number(activeCaseOption?.endDate.slice(8, 10) ?? 0);
+  const isMatchingGhostMonth = visibleInterval !== undefined;
+  const [ghostYear = 0, ghostMonth = 0] = activeCaseOption?.startDate.split('-').map(Number) ?? [];
+  const firstDemandMonth = caseDemandMonths[0] ?? { year: ghostYear, month: ghostMonth };
 
   const handleOpenStaffGhostDrawer = (staff: StaffDirectoryCardViewModel) => {
     setSelectedStaffId(staff.id);
@@ -2151,21 +2105,18 @@ const SchedulingWorkbench: React.FC = () => {
 
   const handleAddToCandidatePool = async () => {
     const caseNo = eligibilityCaseNo.trim() || selectedCaseNo.trim();
-    if (!caseNo || selectedStaffId === null || candidatePoolAdding) return;
+    if (!activeCaseOption || activeCaseOption.caseNo !== caseNo || selectedStaffId === null || candidatePoolAdding) return;
 
     setCandidatePoolAdding(true);
     setCandidatePoolSuccess(null);
     setCandidatePoolError(null);
 
-    const startDate = `${ghostYear}-${String(ghostMonth).padStart(2, '0')}-${String(ghostStartDay).padStart(2, '0')}`;
-    const endDate = `${ghostYear}-${String(ghostMonth).padStart(2, '0')}-${String(ghostEndDay).padStart(2, '0')}`;
-
     try {
       await candidateContactPoolClient.addCandidates(caseNo, [
         {
           staff_id: selectedStaffId,
-          start_date: startDate,
-          end_date: endDate,
+          start_date: activeCaseOption.startDate,
+          end_date: activeCaseOption.endDate,
         },
       ]);
       views.invalidateWorkbench();
@@ -2432,10 +2383,10 @@ const SchedulingWorkbench: React.FC = () => {
                   <button
                     type="button"
                     className="btn-secondary-action"
-                    onClick={() => setMonth({ year: ghostYear, month: ghostMonth })}
+                    onClick={() => setMonth({ year: firstDemandMonth.year, month: firstDemandMonth.month })}
                     style={{ padding: '5px 12px', fontSize: '0.82rem', borderRadius: '8px', border: '1px solid', fontWeight: 700 }}
                   >
-                    👉 跳轉至 {ghostMonth} 月排查視圖
+                    👉 跳轉至 {firstDemandMonth.month} 月排查視圖
                   </button>
                 )}
 
@@ -2621,19 +2572,13 @@ const SchedulingWorkbench: React.FC = () => {
                 {filteredStaff.map((staff) => {
                   const monthState = getCalendarMonth(staff.id, diagnosticMonth);
                   const row = monthState.kind === 'settled' ? monthState.row : undefined;
-                  const ghostConfig: GhostProjectionConfig | null = visibleInterval
-                    ? {
-                        active: true,
-                        caseNo: selectedCaseNo.trim(),
-                        ...visibleInterval,
-                        outcome: fullIntervalOutcome(caseEligibilityRows[staff.id]),
-                      }
-                    : null;
-                  const diagnostic = monthState.kind === 'unloaded'
+                  const staffEligibility = caseEligibilityRows[staff.id];
+                  const caseEligibility = staffEligibility?.kind === 'ready' && staffEligibility.data.caseNo !== activeCaseOption?.caseNo
+                    ? undefined : staffEligibility;
+                  const caseOutcome = caseDemandMonths.length > 0 ? fullIntervalOutcome(caseEligibility) : undefined;
+                  const diagnostic = !caseOutcome && monthState.kind === 'unloaded'
                     ? { tone: 'unavailable', text: '尚未載入' }
-                    : monthState.kind === 'loading'
-                      ? LOADING_DIAGNOSTIC
-                      : getStaffDiagnosticBadge(row, ghostConfig);
+                    : getStaffDiagnosticBadge(row, caseOutcome);
                   const monthSpans: GanttSpan[] = [];
                   const allRanges = new Map<string, HistoricalCaseRanges | null>();
                   for (const [targetMonth, entry] of calendarMonthsByStaff.get(staff.id) ?? []) {
@@ -2669,12 +2614,12 @@ const SchedulingWorkbench: React.FC = () => {
                     return { ...span, visualStartDate: span.assignmentRange.start, visualEndDate: span.assignmentRange.end };
                   });
                   const spans = showHistoricalCaseRanges(positionedSpans, allRanges);
-                  if (ghostConfig) {
+                  if (activeCaseOption) {
                     spans.push(...caseShiftSpans(
-                      ghostConfig,
-                      caseEligibilityRows[staff.id],
+                      activeCaseOption,
+                      caseDemandMonths,
+                      caseEligibility,
                       Math.max(-1, ...spans.map(span => span.lane ?? 0)) + 1,
-                      `${month.year}-${String(month.month).padStart(2, '0')}`,
                     ));
                   }
                   const spanHeight = Math.max(60, ...spans.map(span => ((span.lane ?? 0) + 1) * 52 + 8));
@@ -2684,9 +2629,9 @@ const SchedulingWorkbench: React.FC = () => {
                     <div
                       key={staff.id}
                       data-staff-id={staff.id}
-                      data-case-start-day={ghostConfig?.startDay}
-                      data-case-end-day={ghostConfig?.endDay}
-                      data-case-outcome={ghostConfig?.outcome}
+                      data-case-start-day={visibleInterval?.startDay}
+                      data-case-end-day={visibleInterval?.endDay}
+                      data-case-outcome={caseOutcome}
                       className={`gantt-staff-matrix-row ${selectedStaffId === staff.id ? 'highlighted' : ''}`}
                       data-surface-id="scheduling.calendar.row"
                       onClick={() => {
@@ -2773,7 +2718,7 @@ const SchedulingWorkbench: React.FC = () => {
                           {spans.map((sp) => {
                             const leftPercent = dateToYearAxisPercent(sp.visualStartDate, month.year, false);
                             const endPercent = dateToYearAxisPercent(sp.visualEndDate, month.year, true);
-                            const widthPercent = Math.max(0.5, endPercent - leftPercent);
+                            const widthPercent = Math.max(sp.caseProjection ? 0 : 0.5, endPercent - leftPercent);
                             const titleParts = [
                               sp.clientName,
                               sp.caseText,
@@ -2788,9 +2733,11 @@ const SchedulingWorkbench: React.FC = () => {
                                 type="button"
                                 disabled={!caseNo && !opensConflict}
                                 key={sp.id}
-                                className={`gantt-span-bar span-${sp.tone} ${selectedCaseNo && sp.tone !== 'historical' ? 'span-ghost-clickable' : ''}`}
+                                className={`gantt-span-bar span-${sp.tone} ${sp.caseProjection ? `span-case-${sp.caseProjection}` : ''} ${selectedCaseNo && sp.tone !== 'historical' ? 'span-ghost-clickable' : ''}`}
                                 data-start-day={sp.startDay}
                                 data-end-day={sp.endDay}
+                                data-start-date={sp.caseProjection ? sp.visualStartDate : undefined}
+                                data-end-date={sp.caseProjection ? sp.visualEndDate : undefined}
                                 style={{
                                   left: `${leftPercent}%`,
                                   width: `${widthPercent}%`,
@@ -2921,7 +2868,7 @@ const SchedulingWorkbench: React.FC = () => {
               type="button"
               className="btn-primary-action"
               data-control-id="scheduling.candidate-pool.add"
-              disabled={candidatePoolAdding || !eligibilityCaseNo.trim() || selectedStaffId === null}
+              disabled={candidatePoolAdding || !activeCaseOption || selectedStaffId === null}
               onClick={() => void handleAddToCandidatePool()}
               style={{ padding: '9px 18px', fontSize: '0.92rem', borderRadius: '8px', boxShadow: '0 2px 8px rgba(255, 127, 80, 0.25)' }}
             >
@@ -3117,7 +3064,7 @@ const SchedulingWorkbench: React.FC = () => {
 
                     <div className="collision-badge-item">
                       <span className="badge-label">檔期狀態</span>
-                      <span className={`badge-val ${eligibilityResult.availability.includes('可用') ? 'pass' : 'fail'}`}>
+                      <span className={`badge-val ${eligibilityResult.outcome === 'available' ? 'pass' : eligibilityResult.outcome === 'hard_conflict' ? 'fail' : 'warn'}`}>
                         {eligibilityResult.availability}
                       </span>
                     </div>
@@ -3132,23 +3079,28 @@ const SchedulingWorkbench: React.FC = () => {
 
                   {/* 衝突與異常明細 */}
                   {eligibilityState.data.collisions.length > 0 ? (
-                    <div className="collision-alert-box">
-                      <div style={{ fontWeight: 750, color: '#991b1b', fontSize: '0.88rem', marginBottom: '8px' }}>
+                    <div className={eligibilityResult.outcome === 'hard_conflict' ? 'collision-alert-box' : 'collision-warn-box'}>
+                      <div style={{ fontWeight: 750, fontSize: '0.88rem', marginBottom: '8px' }}>
                         ⚠️ 發現 {eligibilityState.data.collisions.length} 處檔期衝突 / 需確認事項：
                       </div>
-                      <ul style={{ margin: 0, paddingLeft: '20px', color: '#b91c1c', fontSize: '0.84rem' }}>
-                        {eligibilityState.data.collisions.map((collision, index) => (
-                          <li key={`${collision.source_identity}-${index}`} style={{ marginBottom: '4px' }}>
-                            <strong>[{collisionSeverityLabel(collision.severity)}] {collisionKindLabel(collision.kind)}</strong>：{businessSchedulingDetail(collision.detail)}
-                          </li>
-                        ))}
+                      <ul style={{ margin: 0, paddingLeft: '20px', fontSize: '0.84rem' }}>
+                        {eligibilityState.data.collisions.map((collision, index) => {
+                          const servicePeriod = calendarServicePeriod(collision.service_start_at, collision.service_end_at);
+                          return <li key={`${collision.source_identity}-${index}`} style={{ marginBottom: '4px' }}>
+                            <strong>[{collisionSeverityLabel(collision.severity)}] {collisionKindLabel(collision.kind)}</strong>
+                            {'：'}{businessSchedulingDetail(collision.detail)}
+                            {collision.collision_date && `｜影響日期 ${collision.collision_date}`}
+                            {collision.case_no && `｜來源案件 ${collision.case_no}`}
+                            {servicePeriod && `｜來源班次 ${servicePeriod.full}`}
+                          </li>;
+                        })}
                       </ul>
                     </div>
-                  ) : (
+                  ) : eligibilityResult.outcome === 'available' ? (
                     <div className="collision-success-box">
                       ✅ 檔期檢查通過：該時段無重疊訂單或 7 天緩衝期衝突。
                     </div>
-                  )}
+                  ) : <div className="collision-warn-box">{eligibilityResult.availability}</div>}
 
                   {/* 資格檢查不通過項目 */}
                   {eligibilityState.data.qualificationChecks.some((c) => c.status !== 'pass') && (

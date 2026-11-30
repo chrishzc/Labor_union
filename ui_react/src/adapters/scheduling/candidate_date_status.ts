@@ -4,15 +4,36 @@ type CandidateConflict = MatchingAvailability['conflicts'][number];
 export type CandidateDateStatus = 'clear' | 'advisory' | 'conflict' | 'unverified';
 
 const ADVISORY_REASONS: ReadonlySet<string> = new Set(['active_lock', 'buffer', 'historical_reservation']);
+const BLOCKING_REASONS: ReadonlySet<string> = new Set(['assignment', 'schedule', 'staff_unavailability', 'outside_case_period', 'draft_overlap']);
+
+export function isCandidateDateAdvisory(reason: string): boolean {
+  return ADVISORY_REASONS.has(reason);
+}
+
+function isReviewReason(reason: string): boolean {
+  return !ADVISORY_REASONS.has(reason) && !BLOCKING_REASONS.has(reason) && reason !== 'coverage_gap';
+}
+
+export function confirmedUncoveredDates(
+  option: MatchingCandidateOption | undefined,
+  conflicts: readonly CandidateConflict[],
+): string[] {
+  const reviewDates = new Set(conflicts.filter(item => isReviewReason(item.reason_code)).map(item => item.work_date));
+  return (option?.uncovered_segment_dates ?? []).filter(date => !reviewDates.has(date));
+}
 
 export function candidateDateStatus(
   option: MatchingCandidateOption | undefined,
   conflicts: readonly CandidateConflict[],
 ): CandidateDateStatus {
-  if (option?.full_case_coverage === false || conflicts.some(({ reason_code }) => !ADVISORY_REASONS.has(reason_code))) {
+  const reviewDates = new Set(conflicts.filter(item => isReviewReason(item.reason_code)).map(item => item.work_date));
+  if (confirmedUncoveredDates(option, conflicts).length || conflicts.some(({ reason_code, work_date }) =>
+    BLOCKING_REASONS.has(reason_code) || (reason_code === 'coverage_gap' && !reviewDates.has(work_date)),
+  )) {
     return 'conflict';
   }
-  if (conflicts.length > 0) return 'advisory';
+  if (reviewDates.size || option?.full_case_coverage === false) return 'unverified';
+  if (conflicts.some(({ reason_code }) => ADVISORY_REASONS.has(reason_code))) return 'advisory';
   return option?.full_case_coverage === true ? 'clear' : 'unverified';
 }
 

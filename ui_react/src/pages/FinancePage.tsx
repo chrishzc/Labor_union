@@ -21,7 +21,7 @@ import { HistoricalPayableEditor } from '../components/HistoricalPayableReview';
 import type { AccountingRange } from '../api/finance_import/monthly_accounting_client';
 import type { FinanceBankTransaction } from '../api/finance_import/finance_import_query_schemas';
 import { financeImportQueryClient } from '../api/finance_import/finance_import_query_client';
-import { bankReconciliationUnavailableReason, bankReviewRoute, financeImportReviewReason, isTaishinStaffSubsidy } from '../adapters/finance/finance_import_query_adapter';
+import { bankReconciliationUnavailableReason, bankReviewRoute, financeImportReviewReason, isBlockedTerminalReceipt, isTaishinStaffSubsidy } from '../adapters/finance/finance_import_query_adapter';
 import { SubsidyPeriodWorkbench } from '../components/SubsidyPeriodWorkbench';
 import { FinanceCaseAccounting } from '../components/FinanceCaseAccounting';
 import { FinanceImportCorrectionForm } from '../components/FinanceImportCorrectionForm';
@@ -662,7 +662,7 @@ export const FinancePage: React.FC = () => {
             {reviewedRow && reviewRoute?.kind === 'unavailable' && reviewedRow.status === 'pending' && (
               <section className="bank-fact-card" aria-label="未能核對原因">
                 <h4>未能核對原因</h4>
-                <p>{financeImportReviewReason(reviewedRow)}</p>
+                {!isBlockedTerminalReceipt(reviewedRow) && <p>{financeImportReviewReason(reviewedRow)}</p>}
                 <p>{bankReconciliationUnavailableReason(reviewedRow)}</p>
               </section>
             )}
@@ -697,7 +697,8 @@ export const FinancePage: React.FC = () => {
             {linkedCaseNo && reviewRoute?.kind !== 'case' && <button type="button" className="finance-btn-secondary"
               disabled={bankDrawerBusy} onClick={() => requestLeave(() => setBankCaseView(linkedCaseNo))}>查看本案帳務</button>}
             {!scopedBatchPosted && reviewedRow?.status === 'pending' && <BankTransactionReviewActions key={`bank-row-actions:${reviewedRow.row_identity}`} row={reviewedRow}
-              offerPairing={reviewRoute?.kind !== 'case' && reviewRoute?.kind !== 'service-end' && reviewedRow.disposition !== 'blocked'}
+              offerPairing={reviewRoute?.kind !== 'case' && reviewRoute?.kind !== 'service-end'
+                && reviewedRow.disposition !== 'blocked' && !isBlockedTerminalReceipt(reviewedRow)}
               disabled={bankDrawerBusy} onBusyChange={setBankRowActionBusy}
               onPaired={() => { refreshReviewedRow(); setReload(value => value + 1); }}
               onExcluded={() => { closeCase(); setReload(value => value + 1); }} />}

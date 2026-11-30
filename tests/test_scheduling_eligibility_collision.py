@@ -3,7 +3,7 @@ File: test_scheduling_eligibility_collision.py
 Description: 驗證 Scheduling eligibility/collision projection 的 typed 唯讀契約。
 """
 
-from datetime import date, datetime
+from datetime import date, datetime, time
 
 import pytest
 
@@ -11,6 +11,7 @@ from api.routes.scheduling_eligibility_collision import router
 from api.schemas.scheduling_eligibility_collision import (
     SchedulingEligibilityCollisionProjectionView,
 )
+from domains.orders.terms import ServiceTimeTerms
 from infrastructure.mysql.scheduling_eligibility_collision_repository import (
     MySqlSchedulingEligibilityCollisionRepository,
 )
@@ -18,6 +19,7 @@ from shared_kernel.clock import FixedBusinessClock, TAIPEI_TIME_ZONE
 from subsystems.scheduling.eligibility_collision_query import (
     AvailabilityState,
     CollisionKind,
+    CollisionSeverity,
     CoverageState,
     EligibilityState,
     EligibilityCollisionQueryError,
@@ -96,8 +98,9 @@ def _workflow(facts):
 
 
 def test_query_projects_qualification_and_hard_collisions_without_writes():
+    terms = ServiceTimeTerms(time(8), time(16), 0)
     facts = SchedulingEligibilityCollisionFacts(
-        case=_case(),
+        case=_case(service_time=terms),
         staff=(_staff(),),
         assignments=(
             SchedulingAssignmentFact(
@@ -117,6 +120,9 @@ def test_query_projects_qualification_and_hard_collisions_without_writes():
                 date(2026, 8, 22),
                 True,
                 True,
+                service_time=terms,
+                owner_known=True,
+                source_confirmed=True,
             ),
         ),
     )
@@ -133,10 +139,8 @@ def test_query_projects_qualification_and_hard_collisions_without_writes():
     assert item.eligibility is EligibilityState.ELIGIBLE
     assert item.availability is AvailabilityState.BLOCKED
     assert item.coverage.status is CoverageState.INCOMPLETE
-    assert item.coverage.missing_dates == (
-        date(2026, 8, 21),
-        date(2026, 8, 22),
-    )
+    assert item.coverage.missing_dates == (date(2026, 8, 22),)
+    assert item.coverage.review_dates == (date(2026, 8, 21),)
     assert {collision.kind for collision in item.collisions} == {
         CollisionKind.ASSIGNMENT_INTERVAL,
         CollisionKind.OFFICIAL_SCHEDULE,
@@ -170,7 +174,11 @@ def test_missing_qualification_facts_are_partial_not_false_negative():
     assert item.availability is AvailabilityState.REQUIRES_REVIEW
     assert item.coverage.status is CoverageState.REQUIRES_REVIEW
     assert item.coverage.missing_dates == ()
-    assert item.coverage.review_dates == (date(2026, 8, 20),)
+    assert item.coverage.review_dates == ()
+    buffer, = item.collisions
+    assert buffer.kind is CollisionKind.SEVEN_DAY_BUFFER
+    assert buffer.collision_date == date(2026, 8, 20)
+    assert buffer.severity is CollisionSeverity.ADVISORY
     assert all(
         check.status is QualificationCheckState.UNKNOWN
         for check in item.qualification_checks
@@ -234,14 +242,15 @@ def test_non_current_as_of_never_reuses_current_facts_as_historical_truth():
 
 
 class _SqlCaptureCursor:
-    def __init__(self):
+    def __init__(self, rows=()):
         self.sql = ""
+        self.rows = rows
 
     def execute(self, sql, _parameters):
         self.sql = sql
 
     def fetchall(self):
-        return []
+        return self.rows
 
 
 @pytest.mark.parametrize(
@@ -266,6 +275,32 @@ def test_repository_preserves_malformed_temporal_rows_for_partial_projection(
         (11,),
     ) == []
     assert malformed_clause in cursor.sql
+
+
+def test_schedule_repository_uses_current_generation_evidence_and_preserves_unknowns():
+    day = date(2026, 8, 21)
+    schedule = {
+        "id": 92, "case_no": "OTHER", "assignment_id": 91, "staff_id": 11,
+        "work_date": day, "is_work_day": 1, "effective_marker": 1, "owner_case_no": "OTHER",
+        "service_start_time": time(8), "service_end_time": time(16), "service_end_day_offset": 0,
+    }
+    cursor = _SqlCaptureCursor((
+        {**schedule, "source_confirmed": 0},
+        {**schedule, "id": 93, "source_confirmed": 1, "service_hours_override": 4},
+    ))
+
+    unproven, coordinated = MySqlSchedulingEligibilityCollisionRepository._load_schedules(cursor, (day, day), (11,))
+
+    assert "a.case_no=s.case_no AND a.staff_id=s.staff_id" in cursor.sql
+    assert "g.id=s.generation_id" in cursor.sql
+    assert "a.generation_id=g.id AND g.case_no=a.case_no" in cursor.sql
+    assert "g.status='effective' AND g.effective_marker=1" in cursor.sql
+    assert "sa.effective_generation_id=g.id" in cursor.sql
+    assert "s.effective_marker=1 AND s.is_work_day=1" in cursor.sql
+    assert unproven.owner_known and not unproven.source_confirmed
+    assert unproven.service_time == ServiceTimeTerms(time(8), time(16), 0)
+    assert coordinated.source_confirmed and coordinated.coordinated
+    assert coordinated.service_time is None
 
 
 def test_public_route_is_get_only_and_response_is_strictly_typed():

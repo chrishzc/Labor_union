@@ -191,6 +191,8 @@ class LineIdentityBindingReminder:
     subject_name: str
     phone: str | None
     case_no: str | None
+    last_revocation_event_id: int | None = None
+    last_reactivation_event_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

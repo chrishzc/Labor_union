@@ -1,4 +1,4 @@
-"""Orders actual-start facts determine cross-case scheduling occupancy in the current UoW."""
+"""Effective shift evidence determines cross-case occupancy in the current UoW."""
 
 from dataclasses import replace
 from datetime import date, time
@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from domains.orders.terms import ServiceTimeTerms
-from domains.scheduling.assignment_plan import first_shift_conflict
+from domains.scheduling.assignment_plan import ShiftOccupancyConflict, first_shift_conflict, shift_occupancy_conflict
 from domains.scheduling.generation import AssignmentCandidate
 from infrastructure.mysql.scheduling_occupancy_facts import historical_reservation_occupancy, load_occupancy_snapshot
 
@@ -46,7 +46,9 @@ class _Cursor:
                "actual_start_date": self.other_actual, "service_start_time": time(8),
                "service_end_time": time(12), "service_end_day_offset": 0}
         if self.sql.startswith("SELECT s.id AS source_id") and self.source in {"schedule", "unknown"}:
-            return [{**row, "owner_case_no": None if self.source == "unknown" else "OTHER"}]
+            assert "sa.effective_generation_id=g.id" in self.sql
+            assert "a.staff_id=s.staff_id" in self.sql
+            return [{**row, "source_confirmed": self.source == "schedule"}]
         if "FROM caregiver_availability_lock_days" in self.sql and self.source == "lock":
             return [{**row, "lock_id": 3}]
         if "FROM scheduling_staff_unavailability_blocks" in self.sql and self.source == "unavailable":
@@ -54,19 +56,22 @@ class _Cursor:
         return []
 
 
-@pytest.mark.parametrize("current_actual,other_actual,blocked", [
-    (None, None, False), (DAY, None, False), (None, DAY, False), (DAY, DAY, True),
-])
-def test_canonical_assignment_uses_both_orders_actual_start_dates(current_actual, other_actual, blocked):
+@pytest.mark.parametrize("current_actual,other_actual", [(None, None), (DAY, None), (None, DAY), (DAY, DAY)])
+def test_canonical_assignment_uses_current_shift_without_actual_start_gate(current_actual, other_actual):
     facts, _ = load_occupancy_snapshot(_Cursor(current_actual, other_actual), (7,), "CURRENT", lock=True)
-    assert (first_shift_conflict("CURRENT", TERMS, ASSIGNMENTS, facts) is not None) is blocked
+    assert first_shift_conflict("CURRENT", TERMS, ASSIGNMENTS, facts) is facts[0]
+    assert shift_occupancy_conflict(DAY, TERMS, facts[0]) is ShiftOccupancyConflict.BLOCKING
     assert facts[0].actual_start_date == other_actual
 
 
-@pytest.mark.parametrize("source", ["unavailable", "unknown"])
-def test_non_case_and_unknown_owner_safety_remains_hard(source):
+@pytest.mark.parametrize(("source", "outcome"), [
+    ("unavailable", ShiftOccupancyConflict.BLOCKING),
+    ("unknown", ShiftOccupancyConflict.REQUIRES_REVIEW),
+])
+def test_non_case_unavailability_and_unknown_ownership_have_distinct_outcomes(source, outcome):
     facts, _ = load_occupancy_snapshot(_Cursor(None, None, source), (7,), "CURRENT", lock=True)
     assert first_shift_conflict("CURRENT", TERMS, ASSIGNMENTS, facts) is not None
+    assert shift_occupancy_conflict(DAY, TERMS, facts[0]) is outcome
 
 
 @pytest.mark.parametrize("current_actual,other_actual", [(None, None), (DAY, None), (None, DAY), (DAY, DAY)])
@@ -75,35 +80,21 @@ def test_waiting_deposit_never_blocks_canonical_assignment(current_actual, other
     assert first_shift_conflict("CURRENT", TERMS, ASSIGNMENTS, facts) is None
 
 
-def test_fresh_orders_state_in_same_uow_and_prospective_actual_start_are_both_checked():
-    cursor = _Cursor(None, DAY)
-    facts, _ = load_occupancy_snapshot(cursor, (7,), "CURRENT", lock=True)
-    assert first_shift_conflict("CURRENT", TERMS, ASSIGNMENTS, facts) is None
-    prospective, _ = load_occupancy_snapshot(cursor, (7,), "CURRENT", lock=True, actual_start_date=DAY)
-    assert first_shift_conflict("CURRENT", TERMS, ASSIGNMENTS, prospective) is not None
-    cursor.current_actual = DAY
-    fresh, _ = load_occupancy_snapshot(cursor, (7,), "CURRENT", lock=True)
-    assert first_shift_conflict("CURRENT", TERMS, ASSIGNMENTS, fresh) is not None
-
-
-@pytest.mark.parametrize("wanted_hour,blocked", [(8, True), (12, False), (13, False)])
-def test_historical_multiple_day_time_range_checks_later_dates_as_half_open(wanted_hour, blocked):
+@pytest.mark.parametrize("wanted_hour", [8, 12, 13])
+def test_historical_reservation_never_blocks_formal_assignment(wanted_hour):
     first, last = date(2026, 11, 20), date(2026, 11, 25)
     occupied = historical_reservation_occupancy({
         "staff_id": 7, "case_no": "HISTORY", "start_date": first, "end_date": last,
         "actual_start_date": first, "service_start_time": time(8),
         "service_end_time": time(12), "service_end_day_offset": 0,
-    }, DAY)
+    })
     wanted = ServiceTimeTerms(time(wanted_hour), time(wanted_hour + 4), 0)
-    assert (first_shift_conflict("CURRENT", wanted, ASSIGNMENTS, (occupied,)) is not None) is blocked
+    assert first_shift_conflict("CURRENT", wanted, ASSIGNMENTS, (occupied,)) is None
 
 
-def test_historical_last_day_cross_midnight_shift_retains_next_day_overlap():
-    occupied = historical_reservation_occupancy({
-        "staff_id": 7, "case_no": "HISTORY", "start_date": date(2026, 11, 20), "end_date": DAY,
-        "actual_start_date": DAY, "service_start_time": time(21),
-        "service_end_time": time(9), "service_end_day_offset": 1,
-    }, DAY)
+def test_effective_overnight_shift_blocks_a_next_day_overlap():
+    facts, _ = load_occupancy_snapshot(_Cursor(None, None), (7,), "CURRENT", lock=True)
+    occupied = replace(facts[0], service_time=ServiceTimeTerms(time(21), time(9), 1))
     next_day = date(2026, 11, 24)
     assignments = (replace(
         ASSIGNMENTS[0], assigned_start_date=next_day, assigned_end_date=next_day, service_dates=(next_day,),
@@ -111,14 +102,11 @@ def test_historical_last_day_cross_midnight_shift_retains_next_day_overlap():
     assert first_shift_conflict("CURRENT", TERMS, assignments, (occupied,)) is occupied
 
 
-@pytest.mark.parametrize("other_actual,blocked", [(None, False), (DAY, True)])
-def test_actual_start_repository_checks_prospective_second_start_before_order_write(other_actual, blocked):
+@pytest.mark.parametrize("other_actual", [None, DAY])
+def test_actual_start_repository_rechecks_effective_shift_before_order_write(other_actual):
     from infrastructure.mysql.order_actual_start_repository import MySqlOrderActualStartRepository
     cursor = _Cursor(None, other_actual)
     repository = MySqlOrderActualStartRepository(SimpleNamespace(cursor=lambda: cursor))
     candidate = SimpleNamespace(case_no="CURRENT", assignments=ASSIGNMENTS)
-    if blocked:
-        with pytest.raises(ValueError, match="actual_start_staff_schedule_conflict"):
-            repository.validate_replacement_availability(candidate, actual_start_date=DAY, lock=True)
-    else:
+    with pytest.raises(ValueError, match="actual_start_staff_schedule_conflict"):
         repository.validate_replacement_availability(candidate, actual_start_date=DAY, lock=True)

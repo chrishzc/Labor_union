@@ -14,16 +14,22 @@ from subsystems.scheduling.assignment_plan_workflow import (
 from tests.test_assignment_plan_workflow import _ports, _ReplayRepository, _facts, _intent, _UnitOfWork
 
 
-def test_actual_conflict_appearing_after_preview_rejects_apply_without_commit():
+def test_effective_conflict_appearing_after_preview_rejects_apply_without_commit():
     client, payroll, orders = _ports()
-    repository = _ReplayRepository(_facts(), None)
+    facts = _facts()
+    terms = ServiceTimeTerms(time(9), time(17), 0)
+    repository = _ReplayRepository(replace(
+        facts, assignment_plan=replace(facts.assignment_plan, service_time=terms),
+    ), None)
     repository.load_for_apply = lambda *_args: AssignmentPlanApplyEvidence(repository.facts, CommandClaimState.CREATED, None)
     unit_of_work = _UnitOfWork()
     workflow = AssignmentPlanWorkflow(repository, client, payroll, orders, lambda: unit_of_work)
     preview = workflow.preview(AssignmentPlanPreviewRequest("CASE-1", _intent(), CorrelationId("preview")))
     repository.facts = replace(repository.facts, assignment_plan=replace(
         repository.facts.assignment_plan,
-        external_occupancy=(StaffOccupancyFact(1, date(2026, 8, 3), "OTHER-CASE"),),
+        external_occupancy=(StaffOccupancyFact(
+            1, date(2026, 8, 3), "OTHER-CASE", ServiceTimeTerms(time(13), time(18), 0),
+        ),),
     ))
     request = AssignmentPlanApplyRequest(
         "CASE-1", _intent(), ExpectedVersion(3), ExpectedVersion(4), ExpectedVersion(5), ExpectedVersion(6),

@@ -159,8 +159,19 @@ def test_single_recommendation_uses_all_saved_dates_without_rewriting_inquiry():
     assert result["conflicts"] == []
 
 
+def test_formal_matching_ignores_a_shift_on_a_non_service_day():
+    facts = _ExtendedDates()
+    facts.facts["schedule_rows"] = [{
+        "assignment_id": 90, "staff_id": 7, "case_no": "OTHER", "work_date": "2026-11-14",
+        "source_confirmed": True, "service_time": facts.facts["order"]["service_time"],
+    }]
+
+    _validate_availability(_recommendation(), facts)
+
+
 @pytest.mark.parametrize("source,row,period", [
     ("schedule_rows", {"assignment_id": 90, "staff_id": 7, "work_date": "2026-12-01",
+                       "case_no": "OTHER", "source_confirmed": True,
                        "service_time": ServiceTimeTerms(time(21), time(9), 1)},
      "服務班次）2026-12-01 21:00 至 2026-12-02 09:00"),
     ("active_lock_rows", {"staff_id": 7, "lock_date": "2026-12-02", "active_marker": 1,
@@ -229,11 +240,12 @@ def test_invalid_saved_date_count_fails_as_date_validation():
     assert "服務日期與分段" in _availability_blocker(caught.value)
 
 
-@pytest.mark.parametrize("current_actual,other_actual,blocked", [
-    (None, None, False), (None, "2026-08-02", False),
-    ("2026-08-02", None, False), ("2026-08-02", "2026-08-02", True),
+@pytest.mark.parametrize("current_actual,other_actual", [
+    (None, None), (None, "2026-08-02"),
+    ("2026-08-02", None), ("2026-08-02", "2026-08-02"),
 ])
-def test_only_two_actual_start_cases_block_matching_and_retain_source_shift(current_actual, other_actual, blocked):
+@pytest.mark.parametrize("other_end,blocked", [(8, False), (12, True)])
+def test_effective_shifts_block_matching_on_overlap_even_before_actual_start(current_actual, other_actual, other_end, blocked):
     from subsystems.scheduling.matching_plan_workflow import (
         MatchingPlanAvailabilityConflict, _validate_current_availability,
     )
@@ -242,44 +254,38 @@ def test_only_two_actual_start_cases_block_matching_and_retain_source_shift(curr
             facts = super().load_case_facts(case_no)
             facts["order"]["actual_start_date"] = current_actual
             facts["schedule_rows"] = [{"assignment_id": 90, "case_no": "OTHER", "staff_id": 7,
-                "work_date": "2026-08-02", "actual_start_date": other_actual,
+                "work_date": "2026-08-02", "actual_start_date": other_actual, "source_confirmed": True,
                 "assigned_start_date": date(2026, 7, 30), "assigned_end_date": date(2026, 8, 7),
-                "service_time": ServiceTimeTerms(time(8), time(12), 0)}]
+                "service_time": ServiceTimeTerms(time(7), time(other_end), 0)}]
             return facts
     facts = Facts()
     result = search_segmented_caregiver_availability("CASE-68", 1, [{"staff_id": 7}], "2026-08-01", facts)
-    conflict = next(item for item in result["conflicts"] if item.get("case_no") == "OTHER")
-    assert conflict["reason_code"] == ("schedule" if blocked else "historical_reservation")
-    assert conflict["actual_start_date"] == other_actual
-    assert conflict["service_start_at"] == "2026-08-02T08:00:00+08:00"
-    assert conflict["service_end_at"] == "2026-08-02T12:00:00+08:00"
-    assert "assignment_start_date" not in conflict
-    assert "assignment_end_date" not in conflict
     assert result["feasibility"] == ("partial" if blocked else "complete")
     inquiry = search_candidate_inquiry_availability(
         "CASE-68", [{"staff_id": 7}], "2026-08-01", facts, include_assignment_dates=True,
     )
     assert inquiry["candidate_options"][0]["full_case_coverage"] is (not blocked)
-    inquiry_conflict, = [item for item in inquiry["conflicts"] if item.get("case_no") == "OTHER"]
-    assert inquiry_conflict["work_date"] == "2026-08-02"
-    assert inquiry_conflict["reason_code"] == ("schedule" if blocked else "historical_reservation")
-    if blocked:
-        assert inquiry_conflict["assignment_start_date"] == "2026-07-30"
-        assert inquiry_conflict["assignment_end_date"] == "2026-08-07"
-    else:
-        assert "assignment_start_date" not in inquiry_conflict
-        assert "assignment_end_date" not in inquiry_conflict
+    conflicts = [item for item in inquiry["conflicts"] if item.get("case_no") == "OTHER"]
     segments = [{"staff_id": 7, "assigned_start_date": "2026-08-02", "assigned_end_date": "2026-08-04"}]
     if blocked:
+        inquiry_conflict, = conflicts
+        assert inquiry_conflict["work_date"] == "2026-08-02"
+        assert inquiry_conflict["reason_code"] == "schedule"
+        assert inquiry_conflict["actual_start_date"] == other_actual
+        assert inquiry_conflict["service_start_at"] == "2026-08-02T07:00:00+08:00"
+        assert inquiry_conflict["service_end_at"] == "2026-08-02T12:00:00+08:00"
+        assert inquiry_conflict["assignment_start_date"] == "2026-07-30"
+        assert inquiry_conflict["assignment_end_date"] == "2026-08-07"
         with pytest.raises(MatchingPlanAvailabilityConflict) as captured:
             _validate_current_availability("CASE-68", segments, "2026-08-01", facts, False)
-        assert any(item.case_no == "OTHER" and item.service_end_at == conflict["service_end_at"]
+        assert any(item.case_no == "OTHER" and item.service_end_at == inquiry_conflict["service_end_at"]
                    for item in captured.value.conflicts)
     else:
+        assert not conflicts
         _validate_current_availability("CASE-68", segments, "2026-08-01", facts, False)
 
 
-@pytest.mark.parametrize("source", ["unknown_source_time", "unknown_requested_time", "assignment_without_shift"])
+@pytest.mark.parametrize("source", ["unknown_source_time", "unknown_requested_time", "unknown_source", "assignment_without_shift"])
 def test_schedule_review_retains_known_case_and_shift_evidence(source):
     class Facts(_Facts):
         def load_case_facts(self, case_no):
@@ -295,9 +301,9 @@ def test_schedule_review_retains_known_case_and_shift_evidence(source):
                 if source == "unknown_requested_time":
                     facts["order"]["service_time"] = None
                 facts["schedule_rows"] = [{
-                    **other, "assignment_id": 90, "work_date": "2026-08-02",
+                    **other, "assignment_id": 90, "work_date": "2026-08-02", "source_confirmed": source != "unknown_source",
                     "service_time": ServiceTimeTerms(time(8), time(12), 0)
-                    if source == "unknown_requested_time" else None,
+                    if source in {"unknown_requested_time", "unknown_source"} else None,
                 }]
             return facts
 
@@ -306,7 +312,7 @@ def test_schedule_review_retains_known_case_and_shift_evidence(source):
     conflict, = [item for item in result["conflicts"] if item["reason_code"] == "requires_review"]
     assert conflict["case_no"] == "OTHER"
     assert conflict["actual_start_date"] == "2026-08-01"
-    if source == "unknown_requested_time":
+    if source in {"unknown_requested_time", "unknown_source"}:
         assert conflict["service_start_at"] == "2026-08-02T08:00:00+08:00"
         assert conflict["service_end_at"] == "2026-08-02T12:00:00+08:00"
     else:

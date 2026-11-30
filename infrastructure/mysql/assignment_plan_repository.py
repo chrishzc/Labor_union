@@ -6,6 +6,7 @@ Description: 排班計畫 MySQL repository，於讀取最新事實時保護退�
 from __future__ import annotations
 
 from infrastructure.mysql.scheduling_occupancy_facts import (
+    CompletedOccupancyReadConflict,
     _lock_suffix,
     load_occupancy_snapshot,
 )
@@ -18,6 +19,7 @@ from typing import Any
 
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.scheduling.assignment_plan import (
+    AssignmentPlanDomainError,
     AssignmentPlanFacts,
     AssignmentPlanIntent,
     EffectiveAssignmentFact,
@@ -29,14 +31,16 @@ from domains.scheduling.commitment_execution import (
     ExecutionServiceDay,
     require_exact_commitment_execution,
 )
+from shared_kernel.errors import ErrorCategory, TypedError
 from shared_kernel.fingerprints import PreviewFingerprint
-from shared_kernel.identities import IdempotencyKey
+from shared_kernel.identities import CorrelationId, IdempotencyKey
 from subsystems.orders.terms_workflow import SchedulingReplacementCommand, TermsWorkflowFacts
 from subsystems.scheduling.assignment_plan_workflow import (
     AssignmentPlanApplyEvidence,
     AssignmentPlanApplyRequest,
     AssignmentPlanPersistenceContext,
     AssignmentPlanReceipt,
+    AssignmentPlanWorkflowError,
     AssignmentPlanWorkflowFacts,
     AssignmentPlanQuerySnapshot,
     AssignmentPlanQueryAssignment,
@@ -64,6 +68,14 @@ from .service_date_adjustment_repository import load_first_schedule_dates
 
 _COMMAND_FAMILY = "scheduling_assignment_plan"
 
+
+def _completed_occupancy_conflict(correlation_id: CorrelationId) -> AssignmentPlanWorkflowError:
+    return AssignmentPlanWorkflowError(TypedError(
+        ErrorCategory.CONFLICT,
+        "stale_preview",
+        "同一位月嫂的其他班表正在異動，請重新預覽。",
+        correlation_id,
+    ))
 
 
 
@@ -258,6 +270,7 @@ class MySqlAssignmentPlanRepository:
                 case_no,
                 lock=False,
                 actual_start_date=min((day for item in intent.segments for day in item.official_service_dates), default=None),
+                include_completed=True,
             )
             facts = self._execution_facts(cursor, source, occupancy, lock_ids, lock=False)
             if self._office_execution is not None or not facts.assignment_plan.effective_assignments:
@@ -315,15 +328,19 @@ class MySqlAssignmentPlanRepository:
                 _require_retired_staff_assignment_preservation(
                     cursor, source, request.intent, lock=True
                 )
-            occupancy, waiting_lock_ids = load_occupancy_snapshot(
-                cursor,
-                preflight_staff_ids,
-                request.case_no,
-                lock=True,
-                actual_start_date=min(
-                    (day for item in request.intent.segments for day in item.official_service_dates), default=None,
-                ),
-            )
+            try:
+                occupancy, waiting_lock_ids = load_occupancy_snapshot(
+                    cursor,
+                    preflight_staff_ids,
+                    request.case_no,
+                    lock=True,
+                    actual_start_date=min(
+                        (day for item in request.intent.segments for day in item.official_service_dates), default=None,
+                    ),
+                    include_completed=claim_state is CommandClaimState.CREATED,
+                )
+            except CompletedOccupancyReadConflict as error:
+                raise _completed_occupancy_conflict(request.correlation_id) from error
             facts = self._execution_facts(cursor, source, occupancy, waiting_lock_ids, lock=True)
         return AssignmentPlanApplyEvidence(facts, claim_state, stored_receipt)
 
@@ -393,7 +410,18 @@ class MySqlAssignmentPlanRepository:
                 context.waiting_lock_ids,
                 execution_reader=self._office_execution,
             )
-            result = persist_scheduling_replacement(cursor, command)
+            try:
+                result = persist_scheduling_replacement(cursor, command)
+            except CompletedOccupancyReadConflict as error:
+                raise _completed_occupancy_conflict(context.correlation_id) from error
+            except AssignmentPlanDomainError as error:
+                raise AssignmentPlanWorkflowError(TypedError(
+                    ErrorCategory.DOMAIN_BLOCKED,
+                    error.issue.value,
+                    str(error),
+                    context.correlation_id,
+                    domain_blockers=(error.issue.value,),
+                )) from error
             _convert_waiting_locks(cursor, command, result, context)
             _append_commitment_conversion(
                 cursor, command, result, context, commitment_id, execution_reader=self._office_execution

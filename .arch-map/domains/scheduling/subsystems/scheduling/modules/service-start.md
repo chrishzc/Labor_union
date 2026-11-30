@@ -13,6 +13,7 @@
 - `infrastructure/mysql/service_start_arrangement.py` — 提供零寫入合意延期檔期衝突與補助天數守恆預檢 `preview_leave_defer`
 - `infrastructure/mysql/service_start_repository.py` — 只列服務中換人待辦。歷史開工與請假需求保留讀回，候選、意願及邀請僅有服務中換人資格；換人意願回覆沿 Reply-only。
 - `infrastructure/mysql/service_start_arrangement.py` — 一般案件工會首次儲存班表，同一交易確認服務日期並委派 Assignment Plan 及相關帳務 writer。
+- LINE 群組合意首次排班沿相同交易保存日期與班表，缺少服務承諾時呼叫 `infrastructure/db/external_staff_completion_port.py` 的 Contract writer。
 - `subsystems/line/service_start_messages.py` — 共用零副作用訊息格式。
 - `api/dependencies/service_start.py`
 - `api/schemas/service_start.py`
@@ -38,7 +39,7 @@
 - test_root: `tests/domains/scheduling/subsystems/scheduling/modules/service-start/`
 - frontend_test_root: `ui_react/src/tests/domains/scheduling/subsystems/scheduling/modules/service-start/`
 - layout_status: `custom_current`
-- `test_service_start_mysql.py` 涵蓋群組確認衝突後只提交 Reply、正式 owner 資料維持、多人等待確認、續辦退役及同鍵成功收據讀回。
+- `test_service_start_mysql.py` 涵蓋群組首次確認服務日期與正式排班、失敗回滾、多人等待、續辦退役及同鍵成功收據讀回。
 - `test_service_start_contract.py` 涵蓋換人待辦資格與總數、舊 dates 入口及成功收據。
 
 ## Change triggers

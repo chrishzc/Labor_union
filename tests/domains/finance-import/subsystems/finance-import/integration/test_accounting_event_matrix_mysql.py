@@ -699,6 +699,151 @@ def test_ordinary_completion_materializes_confirmed_customer_subsidy_after_payro
     assert [row['due_date'] for row in item.client_obligation_dates if row['obligation_type'] == 'subsidy_return'] == [date(2026, 12, 15)]
 
 
+@pytest.mark.parametrize("import_before,prior_cancellation", [(True, True), (False, False)])
+def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(
+    import_before: bool, prior_cancellation: bool,
+) -> None:
+    assert http is not None
+    row: int | None = None
+    case, _ = new_case()
+    if prior_cancellation:
+        cancel(case, [])
+    else:
+        write("UPDATE orders SET status='歷史訂單－未服務' WHERE case_no=%s", (case,))
+    if import_before:
+        row, _ = stage(case, 5000, 19, incoming=True)
+    url = f"/api/v1/orders/{case}/cancellation"
+    correction = {"confirmed_service_days": [], "historical_unserved_correction": {
+        "reason": "Synthetic workbook correction", "confirmed_actual_service_day_count": 0,
+    }}
+    before_correction = snapshot(case)
+    plan = checked(http.post(url + "/preview", json=correction))
+    assert snapshot(case) == before_correction
+    assert plan["historical_unserved_correction"]["classification_only"] is prior_cancellation
+    correction.update({f"expected_{owner}_version": plan[f"{owner}_version"] for owner in (
+        "order", "scheduling", "client_finance", "payroll",
+    )})
+    correction["preview_fingerprint"] = plan["preview_fingerprint"]
+    key = {"Idempotency-Key": case + ":historical-unserved"}
+    corrected = checked(http.post(url + "/apply", json=correction, headers=key))
+    assert corrected["lifecycle_status"] == "成立後未服務"
+    correction_after = snapshot(case)
+    assert checked(http.post(url + "/apply", json=correction, headers=key)) == corrected
+    assert snapshot(case) == correction_after
+    if not import_before:
+        row, _ = stage(case, 5000, 19, incoming=True)
+    assert row is not None
+
+    before = snapshot(case)
+    assert before["ledger"] == []
+    assert not any(item["status"] == "open" for item in before["client"])
+    query_url = f"/api/v1/finance-import/bank-transactions?row_id={row}&transaction_status=all"
+    original, = checked(http.get(query_url))["items"]
+    assert original["service_end_receipt_case_no"] == case, original
+    url = "/api/v1/finance-import/corrections"
+    selection = {
+        "row_identity": f"finance-import-row:{row}", "classification_type": "client_receipt",
+        "target_obligation_identities": [], "service_end_case_no": case,
+        "reason": "Verified original incoming deposit", "evidence": ["Synthetic original Sinopac statement"],
+    }
+    other, _ = new_case()
+    cancel(other, [])
+    other_before = snapshot(other)
+    assert http.post(url + "/preview", json={**selection, "service_end_case_no": other}).status_code == 409
+    assert snapshot(other) == other_before
+    assert snapshot(case) == before
+
+    preview = checked(http.post(url + "/preview", json=selection))
+    assert preview["candidate"]["allocations"] == []
+    assert preview["candidate"]["service_end_receipt"]["new_refund_ntd"] == 5000
+    assert snapshot(case) == before
+    body = {**selection, **{f"expected_{owner}_version": preview[f"{owner}_version"]
+                           for owner in ("batch", "canonical_fact", "alert")},
+            "preview_fingerprint": preview["preview_fingerprint"]}
+    key = {"Idempotency-Key": case + ":historical-deposit-confirm"}
+    accepted = checked(http.post(url + "/apply", json=body, headers=key), 202)
+    jobs(accepted)
+    outcome = checked(http.get(f"/api/v1/finance-import/jobs/{accepted['job_id']}/correction-outcome"))
+    assert outcome["receipt"]["row_identity"] == selection["row_identity"]
+    after = snapshot(case)
+    for unchanged in ("order", "schedule", "payroll"):
+        assert after[unchanged] == before[unchanged]
+    assert [(item["entry_type"], item["amount_ntd"]) for item in after["ledger"]] == [("receipt", 5000)]
+    original_cash, = rows(
+        "SELECT finance_import_row_id FROM client_ledger_entries WHERE case_no=%s", (case,),
+    )
+    assert original_cash["finance_import_row_id"] == row
+    assert [item for item in after["client"] if item["direction"] == "receivable_from_client"] == [
+        item for item in before["client"] if item["direction"] == "receivable_from_client"
+    ]
+    assert [(item["status"], item["amount_due_ntd"]) for item in after["client"]
+            if item["obligation_type"] == "refund"] == [("open", 5000)]
+    transaction, = checked(http.get(query_url))["items"]
+    assert transaction["status"] == "posted"
+    from infrastructure.mysql.client_payments_query_repository import query_cancellation_accounting
+
+    connection = mysql_adapter.get_connection()
+    try:
+        settlement = query_cancellation_accounting(connection, case)
+        assert settlement is not None and settlement.net_received_ntd == 5000
+        assert settlement.refund_due_ntd == 5000 and settlement.bank_refunded_ntd == 0
+    finally:
+        connection.close()
+    assert checked(http.post(url + "/apply", json=body, headers=key), 202)["replayed"] is True
+    assert http.post(url + "/preview", json=selection).status_code == 409
+    assert snapshot(case) == after
+
+
+def test_terminal_sinopac_receipt_reports_unverified_termination_without_installment_fallback() -> None:
+    assert http is not None
+    case, _ = new_case()
+    write("UPDATE orders SET status='成立後未服務' WHERE case_no=%s", (case,))
+    row, _ = stage(case, 5000, 21, incoming=True)
+    before = snapshot(case)
+    item, = checked(http.get(f"/api/v1/finance-import/bank-transactions?row_id={row}&transaction_status=all"))["items"]
+    assert item["status"] == "pending" and item["cases"] == [case]
+    assert item.get("service_end_receipt_case_no") is None
+    assert item["reconciliation_target"] is None
+    assert item["reconciliation_unavailable_reason"] == "late_service_end_receipt_cancellation_not_verified"
+    assert snapshot(case) == before
+
+
+def test_terminal_sinopac_receipt_reports_missing_finance_owner_without_bootstrap() -> None:
+    assert http is not None
+    case = next_case()
+    client = write(
+        "INSERT INTO clients(case_no,name,identity_status,service_type,created_at) "
+        "VALUES (%s,'Synthetic legacy receipt','一般市民','連續服務','2026-09-01')", (case,),
+    )
+    write(
+        "INSERT INTO orders(case_no,client_id,status,lifecycle_version,start_date,service_days,"
+        "service_hours_per_day,floor_fee,service_start_time,service_end_time,service_end_day_offset) "
+        "VALUES (%s,%s,'歷史訂單－未服務',0,'2026-10-01',30,8,0,'08:00:00','17:00:00',0)",
+        (case, client),
+    )
+    url = f"/api/v1/orders/{case}/cancellation"
+    correction = {"confirmed_service_days": [], "historical_unserved_correction": {
+        "reason": "Synthetic workbook correction with no finance root", "confirmed_actual_service_day_count": 0,
+    }}
+    plan = checked(http.post(url + "/preview", json=correction))
+    correction.update({f"expected_{owner}_version": plan[f"{owner}_version"] for owner in (
+        "order", "scheduling", "client_finance", "payroll",
+    )})
+    correction["preview_fingerprint"] = plan["preview_fingerprint"]
+    corrected = checked(http.post(url + "/apply", json=correction,
+                                  headers={"Idempotency-Key": case + ":historical-unserved"}))
+    assert corrected["lifecycle_status"] == "成立後未服務"
+    row, _ = stage(case, 5000, 22, incoming=True)
+    before = snapshot(case)
+    item, = checked(http.get(f"/api/v1/finance-import/bank-transactions?row_id={row}&transaction_status=all"))["items"]
+    assert item["status"] == "pending" and item["cases"] == [case]
+    assert item.get("service_end_receipt_case_no") is None
+    assert item["reconciliation_target"] is None
+    assert item["reconciliation_unavailable_reason"] == "late_service_end_receipt_finance_owner_missing"
+    assert rows("SELECT case_no FROM client_finance_accounts WHERE case_no=%s", (case,)) == []
+    assert snapshot(case) == before
+
+
 @pytest.mark.parametrize("import_before_cancellation,fee", [(True, 0), (False, 0), (False, 1000)])
 def test_terminal_sinopac_receipt_cancels_without_inventing_receivable(import_before_cancellation, fee, monkeypatch):
     case, _ = new_case()

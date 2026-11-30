@@ -14,6 +14,124 @@ from subsystems.line.deposit_notifications import DepositNotificationConflict
 PRINCIPAL=AdminPrincipal(1,'synthetic-notifications','Synthetic','system_admin')
 
 
+@pytest.fixture(autouse=True)
+def isolated_shared_dismissals(monkeypatch):
+    dismissed = set()
+    monkeypatch.setattr(query, '_dismissed_reminder_ids', lambda source: frozenset(dismissed))
+    return dismissed
+
+
+def test_shared_reminder_receipt_replays_and_only_records_the_current_occurrence():
+    from shared_kernel.identities import IdempotencyKey
+    from subsystems.line.reminder_dismissal import (
+        DISMISSAL_REASON, ReminderDismissalConflict, is_reminder_dismissed,
+        record_reminder_dismissal, reminder_member_id, reminder_occurrence_id,
+    )
+
+    recorded = {}
+    events = []
+    actor = actions.admin_actor_context(PRINCIPAL)
+    source = 'import_fields'
+    occurrence = reminder_occurrence_id(source, 'import_fields:CASE-HISTORY', (1,))
+    new_occurrence = reminder_occurrence_id(source, 'import_fields:CASE-HISTORY', (2,))
+    first_member = reminder_member_id(source, 'import_fields:CASE-HISTORY', 'first')
+    second_member = reminder_member_id(source, 'import_fields:CASE-HISTORY', 'second')
+
+    def append_new(receipt, *, result_snapshot):
+        assert result_snapshot['reason'] == DISMISSAL_REASON
+        if receipt.key in recorded:
+            return False
+        recorded[receipt.key] = receipt
+        return True
+
+    receipts = SimpleNamespace(get=lambda key, **_: recorded.get(key), append_new=append_new)
+    audit = SimpleNamespace(append=events.append)
+    key = IdempotencyKey('dismiss-history')
+    assert record_reminder_dismissal(receipts, audit, source, occurrence, key, actor, lambda: (first_member, second_member)) is False
+    assert record_reminder_dismissal(receipts, audit, source, occurrence, key, actor, lambda: None) is True
+    with pytest.raises(ReminderDismissalConflict, match='notification_reminder_idempotency_conflict'):
+        record_reminder_dismissal(receipts, audit, source, new_occurrence, key, actor, lambda: ())
+    with pytest.raises(ReminderDismissalConflict, match='notification_reminder_changed'):
+        record_reminder_dismissal(receipts, audit, source, new_occurrence, IdempotencyKey('stale'), actor, lambda: None)
+    assert len(recorded) == 2
+    assert [event.aggregate_identity for event in events] == [occurrence, first_member, second_member]
+    dismissed = frozenset(event.aggregate_identity for event in events)
+    assert is_reminder_dismissed(new_occurrence, (second_member,), dismissed)
+    assert not is_reminder_dismissed(new_occurrence, (second_member, 'new-member'), dismissed)
+
+
+def test_import_reminder_shared_readback_uses_current_work_and_rejects_read_only_actor(monkeypatch, isolated_shared_dismissals):
+    from contextlib import nullcontext
+    from dataclasses import replace
+    from domains.case_import.import_field_issues import ImportFieldIssue
+    from subsystems.case_import.current_import_field_issues import CaseImportFieldIssues, ImportFieldIssuePage
+
+    issue = ImportFieldIssue('client_beclass', 'client_beclass', 'refund_bank_code', 'bank', 'invalid:bank',
+                             '銀行代號待核對', source_generation='source-1')
+    current = {'CASE-HISTORY': (issue,), 'CASE-OTHER': (issue,)}
+    stored = {}
+    committed = []
+    other_actor = replace(PRINCIPAL, id=2)
+    principal = PRINCIPAL
+
+    def append_new(receipt, **_):
+        if receipt.key in stored:
+            return False
+        stored[receipt.key] = receipt
+        return True
+
+    def commit():
+        committed.extend(staged)
+        isolated_shared_dismissals.update(event.aggregate_identity for event in staged)
+        staged.clear()
+
+    staged = []
+    unit = SimpleNamespace(
+        receipts=SimpleNamespace(get=lambda key, **_: stored.get(key), append_new=append_new),
+        audit=SimpleNamespace(append=staged.append), commit=commit,
+    )
+    monkeypatch.setattr(actions, 'open_line_unit_of_work', lambda: nullcontext(unit))
+    monkeypatch.setattr(query, 'get_connection', lambda: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(query, 'build_import_field_issues_query', lambda _: SimpleNamespace(query_page=lambda **_: ImportFieldIssuePage(
+        tuple(CaseImportFieldIssues(case_no, issues) for case_no, issues in current.items()), None, len(current),
+    )))
+    monkeypatch.setattr(query, 'has_required_capability', lambda actor, cap:
+                        cap == 'data_browser.read' or (actor is PRINCIPAL and cap == 'data_browser.write'))
+    app = FastAPI()
+    app.include_router(query.router)
+    app.include_router(actions.router)
+    app.dependency_overrides[require_admin] = lambda: principal
+    source_path = '/api/v1/line/notification-tasks/import_fields'
+    dismiss_path = '/api/v1/line/notification-task-actions/reminders/dismiss'
+
+    with TestClient(app) as client:
+        before = client.get(source_path).json()['data']
+        assert before['total'] == 2
+        historical = before['items'][0]
+        assert historical['can_dismiss'] is True
+        body = {'source': 'import_fields', 'item_id': historical['dismissal_id'], 'idempotency_key': 'archive'}
+        principal = other_actor
+        assert client.get(source_path).json()['data']['items'][0]['can_dismiss'] is False
+        assert client.post(dismiss_path, json=body).status_code == 403
+        assert not stored
+
+        principal = PRINCIPAL
+        assert client.post(dismiss_path, json=body).json()['data'] == {'dismissed': True, 'replayed': False}
+        assert client.post(dismiss_path, json=body).json()['data'] == {'dismissed': True, 'replayed': True}
+        principal = other_actor
+        after = client.get(source_path).json()['data']
+        assert after['total'] == 1
+        assert [item['case_no'] for item in after['items']] == ['CASE-OTHER']
+        assert current['CASE-HISTORY'] == (issue,)
+
+        current['CASE-HISTORY'] = (replace(issue, source_generation='source-2'),)
+        assert client.get(source_path).json()['data']['total'] == 2
+        principal = PRINCIPAL
+        stale = client.post(dismiss_path, json=body | {'idempotency_key': 'stale'})
+        assert stale.status_code == 409
+        assert [event.aggregate_identity for event in committed if event.aggregate_identity.startswith('rd_')] == [body['item_id']]
+
+
 def test_first_receipt_notification_is_a_stable_internal_todo_and_never_sends(monkeypatch):
     from subsystems.line.payment_receipt_notifications import PaymentReceiptSnapshot,PaymentReceiptTodo
     payment=PaymentReceiptSnapshot('CASE-FIRST','first','a'*64,12000,2,'source')
@@ -377,7 +495,7 @@ await window.happyDOM.abort();
     assert result.returncode == 0, result.stderr
 
 
-def test_recommendation_notifications_use_owner_page_and_plan_status_identity(monkeypatch):
+def test_recommendation_notifications_use_owner_page_and_plan_status_identity(monkeypatch, isolated_shared_dismissals):
     from contextlib import nullcontext
     from subsystems.scheduling.matching_notification_contracts import CustomerRecommendationFollowup
 
@@ -413,8 +531,13 @@ def test_recommendation_notifications_use_owner_page_and_plan_status_identity(mo
         ('recommendation:3:reply_reminder', 'CASE-3', '待跟進'),
     ]
     assert first.items[0].summary == '回覆處理異常'
-    assert [item.can_dismiss for item in first.items[:3]] == [False, True, False]
+    assert [item.can_dismiss for item in first.items[:3]] == [True, True, True]
     assert all(item.source == source and item.reference_id is None for item in first.items + last.items)
+    isolated_shared_dismissals.add(first.items[0].dismissal_id)
+    remaining = query.query_source(source, 0, PRINCIPAL)
+    assert remaining.total == query.SIZE
+    assert remaining.next_cursor == first.next_cursor
+    assert [item.id for item in remaining.items] == [item.id for item in first.items[1:]]
 
 
 def test_catalog_does_not_grant_inaccessible_source(monkeypatch):
@@ -537,8 +660,9 @@ def test_binding_reminder_projection_keeps_owner_page_and_limits_dismissal(monke
             LineIdentityBindingReminder('7', '合成姓名', '0987654321', case) for case in cases
         ), 51)
     monkeypatch.setattr(line_identity_management,'_application',lambda:SimpleNamespace(binding_reminders=read))
-    monkeypatch.setattr(query, 'has_required_capability', lambda _, cap: can_manage and cap == 'line.identity.binding.manage')
-    result=query._read_source(source,1,PRINCIPAL)
+    monkeypatch.setattr(query, 'has_required_capability', lambda _, cap:
+                        cap == 'line.identity.binding.read' or (can_manage and cap == 'line.identity.binding.manage'))
+    result=query.query_source(source,1,PRINCIPAL)
     assert result.total==51 and result.next_cursor==2
     assert calls[0].subject_type.value==role and calls[0].page==2 and calls[0].page_size==25
     item=result.items[0]
@@ -549,7 +673,7 @@ def test_binding_reminder_projection_keeps_owner_page_and_limits_dismissal(monke
         assert [r.id for r in result.items[:2]] == ['customer_binding:7:115000001', 'customer_binding:7:115000002']
         assert [r.can_dismiss for r in result.items] == [can_manage, can_manage, False]
     else:
-        assert item.can_dismiss is False
+        assert item.can_dismiss is can_manage
         assert item.recipient == '0987654321' and '身分證字號與生日' in item.message
     assert query.SOURCES[source][2].value=='line.identity.binding.read'
 
@@ -883,6 +1007,32 @@ def test_delivery_fresh_filter_preserves_candidate_cursor_and_does_not_claim_raw
     assert calls==[(99,)]
 
 
+def test_dismissed_delivery_task_reappears_after_a_new_failed_retry(monkeypatch):
+    from contextlib import nullcontext
+    from datetime import timedelta
+
+    task = SimpleNamespace(task_id=SimpleNamespace(value=99), status=LineDeliveryStatus.RETRYABLE_FAILED,
+                           scheduled_at=datetime(2026, 11, 29, tzinfo=UTC), completed_attempts=1,
+                           updated_at=datetime(2026, 11, 29, tzinfo=UTC))
+    dismissed = set()
+    monkeypatch.setattr(query, '_dismissed_reminder_ids', lambda source:
+                        frozenset(dismissed) if source is NotificationSource.DELIVERY else frozenset())
+    owner = SimpleNamespace(list=lambda *_: SimpleNamespace(items=(task,), total=1))
+    unit = SimpleNamespace(notification_rules=SimpleNamespace(unresolved_delivery_task_ids=lambda ids: ids))
+    monkeypatch.setattr(query, 'get_line_delivery_task_admin_application', lambda: owner)
+    monkeypatch.setattr(query, 'open_line_unit_of_work', lambda: nullcontext(unit))
+    source = NotificationSource.DELIVERY
+
+    original = query.query_source(source, 0, PRINCIPAL).items[0]
+    dismissed.add(original.dismissal_id)
+    assert query.query_source(source, 0, PRINCIPAL).items == []
+    task.scheduled_at += timedelta(hours=1)
+    retried = query.query_source(source, 0, PRINCIPAL).items[0]
+    assert retried.id == original.id
+    assert retried.dismissal_id != original.dismissal_id
+    assert retried.can_dismiss is True
+
+
 def test_delivery_incomplete_source_is_typed_unavailable_instead_of_silent_removal(monkeypatch):
     from contextlib import nullcontext
     def incomplete(_):raise RuntimeError('line_failure_task_readback_incomplete')
@@ -1025,6 +1175,7 @@ def test_case_work_status_detects_active_failure_before_projection_is_available(
     issue_key = 'ci_' + '7' * 64
     projection = SimpleNamespace(
         issue_key=issue_key, last_verified_at=datetime(2026, 11, 28, tzinfo=UTC),
+        episode_started_at=datetime(2026, 11, 27, tzinfo=UTC),
         candidate=SimpleNamespace(
             definition_code='LINE-006', subject_identity={'case_no': 'CASE-7', 'notification_reason': 'recipient_unavailable'},
         ),

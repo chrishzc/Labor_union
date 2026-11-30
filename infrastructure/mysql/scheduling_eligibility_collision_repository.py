@@ -11,7 +11,10 @@ import json
 from typing import Any
 from infrastructure.mysql.order_terms_read_model import read_service_time_terms
 from infrastructure.mysql.scheduling_occupancy_facts import (
-    historical_reservation_occupancy, load_historical_reservation_rows,
+    FORMAL_SHIFT_SOURCE_CONFIRMED_SQL,
+    FORMAL_SHIFT_SOURCE_JOINS,
+    historical_reservation_occupancy,
+    load_historical_reservation_rows,
 )
 
 from subsystems.scheduling.eligibility_collision_query import (
@@ -67,7 +70,7 @@ class MySqlSchedulingEligibilityCollisionRepository:
                 locks=tuple(locks),
                 unavailability=tuple(unavailability),
                 historical_reservations=tuple(
-                    SchedulingHistoricalReservationFact(int(row["source_id"]), historical_reservation_occupancy(row, case.actual_start_date))
+                    SchedulingHistoricalReservationFact(int(row["source_id"]), historical_reservation_occupancy(row))
                     for row in reservations
                 ),
             )
@@ -211,12 +214,15 @@ class MySqlSchedulingEligibilityCollisionRepository:
             return []
         placeholders = _placeholders(staff_ids)
         cursor.execute(
-            "SELECT a.id,a.case_no,a.staff_id,a.assigned_start_date,a.assigned_end_date,o.actual_start_date,o.case_no AS owner_case_no "
+            "SELECT a.id,a.case_no,a.staff_id,a.assigned_start_date,a.assigned_end_date,o.actual_start_date "
             "FROM case_staff_assignments a LEFT JOIN orders o ON o.case_no=a.case_no "
-            "LEFT JOIN scheduling_generations g ON g.id=a.generation_id "
             f"WHERE a.staff_id IN ({placeholders}) "
             "AND a.status NOT IN ('cancelled','replaced','completed') "
             "AND a.generation_id IS NULL "
+            "AND NOT EXISTS (SELECT 1 FROM staff_schedule s WHERE s.assignment_id=a.id "
+            "AND s.case_no=a.case_no AND s.staff_id=a.staff_id AND s.effective_marker=1 AND s.is_work_day=1) "
+            "AND NOT EXISTS (SELECT 1 FROM order_lifecycle_state_events restart WHERE restart.case_no=a.case_no "
+            "AND restart.trigger_event='orders_historical_precision_restart') "
             "AND (a.assigned_start_date IS NULL OR a.assigned_end_date IS NULL "
             "OR a.assigned_start_date>a.assigned_end_date "
             "OR (a.assigned_start_date<=%s AND a.assigned_end_date>=%s)) "
@@ -231,7 +237,6 @@ class MySqlSchedulingEligibilityCollisionRepository:
                 start_date=_as_date(row.get("assigned_start_date")),
                 end_date=_as_date(row.get("assigned_end_date")),
                 actual_start_date=_as_date(row.get("actual_start_date")),
-                owner_known=bool(row.get("owner_case_no")),
             )
             for row in (cursor.fetchall() or [])
         ]
@@ -247,10 +252,17 @@ class MySqlSchedulingEligibilityCollisionRepository:
         placeholders = _placeholders(staff_ids)
         cursor.execute(
             "SELECT s.id,s.case_no,s.assignment_id,s.staff_id,s.work_date,"
-            "s.is_work_day,COALESCE(s.effective_marker,1) AS effective_marker,"
-            "o.service_start_time,o.service_end_time,o.service_end_day_offset,o.actual_start_date,o.case_no AS owner_case_no "
-            "FROM staff_schedule s LEFT JOIN orders o ON o.case_no=s.case_no "
+            "s.is_work_day,s.effective_marker,s.service_hours_override,"
+            "o.service_start_time,o.service_end_time,o.service_end_day_offset,o.actual_start_date,o.case_no AS owner_case_no,"
+            f"{FORMAL_SHIFT_SOURCE_CONFIRMED_SQL} AS source_confirmed "
+            "FROM staff_schedule s LEFT JOIN case_staff_assignments a ON a.id=s.assignment_id "
+            "AND a.case_no=s.case_no AND a.staff_id=s.staff_id "
+            "LEFT JOIN orders o ON o.case_no=a.case_no "
+            f"{FORMAL_SHIFT_SOURCE_JOINS} "
             f"WHERE s.staff_id IN ({placeholders}) "
+            "AND s.effective_marker=1 AND s.is_work_day=1 "
+            "AND (g.id IS NULL OR g.effective_marker=1) "
+            "AND (a.id IS NULL OR a.status NOT IN ('cancelled','replaced','completed')) "
             "AND (s.work_date IS NULL OR s.work_date BETWEEN %s AND %s) "
             "ORDER BY s.staff_id,s.work_date,s.id",
             (*staff_ids, window[0], window[1]),
@@ -264,9 +276,11 @@ class MySqlSchedulingEligibilityCollisionRepository:
                 work_date=_as_date(row.get("work_date")),
                 is_work_day=bool(row.get("is_work_day")),
                 effective=bool(row.get("effective_marker")),
-                service_time=read_service_time_terms(row),
+                service_time=read_service_time_terms(row) if row.get("service_hours_override") is None else None,
                 actual_start_date=_as_date(row.get("actual_start_date")),
                 owner_known=bool(row.get("owner_case_no")),
+                source_confirmed=bool(row.get("source_confirmed")),
+                coordinated=row.get("service_hours_override") is not None,
             )
             for row in (cursor.fetchall() or [])
         ]

@@ -149,10 +149,14 @@ class MySqlLineOrderGroupBindingRepository:
             cursor.execute('SELECT COUNT(*) AS total' + source, ())
             total = int(cursor.fetchone()['total'])
             cursor.execute(
-                'SELECT o.case_no,p.contracted_amount_ntd' + source + ' ORDER BY o.case_no LIMIT %s OFFSET %s',
+                'SELECT o.case_no,p.contracted_amount_ntd,p.settlement_identity,'
+                "(SELECT MAX(e.id) FROM line_order_group_binding_events e WHERE e.case_no=o.case_no "
+                "AND e.action='released') AS last_release_event_id" + source
+                + ' ORDER BY o.case_no LIMIT %s OFFSET %s',
                 (page_size, (page - 1) * page_size),
             )
-            items = tuple(PaidOrderGroupTodo(str(row['case_no']), int(row['contracted_amount_ntd']))
+            items = tuple(PaidOrderGroupTodo(str(row['case_no']), int(row['contracted_amount_ntd']),
+                                           row['settlement_identity'], row['last_release_event_id'])
                           for row in cursor.fetchall())
         return PaidOrderGroupTodoPage(items, page, page_size, total, (total + page_size - 1) // page_size)
 
