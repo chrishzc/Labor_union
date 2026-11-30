@@ -935,6 +935,46 @@ def test_sinopac_paid_namesake_remains_identifiable_before_open_payment_matching
         assert result["staged_rows"][0]["matched_identity_ids"] == [case_owner]
 
 
+@pytest.mark.parametrize("shared_name", [False, True])
+def test_taishin_client_subsidy_shared_name_preserves_refund_preflight_evidence(shared_name: bool) -> None:
+    name = "合成同名雇主"
+    owners = (7, 8) if shared_name else (7,)
+    row = _normalized_row(
+        direction="outgoing", debit=Decimal("11970"), credit=None, memo=name + "補助款",
+        raw_payload={"備註": name + "補助款", "支出金額": "11970"},
+    )
+    cursor = FakeCursor(client_cases={7: ("115000001", "115000002"), 8: ("115000003",)})
+    maps = {"all_client_names": (name,), "client_name_identities": {name: owners}}
+
+    result = staging.stage_finance_rows(cursor, _normalized([row]), maps, business_only=True)
+
+    assert len(result["staged_rows"]) == 1
+    saved = result["staged_rows"][0]
+    assert saved["classification_type"] == ("client_subsidy_return" if shared_name else "non_business_review")
+    assert saved["matched_identity_ids"] == (list(owners) if shared_name else [])
+    assert saved["reconciliation_status"] == "pending"
+    updates = [params for sql, params in cursor.executed if sql.startswith("UPDATE finance_import_rows")]
+    assert updates[0][3] == (
+        staging.TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON if shared_name else staging.MANUAL_BANK_CASE_REASON
+    )
+    inserts = [params for sql, params in cursor.executed if sql.startswith("INSERT INTO finance_import_rows")]
+    assert len(inserts) == 1
+    assert inserts[0][8] == row["transaction_date"]
+    assert inserts[0][12:15] == (row["debit"], row["credit"], row["direction"])
+    assert inserts[0][17:19] == (row["summary"], row["memo"])
+    assert json.loads(inserts[0][22]) == row["bank_references"]
+    assert json.loads(inserts[0][24]) == row["raw_payload"]
+
+    replay = staging.stage_finance_rows(cursor, _normalized([row]), maps, business_only=True)
+
+    assert replay["staged_rows"] == [{
+        "row_id": saved["row_id"], "dedup_fingerprint": saved["dedup_fingerprint"], "result": "skipped_existing",
+    }]
+    assert sum(sql.startswith("INSERT INTO finance_import_rows") for sql, _ in cursor.executed) == 1
+    assert sum(sql.startswith("INSERT INTO finance_import_occurrences") for sql, _ in cursor.executed) == 1
+    assert sum(sql.startswith("UPDATE finance_import_rows") for sql, _ in cursor.executed) == 1
+
+
 @pytest.mark.parametrize("case_count", [0, 1, 2])
 def test_taishin_memo_staff_with_explicit_subsidy_purpose_keeps_source_for_matching(case_count):
     class CaseCursor(FakeCursor):
