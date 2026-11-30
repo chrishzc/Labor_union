@@ -5316,3 +5316,128 @@ def test_historical_accounting_current_financial_days_no_generation_overflow_unk
         connection.rollback()
     finally:
         connection.close()
+
+
+def test_historical_accounting_staff_expected_totals_batch_matches_owner_readonly_mysql(database: str) -> None:
+    from infrastructure.mysql.case_staff_accounting_repository import (
+        query_case_staff_accounting,
+        query_case_staff_expected_totals_batch,
+    )
+
+    prefix = '466staff-' + uuid4().hex[:8]
+    cases = {name: prefix + '-' + name for name in (
+        'handover', 'settlement', 'effective', 'zero', 'empty', 'excluded', 'large', 'replaced', 'cancelled',
+    )}
+    people = {
+        name: seed_historical_accounting_case(case_no, '一般市民', 80, None, with_staff=True)
+        for name, case_no in cases.items()
+    }
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            def obligation(
+                name: str, suffix: str, amount: int, *, direction: str = 'payable_to_staff',
+                status: str = 'open', source: str | None = None, owner: tuple[int, int] | None = None,
+            ) -> str:
+                staff_id, assignment_id = owner if owner is not None else people[name]
+                case_no = cases[name]
+                identity = (f'staff-handover:{case_no}:{suffix}' if source is not None
+                            else f'{case_no}:{suffix}')
+                cursor.execute(
+                    'INSERT INTO staff_obligation_events(obligation_identity,assignment_id,case_no,staff_id,'
+                    'obligation_kind,direction,source_obligation_identity,event_type,before_amount_ntd,after_amount_ntd,'
+                    'payroll_fingerprint,expected_payroll_version,resulting_payroll_version,idempotency_key,actor,reason) '
+                    "VALUES(%s,%s,%s,%s,'service_pay',%s,%s,'established',%s,%s,%s,0,1,%s,'synthetic','batch expected owner parity')",
+                    (identity, assignment_id, case_no, staff_id, direction, source,
+                     1 if amount == 0 else 0, amount, 'd' * 64, identity + ':event'),
+                )
+                cursor.execute(
+                    'INSERT INTO staff_obligations(obligation_identity,assignment_id,case_no,staff_id,'
+                    'obligation_kind,direction,source_obligation_identity,amount_due_ntd,status,current_event_id,payroll_version) '
+                    "VALUES(%s,%s,%s,%s,'service_pay',%s,%s,%s,%s,%s,1)",
+                    (identity, assignment_id, case_no, staff_id, direction, source, amount, status, cursor.lastrowid),
+                )
+                return identity
+
+            root = obligation('handover', 'original', 1000)
+            obligation('handover', 'increase', 300, source=root)
+            obligation('handover', 'decrease', 200, source=root, direction='receivable_from_staff')
+            obligation('handover', 'cancelled-delta', 0, source=root, status='cancelled')
+            cursor.execute("INSERT INTO staff(name) VALUES('Synthetic Second Batch Staff')")
+            second_staff = int(cursor.lastrowid)
+            cursor.execute(
+                'INSERT INTO case_staff_assignments(case_no,staff_id,assignment_sequence,status) '
+                "VALUES(%s,%s,2,'completed')", (cases['handover'], second_staff),
+            )
+            second_owner = (second_staff, int(cursor.lastrowid))
+            obligation('handover', 'second', 70, owner=second_owner)
+            for name, effective, settlement in (('settlement', 700, 450), ('effective', 800, None)):
+                identity = obligation(name, 'original', 1000)
+                obligation(name, 'ignored-increase', 300, source=identity)
+                cursor.execute(
+                    'INSERT INTO payroll_amount_controls(obligation_identity,case_no,amount_mode,computed_ntd,'
+                    "effective_ntd,settlement_base_ntd) VALUES(%s,%s,'automatic',1000,%s,%s)",
+                    (identity, cases[name], effective, settlement),
+                )
+            obligation('zero', 'formal', 0, status='settled')
+            obligation('excluded', 'cancelled', 0, status='cancelled')
+            obligation('excluded', 'receivable', 555, direction='receivable_from_staff')
+            obligation('large', 'formal', 2**53 + 17)
+            for name in ('replaced', 'cancelled'):
+                obligation(name, 'formal', 321)
+                cursor.execute('UPDATE case_staff_assignments SET status=%s WHERE id=%s', (name, people[name][1]))
+        connection.commit()
+
+        requested = (*cases.values(), cases['handover'].upper(), prefix + '-absent')
+        placeholders = ','.join(['%s'] * len(cases))
+
+        def snapshot() -> dict[str, object]:
+            with connection.cursor() as cursor:
+                result: dict[str, object] = {}
+                for table, ordering in (
+                    ('staff_obligations', 'obligation_identity'), ('staff_obligation_events', 'id'),
+                    ('payroll_amount_controls', 'obligation_identity'), ('case_staff_assignments', 'id'),
+                ):
+                    cursor.execute(f'SELECT * FROM {table} WHERE case_no IN ({placeholders}) ORDER BY {ordering}',
+                                   tuple(cases.values()))
+                    result[table] = cursor.fetchall()
+                return result
+
+        with connection.cursor() as cursor:
+            cursor.execute('START TRANSACTION READ ONLY')
+        before = snapshot()
+        recording = _HistoricalTotalReadConnection(connection)
+        batch = query_case_staff_expected_totals_batch(recording, (*requested, ' ' + cases['handover'] + ' '))
+        assert len(recording.statements) == 1
+        expected = {
+            cases['handover']: 1170, cases['settlement']: 450, cases['effective']: 800,
+            cases['zero']: 0, cases['empty']: None, cases['excluded']: None,
+            cases['large']: 2**53 + 17, cases['replaced']: 321, cases['cancelled']: 321,
+            cases['handover'].upper(): 1170, prefix + '-absent': None,
+        }
+        assert batch == expected
+        for case_no in requested:
+            items, _transactions = query_case_staff_accounting(connection, case_no)
+            payable = [item for item in items if item.direction == 'payable' and item.summary_included]
+            assert batch[case_no] == (sum(item.expected_ntd for item in payable) if payable else None)
+        assert query_case_staff_expected_totals_batch(recording, tuple(reversed(requested))) == expected
+        hundred = (*requested, *(f'{prefix}-missing-{number}' for number in range(100 - len(requested))))
+        call_count = len(recording.statements)
+        hundred_result = query_case_staff_expected_totals_batch(recording, hundred)
+        assert len(recording.statements) == call_count + 1
+        assert hundred_result == {**expected, **{case_no: None for case_no in hundred[len(requested):]}}
+        statement, params = recording.statements[-1]
+        with connection.cursor() as cursor:
+            cursor.execute('EXPLAIN ' + statement, params)
+            plan = cursor.fetchall()
+        accesses = {row['table']: row for row in plan if row['table'] in {'assignment', 'o'}}
+        assert set(accesses) == {'assignment', 'o'}, plan
+        for alias, key in (('assignment', 'idx_case_assignment_case_no'), ('o', 'fk_staff_obligation_owner')):
+            assert accesses[alias]['key'] == key, plan
+            assert accesses[alias]['type'] in {'ref', 'eq_ref'}, plan
+        assert query_case_staff_expected_totals_batch(recording, ()) == {}
+        assert len(recording.statements) == call_count + 1
+        assert snapshot() == before
+        connection.rollback()
+    finally:
+        connection.close()

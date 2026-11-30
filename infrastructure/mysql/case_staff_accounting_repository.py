@@ -1,7 +1,9 @@
 """Staff owner projection for one case, including effective historical facts."""
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+from typing import Sequence
 
+from pydantic import BaseModel
 from pymysql.connections import Connection
 
 from domains.payroll.tiered_rates import funding_due_date
@@ -9,6 +11,51 @@ from infrastructure.mysql.staff_payable_correction_sql import effective_staff_ob
 from subsystems.staff_payables.case_accounting_query import (
     StaffAccountingAvailability, StaffAccountingItem, StaffAccountingTransaction,
 )
+
+
+class _StaffExpectedTotalRow(BaseModel):
+    requested_case_no: str
+    expected_ntd: int
+
+
+def query_case_staff_expected_totals_batch(
+    connection: Connection, case_nos: Sequence[str],
+) -> dict[str, int | None]:
+    """Read formal payable totals; absence is unknown and does not prove settlement."""
+    if len(case_nos) > 100:
+        raise ValueError("staff_expected_totals_batch_too_large")
+    result: dict[str, int | None] = {}
+    for case_no in case_nos:
+        if not isinstance(case_no, str) or not case_no.strip() or len(case_no.strip()) > 50:
+            raise ValueError("staff_expected_totals_case_no_invalid")
+        result[case_no.strip()] = None
+    if not result:
+        return result
+    requested_sql = " UNION ALL ".join(
+        f"SELECT {ordinal} AS request_ordinal,"
+        "CONVERT(%s USING utf8mb4) COLLATE utf8mb4_unicode_ci AS requested_case_no"
+        for ordinal in range(len(result))
+    )
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT requested.requested_case_no,SUM("
+            + effective_staff_obligation_amount("o") + ") AS expected_ntd "
+            f"FROM ({requested_sql}) requested "
+            "STRAIGHT_JOIN case_staff_assignments assignment FORCE INDEX (idx_case_assignment_case_no) "
+            "ON assignment.case_no=requested.requested_case_no "
+            "STRAIGHT_JOIN staff_obligations o FORCE INDEX (fk_staff_obligation_owner) "
+            "ON o.assignment_id=assignment.id AND o.case_no=assignment.case_no "
+            "AND o.staff_id=assignment.staff_id "
+            "STRAIGHT_JOIN staff s ON s.id=o.staff_id "
+            "WHERE o.direction='payable_to_staff' AND o.status<>'cancelled' AND "
+            + selectable_staff_obligation("o")
+            + " GROUP BY requested.request_ordinal,requested.requested_case_no",
+            tuple(result),
+        )
+        for raw_row in cursor.fetchall():
+            row = _StaffExpectedTotalRow.model_validate(raw_row)
+            result[row.requested_case_no] = row.expected_ntd
+    return result
 
 
 def query_case_staff_accounting_availability(
