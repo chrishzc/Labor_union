@@ -265,6 +265,12 @@ class LineOrderGroupWorkspaceEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class LineOrderGroupCaseStatus:
+    case_no: str
+    status: Literal["bound", "unbound"]
+
+
+@dataclass(frozen=True, slots=True)
 class LineOrderGroupWorkspaceRecord:
     case_no: str
     status: LineOrderGroupBindingStatus

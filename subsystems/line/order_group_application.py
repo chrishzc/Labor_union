@@ -49,6 +49,7 @@ from subsystems.line.order_group_contracts import (
     BindLineOrderGroupCommand,
     GetLineOrderGroupQuery,
     LineOrderGroupAudienceNotReady,
+    LineOrderGroupCaseStatus,
     LineOrderGroupWorkspacePage,
     LineOrderGroupWorkspaceRecord,
     LineOrderGroupWorkspaceEventPage,
@@ -475,6 +476,12 @@ class LineOrderGroupQueryApplication:
         require_line_capability(actor, LineCapability.ORDER_GROUP_READ)
         with self._unit_of_work_factory() as unit_of_work:
             return unit_of_work.order_groups.opening_greeting_skips(page=page, page_size=page_size)
+
+    def case_status(self, actor: ActorContext, case_no: str) -> LineOrderGroupCaseStatus | None:
+        require_line_capability(actor, LineCapability.ORDER_GROUP_READ)
+        GetLineOrderGroupQuery(case_no)
+        with self._unit_of_work_factory() as unit_of_work:
+            return unit_of_work.order_groups.case_status(case_no)
 
     def workspace_list(
         self, actor: ActorContext, *, search: str | None, status: str | None,

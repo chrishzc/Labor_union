@@ -8,6 +8,7 @@ import { ApiDecodeError } from '../shared/typed_errors';
 import { transport } from '../shared/transport';
 import { LineOrderGroupQueryError, mapLineOrderGroupQueryError } from './line_order_group_query_errors';
 import {
+  LineOrderGroupCaseStatusSchema, type LineOrderGroupCaseStatus,
   LineOrderGroupEventPageSchema, LineOrderGroupPageSchema, LineOrderGroupRecordSchema,
   LineOrderGroupStatusSchema, type LineOrderGroupEventPage, type LineOrderGroupPage,
   type LineOrderGroupRecord, type LineOrderGroupStatus,
@@ -71,6 +72,15 @@ async function workspaceMutation<T>(
 }
 
 export const lineOrderGroupQueryClient = {
+  async caseStatus(caseNo: string, input?: LineOrderGroupQueryOptions): Promise<LineOrderGroupCaseStatus> {
+    try {
+      const canonical = assertCaseNo(caseNo);
+      const data = decode(LineOrderGroupCaseStatusSchema, await transport.get(`/api/v1/line/order-groups/${encodeURIComponent(canonical)}/status`, options(input)));
+      assertCaseIdentity(canonical, data.case_no);
+      return data;
+    } catch (error) { throw mapLineOrderGroupQueryError(error); }
+  },
+
   async workspaceList(query: LineOrderGroupWorkspaceQuery = {}, input?: LineOrderGroupQueryOptions): Promise<LineOrderGroupWorkspacePage> {
     try {
       if (query.status) LineOrderGroupStatusSchema.parse(query.status);

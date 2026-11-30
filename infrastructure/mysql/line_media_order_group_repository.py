@@ -23,6 +23,7 @@ from domains.line.order_group import (
     require_order_group_history_delete,
 )
 from infrastructure.mysql.admin_command_repository import AdminCommandRepository
+from infrastructure.mysql.line_order_group_adapters import ORDER_GROUP_STAFF_CTES
 from infrastructure.mysql.nas_mutations import call_mutation
 from infrastructure.mysql.line_repository_support import (
     aware_utc,
@@ -45,6 +46,7 @@ from subsystems.line.order_group_contracts import (
     LineOrderGroupInvitationSettings,
     BindLineOrderGroupCommand,
     BindLineOrderGroupResult,
+    LineOrderGroupCaseStatus,
     UnbindLineOrderGroupCommand,
     DeleteLineOrderGroupHistoryCommand,
     LineOrderGroupCommandOutcome,
@@ -197,6 +199,20 @@ class MySqlLineOrderGroupBindingRepository:
             self._workspace_records(rows), page, page_size, total, (total + page_size - 1) // page_size,
         )
 
+    def case_status(self, case_no: str) -> LineOrderGroupCaseStatus | None:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT o.case_no,g.group_id IS NOT NULL AND "
+                "g.binding_status NOT IN ('unbound','released') AS is_bound "
+                "FROM orders o LEFT JOIN line_order_group_bindings g ON g.case_no=o.case_no "
+                "WHERE o.case_no=%s",
+                (case_no,),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            return None
+        return LineOrderGroupCaseStatus(str(row["case_no"]), "bound" if row["is_bound"] else "unbound")
+
     def workspace_get(self, case_no) -> LineOrderGroupWorkspaceRecord | None:
         with self._connection.cursor() as cursor:
             cursor.execute(_WORKSPACE_RECORD_SQL + " WHERE g.case_no=%s AND " + _WORKSPACE_VISIBLE_SQL, (case_no,))
@@ -219,16 +235,15 @@ class MySqlLineOrderGroupBindingRepository:
         )
         with self._connection.cursor() as cursor:
             cursor.execute(
+                "WITH scoped_orders AS (SELECT case_no,client_id,staff_id FROM orders "
+                f"WHERE case_no IN ({slots})), " + ORDER_GROUP_STAFF_CTES +
                 "SELECT o.case_no,'customer' AS role,c.name,NULL AS staff_union_no,identity_binding.line_user_id "
-                "FROM orders o LEFT JOIN clients c ON c.id=o.client_id " + identity_customer +
-                f"WHERE o.case_no IN ({slots}) UNION ALL "
+                "FROM scoped_orders o LEFT JOIN clients c ON c.id=o.client_id " + identity_customer +
+                "UNION ALL "
                 "SELECT assigned.case_no,'staff' AS role,s.name,s.union_no AS staff_union_no,identity_binding.line_user_id "
-                "FROM (SELECT a.case_no,a.staff_id FROM case_staff_assignments a "
-                f"WHERE a.case_no IN ({slots}) AND a.status IN ('planned','active') "
-                f"UNION SELECT o.case_no,o.staff_id FROM orders o WHERE o.case_no IN ({slots}) "
-                "AND o.staff_id IS NOT NULL) assigned JOIN staff s ON s.id=assigned.staff_id " + identity_staff +
+                "FROM order_group_staff assigned JOIN staff s ON s.id=assigned.staff_id " + identity_staff +
                 "ORDER BY case_no,role,name",
-                (*cases, *cases, *cases),
+                cases,
             )
             return tuple(cursor.fetchall())
 

@@ -20,6 +20,12 @@ class LineOrderGroupRecord(BaseModel):
     version: int
 
 
+class LineOrderGroupCaseStatusResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+    case_no: str
+    status: Literal["bound", "unbound"]
+
+
 class PaidOrderGroupTodoView(BaseModel):
     model_config = ConfigDict(extra='forbid', from_attributes=True)
     case_no: str

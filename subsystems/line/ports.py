@@ -133,6 +133,7 @@ from subsystems.line.order_group_contracts import (
     LineOrderGroupInvitationSettings,
     BindLineOrderGroupCommand,
     BindLineOrderGroupResult,
+    LineOrderGroupCaseStatus,
     UnbindLineOrderGroupCommand,
     DeleteLineOrderGroupHistoryCommand,
     LineOrderGroupEventPage,
@@ -861,6 +862,8 @@ class LineRichMenuMediaAssetQueryRepositoryPort(Protocol):
 
 
 class LineOrderGroupBindingRepositoryPort(Protocol):
+    def case_status(self, case_no: str) -> LineOrderGroupCaseStatus | None: ...
+
     def get_invitation(self, case_no: str, *, lock: bool = False) -> LineOrderGroupInvitationSettings | None: ...
 
     def save_invitation_url(self, binding: LineOrderGroupBindingSnapshot, invitation_url: str) -> None: ...
