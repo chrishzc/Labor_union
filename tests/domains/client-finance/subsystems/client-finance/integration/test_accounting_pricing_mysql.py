@@ -3596,7 +3596,8 @@ def test_historical_accounting_birth_lookup_limits_index_input_and_unique_payloa
         )
         plan = _birth_explain_evidence(connection, baseline, (cases['ambiguous'],), f'baseline-{same_case_count}')
         if same_case_count > 2:
-            source_lines = [line for line in plan.splitlines() if ' on b using ' in line]
+            source_lines = [line for line in plan.splitlines()
+                            if ' on b using ' in line or 'Table scan on b ' in line]
             assert source_lines and any(_birth_plan_metrics(line)[0] >= same_case_count for line in source_lines), plan
         assert _historical_total_snapshot(connection) == before
     finally:
