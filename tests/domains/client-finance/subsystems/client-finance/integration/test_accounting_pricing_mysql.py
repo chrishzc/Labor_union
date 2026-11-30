@@ -3875,3 +3875,171 @@ def test_historical_accounting_recorded_collection_terms_batch_single_source_par
         connection.rollback()
     finally:
         connection.close()
+
+
+def test_historical_accounting_effective_service_dates_batch_complete_volume_readonly_mysql(database):
+    from domains.client_finance.subsidy_coverage import is_full_subsidy_case
+    from infrastructure.mysql.client_payments_query_repository import query_effective_service_dates_batch
+    from infrastructure.mysql.order_terms_read_model import (
+        select_order, select_scheduling_aggregate, _select_generation, _select_schedules,
+        load_client_pricing_charge_days,
+    )
+
+    whole, partial, split, cancelled, missing, bad_assignment, history, invalid = (
+        '466DATES' + suffix for suffix in ('WHOLE', 'PARTIAL', 'SPLIT', 'CANCELLED', 'MISSING', 'BADASSIGN', 'HISTORY', 'INVALID'))
+    cases = (whole, partial, split, cancelled, missing, bad_assignment, history, invalid)
+    for case_no in cases:
+        seed_case(case_no, '原住民')
+    unrelated = tuple(f'466DATESOTHER{i:04}' for i in range(1024))
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.executemany("INSERT INTO clients(case_no,name,identity_status) VALUES(%s,'Synthetic date root','非市民')",
+                               [(case_no,) for case_no in unrelated])
+            cursor.executemany("INSERT INTO orders(case_no,client_id,status,start_date,service_days,service_hours_per_day) "
+                               "SELECT case_no,id,'服務中','2026-10-01',1,8 FROM clients WHERE case_no=%s",
+                               [(case_no,) for case_no in unrelated])
+            for case_no in (*cases, *unrelated):
+                cursor.execute("INSERT INTO staff(name) VALUES('Synthetic service day staff')")
+                staff_id = cursor.lastrowid
+                cursor.execute("UPDATE orders SET service_days=%s,service_hours_per_day=8,status=%s WHERE case_no=%s",
+                               (11 if case_no == partial else (1 if case_no in unrelated else 10),
+                                '訂單取消' if case_no == cancelled else ('歷史訂單－服務完成' if case_no == history else '服務中'), case_no))
+                if case_no == missing:
+                    continue
+                cursor.execute("INSERT INTO scheduling_generations(case_no,generation_number,resulting_aggregate_version,"
+                               "status,effective_marker,created_by,change_reason) VALUES(%s,1,1,'effective',1,'synthetic','date source fixture')",
+                               (case_no,))
+                generation_id = cursor.lastrowid
+                cursor.execute("INSERT INTO scheduling_aggregates(case_no,aggregate_version,generation_counter,effective_generation_id) "
+                               "VALUES(%s,1,1,%s)", (case_no, generation_id))
+                cursor.execute("INSERT INTO case_staff_assignments(case_no,generation_id,staff_id,assignment_sequence,"
+                               "assigned_start_date,assigned_end_date,status) VALUES(%s,%s,%s,1,'2026-10-01','2026-10-20',%s)",
+                               (case_no, generation_id, staff_id, 'cancelled' if case_no == bad_assignment else 'active'))
+                assignment_id = cursor.lastrowid
+                count = 1 if case_no in unrelated else (20 if case_no == split else 10)
+                cursor.executemany("INSERT INTO staff_schedule(case_no,generation_id,assignment_id,staff_id,work_date,"
+                                   "is_work_day,effective_marker,service_hours_override) VALUES(%s,%s,%s,%s,%s,1,1,%s)",
+                                   [(case_no, generation_id, assignment_id, staff_id, date(2026, 10, 1) + timedelta(days=i),
+                                     4 if case_no == split else None) for i in range(count)])
+                if case_no == whole:
+                    # Same generation has inactive work and an active rest day.
+                    cursor.execute("INSERT INTO staff_schedule(case_no,generation_id,assignment_id,staff_id,work_date,"
+                                   "is_work_day,effective_marker,service_hours_override) VALUES(%s,%s,%s,%s,'2026-10-01',1,NULL,4),"
+                                   "(%s,%s,%s,%s,'2026-10-25',0,1,NULL)",
+                                   (case_no, generation_id, assignment_id, staff_id) * 2)
+                    cursor.execute("INSERT INTO scheduling_generations(case_no,generation_number,resulting_aggregate_version,"
+                                   "status,effective_marker,created_by,change_reason,cancelled_at) "
+                                   "VALUES(%s,2,2,'cancelled',NULL,'synthetic','old generation',NOW())", (case_no,))
+                    old_generation = cursor.lastrowid
+                    cursor.execute("INSERT INTO staff_schedule(case_no,generation_id,assignment_id,staff_id,work_date,"
+                                   "is_work_day,effective_marker) VALUES(%s,%s,%s,%s,'2026-11-01',1,NULL)",
+                                   (case_no, old_generation, assignment_id, staff_id))
+                if case_no == invalid:
+                    cursor.execute("UPDATE scheduling_generations SET status='cancelled',effective_marker=NULL,cancelled_at=NOW() "
+                                   "WHERE id=%s", (generation_id,))
+            # Current confirmed dates are not official effective schedules.
+            cursor.execute("INSERT INTO confirmed_service_date_versions(case_no,version,order_version,scheduling_version,"
+                           "service_day_count,service_date_fingerprint,is_current,confirmed_by_actor_id) VALUES(%s,1,0,0,10,%s,1,'synthetic')",
+                           (missing, 'a' * 64))
+            confirmed_id = cursor.lastrowid
+            cursor.executemany("INSERT INTO confirmed_service_date_days(confirmed_version_id,ordinal,service_date) VALUES(%s,%s,%s)",
+                               [(confirmed_id, i + 1, date(2026, 10, 1) + timedelta(days=i)) for i in range(10)])
+        connection.commit()
+
+        def snapshot(cursor):
+            result = {}
+            for table in ('orders', 'clients', 'scheduling_aggregates', 'scheduling_generations',
+                          'case_staff_assignments', 'staff_schedule', 'confirmed_service_date_versions'):
+                cursor.execute(f"SELECT * FROM {table} WHERE case_no IN ({','.join('%s' for _ in cases)}) ORDER BY case_no", cases)
+                result[table] = cursor.fetchall()
+            cursor.execute('SELECT * FROM confirmed_service_date_days WHERE confirmed_version_id=%s ORDER BY ordinal', (confirmed_id,))
+            result['confirmed_days'] = cursor.fetchall()
+            return result
+
+        with connection.cursor() as cursor:
+            cursor.execute('START TRANSACTION READ ONLY')
+            before = snapshot(cursor)
+        recording = _HistoricalTotalReadConnection(connection)
+        requested = (whole.lower(), whole, partial, split, cancelled, missing, bad_assignment, history, '466DATESABSENT')
+        result = query_effective_service_dates_batch(recording, requested)
+        assert tuple(result) == requested and result[whole.lower()] == result[whole]
+        assert result[whole].case_no == whole and result['466DATESABSENT'] is None
+        assert len(recording.statements) == 1
+        assert len(result[whole].effective_days) == 10
+        assert result[whole].complete_service_hours == result[split].complete_service_hours == Decimal(80)
+        assert result[partial].observed_service_hours == 80 and result[partial].complete_service_hours is None
+        assert is_full_subsidy_case(result[partial].identity_status, result[partial].complete_service_hours, Decimal(80)) is None
+        assert is_full_subsidy_case(result[whole].identity_status, result[whole].complete_service_hours, Decimal(80)) is True
+        assert result[cancelled].complete_service_hours is None
+        assert result[missing].effective_generation_id is None and result[missing].effective_days == ()
+        assert 'committed_confirmed_or_planned_dates_not_loaded' in result[missing].unknown_reasons
+        assert result[bad_assignment].unknown_reasons == ('effective_service_assignment_unverified',)
+        assert result[history].unknown_reasons == ('historical_actual_service_source_required',)
+        assert query_effective_service_dates_batch(recording, tuple(reversed(requested))) == result
+        with connection.cursor() as cursor:
+            for case_no in (whole, partial, split):
+                order = select_order(cursor, case_no, lock=False)
+                aggregate = select_scheduling_aggregate(cursor, case_no, lock=False)
+                generation = _select_generation(cursor, aggregate, False)
+                single = tuple(row for row in _select_schedules(cursor, generation, False) if row['is_work_day'])
+                source = result[case_no]
+                assert source.identity_status == order['client_identity_status']
+                assert source.effective_generation_id == generation['id']
+                assert tuple(day.service_date for day in source.effective_days) == tuple(row['work_date'] for row in single)
+                assert tuple(day.service_hours_override for day in source.effective_days) == tuple(row['service_hours_override'] for row in single)
+            # The legacy financial reader also observes only these ten days for
+            # the eleven-day order; this batch keeps the completeness gate.
+            for case_no in (whole, partial):
+                days = load_client_pricing_charge_days(cursor, select_order(cursor, case_no, lock=False), lock=False, allow_planned=False)
+                assert tuple(day.service_date for day in days) == tuple(day.service_date for day in result[case_no].effective_days)
+            assert snapshot(cursor) == before
+
+        def explain(sql, params, label):
+            with connection.cursor() as cursor:
+                cursor.execute('EXPLAIN ANALYZE ' + sql, params)
+                plan = '\n'.join(str(next(iter(row.values()))) for row in cursor.fetchall())
+                cursor.execute('EXPLAIN FORMAT=JSON ' + sql, params)
+                parsed = json.loads(next(iter(cursor.fetchone().values())))
+            tables = []
+
+            def visit(value):
+                if isinstance(value, dict):
+                    if value.get('table_name') in {'o', 'c', 'aggregate', 'g', 's', 'a'}:
+                        tables.append(value)
+                    for child in value.values():
+                        visit(child)
+                elif isinstance(value, list):
+                    for child in value:
+                        visit(child)
+
+            visit(parsed)
+            assert {table['table_name'] for table in tables} == {'o', 'c', 'aggregate', 'g', 's', 'a'}
+            assert all(table['access_type'] in {'eq_ref', 'ref', 'const'} for table in tables), parsed
+            schedules = next(table for table in tables if table['table_name'] == 's')
+            assert schedules['key'] == 'uq_staff_schedule_effective_generation_day', parsed
+            directory = Path('scratch/effective-service-dates-source')
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / f'plan-{label}.txt').write_text(plan + '\n', encoding='utf-8')
+            (directory / f'plan-{label}.json').write_text(json.dumps(parsed, indent=2), encoding='utf-8')
+            print(f'Effective service dates {label}, 1024 unrelated populated generations, readonly plan:\n{plan}')
+
+        explain(*recording.statements[0], 'mixed')
+        hundred = (whole, partial, *unrelated[:98])
+        bounded = query_effective_service_dates_batch(recording, hundred)
+        assert tuple(bounded) == hundred and bounded[whole].complete_service_hours == 80
+        assert all(bounded[case_no].complete_service_hours == 8 for case_no in unrelated[:98])
+        assert all(bounded[case_no].identity_status == '非市民' for case_no in unrelated[:98])
+        explain(*recording.statements[-1], 'hundred')
+        count = len(recording.statements)
+        assert query_effective_service_dates_batch(recording, ()) == {}
+        with pytest.raises(ValueError, match='effective_service_dates_batch_too_large'):
+            query_effective_service_dates_batch(recording, (*hundred, 'EXCESS'))
+        assert len(recording.statements) == count
+        with pytest.raises(ValueError, match='scheduling_effective_generation_invalid'):
+            query_effective_service_dates_batch(recording, (invalid,))
+        with connection.cursor() as cursor:
+            assert snapshot(cursor) == before
+        connection.rollback()
+    finally:
+        connection.close()

@@ -78,6 +78,59 @@ def confirm_normal_zero_payment_stages_batch(
 
 
 @dataclass(frozen=True)
+class ClientEffectiveServiceDay:
+    schedule_id: int
+    service_date: date
+    staff_id: int
+    assignment_id: int | None
+    assignment_verified: bool
+    service_hours_override: int | None
+
+
+@dataclass(frozen=True)
+class ClientEffectiveServiceDatesSource:
+    """Observed Scheduling facts, not financial charge days or payment terms.
+
+    Complete hours require unique effective days, verified assignments and the
+    entire Orders service volume. Date count may change after a 4/8-hour split.
+    Commitments, confirmed/planned dates, financial attribution, pricing and
+    historical actual-service facts are outside this source.
+    """
+
+    case_no: str
+    status: str
+    identity_status: str | None
+    service_days: int | None
+    service_hours_per_day: Decimal | None
+    scheduling_version: int | None
+    generation_counter: int | None
+    effective_generation_id: int | None
+    generation_number: int | None
+    effective_days: tuple[ClientEffectiveServiceDay, ...]
+    unknown_reasons: tuple[str, ...]
+
+    @property
+    def allow_planned(self) -> bool:
+        return self.status not in ('訂單完成', '訂單取消', '成立後未服務')
+
+    @property
+    def observed_service_hours(self) -> Decimal | None:
+        total = Decimal(0)
+        for day in self.effective_days:
+            hours = (Decimal(day.service_hours_override) if day.service_hours_override is not None
+                     else self.service_hours_per_day)
+            if hours is None or not hours.is_finite() or hours <= 0:
+                return None
+            total += hours
+        return total
+
+    @property
+    def complete_service_hours(self) -> Decimal | None:
+        """Only this volume may enter eligibility; missing data is never zero."""
+        return self.observed_service_hours if not self.unknown_reasons else None
+
+
+@dataclass(frozen=True)
 class ClientCancellationAccounting:
     processed_on: date
     service_due_ntd: int

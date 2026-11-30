@@ -604,3 +604,117 @@ def test_single_case_terms_reuses_normal_batch_producer_and_propagates_read_fail
     historical.assert_called_once_with(cursor, order, date(2026, 10, 10))
     project.assert_not_called()
     load.assert_not_called()
+
+
+class EffectiveDatesConnection(CollectionTermsConnection):
+    def execute(self, sql, params):
+        super().execute(sql, params)
+        assert 's.generation_id=g.id' in sql and 's.case_no=o.case_no' in sql
+        assert "g.status='effective'" in sql and 's.effective_marker=1' in sql
+        assert 'LIMIT' not in sql and 'GROUP_CONCAT' not in sql
+
+
+def effective_dates_rows(case_no='NORMAL', count=10, **changes):
+    from datetime import date, timedelta
+    base = dict(
+        case_no=case_no, status='服務中', identity_status='原住民', service_days=10,
+        service_hours_per_day=8, aggregate_version=4, generation_counter=2,
+        effective_generation_id=19, generation_id=19, generation_number=2,
+        schedule_id=1, work_date=date(2026, 10, 1), staff_id=20, assignment_id=21,
+        verified_assignment_id=21, service_hours_override=None,
+    )
+    return [dict(base, schedule_id=i + 1, work_date=date(2026, 10, 1) + timedelta(days=i), **changes)
+            for i in range(count)] if count else [dict(base, **dict(
+                dict(schedule_id=None, work_date=None, staff_id=None, assignment_id=None,
+                     verified_assignment_id=None), **changes))]
+
+
+def test_effective_service_dates_require_whole_volume_before_eligibility(monkeypatch):
+    from decimal import Decimal
+    from domains.client_finance.subsidy_coverage import is_full_subsidy_case
+    from infrastructure.mysql import order_terms_read_model as single
+    from infrastructure.mysql.client_payments_query_repository import query_effective_service_dates_batch
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('batch must not call single-case reader')
+
+    monkeypatch.setattr(single, 'load_calculable_client_finance_facts', forbidden)
+    monkeypatch.setattr(single, 'load_client_pricing_charge_days', forbidden)
+    rows = (*effective_dates_rows('PARTIAL', service_days=11), *effective_dates_rows('WHOLE'),
+            *effective_dates_rows('OVER', count=11),
+            *effective_dates_rows('WHOLE-ELEVEN', count=11, service_days=11),
+            *effective_dates_rows('SPLIT', count=20, service_hours_override=4),
+            *effective_dates_rows('MERGED', count=5, service_hours_per_day=4, service_hours_override=8))
+    result = query_effective_service_dates_batch(EffectiveDatesConnection(rows),
+                                               ('PARTIAL', 'WHOLE', 'OVER', 'WHOLE-ELEVEN', 'SPLIT', 'MERGED'))
+    partial, whole = result['PARTIAL'], result['WHOLE']
+    assert partial.observed_service_hours == whole.observed_service_hours == Decimal(80)
+    assert partial.complete_service_hours is None
+    assert partial.unknown_reasons == ('effective_service_volume_incomplete',)
+    assert is_full_subsidy_case(partial.identity_status, partial.complete_service_hours, Decimal(80)) is None
+    assert whole.complete_service_hours == Decimal(80) and not whole.unknown_reasons
+    assert is_full_subsidy_case(whole.identity_status, whole.complete_service_hours, Decimal(80)) is True
+    assert is_full_subsidy_case(whole.identity_status, whole.complete_service_hours, None) is None
+    assert result['WHOLE-ELEVEN'].complete_service_hours == Decimal(88)
+    assert is_full_subsidy_case(result['WHOLE-ELEVEN'].identity_status,
+                                result['WHOLE-ELEVEN'].complete_service_hours, Decimal(80)) is False
+    assert result['OVER'].complete_service_hours is None
+    assert result['SPLIT'].complete_service_hours == Decimal(80)
+    assert len(result['SPLIT'].effective_days) == 20
+    assert result['MERGED'].complete_service_hours == Decimal(40)
+
+
+def test_effective_service_dates_keep_missing_cancelled_history_and_assignment_unknown():
+    from infrastructure.mysql.client_payments_query_repository import query_effective_service_dates_batch
+    rows = (*effective_dates_rows('MISSING', count=0, aggregate_version=None, generation_counter=None,
+                                 effective_generation_id=None, generation_id=None, generation_number=None),
+            *effective_dates_rows('COMPLETED', count=0, status='訂單完成'),
+            *effective_dates_rows('CANCELLED', status='訂單取消'),
+            *effective_dates_rows('HISTORY', status='歷史訂單－服務完成'),
+            *effective_dates_rows('BAD-ASSIGNMENT', verified_assignment_id=None),
+            *effective_dates_rows('NO-VOLUME', service_hours_per_day=None),
+            *effective_dates_rows('NO-IDENTITY', identity_status=None))
+    connection = EffectiveDatesConnection(rows)
+    cases = ('MISSING', 'COMPLETED', 'CANCELLED', 'HISTORY', 'BAD-ASSIGNMENT', 'NO-VOLUME', 'NO-IDENTITY', 'ABSENT')
+    result = query_effective_service_dates_batch(connection, cases)
+    assert result['ABSENT'] is None
+    for key in cases[:6]:
+        assert result[key].complete_service_hours is None
+    assert result['MISSING'].scheduling_version is None
+    assert 'committed_confirmed_or_planned_dates_not_loaded' in result['MISSING'].unknown_reasons
+    assert not result['COMPLETED'].allow_planned
+    assert 'committed_confirmed_or_planned_dates_not_loaded' not in result['COMPLETED'].unknown_reasons
+    assert result['CANCELLED'].unknown_reasons == ('cancelled_service_source_required',)
+    assert result['HISTORY'].unknown_reasons == ('historical_actual_service_source_required',)
+    assert result['BAD-ASSIGNMENT'].unknown_reasons == ('effective_service_assignment_unverified',)
+    assert result['NO-IDENTITY'].identity_status is None
+    assert result['NO-IDENTITY'].complete_service_hours == 80
+    assert len(connection.calls) == 1
+
+
+def test_effective_service_dates_bound_aliases_no_day_truncation_and_errors():
+    import pytest
+    from infrastructure.mysql.client_payments_query_repository import query_effective_service_dates_batch
+    connection = EffectiveDatesConnection(effective_dates_rows(count=365, service_days=365))
+    assert query_effective_service_dates_batch(connection, ()) == {} and not connection.calls
+    cases = ('normal', 'NORMAL', *(f'ABSENT-{i}' for i in range(98)))
+    result = query_effective_service_dates_batch(connection, cases)
+    assert tuple(result) == cases and result['normal'] == result['NORMAL']
+    assert result['normal'].case_no == 'NORMAL'
+    assert len(result['NORMAL'].effective_days) == 365
+    assert result['NORMAL'].complete_service_hours == 365 * 8
+    assert len(connection.calls) == 1 and connection.calls[0][1] == cases
+    with pytest.raises(ValueError, match='effective_service_dates_batch_too_large'):
+        query_effective_service_dates_batch(connection, (*cases, 'EXCESS'))
+    for invalid in ('', ' ', 'x' * 51, None):
+        with pytest.raises(ValueError, match='client_finance_case_not_found'):
+            query_effective_service_dates_batch(connection, (invalid,))
+    assert len(connection.calls) == 1
+    for changes, error in ((dict(generation_id=None), 'scheduling_effective_generation_invalid'),
+                           (dict(effective_generation_id=None), 'scheduling_generation_conflict')):
+        with pytest.raises(ValueError, match=error):
+            query_effective_service_dates_batch(EffectiveDatesConnection(effective_dates_rows(**changes)), ('NORMAL',))
+    failure = RuntimeError('source unavailable')
+    with pytest.raises(RuntimeError) as caught:
+        query_effective_service_dates_batch(EffectiveDatesConnection(error=failure), ('NORMAL',))
+    assert caught.value is failure

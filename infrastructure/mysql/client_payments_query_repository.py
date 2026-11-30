@@ -8,6 +8,7 @@ work.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Iterator, Mapping, Sequence
@@ -18,6 +19,7 @@ from subsystems.client_finance.client_payments_query import FinanceCaseCategory
 from subsystems.client_finance.case_accounting_query import (
     ClientAccountingItem, ClientAccountingTransaction, ClientCasePaymentTerms,
     ClientCollectionTermsSource, RecordedClientPaymentTerms,
+    ClientEffectiveServiceDay, ClientEffectiveServiceDatesSource,
     ClientZeroPaymentStageSource, confirm_normal_zero_payment_stages_batch,
 )
 
@@ -127,6 +129,97 @@ def query_recorded_collection_terms_batch(
                 int(row["aggregate_version"]) if row["aggregate_version"] is not None else None,
                 terms,
             )
+    return result
+
+
+def query_effective_service_dates_batch(
+    connection: Any, case_nos: Sequence[str],
+) -> dict[str, ClientEffectiveServiceDatesSource | None]:
+    """Read effective daily service facts for at most 100 requested cases.
+
+    One indexed read follows each case's effective generation without a day
+    limit or per-case helper. The caller owns the snapshot. Earlier commitment,
+    current confirmation and allowed planned fallbacks are deliberately unknown
+    here; raw dates cannot substitute for original financial attribution.
+    """
+    if len(case_nos) > 100:
+        raise ValueError("effective_service_dates_batch_too_large")
+    cases = tuple(dict.fromkeys(_case_no(case_no) for case_no in case_nos))
+    result: dict[str, ClientEffectiveServiceDatesSource | None] = {case_no: None for case_no in cases}
+    if not cases:
+        return result
+    requested_sql = " UNION ALL ".join(
+        "SELECT CONVERT(%s USING utf8mb4) COLLATE utf8mb4_unicode_ci AS requested_case_no"
+        for _ in cases
+    )
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT requested.requested_case_no,o.case_no,o.status,c.identity_status,"
+            "o.service_days,o.service_hours_per_day,aggregate.aggregate_version,"
+            "aggregate.generation_counter,aggregate.effective_generation_id,"
+            "g.id AS generation_id,g.generation_number,s.id AS schedule_id,"
+            "s.work_date,s.staff_id,s.assignment_id,s.service_hours_override,"
+            "a.id AS verified_assignment_id "
+            f"FROM ({requested_sql}) requested "
+            "JOIN orders o ON o.case_no=requested.requested_case_no "
+            "JOIN clients c ON c.case_no=o.case_no "
+            "LEFT JOIN scheduling_aggregates aggregate ON aggregate.case_no=o.case_no "
+            "LEFT JOIN scheduling_generations g ON g.id=aggregate.effective_generation_id "
+            "AND g.case_no=o.case_no AND g.status='effective' "
+            "LEFT JOIN staff_schedule s FORCE INDEX (uq_staff_schedule_effective_generation_day) "
+            "ON s.generation_id=g.id AND s.case_no=o.case_no AND s.effective_marker=1 AND s.is_work_day=1 "
+            "LEFT JOIN case_staff_assignments a ON a.id=s.assignment_id "
+            "AND a.case_no=o.case_no AND a.generation_id=g.id AND a.staff_id=s.staff_id "
+            "AND a.status NOT IN ('cancelled','replaced') "
+            "ORDER BY requested.requested_case_no,s.work_date,s.id", cases,
+        )
+        rows = cursor.fetchall()
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        grouped.setdefault(str(row['requested_case_no']), []).append(row)
+    for requested_case, case_rows in grouped.items():
+        row = case_rows[0]
+        pointer = row['effective_generation_id']
+        if pointer is not None and row['generation_id'] is None:
+            raise ValueError('scheduling_effective_generation_invalid')
+        if pointer is None and (int(row['aggregate_version'] or 0) != 0
+                                or int(row['generation_counter'] or 0) != 0):
+            raise ValueError('scheduling_generation_conflict')
+        days = tuple(ClientEffectiveServiceDay(
+            int(item['schedule_id']), item['work_date'], int(item['staff_id']),
+            int(item['assignment_id']) if item['assignment_id'] is not None else None,
+            item['verified_assignment_id'] is not None,
+            int(item['service_hours_override']) if item['service_hours_override'] is not None else None,
+        ) for item in case_rows if item['schedule_id'] is not None)
+        source = ClientEffectiveServiceDatesSource(
+            str(row['case_no']), str(row['status']), row['identity_status'],
+            int(row['service_days']) if row['service_days'] is not None else None,
+            Decimal(str(row['service_hours_per_day'])) if row['service_hours_per_day'] is not None else None,
+            int(row['aggregate_version']) if row['aggregate_version'] is not None else None,
+            int(row['generation_counter']) if row['generation_counter'] is not None else None,
+            int(pointer) if pointer is not None else None,
+            int(row['generation_number']) if row['generation_number'] is not None else None,
+            days, (),
+        )
+        unknown: list[str] = []
+        if source.status.startswith('歷史'):
+            unknown.append('historical_actual_service_source_required')
+        if source.status in ('訂單取消', '成立後未服務'):
+            unknown.append('cancelled_service_source_required')
+        hours = source.service_hours_per_day
+        if source.service_days is None or source.service_days <= 0 or hours is None or not hours.is_finite() or hours <= 0:
+            unknown.append('order_service_volume_missing')
+        elif source.observed_service_hours != Decimal(source.service_days) * hours:
+            unknown.append('effective_service_volume_incomplete')
+        if not days:
+            unknown.append('effective_service_dates_missing')
+            if source.allow_planned:
+                unknown.append('committed_confirmed_or_planned_dates_not_loaded')
+        if any(not day.assignment_verified for day in days):
+            unknown.append('effective_service_assignment_unverified')
+        if len({day.service_date for day in days}) != len(days):
+            unknown.append('effective_service_date_not_unique')
+        result[requested_case] = replace(source, unknown_reasons=tuple(unknown))
     return result
 
 
