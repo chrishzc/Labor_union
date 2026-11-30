@@ -387,7 +387,7 @@ class MySqlHistoricalServiceAccountingRepository:
                     if any(portion.settled_ntd is None for portion in portions):
                         raise ValueError("historical_attribution_source_payout_evidence_missing")
                     if item.staff_id in funded:
-                        raise ValueError("historical_attribution_funding_review_required")
+                        pending = tuple(dict.fromkeys((*pending, "historical_attribution_funding_review_required")))
                     funded.add(item.staff_id)
                     previous_funding.extend((item.staff_id, portion) for portion in portions)
             if funded and any(item.paid_net_amount.amount and item.staff_id not in funded for item in obligations):
@@ -432,8 +432,9 @@ class MySqlHistoricalServiceAccountingRepository:
                     "actual_end_date": facts.completed_on, "staff_payment_due_date": None,
                 }, 1)
                 if funding.due_date is None or funding.portions:
-                    raise ValueError("historical_attribution_funding_review_required")
-                source = replace(source, staff_payment_due_date=funding.due_date)
+                    pending = tuple(dict.fromkeys((*pending, "historical_attribution_funding_review_required")))
+                else:
+                    source = replace(source, staff_payment_due_date=funding.due_date)
             cursor.execute("SELECT total_actual_service_days FROM historical_service_day_projections WHERE case_no=%s" + suffix, (case_no,))
             projection = cursor.fetchone()
         return (facts, source, int(projection["total_actual_service_days"]) if projection else facts.contracted_service_days,

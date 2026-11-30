@@ -366,6 +366,8 @@ class HistoricalServiceAccountingWorkflow:
         facts, source, current_days, people, payable_versions, manual_amounts, previous_funding, pending = self._repository.load_attribution(
             intent.case_no, tuple(sorted(days)), for_update=lock,
         )
+        if "historical_attribution_funding_review_required" in pending and intent.service_dates_by_staff is None:
+            raise ValueError("historical_attribution_funding_review_required")
         schedule_facts = facts.formal_schedule
         if intent.service_dates_by_staff is None and schedule_facts and schedule_facts.current_dates:
             confirmed_days = {item.staff_id: len(item.service_dates) for item in schedule_facts.current_dates}

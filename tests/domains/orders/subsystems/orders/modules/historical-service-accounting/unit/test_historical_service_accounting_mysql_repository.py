@@ -475,6 +475,121 @@ def test_historical_formal_schedule_uses_only_selected_dates_and_rejects_duplica
         )))
 
 
+@pytest.mark.parametrize("duplicate_funding", [False, True])
+def test_formal_dates_continue_through_repository_funding_review(monkeypatch, duplicate_funding):
+    from types import SimpleNamespace
+    from infrastructure.mysql import historical_service_accounting_repository as mysql
+    from subsystems.payroll import historical_baseline_obligation_sync as baseline
+    from subsystems.payroll.terms_impact import (
+        CasePayrollPolicyTerms, ExistingStaffObligationTermsFact,
+        StaffObligationDirection, StaffObligationKind,
+    )
+
+    candidate, request = _candidate_and_request()
+    due_date = date(2026, 5, 15)
+    facts = replace(candidate.facts, contracted_service_days=5,
+        staff_payment_due_date=due_date if duplicate_funding else None,
+        formal_schedule=HistoricalFormalScheduleFacts(
+            date(2026, 4, 1), date(2026, 4, 20), ServiceTimeTerms(time(8), time(17), 0), 4, 3, (), (), True,
+        ))
+    obligation = ExistingStaffObligationTermsFact(
+        "original:19", 19, 3, StaffObligationKind.SERVICE_PAY, StaffObligationDirection.PAYABLE_TO_STAFF,
+        MoneyNTD(300), MoneyNTD(300), MoneyNTD(0), False, due_date,
+    )
+    obligations = (obligation, replace(obligation, obligation_identity="original:20")) if duplicate_funding else ()
+
+    class Cursor(_LoadCursor):
+        def execute(self, statement, parameters):
+            assert statement.lstrip().startswith("SELECT")
+            self.statements.append((statement, parameters))
+            self._one, self._all = None, ()
+            if "FROM staff WHERE" in statement:
+                self._all = ({"id": 3, "name": "月嫂甲"}, {"id": 4, "name": "月嫂乙"})
+            elif "FROM payroll_case_accounts" in statement:
+                self._one = {"aggregate_version": 4}
+            elif " AS entitlement " in statement:
+                self._one = {"entitlement": 300}
+            elif "FROM historical_service_day_projections" in statement:
+                self._one = {"total_actual_service_days": 5}
+
+    connection = _LoadConnection()
+    connection.cursor_instance = Cursor()
+    repository = MySqlHistoricalServiceAccountingRepository(connection)
+    monkeypatch.setattr(repository, "load", lambda case_no, *, for_update: facts)
+    monkeypatch.setattr(mysql, "select_current_assignments", lambda *args: ({"id": 19, "staff_id": 3},))
+    monkeypatch.setattr(mysql, "_select_staff_obligations", lambda *args: obligations)
+    monkeypatch.setattr(mysql, "_staff_obligation", lambda row: row)
+    monkeypatch.setattr(mysql, "_select_case_payroll_policy", lambda *args, **kwargs:
+        CasePayrollPolicyTerms("policy:1", PayrollPolicyKind.CITIZEN, MoneyNTD(300)))
+    monkeypatch.setattr(mysql, "query_staff_funding_portions", lambda *args, **kwargs:
+        (SimpleNamespace(settled_ntd=0),))
+    monkeypatch.setattr(baseline, "_funding_schedule", lambda *args:
+        baseline.HistoricalFundingSchedule(due_date=None))
+    validations = []
+    monkeypatch.setattr(repository, "validate_formal_schedule", lambda *args, **kwargs: validations.append(True))
+    intent = HistoricalAttributionIntent(facts.case_no, ((3, 3), (4, 2)), "逐人服務紀錄",
+        service_dates_by_staff=(
+            HistoricalStaffServiceDates(3, (date(2026, 4, 2), date(2026, 4, 4), date(2026, 4, 5))),
+            HistoricalStaffServiceDates(4, (date(2026, 4, 7), date(2026, 4, 9))),
+        ))
+    workflow = HistoricalServiceAccountingWorkflow(repository, lambda: None)
+    preview = workflow.preview_attribution(intent)
+    assert preview.accounting_pending == ("historical_attribution_funding_review_required",)
+    assert preview.formal_schedule is not None
+    assert preview.payroll is None
+    assert validations == [True]
+
+    from subsystems.orders.historical_service_accounting_workflow import (
+        HistoricalServiceAccountingReceipt, StoredHistoricalServiceAccountingReceipt,
+    )
+    stored = []
+    commits = []
+
+    def persist_attribution(intent, pending_preview, command, **kwargs):
+        assert pending_preview.formal_schedule == preview.formal_schedule
+        assert pending_preview.payroll is None
+        receipt = HistoricalServiceAccountingReceipt(facts.case_no, 1, 2, 4, 5,
+            pending_preview.comparison.client_finance.total_receivable.amount,
+            pending_preview.comparison.payroll.total_payable.amount, pending_preview.fingerprint,
+            accounting_pending=pending_preview.accounting_pending)
+        stored.append(StoredHistoricalServiceAccountingReceipt(command, receipt))
+        return receipt
+
+    class Unit:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def commit(self):
+            commits.append(True)
+
+    monkeypatch.setattr(mysql, "lock_staff_mutexes", lambda *args: None)
+    monkeypatch.setattr(repository, "lock_attribution_order", lambda case_no: None)
+    monkeypatch.setattr(repository, "lock_formal_schedule_for_apply", lambda case_no: None)
+    monkeypatch.setattr(repository, "find_receipt", lambda key: stored[0] if stored else None)
+    monkeypatch.setattr(repository, "persist_attribution", persist_attribution)
+    workflow = HistoricalServiceAccountingWorkflow(repository, Unit)
+    applied = workflow.apply_attribution(intent, preview.fingerprint, actor=request.actor, reason=request.reason,
+        key=request.idempotency_key, correlation=request.correlation_id)
+    replay = workflow.apply_attribution(intent, preview.fingerprint, actor=request.actor, reason=request.reason,
+        key=request.idempotency_key, correlation=request.correlation_id)
+    assert applied.accounting_pending == replay.accounting_pending == preview.accounting_pending
+    assert replay.replayed is True
+    assert len(stored) == len(commits) == 1
+    with pytest.raises(ValueError, match="^historical_attribution_funding_review_required$"):
+        workflow.preview_attribution(replace(intent, service_dates_by_staff=None))
+
+    if not duplicate_funding:
+        facts = replace(facts, staff_payment_due_date=due_date)
+        resolved = workflow.preview_attribution(intent)
+        assert resolved.accounting_pending == ()
+        assert resolved.payroll is not None
+        assert resolved.formal_schedule == preview.formal_schedule
+        assert resolved.fingerprint != preview.fingerprint
+
+
 @pytest.mark.parametrize("selected_staff", [3, 4])
 @pytest.mark.parametrize("with_baseline", [False, True])
 def test_partial_completed_facts_preview_keeps_unknown_sibling_and_dates_separate_from_days(selected_staff, with_baseline):
