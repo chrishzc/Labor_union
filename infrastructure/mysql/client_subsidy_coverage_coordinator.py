@@ -15,8 +15,10 @@ from domains.client_finance.subsidy_funded_settlement import (
 )
 from domains.finance_import.planning import SubsidyClientObligationSelection
 from infrastructure.mysql.client_subsidy_coverage_receipt_repository import (
+    CoverageReceiptLineage,
     CoverageReceiptPayload,
     CoverageReceiptTarget,
+    CoverageTargetProof,
     SubsidyCoverageReceiptConflict,
 )
 from infrastructure.mysql.client_subsidy_disbursement_facts import (
@@ -125,21 +127,27 @@ class MySqlSubsidyCoverageCoordinator:
             raise SubsidyCoverageRejected(plan.reason or "subsidy_coverage_not_ready")
         allocation_id = _positive_id(credit.payout_allocation_id)
         government_id = _positive_id(credit.government_member_id)
-        fingerprint = fingerprint_payload({
-            "review": request.preview_fingerprint.value,
-            "posting_reference": posting_reference,
-            "review_bank_row_id": bank_row_id,
-            "customer_receipts": credit.customer_receipt_ids,
-            "government_receipt_id": government_id,
-            "payout_allocation_id": allocation_id,
-            "target": asdict(target.target),
-        })
         try:
+            lineage = CoverageReceiptLineage(
+                case_no, tuple(_client_receipt_id(i) for i in credit.customer_receipt_ids),
+                request.preview_fingerprint.value,
+                (CoverageTargetProof(target.target.identity, target.target.current_event_id),),
+            )
+            fingerprint = fingerprint_payload({
+                "review": request.preview_fingerprint.value,
+                "posting_reference": posting_reference,
+                "review_bank_row_id": bank_row_id,
+                "customer_receipts": lineage.customer_receipt_ids,
+                "government_receipt_id": government_id,
+                "payout_allocation_id": allocation_id,
+                "target": asdict(target.target),
+            })
             apply_subsidy_obligation_balance(self._connection, PreparedCoverageWrite(
                 CoverageReceiptPayload(
                     case_no, allocation_id, government_id,
                     tuple(CoverageReceiptTarget(item.obligation_id, item.covered_ntd) for item in credit.targets),
                     request.actor.actor_id, request.reason,
+                    lineage=lineage,
                 ),
                 VerifiedCoverageSource(case_no, allocation_id, government_id, actual.allocated_ntd, "gross"),
                 target.account_version, fingerprint.value, (target.target,),
@@ -152,3 +160,9 @@ def _positive_id(value: str) -> int:
     if not re.fullmatch(r"[1-9][0-9]{0,18}", value) or int(value) > 2**63 - 1:
         raise SubsidyCoverageRejected("subsidy_coverage_source_identity_invalid")
     return int(value)
+
+
+def _client_receipt_id(value: str) -> int:
+    if not value.startswith("client:"):
+        raise SubsidyCoverageRejected("subsidy_coverage_customer_receipt_identity_invalid")
+    return _positive_id(value.removeprefix("client:"))

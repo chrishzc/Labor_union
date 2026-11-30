@@ -95,7 +95,7 @@ def _exercise(monkeypatch, *, bank_payout=_PAYOUT, locked_remaining=12000, injec
             assert connection is tx and tx.buffer == [("payout", 11985, 15)]
             tx.order.append("read_formal_facts")
             return coordinator.ClientFinanceCoverageFacts(
-                48000, 12000, CustomerCash(_CASE, ("customer-receipt:42",), 36000), "gross",
+                48000, 12000, CustomerCash(_CASE, ("client:42",), 36000), "gross",
             )
 
     def read_selected(cursor, case_no, bank_row_id):
@@ -136,6 +136,9 @@ def test_subsidy_coverage_coordinator_selects_one_formal_payout_and_replays(monk
     assert command.receipt.payout_allocation_id == 63
     assert command.receipt.government_period_receipt_id == 77
     assert command.receipt.targets == (coordinator.CoverageReceiptTarget(_TARGET, 12000),)
+    assert command.receipt.lineage == coordinator.CoverageReceiptLineage(
+        _CASE, (42,), _REQUEST.preview_fingerprint.value, (coordinator.CoverageTargetProof(_TARGET, 7),),
+    )
     assert command.targets[0].cash_ntd == 36000 and command.targets[0].nominal_ntd == 48000
     committed = tuple(tx.committed)
     assert workflow.apply(_REQUEST) == receipt

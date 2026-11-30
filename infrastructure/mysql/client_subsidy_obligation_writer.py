@@ -92,10 +92,19 @@ def apply_subsidy_obligation_balance(connection: Any, command: PreparedCoverageW
             return existing
         if int(account["aggregate_version"]) != expected:
             _reject("subsidy_coverage_account_stale")
+        lineage = receipt.lineage
+        if lineage is None:
+            raise SubsidyCoverageReceiptConflict("subsidy_coverage_source_lineage_required")
+        if not reversal and (
+            {p.obligation_identity: p.original_event_id for p in lineage.target_proofs}
+            != {identity: t.current_event_id for identity, t in targets.items()}
+        ):
+            _reject("subsidy_coverage_target_proof_mismatch")
         if reversal:
             original = repository.load(receipt.case_no, receipt.payout_allocation_id, lock=True)
             if (original is None or original.id != reversal.original_receipt_id
                     or original.payload.targets != receipt.targets
+                    or original.payload.lineage != receipt.lineage
                     or original.payload.government_period_receipt_id != receipt.government_period_receipt_id):
                 _reject("subsidy_coverage_reversal_lineage_mismatch")
 

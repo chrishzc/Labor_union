@@ -2833,9 +2833,14 @@ def test_historical_accounting_subsidy_coverage_receipts_keep_exact_lineage_and_
     from dataclasses import replace
 
     from infrastructure.mysql.client_subsidy_coverage_receipt_repository import (
+        CoverageReceiptLineage,
         CoverageReceiptPayload,
         CoverageReceiptReversal,
         CoverageReceiptTarget,
+        CoverageTargetProof,
+        _fingerprint,
+        _key,
+        _snapshot,
         MySqlClientSubsidyCoverageReceipts,
         SubsidyCoverageReceiptConflict,
     )
@@ -2845,22 +2850,75 @@ def test_historical_accounting_subsidy_coverage_receipts_keep_exact_lineage_and_
     for case in (case_no, other_case):
         seed_case(case)
 
+    connection = mysql_adapter.get_connection()
+    with connection.cursor() as cursor:
+        proofs = []
+        for stage in ("first", "second"):
+            identity = f"{case_no}:fixture:{stage}"
+            _historical_original_obligation(cursor, case_no, identity, amount=12000,
+                                            original_amount=48000, obligation_type=stage)
+            cursor.execute("SELECT current_event_id FROM client_obligations WHERE obligation_identity=%s", (identity,))
+            proofs.append(CoverageTargetProof(identity, cursor.fetchone()["current_event_id"]))
+        cash_ids = []
+        for n, case in enumerate((case_no, case_no, other_case)):
+            cursor.execute(
+                "INSERT INTO client_ledger_entries(case_no,entry_type,amount_ntd,occurred_on,"
+                "reconciliation_reference,idempotency_key,actor,reason) "
+                "VALUES(%s,'receipt',1000,'2025-12-20',%s,%s,'fixture','ordinary cash')",
+                (case, case + f":ref:{n}", case + f":cash:{n}"),
+            )
+            cash_ids.append(cursor.lastrowid)
+    lineage = CoverageReceiptLineage(case_no, tuple(cash_ids[:2]), "b" * 64, tuple(proofs))
     payload = CoverageReceiptPayload(
         case_no=case_no,
         payout_allocation_id=123,
         government_period_receipt_id=456,
-        targets=(CoverageReceiptTarget("fixture:second", 2000), CoverageReceiptTarget("fixture:first", 10000)),
+        targets=(CoverageReceiptTarget(proofs[1].obligation_identity, 2000),
+                 CoverageReceiptTarget(proofs[0].obligation_identity, 10000)),
         actor="fixture-operator",
         reason="fixture verified exact owner allocation",
+        lineage=lineage,
     )
     metadata = {"preview_fingerprint": "a" * 64, "resulting_account_version": 1}
-    connection = mysql_adapter.get_connection()
     try:
         adapter = MySqlClientSubsidyCoverageReceipts(connection)
         assert adapter.load(case_no, 123) is None
         original = adapter.record(payload, **metadata)
         assert adapter.load(case_no, 123) == original
-        assert adapter.record(replace(payload, targets=payload.targets[::-1]), **metadata) == original
+        assert adapter.record(replace(
+            payload, targets=payload.targets[::-1],
+            lineage=replace(lineage, customer_receipt_ids=lineage.customer_receipt_ids[::-1],
+                            target_proofs=lineage.target_proofs[::-1]),
+        ), **metadata) == original
+        with pytest.raises(SubsidyCoverageReceiptConflict, match="invalid_subsidy_coverage_source_lineage"):
+            replace(lineage, customer_receipt_ids=(cash_ids[0], cash_ids[0]))
+        with pytest.raises(SubsidyCoverageReceiptConflict, match="subsidy_coverage_customer_receipt_scope_mismatch"):
+            adapter.record(replace(payload, payout_allocation_id=127,
+                                   lineage=replace(lineage, customer_receipt_ids=(cash_ids[2],))), **metadata)
+        with pytest.raises(SubsidyCoverageReceiptConflict, match="subsidy_coverage_target_proof_scope_mismatch"):
+            adapter.record(replace(payload, payout_allocation_id=127, lineage=replace(lineage, target_proofs=(
+                replace(proofs[0], original_event_id=proofs[1].original_event_id + 999999), proofs[1],
+            ))), **metadata)
+        legacy = replace(payload, payout_allocation_id=125, lineage=None)
+        with pytest.raises(SubsidyCoverageReceiptConflict, match="subsidy_coverage_source_lineage_required"):
+            adapter.record(legacy, **metadata)
+        with connection.cursor() as cursor:
+            old_snapshot = _snapshot(legacy)
+            assert "lineage" not in old_snapshot and "subsidy_coverage_apply.v1" in old_snapshot
+            cursor.execute(
+                "INSERT INTO client_finance_apply_receipts "
+                "(idempotency_key, command_fingerprint, preview_fingerprint, case_no, "
+                "resulting_account_version, result_snapshot) VALUES (%s,%s,%s,%s,1,%s)",
+                (_key(case_no, 125, False), _fingerprint(old_snapshot), "a" * 64, case_no, old_snapshot),
+            )
+        old = adapter.load(case_no, 125)
+        assert old is not None and old.payload.lineage is None
+        assert adapter.record(legacy, **metadata) == old
+        with pytest.raises(SubsidyCoverageReceiptConflict, match="subsidy_coverage_source_lineage_required"):
+            adapter.record(
+                replace(legacy, reversal=CoverageReceiptReversal(old.id, "fixture:legacy:reversal")),
+                **metadata,
+            )
         assert adapter.load(other_case, 123) is None
         with pytest.raises(SubsidyCoverageReceiptConflict, match="subsidy_coverage_receipt_conflict"):
             adapter.record(replace(payload, government_period_receipt_id=457), **metadata)
@@ -2870,15 +2928,19 @@ def test_historical_accounting_subsidy_coverage_receipts_keep_exact_lineage_and_
         )
         reverse_meta = {**metadata, "resulting_account_version": 2}
         with pytest.raises(SubsidyCoverageReceiptConflict, match="subsidy_coverage_reversal_lineage_mismatch"):
-            adapter.record(replace(reversal, case_no=other_case), **reverse_meta)
+            adapter.record(replace(reversal, case_no=other_case,
+                                   lineage=replace(lineage, case_no=other_case)), **reverse_meta)
         with pytest.raises(SubsidyCoverageReceiptConflict, match="subsidy_coverage_reversal_lineage_mismatch"):
-            adapter.record(replace(reversal, targets=(CoverageReceiptTarget("fixture:first", 10000),)), **reverse_meta)
+            adapter.record(replace(reversal, targets=(CoverageReceiptTarget(proofs[0].obligation_identity, 10000),),
+                                   lineage=replace(lineage, target_proofs=(proofs[0],))), **reverse_meta)
+        with pytest.raises(SubsidyCoverageReceiptConflict, match="subsidy_coverage_reversal_lineage_mismatch"):
+            adapter.record(replace(reversal, lineage=None), **reverse_meta)
         reverse = adapter.record(reversal, **reverse_meta)
         assert adapter.load(case_no, 123, reversal=True) == reverse
         assert adapter.record(reversal, **reverse_meta) == reverse
         first_page = adapter.list_for_case(case_no, limit=1)
         assert first_page.receipts == (original,) and first_page.next_key == original.idempotency_key
-        assert adapter.list_for_case(case_no, after_key=first_page.next_key).receipts == (reverse,)
+        assert adapter.list_for_case(case_no, after_key=first_page.next_key).receipts == (reverse, old)
         assert adapter.list_for_case(other_case).receipts == ()
         with pytest.raises(SubsidyCoverageReceiptConflict, match="invalid_subsidy_coverage_page"):
             adapter.list_for_case(other_case, after_key=first_page.next_key)
@@ -2917,9 +2979,11 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
     from dataclasses import replace
 
     from infrastructure.mysql.client_subsidy_coverage_receipt_repository import (
+        CoverageReceiptLineage,
         CoverageReceiptPayload,
         CoverageReceiptReversal,
         CoverageReceiptTarget,
+        CoverageTargetProof,
         MySqlClientSubsidyCoverageReceipts,
         SubsidyCoverageReceiptConflict,
     )
@@ -2950,8 +3014,9 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
                            "occurred_on,reconciliation_reference,idempotency_key,actor,reason) "
                            "VALUES(%s,%s,'receipt',36000,'2025-12-20',%s,%s,'synthetic','original receipt')",
                            (case_no, bank, case_no + ":ref", case_no + ":cash"))
+            cash_id = cursor.lastrowid
             cursor.execute("INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,"
-                           "amount_ntd,allocation_ordinal) VALUES(%s,%s,36000,1)", (cursor.lastrowid, identity))
+                           "amount_ntd,allocation_ordinal) VALUES(%s,%s,36000,1)", (cash_id, identity))
         connection.commit()
 
         def snapshot():
@@ -2978,7 +3043,9 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
 
         source = VerifiedCoverageSource(case_no, 123, 456, 12000, "gross")
         payload = CoverageReceiptPayload(case_no, 123, 456, (CoverageReceiptTarget(identity, 12000),),
-                                         "synthetic", "verified exact test allocation")
+                                         "synthetic", "verified exact test allocation",
+                                         lineage=CoverageReceiptLineage(case_no, (cash_id,), "c" * 64,
+                                                                        (CoverageTargetProof(identity, event_id),)))
         target = PreparedCoverageTarget(identity, 48000, 36000, 0, 12000, event_id)
         command = PreparedCoverageWrite(payload, source, 0, "a" * 64, (target,))
         original = snapshot()
