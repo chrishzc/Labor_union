@@ -3745,6 +3745,20 @@ def test_historical_accounting_recorded_collection_terms_batch_single_source_par
             cursor.executemany("INSERT INTO orders(case_no,client_id,status) "
                                "SELECT case_no,id,'洽談中' FROM clients WHERE case_no=%s", [(case_no,) for case_no in unrelated])
             cursor.executemany('INSERT INTO client_finance_accounts(case_no) VALUES(%s)', [(case_no,) for case_no in unrelated])
+            cursor.executemany(
+                'INSERT INTO client_payment_terms_events(case_no,policy_version,client_hourly_rate_ntd,'
+                'deposit_service_days,deposit_due_date,first_payment_due_date,expected_account_version,'
+                'source_event_identity,idempotency_key,actor,reason) '
+                "VALUES(%s,'unrelated',300,5,'2026-09-01','2026-10-01',0,%s,%s,'synthetic','unrelated root')",
+                [(case_no, case_no + ':terms', case_no + ':terms') for case_no in unrelated],
+            )
+            cursor.execute(
+                'INSERT INTO client_payment_terms(case_no,policy_version,client_hourly_rate_ntd,'
+                'deposit_service_days,deposit_due_date,first_payment_due_date,current_event_id) '
+                'SELECT case_no,policy_version,client_hourly_rate_ntd,deposit_service_days,'
+                'deposit_due_date,first_payment_due_date,id FROM client_payment_terms_events '
+                "WHERE case_no LIKE '466TERMSOTHER%%'",
+            )
         connection.commit()
 
         class RecordingConnection:
@@ -3848,7 +3862,8 @@ def test_historical_accounting_recorded_collection_terms_batch_single_source_par
         hundred = (normal, *unrelated[:99])
         result = query_recorded_collection_terms_batch(recording, hundred)
         assert tuple(result) == hundred and all(value is not None for value in result.values())
-        assert result[unrelated[0]].recorded_terms is None
+        assert result[unrelated[0]].recorded_terms.policy_version == 'unrelated'
+        assert result[unrelated[0]].recorded_terms.current_event_present
         assert len(recording.calls[-1][1]) == 100
         assert query_recorded_collection_terms_batch(recording, ()) == {}
         with pytest.raises(ValueError, match='collection_terms_batch_too_large'):
