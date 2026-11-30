@@ -43,6 +43,8 @@
 
   - **少付邊界例**：已確認原應付為 NT$10,000。若實付 NT$9,900，符合正式配對條件時，以 NT$100 手續費結清。若實付 NT$9,899，不能以手續費結清；經辦選「付款不足，先核銷實付」後，原義務只核銷 NT$9,899，保留 NT$101 待付，無須另建應付單。
 
+- **台新月嫂補助出款交接**：Staff Payables 以原核銷與沖正提供同案流水、正式受款人及有效分配給 [三方案正式判定](22A_案件帳務三方案與補助流向正式規格.md#scheme-classification)。符合交接時由同一 outer UoW 呼叫 [Client Finance 補助代付](04_Client_Finance_Domain.md#client-subsidy-funded-settlement)，不另扣應付或再發匯款。永豐自備款分期的人工方案選項不充作 P台 結算證明。
+
 ### 2.4 超額付款與追償（`staff_overpayment_recovery`）
 
 - 更正將有效應付降為 0 元時，應付投影仍以原義務身分計算差額 `有效應付 − 淨實付`。淨實付大於 0 時，負差額列為 `anomaly`，按原出款來源建立獨立追償。淨實付為 0 時顯示 `completed`。原義務、出款及核銷保留。
@@ -56,6 +58,8 @@
 - **Legacy Exit**：停止所有 `staff_monthly_settlements*` runtime writer；legacy payment route 固定 `410 Gone`；adjustment 與 `finance_import_dispatch` 嚴禁寫入月結表或 `staff_actual_transfers`。
 
 ## 3. 核心流程：Client Refund
+
+<a id="client-refund-purpose"></a>
 
 ### 3.1 責任分離與 `refund`／`subsidy_return` 排他
 
