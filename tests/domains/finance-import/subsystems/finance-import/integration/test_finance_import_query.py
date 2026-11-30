@@ -1245,6 +1245,9 @@ def test_bank_candidate_amounts_keep_the_exact_person_purpose_and_bank_scope():
                     "requires_split": False,
                     "funding_not_held": True,
                     "confirmation_kind": None,
+                    "obligation_status": "open",
+                    "has_historical_confirmation": False,
+                    "projected_staff_id": None,
                     "amount_snapshot_ntd": None,
                 }
                 return [
@@ -1253,11 +1256,13 @@ def test_bank_candidate_amounts_keep_the_exact_person_purpose_and_bank_scope():
                      "net_paid_ntd": 11000, "balance_ntd": 0, "payout_status": "completed"},
                     {**baseline, "person_id": 9, "obligation_identity": "O3", "has_installments": True},
                     {**baseline, "person_id": 10, "obligation_identity": "O4", "requires_split": True},
+                    {**baseline, "person_id": 12, "obligation_identity": "O5", "obligation_status": "cancelled"},
+                    {**baseline, "person_id": 13, "obligation_identity": "O6", "has_historical_confirmation": True},
                 ]
             if "FROM client_obligations o" in sql:
                 return [
-                    {"case_no": "A", "person_id": 7, "obligation_type": "refund", "amount_due_ntd": 3800},
-                    {"case_no": "A", "person_id": 7, "obligation_type": "subsidy_return", "amount_due_ntd": 10000},
+                    {"case_no": "A", "person_id": 7, "obligation_type": "refund", "amount_due_ntd": 3800, "obligation_status": "open"},
+                    {"case_no": "A", "person_id": 7, "obligation_type": "subsidy_return", "amount_due_ntd": 10000, "obligation_status": "open"},
                 ]
             if "FROM staff_obligation_installments" in sql:
                 return [
@@ -1272,7 +1277,7 @@ def test_bank_candidate_amounts_keep_the_exact_person_purpose_and_bank_scope():
         return {"case_no": "A", "person_id": person_id, "purpose": purpose}
 
     items = [
-        {"bank": "sinopac", "pairing_candidates": (candidate(7), candidate(8), candidate(9), candidate(10), candidate(11)),
+        {"bank": "sinopac", "pairing_candidates": (candidate(7), candidate(8), candidate(9), candidate(10), candidate(11), candidate(12), candidate(13)),
          "purpose_review": {"classification_version": 4, "candidates": (
              candidate(7, "client_refund"), candidate(7, "client_subsidy_return"), candidate(7),
          )}},
@@ -1287,7 +1292,7 @@ def test_bank_candidate_amounts_keep_the_exact_person_purpose_and_bank_scope():
 
     _add_pairing_amounts(cursor, items, load_amounts)
     assert observed_scopes == [(
-        *(BankPairingAmountScope("A", "staff_salary", person, "sinopac") for person in range(7, 12)),
+        *(BankPairingAmountScope("A", "staff_salary", person, "sinopac") for person in range(7, 14)),
         BankPairingAmountScope("A", "client_refund", 7, "sinopac"),
         BankPairingAmountScope("A", "client_subsidy_return", 7, "sinopac"),
         BankPairingAmountScope("A", "staff_salary", 9, "taishin"),
@@ -1295,6 +1300,7 @@ def test_bank_candidate_amounts_keep_the_exact_person_purpose_and_bank_scope():
     assert [item["outstanding_amount"] for item in items[0]["pairing_candidates"]] == [
         {"status": "known", "amount_ntd": 8000}, {"status": "known", "amount_ntd": 0},
         {"status": "known", "amount_ntd": 2000}, {"status": "unknown"}, {"status": "not_established"},
+        {"status": "unknown"}, {"status": "unknown"},
     ]
     assert items[0]["purpose_review"]["classification_version"] == 4
     assert [item["outstanding_amount"] for item in items[0]["purpose_review"]["candidates"]] == [
@@ -1302,9 +1308,9 @@ def test_bank_candidate_amounts_keep_the_exact_person_purpose_and_bank_scope():
         {"status": "known", "amount_ntd": 8000},
     ]
     assert items[1]["pairing_candidates"][0]["outstanding_amount"] == {"status": "known", "amount_ntd": 6000}
-    assert [item["person_id"] for item in items[0]["pairing_candidates"]] == [7, 8, 9, 10, 11]
+    assert [item["person_id"] for item in items[0]["pairing_candidates"]] == [7, 8, 9, 10, 11, 12, 13]
     assert len(cursor.calls) == 4
     assert all(sql.startswith("SELECT ") and "FOR UPDATE" not in sql for sql, _ in cursor.calls)
-    assert cursor.calls[0][1] == ("A", 7, "A", 8, "A", 9, "A", 10, "A", 11)
+    assert cursor.calls[0][1] == ("A", 7, "A", 8, "A", 9, "A", 10, "A", 11, "A", 12, "A", 13)
     assert cursor.calls[1][1] == ("A", 7)
     assert cursor.calls[2][1] == cursor.calls[3][1] == ("O3",)

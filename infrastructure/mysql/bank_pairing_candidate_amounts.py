@@ -21,21 +21,24 @@ def load_bank_pairing_candidate_amounts(cursor, scopes: tuple[BankPairingAmountS
     staff_rows = _staff_rows(cursor, staff)
     client_rows = _client_rows(cursor, clients)
     installments, settlements = _funding_rows(cursor, tuple(
-        str(row["obligation_identity"]) for rows in staff_rows.values() for row in rows if row["has_installments"]
+        str(row["obligation_identity"]) for rows in staff_rows.values() for row in rows if row["obligation_status"] != "cancelled" and row["has_installments"]
     ))
     result = {}
     for scope in scopes:
         key = (scope.case_no, scope.person_id)
         if scope.purpose == "staff_salary":
             funding = {"sinopac": "client", "taishin": "subsidy"}.get(scope.bank)
+            rows = staff_rows.get(key, ())
             result[scope] = _summary([
-                _staff_remaining(row, funding, installments, settlements) for row in staff_rows.get(key, ())
-            ])
+                _staff_remaining(row, funding, installments, settlements) for row in rows
+                if row["obligation_status"] != "cancelled"
+            ], previously_established=bool(rows))
         else:
             kinds = {"subsidy_return"} if scope.purpose == "client_subsidy_return" else {"refund", "adjustment"}
+            rows = [row for row in client_rows.get(key, ()) if row["obligation_type"] in kinds]
             result[scope] = _summary([
-                int(row["amount_due_ntd"]) for row in client_rows.get(key, ()) if row["obligation_type"] in kinds
-            ])
+                int(row["amount_due_ntd"]) for row in rows if row["obligation_status"] != "cancelled"
+            ], previously_established=bool(rows))
     return result
 
 
@@ -49,9 +52,11 @@ def _staff_rows(cursor, keys):
     result = defaultdict(list)
     for placeholders, params in _scope_batches(keys):
         cursor.execute(
-            "SELECT o.case_no,o.staff_id AS person_id,o.obligation_identity,"
+            "SELECT o.case_no,o.staff_id AS person_id,o.obligation_identity,o.status AS obligation_status,"
             + effective_staff_obligation_amount("o") + " AS total_ntd,"
-            "p.net_paid_ntd,p.balance_ntd,p.status AS payout_status,h.confirmation_kind,h.amount_snapshot_ntd,"
+            "p.staff_id AS projected_staff_id,p.net_paid_ntd,p.balance_ntd,p.status AS payout_status,"
+            "h.confirmation_kind,h.amount_snapshot_ntd,"
+            "EXISTS(SELECT 1 FROM historical_staff_payout_projections hp WHERE hp.obligation_identity=o.obligation_identity) AS has_historical_confirmation,"
             "EXISTS(SELECT 1 FROM staff_payout_obligation_links l WHERE l.obligation_identity=o.obligation_identity) AS has_links,"
             "EXISTS(SELECT 1 FROM staff_obligation_installments i WHERE i.obligation_identity=o.obligation_identity) AS has_installments,"
             "COALESCE((SELECT plan.scheme FROM finance_case_subsidy_plan_events plan WHERE plan.case_no=o.case_no "
@@ -61,7 +66,7 @@ def _staff_rows(cursor, keys):
             "LEFT JOIN historical_staff_payout_projections h ON h.obligation_identity=o.obligation_identity "
             "AND h.amount_snapshot_ntd=" + effective_staff_obligation_amount("o")
             + " AND h.obligation_payroll_version=o.payroll_version "
-            "WHERE o.direction='payable_to_staff' AND o.obligation_kind='service_pay' AND o.status<>'cancelled' "
+            "WHERE o.direction='payable_to_staff' AND o.obligation_kind='service_pay' "
             "AND " + selectable_staff_obligation("o")
             + f" AND (o.case_no,o.staff_id) IN ({placeholders})",
             params,
@@ -75,9 +80,9 @@ def _client_rows(cursor, keys):
     result = defaultdict(list)
     for placeholders, params in _scope_batches(keys):
         cursor.execute(
-            "SELECT o.case_no,orders.client_id AS person_id,o.obligation_type,o.amount_due_ntd "
+            "SELECT o.case_no,orders.client_id AS person_id,o.obligation_type,o.amount_due_ntd,o.status AS obligation_status "
             "FROM client_obligations o JOIN orders ON orders.case_no=o.case_no "
-            "WHERE o.direction='payable_to_client' AND o.status IN ('open','settled') "
+            "WHERE o.direction='payable_to_client' "
             "AND o.obligation_type IN ('refund','adjustment','subsidy_return') "
             + f"AND (o.case_no,orders.client_id) IN ({placeholders})",
             params,
@@ -116,7 +121,9 @@ def _funding_rows(cursor, identities):
 
 def _staff_remaining(row, funding, installments, settlements) -> int | None:
     if (funding is None or not row["funding_not_held"] or row["payout_status"] in {"anomaly", "recovery_required"}
-            or (row["has_links"] and row["net_paid_ntd"] is None)):
+            or (row["has_links"] and row["net_paid_ntd"] is None)
+            or (row["projected_staff_id"] is not None and row["projected_staff_id"] != row["person_id"])
+            or (row["has_historical_confirmation"] and row["confirmation_kind"] is None)):
         return None
     total = int(row["total_ntd"])
     paid = int(row["net_paid_ntd"] or 0)
@@ -149,9 +156,9 @@ def _staff_remaining(row, funding, installments, settlements) -> int | None:
     return next((part.remaining_ntd for part in portions if part.funding_kind == funding), 0)
 
 
-def _summary(values):
+def _summary(values, *, previously_established):
     if not values:
-        return {"status": "not_established"}
+        return {"status": "unknown" if previously_established else "not_established"}
     if any(value is None for value in values):
         return {"status": "unknown"}
     positive = [value for value in values if value is not None and value > 0]
