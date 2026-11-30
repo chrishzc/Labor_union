@@ -56,11 +56,26 @@ jobs:
       - name: Install declared test dependencies
         id: dependencies
         run: python -m pip install -r requirements.txt pytest httpx2==2.10.0 ruff pyright
-      - name: Generate compact fresh schema from canonical artifacts on isolated MySQL
+      - name: Verify BeClass fresh table against canonical isolated MySQL generation
         run: |
           python - <<'PYTHON'
-          from scripts.compact_fresh_schema import build_compact_baseline
-          build_compact_baseline(dict(host='127.0.0.1', port=3307, user='root', password='', charset='utf8mb4'))
+          from pathlib import Path
+          import re
+          from scripts.compact_fresh_schema import build_compact_baseline, load_compact_plan, SQL_PATH
+          directory = Path('scratch/historical-birth-lookup')
+          directory.mkdir(parents=True, exist_ok=True)
+          canonical = directory / 'canonical-fresh.sql'
+          build_compact_baseline(
+              dict(host='127.0.0.1', port=3307, user='root', password='', charset='utf8mb4'),
+              sql_path=canonical, manifest_path=directory / 'canonical-fresh.json')
+          pattern = r'^CREATE TABLE `beclass_records` \(.*?^\) ENGINE=.*?;'
+          # Scope is one generated table; do not refresh unrelated schema or system seeds.
+          def table(path):
+              match = re.search(pattern, path.read_text(encoding='utf-8'), re.M | re.S)
+              assert match, path
+              return match[0]
+          assert table(canonical) == table(SQL_PATH)
+          load_compact_plan()
           PYTHON
       - name: Verify historical funding and original payment contracts
         run: >-
@@ -96,6 +111,17 @@ jobs:
         run: |
           python -m pytest -vv -s tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_pricing_mysql.py -k historical_accounting
           python -m pytest -vv tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py
+      - name: Archive generated compact schema and birth lookup evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: historical-birth-lookup-${{ github.run_id }}
+          path: |
+            db/fresh_schema/labor_union_fresh_current.sql
+            db/fresh_schema/labor_union_fresh_current.json
+            scratch/historical-birth-lookup/
+          if-no-files-found: error
+
       - name: Verify historical completion writes payroll with unknown funding
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: |
@@ -328,16 +354,6 @@ jobs:
           python scripts/validate_spec_hygiene.py --path .arch-map/requirements/22_銀行流水匯入與帳務異常處理正式規格.md
           git diff --check ${{ github.event.pull_request.base.sha || 'HEAD^' }} HEAD
 
-      - name: Archive generated compact schema and birth lookup evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: historical-birth-lookup-${{ github.run_id }}
-          path: |
-            db/fresh_schema/labor_union_fresh_current.sql
-            db/fresh_schema/labor_union_fresh_current.json
-            scratch/historical-birth-lookup/
-          if-no-files-found: error
 
   frontend:
     name: Historical accounting React

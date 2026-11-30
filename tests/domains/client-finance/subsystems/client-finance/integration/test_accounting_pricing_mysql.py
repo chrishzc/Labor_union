@@ -3521,9 +3521,10 @@ def test_historical_accounting_birth_lookup_limits_index_input_and_unique_payloa
             bound = policy()
             bound['identities'][0]['client']['excess'] = 400
             bound['twins_client']['excess'] = 420
-            cursor.execute("INSERT INTO accounting_pricing_policies(effective_on,policy_json,actor,reason,created_at_utc) "
-                           "VALUES('1990-01-01',%s,'synthetic','bounded birth work',UTC_TIMESTAMP(6))", (json.dumps(bound),))
-            policy_id = cursor.lastrowid
+            cursor.execute('SELECT COALESCE(MAX(id),0)+1 AS id FROM accounting_pricing_policies')
+            policy_id = cursor.fetchone()['id']
+            cursor.execute("INSERT INTO accounting_pricing_policies(id,effective_on,policy_json,actor,reason,created_at_utc) "
+                           "VALUES(%s,'1990-01-01',%s,'synthetic','bounded birth work',UTC_TIMESTAMP(6))", (policy_id, json.dumps(bound)))
             for case_no in cases.values():
                 cursor.execute('UPDATE orders SET pricing_policy_id=%s,floor_fee=100 WHERE case_no=%s', (policy_id, case_no))
             cursor.executemany(
@@ -3556,7 +3557,13 @@ def test_historical_accounting_birth_lookup_limits_index_input_and_unique_payloa
         assert {name: result[case_no].total_ntd for name, case_no in cases.items()} == expected
         assert all(row.status == 'historical' for row in result.values())
         birth_sql, birth_params = counted.statements[-1]
-        _birth_explain_evidence(connection, birth_sql, birth_params, f'mixed-{same_case_count}')
+        mixed_plan = _birth_explain_evidence(connection, birth_sql, birth_params, f'mixed-{same_case_count}')
+        source = [line for line in mixed_plan.splitlines()
+                  if 'Covering index lookup on source_record using idx_beclass_bound_case' in line]
+        assert len(source) == 1 and _birth_plan_metrics(source[0]) == (1, 3), mixed_plan
+        for alias in ('payload_record', 'payload_correction'):
+            reads = [line for line in mixed_plan.splitlines() if f'index lookup on {alias} using PRIMARY' in line]
+            assert len(reads) == 1 and _birth_plan_metrics(reads[0]) == (1, 1), mixed_plan
         for name, count in (('ambiguous', same_case_count), ('corrected', 1), ('empty', 0)):
             single = _HistoricalTotalReadConnection(connection)
             repository.query_historical_case_pricing_totals(single, (cases[name],))
@@ -3635,7 +3642,7 @@ def test_historical_accounting_birth_lookup_fresh_and_preserved_migration_rerun_
         migration.apply_schema(config, source, candidate, plan_path, operation, mysql_container=container)
         assert migration.verify_candidate(config, source, candidate, operation)['status'] == 'verified'
         first = migration.read_receipt(operation)
-        applied = [step for step in first['schema_steps'] if step['part'] == artifact and step['status'] == 'applied']
+        applied = [step for step in first['schema_steps'] if step['part'] == artifact and step['index'] == 1 and step['status'] == 'exact']
         assert len(applied) == 1
         migration.apply_schema(config, source, candidate, plan_path, operation, mysql_container=container)
         assert migration.verify_candidate(config, source, candidate, operation)['status'] == 'verified'

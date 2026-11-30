@@ -203,3 +203,36 @@ def test_historical_total_batch_100_cases_has_bounded_reads_and_propagates_db_fa
     assert all(len(params) <= 100 for _, params in connection.statements)
     with pytest.raises(RuntimeError, match='database_unavailable'):
         query_historical_case_pricing_totals(_Connection(error=RuntimeError('database_unavailable')), ('H',))
+
+
+def test_historical_birth_index_release_uses_minimal_exact_nonunique_contract():
+    import hashlib
+    import json
+    from pathlib import Path
+    from scripts import migrate_preserved_database_additive_schema as migration
+    from shared_kernel.migration_release import load_migration_release_manifest
+
+    root = Path(__file__).resolve().parents[7]
+    manifest_path = root / 'db/migration_releases/labor_union_2026_11_30_beclass_bound_case_lookup_v1.json'
+    manifest = load_migration_release_manifest(manifest_path, root)
+    raw = json.loads(manifest_path.read_text(encoding='utf-8'))
+    artifact = raw['artifacts'][0]
+    assert artifact['data_effect'] == 'schema_only' and raw['backfills'] == []
+    assert hashlib.sha256((root / artifact['relative_path']).read_bytes()).hexdigest() == artifact['sha256']
+    descriptor = manifest.owned_object_descriptors(root)[artifact['name']]
+    canonical = migration._canonical_artifact_descriptor(artifact['name'])
+    assert descriptor['indexes'] == canonical['indexes'] == {
+        ('beclass_records', 'idx_beclass_bound_case'): {'non_unique': 1, 'columns': ('bound_case_no',)},
+    }
+    assert not descriptor['tables'] and not descriptor['parent_columns']
+    snapshot = {'columns': [], 'indexes': [], 'constraints': [], 'key_columns': [],
+                'foreign_keys': [], 'triggers': [], 'views': []}
+    state = lambda: migration.local_additive_descriptor_state(snapshot, canonical, artifact['name'])
+    assert state() == 'absent'
+    snapshot['indexes'] = [{'table_name': 'beclass_records', 'index_name': 'idx_beclass_bound_case',
+                            'non_unique': 1, 'columns': 'bound_case_no'}]
+    assert state() == 'exact'
+    snapshot['indexes'][0]['non_unique'] = 0
+    assert state() == 'drift'
+    snapshot['indexes'][0].update(non_unique=1, columns='client_id,bound_case_no')
+    assert state() == 'drift'
