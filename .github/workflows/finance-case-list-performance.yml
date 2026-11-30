@@ -49,6 +49,7 @@ jobs:
         with:
           ref: ${{ env.REVIEWED_SHA }}
           path: .finance-reviewed-checkout
+          fetch-depth: 0
           persist-credentials: false
       - name: Import the pinned negative-control tree
         if: steps.reviewed.outputs.missing == 'true'
