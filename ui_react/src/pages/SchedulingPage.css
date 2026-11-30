@@ -1192,12 +1192,6 @@
   color: #991b1b;
 }
 
-.span-free {
-  background: #fff7ed;
-  border: 1.5px dashed #f97316;
-  color: #c2410c;
-}
-
 .span-unavailable {
   background: #f3f4f6;
   border: 1.5px dashed #9ca3af;
@@ -1207,13 +1201,23 @@
 .span-deposit-conflict {
   background: repeating-linear-gradient(
     -45deg,
-    #ffedd5,
-    #ffedd5 8px,
-    #fed7aa 8px,
-    #fed7aa 16px
+    #fef3c7,
+    #fef3c7 8px,
+    #fde68a 8px,
+    #fde68a 16px
   );
-  border: 1.5px dashed #ea580c;
-  color: #9a3412;
+  border: 1.5px dashed #d97706;
+  color: #78350f;
+}
+
+.span-case-demand,
+.span-case-impact {
+  box-sizing: border-box;
+  padding-inline: 0;
+}
+
+.span-case-demand {
+  text-indent: 4px;
 }
 
 .gantt-raw-day-dots {

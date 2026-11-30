@@ -1,8 +1,37 @@
 """MySQL facts shared by Scheduling availability and the locked generation writer."""
 
+from collections.abc import Sequence
+from datetime import date
+from typing import TypedDict, cast
+
+from pymysql.cursors import DictCursor
+
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.scheduling.assignment_plan import StaffOccupancyFact
 from infrastructure.mysql.order_terms_read_model import read_service_time_terms
+
+
+FORMAL_SHIFT_SOURCE_JOINS = (
+    "LEFT JOIN scheduling_generations g ON g.id=s.generation_id "
+    "LEFT JOIN scheduling_aggregates sa ON sa.case_no=a.case_no "
+)
+FORMAL_SHIFT_SOURCE_CONFIRMED_SQL = (
+    "COALESCE(o.case_no IS NOT NULL AND s.case_no=a.case_no AND a.staff_id=s.staff_id "
+    "AND a.generation_id=g.id AND g.case_no=a.case_no "
+    "AND g.status='effective' AND g.effective_marker=1 "
+    "AND sa.effective_generation_id=g.id,0)"
+)
+
+
+class _EffectiveOccupancyRow(TypedDict):
+    source_id: int
+    staff_id: int
+    occupancy_date: date
+    case_no: str
+    actual_start_date: date | None
+    service_hours_override: int | None
+    source_confirmed: int
+    generation_id: int | None
 
 
 def _lock_suffix(lock):
@@ -19,19 +48,16 @@ def load_case_service_time(cursor, case_no, *, lock):
     return read_service_time_terms(row) if row is not None else None
 
 
-def load_case_actual_start_date(cursor, case_no, *, lock):
-    cursor.execute(
-        "SELECT actual_start_date FROM orders WHERE case_no=%s" + _lock_suffix(lock),
-        (case_no,),
-    )
-    row = cursor.fetchone()
-    return row.get("actual_start_date") if row else None
-
-
-def load_occupancy_snapshot(cursor, staff_ids, case_no, *, lock, actual_start_date=None):
+def load_occupancy_snapshot(
+    cursor: DictCursor,
+    staff_ids: tuple[int, ...],
+    case_no: str,
+    *,
+    lock: bool,
+    actual_start_date: date | None = None,
+) -> tuple[tuple[StaffOccupancyFact, ...], tuple[int, ...]]:
     if not staff_ids:
         return (), ()
-    current_actual = actual_start_date or load_case_actual_start_date(cursor, case_no, lock=lock)
     schedules = _effective_occupancy_rows(cursor, staff_ids, lock)
     waiting = _waiting_lock_rows(cursor, staff_ids, lock)
     facts = tuple(
@@ -39,17 +65,19 @@ def load_occupancy_snapshot(cursor, staff_ids, case_no, *, lock, actual_start_da
             int(row["staff_id"]), row["occupancy_date"], str(row["case_no"]),
             None if row.get("service_hours_override") is not None else read_service_time_terms(row),
             actual_start_date=row.get("actual_start_date"),
-            reservation_only=bool(row.get("owner_case_no")) and not (current_actual and row.get("actual_start_date")),
             coordinated=row.get("service_hours_override") is not None,
+            source_confirmed=bool(row.get("source_confirmed")),
+            generation_id=row.get("generation_id"),
+            service_hours_override=row.get("service_hours_override"),
         )
         for row in schedules
     ) + tuple(
         StaffOccupancyFact(int(row["staff_id"]), row["occupancy_date"], str(row["case_no"]), read_service_time_terms(row),
                            reservation_only=True)
         for row in waiting
-    ) + _unavailability_occupancy(cursor, staff_ids, lock) + _legacy_assignment_occupancy(cursor, staff_ids, lock, current_actual)
+    ) + _unavailability_occupancy(cursor, staff_ids, lock) + _legacy_assignment_occupancy(cursor, staff_ids, lock)
     facts += tuple(
-        historical_reservation_occupancy(row, current_actual)
+        historical_reservation_occupancy(row)
         for row in load_historical_reservation_rows(cursor, staff_ids=staff_ids, lock=lock)
     )
     lock_ids = tuple(sorted({int(row["lock_id"]) for row in waiting if str(row["case_no"]) == case_no}))
@@ -106,40 +134,47 @@ def load_historical_reservation_rows(cursor, *, staff_ids=None, window_start=Non
     return tuple({(row["case_no"], row["staff_id"]): row for row in rows}.values())
 
 
-def historical_reservation_occupancy(row, current_actual=None):
+def historical_reservation_occupancy(row):
     terms = read_service_time_terms(row)
     return StaffOccupancyFact(
         int(row["staff_id"]), row["start_date"], str(row["case_no"]),
         service_time=terms, all_day=terms is None, block_end=row["end_date"],
         actual_start_date=row.get("actual_start_date"),
-        reservation_only=not (current_actual and row.get("actual_start_date")),
+        reservation_only=True,
     )
 
 
-def _effective_occupancy_rows(cursor, staff_ids, lock):
+def _effective_occupancy_rows(
+    cursor: DictCursor, staff_ids: tuple[int, ...], lock: bool,
+) -> tuple[_EffectiveOccupancyRow, ...]:
     placeholders = ",".join("%s" for _ in staff_ids)
-    cursor.execute(
-        "SELECT s.id AS source_id,s.staff_id,s.work_date AS occupancy_date,s.service_hours_override,"
-        "COALESCE(a.case_no,'legacy_schedule') AS case_no,"
-        "o.case_no AS owner_case_no,o.actual_start_date,o.service_start_time,o.service_end_time,o.service_end_day_offset "
-        "FROM staff_schedule s "
-        "LEFT JOIN scheduling_generations g ON g.id=s.generation_id "
-        "LEFT JOIN case_staff_assignments a ON a.id=s.assignment_id "
-        "LEFT JOIN orders o ON o.case_no=a.case_no "
-        f"WHERE s.staff_id IN ({placeholders}) AND s.effective_marker=1 AND s.is_work_day=1 "
-        "AND (s.generation_id IS NULL OR g.effective_marker=1) "
-        "AND (a.id IS NULL OR a.status NOT IN ('cancelled','replaced','completed')) "
-        "ORDER BY s.staff_id,s.work_date,s.id" + _lock_suffix(lock),
-        staff_ids,
+    fields = (
+        "SELECT s.id AS source_id,s.staff_id,s.work_date AS occupancy_date,s.service_hours_override,s.generation_id,"
+        "COALESCE(s.case_no,a.case_no,'legacy_schedule') AS case_no,"
+        "o.actual_start_date,o.service_start_time,o.service_end_time,o.service_end_day_offset,"
+        f"{FORMAL_SHIFT_SOURCE_CONFIRMED_SQL} AS source_confirmed "
     )
-    return tuple(cursor.fetchall())
+    active = (
+        fields
+        + "FROM staff_schedule s "
+        "LEFT JOIN case_staff_assignments a ON a.id=s.assignment_id "
+        "AND a.case_no=s.case_no AND a.staff_id=s.staff_id "
+        "LEFT JOIN orders o ON o.case_no=a.case_no "
+        + FORMAL_SHIFT_SOURCE_JOINS
+        + f"WHERE s.staff_id IN ({placeholders}) AND s.effective_marker=1 AND s.is_work_day=1 "
+        "AND (g.id IS NULL OR g.effective_marker=1) "
+        "AND (a.id IS NULL OR a.status NOT IN ('cancelled','replaced','completed')) "
+        "ORDER BY s.staff_id,s.work_date,s.id"
+    )
+    cursor.execute(active + _lock_suffix(lock), staff_ids)
+    return tuple(cast(Sequence[_EffectiveOccupancyRow], cursor.fetchall()))
 
 
-def _legacy_assignment_occupancy(cursor, staff_ids, lock, current_actual=None):
+def _legacy_assignment_occupancy(cursor, staff_ids, lock):
     return tuple(
         StaffOccupancyFact(int(row["staff_id"]), row["assigned_start_date"], str(row["case_no"]),
                            possible_end=row["assigned_end_date"], actual_start_date=row.get("actual_start_date"),
-                           reservation_only=bool(row.get("owner_case_no")) and not (current_actual and row.get("actual_start_date")))
+                           source_confirmed=False)
         for row in _legacy_assignment_rows(cursor, staff_ids, lock)
     )
 

@@ -18,7 +18,7 @@ import { orderMutationFlowStore } from '../adapters/orders/order_mutation_flow_s
 import { OrderMultiCaregiverPlanPanel } from './OrderMultiCaregiverPlanPanel';
 import { CaregiverCommuteQuery, CommuteUsagePanel } from './CaregiverCommute';
 import { candidateAssignmentDateRange, candidateDateStatus, type CandidateDateStatus } from '../adapters/scheduling/candidate_date_status';
-import { CandidateAvailabilityNotice, CandidateDepositHoldDates } from './CandidateAvailabilityNotice';
+import { CandidateAvailabilityNotice, CandidateDateNotes, CandidateDepositHoldDates } from './CandidateAvailabilityNotice';
 import { compareStaffUnionNumbers, staffDisplayLabel } from '../adapters/staff/staff_directory_adapter';
 
 interface OrderCandidateQueryPanelProps {
@@ -112,7 +112,7 @@ const CANDIDATE_DATE_GROUPS = [
   { status: 'clear', label: '無日期衝突', symbol: '✓' },
   { status: 'advisory', label: '有日期警示', symbol: '!' },
   { status: 'conflict', label: '有日期衝突', symbol: '×' },
-  { status: 'unverified', label: '尚未比對', symbol: '·' },
+  { status: 'unverified', label: '檔期待核對', symbol: '·' },
 ] as const satisfies readonly { status: CandidateDateStatus; label: string; symbol: string }[];
 
 function preferencePriority({ matching_conditions }: MatchingCandidateOption): number {
@@ -147,6 +147,7 @@ function groupWorkbenchCandidates(
     return {
       candidate,
       status: candidateDateStatus(candidate, evidence),
+      evidence,
       assignmentConflicts: [...new Set(assignmentConflicts)].sort(),
       depositHolds: evidence.filter(conflict => conflict.reason_code === 'active_lock'),
     };
@@ -445,18 +446,20 @@ const CandidateQueryForCase: FC<OrderCandidateQueryPanelProps> = ({ caseNo, onPo
                 {presentation === 'workbench' ? groupWorkbenchCandidates(candidates, queryState.data.conflicts).map(group => (
                   <section key={group.status} className="candidate-date-group" aria-label={group.label}>
                     <h3>{group.label}（{group.entries.length}）</h3>
-                    {group.entries.map(({ candidate, assignmentConflicts, depositHolds }) => <div key={candidate.staff_id} className="candidate-add-row">
+                    {group.entries.map(({ candidate, evidence, assignmentConflicts, depositHolds }) => <div key={candidate.staff_id} className="candidate-add-row">
                         <div className="candidate-add-details">
                           <div className="candidate-name-and-preferences">
                             <strong>{staffDisplayLabel(candidate.staff_union_no, candidate.staff_name)}</strong>
                             <span className={`candidate-date-badge ${group.status}`}><span aria-hidden="true">{group.symbol} </span>{group.label}</span>
                           </div>
                           <CandidateServicePreferences candidate={candidate} />
-                          <div>空閒 {candidate.supported_day_count}/{candidate.required_day_count} 天</div>
+                          {(group.status === 'clear' || (group.status === 'conflict' && candidate.supported_day_count < candidate.required_day_count)) &&
+                            <div>空閒 {candidate.supported_day_count}/{candidate.required_day_count} 天</div>}
                           {assignmentConflicts.map(conflict => (
                             <p key={conflict} className="candidate-date-summary">已有正式排班：{conflict}</p>
                           ))}
                           {depositHolds.length > 0 && <CandidateDepositHoldDates depositHolds={depositHolds} />}
+                          <CandidateDateNotes option={candidate} conflicts={evidence} />
                           <CaregiverCommuteQuery caseNo={caseNo} staffId={candidate.staff_id} staffName={candidate.staff_name} />
                         </div>
                         {outdatedStaffIds.has(candidate.staff_id) && <p role="status">原詢問期間與本次不同；更新後須重新記錄接案意願。</p>}
@@ -467,7 +470,10 @@ const CandidateQueryForCase: FC<OrderCandidateQueryPanelProps> = ({ caseNo, onPo
                         </button>
                     </div>)}
                   </section>
-                )) : candidates.map((candidate) => (
+                )) : candidates.map((candidate) => {
+                  const evidence = queryState.data.conflicts.filter(conflict => conflict.staff_id === candidate.staff_id && conflict.segment_index === 0);
+                  const dateStatus = candidateDateStatus(candidate, evidence);
+                  return (
                   <article key={candidate.staff_id}>
                     <label>
                       <input
@@ -479,12 +485,14 @@ const CandidateQueryForCase: FC<OrderCandidateQueryPanelProps> = ({ caseNo, onPo
                       />
                       <span>
                         <span className="candidate-name-and-preferences"><strong>{staffDisplayLabel(candidate.staff_union_no, candidate.staff_name)}</strong><CandidateServicePreferences candidate={candidate} /></span>
-                        空閒 {candidate.supported_day_count}/{candidate.required_day_count} 天
+                        {(dateStatus === 'clear' || (dateStatus === 'conflict' && candidate.supported_day_count < candidate.required_day_count)) &&
+                          `空閒 ${candidate.supported_day_count}/${candidate.required_day_count} 天`}
                       </span>
                     </label>
                     <CandidateAvailabilityNotice availability={queryState.data} staffId={candidate.staff_id} />
                   </article>
-                ))}
+                  );
+                })}
               </div>
               {presentation === 'legacy' && <button
                 type="button"

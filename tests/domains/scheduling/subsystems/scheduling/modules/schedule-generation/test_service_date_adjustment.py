@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, time, timedelta
 from decimal import Decimal
 from unittest.mock import MagicMock, Mock
 from types import SimpleNamespace
@@ -11,10 +11,14 @@ from domains.scheduling.service_date_adjustment import (
     plan_service_date_adjustment,
 )
 from domains.orders.lifecycle import OrderLifecycleStatus
+from domains.orders.terms import ServiceTimeTerms
+from domains.scheduling.assignment_plan import StaffOccupancyFact
+from infrastructure.mysql import service_date_adjustment_repository
 from infrastructure.mysql.service_date_adjustment_repository import (
     MySqlServiceDateAdjustmentRepository,
     _active_pairs,
     _load_formal_receipts,
+    _validate_formal_targets,
     load_first_schedule_dates,
 )
 from subsystems.scheduling.service_date_adjustment import (
@@ -23,6 +27,31 @@ from subsystems.scheduling.service_date_adjustment import (
     ServiceDateAdjustmentPair,
     ServiceDateAdjustmentWorkflow,
 )
+
+
+@pytest.mark.parametrize("same_day", [False, True])
+def test_formal_date_adjustment_excludes_only_the_rows_it_replaces(monkeypatch, same_day):
+    day = date(2027, 3, 20)
+    terms = ServiceTimeTerms(time(8), time(12), 0)
+    replaced = StaffOccupancyFact(7, day, "CASE-1", terms, generation_id=9, service_hours_override=4)
+    retained = StaffOccupancyFact(
+        7, day if same_day else day - timedelta(days=1), "CASE-1",
+        terms if same_day else ServiceTimeTerms(time(20), time(9), 1), generation_id=9,
+        service_hours_override=8 if same_day else None,
+    )
+    occupancy = [replaced]
+    monkeypatch.setattr(service_date_adjustment_repository, "load_occupancy_snapshot",
+                        lambda *_args, **_kwargs: (tuple(occupancy), ()))
+    monkeypatch.setattr(service_date_adjustment_repository, "load_case_service_time",
+                        lambda *_args, **_kwargs: terms)
+    removed = (ServiceDay(day, 7, 4),)
+    inserted = (ServiceDay(day, 7, None),)
+
+    _validate_formal_targets(Mock(), "CASE-1", 9, removed, inserted, lock=False)
+
+    occupancy.append(retained)
+    with pytest.raises(ValueError, match="service_date_adjustment_staff_availability_conflict"):
+        _validate_formal_targets(Mock(), "CASE-1", 9, removed, inserted, lock=True)
 
 
 def test_merge_across_staff_and_months_and_restore_only_the_paired_days():
