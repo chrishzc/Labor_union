@@ -17,7 +17,7 @@
 | 計薪基礎工時 | 一般重建以 Payroll 採用的正式計薪服務日數 × Orders 約定每日時數；純日期調整採原財務服務日。實際班表時數與假日加成、歷史服務量分別依 §2.2。 |
 | 月嫂費率 | 版本化 Payroll Rate Policy 於 assignment 建立時凍結的條款快照 |
 | 樓層費 | Orders 條款＋實際服務日 ownership 的整數守恆分配 |
-| 調整額 | 不可變 adjustment 及其 assignment allocations |
+| 歷史加減項與更正差額 | 原不可變調整／分配及應付事件；供對帳及差額處置，不是本案基準應付的計薪來源 |
 | 逐 assignment 應付 | `staff_obligations` current projection（不可變來源為 `staff_obligation_events`；`staff_payments` 僅唯讀相容投影） |
 
 ### 2.1 核心計價與費率政策
@@ -48,14 +48,16 @@ base_payroll_hours = financial_work_day_count × terms_service_hours_per_day
 base_service_salary = 按受款人的計薪基礎工時與其適用費率計算
 holiday_salary_addition = 按配回該受款人的有效雙倍假日時數與其適用費率另加一份薪資
 service_salary = base_service_salary + holiday_salary_addition
-total_payable = service_salary + floor_fee_allocated + effective_adjustments
+base_payable = service_salary + floor_fee_allocated
 ```
 
+- **單案、逐指派的基準應付只有三項**：該月嫂在本案的基本服務薪資、適用的假日加成及分得的樓層費。同案有多位月嫂時先逐人計算，再加總案件應付。月度應付是各案正式款項的彙總，不回加至任何單案；補助只影響付款來源，不加薪。
+- `payroll_adjustment_allocations` 的既有分配金額、人工更正、補付、追償及核銷差額，不得當成基準應付的第四個輸入。已有的紀錄、款項與核銷關聯保留，依 §3.2、§3.3、§3.5、§3.6 各自處置；不得因基準公式移除加減項而靜默覆寫、抵銷或再立一筆相同差額。
 - `financial_work_day_count` 是本次計薪採用的服務日數，不是調整後班表的可見列數。例：原兩天各 4 小時，純日期合併成一天 8 小時，計薪基礎仍為 8 小時，不是 4 小時；若合併日適用國定假日加成，另按實際有效 8 小時與原受款歸屬算加成。歷史訂單的服務量另見下列兩種來源。
 - 一般訂單的國定假日服務費加成日期與有效時數取 [PRICE-04](04_Client_Finance_Domain.md#holiday-service-pricing) 同一來源，月嫂各自使用不可變快照中的適用時薪，跨原財務指派的合併按 Scheduling 保存的來源／結果配對承接各人的完整時數及原受款歸屬，不按目前當日排班人員或資料列順序轉移應付；配對不唯一時不改帳並留下原因。單一時薪可直接乘工時；分段費率沿原補助級距及每段起點計價，假日只加計已配回原受款人的時段。歷史案各計算入口均不套用，含依規格27 §8 精準重啟後狀態已回到「訂單成立」的案件；沿既有 `orders_historical_precision_restart` 來源紀錄判斷，不只檢查狀態字首。樓層費、其他津貼、付款日及原月嫂帳務歸屬維持既有規則。兩邊重算或保留原帳依 [22A](22A_案件帳務三方案與補助流向正式規格.md#holiday-recalculation-protection)，不因一般重建路徑可追加調整就為已有正式收付的假日異動自動調帳。未收付全額免自備的重算金額、已入帳金額及待對帳差額依22A §2.3分開表達，不以差額負擔未定跳過重算。
 - **跨月嫂反例**：兩位原受款人各 4 小時、時薪各 320 元，合併後同一位月嫂在該日排班 8 小時。未啟用雙倍時，兩人各計 1,280 元服務薪資；符合雙倍重算條件時，兩人各計 2,560 元服務薪資（未含樓層費與調整）。不能把 8 小時的薪資都付給當日排班者。
 - 中途取消案件的樓層費先以 `ROUND_HALF_UP` 計算全案整數，再以最大餘數法按有效 assignment 服務日數分配（同餘數時依 `assignment_id` 升冪決定）。完整履約後取消一律拒絕，不得縮減薪資。
-- 正式服務日數、`service_hours_per_day`、hourly rate、樓層費與 adjustment 皆須為整數 NTD。非整數異常輸入須進 [Anomalies Domain](06_Anomalies_Domain.md)，不得在每日或 assignment 層私自四捨五入。
+- 正式服務日數、`service_hours_per_day`、hourly rate、樓層費須符合既有整數檢核，其中金額以整數 NTD 表示。非整數異常輸入須進 [Anomalies Domain](06_Anomalies_Domain.md)，不得在每日或 assignment 層私自四捨五入。
 
 計薪前先確認服務量來源：一般訂單、尚未採用服務量更正的歷史已完成訂單，以及已有正式採用版本的歷史多人案件，分別依下列規則取數。
 
@@ -75,7 +77,7 @@ total_payable = service_salary + floor_fee_allocated + effective_adjustments
 - 依正式指派與服務資料異動自動同步應付；`staff_obligations` 未核銷時依最新根事實重算，已有正式付款歷史時禁止覆寫原 obligation，改追加 immutable adjustment／reversal obligation event。
 - 歷史服務完成案件優先承接可證實的原月嫂應付。缺原應付時，依已採納指派逐筆核對可歸屬的服務量、費率與其他會影響金額的正式資料。可獨立證實金額、月嫂及歸屬，且無原付款／原義務衝突的指派可建立基準應付；其他指派各自列待核對，不分攤無證據的整案金額。
 - **建應付不等於確認資金來源或出款。** 補助流向、尚未成形的付款日及分期各自待查，不阻止已證實的應付成立。不猜填到期日、銀行、補助份額或實付。形成預計付款日須有適用之服務結束日及資金來源，按 §2.1 計算；原已保存的日期、分期、收付關聯與應付身分保持不變。重同步或重匯防止重複建帳；歷史先前結清或款項歸屬有衝突時不自動重建。未來出款與已發生出款之核銷依 [Staff Payables §3.3](05_Staff_Payables_Export_Domain.md#33-historical-payout-evidencesettlement) 分開判斷。
-- `RebuildPayrollForCase` 接受 caller 外層 Unit of Work（鎖定 Terms／assignments／服務日 → 讀取費率與 adjustments → 純計算 Preview → 驗證整數與 ownership → 鎖定 `staff_payments` → 更新投影／追加事件 → 寫 outbox → caller 提交）。
+- `RebuildPayrollForCase` 接受 caller 外層 Unit of Work（鎖定 Terms／assignments／服務日 → 讀取費率及應付／差額保護所需的原帳事實 → 純計算基準應付 Preview → 驗證整數與 ownership → 鎖定 `staff_payments` → 更新投影／追加事件 → 寫 outbox → caller 提交）。
 - 涉及大量跨月重算時支援回傳 `202 Accepted` 與 Durable Job，於單一交易內原子完成。
 - 案件／月嫂薪資唯讀查詢保留已取消或已結清的 `0` 元紀錄（非負整數）；既有 open 義務 invariant 仍須大於 `0`，且 Query 零寫入。
 
@@ -125,7 +127,7 @@ Payroll 擁有逐人計薪與正式應付；Orders 提供案件狀態及完工�
 
 - 服務中換人於 Scheduling outer UoW 與 sorted staff-account locks 下完成 Preview／Apply：
   - 未付款 projection 可關閉並依新服務事實重建；已付款原 obligation／event／links 保持不可變，以原 obligation 為根追加 `staff-handover:` immutable 差額（等於「新合法 entitlement − (原根＋既有換人差額之 entitlement)」）。
-  - 付款家族 ancestry 僅延續同一月嫂；經其他月嫂轉手後再回任視同新付款家族。原 adjustment allocation 只承接給同一來源家族之原受款月嫂一次。
+  - 付款家族 ancestry 僅延續同一月嫂；經其他月嫂轉手後再回任視同新付款家族。原 adjustment allocation 僅為原受款月嫂同一來源家族的帳務承接紀錄，只承接一次，不累加到接任者或同一人的新基準應付。
   - 若實際已付超過更新後合法 entitlement，Payroll 先完成 obligation correction，再以唯一 `payroll_correction_identity` 透過 Staff Payables typed port 建立追償義務；若未支援通用路徑或存在跨來源已付衝突，回傳 `payroll_handover_settlement_required` 交人工核對。
 
 <a id="service-attribution-payroll-correction"></a>
@@ -144,7 +146,7 @@ Payroll 擁有逐人計薪與正式應付；Orders 提供案件狀態及完工�
 
 ### 3.7 Typed Ports、Commands、Errors 與 Live Writer 邊界
 
-- **輸入 Ports**：`OfficialServiceFactsPort`、`OrdersTermsPort`、`PayrollTermsPort`、`AdjustmentLedgerPort`。
+- **輸入 Ports**：`OfficialServiceFactsPort`、`OrdersTermsPort`、`PayrollTermsPort`；`AdjustmentLedgerPort` 僅供原帳及差額處置，不是基準計算輸入。
 - **輸出 Ports**：`StaffObligationRepository`、`PayrollImpactPreviewPort`、`PayrollRootFactsOutboxPort`。
 - **Commands**：`PreviewPayrollImpactForCase`、`RebuildPayrollForCase`、`QueryCasePayroll`、`QueryStaffPayrollObligations`、`PreviewStaffPayrollAdjustment`、`ApplyStaffPayrollAdjustment`。
 - **Stable Errors**：`invalid_payroll_facts`、`official_service_ownership_conflict`、`payroll_rate_policy_not_found`、`non_integer_payroll_input`、`floor_fee_allocation_violation`、`staff_obligation_frozen`、`payroll_candidate_stale`、`payroll_handover_settlement_required`、`idempotency_conflict`、`transaction_failed`。
@@ -162,4 +164,5 @@ Payroll 擁有逐人計薪與正式應付；Orders 提供案件狀態及完工�
 
 | ID | S：情境與前提 | T：任務 | A：操作 | R：結果 |
 |---|---|---|---|---|
+| PAYROLL-BASE-01 | 同一筆月嫂指派的基本服務薪資 8,000 元、假日加成 800 元、分得樓層費 200 元；對照案另外保有一筆 300 元的既有調整分配。 | 核對基準應付與原帳分開。 | 分別重算兩案的基準，並讀回對照案原調整紀錄。 | 兩案基準皆為 9,000 元。既有 300 元不加入基準，也不被刪除、覆寫或重複建列。 |
 | HOLIDAY-PAYROLL-01 | 非市民客戶時薪350、月嫂320，雙倍日有效8小時且未收付 | 核對獨立費率 | 開啟後查正式兩邊金額 | 客戶服務費5600、月嫂應付5120、工會收入480，非金額異常；關閉後回2800、2560、240，服務量仍8小時 |
