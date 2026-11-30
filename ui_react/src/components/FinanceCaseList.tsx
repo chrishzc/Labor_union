@@ -185,6 +185,8 @@ export function FinanceCaseList({
   }, [query, revision, request]);
 
   const unresolvedAccounting = rows.filter(row => row.accountingRead === 'failed').length;
+  const unresolvedEligibility = unknownScope > 0 && (subTab === 'ongoing' || stage !== 'all' || timing !== 'all');
+  const incompleteResults = unresolvedAccounting > 0 || unresolvedEligibility;
   const matched = useMemo(() => rows.filter(row => {
     const isCompleted = Boolean(row.accounting?.ongoing_completed);
     if (subTab === 'ongoing') {
@@ -206,7 +208,7 @@ export function FinanceCaseList({
   const hasNextPage = remaining.length > casePageSize;
 
   useEffect(() => {
-    if (loading || error || unresolvedAccounting > 0) return;
+    if (loading || error || incompleteResults) return;
     setCursorHistory(previous => {
       let length = previous.length;
       while (length > 1) {
@@ -216,7 +218,7 @@ export function FinanceCaseList({
       }
       return length === previous.length ? previous : previous.slice(0, length);
     });
-  }, [matched, loading, error, unresolvedAccounting]);
+  }, [matched, loading, error, incompleteResults]);
 
   return (
     <section className="case-accounting finance-ongoing-list" aria-label={subTab === 'ongoing' ? '進行中案件清單' : '所有案件清單'}>
@@ -281,7 +283,7 @@ export function FinanceCaseList({
         </label>
         <button className="finance-btn-primary" disabled={loading}>查詢案件</button>
         <div className="finance-ongoing-count" aria-busy={loading}>
-          <strong>{loading || error || unresolvedAccounting > 0 ? '—' : matched.length}</strong> 案
+          <strong>{loading || error || incompleteResults ? '—' : matched.length}</strong> 案
           <small>查核日 {today}（台灣時間）</small>
         </div>
       </form>
@@ -396,7 +398,7 @@ export function FinanceCaseList({
               })}
             </tbody>
           </table>
-          {!loading && unresolvedAccounting === 0 && !shown.length && (
+          {!loading && !incompleteResults && !shown.length && (
             <p className="finance-state">
               {subTab === 'ongoing' ? '目前沒有符合條件的進行中案件。' : '目前沒有符合條件的案件。'}
             </p>
@@ -406,7 +408,7 @@ export function FinanceCaseList({
 
       {!error && (
         <div className="finance-row-actions">
-          <span>{loading ? '正在讀取完整搜尋結果…' : unresolvedAccounting > 0
+          <span>{loading ? '正在讀取完整搜尋結果…' : incompleteResults
             ? <>搜尋結果尚未完整；本頁顯示 {shown.length} 案</>
             : matched.length <= casePageSize && cursor === null
             ? <>搜尋範圍共 {matched.length} 案；已顯示全部{subTab === 'ongoing' ? '進行中案件' : '案件'}</>

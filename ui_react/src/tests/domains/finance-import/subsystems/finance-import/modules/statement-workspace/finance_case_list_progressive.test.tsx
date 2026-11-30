@@ -224,6 +224,29 @@ describe('Finance case list cursor pages over complete owner results', () => {
     expect(orderLoader.loadAllOrderSummaries).toHaveBeenCalledTimes(3);
     expect(timelineLoader.loadAllCoreStageTimelines).toHaveBeenCalledTimes(3);
     expect(financeAccountingClient.query).toHaveBeenCalledTimes(63);
+
+    generation(ids);
+    vi.mocked(timelineLoader.loadAllCoreStageTimelines).mockResolvedValue(OrderCoreStageTimelinePageSchema.parse({
+      items: ids.slice(0, 20).map(timeline), stage_counts: Object.fromEntries(CORE_STAGE_CODES.map(code => [code, 0])), substatus_counts: {},
+      historical_lifecycle_counts: { unserved: 0, in_service: 0, service_completed: 0, accounting_completed: 0 }, next_cursor: null, etag: digest,
+    }));
+    view.rerender(<FinanceCaseList onCase={vi.fn()} revision={2} />);
+    await loaded();
+    expect(rowIds()).toEqual([]);
+    expect(screen.getByText(/有 1 案暫時無法確認進度/)).toBeVisible();
+    expect(screen.getByText('—')).toBeVisible();
+    expect(screen.getByRole('button', { name: '上一頁' })).toBeEnabled();
+    expect(screen.queryByText(/搜尋範圍共/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/已顯示全部/)).not.toBeInTheDocument();
+    expect(screen.queryByText('目前沒有符合條件的進行中案件。')).not.toBeInTheDocument();
+
+    generation(ids);
+    fireEvent.click(screen.getByRole('button', { name: '查詢案件' }));
+    await loaded();
+    expect(rowIds()).toEqual(ids.slice(20));
+    expect(screen.getByRole('button', { name: '上一頁' })).toBeEnabled();
+    expect(screen.getByText(/搜尋範圍共 21 案；本頁顯示 1 案/)).toBeVisible();
+    expect(screen.queryByText(/暫時無法確認進度/)).not.toBeInTheDocument();
   });
 
   it('retains the cursor through a refresh and falls back when the final page is formally completed', async () => {
@@ -256,10 +279,113 @@ describe('Finance case list cursor pages over complete owner results', () => {
     expect(rowIds()).toEqual([]);
     expect(screen.getByText(/有 1 案暫時無法確認進度/)).toBeVisible();
     expect(financeAccountingClient.query).not.toHaveBeenCalled();
+    expect(screen.getByText('—')).toBeVisible();
+    expect(screen.getByText(/搜尋結果尚未完整；本頁顯示 0 案/)).toBeVisible();
+    expect(screen.queryByText(/搜尋範圍共/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/已顯示全部/)).not.toBeInTheDocument();
+    expect(screen.queryByText('目前沒有符合條件的進行中案件。')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('tab', { name: '所有案件' }));
     expect(rowIds()).toEqual(['SYN-P-001']);
     expect(screen.getByRole('row', { name: /SYN-P-001/ })).toHaveTextContent('帳務來源待確認');
     expect(screen.queryByText(/未列入此清單/)).not.toBeInTheDocument();
+    expect(screen.getByText(/搜尋範圍共 1 案；已顯示全部案件/)).toBeVisible();
+    fireEvent.change(screen.getByLabelText('時效篩選'), { target: { value: 'action' } });
+    expect(rowIds()).toEqual(['SYN-P-001']);
+    expect(screen.getByText('—')).toBeVisible();
+    expect(screen.getByText(/搜尋結果尚未完整；本頁顯示 1 案/)).toBeVisible();
+    expect(screen.queryByText(/搜尋範圍共/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/已顯示全部/)).not.toBeInTheDocument();
+    expect(screen.queryByText('目前沒有符合條件的案件。')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('時效篩選'), { target: { value: 'future' } });
+    expect(rowIds()).toEqual([]);
+    expect(screen.getByText('—')).toBeVisible();
+    expect(screen.queryByText(/搜尋範圍共/)).not.toBeInTheDocument();
+    expect(screen.queryByText('目前沒有符合條件的案件。')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('時效篩選'), { target: { value: 'all' } });
+    fireEvent.change(screen.getByLabelText('目前階段'), { target: { value: 'deposit' } });
+    expect(rowIds()).toEqual([]);
+    expect(screen.getByText('—')).toBeVisible();
+    expect(screen.queryByText(/已顯示全部/)).not.toBeInTheDocument();
+    expect(screen.queryByText('目前沒有符合條件的案件。')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('目前階段'), { target: { value: 'all' } });
+    fireEvent.click(screen.getByRole('tab', { name: '進行中案件' }));
+    generation(['SYN-P-001', 'SYN-P-002']);
+    vi.mocked(timelineLoader.loadAllCoreStageTimelines).mockResolvedValue(OrderCoreStageTimelinePageSchema.parse({
+      items: [timeline('SYN-P-002')], stage_counts: Object.fromEntries(CORE_STAGE_CODES.map(code => [code, 0])), substatus_counts: {},
+      historical_lifecycle_counts: { unserved: 0, in_service: 0, service_completed: 0, accounting_completed: 0 }, next_cursor: null, etag: digest,
+    }));
+    vi.mocked(financeAccountingClient.query).mockImplementation(async id => accounting(id));
+    fireEvent.click(screen.getByRole('button', { name: '查詢案件' }));
+    await loaded();
+    expect(rowIds()).toEqual(['SYN-P-002']);
+    expect(screen.getByText(/有 1 案暫時無法確認進度/)).toBeVisible();
+    expect(screen.getByText('—')).toBeVisible();
+    expect(screen.getByText(/搜尋結果尚未完整；本頁顯示 1 案/)).toBeVisible();
+    generation(['SYN-P-001', 'SYN-P-002']);
+    fireEvent.click(screen.getByRole('button', { name: '查詢案件' }));
+    await loaded();
+    expect(rowIds()).toEqual(['SYN-P-001', 'SYN-P-002']);
+    expect(screen.queryByText(/暫時無法確認進度/)).not.toBeInTheDocument();
+    expect(screen.getByText(/搜尋範圍共 2 案；已顯示全部進行中案件/)).toBeVisible();
+    const paidStages: NonNullable<CaseAccounting['client_items'][number]['payment_stage']>[] = ['deposit', 'first', 'second'];
+    const completedAccounting: CaseAccounting = {
+      ...accounting('SYN-P-001'), receivable_ntd: 15000, received_ntd: 15000, remaining_in_ntd: 0,
+      customer_amount_ntd: 15000, customer_fully_received: true, ongoing_completed: true, scheme: 'split',
+      client_items: paidStages.map((paymentStage, index) => ({
+        identity: `synthetic-receivable-${index}`, direction: 'receivable', label: paymentStage,
+        party: '合成客戶 SYN-P-001', expected_ntd: 5000, actual_ntd: 5000, remaining_ntd: 0,
+        has_payment: true, settled: true, payment_stage: paymentStage, version: '1', due_date: '2000-01-01',
+      })),
+      collection_progress: { stage: 'scheme', sources_complete: true, expected_ntd: null, received_ntd: null, remaining_ntd: null, due_date: null },
+      subsidy_plan: { case_no: 'SYN-P-001', version: 1, events: [
+        { version: 1, scheme: 'split', actor: '合成人員', created_at: '2026-01-01T00:00:00Z', source: 'manual' },
+      ] },
+    };
+    const overdueAccounting: CaseAccounting = {
+      ...accounting('SYN-P-001'),
+      collection_progress: { stage: 'deposit', sources_complete: true, expected_ntd: 5000, received_ntd: 1000, remaining_ntd: 4000, due_date: '2000-01-01' },
+    };
+    const actionOutcomes: { facts: CaseAccounting; rows: string[]; total: number; state: string }[] = [
+      { facts: overdueAccounting, rows: ['SYN-P-001'], total: 1, state: '逾期' },
+      { facts: accounting('SYN-P-001'), rows: [], total: 0, state: '未到期' },
+      { facts: completedAccounting, rows: [], total: 0, state: '已結清' },
+    ];
+    for (const outcome of actionOutcomes) {
+      cleanup();
+      generation(['SYN-P-001']);
+      vi.mocked(financeAccountingClient.query).mockClear().mockResolvedValue(outcome.facts);
+      vi.mocked(timelineLoader.loadAllCoreStageTimelines).mockResolvedValue(OrderCoreStageTimelinePageSchema.parse({
+        items: [], stage_counts: Object.fromEntries(CORE_STAGE_CODES.map(code => [code, 0])), substatus_counts: {},
+        historical_lifecycle_counts: { unserved: 0, in_service: 0, service_completed: 0, accounting_completed: 0 }, next_cursor: null, etag: digest,
+      }));
+      render(<FinanceCaseList onCase={vi.fn()} initialSubTab="all" />);
+      await loaded();
+      fireEvent.change(screen.getByLabelText('時效篩選'), { target: { value: 'action' } });
+      expect(rowIds()).toEqual(['SYN-P-001']);
+      expect(financeAccountingClient.query).not.toHaveBeenCalled();
+      expect(screen.getByText(/有 1 案暫時無法確認進度/)).toBeVisible();
+      expect(screen.getByText('—')).toBeVisible();
+      expect(screen.getByText(/搜尋結果尚未完整；本頁顯示 1 案/)).toBeVisible();
+      expect(screen.queryByText(/搜尋範圍共/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/已顯示全部/)).not.toBeInTheDocument();
+      expect(screen.queryByText('目前沒有符合條件的案件。')).not.toBeInTheDocument();
+      generation(['SYN-P-001']);
+      fireEvent.click(screen.getByRole('button', { name: '查詢案件' }));
+      await loaded();
+      expect(financeAccountingClient.query).toHaveBeenCalledWith('SYN-P-001', expect.any(AbortSignal));
+      fireEvent.change(screen.getByLabelText('時效篩選'), { target: { value: 'all' } });
+      expect(rowIds()).toEqual(['SYN-P-001']);
+      expect(screen.getByRole('row', { name: /SYN-P-001/ })).toHaveTextContent(outcome.state);
+      fireEvent.change(screen.getByLabelText('時效篩選'), { target: { value: 'action' } });
+      expect(rowIds()).toEqual(outcome.rows);
+      if (outcome.total === 1) expect(screen.getByRole('row', { name: /SYN-P-001/ })).toHaveTextContent('逾期');
+      expect(screen.queryByText(/暫時無法確認進度/)).not.toBeInTheDocument();
+      expect(screen.queryByText('—')).not.toBeInTheDocument();
+      expect(screen.queryByText(/搜尋結果尚未完整/)).not.toBeInTheDocument();
+      expect(screen.getByText(`搜尋範圍共 ${outcome.total} 案；已顯示全部案件`)).toBeVisible();
+      if (outcome.total === 0) expect(screen.getByText('目前沒有符合條件的案件。')).toBeVisible();
+      else expect(screen.queryByText('目前沒有符合條件的案件。')).not.toBeInTheDocument();
+    }
     cleanup();
     generation([]);
     render(<FinanceCaseList onCase={vi.fn()} />);
