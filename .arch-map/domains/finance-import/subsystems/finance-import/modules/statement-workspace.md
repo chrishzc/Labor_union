@@ -36,7 +36,7 @@
 - `ui_react/src/components/FinanceMonthlyAccounting.tsx`、`FinanceMonthlyAccounting.css`
 - `ui_react/src/components/FinanceReceivableItems.tsx` — 按到期月份列出正式應收款，未定日期款分到待確認；同一 typed Query 不建立第二份案件總額。
 - `ui_react/src/pages/FinancePage.tsx` — 進行中案件（預設）、銀行對帳、政府補助清單、每月帳務；所有案件入口開同一右側抽屜，原核銷與查證工具保留可達入口。
-- `ui_react/src/components/FinanceCaseList.tsx` — 組合完整 Orders 搜尋及十三階段正式投影，第8步起列入，最多四案並行查詢；先對完整結果套用階段與時效篩選及計算總數，再按唯一案號升冪游標每頁顯示20案。搜尋或篩選變更回第一頁，重查保留有效游標；整體來源失敗不顯示完整總數或空結果，未知進度另列全範圍筆數。此切片只限制畫面列數，完整批次付款條款與補助來源尚未組合，不代表已完成規格12的後端 bounded read model。六欄與單一目前事項沿Domain collection_progress顯示訂金→第一期→第二期→方案確認；依 22B §3.2 判定是否移出，結清進度與方案辨識分開；方案確認來源依 22A §2.2。列表由查看案件進入共用抽屜，各期查看通知共用 LINE 同案期款來源及歷史；不可寄送仍可查閱並顯示原因。
+- `ui_react/src/components/FinanceCaseList.tsx` — 組合完整 Orders 搜尋及十三階段正式投影，第8步起列入，最多四案並行查詢；先對完整結果套用階段與時效篩選及計算總數，再按唯一案號升冪游標每頁顯示20案。搜尋或篩選變更回第一頁，重查保留有效游標；整體來源失敗不顯示完整總數或空結果；單案帳務讀取失敗保留其他成功案件，另提示待確認筆數，在重查成功前不宣稱完整篩選總數或空結果。未知進度另列全範圍筆數。此切片只限制畫面列數，完整批次付款條款與補助來源尚未組合，不代表已完成規格12的後端 bounded read model。六欄與單一目前事項沿Domain collection_progress顯示訂金→第一期→第二期→方案確認；依 22B §3.2 判定是否移出，結清進度與方案辨識分開；方案確認來源依 22A §2.2。列表由查看案件進入共用抽屜，各期查看通知共用 LINE 同案期款來源及歷史；不可寄送仍可查閱並顯示原因。
 - `ui_react/src/components/FinanceBankReconciliationWorkspace.tsx`、`FinanceBankReconciliationWorkspace.css` — 銀行對帳工作台（WF-03/04），跨批次查原始銀行流水與正式核銷狀態，顯示待核對筆數。所有待核對列從同一主入口開單筆抽屜，缺件及查詢失敗仍保留原流水；用途路由不受批次提示覆蓋。匯入及匯入紀錄從原獨立入口查看。
 - 永豐待核對的同案月嫂薪資／一般退款流水可在案件抽屜開啟既有 Orders 取消結算，確認實際服務日、預覽並提交；正式回讀後重查同一筆流水與案件款項。
 - 「核對交易」以原流水及名冊候選完成單案人工配對。未核銷的誤匯入來源可排除，保留原列、指紋與排除事件，重新匯入沿原指紋判重。
