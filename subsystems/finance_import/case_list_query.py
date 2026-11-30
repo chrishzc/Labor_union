@@ -22,6 +22,7 @@ class CaseListFact:
     stage: CollectionStage | None
     sources_complete: bool | None
     due_date: date | None
+    accounting_read_failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,7 @@ class CaseListPage:
     rows: tuple[CaseListFact, ...]
     total_count: int
     unknown_timeline_count: int
+    unresolved_accounting_count: int
     offset: int
     limit: int
 
@@ -111,6 +113,7 @@ def query_case_list(
         rows=matching[offset : offset + limit],
         total_count=len(matching),
         unknown_timeline_count=unknown_timeline_count,
+        unresolved_accounting_count=sum(row.accounting_read_failed for row in source.rows),
         offset=offset,
         limit=limit,
     )

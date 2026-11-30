@@ -1876,6 +1876,32 @@ def test_case_list_query_distinguishes_source_failure_and_keeps_partial_case_fac
     assert partial_result.total_count == 1
 
 
+def test_case_list_query_does_not_report_failed_stage_reads_as_a_complete_empty_result():
+    from datetime import date
+
+    from subsystems.finance_import.case_list_query import (
+        CaseListFact,
+        CaseListFilter,
+        CaseListPage,
+        CaseListSuccess,
+        query_case_list,
+    )
+
+    today = date(2026, 11, 30)
+    failed = CaseListFact("CASE-FAILED", True, True, None, None, None, None, accounting_read_failed=True)
+    closed = CaseListFact("CASE-CLOSED", True, True, True, None, None, None)
+    filters = CaseListFilter("ongoing", "first", "all", today)
+
+    incomplete = query_case_list(CaseListSuccess((failed, closed)), filters, offset=0, limit=20)
+    known_empty = query_case_list(CaseListSuccess((closed,)), filters, offset=0, limit=20)
+
+    assert isinstance(incomplete, CaseListPage)
+    assert incomplete.rows == () and incomplete.unknown_timeline_count == 0
+    assert incomplete.unresolved_accounting_count == 1
+    assert isinstance(known_empty, CaseListPage)
+    assert known_empty.rows == () and known_empty.unresolved_accounting_count == 0
+
+
 def test_case_list_query_uses_known_due_date_when_completion_is_unknown():
     from datetime import date
 

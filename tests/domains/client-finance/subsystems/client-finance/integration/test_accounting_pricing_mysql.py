@@ -665,7 +665,10 @@ def test_historical_accounting_keeps_over_refund_and_recovery_collection_in_thei
 @pytest.mark.parametrize('status', ['settled', 'cancelled'])
 def test_historical_accounting_preserves_stale_payment_evidence_after_zero_correction(database, status):
     from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
-    from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
+    from infrastructure.mysql.client_payments_query_repository import (
+        query_case_payment_terms,
+        query_historical_client_payment_evidence_batch,
+    )
 
     case_no = 'history-evidence-' + uuid4().hex[:12]
     seed_historical_accounting_case(case_no, '補助市民', 80, 120)
@@ -683,6 +686,12 @@ def test_historical_accounting_preserves_stale_payment_evidence_after_zero_corre
             cursor.execute("INSERT INTO historical_client_payment_obligation_links(event_id,obligation_identity,amount_snapshot_ntd,obligation_type,obligation_direction,obligation_projection_version,link_ordinal) VALUES(%s,%s,1000,'adjustment','receivable_from_client',0,1)", (event, identity))
             cursor.execute("INSERT INTO historical_client_payment_projections(obligation_identity,case_no,current_event_id,confirmation_kind,amount_snapshot_ntd,obligation_projection_version,account_version) VALUES(%s,%s,%s,'paid',1000,0,1)", (identity, case_no, event))
         connection.commit()
+        with connection.cursor() as cursor:
+            batch = query_historical_client_payment_evidence_batch(cursor, (case_no, 'no-evidence-case'))
+        evidence = batch[case_no]
+        assert batch['no-evidence-case'] is None
+        assert evidence is not None and evidence.account_exists and not evidence.has_current_evidence
+        assert evidence.stale_identities == (identity,) and evidence.pending_bank_ids == ()
         terms = query_case_payment_terms(connection, case_no)
         assert 'historical_client_payment_evidence_stale' in terms.pending_reasons
         assert terms.stale_payment_evidence_identities == (identity,)
@@ -695,7 +704,10 @@ def test_historical_accounting_preserves_stale_payment_evidence_after_zero_corre
 
 def test_historical_accounting_keeps_pending_bank_candidate_without_calling_it_received(database):
     from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
-    from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
+    from infrastructure.mysql.client_payments_query_repository import (
+        query_case_payment_terms,
+        query_historical_client_payment_evidence_batch,
+    )
 
     case_no = 'history-bank-' + uuid4().hex[:12]
     seed_historical_accounting_case(case_no, '補助市民', 80, 120)
@@ -708,6 +720,15 @@ def test_historical_accounting_keeps_pending_bank_candidate_without_calling_it_r
             bank_id = cursor.lastrowid
             cursor.execute("INSERT INTO finance_import_classification_events(batch_id,finance_import_row_id,classification_version,canonical_fact_version,classification_type,disposition,decision_facts_fingerprint,target_identities,evidence,available_actions,actor,reason) VALUES(%s,%s,1,1,'client_receipt','manual_review',%s,%s,'[]','[]','synthetic','confirmed historical case')", (batch, bank_id, 'a' * 64, json.dumps([case_no])))
         connection.commit()
+        donor = case_no + '-donor'
+        seed_historical_accounting_case(donor, '補助市民', 80, 120)
+        with connection.cursor() as cursor:
+            batch = query_historical_client_payment_evidence_batch(cursor, (donor, case_no))
+        evidence = batch[case_no]
+        unrelated = batch[donor]
+        assert evidence is not None and evidence.pending_bank_ids == (str(bank_id),)
+        assert unrelated is not None and unrelated.pending_bank_ids == ()
+        assert not evidence.has_cash_entries
         terms = query_case_payment_terms(connection, case_no)
         assert 'historical_client_bank_reconciliation_required' in terms.pending_reasons
         assert terms.pending_bank_row_identities == (str(bank_id),)

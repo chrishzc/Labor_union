@@ -8,7 +8,7 @@ work.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Iterator, Mapping, Sequence
@@ -223,11 +223,83 @@ def query_effective_service_dates_batch(
     return result
 
 
+@dataclass(frozen=True, slots=True)
+class HistoricalClientPaymentEvidence:
+    account_exists: bool
+    has_cash_entries: bool
+    has_current_evidence: bool = False
+    stale_identities: tuple[str, ...] = ()
+    pending_bank_ids: tuple[str, ...] = ()
+
+
+def query_historical_client_payment_evidence_batch(
+    cursor: Any, case_nos: Sequence[str],
+) -> dict[str, HistoricalClientPaymentEvidence | None]:
+    """Read the original evidence qualifiers without treating a pending bank row as paid."""
+    if len(case_nos) > 100:
+        raise ValueError("historical_payment_evidence_batch_too_large")
+    cases = tuple(dict.fromkeys(_case_no(case_no) for case_no in case_nos))
+    result: dict[str, HistoricalClientPaymentEvidence | None] = dict.fromkeys(cases)
+    if not cases:
+        return result
+
+    placeholders = ",".join("%s" for _ in cases)
+    cursor.execute(
+        "SELECT r.case_no,a.aggregate_version,EXISTS(SELECT 1 FROM client_ledger_entries l "
+        "WHERE l.case_no=r.case_no) AS has_cash_entries "
+        "FROM orders r LEFT JOIN client_finance_accounts a ON a.case_no=r.case_no "
+        f"WHERE r.case_no IN ({placeholders})", cases,
+    )
+    roots = {str(row["case_no"]): row for row in cursor.fetchall()}
+    cursor.execute(
+        "SELECT p.case_no,p.obligation_identity,COALESCE(o.case_no=p.case_no "
+        "AND o.status<>'cancelled' AND o.projection_version=p.obligation_projection_version "
+        "AND o.amount_due_ntd=p.amount_snapshot_ntd AND p.account_version=a.aggregate_version,0) AS is_current "
+        "FROM historical_client_payment_projections p "
+        "LEFT JOIN client_obligations o ON o.obligation_identity=p.obligation_identity "
+        "LEFT JOIN client_finance_accounts a ON a.case_no=p.case_no "
+        f"WHERE p.case_no IN ({placeholders}) ORDER BY p.case_no,p.obligation_identity", cases,
+    )
+    stale: dict[str, list[str]] = {}
+    current: set[str] = set()
+    for row in cursor.fetchall():
+        case_no = str(row["case_no"])
+        if row["is_current"]:
+            current.add(case_no)
+        else:
+            stale.setdefault(case_no, []).append(str(row["obligation_identity"]))
+
+    cursor.execute(
+        "SELECT r.case_no,fir.id FROM finance_import_rows fir "
+        "JOIN finance_import_classification_events classification ON classification.id=("
+        "SELECT MAX(latest.id) FROM finance_import_classification_events latest "
+        "WHERE latest.finance_import_row_id=fir.id) "
+        "JOIN orders r ON JSON_CONTAINS(classification.target_identities,JSON_QUOTE(r.case_no)) "
+        "LEFT JOIN client_ledger_entries ledger ON ledger.finance_import_row_id=fir.id "
+        f"WHERE r.case_no IN ({placeholders}) "
+        "AND COALESCE(classification.classification_type,fir.classification_type) "
+        "IN ('client_receipt','client_refund','client_subsidy_return') "
+        "AND fir.reconciliation_status='pending' AND fir.transaction_date IS NOT NULL "
+        "AND ledger.id IS NULL ORDER BY r.case_no,fir.id", cases,
+    )
+    bank: dict[str, list[str]] = {}
+    for row in cursor.fetchall():
+        bank.setdefault(str(row["case_no"]), []).append(str(row["id"]))
+    for case_no, root in roots.items():
+        result[case_no] = HistoricalClientPaymentEvidence(
+            account_exists=root["aggregate_version"] is not None,
+            has_cash_entries=bool(root["has_cash_entries"]),
+            has_current_evidence=case_no in current,
+            stale_identities=tuple(stale.get(case_no, ())),
+            pending_bank_ids=tuple(bank.get(case_no, ())),
+        )
+    return result
+
+
 def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end_date: date | None) -> ClientCasePaymentTerms:
     from domains.client_finance.pricing_policy import calculate_case_total_amount
     from domains.client_finance.subsidy_coverage import is_full_subsidy_case, normalize_subsidy_policy_identity
     from infrastructure.mysql.pricing_configuration_repository import load_case_pricing
-    from infrastructure.mysql.historical_client_payment_repository import _CLIENT_BANK_CANDIDATES_SQL
     from subsystems.client_finance.case_accounting_query import ClientCaseFunding, ClientCasePaymentTerms
 
     case_no = str(order['case_no'])
@@ -263,32 +335,18 @@ def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end
     if limit is None:
         pending.append('historical_subsidy_limit_missing')
     eligibility = pricing.is_full_subsidy(hours) if pricing is not None else is_full_subsidy_case(identity, hours, limit)
-    cursor.execute('SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s', (case_no,))
-    if cursor.fetchone() is None:
+    evidence = query_historical_client_payment_evidence_batch(cursor, (case_no,))[case_no]
+    if evidence is None:
+        raise ClientFinanceCaseNotFound(case_no)
+    if not evidence.account_exists:
         pending.append('historical_client_finance_source_missing')
-    cursor.execute(
-        'SELECT COUNT(*) AS entry_count FROM client_ledger_entries WHERE case_no=%s', (case_no,),
-    )
-    if int(cursor.fetchone()['entry_count']):
+    if evidence.has_cash_entries:
         pending.append('historical_client_cash_requires_review')
-    cursor.execute(
-        'SELECT p.obligation_identity,COALESCE(o.case_no=p.case_no '
-        "AND o.status<>'cancelled' AND o.projection_version=p.obligation_projection_version "
-        'AND o.amount_due_ntd=p.amount_snapshot_ntd AND p.account_version=a.aggregate_version,0) AS is_current '
-        'FROM historical_client_payment_projections p '
-        'LEFT JOIN client_obligations o ON o.obligation_identity=p.obligation_identity '
-        'LEFT JOIN client_finance_accounts a ON a.case_no=p.case_no '
-        'WHERE p.case_no=%s ORDER BY p.obligation_identity', (case_no,),
-    )
-    evidence = tuple(cursor.fetchall())
-    stale_evidence = tuple(str(row['obligation_identity']) for row in evidence if not row['is_current'])
-    if any(row['is_current'] for row in evidence):
+    if evidence.has_current_evidence:
         pending.append('historical_client_payment_evidence_requires_review')
-    if stale_evidence:
+    if evidence.stale_identities:
         pending.append('historical_client_payment_evidence_stale')
-    cursor.execute(_CLIENT_BANK_CANDIDATES_SQL, (case_no,))
-    bank_candidates = tuple(str(row['id']) for row in cursor.fetchall() if row['matches_selected_case'])
-    if bank_candidates:
+    if evidence.pending_bank_ids:
         pending.append('historical_client_bank_reconciliation_required')
     funding = None
     if pricing is not None and hours is not None and floor is not None and identity is not None:
@@ -299,7 +357,7 @@ def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end
     return ClientCasePaymentTerms(
         funding, historical_stages=True, service_end_date=service_end_date,
         full_subsidy_eligibility=eligibility, pending_reasons=tuple(pending),
-        stale_payment_evidence_identities=stale_evidence, pending_bank_row_identities=bank_candidates,
+        stale_payment_evidence_identities=evidence.stale_identities, pending_bank_row_identities=evidence.pending_bank_ids,
     )
 
 
