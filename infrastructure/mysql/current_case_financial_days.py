@@ -8,7 +8,10 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from domains.client_finance.obligation_planning import ClientChargeDay
 from domains.orders.lifecycle import OrderLifecycleStatus
-from infrastructure.mysql.order_terms_read_model import _resolve_client_pricing_charge_days
+from infrastructure.mysql.order_terms_read_model import (
+    _resolve_client_pricing_charge_days,
+    _validate_scheduling_aggregate_state,
+)
 from infrastructure.mysql.pricing_configuration_repository import (
     ServiceShorteningPricingBasis,
     _service_shortening_pricing_basis,
@@ -51,6 +54,8 @@ class _Order(BaseModel):
     service_days: int | None
     service_hours_per_day: Decimal | None
     effective_generation_id: int | None
+    aggregate_version: int
+    generation_counter: int
     generation_id: int | None
     lifecycle_count: int
     precision_restarted: int | None
@@ -72,6 +77,19 @@ class _Assignment(BaseModel):
     id: int
     staff_id: int
     status: str
+
+
+class _CommitmentCount(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True)
+    case_no: str
+    header_count: int
+
+
+class _FallbackDay(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True)
+    case_no: str
+    ordinal: int
+    service_date: date
 
 
 class _Generation:
@@ -97,8 +115,8 @@ def query_current_case_financial_days_batch(
     """Use the caller's read snapshot and return unknown for any incomplete case.
 
     Limits apply before filtering history. A sentinel makes the whole case
-    unknown. Nonformal fallback sources and historical actual-service facts are
-    deliberately outside this acquisition. Empty dates never establish zero T.
+    unknown. No-generation fallback uses the original pricing resolver.
+    Historical actual-service facts remain outside this acquisition.
     """
     if isinstance(case_nos, (str, bytes)):
         raise ValueError("current_financial_days_case_ids_invalid")
@@ -118,6 +136,7 @@ def query_current_case_financial_days_batch(
         cursor.execute(
             "SELECT requested.case_no AS requested_case_no,o.case_no,o.status,o.start_date,o.actual_start_date,o.actual_end_date,"
             "o.service_days,o.service_hours_per_day,a.effective_generation_id,g.id AS generation_id,"
+            "COALESCE(a.aggregate_version,0) AS aggregate_version,COALESCE(a.generation_counter,0) AS generation_counter,"
             "lifecycle.lifecycle_count,lifecycle.precision_restarted "
             f"FROM ({requested}) requested JOIN orders o ON o.case_no=requested.case_no "
             "LEFT JOIN scheduling_aggregates a ON a.case_no=o.case_no "
@@ -143,16 +162,27 @@ def query_current_case_financial_days_batch(
         missing = (
             "historical_actual_service_source_required" if order.status.startswith("歷史") else
             "lifecycle_history_limit" if order.lifecycle_count > MAX_CASE_HISTORY else
-            "formal_generation_required" if order.generation_id is None else
+            "formal_generation_required" if order.generation_id is None and order.effective_generation_id is not None else
             "service_terms_required" if order.service_days is None or order.service_hours_per_day is None else None
         )
         if missing is not None:
             result[case_no] = CurrentCaseFinancialDaysSource(case_no, missing=(missing,))
-        else:
-            orders[case_no] = order
+            continue
+        try:
+            _validate_scheduling_aggregate_state(order.model_dump())
+        except ValueError:
+            result[case_no] = CurrentCaseFinancialDaysSource(case_no, missing=("formal_generation_required",))
+            continue
+        orders[case_no] = order
     if not orders:
         return {case_no: result.get(aliases.get(case_no, case_no)) for case_no in cases}
     shortening, failures = _load_shortening_sources(connection, tuple(orders), orders)
+    fallback_orders = {case_no: order for case_no, order in orders.items() if order.generation_id is None}
+    if fallback_orders:
+        result.update(_load_no_generation_sources(connection, fallback_orders, shortening, failures))
+        orders = {case_no: order for case_no, order in orders.items() if order.generation_id is not None}
+    if not orders:
+        return {case_no: result.get(aliases.get(case_no, case_no)) for case_no in cases}
     generations, acquisition_failures = _load_generation_closure(connection, orders)
     failures.update(acquisition_failures)
     active = tuple(case_no for case_no in orders if case_no not in failures)
@@ -233,6 +263,129 @@ def query_current_case_financial_days_batch(
         else:
             result[case_no] = CurrentCaseFinancialDaysSource(case_no, days)
     return {case_no: result.get(aliases.get(case_no, case_no)) for case_no in cases}
+
+
+def _load_no_generation_sources(
+    connection: Any, orders: Mapping[str, _Order],
+    shortening: Mapping[str, ServiceShorteningPricingBasis | None], failures: dict[str, str],
+) -> dict[str, CurrentCaseFinancialDaysSource]:
+    for case_no in orders:
+        if case_no not in failures and shortening[case_no] is not None:
+            failures[case_no] = "shortening_actual_service_dates_required"
+    cases = tuple(case_no for case_no in orders if case_no not in failures)
+    committed: dict[str, tuple[ClientChargeDay, ...]] = dict.fromkeys(cases, ())
+    confirmed: dict[str, tuple[date, ...]] = dict.fromkeys(cases, ())
+    if cases:
+        requested = " UNION ALL ".join(
+            "SELECT CONVERT(%s USING utf8mb4) COLLATE utf8mb4_unicode_ci AS case_no" for _ in cases
+        )
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT requested.case_no,COUNT(header.id) AS header_count "
+                f"FROM ({requested}) requested LEFT JOIN LATERAL (SELECT commitment.id "
+                "FROM precontract_service_commitments commitment FORCE INDEX (idx_precontract_commitment_case) "
+                f"WHERE commitment.case_no=requested.case_no LIMIT {MAX_CASE_HISTORY + 1}) header ON TRUE "
+                "GROUP BY requested.case_no", cases,
+            )
+            for row in cursor.fetchall():
+                try:
+                    header = _CommitmentCount.model_validate(row)
+                except ValueError:
+                    failures[row["case_no"]] = "source_invalid"
+                else:
+                    if header.header_count > MAX_CASE_HISTORY:
+                        failures[header.case_no] = "commitment_history_limit"
+        bounded = tuple(case_no for case_no in cases if case_no not in failures)
+        if bounded:
+            requested = " UNION ALL ".join(
+                "SELECT CONVERT(%s USING utf8mb4) COLLATE utf8mb4_unicode_ci AS case_no" for _ in bounded
+            )
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT requested.case_no,selected.id AS ordinal,selected.service_date "
+                    f"FROM ({requested}) requested LEFT JOIN LATERAL (SELECT STRAIGHT_JOIN day.id,day.service_date "
+                    "FROM (SELECT STRAIGHT_JOIN commitment.id FROM precontract_service_commitments commitment "
+                    "FORCE INDEX (idx_precontract_commitment_case) "
+                    "LEFT JOIN precontract_service_commitment_events terminal FORCE INDEX (uq_precontract_commitment_terminal) "
+                    "ON terminal.commitment_id=commitment.id "
+                    "WHERE commitment.case_no=requested.case_no AND terminal.id IS NULL "
+                    f"LIMIT {MAX_CASE_HISTORY + 1}) header "
+                    "JOIN precontract_service_commitment_days day FORCE INDEX (uq_precontract_commitment_segment_date) "
+                    "ON day.commitment_id=header.id "
+                    f"LIMIT {MAX_CASE_HISTORY + 1}) selected ON TRUE", bounded,
+                )
+                committed_rows = cursor.fetchall()
+            grouped: dict[str, list[_FallbackDay]] = {case_no: [] for case_no in bounded}
+            for row in committed_rows:
+                if row["ordinal"] is None:
+                    continue
+                try:
+                    day = _FallbackDay.model_validate(row)
+                except ValueError:
+                    failures[row["case_no"]] = "source_invalid"
+                else:
+                    grouped[day.case_no].append(day)
+            for case_no, days in grouped.items():
+                if len(days) > MAX_CASE_HISTORY:
+                    failures[case_no] = "commitment_day_limit"
+                else:
+                    committed[case_no] = tuple(ClientChargeDay(day.service_date, False)
+                        for day in sorted(days, key=lambda day: (day.service_date, day.ordinal)))
+        needs_confirmation = tuple(case_no for case_no in cases if case_no not in failures and not committed[case_no])
+        if needs_confirmation:
+            requested = " UNION ALL ".join(
+                "SELECT CONVERT(%s USING utf8mb4) COLLATE utf8mb4_unicode_ci AS case_no" for _ in needs_confirmation
+            )
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT requested.case_no,day.ordinal,day.service_date "
+                    f"FROM ({requested}) requested "
+                    "LEFT JOIN confirmed_service_date_versions confirmation FORCE INDEX (uq_confirmed_service_date_current) "
+                    "ON confirmation.case_no=requested.case_no AND confirmation.is_current=1 "
+                    "LEFT JOIN LATERAL (SELECT confirmed_day.ordinal,confirmed_day.service_date FROM confirmed_service_date_days confirmed_day "
+                    "FORCE INDEX (PRIMARY) WHERE confirmed_day.confirmed_version_id=confirmation.id "
+                    f"LIMIT {MAX_CASE_HISTORY + 1}) day ON TRUE", needs_confirmation,
+                )
+                confirmed_rows = cursor.fetchall()
+            grouped = {case_no: [] for case_no in needs_confirmation}
+            for row in confirmed_rows:
+                if row["ordinal"] is None:
+                    continue
+                try:
+                    day = _FallbackDay.model_validate(row)
+                except ValueError:
+                    failures[row["case_no"]] = "source_invalid"
+                else:
+                    grouped[day.case_no].append(day)
+            for case_no, days in grouped.items():
+                if len(days) > MAX_CASE_HISTORY:
+                    failures[case_no] = "confirmation_day_limit"
+                else:
+                    confirmed[case_no] = tuple(day.service_date for day in sorted(days, key=lambda day: day.ordinal))
+    result: dict[str, CurrentCaseFinancialDaysSource] = {}
+    for case_no, order in orders.items():
+        if case_no in failures:
+            result[case_no] = CurrentCaseFinancialDaysSource(case_no, missing=(failures[case_no],))
+            continue
+        if not committed[case_no] and not confirmed[case_no] and order.service_days is not None and order.service_days > MAX_CASE_HISTORY:
+            result[case_no] = CurrentCaseFinancialDaysSource(case_no, missing=("planned_day_limit",))
+            continue
+
+        def unavailable_financial_days() -> NoReturn:
+            raise _SourceUnavailable("formal_generation_required")
+
+        try:
+            days = _resolve_client_pricing_charge_days(
+                order.model_dump(), None, (), allow_planned=True,
+                committed_days=lambda: committed[case_no], confirmed_dates=lambda: confirmed[case_no],
+                holiday_excluded=lambda: False, financial_days=unavailable_financial_days,
+            )
+        except (ValueError, TypeError, KeyError, OverflowError):
+            result[case_no] = CurrentCaseFinancialDaysSource(case_no, missing=("source_invalid",))
+        else:
+            result[case_no] = (CurrentCaseFinancialDaysSource(case_no, days) if days else
+                CurrentCaseFinancialDaysSource(case_no, missing=("formal_effective_days_required",)))
+    return result
 
 
 def _load_shortening_sources(connection: Any, cases: tuple[str, ...], orders: Mapping[str, _Order]) -> tuple[dict[str, ServiceShorteningPricingBasis | None], dict[str, str]]:

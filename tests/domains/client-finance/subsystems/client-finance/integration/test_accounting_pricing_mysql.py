@@ -4541,7 +4541,10 @@ def _current_financial_snapshot(connection: Any) -> dict[str, object]:
                       'scheduling_rebuild_events', 'scheduling_rebuild_lineage', 'scheduling_command_receipts',
                       'service_date_adjustment_receipts', 'order_terms_change_events',
                       'order_terms_apply_receipts', 'order_lifecycle_state_events',
-                      'confirmed_service_date_versions', 'confirmed_service_date_days'):
+                      'confirmed_service_date_versions', 'confirmed_service_date_days',
+                      'precontract_service_commitments', 'precontract_service_commitment_days',
+                      'precontract_service_commitment_events', 'caregiver_matching_plans',
+                      'caregiver_matching_plan_segments'):
             cursor.execute('SELECT * FROM ' + table + ' ORDER BY ' + (
                 'case_no' if table in ('orders', 'scheduling_aggregates') else
                 'holiday_date' if table == 'holidays' else
@@ -4681,7 +4684,7 @@ def test_historical_accounting_current_financial_days_same_snapshot_parity_mysql
         assert query_current_case_financial_days_batch(recording, tuple(reversed(requested))) == batch
         present = {case_no: source for case_no, source in batch.items() if source is not None}
         assert set(cases.values()) <= present.keys()
-        known = ('merge', 'reverse', 'actual-start', 'cancellation', 'restart', 'zero', 'short-valid')
+        known = ('merge', 'reverse', 'actual-start', 'cancellation', 'restart', 'zero', 'short-valid', 'no-generation')
         with connection.cursor() as cursor:
             for label in known:
                 case_no = cases[label]
@@ -4711,9 +4714,9 @@ def test_historical_accounting_current_financial_days_same_snapshot_parity_mysql
                 assert present[cases[label]].missing == ('shortening_actual_service_dates_required',)
                 assert query_case_pricing_total(connection, cases[label]) is None
             assert present[cases['history']].missing == ('historical_actual_service_source_required',)
-            assert present[cases['no-generation']].missing == ('formal_generation_required',)
-            for label in ('history', 'no-generation'):
-                assert present[cases[label]].charge_days == ()
+            assert present[cases['history']].charge_days == ()
+            assert tuple(day.service_date for day in present[cases['no-generation']].charge_days) == (
+                date(2040, 1, 1), date(2040, 1, 2))
             cancellation = generations['cancellation']
             ancestor = original_ancestor['cancellation']
             financial = load_payroll_service_dates(cursor, cancellation.generation_id,
@@ -4762,15 +4765,20 @@ def test_historical_accounting_current_financial_days_input_and_database_error_m
 
 def _current_financial_explain(
     connection: Any, statements: list[tuple[str, tuple[object, ...]]], label: str,
+    *, handler_read_limit: int | None = None,
 ) -> None:
+    def read_counters(cursor: Any) -> dict[str, int]:
+        cursor.execute("SHOW SESSION STATUS LIKE 'Handler_read_%'")
+        return {row['Variable_name']: int(row['Value']) for row in cursor.fetchall()}
+
     directory = Path('scratch/formal-adjustment-receipts-source/current-case-financial-days')
     directory.mkdir(parents=True, exist_ok=True)
     for index, (sql, params) in enumerate(statements):
         with connection.cursor() as cursor:
-            before_reads = _birth_read_counters(cursor)
+            before_reads = read_counters(cursor)
             cursor.execute(sql, params)
             returned = cursor.fetchall()
-            after_reads = _birth_read_counters(cursor)
+            after_reads = read_counters(cursor)
             cursor.execute('EXPLAIN ANALYZE ' + sql, params)
             text_plan = '\n'.join(str(next(iter(row.values()))) for row in cursor.fetchall())
             cursor.execute('EXPLAIN FORMAT=JSON ' + sql, params)
@@ -4787,6 +4795,8 @@ def _current_financial_explain(
         (directory / (stem + '-work.json')).write_text(json.dumps(evidence, indent=2), encoding='utf-8')
         print(f'Current financial days {label} query {index}, 128 unrelated populated cases:\n{text_plan}')
         print(f'Current financial days {label} query {index}, JSON:\n{json.dumps(plan, indent=2)}')
+        if handler_read_limit is not None:
+            assert sum(after_reads[key] - before_reads[key] for key in before_reads) <= handler_read_limit, evidence
         probes: list[dict[str, Any]] = []
 
         def visit(value: object) -> None:
@@ -4803,6 +4813,17 @@ def _current_financial_explain(
 
         visit(plan)
         assert probes, plan
+        if handler_read_limit is not None:
+            indexes = {
+                'commitment': 'idx_precontract_commitment_case',
+                'terminal': 'uq_precontract_commitment_terminal',
+                'day': 'uq_precontract_commitment_segment_date',
+                'confirmation': 'uq_confirmed_service_date_current',
+                'confirmed_day': 'PRIMARY',
+            }
+            for probe in probes:
+                if probe['table_name'] in indexes:
+                    assert probe.get('key') == indexes[probe['table_name']], plan
         assert all(probe['access_type'] in ('const', 'eq_ref', 'ref', 'range', 'system') for probe in probes), plan
         assert not any(
             re.search(r'Table scan on ' + re.escape(str(probe['table_name'])) + r'(?=\s|$)', text_plan)
@@ -4934,6 +4955,272 @@ def test_historical_accounting_current_financial_days_source_overflow_unknown_my
         recording = _HistoricalTotalReadConnection(connection)
         result = query_current_case_financial_days_batch(recording, (case_no,))[case_no]
         assert result is not None and result.charge_days == () and result.missing == (reason,)
+        assert _current_financial_snapshot(connection) == before
+        connection.rollback()
+    finally:
+        connection.close()
+
+
+def _seed_current_financial_commitment(
+    cursor: Any, case_no: str, number: int, staff_ids: tuple[int, ...],
+    rows: tuple[tuple[int, date], ...], *, terminal: str | None = None,
+) -> int:
+    start = min((day for _, day in rows), default=date(2042, 1, 1))
+    end = max((day for _, day in rows), default=start)
+    cursor.execute(
+        'INSERT INTO caregiver_matching_plans(case_no,version,status,start_date,end_date,created_by) '
+        "VALUES(%s,%s,'accepted',%s,%s,'synthetic')", (case_no, number, start, end),
+    )
+    plan = int(cursor.lastrowid)
+    segments: list[int] = []
+    for ordinal, staff in enumerate(staff_ids, 1):
+        cursor.execute(
+            'INSERT INTO caregiver_matching_plan_segments(plan_id,segment_order,staff_id,'
+            'assigned_start_date,assigned_end_date) VALUES(%s,%s,%s,%s,%s)',
+            (plan, ordinal, staff, start, end),
+        )
+        segments.append(int(cursor.lastrowid))
+    cursor.execute(
+        'INSERT INTO precontract_service_commitments(case_no,matching_plan_id,commitment_key,'
+        "plan_snapshot_sha256,created_by) VALUES(%s,%s,%s,%s,'synthetic')",
+        (case_no, plan, f'{case_no}:commitment:{number}', 'a' * 64),
+    )
+    commitment = int(cursor.lastrowid)
+    if rows:
+        cursor.executemany(
+            'INSERT INTO precontract_service_commitment_days(commitment_id,matching_segment_id,staff_id,service_date) '
+            'VALUES(%s,%s,%s,%s)',
+            [(commitment, segments[owner], staff_ids[owner], day) for owner, day in rows],
+        )
+    if terminal is not None:
+        cursor.execute(
+            'INSERT INTO precontract_service_commitment_events(commitment_id,event_type,event_key,actor,payload) '
+            "VALUES(%s,%s,%s,'synthetic','{}')", (commitment, terminal, f'{case_no}:terminal:{number}'),
+        )
+    return commitment
+
+
+def _seed_current_financial_confirmation(
+    cursor: Any, case_no: str, dates: tuple[date, ...], *, current: bool = True,
+) -> None:
+    cursor.execute(
+        'INSERT INTO confirmed_service_date_versions(case_no,version,order_version,scheduling_version,'
+        'service_day_count,service_date_fingerprint,is_current,confirmed_by_actor_id) '
+        "VALUES(%s,1,99,77,%s,%s,%s,'synthetic')", (case_no, len(dates), 'a' * 64, 1 if current else None),
+    )
+    version = int(cursor.lastrowid)
+    if dates:
+        cursor.executemany(
+            'INSERT INTO confirmed_service_date_days(confirmed_version_id,ordinal,service_date) VALUES(%s,%s,%s)',
+            [(version, ordinal, day) for ordinal, day in enumerate(dates, 1)],
+        )
+
+
+def test_historical_accounting_current_financial_days_no_generation_fallback_parity_mysql(database: str) -> None:
+    from infrastructure.mysql.current_case_financial_days import query_current_case_financial_days_batch
+    from infrastructure.mysql.order_terms_read_model import load_client_pricing_charge_days, select_order
+
+    labels = ('commitment', 'cancelled', 'converted', 'confirmation', 'stale', 'planned', 'empty-current',
+              'empty-aggregate', 'version-conflict', 'counter-conflict',
+              'missing-start', 'shortening', 'invalid-generation', 'historical', 'zero-days', 'negative-days', 'missing-terms')
+    cases = {label: '466FB' + label.replace('-', '').upper() for label in labels}
+    for case_no in cases.values():
+        seed_case(case_no)
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("INSERT INTO staff(name) VALUES('Synthetic fallback first owner')")
+            first = int(cursor.lastrowid)
+            cursor.execute("INSERT INTO staff(name) VALUES('Synthetic fallback second owner')")
+            second = int(cursor.lastrowid)
+            for label, case_no in cases.items():
+                cursor.execute(
+                    "UPDATE orders SET status='服務中',start_date='2042-01-01',actual_start_date='2042-02-01',"
+                    'service_days=3,service_hours_per_day=8 WHERE case_no=%s', (case_no,),
+                )
+                if label == 'commitment':
+                    _seed_current_financial_commitment(cursor, case_no, 1, (first, second), (
+                        (0, date(2042, 3, 3)), (1, date(2042, 3, 1)), (0, date(2042, 3, 1))))
+                    _seed_current_financial_commitment(cursor, case_no, 2, (second,), ((0, date(2042, 3, 2)),))
+                    _seed_current_financial_confirmation(cursor, case_no, (date(2042, 4, 1),))
+                elif label in ('cancelled', 'converted'):
+                    _seed_current_financial_commitment(cursor, case_no, 1, (first,),
+                        ((0, date(2042, 3, 1)),), terminal=label)
+                    _seed_current_financial_confirmation(cursor, case_no, (date(2042, 4, 2), date(2042, 4, 1)))
+                elif label in ('confirmation', 'stale', 'empty-current', 'shortening'):
+                    _seed_current_financial_confirmation(cursor, case_no,
+                        () if label == 'empty-current' else (date(2042, 4, 2), date(2042, 4, 1)),
+                        current=label != 'stale')
+                if label == 'shortening':
+                    _seed_current_financial_commitment(cursor, case_no, 1, (first,), ((0, date(2042, 3, 1)),))
+                    _seed_current_freeze_terms(cursor, case_no, 4, 3, 1, scheduling=0)
+                elif label == 'missing-start':
+                    cursor.execute('UPDATE orders SET start_date=NULL WHERE case_no=%s', (case_no,))
+                elif label == 'invalid-generation':
+                    invalid = _seed_current_financial_generation(cursor, case_no, 1, (first,), (), effective=False)
+                    cursor.execute(
+                        'INSERT INTO scheduling_aggregates(case_no,aggregate_version,generation_counter,effective_generation_id) '
+                        'VALUES(%s,1,1,%s)', (case_no, invalid.generation_id),
+                    )
+                elif label in ('empty-aggregate', 'version-conflict', 'counter-conflict'):
+                    cursor.execute(
+                        'INSERT INTO scheduling_aggregates(case_no,aggregate_version,generation_counter,effective_generation_id) '
+                        'VALUES(%s,%s,%s,NULL)',
+                        (case_no, int(label == 'version-conflict'), int(label == 'counter-conflict')),
+                    )
+                elif label == 'historical':
+                    cursor.execute("UPDATE orders SET status='歷史訂單－服務完成' WHERE case_no=%s", (case_no,))
+                elif label in ('zero-days', 'negative-days', 'missing-terms'):
+                    cursor.execute('UPDATE orders SET service_days=%s WHERE case_no=%s',
+                        (None if label == 'missing-terms' else 0 if label == 'zero-days' else -1, case_no))
+        connection.commit()
+        with connection.cursor() as cursor:
+            cursor.execute('START TRANSACTION READ ONLY')
+        before = _current_financial_snapshot(connection)
+        recording = _HistoricalTotalReadConnection(connection)
+        batch = query_current_case_financial_days_batch(recording, tuple(cases.values()))
+        assert all('holidays' not in sql and 'staff_schedule' not in sql and 'scheduling_rebuild_lineage' not in sql
+                   for sql, _ in recording.statements)
+        known = ('commitment', 'cancelled', 'converted', 'confirmation', 'stale', 'planned', 'empty-current', 'empty-aggregate')
+        with connection.cursor() as cursor:
+            for label in known:
+                case_no = cases[label]
+                cursor.execute('SELECT effective_generation_id FROM scheduling_aggregates WHERE case_no=%s', (case_no,))
+                aggregate = cursor.fetchone()
+                if label == 'empty-aggregate':
+                    assert aggregate == {'effective_generation_id': None}
+                else:
+                    assert aggregate is None
+                order = select_order(cursor, case_no, lock=False)
+                single = load_client_pricing_charge_days(cursor, order, lock=False)
+                assert single
+                source = batch[case_no]
+                assert source is not None and source.missing == () and source.charge_days == single
+                assert all(day.holiday_hours == 0 and day.holiday_hour_segments == () for day in single)
+            for label in ('version-conflict', 'counter-conflict'):
+                with pytest.raises(ValueError, match='scheduling_generation_conflict'):
+                    load_client_pricing_charge_days(cursor, select_order(cursor, cases[label], lock=False), lock=False)
+            order = select_order(cursor, cases['shortening'], lock=False)
+            assert load_client_pricing_charge_days(cursor, order, lock=False, allow_planned=False) == ()
+            with pytest.raises(ValueError, match='order_terms_start_date_required'):
+                load_client_pricing_charge_days(cursor, select_order(cursor, cases['missing-start'], lock=False), lock=False)
+        expected = {
+            'commitment': (date(2042, 3, 1), date(2042, 3, 1), date(2042, 3, 2), date(2042, 3, 3)),
+            'cancelled': (date(2042, 4, 2), date(2042, 4, 1)),
+            'converted': (date(2042, 4, 2), date(2042, 4, 1)),
+            'confirmation': (date(2042, 4, 2), date(2042, 4, 1)),
+        }
+        for label in ('stale', 'planned', 'empty-current', 'empty-aggregate'):
+            expected[label] = tuple(date(2042, 1, 1) + timedelta(days=i) for i in range(3))
+        for label, dates in expected.items():
+            source = batch[cases[label]]
+            assert source is not None and tuple(day.service_date for day in source.charge_days) == dates
+        missing = {
+            'version-conflict': 'formal_generation_required', 'counter-conflict': 'formal_generation_required',
+            'missing-start': 'source_invalid', 'shortening': 'shortening_actual_service_dates_required',
+            'invalid-generation': 'formal_generation_required', 'historical': 'historical_actual_service_source_required',
+            'zero-days': 'formal_effective_days_required', 'negative-days': 'formal_effective_days_required',
+            'missing-terms': 'service_terms_required',
+        }
+        for label, reason in missing.items():
+            source = batch[cases[label]]
+            assert source is not None and source.charge_days == () and source.missing == (reason,)
+        assert _current_financial_snapshot(connection) == before
+        connection.rollback()
+    finally:
+        connection.close()
+
+
+def test_historical_accounting_current_financial_days_no_generation_hundred_source_work_mysql(database: str) -> None:
+    from infrastructure.mysql.current_case_financial_days import query_current_case_financial_days_batch
+    from infrastructure.mysql.order_terms_read_model import load_client_pricing_charge_days, select_order
+
+    requested = tuple(f'466FBBATCH{i:03}' for i in range(100))
+    unrelated = tuple(f'466FBUNRELATED{i:03}' for i in range(128))
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("INSERT INTO staff(name) VALUES('Synthetic bounded fallback owner')")
+            staff = int(cursor.lastrowid)
+            for index, case_no in enumerate((*requested, *unrelated)):
+                cursor.execute("INSERT INTO clients(case_no,name,identity_status) VALUES(%s,'Synthetic fallback bound','非市民')", (case_no,))
+                cursor.execute(
+                    'INSERT INTO orders(case_no,client_id,status,start_date,actual_start_date,service_days,service_hours_per_day) '
+                    "VALUES(%s,%s,'服務中','2043-01-01','2043-02-01',2,8)", (case_no, cursor.lastrowid),
+                )
+                _seed_current_financial_commitment(cursor, case_no, 1, (staff,),
+                    ((0, date(2043, 3, 1)),), terminal='cancelled' if index % 2 == 0 else None)
+                _seed_current_financial_confirmation(cursor, case_no, (date(2043, 4, 1), date(2043, 4, 2)))
+        connection.commit()
+        with connection.cursor() as cursor:
+            cursor.execute('START TRANSACTION READ ONLY')
+        before = _current_financial_snapshot(connection)
+        recording = _HistoricalTotalReadConnection(connection)
+        batch = query_current_case_financial_days_batch(recording, requested)
+        hundred_statements = list(recording.statements)
+        assert tuple(batch) == requested
+        with connection.cursor() as cursor:
+            for case_no in requested:
+                source = batch[case_no]
+                assert source is not None and source.missing == ()
+                assert source.charge_days == load_client_pricing_charge_days(
+                    cursor, select_order(cursor, case_no, lock=False), lock=False)
+        assert query_current_case_financial_days_batch(recording, requested[:1]) == {requested[0]: batch[requested[0]]}
+        one_statements = recording.statements[len(hundred_statements):]
+        assert len(one_statements) == len(hundred_statements) == 5
+        assert not any(value in unrelated for _, params in hundred_statements for value in params)
+        _current_financial_explain(connection, one_statements, 'fallback-one', handler_read_limit=20)
+        _current_financial_explain(connection, hundred_statements, 'fallback-hundred', handler_read_limit=2000)
+        assert _current_financial_snapshot(connection) == before
+        connection.rollback()
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize('source,reason', [
+    ('header', 'commitment_history_limit'),
+    ('empty-header-boundary', None),
+    ('commitment-day', 'commitment_day_limit'),
+    ('confirmation-day', 'confirmation_day_limit'),
+    ('planned', 'planned_day_limit'),
+])
+def test_historical_accounting_current_financial_days_no_generation_overflow_unknown_mysql(
+    database: str, source: str, reason: str | None,
+) -> None:
+    from infrastructure.mysql.current_case_financial_days import MAX_CASE_HISTORY, query_current_case_financial_days_batch
+    from infrastructure.mysql.order_terms_read_model import load_client_pricing_charge_days, select_order
+
+    case_no = '466FBOVER' + source.replace('-', '').upper()
+    seed_case(case_no)
+    connection = mysql_adapter.get_connection()
+    dates = tuple(date(2044, 1, 1) + timedelta(days=i) for i in range(MAX_CASE_HISTORY + 1))
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute('UPDATE orders SET start_date=%s,service_days=%s WHERE case_no=%s',
+                           (dates[0], len(dates) if source == 'planned' else 2, case_no))
+            cursor.execute("INSERT INTO staff(name) VALUES('Synthetic fallback overflow owner')")
+            staff = int(cursor.lastrowid)
+            if source in ('header', 'empty-header-boundary'):
+                for number in range(1, MAX_CASE_HISTORY + (2 if source == 'header' else 1)):
+                    _seed_current_financial_commitment(cursor, case_no, number, (staff,), (),
+                        terminal='cancelled' if source == 'header' else None)
+            elif source == 'commitment-day':
+                _seed_current_financial_commitment(cursor, case_no, 1, (staff,), tuple((0, day) for day in dates))
+            elif source == 'confirmation-day':
+                _seed_current_financial_confirmation(cursor, case_no, dates)
+        connection.commit()
+        with connection.cursor() as cursor:
+            cursor.execute('START TRANSACTION READ ONLY')
+        before = _current_financial_snapshot(connection)
+        with connection.cursor() as cursor:
+            assert load_client_pricing_charge_days(cursor, select_order(cursor, case_no, lock=False), lock=False)
+        batch = query_current_case_financial_days_batch(connection, (case_no,))
+        result = batch[case_no]
+        assert result is not None
+        if reason is None:
+            assert result.missing == () and tuple(day.service_date for day in result.charge_days) == dates[:2]
+        else:
+            assert result.charge_days == () and result.missing == (reason,)
         assert _current_financial_snapshot(connection) == before
         connection.rollback()
     finally:
