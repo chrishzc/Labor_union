@@ -2,8 +2,10 @@
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
+import time
 import zipfile
 
 import pytest
@@ -35,6 +37,122 @@ $statePath=Join-Path $runtimeDirectory 'frontend-control\state.json'
              'MANAGER_TEST_DIRECTORY': str(directory), **environment},
         capture_output=True, text=True, encoding='utf-8', timeout=30,
     )
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Native Windows TCP listener ownership')
+@pytest.mark.parametrize('listener_changed', [False, True])
+def test_explicit_stop_clears_only_the_original_reserved_listeners(
+    tmp_path: Path, listener_changed: bool,
+) -> None:
+    fixture = '''
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import time
+
+with socket.socket() as server:
+    server.bind(('127.0.0.1', 0))
+    server.listen()
+    ready = Path(sys.argv[1])
+    pending = ready.with_suffix('.tmp')
+    pending.write_text(json.dumps({'pid': os.getpid(), 'port': server.getsockname()[1]}))
+    pending.replace(ready)
+    time.sleep(90)
+'''
+    processes: list[subprocess.Popen[bytes]] = []
+    try:
+        probes = []
+        for port in (8000, 5173, 18080):
+            ready = tmp_path / f'{port}.json'
+            process = subprocess.Popen(
+                [str(Path(sys.base_prefix) / 'python.exe'), '-c', fixture, str(ready)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            processes.append(process)
+            deadline = time.monotonic() + 12
+            while not ready.is_file():
+                assert process.poll() is None and time.monotonic() < deadline
+                time.sleep(0.05)
+            probe = json.loads(ready.read_text(encoding='utf-8'))
+            assert probe['pid'] == process.pid
+            probes.append({**probe, 'projectedPort': port})
+
+        result = run_manager_functions(r'''
+$script:reads = 0
+$probes = ConvertFrom-Json $env:STOP_TEST_PROBES
+function Get-CimInstance {
+    param($Namespace,$Query,$OperationTimeoutSec,$ErrorAction)
+    $ports = @([regex]::Matches($Query, '\bLocalPort\s*=\s*(\d+)') | ForEach-Object { [int]$_.Groups[1].Value } | Sort-Object)
+    if (($ports -join ',') -ne '5173,8000' -or $Query -notmatch '\bState\s*=\s*2\b') {
+        throw 'The query must select just the two reserved TCP listeners.'
+    }
+    $script:reads++
+    foreach ($target in @($probes | Where-Object projectedPort -in $ports)) {
+        $source = $target
+        if ($env:STOP_TEST_CHANGED -eq '1' -and $script:reads -gt 1 -and $target.projectedPort -eq 8000) {
+            $source = $probes | Where-Object projectedPort -eq 18080
+        }
+        $listener = @(NetTCPIP\Get-NetTCPConnection -LocalPort $source.port -State Listen -ErrorAction SilentlyContinue |
+            Where-Object OwningProcess -eq $source.pid)
+        if ($listener.Count -eq 1) {
+            [pscustomobject]@{ LocalPort=$target.projectedPort; OwningProcess=$source.pid }
+        }
+    }
+}
+$failed = $false
+try { Invoke-ManagerAction 'stop' }
+catch {
+    $failed = $true
+    Write-Host $_.Exception.Message
+}
+if ($failed -ne ($env:STOP_TEST_CHANGED -eq '1')) { throw 'Unexpected stop result.' }
+''', tmp_path, STOP_TEST_PROBES=json.dumps(probes), STOP_TEST_CHANGED=str(int(listener_changed)))
+        assert result.returncode == 0, result.stdout + result.stderr
+        processes[1].wait(timeout=5)
+        assert 'TCP 5173 已釋放' in result.stdout
+        if listener_changed:
+            assert f"TCP 8000 仍被占用（PID {probes[2]['pid']}）" in result.stdout
+            assert processes[0].poll() is None
+        else:
+            assert 'TCP 8000 已釋放' in result.stdout
+            processes[0].wait(timeout=5)
+        with socket.create_connection(('127.0.0.1', probes[2]['port']), timeout=2):
+            assert processes[2].poll() is None
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Native Windows stop sequencing')
+@pytest.mark.parametrize('failure', ['stop_failed', 'foreign_state'])
+def test_explicit_stop_does_not_clear_ports_if_managed_stop_fails(tmp_path: Path, failure: str) -> None:
+    result = run_manager_functions(r'''
+$script:queried=$false
+if ($env:STOP_TEST_FAILURE -eq 'foreign_state') {
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $statePath))
+    Write-FrontendControlJson $statePath @{
+        contract='windows-frontend-control/v1'; project_root='C:\different-installation'
+        api_port=8000; react_port=5173
+    }
+    $expected='Cannot verify that the runtime state belongs'
+}
+else {
+    function Get-ManagedStopState { return [pscustomobject]@{contract='windows-frontend-control/v1'} }
+    function powershell.exe { $global:LASTEXITCODE=17 }
+    $expected='Stop failed'
+}
+function Get-ReservedPortListeners { $script:queried=$true; throw 'Unexpected listener query' }
+$rejected=$false
+try { Invoke-ManagerAction 'stop' }
+catch { $rejected=$_.Exception.Message -match $expected }
+if (-not $rejected -or $script:queried) { throw 'Cleanup ran before the managed stop was confirmed.' }
+''', tmp_path, STOP_TEST_FAILURE=failure)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Native Windows startup configuration')
@@ -88,9 +206,10 @@ $ErrorActionPreference='Stop'
 # Emulate a non-UTF-8 Windows default, even on machines with UTF-8 ACP enabled.
 $PSDefaultParameterValues['Get-Content:Encoding']='Ascii'
 [void][IO.Directory]::CreateDirectory((Split-Path -Parent $statePath))
+$fixtureSupervisor = Get-Process -Id ([int]$env:MANAGER_FIXTURE_SUPERVISOR_PID)
 Write-FrontendControlJson $statePath @{
     contract='windows-frontend-control/v1';project_root=$ProjectRoot
-    supervisor_pid=$PID;supervisor_start_time=(Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')
+    supervisor_pid=$fixtureSupervisor.Id;supervisor_start_time=$fixtureSupervisor.StartTime.ToUniversalTime().ToString('o')
     api_port=8000;react_port=5173;runtime_status='ready';roots=@()
 }
 $state=Get-ManagedState
@@ -98,10 +217,12 @@ if($state.project_root -cne $ProjectRoot){throw 'UTF-8 project root was corrupte
 $supervisorPath=Join-Path $ProjectRoot 'supervisor.ps1'
 $PythonPath='unused-python'
 function Set-RuntimeEnvironment {}
+function Get-ReservedPortListeners {}
 function New-ManagedArtifact {return (Join-Path $ProjectRoot 'artifact')}
 function Get-RemoteDisplayUrl {return 'https://example.invalid/'}
 Invoke-ManagerAction $env:ACTION_TEST
 ''', root, ACTION_TEST=action,
+        MANAGER_FIXTURE_SUPERVISOR_PID=str(os.getpid()),
         CONTROL_TEST_PATH=str(ROOT / 'scripts/launchers/windows_frontend_control.ps1'))
     assert result.returncode == 0, result.stdout + result.stderr
     if action != 'status':

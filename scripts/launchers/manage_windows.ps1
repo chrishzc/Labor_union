@@ -133,6 +133,39 @@ function Get-ManagedState {
     return $state
 }
 
+function Get-ManagedStopState {
+    if (-not (Test-Path -LiteralPath $statePath)) { return $null }
+    $state = Read-FrontendControlJson $statePath
+    if (-not $state -or $state.contract -ne 'windows-frontend-control/v1' -or
+        -not (Test-IsSamePath $state.project_root $ProjectRoot) -or
+        $state.api_port -ne 8000 -or $state.react_port -ne 5173) {
+        throw 'Cannot verify that the runtime state belongs to this installation.'
+    }
+    $ownerPid = 0
+    if (-not [int]::TryParse([string]$state.supervisor_pid, [ref]$ownerPid) -or
+        $ownerPid -le 4 -or $ownerPid -eq $PID -or -not $state.supervisor_start_time) {
+        throw 'Cannot verify the recorded supervisor identity.'
+    }
+    $expectedStart = ([datetime]$state.supervisor_start_time).ToUniversalTime()
+    try { $owner = Get-Process -Id $ownerPid -ErrorAction Stop }
+    catch {
+        if ($_.FullyQualifiedErrorId -ne 'NoProcessFoundForGivenId,Microsoft.PowerShell.Commands.GetProcessCommand') { throw }
+        $owner = $null
+    }
+    if ($owner) {
+        try {
+            $ownerStart = $owner.StartTime.ToUniversalTime()
+            if ($ownerStart -eq $expectedStart) { return $state }
+        }
+        finally { $owner.Dispose() }
+        if ($ownerStart -lt $expectedStart) { throw 'Cannot verify the recorded supervisor start time.' }
+    }
+    if ($state.runtime_status -in @('stopping', 'failed') -and $state.cleanup_confirmed -ne $true) {
+        throw 'Previous managed runtime cleanup was not confirmed.'
+    }
+    return $null
+}
+
 function Assert-ProgramEnvironment {
     if (-not (Test-Path -LiteralPath $PythonPath)) { throw 'Run setup first: the project Python environment is missing.' }
     if (-not (Test-Path -LiteralPath (Join-Path $ProjectRoot 'ui_react\node_modules\vite\bin\vite.js'))) {
@@ -181,11 +214,167 @@ function New-ManagedArtifact {
 }
 
 function Stop-ManagedRuntime {
-    $state = Get-ManagedState
+    param([switch]$RequireConfirmedState)
+    $state = if ($RequireConfirmedState) { Get-ManagedStopState } else { Get-ManagedState }
     if (-not $state) { Write-Host '[Stopped] No managed runtime is running.'; return }
     & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $supervisorPath `
         -ProjectRoot $ProjectRoot -PythonPath $PythonPath -StopRuntime
     if ($LASTEXITCODE -ne 0) { throw 'Stop failed; do not start another host.' }
+}
+
+function Get-ReservedPortListeners {
+    # State 2 is TCP Listen. An empty CIM query result means neither port is listening.
+    Get-CimInstance -Namespace root/StandardCimv2 `
+        -Query 'SELECT LocalPort, OwningProcess FROM MSFT_NetTCPConnection WHERE State = 2 AND (LocalPort = 8000 OR LocalPort = 5173)' `
+        -OperationTimeoutSec 5 -ErrorAction Stop
+}
+
+function Open-ReservedPortProcess {
+    param([int]$ProcessId)
+    if (-not ('LaborUnion.ReservedPortProcess' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace LaborUnion
+{
+    public sealed class ReservedPortProcess : IDisposable
+    {
+        private const uint TerminateAccess = 0x0001;
+        private const uint QueryLimitedInformation = 0x1000;
+        private const uint Synchronize = 0x00100000;
+        private const uint WaitTimeout = 258;
+        private readonly SafeProcessHandle handle;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern SafeProcessHandle OpenProcess(uint access, bool inheritHandle, int processId);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetProcessTimes(SafeProcessHandle process, out long creation, out long exit, out long kernel, out long user);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool IsProcessCritical(SafeProcessHandle process, out bool critical);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool TerminateProcess(SafeProcessHandle process, uint exitCode);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WaitForSingleObject(SafeProcessHandle process, uint milliseconds);
+
+        public ReservedPortProcess(int processId)
+        {
+            handle = OpenProcess(TerminateAccess | QueryLimitedInformation | Synchronize, false, processId);
+            if (handle.IsInvalid)
+            {
+                var error = new Win32Exception();
+                handle.Dispose();
+                throw error;
+            }
+        }
+
+        public DateTime StartTime
+        {
+            get
+            {
+                long creation, exit, kernel, user;
+                if (!GetProcessTimes(handle, out creation, out exit, out kernel, out user)) throw new Win32Exception();
+                return DateTime.FromFileTimeUtc(creation);
+            }
+        }
+
+        public bool IsCritical
+        {
+            get
+            {
+                bool critical;
+                if (!IsProcessCritical(handle, out critical)) throw new Win32Exception();
+                return critical;
+            }
+        }
+
+        public bool HasExited { get { return WaitForExit(0); } }
+
+        public void Terminate()
+        {
+            if (TerminateProcess(handle, 1)) return;
+            var error = new Win32Exception();
+            if (!HasExited) throw error;
+        }
+
+        public bool WaitForExit(uint milliseconds)
+        {
+            uint result = WaitForSingleObject(handle, milliseconds);
+            if (result == 0) return true;
+            if (result == WaitTimeout) return false;
+            throw new Win32Exception();
+        }
+
+        public void Dispose() { handle.Dispose(); }
+    }
+}
+'@
+    }
+    return [LaborUnion.ReservedPortProcess]::new($ProcessId)
+}
+
+function Stop-ReservedPortListeners {
+    $ports = @(8000, 5173)
+    $targets = [System.Collections.Generic.List[object]]::new()
+    $cleanupError = $null
+    $listenerPid = $null
+    try {
+        $snapshotStarted = [datetime]::UtcNow
+        $listeners = @(Get-ReservedPortListeners | Where-Object { $_.LocalPort -in $ports })
+        foreach ($listener in ($listeners | Group-Object OwningProcess)) {
+            $listenerPid = [int]$listener.Name
+            if ($listenerPid -le 4 -or $listenerPid -eq $PID) { throw '系統程序或管理器受到保護。' }
+            $target = [pscustomobject]@{
+                Pid = $listenerPid; Ports = @($listener.Group.LocalPort | Sort-Object -Unique)
+                StartTime = $null; Process = (Open-ReservedPortProcess $listenerPid)
+            }
+            $targets.Add($target)
+            $target.StartTime = $target.Process.StartTime
+            # A process created after the listener snapshot began may have reused its PID.
+            if ($target.StartTime -gt $snapshotStarted) { throw '程序於查詢開始後建立，無法確認監聽身分。' }
+            if ($target.Process.IsCritical) { throw 'Windows 關鍵程序受到保護。' }
+        }
+        foreach ($target in $targets) {
+            $listenerPid = $target.Pid
+            $process = $target.Process
+            if ($process.HasExited) { continue }
+            if ($process.StartTime -ne $target.StartTime -or $process.IsCritical) {
+                throw '無法確認程序身分或程序受到保護。'
+            }
+            $current = @(Get-ReservedPortListeners | Where-Object {
+                $_.OwningProcess -eq $target.Pid -and $_.LocalPort -in $target.Ports
+            })
+            if ($current.Count -eq 0 -or $process.HasExited) { continue }
+            $process.Terminate()
+            if (-not $process.WaitForExit(2000)) { throw '等待程序停止逾時。' }
+        }
+    }
+    catch {
+        $cleanupError = $_.Exception.Message
+        if ($null -ne $listenerPid) { $cleanupError = "PID $listenerPid $cleanupError" }
+    }
+    finally {
+        foreach ($target in $targets) { $target.Process.Dispose() }
+    }
+
+    try { $remaining = @(Get-ReservedPortListeners) }
+    catch {
+        foreach ($port in $ports) { Write-Host "TCP $port 無法驗證" }
+        throw "無法重新查詢 TCP 監聽狀態。$($_.Exception.Message)"
+    }
+    $occupied = $false
+    foreach ($port in $ports) {
+        $owners = @($remaining | Where-Object LocalPort -eq $port | Select-Object -ExpandProperty OwningProcess | Sort-Object -Unique)
+        if ($owners.Count -eq 0) { Write-Host "TCP $port 已釋放" }
+        else {
+            Write-Host "TCP $port 仍被占用（PID $($owners -join ', ')）"
+            $occupied = $true
+        }
+    }
+    if ($cleanupError) { throw "保留連接埠清理失敗。$cleanupError" }
+    if ($occupied) { throw '仍有保留連接埠被占用。' }
 }
 
 function Start-ManagedRuntime {
@@ -305,6 +494,16 @@ function Show-ManagedStatus {
             Write-Host ('{0}: {1}' -f $root.label, $(if ($alive) {'running'} else {'unavailable'}))
         }
     }
+    foreach ($role in $state.recovery) {
+        $status = switch ($role.status) {
+            'pending' { '等待自動重啟' }
+            'starting' { '正在重啟並確認服務' }
+            'exhausted' { '自動重啟已達三次上限，請查看本機執行日誌' }
+            'blocked' { '無法確認程序身分或清理結果，已停止自動重啟，請查看本機執行日誌' }
+            'disabled' { '前端還原失敗，已停止自動重啟，請查看本機執行日誌' }
+        }
+        if ($status) { Write-Host ('{0}: {1} ({2}/3)' -f $role.label, $status, $role.attempts) }
+    }
     if ($state.artifact_path) {
         $manifest = Join-Path $state.artifact_path 'artifact-manifest.json'
         if (Test-Path -LiteralPath $manifest) {
@@ -410,7 +609,10 @@ function Invoke-ManagerAction {
                 if ($LASTEXITCODE -ne 0) { throw 'root 維護已停止，請依上方訊息確認。' }
             }
             'start' { Start-ManagedRuntime }
-            'stop' { Stop-ManagedRuntime }
+            'stop' {
+                Stop-ManagedRuntime -RequireConfirmedState
+                Stop-ReservedPortListeners
+            }
             {$_ -in 'restart','update'} {
                 Set-RuntimeEnvironment
                 $artifact = New-ManagedArtifact
