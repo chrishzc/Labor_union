@@ -3832,39 +3832,43 @@ def test_historical_accounting_recorded_collection_terms_batch_single_source_par
             assert batch[normal].recorded_terms.first_payment_due_date == date(2026, 10, 1)
             assert batch[normal].recorded_terms.second_payment_due_date is None
             assert snapshot(cursor) == before
-            sql, params = recording.calls[0]
-            cursor.execute('EXPLAIN ANALYZE ' + sql, params)
-            plan = '\n'.join(str(next(iter(row.values()))) for row in cursor.fetchall())
-            # Scanning the <=100-row requested relation is bounded; source roots
-            # must each use a unique indexed probe rather than scan unrelated cases.
-            cursor.execute('EXPLAIN FORMAT=JSON ' + sql, params)
-            plan_json = json.loads(next(iter(cursor.fetchone().values())))
-            root_nodes = []
+        def explain_terms(sql, params, label):
+            with connection.cursor() as cursor:
+                cursor.execute('EXPLAIN ANALYZE ' + sql, params)
+                plan = '\n'.join(str(next(iter(row.values()))) for row in cursor.fetchall())
+                # Scanning the <=100-row requested relation is bounded; source roots
+                # must each use a unique indexed probe rather than scan unrelated cases.
+                cursor.execute('EXPLAIN FORMAT=JSON ' + sql, params)
+                plan_json = json.loads(next(iter(cursor.fetchone().values())))
+                root_nodes = []
 
-            def visit_plan(value):
-                if isinstance(value, dict):
-                    if value.get('table_name') in {'o', 'c', 'a', 't', 'e'}:
-                        root_nodes.append(value)
-                    for child in value.values():
-                        visit_plan(child)
-                elif isinstance(value, list):
-                    for child in value:
-                        visit_plan(child)
+                def visit_plan(value):
+                    if isinstance(value, dict):
+                        if value.get('table_name') in {'o', 'c', 'a', 't', 'e'}:
+                            root_nodes.append(value)
+                        for child in value.values():
+                            visit_plan(child)
+                    elif isinstance(value, list):
+                        for child in value:
+                            visit_plan(child)
 
-            visit_plan(plan_json)
-            assert {node['table_name'] for node in root_nodes} == {'o', 'c', 'a', 't', 'e'}
-            assert all(node['access_type'] in {'eq_ref', 'const'}
-                       and node['rows_examined_per_scan'] <= 1 for node in root_nodes), plan_json
-            directory = Path('scratch/collection-terms-source')
-            directory.mkdir(parents=True, exist_ok=True)
-            (directory / 'terms-plan.txt').write_text(plan + '\n', encoding='utf-8')
-            print('Recorded collection terms, 1024 unrelated roots, readonly plan:\n' + plan)
+                visit_plan(plan_json)
+                assert {node['table_name'] for node in root_nodes} == {'o', 'c', 'a', 't', 'e'}
+                assert all(node['access_type'] in {'eq_ref', 'const'}
+                           and node['rows_examined_per_scan'] <= 1 for node in root_nodes), plan_json
+                directory = Path('scratch/collection-terms-source')
+                directory.mkdir(parents=True, exist_ok=True)
+                (directory / f'terms-plan-{label}.txt').write_text(plan + '\n', encoding='utf-8')
+                print(f'Recorded collection terms {label}, 1024 unrelated roots, readonly plan:\n' + plan)
+
+        explain_terms(*recording.calls[0], 'mixed')
         hundred = (normal, *unrelated[:99])
         result = query_recorded_collection_terms_batch(recording, hundred)
         assert tuple(result) == hundred and all(value is not None for value in result.values())
         assert result[unrelated[0]].recorded_terms.policy_version == 'unrelated'
         assert result[unrelated[0]].recorded_terms.current_event_present
         assert len(recording.calls[-1][1]) == 100
+        explain_terms(*recording.calls[-1], 'hundred')
         assert query_recorded_collection_terms_batch(recording, ()) == {}
         with pytest.raises(ValueError, match='collection_terms_batch_too_large'):
             query_recorded_collection_terms_batch(recording, (*hundred, '466TERMSEXCESS'))
