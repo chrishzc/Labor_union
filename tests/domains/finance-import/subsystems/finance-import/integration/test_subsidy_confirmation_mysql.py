@@ -1381,6 +1381,8 @@ def test_reconciled_subsidy_payout_and_receipt_in_both_orders(connection, tmp_pa
 
 
 def _record_formal_funding_period(cursor, case, amount):
+    from hashlib import sha256
+
     from domains.government_subsidy.period_reconciliation import SubsidyPeriod
     from infrastructure.mysql.government_period_difference_repository import initialize_balance
     from infrastructure.mysql.government_subsidy_period_repository import MySqlGovernmentSubsidyPeriodRepository
@@ -1393,7 +1395,7 @@ def _record_formal_funding_period(cursor, case, amount):
         "INSERT INTO finance_import_rows(dedup_fingerprint,batch_id,format_id,transaction_date,credit,"
         "direction,bank_references,warnings,raw_payload,classification_type) VALUES "
         "(%s,%s,'taishin','2026-10-20',%s,'incoming','{}','[]','{}','government_subsidy')",
-        (uuid4().hex, batch, amount),
+        (sha256(f'synthetic-government-funding:{batch}:{case}'.encode()).hexdigest(), batch, amount),
     )
     root = MySqlGovernmentSubsidyPeriodRepository._insert(
         cursor, SubsidyPeriod('month', 2026, 9), cursor.lastrowid, amount, None, uuid4().hex, 'synthetic',
