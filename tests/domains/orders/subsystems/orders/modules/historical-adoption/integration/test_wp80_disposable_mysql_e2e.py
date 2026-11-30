@@ -340,13 +340,14 @@ def test_historical_order_apply_is_atomic_and_replays():
         connection.close()
 
 
-def test_rollover_creates_undated_payroll_and_preserves_unknown_funding_reason():
+@pytest.mark.parametrize(("floor_fee", "expected_ntd"), [(0, 72000), (900, 72900)])
+def test_rollover_creates_undated_payroll_and_preserves_unknown_funding_reason(floor_fee, expected_ntd):
     token = uuid4().hex
     case_no = f"WP80-{token[:12]}"
     staff_name = f"歷史待核對-{token[:8]}"
     connection = get_connection()
     try:
-        staff_id = _seed_case(connection, case_no, staff_name, verified_self_funded=False)
+        staff_id = _seed_case(connection, case_no, staff_name, verified_self_funded=False, floor_fee=floor_fee)
         row = _source_row(case_no, token, staff_name)
         adoption = HistoricalOrderAdoptionWorkflow(
             MySqlHistoricalOrderAdoptionRepository(connection),
@@ -384,7 +385,7 @@ def test_rollover_creates_undated_payroll_and_preserves_unknown_funding_reason()
             )
             obligations = cursor.fetchall()
             assert len(obligations) == 1
-            assert obligations[0]["amount_due_ntd"] == 72000
+            assert obligations[0]["amount_due_ntd"] == expected_ntd
             assert obligations[0]["due_date"] is None
             assert obligations[0]["status"] == "open"
             cursor.execute("SELECT COUNT(*) AS count FROM staff_obligation_installments i JOIN staff_obligations o ON o.obligation_identity=i.obligation_identity WHERE o.case_no=%s", (case_no,))
@@ -402,7 +403,7 @@ def test_rollover_creates_undated_payroll_and_preserves_unknown_funding_reason()
                 "assignment_id": obligations[0]["assignment_id"],
                 "staff_id": staff_id,
                 "obligation_identity": obligations[0]["obligation_identity"],
-                "amount_ntd": 72000,
+                "amount_ntd": expected_ntd,
                 "due_date": None,
             }
     finally:
@@ -725,7 +726,7 @@ def test_unpaid_historical_attribution_replaces_confirmed_manual_amount_and_spli
         connection.close()
 
 
-def _seed_case(connection, case_no, staff_name, *, has_case_rate=True, verified_self_funded=True):
+def _seed_case(connection, case_no, staff_name, *, has_case_rate=True, verified_self_funded=True, floor_fee=0):
     with connection.cursor() as cursor:
         cursor.execute("INSERT INTO clients (case_no,name) VALUES (%s,'歷史客戶')", (case_no,))
         client_id = int(cursor.lastrowid)
@@ -741,6 +742,8 @@ def _seed_case(connection, case_no, staff_name, *, has_case_rate=True, verified_
         seed_accounting_basis(
             cursor, case_no, has_case_rate=has_case_rate, verified_self_funded=verified_self_funded,
         )
+        if floor_fee:
+            cursor.execute("UPDATE orders SET floor_fee=%s WHERE case_no=%s", (floor_fee, case_no))
     connection.commit()
     return staff_id
 
