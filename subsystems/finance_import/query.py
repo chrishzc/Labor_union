@@ -214,15 +214,56 @@ class StaffSubsidyManualReviewQualification:
     unavailable_reason: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class BankPairingAmountScope:
+    case_no: str
+    purpose: str
+    person_id: int
+    bank: str
+
+
+def _pairing_amount_scope(candidate, item) -> BankPairingAmountScope:
+    return BankPairingAmountScope(candidate["case_no"], candidate["purpose"], candidate["person_id"], item["bank"])
+
+
+def _add_pairing_amounts(cursor, items, load_amounts):
+    candidates_by_item = [
+        (item, item.get("pairing_candidates", ()), item.get("purpose_review"))
+        for item in items
+    ]
+    scopes = tuple(dict.fromkeys(
+        _pairing_amount_scope(candidate, item)
+        for item, pairing, purpose_review in candidates_by_item
+        for candidate in (*pairing, *(purpose_review["candidates"] if purpose_review else ()))
+    ))
+    if not scopes:
+        return
+    amounts = load_amounts(cursor, scopes)
+
+    def enrich(candidates, item) -> tuple[dict, ...]:
+        return tuple({
+            **candidate,
+            "outstanding_amount": amounts.get(_pairing_amount_scope(candidate, item), {"status": "unknown"}),
+        } for candidate in candidates)
+
+    for item, pairing, purpose_review in candidates_by_item:
+        if pairing:
+            item["pairing_candidates"] = enrich(pairing, item)
+        if purpose_review:
+            item["purpose_review"] = {**purpose_review, "candidates": enrich(purpose_review["candidates"], item)}
+
+
 class FinanceImportQueryService:
     def __init__(
         self, connection: Any, *, match_client_month=None,
         load_payment_estimates: Callable[[Any, tuple[str, ...]], Mapping[str, Mapping[str, date | None]]] | None = None,
+        load_pairing_amounts: Callable | None = None,
         qualify_staff_subsidy_manual_review: Callable[[Mapping[str, Any], Mapping[str, Any] | None], StaffSubsidyManualReviewQualification] | None = None,
     ) -> None:
         self._connection = connection
         self._match_client_month = match_client_month
         self._load_payment_estimates = load_payment_estimates
+        self._load_pairing_amounts = load_pairing_amounts
         self._qualify_staff_subsidy_manual_review = qualify_staff_subsidy_manual_review
 
     def bank_transactions(
@@ -558,6 +599,8 @@ class FinanceImportQueryService:
                                 {**candidate, **estimates_by_case.get(candidate["case_no"], {})}
                                 for candidate in item["pairing_candidates"]
                             )
+            if self._load_pairing_amounts is not None:
+                _add_pairing_amounts(cursor, items, self._load_pairing_amounts)
         return {
             "items": items,
             "pending_count": pending_count,

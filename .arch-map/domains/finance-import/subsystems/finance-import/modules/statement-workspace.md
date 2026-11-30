@@ -144,7 +144,7 @@
 - **資料來源**：Client Finance 的個案計價提供案件總額，Government Subsidy 提供正式補助。Client Finance 原收款核銷與沖正提供有效實收。台新補助出款以原 Staff Payables 或 Client Finance 核對成功證據確認案件與受款對象。客戶期款進度、工會應繳和月嫂應付仍由各 owner 投影供抽屜查閱。
 - **正式觸發**：原收款或補助出款命令在成功路徑讀取當下有效事實，依 22A §2.2 判定。預檢可試算同案擬建款和核銷。Apply 經原 owner 重驗，在同一 outer UoW 記錄核銷與符合條件的方案確認。原冪等鍵重送沿用收據。已核銷款項仍由既有 writer 負責。
 - **提前完工**：Orders Terms Apply 確認縮短後的天數及正式替代班表，Client Finance 同次承接已入帳實收的差額。若永豐入款在提前完工後才核銷，原 Client Finance 補收 writer 回傳的 ledger 來源在同一 outer UoW 觸發方案判定。用 Pricing owner 依有效班表提供的案件總額，並以正式成功回執重查同案抽屜。零服務取消仍由原取消結算承接。
-- **候選案件金額**：銀行交易 Query 在既有 `pairing_candidates` 和 `purpose_review.candidates` 上附加唯讀金額狀態。比對鍵是 `case_no + purpose + person_id`，款項來源由 Staff Payables 或 Client Finance 提供；銀行候選蒐集、日期估算及 mutation payload 不變。只有正式來源能確認的金額才顯示數字（含零）。確認無正式款項與無法確認金額分開；來源讀取須以既有候選範圍批次查詢，不逐候選組裝案件帳務頁。
+- **候選案件金額**：銀行交易 Query 在既有 `pairing_candidates` 和 `purpose_review.candidates` 上附加唯讀金額狀態。比對鍵是 `case_no + purpose + person_id`；有正式薪資分期時另按銀行資金來源確認餘額，款項來源由 Staff Payables 或 Client Finance 提供；銀行候選蒐集、日期估算及 mutation payload 不變。只有正式來源能確認的金額才顯示數字（含零）。確認無正式款項與無法確認金額分開；來源讀取須以既有候選範圍批次查詢，不逐候選組裝案件帳務頁。
 - **查詢及前端**：案件 Query 提供目前正式方案、`scheme_pending_reason` 與 `scheme_evidence_identities`。單筆預檢另提供明細候選。有效證據變更時重新判讀。失效來源及既有人工決定仍可從歷史查閱。前端收到正式成功回執後重查原單筆及同案，進行中清單依 22B §3.2 使用方案結果與收款進度。
 - **逐案直付及其他款項**：逐案直付沿原 append-only `confirm_direct` 與 `withdraw_direct` 事件。前端依 Query 隱藏該筆工會補助退款的操作，一般退款仍走原入口。Payroll 月嫂應付與 Staff Payables 出款資格分別讀取。
 - **驗證入口**：按 22A §4 的 STAR 從原收款及出款命令核對兩種順序、同鍵重播、既有確認、沖正及失敗。一般業務矩陣用替身 ports。隔離 MySQL 覆蓋原核銷正式讀回、同交易回滾及冪等。

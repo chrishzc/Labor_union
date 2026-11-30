@@ -1254,7 +1254,7 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     } finally { mocks.forEach(mock => mock.mockRestore()); window.location.hash = ''; }
   });
 
-  it('shows candidate date estimates and submits only the selected pairing identity', async () => {
+  it('shows candidate amounts and date estimates without changing the pairing command', async () => {
     const candidate = { case_no: '115000002', purpose: 'staff_salary' as const, person_id: 12 };
     const bankRow = {
       ...taishin, direction: 'outgoing' as const, classification_type: 'staff_salary', review_reason: 'bank_case_suffix_not_found',
@@ -1262,9 +1262,10 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     const source = {
       ...bankRow,
       pairing_candidates: [
-        { ...candidate, estimated_subsidy_payment_date: '2026-10-15', estimated_self_funded_staff_due_date: '2026-09-15' },
-        { ...candidate, case_no: 'A15000003', estimated_subsidy_payment_date: null, estimated_self_funded_staff_due_date: '2026-08-15' },
-        { ...candidate, case_no: '115000004', estimated_subsidy_payment_date: null, estimated_self_funded_staff_due_date: null },
+        { ...candidate, outstanding_amount: { status: 'known', amount_ntd: 8000 }, estimated_subsidy_payment_date: '2026-10-15', estimated_self_funded_staff_due_date: '2026-09-15' },
+        { ...candidate, case_no: 'A15000003', outstanding_amount: { status: 'known', amount_ntd: 0 }, estimated_subsidy_payment_date: null, estimated_self_funded_staff_due_date: '2026-08-15' },
+        { ...candidate, case_no: '115000004', outstanding_amount: { status: 'not_established' }, estimated_subsidy_payment_date: null, estimated_self_funded_staff_due_date: null },
+        { ...candidate, case_no: '115000005', outstanding_amount: { status: 'unknown' } },
       ],
     };
     const fresh = {
@@ -1287,9 +1288,10 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     try {
       render(<FinancePage />);
       fireEvent.click(await screen.findByRole('button', { name: `核對交易 ${source.reference}` }));
-      const selected = await screen.findByRole('radio', { name: /115000002.*預估補助入帳 2026-10-15.*預估薪資入帳 2026-09-15/ });
-      expect(screen.getByRole('radio', { name: /A15000003.*預估補助入帳 —.*預估薪資入帳 2026-08-15/ })).toBeVisible();
-      expect(screen.getByRole('radio', { name: /115000004.*預估補助入帳 —.*預估薪資入帳 —/ })).toBeVisible();
+      const selected = await screen.findByRole('radio', { name: /115000002.*待核銷金額.*8,000.*預估補助入帳 2026-10-15.*預估薪資入帳 2026-09-15/ });
+      expect(screen.getByRole('radio', { name: /A15000003.*待核銷金額[^0-9]*0.*預估補助入帳 —.*預估薪資入帳 2026-08-15/ })).toBeVisible();
+      expect(screen.getByRole('radio', { name: /115000004.*待核銷金額 尚未建帳.*預估補助入帳 —.*預估薪資入帳 —/ })).toBeVisible();
+      expect(screen.getByRole('radio', { name: /115000005.*待核銷金額 金額待確認/ })).toBeVisible();
       expect(screen.getByRole('button', { name: '確認配對' })).toBeDisabled();
       fireEvent.click(selected);
       fireEvent.click(screen.getByRole('button', { name: '確認配對' }));

@@ -3,6 +3,7 @@
  * Description: 定義Finance Import batches、manifest、review與reprocess唯讀Zod契約。
  */
 import { z } from 'zod';
+import { exactNtd } from '../shared/exact_ntd';
 const FingerprintSchema = z.string().regex(/^[0-9a-f]{64}$/);
 export const FinanceImportBatchSummarySchema = z.strictObject({ batch_id: z.number().int().positive(), batch_identity: z.string().nullable(), format_id: z.string(), source_file: z.string().nullable(), row_count: z.number().int().nonnegative(), status: z.string(), batch_version: z.number().int().nonnegative().nullable(), architecture_ready: z.boolean(), created_at: z.string() });
 export const FinanceImportManifestSchema = z.strictObject({ batch_id: z.number().int().positive(), batch_identity: z.string(), format_id: z.string(), source_file: z.string().nullable(), sheet_name: z.string(), header_row: z.number().int().positive(), source_row_count: z.number().int().nonnegative(), status: z.string(), batch_version: z.number().int().nonnegative(), source_content_digest: FingerprintSchema, classifier_version: z.string(), fingerprint_version: z.string(), canonical_row_count: z.number().int().nonnegative(), occurrence_count: z.number().int().nonnegative(), review_count: z.number().int().nonnegative(), dispatch_event_count: z.number().int().nonnegative(), reconciliation_receipt_count: z.number().int().nonnegative(), created_at: z.string(), completed_at: z.string().nullable() });
@@ -28,6 +29,10 @@ const financeBankPairingCandidateSchema = z.strictObject({
   person_name: z.string().nullish(),
   estimated_subsidy_payment_date: z.iso.date().nullish(),
   estimated_self_funded_staff_due_date: z.iso.date().nullish(),
+  outstanding_amount: z.discriminatedUnion('status', [
+    z.strictObject({ status: z.literal('known'), amount_ntd: exactNtd.refine(value => value >= 0) }),
+    z.strictObject({ status: z.enum(['not_established', 'unknown']) }),
+  ]).nullish(),
 });
 
 export const FinanceBankTransactionPageSchema = z.strictObject({

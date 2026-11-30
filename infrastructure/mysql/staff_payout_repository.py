@@ -1465,9 +1465,13 @@ def _funding_settlements(cursor, identity):
         'LEFT JOIN staff_payout_events original ON original.id=e.reversal_of_event_id '
         'LEFT JOIN finance_import_rows original_bank ON original_bank.id=original.finance_import_row_id '
         'WHERE l.obligation_identity=%s GROUP BY COALESCE(b.format_id,original_bank.format_id)', (identity,))
+    return project_staff_funding_settlements(cursor.fetchall())
+
+
+def project_staff_funding_settlements(rows):
     paid = {'client': 0, 'subsidy': 0}
     unconfirmed = False
-    for row in cursor.fetchall():
+    for row in rows:
         kind = {'sinopac': 'client', 'taishin': 'subsidy'}.get(row['format_id'])
         if kind is None and int(row['settled_ntd']) != 0:
             unconfirmed = True
@@ -1482,13 +1486,20 @@ def query_staff_funding_portions(cursor, identity, *, lock=False, settled_total=
     A link includes a confirmed transfer fee; bank cash alone cannot measure the
     amount discharged. Unknown historical funding is never assigned by order.
     """
-    from subsystems.staff_payables.case_accounting_query import StaffFundingPortion
     cursor.execute('SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments '
         'WHERE obligation_identity=%s ORDER BY funding_kind' + (' FOR UPDATE' if lock else ''), (identity,))
     installments = tuple(cursor.fetchall())
     if not installments:
         return ()
     paid, unconfirmed = _funding_settlements(cursor, identity)
+    return project_staff_funding_portions(
+        installments, paid, unconfirmed, settled_total=settled_total, amount_total=amount_total,
+    )
+
+
+def project_staff_funding_portions(installments, paid, unconfirmed, *, settled_total=None, amount_total=None):
+    from subsystems.staff_payables.case_accounting_query import StaffFundingPortion
+
     portions = tuple(StaffFundingPortion(str(row['funding_kind']), int(row['amount_ntd']), row['due_date'],
         paid[str(row['funding_kind'])], max(0, int(row['amount_ntd']) - paid[str(row['funding_kind'])])) for row in installments)
     if (unconfirmed or any(p.settled_ntd < 0 or p.settled_ntd > p.amount_ntd for p in portions)
