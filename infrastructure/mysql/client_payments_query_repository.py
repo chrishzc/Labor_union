@@ -17,6 +17,7 @@ from infrastructure.mysql.case_category_query import CASE_CATEGORY_SQL
 from subsystems.client_finance.client_payments_query import FinanceCaseCategory
 from subsystems.client_finance.case_accounting_query import (
     ClientAccountingItem, ClientAccountingTransaction, ClientCasePaymentTerms,
+    ClientCollectionTermsSource, RecordedClientPaymentTerms,
 )
 
 from subsystems.client_finance.client_payments_query import (
@@ -76,6 +77,53 @@ def query_case_payment_terms(connection, case_no: str) -> ClientCasePaymentTerms
     if status in ('訂單取消', '成立後未服務') or len(facts.charge_days) != int(order['service_days']):
         return ClientCasePaymentTerms(funding, service_end_date=service_end_date)
     return ClientCasePaymentTerms(funding, confirmed_zero_payment_stages(facts), service_end_date=service_end_date)
+
+
+def query_recorded_collection_terms_batch(
+    connection: Any, case_nos: Sequence[str],
+) -> dict[str, ClientCollectionTermsSource | None]:
+    """Read at most 100 cases' scalar terms roots without calculating terms.
+
+    None means the Orders/client source is absent, not an ordinary case with
+    zero obligations. Account, terms and current-event absence remain separate.
+    The caller owns the read snapshot, as for the existing stage batch reader.
+    """
+    if len(case_nos) > 100:
+        raise ValueError("collection_terms_batch_too_large")
+    cases = tuple(dict.fromkeys(_case_no(case_no) for case_no in case_nos))
+    result: dict[str, ClientCollectionTermsSource | None] = {case_no: None for case_no in cases}
+    if not cases:
+        return result
+    placeholders = ",".join("%s" for _ in cases)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT o.case_no,o.status,o.end_date,o.actual_end_date,a.aggregate_version,"
+            "t.case_no AS terms_case_no,t.policy_version,t.client_hourly_rate_ntd,"
+            "t.deposit_service_days,t.deposit_due_date,t.first_payment_due_date,"
+            "t.second_payment_due_date,t.current_event_id,e.id AS terms_event_id "
+            "FROM orders o JOIN clients c ON c.case_no=o.case_no "
+            "LEFT JOIN client_finance_accounts a ON a.case_no=o.case_no "
+            "LEFT JOIN client_payment_terms t ON t.case_no=o.case_no "
+            "LEFT JOIN client_payment_terms_events e ON e.id=t.current_event_id "
+            f"WHERE o.case_no IN ({placeholders}) ORDER BY o.case_no", cases,
+        )
+        for row in cursor.fetchall():
+            terms = None
+            if row["terms_case_no"] is not None:
+                terms = RecordedClientPaymentTerms(
+                    str(row["policy_version"]), int(row["client_hourly_rate_ntd"]),
+                    int(row["deposit_service_days"]), row["deposit_due_date"],
+                    row["first_payment_due_date"], row["second_payment_due_date"],
+                    int(row["current_event_id"]), row["terms_event_id"] is not None,
+                )
+            case_no = str(row["case_no"])
+            result[case_no] = ClientCollectionTermsSource(
+                case_no, str(row["status"]).startswith("歷史"),
+                row["actual_end_date"] or row["end_date"],
+                int(row["aggregate_version"]) if row["aggregate_version"] is not None else None,
+                terms,
+            )
+    return result
 
 
 def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end_date: date | None) -> ClientCasePaymentTerms:

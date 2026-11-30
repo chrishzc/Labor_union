@@ -3703,3 +3703,136 @@ def test_historical_accounting_birth_lookup_fresh_and_preserved_migration_rerun_
                     assert name.startswith('lu_test_birth_')
                     cursor.execute(f'DROP DATABASE IF EXISTS `{name}`')
                 cursor.execute('DROP USER IF EXISTS %s@%s', (reader.user, '%'))
+
+
+def test_historical_accounting_recorded_collection_terms_batch_single_source_parity_readonly_mysql(database):
+    from dataclasses import asdict
+    from pathlib import Path
+    from infrastructure.mysql.client_payments_query_repository import query_recorded_collection_terms_batch
+    from infrastructure.mysql.order_terms_read_model import select_order, _select_client_payment_terms
+
+    cases = tuple('466TERMS' + suffix for suffix in ('NORMAL', 'HISTORY', 'NOACCOUNT', 'NOTERMS'))
+    normal, historical, no_account, no_terms = cases
+    for case_no in cases:
+        seed_case(case_no)
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE orders SET status='歷史訂單－服務完成',end_date='2026-10-20',"
+                           "actual_end_date='2026-10-18' WHERE case_no=%s", (historical,))
+            cursor.execute("UPDATE orders SET actual_start_date='2026-10-07',end_date='2026-10-20' "
+                           "WHERE case_no=%s", (normal,))
+            for case_no in (normal, historical, no_terms):
+                cursor.execute('INSERT INTO client_finance_accounts(case_no) VALUES(%s)', (case_no,))
+            for case_no in (normal, historical, no_account):
+                cursor.execute(
+                    'INSERT INTO client_payment_terms_events(case_no,policy_version,client_hourly_rate_ntd,'
+                    'deposit_service_days,deposit_due_date,first_payment_due_date,second_payment_due_date,'
+                    'expected_account_version,source_event_identity,idempotency_key,actor,reason) '
+                    "VALUES(%s,'bound-v1',350,0,'2026-09-20','2026-10-01',NULL,0,%s,%s,'synthetic','stored terms parity')",
+                    (case_no, case_no + ':terms', case_no + ':terms'),
+                )
+                cursor.execute(
+                    'INSERT INTO client_payment_terms(case_no,policy_version,client_hourly_rate_ntd,'
+                    'deposit_service_days,deposit_due_date,first_payment_due_date,second_payment_due_date,current_event_id) '
+                    "VALUES(%s,'bound-v1',350,0,'2026-09-20','2026-10-01',NULL,%s)",
+                    (case_no, cursor.lastrowid),
+                )
+            # Unrelated scalar roots must not become batch inputs or fetched rows.
+            unrelated = tuple(f'466TERMSOTHER{number:04}' for number in range(1024))
+            cursor.executemany("INSERT INTO clients(case_no,name,identity_status) VALUES(%s,'Synthetic unrelated','一般市民')",
+                               [(case_no,) for case_no in unrelated])
+            cursor.executemany("INSERT INTO orders(case_no,client_id,status) "
+                               "SELECT case_no,id,'洽談中' FROM clients WHERE case_no=%s", [(case_no,) for case_no in unrelated])
+            cursor.executemany('INSERT INTO client_finance_accounts(case_no) VALUES(%s)', [(case_no,) for case_no in unrelated])
+        connection.commit()
+
+        class RecordingConnection:
+            def __init__(self):
+                self.calls = []
+
+            def cursor(self):
+                parent = self
+
+                class Cursor:
+                    def __enter__(self):
+                        self.cursor = connection.cursor()
+                        return self
+
+                    def __exit__(self, *args):
+                        return self.cursor.__exit__(*args)
+
+                    def execute(self, sql, params):
+                        assert sql.startswith('SELECT ') and 'FOR UPDATE' not in sql
+                        parent.calls.append((sql, params))
+                        return self.cursor.execute(sql, params)
+
+                    def fetchall(self):
+                        rows = self.cursor.fetchall()
+                        assert len(rows) <= len(parent.calls[-1][1]) <= 100
+                        return rows
+
+                return Cursor()
+
+        def snapshot(cursor):
+            rows = {}
+            for table in ('orders', 'clients', 'client_finance_accounts', 'client_payment_terms', 'client_payment_terms_events'):
+                cursor.execute(f'SELECT * FROM {table} WHERE case_no IN (%s,%s,%s,%s) ORDER BY case_no', cases)
+                rows[table] = cursor.fetchall()
+            return rows
+
+        with connection.cursor() as cursor:
+            cursor.execute('START TRANSACTION READ ONLY')
+            before = snapshot(cursor)
+        recording = RecordingConnection()
+        requested = (no_terms, historical, '466TERMSABSENT', normal, no_account)
+        batch = query_recorded_collection_terms_batch(recording, requested)
+        assert tuple(batch) == requested and batch['466TERMSABSENT'] is None
+        assert len(recording.calls) == 1
+        for direction in (requested, tuple(reversed(requested))):
+            assert query_recorded_collection_terms_batch(recording, direction) == batch
+        with connection.cursor() as cursor:
+            for case_no in cases:
+                source = batch[case_no]
+                assert source is not None
+                order = select_order(cursor, case_no, lock=False)
+                assert source.historical_stages == str(order['status']).startswith('歷史')
+                assert source.service_end_date == (order['actual_end_date'] or order['end_date'])
+                if case_no in (normal, historical):
+                    single = _select_client_payment_terms(cursor, case_no, False)
+                    terms = source.recorded_terms
+                    assert terms is not None and terms.current_event_present
+                    assert source.account_version == int(single['aggregate_version'])
+                    for name in ('policy_version', 'client_hourly_rate_ntd', 'deposit_service_days',
+                                 'deposit_due_date', 'first_payment_due_date', 'second_payment_due_date'):
+                        assert asdict(terms)[name] == single[name]
+                else:
+                    with pytest.raises(ValueError, match='client_finance_bootstrap_required'):
+                        _select_client_payment_terms(cursor, case_no, False)
+            assert batch[no_account].account_version is None
+            assert batch[no_account].recorded_terms is not None
+            assert batch[no_terms].recorded_terms is None
+            # Existing stored dates survive a different actual service start.
+            assert batch[normal].recorded_terms.first_payment_due_date == date(2026, 10, 1)
+            assert batch[normal].recorded_terms.second_payment_due_date is None
+            assert snapshot(cursor) == before
+            sql, params = recording.calls[0]
+            cursor.execute('EXPLAIN ANALYZE ' + sql, params)
+            plan = '\n'.join(str(next(iter(row.values()))) for row in cursor.fetchall())
+            assert 'Table scan' not in plan, plan
+            assert 'Index lookup' in plan or 'Index range scan' in plan, plan
+            directory = Path('scratch/collection-terms-source')
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / 'terms-plan.txt').write_text(plan + '\n', encoding='utf-8')
+            print('Recorded collection terms, 1024 unrelated roots, readonly plan:\n' + plan)
+        hundred = (normal, *unrelated[:99])
+        result = query_recorded_collection_terms_batch(recording, hundred)
+        assert tuple(result) == hundred and all(value is not None for value in result.values())
+        assert result[unrelated[0]].recorded_terms is None
+        assert len(recording.calls[-1][1]) == 100
+        assert query_recorded_collection_terms_batch(recording, ()) == {}
+        with pytest.raises(ValueError, match='collection_terms_batch_too_large'):
+            query_recorded_collection_terms_batch(recording, (*hundred, '466TERMSEXCESS'))
+        connection.rollback()
+    finally:
+        connection.close()

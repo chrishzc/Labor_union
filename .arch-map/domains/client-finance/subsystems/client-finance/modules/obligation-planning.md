@@ -17,6 +17,7 @@
 - calculation: `domains/client_finance/order_amount_calculation.py`
 - adapter: `infrastructure/mysql/client_finance_terms_writer.py`
 - query: `subsystems/client_finance/accounting_source_query.py` — reads case accounting inputs and collection terms, with BeClass source resolved by its bound case.
+- recorded terms batch: `infrastructure/mysql/client_payments_query_repository.py::query_recorded_collection_terms_batch` — 最多 100 案，唯讀 scalar 付款條款原值、帳戶／current event 存在與一般／歷史標記；尚未接清單。不替換義務到期日，不證明零額、不計算完整 funding／歷史付款證據；型別與已計算的 `ClientCasePaymentTerms` 分開。
 - automatic adapter: `infrastructure/mysql/automatic_client_accounting.py` — 沿 caller transaction，同步應付與應退補助；不 commit、不發送。
 
 ## Contracts

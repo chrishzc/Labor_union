@@ -254,3 +254,127 @@ def test_cursor_core_reuses_caller_transaction_without_owning_lifecycle(monkeypa
 
     assert result["case_no"] == "115000001"
     assert len(cursor.calls) == 3
+
+
+class CollectionTermsConnection:
+    """No transaction or write methods: the reader borrows this connection."""
+
+    def __init__(self, rows=(), error=None):
+        self.rows = rows
+        self.error = error
+        self.calls = []
+
+    def cursor(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def execute(self, sql, params):
+        assert sql.startswith('SELECT ')
+        assert 'FOR UPDATE' not in sql
+        self.calls.append((sql, params))
+        if self.error is not None:
+            raise self.error
+        self.result = [row for row in self.rows if row['case_no'] in params]
+
+    def fetchall(self):
+        return self.result
+
+
+def collection_terms_row(case_no='NORMAL', **changes):
+    from datetime import date
+
+    return dict({
+        'case_no': case_no, 'status': '服務中', 'end_date': date(2026, 10, 20),
+        'actual_end_date': date(2026, 10, 18), 'aggregate_version': 0,
+        'terms_case_no': case_no, 'policy_version': 'bound-v1',
+        'client_hourly_rate_ntd': 350, 'deposit_service_days': 0,
+        'deposit_due_date': date(2026, 9, 20), 'first_payment_due_date': date(2026, 10, 1),
+        'second_payment_due_date': None, 'current_event_id': 17, 'terms_event_id': 17,
+    }, **changes)
+
+
+def test_recorded_collection_terms_preserve_dates_history_and_missing_sources_without_zero_inference():
+    from datetime import date
+    from infrastructure.mysql.client_payments_query_repository import query_recorded_collection_terms_batch
+    from subsystems.client_finance.case_accounting_query import ClientCasePaymentTerms
+
+    connection = CollectionTermsConnection((
+        collection_terms_row(),
+        collection_terms_row('HISTORY', status='歷史訂單－服務完成', actual_end_date=None),
+        collection_terms_row('NO-ACCOUNT', aggregate_version=None),
+        collection_terms_row('NO-TERMS', terms_case_no=None, terms_event_id=None),
+        collection_terms_row('NO-EVENT', terms_event_id=None),
+        collection_terms_row('NO-DATES', deposit_due_date=None, first_payment_due_date=None,
+                             actual_end_date=None, end_date=None),
+    ))
+    requested = ('NO-DATES', 'HISTORY', 'NORMAL', 'NO-ACCOUNT', 'NO-TERMS', 'NO-EVENT', 'ABSENT')
+    sources = query_recorded_collection_terms_batch(connection, requested)
+    assert tuple(sources) == requested
+    normal = sources['NORMAL']
+    assert normal is not None and not normal.historical_stages
+    assert normal.account_version == 0
+    assert normal.service_end_date == date(2026, 10, 18)
+    assert normal.recorded_terms is not None
+    assert normal.recorded_terms.deposit_service_days == 0
+    assert normal.recorded_terms.current_event_present
+    assert normal.recorded_terms.first_payment_due_date == date(2026, 10, 1)
+    assert normal.recorded_terms.second_payment_due_date is None
+    # A zero deposit-day setting is only an input; it is not zero-stage proof.
+    assert not isinstance(normal, ClientCasePaymentTerms)
+    history = sources['HISTORY']
+    assert history is not None and history.historical_stages
+    assert history.service_end_date == date(2026, 10, 20)
+    no_account = sources['NO-ACCOUNT']
+    assert no_account is not None and no_account.account_version is None
+    assert no_account.recorded_terms == normal.recorded_terms
+    no_terms = sources['NO-TERMS']
+    assert no_terms is not None and no_terms.recorded_terms is None
+    no_event = sources['NO-EVENT']
+    assert no_event is not None and no_event.recorded_terms is not None
+    assert not no_event.recorded_terms.current_event_present
+    no_dates = sources['NO-DATES']
+    assert no_dates is not None and no_dates.service_end_date is None
+    assert no_dates.recorded_terms is not None
+    assert no_dates.recorded_terms.deposit_due_date is None
+    assert no_dates.recorded_terms.first_payment_due_date is None
+    assert sources['ABSENT'] is None
+    assert len(connection.calls) == 1
+
+
+def test_recorded_collection_terms_bounded_empty_hundred_over_limit_and_requested_order():
+    import pytest
+    from infrastructure.mysql.client_payments_query_repository import query_recorded_collection_terms_batch
+
+    connection = CollectionTermsConnection()
+    assert query_recorded_collection_terms_batch(connection, ()) == {}
+    assert connection.calls == []
+    cases = tuple(f'BOUND-{number:03}' for number in range(100))
+    sources = query_recorded_collection_terms_batch(connection, cases)
+    assert tuple(sources) == cases
+    assert all(source is None for source in sources.values())
+    sql, params = connection.calls[0]
+    assert params == cases and sql.count('%s') == 100
+    assert len(connection.calls) == 1
+    with pytest.raises(ValueError, match='collection_terms_batch_too_large'):
+        query_recorded_collection_terms_batch(connection, (*cases, 'EXCESS'))
+    for invalid in ('', '   ', 'x' * 51, None):
+        with pytest.raises(ValueError, match='client_finance_case_not_found'):
+            query_recorded_collection_terms_batch(connection, (invalid,))
+    assert len(connection.calls) == 1
+    assert tuple(query_recorded_collection_terms_batch(connection, (' B ', 'A', 'B'))) == ('B', 'A')
+    assert connection.calls[-1][1] == ('B', 'A')
+
+
+def test_recorded_collection_terms_source_failure_propagates():
+    import pytest
+    from infrastructure.mysql.client_payments_query_repository import query_recorded_collection_terms_batch
+
+    error = RuntimeError('source unavailable')
+    with pytest.raises(RuntimeError) as caught:
+        query_recorded_collection_terms_batch(CollectionTermsConnection(error=error), ('NORMAL',))
+    assert caught.value is error

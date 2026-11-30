@@ -50,6 +50,36 @@ class ClientCancellationAccounting:
 
 
 @dataclass(frozen=True)
+class RecordedClientPaymentTerms:
+    """Stored PaymentTerms values; presence alone does not prove a zero stage."""
+
+    policy_version: str
+    client_hourly_rate_ntd: int
+    deposit_service_days: int
+    deposit_due_date: date | None
+    first_payment_due_date: date | None
+    second_payment_due_date: date | None
+    current_event_id: int
+    current_event_present: bool
+
+
+@dataclass(frozen=True)
+class ClientCollectionTermsSource:
+    """Inputs only, distinct from calculated ClientCasePaymentTerms.
+
+    Recorded dates must not replace obligation dates. Normal zero stages still
+    need calculable service/pricing facts and agreement with obligations;
+    historical funding and payment evidence must use their own owner sources.
+    """
+
+    case_no: str
+    historical_stages: bool
+    service_end_date: date | None
+    account_version: int | None
+    recorded_terms: RecordedClientPaymentTerms | None
+
+
+@dataclass(frozen=True)
 class ClientAccountingItem:
     identity: str
     direction: str
