@@ -22,12 +22,13 @@ interface Props {
   blocks: CaregiverScheduleBlock[];
   dates: string[];
   selectablePeriod?: readonly [string, string];
+  totalServiceDays?: number;
   allocation: Record<string, number>;
   onSelect: (date: string, key: number) => void;
   management?: CaregiverScheduleManagement;
 }
 
-export function OrderCaregiverScheduleCalendars({ caseNo, actualStartDate, blocks, dates, selectablePeriod, allocation, onSelect, management }: Props) {
+export function OrderCaregiverScheduleCalendars({ caseNo, actualStartDate, blocks, dates, selectablePeriod, totalServiceDays, allocation, onSelect, management }: Props) {
   const staff = useStaffIdentityLabels();
   const headingId = useId();
   const [adding, setAdding] = useState(false);
@@ -50,13 +51,13 @@ export function OrderCaregiverScheduleCalendars({ caseNo, actualStartDate, block
       <div>
         <h4 id={headingId}>月嫂分配</h4>
         <p>{selectablePeriod
-          ? '點選日期後指派給這位月嫂，再點一次可取消指派。'
+          ? '點選日期後指派給這位月嫂，再點一次可取消。已有安排的日期會轉給這位月嫂，每天只計一次。'
           : '在各月嫂的月曆點選服務日。點選已有安排的日期，會將當天轉給這位月嫂。'}</p>
       </div>
       {management && <button type="button" disabled={adding || blocks.length >= management.limit || !options.length}
         onClick={() => setAdding(true)}>＋ 新增月嫂</button>}
     </header>
-    <p aria-live="polite">{selectablePeriod ? `已選 ${assigned} 個服務日` : `已分配 ${assigned}／${dates.length} 日`}
+    <p aria-live="polite">{totalServiceDays !== undefined ? `已分配 ${assigned}／全案 ${totalServiceDays} 天` : selectablePeriod ? `已選 ${assigned} 個服務日` : `已分配 ${assigned}／${dates.length} 日`}
       {` · ${blocks.length} 個月嫂區塊`}{!selectablePeriod && missing > 0 && ` · 尚有 ${missing} 日未分配`}</p>
     {!selectablePeriod && !dates.length && <p>目前沒有可分配的服務日。</p>}
     <div className="caregiver-schedule-blocks">
