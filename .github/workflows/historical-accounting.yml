@@ -366,13 +366,39 @@ jobs:
           import os
           from pathlib import Path
           import subprocess
+          from pydantic import BaseModel, Field
+
+          class PyrightSummary(BaseModel):
+              filesAnalyzed: int = Field(strict=True, ge=0)
+              errorCount: int = Field(strict=True, ge=0)
+              warningCount: int = Field(strict=True, ge=0)
+
+          class PyrightReport(BaseModel):
+              summary: PyrightSummary
+
+          source = Path('infrastructure/mysql/current_case_pricing_terms.py').resolve()
           config = Path(os.environ['RUNNER_TEMP']) / 'current-pricing-terms-pyright.json'
+          report_path = config.with_name('current-pricing-terms-pyright-report.json')
           config.write_text(json.dumps({
               'typeCheckingMode': 'strict',
-              'include': [str(Path('infrastructure/mysql/current_case_pricing_terms.py').resolve())],
+              'include': [os.path.relpath(source, config.parent)],
               'extraPaths': [str(Path.cwd())],
           }), encoding='utf-8')
-          subprocess.run(['pyright', '--project', str(config)], check=True)
+          result = subprocess.run(
+              ['pyright', '--project', str(config), '--outputjson'],
+              capture_output=True, text=True,
+          )
+          report_path.write_text(result.stdout, encoding='utf-8')
+          print(result.stdout)
+          print(result.stderr)
+          summary = PyrightReport.model_validate_json(result.stdout).summary
+          print(
+              f'Pyright target={source} filesAnalyzed={summary.filesAnalyzed} '
+              f'errors={summary.errorCount} warnings={summary.warningCount} '
+              f'returncode={result.returncode} report={report_path}'
+          )
+          if summary.filesAnalyzed != 1 or summary.errorCount != 0 or result.returncode != 0:
+              raise SystemExit('Strict Pyright must analyze exactly one target with zero errors and exit successfully')
           PY
       - name: Check the owning specification and whitespace
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
