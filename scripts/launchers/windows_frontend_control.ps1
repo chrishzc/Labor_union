@@ -89,42 +89,77 @@ function Publish-FrontendControlState {
     $roots = @($script:Owned | ForEach-Object {
         [ordered]@{ label = $_.Label; pid = $_.Pid; start_time = $_.StartTime.ToUniversalTime().ToString('o') }
     })
+    $recovery = @($script:RecoveryRoles.Values | Where-Object { $_.Status -ne 'ready' } | ForEach-Object {
+        [ordered]@{
+            label = $_.Label; status = $_.Status; attempts = $_.Attempts
+            next_attempt_at = $_.NextAttemptAt; reason = $_.Reason
+        }
+    })
     Write-FrontendControlJson (Join-Path $directory 'state.json') ([ordered]@{
         contract = 'windows-frontend-control/v1'; run_id = $script:RunId
         controller_digest = $script:FrontendControllerDigest
         supervisor_pid = $PID; supervisor_start_time = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')
         project_root = $ProjectRoot; api_port = $ApiPort; react_port = $ReactPort
-        artifact_path = $env:WINDOWS_REMOTE_ARTIFACT_DIR; roots = $roots
+        artifact_path = $env:WINDOWS_REMOTE_ARTIFACT_DIR; roots = $roots; recovery = $recovery
         management_prefix = Get-WindowsManagementPrefix
         runtime_status = $RuntimeStatus
         cleanup_confirmed = ($script:CleanupSucceeded -eq $true)
     })
 }
 
-function Stop-RemoteFrontendChild {
-    param($Entry)
-    if ($Entry.Label -ne 'Remote React') { throw 'Only the registered remote frontend may be replaced.' }
+function Assert-RecoveryTreeKnown {
+    param([object[]]$Identities)
+    $tree = Get-ProcessTreeSnapshot
+    if ($tree.State -ne 'known') { throw 'The old process tree could not be confirmed.' }
+    $known = @{}
+    foreach ($identity in $Identities) { $known[[int]$identity.Pid] = $identity }
+    foreach ($process in $tree.Processes) {
+        if (-not $known.ContainsKey([int]$process.ParentPid)) { continue }
+        $parent = $known[[int]$process.ParentPid]
+        if ($process.State -eq 'known' -and $process.CreationDate -lt $parent.StartTime.AddTicks(-9)) { continue }
+        if ($process.State -ne 'known' -or -not $known.ContainsKey([int]$process.Pid) -or
+            -not (Test-CimCreationTime $process.CreationDate $known[[int]$process.Pid].StartTime)) {
+            throw 'The old process tree contains an unverified descendant.'
+        }
+    }
+}
+
+function Stop-OwnedRuntimeChild {
+    param([pscustomobject]$Entry, [switch]$ForRecovery)
     Refresh-OwnedIdentityRegistry
     # Stop the Python launcher before its listener child: otherwise the launcher
     # can exit between the descendant stop and the next native identity read.
     $identities = @($script:IdentityRegistry | Where-Object { $_.RootPid -eq $Entry.Pid } | Sort-Object @{Expression='IsRoot';Descending=$true})
+    if ($ForRecovery) {
+        if (-not ($identities | Where-Object { $_.IsRoot -and (Test-SameProcessIdentity $_ $Entry) })) {
+            throw 'The old root identity is not registered.'
+        }
+        Assert-RecoveryTreeKnown $identities
+    }
     foreach ($identity in $identities) {
         $snapshot = Get-ProcessSnapshot $identity.Pid
         if ($snapshot.State -eq 'exited') { continue }
         if ($snapshot.State -eq 'unknown' -and $null -ne $snapshot.Process) {
-            # A console-owned Python child can exit with its launcher. Reading
+            # A console-owned child can exit with its launcher. Reading
             # StartTime then fails, but the native handle can still prove exit.
             try { if ($snapshot.Process.HasExited) { continue } } catch { }
         }
         if ($snapshot.State -ne 'alive' -or -not (Test-SameProcessIdentity $identity $snapshot)) {
-            throw "Frontend process identity changed (pid=$($identity.Pid), state=$($snapshot.State)); no unverified process was stopped."
+            throw "$($Entry.Label) process identity changed (pid=$($identity.Pid), state=$($snapshot.State)); no unverified process was stopped."
         }
         # Kill via the verified process handle, never an unqualified process tree.
         $snapshot.Process.Kill()
-        if (-not $snapshot.Process.WaitForExit(5000)) { throw 'Frontend process did not stop.' }
+        if (-not $snapshot.Process.WaitForExit(5000)) { throw "$($Entry.Label) process did not stop." }
     }
+    if ($ForRecovery) { Assert-RecoveryTreeKnown $identities }
     foreach ($identity in $identities) { [void]$script:IdentityRegistry.Remove($identity) }
     [void]$script:Owned.Remove($Entry)
+}
+
+function Stop-RemoteFrontendChild {
+    param([pscustomobject]$Entry)
+    if ($Entry.Label -ne 'Remote React') { throw 'Only the registered remote frontend may be replaced.' }
+    Stop-OwnedRuntimeChild $Entry
 }
 
 function Start-RemoteFrontendChild {
@@ -137,12 +172,18 @@ function Start-RemoteFrontendChild {
         '-m', 'uvicorn', 'scripts.windows_remote_runtime:create_app', '--factory',
         '--host', '127.0.0.1', '--port', "$ReactPort", '--no-proxy-headers', '--no-access-log'
     )
+    Assert-RemoteFrontendReady -Entry $entry
+    return $entry
+}
+
+function Assert-RemoteFrontendReady {
+    param([pscustomobject]$Entry, [switch]$ForRecovery)
+    $ArtifactPath = $env:WINDOWS_REMOTE_ARTIFACT_DIR
     $managementPrefix = Get-WindowsManagementPrefix
-    Wait-HttpReady -Url "http://127.0.0.1:$ReactPort$managementPrefix/" -Label 'Remote React' -RequireHtmlRoot -OwnedEntry $entry
+    Wait-HttpReady -Url "http://127.0.0.1:$ReactPort$managementPrefix/" -Label 'Remote React' -RequireHtmlRoot -OwnedEntry $Entry -ForRecovery:$ForRecovery
     $expected = Get-Content -Raw -LiteralPath (Join-Path $ArtifactPath 'artifact-manifest.json') -Encoding UTF8 | ConvertFrom-Json
     $actual = (Invoke-WebRequest -Uri "http://127.0.0.1:$ReactPort$managementPrefix/artifact-manifest.json" -UseBasicParsing -TimeoutSec 5).Content | ConvertFrom-Json
     if ($actual.artifact_digest -ne $expected.artifact_digest) { throw 'Frontend readback did not match the requested artifact.' }
-    return $entry
 }
 
 function Invoke-RemoteFrontendRestart {
@@ -150,18 +191,24 @@ function Invoke-RemoteFrontendRestart {
     $validated = Assert-FrontendArtifact $ArtifactPath
     $previous = $env:WINDOWS_REMOTE_ARTIFACT_DIR
     $frontend = @($script:Owned | Where-Object { $_.Label -eq 'Remote React' })
-    if ($frontend.Count -ne 1) { throw 'Exactly one owned remote frontend is required.' }
+    $recovery = if ($script:RecoveryEnabled) { $script:RecoveryRoles['Remote React'] }
+    $cleared = $script:RecoveryEnabled -and $recovery.Status -in @('pending','exhausted') -and $frontend.Count -eq 0
+    if ($frontend.Count -ne 1 -and -not $cleared) { throw 'Exactly one owned remote frontend is required.' }
+    if ($script:RecoveryEnabled -and $recovery.Status -eq 'blocked') { throw 'Frontend recovery is blocked. Stop the runtime and verify cleanup before starting it again.' }
     try {
-        Stop-RemoteFrontendChild $frontend[0]
+        if ($frontend.Count -eq 1) { Stop-RemoteFrontendChild $frontend[0] }
         [void](Start-RemoteFrontendChild $validated.Path)
+        if ($script:RecoveryEnabled) { Reset-OwnedRecovery $recovery }
         Publish-FrontendControlState
         return @{ status = 'updated'; artifact = $validated.Identity }
     }
     catch {
         $errorText = $_.Exception.Message
         try {
+            if ($script:RecoveryEnabled -and $recovery.IdentityUnconfirmed) { throw 'A started frontend has no confirmed immutable identity.' }
             foreach ($entry in @($script:Owned | Where-Object { $_.Label -eq 'Remote React' })) { Stop-RemoteFrontendChild $entry }
             [void](Start-RemoteFrontendChild $previous)
+            if ($script:RecoveryEnabled) { Reset-OwnedRecovery $recovery }
             Publish-FrontendControlState
             return @{ status = 'rolled_back'; error = $errorText }
         }
@@ -170,16 +217,24 @@ function Invoke-RemoteFrontendRestart {
             foreach ($entry in @($script:Owned | Where-Object { $_.Label -eq 'Remote React' })) {
                 try { Stop-RemoteFrontendChild $entry } catch { }
             }
+            if ($script:RecoveryEnabled) {
+                $recovery.Status = 'disabled'
+                $recovery.NextAttemptAt = $null
+                $recovery.Reason = 'frontend_rollback_failed'
+                Publish-FrontendControlState
+            }
             return @{ status = 'failed'; error = $errorText; rollback_error = $_.Exception.Message }
         }
     }
 }
 
 function Receive-FrontendControlRequest {
+    param([switch]$StopOnly)
     $directory = Get-FrontendControlDirectory
     $path = Join-Path $directory 'request.json'
     if (-not (Test-Path -LiteralPath $path)) { return }
     try { $request = Read-FrontendControlJson $path } catch { return }
+    if ($StopOnly -and $request.operation -ne 'stop_runtime') { return }
     if ($request.id -notmatch '^[0-9a-f]{32}$' -or $request.id -eq $script:LastFrontendRequest) { return }
     $script:LastFrontendRequest = $request.id
     try {

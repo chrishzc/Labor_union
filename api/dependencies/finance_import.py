@@ -238,6 +238,7 @@ def get_finance_import_ingestion_service():
 
 def get_finance_import_query_service():
     from functools import partial
+    from infrastructure.mysql.bank_pairing_candidate_amounts import load_bank_pairing_candidate_amounts
     from infrastructure.mysql.client_registry_query_repository import load_registry_payment_estimates
     from infrastructure.mysql.subsidy_confirmation_repository import match_client_subsidy_month, qualify_staff_subsidy_manual_review
 
@@ -247,6 +248,7 @@ def get_finance_import_query_service():
             connection,
             match_client_month=partial(match_client_subsidy_month, connection),
             load_payment_estimates=load_registry_payment_estimates,
+            load_pairing_amounts=load_bank_pairing_candidate_amounts,
             qualify_staff_subsidy_manual_review=partial(qualify_staff_subsidy_manual_review, connection),
         )
     finally:

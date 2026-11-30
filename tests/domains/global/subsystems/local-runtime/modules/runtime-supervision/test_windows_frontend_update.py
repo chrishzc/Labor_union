@@ -34,6 +34,7 @@ $script:Owned=[System.Collections.Generic.List[object]]::new()
 $script:IdentityRegistry=[System.Collections.Generic.List[object]]::new()
 $script:UnknownRootPids=[System.Collections.Generic.List[int]]::new()
 $script:CleanupUnknown=$false; $script:Stopping=$false; $script:ExitCode=0
+$script:RecoveryRoles=[ordered]@{}
 $script:RunId='frontend-test'; $script:RunStartedAt=[DateTime]::UtcNow
 $script:BusinessTimeZone = [System.TimeZoneInfo]::FindSystemTimeZoneById('Taipei Standard Time')
 $script:RemoteFrontendControlEnabled=$true
@@ -63,6 +64,174 @@ def guard(event, args):
 sys.addaudithook(guard)
 ''', encoding='utf-8')
     return paths, guard
+
+
+def test_production_runtime_restarts_one_worker_and_cancels_retry_on_stop(tmp_path: Path) -> None:
+    paths, _ = artifacts(tmp_path)
+    stubs = {
+        'api/__init__.py': '',
+        'api/main.py': '''
+from starlette.applications import Starlette
+from starlette.responses import Response
+from starlette.routing import Route
+async def health(request): return Response(status_code=200)
+async def auth(request): return Response(status_code=401)
+app = Starlette(routes=[Route('/health', health), Route('/api/v1/admin/auth/me', auth)])
+''',
+        'scripts/__init__.py': f'__path__.append({str(ROOT / "scripts")!r})\n',
+        'scripts/launcher_preflight.py': 'raise SystemExit(1)\n',
+        'scripts/run_service_monitor.py': 'import time; time.sleep(120)\n',
+        'scripts/run_incident_worker.py': 'import time; time.sleep(120)\n',
+        'scripts/run_durable_job_worker.py': '''
+from pathlib import Path
+import time
+trigger = Path('exit-durable')
+while not trigger.exists():
+    time.sleep(0.1)
+trigger.unlink()
+raise SystemExit(7)
+''',
+        'infrastructure/__init__.py': f'__path__.append({str(ROOT / "infrastructure")!r})\n',
+        'infrastructure/http/__init__.py': '',
+        'infrastructure/http/private_operations_client.py': '''
+class PrivateOperationsClient:
+    def __init__(self, service, timeout_seconds=55.0): pass
+    def check(self): pass
+''',
+    }
+    for name, source in stubs.items():
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(source, encoding='utf-8')
+    with socket.socket() as api_socket, socket.socket() as frontend_socket:
+        api_socket.bind(('127.0.0.1', 0))
+        frontend_socket.bind(('127.0.0.1', 0))
+        api_port, frontend_port = api_socket.getsockname()[1], frontend_socket.getsockname()[1]
+    environment = {
+        name: os.environ[name]
+        for name in ('SystemRoot', 'WINDIR', 'PATH', 'PATHEXT', 'TEMP', 'TMP', 'COMSPEC')
+        if name in os.environ
+    }
+    environment.update(
+        APP_ENV='production', ACCESS_CONTROL_PROFILE='production', ENABLE_ADMIN_AUTH='true',
+        WINDOWS_REMOTE_ARTIFACT_DIR=str(paths[0]), WINDOWS_REMOTE_PREFIX='/test',
+        PYTHONPATH=os.pathsep.join((str(tmp_path), str(ROOT))),
+    )
+    command = [
+        str(POWERSHELL), '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-File', str(SUPERVISOR), '-ProjectRoot', str(tmp_path), '-PythonPath', sys.executable,
+        '-ApiPort', str(api_port), '-ReactPort', str(frontend_port),
+    ]
+    state_path = tmp_path / 'scratch/windows-remote/frontend-control/state.json'
+    log_path = tmp_path / 'supervisor.log'
+    with log_path.open('w', encoding='utf-8') as log:
+        process = subprocess.Popen(command, cwd=tmp_path, env=environment, stdout=log, stderr=log)
+
+    def wait_for_state(predicate):
+        deadline = time.monotonic() + 35
+        while process.poll() is None and time.monotonic() < deadline:
+            try:
+                state = json.loads(state_path.read_text(encoding='utf-8-sig'))
+            except OSError:
+                time.sleep(0.1)
+                continue
+            if predicate(state):
+                return state
+            time.sleep(0.1)
+        pytest.fail(log_path.read_text(encoding='utf-8', errors='replace'))
+
+    label = 'Durable Background Worker'
+    try:
+        initial = wait_for_state(lambda state: state['runtime_status'] == 'ready')
+        original = {root['label']: root for root in initial['roots']}
+        (tmp_path / 'exit-durable').touch()
+        recovered = wait_for_state(lambda state: any(
+            root['label'] == label and root['pid'] != original[label]['pid']
+            for root in state['roots']
+        ) and not state.get('recovery'))
+        current = {root['label']: root for root in recovered['roots']}
+        assert initial['run_id'] == recovered['run_id']
+        assert {name: root for name, root in original.items() if name != label} == {
+            name: root for name, root in current.items() if name != label
+        }
+        assert current[label]['start_time'] != original[label]['start_time']
+
+        (tmp_path / 'exit-durable').touch()
+        wait_for_state(lambda state: any(
+            item['label'] == label and item['status'] == 'pending' and item['attempts'] == 1
+            for item in state.get('recovery', [])
+        ))
+        stopped = subprocess.run(
+            [*command, '-StopRuntime'], cwd=tmp_path, env=environment,
+            capture_output=True, text=True, timeout=30,
+        )
+        assert stopped.returncode == 0, stopped.stdout + stopped.stderr
+        assert process.wait(timeout=5) == 0
+        terminal = json.loads(state_path.read_text(encoding='utf-8-sig'))
+        assert terminal['runtime_status'] == 'stopped'
+        assert terminal['cleanup_confirmed'] is True
+        events = [
+            json.loads(line.removeprefix('RUNTIME_EVENT '))
+            for line in log_path.read_text(encoding='utf-8', errors='replace').splitlines()
+            if line.startswith('RUNTIME_EVENT ')
+        ]
+        assert [event['pid'] for event in events if event['event'] == 'started' and event['label'] == label] == [
+            original[label]['pid'], current[label]['pid'],
+        ]
+    finally:
+        if process.poll() is None:
+            try:
+                subprocess.run(
+                    [*command, '-StopRuntime'], cwd=tmp_path, env=environment,
+                    capture_output=True, timeout=15,
+                )
+            finally:
+                if process.poll() is None:
+                    subprocess.run(
+                        ['taskkill.exe', '/PID', str(process.pid), '/T', '/F'],
+                        capture_output=True, timeout=10,
+                    )
+                process.wait(timeout=5)
+
+
+def test_process_recovery_exhausts_only_the_failed_role(tmp_path: Path) -> None:
+    result = subprocess.run([
+        str(POWERSHELL), '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-Command', LOAD_FUNCTIONS + r'''
+$script:RecoveryClock = [Diagnostics.Stopwatch]::StartNew()
+$script:RecoveryDelays = @(5, 15, 30)
+$script:launches = 0
+$role = [pscustomobject]@{
+    Label = 'Cloudflare Tunnel'; Status = 'ready'; Attempts = 0; Due = 0.0
+    NextAttemptAt = $null; Reason = $null; IdentityUnconfirmed = $false; Command = @{}
+}
+$script:RecoveryRoles = @{ 'Cloudflare Tunnel' = $role }
+function Refresh-OwnedIdentityRegistry {}
+function Start-Owned { $script:launches++; throw 'Synthetic launch failure' }
+Set-OwnedRecoveryFailure $role 'unexpected_exit'
+foreach ($delay in @(5, 15, 30)) {
+    if ($role.Status -ne 'pending' -or
+        [math]::Abs(($role.Due - $script:RecoveryClock.Elapsed.TotalSeconds) - $delay) -gt 1) {
+        throw "Expected a pending retry after $delay seconds."
+    }
+    $role.Due = 0
+    Invoke-OwnedRecovery
+}
+Invoke-OwnedRecovery
+if ($script:launches -ne 3 -or $script:Stopping -or $script:ExitCode -ne 0) {
+    throw 'Recovery did not stop after three attempts or stopped the supervisor.'
+}
+$state = Read-FrontendControlJson (Join-Path (Get-FrontendControlDirectory) 'state.json')
+if ($state.recovery[0].status -ne 'exhausted' -or $state.recovery[0].attempts -ne 3) {
+    throw 'The exhausted role was missing from published state.'
+}
+'''], cwd=ROOT, env={
+        **os.environ, 'SUPERVISOR_TEST_PATH': str(SUPERVISOR), 'CONTROL_TEST_PATH': str(CONTROL),
+        'FRONTEND_TEST_ROOT': str(tmp_path), 'FRONTEND_TEST_PYTHON': sys.executable,
+        'FRONTEND_TEST_API_PORT': '8000', 'FRONTEND_TEST_PORT': '5173',
+    }, capture_output=True, text=True, timeout=25)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"event":"recovery_exhausted"' in result.stdout
 
 
 @pytest.mark.parametrize('startup_failure', [False, True])

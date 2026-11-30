@@ -8,7 +8,8 @@
 .DESCRIPTION
   This is deliberately a small process supervisor. It starts each service as
   a direct child, waits for the two HTTP endpoints, reports JSON-line runtime
-  events, and propagates any child failure. Cleanup is limited to immutable
+  events, and recovers owned production remote children after full startup.
+  Cleanup is limited to immutable
   PID/start-time identities created or discovered by this invocation.
 #>
 [CmdletBinding()]
@@ -43,6 +44,11 @@ $script:ReactContainerName = $null
 $script:UnknownRootPids = [System.Collections.Generic.List[int]]::new()
 $script:SkipRuntimeCleanup = $false
 $script:RemoteFrontendControlEnabled = $false
+$script:RecoveryRoles = [ordered]@{}
+$script:CaptureRecoveryCommands = $false
+$script:RecoveryEnabled = $false
+$script:RecoveryClock = [Diagnostics.Stopwatch]::StartNew()
+$script:RecoveryDelays = @(5, 15, 30)
 
 . (Join-Path $PSScriptRoot 'windows_frontend_control.ps1')
 
@@ -124,7 +130,13 @@ function Initialize-InternalServiceSharedKey {
 }
 
 function Assert-PrivateApiAuthentication {
-    & $PythonPath -c "from infrastructure.http.private_operations_client import PrivateOperationsClient; PrivateOperationsClient('runtime-supervisor').check()"
+    param([switch]$ForRecovery)
+    if ($ForRecovery) {
+        & $PythonPath -c "from infrastructure.http.private_operations_client import PrivateOperationsClient; PrivateOperationsClient('runtime-supervisor', timeout_seconds=5).check()"
+    }
+    else {
+        & $PythonPath -c "from infrastructure.http.private_operations_client import PrivateOperationsClient; PrivateOperationsClient('runtime-supervisor').check()"
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "Private API authentication handshake failed with exit code $LASTEXITCODE"
     }
@@ -532,34 +544,30 @@ function Start-Owned {
         [string]$WorkingDirectory = $ProjectRoot
     )
     $process = $null
-    $snapshot = $null
     try {
         $process = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList `
             -WorkingDirectory $WorkingDirectory -NoNewWindow -PassThru
-        $snapshot = Get-ProcessSnapshot -ProcessId $process.Id
-        if ($null -eq $snapshot) {
-            # Preserve the root identity even if it exits before the first
-            # refresh; descendants already recorded by the process handle can
-            # still be safely considered during scoped cleanup.
-            try {
-                $fallbackStartTime = $process.StartTime.ToUniversalTime()
-                $snapshot = [pscustomobject]@{ Id = $process.Id; StartTime = $fallbackStartTime; Process = $process; ExitCode = [int]$process.ExitCode; Alive = $false }
-            }
-            catch {
-                $script:CleanupUnknown = $true
-                if (-not $script:UnknownRootPids.Contains([int]$process.Id)) {
-                    [void]$script:UnknownRootPids.Add([int]$process.Id)
-                }
-                throw "process exited before its immutable identity could be captured"
-            }
+        try { $startTime = $process.StartTime.ToUniversalTime() }
+        catch {
+            Mark-CleanupUnknown -ProcessId $process.Id
+            if ($script:RecoveryEnabled) { $script:RecoveryRoles[$Label].IdentityUnconfirmed = $true }
+            throw 'Started process has no confirmed immutable identity.'
         }
-        $entry = [pscustomobject]@{ Label = $Label; Pid = $process.Id; StartTime = $snapshot.StartTime; Process = $snapshot.Process; ExitCode = $snapshot.ExitCode }
+        $entry = [pscustomobject]@{ Label = $Label; Pid = $process.Id; StartTime = $startTime; Process = $process; ExitCode = $null }
         $script:Owned.Add($entry)
-        [void](Add-Identity -ProcessId $process.Id -StartTime $snapshot.StartTime -Label $Label -RootPid $process.Id -IsRoot $true -Process $snapshot.Process -ExitCode $snapshot.ExitCode)
+        [void](Add-Identity -ProcessId $process.Id -StartTime $startTime -Label $Label -RootPid $process.Id -IsRoot $true -Process $process)
         # Discover descendants while the root is known, before a short-lived
         # wrapper can orphan them.
         Refresh-OwnedIdentityRegistry
         Write-RuntimeEvent -Event "started" -Label $Label -ProcessId $process.Id
+        if ($script:CaptureRecoveryCommands) {
+            $script:RecoveryRoles[$Label] = [pscustomobject]@{
+                Label = $Label
+                Command = @{ Label = $Label; FilePath = $FilePath; ArgumentList = $ArgumentList; WorkingDirectory = $WorkingDirectory }
+                Status = 'ready'; Attempts = 0; StableSince = 0.0
+                Due = 0.0; NextAttemptAt = $null; Reason = $null; IdentityUnconfirmed = $false
+            }
+        }
         return $entry
     }
     catch {
@@ -640,9 +648,14 @@ function Wait-HttpReady {
         [Parameter(Mandatory = $true)][string]$Label,
         [int]$Attempts = 30,
         [switch]$RequireHtmlRoot,
+        [switch]$ForRecovery,
         $OwnedEntry
     )
     for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        if ($ForRecovery) {
+            Receive-FrontendControlRequest -StopOnly
+            if ($script:StopRequested) { throw 'Runtime stop requested.' }
+        }
         $isReady = $false
         try {
             $response = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 2
@@ -703,6 +716,127 @@ function Assert-ChildrenAlive {
     }
 }
 
+function Set-OwnedRecoveryFailure {
+    param([pscustomobject]$Role, [string]$Reason, [switch]$Blocked)
+    $Role.Reason = $Reason
+    $Role.NextAttemptAt = $null
+    if ($Blocked) { $Role.Status = 'blocked' }
+    elseif ($Role.Attempts -ge $script:RecoveryDelays.Count) { $Role.Status = 'exhausted' }
+    else {
+        $delay = $script:RecoveryDelays[$Role.Attempts]
+        $Role.Status = 'pending'
+        $Role.Due = $script:RecoveryClock.Elapsed.TotalSeconds + $delay
+        $Role.NextAttemptAt = [datetime]::UtcNow.AddSeconds($delay).ToString('o')
+    }
+    $severity = if ($Role.Status -in @('blocked', 'exhausted')) { 'warning' } else { 'info' }
+    Write-RuntimeEvent -Event "recovery_$($Role.Status)" -Label $Role.Label -Detail "$severity reason=$Reason attempts=$($Role.Attempts)"
+    Publish-FrontendControlState
+}
+
+function Reset-OwnedRecovery {
+    param([pscustomobject]$Role)
+    $Role.Status = 'ready'
+    $Role.Attempts = 0
+    $Role.StableSince = $script:RecoveryClock.Elapsed.TotalSeconds
+    $Role.NextAttemptAt = $null
+    $Role.Reason = $null
+}
+
+function Remove-OwnedRecoveryChild {
+    param([pscustomobject]$Role, [pscustomobject]$Entry)
+    if ($Role.IdentityUnconfirmed) {
+        Set-OwnedRecoveryFailure $Role 'identity_unconfirmed' -Blocked
+        return $false
+    }
+    if ($null -ne $Entry) {
+        try { Stop-OwnedRuntimeChild $Entry -ForRecovery }
+        catch {
+            Set-OwnedRecoveryFailure $Role 'old_tree_cleanup_unconfirmed' -Blocked
+            return $false
+        }
+    }
+    return $true
+}
+
+function Invoke-OwnedRecovery {
+    Refresh-OwnedIdentityRegistry
+    foreach ($role in $script:RecoveryRoles.Values) {
+        Receive-FrontendControlRequest -StopOnly
+        if ($script:StopRequested) { return }
+        if ($role.Status -notin @('ready', 'pending')) { continue }
+        $entry = $script:Owned | Where-Object Label -eq $role.Label
+        if ($role.Status -eq 'ready') {
+            if (Test-OwnedAlive $entry) {
+                if (($script:RecoveryClock.Elapsed.TotalSeconds - $role.StableSince) -ge 300) { $role.Attempts = 0 }
+                continue
+            }
+            $snapshot = Get-ProcessSnapshot $entry.Pid
+            if ($snapshot.State -ne 'exited') {
+                Set-OwnedRecoveryFailure $role 'identity_unconfirmed' -Blocked
+                continue
+            }
+            if (Remove-OwnedRecoveryChild $role $entry) {
+                Set-OwnedRecoveryFailure $role 'unexpected_exit'
+            }
+            continue
+        }
+
+        if ($script:RecoveryClock.Elapsed.TotalSeconds -lt $role.Due) { continue }
+        if ($role.Label -notin @('FastAPI', 'Remote React', 'Cloudflare Tunnel')) {
+            $apiEntry = $script:Owned | Where-Object Label -eq 'FastAPI'
+            if ($script:RecoveryRoles['FastAPI'].Status -ne 'ready' -or -not (Test-OwnedAlive $apiEntry)) { continue }
+        }
+        Receive-FrontendControlRequest -StopOnly
+        if ($script:StopRequested) { return }
+        $role.Attempts++
+        $role.Status = 'starting'
+        $role.NextAttemptAt = $null
+        Publish-FrontendControlState
+        Write-RuntimeEvent -Event 'recovery_attempt' -Label $role.Label -Detail "attempt=$($role.Attempts)"
+
+        $command = $role.Command
+        try {
+            if ($role.Label -eq 'FastAPI') { Assert-LocalPortAvailable $ApiPort }
+            if ($role.Label -eq 'Remote React') { Assert-LocalPortAvailable $ReactPort }
+            Receive-FrontendControlRequest -StopOnly
+            if ($script:StopRequested) { return }
+            $entry = Start-Owned @command
+        }
+        catch {
+            $entry = $script:Owned | Where-Object Label -eq $role.Label
+            if (Remove-OwnedRecoveryChild $role $entry) {
+                Set-OwnedRecoveryFailure $role 'replacement_start_failed'
+            }
+            continue
+        }
+        Publish-FrontendControlState
+        try {
+            switch ($role.Label) {
+                'FastAPI' {
+                    Wait-HttpReady -Url "http://127.0.0.1:$ApiPort/health" -Label $role.Label -OwnedEntry $entry -ForRecovery -Attempts 15
+                    Receive-FrontendControlRequest -StopOnly
+                    if ($script:StopRequested) { return }
+                    Assert-PrivateApiAuthentication -ForRecovery
+                }
+                'Remote React' { Assert-RemoteFrontendReady $entry -ForRecovery }
+            }
+            if (-not (Test-OwnedAlive $entry)) { throw 'Replacement is no longer alive.' }
+        }
+        catch {
+            if ($script:StopRequested) { return }
+            if (Remove-OwnedRecoveryChild $role $entry) {
+                Set-OwnedRecoveryFailure $role 'replacement_readiness_failed'
+            }
+            continue
+        }
+        $role.Status = 'ready'
+        $role.StableSince = $script:RecoveryClock.Elapsed.TotalSeconds
+        $role.Reason = $null
+        Publish-FrontendControlState
+        Write-RuntimeEvent -Event 'recovery_succeeded' -Label $role.Label -ProcessId $entry.Pid -Detail "attempt=$($role.Attempts)"
+    }
+}
+
 if (-not [string]::IsNullOrWhiteSpace($FrontendArtifact)) {
     try { Submit-FrontendUpdate $FrontendArtifact; exit 0 }
     catch { Write-Error $_ -ErrorAction Continue; exit 1 }
@@ -730,6 +864,7 @@ try {
     Assert-LocalPortAvailable -Port $ReactPort
     Initialize-InternalServiceSharedKey
     $remoteMode = -not [string]::IsNullOrWhiteSpace($env:WINDOWS_REMOTE_ARTIFACT_DIR)
+    $script:CaptureRecoveryCommands = $remoteMode -and $env:APP_ENV -eq 'production'
     if ($remoteMode) { Publish-FrontendControlState -RuntimeStatus 'starting' }
     Write-RuntimeEvent -Event "supervision_started" -Detail ("api_port=" + $ApiPort + ";react_port=" + $ReactPort)
     $api = Start-Owned -Label "FastAPI" -FilePath $PythonPath -ArgumentList @(
@@ -836,6 +971,9 @@ try {
     }
 
     Assert-ChildrenAlive
+    $script:RecoveryEnabled = $script:CaptureRecoveryCommands
+    $script:CaptureRecoveryCommands = $false
+    foreach ($role in $script:RecoveryRoles.Values) { Reset-OwnedRecovery $role }
     }
     if ($remoteMode) {
         $script:RemoteFrontendControlEnabled = $true
@@ -846,7 +984,9 @@ try {
         Start-Sleep -Seconds 2
         if ($script:RemoteFrontendControlEnabled) { Receive-FrontendControlRequest }
         if ($script:StopRequested) { break }
-        Assert-ChildrenAlive
+        if ($script:RecoveryEnabled) { Invoke-OwnedRecovery }
+        else { Assert-ChildrenAlive }
+        if ($script:StopRequested) { break }
     }
 }
 catch {

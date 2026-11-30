@@ -1135,7 +1135,12 @@ def test_bank_transactions_populates_purpose_review_for_outgoing_rows() -> None:
                 return [{"staff_id": 19, "name": "陳月嫂"}]
             return []
 
-    service = FinanceImportQueryService(SimpleNamespace(cursor=lambda: _BankCursor()))
+    def unexpected_amount_read(_cursor, _scopes):
+        raise AssertionError("bank overview should not read candidate amount sources")
+
+    service = FinanceImportQueryService(
+        SimpleNamespace(cursor=lambda: _BankCursor()), load_pairing_amounts=unexpected_amount_read,
+    )
     result = service.bank_transactions(
         bank=None, direction=None, status="pending", start=None, end=None, search="", limit=50, before_row_id=None
     )
@@ -1237,3 +1242,93 @@ def test_bank_transaction_detail_reads_formal_reconciliation_records(
     }]
     assert item["reconciliation_records"] == expected
     assert item["amount_ntd"] == 37485
+
+
+def test_bank_candidate_amounts_keep_the_exact_person_purpose_and_bank_scope():
+    from infrastructure.mysql.bank_pairing_candidate_amounts import load_bank_pairing_candidate_amounts
+    from subsystems.finance_import.query import BankPairingAmountScope, _add_pairing_amounts
+
+    class CandidateCursor(_Cursor):
+        def fetchall(self):
+            sql, _ = self.calls[-1]
+            if "FROM staff_obligations o" in sql:
+                baseline = {
+                    "case_no": "A",
+                    "total_ntd": 11000,
+                    "net_paid_ntd": 3000,
+                    "balance_ntd": 8000,
+                    "payout_status": "partially_paid",
+                    "has_links": True,
+                    "has_installments": False,
+                    "requires_split": False,
+                    "funding_not_held": True,
+                    "confirmation_kind": None,
+                    "obligation_status": "open",
+                    "has_historical_confirmation": False,
+                    "projected_staff_id": None,
+                    "amount_snapshot_ntd": None,
+                }
+                return [
+                    {**baseline, "person_id": 7, "obligation_identity": "O1"},
+                    {**baseline, "person_id": 8, "obligation_identity": "O2",
+                     "net_paid_ntd": 11000, "balance_ntd": 0, "payout_status": "completed"},
+                    {**baseline, "person_id": 9, "obligation_identity": "O3", "has_installments": True},
+                    {**baseline, "person_id": 10, "obligation_identity": "O4", "requires_split": True},
+                    {**baseline, "person_id": 12, "obligation_identity": "O5", "obligation_status": "cancelled"},
+                    {**baseline, "person_id": 13, "obligation_identity": "O6", "has_historical_confirmation": True},
+                ]
+            if "FROM client_obligations o" in sql:
+                return [
+                    {"case_no": "A", "person_id": 7, "obligation_type": "refund", "amount_due_ntd": 3800, "obligation_status": "open"},
+                    {"case_no": "A", "person_id": 7, "obligation_type": "subsidy_return", "amount_due_ntd": 10000, "obligation_status": "open"},
+                ]
+            if "FROM staff_obligation_installments" in sql:
+                return [
+                    {"obligation_identity": "O3", "funding_kind": "client", "amount_ntd": 5000, "due_date": None},
+                    {"obligation_identity": "O3", "funding_kind": "subsidy", "amount_ntd": 6000, "due_date": None},
+                ]
+            if "FROM staff_payout_obligation_links" in sql:
+                return [{"obligation_identity": "O3", "format_id": "sinopac", "settled_ntd": 3000}]
+            raise AssertionError(sql)
+
+    def candidate(person_id, purpose="staff_salary"):
+        return {"case_no": "A", "person_id": person_id, "purpose": purpose}
+
+    items = [
+        {"bank": "sinopac", "pairing_candidates": (candidate(7), candidate(8), candidate(9), candidate(10), candidate(11), candidate(12), candidate(13)),
+         "purpose_review": {"classification_version": 4, "candidates": (
+             candidate(7, "client_refund"), candidate(7, "client_subsidy_return"), candidate(7),
+         )}},
+        {"bank": "taishin", "pairing_candidates": (candidate(9),)},
+    ]
+    cursor = CandidateCursor([])
+    observed_scopes = []
+
+    def load_amounts(db_cursor, scopes):
+        observed_scopes.append(scopes)
+        return load_bank_pairing_candidate_amounts(db_cursor, scopes)
+
+    _add_pairing_amounts(cursor, items, load_amounts)
+    assert observed_scopes == [(
+        *(BankPairingAmountScope("A", "staff_salary", person, "sinopac") for person in range(7, 14)),
+        BankPairingAmountScope("A", "client_refund", 7, "sinopac"),
+        BankPairingAmountScope("A", "client_subsidy_return", 7, "sinopac"),
+        BankPairingAmountScope("A", "staff_salary", 9, "taishin"),
+    )]
+    assert [item["outstanding_amount"] for item in items[0]["pairing_candidates"]] == [
+        {"status": "known", "amount_ntd": 8000}, {"status": "known", "amount_ntd": 0},
+        {"status": "known", "amount_ntd": 2000}, {"status": "unknown"}, {"status": "not_established"},
+        {"status": "unknown"}, {"status": "unknown"},
+    ]
+    assert items[0]["purpose_review"]["classification_version"] == 4
+    assert [item["outstanding_amount"] for item in items[0]["purpose_review"]["candidates"]] == [
+        {"status": "known", "amount_ntd": 3800}, {"status": "known", "amount_ntd": 10000},
+        {"status": "known", "amount_ntd": 8000},
+    ]
+    assert items[1]["pairing_candidates"][0]["outstanding_amount"] == {"status": "known", "amount_ntd": 6000}
+    assert [item["person_id"] for item in items[0]["pairing_candidates"]] == [7, 8, 9, 10, 11, 12, 13]
+    assert len(cursor.calls) == 4
+    assert all(sql.startswith("SELECT ") and "FOR UPDATE" not in sql for sql, _ in cursor.calls)
+    assert cursor.calls[0][1] == ("A", 7, "A", 8, "A", 9, "A", 10, "A", 11, "A", 12, "A", 13)
+    assert cursor.calls[1][1] == ("A", 7)
+    assert cursor.calls[2][1] == cursor.calls[3][1] == ("O3",)

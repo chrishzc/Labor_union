@@ -48,6 +48,7 @@
 
 ## Contracts
 - Windows 統一操作：根目錄 `Windows管理.bat` → `scripts/launchers/manage_windows.ps1` → 既有 supervisor；整組停止重用 frontend-control run-bound channel，新增 starting／ready／stopping／stopped／failed 與 cleanup-confirmed readback，不新增公開維運 API。舊 `start_windows_remote.bat` 只轉接參數；舊開發／NAS／DB 維護入口仍有各自 consumer，不退役。
+- 專用 Windows 主機的停止入口在受管理停機完成或沒有受管理程序時，核對並清理 TCP 8000／5173 的剩餘監聽者。適用情境與停止界線見 [Deployment §5.3](../../../../../requirements/18_Global_Deployment與治理正式規格.md#53-統一管理與多機切換)，驗證沿用 `test_windows_manager.py`。
 - Windows 獨立主機來源包：`scripts/package_windows_runtime.py` 內聚 `include_source` 秘密過濾，排除 runtime data／ignored 設定，附來源雜湊 manifest，不包含資料或 Tunnel token；`scripts/launchers/WINDOWS-REMOTE.md` 承接安裝、換機及純人工 Cloudflare 設定。`test_windows_manager.py` 位於本 Module test root，保護封裝不讀秘密及更新 build-before-stop；既有 frontend lifecycle test 同時驗證整組停止。
 - Windows 同版地端／遠端：`scripts/windows_remote_runtime.py` 以同一 artifact 提供 loopback `/admin/` 別名及 `/test/`，非 loopback Host 拒絕 `/admin/`；兩者的 assets／API 使用 artifact 既有 `/test/` prefix。完整啟動保留既有 worker set，切換共用網址採人工整組停舊機、再啟新機，不承諾跨機互斥或資料同步。
 - Migration catalog guard：`scripts.update_local_database.build_additive_preview` 在 canonical runner 未載入時於任何 DB 存取前回報 `migration_catalog_unavailable`。
