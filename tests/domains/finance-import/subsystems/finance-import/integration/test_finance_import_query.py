@@ -909,6 +909,31 @@ def test_pending_rematch_resolves_across_batches_and_keeps_contested_targets_pen
     unit.commit.assert_called_once()
 
 
+
+def test_pending_reconcile_syncs_payroll_without_any_pending_bank_batches():
+    from unittest.mock import MagicMock
+
+    from shared_kernel.identities import ActorContext, IdempotencyKey
+    from subsystems.finance_import.import_workflow import FinanceImportWorkflow, PendingReconciliationRequest
+
+    repository = MagicMock()
+    repository.load_pending_batches.return_value = ()
+    posting = MagicMock()
+    backfill = MagicMock(return_value=1)
+    unit = MagicMock()
+    unit.__enter__.return_value = unit
+
+    receipt = FinanceImportWorkflow(repository, posting, lambda: unit, backfill_pending_payroll=backfill).reconcile_pending(
+        PendingReconciliationRequest(IdempotencyKey("empty-bank:test"), ActorContext("test"), CorrelationId("test")),
+    )
+
+    backfill.assert_called_once_with(())
+    assert receipt.payroll_backfilled_count == 1
+    assert receipt.checked_count == receipt.reconciled_count == receipt.pending_count == 0
+    posting.post.assert_not_called()
+    unit.commit.assert_called_once()
+
+
 def test_missing_receipt_due_date_is_saved_as_null_and_decoded_without_inventing_a_date(monkeypatch):
     import json
     from api.schemas.finance_import import FinanceBankClientReceiptReviewView
