@@ -392,7 +392,7 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
       service_end_receipt_case_no: null,
       reconciliation_target: null,
       reconciliation_unavailable_reason: 'late_service_end_receipt_cancellation_not_verified',
-      pairing_candidates: [{ case_no: '115000001', purpose: 'client_receipt', person_id: 1,
+      pairing_candidates: [{ case_no: '115000001', purpose: 'client_refund', person_id: 1,
         estimated_subsidy_payment_date: null, estimated_self_funded_staff_due_date: null }],
     };
     vi.mocked(financeImportQueryClient.listBankTransactions).mockImplementation(async query => ({
