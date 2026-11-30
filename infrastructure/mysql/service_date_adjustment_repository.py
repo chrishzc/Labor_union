@@ -18,11 +18,134 @@ from infrastructure.mysql.matching_schedule_confirmation_repository import MySql
 from infrastructure.mysql.order_terms_read_model import lock_staff_mutexes, select_scheduling_aggregate
 from infrastructure.mysql.scheduling_occupancy_facts import load_case_service_time, load_occupancy_snapshot
 from subsystems.scheduling.service_date_adjustment import (
+    FormalServiceDateAdjustmentReceipt,
+    FormalServiceDateAdjustmentReceiptsSource,
     ServiceDateAdjustmentFacts,
     ServiceDateAdjustmentPair,
     ServiceDateAdjustmentReceipt,
     service_day_payload,
 )
+
+
+def query_formal_service_date_adjustment_receipts_batch(
+    connection, case_nos: Sequence[str],
+) -> dict[str, FormalServiceDateAdjustmentReceiptsSource | None]:
+    """Read same-case receipt chains, not original financial assignment attribution.
+
+    The caller owns the read snapshot. More than 1000 receipts or reset-source
+    rows, or a receipt payload over 8192 bytes, leaves the whole case unknown rather
+    than returning a truncated chain. Existing single-case readers are unchanged.
+    """
+    if len(case_nos) > 100:
+        raise ValueError("formal_service_date_adjustment_receipts_batch_too_large")
+    if any(not isinstance(case_no, str) or not case_no.strip() or len(case_no) > 50 for case_no in case_nos):
+        raise ValueError("formal_service_date_adjustment_receipts_invalid_case_no")
+    cases = tuple(dict.fromkeys(case_nos))
+    result: dict[str, FormalServiceDateAdjustmentReceiptsSource | None] = dict.fromkeys(cases)
+    if not cases:
+        return result
+    requested_sql = " UNION ALL ".join(
+        "SELECT CONVERT(%s USING utf8mb4) COLLATE utf8mb4_unicode_ci AS requested_case_no" for _ in cases
+    )
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT requested.requested_case_no,o.case_no,COALESCE(a.aggregate_version,0) AS aggregate_version,"
+            "confirmation.version AS current_confirmed_version,"
+            "confirmation.scheduling_version AS current_confirmation_scheduling_version,"
+            "reset_source.command_history_count,reset_source.reset_scheduling_version,"
+            "r.id AS receipt_id,r.reverse_receipt_id,"
+            "LEFT(CAST(r.result_snapshot AS BINARY),8192) AS receipt_snapshot,"
+            "OCTET_LENGTH(CAST(r.result_snapshot AS BINARY))<=8192 AS receipt_payload_valid,"
+            "(JSON_EXTRACT(r.result_snapshot,'$.scheduling_version')=history.scheduling_version) AS receipt_is_planned "
+            f"FROM ({requested_sql}) requested "
+            "JOIN orders o ON o.case_no=requested.requested_case_no "
+            "LEFT JOIN scheduling_aggregates a ON a.case_no=o.case_no "
+            "LEFT JOIN confirmed_service_date_versions confirmation ON confirmation.case_no=o.case_no AND confirmation.is_current=1 "
+            "LEFT JOIN LATERAL ("
+            "SELECT COUNT(*) AS command_history_count,MAX(CASE WHEN command.case_no=o.case_no "
+            "AND command.command_family='orders_actual_start_rebuild' "
+            "AND JSON_CONTAINS_PATH(actual.result_snapshot,'one','$.service_date_adjustment_reset')=1 "
+            "THEN command.resulting_scheduling_version END) AS reset_scheduling_version "
+            "FROM (SELECT actual_row.scheduling_command_receipt_id,actual_row.result_snapshot "
+            "FROM order_actual_start_apply_receipts actual_row FORCE INDEX (fk_order_actual_start_receipt_order) WHERE actual_row.case_no=o.case_no "
+            "ORDER BY actual_row.id LIMIT 1001) actual "
+            "LEFT JOIN scheduling_command_receipts command ON command.id=actual.scheduling_command_receipt_id"
+            ") reset_source ON TRUE "
+            "LEFT JOIN LATERAL (SELECT receipt.id,receipt.reverse_receipt_id,receipt.result_snapshot "
+            "FROM service_date_adjustment_receipts receipt FORCE INDEX (idx_service_date_adjustment_case) "
+            "WHERE receipt.case_no=o.case_no ORDER BY receipt.id LIMIT 1001) r ON TRUE "
+            "LEFT JOIN confirmed_service_date_versions history ON history.case_no=o.case_no "
+            "AND history.version=JSON_EXTRACT(r.result_snapshot,'$.confirmed_version') "
+            "ORDER BY requested.requested_case_no,r.id", cases,
+        )
+        rows = cursor.fetchall()
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(str(row["requested_case_no"]), []).append(row)
+    for requested_case, case_rows in grouped.items():
+        root = case_rows[0]
+        receipts = [row for row in case_rows if row["receipt_id"] is not None]
+        missing = []
+        if len(receipts) > 1000:
+            missing.append("receipt_history_limit")
+        if int(root["command_history_count"]) > 1000:
+            missing.append("reset_history_limit")
+        if any(not row["receipt_payload_valid"] for row in receipts):
+            missing.append("receipt_payload_limit")
+        selected = ()
+        if not missing:
+            try:
+                parsed = tuple(_formal_batch_receipt(row) for row in receipts)
+            except (ValueError, TypeError, KeyError, OverflowError):
+                missing.append("receipt_payload_invalid")
+            else:
+                current = None if root["current_confirmed_version"] is None else {
+                    "version": root["current_confirmed_version"],
+                    "scheduling_version": root["current_confirmation_scheduling_version"],
+                }
+                legacy_rows = tuple({"id": item.receipt_id, "result_snapshot": {
+                    "scheduling_version": item.scheduling_version, "confirmed_version": item.confirmed_version,
+                }} for item in parsed)
+                planned = {row["id"] for row in _planned_receipt_chain(legacy_rows, current)}
+                barrier = root["reset_scheduling_version"]
+                selected = tuple(item for item, row in zip(parsed, receipts)
+                                 if (item.receipt_id in planned if row["receipt_is_planned"]
+                                     else barrier is None or item.scheduling_version > barrier))
+        result[requested_case] = FormalServiceDateAdjustmentReceiptsSource(
+            str(root["case_no"]), int(root["aggregate_version"]), root["current_confirmed_version"],
+            root["current_confirmation_scheduling_version"], root["reset_scheduling_version"],
+            selected, tuple(missing),
+        )
+    return result
+
+
+def _formal_batch_receipt(row) -> FormalServiceDateAdjustmentReceipt:
+    snapshot = _parse_snapshot(row["receipt_snapshot"])
+    if not isinstance(snapshot, dict):
+        raise ValueError("receipt_snapshot")
+    scheduling_version = _attribution_integer(snapshot["scheduling_version"], "receipt_scheduling_version")
+    confirmed_version = snapshot["confirmed_version"]
+    if confirmed_version is not None:
+        confirmed_version = _attribution_integer(confirmed_version, "receipt_confirmed_version")
+    if any(not isinstance(snapshot[key], list) or not 1 <= len(snapshot[key]) <= 2 for key in ("removed", "inserted")):
+        raise ValueError("receipt_service_days")
+    days = []
+    for key in ("removed", "inserted"):
+        parsed = []
+        for item in snapshot[key]:
+            if not isinstance(item, dict) or not isinstance(item.get("service_date"), str):
+                raise ValueError("receipt_service_day")
+            staff_id = item["staff_id"]
+            if staff_id is not None:
+                staff_id = _attribution_integer(staff_id, "receipt_staff_binding")
+            parsed.append(ServiceDay(date.fromisoformat(item["service_date"]), staff_id,
+                                     _attribution_override(item["hours_override"])))
+        days.append(tuple(parsed))
+    removed, inserted = days
+    return FormalServiceDateAdjustmentReceipt(
+        int(row["receipt_id"]), int(row["reverse_receipt_id"]) if row["reverse_receipt_id"] is not None else None,
+        scheduling_version, confirmed_version, removed, inserted,
+    )
 
 
 class MySqlServiceDateAdjustmentRepository:

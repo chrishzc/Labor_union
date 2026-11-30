@@ -4043,3 +4043,160 @@ def test_historical_accounting_effective_service_dates_batch_complete_volume_rea
         connection.rollback()
     finally:
         connection.close()
+
+
+def test_historical_accounting_formal_receipt_batch_readonly_mysql(database):
+    from infrastructure.mysql.service_date_adjustment_repository import (
+        query_formal_service_date_adjustment_receipts_batch, _load_formal_receipts,
+    )
+
+    first, second, empty, overflow, oversized = ('466RECEIPT' + suffix for suffix in ('A', 'B', 'EMPTY', 'CAP', 'BIG'))
+    cases = (first, second, empty, overflow, oversized)
+    unrelated = tuple(f'466RECEIPTOTHER{i:04}' for i in range(128))
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            for case_no in (*cases, *unrelated):
+                cursor.execute("INSERT INTO clients(case_no,name,identity_status) VALUES(%s,'Synthetic receipt client','非市民')", (case_no,))
+                cursor.execute("INSERT INTO orders(case_no,client_id,status,start_date,service_days,service_hours_per_day) "
+                               "VALUES(%s,%s,'服務中','2026-10-01',2,4)", (case_no, cursor.lastrowid))
+                cursor.execute("INSERT INTO scheduling_aggregates(case_no,aggregate_version) VALUES(%s,9)", (case_no,))
+                if case_no in (empty, overflow, oversized):
+                    continue
+                cursor.execute("INSERT INTO scheduling_generations(case_no,generation_number,resulting_aggregate_version,"
+                               "status,effective_marker,created_by,change_reason) VALUES(%s,1,6,'effective',1,'synthetic','receipt source')", (case_no,))
+                generation = cursor.lastrowid
+                cursor.execute("UPDATE scheduling_aggregates SET generation_counter=1,effective_generation_id=%s WHERE case_no=%s", (generation, case_no))
+                cursor.execute("INSERT INTO scheduling_rebuild_events(case_no,new_generation_id,expected_order_version,"
+                               "expected_scheduling_version,resulting_scheduling_version,preview_fingerprint,idempotency_key,"
+                               "actor,reason,correlation_id) VALUES(%s,%s,0,5,6,%s,%s,'synthetic','receipt source',%s)",
+                               (case_no, generation, 'a' * 64, case_no + ':rebuild', case_no))
+                event = cursor.lastrowid
+                cursor.execute("INSERT INTO scheduling_command_receipts(idempotency_key,command_family,command_fingerprint,"
+                               "preview_fingerprint,case_no,expected_scheduling_version,resulting_scheduling_version,"
+                               "resulting_generation_id,rebuild_event_id,correlation_id,result_snapshot) "
+                               "VALUES(%s,'orders_actual_start_rebuild',%s,%s,%s,5,6,%s,%s,%s,'{}')",
+                               (case_no + ':command', 'a' * 64, 'b' * 64, case_no, generation, event, case_no))
+                command = cursor.lastrowid
+                cursor.execute("INSERT INTO order_actual_start_events(case_no,event_type,after_actual_start_date,expected_order_version,"
+                               "resulting_order_version,preview_fingerprint,idempotency_key,actor,reason,correlation_id) "
+                               "VALUES(%s,'confirmed','2026-10-01',0,1,%s,%s,'synthetic','receipt source',%s)",
+                               (case_no, 'a' * 64, case_no + ':start', case_no))
+                actual = cursor.lastrowid
+                cursor.execute("INSERT INTO order_lifecycle_state_events(case_no,trigger_event,before_status,after_status,"
+                               "actor,business_date,expected_version,idempotency_key,facts_snapshot) "
+                               "VALUES(%s,'actual_start_confirmed','訂單成立','服務中','synthetic','2026-10-01',0,%s,'{}')",
+                               (case_no, case_no + ':lifecycle'))
+                lifecycle = cursor.lastrowid
+                cursor.execute("INSERT INTO order_actual_start_apply_receipts(idempotency_key,command_fingerprint,preview_fingerprint,"
+                               "case_no,actual_start_event_id,scheduling_command_receipt_id,lifecycle_event_id,order_version,"
+                               "scheduling_version,scheduling_generation,client_finance_version,payroll_version,lifecycle_status,"
+                               "actual_start_date,actual_end_date,service_data_lock_formed,correlation_id,result_snapshot) "
+                               "VALUES(%s,%s,%s,%s,%s,%s,%s,1,6,1,0,0,'服務中','2026-10-01','2026-10-02',0,%s,%s)",
+                               (case_no + ':actual', 'a' * 64, 'b' * 64, case_no, actual, command, lifecycle, case_no,
+                                json.dumps({'service_date_adjustment_reset': {}})))
+            for version in (4, 7, 8):
+                cursor.execute("INSERT INTO confirmed_service_date_versions(case_no,version,order_version,scheduling_version,"
+                               "service_day_count,service_date_fingerprint,is_current,confirmed_by_actor_id) VALUES(%s,%s,0,9,2,%s,%s,'synthetic')",
+                               (first, version, 'a' * 64, 1 if version == 8 else None))
+
+            def insert_receipt(case_no, version, confirmation=None, reverse=None, padding=''):
+                payload = {'scheduling_version': version, 'confirmed_version': confirmation,
+                           'removed': [{'service_date': '2026-10-01', 'staff_id': 3, 'hours_override': 4},
+                                       {'service_date': '2026-10-02', 'staff_id': 7, 'hours_override': None}],
+                           'inserted': [{'service_date': '2026-10-03', 'staff_id': 7, 'hours_override': 8}]}
+                if padding:
+                    payload['padding'] = padding
+                cursor.execute("INSERT INTO service_date_adjustment_receipts(case_no,idempotency_key,command_fingerprint,actor_id,"
+                               "reverse_receipt_id,result_snapshot) VALUES(%s,%s,%s,'synthetic',%s,%s)",
+                               (case_no, uuid4().hex, 'a' * 64, reverse, json.dumps(payload)))
+                return cursor.lastrowid
+
+            ids = [insert_receipt(first, version, confirmation) for version, confirmation in
+                   ((5, None), (6, None), (7, None), (9, 4), (9, 7), (9, 8))]
+            reverse_id = insert_receipt(second, 7, reverse=ids[2])
+            for case_no in unrelated:
+                insert_receipt(case_no, 7)
+            for _ in range(1001):
+                insert_receipt(overflow, 7)
+            insert_receipt(oversized, 7, padding='中' * 8193)
+        connection.commit()
+
+        def snapshot(cursor):
+            result = {}
+            for table in ('orders', 'scheduling_aggregates', 'confirmed_service_date_versions',
+                          'service_date_adjustment_receipts', 'order_actual_start_apply_receipts', 'scheduling_command_receipts'):
+                ordering = 'case_no' if table in ('orders', 'scheduling_aggregates') else 'case_no,id'
+                cursor.execute(f"SELECT * FROM {table} WHERE case_no IN ({','.join('%s' for _ in cases)}) ORDER BY {ordering}", cases)
+                result[table] = cursor.fetchall()
+            return result
+
+        with connection.cursor() as cursor:
+            cursor.execute('START TRANSACTION READ ONLY')
+            before = snapshot(cursor)
+        recording = _HistoricalTotalReadConnection(connection)
+        requested = (first.lower(), first, second, empty, overflow, oversized, '466RECEIPTABSENT')
+        result = query_formal_service_date_adjustment_receipts_batch(recording, requested)
+        assert len(recording.statements) == 1
+        assert tuple(result) == requested and result[first.lower()] == result[first]
+        assert result['466RECEIPTABSENT'] is None
+        assert result[first].case_no == first and result[first].reset_scheduling_version == 6
+        assert tuple(row.receipt_id for row in result[first].receipts) == (ids[2], ids[4], ids[5])
+        assert result[first].receipts[0].removed[1].staff_id == 7
+        assert result[first].receipts[0].removed[1].hours_override is None
+        assert result[second].receipts[0].receipt_id == reverse_id
+        assert result[second].receipts[0].reverse_receipt_id == ids[2]
+        assert result[empty].receipts == () and result[empty].missing_reasons == ()
+        assert result[overflow].receipts == () and result[overflow].missing_reasons == ('receipt_history_limit',)
+        assert result[oversized].receipts == () and result[oversized].missing_reasons == ('receipt_payload_limit',)
+        with connection.cursor() as cursor:
+            for case_no, current in ((first, {'version': 8, 'scheduling_version': 9}), (second, None), (empty, None)):
+                single = _load_formal_receipts(cursor, case_no, current, '')
+                assert tuple(row['id'] for row in single) == tuple(row.receipt_id for row in result[case_no].receipts)
+            assert snapshot(cursor) == before
+
+        def explain(sql, params, label):
+            with connection.cursor() as cursor:
+                cursor.execute('EXPLAIN ANALYZE ' + sql, params)
+                plan = '\n'.join(str(next(iter(row.values()))) for row in cursor.fetchall())
+                cursor.execute('EXPLAIN FORMAT=JSON ' + sql, params)
+                parsed = json.loads(next(iter(cursor.fetchone().values())))
+            probes = []
+
+            def visit(value):
+                if isinstance(value, dict):
+                    if value.get('table_name') in {'o', 'a', 'confirmation', 'actual_row', 'command', 'receipt', 'history'}:
+                        probes.append(value)
+                    for child in value.values():
+                        visit(child)
+                elif isinstance(value, list):
+                    for child in value:
+                        visit(child)
+
+            visit(parsed)
+            assert {node['table_name'] for node in probes} == {'o', 'a', 'confirmation', 'actual_row', 'command', 'receipt', 'history'}, parsed
+            assert all(node['access_type'] in {'eq_ref', 'ref', 'const'} for node in probes), parsed
+            assert next(node for node in probes if node['table_name'] == 'receipt')['key'] == 'idx_service_date_adjustment_case', parsed
+            directory = Path('scratch/formal-adjustment-receipts-source')
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / f'plan-{label}.txt').write_text(plan + '\n', encoding='utf-8')
+            (directory / f'plan-{label}.json').write_text(json.dumps(parsed, indent=2), encoding='utf-8')
+            print(f'Formal receipt source {label}, 128 unrelated populated receipt/reset cases, readonly plan:\n{plan}')
+
+        explain(*recording.statements[0], 'mixed')
+        hundred = (first, second, *unrelated[:98])
+        bounded = query_formal_service_date_adjustment_receipts_batch(recording, hundred)
+        assert tuple(bounded) == hundred and all(not source.missing_reasons for source in bounded.values())
+        assert all(len(bounded[case_no].receipts) == 1 for case_no in unrelated[:98])
+        explain(*recording.statements[-1], 'hundred')
+        assert query_formal_service_date_adjustment_receipts_batch(recording, tuple(reversed(requested))) == result
+        count = len(recording.statements)
+        assert query_formal_service_date_adjustment_receipts_batch(recording, ()) == {}
+        with pytest.raises(ValueError, match='formal_service_date_adjustment_receipts_batch_too_large'):
+            query_formal_service_date_adjustment_receipts_batch(recording, (*hundred, 'EXCESS'))
+        assert len(recording.statements) == count
+        with connection.cursor() as cursor:
+            assert snapshot(cursor) == before
+        connection.rollback()
+    finally:
+        connection.close()

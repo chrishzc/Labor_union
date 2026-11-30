@@ -23,6 +23,27 @@ class ServiceDateAdjustmentPair:
 
 
 @dataclass(frozen=True, slots=True)
+class FormalServiceDateAdjustmentReceipt:
+    receipt_id: int
+    reverse_receipt_id: int | None
+    scheduling_version: int
+    confirmed_version: int | None
+    removed: tuple[ServiceDay, ...]
+    inserted: tuple[ServiceDay, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class FormalServiceDateAdjustmentReceiptsSource:
+    case_no: str
+    scheduling_version: int
+    confirmed_version: int | None
+    current_confirmation_scheduling_version: int | None
+    reset_scheduling_version: int | None
+    receipts: tuple[FormalServiceDateAdjustmentReceipt, ...]
+    missing_reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class ServiceDateAdjustmentFacts:
     case_no: str
     order_version: int
