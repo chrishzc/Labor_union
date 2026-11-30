@@ -48,6 +48,7 @@ from subsystems.line.order_group_contracts import (
     PaidOrderGroupTodoPage,
     BindLineOrderGroupCommand,
     GetLineOrderGroupQuery,
+    LineOrderGroupAudienceNotReady,
     LineOrderGroupWorkspacePage,
     LineOrderGroupWorkspaceRecord,
     LineOrderGroupWorkspaceEventPage,
@@ -68,7 +69,7 @@ _BIND_FORMAT = _BIND_FORMAT_COPY.format(command="綁定訂單")
 _INVITATION_URL_REQUIRED = "請先設定本群組邀請網址。\n" + _BIND_FORMAT
 _START_BINDING_COMMANDS = ("綁定訂單", "綁定群組")
 _CASE_NO = re.compile(r"[A-Za-z0-9_-]{1,50}")
-_CASE_PROMPT = "請輸入案件標號。"
+_CASE_PROMPT = "請輸入案件編號。"
 _URL_PROMPT = "請輸入邀請連結。\n從右上角設定選擇「邀請」，再複製「邀請網址」。"
 
 _BINDING_FORMAT_ERRORS = {
@@ -592,11 +593,16 @@ def _invitation_delivery(relay, recipient, event_identity, scheduled_at, label, 
 def _safe_error_message(error: Exception) -> str:
     if isinstance(error, LineOrderGroupCommandRejected):
         return str(error)
+    if isinstance(error, LineOrderGroupAudienceNotReady):
+        return {
+            "customer": "本案媽媽的 LINE 綁定未通過核對。請到後台「身分綁定」確認。",
+            "staff": "本案沒有通過 LINE 綁定核對的指派月嫂。請到後台確認本案的月嫂指派及「身分綁定」。",
+            "both": "本案媽媽的 LINE 綁定未通過核對，也沒有通過核對的指派月嫂。請到後台確認月嫂指派及雙方的「身分綁定」。",
+        }[error.affected_side]
     messages = {
         "linked_admin_required": "此操作只允許已綁定 LINE 的工會人員使用。",
         "order_not_found": "找不到指定訂單。",
         "group_not_bound": "本群組尚未設定。\n" + _BIND_FORMAT,
-        "order_line_audience_not_ready": "訂單的媽媽或月嫂尚未完成 LINE 綁定。",
         "cancelled_order_cannot_bind_line_group": "已取消的訂單不能綁定服務群組。",
         "settled_deposit_required_for_line_group": "客戶訂金尚未確認入帳，不能建立或邀請第三方服務群組。",
         "line_group_already_bound_to_another_order": "此群組已綁定其他訂單。",

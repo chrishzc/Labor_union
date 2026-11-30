@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from domains.line.identities import LineUserId
-from subsystems.line.order_group_contracts import OrderLineAudience
+from subsystems.line.order_group_contracts import LineOrderGroupAudienceNotReady, OrderLineAudience
 
 
 class MySqlOrdersLineAudienceAdapter:
@@ -34,8 +34,10 @@ class MySqlOrdersLineAudienceAdapter:
                 }
             )
         )
-        if not customer_id or not staff_ids:
-            raise RuntimeError("order_line_audience_not_ready")
+        if not customer_id:
+            raise LineOrderGroupAudienceNotReady("customer" if staff_ids else "both")
+        if not staff_ids:
+            raise LineOrderGroupAudienceNotReady("staff")
         return OrderLineAudience(
             case_no,
             LineUserId(customer_id),

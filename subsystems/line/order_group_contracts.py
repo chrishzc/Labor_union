@@ -162,6 +162,12 @@ class OrderLineAudience:
             raise ValueError("order staff LINE user IDs must be sorted and unique")
 
 
+class LineOrderGroupAudienceNotReady(RuntimeError):
+    def __init__(self, affected_side: Literal["customer", "staff", "both"]) -> None:
+        super().__init__("order_line_audience_not_ready")
+        self.affected_side = affected_side
+
+
 @dataclass(frozen=True, slots=True)
 class PaidOrderGroupTodo:
     case_no: str
