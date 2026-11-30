@@ -125,6 +125,41 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
       actions: Array.from(row.querySelectorAll('.finance-ongoing-actions button')).map(element => element.textContent),
     })));
   }
+  async function allPageRows() {
+    const requestCount = traces.length;
+    const pages = [];
+    const cases = new Set();
+    const collected = [];
+    const previous = page.getByRole('button', { name: '上一頁', exact: true });
+    if (await previous.count()) assert(await previous.isDisabled(), 'Traversal starts on the first page');
+    while (true) {
+      const current = await rows();
+      const ids = current.map(row => row.caseNo);
+      assert(!pages.some(prior => JSON.stringify(prior) === JSON.stringify(ids)), 'Page traversal must not cycle');
+      pages.push(ids);
+      for (const row of current) {
+        assert(row.caseNo, 'Every visible row has a case number');
+        assert(!cases.has(row.caseNo), `Duplicate case across pages ${row.caseNo}`);
+        cases.add(row.caseNo);
+        collected.push(row);
+      }
+      assert(collected.length <= fixture.orders.length, 'Traversal cannot exceed the original full dataset');
+      const next = page.getByRole('button', { name: '下一頁', exact: true });
+      if (!(await next.count()) || await next.isDisabled()) break;
+      assert(current.length > 0, 'An enabled next page must advance from nonempty rows');
+      await next.click();
+      await page.waitForFunction(prior => JSON.stringify(Array.from(document.querySelectorAll('[data-accounting-case]')).map(row => row.getAttribute('data-accounting-case'))) !== JSON.stringify(prior), ids);
+    }
+    for (const ids of pages.slice(0, -1).reverse()) {
+      assert(await previous.isEnabled(), 'Previous page must restore each visited page');
+      await previous.click();
+      await page.waitForFunction(expected => JSON.stringify(Array.from(document.querySelectorAll('[data-accounting-case]')).map(row => row.getAttribute('data-accounting-case'))) === JSON.stringify(expected), ids);
+    }
+    if (await previous.count()) assert(await previous.isDisabled(), 'Traversal restores the first page');
+    assert.equal(traces.length, requestCount, 'Local page traversal makes no source requests');
+    assert.equal(active, 0);
+    return collected;
+  }
   async function settled({ drainVisibleError = false } = {}) {
     await page.getByRole('button', { name: '查詢案件', exact: true }).waitFor();
     await page.waitForFunction(() => !document.querySelector('button.finance-btn-primary')?.disabled, undefined, { timeout: 30000 });
@@ -156,7 +191,7 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
       return { firstRowMs: window.financeTiming.firstRowMs, completeMs: performance.now() - window.financeTiming.start };
     });
     assert(timing.firstRowMs >= 0, 'First complete correct row must be observed');
-    assert.deepEqual(await rows(), expected);
+    assert.deepEqual(await allPageRows(), expected);
     const expectedCases = fixture.orders.slice(1).map(order => order.case_no).sort();
     const reminderRequests = traces.filter(trace => trace.path.startsWith(reminderPath));
     if (usesBatch) {

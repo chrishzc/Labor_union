@@ -112,6 +112,104 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
+describe('Finance case list cursor pages over complete owner results', () => {
+  it('keeps duplicate display keys distinct across consecutive pages and filters the last case before paging', async () => {
+    const ids = Array.from({ length: 41 }, (_, index) => `SYN-P-${String(index + 1).padStart(3, '0')}`);
+    generation([...ids].reverse());
+    vi.mocked(orderLoader.loadAllOrderSummaries).mockResolvedValue({
+      items: [...ids].reverse().map(id => ({ ...order(id), client_name: '同名客戶', staff_name: '同名月嫂', actual_start_date: '2026-01-01' })),
+      next_cursor: null, etag: digest,
+    });
+    vi.mocked(financeAccountingClient.query).mockImplementation(async id => {
+      const result = accounting(id);
+      return id === ids[40] ? { ...result, collection_progress: { stage: 'scheme', sources_complete: true } } : result;
+    });
+    const onCase = vi.fn();
+    render(<FinanceCaseList onCase={onCase} />);
+    await loaded();
+    expect(rowIds()).toEqual(ids.slice(0, 20));
+    expect(screen.getByText(/搜尋範圍共 41 案/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '上一頁' })).toBeDisabled();
+    const visited = [...rowIds()];
+    fireEvent.click(screen.getByRole('button', { name: '下一頁' }));
+    expect(rowIds()).toEqual(ids.slice(20, 40));
+    visited.push(...rowIds());
+    fireEvent.click(screen.getByRole('button', { name: '下一頁' }));
+    expect(rowIds()).toEqual(ids.slice(40));
+    visited.push(...rowIds());
+    expect(visited).toEqual(ids);
+    expect(new Set(visited).size).toBe(41);
+    expect(screen.getByRole('button', { name: '下一頁' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: ids[40] }));
+    expect(onCase).toHaveBeenCalledWith(ids[40]);
+    expect(rowIds()).toEqual(ids.slice(40));
+    fireEvent.click(screen.getByRole('button', { name: '上一頁' }));
+    expect(rowIds()).toEqual(ids.slice(20, 40));
+    fireEvent.change(screen.getByLabelText('目前階段'), { target: { value: 'scheme' } });
+    expect(rowIds()).toEqual(ids.slice(40));
+    expect(screen.getByText(/搜尋範圍共 1 案/)).toBeVisible();
+    fireEvent.change(screen.getByLabelText('目前階段'), { target: { value: 'second' } });
+    expect(rowIds()).toEqual([]);
+    expect(screen.getByText('目前沒有符合條件的進行中案件。')).toBeVisible();
+    expect(financeAccountingClient.query).toHaveBeenCalledTimes(41);
+  });
+
+  it('retains the cursor through a refresh and falls back when the final page is formally completed', async () => {
+    const ids = Array.from({ length: 21 }, (_, index) => `SYN-P-${String(index + 1).padStart(3, '0')}`);
+    generation(ids);
+    vi.mocked(financeAccountingClient.query).mockImplementation(async id => accounting(id));
+    const view = render(<FinanceCaseList onCase={vi.fn()} />);
+    await loaded();
+    fireEvent.click(screen.getByRole('button', { name: '下一頁' }));
+    expect(rowIds()).toEqual(ids.slice(20));
+    view.rerender(<FinanceCaseList onCase={vi.fn()} revision={1} />);
+    await loaded();
+    expect(rowIds()).toEqual(ids.slice(20));
+    vi.mocked(financeAccountingClient.query).mockImplementation(async id => accounting(id, 11000, id === ids[20]));
+    view.rerender(<FinanceCaseList onCase={vi.fn()} revision={2} />);
+    await loaded();
+    await waitFor(() => expect(rowIds()).toEqual(ids.slice(0, 20)));
+    expect(screen.getByText(/搜尋範圍共 20 案/)).toBeVisible();
+    expect(screen.queryByText('目前沒有符合條件的進行中案件。')).not.toBeInTheDocument();
+  });
+
+  it('distinguishes unknown timeline scope from an actually empty result and keeps unknown cases on all', async () => {
+    generation(['SYN-P-001']);
+    vi.mocked(timelineLoader.loadAllCoreStageTimelines).mockResolvedValue(OrderCoreStageTimelinePageSchema.parse({
+      items: [], stage_counts: Object.fromEntries(CORE_STAGE_CODES.map(code => [code, 0])), substatus_counts: {},
+      historical_lifecycle_counts: { unserved: 0, in_service: 0, service_completed: 0, accounting_completed: 0 }, next_cursor: null, etag: digest,
+    }));
+    render(<FinanceCaseList onCase={vi.fn()} />);
+    await loaded();
+    expect(rowIds()).toEqual([]);
+    expect(screen.getByText(/有 1 案暫時無法確認進度/)).toBeVisible();
+    expect(financeAccountingClient.query).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('tab', { name: '所有案件' }));
+    expect(rowIds()).toEqual(['SYN-P-001']);
+    expect(screen.getByRole('row', { name: /SYN-P-001/ })).toHaveTextContent('帳務來源待確認');
+    expect(screen.queryByText(/未列入此清單/)).not.toBeInTheDocument();
+    cleanup();
+    generation([]);
+    render(<FinanceCaseList onCase={vi.fn()} />);
+    await loaded();
+    expect(screen.queryByText(/暫時無法確認進度/)).not.toBeInTheDocument();
+    expect(screen.getByText('目前沒有符合條件的進行中案件。')).toBeVisible();
+    expect(screen.getByText(/搜尋範圍共 0 案/)).toBeVisible();
+  });
+
+  it('does not claim a zero count or a complete result when the full source read fails', async () => {
+    vi.mocked(orderLoader.loadAllOrderSummaries).mockRejectedValue(new Error('Synthetic owner unavailable'));
+    render(<FinanceCaseList onCase={vi.fn()} />);
+    await loaded();
+    expect(screen.getByRole('alert')).toBeVisible();
+    expect(screen.queryByText(/搜尋範圍共/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/已顯示全部/)).not.toBeInTheDocument();
+    expect(screen.queryByText('目前沒有符合條件的進行中案件。')).not.toBeInTheDocument();
+    expect(screen.getByText('—')).toBeVisible();
+    expect(rowIds()).toEqual([]);
+  });
+});
+
 describe('Finance case list progressive owner results', () => {
   it('shows complete rows before the slow owners finish, preserving owner order and incomplete status', async () => {
     render(<FinanceCaseList onCase={vi.fn()} />);

@@ -157,6 +157,43 @@ function visibleRows(): VisibleRow[] {
     actions: Array.from(row.querySelectorAll('.finance-ongoing-actions button')).map(element => element.textContent),
   }));
 }
+async function allPageRows(): Promise<VisibleRow[]> {
+  const requestCount = traces.length;
+  const pages: string[][] = [];
+  const cases = new Set<string>();
+  const rows: VisibleRow[] = [];
+  const previous = screen.queryByRole('button', { name: '上一頁', exact: true });
+  if (previous) expect(previous).toBeDisabled();
+  while (true) {
+    const current = visibleRows();
+    const ids = current.map(row => row.caseNo);
+    expect(pages).not.toContainEqual(ids);
+    pages.push(ids);
+    for (const row of current) {
+      expect(row.caseNo).not.toBe('');
+      expect(cases.has(row.caseNo)).toBe(false);
+      cases.add(row.caseNo);
+      rows.push(row);
+    }
+    expect(rows.length).toBeLessThanOrEqual(fixture.orders.length);
+    const next = screen.queryByRole('button', { name: '下一頁', exact: true });
+    if (!next || next.hasAttribute('disabled')) break;
+    expect(current.length).toBeGreaterThan(0);
+    fireEvent.click(next);
+    await waitFor(() => expect(rowIds()).not.toEqual(ids));
+  }
+  for (const ids of pages.slice(0, -1).reverse()) {
+    const previous = screen.getByRole('button', { name: '上一頁', exact: true });
+    expect(previous).toBeEnabled();
+    fireEvent.click(previous);
+    await waitFor(() => expect(rowIds()).toEqual(ids));
+  }
+  const firstPrevious = screen.queryByRole('button', { name: '上一頁', exact: true });
+  if (firstPrevious) expect(firstPrevious).toBeDisabled();
+  expect(traces).toHaveLength(requestCount);
+  expect(active).toBe(0);
+  return rows;
+}
 async function measure(scenario: string, size: number, action: () => void, updatedAmount?: number): Promise<void> {
   const expectedMoney = `NT$ ${(updatedAmount ?? 10002).toLocaleString('zh-TW')}`;
   traces = [];
@@ -189,8 +226,9 @@ async function measure(scenario: string, size: number, action: () => void, updat
   } else {
     expect(reminderRequests.map(trace => trace.path).sort()).toEqual(expectedCases.map(caseNo => `${reminderPath}${caseNo}`));
   }
-  expect(visibleRows()).toEqual(expectedRows(size, updatedAmount));
-  const result: Measurement = { scenario, size, firstRowMs, completeMs, requests: traces.length, success: traces.filter(trace => trace.outcome === 'success').length, failures: traces.filter(trace => trace.outcome === 'failure').length, aborted: traces.filter(trace => trace.outcome === 'abort').length, maxConcurrent, rows: rowIds(), trace: structuredClone(traces) };
+  const rows = await allPageRows();
+  expect(rows).toEqual(expectedRows(size, updatedAmount));
+  const result: Measurement = { scenario, size, firstRowMs, completeMs, requests: traces.length, success: traces.filter(trace => trace.outcome === 'success').length, failures: traces.filter(trace => trace.outcome === 'failure').length, aborted: traces.filter(trace => trace.outcome === 'abort').length, maxConcurrent, rows: rows.map(row => row.caseNo), trace: structuredClone(traces) };
   measurements.push(result);
   console.info(`FINANCE_MEASUREMENT ${JSON.stringify(result)}`);
 }
@@ -228,7 +266,7 @@ describe('Finance case list synthetic behavior and latency', () => {
       fixture = synthetic(size);
       const view = render(<></>);
       await measure('initial', size, () => { view.rerender(<FinanceCaseList onCase={() => undefined} />); });
-      expect(rowIds()).toEqual(fixture.orders.slice(2).map(order => order.case_no));
+      expect((await allPageRows()).map(row => row.caseNo)).toEqual(fixture.orders.slice(2).map(order => order.case_no));
       expect(traces.filter(trace => trace.outcome !== 'success')).toHaveLength(0);
       const first = fixture.accounting.get('SYN-0002');
       if (!first) throw new Error('Synthetic accounting missing');
@@ -237,7 +275,7 @@ describe('Finance case list synthetic behavior and latency', () => {
       expect(within(screen.getByRole('row', { name: /SYN-0002/ })).getByText('NT$ 76,543')).toBeVisible();
       fixture.accounting.set('SYN-0002', { ...first, staff_receivable_ntd: 76544 });
       await measure('manual-refresh', size, () => { fireEvent.click(screen.getByRole('button', { name: '查詢案件' })); }, 76544);
-      expect(rowIds()).toHaveLength(size - 2);
+      expect(await allPageRows()).toHaveLength(size - 2);
     }, 30000);
   }
   it('preserves all, stage, timing, exact search, amounts and reminder actions', async () => {

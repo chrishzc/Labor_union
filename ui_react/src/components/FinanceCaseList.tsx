@@ -1,5 +1,5 @@
 /** Ongoing and all cases list; owner queries supply stages and accounting amounts. */
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import './FinanceCaseAccounting.css';
 import { loadAllOrderSummaries, ordersQueryClient } from '../api/orders/order_query_client';
 import type { OrderSummaryItem } from '../api/orders/order_query_schemas';
@@ -11,6 +11,11 @@ import { paymentOverdueReminderClient, type CasePaymentReminder } from '../api/l
 import { lastNotification, notificationTime, notificationStatus } from './FinanceCaseNotice';
 
 type Row = { order: OrderSummaryItem; accounting?: CaseAccounting; notices?: CasePaymentReminder[]; timeline?: OrderCoreStageTimeline; freshness: 'current' | 'stale' };
+type CaseCursor = OrderSummaryItem['case_no'] | null;
+const casePageSize = 20;
+function compareCaseNos(left: string, right: string): number {
+  return left.localeCompare(right) || (left < right ? -1 : left > right ? 1 : 0);
+}
 type Stage = 'deposit' | 'first' | 'second' | 'scheme';
 const stageLabels = { deposit: '訂金', first: '第一期', second: '第二期', scheme: '設定補助退款方案' };
 const money = (value: number | null | undefined) => value == null ? '待確認' : financeMoney(value);
@@ -48,6 +53,7 @@ export function FinanceCaseList({
   const [timing, setTiming] = useState('all');
   const [request, setRequest] = useState(0);
   const [unknownScope, setUnknownScope] = useState(0);
+  const [cursorHistory, setCursorHistory] = useState<CaseCursor[]>([null]);
   const scopeRef = useRef('');
   const staleDescriptionId = useId();
   const today = taipeiDate();
@@ -169,7 +175,7 @@ export function FinanceCaseList({
     return () => controller.abort();
   }, [query, revision, request]);
 
-  const matched = rows.filter(row => {
+  const matched = useMemo(() => rows.filter(row => {
     const isCompleted = Boolean(row.accounting?.ongoing_completed);
     if (subTab === 'ongoing') {
       if (isCompleted) return false;
@@ -183,8 +189,24 @@ export function FinanceCaseList({
       if (timing === 'future' ? state !== '未到期' : state === '未到期') return false;
     }
     return true;
-  });
-  const shown = matched;
+  }).sort((left, right) => compareCaseNos(left.order.case_no, right.order.case_no)), [rows, subTab, stage, timing, today]);
+  const cursor = cursorHistory[cursorHistory.length - 1] ?? null;
+  const remaining = cursor === null ? matched : matched.filter(row => compareCaseNos(row.order.case_no, cursor) > 0);
+  const shown = remaining.slice(0, casePageSize);
+  const hasNextPage = remaining.length > casePageSize;
+
+  useEffect(() => {
+    if (loading || error) return;
+    setCursorHistory(previous => {
+      let length = previous.length;
+      while (length > 1) {
+        const previousCursor = previous[length - 1];
+        if (previousCursor == null || matched.some(row => compareCaseNos(row.order.case_no, previousCursor) > 0)) break;
+        length -= 1;
+      }
+      return length === previous.length ? previous : previous.slice(0, length);
+    });
+  }, [matched, loading, error]);
 
   return (
     <section className="case-accounting finance-ongoing-list" aria-label={subTab === 'ongoing' ? '進行中案件清單' : '所有案件清單'}>
@@ -195,7 +217,7 @@ export function FinanceCaseList({
           id="tab-ongoing-cases"
           aria-selected={subTab === 'ongoing'}
           className={`finance-case-subtab ${subTab === 'ongoing' ? 'active' : ''}`}
-          onClick={() => setSubTab('ongoing')}
+          onClick={() => { setSubTab('ongoing'); setCursorHistory([null]); }}
         >
           進行中案件
         </button>
@@ -205,7 +227,7 @@ export function FinanceCaseList({
           id="tab-all-cases"
           aria-selected={subTab === 'all'}
           className={`finance-case-subtab ${subTab === 'all' ? 'active' : ''}`}
-          onClick={() => setSubTab('all')}
+          onClick={() => { setSubTab('all'); setCursorHistory([null]); }}
         >
           所有案件
         </button>
@@ -215,6 +237,7 @@ export function FinanceCaseList({
         className="case-accounting-card case-accounting-search finance-ongoing-toolbar"
         onSubmit={event => {
           event.preventDefault();
+          if (input.trim() !== query) setCursorHistory([null]);
           setQuery(input.trim());
           setRequest(value => value + 1);
         }}
@@ -231,7 +254,7 @@ export function FinanceCaseList({
         </label>
         <label>
           目前階段
-          <select aria-label="目前階段" value={stage} onChange={event => setStage(event.target.value)}>
+          <select aria-label="目前階段" value={stage} onChange={event => { setStage(event.target.value); setCursorHistory([null]); }}>
             <option value="all">全部階段</option>
             {Object.entries(stageLabels).map(([key, label], index) => (
               <option key={key} value={key}>{index + 1}. {label}</option>
@@ -240,7 +263,7 @@ export function FinanceCaseList({
         </label>
         <label>
           時效篩選
-          <select aria-label="時效篩選" value={timing} onChange={event => setTiming(event.target.value)}>
+          <select aria-label="時效篩選" value={timing} onChange={event => { setTiming(event.target.value); setCursorHistory([null]); }}>
             <option value="all">全部狀態</option>
             <option value="action">目前待處理／待確認</option>
             <option value="future">款項未到期</option>
@@ -248,15 +271,15 @@ export function FinanceCaseList({
         </label>
         <button className="finance-btn-primary" disabled={loading}>查詢案件</button>
         <div className="finance-ongoing-count" aria-busy={loading}>
-          <strong>{loading ? '—' : matched.length}</strong> 案
+          <strong>{loading || error ? '—' : matched.length}</strong> 案
           <small>查核日 {today}（台灣時間）</small>
         </div>
       </form>
 
       {loading && <p role="status">正在讀取{subTab === 'ongoing' ? '進行中案件' : '所有案件'}與正式帳務…</p>}
       {error && <p role="alert">{error}</p>}
-      {!loading && unknownScope > 0 && (
-        <p role="status">有 {unknownScope} 案暫時無法確認進度，未列入此清單。請到「待辦看板」核對案件進度。</p>
+      {!loading && !error && unknownScope > 0 && (
+        <p role="status">有 {unknownScope} 案暫時無法確認進度，{subTab === 'ongoing' ? '未列入此清單。請到「待辦看板」核對案件進度。' : '可在全部階段與全部狀態中查看。請到「待辦看板」核對案件進度。'}</p>
       )}
 
       {!error && (
@@ -368,9 +391,22 @@ export function FinanceCaseList({
         </div>
       )}
 
-      <div className="finance-row-actions">
-        <span>{loading ? '正在讀取完整搜尋結果…' : <>搜尋範圍共 {matched.length} 案；已顯示全部{subTab === 'ongoing' ? '進行中案件' : '案件'}</>}</span>
-      </div>
+      {!error && (
+        <div className="finance-row-actions">
+          <span>{loading ? '正在讀取完整搜尋結果…' : matched.length <= casePageSize && cursor === null
+            ? <>搜尋範圍共 {matched.length} 案；已顯示全部{subTab === 'ongoing' ? '進行中案件' : '案件'}</>
+            : <>搜尋範圍共 {matched.length} 案；本頁顯示 {shown.length} 案</>}</span>
+          {(matched.length > casePageSize || cursor !== null) && (
+            <>
+              <button type="button" className="finance-btn-secondary" disabled={loading || cursorHistory.length <= 1} onClick={() => setCursorHistory(previous => previous.slice(0, -1))}>上一頁</button>
+              <button type="button" className="finance-btn-secondary" disabled={loading || !hasNextPage} onClick={() => {
+                const lastRow = shown[shown.length - 1];
+                if (lastRow) setCursorHistory(previous => [...previous, lastRow.order.case_no]);
+              }}>下一頁</button>
+            </>
+          )}
+        </div>
+      )}
     </section>
   );
 }

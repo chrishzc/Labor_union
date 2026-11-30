@@ -16,7 +16,7 @@ import { clientReceiptQueryClient } from '../../../../../../../api/client_financ
 import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
 import { differenceResolutionClient, type ClientDifferenceView } from '../../../../../../../api/client_finance/difference_resolution_client';
 import { clientReceiptReconciliationClient, type ReceiptPreview } from '../../../../../../../api/client_finance/client_receipt_reconciliation_client';
-vi.mock('../../../../../../../api/line_order_groups/payment_overdue_reminder_client',()=>({paymentOverdueReminderClient:{case:vi.fn(async()=>[]),sendCase:vi.fn()}}));
+vi.mock('../../../../../../../api/line_order_groups/payment_overdue_reminder_client',()=>({paymentOverdueReminderClient:{case:vi.fn(async()=>[]),cases:vi.fn(async()=>[]),sendCase:vi.fn()}}));
 vi.mock('../../../../../../../api/orders/load_all_core_stage_timelines',()=>({loadAllCoreStageTimelines:vi.fn()}));
 vi.mock('../../../../../../../api/reports/subsidy_report_query_client',()=>({subsidyReportQueryClient:{query:vi.fn()}}));
 vi.mock('../../../../../../../api/client_finance/client_receipt_reconciliation_client',()=>({clientReceiptReconciliationClient:{preview:vi.fn(),apply:vi.fn()}}));
@@ -180,13 +180,16 @@ describe('正式案件與政府清單',()=>{
 });
 
 
-it('filters the complete ongoing scope with six columns and displays all ongoing cases without page limits',async()=>{
+it('filters the complete ongoing scope before displaying a cursor page with six columns',async()=>{
  const cases=Array.from({length:21},(_,i)=>'115'+String(i+1).padStart(6,'0'));
  vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValueOnce(orderPage(cases.slice(0,20),'Synthetic',cases[19])).mockResolvedValueOnce(orderPage(cases.slice(20)));
  vi.mocked(financeAccountingClient.query).mockImplementation(async caseNo=>({...detail(caseNo),collection_progress:{stage:caseNo===cases[20]?'scheme':'deposit',sources_complete:true,expected_ntd:6000,received_ntd:0,remaining_ntd:6000,due_date:'2099-11-05'}}));
  render(<FinanceCaseList onCase={vi.fn()}/>);
  await screen.findByText(/搜尋範圍共 21 案/);
  expect(screen.getAllByRole('columnheader').map(cell=>cell.textContent)).toEqual(['案件／客戶','實際開始／結束日','相關月嫂','案件總額 T','應操作／目前狀態','操作']);
+ expect(screen.queryByRole('button',{name:cases[20]})).not.toBeInTheDocument();
+ expect(screen.getAllByRole('button',{name:/^115\d{6}$/})).toHaveLength(20);
+ fireEvent.click(screen.getByRole('button',{name:'下一頁'}));
  expect(screen.getByRole('button',{name:cases[20]})).toBeInTheDocument();
  fireEvent.change(screen.getByLabelText('目前階段'),{target:{value:'scheme'}});
  expect(screen.getByRole('button',{name:cases[20]})).toBeInTheDocument();
