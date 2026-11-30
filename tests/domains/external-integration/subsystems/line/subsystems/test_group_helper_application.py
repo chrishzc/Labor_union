@@ -145,7 +145,7 @@ class _FakeArrangement:
 class _FakeServiceStartWorkflow:
     def __init__(self, *, arrangement: _FakeArrangement | None = None) -> None:
         self.arrangement = arrangement or _FakeArrangement()
-        self.start_calls: list[tuple[Any, bool]] = []
+        self.start_calls: list[tuple[Any, bool, bool]] = []
         self.leave_calls: list[tuple[Any, bool]] = []
         self.start_result_status = "applied"
         self.leave_result_status = "applied"
@@ -160,8 +160,10 @@ class _FakeServiceStartWorkflow:
             ),)
         return items, None
 
-    def submit_in_current_unit_of_work(self, submission: Any, *, enqueue_group_schedule: bool = True) -> Any:
-        self.start_calls.append((submission, enqueue_group_schedule))
+    def submit_in_current_unit_of_work(
+        self, submission: Any, *, enqueue_group_schedule: bool = True, group_bilateral_confirmation: bool = False,
+    ) -> Any:
+        self.start_calls.append((submission, enqueue_group_schedule, group_bilateral_confirmation))
         if self.raise_on_start is not None:
             raise self.raise_on_start
         return SimpleNamespace(
@@ -471,6 +473,12 @@ def test_non_staff_non_group_and_unbound_group_are_ignored() -> None:
     assert uow.delivery_tasks.requests == []
 
 
+def _start_card_actions(uow: _FakeGroupHelperUoW) -> tuple[str, str]:
+    payload = json.loads(uow.delivery_tasks.requests[-1].payload_json)
+    agree, reselect = payload["contents"]["footer"]["contents"]
+    return agree["action"]["data"], reselect["action"]["data"]
+
+
 def test_workflow1_confirm_start_date_full_flow_zero_push() -> None:
     app = _make_app()
     uow = _FakeGroupHelperUoW(is_started=False)
@@ -498,6 +506,7 @@ def test_workflow1_confirm_start_date_full_flow_zero_push() -> None:
     assert uow.delivery_tasks.requests[-1].message_kind is LineMessageKind.FLEX
     assert "2026-06-10" in uow.delivery_tasks.requests[-1].payload_json
     assert "月嫂已發起" in uow.delivery_tasks.requests[-1].payload_json
+    agree, _ = _start_card_actions(uow)
 
     # 2. Caregiver clicking agree on their own proposal has no response (silent ignore to keep chat clean)
     pre_len = len(uow.delivery_tasks.requests)
@@ -505,7 +514,7 @@ def test_workflow1_confirm_start_date_full_flow_zero_push() -> None:
         app.handle_postback(
             _make_inbox(
                 "evt-staff-agree",
-                {"type": "postback", "postback": {"data": "confirm-start:agree"}},
+                {"type": "postback", "postback": {"data": agree}},
                 user_id="U-staff-1",
             ),
             uow,
@@ -520,7 +529,7 @@ def test_workflow1_confirm_start_date_full_flow_zero_push() -> None:
         app.handle_postback(
             _make_inbox(
                 "evt-cust-agree",
-                {"type": "postback", "postback": {"data": "confirm-start:agree"}},
+                {"type": "postback", "postback": {"data": agree}},
                 user_id="U-customer-1",
             ),
             uow,
@@ -528,19 +537,27 @@ def test_workflow1_confirm_start_date_full_flow_zero_push() -> None:
         is True
     )
     assert len(uow.service_start_workflow.start_calls) == 1
-    submission, enqueue_flag = uow.service_start_workflow.start_calls[0]
+    submission, enqueue_flag, group_bilateral_confirmation = uow.service_start_workflow.start_calls[0]
     assert enqueue_flag is False
+    assert group_bilateral_confirmation is True
     assert submission.decision is ServiceStartDecision.ACCEPTED
     assert submission.start_date == date(2026, 6, 10)
     assert uow._helper_proposals[("group_helper_start_proposal", "C-2026-01")]["cleared"] is True
     assert "正式開工" in json.loads(uow.delivery_tasks.requests[-1].payload_json)["text"]
 
     # 4. Reselect clears active proposal and informs role
+    assert app.handle_postback(
+        _make_inbox("evt-repick", {"postback": {
+            "data": "group-helper:confirm-start-date:C-2026-01", "params": {"date": "2026-06-11"},
+        }}, user_id="U-staff-1"),
+        uow,
+    )
+    _, reselect = _start_card_actions(uow)
     assert (
         app.handle_postback(
             _make_inbox(
                 "evt-reselect",
-                {"type": "postback", "postback": {"data": "confirm-start:reselect"}},
+                {"type": "postback", "postback": {"data": reselect}},
                 user_id="U-staff-1",
             ),
             uow,
@@ -580,6 +597,7 @@ def test_customer_proposes_start_date_and_caregiver_agrees() -> None:
     card_json = uow.delivery_tasks.requests[-1].payload_json
     assert "客戶已發起" in card_json
     assert "請月嫂確認" in card_json
+    agree, _ = _start_card_actions(uow)
 
     # 2. Customer clicking agree on their own proposal -> silent ignore
     pre_len = len(uow.delivery_tasks.requests)
@@ -587,7 +605,7 @@ def test_customer_proposes_start_date_and_caregiver_agrees() -> None:
         app.handle_postback(
             _make_inbox(
                 "evt-cust-agree-own",
-                {"type": "postback", "postback": {"data": "confirm-start:agree"}},
+                {"type": "postback", "postback": {"data": agree}},
                 user_id="U-customer-1",
             ),
             uow,
@@ -602,7 +620,7 @@ def test_customer_proposes_start_date_and_caregiver_agrees() -> None:
         app.handle_postback(
             _make_inbox(
                 "evt-staff-agree-cust",
-                {"type": "postback", "postback": {"data": "confirm-start:agree"}},
+                {"type": "postback", "postback": {"data": agree}},
                 user_id="U-staff-1",
             ),
             uow,
@@ -611,6 +629,43 @@ def test_customer_proposes_start_date_and_caregiver_agrees() -> None:
     )
     assert len(uow.service_start_workflow.start_calls) == 1
     assert uow.service_start_workflow.start_calls[0][0].start_date == date(2026, 6, 15)
+    _assert_all_reply_only(uow)
+
+
+def test_confirm_start_rejects_card_after_group_version_changes() -> None:
+    app = _make_app()
+    uow = _FakeGroupHelperUoW()
+    assert app.handle_postback(
+        _make_inbox("evt-pick", {"postback": {
+            "data": "group-helper:confirm-start-date:C-2026-01", "params": {"date": "2026-06-10"},
+        }}, user_id="U-staff-1"),
+        uow,
+    )
+    agree, _ = _start_card_actions(uow)
+    uow.order_groups.version += 1
+    assert app.handle_postback(
+        _make_inbox("evt-agree", {"postback": {"data": agree}}, user_id="U-customer-1"),
+        uow,
+    )
+    assert uow.service_start_workflow.start_calls == []
+    assert "確認單已失效" in json.loads(uow.delivery_tasks.requests[-1].payload_json)["text"]
+    _assert_all_reply_only(uow)
+
+
+def test_legacy_start_card_cannot_grant_first_schedule_authority() -> None:
+    app = _make_app()
+    uow = _FakeGroupHelperUoW()
+    uow._helper_proposals[("group_helper_start_proposal", "C-2026-01")] = {
+        "start_date": "2026-06-10", "staff_id": 7, "segment_id": 11, "assignment_id": 22,
+        "proposed_by": "staff", "proposer_user_id": "U-staff-1",
+    }
+    assert app.handle_postback(
+        _make_inbox("evt-legacy-agree", {"postback": {"data": "confirm-start:agree"}}, user_id="U-customer-1"),
+        uow,
+    )
+    [(submission, enqueue_flag, bilateral)] = uow.service_start_workflow.start_calls
+    assert submission.start_date == date(2026, 6, 10)
+    assert (enqueue_flag, bilateral) == (False, False)
     _assert_all_reply_only(uow)
 
 

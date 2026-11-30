@@ -8,9 +8,17 @@ from functools import partial
 from dataclasses import replace
 import json
 
+from domains.orders.actual_start import calculate_service_dates
+from domains.orders.terms import canonical_service_mode
 from domains.scheduling.assignment_plan import (
-    AssignmentPlanDomainError, AssignmentPlanIntent, AssignmentPlanIssue, AssignmentPlanSegmentIntent,
-    StaffOccupancyFact, first_shift_conflict, service_shift_may_overlap, validate_shift_occupancy,
+    AssignmentPlanDomainError,
+    AssignmentPlanIntent,
+    AssignmentPlanIssue,
+    AssignmentPlanSegmentIntent,
+    StaffOccupancyFact,
+    first_shift_conflict,
+    service_shift_may_overlap,
+    validate_shift_occupancy,
 )
 from domains.scheduling.commitment_execution import (
     CommitmentExecutionMismatch, CommitmentServiceDay, ExecutionServiceDay, require_exact_commitment_execution,
@@ -20,6 +28,7 @@ from domains.payroll.installments import payroll_installments
 from domains.scheduling.leave_substitution import LeaveResolutionType, LeaveSubstitutionBatchIntent, LeaveSubstitutionItem
 from domains.scheduling.service_start import ServiceStartConflict
 from infrastructure.mysql.automatic_client_accounting import synchronize_client_charges
+from infrastructure.mysql.contract_full_preview_repository import _special_holiday_dates
 from infrastructure.mysql.assignment_plan_repository import (
     _locked_waiting_lock_plan_ids, _require_exact_commitment_days, _require_retired_staff_assignment_preservation,
 )
@@ -31,7 +40,12 @@ from subsystems.scheduling.assignment_plan_workflow import AssignmentPlanApplyRe
 from subsystems.scheduling.leave_substitution_workflow import LeaveSubstitutionApplyRequest, LeaveSubstitutionPreviewRequest
 from infrastructure.mysql.leave_result_repository import leave_context
 from infrastructure.mysql.service_handover_repository import handover_context
-from infrastructure.mysql.scheduling_occupancy_facts import CompletedOccupancyReadConflict, _unavailability_rows, load_case_service_time, load_occupancy_snapshot
+from infrastructure.mysql.scheduling_occupancy_facts import (
+    CompletedOccupancyReadConflict,
+    _unavailability_rows,
+    load_case_service_time,
+    load_occupancy_snapshot,
+)
 from infrastructure.mysql.order_terms_read_model import load_preview_facts, preflight_staff_ids
 from shared_kernel.clock import SystemBusinessClock
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
@@ -39,20 +53,27 @@ from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from infrastructure.mysql.order_actual_start_repository import MySqlOrderActualStartRepository
 from infrastructure.mysql.matching_schedule_confirmation_repository import MySqlMatchingScheduleConfirmationRepository
 from infrastructure.mysql.service_start_repository import MySqlServiceStartRepository
+from infrastructure.mysql.scheduling_holiday_query import MySqlSchedulingHolidayQuery
 from infrastructure.mysql.service_date_adjustment_repository import load_first_schedule_dates
 from subsystems.orders.actual_start_workflow import ActualStartWorkflow
 from subsystems.orders.historical_restart_arrangement import HistoricalRestartArrangementReceipt
 from subsystems.orders.service_date_confirmation_workflow import ServiceDateConfirmationWorkflow
 from subsystems.payroll.terms_impact import calculate_assignment_payroll
-from subsystems.contract_signing.final_document_workflow import ArchivedCommitmentPort, FinalSigningPrerequisiteCommand
+from subsystems.contract_signing.final_document_workflow import (
+    ArchivedCommitmentDay, ArchivedCommitmentPort, FinalSigningPrerequisiteCommand,
+    GroupStartCommitmentPort, GroupStartCommitmentSegment,
+)
+from subsystems.scheduling.holiday_calendar_query import HolidayCalendarUnavailable
 
 
 class MySqlServiceStartArrangement:
-    def __init__(self, repository, actual_start, service_dates, assignments, leave):
+    def __init__(self, repository, actual_start, service_dates, assignments, leave, *,
+                 group_commitments: GroupStartCommitmentPort | None = None):
         self.repository = repository
         self.connection = repository.connection
         self.actual_start, self.service_dates = actual_start, service_dates
         self.assignments, self.leave = assignments, leave
+        self.group_commitments = group_commitments
 
     @staticmethod
     def is_occupancy_conflict(error):
@@ -267,29 +288,62 @@ class MySqlServiceStartArrangement:
         }
 
     def _initial(self, request, start_date, actor, cid, key):
+        case_no, plan_id = request['case_no'], request['plan_id']
+        group_confirmation = _is_bilateral_group_start(request)
         with self.connection.cursor() as c:
-            c.execute('SELECT ps.id,ps.staff_id,ps.segment_order,COUNT(day.id) AS service_days '
-                'FROM caregiver_matching_plan_segments ps JOIN precontract_service_commitments commitment '
-                'ON commitment.matching_plan_id=ps.plan_id JOIN precontract_service_commitment_days day '
-                'ON day.commitment_id=commitment.id AND day.staff_id=ps.staff_id '
-                'WHERE ps.plan_id=%s GROUP BY ps.id,ps.staff_id,ps.segment_order ORDER BY ps.segment_order', (request['plan_id'],))
-            segments=c.fetchall()
-            if not segments:
-                raise ServiceStartConflict('commitment_required','本案尚未完成正式簽約資料，無法建立排班。')
+            c.execute(
+                'SELECT commitment.id,commitment.matching_plan_id,event.id AS terminal_event_id '
+                'FROM precontract_service_commitments commitment LEFT JOIN precontract_service_commitment_events event '
+                'ON event.commitment_id=commitment.id WHERE commitment.case_no=%s FOR UPDATE', (case_no,),
+            )
+            commitment = c.fetchone()
+            if commitment is not None:
+                if commitment['terminal_event_id'] is not None or commitment['matching_plan_id'] != plan_id:
+                    raise ServiceStartConflict('commitment_not_effective', '本案的簽約承諾已失效或與目前媒合方案不符，請聯繫工會。')
+                c.execute(
+                    'SELECT ps.id,ps.staff_id,COUNT(day.id) AS service_days '
+                    'FROM caregiver_matching_plan_segments ps LEFT JOIN precontract_service_commitment_days day '
+                    'ON day.commitment_id=%s AND day.matching_segment_id=ps.id AND day.staff_id=ps.staff_id '
+                    'WHERE ps.plan_id=%s GROUP BY ps.id,ps.staff_id,ps.segment_order ORDER BY ps.segment_order',
+                    (commitment['id'], plan_id),
+                )
+                segments = tuple(GroupStartCommitmentSegment(row['id'], row['staff_id'], row['service_days'])
+                                 for row in c.fetchall())
+                if not segments or any(segment.service_days <= 0 for segment in segments):
+                    raise ServiceStartConflict('commitment_execution_mismatch', '本案簽約承諾的月嫂或服務天數不完整，請聯繫工會。')
             c.execute('SELECT r.* FROM scheduling_service_start_requests r WHERE r.case_no=%s AND r.plan_id=%s '
                 'AND r.id=(SELECT MAX(latest.id) FROM scheduling_service_start_requests latest '
-                "WHERE latest.case_no=r.case_no AND latest.segment_id=r.segment_id AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(latest.execution_dates,'$.kind')),'')NOT IN ('leave-v1','handover-v1')) FOR UPDATE", (request['case_no'],request['plan_id']))
+                "WHERE latest.case_no=r.case_no AND latest.segment_id=r.segment_id AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(latest.execution_dates,'$.kind')),'')NOT IN ('leave-v1','handover-v1')) FOR UPDATE", (case_no,plan_id))
             responses={row['segment_id']:row for row in c.fetchall()}
-            c.execute('SELECT c.service_type FROM orders o JOIN clients c ON c.id=o.client_id WHERE o.case_no=%s', (request['case_no'],))
-            service_type=c.fetchone()['service_type']
+            c.execute('SELECT c.service_type,o.custom_rest_dates FROM orders o JOIN clients c ON c.id=o.client_id '
+                      'WHERE o.case_no=%s FOR UPDATE', (case_no,))
+            terms = c.fetchone()
+            service_type = terms['service_type']
             if service_type is None or not service_type.strip():
                 raise ServiceStartConflict('service_start_service_type_required',
                     '本案尚未設定服務方式，請聯絡工會補齊資料後再送出。')
-            mode=_canonical_service_mode(service_type)
-        intents=[]
+        if commitment is None:
+            if not group_confirmation or self.group_commitments is None or plan_id is None:
+                raise ServiceStartConflict('commitment_required','本案尚未完成正式簽約資料，無法建立排班。')
+            try:
+                segments = self.group_commitments.load_group_start_commitment_segments(case_no, plan_id)
+            except ValueError as error:
+                raise _group_commitment_conflict(error) from error
+        mode = _canonical_service_mode(service_type)
+        group_mode = None
+        special_rest = ()
+        if group_confirmation:
+            group_mode = canonical_service_mode(service_type)
+            parsed_rest = _special_holiday_dates(terms['custom_rest_dates'])
+            if group_mode is None or parsed_rest is None:
+                raise ServiceStartConflict('service_start_calendar_invalid', '本案的服務方式或特殊休假資料有誤，請聯繫工會。')
+            special_rest = parsed_rest
+        intents: list[AssignmentPlanSegmentIntent] = []
+        commitment_days = []
         for segment in segments:
-            response=responses.get(segment['id'])
-            if response is None or response['source_order_version']!=request['source_order_version']:
+            response=responses.get(segment.matching_segment_id)
+            if (response is None or response['source_order_version']!=request['source_order_version']
+                    or (commitment is None and not _is_bilateral_group_start(response))):
                 return False
             if response['id']==request['id']:
                 day=start_date
@@ -297,46 +351,110 @@ class MySqlServiceStartArrangement:
                 day=response['requested_start_date']
             else:
                 return False
-            staff_id=segment['staff_id']
-            calendar=calculate_attendance_schedule(day,int(segment['service_days']),mode)
-            dates=tuple(item['date'] if isinstance(item['date'],date) else date.fromisoformat(str(item['date']))
-                for item in calendar['day_by_day'] if item['is_work_day'])
-            self._require_available_days(request['case_no'], staff_id, dates, '服務時段有不可排班紀錄，請聯繫工會調整本案排班。')
-            intents.append(AssignmentPlanSegmentIntent(int(staff_id),day,dates[-1],dates))
-        start=min(item.assigned_start_date for item in intents)
-        facts=self.actual_start._repository.load_actual_start_query(request['case_no'],for_update=True)
+            staff_id = segment.staff_id
+            interval_start = day
+            if group_mode is not None:
+                if intents:
+                    interval_start = intents[-1].assigned_end_date + timedelta(days=1)
+                    if day < interval_start:
+                        raise ServiceStartConflict('service_start_segment_overlap',
+                                                   '各區段的開工日與服務時段有重疊或順序不符，請重新確認日期。')
+                dates = self._group_service_dates(interval_start, segment.service_days, group_mode, special_rest)
+                if day > dates[0]:
+                    raise ServiceStartConflict('service_start_segment_gap',
+                                               f'區段接續會漏排 {dates[0]} 的服務，請重新確認開工日。')
+            else:
+                calendar=calculate_attendance_schedule(day,int(segment.service_days),mode)
+                dates=tuple(item['date'] if isinstance(item['date'],date) else date.fromisoformat(str(item['date']))
+                    for item in calendar['day_by_day'] if item['is_work_day'])
+            self._require_available_days(case_no, staff_id, dates, '服務時段有不可排班紀錄，請聯繫工會調整本案排班。')
+            intents.append(AssignmentPlanSegmentIntent(staff_id, interval_start, dates[-1], dates))
+            if commitment is None:
+                commitment_days.extend(ArchivedCommitmentDay(segment.matching_segment_id, staff_id, value) for value in dates)
+        all_dates=tuple(sorted(day for item in intents for day in item.official_service_dates))
+        intent = AssignmentPlanIntent(tuple(intents))
+        with self.connection.cursor() as c:
+            original, adjusted = load_first_schedule_dates(c, case_no, lock=True)
+        if adjusted and tuple(day.service_date for day in original) != all_dates:
+            if group_confirmation:
+                raise ServiceStartConflict('service_date_adjustment_first_schedule_ownership_conflict',
+                                           '本案已有個別服務日或工時調整，請聯繫工會核對後再排班。')
+            raise ValueError("service_date_adjustment_first_schedule_ownership_conflict")
+        if commitment is None:
+            try:
+                self.group_commitments.ensure_group_start_commitment(
+                    FinalSigningPrerequisiteCommand(case_no, plan_id, actor, IdempotencyKey('start-commitment:'+key), cid),
+                    tuple(commitment_days),
+                )
+            except ValueError as error:
+                raise _group_commitment_conflict(error) from error
+        start=all_dates[0] if group_confirmation else min(item.assigned_start_date for item in intents)
+        facts=self.actual_start._repository.load_actual_start_query(case_no,for_update=True)
         preview=self.actual_start.preview_date_only(facts,start)
         self.actual_start.apply_date_only_in_current_unit_of_work(ActualStartDateOnlyApplyRequest(
-            request['case_no'],start,ExpectedVersion(facts.order_version),preview.fingerprint,cid))
-        all_dates=tuple(sorted(day for item in intents for day in item.official_service_dates))
-        with self.connection.cursor() as c:
-            original, adjusted = load_first_schedule_dates(c, request['case_no'], lock=True)
-        if adjusted:
-            if tuple(day.service_date for day in original) != all_dates:
-                raise ValueError("service_date_adjustment_first_schedule_ownership_conflict")
-        else:
-            preview=self.service_dates.preview(request['case_no'],all_dates)
-            self.service_dates.apply_in_current_unit_of_work(request['case_no'],all_dates,
+            case_no,start,ExpectedVersion(facts.order_version),preview.fingerprint,cid))
+        if not adjusted:
+            preview=self.service_dates.preview(case_no,all_dates)
+            self.service_dates.apply_in_current_unit_of_work(case_no,all_dates,
                 expected_order_version=preview.candidate.order_version,
                 expected_scheduling_version=preview.candidate.scheduling_version,
                 preview_fingerprint=preview.candidate.fingerprint.value,actor=actor.actor_id,reason='',idempotency_key='start-calendar:'+key,
                 reserve_waiting_deposit=False)
         with self.connection.cursor() as c:
-            c.execute('SELECT id FROM confirmed_service_date_versions WHERE case_no=%s AND is_current=1',(request['case_no'],))
+            c.execute('SELECT id FROM confirmed_service_date_versions WHERE case_no=%s AND is_current=1',(case_no,))
             version_id=c.fetchone()['id']
-            for segment,intent in zip(segments,intents):
-                response=responses[segment['id']]
-                payload=[{'staff_id':intent.staff_id,'start_date':str(intent.assigned_start_date),
-                    'dates':[str(d) for d in intent.official_service_dates]}]
+            for segment, segment_intent in zip(segments, intents):
+                response=responses[segment.matching_segment_id]
+                execution_start = segment_intent.official_service_dates[0] if group_confirmation else segment_intent.assigned_start_date
+                payload=[{'staff_id':segment_intent.staff_id,'start_date':str(execution_start),
+                    'dates':[str(d) for d in segment_intent.official_service_dates]}]
                 c.execute("UPDATE scheduling_service_start_requests SET execution_dates=%s,confirmed_version_id=%s,status='awaiting_peers' WHERE id=%s",
                     (json.dumps(payload),version_id,response['id']))
-        intent=AssignmentPlanIntent(tuple(intents))
-        preview=self.assignments.preview(AssignmentPlanPreviewRequest(request['case_no'],intent,cid))
-        self.assignments.apply_in_current_unit_of_work(AssignmentPlanApplyRequest(request['case_no'],intent,
+        preview=self.assignments.preview(AssignmentPlanPreviewRequest(case_no,intent,cid))
+        self.assignments.apply_in_current_unit_of_work(AssignmentPlanApplyRequest(case_no,intent,
             ExpectedVersion(preview.order_version),ExpectedVersion(preview.scheduling_version),
             ExpectedVersion(preview.client_finance_version),ExpectedVersion(preview.payroll_version),
             preview.fingerprint,IdempotencyKey('start-assignment:'+key),actor,'月嫂回報雙方協調結果，自動建立正式排班',cid))
         return True
+
+    def _group_service_dates(
+        self, day: date, service_days: int, mode: str, special_rest: tuple[date, ...],
+    ) -> tuple[date, ...]:
+        horizon = day + timedelta(days=service_days * 4 + len(special_rest) + 30)
+        try:
+            calendar = MySqlSchedulingHolidayQuery(self.connection).query(day, horizon, lock=True)
+        except HolidayCalendarUnavailable as error:
+            raise ServiceStartConflict('holiday_calendar_unavailable', '目前無法核對國定假日，請稍後再確認。') from error
+        holidays = tuple(item.holiday_date for item in calendar.holidays)
+        dates = calculate_service_dates(day, service_days, mode, holidays, manual_rest_dates=special_rest)
+        if dates[-1] > horizon:
+            raise ServiceStartConflict('service_start_calendar_horizon', '目前無法算出完整服務日期，請聯繫工會。')
+        return dates
+
+
+def _is_bilateral_group_start(request) -> bool:
+    marker = request['execution_dates']
+    marker = json.loads(marker) if isinstance(marker, str) else marker
+    return isinstance(marker, dict) and marker.get('kind') == 'group-bilateral-start-v1'
+
+
+def _group_commitment_conflict(error: ValueError) -> ServiceStartConflict:
+    code = str(error)
+    messages = {
+        'office_schedule_contract_completion_blocked': '本案尚未完成簽約或訂單尚未成立，請聯繫工會。',
+        'service_start_deposit_required': '本案尚未符合訂金條件，請聯繫工會。',
+        'office_schedule_accepted_plan_blocked': '本案現行媒合方案尚未接受，請聯繫工會。',
+        'office_schedule_accepted_plan_conflict': '目前媒合方案已變更，請重新確認本案。',
+        'office_schedule_signed_archive_blocked': '本案的已簽約文件尚未完整歸檔，請聯繫工會。',
+        'office_schedule_commitment_blocked': '本案已有簽約承諾，請重新查詢目前排班狀態。',
+        'office_schedule_confirmed_dates_blocked': '本案的服務日期與媒合區段不符，請聯繫工會。',
+        'precontract_service_days_mismatch': '無法核對各區段的約定服務天數，請聯繫工會。',
+        'precontract_service_dates_incomplete': '本案的約定服務資料不完整，請聯繫工會。',
+        'precontract_service_mode_invalid': '本案的服務方式未設定，請聯繫工會。',
+    }
+    if code not in messages:
+        raise error
+    return ServiceStartConflict(code, messages[code])
 
 def current_service_start_execution(cursor,case_no,plan_id=None,*,lock=False):
     """Current explicit results, never legacy date-card confirmation events."""

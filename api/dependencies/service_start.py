@@ -1,6 +1,7 @@
 """Compose service-start coordination with the existing canonical owner writers."""
 
 from infrastructure.mysql.mysql_adapter import get_connection
+from infrastructure.db.external_staff_completion_port import MySqlExternalStaffCompletionPort
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from infrastructure.mysql.order_actual_start_repository import MySqlOrderActualStartRepository
 from infrastructure.mysql.service_date_confirmation_repository import MySqlServiceDateConfirmationRepository
@@ -24,7 +25,8 @@ def build_service_start_application(connection):
         MySqlMatchingScheduleConfirmationRepository(connection))
     arrangement = MySqlServiceStartArrangement(repository,actual,dates,
         build_assignment_plan_application(connection).workflow,
-        _build_leave_workflow(connection,MySqlLeaveSubstitutionRepository(connection)))
+        _build_leave_workflow(connection,MySqlLeaveSubstitutionRepository(connection)),
+        group_commitments=MySqlExternalStaffCompletionPort(connection))
     return ServiceStartWorkflow(repository,arrangement,units)
 
 

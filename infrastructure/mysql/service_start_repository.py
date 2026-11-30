@@ -138,6 +138,13 @@ class MySqlServiceStartRepository:
                  submission.key, self._submission_fingerprint(submission)))
             return int(c.lastrowid)
 
+    def mark_group_bilateral_confirmation(self, request_id: int) -> None:
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE scheduling_service_start_requests SET execution_dates=%s WHERE id=%s",
+                (_json({'kind': 'group-bilateral-start-v1'}), request_id),
+            )
+
     def request(self, request_id, *, lock=False):
         with self.connection.cursor() as c:
             c.execute('SELECT * FROM scheduling_service_start_requests WHERE id=%s' + (' FOR UPDATE' if lock else ''), (request_id,))
