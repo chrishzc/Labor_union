@@ -12,6 +12,8 @@ const Assignment = z.strictObject({ assignment_identity: z.string().min(1), staf
 const Query = z.strictObject({ accounting_pending: z.array(z.string()).optional(), case_no: z.string().min(1), lifecycle_status: z.string().min(1), lifecycle_version: z.number().int().nonnegative(), adoption_receipt_id: z.number().int().positive(), adoption_source_identity: z.string().min(1), historical_day_revision: z.number().int().nonnegative(), client_finance_version: z.number().int().nonnegative(), payroll_version: z.number().int().nonnegative(), contracted_service_days: z.number().int().positive(), service_hours_per_day: z.number().positive().max(24).multipleOf(0.5), contractual_floor_fee_ntd: z.number().int().nonnegative(), client_identity_status: z.string().min(1), assignments: z.array(Assignment).min(1) }).extend({
   schedule_period: SchedulePeriod.optional(),
   official_service_dates: z.array(OfficialServiceDates).optional(),
+  order_actual_start_date: z.string().nullable().optional(),
+  can_correct_order_actual_start_date: z.boolean().optional(),
 });
 const Allocation = z.strictObject({ assignment_identity: z.string(), staff_id: z.number().int().positive(), actual_service_days: z.number().int().positive(), actual_service_hours: z.string(), floor_fee_ntd: z.number().int().nonnegative() });
 const Payroll = z.strictObject({ assignment_identity: z.string(), staff_id: z.number().int().positive(), actual_service_days: z.number().int().positive(), actual_hours: z.number().positive().multipleOf(0.5), double_pay_hours: z.literal(0), hourly_rate_ntd: z.number().int().positive(), service_salary_ntd: z.number().int().nonnegative(), floor_fee_allocated_ntd: z.number().int().nonnegative(), effective_adjustments_ntd: z.number().int(), total_payable_ntd: z.number().int().positive() });
@@ -26,10 +28,19 @@ const AttributionReceipt = z.union([
     staff_obligation_amount_ntd: z.null(),
     accounting_pending: z.array(z.string()).min(1),
   }),
+  Receipt.extend({
+    resulting_historical_day_revision: z.number().int().nonnegative(),
+    total_actual_service_days: z.null(),
+    client_obligation_amount_ntd: z.null(),
+    staff_obligation_amount_ntd: z.null(),
+    accounting_pending: z.array(z.string()),
+    order_actual_start_date: z.string(),
+  }),
 ]);
 const AttributionPreview = z.strictObject({
   accounting_pending: z.array(z.string()),
   official_service_dates: z.array(OfficialServiceDates).optional(),
+  order_actual_start_date_change: z.strictObject({ before: z.string().nullable(), after: z.string() }).optional(),
   client_delta_ntd: z.number().int().nullable(), subsidy_delta_ntd: z.number().int().nullable(),
   service_facts: z.array(z.strictObject({ assignment_identity: z.string(), staff_id: z.number().int().positive().optional(), before: ServiceFact.nullable(), after: ServiceFact })),
   preview_fingerprint: Fingerprint, reopen_accounting: z.boolean(),
@@ -52,6 +63,7 @@ export type HistoricalAttributionCommand = {
   evidence: string;
   service_facts?: HistoricalAssignmentServiceFact[];
   service_dates_by_staff?: z.infer<typeof OfficialServiceDates>[];
+  order_actual_start_date?: string;
 };
 export type HistoricalServiceAccountingPreview = z.infer<typeof Preview>;
 export type HistoricalCaregiverDays = { assignment_identity: string; staff_id: number; actual_service_days: number };

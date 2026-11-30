@@ -3,10 +3,11 @@ import {
   historicalServiceAccountingClient as client,
   type HistoricalAssignmentServiceFact, type HistoricalAttributionCommand, type HistoricalAttributionPreview, type HistoricalServiceAccountingQuery,
 } from '../api/orders/historical_service_accounting_client';
+import { ApiHttpError } from '../api/shared/typed_errors';
 import { OrderCaregiverScheduleCalendars } from './OrderCaregiverScheduleCalendars';
 import { useStaffIdentityDirectory, useStaffIdentityLabels } from './StaffIdentityProvider';
 
-type CorrectionMode = 'dates' | 'counts' | 'service-facts';
+type CorrectionMode = 'dates' | 'counts' | 'service-facts' | 'order-start';
 
 function sameServiceFact(actual: HistoricalAssignmentServiceFact, expected: HistoricalAssignmentServiceFact): boolean {
   const time = (value: string) => value.length === 5 ? `${value}:00` : value;
@@ -29,6 +30,7 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
   const officialDates = facts.official_service_dates ?? [];
   const hasOfficialDates = officialDates.length > 0;
   const completed = facts.lifecycle_status === '歷史訂單－服務完成';
+  const canCorrectOrderStart = completed && !hasOfficialDates && facts.can_correct_order_actual_start_date === true;
   const initialRows = () => facts.assignments.map(item => ({ staff_id: item.staff_id, actual_service_days: item.actual_service_days ?? 0 }));
   const [dateRows, setDateRows] = useState(initialRows);
   const [countRows, setCountRows] = useState(initialRows);
@@ -39,6 +41,8 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
     officialDates.flatMap(item => item.service_dates.map(date => [date, item.staff_id])),
   ));
   const correctServiceFacts = mode === 'service-facts';
+  const correctOrderStart = mode === 'order-start';
+  const [orderStart, setOrderStart] = useState(facts.order_actual_start_date ?? '');
   const [serviceRows, setServiceRows] = useState(() => facts.assignments.map(item => ({
     enabled: false, assignment_identity: item.assignment_identity, staff_id: item.staff_id,
     actual_start_date: item.service_fact?.actual_start_date ?? item.adopted_start_date ?? '',
@@ -74,7 +78,9 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
   const duplicateOfficialDates = new Set(officialDateList).size !== officialDateList.length;
   const useCalendar = !!schedulePeriod && mode === 'dates';
   const allowDaysOnly = !hasOfficialDates && mode === 'counts';
-  const validationMessage = correctServiceFacts ? (serviceRows.some(item => item.enabled) ? '' : '請選擇要更正的月嫂服務資料。')
+  const validationMessage = correctOrderStart ? (!canCorrectOrderStart ? '請重新開啟案件，核對目前的正式班表。'
+    : !orderStart || orderStart === facts.order_actual_start_date ? '請填寫更正後的全案實際開始日。' : '')
+    : correctServiceFacts ? (serviceRows.some(item => item.enabled) ? '' : '請選擇要更正的月嫂服務資料。')
     : mode === 'dates' && !schedulePeriod ? '缺少可核對的服務期間或時段，尚不能選取正式日期。請先核對來源，或使用其他更正方式。'
     : duplicateOfficialDates ? '原正式班表有重複服務日期，請先核對來源，不能直接覆蓋。'
     : rows.length < 2 ? '請新增至少一位月嫂，再分配各人的實際服務日期；此入口需至少兩位月嫂。'
@@ -117,7 +123,10 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
           throw new Error('案件回執與本案不符，請以原操作重新確認。');
         }
         const expectedDates = pending.command.service_dates_by_staff;
-        const unconfirmedMessage = expectedDates ? '已收到儲存回執，班表讀回待確認。' : '已收到儲存回執，服務資料讀回待確認。';
+        const manualStart = pending.command.order_actual_start_date;
+        const expectedStart = pending.preview.order_actual_start_date_change?.after;
+        const unconfirmedMessage = manualStart ? '已收到儲存回執，實際開始日讀回待確認。'
+          : expectedDates ? '已收到儲存回執，班表讀回待確認。' : '已收到儲存回執，服務資料讀回待確認。';
         let message = unconfirmedMessage;
         try {
           const saved = await client.query(facts.case_no);
@@ -126,7 +135,8 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
             && saved.client_finance_version >= receipt.resulting_client_finance_version
             && saved.payroll_version >= receipt.resulting_payroll_version;
           const actualDates = saved.official_service_dates ?? [];
-          const matches = expectedDates
+          const matches = manualStart ? 'order_actual_start_date' in receipt && receipt.order_actual_start_date === manualStart
+            : expectedDates
             ? actualDates.length === expectedDates.length && expectedDates.every(item => actualDates.some(current =>
               current.staff_id === item.staff_id && [...current.service_dates].sort().join() === [...item.service_dates].sort().join()))
             : pending.command.service_facts?.length
@@ -134,9 +144,9 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
                 current.assignment_identity === item.assignment_identity && current.service_fact != null && sameServiceFact(current.service_fact, item.after)))
               : saved.assignments.length === pending.command.caregivers.length && pending.command.caregivers.every(item => saved.assignments.some(current =>
                 current.staff_id === item.staff_id && current.actual_service_days === item.actual_service_days));
-          if (currentReceipt && matches) {
+          if (currentReceipt && matches && (!expectedStart || saved.order_actual_start_date === expectedStart)) {
             const accountingPending = receipt.accounting_pending.length > 0 || (saved.accounting_pending?.length ?? 0) > 0;
-            message = expectedDates
+            message = manualStart ? '全案實際開始日已更新。' : expectedDates
               ? accountingPending ? '已存班表，月嫂薪資待核對。' : '班表與薪資已更新。'
               : accountingPending ? '服務資料已儲存，月嫂薪資待核對。' : '服務資料與薪資已更新。';
           }
@@ -148,13 +158,14 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
         const schedule = useCalendar ? rows.map(item => ({
           staff_id: item.staff_id, service_dates: dates.filter(date => allocation[date] === item.staff_id),
         })) : undefined;
-        const caregivers = correctServiceFacts
+        const caregivers = correctOrderStart ? [] : correctServiceFacts
           ? facts.assignments.flatMap(item => item.actual_service_days == null ? []
             : [{ staff_id: item.staff_id, actual_service_days: item.actual_service_days }])
           : schedule?.map(item => ({ staff_id: item.staff_id, actual_service_days: item.service_dates.length })) ?? rows;
         const command: HistoricalAttributionCommand = {
           caregivers,
           evidence: evidence.trim(),
+          ...(correctOrderStart ? { order_actual_start_date: orderStart } : {}),
           ...(schedule ? { service_dates_by_staff: schedule } : {}),
           ...(correctServiceFacts ? { service_facts: serviceRows.filter(item => item.enabled).map(({ enabled, ...item }) => {
             void enabled;
@@ -162,6 +173,9 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
           }) } : {}),
         };
         const preview = await client.previewAttribution(facts.case_no, command);
+        if (correctOrderStart && preview.order_actual_start_date_change?.after !== orderStart) {
+          throw new Error('實際開始日的預覽與輸入不一致，請重新預覽。');
+        }
         const previewedDates = preview.official_service_dates;
         if (schedule && (!previewedDates || previewedDates.length !== schedule.length || schedule.some(item =>
           !previewedDates.some(current => current.staff_id === item.staff_id && current.service_dates.join() === item.service_dates.join()),
@@ -170,6 +184,13 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
         setPending({ command, preview, reason: reason.trim(), key: crypto.randomUUID() });
       }
     } catch (failure) {
+      if (correctOrderStart && failure instanceof ApiHttpError && (
+        failure.code === 'historical_attribution_preview_stale' ||
+        failure.code === 'historical_order_actual_start_date_formal_schedule_exists'
+      )) {
+        onSaved('案件資料已變動。請重新開啟「更正排班與薪資」核對最新資料。');
+        return;
+      }
       setError(failure instanceof Error ? failure.message : '歷史服務歸屬未儲存。');
     } finally {
       setBusy(false);
@@ -183,9 +204,15 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
     {useCalendar ? <p>依服務紀錄選取每位月嫂實際服務的日期。</p>
       : allowDaysOnly && <p>輸入各月嫂可證實的天數。逐日日期待核對時，先依天數處理應付。</p>}
     {!pending ? <fieldset disabled={busy}>
+      {canCorrectOrderStart && !correctOrderStart && <button type="button" onClick={() => setMode('order-start')}>更正全案實際開始日</button>}
+      {correctOrderStart && <>
+        <p>目前全案實際開始日 {facts.order_actual_start_date ?? '未登記'}</p>
+        <label>更正後的全案實際開始日 <input type="date" value={orderStart} onChange={event => setOrderStart(event.target.value)} /></label>
+        <button type="button" onClick={() => setMode('dates')}>返回選擇實際排班日期</button>
+      </>}
       {mode === 'dates' && !schedulePeriod && <p role="status">{validationMessage}</p>}
       {schedulePeriod && useCalendar && <OrderCaregiverScheduleCalendars
-        caseNo={facts.case_no} actualStartDate={schedulePeriod.start_date}
+        caseNo={facts.case_no} actualStartDate={facts.order_actual_start_date ?? schedulePeriod.start_date}
         blocks={rows.map(row => ({ key: row.staff_id, staffId: row.staff_id, name: facts.assignments.find(item => item.staff_id === row.staff_id)?.staff_name }))}
         dates={dates} totalServiceDays={totalServiceDays} selectablePeriod={[schedulePeriod.start_date, schedulePeriod.end_date]} allocation={allocation}
         onSelect={selectDate} management={{
@@ -218,7 +245,7 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
           .map(person => <option key={person.id} value={person.id}>{staff.label(person.id)}</option>)}
       </select></label>
       <button type="button" disabled={!nextStaff || rows.length >= 20} onClick={() => addStaff(nextStaff)}>加入月嫂</button></>}
-      <details>
+      {!correctOrderStart && <details>
         <summary>其他更正方式</summary>
         <p>切換方式會保留各方式尚未儲存的內容；只有目前方式會送出預覽。</p>
         {mode !== 'dates' && <button type="button" onClick={() => setMode('dates')}>返回選擇實際排班日期</button>}
@@ -226,17 +253,21 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
           onChange={() => setMode('service-facts')} />更正實際起訖、服務時段或每日時數</label>}
         {!hasOfficialDates && <label><input type="radio" name="historical-correction-mode" checked={allowDaysOnly}
           onChange={() => setMode('counts')} />只有天數、沒有日期</label>}
-      </details>
+      </details>}
       {validationMessage && (useCalendar || mode !== 'dates') && <p role="status">{validationMessage}</p>}
-      <p>排好後填寫依據及原因，再預覽薪資。預覽不會儲存。</p>
-      <label>{correctServiceFacts ? '服務更正依據' : useCalendar ? '服務日期依據' : '天數依據'} <input maxLength={500} value={evidence} onChange={event => setEvidence(event.target.value)} /></label>
+      {!correctOrderStart && <p>排好後填寫依據及原因，再預覽薪資。預覽不會儲存。</p>}
+      <label>{correctOrderStart || useCalendar ? '服務日期依據' : correctServiceFacts ? '服務更正依據' : '天數依據'} <input maxLength={500} value={evidence} onChange={event => setEvidence(event.target.value)} /></label>
       <label>更正原因 <input maxLength={500} value={reason} onChange={event => setReason(event.target.value)} /></label>
     </fieldset> : <>
       {pending.preview.official_service_dates?.length ? <><h4>核對正式班表日期</h4>
         <ul>{pending.preview.official_service_dates.map(item => <li key={item.staff_id}>
           {staff.label(item.staff_id, facts.assignments.find(assignment => assignment.staff_id === item.staff_id)?.staff_name)} · {item.service_dates.join('、')}
         </li>)}</ul></> : null}
-      <h4>核對月嫂應付</h4>
+      {pending.preview.order_actual_start_date_change && <>
+        <h4>核對全案實際開始日</h4>
+        <p>原日期 {pending.preview.order_actual_start_date_change.before ?? '未登記'}，儲存日期 {pending.preview.order_actual_start_date_change.after}</p>
+      </>}
+      {!pending.command.order_actual_start_date && <h4>核對月嫂應付</h4>}
       {pending.preview.service_facts.map(item => <p key={item.assignment_identity}>{staff.label(item.after.staff_id)} · 原服務事實 {item.before ? `${item.before.actual_start_date} 至 ${item.before.actual_end_date}，${item.before.service_start_time} 至 ${item.before.service_end_time}，每日 ${item.before.service_hours_per_day} 小時` : '原逐人時段及時數尚未確認'}；更正為 {item.after.actual_start_date} 至 {item.after.actual_end_date}，{item.after.service_start_time} 至 {item.after.service_end_time}{item.after.service_end_day_offset ? ' 隔日' : ''}，每日 {item.after.service_hours_per_day} 小時。</p>)}
       {pending.command.service_facts?.length ? <p>客戶應收差額 NT$ {pending.preview.client_delta_ntd === null ? '待核對' : pending.preview.client_delta_ntd.toLocaleString('zh-TW')}；補助差額 NT$ {pending.preview.subsidy_delta_ntd === null ? '待核對' : pending.preview.subsidy_delta_ntd.toLocaleString('zh-TW')}。{pending.preview.accounting_pending.length > 0 && `待核對：${pending.preview.accounting_pending.join('、')}`}</p> : null}
       <p>更正依據：{pending.command.evidence}；更正原因：{pending.reason}</p>
@@ -261,7 +292,7 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
     <button type="button" disabled={busy || (!!pending?.preview.manual_amounts.length && !adoptCalculatedAmounts) || (!pending && (!canPreview || !reason.trim() || !evidence.trim()))}
       onClick={() => void submit()}>{submitted ? '以原操作重新確認'
         : pending ? (pending.command.service_dates_by_staff ? '確認儲存班表與薪資' : '確認更正')
-          : useCalendar ? '預覽班表與薪資' : '預覽帳務影響'}</button>
+          : correctOrderStart ? '預覽實際開始日更正' : useCalendar ? '預覽班表與薪資' : '預覽帳務影響'}</button>
     {error && <p role="alert">{error}</p>}
   </section>;
 }

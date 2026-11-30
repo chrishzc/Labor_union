@@ -69,6 +69,7 @@ class HistoricalOrderAdoptionPreview:
     issue_codes: tuple[str, ...]
     fingerprint: PreviewFingerprint
     service_time: ServiceTimeTerms | None = None
+    preserves_corrected_start: bool = False
 
     @property
     def result(self) -> HistoricalOrderResult:
@@ -82,6 +83,7 @@ class HistoricalOrderAdoptionPreview:
             OrderLifecycleStatus.HISTORICAL_UNSERVED.value: HistoricalOrderResult.HISTORICAL_UNSERVED,
             OrderLifecycleStatus.HISTORICAL_IN_SERVICE.value: HistoricalOrderResult.HISTORICAL_IN_SERVICE,
             OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED.value: HistoricalOrderResult.HISTORICAL_SERVICE_COMPLETED,
+            OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED.value: HistoricalOrderResult.HISTORICAL_SERVICE_COMPLETED,
         }.get(self.after_status, HistoricalOrderResult.NOT_ADOPTED)
 
 
@@ -284,6 +286,7 @@ class HistoricalOrderAdoptionWorkflow:
             row.actual_start_date,
             row.actual_end_date,
             source_issues,
+            row.source_fingerprint,
         )
         candidate = build_historical_order_candidate(
             current,
@@ -532,6 +535,7 @@ def _preview(row, current, candidate, pairings, issues, service_time):
         issues,
         fingerprint_payload(payload),
         service_time,
+        preserves_corrected_start=current.start_correction_source is not None,
     )
 
 

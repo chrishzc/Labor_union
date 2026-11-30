@@ -7,8 +7,32 @@ from datetime import date, time
 from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP
 
 from domains.orders.terms import ServiceTimeTerms
+from domains.orders.lifecycle import OrderLifecycleStatus
 
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalOrderActualStartDateChange:
+    before: date | None
+    after: date
+
+    def payload(self) -> dict[str, str | None]:
+        return {"before": self.before.isoformat() if self.before else None, "after": self.after.isoformat()}
+
+
+def validate_historical_order_actual_start_date(
+    proposed: date, *, status: OrderLifecycleStatus, has_formal_schedule: bool,
+    completed_on: date | None, today: date,
+) -> None:
+    if status is not OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED:
+        raise ValueError("historical_order_actual_start_date_status_blocked")
+    if has_formal_schedule:
+        raise ValueError("historical_order_actual_start_date_formal_schedule_exists")
+    if proposed > today:
+        raise ValueError("historical_order_actual_start_date_future")
+    if completed_on is not None and proposed > completed_on:
+        raise ValueError("historical_order_actual_start_date_after_completion")
 
 
 @dataclass(frozen=True, slots=True)

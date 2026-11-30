@@ -34,6 +34,8 @@
 
 部分指派歸屬未知但已有歷史天數事件時，保留原比較基準與既有 items，只保存可確認的服務事實，未知天數與工時不補零。初始多人案件沒有天數事件時，沿現有單次命令機制保存可確認的指派事實：`historical_completed_service_facts/v1` 以案件命令 claim 與採納收據身分綁定，在同一交易保存待核對及正式操作收據，不建假天數事件。Query 讀回同一次採納最新更正；Preview 綁其版本，避免舊預覽覆寫。回執的整案比較欄位維持 null，既有天數 revision 不前進。已有正式天數基準後，後續更正沿既有 day event／items；不新增 migration。
 
+尚無正式工作班次時，原服務歸屬入口接受有依據的全案實際開始日更正。Orders 在同一交易更新實際開始日與版本，並保存更正回執。正式班表在保存時同步最早工作日至 Orders，並由該班表收據保存可核對期間的下限供後續更正。Query 同時提供全案實際開始日與日曆期間。
+
 ## Dependencies
 - outbound: `scheduling/schedule-generation` — 沿用 `infrastructure/mysql/scheduling_replacement_writer.py` 保存已完工歷史案的有效正式班表。正式指派透過排班血緣追溯歷史帳務指派。
 - outbound: `client-finance/historical-service-accounting` — 計算客戶端比較金額。

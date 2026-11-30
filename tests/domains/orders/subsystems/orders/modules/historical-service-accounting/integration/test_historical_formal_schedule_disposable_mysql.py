@@ -8,13 +8,19 @@ import pymysql
 import pytest
 
 import infrastructure.mysql.historical_service_accounting_repository as repository_module
+from domains.orders.historical_adoption import HistoricalOrderOutcome, HistoricalOrderSourceStatus
 from domains.orders.lifecycle import OrderLifecycleStatus
 from infrastructure.mysql.assignment_plan_repository import MySqlAssignmentPlanRepository
+from infrastructure.mysql.historical_assignment_writer import MySqlHistoricalAssignmentWriter
+from infrastructure.mysql.historical_order_adoption_repository import MySqlHistoricalOrderAdoptionRepository
 from infrastructure.mysql.historical_service_accounting_repository import MySqlHistoricalServiceAccountingRepository
 from infrastructure.mysql.multi_caregiver_schedule_query_repository import MySqlMultiCaregiverScheduleQueryRepository
 from infrastructure.mysql.mysql_adapter import _database_config_from_environment
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
+from shared_kernel.fingerprints import fingerprint_payload
+from subsystems.orders.historical_adoption_workflow import HistoricalOrderAdoptionRequest, HistoricalOrderAdoptionWorkflow
+from subsystems.orders.historical_order_workbook import HistoricalCaregiverSource, HistoricalOrderWorkbookRow
 from subsystems.orders.historical_service_accounting_workflow import (
     HistoricalAttributionIntent,
     HistoricalServiceAccountingWorkflow,
@@ -54,6 +60,31 @@ def _snapshot(connection, case_no):
         )
 
 
+def _reimport_historical_scenario(connection, case_no, *, changed_source=False):
+    original_start = date(2025, 1, 2)
+    source_start = original_start + timedelta(days=2) if changed_source else original_start
+    end = date(2025, 1, 31)
+    source = {"case": case_no, "synthetic": True}
+    if changed_source:
+        source["start"] = source_start.isoformat()
+    row = HistoricalOrderWorkbookRow(
+        2, f"{case_no}-historical-source", fingerprint_payload(source).value, case_no, "合成歷史客戶",
+        HistoricalOrderSourceStatus.DEPOSIT_PAID, source_start, end,
+        (HistoricalCaregiverSource(1, f"合成歷史月嫂 {case_no}", source_start, end, True, ()),), (),
+    )
+    adoption = HistoricalOrderAdoptionWorkflow(
+        MySqlHistoricalOrderAdoptionRepository(connection), lambda: MySqlUnitOfWork(connection),
+        MySqlHistoricalAssignmentWriter(connection),
+    )
+    preview = adoption.preview(row)
+    assert preview.date_patch == ()
+    receipt = adoption.apply(HistoricalOrderAdoptionRequest(
+        row, preview.fingerprint, f"historical-order-row:start-correction-reimport:{changed_source}",
+        "synthetic", "重匯原工作簿", "historical-start-correction-reimport", workbook_import=True,
+    ))
+    return preview, receipt
+
+
 def test_completed_historical_attribution_persists_formal_schedule_and_accounting_together(monkeypatch):
     with scenario_database() as connection:
         case = create_historical_scenario(connection, "115990016", paid=0)
@@ -84,7 +115,28 @@ def test_completed_historical_attribution_persists_formal_schedule_and_accountin
         assert before[3] == ({"assignment_id": case.assignment_id, "staff_id": case.staff_id,
                               "amount_due_ntd": 72000},)
 
+        initially = workflow.query(case.case_no)
+        range_start = dates[0] - timedelta(days=1)
+        manual = HistoricalAttributionIntent(case.case_no, (), "核對首次服務紀錄", order_actual_start_date=range_start)
+        manual_preview = workflow.preview_attribution(manual)
+        assert manual_preview.order_actual_start_date_change.before == initially.order_actual_start_date
+        assert workflow.query(case.case_no) == initially
+        manual_command = command | {"key": IdempotencyKey("historical-schedule:manual-start")}
+        manual_receipt = workflow.apply_attribution(manual, manual_preview.fingerprint, **manual_command)
+        assert manual_receipt.order_actual_start_date == range_start
+        assert workflow.apply_attribution(manual, manual_preview.fingerprint, **manual_command).replayed
+        manually_corrected = workflow.query(case.case_no)
+        assert manually_corrected == replace(
+            initially, lifecycle_version=initially.lifecycle_version + 1,
+            order_actual_start_date=range_start, formal_schedule=replace(initially.formal_schedule, start_date=range_start),
+        )
+        assert _snapshot(connection, case.case_no) == before
+        _, original_reimport = _reimport_historical_scenario(connection, case.case_no)
+        assert original_reimport.outcome is HistoricalOrderOutcome.ADOPTED and original_reimport.unchanged
+        assert workflow.query(case.case_no) == manually_corrected
+
         preview = workflow.preview_attribution(intent)
+        assert preview.order_actual_start_date_change.payload() == {"before": range_start.isoformat(), "after": dates[0].isoformat()}
         assert {item.staff_id: tuple(item.service_dates) for item in preview.formal_schedule.assignments} == {
             item.staff_id: item.service_dates for item in selected
         }
@@ -128,7 +180,15 @@ def test_completed_historical_attribution_persists_formal_schedule_and_accountin
 
         saved = workflow.query(case.case_no)
         assert saved.lifecycle_status is OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED
+        assert saved.order_actual_start_date == dates[0]
+        assert saved.completed_on == initially.completed_on
+        assert saved.formal_schedule.period == (range_start, initially.completed_on)
         assert saved.formal_schedule.current_dates == selected
+        changed_import, changed_receipt = _reimport_historical_scenario(connection, case.case_no, changed_source=True)
+        assert changed_import.issue_codes == ("historical_order_corrected_start_date_conflict",)
+        assert changed_receipt.outcome is HistoricalOrderOutcome.REVIEW_REQUIRED
+        assert changed_receipt.review_identity is not None
+        assert workflow.query(case.case_no) == saved
         legacy_ids = {item.staff_id: item.assignment_identity for item in saved.assignments}
         assert legacy_ids[case.staff_id] == f"assignment:{case.assignment_id}"
         plan = MySqlAssignmentPlanRepository(connection).load_for_query(case.case_no).assignment_plan
@@ -158,11 +218,18 @@ def test_completed_historical_attribution_persists_formal_schedule_and_accountin
                 (assignment_id, legacy_ids[staff_id]) for staff_id, assignment_id in formal_ids.items()
             }
 
+        switched = replace(switched, service_dates_by_staff=(switched.service_dates_by_staff[0], replace(
+            switched.service_dates_by_staff[1], service_dates=(range_start, *dates[2::2]),
+        )))
         updated = workflow.preview_attribution(switched)
+        assert updated.order_actual_start_date_change.payload() == {"before": dates[0].isoformat(), "after": range_start.isoformat()}
         workflow.apply_attribution(switched, updated.fingerprint, **(command | {
             "key": IdempotencyKey("historical-schedule:adjust"),
         }))
-        assert workflow.query(case.case_no).formal_schedule.current_dates == switched.service_dates_by_staff
+        adjusted = workflow.query(case.case_no)
+        assert adjusted.formal_schedule.current_dates == switched.service_dates_by_staff
+        assert adjusted.order_actual_start_date == range_start
+        assert adjusted.completed_on == initially.completed_on
         replacements, _, current_days, current_payables, notification_rows = _snapshot(connection, case.case_no)
         assert len(replacements) == 2
         assert {row["assignment_id"] for row in current_days}.isdisjoint(formal_ids.values())

@@ -76,10 +76,25 @@ class HistoricalAttributionPreviewBody(BaseModel):
     evidence: str = Field(min_length=1, max_length=500)
     service_facts: list[HistoricalAssignmentServiceFactBody] = Field(default_factory=list, max_length=20)
     service_dates_by_staff: list[HistoricalStaffServiceDates] | None = Field(default=None, min_length=1, max_length=20)
+    order_actual_start_date: date | None = None
+
+    @field_validator("order_actual_start_date", mode="before")
+    @classmethod
+    def require_order_actual_start_date(cls, value: object) -> date | None:
+        if value is None or type(value) is date:
+            return value
+        if isinstance(value, str):
+            parsed = date.fromisoformat(value)
+            if parsed.isoformat() == value:
+                return parsed
+        raise ValueError("order_actual_start_date must be an ISO calendar date")
 
     @model_validator(mode="after")
     def require_days_or_service_facts(self) -> "HistoricalAttributionPreviewBody":
-        if not self.caregivers and not self.service_facts:
+        if self.order_actual_start_date is not None:
+            if self.caregivers or self.service_facts or self.service_dates_by_staff is not None:
+                raise ValueError("historical_order_actual_start_date_separate")
+        elif not self.caregivers and not self.service_facts:
             raise ValueError("historical_attribution_days_required")
         return self
 
@@ -125,6 +140,8 @@ class HistoricalServiceAccountingQueryView(BaseModel):
     accounting_pending: list[str] = Field(default_factory=list)
     schedule_period: HistoricalSchedulePeriod | None = None
     official_service_dates: list[HistoricalStaffServiceDates] = Field(default_factory=list)
+    order_actual_start_date: date | None = None
+    can_correct_order_actual_start_date: bool = False
 
 
 class HistoricalServiceDaysAllocationView(BaseModel):

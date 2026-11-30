@@ -661,6 +661,9 @@ def _scheduling_result_payload(command, assignment_ids) -> dict[str, object]:
         "generation_number": candidate.generation_number,
         "scheduling_version": candidate.resulting_aggregate_version,
         "assignment_ids": dict(sorted(assignment_ids.items())),
+        **({"historical_schedule_period_start": command.actual_start_date.isoformat()}
+           if command.command_family == HISTORICAL_COMPLETED_SCHEDULE_FAMILY and command.actual_start_date is not None
+           else {}),
     }
 
 

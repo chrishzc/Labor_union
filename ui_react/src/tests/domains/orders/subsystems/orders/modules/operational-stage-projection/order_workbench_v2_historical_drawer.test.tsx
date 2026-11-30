@@ -265,6 +265,26 @@ function openCompletedDrawer(facts: HistoricalServiceAccountingQuery = completed
   return render(<StaffIdentityProvider><OrderWorkbenchV2Drawer caseNo="CASE-FUTURE" branchType="historical" onClose={vi.fn()} /></StaffIdentityProvider>);
 }
 
+async function previewHistoricalOrderStart() {
+  await configureHistoricalCalendarDirectory();
+  const facts = { ...completedAccounting(), can_correct_order_actual_start_date: true, order_actual_start_date: '2026-09-03' };
+  const command = { caregivers: [], order_actual_start_date: '2026-09-02', evidence: '服務紀錄' };
+  const preview = attributionPreview({ order_actual_start_date_change: { before: '2026-09-03', after: command.order_actual_start_date } });
+  mocks.attributionPreview.mockResolvedValue(preview);
+  openCompletedDrawer(facts);
+  const entry = await screen.findByRole('button', { name: '更正排班與薪資' });
+  await waitFor(() => expect(entry).toBeEnabled());
+  fireEvent.click(entry);
+  const editor = within(screen.getByRole('region', { name: '更正排班與薪資' }));
+  fireEvent.click(editor.getByRole('button', { name: '更正全案實際開始日' }));
+  fireEvent.change(editor.getByLabelText('更正後的全案實際開始日'), { target: { value: command.order_actual_start_date } });
+  fireEvent.change(editor.getByLabelText('服務日期依據'), { target: { value: command.evidence } });
+  fireEvent.change(editor.getByLabelText('更正原因'), { target: { value: '核對原始紀錄' } });
+  fireEvent.click(editor.getByRole('button', { name: '預覽實際開始日更正' }));
+  await editor.findByText('原日期 2026-09-03，儲存日期 2026-09-02');
+  return { editor, command, preview, facts };
+}
+
 async function configureHistoricalCalendarDirectory() {
   const directory = await import('../../../../../../../api/staff_directory/staff_directory_client');
   const calendar = await import('../../../../../../../api/scheduling/scheduling_current_client');
@@ -483,6 +503,45 @@ describe('historical Drawer immutable evidence boundary', () => {
       }],
     };
     expect(() => HistoricalOrderAdoptionEvidenceSchema.parse(legacy)).toThrow();
+  });
+
+  it('corrects the whole-order start date without a formal schedule and unlocks the verified earlier calendar date', async () => {
+    const { editor, command, preview, facts } = await previewHistoricalOrderStart();
+    expect(mocks.attributionPreview).toHaveBeenCalledWith(facts.case_no, command);
+    expect(mocks.attributionApply).not.toHaveBeenCalled();
+    mocks.attributionApply.mockImplementation(async () => {
+      mocks.accounting.mockResolvedValue({ ...facts, lifecycle_version: facts.lifecycle_version + 1,
+        order_actual_start_date: command.order_actual_start_date,
+        schedule_period: { start_date: command.order_actual_start_date, end_date: '2026-09-06' } });
+      return { case_no: facts.case_no, resulting_historical_day_revision: 0,
+        resulting_client_finance_version: 2, resulting_payroll_version: 2,
+        total_actual_service_days: null, client_obligation_amount_ntd: null, staff_obligation_amount_ntd: null,
+        preview_fingerprint: preview.preview_fingerprint, accounting_pending: [], replayed: false,
+        order_actual_start_date: command.order_actual_start_date };
+    });
+    fireEvent.click(editor.getByRole('button', { name: '確認更正' }));
+    await screen.findByText('全案實際開始日已更新。');
+    expect(mocks.attributionApply).toHaveBeenCalledWith(facts.case_no, command, preview, '核對原始紀錄', expect.any(String), false);
+    const reopen = screen.getByRole('button', { name: '更正排班與薪資' });
+    await waitFor(() => expect(reopen).toBeEnabled());
+    fireEvent.click(reopen);
+    const calendar = within(screen.getByRole('region', { name: '更正排班與薪資' }));
+    expect(calendar.getByRole('button', { name: /服務日期 2026-09-02/ })).toBeEnabled();
+  });
+
+  it('refreshes the historical drawer when an official schedule supersedes a manual date preview', async () => {
+    const { editor, facts } = await previewHistoricalOrderStart();
+    mocks.attributionApply.mockImplementation(async () => {
+      mocks.accounting.mockResolvedValue({ ...facts, can_correct_order_actual_start_date: false,
+        official_service_dates: [{ staff_id: 42, service_dates: ['2026-09-03', '2026-09-04'] }] });
+      throw new ApiHttpError(409, 'historical_attribution_preview_stale', '請重新預覽');
+    });
+    fireEvent.click(editor.getByRole('button', { name: '確認更正' }));
+    await screen.findByText(/案件資料已變動/);
+    const reopen = screen.getByRole('button', { name: '更正排班與薪資' });
+    await waitFor(() => expect(reopen).toBeEnabled());
+    fireEvent.click(reopen);
+    expect(screen.queryByRole('button', { name: '更正全案實際開始日' })).not.toBeInTheDocument();
   });
 
   it.each(['歷史訂單－未服務', '歷史訂單－服務中'])('%s keeps the blocked intake drawer open and restarts through owner Query / Preview / Apply / readback', async (status) => {

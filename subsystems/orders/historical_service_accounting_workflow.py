@@ -18,8 +18,10 @@ from domains.orders.historical_service_accounting import (
     HistoricalActualServiceDaysCandidate,
     HistoricalActualServiceDaysInput,
     HistoricalAssignmentServiceFact,
+    HistoricalOrderActualStartDateChange,
     HistoricalServiceAssignmentFacts,
     build_historical_actual_service_days_candidate,
+    validate_historical_order_actual_start_date,
 )
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.orders.terms import ServiceTimeTerms
@@ -83,6 +85,7 @@ class HistoricalServiceAccountingBaseline:
 
 
 HISTORICAL_COMPLETED_SCHEDULE_FAMILY = "orders_historical_completed_schedule"
+HISTORICAL_ORDER_ACTUAL_START_FAMILY = "historical_completed_order_actual_start/v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +139,7 @@ class HistoricalServiceAccountingFacts:
     service_baseline: HistoricalServiceAccountingBaseline | None = None
     partial_service_facts_version: int | None = None
     formal_schedule: HistoricalFormalScheduleFacts | None = None
+    order_actual_start_date: date | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.service_hours_per_day, float):
@@ -170,6 +174,26 @@ class HistoricalServiceAccountingFacts:
         if not identities or identities != tuple(sorted(set(identities))):
             raise ValueError("historical_actual_service_days_assignment_mismatch")
 
+    @property
+    def can_correct_order_actual_start_date(self) -> bool:
+        return self.lifecycle_status is OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED and not (
+            self.formal_schedule and self.formal_schedule.current_dates
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalOrderActualStartDateFacts:
+    case_no: str
+    lifecycle_status: OrderLifecycleStatus
+    lifecycle_version: int
+    adoption_receipt_id: int
+    actual_start_date: date | None
+    completed_on: date | None
+    has_formal_schedule: bool
+    historical_day_revision: int
+    client_finance_version: int
+    payroll_version: int
+
 
 @dataclass(frozen=True, slots=True)
 class ConfirmHistoricalServiceDaysIntent:
@@ -188,11 +212,12 @@ class HistoricalAttributionIntent:
     evidence: str
     service_facts: tuple[HistoricalAssignmentServiceFact, ...] = ()
     service_dates_by_staff: tuple[HistoricalStaffServiceDates, ...] | None = None
+    order_actual_start_date: date | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class HistoricalAttributionPreview:
-    comparison: HistoricalServiceAccountingCandidate | HistoricalServiceFactsCorrectionCandidate
+    comparison: HistoricalServiceAccountingCandidate | HistoricalServiceFactsCorrectionCandidate | HistoricalOrderActualStartDateFacts
     payroll: PayrollTermsImpactCandidate | None
     fingerprint: PreviewFingerprint
     reopen: bool
@@ -202,6 +227,7 @@ class HistoricalAttributionPreview:
     accounting_pending: tuple[str, ...] = ()
     volume_repricing: HistoricalRepricingPlan | None = None
     formal_schedule: SchedulingGenerationCandidate | None = None
+    order_actual_start_date_change: HistoricalOrderActualStartDateChange | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,6 +275,7 @@ class HistoricalServiceAccountingReceipt:
     preview_fingerprint: PreviewFingerprint
     replayed: bool = False
     accounting_pending: tuple[str, ...] = ()
+    order_actual_start_date: date | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,6 +298,10 @@ class HistoricalServiceAccountingRepository(Protocol):
     def lock_attribution_order(self, case_no: str) -> None: ...
 
     def lock_formal_schedule_for_apply(self, case_no: str) -> None: ...
+
+    def load_order_actual_start_date(
+        self, case_no: str, *, for_update: bool,
+    ) -> HistoricalOrderActualStartDateFacts: ...
 
     def load_attribution(self, case_no: str, staff_ids: tuple[int, ...], *, for_update: bool) -> tuple[
         HistoricalServiceAccountingFacts, PayrollTermsSourceFacts, int, dict[int, str],
@@ -321,6 +352,8 @@ class HistoricalServiceAccountingWorkflow:
 
     def preview_attribution(self, intent: HistoricalAttributionIntent, *, lock: bool = False) -> HistoricalAttributionPreview:
         require_canonical_text(intent.evidence, "service evidence", 500)
+        if intent.order_actual_start_date is not None:
+            return self._preview_order_actual_start_date(intent, intent.order_actual_start_date, lock=lock)
         if intent.service_facts:
             if intent.service_dates_by_staff is not None:
                 raise ValueError("historical_formal_schedule_service_facts_separate")
@@ -364,11 +397,15 @@ class HistoricalServiceAccountingWorkflow:
         ), intent.service_facts)
         comparison = _candidate(proposed, service_intent, attribution=True)
         schedule = None
+        start_date_change = None
         schedule_payload = {}
         if intent.service_dates_by_staff is not None:
             schedule = _formal_schedule_candidate(comparison, intent.service_dates_by_staff, today=self._clock.today())
             assert schedule_facts is not None
             self._repository.validate_formal_schedule(schedule, schedule_facts, for_update=lock)
+            start_date_change = HistoricalOrderActualStartDateChange(
+                facts.order_actual_start_date, min(item.service_dates[0] for item in schedule.assignments),
+            )
             schedule_payload = {"formal_schedule": {
                 "version": schedule.expected_aggregate_version,
                 "generation": schedule.generation_number,
@@ -381,7 +418,7 @@ class HistoricalServiceAccountingWorkflow:
                     "comparison": comparison.fingerprint.value, "pending": pending,
                     "staff_payables": payable_versions, "evidence": intent.evidence, **schedule_payload,
                 }), facts.lifecycle_status is OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
-                accounting_pending=pending, formal_schedule=schedule,
+                accounting_pending=pending, formal_schedule=schedule, order_actual_start_date_change=start_date_change,
             )
         payroll_candidate = comparison.payroll
         payroll_assignments = proposed.assignments
@@ -435,7 +472,31 @@ class HistoricalServiceAccountingWorkflow:
             "original_funding": tuple((*row[:-1], row[-1].isoformat() if row[-1] else None) for row in original_funding),
             **schedule_payload,
         }), reopen, manual_amounts, tuple(funding), tuple(original_funding),
-            (), formal_schedule=schedule)
+            (), formal_schedule=schedule, order_actual_start_date_change=start_date_change)
+
+    def _preview_order_actual_start_date(
+        self, intent: HistoricalAttributionIntent, proposed: date, *, lock: bool,
+    ) -> HistoricalAttributionPreview:
+        if intent.days_by_staff or intent.service_facts or intent.service_dates_by_staff is not None:
+            raise ValueError("historical_order_actual_start_date_separate")
+        facts = self._repository.load_order_actual_start_date(intent.case_no, for_update=lock)
+        try:
+            validate_historical_order_actual_start_date(
+                proposed, status=facts.lifecycle_status, has_formal_schedule=facts.has_formal_schedule,
+                completed_on=facts.completed_on, today=self._clock.today(),
+            )
+        except ValueError as error:
+            if lock:
+                raise ValueError("historical_attribution_preview_stale") from error
+            raise
+        change = HistoricalOrderActualStartDateChange(facts.actual_start_date, proposed)
+        fingerprint = fingerprint_payload({
+            "case_no": facts.case_no, "lifecycle_version": facts.lifecycle_version,
+            "adoption_receipt_id": facts.adoption_receipt_id,
+            "completed_on": facts.completed_on.isoformat() if facts.completed_on is not None else None,
+            "order_actual_start_date_change": change.payload(), "evidence": intent.evidence,
+        })
+        return HistoricalAttributionPreview(facts, None, fingerprint, False, order_actual_start_date_change=change)
 
     def _preview_completed_service_facts(
         self, intent: HistoricalAttributionIntent, *, lock: bool,
@@ -538,6 +599,8 @@ class HistoricalServiceAccountingWorkflow:
             "service_facts": tuple(item.canonical_payload() for item in intent.service_facts),
             **({"formal_schedule_dates": [item.payload() for item in _canonical_schedule_dates(intent.service_dates_by_staff)]}
                if intent.service_dates_by_staff is not None else {}),
+            **({"order_actual_start_date": intent.order_actual_start_date.isoformat()}
+               if intent.order_actual_start_date is not None else {}),
         })
         with self._unit_of_work_factory() as unit:
             self._repository.lock_attribution_order(intent.case_no)
@@ -815,18 +878,7 @@ def _command_fingerprint(
 def _replayed(
     receipt: HistoricalServiceAccountingReceipt,
 ) -> HistoricalServiceAccountingReceipt:
-    return HistoricalServiceAccountingReceipt(
-        receipt.case_no,
-        receipt.resulting_historical_day_revision,
-        receipt.resulting_client_finance_version,
-        receipt.resulting_payroll_version,
-        receipt.total_actual_service_days,
-        receipt.client_obligation_amount_ntd,
-        receipt.staff_obligation_amount_ntd,
-        receipt.preview_fingerprint,
-        True,
-        receipt.accounting_pending,
-    )
+    return replace(receipt, replayed=True)
 
 
 def _error(
