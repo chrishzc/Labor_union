@@ -18,6 +18,7 @@ from subsystems.client_finance.client_payments_query import FinanceCaseCategory
 from subsystems.client_finance.case_accounting_query import (
     ClientAccountingItem, ClientAccountingTransaction, ClientCasePaymentTerms,
     ClientCollectionTermsSource, RecordedClientPaymentTerms,
+    ClientZeroPaymentStageSource, confirm_normal_zero_payment_stages_batch,
 )
 
 from subsystems.client_finance.client_payments_query import (
@@ -37,7 +38,6 @@ class ClientFinanceCaseNotFound(ValueError):
 def query_case_payment_terms(connection, case_no: str) -> ClientCasePaymentTerms:
     """Use formal terms to prove zero stages without creating ledger or obligation rows."""
     from decimal import Decimal
-    from domains.client_finance.obligation_planning import confirmed_zero_payment_stages
     from domains.client_finance.pricing_policy import calculate_case_total_amount
     from infrastructure.mysql.order_terms_read_model import select_order, load_calculable_client_finance_facts
     from subsystems.client_finance.case_accounting_query import ClientCaseFunding, ClientCasePaymentTerms
@@ -72,11 +72,10 @@ def query_case_payment_terms(connection, case_no: str) -> ClientCasePaymentTerms
                 tuple((hours, False) for day in facts.charge_days), facts.floor_fee.amount),
             facts.existing_subsidy_return_count > 0)
 
-    # Cancellation has separate actual-service terms. An incomplete service
-    # schedule or inconsistent amounts cannot establish a zero stage.
-    if status in ('訂單取消', '成立後未服務') or len(facts.charge_days) != int(order['service_days']):
-        return ClientCasePaymentTerms(funding, service_end_date=service_end_date)
-    return ClientCasePaymentTerms(funding, confirmed_zero_payment_stages(facts), service_end_date=service_end_date)
+    zero_stages = confirm_normal_zero_payment_stages_batch((ClientZeroPaymentStageSource(
+        facts.case_no, status, int(order['service_days']), facts,
+    ),))[facts.case_no]
+    return ClientCasePaymentTerms(funding, zero_stages or frozenset(), service_end_date=service_end_date)
 
 
 def query_recorded_collection_terms_batch(

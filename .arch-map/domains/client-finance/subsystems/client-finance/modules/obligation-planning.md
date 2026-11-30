@@ -18,6 +18,7 @@
 - adapter: `infrastructure/mysql/client_finance_terms_writer.py`
 - query: `subsystems/client_finance/accounting_source_query.py` — reads case accounting inputs and collection terms, with BeClass source resolved by its bound case.
 - recorded terms batch: `infrastructure/mysql/client_payments_query_repository.py::query_recorded_collection_terms_batch` — 最多 100 案，唯讀 scalar 付款條款原值、帳戶／current event 存在與一般／歷史標記；尚未接清單。不替換義務到期日，不證明零額、不計算完整 funding／歷史付款證據；型別與已計算的 `ClientCasePaymentTerms` 分開。
+- normal zero-stage producer: `subsystems/client_finance/case_accounting_query.py::confirm_normal_zero_payment_stages_batch` — 最多 100 案的已備齊 `ClientFinanceTermsFacts`，重用 Domain `confirmed_zero_payment_stages`；單案 `query_case_payment_terms` 共用同一 producer。唯讀且無 I/O，不把 scalar 條款當計算結果，不替換日期。歷史／取消／缺 facts／服務日不完整回 `None`，正式義務金額不符沿 Domain 不提供零額證明。完整 MySQL 批次 facts reader 與清單消費尚未接線。
 - automatic adapter: `infrastructure/mysql/automatic_client_accounting.py` — 沿 caller transaction，同步應付與應退補助；不 commit、不發送。
 
 ## Contracts

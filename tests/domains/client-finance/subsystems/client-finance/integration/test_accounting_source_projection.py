@@ -393,3 +393,214 @@ def test_recorded_collection_terms_keep_each_requested_alias_and_canonical_case_
     assert sources['NORMAL'] == sources['normal']
     assert sources['ABSENT'] is None
     assert len(connection.calls) == 1
+
+
+def normal_payment_terms_source(case_no='ZERO'):
+    from datetime import date, timedelta
+    from domains.client_finance.obligation_planning import (
+        ClientChargeDay, ClientFinanceTermsFacts, ClientPaymentTerms,
+    )
+    from shared_kernel.money import MoneyNTD
+    from subsystems.client_finance.case_accounting_query import ClientZeroPaymentStageSource
+
+    start = date(2026, 10, 1)
+    facts = ClientFinanceTermsFacts(
+        case_no, 4, 8, MoneyNTD(0),
+        tuple(ClientChargeDay(start + timedelta(days=i), False) for i in range(10)),
+        ClientPaymentTerms(5, MoneyNTD(300), date(2026, 9, 20), start, None),
+        (), identity_status='一般市民',
+    )
+    return ClientZeroPaymentStageSource(case_no, '服務中', 10, facts)
+
+
+def test_normal_terms_batch_uses_formal_zero_proof_and_preserves_obligation_dates():
+    from dataclasses import replace
+    from datetime import date
+    from domains.client_finance.obligation_planning import ExistingClientStageObligation
+    from domains.client_finance.reconciliation import PaymentStage
+    from shared_kernel.money import MoneyNTD
+    from subsystems.client_finance.case_accounting_query import confirm_normal_zero_payment_stages_batch
+
+    source = normal_payment_terms_source()
+    recorded = ExistingClientStageObligation(
+        'deposit:ZERO', PaymentStage.DEPOSIT, MoneyNTD(12000), MoneyNTD(0), date(2026, 9, 15), False,
+    )
+    source = replace(source, finance_facts=replace(source.finance_facts, existing_obligations=(recorded,)))
+    result = confirm_normal_zero_payment_stages_batch((source,))['ZERO']
+    assert result == {PaymentStage.SECOND}
+    assert source.finance_facts.existing_obligations == (recorded,)
+    assert recorded.due_date == date(2026, 9, 15)
+
+    conflict = replace(recorded, contracted_amount=MoneyNTD(100))
+    result = confirm_normal_zero_payment_stages_batch((replace(
+        source, finance_facts=replace(source.finance_facts, existing_obligations=(conflict,)),
+    ),))['ZERO']
+    assert not result
+
+
+def test_normal_terms_batch_zero_deposit_does_not_waive_positive_floor_fee():
+    from dataclasses import replace
+    from domains.client_finance.reconciliation import PaymentStage
+    from shared_kernel.money import MoneyNTD
+    from subsystems.client_finance.case_accounting_query import confirm_normal_zero_payment_stages_batch
+
+    source = normal_payment_terms_source()
+    facts = replace(source.finance_facts, payment_terms=replace(
+        source.finance_facts.payment_terms, deposit_service_days=0,
+    ))
+    result = confirm_normal_zero_payment_stages_batch((replace(source, finance_facts=facts),))['ZERO']
+    assert result == {PaymentStage.DEPOSIT, PaymentStage.SECOND}
+    result = confirm_normal_zero_payment_stages_batch((replace(
+        source, finance_facts=replace(facts, floor_fee=MoneyNTD(900)),
+    ),))['ZERO']
+    assert result == {PaymentStage.SECOND}
+
+
+def test_normal_terms_batch_full_subsidy_uses_bound_limit_and_keeps_conflict():
+    from dataclasses import replace
+    from datetime import date
+    from decimal import Decimal
+    from domains.client_finance.obligation_planning import ExistingClientStageObligation
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from domains.client_finance.reconciliation import PaymentStage
+    from shared_kernel.money import MoneyNTD
+    from subsystems.client_finance.case_accounting_query import confirm_normal_zero_payment_stages_batch
+
+    source = normal_payment_terms_source()
+    pricing = CasePricingTerms('補助市民', IdentityRule.SOCIAL, Decimal(80),
+                               HourlyRates(350, 350), HourlyRates(350, 350))
+    facts = replace(source.finance_facts, identity_status='補助市民', pricing=pricing, floor_fee=MoneyNTD(900))
+    result = confirm_normal_zero_payment_stages_batch((replace(source, finance_facts=facts),))['ZERO']
+    assert result == {PaymentStage.DEPOSIT, PaymentStage.FIRST, PaymentStage.SECOND}
+    conflict = ExistingClientStageObligation(
+        'deposit:ZERO', PaymentStage.DEPOSIT, MoneyNTD(100), MoneyNTD(0), date(2026, 9, 15), False,
+    )
+    result = confirm_normal_zero_payment_stages_batch((replace(
+        source, finance_facts=replace(facts, existing_obligations=(conflict,)),
+    ),))['ZERO']
+    assert not result
+    assert conflict.contracted_amount == MoneyNTD(100)
+    result = confirm_normal_zero_payment_stages_batch((replace(
+        source, finance_facts=replace(facts, pricing=replace(pricing, subsidy_hours=Decimal(40))),
+    ),))['ZERO']
+    assert result == {PaymentStage.SECOND}
+
+
+def test_normal_terms_batch_missing_incomplete_and_cancelled_sources_do_not_prove_zero():
+    from dataclasses import replace
+    from subsystems.client_finance.case_accounting_query import confirm_normal_zero_payment_stages_batch
+
+    source = normal_payment_terms_source()
+    for incomplete in (
+        replace(source, finance_facts=None),
+        replace(source, finance_facts=replace(source.finance_facts, charge_days=())),
+        replace(source, service_days=11),
+        replace(source, status='訂單取消'),
+        replace(source, status='成立後未服務'),
+    ):
+        assert confirm_normal_zero_payment_stages_batch((incomplete,))['ZERO'] is None
+
+
+def test_normal_terms_batch_historical_source_never_enters_normal_evaluator(monkeypatch):
+    from dataclasses import replace
+    from unittest.mock import Mock
+    from subsystems.client_finance import case_accounting_query as terms
+
+    evaluate = Mock(side_effect=AssertionError('historical terms must retain their owner'))
+    monkeypatch.setattr(terms, 'confirmed_zero_payment_stages', evaluate)
+    source = replace(normal_payment_terms_source(), status='歷史訂單－服務完成')
+    assert terms.confirm_normal_zero_payment_stages_batch((source,)) == {'ZERO': None}
+    evaluate.assert_not_called()
+
+
+def test_normal_terms_batch_empty_100_101_and_no_per_case_reads(monkeypatch):
+    from unittest.mock import Mock
+    import pytest
+    from infrastructure.mysql import client_payments_query_repository as reader
+    from infrastructure.mysql import order_terms_read_model as owner_reader
+    from subsystems.client_finance.case_accounting_query import confirm_normal_zero_payment_stages_batch
+
+    read = Mock(side_effect=AssertionError('batch projection must not perform per-case I/O'))
+    monkeypatch.setattr(reader, 'query_case_payment_terms', read)
+    monkeypatch.setattr(owner_reader, 'load_calculable_client_finance_facts', read)
+    assert confirm_normal_zero_payment_stages_batch(()) == {}
+    sources = tuple(normal_payment_terms_source(f'CASE-{i:03}') for i in range(100, 0, -1))
+    result = confirm_normal_zero_payment_stages_batch(sources)
+    assert tuple(result) == tuple(source.case_no for source in sources)
+    assert all(value for value in result.values())
+    with pytest.raises(ValueError, match='zero_payment_stage_batch_too_large'):
+        confirm_normal_zero_payment_stages_batch((*sources, normal_payment_terms_source('EXCESS')))
+    read.assert_not_called()
+
+
+def test_normal_terms_batch_rejects_cross_case_facts_duplicates_and_propagates_failure(monkeypatch):
+    from dataclasses import replace
+    import pytest
+    from subsystems.client_finance import case_accounting_query as terms
+
+    source = normal_payment_terms_source()
+    with pytest.raises(ValueError, match='zero_payment_stage_case_mismatch'):
+        terms.confirm_normal_zero_payment_stages_batch((replace(source, case_no='OTHER'),))
+    with pytest.raises(ValueError, match='duplicate_zero_payment_stage_case'):
+        terms.confirm_normal_zero_payment_stages_batch((source, source))
+
+    def failed(_facts):
+        raise RuntimeError('formal evaluator failed')
+
+    monkeypatch.setattr(terms, 'confirmed_zero_payment_stages', failed)
+    with pytest.raises(RuntimeError, match='formal evaluator failed'):
+        terms.confirm_normal_zero_payment_stages_batch((source,))
+
+
+def test_single_case_terms_reuses_normal_batch_producer_and_propagates_read_failure(monkeypatch):
+    from datetime import date
+    from unittest.mock import MagicMock, Mock
+    import pytest
+    from infrastructure.mysql import client_payments_query_repository as reader
+    from infrastructure.mysql import order_terms_read_model as owner_reader
+    from subsystems.client_finance import case_accounting_query as terms
+
+    source = normal_payment_terms_source()
+    order = dict(case_no=source.case_no, status=source.status, start_date=date(2026, 10, 1),
+                 service_days=10, service_hours_per_day=8, floor_fee=0, client_identity_status='一般市民',
+                 pricing_policy_id=None, pricing_override_event_id=None, actual_end_date=None,
+                 end_date=date(2026, 10, 10))
+    monkeypatch.setattr(owner_reader, 'select_order', lambda *_args, **_kwargs: order)
+    load = Mock(return_value=(source.finance_facts, None))
+    monkeypatch.setattr(owner_reader, 'load_calculable_client_finance_facts', load)
+    project = Mock(wraps=terms.confirm_normal_zero_payment_stages_batch)
+    monkeypatch.setattr(reader, 'confirm_normal_zero_payment_stages_batch', project)
+    cursor = MagicMock()
+    cursor.__enter__.return_value = cursor
+    cursor.__exit__.return_value = False
+    connection = Mock()
+    connection.cursor.return_value = cursor
+    result = reader.query_case_payment_terms(connection, source.case_no)
+    assert result.zero_stages == terms.confirm_normal_zero_payment_stages_batch((source,))[source.case_no]
+    assert result.service_end_date == date(2026, 10, 10)
+    project.assert_called_once_with((source,))
+    load.assert_called_once()
+    cursor.execute.assert_called_once()
+
+    load.side_effect = RuntimeError('formal facts read failed')
+    with pytest.raises(RuntimeError, match='formal facts read failed'):
+        reader.query_case_payment_terms(connection, source.case_no)
+
+    load.side_effect = None
+    load.reset_mock()
+    cursor.fetchone.return_value = None
+    assert not reader.query_case_payment_terms(connection, source.case_no).zero_stages
+    load.assert_not_called()
+    order['service_hours_per_day'] = None
+    assert not reader.query_case_payment_terms(connection, source.case_no).zero_stages
+    load.assert_not_called()
+
+    order['status'] = '歷史訂單－服務完成'
+    historical = Mock(return_value=terms.ClientCasePaymentTerms(historical_stages=True))
+    monkeypatch.setattr(reader, '_historical_payment_terms', historical)
+    project.reset_mock()
+    result = reader.query_case_payment_terms(connection, source.case_no)
+    assert result.historical_stages and not result.zero_stages
+    historical.assert_called_once_with(cursor, order, date(2026, 10, 10))
+    project.assert_not_called()
+    load.assert_not_called()

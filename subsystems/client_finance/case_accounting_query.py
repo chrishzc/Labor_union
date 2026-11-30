@@ -1,8 +1,10 @@
 """Bounded Client Finance accounting facts for the finance workspace."""
+from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from datetime import date
 
+from domains.client_finance.obligation_planning import ClientFinanceTermsFacts, confirmed_zero_payment_stages
 from domains.client_finance.reconciliation import PaymentStage
 from domains.client_finance.subsidy_coverage import is_full_subsidy_case
 
@@ -31,6 +33,48 @@ class ClientCasePaymentTerms:
     pending_reasons: tuple[str, ...] = ()
     stale_payment_evidence_identities: tuple[str, ...] = ()
     pending_bank_row_identities: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ClientZeroPaymentStageSource:
+    """Complete owner calculation facts, distinct from scalar recorded terms.
+
+    The reader must verify account, current terms event, required order fields
+    and applicable pricing binding before supplying finance_facts. A batch
+    must use the caller's same read snapshot and retain real obligations.
+    """
+
+    case_no: str
+    status: str
+    service_days: int
+    finance_facts: ClientFinanceTermsFacts | None
+
+
+def confirm_normal_zero_payment_stages_batch(
+    sources: Sequence[ClientZeroPaymentStageSource],
+) -> dict[str, frozenset[PaymentStage] | None]:
+    """Prove zero for at most 100 prepared cases without I/O or writes.
+
+    None means outside the normal rule or insufficient facts. An empty set
+    means no stage was proved zero, never paid or complete collection sources.
+    Dates, funding, historical evidence and source completeness stay with their
+    existing owners. This does not load or manufacture calculation facts.
+    """
+    if len(sources) > 100:
+        raise ValueError("zero_payment_stage_batch_too_large")
+    result: dict[str, frozenset[PaymentStage] | None] = {}
+    for source in sources:
+        if source.case_no in result:
+            raise ValueError("duplicate_zero_payment_stage_case")
+        facts = source.finance_facts
+        if facts is not None and facts.case_no != source.case_no:
+            raise ValueError("zero_payment_stage_case_mismatch")
+        if (source.status.startswith("歷史") or source.status in ("訂單取消", "成立後未服務")
+                or facts is None or not facts.charge_days or len(facts.charge_days) != source.service_days):
+            result[source.case_no] = None
+        else:
+            result[source.case_no] = confirmed_zero_payment_stages(facts)
+    return result
 
 
 @dataclass(frozen=True)
