@@ -80,9 +80,18 @@ function CaseAutomaticCompletionStatus({ caseNo, revision, onObserved }: Complet
   useEffect(() => {
     const controller = new AbortController();
     let polling = false;
+    let stopped = false;
     let previousStatus: string | null = null;
+    let timer: number | undefined;
+    const stopPolling = () => {
+      stopped = true;
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
     const read = async () => {
-      if (polling) return;
+      if (polling || stopped) return;
       polling = true;
       setReadResult(previous => ({ kind: 'refreshing', revision, status: previous?.status ?? null }));
       try {
@@ -93,9 +102,10 @@ function CaseAutomaticCompletionStatus({ caseNo, revision, onObserved }: Complet
         previousStatus = result.current_status;
       } catch (error) {
         if (!controller.signal.aborted) {
-          const kind = error instanceof ApiHttpError
-            && error.status === 409 && error.code === 'auto_completion_authoritative_facts_invalid'
-            ? 'invalid_facts' : 'error';
+          const invalidFacts = error instanceof ApiHttpError
+            && error.status === 409 && error.code === 'auto_completion_authoritative_facts_invalid';
+          if (invalidFacts) stopPolling();
+          const kind = invalidFacts ? 'invalid_facts' : 'error';
           setReadResult(previous => ({ kind, revision, status: previous?.status ?? null }));
         }
       } finally {
@@ -103,8 +113,8 @@ function CaseAutomaticCompletionStatus({ caseNo, revision, onObserved }: Complet
       }
     };
     void read();
-    const timer = window.setInterval(() => void read(), 10000);
-    return () => { controller.abort(); window.clearInterval(timer); };
+    if (!stopped) timer = window.setInterval(() => void read(), 10000);
+    return () => { controller.abort(); stopPolling(); };
   }, [caseNo, revision, onObserved]);
   const readKind = readResult?.revision === revision ? readResult.kind : 'refreshing';
   const status = readResult?.status ?? null;

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+import logging
 from typing import Any, Callable, Literal, Mapping, Protocol
 
 from domains.orders.auto_completion import (
@@ -175,6 +176,11 @@ class AutoCompleteOrderService:
         except AutoCompletionRepositoryConflictError as error:
             raise _error(request, ErrorCategory.CONFLICT, 'order_version_conflict', '訂單資料已更新，請重新查詢。') from error
         except (AutoCompletionRepositoryIntegrityError, ValueError, TypeError) as error:
+            logging.getLogger(__name__).warning(
+                "auto_completion_authoritative_facts_invalid for case %s: %s",
+                request.case_no,
+                error,
+            )
             raise _error(request, ErrorCategory.DOMAIN_BLOCKED, 'auto_completion_authoritative_facts_invalid', '服務完成資料尚未齊備或不一致。', ('auto_complete.authoritative_facts_invalid',)) from error
 
     def apply(self, request: AutoCompletionApplyRequest) -> AutoCompletionReceipt:
