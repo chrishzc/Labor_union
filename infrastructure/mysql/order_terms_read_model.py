@@ -469,22 +469,29 @@ def _assemble_facts(
         _select_confirmed_service_dates(cursor, str(order_row["case_no"]), lock)
     )
     if omit_preassignment_downstream and not assignment_rows:
-        payment_inputs_changed = (
-            proposed_terms is not None
-            and payment_terms_inputs_changed(_order_facts(order_row).terms, proposed_terms)
-        )
-        finance_present = _validate_preassignment_downstream_state(
-            cursor,
-            str(order_row["case_no"]),
-            lock,
-            allow_client_obligations=payment_inputs_changed,
-        )
-        client_finance = (
-            _load_client_finance(cursor, order_row, lock)
-            if finance_present and payment_inputs_changed
-            else None
-        )
+        client_finance = None
         payroll = None
+        current_terms = current_order.terms if current_order is not None else None
+        service_time_only_changed = (
+            current_terms is not None
+            and proposed_terms is not None
+            and current_terms.service_time != proposed_terms.service_time
+            and replace(current_terms, service_time=proposed_terms.service_time) == proposed_terms
+        )
+        if not service_time_only_changed:
+            payment_inputs_changed = (
+                current_terms is not None
+                and proposed_terms is not None
+                and payment_terms_inputs_changed(current_terms, proposed_terms)
+            )
+            finance_present = _validate_preassignment_downstream_state(
+                cursor,
+                str(order_row["case_no"]),
+                lock,
+                allow_client_obligations=payment_inputs_changed,
+            )
+            if finance_present and payment_inputs_changed:
+                client_finance = _load_client_finance(cursor, order_row, lock)
     else:
         client_finance = _load_client_finance(cursor, order_row, lock)
         payroll = (

@@ -213,35 +213,41 @@ function conflictMessage(error: unknown): string | null {
 
 export const OrderTermsMutationPanel: FC<OrderTermsMutationPanelProps> = (props) => {
   if (!props.fromRegistry) return <OrderTermsEditor key={props.caseNo} {...props} />;
-  const { caseNo, query } = props;
-  const revision = [caseNo, query.order_version, query.scheduling_version, query.scheduling_generation,
-    query.client_finance_version, query.payroll_version].join(':');
-  return <RegistryOrderTermsEditor key={revision} {...props} />;
+  return <RegistryOrderTermsEditor key={props.caseNo} {...props} />;
 };
 
-const RegistryOrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, cookingIssue, onObserved, onEditStateChange }) => {
-  const [query, setQuery] = useState<OrderTerms | null>(null);
-  const [error, setError] = useState<string | null>(null);
+const RegistryOrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, ...editorProps }) => {
+  const revision = [query.order_version, query.scheduling_version, query.scheduling_generation,
+    query.client_finance_version, query.payroll_version].join(':');
+  const [loaded, setLoaded] = useState<{ revision: string; query: OrderTerms } | null>(null);
+  const [failure, setFailure] = useState<{ revision: string; message: string } | null>(null);
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
     void orderTermsMutationClient.query(caseNo, { signal: controller.signal }).then((result) => {
-      if (!controller.signal.aborted) setQuery(result);
+      if (controller.signal.aborted) return;
+      setLoaded({ revision, query: result });
+      setFailure(null);
     }).catch((caught) => {
-      if (!controller.signal.aborted) setError(errorMessage(caught, '無法讀取完整服務條件。'));
+      if (!controller.signal.aborted) {
+        setFailure({ revision, message: errorMessage(caught, '無法讀取完整服務條件。') });
+      }
     });
     return () => controller.abort();
-  }, [caseNo, attempt]);
+  }, [caseNo, revision, attempt]);
 
-  if (error) {
-    return <div>
+  const error = failure?.revision === revision ? failure.message : null;
+  const refreshing = loaded?.revision !== revision;
+  return <>
+    {error ? <div>
       <p role="alert">{error}</p>
-      <button type="button" onClick={() => { setError(null); setAttempt((current) => current + 1); }}>重新讀取服務條件</button>
-    </div>;
-  }
-  if (!query) return <p role="status">正在讀取服務條件…</p>;
-  return <OrderTermsEditor caseNo={caseNo} query={query} cookingIssue={cookingIssue} onObserved={onObserved} onEditStateChange={onEditStateChange} />;
+      <button type="button" onClick={() => { setFailure(null); setAttempt((current) => current + 1); }}>重新讀取服務條件</button>
+    </div> : refreshing && <p role="status">正在讀取服務條件…</p>}
+    {loaded && <fieldset disabled={refreshing || error !== null} className="registry-terms-fieldset">
+      <OrderTermsEditor {...editorProps} caseNo={caseNo} query={loaded.query} />
+    </fieldset>}
+  </>;
 };
 
 const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, cookingIssue, onObserved, onEditStateChange }) => {
