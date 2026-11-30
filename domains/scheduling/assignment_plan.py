@@ -97,6 +97,12 @@ class AssignmentPlanIssue(StrEnum):
     COVERAGE_INCOMPLETE = "coverage_incomplete"
     SERVICE_OWNERSHIP_CONFLICT = "service_ownership_conflict"
     STAFF_OCCUPANCY_CONFLICT = "staff_occupancy_conflict"
+    STAFF_OCCUPANCY_REQUIRES_REVIEW = "scheduling_data_integrity_violation"
+
+
+class ShiftOccupancyConflict(StrEnum):
+    BLOCKING = "blocking"
+    REQUIRES_REVIEW = "requires_review"
 
 
 class AssignmentPlanDomainError(ValueError):
@@ -134,6 +140,9 @@ class StaffOccupancyFact:
     actual_start_date: date | None = None
     reservation_only: bool = False
     coordinated: bool = False
+    source_confirmed: bool = True
+    generation_id: int | None = None
+    service_hours_override: int | None = None
 
     def __post_init__(self) -> None:
         require_positive_integer(self.staff_id, "staff id")
@@ -445,27 +454,86 @@ def _validate_external_occupancy(
     facts: AssignmentPlanFacts,
     assignments: tuple[AssignmentCandidate, ...],
 ) -> None:
-    conflict = first_shift_conflict(facts.case_no, facts.service_time, assignments, facts.external_occupancy)
-    if conflict is not None:
-        _raise_occupancy(f"staff {conflict.staff_id}: {conflict.source_case_no} on {conflict.occupancy_date}")
+    validate_shift_occupancy(facts.case_no, facts.service_time, assignments, facts.external_occupancy)
 
 
-def first_shift_conflict(case_no, service_time, assignments, occupancy):
+def validate_shift_occupancy(
+    case_no: str,
+    service_time: ServiceTimeTerms | None,
+    assignments: tuple[AssignmentCandidate, ...],
+    occupancy: tuple[StaffOccupancyFact, ...],
+) -> None:
+    result = _first_shift_conflict(case_no, service_time, assignments, occupancy)
+    if result is None:
+        return
+    conflict, classification = result
+    if classification is ShiftOccupancyConflict.REQUIRES_REVIEW:
+        raise AssignmentPlanDomainError(
+            AssignmentPlanIssue.STAFF_OCCUPANCY_REQUIRES_REVIEW,
+            f"既有班次來源或時段待核對（{conflict.source_case_no}，{conflict.occupancy_date}）。",
+        )
+    _raise_occupancy(f"staff {conflict.staff_id}: {conflict.source_case_no} on {conflict.occupancy_date}")
+
+
+def first_shift_conflict(
+    case_no: str,
+    service_time: ServiceTimeTerms | None,
+    assignments: tuple[AssignmentCandidate, ...],
+    occupancy: tuple[StaffOccupancyFact, ...],
+) -> StaffOccupancyFact | None:
+    result = _first_shift_conflict(case_no, service_time, assignments, occupancy)
+    return result[0] if result is not None else None
+
+
+def _first_shift_conflict(
+    case_no: str,
+    service_time: ServiceTimeTerms | None,
+    assignments: tuple[AssignmentCandidate, ...],
+    occupancy: tuple[StaffOccupancyFact, ...],
+) -> tuple[StaffOccupancyFact, ShiftOccupancyConflict] | None:
     by_staff: dict[int, list[StaffOccupancyFact]] = {}
     for fact in occupancy:
-        if fact.source_case_no != case_no and not fact.reservation_only:
+        if not fact.reservation_only and (fact.source_case_no != case_no or not fact.source_confirmed):
             by_staff.setdefault(fact.staff_id, []).append(fact)
+    review = None
     for assignment in assignments:
         overrides = dict(assignment.service_hours_overrides)
         for day in assignment.service_dates:
             for fact in by_staff.get(assignment.staff_id, ()):
-                if day in overrides:
-                    overlaps = fact.all_day and fact.occupancy_date <= day <= (fact.block_end or date.max)
-                else:
-                    overlaps = service_shift_may_overlap(day, service_time, fact)
-                if overlaps:
-                    return fact
-    return None
+                if day in overrides and fact.all_day:
+                    if fact.occupancy_date <= day <= (fact.block_end or date.max):
+                        return fact, ShiftOccupancyConflict.BLOCKING
+                    continue
+                conflict = shift_occupancy_conflict(day, None if day in overrides else service_time, fact)
+                if conflict is ShiftOccupancyConflict.BLOCKING:
+                    return fact, conflict
+                if conflict is ShiftOccupancyConflict.REQUIRES_REVIEW and review is None:
+                    review = (fact, conflict)
+    return review
+
+
+def shift_occupancy_conflict(
+    service_date: date,
+    service_time: ServiceTimeTerms | None,
+    occupied: StaffOccupancyFact,
+) -> ShiftOccupancyConflict | None:
+    if occupied.reservation_only:
+        return None
+    comparable = replace(occupied, coordinated=False) if occupied.coordinated else occupied
+    if not service_shift_may_overlap(service_date, service_time, comparable):
+        return None
+    if not occupied.source_confirmed:
+        return ShiftOccupancyConflict.REQUIRES_REVIEW
+    wanted = service_time.service_interval(service_date) if service_time else None
+    if occupied.all_day:
+        if wanted is not None or occupied.occupancy_date <= service_date <= (occupied.block_end or date.max):
+            return ShiftOccupancyConflict.BLOCKING
+        return ShiftOccupancyConflict.REQUIRES_REVIEW
+    if wanted is None or occupied.coordinated or occupied.service_time is None:
+        return ShiftOccupancyConflict.REQUIRES_REVIEW
+    if occupied.service_time.service_interval(occupied.occupancy_date) is None:
+        return ShiftOccupancyConflict.REQUIRES_REVIEW
+    return ShiftOccupancyConflict.BLOCKING
 
 
 def service_shift_may_overlap(service_date, service_time, occupied: StaffOccupancyFact) -> bool:

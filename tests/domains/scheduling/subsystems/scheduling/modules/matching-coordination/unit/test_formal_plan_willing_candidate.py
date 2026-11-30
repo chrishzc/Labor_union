@@ -447,10 +447,9 @@ def test_waiting_deposit_reservation_is_visible_but_does_not_block_single_recomm
     assert inquiry['complete_combinations']
     matching_plan_workflow._validate_current_availability('CASE-WAITING-DEPOSIT', segments, '2026-11-30', port, True)
 
-    facts['order']['actual_start_date'] = '2026-12-01'
     facts['schedule_rows'] = [{
         'case_no': 'THIRD-CASE', 'staff_id': 1, 'assignment_id': 2,
-        'work_date': '2026-12-10', 'service_time': service_time, 'actual_start_date': '2026-12-01',
+        'work_date': '2026-12-10', 'service_time': service_time, 'source_confirmed': True,
     }]
     with pytest.raises(matching_plan_workflow.MatchingPlanAvailabilityConflict) as caught:
         matching_plan_workflow._validate_current_availability('CASE-WAITING-DEPOSIT', segments, '2026-11-30', port, True)

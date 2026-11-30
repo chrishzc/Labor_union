@@ -6,9 +6,15 @@ Description: 讀取媒合可用性 fresh facts，遇到來源未備妥時 fail c
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterator, List
 
-from domains.scheduling.assignment_plan import StaffOccupancyFact, service_shift_may_overlap
+from domains.orders.terms import ServiceTimeTerms
+from domains.scheduling.assignment_plan import (
+    ShiftOccupancyConflict,
+    StaffOccupancyFact,
+    service_shift_may_overlap,
+    shift_occupancy_conflict,
+)
 from domains.scheduling.matching_communication import CandidateMatchingError, candidate_inquiry_period
 
 from domains.scheduling.staff_matching_preferences import (
@@ -186,6 +192,7 @@ def _search_availability(
         candidate_inquiry_period(planned_start, planned_end)
     if planned_start > planned_end:
         raise ValueError("planned_start_date cannot be after planned_end_date")
+    official_dates: tuple[date, ...] = ()
     if not inquiry and loaded_facts.get("confirmed_service_dates"):
         official_dates = tuple(
             _as_optional_date(row["service_date"], "confirmed_service_date")
@@ -250,25 +257,24 @@ def _search_availability(
 
     def span(first, last, terms=None):
         if terms:
-            return terms.service_interval(first)[0], terms.service_interval(last)[1]
+            start = terms.service_interval(first)
+            end = terms.service_interval(last)
+            if start and end:
+                return start[0], end[1]
         return None
-
-    def reservation(row):
-        return bool(row.get("case_no")) and not (order_row.get("actual_start_date") and row.get("actual_start_date"))
 
     for assignment in assignments:
         if assignment.get("case_no") != case_no:
             for item in _expand_assignment_days(assignment, planned_start, planned_end):
-                record({**item, "assignment_id": None, "reason_code": "historical_reservation" if assignment.get("owner_case_no") and reservation(assignment) else "assignment"}, assignment,
-                       span(_as_optional_date(assignment["assigned_start_date"], "assigned_start_date"), _as_optional_date(assignment["assigned_end_date"], "assigned_end_date")))
+                record({**item, "reason_code": "requires_review"}, assignment)
     wanted_time = order_row.get("service_time")
     for row in loaded_facts["schedule_rows"]:
-        if row.get("case_no") == case_no:
+        if row.get("case_no") == case_no and row.get("source_confirmed"):
             continue
-        for day, interval in _matching_shifts(row, "work_date", wanted_time, planned_start, planned_end):
-            reason = "historical_reservation" if reservation(row) else "schedule"
+        for day, interval, conflict in _matching_shifts(row, "work_date", wanted_time, planned_start, planned_end):
+            reason = "schedule" if conflict is ShiftOccupancyConflict.BLOCKING else "requires_review"
             record({
-                "assignment_id": row["assignment_id"] if wanted_time and row.get("service_time") else None,
+                "assignment_id": row["assignment_id"],
                 "staff_id": row["staff_id"],
                 "work_date": day.isoformat(),
                 "reason_code": reason,
@@ -276,13 +282,20 @@ def _search_availability(
             if include_occupancy_periods and interval is not None:
                 add_period(row["staff_id"], day.isoformat(), reason, *map(_format_shift_time, interval))
     for row in loaded_facts["legacy_schedule_rows"]:
-        assignment_schedule_days.append(
-            {
+        for day, _, _ in _matching_shifts(row, "work_date", wanted_time, planned_start, planned_end):
+            record({
                 "staff_id": row["staff_id"],
-                "work_date": _as_optional_date(row["work_date"], "staff_schedule.work_date").isoformat(),
-                "assignment_id": None,
-            }
-        )
+                "work_date": day.isoformat(),
+                "reason_code": "requires_review",
+            }, row)
+    if inquiry and include_assignment_dates and (wanted_time is None or wanted_time.service_interval(planned_start) is None):
+        for staff_id in candidate_staff_ids:
+            for offset in range((planned_end - planned_start).days + 1):
+                record({
+                    "staff_id": staff_id,
+                    "work_date": (planned_start + timedelta(days=offset)).isoformat(),
+                    "reason_code": "requires_review",
+                }, {})
     for row in loaded_facts["buffer_rows"]:
         assignment_schedule_days.append(
             {
@@ -301,7 +314,7 @@ def _search_availability(
             start = _as_optional_date(row["start_date"], "staff_unavailability.start_date")
             end = _as_optional_date(row["end_date"], "staff_unavailability.end_date") if row.get("end_date") is not None else None
             for block in blocks:
-                add_period(block["staff_id"], block["work_date"], "staff_unavailability",
+                add_period(block["staff_id"], block["work_date"], block["reason_code"],
                            start.isoformat(), end.isoformat() if end else "未定")
     for row in loaded_facts.get("historical_reservation_rows") or []:
         if row["case_no"] == case_no:
@@ -318,16 +331,15 @@ def _search_availability(
                 record({
                     "staff_id": fact.staff_id,
                     "work_date": day.isoformat(),
-                    "reason_code": "historical_reservation" if reservation(row) else "requires_review",
+                    "reason_code": "historical_reservation",
                 }, row, span(first, last, terms))
-                add_period(fact.staff_id, day.isoformat(), "historical_reservation" if reservation(row) else "requires_review",
-                           first.isoformat(), last.isoformat())
+                add_period(fact.staff_id, day.isoformat(), "historical_reservation", first.isoformat(), last.isoformat())
 
     active_lock_days = []
     for row in loaded_facts["active_lock_rows"] if include_waiting_deposit_locks else ():
         if row.get("case_no") == case_no or not row["active_marker"]:
             continue
-        for day, interval in _matching_shifts(row, "lock_date", wanted_time, planned_start, planned_end):
+        for day, interval, _ in _matching_shifts(row, "lock_date", wanted_time, planned_start, planned_end):
             active_lock_days.append({"staff_id": row["staff_id"], "lock_date": day.isoformat(), "active_marker": row["active_marker"]})
             evidence.setdefault((int(row["staff_id"]), day.isoformat(), "active_lock"), []).append({
                 "case_no": row.get("case_no"),
@@ -343,6 +355,11 @@ def _search_availability(
         )
     )
 
+    if official_dates:
+        demand_days = {day.isoformat() for day in official_dates}
+        assignment_schedule_days = [row for row in assignment_schedule_days if row["work_date"] in demand_days]
+        active_lock_days = [row for row in active_lock_days if row["lock_date"] in demand_days]
+
     required_service_dates = ()
     if include_candidate_options:
         required_service_dates = (
@@ -351,11 +368,7 @@ def _search_availability(
                 for offset in range((planned_end - planned_start).days + 1)
             )
             if inquiry
-            else _required_service_dates(
-                loaded_facts.get("confirmed_service_dates") or [],
-                planned_start,
-                planned_end,
-            )
+            else _required_service_dates(official_dates)
         )
     result = derive_segment_availability(
         planned_start_date=planned_start.isoformat(),
@@ -397,27 +410,35 @@ def _search_availability(
     }
 
 
-def _required_service_dates(confirmed_rows, planned_start, planned_end):
-    if confirmed_rows:
-        return tuple(_as_optional_date(row["service_date"], "confirmed_service_date") for row in confirmed_rows)
+def _required_service_dates(official_dates: tuple[date, ...]) -> tuple[date, ...]:
+    if official_dates:
+        return official_dates
     # A planned interval is not an exact service-date set: it can include fixed
     # rest days, holidays, and adjusted leave.  Treating every calendar day as
     # a formal service day would let matching create a plan that cannot conserve
     # ``orders.service_days`` through contract and assignment conversion.
-    del planned_start, planned_end
     raise ValueError("official_service_dates_incomplete")
 
 
-def _matching_shifts(row, date_field, wanted_time, first, last):
+def _matching_shifts(
+    row: dict[str, Any],
+    date_field: str,
+    wanted_time: ServiceTimeTerms | None,
+    first: date,
+    last: date,
+) -> Iterator[tuple[date, tuple[datetime, datetime] | None, ShiftOccupancyConflict]]:
     service_date = _as_optional_date(row[date_field], date_field)
     fact = StaffOccupancyFact(
-        int(row["staff_id"]), service_date, str(row.get("case_no") or "legacy_schedule"), row.get("service_time")
+        int(row["staff_id"]), service_date, str(row.get("case_no") or "legacy_schedule"),
+        None if row.get("service_hours_override") is not None else row.get("service_time"),
+        coordinated=row.get("service_hours_override") is not None,
+        source_confirmed=bool(row.get("source_confirmed")),
     )
     interval = fact.service_time.service_interval(service_date) if fact.service_time else None
     for offset in (-1, 0, 1):
         day = service_date + timedelta(days=offset)
-        if first <= day <= last and service_shift_may_overlap(day, wanted_time, fact):
-            yield day, interval
+        if first <= day <= last and (conflict := shift_occupancy_conflict(day, wanted_time, fact)) is not None:
+            yield day, interval, conflict
 
 
 def _format_shift_time(value: datetime) -> str:
@@ -436,16 +457,17 @@ def _expand_staff_unavailability_days(row, window_start, window_end, wanted_time
     block = StaffOccupancyFact(
         int(row["staff_id"]), block_start, "staff_unavailability", all_day=True, block_end=block_end,
     )
-    return [
-        {
-            "availability_block_id": int(row["id"]),
-            "staff_id": int(row["staff_id"]),
-            "work_date": (start + timedelta(days=offset)).isoformat(),
-            "reason_code": "staff_unavailability",
-        }
-        for offset in range((end - start).days + 1)
-        if service_shift_may_overlap(start + timedelta(days=offset), wanted_time, block)
-    ]
+    results = []
+    for offset in range((end - start).days + 1):
+        day = start + timedelta(days=offset)
+        conflict = shift_occupancy_conflict(day, wanted_time, block)
+        if conflict is None:
+            continue
+        result = {"staff_id": block.staff_id, "work_date": day.isoformat(), "reason_code": "requires_review"}
+        if conflict is ShiftOccupancyConflict.BLOCKING:
+            result.update(availability_block_id=int(row["id"]), reason_code="staff_unavailability")
+        results.append(result)
+    return results
 
 
 def _candidate_options(candidate_rows, staff_rows, required_service_dates, segment_drafts,

@@ -1078,12 +1078,23 @@ describe('SchedulingPage query-only presentation', () => {
     });
   });
 
-  it('跨月案件只在發生衝突的月份和需求日顯示衝突', async () => {
+  it.each([
+    {
+      title: '同一年度軸顯示三月和四月的需求、警示和衝突',
+      start: '2027-03-15', end: '2027-04-27', firstMonthEnd: '2027-03-31', secondMonthStart: '2027-04-01',
+      warning: '2027-03-18', firstConflict: '2027-03-20', secondConflict: '2027-04-10', crossYear: false,
+    },
+    {
+      title: '跨年案件分別顯示當年交集，切年沿用同一筆檔期結果',
+      start: '2027-12-20', end: '2028-01-10', firstMonthEnd: '2027-12-31', secondMonthStart: '2028-01-01',
+      warning: '2027-12-21', firstConflict: '2027-12-25', secondConflict: '2028-01-05', crossYear: true,
+    },
+  ])('$title', async ({ start, end, firstMonthEnd, secondMonthStart, warning, firstConflict, secondConflict, crossYear }) => {
     vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValue({
       items: [{
         case_no: '115000003', client_name: '跨月排查客戶', order_status: '洽談中',
-        staff_name: null, identity_status: 'verified', start_date: '2026-08-30',
-        end_date: '2026-09-03', actual_start_date: null, actual_end_date: null,
+        staff_name: null, identity_status: 'verified', start_date: start,
+        end_date: end, actual_start_date: null, actual_end_date: null,
         service_days: 5, total_employer_self_pay_payable: 2000,
       }],
       next_cursor: null,
@@ -1095,7 +1106,12 @@ describe('SchedulingPage query-only presentation', () => {
       range_start: query.rangeStart,
       range_end: query.rangeEnd,
     }));
-    vi.spyOn(schedulingEligibilityCollisionClient, 'query').mockImplementation(async (query) => ({
+    const impacts = [
+      { date: firstConflict, kind: 'official_schedule', severity: 'hard_block' },
+      { date: secondConflict, kind: 'official_schedule', severity: 'hard_block' },
+      { date: warning, kind: 'seven_day_buffer', severity: 'advisory' },
+    ] as const;
+    const eligibility = vi.spyOn(schedulingEligibilityCollisionClient, 'query').mockImplementation(async (query) => ({
       case_no: query.caseNo,
       case_status: '洽談中',
       as_of: query.asOf,
@@ -1104,30 +1120,30 @@ describe('SchedulingPage query-only presentation', () => {
       staff: [{
         staff_id: query.staffId,
         eligibility: 'eligible',
-        availability: query.staffId === 11 ? 'blocked' : 'available',
+        availability: query.staffId === 11 ? 'blocked' : 'requires_review',
         qualification_checks: [],
-        collisions: query.staffId === 11 ? [{
-          kind: 'assignment_interval',
-          severity: 'hard_block',
+        collisions: query.staffId === 11 ? impacts.map(({ date, kind, severity }, index) => ({
+          kind,
+          severity,
           staff_id: query.staffId,
           case_no: 'OTHER-CASE',
           assignment_id: 99,
-          source_id: 99,
-          collision_date: '2026-09-02',
-          start_date: '2026-09-02',
-          end_date: '2026-09-02',
+          source_id: index + 99,
+          collision_date: date,
+          start_date: date,
+          end_date: date,
           owner: 'Scheduling',
-          source_identity: 'assignment-99',
-          detail: '跨月後段撞期',
-        }] : [],
+          source_identity: `assignment-${index + 99}`,
+          detail: severity === 'advisory' ? '七天緩衝' : '重疊時段 13:00–17:00',
+        })) : [],
         coverage: {
-          start_date: '2026-08-30',
-          end_date: '2026-09-03',
+          start_date: start,
+          end_date: end,
           required_day_count: 5,
-          available_day_count: query.staffId === 11 ? 4 : 5,
-          missing_dates: query.staffId === 11 ? ['2026-09-02'] : [],
+          available_day_count: query.staffId === 11 ? 3 : 5,
+          missing_dates: query.staffId === 11 ? [firstConflict, secondConflict] : [],
           review_dates: [],
-          status: query.staffId === 11 ? 'incomplete' : 'complete',
+          status: query.staffId === 11 ? 'incomplete' : 'requires_review',
         },
         partial_data: [],
       }],
@@ -1141,22 +1157,27 @@ describe('SchedulingPage query-only presentation', () => {
       target: { value: '115000003' },
     });
 
-    const staffSpan = (staffId: number, selector: string) => document.querySelector(
-      `[data-staff-id="${staffId}"] ${selector}`,
-    );
+    const spansFor = (selector: string) => [...document.querySelectorAll(`[data-staff-id="11"] ${selector}`)];
+    const demandRanges = () => spansFor('.span-case-demand').map(span => [span.getAttribute('data-start-date'), span.getAttribute('data-end-date')]);
+    const redDates = () => spansFor('.span-case-impact.span-conflict').map(span => span.getAttribute('data-start-date'));
+    const yellowDates = () => spansFor('.span-case-impact.span-deposit-conflict').map(span => span.getAttribute('data-start-date'));
     await waitFor(() => expect(document.querySelector('[data-staff-id="11"]')).toHaveAttribute('data-case-outcome', 'hard_conflict'));
-    expect(document.querySelector('[data-staff-id="11"]')).toHaveAttribute('data-case-start-day', '30');
-    expect(document.querySelector('[data-staff-id="11"]')).toHaveAttribute('data-case-end-day', '31');
-    expect(staffSpan(11, '.span-conflict')).toBeNull();
-    expect(staffSpan(11, '.span-free')).toHaveAttribute('data-start-day', '30');
-    expect(staffSpan(12, '.span-free')).toHaveAttribute('data-start-day', '30');
-    expect(staffSpan(12, '.span-free')).toHaveAttribute('data-end-day', '31');
-
-    fireEvent.click(screen.getByRole('button', { name: '查看下個月' }));
-    await waitFor(() => expect(staffSpan(11, '.span-conflict')).toHaveAttribute('data-start-day', '2'));
-    expect(staffSpan(11, '.span-conflict')).toHaveAttribute('data-end-day', '2');
-    expect(staffSpan(12, '.span-free')).toHaveAttribute('data-start-day', '1');
-    expect(staffSpan(12, '.span-free')).toHaveAttribute('data-end-day', '3');
+    expect(document.querySelector('[data-staff-id="12"]')).toHaveTextContent('整段檔期待核對');
+    expect(document.querySelector('[data-staff-id="12"] .span-case-impact')).toBeNull();
+    expect(demandRanges()).toEqual(crossYear ? [[start, firstMonthEnd]] : [[start, firstMonthEnd], [secondMonthStart, end]]);
+    expect(redDates()).toEqual(crossYear ? [firstConflict] : [firstConflict, secondConflict]);
+    expect(yellowDates()).toEqual([warning]);
+    expect(spansFor('.span-case-impact.span-deposit-conflict')[0]).toHaveAttribute('title', expect.stringContaining(`7 天排班緩衝期`));
+    for (const span of spansFor('.span-case-demand')) expect(span).toHaveAttribute('title', expect.stringContaining(`${start} ～ ${end}`));
+    expect(vi.mocked(schedulingCurrentClient.queryCurrentCalendar).mock.calls.some(([query]) => query.rangeStart === secondMonthStart)).toBe(false);
+    const eligibilityCalls = eligibility.mock.calls.length;
+    if (crossYear) {
+      fireEvent.click(screen.getByRole('button', { name: '查看下一年' }));
+      await waitFor(() => expect(demandRanges()).toEqual([[secondMonthStart, end]]));
+      expect(redDates()).toEqual([secondConflict]);
+      expect(yellowDates()).toEqual([]);
+      expect(eligibility).toHaveBeenCalledTimes(eligibilityCalls);
+    }
   });
 
   it('refreshes the changed staff calendar and case checks after availability changes', async () => {
