@@ -4,7 +4,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Any, NoReturn
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from domains.client_finance.obligation_planning import ClientChargeDay
 from domains.orders.lifecycle import OrderLifecycleStatus
@@ -118,9 +118,14 @@ def query_current_case_financial_days_batch(
     unknown. No-generation fallback uses the original pricing resolver.
     Historical actual-service facts remain outside this acquisition.
     """
-    if isinstance(case_nos, (str, bytes)):
-        raise ValueError("current_financial_days_case_ids_invalid")
-    cases = _case_ids.validate_python(tuple(case_nos), strict=True)
+    try:
+        cases = _case_ids.validate_python(
+            case_nos if isinstance(case_nos, (str, bytes)) else tuple(case_nos), strict=True,
+        )
+    except ValidationError as error:
+        if any(detail["type"] == "tuple_type" for detail in error.errors()):
+            raise ValueError("current_financial_days_case_ids_invalid") from error
+        raise
     if len(cases) > MAX_CASES:
         raise ValueError("current_financial_days_batch_too_large")
     if any(not value.strip() or value != value.strip() or len(value) > 50 for value in cases):
@@ -220,7 +225,11 @@ def query_current_case_financial_days_batch(
         schedules = tuple(row for row in generation.schedules if row["effective_marker"] == 1)
         assignments = tuple(row for row in generation.assignments if row["status"] not in ("cancelled", "replaced"))
 
-        def financial_days() -> FinancialDateRows:
+        def financial_days(
+            *, order: _Order = order, generation_id: int = generation_id,
+            assignments: FinancialDateRows = assignments, schedules: FinancialDateRows = schedules,
+            case_no: str = case_no,
+        ) -> FinancialDateRows:
             service_days = order.service_days
             assert service_days is not None
             financial = _resolve_payroll_service_dates(source, generation_id, assignments, service_days)
@@ -255,7 +264,7 @@ def query_current_case_financial_days_batch(
                 order.model_dump(), {"id": generation_id}, schedules,
                 allow_planned=shortening[case_no] is None,
                 committed_days=unavailable_fallback, confirmed_dates=unavailable_fallback,
-                holiday_excluded=lambda: bool(order.precision_restarted), financial_days=financial_days,
+                holiday_excluded=lambda order=order: bool(order.precision_restarted), financial_days=financial_days,
             )
             if shortening[case_no] is not None and not valid_service_shortening_charge_days(order.model_dump(), days):
                 raise _SourceUnavailable("shortening_actual_service_dates_required")
@@ -383,7 +392,8 @@ def _load_no_generation_sources(
         try:
             days = _resolve_client_pricing_charge_days(
                 order.model_dump(), None, (), allow_planned=True,
-                committed_days=lambda: committed[case_no], confirmed_dates=lambda: confirmed[case_no],
+                committed_days=lambda case_no=case_no: committed[case_no],
+                confirmed_dates=lambda case_no=case_no: confirmed[case_no],
                 holiday_excluded=lambda: False, financial_days=unavailable_financial_days,
             )
         except (ValueError, TypeError, KeyError, OverflowError):
