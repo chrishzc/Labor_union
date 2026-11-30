@@ -115,6 +115,10 @@ jobs:
           export DB_USER="$LABOR_UNION_TEST_MYSQL_USER" DB_PASSWORD="$LABOR_UNION_TEST_MYSQL_PASSWORD"
           python -m pytest -vv tests/domains/orders/subsystems/orders/integration/test_order_auto_completion_persistent_mysql_e2e.py::test_auto_completion_worker_creates_one_formal_payable_without_bank_rematch
           python -m pytest -vv tests/domains/orders/subsystems/orders/integration/test_order_auto_completion_persistent_mysql_e2e.py::test_competing_payroll_backfills_create_one_payable_without_replaying_completion
+          python -m pytest -vv \
+            tests/domains/orders/subsystems/orders/integration/test_order_auto_completion_persistent_mysql_e2e.py::test_auto_completion_rolls_back_with_specific_payroll_reason \
+            tests/domains/orders/subsystems/orders/integration/test_order_auto_completion_persistent_mysql_e2e.py::test_completed_payroll_retry_reports_original_creation_after_queue_failure \
+            tests/domains/orders/subsystems/orders/integration/test_order_auto_completion_persistent_mysql_e2e.py::test_completed_payroll_retry_reads_legacy_receipt_and_its_creation_events
           python -m pytest -vv tests/domains/orders/subsystems/orders/modules/historical-adoption/integration/test_wp80_disposable_mysql_e2e.py::test_rollover_creates_undated_payroll_and_preserves_unknown_funding_reason
       - name: Verify refunds from confirmed service shortening
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}

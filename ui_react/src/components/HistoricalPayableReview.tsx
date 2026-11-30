@@ -157,7 +157,7 @@ function HistoricalPayableSync({ item, onSaved, recheckRequired, onRecheckRequir
 
   return <section className="case-accounting-card" aria-label="歷史月嫂款查核">
     <h3>{item.recipient_name ?? '月嫂待確認'} · 應付清冊查核</h3>
-    {!recheckMode && <p>{item.reason}</p>}
+    {!recheckMode && messages.length === 0 && <p>{item.reason}</p>}
     {recheckMode
       ? <button type="button" className="finance-btn-secondary" disabled={busy} onClick={() => void recheck()}>
         {busy ? '查核中…' : '重新查核'}

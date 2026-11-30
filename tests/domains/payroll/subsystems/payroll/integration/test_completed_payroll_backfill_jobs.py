@@ -97,12 +97,13 @@ def test_registered_backfill_handler_commits_owner_readback_and_records_missing_
     command = build_completed_backfill_command(UUID(int=467), "CASE-001")
     monkeypatch.setattr(mysql_adapter, "get_connection", lambda: connection)
 
-    def synchronize(active_connection, case_no, *, actor, key, correlation_id):
+    def synchronize(active_connection, case_no, *, actor, key, correlation_id, record_durable_result):
         assert active_connection is connection
         assert connection.events == ["begin"]
         assert case_no == "CASE-001"
         assert actor.actor_id == command.submitted_by
         assert key.value == correlation_id.value == command.command_identity
+        assert record_durable_result is True
         connection.events.append("owner")
         return CompletedPayrollBackfillResult("skipped", reason="payroll_backfill_source_unavailable")
 
