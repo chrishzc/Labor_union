@@ -32,13 +32,11 @@ async function queryReceiptScope(caseNo:string,signal?:AbortSignal,requiredIdent
   return {facts,remaining:caseReceivableBalance(facts,accounting,requiredIdentities)};
 }
 
-const missingRefundAccountMessage='報名資料缺少客戶退款帳戶，本次未核銷。請先補齊退款帳戶資料，再回本案核對。';
 function receiptFailureMessage(failure: unknown): string | undefined {
   if (!(failure instanceof ApiHttpError)) return undefined;
   return ({
     bank_transaction_date_missing:'原銀行流水缺少交易日，無法核銷客戶入款，請先查核來源資料。',
     bank_currency_not_twd:'原銀行流水幣別不是新臺幣，無法核銷客戶入款，請先查核來源資料。',
-    client_refund_recipient_snapshot_missing:missingRefundAccountMessage,
     bank_fact_not_eligible:'原銀行來源未通過核銷資格，未留存更具體的阻擋原因。',
   } as Record<string,string>)[failure.code];
 }

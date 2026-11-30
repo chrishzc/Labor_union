@@ -152,10 +152,6 @@ class MySqlClientReceiptReconciliationRepository:
             row = cursor.fetchone()
         return None if row is None else _stored_receipt(row)
 
-    def validate_overage_refund_recipient(self, case_no: str) -> None:
-        with _mysql_cursor(self._connection) as cursor:
-            _load_refund_recipient_account(cursor, case_no, require_complete=True)
-
     # Kept cohesive so each immutable entry claims its source bank row.
     def append_ledger_entries(self, candidate) -> None:
         request = self._require_request()
@@ -290,7 +286,8 @@ class MySqlClientReceiptReconciliationRepository:
                 ),
             )
             _insert_refund_recipient_snapshot(
-                cursor, refund_identity, request.selection.case_no, "receipt_overage"
+                cursor, refund_identity, request.selection.case_no, "receipt_overage",
+                require_complete=False,
             )
             cursor.execute(
                 _OVERAGE_DISPOSITION_INSERT_SQL,

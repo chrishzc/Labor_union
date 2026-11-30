@@ -47,7 +47,6 @@ class ClientReconciliationError(Exception):
 
 class ClientReconciliationRepository(Protocol):
     def load(self, selection: ReconciliationSelection, *, for_update: bool) -> ClientReconciliationFacts: ...
-    def validate_overage_refund_recipient(self, case_no: str) -> None: ...
     def find_receipt(self, key: IdempotencyKey) -> StoredClientReconciliationReceipt | None: ...
     def append_ledger_entries(self, candidate: ClientReconciliationCandidate) -> None: ...
     def append_allocations(self, candidate: ClientReconciliationCandidate) -> None: ...
@@ -60,12 +59,7 @@ class ClientReconciliationRepository(Protocol):
 class ClientReconciliationWorkflow:
     def __init__(self, repository: ClientReconciliationRepository, unit_of_work_factory: Callable[[], object]): self._repository=repository; self._unit_of_work_factory=unit_of_work_factory
     def preview(self, selection: ReconciliationSelection) -> ClientReconciliationPreview:
-        return self._preview(selection, self._repository.load(selection, for_update=False))
-    def _preview(self, selection, facts):
-        preview = _preview(selection, facts)
-        if preview.candidate.status is ReconciliationStatus.OVERAGE:
-            self._repository.validate_overage_refund_recipient(selection.case_no)
-        return preview
+        return _preview(selection, self._repository.load(selection, for_update=False))
     def apply(self, request: ClientReconciliationApplyRequest) -> ClientReconciliationReceipt:
         command = _command(request)
         with self._unit_of_work_factory() as unit:
@@ -75,7 +69,7 @@ class ClientReconciliationWorkflow:
                 return replay.receipt
             facts=self._repository.load(request.selection, for_update=True)
             if facts.account_version != request.expected_account_version.value:raise _error(request.correlation_id, ErrorCategory.CONFLICT, CLIENT_FINANCE_CANDIDATE_STALE, current=facts.account_version)
-            try:preview=self._preview(request.selection, facts)
+            try:preview=_preview(request.selection, facts)
             except ValueError as error:
                 if str(error)=="invalid_client_receipt_facts":raise _error(request.correlation_id, ErrorCategory.CONFLICT, CLIENT_FINANCE_CANDIDATE_STALE, current=facts.account_version) from None
                 raise
@@ -101,7 +95,7 @@ class ClientReconciliationWorkflow:
                 self._repository.append_anomaly_intent(preview.candidate)
             self._repository.save_receipt(request.idempotency_key, StoredClientReconciliationReceipt(command, receipt)); unit.commit(); return receipt
 
-def _preview(selection, facts):
+def _preview(selection: ReconciliationSelection, facts: ClientReconciliationFacts) -> ClientReconciliationPreview:
     _facts(selection, facts); candidate=build_reconciliation_candidate(facts.bank_facts, facts.obligations,allow_overage_disposition=selection.allow_overage_disposition,allow_partial_receipt=selection.allow_partial_receipt)
     return ClientReconciliationPreview(candidate, facts.account_version, fingerprint_payload({"selection":_selection(selection), "account_version":facts.account_version, "candidate":candidate.settlement_identity.value}))
 def _receipt(request, preview):
