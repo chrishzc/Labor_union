@@ -19,13 +19,15 @@ def load_case_obligation_balances(
     repository: MySqlClientSubsidyCoverageReceipts,
     case_no: str,
     obligations: tuple[ObligationBalanceFacts, ...],
+    *,
+    lock: bool = False,
 ) -> tuple[ObligationBalance, ...] | BalanceReconciliationNeeded:
     """Caller owns a consistent case snapshot (or case lock for writes)."""
     receipts: list[VerifiedCoverageReceipt] = []
     after_key = None
     try:
         while True:
-            page = repository.list_for_case(case_no, after_key=after_key, limit=100)
+            page = repository.list_for_case(case_no, after_key=after_key, limit=100, lock=lock)
             for receipt in page.receipts:
                 payload = receipt.payload
                 receipts.append(VerifiedCoverageReceipt(

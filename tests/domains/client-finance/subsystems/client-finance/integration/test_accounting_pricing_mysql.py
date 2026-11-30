@@ -2911,3 +2911,135 @@ def test_historical_accounting_subsidy_coverage_receipts_keep_exact_lineage_and_
         assert MySqlClientSubsidyCoverageReceipts(second_connection).list_for_case(case_no).receipts == ()
     finally:
         second_connection.close()
+
+
+def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_compensation(database):
+    from dataclasses import replace
+
+    from infrastructure.mysql.client_subsidy_coverage_receipt_repository import (
+        CoverageReceiptPayload,
+        CoverageReceiptReversal,
+        CoverageReceiptTarget,
+        MySqlClientSubsidyCoverageReceipts,
+        SubsidyCoverageReceiptConflict,
+    )
+    from infrastructure.mysql.client_subsidy_obligation_writer import (
+        PreparedCoverageTarget,
+        PreparedCoverageWrite,
+        VerifiedCoverageSource,
+        apply_subsidy_obligation_balance,
+    )
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+
+    case_no = "coverage-balance-" + uuid4().hex[:12]
+    seed_historical_accounting_case(case_no, "補助市民", 160, 40)
+    identity = case_no + ":coverage:first"
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            _historical_original_obligation(cursor, case_no, identity, amount=12000,
+                                           original_amount=48000, obligation_type="first")
+            cursor.execute("SELECT current_event_id FROM client_obligations WHERE obligation_identity=%s", (identity,))
+            event_id = cursor.fetchone()["current_event_id"]
+            cursor.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,credit,"
+                           "direction,bank_references,warnings,raw_payload,classification_type) "
+                           "VALUES(%s,'sinopac','2025-12-20',36000,'incoming','{}','[]','{}','client_receipt')",
+                           (uuid4().hex + uuid4().hex,))
+            bank = cursor.lastrowid
+            cursor.execute("INSERT INTO client_ledger_entries(case_no,finance_import_row_id,entry_type,amount_ntd,"
+                           "occurred_on,reconciliation_reference,idempotency_key,actor,reason) "
+                           "VALUES(%s,%s,'receipt',36000,'2025-12-20',%s,%s,'synthetic','original receipt')",
+                           (case_no, bank, case_no + ":ref", case_no + ":cash"))
+            cursor.execute("INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,"
+                           "amount_ntd,allocation_ordinal) VALUES(%s,%s,36000,1)", (cursor.lastrowid, identity))
+        connection.commit()
+
+        def snapshot():
+            observed = mysql_adapter.get_connection()
+            try:
+                with observed.cursor() as cursor:
+                    def select(sql):
+                        cursor.execute(sql, (case_no,))
+                        return cursor.fetchall()
+
+                    return (
+                        select("SELECT amount_due_ntd,status,due_date,current_event_id,projection_version "
+                               "FROM client_obligations WHERE case_no=%s AND obligation_type='first'")[0],
+                        select("SELECT id,entry_type,amount_ntd,occurred_on FROM client_ledger_entries "
+                               "WHERE case_no=%s ORDER BY id"),
+                        select("SELECT id,after_amount_ntd,after_due_date FROM client_obligation_events "
+                               "WHERE case_no=%s ORDER BY id"),
+                        select("SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s")[0],
+                        MySqlClientSubsidyCoverageReceipts(observed).list_for_case(case_no).receipts,
+                        select("SELECT a.* FROM staff_transfer_allocations a JOIN staff_monthly_settlement_details d ON d.id=a.settlement_detail_id WHERE d.case_no=%s ORDER BY a.id"),
+                    )
+            finally:
+                observed.close()
+
+        source = VerifiedCoverageSource(case_no, 123, 456, 12000, "gross")
+        payload = CoverageReceiptPayload(case_no, 123, 456, (CoverageReceiptTarget(identity, 12000),),
+                                         "synthetic", "verified exact test allocation")
+        target = PreparedCoverageTarget(identity, 48000, 36000, 0, 12000, event_id)
+        command = PreparedCoverageWrite(payload, source, 0, "a" * 64, (target,))
+        original = snapshot()
+
+        invalids = [
+            (replace(command, expected_account_version=1), "subsidy_coverage_account_stale"),
+            (replace(command, source=replace(source, case_no="other")), "subsidy_coverage_source_mismatch"),
+            (replace(command, targets=(replace(target, nominal_ntd=12000),)),
+             "subsidy_coverage_obligation_facts_changed"),
+            (replace(command,
+                     receipt=replace(payload, targets=(CoverageReceiptTarget(identity, 12001),)),
+                     source=replace(source, covered_ntd=12001)), "subsidy_coverage_exceeds_balance"),
+        ]
+        for invalid, error in invalids:
+            with pytest.raises(SubsidyCoverageReceiptConflict, match=error), MySqlUnitOfWork(connection):
+                apply_subsidy_obligation_balance(connection, invalid)
+            assert snapshot() == original
+
+        with pytest.raises(RuntimeError, match="injected_after_balance_write"), MySqlUnitOfWork(connection):
+            apply_subsidy_obligation_balance(connection, command)
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT amount_due_ntd FROM client_obligations WHERE obligation_identity=%s", (identity,))
+                assert cursor.fetchone()["amount_due_ntd"] == 0
+            assert MySqlClientSubsidyCoverageReceipts(connection).load(case_no, 123) is not None
+            raise RuntimeError("injected_after_balance_write")
+        assert snapshot() == original
+
+        with MySqlUnitOfWork(connection) as uow:
+            applied = apply_subsidy_obligation_balance(connection, command)
+            uow.commit()
+        applied_state = snapshot()
+        assert applied_state[0] == {**original[0], "amount_due_ntd": 0, "status": "settled", "projection_version": 1}
+        assert [row["amount_ntd"] for row in applied_state[1]] == [36000]
+        assert next(row for row in applied_state[2] if row["id"] == event_id)["after_amount_ntd"] == 48000
+        assert applied_state[3]["aggregate_version"] == 1
+        assert applied_state[4] == (applied,)
+        assert applied_state[5] == original[5]
+
+        reversal_id = "synthetic:staff-payout-reversal:1"
+        reversal = replace(payload, reversal=CoverageReceiptReversal(applied.id, reversal_id),
+                           reason="verified reversal")
+        undo = PreparedCoverageWrite(reversal, replace(source, reversal_event_identity=reversal_id),
+                                    1, "b" * 64, (replace(target, remaining_ntd=0),))
+        wrong_undo = replace(undo, receipt=replace(reversal, reversal=CoverageReceiptReversal(applied.id + 1, reversal_id)))
+        with pytest.raises(SubsidyCoverageReceiptConflict, match="subsidy_coverage_reversal_lineage_mismatch"), MySqlUnitOfWork(connection):
+            apply_subsidy_obligation_balance(connection, wrong_undo)
+        assert snapshot() == applied_state
+        with MySqlUnitOfWork(connection) as uow:
+            compensated = apply_subsidy_obligation_balance(connection, undo)
+            uow.commit()
+        compensated_state = snapshot()
+        assert compensated_state[0] == {**original[0], "projection_version": 2}
+        assert compensated_state[1:3] == original[1:3]
+        assert compensated_state[3]["aggregate_version"] == 2
+        assert compensated_state[4] == (applied, compensated)
+        assert compensated_state[5] == original[5]
+
+        with MySqlUnitOfWork(connection) as uow:
+            assert apply_subsidy_obligation_balance(connection, command) == applied
+            assert apply_subsidy_obligation_balance(connection, undo) == compensated
+            uow.commit()
+        assert snapshot() == compensated_state
+    finally:
+        connection.close()

@@ -137,7 +137,7 @@ class MySqlClientSubsidyCoverageReceipts:
         return receipt
 
     def list_for_case(self, case_no: str, *, after_key: str | None = None,
-                      limit: int = 100) -> CoverageReceiptPage:
+                      limit: int = 100, lock: bool = False) -> CoverageReceiptPage:
         prefix = _prefix(case_no)
         if type(limit) is not int or not 1 <= limit <= 100:
             raise SubsidyCoverageReceiptConflict("invalid_subsidy_coverage_page")
@@ -151,13 +151,13 @@ class MySqlClientSubsidyCoverageReceipts:
         with self._connection.cursor() as cursor:
             cursor.execute(
                 _SELECT + _INDEX + "WHERE idempotency_key LIKE %s AND idempotency_key>%s "
-                "ORDER BY idempotency_key LIMIT %s", (prefix + "%", after_key or prefix, limit + 1),
+                "ORDER BY idempotency_key LIMIT %s" + (" FOR UPDATE" if lock else ""), (prefix + "%", after_key or prefix, limit + 1),
             )
             rows = cursor.fetchall()
         decoded = tuple(_decode(row, case_no) for row in rows)
         for receipt in decoded[:limit]:
             if receipt.payload.reversal is not None:
-                self._verify_lineage(receipt.payload, lock=False)
+                self._verify_lineage(receipt.payload, lock=lock)
         page = decoded[:limit]
         return CoverageReceiptPage(page, page[-1].idempotency_key if len(decoded) > limit else None)
 
