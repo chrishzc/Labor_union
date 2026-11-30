@@ -824,3 +824,56 @@ def test_partial_completed_correction_replays_once_and_rejects_stale_without_wri
     with pytest.raises(ValueError, match="historical_attribution_idempotency_conflict"):
         workflow.apply_attribution(intent, fingerprint_payload({"test": "different-preview"}), **kwargs)
     assert repository.writes == 1
+
+
+def test_persist_applies_day_count_repricing_once_and_skips_when_financial_plan_passed(monkeypatch):
+    from infrastructure.mysql import pricing_configuration_repository
+    from subsystems.client_finance.pricing_configuration import HistoricalAmountUpdate
+
+    class RecordingCursor:
+        lastrowid = 55
+
+        def __init__(self):
+            self.writes = []
+
+        def execute(self, statement, parameters):
+            self.writes.append((statement, parameters))
+
+        executemany = execute
+
+        def close(self):
+            pass
+
+    calls = []
+
+    def fake_repricing(connection, plan, actor, reason, key):
+        calls.append((plan.case_no, actor, reason, key))
+
+    monkeypatch.setattr(pricing_configuration_repository, "persist_historical_repricing", fake_repricing)
+    candidate, request = _candidate_and_request()
+    plan = HistoricalRepricingPlan(
+        "CASE-19", 2, 4,
+        (HistoricalAmountUpdate("obl:1", 8400, 8400, 12000, 12000, "automatic"),),
+        (HistoricalAmountUpdate("staff:1", 8400, 8400, 12000, 12000, "automatic"),),
+        pending=("sample_pending",),
+    )
+    connection = _LoadConnection()
+    connection.cursor_instance = RecordingCursor()
+    receipt = MySqlHistoricalServiceAccountingRepository(connection).persist(
+        request, replace(candidate, volume_repricing=plan),
+    )
+    assert calls == [("CASE-19", "operator", "確認舊系統實際服務天數", "historical-days:19:revision:1")]
+    assert receipt.resulting_client_finance_version == 3
+    assert receipt.resulting_payroll_version == 5
+    assert receipt.accounting_pending == ("sample_pending",)
+    snapshot = json.loads(connection.cursor_instance.writes[0][1][-1])
+    assert snapshot["accounting_pending"] == ["sample_pending"]
+    assert "financial_correction" in snapshot
+
+    calls.clear()
+    attribution_receipt = MySqlHistoricalServiceAccountingRepository(connection).persist(
+        request, replace(candidate, volume_repricing=plan), financial_plan=plan,
+    )
+    assert calls == []
+    assert attribution_receipt.resulting_client_finance_version == 2
+    assert attribution_receipt.resulting_payroll_version == 4

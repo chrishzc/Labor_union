@@ -186,6 +186,9 @@ class HistoricalServiceAccountingPreviewView(BaseModel):
     client_subsidy_hours: float
     client_self_pay_service_hours: float
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    client_delta_ntd: int | None = None
+    subsidy_delta_ntd: int | None = None
+    accounting_pending: list[str] = Field(default_factory=list)
 
 
 class HistoricalServiceAccountingReceiptView(BaseModel):
@@ -200,6 +203,7 @@ class HistoricalServiceAccountingReceiptView(BaseModel):
     staff_obligation_amount_ntd: int
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     replayed: bool
+    accounting_pending: list[str] = Field(default_factory=list)
 
 
 class HistoricalPrecisionRestartPreviewBody(BaseModel):

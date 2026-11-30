@@ -149,18 +149,15 @@ def test_historical_shortened_service_saves_comparison_without_overwriting_origi
     assert receipt.total_actual_service_days==20
     assert receipt.client_obligation_amount_ntd==48000
     assert receipt.staff_obligation_amount_ntd==48000
+    assert receipt.resulting_client_finance_version==preview.facts.client_finance_version+1
+    assert receipt.resulting_payroll_version==preview.facts.payroll_version+1
     assert _scenario['cash_snapshot'](connection,case)==before
-    assert workflow.apply(request).total_actual_service_days==20
-    # Historical day revisions are comparison facts; use the existing explicit
-    # owner correction, then reconcile the already-imported source.
-    client=ClientDifferenceApplication(MySqlClientDifferenceRepository(connection),lambda:MySqlUnitOfWork(connection))
-    command=ClientDifferenceCommand(case.case_no,case.client_obligation,'manual_amount',48000,'依確認二十天更正原期款',client.query(case.case_no).version,case.case_no+'-client-correct','synthetic')
-    client.apply(command)
-    assert client.apply(command).version==command.expected_version+1
-    payroll=PayrollAmountApplication(MySqlPayrollAmountRepository(connection),lambda:MySqlUnitOfWork(connection))
-    staff_command=PayrollAmountCommand(case.case_no,case.staff_obligation,'manual_amount',48000,'依確認二十天更正原應付',payroll.query(case.case_no).version,case.case_no+'-staff-correct','synthetic')
-    payroll.apply(staff_command)
-    assert payroll.apply(staff_command).version==staff_command.expected_version+1
+    replay=workflow.apply(request)
+    assert replay.replayed is True
+    assert replay.total_actual_service_days==20
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT amount_due_ntd,status FROM client_obligations WHERE obligation_identity=%s",(case.client_obligation,))
+        assert cursor.fetchone()=={'amount_due_ntd':24000,'status':'open'}
     assert_payroll_expected(connection,case,48000)
     assert_original_cash_preserved(connection,case,before)
     reconcile_original_source(connection,case)
@@ -288,7 +285,7 @@ def test_historical_floor_fee_is_read_back_as_deposit(
     bank_amount = 1000 if has_original_deposit else 1500
     case = _scenario['create_historical_scenario'](
         connection, original_case if has_original_deposit else new_case,
-        paid=72000 if has_original_deposit else 0, waiting=bank_amount,
+        paid=48000 if has_original_deposit else 0, waiting=bank_amount,
         client_stage='deposit' if has_original_deposit else 'first',
     )
     if has_original_deposit:
@@ -485,3 +482,224 @@ def test_historical_direct_arrangement_preserves_money_and_original_bank_candida
     assert _scenario['cash_snapshot'](connection, case) == reconciled_cash
     assert bank_candidate(connection, case)['status'] == 'posted'
     assert_payroll_expected(connection, case, 72000)
+
+
+def _create_two_stage_historical_case(connection, case_no: str, *, deposit_ntd: int = 6000, first_ntd: int = 12000, paid_first: int = 0):
+    case = _scenario['create_historical_scenario'](connection, case_no, paid=0, waiting=0, client_stage='first')
+    with connection.cursor() as cursor:
+        cursor.execute("UPDATE orders SET service_days=30,service_hours_per_day=2,floor_fee=0 WHERE case_no=%s", (case_no,))
+        cursor.execute(
+            "INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,event_type,"
+            "before_amount_ntd,after_amount_ntd,after_due_date,source_event_identity,expected_account_version,"
+            "idempotency_key,actor,reason) VALUES(%s,%s,'first','receivable_from_client','adjusted',%s,%s,"
+            "'2025-02-15',%s,1,%s,'synthetic','調整第一期測試金額')",
+            (case.client_obligation, case_no, case.original_expected, first_ntd, f'{case_no}-first-adj', f'{case_no}-first-adj'),
+        )
+        cursor.execute(
+            "UPDATE client_obligations SET amount_due_ntd=%s,status='open',current_event_id=%s,projection_version=2 WHERE obligation_identity=%s",
+            (first_ntd, cursor.lastrowid, case.client_obligation),
+        )
+        deposit_id = f'client-obligation:{case_no}:deposit'
+        cursor.execute(
+            "INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,event_type,"
+            "before_amount_ntd,after_amount_ntd,after_due_date,source_event_identity,expected_account_version,"
+            "idempotency_key,actor,reason) VALUES(%s,%s,'deposit','receivable_from_client','established',0,%s,"
+            "'2025-01-01',%s,2,%s,'synthetic','原訂金證據')",
+            (deposit_id, case_no, deposit_ntd, f'{case_no}-deposit-src', f'{case_no}-deposit-src'),
+        )
+        cursor.execute(
+            "INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,amount_due_ntd,"
+            "due_date,status,current_event_id,projection_version) VALUES(%s,%s,'deposit','receivable_from_client',%s,"
+            "'2025-01-01','open',%s,3)",
+            (deposit_id, case_no, deposit_ntd, cursor.lastrowid),
+        )
+        cursor.execute("UPDATE client_finance_accounts SET aggregate_version=3 WHERE case_no=%s", (case_no,))
+    connection.commit()
+    if paid_first:
+        from subsystems.finance_import.case_manual_supplement import CaseManualSupplementService
+        from infrastructure.mysql.case_manual_supplement_repository import MySqlCaseManualSupplementRepository
+        service = CaseManualSupplementService(MySqlCaseManualSupplementRepository(connection))
+        with MySqlUnitOfWork(connection) as unit:
+            service.execute(
+                case_no, 'sinopac', 'client_receipt', case.client_obligation, paid_first, '2025-02-15',
+                '合成原第一期收款', case_no + '-first-paid', 'synthetic',
+                settlement_mode='exact' if paid_first == first_ntd else 'partial',
+            )
+            unit.commit()
+    return case, f'client-obligation:{case_no}:deposit'
+
+
+def test_historical_day_count_syncs_multi_stage_obligations_and_reconciliation(scenarios):
+    connection, _ = scenarios
+    case_no = '115990021'
+    case, deposit_id = _create_two_stage_historical_case(connection, case_no)
+    workflow = HistoricalServiceAccountingWorkflow(
+        MySqlHistoricalServiceAccountingRepository(connection), lambda: MySqlUnitOfWork(connection),
+    )
+    intent = ConfirmHistoricalServiceDaysIntent(
+        case_no, (HistoricalActualServiceDaysInput(f'assignment:{case.assignment_id}', case.staff_id, 24),),
+    )
+    preview = workflow.preview(intent)
+    assert preview.volume_repricing is not None
+    assert preview.volume_repricing.client_delta == -3600
+    receipt = workflow.apply(ApplyHistoricalServiceAccounting(
+        intent, preview.facts.lifecycle_version, preview.facts.historical_day_revision,
+        preview.facts.client_finance_version, preview.facts.payroll_version, preview.fingerprint,
+        IdempotencyKey(case_no + '-24d'), ActorContext('synthetic'), '更正實際天數為24天',
+        CorrelationId(case_no + '-24d'),
+    ))
+    assert receipt.client_obligation_amount_ntd == 14400
+    assert receipt.resulting_client_finance_version == preview.facts.client_finance_version + 1
+    recon = MySqlClientReceiptReconciliationRepository(connection).query(case_no)
+    by_id = {row['obligation_identity']: row['amount_due_ntd'] for row in recon['obligations']}
+    assert by_id[deposit_id] == 6000
+    assert by_id[case.client_obligation] == 8400
+    accounting = build_accounting_workspace(connection).query(case_no)
+    assert accounting.scheme_case_total_ntd == 14400
+    assert 'historical_client_obligations_total_mismatch' not in accounting.accounting_pending_reasons
+
+
+def test_historical_day_count_freezes_settled_and_manual_obligations_and_flags_mismatch(scenarios):
+    connection, _ = scenarios
+    settled_case, _ = _create_two_stage_historical_case(connection, '115990022', paid_first=12000)
+    workflow = HistoricalServiceAccountingWorkflow(
+        MySqlHistoricalServiceAccountingRepository(connection), lambda: MySqlUnitOfWork(connection),
+    )
+    intent_settled = ConfirmHistoricalServiceDaysIntent(
+        settled_case.case_no,
+        (HistoricalActualServiceDaysInput(f'assignment:{settled_case.assignment_id}', settled_case.staff_id, 24),),
+    )
+    preview_settled = workflow.preview(intent_settled)
+    workflow.apply(ApplyHistoricalServiceAccounting(
+        intent_settled, preview_settled.facts.lifecycle_version, preview_settled.facts.historical_day_revision,
+        preview_settled.facts.client_finance_version, preview_settled.facts.payroll_version, preview_settled.fingerprint,
+        IdempotencyKey('115990022-24d'), ActorContext('synthetic'), '已結清後調降天數',
+        CorrelationId('115990022-24d'),
+    ))
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT obligation_identity,obligation_type,direction,amount_due_ntd,status "
+            "FROM client_obligations WHERE case_no=%s ORDER BY obligation_identity",
+            (settled_case.case_no,),
+        )
+        rows = cursor.fetchall()
+    by_id = {row['obligation_identity']: row for row in rows}
+    assert by_id[settled_case.client_obligation]['status'] == 'settled'
+    refunds = [row for row in rows if row['obligation_identity'].startswith('client-correction:')]
+    assert len(refunds) == 1
+    assert refunds[0]['direction'] == 'payable_to_client' and refunds[0]['amount_due_ntd'] == 3600
+    settled_accounting = build_accounting_workspace(connection).query(settled_case.case_no)
+    assert 'historical_client_obligations_total_mismatch' not in settled_accounting.accounting_pending_reasons
+
+    manual_case, _ = _create_two_stage_historical_case(connection, '115990023')
+    diff_app = ClientDifferenceApplication(MySqlClientDifferenceRepository(connection), lambda: MySqlUnitOfWork(connection))
+    diff_view = diff_app.query(manual_case.case_no)
+    diff_app.apply(ClientDifferenceCommand(
+        manual_case.case_no, manual_case.client_obligation, 'manual_amount', 12000,
+        '人工鎖定原第一期', diff_view.version, '115990023-manual', 'synthetic',
+    ))
+    intent_manual = ConfirmHistoricalServiceDaysIntent(
+        manual_case.case_no,
+        (HistoricalActualServiceDaysInput(f'assignment:{manual_case.assignment_id}', manual_case.staff_id, 24),),
+    )
+    preview_manual = workflow.preview(intent_manual)
+    workflow.apply(ApplyHistoricalServiceAccounting(
+        intent_manual, preview_manual.facts.lifecycle_version, preview_manual.facts.historical_day_revision,
+        preview_manual.facts.client_finance_version, preview_manual.facts.payroll_version, preview_manual.fingerprint,
+        IdempotencyKey('115990023-24d'), ActorContext('synthetic'), '手控鎖定後調整天數',
+        CorrelationId('115990023-24d'),
+    ))
+    after_diff = diff_app.query(manual_case.case_no)
+    first_diff = next(item for item in after_diff.items if item.identity == manual_case.client_obligation)
+    assert (first_diff.mode, first_diff.effective_ntd, first_diff.computed_ntd) == ('manual', 12000, 8400)
+    manual_accounting = build_accounting_workspace(connection).query(manual_case.case_no)
+    assert manual_accounting.scheme_case_total_ntd == 14400
+    assert 'historical_client_obligations_total_mismatch' in manual_accounting.accounting_pending_reasons
+
+
+def test_legacy_drifted_historical_case_recovers_via_difference_panel_adopt_calculation(scenarios):
+    connection, _ = scenarios
+    case_no = '115990024'
+    case, deposit_id = _create_two_stage_historical_case(connection, case_no)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT id FROM historical_order_adoption_receipts WHERE case_no=%s ORDER BY id DESC LIMIT 1",
+            (case_no,),
+        )
+        adoption_id = int(cursor.fetchone()['id'])
+        cursor.execute(
+            "INSERT INTO historical_service_day_events(event_identity,case_no,historical_adoption_receipt_id,"
+            "expected_day_revision,resulting_day_revision,total_actual_service_days,total_actual_service_hours,"
+            "historical_floor_fee_ntd,client_obligation_amount_ntd,staff_obligation_amount_ntd,preview_fingerprint,"
+            "command_fingerprint,idempotency_key,actor_id,reason,correlation_id,result_snapshot) "
+            "VALUES(%s,%s,%s,0,1,24,48.0,0,14400,14400,%s,%s,%s,'synthetic','舊版未同步天數','legacy-drift','{}')",
+            (f'legacy-drift:{case_no}', case_no, adoption_id, 'a' * 64, 'b' * 64, f'legacy-drift:{case_no}'),
+        )
+        event_id = int(cursor.lastrowid)
+        cursor.execute(
+            "INSERT INTO historical_service_day_items(event_id,assignment_id,staff_id,item_ordinal,"
+            "actual_service_days,actual_service_hours,floor_fee_allocated_ntd,staff_obligation_amount_ntd,"
+            "payroll_policy_version,payroll_policy_kind,hourly_rate_ntd) "
+            "VALUES(%s,%s,%s,1,24,48.0,0,14400,'approved-rates-v1','citizen',300)",
+            (event_id, case.assignment_id, case.staff_id),
+        )
+        cursor.execute(
+            "INSERT INTO historical_service_day_projections(case_no,current_event_id,historical_adoption_receipt_id,"
+            "day_revision,total_actual_service_days,total_actual_service_hours) VALUES(%s,%s,%s,1,24,48.0)",
+            (case_no, event_id, adoption_id),
+        )
+    connection.commit()
+
+    before = build_accounting_workspace(connection).query(case_no)
+    assert before.scheme_case_total_ntd == 14400
+    assert 'historical_client_obligations_total_mismatch' in before.accounting_pending_reasons
+
+    diff_app = ClientDifferenceApplication(MySqlClientDifferenceRepository(connection), lambda: MySqlUnitOfWork(connection))
+    diff_view = diff_app.query(case_no)
+    first_item = next(item for item in diff_view.items if item.identity == case.client_obligation)
+    assert first_item.effective_ntd == 12000
+    assert first_item.computed_ntd == 8400
+
+    adopted = diff_app.apply(ClientDifferenceCommand(
+        case_no, case.client_obligation, 'adopt_calculation', None,
+        '採用歷史最新計算', diff_view.version, f'{case_no}-adopt-calc', 'synthetic',
+    ))
+    first_adopted = next(item for item in adopted.items if item.identity == case.client_obligation)
+    assert (first_adopted.effective_ntd, first_adopted.computed_ntd) == (8400, 8400)
+
+    recon = MySqlClientReceiptReconciliationRepository(connection).query(case_no)
+    by_id = {row['obligation_identity']: row['amount_due_ntd'] for row in recon['obligations']}
+    assert (by_id[deposit_id], by_id[case.client_obligation]) == (6000, 8400)
+    after = build_accounting_workspace(connection).query(case_no)
+    assert 'historical_client_obligations_total_mismatch' not in after.accounting_pending_reasons
+
+
+def test_historical_day_count_stale_preview_when_client_obligation_changes(scenarios):
+    from subsystems.orders.historical_service_accounting_workflow import HistoricalServiceAccountingError
+
+    connection, _ = scenarios
+    case_no = '115990025'
+    case, _ = _create_two_stage_historical_case(connection, case_no)
+    workflow = HistoricalServiceAccountingWorkflow(
+        MySqlHistoricalServiceAccountingRepository(connection), lambda: MySqlUnitOfWork(connection),
+    )
+    intent = ConfirmHistoricalServiceDaysIntent(
+        case_no, (HistoricalActualServiceDaysInput(f'assignment:{case.assignment_id}', case.staff_id, 24),),
+    )
+    preview = workflow.preview(intent)
+    diff_app = ClientDifferenceApplication(MySqlClientDifferenceRepository(connection), lambda: MySqlUnitOfWork(connection))
+    diff_view = diff_app.query(case_no)
+    diff_app.apply(ClientDifferenceCommand(
+        case_no, case.client_obligation, 'manual_amount', 10000,
+        '外部修改期款', diff_view.version, f'{case_no}-ext-edit', 'synthetic',
+    ))
+
+    with pytest.raises(HistoricalServiceAccountingError) as stale:
+        workflow.apply(ApplyHistoricalServiceAccounting(
+            intent, preview.facts.lifecycle_version, preview.facts.historical_day_revision,
+            preview.facts.client_finance_version, preview.facts.payroll_version, preview.fingerprint,
+            IdempotencyKey(f'{case_no}-stale-apply'), ActorContext('synthetic'), '應因期款變動拒絕',
+            CorrelationId(f'{case_no}-stale-apply'),
+        ))
+    assert stale.value.error.code == 'historical_actual_service_days_candidate_stale'
+    assert workflow.query(case_no).historical_day_revision == preview.facts.historical_day_revision

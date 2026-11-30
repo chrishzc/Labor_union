@@ -10,8 +10,6 @@ import { sessionClient } from '../../../../../../../api/auth/session_client';
 import { orderMutationFlowStore } from '../../../../../../../adapters/orders/order_mutation_flow_store';
 import { historicalAdoptionEvidenceClient } from '../../../../../../../api/orders/historical_adoption_evidence_client';
 import { accountingPricingClient } from '../../../../../../../api/client_finance/accounting_pricing_client';
-import { historicalServiceAccountingClient } from '../../../../../../../api/orders/historical_service_accounting_client';
-import { HistoricalServiceAccountingWorkbench } from '../../../../../../../components/HistoricalServiceAccountingWorkbench';
 import { AdminOperationsViewProvider, useAdminOperationsViews } from '../../../../../../../pages/admin_operations_view_cache';
 
 vi.mock('../../../../../../../components/CaseArchitectureBootstrapRepairPanel', () => ({
@@ -962,10 +960,7 @@ describe('Client registry owner editing', () => {
     await waitFor(() => expect(mocks.preview).toHaveBeenLastCalledWith('CASE-001', 'beclass', { admin_notes: '報名註記草稿' }, 4));
   });
 
-  it('leaves an untouched imported case while its historical accounting query is still pending', async () => {
-    let rejectRead!: (error: Error) => void;
-    const pendingRead = new Promise<never>((_resolve, reject) => { rejectRead = reject; });
-    const query = vi.spyOn(historicalServiceAccountingClient, 'query').mockReturnValue(pendingRead);
+  it('leaves an untouched imported case unblocked and omits retired historical days box', async () => {
     const imported = ClientRegistryDetailSchema.parse({ ...detail,
       beclass: { ...detail.beclass, values: { ...detail.beclass.values, refund_bank_code: null, refund_account_no: null } },
       import_field_issues: ['refund_bank_code', 'refund_account_no'].map(field => ({ source: 'client_beclass', owner: 'client_beclass', field, source_field: field, code: 'invalid', message: '銀行帳號來源資料有誤，請補正此欄位。' })),
@@ -974,16 +969,13 @@ describe('Client registry owner editing', () => {
     window.location.hash = '#clients?case=CASE-001&field=refund_bank_code&from=workbench';
     render(<StrictMode><UnsavedChangesProvider><ClientRegistryPage /></UnsavedChangesProvider></StrictMode>);
     const bank = await screen.findByLabelText(/^退款銀行及分行代碼/);
-    await waitFor(() => expect(query).toHaveBeenCalledWith('CASE-001'));
     await waitFor(() => expect(bank).toHaveFocus());
     expect(bank).toHaveAttribute('aria-invalid', 'true');
     expect(bank).toHaveValue('');
-    expect(screen.getByRole('button', { name: '重新查詢服務帳務' })).toBeDisabled();
+    expect(screen.queryByRole('region', { name: '歷史訂單實際服務天數與帳務' })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '關閉案件詳細資料' }));
     expect(screen.queryByRole('dialog', { name: '尚有未儲存的變更' })).not.toBeInTheDocument();
     expect(screen.queryByRole('dialog', { name: '案件 CASE-001 詳細資料' })).not.toBeInTheDocument();
-    await act(async () => { rejectRead(new ApiHttpError(404, 'not_found', '此案件沒有歷史帳務')); await pendingRead.catch(() => undefined); });
-    expect(screen.queryByRole('dialog', { name: '尚有未儲存的變更' })).not.toBeInTheDocument();
     expect(mocks.apply).not.toHaveBeenCalled();
   });
 
@@ -1078,14 +1070,10 @@ describe('Client registry owner editing', () => {
     expect(confirmBank).toHaveAttribute('aria-pressed', 'false');
   });
 
-  it('keeps real edits guarded during a read-only query and preserves them when leaving is cancelled', async () => {
-    let rejectRead!: (error: Error) => void;
-    const pendingRead = new Promise<never>((_resolve, reject) => { rejectRead = reject; });
-    const query = vi.spyOn(historicalServiceAccountingClient, 'query').mockReturnValue(pendingRead);
+  it('keeps real edits guarded and preserves them when leaving is cancelled', async () => {
     window.location.hash = '#clients?case=CASE-001';
     render(<UnsavedChangesProvider><ClientRegistryPage /></UnsavedChangesProvider>);
     const notes = await screen.findByLabelText('客戶備註（主檔）');
-    await waitFor(() => expect(query).toHaveBeenCalledWith('CASE-001'));
     fireEvent.change(notes, { target: { value: '尚未儲存的真實編輯' } });
     fireEvent.click(screen.getByRole('button', { name: '關閉案件詳細資料' }));
     const warning = screen.getByRole('dialog', { name: '尚有未儲存的變更' });
@@ -1094,46 +1082,11 @@ describe('Client registry owner editing', () => {
     fireEvent.click(within(warning).getByRole('button', { name: '繼續編輯' }));
     expect(notes).toHaveValue('尚未儲存的真實編輯');
     expect(screen.queryByRole('dialog', { name: '尚有未儲存的變更' })).not.toBeInTheDocument();
-    await act(async () => { rejectRead(new ApiHttpError(404, 'not_found', '此案件沒有歷史帳務')); await pendingRead.catch(() => undefined); });
-    expect(notes).toHaveValue('尚未儲存的真實編輯');
     fireEvent.click(within(notes.closest('section')!).getByRole('button', { name: '取消變更' }));
     fireEvent.click(screen.getByRole('button', { name: '關閉案件詳細資料' }));
     expect(screen.queryByRole('dialog', { name: '尚有未儲存的變更' })).not.toBeInTheDocument();
     expect(screen.queryByRole('dialog', { name: '案件 CASE-001 詳細資料' })).not.toBeInTheDocument();
     expect(mocks.apply).not.toHaveBeenCalled();
-  });
-
-  it.each([false, true])('ignores a late historical query from the previous case without unlocking the current query (rejected: %s)', async (rejected) => {
-    type Facts = Awaited<ReturnType<typeof historicalServiceAccountingClient.query>>;
-    let resolveFirst!: (facts: Facts) => void;
-    let rejectFirst!: (error: Error) => void;
-    let resolveCurrent!: (facts: Facts) => void;
-    const first = new Promise<Facts>((resolve, reject) => { resolveFirst = resolve; rejectFirst = reject; });
-    const current = new Promise<Facts>(resolve => { resolveCurrent = resolve; });
-    const query = vi.spyOn(historicalServiceAccountingClient, 'query').mockImplementation(caseNo => caseNo === 'CASE-A' ? first : current);
-    const facts: Facts = {
-      case_no: 'CASE-B', lifecycle_status: '已完成', lifecycle_version: 1, adoption_receipt_id: 1,
-      adoption_source_identity: 'historical:CASE-B', historical_day_revision: 0,
-      client_finance_version: 1, payroll_version: 1, contracted_service_days: 20,
-      service_hours_per_day: 8, contractual_floor_fee_ntd: 0, client_identity_status: '一般',
-      assignments: [{ assignment_identity: 'assignment:B', staff_id: 9, staff_name: '目前案件月嫂', policy_version: '1', policy_kind: 'citizen', hourly_rate_ntd: 300 }],
-    };
-    const { rerender } = render(<HistoricalServiceAccountingWorkbench caseNo="CASE-A" />);
-    await waitFor(() => expect(query).toHaveBeenCalledWith('CASE-A'));
-    rerender(<HistoricalServiceAccountingWorkbench caseNo="CASE-B" />);
-    await waitFor(() => expect(query).toHaveBeenCalledWith('CASE-B'));
-    await act(async () => {
-      if (rejected) rejectFirst(new Error('前一案件讀取失敗'));
-      else resolveFirst({ ...facts, case_no: 'CASE-A', lifecycle_status: '舊案件狀態' });
-      await first.catch(() => undefined);
-    });
-    expect(screen.queryByText(/舊案件狀態|前一案件讀取失敗/)).not.toBeInTheDocument();
-    expect(screen.queryByRole('spinbutton')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '重新查詢服務帳務' })).toBeDisabled();
-    await act(async () => { resolveCurrent(facts); await current; });
-    expect(screen.getByRole('spinbutton')).toHaveValue(null);
-    expect(screen.getByRole('button', { name: '重新查詢服務帳務' })).toBeEnabled();
-    expect(screen.getByText(/目前狀態：已完成/)).toBeInTheDocument();
   });
 
   it('shows changes before discarding drafts from the drawer or tabs', async () => {

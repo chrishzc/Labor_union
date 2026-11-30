@@ -101,18 +101,6 @@
   .import-kind-selector > div { margin-inline: -4px; padding-inline: 4px; }
   .import-kind-selector button { min-height: 42px; }
 }
-[data-surface-id="finance.historical-service-accounting.page"] :is(input, select, button) {
-  min-height: 40px;
-  padding: 8px 12px;
-  border: 1px solid var(--md-sys-color-outline);
-  border-radius: var(--radius-md);
-  font: inherit;
-  background: var(--md-sys-color-surface);
-}
-[data-surface-id="finance.historical-service-accounting.page"] button { cursor: pointer; margin: 8px 0; background: var(--md-sys-color-primary); color: var(--md-sys-color-on-primary); border-color: var(--md-sys-color-primary); }
-[data-surface-id="finance.historical-service-accounting.page"] button:disabled { cursor: not-allowed; color: var(--md-sys-color-on-surface-variant); }
-[data-surface-id="finance.historical-service-accounting.page"] label { display: block; margin: 12px 0 6px; }
-[data-surface-id="finance.historical-service-accounting.page"] :is(input, select, button):focus-visible { outline: 3px solid var(--md-sys-color-primary); outline-offset: 2px; }
 
 .import-simple-page { max-width: 1040px; margin-inline: auto; width: 100%; gap: 20px; }
 .import-simple-page .import-kind-selector { padding: 10px; margin: 0; }
@@ -187,8 +175,6 @@
 .import-simple-secondary:disabled,
 .import-simple-page .import-apply-btn:disabled { background: var(--md-sys-color-disabled-container); color: var(--md-sys-color-disabled); border-color: var(--md-sys-color-outline); cursor: not-allowed; opacity: 1; }
 .datacenter-tab-btn.active:hover { background: var(--md-sys-color-primary-hover); color: var(--md-sys-color-on-primary); border-color: var(--md-sys-color-primary-hover); }
-[data-surface-id="finance.historical-service-accounting.page"] button:hover:not(:disabled) { background: var(--md-sys-color-primary-hover); color: var(--md-sys-color-on-primary); border-color: var(--md-sys-color-primary-hover); }
-[data-surface-id="finance.historical-service-accounting.page"] button:disabled { background: var(--md-sys-color-disabled-container); color: var(--md-sys-color-disabled); border-color: var(--md-sys-color-outline); cursor: not-allowed; opacity: 1; }
 .beclass-pairing { display: grid; gap: 12px; }
 .beclass-pairing :is(h4, h5, p) { margin: 0; }
 .beclass-pairing p { color: #795d43; font-size: 13px; }

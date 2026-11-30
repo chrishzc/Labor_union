@@ -40,7 +40,7 @@ vi.mock('../../../../../../../api/orders/order_query_client',()=>({ordersQueryCl
 vi.mock('../../../../../../../api/client_registry/client_registry_client',()=>({clientRegistryClient:{query:vi.fn()}}));
 vi.mock('../../../../../../../api/client_finance/case_virtual_account_client',()=>({caseVirtualAccountClient:{query:vi.fn()}}));
 vi.mock('../../../../../../../api/client_finance/client_receipt_query_client',()=>({clientReceiptQueryClient:{query:vi.fn()}}));
-vi.mock('../../../../../../../api/client_finance/difference_resolution_client',()=>({differenceResolutionClient:{staff:vi.fn().mockResolvedValue({case_no:'115000701',items:[],events:[]}),client:vi.fn().mockResolvedValue({case_no:'115000701',version:0,items:[],events:[]}),apply:vi.fn(),syncHistoricalBaseline:vi.fn()}}));
+vi.mock('../../../../../../../api/client_finance/difference_resolution_client',()=>({differenceResolutionClient:{staff:vi.fn().mockResolvedValue({case_no:'115000701',items:[],events:[]}),payroll:vi.fn().mockResolvedValue({case_no:'115000701',version:0,items:[],events:[]}),client:vi.fn().mockResolvedValue({case_no:'115000701',version:0,items:[],events:[]}),apply:vi.fn(),syncHistoricalBaseline:vi.fn()}}));
 vi.mock('../../../../../../../api/client_finance/accounting_pricing_client',async importOriginal=>{const actual=await importOriginal<typeof import('../../../../../../../api/client_finance/accounting_pricing_client')>();return {...actual,accountingPricingClient:{...actual.accountingPricingClient,queryCase:vi.fn()}};});
 vi.mock('../../../../../../../api/government_subsidy/period_reconciliation_client',()=>({subsidyPeriodClient:{caseCoverage:vi.fn()}}));
 vi.mock('../../../../../../../components/StaffOverpaymentRecoveryActions',()=>({StaffOverpaymentRecoveryActions:({recoveryIdentity}:{recoveryIdentity:string})=><section aria-label="月嫂追償核對">{recoveryIdentity}</section>}));
@@ -1822,4 +1822,26 @@ it.skipIf(!historicalContractPath)('隔離 MySQL 帳務 API 原回應經 strict 
    rendered.unmount();
   }
  }finally{get.mockRestore();token.mockRestore();}
+});
+
+it('歷史案件顯示總額與期款合計不一致的待核對提示並可直接開啟差額調整',async()=>{
+ const data:CaseAccounting={...facts(),historical_stages:true,case_total_ntd:14400,
+  accounting_pending_reasons:['historical_client_obligations_total_mismatch'],
+  client_items:[
+   {...facts().client_items[0],identity:'client-obligation:115000032:deposit',payment_stage:'deposit',expected_ntd:6000,actual_ntd:0,remaining_ntd:6000},
+   {...facts().client_items[1],identity:'client-obligation:115000032:first',payment_stage:'first',expected_ntd:12000,actual_ntd:0,remaining_ntd:12000},
+  ]};
+ vi.mocked(financeAccountingClient.query).mockResolvedValue(data);
+ vi.mocked(differenceResolutionClient.client).mockResolvedValueOnce({
+  case_no:caseNo,version:3,items:[
+   {identity:'client-obligation:115000032:first',kind:'first',direction:'receivable_from_client',label:'第一期',mode:'automatic',
+    expected_ntd:12000,actual_ntd:0,remaining_ntd:12000,effective_ntd:12000,computed_ntd:8400,noncash_ntd:0,
+    status:'待處理',options:['adopt_calculation','manual_amount']},
+  ],events:[],
+ });
+ wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+ expect(await screen.findByText('案件總額與目前客戶應繳期款合計不一致，核銷前請先透過差額調整採用最新計算或核對期款金額。')).toBeVisible();
+ fireEvent.click(screen.getByRole('button',{name:'差額調整'}));
+ await waitFor(()=>expect(differenceResolutionClient.client).toHaveBeenCalledWith(caseNo,expect.any(AbortSignal)));
+ expect(await screen.findByRole('option',{name:/^第一期/})).toBeInTheDocument();
 });

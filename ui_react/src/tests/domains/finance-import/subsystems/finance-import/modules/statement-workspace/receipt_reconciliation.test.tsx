@@ -385,4 +385,17 @@ describe('本案客戶入款核銷',()=>{
       selection:{payment_stage:null,finance_import_row_ids:[9],obligation_identities:['deposit']},
     })));
   });
+
+  it('shows mismatch status notice when historical_client_obligations_total_mismatch is present and omits it otherwise', async () => {
+    render(<ClientReceiptReconciliationPanel caseNo="CASE" onChanged={vi.fn()} />);
+    await screen.findByRole('button', { name: '核對本案入款' });
+    expect(screen.queryByText(/案件總額與目前待核銷期款合計不一致/)).not.toBeInTheDocument();
+
+    vi.mocked(financeAccountingClient.query).mockResolvedValueOnce({
+      ...accounting(facts),
+      accounting_pending_reasons: ['historical_client_obligations_total_mismatch'],
+    });
+    render(<ClientReceiptReconciliationPanel caseNo="CASE" refreshVersion={1} onChanged={vi.fn()} />);
+    expect(await screen.findByText(/案件總額與目前待核銷期款合計不一致/)).toBeInTheDocument();
+  });
 });

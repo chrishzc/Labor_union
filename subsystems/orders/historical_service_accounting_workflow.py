@@ -237,6 +237,7 @@ class HistoricalServiceAccountingCandidate:
     payroll: HistoricalCasePayrollCandidate
     client_finance: HistoricalClientObligationCandidate
     fingerprint: PreviewFingerprint
+    volume_repricing: HistoricalRepricingPlan | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,6 +323,14 @@ class HistoricalServiceAccountingRepository(Protocol):
     def preview_service_volume(
         self, case_no: str, before: dict[str, Decimal], after: dict[str, Decimal], *, for_update: bool,
     ) -> HistoricalRepricingPlan: ...
+
+    def preview_day_count_repricing(
+        self,
+        facts: HistoricalServiceAccountingFacts,
+        candidate: HistoricalServiceAccountingCandidate,
+        *,
+        for_update: bool,
+    ) -> HistoricalRepricingPlan | None: ...
 
     def find_receipt(
         self, key: IdempotencyKey
@@ -624,10 +633,30 @@ class HistoricalServiceAccountingWorkflow:
             unit.commit()
             return receipt
 
+    def _attach_repricing(
+        self, candidate: HistoricalServiceAccountingCandidate, *, for_update: bool,
+    ) -> HistoricalServiceAccountingCandidate:
+        plan = self._repository.preview_day_count_repricing(
+            candidate.facts, candidate, for_update=for_update,
+        )
+        if plan is None:
+            return candidate
+        return replace(
+            candidate,
+            volume_repricing=plan,
+            fingerprint=fingerprint_payload({
+                "candidate": candidate.fingerprint.value,
+                "volume_repricing": plan.fingerprint,
+            }),
+        )
+
     def preview(
         self, intent: ConfirmHistoricalServiceDaysIntent
     ) -> HistoricalServiceAccountingCandidate:
-        return _candidate(self._repository.load(intent.case_no, for_update=False), intent)
+        return self._attach_repricing(
+            _candidate(self._repository.load(intent.case_no, for_update=False), intent),
+            for_update=False,
+        )
 
     def apply(
         self, request: ApplyHistoricalServiceAccounting
@@ -651,7 +680,7 @@ class HistoricalServiceAccountingWorkflow:
                 )
             return _replayed(stored.receipt)
         facts = self._repository.load(request.intent.case_no, for_update=True)
-        candidate = _candidate(facts, request.intent)
+        candidate = self._attach_repricing(_candidate(facts, request.intent), for_update=True)
         if (
             facts.lifecycle_version != request.expected_lifecycle_version
             or facts.historical_day_revision

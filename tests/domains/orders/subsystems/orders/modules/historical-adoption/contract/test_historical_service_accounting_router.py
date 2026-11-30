@@ -65,6 +65,9 @@ class _Repository:
     def find_receipt(self, key):
         return None
 
+    def preview_day_count_repricing(self, facts, candidate, *, for_update):
+        return None
+
     def persist(self, request, candidate):
         return HistoricalServiceAccountingReceipt(
             "CASE-19",
@@ -208,58 +211,29 @@ def test_whole_order_actual_start_correction_enforces_exclusive_date_bounds(fiel
     assert repository.stored is None
 
 
-def test_query_preview_apply_expose_server_owned_count_accounting():
+def test_query_exposes_readback_while_day_count_preview_and_apply_routes_are_retired():
     client = _client()
+    repository = _Repository()
+    persisted: list[object] = []
+    repository.persist = lambda *args, **kwargs: persisted.append((args, kwargs))
+    client.app.dependency_overrides[get_historical_service_accounting_workflow] = lambda: HistoricalServiceAccountingWorkflow(repository, _Unit)
+
     query = client.get("/api/v1/orders/CASE-19/historical-service-accounting")
     assert query.status_code == 200
     assert query.json()["data"]["assignments"][0]["staff_name"] == "月嫂甲"
     assert "accounting_pending" not in query.json()["data"]
 
-    body = {
-        "caregivers": [
-            {"assignment_identity": "assignment:19", "staff_id": 3, "actual_service_days": 3}
-        ]
-    }
-    preview = client.post(
-        "/api/v1/orders/CASE-19/historical-service-accounting/preview",
-        headers={"X-Correlation-ID": "historical-days-preview"},
-        json=body,
-    )
-    assert preview.status_code == 200
-    candidate = preview.json()["data"]
-    assert candidate["facts"]["accounting_pending"] == []
-    assert candidate["total_actual_service_days"] == 3
-    assert candidate["historical_double_pay_days"] == 0
-    assert candidate["staff_obligation_amount_ntd"] == 8_400
-    assert candidate["client_obligation_amount_ntd"] == 8_400
+    openapi_paths = client.app.openapi()["paths"]
+    assert "/api/v1/orders/{case_no}/historical-service-accounting" in openapi_paths
+    assert "/api/v1/orders/{case_no}/historical-service-accounting/preview" not in openapi_paths
+    assert "/api/v1/orders/{case_no}/historical-service-accounting/apply" not in openapi_paths
+    assert "/api/v1/orders/{case_no}/historical-service-accounting/attribution/preview" in openapi_paths
+    assert "/api/v1/orders/{case_no}/historical-service-accounting/attribution/apply" in openapi_paths
 
-    apply = client.post(
-        "/api/v1/orders/CASE-19/historical-service-accounting/apply",
-        headers={"X-Correlation-ID": "historical-days-apply", "Idempotency-Key": "historical-days:19"},
-        json={
-            **body,
-            "expected_lifecycle_version": 3,
-            "expected_historical_day_revision": 0,
-            "expected_client_finance_version": 2,
-            "expected_payroll_version": 4,
-            "preview_fingerprint": candidate["preview_fingerprint"],
-            "reason": "核對舊系統實際服務天數",
-        },
-    )
-    assert apply.status_code == 200
-    receipt = apply.json()["data"]
-    assert receipt["resulting_historical_day_revision"] == 1
-    assert receipt["resulting_client_finance_version"] == 2
-    assert receipt["resulting_payroll_version"] == 4
-
-
-def test_preview_rejects_missing_assignment_day_count():
-    response = _client().post(
-        "/api/v1/orders/CASE-19/historical-service-accounting/preview",
-        json={"caregivers": [{"assignment_identity": "assignment:20", "staff_id": 3, "actual_service_days": 3}]},
-    )
-    assert response.status_code == 422
-    assert response.json()["detail"]["error"]["code"] == "historical_actual_service_days_assignment_mismatch"
+    body = {"caregivers": [{"assignment_identity": "assignment:19", "staff_id": 3, "actual_service_days": 3}]}
+    assert client.post("/api/v1/orders/CASE-19/historical-service-accounting/preview", json=body).status_code in (404, 405)
+    assert client.post("/api/v1/orders/CASE-19/historical-service-accounting/apply", json=body).status_code in (404, 405)
+    assert persisted == []
 
 
 def test_completed_service_fact_stale_apply_returns_typed_conflict():

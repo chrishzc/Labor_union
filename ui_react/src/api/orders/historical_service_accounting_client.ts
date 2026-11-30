@@ -15,10 +15,7 @@ const Query = z.strictObject({ accounting_pending: z.array(z.string()).optional(
   order_actual_start_date: z.string().nullable().optional(),
   can_correct_order_actual_start_date: z.boolean().optional(),
 });
-const Allocation = z.strictObject({ assignment_identity: z.string(), staff_id: z.number().int().positive(), actual_service_days: z.number().int().positive(), actual_service_hours: z.string(), floor_fee_ntd: z.number().int().nonnegative() });
-const Payroll = z.strictObject({ assignment_identity: z.string(), staff_id: z.number().int().positive(), actual_service_days: z.number().int().positive(), actual_hours: z.number().positive().multipleOf(0.5), double_pay_hours: z.literal(0), hourly_rate_ntd: z.number().int().positive(), service_salary_ntd: z.number().int().nonnegative(), floor_fee_allocated_ntd: z.number().int().nonnegative(), effective_adjustments_ntd: z.number().int(), total_payable_ntd: z.number().int().positive() });
-const Preview = z.strictObject({ facts: Query, total_actual_service_days: z.number().int().positive(), total_actual_service_hours: z.string(), historical_floor_fee_ntd: z.number().int().nonnegative(), historical_double_pay_days: z.literal(0), historical_double_pay_hours: z.literal('0'), allocations: z.array(Allocation).min(1), payroll_assignments: z.array(Payroll).min(1), staff_obligation_amount_ntd: z.number().int().positive(), client_obligation_amount_ntd: z.number().int().nonnegative(), client_service_receivable_ntd: z.number().int().nonnegative(), client_subsidy_hours: z.number().nonnegative().multipleOf(0.5), client_self_pay_service_hours: z.number().nonnegative().multipleOf(0.5), preview_fingerprint: Fingerprint });
-const Receipt = z.strictObject({ case_no: z.string(), resulting_historical_day_revision: z.number().int().positive(), resulting_client_finance_version: z.number().int().nonnegative(), resulting_payroll_version: z.number().int().nonnegative(), total_actual_service_days: z.number().int().positive(), client_obligation_amount_ntd: z.number().int().nonnegative(), staff_obligation_amount_ntd: z.number().int().positive(), preview_fingerprint: Fingerprint, replayed: z.boolean() });
+const Receipt = z.strictObject({ case_no: z.string(), resulting_historical_day_revision: z.number().int().positive(), resulting_client_finance_version: z.number().int().nonnegative(), resulting_payroll_version: z.number().int().nonnegative(), total_actual_service_days: z.number().int().positive(), client_obligation_amount_ntd: z.number().int().nonnegative(), staff_obligation_amount_ntd: z.number().int().positive(), preview_fingerprint: Fingerprint, replayed: z.boolean(), accounting_pending: z.array(z.string()).optional() });
 const AttributionReceipt = z.union([
   Receipt.extend({ accounting_pending: z.array(z.string()) }),
   Receipt.extend({
@@ -65,8 +62,6 @@ export type HistoricalAttributionCommand = {
   service_dates_by_staff?: z.infer<typeof OfficialServiceDates>[];
   order_actual_start_date?: string;
 };
-export type HistoricalServiceAccountingPreview = z.infer<typeof Preview>;
-export type HistoricalCaregiverDays = { assignment_identity: string; staff_id: number; actual_service_days: number };
 export type HistoricalPrecisionRestartQuery = z.infer<typeof PrecisionQuery>;
 export type HistoricalPrecisionRestartPreview = z.infer<typeof PrecisionPreview>;
 
@@ -88,13 +83,6 @@ export const historicalServiceAccountingClient = {
   },
   async query(caseNo: string): Promise<HistoricalServiceAccountingQuery> {
     return decodePayload(envelope(Query), await transport.get(path(caseNo), options())).data;
-  },
-  async preview(caseNo: string, caregivers: HistoricalCaregiverDays[]): Promise<HistoricalServiceAccountingPreview> {
-    return decodePayload(envelope(Preview), await transport.post(`${path(caseNo)}/preview`, { caregivers }, options({ 'X-Correlation-ID': `historical-days-preview-${crypto.randomUUID()}` }))).data;
-  },
-  async apply(preview: HistoricalServiceAccountingPreview, caregivers: HistoricalCaregiverDays[], reason: string) {
-    const facts = preview.facts;
-    return decodePayload(envelope(Receipt), await transport.post(`${path(facts.case_no)}/apply`, { caregivers, expected_lifecycle_version: facts.lifecycle_version, expected_historical_day_revision: facts.historical_day_revision, expected_client_finance_version: facts.client_finance_version, expected_payroll_version: facts.payroll_version, preview_fingerprint: preview.preview_fingerprint, reason }, options({ 'Idempotency-Key': `historical-days-${crypto.randomUUID()}`, 'X-Correlation-ID': `historical-days-apply-${crypto.randomUUID()}` }))).data;
   },
   async queryPrecisionRestart(caseNo: string): Promise<HistoricalPrecisionRestartQuery> {
     return decodePayload(envelope(PrecisionQuery), await transport.get(`${path(caseNo)}/precision-restart`, options())).data;

@@ -29,7 +29,7 @@ async function queryReceiptScope(caseNo:string,signal?:AbortSignal,requiredIdent
     clientReceiptQueryClient.query(caseNo,{signal}),
     financeAccountingClient.query(caseNo,signal).catch(()=>undefined),
   ]);
-  return {facts,remaining:caseReceivableBalance(facts,accounting,requiredIdentities)};
+  return {facts,remaining:caseReceivableBalance(facts,accounting,requiredIdentities),pendingReasons:accounting?.accounting_pending_reasons??[]};
 }
 
 function receiptFailureMessage(failure: unknown): string | undefined {
@@ -70,6 +70,7 @@ export function ClientReceiptReconciliationPanel({caseNo,onChanged,refreshVersio
 }){
   const [facts,setFacts]=useState<ClientReceiptQuery>();
   const [caseBalance,setCaseBalance]=useState<bigint>();
+  const [pendingReasons,setPendingReasons]=useState<string[]>([]);
   const [selectedBanks,setSelectedBanks]=useState<number[]>([]);
   const [selectedItems,setSelectedItems]=useState<string[]>([]);
   const [preview,setPreview]=useState<ReceiptPreview>();
@@ -89,9 +90,9 @@ export function ClientReceiptReconciliationPanel({caseNo,onChanged,refreshVersio
     if(postedReceipt.current?.caseNo===caseNo)setResult(postedReceipt.current.message);
     else{postedReceipt.current=undefined;setResult('');}
     command.current=undefined;setAction('');
-    const controller=new AbortController();setFacts(undefined);setCaseBalance(undefined);setPreview(undefined);setError('');
+    const controller=new AbortController();setFacts(undefined);setCaseBalance(undefined);setPendingReasons([]);setPreview(undefined);setError('');
     queueMicrotask(()=>{if(controller.signal.aborted)return;
-    void queryReceiptScope(caseNo,controller.signal,postedReceipt.current?.obligationIdentities).then(({facts:value,remaining})=>{
+    void queryReceiptScope(caseNo,controller.signal,postedReceipt.current?.obligationIdentities).then(({facts:value,remaining,pendingReasons:reasons})=>{
       if(controller.signal.aborted)return;
       const banks=value.bank_facts.map(row=>row.finance_import_row_id);
       const posted=postedReceipt.current?.caseNo===caseNo?postedReceipt.current:undefined;
@@ -115,6 +116,7 @@ export function ClientReceiptReconciliationPanel({caseNo,onChanged,refreshVersio
       }
       setFacts(value);
       setCaseBalance(remaining);
+      setPendingReasons(reasons);
       setSelectedBanks(requiredBankRowId===undefined?banks:banks.filter(id=>id===requiredBankRowId));
       setSelectedItems(initialObligationId ? selectable.filter(item=>item.obligation_identity===initialObligationId).map(item=>item.obligation_identity) : requiredBankRowId===undefined?selectable.map(row=>row.obligation_identity):[]);
     }).catch(()=>{if(!controller.signal.aborted)setError('本案待核對入款暫時無法取得，請重新查詢。');});
@@ -185,6 +187,9 @@ export function ClientReceiptReconciliationPanel({caseNo,onChanged,refreshVersio
 
       {!facts&&!error&&<p role="status">正在查詢本案入款…</p>}
       {facts&&<>
+        {pendingReasons.includes('historical_client_obligations_total_mismatch') && (
+          <p role="status">案件總額與目前待核銷期款合計不一致，請先透過差額調整採用最新計算或核對期款金額，再進行核銷。</p>
+        )}
         {!facts.bank_facts.length ? (
           <div className="finance-reconciliation-empty-box">
             <p>目前沒有已辨識為本案、尚未核銷的客戶入款。</p>

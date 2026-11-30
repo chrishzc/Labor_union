@@ -5,7 +5,7 @@
 - subsystem: `client-finance`
 
 ## Responsibility
-由歷史逐月嫂服務天數總量、案件 `client_payment_terms` 費率快照與正式補助政策推導客戶單薪應收及比例樓層費。天數更正只保存比較金額；需入帳的差異由 Client Finance 正式更正處理，保留原期款與核銷。
+由歷史逐月嫂服務天數總量、案件 `client_payment_terms` 費率快照與正式補助政策推導客戶單薪應收及比例樓層費。天數更正依同一外層交易的差額計畫同步未結清原期款（由後往前分攤）或保存待核對差額，保留原收付款、核銷與已結清／人工鎖定保護；舊版未同步案件亦可於差額處理查詢歷史計算基準並採用最新計算。
 
 ## Implementation
 - `domains/client_finance/historical_obligation_calculation.py`

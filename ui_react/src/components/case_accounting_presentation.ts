@@ -22,6 +22,7 @@ const accountingReasons: Record<string,string> = {
  historical_client_payment_evidence_stale: '歷史付款證據已過期待核對，不能視為目前已收或銀行入帳。',
  historical_client_finance_source_missing: '尚未確認正式歷史收付款來源，不能認定沒有收付。',
  historical_total_amount_missing: '缺少本案有效總額，免自備金額待確認。',
+ historical_client_obligations_total_mismatch: '案件總額與目前客戶應繳期款合計不一致，核銷前請先透過差額調整採用最新計算或核對期款金額。',
  subsidy_amount_conflict: '政府補助更正或金額與免自備判定不相容，請核對正式來源。',
  staff_total_amount_conflict: '月嫂正式應付與本案總額不一致，請核對原帳。',
  original_client_amount_requires_review: '原客戶款項與免自備判定不相容，請核對原帳。',
