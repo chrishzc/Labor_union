@@ -74,7 +74,8 @@ def query_formal_service_date_adjustment_receipts_batch(
             "LEFT JOIN LATERAL (SELECT receipt.id,receipt.reverse_receipt_id,receipt.result_snapshot "
             "FROM service_date_adjustment_receipts receipt FORCE INDEX (idx_service_date_adjustment_case) "
             "WHERE receipt.case_no=o.case_no ORDER BY receipt.id LIMIT 1001) r ON TRUE "
-            "LEFT JOIN confirmed_service_date_versions history ON history.case_no=o.case_no "
+            "LEFT JOIN confirmed_service_date_versions history FORCE INDEX (uq_confirmed_service_date_version) "
+            "ON history.case_no=o.case_no "
             "AND history.version=JSON_EXTRACT(r.result_snapshot,'$.confirmed_version') "
             "ORDER BY requested.requested_case_no,r.id", cases,
         )

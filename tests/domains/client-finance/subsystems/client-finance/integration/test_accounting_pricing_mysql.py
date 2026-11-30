@@ -4095,6 +4095,12 @@ def test_historical_accounting_formal_receipt_batch_readonly_mysql(database):
                                "VALUES(%s,%s,%s,%s,%s,%s,%s,1,6,1,0,0,'服務中','2026-10-01','2026-10-02',0,%s,%s)",
                                (case_no + ':actual', 'a' * 64, 'b' * 64, case_no, actual, command, lifecycle, case_no,
                                 json.dumps({'service_date_adjustment_reset': {}})))
+            cursor.executemany(
+                "INSERT INTO confirmed_service_date_versions(case_no,version,order_version,scheduling_version,"
+                "service_day_count,service_date_fingerprint,is_current,confirmed_by_actor_id) "
+                "VALUES(%s,1,0,6,2,%s,1,'synthetic')",
+                [(case_no, 'a' * 64) for case_no in unrelated],
+            )
             for version in (4, 7, 8):
                 cursor.execute("INSERT INTO confirmed_service_date_versions(case_no,version,order_version,scheduling_version,"
                                "service_day_count,service_date_fingerprint,is_current,confirmed_by_actor_id) VALUES(%s,%s,0,9,2,%s,%s,'synthetic')",
