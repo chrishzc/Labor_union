@@ -2,6 +2,13 @@ from dataclasses import replace
 
 import pytest
 
+from domains.client_finance.obligation_balance_projection import (
+    BalanceReconciliationNeeded,
+    ObligationBalanceFacts,
+    ReconciliationReason,
+    VerifiedCoverageReceipt,
+    project_obligation_balances,
+)
 from domains.client_finance.subsidy_funded_settlement import (
     CoverageFacts,
     CoverageStatus,
@@ -13,6 +20,8 @@ from domains.client_finance.subsidy_funded_settlement import (
     plan_subsidy_coverage_reversal,
     plan_subsidy_funded_settlement,
 )
+
+from shared_kernel.money import MoneyNTD
 
 
 PAYOUT = PayoutAllocation("A", "payout-link:10", 12_000)
@@ -117,3 +126,87 @@ def test_subsidy_coverage_reversal_only_compensates_the_original_proven_non_cash
         assert result.source_key == f"{credit.source_key}:reverse"
     assert plan_subsidy_coverage_reversal(credit, InvalidatedCoverageSource("B", "staff_payout", PAYOUT.allocation_id)) is None
     assert plan_subsidy_coverage_reversal(credit, InvalidatedCoverageSource("A", "staff_payout", CASH.receipt_ids[0])) is None
+
+
+FORMAL_STAGE = ObligationBalanceFacts(
+    "A", "receivable:30", "gross", MoneyNTD(48_000), MoneyNTD(36_000), MoneyNTD(0),
+)
+FORMAL_COVERAGE = VerifiedCoverageReceipt(
+    "A", 7, 10, 50, (("receivable:30", MoneyNTD(12_000)),),
+)
+
+
+def test_obligation_projection_keeps_nominal_actual_cash_and_payout_fees_separate():
+    # Owner verification supplies the allocation amount (12,000), not the bank
+    # transfer net of its 15 fee (11,985).
+    result = project_obligation_balances("A", (FORMAL_STAGE,), (FORMAL_COVERAGE,))
+    assert isinstance(result, tuple)
+    (balance,) = result
+    assert balance.facts == FORMAL_STAGE
+    assert balance.subsidy_coverage == MoneyNTD(12_000)
+    assert balance.due == MoneyNTD(0)
+    assert balance.settled
+
+    pending = project_obligation_balances("A", (FORMAL_STAGE,), ())
+    assert isinstance(pending, tuple)
+    assert pending[0].due == MoneyNTD(12_000)
+    assert not pending[0].settled
+
+
+def test_obligation_projection_reversal_reopens_only_the_original_coverage():
+    other = replace(FORMAL_STAGE, identity="receivable:31", nominal=MoneyNTD(8_000),
+                    cash_received=MoneyNTD(1_000), manual_relief=MoneyNTD(2_000))
+    second = replace(FORMAL_COVERAGE, receipt_id=8, payout_allocation_id=11,
+                     targets=((other.identity, MoneyNTD(3_000)),))
+    reversal = replace(FORMAL_COVERAGE, receipt_id=9, original_receipt_id=7)
+    result = project_obligation_balances("A", (FORMAL_STAGE, other), (reversal, second, FORMAL_COVERAGE))
+    assert isinstance(result, tuple)
+    stage, unaffected = result
+    assert stage.due == MoneyNTD(12_000) and stage.subsidy_coverage.is_zero
+    assert unaffected.due == MoneyNTD(2_000)
+    assert unaffected.subsidy_coverage == MoneyNTD(3_000)
+    assert unaffected.facts.manual_relief == MoneyNTD(2_000)
+
+
+def test_obligation_projection_net_pricing_needs_no_coverage_and_refuses_an_active_receipt():
+    net = replace(FORMAL_STAGE, billing_basis="net", nominal=MoneyNTD(36_000))
+    result = project_obligation_balances("A", (net,), ())
+    assert isinstance(result, tuple)
+    assert result[0].settled and result[0].subsidy_coverage.is_zero
+    assert project_obligation_balances("A", (net,), (FORMAL_COVERAGE,)) == BalanceReconciliationNeeded(
+        ReconciliationReason.GROSS_BASIS_NOT_VERIFIED, net.identity, MoneyNTD(12_000),
+    )
+
+
+@pytest.mark.parametrize("receipt", [
+    replace(FORMAL_COVERAGE, case_no="B"),
+    FORMAL_COVERAGE,
+    replace(FORMAL_COVERAGE, receipt_id=8),
+    replace(FORMAL_COVERAGE, receipt_id=8, original_receipt_id=6),
+    replace(FORMAL_COVERAGE, receipt_id=8, original_receipt_id=7, government_receipt_id=51),
+    replace(FORMAL_COVERAGE, receipt_id=8, original_receipt_id=7,
+            targets=((FORMAL_STAGE.identity, MoneyNTD(11_985)),)),
+])
+def test_obligation_projection_refuses_duplicate_or_inconsistent_lineage(receipt):
+    assert project_obligation_balances("A", (FORMAL_STAGE,), (FORMAL_COVERAGE, receipt)) == (
+        BalanceReconciliationNeeded(ReconciliationReason.INVALID_COVERAGE_LINEAGE)
+    )
+
+
+def test_obligation_projection_refuses_missing_exact_target_or_foreign_obligation():
+    assert project_obligation_balances("A", (), (FORMAL_COVERAGE,)) == BalanceReconciliationNeeded(
+        ReconciliationReason.TARGET_NOT_FOUND, FORMAL_STAGE.identity,
+    )
+    wrong_case = replace(FORMAL_STAGE, case_no="B")
+    assert project_obligation_balances("A", (wrong_case,), (FORMAL_COVERAGE,)) == BalanceReconciliationNeeded(
+        ReconciliationReason.INVALID_OBLIGATION_FACTS, FORMAL_STAGE.identity,
+    )
+
+
+def test_obligation_projection_repricing_keeps_full_coverage_pending_without_refund():
+    repriced = replace(FORMAL_STAGE, nominal=MoneyNTD(45_000))
+    assert project_obligation_balances("A", (repriced,), (FORMAL_COVERAGE,)) == BalanceReconciliationNeeded(
+        ReconciliationReason.COVERAGE_EXCEEDS_AVAILABLE, repriced.identity, MoneyNTD(12_000),
+    )
+    assert repriced.cash_received == MoneyNTD(36_000)
+    assert FORMAL_COVERAGE.targets == ((repriced.identity, MoneyNTD(12_000)),)
