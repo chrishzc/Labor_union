@@ -3047,3 +3047,201 @@ def test_historical_accounting_completed_birth_forward_reverse_uses_bound_policy
             assert historical_completed_immutable_snapshot(case_no) == immutable
     finally:
         connection.close()
+
+
+class _HistoricalTotalReadCursor:
+    def __init__(self, cursor, statements):
+        self.cursor = cursor
+        self.statements = statements
+
+    def __enter__(self):
+        self.cursor.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self.cursor.__exit__(*args)
+
+    def execute(self, statement, params):
+        assert statement.lstrip().startswith('SELECT')
+        assert 'FOR UPDATE' not in statement
+        self.statements.append((statement, params))
+        return self.cursor.execute(statement, params)
+
+    def fetchall(self):
+        return self.cursor.fetchall()
+
+
+class _HistoricalTotalReadConnection:
+    def __init__(self, connection):
+        self.connection = connection
+        self.statements = []
+
+    def cursor(self):
+        return _HistoricalTotalReadCursor(self.connection.cursor(), self.statements)
+
+
+def _seed_historical_total_original_rate(cursor, case_no):
+    source = case_no + ':original-terms'
+    cursor.execute(
+        "INSERT INTO client_payment_terms_events(case_no,policy_version,client_hourly_rate_ntd,"
+        "deposit_service_days,deposit_due_date,first_payment_due_date,expected_account_version,"
+        "source_event_identity,idempotency_key,actor,reason) "
+        "VALUES(%s,'historical-total-fixture',200,0,'2026-09-29','2026-09-30',0,%s,%s,"
+        "'synthetic','historical T parity')", (case_no, source, source))
+    cursor.execute(
+        "INSERT INTO client_payment_terms(case_no,policy_version,client_hourly_rate_ntd,"
+        "deposit_service_days,deposit_due_date,first_payment_due_date,current_event_id) "
+        "VALUES(%s,'historical-total-fixture',200,0,'2026-09-29','2026-09-30',%s)",
+        (case_no, cursor.lastrowid))
+
+
+def _historical_total_snapshot(connection):
+    with connection.cursor() as cursor:
+        result = {}
+        for table, order in (
+            ('orders', 'case_no'), ('clients', 'id'), ('accounting_pricing_policies', 'id'),
+            ('case_pricing_events', 'id'), ('client_payment_terms', 'case_no'),
+            ('client_payment_terms_events', 'id'), ('historical_service_day_projections', 'case_no'),
+            ('historical_service_day_events', 'id'), ('historical_order_adoption_receipts', 'id'),
+            ('beclass_records', 'id'), ('beclass_record_correction_states', 'beclass_record_id'),
+        ):
+            cursor.execute(f'SELECT * FROM {table} ORDER BY {order}')
+            result[table] = cursor.fetchall()
+    return result
+
+
+def test_historical_accounting_total_batch_bindings_match_single_and_preserve_sources_mysql(database, monkeypatch):
+    """04 §2.2 immutable bindings and manual precedence; 27 §6.3 historical T."""
+    from infrastructure.mysql import pricing_configuration_repository as repository
+
+    prefix = 'hist-total-' + uuid4().hex[:8]
+    names = ('policy', 'manual', 'legacy-policy', 'unbound', 'foreign-override',
+             'manual-invalid-identity', 'corrected-twins', 'ambiguous')
+    cases = {name: prefix + '-' + name for name in names}
+    for case_no in cases.values():
+        seed_historical_accounting_case(case_no, '一般市民', 80, None)
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            payload = policy()
+            payload['identities'][0]['client']['excess'] = 400
+            payload['twins_client']['excess'] = 420
+            cursor.execute('SELECT COALESCE(MAX(id),0)+1 AS id FROM accounting_pricing_policies')
+            policy_id = cursor.fetchone()['id']
+            cursor.execute("INSERT INTO accounting_pricing_policies(id,effective_on,policy_json,actor,reason,created_at_utc) "
+                           "VALUES(%s,'1990-01-01',%s,'synthetic','historical T binding parity',UTC_TIMESTAMP(6))",
+                           (policy_id, json.dumps(payload)))
+            for name, case_no in cases.items():
+                _seed_historical_total_original_rate(cursor, case_no)
+                cursor.execute('UPDATE orders SET floor_fee=100,pricing_policy_id=%s WHERE case_no=%s',
+                               (None if name in ('unbound', 'foreign-override') else policy_id, case_no))
+            manual = {'identity_name': '一般市民', 'rule': 'citizen', 'subsidy_hours': 40,
+                      'client': {'covered': 250, 'excess': 500}, 'payroll': {'covered': 250, 'excess': 500}}
+            for name in ('manual', 'manual-invalid-identity', 'legacy-policy'):
+                event = {**manual}
+                if name == 'legacy-policy':
+                    event['historical_accounting'] = {'rate_authority': 'legacy'}
+                cursor.execute("INSERT INTO case_pricing_events(case_no,resulting_revision,pricing_json,actor,reason,created_at_utc) "
+                               "VALUES(%s,1,%s,'synthetic','historical T manual parity',UTC_TIMESTAMP(6))",
+                               (cases[name], json.dumps(event)))
+                event_id = cursor.lastrowid
+                cursor.execute('UPDATE orders SET pricing_override_event_id=%s,pricing_revision=1 WHERE case_no=%s',
+                               (event_id, cases[name]))
+                if name == 'manual':
+                    cursor.execute('UPDATE orders SET pricing_override_event_id=%s WHERE case_no=%s',
+                                   (event_id, cases['foreign-override']))
+            cursor.execute("UPDATE clients SET identity_status='原住民' WHERE case_no=%s",
+                           (cases['manual-invalid-identity'],))
+            cursor.execute("INSERT INTO beclass_record_correction_states(beclass_record_id,aggregate_version,effective_values_json,updated_by) "
+                           "SELECT id,1,%s,'synthetic' FROM beclass_records WHERE bound_case_no=%s",
+                           (json.dumps({'multi_birth_count': '雙胞胎'}), cases['corrected-twins']))
+            cursor.execute("INSERT INTO beclass_records(bound_case_no,record_origin,survey_details) "
+                           "VALUES(%s,'admin_manual','{}')", (cases['ambiguous'],))
+            cursor.execute('SELECT id FROM clients WHERE case_no=%s', (cases['manual-invalid-identity'],))
+            other_client = cursor.fetchone()['id']
+            cursor.execute('UPDATE orders SET client_id=%s WHERE case_no=%s', (other_client, cases['policy']))
+        connection.commit()
+        before = _historical_total_snapshot(connection)
+        expected = dict(policy=28100, manual=30100, **{'legacy-policy': 28100, 'unbound': 16100,
+                        'foreign-override': None, 'manual-invalid-identity': None,
+                        'corrected-twins': 34900, 'ambiguous': None})
+        for name, case_no in cases.items():
+            assert repository.query_case_pricing_total(connection, case_no) == expected[name]
+        counted = _HistoricalTotalReadConnection(connection)
+        with monkeypatch.context() as patch:
+            def forbidden_single(*args, **kwargs):
+                raise AssertionError('batch must not call the detailed single-case reader')
+            patch.setattr(repository, 'query_case_pricing_total', forbidden_single)
+            batch = repository.query_historical_case_pricing_totals(counted, tuple(cases.values()))
+        assert len(counted.statements) == 2
+        assert {name: batch[case_no].total_ntd for name, case_no in cases.items()} == expected
+        assert all(item.status == 'historical' for item in batch.values())
+        assert _historical_total_snapshot(connection) == before
+    finally:
+        connection.close()
+
+
+def _seed_historical_total_volume_event(cursor, case_no):
+    cursor.execute('SELECT id FROM historical_order_adoption_receipts WHERE case_no=%s', (case_no,))
+    adoption_id = cursor.fetchone()['id']
+    identity = case_no + ':volume'
+    cursor.execute(
+        "INSERT INTO historical_service_day_events(event_identity,case_no,historical_adoption_receipt_id,"
+        "expected_day_revision,resulting_day_revision,total_actual_service_days,total_actual_service_hours,"
+        "historical_floor_fee_ntd,client_obligation_amount_ntd,staff_obligation_amount_ntd,preview_fingerprint,"
+        "command_fingerprint,idempotency_key,actor_id,reason,correlation_id,result_snapshot) "
+        "VALUES(%s,%s,%s,0,1,2,16,70,3200,3200,%s,%s,%s,'synthetic','historical T volume parity',%s,'{}')",
+        (identity, case_no, adoption_id, 'a' * 64, 'b' * 64, identity, identity))
+    return cursor.lastrowid, adoption_id
+
+
+def test_historical_accounting_total_batch_matching_volume_adoption_zero_and_scope_mysql(database):
+    """27 §3.2/6.3 formal volume first, complete adopted fallback, zero distinct from unknown."""
+    from infrastructure.mysql.pricing_configuration_repository import (
+        query_case_pricing_total, query_historical_case_pricing_totals,
+    )
+
+    prefix = 'hist-volume-' + uuid4().hex[:8]
+    names = ('formal', 'mismatched-event', 'adopted', 'zero', 'incomplete', 'donor')
+    cases = {name: prefix + '-' + name for name in names}
+    for case_no in cases.values():
+        seed_historical_accounting_case(case_no, '一般市民', 80, None)
+    no_adoption, current, missing = (prefix + '-' + name for name in ('no-adoption', 'current', 'missing'))
+    seed_case(no_adoption, '一般市民')
+    seed_case(current, '一般市民')
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            for case_no in (*cases.values(), no_adoption, current):
+                _seed_historical_total_original_rate(cursor, case_no)
+                cursor.execute('UPDATE orders SET pricing_policy_id=NULL,pricing_override_event_id=NULL,floor_fee=100 WHERE case_no=%s',
+                               (case_no,))
+            cursor.execute("UPDATE orders SET status='歷史訂單－服務完成' WHERE case_no=%s", (no_adoption,))
+            cursor.execute('UPDATE orders SET service_days=0,floor_fee=0 WHERE case_no=%s', (cases['zero'],))
+            cursor.execute('UPDATE orders SET service_days=NULL WHERE case_no=%s', (cases['incomplete'],))
+            for event_owner, projection_case in ((cases['formal'], cases['formal']),
+                                                  (cases['donor'], cases['mismatched-event'])):
+                event_id, adoption_id = _seed_historical_total_volume_event(cursor, event_owner)
+                cursor.execute(
+                    'INSERT INTO historical_service_day_projections(case_no,current_event_id,historical_adoption_receipt_id,'
+                    'day_revision,total_actual_service_days,total_actual_service_hours) VALUES(%s,%s,%s,1,2,3.5)',
+                    (projection_case, event_id, adoption_id))
+        connection.commit()
+        before = _historical_total_snapshot(connection)
+        expected = {'formal': 770, 'mismatched-event': 16100, 'adopted': 16100, 'zero': 0, 'incomplete': None}
+        requested = tuple(cases[name] for name in expected) + (no_adoption, current, missing)
+        for name, total in expected.items():
+            assert query_case_pricing_total(connection, cases[name]) == total
+        assert query_case_pricing_total(connection, no_adoption) is None
+        counted = _HistoricalTotalReadConnection(connection)
+        batch = query_historical_case_pricing_totals(counted, requested)
+        assert len(counted.statements) == 1
+        assert {name: batch[cases[name]].total_ntd for name in expected} == expected
+        assert batch[no_adoption].status == 'historical' and batch[no_adoption].total_ntd is None
+        assert batch[current].status == 'not_historical' and batch[current].total_ntd is None
+        assert batch[missing].status == 'missing' and batch[missing].total_ntd is None
+        assert cases['donor'] not in batch
+        assert tuple(batch) == requested
+        assert _historical_total_snapshot(connection) == before
+    finally:
+        connection.close()

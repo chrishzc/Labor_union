@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 import json
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 from zoneinfo import ZoneInfo
 
 from pymysql.cursors import DictCursor
@@ -309,6 +309,146 @@ def query_case_pricing_total(connection, case_no: str, *, for_update: bool = Fal
             ))
     except ValueError:
         return None
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalCasePricingTotal:
+    case_no: str
+    status: Literal['historical', 'not_historical', 'missing']
+    total_ntd: int | None
+
+
+def query_historical_case_pricing_totals(
+    connection: Any, case_nos: tuple[str, ...],
+) -> dict[str, HistoricalCasePricingTotal]:
+    """Read only historical T for at most 100 canonical case IDs, in at most two queries."""
+    if len(case_nos) > 100:
+        raise ValueError('historical_pricing_batch_too_large')
+    if not case_nos:
+        return {}
+    if (any(not isinstance(case_no, str) or not case_no.strip() for case_no in case_nos)
+            or len(set(case_nos)) != len(case_nos)):
+        raise ValueError('historical_pricing_case_ids_invalid')
+    placeholders = ','.join('%s' for _ in case_nos)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            'SELECT o.case_no,o.status,o.service_days,o.service_hours_per_day,o.floor_fee,'
+            'o.pricing_policy_id,o.pricing_override_event_id,c.identity_status AS client_identity_status,'
+            'p.id AS bound_policy_id,p.policy_json,e.id AS override_event_id,e.pricing_json,'
+            't.client_hourly_rate_ntd,h.id AS historical_volume_event_id,'
+            'd.total_actual_service_hours,h.historical_floor_fee_ntd,'
+            'EXISTS(SELECT 1 FROM historical_order_adoption_receipts ar '
+            "WHERE ar.case_no=o.case_no AND ar.outcome='adopted') AS has_adoption "
+            'FROM orders o JOIN clients c ON c.case_no=o.case_no '
+            'LEFT JOIN accounting_pricing_policies p ON p.id=o.pricing_policy_id '
+            'LEFT JOIN case_pricing_events e ON e.id=o.pricing_override_event_id AND e.case_no=o.case_no '
+            'LEFT JOIN client_payment_terms t ON t.case_no=o.case_no '
+            'LEFT JOIN (historical_service_day_projections d JOIN historical_service_day_events h '
+            'ON h.id=d.current_event_id AND h.case_no=d.case_no) ON d.case_no=o.case_no '
+            f'WHERE o.case_no IN ({placeholders})',
+            case_nos,
+        )
+        by_case = {str(row['case_no']): row for row in cursor.fetchall()}
+
+    result: dict[str, HistoricalCasePricingTotal] = {}
+    policies: dict[str, PricingPolicy] = {}
+    for case_no in case_nos:
+        row = by_case.get(case_no)
+        if row is None:
+            result[case_no] = HistoricalCasePricingTotal(case_no, 'missing', None)
+            continue
+        if not str(row['status']).startswith('歷史'):
+            result[case_no] = HistoricalCasePricingTotal(case_no, 'not_historical', None)
+            continue
+        result[case_no] = HistoricalCasePricingTotal(case_no, 'historical', None)
+        try:
+            pricing = _historical_batch_pricing(row)
+            if isinstance(pricing, PricingPolicy):
+                policies[case_no] = pricing
+            elif pricing is not None:
+                result[case_no] = HistoricalCasePricingTotal(
+                    case_no, 'historical', _historical_batch_total(row, pricing),
+                )
+        except ValueError:
+            continue
+
+    if policies:
+        from infrastructure.mysql.case_architecture_bootstrap_repository import _effective_multi_birth_count
+
+        birth_placeholders = ','.join('%s' for _ in policies)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                'SELECT case_no,survey_details,effective_values_json FROM ('
+                'SELECT b.bound_case_no AS case_no,b.survey_details,s.effective_values_json,'
+                'ROW_NUMBER() OVER (PARTITION BY b.bound_case_no ORDER BY b.id) AS birth_rank '
+                'FROM beclass_records b LEFT JOIN beclass_record_correction_states s '
+                'ON s.beclass_record_id=b.id '
+                f'WHERE b.bound_case_no IN ({birth_placeholders})'
+                ') births WHERE birth_rank<=2 ORDER BY case_no,birth_rank',
+                tuple(policies),
+            )
+            births: dict[str, list[Mapping[str, Any]]] = {}
+            for birth in cursor.fetchall():
+                births.setdefault(str(birth['case_no']), []).append(birth)
+        for case_no, policy in policies.items():
+            case_births = births.get(case_no, [])
+            if len(case_births) > 1:
+                continue
+            try:
+                twins = bool(case_births and _effective_multi_birth_count(case_births[0]) == '雙胞胎')
+                row = by_case[case_no]
+                pricing = policy.for_case(str(row['client_identity_status']), twins=twins)
+                result[case_no] = HistoricalCasePricingTotal(
+                    case_no, 'historical', _historical_batch_total(row, pricing),
+                )
+            except ValueError:
+                continue
+    return result
+
+
+def _historical_batch_pricing(row: Mapping[str, Any]) -> CasePricingTerms | PricingPolicy | None:
+    override = None
+    if row['pricing_override_event_id'] is not None:
+        if row['override_event_id'] is None:
+            raise ValueError('case_pricing_override_missing')
+        payload = _object(row['pricing_json'])
+        if _event_rate_authority(payload) != 'legacy':
+            override = terms_from_payload(payload)
+    if row['pricing_policy_id'] is not None:
+        if row['bound_policy_id'] is None:
+            raise ValueError('case_pricing_bound_policy_missing')
+        policy = policy_from_payload(row['policy_json'])
+        if override is not None:
+            return replace(override, deposit_service_days=policy.for_case(
+                str(row['client_identity_status']),
+            ).deposit_service_days)
+        return policy
+    if override is not None:
+        return override
+    raw_rate = row['client_hourly_rate_ntd']
+    if not raw_rate:
+        return None
+    identity = str(row['client_identity_status'])
+    rule, cap = _legacy_rule_and_cap(identity)
+    rate = int(raw_rate)
+    rates = HourlyRates(rate, rate)
+    return CasePricingTerms(identity, rule, cap, rates, rates)
+
+
+def _historical_batch_total(row: Mapping[str, Any], pricing: CasePricingTerms) -> int | None:
+    from domains.client_finance.pricing_policy import calculate_case_total_amount
+
+    if row['historical_volume_event_id'] is not None:
+        hours, floor = row['total_actual_service_hours'], row['historical_floor_fee_ntd']
+        if hours is None or floor is None:
+            return None
+        return calculate_case_total_amount(pricing, ((Decimal(str(hours)), False),), int(floor))
+    if not row['has_adoption']:
+        return None
+    if any(row.get(key) is None for key in ('floor_fee', 'service_hours_per_day', 'service_days')):
+        return None
+    hours = Decimal(str(row['service_hours_per_day'])) * int(row['service_days'])
+    return calculate_case_total_amount(pricing, ((hours, False),), int(row['floor_fee']))
 
 
 def payroll_tiers(terms):
