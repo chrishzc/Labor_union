@@ -5604,3 +5604,50 @@ def test_historical_accounting_case_list_route_paginates_past_first_page_real_my
         assert item['case_total_ntd'] == original['case_total_ntd']
         assert item['collection_progress'] == original['collection_progress']
         assert item['ongoing_completed'] == original['ongoing_completed']
+
+
+
+def test_historical_accounting_case_list_current_route_returns_client_gross_not_staff_mysql(database: str) -> None:
+    from api.dependencies.admin_auth import require_admin
+    from api.routes.finance_import import router as finance_router
+
+    case_no = 'list466-current-' + uuid4().hex[:8]
+    seed_case(case_no, '非市民')
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute('INSERT INTO client_finance_accounts(case_no) VALUES(%s)', (case_no,))
+            _seed_historical_total_original_rate(cursor, case_no)
+            cursor.execute(
+                "INSERT INTO case_pricing_events(case_no,resulting_revision,pricing_json,actor,reason,created_at_utc) "
+                "VALUES(%s,1,%s,'synthetic','current case list T parity',UTC_TIMESTAMP(6))",
+                (case_no, json.dumps({'identity_name': '非市民', 'rule': 'non_citizen', 'subsidy_hours': 0,
+                                      'client': {'covered': 0, 'excess': 355},
+                                      'payroll': {'covered': 0, 'excess': 337}})),
+            )
+            cursor.execute(
+                'UPDATE orders SET pricing_policy_id=NULL,pricing_override_event_id=%s,pricing_revision=1 WHERE case_no=%s',
+                (cursor.lastrowid, case_no),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    app = FastAPI()
+    app.include_router(finance_router)
+    def principal():
+        return AdminPrincipal(id=None, username='list-test', display_name='Synthetic finance list', role='system_admin')
+
+    app.dependency_overrides[require_system_admin] = principal
+    app.dependency_overrides[require_admin] = principal
+    with TestClient(app) as http:
+        listing = http.get('/api/v1/finance-import/accounting/case-list',
+                           params={'sub_tab': 'all', 'query_text': case_no})
+        details = http.get(f'/api/v1/finance-import/cases/{case_no}/accounting')
+        assert listing.status_code == details.status_code == 200, (listing.text, details.text)
+        page = listing.json()['data']
+        assert page['total_count'] == 1
+        assert page['items'][0]['order']['case_no'] == case_no
+        # 20 days × 8 hours × 355 client rate. The 337 staff rate would yield 53,920.
+        assert page['items'][0]['accounting']['case_total_ntd'] == 56800
+        assert details.json()['data']['case_total_ntd'] == 56800
