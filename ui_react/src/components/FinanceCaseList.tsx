@@ -1,37 +1,20 @@
 /** Ongoing and all cases list; owner queries supply stages and accounting amounts. */
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import './FinanceCaseAccounting.css';
-import { loadAllOrderSummaries, ordersQueryClient } from '../api/orders/order_query_client';
-import type { OrderSummaryItem } from '../api/orders/order_query_schemas';
-import { loadAllCoreStageTimelines } from '../api/orders/load_all_core_stage_timelines';
-import type { OrderCoreStageTimeline } from '../api/orders/order_core_stage_projection_schemas';
-import { financeAccountingClient, type CaseAccounting } from '../api/finance_import/finance_accounting_client';
+import { financeAccountingClient, type FinanceCaseListPage, type FinanceCaseListStage } from '../api/finance_import/finance_accounting_client';
 import { financeMoney } from './FinanceReceiptsWorkspace';
 import { paymentOverdueReminderClient, type CasePaymentReminder } from '../api/line_order_groups/payment_overdue_reminder_client';
 import { lastNotification, notificationTime, notificationStatus } from './FinanceCaseNotice';
 
-type Row = {
-  order: OrderSummaryItem;
+type Row = FinanceCaseListPage['items'][number] & {
   notices?: CasePaymentReminder[];
-  timeline?: OrderCoreStageTimeline;
   freshness: 'current' | 'stale';
-} & (
-  | { accountingRead: 'ready'; accounting: CaseAccounting }
-  | { accountingRead: 'failed' | 'not_requested'; accounting?: never }
-);
-type CaseCursor = OrderSummaryItem['case_no'] | null;
+};
 const casePageSize = 20;
-function compareCaseNos(left: string, right: string): number {
-  return left.localeCompare(right) || (left < right ? -1 : left > right ? 1 : 0);
-}
-type Stage = 'deposit' | 'first' | 'second' | 'scheme';
 const stageLabels = { deposit: '訂金', first: '第一期', second: '第二期', scheme: '設定補助退款方案' };
 const money = (value: number | bigint | null | undefined) => value == null ? '待確認' : financeMoney(value);
 function taipeiDate() {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
-}
-function hasEnteredDeposit(timeline: OrderCoreStageTimeline) {
-  return (timeline.current_core_stage_ordinal ?? 0) >= 8 || (timeline.historical_current_owner_stage_ordinal ?? 0) >= 8 || timeline.core_stages[7]?.status === 'completed';
 }
 function dateStatus(row: Row, today: string) {
   if (row.accounting?.ongoing_completed) return '已結清';
@@ -57,168 +40,75 @@ export function FinanceCaseList({
   const [rows, setRows] = useState<Row[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [stage, setStage] = useState('all');
-  const [timing, setTiming] = useState('all');
+  const [stage, setStage] = useState<FinanceCaseListStage | 'all'>('all');
+  const [timing, setTiming] = useState<'all' | 'action' | 'future'>('all');
   const [request, setRequest] = useState(0);
   const [unknownScope, setUnknownScope] = useState(0);
-  const [cursorHistory, setCursorHistory] = useState<CaseCursor[]>([null]);
+  const [cursorHistory, setCursorHistory] = useState<Array<string | null>>([null]);
+  const [unresolvedAccounting, setUnresolvedAccounting] = useState(0);
+  const [totalCount, setTotalCount] = useState(0);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const scopeRef = useRef('');
   const staleDescriptionId = useId();
   const today = taipeiDate();
 
+  const cursor = cursorHistory.at(-1) ?? null;
+  const hasNextPage = nextCursor !== null;
+  const shown = rows;
+  const unresolvedEligibility = unknownScope > 0 && (subTab === 'ongoing' || stage !== 'all' || timing !== 'all');
+  const incompleteResults = unresolvedAccounting > 0 || unresolvedEligibility;
+
   useEffect(() => {
-    if (scopeRef.current !== query) {
-      scopeRef.current = query;
+    const scope = JSON.stringify([query, subTab, stage, timing, cursor]);
+    if (scopeRef.current !== scope) {
+      scopeRef.current = scope;
       setRows([]);
     } else {
       setRows(previous => previous.map(row => ({ ...row, freshness: 'stale' })));
     }
     const controller = new AbortController();
+    const { signal } = controller;
     setLoading(true);
     setError('');
-    setUnknownScope(0);
-    void Promise.all([
-      loadAllOrderSummaries(
-        (params, options) => ordersQueryClient.getOrderSummaries(params, options),
-        { page_size: 100, ...(query ? { query_text: query } : {}) },
-        { signal: controller.signal }
-      ),
-      loadAllCoreStageTimelines({ lifecycle_scope: 'all', page_size: 200 }, { signal: controller.signal })
-    ]).then(async ([page, timelines]) => {
-      if (controller.signal.aborted) return;
-      const byCase = new Map(timelines.items.map(item => [item.case_no, item]));
-      const eligible = page.items;
-      const reminderCaseNos = eligible.flatMap(order => {
-        const timeline = byCase.get(order.case_no);
-        return timeline && hasEnteredDeposit(timeline) ? [order.case_no] : [];
-      });
-      const reminderIndexes = new Map(eligible.map((order, index) => [order.case_no, index]));
-      const reminderCases = new Set<string>();
-      const reminderResultsByCase = new Map<string, CasePaymentReminder[]>();
-      const reminderResultsReady = new Set<string>();
-      const remindersPromise = reminderCaseNos.length
-        ? paymentOverdueReminderClient.cases(reminderCaseNos, controller.signal)
-        : Promise.resolve([] as Awaited<ReturnType<typeof paymentOverdueReminderClient.cases>>);
-      setUnknownScope(page.items.filter(order => !byCase.has(order.case_no)).length);
-      const collected: Array<Row | undefined> = new Array(eligible.length);
-      let completed = 0;
-      let nextPublication = 1;
-      const publishCompletedRows = (): void => {
-        if (controller.signal.aborted) return;
-        const snapshot = collected.slice();
-        const pendingReminderCases = new Set(reminderCases);
-        const readyReminderCases = new Set(reminderResultsReady);
-        setRows(previous => {
-          if (controller.signal.aborted) return previous;
-          const previousByCase = new Map(previous.map(row => [row.order.case_no, row]));
-          return eligible.flatMap((order, current) => {
-            if (pendingReminderCases.has(order.case_no) && !readyReminderCases.has(order.case_no)) {
-              const stale = previousByCase.get(order.case_no);
-              return stale ? [stale] : [];
-            }
-            const row = snapshot[current] ?? previousByCase.get(order.case_no);
-            return row ? [row] : [];
-          });
-        });
-      };
-      const reminderCompletion = remindersPromise.then(results => {
-        for (const caseNo of reminderCaseNos) reminderResultsReady.add(caseNo);
-        for (const result of results) {
-          if (result.status === 'success') reminderResultsByCase.set(result.case_no, result.notices);
-          const current = reminderIndexes.get(result.case_no);
-          if (current === undefined) continue;
-          const row = collected[current];
-          const notices = reminderResultsByCase.get(result.case_no);
-          if (row && notices) collected[current] = { ...row, notices };
-        }
-        publishCompletedRows();
-      }).catch(error => {
-        if (controller.signal.aborted) throw error;
-        for (const caseNo of reminderCaseNos) reminderResultsReady.add(caseNo);
-        publishCompletedRows();
-      });
-      let index = 0;
-      await Promise.all(Array.from({ length: Math.min(4, eligible.length) }, async () => {
-        while (index < eligible.length && !controller.signal.aborted) {
-          const current = index++;
-          const order = eligible[current];
-          const timeline = byCase.get(order.case_no);
-          const entered = timeline ? hasEnteredDeposit(timeline) : false;
-          if (entered) {
-            try {
-              const accounting = await financeAccountingClient.query(order.case_no, controller.signal);
-              const progress = accounting.collection_progress;
-              if (!accounting.ongoing_completed && progress?.sources_complete && progress.stage !== 'scheme') {
-                reminderCases.add(order.case_no);
-              }
-              collected[current] = {
-                order,
-                accountingRead: 'ready',
-                accounting,
-                ...(reminderResultsByCase.has(order.case_no) ? { notices: reminderResultsByCase.get(order.case_no) } : {}),
-                timeline,
-                freshness: 'current'
-              };
-            } catch {
-              collected[current] = { order, timeline, accountingRead: 'failed', freshness: 'current' };
-            }
-            publishCompletedRows();
-          } else {
-            collected[current] = { order, timeline, accountingRead: 'not_requested', freshness: 'current' };
-            publishCompletedRows();
-          }
-          completed += 1;
-          if (completed >= nextPublication) {
-            nextPublication *= 2;
-            publishCompletedRows();
-          }
-        }
-      }));
-      await reminderCompletion;
-      if (!controller.signal.aborted) setRows(collected.filter((row): row is Row => row !== undefined));
+    void financeAccountingClient.queryCaseList({
+      sub_tab: subTab,
+      ...(stage === 'all' ? {} : { stage }),
+      timing,
+      page_size: casePageSize,
+      ...(query ? { query_text: query } : {}),
+      ...(cursor ? { after_case_no: cursor } : {}),
+    }, signal).then(async page => {
+      if (signal.aborted) return;
+      if (!page.items.length && cursor !== null && !page.unresolved_accounting_count && !page.unknown_timeline_count) {
+        setCursorHistory(previous => previous.slice(0, -1));
+        return;
+      }
+      setRows(page.items.map(row => ({ ...row, freshness: 'current' })));
+      setTotalCount(page.total_count);
+      setUnknownScope(page.unknown_timeline_count);
+      setUnresolvedAccounting(page.unresolved_accounting_count);
+      setNextCursor(page.next_cursor);
+      const reminderCases = page.items.flatMap(({ order, accounting }) =>
+        accounting && !accounting.ongoing_completed
+          && accounting.collection_progress.sources_complete
+          && accounting.collection_progress.stage !== 'scheme' ? [order.case_no] : []);
+      if (reminderCases.length) {
+        await paymentOverdueReminderClient.cases(reminderCases, signal).then(results => {
+          if (signal.aborted) return;
+          const notices = new Map(results.flatMap(result => result.status === 'success'
+            ? [[result.case_no, result.notices] as const] : []));
+          setRows(previous => previous.map(row => ({
+            ...row, notices: notices.get(row.order.case_no),
+          })));
+        }).catch(() => {});
+      }
     }).catch(() => {
-      if (!controller.signal.aborted) setError('暫時無法讀取案件帳務或案件進度。請按「查詢案件」重試。');
+      if (!signal.aborted) setError('暫時無法讀取案件帳務或案件進度。請按「查詢案件」重試。');
     }).finally(() => {
-      if (!controller.signal.aborted) setLoading(false);
+      if (!signal.aborted) setLoading(false);
     });
     return () => controller.abort();
-  }, [query, revision, request]);
-
-  const unresolvedAccounting = rows.filter(row => row.accountingRead === 'failed').length;
-  const unresolvedEligibility = unknownScope > 0 && (subTab === 'ongoing' || stage !== 'all' || timing !== 'all');
-  const incompleteResults = unresolvedAccounting > 0 || unresolvedEligibility;
-  const matched = useMemo(() => rows.filter(row => {
-    const isCompleted = Boolean(row.accounting?.ongoing_completed);
-    if (subTab === 'ongoing') {
-      if (isCompleted) return false;
-      const entered = row.timeline ? hasEnteredDeposit(row.timeline) : false;
-      if (!entered) return false;
-    }
-    if (stage !== 'all' && row.accounting?.collection_progress?.stage !== stage) return false;
-    if (timing !== 'all') {
-      if (isCompleted) return false;
-      const state = dateStatus(row, today);
-      if (timing === 'future' ? state !== '未到期' : state === '未到期') return false;
-    }
-    return true;
-  }).sort((left, right) => compareCaseNos(left.order.case_no, right.order.case_no)), [rows, subTab, stage, timing, today]);
-  const cursor = cursorHistory[cursorHistory.length - 1] ?? null;
-  const remaining = cursor === null ? matched : matched.filter(row => compareCaseNos(row.order.case_no, cursor) > 0);
-  const shown = remaining.slice(0, casePageSize);
-  const hasNextPage = remaining.length > casePageSize;
-
-  useEffect(() => {
-    if (loading || error || incompleteResults) return;
-    setCursorHistory(previous => {
-      let length = previous.length;
-      while (length > 1) {
-        const previousCursor = previous[length - 1];
-        if (previousCursor == null || matched.some(row => compareCaseNos(row.order.case_no, previousCursor) > 0)) break;
-        length -= 1;
-      }
-      return length === previous.length ? previous : previous.slice(0, length);
-    });
-  }, [matched, loading, error, incompleteResults]);
+  }, [query, revision, request, subTab, stage, timing, cursor]);
 
   return (
     <section className="case-accounting finance-ongoing-list" aria-label={subTab === 'ongoing' ? '進行中案件清單' : '所有案件清單'}>
@@ -266,7 +156,7 @@ export function FinanceCaseList({
         </label>
         <label>
           目前階段
-          <select aria-label="目前階段" value={stage} onChange={event => { setStage(event.target.value); setCursorHistory([null]); }}>
+          <select aria-label="目前階段" value={stage} onChange={event => { setStage(event.target.value as FinanceCaseListStage | 'all'); setCursorHistory([null]); }}>
             <option value="all">全部階段</option>
             {Object.entries(stageLabels).map(([key, label], index) => (
               <option key={key} value={key}>{index + 1}. {label}</option>
@@ -275,7 +165,7 @@ export function FinanceCaseList({
         </label>
         <label>
           時效篩選
-          <select aria-label="時效篩選" value={timing} onChange={event => { setTiming(event.target.value); setCursorHistory([null]); }}>
+          <select aria-label="時效篩選" value={timing} onChange={event => { setTiming(event.target.value as 'all' | 'action' | 'future'); setCursorHistory([null]); }}>
             <option value="all">全部狀態</option>
             <option value="action">目前待處理／待確認</option>
             <option value="future">款項未到期</option>
@@ -283,7 +173,7 @@ export function FinanceCaseList({
         </label>
         <button className="finance-btn-primary" disabled={loading}>查詢案件</button>
         <div className="finance-ongoing-count" aria-busy={loading}>
-          <strong>{loading || error || incompleteResults ? '—' : matched.length}</strong> 案
+          <strong>{loading || error || incompleteResults ? '—' : totalCount}</strong> 案
           <small>查核日 {today}（台灣時間）</small>
         </div>
       </form>
@@ -319,9 +209,7 @@ export function FinanceCaseList({
             <tbody>
               {shown.map(row => {
                 const { order, accounting: a } = row;
-                const caseTotal = order.order_status === '成立後未服務' && a
-                  ? a.staff_items.filter(item => item.direction === 'payable').reduce((sum, item) => sum + item.expected_ntd, 0)
-                  : a?.case_total_ntd;
+                const caseTotal = a?.case_total_ntd;
                 const isCompleted = Boolean(a?.ongoing_completed);
                 const progress = a?.collection_progress;
                 const current = progress?.stage;
@@ -355,7 +243,7 @@ export function FinanceCaseList({
                             ? stageLabels[progress.stage] + '來源待確認'
                             : current === 'scheme'
                             ? '設定補助退款方案'
-                            : '待收' + stageLabels[current as Stage]}
+                            : '待收' + stageLabels[current as FinanceCaseListStage]}
                         </strong>
                         <span
                           className={
@@ -393,7 +281,7 @@ export function FinanceCaseList({
                         <button className="finance-btn-secondary" onClick={() => onCase(order.case_no)}>
                           查看案件
                         </button>
-                        {current&&current!=='scheme'&&progress?.sources_complete&&(progress.remaining_ntd??0)>0&&notice?.can_send&&(notice.payment?.remaining_amount_ntd??0)>0&&!notice.history.some(task=>['pending','processing','retryable_failed'].includes(task.status))&&<button className="finance-btn-primary" onClick={()=>onCase(order.case_no,current)}>發出提醒</button>}
+                        {row.freshness==='current'&&!isCompleted&&current&&current!=='scheme'&&progress?.sources_complete&&(progress.remaining_ntd??0)>0&&notice?.can_send&&(notice.payment?.remaining_amount_ntd??0)>0&&!notice.history.some(task=>['pending','processing','retryable_failed'].includes(task.status))&&<button className="finance-btn-primary" onClick={()=>onCase(order.case_no,current)}>發出提醒</button>}
                       </div>
                     </td>
                   </tr>
@@ -413,15 +301,14 @@ export function FinanceCaseList({
         <div className="finance-row-actions">
           <span>{loading ? '正在讀取完整搜尋結果…' : incompleteResults
             ? <>搜尋結果尚未完整；本頁顯示 {shown.length} 案</>
-            : matched.length <= casePageSize && cursor === null
-            ? <>搜尋範圍共 {matched.length} 案；已顯示全部{subTab === 'ongoing' ? '進行中案件' : '案件'}</>
-            : <>搜尋範圍共 {matched.length} 案；本頁顯示 {shown.length} 案</>}</span>
-          {(matched.length > casePageSize || cursor !== null) && (
+            : totalCount <= casePageSize && cursor === null
+            ? <>搜尋範圍共 {totalCount} 案；已顯示全部{subTab === 'ongoing' ? '進行中案件' : '案件'}</>
+            : <>搜尋範圍共 {totalCount} 案；本頁顯示 {shown.length} 案</>}</span>
+          {(totalCount > casePageSize || cursor !== null) && (
             <>
               <button type="button" className="finance-btn-secondary" disabled={loading || cursorHistory.length <= 1} onClick={() => setCursorHistory(previous => previous.slice(0, -1))}>上一頁</button>
               <button type="button" className="finance-btn-secondary" disabled={loading || !hasNextPage} onClick={() => {
-                const lastRow = shown[shown.length - 1];
-                if (lastRow) setCursorHistory(previous => [...previous, lastRow.order.case_no]);
+                if (nextCursor) setCursorHistory(previous => [...previous, nextCursor]);
               }}>下一頁</button>
             </>
           )}

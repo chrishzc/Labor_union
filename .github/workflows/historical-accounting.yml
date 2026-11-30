@@ -438,6 +438,8 @@ jobs:
           npm test --
           src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/workspace.test.tsx
           src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/finance_case_list_progressive.test.tsx
+          src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/finance_case_list_backend.test.tsx
+          src/tests/finance_request_lifecycle.test.tsx
           src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/compact_case_drawer.test.tsx
           src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/bank_reconciliation_workspace.test.tsx
           src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/import_retry.test.tsx

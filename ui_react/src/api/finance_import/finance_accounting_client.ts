@@ -1,6 +1,7 @@
 /** Typed archive commands and case facts; never infer settlement in the browser. */
 import { z } from 'zod';
 import { exactNtd } from '../shared/exact_ntd';
+import { OrderSummaryItemSchema } from '../orders/order_query_schemas';
 import { StaffFundingPortionSchema } from '../staff_payables/staff_payables_query_schemas';
 import { historicalMarkerSchema } from './monthly_accounting_client';
 import { transport } from '../shared/transport';
@@ -75,6 +76,38 @@ const caseDetail = detail.extend({
 });
 const receipt = z.strictObject({ identity: z.string().nullable(), saved_count: money, excluded_count: money });
 const envelope = <T extends z.ZodTypeAny>(data: T) => z.strictObject({ success: z.literal(true), message: z.string(), data, error: z.string().nullable().optional() });
+const financeCaseListSchema = z.strictObject({
+  items: z.array(z.strictObject({
+    order: OrderSummaryItemSchema,
+    accounting: z.strictObject({
+      case_total_ntd: exactNtd.nullable(),
+      collection_progress: z.strictObject({
+        stage: z.enum(['deposit', 'first', 'second', 'scheme']),
+        sources_complete: z.boolean(),
+        expected_ntd: exactNtd.nullable(),
+        received_ntd: exactNtd.nullable(),
+        remaining_ntd: exactNtd.nullable(),
+        due_date: z.string().nullable(),
+      }),
+      ongoing_completed: z.boolean(),
+    }).nullable(),
+    accounting_read_failed: z.boolean(),
+  })),
+  total_count: money.nonnegative(),
+  unknown_timeline_count: money.nonnegative(),
+  unresolved_accounting_count: money.nonnegative(),
+  next_cursor: z.string().nullable(),
+});
+export type FinanceCaseListPage = z.infer<typeof financeCaseListSchema>;
+export type FinanceCaseListStage = 'deposit' | 'first' | 'second' | 'scheme';
+type FinanceCaseListRequest = {
+  sub_tab: 'ongoing' | 'all';
+  stage?: FinanceCaseListStage;
+  timing: 'all' | 'action' | 'future';
+  page_size: number;
+  query_text?: string;
+  after_case_no?: string;
+};
 export type CaseAccounting = z.infer<typeof caseDetail>;
 export type AccountingWarning = z.infer<typeof warning>;
 export type AccountingItem = z.infer<typeof item>;
@@ -96,6 +129,21 @@ function verify(data: CaseAccounting, caseNo: string) {
   return data;
 }
 export const financeAccountingClient = {
+  async queryCaseList(request: FinanceCaseListRequest, signal?: AbortSignal): Promise<FinanceCaseListPage> {
+    const params = new URLSearchParams();
+    for (const [name, value] of Object.entries(request)) {
+      if (value !== undefined) params.set(name, String(value));
+    }
+    const page = decodePayload(envelope(financeCaseListSchema), await transport.get(
+      '/api/v1/finance-import/accounting/case-list?' + params, options(signal),
+    )).data;
+    if (page.items.length > request.page_size || page.items.length > page.total_count
+        || page.items.length !== new Set(page.items.map(row => row.order.case_no)).size
+        || (page.next_cursor !== null && page.next_cursor !== page.items.at(-1)?.order.case_no)) {
+      throw new ApiDecodeError('案件帳務清單分頁資料不一致。');
+    }
+    return page;
+  },
   async previewSubsidyPlan(caseNo:string,command:SubsidyPlanCommand,signal?:AbortSignal){const result=decodePayload(envelope(subsidyPlanPreviewSchema),await transport.post(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting/subsidy-plan/preview`,command,options(signal))).data;if(result.case_no!==caseNo||result.scheme!==command.scheme||result.plan_version!==command.expected_version)throw new ApiDecodeError('補助方案預檢與目前案件或版本不一致。');return result;},
   async subsidyPlan(caseNo:string,signal?:AbortSignal){return verifyPlan(decodePayload(envelope(subsidyPlanSchema),await transport.get(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting/subsidy-plan`,options(signal))).data,caseNo);},
   async saveSubsidyPlan(caseNo:string,command:SubsidyPlanCommand,key:string){const result=decodePayload(envelope(z.strictObject({case_no:z.string(),applied_version:z.number().int().positive(),plan:subsidyPlanSchema})),await transport.post(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting/subsidy-plan`,command,{...options(),headers:{'Idempotency-Key':key}})).data;if(result.case_no!==caseNo||result.applied_version!==command.expected_version+1||result.applied_version>result.plan.version)throw new ApiDecodeError('方案儲存結果與原操作不一致。');verifyPlan(result.plan,caseNo);return result;},

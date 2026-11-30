@@ -24,7 +24,7 @@ vi.mock('../../../../../../../api/client_finance/difference_resolution_client',(
 vi.mock('../../../../../../../api/client_finance/client_receipt_query_client',()=>({clientReceiptQueryClient:{query:vi.fn()}}));
 vi.mock('../../../../../../../api/orders/order_query_client', async importOriginal => ({ ...await importOriginal<typeof import('../../../../../../../api/orders/order_query_client')>(), ordersQueryClient: { getOrderSummaries: vi.fn(), getOrderDetail: vi.fn().mockResolvedValue({case_no:'115000701',actual_start_date:'2026-10-01',actual_end_date:'2026-10-31'}) } }));
 
-vi.mock('../../../../../../../api/finance_import/finance_accounting_client', async importOriginal => ({ ...await importOriginal<typeof import('../../../../../../../api/finance_import/finance_accounting_client')>(), financeAccountingClient: { arrangement:vi.fn(),confirmArrangement:vi.fn(),query: vi.fn(), warnings: vi.fn(), dismiss: vi.fn(), duplicate: vi.fn(), download: vi.fn(), downloadLegacyReferences: vi.fn() } }));
+vi.mock('../../../../../../../api/finance_import/finance_accounting_client', async importOriginal => ({ ...await importOriginal<typeof import('../../../../../../../api/finance_import/finance_accounting_client')>(), financeAccountingClient: { arrangement:vi.fn(),confirmArrangement:vi.fn(),query: vi.fn(), queryCaseList: vi.fn(), warnings: vi.fn(), dismiss: vi.fn(), duplicate: vi.fn(), download: vi.fn(), downloadLegacyReferences: vi.fn() } }));
 
 function detail(caseNo = '115000701'): CaseAccounting {
   return { case_no: caseNo, client_name: '測試客戶', receivable_ntd: 10000, received_ntd: 10030, payable_ntd: 10000, paid_ntd: 9970, pending_warning_count: 1,
@@ -40,7 +40,12 @@ function orderPage(cases: string[], client_name = '測試客戶', next_cursor: s
   return { items: cases.map(case_no => ({ case_no, client_name, order_status: '訂單完成', staff_name: null, identity_status: null,
     start_date: null, end_date: null, actual_start_date: null, actual_end_date: null, service_days: null, total_employer_self_pay_payable: null })), next_cursor, etag: 'a'.repeat(64) };
 }
-beforeEach(() => { vi.clearAllMocks(); vi.mocked(paymentOverdueReminderClient.case).mockResolvedValue([]); vi.mocked(paymentOverdueReminderClient.cases).mockResolvedValue([]); ongoingTestCases.clear(); vi.mocked(loadAllCoreStageTimelines).mockImplementation(async()=>({items:[...ongoingTestCases].map(case_no=>({case_no,current_core_stage_ordinal:8,historical_current_owner_stage_ordinal:null,core_stages:[]})),next_cursor:null} as unknown as Awaited<ReturnType<typeof loadAllCoreStageTimelines>>)); vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValue(orderPage([])); vi.mocked(clientReceiptQueryClient.query).mockResolvedValue({case_no:'115000701',account_version:0,bank_facts:[],obligations:[]}); });
+function listPage(cases: string[], client = '測試客戶') {
+  return { items: orderPage(cases, client).items.map(order => ({
+    order, accounting: null, accounting_read_failed: false,
+  })), next_cursor: null, total_count: cases.length, unknown_timeline_count: 0, unresolved_accounting_count: 0 };
+}
+beforeEach(() => { vi.clearAllMocks(); vi.mocked(financeAccountingClient.queryCaseList).mockResolvedValue(listPage([])); vi.mocked(paymentOverdueReminderClient.case).mockResolvedValue([]); vi.mocked(paymentOverdueReminderClient.cases).mockResolvedValue([]); ongoingTestCases.clear(); vi.mocked(loadAllCoreStageTimelines).mockImplementation(async()=>({items:[...ongoingTestCases].map(case_no=>({case_no,current_core_stage_ordinal:8,historical_current_owner_stage_ordinal:null,core_stages:[]})),next_cursor:null} as unknown as Awaited<ReturnType<typeof loadAllCoreStageTimelines>>)); vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValue(orderPage([])); vi.mocked(clientReceiptQueryClient.query).mockResolvedValue({case_no:'115000701',account_version:0,bank_facts:[],obligations:[]}); });
 describe('案件帳務及成功明細', () => {
   it('refreshes original difference facts after reconciliation in the owning tools', async () => {
     let received = 0;
@@ -113,9 +118,21 @@ describe('案件帳務及成功明細', () => {
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
   });
 
-  it('keeps same-name cases distinct until explicit selection',async()=>{vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValue(orderPage(['115000701','115000702'],'同名客戶'));vi.mocked(financeAccountingClient.query).mockImplementation(async caseNo=>detail(caseNo));const onCase=vi.fn();render(<FinanceCaseList onCase={onCase}/>);await screen.findByRole('button',{name:'115000702'});expect(onCase).not.toHaveBeenCalled();fireEvent.click(screen.getByRole('button',{name:'115000702'}));expect(onCase).toHaveBeenCalledWith('115000702');});
-  it('lists explicitly selectable non-citizen cases',async()=>{vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValue(orderPage(['115000701','A115001']));vi.mocked(financeAccountingClient.query).mockImplementation(async caseNo=>detail(caseNo));const onCase=vi.fn();render(<FinanceCaseList onCase={onCase}/>);await screen.findByRole('button',{name:'A115001'});expect(onCase).not.toHaveBeenCalled();fireEvent.click(screen.getByRole('button',{name:'A115001'}));expect(onCase).toHaveBeenCalledWith('A115001');});
-  it('continues source pages and filters partial case numbers without auto-selection',async()=>{vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValueOnce(orderPage(['115000701'],'測試客戶','115000701')).mockResolvedValueOnce(orderPage(['A115001'])).mockResolvedValueOnce(orderPage(['115000702','115000703'],'同名客戶'));vi.mocked(financeAccountingClient.query).mockImplementation(async caseNo=>detail(caseNo));const onCase=vi.fn();render(<FinanceCaseList onCase={onCase}/>);await screen.findByRole('button',{name:'A115001'});expect(ordersQueryClient.getOrderSummaries).toHaveBeenNthCalledWith(2,expect.objectContaining({after_case_no:'115000701',page_size:100}),expect.any(Object));fireEvent.change(screen.getByPlaceholderText('案件編號、客戶或月嫂'),{target:{value:'1150007'}});fireEvent.click(screen.getByRole('button',{name:'查詢案件'}));await screen.findByRole('button',{name:'115000703'});expect(screen.queryByRole('button',{name:'A115001'})).not.toBeInTheDocument();expect(onCase).not.toHaveBeenCalled();});
+  it('keeps same-name cases distinct until explicit selection',async()=>{vi.mocked(financeAccountingClient.queryCaseList).mockResolvedValue(listPage(['115000701','115000702'],'同名客戶'));vi.mocked(financeAccountingClient.query).mockImplementation(async caseNo=>detail(caseNo));const onCase=vi.fn();render(<FinanceCaseList onCase={onCase}/>);await screen.findByRole('button',{name:'115000702'});expect(onCase).not.toHaveBeenCalled();fireEvent.click(screen.getByRole('button',{name:'115000702'}));expect(onCase).toHaveBeenCalledWith('115000702');});
+  it('lists explicitly selectable non-citizen cases',async()=>{vi.mocked(financeAccountingClient.queryCaseList).mockResolvedValue(listPage(['115000701','A115001']));vi.mocked(financeAccountingClient.query).mockImplementation(async caseNo=>detail(caseNo));const onCase=vi.fn();render(<FinanceCaseList onCase={onCase}/>);await screen.findByRole('button',{name:'A115001'});expect(onCase).not.toHaveBeenCalled();fireEvent.click(screen.getByRole('button',{name:'A115001'}));expect(onCase).toHaveBeenCalledWith('A115001');});
+  it('passes partial case numbers to the backend without auto-selection', async () => {
+    const page = vi.mocked(financeAccountingClient.queryCaseList).mockResolvedValueOnce(listPage(['115000701', 'A115001']))
+      .mockResolvedValueOnce(listPage(['115000702', '115000703'], '同名客戶'));
+    const onCase = vi.fn();
+    render(<FinanceCaseList onCase={onCase}/>);
+    await screen.findByRole('button', { name: 'A115001' });
+    fireEvent.change(screen.getByPlaceholderText('案件編號、客戶或月嫂'), { target: { value: '1150007' } });
+    fireEvent.click(screen.getByRole('button', { name: '查詢案件' }));
+    await screen.findByRole('button', { name: '115000703' });
+    expect(page).toHaveBeenLastCalledWith(expect.objectContaining({ query_text: '1150007', page_size: 20 }), expect.any(AbortSignal));
+    expect(screen.queryByRole('button', { name: 'A115001' })).not.toBeInTheDocument();
+    expect(onCase).not.toHaveBeenCalled();
+  });
   it('opens an explicit case independently of a failed list query',async()=>{vi.mocked(ordersQueryClient.getOrderSummaries).mockRejectedValue(Error('unavailable'));vi.mocked(financeAccountingClient.query).mockResolvedValue(detail('A115001'));render(<FinanceCaseAccounting initialCase="A115001"/>);expect(await screen.findByRole('heading',{name:'A115001 · 測試客戶'})).toBeInTheDocument();expect(financeAccountingClient.query).toHaveBeenCalledWith('A115001',expect.any(AbortSignal));});
   it('provides shared warnings and a case entry', async () => {
     vi.mocked(financeAccountingClient.warnings).mockResolvedValue([detail()]);

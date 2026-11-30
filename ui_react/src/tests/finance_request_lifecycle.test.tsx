@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { financeImportQueryClient } from '../api/finance_import/finance_import_query_client';
 import { ordersQueryClient } from '../api/orders/order_query_client';
 import { FinancePage } from '../pages/FinancePage';
-import { financeAccountingClient, type CaseAccounting } from '../api/finance_import/finance_accounting_client';
+import { financeAccountingClient, type CaseAccounting, type FinanceCaseListPage } from '../api/finance_import/finance_accounting_client';
 import { monthlyAccountingClient, type MonthlyAccountingReport } from '../api/finance_import/monthly_accounting_client';
 import { CORE_STAGE_CODES, CORE_STAGE_SUBSTATUS_CODES } from '../api/orders/order_core_stage_projection_schemas';
 import { orderCoreStageProjectionClient } from '../api/orders/order_core_stage_projection_client';
@@ -64,6 +64,9 @@ describe('Finance query request lifecycle', () => {
     vi.spyOn(ordersQueryClient, 'getOrderSummaries').mockResolvedValue(ORDER_PAGE);
     vi.spyOn(orderCoreStageProjectionClient, 'getCoreStageTimelines').mockResolvedValue(emptyTimelines);
     vi.spyOn(financeAccountingClient, 'query').mockImplementation(async caseNo => caseAccounting(caseNo));
+    vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue({
+      items: [], total_count: 0, unknown_timeline_count: 0, unresolved_accounting_count: 0, next_cursor: null,
+    });
     vi.spyOn(monthlyAccountingClient, 'query').mockResolvedValue(monthly);
     vi.spyOn(financeImportQueryClient, 'listBankTransactions').mockResolvedValue({ items: [], pending_count: 0, next_before_row_id: null });
   });
@@ -94,17 +97,18 @@ describe('Finance query request lifecycle', () => {
   });
 
   it('cancels the discarded initial generation under StrictMode', async () => {
-    const discarded = deferred<Awaited<ReturnType<typeof ordersQueryClient.getOrderSummaries>>>();
-    vi.mocked(ordersQueryClient.getOrderSummaries)
-      .mockResolvedValue({ ...ORDER_PAGE, items: [] })
-      .mockReturnValueOnce(discarded.promise);
+    const discarded = deferred<FinanceCaseListPage>();
+    vi.mocked(financeAccountingClient.queryCaseList).mockReturnValueOnce(discarded.promise);
     window.history.replaceState(null, '', '#finance');
     render(<StrictMode><FinancePage /></StrictMode>);
     expect(await screen.findByText('目前沒有符合條件的進行中案件。')).toBeVisible();
-    const signals = vi.mocked(ordersQueryClient.getOrderSummaries).mock.calls.map(([, options]) => options?.signal);
+    const signals = vi.mocked(financeAccountingClient.queryCaseList).mock.calls.map(([, signal]) => signal);
     expect(signals).toHaveLength(2);
     expect(signals.map(signal => signal?.aborted)).toEqual([true, false]);
-    await act(async () => { discarded.resolve(ORDER_PAGE); });
+    await act(async () => { discarded.resolve({
+      items: ORDER_PAGE.items.map(order => ({ order, accounting: null, accounting_read_failed: false })),
+      total_count: 1, unknown_timeline_count: 1, unresolved_accounting_count: 0, next_cursor: null,
+    }); });
     expect(screen.getByText('目前沒有符合條件的進行中案件。')).toBeVisible();
     expect(screen.queryByText(/案暫時無法確認進度/)).not.toBeInTheDocument();
     expect(screen.queryByText(/搜尋結果尚未完整/)).not.toBeInTheDocument();
