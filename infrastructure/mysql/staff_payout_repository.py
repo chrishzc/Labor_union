@@ -1497,17 +1497,33 @@ def query_staff_funding_portions(cursor, identity, *, lock=False, settled_total=
     )
 
 
-def project_staff_funding_portions(installments, paid, unconfirmed, *, settled_total=None, amount_total=None):
+def project_staff_funding_portions(
+    installments: Sequence[Mapping[str, Any]],
+    paid: Mapping[str, int],
+    unconfirmed: bool,
+    *,
+    settled_total: int | None = None,
+    amount_total: int | None = None,
+):
     from subsystems.staff_payables.case_accounting_query import StaffFundingPortion
 
-    portions = tuple(StaffFundingPortion(str(row['funding_kind']), int(row['amount_ntd']), row['due_date'],
-        paid[str(row['funding_kind'])], max(0, int(row['amount_ntd']) - paid[str(row['funding_kind'])])) for row in installments)
-    if (unconfirmed or any(p.settled_ntd < 0 or p.settled_ntd > p.amount_ntd for p in portions)
-            or (settled_total is not None and sum(p.settled_ntd for p in portions) != settled_total)
-            or (amount_total is not None and sum(p.amount_ntd for p in portions) != amount_total)):
-        from dataclasses import replace
-        return tuple(replace(p, settled_ntd=None, remaining_ntd=None) for p in portions)
-    return portions
+    funding = tuple(
+        (str(row['funding_kind']), int(row['amount_ntd']), row['due_date'], paid[str(row['funding_kind'])])
+        for row in installments
+    )
+    inconsistent = (
+        unconfirmed
+        or any(settled < 0 or settled > amount for _, amount, _, settled in funding)
+        or (settled_total is not None and sum(settled for _, _, _, settled in funding) != settled_total)
+        or (amount_total is not None and sum(amount for _, amount, _, _ in funding) != amount_total)
+    )
+    return tuple(
+        StaffFundingPortion(
+            kind, amount, due_date, None if inconsistent else settled,
+            None if inconsistent else max(0, amount - settled),
+        )
+        for kind, amount, due_date, settled in funding
+    )
 
 
 def _query_obligation_rows(cursor, staff_id):
