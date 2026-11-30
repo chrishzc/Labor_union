@@ -1339,6 +1339,126 @@ def test_reconciled_subsidy_payout_and_receipt_in_both_orders(connection, tmp_pa
     assert not final.ongoing_completed
 
 
+    from infrastructure.mysql.client_subsidy_disbursement_facts import read_subsidy_disbursement_facts
+
+    with connection.cursor() as cursor:
+        if scheme == 'split':
+            period_id = _record_formal_funding_period(cursor, case, 12000)
+            facts = read_subsidy_disbursement_facts(cursor, case)
+            assert facts.government.member_id == str(period_id)
+            assert facts.government.amount_ntd == 12000 and facts.government_pending is None
+            payout, = facts.staff_payouts
+            assert payout.allocated_ntd == 12000  # 11,970 real cash plus the 30 fee
+            cursor.execute(
+                "SELECT link.id, link.obligation_identity, e.id AS event_id, e.staff_id "
+                "FROM staff_payout_obligation_links link JOIN staff_payout_events e ON e.id=link.payout_event_id "
+                "JOIN staff_obligations o ON o.obligation_identity=link.obligation_identity "
+                "WHERE o.case_no=%s AND e.event_type='payout'", (case,),
+            )
+            original = cursor.fetchone()
+            assert payout.allocation_id == str(original['id'])
+            assert not facts.customer_refunds and not facts.conflicting_evidence
+            cursor.execute(
+                "INSERT INTO staff_payout_events(staff_id,event_type,amount_ntd,occurred_on,"
+                "bank_account_identity_hash,reversal_of_event_id,reconciliation_reference,idempotency_key,actor,reason) "
+                "VALUES(%s,'reversal',2000,'2026-11-20',%s,%s,%s,%s,'synthetic','partial reversal')",
+                (original['staff_id'], 'a' * 64, original['event_id'], case + ':reverse', case + ':reverse'),
+            )
+            cursor.execute(
+                "INSERT INTO staff_payout_obligation_links"
+                "(payout_event_id,obligation_identity,allocated_amount_ntd,allocation_ordinal) VALUES(%s,%s,2000,1)",
+                (cursor.lastrowid, original['obligation_identity']),
+            )
+            facts = read_subsidy_disbursement_facts(cursor, case)
+            payout, = facts.staff_payouts
+            assert payout.allocation_id == str(original['id']) and payout.allocated_ntd == 10000
+            assert not facts.conflicting_evidence
+        else:
+            # Without G on its payout day the original owner records an advance, not R台.
+            facts = read_subsidy_disbursement_facts(cursor, case)
+            assert not facts.staff_payouts and not facts.customer_refunds
+            assert facts.government_pending == 'government_period_missing'
+
+
+def _record_formal_funding_period(cursor, case, amount):
+    from domains.government_subsidy.period_reconciliation import SubsidyPeriod
+    from infrastructure.mysql.government_period_difference_repository import initialize_balance
+    from infrastructure.mysql.government_subsidy_period_repository import MySqlGovernmentSubsidyPeriodRepository
+
+    cursor.execute(
+        "INSERT INTO finance_import_batches(format_id,sheet_name,header_row,row_count) VALUES('taishin','synthetic',1,1)",
+    )
+    batch = cursor.lastrowid
+    cursor.execute(
+        "INSERT INTO finance_import_rows(dedup_fingerprint,batch_id,format_id,transaction_date,credit,"
+        "direction,bank_references,warnings,raw_payload,classification_type) VALUES "
+        "(%s,%s,'taishin','2026-10-20',%s,'incoming','{}','[]','{}','government_subsidy')",
+        (uuid4().hex, batch, amount),
+    )
+    root = MySqlGovernmentSubsidyPeriodRepository._insert(
+        cursor, SubsidyPeriod('month', 2026, 9), cursor.lastrowid, amount, None, uuid4().hex, 'synthetic',
+    )
+    cursor.execute(
+        "INSERT INTO government_subsidy_period_members(receipt_id,case_no,service_end_date,amount_ntd) "
+        "VALUES(%s,%s,'2026-09-10',12000)", (root, case),
+    )
+    initialize_balance(cursor, root, 12000, amount)
+    return root
+
+
+def test_reconciled_subsidy_payout_and_receipt_in_both_orders_funding_controls(connection):
+    from infrastructure.mysql.client_subsidy_disbursement_facts import read_subsidy_disbursement_facts
+
+    case, _, _ = seed(connection, False, 'split', paid=False)
+    other, _, _ = seed(connection, False, 'split', paid=False)
+    with connection.cursor() as cursor:
+        root = _record_formal_funding_period(cursor, case, 10000)
+        _record_formal_funding_period(cursor, other, 12000)
+        cursor.execute(
+            "INSERT INTO government_subsidy_period_operations"
+            "(balance_identity,action,amount_ntd,operation_key,command_digest,actor,reason,confirmed_on) "
+            "VALUES(%s,'loss',2000,%s,%s,'synthetic','noncash recognition','2026-11-01')",
+            (f'government-period:{root}', uuid4().hex, 'a' * 64),
+        )
+        facts = read_subsidy_disbursement_facts(cursor, case)
+        assert facts.government is None and facts.government_pending == 'government_period_cash_not_exact'
+        assert not facts.staff_payouts and not facts.customer_refunds
+        _record_formal_funding_period(cursor, case, 12000)
+        facts = read_subsidy_disbursement_facts(cursor, case)
+        assert facts.government is None and facts.government_pending == 'government_period_ambiguous'
+
+
+def test_reconciled_subsidy_payout_and_receipt_in_both_orders_formal_customer_return(connection, tmp_path):
+    from infrastructure.mysql.client_subsidy_disbursement_facts import read_subsidy_disbursement_facts
+    from subsystems.finance_import.import_workflow import FinanceImportApplyRequest
+
+    case, name, _ = seed(connection, False, 'advance')
+    with connection.cursor() as cursor:
+        _record_formal_funding_period(cursor, case, 12000)
+    connection.commit()
+    batch = bank_source(connection, tmp_path, case, name, 'advance')
+    app = application(connection)
+    correlation = CorrelationId(case + ':funded-return')
+    preview = app.preview_batch(batch, correlation)
+    assert len(preview.dispatchable_rows) == 1, [row.pending_reason for row in preview.rows]
+    receipt = app.apply_batch(FinanceImportApplyRequest(
+        batch, ExpectedVersion(preview.batch_version), preview.fingerprint,
+        IdempotencyKey(case + ':funded-return'), ActorContext('synthetic'), '同案正式補助退還', correlation,
+    ))
+    assert receipt.reconciled_count == 1
+    with connection.cursor() as cursor:
+        facts = read_subsidy_disbursement_facts(cursor, case)
+        assert facts.government.amount_ntd == 12000 and not facts.staff_payouts
+        refund, = facts.customer_refunds
+        cursor.execute(
+            "SELECT a.id FROM client_ledger_obligation_allocations a "
+            "JOIN client_ledger_entries e ON e.id=a.ledger_entry_id "
+            "WHERE e.case_no=%s AND e.entry_type='subsidy_return'", (case,),
+        )
+        assert (refund.allocation_id, refund.allocated_ntd) == (str(cursor.fetchone()['id']), 12000)
+        assert not facts.conflicting_evidence
+
+
 def test_confirmed_direct_preserves_normal_refund_entry_and_receipt(connection):
     from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
     from infrastructure.mysql.case_manual_supplement_repository import MySqlCaseManualSupplementRepository
