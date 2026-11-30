@@ -1122,7 +1122,12 @@ def test_bank_transactions_populates_purpose_review_for_outgoing_rows() -> None:
                 return [{"staff_id": 19, "name": "陳月嫂"}]
             return []
 
-    service = FinanceImportQueryService(SimpleNamespace(cursor=lambda: _BankCursor()))
+    def unexpected_amount_read(_cursor, _scopes):
+        raise AssertionError("bank overview should not read candidate amount sources")
+
+    service = FinanceImportQueryService(
+        SimpleNamespace(cursor=lambda: _BankCursor()), load_pairing_amounts=unexpected_amount_read,
+    )
     result = service.bank_transactions(
         bank=None, direction=None, status="pending", start=None, end=None, search="", limit=50, before_row_id=None
     )

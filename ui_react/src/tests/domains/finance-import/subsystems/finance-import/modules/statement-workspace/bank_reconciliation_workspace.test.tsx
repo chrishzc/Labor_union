@@ -1266,6 +1266,7 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
         { ...candidate, case_no: 'A15000003', outstanding_amount: { status: 'known', amount_ntd: 0 }, estimated_subsidy_payment_date: null, estimated_self_funded_staff_due_date: '2026-08-15' },
         { ...candidate, case_no: '115000004', outstanding_amount: { status: 'not_established' }, estimated_subsidy_payment_date: null, estimated_self_funded_staff_due_date: null },
         { ...candidate, case_no: '115000005', outstanding_amount: { status: 'unknown' } },
+        { ...candidate, case_no: '115000006', outstanding_amount: { status: 'known', amount_ntd: 11000 } },
       ],
     };
     const fresh = {
@@ -1292,6 +1293,7 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
       expect(screen.getByRole('radio', { name: /A15000003.*待核銷金額[^0-9]*0.*預估補助入帳 —.*預估薪資入帳 2026-08-15/ })).toBeVisible();
       expect(screen.getByRole('radio', { name: /115000004.*待核銷金額 尚未建帳.*預估補助入帳 —.*預估薪資入帳 —/ })).toBeVisible();
       expect(screen.getByRole('radio', { name: /115000005.*待核銷金額 金額待確認/ })).toBeVisible();
+      expect(screen.getByRole('radio', { name: /115000006.*待核銷金額.*11,000/ })).toBeVisible();
       expect(screen.getByRole('button', { name: '確認配對' })).toBeDisabled();
       fireEvent.click(selected);
       fireEvent.click(screen.getByRole('button', { name: '確認配對' }));

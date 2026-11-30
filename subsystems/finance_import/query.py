@@ -599,7 +599,7 @@ class FinanceImportQueryService:
                                 {**candidate, **estimates_by_case.get(candidate["case_no"], {})}
                                 for candidate in item["pairing_candidates"]
                             )
-            if self._load_pairing_amounts is not None:
+            if row_id is not None and self._load_pairing_amounts is not None:
                 _add_pairing_amounts(cursor, items, self._load_pairing_amounts)
         return {
             "items": items,
