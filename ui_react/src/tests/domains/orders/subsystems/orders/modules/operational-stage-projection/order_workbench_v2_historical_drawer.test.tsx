@@ -591,18 +591,23 @@ describe('historical Drawer immutable evidence boundary', () => {
     expect(mocks.intakeApply).not.toHaveBeenCalled();
   });
 
-  it.each(['historical_client_payment_terms_missing', 'historical_payroll_rate_policy_missing'])('shows the completed historical accounting owner blocker %s without hiding the case', async (blocker) => {
+  it.each([
+    ['historical_client_payment_terms_missing', '本案缺少客戶付款條款，請先核對個案計價。'],
+    ['historical_payroll_rate_policy_missing', '本案缺少月嫂薪資費率，請先核對月嫂計薪費率。'],
+  ])('shows the completed historical accounting owner blocker %s without hiding the case', async (blocker, message) => {
     const lifecycleStatus = '歷史訂單－服務完成';
     mocks.detail.mockResolvedValue(orderDetail(lifecycleStatus));
     mocks.core.mockResolvedValue({ items: [timeline(lifecycleStatus)] });
-    mocks.accounting.mockRejectedValue(new Error(blocker));
+    mocks.accounting.mockRejectedValue(new ApiHttpError(409, blocker, '歷史服務帳務缺少正式計價前置資料。'));
     window.history.replaceState(null, '', '#order-workbench-v2?case=CASE-FUTURE&work=service&from=clients');
     render(<OrderWorkbenchV2Drawer caseNo="CASE-FUTURE" branchType="historical" onClose={vi.fn()} />);
     await screen.findByRole('heading', { name: '服務完工' });
-    expect(screen.queryByRole('button', { name: '轉換為多月嫂' })).not.toBeInTheDocument();
     const evidence = screen.getByRole('heading', { name: '歷史服務資料' }).closest('section')!;
-    expect(await within(evidence).findByText(`歷史帳務資料暫時無法取得：${blocker}`)).toBeInTheDocument();
+    const alert = await within(evidence).findByRole('alert');
+    expect(alert.textContent).toBe(`歷史帳務資料暫時無法取得：${message}`);
     expect(screen.getByRole('region', { name: '案件 CASE-FUTURE' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '轉換為多月嫂' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '調整各月嫂服務天數' })).not.toBeInTheDocument();
     expect(screen.queryByText(/historical_order_not_found/)).not.toBeInTheDocument();
     expect(mocks.accounting).toHaveBeenCalledWith('CASE-FUTURE');
   });
