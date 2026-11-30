@@ -241,8 +241,8 @@ async function verifyStaleRefresh(source) {
     const oldFast = current.accounting.get(fast);
     const oldSlow = current.accounting.get(slow);
     assert(oldFast && oldSlow);
-    current.accounting.set(fast, { ...oldFast, staff_receivable_ntd: 76544 });
-    current.accounting.set(slow, { ...oldSlow, staff_receivable_ntd: 65432 });
+    current.accounting.set(fast, { ...oldFast, staff_receivable_ntd: 76544, case_total_ntd: 76544 });
+    current.accounting.set(slow, { ...oldSlow, staff_receivable_ntd: 65432, case_total_ntd: 65432 });
     for (const id of [fast, slow]) {
       releases.push(current.hold(`/api/v1/finance-import/cases/${id}/accounting`));
       if (!usesBatch) releases.push(current.hold(`${reminderPath}${id}`));
@@ -329,7 +329,7 @@ window.financeRefresh=()=>{revision++;render();};
       await current.measure('initial', fixture.expectedRows);
       const old = current.accounting.get('SYN-0002');
       assert(old);
-      current.accounting.set('SYN-0002', { ...old, staff_receivable_ntd: 76544 });
+      current.accounting.set('SYN-0002', { ...old, staff_receivable_ntd: 76544, case_total_ntd: 76544 });
       await current.measure('manual-refresh', fixture.expectedRefreshRows);
       if (fixture.size === 16) {
         await current.page.getByRole('tab', { name: '所有案件', exact: true }).click();
@@ -352,6 +352,33 @@ window.financeRefresh=()=>{revision++;render();};
   }
   const small = data.fixtures.find(fixture => fixture.size === 16);
   assert(small);
+  if (usesBatch) {
+    const totals = await scenario(small, { denied: new Set([accountingDeniedPath]) });
+    try {
+      const values = new Map([
+        ['SYN-0003', 12000], ['SYN-0004', 0], ['SYN-0005', '9007199254740993'], ['SYN-0006', null],
+      ]);
+      for (const [caseNo, caseTotal] of values) {
+        const old = totals.accounting.get(caseNo);
+        assert(old);
+        totals.accounting.set(caseNo, { ...old, staff_receivable_ntd: 9000, case_total_ntd: caseTotal });
+      }
+      const missing = totals.accounting.get('SYN-0007');
+      assert(missing);
+      const withoutTotal = { ...missing };
+      delete withoutTotal.case_total_ntd;
+      totals.accounting.set('SYN-0007', withoutTotal);
+      await totals.mount();
+      const rows = await totals.rows();
+      for (const [caseNo, amount] of [
+        ['SYN-0002', '待確認'], ['SYN-0003', 'NT$ 12,000'], ['SYN-0004', 'NT$ 0'],
+        ['SYN-0005', 'NT$ 9,007,199,254,740,993'], ['SYN-0006', '待確認'], ['SYN-0007', '待確認'],
+      ]) {
+        assert.equal(rows.find(row => row.caseNo === caseNo)?.amount, amount, `Canonical case total for ${caseNo}`);
+      }
+      checks.push('canonical-case-total/true-zero/exact-large/null/missing/failed-read');
+    } finally { await totals.context.close(); }
+  }
   for (const mode of ['individual-denied', 'list-denied', 'no-token', 'refresh-accounting-denied', 'refresh-notice-denied']) {
     const denied = new Set(mode === 'individual-denied' ? [accountingDeniedPath, noticeDeniedPath] : mode === 'list-denied' ? ['/api/v1/orders/summaries'] : []);
     const current = await scenario(small, { denied });

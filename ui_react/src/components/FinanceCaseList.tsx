@@ -26,7 +26,7 @@ function compareCaseNos(left: string, right: string): number {
 }
 type Stage = 'deposit' | 'first' | 'second' | 'scheme';
 const stageLabels = { deposit: '訂金', first: '第一期', second: '第二期', scheme: '設定補助退款方案' };
-const money = (value: number | null | undefined) => value == null ? '待確認' : financeMoney(value);
+const money = (value: number | bigint | null | undefined) => value == null ? '待確認' : financeMoney(value);
 function taipeiDate() {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 }
@@ -319,6 +319,9 @@ export function FinanceCaseList({
             <tbody>
               {shown.map(row => {
                 const { order, accounting: a } = row;
+                const caseTotal = order.order_status === '成立後未服務' && a
+                  ? a.staff_items.filter(item => item.direction === 'payable').reduce((sum, item) => sum + item.expected_ntd, 0)
+                  : a?.case_total_ntd;
                 const isCompleted = Boolean(a?.ongoing_completed);
                 const progress = a?.collection_progress;
                 const current = progress?.stage;
@@ -340,7 +343,7 @@ export function FinanceCaseList({
                       <small>實際結束 {order.actual_end_date ?? '待確認'}</small>
                     </td>
                     <td>{order.staff_display_label ?? order.staff_name ?? '待確認'}</td>
-                    <td className="finance-num">{money(a?.staff_receivable_ntd)}</td>
+                    <td className="finance-num">{money(caseTotal)}</td>
                     <td>
                       <div className="finance-ongoing-item">
                         <strong>

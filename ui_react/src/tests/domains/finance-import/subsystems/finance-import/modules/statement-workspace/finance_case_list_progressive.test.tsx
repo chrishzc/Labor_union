@@ -43,7 +43,7 @@ function timeline(case_no: string): OrderCoreStageTimeline {
   };
 }
 function accounting(case_no: string, amount = 11000, completed = false, sourcesComplete = true): CaseAccounting {
-  return { case_no, client_name: `合成客戶 ${case_no}`, receivable_ntd: 5000, received_ntd: 1000, payable_ntd: 9000, paid_ntd: 0, staff_receivable_ntd: amount,
+  return { case_no, client_name: `合成客戶 ${case_no}`, receivable_ntd: 5000, received_ntd: 1000, payable_ntd: 9000, paid_ntd: 0, staff_receivable_ntd: 9000, case_total_ntd: amount,
     pending_warning_count: 0, warnings: [], transactions: [], client_items: [], staff_items: [], ongoing_completed: completed,
     collection_progress: { stage: 'deposit', sources_complete: sourcesComplete, expected_ntd: 5000, received_ntd: 1000, remaining_ntd: 4000, due_date: '2099-12-31' } };
 }
@@ -113,6 +113,34 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe('Finance case list cursor pages over complete owner results', () => {
+  it('shows the canonical case total, exact large amounts and true zero while missing or failed reads stay unknown', async () => {
+    const ids = ['SYN-P-001', 'SYN-P-002', 'SYN-P-003', 'SYN-P-004', 'SYN-P-005', 'SYN-P-006', 'SYN-P-007'];
+    generation(ids);
+    vi.mocked(orderLoader.loadAllOrderSummaries).mockResolvedValue({
+      items: ids.map(id => id === ids[6] ? { ...order(id), order_status: '成立後未服務' } : order(id)),
+      next_cursor: null, etag: digest,
+    });
+    const totals = new Map<string, CaseAccounting['case_total_ntd']>([
+      [ids[0], 12000], [ids[1], 0], [ids[2], 9007199254740993n], [ids[3], null], [ids[4], undefined],
+    ]);
+    vi.mocked(financeAccountingClient.query).mockImplementation(async (id): Promise<CaseAccounting> => {
+      if (id === ids[5]) throw new Error('Synthetic accounting source failed');
+      if (id === ids[6]) return { ...accounting(id), case_total_ntd: 12000, staff_items: [{
+        identity: 'unserved-staff', direction: 'payable', label: '薪資', party: '合成人員',
+        expected_ntd: 321, actual_ntd: 0, has_payment: false, version: '1', due_date: null,
+      }] };
+      return { ...accounting(id), case_total_ntd: totals.get(id) };
+    });
+    render(<FinanceCaseList onCase={vi.fn()} />);
+    await loaded();
+    const amounts = ids.map(id => within(screen.getByRole('row', { name: new RegExp(id) })).getAllByRole('cell')[3]);
+    expect(amounts.map(cell => cell.textContent)).toEqual([
+      'NT$ 12,000', 'NT$ 0', 'NT$ 9,007,199,254,740,993', '待確認', '待確認', '待確認', 'NT$ 321',
+    ]);
+    expect(screen.getByRole('row', { name: /SYN-P-006/ })).toHaveTextContent('帳務來源待確認');
+    expect(screen.getByText(/1 案期別待確認/)).toBeVisible();
+  });
+
   it('keeps a failed accounting stage unresolved through filtering, retries to the real match and distinguishes true zero', async () => {
     generation(['SYN-P-001', 'SYN-P-002']);
     let firstCaseUnavailable = true;

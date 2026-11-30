@@ -46,7 +46,7 @@ function synthetic(size: number): Fixture {
         return { ordinal: ordinal + 1, code, label: code, owner: 'Synthetic owner', status, substatus_code, source: { owner: 'Synthetic owner', identity: case_no, version: 1 }, occurred_at: null, blockers: [], warnings: [], available_read_actions: [], availability_reason: null };
       }),
     });
-    accounting.set(case_no, { case_no, client_name: `合成客戶${index % 3}`, receivable_ntd: 5000, received_ntd: 1000, payable_ntd: 9000, paid_ntd: 0, staff_receivable_ntd: 10000 + index, pending_warning_count: 0, warnings: [], transactions: [], client_items: [], staff_items: [], ongoing_completed: index === 1,
+    accounting.set(case_no, { case_no, client_name: `合成客戶${index % 3}`, receivable_ntd: 5000, received_ntd: 1000, payable_ntd: 9000, paid_ntd: 0, staff_receivable_ntd: 10000 + index, case_total_ntd: 10000 + index, pending_warning_count: 0, warnings: [], transactions: [], client_items: [], staff_items: [], ongoing_completed: index === 1,
       collection_progress: { stage, sources_complete: index % 7 !== 0, expected_ntd: 5000, received_ntd: 1000, remaining_ntd: 4000, due_date: index % 3 === 0 ? '2099-12-31' : index % 3 === 1 ? '2000-01-01' : null } });
     notices.set(case_no, stage === 'scheme' ? [] : [{ case_no, payment_stage: stage, payment: { case_no, payment_stage: stage, obligation_identity: `${case_no}:payment`, projection_version: 1, obligation_event_id: index + 1, due_date: '2000-01-01', remaining_amount_ntd: 4000 }, recipient_label: '合成收件者', can_send: true, unavailable_reason: null, message: '合成通知', history: [] }]);
   }
@@ -270,10 +270,10 @@ describe('Finance case list synthetic behavior and latency', () => {
       expect(traces.filter(trace => trace.outcome !== 'success')).toHaveLength(0);
       const first = fixture.accounting.get('SYN-0002');
       if (!first) throw new Error('Synthetic accounting missing');
-      fixture.accounting.set('SYN-0002', { ...first, staff_receivable_ntd: 76543 });
+      fixture.accounting.set('SYN-0002', { ...first, staff_receivable_ntd: 76543, case_total_ntd: 76543 });
       await measure('revision', size, () => { view.rerender(<FinanceCaseList onCase={() => undefined} revision={1} />); }, 76543);
       expect(within(screen.getByRole('row', { name: /SYN-0002/ })).getByText('NT$ 76,543')).toBeVisible();
-      fixture.accounting.set('SYN-0002', { ...first, staff_receivable_ntd: 76544 });
+      fixture.accounting.set('SYN-0002', { ...first, staff_receivable_ntd: 76544, case_total_ntd: 76544 });
       await measure('manual-refresh', size, () => { fireEvent.click(screen.getByRole('button', { name: '查詢案件' })); }, 76544);
       expect(await allPageRows()).toHaveLength(size - 2);
     }, 30000);

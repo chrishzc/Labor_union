@@ -154,7 +154,7 @@ function caseListFixture() {
   }));
   vi.spyOn(paymentOverdueReminderClient, 'case').mockResolvedValue([]);
   let accounting = detail(selected, {
-    staff_receivable_ntd: 10000, ongoing_completed: false,
+    staff_receivable_ntd: 9000, case_total_ntd: 10000, ongoing_completed: false,
     collection_progress: { stage: 'deposit', sources_complete: true, expected_ntd: 5000,
       received_ntd: 1000, remaining_ntd: 4000, due_date: '2000-01-01' },
   });
@@ -208,7 +208,7 @@ describe('current finance workspaces', () => {
     const fixture = caseListFixture();
     const list = await filteredCaseList();
     const drawer = await caseListDrawer(list, fixture.selected);
-    fixture.update({ staff_receivable_ntd: 22000 });
+    fixture.update({ case_total_ntd: 22000 });
     act(() => notifyCaseAccountingChanged(fixture.selected));
     await waitFor(() => expect(list.getByRole('row', { name: /SYN-RETURN-001/ })).toHaveTextContent('NT$ 22,000'));
     fireEvent.click(drawer.getAllByRole('button', { name: '關閉案件' })[0]);
