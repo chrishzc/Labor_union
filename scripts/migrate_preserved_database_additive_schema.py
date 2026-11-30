@@ -398,7 +398,6 @@ DEFAULT_RELEASE_MANIFESTS = (
     "labor_union_2026_11_24_staff_web_feedback_v1.json",
     "labor_union_2026_11_26_shared_line_faq_v1.json",
     "labor_union_2026_11_27_faq_permanent_delete_guard_v1.json",
-    "labor_union_2026_11_30_beclass_bound_case_lookup_v1.json",
 )
 _STAFF_WEB_PROFILE_ARTIFACT = "1083_staff_web_profile.sql"
 _STAFF_WEB_FILE_MANAGEMENT_ARTIFACT = "1085_staff_web_file_management.sql"
@@ -6868,10 +6867,6 @@ def _canonical_artifact_descriptor(part_name: str) -> dict[str, Any]:
         descriptor["indexes"].update(_buffer_advisory_indexes())
     if part_name == "1068_scheduling_shift_occupancy_indexes.sql":
         descriptor["indexes"].update(_scheduling_shift_indexes())
-    if part_name == "1089_beclass_bound_case_lookup.sql":
-        descriptor["indexes"][("beclass_records", "idx_beclass_bound_case")] = {
-            "non_unique": 1, "columns": ("bound_case_no",),
-        }
     if part_name == "1073_client_beclass_query_case_uniqueness.sql":
         descriptor["indexes"][("beclass_records", "uq_beclass_query_case")] = {
             "non_unique": 0, "columns": ("query_no", "bound_case_no"),
@@ -9304,49 +9299,6 @@ def _faq_guard_drop_boundary(
     }
 
 
-def _faq_guard_before_case_lookup(snapshot, plan, receipt, create_step):
-    """Reverse only the journaled1089 index for the unchanged1088 boundary proof."""
-    name = "1089_beclass_bound_case_lookup.sql"
-    part = next((part for part in SCHEMA_PARTS if part.name == name), None)
-    if part is None or plan.get("source_objects", {}).get(name) != "absent":
-        return snapshot
-    descriptor = _canonical_artifact_descriptor(name)
-    state = local_additive_descriptor_state(snapshot, descriptor, name)
-    if state == "absent":
-        return snapshot
-    if state != "exact":
-        raise UpgradeBlocked("case lookup successor index is not exact")
-    expected = next((item["sha256"] for item in RELEASE_MANIFEST.artifacts if item["name"] == name), None)
-    if _sha256_bytes(part.read_bytes()) != expected:
-        raise UpgradeBlocked("case lookup successor artifact differs from the release manifest")
-    (statement,) = split_sql(part.read_text(encoding="utf-8"))
-    steps = list(receipt.get("schema_steps", ()))
-    applied = [(index, step) for index, step in enumerate(steps) if step.get("part") == name]
-    if len(applied) != 1 or create_step not in steps:
-        raise UpgradeBlocked("case lookup successor journal is missing")
-    position, step = applied[0]
-    if (
-        position <= steps.index(create_step) or type(step.get("index")) is not int or step["index"] != 1
-        or step.get("status") != "exact" or step.get("verification_status") != "exact"
-        or step.get("before_part_state") != "absent" or step.get("after_part_state") != "exact"
-        or step.get("statement_sha256") != _sha256_bytes(statement.encode("utf-8"))
-    ):
-        raise UpgradeBlocked("case lookup successor journal does not match the canonical index")
-    before = deepcopy(snapshot)
-    before["indexes"] = [row for row in before["indexes"]
-                         if (row["table_name"], row["index_name"]) != ("beclass_records", "idx_beclass_bound_case")]
-    # Full snapshots may omit this parent table's SHOW CREATE; scoped snapshots include it.
-    ddl = before.get("show_create_tables", {}).get("beclass_records")
-    if ddl is not None:
-        line = "\n  KEY `idx_beclass_bound_case` (`bound_case_no`),"
-        if ddl.count(line) != 1:
-            raise UpgradeBlocked("case lookup successor DDL does not match the canonical index")
-        before["show_create_tables"]["beclass_records"] = ddl.replace(line, "", 1)
-    payload = {key: value for key, value in before.items() if key != "sha256"}
-    before["sha256"] = _sha256_bytes(_canonical_json(payload))
-    return before
-
-
 def _faq_guard_reconcile_journal(
     part: Path,
     snapshot: Mapping[str, Any],
@@ -9422,9 +9374,8 @@ def _faq_guard_reconcile_journal(
     predecessor["sha256"] = _sha256_bytes(_canonical_json(predecessor))
     if last is not None and exact_part_snapshot is not None and not schema_complete:
         if last["before_part_state"] == "partial":
-            guard_snapshot = _faq_guard_before_case_lookup(snapshot, plan, receipt, last)
-            before_create = {key: value for key, value in guard_snapshot.items() if key != "sha256"}
-            before_create["triggers"] = [row for row in guard_snapshot["triggers"]
+            before_create = {key: value for key, value in snapshot.items() if key != "sha256"}
+            before_create["triggers"] = [row for row in snapshot["triggers"]
                                          if row["trigger_name"] != _FAQ_PERMANENT_DELETE_TRIGGER]
         else:
             before_create = {key: value for key, value in exact_part_snapshot.items() if key != "sha256"}
@@ -9437,8 +9388,7 @@ def _faq_guard_reconcile_journal(
         data_sha256 = _sha256_bytes(_canonical_json(candidate_data))
     if not isinstance(data_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", data_sha256):
         raise UpgradeBlocked("FAQ deletion guard candidate data fingerprint is invalid")
-    boundary_predecessor = _faq_guard_before_case_lookup(predecessor, plan, receipt, last)
-    expected_boundary = _faq_guard_drop_boundary(boundary_predecessor, data_sha256, operation_fingerprint)
+    expected_boundary = _faq_guard_drop_boundary(predecessor, data_sha256, operation_fingerprint)
     if "before_schema_fingerprint" not in boundary:
         expected_boundary.pop("before_schema_fingerprint")
     elif schema_complete and plan["backfills"]:
@@ -9447,11 +9397,6 @@ def _faq_guard_reconcile_journal(
         raise UpgradeBlocked("FAQ deletion guard candidate changed after DROP")
     states = _owned_classification(predecessor)
     states[part.name] = "exact"
-    successor = "1089_beclass_bound_case_lookup.sql"
-    if (not schema_complete and states.get(successor) == "absent"
-            and plan.get("source_objects", {}).get(successor) == "absent"):
-        # The selected canonical successor still runs after the reconciled CREATE.
-        states[successor] = "exact"
     if not _candidate_schema_is_exact(states):
         raise UpgradeBlocked("FAQ deletion guard candidate has other unfinished or drifted artifacts")
     return first, last
@@ -9759,11 +9704,9 @@ def _apply_schema(
                 status="applied", outcome="drop_reconciled", after_part_state="partial",
                 verification_status="pending_part_completion", reconciled_at=_now(),
             )
-            parts = (faq_guard_part, *(part for part in SCHEMA_PARTS
-                     if part.name == "1089_beclass_bound_case_lookup.sql" and states.get(part.name) == "absent"))
+            parts = (faq_guard_part,)
         else:
-            parts = tuple(part for part in SCHEMA_PARTS
-                          if part.name == "1089_beclass_bound_case_lookup.sql" and states.get(part.name) == "absent")
+            parts = ()
             if create_step is not None and create_step["status"] != "exact":
                 create_step.update(
                     reconciled_from_status=create_step["status"], status="exact", outcome="create_reconciled",
@@ -9801,9 +9744,8 @@ def _apply_schema(
                 # retain their per-statement fresh reads, and final whole-copy
                 # verification and switch fresh reads remain mandatory.
                 initial_state = states.get(part.name)
-                resume_guard = faq_resume and part.name == _FAQ_PERMANENT_DELETE_GUARD_ARTIFACT
                 isolated = getattr(_candidate_connection_config(config, candidate), "isolated_candidate", False)
-                if resume_guard:
+                if faq_resume:
                     part_before = _schema_snapshot(config, candidate)
                     if part_before["sha256"] != before["sha256"]:
                         raise UpgradeBlocked("FAQ deletion guard candidate changed before CREATE")
@@ -9853,7 +9795,7 @@ def _apply_schema(
                     )
                 part_steps: list[dict[str, Any]] = []
                 first_index = 1
-                if resume_guard:
+                if faq_resume:
                     _, create = _faq_guard_statements(part)
                     statements = [create]
                     first_index = 2

@@ -105,8 +105,6 @@
 - **FAQ 永久刪除**。`labor_union_2026_11_27_faq_permanent_delete_guard_v1.json`（`1088_faq_permanent_delete_guard.sql`）更新知識版本的刪除觸發器。新建庫及現行 Windows Docker MySQL 的保留資料升級採相同定義，完成升級時須確認既有題目、版本及事件仍在。1087 來源的觸發器符合發行描述才套用 1088。已符合 1088 的副本重跑時跳過該項 DDL。需套用 1087 的來源依發行鏈先執行該版既有的 FAQ 回填與驗證。題庫刪除另經 Knowledge 交易執行，規則見 [LINE FAQ](29_LINE服務說明、客服互動與選單角色正式規格.md#41-共用問答與聊天室版面)。
 - **1088 中斷續跑**。隔離副本在移除既有觸發器後中斷，須核對原備份、同一來源及副本的識別、發行與 DDL 收據、資料指紋和目前結構。證據證明僅該移除步驟已生效時，續行建立觸發器，再走正常的副本驗證。證據不足或有其他結構差異時停止該副本，保留來源及維護記錄供重新規劃。驗收以隔離 MySQL 注入中斷後走同一續跑入口，並在同一驗證完成的副本核對合法 FAQ 刪除、原有生效答案及其他題目。
 
-- **BeClass 同案來源索引**。`labor_union_2026_11_30_beclass_bound_case_lookup_v1.json`（`1089_beclass_bound_case_lookup.sql`）新增非唯一 `idx_beclass_bound_case(bound_case_no)`；InnoDB 次要索引自帶主鍵 `id`，支援同案依主鍵取最多兩個 ID。Fresh 與保留升級共用此 artifact，重跑 exact 跳過 DDL，不改資料或其他索引。 與 1088 同次升級時，只有同一操作中按序完成、SHA 與 exact metadata 皆符合的 1089 索引可反向投影回原 1088 邊界作指紋核對；其他差異仍阻擋。1088 中斷續跑後須接續尚未套用的 1089，終態重跑不得重建索引。`ALGORITHM=INPLACE, LOCK=NONE` 仍須讀取既有資料並建立索引；隔離 CI 不代表正式容量、暫存空間、I/O、並行變更日誌或 metadata-lock 等待已驗。部署前依本節七道門在副本驗證；保留正式來源及回復證據，不直接在正式來源加索引。
-
 ### 6.1 本機開發 DB 受控驗收（§9.1）
 
 - 僅限 `APP_ENV=development`（或等價 validation profile）與 `localhost` 之 `union_db` 或 `lu_test_*`；每次執行前必回讀 environment、host、database 與 credential class（目標不符 fail closed）。

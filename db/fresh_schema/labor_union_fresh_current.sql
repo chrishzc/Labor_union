@@ -584,7 +584,6 @@ CREATE TABLE `beclass_records` (
   KEY `idx_phone` (`phone`),
   KEY `idx_name` (`name`),
   KEY `idx_beclass_client_case` (`client_id`,`bound_case_no`),
-  KEY `idx_beclass_bound_case` (`bound_case_no`),
   CONSTRAINT `fk_beclass_client` FOREIGN KEY (`client_id`) REFERENCES `clients` (`id`) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 

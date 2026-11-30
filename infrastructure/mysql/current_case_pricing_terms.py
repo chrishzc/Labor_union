@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from domains.client_finance.pricing_policy import CasePricingTerms, PricingPolicy
 from infrastructure.mysql import pricing_configuration_repository as pricing_repository
+from infrastructure.mysql.effective_case_service_rate import query_case_birth_sources
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,7 +45,7 @@ class _PricingRow(BaseModel):
 class _BirthRow(BaseModel):
     model_config = ConfigDict(frozen=True, strict=True)
 
-    request_index: int
+    case_no: str
     source_count: int
     survey_details: object
     effective_values_json: object
@@ -108,32 +109,13 @@ def query_current_case_pricing_terms(
 
     if not policies:
         return result
-    policy_cases = tuple(policies)
-    limited_sources = ' UNION ALL '.join(
-        f'SELECT {index} AS request_index,limited_{index}.id FROM ('
-        'SELECT source_record.id FROM beclass_records source_record '
-        'FORCE INDEX (idx_beclass_bound_case) '
-        'WHERE source_record.bound_case_no=%s ORDER BY source_record.id LIMIT 2'
-        f') limited_{index}' for index in range(len(policy_cases))
-    )
     with connection.cursor() as cursor:
-        cursor.execute(
-            'SELECT source.request_index,source.source_count,'
-            'payload_record.survey_details,payload_correction.effective_values_json FROM ('
-            'SELECT bounded.request_index,COUNT(*) AS source_count,MIN(bounded.id) AS source_id '
-            f'FROM ({limited_sources}) bounded GROUP BY bounded.request_index'
-            ') source LEFT JOIN beclass_records payload_record '
-            'ON payload_record.id=CASE WHEN source.source_count=1 THEN source.source_id END '
-            'LEFT JOIN beclass_record_correction_states payload_correction '
-            'ON payload_correction.beclass_record_id=payload_record.id', policy_cases,
-        )
-        parsed_births = (_BirthRow.model_validate(raw) for raw in cursor.fetchall())
-        births = {birth.request_index: birth for birth in parsed_births}
-    for index, case_no in enumerate(policy_cases):
-        birth = births.get(index)
+        births = query_case_birth_sources(cursor, tuple(policies))
+    for case_no, policy in policies.items():
+        birth = _BirthRow.model_validate(births[case_no]) if case_no in births else None
         try:
             terms = pricing_repository.resolve_case_pricing_policy_birth(
-                policies[case_no], str(rows[case_no].client_identity_status),
+                policy, str(rows[case_no].client_identity_status),
                 birth.model_dump() if birth is not None else {'source_count': 0},
             )
             result[case_no] = replace(result[case_no], pricing=terms)

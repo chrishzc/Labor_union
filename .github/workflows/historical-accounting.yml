@@ -56,27 +56,6 @@ jobs:
       - name: Install declared test dependencies
         id: dependencies
         run: python -m pip install -r requirements.txt pytest httpx2==2.10.0 ruff pyright
-      - name: Verify BeClass fresh table against canonical isolated MySQL generation
-        run: |
-          python - <<'PYTHON'
-          from pathlib import Path
-          import re
-          from scripts.compact_fresh_schema import build_compact_baseline, load_compact_plan, SQL_PATH
-          directory = Path('scratch/historical-birth-lookup')
-          directory.mkdir(parents=True, exist_ok=True)
-          canonical = directory / 'canonical-fresh.sql'
-          build_compact_baseline(
-              dict(host='127.0.0.1', port=3307, user='root', password='', charset='utf8mb4'),
-              sql_path=canonical, manifest_path=directory / 'canonical-fresh.json')
-          pattern = r'^CREATE TABLE `beclass_records` \(.*?^\) ENGINE=.*?;'
-          # Scope is one generated table; do not refresh unrelated schema or system seeds.
-          def table(path):
-              match = re.search(pattern, path.read_text(encoding='utf-8'), re.M | re.S)
-              assert match, path
-              return match[0]
-          assert table(canonical) == table(SQL_PATH)
-          load_compact_plan()
-          PYTHON
       - name: Verify historical funding and original payment contracts
         run: >-
           python -m pytest -vv
@@ -113,7 +92,6 @@ jobs:
           -k faq_delete_guard_requires_the_original_candidate_ddl_boundary
       - name: Verify isolated MySQL query to accounting API and read-only snapshots
         env:
-          BIRTH_LOOKUP_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: |
           python -m pytest -vv -s tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_pricing_mysql.py -k historical_accounting
