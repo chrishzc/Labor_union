@@ -36,6 +36,9 @@ def persist_scheduling_replacement(
         service_time = command.service_time or load_case_service_time(cursor, candidate.case_no, lock=True)
         occupied, _ = load_occupancy_snapshot(
             cursor, staff_ids, candidate.case_no, lock=True, actual_start_date=command.actual_start_date,
+            include_completed=command.command_family in {
+                "scheduling_assignment_plan", HISTORICAL_COMPLETED_SCHEDULE_FAMILY,
+            },
         )
         validate_shift_occupancy(candidate.case_no, service_time, candidate.assignments, occupied)
     previous_generation_id = _previous_generation_id(aggregate_row)

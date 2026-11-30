@@ -371,7 +371,7 @@ def test_automatic_completion_accepts_only_unchanged_handover_entitlement(effect
     existing = ExistingStaffObligation("assignment:8", "original", MoneyNTD(effective_amount), True,
         date(2026, 9, 15), handover_corrections_exist=True)
     repository = _Repository(_facts((existing,)))
-    repository.resolve_handover_obligations = lambda facts: facts
+    repository.resolve_handover_obligations = lambda facts, *, for_update: facts
     workflow = PayrollRebuildWorkflow(repository, None)
     arguments = {"actor": ActorContext("admin"), "key": IdempotencyKey("completion"), "correlation_id": CorrelationId("test")}
     if allowed:

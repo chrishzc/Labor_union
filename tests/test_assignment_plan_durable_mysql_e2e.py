@@ -6,7 +6,7 @@ Description: 以 disposable MySQL 驗證 Assignment Plan Bridge replay、crash r
 from __future__ import annotations
 
 from argparse import Namespace
-from datetime import date
+from datetime import date, timedelta
 import json
 import os
 
@@ -33,26 +33,35 @@ def _arguments() -> Namespace:
     )
 
 
-def _seed_waiting_lock_case(connection) -> int:
+def _seed_waiting_lock_case(
+    connection,
+    *,
+    case_no: str = "AP-DURABLE-1",
+    staff_id: int | None = None,
+    service_dates: tuple[date, date] = (date(2026, 8, 1), date(2026, 8, 2)),
+    service_time: tuple[str, str, int] = ("09:00:00", "17:00:00", 0),
+) -> int:
     """Keep this explicit because the proof starts from canonical domain facts."""
-    case_no = "AP-DURABLE-1"
+    first_day, last_day = service_dates
+    deposit_due = first_day - timedelta(days=12)
     with connection.cursor() as cursor:
         cursor.execute(
             "INSERT INTO clients (case_no,name,identity_status) VALUES (%s,%s,%s)",
             (case_no, "Durable Client", "\u4e00\u822c\u5e02\u6c11"),
         )
         client_id = cursor.lastrowid
-        cursor.execute(
-            "INSERT INTO staff (name,status) VALUES (%s,'active')", ("Durable Staff",)
-        )
-        staff_id = cursor.lastrowid
+        if staff_id is None:
+            cursor.execute(
+                "INSERT INTO staff (name,status) VALUES (%s,'active')", ("Durable Staff",)
+            )
+            staff_id = int(cursor.lastrowid)
         cursor.execute(
             "INSERT INTO orders (case_no,client_id,status,lifecycle_version,start_date,"
             "end_date,service_days,service_hours_per_day,floor_fee,service_start_time,"
             "service_end_time,service_end_day_offset,staff_payment_due_date) "
-            "VALUES (%s,%s,%s,0,%s,%s,2,8,0,%s,%s,0,%s)",
-            (case_no, client_id, "\u6d3d\u8ac7\u4e2d", date(2026, 8, 1), date(2026, 8, 2),
-             "09:00:00", "17:00:00", date(2026, 8, 15)),
+            "VALUES (%s,%s,%s,0,%s,%s,2,8,0,%s,%s,%s,%s)",
+            (case_no, client_id, "\u6d3d\u8ac7\u4e2d", first_day, last_day,
+             *service_time, last_day + timedelta(days=13)),
         )
         cursor.execute(
             "INSERT INTO client_finance_accounts (case_no,aggregate_version) VALUES (%s,0)",
@@ -63,7 +72,7 @@ def _seed_waiting_lock_case(connection) -> int:
             "deposit_service_days,deposit_due_date,first_payment_due_date,second_payment_due_date,"
             "expected_account_version,source_event_identity,idempotency_key,actor,reason) "
             "VALUES (%s,'terms-v1',300,1,%s,%s,%s,0,%s,%s,'test','fixture')",
-            (case_no, date(2026, 7, 20), date(2026, 8, 1), date(2026, 8, 2),
+            (case_no, deposit_due, first_day, last_day,
              f"{case_no}-terms-source", f"{case_no}-terms-idem"),
         )
         terms_event_id = cursor.lastrowid
@@ -71,11 +80,11 @@ def _seed_waiting_lock_case(connection) -> int:
             "INSERT INTO client_payment_terms (case_no,policy_version,client_hourly_rate_ntd,"
             "deposit_service_days,deposit_due_date,first_payment_due_date,second_payment_due_date,"
             "current_event_id) VALUES (%s,'terms-v1',300,1,%s,%s,%s,%s)",
-            (case_no, date(2026, 7, 20), date(2026, 8, 1), date(2026, 8, 2), terms_event_id),
+            (case_no, deposit_due, first_day, last_day, terms_event_id),
         )
         _seed_payroll_and_contract(cursor, case_no, terms_event_id)
-        _seed_waiting_lock(cursor, case_no, staff_id)
-        _seed_settled_deposit(cursor, case_no)
+        _seed_waiting_lock(cursor, case_no, staff_id, service_dates)
+        _seed_settled_deposit(cursor, case_no, deposit_due)
     connection.commit()
     return staff_id
 
@@ -110,8 +119,7 @@ def _seed_payroll_and_contract(cursor, case_no, terms_event_id) -> None:
     )
 
 
-def _seed_waiting_lock(cursor, case_no, staff_id) -> None:
-    service_dates = (date(2026, 8, 1), date(2026, 8, 2))
+def _seed_waiting_lock(cursor, case_no, staff_id, service_dates) -> None:
     cursor.execute(
         "INSERT INTO caregiver_matching_plans (case_no,version,status,is_active,start_date,end_date,created_by) "
         "VALUES (%s,1,'proposed',1,%s,%s,'test')",
@@ -203,26 +211,26 @@ def _seed_waiting_lock(cursor, case_no, staff_id) -> None:
         )
 
 
-def _seed_settled_deposit(cursor, case_no) -> None:
+def _seed_settled_deposit(cursor, case_no, deposit_due) -> None:
     identity = f"{case_no}-deposit"
     cursor.execute(
         "INSERT INTO client_obligation_events (obligation_identity,case_no,obligation_type,direction,event_type,"
         "before_amount_ntd,after_amount_ntd,before_due_date,after_due_date,source_event_identity,"
         "expected_account_version,idempotency_key,actor,reason) VALUES (%s,%s,'deposit',"
         "'receivable_from_client','established',0,2400,NULL,%s,%s,0,%s,'test','fixture')",
-        (identity, case_no, date(2026, 7, 20), f"{identity}-source", f"{identity}-idem"),
+        (identity, case_no, deposit_due, f"{identity}-source", f"{identity}-idem"),
     )
     event_id = cursor.lastrowid
     cursor.execute(
         "INSERT INTO client_obligations (obligation_identity,case_no,obligation_type,direction,amount_due_ntd,"
         "due_date,status,current_event_id,projection_version) VALUES (%s,%s,'deposit',"
         "'receivable_from_client',0,%s,'settled',%s,1)",
-        (identity, case_no, date(2026, 7, 20), event_id),
+        (identity, case_no, deposit_due, event_id),
     )
     cursor.execute(
         "INSERT INTO client_ledger_entries (case_no,entry_type,amount_ntd,occurred_on,reconciliation_reference,"
         "idempotency_key,actor,reason) VALUES (%s,'receipt',2400,%s,%s,%s,'test','fixture')",
-        (case_no, date(2026, 7, 19), f"{identity}-receipt", f"{identity}-ledger-idem"),
+        (case_no, deposit_due - timedelta(days=1), f"{identity}-receipt", f"{identity}-ledger-idem"),
     )
     ledger_id = cursor.lastrowid
     cursor.execute(
@@ -313,3 +321,131 @@ def test_assignment_plan_durable_job_crash_recovery_and_duplicate_apply():
             assert cursor.fetchone() == {"count": 1}
     finally:
         worker_connection.close()
+
+
+def test_assignment_plan_rechecks_a_completed_historical_shift_before_apply():
+    import pymysql
+
+    from api.dependencies.assignment_plan import build_assignment_plan_application
+    from domains.scheduling.assignment_plan import AssignmentPlanIntent, AssignmentPlanSegmentIntent
+    from infrastructure.mysql.historical_service_accounting_repository import MySqlHistoricalServiceAccountingRepository
+    from infrastructure.mysql.mysql_adapter import _database_config_from_environment
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+    from shared_kernel.errors import ErrorCategory
+    from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+    from subsystems.orders.historical_service_accounting_workflow import (
+        HistoricalAttributionIntent, HistoricalServiceAccountingWorkflow, HistoricalStaffServiceDates,
+    )
+    from subsystems.scheduling.assignment_plan_workflow import (
+        AssignmentPlanApplyRequest, AssignmentPlanPreviewRequest, AssignmentPlanWorkflowError,
+    )
+    from tests.domains.orders.subsystems.orders.integration.historical_accounting_scenarios import (
+        create_historical_scenario, scenario_database,
+    )
+
+    overlap_case, adjacent_case = "AP-OVERLAP", "AP-ADJACENT"
+    dates = (date(2025, 1, 2), date(2025, 1, 3))
+    adjacent_dates = (date(2025, 1, 4), date(2025, 1, 5))
+    with scenario_database() as historical_connection:
+        historical = create_historical_scenario(historical_connection, "115990020", paid=0)
+        staff_id = _seed_waiting_lock_case(historical_connection, case_no=overlap_case, service_dates=dates)
+        _seed_waiting_lock_case(
+            historical_connection, case_no=adjacent_case, staff_id=staff_id,
+            service_dates=adjacent_dates, service_time=("17:00:00", "01:00:00", 1),
+        )
+        intents = {
+            case_no: AssignmentPlanIntent((AssignmentPlanSegmentIntent(staff_id, days[0], days[1], days),))
+            for case_no, days in ((overlap_case, dates), (adjacent_case, adjacent_dates))
+        }
+        correlation = CorrelationId("assignment-historical-shift")
+        config = _database_config_from_environment() | {
+            "database": historical_connection.db.decode(), "cursorclass": pymysql.cursors.DictCursor,
+        }
+        with (
+            pymysql.connect(**(config | {"autocommit": False})) as ordinary_connection,
+            pymysql.connect(**(config | {"autocommit": True})) as observer,
+        ):
+            application = build_assignment_plan_application(ordinary_connection)
+
+            def preview(case_no):
+                return application.preview(AssignmentPlanPreviewRequest(case_no, intents[case_no], correlation))
+
+            def submit(case_no, candidate):
+                return application.apply(AssignmentPlanApplyRequest(
+                    case_no, intents[case_no], ExpectedVersion(candidate.order_version),
+                    ExpectedVersion(candidate.scheduling_version), ExpectedVersion(candidate.client_finance_version),
+                    ExpectedVersion(candidate.payroll_version), candidate.fingerprint,
+                    IdempotencyKey(f"{case_no.lower()}-submit"), ActorContext("test"), "正式排班", correlation,
+                ))
+
+            overlap_preview = preview(overlap_case)
+            ordinary_connection.rollback()
+            saved_dates = tuple(dates[0] + timedelta(days=offset) for offset in range(30))
+            historical_intent = HistoricalAttributionIntent(
+                historical.case_no, ((historical.staff_id, 15), (staff_id, 15)), "逐日服務簽到紀錄",
+                service_dates_by_staff=(
+                    HistoricalStaffServiceDates(historical.staff_id, saved_dates[::2]),
+                    HistoricalStaffServiceDates(staff_id, saved_dates[1::2]),
+                ),
+            )
+            historical_repository = MySqlHistoricalServiceAccountingRepository(historical_connection)
+            historical_workflow = HistoricalServiceAccountingWorkflow(
+                historical_repository, lambda: MySqlUnitOfWork(historical_connection),
+            )
+            historical_preview = historical_workflow.preview_attribution(historical_intent)
+            historical_workflow.apply_attribution(
+                historical_intent, historical_preview.fingerprint,
+                actor=ActorContext("test"), reason="確認正式歷史服務日期",
+                key=IdempotencyKey("historical-source"), correlation=correlation,
+            )
+
+            overlap_before = _assignment_plan_state(observer, overlap_case)
+            assert overlap_before["schedules"] == overlap_before["receipts"] == 0
+            with pytest.raises(AssignmentPlanWorkflowError) as saved_conflict:
+                submit(overlap_case, overlap_preview)
+            assert saved_conflict.value.error.code == "staff_occupancy_conflict"
+            assert _assignment_plan_state(observer, overlap_case) == overlap_before
+            with pytest.raises(AssignmentPlanWorkflowError) as preview_conflict:
+                preview(overlap_case)
+            assert preview_conflict.value.error.code == "staff_occupancy_conflict"
+            ordinary_connection.rollback()
+
+            adjacent_before = _assignment_plan_state(observer, adjacent_case)
+            adjacent_preview = preview(adjacent_case)
+            ordinary_connection.rollback()
+            with ordinary_connection.cursor() as cursor:
+                cursor.execute("SET SESSION innodb_lock_wait_timeout = 2")
+            historical_repository.lock_attribution_order(historical.case_no)
+            try:
+                with pytest.raises(AssignmentPlanWorkflowError) as busy:
+                    submit(adjacent_case, adjacent_preview)
+                assert busy.value.error.category is ErrorCategory.CONFLICT
+                assert busy.value.error.code == "stale_preview"
+                assert _assignment_plan_state(observer, adjacent_case) == adjacent_before
+            finally:
+                historical_connection.rollback()
+
+            submit(adjacent_case, preview(adjacent_case))
+            saved = _assignment_plan_state(observer, adjacent_case)
+            assert saved["schedules"] == 2
+            assert saved["receipts"] == 1
+            assert _assignment_plan_state(observer, overlap_case) == overlap_before
+
+
+def _assignment_plan_state(connection, case_no):
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT o.status,o.lifecycle_version,s.aggregate_version AS scheduling_version,"
+            "s.effective_generation_id,p.aggregate_version AS payroll_version,"
+            "f.aggregate_version AS client_finance_version,"
+            "(SELECT COUNT(*) FROM staff_schedule d WHERE d.case_no=o.case_no) AS schedules,"
+            "(SELECT COUNT(*) FROM scheduling_generations g WHERE g.case_no=o.case_no) AS generations,"
+            "(SELECT COUNT(*) FROM assignment_plan_apply_receipts r WHERE r.case_no=o.case_no) AS receipts,"
+            "(SELECT COUNT(*) FROM client_obligation_events e WHERE e.case_no=o.case_no) AS client_events,"
+            "(SELECT COUNT(*) FROM staff_obligation_events e WHERE e.case_no=o.case_no) AS staff_events "
+            "FROM orders o JOIN scheduling_aggregates s ON s.case_no=o.case_no "
+            "JOIN payroll_case_accounts p ON p.case_no=o.case_no "
+            "JOIN client_finance_accounts f ON f.case_no=o.case_no WHERE o.case_no=%s",
+            (case_no,),
+        )
+        return cursor.fetchone()

@@ -30,7 +30,7 @@ from infrastructure.mysql.order_terms_read_model import (
     lock_staff_mutexes, read_service_time_terms, select_current_assignments, select_order,
 )
 from infrastructure.mysql.payroll_terms_writer import persist_payroll_terms_impact
-from infrastructure.mysql.scheduling_occupancy_facts import load_occupancy_snapshot
+from infrastructure.mysql.scheduling_occupancy_facts import CompletedOccupancyReadConflict, load_occupancy_snapshot
 from infrastructure.mysql.scheduling_replacement_writer import persist_scheduling_replacement
 from infrastructure.mysql.staff_payout_repository import query_staff_funding_portions
 from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_amount
@@ -228,9 +228,13 @@ class MySqlHistoricalServiceAccountingRepository:
     ) -> None:
         staff_ids = tuple(sorted({assignment.staff_id for assignment in schedule.assignments}))
         with _cursor(self._connection) as cursor:
-            occupancy, _ = load_occupancy_snapshot(
-                cursor, staff_ids, schedule.case_no, lock=for_update, actual_start_date=facts.start_date,
-            )
+            try:
+                occupancy, _ = load_occupancy_snapshot(
+                    cursor, staff_ids, schedule.case_no, lock=for_update, actual_start_date=facts.start_date,
+                    include_completed=True,
+                )
+            except CompletedOccupancyReadConflict as error:
+                raise ValueError("historical_attribution_preview_stale") from error
             if first_shift_conflict(schedule.case_no, facts.service_time, schedule.assignments, occupancy):
                 raise ValueError("historical_formal_schedule_occupancy_conflict")
 
@@ -285,21 +289,21 @@ class MySqlHistoricalServiceAccountingRepository:
 
     def load_attribution(self, case_no, staff_ids, *, for_update):
         suffix = " FOR UPDATE" if for_update else ""
-        facts = self.load(case_no, for_update=for_update)
         with _cursor(self._connection) as cursor:
+            current = select_current_assignments(cursor, case_no, None)
+            impacted = tuple(sorted(set(staff_ids) | {int(row["staff_id"]) for row in current}))
+            if for_update:
+                lock_staff_mutexes(cursor, impacted)
+            facts = self.load(case_no, for_update=for_update)
             if facts.lifecycle_status not in {
                 OrderLifecycleStatus.HISTORICAL_IN_SERVICE, OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
                 OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
             }:
                 raise ValueError("historical_order_lifecycle_transition_invalid")
-            current = select_current_assignments(cursor, case_no, None)
             if not current or {f"assignment:{row['id']}" for row in current} != {
                 item.assignment_identity for item in facts.assignments
             }:
                 raise ValueError("historical_attribution_assignment_conflict")
-            impacted = tuple(sorted(set(staff_ids) | {item.staff_id for item in facts.assignments}))
-            if for_update:
-                lock_staff_mutexes(cursor, impacted)
             placeholders = ",".join("%s" for _ in impacted)
             cursor.execute(
                 f"SELECT staff_id,aggregate_version FROM staff_payable_accounts WHERE staff_id IN ({placeholders}) "
@@ -511,6 +515,8 @@ class MySqlHistoricalServiceAccountingRepository:
                 preview.fingerprint, key, actor, reason, correlation,
                 service_time=schedule_facts.service_time, actual_start_date=schedule_facts.start_date,
             ))
+        except CompletedOccupancyReadConflict as error:
+            raise ValueError("historical_attribution_preview_stale") from error
         except AssignmentPlanDomainError as error:
             if error.issue is AssignmentPlanIssue.STAFF_OCCUPANCY_CONFLICT:
                 raise ValueError("historical_formal_schedule_occupancy_conflict") from error

@@ -135,13 +135,15 @@ class MySqlPayrollRebuildRepository:
             )
             return tuple(int(row["assignment_id"]) for row in cursor.fetchall())
 
-    def resolve_handover_obligations(self, facts: PayrollRebuildFacts) -> PayrollRebuildFacts:
+    def resolve_handover_obligations(
+        self, facts: PayrollRebuildFacts, *, for_update: bool,
+    ) -> PayrollRebuildFacts:
         """Match immutable paid roots to their current same-caregiver family."""
         from infrastructure.mysql.order_terms_read_model import _select_payroll_assignment_ancestry
         assignments = tuple({"id": _parse_assignment_identity(item.assignment_identity), "staff_id": item.staff_id}
                             for item in facts.service_facts)
         with _cursor(self._connection) as cursor:
-            ancestry = _select_payroll_assignment_ancestry(cursor, facts.case_no, assignments, True)
+            ancestry = _select_payroll_assignment_ancestry(cursor, facts.case_no, assignments, for_update)
         resolved = []
         for obligation in facts.existing_obligations:
             source = _parse_assignment_identity(obligation.assignment_identity)
