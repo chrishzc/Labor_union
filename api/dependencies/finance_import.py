@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Protocol, overload
 from fastapi import Depends
@@ -277,6 +277,7 @@ def get_accounting_workspace():
 def get_finance_case_list_query():
     from api.dependencies.orders_stage_projection import build_orders_stage_projection_application
     from infrastructure.mysql.accounting_workspace_repository import query_case_list_accounting_batch
+    from infrastructure.mysql.case_staff_accounting_repository import query_formal_staff_names_for_case_list
     from infrastructure.mysql.order_summary_query_repository import MySqlOrderSummaryQueryRepository
     from subsystems.finance_import.case_list_query import query_finance_case_list_page
     from subsystems.orders.summary_query import OrderSummaryQueryService
@@ -285,12 +286,23 @@ def get_finance_case_list_query():
     try:
         with connection.cursor() as cursor:
             cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-        yield partial(
+        read_page = partial(
             query_finance_case_list_page,
             OrderSummaryQueryService(MySqlOrderSummaryQueryRepository(connection)).query,
             build_orders_stage_projection_application(connection).query,
             partial(query_case_list_accounting_batch, connection),
         )
+
+        def read_with_staff_parties(filters, **params):
+            page = read_page(filters, **params)
+            parties = query_formal_staff_names_for_case_list(connection, tuple(row.order.case_no for row in page.items))
+            return replace(page, items=tuple(
+                replace(row, order=replace(
+                    row.order, staff_display_label=parties.get(row.order.case_no) or row.order.staff_name,
+                )) for row in page.items
+            ))
+
+        yield read_with_staff_parties
     finally:
         connection.close()
 

@@ -58,6 +58,33 @@ def query_case_staff_expected_totals_batch(
     return result
 
 
+def query_formal_staff_names_for_case_list(
+    connection: Connection, case_nos: tuple[str, ...],
+) -> dict[str, str]:
+    """Read the same payable parties as the drawer, for the displayed page only."""
+    if len(case_nos) > 100:
+        raise ValueError("staff_names_page_too_large")
+    if not case_nos:
+        return {}
+    placeholders = ",".join("%s" for _ in case_nos)
+    names: dict[str, dict[str, None]] = {}
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT assignment.case_no, s.name AS staff_name "
+            "FROM case_staff_assignments assignment FORCE INDEX (idx_case_assignment_case_no) "
+            "STRAIGHT_JOIN staff_obligations o FORCE INDEX (fk_staff_obligation_owner) "
+            "ON o.assignment_id=assignment.id AND o.case_no=assignment.case_no AND o.staff_id=assignment.staff_id "
+            "STRAIGHT_JOIN staff s ON s.id=o.staff_id "
+            f"WHERE assignment.case_no IN ({placeholders}) "
+            "AND o.direction='payable_to_staff' AND o.status<>'cancelled' AND "
+            + selectable_staff_obligation("o") + " ORDER BY assignment.case_no,o.obligation_identity",
+            case_nos,
+        )
+        for row in cursor.fetchall():
+            names.setdefault(row["case_no"], {})[str(row["staff_name"])] = None
+    return {case_no: "、".join(parties) for case_no, parties in names.items()}
+
+
 def _load_staff_payout_overages(cursor, case_nos: tuple[str, ...], lock: str):
     placeholders = ",".join("%s" for _ in case_nos)
     cursor.execute(

@@ -5626,8 +5626,35 @@ def test_historical_accounting_case_list_current_route_returns_client_gross_not_
                                       'payroll': {'covered': 0, 'excess': 337}})),
             )
             cursor.execute(
-                'UPDATE orders SET pricing_policy_id=NULL,pricing_override_event_id=%s,pricing_revision=1 WHERE case_no=%s',
+                "UPDATE orders SET status='服務中',start_date='2040-01-01',actual_start_date='2040-01-01',"
+                "pricing_policy_id=NULL,pricing_override_event_id=%s,pricing_revision=1 WHERE case_no=%s",
                 (cursor.lastrowid, case_no),
+            )
+            cursor.execute("INSERT INTO staff(name) VALUES('Synthetic Effective Schedule Staff')")
+            scheduled_staff = int(cursor.lastrowid)
+            _seed_current_financial_generation(cursor, case_no, 1, (scheduled_staff,), tuple(
+                (0, date(2040, 1, 1) + timedelta(days=day), None, True) for day in range(20)
+            ))
+            cursor.execute("INSERT INTO staff(name) VALUES('Synthetic Formal Payee')")
+            formal_staff = int(cursor.lastrowid)
+            cursor.execute(
+                "INSERT INTO case_staff_assignments(case_no,staff_id,assignment_sequence,status) "
+                "VALUES(%s,%s,2,'completed')", (case_no, formal_staff),
+            )
+            assignment_id = cursor.lastrowid
+            identity = f'{case_no}:formal-payable'
+            cursor.execute(
+                "INSERT INTO staff_obligation_events(obligation_identity,assignment_id,case_no,staff_id,"
+                "obligation_kind,direction,event_type,before_amount_ntd,after_amount_ntd,payroll_fingerprint,"
+                "expected_payroll_version,resulting_payroll_version,idempotency_key,actor,reason) "
+                "VALUES(%s,%s,%s,%s,'service_pay','payable_to_staff','established',0,54000,%s,0,1,%s,'synthetic','formal payee')",
+                (identity, assignment_id, case_no, formal_staff, 'd' * 64, identity + ':event'),
+            )
+            cursor.execute(
+                "INSERT INTO staff_obligations(obligation_identity,assignment_id,case_no,staff_id,"
+                "obligation_kind,direction,amount_due_ntd,status,current_event_id,payroll_version) "
+                "VALUES(%s,%s,%s,%s,'service_pay','payable_to_staff',54000,'open',%s,1)",
+                (identity, assignment_id, case_no, formal_staff, cursor.lastrowid),
             )
         connection.commit()
     finally:
@@ -5648,6 +5675,10 @@ def test_historical_accounting_case_list_current_route_returns_client_gross_not_
         page = listing.json()['data']
         assert page['total_count'] == 1
         assert page['items'][0]['order']['case_no'] == case_no
-        # 20 days × 8 hours × 355 client rate. The 337 staff rate would yield 53,920.
+        # 20 days × 8 hours × 355 client rate, not the formal payroll amount.
         assert page['items'][0]['accounting']['case_total_ntd'] == 56800
-        assert details.json()['data']['case_total_ntd'] == 56800
+        original = details.json()['data']
+        assert original['case_total_ntd'] == 56800
+        payee, = (item for item in original['staff_items'] if item['direction'] == 'payable')
+        assert (payee['party'], payee['expected_ntd']) == ('Synthetic Formal Payee', 54000)
+        assert page['items'][0]['order']['staff_display_label'] == payee['party']
