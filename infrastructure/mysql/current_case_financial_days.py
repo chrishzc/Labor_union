@@ -26,8 +26,9 @@ from infrastructure.mysql.service_date_adjustment_repository import (
     resolve_holiday_priced_rows,
     resolve_payroll_service_dates,
 )
-
-from subsystems.client_finance.case_accounting_query import collection_terms_allow_planned_days
+from subsystems.client_finance.case_accounting_query import (
+    collection_terms_allow_planned_days,
+)
 
 MAX_CASES = 100
 MAX_GENERATIONS_PER_CASE = 32

@@ -93,6 +93,8 @@ def resolve_normal_collection_terms(
     pricing = facts.pricing
     funding = None
     if pricing is not None:
+        if facts.identity_status is None:
+            raise ValueError("collection_terms_identity_missing")
         hours = Decimal(str(facts.service_hours_per_day))
         funding = ClientCaseFunding(
             facts.case_no, facts.identity_status, hours * len(facts.charge_days),

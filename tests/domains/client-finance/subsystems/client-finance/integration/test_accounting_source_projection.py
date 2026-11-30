@@ -568,15 +568,16 @@ def test_single_case_terms_reuses_normal_batch_producer_and_propagates_read_fail
     monkeypatch.setattr(owner_reader, 'select_order', lambda *_args, **_kwargs: order)
     load = Mock(return_value=(source.finance_facts, None))
     monkeypatch.setattr(owner_reader, 'load_calculable_client_finance_facts', load)
+    expected = terms.confirm_normal_zero_payment_stages_batch((source,))[source.case_no]
     project = Mock(wraps=terms.confirm_normal_zero_payment_stages_batch)
-    monkeypatch.setattr(reader, 'confirm_normal_zero_payment_stages_batch', project)
+    monkeypatch.setattr(terms, 'confirm_normal_zero_payment_stages_batch', project)
     cursor = MagicMock()
     cursor.__enter__.return_value = cursor
     cursor.__exit__.return_value = False
     connection = Mock()
     connection.cursor.return_value = cursor
     result = reader.query_case_payment_terms(connection, source.case_no)
-    assert result.zero_stages == terms.confirm_normal_zero_payment_stages_batch((source,))[source.case_no]
+    assert result.zero_stages == expected
     assert result.service_end_date == date(2026, 10, 10)
     project.assert_called_once_with((source,))
     load.assert_called_once()

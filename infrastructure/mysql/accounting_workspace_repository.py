@@ -7,6 +7,7 @@ from domains.finance_import.statement_archive import ArrangementEvent, CaseArran
 
 from subsystems.finance_import.accounting_workspace import CaseBankMemo, HistoricalAccountingMarker, HistoricalAccountingAmount, AccountingConflict
 from domains.finance_import.cancellation_code import extract_sinopac_memo_case_suffix
+from subsystems.finance_import.case_list_query import CaseListAccounting
 from subsystems.client_finance.virtual_account_resolution import resolve_case_virtual_account, resolve_client_virtual_account_suffix
 
 
@@ -36,6 +37,69 @@ def build_accounting_workspace(connection, *, include_staff_availability: bool =
         subsidy_detail=partial(query_case_subsidy_amount, connection),
         staff_availability=(partial(query_case_staff_accounting_availability, connection)
                             if include_staff_availability else None))
+
+
+def query_case_list_accounting_batch(
+    connection, case_statuses: dict[str, str],
+) -> dict[str, CaseListAccounting | None]:
+    """Compute list facts from the same sources and rules as the case drawer."""
+    from infrastructure.mysql.case_staff_accounting_repository import (
+        query_case_staff_expected_totals_batch,
+        query_unserved_staff_display_totals_batch,
+    )
+    from infrastructure.mysql.client_payments_query_repository import (
+        query_case_client_accounting_batch,
+        query_current_collection_terms_batch,
+        query_historical_collection_terms_batch,
+    )
+    from infrastructure.mysql.current_case_pricing_totals import query_current_case_pricing_totals
+    from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amounts
+    from infrastructure.mysql.pricing_configuration_repository import query_historical_case_pricing_totals
+    from subsystems.finance_import.accounting_workspace import (
+        project_collection_money_summary,
+        project_collection_scheme_summary,
+    )
+
+    if len(case_statuses) > 100:
+        raise ValueError("case_list_accounting_batch_too_large")
+    if not case_statuses:
+        return {}
+    current = tuple(number for number, status in case_statuses.items() if not status.startswith("歷史"))
+    historical = tuple(number for number, status in case_statuses.items() if status.startswith("歷史"))
+    terms_by_case = (query_current_collection_terms_batch(connection, current)
+                     | query_historical_collection_terms_batch(connection, historical))
+    cases = tuple(case_no for case_no, terms in terms_by_case.items() if terms is not None)
+    result: dict[str, CaseListAccounting | None] = dict.fromkeys(case_statuses)
+    if not cases:
+        return result
+    gross = query_current_case_pricing_totals(connection, tuple(case_no for case_no in current if case_no in cases))
+    gross.update({case_no: source.total_ntd for case_no, source in
+                  query_historical_case_pricing_totals(
+                      connection, tuple(case_no for case_no in historical if case_no in cases),
+                  ).items()})
+    client = query_case_client_accounting_batch(connection, cases)
+    staff = query_case_staff_expected_totals_batch(connection, cases)
+    unserved = query_unserved_staff_display_totals_batch(
+        connection, tuple(case_no for case_no in cases if case_statuses[case_no] == "成立後未服務"),
+    )
+    subsidies = query_case_subsidy_amounts(connection, cases)
+    events = MySqlAccountingWorkspaceState(connection).subsidy_plans_and_arrangements_batch(cases)
+    evidence = query_reconciled_subsidy_evidence_batch(connection, cases)
+    for case_no in cases:
+        terms = terms_by_case[case_no]
+        if terms is None:
+            continue
+        items, transactions = client[case_no]
+        money = project_collection_money_summary(
+            terms, items, has_client_cash=any(row.amount_ntd for row in transactions),
+            staff_total=staff[case_no], gross_total=gross[case_no], subsidy=subsidies[case_no].amount_ntd,
+        )
+        plan, arrangement = events[case_no]
+        scheme = project_collection_scheme_summary(
+            money, gross[case_no], evidence[case_no], plan, direct=arrangement.direct_confirmed,
+        )
+        result[case_no] = CaseListAccounting(unserved.get(case_no, gross[case_no]), money.progress, scheme.ongoing_completed)
+    return result
 
 
 def _reconcile_subsidy_evidence_rows(

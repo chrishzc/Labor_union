@@ -1,9 +1,15 @@
 """Pure filtering and paging for already projected finance case-list facts."""
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import date
 from typing import Literal, TypeAlias
+
+from domains.finance_import.statement_archive import CollectionProgress
+from subsystems.orders.core_stage_projection_query import project_core_stage_timeline
+from subsystems.orders.stage_projection_query import OrderOperationalTimeline, OrderOperationalTimelinePage, StageProjectionQuery
+from subsystems.orders.summary_query import OrderSummaryItem, OrderSummaryPage, OrderSummaryQueryRequest
 
 
 CollectionStage: TypeAlias = Literal["deposit", "first", "second", "scheme"]
@@ -117,3 +123,111 @@ def query_case_list(
         offset=offset,
         limit=limit,
     )
+
+@dataclass(frozen=True, slots=True)
+class CaseListAccounting:
+    case_total_ntd: int | None
+    collection_progress: CollectionProgress
+    ongoing_completed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class CaseListEntry:
+    order: OrderSummaryItem
+    accounting: CaseListAccounting | None
+    accounting_read_failed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class FinanceCaseListPage:
+    items: tuple[CaseListEntry, ...]
+    total_count: int
+    unknown_timeline_count: int
+    unresolved_accounting_count: int
+    next_cursor: str | None
+
+
+def _walk_order_summaries(
+    read: Callable[[OrderSummaryQueryRequest], OrderSummaryPage], query_text: str | None,
+) -> Iterator[tuple[OrderSummaryItem, ...]]:
+    cursor = None
+    while True:
+        page = read(OrderSummaryQueryRequest(100, cursor, query_text))
+        yield page.items
+        if page.next_cursor is None:
+            return
+        if not page.items or page.next_cursor == cursor:
+            raise ValueError("case_list_order_cursor_invalid")
+        cursor = page.next_cursor
+
+
+def _walk_timelines(read: Callable[[StageProjectionQuery], OrderOperationalTimelinePage]) -> Iterator[OrderOperationalTimeline]:
+    cursor = None
+    while True:
+        page = read(StageProjectionQuery(100, cursor))
+        yield from page.items
+        if page.next_cursor is None:
+            return
+        if not page.items or page.next_cursor == cursor:
+            raise ValueError("case_list_timeline_cursor_invalid")
+        cursor = page.next_cursor
+
+
+def _deposit_entered(source: OrderOperationalTimeline) -> bool:
+    timeline = project_core_stage_timeline(source)
+    return ((timeline.current_core_stage_ordinal or 0) >= 8
+            or (timeline.historical_current_owner_stage_ordinal or 0) >= 8
+            or (len(timeline.core_stages) >= 8 and timeline.core_stages[7].status == "completed"))
+
+
+def query_finance_case_list_page(
+    orders: Callable[[OrderSummaryQueryRequest], OrderSummaryPage],
+    timelines: Callable[[StageProjectionQuery], OrderOperationalTimelinePage],
+    accounting: Callable[[dict[str, str]], dict[str, CaseListAccounting | None]],
+    filters: CaseListFilter,
+    *, query_text: str | None, after_case_no: str | None, page_size: int,
+) -> FinanceCaseListPage:
+    """Stream searched owner pages in case order, keeping only the requested display page."""
+    if not 1 <= page_size <= 100:
+        raise ValueError("case_list_page_size_invalid")
+    timeline_source = _walk_timelines(timelines)
+    timeline = None
+    timeline_started = False
+    rows: list[CaseListEntry] = []
+    total = unknown_timeline = unresolved_accounting = 0
+    for order_batch in _walk_order_summaries(orders, query_text):
+        status_by_case: dict[str, bool | None] = {}
+        if order_batch and not timeline_started:
+            timeline = next(timeline_source, None)
+            timeline_started = True
+        for order in order_batch:
+            key = order.case_no.casefold()
+            while timeline is not None and timeline.case_no.casefold() < key:
+                timeline = next(timeline_source, None)
+            known = timeline is not None and timeline.case_no == order.case_no
+            status_by_case[order.case_no] = _deposit_entered(timeline) if known and timeline is not None else None
+        sources = accounting({item.case_no: item.order_status for item in order_batch if status_by_case[item.case_no] is True})
+        for order in order_batch:
+            entered = status_by_case[order.case_no]
+            snapshot = sources.get(order.case_no)
+            progress = snapshot.collection_progress if snapshot is not None else None
+            failed = entered is True and snapshot is None
+            unknown_timeline += entered is None
+            unresolved_accounting += failed
+            fact = CaseListFact(
+                order.case_no, entered is not None, entered is True,
+                snapshot.ongoing_completed if snapshot is not None else None,
+                progress.stage if progress is not None else None,  # original stages are validated on output
+                progress.sources_complete if progress is not None else None,
+                date.fromisoformat(progress.due_date) if progress is not None and progress.due_date else None,
+                accounting_read_failed=failed,
+            )
+            if not _is_match(fact, filters):
+                continue
+            total += 1
+            if after_case_no is not None and order.case_no.casefold() <= after_case_no.casefold():
+                continue
+            if len(rows) <= page_size:
+                rows.append(CaseListEntry(order, snapshot, failed))
+    next_cursor = rows[page_size - 1].order.case_no if len(rows) > page_size else None
+    return FinanceCaseListPage(tuple(rows[:page_size]), total, unknown_timeline, unresolved_accounting, next_cursor)

@@ -274,6 +274,27 @@ def get_accounting_workspace():
         connection.close()
 
 
+def get_finance_case_list_query():
+    from api.dependencies.orders_stage_projection import build_orders_stage_projection_application
+    from infrastructure.mysql.accounting_workspace_repository import query_case_list_accounting_batch
+    from infrastructure.mysql.order_summary_query_repository import MySqlOrderSummaryQueryRepository
+    from subsystems.finance_import.case_list_query import query_finance_case_list_page
+    from subsystems.orders.summary_query import OrderSummaryQueryService
+
+    connection = get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+        yield partial(
+            query_finance_case_list_page,
+            OrderSummaryQueryService(MySqlOrderSummaryQueryRepository(connection)).query,
+            build_orders_stage_projection_application(connection).query,
+            partial(query_case_list_accounting_batch, connection),
+        )
+    finally:
+        connection.close()
+
+
 def get_monthly_accounting_query(application=Depends(get_accounting_workspace)):
     from infrastructure.mysql.monthly_accounting_repository import MySqlMonthlyAccountingSource
     from subsystems.finance_import.monthly_accounting import MonthlyAccountingQuery

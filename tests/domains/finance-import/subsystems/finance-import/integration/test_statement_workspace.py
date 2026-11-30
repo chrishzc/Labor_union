@@ -1388,10 +1388,9 @@ def test_historical_terms_use_effective_case_limit_and_adopted_uncapped_volume(
                             if adopted_hours is not None else None)
             elif 'FROM historical_order_adoption_receipts' in sql:
                 self.row = {'id': 1}
-            elif 'FROM client_finance_accounts' in sql:
-                self.row = {'aggregate_version': 0} if has_account else None
-            elif 'FROM client_ledger_entries' in sql:
-                self.row = {'entry_count': 0}
+            elif 'LEFT JOIN client_finance_accounts a ON a.case_no=r.case_no' in sql:
+                self.rows = ({'case_no': 'CASE-HISTORY', 'aggregate_version': 0 if has_account else None,
+                              'has_cash_entries': 0},)
             elif 'FROM finance_import_rows fir' in sql:
                 self.rows = ()
             else:
@@ -1957,3 +1956,98 @@ def test_case_list_query_returns_final_offset_page_with_full_filtered_count():
     assert isinstance(result, CaseListPage)
     assert result.total_count == 21
     assert tuple(row.case_no for row in result.rows) == ("CASE-021",)
+
+
+def test_case_list_collection_projection_keeps_reversed_scheme_in_progress():
+    from domains.client_finance.reconciliation import PaymentStage
+    from domains.finance_import.statement_archive import (
+        CaseSubsidyPlan, ReconciledSubsidyEvidence, SubsidyPlanEvent,
+    )
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientCasePaymentTerms
+    from subsystems.finance_import.accounting_workspace import (
+        project_collection_money_summary, project_collection_scheme_summary,
+    )
+
+    case_no = 'SYN-COLLECTION-REVERSAL'
+    plan = CaseSubsidyPlan(case_no, 1, (
+        SubsidyPlanEvent(1, 'advance', 'synthetic', '2026-11-30T00:00:00+00:00',
+                         source='bank', bank_row_identity='finance-import-row:3'),
+    ))
+    item = ClientAccountingItem('client-stage:deposit', 'receivable', '訂金', 'Synthetic', 48000, 48000,
+                                True, '1', '2026-11-15', payment_stage='deposit')
+    terms = ClientCasePaymentTerms(zero_stages=frozenset((PaymentStage.FIRST, PaymentStage.SECOND)))
+    money = project_collection_money_summary(
+        terms, (item,), has_client_cash=True, staff_total=48000, gross_total=48000, subsidy=12000,
+    )
+    still_valid = ReconciledSubsidyEvidence((('client:1', 48000),), (), ('bank:3',), False)
+    reversed_payment = ReconciledSubsidyEvidence((('client:1', 48000),), (), (), False)
+
+    assert money.fully_received is True
+    good = project_collection_scheme_summary(money, 48000, still_valid, plan, direct=False)
+    assert good.scheme == 'advance' and good.ongoing_completed is True
+    stale = project_collection_scheme_summary(money, 48000, reversed_payment, plan, direct=False)
+    assert stale.reason == 'subsidy_confirmation_evidence_changed'
+    assert stale.conflict and not stale.ongoing_completed
+
+
+def test_finance_case_list_page_filters_before_page_and_preserves_unknown_owner_reads(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+
+    from domains.finance_import.statement_archive import CollectionProgress
+    from subsystems.finance_import import case_list_query as case_list
+    from subsystems.orders.summary_query import OrderSummaryItem, OrderSummaryPage
+
+    def order(number):
+        return OrderSummaryItem(
+            f"CASE-{number:03}", '同名客戶', '訂單成立', None, None, None, None, None, None, None, None,
+        )
+
+    orders = tuple(order(number) for number in range(1, 102))
+    timeline = tuple(SimpleNamespace(case_no=o.case_no) for o in orders)
+    monkeypatch.setattr(case_list, '_deposit_entered', lambda _source: True)
+    seen_order_queries = []
+    accounting_sizes = []
+    def read_orders(request):
+        seen_order_queries.append(request.query_text)
+        source = orders if request.query_text is None else tuple(o for o in orders if request.query_text in o.case_no)
+        if request.after_case_no is not None:
+            source = tuple(o for o in source if o.case_no > request.after_case_no)
+        return OrderSummaryPage(source[:100], source[99].case_no if len(source) > 100 else None, 'fixture')
+
+    def read_timeline(request):
+        source = tuple(t for t in timeline if request.after_case_no is None or t.case_no > request.after_case_no)
+        return SimpleNamespace(items=source[:100], next_cursor=source[99].case_no if len(source) > 100 else None)
+
+    def read_accounting(cases):
+        accounting_sizes.append(len(cases))
+        return {
+            case_no: None if case_no == 'CASE-100' else case_list.CaseListAccounting(
+                48000, CollectionProgress('first' if case_no == 'CASE-101' else 'deposit', True), False,
+            )
+            for case_no in cases
+        }
+
+    today = date(2026, 11, 30)
+    result = case_list.query_finance_case_list_page(
+        read_orders, read_timeline, read_accounting, case_list.CaseListFilter('ongoing', 'first', 'all', today),
+        query_text=None, after_case_no=None, page_size=20,
+    )
+    assert tuple(row.order.case_no for row in result.items) == ('CASE-101',)
+    assert result.total_count == 1 and result.unresolved_accounting_count == 1
+    assert result.unknown_timeline_count == 0 and result.next_cursor is None
+    assert accounting_sizes == [100, 1]
+
+    filtered = case_list.query_finance_case_list_page(
+        read_orders, read_timeline, read_accounting, case_list.CaseListFilter('ongoing', 'first', 'all', today),
+        query_text='CASE-101', after_case_no=None, page_size=20,
+    )
+    assert filtered.total_count == 1 and filtered.unresolved_accounting_count == 0
+    assert filtered.items == result.items and seen_order_queries[-1] == 'CASE-101'
+
+    following = case_list.query_finance_case_list_page(
+        read_orders, read_timeline, read_accounting, case_list.CaseListFilter('all', None, 'all', today),
+        query_text=None, after_case_no='CASE-020', page_size=20,
+    )
+    assert following.total_count == 101
+    assert (following.items[0].order.case_no, following.next_cursor) == ('CASE-021', 'CASE-040')

@@ -9,20 +9,20 @@ from subsystems.client_finance.client_refund_reversal_workflow import ClientRefu
 from subsystems.staff_payables.payout_reconciliation import StaffPayoutReconciliationError
 from shared_kernel.errors import ErrorCategory
 
-from fastapi import APIRouter, Depends, Header, Response
+from fastapi import APIRouter, Depends, Header, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from openpyxl import Workbook
 from pymysql import MySQLError
 
-from api.dependencies.admin_auth import require_admin
-from api.dependencies.finance_import import get_accounting_workspace, get_statement_archive_application, get_monthly_accounting_query
+from api.dependencies.admin_auth import require_admin, require_system_admin
+from api.dependencies.finance_import import get_accounting_workspace, get_statement_archive_application, get_monthly_accounting_query, get_finance_case_list_query
 from api.error_contracts import typed_http_error
 from api.schemas.base import BaseResponse
 from api.schemas.finance_import import (
     AccountingWarningBody, CaseAccountingView, ManualSupplementReceiptView,
     StatementCommandReceiptView, StatementDuplicateBody, ArrangementBody, CaseArrangementView, ArrangementApplyView,
     CaseSubsidyPlanView, SubsidyPlanBody, SubsidyPlanApplyView,
-    MonthlyAccountingReportView, ReceivableAccountingListView,
+    FinanceCaseListPageView, MonthlyAccountingReportView, ReceivableAccountingListView,
 )
 from domains.finance_import.statement_archive import STATEMENT_COLUMNS
 from subsystems.finance_import.accounting_workspace import AccountingConflict, AccountingWarning, ArrangementNotReady
@@ -114,6 +114,30 @@ class HistoricalAccountingBody(BaseModel):
     confirmed_unverifiable: StrictBool
     reason: str = Field(min_length=1, max_length=500)
     source_versions: dict[str, str]
+
+
+@router.get("/accounting/case-list", response_model=BaseResponse[FinanceCaseListPageView])
+def finance_case_list(
+    sub_tab: Literal["ongoing", "all"] = "ongoing",
+    stage: Literal["deposit", "first", "second", "scheme"] | None = None,
+    timing: Literal["all", "action", "future"] = "all",
+    page_size: int = Query(20, ge=1, le=100),
+    query_text: str | None = Query(None, min_length=1, max_length=100),
+    after_case_no: str | None = Query(None, min_length=1, max_length=50),
+    principal=Depends(require_system_admin), application=Depends(get_finance_case_list_query),
+):
+    from shared_kernel.clock import SystemBusinessClock
+    from subsystems.finance_import.case_list_query import CaseListFilter
+
+    del principal
+    try:
+        page = application(
+            CaseListFilter(sub_tab, stage, timing, SystemBusinessClock().today()),
+            query_text=query_text, after_case_no=after_case_no, page_size=page_size,
+        )
+        return BaseResponse(data=FinanceCaseListPageView.model_validate(asdict(page)), message="成功取得案件帳務清單")
+    except (ValueError, MySQLError) as error:
+        raise _error(error) from None
 
 
 @router.get("/accounting/receivables", response_model=BaseResponse[ReceivableAccountingListView])

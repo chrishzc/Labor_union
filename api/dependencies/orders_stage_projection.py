@@ -40,24 +40,28 @@ class OrdersStageProjectionApplication:
         return self.service.query(request)
 
 
+def build_orders_stage_projection_application(connection) -> OrdersStageProjectionApplication:
+    base = OrderStageProjectionQueryService(
+        MySqlHistoricalAwareOrdersStageProjectionRepository(connection),
+        SystemBusinessClock(),
+    )
+    return OrdersStageProjectionApplication(
+        HistoricalStageBaselineOverlayService(
+            base,
+            MySqlHistoricalStageBaselineRepository(connection),
+            HistoricalCompletionQueryWorkflow(
+                MySqlHistoricalOrdersSchedulingCompletionReadAdapter(connection),
+                MySqlClientFinanceCompletionReadAdapter(connection),
+                MySqlStaffPayablesCompletionReadAdapter(connection),
+            ),
+        )
+    )
+
+
 def get_orders_stage_projection_application():
     connection = get_connection()
     try:
-        base = OrderStageProjectionQueryService(
-            MySqlHistoricalAwareOrdersStageProjectionRepository(connection),
-            SystemBusinessClock(),
-        )
-        yield OrdersStageProjectionApplication(
-            HistoricalStageBaselineOverlayService(
-                base,
-                MySqlHistoricalStageBaselineRepository(connection),
-                HistoricalCompletionQueryWorkflow(
-                    MySqlHistoricalOrdersSchedulingCompletionReadAdapter(connection),
-                    MySqlClientFinanceCompletionReadAdapter(connection),
-                    MySqlStaffPayablesCompletionReadAdapter(connection),
-                ),
-            )
-        )
+        yield build_orders_stage_projection_application(connection)
     finally:
         connection.close()
 

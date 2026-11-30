@@ -5500,6 +5500,9 @@ def test_historical_accounting_staff_expected_totals_batch_matches_owner_readonl
 
 def test_historical_accounting_current_collection_terms_batch_matches_single_mysql(database: str) -> None:
     from domains.client_finance.reconciliation import PaymentStage
+    from infrastructure.mysql.accounting_workspace_repository import (
+        build_accounting_workspace, query_case_list_accounting_batch,
+    )
     from infrastructure.mysql.client_payments_query_repository import (
         query_case_payment_terms,
         query_current_collection_terms_batch,
@@ -5536,6 +5539,18 @@ def test_historical_accounting_current_collection_terms_batch_matches_single_mys
             assert batch[case_no].funding is None
         assert all(sql.lstrip().upper().startswith('SELECT') for sql, _ in read.statements)
         assert query_current_collection_terms_batch(read, ()) == {}
+        from infrastructure.mysql.client_payments_query_repository import query_case_accounting, query_case_client_accounting_batch
+
+        assert query_case_client_accounting_batch(read, cases[:4]) == {
+            case_no: query_case_accounting(connection, case_no) for case_no in cases[:4]
+        }
+        projected = query_case_list_accounting_batch(read, {known: '洽談中', completed: '訂單完成'})
+        for case_no, result in projected.items():
+            assert result is not None
+            original = build_accounting_workspace(connection).query(case_no)
+            assert result.ongoing_completed is original.ongoing_completed
+            assert result.collection_progress == original.collection_progress
+            assert result.case_total_ntd == original.scheme_case_total_ntd
         connection.rollback()
     finally:
         connection.close()

@@ -939,9 +939,6 @@ def query_case_accounting(
     connection, case_no: str, *, for_update: bool = False,
 ) -> tuple[tuple[ClientAccountingItem, ...], tuple[ClientAccountingTransaction, ...]]:
     """Project original obligation amounts and effective cash allocations only."""
-    from subsystems.client_finance.case_accounting_query import (
-        ClientAccountingItem, ClientAccountingTransaction,
-    )
     lock = " FOR UPDATE" if for_update else ""
     with connection.cursor() as cursor:
         if for_update:
@@ -949,85 +946,118 @@ def query_case_accounting(
             cursor.fetchall()
             cursor.execute("SELECT obligation_identity FROM client_obligations WHERE case_no=%s FOR UPDATE", (case_no,))
             cursor.fetchall()
-        cursor.execute(
-            "SELECT o.obligation_identity,o.obligation_type,o.direction,o.due_date,o.status,"
-            "o.amount_due_ntd,o.projection_version,e.after_amount_ntd,e.source_event_identity,"
-            "COALESCE(a.aggregate_version,0) AS account_version,c.name AS client_name,"
-            "h.confirmation_kind,h.amount_snapshot_ntd,"
-            "h.current_event_id AS historical_event,he.payment_date AS historical_payment_date,"
-            "COALESCE((SELECT SUM(n.amount_ntd) FROM client_finance_noncash_events n WHERE n.target_identity=o.obligation_identity),0) AS recognized_ntd "
-            "FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id "
-            "JOIN orders r ON r.case_no=o.case_no JOIN clients c ON c.id=r.client_id "
-            "LEFT JOIN client_finance_accounts a ON a.case_no=o.case_no "
-            "LEFT JOIN historical_client_payment_projections h ON h.obligation_identity=o.obligation_identity "
-            "AND h.case_no=o.case_no AND h.amount_snapshot_ntd=o.amount_due_ntd "
-            "AND h.obligation_projection_version=o.projection_version AND h.account_version=COALESCE(a.aggregate_version,0) "
-            "LEFT JOIN historical_client_payment_events he ON he.id=h.current_event_id AND he.case_no=o.case_no "
-            "WHERE o.case_no=%s AND o.status<>'cancelled' ORDER BY o.obligation_identity" + lock, (case_no,),
-        )
-        obligations = cursor.fetchall()
-        cursor.execute(
-            "SELECT l.id,l.entry_type,l.occurred_on,l.reversal_of_entry_id,"
-            "base.entry_type AS reversed_type,x.obligation_identity,x.amount_ntd,b.format_id,l.reconciliation_reference,b.summary,"
-            "CASE WHEN l.entry_type IN ('refund','subsidy_return','subsidy_advance') THEN l.amount_ntd ELSE NULL END AS bank_amount_ntd,"
-            "CASE WHEN l.entry_type IN ('refund','subsidy_return','subsidy_advance') THEN GREATEST(0,"
-            "(SELECT SUM(all_allocations.amount_ntd) FROM client_ledger_obligation_allocations all_allocations "
-            "WHERE all_allocations.ledger_entry_id=l.id)-l.amount_ntd) ELSE NULL END AS transfer_fee_ntd "
-            "FROM client_ledger_entries l JOIN client_ledger_obligation_allocations x ON x.ledger_entry_id=l.id "
-            "LEFT JOIN client_ledger_entries base ON base.id=l.reversal_of_entry_id "
-            "LEFT JOIN finance_import_rows b ON b.id=l.finance_import_row_id "
-            "WHERE l.case_no=%s ORDER BY l.id,x.allocation_ordinal" + lock, (case_no,),
-        )
-        allocations = cursor.fetchall()
-        cursor.execute(
-            'SELECT l.id,l.entry_type,l.occurred_on,l.amount_ntd-COALESCE('
-            '(SELECT SUM(x.amount_ntd) FROM client_ledger_obligation_allocations x WHERE x.ledger_entry_id=l.id),0) '
-            '-COALESCE((SELECT SUM(d.overage_amount_ntd) FROM client_receipt_overage_dispositions d '
-            'WHERE d.case_no=l.case_no AND d.receipt_ledger_entry_id=l.id AND NOT EXISTS('
-            'SELECT 1 FROM client_ledger_entries reversal WHERE reversal.reversal_of_entry_id=d.receipt_ledger_entry_id)),0) '
-            '-COALESCE((SELECT SUM(event.after_amount_ntd) FROM client_over_refund_recoveries recovery '
-            "JOIN client_over_refund_recovery_events event ON event.recovery_identity=recovery.recovery_identity AND event.event_type='established' "
-            'WHERE recovery.case_no=l.case_no AND recovery.refund_ledger_entry_id=l.id AND NOT EXISTS('
-            'SELECT 1 FROM client_ledger_entries reversal WHERE reversal.reversal_of_entry_id=recovery.refund_ledger_entry_id)),0) '
-            '-COALESCE((SELECT SUM(collected.before_amount_ntd-collected.after_amount_ntd) '
-            'FROM client_over_refund_recovery_events collected '
-            "WHERE collected.receipt_ledger_entry_id=l.id AND collected.event_type='collected'),0) AS unallocated_ntd,"
-            'base.entry_type AS reversed_type,b.format_id,l.reconciliation_reference,b.summary '
-            'FROM client_ledger_entries l '
-            'LEFT JOIN client_ledger_entries base ON base.id=l.reversal_of_entry_id '
-            'LEFT JOIN finance_import_rows b ON b.id=l.finance_import_row_id '
-            "WHERE l.case_no=%s AND l.entry_type IN ('receipt','refund','reversal','refund_reversal') "
-            'HAVING unallocated_ntd>0 ORDER BY l.id' + lock, (case_no,),
-        )
-        unallocated_rows = cursor.fetchall()
-        cursor.execute(
-            "SELECT d.receivable_obligation_identity,d.overage_amount_ntd "
-            "FROM client_receipt_overage_dispositions d WHERE d.case_no=%s "
-            "AND NOT EXISTS(SELECT 1 FROM client_ledger_entries r WHERE r.reversal_of_entry_id=d.receipt_ledger_entry_id)" + lock,
-            (case_no,),
-        )
-        overages = cursor.fetchall()
-        cursor.execute(
-            "SELECT recovery.refund_obligation_identity AS receivable_obligation_identity,"
-            "event.after_amount_ntd AS overage_amount_ntd "
-            "FROM client_over_refund_recoveries recovery "
-            "JOIN client_over_refund_recovery_events event ON event.recovery_identity=recovery.recovery_identity "
-            "AND event.event_type='established' WHERE recovery.case_no=%s "
-            "AND NOT EXISTS (SELECT 1 FROM client_ledger_entries reversal "
-            "WHERE reversal.reversal_of_entry_id=recovery.refund_ledger_entry_id)" + lock,
-            (case_no,),
-        )
-        refund_overages = cursor.fetchall()
-        cursor.execute('SELECT r.*,e.after_amount_ntd original,c.name client_name,COALESCE((SELECT SUM(x.before_amount_ntd-x.after_amount_ntd) FROM client_over_refund_recovery_events x WHERE x.recovery_identity=r.recovery_identity AND x.event_type=%s),0) collected,'
-            'COALESCE((SELECT SUM(n.amount_ntd) FROM client_finance_noncash_events n WHERE n.target_identity=r.recovery_identity),0) recognized '
-            'FROM client_over_refund_recoveries r JOIN client_over_refund_recovery_events e ON e.recovery_identity=r.recovery_identity AND e.event_type=%s '
-            'JOIN orders o ON o.case_no=r.case_no JOIN clients c ON c.id=o.client_id WHERE r.case_no=%s ORDER BY r.recovery_identity',('collected','established',case_no))
-        recovery_rows=cursor.fetchall()
-        cursor.execute('SELECT e.id,e.recovery_identity,e.before_amount_ntd-e.after_amount_ntd amount,l.occurred_on,b.format_id '
-            'FROM client_over_refund_recovery_events e JOIN client_over_refund_recoveries r ON r.recovery_identity=e.recovery_identity '
-            'JOIN client_ledger_entries l ON l.id=e.receipt_ledger_entry_id LEFT JOIN finance_import_rows b ON b.id=e.finance_import_row_id '
-            "WHERE r.case_no=%s AND e.event_type='collected' ORDER BY e.id",(case_no,))
-        recovery_transactions=cursor.fetchall()
+        rows = _load_client_accounting_rows(cursor, (case_no,), lock)
+    return _compose_client_accounting(*rows)
+
+
+def _load_client_accounting_rows(cursor, case_nos: tuple[str, ...], lock: str):
+    placeholders = ",".join("%s" for _ in case_nos)
+    cursor.execute(
+        "SELECT o.case_no,o.obligation_identity,o.obligation_type,o.direction,o.due_date,o.status,"
+        "o.amount_due_ntd,o.projection_version,e.after_amount_ntd,e.source_event_identity,"
+        "COALESCE(a.aggregate_version,0) AS account_version,c.name AS client_name,"
+        "h.confirmation_kind,h.amount_snapshot_ntd,"
+        "h.current_event_id AS historical_event,he.payment_date AS historical_payment_date,"
+        "COALESCE((SELECT SUM(n.amount_ntd) FROM client_finance_noncash_events n WHERE n.target_identity=o.obligation_identity),0) AS recognized_ntd "
+        "FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id "
+        "JOIN orders r ON r.case_no=o.case_no JOIN clients c ON c.id=r.client_id "
+        "LEFT JOIN client_finance_accounts a ON a.case_no=o.case_no "
+        "LEFT JOIN historical_client_payment_projections h ON h.obligation_identity=o.obligation_identity "
+        "AND h.case_no=o.case_no AND h.amount_snapshot_ntd=o.amount_due_ntd "
+        "AND h.obligation_projection_version=o.projection_version AND h.account_version=COALESCE(a.aggregate_version,0) "
+        "LEFT JOIN historical_client_payment_events he ON he.id=h.current_event_id AND he.case_no=o.case_no "
+        f"WHERE o.case_no IN ({placeholders}) AND o.status<>'cancelled' ORDER BY o.obligation_identity" + lock, case_nos,
+    )
+    obligations = cursor.fetchall()
+    cursor.execute(
+        "SELECT l.case_no,l.id,l.entry_type,l.occurred_on,l.reversal_of_entry_id,"
+        "base.entry_type AS reversed_type,x.obligation_identity,x.amount_ntd,b.format_id,l.reconciliation_reference,b.summary,"
+        "CASE WHEN l.entry_type IN ('refund','subsidy_return','subsidy_advance') THEN l.amount_ntd ELSE NULL END AS bank_amount_ntd,"
+        "CASE WHEN l.entry_type IN ('refund','subsidy_return','subsidy_advance') THEN GREATEST(0,"
+        "(SELECT SUM(all_allocations.amount_ntd) FROM client_ledger_obligation_allocations all_allocations "
+        "WHERE all_allocations.ledger_entry_id=l.id)-l.amount_ntd) ELSE NULL END AS transfer_fee_ntd "
+        "FROM client_ledger_entries l JOIN client_ledger_obligation_allocations x ON x.ledger_entry_id=l.id "
+        "LEFT JOIN client_ledger_entries base ON base.id=l.reversal_of_entry_id "
+        "LEFT JOIN finance_import_rows b ON b.id=l.finance_import_row_id "
+        f"WHERE l.case_no IN ({placeholders}) ORDER BY l.id,x.allocation_ordinal" + lock, case_nos,
+    )
+    allocations = cursor.fetchall()
+    cursor.execute(
+        'SELECT l.case_no,l.id,l.entry_type,l.occurred_on,l.amount_ntd-COALESCE('
+        '(SELECT SUM(x.amount_ntd) FROM client_ledger_obligation_allocations x WHERE x.ledger_entry_id=l.id),0) '
+        '-COALESCE((SELECT SUM(d.overage_amount_ntd) FROM client_receipt_overage_dispositions d '
+        'WHERE d.case_no=l.case_no AND d.receipt_ledger_entry_id=l.id AND NOT EXISTS('
+        'SELECT 1 FROM client_ledger_entries reversal WHERE reversal.reversal_of_entry_id=d.receipt_ledger_entry_id)),0) '
+        '-COALESCE((SELECT SUM(event.after_amount_ntd) FROM client_over_refund_recoveries recovery '
+        "JOIN client_over_refund_recovery_events event ON event.recovery_identity=recovery.recovery_identity AND event.event_type='established' "
+        'WHERE recovery.case_no=l.case_no AND recovery.refund_ledger_entry_id=l.id AND NOT EXISTS('
+        'SELECT 1 FROM client_ledger_entries reversal WHERE reversal.reversal_of_entry_id=recovery.refund_ledger_entry_id)),0) '
+        '-COALESCE((SELECT SUM(collected.before_amount_ntd-collected.after_amount_ntd) '
+        'FROM client_over_refund_recovery_events collected '
+        "WHERE collected.receipt_ledger_entry_id=l.id AND collected.event_type='collected'),0) AS unallocated_ntd,"
+        'base.entry_type AS reversed_type,b.format_id,l.reconciliation_reference,b.summary '
+        'FROM client_ledger_entries l '
+        'LEFT JOIN client_ledger_entries base ON base.id=l.reversal_of_entry_id '
+        'LEFT JOIN finance_import_rows b ON b.id=l.finance_import_row_id '
+        f"WHERE l.case_no IN ({placeholders}) AND l.entry_type IN ('receipt','refund','reversal','refund_reversal') "
+        'HAVING unallocated_ntd>0 ORDER BY l.id' + lock, case_nos,
+    )
+    unallocated_rows = cursor.fetchall()
+    cursor.execute(
+        "SELECT d.case_no,d.receivable_obligation_identity,d.overage_amount_ntd "
+        f"FROM client_receipt_overage_dispositions d WHERE d.case_no IN ({placeholders}) "
+        "AND NOT EXISTS(SELECT 1 FROM client_ledger_entries r WHERE r.reversal_of_entry_id=d.receipt_ledger_entry_id)" + lock,
+        case_nos,
+    )
+    overages = cursor.fetchall()
+    cursor.execute(
+        "SELECT recovery.case_no,recovery.refund_obligation_identity AS receivable_obligation_identity,"
+        "event.after_amount_ntd AS overage_amount_ntd "
+        "FROM client_over_refund_recoveries recovery "
+        "JOIN client_over_refund_recovery_events event ON event.recovery_identity=recovery.recovery_identity "
+        f"AND event.event_type='established' WHERE recovery.case_no IN ({placeholders}) "
+        "AND NOT EXISTS (SELECT 1 FROM client_ledger_entries reversal "
+        "WHERE reversal.reversal_of_entry_id=recovery.refund_ledger_entry_id)" + lock,
+        case_nos,
+    )
+    refund_overages = cursor.fetchall()
+    cursor.execute('SELECT r.*,e.after_amount_ntd original,c.name client_name,COALESCE((SELECT SUM(x.before_amount_ntd-x.after_amount_ntd) FROM client_over_refund_recovery_events x WHERE x.recovery_identity=r.recovery_identity AND x.event_type=%s),0) collected,'
+        'COALESCE((SELECT SUM(n.amount_ntd) FROM client_finance_noncash_events n WHERE n.target_identity=r.recovery_identity),0) recognized '
+        'FROM client_over_refund_recoveries r JOIN client_over_refund_recovery_events e ON e.recovery_identity=r.recovery_identity AND e.event_type=%s '
+        f'JOIN orders o ON o.case_no=r.case_no JOIN clients c ON c.id=o.client_id WHERE r.case_no IN ({placeholders}) ORDER BY r.recovery_identity',('collected','established',*case_nos))
+    recovery_rows=cursor.fetchall()
+    cursor.execute( 'SELECT r.case_no,e.id,e.recovery_identity,e.before_amount_ntd-e.after_amount_ntd amount,l.occurred_on,b.format_id '
+        'FROM client_over_refund_recovery_events e JOIN client_over_refund_recoveries r ON r.recovery_identity=e.recovery_identity '
+        'JOIN client_ledger_entries l ON l.id=e.receipt_ledger_entry_id LEFT JOIN finance_import_rows b ON b.id=e.finance_import_row_id '
+        f"WHERE r.case_no IN ({placeholders}) AND e.event_type='collected' ORDER BY e.id",case_nos)
+    recovery_transactions=cursor.fetchall()
+    return obligations, allocations, unallocated_rows, overages, refund_overages, recovery_rows, recovery_transactions
+
+
+def query_case_client_accounting_batch(
+    connection: Any, case_nos: Sequence[str],
+) -> dict[str, tuple[tuple[ClientAccountingItem, ...], tuple[ClientAccountingTransaction, ...]]]:
+    """Read original client obligations and transactions without per-case queries."""
+    if len(case_nos) > 100:
+        raise ValueError("client_accounting_batch_too_large")
+    cases = tuple(dict.fromkeys(_case_no(case_no) for case_no in case_nos))
+    if not cases:
+        return {}
+    with connection.cursor() as cursor:
+        sources = _load_client_accounting_rows(cursor, cases, "")
+    grouped = []
+    for rows in sources:
+        by_case: dict[str, list[Mapping[str, Any]]] = {}
+        for row in rows:
+            by_case.setdefault(str(row["case_no"]), []).append(row)
+        grouped.append(by_case)
+    return {case_no: _compose_client_accounting(*(source.get(case_no, ()) for source in grouped))
+            for case_no in cases}
+
+
+def _compose_client_accounting(
+    obligations, allocations, unallocated_rows, overages, refund_overages, recovery_rows, recovery_transactions,
+) -> tuple[tuple[ClientAccountingItem, ...], tuple[ClientAccountingTransaction, ...]]:
     transactions = []
     for row in unallocated_rows:
         kind = row['entry_type']
