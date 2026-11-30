@@ -189,12 +189,97 @@ def persist_historical_source_amounts(connection, plan, actor, reason, key):
             (plan.case_no,'historical-pricing:'+sha256(key.encode()).hexdigest(),json.dumps({'case_no':plan.case_no,'account_version':version})))
 
 
+def _latest_historical_stage_computations(cursor, order):
+    from decimal import Decimal
+    from domains.orders.floor_fee import prorate_historical_floor_fee
+    from infrastructure.mysql.pricing_configuration_repository import (
+        preview_historical_service_volume_correction,
+    )
+    from shared_kernel.money import MoneyNTD
+    from subsystems.client_finance.pricing_configuration import PricingConflict
+
+    case_no = str(order['case_no'])
+    cursor.execute(
+        "SELECT e.id,JSON_TYPE(JSON_EXTRACT(e.result_snapshot,'$.financial_correction')) AS financial_correction_type "
+        "FROM historical_service_day_projections p JOIN historical_service_day_events e ON e.id=p.current_event_id "
+        "WHERE p.case_no=%s",
+        (case_no,),
+    )
+    projection = cursor.fetchone()
+    if projection is None or projection['financial_correction_type'] == 'OBJECT':
+        return {}
+    cursor.execute('SELECT 1 FROM client_finance_amount_controls WHERE case_no=%s LIMIT 1', (case_no,))
+    if cursor.fetchone() is not None:
+        return {}
+    if (
+        order.get('service_days') is None or int(order['service_days']) <= 0
+        or order.get('service_hours_per_day') is None or order.get('floor_fee') is None
+    ):
+        return {}
+    cursor.execute(
+        'SELECT assignment_id,actual_service_days,actual_service_hours FROM historical_service_day_items '
+        'WHERE event_id=%s ORDER BY item_ordinal',
+        (int(projection['id']),),
+    )
+    items = cursor.fetchall()
+    if not items or any(row['actual_service_days'] is None or int(row['actual_service_days']) <= 0 for row in items):
+        return {}
+    daily_hours = Decimal(str(order['service_hours_per_day']))
+    after_days = {f"assignment:{int(row['assignment_id'])}": int(row['actual_service_days']) for row in items}
+    after_hours = {
+        f"assignment:{int(row['assignment_id'])}": (
+            Decimal(str(row['actual_service_hours']))
+            if row['actual_service_hours'] is not None
+            else Decimal(int(row['actual_service_days'])) * daily_hours
+        )
+        for row in items
+    }
+    before_total_hours = daily_hours * int(order['service_days'])
+    before_floor_fee_ntd = int(order['floor_fee'])
+    after_floor_fee_ntd = prorate_historical_floor_fee(
+        MoneyNTD(before_floor_fee_ntd), int(order['service_days']), sum(after_days.values()),
+    ).amount
+    try:
+        plan = preview_historical_service_volume_correction(
+            cursor.connection,
+            case_no=case_no,
+            before_hours_by_assignment={},
+            after_hours_by_assignment=after_hours,
+            after_days_by_assignment=after_days,
+            before_floor_fee_ntd=before_floor_fee_ntd,
+            after_floor_fee_ntd=after_floor_fee_ntd,
+            before_total_hours=before_total_hours,
+            for_update=False,
+        )
+    except (ValueError, PricingConflict):
+        return {}
+    if not plan.client_updates:
+        return {}
+    cursor.execute(
+        "SELECT obligation_identity,obligation_type FROM client_obligations WHERE case_no=%s AND status<>'cancelled' "
+        "AND source_obligation_identity IS NULL AND direction='receivable_from_client' "
+        "AND obligation_type IN ('deposit','first','second')",
+        (case_no,),
+    )
+    rows = cursor.fetchall()
+    if len({row['obligation_type'] for row in rows}) != len(rows):
+        return {}
+    stage_by_identity = {row['obligation_identity']: row['obligation_type'] for row in rows}
+    return {
+        stage_by_identity[item.identity]: item.computed
+        for item in plan.client_updates
+        if item.identity in stage_by_identity
+    }
+
+
 def _latest_stage_computations(cursor,case_no):
     # Reuse the owner formula. An incomplete source remains unavailable; it is
     # never interpreted as a new zero amount.
     from infrastructure.mysql.order_terms_read_model import select_order,load_calculable_client_finance_facts
     from domains.client_finance.obligation_planning import _build_stage_plans
     order=select_order(cursor,case_no,lock=False)
+    if order is not None and str(order['status']) in ('歷史訂單－服務完成','歷史訂單－帳務完成'):
+        return _latest_historical_stage_computations(cursor,order)
     if order is None or any(order.get(name) is None for name in ('start_date','service_days','service_hours_per_day','floor_fee')):
         return {}
     cursor.execute('SELECT case_no FROM client_payment_terms WHERE case_no=%s',(case_no,))

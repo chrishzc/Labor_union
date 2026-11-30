@@ -598,6 +598,8 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
  const[showSupplement,setShowSupplement]=useState(false);
  const[reconciliationBusy,setReconciliationBusy]=useState(false);
  const[editingOpen,setEditingOpen]=useState(false);
+ const[showDifferencePanel,setShowDifferencePanel]=useState(false);
+ useEffect(()=>{setShowDifferencePanel(false);},[initialCase]);
  const[termsEditState,setTermsEditState]=useState({dirty:false,busy:false});
  const[pricingEditState,setPricingEditState]=useState({dirty:false,busy:false});
  const accountingBusy=reconciliationBusy||termsEditState.busy||pricingEditState.busy;
@@ -799,9 +801,9 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
    </div>
  )}
  <CancellationSettlementAccounting key={revision} data={data} />
- {settlementFocus && <div data-settlement-focus={settlementFocus} tabIndex={-1}>
-   <AccountingDifferencePanel key={`${initialCase}:${settlementFocus}`} caseNo={initialCase}
-     initialOwner={settlementFocus === 'client_settlement' ? 'client' : data.staff_items.some(item => item.direction === 'receivable' && !item.settled) ? 'staff' : 'payroll'}
+ {(settlementFocus || showDifferencePanel) && <div data-settlement-focus={settlementFocus ?? 'client_settlement'} tabIndex={-1}>
+   <AccountingDifferencePanel key={`${initialCase}:${settlementFocus ?? 'inline'}`} caseNo={initialCase}
+     initialOwner={settlementFocus === 'staff_payout' ? (data.staff_items.some(item => item.direction === 'receivable' && !item.settled) ? 'staff' : 'payroll') : 'client'}
      refreshVersion={revision} onChanged={refreshAfterAccountingChange} />
  </div>}
  <AccountingParametersCard
@@ -822,6 +824,16 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
      </div>
      <div className="finance-reconciliation-actions">
        {contactPhone && <span className="finance-reconciliation-phone">聯絡電話：{contactPhone}</span>}
+       {!settlementFocus && (
+         <button
+           type="button"
+           className="finance-btn-secondary"
+           onClick={() => setShowDifferencePanel((open) => !open)}
+           aria-expanded={showDifferencePanel}
+         >
+           {showDifferencePanel ? '收合差額調整' : '差額調整'}
+         </button>
+       )}
        <button
          type="button"
          className="finance-btn-secondary"
@@ -1272,7 +1284,6 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
      isOpen={paramsDrawerOpen}
      onClose={() => setParamsDrawerOpen(false)}
      initialPricing={state.pricing}
-     canEditHistoricalDays={state.order?.order_status === '歷史訂單－服務完成'}
      onCommitted={() => {
        setPendingAccountingRefresh(true);
        refreshAfterAccountingChange();

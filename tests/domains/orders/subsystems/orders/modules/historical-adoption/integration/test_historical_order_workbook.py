@@ -269,8 +269,18 @@ def test_manual_service_days_apply_and_replay_preserve_original_finance(tmp_path
         app.dependency_overrides[historical_accounting_routes.require_system_admin] = lambda: AdminPrincipal(
             1, "synthetic", "測試工會人員", "system_admin",
         )
+        from dataclasses import replace as dc_replace
+        from domains.orders.historical_service_accounting import HistoricalActualServiceDaysInput
+        from infrastructure.mysql.historical_service_accounting_repository import MySqlHistoricalServiceAccountingRepository
+        from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
+        from subsystems.orders.historical_service_accounting_workflow import (
+            ApplyHistoricalServiceAccounting,
+            ConfirmHistoricalServiceDaysIntent,
+            HistoricalServiceAccountingError,
+            HistoricalServiceAccountingWorkflow,
+        )
+
         path = f"/api/v1/orders/{case_no}/historical-service-accounting"
-        headers = {"Idempotency-Key": f"historical-days:{token}", "X-Correlation-ID": token}
         with TestClient(app) as client:
             queried = client.get(path)
             assert queried.status_code == 200, queried.text
@@ -282,42 +292,43 @@ def test_manual_service_days_apply_and_replay_preserve_original_finance(tmp_path
                 "staff_id": assignment["staff_id"],
                 "actual_service_days": 26,
             }]
-            response = client.post(f"{path}/preview", json={"caregivers": caregivers})
-            assert response.status_code == 200, response.text
-            preview = response.json()["data"]
-            assert preview["client_obligation_amount_ntd"] > 0
-            assert _accounting_snapshot(connection, case_no) == original
-            connection.rollback()
-            body = {
-                "caregivers": caregivers, "reason": "合成原服務紀錄",
-                "expected_lifecycle_version": facts["lifecycle_version"],
-                "expected_historical_day_revision": facts["historical_day_revision"],
-                "expected_client_finance_version": facts["client_finance_version"],
-                "expected_payroll_version": facts["payroll_version"],
-                "preview_fingerprint": preview["preview_fingerprint"],
-            }
-            first = client.post(f"{path}/apply", json=body, headers=headers)
-            assert first.status_code == 200, first.text
-            receipt = first.json()["data"]
-            assert receipt["resulting_historical_day_revision"] == 1
-            assert receipt["resulting_client_finance_version"] == facts["client_finance_version"]
-            assert receipt["resulting_payroll_version"] == facts["payroll_version"] == 1
-            assert receipt["client_obligation_amount_ntd"] == preview["client_obligation_amount_ntd"]
-            assert receipt["replayed"] is False
-            saved = _accounting_snapshot(connection, case_no, expected_revisions=1)
-            assert saved[:4] == original[:4]
-            connection.rollback()
-            replay = client.post(f"{path}/apply", json=body, headers=headers)
-            assert replay.status_code == 200, replay.text
-            assert replay.json()["data"] == {**receipt, "replayed": True}
-            stale = client.post(f"{path}/apply", json=body, headers={**headers, "Idempotency-Key": f"stale:{token}"})
-            assert stale.status_code == 409, stale.text
-            assert _accounting_snapshot(connection, case_no, expected_revisions=1) == saved
-            with connection.cursor() as cursor:
-                cursor.execute("SELECT staff_payment_due_date FROM orders WHERE case_no=%s", (case_no,))
-                assert cursor.fetchone()["staff_payment_due_date"] == date(2025, 2, 15)
-                cursor.execute("SELECT COUNT(*) AS n FROM payroll_outbox WHERE case_no=%s", (case_no,))
-                assert cursor.fetchone()["n"] == 1
+            assert client.post(f"{path}/preview", json={"caregivers": caregivers}).status_code in (404, 405)
+            assert client.post(f"{path}/apply", json={"caregivers": caregivers}).status_code in (404, 405)
+        assert _accounting_snapshot(connection, case_no) == original
+
+        workflow = HistoricalServiceAccountingWorkflow(
+            MySqlHistoricalServiceAccountingRepository(connection), lambda: MySqlUnitOfWork(connection),
+        )
+        intent = ConfirmHistoricalServiceDaysIntent(
+            case_no, (HistoricalActualServiceDaysInput(assignment["assignment_identity"], assignment["staff_id"], 26),),
+        )
+        preview = workflow.preview(intent)
+        assert preview.client_finance.total_receivable.amount > 0
+        assert _accounting_snapshot(connection, case_no) == original
+        connection.rollback()
+        request = ApplyHistoricalServiceAccounting(
+            intent, facts["lifecycle_version"], facts["historical_day_revision"],
+            facts["client_finance_version"], facts["payroll_version"], preview.fingerprint,
+            IdempotencyKey(f"historical-days:{token}"), ActorContext("synthetic"),
+            "合成原服務紀錄", CorrelationId(token),
+        )
+        receipt = workflow.apply(request)
+        assert receipt.resulting_historical_day_revision == 1
+        assert receipt.client_obligation_amount_ntd == preview.client_finance.total_receivable.amount
+        assert receipt.replayed is False
+        saved = _accounting_snapshot(connection, case_no, expected_revisions=1, expected_client_due=(5600, 0))
+        assert saved[2] == original[2]
+        connection.rollback()
+        replay = workflow.apply(request)
+        assert replay == dc_replace(receipt, replayed=True)
+        with pytest.raises(HistoricalServiceAccountingError):
+            workflow.apply(dc_replace(request, idempotency_key=IdempotencyKey(f"stale:{token}")))
+        assert _accounting_snapshot(connection, case_no, expected_revisions=1, expected_client_due=(5600, 0)) == saved
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT staff_payment_due_date FROM orders WHERE case_no=%s", (case_no,))
+            assert cursor.fetchone()["staff_payment_due_date"] == date(2025, 2, 15)
+            cursor.execute("SELECT COUNT(*) AS n FROM payroll_outbox WHERE case_no=%s", (case_no,))
+            assert cursor.fetchone()["n"] == 2
     finally:
         connection.close()
 
@@ -806,7 +817,7 @@ def _seed_original_partial_payment(connection, case_no):
     connection.commit()
 
 
-def _accounting_snapshot(connection, case_no, *, expected_revisions=0):
+def _accounting_snapshot(connection, case_no, *, expected_revisions=0, expected_client_due=(4000,)):
     with connection.cursor() as cursor:
         snapshot = []
         for statement in (
@@ -819,7 +830,7 @@ def _accounting_snapshot(connection, case_no, *, expected_revisions=0):
         ):
             cursor.execute(statement, (case_no,))
             snapshot.append(cursor.fetchall())
-    assert [row["amount_due_ntd"] for row in snapshot[0]] == [4000]
+    assert tuple(row["amount_due_ntd"] for row in snapshot[0]) == tuple(expected_client_due)
     assert [row["allocated"] for row in snapshot[2]] == [8000]
     assert len(snapshot[4]) == expected_revisions
     return snapshot

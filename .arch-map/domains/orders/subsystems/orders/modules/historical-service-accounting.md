@@ -5,7 +5,7 @@
 - subsystem: `orders`
 
 ## Responsibility
-接受人員確認的實際服務天數，保存 immutable revision 及帳務比較快照。正式帳務差異由原帳務流程處理。
+接受人員確認的實際服務天數，保存 immutable revision 及帳務比較快照。歷史服務完成案件確認天數時，於同一外層交易沿既有 `historical_repricing_plan` 與原帳務差額寫入器同步未結清客戶期款與月嫂應付，缺來源或已結清／人工鎖定項目保留原款項並標示待核對。
 歷史多人服務歸屬透過既有 Preview／Apply 在同一交易保存各人天數、委派 Payroll 應付及 Staff Payables 追償，並在必要時重開歷史帳務。已完工歷史案提交可證實的逐人日期時，委派 Scheduling 保存正式班表。只有起訖或天數時維持原服務量處理。
 費率可計算而原實付證據不足時，沿歷史天數事件及收據保存待核對，並阻擋再次結清。補齊原核銷後，沿同一 Preview／Apply 依目前天數接續帳務。
 
@@ -16,10 +16,9 @@
   - `subsystems/orders/historical_service_accounting_workflow.py`
   - `infrastructure/mysql/historical_service_accounting_repository.py`
 - entrypoints:
-  - `api/routes/historical_service_accounting.py`
+  - `api/routes/historical_service_accounting.py`（提供 `GET /historical-service-accounting`、`POST /attribution/{preview,apply}` 與 `/precision-restart/*`；獨立天數 `POST /preview`・`/apply` 已自路由與 OpenAPI 移除）
   - `api/dependencies/historical_service_accounting.py`
   - `api/schemas/historical_service_accounting.py`
-  - `ui_react/src/components/HistoricalServiceAccountingWorkbench.tsx`
   - `ui_react/src/components/HistoricalServiceAttributionPanel.tsx`
   - `ui_react/src/api/orders/historical_service_accounting_client.ts`
 - schema:

@@ -186,9 +186,10 @@ def test_historical_service_accounting_facts_rejects_float_service_hours():
         )
 
 
-def test_service_hours_per_day_loads_as_decimal_and_supports_manual_comparison():
+def test_service_hours_per_day_loads_as_decimal_and_supports_manual_comparison(monkeypatch):
     connection = _LoadConnection()
     repository = MySqlHistoricalServiceAccountingRepository(connection)
+    monkeypatch.setattr(repository, "preview_day_count_repricing", lambda *args, **kwargs: None)
     workflow = HistoricalServiceAccountingWorkflow(repository, lambda: None)
 
     facts = workflow.query("CASE-188")

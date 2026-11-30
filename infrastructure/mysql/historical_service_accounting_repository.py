@@ -17,6 +17,7 @@ from domains.bootstrap.case_architecture import payroll_policy_kind_for_case
 from domains.client_finance.subsidy_coverage import normalize_subsidy_policy_identity
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.orders.lifecycle import LifecycleImpactCandidate
+from domains.orders.floor_fee import prorate_historical_floor_fee
 from domains.orders.historical_service_accounting import HistoricalAssignmentServiceFact
 from domains.payroll.calculation import DEFAULT_PAYROLL_POLICY_VERSION, AssignmentRateSnapshot, PayrollPolicyKind
 from domains.scheduling.assignment_plan import AssignmentPlanDomainError, AssignmentPlanIssue, first_shift_conflict
@@ -54,6 +55,7 @@ from subsystems.orders.historical_service_accounting_workflow import (
     HistoricalStaffServiceDates,
     StoredHistoricalServiceAccountingReceipt,
     _command_fingerprint,
+    _decimal_hours,
 )
 from subsystems.orders.terms_workflow import (
     LifecycleImpactPersistenceCommand, PayrollImpactPersistenceCommand, SchedulingReplacementCommand,
@@ -324,6 +326,56 @@ class MySqlHistoricalServiceAccountingRepository:
             after_hours_by_assignment=after, for_update=for_update,
         )
 
+    def preview_day_count_repricing(self, facts, candidate, *, for_update: bool):
+        if facts.lifecycle_status is not OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED:
+            return None
+        from infrastructure.mysql.pricing_configuration_repository import preview_historical_service_volume_correction
+
+        before_days = {
+            item.assignment_identity: item.actual_service_days
+            for item in facts.assignments
+            if item.actual_service_days is not None
+        }
+        after_days = {
+            item.assignment_identity: item.actual_service_days
+            for item in candidate.service_days.allocations
+        }
+        before_hours = {
+            item.assignment_identity: item.actual_service_hours
+            for item in facts.assignments
+            if item.actual_service_hours is not None
+        }
+        after_hours = {
+            item.assignment_identity: item.actual_service_hours
+            for item in candidate.service_days.allocations
+        }
+        before_total_days = (
+            facts.service_baseline.total_actual_service_days
+            if facts.service_baseline
+            else facts.contracted_service_days
+        )
+        before_total_hours = (
+            facts.service_baseline.total_actual_service_hours
+            if facts.service_baseline
+            else Decimal(facts.contracted_service_days) * _decimal_hours(facts.service_hours_per_day)
+        )
+        before_floor_fee_ntd = prorate_historical_floor_fee(
+            facts.contractual_floor_fee, facts.contracted_service_days, before_total_days,
+        ).amount
+        after_floor_fee_ntd = candidate.service_days.historical_floor_fee_ntd
+        return preview_historical_service_volume_correction(
+            self._connection,
+            case_no=facts.case_no,
+            before_hours_by_assignment=before_hours,
+            after_hours_by_assignment=after_hours,
+            before_days_by_assignment=before_days,
+            after_days_by_assignment=after_days,
+            before_floor_fee_ntd=before_floor_fee_ntd,
+            after_floor_fee_ntd=after_floor_fee_ntd,
+            before_total_hours=before_total_hours,
+            for_update=for_update,
+        )
+
     def load_attribution(self, case_no, staff_ids, *, for_update):
         suffix = " FOR UPDATE" if for_update else ""
         with _cursor(self._connection) as cursor:
@@ -387,7 +439,7 @@ class MySqlHistoricalServiceAccountingRepository:
                     if any(portion.settled_ntd is None for portion in portions):
                         raise ValueError("historical_attribution_source_payout_evidence_missing")
                     if item.staff_id in funded:
-                        raise ValueError("historical_attribution_funding_review_required")
+                        pending = tuple(dict.fromkeys((*pending, "historical_attribution_funding_review_required")))
                     funded.add(item.staff_id)
                     previous_funding.extend((item.staff_id, portion) for portion in portions)
             if funded and any(item.paid_net_amount.amount and item.staff_id not in funded for item in obligations):
@@ -432,8 +484,9 @@ class MySqlHistoricalServiceAccountingRepository:
                     "actual_end_date": facts.completed_on, "staff_payment_due_date": None,
                 }, 1)
                 if funding.due_date is None or funding.portions:
-                    raise ValueError("historical_attribution_funding_review_required")
-                source = replace(source, staff_payment_due_date=funding.due_date)
+                    pending = tuple(dict.fromkeys((*pending, "historical_attribution_funding_review_required")))
+                else:
+                    source = replace(source, staff_payment_due_date=funding.due_date)
             cursor.execute("SELECT total_actual_service_days FROM historical_service_day_projections WHERE case_no=%s" + suffix, (case_no,))
             projection = cursor.fetchone()
         return (facts, source, int(projection["total_actual_service_days"]) if projection else facts.contracted_service_days,
@@ -751,11 +804,26 @@ class MySqlHistoricalServiceAccountingRepository:
 
     def persist(self, request, candidate, *, command_fingerprint=None, evidence=None, funding=(), original_funding=(), accounting_pending=(), financial_plan=None):
         resulting_day_revision = candidate.facts.historical_day_revision + 1
+        resulting_client_finance_version = candidate.facts.client_finance_version
+        resulting_payroll_version = candidate.facts.payroll_version
+        if financial_plan is None and candidate.volume_repricing is not None:
+            from infrastructure.mysql.pricing_configuration_repository import persist_historical_repricing
+
+            plan = candidate.volume_repricing
+            persist_historical_repricing(
+                self._connection, plan, request.actor.actor_id, request.reason, request.idempotency_key.value,
+            )
+            financial_plan = plan
+            if not accounting_pending:
+                accounting_pending = plan.pending
+            resulting_client_finance_version = plan.client_version + int(plan.client_changed)
+            if plan.payroll_version is not None:
+                resulting_payroll_version = plan.payroll_version + int(plan.payroll_changed)
         receipt = HistoricalServiceAccountingReceipt(
             candidate.facts.case_no,
             resulting_day_revision,
-            candidate.facts.client_finance_version,
-            candidate.facts.payroll_version,
+            resulting_client_finance_version,
+            resulting_payroll_version,
             candidate.service_days.total_actual_service_days,
             candidate.client_finance.total_receivable.amount,
             candidate.payroll.total_payable.amount,

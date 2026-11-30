@@ -1006,6 +1006,11 @@ def persist_historical_repricing(connection, plan, actor, reason, key):
 
 def preview_historical_service_volume_correction(connection, *, case_no: str,
         before_hours_by_assignment: dict[str, Decimal], after_hours_by_assignment: dict[str, Decimal],
+        before_days_by_assignment: dict[str, int] | None = None,
+        after_days_by_assignment: dict[str, int] | None = None,
+        before_floor_fee_ntd: int | None = None,
+        after_floor_fee_ntd: int | None = None,
+        before_total_hours: Decimal | None = None,
         for_update: bool = False) -> HistoricalRepricingPlan:
     facts = load_historical_pricing_facts(connection, case_no, lock=for_update)
     if facts is None or not facts.historical:
@@ -1013,16 +1018,25 @@ def preview_historical_service_volume_correction(connection, *, case_no: str,
     expected = {person.assignment_identity for person in facts.historical_people}
     if not set(before_hours_by_assignment) <= expected or not set(after_hours_by_assignment) <= expected:
         raise PricingConflict('historical_actual_service_days_assignment_mismatch')
-    before_people = tuple(replace(person, hours=before_hours_by_assignment.get(person.assignment_identity))
-                          for person in facts.historical_people)
-    after_people = tuple(replace(person, hours=after_hours_by_assignment.get(person.assignment_identity))
-                         for person in facts.historical_people)
-    before = replace(facts, historical_people=before_people,
-        historical_service_hours=(sum(before_hours_by_assignment.values(), Decimal(0))
-            if set(before_hours_by_assignment) == expected else None))
+    if (before_days_by_assignment is not None and not set(before_days_by_assignment) <= expected) or (
+            after_days_by_assignment is not None and not set(after_days_by_assignment) <= expected):
+        raise PricingConflict('historical_actual_service_days_assignment_mismatch')
+    before_people = tuple(replace(person, hours=before_hours_by_assignment.get(person.assignment_identity),
+            actual_service_days=(before_days_by_assignment.get(person.assignment_identity)
+                if before_days_by_assignment is not None else person.actual_service_days))
+        for person in facts.historical_people)
+    after_people = tuple(replace(person, hours=after_hours_by_assignment.get(person.assignment_identity),
+            actual_service_days=(after_days_by_assignment.get(person.assignment_identity)
+                if after_days_by_assignment is not None else person.actual_service_days))
+        for person in facts.historical_people)
+    before_hours = (sum(before_hours_by_assignment.values(), Decimal(0))
+        if set(before_hours_by_assignment) == expected else before_total_hours)
+    before = replace(facts, historical_people=before_people, historical_service_hours=before_hours,
+        floor_fee=facts.floor_fee if before_floor_fee_ntd is None else before_floor_fee_ntd)
     after = replace(facts, historical_people=after_people,
         historical_service_hours=(sum(after_hours_by_assignment.values(), Decimal(0))
-            if set(after_hours_by_assignment) == expected else None))
+            if set(after_hours_by_assignment) == expected else None),
+        floor_fee=facts.floor_fee if after_floor_fee_ntd is None else after_floor_fee_ntd)
     return historical_repricing_plan(connection, before, facts.terms, lock=for_update,
         after_facts=after, include_payroll=True, use_legacy_person_rates=facts.source == 'legacy')
 
