@@ -212,7 +212,9 @@ class PayrollRebuildRepository(Protocol):
 
     def persist_rebuild(self, persistence: PayrollRebuildPersistence) -> None: ...
 
-    def resolve_handover_obligations(self, facts: PayrollRebuildFacts) -> PayrollRebuildFacts: ...
+    def resolve_handover_obligations(
+        self, facts: PayrollRebuildFacts, *, for_update: bool,
+    ) -> PayrollRebuildFacts: ...
 
 
 class PayrollRebuildError(Exception):
@@ -259,22 +261,38 @@ class PayrollRebuildWorkflow:
         facts = self._repository.load(case_no, for_update=True)
         if facts.order_status is OrderLifecycleStatus.ESTABLISHED_UNSERVED:
             return facts.staff_payment_due_date
-        if any(item.handover_corrections_exist for item in facts.existing_obligations):
-            facts = self._repository.resolve_handover_obligations(facts)
-            payroll = build_case_payroll_candidate(facts.service_facts, facts.rate_snapshots, facts.terms, facts.adjustments)
-            actions = _build_actions(payroll, facts.existing_obligations, facts.staff_payment_due_date)
-            if any(action.action is not StaffObligationActionKind.UNCHANGED for action in actions):
-                raise ValueError("payroll_handover_settlement_required")
-            if any(item.tiered_pricing for item in payroll.assignments):
-                self._repository.synchronize_installments(case_no, payroll)
-            return facts.staff_payment_due_date
-        preview = _build_preview(facts)
+        preview = self._synchronization_preview(facts, for_update=True)
         if all(action.action is StaffObligationActionKind.UNCHANGED for action in preview.actions):
             if any(item.tiered_pricing for item in preview.payroll.assignments):
                 self._repository.synchronize_installments(case_no, preview.payroll)
             return facts.staff_payment_due_date
         self.persist_source_preview(case_no, preview, actor=actor, key=key, correlation_id=correlation_id)
         return facts.staff_payment_due_date
+
+    def completion_sources_are_ready(self, case_no: str) -> bool:
+        """Read current synchronization prerequisites without locking or writing."""
+        try:
+            facts = self._repository.load(case_no, for_update=False)
+            if facts.order_status is not OrderLifecycleStatus.IN_SERVICE or not facts.service_facts:
+                return False
+            self._synchronization_preview(facts, for_update=False)
+        except (PayrollRebuildError, ValueError):
+            return False
+        return True
+
+    def _synchronization_preview(
+        self, facts: PayrollRebuildFacts, *, for_update: bool,
+    ) -> PayrollRebuildPreview:
+        if not any(item.handover_corrections_exist for item in facts.existing_obligations):
+            return _build_preview(facts)
+        facts = self._repository.resolve_handover_obligations(facts, for_update=for_update)
+        payroll = build_case_payroll_candidate(
+            facts.service_facts, facts.rate_snapshots, facts.terms, facts.adjustments,
+        )
+        actions = _build_actions(payroll, facts.existing_obligations, facts.staff_payment_due_date)
+        if any(action.action is not StaffObligationActionKind.UNCHANGED for action in actions):
+            raise ValueError("payroll_handover_settlement_required")
+        return _preview_result(facts, payroll, actions)
 
     def backfill_completed_in_unit_of_work(
         self,

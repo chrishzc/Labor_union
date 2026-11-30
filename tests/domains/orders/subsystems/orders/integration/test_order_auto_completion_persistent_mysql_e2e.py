@@ -182,16 +182,46 @@ def test_competing_payroll_backfills_create_one_payable_without_replaying_comple
     ("rate_snapshot", "payroll_rate_policy_not_found"),
 ])
 def test_auto_completion_rolls_back_with_specific_payroll_reason(source_to_remove, reason):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
     from api.dependencies.durable_job_handlers import default_job_handlers
     from infrastructure.mysql.background_job_repository import BackgroundJobRepository
     from infrastructure.mysql.mysql_adapter import get_connection
-    from infrastructure.mysql.order_auto_completion_job_repository import MySqlDueOrderAutoCompletionRepository
+    from infrastructure.mysql.order_auto_completion_job_repository import (
+        MySqlAutoCompletionPayrollRecovery,
+        MySqlDueOrderAutoCompletionRepository,
+    )
+    from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
     from subsystems.jobs.command_application import DurableJobCommandApplication
     from subsystems.jobs.durable_job_worker import DurableJobWorker
-    from subsystems.orders.auto_completion_job_dispatch import build_auto_completion_job_command
+    from subsystems.orders.auto_completion_job_dispatch import AutoCompletionJobDispatcher, build_auto_completion_job_command
+    from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
 
     case_no = f"OAC-{uuid4().hex[:16]}"
     _seed_in_service_completion_roots(case_no, staff_due_date=None)
+    evaluation = "2026-08-04T17:00:00+08:00"
+
+    class CaseDueOrders:
+        def __init__(self, connection):
+            self.repository = MySqlDueOrderAutoCompletionRepository(connection)
+
+        def find_due_orders(self, evaluation_at, after_case_no, limit):
+            if after_case_no is not None:
+                return ()
+            due = _discovered_case(self.repository, case_no, evaluation_at.isoformat())
+            return (due,) if due is not None else ()
+
+    def dispatch(connection):
+        repository = BackgroundJobRepository(connection)
+        return AutoCompletionJobDispatcher(
+            CaseDueOrders(connection),
+            DurableJobCommandApplication(repository, connection),
+            MySqlAutoCompletionPayrollRecovery(
+                repository, PayrollRebuildWorkflow(MySqlPayrollRebuildRepository(connection), None),
+            ),
+        ).dispatch_due_orders(datetime.fromisoformat(evaluation))
+
     with get_connection() as connection:
         with connection.cursor() as cursor:
             if source_to_remove == "payroll_account":
@@ -205,13 +235,14 @@ def test_auto_completion_rolls_back_with_specific_payroll_reason(source_to_remov
             assert cursor.rowcount == 1
         connection.commit()
         before = _snapshot(connection, case_no)
-        due = _discovered_case(
-            MySqlDueOrderAutoCompletionRepository(connection), case_no, "2026-08-04T17:00:00+08:00",
-        )
+        due = _discovered_case(MySqlDueOrderAutoCompletionRepository(connection), case_no, evaluation)
         assert due is not None
         command = build_auto_completion_job_command(due)
         repository = BackgroundJobRepository(connection)
-        DurableJobCommandApplication(repository, connection).enqueue(command)
+        assert dispatch(connection).enqueued_count == 1
+        command_row = repository.get_job_by_identity_value(command.command_identity)
+        assert command_row is not None and command_row.status == "queued"
+        assert dispatch(connection).duplicate_count == 1
         assert DurableJobWorker(repository, connection, default_job_handlers(), "test-completion").recover_and_run_once()
 
     with get_connection() as observation, observation.cursor() as cursor:
@@ -223,10 +254,72 @@ def test_auto_completion_rolls_back_with_specific_payroll_reason(source_to_remov
         )
         assert int(cursor.fetchone()["count"]) == 0
         assert _snapshot(observation, case_no) == before
-        job = BackgroundJobRepository(observation).get_job(command.job_id)
+        job = BackgroundJobRepository(observation).get_job(command_row.job_id)
         assert job is not None and job.status == "failed" and job.error_payload is not None
         assert job.error_payload["error"]["code"] == reason
         assert job.error_payload["error"]["domain_blockers"] == [reason]
+        assert dispatch(observation).duplicate_count == 1
+
+        if source_to_remove == "payroll_account":
+            cursor.execute("INSERT INTO payroll_case_accounts(case_no,aggregate_version) VALUES (%s,0)", (case_no,))
+        else:
+            cursor.execute(
+                "INSERT INTO assignment_payroll_rate_snapshots("
+                "assignment_id,policy_version,policy_kind,hourly_rate_ntd,source_identity_status) "
+                "SELECT id,%s,'citizen',300,'fixture' FROM case_staff_assignments WHERE case_no=%s",
+                (f"auto-completion:{case_no}", case_no),
+            )
+        assert cursor.rowcount == 1
+        observation.commit()
+
+    contenders = Barrier(2, timeout=10)
+
+    def dispatch_recovery():
+        with get_connection() as connection:
+            contenders.wait()
+            return dispatch(connection)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first_scan = executor.submit(dispatch_recovery)
+        second_scan = executor.submit(dispatch_recovery)
+        scans = (first_scan.result(timeout=30), second_scan.result(timeout=30))
+    assert sorted((scan.enqueued_count, scan.duplicate_count) for scan in scans) == [(0, 1), (1, 0)]
+
+    with get_connection() as recovery:
+        assert dispatch(recovery).duplicate_count == 1
+        repository = BackgroundJobRepository(recovery)
+        with recovery.cursor() as cursor:
+            cursor.execute(
+                "SELECT job_id FROM background_jobs WHERE command_identity LIKE %s AND status='queued'",
+                (f"{command.command_identity}%",),
+            )
+            successor, = cursor.fetchall()
+        worker = DurableJobWorker(repository, recovery, default_job_handlers(), "test-completion-recovery")
+        assert worker.recover_and_run_once()
+        assert dispatch(recovery).scanned_count == 0
+
+    with get_connection() as observation, observation.cursor() as cursor:
+        _assert_completed(observation, case_no)
+        original = BackgroundJobRepository(observation).get_job(command_row.job_id)
+        assert original == job
+        cursor.execute(
+            "SELECT job_id,status FROM background_jobs WHERE command_identity LIKE %s",
+            (f"{command.command_identity}%",),
+        )
+        assert {row["job_id"]: row["status"] for row in cursor.fetchall()} == {
+            command_row.job_id: "failed",
+            successor["job_id"]: "succeeded",
+        }
+        cursor.execute(
+            "SELECT obligation.assignment_id,obligation.staff_id,obligation.amount_due_ntd "
+            "FROM staff_obligations obligation JOIN case_staff_assignments assignment "
+            "ON assignment.id=obligation.assignment_id AND assignment.staff_id=obligation.staff_id "
+            "WHERE obligation.case_no=%s AND obligation.obligation_kind='service_pay' "
+            "AND obligation.direction='payable_to_staff'",
+            (case_no,),
+        )
+        payable, = cursor.fetchall()
+        assert payable["amount_due_ntd"] == 2400
 
 
 def test_completed_payroll_retry_reports_original_creation_after_queue_failure(monkeypatch):

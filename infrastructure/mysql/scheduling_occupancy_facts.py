@@ -5,6 +5,7 @@ from datetime import date
 from typing import TypedDict, cast
 
 from pymysql.cursors import DictCursor
+from pymysql.err import OperationalError
 
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.scheduling.assignment_plan import StaffOccupancyFact
@@ -34,6 +35,10 @@ class _EffectiveOccupancyRow(TypedDict):
     generation_id: int | None
 
 
+class CompletedOccupancyReadConflict(ValueError):
+    """A concurrent transaction holds a source of formal completed occupancy."""
+
+
 def _lock_suffix(lock):
     return " FOR UPDATE" if lock else ""
 
@@ -55,10 +60,11 @@ def load_occupancy_snapshot(
     *,
     lock: bool,
     actual_start_date: date | None = None,
+    include_completed: bool = False,
 ) -> tuple[tuple[StaffOccupancyFact, ...], tuple[int, ...]]:
     if not staff_ids:
         return (), ()
-    schedules = _effective_occupancy_rows(cursor, staff_ids, lock)
+    schedules = _effective_occupancy_rows(cursor, staff_ids, lock, include_completed=include_completed)
     waiting = _waiting_lock_rows(cursor, staff_ids, lock)
     facts = tuple(
         StaffOccupancyFact(
@@ -145,7 +151,7 @@ def historical_reservation_occupancy(row):
 
 
 def _effective_occupancy_rows(
-    cursor: DictCursor, staff_ids: tuple[int, ...], lock: bool,
+    cursor: DictCursor, staff_ids: tuple[int, ...], lock: bool, *, include_completed: bool = False,
 ) -> tuple[_EffectiveOccupancyRow, ...]:
     placeholders = ",".join("%s" for _ in staff_ids)
     fields = (
@@ -166,8 +172,35 @@ def _effective_occupancy_rows(
         "AND (a.id IS NULL OR a.status NOT IN ('cancelled','replaced','completed')) "
         "ORDER BY s.staff_id,s.work_date,s.id"
     )
+    if not include_completed:
+        cursor.execute(active + _lock_suffix(lock), staff_ids)
+        return tuple(cast(Sequence[_EffectiveOccupancyRow], cursor.fetchall()))
+
+    # The other case can hold its Orders row while waiting for this staff mutex.
+    # Check completed facts with a current read and fail closed on that contention.
+    completed = (
+        fields
+        + "FROM case_staff_assignments a FORCE INDEX (idx_assignment_staff_status) "
+        "STRAIGHT_JOIN staff_schedule s ON s.assignment_id=a.id AND s.staff_id=a.staff_id "
+        "AND s.effective_marker=1 AND s.is_work_day=1 "
+        "STRAIGHT_JOIN orders o ON o.case_no=a.case_no "
+        + FORMAL_SHIFT_SOURCE_JOINS
+        + f"WHERE a.staff_id IN ({placeholders}) AND a.status='completed' "
+        "AND (s.generation_id IS NULL OR g.effective_marker=1) "
+        "ORDER BY s.staff_id,s.work_date,s.id"
+    )
+    try:
+        cursor.execute(completed + (" FOR UPDATE NOWAIT" if lock else ""), staff_ids)
+    except OperationalError as error:
+        if error.args and error.args[0] == 3572:  # MySQL ER_LOCK_NOWAIT
+            raise CompletedOccupancyReadConflict("scheduling_completed_occupancy_busy") from error
+        raise
+    completed_rows = tuple(cast(Sequence[_EffectiveOccupancyRow], cursor.fetchall()))
     cursor.execute(active + _lock_suffix(lock), staff_ids)
-    return tuple(cast(Sequence[_EffectiveOccupancyRow], cursor.fetchall()))
+    return tuple(sorted(
+        completed_rows + tuple(cast(Sequence[_EffectiveOccupancyRow], cursor.fetchall())),
+        key=lambda row: (row["staff_id"], row["occupancy_date"], row["source_id"]),
+    ))
 
 
 def _legacy_assignment_occupancy(cursor, staff_ids, lock):

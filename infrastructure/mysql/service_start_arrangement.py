@@ -9,7 +9,8 @@ from dataclasses import replace
 import json
 
 from domains.scheduling.assignment_plan import (
-    AssignmentPlanIntent, AssignmentPlanSegmentIntent, StaffOccupancyFact, first_shift_conflict, service_shift_may_overlap,
+    AssignmentPlanDomainError, AssignmentPlanIntent, AssignmentPlanIssue, AssignmentPlanSegmentIntent,
+    StaffOccupancyFact, first_shift_conflict, service_shift_may_overlap, validate_shift_occupancy,
 )
 from domains.scheduling.commitment_execution import (
     CommitmentExecutionMismatch, CommitmentServiceDay, ExecutionServiceDay, require_exact_commitment_execution,
@@ -30,7 +31,7 @@ from subsystems.scheduling.assignment_plan_workflow import AssignmentPlanApplyRe
 from subsystems.scheduling.leave_substitution_workflow import LeaveSubstitutionApplyRequest, LeaveSubstitutionPreviewRequest
 from infrastructure.mysql.leave_result_repository import leave_context
 from infrastructure.mysql.service_handover_repository import handover_context
-from infrastructure.mysql.scheduling_occupancy_facts import _unavailability_rows, load_case_service_time, load_occupancy_snapshot
+from infrastructure.mysql.scheduling_occupancy_facts import CompletedOccupancyReadConflict, _unavailability_rows, load_case_service_time, load_occupancy_snapshot
 from infrastructure.mysql.order_terms_read_model import load_preview_facts, preflight_staff_ids
 from shared_kernel.clock import SystemBusinessClock
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
@@ -410,7 +411,7 @@ def _office_execution_days(segments):
 
 
 def preview_office_schedule(
-    connection, case_no, segments, *, actual_start_date, reason, lock=False,
+    connection, case_no: str, segments, *, actual_start_date, reason, lock=False,
     commitments: ArchivedCommitmentPort | None = None,
 ):
     with connection.cursor() as cursor:
@@ -443,9 +444,13 @@ def preview_office_schedule(
             facts.scheduling.aggregate_version + 1, tuple(existing.values()), assignments, (),
         )
         impacted_staff = tuple(sorted(set(staff_ids) | set(preflight_staff_ids(cursor, case_no))))
-        occupied, lock_ids = load_occupancy_snapshot(
-            cursor, impacted_staff, case_no, lock=lock, actual_start_date=first_service_date,
-        )
+        try:
+            occupied, lock_ids = load_occupancy_snapshot(
+                cursor, impacted_staff, case_no, lock=lock, actual_start_date=first_service_date,
+                include_completed=True,
+            )
+        except CompletedOccupancyReadConflict as error:
+            raise ValueError("office_schedule_stale_version") from error
         execution_days = _office_execution_days(segments)
 
         def preview_execution(_cursor, _case, _plan, *, lock):
@@ -470,10 +475,19 @@ def preview_office_schedule(
                 options["office_reallocation"] = True
                 require_exact_commitment_execution(commitment.matching_plan_id, plan_ids, signed_days, execution_days, **options)
                 raise ValueError("office_schedule_reallocation_reason_required") from None
-        conflict = first_shift_conflict(case_no, load_case_service_time(cursor, case_no, lock=lock), assignments, occupied)
-        if conflict:
+        service_time = load_case_service_time(cursor, case_no, lock=lock)
+        try:
+            validate_shift_occupancy(case_no, service_time, assignments, occupied)
+        except AssignmentPlanDomainError as error:
+            if error.issue is AssignmentPlanIssue.STAFF_OCCUPANCY_REQUIRES_REVIEW:
+                raise ServiceStartConflict(error.issue.value, str(error)) from error
+            if error.issue is not AssignmentPlanIssue.STAFF_OCCUPANCY_CONFLICT:
+                raise
+            conflict = first_shift_conflict(case_no, service_time, assignments, occupied)
+            if conflict is None:
+                raise
             raise ServiceStartConflict('office_schedule_occupancy_conflict',
-                                       f'月嫂 {conflict.staff_id} 在 {conflict.occupancy_date} 有檔期衝突。')
+                                       f'月嫂 {conflict.staff_id} 在 {conflict.occupancy_date} 有檔期衝突。') from error
         if facts.payroll is None:
             raise ValueError('payroll_bootstrap_required')
         payroll = calculate_assignment_payroll(facts.payroll, candidate, facts.order.terms)

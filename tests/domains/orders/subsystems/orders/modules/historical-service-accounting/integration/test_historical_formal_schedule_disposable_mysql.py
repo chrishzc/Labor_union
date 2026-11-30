@@ -172,3 +172,111 @@ def test_completed_historical_attribution_persists_formal_schedule_and_accountin
             cursor.execute("SELECT status, effective_marker FROM scheduling_generations WHERE id=%s",
                            (schedules[0]["generation_id"],))
             assert cursor.fetchone() == {"status": "cancelled", "effective_marker": None}
+
+
+@pytest.mark.parametrize("overlap", [True, False], ids=["overlap", "adjacent"])
+def test_completed_historical_schedules_recheck_cross_case_occupancy_on_apply(overlap):
+    with scenario_database() as connection:
+        first = create_historical_scenario(connection, "115990017", paid=0)
+        second = create_historical_scenario(connection, "115990018", paid=0)
+        with connection.cursor() as cursor:
+            cursor.execute("INSERT INTO staff(name,status) VALUES ('合成共用月嫂','active')")
+            shared_staff_id = int(cursor.lastrowid)
+            if not overlap:
+                cursor.execute(
+                    "UPDATE orders SET service_start_time='17:00:00',service_end_time='01:00:00',"
+                    "service_end_day_offset=1 WHERE case_no=%s",
+                    (second.case_no,),
+                )
+        connection.commit()
+
+        dates = tuple(date(2025, 1, 2) + timedelta(days=offset) for offset in range(30))
+        first_intent, second_intent = (
+            HistoricalAttributionIntent(
+                case.case_no,
+                ((case.staff_id, 15), (shared_staff_id, 15)),
+                "逐日服務簽到紀錄",
+                service_dates_by_staff=(
+                    HistoricalStaffServiceDates(case.staff_id, dates[::2]),
+                    HistoricalStaffServiceDates(shared_staff_id, dates[1::2]),
+                ),
+            )
+            for case in (first, second)
+        )
+        first_workflow = HistoricalServiceAccountingWorkflow(
+            MySqlHistoricalServiceAccountingRepository(connection),
+            lambda: MySqlUnitOfWork(connection),
+        )
+        config = _database_config_from_environment() | {
+            "database": connection.db.decode(), "cursorclass": pymysql.cursors.DictCursor,
+        }
+        with pymysql.connect(**(config | {"autocommit": False})) as second_connection:
+            second_workflow = HistoricalServiceAccountingWorkflow(
+                MySqlHistoricalServiceAccountingRepository(second_connection),
+                lambda: MySqlUnitOfWork(second_connection),
+            )
+            second_preview = second_workflow.preview_attribution(second_intent)
+            second_connection.rollback()
+
+            first_preview = first_workflow.preview_attribution(first_intent)
+            first_workflow.apply_attribution(
+                first_intent, first_preview.fingerprint,
+                actor=ActorContext("synthetic"), reason="確認正式歷史服務日期",
+                key=IdempotencyKey("historical-schedule:first"), correlation=CorrelationId("historical-schedule:first"),
+            )
+            with pymysql.connect(**(config | {"autocommit": True})) as observer:
+                first_saved = _snapshot(observer, first.case_no)
+                second_before = _snapshot(observer, second.case_no)
+                assert len(first_saved[2]) == 30
+                assert second_before[0:3] == ((), (), ())
+
+                second_command = dict(
+                    actor=ActorContext("synthetic"), reason="確認正式歷史服務日期",
+                    key=IdempotencyKey("historical-schedule:second"),
+                    correlation=CorrelationId("historical-schedule:second"),
+                )
+                if overlap:
+                    conflict = "^historical_formal_schedule_occupancy_conflict$"
+                    with pytest.raises(ValueError, match=conflict):
+                        second_workflow.apply_attribution(second_intent, second_preview.fingerprint, **second_command)
+                    with pytest.raises(ValueError, match=conflict):
+                        second_workflow.preview_attribution(second_intent)
+                    assert _snapshot(observer, second.case_no) == second_before
+                else:
+                    receipt = second_workflow.apply_attribution(second_intent, second_preview.fingerprint, **second_command)
+                    assert receipt.resulting_historical_day_revision == 1
+                    assert len(_snapshot(observer, second.case_no)[2]) == 30
+                assert _snapshot(observer, first.case_no) == first_saved
+                if not overlap:
+                    _assert_adjacent_correction_can_resume_after_source_contention(
+                        connection, second_connection, observer, first_workflow, first_intent,
+                        second.case_no, first_saved,
+                    )
+
+
+def _assert_adjacent_correction_can_resume_after_source_contention(
+        connection, second_connection, observer, first_workflow, first_intent, second_case_no, first_saved):
+    before = _snapshot(observer, second_case_no)
+    revised_intent = replace(first_intent, evidence="補充逐日服務紀錄")
+    preview = first_workflow.preview_attribution(revised_intent)
+    command = dict(
+        actor=ActorContext("synthetic"), reason="更正正式歷史服務日期",
+        key=IdempotencyKey("historical-schedule:first-correction"),
+        correlation=CorrelationId("historical-schedule:first-correction"),
+    )
+    with connection.cursor() as cursor:
+        cursor.execute("SET SESSION innodb_lock_wait_timeout = 1")
+    # This is the second Apply's first lock, before it waits for the shared staff mutex.
+    MySqlHistoricalServiceAccountingRepository(second_connection).lock_attribution_order(second_case_no)
+    try:
+        with pytest.raises(ValueError, match="^historical_attribution_preview_stale$"):
+            first_workflow.apply_attribution(revised_intent, preview.fingerprint, **command)
+        assert _snapshot(observer, first_intent.case_no) == first_saved
+        assert _snapshot(observer, second_case_no) == before
+    finally:
+        second_connection.rollback()
+    refreshed = first_workflow.preview_attribution(revised_intent)
+    receipt = first_workflow.apply_attribution(revised_intent, refreshed.fingerprint, **command)
+    assert receipt.resulting_historical_day_revision == 2
+    assert len(_snapshot(observer, first_intent.case_no)[2]) == 30
+    assert _snapshot(observer, second_case_no) == before
