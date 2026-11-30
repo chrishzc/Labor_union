@@ -66,9 +66,10 @@ class MySqlPayrollAmountRepository:
             cursor.execute("SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s", (command.case_no,))
             if cursor.fetchone():
                 raise PayrollAmountConflict("historical_case_already_settled")
-            aggregate = select_scheduling_aggregate(cursor, command.case_no, lock=True)
+            select_scheduling_aggregate(cursor, command.case_no, lock=True)
+            # Historical payables reference the adopted assignment IDs.
             assignments = [
-                row for row in select_current_assignments(cursor, command.case_no, aggregate["effective_generation_id"])
+                row for row in select_current_assignments(cursor, command.case_no, None)
                 if int(row["staff_id"]) == command.staff_id
             ]
             if len(assignments) != 1:

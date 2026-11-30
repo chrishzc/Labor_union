@@ -11,6 +11,7 @@ import { RECEIPT_RESPONSE } from '../../../../../../fixtures/finance/finance_que
 import { HistoricalOrderAdoptionEvidenceSchema } from '../../../../../../../api/orders/historical_adoption_evidence_schemas';
 import { CORE_STAGE_CODES, SUBSTATUS_BY_STAGE_STATUS, type CoreStageCode } from '../../../../../../../api/orders/order_core_stage_projection_schemas';
 import { OrderWorkbenchV2Drawer } from '../../../../../../../components/OrderWorkbenchV2Drawer';
+import { StaffIdentityProvider } from '../../../../../../../components/StaffIdentityProvider';
 import { OrderWorkbenchV2Page } from '../../../../../../../pages/OrderWorkbenchV2Page';
 import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
 import type { CustomerConfirmationPreview } from '../../../../../../../api/scheduling/matching_plan_communication_client';
@@ -23,6 +24,8 @@ const mocks = vi.hoisted(() => ({
   evidence: vi.fn(),
   baseline: vi.fn(),
   accounting: vi.fn(),
+  attributionPreview: vi.fn(),
+  attributionApply: vi.fn(),
   intakeCompletion: vi.fn(),
   intakeApply: vi.fn(),
   restartQuery: vi.fn(),
@@ -86,6 +89,8 @@ vi.mock('../../../../../../../api/orders/historical_operational_baseline_client'
 vi.mock('../../../../../../../api/orders/historical_service_accounting_client', () => ({
   historicalServiceAccountingClient: {
     query: mocks.accounting,
+    previewAttribution: mocks.attributionPreview,
+    applyAttribution: mocks.attributionApply,
     queryPrecisionRestart: mocks.restartQuery,
     previewPrecisionRestart: mocks.restartPreview,
     applyPrecisionRestart: mocks.restartApply,
@@ -589,6 +594,89 @@ describe('historical Drawer immutable evidence boundary', () => {
     expect(mocks.restartQuery).not.toHaveBeenCalled();
     expect(mocks.restartApply).not.toHaveBeenCalled();
     expect(mocks.intakeApply).not.toHaveBeenCalled();
+  });
+
+  it('uses the multi-caregiver calendars to preview, save and read back an evidenced historical schedule', async () => {
+    const status = '歷史訂單－服務完成';
+    const assignment = { assignment_identity: 'assignment:42', staff_id: 42, staff_name: '陳月嫂', actual_service_days: 2 };
+    const accounting = {
+      case_no: 'CASE-FUTURE', lifecycle_status: status, contracted_service_days: 2,
+      assignments: [assignment], schedule_period: { start_date: '2026-09-03', end_date: '2026-09-06' },
+    };
+    const serviceDates = [
+      { staff_id: 42, service_dates: ['2026-09-03'] },
+      { staff_id: 43, service_dates: ['2026-09-06'] },
+    ];
+    const command = {
+      evidence: '依服務簽到紀錄', caregivers: serviceDates.map(item => ({ staff_id: item.staff_id, actual_service_days: 1 })),
+      service_dates_by_staff: serviceDates,
+    };
+    const preview = {
+      official_service_dates: serviceDates, accounting_pending: [], client_delta_ntd: null, subsidy_delta_ntd: null,
+      service_facts: [], caregivers: [], paid_obligations: [], manual_amounts: [], funding: [],
+      reopen_accounting: false, preview_fingerprint: 'a'.repeat(64),
+    };
+    const directory = await import('../../../../../../../api/staff_directory/staff_directory_client');
+    const calendar = await import('../../../../../../../api/scheduling/scheduling_current_client');
+    const secondStaff = { id: 43, name: '林月嫂', phone: null, education: null };
+    const directoryMock = vi.spyOn(directory, 'loadAllStaffDirectoryPages').mockResolvedValue({
+      items: [{ ...secondStaff, id: 42, name: '陳月嫂' }, secondStaff], next_cursor: null,
+    });
+    const calendarMock = vi.spyOn(calendar.schedulingCurrentClient, 'queryCurrentCalendar').mockImplementation(async query => ({
+      staff_id: query.staffId, range_start: query.rangeStart, range_end: query.rangeEnd, evaluated_at: '2026-11-30T00:00:00Z',
+      assignments: [], days: [], case_versions: [], projection_token: 'b'.repeat(64),
+    }));
+    mocks.detail.mockResolvedValue(orderDetail(status));
+    mocks.core.mockResolvedValue({ items: [timeline(status)] });
+    mocks.accounting.mockResolvedValue(accounting);
+    mocks.attributionPreview.mockResolvedValue(preview);
+    mocks.attributionApply.mockImplementation(async () => {
+      mocks.accounting.mockResolvedValue({
+        ...accounting, official_service_dates: serviceDates,
+        assignments: [{ ...assignment, actual_service_days: 1 }, { assignment_identity: 'assignment:43', staff_id: 43, staff_name: '林月嫂', actual_service_days: 1 }],
+      });
+      return { replayed: false };
+    });
+    window.history.replaceState(null, '', '#order-workbench-v2?case=CASE-FUTURE&work=service&from=clients');
+    try {
+      render(<StaffIdentityProvider><OrderWorkbenchV2Drawer caseNo="CASE-FUTURE" branchType="historical" onClose={vi.fn()} /></StaffIdentityProvider>);
+      const convert = await screen.findByRole('button', { name: '轉換為多月嫂' });
+      await waitFor(() => expect(convert).toBeEnabled());
+      fireEvent.click(convert);
+      const editor = screen.getByRole('region', { name: '多月嫂排班與帳務' });
+      const first = within(editor).getByRole('region', { name: /陳月嫂/ });
+      expect(within(first).getByRole('button', { name: /服務日期 2026-09-03/ })).toHaveAttribute('aria-pressed', 'false');
+      expect(within(first).getByRole('button', { name: /服務日期 2026-09-02/ })).toBeDisabled();
+      const add = within(editor).getByRole('button', { name: /新增月嫂/ });
+      await waitFor(() => expect(add).toBeEnabled());
+      fireEvent.click(add);
+      fireEvent.change(within(editor).getByRole('combobox', { name: '選擇月嫂' }), { target: { value: '43' } });
+      const second = within(editor).getByRole('region', { name: /林月嫂/ });
+      fireEvent.click(within(first).getByRole('button', { name: /服務日期 2026-09-03/ }));
+      fireEvent.click(within(second).getByRole('button', { name: /服務日期 2026-09-03/ }));
+      expect(within(first).getByRole('button', { name: /服務日期 2026-09-03/ })).toHaveAttribute('aria-pressed', 'false');
+      fireEvent.click(within(first).getByRole('button', { name: /服務日期 2026-09-03/ }));
+      fireEvent.click(within(second).getByRole('button', { name: /服務日期 2026-09-06/ }));
+      fireEvent.change(within(editor).getByLabelText('服務日期證據'), { target: { value: command.evidence } });
+      fireEvent.change(within(editor).getByLabelText('更正原因'), { target: { value: '補登逐日班表' } });
+      fireEvent.click(within(editor).getByRole('button', { name: '預覽班表與帳務' }));
+      expect(mocks.attributionPreview).toHaveBeenCalledWith('CASE-FUTURE', command);
+      expect(mocks.attributionApply).not.toHaveBeenCalled();
+      expect(await within(editor).findByRole('heading', { name: '核對正式班表日期' })).toBeVisible();
+      fireEvent.click(within(editor).getByRole('button', { name: '儲存班表與帳務' }));
+      expect(mocks.attributionApply).toHaveBeenCalledWith('CASE-FUTURE', command, preview, '補登逐日班表', expect.any(String), false);
+      expect(await screen.findByText('已建立正式班表，共 2 個服務日。')).toBeVisible();
+      const editSchedule = screen.getByRole('button', { name: '多月嫂排班' });
+      await waitFor(() => expect(editSchedule).toBeEnabled());
+      fireEvent.click(editSchedule);
+      const reopened = screen.getByRole('region', { name: '多月嫂排班與帳務' });
+      expect(within(within(reopened).getByRole('region', { name: /陳月嫂/ })).getByRole('button', { name: /服務日期 2026-09-03/ })).toHaveAttribute('aria-pressed', 'true');
+      expect(within(within(reopened).getByRole('region', { name: /林月嫂/ })).getByRole('button', { name: /服務日期 2026-09-06/ })).toHaveAttribute('aria-pressed', 'true');
+      expect(within(reopened).queryByLabelText('只有天數證據，先按天數拆應付')).not.toBeInTheDocument();
+    } finally {
+      calendarMock.mockRestore();
+      directoryMock.mockRestore();
+    }
   });
 
   it.each([

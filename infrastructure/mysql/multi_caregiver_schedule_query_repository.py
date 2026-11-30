@@ -19,6 +19,17 @@ from subsystems.scheduling.multi_caregiver_schedule_query import (
 )
 
 
+_SCHEDULE_ASSIGNMENT_FILTER = """
+    AND (a.generation_id IS NOT NULL OR NOT EXISTS (
+        SELECT 1 FROM scheduling_aggregates sa
+        JOIN scheduling_command_receipts receipt ON receipt.case_no = sa.case_no
+         AND receipt.resulting_generation_id = sa.effective_generation_id
+        WHERE sa.case_no = a.case_no
+          AND receipt.command_family = 'orders_historical_completed_schedule'
+    ))
+"""
+
+
 class MySqlMultiCaregiverScheduleQueryRepository(MultiCaregiverScheduleQueryRepository):
     """Borrow the request connection; never close it or control its transaction."""
 
@@ -97,7 +108,7 @@ class MySqlMultiCaregiverScheduleQueryRepository(MultiCaregiverScheduleQueryRepo
     def list_staff_assignments(self, staff_id: int) -> tuple[StaffAssignmentOption, ...]:
         with self._connection.cursor() as cursor:
             cursor.execute(
-                """SELECT a.id, a.case_no, a.staff_id, a.status,
+                f"""SELECT a.id, a.case_no, a.staff_id, a.status,
                           a.assigned_start_date, a.assigned_end_date,
                           o.status AS order_status, o.actual_start_date,
                           o.actual_end_date, s.name AS staff_name
@@ -105,6 +116,7 @@ class MySqlMultiCaregiverScheduleQueryRepository(MultiCaregiverScheduleQueryRepo
                      JOIN orders o ON o.case_no = a.case_no
                      JOIN staff s ON s.id = a.staff_id
                     WHERE a.staff_id = %s AND a.status <> 'cancelled'
+                    {_SCHEDULE_ASSIGNMENT_FILTER}
                     ORDER BY a.assigned_start_date ASC, a.id ASC""",
                 (staff_id,),
             )
@@ -113,7 +125,7 @@ class MySqlMultiCaregiverScheduleQueryRepository(MultiCaregiverScheduleQueryRepo
     def list_case_assignments(self, case_no: str) -> tuple[CaseAssignment, ...]:
         with self._connection.cursor() as cursor:
             cursor.execute(
-                """SELECT a.id, a.case_no, a.staff_id, a.status,
+                f"""SELECT a.id, a.case_no, a.staff_id, a.status,
                           a.assigned_start_date, a.assigned_end_date,
                           a.original_assigned_start_date,
                           a.original_assigned_end_date,
@@ -145,6 +157,7 @@ class MySqlMultiCaregiverScheduleQueryRepository(MultiCaregiverScheduleQueryRepo
                      JOIN orders o ON o.case_no = a.case_no
                      JOIN staff s ON s.id = a.staff_id
                     WHERE a.case_no = %s AND a.status <> 'cancelled'
+                    {_SCHEDULE_ASSIGNMENT_FILTER}
                     ORDER BY a.assigned_start_date ASC, a.id ASC""",
                 (case_no,),
             )

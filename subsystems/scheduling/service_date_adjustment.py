@@ -6,6 +6,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Callable, Protocol
 
+from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.scheduling.service_date_adjustment import (
     AdjustmentTarget,
     ServiceDateAdjustment,
@@ -39,6 +40,7 @@ class ServiceDateAdjustmentFacts:
     first_schedule_days: tuple[ServiceDay, ...] = ()
     accounting_result: HolidayCaseRepricingResult | None = None
     actual_start_date: date | None = None
+    order_status: str | None = None
 
     @property
     def versions(self) -> tuple[int, int, int | None]:
@@ -136,6 +138,11 @@ def _intent_payload(request: ServiceDateAdjustmentIntent) -> dict[str, object]:
 
 
 def _preview(facts: ServiceDateAdjustmentFacts, request: ServiceDateAdjustmentIntent) -> ServiceDateAdjustmentPreview:
+    if facts.generation_id is not None and facts.order_status in (
+        OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+        OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
+    ):
+        raise ValueError("historical_service_date_adjustment_blocked")
     if request.initial_dates:
         if facts.days or facts.confirmed_version is not None or facts.generation_id is not None:
             raise ValueError("service_date_adjustment_stale_initial_dates")

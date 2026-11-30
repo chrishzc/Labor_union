@@ -17,6 +17,7 @@ from domains.scheduling.generation import (
     AssignmentIdentityResolution,
     EmptyAssignmentIdentityResolution,
 )
+from subsystems.orders.historical_service_accounting_workflow import HISTORICAL_COMPLETED_SCHEDULE_FAMILY
 from subsystems.orders.terms_workflow import (
     SchedulingReplacementCommand,
     SchedulingReplacementResult,
@@ -196,7 +197,9 @@ def _insert_assignments(
     assignment_ids: dict[str, int] = {}
     assignment_status = (
         "completed"
-        if command.command_family in {"orders_official_service_date_correction", "orders_completed_service_attribution"}
+        if command.command_family in {
+            "orders_official_service_date_correction", "orders_completed_service_attribution", HISTORICAL_COMPLETED_SCHEDULE_FAMILY,
+        }
         else "planned"
     )
     for assignment in command.candidate.assignments:
@@ -579,6 +582,8 @@ def _append_notification_invalidation_outbox(
     rebuild_event_id: int,
 ) -> None:
     """Emit only immutable cancelled-assignment facts; LINE never infers them."""
+    if command.command_family == HISTORICAL_COMPLETED_SCHEDULE_FAMILY:
+        return
     cancelled_assignment_ids = tuple(
         sorted({int(value) for value in command.candidate.cancelled_assignment_ids})
     )

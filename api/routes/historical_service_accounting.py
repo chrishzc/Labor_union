@@ -26,6 +26,7 @@ from api.schemas.historical_service_accounting import (
 )
 from domains.orders.historical_precision_restart import HistoricalPrecisionRestartIntent
 from domains.orders.historical_service_accounting import HistoricalActualServiceDaysInput, HistoricalAssignmentServiceFact
+from domains.orders.lifecycle import OrderLifecycleStatus
 from shared_kernel.errors import ErrorCategory, TypedError
 from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
@@ -37,6 +38,7 @@ from subsystems.orders.historical_service_accounting_workflow import (
     HistoricalServiceAccountingError,
     HistoricalAttributionIntent,
     HistoricalServiceFactsCorrectionCandidate,
+    HistoricalStaffServiceDates,
 )
 from api.schemas.historical_service_accounting import HistoricalAttributionApplyBody, HistoricalAttributionPreviewBody
 from subsystems.orders.historical_precision_restart_workflow import (
@@ -59,7 +61,9 @@ def _attribution_intent(case_no: str, body: HistoricalAttributionPreviewBody) ->
     ), body.evidence.strip(), tuple(HistoricalAssignmentServiceFact(
         item.assignment_identity.strip(), item.staff_id, item.actual_start_date, item.actual_end_date,
         item.service_start_time, item.service_end_time, item.service_hours_per_day, item.service_end_day_offset,
-    ) for item in body.service_facts))
+    ) for item in body.service_facts), tuple(
+        HistoricalStaffServiceDates(item.staff_id, tuple(item.service_dates)) for item in body.service_dates_by_staff
+    ) if body.service_dates_by_staff is not None else None)
 
 
 @router.post("/attribution/preview")
@@ -97,6 +101,10 @@ def preview_historical_attribution(
         } for code in pending)
         return {
             "preview_fingerprint": result.fingerprint.value, "reopen_accounting": result.reopen,
+            **({"official_service_dates": [
+                HistoricalStaffServiceDates(item.staff_id, item.service_dates).payload()
+                for item in result.formal_schedule.assignments
+            ]} if result.formal_schedule is not None else {}),
             "accounting_pending": result.accounting_pending,
             "client_delta_ntd": None if client_pending else plan.client_delta if plan else 0,
             "subsidy_delta_ntd": None if subsidy_pending else plan.subsidy_delta if plan else 0,
@@ -166,7 +174,9 @@ def query_historical_service_accounting(
     return _call(lambda: _query_view(workflow.query(case_no.strip())), "成功取得歷史服務帳務資料", correlation)
 
 
-@router.post("/preview", response_model=BaseResponse[HistoricalServiceAccountingPreviewView])
+@router.post(
+    "/preview", response_model=BaseResponse[HistoricalServiceAccountingPreviewView], response_model_exclude_unset=True,
+)
 def preview_historical_service_accounting(
     body: HistoricalServiceAccountingPreviewBody,
     case_no: str = Path(..., min_length=1, max_length=50),
@@ -301,8 +311,15 @@ def _precision_receipt_view(receipt):
 
 
 def _query_view(facts):
+    schedule = facts.formal_schedule
+    period = schedule.period if (
+        schedule and schedule.can_replace and facts.lifecycle_status is OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED
+    ) else None
     return {
         **({"accounting_pending": list(facts.accounting_pending)} if facts.accounting_pending else {}),
+        **({"schedule_period": {"start_date": period[0], "end_date": period[1]}} if period else {}),
+        **({"official_service_dates": [item.payload() for item in schedule.current_dates]}
+           if schedule and schedule.current_dates else {}),
         "case_no": facts.case_no,
         "lifecycle_status": facts.lifecycle_status.value,
         "lifecycle_version": facts.lifecycle_version,
@@ -403,6 +420,10 @@ def _call(command, message, correlation):
             _raise(TypedError(ErrorCategory.IDEMPOTENCY_MISMATCH, code, "操作識別已用於不同內容。", correlation))
         if code == "historical_attribution_preview_stale":
             _raise(TypedError(ErrorCategory.CONFLICT, code, "案件或帳務已變動，請重新預覽。", correlation))
+        if code == "historical_formal_schedule_generation_conflict":
+            _raise(TypedError(ErrorCategory.CONFLICT, code, "正式班表已變動或由其他流程建立，請重新查詢。", correlation))
+        if code == "historical_formal_schedule_occupancy_conflict":
+            _raise(TypedError(ErrorCategory.CONFLICT, code, "選取的日期與月嫂檔期重疊，請核對月曆後重新預覽。", correlation))
         attribution_blockers = {
             "historical_completed_service_assignment_mismatch": "所選月嫂與本案已採納的指派不符，請重新查詢。",
             "historical_attribution_formal_workflow_required": "本案已採用多人服務天數，請從「調整各月嫂服務天數」辦理。",
@@ -414,6 +435,16 @@ def _call(command, message, correlation):
             "historical_attribution_funding_review_required": "本案應付來源或付款日期尚待核對。",
             "handover_historical_payment_review_required": "本案原付款只有歷史結清證據，請先核對可證實的實付。",
             "historical_attribution_total_days_changed": "各月嫂天數合計須等於本案已採用的服務天數。",
+            "historical_formal_schedule_status_blocked": "請從歷史服務完成案件建立或更正正式班表。",
+            "historical_formal_schedule_period_missing": "本案缺少可核對的實際服務起訖，請先核對歷史服務資料。",
+            "historical_formal_schedule_service_time_missing": "本案缺少正式排班所需的服務時段，請先核對服務條件。",
+            "historical_formal_schedule_service_time_conflict": "既有歷史服務時段或時數與正式班表不符，請先核對服務資料。",
+            "historical_formal_schedule_service_facts_separate": "請先完成實際服務資料更正，再預覽正式班表。",
+            "historical_formal_schedule_dates_required": "本案已有正式班表，請在多月嫂排班日曆調整各人的服務日期。",
+            "historical_formal_schedule_duplicate_date": "同一天只能分配給一位月嫂，請核對重複的服務日期。",
+            "historical_formal_schedule_assignment_mismatch": "各人的服務日期筆數須與其天數一致，請核對月嫂與分配日期。",
+            "historical_formal_schedule_dates_outside_period": "服務日期超出已確認的服務期間，請核對日期證據。",
+            "historical_formal_schedule_future_date": "已完工案件的服務日期不可晚於今天，請核對日期證據。",
         }
         if code in attribution_blockers:
             _raise(TypedError(ErrorCategory.DOMAIN_BLOCKED, code, attribution_blockers[code], correlation,

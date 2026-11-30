@@ -488,15 +488,20 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
           refreshSchedulingFacts();
         }} />
     : null;
+  const historicalScheduledDays = historicalAccounting.status === 'ready'
+    ? historicalAccounting.data.official_service_dates?.reduce((sum, item) => sum + item.service_dates.length, 0) ?? 0
+    : 0;
   const historicalAttribution = currentBranch === 'historical' && historicalAccounting.status === 'ready'
     && ['歷史訂單－服務中', '歷史訂單－服務完成', '歷史訂單－帳務完成'].includes(historicalAccounting.data.lifecycle_status)
     ? <div className="order-case-action-row">
+        {historicalScheduledDays > 0 && <p role="status">已建立正式班表，共 {historicalScheduledDays} 個服務日。</p>}
         {historicalAccounting.data.accounting_pending?.includes('historical_attribution_actual_payout_evidence_missing') &&
           <p role="status">服務天數已更正，帳務待核對。請補齊原出款與核銷連結，再預覽帳務。</p>}
         <button type="button" disabled={navigationLocked || factsRefreshing}
           onClick={() => setAttributionOpenOverride(!attributionOpen)}>
-          {attributionOpen ? '返回歷史服務摘要' : historicalAccounting.data.assignments.length === 1
-            ? '轉換為多月嫂' : '調整各月嫂服務天數'}
+          {attributionOpen ? '返回歷史服務摘要' : historicalScheduledDays > 0 && !historicalAccounting.data.schedule_period ? '查看正式班表'
+            : historicalAccounting.data.assignments.length === 1 ? '轉換為多月嫂'
+              : historicalAccounting.data.schedule_period ? '多月嫂排班' : '調整各月嫂服務天數'}
         </button>
         {attributionOpen && <HistoricalServiceAttributionPanel key={caseNo}
           facts={historicalAccounting.data} onBusyChange={onOperationBusyChange}

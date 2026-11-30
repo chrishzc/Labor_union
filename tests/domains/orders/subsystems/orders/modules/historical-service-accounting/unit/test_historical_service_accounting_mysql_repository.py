@@ -10,6 +10,7 @@ import pytest
 from domains.orders.historical_service_accounting import HistoricalActualServiceDaysInput
 from domains.orders.historical_service_accounting import HistoricalAssignmentServiceFact
 from domains.orders.lifecycle import OrderLifecycleStatus
+from domains.orders.terms import ServiceTimeTerms
 from domains.payroll.calculation import PayrollPolicyKind, rate_snapshot
 from infrastructure.mysql.historical_service_accounting_repository import MySqlHistoricalServiceAccountingRepository
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
@@ -17,10 +18,12 @@ from shared_kernel.money import MoneyNTD
 from subsystems.orders.historical_service_accounting_workflow import (
     ApplyHistoricalServiceAccounting,
     ConfirmHistoricalServiceDaysIntent,
+    HistoricalFormalScheduleFacts,
     HistoricalServiceAccountingAssignmentFacts,
     HistoricalServiceAccountingFacts,
     HistoricalServiceAccountingBaseline,
     HistoricalServiceFactsCorrectionCandidate,
+    HistoricalStaffServiceDates,
     _candidate,
     HistoricalAttributionIntent, HistoricalServiceAccountingWorkflow,
 )
@@ -384,6 +387,51 @@ def _partial_completed_facts():
                       actual_service_days=None, actual_service_hours=None)
     return replace(candidate.facts, historical_day_revision=1, assignments=(known, unknown),
                    service_baseline=HistoricalServiceAccountingBaseline(41, 40, Decimal("360"), 4000, 99000, 108000)), request
+
+
+def test_historical_formal_schedule_uses_only_selected_dates_and_rejects_duplicate_dates():
+    facts, _ = _partial_completed_facts()
+    first, second = facts.assignments
+    facts = replace(
+        facts,
+        assignments=(first, replace(second, actual_service_days=2, actual_service_hours=Decimal("18"))),
+        formal_schedule=HistoricalFormalScheduleFacts(
+            date(2026, 4, 1), date(2026, 4, 20), ServiceTimeTerms(time(8), time(17), 0), 4, 3, (), (), True,
+        ),
+    )
+
+    class Repository:
+        def load_attribution(self, case_no, staff_ids, *, for_update):
+            assert case_no == facts.case_no
+            assert staff_ids == (3, 4)
+            return facts, None, 5, {}, (), (), (), ("historical_attribution_actual_payout_evidence_missing",)
+
+        def validate_formal_schedule(self, schedule, schedule_facts, *, for_update):
+            assert schedule_facts == facts.formal_schedule
+            assert not for_update
+
+    first_dates = (date(2026, 4, 1), date(2026, 4, 4), date(2026, 4, 5))
+    second_dates = (date(2026, 4, 7), date(2026, 4, 9))
+    intent = HistoricalAttributionIntent(
+        facts.case_no, ((3, 3), (4, 2)), "逐人服務紀錄", service_dates_by_staff=(
+            HistoricalStaffServiceDates(4, second_dates[::-1]),
+            HistoricalStaffServiceDates(3, first_dates[::-1]),
+        ),
+    )
+    workflow = HistoricalServiceAccountingWorkflow(Repository(), lambda: None)
+    result = workflow.preview_attribution(intent)
+    assert result.formal_schedule is not None
+    assert result.formal_schedule.expected_aggregate_version == 4
+    assert result.formal_schedule.generation_number == 4
+    assert result.formal_schedule.buffers == ()
+    assert [(item.staff_id, item.service_dates, item.double_pay_dates) for item in result.formal_schedule.assignments] == [
+        (3, first_dates, ()), (4, second_dates, ()),
+    ]
+    with pytest.raises(ValueError, match="historical_formal_schedule_duplicate_date"):
+        workflow.preview_attribution(replace(intent, service_dates_by_staff=(
+            HistoricalStaffServiceDates(3, first_dates),
+            HistoricalStaffServiceDates(4, (first_dates[0], second_dates[1])),
+        )))
 
 
 @pytest.mark.parametrize("selected_staff", [3, 4])

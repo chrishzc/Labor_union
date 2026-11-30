@@ -1,0 +1,174 @@
+"""Verify the completed historical schedule and its accounting share a transaction."""
+
+from dataclasses import replace
+from datetime import date, timedelta
+import os
+
+import pymysql
+import pytest
+
+import infrastructure.mysql.historical_service_accounting_repository as repository_module
+from domains.orders.lifecycle import OrderLifecycleStatus
+from infrastructure.mysql.assignment_plan_repository import MySqlAssignmentPlanRepository
+from infrastructure.mysql.historical_service_accounting_repository import MySqlHistoricalServiceAccountingRepository
+from infrastructure.mysql.multi_caregiver_schedule_query_repository import MySqlMultiCaregiverScheduleQueryRepository
+from infrastructure.mysql.mysql_adapter import _database_config_from_environment
+from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
+from subsystems.orders.historical_service_accounting_workflow import (
+    HistoricalAttributionIntent,
+    HistoricalServiceAccountingWorkflow,
+    HistoricalStaffServiceDates,
+)
+from tests.domains.orders.subsystems.orders.integration.historical_accounting_scenarios import (
+    create_historical_scenario,
+    scenario_database,
+)
+
+
+pytestmark = pytest.mark.skipif(
+    not os.getenv("LABOR_UNION_TEST_MYSQL_DATABASE", "").startswith("lu_test_"),
+    reason="requires an explicitly configured disposable lu_test_* MySQL database",
+)
+
+
+def _read(cursor, statement, case_no):
+    cursor.execute(statement, (case_no,))
+    return tuple(cursor.fetchall())
+
+
+def _snapshot(connection, case_no):
+    with connection.cursor() as cursor:
+        return (
+            _read(cursor, "SELECT resulting_scheduling_version AS version, resulting_generation_id AS generation_id "
+                  "FROM scheduling_command_receipts WHERE case_no=%s ORDER BY resulting_scheduling_version", case_no),
+            _read(cursor, "SELECT resulting_day_revision AS revision, total_actual_service_days AS service_days "
+                  "FROM historical_service_day_events WHERE case_no=%s ORDER BY resulting_day_revision", case_no),
+            _read(cursor, "SELECT id, assignment_id, staff_id, work_date, is_double_pay "
+                  "FROM staff_schedule WHERE case_no=%s AND effective_marker=1 ORDER BY work_date", case_no),
+            _read(cursor, "SELECT assignment_id, staff_id, amount_due_ntd FROM staff_obligations "
+                  "WHERE case_no=%s AND obligation_kind='service_pay' AND status='open' ORDER BY staff_id", case_no),
+            _read(cursor, "SELECT outbox.id FROM scheduling_rebuild_notification_outbox outbox "
+                  "JOIN scheduling_rebuild_events event ON event.id=outbox.rebuild_event_id "
+                  "WHERE event.case_no=%s", case_no),
+        )
+
+
+def test_completed_historical_attribution_persists_formal_schedule_and_accounting_together(monkeypatch):
+    with scenario_database() as connection:
+        case = create_historical_scenario(connection, "115990016", paid=0)
+        with connection.cursor() as cursor:
+            cursor.execute("INSERT INTO staff(name,status) VALUES ('合成接續月嫂','active')")
+            second_staff = int(cursor.lastrowid)
+        connection.commit()
+
+        workflow = HistoricalServiceAccountingWorkflow(
+            MySqlHistoricalServiceAccountingRepository(connection),
+            lambda: MySqlUnitOfWork(connection),
+        )
+        dates = tuple(date(2025, 1, 2) + timedelta(days=offset) for offset in range(30))
+        selected = (
+            HistoricalStaffServiceDates(case.staff_id, dates[::2]),
+            HistoricalStaffServiceDates(second_staff, dates[1::2]),
+        )
+        intent = HistoricalAttributionIntent(
+            case.case_no, ((case.staff_id, 15), (second_staff, 15)),
+            "逐日服務簽到紀錄", service_dates_by_staff=selected,
+        )
+        command = dict(
+            actor=ActorContext("synthetic"), reason="確認正式歷史服務日期",
+            key=IdempotencyKey("historical-schedule:confirm"), correlation=CorrelationId("historical-schedule"),
+        )
+        before = _snapshot(connection, case.case_no)
+        assert before[0:3] == ((), (), ())
+        assert before[3] == ({"assignment_id": case.assignment_id, "staff_id": case.staff_id,
+                              "amount_due_ntd": 72000},)
+
+        preview = workflow.preview_attribution(intent)
+        assert {item.staff_id: tuple(item.service_dates) for item in preview.formal_schedule.assignments} == {
+            item.staff_id: item.service_dates for item in selected
+        }
+        assert preview.comparison.payroll.total_payable.amount == 72000
+        assert _snapshot(connection, case.case_no) == before
+
+        duplicate = replace(intent, service_dates_by_staff=(selected[0], replace(selected[1], service_dates=dates[::2])))
+        with pytest.raises(ValueError, match="^historical_formal_schedule_duplicate_date$"):
+            workflow.preview_attribution(duplicate)
+        switched = replace(intent, service_dates_by_staff=(
+            replace(selected[0], service_dates=dates[1::2]), replace(selected[1], service_dates=dates[::2]),
+        ))
+        with pytest.raises(ValueError, match="^historical_attribution_preview_stale$"):
+            workflow.apply_attribution(switched, preview.fingerprint, **command)
+        assert _snapshot(connection, case.case_no) == before
+
+        # Fail at the real payroll write after the other owners have staged their data.
+        persist_payroll = repository_module.persist_payroll_terms_impact
+
+        def fail_after_payroll_write(cursor, payroll_command):
+            persist_payroll(cursor, payroll_command)
+            staged = _snapshot(connection, case.case_no)
+            assert len(staged[0]) == len(staged[1]) == 1
+            assert len(staged[2]) == 30
+            assert [row["amount_due_ntd"] for row in staged[3]] == [36000, 36000]
+            raise RuntimeError("synthetic failure after all historical schedule writes")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(repository_module, "persist_payroll_terms_impact", fail_after_payroll_write)
+            with pytest.raises(RuntimeError, match="^synthetic failure after all historical schedule writes$"):
+                workflow.apply_attribution(intent, preview.fingerprint, **command)
+        with pymysql.connect(**(_database_config_from_environment() | {
+            "database": connection.db.decode(), "cursorclass": pymysql.cursors.DictCursor, "autocommit": True,
+        })) as observer:
+            assert _snapshot(observer, case.case_no) == before
+
+        receipt = workflow.apply_attribution(intent, preview.fingerprint, **command)
+        assert receipt.resulting_historical_day_revision == 1
+        assert receipt.staff_obligation_amount_ntd == 72000
+        assert workflow.apply_attribution(intent, preview.fingerprint, **command).replayed
+
+        saved = workflow.query(case.case_no)
+        assert saved.lifecycle_status is OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED
+        assert saved.formal_schedule.current_dates == selected
+        legacy_ids = {item.staff_id: item.assignment_identity for item in saved.assignments}
+        assert legacy_ids[case.staff_id] == f"assignment:{case.assignment_id}"
+        plan = MySqlAssignmentPlanRepository(connection).load_for_query(case.case_no).assignment_plan
+        formal_ids = {item.staff_id: item.assignment_id for item in plan.effective_assignments}
+        assert len(plan.effective_assignments) == 2
+        assert {item.staff_id: item.official_service_dates for item in plan.effective_assignments} == {
+            item.staff_id: item.service_dates for item in selected
+        }
+        assert all(f"assignment:{assignment_id}" != legacy_ids[staff_id] for staff_id, assignment_id in formal_ids.items())
+        schedule_query = MySqlMultiCaregiverScheduleQueryRepository(connection)
+        assert {item.id for item in schedule_query.list_case_assignments(case.case_no)} == set(formal_ids.values())
+        assert [item.id for item in schedule_query.list_staff_assignments(case.staff_id)] == [formal_ids[case.staff_id]]
+        assert schedule_query.get_assignment_schedule(case.assignment_id).assignment.id == case.assignment_id
+
+        schedules, revisions, days, payables, notifications = _snapshot(connection, case.case_no)
+        assert len(schedules) == 1
+        assert revisions == ({"revision": 1, "service_days": 30},)
+        assert len(days) == 30 and all(not row["is_double_pay"] for row in days)
+        assert {row["staff_id"]: (f"assignment:{row['assignment_id']}", row["amount_due_ntd"]) for row in payables} == {
+            staff_id: (legacy_id, 36000) for staff_id, legacy_id in legacy_ids.items()
+        }
+        assert notifications == ()
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT new_assignment_id,old_assignment_identity FROM scheduling_rebuild_lineage "
+                           "WHERE new_generation_id=%s", (schedules[0]["generation_id"],))
+            assert {(row["new_assignment_id"], row["old_assignment_identity"]) for row in cursor.fetchall()} == {
+                (assignment_id, legacy_ids[staff_id]) for staff_id, assignment_id in formal_ids.items()
+            }
+
+        updated = workflow.preview_attribution(switched)
+        workflow.apply_attribution(switched, updated.fingerprint, **(command | {
+            "key": IdempotencyKey("historical-schedule:adjust"),
+        }))
+        assert workflow.query(case.case_no).formal_schedule.current_dates == switched.service_dates_by_staff
+        replacements, _, current_days, current_payables, notification_rows = _snapshot(connection, case.case_no)
+        assert len(replacements) == 2
+        assert {row["assignment_id"] for row in current_days}.isdisjoint(formal_ids.values())
+        assert current_payables == payables
+        assert notification_rows == ()
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT status, effective_marker FROM scheduling_generations WHERE id=%s",
+                           (schedules[0]["generation_id"],))
+            assert cursor.fetchone() == {"status": "cancelled", "effective_marker": None}

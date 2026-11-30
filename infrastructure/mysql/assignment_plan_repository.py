@@ -16,6 +16,7 @@ from dataclasses import replace
 import json
 from typing import Any
 
+from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.scheduling.assignment_plan import (
     AssignmentPlanFacts,
     AssignmentPlanIntent,
@@ -182,6 +183,10 @@ class MySqlAssignmentPlanRepository:
             generation = _select_generation(cursor, aggregate, lock=False)
             rows = select_current_assignments(cursor, case_no, generation["id"] if generation else None)
             dates = _service_dates_by_assignment(_select_schedules(cursor, generation, lock=False))
+            if dates and order.get("status") in {
+                OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED, OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
+            }:
+                rows = tuple(row for row in rows if int(row["id"]) in dates)
             cursor.execute("SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s", (case_no,))
             finance = cursor.fetchone()
             cursor.execute("SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s", (case_no,))
