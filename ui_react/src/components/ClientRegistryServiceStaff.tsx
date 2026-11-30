@@ -91,7 +91,7 @@ export function ClientRegistryServiceStaff({ caseNo, revision, disabled, onCommi
       <a aria-disabled={disabled || undefined} onClick={event => {
         if (disabled) { event.preventDefault(); return; }
         if (onOpenServiceArrangement) { event.preventDefault(); onOpenServiceArrangement(false); }
-      }} href={`#order-workbench-v2?case=${encodeURIComponent(caseNo)}&work=service&from=clients`}>更正月嫂與服務天數</a>
+      }} href={`#order-workbench-v2?case=${encodeURIComponent(caseNo)}&work=service&from=clients`}>更正排班與薪資</a>
     )}
     {historicalOrder === false && <><section className="registry-start-correction" aria-label="實際開始日更正">
       {!correctingStart && <button type="button" disabled={disabled || candidateState.busy || loading} onClick={() => setCorrectingStart(true)}>更正實際開始日</button>}
