@@ -81,6 +81,7 @@ jobs:
           tests/domains/payroll/subsystems/payroll/integration/test_payroll_rebuild_workflow.py
           tests/domains/client-finance/subsystems/client-finance/modules/pricing-configuration/test_pricing_policy.py
           tests/domains/client-finance/subsystems/client-finance/modules/receipt-reconciliation/unit/test_difference_resolution.py
+          tests/domains/client-finance/subsystems/client-finance/modules/receipt-reconciliation/unit/test_subsidy_funded_settlement.py
           tests/domains/orders/subsystems/orders/modules/order-terms/contract/test_incomplete_order_terms.py
       - name: Verify isolated MySQL query to accounting API and read-only snapshots
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}

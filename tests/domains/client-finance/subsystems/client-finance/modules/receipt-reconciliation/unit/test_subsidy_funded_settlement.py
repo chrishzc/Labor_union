@@ -1,0 +1,119 @@
+from dataclasses import replace
+
+import pytest
+
+from domains.client_finance.subsidy_funded_settlement import (
+    CoverageFacts,
+    CoverageStatus,
+    CustomerCash,
+    GovernmentFunding,
+    InvalidatedCoverageSource,
+    PayoutAllocation,
+    ReceivableCoverageProof,
+    plan_subsidy_coverage_reversal,
+    plan_subsidy_funded_settlement,
+)
+
+
+PAYOUT = PayoutAllocation("A", "payout-link:10", 12_000)
+TARGET = ReceivableCoverageProof("A", PAYOUT.allocation_id, "receivable:30", "owner-proof:40", 12_000, 12_000)
+CASH = CustomerCash("A", ("receipt:20",), 36_000)
+GOVERNMENT = GovernmentFunding("A", "funded-member:50", 12_000)
+
+
+def split_facts(**overrides):
+    return replace(CoverageFacts(
+        "A", 48_000, 12_000, CASH, GOVERNMENT, staff_payouts=(PAYOUT,),
+        targets=(TARGET,), billing_basis="gross",
+    ), **overrides)
+
+
+def test_subsidy_credit_is_the_proven_receivable_portion_not_cash_or_nominal_price():
+    facts = split_facts()
+    # The source owner verified 11,985 bank cash plus 15 fees as 12,000 allocated.
+    first = plan_subsidy_funded_settlement(facts)
+    assert first.status == CoverageStatus.READY
+    credit, = first.credits
+    assert credit.payout_allocation_id == PAYOUT.allocation_id
+    assert credit.government_member_id == GOVERNMENT.member_id
+    assert credit.customer_receipt_ids == CASH.receipt_ids
+    assert credit.targets == (TARGET,)
+    assert facts.cash == CASH and facts.total_ntd == 48_000
+
+    larger = replace(TARGET, remaining_ntd=15_000)
+    adjusted, = plan_subsidy_funded_settlement(split_facts(targets=(larger,))).credits
+    assert adjusted.targets[0].covered_ntd == 12_000
+    assert adjusted.targets[0].remaining_ntd - adjusted.targets[0].covered_ntd == 3_000
+    assert adjusted.source_key == credit.source_key
+
+
+def test_subsidy_credit_waits_for_last_formal_source_in_either_order_and_does_not_recredit():
+    for overrides in ({"staff_payouts": ()}, {"cash": None}, {"government": None}):
+        assert plan_subsidy_funded_settlement(split_facts(**overrides)).status == CoverageStatus.PENDING
+    facts = split_facts()
+    credit, = plan_subsidy_funded_settlement(facts).credits
+    later = plan_subsidy_funded_settlement(replace(facts, applied=(credit,), targets=()))
+    assert later.status == CoverageStatus.READY and later.credits == ()
+
+
+def test_subsidy_credit_does_not_reopen_or_recredit_a_net_bill_or_existing_customer_refund():
+    net = plan_subsidy_funded_settlement(split_facts(billing_basis="net", targets=()))
+    assert net.status == CoverageStatus.NO_COVERAGE_REQUIRED and not net.credits
+    refund = plan_subsidy_funded_settlement(split_facts(
+        cash=replace(CASH, amount_ntd=48_000), staff_payouts=(), customer_refunds=(PAYOUT,),
+    ))
+    assert refund.status == CoverageStatus.RETAIN_EXISTING_REFUND and not refund.credits
+
+
+@pytest.mark.parametrize("overrides,reason", [
+    ({"cash": replace(CASH, amount_ntd=35_000)}, "subsidy_recipient_mismatch"),
+    ({"cash": replace(CASH, amount_ntd=48_000)}, "subsidy_recipient_mismatch"),
+    ({"staff_payouts": (), "customer_refunds": (PAYOUT,)}, "subsidy_recipient_mismatch"),
+    ({"customer_refunds": (PAYOUT,)}, "subsidy_evidence_conflict"),
+    ({"conflicting_evidence": True}, "subsidy_evidence_conflict"),
+    ({"staff_payouts": (replace(PAYOUT, allocated_ntd=10_000),)}, "subsidy_payout_amount_mismatch"),
+    ({"staff_payouts": (replace(PAYOUT, case_no="B"),)}, "subsidy_payout_unverified"),
+    ({"government": replace(GOVERNMENT, amount_ntd=10_000)}, "government_funding_unverified"),
+    ({"targets": ()}, "receivable_coverage_unverified"),
+    ({"targets": (replace(TARGET, case_no="B"),)}, "receivable_coverage_unverified"),
+    ({"targets": (replace(TARGET, evidence_id=""),)}, "receivable_coverage_unverified"),
+    ({"billing_basis": None}, "receivable_basis_unverified"),
+    ({"targets": (replace(TARGET, covered_ntd=9_000),)}, "receivable_coverage_unverified"),
+])
+def test_subsidy_credit_fails_closed_when_owner_evidence_does_not_match(overrides, reason):
+    plan = plan_subsidy_funded_settlement(split_facts(**overrides))
+    assert plan.status == CoverageStatus.PENDING
+    assert plan.reason == reason
+    assert plan.credits == ()
+
+
+def test_subsidy_credit_uses_original_allocations_and_jointly_caps_one_receivable():
+    first = replace(PAYOUT, allocated_ntd=5_000)
+    second = replace(PAYOUT, allocation_id="payout-link:11", allocated_ntd=7_000)
+    part1 = replace(TARGET, covered_ntd=5_000)
+    part2 = replace(TARGET, payout_allocation_id=second.allocation_id, covered_ntd=7_000)
+    result = plan_subsidy_funded_settlement(split_facts(
+        staff_payouts=(second, first), targets=(part2, part1),
+    ))
+    assert [credit.targets for credit in result.credits] == [(part1,), (part2,)]
+    capped = plan_subsidy_funded_settlement(split_facts(
+        staff_payouts=(second, first), targets=(replace(part1, remaining_ntd=11_000),
+                                                replace(part2, remaining_ntd=11_000)),
+    ))
+    assert capped.status == CoverageStatus.PENDING and capped.credits == ()
+
+
+def test_subsidy_coverage_reversal_only_compensates_the_original_proven_non_cash_portion():
+    credit, = plan_subsidy_funded_settlement(split_facts()).credits
+    for kind, identity in (
+        ("staff_payout", PAYOUT.allocation_id),
+        ("government_funding", GOVERNMENT.member_id),
+        ("customer_cash", CASH.receipt_ids[0]),
+    ):
+        invalidation = InvalidatedCoverageSource("A", kind, identity)
+        result = plan_subsidy_coverage_reversal(credit, invalidation)
+        assert result is not None
+        assert result.original.targets == credit.targets
+        assert result.source_key == f"{credit.source_key}:reverse"
+    assert plan_subsidy_coverage_reversal(credit, InvalidatedCoverageSource("B", "staff_payout", PAYOUT.allocation_id)) is None
+    assert plan_subsidy_coverage_reversal(credit, InvalidatedCoverageSource("A", "staff_payout", CASH.receipt_ids[0])) is None
