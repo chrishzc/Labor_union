@@ -352,8 +352,10 @@ def _query_view(facts):
 
 
 def _preview_view(candidate):
+    facts = _query_view(candidate.facts)
+    facts.setdefault("accounting_pending", [])
     return {
-        "facts": _query_view(candidate.facts),
+        "facts": facts,
         "total_actual_service_days": candidate.service_days.total_actual_service_days,
         "total_actual_service_hours": str(candidate.service_days.total_actual_service_hours),
         "historical_floor_fee_ntd": candidate.service_days.historical_floor_fee_ntd,
