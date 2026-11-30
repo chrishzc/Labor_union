@@ -398,6 +398,7 @@ DEFAULT_RELEASE_MANIFESTS = (
     "labor_union_2026_11_24_staff_web_feedback_v1.json",
     "labor_union_2026_11_26_shared_line_faq_v1.json",
     "labor_union_2026_11_27_faq_permanent_delete_guard_v1.json",
+    "labor_union_2026_11_30_beclass_bound_case_lookup_v1.json",
 )
 _STAFF_WEB_PROFILE_ARTIFACT = "1083_staff_web_profile.sql"
 _STAFF_WEB_FILE_MANAGEMENT_ARTIFACT = "1085_staff_web_file_management.sql"
@@ -6867,6 +6868,10 @@ def _canonical_artifact_descriptor(part_name: str) -> dict[str, Any]:
         descriptor["indexes"].update(_buffer_advisory_indexes())
     if part_name == "1068_scheduling_shift_occupancy_indexes.sql":
         descriptor["indexes"].update(_scheduling_shift_indexes())
+    if part_name == "1089_beclass_bound_case_lookup.sql":
+        descriptor["indexes"][("beclass_records", "idx_beclass_bound_case")] = {
+            "non_unique": 1, "columns": ("bound_case_no",),
+        }
     if part_name == "1073_client_beclass_query_case_uniqueness.sql":
         descriptor["indexes"][("beclass_records", "uq_beclass_query_case")] = {
             "non_unique": 0, "columns": ("query_no", "bound_case_no"),

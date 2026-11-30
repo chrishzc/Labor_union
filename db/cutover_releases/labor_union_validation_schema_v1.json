@@ -1,6 +1,6 @@
 {
   "contract": "labor-union-validation-schema/v1",
-  "release_id": "labor-union-validation-schema-faq-permanent-delete-guard-v1",
+  "release_id": "labor-union-validation-schema-beclass-bound-case-lookup-v1",
   "purpose": "Rebuild an isolated lu_test_* schema from version-controlled artifacts only.",
   "base_schema": {
     "path": "db/schema.sql",
@@ -8,13 +8,13 @@
   },
   "schema_parts": {
     "selection": "schema_assembly_active_bootstrap",
-    "expected_count": 211,
-    "ordered_digest_sha256": "f28bd518f9047c1bcaacc90c5e611c45f4f1db320c34fc0b5db6ff8f30e77b1e",
-    "terminal_artifact": "1088_faq_permanent_delete_guard.sql"
+    "expected_count": 212,
+    "ordered_digest_sha256": "ec80814a4650855bde2f385be6f6268d5afdedf95c009477c846fcee4a0ef446",
+    "terminal_artifact": "1089_beclass_bound_case_lookup.sql"
   },
   "schema_assembly": {
     "path": "db/schema_assembly/labor_union_fresh_schema_v1.json",
-    "sha256": "81e308a2decee8bd5f4404e67c674cc432ca32614cf88ee8a7fe2d7bd582b8e6"
+    "sha256": "93263764e4d07492714cad4dbf9d93852a2e9be97cc83fc69d80ce25c9bca6f3"
   },
   "full_release": {
     "path": "scratch/validation-schema/labor_union_validation_schema.sql",

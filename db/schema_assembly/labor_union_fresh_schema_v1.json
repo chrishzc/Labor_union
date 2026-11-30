@@ -5,7 +5,7 @@
     "path": "db/schema.sql",
     "sha256": "b9cd84ae5a09a46949b5d4c131659f7f114480306f94e0af1246833d021b1bfb"
   },
-  "active_artifacts_sha256": "f28bd518f9047c1bcaacc90c5e611c45f4f1db320c34fc0b5db6ff8f30e77b1e",
+  "active_artifacts_sha256": "ec80814a4650855bde2f385be6f6268d5afdedf95c009477c846fcee4a0ef446",
   "active_bootstrap": [
     "db/schema_parts/202_scheduling_staff_leave_intake.sql",
     "db/schema_parts/20_staff_monthly_settlements.sql",
@@ -217,7 +217,8 @@
     "db/schema_parts/1085_staff_web_file_management.sql",
     "db/schema_parts/1086_staff_web_feedback.sql",
     "db/schema_parts/1087_shared_line_faq.sql",
-    "db/schema_parts/1088_faq_permanent_delete_guard.sql"
+    "db/schema_parts/1088_faq_permanent_delete_guard.sql",
+    "db/schema_parts/1089_beclass_bound_case_lookup.sql"
   ],
   "classifications": {
     "db/schema_parts/1012_service_before_replacement.sql": "migration-only",
@@ -260,7 +261,8 @@
     "db/schema_parts/1064_accounting_difference_resolution.sql": "migration-only",
     "db/schema_parts/1065_historical_order_reused_pairing_check.sql": "migration-only",
     "db/schema_parts/1066_finance_case_arrangements.sql": "migration-only",
-    "db/schema_parts/1067_finance_case_subsidy_plans.sql": "migration-only"
+    "db/schema_parts/1067_finance_case_subsidy_plans.sql": "migration-only",
+    "db/schema_parts/1089_beclass_bound_case_lookup.sql": "active-bootstrap"
   },
   "retirement_contracts": {
     "db/schema_parts/1012_service_before_replacement.sql": {

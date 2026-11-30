@@ -1,0 +1,22 @@
+{
+  "contract": "migration-owned-object-descriptors/v1",
+  "release_id": "labor-union-beclass-bound-case-lookup-2026-11-30-v1",
+  "descriptors": {
+    "1089_beclass_bound_case_lookup.sql": {
+      "tables": {},
+      "parent_columns": {},
+      "indexes": {
+        "beclass_records.idx_beclass_bound_case": {
+          "non_unique": 1,
+          "columns": [
+            "bound_case_no"
+          ]
+        }
+      },
+      "foreign_keys": {},
+      "checks": {},
+      "triggers": [],
+      "views": {}
+    }
+  }
+}

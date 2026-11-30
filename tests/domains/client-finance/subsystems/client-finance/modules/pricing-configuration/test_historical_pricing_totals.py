@@ -59,8 +59,14 @@ class _Cursor:
         if self.connection.error:
             raise self.connection.error
         if self.connection.single is None:
-            self.rows = (self.connection.rows if len(self.connection.statements) == 1
-                         else self.connection.births)
+            if len(self.connection.statements) == 1:
+                self.rows = self.connection.rows
+            else:
+                self.rows = []
+                for case_no in params:
+                    sources = [row for row in self.connection.births if row['case_no'] == case_no]
+                    self.rows.append({'case_no': case_no, 'source_count': min(len(sources), 2),
+                                      **(sources[0] if len(sources) == 1 else {})})
             return
         row = self.connection.single
         if 'FROM orders o JOIN clients ON clients.case_no=o.case_no' in sql:

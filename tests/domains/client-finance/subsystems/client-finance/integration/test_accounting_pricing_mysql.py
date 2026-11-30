@@ -3448,3 +3448,217 @@ def test_holiday_current_pricing_freeze_batch_100_empty_invalid_and_historical_a
             query_current_case_pricing_freezes(unavailable, (cases[0],))
     finally:
         connection.close()
+
+
+def _birth_plan_metrics(line):
+    import re
+    match = re.search(r'actual time=[^)]* rows=([0-9.e+-]+) loops=([0-9]+)', line)
+    assert match, line
+    return float(match[1]), int(match[2])
+
+
+def _birth_read_counters(cursor):
+    cursor.execute("SHOW SESSION STATUS WHERE Variable_name IN ('Handler_read_key','Handler_read_next','Handler_read_rnd_next')")
+    return {row['Variable_name']: int(row['Value']) for row in cursor.fetchall()}
+
+
+def _birth_explain_evidence(connection, sql, params, label):
+    with connection.cursor() as cursor:
+        before = _birth_read_counters(cursor)
+        cursor.execute(sql, params)
+        cursor.fetchall()
+        after = _birth_read_counters(cursor)
+        cursor.execute('EXPLAIN ANALYZE ' + sql, params)
+        plan = '\n'.join(str(next(iter(row.values()))) for row in cursor.fetchall())
+    evidence = {'label': label, 'sql': sql, 'params': params, 'plan': plan,
+                'handler_reads': {key: after[key] - before[key] for key in before}}
+    directory = Path('scratch/historical-birth-lookup')
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / (label + '.json')).write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding='utf-8')
+    print('\nBIRTH_LOOKUP_EVIDENCE ' + json.dumps(evidence, ensure_ascii=False))
+    return plan
+
+
+def _assert_birth_work_ceiling(plan, source_count):
+    lines = plan.splitlines()
+    lookup = [line for line in lines if 'Covering index lookup on source_record using idx_beclass_bound_case' in line]
+    assert len(lookup) == 1, plan
+    index = lines.index(lookup[0])
+    assert 'Limit: 2 row(s)' in lines[index - 1], plan
+    rows, loops = _birth_plan_metrics(lookup[0])
+    assert rows == min(source_count, 2) and loops == 1, plan
+    assert not any(word in plan.lower() for word in ('sort:', 'window aggregate', 'table scan on source_record')), plan
+    for alias in ('payload_record', 'payload_correction'):
+        reads = [line for line in lines if f'index lookup on {alias} using PRIMARY' in line]
+        assert len(reads) == 1, plan
+        if source_count == 1:
+            payload_rows, payload_loops = _birth_plan_metrics(reads[0])
+            assert payload_rows == 1 and payload_loops == 1, plan
+        else:
+            assert '(never executed)' in reads[0], plan
+
+
+@pytest.mark.parametrize('same_case_count', [2, 4096], ids=['exactly-two', 'many-same-case'])
+def test_historical_accounting_birth_lookup_limits_index_input_and_unique_payload_mysql(database, same_case_count):
+    """Bound actual ID work and payload reads, not just round trips or returned rows."""
+    from infrastructure.mysql import pricing_configuration_repository as repository
+
+    prefix = 'birth-bound-' + uuid4().hex[:8]
+    cases = {name: prefix + '-' + name for name in ('ambiguous', 'corrected', 'empty')}
+    connection = mysql_adapter.get_connection()
+    try:
+        # Noise precedes the target IDs and includes many distinct, nullable provenance keys.
+        with connection.cursor() as cursor:
+            payload = json.dumps({'特殊計費:胎數': '雙胞胎', 'synthetic_padding': 'n' * 4096})
+            cursor.executemany(
+                "INSERT INTO beclass_records(bound_case_no,query_no,record_origin,survey_details) "
+                "VALUES(%s,%s,'admin_manual',%s)",
+                [(prefix + '-noise-' + str(i % 128), None if i % 2 else i, payload) for i in range(2048)])
+        connection.commit()
+        for case_no in cases.values():
+            seed_historical_accounting_case(case_no, '一般市民', 80, None)
+        with connection.cursor() as cursor:
+            bound = policy()
+            bound['identities'][0]['client']['excess'] = 400
+            bound['twins_client']['excess'] = 420
+            cursor.execute("INSERT INTO accounting_pricing_policies(effective_on,policy_json,actor,reason,created_at_utc) "
+                           "VALUES('1990-01-01',%s,'synthetic','bounded birth work',UTC_TIMESTAMP(6))", (json.dumps(bound),))
+            policy_id = cursor.lastrowid
+            for case_no in cases.values():
+                cursor.execute('UPDATE orders SET pricing_policy_id=%s,floor_fee=100 WHERE case_no=%s', (policy_id, case_no))
+            cursor.executemany(
+                "INSERT INTO beclass_records(bound_case_no,record_origin,survey_details) VALUES(%s,'admin_manual',%s)",
+                [(cases['ambiguous'], payload)] * (same_case_count - 1))
+            # Retain its source row under another case, so the zero-source case has no match.
+            cursor.execute('UPDATE beclass_records SET bound_case_no=%s WHERE bound_case_no=%s',
+                           (prefix + '-outside', cases['empty']))
+            cursor.execute("INSERT INTO beclass_record_correction_states(beclass_record_id,aggregate_version,effective_values_json,updated_by) "
+                           "SELECT id,1,%s,'synthetic' FROM beclass_records WHERE bound_case_no IN (%s,%s)",
+                           (json.dumps({'multi_birth_count': '雙胞胎', 'synthetic_padding': 'c' * 4096}),
+                            cases['corrected'], cases['ambiguous']))
+            cursor.execute('SELECT VERSION() AS version,@@optimizer_switch AS optimizer_switch')
+            version = cursor.fetchone()
+            cursor.execute('SHOW INDEX FROM beclass_records')
+            indexes = cursor.fetchall()
+            metadata = {'version': version, 'indexes': indexes}
+            for table in ('beclass_records', 'beclass_record_correction_states'):
+                cursor.execute(f'SHOW CREATE TABLE {table}')
+                metadata[table] = cursor.fetchone()
+        connection.commit()
+        print('\nBIRTH_LOOKUP_METADATA ' + json.dumps(metadata, default=str, ensure_ascii=False))
+        before = _historical_total_snapshot(connection)
+        expected = {'ambiguous': None, 'corrected': 34900, 'empty': 28100}
+        for name, case_no in cases.items():
+            assert repository.query_case_pricing_total(connection, case_no) == expected[name]
+        counted = _HistoricalTotalReadConnection(connection)
+        result = repository.query_historical_case_pricing_totals(counted, tuple(cases.values()))
+        assert len(counted.statements) == 2
+        assert {name: result[case_no].total_ntd for name, case_no in cases.items()} == expected
+        assert all(row.status == 'historical' for row in result.values())
+        birth_sql, birth_params = counted.statements[-1]
+        _birth_explain_evidence(connection, birth_sql, birth_params, f'mixed-{same_case_count}')
+        for name, count in (('ambiguous', same_case_count), ('corrected', 1), ('empty', 0)):
+            single = _HistoricalTotalReadConnection(connection)
+            repository.query_historical_case_pricing_totals(single, (cases[name],))
+            sql, params = single.statements[-1]
+            plan = _birth_explain_evidence(connection, sql, params, f'{name}-{same_case_count}')
+            _assert_birth_work_ceiling(plan, count)
+        # Query-only baseline from aebe3a95, on the SAME indexed CI schema/data.
+        baseline = (
+            'SELECT case_no,survey_details,effective_values_json FROM ('
+            'SELECT b.bound_case_no AS case_no,b.survey_details,s.effective_values_json,'
+            'ROW_NUMBER() OVER (PARTITION BY b.bound_case_no ORDER BY b.id) AS birth_rank '
+            'FROM beclass_records b LEFT JOIN beclass_record_correction_states s '
+            'ON s.beclass_record_id=b.id WHERE b.bound_case_no IN (%s)'
+            ') births WHERE birth_rank<=2 ORDER BY case_no,birth_rank'
+        )
+        plan = _birth_explain_evidence(connection, baseline, (cases['ambiguous'],), f'baseline-{same_case_count}')
+        if same_case_count > 2:
+            source_lines = [line for line in plan.splitlines() if ' on b using ' in line]
+            assert source_lines and any(_birth_plan_metrics(line)[0] >= same_case_count for line in source_lines), plan
+        assert _historical_total_snapshot(connection) == before
+    finally:
+        connection.close()
+
+
+def test_historical_accounting_birth_lookup_fresh_and_preserved_migration_rerun_mysql(database, tmp_path, monkeypatch):
+    """Official preserved runner: read-only source → dump → candidate → apply → verify."""
+    from secrets import token_hex
+    from scripts import migrate_preserved_database_additive_schema as migration
+    from shared_kernel.migration_release import load_migration_release_manifest
+
+    container = os.environ['BIRTH_LOOKUP_MYSQL_CONTAINER']
+    settings = mysql_adapter._database_config_from_environment()
+    assert settings['host'] == '127.0.0.1' and settings['port'] == 3307
+    run_id = token_hex(6)
+    source, candidate = (f'lu_test_birth_{kind}_{run_id}' for kind in ('source', 'candidate'))
+    admin = migration.DatabaseConfig(settings['host'], settings['port'], settings['user'], settings['password'])
+    root = Path(__file__).resolve().parents[6]
+    manifest = root / 'db/migration_releases/labor_union_2026_11_30_beclass_bound_case_lookup_v1.json'
+    artifact = '1089_beclass_bound_case_lookup.sql'
+    reader = migration.DatabaseConfig(settings['host'], settings['port'], f'birth_ro_{run_id}', token_hex(20))
+    created = False
+    try:
+        bootstrap(Namespace(**{key: settings[key] for key in ('host','port','user','password')},
+                            database=source, confirm_database=source, max_schema_part=1088))
+        created = True
+        with admin.connect(source) as connection, connection.cursor() as cursor:
+            cursor.execute("INSERT INTO beclass_records(bound_case_no,record_origin,survey_details) "
+                           "VALUES('synthetic-index-upgrade','admin_manual',%s)",
+                           (json.dumps({'特殊計費:胎數': '單胞胎'}),))
+            cursor.execute("INSERT INTO beclass_record_correction_states(beclass_record_id,aggregate_version,effective_values_json,updated_by) "
+                           "VALUES(%s,1,%s,'synthetic')", (cursor.lastrowid, json.dumps({'multi_birth_count': '雙胞胎'})))
+            cursor.execute('CREATE USER %s@%s IDENTIFIED BY %s', (reader.user, '%', reader.password))
+            cursor.execute(f'GRANT SELECT,SHOW VIEW,TRIGGER,EVENT ON `{source}`.* TO %s@%s', (reader.user, '%'))
+            cursor.execute('GRANT SHOW_ROUTINE ON *.* TO %s@%s', (reader.user, '%'))
+        config = migration.SeparateDatabaseConfig(
+            migration.DatabaseDescriptor('source-read', source, reader),
+            migration.DatabaseDescriptor('candidate-write', candidate, admin))
+        for name in ('RELEASE_MANIFEST','SCHEMA_PARTS','OWNED_OBJECTS','MANIFEST_DRIVEN_RELEASE'):
+            monkeypatch.setattr(migration, name, getattr(migration, name))
+        migration.configure_release_manifests((manifest,))
+        canonical = migration._canonical_artifact_descriptor(artifact)
+        released = load_migration_release_manifest(manifest, root).owned_object_descriptors(root)[artifact]
+        assert released['indexes'] == canonical['indexes']
+        assert not released['tables'] and not released['parent_columns']
+        fresh = migration._schema_snapshot(admin, database)
+        assert migration.local_additive_descriptor_state(fresh, canonical, artifact) == 'exact'
+        before = migration._schema_snapshot(config, source)
+        assert migration.local_additive_descriptor_state(before, canonical, artifact) == 'absent'
+        rows = migration._table_evidence(config, source)
+        plan_path, dump_path, backup_path, operation = (tmp_path / name for name in ('plan.json','source.sql','backup.json','operation.json'))
+        plan = migration.build_plan(config, source, candidate)
+        assert plan['status'] == 'ready'
+        migration.write_receipt(plan_path, plan)
+        migration.create_source_dump(reader, source, dump_path, backup_path, mysql_container=container)
+        migration.restore_candidate(config, source, candidate, dump_path, backup_path, operation, mysql_container=container)
+        migration.apply_schema(config, source, candidate, plan_path, operation, mysql_container=container)
+        assert migration.verify_candidate(config, source, candidate, operation)['status'] == 'verified'
+        first = migration.read_receipt(operation)
+        applied = [step for step in first['schema_steps'] if step['part'] == artifact and step['status'] == 'applied']
+        assert len(applied) == 1
+        migration.apply_schema(config, source, candidate, plan_path, operation, mysql_container=container)
+        assert migration.verify_candidate(config, source, candidate, operation)['status'] == 'verified'
+        assert migration.read_receipt(operation)['schema_steps'] == first['schema_steps']
+        after = migration._schema_snapshot(config, candidate)
+        assert migration.local_additive_descriptor_state(after, canonical, artifact) == 'exact'
+        key = lambda row: row['table_name'] == 'beclass_records' and row['index_name'] == 'idx_beclass_bound_case'
+        assert [row for row in fresh['indexes'] if key(row)] == [row for row in after['indexes'] if key(row)]
+        assert migration._schema_snapshot(config, source)['sha256'] == before['sha256']
+        assert migration._table_evidence(config, source) == rows
+        assert migration._table_evidence(config, candidate) == rows
+        evidence = {'plan': plan, 'operation': migration.read_receipt(operation),
+                    'fresh_index': [row for row in fresh['indexes'] if key(row)],
+                    'upgraded_index': [row for row in after['indexes'] if key(row)],
+                    'source_unchanged': True, 'candidate_rows_unchanged': True, 'rerun': 'verified'}
+        directory = Path('scratch/historical-birth-lookup')
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / 'migration.json').write_text(json.dumps(evidence, ensure_ascii=False, default=str, indent=2), encoding='utf-8')
+        print('\nBIRTH_MIGRATION_EVIDENCE ' + json.dumps(evidence, default=str, ensure_ascii=False))
+    finally:
+        if created:
+            with admin.connect() as connection, connection.cursor() as cursor:
+                for name in (candidate, source):
+                    assert name.startswith('lu_test_birth_')
+                    cursor.execute(f'DROP DATABASE IF EXISTS `{name}`')
+                cursor.execute('DROP USER IF EXISTS %s@%s', (reader.user, '%'))

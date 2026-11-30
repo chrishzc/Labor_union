@@ -375,27 +375,34 @@ def query_historical_case_pricing_totals(
     if policies:
         from infrastructure.mysql.case_architecture_bootstrap_repository import _effective_multi_birth_count
 
-        birth_placeholders = ','.join('%s' for _ in policies)
+        # LATERAL is available since MySQL 8.0.14 (project minimum: 8.0.16).
+        requested_births = ' UNION ALL '.join(
+            'SELECT CONVERT(%s USING utf8mb4) COLLATE utf8mb4_unicode_ci AS case_no' for _ in policies
+        )
         with connection.cursor() as cursor:
             cursor.execute(
-                'SELECT case_no,survey_details,effective_values_json FROM ('
-                'SELECT b.bound_case_no AS case_no,b.survey_details,s.effective_values_json,'
-                'ROW_NUMBER() OVER (PARTITION BY b.bound_case_no ORDER BY b.id) AS birth_rank '
-                'FROM beclass_records b LEFT JOIN beclass_record_correction_states s '
-                'ON s.beclass_record_id=b.id '
-                f'WHERE b.bound_case_no IN ({birth_placeholders})'
-                ') births WHERE birth_rank<=2 ORDER BY case_no,birth_rank',
+                'SELECT requested.case_no,source.source_count,'
+                'payload.survey_details,payload.effective_values_json '
+                f'FROM ({requested_births}) requested '
+                'JOIN LATERAL ('
+                'SELECT COUNT(*) AS source_count,MIN(limited.id) AS source_id FROM ('
+                'SELECT source_record.id FROM beclass_records source_record FORCE INDEX (idx_beclass_bound_case) '
+                'WHERE source_record.bound_case_no=requested.case_no ORDER BY source_record.id LIMIT 2'
+                ') limited) source ON TRUE '
+                'LEFT JOIN LATERAL ('
+                'SELECT payload_record.survey_details,payload_correction.effective_values_json FROM beclass_records payload_record '
+                'LEFT JOIN beclass_record_correction_states payload_correction ON payload_correction.beclass_record_id=payload_record.id '
+                'WHERE source.source_count=1 AND payload_record.id=source.source_id LIMIT 1'
+                ') payload ON TRUE',
                 tuple(policies),
             )
-            births: dict[str, list[Mapping[str, Any]]] = {}
-            for birth in cursor.fetchall():
-                births.setdefault(str(birth['case_no']), []).append(birth)
+            births = {str(birth['case_no']): birth for birth in cursor.fetchall()}
         for case_no, policy in policies.items():
-            case_births = births.get(case_no, [])
-            if len(case_births) > 1:
+            birth = births[case_no]
+            if int(birth['source_count']) > 1:
                 continue
             try:
-                twins = bool(case_births and _effective_multi_birth_count(case_births[0]) == '雙胞胎')
+                twins = bool(birth['source_count'] and _effective_multi_birth_count(birth) == '雙胞胎')
                 row = by_case[case_no]
                 pricing = policy.for_case(str(row['client_identity_status']), twins=twins)
                 result[case_no] = HistoricalCasePricingTotal(
