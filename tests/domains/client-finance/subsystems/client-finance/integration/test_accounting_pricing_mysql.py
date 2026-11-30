@@ -4459,7 +4459,7 @@ def _seed_current_financial_generation(
         'status,effective_marker,created_by,change_reason,cancelled_at) '
         "VALUES(%s,%s,%s,%s,%s,'synthetic','financial day parity',%s)",
         (case_no, number, number, 'effective' if effective else 'cancelled',
-         1 if effective else None, None if effective else datetime(2040, 1, 1)),
+         1 if effective else None, None if effective else datetime(2037, 1, 1)),
     )
     generation = int(cursor.lastrowid)
     assignments = []
@@ -4543,7 +4543,8 @@ def _current_financial_snapshot(connection: Any) -> dict[str, object]:
                       'confirmed_service_date_versions', 'confirmed_service_date_days'):
             cursor.execute('SELECT * FROM ' + table + ' ORDER BY ' + (
                 'case_no' if table in ('orders', 'scheduling_aggregates') else
-                'holiday_date' if table == 'holidays' else 'id'))
+                'holiday_date' if table == 'holidays' else
+                'confirmed_version_id,ordinal' if table == 'confirmed_service_date_days' else 'id'))
             result[table] = cursor.fetchall()
         return result
 

@@ -263,7 +263,7 @@ def load_client_pricing_charge_days(cursor, order_row, *, lock: bool, allow_plan
 
     return _resolve_client_pricing_charge_days(
         order_row, generation, schedules, allow_planned=allow_planned,
-        committed_days=lambda: _committed_charge_days(cursor, case_no, lock),
+        committed_days=lambda: _contract_charge_days(cursor, case_no, schedules, lock),
         confirmed_dates=lambda: _select_confirmed_service_dates(cursor, case_no, lock)[1],
         holiday_excluded=lambda: is_holiday_pricing_excluded(cursor, order_row, lock=lock),
         financial_days=financial_days,
