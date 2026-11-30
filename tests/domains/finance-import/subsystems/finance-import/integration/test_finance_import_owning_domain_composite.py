@@ -87,11 +87,12 @@ class _VirtualAccountConnection:
         return self.cursor_instance
 
 
-def test_pending_payroll_backfill_uses_exact_case_and_recipient_without_bank_amount(monkeypatch):
+def test_pending_payroll_backfill_keeps_exact_bank_lock_scope_but_does_not_use_bank_amount(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
     import infrastructure.mysql.finance_import_owning_domain_composite as composite
+    from infrastructure.mysql.completed_payroll_backfill_repository import MySqlCompletedPayrollBackfillRepository
     import subsystems.finance_import.identity_maps as identity_maps
     import subsystems.finance_import.staging as staging
     import subsystems.payroll.historical_baseline_obligation_sync as payroll
@@ -106,6 +107,8 @@ def test_pending_payroll_backfill_uses_exact_case_and_recipient_without_bank_amo
 
     source = {"format_id": "sinopac", "direction": "outgoing", "memo": "synthetic"}
     connection = _VirtualAccountConnection((source, source, source, source))
+    finder = Mock(side_effect=[("CASE-7", "CASE-8"), ("CASE-9",), ()])
+    monkeypatch.setattr(MySqlCompletedPayrollBackfillRepository, "find_cases", finder)
     monkeypatch.setattr(identity_maps, "load_finance_identity_maps", Mock(return_value={}))
     monkeypatch.setattr(composite, "sinopac_memo_case_suffixes", Mock(return_value={"000007"}))
     monkeypatch.setattr(composite, "resolve_client_virtual_account_suffix",
@@ -115,7 +118,11 @@ def test_pending_payroll_backfill_uses_exact_case_and_recipient_without_bank_amo
         (("staff_salary", (7, 8)),),
         (("staff_salary", (7,)),),
     ]))
-    write = Mock(return_value=SimpleNamespace(created_assignment_ids=(31,)))
+    write = Mock(side_effect=[
+        SimpleNamespace(created_assignment_ids=(31,)),
+        SimpleNamespace(created_assignment_ids=()),
+        SimpleNamespace(created_assignment_ids=(33,)),
+    ])
     monkeypatch.setattr(payroll, "synchronize_missing_completed_payroll", write)
     posting = MySqlFinanceImportOwningDomainComposite(connection)
     request = PendingReconciliationRequest(IdempotencyKey("backfill:test"), ActorContext("test"), CorrelationId("test"))
@@ -128,10 +135,12 @@ def test_pending_payroll_backfill_uses_exact_case_and_recipient_without_bank_amo
         pending(4, staff_id=8),
     ))
 
-    assert count == 1
-    write.assert_called_once()
-    assert write.call_args.args == (connection, "CASE-7")
-    assert write.call_args.kwargs["staff_id"] == 7
+    assert count == 2
+    assert [call.args for call in write.call_args_list] == [(connection, f"CASE-{n}") for n in (7, 8, 9)]
+    assert all("staff_id" not in call.kwargs for call in write.call_args_list)
+    assert len({call.kwargs["key"] for call in write.call_args_list}) == 3
+    assert [call.args for call in finder.call_args_list] == [(None, None), ("CASE-8", None), ("CASE-9", None)]
+    assert posting._payroll_backfill_rows == {"finance-import-row:1", "finance-import-row:2"}
     assert all("amount" not in sql for sql, _ in connection.cursor_instance.executions)
 
 
