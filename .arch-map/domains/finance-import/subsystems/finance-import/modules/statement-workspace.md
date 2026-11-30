@@ -118,6 +118,7 @@
 - Client Finance 的 Apply 在同一外層交易重驗來源、案件、結算版本及既有收付，沿原收款與差額／退款 writer 保存可追溯的正式入款與待退款，回傳正式結果。以同一銀行流水與既有命令規則防重；同一操作鍵同內容回原收據，異內容回衝突。失敗不留下單邊紀錄。
 - 寫入定位：`FinanceImportCorrectionWorkflow.correct_and_post` 擁有外層交易；Client Finance 由 `client_service_end_receipt_preview.py` 核對歸屬及正式服務證據，再由 `client_service_end_receipt_writer.py` 寫原入款與待退款。現行 writer 重用超收退款投影 SQL，新增待退款的 `due_date` 寫 `NULL`；不把銀行交易日當退款到期日，也不據此宣稱出款配對已驗。既有出款核對仍只結清正式退款，不把這一路徑當退款出款。
 - 前端維持「核對交易」單一入口，預覽分列入款、服務應付、適用費用及待退款；確認後重讀原流水及案件帳務。後端驗匯入順序、重送及錯案拒絕；前端驗入款方向不變、待退款與已出款不混淆。業務計算先用替身測試，只對新增持久化行為補交易回滾與防重契約驗證。
+- **設計候選（非現行能力）**：歷史狀態更正的有效結果及 Client Finance 可核對的結算，依 [CF-SINOPAC-END-04／05](../../../../../requirements/04_Client_Finance_Domain.md#sinopac-late-receipt-refund) 接入原單筆路由；服務結束預檢不可把 typed 拒絕吞成一般無候選。已完成且來源未變的普通入款核對路徑不改。
 
 ## Verification
 - layout_status: `custom_current`
