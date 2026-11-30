@@ -243,12 +243,12 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
       {pending.preview.caregivers.map(item => <div key={item.staff_id}>
         <p>{staff.label(item.staff_id)} · {item.actual_service_days === null ? '服務天數待核對' : `${item.actual_service_days} 日`} · {pending.preview.accounting_pending.length > 0 ? '更正後應付試算' : '更正後應付'} {item.entitlement_ntd === null ? '待核對' : `NT$ ${item.entitlement_ntd.toLocaleString('zh-TW')}`}
            · 原應付 {item.previous_entitlement_ntd == null ? '待核對' : `NT$ ${item.previous_entitlement_ntd.toLocaleString('zh-TW')}`} · 差額 {item.delta_ntd == null ? '待核對' : `NT$ ${item.delta_ntd.toLocaleString('zh-TW')}`}</p>
-        {!pending.preview.paid_obligations.some(paid => paid.staff_id === item.staff_id) && <p>已付：待核對</p>}
+        {!pending.preview.paid_obligations.some(paid => paid.staff_id === item.staff_id) && <p>已付：待核對 · 待付：待核對 · 本次新增應追回：待核對</p>}
         {!pending.preview.funding.some(funding => funding.staff_id === item.staff_id) && <p>原核銷：待核對</p>}
       </div>)}
       {pending.preview.accounting_pending.includes('historical_attribution_actual_payout_evidence_missing') &&
         <p>服務天數可先儲存。原款項缺可核對的實付與核銷連結，補齊後請重新預覽帳務。</p>}
-      {pending.preview.paid_obligations.map((item, index) => <p key={index}>{staff.label(item.staff_id)} · 原實付 NT$ {item.paid_ntd.toLocaleString('zh-TW')} · 待付 NT$ {item.remaining_payable_ntd.toLocaleString('zh-TW')} · 新增追償 NT$ {item.new_recovery_ntd.toLocaleString('zh-TW')}</p>)}
+      {pending.preview.paid_obligations.map((item, index) => <p key={index}>{staff.label(item.staff_id)} · 已付 NT$ {item.paid_ntd.toLocaleString('zh-TW')} · 待付 NT$ {item.remaining_payable_ntd.toLocaleString('zh-TW')} · 本次新增應追回 NT$ {item.new_recovery_ntd.toLocaleString('zh-TW')}</p>)}
       {pending.preview.reopen_accounting && <p>確認後由原帳務流程承接差額，保留原服務完工紀錄。</p>}
       {pending.preview.manual_amounts.map((item, index) => <p key={index}>{staff.label(item.staff_id)} · 原人工金額 NT$ {item.manual_ntd.toLocaleString('zh-TW')} · 原系統計算 NT$ {item.previous_calculated_ntd.toLocaleString('zh-TW')}</p>)}
       {pending.preview.funding.map(item => <p key={`${item.staff_id}:${item.funding_kind}`}>{staff.label(item.staff_id)} · {item.funding_kind === 'client' ? '自備款' : '補助款'} · 應付 NT$ {item.entitlement_ntd.toLocaleString('zh-TW')} · 原核銷 NT$ {item.settled_ntd.toLocaleString('zh-TW')} · {item.due_date ?? '付款日待確認'}</p>)}

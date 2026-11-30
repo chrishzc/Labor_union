@@ -661,10 +661,11 @@ describe('historical Drawer immutable evidence boundary', () => {
     const accounting = completedAccounting();
     const serviceDates = [{ staff_id: 42, service_dates: ['2026-09-03'] }, { staff_id: 43, service_dates: ['2026-09-06'] }];
     const command = { evidence: '依服務簽到紀錄', caregivers: [{ staff_id: 42, actual_service_days: 1 }, { staff_id: 43, actual_service_days: 1 }], service_dates_by_staff: serviceDates };
-    const paid = [{ staff_id: 42, paid_ntd: 2100, remaining_payable_ntd: 111, new_recovery_ntd: 0 }];
+    const paid = [{ staff_id: 42, paid_ntd: 4500, remaining_payable_ntd: 0, new_recovery_ntd: 179 }];
     const originalPaid = structuredClone(paid);
     const preview = attributionPreview({ official_service_dates: serviceDates,
-      caregivers: [{ staff_id: 42, actual_service_days: 1, entitlement_ntd: 4321, delta_ntd: 123 }, { staff_id: 43, actual_service_days: 1, entitlement_ntd: 5678, delta_ntd: -456 }], paid_obligations: paid });
+      client_delta_ntd: 0, subsidy_delta_ntd: 0,
+      caregivers: [{ staff_id: 42, actual_service_days: 1, entitlement_ntd: 4321 }, { staff_id: 43, actual_service_days: 1, entitlement_ntd: 5678 }], paid_obligations: paid });
     mocks.attributionPreview.mockResolvedValue(preview);
     mocks.attributionApply.mockImplementation(async () => {
       mocks.accounting.mockResolvedValue({ ...accounting, historical_day_revision: 1, client_finance_version: 3, payroll_version: 3, official_service_dates: serviceDates, assignments: [
@@ -707,11 +708,11 @@ describe('historical Drawer immutable evidence boundary', () => {
     await within(editor).findByRole('heading', { name: '核對正式班表日期' });
     expect(mocks.attributionPreview).toHaveBeenCalledWith('CASE-FUTURE', command);
     expect(mocks.attributionApply).not.toHaveBeenCalled();
-    expect(editor).toHaveTextContent('更正後應付 NT$ 4,321');
-    expect(editor).toHaveTextContent('差額 NT$ 123');
-    expect(editor).toHaveTextContent('更正後應付 NT$ 5,678');
-    expect(editor).toHaveTextContent('差額 NT$ -456');
-    expect(editor).toHaveTextContent('2,100');
+    expect(within(editor).getByText(/陳月嫂.*更正後應付 NT\$ 4,321/)).toHaveTextContent('原應付 待核對 · 差額 待核對');
+    expect(within(editor).getByText(/林月嫂.*更正後應付 NT\$ 5,678/)).toHaveTextContent('原應付 待核對 · 差額 待核對');
+    expect(editor).not.toHaveTextContent('差額 NT$');
+    expect(editor).toHaveTextContent('陳月嫂 · 已付 NT$ 4,500 · 待付 NT$ 0 · 本次新增應追回 NT$ 179');
+    expect(editor).toHaveTextContent('已付：待核對 · 待付：待核對 · 本次新增應追回：待核對');
     fireEvent.click(within(editor).getByRole('button', { name: '確認儲存班表與薪資' }));
     await screen.findByText('班表與薪資已更新。');
     expect(mocks.attributionApply).toHaveBeenCalledWith('CASE-FUTURE', command, preview, '補登逐日班表', expect.any(String), false);
@@ -751,7 +752,11 @@ describe('historical Drawer immutable evidence boundary', () => {
 
   it('更正實際時段從次要入口預覽，保留原各人天數且不補造日期', async () => {
     await configureHistoricalCalendarDirectory();
-    openCompletedDrawer();
+    const before = { assignment_identity: 'assignment:42', staff_id: 42, actual_start_date: '2026-09-03', actual_end_date: '2026-09-06',
+      service_start_time: '09:00', service_end_time: '16:00', service_hours_per_day: '7', service_end_day_offset: 0 } satisfies HistoricalAttributionPreview['service_facts'][number]['after'];
+    const after = { ...before, service_end_time: '17:00', service_hours_per_day: '8' };
+    const accounting = completedAccounting();
+    openCompletedDrawer({ ...accounting, assignments: [{ ...accounting.assignments[0], actual_service_hours: '14', service_fact: before }] });
     const entry = await screen.findByRole('button', { name: '更正排班與薪資' });
     await waitFor(() => expect(entry).toBeEnabled());
     fireEvent.click(entry);
@@ -764,14 +769,21 @@ describe('historical Drawer immutable evidence boundary', () => {
     }
     fireEvent.change(within(editor).getByLabelText('服務更正依據'), { target: { value: '已簽名服務紀錄' } });
     fireEvent.change(within(editor).getByLabelText('更正原因'), { target: { value: '更正實際時段' } });
-    mocks.attributionPreview.mockResolvedValue(attributionPreview());
+    mocks.attributionPreview.mockResolvedValue(attributionPreview({
+      client_delta_ntd: 0, subsidy_delta_ntd: 0,
+      service_facts: [{ assignment_identity: 'assignment:42', before, after }],
+      caregivers: [{ staff_id: 42, actual_service_days: 2, entitlement_ntd: 4800, previous_entitlement_ntd: 4200, delta_ntd: 600 }],
+    }));
     fireEvent.click(within(editor).getByRole('button', { name: '預覽帳務影響' }));
     await within(editor).findByRole('heading', { name: '核對月嫂應付' });
     expect(mocks.attributionPreview).toHaveBeenCalledWith('CASE-FUTURE', {
       caregivers: [{ staff_id: 42, actual_service_days: 2 }], evidence: '已簽名服務紀錄',
-      service_facts: [{ assignment_identity: 'assignment:42', staff_id: 42, actual_start_date: '2026-09-03', actual_end_date: '2026-09-06',
-        service_start_time: '09:00', service_end_time: '17:00', service_hours_per_day: '8', service_end_day_offset: 0 }],
+      service_facts: [after],
     });
+    expect(editor).toHaveTextContent('原服務事實 2026-09-03 至 2026-09-06，09:00 至 16:00，每日 7 小時');
+    expect(editor).toHaveTextContent('更正後應付 NT$ 4,800 · 原應付 NT$ 4,200 · 差額 NT$ 600');
+    expect(editor).toHaveTextContent('更正依據：已簽名服務紀錄；更正原因：更正實際時段');
+    expect(within(editor).queryByRole('heading', { name: '核對正式班表日期' })).not.toBeInTheDocument();
     expect(mocks.attributionApply).not.toHaveBeenCalled();
   });
 
@@ -807,10 +819,12 @@ describe('historical Drawer immutable evidence boundary', () => {
     fireEvent.click(within(editor).getByRole('button', { name: '預覽班表與薪資' }));
     await within(editor).findByRole('heading', { name: '核對月嫂應付' });
     expect(editor).toHaveTextContent('差額 待核對');
-    expect(editor).toHaveTextContent('已付：待核對');
+    expect(editor).toHaveTextContent('已付：待核對 · 待付：待核對 · 本次新增應追回：待核對');
     expect(editor).toHaveTextContent('原核銷：待核對');
     expect(editor).toHaveTextContent('原核銷 NT$ 9,876');
-    expect(editor).not.toHaveTextContent('原實付 NT$ 9,876');
+    expect(editor).not.toHaveTextContent('已付 NT$ 9,876');
+    expect(editor).not.toHaveTextContent('待付 NT$ 0');
+    expect(editor).not.toHaveTextContent('本次新增應追回 NT$ 0');
     expect(editor).not.toHaveTextContent('差額 NT$ 0');
     expect(mocks.attributionApply).not.toHaveBeenCalled();
     fireEvent.click(within(editor).getByRole('button', { name: '確認儲存班表與薪資' }));
