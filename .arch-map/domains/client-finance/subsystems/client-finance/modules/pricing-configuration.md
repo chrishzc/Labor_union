@@ -18,6 +18,7 @@ No query writes; one outer transaction and typed stale/idempotency conflicts.
 - `domains/client_finance/pricing_policy.py`
 - `subsystems/client_finance/pricing_configuration.py`
 - `infrastructure/mysql/pricing_configuration_repository.py` — `CASE_PRICING_FACTS_SQL` 以人工設定優先、綁定政策次之提供唯讀計價投影；新舊政策名稱依綁定版本判別，不修改既有 schema view 或政策版本。
+- `infrastructure/mysql/current_case_pricing_freezes.py` — 現行案件的縮短與凍結收據批次來源切片；每批最多 100 案、最多四個唯讀查詢，全域假日收據 family 每批只讀一次。尚未提供完整 `T` 或接入清單：凍結候選仍須通過原計價來源驗證，無凍結值仍須由正式服務日、時數、樓層費及政策計價；歷史案件只回非本切片範圍。既有 `test_accounting_pricing_mysql.py` 的 `holiday_current_pricing_freeze_batch` 案例核對原單案收據讀取、順序與歸屬、零值、批次邊界及歷史隔離；此處不宣稱實跑結果。
 - `infrastructure/mysql/holiday_repricing.py` — 借用正式計價投影與原帳務 writer；待核對金額維持未知，缺計算依據時沿既有 savepoint 回滾該案。
 - `infrastructure/mysql/case_category_query.py` — read-only category expression from the bound per-case pricing rule, selected policy identity rule and legacy identity fallback; it creates no classification root or mutation.
 - `api/schemas/accounting_pricing.py`

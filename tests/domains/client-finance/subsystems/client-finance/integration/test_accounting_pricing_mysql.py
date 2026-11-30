@@ -3245,3 +3245,206 @@ def test_historical_accounting_total_batch_matching_volume_adoption_zero_and_sco
         assert _historical_total_snapshot(connection) == before
     finally:
         connection.close()
+
+
+def _seed_current_freeze_terms(cursor, case_no, before, after, version, *, scheduling=10, status='服務中', event_case=None):
+    identity = f'{case_no}:terms:{version}'
+    event_case = event_case or case_no
+    cursor.execute(
+        'INSERT INTO order_terms_change_events(case_no,expected_order_version,resulting_order_version,'
+        'preview_fingerprint,idempotency_key,actor,reason,correlation_id,before_terms,after_terms) '
+        "VALUES(%s,%s,%s,%s,%s,'synthetic','current freeze basis',%s,%s,%s)",
+        (event_case, version - 1, version, 'a' * 64, identity, identity,
+         json.dumps({'service_days': before}), json.dumps({'service_days': after})))
+    event = cursor.lastrowid
+    cursor.execute(
+        'INSERT INTO order_lifecycle_state_events(case_no,trigger_event,before_status,after_status,'
+        'actor,business_date,expected_version,idempotency_key,facts_snapshot) '
+        "VALUES(%s,'order_terms_changed','服務中','服務中','synthetic','2026-10-01',%s,%s,'{}')",
+        (case_no, version - 1, identity))
+    lifecycle = cursor.lastrowid
+    cursor.execute(
+        'INSERT INTO order_terms_apply_receipts(idempotency_key,command_fingerprint,preview_fingerprint,'
+        'case_no,order_terms_event_id,lifecycle_event_id,order_version,scheduling_version,scheduling_generation,'
+        'lifecycle_status,service_data_lock_formed,correlation_id,result_snapshot) '
+        "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,1,%s,0,%s,'{}')",
+        (identity, 'a' * 64, 'b' * 64, case_no, event, lifecycle, version, scheduling, status, identity))
+    return int(cursor.lastrowid)
+
+
+def _seed_current_freeze_holiday(cursor, key, totals, shortening=None):
+    cursor.execute(
+        'INSERT INTO admin_command_receipts(command_family,idempotency_key,request_fingerprint,'
+        'preview_fingerprint,actor,reason,result_snapshot) '
+        "VALUES('scheduling_holiday_maintenance/v2',%s,%s,%s,'synthetic','current freeze parity',%s)",
+        (key, 'a' * 64, 'b' * 64, json.dumps({
+            'service_shortening_receipts': shortening or {},
+            'case_results': [{'case_no': case_no, 'case_total_amount': total} for case_no, total in totals.items()],
+        })))
+
+
+def _seed_current_freeze_date(cursor, case_no, version, total, key):
+    cursor.execute(
+        'INSERT INTO service_date_adjustment_receipts(case_no,idempotency_key,command_fingerprint,'
+        "actor_id,result_snapshot) VALUES(%s,%s,%s,'synthetic',%s)",
+        (case_no, key, 'a' * 64, json.dumps({
+            'scheduling_version': version, 'frozen_case_total_amount': total,
+        })))
+
+
+def _current_freeze_snapshot(connection):
+    with connection.cursor() as cursor:
+        result = {}
+        for table in ('orders', 'order_terms_apply_receipts', 'order_terms_change_events',
+                      'admin_command_receipts', 'service_date_adjustment_receipts'):
+            cursor.execute(f'SELECT * FROM {table} ORDER BY ' + ('case_no' if table == 'orders' else 'id'))
+            result[table] = cursor.fetchall()
+        return result
+
+
+def test_holiday_current_pricing_freeze_batch_receipt_order_ownership_zero_and_historical_accounting_isolation_mysql(database):
+    from infrastructure.mysql.current_case_pricing_freezes import query_current_case_pricing_freezes
+    from infrastructure.mysql.holiday_repricing import load_frozen_holiday_case_total
+    from infrastructure.mysql.order_terms_read_model import select_order
+    from infrastructure.mysql.pricing_configuration_repository import (
+        find_service_shortening_pricing_basis, query_case_pricing_total,
+    )
+
+    prefix = 'cf-' + uuid4().hex[:8]
+    names = ('holiday', 'zero', 'date', 'equal', 'extension', 'mismatch', 'receipt-status',
+             'order-status', 'cross-event', 'plain', 'history', 'donor')
+    cases = {name: prefix + '-' + name for name in names}
+    for name, case_no in cases.items():
+        if name == 'history':
+            seed_historical_accounting_case(case_no, '一般市民', 80, None)
+        else:
+            seed_case(case_no, '一般市民')
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            for case_no in cases.values():
+                _seed_historical_total_original_rate(cursor, case_no)
+                cursor.execute("UPDATE orders SET status='服務中',service_days=10,floor_fee=100,"
+                               'pricing_policy_id=NULL,pricing_override_event_id=NULL WHERE case_no=%s', (case_no,))
+            cursor.execute("UPDATE orders SET status='歷史訂單－服務完成' WHERE case_no=%s", (cases['history'],))
+            cursor.execute("UPDATE orders SET status='訂單成立' WHERE case_no=%s", (cases['order-status'],))
+            shortening = {name: _seed_current_freeze_terms(cursor, cases[name], 20, 10, 1)
+                          for name in ('holiday', 'zero', 'date', 'equal', 'mismatch', 'order-status')}
+            # A later non-quantity edit must not hide the latest quantity edit.
+            _seed_current_freeze_terms(cursor, cases['holiday'], 10, 10, 2)
+            # A newer extension/mismatch supersedes an older shortening, without searching backwards for a match.
+            _seed_current_freeze_terms(cursor, cases['extension'], 20, 10, 1)
+            _seed_current_freeze_terms(cursor, cases['extension'], 8, 10, 2)
+            _seed_current_freeze_terms(cursor, cases['mismatch'], 10, 8, 2)
+            _seed_current_freeze_terms(cursor, cases['receipt-status'], 20, 10, 1, status='訂單成立')
+            _seed_current_freeze_terms(cursor, cases['cross-event'], 20, 10, 1, event_case=cases['donor'])
+            for name, total in (('extension', 4400), ('mismatch', 4500), ('receipt-status', 4600),
+                                ('order-status', 4700), ('cross-event', 4800), ('plain', 4900)):
+                _seed_current_freeze_holiday(cursor, prefix + name, {cases[name]: total})
+            _seed_current_freeze_holiday(cursor, prefix + 'old',
+                                        {cases['holiday']: 1100, cases['zero']: 700},
+                                        {cases[name]: shortening[name] for name in ('holiday', 'zero')})
+            _seed_current_freeze_holiday(cursor, prefix + 'correct',
+                                        {cases['holiday']: 1200, cases['zero']: 0},
+                                        {cases[name]: shortening[name] for name in ('holiday', 'zero')})
+            _seed_current_freeze_holiday(cursor, prefix + 'null', {cases['holiday']: None},
+                                        {cases['holiday']: shortening['holiday']})
+            # The newest receipt belongs to a different shortening. Rank must follow ownership filtering.
+            _seed_current_freeze_holiday(cursor, prefix + 'wrong',
+                                        {cases['holiday']: 9900, cases['zero']: 9900, cases['donor']: 9999,
+                                         cases['history']: 9999},
+                                        {cases['holiday']: shortening['holiday'] + 10000,
+                                         cases['zero']: shortening['zero'] + 10000})
+            for name in ('holiday', 'zero', 'date'):
+                _seed_current_freeze_date(cursor, cases[name], 11, 2300, prefix + name + ':newer')
+            for name in ('date', 'equal'):
+                _seed_current_freeze_date(cursor, cases[name], 10, 3300, prefix + name + ':equal')
+                _seed_current_freeze_date(cursor, cases[name], 9, 3400, prefix + name + ':older')
+        connection.commit()
+        before = _current_freeze_snapshot(connection)
+        requested = tuple(cases[name] for name in names if name != 'donor') + (prefix + '-missing',)
+        counted = _HistoricalTotalReadConnection(connection)
+        batch = query_current_case_pricing_freezes(counted, requested)
+        expected = {'holiday': 1200, 'zero': 0, 'date': 2300, 'equal': None,
+                    'extension': 4400, 'mismatch': 4500, 'receipt-status': 4600,
+                    'order-status': 4700, 'cross-event': 4800, 'plain': 4900}
+        assert len(counted.statements) == 4
+        assert sum('FROM admin_command_receipts' in sql for sql, _ in counted.statements) == 1
+        assert all('beclass' not in sql for sql, _ in counted.statements)
+        assert {name: batch[cases[name]].frozen_total_ntd for name in expected} == expected
+        for name, total in expected.items():
+            case_no = cases[name]
+            with connection.cursor() as cursor:
+                order = select_order(cursor, case_no, lock=False)
+                single_basis = find_service_shortening_pricing_basis(cursor, order)
+                assert batch[case_no].shortening == single_basis
+                assert load_frozen_holiday_case_total(cursor, case_no, shortening=single_basis) == total
+            assert query_case_pricing_total(connection, case_no) == total
+        assert batch[cases['history']].status == 'not_current'
+        assert batch[cases['history']].frozen_total_ntd is None
+        from infrastructure.mysql.pricing_configuration_repository import query_historical_case_pricing_totals
+        historical = query_historical_case_pricing_totals(connection, requested)
+        assert historical[cases['history']].total_ntd == 16100
+        assert historical[cases['holiday']].status == 'not_historical'
+        assert historical[cases['holiday']].total_ntd is None
+        assert batch[cases['holiday']].frozen_total_ntd == 1200
+        assert batch[prefix + '-missing'].status == 'missing'
+        assert cases['donor'] not in batch
+        assert tuple(batch) == requested
+        assert _current_freeze_snapshot(connection) == before
+    finally:
+        connection.close()
+
+
+def test_holiday_current_pricing_freeze_batch_100_empty_invalid_and_historical_accounting_boundary_mysql(database):
+    from infrastructure.mysql.current_case_pricing_freezes import query_current_case_pricing_freezes
+    from infrastructure.mysql.pricing_configuration_repository import query_case_pricing_total
+
+    prefix = 'cf100-' + uuid4().hex[:8]
+    cases = tuple(f'{prefix}-{number}' for number in range(100))
+    historical_case = prefix + '-historical'
+    seed_historical_accounting_case(historical_case, '一般市民', 80, None)
+    for case_no in cases:
+        seed_case(case_no, '一般市民')
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            for case_no in cases:
+                _seed_historical_total_original_rate(cursor, case_no)
+                cursor.execute('UPDATE orders SET pricing_policy_id=NULL,pricing_override_event_id=NULL,'
+                               'floor_fee=100 WHERE case_no=%s', (case_no,))
+            _seed_current_freeze_date(cursor, cases[0], 1, 0, prefix + ':zero')
+        connection.commit()
+        counted = _HistoricalTotalReadConnection(connection)
+        batch = query_current_case_pricing_freezes(counted, cases)
+        assert len(counted.statements) == 4
+        assert len(batch) == 100
+        assert batch[cases[0]].frozen_total_ntd == query_case_pricing_total(connection, cases[0]) == 0
+        assert batch[cases[1]].frozen_total_ntd is None
+        # The slice must not replace a calculable unfrozen T with zero or with a receipt value.
+        assert query_case_pricing_total(connection, cases[1]) == 32100
+        counted = _HistoricalTotalReadConnection(connection)
+        assert query_current_case_pricing_freezes(counted, ()) == {}
+        for invalid in (cases + ('extra',), ('',), (' ',), ('same', 'same'), (None,)):
+            with pytest.raises(ValueError):
+                query_current_case_pricing_freezes(counted, invalid)
+        assert counted.statements == []
+        missing = query_current_case_pricing_freezes(counted, (prefix + '-missing', historical_case))
+        assert missing[prefix + '-missing'].status == 'missing'
+        assert missing[historical_case].status == 'not_current'
+        assert missing[historical_case].frozen_total_ntd is None
+        assert len(counted.statements) == 1
+
+        class UnavailableConnection:
+            def cursor(self):
+                raise RuntimeError('synthetic unavailable database')
+
+        unavailable = UnavailableConnection()
+        assert query_current_case_pricing_freezes(unavailable, ()) == {}
+        for invalid in (cases + ('extra',), ('',), (' ',), ('same', 'same'), (None,)):
+            with pytest.raises(ValueError):
+                query_current_case_pricing_freezes(unavailable, invalid)
+        with pytest.raises(RuntimeError, match='synthetic unavailable database'):
+            query_current_case_pricing_freezes(unavailable, (cases[0],))
+    finally:
+        connection.close()
