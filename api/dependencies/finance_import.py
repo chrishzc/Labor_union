@@ -53,7 +53,6 @@ class FinanceImportOwningDomainCompositePort(Protocol):
     def clear_request(self): ...
 
     def resolve(self, candidate: CanonicalFinanceImportRow) -> CanonicalFinanceImportRow: ...
-    def validate_subsidy_client_obligation(self, case_no: str, obligation_identity: str) -> bool: ...
     def resolve_pending_government(self, candidate: CanonicalFinanceImportRow) -> CanonicalFinanceImportRow: ...
 
     @overload
@@ -91,9 +90,6 @@ class UnavailableOwningDomainCompositePort:
     def resolve(self, candidate):
         return candidate
 
-    def validate_subsidy_client_obligation(self, case_no: str, obligation_identity: str) -> bool:
-        raise FinanceImportRepositoryUnavailable("Owning Finance Domain composite writer is not configured.")
-
     def resolve_pending_government(self, candidate):
         return candidate
 
@@ -110,8 +106,8 @@ class FinanceImportApplication:
     correction_workflow: FinanceImportCorrectionWorkflow
     posting_port: FinanceImportOwningDomainCompositePort
 
-    def preview_batch(self, batch_identity, correlation_id, staff_subsidy_selections=(), automatic=False, review_row_identity=None, subsidy_client_obligation_selection=None):
-        return self.workflow.preview(batch_identity, correlation_id, staff_subsidy_selections, automatic, review_row_identity, subsidy_client_obligation_selection)
+    def preview_batch(self, batch_identity, correlation_id, staff_subsidy_selections=(), automatic=False, review_row_identity=None):
+        return self.workflow.preview(batch_identity, correlation_id, staff_subsidy_selections, automatic, review_row_identity)
 
     def apply_batch(self, request: FinanceImportApplyRequest):
         self.posting_port.bind_request(request)

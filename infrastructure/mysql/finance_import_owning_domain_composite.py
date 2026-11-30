@@ -263,17 +263,6 @@ class MySqlFinanceImportOwningDomainComposite:
         except ClientRefundReversalError as error:
             raise ValueError(error.error.code) from error
 
-    def validate_subsidy_client_obligation(self, case_no: str, obligation_identity: str) -> bool:
-        with self._connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT case_no,obligation_identity FROM client_obligations "
-                "WHERE case_no=%s AND obligation_identity=%s "
-                "AND direction='receivable_from_client' AND status<>'cancelled'",
-                (case_no, obligation_identity),
-            )
-            row = cursor.fetchone()
-        return row is not None and row["case_no"] == case_no and row["obligation_identity"] == obligation_identity
-
     def resolve(self, candidate: CanonicalFinanceImportRow) -> CanonicalFinanceImportRow:
         if not isinstance(candidate, CanonicalFinanceImportRow):
             raise TypeError("unsupported Finance Import resolution candidate")

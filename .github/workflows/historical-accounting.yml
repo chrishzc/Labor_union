@@ -61,8 +61,6 @@ jobs:
           python -m pytest -vv
           tests/domains/finance-import/subsystems/finance-import/integration/test_statement_workspace.py
           tests/domains/finance-import/subsystems/finance-import/integration/test_finance_import_query.py
-          tests/domains/finance-import/subsystems/finance-import/integration/test_subsidy_coverage_coordinator.py
-          tests/domains/finance-import/subsystems/finance-import/integration/test_subsidy_coverage_evidence.py
           tests/domains/finance-import/subsystems/finance-import/integration/test_finance_import_staging.py
           tests/domains/staff-payables/subsystems/staff-payables/integration/test_staff_payout_repository_recovery.py
           tests/domains/staff-payables/subsystems/staff-payables/integration/test_staff_payout_reconciliation_workflow.py

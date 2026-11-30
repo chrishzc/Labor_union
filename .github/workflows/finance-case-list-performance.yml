@@ -33,32 +33,6 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Check whether the pinned negative-control commit is present
-        id: reviewed
-        shell: bash
-        run: |
-          if git cat-file -e "${REVIEWED_SHA}^{commit}" 2>/dev/null; then
-            echo "missing=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "missing=true" >> "$GITHUB_OUTPUT"
-          fi
-      # A squash-merged branch's original SHA need not be in the candidate's history.
-      - name: Check out the exact negative control when missing
-        if: steps.reviewed.outputs.missing == 'true'
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ env.REVIEWED_SHA }}
-          path: .finance-reviewed-checkout
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Import the pinned negative-control tree
-        if: steps.reviewed.outputs.missing == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git -C .finance-reviewed-checkout rev-parse HEAD)" = "$REVIEWED_SHA"
-          git fetch --no-tags ./.finance-reviewed-checkout HEAD
-          git cat-file -e "${REVIEWED_SHA}^{tree}"
       - uses: actions/setup-node@v6
         with:
           node-version: '24'

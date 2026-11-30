@@ -8,8 +8,6 @@ import { CORE_STAGE_CODES, SUBSTATUS_BY_STAGE_STATUS, OrderCoreStageTimelinePage
 import { financeAccountingClient, type CaseAccounting } from '../../../../../../../api/finance_import/finance_accounting_client';
 import { paymentOverdueReminderClient, type CasePaymentReminder, type CasePaymentReminderBatchResult } from '../../../../../../../api/line_order_groups/payment_overdue_reminder_client';
 import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
-import { transport } from '../../../../../../../api/shared/transport';
-import { sessionClient } from '../../../../../../../api/auth/session_client';
 
 function deferred<T>() {
   let resolve: (value: T | PromiseLike<T>) => void = () => { throw new Error('Deferred not initialized'); };
@@ -302,26 +300,4 @@ describe('Finance case list progressive owner results', () => {
     expect(screen.queryByText('NT$ 41,000')).not.toBeInTheDocument();
     expect(screen.queryByText('目前沒有符合條件的進行中案件。')).not.toBeInTheDocument();
   });
-});
-
-
-it.each([0,'12000'])('keeps owner collection progress when the strict client reads subsidy coverage %s',async coverage=>{
-  const caseNo=cases[0];
-  generation([caseNo]);
-  vi.mocked(financeAccountingClient.query).mockRestore();
-  vi.spyOn(sessionClient,'getToken').mockReturnValue('synthetic-contract-token');
-  vi.spyOn(transport,'get').mockResolvedValue({success:true,message:'ok',data:{...accounting(caseNo),
-    client_items:[{identity:'covered-original',direction:'receivable',label:'原款項',party:'合成',
-      expected_ntd:coverage===0?40000:52000,actual_ntd:36000,remaining_ntd:1000,noncash_ntd:3000,subsidy_covered_ntd:coverage,
-      has_payment:true,version:'1',due_date:'2099-12-31'}]}});
-  render(<FinanceCaseList onCase={vi.fn()}/>);
-  await loaded();
-  const row=screen.getByRole('button',{name:caseNo}).closest('tr');
-  if(!row)throw new Error('Missing visible synthetic case');
-  expect(within(row).getByText('待收訂金')).toBeVisible();
-  expect(within(row).getByText('待收 NT$ 4,000')).toBeVisible();
-  expect(within(row).getByText('部分已收 NT$ 1,000')).toBeVisible();
-  expect(within(row).getByText('原到期日 2099-12-31')).toBeVisible();
-  expect(within(row).queryByText('帳務來源待確認')).not.toBeInTheDocument();
-  expectAmount(caseNo,'NT$ 11,000');
 });
