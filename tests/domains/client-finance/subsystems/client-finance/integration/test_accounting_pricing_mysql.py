@@ -3479,21 +3479,22 @@ def _birth_explain_evidence(connection, sql, params, label):
     return plan
 
 
-def _assert_birth_work_ceiling(plan, source_count):
+def _assert_birth_work_ceiling(plan, source_count, control_count):
     lines = plan.splitlines()
     lookup = [line for line in lines if 'Covering index lookup on source_record using idx_beclass_bound_case' in line]
-    assert len(lookup) == 1, plan
-    index = lines.index(lookup[0])
-    assert 'Limit: 2 row(s)' in lines[index - 1], plan
-    rows, loops = _birth_plan_metrics(lookup[0])
-    assert rows == min(source_count, 2) and loops == 1, plan
+    assert len(lookup) == 2, plan
+    for line, count in zip(lookup, (source_count, control_count)):
+        index = lines.index(line)
+        assert 'Limit: 2 row(s)' in lines[index - 1], plan
+        rows, loops = _birth_plan_metrics(line)
+        assert rows == min(count, 2) and loops == 1, plan
     assert not any(word in plan.lower() for word in ('sort:', 'window aggregate', 'table scan on source_record')), plan
     for alias in ('payload_record', 'payload_correction'):
         reads = [line for line in lines if f'index lookup on {alias} using PRIMARY' in line]
         assert len(reads) == 1, plan
         if source_count == 1:
             payload_rows, payload_loops = _birth_plan_metrics(reads[0])
-            assert payload_rows == 1 and payload_loops == 1, plan
+            assert payload_rows * payload_loops == 1, plan
         else:
             # A NULL primary key may still initialize an iterator; it must fetch no row.
             assert '(never executed)' in reads[0] or _birth_plan_metrics(reads[0])[0] == 0, plan
@@ -3573,10 +3574,17 @@ def test_historical_accounting_birth_lookup_limits_index_input_and_unique_payloa
             assert rows * loops == 1, mixed_plan
         for name, count in (('ambiguous', same_case_count), ('corrected', 1), ('empty', 0)):
             single = _HistoricalTotalReadConnection(connection)
-            repository.query_historical_case_pricing_totals(single, (cases[name],))
-            sql, params = single.statements[-1]
+            one = repository.query_historical_case_pricing_totals(single, (cases[name],))
+            assert one[cases[name]].total_ntd == expected[name]
+            assert len(single.statements) == 2
+            # A one-case aggregate can be evaluated before EXPLAIN starts its iterators.
+            # A known control keeps the exact adapter SQL's ID/payload nodes observable.
+            control = 'ambiguous' if name == 'empty' else 'empty'
+            probe = _HistoricalTotalReadConnection(connection)
+            repository.query_historical_case_pricing_totals(probe, (cases[name], cases[control]))
+            sql, params = probe.statements[-1]
             plan = _birth_explain_evidence(connection, sql, params, f'{name}-{same_case_count}')
-            _assert_birth_work_ceiling(plan, count)
+            _assert_birth_work_ceiling(plan, count, same_case_count if control == 'ambiguous' else 0)
         # Query-only baseline from aebe3a95, on the SAME indexed CI schema/data.
         baseline = (
             'SELECT case_no,survey_details,effective_values_json FROM ('
