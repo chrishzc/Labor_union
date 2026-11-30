@@ -37,7 +37,8 @@ def test_auto_completion_enforces_time_and_version_then_replays_the_receipt():
         connection.close()
 
 
-def test_auto_completion_worker_creates_one_formal_payable_without_bank_rematch():
+@pytest.mark.parametrize(("floor_fee", "expected_ntd"), [(0, 2400), (300, 2700)])
+def test_auto_completion_worker_creates_one_formal_payable_without_bank_rematch(floor_fee, expected_ntd):
     from api.dependencies.durable_job_handlers import default_job_handlers
     from infrastructure.mysql.background_job_repository import BackgroundJobRepository
     from infrastructure.mysql.case_staff_accounting_repository import query_case_staff_accounting
@@ -48,7 +49,7 @@ def test_auto_completion_worker_creates_one_formal_payable_without_bank_rematch(
     from subsystems.orders.auto_completion_job_dispatch import build_auto_completion_job_command
 
     case_no = f"OAC-{uuid4().hex[:16]}"
-    _seed_in_service_completion_roots(case_no, staff_due_date=None)
+    _seed_in_service_completion_roots(case_no, staff_due_date=None, floor_fee=floor_fee)
     connection = get_connection()
     try:
         before, _ = query_case_staff_accounting(connection, case_no)
@@ -78,9 +79,9 @@ def test_auto_completion_worker_creates_one_formal_payable_without_bank_rematch(
         _assert_completed(observation, case_no)
         items, transactions = query_case_staff_accounting(observation, case_no)
         payable, = (item for item in items if item.direction == "payable" and item.summary_included)
-        assert payable.expected_ntd == 2400
+        assert payable.expected_ntd == expected_ntd
         assert payable.actual_ntd == 0
-        assert payable.remaining_ntd == 2400
+        assert payable.remaining_ntd == expected_ntd
         assert not transactions
         with observation.cursor() as cursor:
             cursor.execute("SELECT status FROM background_jobs WHERE job_id=%s", (command.job_id,))
@@ -253,7 +254,7 @@ def _assert_stale_version_has_no_writes(service, case_no: str) -> None:
 
 
 def _seed_in_service_completion_roots(
-    case_no: str, *, staff_due_date: date | None = date(2026, 8, 15),
+    case_no: str, *, staff_due_date: date | None = date(2026, 8, 15), floor_fee: int = 0,
 ) -> None:
     from infrastructure.mysql.mysql_adapter import get_connection
 
@@ -270,9 +271,9 @@ def _seed_in_service_completion_roots(
                 "case_no,client_id,status,lifecycle_version,start_date,service_days,"
                 "service_hours_per_day,floor_fee,service_start_time,service_end_time,"
                 "service_end_day_offset,actual_start_date,actual_end_date,staff_payment_due_date) "
-                "VALUES (%s,%s,'服務中',0,'2026-08-01',1,8,0,'09:00:00','17:00:00',"
+                "VALUES (%s,%s,'服務中',0,'2026-08-01',1,8,%s,'09:00:00','17:00:00',"
                 "0,'2026-08-01','2026-08-04',%s)",
-                (case_no, client_id, staff_due_date),
+                (case_no, client_id, floor_fee, staff_due_date),
             )
             generation_id = _insert_scheduling_roots(cursor, case_no, staff_id)
             assignment_id = _insert_assignment_root(cursor, case_no, generation_id, staff_id)
