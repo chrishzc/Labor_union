@@ -757,6 +757,8 @@ def case_information_card(
     *,
     client_name: str | None = None,
     bank_account_info: Any = None,
+    title: str = '服務條件與費用約定',
+    contract_completed: bool | None = None,
 ) -> dict[str, Any]:
     """生成案件資訊（服務條件與費用約定）LINE Flex Bubble 卡片。"""
     body_contents: list[dict[str, Any]] = []
@@ -780,7 +782,7 @@ def case_information_card(
             'borderColor': '#E2E8F0',
             'paddingAll': '16px',
             'contents': [
-                {'type': 'text', 'text': '目前無此案件之服務條件與費用約定資料。', 'size': 'sm', 'color': '#64748B', 'align': 'center'},
+                {'type': 'text', 'text': '目前無此案件資料。' if contract_completed is not None else '目前無此案件之服務條件與費用約定資料。', 'size': 'sm', 'color': '#64748B', 'align': 'center'},
             ],
         })
         if bank_box:
@@ -858,6 +860,18 @@ def case_information_card(
         subtitle_parts.append(f'客戶：{client_name}')
     subtitle = '｜'.join(subtitle_parts)
 
+    badge = '服務案件小幫手'
+    status = ('方案約定', '#10B981', '#FFFFFF')
+    footer = '本約定為確認月嫂時之正式方案 · 實際服務日程以「服務排程」為準'
+    if contract_completed is not None:
+        badge = '案件資訊'
+        if contract_completed:
+            status = ('目前狀態:已簽約已定案', '#065F46', '#FFFFFF')
+            footer = '實際服務日程以工會確認的服務安排為準。'
+        else:
+            status = ('目前狀態:未簽約未定案', '#FBBF24', '#451A03')
+            footer = '以上為目前案件資料，服務條件以簽約內容為準。'
+
     return {
         'type': 'flex',
         'altText': f'案件 {case_no} 服務條件與費用約定',
@@ -865,13 +879,13 @@ def case_information_card(
             'type': 'bubble',
             'size': 'mega',
             'header': _card_header(
-                badge='服務案件小幫手',
-                title='服務條件與費用約定',
+                badge=badge,
+                title=title,
                 subtitle=subtitle,
                 bg_color='#C45C30',
                 gradient_end='#E07A4F',
                 subtitle_color='#FFEDD5',
-                status_badge=('方案約定', '#10B981', '#FFFFFF'),
+                status_badge=status,
             ),
             'body': {
                 'type': 'box',
@@ -887,10 +901,39 @@ def case_information_card(
                 'backgroundColor': '#F0EBE5',
                 'paddingAll': '10px',
                 'contents': [
-                    {'type': 'text', 'text': '本約定為確認月嫂時之正式方案 · 實際服務日程以「服務排程」為準', 'size': 'xxs', 'color': '#64748B', 'align': 'center', 'wrap': True},
+                    {'type': 'text', 'text': footer, 'size': 'xxs', 'color': '#64748B', 'align': 'center', 'wrap': True},
                 ],
             },
         },
+    }
+
+
+def customer_case_information_card(
+    case_no: str,
+    staff_name: str,
+    information_one: Sequence[Any],
+    information_two: Sequence[Any],
+    *,
+    client_name: str | None,
+    bank_account_info: Any,
+    contract_completed: bool,
+) -> dict[str, Any]:
+    """Present current customer data as two cards without image URLs."""
+    return {
+        'type': 'flex',
+        'altText': f'案件 {case_no} 的訂單資訊與匯款帳號',
+        'contents': {'type': 'carousel', 'contents': [
+            case_information_card(
+                case_no, staff_name, information_one,
+                client_name=client_name, bank_account_info=bank_account_info,
+                title='訂單資訊－1｜服務條件與費用', contract_completed=contract_completed,
+            )['contents'],
+            case_information_card(
+                case_no, staff_name, information_two,
+                client_name=client_name,
+                title='訂單資訊－2｜飲食與照護需求', contract_completed=contract_completed,
+            )['contents'],
+        ]},
     }
 
 

@@ -5,22 +5,13 @@ Description: 編排 verified LINE platform root、身分流程、原子登記、
 
 from __future__ import annotations
 
-from subsystems.line.message_copy import IDENTITY_SUCCESS_DEFAULTS, IDENTITY_SUCCESS_TEMPLATES, configured_text
-
 from datetime import datetime, timedelta
 from typing import Callable, Literal
 from uuid import UUID
 
-from domains.line.canonical_payload import canonical_line_payload_json
 from domains.case_import.provisional_registration import (
     ProvisionalRegistrationIntent,
     build_provisional_registration_candidate,
-)
-from domains.line.delivery import (
-    LineDeliveryRequest,
-    LineMessageKind,
-    LineRecipient,
-    LineRecipientType,
 )
 from domains.line.identities import LineIdentityFlowId, LineUserId
 from domains.line.identity_binding import (
@@ -463,7 +454,6 @@ class LineIdentityApplication:
                     preview,
                     correlation_id,
                 )
-                _enqueue_result_message(unit_of_work, result, correlation_id, self._now())
                 unit_of_work.identities.reset_failure_streak(
                     line_user_id,
                     flow_id,
@@ -608,7 +598,6 @@ class LineIdentityApplication:
                 )
             unit_of_work.admins.bind_admin(candidate.subject_reference, line_user_id, previous_line_user_id)
             result = _bind_result(unit_of_work, line_user_id, candidate, correlation_id)
-            _enqueue_result_message(unit_of_work, result, correlation_id, self._now())
             _append_binding_attempt(
                 unit_of_work, flow_id, LineIdentityFlowPurpose.ADMIN_BINDING,
                 line_user_id, attempt_id, result,
@@ -651,9 +640,7 @@ class LineIdentityApplication:
             preview.line_user_id,
             owner_projection_line_user_id or candidate.currently_bound_line_user_id,
         )
-        result = _bind_result(unit_of_work, preview.line_user_id, candidate, correlation_id)
-        _enqueue_result_message(unit_of_work, result, correlation_id, self._now())
-        return result
+        return _bind_result(unit_of_work, preview.line_user_id, candidate, correlation_id)
 
 
 def _registration_preview_fingerprint(
@@ -911,38 +898,6 @@ def _bind_claim(unit_of_work, claim, correlation_id):
         IdempotencyKey(f"identity-bind:{claim.fingerprint.value}:v{expected.value}"),
         correlation_id.value,
     )
-
-
-# Kept cohesive so the stable delivery key covers every semantic result field.
-def _enqueue_result_message(unit_of_work, result, correlation_id, scheduled_at):
-    key_fingerprint = fingerprint_payload(
-        {
-            "line_user_id": result.line_user_id.value,
-            "subject_type": result.subject_type.value,
-            "subject_reference": result.subject_reference,
-            "status": result.status.value,
-            "review_request_id": (
-                result.review_request_id.value if result.review_request_id else None
-            ),
-        }
-    )
-    delivery_key = IdempotencyKey(f"identity-result:{key_fingerprint.value}")
-    exists = getattr(unit_of_work.delivery_tasks, "exists_for_key", None)
-    if callable(exists) and exists(delivery_key):
-        return  # Preserve the committed payload even when copy has since changed.
-    text = configured_text(
-        unit_of_work, IDENTITY_SUCCESS_TEMPLATES[result.subject_type.value], IDENTITY_SUCCESS_DEFAULTS[result.subject_type.value])
-    request = LineDeliveryRequest(
-        LineRecipient(LineRecipientType.USER, result.line_user_id),
-        LineMessageKind.TEXT,
-        canonical_line_payload_json({"type": "text", "text": text}),
-        scheduled_at,
-        delivery_key,
-        correlation_id,
-        "line_identity",
-        f"{result.subject_type.value}:{result.subject_reference}",
-    )
-    unit_of_work.delivery_tasks.enqueue(request)
 
 
 def _customer_proof_fingerprint(proof):

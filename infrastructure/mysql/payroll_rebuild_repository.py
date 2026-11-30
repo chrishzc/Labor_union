@@ -43,6 +43,7 @@ from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.money import MoneyNTD
 from subsystems.payroll.rebuild_workflow import (
+    ExistingServicePayOwner,
     ExistingStaffObligation,
     PayrollRebuildFacts,
     PayrollRebuildPersistence,
@@ -154,7 +155,14 @@ class MySqlPayrollRebuildRepository:
             _insert_receipt(cursor, persistence)
             from infrastructure.mysql.payroll_installments import persist_payroll_installments
             if not isinstance(persistence.preview.payroll, HistoricalCasePayrollCandidate):
-                persist_payroll_installments(cursor, persistence.request.case_no, persistence.preview.payroll)
+                assigned = frozenset(action.assignment_identity for action in persistence.preview.actions)
+                untouched = frozenset(
+                    item.assignment_identity for item in persistence.preview.payroll.assignments
+                    if persistence.created_assignments_only and item.assignment_identity not in assigned
+                )
+                persist_payroll_installments(
+                    cursor, persistence.request.case_no, persistence.preview.payroll, unchanged_paid=untouched,
+                )
 
     def query_staff_month(self, staff_id: int, year: int, month: int):
         month_start, month_end = _month_range(year, month)
@@ -192,6 +200,36 @@ def _raise_repository_error(error) -> None:
         message,
         retryable=retryable,
     ) from error
+
+
+def lock_service_pay_owners(connection, case_no: str) -> tuple[ExistingServicePayOwner, ...]:
+    with _cursor(connection) as cursor:
+        cursor.execute(
+            "SELECT STRAIGHT_JOIN o.assignment_id,o.staff_id,o.status "
+            "FROM case_staff_assignments a JOIN staff_obligations o "
+            "ON o.assignment_id=a.id AND o.case_no=a.case_no "
+            "WHERE a.case_no=%s AND o.obligation_kind='service_pay' AND o.direction='payable_to_staff' "
+            "ORDER BY o.assignment_id,o.obligation_identity FOR UPDATE",
+            (case_no,),
+        )
+        owners = tuple(
+            ExistingServicePayOwner(int(row["assignment_id"]), int(row["staff_id"]), row["status"] == "cancelled")
+            for row in cursor.fetchall()
+        )
+        cursor.execute(
+            "SELECT STRAIGHT_JOIN e.assignment_id,e.staff_id "
+            "FROM case_staff_assignments a JOIN staff_obligation_events e "
+            "ON e.assignment_id=a.id AND e.case_no=a.case_no "
+            "LEFT JOIN staff_obligations o ON o.case_no=e.case_no AND o.obligation_identity=e.obligation_identity "
+            "WHERE a.case_no=%s AND e.event_type='established' AND e.obligation_kind='service_pay' "
+            "AND e.direction='payable_to_staff' AND o.obligation_identity IS NULL "
+            "ORDER BY e.assignment_id,e.id FOR UPDATE",
+            (case_no,),
+        )
+        return owners + tuple(
+            ExistingServicePayOwner(int(row["assignment_id"]), int(row["staff_id"]), True)
+            for row in cursor.fetchall()
+        )
 
 
 def _load_root(cursor, case_no, lock):

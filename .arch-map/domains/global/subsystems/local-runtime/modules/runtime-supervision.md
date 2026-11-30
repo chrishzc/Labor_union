@@ -14,6 +14,7 @@
 - Explicit local DB maintenance: see [Windows 管理器的資料庫維護入口](#windows-管理器的資料庫維護入口). Normal startup does not stop or restart services for maintenance or invoke database maintenance. Packaging remains an advanced `-Action package` consumer, not a daily menu action.
 - Windows source handoff: `scripts/package_windows_runtime.py` — secret-filtered current program ZIP with source hash manifest (`include_source` owned directly in this module); no configuration or runtime data.
 - private cycle composition: `api/dependencies/private_operations.py` — check-only handshake／heartbeat；正常 durable cycle 先 discover confirmed arrangements 與 due completion，再執行既有 canonical worker，不自行寫 Domain root。
+- 完工薪資補漏由 `scripts/run_durable_job_worker.py --completed-payroll-backfill-sweep <UUID>` 經私有 API 明確排入一頁案件。以同一 sweep UUID 接續 `next_after_case_no` 或重送，已接受案件沿用原 job。正常 worker 一次處理一案並交 Payroll 鎖定重驗。既有例行 worker cycle 無法自行發起補漏掃描。
 - A normal production durable cycle also runs the existing bounded controlled-file finalize runner for new shared-root 01–04 locators, including an explicit UNC root in source mode (APP_ENV=development). Local development/test, missing root configuration and check-only handshakes do not run it; no legacy file scan/migration. Root resolution and directory layout remain Global controlled-files owned.
 - entrypoint: `scripts/launchers/start_local_development.bat`
 - database readiness: `scripts/check_runtime_database.py` — 沿用 API 的 DB／TLS 設定，以唯讀 session 呼叫 migration canonical schema gate；不執行更新。同名復原由 [Migration 復原協調](../../migration/modules/preserved-database-upgrade.md#同名復原協調與接續) 提供 sanitized 狀態，readiness gate 於啟動前拒絕尚未完成目標驗證的復原。管理器的復原入口沿用既有管理鎖並核對殘留 runtime，獨立復原批次由 maintenance adapter 取得同一管理鎖；writer 仍由 Migration 擁有。
@@ -47,6 +48,7 @@
 
 ## Contracts
 - Windows 統一操作：根目錄 `Windows管理.bat` → `scripts/launchers/manage_windows.ps1` → 既有 supervisor；整組停止重用 frontend-control run-bound channel，新增 starting／ready／stopping／stopped／failed 與 cleanup-confirmed readback，不新增公開維運 API。舊 `start_windows_remote.bat` 只轉接參數；舊開發／NAS／DB 維護入口仍有各自 consumer，不退役。
+- 專用 Windows 主機的停止入口在受管理停機完成或沒有受管理程序時，核對並清理 TCP 8000／5173 的剩餘監聽者。適用情境與停止界線見 [Deployment §5.3](../../../../../requirements/18_Global_Deployment與治理正式規格.md#53-統一管理與多機切換)，驗證沿用 `test_windows_manager.py`。
 - Windows 獨立主機來源包：`scripts/package_windows_runtime.py` 內聚 `include_source` 秘密過濾，排除 runtime data／ignored 設定，附來源雜湊 manifest，不包含資料或 Tunnel token；`scripts/launchers/WINDOWS-REMOTE.md` 承接安裝、換機及純人工 Cloudflare 設定。`test_windows_manager.py` 位於本 Module test root，保護封裝不讀秘密及更新 build-before-stop；既有 frontend lifecycle test 同時驗證整組停止。
 - Windows 同版地端／遠端：`scripts/windows_remote_runtime.py` 以同一 artifact 提供 loopback `/admin/` 別名及 `/test/`，非 loopback Host 拒絕 `/admin/`；兩者的 assets／API 使用 artifact 既有 `/test/` prefix。完整啟動保留既有 worker set，切換共用網址採人工整組停舊機、再啟新機，不承諾跨機互斥或資料同步。
 - Migration catalog guard：`scripts.update_local_database.build_additive_preview` 在 canonical runner 未載入時於任何 DB 存取前回報 `migration_catalog_unavailable`。

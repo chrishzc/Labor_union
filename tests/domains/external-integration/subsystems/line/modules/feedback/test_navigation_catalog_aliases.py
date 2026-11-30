@@ -201,12 +201,16 @@ def test_all_chatroom_commands_in_catalog_and_dynamic_dispatch(monkeypatch: pyte
         "group_helper_menu",
         "group_postponement",
         "resume_ai_assistant",
-        "feedback_resolved",
         "feedback_unresolved",
     }
     assert expected_keys.issubset(set(routes))
     assert "human_handoff" not in routes
+    assert "feedback_resolved" not in routes
     assert entry_for_alias("呼叫專員", path=test_storage) is None
+    assert entry_for_alias("有幫助", path=test_storage) is None
+    assert entry_for_alias("有解決", path=test_storage) is None
+    with pytest.raises(ValueError, match="retired_feedback_alias"):
+        update_route_aliases("profile_update", ["有解決"], path=test_storage)
     new_rev, _ = update_route_aliases("order_group_bind", ["綁定群組", "綁定訂單", "群組開案"], path=test_storage)
     assert new_rev == rev + 1
     assert entry_for_alias("綁定訂單", path=test_storage).route_key == "order_group_bind"

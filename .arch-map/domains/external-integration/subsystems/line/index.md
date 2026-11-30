@@ -33,7 +33,7 @@
 - `mobile-assignment-review` — persisted-human、target-isolated mobile transport，轉接既有 Scheduling Assignment Plan Q/P/A/readback；path: `modules/mobile-assignment-review.md`
 - `safe-review-link` — 短效一次性review-link transport、runtime owner 版本重驗、masked readback、receipt與committed local intent；不執行provider send；path: `modules/safe-review-link.md`
 - `staff-order-view` — 已驗證月嫂查看自己有效指派的訂單摘要與可選篩選；path: `modules/staff-order-view.md`
-- `staff-service-day-media` — [RETIRED] 月嫂寶寶日誌與餐食照片改維持於 LINE 案件群組相簿，LIFF 頁面與受控 media API 退役回傳 410 GONE；path: `modules/staff-service-day-media.md`
+- `staff-service-day-media` — [RETIRED] 月嫂在 LINE 案件群組相簿分享寶寶日誌與餐食照片。舊 LIFF 上傳頁面與照片 API 已移除，原照片 API 回應 HTTP 404。path: `modules/staff-service-day-media.md`
 - `service-day-reminder` — [RETIRED] 服務日誌缺漏提醒已隨日誌回歸群組相簿而退役，API 回傳 410 GONE；path: `modules/service-day-reminder.md`
 - `staff-payout-view` — 已驗證月嫂依本人綁定與目標付款月份查詢逐案薪資明細；path: `modules/staff-payout-view.md`
 - `rich-menu-management` — Rich Menu typed draft editing, publication preparation and role-scoped management presentation; path: `modules/rich-menu-management.md`

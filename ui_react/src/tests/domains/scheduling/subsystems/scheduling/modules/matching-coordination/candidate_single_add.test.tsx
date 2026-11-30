@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { OrderCandidateQueryPanel } from '../../../../../../../components/OrderCandidateQueryPanel';
 import type { MatchingCandidateOption } from '../../../../../../../api/scheduling/matching_candidate_workflow_client';
@@ -55,7 +55,11 @@ it.each(['workbench', 'legacy'] as const)('shows the waiting-deposit state and k
   if (presentation === 'workbench') {
     const warningGroup = screen.getByRole('region', { name: '有日期警示' });
     expect(warningGroup).toBeVisible();
-    expect(warningGroup).not.toHaveTextContent(/等待訂金|CASE-DEPOSIT|查看檔期日期與原因|影響日期/);
+    expect(warningGroup).not.toHaveTextContent(/查看檔期日期與原因|影響日期/);
+    const holdDates = within(warningGroup).getByText('查看等待訂金保留日期', { selector: 'summary' });
+    expect(holdDates.closest('details')).not.toHaveAttribute('open');
+    fireEvent.click(holdDates);
+    expect(within(warningGroup).getByRole('listitem')).toHaveTextContent('案件 CASE-DEPOSIT，2026-09-01 20:00 至 2026-09-02 04:00');
     expect(screen.getByRole('button', { name: '加入候選池（月嫂甲）' })).toBeEnabled();
   } else {
     expect(screen.getByText('其他案件等待訂金保留，僅提醒。')).toBeVisible();
@@ -68,7 +72,7 @@ it.each(['workbench', 'legacy'] as const)('shows the waiting-deposit state and k
   }
 });
 
-it('shows only the formal assignment case and date in a conflict card', async () => {
+it('keeps the formal assignment summary visible while waiting-deposit dates are collapsed', async () => {
   mocks.query.mockResolvedValue(pool([]));
   mocks.search.mockResolvedValueOnce({ case_no: 'CASE-ADD', planned_start_date: '2026-09-01', planned_end_date: '2026-09-05',
     candidate_options: [{ ...option(11, '月嫂甲'), supported_day_count: 4, coverage_day_count: 4,
@@ -92,7 +96,11 @@ it('shows only the formal assignment case and date in a conflict card', async ()
   expect(conflictGroup).toBeVisible();
   expect(screen.getByText('已有正式排班：案件 115000205、2026-09-02')).toBeVisible();
   expect(screen.getAllByText(/^已有正式排班：/)).toHaveLength(1);
-  expect(conflictGroup).not.toHaveTextContent(/等待訂金|CASE-DEPOSIT|已有服務排程|查看衝突日期與原因|影響日期|待公會協調|09:00|17:00/);
+  expect(conflictGroup).not.toHaveTextContent(/已有服務排程|查看衝突日期與原因|影響日期|待公會協調|09:00|17:00/);
+  const holdDates = within(conflictGroup).getByText('查看等待訂金保留日期', { selector: 'summary' });
+  expect(holdDates.closest('details')).not.toHaveAttribute('open');
+  fireEvent.click(holdDates);
+  expect(within(conflictGroup).getByRole('listitem')).toHaveTextContent('案件 CASE-DEPOSIT，2026-09-01（服務時段待確認）');
   expect(screen.getByRole('button', { name: '加入候選池（月嫂甲）' })).toBeEnabled();
 });
 
@@ -106,7 +114,7 @@ it('groups a historical reservation as a date advisory without blocking candidat
   await search();
   const warningGroup = screen.getByRole('region', { name: '有日期警示' });
   expect(warningGroup).toBeVisible();
-  expect(warningGroup).not.toHaveTextContent(/歷史／暫定檔期|CASE-HISTORY|查看檔期日期與原因|影響日期/);
+  expect(warningGroup).not.toHaveTextContent(/歷史／暫定檔期|CASE-HISTORY|查看檔期日期與原因|查看等待訂金保留日期|影響日期/);
   expect(screen.queryByRole('region', { name: '有日期衝突' })).not.toBeInTheDocument();
   expect(screen.getByRole('button', { name: '加入候選池（月嫂甲）' })).toBeEnabled();
 });

@@ -29,6 +29,9 @@
 
 ## Contracts
 - 報表沿同一 Staff join 額外輸出 nullable 公會編號（API `staff_union_no`），僅供管理畫面標籤；既有姓名、金額計算、年季歸屬及 XLSX 欄位保持原契約。
+- Finance 政府補助清單的報表預覽是管理員唯讀 GET：年度 `/api/v1/finance-reports/subsidy-reconciliation/annual?application_year=YYYY`（不帶季度）；季度 `/api/v1/finance-reports/subsidy-reconciliation/quarterly?application_year=YYYY&quarter=Q`（西元年度，Q 為 1 至 4）。`/api/v1/government-subsidy/periods` 是整期核銷工作台 Query，不是這兩個報表預覽。
+- 預覽用 `BaseResponse[GovernmentSubsidyReportPreviewView]`，由 `subsidyReportQueryClient` 核對種類、年度、季度、分區與合計；格式版本 `source_revision` 不表示來源資料版本。預覽查詢失敗不產生新成功結果，不把錯誤當空報表。各期 XLSX 沿同一路徑加 `/export`，由伺服器以選定條件重算；不下載前端暫存或之前的檔案。
+- 報表預覽 API 不管理畫面回切。從此 API 接手年度回切時，先讀 [WF-05 年度回切](../../../../../requirements/22B_帳務差額處置與工作台UI正式規格.md#35-wf-05-政府補助清單與-wf-06-每月帳務) 的重用與失效條件，再沿 [Reporting 接線](../../../../global/subsystems/reporting/modules/weekly-operations-report.md#finance-annual-preview-return) 找既有通知。此畫面狀態不新增後端快取、來源版本、條件式 GET 或資料寫入。
 - Government Subsidy reconciliation formula — `.arch-map/requirements/14_Government_Subsidy_Domain.md`
 - 營運報表專用年度補助統計契約 — `.arch-map/requirements/15_正式規格索引與裁決總表.md` §15.1。
 

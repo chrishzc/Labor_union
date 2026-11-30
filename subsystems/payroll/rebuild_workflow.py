@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
-from typing import Callable, Protocol
+from typing import Callable, Literal, Protocol
 
 from domains.payroll.calculation import (
     AssignmentRateSnapshot,
@@ -142,6 +142,55 @@ class PayrollRebuildPersistence:
     preview: PayrollRebuildPreview
     command_fingerprint: PreviewFingerprint
     receipt: PayrollRebuildReceipt
+    created_assignments_only: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CompletedPayrollBackfillResult:
+    action: Literal["created", "unchanged", "skipped"]
+    reason: str | None = None
+    created_assignment_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ExistingServicePayOwner:
+    assignment_id: int
+    staff_id: int
+    cancelled: bool
+
+
+def missing_payroll_assignments(
+    assignments: tuple[tuple[int, int], ...],
+    existing: tuple[ExistingServicePayOwner, ...],
+    *,
+    assignment_id: int | None,
+    staff_id: int | None,
+) -> tuple[frozenset[int], str | None]:
+    selected = tuple(
+        (aid, sid) for aid, sid in assignments
+        if (assignment_id is None or aid == assignment_id) and (staff_id is None or sid == staff_id)
+    )
+    if not selected or ((assignment_id is not None or staff_id is not None) and len(selected) != 1):
+        return frozenset(), "payroll_backfill_assignment_unconfirmed"
+
+    current = set(assignments)
+    eligible: set[int] = set()
+    reason = None
+    for aid, sid in selected:
+        originals = tuple(row for row in existing if row.assignment_id == aid)
+        live = tuple(row for row in originals if not row.cancelled)
+        stale = any(row.staff_id == sid and (row.assignment_id, row.staff_id) not in current for row in existing)
+        if (len(live) > 1 or stale or any(row.staff_id != sid for row in originals)
+                or (originals and not live)):
+            reason = "payroll_backfill_original_obligation_conflict"
+        elif not originals:
+            eligible.add(aid)
+    return frozenset(eligible), reason
+
+
+def payroll_backfill_source_reason(error: ValueError) -> str:
+    code = str(error)
+    return code if code.isascii() and code.isidentifier() and "_" in code else "payroll_backfill_source_unavailable"
 
 
 class PayrollRebuildRepository(Protocol):
@@ -215,13 +264,64 @@ class PayrollRebuildWorkflow:
         self.persist_source_preview(case_no, preview, actor=actor, key=key, correlation_id=correlation_id)
         return facts.staff_payment_due_date
 
-    def persist_source_preview(self, case_no, preview, *, actor, key, correlation_id):
+    def backfill_completed_in_unit_of_work(
+        self,
+        facts: PayrollRebuildFacts,
+        existing: tuple[ExistingServicePayOwner, ...],
+        *,
+        actor: ActorContext,
+        key: IdempotencyKey,
+        correlation_id: CorrelationId,
+        assignment_id: int | None,
+        staff_id: int | None,
+    ) -> CompletedPayrollBackfillResult:
+        if facts.order_status is not OrderLifecycleStatus.COMPLETED:
+            return CompletedPayrollBackfillResult("skipped", "payroll_backfill_order_not_completed")
+        assignments = tuple(
+            (int(item.assignment_identity.removeprefix("assignment:")), item.staff_id)
+            for item in facts.service_facts if item.effective
+        )
+        missing, reason = missing_payroll_assignments(
+            assignments, existing, assignment_id=assignment_id, staff_id=staff_id,
+        )
+        if not missing:
+            if reason:
+                return CompletedPayrollBackfillResult("skipped", reason)
+            return CompletedPayrollBackfillResult("unchanged")
+        if any(item.handover_corrections_exist for item in facts.existing_obligations):
+            return CompletedPayrollBackfillResult("skipped", "payroll_handover_settlement_required")
+        try:
+            payroll = build_case_payroll_candidate(facts.service_facts, facts.rate_snapshots, facts.terms, facts.adjustments)
+        except ValueError as error:
+            return CompletedPayrollBackfillResult("skipped", payroll_backfill_source_reason(error))
+
+        identities = {f"assignment:{aid}": aid for aid in missing}
+        actions = tuple(
+            _new_obligation_action(item, facts.staff_payment_due_date)
+            for item in payroll.assignments
+            if item.assignment_identity in identities and item.total_payable.amount > 0
+        )
+        if not actions:
+            return CompletedPayrollBackfillResult("skipped", "payroll_backfill_no_positive_service_pay")
+        created = tuple(identities[action.assignment_identity] for action in actions)
+        if len(created) != len(missing) and reason is None:
+            reason = "payroll_backfill_no_positive_service_pay"
+        self.persist_source_preview(
+            facts.case_no, _preview_result(facts, payroll, actions),
+            actor=actor, key=key, correlation_id=correlation_id, created_assignments_only=True,
+        )
+        return CompletedPayrollBackfillResult("created", reason, created)
+
+    def persist_source_preview(self, case_no, preview, *, actor, key, correlation_id, created_assignments_only=False):
         request = PayrollRebuildRequest(case_no, ExpectedVersion(preview.payroll_version), preview.fingerprint,
             key, actor, "系統依已確認服務資料同步月嫂應付", correlation_id)
         command = _command_fingerprint(request)
         replay = self._find_replay(request, command)
         if replay is None:
-            self._persist(request, preview, command, _receipt(request, preview))
+            self._persist(
+                request, preview, command, _receipt(request, preview),
+                created_assignments_only=created_assignments_only,
+            )
 
     def _find_replay(self, request, command_fingerprint):
         stored = self._repository.find_receipt(request.idempotency_key)
@@ -245,8 +345,12 @@ class PayrollRebuildWorkflow:
             raise _error(request, ErrorCategory.CONFLICT, "payroll_candidate_stale", "Payroll root facts changed after Preview.", current_version=facts.payroll_version)
         return preview
 
-    def _persist(self, request, preview, command_fingerprint, receipt) -> None:
-        self._repository.persist_rebuild(PayrollRebuildPersistence(request, preview, command_fingerprint, receipt))
+    def _persist(self, request, preview, command_fingerprint, receipt, *, created_assignments_only=False) -> None:
+        if created_assignments_only and any(action.action is not StaffObligationActionKind.CREATE for action in preview.actions):
+            raise ValueError("payroll_backfill_may_only_create")
+        self._repository.persist_rebuild(PayrollRebuildPersistence(
+            request, preview, command_fingerprint, receipt, created_assignments_only,
+        ))
 
 
 def _build_preview(facts: PayrollRebuildFacts) -> PayrollRebuildPreview:

@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 from functools import lru_cache
 from typing import Mapping
+from uuid import UUID
 
 from fastapi import Request
 
@@ -21,6 +22,7 @@ from api.schemas.private_operations import MonitorCycleRequest, WorkerRuntimeIde
 from infrastructure.knowledge.chroma_gateway import ChromaKnowledgeGateway
 from infrastructure.knowledge.gemini_selector import GeminiCandidateSelector
 from infrastructure.mysql.background_job_repository import BackgroundJobRepository
+from infrastructure.mysql.completed_payroll_backfill_repository import MySqlCompletedPayrollBackfillRepository
 from infrastructure.mysql.knowledge_retrieval_unit_of_work import (
     open_knowledge_retrieval_unit_of_work,
 )
@@ -31,6 +33,7 @@ from infrastructure.runtime.failure_log import RuntimeFailureSource, record_runt
 from infrastructure.runtime.monitor_state import runtime_monitor_state
 from subsystems.jobs.durable_job_worker import DurableJobWorker
 from subsystems.jobs.command_application import DurableJobCommandApplication
+from subsystems.payroll.completed_backfill_jobs import CompletedBackfillPage, dispatch_completed_backfill_page
 from subsystems.orders.auto_completion_job_dispatch import AutoCompletionJobDispatcher
 from infrastructure.mysql.order_auto_completion_job_repository import MySqlDueOrderAutoCompletionRepository
 from api.dependencies.service_arrangement_automation import build_service_arrangement_automation
@@ -91,6 +94,26 @@ def run_durable_job_cycle(
         return processed
     finally:
         connection.close()
+
+
+def enqueue_completed_payroll_backfill_page(
+    sweep_id: UUID,
+    *,
+    after_case_no: str | None,
+    through_case_no: str | None,
+    page_size: int,
+) -> CompletedBackfillPage:
+    with get_connection() as connection:
+        queue = BackgroundJobRepository(connection)
+        queue.assert_durable_queue_schema()
+        return dispatch_completed_backfill_page(
+            MySqlCompletedPayrollBackfillRepository(connection),
+            DurableJobCommandApplication(queue, connection),
+            sweep_id,
+            after_case_no=after_case_no,
+            through_case_no=through_case_no,
+            page_size=page_size,
+        )
 
 
 def _finalize_new_nas_files(worker_id: str) -> int:

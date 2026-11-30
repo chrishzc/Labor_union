@@ -25,6 +25,7 @@ from infrastructure.mysql.line_delivery_task_repository import MySqlLineDelivery
 from infrastructure.mysql.line_receipt_outbox_audit import MySqlLineAuditRepository
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from shared_kernel.fingerprints import PreviewFingerprint
+from subsystems.client_finance.virtual_account_resolution import build_client_virtual_account
 from subsystems.line.capabilities import LineCapability
 from subsystems.line.delivery_contracts import REPLY_ONLY_WEBHOOK_SOURCE
 from subsystems.line.delivery_worker import LineDeliveryWorker
@@ -159,6 +160,7 @@ def db():
     raw.execute('INSERT INTO clients VALUES (1,?)', (USER,))
     raw.execute("INSERT INTO line_identity_role_bindings VALUES (?,'customer','1','bound')", (USER,))
     raw.execute("INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,status,projection_version,amount_due_ntd,due_date) VALUES ('deposit-one',?,'deposit','receivable_from_client','open',2,12000,'2026-11-01')", (CASE,))
+    raw.execute('INSERT INTO client_legacy_virtual_accounts VALUES (?,?)', (CASE, build_client_virtual_account(CASE)))
     raw.commit()
     yield raw
     raw.close()
@@ -253,6 +255,7 @@ def test_all_overdue_stages_require_both_parties_signed_at_query_send_and_provid
 def test_missing_payment_page_disables_reminder_before_enqueue(db,liff_id):
     app=DepositNotificationApplication(lambda:Uow(db),lambda:NOW,liff_id=liff_id,bank_code='807')
     payment=MySqlDepositPaymentQueryRepository(Connection(db)).get(CASE)
+    assert app.missing_reminder_fields(payment) == ('liff',)
     assert not app.ready(payment)
     before=db.execute('SELECT COUNT(*) FROM line_delivery_tasks').fetchone()[0]
     with pytest.raises(DepositNotificationConflict):app.send_reminder(CASE,payment.obligation_version,IdempotencyKey('missing-page'),ACTOR)
@@ -276,10 +279,6 @@ def rows(db, table):
 
 
 def test_reminder_creates_committed_job_with_exact_text_and_buttons_no_finance_write(db):
-    from subsystems.client_finance.virtual_account_resolution import build_client_virtual_account
-
-    db.execute("INSERT INTO client_legacy_virtual_accounts VALUES (?,?)", (CASE, build_client_virtual_account(CASE)))
-    db.commit()
     before = rows(db, 'client_obligations')
     task, status = application(db).send_reminder(CASE, 2, IdempotencyKey('one'), ACTOR)
     assert status == 'pending' and task == 1
@@ -289,8 +288,11 @@ def test_reminder_creates_committed_job_with_exact_text_and_buttons_no_finance_w
     actions = payload['contents']['footer']['contents']
     assert actions[0]['action'] == {'type':'postback','label':'已經匯款','data':'payment-ack:deposit:115000157','displayText':'已經匯款'}
     assert len(actions) == 1
-    assert '請直接在此官方帳號聊天室留言' in payload['contents']['body']['contents'][1]['text']
-    assert '99781699' not in job['payload_snapshot']
+    body = payload['contents']['body']['contents']
+    assert body[0]['text'].startswith(f'案件〈{CASE}〉訂金 NT$12,000，請於2026-11-01前完成匯款。')
+    assert body[-1]['text'] == ASSISTANCE_ACK
+    assert job['recipient_type'] == 'user' and job['recipient_identity'] == USER
+    assert any(item['type'] == 'box' for item in body)
     assert rows(db, 'client_obligations') == before and not rows(db, 'client_ledger_entries')
     assert application(db).send_reminder(CASE, 2, IdempotencyKey('one'), ACTOR) == (task, status)
     assert len(rows(db, 'line_delivery_tasks')) == 1
@@ -304,14 +306,14 @@ def test_reminder_blocks_changed_missing_or_unauthorized_facts_without_job(db, c
     actor = ACTOR
     if change == 'settled': settle(db)
     if change == 'version': db.execute('UPDATE client_obligations SET projection_version=3')
-    if change == 'account': db.execute("UPDATE orders SET case_no='CASE-NONCANONICAL'");db.execute("UPDATE client_obligations SET case_no='CASE-NONCANONICAL'")
+    if change == 'account': db.execute('DELETE FROM client_legacy_virtual_accounts WHERE case_no=?', (CASE,))
     if change == 'deadline': db.execute('UPDATE client_obligations SET due_date=NULL')
     if change == 'binding': db.execute("UPDATE line_identity_role_bindings SET binding_status='suspended'")
     if change == 'bank': app = application(db, bank_code='')
     if change == 'no-capability': actor = ActorContext('customer')
     db.commit()
     with pytest.raises((DepositNotificationConflict, PermissionError)):
-        app.send_reminder('CASE-NONCANONICAL' if change == 'account' else CASE, 2, IdempotencyKey('one'), actor)
+        app.send_reminder(CASE, 2, IdempotencyKey('one'), actor)
     assert not rows(db, 'line_delivery_tasks')
 
 

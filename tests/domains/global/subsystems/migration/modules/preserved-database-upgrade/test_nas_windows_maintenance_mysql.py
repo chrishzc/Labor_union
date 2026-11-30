@@ -100,18 +100,20 @@ def test_sql_backup_restore_and_current_upgrade_noop_keep_source_accounts_and_ne
         assert not (settings["backup_root"] / "_receipts").exists()
         source_before = nas.migration._table_evidence(nas.reader(settings), source_db)
         backup_sha256 = nas.digest(backup)
+        monkeypatch.setattr(nas.tempfile, "tempdir", str(tmp_path))
         connection = pymysql.connect(**base, autocommit=True)
         with connection.cursor() as cursor:
             cursor.execute("SHOW DATABASES")
             schemas_before = cursor.fetchall()
             for _ in range(2):
                 cursor.execute(f"UPDATE `{source_db}`.nas_maintenance_probe SET note='changed before replacement' WHERE id=1")
-                run = nas.restore(settings, backup)
+                assert nas.restore(settings, backup) is None
                 assert dotenv_values(runtime)["DB_DATABASE"] == source_db
                 assert runtime.read_bytes() == runtime_before
                 assert nas.digest(backup) == backup_sha256
-                assert not list(run.rglob("*.zip"))
-                assert not list(run.rglob("*.sql.gz"))
+                assert not list(tmp_path.glob("lu-restore-*"))
+                assert not (settings["backup_root"] / "_maintenance").exists()
+                assert not list(tmp_path.rglob("same-name-restore.json"))
                 assert list(settings["backup_root"].rglob("*.zip")) == [backup]
                 assert nas.migration._table_evidence(nas.reader(settings), source_db) == source_before
                 cursor.execute("SHOW DATABASES")

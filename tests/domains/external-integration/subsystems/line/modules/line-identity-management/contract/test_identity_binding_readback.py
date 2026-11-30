@@ -161,3 +161,57 @@ def test_known_binding_conflict_releases_form_but_unknown_conflict_retains_looku
     assert result["lookup"] is lookup
     assert result["remaining"] == int(lookup)
     assert result["help"] is (not lookup)
+
+
+def test_review_panel_refreshes_after_return_and_has_a_distinct_read_failure():
+    source = (ROOT / 'line/static/identity_review_status.js').read_text(encoding='utf-8')
+    script = r'''
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const handlers = {}, elements = {
+  'identity-review': {hidden:true},
+  'identity-review-status': {textContent:''},
+  'identity-review-refresh': {disabled:false, addEventListener:(name, fn)=>handlers[name]=fn},
+};
+const document = {
+  getElementById:id=>elements[id],
+  addEventListener:(name, fn)=>handlers[name]=fn,
+  visibilityState:'visible',
+};
+const status = elements['identity-review-status'];
+let reviewStatus = 'pending', httpStatus = 200, token = 'fixture-token';
+const context = vm.createContext({
+  document, window:{addEventListener:(name, fn)=>handlers[name]=fn},
+  readIdToken:()=>token,
+  fetch: async (path, options) => {
+    assert.equal(path, '/api/v1/line/identity/review/status');
+    assert.equal(options.headers.Authorization, 'Bearer ' + token);
+    assert.deepEqual(JSON.parse(options.body), {subject_type:'staff'});
+    return {ok:httpStatus===200, status:httpStatus, json:async()=>({data:{status:reviewStatus}})};
+  },
+});
+vm.runInContext(SOURCE, context);
+(async () => {
+  const settled = () => new Promise(resolve=>setImmediate(resolve));
+  vm.runInContext('startIdentityReviewStatus(readIdToken, "staff")', context);
+  await settled();
+  assert.equal(elements['identity-review'].hidden, false);
+  assert.match(status.textContent, /正在審核/);
+  reviewStatus = 'approved';
+  handlers.pageshow({persisted:true});
+  await settled();
+  assert.match(status.textContent, /已核准/);
+  reviewStatus = 'rejected';
+  handlers.visibilitychange();
+  await settled();
+  assert.match(status.textContent, /未通過/);
+  httpStatus = 503;
+  await handlers.click();
+  assert.match(status.textContent, /暫時無法查詢/);
+  token = '';
+  await handlers.click();
+  assert.match(status.textContent, /從 LINE 重新開啟/);
+})().catch(error=>{ console.error(error); process.exitCode=1; });
+'''.replace('SOURCE', json.dumps(source))
+    result = subprocess.run(['node'], input=script, text=True, encoding='utf-8', capture_output=True, timeout=10)
+    assert result.returncode == 0, result.stderr

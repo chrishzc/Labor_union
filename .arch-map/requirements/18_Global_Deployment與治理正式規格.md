@@ -68,6 +68,7 @@ Windows 開發環境可使用主機 npm 或 Docker Vite；無主機 npm 時，`s
 ### 5.3 統一管理與多機切換
 
 - `Windows管理.bat` → `scripts/launchers/manage_windows.ps1` 提供整組啟停／更新、前端更新、狀態查詢、來源部署包與依賴安裝；停止時採 run-bound 控制通道與 native PID／start-time 核對後清理，關閉選單不停止背景服務。
+- 專用 Windows 主機的「2 停止全部」及 `-Action stop` 先完成受管理程序的停機。停機成功或查無受管理程序時，才處理仍在監聽 TCP 8000、5173 的程序。管理器在終止前核對 PID、native start time 和監聽狀態，並重新查詢兩個埠，回報已釋放或仍占用的 PID。受管理停機失敗時停止操作。這項清理只由明確的停止指令觸發，適用於兩個埠專供工會系統使用的主機。
 - 完整啟動接受 `APP_ENV=development|production`，依序採用呼叫端程序設定、`.env`、預設 `development`。兩種模式均強制正式管理員驗證。Windows 正式模式的唯讀 schema 檢查只接受 loopback MySQL；FastAPI 驗證交付給 Windows Gateway 的前端產物，由該閘道提供 UI 與獨立換版。
 - 完整更新先建置成功再停啟，保留既有設定啟用的所有背景 worker；部署包排除 `.env*`、credential、runtime data 及 ignored 檔案（managed Vite build 關閉 envDir discovery）。
 - 共用網址且多台主機資料獨立時，人工確認舊機整組停止且 connector 離線後才啟新機，不同步業務資料。
@@ -88,6 +89,12 @@ Preflight 強制檢核 target identity、secret、DB principal、schema drift／
 ### 6.2 Runtime supervision
 
 分別觀測 FastAPI、React `/admin/`、Worker heartbeat／queue lag／dead letter、inbox oldest pending、MySQL connectivity／pool、public edge／TLS／signature、controlled storage 可用性與容量、backup／restore rehearsal age。Private Operations client 僅依 typed `retryable` 有上限重試；Logs 須含 correlation identity、service、release version 與 error code，嚴禁洩漏敏感內容。
+
+#### Windows 正式程序故障復原
+
+- 正常手動啟動且 `APP_ENV=production` 的 Windows 管理 runtime 就緒後，監督程序對意外退出的 FastAPI、靜態閘道、已啟用的 Worker、Monitor 或 Tunnel 個別復原。先確認原程序識別與程序樹可安全清理，再沿用該元件的啟動設定與就緒查核。FastAPI 重啟後需通過原健康檢查與 Private API 認證握手，才能補啟動已退出的 Worker。
+- 每個元件依序等待 5、15、30 秒，最多自動重啟三次。新程序穩定運行五分鐘後重置該元件的重試次數。確認安全清理失敗或重試耗盡時，由 Windows 管理器狀態與本機日誌回報，其他元件繼續運作。
+- 「停止全部」優先於等待中的重啟。前端獨立換版沿用原確認與回復流程。這項復原只在本次手動啟動成功後生效，且只處理監督程序直接管理的應用程序。Cloudflare 若由 Windows 系統服務執行，則由 Windows 管理該程序。
 
 #### 即時監測與排錯紀錄（#459）
 
@@ -131,3 +138,5 @@ production deployment、schema／data migration、backup restore／target switch
 - Knowledge 回饋清理依 `source → receipt → terminal job → request` 順序執行，published catalog 與 READY index 保持不變。
 - Log 達上限先 rotate；path escape、active writer 與未登記 root 均 fail closed；部分失敗可重跑對帳且 aggregate evidence 不含敏感資料。
 - Windows 遠端與換版驗證：無權限／anonymous 請求正確 401/拒絕、`/test` 不外傳原網站 cookie、建置失敗保留原 5173 服務與 non-frontend PIDs、部署包零 `.env*` 與秘密洩漏。
+- Windows 專用埠清理。S：隔離環境中，TCP 8000、5173 的監聽程序沒有管理紀錄。T：釋放兩個專用埠。A：執行一次「2 停止全部」。R：兩個埠均回報已釋放，其餘監聽程序保留。若受管理停機失敗或程序身分變更，拒絕終止無法安全確認的程序，並回報失敗。
+- Windows 程序復原。S：隔離環境中的 Windows 正式模式 runtime 已啟動。T：恢復故障 Worker，並能在等待重試時停止整組服務。A：讓單一 Worker 退出，等待恢復，再次讓它退出後於重試等待中選「停止全部」。另測同一元件持續啟動失敗。R：第一次退出後只更換該 Worker 的 PID 與啟動時間。手動停止後整組程序結束且無後續重啟。持續失敗達三次時，管理狀態與本機日誌指向需人工處理的元件。

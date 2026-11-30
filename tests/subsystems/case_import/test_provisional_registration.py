@@ -321,10 +321,7 @@ class _ApplicationConnection:
 
 def _pending_repository(connection):
     from infrastructure.mysql.provisional_registration_repository import MySqlProvisionalRegistrationRepository
-    from unittest.mock import Mock
-    repository = MySqlProvisionalRegistrationRepository(connection)
-    repository._delivery_tasks = Mock()
-    return repository
+    return MySqlProvisionalRegistrationRepository(connection)
 
 
 def test_demand_submission_and_replay_never_create_client_or_business_rows():
@@ -335,6 +332,7 @@ def test_demand_submission_and_replay_never_create_client_or_business_rows():
     replay = repository.apply(candidate)
     assert first.client_id is None and first.beclass_record_id is None
     assert not first.replayed and replay.replayed
+    assert not first.worker_wakeup_required and not replay.worker_wakeup_required
     assert connection.clients == connection.beclass == []
     assert connection.record["approved_by_actor"] is None
     assert not any(sql.startswith(("INSERT INTO clients", "INSERT INTO orders", "UPDATE clients"))
@@ -350,7 +348,9 @@ def test_approval_creates_roots_once_and_legacy_receipt_replay_is_preserved():
     replay = repository.approve(5, 1, "admin:8")
     assert first.client_id == replay.client_id == 17
     assert first.beclass_record_id == replay.beclass_record_id == 23
+    assert not first.worker_wakeup_required
     assert replay.replayed and not replay.worker_wakeup_required
+    assert not any("line_delivery_tasks" in sql for sql, _ in connection.statements)
     assert len(connection.clients) == len(connection.beclass) == 1
     assert connection.record["approved_by_actor"] == "admin:7"
     assert connection.record["application_version"] == 2

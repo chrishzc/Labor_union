@@ -11,7 +11,7 @@ from typing import Callable, Protocol
 from domains.finance_import.planning import (
     CanonicalFinanceImportRow, ClientReceiptReviewDiagnostic, FinanceClassificationType, FinanceImportBatchFacts, FinanceImportDisposition, FinanceImportPlan,
     build_finance_import_plan, defer_conflicting_subsidy_schemes, defer_overlapping_client_receipts,
-    defer_overlapping_outgoing_payments,
+    defer_overlapping_outgoing_payments, finance_import_batch_blocking_codes,
 )
 from domains.finance_import.transaction_classifier import TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON
 from shared_kernel.errors import ErrorCategory, TypedError
@@ -71,6 +71,7 @@ class PendingReconciliationReceipt:
     reconciled_count: int
     existing_count: int
     pending_count: int
+    payroll_backfilled_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,8 +108,13 @@ class FinanceImportWorkflowError(Exception):
 
 
 class FinanceImportWorkflow:
-    def __init__(self, repository: FinanceImportRepository, posting_port: FinanceImportFormalPostingPort, unit_of_work_factory: Callable[[], UnitOfWork]) -> None:
+    def __init__(
+        self, repository: FinanceImportRepository, posting_port: FinanceImportFormalPostingPort,
+        unit_of_work_factory: Callable[[], UnitOfWork], *,
+        backfill_pending_payroll: Callable[[tuple[CanonicalFinanceImportRow, ...]], int] | None = None,
+    ) -> None:
         self._repository = repository; self._posting_port = posting_port; self._unit_of_work_factory = unit_of_work_factory
+        self._backfill_pending_payroll = backfill_pending_payroll
 
     def exclude_unreconciled_bank_row(self, row_id, reason, actor):
         with self._unit_of_work_factory() as unit_of_work:
@@ -141,6 +147,17 @@ class FinanceImportWorkflow:
         with self._unit_of_work_factory() as unit_of_work:
             batches = tuple(self._repository.load_pending_batches())
             checked = sum(len(ids) for _, ids in batches)
+            backfilled = 0
+            if self._backfill_pending_payroll is not None:
+                backfilled = self._backfill_pending_payroll(tuple(
+                    row
+                    for facts, pending_ids in batches
+                    if not finance_import_batch_blocking_codes(facts)
+                    for row in facts.rows
+                    if row.row_identity in pending_ids
+                    and row.classification_type is FinanceClassificationType.STAFF_PAYOUT
+                    and row.disposition is FinanceImportDisposition.BUSINESS_PENDING
+                ))
             plans = tuple(self._pending_plan(facts, ids) for facts, ids in batches)
             targets = Counter(
                 target
@@ -185,7 +202,7 @@ class FinanceImportWorkflow:
                 reconciled += sum(result.outcome is FinanceDispatchOutcome.RECONCILED for result in results)
                 existing += sum(result.outcome is FinanceDispatchOutcome.EXISTING for result in results)
             unit_of_work.commit()
-            return PendingReconciliationReceipt(checked, reconciled, existing, checked - reconciled - existing)
+            return PendingReconciliationReceipt(checked, reconciled, existing, checked - reconciled - existing, backfilled)
 
     def _pending_plan(self, facts, pending_ids):
         rows = []

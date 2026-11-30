@@ -2,7 +2,7 @@
  * File: matching_schedule_confirmation_actions.test.tsx
  * Description: 保護 M3 current 日期表 recipient 發送入口與 fresh readback。
  */
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sessionClient } from '../api/auth/session_client';
 import { transport } from '../api/shared/transport';
@@ -23,13 +23,15 @@ describe('正式排班 canonical job failure transport', () => {
 });
 
 afterEach(()=>vi.restoreAllMocks());
-it('只顯示協調結果與代班，不再顯示再次確認日期表的操作',async()=>{
- vi.spyOn(serviceStartClient,'todos').mockResolvedValue({items:[],total:0,page:1,page_size:25});
- vi.spyOn(serviceStartClient,'options').mockResolvedValue({items:[]});
+it('顯示開始日期協調指引，無舊日期表操作或待辦查詢',()=>{
+ const todos = vi.spyOn(serviceStartClient,'todos').mockResolvedValue({items:[],total:0,page:1,page_size:25});
+ const options = vi.spyOn(serviceStartClient,'options').mockResolvedValue({items:[]});
  render(<MatchingScheduleAndAssignmentActions caseNo="CASE" planId={1} planSegments={[]} waitingLockAcquired={false} assignmentExists={false} onAssignmentCompleted={async()=>{}}/>);
- await screen.findByText('目前沒有待處理事項。');
- expect(screen.queryByRole('button',{name:/發送日期表|人工確認|確認排班/})).not.toBeInTheDocument();
- expect(screen.getByText(/由月嫂提交開始日期/)).toBeInTheDocument();
+ const result = within(screen.getByRole('region', { name: '服務開始與排班結果' }));
+ expect(result.getByText(/由月嫂提交開始日期/)).toBeVisible();
+ expect(result.queryByRole('button',{name:/發送日期表|人工確認|確認排班/})).not.toBeInTheDocument();
+ expect(todos).not.toHaveBeenCalled();
+ expect(options).not.toHaveBeenCalled();
 });
 
 it('有效指派缺少逐日班次時顯示待處理', async () => {

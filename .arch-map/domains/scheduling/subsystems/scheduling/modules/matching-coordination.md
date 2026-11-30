@@ -38,7 +38,7 @@
   - `subsystems/scheduling/proposed_weekly_service_projection.py` — 候選與 proposed formal plan 的 Monday–Sunday 工作日投影；current confirmed service dates 優先於偏好週休，不讀 effective schedule。
   - `ui_react/src/components/OrderInformationSheets.tsx` — 前段每週說明嵌入 Orders-owned 預計日期保存介面；週休選項即時試算但不保存，寄送讀 current 事前服務日期。
   - `ui_react/src/api/scheduling/candidate_contact_pool_client.ts` — weekly GET 讀保存日期；同一路徑 POST Preview 接受當次日期，經 Orders Preview 驗證後零寫入投影每週時數。
-  - `api/routes/matches.py` — 正式推薦包加入各月嫂的授權個人網頁連結，與三張案件資訊圖及確認動作組成同一則 LINE Flex。客戶履歷下載入口回 410。
+  - `api/routes/matches.py` — 正式推薦包納入各月嫂的授權個人網頁連結、三張獨立 LINE 圖片及確認卡，使用單次 Push。客戶履歷下載入口回 410。
   - `subsystems/line/candidate_contact_postback_application.py` — 將兩種候選意願交給 recipient-bound owner adapter，在原 UoW 提交意願與固定回覆紀錄後，由 Webhook 立即 Reply。按 webhook identity 冪等，失敗不補 Push。
   - `subsystems/scheduling/matching_notification_application.py`、`subsystems/line/matching_postback_application.py` — 客戶接受推薦依 `line-event:{event_id}` 先確認收件，背景從 Inbox 處理決策；舊卡片 `contact_requested` 只在 Webhook Reply 提供 LINE 官方帳號聯絡指引。新版寄送停用前包互動。
   - `subsystems/line/candidate_contact_coordination_worker.py` — 取消尚未送出的退役協調、群組與重新詢問工作，並提供 24 小時未回覆的唯讀提醒；R-04 資格沿用既有 case gate。

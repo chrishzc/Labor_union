@@ -309,7 +309,7 @@ def test_staff_apply_binds_exact_unclaimed_match_without_manual_review() -> None
     assert reviews.create_calls == []
     assert len(uow.outbox.items) == 1
     assert uow.committed is True
-    assert len(deliveries.items) == 1
+    assert deliveries.items == []
 
 
 def test_validate_flow_rejects_expired_link_before_identity_form_is_shown() -> None:
@@ -361,6 +361,7 @@ def test_review_approval_requires_capability_and_binds_in_one_uow() -> None:
     assert identities.bound is True
     assert reviews.decided is True
     assert receipts.items
+    assert uow.delivery_tasks.items == []
     assert uow.committed is True
 
     denied = _approve_command()
@@ -390,7 +391,7 @@ def test_delete_pending_review_records_audit_and_replays_without_delivery() -> N
         app.delete_pending(snapshot.request_id, ExpectedVersion(2), actor, key)
 
 
-def test_review_rejection_exact_replay_keeps_one_receipt_and_delivery_task() -> None:
+def test_review_rejection_exact_replay_keeps_one_receipt_without_delivery() -> None:
     snapshot = _pending_staff_review()
 
     class RejectIdentities(ApprovalIdentityRepository):
@@ -432,41 +433,7 @@ def test_review_rejection_exact_replay_keeps_one_receipt_and_delivery_task() -> 
     assert replay.outcome is LineReviewCommandOutcome.EXISTING
     assert len(identities.revocations) == 1
     assert len(receipts.items) == 1
-    assert len(deliveries.items) == 1
-    delivery = deliveries.items[0]
-    assert delivery.source_aggregate_type == "line_review_request"
-    assert delivery.source_aggregate_identity == "41"
-    assert "未通過" in json.loads(delivery.payload_json)["text"]
-
-
-def test_review_rejection_delivery_enqueue_failure_is_not_reported_as_success() -> None:
-    snapshot = _pending_staff_review()
-
-    class RejectIdentities(ApprovalIdentityRepository):
-        def revoke(self, *_):
-            return None
-
-    class FailingDeliveries:
-        def enqueue(self, _request):
-            raise RuntimeError("review delivery persistence unavailable")
-
-    uow = FakeUow(
-        reviews=ReviewDecisionRepository(snapshot),
-        identities=RejectIdentities(snapshot),
-        staff=StaffOwnerRepository(),
-        customers=SimpleNamespace(),
-        admins=SimpleNamespace(),
-        receipts=ReceiptRepository(),
-        audit=RecordingRepository(),
-        delivery_tasks=FailingDeliveries(),
-        outbox=RecordingRepository(),
-    )
-    application = LineIdentityReviewApplication(lambda: uow, lambda: NOW)
-
-    with pytest.raises(RuntimeError, match="review delivery persistence unavailable"):
-        application.decide(_reject_command())
-
-    assert uow.committed is False
+    assert deliveries.items == []
 
 
 def test_review_decision_preview_is_zero_write_and_apply_rejects_stale_preview() -> None:

@@ -34,6 +34,7 @@ from domains.scheduling.service_start import (
 )
 from shared_kernel.fingerprints import fingerprint_payload
 from shared_kernel.identities import CorrelationId, IdempotencyKey, IdempotencyReceipt
+from subsystems.line.case_information_query import load_case_information_card
 from subsystems.line.delivery_contracts import REPLY_ONLY_WEBHOOK_SOURCE
 from subsystems.line.message_copy_catalog import configured_payload
 from subsystems.line.navigation_catalog import GROUP_POSTPONEMENT_COMMAND, load_persisted_aliases
@@ -41,7 +42,6 @@ from subsystems.line.service_start_messages import (
     HELPER_TEXT_DEFAULTS,
     GROUP_ASSISTANCE_DIRECTIONS,
     SATISFACTION_SURVEY_ACTION,
-    case_information_card,
     confirm_start_date_card,
     group_guidelines_card,
     group_helper_menu_card,
@@ -953,77 +953,9 @@ class LineGroupHelperApplication:
         self._reply_flex(inbox, unit_of_work, group_id, card, "service-schedule")
 
     def _handle_case_information(self, inbox: Any, unit_of_work: Any, group_id: str, ctx: dict[str, Any]) -> None:
-        case_no = ctx["case_no"]
-        staff_name = ctx["staff_name"]
-        client_name = ctx.get("client_name")
-        sections = self._load_case_information_sections(unit_of_work, ctx)
-        conn = getattr(unit_of_work, "_connection", None)
-        bank_account_info = None
-        try:
-            from subsystems.line.service_start_messages import resolve_case_bank_account_info
-            if conn is not None:
-                with conn.cursor() as cur:
-                    bank_account_info = resolve_case_bank_account_info(cur, case_no)
-            else:
-                bank_account_info = resolve_case_bank_account_info(None, case_no)
-        except Exception:
-            bank_account_info = None
-        card = configured_payload(
-            unit_of_work,
-            "helper-case-information-card",
-            case_information_card(case_no, staff_name, sections, client_name=client_name, bank_account_info=bank_account_info),
-            {"case_no": case_no, "staff_name": staff_name},
-        )
-        self._reply_flex(inbox, unit_of_work, group_id, card, "case-information")
-
-    def _load_case_information_sections(self, unit_of_work: Any, ctx: dict[str, Any]) -> Sequence[Any]:
-        if "order_information_sections" in ctx:
-            return ctx["order_information_sections"]
-
-        repo = getattr(unit_of_work, "order_information", None)
-        if repo is not None and hasattr(repo, "load_owner_snapshot"):
-            snapshot = repo.load_owner_snapshot(ctx["case_no"], ctx.get("assignment_id"))
-            if snapshot is not None:
-                from subsystems.orders.order_information import build_formal_information_sections
-                facts = dict(snapshot.facts)
-                if ctx.get("staff_name"):
-                    facts["staff_name"] = ctx["staff_name"]
-                return build_formal_information_sections(1, facts, snapshot.field_issues)
-
-        conn = getattr(unit_of_work, "_connection", None)
-        if conn is not None:
-            from infrastructure.mysql.order_information_repository import MySqlOrderInformationRepository
-            from subsystems.orders.order_information import build_formal_information_sections
-
-            mysql_repo = MySqlOrderInformationRepository(conn)
-            snapshot = mysql_repo.load_owner_snapshot(ctx["case_no"], ctx.get("assignment_id"))
-            if snapshot is not None:
-                facts = dict(snapshot.facts)
-                if ctx.get("staff_name"):
-                    facts["staff_name"] = ctx["staff_name"]
-                return build_formal_information_sections(1, facts, snapshot.field_issues)
-
-            try:
-                from infrastructure.mysql.order_information_repository import (
-                    _CASE_SQL, _apply_explicit_rate_correction, _facts, _merge_contract_payment_facts
-                )
-                from collections.abc import Mapping
-                with conn.cursor() as cursor:
-                    cursor.execute(_CASE_SQL, (ctx["case_no"],))
-                    case = cursor.fetchone()
-                    if isinstance(case, Mapping):
-                        case = _apply_explicit_rate_correction(cursor, case, ctx["case_no"])
-                        facts, issues = _facts(case, {
-                            "assigned_start_date": case.get("planned_start_date") or ctx.get("planned_start_date"),
-                            "assigned_end_date": case.get("planned_end_date") or ctx.get("actual_end_date"),
-                            "staff_name": ctx.get("staff_name"),
-                        })
-                        _merge_contract_payment_facts(conn, ctx["case_no"], facts, use_current_order_payments=True)
-                        return build_formal_information_sections(1, facts, issues)
-            except Exception:
-                pass
-
-        return ()
+        card = load_case_information_card(unit_of_work, ctx["case_no"])
+        if card is not None:
+            self._reply_flex(inbox, unit_of_work, group_id, card, "case-information")
 
     def _handle_mutual_postponement(
         self,

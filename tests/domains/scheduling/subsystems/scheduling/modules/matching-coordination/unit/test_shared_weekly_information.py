@@ -239,12 +239,15 @@ def test_candidate_information_package_is_one_push_and_one_receipt(package_send)
                for section in second_image["document"]["sections"] for row in section["rows"])
     payload = json.loads(_request_body(request))
     assert payload["to"] == package_send.facts["recipient"]
-    (message,) = payload["messages"]
+    *images, message = payload["messages"]
+    assert len(images) == 3
+    for index, image in enumerate(images):
+        assert image["type"] == "image"
+        assert image["originalContentUrl"] == f"https://example.test/image/{index}"
+    assert message["type"] == "flex"
     assert message["contents"]["type"] == "carousel"
-    images, reply = message["contents"]["contents"][:3], message["contents"]["contents"][3:]
-    assert [image["hero"]["url"] for image in images] == [f"https://example.test/image/{index}" for index in range(3)]
-    assert all("footer" not in image for image in images)
-    (card,) = reply
+    (card,) = message["contents"]["contents"]
+    assert card["type"] == "bubble"
     assert any(item.get("text") == "有疑問請直接聯絡工會。" for item in card["body"]["contents"])
     actions = [button["action"] for button in card["footer"]["contents"]]
     assert [action["label"] for action in actions] == list(preview.reply_actions)

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import socket
 import sys
 import time
 from pathlib import Path
+from uuid import UUID
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +31,8 @@ def main() -> int:
     worker_id = arguments.worker_id or f"{socket.gethostname()}:{os.getpid()}"
     identity = runtime_identity("durable-job-worker", worker_id)
     client = PrivateOperationsClient("durable-job-worker")
+    if arguments.completed_payroll_backfill_sweep is not None:
+        return _enqueue_backfill_page(client, identity, arguments)
     if arguments.check:
         return _run_check(client, worker_id, identity, arguments)
     while True:
@@ -60,6 +64,24 @@ def _run_check(client, worker_id: str, identity, arguments: argparse.Namespace) 
     return 0
 
 
+def _enqueue_backfill_page(
+    client: PrivateOperationsClient, identity: dict[str, object], arguments: argparse.Namespace,
+) -> int:
+    try:
+        page = client.enqueue_completed_payroll_backfill({
+            "runtime_identity": identity,
+            "sweep_id": str(arguments.completed_payroll_backfill_sweep),
+            "after_case_no": arguments.backfill_after_case_no,
+            "through_case_no": arguments.backfill_through_case_no,
+            "page_size": arguments.backfill_page_size or 20,
+        })
+    except PrivateOperationError as error:
+        print(f"[PAYROLL BACKFILL] {error}", flush=True)
+        return 2
+    print(json.dumps(page, ensure_ascii=True), flush=True)
+    return 0
+
+
 def _cycle_payload(worker_id: str, identity, arguments: argparse.Namespace) -> dict[str, object]:
     return {
         "worker_id": worker_id,
@@ -74,11 +96,29 @@ def _parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run durable background jobs through the private API.")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--check", action="store_true")
+    parser.add_argument(
+        "--completed-payroll-backfill-sweep", type=UUID, metavar="UUID",
+        help="Enqueue one page of completed Payroll repair candidates; reuse the sweep ID when resuming.",
+    )
+    parser.add_argument("--backfill-after-case-no")
+    parser.add_argument("--backfill-through-case-no")
+    parser.add_argument("--backfill-page-size", type=int, choices=range(1, 101), metavar="1-100")
     parser.add_argument("--worker-id", default="")
     parser.add_argument("--poll-seconds", type=int, default=2)
     parser.add_argument("--lease-seconds", type=int, default=60)
     parser.add_argument("--retry-delay-seconds", type=int, default=15)
-    return parser.parse_args()
+    arguments = parser.parse_args()
+    if arguments.completed_payroll_backfill_sweep is not None and (arguments.once or arguments.check):
+        parser.error("a backfill page cannot be combined with --once or --check")
+    if arguments.completed_payroll_backfill_sweep is None and any(
+        value is not None for value in (
+            arguments.backfill_after_case_no,
+            arguments.backfill_through_case_no,
+            arguments.backfill_page_size,
+        )
+    ):
+        parser.error("backfill page options require --completed-payroll-backfill-sweep")
+    return arguments
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any, cast
 
+from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.payroll.calculation import AssignmentRateSnapshot, PayrollPolicyKind, PayrollTerms
 from domains.payroll.historical_calculation import (
     HistoricalAssignmentServiceFacts,
@@ -21,16 +22,20 @@ from infrastructure.mysql.payroll_rebuild_repository import (
     _amount_index,
     _load_adjustments,
     _payroll_adjustments,
+    lock_service_pay_owners,
 )
 from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_amount
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from shared_kernel.money import MoneyNTD
 from shared_kernel.validation import require_positive_half_hour
 from subsystems.payroll.rebuild_workflow import (
+    CompletedPayrollBackfillResult,
     PayrollRebuildWorkflow,
     StaffObligationAction,
     StaffObligationActionKind,
     build_source_preview,
+    missing_payroll_assignments,
+    payroll_backfill_source_reason,
 )
 
 _COMPLETED = ("歷史訂單－服務完成", "歷史訂單－帳務完成")
@@ -88,7 +93,55 @@ def sync_historical_staff_baseline_obligations(connection, case_no=None, *, dry_
     }
 
 
-def synchronize_historical_payroll(connection, case_no, *, dry_run=False, actor=None) -> dict[str, Any]:
+def synchronize_missing_completed_payroll(
+    connection: Any,
+    case_no: str,
+    *,
+    actor: ActorContext,
+    key: IdempotencyKey,
+    correlation_id: CorrelationId,
+    assignment_id: int | None = None,
+    staff_id: int | None = None,
+) -> CompletedPayrollBackfillResult:
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT status FROM orders WHERE case_no=%s FOR UPDATE", (case_no,))
+        current = cursor.fetchone()
+    if current is None:
+        return CompletedPayrollBackfillResult("skipped", "payroll_backfill_order_missing")
+    status = current["status"]
+    if status == OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED:
+        return CompletedPayrollBackfillResult("skipped", "historical_payroll_settled_source_required")
+    if status == OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED:
+        observed = synchronize_historical_payroll(
+            connection, case_no, actor=actor, _backfill_scope=(assignment_id, staff_id),
+        )
+        items = observed.get("items") or (observed,)
+        created = tuple(sorted(int(item["assignment_id"]) for item in items if item["action"] == "created"))
+        reason = observed.get("reason")
+        if created:
+            return CompletedPayrollBackfillResult("created", reason, created)
+        if reason == "already_synced":
+            return CompletedPayrollBackfillResult("unchanged")
+        return CompletedPayrollBackfillResult("skipped", reason or "payroll_backfill_source_unavailable")
+    if status != OrderLifecycleStatus.COMPLETED:
+        return CompletedPayrollBackfillResult("skipped", "payroll_backfill_order_not_completed")
+
+    repository = MySqlPayrollRebuildRepository(connection)
+    try:
+        facts = repository.load(case_no, for_update=True)
+    except ValueError as error:
+        return CompletedPayrollBackfillResult("skipped", payroll_backfill_source_reason(error))
+    existing = lock_service_pay_owners(connection, case_no)
+    return PayrollRebuildWorkflow(repository, cast(Any, None)).backfill_completed_in_unit_of_work(
+        facts, existing, actor=actor, key=key, correlation_id=correlation_id,
+        assignment_id=assignment_id, staff_id=staff_id,
+    )
+
+
+def synchronize_historical_payroll(
+    connection, case_no, *, dry_run=False, actor=None,
+    _backfill_scope: tuple[int | None, int | None] | None = None,
+) -> dict[str, Any]:
     """Borrow the caller's transaction. The order lock serializes first establishment."""
     with connection.cursor() as cursor:
         cursor.execute(
@@ -99,20 +152,43 @@ def synchronize_historical_payroll(connection, case_no, *, dry_run=False, actor=
         order = cursor.fetchone()
         if order is None or order["status"] not in _COMPLETED:
             return _skipped("historical_service_not_completed")
+        lock = " FOR UPDATE" if _backfill_scope is not None else ""
         cursor.execute(
             "SELECT e.id AS event_id, JSON_LENGTH(e.result_snapshot, '$.accounting_pending') AS pending_count "
             "FROM historical_service_day_projections p "
             "JOIN historical_service_day_events e ON e.id=p.current_event_id "
-            "WHERE p.case_no=%s AND JSON_CONTAINS_PATH(e.result_snapshot,'one','$.service_attribution_evidence')",
+            "WHERE p.case_no=%s AND JSON_CONTAINS_PATH(e.result_snapshot,'one','$.service_attribution_evidence')" + lock,
             (case_no,),
         )
         attribution = cursor.fetchone()
         if attribution:
-            return _read_attributed_payables(cursor, case_no, attribution)
-        cursor.execute(_ADOPTED_ASSIGNMENT_SQL, (case_no,))
+            outcome = _read_attributed_payables(cursor, case_no, attribution)
+            if _backfill_scope is None or _backfill_scope == (None, None) or not outcome.get("items"):
+                return outcome
+            assignment_id, staff_id = _backfill_scope
+            selected = [
+                item for item in outcome["items"]
+                if (assignment_id is None or item["assignment_id"] == assignment_id)
+                and (staff_id is None or item["staff_id"] == staff_id)
+            ]
+            return selected[0] if len(selected) == 1 else _skipped("payroll_backfill_assignment_unconfirmed")
+        cursor.execute(_ADOPTED_ASSIGNMENT_SQL.format(lock=lock), (case_no,))
         assignments = tuple(cursor.fetchall())
         if not assignments:
             return _skipped("historical_payroll_unique_assignment_required")
+
+        only_create: frozenset[int] | None = None
+        backfill_issue = None
+        if _backfill_scope is not None:
+            assignment_id, staff_id = _backfill_scope
+            only_create, backfill_issue = missing_payroll_assignments(
+                tuple((int(row["id"]), int(row["staff_id"])) for row in assignments
+                      if row["id"] is not None and row["staff_id"] is not None),
+                lock_service_pay_owners(connection, case_no),
+                assignment_id=assignment_id, staff_id=staff_id,
+            )
+            if not only_create:
+                return _skipped(backfill_issue or "already_synced")
         cursor.execute(
             "SELECT obligation_identity,assignment_id,staff_id,amount_due_ntd,due_date,status,payout_history_exists,"
             f"{effective_staff_obligation_amount('o')} AS effective_amount_due_ntd,"
@@ -131,13 +207,20 @@ def synchronize_historical_payroll(connection, case_no, *, dry_run=False, actor=
         if len(assignments) == 1:
             return _synchronize_single_assignment(
                 connection, cursor, case_no, order, assignments[0], existing, dry_run=dry_run, actor=actor,
+                missing_only=only_create is not None,
             )
-        return _synchronize_multiple_assignments(
+        result = _synchronize_multiple_assignments(
             connection, cursor, case_no, order, assignments, existing, dry_run=dry_run, actor=actor,
+            only_create=only_create,
         )
+        if backfill_issue and result["action"] == "created" and result.get("reason") is None:
+            result["reason"] = backfill_issue
+        return result
 
 
-def _synchronize_single_assignment(connection, cursor, case_no, order, assignment, existing, *, dry_run, actor):
+def _synchronize_single_assignment(
+    connection, cursor, case_no, order, assignment, existing, *, dry_run, actor, missing_only=False,
+):
     assignment_id = assignment.get("id")
     staff_id = assignment.get("staff_id")
     if assignment_id is None or staff_id is None:
@@ -216,13 +299,16 @@ def _synchronize_single_assignment(connection, cursor, case_no, order, assignmen
         payroll=payroll,
         actions=(action,),
         actor=actor,
-        case_due_date=funding.due_date,
+        case_due_date=None if missing_only else funding.due_date,
         installments=((obligation_identity, funding.portions),) if funding.portions else (),
     )
     return result
 
 
-def _synchronize_multiple_assignments(connection, cursor, case_no, order, assignments, existing, *, dry_run, actor):
+def _synchronize_multiple_assignments(
+    connection, cursor, case_no, order, assignments, existing, *, dry_run, actor,
+    only_create: frozenset[int] | None = None,
+):
     existing_by_assignment: dict[int, list[dict[str, Any]]] = {}
     orphans: list[dict[str, Any]] = []
     valid_pairs = {
@@ -310,6 +396,8 @@ def _synchronize_multiple_assignments(connection, cursor, case_no, order, assign
             original_effective_amount = MoneyNTD(int(original["effective_amount_due_ntd"]))
             if original_effective_amount.amount > 0:
                 effective_amounts_by_assignment[assignment_id] = original_effective_amount
+            if only_create is not None:
+                continue
             preserved = _preserved_existing_result(original)
             if preserved is not None:
                 outcomes.append(_original_sync_outcome(original, preserved))
@@ -328,6 +416,8 @@ def _synchronize_multiple_assignments(connection, cursor, case_no, order, assign
                 "staff_id": staff_id,
                 **_skipped("historical_payroll_service_basis_missing"),
             })
+            continue
+        if only_create is not None and assignment_id not in only_create:
             continue
         identity = f"assignment:{assignment_id}"
         person_rate = _historical_assignment_rate(identity, entry)
@@ -453,7 +543,7 @@ def _synchronize_multiple_assignments(connection, cursor, case_no, order, assign
         )
         all_dates = {item.action.due_date for item in ordered}
         has_skipped = any(item["action"] == "skipped" for item in items)
-        case_due_date = next(iter(all_dates)) if not has_skipped and len(all_dates) == 1 else None
+        case_due_date = next(iter(all_dates)) if only_create is None and not has_skipped and len(all_dates) == 1 else None
         _persist_historical_batch(
             connection,
             cursor,
@@ -791,12 +881,12 @@ SELECT a.id,a.staff_id,e.staff_id AS evidence_staff_id,e.caregiver_ordinal,e.res
         FROM historical_service_day_projections day_proj
         JOIN historical_service_day_items item ON item.event_id=day_proj.current_event_id
         WHERE day_proj.case_no=r.case_no AND item.assignment_id=a.id AND item.staff_id=a.staff_id
-        LIMIT 1) AS item_service_days,
+        LIMIT 1{lock}) AS item_service_days,
        (SELECT item.floor_fee_allocated_ntd
         FROM historical_service_day_projections day_proj
         JOIN historical_service_day_items item ON item.event_id=day_proj.current_event_id
         WHERE day_proj.case_no=r.case_no AND item.assignment_id=a.id AND item.staff_id=a.staff_id
-        LIMIT 1) AS item_floor_fee_ntd,
+        LIMIT 1{lock}) AS item_floor_fee_ntd,
        (SELECT COUNT(DISTINCT sched.work_date)
         FROM staff_schedule sched
         WHERE sched.case_no=r.case_no AND sched.assignment_id=a.id AND sched.staff_id=a.staff_id
@@ -808,7 +898,7 @@ LEFT JOIN case_staff_assignments a ON a.id=e.assignment_id AND a.staff_id=e.staf
 LEFT JOIN assignment_payroll_rate_snapshots rate ON rate.assignment_id=a.id
 LEFT JOIN case_payroll_rate_policy_snapshots base ON base.case_no=r.case_no
 WHERE r.id=(SELECT id FROM historical_order_adoption_receipts WHERE case_no=%s AND outcome='adopted'
-            ORDER BY id DESC LIMIT 1)
+            ORDER BY id DESC LIMIT 1{lock})
   AND e.resolution <> 'blank'
-ORDER BY e.caregiver_ordinal
+ORDER BY e.caregiver_ordinal{lock}
 """

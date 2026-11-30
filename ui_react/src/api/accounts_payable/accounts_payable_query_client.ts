@@ -52,6 +52,15 @@ const HistoricalPayrollSyncResponseSchema = z.object({
   success: z.literal(true),
   data: z.object({ details: z.array(HistoricalPayrollSyncOutcomeSchema).max(1) }),
 });
+const HistoricalPayrollSyncNoEligibleCaseSchema = HistoricalPayrollSyncResponseSchema.extend({
+  data: z.object({
+    details: z.tuple([]),
+    scanned_orders: z.literal(0),
+    created_count: z.literal(0),
+    updated_count: z.literal(0),
+    skipped_count: z.literal(0),
+  }),
+});
 type HistoricalPayrollSyncOutcome = z.infer<typeof HistoricalPayrollSyncOutcomeSchema>;
 export type HistoricalPayrollSyncItem = z.infer<typeof HistoricalPayrollSyncItemSchema>;
 
@@ -76,12 +85,16 @@ class DefaultAccountsPayableQueryClient implements AccountsPayableQueryClient {
     });
   }
 
-  async synchronizeHistorical(caseNo: string) {
+  async synchronizeHistorical(caseNo: string): Promise<HistoricalPayrollSyncOutcome | undefined> {
     const raw = await transport.post<unknown>(
       `/api/v1/orders/${encodeURIComponent(caseNo)}/payroll/sync-historical-baseline-obligations`,
       undefined, { token: sessionClient.getToken() },
     );
-    const detail = HistoricalPayrollSyncResponseSchema.parse(raw).data.details[0];
+    const { data } = HistoricalPayrollSyncResponseSchema.parse(raw);
+    const [detail] = data.details;
+    if (!detail && HistoricalPayrollSyncNoEligibleCaseSchema.safeParse(raw).success) {
+      return { case_no: caseNo, action: 'skipped', reason: 'historical_payroll_no_eligible_case' };
+    }
     if (detail && detail.case_no !== caseNo) {
       throw new AccountsPayableQueryError('ACCOUNTS_PAYABLE_IDENTITY_MISMATCH', '案件編號與查詢不一致。');
     }

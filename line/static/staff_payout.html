@@ -57,11 +57,21 @@ Description: 提供已驗證月嫂依目標付款月份查詢本人逐案薪資�
 
   <section id="results" aria-live="polite"></section>
 </main>
-<script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
 <script>
 let lineIdToken = "";
 let flowId = "";
 let identityReady = false;
+
+function loadLiffSdk() {
+  if (typeof liff !== "undefined") return Promise.resolve(liff);
+  return new Promise(resolve => {
+    const script = document.createElement("script");
+    script.src = "https://static.line-scdn.net/liff/edge/2/sdk.js";
+    script.onload = () => resolve(window.liff);
+    script.onerror = () => resolve(null);
+    document.head.append(script);
+  });
+}
 
 function identityPayload() {
   return {flow_id: lineIdToken ? "" : flowId, line_id_token: lineIdToken, development_line_user_id: ""};
@@ -181,6 +191,7 @@ function renderPayouts(page) {
 }
 
 async function loadPayouts() {
+  if (!identityReady) return;
   const value = document.getElementById("monthInput").value;
   if (!value) { showStatus("請先選要查的付款月份。", true); return; }
   const [year, month] = value.split("-").map(Number);
@@ -211,15 +222,19 @@ async function init() {
   document.getElementById("monthInput").value = month;
   flowId = new URLSearchParams(location.search).get("flow_id") || "";
   try {
-    const result = await fetch("/api/v1/line/identity/runtime-config").then(response => response.json());
+    const [result, sdk] = await Promise.all([
+      fetch("/api/v1/line/identity/runtime-config").then(response => response.json()),
+      loadLiffSdk(),
+    ]);
     const config = result.data || {};
     if (config.liff_id) {
-      await liff.init({liffId: config.liff_id});
-      if (!liff.isLoggedIn()) {
+      if (!sdk) throw new Error("無法載入 LINE 身分驗證。");
+      await sdk.init({liffId: config.liff_id});
+      if (!sdk.isLoggedIn()) {
         if (flowId) identityReady = true;
         else { reauthenticateLine(); return; }
       } else {
-        try { lineIdToken = liff.getIDToken() || ""; } catch (_) {}
+        try { lineIdToken = sdk.getIDToken() || ""; } catch (_) {}
       }
     }
   } catch (_) {
