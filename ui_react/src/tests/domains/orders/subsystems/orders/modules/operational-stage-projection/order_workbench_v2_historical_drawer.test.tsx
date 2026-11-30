@@ -265,7 +265,7 @@ function openCompletedDrawer(facts: HistoricalServiceAccountingQuery = completed
   return render(<StaffIdentityProvider><OrderWorkbenchV2Drawer caseNo="CASE-FUTURE" branchType="historical" onClose={vi.fn()} /></StaffIdentityProvider>);
 }
 
-async function useHistoricalCalendarDirectory() {
+async function configureHistoricalCalendarDirectory() {
   const directory = await import('../../../../../../../api/staff_directory/staff_directory_client');
   const calendar = await import('../../../../../../../api/scheduling/scheduling_current_client');
   vi.spyOn(directory, 'loadAllStaffDirectoryPages').mockResolvedValue({
@@ -278,7 +278,7 @@ async function useHistoricalCalendarDirectory() {
 }
 
 async function openHistoricalDateDraft() {
-  await useHistoricalCalendarDirectory();
+  await configureHistoricalCalendarDirectory();
   const facts = completedAccounting();
   openCompletedDrawer(facts);
   const entry = await screen.findByRole('button', { name: '更正排班與薪資' });
@@ -657,7 +657,7 @@ describe('historical Drawer immutable evidence boundary', () => {
   });
 
   it('從名冊深連結加入第二位月嫂選日期，自動計天數並以原回應預覽薪資後確認讀回', async () => {
-    await useHistoricalCalendarDirectory();
+    await configureHistoricalCalendarDirectory();
     const accounting = completedAccounting();
     const serviceDates = [{ staff_id: 42, service_dates: ['2026-09-03'] }, { staff_id: 43, service_dates: ['2026-09-06'] }];
     const command = { evidence: '依服務簽到紀錄', caregivers: [{ staff_id: 42, actual_service_days: 1 }, { staff_id: 43, actual_service_days: 1 }], service_dates_by_staff: serviceDates };
@@ -750,7 +750,7 @@ describe('historical Drawer immutable evidence boundary', () => {
   });
 
   it('更正實際時段從次要入口預覽，保留原各人天數且不補造日期', async () => {
-    await useHistoricalCalendarDirectory();
+    await configureHistoricalCalendarDirectory();
     openCompletedDrawer();
     const entry = await screen.findByRole('button', { name: '更正排班與薪資' });
     await waitFor(() => expect(entry).toBeEnabled());
