@@ -5466,14 +5466,14 @@ def test_historical_accounting_case_list_current_route_returns_client_gross_not_
                                       'payroll': {'covered': 0, 'excess': 337}})),
             )
             cursor.execute(
-                "UPDATE orders SET status='服務中',start_date='2040-01-01',actual_start_date='2040-01-01',"
+                "UPDATE orders SET status='服務中',start_date='2048-02-01',actual_start_date='2048-02-01',"
                 "pricing_policy_id=NULL,pricing_override_event_id=%s,pricing_revision=1 WHERE case_no=%s",
                 (cursor.lastrowid, case_no),
             )
             cursor.execute("INSERT INTO staff(name) VALUES('Synthetic Effective Schedule Staff')")
             scheduled_staff = int(cursor.lastrowid)
             _seed_current_financial_generation(cursor, case_no, 1, (scheduled_staff,), tuple(
-                (0, date(2040, 1, 1) + timedelta(days=day), None, True) for day in range(20)
+                (0, date(2048, 2, 1) + timedelta(days=day), None, True) for day in range(20)
             ))
             cursor.execute("INSERT INTO staff(name) VALUES('Synthetic Formal Payee')")
             formal_staff = int(cursor.lastrowid)

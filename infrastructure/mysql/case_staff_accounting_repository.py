@@ -1,7 +1,7 @@
 """Staff owner projection for one case, including effective historical facts."""
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
-from typing import Sequence
+from typing import Any, Sequence
 
 from pydantic import BaseModel
 from pymysql.connections import Connection
@@ -59,7 +59,7 @@ def query_case_staff_expected_totals_batch(
 
 
 def query_formal_staff_names_for_case_list(
-    connection: Connection, case_nos: tuple[str, ...],
+    connection: Any, case_nos: tuple[str, ...],
 ) -> dict[str, str]:
     """Read the same payable parties as the drawer, for the displayed page only."""
     if len(case_nos) > 100:
