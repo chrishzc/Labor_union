@@ -574,6 +574,43 @@ class AccountingWorkspace:
             scheme_total = funding.total_ntd
         selection = project_collection_scheme_summary(money, scheme_total, evidence, plan, direct=direct)
         scheme, conflict = selection.scheme, selection.conflict
+        cancellation_settlement = (
+            self.cancellation(case_no) if include_sources and self.cancellation else None
+        )
+        pending_reasons = list(money.pending_reasons)
+        customer_items = tuple(item for item in client_items if item.direction == "receivable") if terms.historical_stages else ()
+        if (
+            terms.historical_stages
+            and not full_subsidy
+            and gross_total is not None
+            and customer_items
+            and cancellation_settlement is None
+        ):
+            net_client_billed = (
+                sum(item.expected_ntd for item in customer_items)
+                - sum(
+                    item.expected_ntd
+                    for item in client_items
+                    if item.direction == "payable" and item.obligation_type == "refund"
+                )
+            )
+            if (
+                net_client_billed > gross_total
+                or (subsidy is not None and subsidy == 0 and net_client_billed != gross_total)
+                or (
+                    subsidy is not None
+                    and subsidy > 0
+                    and scheme in ("advance", "direct")
+                    and net_client_billed != gross_total
+                )
+                or (
+                    subsidy is not None
+                    and subsidy > 0
+                    and scheme == "split"
+                    and net_client_billed != max(0, gross_total - subsidy)
+                )
+            ):
+                pending_reasons.append("historical_client_obligations_total_mismatch")
         from domains.client_finance.subsidy_advance import subsidy_advance_due_date
         estimated_subsidy_payment_date = (
             subsidy_advance_due_date(terms.service_end_date).isoformat()
@@ -600,7 +637,7 @@ class AccountingWorkspace:
             reconciled_subsidy_evidence=evidence if include_sources else None,
             scheme_case_total_ntd=scheme_total,
             customer_paid_ntd=customer_paid, funding=funding,
-            cancellation_settlement=self.cancellation(case_no) if include_sources and self.cancellation else None,
+            cancellation_settlement=cancellation_settlement,
             bank_memos=self.bank_memos(case_no) if include_sources and self.bank_memos else (),
             subsidy_payments=_subsidy_payments(
                 scheme, subsidy, terms.service_end_date, client_name, client_items, staff_due,
@@ -613,7 +650,7 @@ class AccountingWorkspace:
             pending_bank_row_identities=terms.pending_bank_row_identities,
             historical_stages=terms.historical_stages,
             full_subsidy_eligibility=money.eligibility,
-            accounting_pending_reasons=money.pending_reasons,
+            accounting_pending_reasons=tuple(dict.fromkeys(pending_reasons)),
             subsidy_pending_reason=subsidy_detail.unavailable_reason if subsidy_detail is not None else None,
             staff_accounting_availability=self.staff_availability(case_no) if include_sources and self.staff_availability is not None else (),
         )

@@ -1,56 +1,28 @@
 /**
  * File: historical_service_accounting_entry.test.tsx
- * Description: 驗證歷史訂單實際服務天數入口由資料中心移至帳務作業，且重用既有 workbench。
+ * Description: 驗證獨立歷史訂單實際服務天數確認入口已收斂移除。
  */
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { accountingPricingClient } from '../api/client_finance/accounting_pricing_client';
 import { anomalyQueryClient } from '../api/anomalies/anomaly_query_client';
-import { historicalServiceAccountingClient } from '../api/orders/historical_service_accounting_client';
-import { ordersQueryClient } from '../api/orders/order_query_client';
+import { clientRegistryClient } from '../api/client_registry/client_registry_client';
+import { AccountingParametersDrawer } from '../components/AccountingParametersDrawer';
 import { NAV_ITEMS } from '../components/MasterLayout';
 import { DataImportPage } from '../pages/DataImportPage';
-import { HistoricalServiceAccountingPage } from '../pages/HistoricalServiceAccountingPage';
 
-const summaryPage = {
-  items: [
-    {
-      case_no: 'CASE-001',
-      client_name: '王小明',
-      order_status: 'historical_service_completed',
-      staff_name: null,
-      identity_status: null,
-      start_date: null,
-      end_date: null,
-      actual_start_date: null,
-      actual_end_date: null,
-      historical_source_start_date: null,
-      historical_source_end_date: null,
-      service_days: 30,
-      total_employer_self_pay_payable: 0,
-    },
-  ],
-  next_cursor: null,
-  etag: 'a'.repeat(64),
-} as any;
-
-describe('historical service accounting entry ownership', () => {
+describe('historical service accounting entry retirement', () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
   });
 
-  it('removes the workbench from data center and exposes it under finance navigation', async () => {
+  it('keeps data center and navigation free of the retired day-count workbench', () => {
     vi.spyOn(anomalyQueryClient, 'queryImportWarningTasks').mockResolvedValue([]);
-    vi.spyOn(ordersQueryClient, 'getOrderSummaries').mockResolvedValue(summaryPage);
 
-    const dataCenter = render(<DataImportPage />);
+    render(<DataImportPage />);
     expect(anomalyQueryClient.queryImportWarningTasks).not.toHaveBeenCalled();
     expect(screen.queryByRole('region', { name: '歷史訂單實際服務天數與帳務' })).not.toBeInTheDocument();
-    dataCenter.unmount();
-
-    render(<HistoricalServiceAccountingPage />);
-    expect(screen.getByRole('heading', { name: /歷史訂單實際服務天數設定/ })).toBeInTheDocument();
-    expect(screen.getByRole('region', { name: '歷史訂單實際服務天數與帳務' })).toBeInTheDocument();
 
     expect(NAV_ITEMS.find((item) => (item.id as string) === 'historical-service-accounting')).toBeUndefined();
     expect(NAV_ITEMS.find((item) => item.id === 'payment-reminder-settings')).toMatchObject({
@@ -59,25 +31,38 @@ describe('historical service accounting entry ownership', () => {
     });
   });
 
-  it('loads order summaries into a selector and preserves the existing query call', async () => {
-    vi.spyOn(ordersQueryClient, 'getOrderSummaries').mockResolvedValue(summaryPage);
-    const query = vi.spyOn(historicalServiceAccountingClient, 'query').mockResolvedValue({
+  it('does not render the retired historical day-count button inside AccountingParametersDrawer', async () => {
+    vi.spyOn(accountingPricingClient, 'queryCase').mockResolvedValue({
       case_no: 'CASE-001',
-      lifecycle_status: 'historical_service_completed',
-      contracted_service_days: 30,
-      service_hours_per_day: 24,
-      assignments: [],
-    } as any);
+      revision: 1,
+      source: 'legacy',
+      historical: true,
+      terms: {
+        identity_name: '一般市民',
+        rule: 'citizen',
+        subsidy_hours: 40,
+        client: { covered: 300, excess: 300 },
+        payroll: { covered: 300, excess: 300 },
+      },
+      impact: {
+        covered_hours: 40,
+        excess_hours: 80,
+        case_total_amount: 36000,
+        union_income_amount: 0,
+        client_amount: 24000,
+        staff_covered_amount: 12000,
+        staff_excess_amount: 24000,
+        staff_total_amount: 36000,
+        subsidy_amount: 12000,
+        subsidy_return_amount: 0,
+      },
+      accounting_pending: [],
+    });
+    vi.spyOn(clientRegistryClient, 'query').mockRejectedValue(new Error('skip'));
 
-    render(<HistoricalServiceAccountingPage />);
-
-    const selector = await screen.findByRole('combobox', { name: '案件編號' });
-    await waitFor(() => expect(selector).not.toBeDisabled());
-    expect(screen.getByRole('option', { name: 'CASE-001｜王小明｜historical_service_completed' })).toBeInTheDocument();
-
-    fireEvent.change(selector, { target: { value: 'CASE-001' } });
-    fireEvent.click(screen.getByRole('button', { name: '查詢服務帳務' }));
-
-    await waitFor(() => expect(query).toHaveBeenCalledWith('CASE-001'));
+    render(<AccountingParametersDrawer caseNo="CASE-001" isOpen onClose={vi.fn()} onCommitted={vi.fn()} />);
+    await screen.findByLabelText('補助身分');
+    expect(screen.queryByRole('button', { name: '調整歷史訂單服務天數' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: '歷史訂單實際服務天數與帳務' })).not.toBeInTheDocument();
   });
 });

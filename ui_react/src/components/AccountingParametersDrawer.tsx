@@ -17,7 +17,6 @@ import {
 import { clientRegistryClient } from '../api/client_registry/client_registry_client';
 import type { ClientRegistryDetail, RegistryMutationPreview } from '../api/client_registry/client_registry_schemas';
 import { ApiHttpError } from '../api/shared/typed_errors';
-import { HistoricalServiceAccountingWorkbench } from './HistoricalServiceAccountingWorkbench';
 import { HistoricalAccountingPending, HistoricalCorrectionAccounting, HistoricalTwinsPayroll } from './HistoricalCorrectionAccounting';
 import { useUnsavedChanges, useUnsavedNavigation } from './UnsavedChanges';
 import './AccountingParameters.css';
@@ -29,7 +28,6 @@ interface AccountingParametersDrawerProps {
   onClose: () => void;
   onCommitted: () => Promise<void> | void;
   initialPricing?: CasePricing | null;
-  canEditHistoricalDays?: boolean;
 }
 
 type BirthCount = '單胞胎' | '雙胞胎';
@@ -76,7 +74,6 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
   onClose,
   onCommitted,
   initialPricing,
-  canEditHistoricalDays = false,
 }) => {
   const [current, setCurrent] = useState<CasePricing | null>(null);
   const [birthCount, setBirthCount] = useState<BirthCount | null>(null);
@@ -86,7 +83,6 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
   const [loading, setLoading] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
   const [error, setError] = useState<string>('');
-  const [showHistoricalDays, setShowHistoricalDays] = useState(false);
   const [pendingSave, setPendingSave] = useState<PendingSave | null>(null);
   const [saveNotice, setSaveNotice] = useState('');
   const { requestLeave } = useUnsavedNavigation();
@@ -148,11 +144,7 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
   if (!isOpen) return null;
 
   const close = () => {
-    const proceed = () => {
-      setShowHistoricalDays(false);
-      onClose();
-    };
-    requestLeave(proceed);
+    requestLeave(onClose);
   };
 
   const handleBirthCountChange = (value: BirthCount) => {
@@ -324,15 +316,6 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
 
         {/* 抽屜內容主體 */}
         <div className="drawer-body">
-          {showHistoricalDays ? (
-            <HistoricalServiceAccountingWorkbench key={caseNo} caseNo={caseNo} onSaved={onCommitted} />
-          ) : (
-          <>
-          {canEditHistoricalDays && (
-            <button type="button" className="finance-btn-secondary" disabled={fieldsDisabled} onClick={() => setShowHistoricalDays(true)}>
-              調整歷史訂單服務天數
-            </button>
-          )}
           <div className="case-banner-note" style={{ margin: '0 0 16px 0' }}>
             <span>💡</span>
             <span>
@@ -540,18 +523,10 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
               </div>
             </>
           )}
-          </>
-          )}
         </div>
 
         {/* 抽屜底部操作按鈕 */}
         <div className="drawer-footer">
-          {showHistoricalDays ? (
-            <button type="button" className="finance-btn-secondary" onClick={() => requestLeave(() => setShowHistoricalDays(false))}>
-              返回帳務參數
-            </button>
-          ) : (
-          <>
           <button
             type="button"
             className="finance-btn-secondary"
@@ -572,8 +547,6 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
               : historicalBirth && birthChanged ? '預覽歷史胎數更正' : current?.historical ? '預覽歷史計價更正'
               : '儲存本案帳務參數並重算'}
           </button>
-          </>
-          )}
         </div>
       </div>
     </div>

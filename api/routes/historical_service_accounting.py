@@ -13,11 +13,7 @@ from api.dependencies.historical_service_accounting import (
 )
 from api.schemas.base import BaseResponse
 from api.schemas.historical_service_accounting import (
-    HistoricalServiceAccountingApplyBody,
-    HistoricalServiceAccountingPreviewBody,
-    HistoricalServiceAccountingPreviewView,
     HistoricalServiceAccountingQueryView,
-    HistoricalServiceAccountingReceiptView,
     HistoricalPrecisionRestartApplyBody,
     HistoricalPrecisionRestartPreviewBody,
     HistoricalPrecisionRestartPreviewView,
@@ -25,7 +21,7 @@ from api.schemas.historical_service_accounting import (
     HistoricalPrecisionRestartReceiptView,
 )
 from domains.orders.historical_precision_restart import HistoricalPrecisionRestartIntent
-from domains.orders.historical_service_accounting import HistoricalActualServiceDaysInput, HistoricalAssignmentServiceFact
+from domains.orders.historical_service_accounting import HistoricalAssignmentServiceFact
 from domains.orders.lifecycle import OrderLifecycleStatus
 from shared_kernel.errors import ErrorCategory, TypedError
 from shared_kernel.fingerprints import PreviewFingerprint
@@ -33,8 +29,6 @@ from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.client_finance.pricing_configuration import PricingConflict
 from subsystems.orders.historical_service_accounting_workflow import (
-    ApplyHistoricalServiceAccounting,
-    ConfirmHistoricalServiceDaysIntent,
     HistoricalServiceAccountingError,
     HistoricalAttributionIntent,
     HistoricalOrderActualStartDateFacts,
@@ -189,46 +183,6 @@ def query_historical_service_accounting(
     return _call(lambda: _query_view(workflow.query(case_no.strip())), "成功取得歷史服務帳務資料", correlation)
 
 
-@router.post(
-    "/preview", response_model=BaseResponse[HistoricalServiceAccountingPreviewView], response_model_exclude_unset=True,
-)
-def preview_historical_service_accounting(
-    body: HistoricalServiceAccountingPreviewBody,
-    case_no: str = Path(..., min_length=1, max_length=50),
-    correlation_id: _CorrelationHeader = "historical-service-accounting-preview",
-    principal: AdminPrincipal = Depends(require_system_admin),
-    workflow=Depends(get_historical_service_accounting_workflow),
-):
-    del principal
-    correlation = CorrelationId(correlation_id)
-    return _call(lambda: _preview_view(workflow.preview(_intent(case_no, body))), "歷史服務帳務 Preview 已完成", correlation)
-
-
-@router.post("/apply", response_model=BaseResponse[HistoricalServiceAccountingReceiptView])
-def apply_historical_service_accounting(
-    body: HistoricalServiceAccountingApplyBody,
-    case_no: str = Path(..., min_length=1, max_length=50),
-    idempotency_key: _IdempotencyHeader = ...,
-    correlation_id: _CorrelationHeader = ...,
-    principal: AdminPrincipal = Depends(require_system_admin),
-    workflow=Depends(get_historical_service_accounting_workflow),
-):
-    correlation = CorrelationId(correlation_id)
-    request = ApplyHistoricalServiceAccounting(
-        _intent(case_no, body),
-        body.expected_lifecycle_version,
-        body.expected_historical_day_revision,
-        body.expected_client_finance_version,
-        body.expected_payroll_version,
-        PreviewFingerprint(body.preview_fingerprint),
-        IdempotencyKey(idempotency_key),
-        ActorContext(str(principal.username or "").strip()),
-        body.reason.strip(),
-        correlation,
-    )
-    return _call(lambda: _receipt_view(workflow.apply(request)), "歷史服務帳務 Apply 已完成", correlation)
-
-
 @router.get("/precision-restart", response_model=BaseResponse[HistoricalPrecisionRestartQueryView])
 def query_historical_precision_restart(
     case_no: str = Path(..., min_length=1, max_length=50),
@@ -271,18 +225,6 @@ def apply_historical_precision_restart(
         body.reason.strip(), correlation,
     )
     return _call(lambda: _precision_receipt_view(workflow.apply(request)), "重啟正常流程 Apply 已完成", correlation)
-
-
-def _intent(case_no, body):
-    return ConfirmHistoricalServiceDaysIntent(
-        case_no.strip(),
-        tuple(
-            HistoricalActualServiceDaysInput(
-                item.assignment_identity.strip(), item.staff_id, item.actual_service_days
-            )
-            for item in body.caregivers
-        ),
-    )
 
 
 def _precision_intent(case_no, body):
@@ -368,50 +310,6 @@ def _query_view(facts):
     }
 
 
-def _preview_view(candidate):
-    facts = _query_view(candidate.facts)
-    facts.setdefault("accounting_pending", [])
-    return {
-        "facts": facts,
-        "total_actual_service_days": candidate.service_days.total_actual_service_days,
-        "total_actual_service_hours": str(candidate.service_days.total_actual_service_hours),
-        "historical_floor_fee_ntd": candidate.service_days.historical_floor_fee_ntd,
-        "historical_double_pay_days": candidate.service_days.historical_double_pay_days,
-        "historical_double_pay_hours": str(candidate.service_days.historical_double_pay_hours),
-        "allocations": [
-            {
-                "assignment_identity": item.assignment_identity,
-                "staff_id": item.staff_id,
-                "actual_service_days": item.actual_service_days,
-                "actual_service_hours": str(item.actual_service_hours),
-                "floor_fee_ntd": item.floor_fee_ntd,
-            }
-            for item in candidate.service_days.allocations
-        ],
-        "payroll_assignments": [
-            {
-                "assignment_identity": item.assignment_identity,
-                "staff_id": item.staff_id,
-                "actual_service_days": item.actual_service_days,
-                "actual_hours": item.actual_hours,
-                "double_pay_hours": item.double_pay_hours,
-                "hourly_rate_ntd": item.hourly_rate.amount,
-                "service_salary_ntd": item.service_salary.amount,
-                "floor_fee_allocated_ntd": item.floor_fee_allocated.amount,
-                "effective_adjustments_ntd": item.effective_adjustments.amount,
-                "total_payable_ntd": item.total_payable.amount,
-            }
-            for item in candidate.payroll.assignments
-        ],
-        "staff_obligation_amount_ntd": candidate.payroll.total_payable.amount,
-        "client_obligation_amount_ntd": candidate.client_finance.total_receivable.amount,
-        "client_service_receivable_ntd": candidate.client_finance.service_receivable.amount,
-        "client_subsidy_hours": candidate.client_finance.subsidy_hours,
-        "client_self_pay_service_hours": candidate.client_finance.self_pay_service_hours,
-        "preview_fingerprint": candidate.fingerprint.value,
-    }
-
-
 def _receipt_view(receipt):
     return {
         "case_no": receipt.case_no,
@@ -423,6 +321,7 @@ def _receipt_view(receipt):
         "staff_obligation_amount_ntd": receipt.staff_obligation_amount_ntd,
         "preview_fingerprint": receipt.preview_fingerprint.value,
         "replayed": receipt.replayed,
+        "accounting_pending": list(receipt.accounting_pending),
     }
 
 

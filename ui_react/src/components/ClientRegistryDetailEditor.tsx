@@ -11,7 +11,6 @@ import { ClientRegistryServiceStaff } from './ClientRegistryServiceStaff';
 import { ClientRegistryVirtualAccount } from './ClientRegistryVirtualAccount';
 import { ClientRegistryAccountingSummary } from './ClientRegistryAccountingSummary';
 import { CasePricingAdjustmentPanel } from './CasePricingAdjustmentPanel';
-import { HistoricalServiceAccountingWorkbench } from './HistoricalServiceAccountingWorkbench';
 import { HistoricalAccountingPending, HistoricalCorrectionAccounting } from './HistoricalCorrectionAccounting';
 import { useAdminOperationsViews } from '../pages/admin_operations_view_cache';
 import '../pages/ClientRegistryPage.css';
@@ -365,15 +364,6 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
       ? <dl className="registry-information-fields">{Object.entries(financeLabels).map(([field, label]) => <div key={field}><dt>{label}</dt><dd>{display(detail.finance.values![field as keyof typeof detail.finance.values])}</dd></div>)}</dl>
       : <p>{detail.finance.code === 'client_finance_bootstrap_required' ? '尚未建立客戶帳務資料。' : '客戶帳務暫時無法讀取，請重新整理。'}</p>}
       <ClientRegistryAccountingSummary caseNo={detail.case_no} revision={detail} />
-      <div className="historical-days-box" style={{ marginTop: 16, padding: '14px 16px', background: '#faf6f3', border: '1px solid #ebdcd3', borderRadius: 8 }}>
-        <details open style={{ border: 0, padding: 0, margin: 0 }}>
-          <summary style={{ cursor: 'pointer', fontWeight: 600, color: '#4a3b32', display: 'flex', alignItems: 'center', gap: 6 }}>🧮 歷史訂單實際服務天數與帳務設定（歷史案件適用）</summary>
-          <div style={{ marginTop: 10 }}>
-            <p style={{ margin: '0 0 10px', fontSize: '0.82rem', color: '#74593f' }}>適用於歷史訂單補登實際服務天數與時數，儲存後自動重算客戶應收及月嫂服務費。</p>
-            <HistoricalServiceAccountingWorkbench caseNo={detail.case_no} onSaved={refreshRelated} />
-          </div>
-        </details>
-      </div>
     </section>
     <ClientRegistryServiceStaff key={detail.case_no} caseNo={detail.case_no} revision={detail} disabled={Object.values(actions).some((action) => action.loading || action.applied || action.unknown) || termsState.busy || repairState.busy || intakeState.busy || accountState.busy || pricingState.busy} onCommitted={refreshRelated} onStateChange={setStaffState} onOpenServiceArrangement={onOpenServiceArrangement} />
     <ClientChangeHistory detail={detail} />
