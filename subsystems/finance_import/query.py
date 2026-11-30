@@ -500,8 +500,8 @@ class FinanceImportQueryService:
                             self._connection, row_id=row_id, case_no=item["cases"][0],
                         )
                         terminal_receipt_allocations(end_receipt)
-                    except ValueError:
-                        pass
+                    except ValueError as error:
+                        _preserve_unserved_receipt_blocker(cursor, item, error)
                     else:
                         item["service_end_receipt_case_no"] = end_receipt.case_no
                 if (row_id is not None and row['format_id'] == 'taishin' and row['direction'] == 'outgoing'
@@ -1517,6 +1517,22 @@ def _enrich_bank_transactions(
 
         enriched.append(_bank_transaction({**row, "counterparty_name": cp_name, "review_reason": review_reason}, cases, target, unavailable))
     return enriched
+
+
+def _preserve_unserved_receipt_blocker(cursor, item, error: ValueError) -> None:
+    from domains.orders.lifecycle import OrderLifecycleStatus
+
+    cursor.execute("SELECT status FROM orders WHERE case_no=%s", (item["cases"][0],))
+    order = cursor.fetchone()
+    if order is None or order["status"] != OrderLifecycleStatus.ESTABLISHED_UNSERVED.value:
+        return
+    code = str(error)
+    if code == "client_finance_bootstrap_required":
+        code = "late_service_end_receipt_finance_owner_missing"
+    elif not code.startswith("late_service_end_receipt_"):
+        code = "late_service_end_receipt_accounting_requires_review"
+    item["reconciliation_target"] = None
+    item["reconciliation_unavailable_reason"] = code
 
 
 def _bank_transaction(row, cases, reconciliation_target=None, reconciliation_unavailable_reason=None):

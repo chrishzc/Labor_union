@@ -139,6 +139,10 @@ def _terminal_charge_facts(
 ) -> tuple[int, int, str, int | None]:
     case_no = str(order["case_no"])
     status = str(order["status"])
+    if status == OrderLifecycleStatus.ESTABLISHED_UNSERVED:
+        historical = _historical_terminal_charge_facts(connection, cursor, case_no)
+        if historical is not None:
+            return historical
     if status in {OrderLifecycleStatus.CANCELLED, OrderLifecycleStatus.ESTABLISHED_UNSERVED}:
         settlement = query_cancellation_accounting(connection, case_no)
         if settlement is None or settlement.service_due_ntd != 0:
@@ -170,3 +174,61 @@ def _terminal_charge_facts(
                    for day in facts.charge_days)):
         raise ValueError("late_service_end_receipt_actual_service_not_verified")
     return sum(stage.amount.amount for stage in _build_stage_plans(facts)), 0, f"terms:{shortening_id}", None
+
+
+def _historical_terminal_charge_facts(
+    connection: Any, cursor: Any, case_no: str,
+) -> tuple[int, int, str, int] | None:
+    cursor.execute(
+        "SELECT r.id,r.cancellation_event_id,r.cancellation_control_event_id,r.order_version,"
+        "r.official_service_day_count,c.official_service_day_count AS event_service_days,"
+        "JSON_EXTRACT(e.facts_snapshot,'$.historical_unserved_correction') AS confirmation "
+        "FROM order_lifecycle_control_state s "
+        "JOIN order_cancellation_apply_receipts r ON r.case_no=s.case_no "
+        "AND r.cancellation_control_event_id=s.current_event_id "
+        "JOIN order_cancellation_events c ON c.case_no=r.case_no AND c.id=r.cancellation_event_id "
+        "JOIN order_lifecycle_state_events e ON e.case_no=r.case_no AND e.id=r.lifecycle_event_id "
+        "WHERE s.case_no=%s AND s.control_type='cancellation' "
+        "AND s.control_key='order_cancelled' AND s.state='active' "
+        "AND r.lifecycle_status=%s AND e.after_status=r.lifecycle_status "
+        "AND e.trigger_event='order_cancellation_applied' ORDER BY r.order_version DESC,r.id DESC LIMIT 1",
+        (case_no, OrderLifecycleStatus.ESTABLISHED_UNSERVED.value),
+    )
+    historical = cursor.fetchone()
+    if historical is None or historical["confirmation"] in (None, "null", b"null"):
+        return None
+    raw = historical["confirmation"]
+    confirmation = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    if (
+        not isinstance(confirmation, Mapping)
+        or confirmation.get("confirmed_established") is not True
+        or type(confirmation.get("confirmed_actual_service_day_count")) is not int
+        or confirmation["confirmed_actual_service_day_count"] != 0
+        or historical["official_service_day_count"] != 0
+        or historical["event_service_days"] != 0
+    ):
+        raise ValueError("late_service_end_receipt_cancellation_not_verified")
+
+    event_id = int(historical["cancellation_event_id"])
+    if confirmation.get("classification_only") is True:
+        cursor.execute(
+            "SELECT r.cancellation_event_id FROM order_cancellation_apply_receipts r "
+            "JOIN order_cancellation_events c ON c.case_no=r.case_no AND c.id=r.cancellation_event_id "
+            "JOIN client_finance_apply_receipts f ON f.case_no=r.case_no "
+            "AND JSON_EXTRACT(f.result_snapshot,'$.cancellation_settlement.cancellation_event_id')"
+            "=r.cancellation_event_id "
+            "WHERE r.case_no=%s AND r.cancellation_control_event_id=%s AND r.order_version<%s "
+            "AND r.official_service_day_count=0 AND c.official_service_day_count=0 "
+            "ORDER BY f.resulting_account_version DESC,f.id DESC LIMIT 1",
+            (case_no, historical["cancellation_control_event_id"], historical["order_version"]),
+        )
+        prior = cursor.fetchone()
+        if prior is None:
+            raise ValueError("late_service_end_receipt_finance_settlement_missing")
+        event_id = int(prior["cancellation_event_id"])
+    settlement = query_cancellation_accounting(connection, case_no, cancellation_event_id=event_id)
+    if settlement is None:
+        raise ValueError("late_service_end_receipt_finance_settlement_missing")
+    if settlement.service_due_ntd != 0:
+        raise ValueError("late_service_end_receipt_cancellation_not_verified")
+    return 0, settlement.fee_ntd, f"historical_zero_service:{historical['id']}", event_id

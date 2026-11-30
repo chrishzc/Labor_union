@@ -385,6 +385,31 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     }
   });
 
+  it('shows the historical terminal receipt blocker without installment or generic pairing actions', async () => {
+    window.location.hash = '#finance?tab=bank';
+    const blocked: FinanceBankTransaction = {
+      ...sinopac,
+      service_end_receipt_case_no: null,
+      reconciliation_target: null,
+      reconciliation_unavailable_reason: 'late_service_end_receipt_cancellation_not_verified',
+      pairing_candidates: [{ case_no: '115000001', purpose: 'client_receipt', person_id: 1,
+        estimated_subsidy_payment_date: null, estimated_self_funded_staff_due_date: null }],
+    };
+    vi.mocked(financeImportQueryClient.listBankTransactions).mockImplementation(async query => ({
+      items: [query.row_id ? blocked : sinopac], pending_count: 1, next_before_row_id: null,
+    }));
+    try {
+      render(<FinancePage />);
+      fireEvent.click(await screen.findByRole('button', { name: `核對交易 ${sinopac.reference}` }));
+      const drawer = within(await screen.findByRole('dialog', { name: '核對交易' }));
+      expect(await drawer.findByText('本案缺少可核對的正式零服務終止紀錄，無法核銷原入款。')).toBeVisible();
+      expect(drawer.queryByText('候選案件')).not.toBeInTheDocument();
+      expect(drawer.queryByRole('button', { name: '預覽核銷' })).not.toBeInTheDocument();
+    } finally {
+      window.location.hash = '';
+    }
+  });
+
   it.each([false, true])('offers single-transaction manual staff review only for backend eligibility %s', async (allowed) => {
     window.location.hash = '#finance?tab=bank';
     const row: FinanceBankTransaction = { ...taishin, direction: 'outgoing', classification_type: 'staff_payout',
