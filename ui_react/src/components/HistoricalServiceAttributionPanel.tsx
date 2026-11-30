@@ -242,7 +242,7 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
       <p>更正依據：{pending.command.evidence}；更正原因：{pending.reason}</p>
       {pending.preview.caregivers.map(item => <div key={item.staff_id}>
         <p>{staff.label(item.staff_id)} · {item.actual_service_days === null ? '服務天數待核對' : `${item.actual_service_days} 日`} · {pending.preview.accounting_pending.length > 0 ? '更正後應付試算' : '更正後應付'} {item.entitlement_ntd === null ? '待核對' : `NT$ ${item.entitlement_ntd.toLocaleString('zh-TW')}`}
-           · 原應付 {item.previous_entitlement_ntd == null ? '待核對' : `NT$ ${item.previous_entitlement_ntd.toLocaleString('zh-TW')}`} · 差額 {item.delta_ntd == null ? '待核對' : `NT$ ${item.delta_ntd.toLocaleString('zh-TW')}`}</p>
+           {' · 原應付 '}{item.previous_entitlement_ntd == null ? '待核對' : `NT$ ${item.previous_entitlement_ntd.toLocaleString('zh-TW')}`} · 差額 {item.delta_ntd == null ? '待核對' : `NT$ ${item.delta_ntd.toLocaleString('zh-TW')}`}</p>
         {!pending.preview.paid_obligations.some(paid => paid.staff_id === item.staff_id) && <p>已付：待核對 · 待付：待核對 · 本次新增應追回：待核對</p>}
         {!pending.preview.funding.some(funding => funding.staff_id === item.staff_id) && <p>原核銷：待核對</p>}
       </div>)}
