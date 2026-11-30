@@ -368,6 +368,13 @@ jobs:
           python -m pytest -q
           tests/global/integration/test_historical_restart_to_weekly_report_mysql.py::test_historical_restart_reenters_canonical_scheduling_and_weekly_report
           tests/global/integration/test_historical_restart_to_weekly_report_mysql.py::test_holiday_precise_restart_keeps_historical_origin_excluded_mysql
+
+      - name: Verify completed historical schedule occupancy on disposable MySQL
+        if: ${{ !cancelled() && steps.database.outcome == 'success' }}
+        env:
+          APP_ENV: development
+        run: >-
+          python -m pytest -vv
           tests/domains/orders/subsystems/orders/modules/historical-service-accounting/integration/test_historical_formal_schedule_disposable_mysql.py
 
       - name: Verify formal assignment Apply and replay on disposable MySQL
