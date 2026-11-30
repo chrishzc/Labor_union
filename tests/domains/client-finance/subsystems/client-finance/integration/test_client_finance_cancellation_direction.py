@@ -100,6 +100,36 @@ def test_paid_second_stage_refund_preserves_its_source_due_date(original_due):
     assert action.after_due_date == original_due
 
 
+@pytest.mark.parametrize("before_amount", [0, 5000])
+def test_zero_service_correction_only_cancels_an_outstanding_stage(before_amount):
+    planned_start = date(2026, 10, 1)
+    original_due_date = planned_start + timedelta(days=15)
+    source = ClientFinanceTermsSourceFacts(
+        "CASE-HISTORICAL-ZERO-SERVICE", 5,
+        ClientPaymentTerms(0, MoneyNTD(500), planned_start, planned_start, original_due_date),
+        (),
+        (ExistingClientStageObligation(
+            "second", PaymentStage.SECOND, MoneyNTD(before_amount), MoneyNTD(0), original_due_date, False,
+        ),),
+    )
+    terms = OrderTerms(planned_start, 30, 8, MoneyNTD(0), ServiceTimeTerms(None, None, None))
+    impact = build_client_finance_cancellation_impact(
+        source, terms, None, "historical-zero-service", confirmed_zero_service=True,
+    )
+    assert impact.blockers == ()
+    assert impact.cancellation_settlement is not None
+    assert impact.cancellation_settlement.service_due_ntd == 0
+    assert impact.cancellation_settlement.refund_due_ntd == 0
+    if before_amount == 0:
+        assert impact.actions == ()
+    else:
+        action, = impact.actions
+        assert action.action is ClientObligationActionKind.CANCEL_OPEN
+        assert action.before_amount == MoneyNTD(before_amount)
+        assert action.after_amount == MoneyNTD(0)
+        assert action.direction is ClientFinanceDirection.NO_FINANCE_CHANGE
+
+
 def test_cancellation_settlement_applies_cash_to_rendered_service_before_fee():
     case_no = "CASE-SERVED"
     service_day = date(2026, 8, 1)

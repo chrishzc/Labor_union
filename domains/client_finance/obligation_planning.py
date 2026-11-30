@@ -1090,6 +1090,10 @@ def _open_action_kind(stage_plan, existing):
     if _stage_is_unchanged(stage_plan, existing):
         return ClientObligationActionKind.UNCHANGED
     if stage_plan.amount.is_zero:
+        # An already-zero stage has no outstanding obligation to cancel, even if
+        # it retains its former due date on the stored projection.
+        if existing.contracted_amount.is_zero:
+            return ClientObligationActionKind.UNCHANGED
         return ClientObligationActionKind.CANCEL_OPEN
     return ClientObligationActionKind.REPLACE_OPEN
 
