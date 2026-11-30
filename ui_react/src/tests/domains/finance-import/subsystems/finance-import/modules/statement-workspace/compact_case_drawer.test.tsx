@@ -1740,6 +1740,100 @@ it('歷史帳務 API 契約經 strict client 解碼後交抽屜呈現，拒絕�
 });
 
 
+it.each([undefined,0,'0'])('ordinary accounting strict client accepts subsidy coverage %s without inventing a payment',async coverage=>{
+ const {financeAccountingClient:actualClient}=await vi.importActual<typeof import('../../../../../../../api/finance_import/finance_accounting_client')>('../../../../../../../api/finance_import/finance_accounting_client');
+ const original=facts().client_items[0];
+ const raw={...facts(),historical_stages:false,received_ntd:0,transactions:[],client_items:[{...original,actual_ntd:0,remaining_ntd:original.expected_ntd,has_payment:false,
+  ...(coverage===undefined?{}:{subsidy_covered_ntd:coverage})}]};
+ const token=vi.spyOn(sessionClient,'getToken').mockReturnValue('synthetic-contract-token');
+ const request=vi.spyOn(transport,'get').mockResolvedValue({success:true,message:'ok',data:raw});
+ try{
+  const decoded=await actualClient.query(caseNo);
+  expect(decoded.client_items[0].subsidy_covered_ntd).toBe(coverage===undefined?undefined:typeof coverage==='string'?0n:0);
+  expect(decoded.client_items[0].actual_ntd).toBe(0);
+  expect(decoded.client_items[0].has_payment).toBe(false);
+  vi.mocked(financeAccountingClient.query).mockResolvedValue(decoded);
+  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+  await screen.findByRole('region',{name:'各期繳款與通知，可左右捲動'});
+  expect(screen.queryByText(/補助抵充/)).not.toBeInTheDocument();
+ }finally{request.mockRestore();token.mockRestore();}
+});
+
+it.each([
+ {coverage:12000,expected:52000,remaining:1000,noncash:3000},
+ {coverage:'12000',expected:52000,remaining:1000,noncash:3000},
+ {coverage:12000,expected:48000,remaining:0,noncash:0},
+ {coverage:'12000',expected:48000,remaining:0,noncash:0},
+])('strict client preserves subsidy coverage $coverage with remaining $remaining separately from cash and other noncash in both read views',async({coverage,expected,remaining,noncash})=>{
+ const {financeAccountingClient:actualClient}=await vi.importActual<typeof import('../../../../../../../api/finance_import/finance_accounting_client')>('../../../../../../../api/finance_import/finance_accounting_client');
+ const raw={...facts(),historical_stages:true,client_items:[{...facts().client_items[0],identity:'subsidy-covered-original',
+  expected_ntd:expected,actual_ntd:36000,remaining_ntd:remaining,noncash_ntd:noncash,subsidy_covered_ntd:coverage}],transactions:[]};
+ const token=vi.spyOn(sessionClient,'getToken').mockReturnValue('synthetic-contract-token');
+ const request=vi.spyOn(transport,'get').mockResolvedValue({success:true,message:'ok',data:raw});
+ try{
+  const decoded=await actualClient.query(caseNo);
+  expect(decoded.client_items[0].subsidy_covered_ntd).toBe(typeof coverage==='string'?12000n:12000);
+  expect(decoded.client_items[0].actual_ntd).toBe(36000);
+  expect(decoded.client_items[0].noncash_ntd).toBe(noncash);
+  expect(decoded.client_items[0].remaining_ntd).toBe(remaining);
+  vi.mocked(financeAccountingClient.query).mockResolvedValue(decoded);
+  wrapper(<><FinanceCaseAccounting initialCase={caseNo} embedded/><ClientRegistryAccountingSummary caseNo={caseNo} revision={0}/></>);
+  const drawer=within(await screen.findByRole('region',{name:'各期繳款與通知，可左右捲動'}));
+  const drawerRow=drawer.getByRole('row',{name:/subsidy-covered-original/});
+  expect(drawerRow).toHaveTextContent('已收 NT$ 36,000');
+  expect(drawerRow).toHaveTextContent('補助抵充 NT$ 12,000');
+  if(remaining===0){
+   expect(drawerRow).toHaveTextContent('已結清');
+   expect(drawerRow).not.toHaveTextContent('已繳齊');
+   expect(drawerRow).not.toHaveTextContent('非現金結清');
+  }else{
+   expect(drawerRow).toHaveTextContent('待收 NT$ 1,000');
+   expect(drawerRow).toHaveTextContent('非現金結清 NT$ 3,000');
+  }
+  const registry=within(await screen.findByRole('region',{name:'歷史客戶原款項'}));
+  const registryRow=registry.getByRole('row',{name:/subsidy-covered-original/});
+  expect(registryRow).toHaveTextContent(remaining===0?'已收 36,000 元，待收 0 元':'已收 36,000 元，待收 1,000 元');
+  expect(registryRow).toHaveTextContent('補助抵充 12,000 元');
+  if(noncash>0)expect(registryRow).toHaveTextContent('非現金結清 3,000 元');
+  else expect(registryRow).not.toHaveTextContent('非現金結清');
+ }finally{request.mockRestore();token.mockRestore();}
+});
+
+it('shared accounting response decoders retain exact subsidy coverage in warnings, dismissal and manual supplement',async()=>{
+ const {financeAccountingClient:actualClient}=await vi.importActual<typeof import('../../../../../../../api/finance_import/finance_accounting_client')>('../../../../../../../api/finance_import/finance_accounting_client');
+ const raw={...facts(),client_items:[{...facts().client_items[0],subsidy_covered_ntd:'9007199254740993'}]};
+ const envelope={success:true,message:'ok',data:raw};
+ const token=vi.spyOn(sessionClient,'getToken').mockReturnValue('synthetic-contract-token');
+ const get=vi.spyOn(transport,'get').mockResolvedValue({...envelope,data:[raw]});
+ const post=vi.spyOn(transport,'post').mockResolvedValue(envelope);
+ try{
+  const warnings=await actualClient.warnings();
+  const dismissed=await actualClient.dismiss(caseNo,{item_identity:raw.client_items[0].identity,kind:'under_paid',
+   expected_ntd:52000,actual_ntd:36000,difference_ntd:16000,source_version:'1',dismissed:false,dismissed_by:null,dismissed_at:null});
+  const supplemented=await actualClient.manualSupplement(caseNo,{bank:'sinopac',direction:'client_receipt',
+   target_item:raw.client_items[0].identity,amount_ntd:1000,transaction_date:'2026-11-15'},'synthetic-supplement-key');
+  for(const result of [warnings[0],dismissed,supplemented])expect(result.client_items[0].subsidy_covered_ntd).toBe(9007199254740993n);
+ }finally{get.mockRestore();post.mockRestore();token.mockRestore();}
+});
+
+it.each([-1,'-1',0.5,'0.5','12000x','',null,true,{}])('strict client rejects invalid subsidy coverage %j',async coverage=>{
+ const {financeAccountingClient:actualClient}=await vi.importActual<typeof import('../../../../../../../api/finance_import/finance_accounting_client')>('../../../../../../../api/finance_import/finance_accounting_client');
+ const raw={...facts(),client_items:[{...facts().client_items[0],subsidy_covered_ntd:coverage}]};
+ const token=vi.spyOn(sessionClient,'getToken').mockReturnValue('synthetic-contract-token');
+ const request=vi.spyOn(transport,'get').mockResolvedValue({success:true,message:'ok',data:raw});
+ try{await expect(actualClient.query(caseNo)).rejects.toThrow(/subsidy_covered_ntd/);}
+ finally{request.mockRestore();token.mockRestore();}
+});
+
+it('strict client still rejects unrelated unknown client item fields beside valid subsidy coverage',async()=>{
+ const {financeAccountingClient:actualClient}=await vi.importActual<typeof import('../../../../../../../api/finance_import/finance_accounting_client')>('../../../../../../../api/finance_import/finance_accounting_client');
+ const raw={...facts(),client_items:[{...facts().client_items[0],subsidy_covered_ntd:0,unrecognized_coverage_ntd:1}]};
+ const token=vi.spyOn(sessionClient,'getToken').mockReturnValue('synthetic-contract-token');
+ const request=vi.spyOn(transport,'get').mockResolvedValue({success:true,message:'ok',data:raw});
+ try{await expect(actualClient.query(caseNo)).rejects.toThrow(/unrecognized_coverage_ntd/);}
+ finally{request.mockRestore();token.mockRestore();}
+});
+
 const historicalContractPath=process.env.HISTORICAL_ACCOUNTING_CONTRACT_PATH;
 it('兩入口保留待核對銀行與過期付款來源，不能視為沒有收付',async()=>{
  const data:CaseAccounting={...facts(),historical_stages:true,full_subsidy:false,full_subsidy_eligibility:true,
