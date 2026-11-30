@@ -668,6 +668,7 @@ def test_historical_accounting_preserves_stale_payment_evidence_after_zero_corre
     from infrastructure.mysql.client_payments_query_repository import (
         query_case_payment_terms,
         query_historical_client_payment_evidence_batch,
+        query_historical_collection_terms_batch,
     )
 
     case_no = 'history-evidence-' + uuid4().hex[:12]
@@ -693,6 +694,8 @@ def test_historical_accounting_preserves_stale_payment_evidence_after_zero_corre
         assert evidence is not None and evidence.account_exists and not evidence.has_current_evidence
         assert evidence.stale_identities == (identity,) and evidence.pending_bank_ids == ()
         terms = query_case_payment_terms(connection, case_no)
+        assert query_historical_collection_terms_batch(connection, (case_no,))[case_no] == terms
+        assert not terms.zero_stages
         assert 'historical_client_payment_evidence_stale' in terms.pending_reasons
         assert terms.stale_payment_evidence_identities == (identity,)
         result = build_accounting_workspace(connection).query(case_no)
@@ -707,6 +710,7 @@ def test_historical_accounting_keeps_pending_bank_candidate_without_calling_it_r
     from infrastructure.mysql.client_payments_query_repository import (
         query_case_payment_terms,
         query_historical_client_payment_evidence_batch,
+        query_historical_collection_terms_batch,
     )
 
     case_no = 'history-bank-' + uuid4().hex[:12]
@@ -730,6 +734,8 @@ def test_historical_accounting_keeps_pending_bank_candidate_without_calling_it_r
         assert unrelated is not None and unrelated.pending_bank_ids == ()
         assert not evidence.has_cash_entries
         terms = query_case_payment_terms(connection, case_no)
+        assert query_historical_collection_terms_batch(connection, (case_no,))[case_no] == terms
+        assert not terms.zero_stages
         assert 'historical_client_bank_reconciliation_required' in terms.pending_reasons
         assert terms.pending_bank_row_identities == (str(bank_id),)
         result = build_accounting_workspace(connection).query(case_no)
@@ -5144,7 +5150,7 @@ def test_historical_accounting_current_financial_days_no_generation_fallback_par
     from infrastructure.mysql.order_terms_read_model import load_client_pricing_charge_days, select_order
 
     labels = ('commitment', 'cancelled', 'converted', 'confirmation', 'stale', 'planned', 'empty-current',
-              'empty-aggregate', 'version-conflict', 'counter-conflict',
+              'completed-planned', 'empty-aggregate', 'version-conflict', 'counter-conflict',
               'missing-start', 'shortening', 'invalid-generation', 'historical', 'zero-days', 'negative-days', 'missing-terms')
     cases = {label: '466FB' + label.replace('-', '').upper() for label in labels}
     for case_no in cases.values():
@@ -5191,6 +5197,8 @@ def test_historical_accounting_current_financial_days_no_generation_fallback_par
                         'VALUES(%s,%s,%s,NULL)',
                         (case_no, int(label == 'version-conflict'), int(label == 'counter-conflict')),
                     )
+                elif label == 'completed-planned':
+                    cursor.execute("UPDATE orders SET status='訂單完成' WHERE case_no=%s", (case_no,))
                 elif label == 'historical':
                     cursor.execute("UPDATE orders SET status='歷史訂單－服務完成' WHERE case_no=%s", (case_no,))
                 elif label in ('zero-days', 'negative-days', 'missing-terms'):
@@ -5204,6 +5212,21 @@ def test_historical_accounting_current_financial_days_no_generation_fallback_par
         batch = query_current_case_financial_days_batch(recording, tuple(cases.values()))
         assert all('holidays' not in sql and 'staff_schedule' not in sql and 'scheduling_rebuild_lineage' not in sql
                    for sql, _ in recording.statements)
+        collection = query_current_case_financial_days_batch(
+            recording, (cases['planned'], cases['completed-planned'], cases['shortening']), for_collection_terms=True,
+        )
+        with connection.cursor() as cursor:
+            for label in ('planned', 'completed-planned', 'shortening'):
+                case_no = cases[label]
+                order = select_order(cursor, case_no, lock=False)
+                expected_days = load_client_pricing_charge_days(
+                    cursor, order, lock=False, allow_planned=label != 'completed-planned',
+                )
+                source = collection[case_no]
+                assert source is not None and source.charge_days == expected_days
+        assert collection[cases['completed-planned']].missing == ('formal_effective_days_required',)
+        assert collection[cases['shortening']].charge_days
+        assert batch[cases['completed-planned']].charge_days
         known = ('commitment', 'cancelled', 'converted', 'confirmation', 'stale', 'planned', 'empty-current', 'empty-aggregate')
         with connection.cursor() as cursor:
             for label in known:
@@ -5470,6 +5493,49 @@ def test_historical_accounting_staff_expected_totals_batch_matches_owner_readonl
         assert query_case_staff_expected_totals_batch(recording, ()) == {}
         assert len(recording.statements) == call_count + 1
         assert snapshot() == before
+        connection.rollback()
+    finally:
+        connection.close()
+
+
+def test_historical_accounting_current_collection_terms_batch_matches_single_mysql(database: str) -> None:
+    from domains.client_finance.reconciliation import PaymentStage
+    from infrastructure.mysql.client_payments_query_repository import (
+        query_case_payment_terms,
+        query_current_collection_terms_batch,
+    )
+
+    prefix = 'terms-batch-' + uuid4().hex[:10]
+    known, completed, no_terms, legacy, absent = (prefix + '-' + key for key in (
+        'known', 'completed', 'no-terms', 'legacy', 'absent',
+    ))
+    for case_no in (known, completed, no_terms, legacy):
+        seed_case(case_no, '一般市民')
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            for case_no in (known, completed, legacy):
+                cursor.execute('INSERT INTO client_finance_accounts(case_no) VALUES(%s)', (case_no,))
+                _seed_historical_total_original_rate(cursor, case_no)
+            cursor.execute("UPDATE orders SET status='訂單完成' WHERE case_no=%s", (completed,))
+            cursor.execute('UPDATE orders SET pricing_policy_id=NULL,pricing_override_event_id=NULL WHERE case_no=%s',
+                           (legacy,))
+        connection.commit()
+        with connection.cursor() as cursor:
+            cursor.execute('START TRANSACTION READ ONLY')
+        read = _HistoricalTotalReadConnection(connection)
+        cases = (known, completed, no_terms, legacy, absent)
+        batch = query_current_collection_terms_batch(read, cases)
+        assert batch == {case_no: query_case_payment_terms(connection, case_no) for case_no in cases[:-1]} | {absent: None}
+        assert batch[known] is not None and batch[known].funding is not None
+        assert PaymentStage.DEPOSIT in batch[known].zero_stages
+        assert batch[legacy] is not None and batch[legacy].funding is None
+        assert PaymentStage.DEPOSIT in batch[legacy].zero_stages
+        for case_no in (completed, no_terms):
+            assert batch[case_no] is not None and not batch[case_no].zero_stages
+            assert batch[case_no].funding is None
+        assert all(sql.lstrip().upper().startswith('SELECT') for sql, _ in read.statements)
+        assert query_current_collection_terms_batch(read, ()) == {}
         connection.rollback()
     finally:
         connection.close()

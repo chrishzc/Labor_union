@@ -12,8 +12,9 @@ from infrastructure.mysql import pricing_configuration_repository as pricing_rep
 @dataclass(frozen=True, slots=True)
 class CurrentCasePricingTerms:
     case_no: str
-    status: Literal['current', 'not_current', 'missing']
+    status: Literal['current', 'historical', 'not_current', 'missing']
     pricing: CasePricingTerms | None = None
+    invalid: bool = False
 
 
 class _ReadCursor(Protocol):
@@ -53,7 +54,8 @@ _case_ids = TypeAdapter(tuple[str, ...])
 
 
 def query_current_case_pricing_terms(
-    connection: PricingTermsConnection, case_nos: tuple[str, ...],
+    connection: PricingTermsConnection, case_nos: tuple[str, ...], *,
+    include_legacy_rate: bool = True, include_historical: bool = False,
 ) -> dict[str, CurrentCasePricingTerms]:
     """Borrow exact bound sources in at most two SELECTs for at most 100 cases."""
     case_nos = _case_ids.validate_python(case_nos, strict=True)
@@ -88,18 +90,21 @@ def query_current_case_pricing_terms(
         if row is None:
             result[case_no] = CurrentCasePricingTerms(case_no, 'missing')
             continue
-        if row.status.startswith('歷史'):
+        historical = row.status.startswith('歷史')
+        if historical and not include_historical:
             result[case_no] = CurrentCasePricingTerms(case_no, 'not_current')
             continue
-        result[case_no] = CurrentCasePricingTerms(case_no, 'current')
+        result[case_no] = CurrentCasePricingTerms(case_no, 'historical' if historical else 'current')
         try:
-            pricing = pricing_repository.resolve_case_pricing_terms_from_sources(row.model_dump())
+            pricing = pricing_repository.resolve_case_pricing_terms_from_sources(
+                row.model_dump(), include_legacy_rate=include_legacy_rate,
+            )
             if isinstance(pricing, PricingPolicy):
                 policies[case_no] = pricing
             else:
                 result[case_no] = replace(result[case_no], pricing=pricing)
         except ValueError:
-            continue
+            result[case_no] = replace(result[case_no], invalid=True)
 
     if not policies:
         return result
@@ -133,5 +138,5 @@ def query_current_case_pricing_terms(
             )
             result[case_no] = replace(result[case_no], pricing=terms)
         except ValueError:
-            continue
+            result[case_no] = replace(result[case_no], invalid=True)
     return result

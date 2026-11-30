@@ -50,6 +50,10 @@ class ClientZeroPaymentStageSource:
     finance_facts: ClientFinanceTermsFacts | None
 
 
+def collection_terms_allow_planned_days(status: str) -> bool:
+    return status not in ("訂單完成", "訂單取消", "成立後未服務")
+
+
 def confirm_normal_zero_payment_stages_batch(
     sources: Sequence[ClientZeroPaymentStageSource],
 ) -> dict[str, frozenset[PaymentStage] | None]:
@@ -75,6 +79,30 @@ def confirm_normal_zero_payment_stages_batch(
         else:
             result[source.case_no] = confirmed_zero_payment_stages(facts)
     return result
+
+
+def resolve_normal_collection_terms(
+    source: ClientZeroPaymentStageSource, service_end_date: date | None,
+) -> ClientCasePaymentTerms:
+    """Project the same prepared current terms for the drawer or the list."""
+    from domains.client_finance.pricing_policy import calculate_case_total_amount
+
+    facts = source.finance_facts
+    if facts is None or not facts.charge_days:
+        return ClientCasePaymentTerms(service_end_date=service_end_date)
+    pricing = facts.pricing
+    funding = None
+    if pricing is not None:
+        hours = Decimal(str(facts.service_hours_per_day))
+        funding = ClientCaseFunding(
+            facts.case_no, facts.identity_status, hours * len(facts.charge_days),
+            pricing.subsidy_hours, calculate_case_total_amount(
+                pricing, tuple((hours, False) for _ in facts.charge_days), facts.floor_fee.amount,
+            ), facts.existing_subsidy_return_count > 0,
+        )
+
+    zero_stages = confirm_normal_zero_payment_stages_batch((source,))[source.case_no]
+    return ClientCasePaymentTerms(funding, zero_stages or frozenset(), service_end_date=service_end_date)
 
 
 @dataclass(frozen=True)

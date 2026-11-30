@@ -224,7 +224,7 @@ def test_completion_preserves_current_tiered_case_pricing_and_existing_receivabl
     from decimal import Decimal
     from domains.client_finance.obligation_planning import ClientFinanceTermsSourceFacts
     from infrastructure.mysql.order_contract_completion_repository import _select_order
-    from infrastructure.mysql.order_terms_read_model import _materialize_contract_client_finance_facts
+    from infrastructure.mysql.order_terms_read_model import materialize_contract_client_finance_facts
     from infrastructure.mysql.pricing_configuration_repository import load_case_pricing
 
     order = {
@@ -270,7 +270,7 @@ def test_completion_preserves_current_tiered_case_pricing_and_existing_receivabl
         "CASE-1", 6, ClientPaymentTerms(5, MoneyNTD(400), date(2026, 7, 1), date(2026, 8, 1), None),
         (), stages, identity_status="一般市民", pricing=current_pricing,
     )
-    finance = _materialize_contract_client_finance_facts(selected,
+    finance = materialize_contract_client_finance_facts(selected,
         tuple(ClientChargeDay(date(2026, 8, day), False) for day in range(1, 7)), source)
     facts = replace(_facts(), client_finance=finance, contracted_service_day_count=6)
     preview = _workflow(_Repository(facts)).preview("CASE-1", ContractCompletionIntent.CONFIRM_COMPLETED)

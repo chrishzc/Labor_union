@@ -164,10 +164,10 @@ def load_contract_client_finance_facts(
     schedule_rows = _select_schedules(cursor, generation_row, lock)
     charge_days = _contract_charge_days(cursor, case_no, schedule_rows, lock)
     source = _load_client_finance(cursor, order_row, lock, historical_registry=historical_registry)
-    return _materialize_contract_client_finance_facts(order_row, charge_days, source)
+    return materialize_contract_client_finance_facts(order_row, charge_days, source)
 
 
-def _materialize_contract_client_finance_facts(
+def materialize_contract_client_finance_facts(
     order_row: Mapping[str, Any],
     charge_days: tuple[ClientChargeDay, ...],
     source: ClientFinanceTermsSourceFacts,
@@ -225,7 +225,7 @@ def load_calculable_client_finance_facts(
         from dataclasses import replace
         source = replace(source, effective_start_date=order_row["actual_start_date"],
             payment_terms=replace(source.payment_terms, first_payment_due_date=order_row["actual_start_date"]))
-    return _materialize_contract_client_finance_facts(order_row, days, source), source
+    return materialize_contract_client_finance_facts(order_row, days, source), source
 
 
 def find_formal_service_shortening_receipt_id(cursor, case_no: str, service_days: int) -> int | None:
@@ -790,7 +790,7 @@ def _enabled_holiday_dates(cursor: Any, order_row: Mapping[str, object], lock: b
 
 def _select_client_payment_terms(cursor, case_no, lock):
     cursor.execute(
-        _CLIENT_PAYMENT_TERMS_SQL + _lock_clause(lock),
+        _CLIENT_PAYMENT_TERMS_SQL + "WHERE a.case_no=%s" + _lock_clause(lock),
         (case_no,),
     )
     row = cursor.fetchone()
@@ -801,7 +801,7 @@ def _select_client_payment_terms(cursor, case_no, lock):
 
 def _select_client_obligations(cursor, case_no, lock):
     cursor.execute(
-        _CLIENT_OBLIGATIONS_SQL + _lock_clause(lock),
+        _CLIENT_OBLIGATIONS_SQL + "WHERE o.case_no=%s " + _CLIENT_OBLIGATION_STAGE_SUFFIX + _lock_clause(lock),
         (case_no,),
     )
     return tuple(cursor.fetchall())
@@ -862,6 +862,30 @@ def _client_obligation(row):
         manual_amount=(MoneyNTD(_integer_ntd(row["manual_amount_ntd"]))
                        if row["manual_amount_ntd"] is not None else None),
     )
+
+
+def load_client_finance_sources_batch(
+    cursor: Any, case_nos: tuple[str, ...], rate_overrides: Mapping[str, Any],
+) -> dict[str, ClientFinanceTermsSourceFacts]:
+    """Use the terms and stage projections from the single-case reader."""
+    if len(case_nos) > 100:
+        raise ValueError("client_finance_calculation_source_batch_too_large")
+    if not case_nos:
+        return {}
+    placeholders = ",".join("%s" for _ in case_nos)
+    cursor.execute(_CLIENT_PAYMENT_TERMS_SQL + f"WHERE a.case_no IN ({placeholders})", case_nos)
+    terms = {str(row["case_no"]): row for row in cursor.fetchall()}
+    cursor.execute(
+        _CLIENT_OBLIGATIONS_SQL + f"WHERE o.case_no IN ({placeholders}) " + _CLIENT_OBLIGATION_STAGE_SUFFIX,
+        case_nos,
+    )
+    obligations: dict[str, list[Mapping[str, Any]]] = {}
+    for row in cursor.fetchall():
+        obligations.setdefault(str(row["case_no"]), []).append(row)
+    return {
+        case_no: _client_finance_source(row, obligations.get(case_no, ()), rate_overrides.get(case_no))
+        for case_no, row in terms.items()
+    }
 
 
 def _load_payroll(cursor, order_row, assignment_rows, lock, *, allow_missing_payroll_rates: bool = False):
@@ -1370,7 +1394,6 @@ _CLIENT_PAYMENT_TERMS_SQL = (
     "JOIN client_payment_terms t ON t.case_no=a.case_no "
     "JOIN clients ON clients.case_no=a.case_no "
     "JOIN client_payment_terms_events e ON e.id=t.current_event_id "
-    "WHERE a.case_no=%s"
 )
 
 # An amount correction preserves allocations made before that correction.
@@ -1392,7 +1415,7 @@ _CLIENT_NET_RECEIPT_AMOUNT_SQL = (
     "WHERE a.obligation_identity=o.obligation_identity AND l.case_no=o.case_no),0)"
 )
 _CLIENT_OBLIGATIONS_SQL = (
-    "SELECT o.obligation_identity,o.obligation_type,o.direction,o.due_date,"
+    "SELECT o.case_no,o.obligation_identity,o.obligation_type,o.direction,o.due_date,"
     "CASE WHEN c.amount_mode='automatic' THEN c.effective_ntd END AS automatic_amount_ntd,"
     "CASE WHEN c.amount_mode='manual' THEN c.effective_ntd END AS manual_amount_ntd,"
     + _CLIENT_NET_RECEIPT_AMOUNT_SQL + " AS net_receipt_amount_ntd,"
@@ -1403,8 +1426,10 @@ _CLIENT_OBLIGATIONS_SQL = (
     "OR EXISTS(SELECT 1 FROM client_finance_noncash_events n WHERE n.target_identity=o.obligation_identity)) AS formal_history_exists "
     "FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id "
     "LEFT JOIN client_finance_amount_controls c ON c.obligation_identity=o.obligation_identity "
-    "WHERE o.case_no=%s AND o.obligation_type IN ('deposit','first','second') "
-    "ORDER BY o.obligation_type,o.obligation_identity"
+)
+_CLIENT_OBLIGATION_STAGE_SUFFIX = (
+    "AND o.obligation_type IN ('deposit','first','second') "
+    "ORDER BY o.case_no,o.obligation_type,o.obligation_identity"
 )
 
 _STAFF_OBLIGATIONS_SQL = (

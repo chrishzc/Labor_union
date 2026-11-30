@@ -20,7 +20,7 @@ from subsystems.client_finance.case_accounting_query import (
     ClientAccountingItem, ClientAccountingTransaction, ClientCasePaymentTerms,
     ClientCollectionTermsSource, RecordedClientPaymentTerms,
     ClientEffectiveServiceDay, ClientEffectiveServiceDatesSource,
-    ClientZeroPaymentStageSource, confirm_normal_zero_payment_stages_batch,
+    ClientZeroPaymentStageSource, collection_terms_allow_planned_days, resolve_normal_collection_terms,
 )
 
 from subsystems.client_finance.client_payments_query import (
@@ -39,10 +39,7 @@ class ClientFinanceCaseNotFound(ValueError):
 
 def query_case_payment_terms(connection, case_no: str) -> ClientCasePaymentTerms:
     """Use formal terms to prove zero stages without creating ledger or obligation rows."""
-    from decimal import Decimal
-    from domains.client_finance.pricing_policy import calculate_case_total_amount
     from infrastructure.mysql.order_terms_read_model import select_order, load_calculable_client_finance_facts
-    from subsystems.client_finance.case_accounting_query import ClientCaseFunding, ClientCasePaymentTerms
     with connection.cursor() as cursor:
         order = select_order(cursor, case_no, lock=False)
         status = str(order['status'])
@@ -62,22 +59,94 @@ def query_case_payment_terms(connection, case_no: str) -> ClientCasePaymentTerms
         if cursor.fetchone() is None:
             return ClientCasePaymentTerms(service_end_date=service_end_date)
         facts, _ = load_calculable_client_finance_facts(cursor, order, lock=False,
-            allow_planned=status not in ('訂單完成', '訂單取消', '成立後未服務'))
-    if facts is None or not facts.charge_days:
-        return ClientCasePaymentTerms(service_end_date=service_end_date)
-    pricing = facts.pricing
-    funding = None
-    if pricing is not None:
-        hours = Decimal(str(facts.service_hours_per_day))
-        funding = ClientCaseFunding(case_no, facts.identity_status, hours * len(facts.charge_days),
-            pricing.subsidy_hours, calculate_case_total_amount(pricing,
-                tuple((hours, False) for day in facts.charge_days), facts.floor_fee.amount),
-            facts.existing_subsidy_return_count > 0)
+            allow_planned=collection_terms_allow_planned_days(status))
+    return resolve_normal_collection_terms(ClientZeroPaymentStageSource(
+        case_no, status, int(order["service_days"]), facts,
+    ), service_end_date)
 
-    zero_stages = confirm_normal_zero_payment_stages_batch((ClientZeroPaymentStageSource(
-        facts.case_no, status, int(order['service_days']), facts,
-    ),))[facts.case_no]
-    return ClientCasePaymentTerms(funding, zero_stages or frozenset(), service_end_date=service_end_date)
+
+def query_current_collection_terms_batch(
+    connection: Any, case_nos: tuple[str, ...],
+) -> dict[str, ClientCasePaymentTerms | None]:
+    """Read normal terms from case-bounded owner sources, retaining missing reads."""
+    from infrastructure.mysql.current_case_financial_days import query_current_case_financial_days_batch
+    from infrastructure.mysql.current_case_pricing_terms import query_current_case_pricing_terms
+    from infrastructure.mysql.effective_case_service_rate import query_explicit_collection_rates_batch
+    from infrastructure.mysql.order_terms_read_model import (
+        load_client_finance_sources_batch,
+        materialize_contract_client_finance_facts,
+    )
+    from shared_kernel.money import MoneyNTD
+
+    if len(case_nos) > 100:
+        raise ValueError("current_collection_terms_batch_too_large")
+    cases = tuple(dict.fromkeys(_case_no(case_no) for case_no in case_nos))
+    result: dict[str, ClientCasePaymentTerms | None] = dict.fromkeys(cases)
+    if not cases:
+        return result
+
+    placeholders = ",".join("%s" for _ in cases)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT o.case_no,o.status,o.start_date,o.actual_start_date,o.end_date,o.actual_end_date,"
+            "o.service_days,o.service_hours_per_day,o.floor_fee,o.pricing_policy_id,o.pricing_override_event_id,"
+            "c.identity_status AS client_identity_status FROM orders o JOIN clients c ON c.case_no=o.case_no "
+            f"WHERE o.case_no IN ({placeholders})", cases,
+        )
+        orders = {str(row["case_no"]): row for row in cursor.fetchall()}
+        eligible: list[str] = []
+        for case_no, order in orders.items():
+            if str(order["status"]).startswith("歷史"):
+                continue
+            result[case_no] = ClientCasePaymentTerms(service_end_date=order["actual_end_date"] or order["end_date"])
+            if any(order[key] is None for key in (
+                "start_date", "service_days", "service_hours_per_day", "floor_fee", "client_identity_status",
+            )):
+                continue
+            if (order["pricing_policy_id"] is None and order["pricing_override_event_id"] is None
+                    and order["client_identity_status"] not in {"一般市民", "非市民"}):
+                continue
+            eligible.append(case_no)
+        if not eligible:
+            return result
+        headers = query_recorded_collection_terms_batch(connection, eligible)
+        eligible_cases = tuple(case_no for case_no in eligible if (
+            (root := headers[case_no]) is not None and root.account_version is not None
+            and root.recorded_terms is not None and root.recorded_terms.current_event_present
+        ))
+        if not eligible_cases:
+            return result
+        explicit_rates, invalid_rates = query_explicit_collection_rates_batch(cursor, eligible_cases)
+        sources = load_client_finance_sources_batch(cursor, eligible_cases, explicit_rates)
+
+    pricing = query_current_case_pricing_terms(connection, eligible_cases, include_legacy_rate=False)
+    charge_days = query_current_case_financial_days_batch(connection, eligible_cases, for_collection_terms=True)
+    for case_no in eligible_cases:
+        order = orders[case_no]
+        source, days, terms = sources.get(case_no), charge_days.get(case_no), pricing[case_no]
+        if case_no in invalid_rates or source is None or terms.invalid or days is None:
+            result[case_no] = None
+            continue
+        if days.missing:
+            if days.missing != ("formal_effective_days_required",):
+                result[case_no] = None
+            continue
+        if terms.pricing is not None:
+            approved = terms.pricing
+            rate = approved.client.covered if approved.subsidy_hours > 0 else approved.client.excess
+            source = replace(source, payment_terms=replace(source.payment_terms, client_hourly_rate=MoneyNTD(rate)),
+                             pricing=approved)
+        if order["actual_start_date"] is not None:
+            source = replace(source, effective_start_date=order["actual_start_date"],
+                             payment_terms=replace(source.payment_terms, first_payment_due_date=order["actual_start_date"]))
+        try:
+            facts = materialize_contract_client_finance_facts(order, days.charge_days, source)
+            result[case_no] = resolve_normal_collection_terms(ClientZeroPaymentStageSource(
+                case_no, str(order["status"]), int(order["service_days"]), facts,
+            ), order["actual_end_date"] or order["end_date"])
+        except ValueError:
+            result[case_no] = None
+    return result
 
 
 def query_recorded_collection_terms_batch(
@@ -297,16 +366,10 @@ def query_historical_client_payment_evidence_batch(
 
 
 def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end_date: date | None) -> ClientCasePaymentTerms:
-    from domains.client_finance.pricing_policy import calculate_case_total_amount
-    from domains.client_finance.subsidy_coverage import is_full_subsidy_case, normalize_subsidy_policy_identity
     from infrastructure.mysql.pricing_configuration_repository import load_case_pricing
-    from subsystems.client_finance.case_accounting_query import ClientCaseFunding, ClientCasePaymentTerms
 
     case_no = str(order['case_no'])
-    pending: list[str] = []
     pricing = load_case_pricing(cursor, order, lock=False)
-    identity = pricing.identity_name if pricing is not None else order.get('client_identity_status')
-    limit = pricing.subsidy_hours if pricing is not None else None
     cursor.execute(
         'SELECT p.total_actual_service_hours,p.total_actual_service_days,e.historical_floor_fee_ntd '
         'FROM historical_service_day_projections p '
@@ -319,12 +382,32 @@ def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end
         'ORDER BY id DESC LIMIT 1', (case_no,),
     )
     adoption = cursor.fetchone()
+    evidence = query_historical_client_payment_evidence_batch(cursor, (case_no,))[case_no]
+    if evidence is None:
+        raise ClientFinanceCaseNotFound(case_no)
+    return _resolve_historical_collection_terms(
+        order, service_end_date, pricing, adopted_volume, adoption is not None, evidence,
+    )
+
+
+def _resolve_historical_collection_terms(
+    order: Mapping[str, Any], service_end_date: date | None, pricing: Any,
+    adopted_volume: Mapping[str, Any] | None, has_adoption: bool, evidence: HistoricalClientPaymentEvidence,
+) -> ClientCasePaymentTerms:
+    from domains.client_finance.pricing_policy import calculate_case_total_amount
+    from domains.client_finance.subsidy_coverage import is_full_subsidy_case, normalize_subsidy_policy_identity
+    from subsystems.client_finance.case_accounting_query import ClientCaseFunding
+
+    case_no = str(order['case_no'])
+    pending: list[str] = []
+    identity = pricing.identity_name if pricing is not None else order.get('client_identity_status')
+    limit = pricing.subsidy_hours if pricing is not None else None
     hours = None
     floor = None
     if adopted_volume is not None:
         hours = Decimal(str(adopted_volume['total_actual_service_hours']))
         floor = int(adopted_volume['historical_floor_fee_ntd'])
-    elif adoption is not None and order.get('service_days') is not None and order.get('service_hours_per_day') is not None:
+    elif has_adoption and order.get('service_days') is not None and order.get('service_hours_per_day') is not None:
         hours = Decimal(str(order['service_days'])) * Decimal(str(order['service_hours_per_day']))
         floor = int(order['floor_fee']) if order.get('floor_fee') is not None else None
     if identity is None or normalize_subsidy_policy_identity(str(identity)) not in {'一般市民', '補助市民', '原住民', '非市民'}:
@@ -335,9 +418,6 @@ def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end
     if limit is None:
         pending.append('historical_subsidy_limit_missing')
     eligibility = pricing.is_full_subsidy(hours) if pricing is not None else is_full_subsidy_case(identity, hours, limit)
-    evidence = query_historical_client_payment_evidence_batch(cursor, (case_no,))[case_no]
-    if evidence is None:
-        raise ClientFinanceCaseNotFound(case_no)
     if not evidence.account_exists:
         pending.append('historical_client_finance_source_missing')
     if evidence.has_cash_entries:
@@ -359,6 +439,53 @@ def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end
         full_subsidy_eligibility=eligibility, pending_reasons=tuple(pending),
         stale_payment_evidence_identities=evidence.stale_identities, pending_bank_row_identities=evidence.pending_bank_ids,
     )
+
+
+def query_historical_collection_terms_batch(
+    connection: Any, case_nos: tuple[str, ...],
+) -> dict[str, ClientCasePaymentTerms | None]:
+    """Project historical terms at their original obligation grain, never three periods."""
+    from infrastructure.mysql.current_case_pricing_terms import query_current_case_pricing_terms
+
+    if len(case_nos) > 100:
+        raise ValueError("historical_collection_terms_batch_too_large")
+    cases = tuple(dict.fromkeys(_case_no(case_no) for case_no in case_nos))
+    result: dict[str, ClientCasePaymentTerms | None] = dict.fromkeys(cases)
+    if not cases:
+        return result
+
+    placeholders = ",".join("%s" for _ in cases)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT o.case_no,o.actual_end_date,o.end_date,o.service_days,o.service_hours_per_day,o.floor_fee,"
+            "c.identity_status AS client_identity_status,e.id AS volume_event_id,d.total_actual_service_hours,"
+            "e.historical_floor_fee_ntd,EXISTS(SELECT 1 FROM historical_order_adoption_receipts a "
+            "WHERE a.case_no=o.case_no AND a.outcome='adopted') AS has_adoption "
+            "FROM orders o JOIN clients c ON c.case_no=o.case_no "
+            "LEFT JOIN (historical_service_day_projections d JOIN historical_service_day_events e "
+            "ON e.id=d.current_event_id AND e.case_no=d.case_no) ON d.case_no=o.case_no "
+            f"WHERE o.case_no IN ({placeholders}) AND o.status LIKE '歷史%%'", cases,
+        )
+        orders = {str(row["case_no"]): row for row in cursor.fetchall()}
+        if not orders:
+            return result
+        evidence = query_historical_client_payment_evidence_batch(cursor, tuple(orders))
+
+    pricing = query_current_case_pricing_terms(
+        connection, tuple(orders), include_legacy_rate=False, include_historical=True,
+    )
+    for case_no, order in orders.items():
+        source = evidence[case_no]
+        if source is None or pricing[case_no].invalid:
+            continue
+        try:
+            result[case_no] = _resolve_historical_collection_terms(
+                order, order["actual_end_date"] or order["end_date"], pricing[case_no].pricing,
+                order if order["volume_event_id"] is not None else None, bool(order["has_adoption"]), source,
+            )
+        except ValueError:
+            continue
+    return result
 
 
 class MySqlClientFinanceQueryRepository:

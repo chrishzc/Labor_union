@@ -437,7 +437,9 @@ def query_historical_case_pricing_totals(
     return result
 
 
-def resolve_case_pricing_terms_from_sources(row: Mapping[str, Any]) -> CasePricingTerms | PricingPolicy | None:
+def resolve_case_pricing_terms_from_sources(
+    row: Mapping[str, Any], *, include_legacy_rate: bool = True,
+) -> CasePricingTerms | PricingPolicy | None:
     override = None
     if row['pricing_override_event_id'] is not None:
         if row['override_event_id'] is None:
@@ -456,6 +458,8 @@ def resolve_case_pricing_terms_from_sources(row: Mapping[str, Any]) -> CasePrici
         return policy
     if override is not None:
         return override
+    if not include_legacy_rate:
+        return None
     raw_rate = row['client_hourly_rate_ntd']
     if not raw_rate:
         return None

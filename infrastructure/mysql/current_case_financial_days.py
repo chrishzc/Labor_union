@@ -27,6 +27,8 @@ from infrastructure.mysql.service_date_adjustment_repository import (
     resolve_payroll_service_dates,
 )
 
+from subsystems.client_finance.case_accounting_query import collection_terms_allow_planned_days
+
 MAX_CASES = 100
 MAX_GENERATIONS_PER_CASE = 32
 MAX_ASSIGNMENTS_PER_GENERATION = 128
@@ -110,7 +112,7 @@ _case_ids = TypeAdapter(tuple[str, ...])
 
 
 def query_current_case_financial_days_batch(
-    connection: Any, case_nos: Sequence[str],
+    connection: Any, case_nos: Sequence[str], *, for_collection_terms: bool = False,
 ) -> dict[str, CurrentCaseFinancialDaysSource | None]:
     """Use the caller's read snapshot and return unknown for any incomplete case.
 
@@ -182,10 +184,18 @@ def query_current_case_financial_days_batch(
         orders[case_no] = order
     if not orders:
         return {case_no: result.get(aliases.get(case_no, case_no)) for case_no in cases}
-    shortening, failures = _load_shortening_sources(connection, tuple(orders), orders)
+    if for_collection_terms:
+        shortening: dict[str, ServiceShorteningPricingBasis | None] = dict.fromkeys(orders)
+        failures: dict[str, str] = {}
+    else:
+        shortening, failures = _load_shortening_sources(connection, tuple(orders), orders)
+    allow_planned = {
+        case_no: collection_terms_allow_planned_days(order.status) if for_collection_terms else shortening[case_no] is None
+        for case_no, order in orders.items()
+    }
     fallback_orders = {case_no: order for case_no, order in orders.items() if order.generation_id is None}
     if fallback_orders:
-        result.update(_load_no_generation_sources(connection, fallback_orders, shortening, failures))
+        result.update(_load_no_generation_sources(connection, fallback_orders, shortening, failures, allow_planned))
         orders = {case_no: order for case_no, order in orders.items() if order.generation_id is not None}
     if not orders:
         return {case_no: result.get(aliases.get(case_no, case_no)) for case_no in cases}
@@ -262,7 +272,7 @@ def query_current_case_financial_days_batch(
         try:
             days = resolve_client_pricing_charge_days(
                 order.model_dump(), {"id": generation_id}, schedules,
-                allow_planned=shortening[case_no] is None,
+                allow_planned=allow_planned[case_no],
                 committed_days=unavailable_fallback, confirmed_dates=unavailable_fallback,
                 holiday_excluded=lambda order=order: bool(order.precision_restarted), financial_days=financial_days,
             )
@@ -282,10 +292,15 @@ def query_current_case_financial_days_batch(
 def _load_no_generation_sources(
     connection: Any, orders: Mapping[str, _Order],
     shortening: Mapping[str, ServiceShorteningPricingBasis | None], failures: dict[str, str],
+    allow_planned: Mapping[str, bool],
 ) -> dict[str, CurrentCaseFinancialDaysSource]:
     for case_no in orders:
-        if case_no not in failures and shortening[case_no] is not None:
+        if case_no in failures:
+            continue
+        if shortening[case_no] is not None:
             failures[case_no] = "shortening_actual_service_dates_required"
+        elif not allow_planned[case_no]:
+            failures[case_no] = "formal_effective_days_required"
     cases = tuple(case_no for case_no in orders if case_no not in failures)
     committed: dict[str, tuple[ClientChargeDay, ...]] = dict.fromkeys(cases, ())
     confirmed: dict[str, tuple[date, ...]] = dict.fromkeys(cases, ())
