@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from infrastructure.mysql.mysql_adapter import get_connection
@@ -11,6 +12,8 @@ from shared_kernel.clock import SystemBusinessClock
 from subsystems.orders.actual_start_workflow import (
     ActualStartApplyRequest,
     ActualStartDateOnlyApplyRequest,
+    ActualStartDateOnlyPreview,
+    ActualStartPreview,
     ActualStartWorkflow,
     ActualStartWorkflowError,
     ActualStartWorkflowRepository,
@@ -25,10 +28,19 @@ class ActualStartApplication:
     def query(self, case_no: str):
         return self.repository.load_actual_start_query(case_no, for_update=False)
 
-    def preview(self, case_no, new_actual_start_date):
+    def preview(
+        self, case_no: str, new_actual_start_date: date,
+        selected_service_dates: tuple[date, ...] | None = None,
+    ) -> ActualStartDateOnlyPreview | ActualStartPreview:
         query = self.repository.load_actual_start_query(case_no, for_update=False)
         if not query.has_formal_assignments:
+            if selected_service_dates is not None:
+                raise ValueError("actual_start_manual_dates_require_normal_reschedule")
             return self.workflow.preview_date_only(query, new_actual_start_date)
+        if selected_service_dates is not None:
+            return self.workflow.preview(
+                case_no, new_actual_start_date, selected_service_dates=selected_service_dates,
+            )
         return self.workflow.preview(case_no, new_actual_start_date)
 
     def apply(self, request: ActualStartApplyRequest | ActualStartDateOnlyApplyRequest):

@@ -321,11 +321,21 @@ class MySqlOrderActualStartRepository:
         lock: bool,
         reset_service_date_adjustments: bool = False,
         business_today: date | None = None,
+        selected_service_dates: tuple[date, ...] | None = None,
     ) -> tuple[tuple[date, ...], str]:
         total_days = sum(len(item.service_dates) for item in assignments)
         if total_days <= 0:
             raise ValueError("scheduling_assignments_required")
-        horizon_end = new_date + timedelta(days=total_days * 4 + 30)
+        latest_supported_day = date.max - timedelta(days=7)
+        horizon_days = total_days * 4 + 30
+        available_days = (latest_supported_day - new_date).days
+        if available_days < 0 or (selected_service_dates is None and horizon_days > available_days):
+            raise ValueError("actual_start_calendar_horizon_exceeded")
+        horizon_end = new_date + timedelta(days=min(horizon_days, available_days))
+        if selected_service_dates is not None:
+            if selected_service_dates[-1] > horizon_end:
+                raise ValueError("actual_start_calendar_horizon_exceeded")
+            horizon_end = selected_service_dates[-1]
         with self._connection.cursor() as cursor:
             cursor.execute(
                 "SELECT c.service_type FROM orders o JOIN clients c ON c.id=o.client_id "
@@ -380,19 +390,34 @@ class MySqlOrderActualStartRepository:
                 (case_no,),
             )
             active_leave_rows = tuple(cursor.fetchall())
+            confirmed_override_dates = confirmed_dates
+            if not reset_service_date_adjustments and selected_service_dates is None:
+                cursor.execute(
+                    "SELECT 1 AS actual_start_generation FROM scheduling_aggregates g "
+                    "JOIN scheduling_command_receipts s ON s.case_no=g.case_no "
+                    "AND s.resulting_generation_id=g.effective_generation_id "
+                    "WHERE g.case_no=%s AND s.command_family='orders_actual_start_rebuild' "
+                    "LIMIT 1" + (" FOR UPDATE" if lock else ""),
+                    (case_no,),
+                )
+                generation = cursor.fetchone()
+                if generation and generation.get("actual_start_generation"):
+                    confirmed_override_dates = tuple(sorted({
+                        day for assignment in assignments for day in assignment.service_dates
+                    }))
         unavailable_staff_dates = tuple(sorted({
             (int(row["staff_id"]), row["occupancy_date"])
             for row in active_leave_rows
         }))
-        manual_work_staff_dates, manual_rest_staff_dates = ((), ()) if reset_service_date_adjustments else date_bound_manual_overrides(
+        manual_work_staff_dates, manual_rest_staff_dates = ((), ()) if reset_service_date_adjustments or selected_service_dates is not None else date_bound_manual_overrides(
             assignments,
             service_mode,
             tuple(item.holiday_date for item in holidays.holidays),
-            confirmed_dates,
+            confirmed_override_dates,
             new_date,
             horizon_end,
         )
-        dates = calculate_progressive_segment_service_dates(
+        dates = selected_service_dates if selected_service_dates is not None else calculate_progressive_segment_service_dates(
             new_date,
             assignments,
             service_mode,
