@@ -350,20 +350,20 @@ def test_persist_historical_completed_case_reconciles_once_after_all_stages(monk
 
 
 def test_terms_completion_correction_gate():
-    from datetime import date
+    from datetime import date, datetime, timezone, timedelta
     from types import SimpleNamespace
     from domains.orders.lifecycle import OrderLifecycleStatus
     from subsystems.orders.terms_workflow import (
         _completion_correction_end_date, _defer_refund_until_completion,
     )
 
-    # Counterexample: today is 12/2 and the shortened formal schedule ends
-    # 12/3. Terms never marks completion reached, so the gate stays shut
-    # and the refund defers to the formal completion owner.
+    taipei = timezone(timedelta(hours=8))
     end = date(2026, 12, 3)
 
-    def preview(status):
-        return SimpleNamespace(lifecycle_impact=SimpleNamespace(after_status=status, actual_end_date=end))
+    def preview(status, completion_instant=None, end_date=None):
+        return SimpleNamespace(lifecycle_impact=SimpleNamespace(
+            after_status=status, actual_end_date=end_date or end, completion_instant=completion_instant,
+        ))
 
     ordinary = SimpleNamespace(allow_started_service_change=False)
     early_finish = SimpleNamespace(allow_started_service_change=True)
@@ -375,6 +375,25 @@ def test_terms_completion_correction_gate():
     assert _defer_refund_until_completion(preview(OrderLifecycleStatus.IN_SERVICE), early_finish) is True
     assert _defer_refund_until_completion(preview(OrderLifecycleStatus.IN_SERVICE), ordinary) is False
     assert _defer_refund_until_completion(preview(OrderLifecycleStatus.COMPLETED), early_finish) is False
+
+    # Counterexample: saved on 12/2, shortened schedule ends 12/3 17:00.
+    # The completion instant has not passed, so no refund yet.
+    future = preview(
+        OrderLifecycleStatus.IN_SERVICE, datetime(2026, 12, 3, 17, tzinfo=taipei),
+    )
+    saved_12_2 = datetime(2026, 12, 2, 12, tzinfo=taipei)
+    assert _completion_correction_end_date(future, early_finish, saved_12_2) is None
+    assert _defer_refund_until_completion(future, early_finish, saved_12_2) is True
+
+    # Elapsed: saved on 10/6 at noon, replacement schedule ended 10/5
+    # 17:00. The last formal shift has ended, so this Apply reconciles.
+    elapsed = preview(
+        OrderLifecycleStatus.IN_SERVICE, datetime(2026, 10, 5, 17, tzinfo=taipei), date(2026, 10, 5),
+    )
+    saved_10_6 = datetime(2026, 10, 6, 12, tzinfo=taipei)
+    assert _completion_correction_end_date(elapsed, early_finish, saved_10_6) == date(2026, 10, 5)
+    assert _defer_refund_until_completion(elapsed, early_finish, saved_10_6) is False
+    assert _completion_correction_end_date(elapsed, ordinary, saved_10_6) is None
 
 
 class _CompletionCursor(_ReconcileCursor):

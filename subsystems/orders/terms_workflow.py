@@ -668,6 +668,7 @@ class OrderTermsWorkflow:
         else:
             assignment_resolution = _existing_assignment_resolution(preview.scheduling)
         if preview.client_finance_impact is not None and _client_finance_impact_mutates(preview.client_finance_impact):
+            evaluation_at = self._clock.now()
             self._repository.persist_client_finance_impact(
                 ClientFinanceImpactPersistenceCommand(
                     candidate=preview.client_finance_impact,
@@ -677,8 +678,8 @@ class OrderTermsWorkflow:
                     correlation_id=request.correlation_id,
                     source_event_family=_TERMS_SOURCE_EVENT_FAMILY,
                     source_event_id=event_id,
-                    completion_correction_end_date=_completion_correction_end_date(preview, request),
-                    defer_refund_until_completion=_defer_refund_until_completion(preview, request),
+                    completion_correction_end_date=_completion_correction_end_date(preview, request, evaluation_at),
+                    defer_refund_until_completion=_defer_refund_until_completion(preview, request, evaluation_at),
                 )
             )
         if preview.payroll_impact is not None and _payroll_impact_mutates(preview.payroll_impact):
@@ -1184,14 +1185,17 @@ def _client_finance_impact_mutates(candidate):
     return candidate.resulting_account_version != candidate.expected_account_version
 
 
-def _completion_correction_end_date(preview, request):
-    """Formal service end when this Apply corrects a completed case.
+def _completion_correction_end_date(preview, request, evaluation_at=None):
+    """Formal service end when this Apply may reconcile the refund.
 
     Terms only recomputes root facts: its lifecycle impact never marks
     service completion reached, and AutoCompleteOrderService alone
-    persists the completion transition. A started-service save therefore
-    never opens the completion refund gate here, even when the formal
-    schedule now ends tomorrow.
+    persists the completion transition. A started-service save whose
+    new formal schedule still ends in the future therefore never opens
+    the refund gate here. When the new schedule's lifecycle
+    completion_instant has already passed at the injected business
+    clock, the last formal shift has ended, so the refund reconciles
+    in this Apply's transaction without transitioning the order.
     """
     lifecycle = preview.lifecycle_impact
     end = getattr(lifecycle, "actual_end_date", None)
@@ -1203,14 +1207,24 @@ def _completion_correction_end_date(preview, request):
         OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
     }:
         return end
+    completion_instant = getattr(lifecycle, "completion_instant", None)
+    if (
+        lifecycle.after_status is OrderLifecycleStatus.IN_SERVICE
+        and getattr(request, "allow_started_service_change", False)
+        and completion_instant is not None
+        and evaluation_at is not None
+        and evaluation_at >= completion_instant
+    ):
+        return end
     return None
 
 
-def _defer_refund_until_completion(preview, request):
+def _defer_refund_until_completion(preview, request, evaluation_at=None):
     """Started-service saves adjust amounts; refunds wait for completion."""
     return bool(
         getattr(request, "allow_started_service_change", False)
         and preview.lifecycle_impact.after_status is OrderLifecycleStatus.IN_SERVICE
+        and _completion_correction_end_date(preview, request, evaluation_at) is None
     )
 
 

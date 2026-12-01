@@ -224,7 +224,12 @@ def test_formal_completion_synchronizes_payroll_without_an_unproven_payment_date
     assert action.assignment_identity == assignment_identity
     assert action.after_amount == MoneyNTD(2400)
     assert action.due_date is None
-    assert connection.cursor_value.statements == []
+    # Reading this case's formal end is allowed; the missing payroll payment
+    # date must never trigger an UPDATE or any other write here.
+    assert connection.cursor_value.statements == [(
+        "SELECT status,actual_end_date FROM orders WHERE case_no=%s",
+        ("G05-CASE",),
+    )]
 
 
 def test_auto_completion_event_immediately_forms_financial_principal_lock():
