@@ -439,10 +439,6 @@ describe('LINE 精簡流程圖與正式訊息定位', () => {
       ['helper-postponement-completed', '雙方合意延期－排程更新完成回覆', 'text'],
       ['helper-staff-assistance-ack', '專員協助－群組待辦受理回覆', 'text'],
       ['helper-staff-assistance-closed', '專員協助－已處理結案群組回覆', 'text'],
-      ['helper-guidelines-card', '客戶常見疑問－導覽卡', 'flex'],
-      ['helper-faq-ingredients', '客戶常見疑問－食材採買與準備標準回答', 'text'],
-      ['helper-faq-hours', '客戶常見疑問－每日服務時數與範圍標準回答', 'text'],
-      ['helper-faq-subsidy', '客戶常見疑問－政府補助申請與撥款標準回答', 'text'],
     ] as const;
     const current = await previews.catalog();
     vi.mocked(previews.catalog).mockResolvedValue([
@@ -464,7 +460,7 @@ describe('LINE 精簡流程圖與正式訊息定位', () => {
           ],
         };
       }
-      if (id === 'helper-menu-card' || id === 'helper-confirm-start-card' || id === 'helper-guidelines-card') {
+      if (id === 'helper-menu-card' || id === 'helper-confirm-start-card') {
         return {
           rule_id: id, template_id: `LINE-COPY-${id}`, name: id,
           content: JSON.stringify({ title: '標題', body: '說明內容' }),
@@ -493,9 +489,7 @@ describe('LINE 精簡流程圖與正式訊息定位', () => {
     fireEvent.click(screen.getByRole('button', { name: /確認開工日.*查看訊息/ }));
     fireEvent.click(screen.getByRole('button', { name: /確認開工日－客戶確認卡/ }));
     expect(onOpen).toHaveBeenCalledWith('helper-confirm-start-card', expect.objectContaining({ journeyId: 'matching' }));
-    fireEvent.click(screen.getByRole('button', { name: /客戶常見疑問.*查看訊息/ }));
-    fireEvent.click(screen.getByRole('button', { name: /客戶常見疑問－食材採買與準備標準回答/ }));
-    expect(onOpen).toHaveBeenCalledWith('helper-faq-ingredients', expect.objectContaining({ journeyId: 'matching' }));
+    expect(screen.getByText(/共用「LINE 常見問答」題庫與分類版面/)).toBeInTheDocument();
     flow.unmount();
 
     vi.spyOn(lineMessagePreviewClient, 'catalog').mockImplementation(previews.catalog);
