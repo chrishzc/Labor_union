@@ -423,6 +423,7 @@ const context = vm.createContext({
     removeItem(name) { values.delete(name); },
   },
   canSendPostponeToGroup: () => true,
+  postponeGroupBlockReason: () => null,
   postponeSelectionKey: () => 'original-selection',
   renderPostponeCheck() {}, renderPostponeCalendar() {}, updatePostponePairs() {},
   sentPostponeState: () => ({status: 'sent'}),

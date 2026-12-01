@@ -138,7 +138,12 @@ def _caregiver_fact_rows(kind, facts):
         ("服務縣市", facts.get("city") or "未提供"),
     )
     if kind is MatchingNotificationKind.CAREGIVER_INFO_1:
-        return (*common, ("服務方式", facts.get("service_type") or "未提供"))
+        rows = [*common, ("服務方式", facts.get("service_type") or "未提供")]
+        if facts.get("staff_salary_total"):
+            rows.append(("預估總薪資", facts.get("staff_salary_total")))
+        if facts.get("staff_salary_due"):
+            rows.append(("預計付款日", facts.get("staff_salary_due")))
+        return tuple(rows)
     return (
         *common,
         ("服務時段", facts.get("service_time") or "未提供"),

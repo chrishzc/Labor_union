@@ -445,6 +445,7 @@ class MatchingNotificationApplication:
         facts = unit_of_work.matching_notifications.caregiver_card_facts(
             command.plan.plan_id,
             command.segment_id,
+            include_salary_trial=command.notification_kind is MatchingNotificationKind.CAREGIVER_INFO_1,
         )
         token = self._token_factory()
         payload_json = caregiver_information_card(command.notification_kind, facts, token)

@@ -73,7 +73,8 @@ class _MatchingRepository:
     def get_manual_customer_profiles_result(self, key, fingerprint):
         return None
 
-    def caregiver_card_facts(self, plan_id, segment_id):
+    def caregiver_card_facts(self, plan_id, segment_id, *, include_salary_trial=False):
+        self.salary_trial_requested = include_salary_trial
         return {
             "case_no": "CASE-1",
             "start_date": "2026-09-01",
@@ -295,7 +296,11 @@ def test_manual_customer_profiles_requires_preview_and_appends_distinct_evidence
     assert unit_of_work.committed is True
 
 
-def test_caregiver_card_intent_action_and_delivery_share_one_commit() -> None:
+@pytest.mark.parametrize("kind,with_salary", (
+    (MatchingNotificationKind.CAREGIVER_INFO_1, True),
+    (MatchingNotificationKind.CAREGIVER_INFO_2, False),
+))
+def test_caregiver_card_intent_action_and_delivery_share_one_commit(kind, with_salary) -> None:
     unit_of_work = _UnitOfWork(_state())
     application = MatchingNotificationApplication(
         lambda: unit_of_work,
@@ -306,7 +311,7 @@ def test_caregiver_card_intent_action_and_delivery_share_one_commit() -> None:
     command = RequestCaregiverInformationCommand(
         MatchingPlanReference("CASE-1", 10, 0),
         20,
-        MatchingNotificationKind.CAREGIVER_INFO_1,
+        kind,
         ActorContext("admin:1", ("line.matching.send",)),
         ExpectedVersion(0),
         IdempotencyKey("matching-info:1"),
@@ -316,6 +321,7 @@ def test_caregiver_card_intent_action_and_delivery_share_one_commit() -> None:
     result = application.request_caregiver_information(command)
 
     assert result.line_delivery_task_id == LineDeliveryTaskId(41)
+    assert unit_of_work.matching_notifications.salary_trial_requested is with_salary
     assert unit_of_work.committed
     assert unit_of_work.matching_notifications.intent_arguments["recipient"] == LineUserId(
         "U-caregiver"
