@@ -288,7 +288,7 @@ def _build_assignment_candidate(
             covered_salary += covered
             excess_salary += excess
         service_salary = MoneyNTD(covered_salary + excess_salary)
-    total_payable = service_salary + floor_fee + adjustments
+    total_payable = service_salary + floor_fee
     return AssignmentPayrollCandidate(
         assignment_identity=facts.assignment_identity,
         staff_id=facts.staff_id,
@@ -298,7 +298,7 @@ def _build_assignment_candidate(
         hourly_rate=rate.hourly_rate,
         service_salary=service_salary,
         floor_fee_allocated=floor_fee,
-        effective_adjustments=adjustments,
+        effective_adjustments=MoneyNTD(0),
         total_payable=total_payable,
         covered_salary=covered_salary,
         covered_holiday_salary=covered_holiday_salary,

@@ -906,3 +906,38 @@ def test_completed_full_subsidy_rebuild_updates_entitlement_without_funding_assi
         "service_days": 1, "service_hours_per_day": 8, "floor_fee": floor, "identity_status": identity}, (), (), (), (), (), pricing if bound else None)
     candidate = build_case_payroll_candidate(facts.service_facts, facts.rate_snapshots, facts.terms, facts.adjustments)
     assert candidate.total_payable == MoneyNTD(5600 + floor)
+
+
+def test_preview_recalculates_unpaid_due_date_when_formal_schedule_changes():
+    unpaid = ExistingStaffObligation("assignment:8", "old-8", MoneyNTD(3400), False, date(2026, 9, 15))
+    unpaid_preview = PayrollRebuildWorkflow(
+        _Repository(replace(_facts((unpaid,), due_date=date(2026, 10, 15)), recalculate_projected_due_date=True)),
+        _UnitOfWork,
+    ).preview("CASE-1")
+    assert unpaid_preview.actions[0].action is StaffObligationActionKind.REPLACE_UNPAID
+    assert unpaid_preview.actions[0].due_date == date(2026, 10, 15)
+
+    paid = ExistingStaffObligation("assignment:8", "old-8", MoneyNTD(3400), True, date(2026, 9, 15))
+    paid_preview = PayrollRebuildWorkflow(
+        _Repository(replace(_facts((paid,), due_date=date(2026, 10, 15)), recalculate_projected_due_date=True)),
+        _UnitOfWork,
+    ).preview("CASE-1")
+    assert paid_preview.actions[0].action is StaffObligationActionKind.UNCHANGED
+    assert paid_preview.actions[0].due_date == date(2026, 9, 15)
+
+
+def test_baseline_counts_holiday_addition_once_and_ignores_adjustments():
+    from domains.payroll.calculation import PayrollAdjustment, build_case_payroll_candidate
+
+    day = date(2026, 8, 1)
+    service = OfficialAssignmentServiceFacts("assignment:8", 17, (day,), double_pay_dates=(day,))
+    candidate = build_case_payroll_candidate(
+        (service,),
+        (rate_snapshot("assignment:8", "policy-1", PayrollPolicyKind.CITIZEN),),
+        PayrollTerms(1, 8, MoneyNTD(1000)),
+        (PayrollAdjustment("assignment:8", MoneyNTD(500)),),
+    )
+    # 8h * 300 + 8h * 300 holiday = 4800 service_salary; + 1000 floor = 5800 (adjustments excluded)
+    assert candidate.assignments[0].service_salary == MoneyNTD(4800)
+    assert candidate.assignments[0].effective_adjustments == MoneyNTD(0)
+    assert candidate.total_payable == MoneyNTD(5800)

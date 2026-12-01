@@ -60,3 +60,46 @@ def test_service_shortening_preserves_manually_set_receivable_in_preview():
     assert action.direction is ClientFinanceDirection.NO_FINANCE_CHANGE
     assert action.before_amount == action.after_amount == MoneyNTD(10000)
     assert not _stage_settled(stage, existing)
+
+
+def test_persist_historical_source_amounts_passes_cash_refund_only_for_stage(monkeypatch):
+    from types import SimpleNamespace
+    from infrastructure.mysql import client_difference_repository as repo
+
+    recorded = []
+    monkeypatch.setattr(
+        repo, '_set_client_amount',
+        lambda *args, **kwargs: recorded.append((args, kwargs)),
+    )
+    monkeypatch.setattr(repo, '_amount_event', lambda *args, **kwargs: None)
+
+    class Cursor:
+        def __init__(self):
+            self.answers = iter([{'aggregate_version': 2}, {'obligation_type': 'first'}])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def execute(self, sql, params=()):
+            pass
+
+        def fetchone(self):
+            return next(self.answers)
+
+    plan = SimpleNamespace(
+        case_no='CASE-H1',
+        client_changed=True,
+        client_version=2,
+        new_deposit=None,
+        client_updates=(
+            SimpleNamespace(identity='client-first:CASE-H1', computed=8400, before_computed=12000, effective=8400, before_effective=12000, mode='automatic'),
+        ),
+    )
+    repo.persist_historical_source_amounts(
+        SimpleNamespace(cursor=lambda: Cursor()), plan, 'admin', 'historical repricing', 'hist-key-1',
+    )
+    assert len(recorded) == 1
+    assert recorded[0][1]['cash_refund_only'] is True

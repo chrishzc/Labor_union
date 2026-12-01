@@ -1285,3 +1285,76 @@ def test_actual_start_auto_cancels_or_recomputes_unoccurred_future_defer(monkeyp
         and params == (8, 7)
         for sql, params in preserve_cursor.statements
     )
+
+
+def test_actual_start_syncs_client_and_payroll_in_same_uow_and_respects_22a_protection(monkeypatch) -> None:
+    from infrastructure.mysql import order_actual_start_repository as repo_mod
+    from infrastructure.mysql import automatic_client_accounting, holiday_repricing, order_terms_read_model, payroll_rebuild_repository
+    from subsystems.payroll import rebuild_workflow
+
+    calls = []
+
+    class FakeCursor:
+        def __init__(self, has_payroll: bool):
+            self._has_payroll = has_payroll
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def execute(self, sql, params=()):
+            self._last = sql
+
+        def fetchone(self):
+            if "payroll_case_accounts" in self._last:
+                return {"1": 1} if self._has_payroll else None
+            return None
+
+    class FakeConnection:
+        def __init__(self, has_payroll: bool):
+            self._has_payroll = has_payroll
+
+        def cursor(self):
+            return FakeCursor(self._has_payroll)
+
+    monkeypatch.setattr(order_terms_read_model, "select_order", lambda *a, **kw: {"case_no": "CASE-1"})
+    monkeypatch.setattr(order_terms_read_model, "_enabled_holiday_dates", lambda *a, **kw: (date(2026, 9, 28),))
+    monkeypatch.setattr(
+        automatic_client_accounting, "synchronize_client_charges",
+        lambda *a, **kw: calls.append(("client", kw["source_family"], kw["source_id"])),
+    )
+    monkeypatch.setattr(
+        rebuild_workflow.PayrollRebuildWorkflow, "synchronize_in_unit_of_work",
+        lambda self, case_no, **kw: calls.append(("payroll", case_no)),
+    )
+    monkeypatch.setattr(payroll_rebuild_repository, "MySqlPayrollRebuildRepository", lambda conn: object())
+
+    preview = SimpleNamespace(
+        scheduling=SimpleNamespace(assignments=(SimpleNamespace(service_dates=(date(2026, 9, 20), date(2026, 9, 21))),))
+    )
+    receipt = SimpleNamespace(lifecycle_status="訂單成立")
+    request = SimpleNamespace(
+        case_no="CASE-1",
+        idempotency_key=IdempotencyKey("actual-start-1"),
+        actor=ActorContext("admin"),
+        correlation_id=CorrelationId("actual-start-1"),
+    )
+
+    monkeypatch.setattr(holiday_repricing, "load_frozen_holiday_amounts", lambda *a, **kw: None)
+    repo_mod.MySqlOrderActualStartRepository(FakeConnection(True)).synchronize_accounting_after_actual_start(
+        request, preview, receipt, 99,
+    )
+    assert calls == [("client", "actual_start", "99"), ("payroll", "CASE-1")]
+
+    # With 22A formal cash history and an enabled holiday in the rescheduled dates, preserve protected amounts.
+    calls.clear()
+    holiday_preview = SimpleNamespace(
+        scheduling=SimpleNamespace(assignments=(SimpleNamespace(service_dates=(date(2026, 9, 28),)),))
+    )
+    monkeypatch.setattr(holiday_repricing, "load_frozen_holiday_amounts", lambda *a, **kw: (40000, 30000))
+    repo_mod.MySqlOrderActualStartRepository(FakeConnection(True)).synchronize_accounting_after_actual_start(
+        request, holiday_preview, receipt, 100,
+    )
+    assert calls == []

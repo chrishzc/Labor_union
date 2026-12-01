@@ -207,6 +207,7 @@ class ActualStartApplyRequest:
     reason: str
     correlation_id: CorrelationId
     reset_service_date_adjustments: bool = False
+    selected_service_dates: tuple[date, ...] | None = None
 
     def __post_init__(self) -> None:
         require_canonical_text(self.case_no, "case number", _CASE_NUMBER_MAXIMUM_LENGTH)
@@ -435,11 +436,13 @@ class ActualStartWorkflow:
         new_date: date,
         *,
         recalculated_service_dates: tuple[date, ...] | None = None,
+        selected_service_dates: tuple[date, ...] | None = None,
     ) -> ActualStartPreview:
         return self._build_preview(
             self._repository.load_for_preview(case_no),
             new_date,
             recalculated_service_dates,
+            selected_service_dates=selected_service_dates,
         )
 
     def preview_historical_source(
@@ -624,6 +627,7 @@ class ActualStartWorkflow:
             request.new_actual_start_date,
             recalculated_service_dates,
             lock_calendar=True,
+            selected_service_dates=request.selected_service_dates,
         )
         if preview.fingerprint != request.preview_fingerprint:
             raise _workflow_error(request, ErrorCategory.CONFLICT, "stale_preview", "The business facts changed after Preview.")
@@ -632,7 +636,7 @@ class ActualStartWorkflow:
 
     def _build_preview(
         self, context, new_date, recalculated_service_dates=None,
-        *, lock_calendar=False,
+        *, lock_calendar=False, selected_service_dates: tuple[date, ...] | None = None,
     ):
         facts = context.shared_facts
         calendar_version = None
@@ -644,6 +648,12 @@ class ActualStartWorkflow:
             and new_date != (facts.lifecycle.actual_start_date or facts.order.terms.planned_start_date)
             and any(item.service_hours_overrides for item in assignments)
         )
+        if selected_service_dates is not None:
+            if not normal_replacement or reset_required:
+                raise ValueError("actual_start_manual_dates_require_normal_reschedule")
+            if not selected_service_dates or selected_service_dates[-1] == date.max:
+                raise ValueError("actual_start_confirmed_dates_invalid")
+            recalculated_service_dates = selected_service_dates
         if reset_required:
             assignments, confirmed_version = self._repository.load_formal_adjustment_reset_basis(
                 facts.order.case_no, assignments, lock=lock_calendar,
@@ -657,7 +667,7 @@ class ActualStartWorkflow:
                 recalculated_service_dates, float(facts.order.terms.service_hours_per_day),
                 confirmed_version,
             )
-        elif normal_replacement:
+        elif normal_replacement and selected_service_dates is None:
             recalculated_service_dates, calendar_version = (
                 self._repository.calculate_progressive_service_dates(
                     facts.order.case_no,
@@ -725,6 +735,9 @@ class ActualStartWorkflow:
                 actor=request.actor, command_fingerprint=command_fingerprint,
             )
             receipt = ActualStartRescheduleReceipt.with_adjustment_reset(receipt, reset)
+        sync_accounting = getattr(self._repository, "synchronize_accounting_after_actual_start", None)
+        if sync_accounting is not None:
+            sync_accounting(request, preview, receipt, event_id)
         _persist_receipt(self._repository, request, command_fingerprint, receipt, event_id, scheduling_result.scheduling_receipt_id, lifecycle_id, control_event_id)
         return receipt
 
@@ -1152,6 +1165,8 @@ def _command_fingerprint(request: ActualStartApplyRequest) -> PreviewFingerprint
     payload: dict[str, object] = {"case_no": request.case_no, "new_actual_start_date": request.new_actual_start_date.isoformat(), "order_version": request.expected_order_version.value, "scheduling_version": request.expected_scheduling_version.value, "preview_fingerprint": request.preview_fingerprint.value, "actor": request.actor.actor_id, "reason": request.reason}
     if request.reset_service_date_adjustments:
         payload["reset_service_date_adjustments"] = True
+    if request.selected_service_dates is not None:
+        payload["selected_service_dates"] = [day.isoformat() for day in request.selected_service_dates]
     return fingerprint_payload(payload)
 
 
