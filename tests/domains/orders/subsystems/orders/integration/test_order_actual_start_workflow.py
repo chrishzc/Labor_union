@@ -1157,3 +1157,131 @@ def test_normal_actual_start_still_requires_canonical_scheduling_assignment() ->
         build_actual_start_candidate(order, scheduling, date(2026, 8, 2), 8)
 
     assert error.value.blocker is ActualStartBlocker.SCHEDULING_ASSIGNMENTS_REQUIRED
+
+
+def test_actual_start_auto_cancels_or_recomputes_unoccurred_future_defer(monkeypatch) -> None:
+    from infrastructure.mysql.order_actual_start_repository import MySqlOrderActualStartRepository
+    from infrastructure.mysql.scheduling_replacement_writer import _preserve_previous_leave_occupancy
+    from shared_kernel.identities import ActorContext
+
+    monkeypatch.setattr(
+        "infrastructure.mysql.order_actual_start_repository.MySqlSchedulingHolidayQuery",
+        lambda _conn: SimpleNamespace(
+            query=lambda *_a, **_kw: SimpleNamespace(holidays=(), holiday_version="v1"),
+        ),
+    )
+    leave_row = {
+        "id": 101,
+        "outcome_id": 201,
+        "staff_id": 21,
+        "occupancy_date": date(2026, 9, 8),
+        "resolution_type": "defer_following_assignments",
+        "resulting_staff_id": 21,
+        "resulting_service_date": date(2026, 9, 10),
+    }
+
+    class CalendarCursor:
+        def __init__(self) -> None:
+            self.last_sql = ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, _params=()):
+            self.last_sql = sql
+
+        def fetchone(self):
+            if "FROM orders o JOIN clients" in self.last_sql:
+                return {"service_type": "連續服務"}
+            return None
+
+        def fetchall(self):
+            if "FROM scheduling_aggregates" in self.last_sql:
+                return (leave_row,)
+            return ()
+
+    class CalendarConnection:
+        def cursor(self):
+            return CalendarCursor()
+
+    assignment = ActualStartAssignmentFacts(
+        11, 21, 1, date(2026, 9, 8), date(2026, 9, 9), (date(2026, 9, 8), date(2026, 9, 9)),
+    )
+    repo = MySqlOrderActualStartRepository(CalendarConnection())
+
+    # Earlier start moves window completely before 2026-09-08 -> future defer is allowed to be dropped.
+    earlier_dates, _ = repo.calculate_progressive_service_dates(
+        "CASE-DEFER", date(2026, 9, 2), (assignment,), lock=True, business_today=date(2026, 9, 1),
+    )
+    assert earlier_dates == (date(2026, 9, 2), date(2026, 9, 3))
+
+    # Start on 2026-09-07 still spans 2026-09-08 -> 2026-09-08 stays skipped and deferred end updates to 2026-09-09.
+    spanning_dates, _ = repo.calculate_progressive_service_dates(
+        "CASE-DEFER", date(2026, 9, 7), (assignment,), lock=True, business_today=date(2026, 9, 1),
+    )
+    assert spanning_dates == (date(2026, 9, 7), date(2026, 9, 9))
+
+    # Once occupancy_date <= business_today, the defer is no longer unoccurred and remains protected.
+    with pytest.raises(ValueError, match="actual_start_leave_outcome_conflict"):
+        repo.calculate_progressive_service_dates(
+            "CASE-DEFER", date(2026, 9, 2), (assignment,), lock=True, business_today=date(2026, 9, 8),
+        )
+
+    class WriterCursor:
+        def __init__(self) -> None:
+            self.statements: list[tuple[str, tuple[object, ...]]] = []
+            self.rowcount = 0
+
+        def execute(self, sql, parameters):
+            self.statements.append((sql, parameters))
+            self.rowcount = 1 if sql.startswith("UPDATE") else 0
+
+        def fetchall(self):
+            return (leave_row,)
+
+    # Writer auto-cancels future defer when occupancy_date is outside new service window.
+    cancel_cursor = WriterCursor()
+    _preserve_previous_leave_occupancy(
+        cancel_cursor,
+        SimpleNamespace(
+            command_family="orders_actual_start_rebuild",
+            preserve_leave_occupancy=False,
+            business_today=date(2026, 9, 1),
+            actor=ActorContext("admin:1"),
+            candidate=SimpleNamespace(assignments=(SimpleNamespace(staff_id=21, service_dates=earlier_dates),)),
+        ),
+        7,
+        8,
+    )
+    assert any(
+        "UPDATE scheduling_leave_occupancy_days SET status='cancelled'" in sql
+        for sql, _ in cancel_cursor.statements
+    )
+
+    # Writer preserves future defer and updates resulting_service_date when inside new window.
+    preserve_cursor = WriterCursor()
+    _preserve_previous_leave_occupancy(
+        preserve_cursor,
+        SimpleNamespace(
+            command_family="orders_actual_start_rebuild",
+            preserve_leave_occupancy=False,
+            business_today=date(2026, 9, 1),
+            actor=ActorContext("admin:1"),
+            candidate=SimpleNamespace(assignments=(SimpleNamespace(staff_id=21, service_dates=spanning_dates),)),
+        ),
+        7,
+        8,
+    )
+    assert any(
+        "UPDATE scheduling_leave_substitution_outcomes SET resulting_service_date=%s WHERE id=%s" in sql
+        and params == (date(2026, 9, 9), 201)
+        for sql, params in preserve_cursor.statements
+    )
+    assert any(
+        "UPDATE scheduling_leave_occupancy_days SET generation_id=%s" in sql
+        and params == (8, 7)
+        for sql, params in preserve_cursor.statements
+    )

@@ -5,10 +5,12 @@ Description: 在單一排班世代交易寫入正式指派、重建事件與通�
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import date, timedelta
 import json
 from infrastructure.mysql.nas_mutations import call_mutation
 from infrastructure.mysql.scheduling_occupancy_facts import load_case_service_time, load_occupancy_snapshot
+from shared_kernel.clock import SystemBusinessClock
 from typing import Any
 
 from domains.scheduling.assignment_plan import validate_shift_occupancy
@@ -387,6 +389,15 @@ def _cancel_previous_leave_occupancy(
     )
 
 
+def is_unoccurred_future_defer(row: Mapping[str, Any], today: date) -> bool:
+    """Return True when a defer outcome and its leave day are both strictly in the future."""
+    return (
+        row.get("resolution_type") == "defer_following_assignments"
+        and row["occupancy_date"] > today
+        and row["resulting_service_date"] > today
+    )
+
+
 def _preserve_previous_leave_occupancy(
     cursor,
     command,
@@ -394,34 +405,79 @@ def _preserve_previous_leave_occupancy(
     generation_id,
 ) -> None:
     cursor.execute(
-        "SELECT d.staff_id,d.occupancy_date,o.resulting_staff_id,"
-        "o.resulting_service_date FROM scheduling_leave_occupancy_days d "
+        "SELECT d.id,d.outcome_id,d.staff_id,d.occupancy_date,"
+        "o.resolution_type,o.resulting_staff_id,o.resulting_service_date "
+        "FROM scheduling_leave_occupancy_days d "
         "JOIN scheduling_leave_substitution_outcomes o ON o.id=d.outcome_id "
         "WHERE d.generation_id=%s AND d.active_marker=1 "
         "ORDER BY d.id FOR UPDATE",
         (previous_generation_id,),
     )
     rows = tuple(cursor.fetchall())
+    if not rows:
+        return
     official_dates = {
         (assignment.staff_id, day)
         for assignment in command.candidate.assignments
         for day in assignment.service_dates
     }
-    if any(
-        (int(row["staff_id"]), row["occupancy_date"]) in official_dates
-        or (row["resulting_service_date"] not in {day for _, day in official_dates}
-            if command.preserve_leave_occupancy
-            else (int(row["resulting_staff_id"]), row["resulting_service_date"]) not in official_dates)
-        for row in rows
-    ):
-        raise ValueError("actual_start_leave_outcome_conflict")
-    if rows:
+    staff_windows: dict[int, list[tuple[date, ...]]] = {}
+    for assignment in command.candidate.assignments:
+        if assignment.service_dates:
+            staff_windows.setdefault(assignment.staff_id, []).append(assignment.service_dates)
+    allow_future_defer = getattr(command, "command_family", None) == "orders_actual_start_rebuild"
+    today = getattr(command, "business_today", None) or SystemBusinessClock().today()
+    cancelled_ids: list[int] = []
+    outcome_updates: list[tuple[date, int]] = []
+    for row in rows:
+        staff_id = int(row["staff_id"])
+        occupancy_date = row["occupancy_date"]
+        if allow_future_defer and is_unoccurred_future_defer(row, today):
+            matching_window = next(
+                (window for window in staff_windows.get(staff_id, ()) if window[0] <= occupancy_date <= window[-1]),
+                None,
+            )
+            if matching_window is None:
+                cancelled_ids.append(int(row["id"]))
+                continue
+            if (staff_id, occupancy_date) in official_dates:
+                raise ValueError("actual_start_leave_outcome_conflict")
+            new_resulting_date = matching_window[-1]
+            if new_resulting_date != row["resulting_service_date"]:
+                outcome_updates.append((new_resulting_date, int(row["outcome_id"])))
+            continue
+        if (
+            (staff_id, occupancy_date) in official_dates
+            or (
+                row["resulting_service_date"] not in {day for _, day in official_dates}
+                if command.preserve_leave_occupancy
+                else (int(row["resulting_staff_id"]), row["resulting_service_date"]) not in official_dates
+            )
+        ):
+            raise ValueError("actual_start_leave_outcome_conflict")
+    if cancelled_ids:
+        placeholders = ",".join("%s" for _ in cancelled_ids)
+        cursor.execute(
+            "UPDATE scheduling_leave_occupancy_days SET status='cancelled',"
+            "active_marker=NULL,cancelled_by=%s,cancelled_at=CURRENT_TIMESTAMP "
+            f"WHERE id IN ({placeholders}) AND generation_id=%s AND active_marker=1",
+            (command.actor.actor_id, *cancelled_ids, previous_generation_id),
+        )
+        if cursor.rowcount != len(cancelled_ids):
+            raise ValueError("actual_start_leave_outcome_conflict")
+    for new_resulting_date, outcome_id in outcome_updates:
+        cursor.execute(
+            "UPDATE scheduling_leave_substitution_outcomes SET resulting_service_date=%s WHERE id=%s",
+            (new_resulting_date, outcome_id),
+        )
+    preserved_count = len(rows) - len(cancelled_ids)
+    if preserved_count > 0:
         cursor.execute(
             "UPDATE scheduling_leave_occupancy_days SET generation_id=%s "
             "WHERE generation_id=%s AND active_marker=1",
             (generation_id, previous_generation_id),
         )
-        if cursor.rowcount != len(rows):
+        if cursor.rowcount != preserved_count:
             raise ValueError("actual_start_leave_outcome_conflict")
 
 

@@ -651,6 +651,7 @@ class ActualStartWorkflow:
             recalculated_service_dates, calendar_version = self._repository.calculate_progressive_service_dates(
                 facts.order.case_no, new_date, assignments, lock=lock_calendar,
                 reset_service_date_adjustments=True,
+                business_today=self._clock.today(),
             )
             reset = ActualStartServiceDateAdjustmentReset(
                 recalculated_service_dates, float(facts.order.terms.service_hours_per_day),
@@ -663,6 +664,7 @@ class ActualStartWorkflow:
                     new_date,
                     assignments,
                     lock=lock_calendar,
+                    business_today=self._clock.today(),
                 )
             )
         reconfirmation = build_actual_start_reconfirmation_candidate(context.reconfirmation)
@@ -711,7 +713,7 @@ class ActualStartWorkflow:
         if not request.reason:
             request = replace(request, reason="確認／更正實際開始日（未填寫原因）")
         event_id = self._repository.append_actual_start_event(request, preview)
-        scheduling_result = _persist_scheduling(self._repository, request, preview, command_fingerprint)
+        scheduling_result = _persist_scheduling(self._repository, request, preview, command_fingerprint, self._clock.today())
         control_event_id = _confirm_reconfirmation(self._repository, request, preview, event_id)
         lifecycle_id = _persist_lifecycle(self._repository, request, preview, receipt)
         _persist_order_projection(self._repository, request, preview, receipt)
@@ -880,7 +882,7 @@ def _actual_start_lifecycle(facts, new_date, scheduling, client_settlement, cloc
     )
 
 
-def _persist_scheduling(repository, request, preview, command_fingerprint):
+def _persist_scheduling(repository, request, preview, command_fingerprint, business_today=None):
     candidate = _scheduling_persistence_candidate(preview)
     command = SchedulingReplacementCommand(
         candidate=candidate,
@@ -897,6 +899,7 @@ def _persist_scheduling(repository, request, preview, command_fingerprint):
         reason=request.reason,
         correlation_id=request.correlation_id,
         actual_start_date=preview.after_actual_start_date,
+        business_today=business_today,
     )
     return repository.replace_scheduling_generation(command)
 

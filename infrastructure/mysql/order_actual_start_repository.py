@@ -64,7 +64,11 @@ from .order_terms_read_model import (
     load_actual_start_preview_facts,
     preflight_staff_ids,
 )
-from .scheduling_replacement_writer import persist_scheduling_replacement
+from .scheduling_replacement_writer import (
+    is_unoccurred_future_defer,
+    persist_scheduling_replacement,
+)
+from shared_kernel.clock import SystemBusinessClock
 from .scheduling_holiday_query import MySqlSchedulingHolidayQuery
 from .matching_schedule_confirmation_repository import MySqlMatchingScheduleConfirmationRepository
 from .service_date_adjustment_repository import (
@@ -316,6 +320,7 @@ class MySqlOrderActualStartRepository:
         *,
         lock: bool,
         reset_service_date_adjustments: bool = False,
+        business_today: date | None = None,
     ) -> tuple[tuple[date, ...], str]:
         total_days = sum(len(item.service_dates) for item in assignments)
         if total_days <= 0:
@@ -396,20 +401,32 @@ class MySqlOrderActualStartRepository:
             manual_work_staff_dates,
             manual_rest_staff_dates,
         )
+        today = business_today or SystemBusinessClock().today()
         result_staff_dates = set()
+        staff_windows: dict[int, list[tuple[date, ...]]] = {}
         offset = 0
         for assignment in assignments:
             count = len(assignment.service_dates)
+            assignment_dates = dates[offset:offset + count]
             result_staff_dates.update(
-                (assignment.staff_id, day) for day in dates[offset:offset + count]
+                (assignment.staff_id, day) for day in assignment_dates
             )
+            if assignment_dates:
+                staff_windows.setdefault(assignment.staff_id, []).append(assignment_dates)
             offset += count
-        if any(
-            (int(row["resulting_staff_id"]), row["resulting_service_date"])
-            not in result_staff_dates
-            for row in active_leave_rows
-        ):
-            raise ValueError("actual_start_leave_outcome_conflict")
+        for row in active_leave_rows:
+            staff_id = int(row["staff_id"])
+            occupancy_date = row["occupancy_date"]
+            if is_unoccurred_future_defer(row, today):
+                in_window = any(
+                    window[0] <= occupancy_date <= window[-1]
+                    for window in staff_windows.get(staff_id, ())
+                )
+                if in_window and (staff_id, occupancy_date) in result_staff_dates:
+                    raise ValueError("actual_start_leave_outcome_conflict")
+                continue
+            if (int(row["resulting_staff_id"]), row["resulting_service_date"]) not in result_staff_dates:
+                raise ValueError("actual_start_leave_outcome_conflict")
         if dates[-1] > horizon_end:
             raise ValueError("actual_start_calendar_horizon_exceeded")
         calculation_version = fingerprint_payload({
