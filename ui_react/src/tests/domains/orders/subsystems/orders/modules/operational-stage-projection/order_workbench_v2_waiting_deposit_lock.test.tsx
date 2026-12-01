@@ -104,7 +104,7 @@ describe('待辦看板目前自動等待訂金鎖及正式排班', () => {
     mocks.queryContactState.mockImplementation(async () => contactState());
     mocks.confirmationPreview.mockResolvedValue({ case_no: CASE, plan_id: 51, expected_version: 5,
       order_information_1_ready: true, order_information_2_ready: true, weekly_service_ready: true,
-      weekly_service_row_count: 0, order_information_1: [], order_information_2: [], weekly_service_rows: [],
+      weekly_service_row_count: 0, special_leave_reminders: [], order_information_1: [], order_information_2: [], weekly_service_rows: [],
       caregiver_web_profiles: [{ staff_id: 8892, staff_name: '測試月嫂', admin_preview_url: '/api/v1/admin/staff-web-profile/8892/preview' }],
       blockers: [], send_allowed: true } satisfies CustomerConfirmationPreview);
     mocks.querySchedule.mockImplementation(async () => schedule());

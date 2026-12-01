@@ -836,6 +836,20 @@ def _customer_confirmation_preview_data(preview, request: Request) -> dict[str, 
         "weekly_service_row_count": preview.weekly_service_row_count,
         "service_period_start": preview.service_period_start,
         "service_period_end": preview.service_period_end,
+        "estimated_installments": (
+            {
+                "deposit_amount_ntd": preview.estimated_installments.deposit_amount_ntd,
+                "first_payment_amount_ntd": preview.estimated_installments.first_payment_amount_ntd,
+                "second_payment_amount_ntd": preview.estimated_installments.second_payment_amount_ntd,
+                "floor_fee_ntd": preview.estimated_installments.floor_fee_ntd,
+                "total_amount_ntd": preview.estimated_installments.total_amount_ntd,
+            }
+            if getattr(preview, "estimated_installments", None) is not None
+            else None
+        ),
+        "special_leave_reminders": list(
+            getattr(preview, "special_leave_reminders", ())
+        ),
         "order_information_1": [asdict(item) for item in preview.order_information_1],
         "order_information_2": [asdict(item) for item in preview.order_information_2],
         "weekly_service_rows": [
@@ -848,6 +862,7 @@ def _customer_confirmation_preview_data(preview, request: Request) -> dict[str, 
                 "service_hours_per_day": item.service_hours_per_day,
                 "weekly_work_days": item.weekly_work_days,
                 "weekly_hours": item.weekly_hours,
+                "special_leave_text": getattr(item, "special_leave_text", ""),
             }
             for item in preview.weekly_service_rows
         ],
