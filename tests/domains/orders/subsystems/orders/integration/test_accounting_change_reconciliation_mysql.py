@@ -722,9 +722,28 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_advance_cor
         assert (settled.actual_ntd, settled.remaining_ntd) == (12000, 0)
     else:
         reread = app.preview_batch(batch, CorrelationId('advance-after-correction'))
-        assert len(reread.dispatchable_rows) == 1 and reread.rows[0].target_identities == (subsidy_identity,), (
+        dispatches_original = (len(reread.dispatchable_rows) == 1
+                               and reread.rows[0].target_identities == (subsidy_identity,))
+        diagnostics = {}
+        if not dispatches_original:
+            from infrastructure.mysql.accounting_workspace_repository import (
+                _load_existing_advance_correction,
+            )
+            evidence = corrected.reconciled_subsidy_evidence
+            diagnostics = {
+                'scheme': corrected.scheme,
+                'scheme_conflict': corrected.scheme_conflict,
+                'saved_scheme': corrected.subsidy_plan.selected_scheme,
+                'gross': corrected.scheme_case_total_ntd,
+                'stage_nominal': corrected.customer_amount_ntd,
+                'received': evidence.customer_received if evidence is not None else None,
+                'receipt_ambiguous': evidence.ambiguous if evidence is not None else None,
+                'refund_proof': _load_existing_advance_correction(connection, _CASE_NO),
+            }
+        assert dispatches_original, (
             f'after correction the original Taishin source must still target {subsidy_identity}, actual rows: '
-            f'{[(row.pending_reason, row.target_identities) for row in reread.rows]}')
+            f'{[(row.pending_reason, row.target_identities) for row in reread.rows]}; '
+            f'synthetic fixture proof: {diagnostics}')
         bank_plan = reread
         apply_bank_batch()
         settled = next(item for item in workspace.query(_CASE_NO).client_items
