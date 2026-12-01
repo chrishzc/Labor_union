@@ -601,11 +601,24 @@ evaluate(`
   assert.equal(nodes.get('postponeUnavailableSection').hidden, false);
   assert.match(nodes.get('postponeUnavailableDescription').textContent, /洽談中.*訂單成立後/);
 
+  await evaluate("response = {items: [], availability: {code: 'not_scheduled'}}; loadPostponeCase()");
+  assert.equal(nodes.get('roleBlockedSection').hidden, true);
+  assert.equal(nodes.get('postponeUnavailableSection').hidden, false);
+  assert.match(nodes.get('postponeUnavailableDescription').textContent, /尚未建立正式服務排班/);
+
   await evaluate("response = {items: [], availability: {code: 'not_assigned'}}; loadPostponeCase()");
   assert.equal(nodes.get('roleBlockedSection').hidden, false);
   assert.equal(nodes.get('postponeUnavailableSection').hidden, true);
+  assert.equal(nodes.get('blockedIdentityText').textContent, '非本案指派月嫂');
 
-  await evaluate("response = {items: []}; loadPostponeCase()");
+  await evaluate("leaveResultPost = async () => { throw Object.assign(new Error('forbidden'), { code: 'line_staff_binding_not_found', httpStatus: 403 }); }; loadPostponeCase()");
+  assert.equal(nodes.get('roleBlockedSection').hidden, false);
+  assert.equal(nodes.get('blockedIdentityText').textContent, '尚未綁定月嫂身分');
+
+  await evaluate(`leaveResultPost = async (path, request) => {
+    if (path !== 'cases' || request.case_no !== focusCaseNo) throw new Error('case not requested');
+    return response;
+  }; response = {items: []}; loadPostponeCase()`);
   assert.equal(nodes.get('roleBlockedSection').hidden, true);
   assert.equal(nodes.get('postponeUnavailableSection').hidden, false);
   assert.match(nodes.get('postponeUnavailableDescription').textContent, /沒有可調整的服務日/);
