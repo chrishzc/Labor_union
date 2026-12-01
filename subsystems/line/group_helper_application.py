@@ -441,7 +441,13 @@ class LineGroupHelperApplication:
         if data.startswith(f"{SATISFACTION_SURVEY_ACTION}:"):
             if data == f"{SATISFACTION_SURVEY_ACTION}:{ctx['case_no']}" and ctx.get("can_open_satisfaction_survey"):
                 key = "helper-satisfaction-survey"
-                payload = configured_payload(unit_of_work, key, {"type": "text", "text": HELPER_TEXT_DEFAULTS[key]})
+                variables: dict[str, str] = {
+                    "case_no": ctx["case_no"],
+                    "client_email": self._survey_client_email(unit_of_work, ctx) or "未登錄",
+                }
+                payload = configured_payload(
+                    unit_of_work, key, {"type": "text", "text": HELPER_TEXT_DEFAULTS[key]}, variables,
+                )
                 self._reply_text(inbox, unit_of_work, group_id, payload["text"], "satisfaction-survey")
             return True
 
@@ -532,6 +538,21 @@ class LineGroupHelperApplication:
             return True
 
         return False
+
+    @staticmethod
+    def _survey_client_email(unit_of_work: Any, ctx: dict[str, Any]) -> str | None:
+        connection = getattr(unit_of_work, "_connection", None)
+        if connection is None:
+            return str(ctx.get("client_email") or "").strip() or None
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT c.email FROM orders o JOIN clients c ON c.id=o.client_id "
+                "WHERE o.case_no=%s AND o.client_id=%s",
+                (ctx["case_no"], ctx["client_id"]),
+            )
+            profile = cursor.fetchone()
+        email = profile["email"] if profile else None
+        return str(email or "").strip() or None
 
     def _reply_shared_faq(
         self, inbox: Any, unit_of_work: Any, group_id: str, action: str, value: str

@@ -189,6 +189,7 @@ class _FakeGroupHelperUoW:
         service_completed: bool = False,
         order_information_sections: tuple[Any, ...] | None = None,
         client_name: str | None = None,
+        client_email: str | None = "case-customer@example.test",
         case_no: str = "C-2026-01",
     ) -> None:
         self._connection = None
@@ -206,6 +207,7 @@ class _FakeGroupHelperUoW:
         self.schedule_rows = schedule_rows
         self.service_completed = service_completed
         self.client_name = client_name or "林小姐"
+        self.client_email = client_email
         if order_information_sections is not None:
             from subsystems.line.case_information_query import CustomerCaseInformation
             self.order_information = SimpleNamespace(
@@ -224,6 +226,7 @@ class _FakeGroupHelperUoW:
             "order_version": 3,
             "client_id": 88,
             "client_name": self.client_name,
+            "client_email": self.client_email,
             "service_days": 25,
             "service_type": "25日",
             "planned_start_date": date(2026, 6, 1),
@@ -335,7 +338,11 @@ def test_satisfaction_survey_runtime_context_checks_order_state_and_case_role(
 def test_satisfaction_survey_replies_to_same_group_with_saved_copy(user_id: str) -> None:
     from subsystems.line.webhook_identity_handlers import LineWebhookIdentityHandlers
 
-    text = "謝謝您的使用，歡迎填寫問卷。\nhttps://survey.example.test/response"
+    text = (
+        "謝謝您的使用，歡迎填寫問卷。\n"
+        "市府登記案號及您的 Mail 帳號（已在群組記事簿內）\n"
+        "https://survey.example.test/response"
+    )
     uow = _FakeGroupHelperUoW(service_completed=True)
     uow.configurations.get = lambda _kind: SimpleNamespace(revision=SimpleNamespace(value=1), definition_json=json.dumps({
         "templates": [{"id": "LINE-COPY-helper-satisfaction-survey", "name": "滿意度調查問卷",
@@ -349,7 +356,11 @@ def test_satisfaction_survey_replies_to_same_group_with_saved_copy(user_id: str)
     ), uow)
     reply, = uow.delivery_tasks.requests
     assert reply.message_kind is LineMessageKind.TEXT and reply.recipient.identity.value == "G-case-1"
-    assert json.loads(reply.payload_json) == {"type": "text", "text": text}
+    assert json.loads(reply.payload_json) == {"type": "text", "text": (
+        "謝謝您的使用，歡迎填寫問卷。\n"
+        "市府登記案號：C-2026-01\nMail 帳號：case-customer@example.test\n"
+        "https://survey.example.test/response"
+    )}
     _assert_all_reply_only(uow)
 
 
@@ -371,13 +382,20 @@ def test_satisfaction_survey_rejects_unfinished_case_wrong_actor_or_forwarded_cl
     assert not uow.delivery_tasks.requests
 
 
-def test_satisfaction_survey_default_replies_plain_text_without_link() -> None:
-    uow = _FakeGroupHelperUoW(service_completed=True)
+@pytest.mark.parametrize(("email", "display"), [
+    (None, "未登錄"),
+    ("case-customer@example.test", "case-customer@example.test"),
+])
+def test_satisfaction_survey_default_replies_plain_text_without_link(email: str | None, display: str) -> None:
+    uow = _FakeGroupHelperUoW(service_completed=True, client_email=email)
     assert _make_app().handle_postback(_make_inbox(
         "evt-survey-unconfigured", {"postback": {"data": "group-helper:satisfaction-survey:C-2026-01"}},
     ), uow)
     reply, = uow.delivery_tasks.requests
-    assert json.loads(reply.payload_json) == {"type": "text", "text": "感謝您使用工會的服務，歡迎提供滿意度回饋。"}
+    assert json.loads(reply.payload_json) == {"type": "text", "text": (
+        "感謝您使用工會的服務，歡迎提供滿意度回饋。\n"
+        f"市府登記案號：C-2026-01\nMail 帳號：{display}"
+    )}
     _assert_all_reply_only(uow)
 
 
