@@ -252,6 +252,7 @@ class MySqlFinanceImportOwningDomainComposite:
             result.balance.pending_refund_ntd, result.balance.new_refund_ntd,
             tuple(CorrectionAllocation(item.identity, MoneyNTD(amount))
                   for item, amount in terminal_receipt_allocations(result)), result.fingerprint,
+            original_deposit_ntd=result.original_deposit_ntd,
         )
 
     def _preview_client_refund_owner(self, candidate, correlation_id):

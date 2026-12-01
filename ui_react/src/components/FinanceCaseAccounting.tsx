@@ -366,6 +366,24 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
   const isRefundReturn = row.classification_type === 'client_refund_return';
   const isSubsidyReturn = row.classification_type === 'client_subsidy_return';
   const isStaff = ['staff_payout', 'staff_salary', 'staff_legacy_subsidy'].includes(row.classification_type);
+  if (isReceipt && row.status === 'pending' && row.disposition !== 'blocked' && row.service_end_receipt_case_no === data.case_no) {
+    return <section className="finance-case-subview" aria-label="案件銀行交易核對">
+      <header>
+        <h3>客戶繳款 · 核對交易</h3>
+      </header>
+      <FinanceImportCorrectionForm
+        key={`service-end:${row.row_identity}`}
+        rowIdentity={row.row_identity}
+        sourceLabel="永豐對帳單已驗證同案入款"
+        staff={[]}
+        initialCaseNo={data.case_no}
+        serviceEndCaseNo={data.case_no}
+        lockedObligations={[]}
+        onPosted={onPosted}
+        onBusyChange={reportBusy}
+      />
+    </section>;
+  }
   if (isSubsidyReturn && isDirectSubsidyArrangement(data)) {
     return <section className="bank-fact-card" aria-label="未能核對原因">
       <p>本案已確認政府直接退給客戶，工會無補助退款可核銷。</p>

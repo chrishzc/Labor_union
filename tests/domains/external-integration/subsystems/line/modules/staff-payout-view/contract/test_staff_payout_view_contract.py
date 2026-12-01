@@ -98,3 +98,49 @@ def test_staff_payout_page_is_safe_and_shows_required_payment_fields() -> None:
     assert ".innerHTML" not in source
     assert 'development_line_user_id: ""' in source
     assert 'get("userId")' not in source
+    assert "已建帳、預計付款日待確定" in source
+
+
+def test_staff_payout_route_exposes_unscheduled_items_without_fabricating_month(monkeypatch) -> None:
+    unscheduled = StaffPayoutItemView(
+        assignment_id=22,
+        case_no="CASE-UNDATED",
+        staff_id=3,
+        total_payable=Decimal("24000"),
+        amount_paid=Decimal("0"),
+        amount_remaining=Decimal("24000"),
+        due_date=None,
+        paid_at=None,
+        payment_status="payable",
+    )
+
+    class PaymentQueries:
+        def query_by_staff_and_payment_month(self, staff_id, year, month):
+            return ()
+
+        def query_unscheduled_by_staff(self, staff_id):
+            return (unscheduled,)
+
+    class UnitOfWork:
+        customer_service = SimpleNamespace(
+            staff_subject=lambda _: {"staff_id": 3, "staff_name": "測試月嫂"}
+        )
+        staff_payout_self_service = PaymentQueries()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    monkeypatch.setattr(line_staff_self_service, "_verified_line_user_id", lambda _: LineUserId("U-staff"))
+    monkeypatch.setattr(line_staff_self_service, "open_line_unit_of_work", lambda: UnitOfWork())
+
+    response = line_staff_self_service.monthly_payouts(
+        StaffLiffRequest(line_id_token="signed-token"), year=2026, month=8
+    )
+
+    assert response.data.items == []
+    assert len(response.data.unscheduled_items) == 1
+    assert response.data.unscheduled_items[0].case_no == "CASE-UNDATED"
+    assert response.data.unscheduled_items[0].due_date is None

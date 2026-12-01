@@ -17,8 +17,8 @@ import { ApiHttpError, ApiNetworkError, ApiTimeoutError } from '../api/shared/ty
 import { orderMutationFlowStore } from '../adapters/orders/order_mutation_flow_store';
 import { OrderMultiCaregiverPlanPanel } from './OrderMultiCaregiverPlanPanel';
 import { CaregiverCommuteQuery, CommuteUsagePanel } from './CaregiverCommute';
-import { candidateAssignmentDateRange, candidateDateStatus, type CandidateDateStatus } from '../adapters/scheduling/candidate_date_status';
-import { CandidateAvailabilityNotice, CandidateDateNotes, CandidateDepositHoldDates } from './CandidateAvailabilityNotice';
+import { candidateDateStatus, type CandidateDateStatus } from '../adapters/scheduling/candidate_date_status';
+import { CandidateAvailabilityNotice } from './CandidateAvailabilityNotice';
 import { compareStaffUnionNumbers, staffDisplayLabel } from '../adapters/staff/staff_directory_adapter';
 
 interface OrderCandidateQueryPanelProps {
@@ -134,23 +134,7 @@ function groupWorkbenchCandidates(
   }
   const observed = candidates.map(candidate => {
     const evidence = evidenceByStaff.get(candidate.staff_id) ?? [];
-    const assignmentConflicts = evidence
-      .filter(conflict => conflict.reason_code === 'assignment' || conflict.reason_code === 'schedule')
-      .map(conflict => {
-        const { case_no, work_date } = conflict;
-        const source = case_no ? `案件 ${case_no}、` : '';
-        const assignmentDates = candidateAssignmentDateRange(conflict);
-        return assignmentDates
-          ? `${source}重疊日 ${work_date}、排班期間 ${assignmentDates}`
-          : `${source}${work_date}`;
-      });
-    return {
-      candidate,
-      status: candidateDateStatus(candidate, evidence),
-      evidence,
-      assignmentConflicts: [...new Set(assignmentConflicts)].sort(),
-      depositHolds: evidence.filter(conflict => conflict.reason_code === 'active_lock'),
-    };
+    return { candidate, status: candidateDateStatus(candidate, evidence) };
   }).sort((left, right) => preferencePriority(right.candidate) - preferencePriority(left.candidate));
 
   return CANDIDATE_DATE_GROUPS.map(group => ({
@@ -446,7 +430,7 @@ const CandidateQueryForCase: FC<OrderCandidateQueryPanelProps> = ({ caseNo, onPo
                 {presentation === 'workbench' ? groupWorkbenchCandidates(candidates, queryState.data.conflicts).map(group => (
                   <section key={group.status} className="candidate-date-group" aria-label={group.label}>
                     <h3>{group.label}（{group.entries.length}）</h3>
-                    {group.entries.map(({ candidate, evidence, assignmentConflicts, depositHolds }) => <div key={candidate.staff_id} className="candidate-add-row">
+                    {group.entries.map(({ candidate }) => <div key={candidate.staff_id} className="candidate-add-row">
                         <div className="candidate-add-details">
                           <div className="candidate-name-and-preferences">
                             <strong>{staffDisplayLabel(candidate.staff_union_no, candidate.staff_name)}</strong>
@@ -455,11 +439,11 @@ const CandidateQueryForCase: FC<OrderCandidateQueryPanelProps> = ({ caseNo, onPo
                           <CandidateServicePreferences candidate={candidate} />
                           {(group.status === 'clear' || (group.status === 'conflict' && candidate.supported_day_count < candidate.required_day_count)) &&
                             <div>空閒 {candidate.supported_day_count}/{candidate.required_day_count} 天</div>}
-                          {assignmentConflicts.map(conflict => (
-                            <p key={conflict} className="candidate-date-summary">已有正式排班：{conflict}</p>
-                          ))}
-                          {depositHolds.length > 0 && <CandidateDepositHoldDates depositHolds={depositHolds} />}
-                          <CandidateDateNotes option={candidate} conflicts={evidence} />
+                          {group.status !== 'clear' && (
+                            <p className={`candidate-date-summary${group.status === 'advisory' ? ' candidate-date-advisory' : ''}`}>
+                              詳細檔期請查看排班日曆。
+                            </p>
+                          )}
                           <CaregiverCommuteQuery caseNo={caseNo} staffId={candidate.staff_id} staffName={candidate.staff_name} />
                         </div>
                         {outdatedStaffIds.has(candidate.staff_id) && <p role="status">原詢問期間與本次不同；更新後須重新記錄接案意願。</p>}

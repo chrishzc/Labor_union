@@ -550,6 +550,7 @@ class FinanceImportQueryService:
                             item["reconciliation_unavailable_reason"] = blocker
                     else:
                         item["service_end_receipt_case_no"] = end_receipt.case_no
+                        item["reconciliation_unavailable_reason"] = None
                 if (row_id is not None and row['format_id'] == 'taishin' and row['direction'] == 'outgoing'
                         and row['classification_type'] in {'staff_payout', 'staff_salary', 'staff_legacy_subsidy'}
                         and not row.get('is_manual_supplement')

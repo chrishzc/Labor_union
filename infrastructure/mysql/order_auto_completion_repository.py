@@ -182,6 +182,11 @@ class MySqlOrderAutoCompletionRepository:
                     correlation_id=request.correlation_id, source_family="service-completion",
                     source_id=lifecycle_event_id,
                 )
+            from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
+            reconcile_refund_at_service_completion(
+                cursor, request.case_no, key=request.idempotency_key.value,
+                actor=request.actor.actor_id, reason=request.reason,
+            )
 
     def save_receipt(self, receipt: AutoCompletionReceipt) -> None:
         payload = _receipt_payload(receipt)

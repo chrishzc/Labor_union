@@ -116,7 +116,7 @@ class MySqlOrderInformationRepository:
             "assigned_end_date": case.get("planned_end_date"),
         }
         facts, issues = _facts(case, period)
-        _merge_contract_payment_facts(self._connection, case_no, facts)
+        _merge_contract_payment_facts(self._connection, case_no, facts, use_current_order_payments=True)
         facts["staff_name"] = staff_name
         return CustomerCaseInformation(
             staff_name=staff_name,

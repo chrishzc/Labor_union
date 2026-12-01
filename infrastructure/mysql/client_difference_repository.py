@@ -3,14 +3,15 @@ File: client_difference_repository.py
 Description: 客戶帳務差額處置與金額更正寫入器，保留真實金流，更正退款缺受款帳戶允許保持待補。
 """
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime
 from hashlib import sha256
 import json
 from zoneinfo import ZoneInfo
 
 from domains.client_finance.difference_resolution import (
     ClientDifferenceConflict, ClientDifferenceTarget, CLIENT_DIFFERENCE_LABELS,
-    client_difference_options, require_client_disposition, plan_client_amount_change,
+    client_difference_options, client_stage_balance, merged_same_purpose_balance,
+    require_client_disposition, plan_client_amount_change,
 )
 from subsystems.client_finance.difference_resolution import (
     ClientDifferenceItem, ClientDifferenceView, ClientDifferenceEvent,
@@ -165,6 +166,10 @@ def persist_historical_source_amounts(connection, plan, actor, reason, key):
         if int(cursor.fetchone()['aggregate_version']) != plan.client_version:
             raise ClientDifferenceConflict('client_difference_stale')
         version = plan.client_version + 1
+        formal_end = _completed_service_end(cursor, plan.case_no)
+        before_effective, frozen_identities = (
+            _stage_snapshot(cursor, plan.case_no) if formal_end is not None else ({}, set())
+        )
         for item in plan.client_updates:
             if item.computed == item.before_computed and item.effective == item.before_effective:
                 continue
@@ -179,11 +184,27 @@ def persist_historical_source_amounts(connection, plan, actor, reason, key):
                     "VALUES(%s,%s,'deposit',%s,%s,%s,'open',%s,%s)",
                     (item.identity, plan.case_no, direction, item.effective, due_date, event, version))
             else:
-                _set_client_amount(cursor, plan.case_no, item.identity, item.effective, item.before_effective, child, actor, reason, version)
+                cursor.execute(
+                    "SELECT obligation_type FROM client_obligations WHERE obligation_identity=%s AND case_no=%s",
+                    (item.identity, plan.case_no),
+                )
+                obligation_row = cursor.fetchone()
+                is_stage = bool(obligation_row and obligation_row["obligation_type"] in {"deposit", "first", "second"})
+                _set_client_amount(
+                    cursor, plan.case_no, item.identity, item.effective, item.before_effective,
+                    child, actor, reason, version, cash_refund_only=is_stage,
+                    defer_case_refund=formal_end is not None and is_stage,
+                )
             _amount_event(cursor, item.identity, 'source_update', item.before_effective, item.effective, item.computed, child, sha256(child.encode()).hexdigest(), actor, reason)
             cursor.execute('INSERT INTO client_finance_amount_controls(obligation_identity,case_no,amount_mode,computed_ntd,effective_ntd) '
                 'VALUES(%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE computed_ntd=VALUES(computed_ntd),effective_ntd=VALUES(effective_ntd)',
                 (item.identity,plan.case_no,item.mode,item.computed,item.effective))
+        if formal_end is not None:
+            reconcile_completed_case_refund(
+                cursor, plan.case_no, before_effective=before_effective,
+                frozen_identities=frozen_identities, key=key, actor=actor, reason=reason,
+                version=version, formal_end_date=formal_end, require_amount_change=True,
+            )
         cursor.execute('UPDATE client_finance_accounts SET aggregate_version=%s WHERE case_no=%s', (version,plan.case_no))
         cursor.execute("INSERT INTO client_finance_outbox(case_no,intent_type,intent_key,payload_snapshot) VALUES(%s,'projection_refresh',%s,%s)",
             (plan.case_no,'historical-pricing:'+sha256(key.encode()).hexdigest(),json.dumps({'case_no':plan.case_no,'account_version':version})))
@@ -297,7 +318,191 @@ def _latest_stage_computations(cursor,case_no):
         return {}
 
 
-def _set_client_amount(cursor,case_no,identity,effective,before,key,actor,reason,version, *, cash_refund_only: bool = False):
+_COMPLETED_SERVICE_STATUSES = {'訂單完成', '歷史訂單－服務完成', '歷史訂單－帳務完成'}
+_STAGE_ORDER = {'deposit': 0, 'first': 1, 'second': 2}
+
+
+def _completed_service_end(cursor, case_no):
+    """Formal service end for completed cases only; never guessed."""
+    cursor.execute('SELECT status,actual_end_date FROM orders WHERE case_no=%s', (case_no,))
+    row = cursor.fetchone()
+    if not row or row.get('status') not in _COMPLETED_SERVICE_STATUSES:
+        return None
+    end = row.get('actual_end_date')
+    if end is None:
+        return None
+    if isinstance(end, str):
+        end = date.fromisoformat(end[:10])
+    return end
+
+
+def _stage_snapshot(cursor, case_no):
+    """Stage effective amounts and frozen stages before a correction writes."""
+    cursor.execute('SELECT o.obligation_identity,o.obligation_type,o.status,e.after_amount_ntd nominal,c.effective_ntd control_effective '
+        'FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id '
+        'LEFT JOIN client_finance_amount_controls c ON c.obligation_identity=o.obligation_identity '
+        "WHERE o.case_no=%s AND o.obligation_type IN ('deposit','first','second') FOR UPDATE", (case_no,))
+    before = {}
+    frozen = set()
+    for row in cursor.fetchall():
+        identity = row['obligation_identity']
+        before[identity] = int(row['control_effective']) if row.get('control_effective') is not None else int(row['nominal'])
+        if row['status'] == 'settled' or _has_separate_correction(cursor, identity):
+            frozen.add(identity)
+    return before, frozen
+
+
+def _refund_due_date(formal_end_date):
+    """Formal service end, next month on the 15th."""
+    year = formal_end_date.year + (1 if formal_end_date.month == 12 else 0)
+    month = 1 if formal_end_date.month == 12 else formal_end_date.month + 1
+    return date(year, month, 15)
+
+
+def reconcile_completed_case_refund(cursor, case_no, *, before_effective, frozen_identities, key, actor, reason, version, formal_end_date, require_amount_change=False):
+    """Once-per-case general refund reconciliation for completed cases.
+
+    Runs after every stage amount of the formal correction is written, in
+    the caller's transaction. Only confirmed client cash on the stage
+    obligations counts: subsidy advances stay on the subsidy_return
+    obligation and unreconciled flows have no allocations. Already
+    refunded principal is preserved; only the unrefunded remainder is
+    created or reduced. Original allocations are never moved.
+    """
+    if formal_end_date is None:
+        return False
+    cursor.execute('SELECT o.*,e.after_amount_ntd nominal,c.effective_ntd control_effective '
+        'FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id '
+        'LEFT JOIN client_finance_amount_controls c ON c.obligation_identity=o.obligation_identity '
+        "WHERE o.case_no=%s AND o.obligation_type IN ('deposit','first','second') FOR UPDATE", (case_no,))
+    stages = sorted(cursor.fetchall(), key=lambda row: _STAGE_ORDER.get(row['obligation_type'], 3))
+    if not stages:
+        return False
+    balances = {}
+    before_stages = []
+    after_stages = []
+    amount_changed = False
+    for stage in stages:
+        identity = stage['obligation_identity']
+        cash, noncash = _cash(cursor, identity), _noncash(cursor, identity)
+        current = int(stage['control_effective']) if stage.get('control_effective') is not None else int(stage['nominal'])
+        before = int(before_effective.get(identity, current))
+        amount_changed = amount_changed or before != current
+        balances[identity] = (
+            client_stage_balance(before, cash, noncash),
+            client_stage_balance(current, cash, noncash),
+        )
+        before_stages.append((before, cash, noncash))
+        after_stages.append((current, cash, noncash))
+    if require_amount_change and not amount_changed:
+        return False
+    merged_before = merged_same_purpose_balance(before_stages)
+    merged_after = merged_same_purpose_balance(after_stages)
+    stage_ids = tuple(stage['obligation_identity'] for stage in stages)
+    placeholders = ','.join(['%s'] * len(stage_ids))
+    # Receipt overage refunds also link to a stage, but their surplus was
+    # never allocated to it and is owned by the receipt disposition
+    # record; exclude them from both correction-refund totals.
+    overage_exclusion = (
+        'AND NOT EXISTS(SELECT 1 FROM client_receipt_overage_dispositions d '
+        'WHERE d.refund_obligation_identity=o.obligation_identity)'
+    )
+    cursor.execute('SELECT COALESCE(SUM(CASE WHEN l.entry_type=\'refund\' THEN a.amount_ntd '
+        'WHEN l.entry_type=\'reversal\' THEN -a.amount_ntd ELSE 0 END),0) amount '
+        'FROM client_ledger_obligation_allocations a JOIN client_ledger_entries l ON l.id=a.ledger_entry_id '
+        'JOIN client_obligations o ON o.obligation_identity=a.obligation_identity '
+        f"WHERE o.case_no=%s AND o.obligation_type='refund' AND o.source_obligation_identity IN ({placeholders}) "
+        f"{overage_exclusion}",
+        (case_no, *stage_ids))
+    refunded = int(cursor.fetchone()['amount'])
+    cursor.execute('SELECT o.*,e.after_amount_ntd nominal FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id '
+        f"WHERE o.case_no=%s AND o.obligation_type='refund' AND o.source_obligation_identity IN ({placeholders}) "
+        f"AND o.status='open' {overage_exclusion} ORDER BY o.obligation_identity FOR UPDATE", (case_no, *stage_ids))
+    pending_rows = cursor.fetchall()
+    current_pending = sum(int(item['amount_due_ntd']) for item in pending_rows)
+    desired_pending = max(0, -merged_after - refunded)
+    reconciled = False
+    if desired_pending > current_pending:
+        reconciled = True
+        amount = desired_pending - current_pending
+        source = min(stages, key=lambda row: (balances[row['obligation_identity']][1], _STAGE_ORDER.get(row['obligation_type'], 3)))
+        source_id = source['obligation_identity']
+        child = 'client-correction:' + sha256((case_no + ':' + key + ':merged-refund').encode()).hexdigest()
+        due = _refund_due_date(formal_end_date)
+        event = _obligation_event(cursor, {**source, 'due_date': due}, child, 'refund', 'payable_to_client', 0, amount, key, actor, reason, version, source_id)
+        cursor.execute('INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,source_obligation_identity,amount_due_ntd,due_date,status,current_event_id,projection_version) '
+            "VALUES(%s,%s,'refund','payable_to_client',%s,%s,%s,'open',%s,%s)", (child, case_no, source_id, amount, due, event, version))
+        cursor.execute('INSERT INTO client_refund_recipient_snapshots(refund_obligation_identity,case_no,bank_code,bank_account,source_kind) '
+            "SELECT %s,case_no,bank_code,bank_account,'amount_correction' FROM client_refund_recipient_snapshots WHERE refund_obligation_identity=%s", (child, source_id))
+        if cursor.rowcount == 0:
+            from infrastructure.mysql.client_receipt_reconciliation_repository import _insert_refund_recipient_snapshot
+            _insert_refund_recipient_snapshot(cursor, child, case_no, 'amount_correction', require_complete=False)
+    elif desired_pending < current_pending:
+        reconciled = True
+        excess = current_pending - desired_pending
+        for item in pending_rows:
+            if not excess:
+                break
+            reduced = min(excess, int(item['amount_due_ntd']))
+            remaining = int(item['amount_due_ntd']) - reduced
+            event = _obligation_event(cursor, item, item['obligation_identity'], 'refund', 'payable_to_client', int(item['nominal']), int(item['nominal']) - reduced, key + ':merged', actor, reason, version, item['source_obligation_identity'])
+            cursor.execute('UPDATE client_obligations SET amount_due_ntd=%s,status=%s,current_event_id=%s,projection_version=%s WHERE obligation_identity=%s',
+                (remaining, 'open' if remaining else 'cancelled', event, version, item['obligation_identity']))
+            excess -= reduced
+    delta_total = merged_after - merged_before
+    delta_frozen = sum(balances[identity][1] - balances[identity][0] for identity in frozen_identities if identity in balances)
+    reduction = max(0, current_pending - desired_pending)
+    receivable = max(0, min(delta_frozen, delta_total) - reduction) if delta_total > 0 and delta_frozen > 0 else 0
+    if receivable:
+        reconciled = True
+        source = max(
+            (stage for stage in stages if stage['obligation_identity'] in frozen_identities),
+            key=lambda row: balances[row['obligation_identity']][1] - balances[row['obligation_identity']][0],
+        )
+        source_id = source['obligation_identity']
+        child = 'client-correction:' + sha256((case_no + ':' + key + ':merged-receivable').encode()).hexdigest()
+        event = _obligation_event(cursor, source, child, 'adjustment', 'receivable_from_client', 0, receivable, key, actor, reason, version, source_id)
+        cursor.execute('INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,source_obligation_identity,amount_due_ntd,due_date,status,current_event_id,projection_version) '
+            "VALUES(%s,%s,'adjustment','receivable_from_client',%s,%s,%s,'open',%s,%s)", (child, case_no, source_id, receivable, source['due_date'], event, version))
+    return reconciled
+
+
+def reconcile_refund_at_service_completion(cursor, case_no, *, key, actor, reason):
+    """Reconcile the general refund when the completion owner persists.
+
+    The caller is the formal completion transition (AutoCompleteOrder
+    Service or the historical service-completion writer) in its own
+    transaction, after the order status is already completed. The gate
+    re-reads that persisted status, so a shortened schedule whose last
+    day has not been reached never opens the refund here.
+    """
+    formal_end = _completed_service_end(cursor, case_no)
+    if formal_end is None:
+        return False
+    cursor.execute('SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s FOR UPDATE', (case_no,))
+    account = cursor.fetchone()
+    if not account:
+        return False
+    current_version = int(account['aggregate_version'])
+    before_effective, frozen_identities = _stage_snapshot(cursor, case_no)
+    version = current_version + 1
+    reconciled = reconcile_completed_case_refund(
+        cursor, case_no, before_effective=before_effective,
+        frozen_identities=frozen_identities, key=key, actor=actor, reason=reason,
+        version=version, formal_end_date=formal_end,
+    )
+    if not reconciled:
+        return False
+    cursor.execute('UPDATE client_finance_accounts SET aggregate_version=%s WHERE case_no=%s AND aggregate_version=%s',
+        (version, case_no, current_version))
+    if cursor.rowcount != 1:
+        raise ClientDifferenceConflict('client_difference_stale')
+    cursor.execute("INSERT INTO client_finance_outbox(case_no,intent_type,intent_key,payload_snapshot) VALUES(%s,'projection_refresh',%s,%s)",
+        (case_no, 'service-completion:' + sha256(key.encode()).hexdigest(), json.dumps({'case_no': case_no, 'account_version': version})))
+    return True
+
+
+def _set_client_amount(cursor,case_no,identity,effective,before,key,actor,reason,version, *, cash_refund_only: bool = False, defer_case_refund: bool = False):
     cursor.execute('SELECT o.*,e.after_amount_ntd nominal FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id WHERE o.obligation_identity=%s AND o.case_no=%s FOR UPDATE',(identity,case_no))
     row=cursor.fetchone()
     if not row:
@@ -312,6 +517,8 @@ def _set_client_amount(cursor,case_no,identity,effective,before,key,actor,reason
         event=_obligation_event(cursor,row,identity,row['obligation_type'],row['direction'],int(row['nominal']),effective,key,actor,reason,version,None)
         cursor.execute('UPDATE client_obligations SET amount_due_ntd=%s,status=%s,current_event_id=%s,projection_version=%s WHERE obligation_identity=%s',
             (plan.remaining_ntd,'open' if plan.remaining_ntd else 'settled',event,version,identity))
+    if cash_refund_only and defer_case_refund:
+        return
     if plan.separate_amount_ntd:
         amount=_correct_unpaid_opposite(cursor,row,plan.separate_direction,plan.separate_amount_ntd,key,actor,reason,version)
         if not amount:
@@ -370,7 +577,7 @@ def persist_controlled_client_stage(cursor, command, stage):
     return persist_controlled_client_amount(cursor,command,stage.payment_stage.value,stage.amount.amount,stage.due_date)[0]
 
 
-def persist_controlled_client_amount(cursor,command,kind,computed,due_date=None, *, create_linked_refund: bool = False):
+def persist_controlled_client_amount(cursor,command,kind,computed,due_date=None, *, create_linked_refund: bool = False, defer_case_refund: bool = False):
     cursor.execute('SELECT o.obligation_identity,o.status,c.amount_mode,c.computed_ntd,c.effective_ntd FROM client_obligations o '
         'LEFT JOIN client_finance_amount_controls c ON c.obligation_identity=o.obligation_identity '
         'WHERE o.case_no=%s AND o.obligation_type=%s FOR UPDATE',(command.candidate.case_no,kind))
@@ -392,7 +599,8 @@ def persist_controlled_client_amount(cursor,command,kind,computed,due_date=None,
     if computed!=int(row['computed_ntd']) or effective!=int(row['effective_ntd']):
         _set_client_amount(cursor,command.candidate.case_no,identity,effective,int(row['effective_ntd']),key,
             command.actor.actor_id,command.reason,command.candidate.resulting_account_version,
-            cash_refund_only=kind in {'deposit', 'first', 'second'})
+            cash_refund_only=kind in {'deposit', 'first', 'second'},
+            defer_case_refund=defer_case_refund and kind in {'deposit', 'first', 'second'})
         _amount_event(cursor,identity,'source_update',int(row['effective_ntd']),effective,computed,key,sha256(key.encode()).hexdigest(),command.actor.actor_id,command.reason)
         cursor.execute('UPDATE client_finance_amount_controls SET computed_ntd=%s,effective_ntd=%s WHERE obligation_identity=%s',(computed,effective,identity))
         changed=True

@@ -104,7 +104,7 @@
   - **班表成立判定**：已確認日期以 Orders 日期版本表示。現行正式排班以有效指派及其有效逐日工作班次為準。存在有效指派且缺逐日工作班次時，顯示待處理並回傳可辨識的擋關原因。首次建立與後續異動均依 [Orders 正式服務首日](01_Orders_Domain.md#35-actual-start-previewapply) 保存實際開始日。
   - **衝突處理**：開工確認遇到檔期衝突時，回覆可辨識的衝突原因，Orders 日期、正式指派、班表與帳務均維持原狀。系統不建立代班需求或待辦，不啟動替代人選意願、入群邀請或代班待辦通知。具排班操作權限的管理員依 [多月嫂排班 §3.4.1](#multi-caregiver-service-correction) 在原案件直接調整，確認時沿用既有 fresh-read、typed conflict 與單一外層交易契約。
   - 客戶提及服務日期或天數變更時，依 [客戶資料與訂單異動流程](20_LINE客服與月嫂自助服務正式規格.md#53-客戶資料與訂單異動流程) 處理。停用雙方「確認日期表／拒絕日期表」卡按鈕（確認日期表路由固定回 `410`）。
-  - 服務中局部代班沿用原第一期款到期日，實際開始日依 [Orders 正式服務首日](01_Orders_Domain.md#35-actual-start-previewapply) 保存。全案開工確認改變日期時，同交易同步第一、二期到期日。未來開工日之排班先保存正式結果，到期由背景 canonical lifecycle worker 轉為 `服務中`。
+  - 服務中局部代班沿用原第一期款到期日，實際開始日依 [Orders 正式服務首日](01_Orders_Domain.md#35-actual-start-previewapply) 保存。全案開工確認改變日期時，同交易同步第一、二期到期日。未來開工日之排班先保存正式結果，到期由背景 canonical lifecycle worker 轉為 `服務中`。一般案件（各補助身分適用）首份正式班表成功儲存即切為細估，訂金自動首排亦不等待開工。後續新正式班表成功儲存，於既有 Apply 的交易內依同一份生效班表重算帳務：客戶期款、直接補助款與月嫂預計付款日沿各 owner 規則更新，不改已收付紀錄。提案、僅排入工作、日期未形成正式班表、儲存失敗及沒有正式班表的歷史案不觸發。
   - **共用入口**：`POST /api/v1/line/staff-self-service/service-start/*`、工會 `POST /api/v1/line/mobile-admin/service-start/*` 及 `GET/POST /api/v1/scheduling/service-start/*`；一般具備權限工會人員皆可操作（不限 `system_admin`）。各入口的退役分支依 [入口治理](19_Global_Entry_Point_Governance.md#32-已停用移除之端點與替代邊界)。
 
 <a id="leave-substitution"></a>

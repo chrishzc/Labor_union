@@ -441,7 +441,13 @@ class LineGroupHelperApplication:
         if data.startswith(f"{SATISFACTION_SURVEY_ACTION}:"):
             if data == f"{SATISFACTION_SURVEY_ACTION}:{ctx['case_no']}" and ctx.get("can_open_satisfaction_survey"):
                 key = "helper-satisfaction-survey"
-                payload = configured_payload(unit_of_work, key, {"type": "text", "text": HELPER_TEXT_DEFAULTS[key]})
+                variables: dict[str, str] = {
+                    "case_no": ctx["case_no"],
+                    "client_email": self._survey_client_email(unit_of_work, ctx) or "未登錄",
+                }
+                payload = configured_payload(
+                    unit_of_work, key, {"type": "text", "text": HELPER_TEXT_DEFAULTS[key]}, variables,
+                )
                 self._reply_text(inbox, unit_of_work, group_id, payload["text"], "satisfaction-survey")
             return True
 
@@ -532,6 +538,21 @@ class LineGroupHelperApplication:
             return True
 
         return False
+
+    @staticmethod
+    def _survey_client_email(unit_of_work: Any, ctx: dict[str, Any]) -> str | None:
+        connection = getattr(unit_of_work, "_connection", None)
+        if connection is None:
+            return str(ctx.get("client_email") or "").strip() or None
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT c.email FROM orders o JOIN clients c ON c.id=o.client_id "
+                "WHERE o.case_no=%s AND o.client_id=%s",
+                (ctx["case_no"], ctx["client_id"]),
+            )
+            profile = cursor.fetchone()
+        email = profile["email"] if profile else None
+        return str(email or "").strip() or None
 
     def _reply_shared_faq(
         self, inbox: Any, unit_of_work: Any, group_id: str, action: str, value: str
@@ -692,17 +713,21 @@ class LineGroupHelperApplication:
             sub = unit_of_work.customer_service.staff_subject(user_id)
             is_staff = bool(sub and (staff_id is None or int(sub["staff_id"]) == staff_id))
 
-        scheduled_staff_ids = {str(row["staff_id"]) for row in schedule_rows if row.get("is_work_day")}
-        can_open_satisfaction_survey = order.get("status") == OrderLifecycleStatus.COMPLETED and any(
-            binding.get("subject_type") == "staff" and str(binding.get("subject_reference")) in scheduled_staff_ids
+        client_id = order.get("client_id")
+        is_bound_case_customer = client_id is not None and any(
+            binding.get("subject_type") == "customer" and str(binding.get("subject_reference")) == str(client_id)
             for binding in bindings
         )
+        scheduled_staff_ids = {str(row["staff_id"]) for row in schedule_rows if row.get("is_work_day")}
+        can_open_satisfaction_survey = order.get("status") == OrderLifecycleStatus.COMPLETED and (
+            is_bound_case_customer or any(
+                binding.get("subject_type") == "staff" and str(binding.get("subject_reference")) in scheduled_staff_ids
+                for binding in bindings
+            )
+        )
 
-        client_id = order.get("client_id")
-        is_customer = any(
-            b.get("subject_type") == "customer"
-            and ((not current_read and client_id is None) or str(b.get("subject_reference")) == str(client_id))
-            for b in bindings
+        is_customer = is_bound_case_customer or (
+            not current_read and client_id is None and any(b.get("subject_type") == "customer" for b in bindings)
         )
         if customer_audience_fallback and not is_customer and getattr(unit_of_work, "order_audiences", None) is not None:
             try:

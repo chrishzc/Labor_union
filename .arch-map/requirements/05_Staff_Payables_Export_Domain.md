@@ -17,7 +17,7 @@
 | 銀行帳戶 owner | 唯一有效 primary `staff_bank_accounts` |
 | net paid | `succeeded payout - return - reversal`（含經合法認列之收款方內扣手續費清償額） |
 | balance | `obligation - net_paid` |
-| due date | 原 Payroll／Orders 正式義務及資金來源分期期程；已形成之 `staff_payment_due_date` 保留，不因政府入款時間或方案重推 |
+| due date | 原 Payroll／Orders 正式義務及資金來源分期期程；已形成付款或核銷關聯的原 `staff_payment_due_date` 保留，不因政府入款時間或方案重推；正式班表更正使服務結束月變更且尚未入帳收付時可重算預計付款日 |
 | 同月合併 | Query／export read projection，不落庫合併 entity |
 
 ### 2.1 狀態機與結清守恆
@@ -58,7 +58,8 @@ staff_payout_obligation_links
 ### 3.1 Payable Query 與 LINE 自助查詢
 
 - Query 選取有效 obligations，依 `staff_id + target payment month` 聚合顯示，同時保留逐筆 `staff_payment_ids`、case numbers 與金額。
-- 月嫂 LINE 自助查詢讀取正式 projection 的應付、實付淨額與剩餘待付；部分付款且有餘額回傳 `partially_paid`（「部分付款」）。薪資結算與付款成功均不發送 LINE 通知。
+- 月嫂 LINE 自助查詢只讀本人與本案，現有詢問意願入口保持唯讀，不在「我的薪資」LIFF 新增首排前預覽或將未建帳預覽塞入月度付款清單。首份正式班表生效前的月嫂薪資只供原詢問入口預覽，不是正式應付，不進可付款或匯出清單。首排成功後從 Payroll 讀取已建立的正式應付；月度付款清單仍按已形成的預計期日篩選該月應付，同時核對並呈現已建帳但尚未形成預計付款日（`due_date IS NULL`）的正式應付，不因月份篩選而當成未建帳或 `0`，也不假填月份。已有正式付款時，另讀有效應付、實付淨額及剩餘待付；部分付款且有餘額回傳 `partially_paid`（「部分付款」）。薪資結算與付款成功均不發送 LINE 通知。
+- 薪資粗估／細估、完工與更正不得取代 Staff Payables 的正式核銷。案件差額按同案、同月嫂與原款項來源保留；實際銀行合併付款仍可依原規則分配至多筆正式義務，不改各義務歸屬，不用甲的超付抵乙的待付。原銀行歸屬、唯一集合、費差及追償規則照舊。
 
 ### 3.2 Payout Preview 與 Apply
 

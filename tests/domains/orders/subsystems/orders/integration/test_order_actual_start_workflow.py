@@ -669,14 +669,17 @@ def test_formal_actual_start_reset_restores_contract_distribution_and_replays() 
 
 
 @pytest.mark.parametrize("apply_change", ["none", "occupancy", "order_version"])
+@pytest.mark.parametrize("select_weekend_extension", [False, True])
 def test_actual_start_uses_first_formal_day_after_a_rest_day(
-    monkeypatch, apply_change,
+    monkeypatch, apply_change, select_weekend_extension,
 ) -> None:
     import infrastructure.mysql.order_actual_start_repository as mysql_repository
 
     old_dates = (date(2026, 8, 3), date(2026, 8, 4), date(2026, 8, 5))
     requested_date = date(2026, 8, 9)
     new_dates = (date(2026, 8, 10), date(2026, 8, 11), date(2026, 8, 12))
+    selected_dates = (requested_date, new_dates[0], date(2026, 9, 5)) if select_weekend_extension else None
+    official_dates = selected_dates or new_dates
     service_time = ServiceTimeTerms(time(8), time(12), 0)
     facts = TermsWorkflowFacts(
         order=OrderAggregateFacts(
@@ -722,7 +725,9 @@ def test_actual_start_uses_first_formal_day_after_a_rest_day(
     repository = Mock()
     repository.load_for_preview.return_value = context
     repository.load_for_apply.return_value = context
-    repository.calculate_progressive_service_dates.return_value = (new_dates, "calendar-version")
+    repository.calculate_progressive_service_dates.side_effect = (
+        lambda *_args, **kwargs: (kwargs.get("selected_service_dates", new_dates), "calendar-version")
+    )
     repository.validate_replacement_availability = mysql.validate_replacement_availability
     repository.preflight_impacted_staff_ids.return_value = (7,)
     repository.claim_actual_start_command.return_value = CommandClaimState.CREATED
@@ -733,19 +738,30 @@ def test_actual_start_uses_first_formal_day_after_a_rest_day(
         FixedBusinessClock(datetime(2026, 8, 9, 12, tzinfo=TAIPEI_TIME_ZONE)),
     )
 
-    preview = workflow.preview("CASE-1", requested_date)
+    if select_weekend_extension:
+        with pytest.raises(ValueError, match="actual_start_confirmed_dates_invalid"):
+            workflow.preview("CASE-1", requested_date, selected_service_dates=(requested_date,))
+        repository.calculate_progressive_service_dates.assert_not_called()
+
+    preview = workflow.preview("CASE-1", requested_date, selected_service_dates=selected_dates)
 
     assert preview.actual_start.new_actual_start_date == requested_date
-    assert preview.after_actual_start_date == new_dates[0]
-    assert preview.scheduling.assignments[0].service_dates == new_dates
-    assert preview.lifecycle_impact.after_status is OrderLifecycleStatus.ESTABLISHED
-    assert occupancy_calls == [(new_dates[0], False)]
+    assert preview.after_actual_start_date == official_dates[0]
+    assert preview.actual_start.actual_end_date == official_dates[-1]
+    assert preview.scheduling.assignments[0].service_dates == official_dates
+    assert preview.lifecycle_impact.after_status is (
+        OrderLifecycleStatus.IN_SERVICE if select_weekend_extension else OrderLifecycleStatus.ESTABLISHED
+    )
+    assert occupancy_calls == [(official_dates[0], False)]
     repository.update_actual_start.assert_not_called()
     repository.replace_scheduling_generation.assert_not_called()
-    request = replace(_request(), new_actual_start_date=requested_date, preview_fingerprint=preview.fingerprint)
+    request = replace(
+        _request(), new_actual_start_date=requested_date, preview_fingerprint=preview.fingerprint,
+        selected_service_dates=selected_dates,
+    )
     if apply_change == "occupancy":
         occupied.append(StaffOccupancyFact(
-            7, new_dates[0], "OTHER", service_time, actual_start_date=new_dates[0],
+            7, official_dates[-1], "OTHER", service_time, actual_start_date=official_dates[-1],
         ))
     elif apply_change == "order_version":
         repository.load_for_apply.return_value = replace(
@@ -769,12 +785,15 @@ def test_actual_start_uses_first_formal_day_after_a_rest_day(
         receipt = workflow.apply_in_current_unit_of_work(request)
         assert receipt.official_service_day_count == 3
         assert receipt.preview_fingerprint == preview.fingerprint
-        assert repository.update_actual_start.call_args.args[0].actual_start_date == new_dates[0]
-        assert repository.persist_lifecycle_impact.call_args.args[0].actual_start_date == new_dates[0]
-        assert repository.replace_scheduling_generation.call_args.args[0].actual_start_date == new_dates[0]
-        assert repository.append_actual_start_event.call_args.args[1].after_actual_start_date == new_dates[0]
+        assert repository.update_actual_start.call_args.args[0].actual_start_date == official_dates[0]
+        assert repository.update_actual_start.call_args.args[0].actual_end_date == official_dates[-1]
+        assert repository.persist_lifecycle_impact.call_args.args[0].actual_start_date == official_dates[0]
+        assert repository.replace_scheduling_generation.call_args.args[0].actual_start_date == official_dates[0]
+        assert repository.append_actual_start_event.call_args.args[1].after_actual_start_date == official_dates[0]
     assert occupancy_calls == (
-        [(new_dates[0], False)] if apply_change == "order_version" else [(new_dates[0], False), (new_dates[0], True)]
+        [(official_dates[0], False)]
+        if apply_change == "order_version"
+        else [(official_dates[0], False), (official_dates[0], True)]
     )
 
 
@@ -942,6 +961,7 @@ def test_actual_start_mysql_calculator_uses_one_locked_holiday_snapshot_for_segm
     mode = ["週休二日"]
     leave_rows = []
     confirmation = [None]
+    actual_start_generation = [False]
     confirmed_days = [date(2026, 8, 3), date(2026, 8, 4)]
 
     class Cursor:
@@ -957,6 +977,8 @@ def test_actual_start_mysql_calculator_uses_one_locked_holiday_snapshot_for_segm
         def fetchone(self):
             if "FROM confirmed_service_date_versions" in statements[-1][0]:
                 return confirmation[0]
+            if "FROM scheduling_aggregates g" in statements[-1][0]:
+                return {"actual_start_generation": 1} if actual_start_generation[0] else None
             return {"service_type": mode[0]}
 
         def fetchall(self):
@@ -1028,6 +1050,18 @@ def test_actual_start_mysql_calculator_uses_one_locked_holiday_snapshot_for_segm
         MySqlOrderActualStartRepository(Connection()).calculate_progressive_service_dates(
             "CASE-CALENDAR", date(2026, 9, 7), (holiday_work_assignment,), lock=True,
         )
+
+    repository = MySqlOrderActualStartRepository(Connection())
+    manual_dates = (date(2026, 9, 7), date(2026, 10, 3))
+    assert repository.calculate_progressive_service_dates(
+        "CASE-CALENDAR", date(2026, 9, 7), (holiday_work_assignment,), lock=True,
+        selected_service_dates=manual_dates,
+    )[0] == manual_dates
+    actual_start_generation[0] = True
+    assert repository.calculate_progressive_service_dates(
+        "CASE-CALENDAR", date(2026, 9, 7), (holiday_work_assignment,), lock=True,
+    )[0] == (date(2026, 9, 7), date(2026, 9, 8))
+    actual_start_generation[0] = False
 
     mode[0] = "連續服務"
     leave_rows.append({
@@ -1157,3 +1191,204 @@ def test_normal_actual_start_still_requires_canonical_scheduling_assignment() ->
         build_actual_start_candidate(order, scheduling, date(2026, 8, 2), 8)
 
     assert error.value.blocker is ActualStartBlocker.SCHEDULING_ASSIGNMENTS_REQUIRED
+
+
+def test_actual_start_auto_cancels_or_recomputes_unoccurred_future_defer(monkeypatch) -> None:
+    from infrastructure.mysql.order_actual_start_repository import MySqlOrderActualStartRepository
+    from infrastructure.mysql.scheduling_replacement_writer import _preserve_previous_leave_occupancy
+    from shared_kernel.identities import ActorContext
+
+    monkeypatch.setattr(
+        "infrastructure.mysql.order_actual_start_repository.MySqlSchedulingHolidayQuery",
+        lambda _conn: SimpleNamespace(
+            query=lambda *_a, **_kw: SimpleNamespace(holidays=(), holiday_version="v1"),
+        ),
+    )
+    leave_row = {
+        "id": 101,
+        "outcome_id": 201,
+        "staff_id": 21,
+        "occupancy_date": date(2026, 9, 8),
+        "resolution_type": "defer_following_assignments",
+        "resulting_staff_id": 21,
+        "resulting_service_date": date(2026, 9, 10),
+    }
+
+    class CalendarCursor:
+        def __init__(self) -> None:
+            self.last_sql = ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, _params=()):
+            self.last_sql = sql
+
+        def fetchone(self):
+            if "FROM orders o JOIN clients" in self.last_sql:
+                return {"service_type": "連續服務"}
+            return None
+
+        def fetchall(self):
+            if "FROM scheduling_aggregates" in self.last_sql:
+                return (leave_row,)
+            return ()
+
+    class CalendarConnection:
+        def cursor(self):
+            return CalendarCursor()
+
+    assignment = ActualStartAssignmentFacts(
+        11, 21, 1, date(2026, 9, 8), date(2026, 9, 9), (date(2026, 9, 8), date(2026, 9, 9)),
+    )
+    repo = MySqlOrderActualStartRepository(CalendarConnection())
+
+    # Earlier start moves window completely before 2026-09-08 -> future defer is allowed to be dropped.
+    earlier_dates, _ = repo.calculate_progressive_service_dates(
+        "CASE-DEFER", date(2026, 9, 2), (assignment,), lock=True, business_today=date(2026, 9, 1),
+    )
+    assert earlier_dates == (date(2026, 9, 2), date(2026, 9, 3))
+
+    # Start on 2026-09-07 still spans 2026-09-08 -> 2026-09-08 stays skipped and deferred end updates to 2026-09-09.
+    spanning_dates, _ = repo.calculate_progressive_service_dates(
+        "CASE-DEFER", date(2026, 9, 7), (assignment,), lock=True, business_today=date(2026, 9, 1),
+    )
+    assert spanning_dates == (date(2026, 9, 7), date(2026, 9, 9))
+
+    # Once occupancy_date <= business_today, the defer is no longer unoccurred and remains protected.
+    with pytest.raises(ValueError, match="actual_start_leave_outcome_conflict"):
+        repo.calculate_progressive_service_dates(
+            "CASE-DEFER", date(2026, 9, 2), (assignment,), lock=True, business_today=date(2026, 9, 8),
+        )
+
+    class WriterCursor:
+        def __init__(self) -> None:
+            self.statements: list[tuple[str, tuple[object, ...]]] = []
+            self.rowcount = 0
+
+        def execute(self, sql, parameters):
+            self.statements.append((sql, parameters))
+            self.rowcount = 1 if sql.startswith("UPDATE") else 0
+
+        def fetchall(self):
+            return (leave_row,)
+
+    # Writer auto-cancels future defer when occupancy_date is outside new service window.
+    cancel_cursor = WriterCursor()
+    _preserve_previous_leave_occupancy(
+        cancel_cursor,
+        SimpleNamespace(
+            command_family="orders_actual_start_rebuild",
+            preserve_leave_occupancy=False,
+            business_today=date(2026, 9, 1),
+            actor=ActorContext("admin:1"),
+            candidate=SimpleNamespace(assignments=(SimpleNamespace(staff_id=21, service_dates=earlier_dates),)),
+        ),
+        7,
+        8,
+    )
+    assert any(
+        "UPDATE scheduling_leave_occupancy_days SET status='cancelled'" in sql
+        for sql, _ in cancel_cursor.statements
+    )
+
+    # Writer preserves future defer and updates resulting_service_date when inside new window.
+    preserve_cursor = WriterCursor()
+    _preserve_previous_leave_occupancy(
+        preserve_cursor,
+        SimpleNamespace(
+            command_family="orders_actual_start_rebuild",
+            preserve_leave_occupancy=False,
+            business_today=date(2026, 9, 1),
+            actor=ActorContext("admin:1"),
+            candidate=SimpleNamespace(assignments=(SimpleNamespace(staff_id=21, service_dates=spanning_dates),)),
+        ),
+        7,
+        8,
+    )
+    assert any(
+        "UPDATE scheduling_leave_substitution_outcomes SET resulting_service_date=%s WHERE id=%s" in sql
+        and params == (date(2026, 9, 9), 201)
+        for sql, params in preserve_cursor.statements
+    )
+    assert any(
+        "UPDATE scheduling_leave_occupancy_days SET generation_id=%s" in sql
+        and params == (8, 7)
+        for sql, params in preserve_cursor.statements
+    )
+
+
+def test_actual_start_syncs_client_and_payroll_in_same_uow_and_respects_22a_protection(monkeypatch) -> None:
+    from infrastructure.mysql import order_actual_start_repository as repo_mod
+    from infrastructure.mysql import automatic_client_accounting, holiday_repricing, order_terms_read_model, payroll_rebuild_repository
+    from subsystems.payroll import rebuild_workflow
+
+    calls = []
+
+    class FakeCursor:
+        def __init__(self, has_payroll: bool):
+            self._has_payroll = has_payroll
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def execute(self, sql, params=()):
+            self._last = sql
+
+        def fetchone(self):
+            if "payroll_case_accounts" in self._last:
+                return {"1": 1} if self._has_payroll else None
+            return None
+
+    class FakeConnection:
+        def __init__(self, has_payroll: bool):
+            self._has_payroll = has_payroll
+
+        def cursor(self):
+            return FakeCursor(self._has_payroll)
+
+    monkeypatch.setattr(order_terms_read_model, "select_order", lambda *a, **kw: {"case_no": "CASE-1"})
+    monkeypatch.setattr(order_terms_read_model, "_enabled_holiday_dates", lambda *a, **kw: (date(2026, 9, 28),))
+    monkeypatch.setattr(
+        automatic_client_accounting, "synchronize_client_charges",
+        lambda *a, **kw: calls.append(("client", kw["source_family"], kw["source_id"])),
+    )
+    monkeypatch.setattr(
+        rebuild_workflow.PayrollRebuildWorkflow, "synchronize_in_unit_of_work",
+        lambda self, case_no, **kw: calls.append(("payroll", case_no)),
+    )
+    monkeypatch.setattr(payroll_rebuild_repository, "MySqlPayrollRebuildRepository", lambda conn: object())
+
+    preview = SimpleNamespace(
+        scheduling=SimpleNamespace(assignments=(SimpleNamespace(service_dates=(date(2026, 9, 20), date(2026, 9, 21))),))
+    )
+    receipt = SimpleNamespace(lifecycle_status="訂單成立")
+    request = SimpleNamespace(
+        case_no="CASE-1",
+        idempotency_key=IdempotencyKey("actual-start-1"),
+        actor=ActorContext("admin"),
+        correlation_id=CorrelationId("actual-start-1"),
+    )
+
+    monkeypatch.setattr(holiday_repricing, "load_frozen_holiday_amounts", lambda *a, **kw: None)
+    repo_mod.MySqlOrderActualStartRepository(FakeConnection(True)).synchronize_accounting_after_actual_start(
+        request, preview, receipt, 99,
+    )
+    assert calls == [("client", "actual_start", "99"), ("payroll", "CASE-1")]
+
+    # With 22A formal cash history and an enabled holiday in the rescheduled dates, preserve protected amounts.
+    calls.clear()
+    holiday_preview = SimpleNamespace(
+        scheduling=SimpleNamespace(assignments=(SimpleNamespace(service_dates=(date(2026, 9, 28),)),))
+    )
+    monkeypatch.setattr(holiday_repricing, "load_frozen_holiday_amounts", lambda *a, **kw: (40000, 30000))
+    repo_mod.MySqlOrderActualStartRepository(FakeConnection(True)).synchronize_accounting_after_actual_start(
+        request, holiday_preview, receipt, 100,
+    )
+    assert calls == []

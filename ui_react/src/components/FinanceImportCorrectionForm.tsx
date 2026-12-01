@@ -503,6 +503,9 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
     {payoutTarget && bankRow && <div><StaffPayoutRemediationWorkbench target={payoutTarget} financeImportRowId={Number(bankRow[1])} onBusyChange={setPayoutBusy} onPosted={() => setSubmitted(true)}/><button type="button" disabled={payoutBusy} onClick={() => setPayoutTarget(null)}>關閉差額核銷</button></div>}
     {preview && <div>
       {preview.candidate.service_end_receipt ? <dl aria-label="永豐入款結算預覽">
+        {(preview.candidate.service_end_receipt.original_deposit_ntd != null) && <>
+          <dt>原應收訂金</dt><dd>{financeMoney(preview.candidate.service_end_receipt.original_deposit_ntd)}</dd>
+        </>}
         <dt>原銀行入款</dt><dd>{financeMoney(preview.candidate.bank_amount_ntd)}</dd>
         <dt>實際服務應付</dt><dd>{financeMoney(preview.candidate.service_end_receipt.service_due_ntd)}</dd>
         <dt>適用違約金</dt><dd>{financeMoney(preview.candidate.service_end_receipt.fee_ntd)}</dd>

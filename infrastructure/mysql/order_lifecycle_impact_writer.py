@@ -253,6 +253,6 @@ _LIFECYCLE_EVENT_INSERT_SQL = (
 
 _ORDER_PROJECTION_UPDATE_SQL = (
     "UPDATE orders SET status=%s,actual_end_date=%s,actual_start_date=COALESCE(%s,actual_start_date),"
-    "staff_payment_due_date=COALESCE(staff_payment_due_date,%s),lifecycle_version=%s "
+    "staff_payment_due_date=COALESCE(%s,staff_payment_due_date),lifecycle_version=%s "
     "WHERE case_no=%s AND lifecycle_version=%s"
 )

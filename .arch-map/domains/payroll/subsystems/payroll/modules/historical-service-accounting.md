@@ -5,7 +5,7 @@
 - subsystem: `payroll`
 
 ## Responsibility
-以每位歷史 assignment 的服務天數、每日時數、`assignment_payroll_rate_snapshots` 費率快照與既有 Payroll adjustments 計算服務薪資應付，樓層費按最大餘數法分配。天數更正只保存比較金額；需入帳的差異由 Payroll／Staff Payables 正式更正處理，保留既有應付及付款證據。
+以每位歷史 assignment 的服務天數、每日時數、`assignment_payroll_rate_snapshots` 費率快照計算本案服務薪資基準應付，樓層費按最大餘數法分配；既有 Payroll adjustments／reversals 與已付款依各自事件及核銷身分獨立保留。天數更正只保存比較金額；需入帳的差異由 Payroll／Staff Payables 正式更正處理，保留既有應付及付款證據。
 歷史服務完成的基準應付依各已採納指派的可證實服務量與正式費率建立，借用既有 Payroll rebuild 事件、投影與收據 writer。歷史服務結束日及付款來源用於確認預計付款日與資金分期，不作為已具計薪依據者建帳的前置條件。採納、到期推進和既有同步入口共用同一流程。
 
 ## Implementation

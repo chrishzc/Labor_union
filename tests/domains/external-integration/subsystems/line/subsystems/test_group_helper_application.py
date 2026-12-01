@@ -189,6 +189,7 @@ class _FakeGroupHelperUoW:
         service_completed: bool = False,
         order_information_sections: tuple[Any, ...] | None = None,
         client_name: str | None = None,
+        client_email: str | None = "case-customer@example.test",
         case_no: str = "C-2026-01",
     ) -> None:
         self._connection = None
@@ -206,6 +207,7 @@ class _FakeGroupHelperUoW:
         self.schedule_rows = schedule_rows
         self.service_completed = service_completed
         self.client_name = client_name or "林小姐"
+        self.client_email = client_email
         if order_information_sections is not None:
             from subsystems.line.case_information_query import CustomerCaseInformation
             self.order_information = SimpleNamespace(
@@ -224,6 +226,7 @@ class _FakeGroupHelperUoW:
             "order_version": 3,
             "client_id": 88,
             "client_name": self.client_name,
+            "client_email": self.client_email,
             "service_days": 25,
             "service_type": "25日",
             "planned_start_date": date(2026, 6, 1),
@@ -238,7 +241,7 @@ class _FakeGroupHelperUoW:
             "service_commenced": self.service_commenced,
             "schedule_rows": self.schedule_rows,
             "is_staff": user_id == "U-staff-1",
-            "can_open_satisfaction_survey": self.service_completed and user_id in {"U-staff-1", "U-staff-2"},
+            "can_open_satisfaction_survey": self.service_completed and user_id in {"U-staff-1", "U-staff-2", "U-customer-1"},
             "is_customer": user_id == "U-customer-1",
             "is_admin": user_id == "U-admin-1",
             "admin_user_id": 5 if user_id == "U-admin-1" else None,
@@ -275,9 +278,10 @@ def _make_app(
     (True, False, "U-customer-1", False),
     (False, True, "U-staff-1", True),
     (False, True, "U-staff-2", True),
-    (False, True, "U-customer-1", False),
+    (False, True, "U-customer-1", True),
+    (False, True, "U-admin-1", False),
 ])
-def test_satisfaction_survey_shows_for_staff_only_after_completion(confirmed_start, completed, user_id, visible) -> None:
+def test_satisfaction_survey_shows_for_case_customer_and_staff_after_completion(confirmed_start, completed, user_id, visible) -> None:
     uow = _FakeGroupHelperUoW(is_started=confirmed_start, service_commenced=False, service_completed=completed)
     assert _make_app().handle_message(_make_inbox(
         "evt-survey-menu", {"message": {"type": "text", "text": "小幫手"}}, user_id=user_id,
@@ -292,24 +296,35 @@ def test_satisfaction_survey_shows_for_staff_only_after_completion(confirmed_sta
     _assert_all_reply_only(uow)
 
 
-@pytest.mark.parametrize(("status", "has_agreed_date", "staff_reference", "visible"), [
-    ("訂單成立", True, "7", False),
-    ("訂單成立", False, "7", False),
-    ("訂單成立", True, "8", False),
-    ("訂單取消", True, "7", False),
-    ("服務中", True, "7", False),
-    ("訂單完成", True, "7", True),
+@pytest.mark.parametrize(("status", "has_agreed_date", "role", "subject_reference", "client_id", "visible"), [
+    ("訂單成立", True, "staff", "7", 88, False),
+    ("訂單成立", False, "staff", "7", 88, False),
+    ("訂單取消", True, "staff", "7", 88, False),
+    ("服務中", True, "staff", "7", 88, False),
+    ("訂單完成", True, "staff", "7", 88, True),
+    ("訂單完成", True, "staff", "8", 88, False),
+    ("服務中", True, "customer", "88", 88, False),
+    ("訂單完成", True, "customer", "88", 88, True),
+    ("訂單完成", True, "customer", "89", 88, False),
+    ("訂單完成", True, "customer", "88", None, False),
 ])
-def test_satisfaction_survey_runtime_context_uses_order_state_and_effective_staff(status, has_agreed_date, staff_reference, visible) -> None:
+def test_satisfaction_survey_runtime_context_checks_order_state_and_case_role(
+    status: str,
+    has_agreed_date: bool,
+    role: str,
+    subject_reference: str,
+    client_id: int | None,
+    visible: bool,
+) -> None:
     single_rows = iter((
-        {"status": status, "actual_start_date": date(2026, 6, 10) if has_agreed_date else None, "client_id": 88},
+        {"status": status, "actual_start_date": date(2026, 6, 10) if has_agreed_date else None, "client_id": client_id},
         {"1": 1} if has_agreed_date else None,
     ))
     row_sets = iter((
         [{"staff_id": 7, "staff_name": "月嫂七", "assignment_id": 1, "scheduling_version": 1}],
         [],
         [{"staff_id": 7, "is_work_day": True}],
-        [{"subject_type": "staff", "subject_reference": staff_reference}],
+        [{"subject_type": role, "subject_reference": subject_reference}],
     ))
     cursor = SimpleNamespace(execute=lambda *_: None, fetchone=lambda: next(single_rows), fetchall=lambda: next(row_sets))
     connection = SimpleNamespace(cursor=lambda: nullcontext(cursor))
@@ -319,10 +334,15 @@ def test_satisfaction_survey_runtime_context_uses_order_state_and_effective_staf
     assert ctx["can_open_satisfaction_survey"] is visible
 
 
-def test_satisfaction_survey_replies_to_same_group_with_saved_copy() -> None:
+@pytest.mark.parametrize("user_id", ["U-staff-1", "U-customer-1"])
+def test_satisfaction_survey_replies_to_same_group_with_saved_copy(user_id: str) -> None:
     from subsystems.line.webhook_identity_handlers import LineWebhookIdentityHandlers
 
-    text = "謝謝您的使用，歡迎填寫問卷。\nhttps://survey.example.test/response"
+    text = (
+        "謝謝您的使用，歡迎填寫問卷。\n"
+        "市府登記案號及您的 Mail 帳號（已在群組記事簿內）\n"
+        "https://survey.example.test/response"
+    )
     uow = _FakeGroupHelperUoW(service_completed=True)
     uow.configurations.get = lambda _kind: SimpleNamespace(revision=SimpleNamespace(value=1), definition_json=json.dumps({
         "templates": [{"id": "LINE-COPY-helper-satisfaction-survey", "name": "滿意度調查問卷",
@@ -332,17 +352,23 @@ def test_satisfaction_survey_replies_to_same_group_with_saved_copy() -> None:
     handlers = LineWebhookIdentityHandlers(lambda: now, None, group_helper_application=_make_app(now=now))
     assert handlers.handle_reply_postback(_make_inbox(
         "evt-survey", {"postback": {"data": "group-helper:satisfaction-survey:C-2026-01"}},
+        user_id=user_id,
     ), uow)
     reply, = uow.delivery_tasks.requests
     assert reply.message_kind is LineMessageKind.TEXT and reply.recipient.identity.value == "G-case-1"
-    assert json.loads(reply.payload_json) == {"type": "text", "text": text}
+    assert json.loads(reply.payload_json) == {"type": "text", "text": (
+        "謝謝您的使用，歡迎填寫問卷。\n"
+        "市府登記案號：C-2026-01\nMail 帳號：case-customer@example.test\n"
+        "https://survey.example.test/response"
+    )}
     _assert_all_reply_only(uow)
 
 
 @pytest.mark.parametrize(("confirmed_start", "completed", "case_no", "group_id", "user_id"), [
     (False, False, "C-2026-01", "G-case-1", "U-staff-1"),
     (True, False, "C-2026-01", "G-case-1", "U-staff-1"),
-    (True, True, "C-2026-01", "G-case-1", "U-customer-1"),
+    (True, False, "C-2026-01", "G-case-1", "U-customer-1"),
+    (True, True, "C-2026-01", "G-case-1", "U-admin-1"),
     (True, True, "C-2026-01", "G-case-1", "U-unassigned"),
     (True, True, "C-2026-02", "G-case-1", "U-staff-1"),
     (True, True, "C-2026-01", "G-unbound", "U-staff-1"),
@@ -356,13 +382,20 @@ def test_satisfaction_survey_rejects_unfinished_case_wrong_actor_or_forwarded_cl
     assert not uow.delivery_tasks.requests
 
 
-def test_satisfaction_survey_default_replies_plain_text_without_link() -> None:
-    uow = _FakeGroupHelperUoW(service_completed=True)
+@pytest.mark.parametrize(("email", "display"), [
+    (None, "未登錄"),
+    ("case-customer@example.test", "case-customer@example.test"),
+])
+def test_satisfaction_survey_default_replies_plain_text_without_link(email: str | None, display: str) -> None:
+    uow = _FakeGroupHelperUoW(service_completed=True, client_email=email)
     assert _make_app().handle_postback(_make_inbox(
         "evt-survey-unconfigured", {"postback": {"data": "group-helper:satisfaction-survey:C-2026-01"}},
     ), uow)
     reply, = uow.delivery_tasks.requests
-    assert json.loads(reply.payload_json) == {"type": "text", "text": "感謝您使用工會的服務，歡迎提供滿意度回饋。"}
+    assert json.loads(reply.payload_json) == {"type": "text", "text": (
+        "感謝您使用工會的服務，歡迎提供滿意度回饋。\n"
+        f"市府登記案號：C-2026-01\nMail 帳號：{display}"
+    )}
     _assert_all_reply_only(uow)
 
 

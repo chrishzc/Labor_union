@@ -199,6 +199,7 @@ class SchedulingReplacementCommand:
     preserve_leave_occupancy: bool = False
     service_time: Any = None
     actual_start_date: date | None = None
+    business_today: date | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,6 +232,8 @@ class ClientFinanceImpactPersistenceCommand:
     correlation_id: Any
     source_event_family: str
     source_event_id: int | str
+    completion_correction_end_date: date | None = None
+    defer_refund_until_completion: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -477,14 +480,64 @@ class OrderTermsWorkflow:
                     asdict(plan) if plan is not None else None, 'before': facts.order.terms.canonical_payload(),
                     'after': proposed_terms.canonical_payload(), 'order_version': facts.order.version,
                     'scheduling_version': facts.scheduling.aggregate_version}), True, plan)
+        schedule_days = sum(
+            len(segment.official_service_dates) or segment.service_day_count
+            for segment in facts.scheduling.segments
+        )
+        contracted_days_only = (
+            bool(facts.scheduling.segments)
+            and replacement_service_dates is None
+            and not replacement_allocations
+            and not allow_started_service_change
+            and not floor_fee_correction
+            and proposed_terms.service_days != facts.order.terms.service_days
+            and proposed_terms.planned_start_date == facts.order.terms.planned_start_date
+            and proposed_terms.service_hours_per_day == facts.order.terms.service_hours_per_day
+            and proposed_terms.service_time == facts.order.terms.service_time
+            and proposed_terms.floor_fee == facts.order.terms.floor_fee
+            and proposed_terms.requires_cooking == facts.order.terms.requires_cooking
+        )
+        if contracted_days_only:
+            schedule_terms = replace(proposed_terms, service_days=schedule_days)
+            scheduling = _scheduling_candidate(facts, schedule_terms, preserve_assignment_dates=True)
+            lifecycle = replace(
+                build_financial_correction_lifecycle_impact(
+                    facts.lifecycle, facts.actual_end_date, self._clock.now(),
+                ),
+                alert_codes=("schedule_recheck_recommended",),
+            )
+            return replace(
+                _preview_result(
+                    facts, proposed_terms, scheduling, None, None, lifecycle,
+                    preserve_confirmed_dates=True,
+                ),
+                planned_end_date=facts.planned_end_date,
+            )
+        reuse_schedule_on_amount_change = (
+            bool(facts.scheduling.segments)
+            and replacement_service_dates is None
+            and not replacement_allocations
+            and not allow_started_service_change
+            and proposed_terms.service_days == facts.order.terms.service_days
+            and proposed_terms.service_days != schedule_days
+            and proposed_terms.planned_start_date == facts.order.terms.planned_start_date
+            and proposed_terms.service_hours_per_day == facts.order.terms.service_hours_per_day
+            and proposed_terms.service_time == facts.order.terms.service_time
+        )
+        effective_schedule_terms = (
+            replace(proposed_terms, service_days=schedule_days)
+            if reuse_schedule_on_amount_change
+            else proposed_terms
+        )
         replacement_start = min(facts.planned_service_dates, default=facts.lifecycle.actual_start_date)
         candidate_facts = _replacement_facts(
-            facts, proposed_terms, replacement_service_dates, replacement_allocations,
+            facts, effective_schedule_terms, replacement_service_dates, replacement_allocations,
             actual_start_date=replacement_start if allow_started_service_change else None,
             assignment_dates=replacement_assignment_dates,
         )
         scheduling = _scheduling_candidate(
-            candidate_facts, proposed_terms, preserve_assignment_dates=allow_started_service_change,
+            candidate_facts, effective_schedule_terms,
+            preserve_assignment_dates=allow_started_service_change or reuse_schedule_on_amount_change,
         )
         change_identity = f"terms:{scheduling.case_no}:{scheduling.generation_number}"
         reuses_assignments = bool(scheduling.assignments) and (
@@ -541,16 +594,16 @@ class OrderTermsWorkflow:
                 lifecycle_facts = replace(lifecycle_facts, actual_start_date=actual_start)
                 finance_facts = replace(finance_facts, effective_start_date=actual_start)
             client_finance = build_client_finance_terms_impact(
-                finance_facts, proposed_terms, scheduling, change_identity
+                finance_facts, effective_schedule_terms, scheduling, change_identity
             )
             payroll_builder = build_payroll_rate_correction_impact if reuses_assignments else build_payroll_terms_impact
             payroll = payroll_builder(
-                facts.payroll, scheduling, proposed_terms, change_identity
+                facts.payroll, scheduling, effective_schedule_terms, change_identity
             )
             lifecycle = build_terms_lifecycle_impact(
                 replace(lifecycle_facts, deposit_gate_override_active=
                         deposit_gate_override_survives_terms_impact(finance_facts, client_finance)),
-                proposed_terms,
+                effective_schedule_terms,
                 scheduling,
                 client_finance.settlement,
                 self._clock.now(),
@@ -624,6 +677,8 @@ class OrderTermsWorkflow:
                     correlation_id=request.correlation_id,
                     source_event_family=_TERMS_SOURCE_EVENT_FAMILY,
                     source_event_id=event_id,
+                    completion_correction_end_date=_completion_correction_end_date(preview, request),
+                    defer_refund_until_completion=_defer_refund_until_completion(preview, request),
                 )
             )
         if preview.payroll_impact is not None and _payroll_impact_mutates(preview.payroll_impact):
@@ -823,6 +878,8 @@ def _preview_result(
     payroll,
     lifecycle,
     replacement_service_dates=None,
+    *,
+    preserve_confirmed_dates: bool = False,
 ):
     planned_end_date = _planned_end_date(
         scheduling,
@@ -837,12 +894,16 @@ def _preview_result(
         scheduling,
         facts.planned_service_dates,
     )
-    confirmed_service_date_candidate = _confirmed_service_date_candidate(
-        facts,
-        proposed_terms,
-        scheduling,
-        scheduling_replacement_required,
-        replacement_service_dates,
+    confirmed_service_date_candidate = (
+        None
+        if preserve_confirmed_dates
+        else _confirmed_service_date_candidate(
+            facts,
+            proposed_terms,
+            scheduling,
+            scheduling_replacement_required,
+            replacement_service_dates,
+        )
     )
     if replacement_service_dates is not None:
         planned_end_date = replacement_service_dates[-1]
@@ -1121,6 +1182,36 @@ def _confirmed_service_date_candidate(
 
 def _client_finance_impact_mutates(candidate):
     return candidate.resulting_account_version != candidate.expected_account_version
+
+
+def _completion_correction_end_date(preview, request):
+    """Formal service end when this Apply corrects a completed case.
+
+    Terms only recomputes root facts: its lifecycle impact never marks
+    service completion reached, and AutoCompleteOrderService alone
+    persists the completion transition. A started-service save therefore
+    never opens the completion refund gate here, even when the formal
+    schedule now ends tomorrow.
+    """
+    lifecycle = preview.lifecycle_impact
+    end = getattr(lifecycle, "actual_end_date", None)
+    if end is None:
+        return None
+    if lifecycle.after_status in {
+        OrderLifecycleStatus.COMPLETED,
+        OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+        OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
+    }:
+        return end
+    return None
+
+
+def _defer_refund_until_completion(preview, request):
+    """Started-service saves adjust amounts; refunds wait for completion."""
+    return bool(
+        getattr(request, "allow_started_service_change", False)
+        and preview.lifecycle_impact.after_status is OrderLifecycleStatus.IN_SERVICE
+    )
 
 
 def _payroll_impact_mutates(candidate):

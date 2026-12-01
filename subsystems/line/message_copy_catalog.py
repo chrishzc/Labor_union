@@ -238,12 +238,20 @@ def _template(identifier, name, content):
 
 def effective_copy_definition(definition):
     from subsystems.line.service_start_day import PAYMENT_COPY_VARIABLES
+    from subsystems.line.service_start_messages import SATISFACTION_SURVEY_FIELDS, SATISFACTION_SURVEY_INTRO
 
     result = deepcopy(definition)
     defaults_by_key = default_copy_templates()
     first_reminder = defaults_by_key['payment-first-reminder']
+    survey = defaults_by_key['helper-satisfaction-survey']
     specs = {t["id"]: t for t in defaults_by_key.values() if t.get("copy_fields")}
     for template in result.get("templates", []):
+        if template["id"] == survey["id"] and isinstance(template["content"], str):
+            content = template["content"]
+            template["content"] = survey["content"] if content == SATISFACTION_SURVEY_INTRO else content.replace(
+                "市府登記案號及您的 Mail 帳號（已在群組記事簿內）", SATISFACTION_SURVEY_FIELDS,
+            )
+            template["variables"] = deepcopy(survey["variables"])
         if template['id'] == first_reminder['id']:
             content = template['content']
             try:

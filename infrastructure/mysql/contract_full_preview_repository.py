@@ -27,6 +27,7 @@ from infrastructure.mysql.effective_case_service_rate import (
     load_explicit_case_service_rate,
 )
 from infrastructure.mysql.order_terms_read_model import (
+    load_calculable_client_finance_facts,
     load_contract_client_finance_facts,
     load_preview_facts,
     select_order,
@@ -118,6 +119,7 @@ class MySqlFullContractProjectionRepository:
             expected_service_dates=expected_dates,
             use_expected_service_dates=use_current_order_payments and not current,
             use_case_service_hours=True,
+            use_calculable_client_finance=bool(use_current_order_payments and current),
         )
         if not current and not use_current_order_payments:
             plan = _load_precontract_plan(self._connection, case_no, case)
@@ -607,6 +609,7 @@ def _extend_owner_facts(
     expected_service_dates: tuple[date, ...] = (),
     use_expected_service_dates: bool = False,
     use_case_service_hours: bool = False,
+    use_calculable_client_finance: bool = False,
 ) -> None:
     """Borrow existing typed Finance/Payroll/Scheduling readers when bootstrapped."""
     # Client/Case Import is an independent owner.  Its normalized email read
@@ -623,9 +626,18 @@ def _extend_owner_facts(
     try:
         with connection.cursor() as cursor:
             order_row = select_order(cursor, case_no, lock=False)
-            finance = load_contract_client_finance_facts(
-                cursor, order_row, lock=False
-            )
+            finance = None
+            if use_calculable_client_finance:
+                try:
+                    finance, _ = load_calculable_client_finance_facts(
+                        cursor, order_row, lock=False, allow_planned=False,
+                    )
+                except ValueError:
+                    finance = None
+            if finance is None:
+                finance = load_contract_client_finance_facts(
+                    cursor, order_row, lock=False
+                )
         # Candidate information uses current Orders dates; signed commitment
         # days remain authoritative for the full contract projection.
         if expected_service_dates and (use_expected_service_dates or not finance.charge_days):

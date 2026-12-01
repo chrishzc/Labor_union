@@ -141,3 +141,45 @@ def test_query_preserves_payment_status_and_canonical_remaining(
         assert items[0].amount_remaining == Decimal(remaining)
         assert sum((event.amount for event in items[0].transactions), Decimal(0)) == items[0].amount_paid
         assert database.total_changes == changes_before
+
+
+def test_unscheduled_obligations_stay_out_of_month_list_and_query_separately() -> None:
+    with closing(sqlite3.connect(":memory:")) as database:
+        database.row_factory = sqlite3.Row
+        database.executescript("""
+            CREATE TABLE staff_obligations (
+                assignment_id INTEGER, case_no TEXT, staff_id INTEGER, due_date TEXT,
+                obligation_identity TEXT, amount_due_ntd INTEGER, direction TEXT, status TEXT
+            );
+            CREATE TABLE staff_payable_projections (
+                obligation_identity TEXT, obligation_amount_ntd INTEGER,
+                net_paid_ntd INTEGER, balance_ntd INTEGER, status TEXT
+            );
+            CREATE TABLE staff_payout_events (id INTEGER, event_type TEXT, occurred_on TEXT);
+            CREATE TABLE staff_payout_obligation_links (
+                obligation_identity TEXT, payout_event_id INTEGER, allocated_amount_ntd INTEGER
+            );
+            INSERT INTO staff_obligations VALUES
+                (17, 'CASE-SCHEDULED', 3, '2026-08-15', 'obligation:17', 3000, 'payable_to_staff', 'open'),
+                (18, 'CASE-UNDATED', 3, NULL, 'obligation:18', 24000, 'payable_to_staff', 'open'),
+                (19, 'CASE-OTHER-STAFF', 4, NULL, 'obligation:19', 9000, 'payable_to_staff', 'open');
+        """)
+
+        @contextmanager
+        def cursor():
+            with closing(database.cursor()) as current:
+                yield SimpleNamespace(
+                    execute=lambda sql, params: current.execute(sql.replace("%s", "?"), params),
+                    fetchall=current.fetchall,
+                )
+
+        repo = MySqlStaffPayoutSelfServiceRepository(SimpleNamespace(cursor=cursor))
+        monthly = repo.query_by_staff_and_payment_month(3, 2026, 8)
+        unscheduled = repo.query_unscheduled_by_staff(3)
+
+        assert [item.case_no for item in monthly] == ["CASE-SCHEDULED"]
+        assert len(unscheduled) == 1
+        assert unscheduled[0].case_no == "CASE-UNDATED"
+        assert unscheduled[0].due_date is None
+        assert unscheduled[0].total_payable == Decimal("24000")
+        assert unscheduled[0].payment_status == "payable"

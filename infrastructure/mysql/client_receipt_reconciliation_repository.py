@@ -231,6 +231,18 @@ class MySqlClientReceiptReconciliationRepository:
             synchronize_terminal_subsidy_return(cursor, selection.case_no, actor=request.actor,
                 key=request.idempotency_key, correlation_id=request.correlation_id,
                 source_family="client-receipt", source_id=resulting_version, advance_version=False)
+            from infrastructure.mysql.client_difference_repository import (
+                _completed_service_end, _stage_snapshot, reconcile_completed_case_refund,
+            )
+            formal_end = _completed_service_end(cursor, selection.case_no)
+            if formal_end is not None:
+                before_effective, frozen_identities = _stage_snapshot(cursor, selection.case_no)
+                reconcile_completed_case_refund(
+                    cursor, selection.case_no, before_effective=before_effective,
+                    frozen_identities=frozen_identities, key=settlement_identity,
+                    actor=request.actor.actor_id, reason=request.reason,
+                    version=resulting_version, formal_end_date=formal_end,
+                )
 
     def establish_overage_refund(self, candidate, resulting_version) -> None:
         if candidate.status is not ReconciliationStatus.OVERAGE:
