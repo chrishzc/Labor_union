@@ -99,7 +99,9 @@ def decide_subsidy_handoff(facts: SubsidyHandoffFacts) -> SubsidyPayableHandoff:
             and facts.open_subsidy_return_remaining_ntd == facts.subsidy_ntd
             and facts.open_subsidy_return_paid_ntd == 0
             and facts.customer_paid_ntd is not None and facts.customer_paid_ntd > facts.total_ntd
-            and facts.customer_amount_ntd == facts.total_ntd
+            # Stage presentation may omit the three-stage total after correction;
+            # only the proven original liability and linked cash difference may substitute.
+            and facts.customer_amount_ntd in (None, facts.total_ntd)
             and facts.correction_refund_ntd == facts.customer_paid_ntd - facts.total_ntd
         )
         if full or (facts.customer_paid_ntd != facts.total_ntd and not (

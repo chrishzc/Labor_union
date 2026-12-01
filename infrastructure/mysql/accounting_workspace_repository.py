@@ -343,14 +343,15 @@ def query_subsidy_payable_handoff(
     evidence = case.reconciled_subsidy_evidence
     customer_paid = evidence.customer_received if evidence is not None else None
     staff = tuple(item for item in case.staff_items if item.direction == 'payable' and item.summary_included)
-    saved_advance = bool(case.subsidy_plan is not None
+    saved_advance = bool(bank_candidate and proposed_scheme == 'advance'
+                         and case.subsidy_plan is not None
                          and case.subsidy_plan.selected_scheme == 'advance'
                          and not case.scheme_conflict)
     candidate_has_correction = (
         bank_candidate and proposed_scheme == 'advance' and saved_advance
         and bool(row['has_customer_subsidy_payable']) and evidence is not None and not evidence.ambiguous
         and total is not None and customer_paid is not None and customer_paid > total
-        and case.customer_amount_ntd == total
+        and case.customer_amount_ntd in (None, total)
     )
     proof = _load_existing_advance_correction(connection, case_no) if candidate_has_correction else (0, None, None, None, None)
     return decide_subsidy_handoff(SubsidyHandoffFacts(

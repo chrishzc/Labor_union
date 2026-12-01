@@ -81,8 +81,9 @@ def _corrected_advance(**changes):
     return handoff(**(defaults | changes))
 
 
-def test_established_advance_obligation_survives_correction_explained_by_general_refund():
-    assert _corrected_advance().client_subsidy_reason is None
+@pytest.mark.parametrize('stage_nominal', [24000, None])
+def test_established_advance_obligation_survives_correction_explained_by_general_refund(stage_nominal):
+    assert _corrected_advance(customer_amount_ntd=stage_nominal).client_subsidy_reason is None
 
 
 @pytest.mark.parametrize('changes', [
@@ -93,7 +94,9 @@ def test_established_advance_obligation_survives_correction_explained_by_general
     dict(open_subsidy_return_total_ntd=15000),
     dict(open_subsidy_return_remaining_ntd=6000, open_subsidy_return_paid_ntd=6000),
     dict(saved_advance=False),
+    dict(customer_amount_ntd=None, saved_advance=False),
     dict(correction_refund_ntd=None),
+    dict(customer_amount_ntd=None, correction_refund_ntd=None),
     dict(correction_refund_ntd=2300),
     dict(open_subsidy_return_paid_ntd=6000),
     dict(customer_evidence_ambiguous=True),
