@@ -874,7 +874,9 @@ def _sinopac_refund_bank_fact(connection, amount):
 
 @pytest.mark.parametrize('connection', (10,), indirect=True)
 @pytest.mark.parametrize(('sinopac_first', 'staff_payout_at'), [
-    (True, None), (False, None), (False, 'first'), (True, 'last'),
+    (True, None), (False, None),
+    (True, 'first'), (True, 'middle'), (True, 'last'),
+    (False, 'first'), (False, 'middle'), (False, 'last'),
 ])
 def test_early_end_creates_refund_only_for_formally_received_surplus_advance_refund_payout_orders(
         connection, monkeypatch, tmp_path, sinopac_first, staff_payout_at):
@@ -967,10 +969,16 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_advance_ref
     if sinopac_first:
         apply_sinopac()
         assert_state(2400, 0, 0, 12000)
+        if staff_payout_at == 'middle':
+            staff_paid = _settle_advance_staff_sinopac(connection, workspace)
+            assert_state(2400, 0, 0, 12000)
         taishin_row = apply_taishin()
     else:
         taishin_row = apply_taishin()
         assert_state(0, 2400, 12000, 0)
+        if staff_payout_at == 'middle':
+            staff_paid = _settle_advance_staff_sinopac(connection, workspace)
+            assert_state(0, 2400, 12000, 0)
         apply_sinopac()
     assert_state(2400, 0, 12000, 0)
     if staff_payout_at == 'last':
