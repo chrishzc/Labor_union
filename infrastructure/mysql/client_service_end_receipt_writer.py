@@ -72,6 +72,19 @@ def apply_client_service_end_receipt(
     refund = f"refund:service-end:{token}" if preview.balance.new_refund_ntd else None
     with connection.cursor() as cursor:
         cursor.execute(
+            "UPDATE client_finance_accounts SET aggregate_version=%s WHERE case_no=%s AND aggregate_version=%s",
+            (version, preview.case_no, preview.account_version),
+        )
+        if cursor.rowcount != 1:
+            if preview.account_version != 0:
+                raise ValueError("late_service_end_receipt_preview_stale")
+            cursor.execute(
+                "INSERT IGNORE INTO client_finance_accounts (case_no,aggregate_version) VALUES (%s,%s)",
+                (preview.case_no, version),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("late_service_end_receipt_preview_stale")
+        cursor.execute(
             _LEDGER_INSERT_SQL,
             (preview.case_no, preview.row_id, preview.bank_amount_ntd, preview.transaction_date,
              token, child_root + ":ledger", actor.actor_id, reason),
@@ -108,12 +121,6 @@ def apply_client_service_end_receipt(
             )
             _insert_refund_recipient_snapshot(cursor, refund, preview.case_no, "amount_correction",
                                               require_complete=False)
-        cursor.execute(
-            "UPDATE client_finance_accounts SET aggregate_version=%s WHERE case_no=%s AND aggregate_version=%s",
-            (version, preview.case_no, preview.account_version),
-        )
-        if cursor.rowcount != 1:
-            raise ValueError("late_service_end_receipt_preview_stale")
         _mark_bank_row_reconciled(cursor, preview.row_id, token)
         snapshot = {
             "ledger_entry_id": entry_id, "bank_row_id": preview.row_id, "refund_identity": refund,

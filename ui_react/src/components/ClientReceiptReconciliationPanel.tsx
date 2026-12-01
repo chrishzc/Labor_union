@@ -10,6 +10,9 @@ import { financeMoney } from './FinanceReceiptsWorkspace';
 import { useUnsavedChanges } from './UnsavedChanges';
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { financeAccountingClient, type CaseAccounting } from '../api/finance_import/finance_accounting_client';
+import { financeImportQueryClient } from '../api/finance_import/finance_import_query_client';
+import type { FinanceBankTransaction } from '../api/finance_import/finance_import_query_schemas';
+import { bankReconciliationUnavailableReason } from '../adapters/finance/finance_import_query_adapter';
 
 function caseReceivableBalance(facts:ClientReceiptQuery,accounting:CaseAccounting|undefined,requiredIdentities:readonly string[]):bigint|undefined{
   if(!accounting||accounting.case_no!==facts.case_no||accounting.customer_amount_ntd==null
@@ -65,10 +68,11 @@ function isSelectableReceiptObligation(
   return true;
 }
 
-export function ClientReceiptReconciliationPanel({caseNo,onChanged,refreshVersion=0,requiredBankRowId,initialObligationId,onBusyChange}:{
-  caseNo:string;onChanged:()=>void;refreshVersion?:number;requiredBankRowId?:number;initialObligationId?:string;onBusyChange?:(busy:boolean)=>void;
+export function ClientReceiptReconciliationPanel({caseNo,onChanged,refreshVersion=0,requiredBankRowId,initialObligationId,onBusyChange,onOpenServiceEndReceipt}:{
+  caseNo:string;onChanged:()=>void;refreshVersion?:number;requiredBankRowId?:number;initialObligationId?:string;onBusyChange?:(busy:boolean)=>void;onOpenServiceEndReceipt?:(row:FinanceBankTransaction)=>void;
 }){
   const [facts,setFacts]=useState<ClientReceiptQuery>();
+  const [bankDetail,setBankDetail]=useState<FinanceBankTransaction>();
   const [caseBalance,setCaseBalance]=useState<bigint>();
   const [pendingReasons,setPendingReasons]=useState<string[]>([]);
   const [selectedBanks,setSelectedBanks]=useState<number[]>([]);
@@ -90,7 +94,7 @@ export function ClientReceiptReconciliationPanel({caseNo,onChanged,refreshVersio
     if(postedReceipt.current?.caseNo===caseNo)setResult(postedReceipt.current.message);
     else{postedReceipt.current=undefined;setResult('');}
     command.current=undefined;setAction('');
-    const controller=new AbortController();setFacts(undefined);setCaseBalance(undefined);setPendingReasons([]);setPreview(undefined);setError('');
+    const controller=new AbortController();setFacts(undefined);setBankDetail(undefined);setCaseBalance(undefined);setPendingReasons([]);setPreview(undefined);setError('');
     queueMicrotask(()=>{if(controller.signal.aborted)return;
     void queryReceiptScope(caseNo,controller.signal,postedReceipt.current?.obligationIdentities).then(({facts:value,remaining,pendingReasons:reasons})=>{
       if(controller.signal.aborted)return;
@@ -125,6 +129,18 @@ export function ClientReceiptReconciliationPanel({caseNo,onChanged,refreshVersio
   },[caseNo,revision,refreshVersion,requiredBankRowId,initialObligationId]);
 
   const selectableObligations=facts?.obligations.filter(item=>isSelectableReceiptObligation(item,initialObligationId))??[];
+  const targetBankRowId=requiredBankRowId??(selectedBanks.length===1?selectedBanks[0]:facts?.bank_facts[0]?.finance_import_row_id);
+  useEffect(()=>{
+    if(!facts||facts.bank_facts.length===0||selectableObligations.length>0||targetBankRowId===undefined){
+      setBankDetail(undefined);
+      return;
+    }
+    const controller=new AbortController();
+    void financeImportQueryClient.listBankTransactions({transaction_status:'all',row_id:targetBankRowId},{signal:controller.signal})
+      .then(page=>{if(!controller.signal.aborted)setBankDetail(page.items.find(item=>item.row_id===targetBankRowId));})
+      .catch(()=>{if(!controller.signal.aborted)setBankDetail(undefined);});
+    return()=>controller.abort();
+  },[facts,selectableObligations.length,targetBankRowId]);
   const selection=():ReceiptSelection=>({payment_stage:null,finance_import_row_ids:selectedBanks,obligation_identities:selectedItems});
   const bankTotal=facts?.bank_facts.filter(row=>selectedBanks.includes(row.finance_import_row_id)).reduce((sum,row)=>sum+BigInt(row.amount_ntd),0n)??0n;
   const dueTotal=selectableObligations.filter(row=>selectedItems.includes(row.obligation_identity)).reduce((sum,row)=>sum+BigInt(row.amount_due_ntd),0n);
@@ -264,34 +280,54 @@ export function ClientReceiptReconciliationPanel({caseNo,onChanged,refreshVersio
                 </div>
                 <details open className="finance-recon-obligations-card">
                   <summary>查看／調整本次核對款項</summary>
-                  <div className="finance-recon-obligations-list">
-                    {selectableObligations.map(item => {
-                      const isChecked = selectedItems.includes(item.obligation_identity);
-                      return (
-                        <label className={`finance-recon-obligation-item ${isChecked ? 'is-selected-item' : ''}`} key={item.obligation_identity}>
-                          <input
-                            type="checkbox"
-                            disabled={busy||unknown}
-                            checked={isChecked}
-                            onChange={event => {
-                              const checked=event.target.checked;
-                              invalidate();
-                              setSelectedItems(previous => checked ? [...previous, item.obligation_identity] : previous.filter(id => id !== item.obligation_identity));
-                            }}
-                          />
-                          <div className="finance-recon-ob-info">
-                            <div className="finance-recon-ob-name">
-                              <strong>{getObligationLabel(item.obligation_identity, item.payment_stage)}</strong>
-                              <small>{item.due_date ? `到期日：${item.due_date}` : '未定到期日'}</small>
+                  {selectableObligations.length === 0 ? (
+                    <div className="finance-reconciliation-empty-box">
+                      {bankDetail?.service_end_receipt_case_no === caseNo ? (
+                        <>
+                          <p>本案已確認為「成立後未服務」，原有期款已取消。請改用永豐入款結算預覽核銷並計算待退款。</p>
+                          {onOpenServiceEndReceipt && (
+                            <button type="button" className="finance-btn-primary" disabled={busy || unknown}
+                              onClick={() => onOpenServiceEndReceipt(bankDetail)}>
+                              開啟成立後未服務結算預覽
+                            </button>
+                          )}
+                        </>
+                      ) : bankDetail?.reconciliation_unavailable_reason?.startsWith('late_service_end_receipt_') ? (
+                        <p>{bankReconciliationUnavailableReason(bankDetail)}</p>
+                      ) : (
+                        <p>本案目前沒有待沖抵的開放期款（共 0 項）。</p>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="finance-recon-obligations-list">
+                      {selectableObligations.map(item => {
+                        const isChecked = selectedItems.includes(item.obligation_identity);
+                        return (
+                          <label className={`finance-recon-obligation-item ${isChecked ? 'is-selected-item' : ''}`} key={item.obligation_identity}>
+                            <input
+                              type="checkbox"
+                              disabled={busy||unknown}
+                              checked={isChecked}
+                              onChange={event => {
+                                const checked=event.target.checked;
+                                invalidate();
+                                setSelectedItems(previous => checked ? [...previous, item.obligation_identity] : previous.filter(id => id !== item.obligation_identity));
+                              }}
+                            />
+                            <div className="finance-recon-ob-info">
+                              <div className="finance-recon-ob-name">
+                                <strong>{getObligationLabel(item.obligation_identity, item.payment_stage)}</strong>
+                                <small>{item.due_date ? `到期日：${item.due_date}` : '未定到期日'}</small>
+                              </div>
+                              <div className="finance-recon-ob-meta">
+                                <span>待收 <strong>{financeMoney(item.amount_due_ntd)}</strong></span>
+                              </div>
                             </div>
-                            <div className="finance-recon-ob-meta">
-                              <span>待收 <strong>{financeMoney(item.amount_due_ntd)}</strong></span>
-                            </div>
-                          </div>
-                        </label>
-                      );
-                    })}
-                  </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
                 </details>
                 <div className="finance-recon-col-summary">
                   <span>已勾選期款待收：<strong>{financeMoney(dueTotal)}</strong>（共 {selectedItems.length} 項）</span>
