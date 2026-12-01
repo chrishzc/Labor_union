@@ -106,7 +106,7 @@ it.each([
   const originalRefund=screen.getByRole('row',{name:/原補助退款紀錄.*原帳補助/});
   expect(originalRefund).toHaveTextContent('已退 NT$ 1,000');
   expect(originalRefund).toHaveTextContent('待退 NT$ 11,000');
-  expect(section?.querySelector('.finance-refund-summary-bar')).toHaveTextContent('客戶退款待結：NT$ 11,000');
+  expect(section?.querySelector('.finance-refund-summary-bar')).toHaveTextContent('補助退款待結：NT$ 11,000');
  }
 });
 it.each(['2027-02-15',null])('方案未定的補助預估唯讀（日期 %s），候選資料不變成正式款項',async(date)=>{
@@ -163,7 +163,8 @@ it.each([false,true])('方案二正式補助退款只列一次（已退 %s）',a
   expect(refund.queryByText('已完成退款')).not.toBeInTheDocument();
   expect(refund.queryByText('查看退款核銷紀錄')).not.toBeInTheDocument();
  }
- expect(details.getByRole('row',{name:/客戶退款.*一般退款/})).toBeVisible();
+ expect(details.queryByRole('row',{name:/客戶退款.*一般退款/})).not.toBeInTheDocument();
+ expect(within(screen.getByRole('region',{name:/^一般退款$/})).getByRole('row',{name:/客戶退款.*一般退款/})).toBeVisible();
  expect(region.closest('details')).not.toHaveTextContent(/政府補助款|政府款待入|逐案實收|2027-03-15/);
 });
 it('方案未定仍顯示補助，預檢缺件只阻擋建款且先說明本次保存範圍',async()=>{
@@ -201,10 +202,10 @@ it.each([
 });
 
 it.each([
- ['尚有待退',false,11000,'待退 NT$ 11,000','NT$ 11,800'],
- ['已結清',true,0,'已結清','NT$ 800'],
- ['餘額未知',false,null,'餘額待核對','已知待退 NT$ 800，部分餘額待核對'],
- ['零餘額但未結清',false,0,'待退 NT$ 0','NT$ 800'],
+ ['尚有待退',false,11000,'待退 NT$ 11,000','NT$ 11,000'],
+ ['已結清',true,0,'已結清','已結清'],
+ ['餘額未知',false,null,'餘額待核對','餘額待核對'],
+ ['零餘額但未結清',false,0,'待退 NT$ 0','結清狀態待核對'],
 ] as const)('政府直退確認後依正式退款餘額顯示（%s）',async(_scenario,settled,remaining,refundState,summary)=>{
  const data=facts();
  const confirmed={case_no:caseNo,version:1,events:[{version:1,action:'confirm_direct' as const,
@@ -235,7 +236,7 @@ it.each([
  expect(originalRefund).toHaveTextContent('已退 NT$ 1,000');
  expect(within(originalRefund).getByText(refundState)).toBeVisible();
  expect(originalRefund.closest('details')?.querySelector('.finance-refund-summary-bar'))
-  .toHaveTextContent(`客戶退款待結：${summary}`);
+  .toHaveTextContent(`補助退款待結：${summary}`);
  if(settled || remaining === null)expect(originalRefund).not.toHaveTextContent(/待退 NT\$/);
  if(!settled)expect(originalRefund).not.toHaveTextContent('已結清');
  if(!settled && remaining === 0)expect(originalRefund).toHaveTextContent('結清狀態待核對');
@@ -1426,6 +1427,25 @@ it('正式撥款日期缺值不推次月15日，分段保留各自日期',async(
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
  const table=await screen.findByRole('region',{name:'月嫂薪資與核銷明細，可左右捲動'});
  expect(table).not.toHaveTextContent('服務結束次月15日');expect(table).toHaveTextContent('日期待確認');expect(table).toHaveTextContent('2026-11-01');
+});
+it.each([0, 500])('單案一般退款與補助分開，讀取同案已退及餘額（已退 %s）', async (actual) => {
+ const row = {identity:'completed-refund',direction:'payable' as const,label:'一般退款',party:'合成客戶',
+  expected_ntd:2000,actual_ntd:actual,remaining_ntd:2000-actual,settled:false,has_payment:actual>0,version:'1',due_date:null,obligation_type:'refund'};
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),client_items:[
+  row,{...row,identity:'program-refund',label:'補助退款',obligation_type:'subsidy_return',expected_ntd:12000,
+   actual_ntd:0,remaining_ntd:12000,has_payment:false},
+ ]});
+ wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+ const general=within(await screen.findByRole('region',{name:/^一般退款$/}));
+ const details=general.getByRole('row',{name:/客戶退款.*一般退款/});
+ expect(details).toHaveTextContent('NT$ 2,000');
+ expect(details).toHaveTextContent(actual ? '已退 NT$ 500' : '已退 NT$ 0');
+ expect(details).toHaveTextContent(actual ? '待退 NT$ 1,500' : '待退 NT$ 2,000');
+ expect(general.queryByRole('row',{name:/補助款退還客戶/})).not.toBeInTheDocument();
+ const subsidy=within(screen.getByRole('region',{name:/^補助退款與政府核銷明細/}));
+ expect(subsidy.getAllByRole('row',{name:/補助款退還客戶/})).toHaveLength(1);
+ expect(subsidy.queryByRole('row',{name:/客戶退款.*一般退款/})).not.toBeInTheDocument();
+ expect(screen.queryByRole('button',{name:'建立退款'})).not.toBeInTheDocument();
 });
 it('退款正式日期缺值保留待確認，不以市府核撥代替',async()=>{
  vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),client_items:[{identity:'refund-date',direction:'payable',label:'一般退款',party:'合成客戶',expected_ntd:1000,actual_ntd:0,remaining_ntd:1000,has_payment:false,version:'1',due_date:null,obligation_type:'refund'}]});

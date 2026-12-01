@@ -728,28 +728,32 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
   const remaining = row.remaining_ntd == null ? null : BigInt(row.remaining_ntd);
   return {row, remaining, isSettled: row.settled ?? (remaining === 0n)};
  }) ?? [];
- const openRefundItems = refundItems.filter(item => !item.isSettled);
- const hasUnknownRefundBalance = openRefundItems.some(item => item.remaining === null);
- const refundRemainingTotal = openRefundItems.reduce((sum, {remaining}) =>
-  remaining !== null && remaining > 0n ? sum + remaining : sum, 0n);
+ const generalRefundItems = refundItems.filter(({row}) => row.obligation_type !== 'subsidy_return');
+ const subsidyRefundItems = refundItems.filter(({row}) => row.obligation_type === 'subsidy_return');
+ const summarizeRefunds = (items: typeof refundItems, empty: string) => {
+  const openItems = items.filter(item => !item.isSettled);
+  const total = openItems.reduce((sum, {remaining}) =>
+   remaining !== null && remaining > 0n ? sum + remaining : sum, 0n);
+  if (openItems.some(item => item.remaining === null)) {
+   return total > 0n ? `已知待退 ${money(total)}，部分餘額待核對` : '餘額待核對';
+  }
+  return total > 0n ? money(total) : openItems.length ? '結清狀態待核對'
+   : items.length ? '已結清' : empty;
+ };
 
  const staffSubsidyPortions = selected === 'split' ? staffItems.flatMap(item =>
   (item.funding_portions ?? []).filter(portion => portion.funding_kind === 'subsidy')
    .map(portion => ({item, portion})),
  ) : [];
- const hasFormalSubsidyRefund = refundItems.some(({row}) => row.obligation_type === 'subsidy_return');
+ const hasFormalSubsidyRefund = subsidyRefundItems.length > 0;
  const subsidyEstimate = data?.subsidy_payments?.find(payment => payment.source === 'estimate' && payment.amount_ntd > 0
   && ((selected === 'split' && staffSubsidyPortions.length === 0 && payment.recipient === 'staff')
    || (selected === 'advance' && !hasFormalSubsidyRefund && payment.recipient === 'client')));
  const hasPositiveSubsidy = data?.subsidy_ntd != null && data.subsidy_ntd > 0;
  const orderStatus=state.order?.order_status;
  const subsidyRefundPending = selected === 'advance' && !hasFormalSubsidyRefund;
- const refundSummary = hasUnknownRefundBalance
-  ? (refundRemainingTotal > 0n ? `已知待退 ${money(refundRemainingTotal)}，部分餘額待核對` : '餘額待核對')
-  : refundRemainingTotal > 0n ? money(refundRemainingTotal)
-  : openRefundItems.length ? '結清狀態待核對'
-  : subsidyRefundPending ? '尚無正式退款'
-  : refundItems.length ? '已結清' : '目前無退款';
+ const subsidyRefundSummary = summarizeRefunds(subsidyRefundItems, subsidyRefundPending ? '尚無正式退款' : '目前無退款');
+ const generalRefundSummary = summarizeRefunds(generalRefundItems, '目前無退款');
  const showUnassignedSubsidyEstimate = !selected && hasPositiveSubsidy;
 
  const virtualAccount=state.registry?.finance?.values?.virtual_account??null;
@@ -762,6 +766,73 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
  const contactPhone=state.registry?.beclass?.values?.phone??state.registry?.client?.values?.phone??null;
  const multiBirthCount=state.registry?.beclass?.status==='ready'?state.registry.beclass.values?.multi_birth_count:null;
  const isBankReconciliation=bankReconciliation&&!showFullCase;
+ const renderRefundRows = (items: typeof refundItems) => items.map(({row, remaining, isSettled}) => {
+            const isSubsidyReturn = row.obligation_type === 'subsidy_return';
+            const itemTransactions = (data?.transactions ?? []).filter(transaction => transaction.item_identity === row.identity);
+            const isOriginalSubsidyRefund = isSubsidyReturn && (directArrangement || selected === 'split');
+            return (
+              <tr key={row.identity}>
+                <td>
+                  <strong>{isOriginalSubsidyRefund ? '原補助退款紀錄' : isSubsidyReturn ? '補助款退還客戶' : '客戶退款'}</strong>
+                  <small>{row.party || refundName} · {row.label}</small>
+                </td>
+                <td>
+                  <span>{row.due_date ?? '日期待確認'}</span>
+                  {!isOriginalSubsidyRefund && <small>{isSettled ? '已結算' : '案件結束結算'}</small>}
+                </td>
+                <td>{isOriginalSubsidyRefund ? <span>原退款 {money(row.expected_ntd)}</span> : money(row.expected_ntd)}</td>
+                <td>
+                  <span>已退 {money(row.actual_ntd)}</span>
+                  {isSettled ? (
+                    <small className="finance-paid">已結清</small>
+                  ) : (
+                    <small>{remaining === null ? '餘額待核對' : `待退 ${money(remaining)}`}</small>
+                  )}
+                </td>
+                <td>
+                  {itemTransactions.length > 0 ? (
+                    <>
+                      <span>{itemTransactions[0].occurred_on} · {itemTransactions[0].bank === 'manual' ? '人工補登' : itemTransactions[0].bank === 'taishin' ? '台新銀行' : itemTransactions[0].bank === 'sinopac' ? '永豐銀行' : (itemTransactions[0].bank ?? '銀行退款')}</span>
+                      {itemTransactions[0].bank_amount_ntd != null && <small>整筆銀行實付 {money(itemTransactions[0].bank_amount_ntd)}；內扣手續費 {money(itemTransactions[0].transfer_fee_ntd)}</small>}
+                      {(itemTransactions.length > 1 || (isSubsidyReturn && selected === 'advance')) && (
+                        <details>
+                          <summary>{isSubsidyReturn && selected === 'advance' ? '查看退款核銷紀錄' : `${itemTransactions.length} 筆退款`}</summary>
+                          {itemTransactions.map(t => (
+                            <p key={t.identity}>{t.occurred_on} · {t.amount_ntd < 0 ? '沖正' : t.bank === 'manual' ? '人工補登' : '退款'} · {t.amount_ntd < 0 ? '沖正金額' : '已核銷'} {money(t.amount_ntd)}{t.bank_amount_ntd != null && <>；整筆銀行實付 {money(t.bank_amount_ntd)}；內扣手續費 {money(t.transfer_fee_ntd)}</>}</p>
+                          ))}
+                        </details>
+                      )}
+                    </>
+                  ) : (
+                    <div>
+                      <span>{refundBankCode ? formatBankDisplay(refundBankCode) : '未登記退款銀行'}</span>
+                      <small className="finance-mono-text">{refundAccountNo || '待補齊帳號'}</small>
+                    </div>
+                  )}
+                </td>
+                <td>
+                  {isSettled ? (
+                    <span className="finance-paid">已完成退款</span>
+                  ) : remaining === 0n ? (
+                    <span>結清狀態待核對</span>
+                  ) : isOriginalSubsidyRefund ? (
+                    <span>唯讀查閱</span>
+                  ) : remaining === null ? (
+                    <span>待核對</span>
+                  ) : refundAccountStatus === 'complete' ? (
+                    <span>待出款（帳戶齊全）</span>
+                  ) : (
+                    <span className="finance-diff-under">帳戶待補齊</span>
+                  )}
+                </td>
+                <td>
+                  <div className="finance-case-period-actions">
+                    <span>—</span>
+                  </div>
+                </td>
+              </tr>
+            );
+        });
 
  return <section ref={section} className="case-accounting finance-compact-case" aria-label="案件帳務內容">
  {bankReconciliation&&!showFullCase&&<BankTransactionFacts row={freshBankRow??bankReconciliation.row} />}
@@ -942,6 +1013,17 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
  {unallocatedClientTransactions.length>0&&<section aria-label="期別待確認的原收付款"><p>以下原收付款尚未分配到期款，保留原來源供核對。</p>{unallocatedClientTransactions.map(row=><p key={row.identity}>{row.occurred_on} · {receiptSource(row.bank)} · {unallocatedPaymentLabel(row.kind)} · {money(row.amount_ntd)} · {row.identity}</p>)}</section>}
  {state.noticeError&&<p role="status">通知資料暫時無法取得，時間保留待確認。<button className="finance-btn-link" onClick={()=>setRevision(v=>v+1)}>重新讀取通知</button></p>}
  </div></details>
+ <section className="finance-case-block" aria-label="一般退款">
+  <div className="finance-case-block-body">
+   <div className="finance-refund-summary-bar"><span>一般退款待結：<strong>{generalRefundSummary}</strong></span></div>
+   {generalRefundItems.length > 0 && <div className="finance-table-container" tabIndex={0} role="region" aria-label="一般退款明細，可左右捲動">
+    <table className="finance-table finance-case-periods">
+     <thead><tr><th>項目</th><th>預計退款日</th><th>應退</th><th>已退／待退</th><th>出款資訊</th><th>核銷狀態</th><th>操作</th></tr></thead>
+     <tbody>{renderRefundRows(generalRefundItems)}</tbody>
+    </table>
+   </div>}
+  </div>
+ </section>
  <details className="finance-case-block" open>
   <summary>02　補助退款方案</summary>
   <div className="finance-case-block-body">
@@ -1167,7 +1249,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
     預估補助給付 {money(subsidyEstimate.amount_ntd)} · {subsidyEstimate.party || '收款對象待確認'}
     {' · '}{subsidyEstimate.due_date ?? '日期待確認'}
   </p>}
-  <div className="finance-refund-summary-bar"><span>客戶退款待結：<strong>{refundSummary}</strong></span></div>
+  <div className="finance-refund-summary-bar"><span>補助退款待結：<strong>{subsidyRefundSummary}</strong></span></div>
   <div className="finance-table-container" tabIndex={0} role="region" aria-label="補助退款與政府核銷明細，可左右捲動">
     <table className="finance-table finance-case-periods">
       <thead>
@@ -1188,73 +1270,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
             ? `預估 ${data.estimated_subsidy_payment_date}` : '日期待確認'}</td>
           <td colSpan={5}>{money(data.subsidy_ntd)}</td>
         </tr>}
-        {refundItems.map(({row, remaining, isSettled}) => {
-            const isSubsidyReturn = row.obligation_type === 'subsidy_return';
-            const itemTransactions = data.transactions.filter(transaction => transaction.item_identity === row.identity);
-            const isOriginalSubsidyRefund = isSubsidyReturn && (directArrangement || selected === 'split');
-            return (
-              <tr key={row.identity}>
-                <td>
-                  <strong>{isOriginalSubsidyRefund ? '原補助退款紀錄' : isSubsidyReturn ? '補助款退還客戶' : '客戶退款'}</strong>
-                  <small>{row.party || refundName} · {row.label}</small>
-                </td>
-                <td>
-                  <span>{row.due_date ?? '日期待確認'}</span>
-                  {!isOriginalSubsidyRefund && <small>{isSettled ? '已結算' : '案件結束結算'}</small>}
-                </td>
-                <td>{isOriginalSubsidyRefund ? <span>原退款 {money(row.expected_ntd)}</span> : money(row.expected_ntd)}</td>
-                <td>
-                  <span>已退 {money(row.actual_ntd)}</span>
-                  {isSettled ? (
-                    <small className="finance-paid">已結清</small>
-                  ) : (
-                    <small>{remaining === null ? '餘額待核對' : `待退 ${money(remaining)}`}</small>
-                  )}
-                </td>
-                <td>
-                  {itemTransactions.length > 0 ? (
-                    <>
-                      <span>{itemTransactions[0].occurred_on} · {itemTransactions[0].bank === 'manual' ? '人工補登' : itemTransactions[0].bank === 'taishin' ? '台新銀行' : itemTransactions[0].bank === 'sinopac' ? '永豐銀行' : (itemTransactions[0].bank ?? '銀行退款')}</span>
-                      {itemTransactions[0].bank_amount_ntd != null && <small>整筆銀行實付 {money(itemTransactions[0].bank_amount_ntd)}；內扣手續費 {money(itemTransactions[0].transfer_fee_ntd)}</small>}
-                      {(itemTransactions.length > 1 || (isSubsidyReturn && selected === 'advance')) && (
-                        <details>
-                          <summary>{isSubsidyReturn && selected === 'advance' ? '查看退款核銷紀錄' : `${itemTransactions.length} 筆退款`}</summary>
-                          {itemTransactions.map(t => (
-                            <p key={t.identity}>{t.occurred_on} · {t.amount_ntd < 0 ? '沖正' : t.bank === 'manual' ? '人工補登' : '退款'} · {t.amount_ntd < 0 ? '沖正金額' : '已核銷'} {money(t.amount_ntd)}{t.bank_amount_ntd != null && <>；整筆銀行實付 {money(t.bank_amount_ntd)}；內扣手續費 {money(t.transfer_fee_ntd)}</>}</p>
-                          ))}
-                        </details>
-                      )}
-                    </>
-                  ) : (
-                    <div>
-                      <span>{refundBankCode ? formatBankDisplay(refundBankCode) : '未登記退款銀行'}</span>
-                      <small className="finance-mono-text">{refundAccountNo || '待補齊帳號'}</small>
-                    </div>
-                  )}
-                </td>
-                <td>
-                  {isSettled ? (
-                    <span className="finance-paid">已完成退款</span>
-                  ) : remaining === 0n ? (
-                    <span>結清狀態待核對</span>
-                  ) : isOriginalSubsidyRefund ? (
-                    <span>唯讀查閱</span>
-                  ) : remaining === null ? (
-                    <span>待核對</span>
-                  ) : refundAccountStatus === 'complete' ? (
-                    <span>待出款（帳戶齊全）</span>
-                  ) : (
-                    <span className="finance-diff-under">帳戶待補齊</span>
-                  )}
-                </td>
-                <td>
-                  <div className="finance-case-period-actions">
-                    <span>—</span>
-                  </div>
-                </td>
-              </tr>
-            );
-        })}
+        {renderRefundRows(subsidyRefundItems)}
         {refundItems.length === 0 && (refundBankCode || refundAccountNo) && (
           <tr>
             <td>退款帳戶備查</td>
