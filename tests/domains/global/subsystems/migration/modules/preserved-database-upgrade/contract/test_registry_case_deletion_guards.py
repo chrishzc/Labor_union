@@ -1,4 +1,5 @@
 """Root case guard migration must recognize only complete, exact definitions."""
+from contextlib import nullcontext
 from copy import deepcopy
 import json
 import pytest
@@ -114,6 +115,49 @@ def test_signing_guard_recognizes_predecessors_and_preserves_historical_classifi
     drift["triggers"][0]["action_statement"] += " unsafe"
     assert m._registry_guard_snapshot(drift, SIGNING_ARTIFACT)[1] == "drift"
     assert m._registry_guard_snapshot(drift, ARTIFACT)[1] == "drift"
+
+
+def test_owned_classification_recognizes_exact_signback_replacements_of_signing_guards() -> None:
+    signing, _, _, _ = m._registry_case_deletion_signing_metadata()
+    _, signback = m._contract_signback_trigger_contracts()
+    metadata = {
+        "columns": [], "indexes": [], "constraints": [], "key_columns": [],
+        "foreign_keys": [], "show_create_tables": {}, "views": [],
+        "triggers": [{"trigger_name": name, **contract} for name, contract in signing.items()],
+    }
+    assert m._owned_classification(metadata)[SIGNING_ARTIFACT] == "exact"
+
+    metadata["triggers"] = [
+        {"trigger_name": name, **contract}
+        for name, contract in {**signing, **signback}.items()
+    ]
+    assert m._owned_classification(metadata)[SIGNING_ARTIFACT] == "exact"
+
+    changed = next(
+        row for row in metadata["triggers"]
+        if row["trigger_name"] == "trg_order_contract_completion_receipts_before_delete"
+    )
+    changed["action_statement"] += " unsafe"
+    assert m._owned_classification(metadata)[SIGNING_ARTIFACT] == "drift"
+
+
+def test_existing_signback_successors_do_not_mask_drift_in_1080_guards() -> None:
+    artifact = m._CONTRACT_SIGNBACK_EXISTING_SOURCES_ARTIFACT
+    signing, _, _, _ = m._registry_case_deletion_signing_metadata()
+    _, archive = m._contract_signback_trigger_contracts()
+    originals, expanded = m._contract_signback_trigger_contracts(artifact)
+    metadata = {
+        "columns": [], "indexes": [], "constraints": [], "key_columns": [],
+        "foreign_keys": [], "show_create_tables": {}, "views": [],
+        "triggers": [{"trigger_name": name, **contract}
+                     for name, contract in {**signing, **archive, **expanded}.items()],
+    }
+    assert m._owned_classification(metadata)[SIGNING_ARTIFACT] == "exact"
+    altered = next(row for row in metadata["triggers"]
+                   if row["trigger_name"] == "trg_contract_final_documents_before_delete")
+    assert altered["trigger_name"] in originals
+    altered["action_statement"] += " invalid"
+    assert m._owned_classification(metadata)[SIGNING_ARTIFACT] == "drift"
 
 
 @pytest.fixture(scope="module")
@@ -421,10 +465,11 @@ def test_recovery_apply_revalidates_original_files_before_candidate_ddl(interrup
     monkeypatch.setattr(m, "database_exists", lambda *_: False)
     monkeypatch.setattr(m, "_table_evidence", lambda *_: {})
     monkeypatch.setattr(m, "_legacy_knowledge_rebuild_plan", lambda *_: {"eligible": False})
+    monkeypatch.setattr(m, "_faq_guard_apply_lock", lambda *_: nullcontext())
     plan = m.build_plan(config, source, "lu_nas_upgrade_fixture", source_recovery_root=root)
     plan_path, operation_path = root / "plan.json", root / "operation.json"
     m.write_receipt(plan_path, plan)
-    m.write_receipt(operation_path, {"status": "restored"})
+    m.write_receipt(operation_path, {"status": "restored", "candidate_database": "lu_nas_upgrade_fixture"})
     with pytest.raises(m.UpgradeBlocked, match="requires fresh"):
         m.apply_schema(config, source, "lu_nas_upgrade_fixture", plan_path, operation_path)
     m._local_journal_path(root, source, plan["source_recovery"]["release_id"]).unlink()

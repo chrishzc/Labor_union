@@ -1111,6 +1111,7 @@ def test_signed_archive_result_requires_persisted_admin_and_original_key(monkeyp
     monkeypatch.setenv("ACCESS_CONTROL_PROFILE", "local_auth")
     application = FakeApplication()
     lookups = []
+    superseded = False
     file = SignedArchiveFile(target="client", filename="original.pdf", file_id="cf_" + "a" * 32)
 
     def lookup(case_no, key):
@@ -1118,6 +1119,8 @@ def test_signed_archive_result_requires_persisted_admin_and_original_key(monkeyp
         if case_no != CASE_NO:
             raise route.FinalDocumentWorkflowError("contract_signing_case_not_found", category="not_found")
         if key.value == "archive-1":
+            if superseded:
+                raise route.FinalDocumentWorkflowError("signed_archive_superseded", category="domain_blocked")
             return SignedArchiveCommitted(case_no, key.value, (file,))
         return SignedArchiveUnresolved(case_no, key.value)
 
@@ -1142,3 +1145,13 @@ def test_signed_archive_result_requires_persisted_admin_and_original_key(monkeyp
     }
     assert client.get(path.replace(CASE_NO, "MISSING-CASE"), headers=headers).status_code == 404
     assert lookups == [(CASE_NO, "archive-1"), (CASE_NO, "another-key"), ("MISSING-CASE", "archive-1")]
+
+    superseded = True
+    gone = client.get(path, headers=headers)
+    assert gone.status_code == 410, gone.text
+    assert gone.headers["Cache-Control"] == "no-store"
+    assert gone.json()["detail"]["error"]["code"] == "signed_archive_superseded"
+    assert gone.json()["detail"]["error"]["retryable"] is False
+    assert "data" not in gone.json()
+    assert file.file_id not in gone.text
+    assert lookups[-1] == (CASE_NO, "archive-1")

@@ -12,7 +12,8 @@ import re
 import pymysql
 
 from infrastructure.mysql.nas_mutations import (
-    CASE_DELETION_PROCEDURE, PROCEDURES, RELATIONS, case_deletion_body_state, collated_signature,
+    CASE_DELETION_PROCEDURE, CONTRACT_SIGNBACK_PURGE_PROCEDURE, PROCEDURES, RELATIONS,
+    case_deletion_body_state, collated_signature,
 )
 from infrastructure.mysql.registry_case_deletion import CASE_CYCLE_LINKS, case_deletion_statements
 
@@ -20,6 +21,7 @@ from infrastructure.mysql.registry_case_deletion import CASE_CYCLE_LINKS, case_d
 PROFILES = ("management", "line", "maintenance", "access")
 IDENTIFIER = re.compile(r"^[A-Za-z0-9_]+$")
 _ORDER_GROUP_HISTORY_GUARD_READS = frozenset({"application_command_claims", "admin_command_receipts"})
+_DEFINER_SIGNBACK_READS = frozenset({"contract_signback_purge_operations"})
 DELETE_TABLES = frozenset({
     *(table for table, _ in case_deletion_statements()),  # case-owned rows, definer only
     *RELATIONS, "holidays", "staff_matching_preference_values", "staff_bank_accounts",
@@ -123,6 +125,8 @@ UPDATE_COLUMNS = {
     "staff_matching_preference_values": ("value_json", "profile_version", "updated_by"),
     "admin_users": ("username", "password_hash", "display_name", "linked_line_user_id", "access_control_version",
                     "enabled", "authorization_version", "last_login_at", "updated_at"),
+    "contract_signback_purge_operations": ("sealed_at_utc",),
+    "contract_signback_purge_files": ("state", "outcome_code", "finished_at_utc"),
 }
 NO_DIRECT_UPDATE = frozenset({
     "finance_manual_statements", "finance_statement_commands", "finance_statement_exclusions", "finance_accounting_dismissals",
@@ -185,8 +189,8 @@ def permission_plan(connection, database: str) -> dict:
         application_columns = {row["name"] for row in cursor.fetchall()}
         if not {"application_payload", "application_version", "approved_by_actor", "approved_at_utc"} <= application_columns:
             raise ValueError("NAS security requires the additive registration upgrade first")
-        missing = (DELETE_TABLES | DEFINER_UPDATE_COLUMNS.keys() | _ORDER_GROUP_HISTORY_GUARD_READS | {"staff", "orders", "order_lifecycle_control_state", "scheduling_generations", "staff_matching_preference_profiles",
-                                  "staff_matching_preference_definitions", "admin_audit_log_archive"}) - tables
+        missing = (DELETE_TABLES | DEFINER_UPDATE_COLUMNS.keys() | _ORDER_GROUP_HISTORY_GUARD_READS | _DEFINER_SIGNBACK_READS | {"staff", "orders", "order_lifecycle_control_state", "scheduling_generations", "staff_matching_preference_profiles",
+                                  "staff_matching_preference_definitions", "admin_audit_log_archive", "contract_signback_purge_files"}) - tables
         if missing:
             raise ValueError("NAS security requires the current complete business schema")
         cursor.execute("SELECT routine_name AS name,routine_definition AS body,definer AS definer,security_type AS security_type,sql_data_access AS sql_data_access FROM information_schema.routines WHERE routine_schema=%s AND routine_type='PROCEDURE'", (database,))
@@ -227,6 +231,7 @@ def permission_plan(connection, database: str) -> dict:
         "lu_nas_delete_pending_line_review_v1", "lu_nas_delete_pending_line_pairing_v1",
         "lu_nas_replace_case_account_v2",
         "lu_nas_delete_order_group_history_v1",
+        CONTRACT_SIGNBACK_PURGE_PROCEDURE,
     }
     baseline_states = {"exact" if state == "replace" else state
                        for name, state in states.items() if name not in additive_procedures}
@@ -240,6 +245,12 @@ def permission_plan(connection, database: str) -> dict:
 
 def _table_grants(profile: str, tables: list[str]):
     for table in tables:
+        if profile == "line" and table == "contract_signback_purge_files":
+            yield table, ["SELECT (file_id)"]
+            continue
+        if table == "contract_signback_purge_files" and profile == "maintenance":
+            yield table, ["SELECT", "UPDATE (" + ",".join(_identifier(column) for column in UPDATE_COLUMNS[table]) + ")"]
+            continue
         if table == "order_change_requests":
             if profile == "line":
                 yield table, [
@@ -318,7 +329,7 @@ def install_permissions(connection, database: str, passwords: dict[str, str]) ->
         # Required by MySQL SELECT ... FOR UPDATE even for read-only parent
         # facts. This grants locking, not UPDATE/DELETE on those parent tables.
         cursor.execute(f"GRANT LOCK TABLES ON {plan['locking_scope']}.* TO '{names['definer']}'@'%'")
-        for table in sorted(DELETE_TABLES | DEFINER_UPDATE_COLUMNS.keys() | _ORDER_GROUP_HISTORY_GUARD_READS | {"staff", "orders", "order_lifecycle_control_state", "scheduling_generations", "staff_matching_preference_profiles", "staff_matching_preference_definitions", "admin_audit_log_archive"}):
+        for table in sorted(DELETE_TABLES | DEFINER_UPDATE_COLUMNS.keys() | _ORDER_GROUP_HISTORY_GUARD_READS | _DEFINER_SIGNBACK_READS | {"staff", "orders", "order_lifecycle_control_state", "scheduling_generations", "staff_matching_preference_profiles", "staff_matching_preference_definitions", "admin_audit_log_archive"}):
             privileges = ["SELECT"]
             if table in DELETE_TABLES:
                 privileges.append("DELETE")

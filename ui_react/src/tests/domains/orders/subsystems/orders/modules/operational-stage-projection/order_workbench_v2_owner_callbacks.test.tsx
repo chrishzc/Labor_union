@@ -27,9 +27,6 @@ vi.mock('../../../../../../../api/scheduling/matching_plan_communication_client'
   previewCustomerConfirmation: mocks.previewConfirmation,
   sendCustomerConfirmation: mocks.sendConfirmation,
 } }));
-vi.mock('../../../../../../../components/ServiceBeforeReplacementActions', () => ({ ServiceBeforeReplacementActions: ({ onCommitted }: { onCommitted: () => Promise<void> }) => (
-  <button type="button" onClick={() => void onCommitted()}>模擬正式更換完成</button>
-) }));
 vi.mock('../../../../../../../components/MatchingScheduleAndAssignmentActions', () => ({ MatchingScheduleAndAssignmentActions: () => null }));
 const CASE = 'CASE-OWNER-CALLBACK';
 function terms(updated = false): OrderTerms {
@@ -117,16 +114,13 @@ describe('實際 owner 元件只在正式回讀成立後通知外層', () => {
     expect(onObserved).toHaveBeenCalledTimes(1); expect(mocks.pool).toHaveBeenCalledTimes(2);
   });
 
-  it('正式指派單純 GET 不刷新父頁形成迴圈，更換完成後的 GET 才通知', async () => {
+  it('正式指派初次載入只查詢一次，不通知父頁刷新', async () => {
     mocks.active.mockRejectedValue(new ApiHttpError(404, 'resource_not_found', '無媒合方案'));
     const onObserved = vi.fn(); render(<OrderAssignmentPlanPanel caseNo={CASE} onObserved={onObserved} />);
     await screen.findByRole('region', { name: `案件 ${CASE} 正式指派與排班回讀` });
     await waitFor(() => expect(mocks.assignment).toHaveBeenCalledTimes(1));
     expect(screen.queryByText('查看目前月嫂與排班明細')).not.toBeInTheDocument();
     expect(onObserved).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: '服務前更換月嫂' }));
-    fireEvent.click(screen.getByRole('button', { name: '模擬正式更換完成' }));
-    await waitFor(() => expect(onObserved).toHaveBeenCalledTimes(1)); expect(mocks.assignment).toHaveBeenCalledTimes(2);
   });
 
   it('履歷命令已送出後卸載，晚回來的 receipt 不通知另一個畫面', async () => {

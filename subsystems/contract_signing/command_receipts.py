@@ -41,3 +41,14 @@ def _fingerprint(command_kind: str, case_no: str, snapshot: dict[str, object]) -
 
 def _canonical_json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str, separators=(",", ":"))
+def assert_legacy_signback_key_open(cursor, case_no: str, key: str) -> None:
+    """Reject retries of withdrawn legacy workbooks before writing archive bytes."""
+    cursor.execute(
+        "SELECT 1 FROM contract_signback_purge_extra_files file "
+        "JOIN contract_signback_purge_operations operation ON operation.rematch_event_id=file.rematch_event_id "
+        "WHERE operation.case_no=%s AND operation.sealed_at_utc IS NOT NULL "
+        "AND file.source_kind='legacy_return' AND JSON_CONTAINS(file.legacy_receipt_keys,JSON_QUOTE(%s)) LIMIT 1",
+        (case_no, key),
+    )
+    if cursor.fetchone() is not None:
+        raise ValueError("contract_signback_was_withdrawn")

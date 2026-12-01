@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
-from typing import Callable, Literal, Mapping, Protocol
+from typing import Callable, Literal, Mapping, NotRequired, Protocol, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -250,6 +250,20 @@ class SignedArchiveFile(BaseModel):
     file_id: str = Field(pattern=r"^cf_[0-9a-f]{32}$")
 
 
+SIGNED_ARCHIVE_SUPERSEDED = "signed_archive_superseded"
+
+
+class SignedArchiveSegment(TypedDict):
+    segment_id: int
+    staff_id: int
+
+
+class SignedArchiveStatus(TypedDict):
+    staff_segments: tuple[SignedArchiveSegment, ...]
+    files: object
+    rematch_event_id: NotRequired[int]
+
+
 class _SignedArchiveSnapshot(BaseModel):
     files: tuple[SignedArchiveFile, ...] = Field(min_length=1)
 
@@ -279,7 +293,13 @@ def _signed_archive_receipt_key(idempotency_key: IdempotencyKey) -> str:
 class FinalDocumentRepository(Protocol):
     def lock_case(self, case_no: str) -> bool: ...
 
-    def signed_archive_segments(self, case_no: str, *, for_update: bool = False): ...
+    def signed_archive_segments(
+        self, case_no: str, *, for_update: bool = False
+    ) -> tuple[SignedArchiveSegment, ...] | None: ...
+
+    def signed_archive_rematch_event_id(self, case_no: str, *, for_update: bool = False) -> int | None: ...
+
+    def signed_archive_was_superseded(self, case_no: str, key: str, *, for_update: bool = False) -> bool: ...
 
     def signed_archive(
         self, case_no: str, key: str | None = None, *, for_update: bool = False
@@ -405,21 +425,29 @@ class FinalSignedContractWorkflow:
         self._token_codec = token_codec
         self._archive_orders = archive_orders
 
-    def signed_archive_status(self, case_no: str):
+    def signed_archive_status(self, case_no: str) -> SignedArchiveStatus:
+        # Read the generation first so a concurrent rematch cannot pair a new
+        # generation with the old assignment targets even at READ COMMITTED.
+        rematch_event_id = self._repository.signed_archive_rematch_event_id(case_no)
         segments = self._repository.signed_archive_segments(case_no)
         if segments is None:
             raise FinalDocumentWorkflowError("contract_signing_case_not_found", category="not_found")
         stored = self._repository.signed_archive(case_no)
-        return {
+        status: SignedArchiveStatus = {
             "staff_segments": segments,
             "files": None if stored is None else stored[1]["files"],
         }
+        if rematch_event_id is not None:
+            status["rematch_event_id"] = rematch_event_id
+        return status
 
     def signed_archive_result(self, case_no: str, idempotency_key: IdempotencyKey) -> SignedArchiveResult:
         if self._repository.signed_archive_segments(case_no) is None:
             raise FinalDocumentWorkflowError("contract_signing_case_not_found", category="not_found")
-        stored = self._repository.signed_archive(case_no, _signed_archive_receipt_key(idempotency_key))
+        key = _signed_archive_receipt_key(idempotency_key)
+        stored = self._repository.signed_archive(case_no, key)
         if stored is None:
+            self._require_archive_not_superseded(case_no, key)
             return SignedArchiveUnresolved(case_no, idempotency_key.value)
         try:
             snapshot = _SignedArchiveSnapshot.model_validate(stored[1])
@@ -428,12 +456,22 @@ class FinalSignedContractWorkflow:
         return SignedArchiveCommitted(case_no, idempotency_key.value, snapshot.files)
 
     def archive_signed_files(
-        self, case_no, files, *, actor, idempotency_key, correlation_id
-    ):
+        self,
+        case_no: str,
+        files: tuple[tuple[str, str, bytes], ...],
+        *,
+        actor: ActorContext,
+        idempotency_key: IdempotencyKey,
+        correlation_id: CorrelationId,
+        expected_rematch_event_id: int | None = None,
+    ) -> Mapping[str, object]:
         """Archive the PDFs selected by the operator, without issuing unsigned contracts."""
         if self._archive_orders is None:
             raise RuntimeError("signed_archive_orders_port_missing")
         key = _signed_archive_receipt_key(idempotency_key)
+        self._require_archive_not_superseded(case_no, key)
+        status = self.signed_archive_status(case_no)
+        self._require_archive_generation(expected_rematch_event_id, status.get("rematch_event_id"))
         fingerprint = fingerprint_payload({
             "actor": actor.actor_id,
             "case_no": case_no,
@@ -441,13 +479,12 @@ class FinalSignedContractWorkflow:
                       for target, filename, content in files],
         }).value
 
-        def replay(stored):
+        def replay(stored: tuple[str, Mapping[str, object]]) -> Mapping[str, object]:
             stored_fingerprint, snapshot = stored
             if stored_fingerprint != fingerprint:
                 raise FinalDocumentWorkflowError("contract_signature_idempotency_conflict")
             return snapshot
 
-        status = self.signed_archive_status(case_no)
         stored = self._repository.signed_archive(case_no, key)
         if stored is not None:
             return replay(stored)
@@ -478,6 +515,11 @@ class FinalSignedContractWorkflow:
         with self._unit_of_work_factory() as unit_of_work:
             if not self._repository.lock_case(case_no):
                 raise FinalDocumentWorkflowError("contract_signing_case_not_found", category="not_found")
+            self._require_archive_not_superseded(case_no, key, for_update=True)
+            self._require_archive_generation(
+                expected_rematch_event_id,
+                self._repository.signed_archive_rematch_event_id(case_no, for_update=True),
+            )
             stored = self._repository.signed_archive(case_no, key, for_update=True)
             if stored is not None:
                 return replay(stored)
@@ -497,8 +539,21 @@ class FinalSignedContractWorkflow:
             unit_of_work.commit()
             return {"files": members}
 
+    def _require_archive_not_superseded(self, case_no: str, key: str, *, for_update: bool = False) -> None:
+        if self._repository.signed_archive_was_superseded(case_no, key, for_update=for_update):
+            raise FinalDocumentWorkflowError(SIGNED_ARCHIVE_SUPERSEDED, category="domain_blocked")
+
     @staticmethod
-    def _require_archive_targets(segments, files) -> None:
+    def _require_archive_generation(expected: int | None, current: int | None) -> None:
+        if expected != current:
+            raise FinalDocumentWorkflowError("signed_archive_rematch_stale")
+
+    @staticmethod
+    def _require_archive_targets(
+        segments: tuple[SignedArchiveSegment, ...] | None, files: tuple[tuple[str, str, bytes], ...]
+    ) -> None:
+        if segments is None:
+            raise FinalDocumentWorkflowError("contract_signing_case_not_found", category="not_found")
         expected = {"client", *(f"staff:{segment['segment_id']}" for segment in segments)}
         keys = [target for target, _, _ in files]
         if len(keys) != len(expected) or set(keys) != expected:

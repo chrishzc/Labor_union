@@ -8,6 +8,11 @@
 處理正式服務開始前的 replacement/successor flow：從 fresh owner facts 建立 typed Query／Preview／Apply、successor lineage、receipt/outbox 與 complete readback；已有 actual-service proof 時轉向代班/替代流程，不讓 replacement workflow 偽造 owner state。
 
 ## Implementation
+- R-04 同案重新媒合:
+  - `subsystems/orders/service_before_rematch.py`、`infrastructure/mysql/service_before_rematch_repository.py` — 一次鎖定、同案事件與同鍵回讀，協調原排班、媒合、簽回及 Payroll 的既有 owner。
+  - `infrastructure/mysql/service_before_rematch_scheduling.py`、`infrastructure/mysql/service_before_rematch_payroll.py` — 退休排班與媒合，追溯原預定指派的未付應付。
+  - `infrastructure/mysql/contract_signback_purge_repository.py`、`db/schema_parts/1089_contract_signback_rematch.sql` — 原簽回範圍、受限清除紀錄與已提交檔案清單。
+  - `ui_react/src/components/OrderWorkbenchV2Drawer.tsx`、`ui_react/src/components/OrderServiceBeforeRematch.tsx` — 原服務安排入口切換至同案候選頁，再確認換人。
 - primary:
   - `domains/scheduling/service_before_replacement.py`
   - `subsystems/scheduling/service_before_replacement_workflow.py`

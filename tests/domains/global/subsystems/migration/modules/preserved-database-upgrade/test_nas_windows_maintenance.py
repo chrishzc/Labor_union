@@ -112,15 +112,9 @@ def settings(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def unpinned_remote_settings(settings, tmp_path):
-    runtime = settings["environment_file"]
-    runtime.write_text(runtime.read_text(encoding="utf-8").replace(
-        "nas.invalid", "192.168.1.239").replace(
-        '"union_db"', '"lu_nas_restore_20261117032757_4ad2acd6"'), encoding="utf-8")
-    loaded = nas.load_settings(runtime, tmp_path / "absent-maintenance-settings")
-    loaded["backup_root"] = settings["backup_root"]
-    assert not loaded["settings_file"].exists()
-    return loaded
+def local_upgrade_settings(settings):
+    settings["host"] = "127.0.0.1"
+    return settings
 
 
 @pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "127.0.0.2", "::1", "0.0.0.0", "::"])
@@ -195,7 +189,11 @@ def test_maintenance_keeps_explicit_maintenance_credentials(settings):
 
 def test_internal_upgrade_main_has_no_extra_confirmation_and_keeps_failure_visible(settings, tmp_path, monkeypatch):
     runtime = settings["environment_file"]
-    runtime.write_text(runtime.read_text(encoding="utf-8") + f"NAS_BACKUP_DIR={tmp_path / 'local-upgrade'}\n", encoding="utf-8")
+    runtime.write_text(
+        runtime.read_text(encoding="utf-8").replace("DB_HOST=nas.invalid", "DB_HOST=127.0.0.1")
+        + f"NAS_BACKUP_DIR={tmp_path / 'local-upgrade'}\n",
+        encoding="utf-8",
+    )
     monkeypatch.setattr("builtins.input", lambda *_: pytest.fail("internal upgrade does not prompt"))
     monkeypatch.setattr(nas, "maintenance_lock", lambda *_: nullcontext())
     monkeypatch.setattr(nas.pymysql, "connect", lambda **_: pytest.fail("no database connection"))
@@ -210,77 +208,27 @@ def test_internal_upgrade_main_has_no_extra_confirmation_and_keeps_failure_visib
     assert (tmp_path / "local-upgrade").is_dir()
 
 
-@pytest.mark.parametrize("configured,override,host,expected", [
-    ('APP_ENV="production" # formal host', None, "localhost", "candidate"),
-    ("APP_ENV=development", " PRODUCTION ", "127.0.0.1", "candidate"),
-    ("APP_ENV=production", "development", "127.0.0.1", "direct"),
-    ("", None, "::1", "direct"),
-    ("APP_ENV=production", " ", "127.0.0.2", "blocked_candidate"),
-    ("APP_ENV=production", "staging", "127.0.0.1", "invalid_mode"),
-])
-def test_internal_loopback_upgrade_uses_the_windows_application_environment(
-    settings: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str], configured: str, override: str | None,
-    host: str, expected: str,
-) -> None:
-    from scripts import update_local_database as updater
-
+@pytest.mark.parametrize("host", ["nas.invalid", "192.168.1.239", "0.0.0.0", "::"])
+def test_remote_upgrade_is_rejected_before_the_lock_or_backup_destination(
+    settings, monkeypatch, capsys, host,
+):
     runtime = settings["environment_file"]
     runtime.write_text(
-        f"DB_HOST={host}\nDB_DATABASE=union_db\nDB_USER=fixture_app\n"
-        f"NAS_BACKUP_DIR={tmp_path / 'local-upgrade'}\n{configured}\n",
+        runtime.read_text(encoding="utf-8").replace("DB_HOST=nas.invalid", f"DB_HOST={host}"),
         encoding="utf-8",
     )
-    if override is not None:
-        monkeypatch.setenv("APP_ENV", override)
-    monkeypatch.setattr(nas, "maintenance_lock", lambda *_: nullcontext())
-    monkeypatch.setattr(nas, "resolve_client_tool", lambda name: name)
-    monkeypatch.setattr(nas.pymysql, "connect", lambda **_: pytest.fail("no database connection"))
-    monkeypatch.setattr(nas, "backup", lambda *_: pytest.fail("preflight must not start backup"))
-    paths: list[str] = []
+    monkeypatch.setattr(nas, "maintenance_lock", lambda *_: pytest.fail("remote upgrade must not take the lock"))
+    monkeypatch.setattr(nas, "destination_ready", lambda *_, **__: pytest.fail("remote upgrade must not touch backup storage"))
+    monkeypatch.setattr(nas, "resolve_client_tool", lambda *_: pytest.fail("remote upgrade must not check client tools"))
+    monkeypatch.setattr(nas.pymysql, "connect", lambda **_: pytest.fail("remote upgrade must not connect"))
 
-    def direct_upgrade(**arguments: object) -> dict[str, object]:
-        paths.append("direct")
-        assert arguments == {
-            "environment_file": runtime,
-            "apply": True,
-            "confirm_configured_database": True,
-        }
-        return {"status": "current"}
+    arguments = ["upgrade", "--environment-file", str(runtime), "--settings-file", str(settings["settings_file"])]
+    for extra_arguments in ([], ["--dry-run"]):
+        assert nas.main(arguments + extra_arguments) == 2
+        assert "DB_HOST" in capsys.readouterr().out
 
-    def candidate_plan(
-        config: nas.migration.SeparateDatabaseConfig, source: str, candidate: str,
-        *, source_recovery_root: Path,
-    ) -> dict[str, object]:
-        paths.append("candidate")
-        assert source == config.source.database == "union_db"
-        assert candidate == config.candidate.database and candidate.startswith("lu_nas_upgrade_")
-        assert isinstance(config.source.config, nas.ConnectionConfig) and config.source.config.readonly
-        assert isinstance(config.candidate.config, nas.ConnectionConfig) and config.candidate.config.candidate == candidate
-        assert source_recovery_root == updater.DEFAULT_RECEIPT_ROOT
-        if expected == "blocked_candidate":
-            raise nas.migration.UpgradeBlocked("synthetic candidate preflight failure")
-        return {"status": "ready", "candidate_exists": False, "source_objects": {"fixture.sql": "exact"}}
-
-    monkeypatch.setattr(updater, "update_local_database", direct_upgrade)
-    monkeypatch.setattr(nas.migration, "build_plan", candidate_plan)
-    monkeypatch.setattr(updater, "build_additive_preview", lambda *_: {"status": "current"})
-    monkeypatch.setattr(updater, "require_current_database", lambda preview: preview)
-
-    before = runtime.read_bytes()
-    status = nas.main(["upgrade", "--environment-file", str(runtime),
-                       "--settings-file", str(tmp_path / "absent-maintenance-settings")])
-    assert runtime.read_bytes() == before
-    output = capsys.readouterr().out
-    if expected == "blocked_candidate":
-        assert status == 2 and paths == ["candidate"]
-        assert "synthetic candidate preflight failure" in output
-    elif expected == "invalid_mode":
-        assert status == 2 and paths == []
-        assert "APP_ENV" in output
-    else:
-        assert status == 0 and paths == [expected]
-        assert "資料庫結構已是最新版本" in output
+    with pytest.raises(nas.MaintenanceBlocked, match="DB_HOST"):
+        nas.upgrade(nas.load_settings(runtime, settings["settings_file"]))
 
 
 def test_missing_shared_storage_root_accepts_explicit_backup_directory(settings):
@@ -356,6 +304,11 @@ def test_denied_nas_write_fails_before_dump_without_local_fallback(settings, mon
 
 @pytest.mark.parametrize("shared_account", [False, True])
 def test_dry_run_never_connects_creates_backup_or_registers_task(settings, monkeypatch, shared_account):
+    runtime = settings["environment_file"]
+    runtime.write_text(
+        runtime.read_text(encoding="utf-8").replace("DB_HOST=nas.invalid", "DB_HOST=localhost"),
+        encoding="utf-8",
+    )
     if shared_account:
         path = settings["settings_file"]
         content = path.read_text(encoding="utf-8")
@@ -790,106 +743,142 @@ def test_candidate_config_refuses_source_connection_and_keeps_tls(settings, monk
     assert calls[0]["ssl"]["check_hostname"] is True
 
 
-@pytest.mark.parametrize("deployment", ["pinned_remote", "unpinned_remote", "local_test", "windows_production"])
-@pytest.mark.parametrize("verified", [False, True])
-def test_upgrade_preserves_order_and_never_switches_when_validation_or_procedures_fail(
-    settings, monkeypatch, tmp_path, request, deployment, verified,
+@pytest.mark.parametrize("host,source_database,file_mode,process_mode", [
+    ("127.0.0.1", "lu_nas_upgrade_previous", None, None),
+    ("localhost", "union_db", "production", None),
+    ("127.0.0.2", "lu_nas_fixture", "production", "development"),
+    ("::1", "custom_business", "development", "staging"),
+])
+@pytest.mark.parametrize("result", ["verified", "verification_failed", "startup_check_failed"])
+def test_local_upgrade_preserves_source_and_switches_only_after_validation(
+    settings, monkeypatch, tmp_path, capsys, host, source_database, file_mode, process_mode, result,
 ):
+    from infrastructure.mysql import nas_mutations
     from scripts import update_local_database as updater
 
-    steps = []
-    local_test = deployment == "local_test"
-    production = deployment == "windows_production"
-    if deployment == "unpinned_remote":
-        settings = request.getfixturevalue("unpinned_remote_settings")
+    runtime = settings["environment_file"]
+    backup_root = tmp_path / "local-upgrade"
+    runtime.write_text(
+        f"DB_HOST={host}\nDB_DATABASE={source_database}\n"
+        f"DB_USER=fixture_app\nDB_PASSWORD=fixture_runtime\nNAS_BACKUP_DIR={backup_root}\n"
+        + (f"APP_ENV={file_mode}\n" if file_mode is not None else ""),
+        encoding="utf-8",
+    )
+    if process_mode is not None:
+        monkeypatch.setenv("APP_ENV", process_mode)
+    before = runtime.read_bytes()
+    steps: list[str] = []
+    monkeypatch.setattr(nas, "maintenance_lock", lambda *_: nullcontext())
     monkeypatch.setattr(nas, "is_nas_destination", lambda _: False)
     monkeypatch.setattr(updater, "update_local_database", lambda **_:
-                        pytest.fail("NAS upgrade must not alter the configured source"))
-    monkeypatch.setattr(nas, "protect_account_receipts", lambda *_args, **_kwargs: 0)
-    if local_test:
-        settings.update(host="127.0.0.1", database="lu_nas_fixture", settings_file=tmp_path / "absent")
-    if production:
-        monkeypatch.setenv("APP_ENV", "production")
-        settings.update(host="127.0.0.1", database="lu_nas_upgrade_previous", settings_file=tmp_path / "absent")
+                        pytest.fail("the direct updater must not alter the source"))
+    monkeypatch.setattr(nas_mutations, "ensure_nas_procedures", lambda *_:
+                        pytest.fail("local candidate upgrade must not install NAS procedures"))
+    monkeypatch.setattr(nas, "resolve_client_tool", lambda name: name)
+    connect = Mock(side_effect=AssertionError("database interactions must use test doubles"))
+    monkeypatch.setattr(nas.pymysql, "connect", connect)
 
-    def candidate_preview(_config, database, _receipt_root):
-        assert verified and database.startswith("lu_nas_upgrade_")
+    def preview_receipts(config, database, *, apply):
+        assert apply is False
+        if database == source_database:
+            assert config.readonly
+        else:
+            assert config.candidate == database
+        return 0
+
+    def candidate_preview(config, database, receipt_root):
+        assert config.candidate == database
+        assert receipt_root == backup_root / "_maintenance" / database
         steps.append("startup_check")
-        return {"status": "current"} if production else {"status": "blocked"}
+        return {"status": "blocked" if result == "startup_check_failed" else "current"}
 
+    def require_current(preview):
+        steps.append("require_current")
+        if preview["status"] == "blocked":
+            raise updater.LocalDatabaseUpdateError("synthetic startup version check failed")
+        assert preview["status"] == "current"
+
+    monkeypatch.setattr(nas, "protect_account_receipts", preview_receipts)
     monkeypatch.setattr(updater, "build_additive_preview", candidate_preview)
-    if production:
-        def require_current(preview):
-            assert preview == {"status": "current"}
-            return preview
-        monkeypatch.setattr(updater, "require_current_database", require_current)
-    monkeypatch.setattr(nas.shutil, "which", lambda name: name)
-    source_connect = Mock(side_effect=AssertionError("upgrade must not read raw questionnaire answers"))
-    monkeypatch.setattr(nas.pymysql, "connect", source_connect)
+    monkeypatch.setattr(updater, "require_current_database", require_current)
 
-    def plan(*_args, **kwargs):
-        assert kwargs["source_recovery_root"] == updater.DEFAULT_RECEIPT_ROOT
+    def plan(config, source, candidate, *, source_recovery_root):
+        assert source == config.source.database == source_database
+        assert config.source.config.readonly
+        assert config.source.config.settings["host"] == host
+        assert candidate == config.candidate.database == config.candidate.config.candidate
+        assert candidate.startswith("lu_nas_upgrade_") and candidate != source
+        assert source_recovery_root == updater.DEFAULT_RECEIPT_ROOT
         steps.append("plan")
         return {
             "status": "ready",
             "candidate_exists": False,
-            "source_objects": {
-                "1037_twins_payroll_policy.sql": "absent" if local_test else "exact",
-                "fixture.sql": "absent",
-            },
+            "source_objects": {"1037_twins_payroll_policy.sql": "exact", "fixture.sql": "absent"},
             "source_data": {"beclass_records": {}, "orders": {}},
         }
+
+    archive = backup_root / "fixture.zip"
+
+    def backup(current_settings):
+        assert current_settings["database"] == source_database
+        assert current_settings["backup_root"] == backup_root
+        archive.write_bytes(b"synthetic backup")
+        steps.append("backup")
+        return archive
+
     monkeypatch.setattr(nas.migration, "build_plan", plan)
-    monkeypatch.setattr(nas, "backup", lambda *_: steps.append("backup") or tmp_path)
+    monkeypatch.setattr(nas, "backup", backup)
     monkeypatch.setattr(nas, "validate_backup", lambda *_: {"created_at": "fixture", "server": "fixture", "sha256": "a", "size": 1})
     monkeypatch.setattr(nas.migration, "restore_candidate", lambda *_: steps.append("restore"))
+
     def apply(*_args, **kwargs):
         assert kwargs["source_recovery_root"] == updater.DEFAULT_RECEIPT_ROOT
         steps.append("apply")
+
     monkeypatch.setattr(nas.migration, "apply_schema", apply)
     monkeypatch.setattr(nas, "schema_inventory", lambda *_args, **_kw: {})
     monkeypatch.setattr(nas.migration, "verify_candidate", lambda *_: steps.append("verify") or {
-        "status": "verified" if verified else "failed",
+        "status": "failed" if result == "verification_failed" else "verified",
     })
-    def prepare(*_args):
-        assert verified and not local_test
+
+    def prepare(current_settings, candidate):
+        assert current_settings["runtime"]["DB_USER"] == "fixture_app"
+        assert candidate.startswith("lu_nas_upgrade_") and candidate != source_database
         steps.append("prepare")
+
     monkeypatch.setattr(nas, "prepare_runtime_access", prepare)
-    connection = SimpleNamespace(close=lambda: steps.append("close"))
-    monkeypatch.setattr(nas.migration.SeparateDatabaseConfig, "connect", lambda *_args: connection)
-    from infrastructure.mysql import nas_mutations
-    def install_procedures(actual):
-        assert not production, "Windows production must not install NAS compatibility procedures"
-        assert actual is connection
-        steps.append("procedures")
-        raise ValueError("NAS security procedure drift; no changes applied")
-    monkeypatch.setattr(nas_mutations, "ensure_nas_procedures", install_procedures)
-    def switch(_environment, source, candidate, *_receipts, config, environment_writer):
-        assert production and verified
-        assert source == "lu_nas_upgrade_previous"
+
+    def switch(environment_file, source, candidate, *_receipts, config, environment_writer):
+        assert environment_file == runtime
+        assert source == source_database
         assert config.source.config.readonly
         assert config.candidate.config.candidate == candidate
+        assert callable(environment_writer)
         steps.append("switch")
+
     monkeypatch.setattr(nas.migration, "switch_environment", switch)
-    before = settings["environment_file"].read_bytes()
-    if verified and local_test:
-        with pytest.raises(updater.LocalDatabaseUpdateError, match="release chain is not current"):
-            nas.upgrade(settings)
-    elif verified and production:
-        assert nas.upgrade(settings)
-    elif verified:
-        with pytest.raises(ValueError, match="NAS security procedure drift"):
-            nas.upgrade(settings)
+    status = nas.main(["upgrade", "--environment-file", str(runtime),
+                       "--settings-file", str(tmp_path / "absent-maintenance-settings")])
+    output = capsys.readouterr().out
+    assert f"MySQL：{host}:3306　資料庫：{source_database}" in output
+    assert "待升級：fixture.sql" in output
+    expected_steps = ["plan", "backup", "restore", "apply", "verify"]
+    if result == "verification_failed":
+        assert status == 2
+        assert "副本驗證未通過" in output
     else:
-        with pytest.raises(nas.MaintenanceBlocked, match="驗證未通過"):
-            nas.upgrade(settings)
-    assert steps == ["plan", "backup", "restore", "apply", "verify"] + (
-        ["startup_check"] if verified and local_test
-        else ["startup_check", "prepare", "switch"] if verified and production
-        else ["prepare", "procedures", "close"] if verified
-        else [])
-    source_connect.assert_not_called()
-    assert settings["environment_file"].read_bytes() == before
+        expected_steps += ["startup_check", "require_current"]
+        if result == "startup_check_failed":
+            assert status == 2
+            assert "synthetic startup version check failed" in output
+        else:
+            assert status == 0
+            assert "副本驗證與設定切換完成" in output
+            expected_steps += ["prepare", "switch"]
+    assert steps == expected_steps
+    connect.assert_not_called()
+    assert archive.read_bytes() == b"synthetic backup"
+    assert runtime.read_bytes() == before
 
 
 @pytest.mark.parametrize("source_state", ["exact", "absent", None])
@@ -923,8 +912,8 @@ def test_current_twins_policy_skips_backfill_without_reading_answers(monkeypatch
 
 
 @pytest.mark.parametrize("missing", ["mysql", "mysqldump"])
-def test_unpinned_remote_upgrade_requires_native_tools_before_database_access(
-    unpinned_remote_settings, monkeypatch, missing,
+def test_local_upgrade_requires_native_tools_before_database_access(
+    local_upgrade_settings, monkeypatch, missing,
 ):
     from scripts import update_local_database as updater
 
@@ -932,44 +921,34 @@ def test_unpinned_remote_upgrade_requires_native_tools_before_database_access(
     monkeypatch.setattr(nas, "reader", lambda *_: pytest.fail("tools must be checked before connection"))
     monkeypatch.setattr(updater, "update_local_database", lambda **_: pytest.fail("no direct upgrade"))
     with pytest.raises(nas.MaintenanceBlocked, match="mysql 與 mysqldump"):
-        nas.upgrade(unpinned_remote_settings)
-
-
-def test_unpinned_remote_upgrade_accepts_local_backup_before_source_preflight(
-    unpinned_remote_settings, monkeypatch,
-):
-    monkeypatch.setattr(nas, "resolve_client_tool", lambda name: name)
-    monkeypatch.setattr(nas, "is_nas_destination", lambda _: False)
-    def blocked_plan(*_args, **_kwargs):
-        raise nas.migration.UpgradeBlocked("synthetic source preflight failure")
-    monkeypatch.setattr(nas.migration, "build_plan", blocked_plan)
-    monkeypatch.setattr(nas, "backup", lambda *_: pytest.fail("failed source preflight cannot start backup"))
-    monkeypatch.setattr(nas.pymysql, "connect", lambda **_: pytest.fail("no live database"))
-    with pytest.raises(nas.migration.UpgradeBlocked, match="synthetic source preflight failure"):
-        nas.upgrade(unpinned_remote_settings)
-    assert nas.destination_ready(unpinned_remote_settings, writable=True) == unpinned_remote_settings["backup_root"]
+        nas.upgrade(local_upgrade_settings)
 
 
 @pytest.mark.parametrize("state", ["partial", "drift"])
-def test_unpinned_remote_upgrade_stops_at_source_preflight_without_backup_or_writes(
-    unpinned_remote_settings, monkeypatch, state,
+def test_local_upgrade_stops_at_source_preflight_without_backup_or_writes(
+    local_upgrade_settings, monkeypatch, state,
 ):
     from scripts import update_local_database as updater
 
     monkeypatch.setattr(nas, "resolve_client_tool", lambda name: name)
-    def blocked_plan(*_args, **_kwargs):
+    monkeypatch.setattr(nas.pymysql, "connect", lambda **_: pytest.fail("no live database"))
+
+    def blocked_plan(config, source, _candidate, **_kwargs):
+        assert config.source.database == source == local_upgrade_settings["database"]
+        assert config.source.config.readonly
         raise nas.migration.UpgradeBlocked(f"source contains {state} owned objects")
+
     monkeypatch.setattr(nas.migration, "build_plan", blocked_plan)
+    monkeypatch.setattr(nas, "destination_ready", lambda *_, **__: pytest.fail("blocked source needs no backup destination"))
     monkeypatch.setattr(nas, "backup", lambda *_: pytest.fail("blocked source must be retained"))
     monkeypatch.setattr(updater, "update_local_database", lambda **_: pytest.fail("no direct retry"))
     with pytest.raises(nas.migration.UpgradeBlocked, match=state):
-        nas.upgrade(unpinned_remote_settings)
+        nas.upgrade(local_upgrade_settings)
 
 
-def test_current_local_test_database_does_not_create_candidate(settings, monkeypatch, tmp_path):
+def test_current_local_database_does_not_create_candidate(local_upgrade_settings, monkeypatch):
     from scripts import update_local_database as updater
 
-    settings.update(host="127.0.0.1", database="lu_nas_fixture", settings_file=tmp_path / "absent")
     monkeypatch.setattr(nas, "resolve_client_tool", lambda name: name)
     monkeypatch.setattr(nas.migration, "build_plan", lambda *_args, **_kwargs: {
         "status": "ready", "candidate_exists": False, "source_objects": {
@@ -977,13 +956,23 @@ def test_current_local_test_database_does_not_create_candidate(settings, monkeyp
         },
     })
     preview = {"status": "current"}
-    monkeypatch.setattr(updater, "build_additive_preview", lambda *_: preview)
+
+    def preview_source(config, database, receipt_root):
+        assert config.readonly
+        assert database == local_upgrade_settings["database"]
+        assert receipt_root == updater.DEFAULT_RECEIPT_ROOT
+        return preview
+
+    monkeypatch.setattr(updater, "build_additive_preview", preview_source)
     checked = []
     monkeypatch.setattr(updater, "require_current_database", checked.append)
+    monkeypatch.setattr(nas.pymysql, "connect", lambda **_: pytest.fail("no live database"))
     monkeypatch.setattr(nas, "destination_ready", lambda *_args, **_kwargs:
                         pytest.fail("current schema needs no backup destination"))
     monkeypatch.setattr(nas, "backup", lambda *_: pytest.fail("current schema needs no upgrade"))
-    assert nas.upgrade(settings) is None
+    monkeypatch.setattr(nas.migration, "restore_candidate", lambda *_: pytest.fail("current schema needs no candidate"))
+    monkeypatch.setattr(nas.migration, "switch_environment", lambda *_, **__: pytest.fail("current schema needs no switch"))
+    assert nas.upgrade(local_upgrade_settings) is None
     assert checked == [preview]
 
 

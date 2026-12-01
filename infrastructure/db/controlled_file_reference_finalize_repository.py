@@ -21,6 +21,20 @@ from domains.controlled_files.reference_finalize import (
 from subsystems.controlled_files.reference_finalize import ControlledFileFinalizeError
 
 
+_VISIBLE_OBJECT_SQL = (
+    "NOT EXISTS (SELECT 1 FROM contract_signback_purge_files withdrawn "
+    "WHERE withdrawn.file_id=object.opaque_object_id COLLATE utf8mb4_unicode_ci) "
+    "AND NOT EXISTS (SELECT 1 FROM contract_signback_purge_extra_files withdrawn "
+    "WHERE withdrawn.source_kind='final_document' "
+    "AND withdrawn.file_id=object.opaque_object_id COLLATE utf8mb4_unicode_ci)"
+)
+_VISIBLE_FINALIZE_INTENT_SQL = (
+    "EXISTS (SELECT 1 FROM controlled_file_objects object "
+    "WHERE object.id=controlled_file_finalize_intents.controlled_file_object_id AND "
+    + _VISIBLE_OBJECT_SQL + ")"
+)
+
+
 class MySqlControlledFileReferenceFinalizeRepository:
     """Persistence port; callers provide the transaction boundary."""
 
@@ -42,7 +56,7 @@ class MySqlControlledFileReferenceFinalizeRepository:
                 JOIN controlled_file_objects object
                   ON object.opaque_object_id=%s
                 WHERE staging.staging_id=%s
-                """,
+                AND """ + _VISIBLE_OBJECT_SQL,
                 (
                     intent.finalize_id,
                     intent.expected_sha256,
@@ -74,7 +88,7 @@ class MySqlControlledFileReferenceFinalizeRepository:
                 WHERE finalize_id=%s
                   AND (finalize_state IN ('pending','reconciliation_required')
                        OR (finalize_state='processing' AND claimed_at_utc < %s))
-                """,
+                  AND """ + _VISIBLE_FINALIZE_INTENT_SQL,
                 (worker_id, _mysql_utc(observed_at), claim_token, finalize_id,
                  _mysql_utc(observed_at - self._lease_duration)),
             )
@@ -86,7 +100,7 @@ class MySqlControlledFileReferenceFinalizeRepository:
                     "intent.created_at_utc FROM controlled_file_finalize_intents intent "
                     "JOIN controlled_file_staging_objects staging ON staging.id=intent.staging_object_id "
                     "JOIN controlled_file_objects object ON object.id=intent.controlled_file_object_id "
-                    "WHERE intent.finalize_id=%s",
+                    "WHERE intent.finalize_id=%s AND " + _VISIBLE_OBJECT_SQL,
                     (finalize_id,),
                 )
                 row = cursor.fetchone()
@@ -98,7 +112,7 @@ class MySqlControlledFileReferenceFinalizeRepository:
                 "intent.created_at_utc FROM controlled_file_finalize_intents intent "
                 "JOIN controlled_file_staging_objects staging ON staging.id=intent.staging_object_id "
                 "JOIN controlled_file_objects object ON object.id=intent.controlled_file_object_id "
-                "WHERE intent.finalize_id=%s",
+                "WHERE intent.finalize_id=%s AND " + _VISIBLE_OBJECT_SQL,
                 (finalize_id,),
             )
             row = cursor.fetchone()
@@ -128,7 +142,7 @@ class MySqlControlledFileReferenceFinalizeRepository:
                     claimed_by=NULL, claimed_at_utc=NULL, claim_token=NULL
                 WHERE finalize_id=%s AND finalize_state='processing'
                   AND claimed_by=%s AND claim_token=%s
-                """,
+                  AND """ + _VISIBLE_FINALIZE_INTENT_SQL,
                 (_mysql_utc(observed_at), observed_sha256, observed_size_bytes, finalize_id, worker_id, claim_token),
             )
             if cursor.rowcount != 1:
@@ -171,8 +185,7 @@ class MySqlControlledFileReferenceFinalizeRepository:
                 JOIN controlled_file_finalize_intents intent
                   ON intent.controlled_file_object_id=object.id
                 WHERE object.opaque_object_id=%s AND intent.finalize_state='available'
-                LIMIT 1
-                """,
+                AND """ + _VISIBLE_OBJECT_SQL + " LIMIT 1",
                 (controlled_file_object_id,),
             )
             if cursor.fetchone() is None:
@@ -184,7 +197,8 @@ class MySqlControlledFileReferenceFinalizeRepository:
     def assert_controlled_file_exists(self, controlled_file_object_id: str) -> None:
         with self._connection.cursor() as cursor:
             cursor.execute(
-                "SELECT 1 FROM controlled_file_objects WHERE opaque_object_id=%s LIMIT 1",
+                "SELECT 1 FROM controlled_file_objects object WHERE object.opaque_object_id=%s AND "
+                + _VISIBLE_OBJECT_SQL + " LIMIT 1",
                 (controlled_file_object_id,),
             )
             if cursor.fetchone() is None:
@@ -207,7 +221,7 @@ class MySqlControlledFileReferenceFinalizeRepository:
                 JOIN scheduling_service_day_log_attachments attachment
                   ON attachment.id=%s
                 WHERE object.opaque_object_id=%s
-                """,
+                AND """ + _VISIBLE_OBJECT_SQL,
                 (
                     reference.reference_id,
                     reference.kind.value,

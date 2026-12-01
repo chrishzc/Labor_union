@@ -53,6 +53,7 @@ from subsystems.contract_signing.final_document_workflow import (
     FinalContractDocumentReadback,
     SignedContractDocumentReadback,
     SignedContractDocumentPreview,
+    SignedArchiveSegment,
     FinalSignedContractApplyReceipt,
     StoredFinalSignedContractReceipt,
 )
@@ -196,7 +197,9 @@ class MySqlContractExternalSigningRepository:
     def lock_case(self, case_no: str) -> bool:
         return self._one(_HANDOFF_CASE_LOCK_SQL, (case_no,)) is not None
 
-    def signed_archive_segments(self, case_no: str, *, for_update: bool = False):
+    def signed_archive_segments(
+        self, case_no: str, *, for_update: bool = False
+    ) -> tuple[SignedArchiveSegment, ...] | None:
         suffix = _lock_suffix(for_update)
         if self._one(_CURRENT_ORDER_SQL + suffix, (case_no,)) is None:
             return None
@@ -211,6 +214,22 @@ class MySqlContractExternalSigningRepository:
                 (case_no,),
             )
         )
+
+    def signed_archive_rematch_event_id(self, case_no: str, *, for_update: bool = False) -> int | None:
+        row = self._one(
+            "SELECT id FROM order_lifecycle_state_events "
+            "WHERE case_no=%s AND trigger_event='service_before_rematch_started' "
+            "ORDER BY id DESC LIMIT 1" + _lock_suffix(for_update),
+            (case_no,),
+        )
+        return None if row is None else int(row["id"])
+
+    def signed_archive_was_superseded(self, case_no: str, key: str, *, for_update: bool = False) -> bool:
+        return self._one(
+            "SELECT rematch_event_id FROM contract_signback_purge_operations "
+            "WHERE case_no=%s AND archive_receipt_key=%s AND sealed_at_utc IS NOT NULL" + _lock_suffix(for_update),
+            (case_no, key),
+        ) is not None
 
     def signed_archive(self, case_no: str, key: str | None = None, *, for_update: bool = False):
         where = "case_no=%s AND command_kind='archive_signed_contract'"

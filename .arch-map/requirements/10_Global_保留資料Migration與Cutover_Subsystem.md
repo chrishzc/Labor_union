@@ -52,7 +52,7 @@
 
 本機開發庫日常升級走 `scripts.update_local_database`。依 ordered release plan 判定已是現行版、可在本機原庫套用的純結構升級，或需另選隔離副本的保留資料升級。原庫直連須符合該版本資格、原庫身分、備份及續跑驗證，不以部署切換為前置。
 
-正式部署依 [Global Deployment §3](18_Global_Deployment與治理正式規格.md#3-正式部署拓樸)，由工會 Windows 主機在維護期間透過 loopback 維護本機 Docker MySQL。選項 7 在 `APP_ENV=production` 時直接選擇保留資料升級。來源庫唯讀，依發行鏈規劃、備份、還原副本、升級及驗證。切換前須核對保留資料、精確結構及實際目標；切換後仍保留原庫及其資料。
+依 [Global Deployment §3](18_Global_Deployment與治理正式規格.md#3-正式部署拓樸)，Windows 選項 7 透過 loopback 維護本機 Docker MySQL，一律執行保留資料升級。來源庫唯讀，依發行鏈規劃、備份、還原副本、升級及驗證。切換前須核對保留資料、精確結構及實際目標；切換後仍保留原庫及其資料。入口與驗收見 [Windows 資料庫維護](10A_單機Docker_MySQL_Fresh初始化與維護復原規格.md#windows-database-maintenance)。
 
 - **Preflight／Backup**：`DatabaseIdentityReader`、`SourceReadOnlyGuard`、`CandidateAbsenceGuard`、`CutoverPlanFingerprint`、`MySqlDumpCommandBuilder`、`AtomicBackupPublisher`、`RestoreEvidenceValidator` 產生 zero-write plan 與驗證備份還原。
 - **Schema State Classification**：Descriptor 須同時列明新表及 `altered_tables` 新增／修改欄位與完整 metadata（type、nullability、default、generated expr、index、FK、check）。Parent-table ALTER 不擁有 parent 既有物件；較早 artifact 遇到後續 canonical release 加入的物件僅依「successor artifact identity ＋ 完整契約」allowlist 視為相容，契約不符仍判 `drift`。1060 條件式 trigger 採 hash-bound predecessor／successor 定義（`db/migration_releases/labor_union_2026_10_29_registry_case_deletion_guards_v1.descriptors.json`），共用 SQL loader 採 quote／comment-aware `DELIMITER`。
@@ -104,6 +104,9 @@
 
 - **FAQ 永久刪除**。`labor_union_2026_11_27_faq_permanent_delete_guard_v1.json`（`1088_faq_permanent_delete_guard.sql`）更新知識版本的刪除觸發器。新建庫及現行 Windows Docker MySQL 的保留資料升級採相同定義，完成升級時須確認既有題目、版本及事件仍在。1087 來源的觸發器符合發行描述才套用 1088。已符合 1088 的副本重跑時跳過該項 DDL。需套用 1087 的來源依發行鏈先執行該版既有的 FAQ 回填與驗證。題庫刪除另經 Knowledge 交易執行，規則見 [LINE FAQ](29_LINE服務說明、客服互動與選單角色正式規格.md#41-共用問答與聊天室版面)。
 - **1088 中斷續跑**。隔離副本在移除既有觸發器後中斷，須核對原備份、同一來源及副本的識別、發行與 DDL 收據、資料指紋和目前結構。證據證明僅該移除步驟已生效時，續行建立觸發器，再走正常的副本驗證。證據不足或有其他結構差異時停止該副本，保留來源及維護記錄供重新規劃。驗收以隔離 MySQL 注入中斷後走同一續跑入口，並在同一驗證完成的副本核對合法 FAQ 刪除、原有生效答案及其他題目。
+
+- **服務前換人的簽回清除**。`labor_union_2026_11_30_contract_signback_rematch_v1.json` 使用 `1089_contract_signback_rematch.sql` 新增同案的簽回清除清單及寫入限制，保留所有發行前既有資料，不執行回填。NAS 使用限定換人事件與同案紀錄的固定程序，維護角色只更新檔案清除結果。正式簽回刪除由個案 [換人確認](21_Contract_Signing_Commitment與正常驗收資料鏈正式規格.md#34-分開文件回收手工證明與本機測試跳過) 提交，與結構升級分開驗收。
+- **既有簽回來源的結構接續**。`1090_contract_signback_existing_sources.sql` 接續 `1089`，以同案換人事件核對原工作簿簽回與正式定稿，並新增對應的檔案清除工作。副本升級保留所有來源資料、回執與檔案。個案確認後才清除當次簽回。驗收須核對 `1089` 來源與資料保留，並分別以工作簿簽回及正式定稿完成預覽、確認及檔案刪除結果核對。
 
 ### 6.1 本機開發 DB 受控驗收（§9.1）
 

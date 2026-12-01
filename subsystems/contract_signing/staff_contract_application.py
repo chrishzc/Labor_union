@@ -21,7 +21,7 @@ from subsystems.contract_signing.template_catalog import (
     load_approved_template,
 )
 from subsystems.contract_signing.contract_renderer import render_contract_template
-from subsystems.contract_signing.command_receipts import append_command_receipt, append_outbox_intent
+from subsystems.contract_signing.command_receipts import append_command_receipt, append_outbox_intent, assert_legacy_signback_key_open
 
 
 def _missing_adapter(*_args, **_kwargs):
@@ -290,6 +290,7 @@ class StaffContractSigningApplication:
         connection = self._connection_factory()
         try:
             with connection.cursor() as cursor:
+                assert_legacy_signback_key_open(cursor, command.case_no, command.idempotency_key.value)
                 cursor.execute(
                     "SELECT event.document_version_id,event.id,event.line_delivery_task_id,asset.sha256 "
                     "FROM contract_signing_events event "

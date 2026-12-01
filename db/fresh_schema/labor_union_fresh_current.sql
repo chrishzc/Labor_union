@@ -2186,6 +2186,44 @@ CREATE TABLE `contract_final_pdf_recovery_tasks` (
   CONSTRAINT `chk_contract_final_recovery_state` CHECK ((((`task_state` = _utf8mb4'fulfilled') and (`fulfilled_at_utc` is not null)) or ((`task_state` in (_utf8mb4'pending',_utf8mb4'superseded')) and (`fulfilled_at_utc` is null))))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE `contract_signback_purge_operations` (
+  `rematch_event_id` bigint unsigned NOT NULL,
+  `case_no` varchar(50) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `connection_id` bigint unsigned NOT NULL,
+  `archive_receipt_id` bigint unsigned DEFAULT NULL,
+  `archive_receipt_key` varchar(100) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `completion_id` bigint DEFAULT NULL,
+  `completion_lifecycle_id` bigint unsigned DEFAULT NULL,
+  `completion_receipt_id` bigint DEFAULT NULL,
+  `completion_outbox_id` bigint DEFAULT NULL,
+  `file_count` int unsigned NOT NULL,
+  `sealed_at_utc` datetime(6) DEFAULT NULL,
+  PRIMARY KEY (`rematch_event_id`),
+  UNIQUE KEY `uq_signback_purge_archive_key` (`case_no`,`archive_receipt_key`),
+  CONSTRAINT `chk_signback_purge_archive` CHECK ((`archive_receipt_id` IS NULL AND `archive_receipt_key` IS NULL AND `file_count`=0) OR (`archive_receipt_id` IS NOT NULL AND `archive_receipt_key` IS NOT NULL AND `file_count`>0)),
+  CONSTRAINT `chk_signback_purge_completion` CHECK ((`completion_id` IS NOT NULL OR (`completion_lifecycle_id` IS NULL AND `completion_receipt_id` IS NULL AND `completion_outbox_id` IS NULL)) AND (`completion_lifecycle_id` IS NOT NULL OR (`completion_receipt_id` IS NULL AND `completion_outbox_id` IS NULL)))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `contract_signback_purge_files` (
+  `rematch_event_id` bigint unsigned NOT NULL,
+  `file_id` varchar(64) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `object_key` varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `storage_locator` varchar(500) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `staging_id` varchar(64) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `staging_locator` varchar(500) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `size_bytes` bigint unsigned NOT NULL,
+  `content_sha256` char(64) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `state` enum('pending','removed','failed') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'pending',
+  `outcome_code` varchar(80) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `finished_at_utc` datetime(6) DEFAULT NULL,
+  PRIMARY KEY (`file_id`),
+  KEY `idx_signback_purge_file_operation` (`rematch_event_id`,`file_id`),
+  KEY `idx_signback_purge_file_state` (`state`,`rematch_event_id`,`file_id`),
+  CONSTRAINT `fk_signback_purge_file_operation` FOREIGN KEY (`rematch_event_id`) REFERENCES `contract_signback_purge_operations` (`rematch_event_id`) ON DELETE RESTRICT ON UPDATE RESTRICT,
+  CONSTRAINT `chk_signback_purge_file_digest` CHECK (regexp_like(`content_sha256`,'^[0-9a-f]{64}$') AND `size_bytes`>0),
+  CONSTRAINT `chk_signback_purge_file_state` CHECK ((`state`='pending' AND `outcome_code` IS NULL AND `finished_at_utc` IS NULL) OR (`state` IN ('removed','failed') AND `outcome_code` IS NOT NULL AND `finished_at_utc` IS NOT NULL))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE `contract_signing_command_receipts` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `idempotency_key` varchar(100) COLLATE utf8mb4_unicode_ci NOT NULL,
@@ -8446,6 +8484,37 @@ INSERT INTO `staff_matching_preference_definitions` (`id`,`preference_key`,`disp
 
 INSERT INTO `staff_matching_preference_definitions` (`id`,`preference_key`,`display_name`,`value_kind`,`is_filterable`,`order_fact_key`,`comparison_operator`,`status`,`version`,`created_by`,`updated_by`) VALUES (1,'preferred_service_days','可承接服務天數','integer_range',1,'service_days','range_with_tolerance','active',1,'wp72','wp72');
 
+CREATE TABLE `contract_signback_purge_extra_files` (
+  `rematch_event_id` bigint unsigned NOT NULL,
+  `source_kind` enum('legacy_return','final_document') COLLATE utf8mb4_unicode_ci NOT NULL,
+  `source_document_id` bigint unsigned NOT NULL,
+  `storage_object_id` bigint unsigned NOT NULL,
+  `file_id` varchar(64) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `object_key` varchar(500) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `storage_locator` varchar(500) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `staging_id` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `staging_locator` varchar(500) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `size_bytes` bigint unsigned NOT NULL,
+  `content_sha256` char(64) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `legacy_receipt_keys` json NOT NULL,
+  `state` enum('pending','removed','failed') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'pending',
+  `outcome_code` varchar(80) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `finished_at_utc` datetime(6) DEFAULT NULL,
+  PRIMARY KEY (`file_id`),
+  KEY `idx_signback_extra_operation` (`rematch_event_id`,`file_id`),
+  KEY `idx_signback_extra_state` (`state`,`rematch_event_id`,`file_id`),
+  KEY `idx_signback_extra_document` (`source_kind`,`source_document_id`,`rematch_event_id`),
+  CONSTRAINT `fk_signback_extra_operation` FOREIGN KEY (`rematch_event_id`) REFERENCES `contract_signback_purge_operations` (`rematch_event_id`) ON DELETE RESTRICT ON UPDATE RESTRICT,
+  CONSTRAINT `chk_signback_extra_digest` CHECK (regexp_like(`content_sha256`,'^[0-9a-f]{64}$','c') AND `size_bytes`>0),
+  CONSTRAINT `chk_signback_extra_source` CHECK (
+    JSON_TYPE(`legacy_receipt_keys`)='ARRAY' AND (
+      (`source_kind`='legacy_return' AND `staging_id` IS NULL AND `staging_locator` IS NULL)
+      OR (`source_kind`='final_document' AND `staging_id` IS NOT NULL AND `staging_locator` IS NOT NULL AND JSON_LENGTH(`legacy_receipt_keys`)=0)
+    )
+  ),
+  CONSTRAINT `chk_signback_extra_state` CHECK ((`state`='pending' AND `outcome_code` IS NULL AND `finished_at_utc` IS NULL) OR (`state` IN ('removed','failed') AND `outcome_code` IS NOT NULL AND `finished_at_utc` IS NOT NULL))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 DELIMITER $$
 CREATE TRIGGER `trg_anomaly_workflow_events_before_delete` BEFORE DELETE ON `anomaly_workflow_events` FOR EACH ROW SIGNAL SQLSTATE '45000'
 SET MESSAGE_TEXT = 'anomaly_workflow_events records cannot be deleted'$$
@@ -8863,15 +8932,93 @@ SET MESSAGE_TEXT = 'client_subsidy_return_claim_item_links cannot be updated'$$
 DELIMITER ;
 
 DELIMITER $$
-CREATE TRIGGER `trg_contract_document_versions_before_delete` BEFORE DELETE ON `contract_document_versions` FOR EACH ROW BEGIN IF NOT COALESCE(((@registry_delete_key IS NOT NULL AND @registry_delete_case IS NOT NULL AND EXISTS(SELECT 1 FROM application_command_claims cmd WHERE cmd.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin) AND cmd.command_family='registry_delete/v1' AND cmd.aggregate_identity=(CONCAT('case:',CONVERT(@registry_delete_case USING utf8mb4)) COLLATE utf8mb4_bin)) AND NOT EXISTS(SELECT 1 FROM admin_command_receipts receipt WHERE receipt.command_family='registry_delete/v1' AND receipt.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin))) AND ((OLD.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci)))),FALSE) THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'contract_document_versions records cannot be deleted'; END IF; END$$
+CREATE TRIGGER `trg_contract_document_versions_before_delete` BEFORE DELETE ON `contract_document_versions` FOR EACH ROW
+BEGIN
+  IF NOT COALESCE(
+  EXISTS (
+    SELECT 1 FROM contract_signback_purge_operations operation
+    JOIN contract_signback_purge_extra_files file ON file.rematch_event_id=operation.rematch_event_id
+    WHERE operation.rematch_event_id=@contract_signback_purge_event
+      AND operation.connection_id=CONNECTION_ID() AND operation.sealed_at_utc IS NULL
+      AND CAST(operation.case_no AS BINARY)=CAST(OLD.case_no AS BINARY) AND file.source_kind='legacy_return'
+      AND OLD.document_role='signed_return' AND file.source_document_id=OLD.id
+      AND file.storage_object_id=OLD.media_asset_id
+  ) OR
+    ((@registry_delete_key IS NOT NULL AND @registry_delete_case IS NOT NULL AND EXISTS(SELECT 1 FROM application_command_claims cmd WHERE cmd.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin) AND cmd.command_family='registry_delete/v1' AND cmd.aggregate_identity=(CONCAT('case:',CONVERT(@registry_delete_case USING utf8mb4)) COLLATE utf8mb4_bin)) AND NOT EXISTS(SELECT 1 FROM admin_command_receipts receipt WHERE receipt.command_family='registry_delete/v1' AND receipt.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin))) AND ((OLD.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci)))), FALSE
+  ) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'contract_document_versions records cannot be deleted';
+  END IF;
+END$$
 DELIMITER ;
 
 DELIMITER $$
-CREATE TRIGGER `trg_contract_document_versions_before_update` BEFORE UPDATE ON `contract_document_versions` FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'contract_document_versions records cannot be updated'$$
+CREATE TRIGGER `trg_contract_document_versions_before_update` BEFORE UPDATE ON `contract_document_versions` FOR EACH ROW
+BEGIN
+  IF NOT (
+    OLD.replaces_document_version_id IS NOT NULL AND NEW.replaces_document_version_id IS NULL
+    AND OLD.id <=> NEW.id AND CAST(OLD.case_no AS BINARY) <=> CAST(NEW.case_no AS BINARY)
+    AND OLD.document_scope <=> NEW.document_scope AND OLD.document_role <=> NEW.document_role
+    AND OLD.matching_plan_id <=> NEW.matching_plan_id AND OLD.matching_segment_id <=> NEW.matching_segment_id
+    AND CAST(OLD.document_target_key AS BINARY) <=> CAST(NEW.document_target_key AS BINARY)
+    AND OLD.source_document_version_id <=> NEW.source_document_version_id
+    AND CAST(OLD.template_key AS BINARY) <=> CAST(NEW.template_key AS BINARY)
+    AND CAST(OLD.template_sha256 AS BINARY) <=> CAST(NEW.template_sha256 AS BINARY)
+    AND CAST(OLD.mapping_sha256 AS BINARY) <=> CAST(NEW.mapping_sha256 AS BINARY)
+    AND CAST(OLD.facts_snapshot_sha256 AS BINARY) <=> CAST(NEW.facts_snapshot_sha256 AS BINARY)
+    AND OLD.media_asset_id <=> NEW.media_asset_id AND OLD.version_number <=> NEW.version_number
+    AND CAST(OLD.created_by AS BINARY) <=> CAST(NEW.created_by AS BINARY) AND OLD.created_at <=> NEW.created_at
+    AND EXISTS (
+      SELECT 1 FROM contract_signback_purge_operations operation
+      JOIN contract_signback_purge_extra_files file ON file.rematch_event_id=operation.rematch_event_id
+      WHERE operation.rematch_event_id=@contract_signback_purge_event AND CAST(operation.case_no AS BINARY)=CAST(OLD.case_no AS BINARY)
+        AND operation.connection_id=CONNECTION_ID() AND operation.sealed_at_utc IS NULL
+        AND file.source_kind='legacy_return' AND file.source_document_id=OLD.replaces_document_version_id
+    )
+  ) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='contract_document_versions records cannot be updated';
+  END IF;
+END$$
 DELIMITER ;
 
 DELIMITER $$
-CREATE TRIGGER `trg_contract_external_receipts_before_delete` BEFORE DELETE ON `contract_external_signing_receipts` FOR EACH ROW BEGIN IF NOT COALESCE(((@registry_delete_key IS NOT NULL AND @registry_delete_case IS NOT NULL AND EXISTS(SELECT 1 FROM application_command_claims cmd WHERE cmd.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin) AND cmd.command_family='registry_delete/v1' AND cmd.aggregate_identity=(CONCAT('case:',CONVERT(@registry_delete_case USING utf8mb4)) COLLATE utf8mb4_bin)) AND NOT EXISTS(SELECT 1 FROM admin_command_receipts receipt WHERE receipt.command_family='registry_delete/v1' AND receipt.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin))) AND ((EXISTS(SELECT 1 FROM `contract_final_document_versions` r103 WHERE ((r103.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci))) AND OLD.`final_document_version_id`=r103.`id`) OR EXISTS(SELECT 1 FROM `contract_external_completion_reports` r100 WHERE ((r100.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci))) AND OLD.`completion_report_id`=r100.`id`) OR EXISTS(SELECT 1 FROM `contract_external_signing_sessions` r102 WHERE ((r102.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci))) AND OLD.`external_signing_session_id`=r102.`id`)))),FALSE) THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'contract_external_signing_receipts records cannot be deleted'; END IF; END$$
+CREATE TRIGGER `trg_contract_external_receipts_before_delete` BEFORE DELETE ON `contract_external_signing_receipts` FOR EACH ROW
+BEGIN
+  IF NOT COALESCE(
+  EXISTS (
+    SELECT 1 FROM contract_signback_purge_operations operation
+    JOIN contract_signback_purge_extra_files file ON file.rematch_event_id=operation.rematch_event_id
+    JOIN contract_external_completion_reports report ON report.id=OLD.completion_report_id AND report.external_signing_session_id=OLD.external_signing_session_id
+    WHERE operation.rematch_event_id=@contract_signback_purge_event
+      AND operation.connection_id=CONNECTION_ID() AND operation.sealed_at_utc IS NULL
+      AND CAST(operation.case_no AS BINARY)=CAST(report.case_no AS BINARY) AND file.source_kind='legacy_return'
+      AND file.source_document_id=report.document_version_id
+  ) OR
+  EXISTS (
+    SELECT 1 FROM contract_signback_purge_operations operation
+    JOIN contract_signback_purge_extra_files file ON file.rematch_event_id=operation.rematch_event_id
+    JOIN contract_final_document_versions document ON document.id=OLD.final_document_version_id AND document.external_signing_session_id=OLD.external_signing_session_id
+    WHERE operation.rematch_event_id=@contract_signback_purge_event
+      AND operation.connection_id=CONNECTION_ID() AND operation.sealed_at_utc IS NULL
+      AND CAST(operation.case_no AS BINARY)=CAST(document.case_no AS BINARY) AND file.source_kind='final_document'
+      AND OLD.command_type='apply_final_signed_contract' AND file.source_document_id=document.id
+      AND file.storage_object_id=document.controlled_file_object_id
+      AND NOT EXISTS (
+        SELECT 1 FROM JSON_TABLE(OLD.result_snapshot, '$.documents[*]' COLUMNS (
+          member_file_id VARCHAR(64) PATH '$.controlled_file_id'
+        )) receipt_member
+        WHERE NOT EXISTS (
+          SELECT 1 FROM contract_signback_purge_extra_files member_file
+          WHERE member_file.rematch_event_id=operation.rematch_event_id AND member_file.source_kind='final_document'
+            AND member_file.source_document_id=document.id
+            AND CAST(member_file.file_id AS BINARY)=CAST(receipt_member.member_file_id AS BINARY)
+        )
+      )
+  ) OR
+    ((@registry_delete_key IS NOT NULL AND @registry_delete_case IS NOT NULL AND EXISTS(SELECT 1 FROM application_command_claims cmd WHERE cmd.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin) AND cmd.command_family='registry_delete/v1' AND cmd.aggregate_identity=(CONCAT('case:',CONVERT(@registry_delete_case USING utf8mb4)) COLLATE utf8mb4_bin)) AND NOT EXISTS(SELECT 1 FROM admin_command_receipts receipt WHERE receipt.command_family='registry_delete/v1' AND receipt.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin))) AND ((EXISTS(SELECT 1 FROM `contract_final_document_versions` r103 WHERE ((r103.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci))) AND OLD.`final_document_version_id`=r103.`id`) OR EXISTS(SELECT 1 FROM `contract_external_completion_reports` r100 WHERE ((r100.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci))) AND OLD.`completion_report_id`=r100.`id`) OR EXISTS(SELECT 1 FROM `contract_external_signing_sessions` r102 WHERE ((r102.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci))) AND OLD.`external_signing_session_id`=r102.`id`)))), FALSE
+  ) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'contract_external_signing_receipts records cannot be deleted';
+  END IF;
+END$$
 DELIMITER ;
 
 DELIMITER $$
@@ -8879,7 +9026,22 @@ CREATE TRIGGER `trg_contract_external_receipts_before_update` BEFORE UPDATE ON `
 DELIMITER ;
 
 DELIMITER $$
-CREATE TRIGGER `trg_contract_external_reports_before_delete` BEFORE DELETE ON `contract_external_completion_reports` FOR EACH ROW BEGIN IF NOT COALESCE(((@registry_delete_key IS NOT NULL AND @registry_delete_case IS NOT NULL AND EXISTS(SELECT 1 FROM application_command_claims cmd WHERE cmd.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin) AND cmd.command_family='registry_delete/v1' AND cmd.aggregate_identity=(CONCAT('case:',CONVERT(@registry_delete_case USING utf8mb4)) COLLATE utf8mb4_bin)) AND NOT EXISTS(SELECT 1 FROM admin_command_receipts receipt WHERE receipt.command_family='registry_delete/v1' AND receipt.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin))) AND ((OLD.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci)))),FALSE) THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'contract_external_completion_reports records cannot be deleted'; END IF; END$$
+CREATE TRIGGER `trg_contract_external_reports_before_delete` BEFORE DELETE ON `contract_external_completion_reports` FOR EACH ROW
+BEGIN
+  IF NOT COALESCE(
+  EXISTS (
+    SELECT 1 FROM contract_signback_purge_operations operation
+    JOIN contract_signback_purge_extra_files file ON file.rematch_event_id=operation.rematch_event_id
+    WHERE operation.rematch_event_id=@contract_signback_purge_event
+      AND operation.connection_id=CONNECTION_ID() AND operation.sealed_at_utc IS NULL
+      AND CAST(operation.case_no AS BINARY)=CAST(OLD.case_no AS BINARY) AND file.source_kind='legacy_return'
+      AND file.source_document_id=OLD.document_version_id
+  ) OR
+    ((@registry_delete_key IS NOT NULL AND @registry_delete_case IS NOT NULL AND EXISTS(SELECT 1 FROM application_command_claims cmd WHERE cmd.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin) AND cmd.command_family='registry_delete/v1' AND cmd.aggregate_identity=(CONCAT('case:',CONVERT(@registry_delete_case USING utf8mb4)) COLLATE utf8mb4_bin)) AND NOT EXISTS(SELECT 1 FROM admin_command_receipts receipt WHERE receipt.command_family='registry_delete/v1' AND receipt.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin))) AND ((OLD.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci)))), FALSE
+  ) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'contract_external_completion_reports records cannot be deleted';
+  END IF;
+END$$
 DELIMITER ;
 
 DELIMITER $$
@@ -8887,7 +9049,22 @@ CREATE TRIGGER `trg_contract_external_reports_before_update` BEFORE UPDATE ON `c
 DELIMITER ;
 
 DELIMITER $$
-CREATE TRIGGER `trg_contract_final_documents_before_delete` BEFORE DELETE ON `contract_final_document_versions` FOR EACH ROW BEGIN IF NOT COALESCE(((@registry_delete_key IS NOT NULL AND @registry_delete_case IS NOT NULL AND EXISTS(SELECT 1 FROM application_command_claims cmd WHERE cmd.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin) AND cmd.command_family='registry_delete/v1' AND cmd.aggregate_identity=(CONCAT('case:',CONVERT(@registry_delete_case USING utf8mb4)) COLLATE utf8mb4_bin)) AND NOT EXISTS(SELECT 1 FROM admin_command_receipts receipt WHERE receipt.command_family='registry_delete/v1' AND receipt.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin))) AND ((OLD.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci)))),FALSE) THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'contract_final_document_versions records cannot be deleted'; END IF; END$$
+CREATE TRIGGER `trg_contract_final_documents_before_delete` BEFORE DELETE ON `contract_final_document_versions` FOR EACH ROW
+BEGIN
+  IF NOT COALESCE(
+  EXISTS (
+    SELECT 1 FROM contract_signback_purge_operations operation
+    JOIN contract_signback_purge_extra_files file ON file.rematch_event_id=operation.rematch_event_id
+    WHERE operation.rematch_event_id=@contract_signback_purge_event
+      AND operation.connection_id=CONNECTION_ID() AND operation.sealed_at_utc IS NULL
+      AND CAST(operation.case_no AS BINARY)=CAST(OLD.case_no AS BINARY) AND file.source_kind='final_document'
+      AND file.source_document_id=OLD.id AND file.storage_object_id=OLD.controlled_file_object_id
+  ) OR
+    ((@registry_delete_key IS NOT NULL AND @registry_delete_case IS NOT NULL AND EXISTS(SELECT 1 FROM application_command_claims cmd WHERE cmd.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin) AND cmd.command_family='registry_delete/v1' AND cmd.aggregate_identity=(CONCAT('case:',CONVERT(@registry_delete_case USING utf8mb4)) COLLATE utf8mb4_bin)) AND NOT EXISTS(SELECT 1 FROM admin_command_receipts receipt WHERE receipt.command_family='registry_delete/v1' AND receipt.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin))) AND ((OLD.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci)))), FALSE
+  ) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'contract_final_document_versions records cannot be deleted';
+  END IF;
+END$$
 DELIMITER ;
 
 DELIMITER $$
@@ -8895,7 +9072,22 @@ CREATE TRIGGER `trg_contract_final_documents_before_update` BEFORE UPDATE ON `co
 DELIMITER ;
 
 DELIMITER $$
-CREATE TRIGGER `trg_contract_signing_events_before_delete` BEFORE DELETE ON `contract_signing_events` FOR EACH ROW BEGIN IF NOT COALESCE(((@registry_delete_key IS NOT NULL AND @registry_delete_case IS NOT NULL AND EXISTS(SELECT 1 FROM application_command_claims cmd WHERE cmd.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin) AND cmd.command_family='registry_delete/v1' AND cmd.aggregate_identity=(CONCAT('case:',CONVERT(@registry_delete_case USING utf8mb4)) COLLATE utf8mb4_bin)) AND NOT EXISTS(SELECT 1 FROM admin_command_receipts receipt WHERE receipt.command_family='registry_delete/v1' AND receipt.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin))) AND ((OLD.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci)))),FALSE) THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'contract_signing_events records cannot be deleted'; END IF; END$$
+CREATE TRIGGER `trg_contract_signing_events_before_delete` BEFORE DELETE ON `contract_signing_events` FOR EACH ROW
+BEGIN
+  IF NOT COALESCE(
+  EXISTS (
+    SELECT 1 FROM contract_signback_purge_operations operation
+    JOIN contract_signback_purge_extra_files file ON file.rematch_event_id=operation.rematch_event_id
+    WHERE operation.rematch_event_id=@contract_signback_purge_event
+      AND operation.connection_id=CONNECTION_ID() AND operation.sealed_at_utc IS NULL
+      AND CAST(operation.case_no AS BINARY)=CAST(OLD.case_no AS BINARY) AND file.source_kind='legacy_return'
+      AND OLD.event_type='signed_received' AND file.source_document_id=OLD.document_version_id
+  ) OR
+    ((@registry_delete_key IS NOT NULL AND @registry_delete_case IS NOT NULL AND EXISTS(SELECT 1 FROM application_command_claims cmd WHERE cmd.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin) AND cmd.command_family='registry_delete/v1' AND cmd.aggregate_identity=(CONCAT('case:',CONVERT(@registry_delete_case USING utf8mb4)) COLLATE utf8mb4_bin)) AND NOT EXISTS(SELECT 1 FROM admin_command_receipts receipt WHERE receipt.command_family='registry_delete/v1' AND receipt.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin))) AND ((OLD.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci)))), FALSE
+  ) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'contract_signing_events records cannot be deleted';
+  END IF;
+END$$
 DELIMITER ;
 
 DELIMITER $$
@@ -9794,7 +9986,21 @@ SET MESSAGE_TEXT = 'order_cancellation_apply_receipts records cannot be updated'
 DELIMITER ;
 
 DELIMITER $$
-CREATE TRIGGER `trg_order_contract_completion_receipts_before_delete` BEFORE DELETE ON `order_contract_completion_apply_receipts` FOR EACH ROW BEGIN IF NOT COALESCE(((@registry_delete_key IS NOT NULL AND @registry_delete_case IS NOT NULL AND EXISTS(SELECT 1 FROM application_command_claims cmd WHERE cmd.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin) AND cmd.command_family='registry_delete/v1' AND cmd.aggregate_identity=(CONCAT('case:',CONVERT(@registry_delete_case USING utf8mb4)) COLLATE utf8mb4_bin)) AND NOT EXISTS(SELECT 1 FROM admin_command_receipts receipt WHERE receipt.command_family='registry_delete/v1' AND receipt.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin))) AND ((OLD.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci)))),FALSE) THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'order_contract_completion_apply_receipts cannot be deleted'; END IF; END$$
+CREATE TRIGGER `trg_order_contract_completion_receipts_before_delete` BEFORE DELETE ON `order_contract_completion_apply_receipts` FOR EACH ROW
+BEGIN
+  IF NOT COALESCE(
+    (EXISTS (
+      SELECT 1 FROM contract_signback_purge_operations operation
+      WHERE operation.rematch_event_id=@contract_signback_purge_event AND operation.case_no=OLD.case_no
+        AND operation.connection_id=CONNECTION_ID() AND operation.sealed_at_utc IS NULL
+        AND operation.completion_receipt_id=OLD.id
+    )) OR
+    ((@registry_delete_key IS NOT NULL AND @registry_delete_case IS NOT NULL AND EXISTS(SELECT 1 FROM application_command_claims cmd WHERE cmd.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin) AND cmd.command_family='registry_delete/v1' AND cmd.aggregate_identity=(CONCAT('case:',CONVERT(@registry_delete_case USING utf8mb4)) COLLATE utf8mb4_bin)) AND NOT EXISTS(SELECT 1 FROM admin_command_receipts receipt WHERE receipt.command_family='registry_delete/v1' AND receipt.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin))) AND ((OLD.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci)))),
+    FALSE
+  ) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'order_contract_completion_apply_receipts cannot be deleted';
+  END IF;
+END$$
 DELIMITER ;
 
 DELIMITER $$
@@ -9803,7 +10009,21 @@ SET MESSAGE_TEXT = 'order_contract_completion_apply_receipts cannot be updated'$
 DELIMITER ;
 
 DELIMITER $$
-CREATE TRIGGER `trg_order_contract_flow_events_before_delete` BEFORE DELETE ON `order_contract_flow_events` FOR EACH ROW BEGIN IF NOT COALESCE(((@registry_delete_key IS NOT NULL AND @registry_delete_case IS NOT NULL AND EXISTS(SELECT 1 FROM application_command_claims cmd WHERE cmd.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin) AND cmd.command_family='registry_delete/v1' AND cmd.aggregate_identity=(CONCAT('case:',CONVERT(@registry_delete_case USING utf8mb4)) COLLATE utf8mb4_bin)) AND NOT EXISTS(SELECT 1 FROM admin_command_receipts receipt WHERE receipt.command_family='registry_delete/v1' AND receipt.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin))) AND ((OLD.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci)))),FALSE) THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'order_contract_flow_events records cannot be deleted'; END IF; END$$
+CREATE TRIGGER `trg_order_contract_flow_events_before_delete` BEFORE DELETE ON `order_contract_flow_events` FOR EACH ROW
+BEGIN
+  IF NOT COALESCE(
+    (OLD.event_type='contract_completed' AND EXISTS (
+      SELECT 1 FROM contract_signback_purge_operations operation
+      WHERE operation.rematch_event_id=@contract_signback_purge_event AND operation.case_no=OLD.case_no
+        AND operation.connection_id=CONNECTION_ID() AND operation.sealed_at_utc IS NULL
+        AND operation.completion_id=OLD.id
+    )) OR
+    ((@registry_delete_key IS NOT NULL AND @registry_delete_case IS NOT NULL AND EXISTS(SELECT 1 FROM application_command_claims cmd WHERE cmd.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin) AND cmd.command_family='registry_delete/v1' AND cmd.aggregate_identity=(CONCAT('case:',CONVERT(@registry_delete_case USING utf8mb4)) COLLATE utf8mb4_bin)) AND NOT EXISTS(SELECT 1 FROM admin_command_receipts receipt WHERE receipt.command_family='registry_delete/v1' AND receipt.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin))) AND ((OLD.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci)))),
+    FALSE
+  ) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'order_contract_flow_events records cannot be deleted';
+  END IF;
+END$$
 DELIMITER ;
 
 DELIMITER $$
@@ -9825,7 +10045,21 @@ CREATE TRIGGER `trg_order_lifecycle_control_state_before_delete` BEFORE DELETE O
 DELIMITER ;
 
 DELIMITER $$
-CREATE TRIGGER `trg_order_lifecycle_state_events_before_delete` BEFORE DELETE ON `order_lifecycle_state_events` FOR EACH ROW BEGIN IF NOT COALESCE(((@registry_delete_key IS NOT NULL AND @registry_delete_case IS NOT NULL AND EXISTS(SELECT 1 FROM application_command_claims cmd WHERE cmd.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin) AND cmd.command_family='registry_delete/v1' AND cmd.aggregate_identity=(CONCAT('case:',CONVERT(@registry_delete_case USING utf8mb4)) COLLATE utf8mb4_bin)) AND NOT EXISTS(SELECT 1 FROM admin_command_receipts receipt WHERE receipt.command_family='registry_delete/v1' AND receipt.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin))) AND ((OLD.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci)))),FALSE) THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'order_lifecycle_state_events records cannot be deleted'; END IF; END$$
+CREATE TRIGGER `trg_order_lifecycle_state_events_before_delete` BEFORE DELETE ON `order_lifecycle_state_events` FOR EACH ROW
+BEGIN
+  IF NOT COALESCE(
+    (OLD.trigger_event='contract_completed' AND EXISTS (
+      SELECT 1 FROM contract_signback_purge_operations operation
+      WHERE operation.rematch_event_id=@contract_signback_purge_event AND operation.case_no=OLD.case_no
+        AND operation.connection_id=CONNECTION_ID() AND operation.sealed_at_utc IS NULL
+        AND operation.completion_lifecycle_id=OLD.id
+    )) OR
+    ((@registry_delete_key IS NOT NULL AND @registry_delete_case IS NOT NULL AND EXISTS(SELECT 1 FROM application_command_claims cmd WHERE cmd.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin) AND cmd.command_family='registry_delete/v1' AND cmd.aggregate_identity=(CONCAT('case:',CONVERT(@registry_delete_case USING utf8mb4)) COLLATE utf8mb4_bin)) AND NOT EXISTS(SELECT 1 FROM admin_command_receipts receipt WHERE receipt.command_family='registry_delete/v1' AND receipt.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin))) AND ((OLD.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci)))),
+    FALSE
+  ) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'order_lifecycle_state_events records cannot be deleted';
+  END IF;
+END$$
 DELIMITER ;
 
 DELIMITER $$
@@ -10378,8 +10612,309 @@ DELIMITER $$
 CREATE TRIGGER `trg_staff_recovery_noncash_events_update` BEFORE UPDATE ON `staff_recovery_noncash_events` FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'staff_recovery_noncash_events is immutable'$$
 DELIMITER ;
 
+DELIMITER $$
+CREATE TRIGGER `trg_signback_purge_operation_insert` BEFORE INSERT ON `contract_signback_purge_operations` FOR EACH ROW
+BEGIN
+  IF NEW.connection_id <> CONNECTION_ID() OR NEW.sealed_at_utc IS NOT NULL OR NOT EXISTS (
+    SELECT 1 FROM order_lifecycle_state_events event
+    JOIN orders ord ON ord.case_no=event.case_no
+    WHERE event.id=NEW.rematch_event_id AND event.case_no=NEW.case_no
+      AND event.trigger_event='service_before_rematch_started' AND event.expected_version=ord.lifecycle_version
+      AND event.before_status=ord.status AND event.after_status=ord.status
+      AND ord.status IN ('待補件','洽談中','訂單成立')
+  ) OR (NEW.archive_receipt_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM contract_signing_command_receipts receipt
+    WHERE receipt.id=NEW.archive_receipt_id AND receipt.case_no=NEW.case_no
+      AND receipt.idempotency_key=NEW.archive_receipt_key AND receipt.command_kind='archive_signed_contract'
+      AND JSON_TYPE(JSON_EXTRACT(receipt.result_snapshot,'$.files'))='ARRAY'
+      AND JSON_LENGTH(receipt.result_snapshot,'$.files')=NEW.file_count
+  )) OR (NEW.completion_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM order_contract_flow_events completion
+    WHERE completion.id=NEW.completion_id AND completion.case_no=NEW.case_no
+      AND completion.event_type='contract_completed'
+  )) OR (NEW.completion_lifecycle_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM order_lifecycle_state_events old_event
+    JOIN order_contract_flow_events completion ON completion.case_no=old_event.case_no
+      AND completion.idempotency_key=old_event.idempotency_key
+    WHERE old_event.id=NEW.completion_lifecycle_id AND old_event.case_no=NEW.case_no
+      AND old_event.trigger_event='contract_completed' AND completion.id=NEW.completion_id
+  )) OR (NEW.completion_receipt_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM order_contract_completion_apply_receipts receipt
+    WHERE receipt.id=NEW.completion_receipt_id AND receipt.case_no=NEW.case_no
+      AND receipt.contract_event_id=NEW.completion_id AND receipt.lifecycle_event_id=NEW.completion_lifecycle_id
+  )) OR (NEW.completion_outbox_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM orders_domain_outbox outbox
+    JOIN order_contract_flow_events completion ON completion.case_no=outbox.case_no
+    WHERE outbox.id=NEW.completion_outbox_id AND outbox.case_no=NEW.case_no
+      AND outbox.lifecycle_event_id=NEW.completion_lifecycle_id AND completion.id=NEW.completion_id
+      AND outbox.intent_type='lifecycle_projection_changed'
+      AND outbox.intent_key=CONCAT('contract-completed:',completion.idempotency_key)
+  )) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='signback purge requires exact rematch scope';
+  END IF;
+END$$
+DELIMITER ;
+
+DELIMITER $$
+CREATE TRIGGER `trg_signback_purge_operation_update` BEFORE UPDATE ON `contract_signback_purge_operations` FOR EACH ROW
+BEGIN
+  IF OLD.sealed_at_utc IS NOT NULL OR NEW.sealed_at_utc IS NULL OR OLD.connection_id <> CONNECTION_ID()
+    OR NOT (OLD.rematch_event_id <=> @contract_signback_purge_event)
+    OR NOT (NEW.rematch_event_id <=> OLD.rematch_event_id AND NEW.case_no <=> OLD.case_no
+      AND NEW.connection_id <=> OLD.connection_id AND NEW.archive_receipt_id <=> OLD.archive_receipt_id
+      AND NEW.archive_receipt_key <=> OLD.archive_receipt_key AND NEW.completion_id <=> OLD.completion_id
+      AND NEW.completion_lifecycle_id <=> OLD.completion_lifecycle_id AND NEW.completion_receipt_id <=> OLD.completion_receipt_id
+      AND NEW.completion_outbox_id <=> OLD.completion_outbox_id AND NEW.file_count <=> OLD.file_count)
+    OR (SELECT COUNT(*) FROM contract_signback_purge_files file WHERE file.rematch_event_id=OLD.rematch_event_id) <> OLD.file_count
+    OR EXISTS (SELECT 1 FROM contract_signing_command_receipts receipt WHERE receipt.id=OLD.archive_receipt_id)
+    OR EXISTS (SELECT 1 FROM order_contract_flow_events completion WHERE completion.id=OLD.completion_id)
+  THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='signback purge scope is immutable';
+  END IF;
+END$$
+DELIMITER ;
+
+DELIMITER $$
+CREATE TRIGGER `trg_signback_purge_operation_delete` BEFORE DELETE ON `contract_signback_purge_operations` FOR EACH ROW
+  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='signback purge operations cannot be deleted'$$
+DELIMITER ;
+
+DELIMITER $$
+CREATE TRIGGER `trg_signback_purge_file_insert` BEFORE INSERT ON `contract_signback_purge_files` FOR EACH ROW
+BEGIN
+  IF NEW.state <> 'pending' OR NOT EXISTS (
+    SELECT 1 FROM contract_signback_purge_operations operation
+    JOIN contract_signing_command_receipts receipt ON receipt.id=operation.archive_receipt_id
+    JOIN controlled_file_objects obj ON obj.opaque_object_id=NEW.file_id
+    JOIN controlled_file_staging_objects staging ON staging.id=obj.source_staging_id
+    WHERE operation.rematch_event_id=NEW.rematch_event_id AND operation.sealed_at_utc IS NULL
+      AND operation.connection_id=CONNECTION_ID()
+      AND obj.owner_type='contract_signing' AND obj.purpose='final_signed_contract'
+      AND obj.subject_reference=operation.case_no AND obj.object_key=NEW.object_key
+      AND obj.storage_locator=NEW.storage_locator AND obj.size_bytes=NEW.size_bytes AND obj.content_sha256=NEW.content_sha256
+      AND staging.staging_id=NEW.staging_id AND staging.storage_locator=NEW.staging_locator
+      AND NEW.object_key LIKE 'signed-archive:%'
+      AND JSON_CONTAINS(receipt.result_snapshot,JSON_OBJECT('file_id',NEW.file_id,'target',SUBSTRING(NEW.object_key,16)),'$.files')
+  ) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='file must match the original signback archive';
+  END IF;
+END$$
+DELIMITER ;
+
+DELIMITER $$
+CREATE TRIGGER `trg_signback_purge_file_update` BEFORE UPDATE ON `contract_signback_purge_files` FOR EACH ROW
+BEGIN
+  IF OLD.state='removed' OR NEW.state='pending' OR NOT (
+    NEW.file_id <=> OLD.file_id AND NEW.rematch_event_id <=> OLD.rematch_event_id AND NEW.object_key <=> OLD.object_key
+      AND NEW.storage_locator <=> OLD.storage_locator AND NEW.staging_id <=> OLD.staging_id
+      AND NEW.staging_locator <=> OLD.staging_locator AND NEW.size_bytes <=> OLD.size_bytes
+      AND NEW.content_sha256 <=> OLD.content_sha256
+  ) OR NOT EXISTS (
+    SELECT 1 FROM contract_signback_purge_operations operation
+    WHERE operation.rematch_event_id=OLD.rematch_event_id AND operation.sealed_at_utc IS NOT NULL
+  ) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='only a sealed signback file result can be recorded';
+  END IF;
+END$$
+DELIMITER ;
+
+DELIMITER $$
+CREATE TRIGGER `trg_signback_purge_file_delete` BEFORE DELETE ON `contract_signback_purge_files` FOR EACH ROW
+  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='signback purge files cannot be deleted'$$
+DELIMITER ;
+
+DELIMITER $$
+CREATE TRIGGER `trg_signback_archive_receipt_delete` BEFORE DELETE ON `contract_signing_command_receipts` FOR EACH ROW
+BEGIN
+  IF OLD.command_kind='archive_signed_contract' AND NOT COALESCE(
+    EXISTS (
+      SELECT 1 FROM contract_signback_purge_operations operation
+      WHERE operation.rematch_event_id=@contract_signback_purge_event AND operation.case_no=OLD.case_no
+        AND operation.connection_id=CONNECTION_ID() AND operation.sealed_at_utc IS NULL
+        AND operation.archive_receipt_id=OLD.id
+    ) OR
+    ((@registry_delete_key IS NOT NULL AND @registry_delete_case IS NOT NULL AND EXISTS(SELECT 1 FROM application_command_claims cmd WHERE cmd.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin) AND cmd.command_family='registry_delete/v1' AND cmd.aggregate_identity=(CONCAT('case:',CONVERT(@registry_delete_case USING utf8mb4)) COLLATE utf8mb4_bin)) AND NOT EXISTS(SELECT 1 FROM admin_command_receipts receipt WHERE receipt.command_family='registry_delete/v1' AND receipt.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin))) AND ((OLD.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci)))),
+    FALSE
+  ) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='original signback requires a confirmed rematch or registry deletion';
+  END IF;
+END$$
+DELIMITER ;
+
+DELIMITER $$
+CREATE TRIGGER `trg_signback_completion_outbox_delete` BEFORE DELETE ON `orders_domain_outbox` FOR EACH ROW
+BEGIN
+  IF OLD.intent_type='lifecycle_projection_changed' AND LEFT(OLD.intent_key,19)='contract-completed:' AND NOT COALESCE(
+    EXISTS (
+      SELECT 1 FROM contract_signback_purge_operations operation
+      WHERE operation.rematch_event_id=@contract_signback_purge_event AND operation.case_no=OLD.case_no
+        AND operation.connection_id=CONNECTION_ID() AND operation.sealed_at_utc IS NULL
+        AND operation.completion_outbox_id=OLD.id
+    ) OR
+    ((@registry_delete_key IS NOT NULL AND @registry_delete_case IS NOT NULL AND EXISTS(SELECT 1 FROM application_command_claims cmd WHERE cmd.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin) AND cmd.command_family='registry_delete/v1' AND cmd.aggregate_identity=(CONCAT('case:',CONVERT(@registry_delete_case USING utf8mb4)) COLLATE utf8mb4_bin)) AND NOT EXISTS(SELECT 1 FROM admin_command_receipts receipt WHERE receipt.command_family='registry_delete/v1' AND receipt.idempotency_key=(CONVERT(@registry_delete_key USING utf8mb4) COLLATE utf8mb4_bin))) AND ((OLD.`case_no`=(CONVERT(@registry_delete_case USING utf8mb4) COLLATE utf8mb4_unicode_ci)))),
+    FALSE
+  ) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='original signback requires a confirmed rematch or registry deletion';
+  END IF;
+END$$
+DELIMITER ;
+
+DELIMITER $$
+CREATE TRIGGER `trg_signback_archive_receipt_insert` BEFORE INSERT ON `contract_signing_command_receipts` FOR EACH ROW
+BEGIN
+  IF NEW.command_kind='archive_signed_contract' AND EXISTS (
+    SELECT 1 FROM contract_signback_purge_operations operation
+    WHERE operation.case_no=NEW.case_no AND operation.archive_receipt_key=NEW.idempotency_key
+      AND operation.sealed_at_utc IS NOT NULL
+  ) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='original archive was withdrawn by confirmed rematch';
+  END IF;
+END$$
+DELIMITER ;
+
 CREATE OR REPLACE VIEW `case_pricing_facts` AS select `o`.`case_no` AS `case_no`,1 AS `pricing_active`,(`e`.`id` is not null) AS `pricing_override_active`,coalesce(json_unquote(json_extract(`e`.`pricing_json`,'$.rule')),`i`.`rule_name`) AS `pricing_rule`,coalesce(json_unquote(json_extract(`e`.`pricing_json`,'$.subsidy_hours')),`i`.`subsidy_hours`) AS `pricing_subsidy_hours`,coalesce(json_unquote(json_extract(`e`.`pricing_json`,'$.client.covered')),`i`.`client_covered`) AS `pricing_client_covered`,coalesce(json_unquote(json_extract(`e`.`pricing_json`,'$.client.excess')),`i`.`client_excess`) AS `pricing_client_excess`,coalesce(json_unquote(json_extract(`e`.`pricing_json`,'$.payroll.covered')),`i`.`payroll_covered`) AS `pricing_payroll_covered`,coalesce(json_unquote(json_extract(`e`.`pricing_json`,'$.payroll.excess')),`i`.`payroll_excess`) AS `pricing_payroll_excess`,coalesce(json_unquote(json_extract(`e`.`pricing_json`,'$.payroll.covered')),json_unquote(json_extract(`p`.`policy_json`,'$.twins_payroll.covered'))) AS `pricing_twins_payroll_covered` from ((((`orders` `o` join `clients` `c` on((`c`.`id` = `o`.`client_id`))) left join `accounting_pricing_policies` `p` on((`p`.`id` = `o`.`pricing_policy_id`))) left join json_table(`p`.`policy_json`, '$.identities[*]' columns (`identity_name` varchar(100) character set utf8mb4 path '$.identity_name', `rule_name` varchar(20) character set utf8mb4 path '$.rule', `subsidy_hours` varchar(100) character set utf8mb4 path '$.subsidy_hours', `client_covered` varchar(30) character set utf8mb4 path '$.client.covered', `client_excess` varchar(30) character set utf8mb4 path '$.client.excess', `payroll_covered` varchar(30) character set utf8mb4 path '$.payroll.covered', `payroll_excess` varchar(30) character set utf8mb4 path '$.payroll.excess')) `i` on(((`i`.`identity_name` collate utf8mb4_unicode_ci) = ((case `c`.`identity_status` when '一般市民' then '補助市民' when '低收入戶' then '社福' when '中低收入戶' then '社福' else `c`.`identity_status` end) collate utf8mb4_unicode_ci)))) left join `case_pricing_events` `e` on(((`e`.`id` = `o`.`pricing_override_event_id`) and (`e`.`case_no` = `o`.`case_no`)))) where ((`o`.`pricing_policy_id` is not null) or (`o`.`pricing_override_event_id` is not null));
 
 CREATE OR REPLACE VIEW `v_order_details` AS select `o`.`case_no` AS `case_no`,`o`.`status` AS `order_status`,`o`.`lifecycle_version` AS `lifecycle_version`,`o`.`cancel_reason` AS `cancel_reason`,`o`.`line_group_id` AS `line_group_id`,`o`.`actual_start_date` AS `actual_start_date`,`o`.`actual_end_date` AS `actual_end_date`,`o`.`contract_identity` AS `contract_identity`,`c`.`id` AS `client_id`,`c`.`name` AS `client_name`,`c`.`phone` AS `client_phone`,`c`.`service_type` AS `service_mode`,`s`.`id` AS `staff_id`,`s`.`name` AS `staff_name`,`s`.`phone` AS `staff_phone`,`o`.`service_days` AS `service_days`,`o`.`service_hours_per_day` AS `service_hours_per_day`,`c`.`identity_status` AS `identity_status`,`o`.`floor_fee` AS `floor_fee`,`o`.`deposit_date` AS `deposit_date`,`o`.`start_date` AS `start_date`,`o`.`end_date` AS `end_date`,(`o`.`service_days` * `o`.`service_hours_per_day`) AS `total_hours`,(case when (`c`.`identity_status` = '一般市民') then 40 when (`c`.`identity_status` = '補助市民') then 120 else 0 end) AS `subsidy_hours`,greatest(0,((`o`.`service_days` * `o`.`service_hours_per_day`) - (case when (`c`.`identity_status` = '一般市民') then 40 when (`c`.`identity_status` = '補助市民') then 120 else 0 end))) AS `self_pay_hours`,(case when (`c`.`identity_status` = '非市民') then 350 else 300 end) AS `employer_unit_price`,(case when (`c`.`identity_status` = '補助市民') then 0 else 5 end) AS `deposit_days`,(((case when (`c`.`identity_status` = '補助市民') then 0 else 5 end) * (case when (`c`.`identity_status` = '非市民') then 350 else 300 end)) * `o`.`service_hours_per_day`) AS `deposit_amount`,((((case when (`c`.`identity_status` = '補助市民') then 0 else 5 end) * (case when (`c`.`identity_status` = '非市民') then 350 else 300 end)) * `o`.`service_hours_per_day`) + coalesce(`o`.`floor_fee`,0)) AS `initial_payment_payable`,(case when (`o`.`status` not in ('洽談中','訂單取消')) then `o`.`start_date` else NULL end) AS `first_payment_date`,(case when (`o`.`status` not in ('洽談中','訂單取消')) then greatest(0,(`o`.`service_days` - (case when (`c`.`identity_status` = '補助市民') then 0 else 5 end))) else NULL end) AS `remaining_days`,(case when (`o`.`status` not in ('洽談中','訂單取消')) then least(15,greatest(0,(`o`.`service_days` - (case when (`c`.`identity_status` = '補助市民') then 0 else 5 end)))) else NULL end) AS `first_payment_days`,(case when (`o`.`status` not in ('洽談中','訂單取消')) then ((least(15,greatest(0,(`o`.`service_days` - (case when (`c`.`identity_status` = '補助市民') then 0 else 5 end)))) * `o`.`service_hours_per_day`) * (case when (`c`.`identity_status` = '非市民') then 350 else 300 end)) else NULL end) AS `first_payment_amount`,(case when ((`o`.`status` not in ('洽談中','訂單取消')) and (((`o`.`service_days` - (case when (`c`.`identity_status` = '補助市民') then 0 else 5 end)) - 15) > 0)) then (`o`.`start_date` + interval 15 day) else NULL end) AS `second_payment_date`,(case when (`o`.`status` not in ('洽談中','訂單取消')) then greatest(0,((`o`.`service_days` - (case when (`c`.`identity_status` = '補助市民') then 0 else 5 end)) - 15)) else NULL end) AS `second_payment_days`,(case when (`o`.`status` not in ('洽談中','訂單取消')) then ((greatest(0,((`o`.`service_days` - (case when (`c`.`identity_status` = '補助市民') then 0 else 5 end)) - 15)) * `o`.`service_hours_per_day`) * (case when (`c`.`identity_status` = '非市民') then 350 else 300 end)) else NULL end) AS `second_payment_amount`,((((((case when (`c`.`identity_status` = '補助市民') then 0 else 5 end) * (case when (`c`.`identity_status` = '非市民') then 350 else 300 end)) * `o`.`service_hours_per_day`) + coalesce(`o`.`floor_fee`,0)) + coalesce((case when (`o`.`status` not in ('洽談中','訂單取消')) then ((least(15,greatest(0,(`o`.`service_days` - (case when (`c`.`identity_status` = '補助市民') then 0 else 5 end)))) * `o`.`service_hours_per_day`) * (case when (`c`.`identity_status` = '非市民') then 350 else 300 end)) else 0 end),0)) + coalesce((case when (`o`.`status` not in ('洽談中','訂單取消')) then ((greatest(0,((`o`.`service_days` - (case when (`c`.`identity_status` = '補助市民') then 0 else 5 end)) - 15)) * `o`.`service_hours_per_day`) * (case when (`c`.`identity_status` = '非市民') then 350 else 300 end)) else 0 end),0)) AS `total_employer_self_pay_payable`,`payroll_rate`.`hourly_rate_ntd` AS `service_unit_price`,(case when (`o`.`status` not in ('洽談中','訂單取消')) then ((`o`.`service_days` * `o`.`service_hours_per_day`) * `payroll_rate`.`hourly_rate_ntd`) else NULL end) AS `service_salary`,`o`.`staff_payment_due_date` AS `salary_payment_date_1`,(case when (`o`.`status` not in ('洽談中','訂單取消')) then ((case when (`c`.`identity_status` = '一般市民') then 40 when (`c`.`identity_status` = '補助市民') then 120 else 0 end) * `payroll_rate`.`hourly_rate_ntd`) else NULL end) AS `subsidy_salary`,(select max(cast(`claim_batch`.`submitted_at` as date)) from (`subsidy_claim_batch_items` `claim_item` join `subsidy_claim_batches` `claim_batch` on((`claim_batch`.`id` = `claim_item`.`batch_id`))) where ((`claim_item`.`case_no` = `o`.`case_no`) and (`claim_batch`.`submitted_at` is not null))) AS `govt_claim_date` from (((`orders` `o` join `clients` `c` on((`o`.`client_id` = `c`.`id`))) left join `staff` `s` on((`o`.`staff_id` = `s`.`id`))) left join `case_payroll_rate_policy_snapshots` `payroll_rate` on((`payroll_rate`.`case_no` = `o`.`case_no`)));
+
+DELIMITER $$
+CREATE TRIGGER `trg_signback_extra_file_insert` BEFORE INSERT ON `contract_signback_purge_extra_files` FOR EACH ROW
+BEGIN
+  IF NEW.state <> 'pending' OR NOT EXISTS (
+    SELECT 1 FROM contract_signback_purge_operations operation
+    WHERE operation.rematch_event_id=NEW.rematch_event_id AND operation.sealed_at_utc IS NULL
+      AND operation.connection_id=CONNECTION_ID()
+      AND (
+        (NEW.source_kind='legacy_return' AND EXISTS (
+          SELECT 1 FROM contract_document_versions document
+          JOIN media_assets asset ON asset.id=document.media_asset_id
+          WHERE document.id=NEW.source_document_id AND CAST(document.case_no AS BINARY)=CAST(operation.case_no AS BINARY)
+            AND document.document_role='signed_return'
+            AND asset.id=NEW.storage_object_id AND asset.category='contract' AND asset.storage_provider='local'
+            AND asset.owner_type='contract_signing' AND CAST(asset.owner_id AS BINARY)=CAST(operation.case_no AS BINARY)
+            AND NEW.file_id=CONCAT('legacy:',document.id)
+            AND CAST(NEW.object_key AS BINARY)=CAST(asset.storage_key AS BINARY)
+            AND CAST(NEW.storage_locator AS BINARY)=CAST(asset.storage_key AS BINARY)
+            AND NEW.size_bytes=asset.file_size AND CAST(NEW.content_sha256 AS BINARY)=CAST(asset.sha256 AS BINARY)
+            AND JSON_LENGTH(NEW.legacy_receipt_keys)=(
+              SELECT COUNT(*) FROM contract_signing_command_receipts receipt
+              LEFT JOIN contract_signing_events event ON event.id=receipt.signing_event_id
+                AND CAST(event.case_no AS BINARY)=CAST(operation.case_no AS BINARY) AND event.event_type='signed_received'
+              WHERE CAST(receipt.case_no AS BINARY)=CAST(operation.case_no AS BINARY)
+                AND (receipt.document_version_id=document.id OR event.document_version_id=document.id)
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM contract_signing_command_receipts receipt
+              LEFT JOIN contract_signing_events event ON event.id=receipt.signing_event_id
+                AND CAST(event.case_no AS BINARY)=CAST(operation.case_no AS BINARY) AND event.event_type='signed_received'
+              WHERE CAST(receipt.case_no AS BINARY)=CAST(operation.case_no AS BINARY)
+                AND (receipt.document_version_id=document.id OR event.document_version_id=document.id)
+                AND NOT JSON_CONTAINS(NEW.legacy_receipt_keys,JSON_QUOTE(receipt.idempotency_key))
+            )
+        ))
+        OR (NEW.source_kind='final_document' AND EXISTS (
+          SELECT 1 FROM contract_final_document_versions document
+          JOIN contract_external_signing_sessions session ON session.id=document.external_signing_session_id
+          JOIN controlled_file_objects obj ON obj.id=NEW.storage_object_id
+          JOIN controlled_file_staging_objects staging ON staging.id=obj.source_staging_id
+          WHERE document.id=NEW.source_document_id AND CAST(document.case_no AS BINARY)=CAST(operation.case_no AS BINARY)
+            AND CAST(session.active_case_key AS BINARY)=CAST(operation.case_no AS BINARY)
+            AND obj.owner_type='contract_signing' AND obj.purpose='final_signed_contract'
+            AND CAST(obj.subject_reference AS BINARY)=CAST(operation.case_no AS BINARY) AND CAST(obj.opaque_object_id AS BINARY)=CAST(NEW.file_id AS BINARY)
+            AND CAST(obj.object_key AS BINARY)=CAST(NEW.object_key AS BINARY)
+            AND CAST(obj.storage_locator AS BINARY)=CAST(NEW.storage_locator AS BINARY)
+            AND obj.size_bytes=NEW.size_bytes AND CAST(obj.content_sha256 AS BINARY)=CAST(NEW.content_sha256 AS BINARY)
+            AND CAST(staging.staging_id AS BINARY)=CAST(NEW.staging_id AS BINARY) AND CAST(staging.storage_locator AS BINARY)=CAST(NEW.staging_locator AS BINARY)
+            AND CAST(staging.owner_type AS BINARY)=CAST(obj.owner_type AS BINARY) AND CAST(staging.purpose AS BINARY)=CAST(obj.purpose AS BINARY) AND CAST(staging.subject_reference AS BINARY)=CAST(obj.subject_reference AS BINARY)
+            AND CAST(staging.object_key AS BINARY)=CAST(obj.object_key AS BINARY)
+            AND staging.size_bytes=obj.size_bytes AND CAST(staging.content_sha256 AS BINARY)=CAST(obj.content_sha256 AS BINARY)
+            AND (
+              (document.controlled_file_object_id=obj.id AND CAST(obj.object_key AS BINARY)=CAST('final-signed-contract' AS BINARY)
+                AND document.size_bytes=obj.size_bytes AND CAST(document.content_sha256 AS BINARY)=CAST(obj.content_sha256 AS BINARY))
+              OR EXISTS (
+                SELECT 1 FROM contract_external_signing_receipts receipt
+                JOIN JSON_TABLE(receipt.result_snapshot, '$.documents[*]' COLUMNS (
+                  member_file_id VARCHAR(64) PATH '$.controlled_file_id',
+                  member_scope VARCHAR(16) PATH '$.scope',
+                  member_segment BIGINT PATH '$.matching_segment_id',
+                  member_document BIGINT PATH '$.document_version_id'
+                )) receipt_member ON CAST(receipt_member.member_file_id AS BINARY)=CAST(obj.opaque_object_id AS BINARY)
+                WHERE receipt.final_document_version_id=document.id
+                  AND receipt.external_signing_session_id=session.id AND receipt.command_type='apply_final_signed_contract'
+                  AND CAST(JSON_UNQUOTE(JSON_EXTRACT(receipt.result_snapshot,'$.session_id')) AS BINARY)=CAST(session.external_signing_session_id AS BINARY)
+                  AND CAST(JSON_UNQUOTE(JSON_EXTRACT(receipt.result_snapshot,'$.document.case_no')) AS BINARY)=CAST(operation.case_no AS BINARY)
+                  AND CAST(JSON_UNQUOTE(JSON_EXTRACT(receipt.result_snapshot,'$.document.final_document_id')) AS BINARY)=CAST(document.final_document_id AS BINARY)
+                  AND receipt_member.member_document>0
+                  AND ((receipt_member.member_scope='client' AND receipt_member.member_segment IS NULL)
+                    OR (receipt_member.member_scope='staff' AND receipt_member.member_segment>0))
+                  AND CAST(obj.object_key AS BINARY)=CAST(CONCAT('signed-contract:',session.external_signing_session_id,':',
+                    IF(receipt_member.member_scope='client','client',CONCAT('staff:',receipt_member.member_segment)),
+                    ':v',receipt_member.member_document) AS BINARY)
+              )
+            )
+        ))
+      )
+  ) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='file must match an original signback source';
+  END IF;
+END$$
+DELIMITER ;
+
+DELIMITER $$
+CREATE TRIGGER `trg_signback_extra_file_update` BEFORE UPDATE ON `contract_signback_purge_extra_files` FOR EACH ROW
+BEGIN
+  IF OLD.state='removed' OR NEW.state='pending' OR NOT (
+    NEW.rematch_event_id <=> OLD.rematch_event_id AND NEW.source_kind <=> OLD.source_kind
+    AND NEW.source_document_id <=> OLD.source_document_id AND NEW.storage_object_id <=> OLD.storage_object_id
+    AND CAST(NEW.file_id AS BINARY) <=> CAST(OLD.file_id AS BINARY)
+    AND CAST(NEW.object_key AS BINARY) <=> CAST(OLD.object_key AS BINARY)
+    AND CAST(NEW.storage_locator AS BINARY) <=> CAST(OLD.storage_locator AS BINARY)
+    AND CAST(NEW.staging_id AS BINARY) <=> CAST(OLD.staging_id AS BINARY)
+    AND CAST(NEW.staging_locator AS BINARY) <=> CAST(OLD.staging_locator AS BINARY)
+    AND NEW.size_bytes <=> OLD.size_bytes AND CAST(NEW.content_sha256 AS BINARY) <=> CAST(OLD.content_sha256 AS BINARY)
+    AND NEW.legacy_receipt_keys <=> OLD.legacy_receipt_keys
+  ) OR NOT EXISTS (
+    SELECT 1 FROM contract_signback_purge_operations operation
+    WHERE operation.rematch_event_id=OLD.rematch_event_id AND operation.sealed_at_utc IS NOT NULL
+  ) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='only a sealed signback file result can be recorded';
+  END IF;
+END$$
+DELIMITER ;
+
+DELIMITER $$
+CREATE TRIGGER `trg_signback_extra_file_delete` BEFORE DELETE ON `contract_signback_purge_extra_files` FOR EACH ROW
+  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='signback purge files cannot be deleted'$$
+DELIMITER ;
+
+DELIMITER $$
+CREATE TRIGGER `trg_signback_extra_seal` BEFORE UPDATE ON `contract_signback_purge_operations` FOR EACH ROW
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM contract_signback_purge_extra_files file
+    JOIN contract_document_versions document ON document.id=file.source_document_id
+    WHERE file.rematch_event_id=OLD.rematch_event_id AND file.source_kind='legacy_return'
+  ) OR EXISTS (
+    SELECT 1 FROM contract_signback_purge_extra_files file
+    JOIN contract_final_document_versions document ON document.id=file.source_document_id
+    WHERE file.rematch_event_id=OLD.rematch_event_id AND file.source_kind='final_document'
+  ) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='original signback rows must be withdrawn before sealing';
+  END IF;
+END$$
+DELIMITER ;
+
+DELIMITER $$
+CREATE TRIGGER `trg_signback_extra_receipt_insert` BEFORE INSERT ON `contract_signing_command_receipts` FOR EACH ROW
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM contract_signback_purge_operations operation
+    JOIN contract_signback_purge_extra_files file ON file.rematch_event_id=operation.rematch_event_id
+    WHERE CAST(operation.case_no AS BINARY)=CAST(NEW.case_no AS BINARY) AND operation.sealed_at_utc IS NOT NULL AND file.source_kind='legacy_return'
+      AND JSON_CONTAINS(file.legacy_receipt_keys,JSON_QUOTE(NEW.idempotency_key))
+  ) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='original return was withdrawn by confirmed rematch';
+  END IF;
+END$$
+DELIMITER ;
 
 SET FOREIGN_KEY_CHECKS=1;

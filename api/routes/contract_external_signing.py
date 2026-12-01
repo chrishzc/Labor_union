@@ -52,6 +52,7 @@ from subsystems.contract_signing.final_document_workflow import (
     ApplyFinalSignedContractUpload,
     FinalDocumentWorkflowError,
     PreviewFinalSignedContractUpload,
+    SIGNED_ARCHIVE_SUPERSEDED,
     SignedArchiveResult,
     SignedContractDocumentUpload,
     signed_contract_intent,
@@ -820,10 +821,12 @@ def record_client_report(
 
 @router.get("/{case_no}/contract-external-signing/signed-archive")
 def query_signed_archive(
+    response: Response,
     case_no: str = ApiPath(pattern=_CASE),
     _: AdminPrincipal = Depends(require_persisted_admin),
     application: ContractExternalSigningApplication = Depends(_application),
 ):
+    response.headers["Cache-Control"] = "no-store"
     return _call(lambda: BaseResponse(data=application.final_documents.signed_archive_status(case_no)), "signed-archive")
 
 
@@ -853,6 +856,7 @@ def archive_signed_contract(
     client: UploadFile = File(),
     staff: list[UploadFile] = File(default_factory=list),
     staff_segment_ids: list[int] = Form(default_factory=list),
+    expected_rematch_event_id: int | None = Form(None, ge=1),
     idempotency_key: str = Header(alias="Idempotency-Key", pattern=_IDEMPOTENCY),
     correlation_id: str = Header(alias="X-Correlation-ID", pattern=_CORRELATION),
     principal: AdminPrincipal = Depends(require_persisted_admin),
@@ -875,6 +879,7 @@ def archive_signed_contract(
         result = application.final_documents.archive_signed_files(
             case_no, tuple(files), actor=admin_actor_context(principal),
             idempotency_key=IdempotencyKey(idempotency_key), correlation_id=CorrelationId(correlation_id),
+            expected_rematch_event_id=expected_rematch_event_id,
         )
         return BaseResponse(data=result)
 
@@ -1327,6 +1332,10 @@ def _call(action, correlation_id: str):
         raise typed_http_error(409, str(typed.category), typed.code, typed.message, correlation_id, retryable=typed.retryable) from error
     except (ExternalSigningTypedError, ExternalSigningRuleError, FinalDocumentWorkflowError, FullContractPreviewError) as error:
         category = getattr(error, "category", "conflict")
+        if isinstance(error, FinalDocumentWorkflowError) and error.code == SIGNED_ARCHIVE_SUPERSEDED:
+            gone = typed_http_error(410, category, error.code, "原簽回歸檔已因開始重配撤回。", correlation_id)
+            gone.headers = {"Cache-Control": "no-store"}
+            raise gone from error
         status = 404 if getattr(error, "not_found", False) or category == "not_found" else 409
         raise typed_http_error(status, category, str(getattr(error, "code", "external_signing_conflict")), str(error), correlation_id, retryable=getattr(error, "retryable", False)) from error
     except UnsignedContractPdfError as error:

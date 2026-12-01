@@ -12,7 +12,8 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
@@ -407,6 +408,19 @@ class FileSystemControlledFileStorage:
         expected_sha256: str,
         object_reference: str | None = None,
     ) -> ControlledFileStagingContent:
+        if object_reference is None or object_reference == staging_id:
+            return self.read_registered_staged(staging_id, expected_sha256=expected_sha256)
+        root = self._require_ready_root()
+        with self._lock_staging_mutation(root, staging_id):
+            return self._finalize_staged(staging_id, expected_sha256=expected_sha256, object_reference=object_reference)
+
+    def _finalize_staged(
+        self,
+        staging_id: str,
+        *,
+        expected_sha256: str,
+        object_reference: str | None = None,
+    ) -> ControlledFileStagingContent:
         """Verify an applied object and move it to its durable locator when supplied."""
 
         _validate_staging_id(staging_id)
@@ -435,6 +449,10 @@ class FileSystemControlledFileStorage:
         payload_path = object_directory / "payload.bin"
         try:
             metadata = _read_json(metadata_path)
+            if metadata.get("schema") == "controlled-file-purged-signback.v1":
+                raise ControlledFileStorageError(
+                    "controlled_file_signback_purged", "原簽回檔案已清除", retryable=False
+                )
             staged_result = _staging_result_from_metadata(metadata, replayed=False)
         except FileNotFoundError as error:
             raise ControlledFileStorageError(
@@ -550,6 +568,122 @@ class FileSystemControlledFileStorage:
             sha256_digest=staged.sha256_digest,
             expires_at=staged.expires_at,
         )
+
+    def purge_committed_signback(
+        self,
+        *,
+        staging_id: str,
+        storage_locator: str,
+        expected_size: int,
+        expected_sha256: str,
+    ) -> None:
+        """Consume the exact locators of an already committed signback purge item."""
+        root = self._require_ready_root()
+        with self._lock_staging_mutation(root, staging_id):
+            self._purge_committed_signback(root, staging_id, storage_locator, expected_size, expected_sha256)
+
+    @contextmanager
+    def _lock_staging_mutation(self, root: Path, staging_id: str) -> Iterator[None]:
+        directory = self._staging_object_directory(root, staging_id)
+        lock_path = directory / "mutation.lock"
+        if lock_path.is_symlink() or lock_path.is_junction():
+            raise ControlledFileStorageError(
+                "controlled_file_staging_locator_invalid", "staging 儲存邊界無效", retryable=False,
+            )
+        try:
+            stream = lock_path.open("a+b")
+        except OSError as error:
+            raise ControlledFileStorageError(
+                "controlled_file_staging_mutation_unavailable", "無法確認檔案移轉及清除狀態", retryable=True,
+            ) from error
+        with stream:
+            if os.name == "nt":
+                import msvcrt
+                stream.seek(0, os.SEEK_END)
+                if stream.tell() == 0:
+                    stream.write(b"\0")
+                    stream.flush()
+                stream.seek(0)
+                acquire = lambda: msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                release = lambda: msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                acquire = lambda: fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                release = lambda: fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            try:
+                acquire()
+            except OSError as error:
+                raise ControlledFileStorageError(
+                    "controlled_file_staging_mutation_busy", "檔案仍在移轉，請稍後接續", retryable=True,
+                ) from error
+            try:
+                yield
+            finally:
+                release()
+
+    def _purge_committed_signback(
+        self, root: Path, staging_id: str, storage_locator: str, expected_size: int, expected_sha256: str,
+    ) -> None:
+        if expected_size < 1 or not _is_sha256(expected_sha256):
+            raise ControlledFileStorageError(
+                "controlled_file_signback_purge_invalid", "原簽回檔案識別無效", retryable=False
+            )
+        root_before = root.stat()
+        object_directory = self._staging_object_directory(root, staging_id)
+        metadata_path = object_directory / "metadata.json"
+        staging_payload = object_directory / "payload.bin"
+        if any(path.is_symlink() or path.is_junction() for path in (metadata_path, staging_payload)):
+            raise ControlledFileStorageError(
+                "controlled_file_signback_purge_locator_invalid", "原簽回檔案儲存邊界無效", retryable=False
+            )
+        try:
+            metadata = _read_json(metadata_path)
+        except FileNotFoundError as error:
+            raise ControlledFileStorageError(
+                "controlled_file_signback_purge_metadata_unavailable", "無法確認原簽回檔案的儲存身分", retryable=True,
+            ) from error
+        if (
+            metadata.get("staging_id") != staging_id
+            or metadata.get("size_bytes") != expected_size
+            or metadata.get("sha256_digest") != expected_sha256
+            or metadata.get("finalized_object_reference") not in (None, storage_locator)
+        ):
+            raise ControlledFileStorageError(
+                "controlled_file_signback_purge_identity_changed", "原簽回檔案身分已變更", retryable=False
+            )
+        payloads = [staging_payload]
+        if storage_locator != staging_id:
+            reference = _validate_object_reference(storage_locator)
+            try:
+                payloads.append(self._resolve_target(root, reference))
+            except ControlledFileStorageError as error:
+                if error.code != "controlled_file_not_found":
+                    raise
+
+        verified: list[Path] = []
+        for payload in payloads:
+            try:
+                _, digest = _stream_hash_path(payload, expected_size)
+            except FileNotFoundError:
+                continue
+            if digest != expected_sha256:
+                raise ControlledFileStorageError(
+                    "controlled_file_signback_purge_identity_changed", "原簽回檔案內容已變更", retryable=False
+                )
+            verified.append(payload)
+        for payload in verified:
+            payload.unlink(missing_ok=True)
+        if not os.path.samestat(root_before, root.stat()) or _read_json(metadata_path) != metadata:
+            raise ControlledFileStorageError(
+                "controlled_file_signback_purge_mount_changed", "檔案儲存位置已變更，需要再次核對", retryable=True,
+            )
+        _write_json_replace(metadata_path, {
+            "schema": "controlled-file-purged-signback.v1",
+            "staging_id": staging_id,
+            "size_bytes": expected_size,
+            "sha256_digest": expected_sha256,
+            "finalized_object_reference": metadata.get("finalized_object_reference"),
+        })
 
     def cleanup_staged(
         self,
