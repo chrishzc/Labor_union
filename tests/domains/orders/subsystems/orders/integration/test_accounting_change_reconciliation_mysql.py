@@ -334,7 +334,7 @@ def test_early_service_end_replaces_bank_candidates_and_receives_original_source
 
 @pytest.mark.parametrize('connection', (10,), indirect=True)
 @pytest.mark.parametrize(('deposit_paid', 'partial_first_paid'), ((False, 0), (True, 0), (True, 3000)))
-def test_early_end_creates_refund_only_for_formally_received_surplus(connection, deposit_paid, partial_first_paid):
+def test_early_end_creates_refund_only_for_formally_received_surplus(connection, deposit_paid, partial_first_paid, monkeypatch):
     change_fee(connection, 1000, 'terms-before-shortening')
     original = {item['payment_stage']: item for item in receipt_application(connection).query(_CASE_NO)['obligations']}
     assert int(original['deposit']['amount_due_ntd']) == 17000
@@ -404,6 +404,23 @@ def test_early_end_creates_refund_only_for_formally_received_surplus(connection,
     with connection.cursor() as cursor:
         cursor.execute('SELECT actual_end_date,status FROM orders WHERE case_no=%s', (_CASE_NO,))
         assert cursor.fetchone() == {'actual_end_date': days[-1], 'status': '服務中'}
+
+    # The Terms Apply already projects the refund once the final shift is past.
+    # The separately committed lifecycle transition must not issue another one.
+    refund_snapshot = tuple(
+        (item.identity, item.remaining_ntd, item.actual_ntd)
+        for item in refunds
+    )
+    assert [(str(item.due_date), item.remaining_ntd) for item in refunds] == (
+        [('2026-11-15', 3000)] if partial_first_paid else []
+    )
+    _finish_service_via_durable_worker(connection, monkeypatch, days[-1])
+    finalized = workspace.query(_CASE_NO)
+    assert tuple(
+        (item.identity, item.remaining_ntd, item.actual_ntd)
+        for item in finalized.client_items if item.obligation_type == 'refund'
+    ) == refund_snapshot
+    assert cash_snapshot(connection) == cash
 
 
 @pytest.mark.parametrize('connection', (10,), indirect=True)
