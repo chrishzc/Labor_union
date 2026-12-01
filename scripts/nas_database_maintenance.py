@@ -301,15 +301,9 @@ def is_nas_maintenance_target(settings):
         return host != "localhost"
 
 
-def _windows_upgrade_app_environment(environment_file: Path) -> str:
-    app_environment = os.environ.get("APP_ENV", "").strip()
-    if not app_environment:
-        configured = dotenv_values(environment_file, encoding="utf-8").get("APP_ENV")
-        app_environment = (configured or "").strip()
-    app_environment = app_environment.lower() or "development"
-    require(app_environment in {"development", "production"},
-            "Windows 的 APP_ENV 必須設定為 development 或 production。")
-    return app_environment
+def _require_local_upgrade_target(settings):
+    require(not is_nas_maintenance_target(settings),
+            "安全升級只支援同一台 Windows 主機的 Docker MySQL，請確認 .env 的 DB_HOST 為本機位址。")
 
 
 def destination_ready(settings, *, writable=False, create=False):
@@ -834,48 +828,15 @@ def switch_runtime(settings, candidate, original_env_digest, directory):
 
 
 def upgrade(settings):
+    _require_local_upgrade_target(settings)
     print("正在核對資料庫版本，原資料庫不會被清空。", flush=True)
     from scripts import update_local_database as updater
 
-    has_tools = bool(resolve_client_tool("mysql") and resolve_client_tool("mysqldump"))
-    is_nas_target = is_nas_maintenance_target(settings)
-    is_windows_production = (
-        not is_nas_target and _windows_upgrade_app_environment(settings["environment_file"]) == "production"
-    )
-    uses_nas_compatibility = is_nas_target or (
-        not is_windows_production and settings["database"].startswith("lu_nas_")
-    )
-    use_candidate = is_windows_production or uses_nas_compatibility
-    if not use_candidate:
-        print("執行直連結構升級（Additive Migration）...", flush=True)
-        try:
-            result = updater.update_local_database(
-                environment_file=settings["environment_file"],
-                apply=True,
-                confirm_configured_database=True,
-            )
-        except updater.LocalDatabaseUpdateError as error:
-            if error.code != "replacement_required" and "replacement_required" not in str(error):
-                raise
-            print("此版本包含資料回填，改採安全副本驗證置換（Preserve-Data Replacement）升級...", flush=True)
-            result = updater.update_local_database(
-                environment_file=settings["environment_file"],
-                apply=True,
-                confirm_configured_database=True,
-                strategy="replacement",
-                allow_long_run=True,
-            )
-        if result.get("status") == "current":
-            print("資料庫結構已是最新版本，無需升級。")
-        else:
-            print(f"資料庫結構升級完成！套用版本：{result.get('release_id')}")
-        return None
-
-    require(has_tools, "安全升級需要 mysql 與 mysqldump。")
+    require(resolve_client_tool("mysql") and resolve_client_tool("mysqldump"),
+            "安全升級需要 mysql 與 mysqldump。")
     source = settings["database"]
     read = reader(settings)
-    if not is_nas_target:
-        updater.validate_local_source(read, source)
+    updater.validate_local_source(read, source)
     candidate = new_candidate("upgrade")
     write = writer(settings, candidate)
     for executable in ("mysql", "mysqldump"):
@@ -900,19 +861,18 @@ def upgrade(settings):
     plan = migration.build_plan(config, source, candidate,
                                 source_recovery_root=updater.DEFAULT_RECEIPT_ROOT)
     require(plan["status"] == "ready" and not plan["candidate_exists"], "升級預檢未通過，原資料庫不變。")
-    if not is_nas_target:
-        source_objects = plan["source_objects"]
-        faq_gate_required = (source_objects.get(migration._SHARED_LINE_FAQ_ARTIFACT) == "exact"
-                             and migration._shared_faq_selected())
-        if migration._candidate_schema_is_exact(source_objects) and (
-            not faq_gate_required or migration._read_shared_faq_gate(config, source)
-        ):
-            updater.require_current_database(updater.build_additive_preview(read, source, updater.DEFAULT_RECEIPT_ROOT))
-            print("資料庫結構已是最新版本，無需升級。", flush=True)
-            return None
-        for name, state in source_objects.items():
-            if not migration._candidate_schema_is_exact({name: state}):
-                print(f"待升級：{name}", flush=True)
+    source_objects = plan["source_objects"]
+    faq_gate_required = (source_objects.get(migration._SHARED_LINE_FAQ_ARTIFACT) == "exact"
+                         and migration._shared_faq_selected())
+    if migration._candidate_schema_is_exact(source_objects) and (
+        not faq_gate_required or migration._read_shared_faq_gate(config, source)
+    ):
+        updater.require_current_database(updater.build_additive_preview(read, source, updater.DEFAULT_RECEIPT_ROOT))
+        print("資料庫結構已是最新版本，無需升級。", flush=True)
+        return None
+    for name, state in source_objects.items():
+        if not migration._candidate_schema_is_exact({name: state}):
+            print(f"待升級：{name}", flush=True)
 
     if plan.get("source_recovery") is not None:
         print("已核對 1080 中斷紀錄，將在新副本完成升級，原資料庫保留。", flush=True)
@@ -938,16 +898,8 @@ def upgrade(settings):
     result = migration.verify_candidate(config, source, candidate, operation)
     require(result.get("status") == "verified", "副本驗證未通過，未切換資料庫。")
     require(not protect_account_receipts(write, candidate, apply=False), "副本含未保護的帳號收據，未切換資料庫。")
-    if not is_nas_target:
-        updater.require_current_database(updater.build_additive_preview(write, candidate, directory))
+    updater.require_current_database(updater.build_additive_preview(write, candidate, directory))
     prepare_runtime_access(settings, candidate)
-    if uses_nas_compatibility:
-        from infrastructure.mysql.nas_mutations import ensure_nas_procedures
-        candidate_connection = config.connect(candidate)
-        try:
-            ensure_nas_procedures(candidate_connection)
-        finally:
-            candidate_connection.close()
     # Reuse the canonical fresh-read/data-fingerprint/config switch guard.
     require(digest(settings["environment_file"]) == original_env_digest, "連線設定已改變，未切換資料庫。")
     migration.switch_environment(settings["environment_file"], source, candidate, operation,
@@ -1829,6 +1781,8 @@ def main(argv=None):
         require(not args.install_daily or args.mode == "backup", "只有備份腳本可以設定排程。")
         settings = load_settings(args.environment_file, args.settings_file)
         settings["scheduled_backup"] = args.mode == "backup" and args.scheduled
+        if args.mode == "upgrade":
+            _require_local_upgrade_target(settings)
         if args.mode == "protect-account-receipts":
             require_account_receipt_conversion_target(settings)
         if args.dry_run:
@@ -1841,7 +1795,7 @@ def main(argv=None):
             configure_daily_backup(args.time, environment_file=args.environment_file, settings_file=args.settings_file)
             print(f"已設定每日 {args.time} 備份。電腦須開機並登入 Windows。")
             return 0
-        print(f"NAS：{settings['host']}:{settings['port']}　資料庫：{settings['database']}")
+        print(f"MySQL：{settings['host']}:{settings['port']}　資料庫：{settings['database']}")
         if args.mode == "protect-account-receipts":
             database = settings["database"]
             count = protect_account_receipts(reader(settings), database, apply=False)

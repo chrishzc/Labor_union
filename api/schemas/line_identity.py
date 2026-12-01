@@ -277,6 +277,7 @@ class ProvisionalRegistrationResponse(BaseModel):
 class LineIdentityRuntimeConfigResponse(BaseModel):
     liff_id: str
     public_base_url: str | None = None
+    staff_schedule_liff_id: str | None = None
 
 
 class CanonicalLineReviewDecisionPreviewRequest(BaseModel):

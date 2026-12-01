@@ -9,6 +9,10 @@ from typing import Annotated
 
 from fastapi import Header
 
+from api.dependencies.contract_external_signing import _contract_archive_root, _controlled_file_storage_root
+from infrastructure.archive.contract_documents import FileSystemContractDocumentArchive
+from infrastructure.file.controlled_file_storage import FileSystemControlledFileStorage
+from infrastructure.file.storage_layout import StorageLayoutError
 from infrastructure.mysql.assignment_plan_repository import MySqlAssignmentPlanRepository
 from infrastructure.mysql.candidate_contact_pool_query_adapter import (
     MySqlCandidateContactPoolQueryAdapter,
@@ -43,6 +47,7 @@ from infrastructure.mysql.staff_matching_preference_repository import (
 )
 from infrastructure.mysql.staff_retirement_repository import MySqlStaffRetirementRepository
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+from infrastructure.runtime.file_transfer_settings import file_read_capacity
 from shared_kernel.clock import SystemBusinessClock
 
 from subsystems.scheduling.service_before_replacement_workflow import (
@@ -71,6 +76,20 @@ class ServiceBeforeReplacementApplication:
 
     def apply(self, command):
         return self.workflow.apply(command)
+
+
+def build_signback_purge_storage() -> FileSystemControlledFileStorage:
+    capacity = file_read_capacity()
+    return FileSystemControlledFileStorage(
+        _controlled_file_storage_root(), max_staging_bytes=capacity, max_read_bytes=capacity,
+    )
+
+
+def build_legacy_signback_archive() -> FileSystemContractDocumentArchive | None:
+    try:
+        return FileSystemContractDocumentArchive(_contract_archive_root())
+    except StorageLayoutError:
+        return None
 
 
 def get_service_before_replacement_application(

@@ -857,29 +857,42 @@ _READBACK_COLUMNS = (
     "o.logical_folder,o.version_number,o.content_sha256,o.content_type,o.size_bytes,"
     "o.created_at_utc AS applied_at_utc"
 )
-_READBACK_SELECT_SQL = "SELECT " + _READBACK_COLUMNS + " FROM controlled_file_objects o WHERE o.opaque_object_id=%s"
-_READBACK_LIST_SQL = "SELECT " + _READBACK_COLUMNS + " FROM controlled_file_objects o ORDER BY o.id DESC LIMIT 100"
+_NOT_SUPERSEDED_SQL = (
+    "NOT EXISTS (SELECT 1 FROM contract_signback_purge_files withdrawn "
+    "WHERE withdrawn.file_id=o.opaque_object_id COLLATE utf8mb4_unicode_ci) "
+    "AND NOT EXISTS (SELECT 1 FROM contract_signback_purge_extra_files withdrawn "
+    "WHERE withdrawn.source_kind='final_document' "
+    "AND withdrawn.file_id=o.opaque_object_id COLLATE utf8mb4_unicode_ci)"
+)
+_READBACK_SELECT_SQL = (
+    "SELECT " + _READBACK_COLUMNS + " FROM controlled_file_objects o WHERE o.opaque_object_id=%s AND "
+    + _NOT_SUPERSEDED_SQL
+)
+_READBACK_LIST_SQL = (
+    "SELECT " + _READBACK_COLUMNS + " FROM controlled_file_objects o WHERE "
+    + _NOT_SUPERSEDED_SQL + " ORDER BY o.id DESC LIMIT 100"
+)
 _CURRENT_READBACK_SELECT_SQL = (
     "SELECT " + _READBACK_COLUMNS + " FROM controlled_file_objects o "
     "WHERE o.owner_type=%s AND o.purpose=%s AND o.subject_reference=%s "
-    "AND o.object_key=%s ORDER BY o.version_number DESC LIMIT 1"
+    "AND o.object_key=%s AND " + _NOT_SUPERSEDED_SQL + " ORDER BY o.version_number DESC LIMIT 1"
 )
 _DOWNLOAD_SELECT_SQL = (
     "SELECT " + _READBACK_COLUMNS + ",s.staging_id FROM controlled_file_objects o "
     "JOIN controlled_file_staging_objects s ON s.id=o.source_staging_id "
-    "WHERE o.opaque_object_id=%s"
+    "WHERE o.opaque_object_id=%s AND " + _NOT_SUPERSEDED_SQL
 )
 _RECEIPT_SELECT_SQL = (
     "SELECT r.receipt_id,r.command_type,r.schema_version,r.command_fingerprint,r.result_snapshot,"
     + _READBACK_COLUMNS
     + " FROM controlled_file_apply_receipts r JOIN controlled_file_objects o "
-    "ON o.id=r.controlled_object_id WHERE r.idempotency_key=%s"
+    "ON o.id=r.controlled_object_id WHERE r.idempotency_key=%s AND " + _NOT_SUPERSEDED_SQL
 )
 _RECEIPT_ID_SELECT_SQL = (
     "SELECT r.receipt_id,r.command_type,r.schema_version,r.command_fingerprint,r.result_snapshot,"
     + _READBACK_COLUMNS
     + " FROM controlled_file_apply_receipts r JOIN controlled_file_objects o "
-    "ON o.id=r.controlled_object_id WHERE r.receipt_id=%s"
+    "ON o.id=r.controlled_object_id WHERE r.receipt_id=%s AND " + _NOT_SUPERSEDED_SQL
 )
 _RECEIPT_CONTEXT_SELECT_SQL = (
     "SELECT s.id AS staging_object_id,o.id AS controlled_object_id,o.created_by_actor AS actor_ref,"

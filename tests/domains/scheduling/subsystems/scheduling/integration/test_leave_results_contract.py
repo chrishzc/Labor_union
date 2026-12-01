@@ -86,3 +86,28 @@ def test_substitute_inquiry_lists_only_the_selected_nonconsecutive_dates():
     text=card['contents']['body']['contents'][1]['text']
     assert '服務日期：2027-01-05、2027-01-10' in text
     assert '～' not in text
+
+
+@pytest.mark.parametrize('row,expected_code,expected_status', [
+    ({'status': '訂單成立', 'service_data_locked': 0, 'has_formal_assignment': 0, 'has_any_formal_assignment': 0, 'has_matching_assignment': 1}, 'not_scheduled', None),
+    ({'status': '洽談中', 'service_data_locked': 0, 'has_formal_assignment': 0, 'has_any_formal_assignment': 0, 'has_matching_assignment': 1}, 'order_status', '洽談中'),
+    ({'status': '訂單成立', 'service_data_locked': 0, 'has_formal_assignment': 0, 'has_any_formal_assignment': 0, 'has_matching_assignment': 0}, 'not_assigned', None),
+    ({'status': '訂單成立', 'service_data_locked': 0, 'has_formal_assignment': 0, 'has_any_formal_assignment': 1, 'has_matching_assignment': 1}, 'not_assigned', None),
+])
+def test_selected_leave_case_distinguishes_not_scheduled_from_not_assigned(row, expected_code, expected_status):
+    from infrastructure.mysql.leave_result_repository import selected_leave_case
+
+    class FakeCursor:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def execute(self, *_args): pass
+        def fetchall(self): return []
+        def fetchone(self): return row
+
+    class FakeConnection:
+        def cursor(self): return FakeCursor()
+
+    cases, availability = selected_leave_case(FakeConnection(), 7, 'CASE-1')
+    assert cases == ()
+    assert availability.code == expected_code
+    assert availability.order_status == expected_status

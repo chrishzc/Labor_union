@@ -192,7 +192,8 @@ def test_permission_plan_is_read_only_and_refuses_foreign_existing_accounts():
     cursor = connection.cursor.return_value.__enter__.return_value
     cursor.fetchone.side_effect = [{"selected_database": database}, {"partial_revokes": 0}]
     tables = DELETE_TABLES | DEFINER_UPDATE_COLUMNS.keys() | {"staff", "orders", "scheduling_generations", "staff_matching_preference_profiles",
-        "staff_matching_preference_definitions", "admin_audit_log_archive", "application_command_claims", "admin_command_receipts"}
+        "staff_matching_preference_definitions", "admin_audit_log_archive", "application_command_claims", "admin_command_receipts",
+        "contract_signback_purge_operations", "contract_signback_purge_files"}
     results = [[{"name": table} for table in tables],
                [{"name": name} for name in ("application_payload", "application_version", "approved_by_actor", "approved_at_utc")],
                [], [], [], [{"name": account_names(database)["management"]}],
@@ -423,7 +424,7 @@ def test_permission_plan_accepts_only_exact_case_bodies_without_writes(body_kind
     cursor.fetchone.side_effect = [{"selected_database": "lu_test_nas"}, {"partial_revokes": 0}]
     tables = DELETE_TABLES | DEFINER_UPDATE_COLUMNS.keys() | {"staff", "orders", "order_lifecycle_control_state", "scheduling_generations",
         "staff_matching_preference_profiles", "staff_matching_preference_definitions", "admin_audit_log_archive",
-        "application_command_claims", "admin_command_receipts"}
+        "application_command_claims", "admin_command_receipts", "contract_signback_purge_operations", "contract_signback_purge_files"}
     body = _deployed_predecessor_body() if body_kind == "predecessor" else None
     if body_kind == "deployed":
         body = _published_unsigned_predecessor_body()

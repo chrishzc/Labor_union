@@ -160,6 +160,14 @@ class CustomerConfirmationInformationPreviewView(_ClosedModel):
     line_sections: list[CandidateInformationSectionView] = Field(min_length=1, max_length=4)
 
 
+class CustomerConfirmationInstallmentPreviewView(_ClosedModel):
+    deposit_amount_ntd: int = Field(ge=0)
+    first_payment_amount_ntd: int = Field(ge=0)
+    second_payment_amount_ntd: int = Field(ge=0)
+    floor_fee_ntd: int = Field(ge=0)
+    total_amount_ntd: int = Field(ge=0)
+
+
 class CustomerConfirmationWeeklyServicePreviewView(_ClosedModel):
     staff_id: PositiveInt | None = None
     serial_number: PositiveInt
@@ -169,6 +177,7 @@ class CustomerConfirmationWeeklyServicePreviewView(_ClosedModel):
     service_hours_per_day: float = Field(gt=0, le=24, multiple_of=0.5)
     weekly_work_days: int = Field(ge=0, le=7)
     weekly_hours: float = Field(ge=0, multiple_of=0.5)
+    special_leave_text: str = Field(default="", max_length=1000)
 
 
 class CustomerConfirmationPreviewView(_ClosedModel):
@@ -181,6 +190,8 @@ class CustomerConfirmationPreviewView(_ClosedModel):
     weekly_service_row_count: int = Field(ge=0)
     service_period_start: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     service_period_end: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    estimated_installments: CustomerConfirmationInstallmentPreviewView | None = None
+    special_leave_reminders: list[str] = Field(default_factory=list, max_length=366)
     order_information_1: list[CustomerConfirmationInformationPreviewView]
     order_information_2: list[CustomerConfirmationInformationPreviewView]
     weekly_service_rows: list[CustomerConfirmationWeeklyServicePreviewView]

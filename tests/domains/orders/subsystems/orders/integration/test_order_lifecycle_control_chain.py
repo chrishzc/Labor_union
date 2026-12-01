@@ -155,3 +155,28 @@ def test_ordinary_reconfirmation_clear_still_requires_active_control():
         apply_order_lifecycle_control_command(cursor, _envelope(cursor), command)
 
     assert not any(sql.startswith("UPDATE order_lifecycle_control_state") for sql, _ in cursor.executions)
+
+
+def test_lock_envelope_normalizes_mysql_collation_control_state_order():
+    state_late_ascii = {
+        "control_type": "cancellation", "control_key": "order_cancelled",
+        "scope": "order", "state": "active", "current_event_id": 12,
+        "release_policy": None, "expires_at_utc": None, "confirmed_start_date": None,
+        "deposit_settlement_identity_hash": None,
+        "reason": "lock", "changed_by": "admin",
+    }
+    state_early_ascii = {
+        "control_type": "actual_start_reconfirmation", "control_key": "actual_start_reconfirmation",
+        "scope": "enter_service", "state": "cleared", "current_event_id": 11,
+        "release_policy": None, "expires_at_utc": None, "confirmed_start_date": _ORIGINAL_START,
+        "deposit_settlement_identity_hash": hashlib.sha256(_SETTLEMENT.encode()).hexdigest(),
+        "reason": "opening confirmed", "changed_by": "admin",
+    }
+    cursor = _Cursor([_order(), [state_late_ascii, state_early_ascii], None, None])
+
+    envelope = _envelope(cursor)
+
+    assert [(row["control_type"], row["control_key"]) for row in envelope.control_states] == [
+        ("actual_start_reconfirmation", "actual_start_reconfirmation"),
+        ("cancellation", "order_cancelled"),
+    ]

@@ -11,6 +11,7 @@
 不得修改 source root facts或繞過非schema data-effect。
 
 ## Implementation
+- 服務前換人簽回清除：`db/schema_parts/1090_contract_signback_existing_sources.sql` 接續 `1089`，為工作簿簽回及正式定稿安裝同案清除佇列與守衛。發行清單與精確描述位於 `db/migration_releases/labor_union_2026_12_01_contract_signback_existing_sources_v1*.json`。升級時只檢查及調整結構，舊簽回的查詢與刪除由個案確認及清除工作承接。
 - `db/schema_parts/1084_staff_payable_projection_zero.sql` 由 `db/migration_releases/labor_union_2026_11_24_staff_payable_projection_zero_v1.json` 及同名 descriptors 登錄。Fresh 與保留資料升級共用有效應付可為 0 元的金額 CHECK。驗證舊、新 CHECK 時同時核對既有投影表結構與狀態 CHECK。升級不改寫出款、核銷或既有投影列。Contract 位於 `tests/domains/global/subsystems/migration/modules/preserved-database-upgrade/contract/test_staff_payable_projection_zero_schema.py`。
 - `db/schema_parts/1082_service_date_adjustments.sql` — 逐日時數、事前人員及復原回執的共用 fresh／preserve artifact。
 - Schema predecessor `db/schema_parts/1081_order_established_unserved_status.sql` is a shared fresh/preserve artifact. The release manifest `db/migration_releases/labor_union_2026_11_23_order_established_unserved_v1.json` and its descriptors register the artifact.
@@ -204,7 +205,7 @@ flowchart TD
 
 - [Windows 管理器四種走法與前置檢查](../../local-runtime/modules/runtime-supervision.md#windows-管理器的資料庫維護入口) 由 Local Runtime 記載；本模組從 `scripts.nas_database_maintenance` 對應 mode 接手。
 - `scripts/launchers/initialize_nas_schema.bat` 名稱仍含初始化，但直接呼叫 `scripts.nas_database_maintenance upgrade` 並轉送參數，不經 Windows 管理器，也不走 fresh/reset。備份與備份復原用不同 mode。
-- 升級由維護協調器選路；不能從管理器包裝方式推定採原庫直連或副本升級。待套用的來源遷移不要求原庫直連資格；本機副本仍須通過啟動版本檢查。遠端、loopback 測試及中斷恢復的行為以 [單機資料庫維護規格 §5](../../../../../requirements/10A_單機Docker_MySQL_Fresh初始化與維護復原規格.md#windows-database-maintenance) 為準。後續驗證由本頁 [Verification](#verification) 的 Windows 維護測試定位。
+- `scripts.nas_database_maintenance upgrade` 只接受同機 loopback MySQL，統一調用保留資料的副本升級。來源唯讀，副本通過正常啟動使用的現行版本檢查後，核對原帳號連線與副本權限，再執行切換。維護契約見 [單機資料庫維護規格 §5](../../../../../requirements/10A_單機Docker_MySQL_Fresh初始化與維護復原規格.md#windows-database-maintenance)，驗證入口見 [Verification](#verification)。
 
 ## Contracts
 

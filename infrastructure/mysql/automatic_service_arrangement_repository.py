@@ -17,6 +17,13 @@ from subsystems.scheduling.automatic_service_arrangement import AutomaticArrange
 from subsystems.scheduling.holiday_calendar_query import HolidayCalendarUnavailable
 
 
+_CURRENT_ROUND_RECOMMENDATION_SQL = (
+    "p.id>COALESCE((SELECT CAST(JSON_UNQUOTE(JSON_EXTRACT(rematch.facts_snapshot,'$.matching_plan_id_floor')) AS UNSIGNED) "
+    "FROM order_lifecycle_state_events rematch WHERE rematch.case_no=p.case_no "
+    "AND rematch.trigger_event='service_before_rematch_started' ORDER BY rematch.id DESC LIMIT 1),0)"
+)
+
+
 @dataclass(frozen=True, slots=True)
 class OriginalArrangementSegment:
     staff_id: int
@@ -65,8 +72,9 @@ def read_original_first_schedule(
     if not first_schedule_deposit_satisfied(cursor, order, lock=lock):
         return AutomaticArrangementProposal(case_no, expected_plan_id or 0, 0, False, 0, None)
     suffix = ' FOR UPDATE' if lock else ''
-    cursor.execute("SELECT id,version FROM caregiver_matching_plans WHERE case_no=%s "
-                   "AND is_active=1 AND status IN ('proposed','accepted')" + suffix, (case_no,))
+    cursor.execute("SELECT p.id,p.version FROM caregiver_matching_plans p WHERE p.case_no=%s "
+                   "AND p.is_active=1 AND p.status IN ('proposed','accepted') AND "
+                   + _CURRENT_ROUND_RECOMMENDATION_SQL + suffix, (case_no,))
     plans = cursor.fetchall()
     if len(plans) != 1 or (expected_plan_id is not None and int(plans[0]['id']) != expected_plan_id):
         raise ValueError('automatic_first_schedule_staffing_source_invalid')
@@ -155,7 +163,7 @@ class MySqlAutomaticServiceArrangementSource:
             cursor.execute(
                 "SELECT o.case_no,COALESCE(MAX(p.id),0) AS plan_id FROM orders o "
                 "LEFT JOIN caregiver_matching_plans p ON p.case_no=o.case_no AND p.is_active=1 "
-                "AND p.status IN ('proposed','accepted') WHERE o.case_no>%s "
+                "AND p.status IN ('proposed','accepted') AND " + _CURRENT_ROUND_RECOMMENDATION_SQL + " WHERE o.case_no>%s "
                 "AND o.status IN ('洽談中','訂單成立') "
                 "AND NOT EXISTS (SELECT 1 FROM order_service_data_locks lock_row WHERE lock_row.case_no=o.case_no) "
                 "AND NOT EXISTS (SELECT 1 FROM scheduling_aggregates a JOIN staff_schedule schedule "

@@ -47,12 +47,28 @@ def test_deposit_can_establish_order_before_customer_contract_is_completed():
     assert status is OrderLifecycleStatus.ESTABLISHED
 
 
-def test_uncompleted_customer_contract_blocks_entering_service_after_deposit():
+def test_established_order_enters_service_on_start_day_even_before_contract_is_completed():
     status = _lifecycle_status(
         _facts(contract_completed=False, actual_start_date=date(2026, 8, 9)),
         _settlement(),
         completion_reached=False,
         evaluation_at=datetime(2026, 8, 10, tzinfo=timezone.utc),
+    )
+
+    assert status is OrderLifecycleStatus.IN_SERVICE
+
+
+def test_established_order_without_formal_schedule_stays_established_on_start_day():
+    status = _lifecycle_status(
+        _facts(
+            contract_completed=True,
+            actual_start_date=date(2026, 8, 9),
+            current_status=OrderLifecycleStatus.ESTABLISHED,
+        ),
+        _settlement(),
+        completion_reached=False,
+        evaluation_at=datetime(2026, 8, 10, tzinfo=timezone.utc),
+        has_formal_schedule=False,
     )
 
     assert status is OrderLifecycleStatus.ESTABLISHED

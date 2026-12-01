@@ -57,6 +57,7 @@ from subsystems.scheduling.matching_notification_contracts import (
     ApplyManualCustomerProfilesCommand,
     CustomerConfirmationPreview,
     CustomerConfirmationInformationPreview,
+    CustomerConfirmationInstallmentPreview,
     CustomerConfirmationWebProfilePreview,
     CustomerConfirmationWeeklyServicePreview,
     ManualCustomerProfilesPreview,
@@ -192,6 +193,7 @@ class MatchingNotificationApplication:
                     service_hours_per_day=float(item["service_hours_per_day"]),
                     weekly_work_days=int(item["weekly_work_days"]),
                     weekly_hours=float(item["weekly_hours"]),
+                    special_leave_text=str(item.get("special_leave_text") or ""),
                 )
                 for item in raw["weekly_service_rows"]
             ),
@@ -199,6 +201,12 @@ class MatchingNotificationApplication:
             blockers=tuple(dict.fromkeys(blockers)),
             service_period_start=raw.get("service_period_start"),
             service_period_end=raw.get("service_period_end"),
+            estimated_installments=_customer_installment_preview(
+                raw.get("estimated_installments")
+            ),
+            special_leave_reminders=tuple(
+                str(item) for item in raw.get("special_leave_reminders", ())
+            ),
         )
 
     def request_caregiver_information(
@@ -675,6 +683,18 @@ def _legacy_information_two(items: Sequence[Mapping[str, Any]]) -> tuple[dict[st
             "rows": tuple(row for row in section["rows"] if row[0] != INGREDIENT_PURCHASE_SURVEY_FIELD),
         } for section in item["line_sections"]),
     } for item in items)
+
+
+def _customer_installment_preview(value) -> CustomerConfirmationInstallmentPreview | None:
+    if not isinstance(value, Mapping):
+        return None
+    return CustomerConfirmationInstallmentPreview(
+        deposit_amount_ntd=int(value["deposit_amount_ntd"]),
+        first_payment_amount_ntd=int(value["first_payment_amount_ntd"]),
+        second_payment_amount_ntd=int(value["second_payment_amount_ntd"]),
+        floor_fee_ntd=int(value["floor_fee_ntd"]),
+        total_amount_ntd=int(value["total_amount_ntd"]),
+    )
 
 
 def _customer_information_preview(items) -> tuple[CustomerConfirmationInformationPreview, ...]:

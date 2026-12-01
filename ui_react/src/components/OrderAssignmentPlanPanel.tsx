@@ -4,7 +4,6 @@ import { ordersQueryClient } from '../api/orders/order_query_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { waitingDepositLockClient, type ActiveWaitingDepositPlan } from '../api/scheduling/waiting_deposit_lock_client';
 import { MatchingScheduleAndAssignmentActions } from './MatchingScheduleAndAssignmentActions';
-import { ServiceBeforeReplacementActions } from './ServiceBeforeReplacementActions';
 import { createStaffDirectoryClient } from '../api/staff_directory/staff_directory_client';
 import { staffDisplayLabel } from '../adapters/staff/staff_directory_adapter';
 
@@ -12,7 +11,6 @@ interface OrderAssignmentPlanPanelProps {
   caseNo: string;
   revision?: number;
   onObserved?: () => void;
-  onOpenReplacement?: () => void;
   contractReady?: boolean;
   depositReady?: boolean;
   onOpenDates?: () => void;
@@ -35,9 +33,8 @@ function errorMessage(error: unknown): string {
     : '正式指派與排班資料讀取失敗';
 }
 
-export const OrderAssignmentPlanPanel: FC<OrderAssignmentPlanPanelProps> = ({ caseNo, onObserved, onOpenReplacement, revision, historicalBinding = false, historicalArrangementPending = false, showScheduleActions = true, onEditStateChange, contractReady, depositReady, onOpenDates, onOpenRecommendation }) => {
+export const OrderAssignmentPlanPanel: FC<OrderAssignmentPlanPanelProps> = ({ caseNo, onObserved, revision, historicalBinding = false, historicalArrangementPending = false, showScheduleActions = true, onEditStateChange, contractReady, depositReady, onOpenDates, onOpenRecommendation }) => {
   const [state, setState] = useState<ReadState>({ status: 'idle' });
-  const [replacementOpen, setReplacementOpen] = useState(false);
   const [names, setNames] = useState<Record<number, string>>({});
   useEffect(() => {
     if (state.status !== 'ready') return;
@@ -98,26 +95,6 @@ export const OrderAssignmentPlanPanel: FC<OrderAssignmentPlanPanelProps> = ({ ca
       >
         重新讀取服務安排
       </button>}
-
-      {!onEditStateChange && <button
-        type="button"
-        className="order-v2-open-drawer"
-        aria-expanded={onOpenReplacement ? undefined : replacementOpen}
-        onClick={() => onOpenReplacement ? onOpenReplacement() : setReplacementOpen((current) => !current)}
-      >
-        {replacementOpen ? '收合服務前更換月嫂' : '服務前更換月嫂'}
-      </button>
-
-      }
-      {!onEditStateChange && !onOpenReplacement && replacementOpen && (
-        <ServiceBeforeReplacementActions
-          caseNo={caseNo}
-          onCommitted={() => load(true)}
-          onSubstitutionReferral={() => {
-            window.location.hash = `#order-workbench-v2?case=${encodeURIComponent(caseNo)}&work=service&staffing=upcoming`;
-          }}
-        />
-      )}
 
       {state.status === 'error' && <p role="alert">{state.message}</p>}
 

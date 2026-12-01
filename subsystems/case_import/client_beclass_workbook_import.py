@@ -58,10 +58,12 @@ class ClientBeClassCaseCandidate:
     created_at: str | None
     start_date: str | None
     full_identity_match: bool = True
+    manual_non_citizen_first_workbook: bool = False
 
     def as_view(self) -> dict[str, object]:
         fields = asdict(self)
         del fields["full_identity_match"]
+        del fields["manual_non_citizen_first_workbook"]
         return fields
 
 
@@ -448,7 +450,7 @@ class ClientBeClassWorkbookImportService:
             )
             if root_id is None:
                 return False
-            locked_case_no = self._reconcile_cooking(case.case_no)
+            locked_case_no = None if case.manual_non_citizen_first_workbook else self._reconcile_cooking(case.case_no)
             review_identity = self._record_field_warnings(
                 workbook, row_number, row, payload, case_no=case.case_no,
                 locked_case_no=locked_case_no,
@@ -594,7 +596,8 @@ class ClientBeClassWorkbookImportService:
                 self._repository.save_row_receipt(source_identity, fingerprint, None, outcome, review_identity, actor)
                 unit_of_work.commit()
                 return outcome
-            locked_case_no = self._reconcile_cooking(case_no)
+            case = availability.candidates[0]
+            locked_case_no = None if case.manual_non_citizen_first_workbook else self._reconcile_cooking(case_no)
             review_identity = self._record_field_warnings(
                 workbook, row_number, row, payload, case_no=case_no,
                 locked_case_no=locked_case_no,

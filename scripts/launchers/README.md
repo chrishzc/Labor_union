@@ -13,7 +13,7 @@ Windows 日常啟停／更新／搬機改用專案根目錄的 `Windows管理.ba
 | `start_local_development.bat` | Windows 本機入口。通過 DB current gate 後，由 `supervise_local_runtime.ps1` 啟動 FastAPI 8000、React/Vite 5173、runtime monitor、durable job worker 與 incident worker。 |
 | `start_local_development.sh` | macOS／Linux 本機入口；服務邊界同 Windows。 |
 | `backup_nas_database.bat` | 手動備份或設定每日 18:00 的 NAS SQL 備份。 |
-| `initialize_nas_schema.bat` | NAS 安全升級：先備份，在新庫升級並驗證後切換，不清空原庫。 |
+| `initialize_nas_schema.bat` | 本機 Docker MySQL 安全升級。備份來源，升級並驗證副本後才切換。 |
 | `restore_nas_database.bat` | 選擇成功備份，驗證後復原至原本庫名，完成後清除本次暫存資料。 |
 | `initialize_nas_schema.sh` | 技術人員的空庫 fresh 初始化，與 Windows 日常維護入口分開。 |
 | `supervise_local_runtime.ps1` | Windows owned-process supervisor；負責 readiness、存活檢查與 scoped cleanup。 |
@@ -106,7 +106,7 @@ Smoke test 只建立本次 owned 的 FastAPI＋React process，執行 GET-only r
 | 需要做的事 | 雙擊腳本 | 操作方式 |
 |---|---|---|
 | 保存資料 | `backup_nas_database.bat` | 選「立即備份」或「設定每日備份」。 |
-| 更新資料庫 | `initialize_nas_schema.bat` | 已改為安全升級；先停止工會系統，依中文提示確認。沒有清空重建選項。 |
+| 更新資料庫 | `initialize_nas_schema.bat` | 先停止工會系統，再執行本機保留資料升級。與 Windows 選項 7 共用同一升級流程。 |
 | 從備份復原 | `restore_nas_database.bat` | 先停止工會系統並選擇備份；依同名復原流程驗證、替換及清理。 |
 
 每日備份預設 **18:00（Windows 當地時間）**。現場在「稽核與系統 → 資料庫備份」修改時間、查看最近成功備份及失敗提示；第一次按「啟用每日備份」才建立排程。

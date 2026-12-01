@@ -117,6 +117,7 @@ def _assignment_resolution(command, assignment_ids):
         return AssignmentIdentityResolution(assignment_ids)
     if command.command_family not in {
         "orders_cancellation_rebuild",
+        "orders_service_before_rematch",
         "orders_terms_rebuild",
         "orders_historical_precision_restart",
     }:

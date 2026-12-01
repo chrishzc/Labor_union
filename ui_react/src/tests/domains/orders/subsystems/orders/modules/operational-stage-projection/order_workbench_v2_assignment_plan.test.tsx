@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { OrderAssignmentPlanPanel } from '../../../../../../../components/OrderAssignmentPlanPanel';
 import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
@@ -26,24 +26,6 @@ vi.mock('../../../../../../../api/scheduling/waiting_deposit_lock_client', () =>
 vi.mock('../../../../../../../components/MatchingScheduleAndAssignmentActions', () => ({
   MatchingScheduleAndAssignmentActions: ({ planId, officialServiceDates }: { planId: number; officialServiceDates: string[] }) => (
     <section aria-label="mock 日期表確認與排班">matching plan {planId}<p>{officialServiceDates.join('、')}</p></section>
-  ),
-}));
-
-vi.mock('../../../../../../../components/ServiceBeforeReplacementActions', () => ({
-  ServiceBeforeReplacementActions: ({
-    caseNo,
-    onCommitted,
-    onSubstitutionReferral,
-  }: {
-    caseNo: string;
-    onCommitted?: () => Promise<void> | void;
-    onSubstitutionReferral?: () => Promise<void> | void;
-  }) => (
-    <section aria-label="mock 服務前換人 workflow">
-      <span>replacement case {caseNo}</span>
-      <button type="button" onClick={() => void onCommitted?.()}>模擬換人完成</button>
-      <button type="button" onClick={() => void onSubstitutionReferral?.()}>模擬請假代班</button>
-    </section>
   ),
 }));
 
@@ -97,7 +79,6 @@ describe('正式指派自動回讀與排班明細', () => {
       planId: 51, status: 'accepted', activeLockId: 61, planVersion: 4,
       segments: [{ segmentId: 71, sequence: 1, staffId: 8891, assignedStartDate: '2026-09-10', assignedEndDate: '2026-09-13' }],
     });
-    window.location.hash = '';
   });
 
   it('無有效媒合方案時仍顯示正式指派回讀，而不是資源錯誤', async () => {
@@ -133,24 +114,5 @@ describe('正式指派自動回讀與排班明細', () => {
       expect(mocks.queryStaff).toHaveBeenCalledWith({ staffId: 8891 }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
       expect(mocks.queryStaff).toHaveBeenCalledWith({ staffId: 8892 }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
     });
-  });
-
-  it('只有明確點擊服務前更換月嫂後才展開既有 workflow，完成後重新讀取正式指派', async () => {
-    mocks.getAssignmentPlan.mockResolvedValue(assignmentPlan());
-
-    render(<OrderAssignmentPlanPanel caseNo="CASE-ASSIGNMENT-PLAN" />);
-
-    expect(screen.queryByLabelText('mock 服務前換人 workflow')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '服務前更換月嫂' }));
-
-    expect(screen.getByLabelText('mock 服務前換人 workflow')).toBeInTheDocument();
-    expect(screen.getByText('replacement case CASE-ASSIGNMENT-PLAN')).toBeInTheDocument();
-
-    await waitFor(() => expect(mocks.getAssignmentPlan).toHaveBeenCalledTimes(1));
-    fireEvent.click(screen.getByRole('button', { name: '模擬換人完成' }));
-    await waitFor(() => expect(mocks.getAssignmentPlan).toHaveBeenCalledTimes(2));
-
-    fireEvent.click(screen.getByRole('button', { name: '模擬請假代班' }));
-    expect(window.location.hash).toBe('#order-workbench-v2?case=CASE-ASSIGNMENT-PLAN&work=service&staffing=upcoming');
   });
 });

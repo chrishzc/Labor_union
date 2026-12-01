@@ -101,7 +101,7 @@ export const LINE_MESSAGE_FLOWS: readonly FlowJourneyDefinition[] = [
       { id: 'service-schedule', title: '服務排程', delivery: ['reply'], ids: ['helper-schedule-unconfirmed', 'service-start-result'], summary: '以 7 欄排班日曆卡片呈現多月嫂區段與固定排休日。未開工時提示預期排程或先確認開工日，開工後供雙方查看已服務天數、剩餘天數與排休日。' },
       { id: 'mutual-postponement', title: '雙方合意延期', delivery: ['reply'], ids: ['helper-postponement-card', 'helper-postponement-completed'], summary: '本案月嫂在 LIFF 選擇原服務日及補班日。客戶同意時重查檔期，無衝突才更新排班。遇到衝突時保留原班表，群組回覆原因，可重新協調日期或聯繫工會。' },
       { id: 'staff-assistance', title: '案件群組留言', internal: true, summary: '需要工會協助時，由月嫂或客戶在原案件群組留言。' },
-      { id: 'group-guidelines', title: '客戶常見疑問', delivery: ['reply'], ids: ['helper-guidelines-card', 'helper-faq-ingredients', 'helper-faq-hours', 'helper-faq-subsidy'], summary: '宣導排程修改須事前合意、配合政府補助不提前解約、請假採合意延期補班；內建常見客戶疑問（食材採買、服務時段、補助撥款），月嫂可一鍵由系統 Reply 代發工會標準回答。支援於後台調整卡片文案、問題選項與標準回答。' },
+      { id: 'group-guidelines', title: '客戶常見疑問', internal: true, summary: '共用「LINE 常見問答」題庫與分類版面；月嫂在案件群組小幫手點選「客戶常見疑問」，即以 Reply 回覆已發布的分類選單與標準回答（0 Push 額度）。' },
     ] },
     { title: '持續服務與異動', nodes: [
       { id: 'first-overdue', title: '第一期款逾期－私訊補寄與人工提醒', delivery: ['automatic', 'manual'], ids: ['payment-overdue-first'], summary: '逾期且距原提醒滿 24 小時、客戶未回覆時自動私訊補寄一次；後續人工提醒也走客戶私訊。' },

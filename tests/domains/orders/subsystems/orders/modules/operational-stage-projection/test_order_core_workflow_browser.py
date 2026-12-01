@@ -17,6 +17,8 @@ _CASE_PATH = f"/api/v1/orders/{_CASE_NO}"
 _PLAN_PATH = f"{_CASE_PATH}/matching-plans"
 _ACTIVE_PATH = f"{_PLAN_PATH}/active"
 _RETRY_SELECTOR = '[data-control-id="orders.multi-plan-creation.readback"]'
+_PROFILE_PATH = f"/api/v1/admin/registries/clients/{_CASE_NO}/profile"
+_PRINT_PATH = f"{_CASE_PATH}/contract-signing/client/print"
 
 
 def _payload(response, operation):
@@ -140,6 +142,7 @@ def test_recommendation_readback_retries_without_recreating_the_plan():
             return route.continue_()
         if request.method == "POST" and url.path in {
             "/api/v1/admin/auth/refresh", f"{_CASE_PATH}/caregiver-segment-availability/search",
+            f"{_PROFILE_PATH}/preview", f"{_PROFILE_PATH}/apply",
         }:
             return route.continue_()
         return route.abort()
@@ -207,6 +210,53 @@ def test_recommendation_readback_retries_without_recreating_the_plan():
             assert _segments(readback) == expected_segments
             contact = _payload(api.get(f"{origin}{_PLAN_PATH}/{plan_id}/contact-state", headers=headers), "contact state")
             assert contact["customer_confirmation_task_id"] is None
+
+            # Use the original Step 5 editor, persisted profile and original
+            # unsigned print endpoint; never send a customer confirmation.
+            note = page.get_by_label("契約備註", exact=True)
+            marker_a, marker_b = (
+                f"Step5-F41-{label}-{uuid4().hex[:8]}" for label in ("A", "B")
+            )
+
+            def assert_print(included, excluded=()):
+                print_page = context.new_page()
+                try:
+                    print_page.set_extra_http_headers(headers)
+                    printed = print_page.goto(f"{origin}{_PRINT_PATH}", wait_until="domcontentloaded")
+                    assert printed is not None and printed.status == 200, (
+                        f"unsigned client print returned {printed.status if printed else 'no response'}"
+                    )
+                    assert printed.headers.get("cache-control") == "no-store"
+                    body = print_page.locator("body")
+                    for marker in included:
+                        expect(body).to_contain_text(marker)
+                    for marker in excluded:
+                        expect(body).not_to_contain_text(marker)
+                    assert print_page.pdf(format="A4").startswith(b"%PDF")
+                finally:
+                    print_page.close()
+
+            for marker, excluded in ((marker_a, ()), (marker_b, (marker_a,))):
+                expect(note).to_be_editable(timeout=15_000)
+                note.fill(marker)
+                page.get_by_role("button", name="保存契約備註", exact=True).click()
+                expect(page.get_by_text("契約備註已保存並重新載入。", exact=True)).to_be_visible()
+                page.reload(wait_until="domcontentloaded")
+                page.get_by_role("button", name=re.compile("推薦月嫂給客戶確認")).first.click(timeout=15_000)
+                expect(note).to_have_value(marker, timeout=15_000)
+                assert_print((marker,), excluded)
+
+            page.get_by_role("button", name="清除契約備註", exact=True).click()
+            expect(page.get_by_text("契約備註已清除並重新載入。", exact=True)).to_be_visible()
+            page.reload(wait_until="domcontentloaded")
+            page.get_by_role("button", name=re.compile("推薦月嫂給客戶確認")).first.click(timeout=15_000)
+            expect(note).to_have_value("", timeout=15_000)
+            assert_print((), (marker_a, marker_b))
+            refreshed_contact = _payload(
+                api.get(f"{origin}{_PLAN_PATH}/{plan_id}/contact-state", headers=headers),
+                "contact state after note edits",
+            )
+            assert refreshed_contact["customer_confirmation_task_id"] is None
             assert creates == 1
 
             timeline = _payload(api.get(f"{origin}/api/orders/core-stage-timelines", headers=headers,

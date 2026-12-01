@@ -38,12 +38,12 @@ from subsystems.line.case_information_query import load_case_information_card
 from subsystems.line.delivery_contracts import REPLY_ONLY_WEBHOOK_SOURCE
 from subsystems.line.message_copy_catalog import configured_payload
 from subsystems.line.navigation_catalog import GROUP_POSTPONEMENT_COMMAND, load_persisted_aliases
+from subsystems.line.service_help_application import ServiceHelpFaqReaders, build_faq_action_reply
 from subsystems.line.service_start_messages import (
     HELPER_TEXT_DEFAULTS,
     GROUP_ASSISTANCE_DIRECTIONS,
     SATISFACTION_SURVEY_ACTION,
     confirm_start_date_card,
-    group_guidelines_card,
     group_helper_menu_card,
     mutual_postponement_card,
     mutual_postponement_entry_card,
@@ -329,11 +329,13 @@ class LineGroupHelperApplication:
         service_start_factory: Callable[[Any], Any] | None = None,
         staff_schedule_url: Callable[[str, str], str] | None = None,
         aliases_provider: Callable[[], tuple[int, dict[str, list[str]]]] | None = None,
+        faq_reader: Callable[[], ServiceHelpFaqReaders] | None = None,
     ) -> None:
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._service_start_factory = service_start_factory
         self._staff_schedule_url = staff_schedule_url or _default_staff_schedule_url
         self._aliases_provider = aliases_provider or load_persisted_aliases
+        self._faq_reader = faq_reader or (lambda: ServiceHelpFaqReaders(catalog=None, layout=None))
 
     def _business_today(self) -> date:
         return self._now().astimezone(_TAIPEI_TZ).date()
@@ -416,7 +418,7 @@ class LineGroupHelperApplication:
 
     def handle_postback(self, inbox: Any, unit_of_work: Any) -> bool:
         data, params = _postback_info(inbox)
-        if not data or not data.startswith(("group-helper:", "confirm-start:", "postponement:", "group-faq:")):
+        if not data or not data.startswith(("group-helper:", "confirm-start:", "postponement:", "group-faq:", "faq:v1:")):
             return False
         event = inbox.event
         if getattr(event.source, "source_type", None) is not LineSourceType.GROUP:
@@ -521,20 +523,26 @@ class LineGroupHelperApplication:
         if data == "group-helper:staff-assistance":
             self._reply_text(inbox, unit_of_work, group_id, GROUP_ASSISTANCE_DIRECTIONS, "staff-assistance-directions")
             return True
-        if data == "group-helper:group-guidelines":
-            payload = configured_payload(unit_of_work, "helper-guidelines-card", group_guidelines_card())
-            self._reply_flex(inbox, unit_of_work, group_id, payload, "guidelines-card")
+        if data == "group-helper:group-guidelines" or data.startswith("group-faq:"):
+            self._reply_shared_faq(inbox, unit_of_work, group_id, "menu", "0")
             return True
-        if data.startswith("group-faq:"):
-            topic = data.split(":", 1)[1].strip()
-            key = f"helper-faq-{topic}"
-            default_text = HELPER_TEXT_DEFAULTS.get(key)
-            if default_text:
-                payload = configured_payload(unit_of_work, key, {"type": "text", "text": default_text})
-                self._reply_text(inbox, unit_of_work, group_id, payload["text"], f"faq-{topic}")
+        if data.startswith("faq:v1:"):
+            action, _, value = data.removeprefix("faq:v1:").partition(":")
+            self._reply_shared_faq(inbox, unit_of_work, group_id, action, value)
             return True
 
         return False
+
+    def _reply_shared_faq(
+        self, inbox: Any, unit_of_work: Any, group_id: str, action: str, value: str
+    ) -> None:
+        payload, suffix, _ = build_faq_action_reply(
+            unit_of_work, self._faq_reader(), action, value, include_private_actions=False
+        )
+        if payload.get("type") == "flex":
+            self._reply_flex(inbox, unit_of_work, group_id, payload, f"faq-{suffix}")
+            return
+        self._reply_text(inbox, unit_of_work, group_id, str(payload.get("text", "")), f"faq-{suffix}")
 
     def _resolve_group_context(
         self, unit_of_work: Any, group_id: str, user_id: str, *, customer_audience_fallback: bool,

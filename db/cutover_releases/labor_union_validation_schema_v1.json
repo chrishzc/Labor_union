@@ -1,6 +1,6 @@
 {
   "contract": "labor-union-validation-schema/v1",
-  "release_id": "labor-union-validation-schema-faq-permanent-delete-guard-v1",
+  "release_id": "labor-union-validation-schema-contract-signback-existing-sources-v1",
   "purpose": "Rebuild an isolated lu_test_* schema from version-controlled artifacts only.",
   "base_schema": {
     "path": "db/schema.sql",
@@ -8,13 +8,13 @@
   },
   "schema_parts": {
     "selection": "schema_assembly_active_bootstrap",
-    "expected_count": 211,
-    "ordered_digest_sha256": "f28bd518f9047c1bcaacc90c5e611c45f4f1db320c34fc0b5db6ff8f30e77b1e",
-    "terminal_artifact": "1088_faq_permanent_delete_guard.sql"
+    "expected_count": 213,
+    "ordered_digest_sha256": "a53cb55ba1d3ca917e6ae974cfafd25ef2077c79583b9d76a1fb447da2c74843",
+    "terminal_artifact": "1090_contract_signback_existing_sources.sql"
   },
   "schema_assembly": {
     "path": "db/schema_assembly/labor_union_fresh_schema_v1.json",
-    "sha256": "81e308a2decee8bd5f4404e67c674cc432ca32614cf88ee8a7fe2d7bd582b8e6"
+    "sha256": "50e39a8cd5db7d1bb5b702c6c65c5182bd70a07ecc430c658f2c7c1559964bb0"
   },
   "full_release": {
     "path": "scratch/validation-schema/labor_union_validation_schema.sql",
@@ -25,7 +25,7 @@
     "required_views": [
       "v_order_details"
     ],
-    "minimum_trigger_count": 417,
+    "minimum_trigger_count": 431,
     "require_no_missing_versioned_tables": true
   },
   "database_safety": {

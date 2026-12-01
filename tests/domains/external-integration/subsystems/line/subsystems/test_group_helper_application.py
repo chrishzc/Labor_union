@@ -252,7 +252,12 @@ def _assert_all_reply_only(uow: _FakeGroupHelperUoW) -> None:
         assert req.source_aggregate_type == REPLY_ONLY_WEBHOOK_SOURCE
 
 
-def _make_app(*, now: datetime | None = None, custom_aliases: dict[str, list[str]] | None = None) -> LineGroupHelperApplication:
+def _make_app(
+    *,
+    now: datetime | None = None,
+    custom_aliases: dict[str, list[str]] | None = None,
+    faq_reader: Any = None,
+) -> LineGroupHelperApplication:
     fixed_now = now or datetime(2026, 6, 5, 2, 0, tzinfo=timezone.utc)
     provider = None
     if custom_aliases is not None:
@@ -260,6 +265,7 @@ def _make_app(*, now: datetime | None = None, custom_aliases: dict[str, list[str
     return LineGroupHelperApplication(
         lambda: fixed_now,
         aliases_provider=provider,
+        faq_reader=faq_reader,
     )
 
 
@@ -1327,28 +1333,121 @@ def test_workflow4_old_staff_assistance_replies_in_group_without_mutating_ticket
 
 
 def test_workflow5_guidelines_and_faq_replies() -> None:
-    app = _make_app()
+    from subsystems.knowledge_retrieval.faq_catalog import PublishedFaq
+    from domains.line.faq_chat_layout import FaqButton, FaqCardView, FaqCategory, FaqLayout
+    from subsystems.line.service_help_application import ServiceHelpFaqReaders
+
+    category = FaqCategory(
+        category_id="cat-ingredients",
+        name="食材與時段",
+        title="食材與時段",
+        description="常見服務約定",
+        footer_label="",
+        questions=(),
+    )
+    published_item = PublishedFaq(
+        qa_id="qa-ingredients",
+        category="食材與時段",
+        category_id="cat-ingredients",
+        tag="",
+        question="食材採買是由誰負責？",
+        answer="【工會標準說明】月子餐食材由客戶家庭準備，如需代購請事先約定。",
+        aliases=(),
+        source_ref="faq:qa-ingredients",
+        source_identity="qa-ingredients",
+        source_version=1,
+        source_uri="",
+    )
+
+    class _FakeFaqLayout:
+        def published_layout(self) -> FaqLayout:
+            return FaqLayout((category,))
+
+        def preview_published(self, category_id: str) -> SimpleNamespace:
+            assert category_id == "cat-ingredients"
+            return SimpleNamespace(
+                view=FaqCardView(
+                    category_id="cat-ingredients",
+                    title="食材與時段",
+                    description="常見服務約定",
+                    footer_label="",
+                    buttons=(
+                        FaqButton(
+                            qa_id="qa-ingredients",
+                            label="食材採買是由誰負責？",
+                            question=published_item.question,
+                            answer=published_item.answer,
+                        ),
+                    ),
+                )
+            )
+
+    class _FakeFaqCatalog:
+        def get(self, qa_id: str) -> PublishedFaq | None:
+            return published_item if qa_id == "qa-ingredients" else None
+
+    app = _make_app(
+        faq_reader=lambda: ServiceHelpFaqReaders(
+            catalog=_FakeFaqCatalog(),
+            layout=_FakeFaqLayout(),
+        )
+    )
     uow = _FakeGroupHelperUoW(is_started=False)
 
     assert (
         app.handle_postback(
-            _make_inbox("evt-guide", {"type": "postback", "postback": {"data": "group-helper:group-guidelines"}}),
+            _make_inbox("evt-menu", {"type": "postback", "postback": {"data": "faq:v1:menu:0"}}),
             uow,
         )
         is True
     )
-    assert uow.delivery_tasks.requests[-1].message_kind is LineMessageKind.FLEX
+    menu_req = uow.delivery_tasks.requests[-1]
+    assert menu_req.message_kind is LineMessageKind.FLEX
+    menu_payload = json.loads(menu_req.payload_json)
+    assert [
+        item["action"]["data"] for item in menu_payload["contents"]["body"]["contents"]
+    ] == ["faq:v1:category:cat-ingredients"]
+    assert [
+        item["action"]["data"] for item in menu_payload["quickReply"]["items"]
+    ] == ["faq:v1:category:cat-ingredients"]
 
-    for topic in ("ingredients", "hours", "subsidy"):
+    assert (
+        app.handle_postback(
+            _make_inbox("evt-cat", {"type": "postback", "postback": {"data": "faq:v1:category:cat-ingredients"}}),
+            uow,
+        )
+        is True
+    )
+    cat_req = uow.delivery_tasks.requests[-1]
+    assert cat_req.message_kind is LineMessageKind.FLEX
+    cat_payload = json.loads(cat_req.payload_json)
+    assert [
+        item["action"]["data"] for item in cat_payload["contents"]["body"]["contents"]
+    ] == ["faq:v1:question:qa-ingredients"]
+
+    assert (
+        app.handle_postback(
+            _make_inbox("evt-qa", {"type": "postback", "postback": {"data": "faq:v1:question:qa-ingredients"}}),
+            uow,
+        )
+        is True
+    )
+    qa_req = uow.delivery_tasks.requests[-1]
+    assert qa_req.message_kind is LineMessageKind.TEXT
+    assert json.loads(qa_req.payload_json)["text"] == published_item.answer
+
+    for legacy_event_id, legacy_data in (
+        ("evt-guide", "group-helper:group-guidelines"),
+        ("evt-faq-subsidy", "group-faq:subsidy"),
+    ):
         assert (
             app.handle_postback(
-                _make_inbox(f"evt-faq-{topic}", {"type": "postback", "postback": {"data": f"group-faq:{topic}"}}),
+                _make_inbox(legacy_event_id, {"type": "postback", "postback": {"data": legacy_data}}),
                 uow,
             )
             is True
         )
-        reply_text = json.loads(uow.delivery_tasks.requests[-1].payload_json)["text"]
-        assert reply_text == HELPER_TEXT_DEFAULTS[f"helper-faq-{topic}"]
+        assert json.loads(uow.delivery_tasks.requests[-1].payload_json) == menu_payload
 
     _assert_all_reply_only(uow)
 

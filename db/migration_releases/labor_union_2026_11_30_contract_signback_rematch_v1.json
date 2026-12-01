@@ -1,0 +1,79 @@
+{
+  "contract": "migration-release-manifest/v1",
+  "release_id": "labor-union-contract-signback-rematch-2026-11-30-v1",
+  "release_metadata": {
+    "release_name": "Contract signback rematch",
+    "application_version": "contract-signback-rematch-v1",
+    "published_at": "2026-11-30",
+    "description": "Install original signback cleanup manifests and scope existing delete guards to a confirmed same-case rematch. Preserve all existing rows."
+  },
+  "source_baseline": {
+    "minimum_mysql_version": "8.0",
+    "required_character_set": "utf8mb4",
+    "allowed_owned_object_states": [
+      "absent",
+      "exact"
+    ],
+    "forbidden_owned_object_states": [
+      "partial",
+      "drift"
+    ],
+    "source_must_be_read_only": true,
+    "maintenance_token_required": true,
+    "baseline_id": "labor-union-faq-permanent-delete-guard-2026-11-27-v1"
+  },
+  "artifacts": [
+    {
+      "name": "1089_contract_signback_rematch.sql",
+      "relative_path": "db/schema_parts/1089_contract_signback_rematch.sql",
+      "sha256": "646d7759221d59171151461198074481ea61147d59e7b10d2eda0c99034bf6bf",
+      "dependencies": [],
+      "data_effect": "schema_only",
+      "rollback_policy": "discard-isolated-candidate-before-switch; keep-protected-source-backup",
+      "resumable_boundary_policy": "statement-sha256-with-durable-receipt"
+    }
+  ],
+  "backfills": [],
+  "verification_contracts": [
+    {
+      "verification_id": "contract-signback-rematch-exact",
+      "phase": "post-schema",
+      "policy": "Verify exact cleanup tables and scoped delete guards, and preserve all pre-existing rows.",
+      "read_only": true,
+      "blocking": true
+    }
+  ],
+  "application_compatibility": {
+    "minimum_api_contract": "typed-api-v1",
+    "compatible_contracts": [
+      "contract-signback-rematch-v1"
+    ],
+    "required_restart_targets": [
+      "api"
+    ],
+    "watcher_worker_compatibility": "same-release-required",
+    "post_cutover_smoke_ids": [
+      "contract-signback-rematch-exact"
+    ]
+  },
+  "descriptor_artifact": {
+    "name": "labor_union_2026_11_30_contract_signback_rematch_v1.descriptors.json",
+    "relative_path": "db/migration_releases/labor_union_2026_11_30_contract_signback_rematch_v1.descriptors.json",
+    "sha256": "f49b1ed56dcadfe0b33712485355e74d0c517b5f3efe7f1492e2429917a75f5b",
+    "dependencies": []
+  },
+  "tool_archive_policy": {
+    "artifact_hash_algorithm": "sha256",
+    "backup_archive_policy": "permanent-release-archive",
+    "journal_archive_policy": "append-only-per-operation",
+    "mysqldump_required_options": [
+      "--single-transaction",
+      "--routines",
+      "--events",
+      "--triggers",
+      "--hex-blob"
+    ],
+    "receipt_archive_policy": "permanent-release-archive",
+    "restore_required_mode": "new-absent-candidate-only"
+  }
+}

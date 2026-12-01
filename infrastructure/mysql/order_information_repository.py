@@ -299,6 +299,42 @@ class MySqlOrderInformationRepository:
             "double_pay_dates": trial["double_pay_dates"],
         }
 
+    def contract_payment_preview(self, case_no: str) -> dict[str, int] | None:
+        """Return the precontract client stage amounts without recalculating them."""
+        facts: dict[str, object] = {}
+        _merge_contract_payment_facts(self._connection, case_no, facts)
+        keys = (
+            "deposit_amount",
+            "first_payment_amount",
+            "second_payment_amount",
+            "floor_fee",
+            "total_employer_self_pay_payable",
+        )
+        if any(facts.get(key) is None for key in keys):
+            return None
+        try:
+            values = {
+                key: _whole_ntd(Decimal(str(facts[key])), "contract_payment_preview_not_whole_ntd")
+                for key in keys
+            }
+        except (ArithmeticError, ValueError):
+            return None
+        if any(value < 0 for value in values.values()):
+            return None
+        if values["total_employer_self_pay_payable"] != (
+            values["deposit_amount"]
+            + values["first_payment_amount"]
+            + values["second_payment_amount"]
+        ):
+            return None
+        return {
+            "deposit_amount_ntd": values["deposit_amount"],
+            "first_payment_amount_ntd": values["first_payment_amount"],
+            "second_payment_amount_ntd": values["second_payment_amount"],
+            "floor_fee_ntd": values["floor_fee"],
+            "total_amount_ntd": values["total_employer_self_pay_payable"],
+        }
+
 
 def _select_assignment(
     assignments: tuple[Mapping[str, object], ...], assignment_id: int | None

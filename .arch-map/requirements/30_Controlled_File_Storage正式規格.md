@@ -93,6 +93,8 @@ POST /api/v1/system/storage-retention/apply
 
 暫存內容只進入 `_staging/<runtime namespace>/<category>`（enum category）；Cleanup Preview 零副作用，受 minimum age gate（預設 ≥30 分鐘）約束，嚴禁刪除 frozen／committed business artifact，每次 cleanup 保存 actor、plan、deleted／skipped sets、reason 與 receipt。
 
+[服務前換人的簽回刪除](21_Contract_Signing_Commitment與正常驗收資料鏈正式規格.md#34-分開文件回收手工證明與本機測試跳過) 由簽約 owner 於確認時識別同案原簽回檔案，和它們的查閱權限一併提交清除工作。受控儲存只從已提交工作確認檔案身分與管理根目錄，再刪除檔案並記錄結果。仍由其他有效紀錄引用的物件不得刪除。暫存清理沿原範圍執行。
+
 ### 7.3 Reconciliation
 
 Reconciliation 對照 DB metadata、storage truth、business reference 與 outbound evidence，檢查檔案存在、hash、owner、read model 與 outbound receipt 一致性；missing／mismatch／overwrite 一律 fail closed 交人工處理，Apply 僅執行預先允許之 deterministic technical repair。

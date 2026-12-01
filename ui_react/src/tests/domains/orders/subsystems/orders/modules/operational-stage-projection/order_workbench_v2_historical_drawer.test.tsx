@@ -38,9 +38,15 @@ const mocks = vi.hoisted(() => ({
   matchingContact: vi.fn(),
   matchingPreview: vi.fn(),
   candidatePool: vi.fn(),
+  rematchPreview: vi.fn(),
+  rematchApply: vi.fn(),
   summaries: vi.fn(),
   getStart: vi.fn(), getCalendar: vi.fn(), previewStart: vi.fn(), applyStart: vi.fn(),
   getDates: vi.fn(), calculate: vi.fn(), previewDates: vi.fn(), applyDates: vi.fn(),
+}));
+vi.mock('../../../../../../../api/orders/service_before_rematch_client', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../../../../../api/orders/service_before_rematch_client')>(),
+  serviceBeforeRematchClient: { preview: mocks.rematchPreview, apply: mocks.rematchApply, result: vi.fn() },
 }));
 vi.mock('../../../../../../../api/staff_directory/staff_directory_client', async importOriginal => ({
   ...await importOriginal<typeof import('../../../../../../../api/staff_directory/staff_directory_client')>(),
@@ -1010,18 +1016,19 @@ describe('historical Drawer immutable evidence boundary', () => {
       case_no: 'CASE-FUTURE', plan_id: 51, expected_version: 4,
       order_information_1_ready: true, order_information_2_ready: true, weekly_service_ready: true,
       weekly_service_row_count: 1,
+      special_leave_reminders: [],
       order_information_1: [{ segment_id: 71, staff_id: 42, staff_name: '陳月嫂', text: '訂單資訊－1',
         line_sections: [{ title: '服務安排', rows: [['約定開始日', '2026-09-03']] }] }],
       order_information_2: [{ segment_id: 71, staff_id: 42, staff_name: '陳月嫂', text: '訂單資訊－2',
         line_sections: [{ title: '照護需求', rows: [['每日服務時數', '9 小時']] }] }],
-      weekly_service_rows: [{ serial_number: 1, staff_name: '陳月嫂', week_start_date: '2026-09-03', week_end_date: '2026-09-09', service_hours_per_day: 9, weekly_work_days: 5, weekly_hours: 45 }],
+      weekly_service_rows: [{ serial_number: 1, staff_name: '陳月嫂', week_start_date: '2026-09-03', week_end_date: '2026-09-09', service_hours_per_day: 9, weekly_work_days: 5, weekly_hours: 45, special_leave_text: '' }],
       caregiver_web_profiles: [{ staff_id: 42, staff_name: '陳月嫂', admin_preview_url: '/api/v1/admin/staff-web-profile/42/preview' }],
       blockers: [], send_allowed: true,
     } satisfies CustomerConfirmationPreview);
     mocks.candidatePool.mockResolvedValue({
       case_no: 'CASE-FUTURE', candidates: [{
         id: 2, staff_id: 43, staff_name: '候選月嫂乙', status: 'active', willingness: 'willing',
-        service_start_date: '2026-09-03', service_end_date: '2026-09-22',
+        service_start_date: '2026-09-03', service_end_date: '2026-09-22', information: {},
       }],
     });
     mocks.detail.mockResolvedValue(orderDetail('訂單成立'));
@@ -1038,15 +1045,19 @@ describe('historical Drawer immutable evidence boundary', () => {
       stage_counts: Object.fromEntries(CORE_STAGE_CODES.map((code) => [code, code === 'confirmed_service_dates' ? 1 : 0])),
       substatus_counts: {}, next_cursor: null, etag: 'b'.repeat(64),
     });
+    mocks.rematchPreview.mockResolvedValue({
+      case_no: 'CASE-FUTURE', order_version: 12, fingerprint: 'e'.repeat(64), signed_document_count: 2,
+    });
     render(<OrderWorkbenchV2Drawer caseNo="CASE-FUTURE" branchType="normal" onClose={vi.fn()} />);
     fireEvent.click(screen.getByRole('button', { name: /確認服務日期與排班/ }));
     const entry = await screen.findByRole('button', { name: '服務前更換月嫂 →' });
     await waitFor(() => expect(entry).toBeEnabled());
-    expect(screen.queryByRole('region', { name: '更換月嫂' })).not.toBeInTheDocument();
-    expect(mocks.candidatePool).not.toHaveBeenCalled();
+    expect(mocks.rematchPreview).not.toHaveBeenCalled();
     fireEvent.click(entry);
-    expect(await screen.findByRole('radio', { name: /候選月嫂乙/ })).toHaveAttribute('value', '43');
-    const replacementRegion = screen.getByRole('region', { name: '更換月嫂' });
-    expect(within(replacementRegion).getByRole('button', { name: '儲存更換' })).toBeDisabled();
+    expect(await screen.findByRole('heading', { name: '尋找月嫂與詢問意願' })).toBeInTheDocument();
+    const dialog = await screen.findByRole('dialog', { name: '服務前更換月嫂' });
+    expect(await within(dialog).findByRole('button', { name: '確認換人' })).toBeEnabled();
+    expect(within(dialog).getByText(/永久刪除原輪次的 2 份簽回文件/)).toBeInTheDocument();
+    expect(mocks.rematchApply).not.toHaveBeenCalled();
   });
 });

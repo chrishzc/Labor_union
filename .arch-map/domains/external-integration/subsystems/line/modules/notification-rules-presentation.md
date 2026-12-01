@@ -33,7 +33,7 @@
   - `subsystems/line/message_copy_catalog.py` — 明列目前內建訊息的虛擬 genesis、卡片欄位與共用純替換，保留動態區塊及舊工作快照。
   - `infrastructure/mysql/line_message_copy.py` — 借用原 connection 的設定 reader；不另開 writer／commit。
   - shared dependency: `subsystems/line/service_start_day.py` — 開工群組問候與第一期款提醒共用純文字組裝；代班／群組日期公版明列指定日期及月嫂欄位。
-- `subsystems/line/service_start_messages.py` — 服務中換人意願詢問與步驟 5 案件群組小幫手選單、確認開工日、雙方合意延期、專員協助及客戶常見疑問標準回答之純組裝與預設文案。
+- `subsystems/line/service_start_messages.py` — 服務中換人意願詢問與步驟 5 案件群組小幫手選單、確認開工日、雙方合意延期及專員協助之純組裝與預設文案（客戶常見疑問改由共用 `faq:v1:*` 模組提供）。
   - `infrastructure/mysql/line_message_preview_repository.py` — readonly transaction、參數化分頁、owner facts 與既有付款 source 轉接。
   - `api/routes/line_message_preview.py`
   - `api/schemas/line_message_preview.py`
@@ -79,4 +79,4 @@ Reconcile when unified notification content presentation、configured card copy�
 
 案件群組的綁定成功、邀請排入成功與格式錯誤維持 Reply-only，透過統一通知文案工作台提供編輯與公版預覽。引導動作以訊息深連結定位對應範本。業務拒絕維持固定 Reply，歷史停用文案保留且不重新套用。管理員告警 rule 文案 Query／PUT 維持關閉。契約見 [群組指令與驗收](../../../../../requirements/17A_LINE_Gateway_Inbox與通知投遞正式規格.md#3-服務群組綁定待辦與代班邀請)。
 
-2026-11-14 擴充：步驟 5（開始服務）補齊案件群組小幫手選單卡（`helper-menu-card`）、開工日確認卡與自動排班回覆（`helper-confirm-start-*`）、未確認開工日排程提示（`helper-schedule-unconfirmed`）、雙方合意延期確認與回覆（`helper-postponement-*`）、專員協助受理與結案回覆（`helper-staff-assistance-*`）及使用說明與客戶常見疑問標準回答（`helper-guidelines-card`、`helper-faq-*`）之文案編輯、變數插入與公版預覽支援；流程圖步驟 5 直接導向編輯工作台，小幫手選單與專員結案回覆並提示前往 `#line-interface?tab=guidance` 調整觸發／結案指令。
+步驟 5（開始服務）提供案件群組小幫手選單卡（`helper-menu-card`）、開工日確認卡與自動排班回覆（`helper-confirm-start-*`）、未確認開工日排程提示（`helper-schedule-unconfirmed`）、雙方合意延期確認與回覆（`helper-postponement-*`）及專員協助受理與結案回覆（`helper-staff-assistance-*`）之文案編輯、變數插入與公版預覽支援；流程圖步驟 5 直接導向編輯工作台，小幫手選單與專員結案回覆並提示前往 `#line-interface?tab=guidance` 調整觸發／結案指令。「客戶常見疑問」節點改為唯讀說明，統一由「LINE 常見問答」維護題庫與分類版面。

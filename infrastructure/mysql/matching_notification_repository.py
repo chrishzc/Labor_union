@@ -449,7 +449,10 @@ class MySqlMatchingNotificationRepository:
         information = MySqlOrderInformationRepository(self._connection)
         info_1 = information.preview_matching_plan_information(case_no, plan_id, 1, for_update=True)
         info_2 = information.preview_matching_plan_information(case_no, plan_id, 2, for_update=True)
-        weekly = _customer_confirmation_weekly_rows(segments)
+        weekly = _attach_special_leave_text(
+            _customer_confirmation_weekly_rows(segments),
+            _special_leave_reminders(self._connection, segments),
+        )
         return {
             "profiles": profiles,
             "order_information_1": info_1,
@@ -552,6 +555,7 @@ class MySqlMatchingNotificationRepository:
         weekly_ready = True
         weekly = ()
         service_period_start = service_period_end = None
+        special_leave_reminders: tuple[str, ...] = ()
         try:
             weekly = _customer_confirmation_weekly_rows(segments)
             weekly_row_count = len(weekly)
@@ -561,6 +565,9 @@ class MySqlMatchingNotificationRepository:
                 _json_dates(segments[0].get("service_dates")), segments[0]["service_days"],
             )
             service_period_start, service_period_end = start.isoformat(), end.isoformat()
+            reminders = _special_leave_reminders(self._connection, segments)
+            weekly = _attach_special_leave_text(weekly, reminders)
+            special_leave_reminders = tuple(text for _day, text in reminders)
         except MatchingDecisionNotReadyError as error:
             weekly_ready = False
             blockers.append(str(error))
@@ -575,6 +582,10 @@ class MySqlMatchingNotificationRepository:
             "weekly_service_row_count": weekly_row_count,
             "service_period_start": service_period_start,
             "service_period_end": service_period_end,
+            "estimated_installments": (
+                information.contract_payment_preview(case_no) if info_1_ready else None
+            ),
+            "special_leave_reminders": special_leave_reminders,
             "order_information_1": info_1,
             "order_information_2": info_2,
             "weekly_service_rows": weekly,
@@ -904,6 +915,47 @@ def _resume_previews(segments, rows):
             "blocker": None,
         })
     return tuple(result), tuple(blockers)
+
+
+def _special_leave_reminders(connection, segments):
+    """List original special rest dates and national holidays in the scheduled interval."""
+    if not segments:
+        return ()
+    start = min(_date(segment["assigned_start_date"]) for segment in segments)
+    end = max(_date(segment["assigned_end_date"]) for segment in segments)
+    custom_dates = {
+        day for day in _json_dates(segments[0].get("custom_rest_dates"))
+        if start <= day <= end
+    }
+    holidays: dict[date, str] = {}
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT holiday_date,holiday_name FROM holidays "
+            "WHERE holiday_date BETWEEN %s AND %s ORDER BY holiday_date",
+            (start, end),
+        )
+        for row in cursor.fetchall() or ():
+            holidays[_date(row["holiday_date"])] = str(row["holiday_name"])
+    reminders = []
+    for day in sorted(custom_dates | set(holidays)):
+        if day in holidays and day in custom_dates:
+            text = f"{day.isoformat()} {holidays[day]}：原特殊休假，服務區間內國定假日，是否服務依雙方議定"
+        elif day in holidays:
+            text = f"{day.isoformat()} {holidays[day]}：服務區間內國定假日，是否服務依雙方議定"
+        else:
+            text = f"{day.isoformat()}：原特殊休假"
+        reminders.append((day, text))
+    return tuple(reminders)
+
+
+def _attach_special_leave_text(rows, reminders):
+    return tuple({
+        **row,
+        "special_leave_text": "；".join(
+            text for day, text in reminders
+            if _date(row["week_start_date"]) <= day <= _date(row["week_end_date"])
+        ),
+    } for row in rows)
 
 
 def _customer_confirmation_weekly_rows(segments):

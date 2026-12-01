@@ -6,16 +6,28 @@ Description: 保存 Client BeClass workbook claim、receipt 與受鎖定的來�
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from hashlib import sha256
 
 from domains.case_import.client_beclass_binding import (
     ClientBeClassCaseUnavailableReason,
     classify_client_case_binding,
 )
+from domains.case_import.order_information import order_information_survey, project_order_information
+from domains.case_import.registration_details import INGREDIENT_PURCHASE_SURVEY_FIELD
+from infrastructure.mysql.beclass_correction_repository import MySqlBeClassCorrectionRepository
+from shared_kernel.fingerprints import fingerprint_payload
 from subsystems.case_import.client_beclass_workbook_import import (
     ClientBeClassCaseAvailability,
     ClientBeClassCaseCandidate,
     mask_client_beclass_phone,
+)
+
+_MANUAL_CASE_RECEIPT = (
+    "EXISTS (SELECT 1 FROM case_import_receipts receipt "
+    "WHERE receipt.idempotency_key=CONCAT('manual-non-citizen:',beclass_records.bound_case_no) "
+    "AND receipt.case_no=beclass_records.bound_case_no AND receipt.client_id=beclass_records.client_id "
+    "AND receipt.provisional_registration_id IS NULL) AS manual_creation_receipt"
 )
 
 
@@ -63,14 +75,14 @@ class ClientBeClassWorkbookImportRepository:
             return "absent"
         with self.connection.cursor() as cursor:
             cursor.execute(
-                f"SELECT {','.join(self._SOURCE_COLUMNS)} "
-                "FROM beclass_records WHERE query_no=%s ORDER BY id LIMIT 1",
+                f"SELECT {','.join(self._SOURCE_COLUMNS)},bound_case_no,client_id,{_MANUAL_CASE_RECEIPT} "
+                "FROM beclass_records WHERE query_no=%s ORDER BY id LIMIT 2",
                 (query_no,),
             )
-            stored = cursor.fetchone()
+            stored = next((row for row in cursor.fetchall() if not _is_manual_non_citizen_placeholder(row)), None)
         if stored is None:
             return "absent"
-        return "exact" if _comparable_source(stored) == _comparable_source(payload) else "conflict"
+        return "exact" if _same_source(stored, payload) else "conflict"
 
     def bound_sources_for_query(self, query_no: str):
         with self.connection.cursor() as cursor:
@@ -168,20 +180,45 @@ class ClientBeClassWorkbookImportRepository:
     ) -> int | None:
         with self.connection.cursor() as cursor:
             cursor.execute(
-                f"SELECT bound_case_no,{','.join(self._SOURCE_COLUMNS)} "
+                f"SELECT bound_case_no,client_id,{','.join(self._SOURCE_COLUMNS)},{_MANUAL_CASE_RECEIPT} "
                 "FROM beclass_records WHERE query_no=%s ORDER BY id FOR UPDATE",
                 (payload["query_no"],),
             )
             client_id = int(client_case["id"])
             case_no = str(client_case["case_no"])
-            source = _comparable_source(payload)
             if any(
                 not allow_additional_case or row["bound_case_no"] is None
                 or row["bound_case_no"].casefold() == case_no.casefold()
-                or _comparable_source(row) != source
+                or not _same_source(row, payload)
                 for row in cursor.fetchall()
+                if not _is_manual_non_citizen_placeholder(row)
             ):
                 return None
+            if case_no.startswith("A"):
+                cursor.execute(
+                    f"SELECT id,query_no,bound_case_no,client_id,survey_details,{_MANUAL_CASE_RECEIPT} "
+                    "FROM beclass_records WHERE bound_case_no=%s ORDER BY id LIMIT 2 FOR UPDATE",
+                    (case_no,),
+                )
+                existing = cursor.fetchall()
+                if existing:
+                    if len(existing) != 1 or not _is_manual_non_citizen_placeholder(existing[0], client_id=client_id):
+                        return None
+                    root = existing[0]
+                    survey = _first_workbook_survey(root["survey_details"], payload)
+                    cursor.execute(
+                        "UPDATE beclass_records SET query_no=%s,survey_details=%s WHERE id=%s",
+                        (payload["query_no"], _survey_json(survey), root["id"]),
+                    )
+                    if cursor.rowcount != 1:
+                        raise RuntimeError("client_beclass_root_update_failed")
+                    record_id = int(root["id"])
+                    MySqlBeClassCorrectionRepository(self.connection).refresh_first_workbook_answers(
+                        record_id,
+                        project_order_information(root["survey_details"]).values,
+                        project_order_information(survey).values,
+                    )
+                    return record_id
             bound_payload = {**payload, "client_id": client_id, "bound_case_no": case_no}
             columns = tuple(sorted(bound_payload))
             cursor.execute(f"INSERT INTO beclass_records ({','.join(f'`{column}`' for column in columns)}) VALUES ({','.join(['%s'] * len(columns))})", tuple(bound_payload[column] for column in columns))
@@ -220,25 +257,27 @@ class ClientBeClassWorkbookImportRepository:
             # a current read even if an earlier source read opened a snapshot.
             placeholders = ",".join(["%s"] * len(rows))
             cursor.execute(
-                "SELECT bound_case_no, record_origin FROM beclass_records "
+                f"SELECT bound_case_no, record_origin,query_no,client_id,survey_details,{_MANUAL_CASE_RECEIPT} "
+                "FROM beclass_records "
                 f"WHERE bound_case_no IN ({placeholders}){lock}",
                 tuple(row["case_no"] for row in rows),
             )
-            occupied = {
-                row["bound_case_no"].casefold(): (
-                    ClientBeClassCaseUnavailableReason.MANUALLY_REGISTERED
-                    if row["record_origin"] == "admin_manual"
-                    else ClientBeClassCaseUnavailableReason.ALREADY_BOUND
-                )
-                for row in cursor.fetchall()
-            }
+            bound_sources = {}
+            for source in cursor.fetchall():
+                bound_sources.setdefault(source["bound_case_no"].casefold(), []).append(source)
         candidates = []
         unavailable = {}
         for row in rows:
             number = row["case_no"]
-            if number.casefold() in occupied:
-                unavailable[number] = occupied[number.casefold()]
-            elif row["hcm_client_id"] is None:
+            existing = bound_sources.get(number.casefold(), [])
+            manual_case = len(existing) == 1 and _is_manual_non_citizen_placeholder(existing[0], client_id=row["client_id"])
+            if existing and not manual_case:
+                unavailable[number] = (
+                    ClientBeClassCaseUnavailableReason.MANUALLY_REGISTERED
+                    if existing[0]["record_origin"] == "admin_manual"
+                    else ClientBeClassCaseUnavailableReason.ALREADY_BOUND
+                )
+            elif row["hcm_client_id"] is None and not manual_case:
                 unavailable[number] = ClientBeClassCaseUnavailableReason.HCM_CASE_MISSING
             else:
                 candidates.append(ClientBeClassCaseCandidate(
@@ -247,6 +286,7 @@ class ClientBeClassWorkbookImportRepository:
                     None if row["created_at"] is None else str(row["created_at"]),
                     None if row["start_date"] is None else str(row["start_date"]),
                     full_identity_match=row["name"] == name and row["phone"] == phone,
+                    manual_non_citizen_first_workbook=manual_case,
                 ))
         return ClientBeClassCaseAvailability(tuple(candidates), unavailable)
 
@@ -328,6 +368,64 @@ def _comparable_source(payload: dict[str, object]) -> dict[str, object]:
         for column in ClientBeClassWorkbookImportRepository._SOURCE_COLUMNS
     }
     return result
+
+
+_WORKBOOK_SOURCE_FINGERPRINT = "_client_beclass_workbook_source_fingerprint"
+
+
+def _is_manual_non_citizen_placeholder(
+    source: dict[str, object], *, client_id: int | None = None,
+) -> bool:
+    case_no = source.get("bound_case_no")
+    if not source.get("manual_creation_receipt") or not isinstance(case_no, str) or not case_no.startswith("A"):
+        return False
+    survey = _survey_mapping(source.get("survey_details"))
+    return (
+        source.get("query_no") == case_no
+        and (client_id is None or source.get("client_id") == client_id)
+        and survey.get("_source") == "manual_non_citizen_creation"
+        and _WORKBOOK_SOURCE_FINGERPRINT not in survey
+    )
+
+
+def _first_workbook_survey(original: object, payload: dict[str, object]) -> dict[str, object]:
+    survey = _survey_mapping(original)
+    current = project_order_information(survey)
+    incoming = _survey_mapping(payload.get("survey_details"))
+    answers = project_order_information(incoming)
+    care_values = {
+        field: value
+        for field, value in answers.values.items()
+        if field != "multi_birth_count" and field not in answers.issues and value is not None
+        and (current.values.get(field) is None
+             or (field == "other_babies_present" and survey.get("_manual_other_babies_default") is True))
+    }
+    survey.update(order_information_survey(care_values))
+    if "ingredient_purchase" in care_values:
+        survey[INGREDIENT_PURCHASE_SURVEY_FIELD] = care_values["ingredient_purchase"]
+    for title, answer in incoming.items():
+        if title.startswith("可以接受中藥補品") and title not in survey:
+            survey[title] = answer
+    survey[_WORKBOOK_SOURCE_FINGERPRINT] = fingerprint_payload(_comparable_source(payload)).value
+    return survey
+
+
+def _same_source(stored: dict[str, object], payload: dict[str, object]) -> bool:
+    survey = _survey_mapping(stored.get("survey_details"))
+    fingerprint = survey.get(_WORKBOOK_SOURCE_FINGERPRINT)
+    incoming = _comparable_source(payload)
+    if fingerprint is not None and stored.get("manual_creation_receipt") and survey.get("_source") == "manual_non_citizen_creation":
+        return fingerprint == fingerprint_payload(incoming).value
+    return _comparable_source(stored) == incoming
+
+
+def _survey_mapping(value: object) -> dict[str, object]:
+    data = json.loads(value) if isinstance(value, str) else value
+    return dict(data) if isinstance(data, Mapping) else {}
+
+
+def _survey_json(survey: dict[str, object]) -> str:
+    return json.dumps(survey, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def _comparable_value(column: str, value: object) -> object:
