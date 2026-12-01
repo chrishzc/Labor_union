@@ -755,10 +755,10 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_advance_cor
     final_case = workspace.query(_CASE_NO)
     final_general = [item for item in final_case.client_items if item.obligation_type == 'refund']
     assert [(item.identity, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.due_date)
-            for item in final_general] == [(refunds[0].identity, 2400, 0, 2400, date(2026, 11, 15))]
+            for item in final_general] == [(refunds[0].identity, 2400, 0, 2400, '2026-11-15')]
     final_subsidy = [item for item in final_case.client_items if item.obligation_type == 'subsidy_return']
     assert [(item.identity, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.due_date)
-            for item in final_subsidy] == [(subsidy_identity, 12000, 12000, 0, date(2026, 12, 15))]
+            for item in final_subsidy] == [(subsidy_identity, 12000, 12000, 0, '2026-12-15')]
     assert final_case.reconciled_subsidy_evidence.customer_received == 26400
     assert sum(item.expected_ntd for item in final_case.staff_items
                if item.direction == 'payable' and item.summary_included) == 24000
