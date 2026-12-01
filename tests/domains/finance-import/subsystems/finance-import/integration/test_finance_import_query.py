@@ -637,6 +637,45 @@ class _EnrichCursor:
         return list(self._rows)
 
 
+@pytest.mark.parametrize("format_id,amount,split,extra,expected_manual", [
+    ("sinopac", 47985, 0, False, False),
+    ("sinopac", 47899, 0, False, True),
+    ("sinopac", 48001, 0, False, True),
+    ("sinopac", 47985, 1, False, True),
+    ("sinopac", 47985, 0, True, True),
+    ("legacy", 47985, 0, False, True),
+])
+def test_single_undated_sinopac_staff_payable_opens_existing_preview_without_extra_selection(
+    format_id, amount, split, extra, expected_manual,
+):
+    class Cursor(_EnrichCursor):
+        def execute(self, sql, params):
+            assert sql.lstrip().startswith("SELECT")
+            if "FROM staff_obligations o" in sql:
+                assert params == (19,)
+                payable = {"case_no": "CASE-SYNTHETIC", "obligation_identity": "staff:one",
+                           "amount_due_ntd": 48000, "due_date": None, "uses_funding_split": split}
+                self._rows = [payable, {**payable, "obligation_identity": "staff:two"}] if extra else [payable]
+            else:
+                super().execute(sql, params)
+
+    source = {
+        "row_id": 61, "transaction_date": "2026-11-09", "format_id": format_id,
+        "direction": "outgoing", "debit": amount, "credit": None, "classification_type": "staff_salary",
+        "transaction_status": "pending", "disposition": "business_pending",
+        "matched_identity_ids": "[19]", "target_identities": "[]", "bank_references": "{}",
+        "review_reason": "staff_account_matched", "memo": "合成月嫂薪資", "available_actions": "[]",
+        "safe_reference": "SYNTHETIC-UNDATED-PAYOUT",
+    }
+    [row] = _enrich_bank_transactions(Cursor(), [source], {})
+    target = row["reconciliation_target"]
+    assert target["case_no"] == "CASE-SYNTHETIC" and target["staff_id"] == 19
+    assert target["obligation_identities"] == (["staff:one", "staff:two"] if extra else ["staff:one"])
+    assert target.get("requires_selection", False) is expected_manual
+    assert row["reconciliation_unavailable_reason"] == ("due_date_missing" if expected_manual else None)
+    assert row["status"] == "pending"
+
+
 def test_case_only_taishin_bank_entry_opens_case_without_reconciliation_target(monkeypatch):
     from subsystems.finance_import import query
     monkeypatch.setattr(query, 'resolve_client_virtual_account_suffix',
