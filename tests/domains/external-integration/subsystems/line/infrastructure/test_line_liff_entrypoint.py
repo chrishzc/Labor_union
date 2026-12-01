@@ -1115,3 +1115,71 @@ def test_all_active_liff_pages_reference_existing_routes_and_static_assets() -> 
     ):
         assert registration_path in intake_routes
         assert registration_path not in main_routes
+
+
+def test_runtime_config_exposes_staff_schedule_liff_id_when_configured(monkeypatch) -> None:
+    monkeypatch.setenv("LINE_LIFF_ID", "shared-liff-id")
+    monkeypatch.delenv("LINE_STAFF_SCHEDULE_LIFF_ID", raising=False)
+    assert line_identity.identity_runtime_config().data.staff_schedule_liff_id is None
+
+    monkeypatch.setenv("LINE_STAFF_SCHEDULE_LIFF_ID", "your_liff_id_here")
+    assert line_identity.identity_runtime_config().data.staff_schedule_liff_id is None
+
+    monkeypatch.setenv("LINE_STAFF_SCHEDULE_LIFF_ID", "dedicated-schedule-liff-id")
+    config = line_identity.identity_runtime_config().data
+    assert config.liff_id == "shared-liff-id"
+    assert config.staff_schedule_liff_id == "dedicated-schedule-liff-id"
+
+
+def test_staff_schedule_postpone_uses_dedicated_liff_id_and_reports_missing_write_scope() -> None:
+    source = (ROOT / "line/static/staff_schedule.html").read_text(encoding="utf-8")
+    assert "config.staff_schedule_liff_id" in source
+
+    script = source.split("<script>", 1)[1].split(
+        'document.getElementById("loadSchedule").addEventListener', 1
+    )[0]
+    runner = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const nodes = new Map();
+const node = () => ({ style: {}, append() {}, appendChild() {}, replaceChildren() {}, addEventListener() {} });
+const initCalls = [];
+const context = vm.createContext({
+  AbortController, crypto, setTimeout, clearTimeout,
+  URLSearchParams,
+  Intl,
+  location: { search: '?case_no=C-1&mode=postpone&group_reply=1', origin: 'https://liff.example.test' },
+  fetch: async () => ({
+    json: async () => ({ data: { liff_id: 'shared-liff', staff_schedule_liff_id: 'schedule-liff' } }),
+  }),
+  document: {
+    head: { append() {} },
+    createElement: node,
+    getElementById(id) {
+      if (!nodes.has(id)) nodes.set(id, node());
+      return nodes.get(id);
+    },
+  },
+  liff: {
+    async init(opts) { initCalls.push(opts.liffId); },
+    isLoggedIn: () => true,
+    getIDToken: () => 'tok-1',
+    isInClient: () => true,
+    getContext: () => ({ type: 'group', scope: ['openid', 'profile'] }),
+    sendMessages: async () => {},
+  },
+});
+const evaluate = (s) => vm.runInContext(s, context);
+evaluate(SOURCE);
+evaluate(`
+  loadPostponeCase = async () => {};
+  postponeCheck = { status: 'ready', intent: { case_no: 'C-1', assignment_id: 1, dates: [] } };
+`);
+(async () => {
+  await evaluate('init()');
+  assert.deepEqual(initCalls, ['schedule-liff']);
+  await evaluate('submitPostponeProposal()');
+  assert.match(nodes.get('postponeActionNotice').textContent, /chat_message\.write/);
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+""".replace("SOURCE", json.dumps(script))
+    subprocess.run(["node"], input=runner, text=True, encoding="utf-8", check=True, timeout=10)

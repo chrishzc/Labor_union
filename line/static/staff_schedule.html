@@ -1630,11 +1630,22 @@ async function checkPostponePairs() {
   renderPostponeCheck();
 }
 
-function canSendPostponeToGroup() {
-  if (typeof liff === 'undefined' || !liff.isInClient?.()) return false;
+function postponeGroupBlockReason() {
+  if (typeof liff === 'undefined' || !liff.isInClient?.()) {
+    return '請從原 LINE 案件群組的小幫手開啟延期頁面，再送出提案。';
+  }
   const context = liff.getContext?.();
-  return context?.type === 'group' && context.scope?.includes('chat_message.write') &&
-    typeof liff.sendMessages === 'function';
+  if (context?.type !== 'group' || typeof liff.sendMessages !== 'function') {
+    return '請從原 LINE 案件群組的小幫手開啟延期頁面，再送出提案。';
+  }
+  if (!context.scope?.includes('chat_message.write')) {
+    return 'LINE 尚未授權群組傳訊權限（chat_message.write），無法自動送出提案。請聯絡工會確認 LIFF 權限設定。';
+  }
+  return null;
+}
+
+function canSendPostponeToGroup() {
+  return postponeGroupBlockReason() === null;
 }
 
 function postponeGroupStorageKey() {
@@ -1724,8 +1735,9 @@ async function submitPostponeProposal() {
     return;
   }
   if (postponeCheck.status !== 'ready') return;
-  if (!canSendPostponeToGroup()) {
-    postponeCheck = {...postponeCheck, submitFailed: true, message: '請從原 LINE 案件群組的小幫手開啟延期頁面，再送出提案。'};
+  const groupBlockReason = postponeGroupBlockReason();
+  if (groupBlockReason) {
+    postponeCheck = {...postponeCheck, submitFailed: true, message: groupBlockReason};
     renderPostponeCheck();
     return;
   }
@@ -2132,9 +2144,12 @@ async function init() {
       loadLiffSdk(),
     ]);
     const config = result.data || {};
-    if (config.liff_id) {
+    const liffId = (scheduleMode === 'postpone' && config.staff_schedule_liff_id)
+      ? config.staff_schedule_liff_id
+      : config.liff_id;
+    if (liffId) {
       if (!sdk) throw new Error("無法載入 LINE 身分驗證。");
-      await sdk.init({ liffId: config.liff_id });
+      await sdk.init({ liffId });
       if (!sdk.isLoggedIn()) {
         if (flowId) identityReady = true;
         else if (scheduleMode === 'postpone' && requirePostponeGroupReply) {

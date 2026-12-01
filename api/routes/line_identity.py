@@ -211,10 +211,14 @@ def identity_runtime_config():
     liff_id = os.getenv("LINE_LIFF_ID", "").strip()
     if not liff_id or liff_id == "your_liff_id_here":
         raise HTTPException(status_code=503, detail="LIFF 尚未完成設定")
+    staff_schedule_liff_id = os.getenv("LINE_STAFF_SCHEDULE_LIFF_ID", "").strip()
+    if not staff_schedule_liff_id or staff_schedule_liff_id == "your_liff_id_here":
+        staff_schedule_liff_id = None
     return BaseResponse(
         data=LineIdentityRuntimeConfigResponse(
             liff_id=liff_id,
             public_base_url=_safe_line_public_base_url(),
+            staff_schedule_liff_id=staff_schedule_liff_id,
         )
     )
 
