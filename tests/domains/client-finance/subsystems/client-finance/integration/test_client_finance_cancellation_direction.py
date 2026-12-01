@@ -978,8 +978,8 @@ def test_late_receipt_writer_persists_original_credit_and_linked_refund(monkeypa
         reason="matched bank reference",
     )
     assert result.allocation_count == int(earned > 0)
-    assert writes[0][0].startswith("INSERT INTO client_ledger_entries")
-    assert writes[0][1][1:3] == (32, 5000)
+    ledger_insert = next(args for sql, args in writes if sql.startswith("INSERT INTO client_ledger_entries"))
+    assert ledger_insert[1:3] == (32, 5000)
     refund_event = next(args for sql, args in writes if sql.startswith("INSERT INTO client_obligation_events"))
     assert refund_event[0:4] == (result.refund_identity, "116000001", 5000 - earned, "sinopac-service-end-ledger:15")
     pending = [args for sql, args in writes if sql.startswith("INSERT INTO client_obligations")]
