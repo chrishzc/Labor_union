@@ -665,10 +665,17 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_advance_cor
         return pymysql.connect(**{**config, 'database': database,
             'cursorclass': pymysql.cursors.DictCursor, 'charset': 'utf8mb4', 'autocommit': False})
 
+    from subsystems.client_finance.virtual_account_resolution import resolve_case_virtual_account
+
+    with connection.cursor() as cursor:
+        case_account = resolve_case_virtual_account(cursor, _CASE_NO)
+    assert case_account['result'] == 'resolved'
+    assert case_account['virtual_account'] == '99781699115999'
     with monkeypatch.context() as patch:
         patch.setattr(finance_import_dependencies, 'get_connection', isolated_bank_connection)
-        batch = subsidy_bank_source(connection, tmp_path, _CASE_NO, '', 'advance', bare_case=True,
-                                     cash=12000, transaction_date=date(2026, 12, 15))
+        batch = subsidy_bank_source(connection, tmp_path, _CASE_NO, '', 'advance',
+                                     cash=12000, transaction_date=date(2026, 12, 15),
+                                     memo_override='HC' + case_account['virtual_account'][-6:])
     bank_plan = app.preview_batch(batch, CorrelationId('advance-original-evidence'))
     assert len(bank_plan.dispatchable_rows) == 1, (
         f'original lawful Taishin source must be dispatchable, rows: '
