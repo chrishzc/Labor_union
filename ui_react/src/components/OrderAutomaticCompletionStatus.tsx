@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { serviceArrangementStatusClient, type AutomaticCompletionStatus } from '../api/scheduling/service_arrangement_status_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
+import { sessionClient } from '../api/auth/session_client';
 
 type CompletionProps = { caseNo: string; revision: number; onObserved?: () => void };
 
@@ -77,7 +78,7 @@ export function OrderAutomaticCompletionStatus(props: CompletionProps) {
 
 function CaseAutomaticCompletionStatus({ caseNo, revision, onObserved }: CompletionProps) {
   const [readResult, setReadResult] = useState<CompletionRead | null>(null);
-  const [syncPreviewOpen, setSyncPreviewOpen] = useState(false);
+  const [syncSnapshot, setSyncSnapshot] = useState<{ current: string | null; formal: string | null; version: number; fingerprint: string } | null>(null);
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   useEffect(() => {
@@ -142,23 +143,24 @@ function CaseAutomaticCompletionStatus({ caseNo, revision, onObserved }: Complet
           )}
         </dl>
         <p>{message.detail}</p>
-        {status.completion_date_sync_available && status.completion_date_sync_fingerprint && (
-          syncPreviewOpen ? (
+        {status.completion_date_sync_available && status.completion_date_sync_fingerprint && sessionClient.getUser()?.capabilities.includes('line.matching.override') && (
+          syncSnapshot ? (
             <div>
-              <p>訂單結束日將由 {status.current_actual_end_date} 同步為正式班表最後一日 {status.formal_last_service_date}。只同步日期，不改班表與帳務。</p>
+              <p>訂單結束日將由 {syncSnapshot.current} 同步為正式班表最後一日 {syncSnapshot.formal}。只同步日期，不改班表與帳務。</p>
+              {status.completion_date_sync_fingerprint !== syncSnapshot.fingerprint && <p role="alert">資料已變更，請關閉並重新開啟預覽後再確認。</p>}
               {syncError && <p role="alert">{syncError}</p>}
-              <button type="button" disabled={syncBusy} onClick={async () => {
+              <button type="button" disabled={syncBusy || status.completion_date_sync_fingerprint !== syncSnapshot.fingerprint} onClick={async () => {
                 setSyncBusy(true); setSyncError(null);
                 try {
-                  await serviceArrangementStatusClient.syncCompletionDate(caseNo, status.expected_order_version, status.completion_date_sync_fingerprint!);
-                  setSyncPreviewOpen(false); onObserved?.();
+                  await serviceArrangementStatusClient.syncCompletionDate(caseNo, syncSnapshot.version, syncSnapshot.fingerprint);
+                  setSyncSnapshot(null); onObserved?.();
                 } catch { setSyncError('同步失敗，資料可能已更新，請重新讀取後再試。'); }
                 finally { setSyncBusy(false); }
               }}>確認同步</button>
-              <button type="button" disabled={syncBusy} onClick={() => setSyncPreviewOpen(false)}>取消</button>
+              <button type="button" disabled={syncBusy} onClick={() => setSyncSnapshot(null)}>取消</button>
             </div>
           ) : (
-            <button type="button" onClick={() => setSyncPreviewOpen(true)}>同步完工日期</button>
+            <button type="button" onClick={() => setSyncSnapshot({ current: status.current_actual_end_date, formal: status.formal_last_service_date, version: status.expected_order_version, fingerprint: status.completion_date_sync_fingerprint! })}>同步完工日期</button>
           )
         )}
         {blockerLabels.length > 0 && <ul aria-label="待核對事項">{blockerLabels.map(label => <li key={label}>{label}</li>)}</ul>}
