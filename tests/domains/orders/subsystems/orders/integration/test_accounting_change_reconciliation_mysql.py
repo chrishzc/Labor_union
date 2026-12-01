@@ -600,6 +600,131 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
         assert int(cursor.fetchone()['total']) == 12000
 
 
+@pytest.mark.parametrize('connection', (10,), indirect=True)
+@pytest.mark.parametrize('subsidy_paid_first', (False, True))
+def test_early_end_creates_refund_only_for_formally_received_surplus_advance_correction(
+        connection, monkeypatch, tmp_path, subsidy_paid_first):
+    """Reconcile the original scheme-2 refund before or after a closed-case correction.
+
+    Original service: 80h * 300 plus 2,400 floor fee = 26,400, all
+    reconciled. Correcting only the floor fee to zero leaves service
+    total 24,000 and subsidy 12,000; the separate general refund is 2,400.
+    """
+    from decimal import Decimal
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from infrastructure.mysql.pricing_configuration_repository import MySqlPricingConfigurationRepository
+    from subsystems.client_finance.pricing_configuration import PricingConfigurationApplication
+    from subsystems.finance_import.import_workflow import FinanceImportApplyRequest
+
+    subsidy_fixture = runpy.run_path(str(Path(__file__).resolve().parents[4]
+        / 'finance-import/subsystems/finance-import/integration/test_subsidy_confirmation_mysql.py'))
+    subsidy_bank_source, application = subsidy_fixture['bank_source'], subsidy_fixture['application']
+
+    pricing = PricingConfigurationApplication(
+        MySqlPricingConfigurationRepository(connection), lambda: MySqlUnitOfWork(connection))
+    change_fee(connection, 2400, 'advance-original-floor-fee')
+    facts, _ = pricing.query_case(_CASE_NO)
+    pricing.apply_case(_CASE_NO, CasePricingTerms('一般市民', IdentityRule.CITIZEN, Decimal(40),
+        HourlyRates(300, 300), HourlyRates(300, 300)), facts.revision, None,
+        'synthetic-accounting', '補助計價', 'pricing-advance-original')
+
+    original = {item['payment_stage']: item for item in receipt_application(connection).query(_CASE_NO)['obligations']}
+    targets = tuple(item['obligation_identity'] for item in original.values()
+                    if int(item['amount_due_ntd']) > 0)
+    assert sum(int(x['amount_due_ntd']) for x in original.values()) == 26400
+    receive(connection, bank_source(connection, 26400, targets), targets, 'advance-original-receipt')
+    cash_before = cash_snapshot(connection)
+
+    with connection.cursor() as cursor:
+        cursor.execute("UPDATE orders SET status='服務中',actual_start_date='2026-10-01',"
+                       "service_start_time='09:00:00',service_end_time='17:00:00',service_end_day_offset=0 "
+                       "WHERE case_no=%s", (_CASE_NO,))
+    connection.commit()
+    _finish_service_via_durable_worker(connection, monkeypatch, date(2026, 10, 10))
+
+    workspace = build_accounting_workspace(connection)
+    plan_version = workspace.query(_CASE_NO).subsidy_plan.version
+    plan = workspace.preview_subsidy_plan(_CASE_NO, 'advance', plan_version)
+    assert plan.blocker is None, f'scheme-2 confirmation blocked: {plan.blocker}'
+    workspace.save_subsidy_plan(_CASE_NO, 'advance', plan_version,
+        'manual:advance-original', 'synthetic-accounting', plan.fingerprint.value)
+    confirmed = workspace.query(_CASE_NO)
+    subsidy_returns = [item for item in confirmed.client_items if item.obligation_type == 'subsidy_return']
+    assert [(item.expected_ntd, item.actual_ntd, item.remaining_ntd) for item in subsidy_returns] == [(12000, 0, 12000)]
+    subsidy_identity = subsidy_returns[0].identity
+    assert str(subsidy_returns[0].due_date) == '2026-12-15'
+
+    app = application(connection)
+    from api.dependencies import finance_import as finance_import_dependencies
+
+    config = mysql_adapter._database_config_from_environment()
+    database = connection.db.decode() if isinstance(connection.db, bytes) else connection.db
+    assert config['host'] in {'127.0.0.1', 'localhost'} and database.startswith('lu_test_accounting_sync_')
+
+    def isolated_bank_connection():
+        return pymysql.connect(**{**config, 'database': database,
+            'cursorclass': pymysql.cursors.DictCursor, 'charset': 'utf8mb4', 'autocommit': False})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(finance_import_dependencies, 'get_connection', isolated_bank_connection)
+        batch = subsidy_bank_source(connection, tmp_path, _CASE_NO, '', 'advance', bare_case=True,
+                                     cash=12000, transaction_date=date(2026, 12, 15))
+    bank_plan = app.preview_batch(batch, CorrelationId('advance-original-evidence'))
+    assert len(bank_plan.dispatchable_rows) == 1, (
+        f'original lawful Taishin source must be dispatchable, rows: '
+        f'{[(row.pending_reason, row.target_identities) for row in bank_plan.rows]}')
+    assert bank_plan.rows[0].target_identities == (subsidy_identity,)
+
+    def apply_bank_batch():
+        receipt = app.apply_batch(FinanceImportApplyRequest(batch, ExpectedVersion(bank_plan.batch_version),
+            bank_plan.fingerprint, IdempotencyKey('advance-taishin:' + uuid4().hex),
+            ActorContext('synthetic-accounting'), '', CorrelationId('advance-original-evidence')))
+        assert receipt.reconciled_count == 1
+
+    if subsidy_paid_first:
+        apply_bank_batch()
+        paid = workspace.query(_CASE_NO)
+        settled = next(item for item in paid.client_items if item.identity == subsidy_identity)
+        assert (settled.actual_ntd, settled.remaining_ntd) == (12000, 0)
+
+    change_fee(connection, 0, 'advance-remove-extra-floor-fee', closed=True)
+
+    corrected = workspace.query(_CASE_NO)
+    assert corrected.subsidy_ntd == 12000
+    salary_total = sum(item.expected_ntd for item in corrected.staff_items
+                       if item.direction == 'payable' and item.summary_included)
+    assert salary_total == 24000
+    subsidy_returns = [item for item in corrected.client_items if item.obligation_type == 'subsidy_return']
+    assert [item.identity for item in subsidy_returns] == [subsidy_identity]
+    assert subsidy_returns[0].expected_ntd == 12000
+    assert str(subsidy_returns[0].due_date) == '2026-12-15'
+    refunds = [item for item in corrected.client_items if item.obligation_type == 'refund']
+    assert [(item.expected_ntd, item.actual_ntd, item.remaining_ntd) for item in refunds] == [(2400, 0, 2400)], (
+        f'expected Sinopac general refund 2400 (C 26400 - corrected T 24000), actual '
+        f'{[(item.expected_ntd, item.actual_ntd, item.remaining_ntd) for item in refunds]}')
+    assert str(refunds[0].due_date) == '2026-11-15'
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT COALESCE(SUM(amount_ntd),0) total FROM client_ledger_entries "
+                       "WHERE case_no=%s AND entry_type='receipt'", (_CASE_NO,))
+        assert int(cursor.fetchone()['total']) == 26400
+    after_cash = cash_snapshot(connection)
+    assert all(row in after_cash[table] for table, rows in cash_before.items() for row in rows)
+
+    if subsidy_paid_first:
+        settled = next(item for item in corrected.client_items if item.identity == subsidy_identity)
+        assert (settled.actual_ntd, settled.remaining_ntd) == (12000, 0)
+    else:
+        reread = app.preview_batch(batch, CorrelationId('advance-after-correction'))
+        assert len(reread.dispatchable_rows) == 1 and reread.rows[0].target_identities == (subsidy_identity,), (
+            f'after correction the original Taishin source must still target {subsidy_identity}, actual rows: '
+            f'{[(row.pending_reason, row.target_identities) for row in reread.rows]}')
+        bank_plan = reread
+        apply_bank_batch()
+        settled = next(item for item in workspace.query(_CASE_NO).client_items
+                       if item.identity == subsidy_identity)
+        assert (settled.actual_ntd, settled.remaining_ntd) == (12000, 0)
+
+
 def _finish_service_via_durable_worker(connection, monkeypatch, expected_end):
     from api.dependencies.durable_job_handlers import default_job_handlers
     from infrastructure.mysql.background_job_repository import BackgroundJobRepository
