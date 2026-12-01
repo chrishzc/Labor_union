@@ -229,6 +229,8 @@ def create_manual_non_citizen_case(
                 "_created_at": created_at.isoformat(),
             }
             survey.update(order_information_survey(copied_details))
+            if "other_babies_present" not in copied_details:
+                survey["_manual_other_babies_default"] = True
             # The visible new-case form owns the final birth count.
             survey["特殊計費:胎數"] = multi_birth_count
             if holiday_double_pay is not None:

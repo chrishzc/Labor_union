@@ -61,7 +61,7 @@ it('groups shared cases in a drawer, retains links across groups and closing, an
   fireEvent.click(openDrawer);
   const drawer = within(screen.getByRole('dialog', { name: '客戶 BeClass 人工配對' }));
   const sources = within(drawer.getByRole('region', { name: 'BeClass 問卷' }));
-  const cases = within(drawer.getByRole('region', { name: 'HCM 候選案件' }));
+  const cases = within(drawer.getByRole('region', { name: '候選案件' }));
   const check = screen.getByRole('button', { name: '檢查配對' });
   expect(check).toBeDisabled();
   expect(cases.getAllByRole('button', { name: /HCM-B/ })).toHaveLength(1);
