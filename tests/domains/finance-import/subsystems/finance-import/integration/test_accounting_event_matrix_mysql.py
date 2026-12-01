@@ -957,7 +957,7 @@ def test_terminal_sinopac_receipt_distinct_rows_only_add_their_confirmed_cash(
     first_imported_before_cancellation: bool,
 ) -> None:
     assert http is not None
-    case, _ = new_case(days=3, floor=500)
+    case, _ = new_case()
     write("UPDATE orders SET status='訂單成立' WHERE case_no=%s", (case,))
     first = None
     if first_imported_before_cancellation:
