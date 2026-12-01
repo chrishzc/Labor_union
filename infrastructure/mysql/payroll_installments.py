@@ -71,14 +71,21 @@ def persist_payroll_installments(cursor, case_no, candidate, identities=None, *,
     completed_on = row["actual_end_date"] if row else None
     for item in tiered:
         assignment_id = int(item.assignment_identity.rsplit(":", 1)[-1]) if identities is None else identities[item.assignment_identity]
-        cursor.execute("SELECT obligation_identity FROM staff_obligations WHERE case_no=%s AND assignment_id=%s "
-            "AND obligation_kind='service_pay' AND direction='payable_to_staff' AND status<>'cancelled' FOR UPDATE", (case_no, assignment_id))
+        cursor.execute(
+            "SELECT obligation_identity,"
+            "(payout_history_exists OR EXISTS(SELECT 1 FROM staff_payout_obligation_links l "
+            "WHERE l.obligation_identity=staff_obligations.obligation_identity)) AS has_payout "
+            "FROM staff_obligations WHERE case_no=%s AND assignment_id=%s "
+            "AND obligation_kind='service_pay' AND direction='payable_to_staff' AND status<>'cancelled' FOR UPDATE",
+            (case_no, assignment_id),
+        )
         roots = tuple(cursor.fetchall())
         if len(roots) != 1:
             if not roots and item.total_payable.amount == 0:
                 continue
             raise ValueError("payroll_installment_root_ambiguous")
         identity = roots[0]["obligation_identity"]
+        has_payout = bool(roots[0].get("has_payout"))
         cursor.execute('SELECT effective_ntd,settlement_base_ntd FROM payroll_amount_controls WHERE obligation_identity=%s',(identity,))
         control=cursor.fetchone()
         if control and control['settlement_base_ntd'] is not None:
@@ -87,11 +94,11 @@ def persist_payroll_installments(cursor, case_no, candidate, identities=None, *,
             continue
         effective=int(control['effective_ntd']) if control else None
         portions = {portion.funding_kind: portion for portion in payroll_installments(item, completed_on,effective_total=effective)}
+        due_clause = "due_date=COALESCE(due_date,VALUES(due_date))" if has_payout else "due_date=VALUES(due_date)"
         for kind in ("client", "subsidy"):
             portion = portions.get(kind)
             cursor.execute("INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
-                "VALUES(%s,%s,%s,%s) ON DUPLICATE KEY UPDATE amount_ntd=VALUES(amount_ntd),"
-                "due_date=COALESCE(due_date,VALUES(due_date))",
+                "VALUES(%s,%s,%s,%s) ON DUPLICATE KEY UPDATE amount_ntd=VALUES(amount_ntd)," + due_clause,
                 (identity, kind, portion.amount if portion else 0, portion.due_date if portion else None))
 
 

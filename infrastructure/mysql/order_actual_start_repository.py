@@ -632,6 +632,76 @@ class MySqlOrderActualStartRepository:
             if cursor.rowcount != 1:
                 raise RuntimeError("actual_start_event_not_found")
 
+    def synchronize_accounting_after_actual_start(
+        self,
+        request,
+        preview,
+        receipt,
+        event_id: int,
+    ) -> None:
+        if not preview.scheduling.assignments:
+            return
+        status_value = (
+            receipt.lifecycle_status.value
+            if isinstance(receipt.lifecycle_status, OrderLifecycleStatus)
+            else str(receipt.lifecycle_status)
+        )
+        if status_value.startswith("歷史") or status_value in (
+            OrderLifecycleStatus.COMPLETED.value,
+            OrderLifecycleStatus.CANCELLED.value,
+            OrderLifecycleStatus.ESTABLISHED_UNSERVED.value,
+        ):
+            return
+        from infrastructure.mysql.automatic_client_accounting import synchronize_client_charges
+        from infrastructure.mysql.holiday_repricing import load_frozen_holiday_amounts
+        from infrastructure.mysql.order_terms_read_model import _enabled_holiday_dates, select_order
+        from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
+        from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
+
+        with self._connection.cursor() as cursor:
+            order = select_order(cursor, request.case_no, lock=True)
+            enabled_holidays = _enabled_holiday_dates(cursor, order, lock=True)
+            new_dates = {
+                day
+                for item in preview.scheduling.assignments
+                for day in item.service_dates
+            }
+            frozen = load_frozen_holiday_amounts(cursor, request.case_no, lock=True)
+            prior_holiday = False
+            if frozen is not None and enabled_holidays:
+                prior_holiday = any(day in enabled_holidays for day in new_dates)
+                if not prior_holiday:
+                    cursor.execute(
+                        "SELECT 1 FROM staff_schedule s JOIN scheduling_generations g ON g.id=s.generation_id "
+                        "WHERE g.case_no=%s AND s.is_work_day=1 AND s.is_double_pay=1 LIMIT 1 FOR UPDATE",
+                        (request.case_no,),
+                    )
+                    prior_holiday = cursor.fetchone() is not None
+            if frozen is not None and prior_holiday:
+                # 22A bilateral protection: preserve already-paid/reconciled amounts when holidays are involved.
+                return
+            synchronize_client_charges(
+                cursor,
+                request.case_no,
+                actor=request.actor,
+                key=IdempotencyKey(f"actual-start-finance:{request.idempotency_key.value}"),
+                correlation_id=request.correlation_id,
+                source_family="actual_start",
+                source_id=str(event_id),
+            )
+            cursor.execute(
+                "SELECT 1 FROM payroll_case_accounts WHERE case_no=%s FOR UPDATE",
+                (request.case_no,),
+            )
+            has_payroll_account = cursor.fetchone() is not None
+        if has_payroll_account:
+            PayrollRebuildWorkflow(MySqlPayrollRebuildRepository(self._connection), None).synchronize_in_unit_of_work(
+                request.case_no,
+                actor=request.actor,
+                key=IdempotencyKey(f"actual-start-payroll:{request.idempotency_key.value}"),
+                correlation_id=request.correlation_id,
+            )
+
 
 def _select_actual_start_order(cursor, case_no, for_update):
     lock_clause = " FOR UPDATE" if for_update else ""

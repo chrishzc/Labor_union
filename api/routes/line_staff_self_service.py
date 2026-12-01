@@ -179,9 +179,11 @@ def monthly_payouts(
     line_user_id = _verified_line_user_id(payload)
     with open_line_unit_of_work() as unit_of_work:
         staff = _required_staff(unit_of_work.customer_service.staff_subject(line_user_id.value))
-        items = StaffPayoutSelfServiceQuery(
+        payout_query = StaffPayoutSelfServiceQuery(
             unit_of_work.staff_payout_self_service
-        ).query(int(staff["staff_id"]), year, month)
+        )
+        items = payout_query.query(int(staff["staff_id"]), year, month)
+        unscheduled_items = payout_query.query_unscheduled(int(staff["staff_id"]))
     return BaseResponse(
         data=StaffPayoutPageView(
             staff_id=int(staff["staff_id"]),
@@ -189,6 +191,7 @@ def monthly_payouts(
             year=year,
             month=month,
             items=list(items),
+            unscheduled_items=list(unscheduled_items),
         )
     )
 

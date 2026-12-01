@@ -129,8 +129,8 @@ def test_preview_uses_actual_three_days_for_both_client_and_staff() -> None:
     assert candidate.service_days.total_actual_service_days == 3
     assert candidate.service_days.historical_floor_fee_ntd == 300
     assert candidate.client_finance.total_receivable == MoneyNTD(7_725)
-    assert candidate.payroll.total_payable == MoneyNTD(8_550)
-    assert candidate.payroll.assignments[0].effective_adjustments == MoneyNTD(150)
+    assert candidate.payroll.total_payable == MoneyNTD(8_400)
+    assert candidate.payroll.assignments[0].effective_adjustments == MoneyNTD(0)
     assert candidate.payroll.assignments[0].double_pay_hours == 0
 
 

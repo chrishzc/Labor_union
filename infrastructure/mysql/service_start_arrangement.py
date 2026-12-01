@@ -113,6 +113,7 @@ class MySqlServiceStartArrangement:
                 request['case_no'], start_date, ExpectedVersion(preview.order_version),
                 ExpectedVersion(preview.scheduling_version), preview.fingerprint,
                 IdempotencyKey('start-date:'+key), who, '', cid))
+            return self.repository.effective_schedule_result(request["case_no"])
         else:
             if not self._initial(request, start_date, who, cid, key):
                 return None
