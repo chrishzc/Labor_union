@@ -813,6 +813,15 @@ def test_late_sinopac_owner_preview_requires_real_case_and_prices_earned_service
                 self.row = {"confirmation": None}
             elif "FROM order_lifecycle_control_state" in sql:
                 self.row = {"cancellation_event_id": 12}
+            elif "precontract_service_commitments" in sql:
+                assert parameters == (order["case_no"],)
+                self.row = None
+            elif "order_contract_completion_apply_receipts" in sql:
+                assert parameters == (order["case_no"], order["case_no"])
+                self.row = None
+            elif "original_deposit_is_formal_zero" in sql:
+                assert parameters == (order["case_no"], 12)
+                self.row = None
             elif "FROM client_obligations" not in sql:
                 raise AssertionError(sql)
 
@@ -885,6 +894,15 @@ def test_historical_classification_only_receipt_requires_same_case_formal_prior_
                     "confirmation": {"confirmed_established": True, "confirmed_actual_service_day_count": 0,
                                      "classification_only": True},
                 }
+            elif "precontract_service_commitments" in sql:
+                assert parameters == (case,)
+                self.row = None
+            elif "order_contract_completion_apply_receipts" in sql:
+                assert parameters == (case, case)
+                self.row = None
+            elif "original_deposit_is_formal_zero" in sql:
+                assert parameters == (case, prior_event)
+                self.row = None
             elif "FROM order_cancellation_apply_receipts" in sql:
                 assert parameters == (case, 22, 4)
                 self.row = {"cancellation_event_id": prior_event} if prior_event is not None else None

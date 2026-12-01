@@ -990,6 +990,18 @@ def _record_original_precontract_deposit(case: str) -> None:
     from shared_kernel.money import MoneyNTD
     from subsystems.orders.contract_completion_workflow import ContractCompletionClientFinanceCommand
 
+    existing = rows(
+        "SELECT e.after_amount_ntd FROM client_obligations o "
+        "JOIN client_obligation_events e ON e.id=o.current_event_id "
+        "WHERE o.obligation_identity=%s AND o.case_no=%s "
+        "AND o.obligation_type='deposit' AND o.direction='receivable_from_client'",
+        (f"client-obligation:{case}:deposit", case),
+    )
+    if existing:
+        # Formal intake already established the canonical deposit; signing
+        # reuses it instead of inserting the same obligation again.
+        assert [int(row["after_amount_ntd"]) for row in existing] == [12600]
+        return
     # The matching snapshot is a source fixture; the deposit event is written
     # by the same Client Finance planner/writer as the actual signing path.
     matching_id = write(
