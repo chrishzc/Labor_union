@@ -406,6 +406,48 @@ def test_early_end_creates_refund_only_for_formally_received_surplus(connection,
         assert cursor.fetchone() == {'actual_end_date': days[-1], 'status': '服務中'}
 
 
+@pytest.mark.parametrize('connection', (10,), indirect=True)
+def test_early_end_creates_refund_only_for_formally_received_surplus_blocks_before_last_shift(connection):
+    """The same calendar day is insufficient before the last shift ends."""
+    change_fee(connection, 1000, 'terms-before-future-shortening')
+    original = {item['payment_stage']: item for item in receipt_application(connection).query(_CASE_NO)['obligations']}
+    deposit = original['deposit']['obligation_identity']
+    first = original['first']['obligation_identity']
+    receive(connection, bank_source(connection, 17000, (deposit,)), (deposit,), 'future-original-deposit')
+    receive(connection, bank_source(connection, 3000, (first,)), (first,), 'future-original-first', partial=True)
+    with connection.cursor() as cursor:
+        cursor.execute("UPDATE orders SET status='服務中',actual_start_date='2026-10-01',"
+                       "service_start_time='09:00:00',service_end_time='17:00:00',service_end_day_offset=0 "
+                       "WHERE case_no=%s", (_CASE_NO,))
+        cursor.execute('SELECT a.id FROM case_staff_assignments a JOIN scheduling_aggregates s '
+                       'ON s.case_no=a.case_no AND s.effective_generation_id=a.generation_id '
+                       'WHERE a.case_no=%s', (_CASE_NO,))
+        assignment_id = cursor.fetchone()['id']
+    connection.commit()
+
+    workspace = build_accounting_workspace(connection)
+    cash_before = cash_snapshot(connection)
+    repository = MySqlOrderTermsRepository(connection)
+    facts = repository.load_for_query(_CASE_NO)
+    proposed = replace(facts.registry.order.terms, service_days=5)
+    days = tuple(date(2026, 10, 1) + timedelta(days=index) for index in range(5))
+    replacement = dict(replacement_service_dates=days, replacement_allocations=((assignment_id, 5),),
+                       replacement_assignment_dates=((assignment_id, days),), allow_started_service_change=True)
+    clock = FixedBusinessClock(datetime(2026, 10, 5, 16, 59, tzinfo=TAIPEI_TIME_ZONE))
+    workflow = OrderTermsWorkflow(repository, lambda: MySqlUnitOfWork(connection), clock)
+    preview = workflow.preview(_CASE_NO, proposed, **replacement)
+    assert preview.lifecycle_impact.completion_instant == datetime(2026, 10, 5, 17, tzinfo=TAIPEI_TIME_ZONE)
+    request = OrderTermsApplyRequest(_CASE_NO, proposed, ExpectedVersion(preview.order_version),
+        ExpectedVersion(preview.scheduling_version), ExpectedVersion(preview.client_finance_version),
+        ExpectedVersion(preview.payroll_version), preview.fingerprint, IdempotencyKey('shorten-before-final-shift'),
+        ActorContext('synthetic-accounting'), '確認實際服務五天', CorrelationId('shorten-before-final-shift'), **replacement)
+    receipt = workflow.apply(request)
+    assert workflow.apply(request) == receipt
+    assert cash_snapshot(connection) == cash_before
+    assert repository.load_for_query(_CASE_NO).registry.order.terms.service_days == 5
+    assert not any(item.obligation_type == 'refund' for item in workspace.query(_CASE_NO).client_items)
+
+
 def _finish_yesterdays_service_via_durable_worker(connection, monkeypatch):
     from api.dependencies.durable_job_handlers import default_job_handlers
     from infrastructure.mysql.background_job_repository import BackgroundJobRepository
