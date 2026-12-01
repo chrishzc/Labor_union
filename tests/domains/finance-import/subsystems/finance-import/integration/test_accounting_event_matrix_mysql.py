@@ -952,6 +952,87 @@ def test_terminal_sinopac_receipt_cancels_without_inventing_receivable(import_be
     assert snapshot(case) == after
 
 
+@pytest.mark.parametrize("first_imported_before_cancellation", [True, False])
+def test_terminal_sinopac_receipt_distinct_rows_only_add_their_confirmed_cash(
+    first_imported_before_cancellation: bool,
+) -> None:
+    assert http is not None
+    case, _ = new_case(days=3, floor=500)
+    write("UPDATE orders SET status='訂單成立' WHERE case_no=%s", (case,))
+    first = None
+    if first_imported_before_cancellation:
+        first, _ = stage(case, 4000, 25, incoming=True)
+    cancel(case, [], fee=2000)
+    if first is None:
+        first, _ = stage(case, 4000, 25, incoming=True)
+    second, _ = stage(case, 3700, 26, incoming=True)
+    assert first != second
+
+    initial = snapshot(case)
+    assert initial["order"][0]["status"] == "成立後未服務"
+    assert initial["ledger"] == []
+    assert not any(item["obligation_type"] == "refund" for item in initial["client"])
+    url = "/api/v1/finance-import/corrections"
+    for row, amount, incremental_refund, expected_total in (
+        (first, 4000, 2000, 4000),
+        (second, 3700, 3700, 7700),
+    ):
+        selection = {
+            "row_identity": f"finance-import-row:{row}",
+            "classification_type": "client_receipt",
+            "target_obligation_identities": [],
+            "service_end_case_no": case,
+            "reason": "Verified original incoming payment",
+            "evidence": ["Synthetic original Sinopac statement"],
+        }
+        before = snapshot(case)
+        preview = checked(http.post(url + "/preview", json=selection))
+        assert preview["candidate"]["service_end_receipt"]["new_refund_ntd"] == incremental_refund
+        assert snapshot(case) == before
+        body = {
+            **selection,
+            **{f"expected_{owner}_version": preview[f"{owner}_version"]
+               for owner in ("batch", "canonical_fact", "alert")},
+            "preview_fingerprint": preview["preview_fingerprint"],
+        }
+        key = {"Idempotency-Key": f"{case}:terminal-receipt:{row}"}
+        accepted = checked(http.post(url + "/apply", json=body, headers=key), 202)
+        jobs(accepted)
+        outcome = checked(http.get(
+            f"/api/v1/finance-import/jobs/{accepted['job_id']}/correction-outcome"))
+        assert outcome["receipt"]["row_identity"] == selection["row_identity"]
+        after = snapshot(case)
+        assert [item["entry_type"] for item in after["ledger"]] == ["receipt"] * (
+            len(before["ledger"]) + 1
+        )
+        assert [int(item["amount_ntd"]) for item in after["ledger"]] == [
+            *(int(item["amount_ntd"]) for item in before["ledger"]), amount,
+        ]
+        assert sum(int(item["amount_ntd"]) for item in after["ledger"]) == expected_total
+        assert checked(http.post(url + "/apply", json=body, headers=key), 202)["replayed"] is True
+        assert http.post(url + "/preview", json=selection).status_code == 409
+        assert snapshot(case) == after
+
+    after = snapshot(case)
+    for unchanged in ("order", "schedule", "payroll"):
+        assert after[unchanged] == initial[unchanged]
+    assert not any(item["status"] == "open" and item["direction"] == "receivable_from_client"
+                   for item in after["client"])
+    refunds = [item for item in after["client"] if item["obligation_type"] == "refund"]
+    assert sorted((item["status"], int(item["amount_due_ntd"])) for item in refunds) == [
+        ("open", 2000), ("open", 3700),
+    ]
+    from infrastructure.mysql.client_payments_query_repository import query_cancellation_accounting
+
+    connection = mysql_adapter.get_connection()
+    try:
+        settlement = query_cancellation_accounting(connection, case)
+        assert settlement is not None and settlement.net_received_ntd == 7700
+        assert settlement.refund_due_ntd == 5700 and settlement.bank_refunded_ntd == 0
+    finally:
+        connection.close()
+
+
 def _seed_older_service_total(case):
     write("INSERT INTO admin_command_receipts "
           "(command_family,idempotency_key,request_fingerprint,preview_fingerprint,actor,reason,result_snapshot) "
