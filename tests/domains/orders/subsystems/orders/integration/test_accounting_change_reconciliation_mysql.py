@@ -448,6 +448,173 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_blocks_befo
     assert not any(item.obligation_type == 'refund' for item in workspace.query(_CASE_NO).client_items)
 
 
+@pytest.mark.parametrize('connection', (10,), indirect=True)
+def test_early_end_creates_refund_only_for_formally_received_surplus_split_scheme1(connection, monkeypatch):
+    """Early completion x scheme-1 partial subsidy with deposit-only receipts.
+
+    Independent oracle from the pricing inputs chosen here: citizen rule,
+    300 NTD/hour, 40 subsidy hours, 8 service hours/day. Only the deposit
+    stage (12,000) is received, below the original 24,000 total. After
+    shortening to 6 days the salary total is 48*300=14,400, the subsidy is
+    40*300=12,000, and the formal self-pay is 2,400, so the general refund
+    must be 12,000-2,400=9,600 once scheme 1 is confirmed at completion.
+    The subsidy is never client cash.
+    """
+    from decimal import Decimal
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from infrastructure.mysql.pricing_configuration_repository import MySqlPricingConfigurationRepository
+    from subsystems.client_finance.pricing_configuration import PricingConfigurationApplication
+
+    pricing = PricingConfigurationApplication(
+        MySqlPricingConfigurationRepository(connection), lambda: MySqlUnitOfWork(connection))
+    facts, _ = pricing.query_case(_CASE_NO)
+    terms = CasePricingTerms('一般市民', IdentityRule.CITIZEN, Decimal(40),
+                             HourlyRates(300, 300), HourlyRates(300, 300))
+    pricing.apply_case(_CASE_NO, terms, facts.revision, None,
+                       'synthetic-accounting', '補助計價', 'pricing-split-deposit-only')
+
+    original = {item['payment_stage']: item for item in receipt_application(connection).query(_CASE_NO)['obligations']}
+    assert int(original['deposit']['amount_due_ntd']) == 12000
+    assert int(original['first']['amount_due_ntd']) == 12000
+    deposit = original['deposit']['obligation_identity']
+    receive(connection, bank_source(connection, 12000, (deposit,)), (deposit,), 'split-deposit-only-receipt')
+    cash_before = cash_snapshot(connection)
+
+    with connection.cursor() as cursor:
+        cursor.execute("UPDATE orders SET status='服務中',actual_start_date='2026-10-01',"
+                       "service_start_time='09:00:00',service_end_time='17:00:00',service_end_day_offset=0 "
+                       "WHERE case_no=%s", (_CASE_NO,))
+        cursor.execute('SELECT a.id FROM case_staff_assignments a JOIN scheduling_aggregates s '
+                       'ON s.case_no=a.case_no AND s.effective_generation_id=a.generation_id '
+                       'WHERE a.case_no=%s', (_CASE_NO,))
+        assignment_id = cursor.fetchone()['id']
+    connection.commit()
+
+    workspace = build_accounting_workspace(connection)
+    repository = MySqlOrderTermsRepository(connection)
+    facts = repository.load_for_query(_CASE_NO)
+    proposed = replace(facts.registry.order.terms, service_days=6)
+    days = tuple(date(2026, 10, 1) + timedelta(days=index) for index in range(6))
+    replacement = dict(replacement_service_dates=days, replacement_allocations=((assignment_id, 6),),
+                       replacement_assignment_dates=((assignment_id, days),), allow_started_service_change=True)
+    workflow = OrderTermsWorkflow(repository, lambda: MySqlUnitOfWork(connection),
+        FixedBusinessClock(datetime(2026, 10, 7, 12, tzinfo=TAIPEI_TIME_ZONE)))
+    preview = workflow.preview(_CASE_NO, proposed, **replacement)
+    request = OrderTermsApplyRequest(_CASE_NO, proposed, ExpectedVersion(preview.order_version),
+        ExpectedVersion(preview.scheduling_version), ExpectedVersion(preview.client_finance_version),
+        ExpectedVersion(preview.payroll_version), preview.fingerprint, IdempotencyKey('split-shorten-10-to-6'),
+        ActorContext('synthetic-accounting'), '確認實際服務六天', CorrelationId('split-shorten-10-to-6'), **replacement)
+    receipt = workflow.apply(request)
+    assert workflow.apply(request) == receipt
+    assert cash_snapshot(connection) == cash_before
+
+    after = workspace.query(_CASE_NO)
+    stages = [item for item in after.client_items if item.payment_stage in {'deposit', 'first', 'second'}]
+    assert sum(item.expected_ntd for item in stages) == 14400
+    assert after.subsidy_ntd == 12000
+    salary_total = sum(item.expected_ntd for item in after.staff_items
+                       if item.direction == 'payable' and item.summary_included)
+    assert 0 < after.subsidy_ntd < salary_total == 14400
+    assert not any(item.obligation_type == 'subsidy_return' for item in after.client_items)
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT status,actual_end_date FROM orders WHERE case_no=%s', (_CASE_NO,))
+        assert cursor.fetchone() == {'status': '服務中', 'actual_end_date': date(2026, 10, 6)}
+
+    _finish_service_via_durable_worker(connection, monkeypatch, date(2026, 10, 6))
+
+    plan_version = workspace.query(_CASE_NO).subsidy_plan.version
+    plan = workspace.preview_subsidy_plan(_CASE_NO, 'split', plan_version)
+    assert plan.blocker is None, f'scheme-1 confirmation blocked: {plan.blocker}'
+    assert {(item.recipient, item.amount_ntd) for item in plan.payables} == {
+        ('staff:client', 2400), ('staff:subsidy', 12000)}
+    workspace.save_subsidy_plan(_CASE_NO, 'split', plan_version,
+        'manual:split-deposit-only', 'synthetic-accounting', plan.fingerprint.value)
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT funding_kind,amount_ntd FROM staff_obligation_installments '
+                       'WHERE obligation_identity IN (SELECT obligation_identity FROM staff_obligations WHERE case_no=%s)',
+                       (_CASE_NO,))
+        assert {(row['funding_kind'], int(row['amount_ntd'])) for row in cursor.fetchall()} == {
+            ('client', 2400), ('subsidy', 12000)}
+
+    confirmed = workspace.query(_CASE_NO)
+    assert confirmed.scheme == 'split'
+    confirmed_refunds = [item for item in confirmed.client_items if item.obligation_type == 'refund']
+    assert [(item.expected_ntd, item.actual_ntd, item.remaining_ntd) for item in confirmed_refunds] == [
+        (9600, 0, 9600)
+    ], 'Confirmed scheme 1 must not wait for staff payouts to establish the client refund.'
+    staff_item = next(item for item in confirmed.staff_items
+                      if item.direction == 'payable' and item.summary_included)
+    assert staff_item.expected_ntd == 14400
+
+    supplement = CaseManualSupplementService(MySqlCaseManualSupplementRepository(connection))
+    for bank, amount, when, key, mode in (
+        ('taishin', 12000, '2026-12-15', 'split-deposit-staff-subsidy', 'partial'),
+        ('sinopac', 2400, '2026-11-15', 'split-deposit-staff-client', 'exact'),
+    ):
+        with MySqlUnitOfWork(connection) as unit:
+            supplement.execute(_CASE_NO, bank, 'staff_salary', staff_item.identity, amount, when,
+                '合成原出款', key, 'synthetic-accounting', mode)
+            unit.commit()
+
+    settled_staff = workspace.query(_CASE_NO)
+    staff_item = next(item for item in settled_staff.staff_items
+                      if item.direction == 'payable' and item.summary_included)
+    assert (staff_item.actual_ntd, staff_item.remaining_ntd) == (14400, 0)
+    refunds = [item for item in settled_staff.client_items if item.obligation_type == 'refund']
+    refund_total = sum(item.expected_ntd for item in refunds)
+    assert refund_total == 9600, (
+        f'expected general refund 9600 (verified client cash 12000 - formal self-pay 2400), '
+        f'actual {refund_total} from {[(item.expected_ntd, item.actual_ntd, item.remaining_ntd) for item in refunds]}')
+    assert str(refunds[0].due_date) == '2026-11-15'
+
+    with MySqlUnitOfWork(connection) as unit:
+        supplement.execute(_CASE_NO, 'sinopac', 'client_refund', refunds[0].identity, 9600,
+            '2026-11-15', '合成原出款', 'split-deposit-general-refund', 'synthetic-accounting')
+        unit.commit()
+
+    settled = workspace.query(_CASE_NO)
+    refund = next(item for item in settled.client_items if item.obligation_type == 'refund')
+    assert (refund.actual_ntd, refund.remaining_ntd) == (9600, 0)
+    after_cash = cash_snapshot(connection)
+    assert all(row in after_cash[table] for table, rows in cash_before.items() for row in rows)
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT COALESCE(SUM(amount_ntd),0) total FROM client_ledger_entries "
+                       "WHERE case_no=%s AND entry_type='receipt'", (_CASE_NO,))
+        assert int(cursor.fetchone()['total']) == 12000
+
+
+def _finish_service_via_durable_worker(connection, monkeypatch, expected_end):
+    from api.dependencies.durable_job_handlers import default_job_handlers
+    from infrastructure.mysql.background_job_repository import BackgroundJobRepository
+    from infrastructure.mysql.order_auto_completion_job_repository import MySqlDueOrderAutoCompletionRepository
+    from subsystems.jobs.command_application import DurableJobCommandApplication
+    from subsystems.jobs.durable_job_worker import DurableJobWorker
+    from subsystems.orders.auto_completion_job_dispatch import AutoCompletionJobDispatcher
+
+    config = mysql_adapter._database_config_from_environment()
+    database = connection.db.decode() if isinstance(connection.db, bytes) else connection.db
+    assert database.startswith('lu_test_accounting_sync_')
+
+    def isolated_connection():
+        return pymysql.connect(**{**config, 'database': database, 'cursorclass': pymysql.cursors.DictCursor,
+                                  'charset': 'utf8mb4', 'autocommit': False})
+
+    repository = BackgroundJobRepository(connection)
+    dispatcher = AutoCompletionJobDispatcher(MySqlDueOrderAutoCompletionRepository(connection),
+        DurableJobCommandApplication(repository, connection))
+    today = datetime.combine(expected_end + timedelta(days=1), datetime.min.time(), tzinfo=TAIPEI_TIME_ZONE)
+    dispatch = dispatcher.dispatch_due_orders(today)
+    assert dispatch.scanned_count == dispatch.enqueued_count == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(mysql_adapter, 'get_connection', isolated_connection)
+        worker = DurableJobWorker(repository, connection, default_job_handlers(), 'split-deposit-only', retry_delay_seconds=0)
+        assert worker.recover_and_run_once() is True
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT status,actual_end_date FROM orders WHERE case_no=%s', (_CASE_NO,))
+        assert cursor.fetchone() == {'status': '訂單完成', 'actual_end_date': expected_end}
+    assert dispatcher.dispatch_due_orders(today).scanned_count == 0
+
+
 def _finish_yesterdays_service_via_durable_worker(connection, monkeypatch):
     from api.dependencies.durable_job_handlers import default_job_handlers
     from infrastructure.mysql.background_job_repository import BackgroundJobRepository
