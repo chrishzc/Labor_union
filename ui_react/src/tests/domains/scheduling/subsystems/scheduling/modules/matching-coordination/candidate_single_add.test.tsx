@@ -70,7 +70,7 @@ it.each(['workbench', 'legacy'] as const)('shows the waiting-deposit advisory wi
   }
 });
 
-it('shows one reminder for formal conflicts mixed with waiting-deposit warnings', async () => {
+it('keeps each conflicting case and known range once, without daily or advisory detail', async () => {
   mocks.query.mockResolvedValue(pool([]));
   mocks.search.mockResolvedValueOnce({ case_no: 'CASE-ADD', planned_start_date: '2026-09-01', planned_end_date: '2026-09-05',
     candidate_options: [{ ...option(11, '月嫂甲'), supported_day_count: 4, coverage_day_count: 4,
@@ -86,14 +86,19 @@ it('shows one reminder for formal conflicts mixed with waiting-deposit warnings'
       full_case_coverage: false, full_selected_segment_coverage: false, uncovered_segment_dates: ['2026-09-02'] }], conflicts: [
       { staff_id: 11, segment_index: 0, work_date: '2026-09-01', reason_code: 'active_lock', case_no: 'CASE-DEPOSIT' },
       { staff_id: 11, segment_index: 0, work_date: '2026-09-02', reason_code: 'assignment', case_no: '115000205',
-        service_start_at: '2026-09-02T09:00:00+08:00', service_end_at: '2026-09-02T17:00:00+08:00' },
-      { staff_id: 11, segment_index: 0, work_date: '2026-09-02', reason_code: 'schedule', case_no: '115000205' },
+        service_start_at: '2026-09-02T09:00:00+08:00', service_end_at: '2026-09-02T17:00:00+08:00',
+        assignment_start_date: '2026-08-25', assignment_end_date: '2026-09-10' },
+      { staff_id: 11, segment_index: 0, work_date: '2026-09-02', reason_code: 'schedule', case_no: '115000205',
+        assignment_start_date: '2026-08-25', assignment_end_date: '2026-09-10' },
+      { staff_id: 11, segment_index: 0, work_date: '2026-09-02', reason_code: 'schedule', case_no: '115000208' },
     ] });
   await search();
   const conflictGroup = screen.getByRole('region', { name: '有日期衝突' });
   expect(conflictGroup).toBeVisible();
   expect(within(conflictGroup).getAllByText('詳細檔期請查看排班日曆。')).toHaveLength(1);
-  expect(conflictGroup).not.toHaveTextContent(/115000205|CASE-DEPOSIT|09:00|17:00/);
+  expect(conflictGroup).toHaveTextContent('案件 115000205（2026-08-25 ～ 2026-09-10）；案件 115000208');
+  expect(conflictGroup.textContent?.match(/115000205/g)).toHaveLength(1);
+  expect(conflictGroup).not.toHaveTextContent(/CASE-DEPOSIT|2026-09-02|重疊日|09:00|17:00/);
   expect(screen.getByRole('button', { name: '加入候選池（月嫂甲）' })).toBeEnabled();
 });
 
