@@ -138,7 +138,12 @@ def _caregiver_fact_rows(kind, facts):
         ("服務縣市", facts.get("city") or "未提供"),
     )
     if kind is MatchingNotificationKind.CAREGIVER_INFO_1:
-        return (*common, ("服務方式", facts.get("service_type") or "未提供"))
+        rows = [*common, ("服務方式", facts.get("service_type") or "未提供")]
+        if facts.get("staff_salary_total"):
+            rows.append(("預估總薪資", facts.get("staff_salary_total")))
+        if facts.get("staff_salary_due"):
+            rows.append(("預計付款日", facts.get("staff_salary_due")))
+        return tuple(rows)
     return (
         *common,
         ("服務時段", facts.get("service_time") or "未提供"),
@@ -181,6 +186,7 @@ def _weekly_text(rows):
             f"每週起始日：{row.get('week_start_date')}", f"每週結束日：{row.get('week_end_date')}",
             f"服務時數：{row.get('service_hours_per_day')}", f"每周工作日數：{row.get('weekly_work_days')}",
             f"每周工時：{row.get('weekly_hours')}",
+            *((f"特殊休假：{row.get('special_leave_text')}",) if row.get('special_leave_text') else ()),
         )) for row in rows
     ) or "目前無法產生每周服務中說明。"
 

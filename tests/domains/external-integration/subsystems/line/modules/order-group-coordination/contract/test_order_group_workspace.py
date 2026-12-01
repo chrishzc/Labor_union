@@ -118,7 +118,10 @@ def prepare_paid_group_todos(connection):
         ('COMPLETED','訂單完成','settled',12000,None),
     ):
         connection.db.execute('INSERT INTO orders(case_no,status) VALUES (?,?)',(case,order_status))
-        connection.db.execute('INSERT INTO client_deposit_settlement_projection VALUES (?,?,?)',(case,state,amount))
+        connection.db.execute(
+            'INSERT INTO client_deposit_settlement_projection (case_no, settlement_state, contracted_amount_ntd) VALUES (?,?,?)',
+            (case, state, amount),
+        )
         if group:
             connection.db.execute("INSERT INTO line_order_group_bindings VALUES (?,?,'active',1,'2026-10-22',NULL)",(case,group))
     connection.db.execute("INSERT INTO orders(case_no,status) VALUES ('NO-SETTLEMENT','訂單成立')")
@@ -242,7 +245,7 @@ class Connection:
           CREATE TABLE caregiver_matching_plans (id INT PRIMARY KEY, case_no TEXT, is_active INT, status TEXT);
           CREATE TABLE caregiver_matching_plan_segments (id INT PRIMARY KEY, plan_id INT, staff_id INT);
           CREATE TABLE matching_response_events (id INT PRIMARY KEY, plan_id INT, segment_id INT, response_type TEXT, response_value TEXT, occurred_at_utc TEXT);
-          CREATE TABLE client_deposit_settlement_projection (case_no TEXT PRIMARY KEY, settlement_state TEXT, contracted_amount_ntd INT);
+          CREATE TABLE client_deposit_settlement_projection (case_no TEXT PRIMARY KEY, settlement_state TEXT, contracted_amount_ntd INT, settlement_identity TEXT);
           CREATE TABLE line_identity_role_bindings (subject_type TEXT, subject_reference TEXT, binding_status TEXT, line_user_id TEXT);
           CREATE TABLE line_order_group_bindings (case_no TEXT PRIMARY KEY, group_id TEXT, binding_status TEXT, aggregate_version INT, updated_at_utc TEXT, last_invitation_at_utc TEXT);
           CREATE TABLE line_order_group_binding_events (id INTEGER PRIMARY KEY, case_no TEXT, action TEXT, resulting_group_id TEXT, resulting_version INT, occurred_at_utc TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -382,7 +385,10 @@ def test_invitation_and_workspace_share_current_staff_scope(
     connection, repository = store
     case_no = seed(connection)
     db = connection.db
-    db.execute("INSERT INTO client_deposit_settlement_projection VALUES (?,'settled',12000)", (case_no,))
+    db.execute(
+        "INSERT INTO client_deposit_settlement_projection (case_no, settlement_state, contracted_amount_ntd) VALUES (?,'settled',12000)",
+        (case_no,),
+    )
     db.executemany(
         'INSERT INTO staff (id,name,line_user_id) VALUES (?,?,?)',
         [(2, '媒合月嫂', 'U-plan'), (3, '正式指派月嫂', 'U-formal')],

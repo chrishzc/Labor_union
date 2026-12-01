@@ -25,7 +25,12 @@ from shared_kernel.identities import (
     ExpectedVersion,
     IdempotencyKey,
 )
-from shared_kernel.validation import require_canonical_text, require_positive_half_hour, require_positive_integer
+from shared_kernel.validation import (
+    require_canonical_text,
+    require_nonnegative_integer,
+    require_positive_half_hour,
+    require_positive_integer,
+)
 from subsystems.orders.order_information import CandidateInformationSection
 
 _REASON_MAXIMUM_LENGTH = 500
@@ -127,6 +132,31 @@ class CustomerConfirmationInformationPreview:
 
 
 @dataclass(frozen=True, slots=True)
+class CustomerConfirmationInstallmentPreview:
+    deposit_amount_ntd: int
+    first_payment_amount_ntd: int
+    second_payment_amount_ntd: int
+    floor_fee_ntd: int
+    total_amount_ntd: int
+
+    def __post_init__(self) -> None:
+        for value in (
+            self.deposit_amount_ntd,
+            self.first_payment_amount_ntd,
+            self.second_payment_amount_ntd,
+            self.floor_fee_ntd,
+            self.total_amount_ntd,
+        ):
+            require_nonnegative_integer(value, "matching confirmation installment amount")
+        if self.total_amount_ntd != (
+            self.deposit_amount_ntd
+            + self.first_payment_amount_ntd
+            + self.second_payment_amount_ntd
+        ):
+            raise ValueError("matching confirmation installment total is invalid")
+
+
+@dataclass(frozen=True, slots=True)
 class CustomerConfirmationWeeklyServicePreview:
     serial_number: int
     staff_name: str
@@ -136,6 +166,7 @@ class CustomerConfirmationWeeklyServicePreview:
     weekly_work_days: int
     weekly_hours: float | int
     staff_id: int | None = None
+    special_leave_text: str = ""
 
     def __post_init__(self) -> None:
         require_positive_integer(self.serial_number, "weekly service serial number")
@@ -143,6 +174,9 @@ class CustomerConfirmationWeeklyServicePreview:
         require_canonical_text(self.week_start_date, "weekly service start date", 10)
         require_canonical_text(self.week_end_date, "weekly service end date", 10)
         require_positive_half_hour(self.service_hours_per_day, "weekly service hours per day")
+        require_canonical_text(
+            self.special_leave_text, "weekly service special leave", 1000, allow_empty=True,
+        )
         if self.weekly_work_days < 0 or self.weekly_hours < 0:
             raise ValueError("matching confirmation weekly service values are invalid")
 
@@ -161,6 +195,8 @@ class CustomerConfirmationPreview:
     blockers: tuple[str, ...]
     service_period_start: str | None = None
     service_period_end: str | None = None
+    estimated_installments: CustomerConfirmationInstallmentPreview | None = None
+    special_leave_reminders: tuple[str, ...] = ()
 
     @property
     def send_allowed(self) -> bool:
@@ -171,6 +207,12 @@ class CustomerConfirmationPreview:
             raise ValueError("matching confirmation weekly row count is invalid")
         if not self.caregiver_web_profiles:
             raise ValueError("matching confirmation preview requires caregivers")
+        if len(self.special_leave_reminders) > 366:
+            raise ValueError("matching confirmation special leave reminders are invalid")
+        for reminder in self.special_leave_reminders:
+            require_canonical_text(
+                reminder, "matching confirmation special leave reminder", 200,
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -440,6 +482,7 @@ __all__ = [
     "CustomerConfirmationInformationPreview",
     "CustomerConfirmationPreview",
     "CustomerConfirmationWebProfilePreview",
+    "CustomerConfirmationInstallmentPreview",
     "CustomerConfirmationWeeklyServicePreview",
     "ManualCustomerProfilesEvidence",
     "ManualCustomerProfilesPreview",

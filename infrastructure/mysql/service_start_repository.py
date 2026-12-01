@@ -96,8 +96,16 @@ class MySqlServiceStartRepository:
 
     def lock_subject(self, submission):
         with self.connection.cursor() as c:
-            c.execute(_STAFF_CASES + ' FOR UPDATE', (submission.staff_id, submission.staff_id))
-            subjects=[r for r in c.fetchall() if r['case_no'] == submission.case_no
+            rows = []
+            seen = set()
+            for query in (_STAFF_CASES_PLAN, _STAFF_CASES_ASSIGNMENT):
+                c.execute(query + ' FOR UPDATE', (submission.staff_id,))
+                for row in c.fetchall():
+                    key = (row['case_no'], row['plan_id'], row['segment_id'], row['assignment_id'])
+                    if key not in seen:
+                        seen.add(key)
+                        rows.append(row)
+            subjects=[r for r in rows if r['case_no'] == submission.case_no
                 and r['segment_id'] == submission.segment_id
                 and (submission.assignment_id is None or r['assignment_id']==submission.assignment_id)]
             if len(subjects)>1:
@@ -542,7 +550,7 @@ class MySqlServiceStartRepository:
             IdempotencyKey(key),CorrelationId('service-start:'+source_id),source,source_id))
 
 
-_STAFF_CASES = (
+_STAFF_CASES_PLAN = (
     'SELECT o.case_no,o.lifecycle_version,o.service_days,o.start_date,s.name AS staff_name,'
     'p.id AS plan_id,segment.id AS segment_id,assignment.id AS assignment_id,'
     'COALESCE(assignment.assigned_start_date,segment.assigned_start_date) AS segment_start_date,'
@@ -557,8 +565,12 @@ _STAFF_CASES = (
     "AND COALESCE(assignment.status,'planned') IN ('planned','active') "
     'AND (assignment.id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM case_staff_assignments existing '
     'WHERE existing.generation_id=aggregate.effective_generation_id)) '
-    'AND NOT EXISTS (SELECT 1 FROM order_service_data_locks locked WHERE locked.case_no=o.case_no) '
-    'UNION SELECT o.case_no,o.lifecycle_version,o.service_days,o.start_date,s.name,NULL,NULL,a.id,a.assigned_start_date,a.assigned_end_date '
+    'AND NOT EXISTS (SELECT 1 FROM order_service_data_locks locked WHERE locked.case_no=o.case_no)'
+)
+_STAFF_CASES_ASSIGNMENT = (
+    'SELECT o.case_no,o.lifecycle_version,o.service_days,o.start_date,s.name AS staff_name,'
+    'NULL AS plan_id,NULL AS segment_id,a.id AS assignment_id,'
+    'a.assigned_start_date AS segment_start_date,a.assigned_end_date AS segment_end_date '
     'FROM case_staff_assignments a JOIN scheduling_aggregates aggregate ON aggregate.effective_generation_id=a.generation_id '
     'JOIN orders o ON o.case_no=a.case_no JOIN staff s ON s.id=a.staff_id '
     "WHERE a.staff_id=%s AND a.status IN ('planned','active') AND o.status IN ('訂單成立','服務中') "
@@ -566,3 +578,4 @@ _STAFF_CASES = (
     'WHERE p.case_no=o.case_no AND p.is_active=1 AND ps.staff_id=a.staff_id) '
     'AND NOT EXISTS (SELECT 1 FROM order_service_data_locks locked WHERE locked.case_no=o.case_no)'
 )
+_STAFF_CASES = f"{_STAFF_CASES_PLAN} UNION {_STAFF_CASES_ASSIGNMENT}"

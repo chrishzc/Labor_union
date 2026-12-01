@@ -3,12 +3,13 @@ import { useUnsavedDraft } from './UnsavedChanges';
 import { useSaveValidation } from './useSaveValidation';
 import { useStaffIdentityLabels } from './StaffIdentityProvider';
 import { loadActiveStaffIds } from '../api/staff_directory/staff_directory_client';
-import { useEffect, useId, useRef, useState, useSyncExternalStore, type FC } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type FC } from 'react';
 import { candidateContactPoolClient, type CandidateContactPool } from '../api/scheduling/candidate_contact_pool_client';
 import { matchingCandidateWorkflowClient, defaultMatchingFilterPolicy } from '../api/scheduling/matching_candidate_workflow_client';
 import { matchingPlanCommunicationClient, type CustomerConfirmationPreview, type FormalPlanContactState } from '../api/scheduling/matching_plan_communication_client';
 import { waitingDepositLockClient, type ActiveWaitingDepositPlan } from '../api/scheduling/waiting_deposit_lock_client';
 import { ordersQueryClient } from '../api/orders/order_query_client';
+import { clientRegistryClient } from '../api/client_registry/client_registry_client';
 import { sessionClient } from '../api/auth/session_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { OrderMultiCaregiverPlanPanel } from './OrderMultiCaregiverPlanPanel';
@@ -144,6 +145,15 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
   const decisionReasonRef = useRef<HTMLTextAreaElement>(null);
   const [decisionReason, setDecisionReason] = useState('');
   const [resumeNote, setResumeNote] = useState('請查收正式推薦月嫂的完整確認資訊。');
+  const [contractNote, setContractNote] = useState<ReadState<{ version: number; saved: string; editable: boolean; reason: string | null }>>({ status: 'loading' });
+  const [contractNoteDraft, setContractNoteDraft] = useState('');
+  const [contractNoteBusy, setContractNoteBusy] = useState(false);
+  const contractNoteSavedRef = useRef('');
+  const contractNoteDraftRef = useRef('');
+  const setContractNoteDraftValue = (value: string) => {
+    contractNoteDraftRef.current = value;
+    setContractNoteDraft(value);
+  };
   const [confirmationPreview, setConfirmationPreview] = useState<ReadState<CustomerConfirmationPreview>>({ status: 'idle' });
   const [confirmationPreviewGeneration, setConfirmationPreviewGeneration] = useState(0);
   const confirmationActionIdentity = useRef<{ signature: string; key: string } | null>(null);
@@ -170,14 +180,87 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
     || formalPlanCreation?.status === 'outcome_unknown'
     || formalPlanCreationNeedsReadback;
   const submittedManualKind = formalManualProtected ? formalManualResponse?.command.kind : undefined;
+  const contractNoteDirty = contractNote.status === 'ready' && contractNoteDraft !== contractNote.data.saved;
   const hasDraft = (submittedManualKind !== 'willingness' && (willingnessChoice !== '' || willingnessReason.trim().length > 0))
     || (submittedManualKind !== 'customer_decision' && decisionReason.trim().length > 0)
-    || resumeNote !== '請查收正式推薦月嫂的完整確認資訊。';
-  const protectedOperation = busy || formalManualProtected || formalPlanCreationProtected || replacementState.busy || replacementFlow !== undefined;
-  const navigationBusy = busy || formalManualResponse?.status === 'applying' || formalManualResponse?.status === 'observing'
+    || resumeNote !== '請查收正式推薦月嫂的完整確認資訊。'
+    || contractNoteDirty;
+  const protectedOperation = busy || contractNoteBusy || formalManualProtected || formalPlanCreationProtected || replacementState.busy || replacementFlow !== undefined;
+  const navigationBusy = busy || contractNoteBusy || formalManualResponse?.status === 'applying' || formalManualResponse?.status === 'observing'
     || formalPlanCreationProtected || replacementState.busy || replacementFlow !== undefined || multiBusy;
   useEffect(() => { onEditStateChange?.({ dirty: hasDraft || replacementState.dirty, busy: navigationBusy }); }, [hasDraft, replacementState.dirty, navigationBusy, onEditStateChange]);
   useEffect(() => () => { onEditStateChange?.({ dirty: false, busy: false }); }, [onEditStateChange]);
+
+  const loadContractNote = useCallback(async (preserveDraft = false) => {
+    const request = sequence.current;
+    try {
+      const detail = await clientRegistryClient.query(caseNo);
+      if (activeCase.current !== caseNo || sequence.current !== request || detail.case_no !== caseNo) return;
+      const saved = detail.client.values.notes ?? '';
+      const capability = detail.client.field_capabilities.notes;
+      const wasDirty = contractNoteDraftRef.current !== contractNoteSavedRef.current;
+      contractNoteSavedRef.current = saved;
+      setContractNote({
+        status: 'ready',
+        data: {
+          version: detail.client.version,
+          saved,
+          editable: capability?.editable ?? false,
+          reason: capability?.reason ?? null,
+        },
+      });
+      if (!preserveDraft || !wasDirty) {
+        contractNoteDraftRef.current = saved;
+        setContractNoteDraft(saved);
+      }
+    } catch (caught) {
+      if (activeCase.current === caseNo && sequence.current === request) {
+        setContractNote({ status: 'error', message: errorMessage(caught) });
+      }
+    }
+  }, [caseNo]);
+
+  const saveContractNote = async (value = contractNoteDraft) => {
+    if (contractNote.status !== 'ready' || contractNoteBusy || !contractNote.data.editable) return;
+    setContractNoteBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const normalizedValue = value.trim();
+      const changes = { notes: normalizedValue };
+      const preview = await clientRegistryClient.preview(caseNo, 'profile', changes, contractNote.data.version);
+      if (preview.after.notes !== normalizedValue) throw new Error('契約備註預覽結果不一致，請重新載入。');
+      const receipt = await clientRegistryClient.apply(
+        caseNo, 'profile', changes, preview.current_version,
+        preview.preview_fingerprint, '第五步契約備註',
+      );
+      if (receipt.readback.notes !== normalizedValue) throw new Error('契約備註保存後回讀不一致，請重新載入。');
+      const reloaded = await clientRegistryClient.query(caseNo);
+      const saved = reloaded.client.values.notes ?? '';
+      if (reloaded.case_no !== caseNo || saved !== normalizedValue) {
+        throw new Error('契約備註重新載入後不一致，請重新載入。');
+      }
+      const reloadedCapability = reloaded.client.field_capabilities.notes;
+      contractNoteSavedRef.current = saved;
+      setContractNote({
+        status: 'ready',
+        data: {
+          version: reloaded.client.version,
+          saved,
+          editable: reloadedCapability?.editable ?? false,
+          reason: reloadedCapability?.reason ?? null,
+        },
+      });
+      setContractNoteDraftValue(saved);
+      setNotice(normalizedValue ? '契約備註已保存並重新載入。' : '契約備註已清除並重新載入。');
+      setConfirmationPreviewGeneration(current => current + 1);
+      onObserved?.();
+    } catch (caught) {
+      if (activeCase.current === caseNo) setError(errorMessage(caught));
+    } finally {
+      if (activeCase.current === caseNo) setContractNoteBusy(false);
+    }
+  };
 
   useEffect(() => {
     const request = ++sequence.current;
@@ -188,12 +271,17 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
     setWillingnessChoice('');
     setDecisionReason('');
     setResumeNote('請查收正式推薦月嫂的完整確認資訊。');
+    setContractNote({ status: 'loading' });
+    contractNoteSavedRef.current = '';
+    setContractNoteDraftValue('');
+    setContractNoteBusy(false);
     setConfirmationPreview({ status: 'idle' });
     setConfirmationPreviewGeneration(0);
     confirmationActionIdentity.current = null;
     setError(null);
     setNotice(null);
     setReplacementOpen(openReplacementRequest > 0); setShowManualDecision(false); setInformationTab(0); setInformationOpen(false); setChangingSegmentId(null);
+    void loadContractNote(false);
     void readCurrentPlan(caseNo)
       .then((data) => { if (sequence.current === request) setActive({ status: 'ready', data }); })
       .catch((caught) => { if (sequence.current === request) setActive({ status: 'error', message: errorMessage(caught) }); });
@@ -203,7 +291,7 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
       activeCase.current = null;
       sequence.current += 1;
     };
-  }, [caseNo]);
+  }, [caseNo, loadContractNote]);
 
   const reload = async () => {
     if (busyRef.current) return;
@@ -211,6 +299,7 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
     setActive({ status: 'loading' });
     setCandidates({ status: 'idle' });
     setError(null);
+    void loadContractNote(true);
     try {
       const data = await readCurrentPlan(caseNo);
       if (sequence.current === request) setActive({ status: 'ready', data });
@@ -696,9 +785,11 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
     '意願原因': submittedManualKind === 'willingness' ? '' : willingnessReason,
     '確認原因': submittedManualKind === 'customer_decision' ? '' : decisionReason,
     '傳送備註': resumeNote,
+    '契約備註': contractNoteDirty ? contractNoteDraft : '',
   }, { busy: navigationBusy, resetKey: revision, discard: () => {
     setWillingnessChoice(''); setWillingnessReason(''); setDecisionReason('');
     setResumeNote('請查收正式推薦月嫂的完整確認資訊。');
+    if (contractNote.status === 'ready') setContractNoteDraftValue(contractNote.data.saved);
   } });
 
 
@@ -706,6 +797,20 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
     <section className="formal-recommendation" aria-label={`案件 ${caseNo} 正式推薦媒合方案`}>
       {active.status === 'loading' && <p role="status">讀取目前正式方案中…</p>}
       {active.status === 'error' && <div role="alert"><strong>目前無法讀取推薦進度</strong><p>{active.message}</p><button type="button" disabled={protectedOperation} onClick={() => void reload()}>再試一次</button></div>}
+      <section className="formal-recommendation-customer-info" aria-label="F41 契約備註編輯">
+        <div className="formal-recommendation-summary"><div><h4>契約備註（F41）</h4><p>直接讀寫契約 F41 的 clients.notes；保存後第六步列印讀取最新值。</p></div></div>
+        {contractNote.status === 'loading' && <p>讀取契約備註中…</p>}
+        {contractNote.status === 'error' && <div role="alert"><p>目前無法讀取契約備註：{contractNote.message}</p><button className="formal-recommendation-secondary" type="button" disabled={contractNoteBusy} onClick={() => void loadContractNote(false)}>重新載入契約備註</button></div>}
+        {contractNote.status === 'ready' && <>
+          <label>契約備註<textarea aria-label="契約備註" value={contractNoteDraft} maxLength={1000} disabled={protectedOperation || !contractNote.data.editable} onChange={event => setContractNoteDraftValue(event.target.value)} /></label>
+          {!contractNote.data.editable && <p>{contractNote.data.reason ?? '契約備註目前不可編輯。'}</p>}
+          <div className="formal-recommendation-actions">
+            <button className="formal-recommendation-primary" type="button" disabled={protectedOperation || !contractNote.data.editable || !contractNoteDirty} onClick={() => void saveContractNote()}>保存契約備註</button>
+            <button type="button" disabled={protectedOperation || !contractNote.data.editable || (contractNote.data.saved === '' && contractNoteDraft === '')} onClick={() => void saveContractNote('')}>清除契約備註</button>
+            <button type="button" disabled={protectedOperation} onClick={() => void loadContractNote(false)}>重新載入契約備註</button>
+          </div>
+        </>}
+      </section>
       {active.status === 'ready' && current === null && <section className="formal-recommendation-selection">
         <header className="formal-recommendation-summary"><div><h3>選定推薦月嫂</h3><p>只列出已願意承接的人選；選定後即可準備客戶確認資訊。</p></div><button type="button" disabled={protectedOperation || candidates.status === 'loading'} onClick={() => void loadCandidates()}>更新人選</button></header>
         {candidates.status === 'loading' && <p role="status">讀取候選人中…</p>}
@@ -756,6 +861,19 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
               {currentSegments.length === 1 && (currentSegments[0].assignedStartDate !== confirmationPreview.data.service_period_start || currentSegments[0].assignedEndDate !== confirmationPreview.data.service_period_end)
                 && '；與上方原詢問期間不同，本次確認及檔期保留使用已保存服務日期。'}
             </p>}
+            {confirmationPreview.status === 'ready' && <section aria-label="預計分期與特殊休假提醒">
+              <h5>預計分期</h5>
+              {confirmationPreview.data.estimated_installments ? <ul>
+                <li>訂金：NT$ {confirmationPreview.data.estimated_installments.deposit_amount_ntd.toLocaleString('zh-TW')}（含樓層費 NT$ {confirmationPreview.data.estimated_installments.floor_fee_ntd.toLocaleString('zh-TW')}）</li>
+                <li>第一期：NT$ {confirmationPreview.data.estimated_installments.first_payment_amount_ntd.toLocaleString('zh-TW')}</li>
+                <li>第二期：NT$ {confirmationPreview.data.estimated_installments.second_payment_amount_ntd.toLocaleString('zh-TW')}</li>
+                <li>合計：NT$ {confirmationPreview.data.estimated_installments.total_amount_ntd.toLocaleString('zh-TW')}</li>
+              </ul> : <p>預計分期尚未就緒。</p>}
+              <h5>特殊休假提醒</h5>
+              {(confirmationPreview.data.special_leave_reminders ?? []).length > 0
+                ? <ul>{(confirmationPreview.data.special_leave_reminders ?? []).map(reminder => <li key={reminder}>{reminder}</li>)}</ul>
+                : <p>服務區間內無特殊休假提醒。</p>}
+            </section>}
             {confirmationPreview.status === 'error' && <div role="alert"><p>目前無法檢查確認資訊：{confirmationPreview.message}</p><button className="formal-recommendation-secondary" type="button" disabled={protectedOperation} onClick={() => setConfirmationPreviewGeneration(value => value + 1)}>重新檢查</button></div>}
             {confirmationPreview.status === 'ready' && <button className="formal-recommendation-secondary" type="button" aria-controls={informationPreviewId}
               aria-expanded={informationOpen} onClick={event => {
@@ -776,11 +894,11 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
                     : !informationReady[informationSection] ? <p role="status">{informationLabels[visibleInformationTab]}尚未就緒。</p>
                     : informationSection === 2 ? <div className="formal-recommendation-weekly-preview" onTouchStart={event => event.stopPropagation()}>
                       <table>
-                        <thead><tr><th>週次</th><th>月嫂</th><th>服務期間</th><th>每日時數</th><th>工作日數</th><th>每週工時</th></tr></thead>
+                        <thead><tr><th>週次</th><th>月嫂</th><th>服務期間</th><th>每日時數</th><th>工作日數</th><th>每週工時</th><th>特殊休假</th></tr></thead>
                         <tbody>{confirmationPreview.data.weekly_service_rows.map(item => <tr key={item.serial_number}>
                           <td>第 {item.serial_number} 週</td><td>{staffIdentity.label(item.staff_id, item.staff_name)}</td>
                           <td>{item.week_start_date} ～ {item.week_end_date}</td><td>{item.service_hours_per_day} 小時</td>
-                          <td>{item.weekly_work_days} 日</td><td>{item.weekly_hours} 小時</td>
+                          <td>{item.weekly_work_days} 日</td><td>{item.weekly_hours} 小時</td><td>{item.special_leave_text || '—'}</td>
                         </tr>)}</tbody>
                       </table>
                       <p>{resumeNote}</p>

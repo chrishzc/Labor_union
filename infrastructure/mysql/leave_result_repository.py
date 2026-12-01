@@ -56,15 +56,24 @@ def selected_leave_case(connection, staff_id: int, case_no: str, *, lock: bool =
 
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT o.status, EXISTS(SELECT 1 FROM order_service_data_locks l "
-            "WHERE l.case_no=o.case_no) AS service_data_locked FROM orders o "
-            "JOIN scheduling_aggregates g ON g.case_no=o.case_no "
-            "WHERE o.case_no=%s AND EXISTS(SELECT 1 FROM case_staff_assignments a "
-            "WHERE a.generation_id=g.effective_generation_id AND a.staff_id=%s)",
-            (case_no, staff_id),
+            "SELECT o.status, "
+            "EXISTS(SELECT 1 FROM order_service_data_locks l WHERE l.case_no=o.case_no) AS service_data_locked, "
+            "EXISTS(SELECT 1 FROM case_staff_assignments a WHERE a.generation_id=g.effective_generation_id AND a.staff_id=%s) AS has_formal_assignment, "
+            "EXISTS(SELECT 1 FROM case_staff_assignments a WHERE a.generation_id=g.effective_generation_id) AS has_any_formal_assignment, "
+            "EXISTS(SELECT 1 FROM caregiver_matching_plans p JOIN caregiver_matching_plan_segments ps ON ps.plan_id=p.id "
+            "WHERE p.case_no=o.case_no AND p.is_active=1 AND ps.staff_id=%s) AS has_matching_assignment "
+            "FROM orders o LEFT JOIN scheduling_aggregates g ON g.case_no=o.case_no "
+            "WHERE o.case_no=%s",
+            (staff_id, staff_id, case_no),
         )
         order = cursor.fetchone()
     if order is None:
+        return (), LeaveCaseAvailability('not_assigned')
+    if not order['has_formal_assignment']:
+        if not order['has_any_formal_assignment'] and order['has_matching_assignment']:
+            if order['status'] not in _ELIGIBLE_ORDER_STATUSES:
+                return (), LeaveCaseAvailability('order_status', str(order['status']))
+            return (), LeaveCaseAvailability('not_scheduled')
         return (), LeaveCaseAvailability('not_assigned')
     if order['status'] not in _ELIGIBLE_ORDER_STATUSES:
         return (), LeaveCaseAvailability('order_status', str(order['status']))
