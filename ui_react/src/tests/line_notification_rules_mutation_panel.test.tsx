@@ -145,7 +145,7 @@ describe('LINE 精簡流程圖與正式訊息定位', () => {
     vi.mocked(previews.catalog).mockResolvedValue([...current, ...fixed, ...alerts.map(rule => ({ ...fixed[0], id: rule.id, name: rule.id, template_id: rule.template_id, builtin: false }))]);
     render(<LineMessageFlow configuration={configuration} previews={previews} onOpenMessage={onOpen} />);
     fireEvent.click(await screen.findByRole('button', { name: /5 開始服務/ }));
-    expect(screen.getByText('群組小幫手選單（月嫂專屬控制台）')).toBeInTheDocument();
+    expect(screen.getByText('群組小幫手選單')).toBeInTheDocument();
     expect(screen.getByText('確認開工日')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /開工當天群組問候.*2 種公版/ })).toBeInTheDocument();
     expect(screen.queryByText('開工當天服務回報')).not.toBeInTheDocument();
@@ -184,7 +184,7 @@ describe('LINE 精簡流程圖與正式訊息定位', () => {
     fireEvent.click(screen.getByRole('button',{name:/4 收款與建群/}));
     expect(screen.getByRole('button',{name:/訂金逾期－私訊補寄與人工提醒/})).toBeEnabled();
     fireEvent.click(screen.getByRole('button',{name:/5 開始服務/}));
-    expect(screen.getByText('群組小幫手選單（月嫂專屬控制台）')).toBeInTheDocument();
+    expect(screen.getByText('群組小幫手選單')).toBeInTheDocument();
     expect(screen.getByText('確認開工日')).toBeInTheDocument();
     expect(screen.getByText('雙方合意延期')).toBeInTheDocument();
     expect(screen.getByText('客戶常見疑問')).toBeInTheDocument();
@@ -480,7 +480,7 @@ describe('LINE 精簡流程圖與正式訊息定位', () => {
     const onOpen = vi.fn();
     const flow = render(<LineMessageFlow configuration={configuration} previews={previews} onOpenMessage={onOpen} />);
     fireEvent.click(await screen.findByRole('button', { name: /5 開始服務/ }));
-    expect(screen.getByText(/正式完工後，本案月嫂重新叫出選單即可看到「滿意度調查問卷」/)).toBeInTheDocument();
+    expect(screen.getByText(/正式完工後，本案客戶與服務月嫂重新叫出選單即可看到「滿意度調查問卷」/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /群組小幫手選單.*2 種公版/ }));
     fireEvent.click(screen.getByRole('button', { name: /案件群組－服務完工後的小幫手選單/ }));
     expect(onOpen).toHaveBeenCalledWith('helper-menu-completed', expect.objectContaining({ journeyId: 'matching' }));
