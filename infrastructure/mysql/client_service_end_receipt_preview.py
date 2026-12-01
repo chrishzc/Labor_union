@@ -23,6 +23,7 @@ from infrastructure.mysql.client_payments_query_repository import (
     query_cancellation_accounting,
     query_case_net_cash,
 )
+from infrastructure.mysql.original_deposit_read_model import query_original_terminal_deposit
 from infrastructure.mysql.order_terms_read_model import (
     find_formal_service_shortening_receipt_id,
     load_calculable_client_finance_facts,
@@ -55,6 +56,7 @@ class ClientServiceEndReceiptPreview:
     open_balances: tuple[LateReceiptOpenBalance, ...]
     fingerprint: PreviewFingerprint
     cancellation_event_id: int | None = None
+    original_deposit_ntd: int | None = None
 
 
 def preview_client_service_end_receipt(
@@ -105,6 +107,11 @@ def preview_client_service_end_receipt(
         if resolved["result"] != "resolved" or resolved["case_no"] != case_no:
             raise ValueError("late_service_end_receipt_case_not_verified")
         service_due, fee, end_evidence, cancellation_event_id = _terminal_charge_facts(connection, cursor, order, lock=lock)
+        original_deposit = (
+            query_original_terminal_deposit(cursor, case_no, cancellation_event_id)
+            if order["status"] == OrderLifecycleStatus.ESTABLISHED_UNSERVED and cancellation_event_id is not None
+            else None
+        )
         cursor.execute(
             "SELECT obligation_identity,obligation_type,direction,amount_due_ntd,current_event_id "
             "FROM client_obligations WHERE case_no=%s AND status='open' AND amount_due_ntd>0 "
@@ -134,7 +141,8 @@ def preview_client_service_end_receipt(
             "order_version": int(order["lifecycle_version"]), "service_due": service_due, "fee": fee,
             "end_evidence": end_evidence, "cancellation_event_id": cancellation_event_id, "balance": asdict(balance),
             "open_balances": tuple(asdict(i) for i in open_balances),
-        }), cancellation_event_id,
+            **({"original_deposit_ntd": original_deposit} if original_deposit is not None else {}),
+        }), cancellation_event_id, original_deposit,
     )
 
 
