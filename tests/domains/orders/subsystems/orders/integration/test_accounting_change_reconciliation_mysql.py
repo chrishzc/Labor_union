@@ -408,7 +408,7 @@ def test_early_end_creates_refund_only_for_formally_received_surplus(connection,
     # The Terms Apply already projects the refund once the final shift is past.
     # The separately committed lifecycle transition must not issue another one.
     refund_snapshot = tuple(
-        (item.identity, item.remaining_ntd, item.actual_ntd)
+        (item.identity, item.remaining_ntd, item.actual_ntd, item.due_date)
         for item in refunds
     )
     assert [(str(item.due_date), item.remaining_ntd) for item in refunds] == (
@@ -417,7 +417,7 @@ def test_early_end_creates_refund_only_for_formally_received_surplus(connection,
     _finish_service_via_durable_worker(connection, monkeypatch, days[-1])
     finalized = workspace.query(_CASE_NO)
     assert tuple(
-        (item.identity, item.remaining_ntd, item.actual_ntd)
+        (item.identity, item.remaining_ntd, item.actual_ntd, item.due_date)
         for item in finalized.client_items if item.obligation_type == 'refund'
     ) == refund_snapshot
     assert cash_snapshot(connection) == cash
@@ -749,6 +749,19 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_advance_cor
         settled = next(item for item in workspace.query(_CASE_NO).client_items
                        if item.identity == subsidy_identity)
         assert (settled.actual_ntd, settled.remaining_ntd) == (12000, 0)
+
+    # Verify the final database projection after both operations, not just
+    # before the Taishin payout in the correction-first case.
+    final_case = workspace.query(_CASE_NO)
+    final_general = [item for item in final_case.client_items if item.obligation_type == 'refund']
+    assert [(item.identity, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.due_date)
+            for item in final_general] == [(refunds[0].identity, 2400, 0, 2400, date(2026, 11, 15))]
+    final_subsidy = [item for item in final_case.client_items if item.obligation_type == 'subsidy_return']
+    assert [(item.identity, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.due_date)
+            for item in final_subsidy] == [(subsidy_identity, 12000, 12000, 0, date(2026, 12, 15))]
+    assert final_case.reconciled_subsidy_evidence.customer_received == 26400
+    assert sum(item.expected_ntd for item in final_case.staff_items
+               if item.direction == 'payable' and item.summary_included) == 24000
 
 
 def _finish_service_via_durable_worker(connection, monkeypatch, expected_end):
