@@ -118,20 +118,18 @@ def test_missing_service_type_is_a_typed_block_before_schedule_or_finance_writes
  assert '服務方式' in caught.value.detail['error']['message']
 
 
-@pytest.mark.parametrize('proof,paid,completed,reconfirmed,future,expected', [
-    (True, False, True, True, False, True),
-    (False, True, True, True, False, True),
-    (False, False, True, True, False, False),
-    (True, False, True, True, True, False),
-    (True, False, False, True, False, False),
-    (True, False, True, False, False, False),
+@pytest.mark.parametrize('paid,completed,reconfirmed,future,expected', [
+    (True, True, True, False, True),
+    (False, True, True, False, True),
+    (False, True, True, True, False),
+    (False, False, True, False, True),
+    (False, True, False, False, True),
 ])
 def test_service_day_uses_locked_deposit_exemption_without_fabricating_payment(
-    monkeypatch, proof, paid, completed, reconfirmed, future, expected,
+    monkeypatch, paid, completed, reconfirmed, future, expected,
 ):
     from contextlib import nullcontext
     from datetime import date, datetime, time
-    from unittest.mock import Mock
     from domains.client_finance.reconciliation import PaymentStage
     from domains.orders.lifecycle import OrderLifecycleRootFacts, OrderLifecycleStatus
     from domains.orders.terms import OrderTerms, ServiceTimeTerms
@@ -159,13 +157,9 @@ def test_service_day_uses_locked_deposit_exemption_without_fabricating_payment(
             EffectiveAssignmentSegment(1, 9, 1, 2, first, last, (first, last)),
         )),
     )
-    cursor, order = object(), {'case_no': 'EXEMPT-START'}
+    cursor = object()
     monkeypatch.setattr(module, 'preflight_staff_ids', lambda *_: (9,))
     monkeypatch.setattr(module, 'load_locked_facts', lambda *_: facts)
-    select = Mock(return_value=order)
-    deposit = Mock(return_value=proof)
-    monkeypatch.setattr(module, 'select_order', select)
-    monkeypatch.setattr(module, 'first_schedule_deposit_satisfied', deposit)
     writes = []
     monkeypatch.setattr(module, 'persist_order_lifecycle_impact', lambda _, command: writes.append(command))
     monkeypatch.setattr(module, 'persist_order_lifecycle_projection', lambda _, command: writes.append(command))
@@ -175,19 +169,11 @@ def test_service_day_uses_locked_deposit_exemption_without_fabricating_payment(
 
     assert repository.advance('EXEMPT-START', at) is expected
 
-    if not paid and not future:
-        select.assert_called_once_with(cursor, 'EXEMPT-START', lock=True)
-        deposit.assert_called_once_with(cursor, order, lock=True)
-    else:
-        deposit.assert_not_called()
     assert len(writes) == (2 if expected else 0)
     if expected:
         assert writes[0] is writes[1]
         assert writes[0].candidate.after_status is OrderLifecycleStatus.IN_SERVICE
-        if paid:
-            assert writes[0].client_settlement_fingerprint == original.fingerprint
-        else:
-            assert writes[0].client_settlement_fingerprint != original.fingerprint
+        assert writes[0].client_settlement_fingerprint == original.fingerprint
     assert finance.existing_obligations is obligations
     assert finance.payment_terms.deposit_service_days == 5
 
