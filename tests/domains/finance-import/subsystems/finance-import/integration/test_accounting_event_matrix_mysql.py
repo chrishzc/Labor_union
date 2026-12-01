@@ -994,7 +994,7 @@ def _record_original_precontract_deposit(case: str) -> None:
     # by the same Client Finance planner/writer as the actual signing path.
     matching_id = write(
         "INSERT INTO caregiver_matching_plans(case_no,start_date,end_date,created_by) "
-        "VALUES (%s,'2026-10-01','2026-10-03','synthetic')", (case,),
+        "VALUES (%s,'2026-10-01','2026-10-05','synthetic')", (case,),
     )
     commitment_id = write(
         "INSERT INTO precontract_service_commitments "
@@ -1010,11 +1010,11 @@ def _record_original_precontract_deposit(case: str) -> None:
             start = date(2026, 10, 1)
             facts = ClientFinanceTermsFacts(
                 case, version, 8, MoneyNTD(600),
-                tuple(ClientChargeDay(start + timedelta(days=n), False) for n in range(3)),
-                ClientPaymentTerms(3, MoneyNTD(300), start, start, None), (),
+                tuple(ClientChargeDay(start + timedelta(days=n), False) for n in range(5)),
+                ClientPaymentTerms(5, MoneyNTD(300), start, start, None), (),
             )
             plan = build_precontract_deposit_candidate(facts, f"precontract-commitment:{commitment_id}")
-            assert plan.deposit_stage.amount == MoneyNTD(7800)
+            assert plan.deposit_stage.amount == MoneyNTD(12600)
             persist_client_finance_terms_impact(cursor, ContractCompletionClientFinanceCommand(
                 precontract_deposit_terms_impact(plan), IdempotencyKey(f"{case}:precontract-write"),
                 ActorContext("synthetic"), "Original deposit on completed signing commitment",
@@ -1030,7 +1030,7 @@ def test_terminal_sinopac_receipt_distinct_rows_only_add_their_confirmed_cash(
     first_imported_before_cancellation: bool,
 ) -> None:
     assert http is not None
-    case, _ = new_case(days=3, floor=600)
+    case, _ = new_case(days=5, floor=600)
     _record_original_precontract_deposit(case)
     write("UPDATE orders SET status='訂單成立' WHERE case_no=%s", (case,))
     first = None
@@ -1062,7 +1062,7 @@ def test_terminal_sinopac_receipt_distinct_rows_only_add_their_confirmed_cash(
         before = snapshot(case)
         preview = checked(http.post(url + "/preview", json=selection))
         assert preview["candidate"]["bank_amount_ntd"] == amount
-        assert preview["candidate"]["service_end_receipt"]["original_deposit_ntd"] == 7800
+        assert preview["candidate"]["service_end_receipt"]["original_deposit_ntd"] == 12600
         assert preview["candidate"]["service_end_receipt"]["new_refund_ntd"] == incremental_refund
         assert snapshot(case) == before
         body = {
