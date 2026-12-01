@@ -277,7 +277,7 @@ def _synchronize_single_assignment(
         (HistoricalAssignmentServiceFacts(identity, staff_id, days),),
         (rate,),
         terms,
-        _payroll_adjustments(_amount_index(_load_adjustments(cursor, (assignment,), not dry_run))),
+        (),
     )
     source_amount = MoneyNTD(int(original["amount_due_ntd"])) if original else payroll.total_payable
     effective_amount = MoneyNTD(int(original["effective_amount_due_ntd"])) if original else source_amount
@@ -467,14 +467,11 @@ def _synchronize_multiple_assignments(
             else case_floor_allocations.get(identity, MoneyNTD(0))
         )
         person_fact = HistoricalAssignmentServiceFacts(identity, staff_id, days)
-        person_adjustments = _payroll_adjustments(
-            {identity: adjustments_by_identity[identity]} if identity in adjustments_by_identity else {},
-        )
         person_payroll = build_historical_case_payroll_candidate(
             (person_fact,),
             (person_rate,),
             PayrollTerms(days, service_hours, allocated_floor),
-            person_adjustments,
+            (),
         )
         source_amount = MoneyNTD(int(original["amount_due_ntd"])) if original else person_payroll.total_payable
         effective_amount = original_effective_amount if original_effective_amount is not None else source_amount
@@ -610,16 +607,11 @@ def _synchronize_multiple_assignments(
             if floor_fee_ntd > 0 and not floor_fee_blocked and len(ordered) == len(valid_entries)
             else PayrollTerms(ordered[0].service_fact.actual_service_days, service_hours, MoneyNTD(0))
         )
-        batch_adjustments = _payroll_adjustments({
-            item.service_fact.assignment_identity: adjustments_by_identity[item.service_fact.assignment_identity]
-            for item in ordered
-            if item.service_fact.assignment_identity in adjustments_by_identity
-        })
         batch_payroll = build_historical_case_payroll_candidate(
             tuple(item.service_fact for item in ordered),
             tuple(item.rate_snapshot for item in ordered),
             batch_terms,
-            batch_adjustments,
+            (),
         )
         all_dates = {item.action.due_date for item in ordered}
         has_skipped = any(item["action"] == "skipped" for item in items)

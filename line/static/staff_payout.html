@@ -113,13 +113,56 @@ function requirePayoutPage(value) {
       !Number.isInteger(value.month) || !Array.isArray(value.items)) {
     throw new Error("目前查不到薪資，請聯絡工會。");
   }
-  value.items.forEach(item => {
+  const unscheduled = Array.isArray(value.unscheduled_items) ? value.unscheduled_items : [];
+  [...value.items, ...unscheduled].forEach(item => {
     if (!item || typeof item !== "object" || typeof item.case_no !== "string" ||
         typeof item.payment_status !== "string" || !Array.isArray(item.transactions)) {
       throw new Error("目前查不到案件薪資，請聯絡工會。");
     }
   });
   return value;
+}
+
+function renderPaymentCard(item) {
+  const article = document.createElement("article");
+  article.className = "payment";
+  const summary = document.createElement("div");
+  summary.className = "summary";
+  const titleBox = document.createElement("div");
+  const title = document.createElement("h2");
+  title.textContent = `案件 ${item.case_no}`;
+  const badge = document.createElement("span");
+  badge.className = "status";
+  badge.textContent = statusLabel(item.payment_status);
+  titleBox.append(title, badge);
+  const amount = document.createElement("div");
+  amount.className = "amount";
+  amount.textContent = money(item.total_payable);
+  summary.append(titleBox, amount);
+  const details = document.createElement("dl");
+  detailRow(details, "應付金額", money(item.total_payable));
+  detailRow(details, "已付金額", money(item.amount_paid));
+  detailRow(details, "還沒付的金額", money(item.amount_remaining));
+  detailRow(details, "預計付款日", item.due_date || "還沒確定");
+  detailRow(details, "實際付款日", item.paid_at || "尚未付款");
+  const feeNotice = document.createElement("p");
+  feeNotice.className = "hint";
+  feeNotice.style.margin = "10px 0 0";
+  feeNotice.style.fontSize = "15px";
+  feeNotice.style.color = "#7c2d0e";
+  feeNotice.textContent = "跨行匯款，銀行會扣 15 元手續費。若是政府補助方案一，客戶付的部分和政府補助的部分會在不同日期匯款。";
+  article.append(summary, details, feeNotice);
+  if (item.transactions.length) {
+    const transactions = document.createElement("ul");
+    transactions.className = "transactions";
+    item.transactions.forEach(transaction => {
+      const row = document.createElement("li");
+      row.textContent = `${transaction.occurred_at || "沒有付款日期"}｜${statusLabel(transaction.transaction_status)}｜${money(transaction.amount)}`;
+      transactions.appendChild(row);
+    });
+    article.appendChild(transactions);
+  }
+  return article;
 }
 
 function money(value) {
@@ -142,52 +185,30 @@ function detailRow(list, label, value) {
 function renderPayouts(page) {
   const results = document.getElementById("results");
   results.replaceChildren();
-  if (!page.items.length) {
+  const unscheduled = Array.isArray(page.unscheduled_items) ? page.unscheduled_items : [];
+  if (!page.items.length && !unscheduled.length) {
     showStatus(`${page.staff_name} 在 ${page.year} 年 ${page.month} 月沒有薪資請款明細。若要查其他月份，請變更「預計付款月份」後再查詢。`);
     return;
   }
-  showStatus(`${page.staff_name}｜${page.year} 年 ${page.month} 月有 ${page.items.length} 筆案件薪資。`);
-  page.items.forEach(item => {
-    const article = document.createElement("article");
-    article.className = "payment";
-    const summary = document.createElement("div");
-    summary.className = "summary";
-    const titleBox = document.createElement("div");
-    const title = document.createElement("h2");
-    title.textContent = `案件 ${item.case_no}`;
-    const badge = document.createElement("span");
-    badge.className = "status";
-    badge.textContent = statusLabel(item.payment_status);
-    titleBox.append(title, badge);
-    const amount = document.createElement("div");
-    amount.className = "amount";
-    amount.textContent = money(item.total_payable);
-    summary.append(titleBox, amount);
-    const details = document.createElement("dl");
-    detailRow(details, "應付金額", money(item.total_payable));
-    detailRow(details, "已付金額", money(item.amount_paid));
-    detailRow(details, "還沒付的金額", money(item.amount_remaining));
-    detailRow(details, "預計付款日", item.due_date || "還沒確定");
-    detailRow(details, "實際付款日", item.paid_at || "尚未付款");
-    const feeNotice = document.createElement("p");
-    feeNotice.className = "hint";
-    feeNotice.style.margin = "10px 0 0";
-    feeNotice.style.fontSize = "15px";
-    feeNotice.style.color = "#7c2d0e";
-    feeNotice.textContent = "跨行匯款，銀行會扣 15 元手續費。若是政府補助方案一，客戶付的部分和政府補助的部分會在不同日期匯款。";
-    article.append(summary, details, feeNotice);
-    if (item.transactions.length) {
-      const transactions = document.createElement("ul");
-      transactions.className = "transactions";
-      item.transactions.forEach(transaction => {
-        const row = document.createElement("li");
-        row.textContent = `${transaction.occurred_at || "沒有付款日期"}｜${statusLabel(transaction.transaction_status)}｜${money(transaction.amount)}`;
-        transactions.appendChild(row);
-      });
-      article.appendChild(transactions);
-    }
-    results.appendChild(article);
-  });
+  if (page.items.length) {
+    showStatus(`${page.staff_name}｜${page.year} 年 ${page.month} 月有 ${page.items.length} 筆案件薪資。`);
+    page.items.forEach(item => {
+      results.appendChild(renderPaymentCard(item));
+    });
+  } else {
+    showStatus(`${page.staff_name} 在 ${page.year} 年 ${page.month} 月沒有排入月度清單的案件薪資；另有 ${unscheduled.length} 筆已建帳、預計付款日待確定。`);
+  }
+  if (unscheduled.length) {
+    const section = document.createElement("section");
+    section.className = "panel";
+    const heading = document.createElement("h2");
+    heading.textContent = "已建帳、預計付款日待確定";
+    section.appendChild(heading);
+    unscheduled.forEach(item => {
+      section.appendChild(renderPaymentCard(item));
+    });
+    results.appendChild(section);
+  }
 }
 
 async function loadPayouts() {

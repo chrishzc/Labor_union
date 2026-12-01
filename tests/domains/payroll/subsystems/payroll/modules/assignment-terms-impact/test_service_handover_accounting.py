@@ -85,15 +85,14 @@ def test_an_already_removed_frozen_family_does_not_repeat_its_reversal():
     assert second.frozen_settlements[0].recovery_increase == MoneyNTD(0)
 
 
-def test_fixed_adjustment_is_retained_once_by_original_caregiver():
+def test_fixed_adjustment_is_not_folded_into_case_baseline():
     generation = scheduling(days=1)
     replacement = AssignmentCandidate("HANDOVER:g2:a2", 1, 8, 2,
         date(2026, 10, 22), date(2026, 10, 22), (date(2026, 10, 22),), 8)
     generation = replace(generation, assignments=generation.assignments + (replacement,))
     candidate = build_payroll_handover_impact(source(adjustment=100), generation, TERMS, "handover-1")
-    assert [(item.staff_id, item.effective_adjustments.amount) for item in candidate.payroll.assignments] == [(7, 100), (8, 0)]
-    assert sum(item.effective_adjustments.amount for item in candidate.payroll.assignments) == 100
-    assert candidate.frozen_settlements[0].revised_entitlement == MoneyNTD(3000)
+    assert [(item.staff_id, item.effective_adjustments.amount) for item in candidate.payroll.assignments] == [(7, 0), (8, 0)]
+    assert candidate.frozen_settlements[0].revised_entitlement == MoneyNTD(2900)
     assert next(action for action in candidate.actions if action.staff_id == 8).amount == MoneyNTD(2900)
 
 
@@ -112,14 +111,13 @@ def test_paid_independent_adjustment_blocks_instead_of_guessing_its_settlement()
         build_payroll_handover_impact(source(corrections=(adjustment,)), scheduling(), TERMS, "handover-1")
 
 
-def test_unpaid_adjustment_projection_is_closed_once_and_allocation_stays_in_new_entitlement():
+def test_unpaid_adjustment_projection_remains_independent_of_service_baseline():
     adjustment = ExistingStaffObligationTermsFact("staff-obligation:adjustment:unpaid", 1, 7,
         StaffObligationKind.ADJUSTMENT, StaffObligationDirection.PAYABLE_TO_STAFF,
         MoneyNTD(100), MoneyNTD(100), MoneyNTD(0), False, DUE, "original")
     candidate = build_payroll_handover_impact(source(corrections=(adjustment,), adjustment=100), scheduling(), TERMS, "handover-1")
-    assert candidate.actions[0].action is PayrollTermsActionKind.CLOSE_UNPAID
-    assert candidate.actions[0].obligation_identity == adjustment.obligation_identity
-    assert candidate.frozen_settlements[0].revised_entitlement == MoneyNTD(5900)
+    assert all(action.obligation_identity != adjustment.obligation_identity for action in candidate.actions)
+    assert candidate.frozen_settlements[0].revised_entitlement == MoneyNTD(5800)
 
 
 def test_prior_unclassified_correction_is_blocked_instead_of_creating_duplicate_recovery():
@@ -182,6 +180,7 @@ def test_successor_prices_legacy_double_pay_date_as_regular_service():
     assert replacement_pay.total_payable == MoneyNTD(2900)
 
 
-def test_negative_adjustment_cannot_turn_reduced_service_into_a_negative_payable():
-    with pytest.raises(ValueError, match="handover_adjustment_review_required"):
-        build_payroll_handover_impact(source(adjustment=-5000), scheduling(days=1), TERMS, "handover-1")
+def test_negative_adjustment_does_not_affect_positive_service_baseline():
+    candidate = build_payroll_handover_impact(source(adjustment=-5000), scheduling(days=1), TERMS, "handover-1")
+    assert candidate.payroll.total_payable == MoneyNTD(2900)
+    assert candidate.frozen_settlements[0].revised_entitlement == MoneyNTD(2900)

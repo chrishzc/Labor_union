@@ -540,7 +540,7 @@ def test_unknown_payment_source_establishes_payable_without_due_date_or_installm
         "infrastructure.mysql.accounting_workspace_repository.query_subsidy_payable_handoff",
         lambda *_, payroll_candidate_total: SubsidyPayableHandoff(scheme, False, True, subsidy, False),
     )
-    dry_connection = ReadOnlyConnection(_ORDER, None, (_ASSIGNMENT,), (), ())
+    dry_connection = ReadOnlyConnection(_ORDER, None, (_ASSIGNMENT,), ())
     dry_result = synchronize_historical_payroll(dry_connection, "CASE-1", dry_run=True)
     assert dry_result["action"] == "created"
     assert dry_result["assignment_id"] == 17
@@ -563,7 +563,7 @@ def test_unknown_payment_source_establishes_payable_without_due_date_or_installm
         lambda cursor, identity, portions: installments.append((identity, portions)),
     )
     apply_connection = RecordingConnection(
-        _ORDER, None, (_ASSIGNMENT,), (), (), (), {"aggregate_version": 0},
+        _ORDER, None, (_ASSIGNMENT,), (), {"aggregate_version": 0},
     )
     created = synchronize_historical_payroll(apply_connection, "CASE-1")
     assert created == dry_result
@@ -578,7 +578,7 @@ def test_unknown_payment_source_establishes_payable_without_due_date_or_installm
         **_UNPAID, "obligation_identity": "staff-obligation:assignment:17",
         "amount_due_ntd": 12000, "effective_amount_due_ntd": 12000,
     }
-    rerun_connection = ReadOnlyConnection(_ORDER, None, (_ASSIGNMENT,), (established_undated,), (), ())
+    rerun_connection = ReadOnlyConnection(_ORDER, None, (_ASSIGNMENT,), (established_undated,))
     rerun = synchronize_historical_payroll(rerun_connection, "CASE-1")
     assert rerun["action"] == "skipped"
     assert rerun["reason"] == "already_synced"
@@ -605,7 +605,7 @@ def test_missing_person_end_date_establishes_payable_without_fabricating_due_dat
         lambda self, case_no, preview, **kwargs: actions.extend(preview.actions),
     )
     connection = RecordingConnection(
-        no_end_order, None, (no_end_assignment,), (), (), (), {"aggregate_version": 0},
+        no_end_order, None, (no_end_assignment,), (), {"aggregate_version": 0},
     )
     created = synchronize_historical_payroll(connection, "CASE-1")
     assert created["action"] == "created"
@@ -755,10 +755,10 @@ def test_missing_date_uses_effective_amount_without_rewriting_original_amount(mo
         def execute(self, sql, params):
             self.selects.append((sql, params))
 
-    existing = (_ORDER, None, (_ASSIGNMENT,), (_UNPAID,), ())
+    existing = (_ORDER, None, (_ASSIGNMENT,), (_UNPAID,))
     connection = (
         ReadOnlyConnection(*existing) if dry_run else RecordingConnection(
-            *existing, (), {"aggregate_version": 1}, {"obligation_identity": _UNPAID["obligation_identity"]},
+            *existing, {"aggregate_version": 1}, {"obligation_identity": _UNPAID["obligation_identity"]},
         )
     )
     actions = []

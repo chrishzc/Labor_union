@@ -160,8 +160,8 @@ def _assignment_candidate(
         hourly_rate=rate.hourly_rate,
         service_salary=service_salary,
         floor_fee_allocated=floor_fee,
-        effective_adjustments=adjustments,
-        total_payable=service_salary + floor_fee + adjustments,
+        effective_adjustments=MoneyNTD(0),
+        total_payable=service_salary + floor_fee,
     )
 
 
