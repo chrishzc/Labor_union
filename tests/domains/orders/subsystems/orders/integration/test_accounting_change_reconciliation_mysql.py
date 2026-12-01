@@ -764,6 +764,240 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_advance_cor
                if item.direction == 'payable' and item.summary_included) == 24000
 
 
+def _advance_corrected_case(connection, monkeypatch, tmp_path):
+    """Build the corrected scheme-2 case with both client refunds still open."""
+    from decimal import Decimal
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from infrastructure.mysql.pricing_configuration_repository import MySqlPricingConfigurationRepository
+    from subsystems.client_finance.pricing_configuration import PricingConfigurationApplication
+
+    subsidy_fixture = runpy.run_path(str(Path(__file__).resolve().parents[4]
+        / 'finance-import/subsystems/finance-import/integration/test_subsidy_confirmation_mysql.py'))
+    subsidy_bank_source, application = subsidy_fixture['bank_source'], subsidy_fixture['application']
+    pricing = PricingConfigurationApplication(
+        MySqlPricingConfigurationRepository(connection), lambda: MySqlUnitOfWork(connection))
+    change_fee(connection, 2400, 'advance-refund-order-original-floor-fee')
+    facts, _ = pricing.query_case(_CASE_NO)
+    pricing.apply_case(_CASE_NO, CasePricingTerms('一般市民', IdentityRule.CITIZEN, Decimal(40),
+        HourlyRates(300, 300), HourlyRates(300, 300)), facts.revision, None,
+        'synthetic-accounting', '補助計價', 'pricing-advance-refund-order')
+    original = {item['payment_stage']: item for item in receipt_application(connection).query(_CASE_NO)['obligations']}
+    targets = tuple(item['obligation_identity'] for item in original.values()
+                    if int(item['amount_due_ntd']) > 0)
+    assert sum(int(x['amount_due_ntd']) for x in original.values()) == 26400
+    receive(connection, bank_source(connection, 26400, targets), targets, 'advance-refund-order-receipt')
+    cash_before = cash_snapshot(connection)
+    with connection.cursor() as cursor:
+        cursor.execute("UPDATE orders SET status='服務中',actual_start_date='2026-10-01',"
+                       "service_start_time='09:00:00',service_end_time='17:00:00',service_end_day_offset=0 "
+                       "WHERE case_no=%s", (_CASE_NO,))
+    connection.commit()
+    _finish_service_via_durable_worker(connection, monkeypatch, date(2026, 10, 10))
+    workspace = build_accounting_workspace(connection)
+    plan_version = workspace.query(_CASE_NO).subsidy_plan.version
+    plan = workspace.preview_subsidy_plan(_CASE_NO, 'advance', plan_version)
+    assert plan.blocker is None, f'scheme-2 confirmation blocked: {plan.blocker}'
+    workspace.save_subsidy_plan(_CASE_NO, 'advance', plan_version,
+        'manual:advance-refund-order', 'synthetic-accounting', plan.fingerprint.value)
+    confirmed = workspace.query(_CASE_NO)
+    subsidy_returns = [item for item in confirmed.client_items if item.obligation_type == 'subsidy_return']
+    assert [(item.expected_ntd, item.actual_ntd, item.remaining_ntd) for item in subsidy_returns] == [(12000, 0, 12000)]
+    subsidy_identity = subsidy_returns[0].identity
+    assert str(subsidy_returns[0].due_date) == '2026-12-15'
+
+    app = application(connection)
+    from api.dependencies import finance_import as finance_import_dependencies
+    config = mysql_adapter._database_config_from_environment()
+    database = connection.db.decode() if isinstance(connection.db, bytes) else connection.db
+    assert config['host'] in {'127.0.0.1', 'localhost'} and database.startswith('lu_test_accounting_sync_')
+
+    def isolated_bank_connection():
+        return pymysql.connect(**{**config, 'database': database,
+            'cursorclass': pymysql.cursors.DictCursor, 'charset': 'utf8mb4', 'autocommit': False})
+
+    from subsystems.client_finance.virtual_account_resolution import resolve_case_virtual_account
+    with connection.cursor() as cursor:
+        case_account = resolve_case_virtual_account(cursor, _CASE_NO)
+    assert case_account['result'] == 'resolved'
+    assert case_account['virtual_account'] == '99781699115999'
+    with monkeypatch.context() as patch:
+        patch.setattr(finance_import_dependencies, 'get_connection', isolated_bank_connection)
+        batch = subsidy_bank_source(connection, tmp_path, _CASE_NO, '', 'advance',
+                                     cash=12000, transaction_date=date(2026, 12, 15),
+                                     memo_override='HC' + case_account['virtual_account'][-6:])
+    bank_plan = app.preview_batch(batch, CorrelationId('advance-refund-order-taishin'))
+    assert len(bank_plan.dispatchable_rows) == 1
+    assert bank_plan.rows[0].target_identities == (subsidy_identity,)
+
+    change_fee(connection, 0, 'advance-refund-order-remove-floor-fee', closed=True)
+    corrected = workspace.query(_CASE_NO)
+    assert corrected.subsidy_ntd == 12000
+    assert sum(item.expected_ntd for item in corrected.staff_items
+               if item.direction == 'payable' and item.summary_included) == 24000
+    subsidy_returns = [item for item in corrected.client_items if item.obligation_type == 'subsidy_return']
+    assert [(item.identity, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.due_date)
+            for item in subsidy_returns] == [(subsidy_identity, 12000, 0, 12000, '2026-12-15')]
+    refunds = [item for item in corrected.client_items if item.obligation_type == 'refund']
+    assert [(item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.due_date)
+            for item in refunds] == [(2400, 0, 2400, '2026-11-15')]
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT COALESCE(SUM(amount_ntd),0) total FROM client_ledger_entries "
+                       "WHERE case_no=%s AND entry_type='receipt'", (_CASE_NO,))
+        assert int(cursor.fetchone()['total']) == 26400
+        cursor.execute("SELECT source_obligation_identity FROM client_obligations "
+                       "WHERE obligation_identity=%s", (refunds[0].identity,))
+        refund_source = cursor.fetchone()['source_obligation_identity']
+    after_cash = cash_snapshot(connection)
+    assert all(row in after_cash[table] for table, rows in cash_before.items() for row in rows)
+    return {
+        'workspace': workspace, 'app': app, 'batch': batch,
+        'subsidy_identity': subsidy_identity, 'refund_identity': refunds[0].identity,
+        'refund_source': refund_source, 'cash_before': cash_before,
+    }
+
+
+def _sinopac_refund_bank_fact(connection, amount):
+    with connection.cursor() as cursor:
+        cursor.execute("INSERT INTO finance_import_batches(format_id,sheet_name,header_row,row_count) "
+                       "VALUES ('sinopac','synthetic refund',1,1)")
+        batch = cursor.lastrowid
+        cursor.execute(
+            "INSERT INTO finance_import_rows(dedup_fingerprint,batch_id,format_id,transaction_date,"
+            "debit,credit,direction,currency,memo,bank_references,warnings,raw_payload,classification_type) "
+            "VALUES (%s,%s,'sinopac','2026-11-15',%s,NULL,'outgoing','TWD','HC115999雇主退款',%s,'[]','{}','client_refund')",
+            (hashlib.sha256(uuid4().bytes).hexdigest(), batch, amount,
+             json.dumps({'銷帳編號': '99781699115999'})))
+        row = cursor.lastrowid
+    connection.commit()
+    return row
+
+
+@pytest.mark.parametrize('connection', (10,), indirect=True)
+@pytest.mark.parametrize('sinopac_first', (True, False))
+def test_early_end_creates_refund_only_for_formally_received_surplus_advance_refund_payout_orders(
+        connection, monkeypatch, tmp_path, sinopac_first):
+    """Settle the Sinopac general refund and Taishin subsidy refund in both orders."""
+    from api.dependencies.client_refund_reversal import ClientRefundReversalApplication
+    from domains.client_finance.client_refund_reversal import ClientFinanceCorrectionType, ClientRefundPurpose
+    from infrastructure.mysql.client_refund_reversal_repository import (
+        ClientRefundReversalMySqlUnitOfWork, MySqlClientRefundReversalRepository,
+    )
+    from subsystems.client_finance.client_refund_reversal_workflow import (
+        ClientRefundReversalApplyRequest, ClientRefundReversalError, ClientRefundReversalSelection,
+        ClientRefundReversalWorkflow,
+    )
+    from subsystems.finance_import.import_workflow import FinanceImportApplyRequest
+
+    case = _advance_corrected_case(connection, monkeypatch, tmp_path)
+    workspace, app, batch = case['workspace'], case['app'], case['batch']
+    subsidy_identity, refund_identity = case['subsidy_identity'], case['refund_identity']
+    repository = MySqlClientRefundReversalRepository(connection)
+    refund_app = ClientRefundReversalApplication(
+        repository, ClientRefundReversalWorkflow(
+            repository, lambda: ClientRefundReversalMySqlUnitOfWork(connection)))
+
+    def sinopac_selection(row, purpose=ClientRefundPurpose.CUSTOMER_REFUND):
+        return ClientRefundReversalSelection(
+            _CASE_NO, ClientFinanceCorrectionType.REFUND, purpose,
+            bank_fact_identities=(str(row),), obligation_identities=(refund_identity,))
+
+    def assert_state(general_actual, general_remaining, subsidy_actual, subsidy_remaining):
+        current = workspace.query(_CASE_NO)
+        general = next(item for item in current.client_items if item.identity == refund_identity)
+        subsidy = next(item for item in current.client_items if item.identity == subsidy_identity)
+        assert (general.expected_ntd, general.actual_ntd, general.remaining_ntd, general.due_date) == (
+            2400, general_actual, general_remaining, '2026-11-15')
+        assert (subsidy.expected_ntd, subsidy.actual_ntd, subsidy.remaining_ntd, subsidy.due_date) == (
+            12000, subsidy_actual, subsidy_remaining, '2026-12-15')
+        assert current.reconciled_subsidy_evidence.customer_received == 26400
+        assert sum(item.expected_ntd for item in current.staff_items
+                   if item.direction == 'payable' and item.summary_included) == 24000
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT COALESCE(SUM(amount_ntd),0) total FROM client_ledger_entries "
+                           "WHERE case_no=%s AND entry_type='receipt'", (_CASE_NO,))
+            assert int(cursor.fetchone()['total']) == 26400
+
+    wrong_amount_row = _sinopac_refund_bank_fact(connection, 2000)
+    before = cash_snapshot(connection)
+    with pytest.raises(ClientRefundReversalError) as error:
+        refund_app.preview(sinopac_selection(wrong_amount_row), CorrelationId('advance-sinopac-wrong-amount'))
+    assert error.value.error.code == 'refund_requires_exact_settlement'
+    assert cash_snapshot(connection) == before
+    assert_state(0, 2400, 0, 12000)
+
+    sinopac_row = _sinopac_refund_bank_fact(connection, 2400)
+    before = cash_snapshot(connection)
+    with pytest.raises(ClientRefundReversalError) as error:
+        refund_app.preview(sinopac_selection(sinopac_row, ClientRefundPurpose.SUBSIDY_RETURN),
+                           CorrelationId('advance-sinopac-wrong-purpose'))
+    assert error.value.error.code == 'client_refund_recipient_account_ambiguous'
+    assert cash_snapshot(connection) == before
+    assert_state(0, 2400, 0, 12000)
+
+    def apply_sinopac():
+        selection = sinopac_selection(sinopac_row)
+        preview = refund_app.preview(selection, CorrelationId('advance-sinopac-refund'))
+        request = ClientRefundReversalApplyRequest(
+            selection, ExpectedVersion(preview.account_version), preview.fingerprint,
+            IdempotencyKey('advance-sinopac-refund:' + uuid4().hex),
+            ActorContext('synthetic-accounting'), '核銷永豐一般退款',
+            CorrelationId('advance-sinopac-refund'))
+        receipt = refund_app.apply(request)
+        assert receipt.affected_obligations == (refund_identity,)
+        settled_snapshot = cash_snapshot(connection)
+        assert refund_app.apply(request) == receipt
+        assert cash_snapshot(connection) == settled_snapshot
+
+    def apply_taishin():
+        plan = app.preview_batch(batch, CorrelationId('advance-taishin-payout'))
+        assert len(plan.dispatchable_rows) == 1, (
+            f'original Taishin source must stay dispatchable, rows: '
+            f'{[(row.pending_reason, row.target_identities) for row in plan.rows]}')
+        assert plan.rows[0].target_identities == (subsidy_identity,)
+        receipt = app.apply_batch(FinanceImportApplyRequest(
+            batch, ExpectedVersion(plan.batch_version), plan.fingerprint,
+            IdempotencyKey('advance-taishin-payout:' + uuid4().hex),
+            ActorContext('synthetic-accounting'), '', CorrelationId('advance-taishin-payout')))
+        assert receipt.reconciled_count == 1
+        return int(plan.rows[0].row_identity.rsplit(':', 1)[-1])
+
+    if sinopac_first:
+        apply_sinopac()
+        assert_state(2400, 0, 0, 12000)
+        taishin_row = apply_taishin()
+    else:
+        taishin_row = apply_taishin()
+        assert_state(0, 2400, 12000, 0)
+        apply_sinopac()
+    assert_state(2400, 0, 12000, 0)
+
+    final_cash = cash_snapshot(connection)
+    assert all(row in final_cash[table] for table, rows in case['cash_before'].items() for row in rows)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT obligation_identity,source_obligation_identity,status,amount_due_ntd "
+            "FROM client_obligations WHERE obligation_identity IN (%s,%s)",
+            (refund_identity, subsidy_identity))
+        obligations = {row['obligation_identity']: row for row in cursor.fetchall()}
+        assert obligations[refund_identity]['source_obligation_identity'] == case['refund_source']
+        assert obligations[refund_identity]['status'] == 'settled'
+        assert int(obligations[refund_identity]['amount_due_ntd']) == 0
+        assert obligations[subsidy_identity]['status'] == 'settled'
+        assert int(obligations[subsidy_identity]['amount_due_ntd']) == 0
+        cursor.execute(
+            "SELECT e.entry_type,e.amount_ntd,e.finance_import_row_id,a.obligation_identity "
+            "FROM client_ledger_entries e JOIN client_ledger_obligation_allocations a "
+            "ON a.ledger_entry_id=e.id WHERE e.case_no=%s AND e.finance_import_row_id IN (%s,%s) "
+            "ORDER BY e.id", (_CASE_NO, sinopac_row, taishin_row))
+        allocations = cursor.fetchall()
+    assert [(row['entry_type'], int(row['amount_ntd']), int(row['finance_import_row_id']),
+             row['obligation_identity']) for row in allocations if row['finance_import_row_id'] == sinopac_row] == [
+        ('refund', 2400, sinopac_row, refund_identity)]
+    assert [(int(row['amount_ntd']), int(row['finance_import_row_id']), row['obligation_identity'])
+            for row in allocations if row['finance_import_row_id'] == taishin_row] == [
+        (12000, taishin_row, subsidy_identity)]
+
+
 def _finish_service_via_durable_worker(connection, monkeypatch, expected_end):
     from api.dependencies.durable_job_handlers import default_job_handlers
     from infrastructure.mysql.background_job_repository import BackgroundJobRepository
