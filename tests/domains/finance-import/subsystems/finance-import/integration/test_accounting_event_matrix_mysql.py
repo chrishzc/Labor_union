@@ -999,8 +999,69 @@ def _record_original_precontract_deposit(case: str) -> None:
     )
     if existing:
         # Formal intake already established the canonical deposit; signing
-        # reuses it instead of inserting the same obligation again.
+        # reuses it and records the contract-completion receipt boundary.
         assert [int(row["after_amount_ntd"]) for row in existing] == [12600]
+        from domains.orders.contract_completion import ContractCompletionIntent
+        from infrastructure.mysql.order_contract_completion_repository import (
+            MySqlOrderContractCompletionRepository,
+        )
+        from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+        from shared_kernel.clock import SystemBusinessClock
+        from shared_kernel.identities import ExpectedVersion
+        from subsystems.orders.contract_completion_workflow import (
+            ContractCompletionApplyRequest,
+            ContractCompletionWorkflow,
+        )
+
+        staff_id = write(
+            "INSERT INTO staff(name,status) VALUES (%s,'active')", (f"Synthetic {case} signer",),
+        )
+        matching_id = write(
+            "INSERT INTO caregiver_matching_plans(case_no,start_date,end_date,created_by) "
+            "VALUES (%s,'2026-10-01','2026-10-05','synthetic')", (case,),
+        )
+        segment_id = write(
+            "INSERT INTO caregiver_matching_plan_segments(plan_id,segment_order,staff_id,assigned_start_date,assigned_end_date) "
+            "VALUES (%s,1,%s,'2026-10-01','2026-10-05')",
+            (matching_id, staff_id),
+        )
+        commitment_id = write(
+            "INSERT INTO precontract_service_commitments "
+            "(case_no,matching_plan_id,commitment_key,plan_snapshot_sha256,created_by) "
+            "VALUES (%s,%s,%s,%s,'synthetic')",
+            (case, matching_id, f'{case}:precontract-deposit', 'a' * 64),
+        )
+        for day_offset in range(5):
+            write(
+                "INSERT INTO precontract_service_commitment_days(commitment_id,matching_segment_id,staff_id,service_date) "
+                "VALUES (%s,%s,%s,%s)",
+                (commitment_id, segment_id, staff_id, (date(2026, 10, 1) + timedelta(days=day_offset)).isoformat()),
+            )
+        contract_identity = f"contract:{case}"
+        connection = mysql_adapter.get_connection()
+        try:
+            repository = MySqlOrderContractCompletionRepository(connection)
+            workflow = ContractCompletionWorkflow(
+                repository, lambda: MySqlUnitOfWork(connection), SystemBusinessClock(),
+            )
+            preview = workflow.preview_with_identity(
+                case, ContractCompletionIntent.CONFIRM_COMPLETED, contract_identity,
+            )
+            with MySqlUnitOfWork(connection) as unit_of_work:
+                workflow.apply_borrowed_with_identity(
+                    ContractCompletionApplyRequest(
+                        case, ContractCompletionIntent.CONFIRM_COMPLETED,
+                        ExpectedVersion(preview.candidate.expected_order_version),
+                        ExpectedVersion(preview.client_finance_impact.expected_account_version),
+                        preview.fingerprint, IdempotencyKey(f"{case}:contract-completion"),
+                        ActorContext("synthetic"), "Signing reuses intake-established deposit",
+                        CorrelationId(f"{case}:contract-completion"),
+                    ),
+                    contract_identity,
+                )
+                unit_of_work.commit()
+        finally:
+            connection.close()
         return
     # The matching snapshot is a source fixture; the deposit event is written
     # by the same Client Finance planner/writer as the actual signing path.
