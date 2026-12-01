@@ -454,6 +454,119 @@ def test_staff_estimate_uses_payroll_rate_independently_of_client_money(monkeypa
     assert '999,999' not in preview.text and '訂金金額' not in preview.text
 
 
+class _TrialCursor(_Cursor):
+    confirmed_dates = (
+        date(2026, 9, 1), date(2026, 9, 2), date(2026, 9, 3),
+        date(2026, 9, 4), date(2026, 9, 5),
+    )
+    double_pay_dates = (date(2026, 9, 4),)
+
+    def execute(self, statement, params):
+        super().execute(statement, params)
+        if "FROM orders" in statement and self.rows:
+            self.rows[0].update(
+                service_days=5,
+                service_hours_per_day=8,
+                floor_fee=1000,
+                planned_start_date=date(2026, 9, 1),
+                planned_end_date=date(2026, 9, 5),
+            )
+        elif "FROM caregiver_matching_plans plan" in statement:
+            self.rows = [
+                {
+                    "assignment_id": 17,
+                    "staff_id": 9,
+                    "assigned_start_date": date(2026, 9, 1),
+                    "assigned_end_date": date(2026, 9, 3),
+                    "staff_name": "月嫂甲",
+                },
+                {
+                    "assignment_id": 18,
+                    "staff_id": 10,
+                    "assigned_start_date": date(2026, 9, 4),
+                    "assigned_end_date": date(2026, 9, 5),
+                    "staff_name": "月嫂乙",
+                },
+            ]
+        elif "confirmed_service_date_versions" in statement:
+            self.rows = [{"service_date": day} for day in self.confirmed_dates]
+        elif "FROM holidays" in statement:
+            self.rows = [{"holiday_date": day} for day in self.double_pay_dates]
+
+
+def test_candidate_trial_uses_confirmed_dates_double_pay_and_floor_fee_without_writes():
+    connection = _Connection()
+    connection.cursor_instance = _TrialCursor()
+    preview = MySqlOrderInformationRepository(connection).preview_candidate_information(
+        "CASE-1", 91, 1
+    )
+    salary = dict(next(section.rows for section in preview.line_sections if section.title == '月嫂薪資'))
+    assert salary['預估總薪資'] == '預估 NT$ 15,400'
+    assert all(sql.lstrip().startswith("SELECT") for sql, _ in connection.cursor_instance.executed)
+
+
+def test_saved_segment_trial_uses_own_dates_double_pay_and_floor_share():
+    connection = _Connection()
+    connection.cursor_instance = _TrialCursor()
+    trial = MySqlOrderInformationRepository(connection).preview_caregiver_segment_trial(
+        "CASE-1", 51, 18
+    )
+    assert trial['staff_salary_total'] == '預估 NT$ 7,600'
+    assert trial['responsible_day_count'] == 2
+    assert trial['double_pay_dates'] == (date(2026, 9, 4),)
+    assert all(sql.lstrip().startswith("SELECT") for sql, _ in connection.cursor_instance.executed)
+
+
+def test_saved_segment_trial_rejects_inconsistent_segment_allocation():
+    class MissingDateCursor(_TrialCursor):
+        confirmed_dates = _TrialCursor.confirmed_dates[:-1]
+
+    connection = _Connection()
+    connection.cursor_instance = MissingDateCursor()
+    with pytest.raises(ValueError, match="caregiver_segment_trial_segment_mismatch"):
+        MySqlOrderInformationRepository(connection).preview_caregiver_segment_trial(
+            "CASE-1", 51, 18
+        )
+
+
+class _HalfHourTrialCursor(_TrialCursor):
+    confirmed_dates = (date(2026, 9, 1), date(2026, 9, 2))
+    double_pay_dates = ()
+
+    def execute(self, statement, params):
+        super().execute(statement, params)
+        if "FROM orders" in statement and self.rows:
+            self.rows[0].update(
+                service_days=len(self.confirmed_dates),
+                service_hours_per_day=1.5,
+                floor_fee=0,
+                payroll_hourly_rate_ntd=301,
+                planned_end_date=self.confirmed_dates[-1],
+            )
+
+
+def test_candidate_trial_accumulates_half_hours_to_whole_ntd_boundary():
+    connection = _Connection()
+    connection.cursor_instance = _HalfHourTrialCursor()
+    preview = MySqlOrderInformationRepository(connection).preview_candidate_information(
+        "CASE-1", 91, 1
+    )
+    salary = dict(next(section.rows for section in preview.line_sections if section.title == '月嫂薪資'))
+    assert salary['預估總薪資'] == '預估 NT$ 903'
+
+
+def test_candidate_trial_rejects_final_non_whole_ntd_without_rounding():
+    class OneDayCursor(_HalfHourTrialCursor):
+        confirmed_dates = (date(2026, 9, 1),)
+
+    connection = _Connection()
+    connection.cursor_instance = OneDayCursor()
+    with pytest.raises(ValueError, match="payroll_tiered_amount_must_be_whole_ntd"):
+        MySqlOrderInformationRepository(connection).preview_candidate_information(
+            "CASE-1", 91, 1
+        )
+
+
 @pytest.mark.parametrize("start,end", [
     (date(2026, 11, 10), date(2026, 12, 9)),
     (date(2026, 11, 20), date(2026, 12, 19)),

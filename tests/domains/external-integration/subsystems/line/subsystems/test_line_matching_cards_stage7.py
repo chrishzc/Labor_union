@@ -31,6 +31,26 @@ def test_caregiver_card_contains_one_time_actions_without_customer_pii() -> None
     assert "0900000000" not in rendered
 
 
+def test_caregiver_card_shows_segment_salary_trial_when_present() -> None:
+    payload = caregiver_information_card(
+        MatchingNotificationKind.CAREGIVER_INFO_1,
+        {
+            "case_no": "CASE-1",
+            "start_date": "2026-09-04",
+            "end_date": "2026-09-05",
+            "city": "台北市",
+            "service_type": "到府服務",
+            "staff_salary_total": "預估 NT$ 7,600",
+            "staff_salary_due": "預估 2026-10-15",
+        },
+        "safe-token-12345678901234567890",
+    )
+    rendered = json.dumps(json.loads(payload), ensure_ascii=False)
+    assert "預估總薪資" in rendered
+    assert "預估 NT$ 7,600" in rendered
+    assert "預計付款日" in rendered
+
+
 def test_customer_profile_carousel_excludes_sensitive_staff_fields() -> None:
     payload = customer_profiles_card(
         "CASE-1",

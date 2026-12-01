@@ -126,17 +126,23 @@ class MySqlOrderInformationRepository:
         )
 
     def preview_case_information(self, case_no: str, info_type: int, *, for_update: bool = False):
+        service_dates: tuple[date, ...] = ()
+        double_pay_dates: tuple[date, ...] = ()
         with self._connection.cursor() as cursor:
             cursor.execute(_CASE_SQL + (" FOR UPDATE" if for_update else ""), (case_no,))
             case = cursor.fetchone()
             if not isinstance(case, Mapping):
                 raise ValueError("order_information_target_not_found")
             case = _apply_explicit_rate_correction(cursor, case, case_no)
+            if info_type == 1:
+                service_dates = _load_confirmed_service_dates(cursor, case_no)
+                double_pay_dates = _load_enabled_double_pay_dates(cursor, case, service_dates)
         facts, issues = _facts(case, {"assigned_start_date": case.get("planned_start_date"),
                                    "assigned_end_date": case.get("planned_end_date")})
         _merge_contract_payment_facts(self._connection, case_no, facts, use_current_order_payments=True)
         if info_type == 1:
-            _merge_caregiver_estimate(case, facts)
+            _merge_caregiver_estimate(case, facts, service_dates=service_dates,
+                                      double_pay_dates=double_pay_dates)
         return build_case_information(case_no, info_type, facts, issues)
 
     def preview_candidate_information(
@@ -164,6 +170,11 @@ class MySqlOrderInformationRepository:
                 AND binding.binding_status='bound' AND binding.line_user_id=s.line_user_id
                 WHERE p.case_no=%s AND e.id=%s AND e.active_marker=1""", (case_no, candidate_id))
             candidate = cursor.fetchone()
+            service_dates = _load_confirmed_service_dates(cursor, case_no) if info_type == 1 else ()
+            double_pay_dates = (
+                _load_enabled_double_pay_dates(cursor, case, service_dates)
+                if info_type == 1 and isinstance(case, Mapping) else ()
+            )
         if not isinstance(case, Mapping) or not isinstance(candidate, Mapping):
             raise ValueError("candidate_contact_not_found")
         if service_period is not None:
@@ -178,7 +189,8 @@ class MySqlOrderInformationRepository:
         facts, issues = _facts(case, candidate)
         _merge_contract_payment_facts(self._connection, case_no, facts, use_current_order_payments=True)
         if info_type == 1:
-            _merge_caregiver_estimate(case, facts)
+            _merge_caregiver_estimate(case, facts, service_dates=service_dates,
+                                      double_pay_dates=double_pay_dates)
         if info_type == 3:
             from infrastructure.mysql.matching_notification_repository import MySqlMatchingNotificationRepository
             from subsystems.orders.order_information import build_weekly_information
@@ -225,6 +237,67 @@ class MySqlOrderInformationRepository:
                     for section in build_formal_information_sections(info_type, facts, issues)),
             })
         return tuple(result)
+
+    def preview_caregiver_segment_trial(
+        self, case_no: str, plan_id: int, segment_id: int,
+    ) -> dict[str, object]:
+        """Read-only Step 3 trial for one saved recommendation segment.
+
+        The segment's responsible dates are the current confirmed service
+        dates inside its assigned range. Missing or inconsistent segment
+        allocation is an explicit error; it never falls back to the whole
+        case or fills a missing floor-fee share with zero.
+        """
+        with self._connection.cursor() as cursor:
+            cursor.execute(_CASE_SQL, (case_no,))
+            case = cursor.fetchone()
+            if isinstance(case, Mapping):
+                case = _apply_explicit_rate_correction(cursor, case, case_no)
+            cursor.execute(_FORMAL_PLAN_SEGMENTS_SQL, (plan_id, case_no))
+            segments = tuple(cursor.fetchall() or ())
+            service_dates = _load_confirmed_service_dates(cursor, case_no)
+            double_pay_dates = (
+                _load_enabled_double_pay_dates(cursor, case, service_dates)
+                if isinstance(case, Mapping) else ()
+            )
+        if not isinstance(case, Mapping) or not segments:
+            raise ValueError("caregiver_segment_trial_source_missing")
+        allocations: list[tuple[str, tuple[date, ...]]] = []
+        allocated: list[date] = []
+        for segment in segments:
+            start = _required_date(segment.get("assigned_start_date"))
+            end = _required_date(segment.get("assigned_end_date"))
+            if start > end:
+                raise ValueError("caregiver_segment_trial_segment_invalid")
+            dates = tuple(day for day in service_dates if start <= day <= end)
+            if not dates:
+                raise ValueError("caregiver_segment_trial_segment_missing")
+            allocations.append((str(int(segment["assignment_id"])), dates))
+            allocated.extend(dates)
+        contracted_days = _positive_integer(case.get("service_days"))
+        if (
+            contracted_days is None
+            or len(service_dates) != contracted_days
+            or sorted(allocated) != sorted(service_dates)
+            or len(allocated) != len(set(allocated))
+        ):
+            raise ValueError("caregiver_segment_trial_segment_mismatch")
+        target_key = str(segment_id)
+        if target_key not in {key for key, _dates in allocations}:
+            raise ValueError("caregiver_segment_trial_segment_missing")
+        trials = _caregiver_trial_allocations(case, tuple(allocations), double_pay_dates)
+        trial = trials[target_key]
+        facts: dict[str, object] = {}
+        _merge_caregiver_estimate(case, facts, trial=trial,
+                                  planned_end=max(service_dates))
+        if "staff_salary_total" not in facts:
+            raise ValueError("caregiver_segment_trial_source_missing")
+        return {
+            **facts,
+            "responsible_day_count": trial["day_count"],
+            "responsible_hours": trial["hours"],
+            "double_pay_dates": trial["double_pay_dates"],
+        }
 
 
 def _select_assignment(
@@ -303,10 +376,121 @@ def _apply_explicit_rate_correction(cursor, case, case_no):
     return result
 
 
-def _merge_caregiver_estimate(case, facts):
+def _load_confirmed_service_dates(cursor, case_no: str) -> tuple[date, ...]:
+    cursor.execute(
+        "SELECT d.service_date FROM confirmed_service_date_versions v "
+        "JOIN confirmed_service_date_days d ON d.confirmed_version_id=v.id "
+        "WHERE v.case_no=%s AND v.is_current=1 ORDER BY d.ordinal",
+        (case_no,),
+    )
+    dates = tuple(_required_date(row["service_date"]) for row in cursor.fetchall() or ())
+    if len(dates) != len(set(dates)):
+        raise ValueError("caregiver_trial_service_dates_duplicate")
+    return dates
+
+
+def _load_enabled_double_pay_dates(cursor, case, service_dates: tuple[date, ...]) -> tuple[date, ...]:
+    if not service_dates:
+        return ()
+    from infrastructure.mysql.order_terms_read_model import is_holiday_pricing_excluded
+
+    if is_holiday_pricing_excluded(cursor, case, lock=False):
+        return ()
+    cursor.execute(
+        "SELECT holiday_date FROM holidays "
+        "WHERE holiday_date BETWEEN %s AND %s AND is_double_pay_default=1 "
+        "ORDER BY holiday_date",
+        (min(service_dates), max(service_dates)),
+    )
+    enabled = {_required_date(row["holiday_date"]) for row in cursor.fetchall() or ()}
+    return tuple(day for day in service_dates if day in enabled)
+
+
+def _caregiver_trial_allocations(case, allocations, double_pay_dates):
+    """One shared Step 3 trial for whole-case and saved-segment inquiries.
+
+    Allocations carry explicit responsible dates. Tier consumption follows
+    chronological case order across allocations, double-pay adds one times
+    the applicable tier amount for responsible dates only, and the floor fee
+    is allocated by responsible day counts without being doubled.
+    """
+    from domains.payroll.tiered_rates import TieredPayrollRate
+    from infrastructure.mysql.pricing_configuration_repository import payroll_tiers
+
+    pricing = case.get('_pricing')
+    hourly = _positive_integer(case.get('payroll_hourly_rate_ntd'))
+    hours = _positive_half_hour(case.get('service_hours_per_day'))
+    floor = case.get('floor_fee')
+    if hours is None or floor is None or (pricing is None and hourly is None):
+        raise ValueError("caregiver_trial_source_missing")
+    hours_per_day = Decimal(str(hours))
+    rate = payroll_tiers(pricing) if pricing is not None else TieredPayrollRate(hourly, hourly, Decimal(0), False)
+    floor_fee = MoneyNTD(_whole_ntd(Decimal(str(floor)), 'estimated_floor_fee_not_whole_ntd'))
+    day_counts = {key: len(dates) for key, dates in allocations}
+    if not day_counts or any(count <= 0 for count in day_counts.values()):
+        raise ValueError("caregiver_trial_service_dates_missing")
+    floor_allocations = allocate_largest_remainder(floor_fee, day_counts)
+    owner_by_date: dict[date, str] = {}
+    for key, dates in allocations:
+        for day in dates:
+            if day in owner_by_date:
+                raise ValueError("caregiver_trial_service_dates_overlap")
+            owner_by_date[day] = key
+    double_dates = set(double_pay_dates)
+    totals = {
+        key: {
+            "covered_salary": Decimal(0),
+            "excess_salary": Decimal(0),
+            "covered_holiday_salary": Decimal(0),
+            "day_count": len(dates),
+            "hours": Decimal(str(len(dates))) * hours_per_day,
+            "double_pay_dates": tuple(day for day in dates if day in double_dates),
+        }
+        for key, dates in allocations
+    }
+
+    def priced_amounts(consumed_hours):
+        covered_hours = min(hours_per_day, max(Decimal(0), rate.subsidy_hours - consumed_hours))
+        return (
+            covered_hours * rate.covered_rate,
+            (hours_per_day - covered_hours) * rate.excess_rate,
+        )
+
+    consumed = Decimal(0)
+    for day in sorted(owner_by_date):
+        key = owner_by_date[day]
+        covered, excess = priced_amounts(consumed)
+        totals[key]["covered_salary"] += covered
+        totals[key]["excess_salary"] += excess
+        if day in double_dates:
+            premium_covered, premium_excess = priced_amounts(consumed)
+            totals[key]["covered_salary"] += premium_covered
+            totals[key]["excess_salary"] += premium_excess
+            totals[key]["covered_holiday_salary"] += premium_covered
+        consumed += hours_per_day
+    for key, trial in totals.items():
+        amounts = (
+            trial["covered_salary"],
+            trial["excess_salary"],
+            trial["covered_holiday_salary"],
+        )
+        if any(amount != amount.to_integral_value() for amount in amounts):
+            raise ValueError("payroll_tiered_amount_must_be_whole_ntd")
+        trial["covered_salary"] = int(trial["covered_salary"])
+        trial["excess_salary"] = int(trial["excess_salary"])
+        trial["covered_holiday_salary"] = int(trial["covered_holiday_salary"])
+        trial["service_salary"] = trial["covered_salary"] + trial["excess_salary"]
+        trial["floor_fee"] = floor_allocations[key].amount
+        trial["total"] = trial["service_salary"] + trial["floor_fee"]
+        trial["directly_subsidized"] = bool(rate.directly_subsidized)
+    return totals
+
+
+def _merge_caregiver_estimate(case, facts, *, service_dates=(), double_pay_dates=(), trial=None, planned_end=None):
     """Use the case's Payroll policy, never its customer price, for staff offers."""
     from domains.payroll.estimate import estimate_service_pay
-    from domains.payroll.tiered_rates import TieredPayrollRate
+    from domains.payroll.installments import PayrollInstallment
+    from domains.payroll.tiered_rates import TieredPayrollRate, funding_due_date
     from infrastructure.mysql.payroll_installments import hourly_rate_projection, payment_date_projection
     from infrastructure.mysql.pricing_configuration_repository import payroll_tiers
 
@@ -318,9 +502,36 @@ def _merge_caregiver_estimate(case, facts):
     floor = case.get('floor_fee')
     if days is None or hours is None or floor is None or (pricing is None and hourly is None):
         return
-    end = facts.get('assigned_end_date')
+    end = planned_end if planned_end is not None else facts.get('assigned_end_date')
     end = _required_date(end) if end is not None else None
     rate = payroll_tiers(pricing) if pricing is not None else TieredPayrollRate(hourly, hourly, Decimal(0), False)
+    if trial is None and service_dates and len(service_dates) == days:
+        trial = _caregiver_trial_allocations(
+            case, (("case", tuple(service_dates)),), tuple(double_pay_dates)
+        )["case"]
+        end = max(service_dates)
+    if trial is not None:
+        total = int(trial["total"])
+        facts['staff_salary_total'] = f'預估 NT$ {total:,}'
+        if pricing is not None:
+            subsidy = (
+                int(trial["covered_salary"]) - int(trial["covered_holiday_salary"])
+                if trial["directly_subsidized"] else 0
+            )
+            portions = tuple(
+                PayrollInstallment(kind, amount, funding_due_date(end, directly_subsidized=kind == 'subsidy') if end else None)
+                for kind, amount in (('client', total - subsidy), ('subsidy', subsidy)) if amount > 0
+            )
+            due = payment_date_projection(tuple((item.funding_kind, item.amount, item.due_date) for item in portions))
+        else:
+            due = case.get('staff_payment_due_date')
+            payable = facts.get('total_employer_self_pay_payable')
+            full_subsidy = str(case.get('client_identity_status') or '').strip() in {'補助市民', '社福', '低收入戶', '中低收入戶'} and days * Decimal(str(hours)) <= 120
+            if due is None and end is not None and payable is not None and (Decimal(str(payable)) > 0 or full_subsidy):
+                due = calculate_staff_payment_due_date(end, payable, full_subsidy)
+        if due is not None:
+            facts['staff_salary_due'] = f"預估 {due.isoformat() if isinstance(due, date) else due}"
+        return
     estimate = estimate_service_pay(rate, days, Decimal(str(hours)),
         MoneyNTD(_whole_ntd(Decimal(str(floor)), 'estimated_floor_fee_not_whole_ntd')), end)
     facts['staff_salary_total'] = f'預估 NT$ {estimate.total.amount:,}'

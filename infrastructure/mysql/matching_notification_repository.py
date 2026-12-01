@@ -413,13 +413,21 @@ class MySqlMatchingNotificationRepository:
     ) -> MatchingResponseResult | None:
         return self._existing_response(idempotency_key, fingerprint)
 
-    def caregiver_card_facts(self, plan_id: int, segment_id: int) -> dict[str, object]:
+    def caregiver_card_facts(
+        self, plan_id: int, segment_id: int, *, include_salary_trial: bool,
+    ) -> dict[str, object]:
         with self._connection.cursor() as cursor:
             cursor.execute(_CAREGIVER_CARD_FACTS_SQL, (plan_id, segment_id))
             row = cursor.fetchone()
         if not isinstance(row, Mapping):
             raise LookupError("matching segment not found")
-        return dict(row)
+        facts = dict(row)
+        if include_salary_trial:
+            trial = MySqlOrderInformationRepository(self._connection).preview_caregiver_segment_trial(
+                str(facts["case_no"]), plan_id, segment_id,
+            )
+            facts.update(trial)
+        return facts
 
     def customer_profile_facts(self, plan_id: int) -> tuple[dict[str, object], ...]:
         with self._connection.cursor() as cursor:
