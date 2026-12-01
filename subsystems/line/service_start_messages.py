@@ -8,9 +8,11 @@ from datetime import date, timedelta
 from typing import Any, Sequence
 
 SATISFACTION_SURVEY_ACTION = 'group-helper:satisfaction-survey'
+SATISFACTION_SURVEY_INTRO = '感謝您使用工會的服務，歡迎提供滿意度回饋。'
+SATISFACTION_SURVEY_FIELDS = '市府登記案號：{case_no}\nMail 帳號：{client_email}'
 
 HELPER_TEXT_DEFAULTS = {
-    'helper-satisfaction-survey': '感謝您使用工會的服務，歡迎提供滿意度回饋。',
+    'helper-satisfaction-survey': f'{SATISFACTION_SURVEY_INTRO}\n{SATISFACTION_SURVEY_FIELDS}',
     'helper-confirm-start-completed': '案件 {case_no} 已由雙方確認於 {start_date} 正式開工（預計服務至 {end_date}），系統已自動完成排班！您可隨時點選小幫手選單的「服務排程」查看最新日程；若畫面尚未變更，請稍後再重新查詢。',
     'helper-schedule-unconfirmed': '目前尚未確認開工日，此為預期排程（案件 {case_no}，預計期間：{start_date} 至 {end_date}）。待雙方點選「確認開工日」同意後，將轉為正式排程。',
     'helper-postponement-completed': '案件 {case_no} 雙方已合意完成延期補班（原本請假日：{leave_start_date}，合意補班日：{leave_end_date}），總服務天數與政府補助時數維持不變。最新排程已生效，可由「服務排程」查詢。',
