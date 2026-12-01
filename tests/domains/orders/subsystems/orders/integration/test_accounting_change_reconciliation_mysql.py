@@ -873,9 +873,11 @@ def _sinopac_refund_bank_fact(connection, amount):
 
 
 @pytest.mark.parametrize('connection', (10,), indirect=True)
-@pytest.mark.parametrize('sinopac_first', (True, False))
+@pytest.mark.parametrize(('sinopac_first', 'staff_payout_at'), [
+    (True, None), (False, None), (False, 'first'), (True, 'last'),
+])
 def test_early_end_creates_refund_only_for_formally_received_surplus_advance_refund_payout_orders(
-        connection, monkeypatch, tmp_path, sinopac_first):
+        connection, monkeypatch, tmp_path, sinopac_first, staff_payout_at):
     """Settle the Sinopac general refund and Taishin subsidy refund in both orders."""
     from api.dependencies.client_refund_reversal import ClientRefundReversalApplication
     from domains.client_finance.client_refund_reversal import ClientFinanceCorrectionType, ClientRefundPurpose
@@ -961,6 +963,7 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_advance_ref
         assert receipt.reconciled_count == 1
         return int(plan.rows[0].row_identity.rsplit(':', 1)[-1])
 
+    staff_paid = _settle_advance_staff_sinopac(connection, workspace) if staff_payout_at == 'first' else None
     if sinopac_first:
         apply_sinopac()
         assert_state(2400, 0, 0, 12000)
@@ -970,6 +973,18 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_advance_ref
         assert_state(0, 2400, 12000, 0)
         apply_sinopac()
     assert_state(2400, 0, 12000, 0)
+    if staff_payout_at == 'last':
+        staff_paid = _settle_advance_staff_sinopac(connection, workspace)
+        assert_state(2400, 0, 12000, 0)
+    if staff_paid is not None:
+        staff_identity, bank_row = staff_paid
+        salary = next(item for item in workspace.query(_CASE_NO).staff_items if item.identity == staff_identity)
+        assert (salary.expected_ntd, salary.actual_ntd, salary.remaining_ntd) == (24000, 24000, 0)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT COUNT(*) count FROM client_ledger_entries "
+                "WHERE case_no=%s AND finance_import_row_id=%s", (_CASE_NO, bank_row))
+            assert int(cursor.fetchone()['count']) == 0
 
     final_cash = cash_snapshot(connection)
     assert all(row in final_cash[table] for table, rows in case['cash_before'].items() for row in rows)
@@ -996,6 +1011,55 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_advance_ref
     assert [(int(row['amount_ntd']), int(row['finance_import_row_id']), row['obligation_identity'])
             for row in allocations if row['finance_import_row_id'] == taishin_row] == [
         (12000, taishin_row, subsidy_identity)]
+
+
+def _settle_advance_staff_sinopac(connection, workspace):
+    """Reconcile the actual formal staff obligation via the existing Sinopac owner."""
+    from api.dependencies.staff_payout import build_staff_payout_application
+    from subsystems.staff_payables.payout_reconciliation import (
+        StaffPayoutApplyRequest, StaffPayoutEventType, StaffPayoutSelection,
+    )
+
+    [item] = [item for item in workspace.query(_CASE_NO).staff_items
+              if item.direction == 'payable' and item.summary_included and item.remaining_ntd > 0]
+    assert (item.expected_ntd, item.actual_ntd, item.remaining_ntd) == (24000, 0, 24000)
+    assert item.due_date == '2026-11-15'
+    bank = runpy.run_path(str(Path(__file__).resolve().parents[4]
+        / 'staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py'))
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT s.id,s.name FROM staff_obligations o JOIN staff s ON s.id=o.staff_id "
+            "WHERE o.case_no=%s AND o.obligation_identity=%s", (_CASE_NO, item.identity))
+        staff = cursor.fetchone()
+        staff_id = int(staff['id'])
+        batch_id = bank['_seed_bank_batch'](cursor)
+        bank_row = bank['_seed_bank_row'](
+            cursor, batch_id=batch_id, format_id='sinopac', direction='outgoing',
+            amount_ntd=24000, tx_date=date(2026, 11, 15), counterparty_name=staff['name'],
+            memo='薪資 HC115999', classification_type='staff_payout', disposition='manual_review',
+            reason='outgoing_staff_payout_missing_obligation', matched_staff_id=staff_id)
+    connection.commit()
+    app = build_staff_payout_application(connection)
+    selection = StaffPayoutSelection(
+        StaffPayoutEventType.PAYOUT, (str(bank_row),), (item.identity,))
+    correlation = CorrelationId('advance-staff-sinopac')
+    preview = app.preview(selection, correlation)
+    assert preview.candidate.obligation_total.amount == 24000
+    assert preview.candidate.bank_total.amount == 24000
+    request = StaffPayoutApplyRequest(
+        selection, ExpectedVersion(preview.staff_payables_version),
+        ExpectedVersion(preview.bank_facts_version), preview.fingerprint,
+        IdempotencyKey('advance-staff-sinopac'), ActorContext('synthetic-accounting'),
+        '核銷本案月嫂薪資', correlation)
+    receipt = app.apply(request)
+    assert receipt.resulting_status.value == 'completed'
+    assert app.apply(request) == receipt
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT COUNT(*) count FROM staff_payout_events "
+            "WHERE event_type='payout' AND finance_import_row_id=%s", (bank_row,))
+        assert int(cursor.fetchone()['count']) == 1
+    return item.identity, bank_row
 
 
 def _finish_service_via_durable_worker(connection, monkeypatch, expected_end):
