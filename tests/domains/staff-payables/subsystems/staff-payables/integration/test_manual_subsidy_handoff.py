@@ -72,6 +72,40 @@ def test_advance_choice_without_real_customer_advance_cannot_authorize_a_refund(
     assert '墊款依據不足' in handoff(customer_paid_ntd=paid).client_subsidy_reason
 
 
+def _corrected_advance(**changes):
+    defaults = dict(total_ntd=24000, customer_amount_ntd=24000, customer_paid_ntd=26400,
+        bank_candidate=True, has_customer_subsidy_payable=True, saved_advance=True,
+        open_subsidy_return_count=1, open_subsidy_return_total_ntd=12000,
+        open_subsidy_return_remaining_ntd=12000, open_subsidy_return_paid_ntd=0,
+        correction_refund_ntd=2400)
+    return handoff(**(defaults | changes))
+
+
+def test_established_advance_obligation_survives_correction_explained_by_general_refund():
+    assert _corrected_advance().client_subsidy_reason is None
+
+
+@pytest.mark.parametrize('changes', [
+    dict(open_subsidy_return_count=0, open_subsidy_return_total_ntd=None,
+        open_subsidy_return_remaining_ntd=None),
+    dict(open_subsidy_return_count=2),
+    dict(open_subsidy_return_total_ntd=11000, open_subsidy_return_remaining_ntd=11000),
+    dict(open_subsidy_return_total_ntd=15000),
+    dict(open_subsidy_return_remaining_ntd=6000, open_subsidy_return_paid_ntd=6000),
+    dict(saved_advance=False),
+    dict(correction_refund_ntd=None),
+    dict(correction_refund_ntd=2300),
+    dict(open_subsidy_return_paid_ntd=6000),
+    dict(customer_evidence_ambiguous=True),
+    dict(customer_paid_ntd=None),
+    dict(customer_paid_ntd=25400),
+    dict(customer_amount_ntd=26400),
+    dict(bank_candidate=False),
+])
+def test_corrected_advance_without_complete_evidence_still_blocks(changes):
+    assert '墊款依據不足' in _corrected_advance(**changes).client_subsidy_reason
+
+
 @pytest.mark.parametrize('status', ['訂單完成', '歷史訂單－服務完成'])
 def test_bank_confirmed_scheme_hands_off_to_the_original_cash_and_export_queries(status):
     advance = handoff(order_status=status, confirmation_source='bank')
