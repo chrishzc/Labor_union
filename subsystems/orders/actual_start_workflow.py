@@ -751,6 +751,9 @@ class ActualStartWorkflow:
                 actor=request.actor, command_fingerprint=command_fingerprint,
             )
             receipt = ActualStartRescheduleReceipt.with_adjustment_reset(receipt, reset)
+        sync_accounting = getattr(self._repository, "synchronize_accounting_after_actual_start", None)
+        if sync_accounting is not None:
+            sync_accounting(request, preview, receipt, event_id)
         _persist_receipt(self._repository, request, command_fingerprint, receipt, event_id, scheduling_result.scheduling_receipt_id, lifecycle_id, control_event_id)
         return receipt
 

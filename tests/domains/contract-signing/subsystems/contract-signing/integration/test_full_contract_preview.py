@@ -1468,3 +1468,72 @@ def test_preview_exposes_mapping_blocker(tmp_path):
         module.approved_template_mapping_path = original_mapping
     assert result.ready_to_print is False
     assert result.blockers == ("contract_pdf_required_mapping_unresolved",)
+
+
+def test_customer_case_information_uses_calculable_holidays_while_contract_preview_stays_step5(monkeypatch):
+    from contextlib import nullcontext
+    from infrastructure.mysql import contract_full_preview_repository as adapter
+    from infrastructure.mysql import order_information_repository as information
+    from domains.client_finance.obligation_planning import (
+        ClientChargeDay, ClientFinanceTermsFacts, ClientPaymentTerms,
+    )
+    from shared_kernel.money import MoneyNTD
+
+    case = {
+        "case_no": "CASE-HOLIDAY-CARD", "service_days": 2, "service_hours_per_day": 8,
+        "client_identity_status": "一般市民", "service_type": "連續服務", "floor_fee": 0,
+    }
+    assignment = {"assignment_id": 18, "staff_id": 1, "status": "planned", "planned_hours": Decimal("16")}
+    step5_finance = ClientFinanceTermsFacts(
+        "CASE-HOLIDAY-CARD", 1, 8, MoneyNTD(0),
+        (ClientChargeDay(date(2026, 12, 1), False), ClientChargeDay(date(2026, 12, 2), False)),
+        ClientPaymentTerms(1, MoneyNTD(300), date(2026, 11, 1), date(2026, 12, 1), None), (),
+    )
+    fine_finance = ClientFinanceTermsFacts(
+        "CASE-HOLIDAY-CARD", 2, 8, MoneyNTD(0),
+        (ClientChargeDay(date(2026, 12, 1), True), ClientChargeDay(date(2026, 12, 2), False)),
+        ClientPaymentTerms(1, MoneyNTD(300), date(2026, 11, 1), date(2026, 12, 1), None), (),
+    )
+    monkeypatch.setattr(adapter.MySqlContractContextRepository, "load_case_facts", lambda *_: case)
+    monkeypatch.setattr(adapter.MySqlContractContextRepository, "load_assignments", lambda *_: (assignment,))
+    monkeypatch.setattr(adapter, "_client_virtual_account", lambda *_: None)
+    monkeypatch.setattr(adapter, "select_order", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(adapter, "load_contract_client_finance_facts", lambda *_args, **_kwargs: step5_finance)
+    monkeypatch.setattr(adapter, "load_calculable_client_finance_facts", lambda *_args, **_kwargs: (fine_finance, None))
+    for name in ("_load_client_email", "_load_approved_subsidy_claim"):
+        monkeypatch.setattr(adapter, name, lambda *_: None)
+    monkeypatch.setattr(adapter, "load_preview_facts", lambda *_args: (_ for _ in ()).throw(ValueError("payroll_bootstrap_required")))
+
+    connection = SimpleNamespace(cursor=lambda: nullcontext(None))
+    repo = adapter.MySqlFullContractProjectionRepository(connection)
+    contract_proj = repo.load_client_projection("CASE-HOLIDAY-CARD")
+    card_proj = repo.load_client_projection("CASE-HOLIDAY-CARD", use_current_order_payments=True)
+
+    # Contract signing stays on Step 5 (2*8*300 = 4800); customer card reads formal holiday fine estimate (3*8*300 = 7200).
+    assert contract_proj.facts["total_employer_self_pay_payable"] == 4800
+    assert card_proj.facts["total_employer_self_pay_payable"] == 7200
+
+    # Verify load_customer_case_information passes use_current_order_payments=True.
+    seen = {}
+    monkeypatch.setattr(information, "_apply_explicit_rate_correction", lambda c, row, _: row)
+    monkeypatch.setattr(information, "_facts", lambda *_: ({}, {}))
+    monkeypatch.setattr(information, "build_formal_information_sections", lambda *_: ())
+    class CardCursor:
+        def __init__(self):
+            self.res = iter([{"case_no": "CASE-HOLIDAY-CARD", "client_name": "測試客戶"}, [{"staff_name": "月嫂A"}]])
+        def __enter__(self):
+            return self
+        def __exit__(self, *_):
+            return False
+        def execute(self, sql, params=()):
+            pass
+        def fetchone(self):
+            return next(self.res)
+        def fetchall(self):
+            return next(self.res)
+    monkeypatch.setattr(
+        information, "_merge_contract_payment_facts",
+        lambda conn, cn, facts, *, use_current_order_payments=False: seen.setdefault("flag", use_current_order_payments),
+    )
+    information.MySqlOrderInformationRepository(SimpleNamespace(cursor=lambda: CardCursor())).load_customer_case_information("CASE-HOLIDAY-CARD")
+    assert seen["flag"] is True

@@ -35,7 +35,7 @@
    - 服務尚未開始時，管理員以正式 BeClass effective 胎數更正將單胞胎改為雙胞胎時，同一 outer UoW 以 `450` 重算未核銷 Payroll obligation；原已付款事件及快照保持不可變，差額沿既有 adjustment／replacement 表達。服務開始後保留原鎖；[歷史服務完成後更正](27_歷史訂單生命週期與服務天數帳務正式規格.md#historical-completed-fact-correction)按各人歷史服務量處理薪資差額，不改原付款、核銷及費率快照。
    - 歷史服務完成後，正式胎數更正為雙胞胎時，未綁個案新政策且無明確人工計價的案件同樣適用本節雙胞胎標準 `450` 元／小時。不因歷史案沒有政策 ID 而沿用一般身分 `300` 等原費率。Payroll 依可證實的各人服務量重算有效應付及可追溯差額；原費率快照、原出款與核銷不覆寫。已有明確人工計價或另有已綁定的政策，依既有兩段計價契約辨認其來源，不以舊數值推定為人工計價。缺原帳或可證實服務量時，列出該筆差額的待核對原因，不把基準試算當成正式應付。
 5. **資金來源分期與到期日**：
-   - 客戶自費負擔部分預計付款日為「服務結束月 `+ 1` 個月之 15 日」；直接補助轉交部分為「服務結束月 `+ 2` 個月之 15 日」。一般案件的新正式班表成功儲存時，按新班表的服務結束日更新既有 `staff_payment_due_date` 預計付款日。既有已付款紀錄、核銷連結及已付款期款日期不改寫。沒有新正式班表時，方案、取消、更正或政府入款時間不覆寫已形成的付款日。
+   - 客戶自費負擔部分預計付款日為「服務結束月 `+ 1` 個月之 15 日」；直接補助轉交部分為「服務結束月 `+ 2` 個月之 15 日」。已形成的 `staff_payment_due_date` 與分期不因方案、取消或政府入款時間而覆寫。正式班表更正導致服務結束月變更時，尚未入帳收付的預計付款日可沿同一規則重算；已有正式付款或核銷關聯的原義務及期日不覆寫，必要差額另循原更正處理。
    - **付款日對照**：若兩筆同口徑案件分別在 2027-01-01、2027-01-31 結束，自費負擔部分都預計 2027-02-15 付款；適用直接轉交的補助部分都預計 2027-03-15 付款。這是按服務結束的月份取十五日，不是從結束日往後加固定天數。已有正式付款日的案件，補助提早或延後入款均不改原日期；日期本身不證明款已收到或已出款。
    - 方案一共同確認時（詳 [Staff Payables 與 Client Refund](16_Staff_Payables與Client_Refund正式規格.md#staff-payout-scheme1-and-differences)），Payroll 僅將既有單筆應付 `T` 按正式補助額 `S` 承接缺席的 `T - S`（沿原應付日）與 `S`（服務結束月 `+ 2` 個月之 15 日）來源分期。案件通過服務完成條件後，人工方案確認與銀行明細預檢均優先採 [Orders 的正式服務結束日](01_Orders_Domain.md#32-autocompleteorderservice-與完工後日期更正)，缺值時採訂單結束日，兩者均缺時阻擋新建分期。既有分期、已付款、總額及服務歸屬沿原正式資料。
 
@@ -48,11 +48,12 @@ base_payroll_hours = financial_work_day_count × terms_service_hours_per_day
 base_service_salary = 按受款人的計薪基礎工時與其適用費率計算
 holiday_salary_addition = 按配回該受款人的有效雙倍假日時數與其適用費率另加一份薪資
 service_salary = base_service_salary + holiday_salary_addition
-total_payable = service_salary + floor_fee_allocated + effective_adjustments
+case_service_payable_baseline = service_salary + floor_fee_allocated
 ```
 
+- 本案薪資基準只含 `service_salary`（已含基礎工時薪資與適用假日加成，不重複加計）及分得樓層費。既有正式人工更正、adjustment／reversal、實付及追償依各自事件與核銷身分保留，反映在有效應付及結算，不帶入基準重算或再次套用。
 - `financial_work_day_count` 是本次計薪採用的服務日數，不是調整後班表的可見列數。例：原兩天各 4 小時，純日期合併成一天 8 小時，計薪基礎仍為 8 小時，不是 4 小時；若合併日適用國定假日加成，另按實際有效 8 小時與原受款歸屬算加成。歷史訂單的服務量另見下列兩種來源。
-- 一般訂單的國定假日服務費加成日期與有效時數取 [PRICE-04](04_Client_Finance_Domain.md#holiday-service-pricing) 同一來源，月嫂各自使用不可變快照中的適用時薪，跨原財務指派的合併按 Scheduling 保存的來源／結果配對承接各人的完整時數及原受款歸屬，不按目前當日排班人員或資料列順序轉移應付；配對不唯一時不改帳並留下原因。單一時薪可直接乘工時；分段費率沿原補助級距及每段起點計價，假日只加計已配回原受款人的時段。歷史案各計算入口均不套用，含依規格27 §8 精準重啟後狀態已回到「訂單成立」的案件；沿既有 `orders_historical_precision_restart` 來源紀錄判斷，不只檢查狀態字首。樓層費、其他津貼、付款日及原月嫂帳務歸屬維持既有規則。兩邊重算或保留原帳依 [22A](22A_案件帳務三方案與補助流向正式規格.md#holiday-recalculation-protection)，不因一般重建路徑可追加調整就為已有正式收付的假日異動自動調帳。未收付全額免自備的重算金額、已入帳金額及待對帳差額依22A §2.3分開表達，不以差額負擔未定跳過重算。
+- 一般訂單的國定假日服務費加成日期與有效時數取 [PRICE-04](04_Client_Finance_Domain.md#holiday-service-pricing) 同一來源，月嫂各自使用不可變快照中的適用時薪，跨原財務指派的合併按 Scheduling 保存的來源／結果配對承接各人的完整時數及原受款歸屬，不按目前當日排班人員或資料列順序轉移應付；配對不唯一時不改帳並留下原因。單一時薪可直接乘工時；分段費率沿原補助級距及每段起點計價，假日只加計已配回原受款人的時段。歷史案各計算入口均不套用，含依規格27 §8 精準重啟後狀態已回到「訂單成立」的案件；沿既有 `orders_historical_precision_restart` 來源紀錄判斷，不只檢查狀態字首。樓層費及原月嫂帳務歸屬維持既有規則；本案基準不混入其他津貼，付款日依 §2.1。兩邊重算或保留原帳依 [22A](22A_案件帳務三方案與補助流向正式規格.md#holiday-recalculation-protection)，不因一般重建路徑可追加調整就為已有正式收付的假日異動自動調帳。未收付全額免自備的重算金額、已入帳金額及待對帳差額依22A §2.3分開表達，不以差額負擔未定跳過重算。
 - **跨月嫂反例**：兩位原受款人各 4 小時、時薪各 320 元，合併後同一位月嫂在該日排班 8 小時。未啟用雙倍時，兩人各計 1,280 元服務薪資；符合雙倍重算條件時，兩人各計 2,560 元服務薪資（未含樓層費與調整）。不能把 8 小時的薪資都付給當日排班者。
 - 中途取消案件的樓層費先以 `ROUND_HALF_UP` 計算全案整數，再以最大餘數法按有效 assignment 服務日數分配（同餘數時依 `assignment_id` 升冪決定）。完整履約後取消一律拒絕，不得縮減薪資。
 - 正式服務日數、`service_hours_per_day`、hourly rate、樓層費與 adjustment 皆須為整數 NTD。非整數異常輸入須進 [Anomalies Domain](06_Anomalies_Domain.md)，不得在每日或 assignment 層私自四捨五入。
@@ -72,10 +73,11 @@ total_payable = service_salary + floor_fee_allocated + effective_adjustments
 
 ### 3.2 未核銷重建與已核銷追加（`RebuildPayrollForCase`）
 
+- 一般訂單首份正式班表生效前，月嫂薪資粗估僅供預覽，不建應付。訂金達到[既有自動首排條件](04_Client_Finance_Domain.md#automatic-first-schedule-deposit)可觸發首排；正式班表成功保存時，才依同案同人的有效指派與班次切換細估，並由同一交易同步建應付。不等到實際開工；班表未成功保存不建應付。已有正式班表時，僅更正案件總天數只更新粗估預覽所用條件，不改原班表細估或預計付款日；新正式班表成功保存後再重算。正式薪資費率或本案樓層費更正時，共用同步流程將新金額條件用於粗估預覽及細估；細估仍按當前有效指派與服務班次計算，不必重存班表。已收付與更正規則照舊。完工無變更不重立。
 - 依正式指派與服務資料異動自動同步應付；`staff_obligations` 未核銷時依最新根事實重算，已有正式付款歷史時禁止覆寫原 obligation，改追加 immutable adjustment／reversal obligation event。
 - 歷史服務完成案件優先承接可證實的原月嫂應付。缺原應付時，依已採納指派逐筆核對可歸屬的服務量、費率與其他會影響金額的正式資料。可獨立證實金額、月嫂及歸屬，且無原付款／原義務衝突的指派可建立基準應付；其他指派各自列待核對，不分攤無證據的整案金額。
-- **建應付不等於確認資金來源或出款。** 補助流向、尚未成形的付款日及分期各自待查，不阻止已證實的應付成立。不猜填到期日、銀行、補助份額或實付。形成預計付款日須有適用之服務結束日及資金來源，按 §2.1 計算；原已保存的日期、分期、收付關聯與應付身分保持不變。重同步或重匯防止重複建帳；歷史先前結清或款項歸屬有衝突時不自動重建。未來出款與已發生出款之核銷依 [Staff Payables §3.3](05_Staff_Payables_Export_Domain.md#33-historical-payout-evidencesettlement) 分開判斷。
-- `RebuildPayrollForCase` 接受 caller 外層 Unit of Work（鎖定 Terms／assignments／服務日 → 讀取費率與 adjustments → 純計算 Preview → 驗證整數與 ownership → 鎖定 `staff_payments` → 更新投影／追加事件 → 寫 outbox → caller 提交）。
+- **建應付不等於確認資金來源或出款。** 補助流向、尚未成形的付款日及分期各自待查，不阻止已證實的應付成立。不猜填到期日、銀行、補助份額或實付。形成預計付款日須有適用之服務結束日及資金來源，按 §2.1 計算；原已形成付款或核銷的日期、分期、收付關聯與義務身分不變；僅預計付款日按 §2.1 隨有效班表應有變更而更新。重同步或重匯防止重複建帳；歷史先前結清或款項歸屬有衝突時不自動重建。未來出款與已發生出款之核銷依 [Staff Payables §3.3](05_Staff_Payables_Export_Domain.md#33-historical-payout-evidencesettlement) 分開判斷。
+- `RebuildPayrollForCase` 接受 caller 外層 Unit of Work（鎖定 Terms／assignments／服務日 → 讀取費率與既有付款／更正關聯 → 計算本案基準及必要更正 Preview → 驗證整數與 ownership → 鎖定 `staff_payments` → 更新投影／追加事件 → 寫 outbox → caller 提交）。
 - 涉及大量跨月重算時支援回傳 `202 Accepted` 與 Durable Job，於單一交易內原子完成。
 - 案件／月嫂薪資唯讀查詢保留已取消或已結清的 `0` 元紀錄（非負整數）；既有 open 義務 invariant 仍須大於 `0`，且 Query 零寫入。
 

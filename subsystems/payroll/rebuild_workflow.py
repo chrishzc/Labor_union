@@ -78,6 +78,7 @@ class PayrollRebuildFacts:
     existing_obligations: tuple[ExistingStaffObligation, ...]
     staff_payment_due_date: date | None
     order_status: OrderLifecycleStatus | None = None
+    recalculate_projected_due_date: bool = False
 
     def __post_init__(self) -> None:
         require_canonical_text(self.case_no, "case number", _IDENTITY_MAXIMUM_LENGTH)
@@ -289,7 +290,12 @@ class PayrollRebuildWorkflow:
         payroll = build_case_payroll_candidate(
             facts.service_facts, facts.rate_snapshots, facts.terms, facts.adjustments,
         )
-        actions = _build_actions(payroll, facts.existing_obligations, facts.staff_payment_due_date)
+        actions = _build_actions(
+            payroll,
+            facts.existing_obligations,
+            facts.staff_payment_due_date,
+            recalculate_due_date=facts.recalculate_projected_due_date,
+        )
         if any(action.action is not StaffObligationActionKind.UNCHANGED for action in actions):
             raise ValueError("payroll_handover_settlement_required")
         return _preview_result(facts, payroll, actions)
@@ -437,6 +443,7 @@ def _build_preview(facts: PayrollRebuildFacts) -> PayrollRebuildPreview:
             payroll,
             facts.existing_obligations,
             facts.staff_payment_due_date,
+            recalculate_due_date=facts.recalculate_projected_due_date,
         ),
     )
 
@@ -459,7 +466,7 @@ def build_source_preview(case_no, payroll_version, payroll, actions) -> PayrollR
     )
 
 
-def _build_actions(payroll, existing_obligations, staff_payment_due_date):
+def _build_actions(payroll, existing_obligations, staff_payment_due_date, *, recalculate_due_date=False):
     existing = {item.assignment_identity: item for item in existing_obligations}
     if len(existing) != len(existing_obligations):
         raise ValueError("invalid_payroll_facts")
@@ -468,6 +475,7 @@ def _build_actions(payroll, existing_obligations, staff_payment_due_date):
             item,
             existing.get(item.assignment_identity),
             staff_payment_due_date,
+            recalculate_due_date=recalculate_due_date,
         )
         for item in payroll.assignments
     )
@@ -476,11 +484,16 @@ def _build_actions(payroll, existing_obligations, staff_payment_due_date):
     return candidate_actions + removed_actions
 
 
-def _obligation_action(candidate, existing, staff_payment_due_date):
+def _obligation_action(candidate, existing, staff_payment_due_date, *, recalculate_due_date=False):
     if existing is None:
         return _new_obligation_action(candidate, staff_payment_due_date)
     delta = candidate.total_payable - existing.amount_due
-    due_date = existing.due_date or staff_payment_due_date
+    if existing.payout_history_exists:
+        due_date = existing.due_date
+    elif recalculate_due_date and staff_payment_due_date is not None:
+        due_date = staff_payment_due_date
+    else:
+        due_date = existing.due_date or staff_payment_due_date
     return StaffObligationAction(
         candidate.assignment_identity,
         existing.obligation_identity,
@@ -505,7 +518,7 @@ def _removed_obligation_action(existing):
 
 def _existing_action_kind(existing, delta, due_date):
     if delta.is_zero:
-        if existing.due_date is None and due_date is not None and not existing.payout_history_exists:
+        if not existing.payout_history_exists and due_date is not None and due_date != existing.due_date:
             return StaffObligationActionKind.REPLACE_UNPAID
         return StaffObligationActionKind.UNCHANGED
     if existing.payout_history_exists:

@@ -171,6 +171,7 @@ class MySqlPayrollRebuildRepository:
                     continue
                 _persist_action(cursor, persistence, action, ordinal)
             _advance_version(cursor, persistence)
+            _sync_projected_order_due_date(cursor, persistence)
             _append_outbox(cursor, persistence)
             _insert_receipt(cursor, persistence)
             from infrastructure.mysql.payroll_installments import persist_payroll_installments
@@ -381,28 +382,31 @@ def _rebuild_facts(
         assignments,
         schedules_by_assignment,
     )
+    service_dates = tuple(day for assignment in service_facts for day in assignment.service_dates)
+    service_end_date = max(service_dates) if service_dates else None
     return PayrollRebuildFacts(
         case_no=str(root["case_no"]),
         payroll_version=int(root["aggregate_version"]),
         service_facts=service_facts,
         rate_snapshots=_rate_snapshots(rates, pricing),
         terms=_payroll_terms(root),
-        adjustments=_payroll_adjustments(adjustments_by_assignment),
+        adjustments=(),
         existing_obligations=_existing_obligations(obligations),
         staff_payment_due_date=_payment_due_date(
-            root, pricing, len({day for assignment in service_facts for day in assignment.service_dates}),
+            root, pricing, len(set(service_dates)), service_end_date,
         ),
         order_status=OrderLifecycleStatus(root["order_status"]) if root.get("order_status") else None,
+        recalculate_projected_due_date=service_end_date is not None,
     )
 
 
-def _payment_due_date(root, pricing=None, service_day_count=0):
+def _payment_due_date(root, pricing=None, service_day_count=0, service_end_date=None):
     existing = root["staff_payment_due_date"]
-    if existing is not None:
+    completed_on = service_end_date if service_end_date is not None else root.get("actual_end_date")
+    if service_end_date is None and existing is not None:
         return existing
-    completed_on = root.get("actual_end_date")
     if completed_on is None:
-        return None
+        return existing
     payable = root.get("client_payable_ntd")
     if pricing is not None:
         from domains.payroll.tiered_rates import funding_due_date
@@ -414,16 +418,16 @@ def _payment_due_date(root, pricing=None, service_day_count=0):
             root["identity_status"], hours, pricing.subsidy_hours,
         ) is True:
             return funding_due_date(completed_on, directly_subsidized=True)
-        return None
+        return existing
     if payable is None:
-        return None
+        return existing
     coverage = derive_subsidy_coverage(
         str(root["identity_status"]),
         Decimal(str(root["service_days"])) * Decimal(str(root["service_hours_per_day"])),
         Decimal(str(root["floor_fee"])),
     )
     if payable == 0 and not coverage.is_full_subsidy_order:
-        return None
+        return existing
     return calculate_staff_payment_due_date(completed_on, payable, coverage.is_full_subsidy_order)
 
 
@@ -526,7 +530,8 @@ def _persist_action(cursor, persistence, action, ordinal):
             _set_historical_missing_due_date(cursor, persistence, action)
             return
         if (action.delta_amount.is_zero and action.due_date is not None
-                and not isinstance(persistence.preview.payroll, HistoricalCasePayrollCandidate)):
+                and not isinstance(persistence.preview.payroll, HistoricalCasePayrollCandidate)
+                and _obligation_owner(cursor, action.obligation_identity)["due_date"] is None):
             _replace_missing_due_date(cursor, persistence, action, ordinal)
             return
         _replace_unpaid_obligation(cursor, persistence, action, ordinal)
@@ -832,6 +837,40 @@ def _advance_version(cursor, persistence) -> None:
         raise ValueError("payroll_candidate_stale")
 
 
+def _sync_projected_order_due_date(cursor, persistence: PayrollRebuildPersistence) -> None:
+    if (
+        persistence.created_assignments_only
+        or isinstance(persistence.preview.payroll, HistoricalCasePayrollCandidate)
+    ):
+        return
+    mutating = tuple(
+        action for action in persistence.preview.actions
+        if action.action in (StaffObligationActionKind.CREATE, StaffObligationActionKind.REPLACE_UNPAID)
+    )
+    if not mutating or any(
+        action.action is StaffObligationActionKind.APPEND_FROZEN_DELTA
+        for action in persistence.preview.actions
+    ):
+        return
+    due_dates = {action.due_date for action in mutating if action.due_date is not None}
+    if len(due_dates) != 1:
+        return
+    target_due = next(iter(due_dates))
+    cursor.execute(
+        "SELECT 1 FROM staff_obligations WHERE case_no=%s AND obligation_kind='service_pay' "
+        "AND status<>'cancelled' AND (payout_history_exists=1 "
+        "OR EXISTS(SELECT 1 FROM staff_payout_obligation_links l "
+        "WHERE l.obligation_identity=staff_obligations.obligation_identity)) LIMIT 1",
+        (persistence.request.case_no,),
+    )
+    if cursor.fetchone() is not None:
+        return
+    cursor.execute(
+        "UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s",
+        (target_due, persistence.request.case_no),
+    )
+
+
 def _append_outbox(cursor, persistence) -> None:
     payload = {
         "action_count": persistence.receipt.action_count,
@@ -1056,7 +1095,8 @@ _EXISTING_OBLIGATION_SELECT_SQL = (
     "JOIN staff_obligation_events child_event "
     "ON child_event.id=child.current_event_id "
     "WHERE child.source_obligation_identity=base.obligation_identity "
-    "AND child.case_no=base.case_no AND child.status<>'cancelled'"
+    "AND child.case_no=base.case_no AND child.status<>'cancelled' "
+    "AND child.obligation_identity NOT LIKE 'staff-obligation:adjustment:%%'"
     "),0)) AS effective_contractual_amount_ntd "
     "FROM staff_obligations base "
     "JOIN staff_obligation_events base_event ON base_event.id=base.current_event_id "
