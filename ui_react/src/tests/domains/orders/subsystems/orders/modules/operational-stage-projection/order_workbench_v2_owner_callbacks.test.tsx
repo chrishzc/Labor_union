@@ -81,11 +81,12 @@ describe('實際 owner 元件只在正式回讀成立後通知外層', () => {
       case_no: CASE, plan_id: 51, expected_version: 4,
       order_information_1_ready: true, order_information_2_ready: true,
       weekly_service_ready: true, weekly_service_row_count: 1,
+      special_leave_reminders: [],
       order_information_1: [{ segment_id: 71, staff_id: 8, staff_name: '測試月嫂', text: '訂單資訊－1',
         line_sections: [{ title: '服務安排', rows: [['約定開始日', '2026-09-01']] }] }],
       order_information_2: [{ segment_id: 71, staff_id: 8, staff_name: '測試月嫂', text: '訂單資訊－2',
         line_sections: [{ title: '照護需求', rows: [['每日服務時數', '8 小時']] }] }],
-      weekly_service_rows: [{ serial_number: 1, staff_id: 8, staff_name: '測試月嫂', week_start_date: '2026-09-01', week_end_date: '2026-09-02', service_hours_per_day: 8, weekly_work_days: 2, weekly_hours: 16 }],
+      weekly_service_rows: [{ serial_number: 1, staff_id: 8, staff_name: '測試月嫂', week_start_date: '2026-09-01', week_end_date: '2026-09-02', service_hours_per_day: 8, weekly_work_days: 2, weekly_hours: 16, special_leave_text: '' }],
       caregiver_web_profiles: [{ staff_id: 8, staff_name: '測試月嫂', admin_preview_url: '/api/v1/admin/staff-web-profile/8/preview' }],
       blockers: [], send_allowed: true,
     } satisfies CustomerConfirmationPreview);

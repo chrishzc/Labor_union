@@ -280,6 +280,23 @@ def test_admin_notes_can_be_edited_and_cleared():
         assert application.query_admin("CASE-001").values["admin_notes"] == expected
 
 
+def test_contract_notes_can_be_edited_and_cleared():
+    repository = _Repository()
+    repository.profile["notes"] = "A"
+    application = _application(repository)
+    for version, value, expected in ((0, "B", "B"), (1, None, "")):
+        changes = {"notes": value}
+        preview = application.preview_admin("CASE-001", changes, ExpectedVersion(version))
+        receipt = application.apply_admin(
+            "CASE-001", changes, ExpectedVersion(version), ActorContext("admin"),
+            "第五步契約備註", preview.preview_fingerprint,
+            IdempotencyKey(f"contract-notes-{version}"),
+            CorrelationId(f"contract-notes-{version}"),
+        )
+        assert receipt.readback.values["notes"] == expected
+        assert application.query_admin("CASE-001").values["notes"] == expected
+
+
 @pytest.mark.parametrize("identity", ["補助市民", "原住民"])
 def test_identity_reclassification_rechecks_service_start_and_reprices(identity, monkeypatch):
     repository = _Repository()

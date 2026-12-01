@@ -492,6 +492,116 @@ def test_client_preview_uses_exact_target_and_returns_typed_cell_values(monkeypa
     rendered.close()
 
 
+def test_step5_contract_note_write_path_feeds_fresh_client_print_preview(monkeypatch, tmp_path):
+    from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+    from subsystems.client_profile.application import ClientProfileApplication
+
+    mapping, template = _approved_mapping(tmp_path)
+    mapping.write_text(
+        json.dumps({
+            "id": "contract_client_copy",
+            "param_mappings": {
+                "F41": {"db_key": "notes", "requiredness": "optional"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "subsystems.contract_signing.full_contract_preview.load_approved_template",
+        lambda key: SimpleNamespace(
+            template_key=key,
+            mapping_sha256="b" * 64,
+            template_sha256="c" * 64,
+            template_filename=template.name,
+            mapping_path=None, template_path=None,
+        ),
+    )
+    monkeypatch.setattr(
+        "subsystems.contract_signing.full_contract_preview.approved_template_mapping_path",
+        lambda key: mapping,
+    )
+
+    class ProfileRepository:
+        def __init__(self):
+            self.profile = {
+                "client_id": 7, "client_profile_version": 0, "name": "王小明",
+                "gender": "女", "phone": "0912345678", "city": "新竹市",
+                "address": "新竹市東區一號", "residence_type": "電梯大樓",
+                "delivery_type": "自然產", "baby_info": "初生兒", "notes": "A",
+            }
+            self.receipts = {}
+            self.claims = {}
+
+        def load_profile_by_case_no(self, case_no, *, for_update=False):
+            return dict(self.profile) if case_no == "CASE-1" else None
+
+        def load_profile(self, client_id, *, for_update=False):
+            return dict(self.profile) if client_id == self.profile["client_id"] else None
+
+        def claim_admin_command(self, **kwargs):
+            self.claims[kwargs["idempotency_key"]] = kwargs["command_fingerprint"]
+
+        def find_admin_receipt(self, key, *, for_update=False):
+            return self.receipts.get(key)
+
+        def apply_admin_change(self, **kwargs):
+            assert kwargs["expected_version"] == self.profile["client_profile_version"]
+            self.profile.update(kwargs["requested"])
+            self.profile["client_profile_version"] += 1
+            return self.profile["client_profile_version"]
+
+        def save_admin_receipt(self, **kwargs):
+            self.receipts[kwargs["idempotency_key"]] = {
+                "actor_id": kwargs["actor_id"], "reason": kwargs["reason"],
+                "command_fingerprint": kwargs["command_fingerprint"],
+                "preview_fingerprint": kwargs["preview_fingerprint"],
+                "result": dict(kwargs["result"]),
+            }
+
+    class Uow:
+        def __init__(self, repository):
+            self.client_profiles = repository
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def commit(self):
+            pass
+
+    profile_repository = ProfileRepository()
+    profile_application = ClientProfileApplication(lambda: Uow(profile_repository))
+
+    class DynamicRepository:
+        def load_client_projection(self, case_no):
+            if case_no != "CASE-1":
+                return None
+            return FullContractOwnerProjection(
+                case_no="CASE-1", scope=ContractPreviewScope.CLIENT, assignment_id=None,
+                facts={"case_no": "CASE-1", "notes": profile_repository.profile["notes"]},
+                owner_fingerprints={"orders": "a" * 64},
+            )
+
+    print_application = FullContractPreviewApplication(DynamicRepository())
+    assert print_application.preview_client("CASE-1").field_values["F41"] == "A"
+
+    for version, value, expected in ((0, "B", "B"), (1, None, "")):
+        changes = {"notes": value}
+        preview = profile_application.preview_admin("CASE-1", changes, ExpectedVersion(version))
+        receipt = profile_application.apply_admin(
+            "CASE-1", changes, ExpectedVersion(version), ActorContext("admin"),
+            "第五步契約備註", preview.preview_fingerprint,
+            IdempotencyKey(f"step5-contract-note-{version}"),
+            CorrelationId(f"step5-contract-note-{version}"),
+        )
+        assert receipt.readback.values["notes"] == expected
+        printed = print_application.preview_client("CASE-1")
+        assert printed.ready_to_print is True
+        assert printed.field_values.get("F41") == expected
+
+
 def test_staff_segment_preview_uses_resolved_assignment_identity(monkeypatch, tmp_path):
     mapping, template = _approved_mapping(tmp_path)
     monkeypatch.setattr(

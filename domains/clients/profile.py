@@ -61,14 +61,14 @@ def validate_changes(changes: Mapping[str, object]) -> dict[str, str]:
     for field, value in changes.items():
         if field not in CLIENT_PROFILE_FIELD_SET:
             raise ClientProfileValidationError("profile_field_not_allowed", str(field))
-        if field == "admin_notes" and value is None:
+        if field in {"admin_notes", "notes"} and value is None:
             value = ""
         if not isinstance(value, str):
             raise ClientProfileValidationError("profile_value_must_be_text", field)
         value = value.strip()
         if field == "phone":
             value = normalize_client_phone(value)
-        if not value and field != "admin_notes":
+        if not value and field not in {"admin_notes", "notes"}:
             raise ClientProfileValidationError("profile_value_cannot_be_empty", field)
         maximum = {
             "name": 100, "phone": 10, "email": 100, "city": 20, "address": 255,
