@@ -71,7 +71,8 @@ def preview_client_service_end_receipt(
             (case_no,),
         )
         account = cursor.fetchone()
-        if account is None:
+        account_version = int(account["aggregate_version"]) if account is not None else None
+        if account_version is None and order["status"] != OrderLifecycleStatus.ESTABLISHED_UNSERVED:
             raise ValueError("client_finance_bootstrap_required")
         cursor.execute(
             "SELECT format_id,direction,reconciliation_status,transaction_date,currency,"
@@ -106,7 +107,10 @@ def preview_client_service_end_receipt(
         resolved = resolve_client_virtual_account(cursor, account_code)
         if resolved["result"] != "resolved" or resolved["case_no"] != case_no:
             raise ValueError("late_service_end_receipt_case_not_verified")
-        service_due, fee, end_evidence, cancellation_event_id = _terminal_charge_facts(connection, cursor, order, lock=lock)
+        service_due, fee, end_evidence, cancellation_event_id = _terminal_charge_facts(
+            connection, cursor, order, lock=lock, allow_missing_finance_owner=(account_version is None),
+        )
+        effective_account_version = 0 if account_version is None else account_version
         original_deposit = (
             query_original_terminal_deposit(cursor, case_no, cancellation_event_id)
             if order["status"] == OrderLifecycleStatus.ESTABLISHED_UNSERVED and cancellation_event_id is not None
@@ -133,11 +137,11 @@ def preview_client_service_end_receipt(
         confirmed_bank_receipt=MoneyNTD(int(amount)), existing_pending_refund=MoneyNTD(pending_refund),
     )
     return ClientServiceEndReceiptPreview(
-        row_id, case_no, transaction_date, int(amount), service_due, fee, int(account["aggregate_version"]),
+        row_id, case_no, transaction_date, int(amount), service_due, fee, effective_account_version,
         balance, open_balances, fingerprint_payload({
             "row_id": row_id, "case_no": case_no, "transaction_date": transaction_date.isoformat(),
             "canonical_fact_version": int(row["canonical_fact_version"]),
-            "account_version": int(account["aggregate_version"]),
+            "account_version": effective_account_version,
             "order_version": int(order["lifecycle_version"]), "service_due": service_due, "fee": fee,
             "end_evidence": end_evidence, "cancellation_event_id": cancellation_event_id, "balance": asdict(balance),
             "open_balances": tuple(asdict(i) for i in open_balances),
@@ -148,13 +152,18 @@ def preview_client_service_end_receipt(
 
 def _terminal_charge_facts(
     connection: Any, cursor: Any, order: Mapping[str, Any], *, lock: bool,
+    allow_missing_finance_owner: bool = False,
 ) -> tuple[int, int, str, int | None]:
     case_no = str(order["case_no"])
     status = str(order["status"])
     if status == OrderLifecycleStatus.ESTABLISHED_UNSERVED:
-        historical = _historical_terminal_charge_facts(connection, cursor, case_no)
+        historical = _historical_terminal_charge_facts(
+            connection, cursor, case_no, allow_missing_finance_owner=allow_missing_finance_owner,
+        )
         if historical is not None:
             return historical
+    if allow_missing_finance_owner:
+        raise ValueError("client_finance_bootstrap_required")
     if status in {OrderLifecycleStatus.CANCELLED, OrderLifecycleStatus.ESTABLISHED_UNSERVED}:
         settlement = query_cancellation_accounting(connection, case_no)
         if settlement is None or settlement.service_due_ntd != 0:
@@ -189,7 +198,7 @@ def _terminal_charge_facts(
 
 
 def _historical_terminal_charge_facts(
-    connection: Connection, cursor: DictCursor, case_no: str,
+    connection: Connection, cursor: DictCursor, case_no: str, *, allow_missing_finance_owner: bool = False,
 ) -> tuple[int, int, str, int] | None:
     cursor.execute(
         "SELECT r.id,r.cancellation_event_id,r.cancellation_control_event_id,r.order_version,"
@@ -244,6 +253,8 @@ def _historical_terminal_charge_facts(
         event_id = int(prior["cancellation_event_id"])
     settlement = query_cancellation_accounting(connection, case_no, cancellation_event_id=event_id)
     if settlement is None:
+        if allow_missing_finance_owner and confirmation.get("classification_only") is not True:
+            return 0, 0, f"historical_zero_service:{historical['id']}", event_id
         raise ValueError("late_service_end_receipt_finance_settlement_missing")
     if settlement.service_due_ntd != 0:
         raise ValueError("late_service_end_receipt_cancellation_not_verified")

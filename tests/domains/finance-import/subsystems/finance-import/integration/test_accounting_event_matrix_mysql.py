@@ -811,7 +811,7 @@ def test_terminal_sinopac_receipt_reports_unverified_termination_without_install
     assert snapshot(case) == before
 
 
-def test_terminal_sinopac_receipt_reports_missing_finance_owner_without_bootstrap() -> None:
+def test_terminal_sinopac_receipt_reconciles_historical_unserved_without_prior_finance_owner() -> None:
     assert http is not None
     case = next_case()
     client = write(
@@ -840,11 +840,33 @@ def test_terminal_sinopac_receipt_reports_missing_finance_owner_without_bootstra
     before = snapshot(case)
     item, = checked(http.get(f"/api/v1/finance-import/bank-transactions?row_id={row}&transaction_status=all"))["items"]
     assert item["status"] == "pending" and item["cases"] == [case]
-    assert item.get("service_end_receipt_case_no") is None
-    assert item["reconciliation_target"] is None
-    assert item["reconciliation_unavailable_reason"] == "late_service_end_receipt_finance_owner_missing"
+    assert item["service_end_receipt_case_no"] == case
+    assert item["reconciliation_unavailable_reason"] is None
     assert rows("SELECT case_no FROM client_finance_accounts WHERE case_no=%s", (case,)) == []
     assert snapshot(case) == before
+
+    corr_url = "/api/v1/finance-import/corrections"
+    selection = {
+        "row_identity": f"finance-import-row:{row}", "classification_type": "client_receipt",
+        "target_obligation_identities": [], "service_end_case_no": case,
+        "reason": "Confirmed historical unserved deposit", "evidence": ["Synthetic Sinopac statement"],
+    }
+    preview = checked(http.post(corr_url + "/preview", json=selection))
+    assert preview["candidate"]["service_end_receipt"]["new_refund_ntd"] == 5000
+    assert rows("SELECT case_no FROM client_finance_accounts WHERE case_no=%s", (case,)) == []
+    assert snapshot(case) == before
+
+    body = {**selection, **{f"expected_{owner}_version": preview[f"{owner}_version"]
+                           for owner in ("batch", "canonical_fact", "alert")},
+            "preview_fingerprint": preview["preview_fingerprint"]}
+    accepted = checked(http.post(corr_url + "/apply", json=body,
+                                 headers={"Idempotency-Key": case + ":historical-unserved-deposit"}), 202)
+    jobs(accepted)
+    after = snapshot(case)
+    assert [(entry["entry_type"], entry["amount_ntd"]) for entry in after["ledger"]] == [("receipt", 5000)]
+    assert [(ob["status"], ob["amount_due_ntd"]) for ob in after["client"]
+            if ob["obligation_type"] == "refund"] == [("open", 5000)]
+    assert rows("SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s", (case,)) == [{"aggregate_version": 1}]
 
 
 @pytest.mark.parametrize("import_before_cancellation,fee", [(True, 0), (False, 0), (False, 1000)])

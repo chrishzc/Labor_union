@@ -120,6 +120,7 @@ const LifecycleImpactSchema = z.strictObject({
 
 export const ActualStartPreviewPayloadSchema = z.strictObject({
   new_actual_start_date: IsoDateSchema,
+  selected_service_dates: z.array(IsoDateSchema).min(1).optional(),
 });
 
 const ServiceDateAdjustmentResetSchema = z.strictObject({
@@ -139,6 +140,7 @@ const ActualStartDateOnlyApplyPayloadSchema = z.strictObject({
 const ActualStartRescheduleApplyPayloadSchema = z.strictObject({
   operation: z.literal('reschedule'),
   new_actual_start_date: IsoDateSchema,
+  selected_service_dates: z.array(IsoDateSchema).min(1).optional(),
   expected_order_version: NonnegativeIntegerSchema,
   expected_scheduling_version: NonnegativeIntegerSchema,
   preview_fingerprint: FingerprintSchema,

@@ -11,7 +11,9 @@ import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
 import { ClientReceiptQuerySchema } from '../../../../../../../api/client_finance/client_receipt_query_schemas';
 import type { ClientReceiptQuery } from '../../../../../../../api/client_finance/client_receipt_query_schemas';
 import { financeAccountingClient, type CaseAccounting } from '../../../../../../../api/finance_import/finance_accounting_client';
+import { financeImportQueryClient } from '../../../../../../../api/finance_import/finance_import_query_client';
 vi.mock('../../../../../../../api/finance_import/finance_accounting_client',()=>({financeAccountingClient:{query:vi.fn()}}));
+vi.mock('../../../../../../../api/finance_import/finance_import_query_client',()=>({financeImportQueryClient:{listBankTransactions:vi.fn(async()=>({items:[],pending_count:0,next_before_row_id:null}))}}));
 vi.mock('../../../../../../../api/client_finance/client_receipt_query_client',()=>({clientReceiptQueryClient:{query:vi.fn()}}));
 vi.mock('../../../../../../../api/client_finance/client_receipt_reconciliation_client',()=>({clientReceiptReconciliationClient:{preview:vi.fn(),apply:vi.fn()}}));
 const facts={case_no:'CASE',account_version:1,bank_facts:[{finance_import_row_id:9,amount_ntd:9000,transaction_date:'2026-10-01',dedup_fingerprint:'a'.repeat(64)},{finance_import_row_id:10,amount_ntd:1000,transaction_date:'2026-10-02',dedup_fingerprint:'b'.repeat(64)}],obligations:[{obligation_identity:'first',payment_stage:'first' as const,amount_due_ntd:5000,due_date:'2026-09-01'},{obligation_identity:'second',payment_stage:'second' as const,amount_due_ntd:5000,due_date:'2026-10-01'}]};
@@ -397,5 +399,68 @@ describe('本案客戶入款核銷',()=>{
     });
     render(<ClientReceiptReconciliationPanel caseNo="CASE" refreshVersion={1} onChanged={vi.fn()} />);
     expect(await screen.findByText(/案件總額與目前待核銷期款合計不一致/)).toBeInTheDocument();
+  });
+
+  it('shows service-end receipt guidance and blocker reason when obligations are empty', async () => {
+    vi.mocked(clientReceiptQueryClient.query).mockResolvedValueOnce({
+      case_no: 'CASE',
+      account_version: 2,
+      bank_facts: [{ finance_import_row_id: 216, amount_ntd: 12000, transaction_date: '2026-06-12', dedup_fingerprint: 'e'.repeat(64) }],
+      obligations: [],
+    });
+    vi.mocked(financeImportQueryClient.listBankTransactions).mockResolvedValueOnce({
+      items: [{
+        row_id: 216,
+        row_identity: 'finance-import-row:216',
+        bank: 'sinopac',
+        direction: 'incoming',
+        transaction_date: '2026-06-12',
+        amount_ntd: 12000,
+        reference: 'bank:216',
+        classification_type: 'client_receipt',
+        disposition: 'review',
+        status: 'pending',
+        cases: ['CASE'],
+        service_end_receipt_case_no: 'CASE',
+        reconciliation_target: null,
+        reconciliation_unavailable_reason: 'no_open_items',
+      }] as never,
+      pending_count: 1,
+      next_before_row_id: null,
+    });
+    const onOpenServiceEnd = vi.fn();
+    render(<ClientReceiptReconciliationPanel caseNo="CASE" onChanged={vi.fn()} onOpenServiceEndReceipt={onOpenServiceEnd} />);
+    const button = await screen.findByRole('button', { name: '開啟成立後未服務結算預覽' });
+    fireEvent.click(button);
+    expect(onOpenServiceEnd).toHaveBeenCalledTimes(1);
+
+    vi.mocked(clientReceiptQueryClient.query).mockResolvedValueOnce({
+      case_no: 'CASE',
+      account_version: 2,
+      bank_facts: [{ finance_import_row_id: 217, amount_ntd: 12000, transaction_date: '2026-06-12', dedup_fingerprint: 'f'.repeat(64) }],
+      obligations: [],
+    });
+    vi.mocked(financeImportQueryClient.listBankTransactions).mockResolvedValueOnce({
+      items: [{
+        row_id: 217,
+        row_identity: 'finance-import-row:217',
+        bank: 'sinopac',
+        direction: 'incoming',
+        transaction_date: '2026-06-12',
+        amount_ntd: 12000,
+        reference: 'bank:217',
+        classification_type: 'client_receipt',
+        disposition: 'review',
+        status: 'pending',
+        cases: ['CASE'],
+        service_end_receipt_case_no: null,
+        reconciliation_target: null,
+        reconciliation_unavailable_reason: 'late_service_end_receipt_finance_owner_missing',
+      }] as never,
+      pending_count: 1,
+      next_before_row_id: null,
+    });
+    render(<ClientReceiptReconciliationPanel caseNo="CASE" refreshVersion={1} onChanged={vi.fn()} />);
+    expect(await screen.findByText('本案缺少客戶帳務資料，無法核銷這筆原入款。')).toBeInTheDocument();
   });
 });

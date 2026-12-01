@@ -4,7 +4,8 @@ import { useSaveValidation } from './useSaveValidation';
 import { useEffect, useRef, useState, useSyncExternalStore, type FC } from 'react';
 import { ordersQueryClient } from '../api/orders/order_query_client';
 import { useStaffIdentityLabels } from './StaffIdentityProvider';
-import { OrderReadOnlyServiceDateCalendar } from './OrderServiceDateCalendar';
+import { OrderReadOnlyServiceDateCalendar, OrderServiceDateCalendar } from './OrderServiceDateCalendar';
+import { shiftCalendarDate } from '../../../line/static/service-date-calendar.js';
 import type { ActualStart } from '../api/orders/order_query_schemas';
 import { orderActualStartClient, type ActualStartPreview } from '../api/orders/order_actual_start_client';
 import { OrderMutationError } from '../api/orders/order_mutation_errors';
@@ -44,6 +45,8 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
   const saveValidation = useSaveValidation();
   const saveFieldRef = useValidationRef<HTMLInputElement>(null);
   const [preview, setPreview] = useState<ActualStartPreview | null>(null);
+  const [draftDates, setDraftDates] = useState<Record<string, string[]>>({});
+  const [checkedDates, setCheckedDates] = useState<string[]>();
   const [phase, setPhase] = useState<Phase>('idle');
   const [error, setError] = useState<string | null>(null);
   const [missingAssignments, setMissingAssignments] = useState(false);
@@ -55,6 +58,21 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
   const activeCaseNo = useRef(caseNo);
   const flowPhase = flow?.status;
   const reset = preview?.service_date_adjustment_reset;
+  const assignments = preview?.operation === 'reschedule' ? preview.scheduling.assignments : [];
+  const datesFor = (assignment: (typeof assignments)[number]) =>
+    draftDates[assignment.candidate_key] ?? assignment.service_dates;
+  const selectedDates = assignments.flatMap(datesFor);
+  const previewDayCount = assignments.reduce((total, assignment) => total + assignment.service_dates.length, 0);
+  const lastSelectableDate = date
+    ? shiftCalendarDate('9999-12-24', -(previewDayCount * 4 + 30)) < date
+      ? '9999-12-24'
+      : shiftCalendarDate(date, previewDayCount * 4 + 30)
+    : '';
+  const edited = assignments.some((assignment) =>
+    datesFor(assignment).join() !== assignment.service_dates.join());
+  const validSelection = assignments.every((assignment) =>
+    datesFor(assignment).length === assignment.service_dates.length)
+    && selectedDates.every((day, index) => day >= date && day > (selectedDates[index - 1] ?? ''));
   const unresolved = flowPhase === 'applying' || flowPhase === 'outcome_unknown' || flowPhase === 'observation_failed' || flowPhase === 'observing'
     || phase === 'applying' || phase === 'outcome_unknown' || phase === 'observation_failed';
   const busy = unresolved || phase === 'loading' || phase === 'previewing';
@@ -110,7 +128,13 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
   };
 
   useEffect(() => { if (autoLoad) void load(); }, [caseNo, autoLoad]);
-  useEffect(() => { onEditStateChange?.({ dirty: query !== null && date !== (query.current_actual_start_date ?? query.planned_start_date), busy }); }, [query, date, busy, onEditStateChange]);
+  useEffect(() => {
+    onEditStateChange?.({
+      dirty: edited || (preview !== null && checkedDates !== undefined)
+        || (query !== null && date !== (query.current_actual_start_date ?? query.planned_start_date)),
+      busy,
+    });
+  }, [query, date, busy, edited, preview, checkedDates, onEditStateChange]);
 
   const confirm = async () => {
     if (!query || query.service_data_locked || busy) return;
@@ -119,6 +143,8 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
       orderMutationFlowStore.clearActualStart(caseNo);
     }
     const request = ++sequence.current;
+    setDraftDates({});
+    setCheckedDates(undefined);
     setPhase('previewing'); setPreview(null); setError(null); setMissingAssignments(false);
     try {
       const data = await orderActualStartClient.preview(caseNo, { new_actual_start_date: date });
@@ -153,13 +179,39 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
     }
   };
 
+  const checkEditedSchedule = async () => {
+    if (!query || query.service_data_locked || busy || !edited || !validSelection
+      || preview?.operation !== 'reschedule' || reset || actualStartPreviewInputDate(preview) !== date) return;
+    const request = ++sequence.current;
+    setPhase('previewing'); setError(null);
+    try {
+      const data = await orderActualStartClient.preview(caseNo, {
+        new_actual_start_date: date, selected_service_dates: selectedDates,
+      });
+      if (!isActive(request, caseNo)) return;
+      if (data.operation !== 'reschedule' || data.actual_start.case_no !== caseNo
+        || actualStartPreviewInputDate(data) !== date || data.service_date_adjustment_reset
+        || data.scheduling.assignments.flatMap((assignment) => assignment.service_dates).join() !== selectedDates.join()) {
+        throw new Error('排班預覽與所選日期不一致，請重新預覽。');
+      }
+      setDraftDates({});
+      setCheckedDates(selectedDates);
+      setPreview(data);
+    } catch (caught) {
+      if (isActive(request, caseNo)) setError(actualStartErrorMessage(caught, '排班預覽失敗。'));
+    } finally {
+      if (isActive(request, caseNo)) setPhase('idle');
+    }
+  };
+
   const applyPreview = async () => {
     if (!query || query.service_data_locked || busy || preview?.operation !== 'reschedule'
-      || actualStartPreviewInputDate(preview) !== date) return;
+      || edited || actualStartPreviewInputDate(preview) !== date) return;
     const request = ++sequence.current;
     await execute({
       payload: {
         operation: 'reschedule', new_actual_start_date: preview.actual_start.new_actual_start_date,
+        ...(checkedDates && { selected_service_dates: checkedDates }),
         expected_order_version: preview.order_version, expected_scheduling_version: preview.scheduling_version,
         preview_fingerprint: preview.preview_fingerprint, reason: reason.trim(),
       },
@@ -309,13 +361,16 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
     }
     finally { inFlight.current.delete(caseNo); }
   };
-  const draftRef = useUnsavedDraft('實際開始日期', { '實際開始日期': date, '原因': reason }, {
+  const draftRef = useUnsavedDraft('實際開始日期', {
+    '實際開始日期': date, '原因': reason,
+    '服務日期': edited || (preview && checkedDates) ? selectedDates.join('、') : '',
+  }, {
     enabled: !!query,
-    baseline: { '實際開始日期': query?.current_actual_start_date ?? query?.planned_start_date ?? '', '原因': '' },
+    baseline: { '實際開始日期': query?.current_actual_start_date ?? query?.planned_start_date ?? '', '原因': '', '服務日期': '' },
     busy: requestPending,
     save: query && !unresolved && !query.service_data_locked && !reset
       ? query.has_formal_assignments
-        ? preview?.operation === 'reschedule' && actualStartPreviewInputDate(preview) === date ? applyPreview : undefined
+        ? !edited && preview?.operation === 'reschedule' && actualStartPreviewInputDate(preview) === date ? applyPreview : undefined
         : confirm
       : undefined,
   });
@@ -349,17 +404,28 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
           {preview.operation === 'date_only'
             ? !reset && <p>目前尚無排班；本次只保存日期，不建立排班、帳務、薪資或服務完成資料。</p>
             : <>
-              <p>請核對各段服務日期；確認前不會儲存變更。</p>
+              <p>{reset ? '請核對各段服務日期。' : '點選日期可排班或取消班次。休息日及後續月份也可選取，請維持各段服務天數。'}</p>
               <div className="caregiver-schedule-blocks">
                 {preview.scheduling.assignments.map((assignment) => (
                   <section className="caregiver-schedule-block" key={assignment.candidate_key}>
                     <header><h4>{staffNames[assignment.staff_id] ?? staffIdentity.label(assignment.staff_id)}</h4></header>
-                    <OrderReadOnlyServiceDateCalendar dates={assignment.service_dates} />
+                    {reset ? <OrderReadOnlyServiceDateCalendar dates={assignment.service_dates} /> :
+                      <ActualStartScheduleCalendar
+                        minimumDate={date} dates={datesFor(assignment)}
+                        maximumDate={lastSelectableDate}
+                        requiredDays={assignment.service_dates.length}
+                        disabled={busy || Boolean(query?.service_data_locked)}
+                        onChange={(dates) => setDraftDates((current) => ({ ...current, [assignment.candidate_key]: dates }))}
+                      />}
                   </section>
                 ))}
               </div>
-              <p>正式結束：{preview.actual_end_date}；狀態：{preview.lifecycle_impact.before_status} → {preview.lifecycle_impact.after_status}</p>
-              {!reset && <button type="button" disabled={busy || query?.service_data_locked}
+              {edited
+                ? <p>預計結束日 {selectedDates.toSorted().at(-1) ?? '未選'}。{!validSelection && '請補足或減少各段天數，並依人員順序排班，每天只排一段。'}</p>
+                : <p>正式結束：{preview.actual_end_date}；狀態：{preview.lifecycle_impact.before_status} → {preview.lifecycle_impact.after_status}</p>}
+              {!reset && edited && <button type="button" disabled={busy || !validSelection || query?.service_data_locked}
+                onClick={() => void checkEditedSchedule()}>重新預覽調整後的排班</button>}
+              {!reset && <button type="button" disabled={busy || edited || query?.service_data_locked}
                 onClick={() => void applyPreview()}>確認調整開始日與排班</button>}
             </>}
           {reset && !unresolved && <button type="button" disabled={busy || query?.service_data_locked}
@@ -384,3 +450,23 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
     </section>
   );
 };
+
+function ActualStartScheduleCalendar({ minimumDate, maximumDate, dates, requiredDays, disabled, onChange }: {
+  minimumDate: string;
+  maximumDate: string;
+  dates: string[];
+  requiredDays: number;
+  disabled: boolean;
+  onChange: (dates: string[]) => void;
+}) {
+  const [month, setMonth] = useState((dates[0] ?? minimumDate).slice(0, 7));
+  if (requiredDays === 0) return null;
+  return <>
+    <p>已排 {dates.length} 天，本段需排 {requiredDays} 天</p>
+    <OrderServiceDateCalendar
+      month={month} onMonthChange={setMonth} monthRange={[minimumDate.slice(0, 7), maximumDate.slice(0, 7)]}
+      selectedDates={dates} isDateDisabled={(day) => disabled || day < minimumDate || day > maximumDate}
+      onToggle={(day) => onChange(dates.includes(day) ? dates.filter((date) => date !== day) : [...dates, day].sort())}
+    />
+  </>;
+}

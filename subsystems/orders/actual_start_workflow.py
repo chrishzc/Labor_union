@@ -271,6 +271,8 @@ class ActualStartWorkflowRepository(ActualStartReconfirmationControlPort, Protoc
         self, case_no: str, new_date: date,
         assignments: tuple[ActualStartAssignmentFacts, ...], *, lock: bool,
         reset_service_date_adjustments: bool = False,
+        business_today: date | None = None,
+        selected_service_dates: tuple[date, ...] | None = None,
     ) -> tuple[tuple[date, ...], str]: ...
     def load_date_only_adjustment_reset(
         self, facts: ActualStartQueryFacts, new_date: date, *, lock: bool,
@@ -648,12 +650,26 @@ class ActualStartWorkflow:
             and new_date != (facts.lifecycle.actual_start_date or facts.order.terms.planned_start_date)
             and any(item.service_hours_overrides for item in assignments)
         )
+        if (
+            normal_replacement and not reset_required and selected_service_dates is None
+            and new_date == facts.lifecycle.actual_start_date
+        ):
+            selected_service_dates = tuple(day for item in assignments for day in item.service_dates)
         if selected_service_dates is not None:
             if not normal_replacement or reset_required:
                 raise ValueError("actual_start_manual_dates_require_normal_reschedule")
-            if not selected_service_dates or selected_service_dates[-1] == date.max:
+            if (
+                not selected_service_dates
+                or selected_service_dates != tuple(sorted(set(selected_service_dates)))
+                or selected_service_dates[0] < new_date
+                or len(selected_service_dates) != sum(len(item.service_dates) for item in assignments)
+            ):
                 raise ValueError("actual_start_confirmed_dates_invalid")
-            recalculated_service_dates = selected_service_dates
+            recalculated_service_dates, calendar_version = self._repository.calculate_progressive_service_dates(
+                facts.order.case_no, new_date, assignments, lock=lock_calendar,
+                business_today=self._clock.today(),
+                selected_service_dates=selected_service_dates,
+            )
         if reset_required:
             assignments, confirmed_version = self._repository.load_formal_adjustment_reset_basis(
                 facts.order.case_no, assignments, lock=lock_calendar,
