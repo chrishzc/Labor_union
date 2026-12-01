@@ -1527,7 +1527,7 @@ def _enrich_bank_transactions(
             # the existing Staff Payables Preview still checks the row and fee.
             unique_undated_staff = (
                 row.get("format_id") == "sinopac" and row.get("direction") == "outgoing"
-                and c_type in {"staff_payout", "staff_salary"} and staff_id is not None
+                and c_type in {"staff_payout", "staff_salary"} and target_staff_id is not None
                 and bool(row.get("transaction_date")) and amount > 0
                 and len(scoped_rows) == 1 and (len(target_rows) == 1 or paired_case or memo_suffixes)
                 and not scoped_rows[0].get("due_date")
