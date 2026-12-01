@@ -13,6 +13,11 @@ const completionSchema = z.strictObject({
   completion_instant: z.string().refine(value => !Number.isNaN(Date.parse(value))).nullable(),
   state: z.enum(['awaiting_schedule', 'awaiting_service', 'waiting', 'due', 'blocked', 'completed', 'cancelled']),
   blockers: z.array(z.string()),
+  completion_date_sync_available: z.boolean(),
+  current_actual_end_date: z.string().nullable(),
+  formal_last_service_date: z.string().nullable(),
+  expected_order_version: z.number().int().nonnegative(),
+  completion_date_sync_fingerprint: z.string().nullable(),
 });
 export type AutomaticArrangementStatus = z.infer<typeof arrangementSchema>;
 export type AutomaticCompletionStatus = z.infer<typeof completionSchema>;
@@ -36,6 +41,15 @@ export const serviceArrangementStatusClient = {
   },
   completion(caseNo: string, signal?: AbortSignal) {
     return query(`/api/v1/orders/${encodeURIComponent(caseNo)}/service-completion`, caseNo, completionSchema, signal);
+  },
+  async syncCompletionDate(caseNo: string, expectedOrderVersion: number, previewFingerprint: string) {
+    const token = sessionClient.getToken();
+    if (!token) throw new ApiHttpError(401, 'UNAUTHENTICATED', '請先登入。');
+    const raw = await transport.post<unknown>(`/api/v1/orders/${encodeURIComponent(caseNo)}/service-completion/sync-date`, { expected_order_version: expectedOrderVersion, preview_fingerprint: previewFingerprint }, { token });
+    const result = z.strictObject({ success: z.boolean(), message: z.string(), data: z.strictObject({ case_no: z.string(), order_version: z.number(), previous_actual_end_date: z.string().nullable(), actual_end_date: z.string(), changed: z.boolean() }).nullable(), error: z.string().nullable() }).safeParse(raw);
+    if (!result.success) throw new ApiDecodeError('同步完工日期回應結構異常。');
+    if (!result.data.success || result.data.data === null) throw new ApiHttpError(422, 'COMPLETION_DATE_SYNC_UNAVAILABLE', result.data.error ?? result.data.message);
+    return result.data.data;
   },
 };
 

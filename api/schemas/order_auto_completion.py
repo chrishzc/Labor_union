@@ -16,6 +16,20 @@ class OrderAutoCompletionStatusView(BaseModel):
     completion_instant: datetime | None
     state: Literal['awaiting_schedule', 'awaiting_service', 'waiting', 'due', 'blocked', 'completed', 'cancelled']
     blockers: tuple[str, ...]
+    completion_date_sync_available: bool = False
+    current_actual_end_date: str | None = None
+    formal_last_service_date: str | None = None
+    expected_order_version: int = 0
+    completion_date_sync_fingerprint: str | None = None
+
+
+class CompletionDateSyncReceiptView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    case_no: str
+    order_version: int = Field(ge=0)
+    previous_actual_end_date: str | None
+    actual_end_date: str
+    changed: bool
 
 
 class OrderAutoCompletionPreviewView(BaseModel):

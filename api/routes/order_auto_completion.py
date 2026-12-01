@@ -24,6 +24,7 @@ from api.schemas.order_auto_completion import (
     OrderAutoCompletionStatusView,
     OrderAutoCompletionPreviewView,
     OrderAutoCompletionReceiptView,
+    CompletionDateSyncReceiptView,
 )
 from shared_kernel.clock import TAIPEI_TIME_ZONE
 from shared_kernel.errors import ErrorCategory, TypedError
@@ -34,6 +35,7 @@ from subsystems.orders.auto_completion_workflow import (
     AutoCompletionApplyRequest,
     AutoCompletionPreviewRequest,
     AutoCompletionWorkflowError,
+    CompletionDateSyncRequest,
 )
 
 router = APIRouter(prefix="/api/v1/orders", tags=["Order Service Completion"])
@@ -147,6 +149,31 @@ def apply_order_auto_completion(
     except ValueError as error:
         typed = TypedError(ErrorCategory.VALIDATION, str(error) or "auto_completion_validation_error", "服務完成請求未通過驗證。", request.correlation_id)
         raise _typed_http_error(typed) from error
+
+
+class CompletionDateSyncBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_order_version: int = Field(ge=0)
+    preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+@router.post("/{case_no}/service-completion/sync-date", response_model=BaseResponse[CompletionDateSyncReceiptView])
+def sync_order_completion_date(
+    body: CompletionDateSyncBody,
+    case_no: str = Path(..., min_length=1, max_length=50),
+    correlation_id: Annotated[str, Header(alias="X-Correlation-ID", min_length=1, max_length=191)] = "order-completion-date-sync",
+    principal: AdminPrincipal = Depends(require_system_admin),
+    application: OrderAutoCompletionApplication = Depends(get_order_auto_completion_application),
+):
+    request = CompletionDateSyncRequest(case_no, ExpectedVersion(body.expected_order_version), PreviewFingerprint(body.preview_fingerprint), ActorContext(str(principal.username or "").strip()), CorrelationId(correlation_id))
+    try:
+        receipt = application.sync_completion_date(request)
+        return BaseResponse(data=asdict(receipt), message="成功同步完工日期")
+    except AutoCompletionWorkflowError as error:
+        raise _typed_http_error(error.error) from error
+    except OperationalError as error:
+        raise _mysql_http_error(error, request.correlation_id) from error
 
 
 def _typed_http_error(error: TypedError) -> HTTPException:
