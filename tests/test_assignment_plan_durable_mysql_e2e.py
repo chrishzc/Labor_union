@@ -383,8 +383,15 @@ def test_automatic_first_schedule_uses_original_paid_case_without_manual_gates(a
         assert automation.query(case_no, queued.plan_id).state == "effective"
         assert automation.dispatch_pending() == 0
         with connection.cursor() as cursor:
-            cursor.execute("SELECT status,actual_start_date FROM orders WHERE case_no=%s", (case_no,))
-            assert cursor.fetchone() == {"status": "訂單成立", "actual_start_date": date(2030, 1, 1)}
+            cursor.execute(
+                "SELECT status,actual_start_date,staff_payment_due_date FROM orders WHERE case_no=%s",
+                (case_no,),
+            )
+            assert cursor.fetchone() == {
+                "status": "訂單成立",
+                "actual_start_date": date(2030, 1, 1),
+                "staff_payment_due_date": date(2030, 2, 15),
+            }
             cursor.execute(
                 "SELECT a.staff_id,s.work_date FROM staff_schedule s JOIN case_staff_assignments a "
                 "ON a.id=s.assignment_id WHERE a.case_no=%s AND s.effective_marker=1 AND s.is_work_day=1 "
