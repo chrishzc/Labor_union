@@ -611,12 +611,7 @@ def isolated_event_matrix():
 def test_accounting_updates_after_each_real_event(event):
     event()
 
-@pytest.mark.parametrize(('identity', 'days', 'expected_payable', 'full_subsidy'), [
-    ('一般市民', 6, 14400, False),
-    ('補助市民', 15, 42000, True),
-    ('補助市民', 16, 44800, False),
-])
-def test_completed_service_establishes_payable_with_or_without_deposit(identity, days, expected_payable, full_subsidy):
+def _record_funding_policy(policy_id):
     def pricing_identity(name, rule, subsidy_hours, rate):
         rates = {'covered': rate, 'excess': rate}
         return {'identity_name': name, 'rule': rule, 'subsidy_hours': subsidy_hours,
@@ -632,12 +627,19 @@ def test_completed_service_establishes_payable_with_or_without_deposit(identity,
         'twins_client': {'covered': 450, 'excess': 450},
         'twins_payroll': {'covered': 450, 'excess': 450},
     }
-    policy_id = 9900 + days
     write(
         "INSERT INTO accounting_pricing_policies(id,effective_on,policy_json,actor,reason,created_at_utc) "
         "VALUES (%s,%s,%s,'synthetic','completion test',UTC_TIMESTAMP(6))",
         (policy_id, policy['effective_on'], json.dumps(policy, ensure_ascii=False)),
     )
+@pytest.mark.parametrize(('identity', 'days', 'expected_payable', 'full_subsidy'), [
+    ('一般市民', 6, 14400, False),
+    ('補助市民', 15, 42000, True),
+    ('補助市民', 16, 44800, False),
+])
+def test_completed_service_establishes_payable_with_or_without_deposit(identity, days, expected_payable, full_subsidy):
+    policy_id = 9900 + days
+    _record_funding_policy(policy_id)
     case, _ = new_case(identity=identity, days=days, pricing_policy_id=policy_id)
     seed_service(case, days)
     deposit = rows(
@@ -756,6 +758,7 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(
     preview = checked(http.post(url + "/preview", json=selection))
     assert preview["candidate"]["allocations"] == []
     assert preview["candidate"]["service_end_receipt"]["new_refund_ntd"] == 5000
+    assert preview["candidate"]["service_end_receipt"]["original_deposit_ntd"] is None
     assert snapshot(case) == before
     body = {**selection, **{f"expected_{owner}_version": preview[f"{owner}_version"]
                            for owner in ("batch", "canonical_fact", "alert")},
@@ -950,6 +953,233 @@ def test_terminal_sinopac_receipt_cancels_without_inventing_receivable(import_be
     finally:
         connection.close()
     assert snapshot(case) == after
+
+
+def test_terminal_preview_preserves_formal_zero_without_inventing_a_deposit_obligation():
+    policy_id = 9970
+    _record_funding_policy(policy_id)
+    case, _ = new_case(identity="補助市民", days=15, pricing_policy_id=policy_id)
+    write("UPDATE orders SET status='訂單成立' WHERE case_no=%s", (case,))
+    from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
+    from domains.client_finance.reconciliation import PaymentStage
+
+    with mysql_adapter.get_connection() as connection:
+        assert PaymentStage.DEPOSIT in query_case_payment_terms(connection, case).zero_stages
+    assert not rows("SELECT id FROM client_obligation_events WHERE case_no=%s AND obligation_type='deposit'", (case,))
+    cancel(case, [])
+    row, _ = stage(case, 1000, 29, incoming=True)
+    before = snapshot(case)
+    quote = checked(http.post("/api/v1/finance-import/corrections/preview", json={
+        "row_identity": f"finance-import-row:{row}", "classification_type": "client_receipt",
+        "target_obligation_identities": [], "service_end_case_no": case,
+        "reason": "Verified bank receipt independent of a formal deposit exemption",
+        "evidence": ["Synthetic original Sinopac statement"],
+    }))["candidate"]["service_end_receipt"]
+    assert quote["original_deposit_ntd"] == 0
+    assert quote["new_refund_ntd"] == 1000
+    assert snapshot(case) == before
+
+
+def _record_original_precontract_deposit(case: str) -> None:
+    from domains.client_finance.obligation_planning import (
+        ClientChargeDay, ClientFinanceTermsFacts, ClientPaymentTerms,
+        build_precontract_deposit_candidate, precontract_deposit_terms_impact,
+    )
+    from infrastructure.mysql.client_finance_terms_writer import persist_client_finance_terms_impact
+    from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
+    from shared_kernel.money import MoneyNTD
+    from subsystems.orders.contract_completion_workflow import ContractCompletionClientFinanceCommand
+
+    existing = rows(
+        "SELECT e.after_amount_ntd FROM client_obligations o "
+        "JOIN client_obligation_events e ON e.id=o.current_event_id "
+        "WHERE o.obligation_identity=%s AND o.case_no=%s "
+        "AND o.obligation_type='deposit' AND o.direction='receivable_from_client'",
+        (f"client-obligation:{case}:deposit", case),
+    )
+    if existing:
+        # Formal intake already established the canonical deposit; signing
+        # reuses it and records the contract-completion receipt boundary.
+        assert [int(row["after_amount_ntd"]) for row in existing] == [12600]
+        from domains.orders.contract_completion import ContractCompletionIntent
+        from infrastructure.mysql.order_contract_completion_repository import (
+            MySqlOrderContractCompletionRepository,
+        )
+        from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+        from shared_kernel.clock import SystemBusinessClock
+        from shared_kernel.identities import ExpectedVersion
+        from subsystems.orders.contract_completion_workflow import (
+            ContractCompletionApplyRequest,
+            ContractCompletionWorkflow,
+        )
+
+        staff_id = write(
+            "INSERT INTO staff(name,status) VALUES (%s,'active')", (f"Synthetic {case} signer",),
+        )
+        matching_id = write(
+            "INSERT INTO caregiver_matching_plans(case_no,start_date,end_date,created_by) "
+            "VALUES (%s,'2026-10-01','2026-10-05','synthetic')", (case,),
+        )
+        segment_id = write(
+            "INSERT INTO caregiver_matching_plan_segments(plan_id,segment_order,staff_id,assigned_start_date,assigned_end_date) "
+            "VALUES (%s,1,%s,'2026-10-01','2026-10-05')",
+            (matching_id, staff_id),
+        )
+        commitment_id = write(
+            "INSERT INTO precontract_service_commitments "
+            "(case_no,matching_plan_id,commitment_key,plan_snapshot_sha256,created_by) "
+            "VALUES (%s,%s,%s,%s,'synthetic')",
+            (case, matching_id, f'{case}:precontract-deposit', 'a' * 64),
+        )
+        for day_offset in range(5):
+            write(
+                "INSERT INTO precontract_service_commitment_days(commitment_id,matching_segment_id,staff_id,service_date) "
+                "VALUES (%s,%s,%s,%s)",
+                (commitment_id, segment_id, staff_id, (date(2026, 10, 1) + timedelta(days=day_offset)).isoformat()),
+            )
+        contract_identity = f"contract:{case}"
+        connection = mysql_adapter.get_connection()
+        try:
+            repository = MySqlOrderContractCompletionRepository(connection)
+            workflow = ContractCompletionWorkflow(
+                repository, lambda: MySqlUnitOfWork(connection), SystemBusinessClock(),
+            )
+            preview = workflow.preview_with_identity(
+                case, ContractCompletionIntent.CONFIRM_COMPLETED, contract_identity,
+            )
+            with MySqlUnitOfWork(connection) as unit_of_work:
+                workflow.apply_borrowed_with_identity(
+                    ContractCompletionApplyRequest(
+                        case, ContractCompletionIntent.CONFIRM_COMPLETED,
+                        ExpectedVersion(preview.candidate.expected_order_version),
+                        ExpectedVersion(preview.client_finance_impact.expected_account_version),
+                        preview.fingerprint, IdempotencyKey(f"{case}:contract-completion"),
+                        ActorContext("synthetic"), "Signing reuses intake-established deposit",
+                        CorrelationId(f"{case}:contract-completion"),
+                    ),
+                    contract_identity,
+                )
+                unit_of_work.commit()
+        finally:
+            connection.close()
+        return
+    # The matching snapshot is a source fixture; the deposit event is written
+    # by the same Client Finance planner/writer as the actual signing path.
+    matching_id = write(
+        "INSERT INTO caregiver_matching_plans(case_no,start_date,end_date,created_by) "
+        "VALUES (%s,'2026-10-01','2026-10-05','synthetic')", (case,),
+    )
+    commitment_id = write(
+        "INSERT INTO precontract_service_commitments "
+        "(case_no,matching_plan_id,commitment_key,plan_snapshot_sha256,created_by) "
+        "VALUES (%s,%s,%s,%s,'synthetic')",
+        (case, matching_id, f'{case}:precontract-deposit', 'a' * 64),
+    )
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s FOR UPDATE", (case,))
+            version = int(cursor.fetchone()["aggregate_version"])
+            start = date(2026, 10, 1)
+            facts = ClientFinanceTermsFacts(
+                case, version, 8, MoneyNTD(600),
+                tuple(ClientChargeDay(start + timedelta(days=n), False) for n in range(5)),
+                ClientPaymentTerms(5, MoneyNTD(300), start, start, None), (),
+            )
+            plan = build_precontract_deposit_candidate(facts, f"precontract-commitment:{commitment_id}")
+            assert plan.deposit_stage.amount == MoneyNTD(12600)
+            persist_client_finance_terms_impact(cursor, ContractCompletionClientFinanceCommand(
+                precontract_deposit_terms_impact(plan), IdempotencyKey(f"{case}:precontract-write"),
+                ActorContext("synthetic"), "Original deposit on completed signing commitment",
+                CorrelationId(f"{case}:precontract"), "precontract-commitment", commitment_id,
+            ))
+        connection.commit()
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("first_imported_before_cancellation", [True, False])
+def test_terminal_sinopac_receipt_distinct_rows_only_add_their_confirmed_cash(
+    first_imported_before_cancellation: bool,
+) -> None:
+    assert http is not None
+    case, _ = new_case(days=5, floor=600)
+    _record_original_precontract_deposit(case)
+    write("UPDATE orders SET status='訂單成立' WHERE case_no=%s", (case,))
+    first = None
+    if first_imported_before_cancellation:
+        first, _ = stage(case, 4000, 25, incoming=True)
+    cancel(case, [], fee=2000)
+    if first is None:
+        first, _ = stage(case, 4000, 25, incoming=True)
+    second, _ = stage(case, 3700, 26, incoming=True)
+    assert first != second
+
+    initial = snapshot(case)
+    assert initial["order"][0]["status"] == "成立後未服務"
+    assert initial["ledger"] == []
+    assert not any(item["obligation_type"] == "refund" for item in initial["client"])
+    url = "/api/v1/finance-import/corrections"
+    for row, amount, incremental_refund, expected_total in (
+        (first, 4000, 2000, 4000),
+        (second, 3700, 3700, 7700),
+    ):
+        selection = {
+            "row_identity": f"finance-import-row:{row}",
+            "classification_type": "client_receipt",
+            "target_obligation_identities": [],
+            "service_end_case_no": case,
+            "reason": "Verified original incoming payment",
+            "evidence": ["Synthetic original Sinopac statement"],
+        }
+        before = snapshot(case)
+        preview = checked(http.post(url + "/preview", json=selection))
+        assert preview["candidate"]["bank_amount_ntd"] == amount
+        assert preview["candidate"]["service_end_receipt"]["original_deposit_ntd"] == 12600
+        assert preview["candidate"]["service_end_receipt"]["new_refund_ntd"] == incremental_refund
+        assert snapshot(case) == before
+        body = {
+            **selection,
+            **{f"expected_{owner}_version": preview[f"{owner}_version"]
+               for owner in ("batch", "canonical_fact", "alert")},
+            "preview_fingerprint": preview["preview_fingerprint"],
+        }
+        key = {"Idempotency-Key": f"{case}:terminal-receipt:{row}"}
+        accepted = checked(http.post(url + "/apply", json=body, headers=key), 202)
+        jobs(accepted)
+        outcome = checked(http.get(
+            f"/api/v1/finance-import/jobs/{accepted['job_id']}/correction-outcome"))
+        assert outcome["receipt"]["row_identity"] == selection["row_identity"]
+        after = snapshot(case)
+        assert [item["entry_type"] for item in after["ledger"]] == ["receipt"] * (
+            len(before["ledger"]) + 1
+        )
+        assert [int(item["amount_ntd"]) for item in after["ledger"]] == [
+            *(int(item["amount_ntd"]) for item in before["ledger"]), amount,
+        ]
+        assert sum(int(item["amount_ntd"]) for item in after["ledger"]) == expected_total
+        assert checked(http.post(url + "/apply", json=body, headers=key), 202)["replayed"] is True
+        assert http.post(url + "/preview", json=selection).status_code == 409
+        assert snapshot(case) == after
+
+    after = snapshot(case)
+    for unchanged in ("order", "schedule", "payroll"):
+        assert after[unchanged] == initial[unchanged]
+    assert not any(item["status"] == "open" and item["direction"] == "receivable_from_client"
+                   for item in after["client"])
+    refunds = [item for item in after["client"] if item["obligation_type"] == "refund"]
+    assert sorted((item["status"], int(item["amount_due_ntd"])) for item in refunds) == [
+        ("open", 2000), ("open", 3700),
+    ]
+    from infrastructure.mysql.client_payments_query_repository import query_cancellation_accounting
+
+    connection = mysql_adapter.get_connection()
+    try:
+        settlement = query_cancellation_accounting(connection, case)
+        assert settlement is not None and settlement.net_received_ntd == 7700
+        assert settlement.refund_due_ntd == 5700 and settlement.bank_refunded_ntd == 0
+    finally:
+        connection.close()
 
 
 def _seed_older_service_total(case):

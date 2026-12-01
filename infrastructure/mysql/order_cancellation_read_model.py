@@ -17,6 +17,7 @@ from subsystems.scheduling.occupancy_mutex import lock_staff_occupancy_mutex
 from subsystems.orders.cancellation_workflow import CancellationWorkflowFacts
 from shared_kernel.money import MoneyNTD
 from .client_payments_query_repository import query_case_net_cash
+from .original_deposit_read_model import confirm_zero_deposit_before_cancellation
 
 from .order_terms_read_model import (
     _load_client_finance,
@@ -225,6 +226,7 @@ def _assemble_cancellation_facts(
         finance, payroll, lifecycle, historical_origin, net_cash_received,
         _initial_cancellation_client_terms(cursor, order_row, lock) if finance is None and not assignments else None,
         historical_unserved_evidence,
+        finance_present and confirm_zero_deposit_before_cancellation(cursor, order_row, lock=lock),
     )
 
 

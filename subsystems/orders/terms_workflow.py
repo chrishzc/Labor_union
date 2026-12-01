@@ -199,6 +199,7 @@ class SchedulingReplacementCommand:
     preserve_leave_occupancy: bool = False
     service_time: Any = None
     actual_start_date: date | None = None
+    business_today: date | None = None
 
 
 @dataclass(frozen=True, slots=True)

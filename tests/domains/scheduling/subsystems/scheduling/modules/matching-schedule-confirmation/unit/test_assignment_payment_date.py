@@ -51,9 +51,53 @@ def test_first_assignment_forms_payment_date_before_service_starts(identity, pay
         assert all(action.due_date == expected for action in impact.payload.actions)
 
 
-def test_established_payment_date_survives_later_schedule_changes():
-    facts, scheduling, finance = _inputs('一般市民', 4800, existing=date(2026, 11, 15))
-    assert _staff_payment_due_date(facts, scheduling, finance) == date(2026, 11, 15)
+@pytest.mark.parametrize('identity,payable,expected', [
+    ('一般市民', 4800, date(2027, 2, 15)),
+    ('社福', 0, date(2027, 3, 15)),
+])
+def test_new_formal_schedule_recomputes_the_projected_payment_date(identity, payable, expected):
+    facts, scheduling, finance = _inputs(identity, payable, existing=date(2026, 11, 15))
+
+    assert _staff_payment_due_date(facts, scheduling, finance) == expected
+    impact = build_payroll_assignment_impact(facts, scheduling, finance)
+    assert impact.payload.actions
+    assert all(action.due_date == expected for action in impact.payload.actions)
+
+
+def test_schedule_repricing_preserves_an_already_paid_obligation():
+    from subsystems.payroll.terms_impact import (
+        ExistingStaffObligationTermsFact, SourceAssignmentPayrollTerms,
+        StaffObligationDirection, StaffObligationKind,
+    )
+
+    existing_date = date(2026, 11, 15)
+    facts, scheduling, finance = _inputs('一般市民', 4800, existing=existing_date)
+    paid = ExistingStaffObligationTermsFact(
+        'paid-original', 1, 1, StaffObligationKind.SERVICE_PAY,
+        StaffObligationDirection.PAYABLE_TO_STAFF, MoneyNTD(4800), MoneyNTD(0),
+        MoneyNTD(4800), True, existing_date,
+    )
+    facts.payroll = replace(
+        facts.payroll, existing_obligations=(paid,),
+        source_terms=(SourceAssignmentPayrollTerms(1, 1, 'approved-rates-v1', PayrollPolicyKind.CITIZEN),),
+    )
+    scheduling = replace(scheduling, assignments=(replace(scheduling.assignments[0], source_assignment_id=1),))
+
+    assert _staff_payment_due_date(facts, scheduling, finance) == date(2027, 2, 15)
+    impact = build_payroll_assignment_impact(facts, scheduling, finance)
+    assert not impact.payload.actions
+    settlement, = impact.payload.frozen_settlements
+    assert (settlement.obligation_identity, settlement.paid_net_amount, settlement.correction_identity) == (
+        'paid-original', MoneyNTD(4800), None,
+    )
+    assert facts.payroll.existing_obligations[0].due_date == existing_date
+
+
+def test_candidate_without_formal_service_dates_leaves_existing_projection_unchanged():
+    existing = date(2026, 11, 15)
+    facts, scheduling, finance = _inputs('一般市民', 4800, existing=existing)
+
+    assert _staff_payment_due_date(facts, replace(scheduling, assignments=()), finance) == existing
 
 
 @pytest.mark.parametrize('identity,limit,hours,payable,expected', [

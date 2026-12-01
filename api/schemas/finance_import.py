@@ -781,6 +781,7 @@ class FinanceImportRefundSummaryView(_StrictModel):
 
 class FinanceImportServiceEndReceiptSummaryView(_StrictModel):
     case_no: str
+    original_deposit_ntd: int | None = Field(default=None, ge=0)
     service_due_ntd: int
     fee_ntd: int
     pending_refund_ntd: int
