@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, Literal
 
 
 class SubsidyCoverageReceiptConflict(ValueError):
@@ -205,6 +205,52 @@ class MySqlClientSubsidyCoverageReceipts:
                 self._verify_lineage(receipt.payload, lock=lock)
         page = decoded[:limit]
         return CoverageReceiptPage(page, page[-1].idempotency_key if len(decoded) > limit else None)
+
+    def list_active_for_source(
+        self,
+        case_no: str,
+        *,
+        source_kind: Literal["staff_allocation", "government_receipt", "customer_receipt"],
+        source_id: int,
+        lock: bool = False,
+    ) -> tuple[StoredCoverageReceipt, ...]:
+        """Resolve only this source's unreversed credits under the caller's case snapshot/lock."""
+        if not _positive_bigint(source_id) or source_kind not in (
+            "staff_allocation", "government_receipt", "customer_receipt",
+        ):
+            raise SubsidyCoverageReceiptConflict("invalid_subsidy_coverage_source")
+        originals: list[StoredCoverageReceipt] = []
+        reversed_ids: set[int] = set()
+        after_key = None
+        while True:
+            page = self.list_for_case(case_no, after_key=after_key, lock=lock)
+            for receipt in page.receipts:
+                reversal = receipt.payload.reversal
+                if reversal is None:
+                    originals.append(receipt)
+                else:
+                    reversed_ids.add(reversal.original_receipt_id)
+            if page.next_key is None:
+                break
+            after_key = page.next_key
+
+        matched = []
+        for original in originals:
+            if original.id in reversed_ids:
+                continue
+            payload = original.payload
+            if source_kind == "staff_allocation":
+                matches = payload.payout_allocation_id == source_id
+            elif source_kind == "government_receipt":
+                matches = payload.government_period_receipt_id == source_id
+            else:
+                if payload.lineage is None:
+                    # Legacy unproven coverage cannot tell us which cash receipt funded it.
+                    raise SubsidyCoverageReceiptConflict("subsidy_coverage_source_lineage_required")
+                matches = source_id in payload.lineage.customer_receipt_ids
+            if matches:
+                matched.append(original)
+        return tuple(matched)
 
     def record(self, payload: CoverageReceiptPayload, *, preview_fingerprint: str,
                resulting_account_version: int) -> StoredCoverageReceipt:

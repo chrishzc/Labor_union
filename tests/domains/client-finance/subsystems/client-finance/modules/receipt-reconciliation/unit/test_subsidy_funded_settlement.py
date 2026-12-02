@@ -210,3 +210,48 @@ def test_obligation_projection_repricing_keeps_full_coverage_pending_without_ref
     )
     assert repriced.cash_received == MoneyNTD(36_000)
     assert FORMAL_COVERAGE.targets == ((repriced.identity, MoneyNTD(12_000)),)
+
+@pytest.mark.parametrize("kind,source,ids", [
+    ("staff_allocation", 11, (8,)),
+    ("staff_allocation", 10, ()),
+    ("government_receipt", 50, (8,)),
+    ("government_receipt", 51, (10,)),
+    ("customer_receipt", 101, (8,)),
+    ("customer_receipt", 102, (10,)),
+    ("customer_receipt", 999, ()),
+])
+def test_original_subsidy_source_reversal_targets_active_case_receipts_across_pages(
+    monkeypatch, kind, source, ids,
+):
+    from infrastructure.mysql.client_subsidy_coverage_receipt_repository import (
+        CoverageReceiptLineage, CoverageReceiptPage, CoverageReceiptPayload,
+        CoverageReceiptReversal, CoverageReceiptTarget, CoverageTargetProof,
+        MySqlClientSubsidyCoverageReceipts, StoredCoverageReceipt,
+    )
+
+    def original(receipt_id, allocation, government, cash):
+        proof = CoverageTargetProof("receivable:30", 20)
+        lineage = CoverageReceiptLineage("A", (cash,), "a" * 64, (proof,))
+        payload = CoverageReceiptPayload(
+            "A", allocation, government, (CoverageReceiptTarget(proof.obligation_identity, 1000),),
+            "tester", "synthetic", lineage=lineage,
+        )
+        return StoredCoverageReceipt(receipt_id, f"{allocation}:apply", receipt_id, payload)
+
+    retired, kept, other = original(7, 10, 50, 101), original(8, 11, 50, 101), original(10, 12, 51, 102)
+    reversal = StoredCoverageReceipt(
+        9, "10:reverse", 9, replace(retired.payload, reversal=CoverageReceiptReversal(7, "source:90")),
+    )
+    repo = MySqlClientSubsidyCoverageReceipts(object())
+    reads = []
+
+    def page(case_no, *, after_key, lock):
+        reads.append((case_no, after_key, lock))
+        if after_key is None:
+            return CoverageReceiptPage((retired,), "10:apply")
+        return CoverageReceiptPage((reversal, kept, other), None)
+
+    monkeypatch.setattr(repo, "list_for_case", page)
+    result = repo.list_active_for_source("A", source_kind=kind, source_id=source, lock=True)
+    assert tuple(receipt.id for receipt in result) == ids
+    assert reads == [("A", None, True), ("A", "10:apply", True)]
