@@ -819,8 +819,8 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_advance_cor
                if item.direction == 'payable' and item.summary_included) == 24000
 
 
-def _advance_corrected_case(connection, monkeypatch, tmp_path):
-    """Build the corrected scheme-2 case with both client refunds still open."""
+def _advance_corrected_case(connection, monkeypatch, tmp_path, *, correct_fee=True):
+    """Build a confirmed scheme-2 case; only the corrected variant adds a general refund."""
     from decimal import Decimal
     from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
     from infrastructure.mysql.pricing_configuration_repository import MySqlPricingConfigurationRepository
@@ -884,6 +884,11 @@ def _advance_corrected_case(connection, monkeypatch, tmp_path):
     assert len(bank_plan.dispatchable_rows) == 1
     assert bank_plan.rows[0].target_identities == (subsidy_identity,)
 
+    if not correct_fee:
+        assert not any(item.obligation_type == 'refund' for item in workspace.query(_CASE_NO).client_items)
+        return {'workspace': workspace, 'app': app, 'batch': batch,
+                'subsidy_identity': subsidy_identity, 'cash_before': cash_before}
+
     change_fee(connection, 0, 'advance-refund-order-remove-floor-fee', closed=True)
     corrected = workspace.query(_CASE_NO)
     assert corrected.subsidy_ntd == 12000
@@ -909,6 +914,38 @@ def _advance_corrected_case(connection, monkeypatch, tmp_path):
         'subsidy_identity': subsidy_identity, 'refund_identity': refunds[0].identity,
         'refund_source': refund_source, 'cash_before': cash_before,
     }
+
+
+@pytest.mark.parametrize('connection', (10,), indirect=True)
+def test_early_end_creates_refund_only_for_formally_received_surplus_advance_without_general_refund(
+        connection, monkeypatch, tmp_path):
+    """Without a general refund, pay the full scheme-2 subsidy on its own due date."""
+    from subsystems.finance_import.import_workflow import FinanceImportApplyRequest
+
+    case = _advance_corrected_case(connection, monkeypatch, tmp_path, correct_fee=False)
+    workspace, app, batch = case['workspace'], case['app'], case['batch']
+    identity = case['subsidy_identity']
+    correlation = CorrelationId('advance-no-general-refund')
+    plan = app.preview_batch(batch, correlation)
+    assert len(plan.dispatchable_rows) == 1
+    assert plan.rows[0].target_identities == (identity,)
+    bank_row = int(plan.rows[0].row_identity.rsplit(':', 1)[-1])
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT transaction_date,debit FROM finance_import_rows WHERE id=%s", (bank_row,))
+        source = cursor.fetchone()
+    assert (source['transaction_date'], int(source['debit'])) == (date(2026, 12, 15), 12000)
+    request = FinanceImportApplyRequest(
+        batch, ExpectedVersion(plan.batch_version), plan.fingerprint,
+        IdempotencyKey('advance-no-general-refund'), ActorContext('synthetic-accounting'), '', correlation)
+    assert app.apply_batch(request).reconciled_count == 1
+    final = workspace.query(_CASE_NO)
+    assert not any(item.obligation_type == 'refund' for item in final.client_items)
+    [subsidy] = [item for item in final.client_items if item.obligation_type == 'subsidy_return']
+    assert (subsidy.identity, subsidy.expected_ntd, subsidy.actual_ntd, subsidy.remaining_ntd, subsidy.due_date) == (
+        identity, 12000, 12000, 0, '2026-12-15')
+    assert final.reconciled_subsidy_evidence.customer_received == 26400
+    final_cash = cash_snapshot(connection)
+    assert all(row in final_cash[table] for table, rows in case['cash_before'].items() for row in rows)
 
 
 def _sinopac_refund_bank_fact(connection, amount):
