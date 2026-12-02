@@ -1713,7 +1713,7 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
     assert receipts[0].payload.targets[0].amount_ntd == 12000
 
 
-def _seed_coverage_lock_case(connection, *, with_government):
+def _seed_coverage_lock_case(connection, *, with_government, with_staff_payout=True):
     from domains.government_subsidy.period_reconciliation import SubsidyPeriod
     from infrastructure.mysql.government_period_difference_repository import initialize_balance
     from infrastructure.mysql.government_subsidy_period_repository import MySqlGovernmentSubsidyPeriodRepository
@@ -1734,6 +1734,9 @@ def _seed_coverage_lock_case(connection, *, with_government):
             q.execute("INSERT INTO government_subsidy_period_members(receipt_id,case_no,service_end_date,amount_ntd) "
                       "VALUES(%s,%s,'2026-09-10',12000)", (government_id, case))
             initialize_balance(q, government_id, 12000, 12000)
+    if not with_staff_payout:
+        connection.commit()
+        return case
     with connection.cursor() as q:
         q.execute('SELECT staff_id FROM staff_obligations WHERE obligation_identity=%s', (staff_identity,))
         staff_id = q.fetchone()['staff_id']
@@ -1803,7 +1806,11 @@ def _lock_staff_allocation(case):
     with holder.cursor() as q:
         q.execute('SELECT links.id FROM staff_payout_obligation_links links '
                   'JOIN staff_obligations obligations ON obligations.obligation_identity=links.obligation_identity '
-                  'WHERE obligations.case_no=%s FOR UPDATE', (case,))
+                  'WHERE obligations.case_no=%s', (case,))
+        link_id = q.fetchone()['id']
+        # Lock only the allocation link row: the same row the coverage
+        # writer locks NOWAIT, without widening the holder to obligations.
+        q.execute('SELECT id FROM staff_payout_obligation_links WHERE id=%s FOR UPDATE', (link_id,))
         assert q.fetchone() is not None
     return holder
 
@@ -1847,20 +1854,21 @@ def test_subsidy_coverage_lock_contention_rolls_back_last_client_entry_then_retr
     assert len(MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts) == 1
 
 
-def test_subsidy_coverage_lock_contention_does_not_block_incomplete_evidence(connection):
+@pytest.mark.parametrize('missing_source', ['staff', 'government'])
+def test_subsidy_coverage_missing_source_does_not_block_client_entry(connection, missing_source):
     from infrastructure.mysql.client_subsidy_coverage_receipt_repository import MySqlClientSubsidyCoverageReceipts
 
-    case = _seed_coverage_lock_case(connection, with_government=False)
+    # A genuinely missing source is different from a locked formal allocation.
+    case = _seed_coverage_lock_case(
+        connection, with_government=missing_source != 'government', with_staff_payout=missing_source != 'staff',
+    )
     workflow, repository, command = _coverage_lock_client_command(connection, case)
-    holder = _lock_staff_allocation(case)
     repository.bind_apply_request(command)
     try:
         receipt = workflow.apply(command)
         assert workflow.apply(command) == receipt
     finally:
         repository.clear_apply_request()
-        holder.rollback()
-        holder.close()
     with connection.cursor() as q:
         q.execute('SELECT amount_due_ntd,status FROM client_obligations WHERE obligation_identity=%s', (case + ':first',))
         assert q.fetchone() == {'amount_due_ntd': 12000, 'status': 'open'}

@@ -136,7 +136,10 @@ def _mutate(action):
         raise _conflict(PeriodReconciliationConflict('subsidy_period_write_conflict'), retryable=True) from error
     except (OperationalError,IntegrityError) as error:
         if error.args and error.args[0] in (1062,1205,1213):
-            raise _conflict(PeriodReconciliationConflict('subsidy_period_write_conflict')) from error
+            raise _conflict(
+                PeriodReconciliationConflict('subsidy_period_write_conflict'),
+                retryable=error.args[0] in (1205, 1213),
+            ) from error
         raise
 
 

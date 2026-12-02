@@ -390,10 +390,19 @@ class MySqlFinanceImportOwningDomainComposite:
                 key=context.idempotency_key, actor=context.actor, reason=context.reason,
             )
             if expected.cancellation_event_id is None:
-                confirm_reconciled_subsidy_scheme(
-                    self._connection, expected.case_no, context.actor.actor_id, context.idempotency_key.value,
-                    receipt_identity=f"client:{receipt.ledger_entry_id}",
-                )
+                from pymysql.err import OperationalError
+
+                try:
+                    confirm_reconciled_subsidy_scheme(
+                        self._connection, expected.case_no, context.actor.actor_id, context.idempotency_key.value,
+                        receipt_identity=f"client:{receipt.ledger_entry_id}",
+                    )
+                except OperationalError as error:
+                    if error.args and int(error.args[0]) in (1205, 1213):
+                        raise ClientReceiptRepositoryUnavailable(
+                            "subsidy coverage lock contention requires exact retry"
+                        ) from error
+                    raise
                 if expected.refund_deferred:
                     from infrastructure.mysql.client_difference_repository import (
                         _completed_service_end, _stage_snapshot, reconcile_completed_case_refund,
@@ -420,6 +429,12 @@ class MySqlFinanceImportOwningDomainComposite:
                     raise ClientReceiptRepositoryUnavailable(
                         "subsidy coverage lock contention requires exact retry"
                     ) from error
+                except OperationalError as error:
+                    if error.args and int(error.args[0]) in (1205, 1213):
+                        raise ClientReceiptRepositoryUnavailable(
+                            "subsidy coverage lock contention requires exact retry"
+                        ) from error
+                    raise
             return 1
         selection = _client_selection(self._connection, candidate)
         repository = MySqlClientReceiptReconciliationRepository(self._connection)
