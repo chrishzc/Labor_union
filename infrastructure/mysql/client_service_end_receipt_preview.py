@@ -19,7 +19,7 @@ from domains.client_finance.obligation_planning import (
 )
 from domains.finance_import.cancellation_code import resolve_finance_cancellation_code
 from domains.orders.lifecycle import OrderLifecycleStatus
-from infrastructure.mysql.client_difference_repository import query_completed_refund_payable
+from infrastructure.mysql.client_difference_repository import _refund_due_date, query_completed_refund_payable
 from infrastructure.mysql.client_payments_query_repository import (
     query_cancellation_accounting,
     query_case_net_cash,
@@ -60,6 +60,7 @@ class ClientServiceEndReceiptPreview:
     original_deposit_ntd: int | None = None
     allocation_due_ntd: int | None = None
     refund_deferred: bool = False
+    refund_due_date: date | None = None
 
 
 def preview_client_service_end_receipt(
@@ -116,7 +117,9 @@ def preview_client_service_end_receipt(
         service_due = stage_due
         allocation_due = None
         refund_deferred = False
+        refund_due_date = None
         if cancellation_event_id is None:
+            refund_due_date = _refund_due_date(order["actual_end_date"])
             payable = query_completed_refund_payable(cursor, case_no, stage_due, lock=lock)
             refund_deferred = payable is None
             if payable is not None:
@@ -164,11 +167,12 @@ def preview_client_service_end_receipt(
             "account_version": effective_account_version,
             "order_version": int(order["lifecycle_version"]), "service_due": service_due, "fee": fee,
             "end_evidence": end_evidence, "cancellation_event_id": cancellation_event_id, "balance": asdict(balance),
+            "refund_due_date": refund_due_date.isoformat() if refund_due_date is not None else None,
             "open_balances": tuple(asdict(i) for i in open_balances),
             **({"original_deposit_ntd": original_deposit} if original_deposit is not None else {}),
             **({"allocation_due_ntd": allocation_due} if allocation_due is not None else {}),
             **({"refund_deferred": True} if refund_deferred else {}),
-        }), cancellation_event_id, original_deposit, allocation_due, refund_deferred,
+        }), cancellation_event_id, original_deposit, allocation_due, refund_deferred, refund_due_date,
     )
 
 

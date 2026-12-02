@@ -10,8 +10,6 @@ from infrastructure.mysql.client_receipt_reconciliation_repository import (
     _ALLOCATION_INSERT_SQL,
     _LEDGER_INSERT_SQL,
     _OUTBOX_INSERT_SQL,
-    _OVERAGE_REFUND_EVENT_INSERT_SQL,
-    _OVERAGE_REFUND_PROJECTION_INSERT_SQL,
     _insert_refund_recipient_snapshot,
     _mark_bank_row_reconciled,
 )
@@ -21,6 +19,23 @@ from infrastructure.mysql.client_service_end_receipt_preview import (
     preview_client_service_end_receipt,
 )
 from shared_kernel.identities import ActorContext, IdempotencyKey
+
+
+_TERMINAL_REFUND_EVENT_INSERT_SQL = (
+    "INSERT INTO client_obligation_events "
+    "(obligation_identity,case_no,obligation_type,direction,event_type,"
+    "before_amount_ntd,after_amount_ntd,before_due_date,after_due_date,"
+    "source_event_identity,source_obligation_identity,expected_account_version,"
+    "idempotency_key,actor,reason) "
+    "VALUES (%s,%s,'refund','payable_to_client','established',0,%s,NULL,%s,"
+    "%s,%s,%s,%s,%s,%s)"
+)
+_TERMINAL_REFUND_PROJECTION_INSERT_SQL = (
+    "INSERT INTO client_obligations "
+    "(obligation_identity,case_no,obligation_type,direction,source_obligation_identity,"
+    "amount_due_ntd,due_date,status,current_event_id,projection_version) "
+    "VALUES (%s,%s,'refund','payable_to_client',%s,%s,%s,'open',%s,%s)"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,16 +125,16 @@ def apply_client_service_end_receipt(
             source = allocations[-1][0].identity if allocations else None
             surplus = preview.balance.new_refund_ntd
             cursor.execute(
-                _OVERAGE_REFUND_EVENT_INSERT_SQL,
-                (refund, preview.case_no, surplus, f"sinopac-service-end-ledger:{entry_id}", source,
+                _TERMINAL_REFUND_EVENT_INSERT_SQL,
+                (refund, preview.case_no, surplus, preview.refund_due_date, f"sinopac-service-end-ledger:{entry_id}", source,
                  preview.account_version, child_root + ":refund", actor.actor_id, reason),
             )
             refund_event_id = int(cursor.lastrowid or 0)
             if refund_event_id <= 0:
                 raise RuntimeError("late_service_end_refund_event_missing")
             cursor.execute(
-                _OVERAGE_REFUND_PROJECTION_INSERT_SQL,
-                (refund, preview.case_no, source, surplus, refund_event_id, version),
+                _TERMINAL_REFUND_PROJECTION_INSERT_SQL,
+                (refund, preview.case_no, source, surplus, preview.refund_due_date, refund_event_id, version),
             )
             _insert_refund_recipient_snapshot(cursor, refund, preview.case_no, "amount_correction",
                                               require_complete=False)

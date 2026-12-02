@@ -1296,6 +1296,9 @@ def test_terminal_sinopac_receipt_uses_formally_shortened_service_without_cancel
     assert [(item['entry_type'], item['amount_ntd']) for item in after['ledger']] == [('receipt', bank_amount)]
     assert [(item['status'], item['amount_due_ntd']) for item in after['client']
             if item['obligation_type'] == 'refund'] == ([('open', refund_due)] if refund_due else [])
+    if refund_due:
+        assert [str(item['due_date']) for item in after['client']
+                if item['obligation_type'] == 'refund'] == ['2026-11-15']
     assert not any(item['obligation_type'] == 'subsidy_return' for item in after['client'])
     assert rows('SELECT finance_import_row_id FROM client_ledger_entries WHERE id=%s',
                 (after['ledger'][0]['id'],)) == [{'finance_import_row_id': bid}]
@@ -1321,6 +1324,8 @@ def test_terminal_sinopac_receipt_uses_formally_shortened_service_without_cancel
         assert rows(allocation_sql, (ledger_id,)) == allocated
         assert [(item['status'], item['amount_due_ntd']) for item in confirmed['client']
                 if item['obligation_type'] == 'refund'] == [('open', 26000)]
+        assert [str(item['due_date']) for item in confirmed['client']
+                if item['obligation_type'] == 'refund'] == ['2026-11-15']
         assert not any(item['obligation_type'] == 'subsidy_return' for item in confirmed['client'])
 
 
