@@ -1447,6 +1447,33 @@ it.each([0, 500])('單案一般退款與補助分開，讀取同案已退及餘�
  expect(subsidy.queryByRole('row',{name:/客戶退款.*一般退款/})).not.toBeInTheDocument();
  expect(screen.queryByRole('button',{name:'建立退款'})).not.toBeInTheDocument();
 });
+it.each([
+ {actual:0, statusLabel:'已結清'},
+ {actual:500, statusLabel:'已結清'},
+ {actual:2000, statusLabel:'已完成退款'},
+])('一般退款結清時，實退 $actual 元顯示「$statusLabel」', async ({actual, statusLabel}) => {
+ const base=facts();
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({
+  ...base,
+  client_items:[{
+   identity:'settled-refund', direction:'payable', obligation_type:'refund', label:'一般退款',
+   party:'合成客戶', expected_ntd:2000, actual_ntd:actual, remaining_ntd:0, settled:true,
+   has_payment:actual>0, version:'1', due_date:null,
+  }],
+  transactions:actual>0 ? [...base.transactions, {
+   identity:'settled-refund-payment', item_identity:'settled-refund', kind:'refund',
+   occurred_on:'2026-11-15', amount_ntd:actual, bank:'taishin',
+  }] : base.transactions,
+ });
+ wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+
+ const table=within(await screen.findByRole('region',{name:'一般退款明細，可左右捲動'}));
+ const row=table.getByRole('row',{name:/客戶退款.*一般退款/});
+ const statusColumn=table.getAllByRole('columnheader').indexOf(table.getByRole('columnheader',{name:'核銷狀態'}));
+ const status=within(row).getAllByRole('cell')[statusColumn];
+ expect(status).toBeVisible();
+ expect(status).toHaveTextContent(new RegExp(`^${statusLabel}$`));
+});
 it('退款正式日期缺值保留待確認，不以市府核撥代替',async()=>{
  vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),client_items:[{identity:'refund-date',direction:'payable',label:'一般退款',party:'合成客戶',expected_ntd:1000,actual_ntd:0,remaining_ntd:1000,has_payment:false,version:'1',due_date:null,obligation_type:'refund'}]});
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
