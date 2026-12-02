@@ -130,10 +130,23 @@ def test_merged_same_purpose_balance_scheme1_deposit_excess():
     assert merged_same_purpose_balance(((3000, 5000, 0),)) == -2000
 
 
+@pytest.fixture(autouse=True)
+def _synthetic_subsidy_amount(monkeypatch):
+    from infrastructure.mysql import government_subsidy_period_repository as subsidy_owner
+    from subsystems.government_subsidy.reconciliation_register_query import SubsidyReceivableEstimate
+
+    def amount(connection, case_no):
+        assert isinstance(connection, _ReconcileCursor)
+        return SubsidyReceivableEstimate(getattr(connection, 'subsidy', 0), None)
+
+    monkeypatch.setattr(subsidy_owner, 'query_case_subsidy_amount', amount)
+
+
 class _ReconcileCursor:
     """Synthetic cursor for once-per-case completed refund reconciliation."""
 
     def __init__(self, stages, cash, *, refunded=0, pending=(), overage_refunded=0, overage_pending=()):
+        self.connection = self
         self.stages = stages
         self.cash = cash
         self.refunded = refunded
@@ -167,6 +180,25 @@ class _ReconcileCursor:
 
     def fetchall(self):
         return self._rows
+
+
+@pytest.mark.parametrize(('scheme', 'conflict', 'expected'), (
+    ('unknown', False, None), ('split', True, None), ('split', False, -9600),
+    ('advance', False, 2400),
+))
+def test_completed_refund_waits_for_effective_scheme(monkeypatch, scheme, conflict, expected):
+    from types import SimpleNamespace
+    from infrastructure.mysql import accounting_workspace_repository as workspace_owner
+    from infrastructure.mysql.client_difference_repository import _completed_refund_balance
+
+    cursor = _ReconcileCursor((), {})
+    cursor.subsidy = 12000
+    evidence = SimpleNamespace(scheme=scheme, scheme_conflict=conflict, scheme_case_total_ntd=14400)
+    monkeypatch.setattr(workspace_owner, 'build_accounting_workspace',
+                        lambda *args, **kwargs: SimpleNamespace(query=lambda case_no: evidence))
+
+    assert _completed_refund_balance(cursor, 'case', ((14400, 12000, 0),), 2400) == expected
+    assert _completed_refund_balance(cursor, 'case', ((14400, 0, 12000),), 2400) == 0
 
 
 def _stage(identity, kind, effective):

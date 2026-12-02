@@ -339,6 +339,21 @@ def test_early_service_end_replaces_bank_candidates_and_receives_original_source
 ))
 def test_early_end_creates_refund_only_for_formally_received_surplus(
         connection, deposit_paid, partial_first_paid, followup, monkeypatch):
+    from decimal import Decimal
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
+    from infrastructure.mysql.pricing_configuration_repository import MySqlPricingConfigurationRepository
+    from subsystems.client_finance.pricing_configuration import PricingConfigurationApplication
+
+    pricing = PricingConfigurationApplication(
+        MySqlPricingConfigurationRepository(connection), lambda: MySqlUnitOfWork(connection))
+    pricing_facts, _ = pricing.query_case(_CASE_NO)
+    no_subsidy = CasePricingTerms('一般市民', IdentityRule.CITIZEN, Decimal(0),
+                                  HourlyRates(300, 400), HourlyRates(300, 300))
+    pricing.apply_case(_CASE_NO, no_subsidy, pricing_facts.revision, None,
+                       'synthetic-accounting', '本案補助上限為零', 'pricing-no-subsidy')
+    assert query_case_subsidy_amount(connection, _CASE_NO).amount_ntd == 0
+
     change_fee(connection, 1000, 'terms-before-shortening')
     original = {item['payment_stage']: item for item in receipt_application(connection).query(_CASE_NO)['obligations']}
     assert int(original['deposit']['amount_due_ntd']) == 17000
@@ -604,8 +619,18 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     plan = workspace.preview_subsidy_plan(_CASE_NO, 'split', plan_version)
     assert workspace.query(_CASE_NO).client_items == before_plan.client_items
     assert plan.blocker is None, f'scheme-1 confirmation blocked: {plan.blocker}'
-    assert {(item.recipient, item.amount_ntd) for item in plan.payables} == {
-        ('staff:client', 2400), ('staff:subsidy', 12000)}
+    expected_installments = {('client', 2400), ('subsidy', 12000)}
+    if plan.payables:
+        assert {(item.recipient, item.amount_ntd) for item in plan.payables} == {
+            ('staff:client', 2400), ('staff:subsidy', 12000)}
+    else:
+        # Preview offers only writes still needed; already established funding
+        # must independently match the same obligation and amounts.
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT funding_kind,amount_ntd FROM staff_obligation_installments '
+                           'WHERE obligation_identity IN (SELECT obligation_identity FROM staff_obligations WHERE case_no=%s)',
+                           (_CASE_NO,))
+            assert {(row['funding_kind'], int(row['amount_ntd'])) for row in cursor.fetchall()} == expected_installments
     applied = workspace.save_subsidy_plan(_CASE_NO, 'split', plan_version,
         'manual:split-deposit-only', 'synthetic-accounting', plan.fingerprint.value)
     assert workspace.save_subsidy_plan(_CASE_NO, 'split', plan_version,
