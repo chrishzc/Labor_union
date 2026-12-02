@@ -121,6 +121,7 @@ def test_staff_payout_source_reason_is_specific_for_preview_and_fresh_apply(lock
 @pytest.mark.parametrize('paid,client_remaining,subsidy_remaining', [
     ((), 18000, 12000),
     (({'format_id': 'sinopac', 'settled_ntd': 18000},), 0, 12000),
+    (({'format_id': 'legacy', 'settled_ntd': 18000},), 0, 12000),
     (({'format_id': 'taishin', 'settled_ntd': 12000},), 18000, 0),
     (({'format_id': 'sinopac', 'settled_ntd': 18000}, {'format_id': 'taishin', 'settled_ntd': 12000}), 0, 0),
     (({'format_id': None, 'settled_ntd': 100},), None, None),

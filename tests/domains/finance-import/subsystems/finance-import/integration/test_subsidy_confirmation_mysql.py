@@ -139,15 +139,15 @@ def bank_workbook(c, tmp_path, transactions):
     return result
 
 
-def sinopac_staff_workbook(c, tmp_path, case, name, *, cash=17985, transaction_date=date(2026, 10, 15),
-                           balance=90000, reference='123456789012'):
+def sinopac_staff_workbook(c, tmp_path, case, name, *, account='123456789012', cash=17985, transaction_date=date(2026, 10, 15),
+                           balance=90000, reference=None):
     from api.dependencies.finance_import import get_finance_import_ingestion_service
     from subsystems.client_finance.virtual_account_resolution import build_client_virtual_account
 
     path = tmp_path / (uuid4().hex + '.xlsx')
     headers = ['帳號', '交易日', '計息日', '入帳日', '摘要', '幣別', '支出', '存入', '餘額', '銷帳編號', '交易參考編號', '', '更正註記', '存摺備註']
     day = transaction_date.strftime('%Y/%m/%d')
-    row = ['123456789012', f'{day} 09:00:00', day, day, '轉帳', 'TWD', cash, None, balance, '', reference,
+    row = [account, f'{day} 09:00:00', day, day, '轉帳', 'TWD', cash, None, balance, '', reference or account,
            'synthetic', None, f'{name} 薪資 HC{build_client_virtual_account(case)[-6:]}']
     pd.DataFrame([headers, row]).to_excel(path, sheet_name='來源', index=False, header=False)
     result = get_finance_import_ingestion_service()(
@@ -869,17 +869,18 @@ def _confirmed_split_case(connection):
     with connection.cursor() as cursor:
         cursor.execute('SELECT staff_id FROM orders WHERE case_no=%s', (case,))
         staff_id = cursor.fetchone()['staff_id']
+        account = f"8{staff_id:011d}"
         cursor.execute(
             "INSERT INTO staff_bank_accounts(staff_id,bank_code,branch_code,account_no,is_primary) "
-            "VALUES(%s,'807','0011','123456789012',1)",
-            (staff_id,),
+            "VALUES(%s,'807','0011',%s,1)",
+            (staff_id, account),
         )
     workspace = build_accounting_workspace(connection)
     preview = workspace.preview_subsidy_plan(case, 'split', 0)
     assert preview.blocker is None
     workspace.save_subsidy_plan(case, 'split', 0, 'split-fixture:' + uuid4().hex, 'synthetic', preview.fingerprint.value)
     connection.commit()
-    return case, name, identity, staff_id
+    return case, name, identity, staff_id, account
 
 
 def _staff_payout_state(connection, case):
@@ -907,10 +908,10 @@ def test_reconciled_subsidy_payout_and_receipt_in_both_orders_confirmed_split_ba
     from shared_kernel.money import MoneyNTD
     from subsystems.finance_import.import_workflow import PendingReconciliationRequest
 
-    case, name, identity, staff_id = _confirmed_split_case(connection)
+    case, name, identity, staff_id, account = _confirmed_split_case(connection)
     before = snapshot(connection, case)
     assert before['installments'] == 2 and before['finance_case_subsidy_plan_events'] == 1
-    sinopac = sinopac_staff_workbook(connection, tmp_path, case, name)
+    sinopac = sinopac_staff_workbook(connection, tmp_path, case, name, account=account)
     assert sinopac.canonical_created_count == 1
     taishin_batch = bank_source(connection, tmp_path, case, name, 'split')
     app = application(connection)
@@ -962,7 +963,7 @@ def test_reconciled_subsidy_payout_and_receipt_in_both_orders_confirmed_split_ba
     assert after['installments'] == before['installments']
     assert after['finance_case_subsidy_plan_events'] == before['finance_case_subsidy_plan_events']
 
-    duplicate = sinopac_staff_workbook(connection, tmp_path, case, name)
+    duplicate = sinopac_staff_workbook(connection, tmp_path, case, name, account=account)
     assert duplicate.canonical_created_count == 0 and duplicate.duplicate_occurrence_count == 1
     app.reconcile_pending(PendingReconciliationRequest(
         IdempotencyKey('confirmed-split-rematch-again:' + uuid4().hex), ActorContext('synthetic'), correlation))
@@ -974,7 +975,7 @@ def test_staff_subsidy_suffix_with_wrong_month_requires_manual_reconciliation_co
     from subsystems.client_finance.virtual_account_resolution import build_client_virtual_account
     from subsystems.finance_import.import_workflow import PendingReconciliationRequest
 
-    case, name, _, _ = _confirmed_split_case(connection)
+    case, name, _, _, account = _confirmed_split_case(connection)
     before = snapshot(connection, case)
     app = application(connection)
     correlation = CorrelationId('confirmed-split-negative-rematch')
@@ -987,9 +988,9 @@ def test_staff_subsidy_suffix_with_wrong_month_requires_manual_reconciliation_co
     assert not wrong_plan.dispatchable_rows
     assert wrong_plan.rows[0].pending_reason == 'outgoing_staff_payout_month_no_match'
 
-    first = sinopac_staff_workbook(connection, tmp_path, case, name)
+    first = sinopac_staff_workbook(connection, tmp_path, case, name, account=account)
     second = sinopac_staff_workbook(
-        connection, tmp_path, case, name, balance=89985, reference='123456789012 合成')
+        connection, tmp_path, case, name, account=account, balance=89985, reference=account + ' 合成')
     assert first.canonical_created_count == second.canonical_created_count == 1
     for batch in (first.batch_identity, second.batch_identity):
         plan = app.preview_batch(batch, correlation, automatic=True)
