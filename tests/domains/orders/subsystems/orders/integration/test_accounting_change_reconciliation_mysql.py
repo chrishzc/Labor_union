@@ -340,6 +340,7 @@ def test_early_service_end_replaces_bank_candidates_and_receives_original_source
     pytest.param(True, 0, 'price-round-trip', id='raised-then-restored-unpaid-adjustment'),
     pytest.param(True, 0, 'partially-paid-adjustment', id='raised-part-paid-then-restored'),
     pytest.param(True, 3000, 'closed-refund', id='waived-refund-stays-closed'),
+    pytest.param(True, 3000, 'closed-then-reversed-refund', id='waived-refund-reversed-then-corrected'),
 ))
 def test_early_end_creates_refund_only_for_formally_received_surplus(
         connection, deposit_paid, partial_first_paid, followup, monkeypatch):
@@ -500,10 +501,97 @@ def test_early_end_creates_refund_only_for_formally_received_surplus(
             )
             assert cursor.fetchone()['n'] == 0
         assert cash_snapshot(connection) == cash
+    elif followup == 'closed-then-reversed-refund':
+        _assert_waived_refund_survives_reversal_and_correction(
+            connection, workspace, refunds[0].identity)
     elif followup:
         _assert_partial_refund_survives_later_terms_correction(
             connection, workspace, refunds[0].identity, reverse=followup == 'reversed-refund',
         )
+
+
+def _assert_waived_refund_survives_reversal_and_correction(connection, workspace, refund_identity):
+    """Waived principal stays waived when the paid part is reversed and corrected."""
+    from api.dependencies.client_refund_reversal import ClientRefundReversalApplication
+    from domains.client_finance.client_refund_reversal import ClientFinanceCorrectionType
+    from infrastructure.mysql.client_difference_repository import MySqlClientDifferenceRepository
+    from infrastructure.mysql.client_refund_reversal_repository import (
+        ClientRefundReversalMySqlUnitOfWork, MySqlClientRefundReversalRepository,
+    )
+    from subsystems.client_finance.client_refund_reversal_workflow import (
+        ClientRefundReversalApplyRequest, ClientRefundReversalSelection, ClientRefundReversalWorkflow,
+    )
+    from subsystems.client_finance.difference_resolution import ClientDifferenceApplication, ClientDifferenceCommand
+
+    repo = MySqlClientRefundReversalRepository(connection)
+    app = ClientRefundReversalApplication(repo, ClientRefundReversalWorkflow(
+        repo, lambda: ClientRefundReversalMySqlUnitOfWork(connection)))
+
+    def read_refunds():
+        return [item for item in workspace.query(_CASE_NO).client_items if item.obligation_type == 'refund']
+
+    bank_row = _sinopac_refund_bank_fact(connection, 1000)
+    selection = ClientRefundReversalSelection(
+        _CASE_NO, ClientFinanceCorrectionType.REFUND, bank_fact_identities=(str(bank_row),),
+        obligation_identities=(refund_identity,), allow_partial_refund_recovery=True)
+    correlation = CorrelationId('waived-partial-general-refund')
+    preview = app.preview(selection, correlation)
+    request = ClientRefundReversalApplyRequest(
+        selection, ExpectedVersion(preview.account_version), preview.fingerprint,
+        IdempotencyKey('waived-partial-general-refund'), ActorContext('synthetic-accounting'),
+        '核銷部分一般退款', correlation)
+    receipt = app.apply(request)
+    assert app.apply(request) == receipt
+    [partial] = read_refunds()
+    assert (partial.identity, partial.actual_ntd, partial.remaining_ntd) == (refund_identity, 1000, 2000)
+
+    differences = ClientDifferenceApplication(
+        MySqlClientDifferenceRepository(connection), lambda: MySqlUnitOfWork(connection))
+    close = ClientDifferenceCommand(
+        _CASE_NO, refund_identity, 'close_refund', None, '客戶確認餘下不用再退款',
+        differences.query(_CASE_NO).version, 'close-remaining-general-refund', 'synthetic-accounting')
+    closed = differences.apply(close)
+    target = next(item for item in closed.items if item.identity == refund_identity)
+    assert (target.status, target.expected_ntd, target.actual_ntd, target.remaining_ntd) == (
+        '已確認不用再退款', 3000, 1000, 0)
+
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT id FROM client_ledger_entries WHERE case_no=%s AND entry_type='refund'", (_CASE_NO,))
+        original_id = cursor.fetchone()['id']
+    selection = ClientRefundReversalSelection(
+        _CASE_NO, ClientFinanceCorrectionType.REVERSAL,
+        reversal_target_identities=(str(original_id),), reversal_occurred_on='2026-11-16')
+    key = 'reverse-waived-general-refund'
+    correlation = CorrelationId(key)
+    preview = app.preview(selection, correlation)
+    assert tuple(entry.entry_type for entry in preview.candidate.entries) == ('refund_reversal',)
+    request = ClientRefundReversalApplyRequest(
+        selection, ExpectedVersion(preview.account_version), preview.fingerprint,
+        IdempotencyKey(key), ActorContext('synthetic-accounting'), '沖正原一般退款', correlation)
+    receipt = app.apply(request)
+    assert app.apply(request) == receipt
+    [reopened] = read_refunds()
+    assert (reopened.identity, reopened.actual_ntd, reopened.remaining_ntd) == (refund_identity, 0, 1000)
+    reversed_cash = cash_snapshot(connection)
+
+    change_fee(connection, 1500, 'correct-after-waived-refund-reversal', closed=True,
+               now=datetime(2026, 11, 16, 12, tzinfo=TAIPEI_TIME_ZONE))
+    [corrected] = read_refunds()
+    assert (corrected.identity, corrected.actual_ntd, corrected.remaining_ntd, str(corrected.due_date)) == (
+        refund_identity, 0, 500, '2026-11-15')
+    assert cash_snapshot(connection) == reversed_cash
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT o.amount_due_ntd,e.after_amount_ntd nominal FROM client_obligations o "
+            "JOIN client_obligation_events e ON e.id=o.current_event_id WHERE o.obligation_identity=%s",
+            (refund_identity,))
+        row = cursor.fetchone()
+        assert (int(row['nominal']), int(row['amount_due_ntd'])) == (2500, 500)
+        cursor.execute(
+            "SELECT COUNT(*) AS n FROM client_obligations WHERE case_no=%s "
+            "AND obligation_type='adjustment' AND direction='receivable_from_client' AND status='open'",
+            (_CASE_NO,))
+        assert cursor.fetchone()['n'] == 0
 
 
 def _assert_partial_refund_survives_later_terms_correction(connection, workspace, refund_identity, *, reverse=False):

@@ -429,16 +429,19 @@ def reconcile_completed_case_refund(cursor, case_no, *, before_effective, frozen
     pending_rows = cursor.fetchall()
     current_pending = sum(int(item['amount_due_ntd']) for item in pending_rows)
     refund_balance = _completed_refund_balance(cursor, case_no, after_stages, merged_after)
-    # Manual close_refund intentionally leaves the nominal event untouched.
-    # A settled general-refund row with no remaining balance or other
-    # disposition records the waived principal as nominal minus net cash.
-    cursor.execute('SELECT o.obligation_identity,e.after_amount_ntd nominal '
+    # Manual close_refund intentionally leaves the nominal event untouched
+    # and writes no cash or noncash disposition, so the waived principal is
+    # the gap nominal - due - cash - noncash. Settlement, reversal, noncash
+    # dispositions, and reconciler reductions all preserve that gap, which
+    # keeps the waived amount visible even after a reversal reopens the row.
+    cursor.execute('SELECT o.obligation_identity,o.amount_due_ntd,e.after_amount_ntd nominal '
         'FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id '
         f"WHERE o.case_no=%s AND o.obligation_type='refund' AND o.source_obligation_identity IN ({placeholders}) "
-        "AND o.status='settled' AND o.amount_due_ntd=0 "
-        "AND NOT EXISTS(SELECT 1 FROM client_finance_noncash_events n WHERE n.target_identity=o.obligation_identity) "
+        "AND o.status IN ('open','settled') "
         f"{overage_exclusion} ORDER BY o.obligation_identity FOR UPDATE", (case_no, *stage_ids))
-    waived = sum(max(0, int(row['nominal']) - _cash(cursor, row['obligation_identity']))
+    waived = sum(max(0, int(row['nominal']) - int(row['amount_due_ntd'])
+                     - _cash(cursor, row['obligation_identity'])
+                     - _noncash(cursor, row['obligation_identity']))
                  for row in cursor.fetchall())
     desired_pending = current_pending if refund_balance is None else max(0, -refund_balance - refunded - waived)
     reconciled = False
