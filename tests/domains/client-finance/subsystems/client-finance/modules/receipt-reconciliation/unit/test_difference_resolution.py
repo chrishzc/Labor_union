@@ -131,11 +131,13 @@ def test_merged_same_purpose_balance_scheme1_deposit_excess():
 
 
 @pytest.fixture(autouse=True)
-def _synthetic_subsidy_amount(monkeypatch):
+def _synthetic_subsidy_amount(monkeypatch: pytest.MonkeyPatch) -> None:
     from infrastructure.mysql import government_subsidy_period_repository as subsidy_owner
     from subsystems.government_subsidy.reconciliation_register_query import SubsidyReceivableEstimate
 
-    def amount(connection, case_no):
+    def amount(
+        connection: '_ReconcileCursor', case_no: str, *, lock: bool = False,
+    ) -> SubsidyReceivableEstimate:
         assert isinstance(connection, _ReconcileCursor)
         return SubsidyReceivableEstimate(getattr(connection, 'subsidy', 0), None)
 
@@ -158,7 +160,7 @@ class _ReconcileCursor:
         self.lastrowid = 41
         self._rows = []
 
-    def execute(self, sql, params=()):
+    def execute(self, sql: str, params: tuple[object, ...] = ()) -> None:
         self.statements.append((sql, params))
         excludes_overage = 'client_receipt_overage_dispositions' in sql
         if "o.obligation_type IN ('deposit','first','second')" in sql:
@@ -172,6 +174,8 @@ class _ReconcileCursor:
         elif 'client_ledger_obligation_allocations' in sql and "o.obligation_type='refund'" in sql:
             amount = self.refunded if excludes_overage else self.refunded + self.overage_refunded
             self._rows = [{'amount': amount}]
+        elif 'FROM client_finance_apply_receipts late JOIN client_ledger_entries e' in sql:
+            self._rows = [{'amount': 0}]
         elif 'client_ledger_obligation_allocations' in sql:
             self._rows = [{'amount': self.cash[params[0]]}]
         elif 'client_finance_noncash_events' in sql:
@@ -190,7 +194,9 @@ class _ReconcileCursor:
     ('unknown', False, None), ('split', True, None), ('split', False, -9600),
     ('advance', False, 2400),
 ))
-def test_completed_refund_waits_for_effective_scheme(monkeypatch, scheme, conflict, expected):
+def test_completed_refund_waits_for_effective_scheme(
+    monkeypatch: pytest.MonkeyPatch, scheme: str, conflict: bool, expected: int | None,
+) -> None:
     from types import SimpleNamespace
     from infrastructure.mysql import accounting_workspace_repository as workspace_owner
     from infrastructure.mysql.client_difference_repository import _completed_refund_balance
@@ -198,11 +204,15 @@ def test_completed_refund_waits_for_effective_scheme(monkeypatch, scheme, confli
     cursor = _ReconcileCursor((), {})
     cursor.subsidy = 12000
     evidence = SimpleNamespace(scheme=scheme, scheme_conflict=conflict, scheme_case_total_ntd=14400)
-    monkeypatch.setattr(workspace_owner, 'build_accounting_workspace',
-                        lambda *args, **kwargs: SimpleNamespace(query=lambda case_no: evidence))
 
-    assert _completed_refund_balance(cursor, 'case', ((14400, 12000, 0),), 2400) == expected
-    assert _completed_refund_balance(cursor, 'case', ((14400, 0, 12000),), 2400) == 0
+    def query(case_no: str, *, for_update: bool = False) -> SimpleNamespace:
+        return evidence
+
+    monkeypatch.setattr(workspace_owner, 'build_accounting_workspace',
+                        lambda *args, **kwargs: SimpleNamespace(query=query))
+
+    assert _completed_refund_balance(cursor, 'case', [(14400, 12000, 0)], 2400, unallocated_cash=0) == expected
+    assert _completed_refund_balance(cursor, 'case', [(14400, 0, 12000)], 2400, unallocated_cash=0) == 0
 
 
 def _stage(identity, kind, effective):
