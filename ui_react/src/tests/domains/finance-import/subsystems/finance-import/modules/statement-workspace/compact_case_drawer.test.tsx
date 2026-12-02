@@ -203,7 +203,7 @@ it.each([
 it.each([
  ['尚有待退',false,11000,'待退 NT$ 11,000','NT$ 11,800'],
  ['已結清',true,0,'已結清','NT$ 800'],
- ['餘額未知',false,null,'餘額待核對','已知待退 NT$ 800，部分餘額待核對'],
+ ['餘額未知',false,null,'待退 NT$ 0','NT$ 800'],
  ['零餘額但未結清',false,0,'待退 NT$ 0','NT$ 800'],
 ] as const)('政府直退確認後依正式退款餘額顯示（%s）',async(_scenario,settled,remaining,refundState,summary)=>{
  const data=facts();
@@ -236,7 +236,7 @@ it.each([
  expect(within(originalRefund).getByText(refundState)).toBeVisible();
  expect(originalRefund.closest('details')?.querySelector('.finance-refund-summary-bar'))
   .toHaveTextContent(`客戶退款待結：${summary}`);
- if(settled || remaining === null)expect(originalRefund).not.toHaveTextContent(/待退 NT\$/);
+ if(settled)expect(originalRefund).not.toHaveTextContent(/待退 NT\$/);
  if(!settled)expect(originalRefund).not.toHaveTextContent('已結清');
  if(!settled && remaining === 0)expect(originalRefund).toHaveTextContent('結清狀態待核對');
  expect(within(originalRefund).queryByRole('button')).not.toBeInTheDocument();

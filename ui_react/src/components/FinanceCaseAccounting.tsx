@@ -762,9 +762,8 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
  const hasPositiveSubsidy = data?.subsidy_ntd != null && data.subsidy_ntd > 0;
  const orderStatus=state.order?.order_status;
  const subsidyRefundPending = selected === 'advance' && !hasFormalSubsidyRefund;
- const refundSummary = hasUnknownRefundBalance
-  ? (refundRemainingTotal > 0n ? `已知待退 ${money(refundRemainingTotal)}，部分餘額待核對` : '餘額待核對')
-  : refundRemainingTotal > 0n ? money(refundRemainingTotal)
+ const refundSummary = refundRemainingTotal > 0n ? money(refundRemainingTotal)
+  : hasUnknownRefundBalance ? money(0)
   : openRefundItems.length ? '結清狀態待核對'
   : subsidyRefundPending ? '尚無正式退款'
   : refundItems.length ? '已結清' : '目前無退款';
@@ -1226,7 +1225,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
                   {isSettled ? (
                     <small className="finance-paid">已結清</small>
                   ) : (
-                    <small>{remaining === null ? '餘額待核對' : `待退 ${money(remaining)}`}</small>
+                    <small>{`待退 ${money(remaining)}`}</small>
                   )}
                 </td>
                 <td>
