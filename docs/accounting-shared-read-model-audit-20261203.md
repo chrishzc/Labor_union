@@ -31,3 +31,12 @@
 - 方案三：[#487 隔離 MySQL](https://github.com/chrishzc/Labor_union/actions/runs/46919661779/job/143597264578) 實跑 `97a0e3946486049a639b779c9bba8f89fc2b33f6`（PR 頭 `dc00ccc` 對當時 main）。具名 `test_confirmed_direct_preserves_normal_refund_entry_and_receipt` 通過；正式確認政府直付後沒建工會補助退款，原 48,000 元實收保留，另以既有人工一般退款入口核銷 500 元。該 500 元應退款義務是前置測資，這項沒有驗證「方案三完工時自動建立一般退款」。
 - 同批 MySQL 隔離測試通過完工退款的 26 個具名情境，包含只匯入未核銷、提前完工、退款沖正、免退後再調整，以及方案二兩筆出款的不同次序。這批證據不涵蓋 LIFF 的薪資顯示與全部正式業務組合。
 - 薪資更正現有 MySQL 案例會核對「人工生效金額保留」及「重新採用自動值」與付款清冊一致；沒有核對同一案例的 LIFF。保留已付款、另立調整或追回的情況要把各金額用途列清楚，不把畫面數字相同當成驗收。
+
+## 新增：排班與帳務交界的回歸缺口
+
+固定 main `4e6a6e1` 重跑四個排班／薪資讀取相關測試檔，69 passed、2 failed。
+
+1. **測試失效，尚未證明產品錯誤。** `test_date_without_formal_assignment_is_not_projected_as_service_started` 還用兩個參數呼叫 `_service_started`，正式函式需要第三個 `status`，測試未跑到任何業務斷言。補齊正式狀態，重新驗有／無班表及尚未進服務中的反例，不改產品函式迎合舊呼叫。
+2. **預覽候選狀態跟訂金阻擋不一致。** `test_formal_assignment_preserves_only_current_unpaid_override` 的正例未改條款，回傳「服務中」、無阻擋；改變客戶時薪的反例確實撤掉人工放行並回傳 `waiting_lock_conversion.deposit_required`，但候選生命週期仍回傳「服務中」而非測試預期的「洽談中」。`AssignmentPlanWorkflow` 在保存前會拒絕該阻擋，未證實有案件被錯誤寫成服務中。先核對正式 UI／API 是否會展示這個未生效候選，再決定是讀取問題或測試應對準原入口，不能停用訂金阻擋。驗收：同案未改條款可沿用有效放行；改時薪後 Preview／Apply 必須阻擋，不寫正式班表、不切細估、不建月嫂應付。
+
+全額免自備另以固定 main 跑了 25 個共用規則／讀取契約案例，通過。包含只走月嫂應付、沒有工會客戶補助退款、錯誤來源不混入清冊；不是實際 MySQL 核銷或前端驗收。
