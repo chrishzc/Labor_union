@@ -38,7 +38,7 @@ function orderPage(cases: string[], client_name = '測試客戶', next_cursor: s
 }
 function listPage(cases: string[], client = '測試客戶'): FinanceCaseListPage {
   return { items: orderPage(cases, client).items.map(order => ({
-    order, accounting: null, accounting_read_failed: false,
+    order, accounting: null, accounting_read_failed: false, client_line_bound: false, client_line_name: null,
   })), next_cursor: null, total_count: cases.length, unknown_timeline_count: 0, unresolved_accounting_count: 0 };
 }
 function listAccounting(stage: 'deposit' | 'first' | 'scheme' = 'deposit', completed = false): NonNullable<FinanceCaseListPage['items'][number]['accounting']> {

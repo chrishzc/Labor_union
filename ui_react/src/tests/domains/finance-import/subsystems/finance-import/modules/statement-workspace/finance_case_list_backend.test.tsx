@@ -14,6 +14,8 @@ function result(caseNos: string[], total: number, next: string | null, failures 
         actual_end_date: null, service_days: null, total_employer_self_pay_payable: null,
       },
       accounting_read_failed: false,
+      client_line_bound: false,
+      client_line_name: null,
       accounting: {
         ongoing_completed: false, case_total_ntd: case_no.endsWith('021') ? 0 : 9007199254740993n,
         collection_progress: { stage: 'first', sources_complete: true, expected_ntd: 500,

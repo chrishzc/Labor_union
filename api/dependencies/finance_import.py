@@ -322,7 +322,7 @@ def get_finance_case_list_query():
                     f"JOIN line_identity_role_bindings b "
                     f"  ON b.subject_type='customer' "
                     f" AND b.binding_status='bound' "
-                    f" AND b.subject_reference=CAST(o.client_id AS CHAR) "
+                    f" AND b.subject_reference=CAST(o.client_id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci "
                     f"WHERE o.case_no IN ({placeholders})",
                     case_nos,
                 )

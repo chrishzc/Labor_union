@@ -106,7 +106,7 @@ describe('Finance query request lifecycle', () => {
     expect(signals).toHaveLength(2);
     expect(signals.map(signal => signal?.aborted)).toEqual([true, false]);
     await act(async () => { discarded.resolve({
-      items: ORDER_PAGE.items.map(order => ({ order, accounting: null, accounting_read_failed: false })),
+      items: ORDER_PAGE.items.map(order => ({ order, accounting: null, accounting_read_failed: false, client_line_bound: false, client_line_name: null })),
       total_count: 1, unknown_timeline_count: 1, unresolved_accounting_count: 0, next_cursor: null,
     }); });
     expect(screen.getByText('目前沒有符合條件的進行中案件。')).toBeVisible();

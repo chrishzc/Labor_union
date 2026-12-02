@@ -204,7 +204,7 @@ it.each([
 it.each([
  ['尚有待退',false,11000,'待退 NT$ 11,000','NT$ 11,000'],
  ['已結清',true,0,'已結清','已結清'],
- ['餘額未知',false,null,'待退 NT$ 0','NT$ 0'],
+ ['餘額未知',false,null,'待退 NT$ 0（餘額缺失）','NT$ 0（餘額缺失）'],
  ['零餘額但未結清',false,0,'待退 NT$ 0','結清狀態待核對'],
 ] as const)('政府直退確認後依正式退款餘額顯示（%s）',async(_scenario,settled,remaining,refundState,summary)=>{
  const data=facts();
@@ -371,7 +371,7 @@ describe('精簡案件抽屜',()=>{
    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
    const summary=within(await screen.findByLabelText('案件精簡摘要'));
    expect(summary.getByText('NT$ 0',{exact:true})).toBeVisible();
-   expect(screen.getByLabelText('帳務計價依據與核心參數')).toHaveTextContent('案件總額 NT$ 0 ｜ 工會收入 NT$ 0 ｜ 客戶應繳 NT$ 0 ｜ 月嫂基準應付 NT$ 0');
+   expect(screen.getByLabelText('帳務計價依據與核心參數')).toHaveTextContent('案件總額 NT$ 0 ｜ 工會收入 NT$ 0 ｜ 客戶應繳 NT$ 0（估計） ｜ 月嫂基準應付 NT$ 0（估計）');
    const staffSummary=within(screen.getByLabelText('月嫂薪資匯總'));
    expect(staffSummary.queryByText('待確認',{exact:true})).not.toBeInTheDocument();
   } finally {

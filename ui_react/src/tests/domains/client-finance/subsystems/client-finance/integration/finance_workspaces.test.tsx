@@ -146,6 +146,7 @@ function caseListFixture() {
     return {
       items: visible ? [{
         order, accounting_read_failed: accountingReadFailed,
+        client_line_bound: false, client_line_name: null,
         accounting: !accountingReadFailed && progress ? {
           case_total_ntd: accounting.case_total_ntd ?? null, collection_progress: progress,
           ongoing_completed: accounting.ongoing_completed ?? false,
@@ -428,7 +429,7 @@ describe('current finance workspaces', () => {
     expect(await fromPayable.findByText('本案補助 NT$ 12,000')).toBeVisible();
     expect(fromPayable.queryByText('實撥 NT$ 12,000')).not.toBeInTheDocument();
     expect(fromPayable.getByRole('columnheader', { name: '預計給付／退款日' })).toBeVisible();
-    expect(fromPayable.getByText('客戶退款待結：', { exact: false })).toHaveTextContent('NT$ 8,000');
+    expect(fromPayable.getByText('一般退款待結：', { exact: false })).toHaveTextContent('NT$ 8,000');
     expect(vi.mocked(financeAccountingClient.query).mock.calls.map(([selected]) => selected)).toEqual([caseNo, caseNo]);
     expect(recovery).not.toHaveBeenCalled();
   });

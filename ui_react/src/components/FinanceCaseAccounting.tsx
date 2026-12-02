@@ -761,7 +761,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
   const total = openItems.reduce((sum, {remaining}) =>
    remaining !== null && remaining > 0n ? sum + remaining : sum, 0n);
   if (openItems.some(item => item.remaining === null)) {
-   return total > 0n ? money(total) : money(0);
+   return total > 0n ? `${money(total)}（部分餘額缺失）` : 'NT$ 0（餘額缺失）';
   }
   return total > 0n ? money(total) : openItems.length ? '結清狀態待核對'
    : items.length ? '已結清' : empty;
@@ -812,7 +812,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
                   {isSettled ? (
                     <small className="finance-paid">已結清</small>
                   ) : (
-                    <small>{`待退 ${money(remaining)}`}</small>
+                    <small>{remaining === null ? '待退 NT$ 0（餘額缺失）' : `待退 ${money(remaining)}`}</small>
                   )}
                 </td>
                 <td>

@@ -1,7 +1,5 @@
-import {useEffect,useEffectEvent,useRef,useState} from 'react';
+import {useEffect,useEffectEvent,useState} from 'react';
 import {paymentOverdueReminderClient,type CasePaymentReminder} from '../api/line_order_groups/payment_overdue_reminder_client';
-import {ApiHttpError} from '../api/shared/typed_errors';
-import {useUnsavedChanges} from './UnsavedChanges';
 import { LineNotificationTaskAlert, LineNotificationWorkAlert, LineScopedNotificationStatus } from './LineNotificationWorkStatus';
 
 const statuses:Record<string,string>={pending:'排隊中',processing:'發送中',retryable_failed:'等待重試',sent:'已發送',failed:'發送失敗',permanent_failed:'發送失敗',cancelled:'已取消'};
@@ -24,28 +22,13 @@ export function FinanceCaseNotice({item,onBack,onChanged,onReadback,submittedTas
  submittedTask:SubmittedNoticeTask|null;
  onSubmittedTaskChange:(task:SubmittedNoticeTask|null)=>void;
 }){
- const[busy,setBusy]=useState(false),[unknown,setUnknown]=useState(false),[error,setError]=useState('');
  const [readbackRequested, setReadbackRequested] = useState(false);
  const [readbackError, setReadbackError] = useState('');
- const original=useRef<{item:CasePaymentReminder;key:string}|null>(null);
- useUnsavedChanges('本期通知',[],{busy:busy||unknown});
- async function execute(source:CasePaymentReminder,key:string){
-  setBusy(true);
-  setError('');
-  try {
-   const receipt = await paymentOverdueReminderClient.sendCase(source,key);
-   setUnknown(false);
-   setReadbackError('');
-   onSubmittedTaskChange({ id: receipt.task_id, priorSuccess: lastNotification(source) });
-   onChanged();
-  } catch(failure){const status=failure instanceof ApiHttpError?failure.status:0;const uncertain=status===0||status>=500||status===408;setUnknown(uncertain);setError(uncertain?'寄送工作結果未確認，請查回原次操作，勿重複建立。':status===409?'本期款項、收件對象或寄送工作已變動，請重新讀取後確認。':'通知暫時無法送出，請確認權限及客戶綁定。');}finally{setBusy(false);}
- }
  const last=lastNotification(item);
  const latest = latestNotification(item);
  const openTasks = item.history.filter(row => row.status !== 'sent');
  const activeTask = item.history.find(task => pendingStatuses.has(task.status));
  const trackedTaskId = submittedTask?.id ?? activeTask?.task_id;
- const queued = submittedTask !== null;
  const baseline = useEffectEvent(() => submittedTask ? submittedTask.priorSuccess : lastNotification(item));
  const applyReadback = useEffectEvent((notices: CasePaymentReminder[], taskId: number | undefined, priorSuccess: string | null) => {
   const stage = notices.find(notice => notice.payment_stage === item.payment_stage);
@@ -93,8 +76,6 @@ export function FinanceCaseNotice({item,onBack,onChanged,onReadback,submittedTas
   setReadbackRequested(true);
  }
  const title = `${stageLabels[item.payment_stage]}繳款通知`;
- const canSend = item.can_send && (item.payment?.remaining_amount_ntd ?? 0) > 0
-   && !activeTask && !readbackError && !readbackRequested;
  return <section className="finance-case-subview" aria-label="本期繳款通知">
    <h3 tabIndex={-1}>{title}</h3>
    <LineScopedNotificationStatus caseNo={item.case_no} revision={`${item.payment_stage}:${latest?.task_id ?? ''}:${latest?.status ?? ''}`}
@@ -120,10 +101,9 @@ export function FinanceCaseNotice({item,onBack,onChanged,onReadback,submittedTas
      {!openTasks.length && <p>本期沒有待處理的寄送工作。</p>}
    </section>
    {readbackError && <p role="alert">{readbackError}</p>}
-   {error && <p role="alert">{error}</p>}
    <div className="finance-row-actions">
-     <button type="button" className="finance-btn-secondary" disabled={busy || unknown} onClick={onBack}>返回案件</button>
-     {(readbackError || (error && !unknown)) && <button type="button" disabled={busy} onClick={requestReadback}>重新讀取通知</button>}
+     <button type="button" className="finance-btn-secondary" onClick={onBack}>返回案件</button>
+     {readbackError && <button type="button" onClick={requestReadback}>重新讀取通知</button>}
    </div>
  </section>;
 }
