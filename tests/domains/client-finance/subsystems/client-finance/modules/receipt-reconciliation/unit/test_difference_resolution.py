@@ -209,6 +209,7 @@ def _stage(identity, kind, effective):
     return {
         'obligation_identity': identity, 'obligation_type': kind, 'status': 'open',
         'nominal': effective, 'control_effective': effective, 'case_no': 'case', 'due_date': None,
+        'amount_due_ntd': 0,
     }
 
 

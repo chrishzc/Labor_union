@@ -378,13 +378,23 @@ def reconcile_completed_case_refund(cursor, case_no, *, before_effective, frozen
     stages = sorted(cursor.fetchall(), key=lambda row: _STAGE_ORDER.get(row['obligation_type'], 3))
     if not stages:
         return False
+    stage_ids = tuple(stage['obligation_identity'] for stage in stages)
+    placeholders = ','.join(['%s'] * len(stage_ids))
+    adjustments = _completed_case_adjustments(cursor, case_no, stage_ids, placeholders)
+    adjustment_settlements = {}
+    for adjustment, cash, noncash, _ in adjustments:
+        source = adjustment['source_obligation_identity']
+        received, covered = adjustment_settlements.get(source, (0, 0))
+        adjustment_settlements[source] = (received + cash, covered + noncash)
     balances = {}
     before_stages = []
     after_stages = []
     amount_changed = False
     for stage in stages:
         identity = stage['obligation_identity']
-        cash, noncash = _cash(cursor, identity), _noncash(cursor, identity)
+        adjustment_cash, adjustment_noncash = adjustment_settlements.get(identity, (0, 0))
+        cash = _cash(cursor, identity) + adjustment_cash
+        noncash = _noncash(cursor, identity) + adjustment_noncash
         current = int(stage['control_effective']) if stage.get('control_effective') is not None else int(stage['nominal'])
         before = int(before_effective.get(identity, current))
         amount_changed = amount_changed or before != current
@@ -398,8 +408,6 @@ def reconcile_completed_case_refund(cursor, case_no, *, before_effective, frozen
         return False
     merged_before = merged_same_purpose_balance(before_stages)
     merged_after = merged_same_purpose_balance(after_stages)
-    stage_ids = tuple(stage['obligation_identity'] for stage in stages)
-    placeholders = ','.join(['%s'] * len(stage_ids))
     # Receipt overage refunds also link to a stage, but their surplus was
     # never allocated to it and is owned by the receipt disposition
     # record; exclude them from both correction-refund totals.
@@ -462,21 +470,22 @@ def reconcile_completed_case_refund(cursor, case_no, *, before_effective, frozen
                 (remaining, 'open' if remaining else 'cancelled', event, version, item['obligation_identity']))
             excess -= reduced
     delta_total = merged_after - merged_before
-    if delta_total < 0:
-        # The individual stage update deferred its opposite-side cleanup.
-        # Spend this reduction once, across the original stages of this case.
-        unpaid = -delta_total
-        for stage in stages:
-            if not unpaid:
-                break
-            previous = unpaid
-            unpaid = _correct_unpaid_opposite(
-                cursor, stage, 'payable_to_client', unpaid, key + ':merged', actor, reason, version,
-            )
-            reconciled = reconciled or unpaid != previous
     delta_frozen = sum(balances[identity][1] - balances[identity][0] for identity in frozen_identities if identity in balances)
-    reduction = max(0, current_pending - desired_pending)
-    receivable = max(0, min(delta_frozen, delta_total) - reduction) if delta_total > 0 and delta_frozen > 0 else 0
+    # The original stage writer has already applied any reduction to its
+    # own open amount. Only the uncovered remainder belongs to adjustments.
+    open_stages = sum(int(stage['amount_due_ntd']) for stage in stages if stage['status'] == 'open')
+    adjustable = [(item, cash) for item, cash, _, managed in adjustments if managed and item['status'] == 'open']
+    managed_remaining = sum(int(item['amount_due_ntd']) for item, _ in adjustable)
+    protected_remaining = sum(int(item['amount_due_ntd']) for item, _, _, managed in adjustments
+                              if not managed and item['status'] == 'open')
+    has_cash = any(cash for _, cash, _ in after_stages)
+    customer_balance = refund_balance if has_cash and refund_balance is not None else merged_after
+    needed = max(0, customer_balance + refunded - open_stages - protected_remaining)
+    if delta_total < 0 and needed < managed_remaining:
+        reconciled = _reduce_completed_adjustments(
+            cursor, adjustable, managed_remaining - needed, key, actor, reason, version,
+        ) or reconciled
+    receivable = min(max(0, min(delta_frozen, delta_total)), max(0, needed - managed_remaining))
     if receivable:
         reconciled = True
         source = max(
@@ -489,6 +498,52 @@ def reconcile_completed_case_refund(cursor, case_no, *, before_effective, frozen
         cursor.execute('INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,source_obligation_identity,amount_due_ntd,due_date,status,current_event_id,projection_version) '
             "VALUES(%s,%s,'adjustment','receivable_from_client',%s,%s,%s,'open',%s,%s)", (child, case_no, source_id, receivable, source['due_date'], event, version))
     return reconciled
+
+
+def _completed_case_adjustments(cursor, case_no, stage_ids, placeholders):
+    """Read same-purpose correction receivables; never count their face amount twice."""
+    cursor.execute(
+        'SELECT o.*,e.after_amount_ntd nominal,c.amount_mode FROM client_obligations o '
+        'JOIN client_obligation_events e ON e.id=o.current_event_id '
+        'LEFT JOIN client_finance_amount_controls c ON c.obligation_identity=o.obligation_identity '
+        f"WHERE o.case_no=%s AND o.source_obligation_identity IN ({placeholders}) "
+        "AND o.obligation_type='adjustment' AND o.direction='receivable_from_client' "
+        "AND o.obligation_identity LIKE 'client-correction:%%' ORDER BY o.obligation_identity FOR UPDATE",
+        (case_no, *stage_ids),
+    )
+    result = []
+    for row in cursor.fetchall():
+        cash = _cash(cursor, row['obligation_identity'])
+        noncash = _noncash(cursor, row['obligation_identity'])
+        managed = row['amount_mode'] != 'manual' and not noncash
+        result.append((row, cash, noncash, managed))
+    return result
+
+
+def _reduce_completed_adjustments(cursor, adjustments, amount, key, actor, reason, version):
+    changed = False
+    for row, cash in adjustments:
+        if not amount:
+            break
+        identity = row['obligation_identity']
+        before = int(row['nominal'])
+        due = int(row['amount_due_ntd'])
+        reduced = min(amount, due, max(0, before - cash))
+        if not reduced:
+            continue
+        changed = True
+        remaining = due - reduced
+        event = _obligation_event(
+            cursor, row, identity, row['obligation_type'], row['direction'], before, before - reduced,
+            key + ':merged', actor, reason, version, row['source_obligation_identity'],
+        )
+        status = 'open' if remaining else 'settled' if cash else 'cancelled'
+        cursor.execute('UPDATE client_obligations SET amount_due_ntd=%s,status=%s,current_event_id=%s,projection_version=%s '
+            'WHERE obligation_identity=%s', (remaining, status, event, version, identity))
+        cursor.execute("UPDATE client_finance_amount_controls SET computed_ntd=%s,effective_ntd=%s "
+            "WHERE obligation_identity=%s AND amount_mode='automatic'", (before - reduced, before - reduced, identity))
+        amount -= reduced
+    return changed
 
 
 def _completed_refund_balance(cursor, case_no, stages, stage_balance):
