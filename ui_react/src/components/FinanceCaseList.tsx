@@ -12,7 +12,7 @@ type Row = FinanceCaseListPage['items'][number] & {
 };
 const casePageSize = 20;
 const stageLabels = { deposit: '訂金', first: '第一期', second: '第二期', scheme: '設定補助退款方案' };
-const money = (value: number | bigint | null | undefined) => value == null ? '待確認' : financeMoney(value);
+const money = (value: number | bigint | null | undefined) => financeMoney(value ?? 0);
 function taipeiDate() {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 }
@@ -218,6 +218,12 @@ export function FinanceCaseList({
                 const state = dateStatus(row, today);
                 const notice = row.notices?.find(item => item.payment_stage === current);
                 const last = lastNotification(notice);
+                const canWriteOff = !isCompleted && Boolean(progress?.sources_complete && current && current !== 'scheme' && (progress.remaining_ntd ?? 0) > 0);
+                const clientLineLabel = row.client_line_name
+                  ? `LINE：${row.client_line_name}`
+                  : row.client_line_bound
+                  ? 'LINE：已綁定（名稱未取得）'
+                  : 'LINE：未綁定';
                 const staleId = row.freshness === 'stale' ? `${staleDescriptionId}-${order.case_no}` : undefined;
                 return (
                   <tr key={order.case_no} data-accounting-case={order.case_no} aria-describedby={staleId}>
@@ -226,6 +232,7 @@ export function FinanceCaseList({
                         {order.case_no}
                       </button>
                       <small>{order.client_name}</small>
+                      <small>{clientLineLabel}</small>
                       {staleId && <small id={staleId}>更新中，顯示上次資料</small>}
                     </td>
                     <td>
@@ -236,24 +243,20 @@ export function FinanceCaseList({
                     <td className="finance-num">{money(caseTotal)}</td>
                     <td>
                       <div className="finance-ongoing-item">
-                        <strong>
-                          {isCompleted
-                            ? '已結清'
-                            : !progress
-                            ? '帳務來源待確認'
-                            : !progress.sources_complete
-                            ? stageLabels[progress.stage] + '來源待確認'
-                            : current === 'scheme'
-                            ? '設定補助退款方案'
-                            : '待收' + stageLabels[current as FinanceCaseListStage]}
-                        </strong>
+                        <strong>{canWriteOff ? '可以銷帳' : '還不能銷帳'}</strong>
                         <span
                           className={
                             'finance-ongoing-status ' +
-                            (isCompleted ? 'completed' : state === '未到期' ? 'future' : state === '逾期' ? 'overdue' : '')
+                            (canWriteOff ? (state === '未到期' ? 'future' : 'overdue') : 'completed')
                           }
                         >
-                          {isCompleted ? '已完成' : current === 'scheme' ? '未設定' : state}
+                          {canWriteOff
+                            ? `${stageLabels[current as FinanceCaseListStage]} · ${state}`
+                            : isCompleted
+                            ? '已結清'
+                            : current === 'scheme'
+                            ? '待設定方案'
+                            : '未建帳'}
                         </span>
                         {isCompleted ? (
                           <small>客戶款已齊 · 方案已設定</small>
@@ -283,7 +286,6 @@ export function FinanceCaseList({
                         <button className="finance-btn-secondary" onClick={() => onCase(order.case_no)}>
                           查看案件
                         </button>
-                        {row.freshness==='current'&&!isCompleted&&current&&current!=='scheme'&&progress?.sources_complete&&(progress.remaining_ntd??0)>0&&notice?.can_send&&(notice.payment?.remaining_amount_ntd??0)>0&&!notice.history.some(task=>['pending','processing','retryable_failed'].includes(task.status))&&<button className="finance-btn-primary" onClick={()=>onCase(order.case_no,current)}>發出提醒</button>}
                       </div>
                     </td>
                   </tr>

@@ -241,7 +241,13 @@ def find_service_shortening_pricing_basis(
     return ServiceShorteningPricingBasis(int(receipt['id']), int(receipt['scheduling_version']))
 
 
-def query_case_pricing_total(connection, case_no: str, *, for_update: bool = False) -> int | None:
+def query_case_pricing_total(
+    connection,
+    case_no: str,
+    *,
+    for_update: bool = False,
+    fallback_to_agreed_estimate: bool = False,
+) -> int | None:
     """Case total from formal pricing and service facts, independent of payment terms."""
     from domains.client_finance.pricing_policy import (
         calculate_case_total_amount, calculate_holiday_premium,
@@ -303,6 +309,9 @@ def query_case_pricing_total(connection, case_no: str, *, for_update: bool = Fal
             floor = int(order['floor_fee'])
             days = load_client_pricing_charge_days(cursor, order, lock=for_update, allow_planned=shortening is None)
             if not days:
+                if fallback_to_agreed_estimate:
+                    hours = daily_hours * int(service_days)
+                    return calculate_case_total_amount(pricing, ((hours, False),), floor)
                 return None
             if shortening is not None:
                 start, end = order.get('actual_start_date'), order.get('actual_end_date')

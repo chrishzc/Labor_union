@@ -92,6 +92,8 @@ const financeCaseListSchema = z.strictObject({
       ongoing_completed: z.boolean(),
     }).nullable(),
     accounting_read_failed: z.boolean(),
+    client_line_bound: z.boolean().default(false),
+    client_line_name: z.string().nullable().default(null),
   })),
   total_count: money.nonnegative(),
   unknown_timeline_count: money.nonnegative(),

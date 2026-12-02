@@ -180,10 +180,10 @@ function expectedRows(size: number, updatedAmount?: number): VisibleRow[] {
     const scheme = index % 4 === 3;
     const date = index % 3 === 0 ? '2099-12-31' : index % 3 === 1 ? '2000-01-01' : null;
     const state = date === null ? '日期待確認' : date === '2099-12-31' ? '未到期' : '逾期';
-    const status = !known ? [`${label}來源待確認`, scheme ? '未設定' : '來源待確認']
-      : scheme ? ['設定補助退款方案', '未設定']
-      : [`待收${label}`, state, '待收 NT$ 4,000', date ? `原到期日 ${date}` : '到期日待確認', '部分已收 NT$ 1,000', '尚無成功通知紀錄'];
-    return { caseNo, amount: `NT$ ${(index === 2 && updatedAmount !== undefined ? updatedAmount : 10000 + index).toLocaleString('zh-TW')}`, status, actions: known && !scheme ? ['查看案件', '發出提醒'] : ['查看案件'] };
+    const status = !known ? ['還不能銷帳', scheme ? '待設定方案' : '未建帳']
+      : scheme ? ['還不能銷帳', '待設定方案']
+      : ['可以銷帳', `${label} · ${state}`, '待收 NT$ 4,000', date ? `原到期日 ${date}` : '到期日待確認', '部分已收 NT$ 1,000', '尚無成功通知紀錄'];
+    return { caseNo, amount: `NT$ ${(index === 2 && updatedAmount !== undefined ? updatedAmount : 10000 + index).toLocaleString('zh-TW')}`, status, actions: ['查看案件'] };
   });
 }
 function visibleRows(): VisibleRow[] {
@@ -264,7 +264,7 @@ async function measure(scenario: string, size: number, action: () => void, updat
     expect(completionTrace[0]?.path).toContain(listPath);
     const firstPage = expectedRows(size).slice(0, 20);
     expect(reminderRequests).toHaveLength(1);
-    expect(reminderRequests[0]?.caseNos).toEqual(firstPage.filter(row => row.actions.includes('發出提醒')).map(row => row.caseNo));
+    expect(reminderRequests[0]?.caseNos).toEqual(firstPage.filter(row => row.status[0] === '可以銷帳').map(row => row.caseNo));
   } else if (usesBatch) {
     expect(reminderRequests).toHaveLength(Math.ceil(expectedCases.length / 100));
     expect(reminderRequests.every(trace => trace.path === batchPath)).toBe(true);
@@ -349,16 +349,18 @@ describe('Finance case list synthetic behavior and latency', () => {
     const row = within(screen.getByRole('row', { name: /SYN-0004/ }));
     expect(row.getByText('NT$ 10,004')).toBeVisible();
     expect(row.getByText('尚無成功通知紀錄')).toBeVisible();
-    fireEvent.click(row.getByRole('button', { name: '發出提醒' }));
-    expect(selected).toHaveBeenCalledWith('SYN-0004', 'deposit');
+    expect(row.getByText('可以銷帳')).toBeVisible();
+    expect(row.queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
+    fireEvent.click(row.getByRole('button', { name: '查看案件' }));
+    expect(selected).toHaveBeenCalledWith('SYN-0004');
   });
-  it('keeps individual accounting and notice failures unknown and never fabricates zero or send authority', async () => {
+  it('keeps individual accounting and notice failures unknown and never fabricates send authority', async () => {
     denied.add('/api/v1/finance-import/cases/SYN-0002/accounting');
     failedReminderCases.add('SYN-0004');
     render(<FinanceCaseList onCase={() => undefined} />);
     await loaded();
     const failedAccounting = within(screen.getByRole('row', { name: /SYN-0002/ }));
-    expect(failedAccounting.getByText('帳務來源待確認')).toBeVisible();
+    expect(failedAccounting.getByText('還不能銷帳')).toBeVisible();
     expect(failedAccounting.queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
     const failedNotice = within(screen.getByRole('row', { name: /SYN-0004/ }));
     expect(failedNotice.getByText('通知紀錄待確認')).toBeVisible();

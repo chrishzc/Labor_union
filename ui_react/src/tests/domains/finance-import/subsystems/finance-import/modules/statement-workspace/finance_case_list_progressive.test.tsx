@@ -109,8 +109,9 @@ describe('Finance case list server-page generation and notice authority', () => 
       }] },
     ]); });
     expect(within(row('CASE-001')).queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
-    fireEvent.click(within(row('CASE-021')).getByRole('button', { name: '發出提醒' }));
-    expect(select).toHaveBeenCalledWith('CASE-021', 'first');
+    expect(within(row('CASE-021')).queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
+    expect(within(row('CASE-021')).getByText('可以銷帳')).toBeVisible();
+    expect(select).not.toHaveBeenCalled();
     fireEvent.click(search());
     expect(within(row('CASE-021')).queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
   });

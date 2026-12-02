@@ -61,19 +61,10 @@ export const AccountingParametersCard: React.FC<AccountingParametersCardProps> =
   const coveredHours = pricing?.impact.covered_hours;
   const excessHours = pricing?.impact.excess_hours;
 
-  const quotedCustomer = pricing?.impact.client_amount;
-  const displayCustomerAmount = (customerAmountNtd ??
-    (caseTotalNtd === null && quotedCustomer === 0 ? null : quotedCustomer))?.toLocaleString();
-
-  const displayCaseTotal = caseTotalNtd === undefined ? pricing?.impact.case_total_amount : caseTotalNtd;
-  const quotedIncome = pricing?.impact.union_income_amount;
-  const displayIncome = caseTotalNtd === null && quotedIncome === 0
-    && pricing?.terms.rule !== 'citizen' && pricing?.impact.case_total_amount == null
-    ? null : quotedIncome;
-
-  const quotedStaff = pricing?.impact.staff_total_amount;
-  const displayStaffAmount = (staffAmountNtd ??
-    (caseTotalNtd === null && quotedStaff === 0 ? null : quotedStaff))?.toLocaleString();
+  const displayCustomerAmount = (customerAmountNtd ?? pricing?.impact.client_amount ?? 0).toLocaleString();
+  const displayCaseTotal = caseTotalNtd ?? pricing?.impact.case_total_amount ?? 0;
+  const displayIncome = pricing?.impact.union_income_amount ?? 0;
+  const displayStaffAmount = (staffAmountNtd ?? pricing?.impact.staff_total_amount ?? 0).toLocaleString();
 
   return (
     <div className="accounting-params-card" aria-label="帳務計價依據與核心參數">
@@ -143,7 +134,7 @@ export const AccountingParametersCard: React.FC<AccountingParametersCardProps> =
           {totalHours == null || coveredHours == null || excessHours == null ? '服務時數計價依據待確認' : <>💡 計價依據：服務總時數 {totalHours}h（補助範圍 {coveredHours}h + 超額 {excessHours}h）</>}
         </span>
         <span style={{ fontWeight: 600, color: 'var(--md-sys-color-primary)' }}>
-          案件總額 {displayCaseTotal == null ? '待確認' : `NT$ ${displayCaseTotal.toLocaleString('zh-TW')}`} ｜ 工會收入 {displayIncome == null ? '待確認' : `NT$ ${displayIncome.toLocaleString()}`} ｜ 客戶應繳 {displayCustomerAmount == null ? '待確認' : `NT$ ${displayCustomerAmount}`} ｜ 月嫂基準應付 {displayStaffAmount == null ? '待確認' : `NT$ ${displayStaffAmount}`}
+          案件總額 {`NT$ ${displayCaseTotal.toLocaleString('zh-TW')}`} ｜ 工會收入 {`NT$ ${displayIncome.toLocaleString()}`} ｜ 客戶應繳 {`NT$ ${displayCustomerAmount}`} ｜ 月嫂基準應付 {`NT$ ${displayStaffAmount}`}
         </span>
       </div>
     </div>

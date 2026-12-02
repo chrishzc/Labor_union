@@ -99,10 +99,10 @@ export function FinanceCaseNotice({item,onBack,onChanged,onReadback,submittedTas
    <h3 tabIndex={-1}>{title}</h3>
    <LineScopedNotificationStatus caseNo={item.case_no} revision={`${item.payment_stage}:${latest?.task_id ?? ''}:${latest?.status ?? ''}`}
      onCommitted={async () => requestReadback()} />
-   <p>通知對象：{item.recipient_label}　原到期日：{item.payment?.due_date ?? '待確認'}　待收：{item.payment?.remaining_amount_ntd?.toLocaleString('zh-TW') ?? '待確認'} 元</p>
-   {last && <p className="finance-notice-recent">最近已發送時間：{notificationTime(last)}。請到客戶的 LINE 聊天室確認內容，再決定是否再次提醒。</p>}
+   <p>通知對象：{item.recipient_label}　原到期日：{item.payment?.due_date ?? '待確認'}　待收：{(item.payment?.remaining_amount_ntd ?? 0).toLocaleString('zh-TW')} 元</p>
+   {last && <p className="finance-notice-recent">最近已發送時間：{notificationTime(last)}。帳務提醒僅保留開工問候、首次繳款提醒與逾期自動補寄，如需額外聯繫請至客戶 LINE 聊天室處理。</p>}
    <LineNotificationTaskAlert taskId={latest?.task_id} status={latest?.status} title={title}
-     canRetry={canSend && !busy && !unknown && !queued} onCommitted={async () => requestReadback()} />
+     canRetry={false} onCommitted={async () => requestReadback()} />
    {item.unavailable_reason && (latest && pendingStatuses.has(latest.status)
      ? <p role="status">{item.unavailable_reason}</p>
      : <LineNotificationWorkAlert title={item.unavailable_reason} />)}
@@ -119,20 +119,10 @@ export function FinanceCaseNotice({item,onBack,onChanged,onReadback,submittedTas
      </article>)}
      {!openTasks.length && <p>本期沒有待處理的寄送工作。</p>}
    </section>
-   {queued && !readbackError && <p role="status">已建立通知工作，等待寄送結果。</p>}
    {readbackError && <p role="alert">{readbackError}</p>}
    {error && <p role="alert">{error}</p>}
    <div className="finance-row-actions">
      <button type="button" className="finance-btn-secondary" disabled={busy || unknown} onClick={onBack}>返回案件</button>
-     <button type="button" className="finance-btn-primary" disabled={busy || unknown || queued || !canSend} onClick={() => {
-       const pending = { item, key: crypto.randomUUID() };
-       original.current = pending;
-       void execute(pending.item, pending.key);
-     }}>{busy ? '正在處理…' : queued ? '已建立寄送工作' : '發送通知'}</button>
-     {unknown && <button type="button" disabled={busy} onClick={() => {
-       const pending = original.current;
-       if (pending) void execute(pending.item, pending.key);
-     }}>確認原操作結果</button>}
      {(readbackError || (error && !unknown)) && <button type="button" disabled={busy} onClick={requestReadback}>重新讀取通知</button>}
    </div>
  </section>;

@@ -309,6 +309,8 @@ class FinanceCaseListEntryView(_StrictModel):
     order: OrderSummaryItemView
     accounting: FinanceCaseListAccountingView | None
     accounting_read_failed: bool
+    client_line_bound: bool = False
+    client_line_name: str | None = None
 
 
 class FinanceCaseListPageView(_StrictModel):

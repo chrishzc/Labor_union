@@ -178,8 +178,8 @@ describe('正式案件與政府清單',()=>{
   const onCase=vi.fn();render(<FinanceCaseList onCase={onCase}/>);
   await screen.findByRole('button',{name:'115000701'});
   const row=screen.getByRole('row',{name:/115000701/});
-  expect(row).toHaveTextContent('開始 2026-10-01');expect(row).toHaveTextContent('結束 待確認');expect(row).toHaveTextContent('帳務來源待確認');
-  expect(screen.getByRole('row',{name:/115000702/})).toHaveTextContent('帳務來源待確認');
+  expect(row).toHaveTextContent('開始 2026-10-01');expect(row).toHaveTextContent('結束 待確認');expect(row).toHaveTextContent('還不能銷帳');
+  expect(screen.getByRole('row',{name:/115000702/})).toHaveTextContent('還不能銷帳');
   expect(within(row).queryByRole('button',{name:'發出提醒'})).not.toBeInTheDocument();
   fireEvent.click(within(row).getByRole('button',{name:'查看案件'}));expect(onCase).toHaveBeenCalledWith('115000701');
   expect(screen.getByRole('row',{name:/115000702/})).toBeInTheDocument();
@@ -242,8 +242,8 @@ it('shows the server-selected eligible case without a second order or accounting
  expect(screen.queryByRole('button',{name:'115000701'})).not.toBeInTheDocument();
  expect(financeAccountingClient.query).not.toHaveBeenCalled();
  expect(ordersQueryClient.getOrderSummaries).not.toHaveBeenCalled();
- expect(screen.getByText('待收訂金')).toBeInTheDocument();
- expect(screen.getByText('未到期')).toBeInTheDocument();
+ expect(screen.getByText('可以銷帳')).toBeInTheDocument();
+ expect(screen.getByText(/訂金 · 未到期/)).toBeInTheDocument();
 });
 
 it('switches between ongoing cases and all cases tabs in case accounting workspace', async () => {
@@ -317,10 +317,18 @@ describe('案件免繳唯讀 API 解碼契約', () => {
   });
 });
 
-it('列表提醒開啟正確期別預覽，不在列表發送',async()=>{
+it('清單移除發出提醒按鈕並顯示客戶綁定 LINE 名稱',async()=>{
  const page = listPage(['115000701']);
  page.items[0].accounting = listAccounting('first');
+ page.items[0].client_line_bound = true;
+ page.items[0].client_line_name = '王小美LINE';
  vi.mocked(financeAccountingClient.queryCaseList).mockResolvedValue(page);
  vi.mocked(paymentOverdueReminderClient.cases).mockResolvedValue([{status:'success',case_no:'115000701',notices:[{case_no:'115000701',payment_stage:'first',payment:{case_no:'115000701',payment_stage:'first',obligation_identity:'first',projection_version:1,obligation_event_id:1,due_date:'2026-11-01',remaining_amount_ntd:1000},recipient_label:'合成客戶',can_send:true,unavailable_reason:null,message:'繳款提醒',history:[]}]}]);
- const open=vi.fn();render(<FinanceCaseList onCase={open}/>);fireEvent.click(await screen.findByRole('button',{name:'發出提醒'}));expect(open).toHaveBeenCalledWith('115000701','first');expect(paymentOverdueReminderClient.sendCase).not.toHaveBeenCalled();
+ const open=vi.fn();render(<FinanceCaseList onCase={open}/>);
+ await screen.findByText('LINE：王小美LINE');
+ expect(screen.queryByRole('button',{name:'發出提醒'})).not.toBeInTheDocument();
+ expect(screen.getByText('可以銷帳')).toBeInTheDocument();
+ fireEvent.click(screen.getByRole('button',{name:'查看案件'}));
+ expect(open).toHaveBeenCalledWith('115000701');
+ expect(paymentOverdueReminderClient.sendCase).not.toHaveBeenCalled();
 });

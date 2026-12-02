@@ -64,7 +64,7 @@ export function formatBankDisplay(code: string | null | undefined): string {
 }
 
 const labels={over_received:'客戶超收',over_paid:'付款超付',under_paid:'付款差額超過 100 元'};
-const money=(value:number|bigint|null|undefined)=>value==null?'待確認':financeMoney(value);
+const money=(value:number|bigint|null|undefined)=>financeMoney(value??0);
 type Stage='deposit'|'first'|'second';
 const stageNames:Record<Stage,string>={deposit:'訂金',first:'第一期',second:'第二期'};
 const stages:Stage[]=['deposit','first','second'];
@@ -738,10 +738,9 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
  const isEstablishedUnserved=state.order?.order_status==='成立後未服務';
  const reportedCaseTotal = data?.case_total_ntd;
  const caseTotal = isEstablishedUnserved ? staffPayableTotal
-  : reportedCaseTotal === undefined ? pricingTotal : reportedCaseTotal;
+  : (reportedCaseTotal ?? pricingTotal ?? 0);
  const quotedStaffAmount = state.pricing?.case_no === initialCase ? state.pricing.impact.staff_total_amount : null;
- const estimatedStaffAmount = caseTotal === null && quotedStaffAmount === 0 ? null : quotedStaffAmount;
- const staffEstimate = data?.historical_stages ? null : isEstablishedUnserved ? staffPayableTotal : estimatedStaffAmount;
+ const staffEstimate = data?.historical_stages ? null : isEstablishedUnserved ? staffPayableTotal : (quotedStaffAmount ?? 0);
 
  const refundItems = data?.client_items.filter(row => row.direction === 'payable').map(row => {
   const remaining = row.remaining_ntd == null ? null : BigInt(row.remaining_ntd);
@@ -1029,7 +1028,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
     <div className="finance-staff-summary-card">
       <small>尚待出款</small>
       <strong className={staffItems.length > 0 && staffRemainingTotal === 0 ? 'finance-paid' : ''}>
-        {staffItems.length === 0 ? '待確認' : staffRemainingTotal === 0 ? (staffPaidTotal > 0 ? '已付齊' : '已結清') : money(staffRemainingTotal)}
+        {staffItems.length === 0 ? money(staffEstimate) : staffRemainingTotal === 0 ? (staffPaidTotal > 0 ? '已付齊' : '已結清') : money(staffRemainingTotal)}
       </strong>
     </div>
   </div>
@@ -1174,7 +1173,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
       {staffSubsidyPortions.map(({item, portion}) => <li key={item.identity}>
         {item.party || '月嫂待確認'} · {item.label || '月嫂服務費'} · 正式補助分期 {money(portion.amount_ntd)}
         {' · '}{portion.due_date ?? '日期待確認'}
-        {' · '}{portion.remaining_ntd === 0 ? '已結清' : portion.remaining_ntd == null ? '待付金額待確認' : `待付 ${money(portion.remaining_ntd)}`}
+        {' · '}{portion.remaining_ntd === 0 ? '已結清' : `待付 ${money(portion.remaining_ntd)}`}
         {portion.settled_ntd != null && portion.settled_ntd > 0 && <> · 已核銷 {money(portion.settled_ntd)}</>}
       </li>)}
     </ul> : <p>尚無正式補助分期明細</p>}

@@ -85,6 +85,8 @@ class CaseListEntry:
     order: OrderSummaryItem
     accounting: CaseListAccounting | None
     accounting_read_failed: bool
+    client_line_bound: bool = False
+    client_line_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +137,7 @@ def query_finance_case_list_page(
     accounting: Callable[[dict[str, str]], dict[str, CaseListSource | None]],
     filters: CaseListFilter,
     *, query_text: str | None, after_case_no: str | None, page_size: int,
+    client_line_names: Callable[[tuple[str, ...]], dict[str, tuple[bool, str | None]]] | None = None,
 ) -> FinanceCaseListPage:
     """Stream searched owner pages in case order, keeping only the requested display page."""
     if not 1 <= page_size <= 100:
@@ -206,6 +209,16 @@ def query_finance_case_list_page(
         shown = [
             entry(row.order, sources.get(row.order.case_no), sources.get(row.order.case_no) is None)
             if row.order.case_no in page_sources else row
+            for row in shown
+        ]
+    if client_line_names is not None and shown:
+        line_by_case = client_line_names(tuple(row.order.case_no for row in shown))
+        shown = [
+            replace(
+                row,
+                client_line_bound=line_by_case.get(row.order.case_no, (False, None))[0],
+                client_line_name=line_by_case.get(row.order.case_no, (False, None))[1],
+            )
             for row in shown
         ]
     return FinanceCaseListPage(tuple(shown), total, unknown_timeline, unresolved_accounting, next_cursor)

@@ -275,9 +275,12 @@ def get_accounting_workspace():
 
 
 def get_finance_case_list_query():
+    import os
     from api.dependencies.orders_stage_projection import build_orders_stage_projection_application
+    from infrastructure.line.messaging_api_adapter import LineMessagingApiAdapter
     from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
     from infrastructure.mysql.order_summary_query_repository import MySqlOrderSummaryQueryRepository
+    from infrastructure.mysql.pricing_configuration_repository import query_case_pricing_total
     from subsystems.finance_import.case_list_query import CaseListAccounting, CaseListSource, query_finance_case_list_page
     from subsystems.orders.summary_query import OrderSummaryQueryService
 
@@ -296,21 +299,48 @@ def get_finance_case_list_query():
                     result[case_no] = None
                     continue
                 payables = tuple(item for item in case.staff_items if item.direction == "payable")
-                total = (
-                    sum(item.expected_ntd for item in payables)
-                    if status == "成立後未服務" else case.scheme_case_total_ntd
-                )
+                if status == "成立後未服務":
+                    total = sum(item.expected_ntd for item in payables)
+                elif case.scheme_case_total_ntd is not None:
+                    total = case.scheme_case_total_ntd
+                else:
+                    total = query_case_pricing_total(connection, case_no, fallback_to_agreed_estimate=True) or 0
                 result[case_no] = CaseListSource(
                     CaseListAccounting(total, case.collection_progress, case.ongoing_completed),
                     "、".join(dict.fromkeys(item.party for item in payables)) or None,
                 )
             return result
 
+        def read_client_line_names(case_nos: tuple[str, ...]) -> dict[str, tuple[bool, str | None]]:
+            if not case_nos:
+                return {}
+            placeholders = ",".join(["%s"] * len(case_nos))
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"SELECT o.case_no, b.line_user_id "
+                    f"FROM orders o "
+                    f"JOIN line_identity_role_bindings b "
+                    f"  ON b.subject_type='customer' "
+                    f" AND b.binding_status='bound' "
+                    f" AND b.subject_reference=CAST(o.client_id AS CHAR) "
+                    f"WHERE o.case_no IN ({placeholders})",
+                    case_nos,
+                )
+                rows = cursor.fetchall() or ()
+            user_by_case = {str(row["case_no"]): str(row["line_user_id"]) for row in rows if row.get("line_user_id")}
+            token = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
+            names = LineMessagingApiAdapter(token).display_names(tuple(user_by_case.values())) if token and user_by_case else {}
+            return {
+                case_no: (case_no in user_by_case, names.get(user_by_case[case_no]) if case_no in user_by_case else None)
+                for case_no in case_nos
+            }
+
         yield partial(
             query_finance_case_list_page,
             OrderSummaryQueryService(MySqlOrderSummaryQueryRepository(connection)).query,
             build_orders_stage_projection_application(connection).query,
             read_cases,
+            client_line_names=read_client_line_names,
         )
     finally:
         connection.close()
