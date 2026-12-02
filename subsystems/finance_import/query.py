@@ -26,6 +26,7 @@ from domains.finance_import.transaction_classifier import (
     TAISHIN_CASE_MEMO_REASON, TAISHIN_CLIENT_SUBSIDY_MEMO_REASON, TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON,
     _is_same_month, extract_name_from_row_text,
 )
+from domains.staff_payables.reconciliation import is_within_staff_payout_transfer_fee_limit
 from subsystems.client_finance.virtual_account_resolution import (
     resolve_client_virtual_account,
     resolve_client_virtual_account_suffix,
@@ -1339,6 +1340,9 @@ def _enrich_bank_transactions(
                     cursor.execute(
                         "SELECT o.case_no, o.due_date, o.obligation_identity, "
                         "COALESCE(p.balance_ntd,o.amount_due_ntd) AS amount_due_ntd, "
+                        "EXISTS(SELECT 1 FROM staff_obligation_installments i WHERE i.obligation_identity=o.obligation_identity) AS has_installments, "
+                        "COALESCE(p.net_paid_ntd,0) AS settled_total_ntd, "
+                        "o.amount_due_ntd AS full_amount_ntd, "
                         "EXISTS(SELECT 1 FROM staff_obligation_installments i WHERE i.obligation_identity=o.obligation_identity) "
                         "OR COALESCE((SELECT plan.scheme FROM finance_case_subsidy_plan_events plan "
                         "WHERE plan.case_no=o.case_no ORDER BY plan.version DESC LIMIT 1),'')='split' AS uses_funding_split "
@@ -1351,6 +1355,34 @@ def _enrich_bank_transactions(
                         (staff_id,),
                     )
                     open_rows = cursor.fetchall()
+                    if row.get("format_id") in {"sinopac", "legacy", "taishin"} and any(
+                        item.get("has_installments") for item in open_rows
+                    ):
+                        from infrastructure.mysql.staff_payout_repository import query_staff_funding_portions
+
+                        funding = "subsidy" if taishin_staff else "client"
+                        projected_rows = []
+                        for item in open_rows:
+                            if not item.get("has_installments"):
+                                projected_rows.append(item)
+                                continue
+                            portions = query_staff_funding_portions(
+                                cursor,
+                                item["obligation_identity"],
+                                settled_total=item.get("settled_total_ntd"),
+                                amount_total=item.get("full_amount_ntd"),
+                            )
+                            if not portions:
+                                projected_rows.append(item)
+                            elif any(p.remaining_ntd is None for p in portions):
+                                projected_rows.append({**item, "due_date": None})
+                            else:
+                                projected_rows.extend(
+                                    {**item, "due_date": p.due_date, "amount_due_ntd": p.remaining_ntd}
+                                    for p in portions
+                                    if p.funding_kind == funding and p.remaining_ntd > 0
+                                )
+                        open_rows = projected_rows
                     target_rows = open_rows
                     target_staff_id = staff_id
                     month_cases = {
@@ -1516,8 +1548,24 @@ def _enrich_bank_transactions(
                 if _is_same_month(row.get("transaction_date"), item.get("due_date"))
             ]
             amount = _integer_money(row)
-            singles = [item for item in month_rows if 0 <= int(item["amount_due_ntd"]) - amount <= 100]
-            grouped = len(month_rows) > 1 and 0 <= sum(int(item["amount_due_ntd"]) for item in month_rows) - amount <= 100
+
+            def amount_within_fee_limit(amount_due: int) -> bool:
+                return is_within_staff_payout_transfer_fee_limit(amount_due, amount)
+
+            singles = [item for item in month_rows if amount_within_fee_limit(int(item["amount_due_ntd"]))]
+            grouped = len(month_rows) > 1 and amount_within_fee_limit(sum(int(item["amount_due_ntd"]) for item in month_rows))
+            # A missing date need not force an extra selection for one otherwise
+            # unambiguous regular Sinopac payable. This does not authorize posting:
+            # the existing Staff Payables Preview still checks the row and fee.
+            unique_undated_staff = (
+                row.get("format_id") == "sinopac" and row.get("direction") == "outgoing"
+                and c_type in {"staff_payout", "staff_salary"} and target_staff_id is not None
+                and bool(row.get("transaction_date")) and amount > 0
+                and len(scoped_rows) == 1 and (len(target_rows) == 1 or paired_case or memo_suffixes)
+                and not scoped_rows[0].get("due_date")
+                and scoped_rows[0].get("uses_funding_split") == 0
+                and amount_within_fee_limit(int(scoped_rows[0]["amount_due_ntd"]))
+            )
             if (
                 row.get("format_id") in {"sinopac", "legacy"} and row.get("direction") == "outgoing"
                 and c_type in {"staff_payout", "staff_salary"} and staff_id is not None
@@ -1531,6 +1579,8 @@ def _enrich_bank_transactions(
                 exact = [item for item in scoped_rows if int(item["amount_due_ntd"]) == amount]
                 month_exact = [item for item in month_rows if int(item["amount_due_ntd"]) == amount]
                 selected = month_exact if len(month_exact) == 1 else exact if len(exact) == 1 and not month_rows else month_exact or month_rows
+            elif unique_undated_staff:
+                selected = scoped_rows
             elif len(month_rows) <= 1:
                 selected = month_rows
             else:

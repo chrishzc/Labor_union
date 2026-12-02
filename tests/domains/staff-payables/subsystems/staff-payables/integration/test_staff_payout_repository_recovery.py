@@ -37,6 +37,32 @@ from subsystems.staff_payables.payout_reconciliation import (
 )
 
 
+@pytest.mark.parametrize("rows,obligations,code", [
+    ([{"format_id": "legacy"}], [{}], "staff_subsidy_split_bank_source_unconfirmed"),
+    ([{"format_id": "sinopac"}, {"format_id": "taishin"}], [{}], "staff_subsidy_split_selection_invalid"),
+    ([{"format_id": "sinopac"}], [{}, {}], "staff_subsidy_split_selection_invalid"),
+])
+def test_subsidy_split_distinguishes_source_not_confirmed_from_invalid_selection(rows, obligations, code):
+    # Invalid facts must be diagnosed before a database read or mutation.
+    with pytest.raises(ValueError, match=f"^{code}$"):
+        MySqlStaffPayoutRepository(None)._prepare_subsidy_split(None, rows, obligations, (), False)
+
+
+def test_confirmed_subsidy_installments_fill_client_due_from_completion_only_when_root_undated():
+    from domains.payroll.installments import confirmed_subsidy_installments
+
+    completed_on = date(2026, 8, 20)
+    filled = confirmed_subsidy_installments(48000, 12000, None, completed_on)
+    assert [(portion.funding_kind, portion.amount, portion.due_date) for portion in filled] == [
+        ("client", 36000, date(2026, 9, 15)),
+        ("subsidy", 12000, date(2026, 10, 15)),
+    ]
+
+    preserved = confirmed_subsidy_installments(48000, 12000, date(2026, 9, 20), completed_on)
+    assert preserved[0].due_date == date(2026, 9, 20)
+    assert preserved[1].due_date == date(2026, 10, 15)
+
+
 class _Cursor:
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[object, ...]]] = []
@@ -95,6 +121,7 @@ def test_staff_payout_source_reason_is_specific_for_preview_and_fresh_apply(lock
 @pytest.mark.parametrize('paid,client_remaining,subsidy_remaining', [
     ((), 18000, 12000),
     (({'format_id': 'sinopac', 'settled_ntd': 18000},), 0, 12000),
+    (({'format_id': 'legacy', 'settled_ntd': 18000},), 0, 12000),
     (({'format_id': 'taishin', 'settled_ntd': 12000},), 18000, 0),
     (({'format_id': 'sinopac', 'settled_ntd': 18000}, {'format_id': 'taishin', 'settled_ntd': 12000}), 0, 0),
     (({'format_id': None, 'settled_ntd': 100},), None, None),

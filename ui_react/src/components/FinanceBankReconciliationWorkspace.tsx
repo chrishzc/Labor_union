@@ -190,7 +190,7 @@ export function SubsidyBankReview({ row, preview, job, outcome, submitted, busy,
   const pending = job.kind === 'loading' || outcome.kind === 'loading' || (submitted && outcome.kind !== 'ready');
   return <section className="bank-fact-card" aria-label="補助處理預檢">
     <h4>本次補助處理預檢</h4>
-    {(item.staff_subsidy_cases?.length ?? 0) > 1 && <fieldset disabled={busy || pending || completed}>
+    {(item.staff_subsidy_cases?.length ?? 0) > 1 && <fieldset className="finance-selection-fieldset" disabled={busy || pending || completed}>
       <legend>選擇同月補助案件</legend>
       {item.staff_subsidy_cases?.map(candidate => <button key={candidate.case_no} type="button"
         aria-pressed={item.selected_staff_subsidy_case === candidate.case_no}

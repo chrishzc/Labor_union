@@ -26,7 +26,8 @@ export class StaffPayoutRemediationError extends ApiError {
 }
 
 const PAYOUT_BLOCKER_MESSAGES: Readonly<Record<string, string>> = {
-  staff_subsidy_split_selection_invalid: '請一次選擇同一案件的一筆月嫂應付及一筆永豐出款，再確認補助方案一。',
+  staff_subsidy_split_selection_invalid: '補助方案一每次核對同一案件的一筆月嫂應付及一筆出款：客戶自備款用永豐，補助款用台新。',
+  staff_subsidy_split_bank_source_unconfirmed: '原銀行流水未能證明為永豐或台新，無法分別核銷客戶自備款與補助款。請查核原匯入來源；重選補助方案不會修正來源。',
   staff_subsidy_split_plan_conflict: '本案已有不同補助方案，請先回案件帳務確認原方案及已成立的收付款。',
   staff_subsidy_split_amount_missing: '本案正式補助金額尚未確認，不能由銀行差額推算；請先補齊補助金額來源。',
   staff_subsidy_split_amount_conflict: '本案月嫂總應付、補助額或既有分配互相矛盾，無法核銷自備款；免自備案件請核對台新補助款。',

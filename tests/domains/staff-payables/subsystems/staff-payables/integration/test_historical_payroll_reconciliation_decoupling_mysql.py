@@ -1050,6 +1050,7 @@ def test_star_case1_sync_bank_candidate_api_reconcile_and_readback_mysql(mysql_c
         "status": "open",
     }
 
+    after_sync = _snapshot_tables(mysql_connection, case_nos=(case_no,), staff_ids=(staff_id,), bank_row_ids=bank_ids)
     client = _bank_api_client(mysql_connection)
     response = client.get(
         "/api/v1/finance-import/bank-transactions",
@@ -1064,8 +1065,12 @@ def test_star_case1_sync_bank_candidate_api_reconcile_and_readback_mysql(mysql_c
     assert tx_view["reconciliation_target"] is not None
     assert tx_view["reconciliation_target"]["case_no"] == case_no
     assert tx_view["reconciliation_target"]["staff_id"] == staff_id
-    assert tx_view["reconciliation_target"]["requires_selection"] is True
-    assert obligation_identity in tx_view["reconciliation_target"]["obligation_identities"]
+    # This identifies one payable for the existing preview only. It does not
+    # establish the still-unknown subsidy scheme or post the outgoing receipt.
+    assert tx_view["reconciliation_target"]["requires_selection"] is False
+    assert tx_view["reconciliation_target"]["obligation_identities"] == [obligation_identity]
+    assert tx_view["status"] == "pending"
+    assert _snapshot_tables(mysql_connection, case_nos=(case_no,), staff_ids=(staff_id,), bank_row_ids=bank_ids) == after_sync
 
     payout_app = build_staff_payout_application(mysql_connection)
     selection = StaffPayoutSelection(
@@ -1077,6 +1082,7 @@ def test_star_case1_sync_bank_candidate_api_reconcile_and_readback_mysql(mysql_c
     assert preview.candidate.obligation_total.amount == 48000
     assert preview.candidate.bank_total.amount == 47985
     assert preview.candidate.transfer_fee.amount == 15
+    assert _snapshot_tables(mysql_connection, case_nos=(case_no,), staff_ids=(staff_id,), bank_row_ids=bank_ids) == after_sync
 
     receipt = payout_app.apply(
         StaffPayoutApplyRequest(

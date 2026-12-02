@@ -14,18 +14,41 @@ def query_subsidy_completion_date(cursor, case_no, *, for_update=False):
     return row["completed_on"] if row else None
 
 
-def establish_confirmed_subsidy_installments(cursor, identity, portions):
-    """Insert only a previewed, absent schedule under the caller's owner locks/UoW."""
+def is_unpaid_client_only_installment(cursor, identity, total, *, for_update=False):
+    cursor.execute(
+        "SELECT o.payout_history_exists, EXISTS(SELECT 1 FROM staff_payout_obligation_links l "
+        "WHERE l.obligation_identity=o.obligation_identity) has_payout "
+        "FROM staff_obligations o WHERE o.obligation_identity=%s "
+        "AND o.obligation_kind='service_pay' AND o.status='open'"
+        + (" FOR UPDATE" if for_update else ""), (identity,))
+    root = cursor.fetchone()
+    if not root or root['payout_history_exists'] or root['has_payout']:
+        return False
+    cursor.execute(
+        "SELECT funding_kind,amount_ntd FROM staff_obligation_installments WHERE obligation_identity=%s"
+        + (" FOR UPDATE" if for_update else ""), (identity,))
+    expected = {row['funding_kind']: int(row['amount_ntd']) for row in cursor.fetchall()}
+    return expected in ({'client': total}, {'client': total, 'subsidy': 0})
+
+
+def establish_confirmed_subsidy_installments(cursor, identity, portions, *, replace_unpaid_client_only=False):
+    """Apply the previewed split without changing paid or previously split funding."""
+    if replace_unpaid_client_only and not is_unpaid_client_only_installment(
+            cursor, identity, sum(p.amount for p in portions), for_update=True):
+        raise ValueError('staff_subsidy_split_schedule_changed')
     cursor.execute('SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments '
         'WHERE obligation_identity=%s FOR UPDATE', (identity,))
     existing = tuple(cursor.fetchall())
     expected = {(p.funding_kind, p.amount, p.due_date) for p in portions}
-    if existing:
+    if existing and not replace_unpaid_client_only:
         if {(r['funding_kind'], int(r['amount_ntd']), r['due_date']) for r in existing} != expected:
             raise ValueError('staff_subsidy_split_schedule_changed')
         return
-    cursor.executemany('INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) VALUES(%s,%s,%s,%s)',
-        tuple((identity, p.funding_kind, p.amount, p.due_date) for p in portions))
+    sql = ('INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) '
+           'VALUES(%s,%s,%s,%s)')
+    if replace_unpaid_client_only:
+        sql += ' ON DUPLICATE KEY UPDATE amount_ntd=VALUES(amount_ntd),due_date=VALUES(due_date)'
+    cursor.executemany(sql, tuple((identity, p.funding_kind, p.amount, p.due_date) for p in portions))
 
 
 def payment_date_projection(portions):
