@@ -949,6 +949,105 @@ def test_pending_rematch_resolves_across_batches_and_keeps_contested_targets_pen
 
 
 
+def test_pending_rematch_lets_scheme_one_banks_clear_only_their_own_segments():
+    from dataclasses import replace
+    from unittest.mock import MagicMock
+    from domains.finance_import.planning import SubsidyConfirmationPreflight, defer_overlapping_outgoing_payments
+    from shared_kernel.identities import ActorContext, IdempotencyKey
+    from subsystems.finance_import.import_workflow import (
+        FinanceDispatchOutcome, FinanceImportDispatchResult, FinanceImportWorkflow, PendingReconciliationRequest,
+    )
+
+    target = "staff-obligation:split-root"
+    client_row = CanonicalFinanceImportRow(
+        "finance-import-row:1", 0, MoneyNTD(35985), FinanceClassificationType.STAFF_PAYOUT,
+        FinanceImportDisposition.BUSINESS_PENDING, PreviewFingerprint("a" * 64),
+    )
+    subsidy_row = CanonicalFinanceImportRow(
+        "finance-import-row:2", 0, MoneyNTD(11985), FinanceClassificationType.STAFF_PAYOUT,
+        FinanceImportDisposition.BUSINESS_PENDING, PreviewFingerprint("b" * 64),
+    )
+    subsidy_preflight = SubsidyConfirmationPreflight(
+        "115000490", "split", 1, 12000, 48000, existing_confirmed_payable=True,
+    )
+    resolved = (
+        replace(client_row, disposition=FinanceImportDisposition.CREATE, target_identities=(target,)),
+        replace(subsidy_row, disposition=FinanceImportDisposition.CREATE, target_identities=(target,),
+                subsidy_preflight=subsidy_preflight),
+    )
+    assert defer_overlapping_outgoing_payments(resolved) == resolved
+    contested = defer_overlapping_outgoing_payments((resolved[0], replace(resolved[0], row_identity="finance-import-row:3")))
+    assert all(row.disposition is FinanceImportDisposition.BUSINESS_PENDING for row in contested)
+
+    repository = MagicMock()
+    repository.load_pending_batches.return_value = tuple(
+        (FinanceImportBatchFacts(f"finance-import-batch:{number}", 0, 1, 1, 0, "c" * 64, "v1", "v1", (row,)),
+         frozenset({row.row_identity}))
+        for number, row in enumerate((client_row, subsidy_row), 1)
+    )
+    posting = MagicMock()
+    posting.resolve.side_effect = lambda row: resolved[0] if row.row_identity == client_row.row_identity else resolved[1]
+    posting.post.side_effect = lambda row: FinanceImportDispatchResult(
+        row.row_identity, FinanceDispatchOutcome.RECONCILED, "formal-payment",
+    )
+    unit = MagicMock()
+    unit.__enter__.return_value = unit
+    receipt = FinanceImportWorkflow(repository, posting, lambda: unit).reconcile_pending(
+        PendingReconciliationRequest(IdempotencyKey("rematch:split-segments"), ActorContext("test"), CorrelationId("test")),
+    )
+    assert (receipt.checked_count, receipt.reconciled_count, receipt.pending_count) == (2, 2, 0)
+    assert [call.args[0].row_identity for call in posting.post.call_args_list] == [
+        client_row.row_identity, subsidy_row.row_identity,
+    ]
+    unit.commit.assert_called_once()
+
+
+def test_confirmed_split_segment_uses_owner_preview_only_for_already_split_plan(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+    from domains.payroll.installments import PayrollInstallment
+    import infrastructure.mysql.finance_import_owning_domain_composite as composite
+    from subsystems.staff_payables.payout_reconciliation import StaffSubsidySplit
+
+    candidate = CanonicalFinanceImportRow(
+        "finance-import-row:9", 0, MoneyNTD(35985), FinanceClassificationType.STAFF_PAYOUT,
+        FinanceImportDisposition.BUSINESS_PENDING, PreviewFingerprint("d" * 64),
+        target_identities=("staff:7",),
+    )
+    row = {"obligation_identity": "staff-obligation:split-root", "case_no": "115000490"}
+    installments = (
+        PayrollInstallment("client", 36000, date(2026, 9, 15)),
+        PayrollInstallment("subsidy", 12000, date(2026, 10, 15)),
+    )
+
+    class Workflow:
+        def __init__(self, *_args):
+            pass
+
+        def preview(self, selection, _correlation_id, *, for_update=False):
+            assert selection.confirm_subsidy_split is True
+            assert selection.obligation_identities == (row["obligation_identity"],)
+            return SimpleNamespace(subsidy_split=StaffSubsidySplit(
+                "115000490", row["obligation_identity"], 1, True, 48000, 12000, 36000, 12000, True, installments,
+            ))
+
+    monkeypatch.setattr(composite, "StaffPayoutReconciliationWorkflow", Workflow)
+    error, segment = composite._confirmed_split_segment(object(), candidate, row, "client")
+    assert error is None
+    assert segment["due_date"] == date(2026, 9, 15)
+    assert segment["amount_due_ntd"] == 36000
+
+    class UnconfirmedWorkflow(Workflow):
+        def preview(self, selection, _correlation_id, *, for_update=False):
+            return SimpleNamespace(subsidy_split=StaffSubsidySplit(
+                "115000490", row["obligation_identity"], 0, False, 48000, 12000, 36000, 12000, True, installments,
+            ))
+
+    monkeypatch.setattr(composite, "StaffPayoutReconciliationWorkflow", UnconfirmedWorkflow)
+    error, segment = composite._confirmed_split_segment(object(), candidate, row, "client")
+    assert (error, segment) == ("staff_installment_funding_unconfirmed", None)
+
+
 def test_pending_reconcile_syncs_payroll_without_any_pending_bank_batches():
     from unittest.mock import MagicMock
 

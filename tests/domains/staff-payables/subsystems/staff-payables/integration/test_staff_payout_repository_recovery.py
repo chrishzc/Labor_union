@@ -48,6 +48,21 @@ def test_subsidy_split_distinguishes_source_not_confirmed_from_invalid_selection
         MySqlStaffPayoutRepository(None)._prepare_subsidy_split(None, rows, obligations, (), False)
 
 
+def test_confirmed_subsidy_installments_fill_client_due_from_completion_only_when_root_undated():
+    from domains.payroll.installments import confirmed_subsidy_installments
+
+    completed_on = date(2026, 8, 20)
+    filled = confirmed_subsidy_installments(48000, 12000, None, completed_on)
+    assert [(portion.funding_kind, portion.amount, portion.due_date) for portion in filled] == [
+        ("client", 36000, date(2026, 9, 15)),
+        ("subsidy", 12000, date(2026, 10, 15)),
+    ]
+
+    preserved = confirmed_subsidy_installments(48000, 12000, date(2026, 9, 20), completed_on)
+    assert preserved[0].due_date == date(2026, 9, 20)
+    assert preserved[1].due_date == date(2026, 10, 15)
+
+
 class _Cursor:
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[object, ...]]] = []

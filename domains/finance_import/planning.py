@@ -230,29 +230,39 @@ def _is_exact_client_receipt(row):
             and len(row.target_identities) == 1)
 
 
+def outgoing_payment_overlap_key(row: CanonicalFinanceImportRow, target: str) -> tuple[FinanceClassificationType, str, str]:
+    segment = ""
+    if row.classification_type is FinanceClassificationType.STAFF_PAYOUT:
+        preflight = row.subsidy_preflight
+        segment = "subsidy" if preflight is not None and preflight.scheme == "split" else "client"
+    return (row.classification_type, target, segment)
+
+
 def defer_overlapping_outgoing_payments(
     rows: tuple[CanonicalFinanceImportRow, ...],
 ) -> tuple[CanonicalFinanceImportRow, ...]:
     # Each automatic payment fully settles its selected obligations, including
     # any transfer fee. Independent bank sources cannot both consume the same
     # remaining balance, even when their selected groups only partly overlap.
+    # Staff scheme-one segments are separate balances: the Sinopac client
+    # segment and Taishin subsidy segment of one root do not compete.
     reasons = {
         FinanceClassificationType.STAFF_PAYOUT: "staff_payout_amount_mismatch",
         FinanceClassificationType.CLIENT_REFUND: "outgoing_client_refund_amount_mismatch",
         FinanceClassificationType.CLIENT_SUBSIDY_RETURN: "outgoing_client_refund_amount_mismatch",
     }
-    target_counts: dict[tuple[FinanceClassificationType, str], int] = {}
+    target_counts: dict[tuple[FinanceClassificationType, str, str], int] = {}
     for row in rows:
         if row.disposition is FinanceImportDisposition.CREATE and row.classification_type in reasons:
             for target in row.target_identities:
-                key = (row.classification_type, target)
+                key = outgoing_payment_overlap_key(row, target)
                 target_counts[key] = target_counts.get(key, 0) + 1
     return tuple(
         replace(row, disposition=FinanceImportDisposition.BUSINESS_PENDING,
                 pending_reason=reasons[row.classification_type],
                 available_actions=("resolve_owning_domain_target",))
         if row.disposition is FinanceImportDisposition.CREATE and row.classification_type in reasons
-        and any(target_counts[(row.classification_type, target)] > 1 for target in row.target_identities)
+        and any(target_counts[outgoing_payment_overlap_key(row, target)] > 1 for target in row.target_identities)
         else row
         for row in rows
     )
@@ -567,4 +577,5 @@ __all__ = [
     "build_finance_import_plan",
     "defer_overlapping_client_receipts",
     "defer_overlapping_outgoing_payments",
+    "outgoing_payment_overlap_key",
 ]

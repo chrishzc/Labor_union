@@ -11,7 +11,7 @@ from typing import Callable, Protocol
 from domains.finance_import.planning import (
     CanonicalFinanceImportRow, ClientReceiptReviewDiagnostic, FinanceClassificationType, FinanceImportBatchFacts, FinanceImportDisposition, FinanceImportPlan,
     build_finance_import_plan, defer_conflicting_subsidy_schemes, defer_overlapping_client_receipts,
-    defer_overlapping_outgoing_payments, finance_import_batch_blocking_codes,
+    defer_overlapping_outgoing_payments, finance_import_batch_blocking_codes, outgoing_payment_overlap_key,
 )
 from domains.finance_import.transaction_classifier import TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON
 from shared_kernel.errors import ErrorCategory, TypedError
@@ -160,7 +160,7 @@ class FinanceImportWorkflow:
                 ))
             plans = tuple(self._pending_plan(facts, ids) for facts, ids in batches)
             targets = Counter(
-                target
+                outgoing_payment_overlap_key(row, target)
                 for plan in plans if plan.apply_allowed
                 for row in plan.dispatchable_rows
                 for target in row.target_identities
@@ -186,7 +186,7 @@ class FinanceImportWorkflow:
                                  or TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON in row.evidence)))
                     and row.target_identities
                     and row.row_identity not in conflicting_subsidy_rows
-                    and all(targets[target] == 1 for target in row.target_identities)
+                    and all(targets[outgoing_payment_overlap_key(row, target)] == 1 for target in row.target_identities)
                 )
                 if not rows:
                     continue
