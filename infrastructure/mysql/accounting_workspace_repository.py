@@ -353,6 +353,15 @@ def query_subsidy_payable_handoff(
         and total is not None and customer_paid is not None and customer_paid > total
         and case.customer_amount_ntd in (None, total)
     )
+    corrected_split_self_pay = None
+    if (not bank_candidate and proposed_scheme == 'split' and not case.full_subsidy
+            and evidence is not None and not evidence.ambiguous and total is not None
+            and case.subsidy_ntd is not None and 0 < case.subsidy_ntd < total
+            and case.customer_amount_ntd == total and customer_paid is not None
+            and total - case.subsidy_ntd < customer_paid < total
+            and status in {'訂單完成', '歷史訂單－服務完成', '歷史訂單－帳務完成'}
+            and _has_current_shortened_service_receipt(connection, case_no)):
+        corrected_split_self_pay = total - case.subsidy_ntd
     proof = _load_existing_advance_correction(connection, case_no) if candidate_has_correction else (0, None, None, None, None)
     return decide_subsidy_handoff(SubsidyHandoffFacts(
         proposed_scheme if proposed_scheme is not None else case.scheme if case.scheme in {"split", "advance", "direct"} and not case.full_subsidy else None,
@@ -365,7 +374,27 @@ def query_subsidy_payable_handoff(
         funding_conflict,
         'bank' if proposed_scheme is not None else case.subsidy_plan.confirmation_source if case.subsidy_plan else None,
         bank_candidate, bool(case.arrangement and case.arrangement.direct_confirmed),
-        saved_advance, *proof, bool(evidence is not None and evidence.ambiguous)))
+        saved_advance, *proof, bool(evidence is not None and evidence.ambiguous),
+        corrected_split_self_pay))
+
+
+def _has_current_shortened_service_receipt(connection, case_no):
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT e.before_terms,e.after_terms,o.service_days FROM order_terms_apply_receipts r "
+            "JOIN order_terms_change_events e ON e.id=r.order_terms_event_id AND e.case_no=r.case_no "
+            "JOIN orders o ON o.case_no=r.case_no "
+            "WHERE r.case_no=%s ORDER BY r.id DESC LIMIT 1", (case_no,))
+        row = cursor.fetchone()
+    if not row:
+        return False
+    before, after = (json.loads(value) if isinstance(value, str) else value
+                     for value in (row['before_terms'], row['after_terms']))
+    return (
+        isinstance(before.get('service_days'), int)
+        and isinstance(after.get('service_days'), int)
+        and before['service_days'] > after['service_days'] == row['service_days']
+    )
 
 
 def _load_existing_advance_correction(connection, case_no):

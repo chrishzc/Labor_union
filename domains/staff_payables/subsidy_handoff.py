@@ -29,6 +29,7 @@ class SubsidyHandoffFacts:
     open_subsidy_return_paid_ntd: int | None = None
     correction_refund_ntd: int | None = None
     customer_evidence_ambiguous: bool = False
+    corrected_split_self_pay_ntd: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +82,7 @@ def decide_subsidy_handoff(facts: SubsidyHandoffFacts) -> SubsidyPayableHandoff:
             staff_reason = '補助轉交月嫂與既有客戶補助退款矛盾，保留原款項並待確認。'
         elif (facts.bank_candidate and (facts.customer_paid_ntd or 0) > facts.total_ntd) or (
             not facts.bank_candidate and facts.customer_amount_ntd != facts.total_ntd - facts.subsidy_ntd
+            and facts.corrected_split_self_pay_ntd != facts.total_ntd - facts.subsidy_ntd
         ):
             staff_reason = '客戶期款或實收款金額與分別入款安排不符，請由原帳務流程核對。'
         elif facts.staff_paid_ntd is not None and facts.staff_paid_ntd >= facts.total_ntd:
