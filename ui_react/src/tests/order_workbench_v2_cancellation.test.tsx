@@ -6,7 +6,9 @@ import type { OrderCancellationQuery, OrderCancellationReceipt, ServiceDay } fro
 import { orderMutationFlowStore } from '../adapters/orders/order_mutation_flow_store';
 
 const mocks = vi.hoisted(() => ({ query: vi.fn(), preview: vi.fn(), apply: vi.fn(), receipt: vi.fn() }));
+const receiptMocks = vi.hoisted(() => ({ query: vi.fn() }));
 vi.mock('../api/orders/order_cancellation_client', () => ({ orderCancellationClient: mocks }));
+vi.mock('../api/client_finance/client_receipt_query_client', () => ({ clientReceiptQueryClient: receiptMocks }));
 const CASE = 'CASE-BETA-CANCEL';
 const fingerprint = 'c'.repeat(64);
 let facts: OrderCancellationQuery;
@@ -390,5 +392,18 @@ describe('Beta 取消與歷史取消服務補登', () => {
     await act(async () => { finish(query()); });
     expect(mocks.preview).not.toHaveBeenCalled();
     expect(mocks.apply).not.toHaveBeenCalled();
+  });
+
+  it('有待核銷客戶入款時顯示非阻斷提醒，仍可正常預覽與取消', async () => {
+    receiptMocks.query.mockResolvedValueOnce({
+      case_no: CASE,
+      account_version: 1,
+      bank_facts: [{ finance_import_row_id: 216, amount_ntd: 12000, transaction_date: '2026-06-12', dedup_fingerprint: 'a'.repeat(64) }],
+      obligations: [],
+    });
+    render(<OrderCancellationPanel caseNo={CASE} />);
+    expect(await screen.findByText(/提醒：本案尚有 1 筆（合計 NT\$ 12,000）待核銷的客戶入款/)).toBeInTheDocument();
+    await apply();
+    expect(mocks.apply).toHaveBeenCalledTimes(1);
   });
 });

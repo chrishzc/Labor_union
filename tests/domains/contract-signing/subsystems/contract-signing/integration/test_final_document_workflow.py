@@ -668,8 +668,10 @@ def test_any_member_staging_change_invalidates_whole_confirmed_preview():
     assert repository.writes == controlled.applies == orders.applies == []
     assert uows.instances[0].commits == 0
 
-@pytest.mark.parametrize("segments", [(), ({"segment_id": 71, "staff_id": 9},)])
-def test_signed_archive_requires_only_the_existing_case_and_selected_pdf_files(segments):
+@pytest.mark.parametrize(("segments", "rematch_event_id"), [
+    ((), None), (({"segment_id": 71, "staff_id": 9},), None), ((), 41),
+])
+def test_signed_archive_requires_only_the_existing_case_and_selected_pdf_files(segments, rematch_event_id):
     events = []
     saved = {}
 
@@ -682,6 +684,8 @@ def test_signed_archive_requires_only_the_existing_case_and_selected_pdf_files(s
 
     repository = SimpleNamespace(
         signed_archive_segments=lambda _case, **_: segments,
+        signed_archive_rematch_event_id=lambda _case, **_: rematch_event_id,
+        signed_archive_was_superseded=lambda _case, _key, **_: False,
         signed_archive=find_archive,
         lock_case=lambda _case: True,
         save_signed_archive=save_archive,
@@ -706,6 +710,8 @@ def test_signed_archive_requires_only_the_existing_case_and_selected_pdf_files(s
     )
     options = dict(actor=ActorContext("admin:1"), idempotency_key=IdempotencyKey("archive-1"),
                    correlation_id=CorrelationId("archive-1"))
+    if rematch_event_id is not None:
+        options["expected_rematch_event_id"] = rematch_event_id
     if segments:
         with pytest.raises(FinalDocumentWorkflowError, match="documents_incomplete"):
             workflow.archive_signed_files("CASE-001", files[:1], **options)
@@ -717,17 +723,61 @@ def test_signed_archive_requires_only_the_existing_case_and_selected_pdf_files(s
     assert [upload.content for upload in uploads] == [pdf] * len(files)
     assert events[-3:] == ["file:apply", "orders:complete", "archive:receipt"]
     assert units.instances[0].commits == 1
-    assert workflow.signed_archive_status("CASE-001")["files"] == result["files"]
+    status = workflow.signed_archive_status("CASE-001")
+    assert status["files"] == result["files"]
+    assert status.get("rematch_event_id") == rematch_event_id
+    assert ("rematch_event_id" in status) is (rematch_event_id is not None)
     assert workflow.archive_signed_files("CASE-001", files, **options) == result
     assert len(uploads) == len(files)
     with pytest.raises(FinalDocumentWorkflowError, match="idempotency_conflict"):
         workflow.archive_signed_files("CASE-001", (("client", "different.pdf", pdf),), **options)
 
 
+@pytest.mark.parametrize(("expected", "before_staging", "locked", "staged"), [
+    (None, 42, 42, False), (41, 42, 42, False), (41, 41, 42, True),
+])
+def test_client_only_archive_rejects_superseded_rematch_generation(expected, before_staging, locked, staged):
+    events = []
+    stages = []
+    repository = SimpleNamespace(
+        signed_archive_segments=lambda _case, **_: (),
+        signed_archive_rematch_event_id=lambda _case, *, for_update=False: locked if for_update else before_staging,
+        signed_archive_was_superseded=lambda _case, _key, **_: False,
+        signed_archive=lambda _case, *_args, **_kwargs: None,
+        lock_case=lambda _case: events.append("orders:locked") or True,
+        save_signed_archive=lambda *_args: pytest.fail("stale archive wrote a receipt"),
+    )
+    controlled = FakeControlledFiles(events)
+    controlled.stage = lambda command: stages.append(command) or SimpleNamespace(staging_id="cfs_" + "0" * 32)
+    units = FakeUowFactory()
+    workflow = FinalSignedContractWorkflow(
+        repository, controlled, None, None, units, SimpleNamespace(today=lambda: NOW.date()), None,
+        archive_orders=SimpleNamespace(record_archived_completion=lambda *_args, **_kwargs: pytest.fail("stale archive marked complete")),
+    )
+
+    with pytest.raises(FinalDocumentWorkflowError, match="signed_archive_rematch_stale"):
+        workflow.archive_signed_files(
+            "CASE-001", (("client", "customer.pdf", b"%PDF-1.4"),),
+            actor=ActorContext("admin:1"), idempotency_key=IdempotencyKey("archive-stale"),
+            correlation_id=CorrelationId("archive-stale"), expected_rematch_event_id=expected,
+        )
+
+    assert bool(stages) is staged
+    assert controlled.applies == []
+    if staged:
+        assert events[-1] == "orders:locked"
+        assert units.instances[0].commits == 0
+        assert units.instances[0].rollbacks == 1
+    else:
+        assert units.instances == []
+
+
 def test_archive_storage_failure_rolls_back_without_recording_completion():
     events = []
     repository = SimpleNamespace(
         signed_archive_segments=lambda _case, **_: (),
+        signed_archive_rematch_event_id=lambda _case, **_: None,
+        signed_archive_was_superseded=lambda _case, _key, **_: False,
         signed_archive=lambda _case, *_args, **_kwargs: None,
         lock_case=lambda _case: True,
         save_signed_archive=lambda *_args: pytest.fail("failed archive wrote a receipt"),
@@ -759,6 +809,7 @@ def test_signed_archive_result_reads_only_the_case_and_original_receipt():
     expected_key = "signed-archive:" + hashlib.sha256(key.value.encode()).hexdigest()
     members = [{"target": "client", "filename": "original.pdf", "file_id": "cf_" + "a" * 32}]
     receipts = {("CASE-001", expected_key): ("saved-command-fingerprint", {"files": members})}
+    superseded = set()
     reads = []
 
     def signed_archive(case_no, receipt_key, *, for_update=False):
@@ -768,11 +819,13 @@ def test_signed_archive_result_reads_only_the_case_and_original_receipt():
 
     repository = SimpleNamespace(
         signed_archive_segments=lambda case_no: None if case_no == "MISSING-CASE" else (),
+        signed_archive_was_superseded=lambda case_no, key, **_: (case_no, key) in superseded,
         signed_archive=signed_archive,
     )
     workflow = FinalSignedContractWorkflow(
         repository, None, None, None,
         lambda: pytest.fail("signed archive query opened a unit of work"), None, None,
+        archive_orders=SimpleNamespace(),
     )
     committed = workflow.signed_archive_result("CASE-001", key)
     assert isinstance(committed, SignedArchiveCommitted)
@@ -792,3 +845,15 @@ def test_signed_archive_result_reads_only_the_case_and_original_receipt():
     receipts[("CASE-001", expected_key)] = ("saved-command-fingerprint", {"files": []})
     with pytest.raises(RuntimeError, match="signed_archive_receipt_invalid"):
         workflow.signed_archive_result("CASE-001", key)
+    receipts.pop(("CASE-001", expected_key))
+    superseded.add(("CASE-001", expected_key))
+    with pytest.raises(FinalDocumentWorkflowError, match="signed_archive_superseded") as gone:
+        workflow.signed_archive_result("CASE-001", key)
+    assert gone.value.retryable is False
+    assert workflow.signed_archive_result("CASE-002", key) == SignedArchiveUnresolved("CASE-002", key.value)
+    with pytest.raises(FinalDocumentWorkflowError, match="signed_archive_superseded"):
+        workflow.archive_signed_files(
+            "CASE-001", (("client", "customer.pdf", b"%PDF-1.4"),),
+            actor=ActorContext("admin:1"), idempotency_key=key,
+            correlation_id=CorrelationId("archive-1"),
+        )

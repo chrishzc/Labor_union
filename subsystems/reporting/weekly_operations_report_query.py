@@ -104,6 +104,7 @@ class SubsidyFact:
     reconciliation_status: str = "結案"
     notes: str = ""
     staff_union_no: str | None = None
+    district: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,6 +225,7 @@ class WeeklySubsidyRow:
     reconciliation_status: str = "結案"
     notes: str = ""
     staff_union_no: str | None = None
+    district: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -681,6 +683,7 @@ class WeeklyOperationsReportQuery:
                     claim_period_label=fact.claim_period_label or "",
                     reconciliation_status=fact.reconciliation_status or "結案",
                     notes=fact.notes or "",
+                    district=fact.district,
                 )
                 for fact in facts
             ),

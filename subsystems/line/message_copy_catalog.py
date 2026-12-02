@@ -100,7 +100,6 @@ def _card_defaults():
     from subsystems.line.order_group_application import group_invitation_payload
     from subsystems.line.service_start_messages import (
         confirm_start_date_card,
-        group_guidelines_card,
         group_helper_menu_card,
         mutual_postponement_card,
         substitute_inquiry,
@@ -109,7 +108,6 @@ def _card_defaults():
               "helper-menu-card": group_helper_menu_card("{case_no}", "{staff_name}"),
               "helper-confirm-start-card": confirm_start_date_card("{case_no}", "{staff_name}", "{start_date}", "{end_date}"),
               "helper-postponement-card": mutual_postponement_card("{case_no}", "{staff_name}", "{leave_start_date}", "{leave_end_date}"),
-              "helper-guidelines-card": group_guidelines_card(),
               "service-start-inquiry": substitute_inquiry("{case_no}", "", "", "not-a-token", service_dates=["{service_dates}"])}
     result["service-start-inquiry"]["contents"]["body"]["contents"][1]["text"] = "案件：{case_no}\n{service_period}"
     for role, label in (("customer", "媽媽"), ("staff", "月嫂")):
@@ -220,32 +218,6 @@ def default_copy_templates():
             for field in fields:
                 if field["id"] in field_labels:
                     field["label"], field["kind"] = field_labels[field["id"]]
-        elif key == "helper-guidelines-card":
-            field_labels = {
-                "altText": ("訊息摘要", "summary"),
-                "contents/header/contents/0/contents/0/contents/0/text": ("標籤徽章", "label"),
-                "contents/header/contents/1/text": ("卡片主標題", "title"),
-                "contents/header/contents/2/text": ("副標題說明", "body"),
-                "contents/body/contents/0/contents/0/text": ("重要提醒區塊標題", "label"),
-                "contents/body/contents/0/contents/1/text": ("提醒重點 1", "body"),
-                "contents/body/contents/0/contents/2/text": ("提醒重點 2", "body"),
-                "contents/body/contents/0/contents/3/text": ("提醒重點 3", "body"),
-                "contents/body/contents/1/text": ("常見問題區塊標題", "label"),
-                "contents/body/contents/2/contents/0/contents/0/text": ("問題 1 題目", "body"),
-                "contents/body/contents/2/contents/0/action/label": ("問題 1 按鈕名稱", "button"),
-                "contents/body/contents/2/contents/1/contents/0/text": ("問題 2 題目", "body"),
-                "contents/body/contents/2/contents/1/action/label": ("問題 2 按鈕名稱", "button"),
-                "contents/body/contents/2/contents/2/contents/0/text": ("問題 3 題目", "body"),
-                "contents/body/contents/2/contents/2/action/label": ("問題 3 按鈕名稱", "button"),
-            }
-            custom_fields = []
-            for f in fields:
-                if f["id"] in field_labels:
-                    lbl, knd = field_labels[f["id"]]
-                    f["label"] = lbl
-                    f["kind"] = knd
-                    custom_fields.append(f)
-            fields = custom_fields
         content = json.dumps({field["id"]: field["content"] for field in fields}, ensure_ascii=False)
         template = _template(copy_template_id(key), key, content)
         if key.startswith('card-') and 'case_no' not in {v['name'] for v in template['variables']}:
@@ -266,12 +238,20 @@ def _template(identifier, name, content):
 
 def effective_copy_definition(definition):
     from subsystems.line.service_start_day import PAYMENT_COPY_VARIABLES
+    from subsystems.line.service_start_messages import SATISFACTION_SURVEY_FIELDS, SATISFACTION_SURVEY_INTRO
 
     result = deepcopy(definition)
     defaults_by_key = default_copy_templates()
     first_reminder = defaults_by_key['payment-first-reminder']
+    survey = defaults_by_key['helper-satisfaction-survey']
     specs = {t["id"]: t for t in defaults_by_key.values() if t.get("copy_fields")}
     for template in result.get("templates", []):
+        if template["id"] == survey["id"] and isinstance(template["content"], str):
+            content = template["content"]
+            template["content"] = survey["content"] if content == SATISFACTION_SURVEY_INTRO else content.replace(
+                "市府登記案號及您的 Mail 帳號（已在群組記事簿內）", SATISFACTION_SURVEY_FIELDS,
+            )
+            template["variables"] = deepcopy(survey["variables"])
         if template['id'] == first_reminder['id']:
             content = template['content']
             try:

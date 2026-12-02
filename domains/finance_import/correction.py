@@ -136,6 +136,7 @@ class ServiceEndReceiptQuote:
     new_refund_ntd: int
     allocations: tuple[CorrectionAllocation, ...]
     fingerprint: PreviewFingerprint
+    original_deposit_ntd: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -46,6 +46,7 @@ from domains.case_import.beclass_correction import BECLASS_CORRECTION_FIELDS, Be
 from domains.case_import.beclass_correction import VALID_MULTI_BIRTH_COUNTS
 from domains.clients.profile import (
     ClientProfileValidationError,
+    VALID_CITIZEN_DISTRICTS,
     VALID_DELIVERY_TYPES,
     VALID_GENDERS,
     VALID_RESIDENCE_TYPES,
@@ -102,6 +103,7 @@ router.include_router(_case_deletion_router)
 _FIELD_OPTIONS = {
     "client_profile": {
         "gender": ("女", "男"),
+        "district": ("東區", "北區", "香山"),
         "residence_type": ("電梯大樓", "公寓", "透天", "其他"),
         "delivery_type": ("自然產", "剖腹產", "未定"),
     },
@@ -110,6 +112,7 @@ _FIELD_OPTIONS = {
     },
 }
 assert set(_FIELD_OPTIONS["client_profile"]["gender"]) == VALID_GENDERS
+assert set(_FIELD_OPTIONS["client_profile"]["district"]) == VALID_CITIZEN_DISTRICTS
 assert set(_FIELD_OPTIONS["client_profile"]["residence_type"]) == VALID_RESIDENCE_TYPES
 assert set(_FIELD_OPTIONS["client_profile"]["delivery_type"]) == VALID_DELIVERY_TYPES
 assert set(_FIELD_OPTIONS["client_beclass"]["multi_birth_count"]) == VALID_MULTI_BIRTH_COUNTS
@@ -331,6 +334,13 @@ def get_client_registry(
         if full_account or detail.beclass.values and detail.beclass.values.get("id_number"):
             response.headers["Cache-Control"] = "no-store"
         client_capabilities = _field_capabilities(detail.client.values, "client_profile", True)
+        if str(detail.client.values.get("identity_status") or "").strip() == "非市民":
+            client_capabilities["district"] = {
+                "owner": "client_profile",
+                "editable": False,
+                "reason": "non_citizen_not_applicable",
+                "options": _FIELD_OPTIONS["client_profile"]["district"],
+            }
         if detail.identity_change_available and has_required_capability(principal, "data_browser.write"):
             client_capabilities["identity_status"] = {
                 "owner": "client_profile", "editable": True, "reason": None, "options": ["一般市民"],

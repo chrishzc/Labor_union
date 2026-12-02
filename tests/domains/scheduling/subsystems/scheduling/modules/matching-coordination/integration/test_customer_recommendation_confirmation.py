@@ -212,7 +212,8 @@ def test_customer_confirmation_http_preview_and_send_share_blocker(monkeypatch, 
     if scenario != "date_mismatch":
         occupied_time = ServiceTimeTerms(time(11), time(15), 0) if scenario == "occupancy" else None
         schedule_rows.append({
-            "assignment_id": 9, "staff_id": 30, "work_date": day, "service_time": occupied_time,
+            "assignment_id": 9, "staff_id": 30, "work_date": day,
+            "service_time": occupied_time, "source_confirmed": True,
         })
     facts = SimpleNamespace(load_case_facts=lambda _: {
         "order": {"case_no": plan.case_no, "status": "洽談中", "start_date": day, "end_date": day,

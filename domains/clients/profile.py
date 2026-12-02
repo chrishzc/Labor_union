@@ -8,12 +8,33 @@ from typing import Mapping
 
 
 CLIENT_PROFILE_FIELDS = (
-    "name", "gender", "phone", "email", "city", "address",
+    "name", "gender", "phone", "email", "city", "district", "address",
     "residence_type", "delivery_type", "notes", "due_month", "reject_reason", "service_type",
     "admin_notes",
     "identity_status",
 )
 CLIENT_PROFILE_FIELD_SET = frozenset(CLIENT_PROFILE_FIELDS)
+VALID_CITIZEN_DISTRICTS = frozenset({"東區", "北區", "香山"})
+_HSINCHU_DISTRICT_MARKERS = (
+    ("東區", "東區"),
+    ("北區", "北區"),
+    ("香山區", "香山"),
+    ("香山", "香山"),
+)
+
+
+def derive_citizen_district(city: object, address: object, *, identity_status: object = None) -> str | None:
+    """Derive Hsinchu citizen district (東區/北區/香山) or None when unknown/non-citizen."""
+    if identity_status is not None and str(identity_status).strip() == "非市民":
+        return None
+    city_text = str(city or "").strip()
+    address_text = str(address or "").strip()
+    combined = f"{city_text}{address_text}"
+    if "新竹市" in combined or city_text in {"東區", "北區", "香山", "香山區"}:
+        for marker, label in _HSINCHU_DISTRICT_MARKERS:
+            if marker in combined:
+                return label
+    return None
 RECLASSIFIABLE_CLIENT_IDENTITIES = frozenset({"補助市民", "原住民"})
 _SERVICE_STARTED_STATES = frozenset({
     "服務中", "訂單完成", "歷史訂單－服務中", "歷史訂單－服務完成", "歷史訂單－帳務完成",
@@ -61,17 +82,17 @@ def validate_changes(changes: Mapping[str, object]) -> dict[str, str]:
     for field, value in changes.items():
         if field not in CLIENT_PROFILE_FIELD_SET:
             raise ClientProfileValidationError("profile_field_not_allowed", str(field))
-        if field == "admin_notes" and value is None:
+        if field in {"admin_notes", "notes", "district"} and value is None:
             value = ""
         if not isinstance(value, str):
             raise ClientProfileValidationError("profile_value_must_be_text", field)
         value = value.strip()
         if field == "phone":
             value = normalize_client_phone(value)
-        if not value and field != "admin_notes":
+        if not value and field not in {"admin_notes", "notes", "district"}:
             raise ClientProfileValidationError("profile_value_cannot_be_empty", field)
         maximum = {
-            "name": 100, "phone": 10, "email": 100, "city": 20, "address": 255,
+            "name": 100, "phone": 10, "email": 100, "city": 20, "district": 20, "address": 255,
             "notes": 1000, "gender": 2,
             "residence_type": 10, "delivery_type": 10,
             "due_month": 10, "reject_reason": 500, "service_type": 100, "admin_notes": 2000,
@@ -79,6 +100,8 @@ def validate_changes(changes: Mapping[str, object]) -> dict[str, str]:
         }[field]
         if len(value) > maximum:
             raise ClientProfileValidationError("profile_value_too_long", field)
+        if field == "district" and value and value not in VALID_CITIZEN_DISTRICTS:
+            raise ClientProfileValidationError("profile_district_invalid", field)
         if field == "identity_status" and value != "一般市民":
             raise ClientProfileValidationError("profile_identity_status_invalid", field)
         if field == "gender" and value not in VALID_GENDERS:

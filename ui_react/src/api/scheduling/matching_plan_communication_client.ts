@@ -97,6 +97,14 @@ const CustomerConfirmationPreviewSchema = z.strictObject({
   weekly_service_row_count: z.number().int().nonnegative(),
   service_period_start: IsoDateSchema.nullable().optional(),
   service_period_end: IsoDateSchema.nullable().optional(),
+  estimated_installments: z.strictObject({
+    deposit_amount_ntd: z.number().int().nonnegative(),
+    first_payment_amount_ntd: z.number().int().nonnegative(),
+    second_payment_amount_ntd: z.number().int().nonnegative(),
+    floor_fee_ntd: z.number().int().nonnegative(),
+    total_amount_ntd: z.number().int().nonnegative(),
+  }).nullable().optional(),
+  special_leave_reminders: z.array(z.string().min(1).max(200)).max(366).optional().default([]),
   order_information_1: z.array(CustomerConfirmationInformationSchema),
   order_information_2: z.array(CustomerConfirmationInformationSchema),
   weekly_service_rows: z.array(z.strictObject({
@@ -105,6 +113,7 @@ const CustomerConfirmationPreviewSchema = z.strictObject({
     week_start_date: IsoDateSchema, week_end_date: IsoDateSchema,
     service_hours_per_day: z.number().positive().max(24).multipleOf(0.5),
     weekly_work_days: z.number().int().min(0).max(7), weekly_hours: z.number().nonnegative().multipleOf(0.5),
+    special_leave_text: z.string().max(1000).optional().default(''),
   })),
   caregiver_web_profiles: z.array(z.strictObject({
     staff_id: z.number().int().positive(),

@@ -703,3 +703,59 @@ def test_historical_day_count_stale_preview_when_client_obligation_changes(scena
         ))
     assert stale.value.error.code == 'historical_actual_service_days_candidate_stale'
     assert workflow.query(case_no).historical_day_revision == preview.facts.historical_day_revision
+
+
+def test_historical_partial_payment_overpayment_creates_and_adjusts_general_pending_refund(scenarios):
+    connection, _ = scenarios
+    case_no = '115990026'
+    case, _ = _create_two_stage_historical_case(connection, case_no, paid_first=10000)
+    workflow = HistoricalServiceAccountingWorkflow(
+        MySqlHistoricalServiceAccountingRepository(connection), lambda: MySqlUnitOfWork(connection),
+    )
+
+    # First correction: 30 days (18,000) -> 24 days (14,400: deposit 6,000 + first 8,400).
+    # First stage had 10,000 cash paid -> 1,600 general pending refund created, no auto-disbursement.
+    intent_24 = ConfirmHistoricalServiceDaysIntent(
+        case_no, (HistoricalActualServiceDaysInput(f'assignment:{case.assignment_id}', case.staff_id, 24),),
+    )
+    preview_24 = workflow.preview(intent_24)
+    workflow.apply(ApplyHistoricalServiceAccounting(
+        intent_24, preview_24.facts.lifecycle_version, preview_24.facts.historical_day_revision,
+        preview_24.facts.client_finance_version, preview_24.facts.payroll_version, preview_24.fingerprint,
+        IdempotencyKey('115990026-24d'), ActorContext('synthetic'), '部分付款後調降為24天',
+        CorrelationId('115990026-24d'),
+    ))
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT obligation_type,direction,amount_due_ntd,status "
+            "FROM client_obligations WHERE case_no=%s ORDER BY obligation_identity",
+            (case_no,),
+        )
+        rows = cursor.fetchall()
+        cursor.execute("SELECT COUNT(*) AS cnt FROM client_ledger_entries WHERE case_no=%s AND entry_type='refund'", (case_no,))
+        disbursed_refunds = int(cursor.fetchone()['cnt'])
+    open_refunds = [r for r in rows if r['obligation_type'] == 'refund' and r['status'] == 'open']
+    assert len(open_refunds) == 1
+    assert open_refunds[0]['direction'] == 'payable_to_client'
+    assert int(open_refunds[0]['amount_due_ntd']) == 1600
+    assert disbursed_refunds == 0
+
+    # Second correction: 24 days -> 26 days (first stage rises 8,400 -> 9,600) shrinks open pending refund to 400.
+    intent_26 = ConfirmHistoricalServiceDaysIntent(
+        case_no, (HistoricalActualServiceDaysInput(f'assignment:{case.assignment_id}', case.staff_id, 26),),
+    )
+    preview_26 = workflow.preview(intent_26)
+    workflow.apply(ApplyHistoricalServiceAccounting(
+        intent_26, preview_26.facts.lifecycle_version, preview_26.facts.historical_day_revision,
+        preview_26.facts.client_finance_version, preview_26.facts.payroll_version, preview_26.fingerprint,
+        IdempotencyKey('115990026-26d'), ActorContext('synthetic'), '補正調回26天縮減待退款',
+        CorrelationId('115990026-26d'),
+    ))
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT SUM(amount_due_ntd) AS total_refund FROM client_obligations "
+            "WHERE case_no=%s AND obligation_type='refund' AND status='open'",
+            (case_no,),
+        )
+        total_refund = int(cursor.fetchone()['total_refund'] or 0)
+    assert total_refund == 400

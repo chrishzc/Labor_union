@@ -38,6 +38,7 @@ const candidateSchema = z.strictObject({
   service_end_receipt: z.strictObject({
     case_no: z.string().min(1), service_due_ntd: z.number().int().nonnegative(), fee_ntd: z.number().int().nonnegative(),
     pending_refund_ntd: z.number().int().nonnegative(), new_refund_ntd: z.number().int().nonnegative(),
+    original_deposit_ntd: z.number().int().nonnegative().nullish(),
   }).nullish(),
   refund_summary: z.strictObject({ transfer_fee_ntd: z.number().int().min(0).max(100), remaining_ntd: z.number().int().nonnegative() }).nullish(),
 });

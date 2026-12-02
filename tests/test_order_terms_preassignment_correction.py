@@ -1104,3 +1104,49 @@ def test_locked_cooking_only_preserves_completed_service(known, value):
     assert preview.planned_end_date == facts.planned_end_date
     with pytest.raises(ValueError, match='service_data_locked'):
         workflow.preview(facts.order.case_no, replace(proposed, service_days=99))
+
+
+def test_existing_schedule_service_days_only_saves_with_hint_without_touching_fine_estimate():
+    facts = _assigned_facts()
+    repository = _AssignedPersistenceRepository(facts)
+    workflow = terms_workflow.OrderTermsWorkflow(repository, object(), _Clock())
+    proposed = replace(facts.order.terms, service_days=3)
+
+    preview = workflow.preview(facts.order.case_no, proposed)
+
+    assert preview.scheduling_replacement_required is False
+    assert preview.client_finance_impact is None
+    assert preview.payroll_impact is None
+    assert preview.planned_end_date == facts.planned_end_date
+    assert "schedule_recheck_recommended" in preview.lifecycle_impact.alert_codes
+
+    request = terms_workflow.OrderTermsApplyRequest(
+        facts.order.case_no, proposed, ExpectedVersion(preview.order_version),
+        ExpectedVersion(preview.scheduling_version), ExpectedVersion(preview.client_finance_version),
+        ExpectedVersion(preview.payroll_version), preview.fingerprint,
+        IdempotencyKey("days-only-hint"), ActorContext("admin"), "縮短約定天數待核對班表",
+        CorrelationId("days-only-hint"),
+    )
+    receipt = workflow.apply_in_current_uow(request)
+    assert receipt.scheduling_version == facts.scheduling.aggregate_version
+    assert "scheduling_generation" not in repository.writes
+
+
+def test_existing_schedule_floor_fee_change_uses_formal_schedule_days_when_contracted_days_differ():
+    facts = _assigned_facts()
+    facts = replace(
+        facts,
+        order=replace(facts.order, terms=replace(facts.order.terms, service_days=3)),
+    )
+    workflow = terms_workflow.OrderTermsWorkflow(_Repository(facts), object(), _Clock())
+    proposed = replace(facts.order.terms, floor_fee=MoneyNTD(300))
+
+    preview = workflow.preview(facts.order.case_no, proposed)
+
+    assert preview.after.service_days == 3
+    assert preview.after.floor_fee == MoneyNTD(300)
+    assert preview.scheduling_replacement_required is False
+    assert preview.client_finance_impact is not None
+    assert preview.payroll_impact is not None
+    assert sum(stage.amount.amount for stage in preview.client_finance_impact.stage_plans) == 5 * 8 * 350 + 300
+    assert preview.payroll_impact.payroll.total_payable == MoneyNTD(5 * 8 * 300 + 300)

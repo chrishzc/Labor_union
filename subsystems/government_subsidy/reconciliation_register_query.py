@@ -129,7 +129,7 @@ def _fetch_completed_cases(connection_factory: Callable[[], Any]) -> list[dict]:
                        pricing.pricing_active,pricing.pricing_rule,pricing.pricing_subsidy_hours,
                        pricing.pricing_override_active,pricing.pricing_payroll_covered,pricing.pricing_twins_payroll_covered,
                        o.actual_end_date, o.service_days, o.service_hours_per_day,
-                       c.name AS employer_name, c.address AS employer_address,
+                       c.name AS employer_name, c.district AS employer_district, c.address AS employer_address,
                        s.name AS staff_name, s.union_no AS staff_union_no, br.survey_details,
                        correction.effective_values_json AS beclass_effective_values,
                        {_CASE_PAYROLL_RATE_SQL} AS payroll_hourly_rate_ntd,
@@ -219,7 +219,7 @@ def _select_established_cases(
                         AND (current_generation.id IS NULL
                              OR current_generation.case_no<>o.case_no
                              OR current_generation.status<>'effective')) AS scheduling_source_invalid,
-                       c.name AS employer_name, c.address AS employer_address,
+                       c.name AS employer_name, c.district AS employer_district, c.address AS employer_address,
                        COALESCE(
                            s.name,
                            (
@@ -318,7 +318,7 @@ def _fetch_claim_submission_period_cases(
                         AND (current_generation.id IS NULL
                              OR current_generation.case_no<>o.case_no
                              OR current_generation.status<>'effective')) AS scheduling_source_invalid,
-                       c.name AS employer_name, c.address AS employer_address,
+                       c.name AS employer_name, c.district AS employer_district, c.address AS employer_address,
                        s.name AS staff_name, s.union_no AS staff_union_no, br.survey_details,
                        item.claimed_hours, item.unit_price,
                        item.requested_amount, batch.application_year,
@@ -374,7 +374,7 @@ def _fetch_claim_batch_cases(
                        COALESCE(o.actual_start_date, a.assigned_start_date) AS actual_start_date,
                        COALESCE(o.actual_end_date, a.assigned_end_date) AS actual_end_date,
                        o.service_days, o.service_hours_per_day,
-                       c.name AS employer_name, c.address AS employer_address,
+                       c.name AS employer_name, c.district AS employer_district, c.address AS employer_address,
                        s.name AS staff_name, s.union_no AS staff_union_no, br.survey_details,
                        item.claimed_hours, item.unit_price,
                        item.requested_amount, batch.application_year,
@@ -595,6 +595,7 @@ def _register_row(
         "公會編號": source.get("staff_union_no"),
         "身分證字號": extract_employer_identity_card(source.get("survey_details")),
         "地址": source.get("employer_address") or "",
+        "區域": source.get("employer_district"),
         "簽領": "",
         "訂單狀態": source.get("order_status") or "",
     }
@@ -636,6 +637,7 @@ def _to_claim_register_row(source: dict) -> dict | None:
         "公會編號": source.get("staff_union_no"),
         "身分證字號": extract_employer_identity_card(source.get("survey_details")),
         "地址": source.get("employer_address") or "",
+        "區域": source.get("employer_district"),
         "簽領": "",
         "核銷月份": f"{submitted_at.year:04d}-{submitted_at.month:02d}",
         "核銷狀態": _claim_status_label(source.get("claim_status")),

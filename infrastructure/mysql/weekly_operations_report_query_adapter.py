@@ -86,7 +86,7 @@ class MySqlWeeklyOperationsReportQueryAdapter:
                 applicant_name=_optional_text(row.get("applicant_name")),
                 identity_status=_optional_text(row.get("identity_status")),
                 hcm_review_status=row["hcm_review_status"],
-                district=_hsinchu_district_or_address(row.get("city"), row.get("address")),
+                district=_optional_text(row.get("district")),
                 order_status=_optional_text(row.get("order_status")),
                 service_days=_optional_int(row.get("service_days")),
                 service_hours_per_day=_optional_half_hour(row.get("service_hours_per_day")),
@@ -159,6 +159,7 @@ def _subsidy_fact(row: dict[str, object]) -> SubsidyFact:
         staff_union_no=_optional_text(row.get("公會編號")),
         identity_card=_optional_text(row.get("身分證字號")),
         address=_optional_text(row.get("地址")),
+        district=_optional_text(row.get("區域")),
         application_roc_year=_case_application_roc_year(case_no),
         claim_period_label=str(row.get("核銷月份") or ""),
         reconciliation_status=str(row.get("核銷狀態") or "結案"),
@@ -172,18 +173,6 @@ def _case_application_roc_year(case_no: str) -> int | None:
         if len(case_no) == 9 and case_no.isdigit() and case_no[3:6] == "000"
         else None
     )
-
-
-def _hsinchu_district_or_address(city: object, address: object) -> str | None:
-    city_text = _optional_text(city) or ""
-    address_text = _optional_text(address) or ""
-    combined = f"{city_text}{address_text}"
-    is_hsinchu = "新竹市" in combined or city_text in {"東區", "北區", "香山", "香山區"}
-    if is_hsinchu:
-        for marker, label in (("東區", "東區"), ("北區", "北區"), ("香山區", "香山"), ("香山", "香山")):
-            if marker in combined:
-                return label
-    return address_text or city_text or None
 
 
 def _optional_text(value: object) -> str | None:
@@ -270,7 +259,7 @@ _NON_CITIZEN_CASES_FROM_SQL = f"""FROM (
 
 _CASE_FACTS_SQL = f"""
 SELECT c.id AS client_id,c.seq_num,c.case_no,c.created_at AS application_created_at,
-       c.name AS applicant_name,c.identity_status,c.hcm_review_status,c.city,c.address,
+       c.name AS applicant_name,c.identity_status,c.hcm_review_status,c.city,c.district,c.address,
        {_REPORT_CASE_CATEGORY_SQL} AS case_category,o.status AS order_status,o.service_days,o.service_hours_per_day,
        o.start_date AS planned_start_date,o.end_date AS planned_end_date,
        {establishment_event_exists_sql("o.case_no")} AS has_establishment_evidence,

@@ -418,17 +418,17 @@ Description: 提供月嫂查班、不接案日期，以及雙方合意延期的�
 <main id="mainContainer">
   <h1 id="pageMainHeading">排班資訊</h1>
 
-  <!-- 狀況 B：非月嫂／客戶身分阻擋畫面 (身分辨識保護) -->
+  <!-- 狀況 B：非本案月嫂／未綁定身分阻擋畫面 (身分辨識保護) -->
   <section id="roleBlockedSection" class="blocked-card" hidden>
     <div class="lock-icon">🔒</div>
     <h2 class="blocked-title">僅限本案月嫂操作</h2>
-    <p class="blocked-desc" id="blockedDescription">「雙方合意延期」功能僅供月嫂操作，由月嫂開啟選擇請假與補班日期</p>
+    <p class="blocked-desc" id="blockedDescription">「雙方合意延期」功能僅供本案月嫂操作，由月嫂開啟選擇請假與補班日期</p>
     <div class="blocked-box">
-      <div class="blocked-row"><span>目前登入身分：</span><strong id="blockedIdentityText">客戶 / 非本案人員</strong></div>
+      <div class="blocked-row"><span>目前登入身分：</span><strong id="blockedIdentityText">非本案指派月嫂</strong></div>
       <div class="blocked-row"><span>案件編號：</span><span id="blockedCaseNoText">--</span></div>
       <div class="blocked-row"><span>權限狀態：</span><span class="error-text">無調整權限（受保護）</span></div>
     </div>
-    <p class="hint">若您需要調整服務日期，請於 LINE 群組向月嫂提出，由月嫂開啟本功能提案。</p>
+    <p class="hint" id="blockedHintText">若您為本案服務月嫂卻看到此畫面，請聯絡工會確認排班指派設定。</p>
     <button type="button" class="close-btn" onclick="closeLiffWindow()">關閉並返回群組</button>
   </section>
 
@@ -1278,10 +1278,16 @@ function showPostponeSection(sectionId) {
   }
 }
 
-function showRoleBlockedView(customMessage) {
+function showRoleBlockedView(
+  customMessage,
+  identityLabel = "非本案指派月嫂",
+  hintText = "若您為本案服務月嫂卻看到此畫面，請聯絡工會確認排班指派設定。",
+) {
   showPostponeSection("roleBlockedSection");
   document.getElementById("blockedDescription").textContent = customMessage;
+  document.getElementById("blockedIdentityText").textContent = identityLabel;
   document.getElementById("blockedCaseNoText").textContent = focusCaseNo || "未指定";
+  document.getElementById("blockedHintText").textContent = hintText;
 }
 
 function showLinkExpiredView(customMessage) {
@@ -1624,11 +1630,22 @@ async function checkPostponePairs() {
   renderPostponeCheck();
 }
 
-function canSendPostponeToGroup() {
-  if (typeof liff === 'undefined' || !liff.isInClient?.()) return false;
+function postponeGroupBlockReason() {
+  if (typeof liff === 'undefined' || !liff.isInClient?.()) {
+    return '請從原 LINE 案件群組的小幫手開啟延期頁面，再送出提案。';
+  }
   const context = liff.getContext?.();
-  return context?.type === 'group' && context.scope?.includes('chat_message.write') &&
-    typeof liff.sendMessages === 'function';
+  if (context?.type !== 'group' || typeof liff.sendMessages !== 'function') {
+    return '請從原 LINE 案件群組的小幫手開啟延期頁面，再送出提案。';
+  }
+  if (!context.scope?.includes('chat_message.write')) {
+    return 'LINE 尚未授權群組傳訊權限（chat_message.write），無法自動送出提案。請聯絡工會確認 LIFF 權限設定。';
+  }
+  return null;
+}
+
+function canSendPostponeToGroup() {
+  return postponeGroupBlockReason() === null;
 }
 
 function postponeGroupStorageKey() {
@@ -1718,8 +1735,9 @@ async function submitPostponeProposal() {
     return;
   }
   if (postponeCheck.status !== 'ready') return;
-  if (!canSendPostponeToGroup()) {
-    postponeCheck = {...postponeCheck, submitFailed: true, message: '請從原 LINE 案件群組的小幫手開啟延期頁面，再送出提案。'};
+  const groupBlockReason = postponeGroupBlockReason();
+  if (groupBlockReason) {
+    postponeCheck = {...postponeCheck, submitFailed: true, message: groupBlockReason};
     renderPostponeCheck();
     return;
   }
@@ -1849,6 +1867,27 @@ function initPostponeSwipe() {
   }, { passive: true });
 }
 
+const postponeAvailabilityHandlers = new Map([
+  ['not_assigned', () => showRoleBlockedView(
+    `您非案件 ${focusCaseNo} 之指派月嫂，無法調整本案排班。`,
+    "非本案指派月嫂",
+    "若您為本案服務月嫂卻看到此畫面，請聯絡工會確認排班指派設定。",
+  )],
+  ['not_scheduled', () => showPostponeUnavailableView(
+    "本案尚未建立正式服務排班，尚無法辦理雙方合意延期；如需調整開工日，請返回 LINE 群組點選小幫手選單【確認開工日】。",
+  )],
+  ['order_status', (availability) => showPostponeUnavailableView(
+    availability.order_status === '洽談中'
+      ? "本案目前為「洽談中」。訂單成立後可重新開啟延期申請。"
+      : availability.order_status
+        ? `本案目前為「${availability.order_status}」，無法辦理延期。`
+        : "本案目前沒有可調整的服務日。",
+  )],
+  ['service_data_locked', () => showPostponeUnavailableView(
+    "本案服務資料已鎖定。如需協助，請聯絡工會。",
+  )],
+]);
+
 async function loadPostponeCase() {
   if (!focusCaseNo) {
     showPostponeUnavailableView("未指定案件，請回原 LINE 群組開啟延期申請。");
@@ -1862,14 +1901,9 @@ async function loadPostponeCase() {
       return;
     }
     const availability = data.availability;
-    if (availability?.code === 'not_assigned') {
-      showRoleBlockedView(`您非案件 ${focusCaseNo} 之指派月嫂，無法調整本案排班。`);
-    } else if (availability?.code === 'order_status' && availability.order_status === '洽談中') {
-      showPostponeUnavailableView("本案目前為「洽談中」。訂單成立後可重新開啟延期申請。");
-    } else if (availability?.code === 'order_status' && availability.order_status) {
-      showPostponeUnavailableView(`本案目前為「${availability.order_status}」，無法辦理延期。`);
-    } else if (availability?.code === 'service_data_locked') {
-      showPostponeUnavailableView("本案服務資料已鎖定。如需協助，請聯絡工會。");
+    const renderAvailability = postponeAvailabilityHandlers.get(availability?.code);
+    if (renderAvailability) {
+      renderAvailability(availability);
     } else {
       showPostponeUnavailableView("本案目前沒有可調整的服務日。");
     }
@@ -1879,7 +1913,11 @@ async function loadPostponeCase() {
     if (isExpired) {
       showLinkExpiredView("此延期操作連結已逾期失效（安全有效時間為 15 分鐘）。請返回案件群組重新點選小幫手選單【雙方合意延期】即可繼續操作。");
     } else if (error.code === 'line_staff_binding_not_found') {
-      showRoleBlockedView("「雙方合意延期」僅供本案月嫂操作，請確認目前登入的 LINE 帳號。");
+      showRoleBlockedView(
+        "「雙方合意延期」僅供本案月嫂操作，請確認目前登入的 LINE 帳號。",
+        "尚未綁定月嫂身分",
+        "請確認您使用已綁定月嫂身分的 LINE 帳號開啟，或聯絡工會人員確認綁定狀態。",
+      );
     } else if (error.httpStatus === 401 || error.code?.startsWith('liff_')) {
       showPostponeAuthView();
     } else {
@@ -2106,9 +2144,12 @@ async function init() {
       loadLiffSdk(),
     ]);
     const config = result.data || {};
-    if (config.liff_id) {
+    const liffId = (scheduleMode === 'postpone' && config.staff_schedule_liff_id)
+      ? config.staff_schedule_liff_id
+      : config.liff_id;
+    if (liffId) {
       if (!sdk) throw new Error("無法載入 LINE 身分驗證。");
-      await sdk.init({ liffId: config.liff_id });
+      await sdk.init({ liffId });
       if (!sdk.isLoggedIn()) {
         if (flowId) identityReady = true;
         else if (scheduleMode === 'postpone' && requirePostponeGroupReply) {

@@ -18,7 +18,8 @@ def confirmed_subsidy_installments(total: int, subsidy: int, client_due: date | 
     """Schedule a confirmed split of one existing entitlement; never add salary."""
     if any(not isinstance(v, int) or isinstance(v, bool) for v in (total, subsidy)) or total <= 0 or not 0 <= subsidy <= total:
         raise ValueError('staff_subsidy_split_amount_conflict')
-    return (PayrollInstallment('client', total - subsidy, client_due),
+    client_due_date = client_due if client_due is not None else funding_due_date(completed_on, directly_subsidized=False)
+    return (PayrollInstallment('client', total - subsidy, client_due_date),
             PayrollInstallment('subsidy', subsidy, funding_due_date(completed_on, directly_subsidized=True)))
 
 

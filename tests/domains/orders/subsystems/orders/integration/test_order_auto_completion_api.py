@@ -106,6 +106,11 @@ def test_completion_query_waits_for_formal_schedule_even_with_prefilled_dates() 
         "state": "awaiting_schedule",
         "completion_instant": None,
         "blockers": ["auto_complete.effective_generation_missing"],
+        "completion_date_sync_available": False,
+        "current_actual_end_date": "2026-12-16",
+        "formal_last_service_date": None,
+        "expected_order_version": 5,
+        "completion_date_sync_fingerprint": None,
     }
 
 

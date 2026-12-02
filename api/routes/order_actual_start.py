@@ -53,6 +53,7 @@ class ActualStartPreviewBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     new_actual_start_date: date
+    selected_service_dates: tuple[date, ...] | None = Field(default=None, min_length=1)
 
 
 class ActualStartApplyBody(ActualStartPreviewBody):
@@ -86,11 +87,14 @@ class ActualStartApplyBody(ActualStartPreviewBody):
             if (
                 any(value is not None for value in downstream + legacy_downstream)
                 or self.reason is not None
+                or self.selected_service_dates is not None
             ):
                 raise ValueError("date_only_actual_start_has_downstream_fields")
             return self
         if any(value is None for value in downstream):
             raise ValueError("reschedule_actual_start_fields_required")
+        if self.reset_service_date_adjustments and self.selected_service_dates is not None:
+            raise ValueError("actual_start_manual_dates_require_normal_reschedule")
         return self
 
 
@@ -131,6 +135,10 @@ def preview_actual_start(
     return _call_endpoint(
         lambda: _preview_payload(
             application.preview(case_no, body.new_actual_start_date)
+            if body.selected_service_dates is None
+            else application.preview(
+                case_no, body.new_actual_start_date, body.selected_service_dates,
+            )
         ),
         "成功產生實際開工日預覽",
         identity,
@@ -195,6 +203,7 @@ def _apply_request(case_no, body, key, correlation, principal):
         body.reason or "",
         CorrelationId(correlation),
         reset_service_date_adjustments=body.reset_service_date_adjustments,
+        selected_service_dates=body.selected_service_dates,
     )
 
 
@@ -410,6 +419,8 @@ def _raise_value_error(error, correlation_id):
         message = "此案件尚未完成正式排班指派，暫無法進行實際開工日確認。"
     elif code == "scheduling_effective_generation_invalid":
         message = "此案件的排班資料無效，無法進行實際開工日確認。"
+    elif code == "actual_start_manual_dates_require_normal_reschedule":
+        message = "請重新預覽。本次操作須先確認正式排班或取消合併／分裂結果。"
     else:
         message = "實際開工日請求未通過驗證。"
         

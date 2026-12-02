@@ -56,10 +56,8 @@ it.each(['workbench', 'legacy'] as const)('shows the waiting-deposit advisory wi
     const warningGroup = screen.getByRole('region', { name: '有日期警示' });
     expect(warningGroup).toBeVisible();
     expect(warningGroup).not.toHaveTextContent(/查看檔期日期與原因|影響日期/);
-    const holdDates = within(warningGroup).getByText('查看等待訂金保留日期', { selector: 'summary' });
-    expect(holdDates.closest('details')).not.toHaveAttribute('open');
-    fireEvent.click(holdDates);
-    expect(within(warningGroup).getByRole('listitem')).toHaveTextContent('案件 CASE-DEPOSIT，2026-09-01 20:00 至 2026-09-02 04:00');
+    expect(within(warningGroup).getAllByText('詳細檔期請查看排班日曆。')).toHaveLength(1);
+    expect(warningGroup).not.toHaveTextContent(/CASE-DEPOSIT|20:00|04:00/);
     expect(screen.getByRole('button', { name: '加入候選池（月嫂甲）' })).toBeEnabled();
   } else {
     expect(screen.getByText('其他案件等待訂金保留，僅提醒。')).toBeVisible();
@@ -72,7 +70,7 @@ it.each(['workbench', 'legacy'] as const)('shows the waiting-deposit advisory wi
   }
 });
 
-it('keeps the formal assignment summary visible while waiting-deposit dates are collapsed', async () => {
+it('keeps each conflicting case and known range once, without daily or advisory detail', async () => {
   mocks.query.mockResolvedValue(pool([]));
   mocks.search.mockResolvedValueOnce({ case_no: 'CASE-ADD', planned_start_date: '2026-09-01', planned_end_date: '2026-09-05',
     candidate_options: [{ ...option(11, '月嫂甲'), supported_day_count: 4, coverage_day_count: 4,
@@ -88,19 +86,19 @@ it('keeps the formal assignment summary visible while waiting-deposit dates are 
       full_case_coverage: false, full_selected_segment_coverage: false, uncovered_segment_dates: ['2026-09-02'] }], conflicts: [
       { staff_id: 11, segment_index: 0, work_date: '2026-09-01', reason_code: 'active_lock', case_no: 'CASE-DEPOSIT' },
       { staff_id: 11, segment_index: 0, work_date: '2026-09-02', reason_code: 'assignment', case_no: '115000205',
-        service_start_at: '2026-09-02T09:00:00+08:00', service_end_at: '2026-09-02T17:00:00+08:00' },
-      { staff_id: 11, segment_index: 0, work_date: '2026-09-02', reason_code: 'schedule', case_no: '115000205' },
+        service_start_at: '2026-09-02T09:00:00+08:00', service_end_at: '2026-09-02T17:00:00+08:00',
+        assignment_start_date: '2026-08-25', assignment_end_date: '2026-09-10' },
+      { staff_id: 11, segment_index: 0, work_date: '2026-09-02', reason_code: 'schedule', case_no: '115000205',
+        assignment_start_date: '2026-08-25', assignment_end_date: '2026-09-10' },
+      { staff_id: 11, segment_index: 0, work_date: '2026-09-02', reason_code: 'schedule', case_no: '115000208' },
     ] });
   await search();
   const conflictGroup = screen.getByRole('region', { name: '有日期衝突' });
   expect(conflictGroup).toBeVisible();
-  expect(screen.getByText('已有正式排班：案件 115000205、2026-09-02')).toBeVisible();
-  expect(screen.getAllByText(/^已有正式排班：/)).toHaveLength(1);
-  expect(conflictGroup).not.toHaveTextContent(/已有服務排程|查看衝突日期與原因|影響日期|待公會協調|09:00|17:00/);
-  const holdDates = within(conflictGroup).getByText('查看等待訂金保留日期', { selector: 'summary' });
-  expect(holdDates.closest('details')).not.toHaveAttribute('open');
-  fireEvent.click(holdDates);
-  expect(within(conflictGroup).getByRole('listitem')).toHaveTextContent('案件 CASE-DEPOSIT，2026-09-01（服務時段待確認）');
+  expect(within(conflictGroup).getAllByText('詳細檔期請查看排班日曆。')).toHaveLength(1);
+  expect(conflictGroup).toHaveTextContent('案件 115000205（2026-08-25 ～ 2026-09-10）；案件 115000208');
+  expect(conflictGroup.textContent?.match(/115000205/g)).toHaveLength(1);
+  expect(conflictGroup).not.toHaveTextContent(/CASE-DEPOSIT|2026-09-02|重疊日|09:00|17:00/);
   expect(screen.getByRole('button', { name: '加入候選池（月嫂甲）' })).toBeEnabled();
 });
 
@@ -114,7 +112,8 @@ it('groups a historical reservation as a date advisory without blocking candidat
   await search();
   const warningGroup = screen.getByRole('region', { name: '有日期警示' });
   expect(warningGroup).toBeVisible();
-  expect(warningGroup).toHaveTextContent('其他案件歷史／暫定檔期，僅供參考：案件 CASE-HISTORY，2026-09-01');
+  expect(warningGroup).toHaveTextContent('詳細檔期請查看排班日曆。');
+  expect(warningGroup).not.toHaveTextContent('CASE-HISTORY');
   expect(warningGroup).not.toHaveTextContent(/空閒|查看等待訂金保留日期/);
   expect(screen.queryByRole('region', { name: '有日期衝突' })).not.toBeInTheDocument();
   expect(screen.getByRole('button', { name: '加入候選池（月嫂甲）' })).toBeEnabled();

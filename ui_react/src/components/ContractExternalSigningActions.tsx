@@ -111,6 +111,8 @@ function safeErrorMessage(error: unknown): string {
     if (error.code === 'contract_unsigned_pdf_missing') return message || '客戶或服務人員的契約 PDF 尚未備妥，請重新查詢簽約狀態。';
     if (error.code === 'final_signed_contract_documents_incomplete') return '仍缺少客戶服務契約或月嫂委任契約，請分別上傳並檢查。';
     if (error.code === 'final_signed_contract_target_mismatch') return '簽回文件的契約對象不一致，請重新選擇對應文件。';
+    if (error.code === 'signed_archive_rematch_stale') return '此案件已開始重配，請核對目前契約後重新選擇簽署文件。';
+    if (error.code === 'signed_archive_superseded') return '原簽回歸檔已因開始重配撤回，請核對目前契約。';
     if (['external_staff_report_document_stale', 'external_client_report_document_stale'].includes(error.code)) return '本案契約版本已更新，請重新讀取並核對新版契約。';
     if (error.code === 'final_document_staging_version_stale') return '上傳文件已變更，請重新選擇這份文件後儲存。';
     if (error.code === 'external_signing_handoff_already_recorded') return '此案件已記錄送交外部簽署平台，請重新讀取目前狀態。';
@@ -133,7 +135,7 @@ const MAX_SIGNED_PDF_BYTES = 20 * 1024 * 1024;
 type SignedArchiveActivity =
   | { type: 'initializing' | 'blocked' | 'submitting' | 'checking' }
   | { type: 'idle'; caseNo: string; actorId: number | null }
-  | { type: 'committed'; files: SignedArchiveFile[] }
+  | { type: 'committed'; files: SignedArchiveFile[]; revision: number }
   | { type: 'unresolved'; operation: SignedArchiveRecovery };
 
 const archiveRecoveryUnavailable = '目前無法保留或讀取原歸檔操作，暫停儲存簽署文件。';
@@ -186,8 +188,11 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
   const [preparation, setPreparation] = useState<ContractPreparationQuery | null>(null);
   const [preparationSegments, setPreparationSegments] = useState<number[]>([]);
   const [uiState, setUiState] = useState<ContractExternalSigningUiState>({ type: 'querying' });
-  const [archiveSegments, setArchiveSegments] = useState<{ segment_id: number; staff_id: number }[] | null>(null);
-  const [latestArchivedFiles, setLatestArchivedFiles] = useState<SignedArchiveFile[] | null>(null);
+  const [archiveStatus, setArchiveStatus] = useState<Awaited<ReturnType<typeof contractExternalSigningClient.querySignedArchive>> | null>(null);
+  const archiveSegments = archiveStatus?.staff_segments ?? null;
+  const archiveRematchEventId = archiveStatus?.rematch_event_id;
+  const archiveBinding = useRef<{ rematchEventId: number | undefined } | null>(null);
+  const archiveRevision = useRef(revision);
   const [archiveError, setArchiveError] = useState<string | null>(null);
   const [archiveActivity, setArchiveActivity] = useState<SignedArchiveActivity>({ type: 'initializing' });
   const archiveActorId = sessionClient.getUser()?.id ?? null;
@@ -195,7 +200,7 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
     && archiveActivity.caseNo === caseNo && archiveActivity.actorId === archiveActorId;
   const archiveBusy = archiveActivity.type === 'submitting' || archiveActivity.type === 'checking';
   const archiveRecoveryVisible = archiveBusy || archiveActivity.type === 'unresolved';
-  const archivedFiles = archiveActivity.type === 'committed' ? archiveActivity.files : latestArchivedFiles;
+  const archivedFiles = archiveActivity.type === 'committed' ? archiveActivity.files : archiveStatus?.files ?? null;
   const archiveRequest = useRef<AbortController | null>(null);
   const onArchiveCommitted = useRef(onCommitted);
   const [notice, setNotice] = useState<string | null>(null);
@@ -211,10 +216,11 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
     () => orderMutationFlowStore.getExternalSigningHandoff(caseNo),
   );
   useEffect(() => { onArchiveCommitted.current = onCommitted; }, [onCommitted]);
+  useEffect(() => { archiveRevision.current = revision; }, [revision]);
 
   const completeSignedArchive = useCallback(async (files: SignedArchiveFile[], signal: AbortSignal) => {
     setFileReturns({});
-    setArchiveActivity({ type: 'committed', files });
+    setArchiveActivity({ type: 'committed', files, revision: archiveRevision.current });
     try {
       await onArchiveCommitted.current?.();
     } catch (error) {
@@ -239,6 +245,15 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
       }
     } catch (error) {
       if (signal.aborted || sessionClient.getUser()?.id !== operation.actorId) return;
+      if (error instanceof ApiHttpError && error.status === 410 && error.code === 'signed_archive_superseded') {
+        setFileReturns({});
+        identities.current.delete('signed-archive');
+        setArchiveActivity(signedArchiveRecovery.clear(operation)
+          ? { type: 'idle', caseNo: operation.caseNo, actorId: operation.actorId }
+          : { type: 'blocked' });
+        setArchiveError(safeErrorMessage(error));
+        return;
+      }
       setArchiveActivity({ type: 'unresolved', operation });
       setArchiveError(safeErrorMessage(error));
     }
@@ -247,8 +262,8 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
   useEffect(() => {
     const controller = new AbortController();
     archiveRequest.current = controller;
-    setArchiveSegments(null);
-    setLatestArchivedFiles(null);
+    archiveBinding.current = null;
+    setArchiveStatus(null);
     setArchiveError(null);
     try {
       const operation = signedArchiveRecovery.load(caseNo, archiveActorId);
@@ -265,17 +280,29 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
   }, [caseNo, archiveActorId, confirmSignedArchive]);
 
   useEffect(() => {
-    if (!archiveIdle) return;
+    const recheckCommitted = archiveActivity.type === 'committed' && archiveActivity.revision !== revision;
+    if (!archiveIdle && !recheckCommitted) return;
     const controller = new AbortController();
     void contractExternalSigningClient.querySignedArchive(caseNo, controller.signal).then(value => {
       if (controller.signal.aborted) return;
-      setArchiveSegments(value.staff_segments);
-      setLatestArchivedFiles(previous => value.files ?? previous);
+      const previous = archiveBinding.current;
+      const rematchChanged = previous !== null && previous.rematchEventId !== value.rematch_event_id;
+      archiveBinding.current = { rematchEventId: value.rematch_event_id };
+      if (rematchChanged) {
+        setFileReturns({});
+        identities.current.delete('signed-archive');
+      }
+      setArchiveStatus(value);
+      if (recheckCommitted && value.rematch_event_id !== undefined) {
+        setArchiveActivity(value.files === null
+          ? { type: 'idle', caseNo, actorId: archiveActorId }
+          : { type: 'committed', files: value.files, revision });
+      }
     }).catch(error => {
       if (!controller.signal.aborted) setArchiveError(safeErrorMessage(error));
     });
     return () => controller.abort();
-  }, [caseNo, revision, archiveIdle]);
+  }, [caseNo, revision, archiveIdle, archiveActivity, archiveActorId]);
 
   const loadQuery = useCallback(async (signal?: AbortSignal): Promise<ContractExternalSigningQuery | null> => {
     const generation = ++requestGeneration.current;
@@ -771,7 +798,9 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
     setArchiveActivity({ type: 'submitting' });
     setArchiveError(null);
     try {
-      const files = await contractExternalSigningClient.archiveSignedFiles(caseNo, client, staff, identity);
+      const files = archiveRematchEventId === undefined
+        ? await contractExternalSigningClient.archiveSignedFiles(caseNo, client, staff, identity)
+        : await contractExternalSigningClient.archiveSignedFiles(caseNo, client, staff, identity, archiveRematchEventId);
       if (signal.aborted || sessionClient.getUser()?.id !== operation.actorId) return;
       signedArchiveRecovery.clear(operation);
       await completeSignedArchive(files, signal);
@@ -780,6 +809,11 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
       const rejected = error instanceof ApiHttpError
         && error.status >= 400 && error.status < 500 && error.status !== 408
         && !outcomeCouldBeUnknown(error);
+      if (error instanceof ApiHttpError && ['signed_archive_rematch_stale', 'signed_archive_superseded'].includes(error.code)) {
+        setArchiveStatus(null);
+        setFileReturns({});
+        identities.current.delete('signed-archive');
+      }
       setArchiveActivity(rejected && signedArchiveRecovery.clear(operation)
         ? { type: 'idle', caseNo, actorId: archiveActorId }
         : { type: 'unresolved', operation });

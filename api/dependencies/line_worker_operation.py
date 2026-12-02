@@ -153,9 +153,11 @@ def _event_handlers(now):
         open_line_unit_of_work,
         now,
     )
+    faq_reader = get_service_help_faq_readers()
     group_helper = LineGroupHelperApplication(
         now,
         service_start_factory=build_service_start_application,
+        faq_reader=faq_reader,
     )
     identity_handlers = LineWebhookIdentityHandlers(
         now,
@@ -179,7 +181,7 @@ def _event_handlers(now):
         knowledge_question_scheduler=None,
         service_help_application=LineServiceHelpApplication(
             now,
-            faq_reader=get_service_help_faq_readers(),
+            faq_reader=faq_reader,
         ),
         feedback_application=LineFeedbackApplication(open_line_unit_of_work, now),
     )

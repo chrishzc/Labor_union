@@ -466,6 +466,7 @@ const SignedArchiveSchema = z.strictObject({ files: z.array(SignedArchiveFileSch
 const SignedArchiveStatusSchema = z.strictObject({
   staff_segments: z.array(z.strictObject({ segment_id: z.number().int().positive(), staff_id: z.number().int().positive() })),
   files: z.array(SignedArchiveFileSchema).nullable(),
+  rematch_event_id: z.number().int().positive().optional(),
 });
 export type SignedArchiveFile = z.infer<typeof SignedArchiveFileSchema>;
 
@@ -481,7 +482,7 @@ const SignedArchiveResultSchema = z.discriminatedUnion('state', [
 export const contractExternalSigningClient = {
   async querySignedArchive(caseNo: string, signal?: AbortSignal) {
     return decodePayload(envelope(SignedArchiveStatusSchema), await transport.get(
-      basePath(caseNo) + '/signed-archive', { token: authToken(), signal },
+      basePath(caseNo) + '/signed-archive', { token: authToken(), signal, cache: 'no-store' },
     )).data;
   },
 
@@ -497,9 +498,18 @@ export const contractExternalSigningClient = {
     return result;
   },
 
-  async archiveSignedFiles(caseNo: string, client: File, staff: { segmentId: number; file: File }[], identity: ExternalSigningCommandIdentity) {
+  async archiveSignedFiles(
+    caseNo: string,
+    client: File,
+    staff: { segmentId: number; file: File }[],
+    identity: ExternalSigningCommandIdentity,
+    expectedRematchEventId?: number,
+  ) {
     const form = new FormData();
     form.set('client', client);
+    if (expectedRematchEventId !== undefined) {
+      form.set('expected_rematch_event_id', String(expectedRematchEventId));
+    }
     for (const row of staff) {
       form.append('staff_segment_ids', String(row.segmentId));
       form.append('staff', row.file);

@@ -179,7 +179,16 @@ def persist_historical_source_amounts(connection, plan, actor, reason, key):
                     "VALUES(%s,%s,'deposit',%s,%s,%s,'open',%s,%s)",
                     (item.identity, plan.case_no, direction, item.effective, due_date, event, version))
             else:
-                _set_client_amount(cursor, plan.case_no, item.identity, item.effective, item.before_effective, child, actor, reason, version)
+                cursor.execute(
+                    "SELECT obligation_type FROM client_obligations WHERE obligation_identity=%s AND case_no=%s",
+                    (item.identity, plan.case_no),
+                )
+                obligation_row = cursor.fetchone()
+                is_stage = bool(obligation_row and obligation_row["obligation_type"] in {"deposit", "first", "second"})
+                _set_client_amount(
+                    cursor, plan.case_no, item.identity, item.effective, item.before_effective,
+                    child, actor, reason, version, cash_refund_only=is_stage,
+                )
             _amount_event(cursor, item.identity, 'source_update', item.before_effective, item.effective, item.computed, child, sha256(child.encode()).hexdigest(), actor, reason)
             cursor.execute('INSERT INTO client_finance_amount_controls(obligation_identity,case_no,amount_mode,computed_ntd,effective_ntd) '
                 'VALUES(%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE computed_ntd=VALUES(computed_ntd),effective_ntd=VALUES(effective_ntd)',

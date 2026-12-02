@@ -78,11 +78,14 @@
 - **人工確認後歸檔即完約**：
   - 人員自行核對簽名與契約內容，確認完約後選擇已簽 PDF。回收區從頁面開啟即顯示。按客戶與案件目前可列出的月嫂分段歸檔，一個欄位一份 PDF。沒有可列出的月嫂分段時，仍可歸檔客戶 PDF。
   - 系統驗證案件存取權、檔案格式與大小，以及檔案能否完整保存。簽名與內容由人員核對。歸檔不要求送交記錄、LINE 綁定、未簽文件、內部契約版本、簽約工作、客戶接受推薦、檔期、服務時段、服務承諾、訂金或帳務就緒。
-  - 歸檔命令在同一交易納管全部檔案、保存歸檔回執及記錄 Orders `contract_completed`。已有完約事實與契約識別時保留原值。歸檔失敗保留選檔，且不記錄完約。完約後列出已歸檔檔名。排班及帳務依各自規格判定是否可進行。
+  - 歸檔命令在同一交易納管全部檔案、保存歸檔回執及記錄 Orders `contract_completed`。同一現行輪次已有完約事實與契約識別時保留原值。歸檔失敗保留選檔，且不記錄完約。完約後列出現行已歸檔檔名。排班及帳務依各自規格判定是否可進行。
+- **服務前換人的簽回刪除**。經辦在 [R-04](02A_媒合候選池與客戶決定及通勤規格.md#32-客戶推薦確認手動更正與服務前整案換人r-04) 預覽核對並確認後，由外層交易清除同案原簽約輪次的客戶與月嫂簽回、歸檔回執、完約狀態及其必要的簽約關聯，使原附件即刻退出查詢與下載。原服務承諾停止生效。原輪次遲到的提交不得復活舊資料，新一輪依正常流程重新簽約、回收並辦理完約。
+- **原簽回來源**。換人清除範圍包含歸檔收據、逐份工作簿簽回及正式定稿，依同案的文件、原輪次及儲存關聯核對。三種來源均可預覽與確認。確認時從屬關聯依序清除並提交檔案刪除工作，預覽只讀。仍被其他有效資料引用的檔案不得刪除。
+- **實體檔案清除**。依 [受控檔案規格](30_Controlled_File_Storage正式規格.md#72-stagingcleanup)，同交易提交只涵蓋前述簽回件的清除工作。完成結果須核對刪除範圍與檔案結果。工作未完成時顯示待清除或處理失敗，沿原工作接續。換人結果保留操作收據及刪除結果，收據不提供原簽回附件。資料庫升級只更新結構與命令範圍，既有案件資料由授權經辦逐案確認後才異動。
 - **原操作結果查核**：
   - 已送出歸檔且結果未明時，以原案件及原 idempotency key 唯讀查核整次操作。只有該操作的 committed 歸檔回執可證明原操作成功；案件最近一次文件清單、檔名相同、暫存或 Orders 狀態均不能替代原回執。
-  - `GET /api/v1/orders/{case_no}/contract-external-signing/signed-archive/result` 沿用已登入 persisted admin 的案件讀取權限，必須提供原 `Idempotency-Key` header。成功回應以 `case_no`、`idempotency_key` 綁定查詢，`state=committed` 並列原回執的非空 `files`，每項包含 `target`、`filename`、`file_id`；查無原回執回 `state=unresolved`，不帶 `files`。
-  - 查無回執不表示原請求不會稍後提交。查核失敗或 unresolved 均保持結果未明，只允許再次唯讀查核，不自動重送或建立另一筆歸檔。原操作查核不要求目前推薦分段仍與送出時相同，亦不寫暫存、正式檔案、完約或回執。
+  - `GET /api/v1/orders/{case_no}/contract-external-signing/signed-archive/result` 沿用已登入 persisted admin 的案件讀取權限，必須提供原 `Idempotency-Key` header。成功回應以 `case_no`、`idempotency_key` 綁定查詢，`state=committed` 並列原回執的非空 `files`，每項包含 `target`、`filename`、`file_id`；查無原回執回 `state=unresolved`，不帶 `files`。經服務前換人作廢的簽回，回執查核不得再傳回原附件資料，也不得回報為現行有效簽回。
+  - 查無回執不表示原請求不會稍後提交。查核失敗或 unresolved 均保持結果未明，只允許再次唯讀查核，不自動重送或建立另一筆歸檔。原操作查核不要求目前推薦分段仍與送出時相同，亦不寫暫存、正式檔案、完約或回執。若已確認原簽回因換人作廢，畫面顯示「原簽回已作廢」，結束該筆查核並引導回收本輪重新簽署的文件。
   - 管理端在送出前於同一分頁保存案件、操作人及原命令識別，以支援重開案件及重新整理後查核；不保存 PDF bytes 或檔名，保存失敗不送出。結果未明時鎖住新選檔及歸檔，原回執確認成功後才解除。沒有原 key 的案件檔案查詢只表示案件已歸檔，不宣稱原操作結果；不以時間經過解除未明狀態。
 - **手工證明（`manual_attested`）**：線下紙本／現場簽回時，管理員可透過獨立人工認證 Preview／Apply 上傳真實簽回證據並填寫 `confirmation_method` 與必填 `reason`，形成 `staff_signed_received`／`client_signed_received` 與完約（不宣稱 LINE 送達）。
 - **本機受控測試跳過（`testing_skip_allowed`）**：以 `APP_ENV=development|dev|local|test`、loopback MySQL 與無 deployment profile 判定。符合條件的本機資料庫（含還原庫）共用相同操作。呼叫 `final-document/testing-skip` 產生完整目標 `TEST-ONLY-` 占位 PDF（明示未驗真實簽署），並搭配互斥 `testing_skip_confirmed=true` 完成完約（若案件既有 `contract_identity` 或 `commitment` 則予以沿用不覆蓋）。

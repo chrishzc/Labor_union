@@ -627,7 +627,7 @@ _READ_ONLY_FLOW_MESSAGES = {
 _EDITABLE_FLOW_MESSAGES = {
     "registration-approved-citizen": "服務登記與綁定成功",
     "registration-approved-non-citizen": "案件編號：A000000",
-    "helper-satisfaction-survey": "感謝您使用工會的服務，歡迎提供滿意度回饋。",
+    "helper-satisfaction-survey": "市府登記案號：DEMO-CASE-001\nMail 帳號：customer@example.test",
 }
 
 

@@ -378,6 +378,7 @@ def _lifecycle_facts(request, preview):
         },
         "official_service_day_count": candidate.official_service_day_count,
         "official_service_hours": candidate.official_service_hours,
+        **({"original_deposit_is_formal_zero": True} if preview.original_deposit_is_formal_zero else {}),
     }
 
 

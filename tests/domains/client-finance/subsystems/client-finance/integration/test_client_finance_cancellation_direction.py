@@ -813,6 +813,15 @@ def test_late_sinopac_owner_preview_requires_real_case_and_prices_earned_service
                 self.row = {"confirmation": None}
             elif "FROM order_lifecycle_control_state" in sql:
                 self.row = {"cancellation_event_id": 12}
+            elif "precontract_service_commitments" in sql:
+                assert parameters == (order["case_no"],)
+                self.row = None
+            elif "order_contract_completion_apply_receipts" in sql:
+                assert parameters == (order["case_no"], order["case_no"])
+                self.row = None
+            elif "original_deposit_is_formal_zero" in sql:
+                assert parameters == (order["case_no"], 12)
+                self.row = None
             elif "FROM client_obligations" not in sql:
                 raise AssertionError(sql)
 
@@ -885,6 +894,15 @@ def test_historical_classification_only_receipt_requires_same_case_formal_prior_
                     "confirmation": {"confirmed_established": True, "confirmed_actual_service_day_count": 0,
                                      "classification_only": True},
                 }
+            elif "precontract_service_commitments" in sql:
+                assert parameters == (case,)
+                self.row = None
+            elif "order_contract_completion_apply_receipts" in sql:
+                assert parameters == (case, case)
+                self.row = None
+            elif "original_deposit_is_formal_zero" in sql:
+                assert parameters == (case, prior_event)
+                self.row = None
             elif "FROM order_cancellation_apply_receipts" in sql:
                 assert parameters == (case, 22, 4)
                 self.row = {"cancellation_event_id": prior_event} if prior_event is not None else None
@@ -960,8 +978,8 @@ def test_late_receipt_writer_persists_original_credit_and_linked_refund(monkeypa
         reason="matched bank reference",
     )
     assert result.allocation_count == int(earned > 0)
-    assert writes[0][0].startswith("INSERT INTO client_ledger_entries")
-    assert writes[0][1][1:3] == (32, 5000)
+    ledger_insert = next(args for sql, args in writes if sql.startswith("INSERT INTO client_ledger_entries"))
+    assert ledger_insert[1:3] == (32, 5000)
     refund_event = next(args for sql, args in writes if sql.startswith("INSERT INTO client_obligation_events"))
     assert refund_event[0:4] == (result.refund_identity, "116000001", 5000 - earned, "sinopac-service-end-ledger:15")
     pending = [args for sql, args in writes if sql.startswith("INSERT INTO client_obligations")]

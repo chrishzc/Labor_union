@@ -53,12 +53,48 @@ class MySqlStaffPayoutSelfServiceRepository:
             for row in summaries
         )
 
+    def query_unscheduled_by_staff(
+        self, staff_id: int
+    ) -> tuple[StaffPayoutItemView, ...]:
+        with self._connection.cursor() as cursor:
+            cursor.execute(_UNSCHEDULED_SUMMARY_SQL, (staff_id,))
+            summaries = tuple(cursor.fetchall())
+            if not summaries:
+                return ()
+            cursor.execute(_UNSCHEDULED_TRANSACTIONS_SQL, (staff_id,))
+            transactions_by_item: dict[
+                tuple[int, str, None], list[StaffPayoutTransactionView]
+            ] = {}
+            for row in cursor.fetchall():
+                key = (
+                    int(row["assignment_id"]),
+                    str(row["case_no"]),
+                    None,
+                )
+                event_type = str(row["event_type"])
+                amount = Decimal(str(row["allocated_amount_ntd"]))
+                if event_type in {"return", "reversal"}:
+                    amount = -amount
+                transactions_by_item.setdefault(key, []).append(
+                    StaffPayoutTransactionView(
+                        transaction_type=event_type,
+                        transaction_status="succeeded",
+                        amount=amount,
+                        occurred_at=_date(row["occurred_on"]),
+                    )
+                )
+        return tuple(
+            _item(row, transactions_by_item)
+            for row in summaries
+        )
+
 
 def _item(row, transactions_by_item) -> StaffPayoutItemView:
+    due_date = _date(row["due_date"]) if row["due_date"] is not None else None
     key = (
         int(row["assignment_id"]),
         str(row["case_no"]),
-        _date(row["due_date"]),
+        due_date,
     )
     transactions = tuple(transactions_by_item.get(key, ()))
     payout_dates = [
@@ -132,6 +168,56 @@ WHERE obligations.staff_id = %s
   AND obligations.direction = 'payable_to_staff'
   AND obligations.status <> 'cancelled'
 GROUP BY obligations.assignment_id, obligations.case_no, obligations.due_date,
+         events.id, events.event_type, events.occurred_on
+ORDER BY events.occurred_on ASC, events.id ASC
+"""
+
+
+_UNSCHEDULED_SUMMARY_SQL = """
+SELECT obligations.assignment_id,
+       obligations.case_no,
+       obligations.staff_id,
+       NULL AS due_date,
+       SUM(COALESCE(projection.obligation_amount_ntd, obligations.amount_due_ntd)) AS total_payable_ntd,
+       SUM(COALESCE(projection.net_paid_ntd, 0)) AS net_paid_ntd,
+       SUM(COALESCE(projection.balance_ntd, obligations.amount_due_ntd)) AS balance_ntd,
+       CASE
+         WHEN SUM(CASE WHEN COALESCE(projection.status, 'payable') = 'anomaly' THEN 1 ELSE 0 END) > 0 THEN 'anomaly'
+         WHEN SUM(COALESCE(projection.balance_ntd, obligations.amount_due_ntd)) = 0 THEN 'completed'
+         WHEN SUM(COALESCE(projection.net_paid_ntd, 0)) > 0
+          AND SUM(COALESCE(projection.balance_ntd, obligations.amount_due_ntd)) > 0 THEN 'partially_paid'
+         ELSE 'payable'
+       END AS payment_status
+FROM staff_obligations obligations
+LEFT JOIN staff_payable_projections projection
+  ON projection.obligation_identity = obligations.obligation_identity
+WHERE obligations.staff_id = %s
+  AND obligations.due_date IS NULL
+  AND obligations.direction = 'payable_to_staff'
+  AND obligations.obligation_identity NOT LIKE 'staff-handover:%%'
+  AND obligations.status <> 'cancelled'
+GROUP BY obligations.assignment_id, obligations.case_no, obligations.staff_id
+ORDER BY obligations.case_no ASC, obligations.assignment_id ASC
+"""
+
+
+_UNSCHEDULED_TRANSACTIONS_SQL = """
+SELECT obligations.assignment_id,
+       obligations.case_no,
+       events.id AS payout_event_id,
+       events.event_type,
+       events.occurred_on,
+       SUM(links.allocated_amount_ntd) AS allocated_amount_ntd
+FROM staff_obligations obligations
+JOIN staff_payout_obligation_links links
+  ON links.obligation_identity = obligations.obligation_identity
+JOIN staff_payout_events events
+  ON events.id = links.payout_event_id
+WHERE obligations.staff_id = %s
+  AND obligations.due_date IS NULL
+  AND obligations.direction = 'payable_to_staff'
+  AND obligations.status <> 'cancelled'
+GROUP BY obligations.assignment_id, obligations.case_no,
          events.id, events.event_type, events.occurred_on
 ORDER BY events.occurred_on ASC, events.id ASC
 """

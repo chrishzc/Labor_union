@@ -30,6 +30,32 @@ def _write_stable(path: Path, content: bytes, *, modified_at: float = 100.0) -> 
     os.utime(path, (modified_at, modified_at))
 
 
+@pytest.mark.parametrize("finalized", [False, True])
+def test_committed_signback_purge_removes_exact_pdf_and_can_replay(tmp_path: Path, finalized: bool) -> None:
+    storage = FileSystemControlledFileStorage(tmp_path)
+    content = b"%PDF-1.4 original signed contract"
+    digest = hashlib.sha256(content).hexdigest()
+    staged = storage.put_staged(
+        idempotency_key="contract-rematch-purge-1", filename="signed.pdf", mime_type="application/pdf", content=content,
+    )
+    locator = "orders/DEMO-REF/old-signed.pdf" if finalized else staged.staging_id
+    if finalized:
+        storage.finalize_staged(staged.staging_id, expected_sha256=digest, object_reference=locator)
+    unrelated = tmp_path / "orders" / "OTHER" / "signed.pdf"
+    _write_stable(unrelated, content)
+    request = {
+        "staging_id": staged.staging_id, "storage_locator": locator,
+        "expected_size": len(content), "expected_sha256": digest,
+    }
+    storage.purge_committed_signback(**request)
+    storage.purge_committed_signback(**request)
+    if finalized:
+        assert not (tmp_path / locator).exists()
+    assert unrelated.read_bytes() == content
+    with pytest.raises(ControlledFileStorageError):
+        storage.read_registered_staged(staged.staging_id, expected_sha256=digest)
+
+
 def test_unconfigured_or_missing_root_is_explicit_and_never_created(tmp_path: Path) -> None:
     missing_root = tmp_path / "not-mounted"
 

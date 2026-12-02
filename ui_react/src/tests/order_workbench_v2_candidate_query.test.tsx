@@ -273,24 +273,14 @@ describe('待辦看板 Beta 第 2 階正式候選查詢、候選池寫入與回�
       '加入候選池（兩項未符合）', '加入候選池（等待訂金警示）', '加入候選池（有正式排班）', '加入候選池（未覆蓋服務日）', '加入候選池（來源待核對）',
     ]);
     expect(within(groups[2]).getByText('空閒 4/5 天')).toBeVisible();
-    expect(within(groups[2]).getByText('已有正式排班：案件 115000205、重疊日 2026-09-03、排班期間 2026-08-25 ～ 2026-09-10')).toBeVisible();
-    expect(within(list).getAllByText(/^已有正式排班：/)).toHaveLength(1);
-    const clearGroup = within(groups[0]);
-    expect(clearGroup.queryByText('查看等待訂金保留日期')).not.toBeInTheDocument();
-    expect(groups[0]).not.toHaveTextContent(/僅提醒|2026-09-04|115000206/);
-
-    const advisoryGroup = within(groups[1]);
-    const retainedDates = advisoryGroup.getByText('查看等待訂金保留日期', { selector: 'summary' });
-    expect(retainedDates.closest('details')).not.toHaveAttribute('open');
-    fireEvent.click(retainedDates);
-    expect(advisoryGroup.getByRole('listitem')).toHaveTextContent('其他案件等待訂金保留，僅提醒：2026-09-01（服務時段待確認）');
-
-    expect(groups[1]).not.toHaveTextContent(/空閒/);
-    expect(within(groups[2]).getByText('七天緩衝期重疊，僅提醒：2026-09-02')).toHaveClass('candidate-date-advisory');
-    expect(groups[2]).toHaveTextContent('所需服務日未覆蓋：2026-09-01');
-    expect(groups[3]).toHaveTextContent('既有排程的生效來源或服務時段待核對：2026-09-04');
-    expect(groups[3]).not.toHaveTextContent(/所需服務日未覆蓋|空閒/);
-    expect(list).not.toHaveTextContent(/115000206/);
+    expect(within(groups[0]).queryByText('詳細檔期請查看排班日曆。')).not.toBeInTheDocument();
+    expect(within(groups[1]).getAllByText('詳細檔期請查看排班日曆。')).toHaveLength(1);
+    expect(within(groups[2]).getAllByText('詳細檔期請查看排班日曆。')).toHaveLength(2);
+    expect(within(groups[3]).getAllByText('詳細檔期請查看排班日曆。')).toHaveLength(1);
+    expect(groups[1]).not.toHaveTextContent(/空閒|查看等待訂金保留日期/);
+    expect(groups[3]).not.toHaveTextContent(/空閒/);
+    expect(groups[2]).toHaveTextContent('案件 115000205（2026-08-25 ～ 2026-09-10）');
+    expect(list).not.toHaveTextContent(/115000206|重疊日|2026-09-04/);
     for (const button of buttons) expect(button).toBeEnabled();
     expect(mocks.addCandidates).not.toHaveBeenCalled();
     expect(mocks.sendInformation).not.toHaveBeenCalled();

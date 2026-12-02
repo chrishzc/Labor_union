@@ -23,7 +23,7 @@ class MySqlClientProfileRepository:
         suffix = " FOR UPDATE" if for_update else ""
         with self._connection.cursor() as cursor:
             cursor.execute(
-                "SELECT id AS client_id,client_profile_version,name,gender,phone,email,city,address,"
+                "SELECT id AS client_id,client_profile_version,name,gender,phone,email,city,district,address,"
                 "residence_type,delivery_type,baby_info,notes,due_month,reject_reason,service_type,admin_notes,identity_status FROM clients WHERE id=%s" + suffix,
                 (client_id,),
             )
@@ -33,7 +33,7 @@ class MySqlClientProfileRepository:
         suffix = " FOR UPDATE" if for_update else ""
         with self._connection.cursor() as cursor:
             cursor.execute(
-                "SELECT c.id AS client_id,o.case_no,c.client_profile_version,c.name,c.gender,c.phone,c.email,c.city,c.address,"
+                "SELECT c.id AS client_id,o.case_no,c.client_profile_version,c.name,c.gender,c.phone,c.email,c.city,c.district,c.address,"
                 "c.residence_type,c.delivery_type,c.baby_info,c.notes,c.due_month,c.reject_reason,c.service_type,c.admin_notes,"
                 "c.identity_status,o.status AS order_status,o.actual_start_date,o.actual_end_date FROM orders o "
                 "JOIN clients c ON c.id=o.client_id WHERE o.case_no=%s" + suffix,
@@ -116,11 +116,15 @@ class MySqlClientProfileRepository:
         fields = tuple(sorted(requested))
         assignments = ",".join(f"{field}=%s" for field in fields)
         resulting_version = expected_version + 1
+        values = tuple(
+            (requested[field] or None) if field == "district" else requested[field]
+            for field in fields
+        )
         with self._connection.cursor() as cursor:
             cursor.execute(
                 "UPDATE clients SET " + assignments + ",client_profile_version=%s "
                 "WHERE id=%s AND client_profile_version=%s",
-                tuple(requested[field] for field in fields)
+                values
                 + (resulting_version, client_id, expected_version),
             )
             if cursor.rowcount != 1:

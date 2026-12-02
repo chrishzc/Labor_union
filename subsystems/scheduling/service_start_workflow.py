@@ -75,7 +75,7 @@ class LeaveCase:
 
 @dataclass(frozen=True, slots=True)
 class LeaveCaseAvailability:
-    code: Literal['eligible', 'not_assigned', 'order_status', 'service_data_locked', 'no_adjustable_days']
+    code: Literal['eligible', 'not_assigned', 'not_scheduled', 'order_status', 'service_data_locked', 'no_adjustable_days']
     order_status: str | None = None
 
 

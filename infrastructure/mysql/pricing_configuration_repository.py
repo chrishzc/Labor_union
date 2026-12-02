@@ -1268,7 +1268,7 @@ class MySqlPricingConfigurationRepository:
             tuple(PricingServiceDay(day.service_date, Decimal(str(finance.service_hours_per_day)), day.is_double_pay,
                 day.holiday_hours, day.holiday_hour_segments) for day in finance.charge_days),
             finance.floor_fee.amount,
-            sum(item.adjustment_total.amount for item in payroll_source.payroll.source_terms) if payroll_source else 0,
+            0,
             legacy_amount, frozen_amounts=frozen, frozen_case_total=frozen_total, formal_staff_amount=formal_staff,
             formal_client_amount=sum(item.contracted_amount.amount for item in finance.existing_obligations) if finance.existing_obligations else None)
 

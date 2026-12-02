@@ -1,0 +1,200 @@
+{
+  "contract": "migration-owned-object-descriptors/v1",
+  "release_id": "labor-union-contract-signback-rematch-2026-11-30-v1",
+  "descriptors": {
+    "1089_contract_signback_rematch.sql": {
+      "tables": {
+        "contract_signback_purge_operations": [
+          "rematch_event_id",
+          "case_no",
+          "connection_id",
+          "archive_receipt_id",
+          "archive_receipt_key",
+          "completion_id",
+          "completion_lifecycle_id",
+          "completion_receipt_id",
+          "completion_outbox_id",
+          "file_count",
+          "sealed_at_utc"
+        ],
+        "contract_signback_purge_files": [
+          "rematch_event_id",
+          "file_id",
+          "object_key",
+          "storage_locator",
+          "staging_id",
+          "staging_locator",
+          "size_bytes",
+          "content_sha256",
+          "state",
+          "outcome_code",
+          "finished_at_utc"
+        ]
+      },
+      "parent_columns": {},
+      "indexes": {
+        "contract_signback_purge_operations.PRIMARY": {
+          "non_unique": 0,
+          "columns": [
+            "rematch_event_id"
+          ]
+        },
+        "contract_signback_purge_operations.uq_signback_purge_archive_key": {
+          "non_unique": 0,
+          "columns": [
+            "case_no",
+            "archive_receipt_key"
+          ]
+        },
+        "contract_signback_purge_files.PRIMARY": {
+          "non_unique": 0,
+          "columns": [
+            "file_id"
+          ]
+        },
+        "contract_signback_purge_files.idx_signback_purge_file_operation": {
+          "non_unique": 1,
+          "columns": [
+            "rematch_event_id",
+            "file_id"
+          ]
+        },
+        "contract_signback_purge_files.idx_signback_purge_file_state": {
+          "non_unique": 1,
+          "columns": [
+            "state",
+            "rematch_event_id",
+            "file_id"
+          ]
+        }
+      },
+      "foreign_keys": {
+        "contract_signback_purge_files.fk_signback_purge_file_operation": {
+          "columns": [
+            "rematch_event_id"
+          ],
+          "referenced_table": "contract_signback_purge_operations",
+          "referenced_columns": [
+            "rematch_event_id"
+          ],
+          "update_rule": "RESTRICT",
+          "delete_rule": "RESTRICT"
+        }
+      },
+      "checks": {
+        "contract_signback_purge_operations.chk_signback_purge_archive": "or(and(atom(archive_receipt_idisnull),atom(archive_receipt_keyisnull),atom(file_count=0)),and(atom(archive_receipt_idisnotnull),atom(archive_receipt_keyisnotnull),atom(file_count>0)))",
+        "contract_signback_purge_operations.chk_signback_purge_completion": "and(or(atom(completion_idisnotnull),and(atom(completion_lifecycle_idisnull),atom(completion_receipt_idisnull),atom(completion_outbox_idisnull))),or(atom(completion_lifecycle_idisnotnull),and(atom(completion_receipt_idisnull),atom(completion_outbox_idisnull))))",
+        "contract_signback_purge_files.chk_signback_purge_file_digest": "and(atom(regexp_like(content_sha256,'^[0-9a-f]{64}$')),atom(size_bytes>0))",
+        "contract_signback_purge_files.chk_signback_purge_file_state": "or(and(atom(state='pending'),atom(outcome_codeisnull),atom(finished_at_utcisnull)),and(atom(statein('removed','failed')),atom(outcome_codeisnotnull),atom(finished_at_utcisnotnull)))"
+      },
+      "triggers": [
+        "trg_signback_purge_operation_insert",
+        "trg_signback_purge_operation_update",
+        "trg_signback_purge_operation_delete",
+        "trg_signback_purge_file_insert",
+        "trg_signback_purge_file_update",
+        "trg_signback_purge_file_delete",
+        "trg_order_contract_completion_receipts_before_delete",
+        "trg_order_lifecycle_state_events_before_delete",
+        "trg_order_contract_flow_events_before_delete",
+        "trg_signback_archive_receipt_delete",
+        "trg_signback_completion_outbox_delete",
+        "trg_signback_archive_receipt_insert"
+      ]
+    }
+  },
+  "predecessor_triggers": {
+    "trg_order_contract_completion_receipts_before_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "order_contract_completion_apply_receipts",
+      "action_statement": "atom(beginifnotcoalesce(((@registry_delete_keyisnotnulland@registry_delete_caseisnotnullandexists(select1fromapplication_command_claimscmdwherecmd.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)andcmd.command_family='registry_delete/v1'andcmd.aggregate_identity=(concat('case:',convert(@registry_delete_caseusingutf8mb4))collateutf8mb4_bin))andnotexists(select1fromadmin_command_receiptsreceiptwherereceipt.command_family='registry_delete/v1'andreceipt.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)))and((old.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))),false)thensignalsqlstate'45000'setmessage_text='order_contract_completion_apply_receipts cannot be deleted';endif;end)"
+    },
+    "trg_order_lifecycle_state_events_before_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "order_lifecycle_state_events",
+      "action_statement": "atom(beginifnotcoalesce(((@registry_delete_keyisnotnulland@registry_delete_caseisnotnullandexists(select1fromapplication_command_claimscmdwherecmd.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)andcmd.command_family='registry_delete/v1'andcmd.aggregate_identity=(concat('case:',convert(@registry_delete_caseusingutf8mb4))collateutf8mb4_bin))andnotexists(select1fromadmin_command_receiptsreceiptwherereceipt.command_family='registry_delete/v1'andreceipt.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)))and((old.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))),false)thensignalsqlstate'45000'setmessage_text='order_lifecycle_state_events records cannot be deleted';endif;end)"
+    },
+    "trg_order_contract_flow_events_before_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "order_contract_flow_events",
+      "action_statement": "atom(beginifnotcoalesce(((@registry_delete_keyisnotnulland@registry_delete_caseisnotnullandexists(select1fromapplication_command_claimscmdwherecmd.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)andcmd.command_family='registry_delete/v1'andcmd.aggregate_identity=(concat('case:',convert(@registry_delete_caseusingutf8mb4))collateutf8mb4_bin))andnotexists(select1fromadmin_command_receiptsreceiptwherereceipt.command_family='registry_delete/v1'andreceipt.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)))and((old.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))),false)thensignalsqlstate'45000'setmessage_text='order_contract_flow_events records cannot be deleted';endif;end)"
+    }
+  },
+  "successor_triggers": {
+    "trg_signback_purge_operation_insert": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "INSERT",
+      "event_object_table": "contract_signback_purge_operations",
+      "action_statement": "or(atom(beginifnew.connection_id<>connection_id()),atom(new.sealed_at_utcisnotnull),not(atom(exists(select1fromorder_lifecycle_state_eventseventjoinordersordonord.case_no=event.case_nowhereevent.id=new.rematch_event_idandevent.case_no=new.case_noandevent.trigger_event='service_before_rematch_started'andevent.expected_version=ord.lifecycle_versionandevent.before_status=ord.statusandevent.after_status=ord.statusandord.statusin('待補件','洽談中','訂單成立')))),and(atom(new.archive_receipt_idisnotnull),not(atom(exists(select1fromcontract_signing_command_receiptsreceiptwherereceipt.id=new.archive_receipt_idandreceipt.case_no=new.case_noandreceipt.idempotency_key=new.archive_receipt_keyandreceipt.command_kind='archive_signed_contract'andjson_type(json_extract(receipt.result_snapshot,'$.files'))='ARRAY'andjson_length(receipt.result_snapshot,'$.files')=new.file_count)))),and(atom(new.completion_idisnotnull),not(atom(exists(select1fromorder_contract_flow_eventscompletionwherecompletion.id=new.completion_idandcompletion.case_no=new.case_noandcompletion.event_type='contract_completed')))),and(atom(new.completion_lifecycle_idisnotnull),not(atom(exists(select1fromorder_lifecycle_state_eventsold_eventjoinorder_contract_flow_eventscompletiononcompletion.case_no=old_event.case_noandcompletion.idempotency_key=old_event.idempotency_keywhereold_event.id=new.completion_lifecycle_idandold_event.case_no=new.case_noandold_event.trigger_event='contract_completed'andcompletion.id=new.completion_id)))),and(atom(new.completion_receipt_idisnotnull),not(atom(exists(select1fromorder_contract_completion_apply_receiptsreceiptwherereceipt.id=new.completion_receipt_idandreceipt.case_no=new.case_noandreceipt.contract_event_id=new.completion_idandreceipt.lifecycle_event_id=new.completion_lifecycle_id)))),atom((new.completion_outbox_idisnotnullandnotexists(select1fromorders_domain_outboxoutboxjoinorder_contract_flow_eventscompletiononcompletion.case_no=outbox.case_nowhereoutbox.id=new.completion_outbox_idandoutbox.case_no=new.case_noandoutbox.lifecycle_event_id=new.completion_lifecycle_idandcompletion.id=new.completion_idandoutbox.intent_type='lifecycle_projection_changed'andoutbox.intent_key=concat('contract-completed:',completion.idempotency_key)))thensignalsqlstate'45000'setmessage_text='signback purge requires exact rematch scope';endif;end))"
+    },
+    "trg_signback_purge_operation_update": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "UPDATE",
+      "event_object_table": "contract_signback_purge_operations",
+      "action_statement": "or(atom(beginifold.sealed_at_utcisnotnull),atom(new.sealed_at_utcisnull),atom(old.connection_id<>connection_id()),not(atom(old.rematch_event_id<=>@contract_signback_purge_event)),or(not(atom(new.rematch_event_id<=>old.rematch_event_id)),not(atom(new.case_no<=>old.case_no)),not(atom(new.connection_id<=>old.connection_id)),not(atom(new.archive_receipt_id<=>old.archive_receipt_id)),not(atom(new.archive_receipt_key<=>old.archive_receipt_key)),not(atom(new.completion_id<=>old.completion_id)),not(atom(new.completion_lifecycle_id<=>old.completion_lifecycle_id)),not(atom(new.completion_receipt_id<=>old.completion_receipt_id)),not(atom(new.completion_outbox_id<=>old.completion_outbox_id)),not(atom(new.file_count<=>old.file_count))),atom((selectcount(*)fromcontract_signback_purge_filesfilewherefile.rematch_event_id=old.rematch_event_id)<>old.file_count),atom(exists(select1fromcontract_signing_command_receiptsreceiptwherereceipt.id=old.archive_receipt_id)),atom(exists(select1fromorder_contract_flow_eventscompletionwherecompletion.id=old.completion_id)thensignalsqlstate'45000'setmessage_text='signback purge scope is immutable';endif;end))"
+    },
+    "trg_signback_purge_operation_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "contract_signback_purge_operations",
+      "action_statement": "atom(signalsqlstate'45000'setmessage_text='signback purge operations cannot be deleted')"
+    },
+    "trg_signback_purge_file_insert": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "INSERT",
+      "event_object_table": "contract_signback_purge_files",
+      "action_statement": "or(atom(beginifnew.state<>'pending'),not(atom(exists(select1fromcontract_signback_purge_operationsoperationjoincontract_signing_command_receiptsreceiptonreceipt.id=operation.archive_receipt_idjoincontrolled_file_objectsobjonobj.opaque_object_id=new.file_idjoincontrolled_file_staging_objectsstagingonstaging.id=obj.source_staging_idwhereoperation.rematch_event_id=new.rematch_event_idandoperation.sealed_at_utcisnullandoperation.connection_id=connection_id()andobj.owner_type='contract_signing'andobj.purpose='final_signed_contract'andobj.subject_reference=operation.case_noandobj.object_key=new.object_keyandobj.storage_locator=new.storage_locatorandobj.size_bytes=new.size_bytesandobj.content_sha256=new.content_sha256andstaging.staging_id=new.staging_idandstaging.storage_locator=new.staging_locatorandnew.object_keylike'signed-archive:%'andjson_contains(receipt.result_snapshot,json_object('file_id',new.file_id,'target',substring(new.object_key,16)),'$.files'))thensignalsqlstate'45000'setmessage_text='file must match the original signback archive';endif;end)))"
+    },
+    "trg_signback_purge_file_update": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "UPDATE",
+      "event_object_table": "contract_signback_purge_files",
+      "action_statement": "or(atom(beginifold.state='removed'),atom(new.state='pending'),or(not(atom(new.file_id<=>old.file_id)),not(atom(new.rematch_event_id<=>old.rematch_event_id)),not(atom(new.object_key<=>old.object_key)),not(atom(new.storage_locator<=>old.storage_locator)),not(atom(new.staging_id<=>old.staging_id)),not(atom(new.staging_locator<=>old.staging_locator)),not(atom(new.size_bytes<=>old.size_bytes)),not(atom(new.content_sha256<=>old.content_sha256))),not(atom(exists(select1fromcontract_signback_purge_operationsoperationwhereoperation.rematch_event_id=old.rematch_event_idandoperation.sealed_at_utcisnotnull)thensignalsqlstate'45000'setmessage_text='only a sealed signback file result can be recorded';endif;end)))"
+    },
+    "trg_signback_purge_file_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "contract_signback_purge_files",
+      "action_statement": "atom(signalsqlstate'45000'setmessage_text='signback purge files cannot be deleted')"
+    },
+    "trg_order_contract_completion_receipts_before_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "order_contract_completion_apply_receipts",
+      "action_statement": "atom(beginifnotcoalesce((exists(select1fromcontract_signback_purge_operationsoperationwhereoperation.rematch_event_id=@contract_signback_purge_eventandoperation.case_no=old.case_noandoperation.connection_id=connection_id()andoperation.sealed_at_utcisnullandoperation.completion_receipt_id=old.id))or((@registry_delete_keyisnotnulland@registry_delete_caseisnotnullandexists(select1fromapplication_command_claimscmdwherecmd.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)andcmd.command_family='registry_delete/v1'andcmd.aggregate_identity=(concat('case:',convert(@registry_delete_caseusingutf8mb4))collateutf8mb4_bin))andnotexists(select1fromadmin_command_receiptsreceiptwherereceipt.command_family='registry_delete/v1'andreceipt.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)))and((old.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))),false)thensignalsqlstate'45000'setmessage_text='order_contract_completion_apply_receipts cannot be deleted';endif;end)"
+    },
+    "trg_order_lifecycle_state_events_before_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "order_lifecycle_state_events",
+      "action_statement": "atom(beginifnotcoalesce((old.trigger_event='contract_completed'andexists(select1fromcontract_signback_purge_operationsoperationwhereoperation.rematch_event_id=@contract_signback_purge_eventandoperation.case_no=old.case_noandoperation.connection_id=connection_id()andoperation.sealed_at_utcisnullandoperation.completion_lifecycle_id=old.id))or((@registry_delete_keyisnotnulland@registry_delete_caseisnotnullandexists(select1fromapplication_command_claimscmdwherecmd.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)andcmd.command_family='registry_delete/v1'andcmd.aggregate_identity=(concat('case:',convert(@registry_delete_caseusingutf8mb4))collateutf8mb4_bin))andnotexists(select1fromadmin_command_receiptsreceiptwherereceipt.command_family='registry_delete/v1'andreceipt.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)))and((old.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))),false)thensignalsqlstate'45000'setmessage_text='order_lifecycle_state_events records cannot be deleted';endif;end)"
+    },
+    "trg_order_contract_flow_events_before_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "order_contract_flow_events",
+      "action_statement": "atom(beginifnotcoalesce((old.event_type='contract_completed'andexists(select1fromcontract_signback_purge_operationsoperationwhereoperation.rematch_event_id=@contract_signback_purge_eventandoperation.case_no=old.case_noandoperation.connection_id=connection_id()andoperation.sealed_at_utcisnullandoperation.completion_id=old.id))or((@registry_delete_keyisnotnulland@registry_delete_caseisnotnullandexists(select1fromapplication_command_claimscmdwherecmd.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)andcmd.command_family='registry_delete/v1'andcmd.aggregate_identity=(concat('case:',convert(@registry_delete_caseusingutf8mb4))collateutf8mb4_bin))andnotexists(select1fromadmin_command_receiptsreceiptwherereceipt.command_family='registry_delete/v1'andreceipt.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)))and((old.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))),false)thensignalsqlstate'45000'setmessage_text='order_contract_flow_events records cannot be deleted';endif;end)"
+    },
+    "trg_signback_archive_receipt_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "contract_signing_command_receipts",
+      "action_statement": "and(atom(beginifold.command_kind='archive_signed_contract'),not(atom(coalesce(exists(select1fromcontract_signback_purge_operationsoperationwhereoperation.rematch_event_id=@contract_signback_purge_eventandoperation.case_no=old.case_noandoperation.connection_id=connection_id()andoperation.sealed_at_utcisnullandoperation.archive_receipt_id=old.id)or((@registry_delete_keyisnotnulland@registry_delete_caseisnotnullandexists(select1fromapplication_command_claimscmdwherecmd.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)andcmd.command_family='registry_delete/v1'andcmd.aggregate_identity=(concat('case:',convert(@registry_delete_caseusingutf8mb4))collateutf8mb4_bin))andnotexists(select1fromadmin_command_receiptsreceiptwherereceipt.command_family='registry_delete/v1'andreceipt.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)))and((old.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))),false)thensignalsqlstate'45000'setmessage_text='original signback requires a confirmed rematch or registry deletion';endif;end)))"
+    },
+    "trg_signback_completion_outbox_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "orders_domain_outbox",
+      "action_statement": "and(atom(beginifold.intent_type='lifecycle_projection_changed'),atom(left(old.intent_key,19)='contract-completed:'),not(atom(coalesce(exists(select1fromcontract_signback_purge_operationsoperationwhereoperation.rematch_event_id=@contract_signback_purge_eventandoperation.case_no=old.case_noandoperation.connection_id=connection_id()andoperation.sealed_at_utcisnullandoperation.completion_outbox_id=old.id)or((@registry_delete_keyisnotnulland@registry_delete_caseisnotnullandexists(select1fromapplication_command_claimscmdwherecmd.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)andcmd.command_family='registry_delete/v1'andcmd.aggregate_identity=(concat('case:',convert(@registry_delete_caseusingutf8mb4))collateutf8mb4_bin))andnotexists(select1fromadmin_command_receiptsreceiptwherereceipt.command_family='registry_delete/v1'andreceipt.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)))and((old.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))),false)thensignalsqlstate'45000'setmessage_text='original signback requires a confirmed rematch or registry deletion';endif;end)))"
+    },
+    "trg_signback_archive_receipt_insert": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "INSERT",
+      "event_object_table": "contract_signing_command_receipts",
+      "action_statement": "and(atom(beginifnew.command_kind='archive_signed_contract'),atom(exists(select1fromcontract_signback_purge_operationsoperationwhereoperation.case_no=new.case_noandoperation.archive_receipt_key=new.idempotency_keyandoperation.sealed_at_utcisnotnull)thensignalsqlstate'45000'setmessage_text='original archive was withdrawn by confirmed rematch';endif;end))"
+    }
+  }
+}

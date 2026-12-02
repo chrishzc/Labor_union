@@ -13,7 +13,7 @@ from uuid import uuid4
 import pymysql
 import pytest
 
-from infrastructure.mysql.nas_mutations import PROCEDURES, RELATIONS, call_mutation
+from infrastructure.mysql.nas_mutations import CONTRACT_SIGNBACK_PURGE_PROCEDURE, PROCEDURES, RELATIONS, call_mutation
 from infrastructure.mysql.nas_permissions import PROFILES, account_names, permission_plan, verify_runtime_permissions
 
 
@@ -126,14 +126,15 @@ def test_line_cannot_write_core_approve_or_read_account_secrets(engine):
 
 
 # These operations have their own fixtures and transaction assertions below.
-LINE_IDENTITY_DELETE_PROCEDURES = {
+SEPARATE_PROCEDURE_FIXTURES = {
     'lu_nas_delete_revoked_line_binding_v1',
     'lu_nas_delete_pending_line_review_v1',
     'lu_nas_delete_pending_line_pairing_v1',
+    CONTRACT_SIGNBACK_PURGE_PROCEDURE,
 }
 
 
-@pytest.mark.parametrize('name', sorted(set(PROCEDURES) - LINE_IDENTITY_DELETE_PROCEDURES))
+@pytest.mark.parametrize('name', sorted(set(PROCEDURES) - SEPARATE_PROCEDURE_FIXTURES))
 def test_each_procedure_executes_with_allowed_profile_and_outer_rollback(engine, name):
     """A valid mutation changes exactly its scoped rows; rollback restores them."""
     profile = PROCEDURES[name][2][0]
@@ -152,6 +153,43 @@ def test_each_procedure_executes_with_allowed_profile_and_outer_rollback(engine,
         assert scalar(runtime, *probe) == after
     with connect(engine) as admin:
         assert scalar(admin, *probe) == after
+
+
+def test_signback_purge_requires_same_case_rematch_and_uses_outer_transaction(engine, monkeypatch):
+    from infrastructure.mysql.contract_signback_purge_repository import MySqlContractSignbackPurgeRepository
+
+    monkeypatch.setenv('DEPLOYMENT_PROFILE', 'nas')
+    case = 'nas-signback-' + uuid4().hex
+    other = 'nas-signback-' + uuid4().hex
+    with connect(engine, 'root') as admin:
+        for case_no in (case, other):
+            client = execute(admin, 'INSERT INTO clients(name,case_no) VALUES (%s,%s)', ('test', case_no))
+            execute(admin, "INSERT INTO orders(case_no,client_id,status,contract_identity) "
+                    "VALUES (%s,%s,'訂單成立','initial-contract')", (case_no, client))
+            execute(admin, "INSERT INTO order_contract_flow_events(case_no,contract_identity,event_type,actor,reason,idempotency_key) "
+                    "VALUES (%s,'initial-contract','contract_completed','test','test',%s)", (case_no, case_no))
+        admin.commit()
+
+    lifecycle = 'SELECT COUNT(*) FROM order_contract_flow_events WHERE case_no=%s'
+    with connect(engine, 'management') as runtime:
+        denied(runtime, 'DELETE FROM order_contract_flow_events WHERE case_no=%s', (case,))
+        denied(runtime, f'CALL `{CONTRACT_SIGNBACK_PURGE_PROCEDURE}`(%s,%s)', (case, 0), numbers=(1644,))
+        repository = MySqlContractSignbackPurgeRepository(runtime)
+        for should_commit in (False, True):
+            expected = repository.preview(case, for_update=True)
+            event_id = execute(runtime, "INSERT INTO order_lifecycle_state_events "
+                "(case_no,trigger_event,before_status,after_status,actor,business_date,expected_version,idempotency_key,facts_snapshot) "
+                "VALUES (%s,'service_before_rematch_started','訂單成立','訂單成立','test','2026-11-30',0,%s,JSON_OBJECT())",
+                (case, 'rematch-' + case))
+            assert repository.purge_for_rematch(case, event_id, expected=expected).signed_count == 0
+            assert (scalar(runtime, lifecycle, (case,)), scalar(runtime, lifecycle, (other,))) == (0, 1)
+            if should_commit:
+                runtime.commit()
+            else:
+                runtime.rollback()
+                assert scalar(runtime, lifecycle, (case,)) == 1
+    with connect(engine, 'root') as admin:
+        assert (scalar(admin, lifecycle, (case,)), scalar(admin, lifecycle, (other,))) == (0, 1)
 
 
 def seed_operation(admin, name):
@@ -255,7 +293,7 @@ def seed_operation(admin, name):
     raise AssertionError(name)
 
 
-@pytest.mark.parametrize('name', sorted(set(PROCEDURES) - LINE_IDENTITY_DELETE_PROCEDURES - {'lu_nas_delete_holiday_v1'}))
+@pytest.mark.parametrize('name', sorted(set(PROCEDURES) - SEPARATE_PROCEDURE_FIXTURES - {'lu_nas_delete_holiday_v1'}))
 def test_stale_arguments_rejected_and_unrelated_work_stays_in_outer_transaction(engine, name):
     with connect(engine) as admin:
         args, probe, before, _ = seed_operation(admin,name)

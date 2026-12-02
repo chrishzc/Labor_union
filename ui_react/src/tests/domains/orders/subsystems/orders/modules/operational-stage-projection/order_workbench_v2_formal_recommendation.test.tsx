@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   query: vi.fn(), createSingleCaregiverPlan: vi.fn(), queryMatchingPlanReceipt: vi.fn(), queryContactState: vi.fn(),
   recordCustomerDecision: vi.fn(), queryPlan: vi.fn(), getDetail: vi.fn(), getAssignmentPlan: vi.fn(),
   sendCustomerConfirmation: vi.fn(), previewCustomerConfirmation: vi.fn(), recordFormalPlanWillingness: vi.fn(),
+  registryQuery: vi.fn(), registryPreview: vi.fn(), registryApply: vi.fn(),
   coreTimelines: vi.fn(), getTerms: vi.fn(), replacementQuery: vi.fn(), replacementPreview: vi.fn(), replacementApply: vi.fn(),
 }));
 vi.mock('../../../../../../../api/staff_directory/staff_directory_client', async importOriginal => ({
@@ -42,6 +43,9 @@ vi.mock('../../../../../../../api/scheduling/matching_plan_communication_client'
 } }));
 vi.mock('../../../../../../../api/scheduling/waiting_deposit_lock_client', () => ({ waitingDepositLockClient: { queryPlan: mocks.queryPlan } }));
 vi.mock('../../../../../../../api/orders/order_query_client', () => ({ ordersQueryClient: { getOrderDetail: mocks.getDetail, getAssignmentPlan: mocks.getAssignmentPlan, getOrderTerms: mocks.getTerms } }));
+vi.mock('../../../../../../../api/client_registry/client_registry_client', () => ({ clientRegistryClient: {
+  query: mocks.registryQuery, preview: mocks.registryPreview, apply: mocks.registryApply,
+} }));
 
 const CASE = '115000285';
 const profilePreview = (staffId: number, staffName: string) => ({
@@ -73,6 +77,21 @@ function plan(command?: { caseNo: string; actor: string; asOf: string; key: stri
 let exists: boolean;
 let contact: FormalPlanContactState;
 let activeLockId: number | null;
+let contractNoteValue: string;
+let contractNoteVersion: number;
+function registryDetail() {
+  return {
+    case_no: CASE,
+    client: {
+      client_id: 7,
+      version: contractNoteVersion,
+      values: { notes: contractNoteValue },
+      field_capabilities: {
+        notes: { owner: 'client_profile', editable: true, reason: null, options: null },
+      },
+    },
+  };
+}
 function activePlan() {
   return { planId: 51, status: contact.plan.status, activeLockId, planVersion: 1,
     segments: contact.segments.map((segment, index) => ({ segmentId: segment.segment_id, sequence: index + 1,
@@ -134,6 +153,23 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
     vi.spyOn(sessionClient, 'getUser').mockReturnValue({ username: 'operator-1' } as never);
     vi.spyOn(staffWebProfileClient, 'publishedProfile').mockResolvedValue({ name: '月嫂甲', groups: [] });
     exists = false; contact = contactState(); activeLockId = null;
+    contractNoteValue = 'A'; contractNoteVersion = 0;
+    mocks.registryQuery.mockImplementation(async () => registryDetail());
+    mocks.registryPreview.mockImplementation(async (_caseNo, _owner, changes, expectedVersion) => ({
+      owner: 'client_profile', aggregate_identity: CASE, current_version: expectedVersion,
+      before: { notes: contractNoteValue }, after: { notes: changes.notes },
+      preview_fingerprint: 'b'.repeat(64),
+    }));
+    mocks.registryApply.mockImplementation(async (_caseNo, _owner, changes, expectedVersion) => {
+      contractNoteValue = changes.notes ?? '';
+      contractNoteVersion = expectedVersion + 1;
+      return {
+        owner: 'client_profile', aggregate_identity: CASE,
+        resulting_version: contractNoteVersion, changed_fields: ['notes'],
+        preview_fingerprint: 'b'.repeat(64), idempotency_key: 'contract-note-test',
+        replayed: false, readback: { notes: contractNoteValue },
+      };
+    });
     mocks.query.mockResolvedValue(pool());
     mocks.getDetail.mockResolvedValue({ case_no: CASE, order_status: '訂單成立' });
     mocks.getAssignmentPlan.mockResolvedValue({ service_started: false, assignments: [] });
@@ -146,11 +182,17 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
       case_no: CASE, plan_id: 51, expected_version: expectedVersion,
       order_information_1_ready: true, order_information_2_ready: true,
       weekly_service_ready: true, weekly_service_row_count: 1,
+      estimated_installments: {
+        deposit_amount_ntd: 13000, first_payment_amount_ntd: 45000,
+        second_payment_amount_ntd: 3000, floor_fee_ntd: 1000,
+        total_amount_ntd: 61000,
+      },
+      special_leave_reminders: ['2026-09-03 國定假日：服務區間內國定假日，是否服務依雙方議定'],
       order_information_1: [{ segment_id: 71, staff_id: 8892, staff_name: '月嫂甲', text: '訂單資訊－1',
         line_sections: [{ title: '客戶付款約定', rows: [['客戶應付總額', 'NT$ 48,000']] }] }],
       order_information_2: [{ segment_id: 71, staff_id: 8892, staff_name: '月嫂甲', text: '訂單資訊－2',
         line_sections: [{ title: '飲食與照護需求', rows: [['飲食習慣', '清淡']] }] }],
-      weekly_service_rows: [{ serial_number: 1, staff_name: '月嫂甲', week_start_date: '2026-09-01', week_end_date: '2026-09-07', service_hours_per_day: 8, weekly_work_days: 5, weekly_hours: 40 }],
+      weekly_service_rows: [{ serial_number: 1, staff_name: '月嫂甲', week_start_date: '2026-09-01', week_end_date: '2026-09-07', service_hours_per_day: 8, weekly_work_days: 5, weekly_hours: 40, special_leave_text: '2026-09-03 國定假日：服務區間內國定假日，是否服務依雙方議定' }],
       caregiver_web_profiles: [profilePreview(8892, '月嫂甲')],
       blockers: [], send_allowed: true,
     }));
@@ -487,6 +529,38 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
     expect(mocks.createSingleCaregiverPlan).not.toHaveBeenCalled();
     expect(onObserved).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('button', { name: '寄送確認資訊給客戶' })).not.toBeInTheDocument();
+  });
+
+  it('第五步可保存並清除 F41 契約備註，且預覽顯示分期與特殊休假提醒', async () => {
+    await openExisting();
+    const note = await screen.findByLabelText('契約備註');
+    await waitFor(() => expect(note).toHaveValue('A'));
+
+    const previewCallsBeforeSave = mocks.previewCustomerConfirmation.mock.calls.length;
+    fireEvent.change(note, { target: { value: 'B' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存契約備註' }));
+    await screen.findByText('契約備註已保存並重新載入。');
+    expect(note).toHaveValue('B');
+    await waitFor(() => expect(mocks.previewCustomerConfirmation.mock.calls.length).toBeGreaterThan(previewCallsBeforeSave));
+    expect(mocks.registryPreview).toHaveBeenCalledWith(CASE, 'profile', { notes: 'B' }, 0);
+    expect(mocks.registryApply).toHaveBeenCalledWith(
+      CASE, 'profile', { notes: 'B' }, 0, 'b'.repeat(64), '第五步契約備註',
+    );
+
+    const previewCallsBeforeClear = mocks.previewCustomerConfirmation.mock.calls.length;
+    fireEvent.click(screen.getByRole('button', { name: '清除契約備註' }));
+    await screen.findByText('契約備註已清除並重新載入。');
+    expect(note).toHaveValue('');
+    await waitFor(() => expect(mocks.previewCustomerConfirmation.mock.calls.length).toBeGreaterThan(previewCallsBeforeClear));
+    expect(mocks.registryPreview).toHaveBeenLastCalledWith(CASE, 'profile', { notes: '' }, 1);
+    expect(mocks.registryApply).toHaveBeenLastCalledWith(
+      CASE, 'profile', { notes: '' }, 1, 'b'.repeat(64), '第五步契約備註',
+    );
+
+    expect(await screen.findByText('訂金：NT$ 13,000（含樓層費 NT$ 1,000）')).toBeInTheDocument();
+    expect(screen.getByText('第一期：NT$ 45,000')).toBeInTheDocument();
+    expect(screen.getByText('第二期：NT$ 3,000')).toBeInTheDocument();
+    expect(screen.getByText('2026-09-03 國定假日：服務區間內國定假日，是否服務依雙方議定')).toBeInTheDocument();
   });
 
   it('既有方案不重複載入候選池，仍可查看推薦及記錄客戶決定', async () => {
@@ -942,11 +1016,12 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
       case_no: CASE, plan_id: 51, expected_version: 4,
       order_information_1_ready: true, order_information_2_ready: true,
       weekly_service_ready: true, weekly_service_row_count: 1,
+      special_leave_reminders: [],
       order_information_1: [{ segment_id: 71, staff_id: 8892, staff_name: '月嫂甲', text: '訂單資訊－1',
         line_sections: [{ title: '客戶付款約定', rows: [['客戶應付總額', 'NT$ 48,000']] }] }],
       order_information_2: [{ segment_id: 71, staff_id: 8892, staff_name: '月嫂甲', text: '訂單資訊－2',
         line_sections: [{ title: '飲食與照護需求', rows: [['飲食習慣', '清淡']] }] }],
-      weekly_service_rows: [{ serial_number: 1, staff_name: '月嫂甲', week_start_date: '2026-09-01', week_end_date: '2026-09-07', service_hours_per_day: 8, weekly_work_days: 5, weekly_hours: 40 }],
+      weekly_service_rows: [{ serial_number: 1, staff_name: '月嫂甲', week_start_date: '2026-09-01', week_end_date: '2026-09-07', service_hours_per_day: 8, weekly_work_days: 5, weekly_hours: 40, special_leave_text: '' }],
       caregiver_web_profiles: [profilePreview(8892, '月嫂甲')],
       blockers: [],
       send_allowed: true,

@@ -27,9 +27,6 @@ vi.mock('../../../../../../../api/scheduling/matching_plan_communication_client'
   previewCustomerConfirmation: mocks.previewConfirmation,
   sendCustomerConfirmation: mocks.sendConfirmation,
 } }));
-vi.mock('../../../../../../../components/ServiceBeforeReplacementActions', () => ({ ServiceBeforeReplacementActions: ({ onCommitted }: { onCommitted: () => Promise<void> }) => (
-  <button type="button" onClick={() => void onCommitted()}>模擬正式更換完成</button>
-) }));
 vi.mock('../../../../../../../components/MatchingScheduleAndAssignmentActions', () => ({ MatchingScheduleAndAssignmentActions: () => null }));
 const CASE = 'CASE-OWNER-CALLBACK';
 function terms(updated = false): OrderTerms {
@@ -81,11 +78,12 @@ describe('實際 owner 元件只在正式回讀成立後通知外層', () => {
       case_no: CASE, plan_id: 51, expected_version: 4,
       order_information_1_ready: true, order_information_2_ready: true,
       weekly_service_ready: true, weekly_service_row_count: 1,
+      special_leave_reminders: [],
       order_information_1: [{ segment_id: 71, staff_id: 8, staff_name: '測試月嫂', text: '訂單資訊－1',
         line_sections: [{ title: '服務安排', rows: [['約定開始日', '2026-09-01']] }] }],
       order_information_2: [{ segment_id: 71, staff_id: 8, staff_name: '測試月嫂', text: '訂單資訊－2',
         line_sections: [{ title: '照護需求', rows: [['每日服務時數', '8 小時']] }] }],
-      weekly_service_rows: [{ serial_number: 1, staff_id: 8, staff_name: '測試月嫂', week_start_date: '2026-09-01', week_end_date: '2026-09-02', service_hours_per_day: 8, weekly_work_days: 2, weekly_hours: 16 }],
+      weekly_service_rows: [{ serial_number: 1, staff_id: 8, staff_name: '測試月嫂', week_start_date: '2026-09-01', week_end_date: '2026-09-02', service_hours_per_day: 8, weekly_work_days: 2, weekly_hours: 16, special_leave_text: '' }],
       caregiver_web_profiles: [{ staff_id: 8, staff_name: '測試月嫂', admin_preview_url: '/api/v1/admin/staff-web-profile/8/preview' }],
       blockers: [], send_allowed: true,
     } satisfies CustomerConfirmationPreview);
@@ -117,16 +115,13 @@ describe('實際 owner 元件只在正式回讀成立後通知外層', () => {
     expect(onObserved).toHaveBeenCalledTimes(1); expect(mocks.pool).toHaveBeenCalledTimes(2);
   });
 
-  it('正式指派單純 GET 不刷新父頁形成迴圈，更換完成後的 GET 才通知', async () => {
+  it('正式指派初次載入只查詢一次，不通知父頁刷新', async () => {
     mocks.active.mockRejectedValue(new ApiHttpError(404, 'resource_not_found', '無媒合方案'));
     const onObserved = vi.fn(); render(<OrderAssignmentPlanPanel caseNo={CASE} onObserved={onObserved} />);
     await screen.findByRole('region', { name: `案件 ${CASE} 正式指派與排班回讀` });
     await waitFor(() => expect(mocks.assignment).toHaveBeenCalledTimes(1));
     expect(screen.queryByText('查看目前月嫂與排班明細')).not.toBeInTheDocument();
     expect(onObserved).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: '服務前更換月嫂' }));
-    fireEvent.click(screen.getByRole('button', { name: '模擬正式更換完成' }));
-    await waitFor(() => expect(onObserved).toHaveBeenCalledTimes(1)); expect(mocks.assignment).toHaveBeenCalledTimes(2);
   });
 
   it('履歷命令已送出後卸載，晚回來的 receipt 不通知另一個畫面', async () => {

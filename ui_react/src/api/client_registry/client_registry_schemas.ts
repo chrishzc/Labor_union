@@ -13,7 +13,7 @@ const profileValues = z.strictObject({
   service_type: nullableText.optional(),
   due_month: nullableText.optional(), reject_reason: nullableText.optional(),
   name: nullableText, gender: nullableText, phone: nullableText, city: nullableText,
-  address: nullableText, residence_type: nullableText, delivery_type: nullableText,
+  district: nullableText.optional(), address: nullableText, residence_type: nullableText, delivery_type: nullableText,
   baby_info: nullableText, notes: nullableText,
 });
 const beclassValues = z.strictObject({

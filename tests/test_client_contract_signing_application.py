@@ -192,10 +192,12 @@ class _ReplayConnection:
 
 
 class _ReplayCursor:
-    def execute(self, _statement, _parameters=()) -> None:
-        pass
+    def execute(self, statement, _parameters=()) -> None:
+        self.checking_withdrawal = "FROM contract_signback_purge_extra_files" in statement
 
     def fetchone(self):
+        if self.checking_withdrawal:
+            return None
         return {
             "document_version_id": 7,
             "id": 8,

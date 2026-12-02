@@ -177,14 +177,14 @@ def lock_order_lifecycle_command_envelope(
     cursor.execute("SELECT control_type, control_key, scope, state, current_event_id,\n                  release_policy, expires_at_utc, confirmed_start_date,\n                  deposit_settlement_identity_hash, reason, changed_by\n           FROM order_lifecycle_control_state\n           WHERE case_no = %s\n           ORDER BY control_type, control_key\n           FOR UPDATE", (case_no,))
     state_values = cursor.fetchall()
     if not isinstance(state_values, Sequence) or isinstance(state_values, (str, bytes)): raise TypeError("control state query must return a sequence")
-    control_states, identities = [], []
+    control_states, identities = [], set()
     for index, value in enumerate(state_values):
         row = _exact_mapping(value, _CONTROL_STATE_KEYS, f"control_states[{index}]")
         _validate_control_state(row)
         identity = (str(row["control_type"]), str(row["control_key"]))
         if identity in identities: raise ValueError("control state identity is duplicated")
-        identities.append(identity); control_states.append(_freeze_row(row))
-    if identities != sorted(identities): raise ValueError("control states are not in canonical order")
+        identities.add(identity); control_states.append(_freeze_row(row))
+    control_states.sort(key=lambda row: (str(row["control_type"]), str(row["control_key"])))
     cursor.execute("SELECT id, case_no, control_type, control_key, scope, action,\n                  actor, reason, expected_version, idempotency_key,\n                  payload_hash, payload_snapshot\n           FROM order_lifecycle_control_events\n           WHERE case_no = %s AND idempotency_key = %s\n           FOR UPDATE", (case_no, idempotency_key))
     control_event = _optional_exact_mapping(cursor.fetchone(), _CONTROL_EVENT_KEYS, "existing control event")
     if control_event is not None: _validate_control_event(control_event, case_no=case_no, idempotency_key=idempotency_key)

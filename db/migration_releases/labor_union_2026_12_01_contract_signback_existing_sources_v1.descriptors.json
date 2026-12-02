@@ -1,0 +1,196 @@
+{
+  "contract": "migration-owned-object-descriptors/v1",
+  "release_id": "labor-union-contract-signback-existing-sources-2026-12-01-v1",
+  "descriptors": {
+    "1090_contract_signback_existing_sources.sql": {
+      "tables": {
+        "contract_signback_purge_extra_files": [
+          "rematch_event_id",
+          "source_kind",
+          "source_document_id",
+          "storage_object_id",
+          "file_id",
+          "object_key",
+          "storage_locator",
+          "staging_id",
+          "staging_locator",
+          "size_bytes",
+          "content_sha256",
+          "legacy_receipt_keys",
+          "state",
+          "outcome_code",
+          "finished_at_utc"
+        ]
+      },
+      "parent_columns": {},
+      "indexes": {
+        "contract_signback_purge_extra_files.PRIMARY": {
+          "non_unique": 0,
+          "columns": [
+            "file_id"
+          ]
+        },
+        "contract_signback_purge_extra_files.idx_signback_extra_operation": {
+          "non_unique": 1,
+          "columns": [
+            "rematch_event_id",
+            "file_id"
+          ]
+        },
+        "contract_signback_purge_extra_files.idx_signback_extra_state": {
+          "non_unique": 1,
+          "columns": [
+            "state",
+            "rematch_event_id",
+            "file_id"
+          ]
+        },
+        "contract_signback_purge_extra_files.idx_signback_extra_document": {
+          "non_unique": 1,
+          "columns": [
+            "source_kind",
+            "source_document_id",
+            "rematch_event_id"
+          ]
+        }
+      },
+      "foreign_keys": {
+        "contract_signback_purge_extra_files.fk_signback_extra_operation": {
+          "columns": [
+            "rematch_event_id"
+          ],
+          "referenced_table": "contract_signback_purge_operations",
+          "referenced_columns": [
+            "rematch_event_id"
+          ],
+          "update_rule": "RESTRICT",
+          "delete_rule": "RESTRICT"
+        }
+      },
+      "checks": {
+        "contract_signback_purge_extra_files.chk_signback_extra_digest": "and(atom(regexp_like(content_sha256,'^[0-9a-f]{64}$','c')),atom(size_bytes>0))",
+        "contract_signback_purge_extra_files.chk_signback_extra_source": "and(atom(json_type(legacy_receipt_keys)='ARRAY'),or(and(atom(source_kind='legacy_return'),atom(staging_idisnull),atom(staging_locatorisnull)),and(atom(source_kind='final_document'),atom(staging_idisnotnull),atom(staging_locatorisnotnull),atom(json_length(legacy_receipt_keys)=0))))",
+        "contract_signback_purge_extra_files.chk_signback_extra_state": "or(and(atom(state='pending'),atom(outcome_codeisnull),atom(finished_at_utcisnull)),and(atom(statein('removed','failed')),atom(outcome_codeisnotnull),atom(finished_at_utcisnotnull)))"
+      },
+      "triggers": [
+        "trg_signback_extra_file_insert",
+        "trg_signback_extra_file_update",
+        "trg_signback_extra_file_delete",
+        "trg_signback_extra_seal",
+        "trg_signback_extra_receipt_insert",
+        "trg_contract_document_versions_before_update",
+        "trg_contract_document_versions_before_delete",
+        "trg_contract_signing_events_before_delete",
+        "trg_contract_external_reports_before_delete",
+        "trg_contract_final_documents_before_delete",
+        "trg_contract_external_receipts_before_delete"
+      ]
+    }
+  },
+  "predecessor_triggers": {
+    "trg_contract_document_versions_before_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "contract_document_versions",
+      "action_statement": "atom(beginifnotcoalesce(((@registry_delete_keyisnotnulland@registry_delete_caseisnotnullandexists(select1fromapplication_command_claimscmdwherecmd.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)andcmd.command_family='registry_delete/v1'andcmd.aggregate_identity=(concat('case:',convert(@registry_delete_caseusingutf8mb4))collateutf8mb4_bin))andnotexists(select1fromadmin_command_receiptsreceiptwherereceipt.command_family='registry_delete/v1'andreceipt.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)))and((old.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))),false)thensignalsqlstate'45000'setmessage_text='contract_document_versions records cannot be deleted';endif;end)"
+    },
+    "trg_contract_external_receipts_before_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "contract_external_signing_receipts",
+      "action_statement": "atom(beginifnotcoalesce(((@registry_delete_keyisnotnulland@registry_delete_caseisnotnullandexists(select1fromapplication_command_claimscmdwherecmd.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)andcmd.command_family='registry_delete/v1'andcmd.aggregate_identity=(concat('case:',convert(@registry_delete_caseusingutf8mb4))collateutf8mb4_bin))andnotexists(select1fromadmin_command_receiptsreceiptwherereceipt.command_family='registry_delete/v1'andreceipt.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)))and((exists(select1fromcontract_final_document_versionsr103where((r103.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))andold.final_document_version_id=r103.id)orexists(select1fromcontract_external_completion_reportsr100where((r100.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))andold.completion_report_id=r100.id)orexists(select1fromcontract_external_signing_sessionsr102where((r102.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))andold.external_signing_session_id=r102.id)))),false)thensignalsqlstate'45000'setmessage_text='contract_external_signing_receipts records cannot be deleted';endif;end)"
+    },
+    "trg_contract_external_reports_before_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "contract_external_completion_reports",
+      "action_statement": "atom(beginifnotcoalesce(((@registry_delete_keyisnotnulland@registry_delete_caseisnotnullandexists(select1fromapplication_command_claimscmdwherecmd.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)andcmd.command_family='registry_delete/v1'andcmd.aggregate_identity=(concat('case:',convert(@registry_delete_caseusingutf8mb4))collateutf8mb4_bin))andnotexists(select1fromadmin_command_receiptsreceiptwherereceipt.command_family='registry_delete/v1'andreceipt.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)))and((old.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))),false)thensignalsqlstate'45000'setmessage_text='contract_external_completion_reports records cannot be deleted';endif;end)"
+    },
+    "trg_contract_final_documents_before_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "contract_final_document_versions",
+      "action_statement": "atom(beginifnotcoalesce(((@registry_delete_keyisnotnulland@registry_delete_caseisnotnullandexists(select1fromapplication_command_claimscmdwherecmd.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)andcmd.command_family='registry_delete/v1'andcmd.aggregate_identity=(concat('case:',convert(@registry_delete_caseusingutf8mb4))collateutf8mb4_bin))andnotexists(select1fromadmin_command_receiptsreceiptwherereceipt.command_family='registry_delete/v1'andreceipt.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)))and((old.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))),false)thensignalsqlstate'45000'setmessage_text='contract_final_document_versions records cannot be deleted';endif;end)"
+    },
+    "trg_contract_signing_events_before_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "contract_signing_events",
+      "action_statement": "atom(beginifnotcoalesce(((@registry_delete_keyisnotnulland@registry_delete_caseisnotnullandexists(select1fromapplication_command_claimscmdwherecmd.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)andcmd.command_family='registry_delete/v1'andcmd.aggregate_identity=(concat('case:',convert(@registry_delete_caseusingutf8mb4))collateutf8mb4_bin))andnotexists(select1fromadmin_command_receiptsreceiptwherereceipt.command_family='registry_delete/v1'andreceipt.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)))and((old.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))),false)thensignalsqlstate'45000'setmessage_text='contract_signing_events records cannot be deleted';endif;end)"
+    },
+    "trg_contract_document_versions_before_update": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "UPDATE",
+      "event_object_table": "contract_document_versions",
+      "action_statement": "atom(signalsqlstate'45000'setmessage_text='contract_document_versions records cannot be updated')"
+    }
+  },
+  "successor_triggers": {
+    "trg_signback_extra_file_insert": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "INSERT",
+      "event_object_table": "contract_signback_purge_extra_files",
+      "action_statement": "or(atom(beginifnew.state<>'pending'),not(atom(exists(select1fromcontract_signback_purge_operationsoperationwhereoperation.rematch_event_id=new.rematch_event_idandoperation.sealed_at_utcisnullandoperation.connection_id=connection_id()and((new.source_kind='legacy_return'andexists(select1fromcontract_document_versionsdocumentjoinmedia_assetsassetonasset.id=document.media_asset_idwheredocument.id=new.source_document_idandcast(document.case_noasbinary)=cast(operation.case_noasbinary)anddocument.document_role='signed_return'andasset.id=new.storage_object_idandasset.category='contract'andasset.storage_provider='local'andasset.owner_type='contract_signing'andcast(asset.owner_idasbinary)=cast(operation.case_noasbinary)andnew.file_id=concat('legacy:',document.id)andcast(new.object_keyasbinary)=cast(asset.storage_keyasbinary)andcast(new.storage_locatorasbinary)=cast(asset.storage_keyasbinary)andnew.size_bytes=asset.file_sizeandcast(new.content_sha256asbinary)=cast(asset.sha256asbinary)andjson_length(new.legacy_receipt_keys)=(selectcount(*)fromcontract_signing_command_receiptsreceiptleftjoincontract_signing_eventseventonevent.id=receipt.signing_event_idandcast(event.case_noasbinary)=cast(operation.case_noasbinary)andevent.event_type='signed_received'wherecast(receipt.case_noasbinary)=cast(operation.case_noasbinary)and(receipt.document_version_id=document.idorevent.document_version_id=document.id))andnotexists(select1fromcontract_signing_command_receiptsreceiptleftjoincontract_signing_eventseventonevent.id=receipt.signing_event_idandcast(event.case_noasbinary)=cast(operation.case_noasbinary)andevent.event_type='signed_received'wherecast(receipt.case_noasbinary)=cast(operation.case_noasbinary)and(receipt.document_version_id=document.idorevent.document_version_id=document.id)andnotjson_contains(new.legacy_receipt_keys,json_quote(receipt.idempotency_key)))))or(new.source_kind='final_document'andexists(select1fromcontract_final_document_versionsdocumentjoincontract_external_signing_sessionssessiononsession.id=document.external_signing_session_idjoincontrolled_file_objectsobjonobj.id=new.storage_object_idjoincontrolled_file_staging_objectsstagingonstaging.id=obj.source_staging_idwheredocument.id=new.source_document_idandcast(document.case_noasbinary)=cast(operation.case_noasbinary)andcast(session.active_case_keyasbinary)=cast(operation.case_noasbinary)andobj.owner_type='contract_signing'andobj.purpose='final_signed_contract'andcast(obj.subject_referenceasbinary)=cast(operation.case_noasbinary)andcast(obj.opaque_object_idasbinary)=cast(new.file_idasbinary)andcast(obj.object_keyasbinary)=cast(new.object_keyasbinary)andcast(obj.storage_locatorasbinary)=cast(new.storage_locatorasbinary)andobj.size_bytes=new.size_bytesandcast(obj.content_sha256asbinary)=cast(new.content_sha256asbinary)andcast(staging.staging_idasbinary)=cast(new.staging_idasbinary)andcast(staging.storage_locatorasbinary)=cast(new.staging_locatorasbinary)andcast(staging.owner_typeasbinary)=cast(obj.owner_typeasbinary)andcast(staging.purposeasbinary)=cast(obj.purposeasbinary)andcast(staging.subject_referenceasbinary)=cast(obj.subject_referenceasbinary)andcast(staging.object_keyasbinary)=cast(obj.object_keyasbinary)andstaging.size_bytes=obj.size_bytesandcast(staging.content_sha256asbinary)=cast(obj.content_sha256asbinary)and((document.controlled_file_object_id=obj.idandcast(obj.object_keyasbinary)=cast('final-signed-contract'asbinary)anddocument.size_bytes=obj.size_bytesandcast(document.content_sha256asbinary)=cast(obj.content_sha256asbinary))orexists(select1fromcontract_external_signing_receiptsreceiptjoinjson_table(receipt.result_snapshot,'$.documents[*]'columns(member_file_idvarchar(64)path'$.controlled_file_id',member_scopevarchar(16)path'$.scope',member_segmentbigintpath'$.matching_segment_id',member_documentbigintpath'$.document_version_id'))receipt_memberoncast(receipt_member.member_file_idasbinary)=cast(obj.opaque_object_idasbinary)wherereceipt.final_document_version_id=document.idandreceipt.external_signing_session_id=session.idandreceipt.command_type='apply_final_signed_contract'andcast(json_unquote(json_extract(receipt.result_snapshot,'$.session_id'))asbinary)=cast(session.external_signing_session_idasbinary)andcast(json_unquote(json_extract(receipt.result_snapshot,'$.document.case_no'))asbinary)=cast(operation.case_noasbinary)andcast(json_unquote(json_extract(receipt.result_snapshot,'$.document.final_document_id'))asbinary)=cast(document.final_document_idasbinary)andreceipt_member.member_document>0and((receipt_member.member_scope='client'andreceipt_member.member_segmentisnull)or(receipt_member.member_scope='staff'andreceipt_member.member_segment>0))andcast(obj.object_keyasbinary)=cast(concat('signed-contract:',session.external_signing_session_id,':',if(receipt_member.member_scope='client','client',concat('staff:',receipt_member.member_segment)),':v',receipt_member.member_document)asbinary)))))))thensignalsqlstate'45000'setmessage_text='file must match an original signback source';endif;end)))"
+    },
+    "trg_signback_extra_file_update": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "UPDATE",
+      "event_object_table": "contract_signback_purge_extra_files",
+      "action_statement": "or(atom(beginifold.state='removed'),atom(new.state='pending'),or(not(atom(new.rematch_event_id<=>old.rematch_event_id)),not(atom(new.source_kind<=>old.source_kind)),not(atom(new.source_document_id<=>old.source_document_id)),not(atom(new.storage_object_id<=>old.storage_object_id)),not(atom(cast(new.file_idasbinary)<=>cast(old.file_idasbinary))),not(atom(cast(new.object_keyasbinary)<=>cast(old.object_keyasbinary))),not(atom(cast(new.storage_locatorasbinary)<=>cast(old.storage_locatorasbinary))),not(atom(cast(new.staging_idasbinary)<=>cast(old.staging_idasbinary))),not(atom(cast(new.staging_locatorasbinary)<=>cast(old.staging_locatorasbinary))),not(atom(new.size_bytes<=>old.size_bytes)),not(atom(cast(new.content_sha256asbinary)<=>cast(old.content_sha256asbinary))),not(atom(new.legacy_receipt_keys<=>old.legacy_receipt_keys))),not(atom(exists(select1fromcontract_signback_purge_operationsoperationwhereoperation.rematch_event_id=old.rematch_event_idandoperation.sealed_at_utcisnotnull)thensignalsqlstate'45000'setmessage_text='only a sealed signback file result can be recorded';endif;end)))"
+    },
+    "trg_signback_extra_file_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "contract_signback_purge_extra_files",
+      "action_statement": "atom(signalsqlstate'45000'setmessage_text='signback purge files cannot be deleted')"
+    },
+    "trg_signback_extra_seal": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "UPDATE",
+      "event_object_table": "contract_signback_purge_operations",
+      "action_statement": "or(atom(beginifexists(select1fromcontract_signback_purge_extra_filesfilejoincontract_document_versionsdocumentondocument.id=file.source_document_idwherefile.rematch_event_id=old.rematch_event_idandfile.source_kind='legacy_return')),atom(exists(select1fromcontract_signback_purge_extra_filesfilejoincontract_final_document_versionsdocumentondocument.id=file.source_document_idwherefile.rematch_event_id=old.rematch_event_idandfile.source_kind='final_document')thensignalsqlstate'45000'setmessage_text='original signback rows must be withdrawn before sealing';endif;end))"
+    },
+    "trg_signback_extra_receipt_insert": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "INSERT",
+      "event_object_table": "contract_signing_command_receipts",
+      "action_statement": "atom(beginifexists(select1fromcontract_signback_purge_operationsoperationjoincontract_signback_purge_extra_filesfileonfile.rematch_event_id=operation.rematch_event_idwherecast(operation.case_noasbinary)=cast(new.case_noasbinary)andoperation.sealed_at_utcisnotnullandfile.source_kind='legacy_return'andjson_contains(file.legacy_receipt_keys,json_quote(new.idempotency_key)))thensignalsqlstate'45000'setmessage_text='original return was withdrawn by confirmed rematch';endif;end)"
+    },
+    "trg_contract_document_versions_before_update": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "UPDATE",
+      "event_object_table": "contract_document_versions",
+      "action_statement": "atom(beginifnot(old.replaces_document_version_idisnotnullandnew.replaces_document_version_idisnullandold.id<=>new.idandcast(old.case_noasbinary)<=>cast(new.case_noasbinary)andold.document_scope<=>new.document_scopeandold.document_role<=>new.document_roleandold.matching_plan_id<=>new.matching_plan_idandold.matching_segment_id<=>new.matching_segment_idandcast(old.document_target_keyasbinary)<=>cast(new.document_target_keyasbinary)andold.source_document_version_id<=>new.source_document_version_idandcast(old.template_keyasbinary)<=>cast(new.template_keyasbinary)andcast(old.template_sha256asbinary)<=>cast(new.template_sha256asbinary)andcast(old.mapping_sha256asbinary)<=>cast(new.mapping_sha256asbinary)andcast(old.facts_snapshot_sha256asbinary)<=>cast(new.facts_snapshot_sha256asbinary)andold.media_asset_id<=>new.media_asset_idandold.version_number<=>new.version_numberandcast(old.created_byasbinary)<=>cast(new.created_byasbinary)andold.created_at<=>new.created_atandexists(select1fromcontract_signback_purge_operationsoperationjoincontract_signback_purge_extra_filesfileonfile.rematch_event_id=operation.rematch_event_idwhereoperation.rematch_event_id=@contract_signback_purge_eventandcast(operation.case_noasbinary)=cast(old.case_noasbinary)andoperation.connection_id=connection_id()andoperation.sealed_at_utcisnullandfile.source_kind='legacy_return'andfile.source_document_id=old.replaces_document_version_id))thensignalsqlstate'45000'setmessage_text='contract_document_versions records cannot be updated';endif;end)"
+    },
+    "trg_contract_document_versions_before_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "contract_document_versions",
+      "action_statement": "atom(beginifnotcoalesce(exists(select1fromcontract_signback_purge_operationsoperationjoincontract_signback_purge_extra_filesfileonfile.rematch_event_id=operation.rematch_event_idwhereoperation.rematch_event_id=@contract_signback_purge_eventandoperation.connection_id=connection_id()andoperation.sealed_at_utcisnullandcast(operation.case_noasbinary)=cast(old.case_noasbinary)andfile.source_kind='legacy_return'andold.document_role='signed_return'andfile.source_document_id=old.idandfile.storage_object_id=old.media_asset_id)or((@registry_delete_keyisnotnulland@registry_delete_caseisnotnullandexists(select1fromapplication_command_claimscmdwherecmd.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)andcmd.command_family='registry_delete/v1'andcmd.aggregate_identity=(concat('case:',convert(@registry_delete_caseusingutf8mb4))collateutf8mb4_bin))andnotexists(select1fromadmin_command_receiptsreceiptwherereceipt.command_family='registry_delete/v1'andreceipt.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)))and((old.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))),false)thensignalsqlstate'45000'setmessage_text='contract_document_versions records cannot be deleted';endif;end)"
+    },
+    "trg_contract_signing_events_before_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "contract_signing_events",
+      "action_statement": "atom(beginifnotcoalesce(exists(select1fromcontract_signback_purge_operationsoperationjoincontract_signback_purge_extra_filesfileonfile.rematch_event_id=operation.rematch_event_idwhereoperation.rematch_event_id=@contract_signback_purge_eventandoperation.connection_id=connection_id()andoperation.sealed_at_utcisnullandcast(operation.case_noasbinary)=cast(old.case_noasbinary)andfile.source_kind='legacy_return'andold.event_type='signed_received'andfile.source_document_id=old.document_version_id)or((@registry_delete_keyisnotnulland@registry_delete_caseisnotnullandexists(select1fromapplication_command_claimscmdwherecmd.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)andcmd.command_family='registry_delete/v1'andcmd.aggregate_identity=(concat('case:',convert(@registry_delete_caseusingutf8mb4))collateutf8mb4_bin))andnotexists(select1fromadmin_command_receiptsreceiptwherereceipt.command_family='registry_delete/v1'andreceipt.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)))and((old.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))),false)thensignalsqlstate'45000'setmessage_text='contract_signing_events records cannot be deleted';endif;end)"
+    },
+    "trg_contract_external_reports_before_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "contract_external_completion_reports",
+      "action_statement": "atom(beginifnotcoalesce(exists(select1fromcontract_signback_purge_operationsoperationjoincontract_signback_purge_extra_filesfileonfile.rematch_event_id=operation.rematch_event_idwhereoperation.rematch_event_id=@contract_signback_purge_eventandoperation.connection_id=connection_id()andoperation.sealed_at_utcisnullandcast(operation.case_noasbinary)=cast(old.case_noasbinary)andfile.source_kind='legacy_return'andfile.source_document_id=old.document_version_id)or((@registry_delete_keyisnotnulland@registry_delete_caseisnotnullandexists(select1fromapplication_command_claimscmdwherecmd.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)andcmd.command_family='registry_delete/v1'andcmd.aggregate_identity=(concat('case:',convert(@registry_delete_caseusingutf8mb4))collateutf8mb4_bin))andnotexists(select1fromadmin_command_receiptsreceiptwherereceipt.command_family='registry_delete/v1'andreceipt.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)))and((old.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))),false)thensignalsqlstate'45000'setmessage_text='contract_external_completion_reports records cannot be deleted';endif;end)"
+    },
+    "trg_contract_final_documents_before_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "contract_final_document_versions",
+      "action_statement": "atom(beginifnotcoalesce(exists(select1fromcontract_signback_purge_operationsoperationjoincontract_signback_purge_extra_filesfileonfile.rematch_event_id=operation.rematch_event_idwhereoperation.rematch_event_id=@contract_signback_purge_eventandoperation.connection_id=connection_id()andoperation.sealed_at_utcisnullandcast(operation.case_noasbinary)=cast(old.case_noasbinary)andfile.source_kind='final_document'andfile.source_document_id=old.idandfile.storage_object_id=old.controlled_file_object_id)or((@registry_delete_keyisnotnulland@registry_delete_caseisnotnullandexists(select1fromapplication_command_claimscmdwherecmd.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)andcmd.command_family='registry_delete/v1'andcmd.aggregate_identity=(concat('case:',convert(@registry_delete_caseusingutf8mb4))collateutf8mb4_bin))andnotexists(select1fromadmin_command_receiptsreceiptwherereceipt.command_family='registry_delete/v1'andreceipt.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)))and((old.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))),false)thensignalsqlstate'45000'setmessage_text='contract_final_document_versions records cannot be deleted';endif;end)"
+    },
+    "trg_contract_external_receipts_before_delete": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "DELETE",
+      "event_object_table": "contract_external_signing_receipts",
+      "action_statement": "atom(beginifnotcoalesce(exists(select1fromcontract_signback_purge_operationsoperationjoincontract_signback_purge_extra_filesfileonfile.rematch_event_id=operation.rematch_event_idjoincontract_external_completion_reportsreportonreport.id=old.completion_report_idandreport.external_signing_session_id=old.external_signing_session_idwhereoperation.rematch_event_id=@contract_signback_purge_eventandoperation.connection_id=connection_id()andoperation.sealed_at_utcisnullandcast(operation.case_noasbinary)=cast(report.case_noasbinary)andfile.source_kind='legacy_return'andfile.source_document_id=report.document_version_id)orexists(select1fromcontract_signback_purge_operationsoperationjoincontract_signback_purge_extra_filesfileonfile.rematch_event_id=operation.rematch_event_idjoincontract_final_document_versionsdocumentondocument.id=old.final_document_version_idanddocument.external_signing_session_id=old.external_signing_session_idwhereoperation.rematch_event_id=@contract_signback_purge_eventandoperation.connection_id=connection_id()andoperation.sealed_at_utcisnullandcast(operation.case_noasbinary)=cast(document.case_noasbinary)andfile.source_kind='final_document'andold.command_type='apply_final_signed_contract'andfile.source_document_id=document.idandfile.storage_object_id=document.controlled_file_object_idandnotexists(select1fromjson_table(old.result_snapshot,'$.documents[*]'columns(member_file_idvarchar(64)path'$.controlled_file_id'))receipt_memberwherenotexists(select1fromcontract_signback_purge_extra_filesmember_filewheremember_file.rematch_event_id=operation.rematch_event_idandmember_file.source_kind='final_document'andmember_file.source_document_id=document.idandcast(member_file.file_idasbinary)=cast(receipt_member.member_file_idasbinary))))or((@registry_delete_keyisnotnulland@registry_delete_caseisnotnullandexists(select1fromapplication_command_claimscmdwherecmd.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)andcmd.command_family='registry_delete/v1'andcmd.aggregate_identity=(concat('case:',convert(@registry_delete_caseusingutf8mb4))collateutf8mb4_bin))andnotexists(select1fromadmin_command_receiptsreceiptwherereceipt.command_family='registry_delete/v1'andreceipt.idempotency_key=(convert(@registry_delete_keyusingutf8mb4)collateutf8mb4_bin)))and((exists(select1fromcontract_final_document_versionsr103where((r103.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))andold.final_document_version_id=r103.id)orexists(select1fromcontract_external_completion_reportsr100where((r100.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))andold.completion_report_id=r100.id)orexists(select1fromcontract_external_signing_sessionsr102where((r102.case_no=(convert(@registry_delete_caseusingutf8mb4)collateutf8mb4_unicode_ci)))andold.external_signing_session_id=r102.id)))),false)thensignalsqlstate'45000'setmessage_text='contract_external_signing_receipts records cannot be deleted';endif;end)"
+    }
+  }
+}

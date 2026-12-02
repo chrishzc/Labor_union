@@ -31,6 +31,8 @@ from domains.finance_import.planning import (
     ClientReceiptReviewDiagnostic,
     FinanceClassificationType,
     FinanceImportDisposition,
+    STAFF_FUNDING_SEGMENT_CLIENT_EVIDENCE,
+    STAFF_FUNDING_SEGMENT_SUBSIDY_EVIDENCE,
 )
 from domains.government_subsidy.ledger import (
     GovernmentSubsidyDomainError,
@@ -119,6 +121,7 @@ _VERIFIED_OUTGOING_NAME_EVIDENCE = frozenset({
     "unique_client_refund_name_month_fee_matched",
     "outgoing_client_refund_multiple_fee_matches",
 })
+_STAFF_CONFIRMED_SPLIT_SEGMENT_EVIDENCE = "staff-subsidy-split-confirmed-segment"
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +255,7 @@ class MySqlFinanceImportOwningDomainComposite:
             result.balance.pending_refund_ntd, result.balance.new_refund_ntd,
             tuple(CorrectionAllocation(item.identity, MoneyNTD(amount))
                   for item, amount in terminal_receipt_allocations(result)), result.fingerprint,
+            original_deposit_ntd=result.original_deposit_ntd,
         )
 
     def _preview_client_refund_owner(self, candidate, correlation_id):
@@ -406,8 +410,11 @@ class MySqlFinanceImportOwningDomainComposite:
             StaffPayoutEventType.PAYOUT,
             (_row_id(candidate.row_identity),),
             _target_identities(candidate),
-            confirm_subsidy_split=bool(getattr(candidate, 'subsidy_preflight', None)
-                                      and candidate.subsidy_preflight.staff_confirm_split),
+            confirm_subsidy_split=bool(
+                (getattr(candidate, 'subsidy_preflight', None)
+                 and candidate.subsidy_preflight.staff_confirm_split)
+                or _STAFF_CONFIRMED_SPLIT_SEGMENT_EVIDENCE in getattr(candidate, 'evidence', ())
+            ),
         )
         repository = MySqlStaffPayoutRepository(self._connection)
         workflow = StaffPayoutReconciliationWorkflow(
@@ -1158,6 +1165,51 @@ def _monthly_payout_target_candidates(rows, trans_date, amount, *, by_case=False
     return tuple(eligible)
 
 
+def _confirmed_split_segment(connection, candidate, row, funding, *, for_update: bool = False):
+    """Derive one already-confirmed scheme-one segment through the Staff Payables owner.
+
+    The bank row never confirms scheme one by itself here. The formal payable
+    row must carry the latest saved ``split`` plan evidence before the owner is
+    asked to preview anything; the owner still validates completion, amounts,
+    funding settlements and the payout candidate.
+    """
+    if (
+        not row.get("case_no")
+        or row.get("split_plan_scheme") != "split"
+        or not row.get("split_plan_version")
+    ):
+        return "staff_installment_funding_unconfirmed", None
+    workflow = StaffPayoutReconciliationWorkflow(
+        MySqlStaffPayoutRepository(connection), BorrowedTransactionUnitOfWork,
+    )
+    selection = StaffPayoutSelection(
+        StaffPayoutEventType.PAYOUT,
+        (_row_id(candidate.row_identity),),
+        (str(row["obligation_identity"]),),
+        confirm_subsidy_split=True,
+    )
+    try:
+        preview = workflow.preview(
+            selection,
+            CorrelationId(f"finance-import-staff-split-preview:{candidate.row_identity}:{row['obligation_identity']}"),
+            for_update=for_update,
+        )
+    except StaffPayoutReconciliationError as error:
+        if error.error.category not in {ErrorCategory.DOMAIN_BLOCKED, ErrorCategory.CONFLICT}:
+            raise
+        return error.error.code, None
+    split = preview.subsidy_split
+    if split is None or not split.plan_already_split:
+        return "staff_installment_funding_unconfirmed", None
+    remaining = split.client_remaining_ntd if funding == "client" else split.subsidy_remaining_ntd
+    if remaining <= 0:
+        return "staff_payout_amount_mismatch", None
+    due_date = next((portion.due_date for portion in split.installments if portion.funding_kind == funding), None)
+    if due_date is None:
+        return "due_date_missing", None
+    return None, {**row, "due_date": due_date, "amount_due_ntd": remaining}
+
+
 def _resolve_staff_payout(connection, candidate, *, for_update: bool = False):
     from infrastructure.mysql.staff_payable_correction_sql import (
         effective_staff_obligation_amount, selectable_staff_obligation, staff_obligation_funding_not_held,
@@ -1165,6 +1217,8 @@ def _resolve_staff_payout(connection, candidate, *, for_update: bool = False):
     staff_id = _single_prefixed_identity(candidate, "staff:")
     if staff_id is None:
         return candidate
+    confirmed_split_targets: set[str] = set()
+    confirmed_split_rows = []
     memo_scoped, case_no, trans_date = _sinopac_outgoing_case_info(
         connection, candidate.row_identity, taishin_staff=True, evidence=candidate.evidence
     )
@@ -1189,6 +1243,8 @@ def _resolve_staff_payout(connection, candidate, *, for_update: bool = False):
             "obligation.obligation_identity,obligation.due_date,"
             "EXISTS(SELECT 1 FROM staff_obligation_installments i WHERE i.obligation_identity=obligation.obligation_identity) AS has_installments,"
             "COALESCE((SELECT plan.scheme FROM finance_case_subsidy_plan_events plan WHERE plan.case_no=obligation.case_no ORDER BY plan.version DESC LIMIT 1),'')='split' AS requires_funding_split,"
+            "(SELECT plan.scheme FROM finance_case_subsidy_plan_events plan WHERE plan.case_no=obligation.case_no ORDER BY plan.version DESC LIMIT 1) AS split_plan_scheme,"
+            "COALESCE((SELECT plan.version FROM finance_case_subsidy_plan_events plan WHERE plan.case_no=obligation.case_no ORDER BY plan.version DESC LIMIT 1),0) AS split_plan_version,"
             + effective_staff_obligation_amount('obligation') + " AS full_amount_ntd,COALESCE(projection.net_paid_ntd,0) AS settled_total_ntd,"
             "COALESCE(projection.balance_ntd,obligation.amount_due_ntd) "
             "AS amount_due_ntd "
@@ -1227,9 +1283,9 @@ def _resolve_staff_payout(connection, candidate, *, for_update: bool = False):
             for row in rows:
                 if not row.get('has_installments'):
                     if row.get('requires_funding_split'):
-                        return replace(candidate, disposition=FinanceImportDisposition.BUSINESS_PENDING,
-                            available_actions=('resolve_owning_domain_target',), pending_reason='staff_installment_funding_unconfirmed')
-                    scoped_rows.append(row)
+                        confirmed_split_rows.append(row)
+                    else:
+                        scoped_rows.append(row)
                     continue
                 try:
                     portions = query_staff_funding_portions(cursor, row['obligation_identity'], lock=for_update,
@@ -1242,6 +1298,23 @@ def _resolve_staff_payout(connection, candidate, *, for_update: bool = False):
                 scoped_rows.extend({**row, 'due_date': p.due_date, 'amount_due_ntd': p.remaining_ntd}
                     for p in portions if p.funding_kind == funding and p.remaining_ntd > 0)
             rows = tuple(scoped_rows)
+    if confirmed_split_rows:
+        funding = 'client' if is_sinopac else 'subsidy'
+        scoped_rows = list(rows)
+        split_preview_error = None
+        for row in confirmed_split_rows:
+            preview_error, segment = _confirmed_split_segment(
+                connection, candidate, row, funding, for_update=for_update,
+            )
+            if segment is None:
+                split_preview_error = split_preview_error or preview_error
+                continue
+            scoped_rows.append(segment)
+            confirmed_split_targets.add(str(row['obligation_identity']))
+        rows = tuple(scoped_rows)
+        if not rows and split_preview_error is not None:
+            return replace(candidate, disposition=FinanceImportDisposition.BUSINESS_PENDING,
+                available_actions=('resolve_owning_domain_target',), pending_reason=split_preview_error)
     if is_sinopac or is_taishin:
         if trans_date is None:
             return replace(candidate, disposition=FinanceImportDisposition.BUSINESS_PENDING, available_actions=('resolve_owning_domain_target',), pending_reason='bank_transaction_date_missing')
@@ -1295,11 +1368,35 @@ def _resolve_staff_payout(connection, candidate, *, for_update: bool = False):
         else "unique-staff-payout-transfer-fee-reconciled"
     )
     ready = _ready_candidate(candidate, targets, evidence)
+    if is_sinopac or is_taishin:
+        segment_evidence = (
+            STAFF_FUNDING_SEGMENT_CLIENT_EVIDENCE
+            if is_sinopac
+            else STAFF_FUNDING_SEGMENT_SUBSIDY_EVIDENCE
+        )
+        ready = replace(
+            ready,
+            evidence=tuple(sorted({
+                *(
+                    item
+                    for item in ready.evidence
+                    if item not in {
+                        STAFF_FUNDING_SEGMENT_CLIENT_EVIDENCE,
+                        STAFF_FUNDING_SEGMENT_SUBSIDY_EVIDENCE,
+                    }
+                ),
+                segment_evidence,
+            })),
+        )
+    confirm_split_segment = bool(confirmed_split_targets.intersection(targets))
+    if confirm_split_segment:
+        ready = replace(ready, evidence=tuple(sorted(set((*ready.evidence, _STAFF_CONFIRMED_SPLIT_SEGMENT_EVIDENCE)))))
     workflow = StaffPayoutReconciliationWorkflow(
         MySqlStaffPayoutRepository(connection), BorrowedTransactionUnitOfWork,
     )
     selection = StaffPayoutSelection(
         StaffPayoutEventType.PAYOUT, (_row_id(candidate.row_identity),), ready.target_identities,
+        confirm_subsidy_split=confirm_split_segment,
     )
     try:
         workflow.preview(selection, CorrelationId(f"finance-import-staff-preview:{candidate.row_identity}"),

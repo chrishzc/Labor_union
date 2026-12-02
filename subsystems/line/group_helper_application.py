@@ -38,12 +38,12 @@ from subsystems.line.case_information_query import load_case_information_card
 from subsystems.line.delivery_contracts import REPLY_ONLY_WEBHOOK_SOURCE
 from subsystems.line.message_copy_catalog import configured_payload
 from subsystems.line.navigation_catalog import GROUP_POSTPONEMENT_COMMAND, load_persisted_aliases
+from subsystems.line.service_help_application import ServiceHelpFaqReaders, build_faq_action_reply
 from subsystems.line.service_start_messages import (
     HELPER_TEXT_DEFAULTS,
     GROUP_ASSISTANCE_DIRECTIONS,
     SATISFACTION_SURVEY_ACTION,
     confirm_start_date_card,
-    group_guidelines_card,
     group_helper_menu_card,
     mutual_postponement_card,
     mutual_postponement_entry_card,
@@ -329,11 +329,13 @@ class LineGroupHelperApplication:
         service_start_factory: Callable[[Any], Any] | None = None,
         staff_schedule_url: Callable[[str, str], str] | None = None,
         aliases_provider: Callable[[], tuple[int, dict[str, list[str]]]] | None = None,
+        faq_reader: Callable[[], ServiceHelpFaqReaders] | None = None,
     ) -> None:
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._service_start_factory = service_start_factory
         self._staff_schedule_url = staff_schedule_url or _default_staff_schedule_url
         self._aliases_provider = aliases_provider or load_persisted_aliases
+        self._faq_reader = faq_reader or (lambda: ServiceHelpFaqReaders(catalog=None, layout=None))
 
     def _business_today(self) -> date:
         return self._now().astimezone(_TAIPEI_TZ).date()
@@ -416,7 +418,7 @@ class LineGroupHelperApplication:
 
     def handle_postback(self, inbox: Any, unit_of_work: Any) -> bool:
         data, params = _postback_info(inbox)
-        if not data or not data.startswith(("group-helper:", "confirm-start:", "postponement:", "group-faq:")):
+        if not data or not data.startswith(("group-helper:", "confirm-start:", "postponement:", "group-faq:", "faq:v1:")):
             return False
         event = inbox.event
         if getattr(event.source, "source_type", None) is not LineSourceType.GROUP:
@@ -439,7 +441,13 @@ class LineGroupHelperApplication:
         if data.startswith(f"{SATISFACTION_SURVEY_ACTION}:"):
             if data == f"{SATISFACTION_SURVEY_ACTION}:{ctx['case_no']}" and ctx.get("can_open_satisfaction_survey"):
                 key = "helper-satisfaction-survey"
-                payload = configured_payload(unit_of_work, key, {"type": "text", "text": HELPER_TEXT_DEFAULTS[key]})
+                variables: dict[str, str] = {
+                    "case_no": ctx["case_no"],
+                    "client_email": self._survey_client_email(unit_of_work, ctx) or "未登錄",
+                }
+                payload = configured_payload(
+                    unit_of_work, key, {"type": "text", "text": HELPER_TEXT_DEFAULTS[key]}, variables,
+                )
                 self._reply_text(inbox, unit_of_work, group_id, payload["text"], "satisfaction-survey")
             return True
 
@@ -521,20 +529,41 @@ class LineGroupHelperApplication:
         if data == "group-helper:staff-assistance":
             self._reply_text(inbox, unit_of_work, group_id, GROUP_ASSISTANCE_DIRECTIONS, "staff-assistance-directions")
             return True
-        if data == "group-helper:group-guidelines":
-            payload = configured_payload(unit_of_work, "helper-guidelines-card", group_guidelines_card())
-            self._reply_flex(inbox, unit_of_work, group_id, payload, "guidelines-card")
+        if data == "group-helper:group-guidelines" or data.startswith("group-faq:"):
+            self._reply_shared_faq(inbox, unit_of_work, group_id, "menu", "0")
             return True
-        if data.startswith("group-faq:"):
-            topic = data.split(":", 1)[1].strip()
-            key = f"helper-faq-{topic}"
-            default_text = HELPER_TEXT_DEFAULTS.get(key)
-            if default_text:
-                payload = configured_payload(unit_of_work, key, {"type": "text", "text": default_text})
-                self._reply_text(inbox, unit_of_work, group_id, payload["text"], f"faq-{topic}")
+        if data.startswith("faq:v1:"):
+            action, _, value = data.removeprefix("faq:v1:").partition(":")
+            self._reply_shared_faq(inbox, unit_of_work, group_id, action, value)
             return True
 
         return False
+
+    @staticmethod
+    def _survey_client_email(unit_of_work: Any, ctx: dict[str, Any]) -> str | None:
+        connection = getattr(unit_of_work, "_connection", None)
+        if connection is None:
+            return str(ctx.get("client_email") or "").strip() or None
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT c.email FROM orders o JOIN clients c ON c.id=o.client_id "
+                "WHERE o.case_no=%s AND o.client_id=%s",
+                (ctx["case_no"], ctx["client_id"]),
+            )
+            profile = cursor.fetchone()
+        email = profile["email"] if profile else None
+        return str(email or "").strip() or None
+
+    def _reply_shared_faq(
+        self, inbox: Any, unit_of_work: Any, group_id: str, action: str, value: str
+    ) -> None:
+        payload, suffix, _ = build_faq_action_reply(
+            unit_of_work, self._faq_reader(), action, value, include_private_actions=False
+        )
+        if payload.get("type") == "flex":
+            self._reply_flex(inbox, unit_of_work, group_id, payload, f"faq-{suffix}")
+            return
+        self._reply_text(inbox, unit_of_work, group_id, str(payload.get("text", "")), f"faq-{suffix}")
 
     def _resolve_group_context(
         self, unit_of_work: Any, group_id: str, user_id: str, *, customer_audience_fallback: bool,
@@ -684,17 +713,21 @@ class LineGroupHelperApplication:
             sub = unit_of_work.customer_service.staff_subject(user_id)
             is_staff = bool(sub and (staff_id is None or int(sub["staff_id"]) == staff_id))
 
-        scheduled_staff_ids = {str(row["staff_id"]) for row in schedule_rows if row.get("is_work_day")}
-        can_open_satisfaction_survey = order.get("status") == OrderLifecycleStatus.COMPLETED and any(
-            binding.get("subject_type") == "staff" and str(binding.get("subject_reference")) in scheduled_staff_ids
+        client_id = order.get("client_id")
+        is_bound_case_customer = client_id is not None and any(
+            binding.get("subject_type") == "customer" and str(binding.get("subject_reference")) == str(client_id)
             for binding in bindings
         )
+        scheduled_staff_ids = {str(row["staff_id"]) for row in schedule_rows if row.get("is_work_day")}
+        can_open_satisfaction_survey = order.get("status") == OrderLifecycleStatus.COMPLETED and (
+            is_bound_case_customer or any(
+                binding.get("subject_type") == "staff" and str(binding.get("subject_reference")) in scheduled_staff_ids
+                for binding in bindings
+            )
+        )
 
-        client_id = order.get("client_id")
-        is_customer = any(
-            b.get("subject_type") == "customer"
-            and ((not current_read and client_id is None) or str(b.get("subject_reference")) == str(client_id))
-            for b in bindings
+        is_customer = is_bound_case_customer or (
+            not current_read and client_id is None and any(b.get("subject_type") == "customer" for b in bindings)
         )
         if customer_audience_fallback and not is_customer and getattr(unit_of_work, "order_audiences", None) is not None:
             try:

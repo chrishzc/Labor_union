@@ -406,7 +406,6 @@ def _handover_root_actions(facts, root, total, key, children, change_identity, a
         raise ValueError("handover_obligation_lineage_ambiguous")
     if any(item.payout_history_exists for item in independent):
         raise ValueError("handover_paid_adjustment_review_required")
-    actions.extend(_close_unpaid_action(item) for item in independent)
     if not root.payout_history_exists:
         if corrections:
             raise ValueError("handover_obligation_lineage_ambiguous")
@@ -470,14 +469,14 @@ def _calculate_payroll(facts):
     terms = _source_terms_by_assignment(facts)
     service_facts = _service_facts(facts)
     rates = _carried_rate_snapshots(facts, terms)
-    return build_case_payroll_candidate(service_facts, rates, facts.payroll_terms, _carried_adjustments(facts, terms)), rates
+    return build_case_payroll_candidate(service_facts, rates, facts.payroll_terms, ()), rates
 
 
 def _calculate_cancellation_payroll(facts, case_policy):
     policies = _cancellation_policies(facts, case_policy)
     service_facts = _service_facts(facts)
     rates = _cancellation_rate_snapshots(facts, policies)
-    return build_case_payroll_candidate(service_facts, rates, facts.payroll_terms, _cancellation_adjustments(facts, policies)), rates
+    return build_case_payroll_candidate(service_facts, rates, facts.payroll_terms, ()), rates
 
 
 def _source_terms_by_assignment(facts):

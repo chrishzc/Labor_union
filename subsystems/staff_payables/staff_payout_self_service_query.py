@@ -49,6 +49,14 @@ class StaffPayoutSelfServiceQuery:
             raise ValueError("payment month is out of range")
         return self._repository.query_by_staff_and_payment_month(staff_id, year, month)
 
+    def query_unscheduled(self, staff_id: int) -> tuple[StaffPayoutItemView, ...]:
+        if staff_id <= 0:
+            raise ValueError("staff id must be positive")
+        loader = getattr(self._repository, "query_unscheduled_by_staff", None)
+        if loader is None:
+            return ()
+        return loader(staff_id)
+
 
 __all__ = [
     "StaffPayoutItemView",

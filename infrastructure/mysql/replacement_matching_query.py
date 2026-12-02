@@ -13,6 +13,29 @@ _CURRENT_R04_MATCHING_SQL = """
     )
 """
 
+_CURRENT_REMATCH_MATCHING_SQL = """
+    EXISTS (
+        SELECT 1 FROM order_lifecycle_state_events AS rematch
+        WHERE rematch.case_no=orders.case_no
+          AND rematch.trigger_event='service_before_rematch_started'
+          AND rematch.after_status IN ('待補件','洽談中','訂單成立')
+          AND rematch.id=(
+              SELECT MAX(later.id) FROM order_lifecycle_state_events AS later
+              WHERE later.case_no=orders.case_no AND later.trigger_event='service_before_rematch_started'
+          )
+          AND (generation.id IS NULL OR generation.resulting_aggregate_version=aggregate.aggregate_version)
+          AND COALESCE(NULLIF(CAST(JSON_UNQUOTE(JSON_EXTRACT(rematch.facts_snapshot,'$.scheduling_generation_id')) AS CHAR),'null'),'')
+              =COALESCE(CAST(generation.id AS CHAR),'')
+          AND COALESCE(NULLIF(CAST(JSON_UNQUOTE(JSON_EXTRACT(rematch.facts_snapshot,'$.scheduling_version')) AS CHAR),'null'),'')
+              =COALESCE(CAST(aggregate.aggregate_version AS CHAR),'')
+          AND NOT EXISTS (
+              SELECT 1 FROM case_staff_assignments AS legacy
+              WHERE legacy.case_no=orders.case_no AND legacy.generation_id IS NULL
+                AND legacy.status IN ('planned','active')
+          )
+    )
+"""
+
 _CURRENT_REOPEN_MATCHING_SQL = """
     EXISTS (
         SELECT 1 FROM order_reopen_apply_receipts AS reopen
@@ -67,7 +90,7 @@ _MATCHING_BLOCKER_SQL = """
               WHERE service_lock.case_no=orders.case_no
           )
           THEN 'candidate_matching_service_started'
-        WHEN orders.status NOT IN ('洽談中','訂單成立') OR control.state='active'
+        WHEN orders.status NOT IN ('待補件','洽談中','訂單成立') OR control.state='active'
           THEN 'candidate_contact_order_not_negotiating'
         WHEN (aggregate.effective_generation_id IS NOT NULL AND generation.id IS NULL)
           OR EXISTS (
@@ -82,7 +105,8 @@ _MATCHING_BLOCKER_SQL = """
               AND assignment.status IN ('planned','active','completed')
         )
           THEN 'candidate_matching_assignment_present'
-        WHEN orders.status='洽談中' OR {r04} OR {reopen} THEN NULL
+        WHEN orders.status='洽談中' OR {rematch}
+          OR (orders.status='訂單成立' AND ({r04} OR {reopen})) THEN NULL
         ELSE 'candidate_contact_order_not_negotiating'
     END
     FROM orders AS current_order
@@ -94,7 +118,7 @@ _MATCHING_BLOCKER_SQL = """
       ON control.case_no=current_order.case_no AND control.control_type='cancellation'
       AND control.control_key='order_cancelled'
     WHERE current_order.case_no=orders.case_no
-""".format(r04=_CURRENT_R04_MATCHING_SQL, reopen=_CURRENT_REOPEN_MATCHING_SQL)
+""".format(rematch=_CURRENT_REMATCH_MATCHING_SQL, r04=_CURRENT_R04_MATCHING_SQL, reopen=_CURRENT_REOPEN_MATCHING_SQL)
 
 # The same SQL is used by the bounded follow-up scan and the case-scoped gates.
 CANDIDATE_CONTACT_OPEN_SQL = f"(({_MATCHING_BLOCKER_SQL}) IS NULL)"
@@ -114,7 +138,7 @@ def replacement_matching_open(cursor, case_no: str) -> bool:
 
 
 def candidate_contact_open(cursor, case_no: str, order_status: str) -> bool:
-    return order_status in {"洽談中", "訂單成立"} and candidate_matching_blocker(cursor, case_no) is None
+    return order_status in {"待補件", "洽談中", "訂單成立"} and candidate_matching_blocker(cursor, case_no) is None
 
 
 def require_candidate_matching_open(cursor, case_no: str) -> None:

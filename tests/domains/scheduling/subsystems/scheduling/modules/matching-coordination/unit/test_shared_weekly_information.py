@@ -18,11 +18,14 @@ from infrastructure.mysql.matching_notification_repository import (
 )
 
 
-def confirmation_repository(monkeypatch, saved, periods, required_days=None):
+def confirmation_repository(
+    monkeypatch, saved, periods, required_days=None, *, holidays=(),
+    custom_rest_dates="[]", installments=None,
+):
     segments = tuple(dict(
         segment_id=index, staff_id=index, case_no="CASE-1", client_name="測試客戶",
         staff_name=f"測試月嫂{index}", assigned_start_date=start, assigned_end_date=end,
-        service_hours_per_day=8.5, weekly_rest_days="[5,6]", custom_rest_dates="[]",
+        service_hours_per_day=8.5, weekly_rest_days="[5,6]", custom_rest_dates=custom_rest_dates,
         service_days=len(saved) if required_days is None else required_days,
         service_dates=json.dumps(saved),
     ) for index, (start, end) in enumerate(periods, start=1))
@@ -44,6 +47,8 @@ def confirmation_repository(monkeypatch, saved, periods, required_days=None):
                 self.rows = tuple({"id": row["staff_id"], "name": row["staff_name"]} for row in segments)
             elif sql == _CURRENT_RESUMES_SQL:
                 self.rows = ()
+            elif "FROM holidays" in sql:
+                self.rows = holidays
             else:
                 raise AssertionError(sql)
 
@@ -57,6 +62,10 @@ def confirmation_repository(monkeypatch, saved, periods, required_days=None):
     monkeypatch.setattr(
         "infrastructure.mysql.matching_notification_repository.MySqlOrderInformationRepository.preview_matching_plan_information",
         lambda *_args, **_kwargs: (),
+    )
+    monkeypatch.setattr(
+        "infrastructure.mysql.matching_notification_repository.MySqlOrderInformationRepository.contract_payment_preview",
+        lambda *_args, **_kwargs: installments,
     )
     return MySqlMatchingNotificationRepository(Connection())
 
@@ -83,6 +92,44 @@ def test_customer_preview_and_send_use_all_saved_dates_including_weekends(monkey
             assert sum(row[key] for row in preview["weekly_service_rows"]
                        if row["week_start_date"] == week["week_start_date"]) == week[key]
     assert {row["staff_id"] for row in preview["weekly_service_rows"]} == set(range(1, len(periods) + 1))
+
+
+def test_customer_preview_includes_installments_and_special_leave_reminders(monkeypatch):
+    installments = {
+        "deposit_amount_ntd": 13000,
+        "first_payment_amount_ntd": 45000,
+        "second_payment_amount_ntd": 3000,
+        "floor_fee_ntd": 1000,
+        "total_amount_ntd": 61000,
+    }
+    repository = confirmation_repository(
+        monkeypatch,
+        ["2026-10-07", "2026-10-10", "2026-10-12"],
+        [("2026-10-05", "2026-10-12")],
+        holidays=(
+            {"holiday_date": date(2026, 10, 6), "holiday_name": "區間假日"},
+            {"holiday_date": date(2026, 10, 10), "holiday_name": "國慶日"},
+        ),
+        custom_rest_dates='["2026-10-11"]',
+        installments=installments,
+    )
+
+    preview = repository.customer_confirmation_preview("CASE-1", 1)
+    package = repository.customer_confirmation_package("CASE-1", 1)
+
+    assert preview["estimated_installments"] == installments
+    assert preview["estimated_installments"]["deposit_amount_ntd"] - 1000 == 12000
+    assert preview["estimated_installments"]["total_amount_ntd"] == 13000 + 45000 + 3000
+    assert preview["special_leave_reminders"] == (
+        "2026-10-06 區間假日：服務區間內國定假日，是否服務依雙方議定",
+        "2026-10-10 國慶日：服務區間內國定假日，是否服務依雙方議定",
+        "2026-10-11：原特殊休假",
+    )
+    assert preview["weekly_service_rows"] == package["weekly_service_rows"]
+    assert any(
+        "2026-10-10 國慶日" in row["special_leave_text"]
+        for row in preview["weekly_service_rows"]
+    )
 
 
 @pytest.mark.parametrize("saved,periods,required,reason", [

@@ -130,6 +130,16 @@ class MySqlOrderAutoCompletionRepository:
                     "order_version_conflict"
                 )
 
+    def update_actual_end_date(self, case_no: str, expected_order_version: int, actual_end_date: str) -> None:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE orders SET actual_end_date=%s,lifecycle_version=lifecycle_version+1 "
+                "WHERE case_no=%s AND lifecycle_version=%s AND status='服務中'",
+                (actual_end_date, case_no, expected_order_version),
+            )
+            if cursor.rowcount != 1:
+                raise AutoCompletionRepositoryConflictError("order_version_conflict")
+
     def append_outbox(self, request, candidate, lifecycle_event_id):
         self.synchronize_completion_accounting(request, lifecycle_event_id)
         payload = {"after_status": "訂單完成", "completion_instant": candidate.completion_instant.isoformat(), "correlation_id": request.correlation_id.value, "resulting_order_version": candidate.resulting_order_version,

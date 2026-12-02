@@ -8,15 +8,14 @@ from datetime import date, timedelta
 from typing import Any, Sequence
 
 SATISFACTION_SURVEY_ACTION = 'group-helper:satisfaction-survey'
+SATISFACTION_SURVEY_INTRO = '感謝您使用工會的服務，歡迎提供滿意度回饋。'
+SATISFACTION_SURVEY_FIELDS = '市府登記案號：{case_no}\nMail 帳號：{client_email}'
 
 HELPER_TEXT_DEFAULTS = {
-    'helper-satisfaction-survey': '感謝您使用工會的服務，歡迎提供滿意度回饋。',
+    'helper-satisfaction-survey': f'{SATISFACTION_SURVEY_INTRO}\n{SATISFACTION_SURVEY_FIELDS}',
     'helper-confirm-start-completed': '案件 {case_no} 已由雙方確認於 {start_date} 正式開工（預計服務至 {end_date}），系統已自動完成排班！您可隨時點選小幫手選單的「服務排程」查看最新日程；若畫面尚未變更，請稍後再重新查詢。',
     'helper-schedule-unconfirmed': '目前尚未確認開工日，此為預期排程（案件 {case_no}，預計期間：{start_date} 至 {end_date}）。待雙方點選「確認開工日」同意後，將轉為正式排程。',
     'helper-postponement-completed': '案件 {case_no} 雙方已合意完成延期補班（原本請假日：{leave_start_date}，合意補班日：{leave_end_date}），總服務天數與政府補助時數維持不變。最新排程已生效，可由「服務排程」查詢。',
-    'helper-faq-ingredients': '【工會標準說明：食材採買與準備】\n月子餐食材原則上由客戶家庭依產婦口味與飲食禁忌準備；如需月嫂協助代購食材，請雙方事先確認採買清單與實報實銷方式，代購時間將計入當日約定服務時數內。',
-    'helper-faq-hours': '【工會標準說明：每日服務時數與工作範圍】\n日間到府服務依合約約定時段執勤，工作範圍以產婦月子餐製作、新生兒照護、產婦基礎護理及母嬰直接相關之簡易環境清潔為主，不包含全戶大掃除或非母嬰家屬之餐飲家務。',
-    'helper-faq-subsidy': '【工會標準說明：政府補助申請與撥款方式】\n配合政府到宅坐月子補助方案，服務總天數與補助時數須符合核定標準，期間不辦理提前解約；若因雙方請假調整日程，一律採「雙方合意延期補班」辦理，以確保總服務時數守恆並保障客戶完整補助權益。',
 }
 
 
@@ -262,7 +261,7 @@ def group_helper_menu_card(case_no, staff_name, *, is_started: bool = False):
         ('📋', '#DBEAFE', '服務排程', schedule_desc, '服務排程', 'group-helper:service-schedule'),
         ('📄', '#E0E7FF', '案件資訊', '查看確認月嫂時之服務條件與費用約定', '案件資訊', 'group-helper:case-information'),
         ('🤝', '#FEF3C7', '雙方合意延期', '檢核班表無衝突，送出延期卡客戶確認', '雙方合意延期', 'group-helper:mutual-postponement'),
-        ('📖', '#F1F5F9', '客戶常見疑問', '常見問題說明 · 一鍵發送標準回答', '客戶常見疑問', 'group-helper:group-guidelines'),
+        ('📖', '#F1F5F9', '客戶常見疑問', '常見問題說明 · 一鍵發送標準回答', '客戶常見疑問', 'faq:v1:menu:0'),
     ]
     rows = [
         _menu_action_row(
@@ -537,80 +536,6 @@ def mutual_postponement_card(case_no, staff_name, leave_start_date, leave_end_da
                 ],
             },
             'footer': _cta_footer('同意延期補班', f'postponement:agree{action_suffix}', '不同意，重新協調', f'postponement:reject{action_suffix}'),
-        },
-    }
-
-
-def group_guidelines_card():
-    faq_items = [
-        ('🥗 食材採買是由誰負責？', '食材採買', 'group-faq:ingredients'),
-        ('⏰ 服務時段可以臨時更改嗎？', '服務時段', 'group-faq:hours'),
-        ('💰 政府補助款何時會撥付？', '政府補助', 'group-faq:subsidy'),
-    ]
-    return {
-        'type': 'flex',
-        'altText': '群組小幫手－客戶常見疑問',
-        'contents': {
-            'type': 'bubble',
-            'size': 'mega',
-            'header': _card_header(
-                badge='月嫂輔助工具',
-                title='📖 客戶常見疑問',
-                subtitle='月嫂可一鍵叫出工會標準公版回覆',
-                bg_color='#334155',
-                subtitle_color='#CBD5E1',
-                badge_bg='#FFFFFF33',
-            ),
-            'body': {
-                'type': 'box',
-                'layout': 'vertical',
-                'backgroundColor': '#FFFFFF',
-                'paddingAll': '14px',
-                'spacing': 'md',
-                'contents': [
-                    {
-                        'type': 'box',
-                        'layout': 'vertical',
-                        'backgroundColor': '#FFF7ED',
-                        'cornerRadius': '10px',
-                        'borderWidth': '1px',
-                        'borderColor': '#FED7AA',
-                        'paddingAll': '12px',
-                        'spacing': 'xs',
-                        'contents': [
-                            {'type': 'text', 'text': '🏛️ 服務規範與重要提醒：', 'size': 'xs', 'weight': 'bold', 'color': '#7C2D12'},
-                            {'type': 'text', 'text': '• 服務天數須完整履行，不接受提前解約。', 'size': 'xs', 'color': '#7C2D12', 'wrap': True},
-                            {'type': 'text', 'text': '• 雙方皆可請假，合意後一律採延期補班。', 'size': 'xs', 'color': '#7C2D12', 'wrap': True},
-                            {'type': 'text', 'text': '• 修改排程須先經雙方合意，再由月嫂點選紀錄。', 'size': 'xs', 'color': '#7C2D12', 'wrap': True},
-                        ],
-                    },
-                    {'type': 'text', 'text': '💬 客戶常見問題（點擊發送公版）：', 'size': 'xs', 'weight': 'bold', 'color': '#1E293B'},
-                    {
-                        'type': 'box',
-                        'layout': 'vertical',
-                        'spacing': 'xs',
-                        'contents': [
-                            {
-                                'type': 'box',
-                                'layout': 'horizontal',
-                                'justifyContent': 'space-between',
-                                'alignItems': 'center',
-                                'backgroundColor': '#FFFFFF',
-                                'cornerRadius': '8px',
-                                'borderWidth': '1px',
-                                'borderColor': '#E2E8F0',
-                                'paddingAll': '10px',
-                                'action': {'type': 'postback', 'label': label, 'data': data},
-                                'contents': [
-                                    {'type': 'text', 'text': question, 'size': 'xs', 'weight': 'bold', 'color': '#334155', 'flex': 1, 'wrap': True},
-                                    {'type': 'text', 'text': '發送公版 ▸', 'size': 'xxs', 'weight': 'bold', 'color': '#C45C30', 'flex': 0},
-                                ],
-                            }
-                            for question, label, data in faq_items
-                        ],
-                    },
-                ],
-            },
         },
     }
 

@@ -1,0 +1,79 @@
+{
+  "contract": "migration-release-manifest/v1",
+  "release_id": "labor-union-contract-signback-existing-sources-2026-12-01-v1",
+  "release_metadata": {
+    "release_name": "Contract signback cleanup for existing sources",
+    "application_version": "contract-signback-existing-sources-v1",
+    "published_at": "2026-12-01",
+    "description": "Add same-case cleanup for existing signed returns and final documents without changing stored rows or files."
+  },
+  "source_baseline": {
+    "minimum_mysql_version": "8.0",
+    "required_character_set": "utf8mb4",
+    "allowed_owned_object_states": [
+      "absent",
+      "exact"
+    ],
+    "forbidden_owned_object_states": [
+      "partial",
+      "drift"
+    ],
+    "source_must_be_read_only": true,
+    "maintenance_token_required": true,
+    "baseline_id": "labor-union-contract-signback-rematch-2026-11-30-v1"
+  },
+  "artifacts": [
+    {
+      "name": "1090_contract_signback_existing_sources.sql",
+      "relative_path": "db/schema_parts/1090_contract_signback_existing_sources.sql",
+      "sha256": "9fd94883e9b6f274a35ee93f7d74ba4dec213d4d3ed31d777ab396c57c20c83c",
+      "dependencies": [],
+      "data_effect": "schema_only",
+      "rollback_policy": "discard-isolated-candidate-before-switch; keep-protected-source-backup",
+      "resumable_boundary_policy": "statement-sha256-with-durable-receipt"
+    }
+  ],
+  "backfills": [],
+  "verification_contracts": [
+    {
+      "verification_id": "contract-signback-existing-sources-exact",
+      "phase": "post-schema",
+      "policy": "Verify exact cleanup records and same-case guards, and preserve all source rows.",
+      "read_only": true,
+      "blocking": true
+    }
+  ],
+  "application_compatibility": {
+    "minimum_api_contract": "typed-api-v1",
+    "compatible_contracts": [
+      "contract-signback-existing-sources-v1"
+    ],
+    "required_restart_targets": [
+      "api"
+    ],
+    "watcher_worker_compatibility": "same-release-required",
+    "post_cutover_smoke_ids": [
+      "contract-signback-existing-sources-exact"
+    ]
+  },
+  "descriptor_artifact": {
+    "name": "labor_union_2026_12_01_contract_signback_existing_sources_v1.descriptors.json",
+    "relative_path": "db/migration_releases/labor_union_2026_12_01_contract_signback_existing_sources_v1.descriptors.json",
+    "sha256": "720293352206b19800889209031f6be162b4e79791fc10f0c8182cd983698f67",
+    "dependencies": []
+  },
+  "tool_archive_policy": {
+    "artifact_hash_algorithm": "sha256",
+    "backup_archive_policy": "permanent-release-archive",
+    "journal_archive_policy": "append-only-per-operation",
+    "mysqldump_required_options": [
+      "--single-transaction",
+      "--routines",
+      "--events",
+      "--triggers",
+      "--hex-blob"
+    ],
+    "receipt_archive_policy": "permanent-release-archive",
+    "restore_required_mode": "new-absent-candidate-only"
+  }
+}
