@@ -414,6 +414,12 @@ class AccountingWorkspace:
             customer_amount = sum(item.expected_ntd for item in collection_sources) if complete_terms else None
             customer_paid = sum(item.received_ntd for item in collection_sources) if complete_terms else None
             fully_received = all(item.received_ntd >= item.expected_ntd for item in collection_sources) if complete_terms else None
+        # Coverage clears a receivable, but is not a customer cash receipt.
+        coverage_settles_collection = (
+            not terms.historical_stages and complete_terms
+            and any(item.subsidy_covered_ntd > 0 for item in collection_sources)
+            and all(item.received_ntd + item.subsidy_covered_ntd >= item.expected_ntd for item in collection_sources)
+        )
         staff_due = [item for item in staff_items if item.direction == "payable" and item.summary_included]
         staff_total = sum(item.expected_ntd for item in staff_due) if staff_due else None
         subsidy_detail = None
@@ -552,7 +558,7 @@ class AccountingWorkspace:
                 staff_total - subsidy if staff_total is not None and subsidy is not None else None),
             arrangement, conflict, direct_ready and saved_scheme in (None, "direct"),
             CollectionProgress("scheme", True) if full_subsidy and not funding_conflict else current_collection_progress(collection_sources, historical=terms.historical_stages),
-            plan, fully_received is True and (
+            plan, (fully_received is True or (scheme == 'split' and coverage_settles_collection)) and (
                 (direct and scheme == "direct") or (saved_scheme is not None and scheme == saved_scheme)
             ),
             scheme_pending_reason=scheme_reason, scheme_evidence_identities=scheme_sources,

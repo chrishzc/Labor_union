@@ -1245,7 +1245,8 @@ def test_case_get_keeps_subsidy_coverage_internal_and_preserves_cash(coverage, e
         "115000001", "Synthetic", 48000, 36000, None, None, 0,
         (ClientAccountingItem(
             "first:case", "receivable", "第一期", "Synthetic", 48000, 36000,
-            bool(coverage), "1", "2026-11-01", obligation_type="first", subsidy_covered_ntd=coverage,
+            True, "1", "2026-11-01", settled=bool(coverage), obligation_type="first",
+            subsidy_covered_ntd=coverage,
         ),),
         (), (), (),
         subsidy_ntd=12000,
@@ -1264,3 +1265,42 @@ def test_case_get_keeps_subsidy_coverage_internal_and_preserves_cash(coverage, e
     assert item["actual_ntd"] == 36000
     assert item["remaining_ntd"] == expected_remaining
     assert item["settled"] is bool(coverage)
+
+
+@pytest.mark.parametrize("coverage, remaining, progress, complete", [
+    (0, 12000, "first", False),
+    (11000, 1000, "first", False),
+    (12000, 0, "scheme", True),
+])
+def test_current_split_coverage_completes_collection_without_inventing_cash(coverage, remaining, progress, complete):
+    from domains.finance_import.statement_archive import CaseSubsidyPlan, SubsidyPlanEvent
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem
+    from subsystems.finance_import.accounting_workspace import AccountingWorkspace
+
+    class State:
+        def case_client(self, _): return "Synthetic"
+        def dismissed(self, _, **kwargs): return {}
+
+    case_no = "115000001"
+    items = tuple(
+        ClientAccountingItem(
+            stage, "receivable", stage, "Synthetic", expected, received, received > 0,
+            "1", "2026-11-01", settled=received + covered >= expected,
+            payment_stage=stage, subsidy_covered_ntd=covered,
+        )
+        for stage, expected, received, covered in (
+            ("deposit", 0, 0, 0), ("first", 48000, 36000, coverage), ("second", 0, 0, 0),
+        )
+    )
+    workspace = AccountingWorkspace(
+        State(), lambda *args, **kwargs: (items, ()), lambda *args, **kwargs: ((), ()),
+        plan=lambda case: CaseSubsidyPlan(case, 1, (SubsidyPlanEvent(1, "split", "admin:1", "2026-11-01"),)),
+    )
+    result = workspace.query(case_no)
+    assert result.scheme == "split"
+    assert result.receivable_ntd == 48000
+    assert result.received_ntd == result.customer_paid_ntd == 36000
+    assert result.customer_fully_received is False
+    assert result.remaining_in_ntd == remaining
+    assert result.collection_progress is not None and result.collection_progress.stage == progress
+    assert result.ongoing_completed is complete
