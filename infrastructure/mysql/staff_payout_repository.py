@@ -264,12 +264,19 @@ class MySqlStaffPayoutRepository:
                 confirm_reconciled_subsidy_scheme(self._connection, cases[0]['case_no'],
                     request.actor.actor_id, key.value, bank_row_id=row_id)
             if cases:
-                from infrastructure.mysql.client_subsidy_obligation_writer import attempt_subsidy_coverage
+                from infrastructure.mysql.client_subsidy_obligation_writer import (
+                    SubsidyCoverageLockContention, attempt_subsidy_coverage,
+                )
                 for case in sorted(cases, key=lambda item: item['case_no']):
-                    attempt_subsidy_coverage(
-                        self._connection, case_no=case['case_no'], actor=request.actor.actor_id,
-                        reason=request.reason,
-                    )
+                    try:
+                        attempt_subsidy_coverage(
+                            self._connection, case_no=case['case_no'], actor=request.actor.actor_id,
+                            reason=request.reason,
+                        )
+                    except SubsidyCoverageLockContention as error:
+                        raise StaffPayoutRepositoryUnavailable(
+                            "subsidy coverage lock contention requires exact retry"
+                        ) from error
         if receipt.event_type in {StaffPayoutEventType.REVERSAL, StaffPayoutEventType.RETURN}:
             self._reverse_subsidy_coverage_for_reopen(request)
 

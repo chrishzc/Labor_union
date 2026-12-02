@@ -47,6 +47,7 @@ from infrastructure.mysql.client_receipt_reconciliation_repository import (
     ClientReceiptRepositoryUnavailable,
     MySqlClientReceiptReconciliationRepository,
 )
+from infrastructure.mysql.client_subsidy_obligation_writer import SubsidyCoverageLockContention
 from infrastructure.mysql.client_refund_reversal_repository import (
     MySqlClientRefundReversalRepository,
 )
@@ -331,6 +332,7 @@ class MySqlFinanceImportOwningDomainComposite:
         except (
             ClientReceiptRepositoryUnavailable,
             StaffPayoutRepositoryUnavailable,
+            SubsidyCoverageLockContention,
         ) as error:
             raise FinanceImportRepositoryUnavailable(str(error)) from error
         except (
@@ -406,11 +408,18 @@ class MySqlFinanceImportOwningDomainComposite:
                             actor=context.actor.actor_id, reason=context.reason, version=receipt.account_version,
                             formal_end_date=formal_end,
                         )
-                from infrastructure.mysql.client_subsidy_obligation_writer import attempt_subsidy_coverage
-                attempt_subsidy_coverage(
-                    self._connection, case_no=expected.case_no, actor=context.actor.actor_id,
-                    reason=context.reason,
+                from infrastructure.mysql.client_subsidy_obligation_writer import (
+                    SubsidyCoverageLockContention, attempt_subsidy_coverage,
                 )
+                try:
+                    attempt_subsidy_coverage(
+                        self._connection, case_no=expected.case_no, actor=context.actor.actor_id,
+                        reason=context.reason,
+                    )
+                except SubsidyCoverageLockContention as error:
+                    raise ClientReceiptRepositoryUnavailable(
+                        "subsidy coverage lock contention requires exact retry"
+                    ) from error
             return 1
         selection = _client_selection(self._connection, candidate)
         repository = MySqlClientReceiptReconciliationRepository(self._connection)

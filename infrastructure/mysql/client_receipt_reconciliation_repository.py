@@ -380,12 +380,19 @@ class MySqlClientReceiptReconciliationRepository:
                     actor=request.actor.actor_id, reason=request.reason,
                     version=receipt.account_version, formal_end_date=formal_end,
                 )
-        from infrastructure.mysql.client_subsidy_obligation_writer import attempt_subsidy_coverage
-
-        attempt_subsidy_coverage(
-            self._connection, case_no=receipt.case_no, actor=request.actor.actor_id,
-            reason=request.reason,
+        from infrastructure.mysql.client_subsidy_obligation_writer import (
+            SubsidyCoverageLockContention, attempt_subsidy_coverage,
         )
+
+        try:
+            attempt_subsidy_coverage(
+                self._connection, case_no=receipt.case_no, actor=request.actor.actor_id,
+                reason=request.reason,
+            )
+        except SubsidyCoverageLockContention as error:
+            raise ClientReceiptRepositoryUnavailable(
+                "subsidy coverage lock contention requires exact retry"
+            ) from error
 
     def query(self, case_no: str) -> dict[str, object]:
         with _mysql_cursor(self._connection) as cursor:

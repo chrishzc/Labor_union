@@ -65,6 +65,10 @@ class PreparedCoverageWrite:
     targets: tuple[PreparedCoverageTarget, ...]
 
 
+class SubsidyCoverageLockContention(RuntimeError):
+    """Coverage evidence could not be locked; retry the original command."""
+
+
 def _reject(reason: str) -> None:
     raise SubsidyCoverageReceiptConflict(reason)
 
@@ -310,6 +314,12 @@ def attempt_subsidy_coverage(
         government_id = _coverage_government_receipt(cursor, case_no, subsidy)
         if government_id is None:
             return ()
+        if sum(balance.due.amount for balance in balances) == 0:
+            return ()
+        # A NOWAIT contention here must not be read as missing evidence:
+        # _coverage_staff_allocations raises SubsidyCoverageLockContention,
+        # and the original entry rolls back retryably instead of committing
+        # without the offset. Missing rows still return None below.
         staff_allocations = _coverage_staff_allocations(cursor, case_no)
         if staff_allocations is None:
             return ()
@@ -436,7 +446,9 @@ def _coverage_staff_allocations(cursor: Any, case_no: str) -> tuple[tuple[int, i
         )
     except Exception as error:
         if getattr(error, "args", (None,))[0] == 3572:
-            return None
+            raise SubsidyCoverageLockContention(
+                "subsidy coverage staff allocation lock contention"
+            ) from error
         raise
     rows = cursor.fetchall()
     if not rows or any(int(row["allocated_amount_ntd"]) <= 0 for row in rows):
