@@ -557,3 +557,9 @@ def apply_manual_subsidy_plan(connection, preview, actor, key):
         from infrastructure.mysql.payroll_installments import establish_confirmed_subsidy_installments
         with connection.cursor() as cursor:
             establish_confirmed_subsidy_installments(cursor, preview.staff_identity, preview.installments)
+    if not preview.confirmation_only:
+        from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
+
+        with connection.cursor() as cursor:
+            reconcile_refund_at_service_completion(cursor, preview.case_no, key='subsidy-plan:' + key,
+                actor=actor, reason='正式確認補助方案後重算一般退款')

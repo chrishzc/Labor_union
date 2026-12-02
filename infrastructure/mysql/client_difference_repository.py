@@ -420,7 +420,8 @@ def reconcile_completed_case_refund(cursor, case_no, *, before_effective, frozen
         f"AND o.status='open' {overage_exclusion} ORDER BY o.obligation_identity FOR UPDATE", (case_no, *stage_ids))
     pending_rows = cursor.fetchall()
     current_pending = sum(int(item['amount_due_ntd']) for item in pending_rows)
-    desired_pending = max(0, -merged_after - refunded)
+    refund_balance = _completed_refund_balance(cursor, case_no, after_stages, merged_after)
+    desired_pending = current_pending if refund_balance is None else max(0, -refund_balance - refunded)
     reconciled = False
     if desired_pending > current_pending:
         reconciled = True
@@ -467,12 +468,39 @@ def reconcile_completed_case_refund(cursor, case_no, *, before_effective, frozen
     return reconciled
 
 
+def _completed_refund_balance(cursor, case_no, stages, stage_balance):
+    cash = sum(stage[1] for stage in stages)
+    if cash <= 0:
+        return 0
+    from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
+
+    subsidy = query_case_subsidy_amount(cursor.connection, case_no).amount_ntd
+    if subsidy == 0:
+        return stage_balance
+    if subsidy is None:
+        return None
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+
+    case = build_accounting_workspace(cursor.connection, include_staff_availability=False).query(case_no)
+    if case.scheme_conflict or case.scheme not in {'split', 'advance', 'direct'}:
+        return None
+    if case.scheme != 'split':
+        return stage_balance
+    total = case.scheme_case_total_ntd
+    if total is None or not 0 < subsidy <= total:
+        return None
+    self_pay = total - subsidy
+    billed = sum(stage[0] for stage in stages)
+    if billed not in {self_pay, total}:
+        return None
+    return merged_same_purpose_balance(((self_pay, cash, 0),))
+
+
 def reconcile_refund_at_service_completion(cursor, case_no, *, key, actor, reason):
     """Reconcile the general refund when the completion owner persists.
 
-    The caller is the formal completion transition (AutoCompleteOrder
-    Service or the historical service-completion writer) in its own
-    transaction, after the order status is already completed. The gate
+    The caller holds the case lock and runs within the existing transaction,
+    after the order status is already completed. The gate
     re-reads that persisted status, so a shortened schedule whose last
     day has not been reached never opens the refund here.
     """
