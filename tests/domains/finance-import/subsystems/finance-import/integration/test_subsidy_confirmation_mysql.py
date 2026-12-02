@@ -1864,6 +1864,10 @@ def test_subsidy_coverage_lock_contention_does_not_block_incomplete_evidence(con
     with connection.cursor() as q:
         q.execute('SELECT amount_due_ntd,status FROM client_obligations WHERE obligation_identity=%s', (case + ':first',))
         assert q.fetchone() == {'amount_due_ntd': 12000, 'status': 'open'}
+        q.execute("SELECT amount_ntd FROM client_ledger_entries WHERE case_no=%s AND entry_type='receipt' ORDER BY id", (case,))
+        assert [row['amount_ntd'] for row in q.fetchall()] == [36000]
+        q.execute("SELECT COUNT(*) AS refund_count FROM client_obligations WHERE case_no=%s AND obligation_type='refund'", (case,))
+        assert q.fetchone()['refund_count'] == 0
     assert MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts == ()
 
 
