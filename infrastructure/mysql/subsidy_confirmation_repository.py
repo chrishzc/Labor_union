@@ -378,7 +378,10 @@ def _preview_new_refund(connection, candidate, source, case):
 
 
 def _preview_staff_split(connection, candidate, source, case, identity):
-    from domains.staff_payables.reconciliation import StaffPayoutEventType
+    from domains.staff_payables.reconciliation import (
+        StaffPayoutEventType,
+        is_within_staff_payout_transfer_fee_limit,
+    )
     from infrastructure.mysql.staff_payout_repository import MySqlStaffPayoutRepository
     from subsystems.staff_payables.payout_reconciliation import StaffPayoutSelection, StaffPayoutReconciliationWorkflow, StaffPayoutReconciliationError
     from infrastructure.mysql.finance_import_owning_domain_composite import BorrowedTransactionUnitOfWork, _is_same_month
@@ -395,7 +398,7 @@ def _preview_staff_split(connection, candidate, source, case, identity):
     due = next(p.due_date for p in split.installments if p.funding_kind == 'subsidy')
     if not _is_same_month(source['transaction_date'], due):
         raise ValueError('outgoing_staff_payout_month_no_match')
-    if not 0 <= split.subsidy_remaining_ntd - candidate.amount.amount <= 100:
+    if not is_within_staff_payout_transfer_fee_limit(split.subsidy_remaining_ntd, candidate.amount.amount):
         raise ValueError('staff_payout_amount_mismatch')
     ready = replace(candidate, disposition=FinanceImportDisposition.CREATE, target_identities=(identity,),
         available_actions=('reconcile',), pending_reason=None,

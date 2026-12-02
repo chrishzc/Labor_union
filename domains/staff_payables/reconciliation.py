@@ -11,6 +11,14 @@ from shared_kernel.money import MoneyNTD
 from shared_kernel.validation import require_canonical_text, require_positive_integer
 
 _IDENTITY_MAXIMUM_LENGTH = 191
+STAFF_PAYOUT_TRANSFER_FEE_LIMIT_NTD = 100
+
+
+def is_within_staff_payout_transfer_fee_limit(
+    obligation_total_ntd: int, bank_amount_ntd: int,
+) -> bool:
+    """Return whether bank payout matches obligation total within allowed transfer fee."""
+    return 0 <= obligation_total_ntd - bank_amount_ntd <= STAFF_PAYOUT_TRANSFER_FEE_LIMIT_NTD
 
 
 class StaffPayableStatus(StrEnum):
@@ -352,7 +360,7 @@ def _build_exact_payout(staff_id, ordered_banks, ordered_payables):
         sum(_allocatable_amount(item, True) for item in ordered_payables)
     )
     diff = obligation_total.amount - bank_total.amount
-    if not (0 <= diff <= 100):
+    if not is_within_staff_payout_transfer_fee_limit(obligation_total.amount, bank_total.amount):
         raise ValueError("staff_payout_amount_mismatch")
     if diff == 0:
         allocations = _allocate(ordered_banks, ordered_payables, use_remaining_balance=True)

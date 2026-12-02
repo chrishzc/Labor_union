@@ -437,10 +437,12 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
     {isSubsidyReturn && !!obligations.length && onViewCase && <button type="button" className="finance-btn-secondary"
       disabled={selectionBusy} onClick={() => requestLeave(onViewCase)}>查看本案帳務</button>}
     {showCancellation ? <>
-      <button type="button" className="finance-btn-secondary" disabled={selectionBusy}
-        onClick={() => requestLeave(() => setShowCancellation(false))}>返回核對交易</button>
-      <button type="button" className="finance-btn-secondary" disabled={selectionBusy}
-        onClick={() => requestLeave(() => { setShowCancellation(false); onViewCase?.(); })}>查看本案帳務</button>
+      <div className="finance-subview-actions">
+        <button type="button" className="finance-btn-secondary" disabled={selectionBusy}
+          onClick={() => requestLeave(() => setShowCancellation(false))}>返回核對交易</button>
+        <button type="button" className="finance-btn-secondary" disabled={selectionBusy}
+          onClick={() => requestLeave(() => { setShowCancellation(false); onViewCase?.(); })}>查看本案帳務</button>
+      </div>
       <OrderCancellationPanel caseNo={data.case_no} inBankReconciliation
         onBusyChange={reportBusy} onObserved={onCancellationObserved} />
     </> : <>
@@ -453,29 +455,35 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
         onOpenEdit={onOpenParamsEdit}
       />
     )}
-    {canConvertPurpose && !showCancellation && !showRefundCorrection && (
-      <button
-        type="button"
-        className="finance-btn-secondary"
-        disabled={selectionBusy || purposeBusy}
-        onClick={() => {
-          setShowPurposeConversion(open => !open);
-          if (!selectedPurposeCandidate && purposeCandidates.length > 0) {
-            setSelectedPurposeCandidate(purposeCandidates[0]);
-          }
-        }}
-      >
-        {showPurposeConversion ? '返回核對交易' : '更正出款用途'}
-      </button>
+    {((canConvertPurpose && !showCancellation && !showRefundCorrection)
+      || (canCorrectToRefund && !showPurposeConversion)
+      || (canOpenCancellation && !showRefundCorrection && !showPurposeConversion)) && (
+      <div className="finance-subview-actions">
+        {canConvertPurpose && !showCancellation && !showRefundCorrection && (
+          <button
+            type="button"
+            className="finance-btn-secondary"
+            disabled={selectionBusy || purposeBusy}
+            onClick={() => {
+              setShowPurposeConversion(open => !open);
+              if (!selectedPurposeCandidate && purposeCandidates.length > 0) {
+                setSelectedPurposeCandidate(purposeCandidates[0]);
+              }
+            }}
+          >
+            {showPurposeConversion ? '返回核對交易' : '更正出款用途'}
+          </button>
+        )}
+        {canCorrectToRefund && !showPurposeConversion && <button type="button" className="finance-btn-secondary" disabled={selectionBusy || purposeBusy}
+          onClick={() => setShowRefundCorrection(open => !open)}>
+          {showRefundCorrection ? '返回月嫂薪資核對' : '改核對客戶退款'}
+        </button>}
+        {canOpenCancellation && !showRefundCorrection && !showPurposeConversion && <button type="button" className="finance-btn-secondary"
+          disabled={selectionBusy || purposeBusy} onClick={() => requestLeave(() => setShowCancellation(true))}>
+          {row.classification_type === 'client_refund' ? '取消結算（調整服務天數產生退款）' : '取消結算'}
+        </button>}
+      </div>
     )}
-    {canCorrectToRefund && !showPurposeConversion && <button type="button" className="finance-btn-secondary" disabled={selectionBusy || purposeBusy}
-      onClick={() => setShowRefundCorrection(open => !open)}>
-      {showRefundCorrection ? '返回月嫂薪資核對' : '改核對客戶退款'}
-    </button>}
-    {canOpenCancellation && !showRefundCorrection && !showPurposeConversion && <button type="button" className="finance-btn-secondary"
-      disabled={selectionBusy || purposeBusy} onClick={() => requestLeave(() => setShowCancellation(true))}>
-      {row.classification_type === 'client_refund' ? '取消結算（調整服務天數產生退款）' : '取消結算'}
-    </button>}
     {showPurposeConversion && (
       <section className="bank-fact-card" aria-label="更正出款用途" style={{ marginTop: '12px', marginBottom: '12px', padding: '16px', border: '1px solid #ebdcd1', borderRadius: '8px' }}>
         <h4>更正出款用途</h4>
@@ -542,7 +550,7 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
         </div>
       </section>
     )}
-    {isStaff && requiresSelection && !showRefundCorrection && !showPurposeConversion && <fieldset disabled={selectionBusy || purposeBusy}>
+    {isStaff && requiresSelection && !showRefundCorrection && !showPurposeConversion && <fieldset className="finance-selection-fieldset" disabled={selectionBusy || purposeBusy}>
       <legend>本次核銷款項</legend>
       {obligations.length ? obligations.map(item=><label key={item.identity}>
         <input type="checkbox" aria-label={`核銷款項 ${item.identity}`} checked={selectedIds.includes(item.identity)}
@@ -575,7 +583,7 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
       <ClientReceiptReconciliationPanel caseNo={data.case_no} requiredBankRowId={row.row_id}
         initialObligationId={requiresSelection ? undefined : target.obligation_identities[0]} onChanged={onPosted} onBusyChange={onBusyChange} />
     ) : isStaff && !staffTarget ? (
-      <p>請先選擇核銷款項，再檢查核銷影響。</p>
+      <p className="finance-selection-hint">請先選擇核銷款項，再檢查核銷影響。</p>
     ) : staffTarget ? (
       <StaffPayoutRemediationWorkbench key={selectedIds.join('|')} target={staffTarget} financeImportRowId={row.row_id} sourceBank={row.bank} bankSource={row}
         requiresFundingSplit={data.scheme === 'split'} confirmPreview onPosted={onPosted} onBusyChange={reportBusy} />

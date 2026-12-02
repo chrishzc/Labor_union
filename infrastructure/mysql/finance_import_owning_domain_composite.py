@@ -39,7 +39,10 @@ from domains.government_subsidy.ledger import (
     GovernmentSubsidyErrorCode,
     ReceiptIntent,
 )
-from domains.staff_payables.reconciliation import StaffPayoutEventType
+from domains.staff_payables.reconciliation import (
+    StaffPayoutEventType,
+    is_within_staff_payout_transfer_fee_limit,
+)
 from infrastructure.mysql.client_receipt_reconciliation_repository import (
     ClientReceiptRepositoryUnavailable,
     MySqlClientReceiptReconciliationRepository,
@@ -1160,7 +1163,7 @@ def _monthly_payout_target_candidates(rows, trans_date, amount, *, by_case=False
             selections.append(tuple(group))
         for selection in selections:
             total = sum(int(row["amount_due_ntd"]) for row in selection)
-            if 0 <= total - amount <= 100:
+            if is_within_staff_payout_transfer_fee_limit(total, amount):
                 eligible.append(tuple(str(row["obligation_identity"]) for row in selection))
     return tuple(eligible)
 
