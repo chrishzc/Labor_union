@@ -520,13 +520,13 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_blocks_befo
     assert not any(item.obligation_type == 'refund' for item in workspace.query(_CASE_NO).client_items)
 
 
-@pytest.mark.parametrize('connection', (10,), indirect=True)
+@pytest.mark.parametrize('connection', (11,), indirect=True)
 def test_early_end_creates_refund_only_for_formally_received_surplus_split_scheme1(connection, monkeypatch):
     """Early completion x scheme-1 partial subsidy with deposit-only receipts.
 
     Independent oracle from the pricing inputs chosen here: citizen rule,
     300 NTD/hour, 40 subsidy hours, 8 service hours/day. Only the deposit
-    stage (12,000) is received, below the original 24,000 total. After
+    stage (12,000) is received, below the original 26,400 total and unequal to the original 14,400 self-pay. After
     shortening to 6 days the salary total is 48*300=14,400, the subsidy is
     40*300=12,000, and the formal self-pay is 2,400, so the general refund
     must be 12,000-2,400=9,600 once scheme 1 is confirmed at completion.
@@ -547,10 +547,12 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
 
     original = {item['payment_stage']: item for item in receipt_application(connection).query(_CASE_NO)['obligations']}
     assert int(original['deposit']['amount_due_ntd']) == 12000
-    assert int(original['first']['amount_due_ntd']) == 12000
+    assert int(original['first']['amount_due_ntd']) == 14400
     deposit = original['deposit']['obligation_identity']
     receive(connection, bank_source(connection, 12000, (deposit,)), (deposit,), 'split-deposit-only-receipt')
     cash_before = cash_snapshot(connection)
+    initial = build_accounting_workspace(connection).query(_CASE_NO)
+    assert initial.subsidy_plan.selected_scheme is None
 
     with connection.cursor() as cursor:
         cursor.execute("UPDATE orders SET status='服務中',actual_start_date='2026-10-01',"
@@ -574,7 +576,7 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     preview = workflow.preview(_CASE_NO, proposed, **replacement)
     request = OrderTermsApplyRequest(_CASE_NO, proposed, ExpectedVersion(preview.order_version),
         ExpectedVersion(preview.scheduling_version), ExpectedVersion(preview.client_finance_version),
-        ExpectedVersion(preview.payroll_version), preview.fingerprint, IdempotencyKey('split-shorten-10-to-6'),
+        ExpectedVersion(preview.payroll_version), preview.fingerprint, IdempotencyKey('split-shorten-11-to-6'),
         ActorContext('synthetic-accounting'), '確認實際服務六天', CorrelationId('split-shorten-10-to-6'), **replacement)
     receipt = workflow.apply(request)
     assert workflow.apply(request) == receipt
