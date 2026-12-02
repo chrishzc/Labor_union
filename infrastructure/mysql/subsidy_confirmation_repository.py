@@ -492,11 +492,12 @@ def preview_manual_subsidy_plan(connection, case_no, scheme, version, *, for_upd
     from subsystems.finance_import.accounting_workspace import SubsidyPlanPreview, SubsidyPlanPayable
     from domains.client_finance.obligation_planning import confirmed_subsidy_return_plan
     from domains.payroll.installments import confirmed_subsidy_installments
-    from infrastructure.mysql.payroll_installments import query_subsidy_completion_date
+    from infrastructure.mysql.payroll_installments import is_unpaid_client_only_installment, query_subsidy_completion_date
     from infrastructure.mysql.staff_payout_repository import _funding_settlements
     case = build_accounting_workspace(connection).query(case_no, for_update=for_update)
     handoff = query_subsidy_payable_handoff(connection, case_no, proposed_scheme=scheme, bank_candidate=bank_candidate)
     payables, refund, staff_identity, installments = (), None, None, ()
+    replace_unpaid_client_only = False
     blocker = None
     only = not handoff.service_completed
     with connection.cursor() as cursor:
@@ -523,7 +524,13 @@ def preview_manual_subsidy_plan(connection, case_no, scheme, version, *, for_upd
                 cursor.execute("SELECT o.obligation_identity,o.due_date,EXISTS(SELECT 1 FROM staff_obligation_installments i WHERE i.obligation_identity=o.obligation_identity) has_installments "
                     "FROM staff_obligations o WHERE o.case_no=%s AND o.direction='payable_to_staff' AND o.status<>'cancelled'", (case_no,))
                 roots = tuple(cursor.fetchall())
-                if len(roots) == 1 and not roots[0]['has_installments']:
+                replace_unpaid_client_only = bool(
+                    not bank_candidate and len(roots) == 1 and roots[0]['has_installments']
+                    and case.staff_receivable_ntd is not None
+                    and is_unpaid_client_only_installment(
+                        cursor, roots[0]['obligation_identity'], case.staff_receivable_ntd,
+                        for_update=for_update))
+                if len(roots) == 1 and (not roots[0]['has_installments'] or replace_unpaid_client_only):
                     staff_identity = roots[0]['obligation_identity']
                     installments = confirmed_subsidy_installments(case.staff_receivable_ntd, case.subsidy_ntd,
                         roots[0]['due_date'], completed_on)
@@ -540,9 +547,9 @@ def preview_manual_subsidy_plan(connection, case_no, scheme, version, *, for_upd
         'S':case.subsidy_ntd,'T':case.staff_receivable_ntd,'only':only,
         'payables':[(p.identity,p.recipient,p.amount_ntd,p.due_date) for p in payables],
         'sources':[(p.identity,p.version,p.expected_ntd,p.actual_ntd,p.due_date) for p in (*case.client_items,*case.staff_items)],
-        'blocker':blocker})
+        'blocker':blocker,'replace_unpaid_client_only':replace_unpaid_client_only})
     return SubsidyPlanPreview(case_no,scheme,version,case.subsidy_ntd,case.staff_receivable_ntd,only,
-        payables,blocker,fingerprint,refund,staff_identity,installments)
+        payables,blocker,fingerprint,refund,staff_identity,installments,replace_unpaid_client_only)
 
 
 def apply_manual_subsidy_plan(connection, preview, actor, key):
@@ -556,7 +563,8 @@ def apply_manual_subsidy_plan(connection, preview, actor, key):
     if preview.installments:
         from infrastructure.mysql.payroll_installments import establish_confirmed_subsidy_installments
         with connection.cursor() as cursor:
-            establish_confirmed_subsidy_installments(cursor, preview.staff_identity, preview.installments)
+            establish_confirmed_subsidy_installments(cursor, preview.staff_identity, preview.installments,
+                replace_unpaid_client_only=preview.replace_unpaid_client_only)
     if not preview.confirmation_only:
         from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
 

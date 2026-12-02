@@ -619,18 +619,14 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     plan = workspace.preview_subsidy_plan(_CASE_NO, 'split', plan_version)
     assert workspace.query(_CASE_NO).client_items == before_plan.client_items
     assert plan.blocker is None, f'scheme-1 confirmation blocked: {plan.blocker}'
-    expected_installments = {('client', 2400), ('subsidy', 12000)}
-    if plan.payables:
-        assert {(item.recipient, item.amount_ntd) for item in plan.payables} == {
-            ('staff:client', 2400), ('staff:subsidy', 12000)}
-    else:
-        # Preview offers only writes still needed; already established funding
-        # must independently match the same obligation and amounts.
-        with connection.cursor() as cursor:
-            cursor.execute('SELECT funding_kind,amount_ntd FROM staff_obligation_installments '
-                           'WHERE obligation_identity IN (SELECT obligation_identity FROM staff_obligations WHERE case_no=%s)',
-                           (_CASE_NO,))
-            assert {(row['funding_kind'], int(row['amount_ntd'])) for row in cursor.fetchall()} == expected_installments
+    assert {(item.recipient, item.amount_ntd) for item in plan.payables} == {
+        ('staff:client', 2400), ('staff:subsidy', 12000)}
+    staff_source = plan.payables[0].identity
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT funding_kind,amount_ntd FROM staff_obligation_installments '
+                       'WHERE obligation_identity=%s', (staff_source,))
+        assert {(row['funding_kind'], int(row['amount_ntd'])) for row in cursor.fetchall()} == {
+            ('client', 14400), ('subsidy', 0)}
     applied = workspace.save_subsidy_plan(_CASE_NO, 'split', plan_version,
         'manual:split-deposit-only', 'synthetic-accounting', plan.fingerprint.value)
     assert workspace.save_subsidy_plan(_CASE_NO, 'split', plan_version,
@@ -638,8 +634,7 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     assert cash_snapshot(connection) == cash_before
     with connection.cursor() as cursor:
         cursor.execute('SELECT funding_kind,amount_ntd FROM staff_obligation_installments '
-                       'WHERE obligation_identity IN (SELECT obligation_identity FROM staff_obligations WHERE case_no=%s)',
-                       (_CASE_NO,))
+                       'WHERE obligation_identity=%s', (staff_source,))
         assert {(row['funding_kind'], int(row['amount_ntd'])) for row in cursor.fetchall()} == {
             ('client', 2400), ('subsidy', 12000)}
 
