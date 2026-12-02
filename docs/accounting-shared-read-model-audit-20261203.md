@@ -40,3 +40,15 @@
 2. **預覽候選狀態跟訂金阻擋不一致。** `test_formal_assignment_preserves_only_current_unpaid_override` 的正例未改條款，回傳「服務中」、無阻擋；改變客戶時薪的反例確實撤掉人工放行並回傳 `waiting_lock_conversion.deposit_required`，但候選生命週期仍回傳「服務中」而非測試預期的「洽談中」。`AssignmentPlanWorkflow` 在保存前會拒絕該阻擋，未證實有案件被錯誤寫成服務中。先核對正式 UI／API 是否會展示這個未生效候選，再決定是讀取問題或測試應對準原入口，不能停用訂金阻擋。驗收：同案未改條款可沿用有效放行；改時薪後 Preview／Apply 必須阻擋，不寫正式班表、不切細估、不建月嫂應付。
 
 全額免自備另以固定 main 跑了 25 個共用規則／讀取契約案例，通過。包含只走月嫂應付、沒有工會客戶補助退款、錯誤來源不混入清冊；不是實際 MySQL 核銷或前端驗收。
+
+## 新增：正式班表重算沒有共用同一個流程
+
+固定 main 的檢查已看到三條協調路徑。這是共用流程的結構缺口，不等於三套薪資公式，也還沒證明每條路徑會算出不同金額。
+
+| 情境 | 現有接法 |
+| --- | --- |
+| 正式配班 | `subsystems/scheduling/assignment_plan_workflow.py` 的 `_persist` 儲存班表，再依序提交 Client Finance 與 Payroll 的影響結果。 |
+| 訂單條件更正需要換班表 | `subsystems/orders/terms_workflow.py` 的 `_persist` 依自己的預覽決定是否換班表、是否持久化各領域的差額。 |
+| 確認實際開工日並重排 | `infrastructure/mysql/order_actual_start_repository.py` 的 `synchronize_accounting_after_actual_start` 另呼叫 `synchronize_client_charges` 與 Payroll rebuild。這條另外判斷是否已有 Payroll account，以及是否需要保護已核銷假日金額。 |
+
+要求仍是所有「正式班表成功儲存」都透過同一份帳務重算契約；各入口可保有不同前置條件，不把「儲存成功」改成按鈕各算。先用同一組服務日期、已付款、未付款與雙倍薪案例實驗三條原入口，比對單案、預計付款日和既有核銷。重用現有 Client Finance 與 Payroll 各自的公式；確認差異後再決定最小共用範圍，不另造通用事件系統，也不要求金額與日期由同一函式計算。
