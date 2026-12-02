@@ -337,6 +337,8 @@ def test_early_service_end_replaces_bank_candidates_and_receives_original_source
     (False, 0, False), (True, 0, False), (True, 3000, False),
     pytest.param(True, 3000, 'partial-refund', id='partially-refunded-then-corrected'),
     pytest.param(True, 3000, 'reversed-refund', id='refund-reversed-then-corrected'),
+    pytest.param(True, 0, 'price-round-trip', id='raised-then-restored-unpaid-adjustment'),
+    pytest.param(True, 3000, 'closed-refund', id='waived-refund-stays-closed'),
 ))
 def test_early_end_creates_refund_only_for_formally_received_surplus(
         connection, deposit_paid, partial_first_paid, followup, monkeypatch):
@@ -441,7 +443,48 @@ def test_early_end_creates_refund_only_for_formally_received_surplus(
         for item in finalized.client_items if item.obligation_type == 'refund'
     ) == refund_snapshot
     assert cash_snapshot(connection) == cash
-    if followup:
+    correction_clock = datetime(2026, 11, 16, 12, tzinfo=TAIPEI_TIME_ZONE)
+    if followup == 'price-round-trip':
+        def open_adjustments():
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT obligation_identity,amount_due_ntd FROM client_obligations "
+                    "WHERE case_no=%s AND obligation_type='adjustment' AND direction='receivable_from_client' "
+                    "AND status='open' ORDER BY obligation_identity", (_CASE_NO,),
+                )
+                return tuple(cursor.fetchall())
+
+        assert open_adjustments() == ()
+        change_fee(connection, 3000, 'raise-completed-floor-fee', closed=True, now=correction_clock)
+        [adjustment] = open_adjustments()
+        assert adjustment['amount_due_ntd'] == 2000
+        change_fee(connection, 1000, 'restore-completed-floor-fee', closed=True, now=correction_clock)
+        assert open_adjustments() == ()
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT status,amount_due_ntd FROM client_obligations WHERE obligation_identity=%s",
+                           (adjustment['obligation_identity'],))
+            assert cursor.fetchone() == {'status': 'cancelled', 'amount_due_ntd': 0}
+        assert not any(item.obligation_type == 'refund' for item in workspace.query(_CASE_NO).client_items)
+        assert cash_snapshot(connection) == cash
+    elif followup == 'closed-refund':
+        from infrastructure.mysql.client_difference_repository import MySqlClientDifferenceRepository
+        from subsystems.client_finance.difference_resolution import ClientDifferenceApplication, ClientDifferenceCommand
+
+        differences = ClientDifferenceApplication(MySqlClientDifferenceRepository(connection), lambda: MySqlUnitOfWork(connection))
+        close = ClientDifferenceCommand(
+            _CASE_NO, refunds[0].identity, 'close_refund', None, '客戶確認不用再退款',
+            differences.query(_CASE_NO).version, 'close-general-refund', 'synthetic-accounting',
+        )
+        closed = differences.apply(close)
+        target = next(item for item in closed.items if item.identity == refunds[0].identity)
+        assert (target.status, target.remaining_ntd, target.actual_ntd) == ('已確認不用再退款', 0, 0)
+        change_fee(connection, 2500, 'correct-after-waived-general-refund', closed=True, now=correction_clock)
+        readback = [item for item in differences.query(_CASE_NO).items if item.kind == 'refund']
+        assert [(item.identity, item.status, item.remaining_ntd) for item in readback] == [
+            (target.identity, '已確認不用再退款', 0),
+        ]
+        assert cash_snapshot(connection) == cash
+    elif followup:
         _assert_partial_refund_survives_later_terms_correction(
             connection, workspace, refunds[0].identity, reverse=followup == 'reversed-refund',
         )

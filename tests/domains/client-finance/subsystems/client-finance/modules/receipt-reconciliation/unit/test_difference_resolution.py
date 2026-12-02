@@ -165,6 +165,10 @@ class _ReconcileCursor:
             self._rows = list(self.stages)
         elif "o.obligation_type='refund'" in sql and "status='open'" in sql:
             self._rows = list(self.pending) if excludes_overage else list(self.pending) + list(self.overage_pending)
+        elif "o.obligation_type='refund'" in sql and "o.status='settled'" in sql:
+            self._rows = []
+        elif "o.direction<>%s" in sql and "o.source_obligation_identity=%s" in sql:
+            self._rows = []
         elif 'client_ledger_obligation_allocations' in sql and "o.obligation_type='refund'" in sql:
             amount = self.refunded if excludes_overage else self.refunded + self.overage_refunded
             self._rows = [{'amount': amount}]
@@ -313,7 +317,7 @@ def test_reconcile_overage_and_correction_refund_coexist():
     exclusion_queries = [
         sql for sql, _ in cursor.statements if 'client_receipt_overage_dispositions' in sql
     ]
-    assert len(exclusion_queries) == 2
+    assert len(exclusion_queries) == 3
 
 
 def test_completed_service_end_gate_excludes_cancelled_zero_service():

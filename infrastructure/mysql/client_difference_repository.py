@@ -421,7 +421,18 @@ def reconcile_completed_case_refund(cursor, case_no, *, before_effective, frozen
     pending_rows = cursor.fetchall()
     current_pending = sum(int(item['amount_due_ntd']) for item in pending_rows)
     refund_balance = _completed_refund_balance(cursor, case_no, after_stages, merged_after)
-    desired_pending = current_pending if refund_balance is None else max(0, -refund_balance - refunded)
+    # Manual close_refund intentionally leaves the nominal event untouched.
+    # A settled general-refund row with no remaining balance or other
+    # disposition records the waived principal as nominal minus net cash.
+    cursor.execute('SELECT o.obligation_identity,e.after_amount_ntd nominal '
+        'FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id '
+        f"WHERE o.case_no=%s AND o.obligation_type='refund' AND o.source_obligation_identity IN ({placeholders}) "
+        "AND o.status='settled' AND o.amount_due_ntd=0 "
+        "AND NOT EXISTS(SELECT 1 FROM client_finance_noncash_events n WHERE n.target_identity=o.obligation_identity) "
+        f"{overage_exclusion} ORDER BY o.obligation_identity FOR UPDATE", (case_no, *stage_ids))
+    waived = sum(max(0, int(row['nominal']) - _cash(cursor, row['obligation_identity']))
+                 for row in cursor.fetchall())
+    desired_pending = current_pending if refund_balance is None else max(0, -refund_balance - refunded - waived)
     reconciled = False
     if desired_pending > current_pending:
         reconciled = True
@@ -451,6 +462,18 @@ def reconcile_completed_case_refund(cursor, case_no, *, before_effective, frozen
                 (remaining, 'open' if remaining else 'cancelled', event, version, item['obligation_identity']))
             excess -= reduced
     delta_total = merged_after - merged_before
+    if delta_total < 0:
+        # The individual stage update deferred its opposite-side cleanup.
+        # Spend this reduction once, across the original stages of this case.
+        unpaid = -delta_total
+        for stage in stages:
+            if not unpaid:
+                break
+            previous = unpaid
+            unpaid = _correct_unpaid_opposite(
+                cursor, stage, 'payable_to_client', unpaid, key + ':merged', actor, reason, version,
+            )
+            reconciled = reconciled or unpaid != previous
     delta_frozen = sum(balances[identity][1] - balances[identity][0] for identity in frozen_identities if identity in balances)
     reduction = max(0, current_pending - desired_pending)
     receivable = max(0, min(delta_frozen, delta_total) - reduction) if delta_total > 0 and delta_frozen > 0 else 0
