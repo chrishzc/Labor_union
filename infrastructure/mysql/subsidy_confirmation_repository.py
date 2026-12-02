@@ -463,6 +463,17 @@ def confirm_reconciled_subsidy_scheme(
         source = f"bank:{bank_row_id}" if bank_row_id is not None else decision.evidence_identities[-1]
         state.append_subsidy_plan(case_no, plan.version + 1, decision.scheme, actor, operation_key,
             bank_row_id=int(source.split(':')[1]))
+    else:
+        return
+    if bank_row_id is not None:
+        # Receipt Apply already reconciles the refund after saving its plan.
+        # Outgoing evidence uses the versioned Client Finance owner instead.
+        from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
+
+        with connection.cursor() as cursor:
+            reconcile_refund_at_service_completion(cursor, case_no,
+                key=f'{operation_key}:subsidy-bank:{bank_row_id}', actor=actor,
+                reason='銀行證據正式確認補助方案後重算一般退款')
 
 
 def persist_confirmed_refund(connection, case_no, plan, actor, key, correlation, source, *, advance_version=True):
