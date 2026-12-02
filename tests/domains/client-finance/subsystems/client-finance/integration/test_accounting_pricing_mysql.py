@@ -3170,13 +3170,52 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
             compensated = MySqlClientSubsidyCoverageReceipts(connection).load(case_no, 123, reversal=True)
             assert compensated is not None and compensated.payload.reversal is not None
             assert compensated.payload.reversal.source_event_identity == f"government-period:{government_reversal}"
+        elif reversal_source == "customer_receipt":
+            from api.dependencies.client_refund_reversal import ClientRefundReversalApplication
+            from domains.client_finance.client_refund_reversal import ClientFinanceCorrectionType
+            from infrastructure.mysql.client_refund_reversal_repository import (
+                ClientRefundReversalMySqlUnitOfWork, MySqlClientRefundReversalRepository,
+            )
+            from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+            from subsystems.client_finance.client_refund_reversal_workflow import (
+                ClientRefundReversalApplyRequest, ClientRefundReversalSelection, ClientRefundReversalWorkflow,
+            )
+
+            repository = MySqlClientRefundReversalRepository(connection)
+            application = ClientRefundReversalApplication(
+                repository, ClientRefundReversalWorkflow(repository, lambda: ClientRefundReversalMySqlUnitOfWork(connection)),
+            )
+            selection = ClientRefundReversalSelection(
+                case_no, ClientFinanceCorrectionType.REVERSAL, reversal_target_identities=(str(cash_id),),
+                reversal_occurred_on="2025-12-21",
+            )
+            correlation = CorrelationId(case_no + ":client-reversal")
+            preview = application.preview(selection, correlation)
+            request = ClientRefundReversalApplyRequest(
+                selection, ExpectedVersion(preview.account_version), preview.fingerprint,
+                IdempotencyKey(case_no + ":client-reversal"), ActorContext("synthetic"),
+                "Reverse original customer receipt", correlation,
+            )
+            receipt = application.apply(request)
+            assert application.apply(request) == receipt
+            assert receipt.account_version == 2
+            compensated = MySqlClientSubsidyCoverageReceipts(connection).load(case_no, 123, reversal=True)
+            assert compensated is not None and compensated.payload.reversal is not None
+            assert compensated.payload.reversal.source_event_identity.startswith("client-ledger:")
         else:
             with MySqlUnitOfWork(connection) as uow:
                 (compensated,) = compensate(reversal_source, source_id)
                 uow.commit()
         compensated_state = snapshot()
-        assert compensated_state[0] == {**original[0], "projection_version": 2}
-        assert compensated_state[1:3] == original[1:3]
+        if reversal_source == "customer_receipt":
+            assert compensated_state[0] == {**original[0], "amount_due_ntd": 48000, "projection_version": 2}
+            assert [(row["entry_type"], row["amount_ntd"]) for row in compensated_state[1]] == [
+                ("receipt", 36000), ("reversal", 36000),
+            ]
+            assert compensated_state[2] == original[2]
+        else:
+            assert compensated_state[0] == {**original[0], "projection_version": 2}
+            assert compensated_state[1:3] == original[1:3]
         assert compensated_state[3]["aggregate_version"] == 2
         assert compensated_state[4] == (applied, compensated)
         assert compensated_state[5] == original[5]

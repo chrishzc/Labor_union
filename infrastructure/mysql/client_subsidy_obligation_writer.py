@@ -55,7 +55,9 @@ def _reject(reason: str) -> None:
     raise SubsidyCoverageReceiptConflict(reason)
 
 
-def apply_subsidy_obligation_balance(connection: Any, command: PreparedCoverageWrite) -> StoredCoverageReceipt:
+def apply_subsidy_obligation_balance(
+    connection: Any, command: PreparedCoverageWrite, *, account_version_already_advanced: bool = False,
+) -> StoredCoverageReceipt:
     """Never commits; caller must roll back the entire owner transaction on error."""
     receipt, source = command.receipt, command.source
     expected = command.expected_account_version
@@ -66,6 +68,9 @@ def apply_subsidy_obligation_balance(connection: Any, command: PreparedCoverageW
             or not isinstance(command.preview_fingerprint, str)
             or not re.fullmatch(r"[0-9a-f]{64}", command.preview_fingerprint)
             or len(targets) != len(command.targets) or targets.keys() != amounts.keys()):
+        _reject("subsidy_coverage_invalid_prepared_write")
+    resulting_version = expected if account_version_already_advanced else expected + 1
+    if account_version_already_advanced and (reversal is None or expected == 0):
         _reject("subsidy_coverage_invalid_prepared_write")
     if (source.case_no != receipt.case_no or source.payout_allocation_id != receipt.payout_allocation_id
             or source.government_period_receipt_id != receipt.government_period_receipt_id
@@ -81,7 +86,7 @@ def apply_subsidy_obligation_balance(connection: Any, command: PreparedCoverageW
         if existing is not None:
             cursor.execute("SELECT preview_fingerprint FROM client_finance_apply_receipts WHERE id=%s FOR UPDATE",
                            (existing.id,))
-            if (existing.payload != receipt or existing.resulting_account_version != expected + 1
+            if (existing.payload != receipt or existing.resulting_account_version != resulting_version
                     or cursor.fetchone()["preview_fingerprint"] != command.preview_fingerprint):
                 _reject("subsidy_coverage_receipt_conflict")
             return existing
@@ -128,7 +133,7 @@ def apply_subsidy_obligation_balance(connection: Any, command: PreparedCoverageW
                 _reject("subsidy_coverage_exceeds_balance")
 
         result = repository.record(receipt, preview_fingerprint=command.preview_fingerprint,
-                                   resulting_account_version=expected + 1)
+                                   resulting_account_version=resulting_version)
         projected = load_case_obligation_balances(repository, receipt.case_no, facts, lock=True)
         if isinstance(projected, BalanceReconciliationNeeded):
             _reject(projected.reason.value)
@@ -139,16 +144,17 @@ def apply_subsidy_obligation_balance(connection: Any, command: PreparedCoverageW
             cursor.execute(
                 "UPDATE client_obligations SET amount_due_ntd=%s,status=%s,projection_version=%s "
                 "WHERE case_no=%s AND obligation_identity=%s AND projection_version=%s",
-                (balance.due.amount, "settled" if balance.settled else "open", expected + 1,
+                (balance.due.amount, "settled" if balance.settled else "open", resulting_version,
                  receipt.case_no, identity, rows[identity]["projection_version"]),
             )
             if cursor.rowcount != 1:
                 _reject("subsidy_coverage_projection_stale")
-        cursor.execute("UPDATE client_finance_accounts SET aggregate_version=%s "
-                       "WHERE case_no=%s AND aggregate_version=%s",
-                       (expected + 1, receipt.case_no, expected))
-        if cursor.rowcount != 1:
-            _reject("subsidy_coverage_account_stale")
+        if not account_version_already_advanced:
+            cursor.execute("UPDATE client_finance_accounts SET aggregate_version=%s "
+                           "WHERE case_no=%s AND aggregate_version=%s",
+                           (expected + 1, receipt.case_no, expected))
+            if cursor.rowcount != 1:
+                _reject("subsidy_coverage_account_stale")
         return result
 
 
@@ -187,11 +193,13 @@ def reverse_subsidy_coverage_for_source(
     source_event_identity: str,
     actor: str,
     reason: str,
+    account_version_already_advanced: bool = False,
 ) -> tuple[StoredCoverageReceipt, ...]:
     """Compensate coverage inside the source owner's transaction without committing.
 
     Acquire Orders then Client before any source-owner locks, or call with both
     already locked in that order. The caller must verify the original reversal.
+    Client's own reversal shares its already-advanced account version.
     """
     repository = MySqlClientSubsidyCoverageReceipts(connection)
     with connection.cursor() as cursor:
@@ -227,8 +235,10 @@ def reverse_subsidy_coverage_for_source(
         fingerprint = sha256(f"subsidy-reverse:{original.id}:{source_event_identity}".encode()).hexdigest()
         applied.append(apply_subsidy_obligation_balance(
             connection, PreparedCoverageWrite(reversal, proof, version, fingerprint, tuple(targets)),
+            account_version_already_advanced=account_version_already_advanced,
         ))
-        version += 1
+        if not account_version_already_advanced:
+            version += 1
     return tuple(applied)
 
 
