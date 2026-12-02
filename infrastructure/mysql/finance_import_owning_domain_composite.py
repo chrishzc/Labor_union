@@ -31,6 +31,8 @@ from domains.finance_import.planning import (
     ClientReceiptReviewDiagnostic,
     FinanceClassificationType,
     FinanceImportDisposition,
+    STAFF_FUNDING_SEGMENT_CLIENT_EVIDENCE,
+    STAFF_FUNDING_SEGMENT_SUBSIDY_EVIDENCE,
 )
 from domains.government_subsidy.ledger import (
     GovernmentSubsidyDomainError,
@@ -1166,10 +1168,17 @@ def _monthly_payout_target_candidates(rows, trans_date, amount, *, by_case=False
 def _confirmed_split_segment(connection, candidate, row, funding, *, for_update: bool = False):
     """Derive one already-confirmed scheme-one segment through the Staff Payables owner.
 
-    The bank row never confirms scheme one by itself here: the caller only uses
-    this for rows whose latest saved plan is already ``split``. The owner still
-    validates completion, amounts, funding settlements and the payout candidate.
+    The bank row never confirms scheme one by itself here. The formal payable
+    row must carry the latest saved ``split`` plan evidence before the owner is
+    asked to preview anything; the owner still validates completion, amounts,
+    funding settlements and the payout candidate.
     """
+    if (
+        not row.get("case_no")
+        or row.get("split_plan_scheme") != "split"
+        or not row.get("split_plan_version")
+    ):
+        return "staff_installment_funding_unconfirmed", None
     workflow = StaffPayoutReconciliationWorkflow(
         MySqlStaffPayoutRepository(connection), BorrowedTransactionUnitOfWork,
     )
@@ -1234,6 +1243,8 @@ def _resolve_staff_payout(connection, candidate, *, for_update: bool = False):
             "obligation.obligation_identity,obligation.due_date,"
             "EXISTS(SELECT 1 FROM staff_obligation_installments i WHERE i.obligation_identity=obligation.obligation_identity) AS has_installments,"
             "COALESCE((SELECT plan.scheme FROM finance_case_subsidy_plan_events plan WHERE plan.case_no=obligation.case_no ORDER BY plan.version DESC LIMIT 1),'')='split' AS requires_funding_split,"
+            "(SELECT plan.scheme FROM finance_case_subsidy_plan_events plan WHERE plan.case_no=obligation.case_no ORDER BY plan.version DESC LIMIT 1) AS split_plan_scheme,"
+            "COALESCE((SELECT plan.version FROM finance_case_subsidy_plan_events plan WHERE plan.case_no=obligation.case_no ORDER BY plan.version DESC LIMIT 1),0) AS split_plan_version,"
             + effective_staff_obligation_amount('obligation') + " AS full_amount_ntd,COALESCE(projection.net_paid_ntd,0) AS settled_total_ntd,"
             "COALESCE(projection.balance_ntd,obligation.amount_due_ntd) "
             "AS amount_due_ntd "
@@ -1357,6 +1368,26 @@ def _resolve_staff_payout(connection, candidate, *, for_update: bool = False):
         else "unique-staff-payout-transfer-fee-reconciled"
     )
     ready = _ready_candidate(candidate, targets, evidence)
+    if is_sinopac or is_taishin:
+        segment_evidence = (
+            STAFF_FUNDING_SEGMENT_CLIENT_EVIDENCE
+            if is_sinopac
+            else STAFF_FUNDING_SEGMENT_SUBSIDY_EVIDENCE
+        )
+        ready = replace(
+            ready,
+            evidence=tuple(sorted({
+                *(
+                    item
+                    for item in ready.evidence
+                    if item not in {
+                        STAFF_FUNDING_SEGMENT_CLIENT_EVIDENCE,
+                        STAFF_FUNDING_SEGMENT_SUBSIDY_EVIDENCE,
+                    }
+                ),
+                segment_evidence,
+            })),
+        )
     confirm_split_segment = bool(confirmed_split_targets.intersection(targets))
     if confirm_split_segment:
         ready = replace(ready, evidence=tuple(sorted(set((*ready.evidence, _STAFF_CONFIRMED_SPLIT_SEGMENT_EVIDENCE)))))

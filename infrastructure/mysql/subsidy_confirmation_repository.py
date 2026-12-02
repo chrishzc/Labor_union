@@ -10,7 +10,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from domains.finance_import.planning import (
-    FinanceClassificationType, FinanceImportDisposition, StaffSubsidyCaseCandidate, SubsidyConfirmationPreflight,
+    FinanceClassificationType, FinanceImportDisposition, STAFF_FUNDING_SEGMENT_CLIENT_EVIDENCE,
+    STAFF_FUNDING_SEGMENT_SUBSIDY_EVIDENCE, StaffSubsidyCaseCandidate, SubsidyConfirmationPreflight,
 )
 from domains.finance_import.transaction_classifier import TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON
 from shared_kernel.fingerprints import fingerprint_payload
@@ -398,6 +399,10 @@ def _preview_staff_split(connection, candidate, source, case, identity):
         raise ValueError('staff_payout_amount_mismatch')
     ready = replace(candidate, disposition=FinanceImportDisposition.CREATE, target_identities=(identity,),
         available_actions=('reconcile',), pending_reason=None,
+        evidence=tuple(sorted({
+            *(item for item in candidate.evidence if item != STAFF_FUNDING_SEGMENT_CLIENT_EVIDENCE),
+            STAFF_FUNDING_SEGMENT_SUBSIDY_EVIDENCE,
+        })),
         subsidy_preflight=replace(candidate.subsidy_preflight, staff_confirm_split=True,
             payable_amount_ntd=split.subsidy_remaining_ntd, payable_due_date=due.isoformat() if due else None))
     return _annotate(ready, case, preview.fingerprint.value)

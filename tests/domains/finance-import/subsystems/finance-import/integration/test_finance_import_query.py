@@ -952,7 +952,10 @@ def test_pending_rematch_resolves_across_batches_and_keeps_contested_targets_pen
 def test_pending_rematch_lets_scheme_one_banks_clear_only_their_own_segments():
     from dataclasses import replace
     from unittest.mock import MagicMock
-    from domains.finance_import.planning import SubsidyConfirmationPreflight, defer_overlapping_outgoing_payments
+    from domains.finance_import.planning import (
+        STAFF_FUNDING_SEGMENT_CLIENT_EVIDENCE, STAFF_FUNDING_SEGMENT_SUBSIDY_EVIDENCE,
+        defer_overlapping_outgoing_payments,
+    )
     from shared_kernel.identities import ActorContext, IdempotencyKey
     from subsystems.finance_import.import_workflow import (
         FinanceDispatchOutcome, FinanceImportDispatchResult, FinanceImportWorkflow, PendingReconciliationRequest,
@@ -967,13 +970,11 @@ def test_pending_rematch_lets_scheme_one_banks_clear_only_their_own_segments():
         "finance-import-row:2", 0, MoneyNTD(11985), FinanceClassificationType.STAFF_PAYOUT,
         FinanceImportDisposition.BUSINESS_PENDING, PreviewFingerprint("b" * 64),
     )
-    subsidy_preflight = SubsidyConfirmationPreflight(
-        "115000490", "split", 1, 12000, 48000, existing_confirmed_payable=True,
-    )
     resolved = (
-        replace(client_row, disposition=FinanceImportDisposition.CREATE, target_identities=(target,)),
+        replace(client_row, disposition=FinanceImportDisposition.CREATE, target_identities=(target,),
+                evidence=(STAFF_FUNDING_SEGMENT_CLIENT_EVIDENCE,)),
         replace(subsidy_row, disposition=FinanceImportDisposition.CREATE, target_identities=(target,),
-                subsidy_preflight=subsidy_preflight),
+                evidence=(STAFF_FUNDING_SEGMENT_SUBSIDY_EVIDENCE,)),
     )
     assert defer_overlapping_outgoing_payments(resolved) == resolved
     contested = defer_overlapping_outgoing_payments((resolved[0], replace(resolved[0], row_identity="finance-import-row:3")))
@@ -1014,7 +1015,12 @@ def test_confirmed_split_segment_uses_owner_preview_only_for_already_split_plan(
         FinanceImportDisposition.BUSINESS_PENDING, PreviewFingerprint("d" * 64),
         target_identities=("staff:7",),
     )
-    row = {"obligation_identity": "staff-obligation:split-root", "case_no": "115000490"}
+    row = {
+        "obligation_identity": "staff-obligation:split-root",
+        "case_no": "115000490",
+        "split_plan_scheme": "split",
+        "split_plan_version": 1,
+    }
     installments = (
         PayrollInstallment("client", 36000, date(2026, 9, 15)),
         PayrollInstallment("subsidy", 12000, date(2026, 10, 15)),
@@ -1036,6 +1042,16 @@ def test_confirmed_split_segment_uses_owner_preview_only_for_already_split_plan(
     assert error is None
     assert segment["due_date"] == date(2026, 9, 15)
     assert segment["amount_due_ntd"] == 36000
+
+    class ForbiddenWorkflow:
+        def __init__(self, *_args):
+            raise AssertionError("owner preview must not run without formal split evidence")
+
+    monkeypatch.setattr(composite, "StaffPayoutReconciliationWorkflow", ForbiddenWorkflow)
+    error, segment = composite._confirmed_split_segment(
+        object(), candidate, {"obligation_identity": row["obligation_identity"]}, "client",
+    )
+    assert (error, segment) == ("staff_installment_funding_unconfirmed", None)
 
     class UnconfirmedWorkflow(Workflow):
         def preview(self, selection, _correlation_id, *, for_update=False):

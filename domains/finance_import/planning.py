@@ -20,6 +20,8 @@ from shared_kernel.validation import (
 
 _IDENTITY_MAXIMUM_LENGTH = 191
 _EVIDENCE_MAXIMUM_LENGTH = 500
+STAFF_FUNDING_SEGMENT_CLIENT_EVIDENCE = "staff-funding-segment:client"
+STAFF_FUNDING_SEGMENT_SUBSIDY_EVIDENCE = "staff-funding-segment:subsidy"
 
 
 class FinanceClassificationType(StrEnum):
@@ -233,8 +235,13 @@ def _is_exact_client_receipt(row):
 def outgoing_payment_overlap_key(row: CanonicalFinanceImportRow, target: str) -> tuple[FinanceClassificationType, str, str]:
     segment = ""
     if row.classification_type is FinanceClassificationType.STAFF_PAYOUT:
-        preflight = row.subsidy_preflight
-        segment = "subsidy" if preflight is not None and preflight.scheme == "split" else "client"
+        if STAFF_FUNDING_SEGMENT_SUBSIDY_EVIDENCE in row.evidence:
+            segment = "subsidy"
+        elif STAFF_FUNDING_SEGMENT_CLIENT_EVIDENCE in row.evidence:
+            segment = "client"
+        else:
+            preflight = row.subsidy_preflight
+            segment = "subsidy" if preflight is not None and preflight.scheme == "split" else "client"
     return (row.classification_type, target, segment)
 
 
@@ -567,6 +574,8 @@ def _validate_sorted_text(values: tuple[str, ...], field_name: str) -> None:
 
 
 __all__ = [
+    "STAFF_FUNDING_SEGMENT_CLIENT_EVIDENCE",
+    "STAFF_FUNDING_SEGMENT_SUBSIDY_EVIDENCE",
     "CanonicalFinanceImportRow",
     "FinanceClassificationType",
     "FinanceDispatchSummary",
