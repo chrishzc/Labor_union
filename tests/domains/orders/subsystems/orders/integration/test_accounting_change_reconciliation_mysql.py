@@ -536,7 +536,9 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_blocks_befo
 
 
 @pytest.mark.parametrize('connection', (11,), indirect=True)
-def test_early_end_creates_refund_only_for_formally_received_surplus_split_scheme1(connection, monkeypatch):
+@pytest.mark.parametrize('deposit_reconciled', (True, False), ids=('deposit-reconciled', 'bank-import-only'))
+def test_early_end_creates_refund_only_for_formally_received_surplus_split_scheme1(
+        connection, monkeypatch, deposit_reconciled):
     """Early completion x scheme-1 partial subsidy with deposit-only receipts.
 
     Independent oracle from the pricing inputs chosen here: citizen rule,
@@ -564,7 +566,9 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     assert int(original['deposit']['amount_due_ntd']) == 12000
     assert int(original['first']['amount_due_ntd']) == 14400
     deposit = original['deposit']['obligation_identity']
-    receive(connection, bank_source(connection, 12000, (deposit,)), (deposit,), 'split-deposit-only-receipt')
+    bank_row = bank_source(connection, 12000, (deposit,))
+    if deposit_reconciled:
+        receive(connection, bank_row, (deposit,), 'split-deposit-only-receipt')
     cash_before = cash_snapshot(connection)
     initial = build_accounting_workspace(connection).query(_CASE_NO)
     assert initial.subsidy_plan.selected_scheme is None
@@ -615,6 +619,14 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     assert before_plan.subsidy_plan.selected_scheme is None
     assert not any(item.obligation_type in {'refund', 'subsidy_return'} for item in before_plan.client_items)
     assert cash_snapshot(connection) == cash_before
+    if not deposit_reconciled:
+        assert before_plan.reconciled_subsidy_evidence.customer_received == 0
+        assert before_plan.subsidy_ntd == 12000
+        assert not before_plan.subsidy_plan.events
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT status,actual_end_date FROM orders WHERE case_no=%s', (_CASE_NO,))
+            assert cursor.fetchone() == {'status': '訂單完成', 'actual_end_date': date(2026, 10, 6)}
+        return
     plan_version = before_plan.subsidy_plan.version
     plan = workspace.preview_subsidy_plan(_CASE_NO, 'split', plan_version)
     assert workspace.query(_CASE_NO).client_items == before_plan.client_items
