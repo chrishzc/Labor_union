@@ -292,15 +292,12 @@ def get_finance_case_list_query():
             for case_no, status in cases.items():
                 try:
                     case = workspace.query(case_no)
-                except ValueError:
-                    result[case_no] = None
-                    continue
-                if case.collection_progress is None:
+                except (LookupError, ValueError):
                     result[case_no] = None
                     continue
                 payables = tuple(item for item in case.staff_items if item.direction == "payable")
                 total = (
-                    sum(item.expected_ntd for item in payables)
+                    (sum(item.expected_ntd for item in payables) if payables else None)
                     if status == "成立後未服務" else case.scheme_case_total_ntd
                 )
                 result[case_no] = CaseListSource(

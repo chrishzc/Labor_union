@@ -33,13 +33,13 @@ from subsystems.reporting.weekly_report_metrics_service import (
     WeeklyReportMetricsService,
     week_starts_between,
 )
+from domains.clients.profile import derive_citizen_district
 from infrastructure.mysql import weekly_operations_report_query_adapter as report_adapter
 from infrastructure.mysql.weekly_operations_report_query_adapter import (
     _CASE_FACTS_SQL,
     _CASE_STATISTICS_FACTS_SQL,
     _SERVICE_FACTS_SQL,
     _case_application_roc_year,
-    _hsinchu_district_or_address,
 )
 
 
@@ -551,7 +551,7 @@ def test_weekly_query_retains_missing_application_date_as_typed_quality_issue():
 def test_case_source_keeps_date_scoped_rows_inside_requested_window_only():
     assert "OR c.created_at IS NULL" not in _CASE_FACTS_SQL
     assert "c.created_at >= %s AND c.created_at < %s" in _CASE_FACTS_SQL
-    assert "c.city,c.address" in _CASE_FACTS_SQL
+    assert "c.city,c.district,c.address" in _CASE_FACTS_SQL
     assert "order_cancellation_events" in _CASE_FACTS_SQL
     assert "cancel_reason" not in _CASE_STATISTICS_FACTS_SQL
     assert "order_cancellation_events" not in _CASE_STATISTICS_FACTS_SQL
@@ -571,11 +571,13 @@ def test_historical_unserved_is_an_established_order_waiting_for_service():
     assert row.service_status == "等待服務"
 
 
-def test_hsinchu_district_uses_three_business_labels_and_falls_back_to_full_address():
-    assert _hsinchu_district_or_address("新竹市", "新竹市東區中央路一段 1 號") == "東區"
-    assert _hsinchu_district_or_address("新竹市", "新竹市北區中正路 2 號") == "北區"
-    assert _hsinchu_district_or_address("新竹市", "新竹市香山區中華路 3 號") == "香山"
-    assert _hsinchu_district_or_address("新竹市", "新竹市未分區測試路 4 號") == "新竹市未分區測試路 4 號"
+def test_hsinchu_district_uses_three_business_labels_and_returns_none_when_unknown():
+    assert derive_citizen_district("新竹市", "新竹市東區中央路一段 1 號") == "東區"
+    assert derive_citizen_district("新竹市", "新竹市北區中正路 2 號") == "北區"
+    assert derive_citizen_district("新竹市", "新竹市香山區中華路 3 號") == "香山"
+    assert derive_citizen_district("新竹市", "新竹市未分區測試路 4 號") is None
+    assert derive_citizen_district("新竹市", "新竹市東區中央路一段 1 號", identity_status="非市民") is None
+    assert "c.district" in _CASE_FACTS_SQL
 
 
 def test_subsidy_application_year_only_accepts_year_000_sequence_case_number():

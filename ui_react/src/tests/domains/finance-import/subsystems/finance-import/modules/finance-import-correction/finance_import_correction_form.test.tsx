@@ -336,13 +336,13 @@ it('preserves the over-refund operation for the locked bank row and its confirme
   expect(corrections.apply).not.toHaveBeenCalled();
 });
 
-it('previews a verified terminal Sinopac receipt as incoming cash with a separate pending refund', async () => {
+it.each([7800, 0, null])('previews terminal original deposit %s separately from Sinopac cash and pending refund', async (originalDeposit) => {
   vi.mocked(corrections.preview).mockResolvedValue({
     candidate: {
       row_identity: 'row:1', batch_identity: 'batch:1', classification_type: 'client_receipt',
       bank_amount_ntd: 5000, allocations: [],
       service_end_receipt: { case_no: 'CASE-1', service_due_ntd: 2000, fee_ntd: 0,
-        new_refund_ntd: 3000, pending_refund_ntd: 3000 },
+        new_refund_ntd: 3000, pending_refund_ntd: 3000, original_deposit_ntd: originalDeposit },
     },
     preview_fingerprint: 'a'.repeat(64),
   } as never);
@@ -354,6 +354,12 @@ it('previews a verified terminal Sinopac receipt as incoming cash with a separat
   expect(screen.queryByRole('button', { name: '查詢待核銷款項' })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: '預覽核銷' }));
   const review = await screen.findByLabelText('永豐入款結算預覽');
+  if (originalDeposit == null) {
+    expect(review).not.toHaveTextContent('原應收訂金');
+  } else {
+    expect(screen.getByText('原應收訂金').nextElementSibling).toHaveTextContent(originalDeposit === 0 ? '0' : '7,800');
+  }
+  expect(screen.getByText('原銀行入款').nextElementSibling).toHaveTextContent('5,000');
   expect(review).toHaveTextContent('本次新增待退款');
   expect(review).toHaveTextContent('3,000');
   expect(corrections.preview).toHaveBeenCalledWith(expect.objectContaining({

@@ -218,6 +218,7 @@ def _subsidy_row_view_dict(row) -> dict[str, object]:
         "claim_period_label": row.claim_period_label,
         "reconciliation_status": row.reconciliation_status,
         "notes": row.notes,
+        "district": row.district,
     }
 
 

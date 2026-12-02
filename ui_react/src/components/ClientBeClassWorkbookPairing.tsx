@@ -203,8 +203,8 @@ export function ClientBeClassWorkbookPairing({ preview, onConfirm }: Props) {
           </div>;
         })}
       </section>
-      <section className="beclass-pairing-column" aria-label="HCM 候選案件">
-        <h5>HCM 候選案件</h5>
+      <section className="beclass-pairing-column" aria-label="候選案件">
+        <h5>候選案件</h5>
         {groupCases.map(item => {
           const assigned = ownerByCase.get(item.case_no);
           const owner = assigned?.row;
@@ -224,7 +224,7 @@ export function ClientBeClassWorkbookPairing({ preview, onConfirm }: Props) {
               });
             }}>
               <strong>{item.case_no}</strong>
-              <ComparisonFacts name={item.name} phone={item.masked_phone} city={item.city} dateLabel="HCM 建檔時間" date={item.created_at} start={item.start_date} />
+              <ComparisonFacts name={item.name} phone={item.masked_phone} city={item.city} dateLabel="建檔時間" date={item.created_at} start={item.start_date} />
               <span className="beclass-pairing-state">{owner ? `已連 ${owner.query_no}` : active && !canSelect ? '不在這份問卷的候選案件中' : '可配對'}</span>
             </button>
             <span className="beclass-pairing-port" aria-hidden="true" ref={node => {

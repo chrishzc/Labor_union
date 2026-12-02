@@ -118,20 +118,18 @@ def test_missing_service_type_is_a_typed_block_before_schedule_or_finance_writes
  assert '服務方式' in caught.value.detail['error']['message']
 
 
-@pytest.mark.parametrize('proof,paid,completed,reconfirmed,future,expected', [
-    (True, False, True, True, False, True),
-    (False, True, True, True, False, True),
-    (False, False, True, True, False, False),
-    (True, False, True, True, True, False),
-    (True, False, False, True, False, False),
-    (True, False, True, False, False, False),
+@pytest.mark.parametrize('paid,completed,reconfirmed,future,expected', [
+    (True, True, True, False, True),
+    (False, True, True, False, True),
+    (False, True, True, True, False),
+    (False, False, True, False, True),
+    (False, True, False, False, True),
 ])
 def test_service_day_uses_locked_deposit_exemption_without_fabricating_payment(
-    monkeypatch, proof, paid, completed, reconfirmed, future, expected,
+    monkeypatch, paid, completed, reconfirmed, future, expected,
 ):
     from contextlib import nullcontext
     from datetime import date, datetime, time
-    from unittest.mock import Mock
     from domains.client_finance.reconciliation import PaymentStage
     from domains.orders.lifecycle import OrderLifecycleRootFacts, OrderLifecycleStatus
     from domains.orders.terms import OrderTerms, ServiceTimeTerms
@@ -159,13 +157,9 @@ def test_service_day_uses_locked_deposit_exemption_without_fabricating_payment(
             EffectiveAssignmentSegment(1, 9, 1, 2, first, last, (first, last)),
         )),
     )
-    cursor, order = object(), {'case_no': 'EXEMPT-START'}
+    cursor = object()
     monkeypatch.setattr(module, 'preflight_staff_ids', lambda *_: (9,))
     monkeypatch.setattr(module, 'load_locked_facts', lambda *_: facts)
-    select = Mock(return_value=order)
-    deposit = Mock(return_value=proof)
-    monkeypatch.setattr(module, 'select_order', select)
-    monkeypatch.setattr(module, 'first_schedule_deposit_satisfied', deposit)
     writes = []
     monkeypatch.setattr(module, 'persist_order_lifecycle_impact', lambda _, command: writes.append(command))
     monkeypatch.setattr(module, 'persist_order_lifecycle_projection', lambda _, command: writes.append(command))
@@ -175,18 +169,77 @@ def test_service_day_uses_locked_deposit_exemption_without_fabricating_payment(
 
     assert repository.advance('EXEMPT-START', at) is expected
 
-    if not paid and not future:
-        select.assert_called_once_with(cursor, 'EXEMPT-START', lock=True)
-        deposit.assert_called_once_with(cursor, order, lock=True)
-    else:
-        deposit.assert_not_called()
     assert len(writes) == (2 if expected else 0)
     if expected:
         assert writes[0] is writes[1]
         assert writes[0].candidate.after_status is OrderLifecycleStatus.IN_SERVICE
-        if paid:
-            assert writes[0].client_settlement_fingerprint == original.fingerprint
-        else:
-            assert writes[0].client_settlement_fingerprint != original.fingerprint
+        assert writes[0].client_settlement_fingerprint == original.fingerprint
     assert finance.existing_obligations is obligations
     assert finance.payment_terms.deposit_service_days == 5
+
+
+def test_lock_subject_avoids_union_for_update_and_locks_both_sources():
+    import sqlite3
+    from datetime import date
+    from domains.scheduling.service_start import ServiceStartDecision, ServiceStartSubmission
+    from infrastructure.mysql.service_start_repository import MySqlServiceStartRepository
+
+    conn = sqlite3.connect(':memory:')
+    conn.row_factory = sqlite3.Row
+    conn.executescript('''
+        CREATE TABLE orders (case_no TEXT, lifecycle_version INTEGER, service_days INTEGER, start_date TEXT, status TEXT);
+        CREATE TABLE caregiver_matching_plans (id INTEGER, case_no TEXT, is_active INTEGER);
+        CREATE TABLE caregiver_matching_plan_segments (id INTEGER, plan_id INTEGER, staff_id INTEGER, assigned_start_date TEXT, assigned_end_date TEXT);
+        CREATE TABLE staff (id INTEGER, name TEXT, status TEXT);
+        CREATE TABLE staff_lifecycle_states (staff_id INTEGER, lifecycle_state TEXT);
+        CREATE TABLE scheduling_aggregates (case_no TEXT, effective_generation_id INTEGER);
+        CREATE TABLE case_staff_assignments (id INTEGER, case_no TEXT, generation_id INTEGER, staff_id INTEGER, status TEXT, assigned_start_date TEXT, assigned_end_date TEXT);
+        CREATE TABLE order_service_data_locks (case_no TEXT);
+    ''')
+    conn.executemany('INSERT INTO orders VALUES (?,?,?,?,?)', [
+        ('C-PLAN', 3, 20, '2026-06-10', '訂單成立'),
+        ('C-ASSIGN', 4, 20, '2026-06-15', '訂單成立'),
+    ])
+    conn.execute('INSERT INTO staff VALUES (7, "王月嫂", "active")')
+    conn.execute('INSERT INTO caregiver_matching_plans VALUES (10, "C-PLAN", 1)')
+    conn.execute('INSERT INTO caregiver_matching_plan_segments VALUES (11, 10, 7, "2026-06-10", "2026-06-29")')
+    conn.execute('INSERT INTO scheduling_aggregates VALUES ("C-ASSIGN", 20)')
+    conn.execute('INSERT INTO case_staff_assignments VALUES (22, "C-ASSIGN", 20, 7, "planned", "2026-06-15", "2026-07-04")')
+
+    executed_sqls = []
+
+    class Cursor:
+        def __enter__(self):
+            self.cursor = conn.cursor()
+            return self
+        def __exit__(self, *args):
+            self.cursor.close()
+        def execute(self, sql, params=()):
+            executed_sqls.append(sql)
+            upper = sql.upper()
+            if 'FOR UPDATE' in upper:
+                assert 'UNION' not in upper, 'MySQL rejects UNION ... FOR UPDATE (ER_WRONG_USAGE 1221)'
+                sql = sql[:upper.rfind('FOR UPDATE')].rstrip()
+            sql = sql.replace('COALESCE(l.lifecycle_state,\'active\')', "COALESCE(l.lifecycle_state,'active')")
+            self.cursor.execute(sql.replace('%s', '?'), params)
+        def fetchall(self):
+            return [dict(r) for r in self.cursor.fetchall()]
+        def fetchone(self):
+            row = self.cursor.fetchone()
+            return dict(row) if row is not None else None
+
+    repo = MySqlServiceStartRepository(SimpleNamespace(cursor=Cursor))
+    plan_subject = repo.lock_subject(ServiceStartSubmission(
+        'C-PLAN', 7, 11, ServiceStartDecision.ACCEPTED, date(2026, 6, 10), 3, 'key-plan',
+    ))
+    assert plan_subject['case_no'] == 'C-PLAN'
+    assert plan_subject['plan_id'] == 10
+    assert plan_subject['segment_id'] == 11
+
+    assign_subject = repo.lock_subject(ServiceStartSubmission(
+        'C-ASSIGN', 7, None, ServiceStartDecision.ACCEPTED, date(2026, 6, 15), 4, 'key-assign', assignment_id=22,
+    ))
+    assert assign_subject['case_no'] == 'C-ASSIGN'
+    assert assign_subject['assignment_id'] == 22
+    assert any('FOR UPDATE' in sql.upper() for sql in executed_sqls)
+    conn.close()

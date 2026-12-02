@@ -159,12 +159,13 @@ def _staff_payment_due_date(
     scheduling: SchedulingGenerationCandidate,
     client_finance: VersionedImpactCandidate,
 ) -> date | None:
-    existing = facts.payroll.staff_payment_due_date
-    if existing is not None:
-        return existing
     dates = tuple(day for item in scheduling.assignments for day in item.service_dates)
     if not dates:
-        return None
+        return facts.payroll.staff_payment_due_date
+    service_end = max(dates)
+    client_payable = sum(stage.amount.amount for stage in client_finance.payload.stage_plans)
+    if client_payable > 0:
+        return calculate_staff_payment_due_date(service_end, client_payable, False)
     hours = sum((Decimal(str(item.actual_hours)) for item in scheduling.assignments), Decimal(0))
     pricing = facts.client_finance.pricing
     if pricing is not None:
@@ -175,8 +176,7 @@ def _staff_payment_due_date(
             hours,
             Decimal(facts.order_terms.floor_fee.amount),
         ).is_full_subsidy_order
-    client_payable = sum(stage.amount.amount for stage in client_finance.payload.stage_plans)
-    return calculate_staff_payment_due_date(max(dates), client_payable, full_subsidy)
+    return calculate_staff_payment_due_date(service_end, client_payable, full_subsidy)
 
 
 def _build_lifecycle_candidate(

@@ -66,8 +66,7 @@ const BUILTIN_RECIPIENTS: Record<string, string> = {
   'cancellation-notice-collection': '客戶私人聊天室', 'payment-second-reminder': '客戶私人聊天室',
   'helper-confirm-start-completed': '案件服務群組', 'helper-schedule-unconfirmed': '案件服務群組',
   'helper-postponement-completed': '案件服務群組', 'helper-staff-assistance-ack': '案件服務群組',
-  'helper-staff-assistance-closed': '案件服務群組', 'helper-faq-ingredients': '案件服務群組',
-  'helper-faq-hours': '案件服務群組', 'helper-faq-subsidy': '案件服務群組', 'helper-satisfaction-survey': '案件服務群組',
+  'helper-staff-assistance-closed': '案件服務群組', 'helper-satisfaction-survey': '案件服務群組',
   'identity-bound-customer': '客戶私人聊天室', 'identity-bound-staff': '月嫂私人聊天室',
   'identity-bound-admin': '工會人員私人聊天室',
   'card-customer-confirmation': '客戶私人聊天室', 'card-customer-profiles': '客戶私人聊天室',
@@ -80,7 +79,7 @@ const BUILTIN_RECIPIENTS: Record<string, string> = {
     [...ORDER_GROUP_BIND_REPLY_TEMPLATES, ...ORDER_GROUP_INVITE_REPLY_TEMPLATES].map(({ id }) => [id, '案件服務群組']),
   ),
   'helper-menu-card': '案件服務群組', 'helper-menu-completed': '案件服務群組', 'helper-confirm-start-card': '案件服務群組',
-  'helper-postponement-card': '案件服務群組', 'helper-guidelines-card': '案件服務群組',
+  'helper-postponement-card': '案件服務群組',
 };
 
 interface NotificationEntry {

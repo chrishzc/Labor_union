@@ -1244,3 +1244,50 @@ def test_finance_case_list_page_filters_before_page_and_preserves_unknown_owner_
     assert incomplete_page.unresolved_accounting_count == 1
     assert incomplete_page.items[0].accounting_read_failed and incomplete_page.items[0].accounting is None
     assert incomplete_page.items[1].accounting is not None
+
+
+def test_finance_case_list_all_reads_formal_facts_without_timeline_or_progress():
+    from datetime import date
+
+    from subsystems.finance_import.case_list_query import (
+        CaseListAccounting, CaseListFilter, CaseListSource, query_finance_case_list_page,
+    )
+    from subsystems.orders.stage_projection_query import OrderOperationalTimelinePage
+    from subsystems.orders.summary_query import OrderSummaryItem, OrderSummaryPage
+
+    orders = tuple(OrderSummaryItem(
+        f"CASE-{number:03}", '合成客戶', '洽談中', None, None, None, None, None, None, None, None,
+    ) for number in range(1, 22))
+    accounting_reads = []
+
+    def read_orders(request):
+        rows = tuple(o for o in orders if request.query_text is None or request.query_text in o.case_no)
+        return OrderSummaryPage(rows, None, 'fixture')
+
+    def read_timelines(_query):
+        return OrderOperationalTimelinePage((), {}, None, 'fixture')
+
+    def read_accounting(cases):
+        accounting_reads.append(tuple(cases))
+        return {case: CaseListSource(
+            CaseListAccounting(0 if case == 'CASE-001' else 54000, None, False), '正式月嫂',
+        ) for case in cases}
+
+    def page(query_text=None, after_case_no=None):
+        return query_finance_case_list_page(
+            read_orders, read_timelines, read_accounting, CaseListFilter('all', None, 'all', date(2026, 12, 2)),
+            query_text=query_text, after_case_no=after_case_no, page_size=20,
+        )
+
+    first = page()
+    assert first.total_count == 21 and len(first.items) == 20 and first.next_cursor == 'CASE-020'
+    assert len(accounting_reads[0]) == 20 and 'CASE-021' not in accounting_reads[0]
+    assert first.items[0].accounting == CaseListAccounting(0, None, False)
+    assert first.items[0].order.staff_display_label == '正式月嫂'
+
+    second = page(after_case_no=first.next_cursor)
+    assert second.total_count == 21 and second.next_cursor is None
+    assert accounting_reads[1] == ('CASE-021',)
+    assert second.items[0].accounting == CaseListAccounting(54000, None, False)
+    assert page(query_text='CASE-021').items == second.items
+    assert page().items == first.items

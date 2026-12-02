@@ -9,7 +9,7 @@ if not exist ".venv\Scripts\python.exe" (
   if "%~1"=="" pause
   exit /b 2
 )
-echo NAS 資料庫安全升級（保留原庫；不再提供清空重建）
+echo 本機 MySQL 安全升級（保留原庫）
 ".venv\Scripts\python.exe" -m scripts.nas_database_maintenance upgrade %*
 set "MAINTENANCE_EXIT=%ERRORLEVEL%"
 if "%~1"=="" pause

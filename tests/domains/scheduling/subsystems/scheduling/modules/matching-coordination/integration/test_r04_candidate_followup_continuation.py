@@ -59,6 +59,8 @@ class _Store:
             CREATE TABLE orders(case_no TEXT PRIMARY KEY,status TEXT,lifecycle_version INTEGER,client_id INTEGER,
               start_date TEXT,service_days INTEGER,service_hours_per_day REAL,requires_cooking INTEGER,floor_fee INTEGER,
               actual_start_date TEXT,actual_end_date TEXT);
+            CREATE TABLE order_lifecycle_state_events(id INTEGER PRIMARY KEY,case_no TEXT,trigger_event TEXT,
+              after_status TEXT,facts_snapshot TEXT);
             CREATE TABLE scheduling_aggregates(case_no TEXT,effective_generation_id INTEGER,aggregate_version INTEGER);
             CREATE TABLE scheduling_generations(id INTEGER,case_no TEXT,generation_number INTEGER,
               resulting_aggregate_version INTEGER,status TEXT,effective_marker INTEGER);
@@ -179,6 +181,39 @@ def _seed_reopen(store, *, scheduled=True):
         (CASE, *((30, 8, 9) if scheduled else (None, None, None))),
     )
     store.db.execute("INSERT INTO order_reopen_apply_receipts VALUES (?,32,40,'訂單成立')", (CASE,))
+
+
+@pytest.mark.parametrize(("status", "generation", "version"), [
+    ("訂單成立", 2, 7),
+    ("訂單成立", None, 0),
+    ("待補件", None, None),
+])
+def test_current_rematch_starts_matching_only_with_bound_scheduling_state(store, status, generation, version):
+    store.db.execute("DELETE FROM scheduling_service_before_replacement_receipts")
+    store.db.execute("UPDATE orders SET status=? WHERE case_no=?", (status, CASE))
+    if version is None:
+        store.db.execute("DELETE FROM scheduling_aggregates")
+    else:
+        store.db.execute("UPDATE scheduling_aggregates SET effective_generation_id=?,aggregate_version=?", (generation, version))
+    with store.cursor() as cursor:
+        assert candidate_matching_blocker(cursor, CASE) == "candidate_contact_order_not_negotiating"
+
+    snapshot = {"scheduling_generation_id": generation, "scheduling_version": version}
+    store.db.execute(
+        "INSERT INTO order_lifecycle_state_events VALUES (1,?,'service_before_rematch_started',?,?)",
+        (CASE, status, json.dumps(snapshot)),
+    )
+    with store.cursor() as cursor:
+        assert candidate_matching_blocker(cursor, CASE) is None
+    store.db.execute(
+        "INSERT INTO order_lifecycle_state_events VALUES (2,?,'service_before_rematch_started',?,?)",
+        (CASE, status, json.dumps({**snapshot, "scheduling_version": 99})),
+    )
+    with store.cursor() as cursor:
+        assert candidate_matching_blocker(cursor, CASE) == "candidate_contact_order_not_negotiating"
+    store.db.execute("UPDATE orders SET status='服務中' WHERE case_no=?", (CASE,))
+    with store.cursor() as cursor:
+        assert candidate_matching_blocker(cursor, CASE) == "candidate_matching_service_started"
 
 
 @pytest.mark.parametrize(("change", "blocker"), [

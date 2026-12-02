@@ -70,7 +70,7 @@ def _is_match(row: CaseListFact, filters: CaseListFilter) -> bool:
 @dataclass(frozen=True, slots=True)
 class CaseListAccounting:
     case_total_ntd: int | None
-    collection_progress: CollectionProgress
+    collection_progress: CollectionProgress | None
     ongoing_completed: bool
 
 
@@ -174,7 +174,9 @@ def query_finance_case_list_page(
             source = sources.get(order.case_no)
             snapshot = source.accounting if source is not None else None
             progress = snapshot.collection_progress if snapshot is not None else None
-            failed = membership_needs_accounting and entered is True and snapshot is None
+            failed = membership_needs_accounting and entered is True and (
+                snapshot is None or progress is None
+            )
             unknown_timeline += entered is None
             unresolved_accounting += failed
             fact = CaseListFact(
@@ -191,7 +193,9 @@ def query_finance_case_list_page(
             if after_case_no is not None and order.case_no.casefold() <= after_case_no.casefold():
                 continue
             if len(rows) <= page_size:
-                if not membership_needs_accounting and entered is True and len(rows) < page_size:
+                if not membership_needs_accounting and len(rows) < page_size:
+                    # The All tab has no stage eligibility gate: the drawer can read
+                    # formal accounting even when the operational timeline is absent.
                     page_sources[order.case_no] = order.order_status
                 rows.append(entry(order, source, failed))
     next_cursor = rows[page_size - 1].order.case_no if len(rows) > page_size else None

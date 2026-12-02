@@ -260,9 +260,10 @@ def _append_subsidy_partition_rows(ws, rows: list[WeeklySubsidyRow], identity_la
             "結案" if row.reconciliation_status == OrderLifecycleStatus.ESTABLISHED_UNSERVED
             else (row.reconciliation_status or "結案"),
             row.claim_period_label or "",
+            row.district or "",
         ])
         curr_r = ws.max_row
-        for c in range(1, 15):
+        for c in range(1, 16):
             cell = ws.cell(row=curr_r, column=c)
             cell.alignment = Alignment(horizontal="center", vertical="center")
             cell.border = _BORDER_THIN
@@ -277,10 +278,10 @@ def _append_subsidy_partition_section(
     identity_label: str,
 ) -> None:
     total_count = len(rows)
-    ws.append([None, None, f"{section_title}: {total_count}案", None, None, f"{section_title}:", total_count, "案", "合計", None, None, None, "結案/核銷", "年度季度"])
+    ws.append([None, None, f"{section_title}: {total_count}案", None, None, f"{section_title}:", total_count, "案", "合計", None, None, None, "結案/核銷", "年度季度", "區域"])
     sep_row = ws.max_row
     ws.merge_cells(f"I{sep_row}:J{sep_row}")
-    for c in range(1, 15):
+    for c in range(1, 16):
         cell = ws.cell(row=sep_row, column=c)
         cell.font = Font(bold=True)
         cell.fill = _YELLOW_FILL
@@ -328,11 +329,11 @@ def _build_subsidy_sheet(ws, report: WeeklyOperationsReport) -> None:
     headers = (
         "序號", "  ", " ", "年度接案", "訂單號碼",
         "起日", "訖日", "補助時數", "補助天數", "備註",
-        "補助款金額", "單價", "結案/核銷", "年度季度",
+        "補助款金額", "單價", "結案/核銷", "年度季度", "區域",
     )
     ws.append(headers)
     header_row = ws.max_row
-    for c in range(1, 15):
+    for c in range(1, 16):
         cell = ws.cell(row=header_row, column=c)
         cell.font = Font(bold=True)
         cell.fill = _HEADER_FILL

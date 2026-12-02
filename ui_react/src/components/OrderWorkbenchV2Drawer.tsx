@@ -39,6 +39,9 @@ import { matchingPlanCommunicationClient } from '../api/scheduling/matching_plan
 import { waitingDepositLockClient } from '../api/scheduling/waiting_deposit_lock_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { OrderFormalRecommendationPanel } from './OrderFormalRecommendationPanel';
+import { OrderServiceBeforeRematch } from './OrderServiceBeforeRematch';
+import type { ServiceBeforeRematchReceipt } from '../api/orders/service_before_rematch_client';
+import { candidateContactPoolClient } from '../api/scheduling/candidate_contact_pool_client';
 import { OrderIntakeRepairPanel } from './OrderIntakeRepairPanel';
 import { OrderAutomaticCompletionStatus } from './OrderAutomaticCompletionStatus';
 import { ServiceArrangementDepositGate } from './ServiceArrangementDepositGate';
@@ -196,7 +199,8 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
   const [boundStaff, setBoundStaff] = useState<{ staff_id: number; staff_name: string }[]>([]);
   const pageHeadingRef = useRef<HTMLHeadingElement>(null);
   useEffect(() => { pageHeadingRef.current?.focus(); }, [caseNo]);
-  const [replacementRequest, setReplacementRequest] = useState(0);
+  const [rematchCase, setRematchCase] = useState<string | null>(null);
+  const [rematchNotice, setRematchNotice] = useState<ServiceBeforeRematchReceipt | null>(null);
   const [serviceConfirmationState, setServiceConfirmationState] = useState({ dirty: false, busy: false });
   const [depositBusy, setDepositBusy] = useState(false);
   const [operation, setOperation] = useState<'cancellation' | 'historical-unserved' | 'reopen' | 'actual-start' | null>(null);
@@ -443,6 +447,11 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
     setVisitedGroups((previous) => Array.from(new Set([...previous, activeGroup, group])));
     setSelectedGroup(group === suggestedGroup ? null : group);
   };
+  const openServiceBeforeRematch = () => requestLeave(() => {
+    setMatchingView('candidates');
+    setRematchCase(caseNo);
+    openGroup('matching');
+  });
   const navigationLocked = operationBusy || historicalRestart.status === 'applying' || caseOperation || addingCandidates
     || candidateAddState.busy || candidateContactState.busy || recommendationState.busy || multiBusy
     || serviceConfirmationState.busy || depositBusy;
@@ -536,10 +545,8 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
   const canStartHandover = assignmentPlan.status === 'ready'
     && currentServiceSegments.length > 0
     && (assignmentPlan.data.service_started || actualStartReached);
-  const canReplaceBeforeService = assignmentPlan.status === 'ready'
-    && !assignmentPlan.data.service_started
-    && !actualStartReached
-    && intakeOrderStatus !== '服務中';
+  const canReplaceBeforeService = currentBranch === 'normal' && !terminalStatus && !completedService
+    && intakeOrderStatus !== null && intakeOrderStatus !== '服務中';
   const editingOfficialSchedule = activeGroup === 'service' && hasOfficialSchedule
     && !completedService && attributionPanel !== null;
   const canChangeActualStart = !terminalStatus && currentBranch !== 'cancelled'
@@ -655,6 +662,21 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
         {currentBranch === 'normal' && workbenchScope === 'in_progress' && !terminalStatus && (
           <section className={`order-v2-drawer-current-task${activeGroup === 'contracts' ? ' contract-workspace' : ''}`} aria-label="案件工作內容">
             {currentGroupNotices.map((notice) => <p className="order-case-review-note" key={notice.key} role="status">{notice.key !== 'intake_validation:orders_terms_missing' && <><strong>{notice.stage}</strong>：</>}{notice.message}</p>)}
+            {activeGroup === 'matching' && matchingView === 'candidates' && rematchCase === caseNo && <OrderServiceBeforeRematch
+              key={caseNo}
+              caseNo={caseNo}
+              onClose={() => setRematchCase(null)}
+              onBusyChange={onOperationBusyChange}
+              onObserved={async (receipt) => {
+                const pool = await candidateContactPoolClient.query(caseNo);
+                if (pool.case_no !== caseNo) throw new Error('候選池回讀與案件不符。');
+                setRematchCase(null);
+                setRematchNotice(receipt);
+                setFocusedCandidateId(undefined);
+                setRecommendedCandidateId(undefined);
+                refreshSchedulingFacts();
+              }}
+            />}
             <fieldset disabled={operationBusy || factsRefreshing}>
               {(activeGroup === 'intake' || visitedGroups.includes('intake')) && <div hidden={activeGroup !== 'intake'}>
               {intakeOrderStatus !== null && (
@@ -674,6 +696,11 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
                   <button type="button" aria-pressed={matchingView === 'multi'} disabled={navigationLocked} onClick={() => requestLeave(() => { setMultiOpened(true); setMatchingView('multi'); })}>多月嫂分段</button>
                 </nav>
                 <div hidden={matchingView !== 'candidates'}>
+                 {activeGroup === 'matching' && rematchNotice?.case_no === caseNo && <p role="status" className="order-v2-notice">
+                   已開放重新媒合，可新增候選月嫂。
+                   {rematchNotice.file_cleanup === 'pending' && '原簽回檔案待清除。'}
+                   {rematchNotice.file_cleanup === 'failed' && '原簽回檔案清除失敗，請管理員核對受控儲存。'}
+                 </p>}
                 <OrderCandidateContactStatusPanel caseNo={caseNo} revision={refreshRevision} onObserved={() => { setSelectedGroup('matching'); refreshFacts(); }}
                   presentation="workbench" visible={activeGroup === 'matching' && matchingView === 'candidates'} focusedCandidateId={focusedCandidateId} onEditStateChange={setCandidateContactState} onAddCandidates={() => setAddingCandidates(true)}
                   onOpenCustomerConfirmation={id => { setRecommendedCandidateId(id); openGroup('recommendation'); }} />
@@ -710,7 +737,6 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
                   revision={refreshRevision}
                   assignmentExists={assignmentPlan.status === 'ready' && assignmentPlan.data.assignments.length > 0}
                   initialCandidateId={recommendedCandidateId}
-                  openReplacementRequest={replacementRequest}
                   onOpenCandidates={() => openGroup('matching')}
                   onEditStateChange={setRecommendationState}
                   onObserved={refreshSchedulingFacts}
@@ -719,7 +745,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
                 </fieldset>
               </div>}
               {(activeGroup === 'contracts' || visitedGroups.includes('contracts')) && <div hidden={activeGroup !== 'contracts'}>
-                <ContractExternalSigningActions caseNo={caseNo} revision={refreshRevision} onCommitted={() => { setSelectedGroup('contracts'); refreshFacts(); }} onOpenServiceDates={() => openGroup('service')} onOpenRecommendation={() => { setReplacementRequest(value => value + 1); openGroup('recommendation'); }} />
+                <ContractExternalSigningActions caseNo={caseNo} revision={refreshRevision} onCommitted={() => { setSelectedGroup('contracts'); refreshFacts(); }} onOpenServiceDates={() => openGroup('service')} onOpenRecommendation={canReplaceBeforeService ? openServiceBeforeRematch : undefined} />
               </div>}
               {(activeGroup === 'service' || visitedGroups.includes('service')) && <div hidden={activeGroup !== 'service'}>
                 {serviceDateWorkspace}
@@ -836,8 +862,8 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
                     </div>
                   </details>}
                 </>}
-                {canReplaceBeforeService && <button type="button" disabled={navigationLocked || factsRefreshing} onClick={() => { setReplacementRequest(value => value + 1); openGroup('recommendation'); }}>服務前更換月嫂 →</button>}
               </>}
+               {canReplaceBeforeService && <button type="button" disabled={navigationLocked || factsRefreshing} onClick={openServiceBeforeRematch}>服務前更換月嫂 →</button>}
 
             </section>}
           </div>}

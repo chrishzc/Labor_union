@@ -114,6 +114,7 @@ export const WeeklyOperationsSubsidyRowSchema = z.strictObject({
   claim_period_label: z.string(),
   reconciliation_status: z.string(),
   notes: z.string(),
+  district: z.string().nullable().optional(),
 }).refine((row) => {
   const volume = [Number(row.subsidy_hours), Number(row.subsidy_days), row.service_days];
   return row.reconciliation_status === EstablishedUnservedSubsidyStatus

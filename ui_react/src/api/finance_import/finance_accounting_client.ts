@@ -88,7 +88,7 @@ const financeCaseListSchema = z.strictObject({
         received_ntd: exactNtd.nullable(),
         remaining_ntd: exactNtd.nullable(),
         due_date: z.string().nullable(),
-      }),
+      }).nullable(),
       ongoing_completed: z.boolean(),
     }).nullable(),
     accounting_read_failed: z.boolean(),

@@ -398,6 +398,8 @@ DEFAULT_RELEASE_MANIFESTS = (
     "labor_union_2026_11_24_staff_web_feedback_v1.json",
     "labor_union_2026_11_26_shared_line_faq_v1.json",
     "labor_union_2026_11_27_faq_permanent_delete_guard_v1.json",
+    "labor_union_2026_11_30_contract_signback_rematch_v1.json",
+    "labor_union_2026_12_01_contract_signback_existing_sources_v1.json",
 )
 _STAFF_WEB_PROFILE_ARTIFACT = "1083_staff_web_profile.sql"
 _STAFF_WEB_FILE_MANAGEMENT_ARTIFACT = "1085_staff_web_file_management.sql"
@@ -408,6 +410,18 @@ _FAQ_PERMANENT_DELETE_TRIGGER = "trg_knowledge_item_versions_before_delete"
 _FAQ_PERMANENT_DELETE_GUARD_DESCRIPTORS = (
     ROOT / "db/migration_releases/labor_union_2026_11_27_faq_permanent_delete_guard_v1.descriptors.json"
 )
+_CONTRACT_SIGNBACK_REMATCH_ARTIFACT = "1089_contract_signback_rematch.sql"
+_CONTRACT_SIGNBACK_REMATCH_DESCRIPTORS = (
+    ROOT / "db/migration_releases/labor_union_2026_11_30_contract_signback_rematch_v1.descriptors.json"
+)
+_CONTRACT_SIGNBACK_EXISTING_SOURCES_ARTIFACT = "1090_contract_signback_existing_sources.sql"
+_CONTRACT_SIGNBACK_EXISTING_SOURCES_DESCRIPTORS = (
+    ROOT / "db/migration_releases/labor_union_2026_12_01_contract_signback_existing_sources_v1.descriptors.json"
+)
+_SIGNBACK_GUARDED_ARTIFACTS = {
+    _CONTRACT_SIGNBACK_REMATCH_ARTIFACT: _CONTRACT_SIGNBACK_REMATCH_DESCRIPTORS,
+    _CONTRACT_SIGNBACK_EXISTING_SOURCES_ARTIFACT: _CONTRACT_SIGNBACK_EXISTING_SOURCES_DESCRIPTORS,
+}
 SHARED_LINE_FAQ_BACKFILL_ID = "shared-line-faq-cutover-v1"
 SHARED_LINE_FAQ_BACKFILL_CONTRACT = "shared-line-faq-cutover-backfill/v1"
 _STAFF_WEB_FEEDBACK_ARTIFACT = "1086_staff_web_feedback.sql"
@@ -2043,7 +2057,7 @@ def _owned_classification(
     for artifact in RELEASE_MANIFEST.artifacts:
         name = str(artifact["name"])
         if name == _REGISTRY_CASE_DELETION_SIGNING_ARTIFACT:
-            _, result[name] = _registry_case_deletion_signing_snapshot(snapshot, name)
+            _, result[name] = _registry_guard_snapshot(snapshot, name)
             continue
         if name == _LINE_DELIVERY_RETENTION_ARTIFACT:
             _, result[name] = _registry_guard_snapshot(snapshot, name)
@@ -2297,6 +2311,8 @@ def local_additive_target_state(
             if row.get("event_object_table") in owned_tables
             or (artifact == _FAQ_PERMANENT_DELETE_GUARD_ARTIFACT
                 and row.get("trigger_name") == _FAQ_PERMANENT_DELETE_TRIGGER)
+            or (artifact in _SIGNBACK_GUARDED_ARTIFACTS
+                and row.get("trigger_name") in normalized_descriptor["triggers"])
         ],
     }
     if descriptor.get("views"):
@@ -2794,6 +2810,11 @@ def _registry_case_deletion_signing_snapshot(snapshot, artifact):
 
 
 def _registry_guard_snapshot(snapshot, artifact):
+    for successor in reversed(_SIGNBACK_GUARDED_ARTIFACTS):
+        if artifact == successor:
+            break
+        if successor in OWNED_OBJECTS:
+            snapshot = _project_contract_signback_guard_predecessor(snapshot, successor)
     snapshot, signing_state = _registry_case_deletion_signing_snapshot(snapshot, artifact)
     if signing_state is not None:
         return snapshot, signing_state
@@ -2834,6 +2855,72 @@ def _registry_guard_snapshot(snapshot, artifact):
             row = {**row, "action_statement": old[name]["action_statement"]}
         converted.append(row)
     return {**snapshot, "triggers": converted}, None
+
+
+@lru_cache(maxsize=1)
+def _contract_signback_trigger_contracts(artifact=_CONTRACT_SIGNBACK_REMATCH_ARTIFACT):
+    catalog = json.loads(_SIGNBACK_GUARDED_ARTIFACTS[artifact].read_text(encoding="utf-8"))
+    return catalog["predecessor_triggers"], catalog["successor_triggers"]
+
+
+def _matches_signback_trigger(row, expected):
+    if row is None or not set(expected) <= row.keys():
+        return False
+    actual = {key: row[key] for key in expected}
+    if actual["action_statement"] != expected["action_statement"]:
+        actual["action_statement"] = _registry_guard_action(actual["action_statement"])
+    return actual == expected
+
+
+def _project_contract_signback_guard_predecessor(snapshot, artifact=_CONTRACT_SIGNBACK_REMATCH_ARTIFACT):
+    prior, current = _contract_signback_trigger_contracts(artifact)
+    triggers = []
+    for row in snapshot.get("triggers", ()):
+        name = row["trigger_name"]
+        if name in current and _matches_signback_trigger(row, current[name]):
+            if name not in prior:
+                continue
+            row = {**row, **prior[name]}
+        triggers.append(row)
+    return {**snapshot, "triggers": triggers}
+
+
+def _contract_signback_rematch_state(snapshot, descriptor, *, defer_missing_triggers,
+                                    artifact=_CONTRACT_SIGNBACK_REMATCH_ARTIFACT):
+    prior, current = _contract_signback_trigger_contracts(artifact)
+    if current != descriptor["triggers"]:
+        raise UpgradeBlocked("signback rematch trigger descriptor differs from canonical SQL")
+    triggers = {row["trigger_name"]: row for row in snapshot["triggers"]}
+    table_names = set(descriptor["tables"])
+    parent_tables = {row["table_name"] for row in snapshot["columns"]}
+    new_tables_descriptor = {**descriptor, "triggers": {
+        name: contract for name, contract in current.items() if contract["event_object_table"] in table_names
+    }}
+    table_state = _artifact_metadata_state(
+        snapshot, new_tables_descriptor, artifact,
+        defer_missing_triggers=False,
+    )
+    states = {table_state}
+    for name, expected in current.items():
+        if expected["event_object_table"] in table_names:
+            continue
+        actual = triggers.get(name)
+        if _matches_signback_trigger(actual, expected):
+            states.add("exact")
+        elif name in prior and _matches_signback_trigger(actual, prior[name]):
+            states.add("absent")
+        elif actual is None:
+            can_be_missing = name not in prior or (
+                defer_missing_triggers and expected["event_object_table"] not in parent_tables
+            )
+            states.add("absent" if can_be_missing else "partial")
+        else:
+            states.add("drift")
+    if "drift" in states:
+        return "drift"
+    if states == {"exact"}:
+        return "exact"
+    return "absent" if states == {"absent"} else "partial"
 
 
 def _established_unserved_schema_state(snapshot, descriptor):
@@ -2887,6 +2974,10 @@ def _metadata_state_for_artifact(
     *,
     defer_missing_triggers: bool,
 ) -> str:
+    if artifact in _SIGNBACK_GUARDED_ARTIFACTS:
+        return _contract_signback_rematch_state(
+            snapshot, descriptor, defer_missing_triggers=defer_missing_triggers, artifact=artifact,
+        )
     if artifact == _SHARED_LINE_FAQ_ARTIFACT:
         return _shared_faq_ddl_state(snapshot, descriptor)
     if artifact == "1081_order_established_unserved_status.sql":
@@ -6380,6 +6471,8 @@ def _canonical_artifact_descriptor(part_name: str) -> dict[str, Any]:
     )
     if path is None and part_name == _FAQ_PERMANENT_DELETE_GUARD_ARTIFACT:
         path = ROOT / "db/schema_parts" / part_name
+    if path is None and part_name in _SIGNBACK_GUARDED_ARTIFACTS:
+        path = ROOT / "db/schema_parts" / part_name
     if path is None:
         if part_name == "109_scheduling_generations.sql" and any(
             item.name == "1047_scheduling_buffer_advisory.sql" for item in SCHEMA_PARTS
@@ -6610,7 +6703,7 @@ def _canonical_artifact_descriptor(part_name: str) -> dict[str, Any]:
     if part_name in {
         "1060_registry_case_deletion_guards.sql", _LINE_GROUP_HISTORY_DELETE_ARTIFACT,
         _LINE_DELIVERY_RETENTION_ARTIFACT, _REGISTRY_CASE_DELETION_SIGNING_ARTIFACT,
-        _FAQ_PERMANENT_DELETE_GUARD_ARTIFACT,
+        _FAQ_PERMANENT_DELETE_GUARD_ARTIFACT, *_SIGNBACK_GUARDED_ARTIFACTS,
     }:
         complete_pattern = re.compile(r"CREATE\s+TRIGGER\s+`?([A-Za-z0-9_]+)`?\s+(BEFORE|AFTER)\s+(INSERT|UPDATE|DELETE)\s+ON\s+`?([A-Za-z0-9_]+)`?\s+FOR\s+EACH\s+ROW\s+(.+)", re.I | re.S)
         trigger_matches = [match for statement in split_sql(sql) if (match := complete_pattern.fullmatch(statement))]
@@ -7671,6 +7764,10 @@ def _release_descriptor_metadata_state(
         canonical["tables"]["caregiver_candidate_contact_events"]["event_type"] = deepcopy(
             successor["parent_columns"]["caregiver_candidate_contact_events"]["event_type"])
         return _artifact_metadata_state(snapshot, canonical, part_name, defer_missing_triggers=defer_missing_triggers)
+    if part_name in _SIGNBACK_GUARDED_ARTIFACTS:
+        return _contract_signback_rematch_state(
+            snapshot, canonical, defer_missing_triggers=defer_missing_triggers, artifact=part_name,
+        )
     state = _artifact_metadata_state(
         snapshot,
         canonical,

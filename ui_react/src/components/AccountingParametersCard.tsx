@@ -61,15 +61,15 @@ export const AccountingParametersCard: React.FC<AccountingParametersCardProps> =
   const coveredHours = pricing?.impact.covered_hours;
   const excessHours = pricing?.impact.excess_hours;
 
-  const displayCustomerAmount = customerAmountNtd != null
-    ? customerAmountNtd.toLocaleString()
-    : pricing?.impact?.client_amount?.toLocaleString();
+  const quotedCustomer = pricing?.impact.client_amount;
+  const displayCustomerAmount = (customerAmountNtd ??
+    (caseTotalNtd === null && quotedCustomer === 0 ? null : quotedCustomer))?.toLocaleString();
 
   const displayCaseTotal = caseTotalNtd === undefined ? pricing?.impact.case_total_amount : caseTotalNtd;
 
-  const displayStaffAmount = staffAmountNtd != null
-    ? staffAmountNtd.toLocaleString()
-    : pricing?.impact?.staff_total_amount?.toLocaleString();
+  const quotedStaff = pricing?.impact.staff_total_amount;
+  const displayStaffAmount = (staffAmountNtd ??
+    (caseTotalNtd === null && quotedStaff === 0 ? null : quotedStaff))?.toLocaleString();
 
   return (
     <div className="accounting-params-card" aria-label="帳務計價依據與核心參數">

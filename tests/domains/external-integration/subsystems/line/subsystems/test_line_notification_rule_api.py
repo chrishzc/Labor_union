@@ -755,15 +755,11 @@ def test_step5_group_helper_cards_and_copy_can_be_read_and_updated(monkeypatch) 
         "helper-menu-card",
         "helper-confirm-start-card",
         "helper-postponement-card",
-        "helper-guidelines-card",
     )
     text_ids = (
         "helper-confirm-start-completed",
         "helper-schedule-unconfirmed",
         "helper-postponement-completed",
-        "helper-faq-ingredients",
-        "helper-faq-hours",
-        "helper-faq-subsidy",
     )
 
     revision = 7

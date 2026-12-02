@@ -1,14 +1,11 @@
 """Orders adapter; no scheduling/finance rebuild or LINE notification on date tick."""
 from datetime import datetime,time
-from dataclasses import replace
 from domains.orders.lifecycle import build_terms_lifecycle_impact,OrderLifecycleStatus
 from domains.scheduling.generation import AssignmentCandidate,SchedulingGenerationCandidate
-from infrastructure.mysql.order_terms_read_model import load_locked_facts,preflight_staff_ids,select_order
-from infrastructure.mysql.client_payments_query_repository import first_schedule_deposit_satisfied
+from infrastructure.mysql.order_terms_read_model import load_locked_facts,preflight_staff_ids
 from infrastructure.mysql.order_lifecycle_impact_writer import persist_order_lifecycle_impact,persist_order_lifecycle_projection
 from shared_kernel.clock import TAIPEI_TIME_ZONE
 from shared_kernel.identities import ActorContext,IdempotencyKey,CorrelationId
-from shared_kernel.fingerprints import fingerprint_payload
 from subsystems.orders.actual_start_workflow import _existing_client_settlement
 from subsystems.orders.terms_workflow import LifecycleImpactPersistenceCommand
 
@@ -30,15 +27,6 @@ class MySqlServiceStartLifecycleRepository:
             if not assignments:return False
             scheduling=SchedulingGenerationCandidate(case,facts.scheduling.generation_number,facts.scheduling.aggregate_version,facts.scheduling.aggregate_version,(),assignments,())
             settlement=_existing_client_settlement(facts)
-            if not settlement.deposit_settled and first_schedule_deposit_satisfied(
-                c, select_order(c, case, lock=True), lock=True,
-            ):
-                settlement=replace(settlement, deposit_settled=True, fingerprint=fingerprint_payload({
-                    'mode': 'service_start_deposit_satisfied',
-                    'existing_settlement': settlement.fingerprint.value,
-                    'deposit_settled': True,
-                    'all_formal_obligations_settled': settlement.all_formal_obligations_settled,
-                }))
             # First enter service at the agreed day. AutoComplete remains the
             # only command allowed to complete it, including a missed old tick.
             candidate=build_terms_lifecycle_impact(root,facts.order.terms,scheduling,settlement,datetime.combine(root.actual_start_date,time.min,tzinfo=TAIPEI_TIME_ZONE))

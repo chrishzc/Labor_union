@@ -301,7 +301,7 @@ class StaffAccountingAvailabilityView(_StrictModel):
 
 class FinanceCaseListAccountingView(_StrictModel):
     case_total_ntd: ExactNtd | None
-    collection_progress: CollectionProgressView
+    collection_progress: CollectionProgressView | None
     ongoing_completed: bool
 
 
@@ -802,6 +802,7 @@ class FinanceImportRefundSummaryView(_StrictModel):
 
 class FinanceImportServiceEndReceiptSummaryView(_StrictModel):
     case_no: str
+    original_deposit_ntd: int | None = Field(default=None, ge=0)
     service_due_ntd: int
     fee_ntd: int
     pending_refund_ntd: int

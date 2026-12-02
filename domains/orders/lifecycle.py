@@ -189,6 +189,7 @@ def build_terms_lifecycle_impact(
         client_settlement,
         completion_reached,
         evaluation_at,
+        has_formal_schedule=bool(scheduling.assignments),
     )
     alerts = _alert_codes(root_facts, client_settlement, evaluation_at)
     return _candidate(
@@ -270,7 +271,13 @@ def build_historical_restart_arrangement_lifecycle_impact(
     return _candidate(
         root_facts, None, actual_end_date, completion_instant,
         evaluation_at.date(), False,
-        _lifecycle_status(root_facts, None, False, evaluation_at),
+        _lifecycle_status(
+            root_facts,
+            None,
+            False,
+            evaluation_at,
+            has_formal_schedule=bool(scheduling.assignments),
+        ),
         _alert_codes(root_facts, None, evaluation_at),
     )
 
@@ -316,6 +323,8 @@ def _lifecycle_status(
     client_settlement,
     completion_reached,
     evaluation_at,
+    *,
+    has_formal_schedule: bool = True,
 ):
     if root_facts.current_status is OrderLifecycleStatus.ESTABLISHED_UNSERVED:
         return root_facts.current_status
@@ -334,7 +343,12 @@ def _lifecycle_status(
         return OrderLifecycleStatus.CANCELLED
     if completion_reached:
         return OrderLifecycleStatus.COMPLETED
-    if _service_should_be_active(root_facts, client_settlement, evaluation_at):
+    if _service_should_be_active(
+        root_facts,
+        client_settlement,
+        evaluation_at,
+        has_formal_schedule=has_formal_schedule,
+    ):
         return OrderLifecycleStatus.IN_SERVICE
     if root_facts.current_status is OrderLifecycleStatus.IN_SERVICE:
         return OrderLifecycleStatus.IN_SERVICE
@@ -348,18 +362,22 @@ def _lifecycle_status(
     return OrderLifecycleStatus.DISCUSSION
 
 
-def _service_should_be_active(root_facts, client_settlement, evaluation_at):
+def _service_should_be_active(
+    root_facts,
+    client_settlement,
+    evaluation_at,
+    *,
+    has_formal_schedule: bool = True,
+):
+    established_or_establishing = (
+        root_facts.current_status is OrderLifecycleStatus.ESTABLISHED
+        or _deposit_gate_satisfied(root_facts, client_settlement)
+    )
     return (
-        root_facts.actual_start_date is not None
+        has_formal_schedule
+        and established_or_establishing
+        and root_facts.actual_start_date is not None
         and root_facts.actual_start_date <= evaluation_at.date()
-        and (
-            root_facts.historical_precision_restarted
-            or (
-                _deposit_gate_satisfied(root_facts, client_settlement)
-                and root_facts.contract_completed
-            )
-        )
-        and root_facts.actual_start_reconfirmed
     )
 
 
@@ -369,12 +387,12 @@ def _alert_codes(root_facts, client_settlement, evaluation_at):
     if root_facts.actual_start_date > evaluation_at.date():
         return ()
     if (
-        not root_facts.historical_precision_restarted
-        and not _deposit_gate_satisfied(root_facts, client_settlement)
+        root_facts.current_status is OrderLifecycleStatus.ESTABLISHED
+        or root_facts.historical_precision_restarted
     ):
+        return ()
+    if not _deposit_gate_satisfied(root_facts, client_settlement):
         return ("enter_service.deposit_required_before_service",)
-    if not root_facts.actual_start_reconfirmed:
-        return ("enter_service.actual_start_reconfirmation_required",)
     return ()
 
 

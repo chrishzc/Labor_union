@@ -23,6 +23,35 @@ RELATIONS = {
     "staff_transportation": ("vehicle_type", None),
 }
 
+CONTRACT_SIGNBACK_PURGE_PROCEDURE = "lu_nas_purge_contract_signback_v1"
+CONTRACT_SIGNBACK_DELETE_ROWS = (
+    ("orders_domain_outbox", "completion_outbox_id"),
+    ("order_contract_completion_apply_receipts", "completion_receipt_id"),
+    ("order_lifecycle_state_events", "completion_lifecycle_id"),
+    ("order_contract_flow_events", "completion_id"),
+    ("contract_signing_command_receipts", "archive_receipt_id"),
+)
+
+
+def _contract_signback_purge_body() -> str:
+    statements = ["""
+    DECLARE v_bound_row_id BIGINT UNSIGNED;
+    IF NOT EXISTS (
+      SELECT 1 FROM contract_signback_purge_operations
+      WHERE rematch_event_id=p_event AND case_no=p_case AND connection_id=CONNECTION_ID()
+        AND sealed_at_utc IS NULL AND rematch_event_id=@contract_signback_purge_event
+    ) THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='contract_signback_purge_scope_changed'; END IF;
+    """]
+    for table, column in CONTRACT_SIGNBACK_DELETE_ROWS:
+        statements.append(f"""
+    SET v_bound_row_id=(SELECT `{column}` FROM contract_signback_purge_operations WHERE rematch_event_id=p_event);
+    IF v_bound_row_id IS NOT NULL THEN
+      DELETE FROM `{table}` WHERE id=v_bound_row_id AND case_no=p_case;
+      IF ROW_COUNT()<>1 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='contract_signback_purge_scope_changed'; END IF;
+    END IF;
+    """)
+    return "".join(statements)
+
 
 def _staff_guard() -> str:
     return """IF p_staff IS NULL OR p_staff <= 0 THEN
@@ -65,6 +94,10 @@ _DELETE_REVOKED_LINE_BINDING = """
 
 # name -> (SQL parameters, body, allowed execution profiles).
 PROCEDURES = {
+    CONTRACT_SIGNBACK_PURGE_PROCEDURE: (
+        "IN p_case VARCHAR(50), IN p_event BIGINT UNSIGNED",
+        _contract_signback_purge_body(), ("management",),
+    ),
     "lu_nas_delete_revoked_line_binding_v1": (
         _DELETE_LINE_BINDING_PARAMETERS, _DELETE_REVOKED_LINE_BINDING, ("management",)),
     "lu_nas_delete_revoked_line_binding_v2": (

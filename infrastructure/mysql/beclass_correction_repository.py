@@ -139,6 +139,47 @@ class MySqlBeClassCorrectionRepository:
             "result": _decode_json(row["result_snapshot"], {}),
         }
 
+    def refresh_first_workbook_answers(
+        self, record_id: int, before: Mapping[str, object], after: Mapping[str, object],
+    ) -> None:
+        """Refresh inherited answers in the saved effective snapshot under the source row lock."""
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT effective_values_json FROM beclass_record_correction_states "
+                "WHERE beclass_record_id=%s FOR UPDATE",
+                (record_id,),
+            )
+            state = cursor.fetchone()
+            if state is None:
+                return
+            cursor.execute(
+                "SELECT r.result_snapshot FROM beclass_record_correction_events e "
+                "LEFT JOIN admin_command_receipts r ON r.command_family=%s "
+                "AND r.idempotency_key=e.idempotency_key "
+                "WHERE e.beclass_record_id=%s ORDER BY e.resulting_version FOR SHARE",
+                (_FAMILY, record_id),
+            )
+            edited = set()
+            events = cursor.fetchall()
+            if not events:
+                return
+            for event in events:
+                fields = _decode_json(event["result_snapshot"], {}).get("changed_fields")
+                if not isinstance(fields, list):
+                    return
+                edited.update(fields)
+            effective = _decode_json(state["effective_values_json"], {})
+            refresh = {
+                field: after[field] for field in after
+                if field not in edited and before.get(field) != after[field]
+            }
+            if refresh:
+                cursor.execute(
+                    "UPDATE beclass_record_correction_states SET effective_values_json=%s "
+                    "WHERE beclass_record_id=%s",
+                    (_json({**effective, **refresh}), record_id),
+                )
+
     def persist(self, *, snapshot: BeClassCorrectionSnapshot, after: Mapping[str, str | bool | int | float | None], actor: ActorContext, reason: str, key: IdempotencyKey, correlation_id: CorrelationId) -> tuple[int, int, int]:
         resulting_version = snapshot.version + 1
         with self._connection.cursor() as cursor:

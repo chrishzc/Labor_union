@@ -52,7 +52,7 @@ describe('ReportsPage query-only presentation', () => {
     const weeklySubsidyTable = screen.getByRole('table', { name: '一般市民補助案件統計明細' });
     expect(within(weeklySubsidyTable).getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual([
       '序號', '案件編號', '年度與身分', '年度接案', '訂單號碼', '起日', '訖日', '補助時數', '補助天數', '備註',
-      '補助款金額', '單價', '結案/核銷', '年度季度',
+      '補助款金額', '單價', '結案/核銷', '年度季度', '區域',
     ]);
     expect(within(weeklySubsidyTable).getAllByText('CASE-RPT-001')).toHaveLength(2);
     expect(within(weeklySubsidyTable).getByText('(114)一般市民')).toBeInTheDocument();

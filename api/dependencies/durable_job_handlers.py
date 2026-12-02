@@ -275,6 +275,19 @@ def _run_assignment_plan_apply(payload: dict[str, Any], *, automatic_first_sched
     except AssignmentPlanWorkflowError as error:
         if error.error.category is ErrorCategory.UNAVAILABLE and error.error.retryable:
             raise RetryableDurableJobError(error.error.code, error.error.message) from error
+        cause = error.__cause__
+        if (
+            automatic_first_schedule
+            and error.error.category is ErrorCategory.INTERNAL
+            and error.error.code == "transaction_failed"
+            and isinstance(cause, (OperationalError, ProgrammingError))
+            and _is_retryable_mysql_error(cause)
+        ):
+            # Apply rolled back and wrapped the driver error; keep the existing queue retry policy.
+            raise RetryableDurableJobError(
+                "assignment_plan_transaction_temporarily_unavailable",
+                "Assignment Plan transaction is temporarily unavailable.",
+            ) from error
         raise TerminalDurableJobError(error.error) from error
     except (OperationalError, ProgrammingError) as error:
         if _is_retryable_mysql_error(error):

@@ -12,7 +12,7 @@ from subsystems.line.navigation_catalog import FAQ_MENU_COMMAND, SERVICE_PROGRES
 from dataclasses import dataclass
 from datetime import datetime
 import re
-from typing import Callable
+from typing import Any, Callable
 
 from domains.customer_service.ticket import CustomerServiceCategory
 from domains.line.canonical_payload import canonical_line_payload_json
@@ -244,55 +244,14 @@ class LineServiceHelpApplication:
     def _handle_faq_action(self, inbox, unit_of_work, line_user_id, action: str, value: str) -> bool:
         if not _same_private_chat(inbox, line_user_id):
             return False
-        predecessor = None
-        try:
-            readers = self._faq_reader()
-            catalog, layout, predecessor = readers.catalog, readers.layout, readers.predecessor
-            if predecessor is not None:
-                if action == "menu":
-                    payload, suffix = _service_menu_payload(), "menu"
-                elif action == "category" and value in LEGACY_FAQ_CATEGORIES:
-                    payload, suffix = _predecessor_category_payload(predecessor, value), "category_faq"
-                else:
-                    raise FaqCategoryNotPublished()
-            elif action == "menu":
-                if layout is None:
-                    raise FaqLayoutUnavailable()
-                published = layout.published_layout()
-                categories = published.categories if published else ()
-                page = int(value) if re.fullmatch(r"[0-9]{1,9}", value) else 0
-                payload, suffix = _published_menu_payload(unit_of_work, categories, page), "menu"
-            elif action == "category" and re.fullmatch(FAQ_ID_PATTERN, value):
-                if layout is None:
-                    raise FaqLayoutUnavailable()
-                preview = layout.preview_published(value)
-                payload, suffix = _category_card_payload(preview.view), "category_faq"
-            elif action == "question" and is_faq_id(value):
-                if catalog is None:
-                    raise KnowledgeCatalogUnavailable()
-                question = catalog.get(value)
-                if question is None:
-                    raise FaqCategoryNotPublished()
-                payload, suffix = _qa_answer_payload(question), "knowledge"
-            else:
-                raise FaqCategoryNotPublished()
-        except FaqCategoryNotPublished:
-            self._faq_guidance(inbox, unit_of_work, line_user_id, predecessor=predecessor is not None)
-            return True
-        except (FaqLayoutUnavailable, KnowledgeCatalogUnavailable):
-            self._faq_guidance(inbox, unit_of_work, line_user_id, unavailable=True, predecessor=predecessor is not None)
-            return True
-        self._reply_or_enqueue(inbox, unit_of_work, line_user_id, payload, suffix)
+        payload, suffix, reason_code = build_faq_action_reply(
+            unit_of_work, self._faq_reader(), action, value, include_private_actions=True
+        )
+        self._reply_or_enqueue(inbox, unit_of_work, line_user_id, payload, suffix, reason_code=reason_code)
         return True
 
     def _faq_guidance(self, inbox, unit_of_work, line_user_id, *, unavailable: bool = False, predecessor: bool = False) -> None:
-        payload = _text_payload(_FAQ_UNAVAILABLE if unavailable else _FAQ_NOT_FOUND)
-        payload["quickReply"] = {
-            "items": [
-                *_faq_back_quick_reply(predecessor=predecessor)["items"],
-                *_fixed_service_quick_actions(),
-            ],
-        }
+        payload = _faq_guidance_payload(unavailable=unavailable, predecessor=predecessor, include_private_actions=True)
         self._reply_or_enqueue(
             inbox, unit_of_work, line_user_id, payload, "faq-guidance",
             reason_code="faq_source_unavailable" if unavailable else "faq_not_available",
@@ -443,7 +402,90 @@ def _faq_back_quick_reply(*, predecessor=False):
     return {"items": [_quick_faq_action(_faq_action("menu", 0, "返回常見問題"))]}
 
 
-def _published_menu_payload(unit_of_work, categories: tuple[FaqCategory, ...], page: int):
+def _faq_guidance_payload(
+    *, unavailable: bool = False, predecessor: bool = False, include_private_actions: bool = True
+) -> dict[str, Any]:
+    payload: dict[str, Any] = _text_payload(_FAQ_UNAVAILABLE if unavailable else _FAQ_NOT_FOUND)
+    items = list(_faq_back_quick_reply(predecessor=predecessor)["items"])
+    if include_private_actions:
+        items.extend(_fixed_service_quick_actions())
+    payload["quickReply"] = {"items": items}
+    return payload
+
+
+def build_faq_action_reply(
+    unit_of_work: Any,
+    readers: ServiceHelpFaqReaders,
+    action: str,
+    value: str,
+    *,
+    include_private_actions: bool = True,
+) -> tuple[dict[str, Any], str, str | None]:
+    predecessor = readers.predecessor
+    catalog = readers.catalog
+    layout = readers.layout
+    try:
+        if predecessor is not None:
+            if action == "menu":
+                payload, suffix = _service_menu_payload(), "menu"
+            elif action == "category" and value in LEGACY_FAQ_CATEGORIES:
+                payload, suffix = _predecessor_category_payload(predecessor, value), "category_faq"
+            else:
+                raise FaqCategoryNotPublished()
+        elif action == "menu":
+            if layout is None:
+                raise FaqLayoutUnavailable()
+            published = layout.published_layout()
+            categories = published.categories if published else ()
+            page = int(value) if re.fullmatch(r"[0-9]{1,9}", value) else 0
+            payload = _published_menu_payload(
+                unit_of_work, categories, page, include_private_actions=include_private_actions
+            )
+            suffix = "menu"
+        elif action == "category" and re.fullmatch(FAQ_ID_PATTERN, value):
+            if layout is None:
+                raise FaqLayoutUnavailable()
+            preview = layout.preview_published(value)
+            payload, suffix = _category_card_payload(preview.view), "category_faq"
+        elif action == "question" and is_faq_id(value):
+            if catalog is None:
+                raise KnowledgeCatalogUnavailable()
+            question = catalog.get(value)
+            if question is None:
+                raise FaqCategoryNotPublished()
+            payload, suffix = _qa_answer_payload(question), "knowledge"
+        else:
+            raise FaqCategoryNotPublished()
+        return payload, suffix, None
+    except FaqCategoryNotPublished:
+        return (
+            _faq_guidance_payload(
+                unavailable=False,
+                predecessor=predecessor is not None,
+                include_private_actions=include_private_actions,
+            ),
+            "faq-guidance",
+            "faq_not_available",
+        )
+    except (FaqLayoutUnavailable, KnowledgeCatalogUnavailable):
+        return (
+            _faq_guidance_payload(
+                unavailable=True,
+                predecessor=predecessor is not None,
+                include_private_actions=include_private_actions,
+            ),
+            "faq-guidance",
+            "faq_source_unavailable",
+        )
+
+
+def _published_menu_payload(
+    unit_of_work,
+    categories: tuple[FaqCategory, ...],
+    page: int,
+    *,
+    include_private_actions: bool = True,
+):
     if page * _FAQ_PAGE_SIZE >= len(categories):
         page = 0
     start = page * _FAQ_PAGE_SIZE
@@ -458,9 +500,19 @@ def _published_menu_payload(unit_of_work, categories: tuple[FaqCategory, ...], p
 
     payload = configured_payload(unit_of_work, "service-menu", _service_menu_payload())
     body = payload["contents"]["body"]["contents"]
-    body[:] = [_flex_action_button(action) for action in actions] + body[2:]
     quick_items = [_quick_faq_action(action) for action in actions]
-    payload["quickReply"]["items"] = quick_items + _fixed_service_quick_actions()
+    if include_private_actions:
+        body[:] = [_flex_action_button(action) for action in actions] + body[2:]
+        payload["quickReply"]["items"] = quick_items + _fixed_service_quick_actions()
+    else:
+        if actions:
+            body[:] = [_flex_action_button(action) for action in actions]
+        else:
+            payload["contents"].pop("body", None)
+        if quick_items:
+            payload["quickReply"]["items"] = quick_items
+        else:
+            payload.pop("quickReply", None)
     if not categories:
         payload["contents"]["header"]["contents"][2]["text"] = "目前尚無已發布的常見問答分類。您可使用下方入口或直接留言。"
     return payload
@@ -605,4 +657,4 @@ def _clarification_payload(outcome):
     }
 
 
-__all__ = ["LineServiceHelpApplication"]
+__all__ = ["LineServiceHelpApplication", "ServiceHelpFaqReaders", "build_faq_action_reply"]

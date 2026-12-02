@@ -5,14 +5,20 @@ Description: 暴露服務前換人 authenticated Query、Preview、Apply typed A
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Path
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Response
+from pydantic import BaseModel, ConfigDict, Field
 from pymysql.err import IntegrityError, OperationalError
 
+from infrastructure.mysql.mysql_adapter import get_connection
+from infrastructure.mysql.contract_signback_purge_repository import ContractSignbackPurgeConflict
+from infrastructure.mysql.service_before_rematch_repository import MySqlServiceBeforeRematchRepository
 from infrastructure.mysql.service_before_replacement_loader import (
     ServiceBeforeReplacementSourceUnavailable,
 )
+from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 
 from api.dependencies.admin_auth import (
     admin_actor_context,
@@ -20,6 +26,8 @@ from api.dependencies.admin_auth import (
 )
 from api.dependencies.service_before_replacement import (
     ServiceBeforeReplacementApplication,
+    build_legacy_signback_archive,
+    build_signback_purge_storage,
     get_service_before_replacement_application,
 )
 from api.schemas.service_before_replacement import (
@@ -36,9 +44,16 @@ from domains.scheduling.service_before_replacement import (
     ReplacementScenario,
 )
 from shared_kernel.errors import ErrorCategory, TypedError
+from shared_kernel.clock import SystemBusinessClock
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
 from subsystems.access.authentication_session import AdminPrincipal
+from subsystems.orders.service_before_rematch import (
+    RematchApply,
+    RematchReceipt,
+    ServiceBeforeRematch,
+    ServiceBeforeRematchError,
+)
 from subsystems.scheduling.service_before_replacement_workflow import (
     ApplyServiceBeforeReplacement,
     ReplacementApplyResult,
@@ -71,6 +86,109 @@ _CasePath = Annotated[
     str,
     Path(min_length=1, max_length=50, pattern=r"^[^\s]+$"),
 ]
+
+
+class ServiceBeforeRematchApplyBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_order_version: int = Field(ge=0)
+    preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+def _rematch_application() -> Iterator[tuple[ServiceBeforeRematch, MySqlServiceBeforeRematchRepository]]:
+    connection = get_connection()
+    try:
+        repository = MySqlServiceBeforeRematchRepository(connection)
+        yield ServiceBeforeRematch(repository, lambda: MySqlUnitOfWork(connection), SystemBusinessClock().today), repository
+    finally:
+        connection.close()
+
+
+@router.get("/{case_no}/service-before-replacement/rematch/preview")
+def preview_service_before_rematch(
+    case_no: _CasePath,
+    response: Response,
+    _: AdminPrincipal = Depends(require_historical_order_review_remediator),
+    stack: tuple[ServiceBeforeRematch, MySqlServiceBeforeRematchRepository] = Depends(_rematch_application),
+):
+    response.headers["Cache-Control"] = "no-store"
+    state = _rematch_call(lambda: stack[0].preview(case_no), CorrelationId("service-before-rematch-preview"))
+    return {
+        "case_no": state.case_no, "order_version": state.order_version,
+        "fingerprint": state.fingerprint().value, "signed_document_count": state.signed_document_count,
+    }
+
+
+@router.post("/{case_no}/service-before-replacement/rematch/apply")
+def apply_service_before_rematch(
+    case_no: _CasePath,
+    body: ServiceBeforeRematchApplyBody,
+    idempotency_key: _IdempotencyHeader,
+    correlation_id: _CorrelationHeader,
+    principal: AdminPrincipal = Depends(require_historical_order_review_remediator),
+    stack: tuple[ServiceBeforeRematch, MySqlServiceBeforeRematchRepository] = Depends(_rematch_application),
+):
+    application, repository = stack
+    correlation = CorrelationId(correlation_id)
+    command = RematchApply(
+        case_no, body.expected_order_version, PreviewFingerprint(body.preview_fingerprint),
+        IdempotencyKey(idempotency_key), admin_actor_context(principal), correlation,
+    )
+    receipt, replayed = _rematch_call(lambda: application.apply(command), correlation)
+    if receipt.file_cleanup != "complete":
+        repository.cleanup_signbacks(
+            receipt.event_id, build_signback_purge_storage(), legacy_archive=build_legacy_signback_archive(),
+        )
+        receipt = _rematch_call(lambda: application.result(case_no, command.idempotency_key), correlation)
+    return _rematch_payload(receipt, replayed=replayed)
+
+
+@router.get("/{case_no}/service-before-replacement/rematch/result")
+def read_service_before_rematch_result(
+    case_no: _CasePath,
+    response: Response,
+    idempotency_key: _IdempotencyHeader,
+    correlation_id: _CorrelationHeader,
+    _: AdminPrincipal = Depends(require_historical_order_review_remediator),
+    stack: tuple[ServiceBeforeRematch, MySqlServiceBeforeRematchRepository] = Depends(_rematch_application),
+):
+    response.headers["Cache-Control"] = "no-store"
+    receipt = _rematch_call(lambda: stack[0].result(case_no, IdempotencyKey(idempotency_key)), CorrelationId(correlation_id))
+    return _rematch_payload(receipt, replayed=True)
+
+
+def _rematch_payload(receipt: RematchReceipt, *, replayed: bool) -> dict[str, str]:
+    return {
+        "case_no": receipt.case_no, "operation_key": receipt.operation_key.value,
+        "status": "replayed" if replayed else "applied", "file_cleanup": receipt.file_cleanup,
+    }
+
+
+def _rematch_call(operation, correlation: CorrelationId):
+    try:
+        return operation()
+    except ServiceBeforeRematchError as error:
+        status, category, message = {
+            "service_before_rematch_case_not_found": (404, ErrorCategory.NOT_FOUND, "查無案件。"),
+            "service_before_rematch_receipt_unknown": (404, ErrorCategory.NOT_FOUND, "尚未查到原換人回執。"),
+            "service_before_rematch_case_closed": (409, ErrorCategory.DOMAIN_BLOCKED, "此案件目前無法重新媒合。"),
+            "service_before_rematch_in_service": (409, ErrorCategory.DOMAIN_BLOCKED, "本案已進入服務中，請從多月嫂排班調整後續日期。"),
+            "service_before_rematch_stale": (409, ErrorCategory.CONFLICT, "本案資料已更新，請重新讀取換人影響。"),
+            "service_before_rematch_idempotency_conflict": (409, ErrorCategory.IDEMPOTENCY_MISMATCH, "此操作識別已用於其他換人內容。"),
+        }[error.code]
+        raise _http_error(status, TypedError(category, error.code, message, correlation)) from error
+    except ContractSignbackPurgeConflict as error:
+        raise _http_error(409, TypedError(
+            ErrorCategory.CONFLICT, "service_before_rematch_signback_conflict",
+            "原簽回資料需要核對，換人未提交。", correlation,
+        )) from error
+    except (IntegrityError, ValueError) as error:
+        raise _http_error(409, TypedError(
+            ErrorCategory.CONFLICT, "service_before_rematch_stale", "本案資料已更新，請重新讀取換人影響。", correlation,
+        )) from error
+    except (OperationalError, RuntimeError) as error:
+        raise _http_error(503, TypedError(
+            ErrorCategory.UNAVAILABLE, "service_before_rematch_unavailable", "目前無法確認換人資料。", correlation,
+        )) from error
 
 
 @router.get(

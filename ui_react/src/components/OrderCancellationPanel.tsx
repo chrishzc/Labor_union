@@ -7,6 +7,7 @@ import { orderCancellationClient, type OrderCancellationPreview, type OrderCance
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { orderMutationFlowStore, type CancellationCommand } from '../adapters/orders/order_mutation_flow_store';
 import { sessionClient } from '../api/auth/session_client';
+import { clientReceiptQueryClient } from '../api/client_finance/client_receipt_query_client';
 import './OrderCancellationPanel.css';
 
 interface Props { caseNo: string; onObserved?: () => void; onBusyChange?: (busy: boolean) => void; allowHistoricalRepair?: boolean; inBankReconciliation?: boolean; historicalUnservedCorrection?: boolean }
@@ -50,6 +51,7 @@ export const OrderCancellationPanel: FC<Props> = ({ caseNo, onObserved, onBusyCh
   const [phase, setPhase] = useState<Phase>('idle');
   const [error, setError] = useState<string | null>(null);
   const [requiresEarlyFinish, setRequiresEarlyFinish] = useState(false);
+  const [pendingReceipts, setPendingReceipts] = useState<{ count: number; totalNtd: bigint } | null>(null);
   const flow = useSyncExternalStore(subscribeCancellation, () => orderMutationFlowStore.getCancellation(caseNo));
   const inFlight = useRef(new Set<string>());
   const sequence = useRef(0);
@@ -149,6 +151,25 @@ export const OrderCancellationPanel: FC<Props> = ({ caseNo, onObserved, onBusyCh
   }, [caseNo, isActive]);
 
   useEffect(() => { void load(); }, [load]);
+
+  useEffect(() => {
+    if (!query || inBankReconciliation || isCancellationTerminalStatus(query.lifecycle_status)) {
+      setPendingReceipts(null);
+      return;
+    }
+    const controller = new AbortController();
+    void Promise.resolve(clientReceiptQueryClient.query(caseNo, { signal: controller.signal }))
+      .then((receipts) => {
+        if (controller.signal.aborted || !receipts) return;
+        const count = receipts.bank_facts.length;
+        const totalNtd = receipts.bank_facts.reduce((sum, item) => sum + BigInt(item.amount_ntd), 0n);
+        setPendingReceipts(count > 0 ? { count, totalNtd } : null);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setPendingReceipts(null);
+      });
+    return () => controller.abort();
+  }, [caseNo, query, inBankReconciliation]);
 
   const check = async () => {
     const current = orderMutationFlowStore.getCancellation(caseNo);
@@ -360,6 +381,11 @@ export const OrderCancellationPanel: FC<Props> = ({ caseNo, onObserved, onBusyCh
       {query && (
         <>
           {!historicalUnservedCorrection && <p>目前狀態：{query.lifecycle_status}</p>}
+          {pendingReceipts && (
+            <p role="status">
+              提醒：本案尚有 {pendingReceipts.count} 筆（合計 NT$ {pendingReceipts.totalNtd.toLocaleString('zh-TW')}）待核銷的客戶入款，建議先至「帳務中心」完成核銷再執行取消，或於取消後至「銀行對帳 → 核對交易」補核銷。
+            </p>
+          )}
           {historicalCorrectionComplete && <p role="status" className="historical-unserved-success">本案已完成更正，無須再次操作。</p>}
           {historicalUnservedCorrection && !correctionFacts && !historicalCorrectionComplete &&
             <p role="status">目前無法取得更正資料。請重新開啟更正，若仍無法讀取，請聯絡系統管理員。</p>}

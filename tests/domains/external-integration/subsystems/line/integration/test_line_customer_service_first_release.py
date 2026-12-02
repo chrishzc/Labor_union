@@ -565,7 +565,7 @@ def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(monk
 
     monkeypatch.setattr(order_information_repository, "_apply_explicit_rate_correction", lambda _, row, __: row)
     monkeypatch.setattr(order_information_repository, "_merge_contract_payment_facts",
-                        lambda _, __, facts: facts.update(deposit_amount=5000))
+                        lambda _, __, facts, **_kwargs: facts.update(deposit_amount=5000))
     monkeypatch.setattr(virtual_account_resolution, "resolve_case_virtual_account",
                         lambda _, value: {"virtual_account": account} if value == case_no else {})
 

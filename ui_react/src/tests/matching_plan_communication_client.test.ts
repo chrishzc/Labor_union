@@ -94,11 +94,17 @@ describe('matchingPlanCommunicationClient', () => {
         order_information_2_ready: true,
         weekly_service_ready: true,
         weekly_service_row_count: 1,
+        estimated_installments: {
+          deposit_amount_ntd: 13000, first_payment_amount_ntd: 45000,
+          second_payment_amount_ntd: 3000, floor_fee_ntd: 1000,
+          total_amount_ntd: 61000,
+        },
+        special_leave_reminders: ['2026-09-03 國定假日：服務區間內國定假日，是否服務依雙方議定'],
         order_information_1: [{ segment_id: 31, staff_id: 21, staff_name: '王小美', text: '訂單資訊－1',
           line_sections: [{ title: '客戶付款約定', rows: [['客戶應付總額', 'NT$ 48,000']] }] }],
         order_information_2: [{ segment_id: 31, staff_id: 21, staff_name: '王小美', text: '訂單資訊－2',
           line_sections: [{ title: '飲食與照護需求', rows: [['飲食習慣', '清淡']] }] }],
-        weekly_service_rows: [{ serial_number: 1, staff_name: '王小美', week_start_date: '2026-09-01', week_end_date: '2026-09-07', service_hours_per_day: 8, weekly_work_days: 5, weekly_hours: 40 }],
+        weekly_service_rows: [{ serial_number: 1, staff_name: '王小美', week_start_date: '2026-09-01', week_end_date: '2026-09-07', service_hours_per_day: 8, weekly_work_days: 5, weekly_hours: 40, special_leave_text: '2026-09-03 國定假日：服務區間內國定假日，是否服務依雙方議定' }],
         caregiver_web_profiles: [{
           staff_id: 21,
           staff_name: '王小美',
@@ -114,6 +120,13 @@ describe('matchingPlanCommunicationClient', () => {
       matchingPlanCommunicationClient.previewCustomerConfirmation('CASE-1', 12, 3),
     ).resolves.toMatchObject({
       send_allowed: true,
+      estimated_installments: {
+        deposit_amount_ntd: 13000, first_payment_amount_ntd: 45000,
+        second_payment_amount_ntd: 3000, floor_fee_ntd: 1000,
+        total_amount_ntd: 61000,
+      },
+      special_leave_reminders: ['2026-09-03 國定假日：服務區間內國定假日，是否服務依雙方議定'],
+      weekly_service_rows: [{ special_leave_text: '2026-09-03 國定假日：服務區間內國定假日，是否服務依雙方議定' }],
       caregiver_web_profiles: [{ staff_id: 21, admin_preview_url: '/api/v1/admin/staff-web-profile/21/preview' }],
     });
   });

@@ -383,8 +383,15 @@ def test_automatic_first_schedule_uses_original_paid_case_without_manual_gates(a
         assert automation.query(case_no, queued.plan_id).state == "effective"
         assert automation.dispatch_pending() == 0
         with connection.cursor() as cursor:
-            cursor.execute("SELECT status,actual_start_date FROM orders WHERE case_no=%s", (case_no,))
-            assert cursor.fetchone() == {"status": "訂單成立", "actual_start_date": date(2030, 1, 1)}
+            cursor.execute(
+                "SELECT status,actual_start_date,staff_payment_due_date FROM orders WHERE case_no=%s",
+                (case_no,),
+            )
+            assert cursor.fetchone() == {
+                "status": "訂單成立",
+                "actual_start_date": date(2030, 1, 1),
+                "staff_payment_due_date": date(2030, 2, 15),
+            }
             cursor.execute(
                 "SELECT a.staff_id,s.work_date FROM staff_schedule s JOIN case_staff_assignments a "
                 "ON a.id=s.assignment_id WHERE a.case_no=%s AND s.effective_marker=1 AND s.is_work_day=1 "
@@ -402,6 +409,77 @@ def test_automatic_first_schedule_uses_original_paid_case_without_manual_gates(a
             assert cursor.fetchone() == {"count": 1}
     finally:
         connection.close()
+
+
+def test_automatic_first_schedule_retries_mysql_lock_timeout(automatic_first_database, monkeypatch):
+    from api.dependencies.durable_job_handlers import default_job_handlers
+    from api.dependencies.service_arrangement_automation import build_service_arrangement_automation
+    from infrastructure.mysql import mysql_adapter
+    from infrastructure.mysql.background_job_repository import BackgroundJobRepository
+    from subsystems.jobs.durable_job_worker import DurableJobWorker
+
+    case_no = "AP-AUTO-LOCK-1"
+    days = (date(2030, 1, 1), date(2030, 1, 2))
+    with mysql_adapter.get_connection() as connection, mysql_adapter.get_connection() as locker:
+        staff_id = _seed_waiting_lock_case(connection, case_no=case_no, original_only=True, service_dates=days)
+        automation = build_service_arrangement_automation(connection)
+        assert automation.dispatch_pending() == 1
+        pending = automation.source.pending("", 100)
+        plan_id = next(plan for case, plan in pending if case == case_no)
+        queued = automation.query(case_no, plan_id)
+        assert queued.state == "queued"
+        assert queued.job_id is not None
+        jobs = BackgroundJobRepository(connection)
+        worker = DurableJobWorker(
+            jobs, connection, default_job_handlers(), "automatic-first-lock-test", retry_delay_seconds=0,
+        )
+
+        get_connection = mysql_adapter.get_connection
+
+        def writer_with_short_lock_wait():
+            writer = get_connection()
+            with writer.cursor() as cursor:
+                cursor.execute("SET SESSION innodb_lock_wait_timeout = 1")
+            return writer
+
+        with locker.cursor() as cursor:
+            cursor.execute("SELECT case_no FROM orders WHERE case_no=%s FOR UPDATE", (case_no,))
+            assert cursor.fetchone()["case_no"] == case_no
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(mysql_adapter, "get_connection", writer_with_short_lock_wait)
+                assert worker.recover_and_run_once() is True
+            retry = jobs.get_job(queued.job_id)
+            assert retry.status == "queued"
+            assert retry.attempt_count == 1
+            assert retry.error_payload is not None
+            assert retry.error_payload["error"]["code"] == "assignment_plan_transaction_temporarily_unavailable"
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT actual_start_date FROM orders WHERE case_no=%s", (case_no,))
+                assert cursor.fetchone()["actual_start_date"] is None
+                cursor.execute("SELECT COUNT(*) AS count FROM staff_schedule WHERE case_no=%s", (case_no,))
+                assert cursor.fetchone()["count"] == 0
+                cursor.execute("SELECT COUNT(*) AS count FROM assignment_plan_apply_receipts WHERE case_no=%s", (case_no,))
+                assert cursor.fetchone()["count"] == 0
+        finally:
+            locker.rollback()
+
+        assert worker.recover_and_run_once() is True
+        succeeded = jobs.get_job(queued.job_id)
+        assert succeeded.status == "succeeded", succeeded.error_payload
+        assert succeeded.attempt_count == 2
+        assert automation.query(case_no, plan_id).state == "effective"
+        assert automation.dispatch_pending() == 0
+        assert worker.recover_and_run_once() is False
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT a.staff_id, s.work_date FROM staff_schedule s JOIN case_staff_assignments a "
+                "ON a.id=s.assignment_id WHERE a.case_no=%s AND s.effective_marker=1 AND s.is_work_day=1 "
+                "ORDER BY s.work_date", (case_no,),
+            )
+            assert cursor.fetchall() == [{"staff_id": staff_id, "work_date": day} for day in days]
+            cursor.execute("SELECT COUNT(*) AS count FROM assignment_plan_apply_receipts WHERE case_no=%s", (case_no,))
+            assert cursor.fetchone()["count"] == 1
 
 
 def test_assignment_plan_rechecks_a_completed_historical_shift_before_apply():

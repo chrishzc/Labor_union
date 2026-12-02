@@ -35,6 +35,7 @@ from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from subsystems.case_import import client_beclass_workbook_import as intake
 from subsystems.case_import.beclass_correction_workflow import BeClassCorrectionWorkflow
 from subsystems.case_import.hcm_beclass_reconciliation import reconcile_hcm_beclass_cooking
+from subsystems.case_import.non_citizen_registration_application import create_manual_non_citizen_case
 
 
 _DIGEST = "a" * 64
@@ -1002,6 +1003,242 @@ def test_locked_cooking_preserves_all_confirmed_bindings(monkeypatch):
             for row in repository.rows.values()} == {"HCM-A": None, "HCM-B": "review:locked", "HCM-C": None}
     assert len(reviews) == 1
     assert reviews[0]["issue_codes"] == ("service_data_locked",)
+
+
+@pytest.mark.parametrize(
+    ("survey_source", "query_no", "manual_receipt", "expected_eligible"),
+    [
+        ("manual_non_citizen_creation", "A115007", 1, True),
+        ("manual_non_citizen_creation", "BC-IMPORTED", 1, False),
+        ("non_citizen_registration", "A115007", 0, False),
+        ("manual_non_citizen_creation", "A115007", 0, False),
+    ],
+)
+def test_manual_non_citizen_candidate_uses_existing_same_name_pairing(
+    survey_source, query_no, manual_receipt, expected_eligible,
+):
+    case_no = "A115007"
+    citizen = {
+        "case_no": "115000009", "client_id": 9, "hcm_client_id": 9,
+        "name": "測試客戶", "phone": "0911111111", "city": None, "created_at": None,
+        "start_date": None, "identity_status": "市民",
+    }
+    non_citizen = {
+        **citizen, "case_no": case_no, "client_id": 7, "hcm_client_id": None,
+        "phone": "0922222222", "identity_status": "非市民",
+    }
+    placeholder = {
+        "id": 14, "bound_case_no": case_no, "query_no": query_no, "client_id": 7,
+        "record_origin": "imported", "survey_details": json.dumps({"_source": survey_source}),
+        "manual_creation_receipt": manual_receipt,
+    }
+
+    class CandidateCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, sql, params):
+            if "FROM clients c STRAIGHT_JOIN orders" in sql:
+                name, phone = params
+                self.rows = tuple(
+                    row for row in (citizen, non_citizen)
+                    if (row["name"] == name and row["phone"] == phone)
+                    or (" OR " in sql and row["name"] == name)
+                )
+            elif "FROM beclass_records" in sql:
+                self.rows = (placeholder,) if case_no in params else ()
+            else:
+                pytest.fail(f"Unexpected case availability query: {sql}")
+
+        def fetchall(self):
+            return self.rows
+
+    repository = ClientBeClassWorkbookImportRepository(SimpleNamespace(cursor=CandidateCursor))
+    exact_citizen = repository.case_availability(citizen["name"], citizen["phone"], for_update=False)
+    assert [candidate.case_no for candidate in exact_citizen.candidates] == [citizen["case_no"]]
+    exact_non_citizen = repository.case_availability(
+        non_citizen["name"], non_citizen["phone"], for_update=False,
+    )
+    assert [candidate.case_no for candidate in exact_non_citizen.candidates] == (
+        [case_no] if expected_eligible else []
+    )
+
+    manual = repository.case_availability(
+        citizen["name"], "0933333333", for_update=False, allow_partial_match=True,
+    )
+    assert [candidate.case_no for candidate in manual.candidates] == (
+        [citizen["case_no"], case_no] if expected_eligible else [citizen["case_no"]]
+    )
+    assert all(not candidate.full_identity_match for candidate in manual.candidates)
+
+
+@pytest.mark.parametrize("query_no_matches_case_no", [False, True])
+@pytest.mark.parametrize("known_other_babies_default", [False, True])
+def test_manual_non_citizen_import_updates_root_and_compares_original_workbook_payload(
+    query_no_matches_case_no, known_other_babies_default,
+):
+    case_no = "A115007"
+    root = {
+        "id": 14, "bound_case_no": case_no, "query_no": case_no, "client_id": 7,
+        "manual_creation_receipt": 1,
+        "survey_details": json.dumps({
+            "_source": "manual_non_citizen_creation",
+            **({"_manual_other_babies_default": True} if known_other_babies_default else {}),
+            "特殊計費:胎數": "單胞胎",
+            "服務時間內是否有其他寶寶": "否",
+            "銀行帳號": "0009876",
+        }),
+    }
+
+    class SourceCursor:
+        rowcount = 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, sql, params):
+            if sql.startswith("UPDATE beclass_records"):
+                assert params[2] == root["id"]
+                root.update(query_no=params[0], survey_details=params[1])
+            elif "WHERE query_no=%s" in sql:
+                self.rows = (root,) if root["query_no"] == params[0] else ()
+            elif "WHERE bound_case_no=%s" in sql:
+                assert "FOR UPDATE" in sql
+                self.rows = (root,) if root["bound_case_no"] == params[0] else ()
+            elif "FROM beclass_record_correction_states" in sql:
+                assert "FOR UPDATE" in sql
+                self.rows = ()
+            else:
+                pytest.fail(f"Unexpected source write query: {sql}")
+
+        def fetchall(self):
+            return self.rows
+
+        def fetchone(self):
+            return self.rows[0] if self.rows else None
+
+    workbook = _valid_row(case_no if query_no_matches_case_no else "BC-FIRST")
+    workbook.update({
+        "特殊計費:胎數": "雙胞胎", "服務時間內是否有其他寶寶": "是", "銀行帳號": "0001234",
+    })
+    payload = intake._normalized_payload(workbook)
+    repository = ClientBeClassWorkbookImportRepository(SimpleNamespace(cursor=SourceCursor))
+    assert repository.source_state(payload) == "absent"
+    assert repository.create_bound_source_if_absent(payload, {"id": 7, "case_no": case_no}) == 14
+    survey = json.loads(root["survey_details"])
+    assert survey["特殊計費:胎數"] == "單胞胎"
+    assert survey["服務時間內是否有其他寶寶"] == ("是" if known_other_babies_default else "否")
+    assert survey["銀行帳號"] == "0009876"
+    assert repository.source_state(payload) == "exact"
+    assert repository.source_state({**payload, "name": "不同來源內容"}) == "conflict"
+    assert repository.create_bound_source_if_absent(
+        {**payload, "query_no": "BC-SECOND"}, {"id": 7, "case_no": case_no},
+    ) is None
+
+
+def test_manual_non_citizen_workbook_round_trip_in_disposable_mysql(tmp_path):
+    database = os.getenv("LABOR_UNION_TEST_MYSQL_DATABASE", "")
+    if (
+        not database.startswith("lu_test_")
+        or os.getenv("DB_DATABASE") != database
+        or os.getenv("DB_HOST") not in {"localhost", "127.0.0.1"}
+        or os.getenv("APP_ENV") != "development"
+    ):
+        pytest.skip("requires an explicitly configured local disposable MySQL database")
+
+    scenario = uuid4().hex[:12]
+    query_no = f"NC-{scenario}"
+    source_row = _valid_row(query_no)
+    source_row.update({
+        "姓名": f"手動非市民-{scenario}",
+        "服務時間內是否有其他寶寶": "是",
+        "特殊照護時應注意事項": "避免香精",
+        "特殊計費:胎數": "雙胞胎",
+        "補助款退款:銀行代號+分行代號": "0041234",
+        "銀行帳號": "0001234",
+        "市話": "0212345678",
+    })
+    file = Workbook()
+    file.active.append(list(source_row))
+    file.active.append(list(source_row.values()))
+    upload = str(tmp_path / "non-citizen.xlsx")
+    file.save(upload)
+    file.close()
+
+    connection = get_connection()
+    try:
+        case_no = create_manual_non_citizen_case(connection, {
+            "name": source_row["姓名"], "phone": source_row["行動電話"], "email": source_row["Email"],
+            "baby_info": "單胞胎", "refund_bank_code": "0011234", "refund_account_no": "0009876",
+            "service_start_date": "2027-01-02", "service_days": 10, "service_time": "08:30-16:30 (8小時)",
+            "beclass_details": {"tel": "0211111111"},
+        }, "test")["case_no"]
+        repository = ClientBeClassWorkbookImportRepository(connection)
+        (placeholder,) = repository.bound_sources_for_query(case_no)
+        root_id = placeholder["root_id"]
+        connection.rollback()
+        service = intake.ClientBeClassWorkbookImportService(
+            repository, reconciliation_adapter.MySqlHcmBeClassReconciliationAdapter(connection),
+            lambda: MySqlUnitOfWork(connection),
+        )
+        corrections = BeClassCorrectionWorkflow(
+            MySqlBeClassCorrectionRepository(connection), lambda: MySqlUnitOfWork(connection),
+        )
+        expected = ExpectedVersion(0)
+        changes = {"tel": None}
+        correction = corrections.preview(case_no, changes, expected)
+        corrected = corrections.apply(
+            case_no, changes, expected, correction.preview_fingerprint, IdempotencyKey(f"{scenario}-clear"),
+            ActorContext("test"), "驗證明確清空", CorrelationId(scenario),
+        )
+        assert corrected.readback.effective["tel"] is None
+        assert corrected.readback.effective["other_babies_present"] == "否"
+        assert corrected.readback.effective["special_care_notes"] is None
+
+        initial = service.preview(upload, manual_pairing=True)
+        assert initial.create_count == 1
+        assert repository.bound_sources_for_query(query_no) == ()
+        assert repository.bound_sources_for_query(case_no) == ({"root_id": root_id, "case_no": case_no},)
+
+        applied = service.apply(upload, scenario, initial.preview_fingerprint, "test", scenario, manual_pairings=())
+        assert applied.created_count == 1
+        assert repository.bound_sources_for_query(query_no) == ({"root_id": root_id, "case_no": case_no},)
+        assert repository.bound_sources_for_query(case_no) == ()
+        readback = corrections.query(case_no)
+        assert readback.effective["tel"] is None
+        assert readback.effective["refund_bank_code"] == "0011234"
+        assert readback.effective["refund_account_no"] == "0009876"
+        assert readback.effective["multi_birth_count"] == "單胞胎"
+        assert readback.effective["other_babies_present"] == "是"
+        assert readback.effective["special_care_notes"] == "避免香精"
+
+        file = load_workbook(upload)
+        file.properties.title = "同來源另存活頁簿"
+        resaved = str(tmp_path / "non-citizen-resaved.xlsx")
+        file.save(resaved)
+        replay = service.preview(resaved, manual_pairing=True)
+        assert replay.source_content_digest != initial.source_content_digest
+        assert replay.existing_source_count == 1
+        assert service.apply(
+            resaved, f"{scenario}-resaved", replay.preview_fingerprint, "test", scenario, manual_pairings=(),
+        ).existing_source_count == 1
+
+        file.active["A2"] = f"new-{query_no}"
+        different_query = str(tmp_path / "non-citizen-second.xlsx")
+        file.save(different_query)
+        file.close()
+        occupied = service.preview(different_query, manual_pairing=True)
+        assert occupied.existing_conflict_count == 1
+        assert occupied.row_issues[0].issue_codes == ("client_beclass_case_already_bound",)
+        assert corrections.query(case_no) == readback
+    finally:
+        connection.close()
 
 
 def test_multi_case_questionnaire_round_trip_in_disposable_mysql(tmp_path):

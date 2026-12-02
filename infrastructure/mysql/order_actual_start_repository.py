@@ -64,7 +64,11 @@ from .order_terms_read_model import (
     load_actual_start_preview_facts,
     preflight_staff_ids,
 )
-from .scheduling_replacement_writer import persist_scheduling_replacement
+from .scheduling_replacement_writer import (
+    is_unoccurred_future_defer,
+    persist_scheduling_replacement,
+)
+from shared_kernel.clock import SystemBusinessClock
 from .scheduling_holiday_query import MySqlSchedulingHolidayQuery
 from .matching_schedule_confirmation_repository import MySqlMatchingScheduleConfirmationRepository
 from .service_date_adjustment_repository import (
@@ -316,11 +320,22 @@ class MySqlOrderActualStartRepository:
         *,
         lock: bool,
         reset_service_date_adjustments: bool = False,
+        business_today: date | None = None,
+        selected_service_dates: tuple[date, ...] | None = None,
     ) -> tuple[tuple[date, ...], str]:
         total_days = sum(len(item.service_dates) for item in assignments)
         if total_days <= 0:
             raise ValueError("scheduling_assignments_required")
-        horizon_end = new_date + timedelta(days=total_days * 4 + 30)
+        latest_supported_day = date.max - timedelta(days=7)
+        horizon_days = total_days * 4 + 30
+        available_days = (latest_supported_day - new_date).days
+        if available_days < 0 or (selected_service_dates is None and horizon_days > available_days):
+            raise ValueError("actual_start_calendar_horizon_exceeded")
+        horizon_end = new_date + timedelta(days=min(horizon_days, available_days))
+        if selected_service_dates is not None:
+            if selected_service_dates[-1] > horizon_end:
+                raise ValueError("actual_start_calendar_horizon_exceeded")
+            horizon_end = selected_service_dates[-1]
         with self._connection.cursor() as cursor:
             cursor.execute(
                 "SELECT c.service_type FROM orders o JOIN clients c ON c.id=o.client_id "
@@ -375,19 +390,34 @@ class MySqlOrderActualStartRepository:
                 (case_no,),
             )
             active_leave_rows = tuple(cursor.fetchall())
+            confirmed_override_dates = confirmed_dates
+            if not reset_service_date_adjustments and selected_service_dates is None:
+                cursor.execute(
+                    "SELECT 1 AS actual_start_generation FROM scheduling_aggregates g "
+                    "JOIN scheduling_command_receipts s ON s.case_no=g.case_no "
+                    "AND s.resulting_generation_id=g.effective_generation_id "
+                    "WHERE g.case_no=%s AND s.command_family='orders_actual_start_rebuild' "
+                    "LIMIT 1" + (" FOR UPDATE" if lock else ""),
+                    (case_no,),
+                )
+                generation = cursor.fetchone()
+                if generation and generation.get("actual_start_generation"):
+                    confirmed_override_dates = tuple(sorted({
+                        day for assignment in assignments for day in assignment.service_dates
+                    }))
         unavailable_staff_dates = tuple(sorted({
             (int(row["staff_id"]), row["occupancy_date"])
             for row in active_leave_rows
         }))
-        manual_work_staff_dates, manual_rest_staff_dates = ((), ()) if reset_service_date_adjustments else date_bound_manual_overrides(
+        manual_work_staff_dates, manual_rest_staff_dates = ((), ()) if reset_service_date_adjustments or selected_service_dates is not None else date_bound_manual_overrides(
             assignments,
             service_mode,
             tuple(item.holiday_date for item in holidays.holidays),
-            confirmed_dates,
+            confirmed_override_dates,
             new_date,
             horizon_end,
         )
-        dates = calculate_progressive_segment_service_dates(
+        dates = selected_service_dates if selected_service_dates is not None else calculate_progressive_segment_service_dates(
             new_date,
             assignments,
             service_mode,
@@ -396,20 +426,32 @@ class MySqlOrderActualStartRepository:
             manual_work_staff_dates,
             manual_rest_staff_dates,
         )
+        today = business_today or SystemBusinessClock().today()
         result_staff_dates = set()
+        staff_windows: dict[int, list[tuple[date, ...]]] = {}
         offset = 0
         for assignment in assignments:
             count = len(assignment.service_dates)
+            assignment_dates = dates[offset:offset + count]
             result_staff_dates.update(
-                (assignment.staff_id, day) for day in dates[offset:offset + count]
+                (assignment.staff_id, day) for day in assignment_dates
             )
+            if assignment_dates:
+                staff_windows.setdefault(assignment.staff_id, []).append(assignment_dates)
             offset += count
-        if any(
-            (int(row["resulting_staff_id"]), row["resulting_service_date"])
-            not in result_staff_dates
-            for row in active_leave_rows
-        ):
-            raise ValueError("actual_start_leave_outcome_conflict")
+        for row in active_leave_rows:
+            staff_id = int(row["staff_id"])
+            occupancy_date = row["occupancy_date"]
+            if is_unoccurred_future_defer(row, today):
+                in_window = any(
+                    window[0] <= occupancy_date <= window[-1]
+                    for window in staff_windows.get(staff_id, ())
+                )
+                if in_window and (staff_id, occupancy_date) in result_staff_dates:
+                    raise ValueError("actual_start_leave_outcome_conflict")
+                continue
+            if (int(row["resulting_staff_id"]), row["resulting_service_date"]) not in result_staff_dates:
+                raise ValueError("actual_start_leave_outcome_conflict")
         if dates[-1] > horizon_end:
             raise ValueError("actual_start_calendar_horizon_exceeded")
         calculation_version = fingerprint_payload({
@@ -589,6 +631,76 @@ class MySqlOrderActualStartRepository:
             cursor.execute(_RECEIPT_INSERT_SQL, _receipt_values(command))
             if cursor.rowcount != 1:
                 raise RuntimeError("actual_start_event_not_found")
+
+    def synchronize_accounting_after_actual_start(
+        self,
+        request,
+        preview,
+        receipt,
+        event_id: int,
+    ) -> None:
+        if not preview.scheduling.assignments:
+            return
+        status_value = (
+            receipt.lifecycle_status.value
+            if isinstance(receipt.lifecycle_status, OrderLifecycleStatus)
+            else str(receipt.lifecycle_status)
+        )
+        if status_value.startswith("歷史") or status_value in (
+            OrderLifecycleStatus.COMPLETED.value,
+            OrderLifecycleStatus.CANCELLED.value,
+            OrderLifecycleStatus.ESTABLISHED_UNSERVED.value,
+        ):
+            return
+        from infrastructure.mysql.automatic_client_accounting import synchronize_client_charges
+        from infrastructure.mysql.holiday_repricing import load_frozen_holiday_amounts
+        from infrastructure.mysql.order_terms_read_model import _enabled_holiday_dates, select_order
+        from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
+        from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
+
+        with self._connection.cursor() as cursor:
+            order = select_order(cursor, request.case_no, lock=True)
+            enabled_holidays = _enabled_holiday_dates(cursor, order, lock=True)
+            new_dates = {
+                day
+                for item in preview.scheduling.assignments
+                for day in item.service_dates
+            }
+            frozen = load_frozen_holiday_amounts(cursor, request.case_no, lock=True)
+            prior_holiday = False
+            if frozen is not None and enabled_holidays:
+                prior_holiday = any(day in enabled_holidays for day in new_dates)
+                if not prior_holiday:
+                    cursor.execute(
+                        "SELECT 1 FROM staff_schedule s JOIN scheduling_generations g ON g.id=s.generation_id "
+                        "WHERE g.case_no=%s AND s.is_work_day=1 AND s.is_double_pay=1 LIMIT 1 FOR UPDATE",
+                        (request.case_no,),
+                    )
+                    prior_holiday = cursor.fetchone() is not None
+            if frozen is not None and prior_holiday:
+                # 22A bilateral protection: preserve already-paid/reconciled amounts when holidays are involved.
+                return
+            synchronize_client_charges(
+                cursor,
+                request.case_no,
+                actor=request.actor,
+                key=IdempotencyKey(f"actual-start-finance:{request.idempotency_key.value}"),
+                correlation_id=request.correlation_id,
+                source_family="actual_start",
+                source_id=str(event_id),
+            )
+            cursor.execute(
+                "SELECT 1 FROM payroll_case_accounts WHERE case_no=%s FOR UPDATE",
+                (request.case_no,),
+            )
+            has_payroll_account = cursor.fetchone() is not None
+        if has_payroll_account:
+            PayrollRebuildWorkflow(MySqlPayrollRebuildRepository(self._connection), None).synchronize_in_unit_of_work(
+                request.case_no,
+                actor=request.actor,
+                key=IdempotencyKey(f"actual-start-payroll:{request.idempotency_key.value}"),
+                correlation_id=request.correlation_id,
+            )
 
 
 def _select_actual_start_order(cursor, case_no, for_update):

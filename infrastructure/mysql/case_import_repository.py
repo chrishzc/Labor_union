@@ -372,14 +372,33 @@ def _rate_policy(row):
     )
 
 
+def _client_write_pairs(candidate) -> list[tuple[str, object]]:
+    from domains.clients.profile import derive_citizen_district
+
+    pairs = [(item.name, item.value) for item in candidate.client_attributes]
+    names = {name for name, _ in pairs}
+    if "district" not in names:
+        by_name = dict(pairs)
+        pairs.append((
+            "district",
+            derive_citizen_district(
+                by_name.get("city"),
+                by_name.get("address"),
+                identity_status=by_name.get("identity_status"),
+            ),
+        ))
+    return pairs
+
+
 def _upsert_case_client(cursor, candidate):
     registration = candidate.provisional_registration
     if registration is None:
         return _insert_client(cursor, candidate)
-    assignments = ",".join(f"`{item.name}`=%s" for item in candidate.client_attributes)
+    pairs = _client_write_pairs(candidate)
+    assignments = ",".join(f"`{name}`=%s" for name, _ in pairs)
     cursor.execute(
         f"UPDATE clients SET {assignments} WHERE id=%s AND case_no IS NULL AND line_user_id=%s",
-        tuple(item.value for item in candidate.client_attributes) + (registration.client_id, registration.line_user_id),
+        tuple(value for _, value in pairs) + (registration.client_id, registration.line_user_id),
     )
     if int(cursor.rowcount) != 1:
         raise CaseImportStorageError("Provisional client changed.", retryable=False)
@@ -387,12 +406,12 @@ def _upsert_case_client(cursor, candidate):
 
 
 def _insert_client(cursor, candidate):
-    attributes = candidate.client_attributes
-    columns = ",".join(f"`{item.name}`" for item in attributes)
-    placeholders = ",".join("%s" for _ in attributes)
+    pairs = _client_write_pairs(candidate)
+    columns = ",".join(f"`{name}`" for name, _ in pairs)
+    placeholders = ",".join("%s" for _ in pairs)
     cursor.execute(
         f"INSERT INTO clients ({columns}) VALUES ({placeholders})",
-        tuple(item.value for item in attributes),
+        tuple(value for _, value in pairs),
     )
     client_id = int(cursor.lastrowid or 0)
     if client_id <= 0:

@@ -5,7 +5,7 @@ Description: 提供 Orders 服務完成的 typed Preview 與 canonical Apply API
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 from typing import Annotated
 
@@ -13,7 +13,8 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Path
 from pydantic import BaseModel, ConfigDict, Field
 from pymysql.err import OperationalError
 
-from api.dependencies.admin_auth import require_system_admin
+from api.dependencies.admin_auth import require_line_matching_override, require_system_admin
+from subsystems.access.authentication_session import has_required_capability
 from api.dependencies.order_auto_completion import (
     OrderAutoCompletionApplication,
     get_order_auto_completion_application,
@@ -24,6 +25,7 @@ from api.schemas.order_auto_completion import (
     OrderAutoCompletionStatusView,
     OrderAutoCompletionPreviewView,
     OrderAutoCompletionReceiptView,
+    CompletionDateSyncReceiptView,
 )
 from shared_kernel.clock import TAIPEI_TIME_ZONE
 from shared_kernel.errors import ErrorCategory, TypedError
@@ -34,6 +36,7 @@ from subsystems.orders.auto_completion_workflow import (
     AutoCompletionApplyRequest,
     AutoCompletionPreviewRequest,
     AutoCompletionWorkflowError,
+    CompletionDateSyncRequest,
 )
 
 router = APIRouter(prefix="/api/v1/orders", tags=["Order Service Completion"])
@@ -46,10 +49,12 @@ def query_order_auto_completion(
     principal: AdminPrincipal = Depends(require_system_admin),
     application: OrderAutoCompletionApplication = Depends(get_order_auto_completion_application),
 ):
-    del principal
     request = AutoCompletionPreviewRequest(case_no, datetime.now(TAIPEI_TIME_ZONE), CorrelationId(f'auto-completion-status:{case_no}'))
     try:
-        return BaseResponse(data=asdict(application.query(request)), message='成功取得自動完工狀態')
+        status = application.query(request)
+        if principal is None or not has_required_capability(principal, "line.matching.override"):
+            status = replace(status, completion_date_sync_available=False, completion_date_sync_fingerprint=None)
+        return BaseResponse(data=asdict(status), message='成功取得自動完工狀態')
     except AutoCompletionWorkflowError as error:
         raise _typed_http_error(error.error) from error
 
@@ -147,6 +152,31 @@ def apply_order_auto_completion(
     except ValueError as error:
         typed = TypedError(ErrorCategory.VALIDATION, str(error) or "auto_completion_validation_error", "服務完成請求未通過驗證。", request.correlation_id)
         raise _typed_http_error(typed) from error
+
+
+class CompletionDateSyncBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_order_version: int = Field(ge=0)
+    preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+@router.post("/{case_no}/service-completion/sync-date", response_model=BaseResponse[CompletionDateSyncReceiptView])
+def sync_order_completion_date(
+    body: CompletionDateSyncBody,
+    case_no: str = Path(..., min_length=1, max_length=50),
+    correlation_id: Annotated[str, Header(alias="X-Correlation-ID", min_length=1, max_length=191)] = "order-completion-date-sync",
+    principal: AdminPrincipal = Depends(require_line_matching_override),
+    application: OrderAutoCompletionApplication = Depends(get_order_auto_completion_application),
+):
+    request = CompletionDateSyncRequest(case_no, ExpectedVersion(body.expected_order_version), PreviewFingerprint(body.preview_fingerprint), ActorContext(str(principal.username or "").strip()), CorrelationId(correlation_id))
+    try:
+        receipt = application.sync_completion_date(request)
+        return BaseResponse(data=asdict(receipt), message="成功同步完工日期")
+    except AutoCompletionWorkflowError as error:
+        raise _typed_http_error(error.error) from error
+    except OperationalError as error:
+        raise _mysql_http_error(error, request.correlation_id) from error
 
 
 def _typed_http_error(error: TypedError) -> HTTPException:

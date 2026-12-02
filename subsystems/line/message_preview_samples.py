@@ -33,6 +33,7 @@ def group_operator_reply_sample_values(key):
 
 VALUES = {
     **asdict(CASE), "name": CASE.client_name, "planned_start_date": CASE.start_date,
+    "client_email": "customer@example.test",
     "staff_name": STAFF.name, "caregiver_name": STAFF.name, "service_date": "2026-11-03",
     "item_name": "健康檢查", "expiry_date": "2026-12-31",
     "url": "［公版服務申請連結；不建立實際連結］", "bind_url": "［公版身分綁定連結；不建立實際連結］",
@@ -212,10 +213,6 @@ HELPER_SAMPLE_KEYS = frozenset({
     "helper-schedule-unconfirmed",
     "helper-postponement-card",
     "helper-postponement-completed",
-    "helper-guidelines-card",
-    "helper-faq-ingredients",
-    "helper-faq-hours",
-    "helper-faq-subsidy",
 })
 
 
@@ -223,7 +220,6 @@ def _helper_sample_payload(key, field, case):
     from subsystems.line.service_start_messages import (
         HELPER_TEXT_DEFAULTS,
         confirm_start_date_card,
-        group_guidelines_card,
         group_helper_menu_card,
         mutual_postponement_card,
     )
@@ -245,9 +241,6 @@ def _helper_sample_payload(key, field, case):
             field("原本請假日", "leave_start_date", LEAVE.start_date),
             field("合意補班日", "leave_end_date", LEAVE.end_date),
         )
-    if key == "helper-guidelines-card":
-        field("發送方式", "delivery", "案件服務群組 Reply 回覆（0 Push 額度）")
-        return group_guidelines_card()
     if key in {"helper-confirm-start-completed", "helper-schedule-unconfirmed"}:
         case()
         field("服務開始日", "start_date", CASE.start_date)
@@ -256,7 +249,9 @@ def _helper_sample_payload(key, field, case):
         case()
         field("原本請假日", "leave_start_date", LEAVE.start_date)
         field("合意補班日", "leave_end_date", LEAVE.end_date)
-    else:
+    elif key == "helper-satisfaction-survey":
+        case()
+        field("Mail 帳號", "client_email", VALUES["client_email"])
         field("發送方式", "delivery", "案件服務群組 Reply 回覆（0 Push 額度）")
     return {"type": "text", "text": HELPER_TEXT_DEFAULTS[key]}
 

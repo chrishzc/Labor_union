@@ -148,6 +148,7 @@ class StaffPayoutPageView(BaseModel):
     year: int
     month: int
     items: list[StaffPayoutItemView]
+    unscheduled_items: list[StaffPayoutItemView] = Field(default_factory=list)
 
 
 class StaffLeaveRequestCreate(StaffLiffRequest):

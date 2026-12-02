@@ -366,6 +366,24 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
   const isRefundReturn = row.classification_type === 'client_refund_return';
   const isSubsidyReturn = row.classification_type === 'client_subsidy_return';
   const isStaff = ['staff_payout', 'staff_salary', 'staff_legacy_subsidy'].includes(row.classification_type);
+  if (isReceipt && row.status === 'pending' && row.disposition !== 'blocked' && row.service_end_receipt_case_no === data.case_no) {
+    return <section className="finance-case-subview" aria-label="案件銀行交易核對">
+      <header>
+        <h3>客戶繳款 · 核對交易</h3>
+      </header>
+      <FinanceImportCorrectionForm
+        key={`service-end:${row.row_identity}`}
+        rowIdentity={row.row_identity}
+        sourceLabel="永豐對帳單已驗證同案入款"
+        staff={[]}
+        initialCaseNo={data.case_no}
+        serviceEndCaseNo={data.case_no}
+        lockedObligations={[]}
+        onPosted={onPosted}
+        onBusyChange={reportBusy}
+      />
+    </section>;
+  }
   if (isSubsidyReturn && isDirectSubsidyArrangement(data)) {
     return <section className="bank-fact-card" aria-label="未能核對原因">
       <p>本案已確認政府直接退給客戶，工會無補助退款可核銷。</p>
@@ -719,10 +737,11 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
  const staffRemainingTotal=staffItems.reduce((sum,item)=>sum+(item.remaining_ntd??Math.max(0,item.expected_ntd-item.actual_ntd)),0);
  const isEstablishedUnserved=state.order?.order_status==='成立後未服務';
  const reportedCaseTotal = data?.case_total_ntd;
- const caseTotal = isEstablishedUnserved ? staffPayableTotal
+ const formalStaffPayable = staffItems.length ? staffPayableTotal : null;
+ const caseTotal = isEstablishedUnserved ? formalStaffPayable
   : reportedCaseTotal === undefined ? pricingTotal : reportedCaseTotal;
  const estimatedStaffAmount = state.pricing?.case_no === initialCase ? state.pricing.impact.staff_total_amount : null;
- const staffEstimate = data?.historical_stages ? null : isEstablishedUnserved ? staffPayableTotal : estimatedStaffAmount;
+ const staffEstimate = data?.historical_stages ? null : isEstablishedUnserved ? formalStaffPayable : estimatedStaffAmount;
 
  const refundItems = data?.client_items.filter(row => row.direction === 'payable').map(row => {
   const remaining = row.remaining_ntd == null ? null : BigInt(row.remaining_ntd);
@@ -811,7 +830,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
    pricing={state.pricing}
    multiBirthCount={multiBirthCount}
    customerAmountNtd={data.customer_amount_ntd ?? data.receivable_ntd}
-   staffAmountNtd={isEstablishedUnserved?staffPayableTotal:data.staff_receivable_ntd}
+   staffAmountNtd={isEstablishedUnserved ? formalStaffPayable : data.staff_receivable_ntd}
    caseTotalNtd={caseTotal}
    onOpenEdit={() => setParamsDrawerOpen(true)}
  />

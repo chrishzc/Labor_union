@@ -93,6 +93,29 @@ class AutoCompletionStatus:
     completion_instant: datetime | None
     state: Literal['awaiting_schedule', 'awaiting_service', 'waiting', 'due', 'blocked', 'completed', 'cancelled']
     blockers: tuple[str, ...]
+    completion_date_sync_available: bool = False
+    current_actual_end_date: str | None = None
+    formal_last_service_date: str | None = None
+    expected_order_version: int = 0
+    completion_date_sync_fingerprint: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CompletionDateSyncRequest:
+    case_no: str
+    expected_order_version: ExpectedVersion
+    preview_fingerprint: PreviewFingerprint
+    actor: ActorContext
+    correlation_id: CorrelationId
+
+
+@dataclass(frozen=True, slots=True)
+class CompletionDateSyncReceipt:
+    case_no: str
+    order_version: int
+    previous_actual_end_date: str | None
+    actual_end_date: str
+    changed: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +144,7 @@ class AutoCompletionWorkflowRepository(Protocol):
     def update_order(self, candidate: AutoCompletionCandidate) -> None: ...
     def append_outbox(self, request: AutoCompletionApplyRequest, candidate: AutoCompletionCandidate, lifecycle_event_id: int) -> None: ...
     def save_receipt(self, receipt: AutoCompletionReceipt) -> None: ...
+    def update_actual_end_date(self, case_no: str, expected_order_version: int, actual_end_date: str) -> None: ...
 
 
 class AutoCompletionWorkflowError(Exception):
@@ -170,7 +194,8 @@ class AutoCompleteOrderService:
                 state = 'waiting'
             else:
                 state = 'due'
-            return AutoCompletionStatus(request.case_no, status, completion_instant, state, blockers)
+            sync = _completion_date_sync_projection(request.case_no, envelope)
+            return AutoCompletionStatus(request.case_no, status, completion_instant, state, blockers, **sync)
         except AutoCompletionRepositoryNotFoundError as error:
             raise _error(request, ErrorCategory.NOT_FOUND, 'order_not_found', '找不到此訂單。') from error
         except AutoCompletionRepositoryConflictError as error:
@@ -181,6 +206,34 @@ class AutoCompleteOrderService:
                 request.case_no,
                 error,
             )
+            raise _error(request, ErrorCategory.DOMAIN_BLOCKED, 'auto_completion_authoritative_facts_invalid', '服務完成資料尚未齊備或不一致。', ('auto_complete.authoritative_facts_invalid',)) from error
+
+    def sync_completion_date(self, request: CompletionDateSyncRequest) -> CompletionDateSyncReceipt:
+        """Sync only Orders.actual_end_date to the formal schedule's last day."""
+        preview_request = AutoCompletionPreviewRequest(
+            request.case_no, datetime.now(TAIPEI_TIME_ZONE), request.correlation_id,
+        )
+        try:
+            with self._unit_of_work_factory() as unit_of_work:
+                envelope = self._repository.load_preview_facts(preview_request)
+                sync = _completion_date_sync_projection(request.case_no, envelope)
+                version = int(envelope['locked_order']['lifecycle_version'])
+                if sync['formal_last_service_date'] is not None and sync['current_actual_end_date'] == sync['formal_last_service_date']:
+                    return CompletionDateSyncReceipt(request.case_no, version, sync['current_actual_end_date'], sync['formal_last_service_date'], False)
+                if not sync['completion_date_sync_available']:
+                    raise _error(request, ErrorCategory.DOMAIN_BLOCKED, 'completion_date_sync_unavailable', '目前不適用同步完工日期。', ('auto_complete.completion_date_sync_unavailable',))
+                if version != request.expected_order_version.value or sync['completion_date_sync_fingerprint'] != request.preview_fingerprint.value:
+                    raise _error(request, ErrorCategory.CONFLICT, 'order_version_conflict', '訂單資料已更新，請重新預覽。')
+                self._repository.update_actual_end_date(request.case_no, version, sync['formal_last_service_date'])
+                unit_of_work.commit()
+                return CompletionDateSyncReceipt(request.case_no, version + 1, sync['current_actual_end_date'], sync['formal_last_service_date'], True)
+        except AutoCompletionWorkflowError:
+            raise
+        except AutoCompletionRepositoryNotFoundError as error:
+            raise _error(request, ErrorCategory.NOT_FOUND, 'order_not_found', '找不到此訂單。') from error
+        except AutoCompletionRepositoryConflictError as error:
+            raise _error(request, ErrorCategory.CONFLICT, 'order_version_conflict', '訂單資料已更新，請重新預覽。') from error
+        except (AutoCompletionRepositoryIntegrityError, ValueError, TypeError) as error:
             raise _error(request, ErrorCategory.DOMAIN_BLOCKED, 'auto_completion_authoritative_facts_invalid', '服務完成資料尚未齊備或不一致。', ('auto_complete.authoritative_facts_invalid',)) from error
 
     def apply(self, request: AutoCompletionApplyRequest) -> AutoCompletionReceipt:
@@ -253,6 +306,35 @@ class AutoCompleteOrderService:
 
     def _locked_facts(self, request):
         return self._repository.load_locked_facts(request)
+
+
+def _completion_date_sync_projection(case_no, envelope):
+    order = envelope['locked_order']
+    authoritative = envelope['authoritative_facts']
+    dates = tuple(authoritative.get('official_service_dates') or ())
+    formal_last = max(dates) if dates else None
+    current_end = authoritative.get('actual_end_date')
+    version = int(order['lifecycle_version'])
+    available = (
+        str(order['status']) == '服務中'
+        and formal_last is not None
+        and current_end is not None
+        and current_end != formal_last
+    )
+    fingerprint = fingerprint_payload({
+        'case_no': case_no,
+        'expected_order_version': version,
+        'current_actual_end_date': current_end,
+        'formal_last_service_date': formal_last,
+        'official_service_dates': dates,
+    }).value if available else None
+    return {
+        'completion_date_sync_available': available,
+        'current_actual_end_date': current_end,
+        'formal_last_service_date': formal_last,
+        'expected_order_version': version,
+        'completion_date_sync_fingerprint': fingerprint,
+    }
 
 
 def _candidate_or_block(request, facts, expected_order_version):

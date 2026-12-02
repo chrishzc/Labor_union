@@ -1038,6 +1038,7 @@ def _correction_preview_payload(preview):
                 "fee_ntd": candidate.service_end_receipt.fee_ntd,
                 "pending_refund_ntd": candidate.service_end_receipt.pending_refund_ntd,
                 "new_refund_ntd": candidate.service_end_receipt.new_refund_ntd,
+                "original_deposit_ntd": candidate.service_end_receipt.original_deposit_ntd,
             },
             "refund_summary": None if candidate.refund_preview is None else {
                 "transfer_fee_ntd": candidate.refund_preview.transfer_fee.amount,

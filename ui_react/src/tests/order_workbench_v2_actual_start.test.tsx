@@ -70,9 +70,9 @@ describe('Beta 實際開始日正式操作', () => {
     await act(async () => { finishPreview(preview('2026-09-01')); });
     expect(screen.getByText('實際開始：未確認 → 2026-09-02')).toBeInTheDocument();
     const calendar = within(screen.getByRole('group', { name: '服務日期月曆' }));
-    expect(calendar.getByRole('button', { name: '服務日期 2026-09-02', pressed: true })).toBeDisabled();
-    expect(calendar.getByRole('button', { name: '服務日期 2026-09-03', pressed: true })).toBeDisabled();
-    expect(calendar.getByRole('button', { name: '服務日期 2026-09-04', pressed: false })).toBeDisabled();
+    expect(calendar.getByRole('button', { name: '服務日期 2026-09-02', pressed: true })).toBeEnabled();
+    expect(calendar.getByRole('button', { name: '服務日期 2026-09-03', pressed: true })).toBeEnabled();
+    expect(calendar.getByRole('button', { name: '服務日期 2026-09-04', pressed: false })).toBeEnabled();
     expect(screen.queryByText(/2026-09-02、2026-09-03/)).not.toBeInTheDocument();
     expect(mocks.apply).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: '確認調整開始日與排班' }));
@@ -85,6 +85,42 @@ describe('Beta 實際開始日正式操作', () => {
     expect(mocks.query).toHaveBeenCalledTimes(2);
     expect(onObserved).toHaveBeenCalledTimes(1);
     expect(onObserved).toHaveBeenCalledWith('reschedule');
+  });
+
+  it('可把排滿的班移到下個月週六，重新預覽後才送出所選日期', async () => {
+    const initial = preview();
+    const dates = ['2026-09-02', '2026-10-03'];
+    const editedFingerprint = 'b'.repeat(64);
+    mocks.preview.mockResolvedValueOnce(initial).mockResolvedValueOnce({
+      ...initial, actual_end_date: dates[1], preview_fingerprint: editedFingerprint,
+      scheduling: { assignments: [{ ...initial.scheduling.assignments[0], service_dates: dates }] },
+    });
+    mocks.apply.mockImplementation(async () => {
+      commitFacts();
+      return { ...receipt(), preview_fingerprint: editedFingerprint };
+    });
+    render(<OrderActualStartPanel caseNo={CASE} />);
+    await open(); await save(false);
+    await screen.findByRole('button', { name: '服務日期 2026-09-03' });
+    fireEvent.click(screen.getByRole('button', { name: '下一個月' }));
+    const saturday = screen.getByRole('button', { name: '服務日期 2026-10-03' });
+    expect(saturday).toBeEnabled();
+    fireEvent.click(saturday);
+    expect(screen.getByRole('button', { name: '重新預覽調整後的排班' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '確認調整開始日與排班' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '上一個月' }));
+    fireEvent.click(screen.getByRole('button', { name: '服務日期 2026-09-03' }));
+    fireEvent.click(screen.getByRole('button', { name: '重新預覽調整後的排班' }));
+    await screen.findByText(/正式結束：2026-10-03/);
+    expect(mocks.preview).toHaveBeenLastCalledWith(CASE, {
+      new_actual_start_date: '2026-09-02', selected_service_dates: dates,
+    });
+    expect(mocks.apply).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '確認調整開始日與排班' }));
+    await screen.findByText('實際開始日已完成正式回讀：2026-09-02');
+    expect(mocks.apply).toHaveBeenCalledWith(CASE, expect.objectContaining({
+      selected_service_dates: dates, preview_fingerprint: editedFingerprint,
+    }), expect.anything());
   });
 
   it('service_data_locked 不能改日期或送出', async () => {

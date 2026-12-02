@@ -69,6 +69,7 @@ class CancellationWorkflowFacts:
     net_cash_received: MoneyNTD | None = None
     initial_client_payment_terms: ClientPaymentTermsRootFacts | None = None
     historical_unserved_evidence: HistoricalUnservedEvidence | None = None
+    original_deposit_is_formal_zero: bool = False
 
     def __post_init__(self) -> None:
         if len({item.case_no for item in (self.order, self.scheduling, self.client_finance, self.payroll, self.lifecycle) if item is not None}) != 1:
@@ -105,6 +106,7 @@ class OrderCancellationPreview:
     existing_cancellation_control_event_id: int | None = None
     scheduling_generation: int | None = None
     standalone_assignment_ids: tuple[int, ...] = ()
+    original_deposit_is_formal_zero: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -503,7 +505,13 @@ def _preview(facts, candidate, finance, payroll, lifecycle, initial_terms, histo
             initial_terms.policy_version, initial_terms.client_hourly_rate.amount, initial_terms.deposit_service_days,
             initial_terms.deposit_due_date.isoformat(), initial_terms.first_payment_due_date.isoformat(),
         ]
-    return OrderCancellationPreview(candidate, finance, payroll, lifecycle, facts.order.order_version, facts.scheduling.aggregate_version, facts.client_finance.account_version if facts.client_finance else None, facts.payroll.payroll_version if facts.payroll else None, fingerprint_payload(payload), initial_terms, historical_correction, classification_only, existing_control_id, facts.scheduling.generation_number, assignment_ids)
+    proven_zero = (
+        lifecycle.after_status is OrderLifecycleStatus.ESTABLISHED_UNSERVED
+        and not historical_correction and facts.original_deposit_is_formal_zero
+    )
+    if proven_zero:
+        payload["original_deposit_is_formal_zero"] = True
+    return OrderCancellationPreview(candidate, finance, payroll, lifecycle, facts.order.order_version, facts.scheduling.aggregate_version, facts.client_finance.account_version if facts.client_finance else None, facts.payroll.payroll_version if facts.payroll else None, fingerprint_payload(payload), initial_terms, historical_correction, classification_only, existing_control_id, facts.scheduling.generation_number, assignment_ids, proven_zero)
 
 
 def _scheduling_command(request, preview, command_fingerprint):

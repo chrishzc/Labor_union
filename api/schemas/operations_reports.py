@@ -89,6 +89,7 @@ class WeeklyOperationsSubsidyRowView(GovernmentSubsidyReportRowView):
     claim_period_label: str
     reconciliation_status: str
     notes: str
+    district: str | None = None
 
     @model_validator(mode="after")
     def validate_subsidy_volume(self) -> "WeeklyOperationsSubsidyRowView":
