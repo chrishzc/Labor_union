@@ -31,12 +31,19 @@ def test_staff_order_page_loads_assigned_orders_before_optional_filtering() -> N
     assert 'async function loadOrders(keyword = "")' in source
     assert "await loadOrders();" in source
     assert "請先輸入案件編號或客戶姓名" not in source
+    assert 'data-filter="open"' in source
+    assert 'data-filter="closed"' in source
+    assert 'aria-expanded", "false"' in source
+    assert "detailsContainer.hidden = true;" in source
+    assert "點擊查看訂單資訊" in source
+    assert "buildOrderDetailsGrid(item)" in source
 
 
 def test_staff_order_search_allows_unfiltered_assigned_order_query() -> None:
     request = StaffOrderSearchRequest(flow_id="flow-1")
 
     assert request.keyword == ""
+    assert request.closure_filter == "all"
 
 
 _ORDERS_PATH = "/api/v1/line/staff-self-service/orders"
@@ -135,8 +142,16 @@ def staff_order_fixture(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[TestC
             yield client, db
 
 
-def _visible_cases(client: TestClient, subject: str, keyword: str = "") -> list[str]:
-    response = client.post(_ORDERS_PATH, json={"line_id_token": subject, "keyword": keyword})
+def _visible_cases(
+    client: TestClient,
+    subject: str,
+    keyword: str = "",
+    closure_filter: str = "all",
+) -> list[str]:
+    response = client.post(
+        _ORDERS_PATH,
+        json={"line_id_token": subject, "keyword": keyword, "closure_filter": closure_filter},
+    )
     assert response.status_code == 200, response.text
     return [item["case_no"] for item in response.json()["data"]["items"]]
 
@@ -146,12 +161,15 @@ def test_staff_order_api_lists_own_accepted_pre_first_schedule_and_completed_cas
 ) -> None:
     client, _ = staff_order_fixture
     assert _visible_cases(client, "U-fixture-own") == ["115000004", "A115101", "115000003"]
+    assert _visible_cases(client, "U-fixture-own", closure_filter="open") == ["115000004", "A115101"]
+    assert _visible_cases(client, "U-fixture-own", closure_filter="closed") == ["115000003"]
     assert _visible_cases(client, "U-fixture-own", "A115101") == ["A115101"]
     assert _visible_cases(client, "U-fixture-own", "非市民測試") == ["A115101"]
     assert _visible_cases(client, "U-fixture-own", "A115102") == []
     assert _visible_cases(client, "U-fixture-other") == ["A115102"]
     assert _visible_cases(client, "U-fixture-other", "A115101") == []
     assert client.post(_ORDERS_PATH, json={"line_id_token": "U-fixture-unbound"}).status_code == 403
+    assert client.post(_ORDERS_PATH, json={"line_id_token": "U-fixture-own", "closure_filter": "invalid"}).status_code == 422
 
 
 @pytest.mark.parametrize(

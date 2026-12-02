@@ -51,6 +51,7 @@ class StaffAvailabilityLiffPage(BaseModel):
 
 class StaffOrderSearchRequest(StaffLiffRequest):
     keyword: str = Field(default="", max_length=100)
+    closure_filter: Literal["all", "open", "closed"] = "all"
 
 
 class StaffOrderView(BaseModel):

@@ -20,24 +20,34 @@
     button.secondary { background: #54443b; }
     .message { margin-top: 16px; padding: 14px 18px; border-radius: 12px; background: #f2ede9; color: #241c18; font-size: 16px; line-height: 1.6; }
     .error { background: #fee2e2; color: #b91c1c; }
-    .order { background: #fff; border: 2px solid #ded2c9; border-radius: 16px; padding: 20px; margin-top: 18px; box-shadow: 0 3px 10px rgba(0,0,0,0.05); }
-    .order h2 { margin: 0 0 14px; font-size: 24px; font-weight: 800; color: #973b17; border-bottom: 1.5px solid #f2e6dc; padding-bottom: 10px; }
+    .order { background: #fff; border: 2px solid #ded2c9; border-radius: 16px; padding: 16px 20px; margin-top: 16px; box-shadow: 0 3px 10px rgba(0,0,0,0.05); }
+    .tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 16px; }
+    .tab-btn { margin-top: 0; background: #f2ede9; color: #54443b; border: 2px solid #ded2c9; font-size: 18px; min-height: 54px; }
+    .tab-btn[aria-pressed="true"] { background: #973b17; color: #fff; border-color: #973b17; }
+    .order-toggle { width: 100%; text-align: left; background: transparent; color: #241c18; margin: 0; padding: 4px 0; border-radius: 10px; min-height: 56px; display: flex; flex-direction: column; gap: 6px; }
+    .order-toggle:active { background: #fcebdd; }
+    .order-title { font-size: 22px; font-weight: 800; color: #973b17; line-height: 1.35; }
+    .order-meta { font-size: 16px; font-weight: 600; color: #54443b; line-height: 1.45; }
+    .order-hint { display: inline-block; align-self: flex-start; margin-top: 2px; padding: 4px 12px; border-radius: 999px; background: #fcebdd; color: #8c320e; font-size: 15px; font-weight: 800; }
+    .order-details { margin-top: 14px; border-top: 1.5px solid #f2e6dc; padding-top: 10px; }
     .grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
     .item { border-bottom: 1px solid #f2ede9; padding: 10px 0; font-size: 17px; }
     .item b { display: block; color: #54443b; font-size: 15px; margin-bottom: 4px; font-weight: 700; }
-    details { margin-top: 14px; }
-    summary { cursor: pointer; font-weight: 800; color: #973b17; font-size: 17px; }
     @media (min-width: 640px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   </style>
 </head>
 <body>
 <main>
   <h1>訂單查詢</h1>
-  <p>查看已配對的訂單，可用案件編號或客戶姓名篩選。</p>
+  <p>查看已配對的訂單，可切換未結案或已結案訂單，點擊訂單大綱即可展開或收起詳細資料。</p>
   <section class="panel">
     <label for="keyword">篩選案件編號或客戶姓名（選填）</label>
     <input id="keyword" autocomplete="off" placeholder="例如：115000035 或 王小美">
     <button id="searchBtn" disabled>篩選訂單</button>
+    <div class="tabs" role="group" aria-label="訂單結案分類">
+      <button id="tabOpen" class="tab-btn" type="button" data-filter="open" aria-pressed="true" disabled>未結案訂單</button>
+      <button id="tabClosed" class="tab-btn" type="button" data-filter="closed" aria-pressed="false" disabled>已結案訂單</button>
+    </div>
     <div id="status" class="message" style="display:none;"></div>
     <button id="reauthenticate" class="secondary" type="button" hidden>重新登入 LINE</button>
   </section>
@@ -47,6 +57,7 @@
 let lineIdToken = "";
 let flowId = "";
 let identityReady = false;
+let currentClosureFilter = "open";
 
 function loadLiffSdk() {
   if (typeof liff !== "undefined") return Promise.resolve(liff);
@@ -111,41 +122,88 @@ function appendOrderField(root, label, value) {
   root.appendChild(row);
 }
 
+function formatOrderDateSummary(item) {
+  if (item.start_date && item.end_date) return `${item.start_date} 至 ${item.end_date}`;
+  if (item.start_date) return `${item.start_date} 起`;
+  if (item.service_start_date) return `預計 ${item.service_start_date}`;
+  return "尚未排定日期";
+}
+
+function buildOrderDetailsGrid(item) {
+  const rows = [
+    ["案件編號", item.case_no],
+    ["客戶姓名", item.client_name],
+    ["客戶電話", item.client_phone],
+    ["服務地址", `${valueText(item.city)} ${valueText(item.address)}`],
+    ["案件狀態", item.order_status],
+    ["服務期間", `${valueText(item.start_date)} 至 ${valueText(item.end_date)}`],
+    ["服務天數", item.service_days],
+    ["每日時數", item.service_hours_per_day],
+    ["預產期/預計月份", item.due_month],
+    ["預計服務日期", item.service_start_date],
+    ["服務時間", item.service_time],
+    ["居住型態", item.residence_type],
+    ["生產方式", item.delivery_type],
+    ["服務方式", item.service_type],
+    ["胎數", item.multi_birth_count],
+    ["其他事項", item.notes],
+  ];
+  const grid = document.createElement("div");
+  grid.className = "grid";
+  rows.forEach(([label, value]) => appendOrderField(grid, label, value));
+  return grid;
+}
+
 function renderResults(items) {
   const root = document.getElementById("results");
   root.replaceChildren();
+  const filterLabel = currentClosureFilter === "closed" ? "已結案" : "未結案";
   if (!items.length) {
-    showStatus("找不到你可以看的案件。請核對案件編號或客戶姓名；如果還是找不到，請問工會。", true);
+    showStatus(`目前沒有${filterLabel}的符合訂單。若想查看其他案件，請切換上方分類或核對案件編號、客戶姓名。`, true);
     return;
   }
-  showStatus(`共找到 ${items.length} 筆訂單。請在下方查看案件資料。`);
+  showStatus(`共找到 ${items.length} 筆${filterLabel}訂單。請點擊訂單大綱展開或收起詳細資料。`);
   for (const item of items) {
-    const rows = [
-      ["案件編號", item.case_no],
-      ["客戶姓名", item.client_name],
-      ["客戶電話", item.client_phone],
-      ["服務地址", `${valueText(item.city)} ${valueText(item.address)}`],
-      ["案件狀態", item.order_status],
-      ["服務期間", `${valueText(item.start_date)} 至 ${valueText(item.end_date)}`],
-      ["服務天數", item.service_days],
-      ["每日時數", item.service_hours_per_day],
-      ["預產期/預計月份", item.due_month],
-      ["預計服務日期", item.service_start_date],
-      ["服務時間", item.service_time],
-      ["居住型態", item.residence_type],
-      ["生產方式", item.delivery_type],
-      ["服務方式", item.service_type],
-      ["胎數", item.multi_birth_count],
-      ["其他事項", item.notes],
-    ];
     const card = document.createElement("article");
     card.className = "order";
-    const heading = document.createElement("h2");
-    heading.textContent = `${valueText(item.client_name)}｜${valueText(item.case_no)}`;
-    const grid = document.createElement("div");
-    grid.className = "grid";
-    rows.forEach(([label, value]) => appendOrderField(grid, label, value));
-    card.append(heading, grid);
+
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "order-toggle";
+    toggle.setAttribute("aria-expanded", "false");
+
+    const title = document.createElement("span");
+    title.className = "order-title";
+    title.textContent = `${valueText(item.client_name)}｜${valueText(item.case_no)}`;
+
+    const meta = document.createElement("span");
+    meta.className = "order-meta";
+    meta.textContent = `服務日期：${formatOrderDateSummary(item)}｜狀態：${valueText(item.order_status)}`;
+
+    const hint = document.createElement("span");
+    hint.className = "order-hint";
+    hint.textContent = "點擊查看訂單資訊 ▼";
+
+    toggle.append(title, meta, hint);
+
+    const detailsContainer = document.createElement("div");
+    detailsContainer.className = "order-details";
+    detailsContainer.hidden = true;
+    let detailsRendered = false;
+
+    toggle.addEventListener("click", () => {
+      const expanded = toggle.getAttribute("aria-expanded") === "true";
+      if (!expanded && !detailsRendered) {
+        detailsContainer.appendChild(buildOrderDetailsGrid(item));
+        detailsRendered = true;
+      }
+      const nextExpanded = !expanded;
+      toggle.setAttribute("aria-expanded", String(nextExpanded));
+      detailsContainer.hidden = !nextExpanded;
+      hint.textContent = nextExpanded ? "點擊收起訂單資訊 ▲" : "點擊查看訂單資訊 ▼";
+    });
+
+    card.append(toggle, detailsContainer);
     root.appendChild(card);
   }
 }
@@ -186,6 +244,8 @@ async function init() {
     identityReady = Boolean(lineIdToken || flowId);
     searchButton.disabled = !identityReady;
     searchButton.textContent = "篩選訂單";
+    document.getElementById("tabOpen").disabled = !identityReady;
+    document.getElementById("tabClosed").disabled = !identityReady;
     if (identityReady) await loadOrders();
   }
 }
@@ -200,7 +260,12 @@ async function loadOrders(keyword = "") {
     const response = await fetch("/api/v1/line/staff-self-service/orders", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ keyword, flow_id: flowId, line_id_token: lineIdToken })
+      body: JSON.stringify({
+        keyword,
+        closure_filter: currentClosureFilter,
+        flow_id: flowId,
+        line_id_token: lineIdToken,
+      })
     });
     const data = await response.json();
     if (!response.ok || !data.success) {
@@ -214,6 +279,19 @@ async function loadOrders(keyword = "") {
     document.getElementById("results").replaceChildren();
     showStatus("無法讀取查詢結果。請再按一次「篩選訂單」。若仍無法查看，請聯絡工會。", true);
   }
+}
+
+for (const tab of document.querySelectorAll(".tab-btn")) {
+  tab.addEventListener("click", async () => {
+    const nextFilter = tab.dataset.filter;
+    if (!nextFilter || nextFilter === currentClosureFilter) return;
+    currentClosureFilter = nextFilter;
+    for (const button of document.querySelectorAll(".tab-btn")) {
+      button.setAttribute("aria-pressed", String(button.dataset.filter === currentClosureFilter));
+    }
+    const keyword = document.getElementById("keyword").value.trim();
+    await loadOrders(keyword);
+  });
 }
 
 document.getElementById("searchBtn").addEventListener("click", async () => {

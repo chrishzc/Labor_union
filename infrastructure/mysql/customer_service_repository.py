@@ -331,10 +331,19 @@ class MySqlCustomerServiceRepository:
             cursor.execute(_STAFF_SUBJECT_SQL, (line_user_id,))
             return cursor.fetchone()
 
-    def staff_orders(self, staff_id: int, keyword: str) -> list[dict[str, Any]]:
+    def staff_orders(self, staff_id: int, keyword: str, closure_filter: str = "all") -> list[dict[str, Any]]:
         pattern = f"%{keyword}%"
+        if closure_filter == "all":
+            status_clause = ""
+        elif closure_filter == "open":
+            status_clause = " AND (o.status IS NULL OR o.status IN " + _OPEN_ORDER_STATUSES_SQL + ")"
+        elif closure_filter == "closed":
+            status_clause = " AND o.status IN " + _CLOSED_ORDER_STATUSES_SQL
+        else:
+            raise ValueError(f"unsupported closure_filter: {closure_filter}")
+        sql = _STAFF_ORDER_SQL.format(status_clause=status_clause)
         with self._connection.cursor() as cursor:
-            cursor.execute(_STAFF_ORDER_SQL, (staff_id, staff_id, pattern, pattern))
+            cursor.execute(sql, (staff_id, staff_id, pattern, pattern))
             return list(cursor.fetchall() or ())
 
     def _ticket_for_event(self, event_key: str) -> CustomerServiceTicket | None:
@@ -486,6 +495,9 @@ _STAFF_SUBJECT_SQL = (
     "WHERE b.line_user_id=%s AND b.subject_type='staff' AND b.binding_status='bound' "
     "LIMIT 1"
 )
+_OPEN_ORDER_STATUSES_SQL = "('待補件','洽談中','訂單成立','服務中','歷史訂單－服務中')"
+_CLOSED_ORDER_STATUSES_SQL = "('訂單完成','訂單取消','成立後未服務','歷史訂單－未服務','歷史訂單－服務完成','歷史訂單－帳務完成')"
+
 _STAFF_ORDER_SQL = (
     "WITH visible_cases AS ("
     "SELECT a.case_no FROM case_staff_assignments a "
@@ -506,7 +518,7 @@ _STAFF_ORDER_SQL = (
     + BIRTH_COUNT_SQL + " AS multi_birth_count,c.notes "
     "FROM visible_cases v JOIN orders o ON o.case_no=v.case_no JOIN clients c ON c.id=o.client_id"
     + BIRTH_COUNT_JOINS
-    + "WHERE (o.case_no LIKE %s OR c.name LIKE %s) ORDER BY o.start_date DESC,o.case_no DESC LIMIT 20"
+    + "WHERE (o.case_no LIKE %s OR c.name LIKE %s){status_clause} ORDER BY o.start_date DESC,o.case_no DESC LIMIT 20"
 )
 
 

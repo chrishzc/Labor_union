@@ -75,7 +75,11 @@ def order_search(payload: StaffOrderSearchRequest):
     line_user_id = _verified_line_user_id(payload)
     with open_line_unit_of_work() as unit_of_work:
         staff = _required_staff(unit_of_work.customer_service.staff_subject(line_user_id.value))
-        items = unit_of_work.customer_service.staff_orders(int(staff["staff_id"]), payload.keyword.strip())
+        items = unit_of_work.customer_service.staff_orders(
+            int(staff["staff_id"]),
+            payload.keyword.strip(),
+            closure_filter=payload.closure_filter,
+        )
     return BaseResponse(data={"staff_id": int(staff["staff_id"]), "staff_name": staff["staff_name"], "items": items})
 
 
