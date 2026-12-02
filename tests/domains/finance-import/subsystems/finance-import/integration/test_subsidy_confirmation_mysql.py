@@ -139,6 +139,23 @@ def bank_workbook(c, tmp_path, transactions):
     return result
 
 
+def sinopac_staff_workbook(c, tmp_path, case, name, *, account='123456789012', cash=17985, transaction_date=date(2026, 10, 15),
+                           balance=90000, reference=None):
+    from api.dependencies.finance_import import get_finance_import_ingestion_service
+    from subsystems.client_finance.virtual_account_resolution import build_client_virtual_account
+
+    path = tmp_path / (uuid4().hex + '.xlsx')
+    headers = ['帳號', '交易日', '計息日', '入帳日', '摘要', '幣別', '支出', '存入', '餘額', '銷帳編號', '交易參考編號', '', '更正註記', '存摺備註']
+    day = transaction_date.strftime('%Y/%m/%d')
+    row = [account, f'{day} 09:00:00', day, day, '轉帳', 'TWD', cash, None, balance, '', reference or account,
+           'synthetic', None, f'{name} 薪資 HC{build_client_virtual_account(case)[-6:]}']
+    pd.DataFrame([headers, row]).to_excel(path, sheet_name='來源', index=False, header=False)
+    result = get_finance_import_ingestion_service()(
+        str(path), IdempotencyKey('ingest:' + uuid4().hex), ActorContext('synthetic'))
+    c.rollback()
+    return result
+
+
 def snapshot(c, case):
     with c.cursor() as q:
         result={}
@@ -843,6 +860,147 @@ def test_manual_confirmation_previews_and_establishes_without_payment(connection
     assert after['client_obligation_events']==before['client_obligation_events']+int(scheme=='advance')
     assert after['installments']==before['installments']+(2 if scheme=='split' else 0)
     assert after['client_ledger_entries']==before['client_ledger_entries']
+
+
+def _confirmed_split_case(connection):
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+
+    case, name, identity = seed(connection, False, 'split')
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT staff_id FROM orders WHERE case_no=%s', (case,))
+        staff_id = cursor.fetchone()['staff_id']
+        account = f"8{staff_id:011d}"
+        cursor.execute(
+            "INSERT INTO staff_bank_accounts(staff_id,bank_code,branch_code,account_no,is_primary) "
+            "VALUES(%s,'807','0011',%s,1)",
+            (staff_id, account),
+        )
+    workspace = build_accounting_workspace(connection)
+    preview = workspace.preview_subsidy_plan(case, 'split', 0)
+    assert preview.blocker is None
+    workspace.save_subsidy_plan(case, 'split', 0, 'split-fixture:' + uuid4().hex, 'synthetic', preview.fingerprint.value)
+    connection.commit()
+    return case, name, identity, staff_id, account
+
+
+def _staff_payout_state(connection, case):
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT COUNT(DISTINCT event.id) events,COALESCE(SUM(link.allocated_amount_ntd),0) allocated "
+            "FROM staff_payout_events event "
+            "JOIN staff_payout_obligation_links link ON link.payout_event_id=event.id "
+            "JOIN staff_obligations obligation ON obligation.obligation_identity=link.obligation_identity "
+            "WHERE obligation.case_no=%s",
+            (case,),
+        )
+        return cursor.fetchone()
+
+
+def test_reconciled_subsidy_payout_and_receipt_in_both_orders_confirmed_split_banks_clear_only_their_segments(connection, tmp_path):
+    from domains.finance_import.planning import (
+        CanonicalFinanceImportRow, FinanceClassificationType, FinanceImportDisposition,
+        STAFF_FUNDING_SEGMENT_CLIENT_EVIDENCE, STAFF_FUNDING_SEGMENT_SUBSIDY_EVIDENCE,
+        outgoing_payment_overlap_key,
+    )
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+    from infrastructure.mysql.finance_import_owning_domain_composite import _resolve_staff_payout
+    from shared_kernel.fingerprints import PreviewFingerprint
+    from shared_kernel.money import MoneyNTD
+    from subsystems.finance_import.import_workflow import PendingReconciliationRequest
+
+    case, name, identity, staff_id, account = _confirmed_split_case(connection)
+    before = snapshot(connection, case)
+    assert before['installments'] == 2 and before['finance_case_subsidy_plan_events'] == 1
+    sinopac = sinopac_staff_workbook(connection, tmp_path, case, name, account=account)
+    assert sinopac.canonical_created_count == 1
+    taishin_batch = bank_source(connection, tmp_path, case, name, 'split')
+    app = application(connection)
+    correlation = CorrelationId('confirmed-split-rematch')
+
+    sinopac_plan = app.preview_batch(sinopac.batch_identity, correlation, automatic=True)
+    assert len(sinopac_plan.dispatchable_rows) == 1, [row.pending_reason for row in sinopac_plan.rows]
+    sinopac_row = sinopac_plan.dispatchable_rows[0]
+    assert sinopac_row.target_identities == (identity,)
+    assert STAFF_FUNDING_SEGMENT_CLIENT_EVIDENCE in sinopac_row.evidence
+    assert outgoing_payment_overlap_key(sinopac_row, identity)[2] == 'client'
+
+    taishin_plan = app.preview_batch(taishin_batch, correlation, automatic=True)
+    assert len(taishin_plan.dispatchable_rows) == 1, [row.pending_reason for row in taishin_plan.rows]
+    taishin_row = taishin_plan.dispatchable_rows[0]
+    assert taishin_row.target_identities == (identity,)
+    assert taishin_row.subsidy_preflight.existing_confirmed_payable
+    assert STAFF_FUNDING_SEGMENT_SUBSIDY_EVIDENCE in taishin_row.evidence
+    assert outgoing_payment_overlap_key(taishin_row, identity)[2] == 'subsidy'
+
+    no_preflight = _resolve_staff_payout(connection, CanonicalFinanceImportRow(
+        taishin_row.row_identity, 0, MoneyNTD(11970), FinanceClassificationType.STAFF_PAYOUT,
+        FinanceImportDisposition.BUSINESS_PENDING, PreviewFingerprint('e' * 64),
+        target_identities=(f'staff:{staff_id}',),
+    ))
+    assert no_preflight.disposition is FinanceImportDisposition.CREATE
+    assert no_preflight.subsidy_preflight is None
+    assert STAFF_FUNDING_SEGMENT_SUBSIDY_EVIDENCE in no_preflight.evidence
+    assert outgoing_payment_overlap_key(no_preflight, identity)[2] == 'subsidy'
+    assert snapshot(connection, case) == before
+    assert _staff_payout_state(connection, case) == {'events': 0, 'allocated': 0}
+
+    receipt = app.reconcile_pending(PendingReconciliationRequest(
+        IdempotencyKey('confirmed-split-rematch:' + uuid4().hex), ActorContext('synthetic'), correlation))
+    assert receipt.reconciled_count >= 2
+    workspace = build_accounting_workspace(connection).query(case)
+    staff_item, = workspace.staff_items
+    assert staff_item.settled and staff_item.remaining_ntd == 0
+    assert {portion.funding_kind: portion.remaining_ntd for portion in staff_item.funding_portions} == {
+        'client': 0, 'subsidy': 0,
+    }
+    payouts = sorted(
+        (item.bank_amount_ntd, item.transfer_fee_ntd)
+        for item in workspace.transactions if item.kind == 'payout'
+    )
+    assert payouts == [(11970, 30), (17985, 15)]
+    assert _staff_payout_state(connection, case) == {'events': 2, 'allocated': 30000}
+    after = snapshot(connection, case)
+    assert after['installments'] == before['installments']
+    assert after['finance_case_subsidy_plan_events'] == before['finance_case_subsidy_plan_events']
+
+    duplicate = sinopac_staff_workbook(connection, tmp_path, case, name, account=account)
+    assert duplicate.canonical_created_count == 0 and duplicate.duplicate_occurrence_count == 1
+    app.reconcile_pending(PendingReconciliationRequest(
+        IdempotencyKey('confirmed-split-rematch-again:' + uuid4().hex), ActorContext('synthetic'), correlation))
+    assert snapshot(connection, case) == after
+    assert _staff_payout_state(connection, case) == {'events': 2, 'allocated': 30000}
+
+
+def test_staff_subsidy_suffix_with_wrong_month_requires_manual_reconciliation_confirmed_split_contested_segment_stays_unwritten(connection, tmp_path):
+    from subsystems.client_finance.virtual_account_resolution import build_client_virtual_account
+    from subsystems.finance_import.import_workflow import PendingReconciliationRequest
+
+    case, name, _, _, account = _confirmed_split_case(connection)
+    before = snapshot(connection, case)
+    app = application(connection)
+    correlation = CorrelationId('confirmed-split-negative-rematch')
+
+    wrong_month = bank_source(
+        connection, tmp_path, case, name, 'split', transaction_date=date(2026, 12, 15),
+        memo_override=name + ' HC' + build_client_virtual_account(case)[-6:],
+    )
+    wrong_plan = app.preview_batch(wrong_month, correlation, automatic=True)
+    assert not wrong_plan.dispatchable_rows
+    assert wrong_plan.rows[0].pending_reason == 'outgoing_staff_payout_month_no_match'
+
+    first = sinopac_staff_workbook(connection, tmp_path, case, name, account=account)
+    second = sinopac_staff_workbook(
+        connection, tmp_path, case, name, account=account, balance=89985, reference=account + ' 合成')
+    assert first.canonical_created_count == second.canonical_created_count == 1
+    for batch in (first.batch_identity, second.batch_identity):
+        plan = app.preview_batch(batch, correlation, automatic=True)
+        assert len(plan.dispatchable_rows) == 1, [row.pending_reason for row in plan.rows]
+    assert snapshot(connection, case) == before
+
+    app.reconcile_pending(PendingReconciliationRequest(
+        IdempotencyKey('confirmed-split-negative-rematch:' + uuid4().hex), ActorContext('synthetic'), correlation))
+    assert snapshot(connection, case) == before
+    assert _staff_payout_state(connection, case) == {'events': 0, 'allocated': 0}
 
 
 @pytest.mark.parametrize('historical',[False,True])

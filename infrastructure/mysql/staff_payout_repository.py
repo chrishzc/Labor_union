@@ -411,9 +411,9 @@ class MySqlStaffPayoutRepository:
                         raise ValueError('staff_installment_funding_unconfirmed')
                     continue
                 formats = {source['format_id'] for source in bank_rows}
-                if len(formats) != 1 or not formats <= {'sinopac', 'taishin'}:
+                if len(formats) != 1 or not formats <= (_SINOPAC_PAYOUT_FORMATS | {'taishin'}):
                     raise ValueError('staff_installment_funding_ambiguous')
-                funding = 'client' if 'sinopac' in formats else 'subsidy'
+                funding = 'client' if formats <= _SINOPAC_PAYOUT_FORMATS else 'subsidy'
                 from domains.staff_payables.reconciliation import project_staff_payable
                 payable = next(item for item in obligations if item.obligation_identity == row['obligation_identity'])
                 portions = query_staff_funding_portions(cursor, row['obligation_identity'], lock=lock,
@@ -459,8 +459,13 @@ class MySqlStaffPayoutRepository:
         from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace, MySqlAccountingWorkspaceState
         from infrastructure.mysql.payroll_installments import query_subsidy_completion_date
         from subsystems.staff_payables.payout_reconciliation import StaffSubsidySplit
-        if len(obligation_rows) != 1 or len(bank_rows) != 1 or bank_rows[0]['format_id'] not in {'sinopac','taishin'}:
+        if len(obligation_rows) != 1 or len(bank_rows) != 1:
             raise ValueError('staff_subsidy_split_selection_invalid')
+        if bank_rows[0]['format_id'] not in {'sinopac', 'taishin'} and not (
+            bank_rows[0]['format_id'] in _SINOPAC_PAYOUT_FORMATS
+            and obligation_rows[0].get('requires_funding_split')
+        ):
+            raise ValueError('staff_subsidy_split_bank_source_unconfirmed')
         root, payable = obligation_rows[0], obligations[0]
         case_no = root['case_no']
         plan = MySqlAccountingWorkspaceState(self._connection).subsidy_plan(case_no)
@@ -478,7 +483,7 @@ class MySqlStaffPayoutRepository:
         valid_subsidy = 0 <= subsidy <= total if bank_rows[0]['format_id'] == 'taishin' else 0 <= subsidy < total
         if total != payable.amount_due.amount or not valid_subsidy or case.scheme_conflict:
             raise ValueError('staff_subsidy_split_amount_conflict')
-        if bank_rows[0]['format_id'] == 'sinopac' and ((case.customer_amount_ntd is not None and case.customer_amount_ntd != total - subsidy)
+        if bank_rows[0]['format_id'] in _SINOPAC_PAYOUT_FORMATS and ((case.customer_amount_ntd is not None and case.customer_amount_ntd != total - subsidy)
                 or (case.customer_paid_ntd is not None and case.customer_paid_ntd > total - subsidy)):
             raise ValueError('staff_subsidy_split_amount_conflict')
         cursor.execute("SELECT 1 FROM client_obligations WHERE case_no=%s AND obligation_type='subsidy_return' AND status<>'cancelled' AND amount_due_ntd>0 LIMIT 1", (case_no,))
@@ -1472,7 +1477,7 @@ def project_staff_funding_settlements(rows):
     paid = {'client': 0, 'subsidy': 0}
     unconfirmed = False
     for row in rows:
-        kind = {'sinopac': 'client', 'taishin': 'subsidy'}.get(row['format_id'])
+        kind = 'client' if row['format_id'] in _SINOPAC_PAYOUT_FORMATS else {'taishin': 'subsidy'}.get(row['format_id'])
         if kind is None and int(row['settled_ntd']) != 0:
             unconfirmed = True
         if kind:
