@@ -153,6 +153,30 @@ def test_obligation_projection_keeps_nominal_actual_cash_and_payout_fees_separat
     assert not pending[0].settled
 
 
+def test_obligation_projection_uses_shared_stage_balance_for_partial_relief_and_cash_overreceipt():
+    partial = replace(FORMAL_STAGE, cash_received=MoneyNTD(30_000), manual_relief=MoneyNTD(6_000))
+    partial_coverage = replace(FORMAL_COVERAGE, targets=((partial.identity, MoneyNTD(6_000)),))
+    result = project_obligation_balances("A", (partial,), (partial_coverage,))
+    assert isinstance(result, tuple)
+    assert result[0].due == MoneyNTD(6_000)
+    assert result[0].subsidy_coverage == MoneyNTD(6_000)
+    assert result[0].facts.cash_received == MoneyNTD(30_000)
+
+    exact = replace(FORMAL_STAGE, cash_received=MoneyNTD(30_000), manual_relief=MoneyNTD(6_000))
+    result = project_obligation_balances("A", (exact,), (FORMAL_COVERAGE,))
+    assert isinstance(result, tuple)
+    assert result[0].due == MoneyNTD(0) and result[0].settled
+
+    overreceived = replace(FORMAL_STAGE, cash_received=MoneyNTD(50_000))
+    result = project_obligation_balances("A", (overreceived,), ())
+    assert isinstance(result, tuple)
+    assert result[0].due == MoneyNTD(0) and result[0].settled
+    assert result[0].facts.cash_received == MoneyNTD(50_000)
+    assert project_obligation_balances("A", (overreceived,), (FORMAL_COVERAGE,)) == BalanceReconciliationNeeded(
+        ReconciliationReason.COVERAGE_EXCEEDS_AVAILABLE, overreceived.identity, MoneyNTD(12_000),
+    )
+
+
 def test_obligation_projection_reversal_reopens_only_the_original_coverage():
     other = replace(FORMAL_STAGE, identity="receivable:31", nominal=MoneyNTD(8_000),
                     cash_received=MoneyNTD(1_000), manual_relief=MoneyNTD(2_000))

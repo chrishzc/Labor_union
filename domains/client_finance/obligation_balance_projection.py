@@ -113,7 +113,7 @@ def project_obligation_balances(
     balances: list[ObligationBalance] = []
     for obligation in obligations:
         coverage = MoneyNTD(active.get(obligation.identity, 0))
-        remaining = client_stage_balance(
+        available_for_coverage = client_stage_balance(
             obligation.nominal.amount, obligation.cash_received.amount, obligation.manual_relief.amount,
         )
         if not coverage.is_zero:
@@ -121,11 +121,16 @@ def project_obligation_balances(
                 return BalanceReconciliationNeeded(
                     ReconciliationReason.GROSS_BASIS_NOT_VERIFIED, obligation.identity, coverage,
                 )
-            if coverage.amount > remaining:
+            if coverage.amount > available_for_coverage:
                 return BalanceReconciliationNeeded(
                     ReconciliationReason.COVERAGE_EXCEEDS_AVAILABLE, obligation.identity, coverage,
                 )
+        projected = client_stage_balance(
+            obligation.nominal.amount,
+            obligation.cash_received.amount,
+            obligation.manual_relief.amount + coverage.amount,
+        )
         balances.append(ObligationBalance(
-            obligation, coverage, MoneyNTD(max(0, remaining - coverage.amount)),
+            obligation, coverage, MoneyNTD(max(0, projected)),
         ))
     return tuple(balances)
