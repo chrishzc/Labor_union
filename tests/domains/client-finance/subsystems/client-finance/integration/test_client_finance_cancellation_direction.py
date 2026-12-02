@@ -782,6 +782,7 @@ def test_late_receipt_does_not_change_unidentified_existing_refund_balance(
 @pytest.mark.parametrize("terminal", ["訂單取消", "成立後未服務", "訂單完成"])
 def test_late_sinopac_owner_preview_requires_real_case_and_prices_earned_service(monkeypatch, terminal: str):
     from infrastructure.mysql import client_service_end_receipt_preview as module
+    from infrastructure.mysql.client_difference_repository import CompletedRefundPayable
 
     occurred = date(2026, 10, 1)
     order = {
@@ -831,7 +832,15 @@ def test_late_sinopac_owner_preview_requires_real_case_and_prices_earned_service
         def fetchall(self):
             return ()
 
+    def query_completed_refund_payable(
+        cursor: Cursor, case_no: str, billed_ntd: int, *, lock: bool = False,
+    ) -> CompletedRefundPayable:
+        assert case_no == order["case_no"]
+        assert billed_ntd == 2000
+        return CompletedRefundPayable(2000)
+
     monkeypatch.setattr(module, "select_order", lambda *args, **kwargs: order)
+    monkeypatch.setattr(module, "query_completed_refund_payable", query_completed_refund_payable)
     monkeypatch.setattr(module, "query_case_net_cash", lambda *args: 0)
     monkeypatch.setattr(module, "query_cancellation_accounting",
                         lambda *args: SimpleNamespace(service_due_ntd=0, fee_ntd=0))
@@ -844,6 +853,7 @@ def test_late_sinopac_owner_preview_requires_real_case_and_prices_earned_service
     result = module.preview_client_service_end_receipt(connection, row_id=10, case_no=order["case_no"])
     assert result.bank_amount_ntd == 5000
     assert result.balance.pending_refund_ntd == (3000 if terminal == "訂單完成" else 5000)
+    assert result.refund_due_date == (date(2026, 11, 15) if terminal == "訂單完成" else None)
     assert result.cancellation_event_id == (None if terminal == "訂單完成" else 12)
     changed = module.preview_client_service_end_receipt(connection, row_id=10, case_no=order["case_no"], lock=True)
     assert changed.fingerprint == result.fingerprint
