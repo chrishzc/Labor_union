@@ -2976,7 +2976,7 @@ def test_historical_accounting_subsidy_coverage_receipts_keep_exact_lineage_and_
 
 
 @pytest.mark.parametrize("reversal_source", ["staff_allocation", "government_receipt", "customer_receipt"])
-def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_compensation(database, reversal_source):
+def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_compensation(database, reversal_source, monkeypatch):
     from dataclasses import replace
 
     from infrastructure.mysql.client_subsidy_coverage_receipt_repository import (
@@ -3019,6 +3019,35 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
             cash_id = cursor.lastrowid
             cursor.execute("INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,"
                            "amount_ntd,allocation_ordinal) VALUES(%s,%s,36000,1)", (cash_id, identity))
+        government_id = 456
+        government_reversal_row = 0
+        if reversal_source == "government_receipt":
+            from infrastructure.mysql.government_period_difference_repository import initialize_balance
+            from infrastructure.mysql.government_subsidy_period_repository import MySqlGovernmentSubsidyPeriodRepository
+            from subsystems.government_subsidy.period_reconciliation import SubsidyPeriod
+
+            government = MySqlGovernmentSubsidyPeriodRepository(connection)
+            period = SubsidyPeriod("month", 2025, 12)
+            with connection.cursor() as cursor:
+                cursor.execute("INSERT IGNORE INTO government_subsidy_period_years(period_year) VALUES (%s)", (period.year,))
+                for direction, credit, debit in (("incoming", 12000, 0), ("outgoing", 0, 12000)):
+                    cursor.execute(
+                        "INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,direction,credit,debit,"
+                        "currency,bank_references,warnings,raw_payload,classification_type) "
+                        "VALUES(%s,'legacy','2025-12-20',%s,%s,%s,'TWD','{}','[]','{}','government_subsidy')",
+                        (uuid4().hex + uuid4().hex, direction, credit, debit),
+                    )
+                    if direction == "incoming":
+                        government_id = government._insert(
+                            cursor, period, cursor.lastrowid, credit, None, case_no + ":gov-source", "synthetic",
+                        )
+                        cursor.execute(
+                            "INSERT INTO government_subsidy_period_members(receipt_id,case_no,service_end_date,amount_ntd) "
+                            "VALUES(%s,%s,'2025-12-10',%s)", (government_id, case_no, credit),
+                        )
+                        initialize_balance(cursor, government_id, credit, credit)
+                    else:
+                        government_reversal_row = cursor.lastrowid
         connection.commit()
 
         def snapshot():
@@ -3043,8 +3072,8 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
             finally:
                 observed.close()
 
-        source = VerifiedCoverageSource(case_no, 123, 456, 12000, "gross")
-        payload = CoverageReceiptPayload(case_no, 123, 456, (CoverageReceiptTarget(identity, 12000),),
+        source = VerifiedCoverageSource(case_no, 123, government_id, 12000, "gross")
+        payload = CoverageReceiptPayload(case_no, 123, government_id, (CoverageReceiptTarget(identity, 12000),),
                                          "synthetic", "verified exact test allocation",
                                          lineage=CoverageReceiptLineage(case_no, (cash_id,), "c" * 64,
                                                                         (CoverageTargetProof(identity, event_id),)))
@@ -3101,7 +3130,7 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
                 source_event_identity=reversal_id, actor="synthetic", reason="verified reversal",
             )
 
-        source_id = {"staff_allocation": 123, "government_receipt": 456, "customer_receipt": cash_id}[reversal_source]
+        source_id = {"staff_allocation": 123, "government_receipt": government_id, "customer_receipt": cash_id}[reversal_source]
         with MySqlUnitOfWork(connection) as uow:
             assert compensate(reversal_source, source_id + 1) == ()
             uow.commit()
@@ -3112,9 +3141,39 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
             raise RuntimeError("injected_after_source_compensation")
         assert snapshot() == applied_state
 
-        with MySqlUnitOfWork(connection) as uow:
-            (compensated,) = compensate(reversal_source, source_id)
-            uow.commit()
+        if reversal_source == "government_receipt":
+            from infrastructure.mysql.government_subsidy_period_repository import MySqlGovernmentSubsidyPeriodRepository
+            from subsystems.government_subsidy.period_reconciliation import PeriodReconciliationApplication
+
+            government_app = PeriodReconciliationApplication(
+                MySqlGovernmentSubsidyPeriodRepository(connection), lambda: MySqlUnitOfWork(connection),
+            )
+            key = case_no + ":government-reversal"
+
+            from infrastructure.mysql import client_subsidy_obligation_writer
+
+            def fail_after_compensation(*args, **kwargs):
+                reverse_subsidy_coverage_for_source(*args, **kwargs)
+                raise RuntimeError("injected_after_government_compensation")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(client_subsidy_obligation_writer, "reverse_subsidy_coverage_for_source", fail_after_compensation)
+                with pytest.raises(RuntimeError, match="injected_after_government_compensation"):
+                    government_app.reverse(government_id, government_reversal_row, key, "synthetic")
+            assert snapshot() == applied_state
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT id FROM government_subsidy_period_entries WHERE reversal_of_id=%s", (government_id,))
+                assert cursor.fetchone() is None
+            connection.rollback()
+            government_reversal = government_app.reverse(government_id, government_reversal_row, key, "synthetic")
+            assert government_app.reverse(government_id, government_reversal_row, key, "synthetic") == government_reversal
+            compensated = MySqlClientSubsidyCoverageReceipts(connection).load(case_no, 123, reversal=True)
+            assert compensated is not None and compensated.payload.reversal is not None
+            assert compensated.payload.reversal.source_event_identity == f"government-period:{government_reversal}"
+        else:
+            with MySqlUnitOfWork(connection) as uow:
+                (compensated,) = compensate(reversal_source, source_id)
+                uow.commit()
         compensated_state = snapshot()
         assert compensated_state[0] == {**original[0], "projection_version": 2}
         assert compensated_state[1:3] == original[1:3]

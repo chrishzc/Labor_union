@@ -257,10 +257,36 @@ class MySqlGovernmentSubsidyPeriodRepository:
             cursor.execute('SELECT id FROM government_subsidy_period_entries WHERE reversal_of_id=%s', (receipt_id,))
             if cursor.fetchone():
                 raise PeriodReconciliationConflict('subsidy_period_already_reversed')
+            # The period lock precedes the affected Orders/Client roots, just as
+            # in reconciliation. Lock only members of this immutable receipt.
+            cursor.execute('SELECT case_no FROM government_subsidy_period_members '
+                           'WHERE receipt_id=%s ORDER BY case_no', (receipt_id,))
+            cases = tuple(member['case_no'] for member in cursor.fetchall())
+            for case_no in cases:
+                cursor.execute('SELECT case_no FROM orders WHERE case_no=%s FOR UPDATE', (case_no,))
+                cursor.fetchall()
+            accounting_cases = []
+            for case_no in cases:
+                cursor.execute('SELECT case_no FROM client_finance_accounts WHERE case_no=%s FOR UPDATE', (case_no,))
+                if cursor.fetchone():
+                    accounting_cases.append(case_no)
             if self.bank_amount(bank_row_id,reversal=True) != int(row['amount_ntd']):
                 raise PeriodReconciliationConflict('subsidy_period_amount_mismatch')
             identity = self._insert(cursor,period,bank_row_id,row['amount_ntd'],receipt_id,key,actor)
             self._advance_version(cursor,period.year)
+            if accounting_cases:
+                from infrastructure.mysql.client_subsidy_coverage_receipt_repository import SubsidyCoverageReceiptConflict
+                from infrastructure.mysql.client_subsidy_obligation_writer import reverse_subsidy_coverage_for_source
+
+                try:
+                    for case_no in accounting_cases:
+                        reverse_subsidy_coverage_for_source(
+                            self.connection, case_no=case_no, source_kind="government_receipt",
+                            source_id=receipt_id, source_event_identity=f"government-period:{identity}",
+                            actor=actor, reason="Original government period receipt reversed",
+                        )
+                except SubsidyCoverageReceiptConflict as error:
+                    raise PeriodReconciliationConflict(str(error)) from error
             return identity
 
     @staticmethod
