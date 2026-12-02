@@ -240,7 +240,7 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
       assert.equal(nonReminder.length, 1);
       assert(nonReminder[0].path.startsWith(listPath));
       assert.equal(reminderRequests.length, 1);
-      assert.deepEqual(reminderRequests[0].caseNos, expected.slice(0, 20).filter(row => row.actions.includes('發出提醒')).map(row => row.caseNo));
+      assert.deepEqual(reminderRequests[0].caseNos, expected.slice(0, 20).filter(row => row.status[0] === '可以銷帳').map(row => row.caseNo));
     } else if (usesBatch) {
       assert.equal(reminderRequests.length, Math.ceil(expectedCases.length / 100));
       assert(reminderRequests.every(trace => trace.path === batchPath));
@@ -413,8 +413,14 @@ window.financeRefresh=()=>{revision++;render();};
         await current.page.getByRole('button', { name: '查詢案件', exact: true }).click();
         await current.settled();
         assert.deepEqual((await current.rows()).map(row => row.caseNo), ['SYN-0004']);
-        await current.page.getByRole('button', { name: '發出提醒', exact: true }).click();
-        assert.deepEqual(await current.page.evaluate(() => window.financeSelected), { caseNo: 'SYN-0004', stage: 'deposit' });
+        if (usesList) {
+          assert.equal(await current.page.getByRole('button', { name: '發出提醒', exact: true }).count(), 0);
+          await current.page.getByRole('button', { name: '查看案件', exact: true }).click();
+          assert.equal((await current.page.evaluate(() => window.financeSelected))?.caseNo, 'SYN-0004');
+        } else {
+          await current.page.getByRole('button', { name: '發出提醒', exact: true }).click();
+          assert.deepEqual(await current.page.evaluate(() => window.financeSelected), { caseNo: 'SYN-0004', stage: 'deposit' });
+        }
         checks.push('all/stage/timing/exact-search/amounts/reminder-action');
       }
     } finally { await current.context.close(); }
@@ -439,9 +445,10 @@ window.financeRefresh=()=>{revision++;render();};
       totals.accounting.set('SYN-0007', withoutTotal);
       await totals.mount();
       const rows = await totals.rows();
+      const fallbackAmount = usesList ? 'NT$ 0' : '待確認';
       for (const [caseNo, amount] of [
-        ['SYN-0002', '待確認'], ['SYN-0003', 'NT$ 12,000'], ['SYN-0004', 'NT$ 0'],
-        ['SYN-0005', 'NT$ 9,007,199,254,740,993'], ['SYN-0006', '待確認'], ['SYN-0007', '待確認'],
+        ['SYN-0002', fallbackAmount], ['SYN-0003', 'NT$ 12,000'], ['SYN-0004', 'NT$ 0'],
+        ['SYN-0005', 'NT$ 9,007,199,254,740,993'], ['SYN-0006', fallbackAmount], ['SYN-0007', fallbackAmount],
       ]) {
         assert.equal(rows.find(row => row.caseNo === caseNo)?.amount, amount, `Canonical case total for ${caseNo}`);
       }
@@ -468,7 +475,7 @@ window.financeRefresh=()=>{revision++;render();};
         const rows = await current.rows();
         const accounting = rows.find(row => row.caseNo === 'SYN-0002');
         const notice = rows.find(row => row.caseNo === 'SYN-0004');
-        assert(accounting?.status.includes('帳務來源待確認'));
+        assert(accounting?.status.includes(usesList ? '還不能銷帳' : '帳務來源待確認'));
         assert(notice?.status.includes('通知紀錄待確認'));
         assert(!accounting.actions.includes('發出提醒'));
         assert(!notice.actions.includes('發出提醒'));
@@ -479,7 +486,7 @@ window.financeRefresh=()=>{revision++;render();};
         const caseNo = accountingDenied ? 'SYN-0002' : 'SYN-0004';
         const row = (await current.rows()).find(row => row.caseNo === caseNo);
         assert(row);
-        assert(row.status.includes(accountingDenied ? '帳務來源待確認' : '通知紀錄待確認'));
+        assert(row.status.includes(accountingDenied ? (usesList ? '還不能銷帳' : '帳務來源待確認') : '通知紀錄待確認'));
         assert(!row.actions.includes('發出提醒'));
         assert(!row.status.includes('尚無成功通知紀錄'));
         if (accountingDenied) assert.notEqual(row.amount, small.expectedRows.find(row => row.caseNo === caseNo)?.amount);

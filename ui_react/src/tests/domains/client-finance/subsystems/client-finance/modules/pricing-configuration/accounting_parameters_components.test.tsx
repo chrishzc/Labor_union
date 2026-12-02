@@ -153,10 +153,10 @@ describe('AccountingParametersCard component', () => {
       staff_total_amount: 5120, union_income_amount: 480,
     } };
     const { rerender } = render(<AccountingParametersCard caseNo={pricing.case_no} pricing={pricing} onOpenEdit={vi.fn()} />);
-    expect(screen.getByText(/案件總額 NT\$ 5,600 ｜ 工會收入 NT\$ 480/)).toBeVisible();
-    expect(screen.getByText(/月嫂基準應付 NT\$ 5,120/)).toBeVisible();
+    expect(screen.getByText(/案件總額 NT\$ 5,600（估計） ｜ 工會收入 NT\$ 480/)).toBeVisible();
+    expect(screen.getByText(/月嫂基準應付 NT\$ 5,120（估計）/)).toBeVisible();
     rerender(<AccountingParametersCard caseNo={pricing.case_no} pricing={{ ...pricing, impact: { ...pricing.impact, union_income_amount: null } }} onOpenEdit={vi.fn()} />);
-    expect(screen.getByText(/工會收入 待確認/)).toBeVisible();
+    expect(screen.getByText(/工會收入 NT\$ 0（來源缺失）/)).toBeVisible();
   });
 
   it('shows the registered singleton at a 450 hourly rate', () => {
