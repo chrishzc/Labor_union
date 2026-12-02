@@ -830,7 +830,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
                 </td>
                 <td>
                   {isSettled ? (
-                    <span className="finance-paid">已完成退款</span>
+                    <span className="finance-paid">{row.actual_ntd > 0 && row.actual_ntd >= row.expected_ntd ? '已完成退款' : '已結清'}</span>
                   ) : remaining === 0n ? (
                     <span>結清狀態待核對</span>
                   ) : isOriginalSubsidyRefund ? (

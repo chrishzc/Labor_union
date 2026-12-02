@@ -234,7 +234,8 @@ it.each([
  const originalRefund=screen.getByRole('row',{name:/原補助退款紀錄.*原帳補助/});
  expect(originalRefund).toHaveTextContent('原退款 NT$ 12,000');
  expect(originalRefund).toHaveTextContent('已退 NT$ 1,000');
- expect(within(originalRefund).getByText(refundState)).toBeVisible();
+ const refundAmountCell=within(originalRefund).getAllByRole('cell')[3];
+ expect(within(refundAmountCell).getByText(refundState)).toBeVisible();
  expect(originalRefund.closest('details')?.querySelector('.finance-refund-summary-bar'))
   .toHaveTextContent(`補助退款待結：${summary}`);
  if(settled || remaining === null)expect(originalRefund).not.toHaveTextContent(/待退 NT\$/);
