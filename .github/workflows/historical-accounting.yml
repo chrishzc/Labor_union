@@ -129,6 +129,13 @@ jobs:
           python -m pytest -vv
           tests/domains/orders/subsystems/orders/integration/test_accounting_change_reconciliation_mysql.py
           -k test_early_end_creates_refund_only_for_formally_received_surplus
+      - name: Verify historical completed correction against whole-case cash
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        env:
+          ACCOUNTING_SYNC_MYSQL: "1"
+        run: >-
+          python -m pytest -vv
+          tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_partial_payment_overpayment_creates_and_adjusts_general_pending_refund
       - name: Verify late Sinopac receipts through real bank review
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         env:
