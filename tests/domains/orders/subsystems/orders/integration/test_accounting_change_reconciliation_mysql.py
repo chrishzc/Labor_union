@@ -81,13 +81,13 @@ def connection(request):
             server.close()
 
 
-def terms_workflow(connection):
+def terms_workflow(connection, *, now=None):
     return OrderTermsWorkflow(MySqlOrderTermsRepository(connection), lambda: MySqlUnitOfWork(connection),
-        FixedBusinessClock(datetime(2026, 11, 9, 12, tzinfo=TAIPEI_TIME_ZONE)))
+        FixedBusinessClock(now or datetime(2026, 11, 9, 12, tzinfo=TAIPEI_TIME_ZONE)))
 
 
-def change_fee(connection, amount, key, *, closed=False, apply=True):
-    workflow = terms_workflow(connection)
+def change_fee(connection, amount, key, *, closed=False, apply=True, now=None):
+    workflow = terms_workflow(connection, now=now)
     current = MySqlOrderTermsRepository(connection).load_for_query(_CASE_NO).registry.order.terms
     candidate = replace(current, floor_fee=MoneyNTD(amount))
     preview = workflow.preview(_CASE_NO, candidate, floor_fee_correction=closed)
@@ -333,8 +333,12 @@ def test_early_service_end_replaces_bank_candidates_and_receives_original_source
 
 
 @pytest.mark.parametrize('connection', (10,), indirect=True)
-@pytest.mark.parametrize(('deposit_paid', 'partial_first_paid'), ((False, 0), (True, 0), (True, 3000)))
-def test_early_end_creates_refund_only_for_formally_received_surplus(connection, deposit_paid, partial_first_paid, monkeypatch):
+@pytest.mark.parametrize(('deposit_paid', 'partial_first_paid', 'followup'), (
+    (False, 0, False), (True, 0, False), (True, 3000, False),
+    pytest.param(True, 3000, True, id='partially-refunded-then-corrected'),
+))
+def test_early_end_creates_refund_only_for_formally_received_surplus(
+        connection, deposit_paid, partial_first_paid, followup, monkeypatch):
     change_fee(connection, 1000, 'terms-before-shortening')
     original = {item['payment_stage']: item for item in receipt_application(connection).query(_CASE_NO)['obligations']}
     assert int(original['deposit']['amount_due_ntd']) == 17000
@@ -421,6 +425,57 @@ def test_early_end_creates_refund_only_for_formally_received_surplus(connection,
         for item in finalized.client_items if item.obligation_type == 'refund'
     ) == refund_snapshot
     assert cash_snapshot(connection) == cash
+    if followup:
+        _assert_partial_refund_survives_later_terms_correction(connection, workspace, refunds[0].identity)
+
+
+def _assert_partial_refund_survives_later_terms_correction(connection, workspace, refund_identity):
+    """A paid refund stays paid when a later correction changes the total."""
+    from api.dependencies.client_refund_reversal import ClientRefundReversalApplication
+    from domains.client_finance.client_refund_reversal import ClientFinanceCorrectionType
+    from infrastructure.mysql.client_refund_reversal_repository import (
+        ClientRefundReversalMySqlUnitOfWork, MySqlClientRefundReversalRepository,
+    )
+    from subsystems.client_finance.client_refund_reversal_workflow import (
+        ClientRefundReversalApplyRequest, ClientRefundReversalSelection, ClientRefundReversalWorkflow,
+    )
+
+    repo = MySqlClientRefundReversalRepository(connection)
+    app = ClientRefundReversalApplication(repo, ClientRefundReversalWorkflow(
+        repo, lambda: ClientRefundReversalMySqlUnitOfWork(connection)))
+    bank_row = _sinopac_refund_bank_fact(connection, 1000)
+    selection = ClientRefundReversalSelection(
+        _CASE_NO, ClientFinanceCorrectionType.REFUND, bank_fact_identities=(str(bank_row),),
+        obligation_identities=(refund_identity,), allow_partial_refund_recovery=True)
+    correlation = CorrelationId('partial-general-refund')
+    preview = app.preview(selection, correlation)
+    request = ClientRefundReversalApplyRequest(
+        selection, ExpectedVersion(preview.account_version), preview.fingerprint,
+        IdempotencyKey('partial-general-refund'), ActorContext('synthetic-accounting'),
+        '核銷部分一般退款', correlation)
+    receipt = app.apply(request)
+    assert app.apply(request) == receipt
+
+    def read_refunds():
+        return [item for item in workspace.query(_CASE_NO).client_items if item.obligation_type == 'refund']
+
+    [partial] = read_refunds()
+    assert (partial.identity, partial.actual_ntd, partial.remaining_ntd) == (refund_identity, 1000, 2000)
+    original_cash = cash_snapshot(connection)
+    correction_clock = datetime(2026, 11, 16, 12, tzinfo=TAIPEI_TIME_ZONE)
+    change_fee(connection, 2500, 'correct-floor-increase-after-partial-refund', closed=True, now=correction_clock)
+    [reduced] = read_refunds()
+    assert (reduced.identity, reduced.actual_ntd, reduced.remaining_ntd, str(reduced.due_date)) == (
+        refund_identity, 1000, 500, '2026-11-15')
+    assert cash_snapshot(connection) == original_cash
+
+    change_fee(connection, 500, 'correct-floor-decrease-after-partial-refund', closed=True, now=correction_clock)
+    revised = read_refunds()
+    assert sum(item.actual_ntd for item in revised) == 1000
+    assert sum(item.remaining_ntd for item in revised) == 2500
+    assert all(str(item.due_date) == '2026-11-15' for item in revised)
+    assert next(item for item in revised if item.identity == refund_identity).actual_ntd == 1000
+    assert cash_snapshot(connection) == original_cash
 
 
 @pytest.mark.parametrize('connection', (10,), indirect=True)
