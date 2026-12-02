@@ -1704,6 +1704,8 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
         assert q.fetchone() == {'amount_due_ntd': 0, 'status': 'settled'}
         q.execute("SELECT amount_ntd FROM client_ledger_entries WHERE case_no=%s AND entry_type='receipt' ORDER BY id", (case,))
         assert [row['amount_ntd'] for row in q.fetchall()] == [36000]
+        q.execute("SELECT COUNT(*) AS refund_count FROM client_obligations WHERE case_no=%s AND obligation_type='refund'", (case,))
+        assert q.fetchone()['refund_count'] == 0
     receipts = MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts
     assert len(receipts) == 1
     assert receipts[0].payload.government_period_receipt_id == government_id
