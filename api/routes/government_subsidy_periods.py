@@ -10,6 +10,7 @@ from api.error_contracts import typed_http_error
 from api.schemas.base import BaseResponse
 from domains.government_subsidy.period_reconciliation import PeriodReconciliationConflict, SubsidyPeriod
 from domains.government_subsidy.period_reconciliation import SubsidyPeriodLine
+from infrastructure.mysql.client_subsidy_obligation_writer import SubsidyCoverageLockContention
 from infrastructure.mysql.government_subsidy_period_repository import MySqlGovernmentSubsidyPeriodRepository
 from infrastructure.mysql.mysql_adapter import get_connection
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
@@ -122,8 +123,8 @@ class ReceiptView(BaseModel):
     receipt_id:int
 
 
-def _conflict(error):
-    return typed_http_error(409,'conflict',str(error),'期間、案件或銀行資料已變動，請重新整理核對。','subsidy-period')
+def _conflict(error, *, retryable=False):
+    return typed_http_error(409,'conflict',str(error),'期間、案件或銀行資料已變動，請重新整理核對。','subsidy-period', retryable=retryable)
 
 
 def _mutate(action):
@@ -131,6 +132,8 @@ def _mutate(action):
         return action()
     except PeriodReconciliationConflict as error:
         raise _conflict(error) from error
+    except SubsidyCoverageLockContention as error:
+        raise _conflict(PeriodReconciliationConflict('subsidy_period_write_conflict'), retryable=True) from error
     except (OperationalError,IntegrityError) as error:
         if error.args and error.args[0] in (1062,1205,1213):
             raise _conflict(PeriodReconciliationConflict('subsidy_period_write_conflict')) from error
