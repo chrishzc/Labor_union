@@ -28,10 +28,10 @@ def _digest(command):
 
 
 def _cash(cursor, identity):
-    cursor.execute("SELECT COALESCE(SUM(CASE WHEN l.entry_type IN ('reversal','subsidy_return_reversal') "
+    cursor.execute("SELECT COALESCE(SUM(CASE WHEN l.entry_type IN ('reversal','refund_reversal','subsidy_return_reversal') "
                    "THEN -a.amount_ntd ELSE a.amount_ntd END),0) amount FROM client_ledger_obligation_allocations a "
                    "JOIN client_ledger_entries l ON l.id=a.ledger_entry_id WHERE a.obligation_identity=%s "
-                   "AND l.entry_type IN ('receipt','refund','subsidy_return','subsidy_advance','reversal','subsidy_return_reversal')",(identity,))
+                   "AND l.entry_type IN ('receipt','refund','subsidy_return','subsidy_advance','reversal','refund_reversal','subsidy_return_reversal')",(identity,))
     return int(cursor.fetchone()['amount'])
 
 
@@ -408,7 +408,7 @@ def reconcile_completed_case_refund(cursor, case_no, *, before_effective, frozen
         'WHERE d.refund_obligation_identity=o.obligation_identity)'
     )
     cursor.execute('SELECT COALESCE(SUM(CASE WHEN l.entry_type=\'refund\' THEN a.amount_ntd '
-        'WHEN l.entry_type=\'reversal\' THEN -a.amount_ntd ELSE 0 END),0) amount '
+        'WHEN l.entry_type IN (\'reversal\',\'refund_reversal\') THEN -a.amount_ntd ELSE 0 END),0) amount '
         'FROM client_ledger_obligation_allocations a JOIN client_ledger_entries l ON l.id=a.ledger_entry_id '
         'JOIN client_obligations o ON o.obligation_identity=a.obligation_identity '
         f"WHERE o.case_no=%s AND o.obligation_type='refund' AND o.source_obligation_identity IN ({placeholders}) "

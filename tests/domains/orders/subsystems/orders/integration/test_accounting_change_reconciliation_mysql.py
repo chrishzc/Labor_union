@@ -335,7 +335,8 @@ def test_early_service_end_replaces_bank_candidates_and_receives_original_source
 @pytest.mark.parametrize('connection', (10,), indirect=True)
 @pytest.mark.parametrize(('deposit_paid', 'partial_first_paid', 'followup'), (
     (False, 0, False), (True, 0, False), (True, 3000, False),
-    pytest.param(True, 3000, True, id='partially-refunded-then-corrected'),
+    pytest.param(True, 3000, 'partial-refund', id='partially-refunded-then-corrected'),
+    pytest.param(True, 3000, 'reversed-refund', id='refund-reversed-then-corrected'),
 ))
 def test_early_end_creates_refund_only_for_formally_received_surplus(
         connection, deposit_paid, partial_first_paid, followup, monkeypatch):
@@ -441,10 +442,12 @@ def test_early_end_creates_refund_only_for_formally_received_surplus(
     ) == refund_snapshot
     assert cash_snapshot(connection) == cash
     if followup:
-        _assert_partial_refund_survives_later_terms_correction(connection, workspace, refunds[0].identity)
+        _assert_partial_refund_survives_later_terms_correction(
+            connection, workspace, refunds[0].identity, reverse=followup == 'reversed-refund',
+        )
 
 
-def _assert_partial_refund_survives_later_terms_correction(connection, workspace, refund_identity):
+def _assert_partial_refund_survives_later_terms_correction(connection, workspace, refund_identity, *, reverse=False):
     """A paid refund stays paid when a later correction changes the total."""
     from api.dependencies.client_refund_reversal import ClientRefundReversalApplication
     from domains.client_finance.client_refund_reversal import ClientFinanceCorrectionType
@@ -476,6 +479,35 @@ def _assert_partial_refund_survives_later_terms_correction(connection, workspace
 
     [partial] = read_refunds()
     assert (partial.identity, partial.actual_ntd, partial.remaining_ntd) == (refund_identity, 1000, 2000)
+    if reverse:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT id FROM client_ledger_entries WHERE case_no=%s AND entry_type='refund'", (_CASE_NO,))
+            original_id = cursor.fetchone()['id']
+        selection = ClientRefundReversalSelection(
+            _CASE_NO, ClientFinanceCorrectionType.REVERSAL,
+            reversal_target_identities=(str(original_id),), reversal_occurred_on='2026-11-16',
+        )
+        key = 'reverse-general-refund'
+        correlation = CorrelationId(key)
+        preview = app.preview(selection, correlation)
+        assert tuple(entry.entry_type for entry in preview.candidate.entries) == ('refund_reversal',)
+        request = ClientRefundReversalApplyRequest(
+            selection, ExpectedVersion(preview.account_version), preview.fingerprint,
+            IdempotencyKey(key), ActorContext('synthetic-accounting'), '沖正原一般退款', correlation,
+        )
+        receipt = app.apply(request)
+        assert app.apply(request) == receipt
+        [reopened] = read_refunds()
+        assert (reopened.identity, reopened.actual_ntd, reopened.remaining_ntd) == (refund_identity, 0, 3000)
+        reversed_cash = cash_snapshot(connection)
+        change_fee(connection, 2500, 'correct-after-general-refund-reversal', closed=True,
+                   now=datetime(2026, 11, 16, 12, tzinfo=TAIPEI_TIME_ZONE))
+        [corrected] = read_refunds()
+        assert (corrected.identity, corrected.actual_ntd, corrected.remaining_ntd, str(corrected.due_date)) == (
+            refund_identity, 0, 1500, '2026-11-15',
+        )
+        assert cash_snapshot(connection) == reversed_cash
+        return
     original_cash = cash_snapshot(connection)
     correction_clock = datetime(2026, 11, 16, 12, tzinfo=TAIPEI_TIME_ZONE)
     change_fee(connection, 2500, 'correct-floor-increase-after-partial-refund', closed=True, now=correction_clock)
