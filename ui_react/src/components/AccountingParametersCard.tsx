@@ -66,6 +66,8 @@ export const AccountingParametersCard: React.FC<AccountingParametersCardProps> =
     (caseTotalNtd === null && quotedCustomer === 0 ? null : quotedCustomer))?.toLocaleString();
 
   const displayCaseTotal = caseTotalNtd === undefined ? pricing?.impact.case_total_amount : caseTotalNtd;
+  const quotedIncome = pricing?.impact.union_income_amount;
+  const displayIncome = caseTotalNtd === null && quotedIncome === 0 ? null : quotedIncome;
 
   const quotedStaff = pricing?.impact.staff_total_amount;
   const displayStaffAmount = (staffAmountNtd ??
@@ -139,7 +141,7 @@ export const AccountingParametersCard: React.FC<AccountingParametersCardProps> =
           {totalHours == null || coveredHours == null || excessHours == null ? '服務時數計價依據待確認' : <>💡 計價依據：服務總時數 {totalHours}h（補助範圍 {coveredHours}h + 超額 {excessHours}h）</>}
         </span>
         <span style={{ fontWeight: 600, color: 'var(--md-sys-color-primary)' }}>
-          案件總額 {displayCaseTotal == null ? '待確認' : `NT$ ${displayCaseTotal.toLocaleString('zh-TW')}`} ｜ 工會收入 {pricing?.impact.union_income_amount == null ? '待確認' : `NT$ ${pricing.impact.union_income_amount.toLocaleString()}`} ｜ 客戶應繳 {displayCustomerAmount == null ? '待確認' : `NT$ ${displayCustomerAmount}`} ｜ 月嫂基準應付 {displayStaffAmount == null ? '待確認' : `NT$ ${displayStaffAmount}`}
+          案件總額 {displayCaseTotal == null ? '待確認' : `NT$ ${displayCaseTotal.toLocaleString('zh-TW')}`} ｜ 工會收入 {displayIncome == null ? '待確認' : `NT$ ${displayIncome.toLocaleString()}`} ｜ 客戶應繳 {displayCustomerAmount == null ? '待確認' : `NT$ ${displayCustomerAmount}`} ｜ 月嫂基準應付 {displayStaffAmount == null ? '待確認' : `NT$ ${displayStaffAmount}`}
         </span>
       </div>
     </div>

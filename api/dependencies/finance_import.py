@@ -297,7 +297,7 @@ def get_finance_case_list_query():
                     continue
                 payables = tuple(item for item in case.staff_items if item.direction == "payable")
                 total = (
-                    (sum(item.expected_ntd for item in payables) if payables else None)
+                    sum(item.expected_ntd for item in payables)
                     if status == "成立後未服務" else case.scheme_case_total_ntd
                 )
                 result[case_no] = CaseListSource(

@@ -351,6 +351,31 @@ describe('精簡案件抽屜',()=>{
    pricing.mockRestore();
   }
  });
+ it('正式案件總額及收付金額缺失時，不以無來源的試算零補值',async()=>{
+  vi.mocked(financeAccountingClient.query).mockResolvedValue({
+   ...facts(),case_total_ntd:null,customer_amount_ntd:null,receivable_ntd:null,
+   staff_receivable_ntd:null,staff_items:[],payable_ntd:null,paid_ntd:null,
+  });
+  vi.mocked(ordersQueryClient.getOrderDetail).mockResolvedValue({
+   case_no:caseNo,order_status:'服務中',
+  } as never);
+  const pricing=vi.spyOn(accountingPricingClient,'queryCase').mockResolvedValueOnce({
+   case_no:caseNo,revision:0,source:'legacy',
+   terms:{identity_name:'一般市民',rule:'citizen',subsidy_hours:40,client:{covered:300,excess:300},payroll:{covered:300,excess:300}},
+   impact:{covered_hours:null,excess_hours:null,client_amount:0,staff_covered_amount:null,
+    staff_excess_amount:null,case_total_amount:null,union_income_amount:0,staff_total_amount:0,subsidy_amount:null,subsidy_return_amount:null},
+  });
+  try {
+   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+   const summary=within(await screen.findByLabelText('案件精簡摘要'));
+   expect(summary.queryByText('NT$ 0',{exact:true})).not.toBeInTheDocument();
+   expect(screen.getByLabelText('帳務計價依據與核心參數')).toHaveTextContent('案件總額 待確認 ｜ 工會收入 待確認 ｜ 客戶應繳 待確認 ｜ 月嫂基準應付 待確認');
+   const staffSummary=within(screen.getByLabelText('月嫂薪資匯總'));
+   expect(staffSummary.queryByText('NT$ 0',{exact:true})).not.toBeInTheDocument();
+  } finally {
+   pricing.mockRestore();
+  }
+ });
  it.each([null,0])('成立後未服務且正式月嫂總額為 %s 時，不以原登記計價回復薪資',async(accountingTotal)=>{
   vi.mocked(financeAccountingClient.query).mockResolvedValue({
    ...facts(),staff_receivable_ntd:accountingTotal,staff_items:[],payable_ntd:null,paid_ntd:null,

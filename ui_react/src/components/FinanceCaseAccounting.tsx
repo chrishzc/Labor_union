@@ -737,11 +737,11 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
  const staffRemainingTotal=staffItems.reduce((sum,item)=>sum+(item.remaining_ntd??Math.max(0,item.expected_ntd-item.actual_ntd)),0);
  const isEstablishedUnserved=state.order?.order_status==='成立後未服務';
  const reportedCaseTotal = data?.case_total_ntd;
- const formalStaffPayable = staffItems.length ? staffPayableTotal : null;
- const caseTotal = isEstablishedUnserved ? formalStaffPayable
+ const caseTotal = isEstablishedUnserved ? staffPayableTotal
   : reportedCaseTotal === undefined ? pricingTotal : reportedCaseTotal;
- const estimatedStaffAmount = state.pricing?.case_no === initialCase ? state.pricing.impact.staff_total_amount : null;
- const staffEstimate = data?.historical_stages ? null : isEstablishedUnserved ? formalStaffPayable : estimatedStaffAmount;
+ const quotedStaffAmount = state.pricing?.case_no === initialCase ? state.pricing.impact.staff_total_amount : null;
+ const estimatedStaffAmount = caseTotal === null && quotedStaffAmount === 0 ? null : quotedStaffAmount;
+ const staffEstimate = data?.historical_stages ? null : isEstablishedUnserved ? staffPayableTotal : estimatedStaffAmount;
 
  const refundItems = data?.client_items.filter(row => row.direction === 'payable').map(row => {
   const remaining = row.remaining_ntd == null ? null : BigInt(row.remaining_ntd);
@@ -830,7 +830,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
    pricing={state.pricing}
    multiBirthCount={multiBirthCount}
    customerAmountNtd={data.customer_amount_ntd ?? data.receivable_ntd}
-   staffAmountNtd={isEstablishedUnserved ? formalStaffPayable : data.staff_receivable_ntd}
+   staffAmountNtd={isEstablishedUnserved?staffPayableTotal:data.staff_receivable_ntd}
    caseTotalNtd={caseTotal}
    onOpenEdit={() => setParamsDrawerOpen(true)}
  />
