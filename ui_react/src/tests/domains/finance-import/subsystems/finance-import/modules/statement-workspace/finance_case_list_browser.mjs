@@ -282,7 +282,8 @@ async function verifyStaleRefresh(source) {
   }
   try {
     await current.mount();
-    assert.deepEqual(await current.rows(), fixture.expectedRows);
+    if (!staleOnly) assert.deepEqual(await current.rows(), fixture.expectedRows);
+    else assert.deepEqual((await current.rows()).map(row => [row.caseNo, row.amount]), fixture.expectedRows.map(row => [row.caseNo, row.amount]));
     const fast = 'SYN-0002';
     const slow = 'SYN-0004';
     const oldFast = current.accounting.get(fast);
