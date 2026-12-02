@@ -2975,7 +2975,8 @@ def test_historical_accounting_subsidy_coverage_receipts_keep_exact_lineage_and_
         second_connection.close()
 
 
-def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_compensation(database):
+@pytest.mark.parametrize("reversal_source", ["staff_allocation", "government_receipt", "customer_receipt"])
+def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_compensation(database, reversal_source):
     from dataclasses import replace
 
     from infrastructure.mysql.client_subsidy_coverage_receipt_repository import (
@@ -2992,6 +2993,7 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
         PreparedCoverageWrite,
         VerifiedCoverageSource,
         apply_subsidy_obligation_balance,
+        reverse_subsidy_coverage_for_source,
     )
     from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 
@@ -3093,8 +3095,25 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
         with pytest.raises(SubsidyCoverageReceiptConflict, match="subsidy_coverage_reversal_lineage_mismatch"), MySqlUnitOfWork(connection):
             apply_subsidy_obligation_balance(connection, wrong_undo)
         assert snapshot() == applied_state
+        def compensate(kind, source_id):
+            return reverse_subsidy_coverage_for_source(
+                connection, case_no=case_no, source_kind=kind, source_id=source_id,
+                source_event_identity=reversal_id, actor="synthetic", reason="verified reversal",
+            )
+
+        source_id = {"staff_allocation": 123, "government_receipt": 456, "customer_receipt": cash_id}[reversal_source]
         with MySqlUnitOfWork(connection) as uow:
-            compensated = apply_subsidy_obligation_balance(connection, undo)
+            assert compensate(reversal_source, source_id + 1) == ()
+            uow.commit()
+        assert snapshot() == applied_state
+
+        with pytest.raises(RuntimeError, match="injected_after_source_compensation"), MySqlUnitOfWork(connection):
+            assert len(compensate(reversal_source, source_id)) == 1
+            raise RuntimeError("injected_after_source_compensation")
+        assert snapshot() == applied_state
+
+        with MySqlUnitOfWork(connection) as uow:
+            (compensated,) = compensate(reversal_source, source_id)
             uow.commit()
         compensated_state = snapshot()
         assert compensated_state[0] == {**original[0], "projection_version": 2}
@@ -3105,7 +3124,7 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
 
         with MySqlUnitOfWork(connection) as uow:
             assert apply_subsidy_obligation_balance(connection, command) == applied
-            assert apply_subsidy_obligation_balance(connection, undo) == compensated
+            assert compensate(reversal_source, source_id) == ()
             uow.commit()
         assert snapshot() == compensated_state
     finally:

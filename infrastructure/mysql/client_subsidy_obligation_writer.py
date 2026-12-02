@@ -1,7 +1,8 @@
 """Apply a prepared subsidy-coverage command inside the owner's MySQL UoW."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from hashlib import sha256
 from typing import Any, Literal
 
 from domains.client_finance.obligation_balance_projection import (
@@ -10,6 +11,7 @@ from domains.client_finance.obligation_balance_projection import (
 )
 from infrastructure.mysql.client_subsidy_coverage_receipt_repository import (
     CoverageReceiptPayload,
+    CoverageReceiptReversal,
     MySqlClientSubsidyCoverageReceipts,
     StoredCoverageReceipt,
     SubsidyCoverageReceiptConflict,
@@ -73,14 +75,7 @@ def apply_subsidy_obligation_balance(connection: Any, command: PreparedCoverageW
 
     repository = MySqlClientSubsidyCoverageReceipts(connection)
     with connection.cursor() as cursor:
-        cursor.execute("SELECT case_no FROM orders WHERE case_no=%s FOR UPDATE", (receipt.case_no,))
-        if not cursor.fetchone():
-            _reject("subsidy_coverage_case_missing")
-        cursor.execute("SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s FOR UPDATE",
-                       (receipt.case_no,))
-        account = cursor.fetchone()
-        if not account:
-            _reject("subsidy_coverage_account_missing")
+        account_version = _lock_case_account(cursor, receipt.case_no)
         existing = repository.load(receipt.case_no, receipt.payout_allocation_id,
                                    reversal=reversal is not None, lock=True)
         if existing is not None:
@@ -90,7 +85,7 @@ def apply_subsidy_obligation_balance(connection: Any, command: PreparedCoverageW
                     or cursor.fetchone()["preview_fingerprint"] != command.preview_fingerprint):
                 _reject("subsidy_coverage_receipt_conflict")
             return existing
-        if int(account["aggregate_version"]) != expected:
+        if account_version != expected:
             _reject("subsidy_coverage_account_stale")
         lineage = receipt.lineage
         if lineage is None:
@@ -108,16 +103,7 @@ def apply_subsidy_obligation_balance(connection: Any, command: PreparedCoverageW
                     or original.payload.government_period_receipt_id != receipt.government_period_receipt_id):
                 _reject("subsidy_coverage_reversal_lineage_mismatch")
 
-        cursor.execute(
-            "SELECT o.obligation_identity,o.current_event_id,o.amount_due_ntd,o.projection_version,o.status,"
-            "e.after_amount_ntd AS nominal FROM client_obligations o "
-            "JOIN client_obligation_events e ON e.id=o.current_event_id AND e.case_no=o.case_no "
-            "AND e.obligation_identity=o.obligation_identity "
-            "WHERE o.case_no=%s AND o.direction='receivable_from_client' "
-            "AND o.obligation_type IN ('deposit','first','second') AND o.status IN ('open','settled') "
-            "ORDER BY o.obligation_identity FOR UPDATE", (receipt.case_no,),
-        )
-        rows = {row["obligation_identity"]: row for row in cursor.fetchall()}
+        rows = _lock_case_receivables(cursor, receipt.case_no)
         if not targets.keys() <= rows.keys():
             _reject("subsidy_coverage_target_missing")
         facts = tuple(_facts(cursor, receipt.case_no, identity, row) for identity, row in rows.items())
@@ -164,6 +150,86 @@ def apply_subsidy_obligation_balance(connection: Any, command: PreparedCoverageW
         if cursor.rowcount != 1:
             _reject("subsidy_coverage_account_stale")
         return result
+
+
+def _lock_case_account(cursor: Any, case_no: str) -> int:
+    cursor.execute("SELECT case_no FROM orders WHERE case_no=%s FOR UPDATE", (case_no,))
+    if not cursor.fetchone():
+        _reject("subsidy_coverage_case_missing")
+    cursor.execute("SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s FOR UPDATE",
+                   (case_no,))
+    account = cursor.fetchone()
+    if not account:
+        _reject("subsidy_coverage_account_missing")
+    return int(account["aggregate_version"])
+
+
+def _lock_case_receivables(cursor: Any, case_no: str) -> dict[str, dict[str, Any]]:
+    cursor.execute(
+        "SELECT o.obligation_identity,o.current_event_id,o.amount_due_ntd,o.projection_version,o.status,"
+        "e.after_amount_ntd AS nominal FROM client_obligations o "
+        "JOIN client_obligation_events e ON e.id=o.current_event_id AND e.case_no=o.case_no "
+        "AND e.obligation_identity=o.obligation_identity "
+        "WHERE o.case_no=%s AND o.direction='receivable_from_client' "
+        "AND o.obligation_type IN ('deposit','first','second') AND o.status IN ('open','settled') "
+        "ORDER BY o.obligation_identity FOR UPDATE", (case_no,),
+    )
+    rows = {row["obligation_identity"]: row for row in cursor.fetchall()}
+    return rows
+
+
+def reverse_subsidy_coverage_for_source(
+    connection: Any,
+    *,
+    case_no: str,
+    source_kind: Literal["staff_allocation", "government_receipt", "customer_receipt"],
+    source_id: int,
+    source_event_identity: str,
+    actor: str,
+    reason: str,
+) -> tuple[StoredCoverageReceipt, ...]:
+    """Compensate coverage inside the source owner's transaction without committing.
+
+    Acquire Orders then Client before any source-owner locks, or call with both
+    already locked in that order. The caller must verify the original reversal.
+    """
+    repository = MySqlClientSubsidyCoverageReceipts(connection)
+    with connection.cursor() as cursor:
+        version = _lock_case_account(cursor, case_no)
+        originals = repository.list_active_for_source(
+            case_no, source_kind=source_kind, source_id=source_id, lock=True,
+        )
+        if not originals:
+            return ()
+        rows = _lock_case_receivables(cursor, case_no)
+        facts = tuple(_facts(cursor, case_no, identity, row) for identity, row in rows.items())
+    applied: list[StoredCoverageReceipt] = []
+    for original in originals:
+        balances = load_case_obligation_balances(repository, case_no, facts, lock=True)
+        if isinstance(balances, BalanceReconciliationNeeded):
+            raise SubsidyCoverageReceiptConflict(balances.reason.value)
+        before = {balance.facts.identity: balance for balance in balances}
+        payload = original.payload
+        targets = []
+        for item in payload.targets:
+            identity = item.obligation_identity
+            if identity not in before:
+                raise SubsidyCoverageReceiptConflict("subsidy_coverage_target_missing")
+            balance = before[identity]
+            targets.append(PreparedCoverageTarget(
+                identity, balance.facts.nominal.amount, balance.facts.cash_received.amount,
+                balance.facts.manual_relief.amount, balance.due.amount, rows[identity]["current_event_id"],
+            ))
+        reversal = replace(payload, actor=actor, reason=reason,
+                           reversal=CoverageReceiptReversal(original.id, source_event_identity))
+        proof = VerifiedCoverageSource(case_no, payload.payout_allocation_id, payload.government_period_receipt_id,
+                                       sum(item.amount_ntd for item in payload.targets), "gross", source_event_identity)
+        fingerprint = sha256(f"subsidy-reverse:{original.id}:{source_event_identity}".encode()).hexdigest()
+        applied.append(apply_subsidy_obligation_balance(
+            connection, PreparedCoverageWrite(reversal, proof, version, fingerprint, tuple(targets)),
+        ))
+        version += 1
+    return tuple(applied)
 
 
 def _facts(cursor: Any, case_no: str, identity: str, row: dict[str, Any]) -> ObligationBalanceFacts:
