@@ -279,7 +279,8 @@ describe('待辦看板 Beta 第 2 階正式候選查詢、候選池寫入與回�
     expect(within(groups[3]).getAllByText('詳細檔期請查看排班日曆。')).toHaveLength(1);
     expect(groups[1]).not.toHaveTextContent(/空閒|查看等待訂金保留日期/);
     expect(groups[3]).not.toHaveTextContent(/空閒/);
-    expect(list).not.toHaveTextContent(/115000205|115000206|重疊日|2026-09-04/);
+    expect(groups[2]).toHaveTextContent('案件 115000205（2026-08-25 ～ 2026-09-10）');
+    expect(list).not.toHaveTextContent(/115000206|重疊日|2026-09-04/);
     for (const button of buttons) expect(button).toBeEnabled();
     expect(mocks.addCandidates).not.toHaveBeenCalled();
     expect(mocks.sendInformation).not.toHaveBeenCalled();
