@@ -90,7 +90,7 @@ export function FinanceCaseList({
       setNextCursor(page.next_cursor);
       const reminderCases = page.items.flatMap(({ order, accounting }) =>
         accounting && !accounting.ongoing_completed
-          && accounting.collection_progress.sources_complete
+          && accounting.collection_progress?.sources_complete
           && accounting.collection_progress.stage !== 'scheme' ? [order.case_no] : []);
       if (reminderCases.length) {
         await paymentOverdueReminderClient.cases(reminderCases, signal).then(results => {

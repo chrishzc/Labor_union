@@ -361,7 +361,7 @@ describe('精簡案件抽屜',()=>{
   } as never);
   const pricing=vi.spyOn(accountingPricingClient,'queryCase').mockResolvedValueOnce({
    case_no:caseNo,revision:0,source:'legacy',
-   terms:{identity_name:'一般市民',rule:'citizen',subsidy_hours:40,client:{covered:300,excess:300},payroll:{covered:300,excess:300}},
+   terms:{identity_name:'非市民',rule:'non_citizen',subsidy_hours:0,client:{covered:0,excess:350},payroll:{covered:0,excess:320}},
    impact:{covered_hours:null,excess_hours:null,client_amount:0,staff_covered_amount:null,
     staff_excess_amount:null,case_total_amount:null,union_income_amount:0,staff_total_amount:0,subsidy_amount:null,subsidy_return_amount:null},
   });

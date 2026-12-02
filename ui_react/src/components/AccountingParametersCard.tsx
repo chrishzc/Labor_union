@@ -67,7 +67,9 @@ export const AccountingParametersCard: React.FC<AccountingParametersCardProps> =
 
   const displayCaseTotal = caseTotalNtd === undefined ? pricing?.impact.case_total_amount : caseTotalNtd;
   const quotedIncome = pricing?.impact.union_income_amount;
-  const displayIncome = caseTotalNtd === null && quotedIncome === 0 ? null : quotedIncome;
+  const displayIncome = caseTotalNtd === null && quotedIncome === 0
+    && pricing?.terms.rule !== 'citizen' && pricing?.impact.case_total_amount == null
+    ? null : quotedIncome;
 
   const quotedStaff = pricing?.impact.staff_total_amount;
   const displayStaffAmount = (staffAmountNtd ??
