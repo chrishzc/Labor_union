@@ -520,13 +520,14 @@ def preview_manual_subsidy_plan(connection, case_no, scheme, version, *, for_upd
                     if refunds:
                         refund = replace(refund, obligation_identity=refunds[0]['obligation_identity'])
                     payables = (SubsidyPlanPayable(refund.obligation_identity, 'client', refund.amount.amount, refund.due_date.isoformat()),)
+            elif not blocker and scheme == 'split' and case.staff_receivable_ntd is None:
+                blocker = 'staff_subsidy_split_selection_invalid'
             elif not blocker and scheme == 'split':
                 cursor.execute("SELECT o.obligation_identity,o.due_date,EXISTS(SELECT 1 FROM staff_obligation_installments i WHERE i.obligation_identity=o.obligation_identity) has_installments "
                     "FROM staff_obligations o WHERE o.case_no=%s AND o.direction='payable_to_staff' AND o.status<>'cancelled'", (case_no,))
                 roots = tuple(cursor.fetchall())
                 replace_unpaid_client_only = bool(
                     not bank_candidate and len(roots) == 1 and roots[0]['has_installments']
-                    and case.staff_receivable_ntd is not None
                     and is_unpaid_client_only_installment(
                         cursor, roots[0]['obligation_identity'], case.staff_receivable_ntd,
                         for_update=for_update))
