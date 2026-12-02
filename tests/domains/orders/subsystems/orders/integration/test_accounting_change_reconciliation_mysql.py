@@ -594,13 +594,21 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
 
     _finish_service_via_durable_worker(connection, monkeypatch, date(2026, 10, 6))
 
-    plan_version = workspace.query(_CASE_NO).subsidy_plan.version
+    before_plan = workspace.query(_CASE_NO)
+    assert before_plan.subsidy_plan.selected_scheme is None
+    assert not any(item.obligation_type in {'refund', 'subsidy_return'} for item in before_plan.client_items)
+    assert cash_snapshot(connection) == cash_before
+    plan_version = before_plan.subsidy_plan.version
     plan = workspace.preview_subsidy_plan(_CASE_NO, 'split', plan_version)
+    assert workspace.query(_CASE_NO).client_items == before_plan.client_items
     assert plan.blocker is None, f'scheme-1 confirmation blocked: {plan.blocker}'
     assert {(item.recipient, item.amount_ntd) for item in plan.payables} == {
         ('staff:client', 2400), ('staff:subsidy', 12000)}
-    workspace.save_subsidy_plan(_CASE_NO, 'split', plan_version,
+    applied = workspace.save_subsidy_plan(_CASE_NO, 'split', plan_version,
         'manual:split-deposit-only', 'synthetic-accounting', plan.fingerprint.value)
+    assert workspace.save_subsidy_plan(_CASE_NO, 'split', plan_version,
+        'manual:split-deposit-only', 'synthetic-accounting', plan.fingerprint.value) == applied
+    assert cash_snapshot(connection) == cash_before
     with connection.cursor() as cursor:
         cursor.execute('SELECT funding_kind,amount_ntd FROM staff_obligation_installments '
                        'WHERE obligation_identity IN (SELECT obligation_identity FROM staff_obligations WHERE case_no=%s)',
@@ -614,6 +622,12 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     assert [(item.expected_ntd, item.actual_ntd, item.remaining_ntd) for item in confirmed_refunds] == [
         (9600, 0, 9600)
     ], 'Confirmed scheme 1 must not wait for staff payouts to establish the client refund.'
+    assert str(confirmed_refunds[0].due_date) == '2026-11-15'
+    assert [(item.identity, item.expected_ntd, item.actual_ntd)
+            for item in confirmed.client_items if item.payment_stage in {'deposit', 'first', 'second'}] == [
+        (item.identity, item.expected_ntd, item.actual_ntd)
+        for item in before_plan.client_items if item.payment_stage in {'deposit', 'first', 'second'}]
+    assert not any(item.obligation_type == 'subsidy_return' for item in confirmed.client_items)
     staff_item = next(item for item in confirmed.staff_items
                       if item.direction == 'payable' and item.summary_included)
     assert staff_item.expected_ntd == 14400
