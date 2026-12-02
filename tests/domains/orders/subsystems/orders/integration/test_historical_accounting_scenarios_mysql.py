@@ -758,3 +758,50 @@ def test_historical_partial_payment_overpayment_creates_and_adjusts_general_pend
             {'direction': 'payable_to_client', 'amount_due_ntd': surplus, 'due_date': date(2025, 2, 15)},
         ] if deposit_paid else [])
         assert _scenario['cash_snapshot'](connection, case) == original_cash
+
+def test_historical_open_stage_reduction_preserves_other_stage_adjustment(scenarios):
+    """Apply approved historical amounts through the canonical Client Finance writer."""
+    from types import SimpleNamespace
+
+    from infrastructure.mysql.case_manual_supplement_repository import MySqlCaseManualSupplementRepository
+    from infrastructure.mysql.client_difference_repository import persist_historical_source_amounts
+    from subsystems.finance_import.case_manual_supplement import CaseManualSupplementService
+
+    connection, _ = scenarios
+    case_no = '115990028'
+    case, deposit = _create_two_stage_historical_case(connection, case_no, first_ntd=5000)
+    with MySqlUnitOfWork(connection) as unit:
+        CaseManualSupplementService(MySqlCaseManualSupplementRepository(connection)).execute(
+            case_no, 'sinopac', 'client_receipt', deposit, 6000, '2025-02-15',
+            '合成原訂金收款', case_no + '-original-paid', 'synthetic', settlement_mode='exact',
+        )
+        unit.commit()
+    assert_historical_service_preserved(connection, case)
+    cash = _scenario['cash_snapshot'](connection, case)
+
+    def apply(identity, before, after, suffix):
+        with MySqlUnitOfWork(connection) as unit, connection.cursor() as cursor:
+            cursor.execute("SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s FOR UPDATE", (case_no,))
+            version = int(cursor.fetchone()['aggregate_version'])
+            update = SimpleNamespace(identity=identity, before_computed=before, before_effective=before,
+                                     computed=after, effective=after, mode='automatic')
+            plan = SimpleNamespace(case_no=case_no, client_changed=True, client_version=version,
+                                   client_updates=(update,), new_deposit=None)
+            persist_historical_source_amounts(connection, plan, 'synthetic', '歷史案件帳務來源補正', case_no + suffix)
+            unit.commit()
+
+    def open_receivables():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT obligation_type,source_obligation_identity,amount_due_ntd FROM client_obligations "
+                "WHERE case_no=%s AND direction='receivable_from_client' AND status='open' ORDER BY obligation_type",
+                (case_no,),
+            )
+            return {(row["obligation_type"], row["source_obligation_identity"]): row["amount_due_ntd"]
+                    for row in cursor.fetchall()}
+
+    apply(deposit, 6000, 8000, '-raise-A')
+    assert open_receivables() == {('first', None): 5000, ('adjustment', deposit): 2000}
+    apply(case.client_obligation, 5000, 4000, '-lower-B')
+    assert open_receivables() == {('first', None): 4000, ('adjustment', deposit): 2000}
+    assert _scenario['cash_snapshot'](connection, case) == cash
