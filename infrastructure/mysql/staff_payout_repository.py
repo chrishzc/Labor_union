@@ -47,7 +47,7 @@ from subsystems.staff_payables.payout_reconciliation import (
     StoredStaffPayoutReceipt,
 )
 
-_RETRYABLE_MYSQL_CODES = frozenset({1205, 1213})
+_RETRYABLE_MYSQL_CODES = frozenset({1205, 1213, 3572})
 _PAYOUT_CLASSIFICATIONS = frozenset(
     {"staff_payout", "staff_salary", "staff_legacy_subsidy"}
 )
@@ -98,6 +98,7 @@ class MySqlStaffPayoutRepository:
         self._request: StaffPayoutApplyRequest | None = None
         self._event_metadata: dict[str, _EventPersistenceMetadata] = {}
         self._event_ids: dict[str, int] = {}
+        self._reopen_coverage_cases: tuple[str, ...] = ()
 
     def bind_apply_request(self, request: StaffPayoutApplyRequest) -> None:
         self._request = request
@@ -106,6 +107,7 @@ class MySqlStaffPayoutRepository:
         self._request = None
         self._event_metadata.clear()
         self._event_ids.clear()
+        self._reopen_coverage_cases = ()
 
     def save_subsidy_split(self, split):
         request = self._require_request()
@@ -261,6 +263,57 @@ class MySqlStaffPayoutRepository:
                 from infrastructure.mysql.subsidy_confirmation_repository import confirm_reconciled_subsidy_scheme
                 confirm_reconciled_subsidy_scheme(self._connection, cases[0]['case_no'],
                     request.actor.actor_id, key.value, bank_row_id=row_id)
+        if receipt.event_type in {StaffPayoutEventType.REVERSAL, StaffPayoutEventType.RETURN}:
+            self._reverse_subsidy_coverage_for_reopen(request)
+
+    def _reverse_subsidy_coverage_for_reopen(self, request: StaffPayoutApplyRequest) -> None:
+        reference = _parse_reopen_reference(request.selection)
+        if reference.source_event_id <= 0:
+            return
+        new_event_id = self._event_ids.get(request.selection.reopen_fact_identity or "")
+        source_event_identity = (
+            f"staff-payout-event:{new_event_id}" if new_event_id else request.selection.reopen_fact_identity
+        )
+        if not source_event_identity:
+            return
+        with _mysql_cursor(self._connection) as raw_cursor:
+            cursor = cast(DictCursor, raw_cursor)
+            cursor.execute(
+                "SELECT links.id AS allocation_id,obligations.case_no "
+                "FROM staff_payout_obligation_links links "
+                "JOIN staff_obligations obligations ON obligations.obligation_identity=links.obligation_identity "
+                "JOIN staff_payout_events events ON events.id=links.payout_event_id "
+                "JOIN finance_import_rows bank ON bank.id=events.finance_import_row_id "
+                "WHERE links.payout_event_id=%s AND events.event_type='payout' "
+                "AND bank.format_id='taishin' AND bank.direction='outgoing' "
+                "ORDER BY obligations.case_no,links.id FOR UPDATE",
+                (reference.source_event_id,),
+            )
+            rows = tuple(cursor.fetchall())
+            targets: list[tuple[str, int]] = []
+            for row in rows:
+                case_no = str(row["case_no"])
+                if case_no not in self._reopen_coverage_cases:
+                    raise StaffPayoutRepositoryUnavailable(
+                        "staff payout coverage lock order unavailable"
+                    )
+                cursor.execute(
+                    "SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s FOR UPDATE",
+                    (case_no,),
+                )
+                if cursor.fetchone() is not None:
+                    targets.append((case_no, int(row["allocation_id"])))
+        if not targets:
+            return
+        from infrastructure.mysql.client_subsidy_obligation_writer import reverse_subsidy_coverage_for_source
+
+        for case_no, allocation_id in targets:
+            reverse_subsidy_coverage_for_source(
+                self._connection, case_no=case_no, source_kind="staff_allocation",
+                source_id=allocation_id, source_event_identity=source_event_identity,
+                actor=request.actor.actor_id,
+                reason=request.reason or "Original staff payout reversed",
+            )
 
     def query_staff_payables(self, staff_id: int) -> dict[str, object]:
         with _mysql_cursor(self._connection) as cursor:
@@ -313,18 +366,41 @@ class MySqlStaffPayoutRepository:
             cursor.fetchall()
             cursor.execute('SELECT case_no FROM government_subsidy_amount_controls WHERE case_no=%s FOR UPDATE', (case_no,))
             cursor.fetchall()
+        taishin_reopen_cases = (
+            _formal_taishin_reopen_cases(cursor, selection)
+            if for_update and selection.event_type is not StaffPayoutEventType.PAYOUT
+            else ()
+        )
+        if taishin_reopen_cases:
+            for case_no in taishin_reopen_cases:
+                cursor.execute('SELECT case_no FROM orders WHERE case_no=%s FOR UPDATE', (case_no,))
+                cursor.fetchall()
+            for case_no in taishin_reopen_cases:
+                cursor.execute('SELECT case_no FROM client_finance_accounts WHERE case_no=%s FOR UPDATE', (case_no,))
+                cursor.fetchone()
+            self._reopen_coverage_cases = taishin_reopen_cases
         account_version = (
-            _load_account_version(cursor, staff_id, lock=for_update)
+            _load_account_version(cursor, staff_id, lock=for_update, nowait=bool(taishin_reopen_cases))
             if obligation_rows
             else 0
         )
-        bank_rows = _load_selected_bank_rows(cursor, selection, for_update)
-        if for_update:
+        if taishin_reopen_cases:
+            # Taishin reopen already holds Orders/Client; do not wait behind Staff-first batch locks.
             obligation_rows = _load_obligation_rows(
                 cursor,
                 selection.obligation_identities,
                 lock=True,
+                nowait=True,
             )
+            bank_rows = _load_selected_bank_rows(cursor, selection, for_update)
+        else:
+            bank_rows = _load_selected_bank_rows(cursor, selection, for_update)
+            if for_update:
+                obligation_rows = _load_obligation_rows(
+                    cursor,
+                    selection.obligation_identities,
+                    lock=True,
+                )
         return self._assemble_facts(
             cursor,
             selection,
@@ -605,19 +681,28 @@ def _raise_if_transient(error: OperationalError) -> None:
         ) from error
 
 
-def _load_account_version(cursor, staff_id, *, lock):
+def _load_account_version(cursor, staff_id, *, lock, nowait=False):
     if not lock:
         return _read_account_version(cursor, staff_id, lock=False)
+    if nowait:
+        cursor.execute(
+            "SELECT aggregate_version FROM staff_payable_accounts "
+            "WHERE staff_id=%s FOR UPDATE NOWAIT",
+            (staff_id,),
+        )
+        row = cursor.fetchone()
+        if row is not None:
+            return int(row["aggregate_version"])
     cursor.execute(
         "INSERT IGNORE INTO staff_payable_accounts "
         "(staff_id,aggregate_version) VALUES (%s,0)",
         (staff_id,),
     )
-    return _read_account_version(cursor, staff_id, lock=True)
+    return _read_account_version(cursor, staff_id, lock=True, nowait=nowait)
 
 
-def _read_account_version(cursor, staff_id, *, lock):
-    suffix = " FOR UPDATE" if lock else ""
+def _read_account_version(cursor, staff_id, *, lock, nowait=False):
+    suffix = " FOR UPDATE NOWAIT" if lock and nowait else " FOR UPDATE" if lock else ""
     cursor.execute(
         "SELECT aggregate_version FROM staff_payable_accounts "
         f"WHERE staff_id=%s{suffix}",
@@ -627,9 +712,29 @@ def _read_account_version(cursor, staff_id, *, lock):
     return 0 if row is None else int(row["aggregate_version"])
 
 
-def _load_obligation_rows(cursor, identities, *, lock):
+def _formal_taishin_reopen_cases(cursor, selection) -> tuple[str, ...]:
+    reference = _parse_reopen_reference(selection)
+    if reference.source_event_id <= 0 or not selection.obligation_identities:
+        return ()
+    placeholders = _placeholders(selection.obligation_identities)
+    cursor.execute(
+        "SELECT DISTINCT obligations.case_no "
+        "FROM staff_payout_events events "
+        "JOIN finance_import_rows bank ON bank.id=events.finance_import_row_id "
+        "JOIN staff_payout_obligation_links links ON links.payout_event_id=events.id "
+        "JOIN staff_obligations obligations ON obligations.obligation_identity=links.obligation_identity "
+        "WHERE events.id=%s AND events.event_type='payout' "
+        "AND bank.format_id='taishin' AND bank.direction='outgoing' "
+        f"AND links.obligation_identity IN ({placeholders}) "
+        "ORDER BY obligations.case_no",
+        (reference.source_event_id, *selection.obligation_identities),
+    )
+    return tuple(str(row["case_no"]) for row in cursor.fetchall() if row.get("case_no"))
+
+
+def _load_obligation_rows(cursor, identities, *, lock, nowait=False):
     placeholders = _placeholders(identities)
-    suffix = " FOR UPDATE" if lock else ""
+    suffix = " FOR UPDATE NOWAIT" if lock and nowait else " FOR UPDATE" if lock else ""
     cursor.execute(
         "SELECT obligations.obligation_identity,obligations.staff_id,obligations.case_no,obligations.due_date,"
         + staff_obligation_funding_not_held() + " AS funding_not_held,"

@@ -2998,7 +2998,9 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
     from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 
     case_no = "coverage-balance-" + uuid4().hex[:12]
-    seed_historical_accounting_case(case_no, "補助市民", 160, 40)
+    staff_assignment = seed_historical_accounting_case(
+        case_no, "補助市民", 160, 40, with_staff=reversal_source == "staff_allocation",
+    )
     identity = case_no + ":coverage:first"
     connection = mysql_adapter.get_connection()
     try:
@@ -3019,6 +3021,56 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
             cash_id = cursor.lastrowid
             cursor.execute("INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,"
                            "amount_ntd,allocation_ordinal) VALUES(%s,%s,36000,1)", (cash_id, identity))
+            staff_allocation_id = 123
+            staff_payout_event_id = None
+            staff_obligation_identity = None
+            if reversal_source == "staff_allocation":
+                staff_id, assignment_id = staff_assignment
+                staff_obligation_identity = case_no + ":coverage:staff"
+                cursor.execute(
+                    "INSERT INTO staff_obligation_events(obligation_identity,assignment_id,case_no,staff_id,"
+                    "obligation_kind,direction,event_type,before_amount_ntd,after_amount_ntd,due_date,"
+                    "payroll_fingerprint,expected_payroll_version,resulting_payroll_version,idempotency_key,actor,reason) "
+                    "VALUES(%s,%s,%s,%s,'service_pay','payable_to_staff','established',0,48000,'2025-12-15',%s,0,1,%s,'synthetic','original staff payable')",
+                    (staff_obligation_identity, assignment_id, case_no, staff_id, "d" * 64,
+                     staff_obligation_identity + ":event"),
+                )
+                staff_event_id = cursor.lastrowid
+                cursor.execute(
+                    "INSERT INTO staff_obligations(obligation_identity,assignment_id,case_no,staff_id,obligation_kind,"
+                    "direction,amount_due_ntd,due_date,status,current_event_id,payroll_version,payout_history_exists) "
+                    "VALUES(%s,%s,%s,%s,'service_pay','payable_to_staff',48000,'2025-12-15','open',%s,1,1)",
+                    (staff_obligation_identity, assignment_id, case_no, staff_id, staff_event_id),
+                )
+                cursor.execute(
+                    "INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,debit,direction,"
+                    "bank_references,warnings,raw_payload,classification_type) "
+                    "VALUES(%s,'taishin','2025-12-20',12000,'outgoing','{}','[]','{}','staff_payout')",
+                    (uuid4().hex + uuid4().hex,),
+                )
+                staff_bank_id = cursor.lastrowid
+                cursor.execute(
+                    "INSERT INTO staff_payout_events(staff_id,finance_import_row_id,event_type,amount_ntd,occurred_on,"
+                    "bank_account_identity_hash,reconciliation_reference,idempotency_key,actor,reason) "
+                    "VALUES(%s,%s,'payout',12000,'2025-12-20',%s,%s,%s,'synthetic','original Taishin payout')",
+                    (staff_id, staff_bank_id, "a" * 64, case_no + ":staff-payout", case_no + ":staff-payout"),
+                )
+                staff_payout_event_id = cursor.lastrowid
+                cursor.execute(
+                    "INSERT INTO staff_payout_obligation_links(payout_event_id,obligation_identity,allocated_amount_ntd,"
+                    "allocation_ordinal) VALUES(%s,%s,12000,1)",
+                    (staff_payout_event_id, staff_obligation_identity),
+                )
+                staff_allocation_id = cursor.lastrowid
+                cursor.execute(
+                    "INSERT INTO staff_payable_projections(obligation_identity,staff_id,obligation_amount_ntd,net_paid_ntd,"
+                    "balance_ntd,status,aggregate_version,current_event_id) VALUES(%s,%s,48000,12000,36000,'partially_paid',1,%s)",
+                    (staff_obligation_identity, staff_id, staff_payout_event_id),
+                )
+                cursor.execute(
+                    "INSERT INTO staff_payable_accounts(staff_id,aggregate_version) VALUES(%s,1) "
+                    "ON DUPLICATE KEY UPDATE aggregate_version=1", (staff_id,),
+                )
         government_id = 456
         government_reversal_row = 0
         if reversal_source == "government_receipt":
@@ -3072,8 +3124,8 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
             finally:
                 observed.close()
 
-        source = VerifiedCoverageSource(case_no, 123, government_id, 12000, "gross")
-        payload = CoverageReceiptPayload(case_no, 123, government_id, (CoverageReceiptTarget(identity, 12000),),
+        source = VerifiedCoverageSource(case_no, staff_allocation_id, government_id, 12000, "gross")
+        payload = CoverageReceiptPayload(case_no, staff_allocation_id, government_id, (CoverageReceiptTarget(identity, 12000),),
                                          "synthetic", "verified exact test allocation",
                                          lineage=CoverageReceiptLineage(case_no, (cash_id,), "c" * 64,
                                                                         (CoverageTargetProof(identity, event_id),)))
@@ -3100,7 +3152,7 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
             with connection.cursor() as cursor:
                 cursor.execute("SELECT amount_due_ntd FROM client_obligations WHERE obligation_identity=%s", (identity,))
                 assert cursor.fetchone()["amount_due_ntd"] == 0
-            assert MySqlClientSubsidyCoverageReceipts(connection).load(case_no, 123) is not None
+            assert MySqlClientSubsidyCoverageReceipts(connection).load(case_no, staff_allocation_id) is not None
             raise RuntimeError("injected_after_balance_write")
         assert snapshot() == original
 
@@ -3130,7 +3182,7 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
                 source_event_identity=reversal_id, actor="synthetic", reason="verified reversal",
             )
 
-        source_id = {"staff_allocation": 123, "government_receipt": government_id, "customer_receipt": cash_id}[reversal_source]
+        source_id = {"staff_allocation": staff_allocation_id, "government_receipt": government_id, "customer_receipt": cash_id}[reversal_source]
         with MySqlUnitOfWork(connection) as uow:
             assert compensate(reversal_source, source_id + 1) == ()
             uow.commit()
@@ -3167,7 +3219,7 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
             connection.rollback()
             government_reversal = government_app.reverse(government_id, government_reversal_row, key, "synthetic")
             assert government_app.reverse(government_id, government_reversal_row, key, "synthetic") == government_reversal
-            compensated = MySqlClientSubsidyCoverageReceipts(connection).load(case_no, 123, reversal=True)
+            compensated = MySqlClientSubsidyCoverageReceipts(connection).load(case_no, staff_allocation_id, reversal=True)
             assert compensated is not None and compensated.payload.reversal is not None
             assert compensated.payload.reversal.source_event_identity == f"government-period:{government_reversal}"
         elif reversal_source == "customer_receipt":
@@ -3199,9 +3251,69 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
             receipt = application.apply(request)
             assert application.apply(request) == receipt
             assert receipt.account_version == 2
-            compensated = MySqlClientSubsidyCoverageReceipts(connection).load(case_no, 123, reversal=True)
+            compensated = MySqlClientSubsidyCoverageReceipts(connection).load(case_no, staff_allocation_id, reversal=True)
             assert compensated is not None and compensated.payload.reversal is not None
             assert compensated.payload.reversal.source_event_identity.startswith("client-ledger:")
+        elif reversal_source == "staff_allocation":
+            from api.dependencies.staff_payout import build_staff_payout_application
+            from domains.staff_payables.reconciliation import StaffPayoutEventType
+            from infrastructure.mysql import client_subsidy_obligation_writer
+            from infrastructure.mysql.staff_payout_repository import build_reversal_reopen_identity
+            from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+            from subsystems.staff_payables.payout_reconciliation import (
+                StaffPayoutApplyRequest, StaffPayoutReconciliationError, StaffPayoutSelection,
+            )
+
+            staff_app = build_staff_payout_application(connection)
+            selection = StaffPayoutSelection(
+                StaffPayoutEventType.REVERSAL, (), (staff_obligation_identity,),
+                reopen_fact_identity=build_reversal_reopen_identity(staff_payout_event_id, date(2025, 12, 21)),
+            )
+            correlation = CorrelationId(case_no + ":staff-reversal")
+            preview = staff_app.preview(selection, correlation)
+            request = StaffPayoutApplyRequest(
+                selection, ExpectedVersion(preview.staff_payables_version),
+                ExpectedVersion(preview.bank_facts_version), preview.fingerprint,
+                IdempotencyKey(case_no + ":staff-reversal"), ActorContext("synthetic"),
+                "Reverse original Taishin payout", correlation,
+            )
+
+            def fail_after_staff_compensation(*args, **kwargs):
+                reverse_subsidy_coverage_for_source(*args, **kwargs)
+                raise RuntimeError("injected_after_staff_compensation")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    client_subsidy_obligation_writer, "reverse_subsidy_coverage_for_source",
+                    fail_after_staff_compensation,
+                )
+                with pytest.raises(StaffPayoutReconciliationError, match="transaction_failed"):
+                    staff_app.apply(request)
+            assert snapshot() == applied_state
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT id FROM staff_payout_events WHERE reversal_of_event_id=%s", (staff_payout_event_id,),
+                )
+                assert cursor.fetchone() is None
+            connection.rollback()
+            reversed_staff = staff_app.apply(request)
+            assert reversed_staff.event_type is StaffPayoutEventType.REVERSAL
+            assert staff_app.apply(request) == reversed_staff
+            compensated = MySqlClientSubsidyCoverageReceipts(connection).load(
+                case_no, staff_allocation_id, reversal=True,
+            )
+            assert compensated is not None and compensated.payload.reversal is not None
+            assert compensated.payload.reversal.source_event_identity.startswith("staff-payout-event:")
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT amount_ntd FROM staff_payout_events WHERE reversal_of_event_id=%s", (staff_payout_event_id,),
+                )
+                assert [row["amount_ntd"] for row in cursor.fetchall()] == [12000]
+                cursor.execute(
+                    "SELECT net_paid_ntd,balance_ntd,status FROM staff_payable_projections WHERE obligation_identity=%s",
+                    (staff_obligation_identity,),
+                )
+                assert cursor.fetchone() == {"net_paid_ntd": 0, "balance_ntd": 48000, "status": "payable"}
         else:
             with MySqlUnitOfWork(connection) as uow:
                 (compensated,) = compensate(reversal_source, source_id)
@@ -3226,4 +3338,414 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
             uow.commit()
         assert snapshot() == compensated_state
     finally:
+        connection.close()
+
+
+def _seed_applied_staff_coverage_case():
+    from infrastructure.mysql.client_subsidy_coverage_receipt_repository import (
+        CoverageReceiptLineage,
+        CoverageReceiptPayload,
+        CoverageReceiptTarget,
+        CoverageTargetProof,
+    )
+    from infrastructure.mysql.client_subsidy_obligation_writer import (
+        PreparedCoverageTarget,
+        PreparedCoverageWrite,
+        VerifiedCoverageSource,
+        apply_subsidy_obligation_balance,
+    )
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+
+    case_no = "coverage-lock-" + uuid4().hex[:12]
+    staff_id, assignment_id = seed_historical_accounting_case(case_no, "補助市民", 160, 40, with_staff=True)
+    identity = case_no + ":coverage:first"
+    staff_obligation_identity = case_no + ":coverage:staff"
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            _historical_original_obligation(
+                cursor, case_no, identity, amount=12000, original_amount=48000, obligation_type="first",
+            )
+            cursor.execute("SELECT current_event_id FROM client_obligations WHERE obligation_identity=%s", (identity,))
+            event_id = cursor.fetchone()["current_event_id"]
+            cursor.execute(
+                "INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,credit,"
+                "direction,bank_references,warnings,raw_payload,classification_type) "
+                "VALUES(%s,'sinopac','2025-12-20',36000,'incoming','{}','[]','{}','client_receipt')",
+                (uuid4().hex + uuid4().hex,),
+            )
+            bank_id = cursor.lastrowid
+            cursor.execute(
+                "INSERT INTO client_ledger_entries(case_no,finance_import_row_id,entry_type,amount_ntd,"
+                "occurred_on,reconciliation_reference,idempotency_key,actor,reason) "
+                "VALUES(%s,%s,'receipt',36000,'2025-12-20',%s,%s,'synthetic','original receipt')",
+                (case_no, bank_id, case_no + ":ref", case_no + ":cash"),
+            )
+            cash_id = cursor.lastrowid
+            cursor.execute(
+                "INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,"
+                "amount_ntd,allocation_ordinal) VALUES(%s,%s,36000,1)",
+                (cash_id, identity),
+            )
+            cursor.execute(
+                "INSERT INTO staff_obligation_events(obligation_identity,assignment_id,case_no,staff_id,"
+                "obligation_kind,direction,event_type,before_amount_ntd,after_amount_ntd,due_date,"
+                "payroll_fingerprint,expected_payroll_version,resulting_payroll_version,idempotency_key,actor,reason) "
+                "VALUES(%s,%s,%s,%s,'service_pay','payable_to_staff','established',0,48000,'2025-12-15',%s,0,1,%s,'synthetic','original staff payable')",
+                (staff_obligation_identity, assignment_id, case_no, staff_id, "d" * 64,
+                 staff_obligation_identity + ":event"),
+            )
+            staff_event_id = cursor.lastrowid
+            cursor.execute(
+                "INSERT INTO staff_obligations(obligation_identity,assignment_id,case_no,staff_id,obligation_kind,"
+                "direction,amount_due_ntd,due_date,status,current_event_id,payroll_version,payout_history_exists) "
+                "VALUES(%s,%s,%s,%s,'service_pay','payable_to_staff',48000,'2025-12-15','open',%s,1,1)",
+                (staff_obligation_identity, assignment_id, case_no, staff_id, staff_event_id),
+            )
+            cursor.execute(
+                "INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,debit,direction,"
+                "bank_references,warnings,raw_payload,classification_type) "
+                "VALUES(%s,'taishin','2025-12-20',12000,'outgoing','{}','[]','{}','staff_payout')",
+                (uuid4().hex + uuid4().hex,),
+            )
+            staff_bank_id = cursor.lastrowid
+            cursor.execute(
+                "INSERT INTO staff_payout_events(staff_id,finance_import_row_id,event_type,amount_ntd,occurred_on,"
+                "bank_account_identity_hash,reconciliation_reference,idempotency_key,actor,reason) "
+                "VALUES(%s,%s,'payout',12000,'2025-12-20',%s,%s,%s,'synthetic','original Taishin payout')",
+                (staff_id, staff_bank_id, "a" * 64, case_no + ":staff-payout", case_no + ":staff-payout"),
+            )
+            staff_payout_event_id = cursor.lastrowid
+            cursor.execute(
+                "INSERT INTO staff_payout_obligation_links(payout_event_id,obligation_identity,allocated_amount_ntd,"
+                "allocation_ordinal) VALUES(%s,%s,12000,1)",
+                (staff_payout_event_id, staff_obligation_identity),
+            )
+            staff_allocation_id = cursor.lastrowid
+            cursor.execute(
+                "INSERT INTO staff_payable_projections(obligation_identity,staff_id,obligation_amount_ntd,net_paid_ntd,"
+                "balance_ntd,status,aggregate_version,current_event_id) VALUES(%s,%s,48000,12000,36000,'partially_paid',1,%s)",
+                (staff_obligation_identity, staff_id, staff_payout_event_id),
+            )
+            cursor.execute(
+                "INSERT INTO staff_payable_accounts(staff_id,aggregate_version) VALUES(%s,1) "
+                "ON DUPLICATE KEY UPDATE aggregate_version=1",
+                (staff_id,),
+            )
+        connection.commit()
+        payload = CoverageReceiptPayload(
+            case_no, staff_allocation_id, 456, (CoverageReceiptTarget(identity, 12000),),
+            "synthetic", "verified exact test allocation",
+            lineage=CoverageReceiptLineage(case_no, (cash_id,), "c" * 64, (CoverageTargetProof(identity, event_id),)),
+        )
+        command = PreparedCoverageWrite(
+            payload,
+            VerifiedCoverageSource(case_no, staff_allocation_id, 456, 12000, "gross"),
+            0,
+            "a" * 64,
+            (PreparedCoverageTarget(identity, 48000, 36000, 0, 12000, event_id),),
+        )
+        with MySqlUnitOfWork(connection) as uow:
+            apply_subsidy_obligation_balance(connection, command)
+            uow.commit()
+    finally:
+        connection.close()
+    return {
+        "case_no": case_no,
+        "identity": identity,
+        "staff_id": staff_id,
+        "staff_obligation_identity": staff_obligation_identity,
+        "staff_payout_event_id": staff_payout_event_id,
+        "staff_allocation_id": staff_allocation_id,
+    }
+
+
+def _staff_coverage_snapshot(seeded):
+    from infrastructure.mysql.client_subsidy_coverage_receipt_repository import MySqlClientSubsidyCoverageReceipts
+
+    observed = mysql_adapter.get_connection()
+    try:
+        with observed.cursor() as cursor:
+            cursor.execute(
+                "SELECT amount_due_ntd,status,projection_version FROM client_obligations "
+                "WHERE case_no=%s AND obligation_type='first'",
+                (seeded["case_no"],),
+            )
+            client_obligation = cursor.fetchone()
+            cursor.execute(
+                "SELECT entry_type,amount_ntd FROM client_ledger_entries WHERE case_no=%s ORDER BY id",
+                (seeded["case_no"],),
+            )
+            ledger = tuple(cursor.fetchall())
+            cursor.execute(
+                "SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s",
+                (seeded["case_no"],),
+            )
+            client_version = cursor.fetchone()["aggregate_version"]
+            cursor.execute(
+                "SELECT net_paid_ntd,balance_ntd,status FROM staff_payable_projections "
+                "WHERE obligation_identity=%s",
+                (seeded["staff_obligation_identity"],),
+            )
+            staff_projection = cursor.fetchone()
+            cursor.execute(
+                "SELECT COUNT(*) AS reversal_count FROM staff_payout_events WHERE reversal_of_event_id=%s",
+                (seeded["staff_payout_event_id"],),
+            )
+            reversal_count = cursor.fetchone()["reversal_count"]
+        return {
+            "client_obligation": client_obligation,
+            "ledger": ledger,
+            "client_version": client_version,
+            "receipts": MySqlClientSubsidyCoverageReceipts(observed).list_for_case(seeded["case_no"]).receipts,
+            "staff_projection": staff_projection,
+            "reversal_count": reversal_count,
+        }
+    finally:
+        observed.close()
+
+
+def _staff_reversal_request(seeded, connection):
+    from api.dependencies.staff_payout import build_staff_payout_application
+    from domains.staff_payables.reconciliation import StaffPayoutEventType
+    from infrastructure.mysql.staff_payout_repository import build_reversal_reopen_identity
+    from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+    from subsystems.staff_payables.payout_reconciliation import StaffPayoutApplyRequest, StaffPayoutSelection
+
+    selection = StaffPayoutSelection(
+        StaffPayoutEventType.REVERSAL,
+        (),
+        (seeded["staff_obligation_identity"],),
+        reopen_fact_identity=build_reversal_reopen_identity(seeded["staff_payout_event_id"], date(2025, 12, 21)),
+    )
+    correlation = CorrelationId(seeded["case_no"] + ":staff-reversal")
+    preview = build_staff_payout_application(connection).preview(selection, correlation)
+    return StaffPayoutApplyRequest(
+        selection,
+        ExpectedVersion(preview.staff_payables_version),
+        ExpectedVersion(preview.bank_facts_version),
+        preview.fingerprint,
+        IdempotencyKey(seeded["case_no"] + ":staff-reversal"),
+        ActorContext("synthetic"),
+        "Reverse original Taishin payout",
+        correlation,
+    )
+
+
+def test_staff_coverage_reversal_backfill_lock_fails_closed_then_retries(database, monkeypatch):
+    """Lock-order scope only: SQL holds the Staff-first lock used by payroll-backfill resolve.
+
+    This is not an end-to-end payroll-backfill Finance Import entry test.
+    """
+    import threading
+
+    from api.dependencies.staff_payout import build_staff_payout_application
+    from domains.staff_payables.reconciliation import StaffPayoutEventType
+    from infrastructure.mysql import staff_payout_repository
+    from subsystems.staff_payables.payout_reconciliation import StaffPayoutReconciliationError
+
+    seeded = _seed_applied_staff_coverage_case()
+    applied_state = _staff_coverage_snapshot(seeded)
+    connection = mysql_adapter.get_connection()
+    batch_locked = threading.Event()
+    reversal_at_staff_lock = threading.Event()
+    batch_orders_acquired = threading.Event()
+    release_batch = threading.Event()
+    batch_errors = []
+    reversal_outcome = {}
+
+    original_load_obligation_rows = staff_payout_repository._load_obligation_rows
+
+    def signal_staff_lock(cursor, identities, *, lock, nowait=False):
+        if lock and tuple(identities) == (seeded["staff_obligation_identity"],):
+            reversal_at_staff_lock.set()
+        return original_load_obligation_rows(cursor, identities, lock=lock, nowait=nowait)
+
+    monkeypatch.setattr(staff_payout_repository, "_load_obligation_rows", signal_staff_lock)
+
+    def batch():
+        batch_connection = mysql_adapter.get_connection()
+        try:
+            with batch_connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT obligation_identity FROM staff_obligations WHERE obligation_identity=%s FOR UPDATE",
+                    (seeded["staff_obligation_identity"],),
+                )
+                assert cursor.fetchone() is not None
+                batch_locked.set()
+                assert reversal_at_staff_lock.wait(10)
+                cursor.execute("SELECT case_no FROM orders WHERE case_no=%s FOR UPDATE", (seeded["case_no"],))
+                assert cursor.fetchone() is not None
+                batch_orders_acquired.set()
+                release_batch.wait(10)
+            batch_connection.rollback()
+        except BaseException as error:
+            batch_errors.append(error)
+            batch_locked.set()
+            batch_orders_acquired.set()
+        finally:
+            batch_connection.close()
+
+    def reversal():
+        reversal_connection = mysql_adapter.get_connection()
+        try:
+            assert batch_locked.wait(10)
+            reversal_outcome["receipt"] = build_staff_payout_application(reversal_connection).apply(request)
+        except BaseException as error:
+            reversal_outcome["error"] = error
+        finally:
+            reversal_connection.close()
+
+    try:
+        request = _staff_reversal_request(seeded, connection)
+        batch_thread = threading.Thread(target=batch)
+        reversal_thread = threading.Thread(target=reversal)
+        batch_thread.start()
+        reversal_thread.start()
+        reversal_thread.join(10)
+        assert not reversal_thread.is_alive()
+        assert batch_orders_acquired.wait(10)
+        assert isinstance(reversal_outcome.get("error"), StaffPayoutReconciliationError)
+        assert "receipt" not in reversal_outcome
+        assert _staff_coverage_snapshot(seeded) == applied_state
+        release_batch.set()
+        batch_thread.join(10)
+        assert not batch_thread.is_alive()
+        assert batch_errors == []
+
+        connection.rollback()
+        receipt = build_staff_payout_application(connection).apply(request)
+        assert receipt.event_type is StaffPayoutEventType.REVERSAL
+        compensated_state = _staff_coverage_snapshot(seeded)
+        assert compensated_state["client_obligation"] == {
+            "amount_due_ntd": 12000,
+            "status": "open",
+            "projection_version": 2,
+        }
+        assert compensated_state["ledger"] == ({"entry_type": "receipt", "amount_ntd": 36000},)
+        assert compensated_state["client_version"] == 2
+        assert len(compensated_state["receipts"]) == 2
+        assert compensated_state["staff_projection"] == {
+            "net_paid_ntd": 0,
+            "balance_ntd": 48000,
+            "status": "payable",
+        }
+        assert compensated_state["reversal_count"] == 1
+    finally:
+        release_batch.set()
+        connection.close()
+
+
+def test_staff_coverage_reversal_orders_lock_serializes_then_succeeds(database):
+    """Lock-order scope only: SQL holds Orders/Client in owner order before reversal.
+
+    This is not an end-to-end Finance Import batch entry test.
+    """
+    import threading
+
+    from api.dependencies.staff_payout import build_staff_payout_application
+    from domains.staff_payables.reconciliation import StaffPayoutEventType
+
+    seeded = _seed_applied_staff_coverage_case()
+    applied_state = _staff_coverage_snapshot(seeded)
+    connection = mysql_adapter.get_connection()
+    holder_locked = threading.Event()
+    release_holder = threading.Event()
+    holder_errors = []
+    reversal_outcome = {}
+
+    def holder():
+        holder_connection = mysql_adapter.get_connection()
+        try:
+            with holder_connection.cursor() as cursor:
+                cursor.execute("SELECT case_no FROM orders WHERE case_no=%s FOR UPDATE", (seeded["case_no"],))
+                assert cursor.fetchone() is not None
+                cursor.execute(
+                    "SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s FOR UPDATE",
+                    (seeded["case_no"],),
+                )
+                assert cursor.fetchone() is not None
+                holder_locked.set()
+                release_holder.wait(10)
+            holder_connection.rollback()
+        except BaseException as error:
+            holder_errors.append(error)
+            holder_locked.set()
+        finally:
+            holder_connection.close()
+
+    def reversal():
+        reversal_connection = mysql_adapter.get_connection()
+        try:
+            reversal_outcome["receipt"] = build_staff_payout_application(reversal_connection).apply(request)
+        except BaseException as error:
+            reversal_outcome["error"] = error
+        finally:
+            reversal_connection.close()
+
+    try:
+        request = _staff_reversal_request(seeded, connection)
+        holder_thread = threading.Thread(target=holder)
+        holder_thread.start()
+        assert holder_locked.wait(10)
+        reversal_thread = threading.Thread(target=reversal)
+        reversal_thread.start()
+        reversal_thread.join(0.5)
+        assert reversal_thread.is_alive()
+        assert _staff_coverage_snapshot(seeded) == applied_state
+        release_holder.set()
+        reversal_thread.join(10)
+        assert not reversal_thread.is_alive()
+        holder_thread.join(10)
+        assert not holder_thread.is_alive()
+        assert holder_errors == []
+        assert reversal_outcome["receipt"].event_type is StaffPayoutEventType.REVERSAL
+        compensated_state = _staff_coverage_snapshot(seeded)
+        assert compensated_state["client_obligation"]["amount_due_ntd"] == 12000
+        assert compensated_state["ledger"] == ({"entry_type": "receipt", "amount_ntd": 36000},)
+        assert compensated_state["client_version"] == 2
+        assert len(compensated_state["receipts"]) == 2
+        assert compensated_state["reversal_count"] == 1
+    finally:
+        release_holder.set()
+        connection.close()
+
+
+def test_staff_coverage_reversal_staff_account_lock_fails_closed_then_retries(database):
+    """Lock-order scope only: SQL holds the Staff account lock before Taishin reversal.
+
+    This checks the pre-obligation Staff account gate; it is not a Finance Import entry test.
+    """
+    from api.dependencies.staff_payout import build_staff_payout_application
+    from domains.staff_payables.reconciliation import StaffPayoutEventType
+    from subsystems.staff_payables.payout_reconciliation import StaffPayoutReconciliationError
+
+    seeded = _seed_applied_staff_coverage_case()
+    applied_state = _staff_coverage_snapshot(seeded)
+    connection = mysql_adapter.get_connection()
+    holder = mysql_adapter.get_connection()
+    try:
+        request = _staff_reversal_request(seeded, connection)
+        with holder.cursor() as cursor:
+            cursor.execute(
+                "SELECT aggregate_version FROM staff_payable_accounts WHERE staff_id=%s FOR UPDATE",
+                (seeded["staff_id"],),
+            )
+            assert cursor.fetchone() is not None
+        with pytest.raises(StaffPayoutReconciliationError, match="transaction_failed"):
+            build_staff_payout_application(connection).apply(request)
+        assert _staff_coverage_snapshot(seeded) == applied_state
+        holder.rollback()
+        connection.rollback()
+        receipt = build_staff_payout_application(connection).apply(request)
+        assert receipt.event_type is StaffPayoutEventType.REVERSAL
+        compensated_state = _staff_coverage_snapshot(seeded)
+        assert compensated_state["client_obligation"]["amount_due_ntd"] == 12000
+        assert compensated_state["ledger"] == ({"entry_type": "receipt", "amount_ntd": 36000},)
+        assert compensated_state["client_version"] == 2
+        assert len(compensated_state["receipts"]) == 2
+        assert compensated_state["reversal_count"] == 1
+    finally:
+        holder.rollback()
+        holder.close()
         connection.close()
