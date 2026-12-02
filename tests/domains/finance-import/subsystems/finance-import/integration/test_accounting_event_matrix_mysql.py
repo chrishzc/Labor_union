@@ -1231,10 +1231,27 @@ def _shorten_matrix_service(case, service_dates):
     checked(http.post(terms_url + '/apply', json=applied_terms, headers={'Idempotency-Key': case + ':shorten'}))
 
 
+def _confirm_matrix_split_scheme(case):
+    plan_url = f'/api/v1/finance-import/cases/{case}/accounting/subsidy-plan'
+    command = {'scheme': 'split', 'expected_version': 0}
+    plan = checked(http.post(plan_url + '/preview', json=command))
+    body = {**command, 'preview_fingerprint': plan['preview_fingerprint']}
+    headers = {'Idempotency-Key': case + ':terminal-receipt-split'}
+    applied = checked(http.post(plan_url, json=body, headers=headers))
+    after = snapshot(case)
+    assert checked(http.post(plan_url, json=body, headers=headers)) == applied
+    assert snapshot(case) == after
+
+
 @pytest.mark.parametrize("import_before_completion", [True, False])
-@pytest.mark.parametrize("bank_amount,refund_due,expected_scheme", [(50000, 14000, 'unknown'), (24000, 0, 'split')])
+@pytest.mark.parametrize(
+    "days,bank_amount,confirmed_split,service_due,refund_due,expected_scheme",
+    [(15, 50000, False, 36000, 0, 'unknown'), (15, 24000, False, 36000, 0, 'split'),
+     (6, 12000, True, 2400, 9600, 'split')],
+    ids=['unconfirmed-surplus', 'receipt-confirms-split', 'formal-split-before-receipt'],
+)
 def test_terminal_sinopac_receipt_uses_formally_shortened_service_without_cancellation(
-    import_before_completion, bank_amount, refund_due, expected_scheme,
+    import_before_completion, days, bank_amount, confirmed_split, service_due, refund_due, expected_scheme,
 ):
     case, _ = new_case()
     seed_service(case)
@@ -1243,10 +1260,12 @@ def test_terminal_sinopac_receipt_uses_formally_shortened_service_without_cancel
     assert int(checked(http.get(accounting_url))['case_total_ntd']) == 72000
     if import_before_completion:
         bid, _ = stage(case, bank_amount, 14, incoming=True)
-    service_dates = [f'2026-10-{day:02d}' for day in range(1, 16)]
+    service_dates = [f'2026-10-{day:02d}' for day in range(1, days + 1)]
     _shorten_matrix_service(case, service_dates)
     if snapshot(case)['order'][0]['status'] != '訂單完成':
         complete(case)
+    if confirmed_split:
+        _confirm_matrix_split_scheme(case)
     if not import_before_completion:
         bid, _ = stage(case, bank_amount, 14, incoming=True)
     before = snapshot(case)
@@ -1254,31 +1273,55 @@ def test_terminal_sinopac_receipt_uses_formally_shortened_service_without_cancel
     assert before['order'][0]['status'] == '訂單完成'
     assert [str(row['work_date']) for row in before['schedule']] == service_dates
     assert not rows('SELECT id FROM order_cancellation_apply_receipts WHERE case_no=%s', (case,))
+    before_scheme = 'split' if confirmed_split else 'unknown'
     assert (int(before_accounting['case_total_ntd']), int(before_accounting['subsidy_ntd']), before_accounting['scheme']) == (
-        36000, 12000, 'unknown',
+        days * 8 * 300, 12000, before_scheme,
     )
     url = '/api/v1/finance-import/corrections'
     selection = {'row_identity': f'finance-import-row:{bid}', 'classification_type': 'client_receipt',
                  'target_obligation_identities': [], 'service_end_case_no': case,
                  'evidence': ['synthetic bank receipt after actual service'], 'reason': 'confirmed exact case'}
     preview = checked(http.post(url + '/preview', json=selection))
-    # This fixture's standard rate is NT$300/h, fifteen verified eight-hour days.
     summary = preview['candidate']['service_end_receipt']
-    assert summary['service_due_ntd'] == 36000 and summary['new_refund_ntd'] == refund_due
+    assert summary['service_due_ntd'] == service_due and summary['new_refund_ntd'] == refund_due
+    assert summary['pending_refund_ntd'] == refund_due
     assert snapshot(case) == before
-    assert checked(http.get(accounting_url))['scheme'] == 'unknown'
+    assert checked(http.get(accounting_url))['scheme'] == before_scheme
     body = {**selection, **{f'expected_{k}_version': preview[f'{k}_version'] for k in
                             ('batch', 'canonical_fact', 'alert')}, 'preview_fingerprint': preview['preview_fingerprint']}
-    jobs(checked(http.post(url + '/apply', json=body, headers={'Idempotency-Key': case + ':late-early-end'}), 202))
+    headers = {'Idempotency-Key': case + ':late-early-end'}
+    jobs(checked(http.post(url + '/apply', json=body, headers=headers), 202))
     after = snapshot(case)
     assert after['order'] == before['order'] and after['schedule'] == before['schedule']
     assert [(item['entry_type'], item['amount_ntd']) for item in after['ledger']] == [('receipt', bank_amount)]
     assert [(item['status'], item['amount_due_ntd']) for item in after['client']
             if item['obligation_type'] == 'refund'] == ([('open', refund_due)] if refund_due else [])
+    assert not any(item['obligation_type'] == 'subsidy_return' for item in after['client'])
+    assert rows('SELECT finance_import_row_id FROM client_ledger_entries WHERE id=%s',
+                (after['ledger'][0]['id'],)) == [{'finance_import_row_id': bid}]
+    assert rows('SELECT direction,reconciliation_status FROM finance_import_rows WHERE id=%s', (bid,)) == [
+        {'direction': 'incoming', 'reconciliation_status': 'reconciled'},
+    ]
+    assert checked(http.post(url + '/apply', json=body, headers=headers), 202)['replayed'] is True
+    assert snapshot(case) == after
     accounting = checked(http.get(accounting_url))
     assert accounting['scheme'] == expected_scheme
     if expected_scheme == 'split':
-        assert accounting['subsidy_plan']['events'][-1]['source'] == 'receipt'
+        assert accounting['subsidy_plan']['events'][-1]['source'] == ('manual' if confirmed_split else 'receipt')
+    else:
+        allocation_sql = ('SELECT obligation_identity,amount_ntd FROM client_ledger_obligation_allocations '
+                          'WHERE ledger_entry_id=%s ORDER BY allocation_ordinal')
+        ledger_id = after['ledger'][0]['id']
+        allocated = rows(allocation_sql, (ledger_id,))
+        assert sum(item['amount_ntd'] for item in allocated) == 36000
+        _confirm_matrix_split_scheme(case)
+        confirmed = snapshot(case)
+        assert checked(http.get(accounting_url))['scheme'] == 'split'
+        assert confirmed['ledger'] == after['ledger']
+        assert rows(allocation_sql, (ledger_id,)) == allocated
+        assert [(item['status'], item['amount_due_ntd']) for item in confirmed['client']
+                if item['obligation_type'] == 'refund'] == [('open', 26000)]
+        assert not any(item['obligation_type'] == 'subsidy_return' for item in confirmed['client'])
 
 
 def test_terminal_sinopac_receipt_keeps_current_shortened_total_after_holiday_change():

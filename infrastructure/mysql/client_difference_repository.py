@@ -2,11 +2,13 @@
 File: client_difference_repository.py
 Description: 客戶帳務差額處置與金額更正寫入器，保留真實金流，更正退款缺受款帳戶允許保持待補。
 """
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from hashlib import sha256
 import json
 from zoneinfo import ZoneInfo
+
+from pymysql.cursors import DictCursor
 
 from domains.client_finance.difference_resolution import (
     ClientDifferenceConflict, ClientDifferenceTarget, CLIENT_DIFFERENCE_LABELS,
@@ -359,6 +361,27 @@ def _refund_due_date(formal_end_date):
     return date(year, month, 15)
 
 
+_COMPLETED_TERMINAL_RECEIPT = (
+    "JSON_TYPE(JSON_EXTRACT(late.result_snapshot,'$.late_service_end_receipt.cancellation_event_id'))='NULL'"
+)
+
+
+def _unallocated_completed_receipt_cash(cursor: DictCursor, case_no: str) -> int:
+    """Read only the residual of formally posted receipts for shortened service."""
+    cursor.execute(
+        "SELECT COALESCE(SUM((CASE WHEN e.entry_type='receipt' THEN 1 ELSE -1 END) * "
+        "(e.amount_ntd-COALESCE((SELECT SUM(a.amount_ntd) FROM client_ledger_obligation_allocations a "
+        "WHERE a.ledger_entry_id=e.id),0))),0) AS amount "
+        "FROM client_finance_apply_receipts late JOIN client_ledger_entries e ON e.case_no=late.case_no AND "
+        "((e.entry_type='receipt' AND e.id=JSON_EXTRACT(late.result_snapshot,'$.late_service_end_receipt.ledger_entry_id')) "
+        "OR (e.entry_type='reversal' AND e.reversal_of_entry_id="
+        "JSON_EXTRACT(late.result_snapshot,'$.late_service_end_receipt.ledger_entry_id'))) "
+        f"WHERE late.case_no=%s AND {_COMPLETED_TERMINAL_RECEIPT}",
+        (case_no,),
+    )
+    return int(cursor.fetchone()['amount'])
+
+
 def reconcile_completed_case_refund(cursor, case_no, *, before_effective, frozen_identities, key, actor, reason, version, formal_end_date, require_amount_change=False):
     """Once-per-case general refund reconciliation for completed cases.
 
@@ -415,20 +438,27 @@ def reconcile_completed_case_refund(cursor, case_no, *, before_effective, frozen
         'AND NOT EXISTS(SELECT 1 FROM client_receipt_overage_dispositions d '
         'WHERE d.refund_obligation_identity=o.obligation_identity)'
     )
+    refund_scope = (
+        f"(o.source_obligation_identity IN ({placeholders}) OR EXISTS ("
+        "SELECT 1 FROM client_finance_apply_receipts late WHERE late.case_no=o.case_no "
+        f"AND {_COMPLETED_TERMINAL_RECEIPT} AND o.obligation_identity="
+        "JSON_UNQUOTE(JSON_EXTRACT(late.result_snapshot,'$.late_service_end_receipt.refund_identity'))))"
+    )
     cursor.execute('SELECT COALESCE(SUM(CASE WHEN l.entry_type=\'refund\' THEN a.amount_ntd '
         'WHEN l.entry_type IN (\'reversal\',\'refund_reversal\') THEN -a.amount_ntd ELSE 0 END),0) amount '
         'FROM client_ledger_obligation_allocations a JOIN client_ledger_entries l ON l.id=a.ledger_entry_id '
         'JOIN client_obligations o ON o.obligation_identity=a.obligation_identity '
-        f"WHERE o.case_no=%s AND o.obligation_type='refund' AND o.source_obligation_identity IN ({placeholders}) "
+        f"WHERE o.case_no=%s AND o.obligation_type='refund' AND {refund_scope} "
         f"{overage_exclusion}",
         (case_no, *stage_ids))
     refunded = int(cursor.fetchone()['amount'])
     cursor.execute('SELECT o.*,e.after_amount_ntd nominal FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id '
-        f"WHERE o.case_no=%s AND o.obligation_type='refund' AND o.source_obligation_identity IN ({placeholders}) "
+        f"WHERE o.case_no=%s AND o.obligation_type='refund' AND {refund_scope} "
         f"AND o.status='open' {overage_exclusion} ORDER BY o.obligation_identity FOR UPDATE", (case_no, *stage_ids))
     pending_rows = cursor.fetchall()
     current_pending = sum(int(item['amount_due_ntd']) for item in pending_rows)
-    refund_balance = _completed_refund_balance(cursor, case_no, after_stages, merged_after)
+    unallocated_cash = _unallocated_completed_receipt_cash(cursor, case_no)
+    refund_balance = _completed_refund_balance(cursor, case_no, after_stages, merged_after, unallocated_cash)
     # Manual close_refund intentionally leaves the nominal event untouched
     # and writes no cash or noncash disposition, so the waived principal is
     # the gap nominal - due - cash - noncash. Settlement, reversal, noncash
@@ -437,7 +467,7 @@ def reconcile_completed_case_refund(cursor, case_no, *, before_effective, frozen
     # a waived row cancelled by a later reduction keeps its gap.
     cursor.execute('SELECT o.obligation_identity,o.amount_due_ntd,e.after_amount_ntd nominal '
         'FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id '
-        f"WHERE o.case_no=%s AND o.obligation_type='refund' AND o.source_obligation_identity IN ({placeholders}) "
+        f"WHERE o.case_no=%s AND o.obligation_type='refund' AND {refund_scope} "
         "AND o.status IN ('open','settled','cancelled') "
         f"{overage_exclusion} ORDER BY o.obligation_identity FOR UPDATE", (case_no, *stage_ids))
     waived = sum(max(0, int(row['nominal']) - int(row['amount_due_ntd'])
@@ -482,7 +512,7 @@ def reconcile_completed_case_refund(cursor, case_no, *, before_effective, frozen
     managed_remaining = sum(int(item['amount_due_ntd']) for item, _ in adjustable)
     protected_remaining = sum(int(item['amount_due_ntd']) for item, _, _, managed in adjustments
                               if not managed and item['status'] == 'open')
-    has_cash = any(cash for _, cash, _ in after_stages)
+    has_cash = unallocated_cash > 0 or any(cash for _, cash, _ in after_stages)
     customer_balance = refund_balance if has_cash and refund_balance is not None else merged_after
     needed = max(0, customer_balance + refunded - open_stages - protected_remaining)
     if delta_total < 0 and needed < managed_remaining:
@@ -550,32 +580,54 @@ def _reduce_completed_adjustments(cursor, adjustments, amount, key, actor, reaso
     return changed
 
 
-def _completed_refund_balance(cursor, case_no, stages, stage_balance):
-    cash = sum(stage[1] for stage in stages)
-    if cash <= 0:
-        return 0
+@dataclass(frozen=True, slots=True)
+class CompletedRefundPayable:
+    amount_ntd: int
+    uses_split_self_pay: bool = False
+
+
+def query_completed_refund_payable(
+    cursor: DictCursor, case_no: str, billed_ntd: int, *, lock: bool = False,
+) -> CompletedRefundPayable | None:
+    """Use the same formal scheme for late receipts and completed-case adjustments."""
     from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
 
-    subsidy = query_case_subsidy_amount(cursor.connection, case_no).amount_ntd
+    subsidy = query_case_subsidy_amount(cursor.connection, case_no, lock=lock).amount_ntd
     if subsidy == 0:
-        return stage_balance
+        return CompletedRefundPayable(billed_ntd)
     if subsidy is None:
         return None
     from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
 
-    case = build_accounting_workspace(cursor.connection, include_staff_availability=False).query(case_no)
+    case = build_accounting_workspace(cursor.connection, include_staff_availability=False).query(
+        case_no, for_update=lock,
+    )
     if case.scheme_conflict or case.scheme not in {'split', 'advance', 'direct'}:
         return None
     if case.scheme != 'split':
-        return stage_balance
+        return CompletedRefundPayable(billed_ntd)
     total = case.scheme_case_total_ntd
     if total is None or not 0 < subsidy <= total:
         return None
     self_pay = total - subsidy
-    billed = sum(stage[0] for stage in stages)
-    if billed not in {self_pay, total}:
+    if billed_ntd not in {self_pay, total}:
         return None
-    return merged_same_purpose_balance(((self_pay, cash, 0),))
+    return CompletedRefundPayable(self_pay, uses_split_self_pay=True)
+
+
+def _completed_refund_balance(
+    cursor: DictCursor, case_no: str, stages: list[tuple[int, int, int]],
+    stage_balance: int, unallocated_cash: int,
+) -> int | None:
+    cash = sum(stage[1] for stage in stages) + unallocated_cash
+    if cash <= 0:
+        return 0
+    payable = query_completed_refund_payable(cursor, case_no, sum(stage[0] for stage in stages))
+    if payable is None:
+        return None
+    if not payable.uses_split_self_pay:
+        return stage_balance - unallocated_cash
+    return merged_same_purpose_balance(((payable.amount_ntd, cash, 0),))
 
 
 def reconcile_refund_at_service_completion(cursor, case_no, *, key, actor, reason):

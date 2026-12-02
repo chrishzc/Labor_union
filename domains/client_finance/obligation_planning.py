@@ -270,6 +270,7 @@ class LateServiceEndReceiptBalance:
 def build_late_service_end_receipt_balance(
     *, service_due: MoneyNTD, authorized_fee: MoneyNTD, net_cash_before: MoneyNTD,
     confirmed_bank_receipt: MoneyNTD, existing_pending_refund: MoneyNTD,
+    defer_refund: bool = False,
 ) -> LateServiceEndReceiptBalance:
     """Calculate the incremental balance; the caller owns source and case validation."""
     _require_nonnegative_money(service_due, "service amount")
@@ -280,6 +281,8 @@ def build_late_service_end_receipt_balance(
     require_positive_integer(confirmed_bank_receipt.amount, "bank receipt amount")
     received = net_cash_before.amount + confirmed_bank_receipt.amount
     charge, refund = _client_cash_balance(service_due.amount, authorized_fee.amount, received)
+    if defer_refund:
+        refund = existing_pending_refund.amount
     if existing_pending_refund.amount > refund:
         raise ValueError("late_service_end_receipt_existing_refund_requires_review")
     refund_increment = refund - existing_pending_refund.amount

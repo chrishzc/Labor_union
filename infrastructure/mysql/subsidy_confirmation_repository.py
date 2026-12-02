@@ -566,17 +566,16 @@ def preview_manual_subsidy_plan(connection, case_no, scheme, version, *, for_upd
 
 def apply_manual_subsidy_plan(connection, preview, actor, key):
     from shared_kernel.identities import ActorContext
-    if preview.blocker:
-        return  # The reviewed command confirms only the arrangement, not blocked money actions.
-    if preview.refund_plan is not None:
-        source = f'{preview.case_no}:manual-plan:{preview.plan_version + 1}'
-        persist_confirmed_refund(connection, preview.case_no, preview.refund_plan,
-            ActorContext(actor), IdempotencyKey(key), CorrelationId('subsidy-plan:' + preview.case_no), source)
-    if preview.installments:
-        from infrastructure.mysql.payroll_installments import establish_confirmed_subsidy_installments
-        with connection.cursor() as cursor:
-            establish_confirmed_subsidy_installments(cursor, preview.staff_identity, preview.installments,
-                replace_unpaid_client_only=preview.replace_unpaid_client_only)
+    if not preview.blocker:
+        if preview.refund_plan is not None:
+            source = f'{preview.case_no}:manual-plan:{preview.plan_version + 1}'
+            persist_confirmed_refund(connection, preview.case_no, preview.refund_plan,
+                ActorContext(actor), IdempotencyKey(key), CorrelationId('subsidy-plan:' + preview.case_no), source)
+        if preview.installments:
+            from infrastructure.mysql.payroll_installments import establish_confirmed_subsidy_installments
+            with connection.cursor() as cursor:
+                establish_confirmed_subsidy_installments(cursor, preview.staff_identity, preview.installments,
+                    replace_unpaid_client_only=preview.replace_unpaid_client_only)
     if not preview.confirmation_only:
         from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
 

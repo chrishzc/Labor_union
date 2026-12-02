@@ -36,8 +36,10 @@ def terminal_receipt_allocations(
 ) -> tuple[tuple[LateReceiptOpenBalance, int], ...]:
     """Only consume existing earned balances; never create a receivable to fit cash."""
     receivables = tuple(i for i in preview.open_balances if i.direction == "receivable_from_client")
-    previous_cash = preview.balance.net_received_ntd - preview.bank_amount_ntd
-    before_due = max(0, preview.service_due_ntd + preview.fee_ntd - previous_cash)
+    before_due = preview.allocation_due_ntd
+    if before_due is None:
+        previous_cash = preview.balance.net_received_ntd - preview.bank_amount_ntd
+        before_due = max(0, preview.service_due_ntd + preview.fee_ntd - previous_cash)
     if sum(i.amount_ntd for i in receivables) != before_due:
         raise ValueError("late_service_end_receipt_open_amount_requires_review")
     if any(i.obligation_type not in {"deposit", "first", "second", "adjustment"} for i in receivables):

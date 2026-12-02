@@ -19,6 +19,7 @@ from domains.client_finance.obligation_planning import (
 )
 from domains.finance_import.cancellation_code import resolve_finance_cancellation_code
 from domains.orders.lifecycle import OrderLifecycleStatus
+from infrastructure.mysql.client_difference_repository import query_completed_refund_payable
 from infrastructure.mysql.client_payments_query_repository import (
     query_cancellation_accounting,
     query_case_net_cash,
@@ -57,6 +58,8 @@ class ClientServiceEndReceiptPreview:
     fingerprint: PreviewFingerprint
     cancellation_event_id: int | None = None
     original_deposit_ntd: int | None = None
+    allocation_due_ntd: int | None = None
+    refund_deferred: bool = False
 
 
 def preview_client_service_end_receipt(
@@ -107,9 +110,25 @@ def preview_client_service_end_receipt(
         resolved = resolve_client_virtual_account(cursor, account_code)
         if resolved["result"] != "resolved" or resolved["case_no"] != case_no:
             raise ValueError("late_service_end_receipt_case_not_verified")
-        service_due, fee, end_evidence, cancellation_event_id = _terminal_charge_facts(
+        stage_due, fee, end_evidence, cancellation_event_id = _terminal_charge_facts(
             connection, cursor, order, lock=lock, allow_missing_finance_owner=(account_version is None),
         )
+        service_due = stage_due
+        allocation_due = None
+        refund_deferred = False
+        if cancellation_event_id is None:
+            payable = query_completed_refund_payable(cursor, case_no, stage_due, lock=lock)
+            refund_deferred = payable is None
+            if payable is not None:
+                service_due = payable.amount_ntd
+                if payable.uses_split_self_pay:
+                    from infrastructure.mysql.accounting_workspace_repository import query_reconciled_subsidy_evidence
+
+                    # The formal split changes the refund basis while the original stages retain their amounts.
+                    prior_receipts = query_reconciled_subsidy_evidence(
+                        connection, case_no, for_update=lock,
+                    ).customer_received
+                    allocation_due = max(0, stage_due - prior_receipts)
         effective_account_version = 0 if account_version is None else account_version
         original_deposit = (
             query_original_terminal_deposit(cursor, case_no, cancellation_event_id)
@@ -135,6 +154,7 @@ def preview_client_service_end_receipt(
     balance = build_late_service_end_receipt_balance(
         service_due=MoneyNTD(service_due), authorized_fee=MoneyNTD(fee), net_cash_before=MoneyNTD(net_cash),
         confirmed_bank_receipt=MoneyNTD(int(amount)), existing_pending_refund=MoneyNTD(pending_refund),
+        defer_refund=refund_deferred,
     )
     return ClientServiceEndReceiptPreview(
         row_id, case_no, transaction_date, int(amount), service_due, fee, effective_account_version,
@@ -146,7 +166,9 @@ def preview_client_service_end_receipt(
             "end_evidence": end_evidence, "cancellation_event_id": cancellation_event_id, "balance": asdict(balance),
             "open_balances": tuple(asdict(i) for i in open_balances),
             **({"original_deposit_ntd": original_deposit} if original_deposit is not None else {}),
-        }), cancellation_event_id, original_deposit,
+            **({"allocation_due_ntd": allocation_due} if allocation_due is not None else {}),
+            **({"refund_deferred": True} if refund_deferred else {}),
+        }), cancellation_event_id, original_deposit, allocation_due, refund_deferred,
     )
 
 

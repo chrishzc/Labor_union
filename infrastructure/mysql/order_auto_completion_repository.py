@@ -175,7 +175,10 @@ class MySqlOrderAutoCompletionRepository:
                     self._connection, request.case_no, 'split', plan.version, for_update=True,
                 )
                 if not preview.blocker and preview.installments:
-                    establish_confirmed_subsidy_installments(cursor, preview.staff_identity, preview.installments)
+                    establish_confirmed_subsidy_installments(
+                        cursor, preview.staff_identity, preview.installments,
+                        replace_unpaid_client_only=preview.replace_unpaid_client_only,
+                    )
             else:
                 synchronize_terminal_subsidy_return(
                     cursor, request.case_no, actor=request.actor, key=request.idempotency_key,
