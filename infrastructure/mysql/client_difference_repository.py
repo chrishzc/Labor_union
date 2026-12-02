@@ -432,12 +432,13 @@ def reconcile_completed_case_refund(cursor, case_no, *, before_effective, frozen
     # Manual close_refund intentionally leaves the nominal event untouched
     # and writes no cash or noncash disposition, so the waived principal is
     # the gap nominal - due - cash - noncash. Settlement, reversal, noncash
-    # dispositions, and reconciler reductions all preserve that gap, which
-    # keeps the waived amount visible even after a reversal reopens the row.
+    # dispositions, and reconciler reductions all preserve that gap: a pure
+    # correction that cancels a row lowers nominal with due (gap 0), while
+    # a waived row cancelled by a later reduction keeps its gap.
     cursor.execute('SELECT o.obligation_identity,o.amount_due_ntd,e.after_amount_ntd nominal '
         'FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id '
         f"WHERE o.case_no=%s AND o.obligation_type='refund' AND o.source_obligation_identity IN ({placeholders}) "
-        "AND o.status IN ('open','settled') "
+        "AND o.status IN ('open','settled','cancelled') "
         f"{overage_exclusion} ORDER BY o.obligation_identity FOR UPDATE", (case_no, *stage_ids))
     waived = sum(max(0, int(row['nominal']) - int(row['amount_due_ntd'])
                      - _cash(cursor, row['obligation_identity'])
