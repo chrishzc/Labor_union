@@ -366,6 +366,12 @@ class MySqlClientReceiptReconciliationRepository:
             key.value,
             receipt_identity=f"client:{min(self._ledger_entry_ids.values())}",
         )
+        from infrastructure.mysql.client_subsidy_obligation_writer import attempt_subsidy_coverage
+
+        attempt_subsidy_coverage(
+            self._connection, case_no=receipt.case_no, actor=request.actor.actor_id,
+            reason=request.reason,
+        )
 
     def query(self, case_no: str) -> dict[str, object]:
         with _mysql_cursor(self._connection) as cursor:

@@ -235,6 +235,12 @@ class MySqlGovernmentSubsidyPeriodRepository:
                 synchronize_terminal_subsidy_return(cursor, line.case_no, actor=ActorContext(actor),
                     key=IdempotencyKey(child_key), correlation_id=CorrelationId('government-period:' + str(identity)),
                     source_family='government-period', source_id=identity)
+            from infrastructure.mysql.client_subsidy_obligation_writer import attempt_subsidy_coverage
+            for line in sorted(view.lines, key=lambda item: item.case_no):
+                attempt_subsidy_coverage(
+                    self.connection, case_no=line.case_no, actor=actor,
+                    reason='Government period receipt reconciled',
+                )
             return identity
 
     def reverse(self, receipt_id, bank_row_id, key, actor):

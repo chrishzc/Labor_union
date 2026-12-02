@@ -263,6 +263,13 @@ class MySqlStaffPayoutRepository:
                 from infrastructure.mysql.subsidy_confirmation_repository import confirm_reconciled_subsidy_scheme
                 confirm_reconciled_subsidy_scheme(self._connection, cases[0]['case_no'],
                     request.actor.actor_id, key.value, bank_row_id=row_id)
+            if cases:
+                from infrastructure.mysql.client_subsidy_obligation_writer import attempt_subsidy_coverage
+                for case in sorted(cases, key=lambda item: item['case_no']):
+                    attempt_subsidy_coverage(
+                        self._connection, case_no=case['case_no'], actor=request.actor.actor_id,
+                        reason=request.reason,
+                    )
         if receipt.event_type in {StaffPayoutEventType.REVERSAL, StaffPayoutEventType.RETURN}:
             self._reverse_subsidy_coverage_for_reopen(request)
 

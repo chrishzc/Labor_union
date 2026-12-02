@@ -389,6 +389,11 @@ class MySqlFinanceImportOwningDomainComposite:
                     self._connection, expected.case_no, context.actor.actor_id, context.idempotency_key.value,
                     receipt_identity=f"client:{receipt.ledger_entry_id}",
                 )
+                from infrastructure.mysql.client_subsidy_obligation_writer import attempt_subsidy_coverage
+                attempt_subsidy_coverage(
+                    self._connection, case_no=expected.case_no, actor=context.actor.actor_id,
+                    reason=context.reason,
+                )
             return 1
         selection = _client_selection(self._connection, candidate)
         repository = MySqlClientReceiptReconciliationRepository(self._connection)
