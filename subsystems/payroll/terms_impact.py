@@ -302,7 +302,7 @@ def calculate_assignment_payroll(source_facts, scheduling, order_terms):
 
 
 def build_payroll_handover_impact(source_facts, scheduling, order_terms, change_identity, *,
-                                 funding_staff=frozenset(), settlement_amounts=None):
+                                 funding_staff=frozenset(), settlement_amounts=None, reuse_existing_assignments=False):
     """Preserve paid roots and append only the change in legal entitlement.
 
     Corrections belong to the original obligation, across Scheduling generations.
@@ -312,7 +312,8 @@ def build_payroll_handover_impact(source_facts, scheduling, order_terms, change_
     facts = _impact_facts(source_facts, scheduling, order_terms)
     payroll, rates = _calculate_cancellation_payroll(facts, source_facts.case_policy)
     return _handover_candidate(facts, payroll, rates, change_identity,
-                               funding_staff=funding_staff, settlement_amounts=settlement_amounts)
+                               funding_staff=funding_staff, settlement_amounts=settlement_amounts,
+                               reuse_existing_assignments=reuse_existing_assignments)
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,7 +347,7 @@ def _has_handover_corrections(facts):
 
 
 def _handover_candidate(facts, payroll, rates, change_identity, *, funding_staff=frozenset(),
-                        settlement_amounts=None, confirmed_zero_service=False):
+                        settlement_amounts=None, confirmed_zero_service=False, reuse_existing_assignments=False):
     if any(item.paid_net_amount.amount > 0 and not item.payout_history_exists for item in facts.existing_obligations):
         raise ValueError("handover_paid_history_review_required")
     if any(item.total_payable.amount < 0 for item in payroll.assignments):
@@ -373,7 +374,16 @@ def _handover_candidate(facts, payroll, rates, change_identity, *, funding_staff
         if len(matches) > 1:
             raise ValueError("handover_obligation_lineage_ambiguous")
         if not matches:
-            actions.append(_establish_action(facts, assignment, segment.source_assignment_id))
+            # Correcting an existing assignment without a salary root (for
+            # example a pricing change reusing the effective schedule) must
+            # not claim the future generation's service identity: that
+            # generation may still be formally saved later and would collide
+            # on the same obligation identity. The root belongs to this
+            # formal change instead. Brand-new assignments keep the service
+            # identity of the generation being established.
+            establish_change = (change_identity if reuse_existing_assignments
+                                and segment.source_assignment_id is not None else None)
+            actions.append(_establish_action(facts, assignment, segment.source_assignment_id, establish_change))
             continue
         root = matches[0]
         if root.obligation_identity in retained:
@@ -603,7 +613,12 @@ def _assignment_actions(facts, assignment, source_id, existing, change_identity)
         return (_establish_action(facts, assignment, source_id),)
     if existing.payout_history_exists:
         return (_frozen_action(facts, assignment, source_id, existing, change_identity),)
-    return (_close_unpaid_action(existing), _establish_action(facts, assignment, source_id))
+    replacement = _establish_action(facts, assignment, source_id)
+    # Older pricing writes could reserve this generation key while remaining on
+    # the old assignment. Even closing that original row does not free its key.
+    if replacement.obligation_identity == existing.obligation_identity:
+        replacement = _establish_action(facts, assignment, source_id, change_identity)
+    return (_close_unpaid_action(existing), replacement)
 
 
 def _removed_assignment_actions(facts, existing, change_identity):
@@ -612,8 +627,8 @@ def _removed_assignment_actions(facts, existing, change_identity):
     return (_removed_frozen_reversal(facts, existing, change_identity),)
 
 
-def _establish_action(facts, assignment, source_assignment_id):
-    return PayrollTermsAction(PayrollTermsActionKind.ESTABLISH, _obligation_identity("service", facts.case_no, assignment.assignment_identity), None, source_assignment_id, assignment.assignment_identity, assignment.staff_id, StaffObligationKind.SERVICE_PAY, StaffObligationDirection.PAYABLE_TO_STAFF, assignment.total_payable, facts.staff_payment_due_date)
+def _establish_action(facts, assignment, source_assignment_id, change_identity=None):
+    return PayrollTermsAction(PayrollTermsActionKind.ESTABLISH, _obligation_identity(change_identity or "service", facts.case_no, assignment.assignment_identity), None, source_assignment_id, assignment.assignment_identity, assignment.staff_id, StaffObligationKind.SERVICE_PAY, StaffObligationDirection.PAYABLE_TO_STAFF, assignment.total_payable, facts.staff_payment_due_date)
 
 
 def _close_unpaid_action(existing):

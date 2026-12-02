@@ -1511,3 +1511,192 @@ def test_bank_candidate_amounts_keep_the_exact_person_purpose_and_bank_scope():
     assert cursor.calls[0][1] == ("A", 7, "A", 8, "A", 9, "A", 10, "A", 11, "A", 12, "A", 13)
     assert cursor.calls[1][1] == ("A", 7)
     assert cursor.calls[2][1] == cursor.calls[3][1] == ("O3",)
+
+
+def _scheme_one_segment_cursor(
+    obligations: list[dict[str, object]],
+    installments_by_id: dict[str, list[dict[str, object]]],
+    settlements_by_id: dict[str, list[dict[str, object]]],
+):
+    class _SegmentCursor(_EnrichCursor):
+        def __init__(self) -> None:
+            super().__init__()
+            self.executed: list[str] = []
+
+        def execute(self, statement: str, params=()) -> None:
+            sql = " ".join(statement.split())
+            self.executed.append(sql)
+            assert sql.lstrip().startswith("SELECT")
+            assert "FOR UPDATE" not in sql
+            if "FROM staff_obligations o" in sql:
+                self._rows = list(obligations)
+            elif "FROM staff_obligation_installments" in sql:
+                self._rows = list(installments_by_id.get(params[0], ()))
+            elif "FROM staff_payout_obligation_links l" in sql:
+                self._rows = list(settlements_by_id.get(params[0], ()))
+            elif "SELECT DISTINCT case_no FROM orders WHERE staff_id=%s" in sql:
+                self._rows = [{"case_no": "115000001"}]
+            else:
+                super().execute(statement, params)
+
+    return _SegmentCursor()
+
+
+def test_scheme_one_bank_preselection_reads_funding_segments_in_both_months(monkeypatch) -> None:
+    from subsystems.finance_import import query
+
+    monkeypatch.setattr(
+        query,
+        "resolve_client_virtual_account_suffix",
+        lambda _c, suffix: {"result": "resolved", "case_no": "115000001"} if suffix == "115001" else {"result": "not_found"},
+    )
+    cursor = _scheme_one_segment_cursor(
+        obligations=[{
+            "case_no": "115000001",
+            "due_date": "2026-11-15",
+            "obligation_identity": "split-1",
+            "amount_due_ntd": 48000,
+            "has_installments": 1,
+            "settled_total_ntd": 0,
+            "full_amount_ntd": 48000,
+            "uses_funding_split": 1,
+        }],
+        installments_by_id={
+            "split-1": [
+                {"funding_kind": "client", "amount_ntd": 36000, "due_date": "2026-11-15"},
+                {"funding_kind": "subsidy", "amount_ntd": 12000, "due_date": "2026-12-15"},
+            ]
+        },
+        settlements_by_id={"split-1": []},
+    )
+    sinopac = {
+        "row_id": 101, "transaction_date": "2026-11-15", "format_id": "sinopac",
+        "direction": "outgoing", "debit": Decimal("36000"), "credit": None,
+        "classification_type": "staff_salary", "transaction_status": "pending",
+        "disposition": "business_pending", "matched_identity_ids": "[19]",
+        "target_identities": "[]", "bank_references": "{}",
+        "review_reason": "staff_account_matched", "memo": "陳月嫂薪資",
+        "available_actions": "[]", "safe_reference": "SINOPAC-101",
+    }
+    taishin = {
+        **sinopac,
+        "row_id": 102, "transaction_date": "2026-12-15", "format_id": "taishin",
+        "debit": Decimal("12000"), "classification_type": "staff_payout",
+        "memo": "陳月嫂 HC115001補助款", "safe_reference": "TAISHIN-102",
+        "batch_identity": "batch-taishin-1",
+    }
+    sinopac_item, taishin_item = _enrich_bank_transactions(cursor, [sinopac, taishin], {})
+
+    assert sinopac_item["reconciliation_target"] == {
+        "case_no": "115000001", "obligation_identities": ["split-1"], "staff_id": 19,
+    }
+    assert sinopac_item["reconciliation_unavailable_reason"] is None
+    assert taishin_item["reconciliation_target"] == {
+        "case_no": "115000001", "obligation_identities": ["split-1"], "staff_id": 19,
+    }
+    assert taishin_item["reconciliation_unavailable_reason"] is None
+    assert cursor.executed
+
+
+def test_scheme_one_sinopac_preselection_uses_client_segment_balance_against_competing_same_month_payable() -> None:
+    cursor = _scheme_one_segment_cursor(
+        obligations=[
+            {
+                "case_no": "115000001",
+                "due_date": "2026-11-15",
+                "obligation_identity": "split-1",
+                "amount_due_ntd": 48000,
+                "has_installments": 1,
+                "settled_total_ntd": 0,
+                "full_amount_ntd": 48000,
+                "uses_funding_split": 1,
+            },
+            {
+                "case_no": "115000001",
+                "due_date": "2026-11-20",
+                "obligation_identity": "extra-nov",
+                "amount_due_ntd": 5000,
+                "has_installments": 0,
+                "settled_total_ntd": 0,
+                "full_amount_ntd": 5000,
+                "uses_funding_split": 0,
+            },
+        ],
+        installments_by_id={
+            "split-1": [
+                {"funding_kind": "client", "amount_ntd": 36000, "due_date": "2026-11-15"},
+                {"funding_kind": "subsidy", "amount_ntd": 12000, "due_date": "2026-12-15"},
+            ]
+        },
+        settlements_by_id={"split-1": []},
+    )
+    sinopac = {
+        "row_id": 103, "transaction_date": "2026-11-15", "format_id": "sinopac",
+        "direction": "outgoing", "debit": Decimal("36000"), "credit": None,
+        "classification_type": "staff_salary", "transaction_status": "pending",
+        "disposition": "business_pending", "matched_identity_ids": "[19]",
+        "target_identities": "[]", "bank_references": "{}",
+        "review_reason": "staff_account_matched", "memo": "陳月嫂薪資",
+        "available_actions": "[]", "safe_reference": "SINOPAC-103",
+    }
+    [item] = _enrich_bank_transactions(cursor, [sinopac], {})
+    assert item["reconciliation_target"] == {
+        "case_no": "115000001", "obligation_identities": ["split-1"], "staff_id": 19,
+    }
+    assert item["reconciliation_unavailable_reason"] is None
+
+
+@pytest.mark.parametrize("settled_total,settlements,expected_reason", [
+    (36000, [{"format_id": "sinopac", "settled_ntd": 36000}], "no_open_items"),
+    (0, [{"format_id": "sinopac", "settled_ntd": 36000}], "due_date_missing"),
+])
+def test_scheme_one_settled_or_unconfirmed_segment_is_not_preselected(
+    settled_total: int,
+    settlements: list[dict[str, object]],
+    expected_reason: str,
+) -> None:
+    cursor = _scheme_one_segment_cursor(
+        obligations=[{
+            "case_no": "115000001",
+            "due_date": "2026-11-15",
+            "obligation_identity": "split-1",
+            "amount_due_ntd": 48000 - settled_total,
+            "has_installments": 1,
+            "settled_total_ntd": settled_total,
+            "full_amount_ntd": 48000,
+            "uses_funding_split": 1,
+        }],
+        installments_by_id={
+            "split-1": [
+                {"funding_kind": "client", "amount_ntd": 36000, "due_date": "2026-11-15"},
+                {"funding_kind": "subsidy", "amount_ntd": 12000, "due_date": "2026-12-15"},
+            ]
+        },
+        settlements_by_id={"split-1": settlements},
+    )
+    sinopac = {
+        "row_id": 104, "transaction_date": "2026-11-15", "format_id": "sinopac",
+        "direction": "outgoing", "debit": Decimal("36000"), "credit": None,
+        "classification_type": "staff_salary", "transaction_status": "pending",
+        "disposition": "business_pending", "matched_identity_ids": "[19]",
+        "target_identities": "[]", "bank_references": "{}",
+        "review_reason": "staff_account_matched", "memo": "陳月嫂薪資",
+        "available_actions": "[]", "safe_reference": "SINOPAC-104",
+    }
+    [item] = _enrich_bank_transactions(cursor, [sinopac], {})
+    assert item["reconciliation_unavailable_reason"] == expected_reason
+    assert item["reconciliation_target"]["requires_selection"] is True
+    if expected_reason == "no_open_items":
+        assert item["reconciliation_target"]["obligation_identities"] == []
+
+
+@pytest.mark.parametrize("bank_amount,expected", [
+    (36001, False),
+    (36000, True),
+    (35900, True),
+    (35899, False),
+])
+def test_staff_payout_transfer_fee_limit_boundaries(bank_amount: int, expected: bool) -> None:
+    from domains.staff_payables.reconciliation import is_within_staff_payout_transfer_fee_limit
+
+    assert is_within_staff_payout_transfer_fee_limit(36000, bank_amount) is expected

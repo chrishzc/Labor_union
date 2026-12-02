@@ -39,7 +39,10 @@ from domains.government_subsidy.ledger import (
     GovernmentSubsidyErrorCode,
     ReceiptIntent,
 )
-from domains.staff_payables.reconciliation import StaffPayoutEventType
+from domains.staff_payables.reconciliation import (
+    StaffPayoutEventType,
+    is_within_staff_payout_transfer_fee_limit,
+)
 from infrastructure.mysql.client_receipt_reconciliation_repository import (
     ClientReceiptRepositoryUnavailable,
     MySqlClientReceiptReconciliationRepository,
@@ -389,6 +392,20 @@ class MySqlFinanceImportOwningDomainComposite:
                     self._connection, expected.case_no, context.actor.actor_id, context.idempotency_key.value,
                     receipt_identity=f"client:{receipt.ledger_entry_id}",
                 )
+                if expected.refund_deferred:
+                    from infrastructure.mysql.client_difference_repository import (
+                        _completed_service_end, _stage_snapshot, reconcile_completed_case_refund,
+                    )
+
+                    with self._connection.cursor() as cursor:
+                        formal_end = _completed_service_end(cursor, expected.case_no)
+                        before_effective, frozen_identities = _stage_snapshot(cursor, expected.case_no)
+                        reconcile_completed_case_refund(
+                            cursor, expected.case_no, before_effective=before_effective,
+                            frozen_identities=frozen_identities, key=f'late-service-end:{receipt.ledger_entry_id}',
+                            actor=context.actor.actor_id, reason=context.reason, version=receipt.account_version,
+                            formal_end_date=formal_end,
+                        )
                 from infrastructure.mysql.client_subsidy_obligation_writer import attempt_subsidy_coverage
                 attempt_subsidy_coverage(
                     self._connection, case_no=expected.case_no, actor=context.actor.actor_id,
@@ -1165,7 +1182,7 @@ def _monthly_payout_target_candidates(rows, trans_date, amount, *, by_case=False
             selections.append(tuple(group))
         for selection in selections:
             total = sum(int(row["amount_due_ntd"]) for row in selection)
-            if 0 <= total - amount <= 100:
+            if is_within_staff_payout_transfer_fee_limit(total, amount):
                 eligible.append(tuple(str(row["obligation_identity"]) for row in selection))
     return tuple(eligible)
 

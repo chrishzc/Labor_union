@@ -185,13 +185,21 @@ class MySqlOrderAutoCompletionRepository:
                     self._connection, request.case_no, 'split', plan.version, for_update=True,
                 )
                 if not preview.blocker and preview.installments:
-                    establish_confirmed_subsidy_installments(cursor, preview.staff_identity, preview.installments)
+                    establish_confirmed_subsidy_installments(
+                        cursor, preview.staff_identity, preview.installments,
+                        replace_unpaid_client_only=preview.replace_unpaid_client_only,
+                    )
             else:
                 synchronize_terminal_subsidy_return(
                     cursor, request.case_no, actor=request.actor, key=request.idempotency_key,
                     correlation_id=request.correlation_id, source_family="service-completion",
                     source_id=lifecycle_event_id,
                 )
+            from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
+            reconcile_refund_at_service_completion(
+                cursor, request.case_no, key=request.idempotency_key.value,
+                actor=request.actor.actor_id, reason=request.reason,
+            )
 
     def save_receipt(self, receipt: AutoCompletionReceipt) -> None:
         payload = _receipt_payload(receipt)

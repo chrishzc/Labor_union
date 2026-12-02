@@ -1359,7 +1359,10 @@ class MySqlPricingConfigurationRepository:
                 return  # No assignment or salary root is invented by repricing.
             source = load_locked_facts(cursor, case_no, staff_ids)
             scheduling = build_generation_candidate(source.scheduling, source.order.terms, source.planned_service_dates)
-            candidate = build_payroll_handover_impact(source.payroll, scheduling, source.order.terms, f"case-pricing:{event_id}")
+            candidate = build_payroll_handover_impact(
+                source.payroll, scheduling, source.order.terms, f"case-pricing:{event_id}",
+                reuse_existing_assignments=True,
+            )
             resolution = AssignmentIdentityResolution({item.candidate_key: int(item.source_assignment_id)
                 for item in scheduling.assignments if item.source_assignment_id is not None})
             persist_payroll_terms_impact(cursor, PayrollImpactPersistenceCommand(

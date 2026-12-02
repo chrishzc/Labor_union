@@ -48,6 +48,7 @@ class SubsidyPlanPreview:
     refund_plan: ClientSubsidyReturnPlan | None = None
     staff_identity: str | None = None
     installments: tuple[PayrollInstallment, ...] = ()
+    replace_unpaid_client_only: bool = False
 
 
 class AccountingConflict(ValueError):

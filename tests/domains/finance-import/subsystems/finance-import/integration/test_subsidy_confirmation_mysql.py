@@ -1522,12 +1522,18 @@ def test_reconciled_subsidy_payout_and_receipt_in_both_orders(connection, tmp_pa
     interim = workspace.query(case)
     assert interim.scheme == 'unknown' and not interim.subsidy_plan.events
     assert interim.scheme_pending_reason == ('subsidy_receipt_missing' if payout_first else 'subsidy_payout_missing')
+    assert not any(item.obligation_type == 'refund' for item in interim.client_items)
     second()
     final = workspace.query(case)
     assert final.scheme == scheme and final.subsidy_plan.version == 1
     assert final.subsidy_plan.confirmation_source == 'bank'
     assert {identity.partition(':')[0] for identity in final.scheme_evidence_identities} == {'client', 'bank'}
     assert not final.ongoing_completed
+    ordinary_refunds = [item for item in final.client_items if item.obligation_type == 'refund']
+    assert [(item.expected_ntd, item.actual_ntd, item.remaining_ntd, str(item.due_date))
+            for item in ordinary_refunds] == ([(12000, 0, 12000, '2026-10-15')] if scheme == 'split' else [])
+    final_stage = next(item for item in final.client_items if item.identity == target)
+    assert (final_stage.expected_ntd, final_stage.actual_ntd, final_stage.remaining_ntd) == (48000, 48000, 0)
 
     if scheme == 'split' and not payout_first:
         _assert_original_split_payout_and_government_reversals(connection, case)
@@ -1784,6 +1790,7 @@ def test_confirmed_direct_preserves_normal_refund_entry_and_receipt(connection):
     direct = workspace.query(case)
     assert direct.scheme == 'direct' and direct.subsidy_payments == ()
     assert direct.subsidy_plan.events == ()
+    assert not any(item.obligation_type == 'refund' for item in direct.client_items)
 
     target = case + ':normal-refund'
     with connection.cursor() as cursor:

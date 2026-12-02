@@ -18,8 +18,17 @@ from subsystems.orders.terms_workflow import (
 
 def persist_client_finance_terms_impact(cursor, command, *, synchronize_government: bool = True) -> None:
     terms_changed=bool(_persist_payment_terms(cursor, command))
-    from infrastructure.mysql.client_difference_repository import persist_controlled_client_amount
+    from infrastructure.mysql.client_difference_repository import (
+        _stage_snapshot, persist_controlled_client_amount, reconcile_completed_case_refund,
+    )
     cancellation = getattr(command.candidate, "cancellation_settlement", None)
+    formal_end = None if cancellation else getattr(command, "completion_correction_end_date", None)
+    defer_refund = formal_end is not None or (
+        not cancellation and getattr(command, "defer_refund_until_completion", False)
+    )
+    before_effective, frozen_identities = (
+        _stage_snapshot(cursor, command.candidate.case_no) if formal_end is not None else ({}, set())
+    )
     refund_stages = {
         action.payment_stage for action in command.candidate.actions
         if action.action is ClientObligationActionKind.CREATE_REFUND
@@ -28,6 +37,7 @@ def persist_client_finance_terms_impact(cursor, command, *, synchronize_governme
         stage.payment_stage: persist_controlled_client_amount(
             cursor, command, stage.payment_stage.value, stage.amount.amount, stage.due_date,
             create_linked_refund=stage.payment_stage in refund_stages,
+            defer_case_refund=defer_refund,
         )
         for stage in command.candidate.stage_plans
     }
@@ -38,6 +48,12 @@ def persist_client_finance_terms_impact(cursor, command, *, synchronize_governme
             continue
         if action.action is ClientObligationActionKind.UNCHANGED:
             continue
+        if (
+            defer_refund
+            and action.action is ClientObligationActionKind.CREATE_REFUND
+            and action.payment_stage.value in {'deposit', 'first', 'second'}
+        ):
+            continue
         event_id = _append_obligation_event(cursor, command, action, ordinal)
         _persist_projection(cursor, command, action, event_id)
         if cancellation and action.action is ClientObligationActionKind.CREATE_REFUND:
@@ -46,6 +62,14 @@ def persist_client_finance_terms_impact(cursor, command, *, synchronize_governme
                 cursor, action.obligation_identity, command.candidate.case_no,
                 "amount_correction", require_complete=False,
             )
+    if formal_end is not None:
+        reconcile_completed_case_refund(
+            cursor, command.candidate.case_no, before_effective=before_effective,
+            frozen_identities=frozen_identities, key=command.idempotency_key.value,
+            actor=command.actor.actor_id, reason=command.reason,
+            version=command.candidate.resulting_account_version,
+            formal_end_date=formal_end, require_amount_change=True,
+        )
     changed = False
     if getattr(command.candidate, "subsidy_return_plan", None) is not None:
         changed = persist_subsidy_return_plan(cursor, command)

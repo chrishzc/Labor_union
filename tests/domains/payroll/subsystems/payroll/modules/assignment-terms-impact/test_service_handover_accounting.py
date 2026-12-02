@@ -6,12 +6,14 @@ import pytest
 from domains.orders.terms import OrderTerms, ServiceTimeTerms
 from domains.payroll.calculation import PayrollPolicyKind
 from domains.scheduling.generation import AssignmentCandidate, SchedulingGenerationCandidate
+from shared_kernel.fingerprints import fingerprint_payload
 from shared_kernel.money import MoneyNTD
 from subsystems.payroll.terms_impact import (
     ExistingStaffObligationTermsFact, PayrollTermsActionKind, PayrollTermsSourceFacts,
     SourceAssignmentPayrollTerms, StaffObligationDirection, StaffObligationKind,
     build_payroll_handover_impact,
     build_payroll_cancellation_impact,
+    build_payroll_terms_impact,
 )
 
 DAY = date(2026, 10, 21)
@@ -184,3 +186,49 @@ def test_negative_adjustment_does_not_affect_positive_service_baseline():
     candidate = build_payroll_handover_impact(source(adjustment=-5000), scheduling(days=1), TERMS, "handover-1")
     assert candidate.payroll.total_payable == MoneyNTD(2900)
     assert candidate.frozen_settlements[0].revised_entitlement == MoneyNTD(2900)
+
+
+def _identity(change_identity):
+    return "staff-obligation:" + fingerprint_payload({
+        "change_identity": change_identity, "case_no": "HANDOVER",
+        "candidate_key": "HANDOVER:g2:a1"}).value
+
+
+def test_pricing_correction_without_root_uses_change_identity_not_future_service_key():
+    facts = replace(source(), existing_obligations=())
+    candidate = build_payroll_handover_impact(facts, scheduling(), TERMS, "case-pricing:event-1", reuse_existing_assignments=True)
+    establishes = [item for item in candidate.actions if item.action is PayrollTermsActionKind.ESTABLISH]
+    assert len(establishes) == 1
+    assert establishes[0].obligation_identity == _identity("case-pricing:event-1")
+    assert establishes[0].obligation_identity != _identity("service")
+    resent = build_payroll_handover_impact(facts, scheduling(), TERMS, "case-pricing:event-1", reuse_existing_assignments=True)
+    assert resent.actions == candidate.actions
+
+
+def test_formal_generation_after_pricing_root_establishes_without_identity_collision():
+    pricing_root = ExistingStaffObligationTermsFact(_identity("case-pricing:event-1"), 1, 7,
+        StaffObligationKind.SERVICE_PAY, StaffObligationDirection.PAYABLE_TO_STAFF,
+        MoneyNTD(5800), MoneyNTD(5800), MoneyNTD(0), False, DUE)
+    facts = replace(source(), existing_obligations=(pricing_root,))
+    candidate = build_payroll_terms_impact(facts, scheduling(), TERMS, "terms-g2")
+    establishes = [item for item in candidate.actions if item.action is PayrollTermsActionKind.ESTABLISH]
+    assert len(establishes) == 1
+    assert establishes[0].obligation_identity == _identity("service")
+    assert establishes[0].obligation_identity != pricing_root.obligation_identity
+    assert any(item.action is PayrollTermsActionKind.CLOSE_UNPAID
+               and item.obligation_identity == pricing_root.obligation_identity
+               for item in candidate.actions)
+
+
+def test_formal_generation_recovers_existing_pricing_root_with_reserved_generation_identity():
+    legacy = ExistingStaffObligationTermsFact(_identity("service"), 1, 7,
+        StaffObligationKind.SERVICE_PAY, StaffObligationDirection.PAYABLE_TO_STAFF,
+        MoneyNTD(5800), MoneyNTD(5800), MoneyNTD(0), False, DUE)
+    facts = replace(source(), existing_obligations=(legacy,))
+    candidate = build_payroll_terms_impact(facts, scheduling(), TERMS, "terms-g2")
+    closed, created = candidate.actions
+    assert closed.action is PayrollTermsActionKind.CLOSE_UNPAID
+    assert closed.obligation_identity == legacy.obligation_identity
+    assert created.action is PayrollTermsActionKind.ESTABLISH
+    assert created.obligation_identity == _identity("terms-g2")
+    assert created.amount == MoneyNTD(5800)

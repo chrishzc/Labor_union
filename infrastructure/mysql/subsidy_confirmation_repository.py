@@ -378,7 +378,10 @@ def _preview_new_refund(connection, candidate, source, case):
 
 
 def _preview_staff_split(connection, candidate, source, case, identity):
-    from domains.staff_payables.reconciliation import StaffPayoutEventType
+    from domains.staff_payables.reconciliation import (
+        StaffPayoutEventType,
+        is_within_staff_payout_transfer_fee_limit,
+    )
     from infrastructure.mysql.staff_payout_repository import MySqlStaffPayoutRepository
     from subsystems.staff_payables.payout_reconciliation import StaffPayoutSelection, StaffPayoutReconciliationWorkflow, StaffPayoutReconciliationError
     from infrastructure.mysql.finance_import_owning_domain_composite import BorrowedTransactionUnitOfWork, _is_same_month
@@ -395,7 +398,7 @@ def _preview_staff_split(connection, candidate, source, case, identity):
     due = next(p.due_date for p in split.installments if p.funding_kind == 'subsidy')
     if not _is_same_month(source['transaction_date'], due):
         raise ValueError('outgoing_staff_payout_month_no_match')
-    if not 0 <= split.subsidy_remaining_ntd - candidate.amount.amount <= 100:
+    if not is_within_staff_payout_transfer_fee_limit(split.subsidy_remaining_ntd, candidate.amount.amount):
         raise ValueError('staff_payout_amount_mismatch')
     ready = replace(candidate, disposition=FinanceImportDisposition.CREATE, target_identities=(identity,),
         available_actions=('reconcile',), pending_reason=None,
@@ -468,6 +471,17 @@ def confirm_reconciled_subsidy_scheme(
         source = f"bank:{bank_row_id}" if bank_row_id is not None else decision.evidence_identities[-1]
         state.append_subsidy_plan(case_no, plan.version + 1, decision.scheme, actor, operation_key,
             bank_row_id=int(source.split(':')[1]))
+    else:
+        return
+    if bank_row_id is not None:
+        # Receipt Apply already reconciles the refund after saving its plan.
+        # Outgoing evidence uses the versioned Client Finance owner instead.
+        from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
+
+        with connection.cursor() as cursor:
+            reconcile_refund_at_service_completion(cursor, case_no,
+                key=f'{operation_key}:subsidy-bank:{bank_row_id}', actor=actor,
+                reason='銀行證據正式確認補助方案後重算一般退款')
 
 
 def persist_confirmed_refund(connection, case_no, plan, actor, key, correlation, source, *, advance_version=True):
@@ -497,11 +511,12 @@ def preview_manual_subsidy_plan(connection, case_no, scheme, version, *, for_upd
     from subsystems.finance_import.accounting_workspace import SubsidyPlanPreview, SubsidyPlanPayable
     from domains.client_finance.obligation_planning import confirmed_subsidy_return_plan
     from domains.payroll.installments import confirmed_subsidy_installments
-    from infrastructure.mysql.payroll_installments import query_subsidy_completion_date
+    from infrastructure.mysql.payroll_installments import is_unpaid_client_only_installment, query_subsidy_completion_date
     from infrastructure.mysql.staff_payout_repository import _funding_settlements
     case = build_accounting_workspace(connection).query(case_no, for_update=for_update)
     handoff = query_subsidy_payable_handoff(connection, case_no, proposed_scheme=scheme, bank_candidate=bank_candidate)
     payables, refund, staff_identity, installments = (), None, None, ()
+    replace_unpaid_client_only = False
     blocker = None
     only = not handoff.service_completed
     with connection.cursor() as cursor:
@@ -524,11 +539,18 @@ def preview_manual_subsidy_plan(connection, case_no, scheme, version, *, for_upd
                     if refunds:
                         refund = replace(refund, obligation_identity=refunds[0]['obligation_identity'])
                     payables = (SubsidyPlanPayable(refund.obligation_identity, 'client', refund.amount.amount, refund.due_date.isoformat()),)
+            elif not blocker and scheme == 'split' and case.staff_receivable_ntd is None:
+                blocker = 'staff_subsidy_split_selection_invalid'
             elif not blocker and scheme == 'split':
                 cursor.execute("SELECT o.obligation_identity,o.due_date,EXISTS(SELECT 1 FROM staff_obligation_installments i WHERE i.obligation_identity=o.obligation_identity) has_installments "
                     "FROM staff_obligations o WHERE o.case_no=%s AND o.direction='payable_to_staff' AND o.status<>'cancelled'", (case_no,))
                 roots = tuple(cursor.fetchall())
-                if len(roots) == 1 and not roots[0]['has_installments']:
+                replace_unpaid_client_only = bool(
+                    not bank_candidate and len(roots) == 1 and roots[0]['has_installments']
+                    and is_unpaid_client_only_installment(
+                        cursor, roots[0]['obligation_identity'], case.staff_receivable_ntd,
+                        for_update=for_update))
+                if len(roots) == 1 and (not roots[0]['has_installments'] or replace_unpaid_client_only):
                     staff_identity = roots[0]['obligation_identity']
                     installments = confirmed_subsidy_installments(case.staff_receivable_ntd, case.subsidy_ntd,
                         roots[0]['due_date'], completed_on)
@@ -545,20 +567,26 @@ def preview_manual_subsidy_plan(connection, case_no, scheme, version, *, for_upd
         'S':case.subsidy_ntd,'T':case.staff_receivable_ntd,'only':only,
         'payables':[(p.identity,p.recipient,p.amount_ntd,p.due_date) for p in payables],
         'sources':[(p.identity,p.version,p.expected_ntd,p.actual_ntd,p.due_date) for p in (*case.client_items,*case.staff_items)],
-        'blocker':blocker})
+        'blocker':blocker,'replace_unpaid_client_only':replace_unpaid_client_only})
     return SubsidyPlanPreview(case_no,scheme,version,case.subsidy_ntd,case.staff_receivable_ntd,only,
-        payables,blocker,fingerprint,refund,staff_identity,installments)
+        payables,blocker,fingerprint,refund,staff_identity,installments,replace_unpaid_client_only)
 
 
 def apply_manual_subsidy_plan(connection, preview, actor, key):
     from shared_kernel.identities import ActorContext
-    if preview.blocker:
-        return  # The reviewed command confirms only the arrangement, not blocked money actions.
-    if preview.refund_plan is not None:
-        source = f'{preview.case_no}:manual-plan:{preview.plan_version + 1}'
-        persist_confirmed_refund(connection, preview.case_no, preview.refund_plan,
-            ActorContext(actor), IdempotencyKey(key), CorrelationId('subsidy-plan:' + preview.case_no), source)
-    if preview.installments:
-        from infrastructure.mysql.payroll_installments import establish_confirmed_subsidy_installments
+    if not preview.blocker:
+        if preview.refund_plan is not None:
+            source = f'{preview.case_no}:manual-plan:{preview.plan_version + 1}'
+            persist_confirmed_refund(connection, preview.case_no, preview.refund_plan,
+                ActorContext(actor), IdempotencyKey(key), CorrelationId('subsidy-plan:' + preview.case_no), source)
+        if preview.installments:
+            from infrastructure.mysql.payroll_installments import establish_confirmed_subsidy_installments
+            with connection.cursor() as cursor:
+                establish_confirmed_subsidy_installments(cursor, preview.staff_identity, preview.installments,
+                    replace_unpaid_client_only=preview.replace_unpaid_client_only)
+    if not preview.confirmation_only:
+        from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
+
         with connection.cursor() as cursor:
-            establish_confirmed_subsidy_installments(cursor, preview.staff_identity, preview.installments)
+            reconcile_refund_at_service_completion(cursor, preview.case_no, key='subsidy-plan:' + key,
+                actor=actor, reason='正式確認補助方案後重算一般退款')

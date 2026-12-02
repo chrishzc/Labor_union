@@ -130,6 +130,14 @@ jobs:
           python -m pytest -vv
           tests/domains/orders/subsystems/orders/integration/test_accounting_change_reconciliation_mysql.py
           -k test_early_end_creates_refund_only_for_formally_received_surplus
+      - name: Verify historical completed correction against whole-case cash
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        env:
+          ACCOUNTING_SYNC_MYSQL: "1"
+        run: >-
+          python -m pytest -vv
+          tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_partial_payment_overpayment_creates_and_adjusts_general_pending_refund
+          tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_open_stage_reduction_preserves_other_stage_adjustment
       - name: Verify late Sinopac receipts through real bank review
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         env:
@@ -187,7 +195,7 @@ jobs:
           bootstrap(Namespace(host='127.0.0.1', port=3307, user='root', password='',
                               database=database, confirm_database=database))
           PY
-          python -m pytest -vv tests/domains/finance-import/subsystems/finance-import/integration/test_subsidy_confirmation_mysql.py -k 'test_shared_client_name_refund_uses_the_unique_eligible_case or test_mixed_shared_name_statement_respects_order_and_refund_state or test_staff_subsidy_suffix_with_wrong_month_requires_manual_reconciliation or test_staff_subsidy_without_suffix_cannot_bypass_cross_month_guard or test_staff_subsidy_cross_month_qualification_preserves_manual_amount_choices or test_shared_name_with_suffix_cannot_manually_reconcile_another_month or (test_bank_preview_then_apply_confirms_builds_and_settles_once and advance) or test_reconciled_partial_receipt_confirms_subsidy_scheme or test_reconciled_subsidy_payout_and_receipt_in_both_orders or test_apply_failure_rolls_back_confirmation_new_payable_and_settlement or test_confirmed_direct_preserves_normal_refund_entry_and_receipt'
+          python -m pytest -vv tests/domains/finance-import/subsystems/finance-import/integration/test_subsidy_confirmation_mysql.py -k 'test_shared_client_name_refund_uses_the_unique_eligible_case or test_mixed_shared_name_statement_respects_order_and_refund_state or test_staff_subsidy_suffix_with_wrong_month_requires_manual_reconciliation or test_staff_subsidy_without_suffix_cannot_bypass_cross_month_guard or test_staff_subsidy_cross_month_qualification_preserves_manual_amount_choices or test_shared_name_with_suffix_cannot_manually_reconcile_another_month or (test_bank_preview_then_apply_confirms_builds_and_settles_once and advance) or test_reconciled_partial_receipt_confirms_subsidy_scheme or test_reconciled_subsidy_payout_and_receipt_in_both_orders or test_apply_failure_rolls_back_confirmation_new_payable_and_settlement or test_confirmed_direct_preserves_normal_refund_entry_and_receipt or test_subsidy_coverage_written_by_last_original_entry'
       - uses: actions/setup-node@v6
         with:
           node-version: "24"

@@ -349,6 +349,11 @@ class MySqlHistoricalServiceCompletionWriter:
                 correlation_id=request.correlation_id, source_family="historical-service-completion",
                 source_id=event_id,
             )
+            from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
+            reconcile_refund_at_service_completion(
+                cursor, request.case_no, key=request.idempotency_key.value,
+                actor=getattr(request.actor, 'actor_id', request.actor), reason=request.reason,
+            )
         return HistoricalServiceCompletionReceipt(
             request.case_no,
             event_id,
