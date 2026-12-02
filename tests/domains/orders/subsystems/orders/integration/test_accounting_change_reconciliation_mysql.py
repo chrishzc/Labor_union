@@ -654,9 +654,17 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
                       if item.direction == 'payable' and item.summary_included)
     assert staff_item.expected_ntd == 14400
 
+    from subsystems.staff_payables.payout_reconciliation import StaffPayoutReconciliationError
+
     supplement = CaseManualSupplementService(MySqlCaseManualSupplementRepository(connection))
+    before_payout = cash_snapshot(connection)
+    with pytest.raises(StaffPayoutReconciliationError, match='staff_payout_difference_mode_invalid'):
+        with MySqlUnitOfWork(connection):
+            supplement.execute(_CASE_NO, 'taishin', 'staff_salary', staff_item.identity, 12000, '2026-12-15',
+                '完整付清台新分段不是少付', 'split-deposit-invalid-partial', 'synthetic-accounting', 'partial')
+    assert cash_snapshot(connection) == before_payout
     for bank, amount, when, key, mode in (
-        ('taishin', 12000, '2026-12-15', 'split-deposit-staff-subsidy', 'partial'),
+        ('taishin', 12000, '2026-12-15', 'split-deposit-staff-subsidy', 'exact'),
         ('sinopac', 2400, '2026-11-15', 'split-deposit-staff-client', 'exact'),
     ):
         with MySqlUnitOfWork(connection) as unit:
