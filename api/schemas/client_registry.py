@@ -88,6 +88,7 @@ class ClientProfileValuesView(_StrictModel):
     gender: str | None = None
     phone: str | None = None
     city: str | None = None
+    district: str | None = None
     address: str | None = None
     residence_type: str | None = None
     delivery_type: str | None = None
@@ -222,6 +223,7 @@ class ClientProfileChangeSet(_StrictModel):
     gender: str | None = None
     phone: str | None = None
     city: str | None = None
+    district: str | None = None
     address: str | None = None
     residence_type: str | None = None
     delivery_type: str | None = None

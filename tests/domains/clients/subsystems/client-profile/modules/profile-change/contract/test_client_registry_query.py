@@ -999,3 +999,98 @@ def test_registry_detail_composes_fresh_case_import_query_and_propagates_failure
     current.query_case = unavailable
     with pytest.raises(RuntimeError, match="import owner unavailable"):
         application.query("CASE-001")
+
+
+def test_client_profile_district_derives_on_address_change_and_rejects_non_citizen():
+    from domains.clients.profile import ClientProfileValidationError
+    from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+    from subsystems.client_profile.application import ClientProfileApplication
+
+    class _FakeRepo:
+        def __init__(self, row):
+            self.row = dict(row)
+            self.receipt = None
+
+        def load_profile(self, client_id, *, for_update=False):
+            return dict(self.row)
+
+        def load_profile_by_case_no(self, case_no, *, for_update=False):
+            return dict(self.row)
+
+        def claim_admin_command(self, **_kwargs):
+            return None
+
+        def find_admin_receipt(self, _key, *, for_update=False):
+            return self.receipt
+
+        def apply_admin_change(self, *, expected_version, requested, **_kwargs):
+            self.row.update(requested)
+            self.row["client_profile_version"] = expected_version + 1
+            return expected_version + 1
+
+        def save_admin_receipt(self, *, idempotency_key, command_fingerprint, preview_fingerprint, result, **_kwargs):
+            self.receipt = {
+                "command_fingerprint": command_fingerprint,
+                "preview_fingerprint": preview_fingerprint,
+                "result": result,
+            }
+
+    class _FakeUoW:
+        def __init__(self, repo):
+            self.client_profiles = repo
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def commit(self):
+            return None
+
+    repo = _FakeRepo({
+        "client_id": 7,
+        "case_no": "CASE-001",
+        "client_profile_version": 1,
+        "name": "王小明",
+        "gender": "女",
+        "phone": "0912345678",
+        "email": "a@example.com",
+        "city": "新竹市",
+        "district": "東區",
+        "address": "新竹市東區中央路1號",
+        "residence_type": "公寓",
+        "delivery_type": "自然產",
+        "baby_info": "",
+        "notes": "",
+        "due_month": "2026-10-01",
+        "reject_reason": "",
+        "service_type": "週休2日",
+        "admin_notes": "",
+        "identity_status": "一般市民",
+    })
+    app = ClientProfileApplication(lambda: _FakeUoW(repo))
+    preview = app.preview_admin("CASE-001", {"address": "新竹市北區中正路2號"}, ExpectedVersion(1))
+    assert preview.requested == {"address": "新竹市北區中正路2號", "district": "北區"}
+    receipt = app.apply_admin(
+        "CASE-001",
+        {"address": "新竹市北區中正路2號"},
+        ExpectedVersion(1),
+        ActorContext("admin-1", ("system_admin",)),
+        "搬家",
+        preview.preview_fingerprint,
+        IdempotencyKey("k-1"),
+        CorrelationId("c-1"),
+    )
+    assert receipt.changed_fields == ("address", "district")
+    assert repo.row["district"] == "北區"
+
+    preview_unknown = app.preview_admin("CASE-001", {"address": "台北市信義區市府路1號"}, ExpectedVersion(2))
+    assert preview_unknown.requested["district"] == ""
+
+    preview_manual = app.preview_admin("CASE-001", {"district": "香山"}, ExpectedVersion(2))
+    assert preview_manual.requested == {"district": "香山"}
+
+    repo.row["identity_status"] = "非市民"
+    with pytest.raises(ClientProfileValidationError, match="profile_district_non_citizen_not_allowed"):
+        app.preview_admin("CASE-001", {"district": "東區"}, ExpectedVersion(2))

@@ -44,6 +44,7 @@ export function adaptWeeklyOperationsReport(source: WeeklyOperationsReportData) 
         ? '結案'
         : row.reconciliation_status || '結案',
       claimPeriodLabel: row.claim_period_label,
+      district: row.district ?? null,
     })),
   }));
   return {

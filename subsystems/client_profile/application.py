@@ -7,6 +7,7 @@ from typing import Any, Callable, Mapping, Protocol
 from domains.clients.profile import (
     ClientProfileValidationError,
     can_reclassify_client,
+    derive_citizen_district,
     requested_before_values,
     validate_changes,
 )
@@ -115,7 +116,8 @@ class ClientProfileApplication:
             if "identity_status" in normalized:
                 _require_identity_change(row)
                 repository.prepare_identity_change(case_identity, profile.client_id, lock=False)
-        return _preview(profile, normalized, expected_version)
+            effective_changes = _with_derived_district(profile, normalized)
+        return _preview(profile, effective_changes, expected_version)
 
     def apply_admin(
         self,
@@ -168,7 +170,8 @@ class ClientProfileApplication:
                 )
             row = repository.load_profile_by_case_no(case_identity, for_update=True)
             profile = _require_profile(row)
-            preview = _preview(profile, normalized, expected_version)
+            effective_changes = _with_derived_district(profile, normalized)
+            preview = _preview(profile, effective_changes, expected_version)
             _require_preview(preview.preview_fingerprint, preview_fingerprint)
             if "identity_status" in normalized:
                 _require_identity_change(row)
@@ -192,7 +195,7 @@ class ClientProfileApplication:
                 "case_no": case_identity,
                 "client_id": profile.client_id,
                 "resulting_version": resulting_version,
-                "changed_fields": sorted(normalized),
+                "changed_fields": sorted(effective_changes),
             }
             repository.save_admin_receipt(
                 idempotency_key=idempotency_key.value,
@@ -207,7 +210,7 @@ class ClientProfileApplication:
         return ClientProfileAdminReceipt(
             case_identity,
             resulting_version,
-            tuple(sorted(normalized)),
+            tuple(sorted(effective_changes)),
             preview_fingerprint,
             idempotency_key.value,
             False,
@@ -225,9 +228,28 @@ def _require_profile(row: Mapping[str, Any] | None) -> ClientProfileView:
     if not row:
         raise ClientProfileNotFoundError("client_profile_not_found")
     values = {field: str(row.get(field) or "") for field in (
-        "name", "gender", "phone", "email", "city", "address", "residence_type", "delivery_type", "baby_info", "notes", "due_month", "reject_reason", "service_type", "admin_notes", "identity_status",
+        "name", "gender", "phone", "email", "city", "district", "address", "residence_type", "delivery_type", "baby_info", "notes", "due_month", "reject_reason", "service_type", "admin_notes", "identity_status",
     )}
     return ClientProfileView(int(row["client_id"] if "client_id" in row else row["id"]), int(row.get("client_profile_version", row.get("version", 0))), values)
+
+
+def _with_derived_district(profile: ClientProfileView, changes: Mapping[str, str]) -> dict[str, str]:
+    effective = dict(changes)
+    target_identity = effective.get("identity_status", profile.values.get("identity_status", ""))
+    is_non_citizen = str(target_identity).strip() == "非市民"
+    if "district" in effective:
+        if is_non_citizen and effective["district"]:
+            raise ClientProfileValidationError("profile_district_non_citizen_not_allowed", "district")
+        return effective
+    if is_non_citizen:
+        return effective
+    if "city" in effective or "address" in effective or ("identity_status" in effective and not profile.values.get("district")):
+        next_city = effective.get("city", profile.values.get("city", ""))
+        next_address = effective.get("address", profile.values.get("address", ""))
+        derived = derive_citizen_district(next_city, next_address, identity_status=target_identity) or ""
+        if derived != str(profile.values.get("district") or ""):
+            effective["district"] = derived
+    return {key: effective[key] for key in sorted(effective)}
 
 
 def _preview(profile: ClientProfileView, changes: Mapping[str, str], expected_version: ExpectedVersion) -> ClientProfilePreview:

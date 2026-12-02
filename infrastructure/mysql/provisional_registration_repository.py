@@ -235,11 +235,17 @@ def _receipt(record, candidate, *, replayed):
 
 
 def _insert_client(cursor, candidate) -> int:
+    from domains.clients.profile import derive_citizen_district
+
     payload = candidate.client_payload
+    district = derive_citizen_district(
+        payload.get("city"), payload.get("address"), identity_status=payload.get("identity_status"),
+    )
     cursor.execute(
-        "INSERT INTO clients (name,phone,address,service_days,due_month,line_user_id,gender,city) "
-        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
-        tuple(payload[name] for name in ("name", "phone", "address", "service_days", "due_month", "line_user_id", "gender", "city")),
+        "INSERT INTO clients (name,phone,address,service_days,due_month,line_user_id,gender,city,district) "
+        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+        tuple(payload[name] for name in ("name", "phone", "address", "service_days", "due_month", "line_user_id", "gender", "city"))
+        + (district,),
     )
     return _last_insert_id(cursor, "provisional_registration_client_insert_failed")
 
