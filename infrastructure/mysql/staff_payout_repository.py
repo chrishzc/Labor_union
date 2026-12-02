@@ -461,13 +461,14 @@ class MySqlStaffPayoutRepository:
         from subsystems.staff_payables.payout_reconciliation import StaffSubsidySplit
         if len(obligation_rows) != 1 or len(bank_rows) != 1:
             raise ValueError('staff_subsidy_split_selection_invalid')
+        if bank_rows[0]['format_id'] not in {'sinopac', 'taishin'} and not (
+            bank_rows[0]['format_id'] in _SINOPAC_PAYOUT_FORMATS
+            and obligation_rows[0].get('requires_funding_split')
+        ):
+            raise ValueError('staff_subsidy_split_bank_source_unconfirmed')
         root, payable = obligation_rows[0], obligations[0]
         case_no = root['case_no']
         plan = MySqlAccountingWorkspaceState(self._connection).subsidy_plan(case_no)
-        if bank_rows[0]['format_id'] not in {'sinopac', 'taishin'} and not (
-            bank_rows[0]['format_id'] in _SINOPAC_PAYOUT_FORMATS and plan.selected_scheme == 'split'
-        ):
-            raise ValueError('staff_subsidy_split_bank_source_unconfirmed')
         if plan.selected_scheme not in (None, 'split'):
             raise ValueError('staff_subsidy_split_plan_conflict')
         case = build_accounting_workspace(self._connection).query(case_no)
