@@ -70,6 +70,16 @@ def client_stage_balance(amount_ntd: int, received_ntd: int, noncash_ntd: int) -
     return cash_balance if cash_balance < 0 else max(0, cash_balance - noncash_ntd)
 
 
+def merged_same_purpose_balance(stages) -> int:
+    """Merge same-case, same-client, same-purpose stage balances.
+
+    ``stages`` yields ``(effective_ntd, cash_ntd, noncash_ntd)`` per stage.
+    A negative result is confirmed cash over-receipt; a positive result is
+    still owed. Original per-stage allocations are not moved.
+    """
+    return sum(client_stage_balance(effective, cash, noncash) for effective, cash, noncash in stages)
+
+
 def plan_client_amount_change(
     target: ClientDifferenceTarget, effective_ntd: int, *, frozen: bool, cash_refund_only: bool = False,
 ) -> ClientAmountChange:

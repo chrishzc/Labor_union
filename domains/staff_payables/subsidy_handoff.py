@@ -22,6 +22,14 @@ class SubsidyHandoffFacts:
     confirmation_source: str | None = None
     bank_candidate: bool = False
     direct_arrangement_active: bool = False
+    saved_advance: bool = False
+    open_subsidy_return_count: int = 0
+    open_subsidy_return_total_ntd: int | None = None
+    open_subsidy_return_remaining_ntd: int | None = None
+    open_subsidy_return_paid_ntd: int | None = None
+    correction_refund_ntd: int | None = None
+    customer_evidence_ambiguous: bool = False
+    corrected_split_self_pay_ntd: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,15 +82,34 @@ def decide_subsidy_handoff(facts: SubsidyHandoffFacts) -> SubsidyPayableHandoff:
             staff_reason = '補助轉交月嫂與既有客戶補助退款矛盾，保留原款項並待確認。'
         elif (facts.bank_candidate and (facts.customer_paid_ntd or 0) > facts.total_ntd) or (
             not facts.bank_candidate and facts.customer_amount_ntd != facts.total_ntd - facts.subsidy_ntd
+            and facts.corrected_split_self_pay_ntd != facts.total_ntd - facts.subsidy_ntd
         ):
             staff_reason = '客戶期款或實收款金額與分別入款安排不符，請由原帳務流程核對。'
         elif facts.staff_paid_ntd is not None and facts.staff_paid_ntd >= facts.total_ntd:
             staff_reason = '月嫂已收足案件總額，不再另付補助款；請核對原應付餘額。'
     elif scheme == 'advance':
+        # An already-established Taishin obligation stays reconcilable after
+        # a formal correction only when the saved advance scheme, the unique
+        # open subsidy return, the corrected billing, and the matching
+        # general refund together explain the excess cash. Receipt reversals
+        # already reduce customer_paid_ntd, so they break the equality.
+        correction_explained = (
+            facts.bank_candidate and facts.saved_advance
+            and not facts.customer_evidence_ambiguous
+            and facts.open_subsidy_return_count == 1
+            and facts.open_subsidy_return_total_ntd == facts.subsidy_ntd
+            and facts.open_subsidy_return_remaining_ntd == facts.subsidy_ntd
+            and facts.open_subsidy_return_paid_ntd == 0
+            and facts.customer_paid_ntd is not None and facts.customer_paid_ntd > facts.total_ntd
+            # Stage presentation may omit the three-stage total after correction;
+            # only the proven original liability and linked cash difference may substitute.
+            and facts.customer_amount_ntd in (None, facts.total_ntd)
+            and facts.correction_refund_ntd == facts.customer_paid_ntd - facts.total_ntd
+        )
         if full or (facts.customer_paid_ntd != facts.total_ntd and not (
             facts.bank_candidate and facts.has_customer_subsidy_payable
             and facts.customer_paid_ntd is not None and 0 <= facts.customer_paid_ntd < facts.total_ntd
-        )):
+        ) and not correction_explained):
             client_reason = '客戶實際墊款依據不足，保留既有款項並待確認。'
         elif (facts.staff_subsidy_paid_ntd or 0) > 0:
             client_reason = '補助已有轉交月嫂紀錄，與退客戶安排矛盾；請由原帳務流程核對。'
