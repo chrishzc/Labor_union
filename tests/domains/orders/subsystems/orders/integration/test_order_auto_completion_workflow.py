@@ -34,6 +34,7 @@ from subsystems.orders.auto_completion_workflow import (
     AutoCompletionRepositoryIntegrityError,
     AutoCompletionRepositoryNotFoundError,
     AutoCompletionWorkflowError,
+    CompletionDateSyncRequest,
 )
 from subsystems.payroll.rebuild_workflow import PayrollRebuildFacts, StaffObligationActionKind
 
@@ -56,6 +57,10 @@ class _Repository:
     def update_order(self, *_): self.writes.append("order")
     def append_outbox(self, *_): self.writes.append("outbox")
     def save_receipt(self, receipt): self.writes.append("receipt"); self.receipt = type("Stored", (), {"command_fingerprint": receipt.command_fingerprint, "receipt": receipt})()
+    def update_actual_end_date(self, case_no, expected_version, actual_end_date):
+        self.writes.append(("actual_end_date", case_no, expected_version, actual_end_date))
+        self.facts["authoritative_facts"]["actual_end_date"] = actual_end_date
+        self.facts["locked_order"]["lifecycle_version"] = expected_version + 1
 
 
 class _ReplayRepository(_Repository):
@@ -104,6 +109,72 @@ def _facts(*, blockers=(), status="服務中", cancellation=False, completion="2
             "manual_correction_target": None,
         },
     }
+
+
+def _sync_facts(*, status="服務中", actual_end="2026-12-04", official=("2026-11-25", "2026-11-26")):
+    facts = _facts(status=status)
+    facts["authoritative_facts"]["actual_end_date"] = actual_end
+    facts["authoritative_facts"]["official_service_dates"] = official
+    if not official:
+        facts["authoritative_facts"]["effective_scheduling_generation_id"] = None
+        facts["authoritative_facts"]["completion_facts_consistent"] = False
+        facts["authoritative_facts"]["completion_instant"] = None
+    return facts
+
+
+def _sync_request(service, case_no="G05-CASE"):
+    status = service.query(AutoCompletionPreviewRequest(case_no, datetime.fromisoformat("2026-12-01T09:00:00+08:00"), CorrelationId("sync")))
+    return status, CompletionDateSyncRequest(case_no, ExpectedVersion(status.expected_order_version), PreviewFingerprint(status.completion_date_sync_fingerprint or "0" * 64), ActorContext("sync-test"), CorrelationId("sync"))
+
+
+def test_completion_date_sync_updates_only_actual_end_date():
+    repository = _Repository(_sync_facts())
+    service = AutoCompleteOrderService(repository, _UnitOfWork)
+    status, request = _sync_request(service)
+    assert status.completion_date_sync_available is True
+    assert status.current_actual_end_date == "2026-12-04"
+    assert status.formal_last_service_date == "2026-11-26"
+    receipt = service.sync_completion_date(request)
+    assert receipt.changed is True
+    assert receipt.actual_end_date == "2026-11-26"
+    assert repository.writes == [("actual_end_date", "G05-CASE", 3, "2026-11-26")]
+
+
+def test_completion_date_sync_resend_after_sync_writes_nothing():
+    repository = _Repository(_sync_facts())
+    service = AutoCompleteOrderService(repository, _UnitOfWork)
+    _, request = _sync_request(service)
+    service.sync_completion_date(request)
+    status, request = _sync_request(service)
+    assert status.completion_date_sync_available is False
+    receipt = service.sync_completion_date(request)
+    assert receipt.changed is False
+    assert len(repository.writes) == 1
+
+
+@pytest.mark.parametrize("facts", [
+    _sync_facts(status="訂單成立"),
+    _sync_facts(official=()),
+    _sync_facts(actual_end="2026-11-26"),
+    _sync_facts(actual_end=None),
+])
+def test_completion_date_sync_unavailable_cases_write_nothing(facts):
+    repository = _Repository(facts)
+    service = AutoCompleteOrderService(repository, _UnitOfWork)
+    status = service.query(AutoCompletionPreviewRequest("G05-CASE", datetime.fromisoformat("2026-12-01T09:00:00+08:00"), CorrelationId("sync")))
+    assert status.completion_date_sync_available is False
+    assert repository.writes == []
+
+
+def test_completion_date_sync_stale_version_conflicts_without_write():
+    repository = _Repository(_sync_facts())
+    service = AutoCompleteOrderService(repository, _UnitOfWork)
+    _, request = _sync_request(service)
+    repository.facts["locked_order"]["lifecycle_version"] = 4
+    with pytest.raises(AutoCompletionWorkflowError) as error:
+        service.sync_completion_date(request)
+    assert error.value.error.category is ErrorCategory.CONFLICT
+    assert repository.writes == []
 
 
 def test_auto_completion_applies_only_orders_lifecycle_and_outbox_once():

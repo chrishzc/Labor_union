@@ -22,6 +22,9 @@ class OrderAutoCompletionApplication:
     def preview(self, request):
         return self.workflow.preview(request)
 
+    def sync_completion_date(self, request):
+        return self.workflow.sync_completion_date(request)
+
 
 def get_order_auto_completion_application():
     from infrastructure.mysql.order_auto_completion_repository import MySqlOrderAutoCompletionRepository
