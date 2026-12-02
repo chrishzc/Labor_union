@@ -1371,6 +1371,75 @@ def test_reconciled_subsidy_payout_and_receipt_in_both_orders(connection, tmp_pa
     assert {identity.partition(':')[0] for identity in final.scheme_evidence_identities} == {'client', 'bank'}
     assert not final.ongoing_completed
 
+    if scheme == 'split' and not payout_first:
+        _assert_original_split_payout_and_government_reversals(connection, case)
+
+
+def _assert_original_split_payout_and_government_reversals(connection, case):
+    from api.dependencies.staff_payout import build_staff_payout_application
+    from domains.government_subsidy.period_reconciliation import SubsidyPeriod
+    from domains.staff_payables.reconciliation import StaffPayoutEventType
+    from infrastructure.mysql.government_period_difference_repository import initialize_balance
+    from infrastructure.mysql.government_subsidy_period_repository import MySqlGovernmentSubsidyPeriodRepository
+    from infrastructure.mysql.staff_payout_repository import build_reversal_reopen_identity
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+    from subsystems.government_subsidy.period_reconciliation import PeriodReconciliationApplication
+    from subsystems.staff_payables.payout_reconciliation import StaffPayoutApplyRequest, StaffPayoutSelection
+
+    period = SubsidyPeriod('month', 2026, 9)
+    government = MySqlGovernmentSubsidyPeriodRepository(connection)
+    with connection.cursor() as q:
+        q.execute("SELECT e.id,e.amount_ntd,l.obligation_identity,l.allocated_amount_ntd "
+                  "FROM staff_payout_events e JOIN staff_payout_obligation_links l ON l.payout_event_id=e.id "
+                  "JOIN staff_obligations o ON o.obligation_identity=l.obligation_identity "
+                  "WHERE o.case_no=%s AND e.event_type='payout'", (case,))
+        payout, = q.fetchall()
+        assert (payout['amount_ntd'], payout['allocated_amount_ntd']) == (11970, 12000)
+        q.execute("INSERT IGNORE INTO government_subsidy_period_years(period_year) VALUES (%s)", (period.year,))
+        for direction, credit, debit in (('incoming', 12000, 0), ('outgoing', 0, 12000)):
+            q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,direction,credit,debit,"
+                      "currency,bank_references,warnings,raw_payload,classification_type) "
+                      "VALUES(%s,'legacy','2026-11-20',%s,%s,%s,'TWD','{}','[]','{}','government_subsidy')",
+                      (uuid4().hex + uuid4().hex, direction, credit, debit))
+            if direction == 'incoming':
+                original_government = government._insert(q, period, q.lastrowid, credit, None, case + ':gov-source', 'synthetic')
+                q.execute("INSERT INTO government_subsidy_period_members(receipt_id,case_no,service_end_date,amount_ntd) "
+                          "VALUES(%s,%s,'2026-09-10',%s)", (original_government, case, credit))
+                initialize_balance(q, original_government, credit, credit)
+            else:
+                government_reversal_row = q.lastrowid
+    connection.commit()
+    assert [row['receipt_id'] for row in government.case_coverage(case)['coverage']] == [original_government]
+
+    staff = build_staff_payout_application(connection)
+    selection = StaffPayoutSelection(
+        StaffPayoutEventType.REVERSAL, (), (payout['obligation_identity'],),
+        reopen_fact_identity=build_reversal_reopen_identity(payout['id'], date(2026, 11, 20)),
+    )
+    correlation = CorrelationId(case + ':original-payout-reversal')
+    preview = staff.preview(selection, correlation)
+    command = StaffPayoutApplyRequest(
+        selection, ExpectedVersion(preview.staff_payables_version), ExpectedVersion(preview.bank_facts_version),
+        preview.fingerprint, IdempotencyKey(case + ':original-payout-reversal'),
+        ActorContext('synthetic'), 'Reopen original payout', correlation,
+    )
+    reversed_staff = staff.apply(command)
+    assert reversed_staff.event_type is StaffPayoutEventType.REVERSAL
+    assert staff.apply(command) == reversed_staff
+    assert [row['receipt_id'] for row in government.case_coverage(case)['coverage']] == [original_government]
+
+    app = PeriodReconciliationApplication(government, lambda: MySqlUnitOfWork(connection))
+    key = case + ':original-government-reversal'
+    reversed_government = app.reverse(original_government, government_reversal_row, key, 'synthetic')
+    assert app.reverse(original_government, government_reversal_row, key, 'synthetic') == reversed_government
+    assert not government.case_coverage(case)['coverage']
+    with connection.cursor() as q:
+        q.execute("SELECT amount_ntd FROM staff_payout_events WHERE reversal_of_event_id=%s", (payout['id'],))
+        assert [row['amount_ntd'] for row in q.fetchall()] == [12000]
+        q.execute("SELECT amount_ntd FROM client_ledger_entries WHERE case_no=%s AND entry_type='receipt'", (case,))
+        assert [row['amount_ntd'] for row in q.fetchall()] == [48000]
+    connection.rollback()
+
 
 def test_confirmed_direct_preserves_normal_refund_entry_and_receipt(connection):
     from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
