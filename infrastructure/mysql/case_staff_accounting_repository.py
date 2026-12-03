@@ -1,9 +1,11 @@
 """Staff owner projection for one case, including effective historical facts."""
+from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
 from pymysql.connections import Connection
 
+from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.payroll.tiered_rates import funding_due_date
 from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_amount, selectable_staff_obligation
 from subsystems.staff_payables.case_accounting_query import (
@@ -60,9 +62,11 @@ def query_case_staff_accounting_availability(
                 (root["adoption_receipt_id"],),
             )
         sources = tuple(cursor.fetchall())
+        amount = effective_staff_obligation_amount("o")
         cursor.execute(
             "SELECT o.assignment_id,o.staff_id,s.name AS staff_name,o.obligation_identity,o.due_date,"
-            + effective_staff_obligation_amount("o") + " AS expected_ntd,"
+            + amount + " AS expected_ntd,"
+            "(COALESCE(p.status='completed',0) OR COALESCE(h.confirmation_kind IN ('paid','settled'),0)) AS settled,"
             "EXISTS(SELECT 1 FROM staff_obligation_installments part "
             "WHERE part.obligation_identity=o.obligation_identity AND part.amount_ntd>0) AS has_installments,"
             "EXISTS(SELECT 1 FROM staff_obligation_installments part "
@@ -75,6 +79,9 @@ def query_case_staff_accounting_availability(
             "WHERE part.obligation_identity=o.obligation_identity AND part.amount_ntd>0 "
             "AND part.funding_kind='subsidy' AND part.due_date IS NULL) AS missing_subsidy_date "
             "FROM staff_obligations o JOIN staff s ON s.id=o.staff_id "
+            "LEFT JOIN staff_payable_projections p ON p.obligation_identity=o.obligation_identity "
+            "LEFT JOIN historical_staff_payout_projections h ON h.obligation_identity=o.obligation_identity "
+            "AND h.amount_snapshot_ntd=" + amount + " AND h.obligation_payroll_version=o.payroll_version "
             "WHERE o.case_no=%s AND o.direction='payable_to_staff' AND o.status<>'cancelled' "
             "AND " + selectable_staff_obligation("o") + " ORDER BY o.obligation_identity", (case_no,),
         )
@@ -90,6 +97,7 @@ def query_case_staff_accounting_availability(
         ),)
     result: list[StaffAccountingAvailability] = []
     baseline_preview = None
+    dated_handoff = None
     for assignment_id, staff_id in people:
         person_sources = source_by_person.get((assignment_id, staff_id), ())
         source = person_sources[0] if len(person_sources) == 1 else None
@@ -139,6 +147,15 @@ def query_case_staff_accounting_availability(
                         reasons.append("historical_payroll_funding_source_missing")
                         if end_date is None:
                             reasons.append("historical_payroll_end_date_missing")
+            elif any(not row["has_installments"] and not row["settled"] for row in formal):
+                if dated_handoff is None:
+                    from infrastructure.mysql.accounting_workspace_repository import query_subsidy_payable_handoff
+
+                    dated_handoff = query_subsidy_payable_handoff(connection, case_no)
+                if dated_handoff.staff_subsidy_reason is not None or (
+                    dated_handoff.subsidy_ntd != 0 and dated_handoff.scheme not in {"advance", "direct"}
+                ):
+                    reasons.append("historical_payroll_funding_source_missing")
             result.append(StaffAccountingAvailability(
                 assignment_id, staff_id, party, tuple(str(row["obligation_identity"]) for row in formal),
                 "formal", tuple(reasons), estimated_self_pay, estimated_subsidy,
@@ -190,6 +207,26 @@ def _positive_number(value: object) -> bool:
     except InvalidOperation:
         return False
     return number.is_finite() and number > 0
+
+
+def _completed_case_due_date(connection: Connection, case_no: str) -> date | None:
+    from infrastructure.mysql.payroll_rebuild_repository import _payment_due_date
+    from infrastructure.mysql.pricing_configuration_repository import load_case_pricing
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT o.case_no,o.staff_payment_due_date,o.actual_end_date,o.service_days,o.service_hours_per_day,"
+            "o.pricing_policy_id,o.pricing_override_event_id,c.identity_status "
+            "FROM orders o LEFT JOIN clients c ON c.case_no=o.case_no WHERE o.case_no=%s AND o.status IN (%s,%s,%s)",
+            (case_no, OrderLifecycleStatus.COMPLETED, OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+             OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED),
+        )
+        root = cursor.fetchone()
+        if root is None or (root["staff_payment_due_date"] is None and root["actual_end_date"] is None):
+            return None
+        if root["staff_payment_due_date"] is not None:
+            return root["staff_payment_due_date"]
+        return _payment_due_date(root, load_case_pricing(cursor, root))
 
 
 def query_case_staff_accounting(connection, case_no, *, for_update=False):
@@ -263,10 +300,14 @@ def query_case_staff_accounting(connection, case_no, *, for_update=False):
     ) for row in rows)
     paid_ids = {row.item_identity for row in transactions}
     items = []
-    from infrastructure.mysql.staff_payout_repository import query_staff_funding_portions
+    from infrastructure.mysql.staff_payout_repository import (
+        earliest_unpaid_installment_due_date, query_staff_funding_portions,
+    )
     with connection.cursor() as cursor:
         funding = {row['obligation_identity']: query_staff_funding_portions(cursor, row['obligation_identity'], lock=for_update)
             if row.get('has_installments') else () for row in obligations}
+    case_due_date_loaded = False
+    case_due_date = None
     for row in obligations:
         identity = row["obligation_identity"]
         if identity in paid_ids and row["net_paid_ntd"] is None:
@@ -277,14 +318,21 @@ def query_case_staff_accounting(connection, case_no, *, for_update=False):
             actual += int(row["amount_snapshot_ntd"])
         if funding[identity] and (sum(p.settled_ntd or 0 for p in funding[identity]) != actual
                 or sum(p.amount_ntd for p in funding[identity]) != int(row['expected_ntd'])):
-            from dataclasses import replace
             funding[identity] = tuple(replace(p, settled_ntd=None, remaining_ntd=None) for p in funding[identity])
+        settled = row["confirmation_kind"] == "settled" or row.get("payout_status") == "completed"
+        installment_due_date = None if settled else earliest_unpaid_installment_due_date(funding[identity])
+        due_date = installment_due_date or row["due_date"]
+        if due_date is None:
+            if not case_due_date_loaded:
+                case_due_date = _completed_case_due_date(connection, case_no)
+                case_due_date_loaded = True
+            due_date = case_due_date
         items.append(StaffAccountingItem(
             identity, "payable", "月嫂付款", str(row["staff_name"]), int(row["expected_ntd"]), actual,
             identity in paid_ids or row["confirmation_kind"] == "paid",
             f"{row['account_version']}:{row['payroll_version']}:{row['aggregate_version'] or 0}:{row['historical_event'] or 0}",
-            None if row["due_date"] is None else str(row["due_date"]),
-            settled=row["confirmation_kind"] == "settled" or row.get("payout_status") == "completed",
+            str(due_date) if due_date is not None else None,
+            settled=settled,
             funding_portions=funding[identity],
         ))
     seen = set()

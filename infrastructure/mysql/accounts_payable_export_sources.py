@@ -236,7 +236,10 @@ def _staff_payment_route(row, case):
         return {**row, 'outgoing_bank': '31'}
     portion = row.get('installment_funding')
     outgoing, reason = '31', None
-    if case is not None and not case.confirmation_required and case.staff_subsidy_reason is not None:
+    if (case is not None and case.service_completed and portion is None
+            and case.scheme not in {'split', 'advance', 'direct'} and case.subsidy_ntd != 0):
+        reason = case.staff_subsidy_reason or '補助流向尚未確認，請查核月嫂出款安排。'
+    elif case is not None and not case.confirmation_required and case.staff_subsidy_reason is not None:
         reason = case.staff_subsidy_reason
     elif case is not None and (portion == 'subsidy' or case.full_subsidy or (case.scheme == 'split' and portion is None)):
         reason = case.staff_subsidy_reason

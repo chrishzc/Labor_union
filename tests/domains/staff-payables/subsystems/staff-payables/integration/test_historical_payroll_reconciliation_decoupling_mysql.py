@@ -36,10 +36,11 @@ from domains.staff_payables.historical_payout import (
     HistoricalStaffPayoutIntent,
     HistoricalStaffSourceAvailability,
 )
-from domains.staff_payables.reconciliation import StaffPayoutEventType
+from domains.staff_payables.reconciliation import StaffPayoutCandidate, StaffPayoutEventType
 from infrastructure.mysql import mysql_adapter
 from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
 from infrastructure.mysql.accounts_payable_export_sources import MySqlStaffPayableExportSource
+from infrastructure.mysql.case_staff_accounting_repository import query_case_staff_accounting
 from infrastructure.mysql.client_registry_query_repository import load_registry_payment_estimates
 from infrastructure.mysql.historical_staff_payout_repository import (
     HistoricalStaffPayoutMySqlUnitOfWork,
@@ -437,7 +438,7 @@ def _bank_api_client(connection) -> TestClient:
     return TestClient(app)
 
 
-def test_historical_baseline_sync_admin_entry_reads_back_undated_48000_once(mysql_connection):
+def test_historical_baseline_sync_admin_entry_reads_back_dated_48000_once(mysql_connection):
     case_no = "115000432"
     with mysql_connection.cursor() as cursor:
         _, staff = _seed_historical_case(
@@ -485,7 +486,7 @@ def test_historical_baseline_sync_admin_entry_reads_back_undated_48000_once(mysq
         assert detail["assignment_id"] == assignment_id
         identity = detail["obligation_identity"]
         assert detail["amount_ntd"] == 48000
-        assert detail["due_date"] is None
+        assert detail["due_date"] == "2026-09-15"
         assert detail["payment_arrangement_pending"] is True
 
         readback = client.get(accounting_url)
@@ -497,7 +498,7 @@ def test_historical_baseline_sync_admin_entry_reads_back_undated_48000_once(mysq
         assert payable["expected_ntd"] == payable["remaining_ntd"] == 48000
         assert payable["actual_ntd"] == 0
         assert payable["has_payment"] is False
-        assert payable["due_date"] is None
+        assert payable["due_date"] == "2026-09-15"
         assert payable.get("funding_portions", []) in (None, [])
         assert not any(item["item_identity"] == identity for item in after["transactions"])
         availability = after["staff_accounting_availability"]
@@ -508,6 +509,17 @@ def test_historical_baseline_sync_admin_entry_reads_back_undated_48000_once(mysq
         assert availability[0]["obligation_identities"] == [identity]
         assert availability[0]["recorded_due_date"] is None
         assert "historical_payroll_funding_source_missing" in availability[0]["pending_reasons"]
+        assert "historical_payroll_due_date_missing" not in availability[0]["pending_reasons"]
+
+        from infrastructure.mysql.accounting_workspace_repository import query_subsidy_payable_handoff
+
+        export_source = MySqlStaffPayableExportSource(
+            mysql_connection, case_query=lambda number: query_subsidy_payable_handoff(mysql_connection, number),
+        )
+        audit, = export_source.load_case(case_no, date(2026, 9, 15))
+        assert audit.effective_due_date == date(2026, 9, 15)
+        assert audit.disposition == "blocked"
+        assert "補助流向尚未確認" in audit.reason
 
         after_sync = _snapshot_tables(mysql_connection, **snapshot_scope)
         mysql_connection.commit()
@@ -515,12 +527,13 @@ def test_historical_baseline_sync_admin_entry_reads_back_undated_48000_once(mysq
         assert len(after_sync["staff_obligation_events"]) == 1
         payroll_writes = {
             "staff_obligations", "staff_obligation_events",
-            "payroll_case_accounts", "payroll_apply_receipts", "payroll_outbox",
+            "payroll_case_accounts", "payroll_apply_receipts", "payroll_outbox", "orders",
         }
         assert {key: rows for key, rows in after_sync.items() if key not in payroll_writes} == {
             key: rows for key, rows in before.items() if key not in payroll_writes
         }
         assert len(after_sync["payroll_apply_receipts"]) == 1
+        assert after_sync["orders"] == [{**before["orders"][0], "staff_payment_due_date": date(2026, 9, 15)}]
 
         repeat = client.post(sync_url)
         assert repeat.status_code == 200, repeat.text
@@ -787,13 +800,15 @@ def test_historical_payroll_via_real_browser(mysql_connection, monkeypatch, tmp_
             assert len(readback["staff_items"]) == 1
             payable = readback["staff_items"][0]
             assert payable["identity"] == identity and payable["expected_ntd"] == 48000
-            assert payable["due_date"] is None and not payable.get("funding_portions")
+            assert payable["due_date"] == "2026-09-15" and not payable.get("funding_portions")
             assert payable["actual_ntd"] == 0 and payable["has_payment"] is False
             assert not any(tx["item_identity"] == identity for tx in readback["transactions"])
             after = snapshot(single, single_staff)
             repeat = synchronize(single, review)
             assert repeat["created_count"] == repeat["updated_count"] == 0
             assert repeat["details"][0]["obligation_identity"] == identity
+            assert repeat["details"][0]["payment_arrangement_pending"] is True
+            assert repeat["details"][0]["pending_reason"] == detail["pending_reason"]
             expect(review.get_by_text(f"{names[0]} · 正式應付 NT$ 48,000 · 付款安排待確認")).to_be_visible()
             assert after == snapshot(single, single_staff)
 
@@ -967,7 +982,7 @@ def test_bank_rematch_backfills_historical_payroll_via_real_browser(mysql_connec
             assert len(after["staff_obligations"]) == 2
             for payable in after["staff_obligations"]:
                 assert payable["amount_due_ntd"] == 48000
-                assert payable["due_date"] is None and payable["status"] == "open"
+                assert payable["due_date"] == date(2026, 9, 15) and payable["status"] == "open"
             formal, = read_accounting(no_bank_case_no)["staff_items"]
             assert formal["expected_ntd"] == 48000 and formal["has_payment"] is False
             assert after["orders"] == before["orders"]
@@ -1032,7 +1047,7 @@ def test_star_case1_sync_bank_candidate_api_reconcile_and_readback_mysql(mysql_c
     mysql_connection.commit()
     assert sync_result["action"] == "created"
     assert sync_result["amount_ntd"] == 48000
-    assert sync_result["due_date"] is None
+    assert sync_result["due_date"] == "2026-09-15"
 
     with mysql_connection.cursor() as cursor:
         cursor.execute(
@@ -1046,7 +1061,7 @@ def test_star_case1_sync_bank_candidate_api_reconcile_and_readback_mysql(mysql_c
         "obligation_identity": obligation_identity,
         "staff_id": staff_id,
         "amount_due_ntd": 48000,
-        "due_date": None,
+        "due_date": date(2026, 9, 15),
         "status": "open",
     }
 
@@ -1065,9 +1080,8 @@ def test_star_case1_sync_bank_candidate_api_reconcile_and_readback_mysql(mysql_c
     assert tx_view["reconciliation_target"] is not None
     assert tx_view["reconciliation_target"]["case_no"] == case_no
     assert tx_view["reconciliation_target"]["staff_id"] == staff_id
-    # This identifies one payable for the existing preview only. It does not
-    # establish the still-unknown subsidy scheme or post the outgoing receipt.
-    assert tx_view["reconciliation_target"]["requires_selection"] is False
+    # The August transaction can still select the September payable for preview.
+    assert tx_view["reconciliation_target"]["requires_selection"] is True
     assert tx_view["reconciliation_target"]["obligation_identities"] == [obligation_identity]
     assert tx_view["status"] == "pending"
     assert _snapshot_tables(mysql_connection, case_nos=(case_no,), staff_ids=(staff_id,), bank_row_ids=bank_ids) == after_sync
@@ -1105,7 +1119,6 @@ def test_star_case1_sync_bank_candidate_api_reconcile_and_readback_mysql(mysql_c
     assert workspace.scheme == "unknown"
     assert workspace.ongoing_completed is False
     assert workspace.subsidy_plan is not None and workspace.subsidy_plan.selected_scheme is None
-    assert "historical_payroll_funding_source_missing" in workspace.staff_accounting_availability[0].pending_reasons
     assert workspace.cash_by_flow is not None and workspace.cash_by_flow["PS"] == 47985
     assert len(workspace.staff_items) == 1
     assert workspace.staff_items[0].expected_ntd == 48000
@@ -1122,7 +1135,9 @@ def test_star_case1_sync_bank_candidate_api_reconcile_and_readback_mysql(mysql_c
     assert after["client_ledger_entries"] == before["client_ledger_entries"]
     assert after["client_ledger_allocations"] == before["client_ledger_allocations"]
     assert after["government_subsidy_entries"] == before["government_subsidy_entries"] == []
-    assert after["orders"] == before["orders"]
+    assert after["orders"] == after_sync["orders"] == [
+        {**before["orders"][0], "staff_payment_due_date": date(2026, 9, 15)},
+    ]
     assert after["bank_rows"] == before["bank_rows"]
     assert after["bank_rows"][1]["debit"] == 47985
     assert len(after["staff_payout_events"]) == 1
@@ -1423,7 +1438,7 @@ def test_star_case3_multi_caregiver_partial_sync_and_preserve_paid_mysql(mysql_c
     assert len(multi_rows) == 1
     assert multi_rows[0]["staff_id"] == staff_a
     assert multi_rows[0]["amount_due_ntd"] == 28800
-    assert multi_rows[0]["due_date"] is None
+    assert multi_rows[0]["due_date"] == date(2026, 9, 15)
 
     anti_before = _snapshot_tables(mysql_connection, case_nos=(anti_case,), staff_ids=(staff_c,))
     mysql_connection.commit()
@@ -1514,7 +1529,7 @@ def test_historical_sync_two_caregivers_with_confirmed_advance_leaves_actual_fun
 ) -> None:
     _assert_historical_sync_with_confirmed_advance(
         mysql_connection, case_no="115000438", identity_cards=("F223456050", "F223456051"),
-        paid_first=True, paid_amount=7201, expected_new_due=None,
+        paid_first=True, paid_amount=7201, expect_funding_conflict=True,
     )
 
 
@@ -1550,7 +1565,7 @@ def _assert_historical_sync_with_confirmed_advance(
     identity_cards: tuple[str, str],
     paid_first: bool,
     paid_amount: int = 7200,
-    expected_new_due: str | None = "2026-10-15",
+    expect_funding_conflict: bool = False,
 ) -> None:
     august_end = date(2026, 8, 31)
     september_end = date(2026, 9, 2)
@@ -1649,7 +1664,7 @@ def _assert_historical_sync_with_confirmed_advance(
     snapshot_scope = {"case_nos": (case_no,), "staff_ids": tuple(row["staff_id"] for row in staff)}
     expected = {
         (staff[0]["assignment_id"], staff[0]["staff_id"]): (paid_amount if paid_first else 7200, "2026-09-15"),
-        (staff[1]["assignment_id"], staff[1]["staff_id"]): (5600, expected_new_due),
+        (staff[1]["assignment_id"], staff[1]["staff_id"]): (5600, "2026-10-15"),
     }
     accounting_url = f"/api/v1/finance-import/cases/{case_no}/accounting"
     sync_url = f"/api/v1/orders/{case_no}/payroll/sync-historical-baseline-obligations"
@@ -1690,7 +1705,7 @@ def _assert_historical_sync_with_confirmed_advance(
             assert next(item for item in items if item["staff_id"] == staff[1]["staff_id"])["action"] == "created", receipt
         else:
             assert all(item["action"] == "created" for item in items), receipt
-        if expected_new_due is None:
+        if expect_funding_conflict:
             new_item = next(item for item in items if item["staff_id"] == staff[1]["staff_id"])
             assert new_item["payment_arrangement_pending"] is True, receipt
             assert new_item["pending_reason"] == "historical_payroll_funding_conflict", receipt
@@ -1742,15 +1757,15 @@ def _assert_historical_sync_with_confirmed_advance(
                 assert _paid_caregiver_rows(read_connection, paid_identity, first_staff) == paid_before
 
 
-def test_star_case5_ap_export_guardrails_for_undated_and_missing_account_mysql(mysql_connection):
-    undated_case = "115000429"
+def test_star_case5_ap_export_guardrails_for_payment_month_and_missing_account_mysql(mysql_connection):
+    september_case = "115000429"
     no_acct_case = "115000430"
     with mysql_connection.cursor() as cursor:
-        _, s_undated = _seed_historical_case(
+        _, s_september = _seed_historical_case(
             cursor,
-            case_no=undated_case,
-            client_name="Case5 Undated Client",
-            staff_specs=({"name": "Case5 Staff Undated", "identity_card": "F223456031", "with_bank_account": True},),
+            case_no=september_case,
+            client_name="Case5 September Client",
+            staff_specs=({"name": "Case5 Staff September", "identity_card": "F223456031", "with_bank_account": True},),
         )
         _, s_no_acct = _seed_historical_case(
             cursor,
@@ -1758,7 +1773,7 @@ def test_star_case5_ap_export_guardrails_for_undated_and_missing_account_mysql(m
             client_name="Case5 NoAcct Client",
             staff_specs=({"name": "Case5 Staff NoAcct", "identity_card": "F223456032", "with_bank_account": False},),
         )
-        staff_undated = s_undated[0]["staff_id"]
+        staff_september = s_september[0]["staff_id"]
         staff_no_acct = s_no_acct[0]["staff_id"]
         assign_no_acct = s_no_acct[0]["assignment_id"]
         ob_no_acct = f"service:{no_acct_case}:assignment:{assign_no_acct}"
@@ -1782,20 +1797,20 @@ def test_star_case5_ap_export_guardrails_for_undated_and_missing_account_mysql(m
         )
     mysql_connection.commit()
 
-    synchronize_historical_payroll(mysql_connection, undated_case, dry_run=False)
+    synchronize_historical_payroll(mysql_connection, september_case, dry_run=False)
     mysql_connection.commit()
 
     export_source = MySqlStaffPayableExportSource(mysql_connection)
     export_candidates = export_source.load(date(2026, 8, 31))
     exported_cases = {row.case_no for row in export_candidates}
-    assert undated_case not in exported_cases
+    assert september_case not in exported_cases
     assert no_acct_case not in exported_cases
 
-    undated_audit = export_source.load_case(undated_case, date(2026, 8, 31))
-    assert len(undated_audit) == 1
-    assert undated_audit[0].amount_due is not None and undated_audit[0].amount_due.amount == 48000
-    assert undated_audit[0].effective_due_date is None
-    assert undated_audit[0].disposition in {"date_not_formed", "blocked"}
+    payable, = export_source.load_case(september_case, date(2026, 8, 31))
+    assert payable.amount_due is not None and payable.amount_due.amount == 48000
+    assert payable.effective_due_date == date(2026, 9, 15)
+    assert payable.disposition == "other_month"
+    assert september_case in {row.case_no for row in export_source.load(date(2026, 9, 15))}
 
     no_acct_audit = export_source.load_case(no_acct_case, date(2026, 8, 31))
     assert len(no_acct_audit) == 1
@@ -1803,14 +1818,14 @@ def test_star_case5_ap_export_guardrails_for_undated_and_missing_account_mysql(m
     assert no_acct_audit[0].disposition == "blocked"
     assert "帳戶" in no_acct_audit[0].reason or "account" in no_acct_audit[0].reason.lower()
 
-    ws_undated = build_accounting_workspace(mysql_connection).query(undated_case)
-    assert ws_undated.payable_ntd == 48000
-    assert ws_undated.paid_ntd == 0
-    assert ws_undated.staff_items[0].due_date is None
+    workspace = build_accounting_workspace(mysql_connection).query(september_case)
+    assert workspace.payable_ntd == 48000
+    assert workspace.paid_ntd == 0
+    assert workspace.staff_items[0].due_date == "2026-09-15"
     with mysql_connection.cursor() as cursor:
         cursor.execute(
             "SELECT COUNT(*) AS cnt FROM staff_payout_events WHERE staff_id IN (%s,%s)",
-            (staff_undated, staff_no_acct),
+            (staff_september, staff_no_acct),
         )
         assert int(cursor.fetchone()["cnt"]) == 0
 
@@ -1851,3 +1866,138 @@ def test_bank_pairing_amount_lookup_reads_only_exact_scopes_mysql(mysql_connecti
     }
     assert _snapshot_tables(mysql_connection, **snapshot_scope) == snapshot
     mysql_connection.commit()
+
+
+def test_completed_payable_readback_keeps_root_date_until_unpaid_installment_dates_are_complete(mysql_connection):
+    case_no = "115000445"
+    with mysql_connection.cursor() as cursor:
+        _, staff = _seed_historical_case(
+            cursor, case_no=case_no, client_name="Legacy date fallback client",
+            staff_specs=({"name": "Legacy date fallback caregiver", "identity_card": "F223456145"},),
+        )
+    mysql_connection.commit()
+    staff_id = staff[0]["staff_id"]
+    identity = synchronize_historical_payroll(mysql_connection, case_no, dry_run=False)["obligation_identity"]
+    mysql_connection.commit()
+    scope = {"case_nos": (case_no,), "staff_ids": (staff_id,)}
+    payout_app = build_staff_payout_application(mysql_connection)
+
+    def read_dates() -> tuple[str | None, object]:
+        before = _snapshot_tables(mysql_connection, **scope)
+        drawer, = query_case_staff_accounting(mysql_connection, case_no)[0]
+        obligations = payout_app.query(staff_id)["obligations"]
+        assert isinstance(obligations, tuple)
+        payable, = obligations
+        assert isinstance(payable, dict)
+        assert _snapshot_tables(mysql_connection, **scope) == before
+        return drawer.due_date, payable["due_date"]
+
+    assert read_dates() == ("2026-09-15", "2026-09-15")
+    with mysql_connection.cursor() as cursor:
+        cursor.execute("UPDATE staff_obligations SET due_date=NULL WHERE obligation_identity=%s", (identity,))
+        cursor.execute("UPDATE orders SET staff_payment_due_date=NULL WHERE case_no=%s", (case_no,))
+    mysql_connection.commit()
+    assert read_dates() == ("2026-09-15", None)
+    with mysql_connection.cursor() as cursor:
+        cursor.execute("UPDATE orders SET actual_end_date=NULL WHERE case_no=%s", (case_no,))
+    mysql_connection.commit()
+    assert read_dates() == (None, None)
+    with mysql_connection.cursor() as cursor:
+        cursor.execute("UPDATE orders SET staff_payment_due_date='2026-10-15' WHERE case_no=%s", (case_no,))
+    mysql_connection.commit()
+    assert read_dates() == ("2026-10-15", None)
+    with mysql_connection.cursor() as cursor:
+        cursor.execute("UPDATE staff_obligations SET due_date='2026-09-15' WHERE obligation_identity=%s", (identity,))
+        cursor.executemany(
+            "INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
+            "VALUES(%s,%s,%s,%s)",
+            [(identity, "client", 36000, None), (identity, "subsidy", 12000, date(2026, 11, 15))],
+        )
+    mysql_connection.commit()
+    assert read_dates() == ("2026-09-15", "2026-09-15")
+    with mysql_connection.cursor() as cursor:
+        cursor.execute("UPDATE staff_obligation_installments SET due_date='2026-12-15' "
+                       "WHERE obligation_identity=%s AND funding_kind='client'", (identity,))
+    mysql_connection.commit()
+    assert read_dates() == ("2026-11-15", "2026-11-15")
+    with mysql_connection.cursor() as cursor:
+        cursor.execute("UPDATE staff_obligation_installments SET amount_ntd=35999 "
+                       "WHERE obligation_identity=%s AND funding_kind='client'", (identity,))
+    mysql_connection.commit()
+    assert read_dates() == ("2026-09-15", "2026-09-15")
+
+
+def test_taishin_preview_uses_confirmed_subsidy_month_and_independent_funding_hold(mysql_connection):
+    case_no = "115000446"
+    staff_name = "歷史台新驗收月嫂"
+    with mysql_connection.cursor() as cursor:
+        _, staff = _seed_historical_case(
+            cursor, case_no=case_no, client_name="Taishin subsidy month client",
+            staff_specs=({"name": staff_name, "identity_card": "F223456146"},),
+        )
+        cursor.execute(
+            "INSERT INTO client_legacy_virtual_accounts(case_no,virtual_account,source_content_digest,source_row,created_by) "
+            "VALUES(%s,'99781699115446',%s,2,'synthetic')",
+            (case_no, _fingerprint("taishin-month-446")),
+        )
+        batch_id = _seed_bank_batch(cursor, format_id="taishin")
+        bank_ids = tuple(_seed_bank_row(
+            cursor, batch_id=batch_id, format_id="taishin", direction="outgoing",
+            amount_ntd=12000, tx_date=day, counterparty_name=staff_name,
+            memo=f"{staff_name} {suffix}", classification_type="staff_payout",
+            disposition="manual_review", reason="synthetic Taishin subsidy payout",
+        ) for day, suffix in (
+            (date(2026, 10, 15), ""), (date(2026, 9, 15), ""), (date(2026, 9, 15), "HC115446"),
+        ))
+    mysql_connection.commit()
+    staff_id = staff[0]["staff_id"]
+    result = synchronize_historical_payroll(mysql_connection, case_no, dry_run=False)
+    assert result["due_date"] == "2026-09-15"
+    identity = result["obligation_identity"]
+    with mysql_connection.cursor() as cursor:
+        cursor.executemany(
+            "INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
+            "VALUES(%s,%s,%s,%s)",
+            [(identity, "client", 36000, date(2026, 9, 15)), (identity, "subsidy", 12000, date(2026, 10, 15))],
+        )
+        cursor.execute(
+            "INSERT INTO order_lifecycle_state_events(case_no,trigger_event,before_status,after_status,actor,"
+            "business_date,expected_version,idempotency_key,facts_snapshot) "
+            "VALUES(%s,'official_service_attribution_funding_confirmed','歷史訂單－服務完成','歷史訂單－服務完成',"
+            "'synthetic','2026-08-21',1,%s,%s)",
+            (case_no, f"{case_no}:confirmed-funding", json.dumps({"approved_funding": [[identity, staff_id]]})),
+        )
+    mysql_connection.commit()
+    payout_app = build_staff_payout_application(mysql_connection)
+    scope = {"case_nos": (case_no,), "staff_ids": (staff_id,), "bank_row_ids": bank_ids}
+
+    def preview(row_id: int) -> StaffPayoutCandidate:
+        result = payout_app.preview(StaffPayoutSelection(
+            event_type=StaffPayoutEventType.PAYOUT,
+            bank_fact_identities=(str(row_id),), obligation_identities=(identity,),
+        ), CorrelationId(f"taishin-month-{row_id}"))
+        candidate = result.candidate
+        assert isinstance(candidate, StaffPayoutCandidate)
+        return candidate
+
+    before = _snapshot_tables(mysql_connection, **scope)
+    assert preview(bank_ids[0]).obligation_total.amount == 12000
+    with pytest.raises(StaffPayoutReconciliationError, match="outgoing_staff_payout_month_no_match"):
+        preview(bank_ids[1])
+    assert preview(bank_ids[2]).obligation_total.amount == 12000
+    assert _snapshot_tables(mysql_connection, **scope) == before
+    with mysql_connection.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO order_lifecycle_state_events(case_no,trigger_event,before_status,after_status,actor,"
+            "business_date,expected_version,idempotency_key,facts_snapshot) "
+            "VALUES(%s,'official_service_attribution_corrected','歷史訂單－服務完成','歷史訂單－服務完成',"
+            "'synthetic','2026-08-22',1,%s,%s)",
+            (case_no, f"{case_no}:funding-hold", json.dumps({"funding_review": {"obligation_ids": [identity]}})),
+        )
+    mysql_connection.commit()
+    held = _snapshot_tables(mysql_connection, **scope)
+    assert held["staff_obligations"][0]["due_date"] == date(2026, 9, 15)
+    assert payout_app.query(staff_id)["obligations"] == ()
+    with pytest.raises(StaffPayoutReconciliationError, match="staff_installment_funding_unconfirmed"):
+        preview(bank_ids[2])
+    assert _snapshot_tables(mysql_connection, **scope) == held

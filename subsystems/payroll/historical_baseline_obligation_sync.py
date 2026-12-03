@@ -16,12 +16,12 @@ from domains.payroll.historical_calculation import (
     build_historical_case_payroll_candidate,
 )
 from domains.payroll.installments import PayrollInstallment, confirmed_subsidy_installments
-from domains.payroll.tiered_rates import funding_due_date
 from infrastructure.mysql.payroll_rebuild_repository import (
     MySqlPayrollRebuildRepository,
     _amount_index,
     _load_adjustments,
     _payroll_adjustments,
+    _payment_due_date,
     lock_service_pay_owners,
 )
 from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_amount
@@ -70,6 +70,11 @@ class _PlannedAssignmentSync:
     effective_amount: MoneyNTD
     source_end_date: date | None
     original: dict[str, Any] | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ExistingFundingReadback:
+    original: dict[str, Any]
 
 
 def sync_historical_staff_baseline_obligations(connection, case_no=None, *, dry_run=False, actor=None):
@@ -163,8 +168,10 @@ def synchronize_historical_payroll(
     """Borrow the caller's transaction. The order lock serializes first establishment."""
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT status,service_days,service_hours_per_day,floor_fee,actual_end_date,staff_payment_due_date "
-            "FROM orders WHERE case_no=%s" + ("" if dry_run else " FOR UPDATE"),
+            "SELECT o.case_no,o.status,o.service_days,o.service_hours_per_day,o.floor_fee,o.actual_end_date,"
+            "o.staff_payment_due_date,o.pricing_policy_id,o.pricing_override_event_id,c.identity_status "
+            "FROM orders o LEFT JOIN clients c ON c.case_no=o.case_no WHERE o.case_no=%s"
+            + ("" if dry_run else " FOR UPDATE"),
             (case_no,),
         )
         order = cursor.fetchone()
@@ -250,6 +257,8 @@ def _synchronize_single_assignment(
     if original is not None:
         preserved = _preserved_existing_result(original)
         if preserved is not None:
+            if _can_read_existing_funding(original):
+                return _existing_funding_outcome(connection, case_no, order, original)
             return _original_sync_outcome(original, preserved)
     if original is None and order["status"] == _COMPLETED[1]:
         return _skipped("historical_payroll_settled_source_required")
@@ -382,7 +391,7 @@ def _synchronize_multiple_assignments(
             MoneyNTD(floor_fee_ntd),
         )
 
-    outcomes: list[dict[str, Any] | _PlannedAssignmentSync] = []
+    outcomes: list[dict[str, Any] | _PlannedAssignmentSync | _ExistingFundingReadback] = []
     effective_amounts_by_assignment: dict[int, MoneyNTD] = {}
     for entry in assignments:
         assignment_id = entry.get("id")
@@ -422,7 +431,10 @@ def _synchronize_multiple_assignments(
                 continue
             preserved = _preserved_existing_result(original)
             if preserved is not None:
-                outcomes.append(_original_sync_outcome(original, preserved))
+                if _can_read_existing_funding(original):
+                    outcomes.append(_ExistingFundingReadback(original))
+                else:
+                    outcomes.append(_original_sync_outcome(original, preserved))
                 continue
         if original is None and order["status"] == _COMPLETED[1]:
             outcomes.append({
@@ -508,7 +520,13 @@ def _synchronize_multiple_assignments(
     items: list[dict[str, Any]] = []
     planned: list[_PlannedAssignmentSync] = []
     for outcome in outcomes:
-        if not isinstance(outcome, _PlannedAssignmentSync):
+        if isinstance(outcome, _ExistingFundingReadback):
+            items.append(_existing_funding_outcome(
+                connection, case_no, order, outcome.original, allow_split_installments=False,
+                complete_payroll_total=case_payroll_total,
+            ))
+            continue
+        if isinstance(outcome, dict):
             items.append(outcome)
             continue
         funding = _funding_schedule(
@@ -562,21 +580,19 @@ def _synchronize_multiple_assignments(
         summary["staff_id"] = only["staff_id"]
         summary["amount_ntd"] = only["amount_ntd"]
         summary["due_date"] = only["due_date"]
-        if only.get("payment_arrangement_pending"):
-            summary["payment_arrangement_pending"] = True
     elif created_or_updated:
         summary["amount_ntd"] = sum(int(item["amount_ntd"]) for item in created_or_updated)
         due_dates = {item["due_date"] for item in created_or_updated}
         summary["due_date"] = next(iter(due_dates)) if len(due_dates) == 1 else None
-        if summary["due_date"] is None:
-            summary["payment_arrangement_pending"] = True
+    if any(item.get("pending_reason") is not None for item in items):
+        summary["payment_arrangement_pending"] = True
 
     if summary_action == "skipped":
         first_reason = next(
             (item.get("reason") for item in items if item.get("reason") and item.get("reason") != "already_synced"),
             "already_synced",
         )
-        first_match = next((item for item in items if item.get("reason") == first_reason), {})
+        first_match = next((item for item in unresolved if item.get("reason") == first_reason), {})
         summary["reason"] = first_reason
         if first_match.get("pending_reason"):
             summary["pending_reason"] = first_match["pending_reason"]
@@ -695,6 +711,39 @@ def _preserved_existing_result(original: dict[str, Any]) -> dict[str, Any] | Non
     return None
 
 
+def _can_read_existing_funding(original: Mapping[str, Any]) -> bool:
+    return (
+        original["due_date"] is not None
+        and original["status"] == "open"
+        and not original["payout_history_exists"]
+        and not original["has_payment"]
+        and not original["has_positive_installments"]
+        and int(original["effective_amount_due_ntd"]) > 0
+    )
+
+
+def _existing_funding_outcome(
+    connection,
+    case_no: str,
+    order: Mapping[str, Any],
+    original: dict[str, Any],
+    *,
+    allow_split_installments: bool = True,
+    complete_payroll_total: int | None = None,
+) -> dict[str, Any]:
+    funding = _funding_schedule(
+        connection,
+        case_no,
+        order,
+        int(original["effective_amount_due_ntd"]),
+        allow_split_installments=allow_split_installments,
+        complete_payroll_total=complete_payroll_total,
+        formal_due_date=original["due_date"],
+    )
+    result = _already_synced_pending(funding) if funding.pending_reason else _skipped("already_synced")
+    return _original_sync_outcome(original, result)
+
+
 def _original_sync_outcome(original: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
     due_date = original["due_date"]
     return {
@@ -732,10 +781,9 @@ def _single_sync_outcome(
         "amount_ntd": amount_ntd,
         "due_date": funding.due_date.isoformat() if funding.due_date is not None else None,
     }
-    if funding.due_date is None:
+    if funding.pending_reason is not None:
         result["payment_arrangement_pending"] = True
-        if funding.pending_reason:
-            result["pending_reason"] = funding.pending_reason
+        result["pending_reason"] = funding.pending_reason
         if funding.pending_detail:
             result["detail"] = funding.pending_detail
     return result
@@ -771,16 +819,25 @@ def _funding_schedule(
     *,
     allow_split_installments: bool = True,
     complete_payroll_total: int | None = None,
+    formal_due_date: date | None = None,
 ) -> HistoricalFundingSchedule:
     from infrastructure.mysql.accounting_workspace_repository import query_subsidy_payable_handoff
+    from infrastructure.mysql.pricing_configuration_repository import load_case_pricing
 
     completed_on = order.get("actual_end_date")
-    if completed_on is None:
+    if completed_on is None and formal_due_date is None:
         return HistoricalFundingSchedule(
             due_date=None,
             pending_reason="historical_payroll_end_date_missing",
             pending_detail="缺少實際結束日，正式應付預計付款日與分期保留待確認。",
         )
+    baseline_due_date = formal_due_date or order.get("staff_payment_due_date")
+    if baseline_due_date is None:
+        pricing = None
+        if order.get("pricing_policy_id") is not None or order.get("pricing_override_event_id") is not None:
+            with connection.cursor() as cursor:
+                pricing = load_case_pricing(cursor, order)
+        baseline_due_date = _payment_due_date(order, pricing)
     if complete_payroll_total is not None:
         funding = query_subsidy_payable_handoff(
             connection, case_no, complete_payroll_total=complete_payroll_total,
@@ -791,41 +848,46 @@ def _funding_schedule(
         )
     if funding.staff_subsidy_reason:
         return HistoricalFundingSchedule(
-            due_date=None,
+            due_date=baseline_due_date,
             pending_reason="historical_payroll_funding_conflict",
             pending_detail=funding.staff_subsidy_reason,
         )
     if funding.scheme not in {"split", "advance", "direct"} and funding.subsidy_ntd != 0:
         return HistoricalFundingSchedule(
-            due_date=None,
+            due_date=baseline_due_date,
             pending_reason="historical_payroll_funding_pending",
-            pending_detail="月嫂付款來源與補助流向尚未確認，預計付款日與分期保留待確認。",
+            pending_detail="月嫂付款來源與補助流向尚未確認，請查核分期安排。",
         )
     subsidy = funding.subsidy_ntd if funding.scheme == "split" else 0
     if funding.scheme == "split" and not allow_split_installments and subsidy != 0:
         return HistoricalFundingSchedule(
-            due_date=None,
+            due_date=baseline_due_date,
             pending_reason="historical_payroll_funding_pending",
-            pending_detail="多人歷史案補助分攤歸屬待確認，預計付款日與分期保留待確認。",
+            pending_detail="多人歷史案補助分攤歸屬待確認，請查核分期安排。",
         )
     if subsidy is None:
         return HistoricalFundingSchedule(
-            due_date=None,
+            due_date=baseline_due_date,
             pending_reason="historical_payroll_funding_conflict",
-            pending_detail="缺少正式補助金額，預計付款日與分期保留待確認。",
+            pending_detail="缺少正式補助金額，請查核分期安排。",
         )
     if not 0 <= subsidy <= amount:
         return HistoricalFundingSchedule(
-            due_date=None,
+            due_date=baseline_due_date,
             pending_reason="historical_payroll_funding_conflict",
-            pending_detail="正式補助金額與月嫂應付總額不相容，預計付款日與分期保留待確認。",
+            pending_detail="正式補助金額與月嫂應付總額不相容，請查核分期安排。",
         )
-    due_date = order.get("staff_payment_due_date") or funding_due_date(
-        completed_on,
-        directly_subsidized=subsidy == amount,
+    if baseline_due_date is None:
+        return HistoricalFundingSchedule(
+            due_date=None,
+            pending_reason="historical_payroll_due_date_basis_missing",
+            pending_detail="缺少正式身分、服務時數或補助上限，請核對預計付款日與分期。",
+        )
+    portions = (
+        confirmed_subsidy_installments(amount, subsidy, baseline_due_date, completed_on)
+        if subsidy and completed_on is not None and formal_due_date is None else ()
     )
-    portions = confirmed_subsidy_installments(amount, subsidy, due_date, completed_on) if subsidy else ()
-    return HistoricalFundingSchedule(due_date=due_date, portions=portions)
+    return HistoricalFundingSchedule(due_date=baseline_due_date, portions=portions)
 
 
 def _positive_int_or_zero(value: object) -> int:

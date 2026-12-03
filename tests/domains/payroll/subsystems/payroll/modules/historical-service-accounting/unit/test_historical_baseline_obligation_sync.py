@@ -14,6 +14,12 @@ from subsystems.payroll.historical_baseline_obligation_sync import (
     synchronize_missing_completed_payroll,
 )
 
+_ORDER = {
+    "status": "歷史訂單－服務完成", "service_days": 5, "identity_status": "一般市民",
+    "service_hours_per_day": Decimal("8"), "floor_fee": 0,
+    "actual_end_date": date(2026, 11, 30), "staff_payment_due_date": None,
+}
+
 
 @pytest.mark.parametrize(
     ("scheme", "subsidy", "existing_due", "expected_due", "expected_portions"),
@@ -38,7 +44,8 @@ def test_historical_due_date_preserves_recorded_dates_and_separates_funding(
     )
     schedule = _funding_schedule(
         None, "CASE-1",
-        {"actual_end_date": date(2026, 11, 30), "staff_payment_due_date": existing_due},
+        {**_ORDER, "staff_payment_due_date": existing_due,
+         "identity_status": "補助市民" if subsidy == 12000 else "一般市民"},
         12000,
     )
     assert isinstance(schedule, HistoricalFundingSchedule)
@@ -54,18 +61,15 @@ def test_conflicting_historical_funding_leaves_schedule_pending_without_blocking
         "infrastructure.mysql.accounting_workspace_repository.query_subsidy_payable_handoff",
         lambda *_, payroll_candidate_total: SubsidyPayableHandoff("split", False, True, 5000, False, staff_subsidy_reason="conflict"),
     )
-    schedule = _funding_schedule(None, "CASE-1", {"actual_end_date": date(2026, 11, 30)}, 12000)
+    schedule = _funding_schedule(None, "CASE-1", _ORDER, 12000)
     assert schedule == HistoricalFundingSchedule(
-        due_date=None,
+        due_date=date(2026, 12, 15),
         portions=(),
         pending_reason="historical_payroll_funding_conflict",
         pending_detail="conflict",
     )
 
 
-_ORDER = {"status": "歷史訂單－服務完成", "service_days": 5,
-          "service_hours_per_day": Decimal("8"), "floor_fee": 0,
-          "actual_end_date": date(2026, 11, 30), "staff_payment_due_date": None}
 _ASSIGNMENT = {"id": 17, "staff_id": 3, "source_end_date": date(2026, 11, 30),
                "policy_version": "rates-v1", "policy_kind": "citizen", "hourly_rate_ntd": 300}
 _UNPAID = {"obligation_identity": "staff-existing:17", "assignment_id": 17, "staff_id": 3,
@@ -247,13 +251,17 @@ def test_staff_availability_keeps_formal_payable_when_service_basis_is_missing()
     (None, None, None),
 ])
 def test_staff_availability_reads_recorded_single_payment_date_without_replacing_formal_due(
-    obligation_due, recorded_due, expected_recorded,
+    monkeypatch, obligation_due, recorded_due, expected_recorded,
 ):
     from infrastructure.mysql.case_staff_accounting_repository import query_case_staff_accounting_availability
 
+    monkeypatch.setattr(
+        "infrastructure.mysql.accounting_workspace_repository.query_subsidy_payable_handoff",
+        lambda *_: SubsidyPayableHandoff("advance", True, True, 5000, False),
+    )
     original = {"assignment_id": 17, "staff_id": 3, "staff_name": "合成月嫂甲",
                 "obligation_identity": "staff-existing:17", "due_date": obligation_due,
-                "has_installments": False, "missing_installment_date": False,
+                "settled": False, "has_installments": False, "missing_installment_date": False,
                 "missing_client_date": False, "missing_subsidy_date": False}
     connection = ReadOnlyConnection(
         _availability_root(staff_payment_due_date=recorded_due), (_availability_source(),), (original,),
@@ -460,7 +468,7 @@ def test_staff_availability_retains_existing_payables_when_original_assignment_i
     connection = ReadOnlyConnection(_availability_root(), (), (
         {"assignment_id": 17, "staff_id": 3, "staff_name": "合成月嫂甲",
          "obligation_identity": "staff-existing:17", "due_date": date(2027, 4, 8),
-         "has_installments": False, "missing_installment_date": False,
+         "settled": True, "has_installments": False, "missing_installment_date": False,
          "missing_client_date": False, "missing_subsidy_date": False},
     ))
 
@@ -530,8 +538,15 @@ def test_staff_availability_does_not_require_historical_evidence_for_normal_orde
     assert len(connection.selects) == 1
 
 
-@pytest.mark.parametrize("scheme,subsidy", [("unknown", None), ("unknown", 5000), ("waiting", 5000)])
-def test_unknown_payment_source_establishes_payable_without_due_date_or_installments(monkeypatch, scheme, subsidy):
+@pytest.mark.parametrize("scheme,subsidy,identity,floor,expected_due", [
+    ("unknown", None, "一般市民", 0, date(2026, 12, 15)),
+    ("unknown", 5000, "補助市民", 100, date(2027, 1, 15)),
+    ("waiting", 5000, "原民", 0, date(2027, 1, 15)),
+    ("waiting", 5000, "原住民", 100, date(2027, 1, 15)),
+])
+def test_unknown_payment_source_establishes_payable_with_baseline_date_and_no_installments(
+    monkeypatch, scheme, subsidy, identity, floor, expected_due,
+):
     class RecordingConnection(ReadOnlyConnection):
         def execute(self, sql, params):
             self.selects.append((sql, params))
@@ -540,14 +555,15 @@ def test_unknown_payment_source_establishes_payable_without_due_date_or_installm
         "infrastructure.mysql.accounting_workspace_repository.query_subsidy_payable_handoff",
         lambda *_, payroll_candidate_total: SubsidyPayableHandoff(scheme, False, True, subsidy, False),
     )
-    dry_connection = ReadOnlyConnection(_ORDER, None, (_ASSIGNMENT,), ())
+    order = {**_ORDER, "identity_status": identity, "floor_fee": floor}
+    dry_connection = ReadOnlyConnection(order, None, (_ASSIGNMENT,), ())
     dry_result = synchronize_historical_payroll(dry_connection, "CASE-1", dry_run=True)
     assert dry_result["action"] == "created"
     assert dry_result["assignment_id"] == 17
     assert dry_result["staff_id"] == 3
     assert dry_result["obligation_identity"] == "staff-obligation:assignment:17"
-    assert dry_result["amount_ntd"] == 12000
-    assert dry_result["due_date"] is None
+    assert dry_result["amount_ntd"] == 12000 + floor
+    assert dry_result["due_date"] == expected_due.isoformat()
     assert dry_result["payment_arrangement_pending"] is True
     assert dry_result["pending_reason"] == "historical_payroll_funding_pending"
     assert "補助流向" in dry_result["detail"]
@@ -563,32 +579,28 @@ def test_unknown_payment_source_establishes_payable_without_due_date_or_installm
         lambda cursor, identity, portions: installments.append((identity, portions)),
     )
     apply_connection = RecordingConnection(
-        _ORDER, None, (_ASSIGNMENT,), (), {"aggregate_version": 0},
+        order, None, (_ASSIGNMENT,), (), {"aggregate_version": 0},
     )
     created = synchronize_historical_payroll(apply_connection, "CASE-1")
     assert created == dry_result
     action, = actions
     assert action.action.value == "create"
-    assert action.after_amount.amount == 12000
-    assert action.due_date is None
+    assert action.after_amount.amount == 12000 + floor
+    assert action.due_date == expected_due
     assert not installments
-    assert all("UPDATE orders SET staff_payment_due_date" not in sql for sql, _ in apply_connection.selects)
+    assert any("staff_payment_due_date IS NULL" in sql and params == (expected_due, "CASE-1")
+               for sql, params in apply_connection.selects)
 
-    established_undated = {
+    established = {
         **_UNPAID, "obligation_identity": "staff-obligation:assignment:17",
-        "amount_due_ntd": 12000, "effective_amount_due_ntd": 12000,
+        "amount_due_ntd": 12000 + floor, "effective_amount_due_ntd": 12000 + floor,
+        "due_date": expected_due, "has_formed_due_date": True,
     }
-    rerun_connection = ReadOnlyConnection(_ORDER, None, (_ASSIGNMENT,), (established_undated,))
+    rerun_connection = ReadOnlyConnection(order, None, (_ASSIGNMENT,), (established,))
     rerun = synchronize_historical_payroll(rerun_connection, "CASE-1")
-    assert rerun["action"] == "skipped"
-    assert rerun["reason"] == "already_synced"
-    assert rerun["payment_arrangement_pending"] is True
-    assert {field: rerun[field] for field in (
-        "assignment_id", "staff_id", "obligation_identity", "amount_ntd", "due_date",
-    )} == {field: created[field] for field in (
-        "assignment_id", "staff_id", "obligation_identity", "amount_ntd", "due_date",
-    )}
+    assert rerun == {**created, "action": "skipped", "reason": "already_synced"}
     assert len(actions) == 1
+    assert not installments
 
 
 @pytest.mark.parametrize("case_end", [None, date(2026, 11, 30)])
@@ -673,7 +685,7 @@ def test_multi_caregiver_sync_creates_only_verifiable_assignment_without_copying
     assert len(actions) == 1
     assert actions[0].assignment_identity == "assignment:17"
     assert actions[0].after_amount.amount == 19200
-    assert actions[0].due_date is None
+    assert actions[0].due_date == date(2026, 12, 15)
 
 
 def test_multi_caregiver_sync_allocates_prorated_floor_fee_without_a_probe_rate(monkeypatch):
@@ -692,9 +704,47 @@ def test_multi_caregiver_sync_allocates_prorated_floor_fee_without_a_probe_rate(
 
     assert result["action"] == "created"
     assert [(item["assignment_id"], item["amount_ntd"], item["due_date"]) for item in result["items"]] == [
-        (17, 20400, None),
-        (18, 10200, None),
+        (17, 20400, "2026-12-15"),
+        (18, 10200, "2026-12-15"),
     ]
+    assert result["payment_arrangement_pending"] is True
+    assert result["pending_reason"] == "historical_payroll_funding_pending"
+
+    paid_a = {
+        **_UNPAID, "amount_due_ntd": 20400, "effective_amount_due_ntd": 20400,
+        "due_date": date(2026, 12, 15), "has_formed_due_date": True,
+        "status": "settled", "payout_history_exists": True, "has_payment": True,
+    }
+    dated_b = {
+        **_UNPAID, "assignment_id": 18, "staff_id": 4,
+        "obligation_identity": "staff-obligation:assignment:18",
+        "amount_due_ntd": 10200, "effective_amount_due_ntd": 10200,
+        "due_date": date(2027, 1, 15), "has_formed_due_date": True,
+    }
+    observed_totals = []
+
+    def read_handoff(connection, case_no, *, complete_payroll_total):
+        observed_totals.append(complete_payroll_total)
+        return SubsidyPayableHandoff("unknown", False, True, 12000, False)
+
+    monkeypatch.setattr(
+        "infrastructure.mysql.accounting_workspace_repository.query_subsidy_payable_handoff", read_handoff,
+    )
+    replay = synchronize_historical_payroll(
+        ReadOnlyConnection(order, None, (caregiver_a, caregiver_b), (paid_a, dated_b), ()),
+        "CASE-MULTI-FLOOR", dry_run=True,
+    )
+    assert observed_totals == [30600]
+    assert replay["action"] == "skipped"
+    assert replay["reason"] == "already_synced"
+    assert replay["payment_arrangement_pending"] is True
+    assert replay["pending_reason"] == result["pending_reason"]
+    assert [(item["assignment_id"], item["amount_ntd"], item["due_date"]) for item in replay["items"]] == [
+        (17, 20400, "2026-12-15"),
+        (18, 10200, "2027-01-15"),
+    ]
+    assert "pending_reason" not in replay["items"][0]
+    assert replay["items"][1]["pending_reason"] == result["pending_reason"]
 
 
 def test_malformed_service_hours_are_reported_without_writing_payroll():
@@ -739,11 +789,12 @@ def test_attribution_requires_current_formal_payables(pending_count, payables, e
 @pytest.mark.parametrize("has_payment,has_installments,formed,expected_reason", [
     (False, True, False, "historical_payroll_installment_date_pending"),
     (True, False, False, "historical_payroll_original_payment_preserved"),
+    (True, False, True, "already_synced"),
     (False, True, True, "already_synced"),
 ])
 def test_existing_payment_evidence_and_installments_are_preserved(has_payment, has_installments, formed, expected_reason):
     original = {**_UNPAID, "has_formed_due_date": formed, "has_positive_installments": has_installments,
-                "has_payment": has_payment}
+                "has_payment": has_payment, "due_date": date(2026, 12, 15) if formed else None}
     connection = ReadOnlyConnection(_ORDER, None, (_ASSIGNMENT,), (original,))
 
     assert synchronize_historical_payroll(connection, "CASE-1")["reason"] == expected_reason

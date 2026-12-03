@@ -378,20 +378,30 @@ def test_rollover_creates_undated_payroll_and_preserves_unknown_funding_reason(f
         assert replay.replayed and replay.lifecycle_event_id == completed.lifecycle_event_id
         assert replay.payroll_sync == completed.payroll_sync
 
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT obligation_identity,assignment_id,amount_due_ntd,due_date,status "
-                "FROM staff_obligations WHERE case_no=%s", (case_no,),
-            )
-            obligations = cursor.fetchall()
-            assert len(obligations) == 1
-            assert obligations[0]["amount_due_ntd"] == expected_ntd
-            assert obligations[0]["due_date"] is None
-            assert obligations[0]["status"] == "open"
-            cursor.execute("SELECT COUNT(*) AS count FROM staff_obligation_installments i JOIN staff_obligations o ON o.obligation_identity=i.obligation_identity WHERE o.case_no=%s", (case_no,))
-            assert cursor.fetchone()["count"] == 0
-            cursor.execute("SELECT staff_payment_due_date FROM orders WHERE case_no=%s", (case_no,))
-            assert cursor.fetchone()["staff_payment_due_date"] is None
+        def read_payroll_state():
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT obligation_identity,assignment_id,amount_due_ntd,due_date,status "
+                    "FROM staff_obligations WHERE case_no=%s", (case_no,),
+                )
+                obligations = cursor.fetchall()
+                cursor.execute(
+                    "SELECT COUNT(*) AS count FROM staff_obligation_installments i "
+                    "JOIN staff_obligations o ON o.obligation_identity=i.obligation_identity WHERE o.case_no=%s",
+                    (case_no,),
+                )
+                installment_count = cursor.fetchone()["count"]
+                cursor.execute("SELECT staff_payment_due_date FROM orders WHERE case_no=%s", (case_no,))
+                return obligations, installment_count, cursor.fetchone()["staff_payment_due_date"]
+
+        expected_due = date(2025, 2, 15)
+        obligations, installment_count, case_due = read_payroll_state()
+        obligation, = obligations
+        assert obligation["amount_due_ntd"] == expected_ntd
+        assert obligation["due_date"] == expected_due
+        assert obligation["status"] == "open"
+        assert installment_count == 0
+        assert case_due == expected_due
         for dry_run in (True, False):
             result = synchronize_historical_payroll(connection, case_no, dry_run=dry_run)
             assert result == {
@@ -400,12 +410,13 @@ def test_rollover_creates_undated_payroll_and_preserves_unknown_funding_reason(f
                 "payment_arrangement_pending": True,
                 "pending_reason": "historical_payroll_funding_pending",
                 "detail": completed.payroll_sync.detail,
-                "assignment_id": obligations[0]["assignment_id"],
+                "assignment_id": obligation["assignment_id"],
                 "staff_id": staff_id,
-                "obligation_identity": obligations[0]["obligation_identity"],
+                "obligation_identity": obligation["obligation_identity"],
                 "amount_ntd": expected_ntd,
-                "due_date": None,
+                "due_date": expected_due.isoformat(),
             }
+            assert read_payroll_state() == (obligations, installment_count, case_due)
     finally:
         connection.close()
 

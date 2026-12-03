@@ -478,14 +478,20 @@ class MySqlHistoricalServiceAccountingRepository:
                       for item in obligations),
                 facts.staff_payment_due_date, policy,
             )
-            if source.staff_payment_due_date is None:
+            if source.staff_payment_due_date is None or any(
+                item.obligation_kind.value == "service_pay" and item.staff_id not in funded
+                and not item.payout_history_exists and not item.historically_settled
+                for item in obligations
+            ):
                 from subsystems.payroll.historical_baseline_obligation_sync import _funding_schedule
-                funding = _funding_schedule(self._connection, case_no, {
-                    "actual_end_date": facts.completed_on, "staff_payment_due_date": None,
-                }, 1)
-                if funding.due_date is None or funding.portions:
+                order = select_order(cursor, case_no, lock=for_update)
+                funding = _funding_schedule(
+                    self._connection, case_no, {**order, "actual_end_date": facts.completed_on},
+                    sum(item.contractual_amount.amount for item in obligations) or 1,
+                )
+                if funding.pending_reason is not None or funding.portions:
                     pending = tuple(dict.fromkeys((*pending, "historical_attribution_funding_review_required")))
-                else:
+                elif source.staff_payment_due_date is None:
                     source = replace(source, staff_payment_due_date=funding.due_date)
             cursor.execute("SELECT total_actual_service_days FROM historical_service_day_projections WHERE case_no=%s" + suffix, (case_no,))
             projection = cursor.fetchone()

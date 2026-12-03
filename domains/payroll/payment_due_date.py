@@ -5,32 +5,30 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
+from domains.client_finance.subsidy_coverage import is_full_subsidy_case
+from domains.payroll.tiered_rates import funding_due_date
+
 
 def calculate_staff_payment_due_date(
     completed_on: date,
     client_payable_amount: Decimal | int,
     is_full_subsidy_order: bool,
 ) -> date:
-    """Return the fifteenth selected from the derived funding state."""
+    """Return the baseline date after validating the caller's client amount."""
     if not isinstance(completed_on, date):
         raise TypeError("completed_on must be a date")
     payable_amount = _nonnegative_decimal(client_payable_amount)
-    if payable_amount > 0:
-        months_after_completion = 1
-    elif is_full_subsidy_order:
-        months_after_completion = 2
-    else:
+    if payable_amount == 0 and not is_full_subsidy_order:
         raise ValueError("zero client payable requires a full subsidy order")
-    return _fifteenth_after_months(completed_on, months_after_completion)
+    return funding_due_date(completed_on, directly_subsidized=is_full_subsidy_order)
 
 
-def is_full_subsidy_eligible(client_identity_status: str) -> bool:
-    if not isinstance(client_identity_status, str):
-        raise TypeError("client_identity_status must be a string")
-    normalized = client_identity_status.strip()
-    if not normalized:
-        raise ValueError("client_identity_status is required")
-    return normalized in {"補助市民", "社福", "低收入戶", "中低收入戶"}
+def is_full_subsidy_eligible(
+    client_identity_status: str | None,
+    service_hours: Decimal | None,
+    effective_subsidy_limit: Decimal | None,
+) -> bool | None:
+    return is_full_subsidy_case(client_identity_status, service_hours, effective_subsidy_limit)
 
 
 def _nonnegative_decimal(value: Decimal | int) -> Decimal:
@@ -43,11 +41,6 @@ def _nonnegative_decimal(value: Decimal | int) -> Decimal:
     if result < 0:
         raise ValueError("client_payable_amount cannot be negative")
     return result
-
-
-def _fifteenth_after_months(value: date, month_count: int) -> date:
-    month_index = value.month - 1 + month_count
-    return date(value.year + month_index // 12, month_index % 12 + 1, 15)
 
 
 __all__ = [
