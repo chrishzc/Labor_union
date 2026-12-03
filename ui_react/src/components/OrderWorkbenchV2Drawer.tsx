@@ -163,6 +163,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
   onObserved,
 }) => {
   const requestSequence = useRef(0);
+  const restartDetailReadback = useRef<{ caseNo: string; revision: number } | null>(null);
   const staffIdentity = useStaffIdentityLabels();
   const [refreshRevision, setRefreshRevision] = useState(0);
   const [matchingTimelineRevision, setMatchingTimelineRevision] = useState(0);
@@ -278,7 +279,9 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
     const controller = new AbortController();
     const current = () => !controller.signal.aborted && requestSequence.current === requestId;
     setFactsRefreshing(true);
-    let pendingReads = 3;
+    const readback = restartDetailReadback.current;
+    const hasRestartDetail = readback?.caseNo === caseNo && readback.revision === refreshRevision;
+    let pendingReads = hasRestartDetail ? 2 : 3;
     const finished = () => {
       pendingReads -= 1;
       if (pendingReads === 0 && current()) setFactsRefreshing(false);
@@ -292,10 +295,12 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
       setHistoricalRestart({ status: 'idle', message: null });
 
     }
-    void ordersQueryClient.getOrderDetail(caseNo, { signal: controller.signal })
-      .then((data) => { if (current()) setDetail({ status: 'ready', data }); })
-      .catch((error) => { if (current()) setDetail({ status: 'error', message: errorMessage(error) }); })
-      .finally(finished);
+    if (!hasRestartDetail) {
+      void ordersQueryClient.getOrderDetail(caseNo, { signal: controller.signal })
+        .then((data) => { if (current()) setDetail({ status: 'ready', data }); })
+        .catch((error) => { if (current()) setDetail({ status: 'error', message: errorMessage(error) }); })
+        .finally(finished);
+    }
 
     void ordersQueryClient.getOrderTerms(caseNo, { signal: controller.signal })
       .then((data) => { if (current()) setTerms({ status: 'ready', data }); })
@@ -396,6 +401,8 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
       if (observed.order_status !== '訂單成立') {
         throw new Error('重啟收據已回傳，但正式案件回讀尚未觀察到「訂單成立」。');
       }
+      requestSequence.current += 1;
+      restartDetailReadback.current = { caseNo, revision: refreshRevision + 1 };
       setDetail({ status: 'ready', data: observed });
       setHistoricalRestart({
         status: 'completed',

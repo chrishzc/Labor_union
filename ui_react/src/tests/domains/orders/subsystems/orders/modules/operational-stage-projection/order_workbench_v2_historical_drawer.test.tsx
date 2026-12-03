@@ -586,6 +586,7 @@ describe('historical Drawer immutable evidence boundary', () => {
     expect(within(intake).queryByRole('button', { name: '確認完成進件補齊' })).not.toBeInTheDocument();
     expect(screen.getByRole('region', { name: '案件 CASE-FUTURE' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /確認服務日期與排班/ }));
+    const detailReadsBeforeRestart = mocks.detail.mock.calls.length;
     fireEvent.click(restart);
     await screen.findByText(/已重啟正常流程並正式回讀；已接續到服務日期精算/);
     expect(mocks.restartQuery).not.toHaveBeenCalled();
@@ -602,6 +603,7 @@ describe('historical Drawer immutable evidence boundary', () => {
     expect(mocks.serviceDatesRender).toHaveBeenLastCalledWith(
       expect.objectContaining({ calculationRevision: 1 }),
     );
+    expect(mocks.detail).toHaveBeenCalledTimes(detailReadsBeforeRestart + 1);
     const startInput = await screen.findByLabelText('實際開始日');
     await waitFor(() => expect(startInput).toHaveValue('2026-09-03'));
     expect(mocks.applyStart).not.toHaveBeenCalled();
