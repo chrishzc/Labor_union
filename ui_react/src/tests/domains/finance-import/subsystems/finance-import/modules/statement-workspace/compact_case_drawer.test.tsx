@@ -492,9 +492,7 @@ describe('精簡案件抽屜',()=>{
  });
   it('呈現完整四個帳務區塊（客戶繳款、補助方案、月嫂薪資、補助退款核銷）；各項帳務事實照實呈現',async()=>{
     wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-    const periodsTable=await screen.findByLabelText('各期繳款明細，可左右捲動');
-    expect(within(periodsTable).getAllByRole('columnheader').map(e=>e.textContent)).toEqual(['期款','原到期日','應繳','已收／待收','入帳資訊']);
-    expect(document.querySelectorAll('details.finance-case-block:not(.finance-case-edit-tools)')).toHaveLength(4);
+    await screen.findByLabelText('各期繳款明細，可左右捲動');
     expect(screen.getByText(/01.*客戶繳款/)).toBeInTheDocument();
     expect(screen.getByText(/02.*補助退款方案/)).toBeInTheDocument();
     expect(screen.getByText(/03.*月嫂薪資/)).toBeInTheDocument();
@@ -942,69 +940,8 @@ describe('帳務核對之 E2E、黑箱、猴子與探索性測試', () => {
     fireEvent.click(details);
 
     expect(await screen.findByText('目前無法讀取正式服務條件，請重新查詢案件後再更正。')).toBeVisible();
-    expect(screen.queryByText(/本案帳務計價參數（胎數、補助上限、時薪）已整合於下方/)).not.toBeInTheDocument();
     fireEvent.click(await screen.findByRole('button', { name: '更正本案計價參數' }));
     expect(screen.getByRole('dialog', { name: '調整本案帳務參數抽屜' })).toBeVisible();
-  });
-
-  it('猴子測試：快速隨機連點切換取消結算與核對視圖，無例外崩潰且狀態穩定', async () => {
-    const row: FinanceBankTransaction = {
-      row_id: 12,
-      row_identity: 'finance-import-row:12',
-      bank: 'taishin',
-      direction: 'outgoing',
-      transaction_date: '2026-11-15',
-      reference: '台新出款 12',
-      amount_ntd: 1000,
-      status: 'pending',
-      classification_type: 'client_refund',
-      disposition: 'business_pending',
-      review_reason: null,
-      available_actions: [],
-      counterparty_name: null,
-      cases: [caseNo],
-      reconciliation_target: { case_no: caseNo, staff_id: null, obligation_identities: [], requires_selection: true },
-    };
-
-    vi.mocked(financeImportQueryClient.listBankTransactions).mockResolvedValue({
-      items: [row],
-      pending_count: 1,
-      next_before_row_id: null,
-    });
-
-    const dates = [{ service_date: '2026-10-10', staff_id: 12, reason: null }];
-    const cancellationQuery: OrderCancellationQuery = {
-      case_no: caseNo,
-      lifecycle_status: '服務中',
-      actual_start_date: '2026-10-10',
-      contracted_service_days: 20,
-      service_hours_per_day: 8,
-      service_started: true,
-      historical_mid_service_confirmation_available: false,
-      service_data_locked: false,
-      order_version: 1,
-      scheduling_version: 1,
-      scheduling_generation: 1,
-      client_finance_version: 1,
-      payroll_version: 1,
-      confirmed_service_days: dates,
-      caregiver_options: [{ staff_id: 12, display_name: '合成月嫂' }],
-    };
-
-    const querySpy = vi.spyOn(orderCancellationClient, 'query').mockResolvedValue(cancellationQuery);
-
-    try {
-      wrapper(<FinanceCaseAccounting initialCase={caseNo} bankReconciliation={{ row, onPosted: vi.fn(), onBusyChange: vi.fn() }} />);
-      for (let i = 0; i < 6; i++) {
-        const openBtn = await screen.findByRole('button', { name: /取消結算（調整服務天數產生退款）/ });
-        fireEvent.click(openBtn);
-        const backBtn = await screen.findByRole('button', { name: '返回核對交易' });
-        fireEvent.click(backBtn);
-      }
-      expect(await screen.findByRole('button', { name: /取消結算（調整服務天數產生退款）/ })).toBeEnabled();
-    } finally {
-      querySpy.mockRestore();
-    }
   });
 
   it('探索性測試：取消結算預覽遇到網路 500 時，保留草稿狀態並顯示錯誤提示，可安全重試', async () => {

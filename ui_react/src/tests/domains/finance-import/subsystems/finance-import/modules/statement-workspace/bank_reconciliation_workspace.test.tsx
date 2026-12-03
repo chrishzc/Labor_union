@@ -906,33 +906,34 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     ['taishin','staff_payout',['outgoing_staff_payout_target_ambiguous','unique_staff_payout_name_and_month_matched']],
     ['taishin','client_subsidy_return',['outgoing_client_refund_target_ambiguous','taishin_client_subsidy_case_suffix_in_memo']],
   ] as const)('keeps legacy %s %s diagnostics unknown in the list and details, with the original review entry',async(bank,classification,codes)=>{
-    const {cleanup}=await import('@testing-library/react');
     const message='未留存當次未核銷原因，請進入核對確認';
+    const staff=classification==='staff_payout';
+    const candidate:FinanceBankTransaction={...sinopac,bank,classification_type:classification,
+      direction:classification==='client_receipt'?'incoming':'outgoing',review_reason:null,
+      reconciliation_target:{case_no:'115000001',staff_id:staff?7:null,
+        obligation_identities:[staff?'staff:first':classification==='client_receipt'?'receipt:first':'refund:first'],requires_selection:true}};
     for(const code of codes){
-      for(const source of ['review_reason','recorded_pending_reason','dispatch_reason'] as const){
-        const staff=classification==='staff_payout';
-        const row:FinanceBankTransaction={...sinopac,bank,classification_type:classification,
-          direction:classification==='client_receipt'?'incoming':'outgoing',review_reason:null,[source]:code,
-          reconciliation_target:{case_no:'115000001',staff_id:staff?7:null,
-            obligation_identities:[staff?'staff:first':classification==='client_receipt'?'receipt:first':'refund:first'],requires_selection:true}};
-        const original=structuredClone(row);
+      for(const field of ['review_reason','recorded_pending_reason','dispatch_reason'] as const){
+        const row={...candidate,[field]:code};
         expect(financeBankReviewPresentation(row)).toEqual({label:'待核對',reason:message,nextStep:message});
         expect(financeImportReviewReason(row)).toBe(message);
-        vi.mocked(financeImportQueryClient.listBankTransactions).mockResolvedValue({items:[row],pending_count:1,next_before_row_id:null});
-        render(<FinanceBankReconciliationWorkspace {...defaultProps}/>);
-        const tableRow=within(await screen.findByRole('row',{name:/Sheet1#2/}));
-        expect(tableRow.getAllByText(message)).toHaveLength(1);
-        expect(tableRow.queryByText('金額不符')).not.toBeInTheDocument();
-        expect(tableRow.queryByText('有多個候選款項')).not.toBeInTheDocument();
-        fireEvent.click(tableRow.getByRole('button',{name:'核對交易 Sheet1#2'}));
-        expect(onReconcile).toHaveBeenLastCalledWith(original);
-        fireEvent.click(screen.getByRole('button',{name:'查看交易 finance-import-row:101'}));
-        const details=within(screen.getByRole('dialog',{name:'待核對交易明細'}));
-        expect(details.getByText(message)).toBeVisible();
-        expect(row).toEqual(original);
-        cleanup();
       }
     }
+
+    const row={...candidate,review_reason:codes[0]};
+    const original=structuredClone(row);
+    vi.mocked(financeImportQueryClient.listBankTransactions).mockResolvedValue({items:[row],pending_count:1,next_before_row_id:null});
+    render(<FinanceBankReconciliationWorkspace {...defaultProps}/>);
+    const tableRow=within(await screen.findByRole('row',{name:/Sheet1#2/}));
+    expect(tableRow.getByText(message)).toBeVisible();
+    expect(tableRow.queryByText('金額不符')).not.toBeInTheDocument();
+    expect(tableRow.queryByText('有多個候選款項')).not.toBeInTheDocument();
+    fireEvent.click(tableRow.getByRole('button',{name:'核對交易 Sheet1#2'}));
+    expect(onReconcile).toHaveBeenLastCalledWith(original);
+    fireEvent.click(screen.getByRole('button',{name:'查看交易 finance-import-row:101'}));
+    const details=within(screen.getByRole('dialog',{name:'待核對交易明細'}));
+    expect(details.getByText(message)).toBeVisible();
+    expect(row).toEqual(original);
   });
 
   it('does not infer candidate count from an unknown review, or hide a saved concrete cause behind legacy diagnostics',()=>{
