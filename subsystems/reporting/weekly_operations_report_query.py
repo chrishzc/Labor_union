@@ -679,13 +679,12 @@ class WeeklyOperationsReportQuery:
     ) -> WeeklySubsidyPartition:
         rows: list[WeeklySubsidyRow] = []
         for fact in facts:
-            # 同源最後服務日：優先取每週服務中與工時的 case_last_service_date，無則取 fact.service_end
-            # 成立後未服務（零服務）無實際服務日 → 留空
+            # 成立後未服務（ESTABLISHED_UNSERVED）直接顯示「結案」
+            # 其餘案件同源最後服務日：優先取每週服務中與工時的 case_last_service_date，無則取 fact.service_end
             last_service_date = service_end_by_case.get(fact.case_no) or fact.service_end
             is_closed = (
-                fact.reconciliation_status != OrderLifecycleStatus.ESTABLISHED_UNSERVED
-                and last_service_date is not None
-                and last_service_date <= report_end_date
+                fact.reconciliation_status == OrderLifecycleStatus.ESTABLISHED_UNSERVED
+                or (last_service_date is not None and last_service_date <= report_end_date)
             )
             reconciliation_status = "結案" if is_closed else ""
             rows.append(

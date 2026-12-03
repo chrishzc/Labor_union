@@ -728,7 +728,7 @@ def test_weekly_subsidy_established_unserved_increases_count_not_amount_in_json_
     assert isinstance(row["subsidy_hours"], str) and Decimal(row["subsidy_hours"]) == 0
     assert isinstance(row["subsidy_days"], str) and Decimal(row["subsidy_days"]) == 0
     assert (row["service_days"], row["subsidy_amount_ntd"], row["unit_price_ntd"]) == (0, 0, 0)
-    assert row["reconciliation_status"] == ""
+    assert row["reconciliation_status"] == "結案"
     assert (subsidized["row_count"], subsidized["total_amount_ntd"]) == (1, 0)
     carried_in, = subsidized["rows"]
     assert (carried_in["case_no"], carried_in["application_roc_year"], carried_in["claim_period_label"]) == (
@@ -742,7 +742,7 @@ def test_weekly_subsidy_established_unserved_increases_count_not_amount_in_json_
     assert (sheet["G3"].value, sheet["K3"].value) == (1, 0)
     for case_no in ("115000099", "114000098"):
         exported_row, = (row for row in sheet.values if row[1] == case_no)
-        assert (exported_row[7], exported_row[8], exported_row[10], exported_row[12] or "") == (0, 0, 0, "")
+        assert (exported_row[7], exported_row[8], exported_row[10], exported_row[12]) == (0, 0, 0, "結案")
         assert exported_row[13] == "2026年第三季"
 
     repeated = client.get("/api/v1/operations-reports/weekly", params=params)
@@ -1198,7 +1198,7 @@ def test_weekly_subsidy_reconciliation_status_follows_report_end_date_and_export
         "115000302": "結案",
         "115000303": "",
         "115000304": "",
-        "115000306": "",
+        "115000306": "結案",
     }
 
     # 無結束日情境在 Query 層也應留空

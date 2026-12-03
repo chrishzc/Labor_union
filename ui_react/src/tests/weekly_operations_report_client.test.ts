@@ -22,7 +22,7 @@ import {
 it('accepts terminal unserved zero subsidy in weekly statistics only', () => {
   const baseline = WEEKLY_OPERATIONS_REPORT.subsidy_partitions[0].rows[0];
   const row = {
-    ...baseline, reconciliation_status: '',
+    ...baseline, reconciliation_status: '結案',
     subsidy_hours: '0', subsidy_days: '0.00', service_days: 0, subsidy_amount_ntd: 0, unit_price_ntd: 0,
   };
   const accepted = WeeklyOperationsSubsidyRowSchema.parse(row);
@@ -32,10 +32,10 @@ it('accepts terminal unserved zero subsidy in weekly statistics only', () => {
       ? { ...partition, rows: [accepted] }
       : partition),
   });
-  expect(view.subsidy.partitions[0].rows[0].reconciliationStatus).toBe('');
-  expect(accepted.reconciliation_status).toBe('');
+  expect(view.subsidy.partitions[0].rows[0].reconciliationStatus).toBe('結案');
+  expect(accepted.reconciliation_status).toBe('結案');
   expect(WeeklyOperationsSubsidyRowSchema.safeParse({ ...row, reconciliation_status: '成立後未服務' }).success).toBe(true);
-  expect(WeeklyOperationsSubsidyRowSchema.safeParse({ ...row, reconciliation_status: '結案' }).success).toBe(false);
+  expect(WeeklyOperationsSubsidyRowSchema.safeParse({ ...row, reconciliation_status: '' }).success).toBe(true);
   expect(WeeklyOperationsSubsidyRowSchema.safeParse({ ...row, subsidy_amount_ntd: 300 }).success).toBe(false);
   expect(SubsidyReportRowSchema.shape.subsidy_hours.safeParse(row.subsidy_hours).success).toBe(false);
 });

@@ -97,7 +97,7 @@ describe('ReportsPage query-only presentation', () => {
     expect(screen.queryByText(/未開放|後端尚未提供/)).not.toBeInTheDocument();
   });
 
-  it('WEEKLY-SUB-01 顯示未結案與成立後未服務為空白與零補助，分區為 3 筆與 NT$ 24,000', async () => {
+  it('WEEKLY-SUB-01 顯示未結案為空白、成立後未服務為結案與零補助，分區為 3 筆與 NT$ 24,000', async () => {
     const report = structuredClone(WEEKLY_OPERATIONS_REPORT);
     const general = report.subsidy_partitions[0];
     const servedClosed = { ...general.rows[0], case_no: '115000007', application_roc_year: 115 };
@@ -107,7 +107,7 @@ describe('ReportsPage query-only presentation', () => {
     const unserved = {
       ...servedClosed, serial_number: 3, case_no: '115000099',
       subsidy_hours: '0', subsidy_days: '0.00', service_days: 0,
-      subsidy_amount_ntd: 0, unit_price_ntd: 0, reconciliation_status: '',
+      subsidy_amount_ntd: 0, unit_price_ntd: 0, reconciliation_status: '結案',
     };
     general.rows = [servedClosed, servedOpen, unserved];
     general.row_count = 3;
@@ -121,7 +121,7 @@ describe('ReportsPage query-only presentation', () => {
     const openCells = within(within(table).getByRole('row', { name: /115000008/ })).getAllByRole('cell').map((cell) => cell.textContent);
     expect(openCells[12]).toBe('');
     const unservedCells = within(within(table).getByRole('row', { name: /115000099/ })).getAllByRole('cell').map((cell) => cell.textContent);
-    expect([unservedCells[7], unservedCells[8], unservedCells[10], unservedCells[12]]).toEqual(['0', '0.00', 'NT$ 0', '']);
+    expect([unservedCells[7], unservedCells[8], unservedCells[10], unservedCells[12]]).toEqual(['0', '0.00', 'NT$ 0', '結案']);
   });
 
   it('日期範圍與 reload 變更會清除 stale export success', async () => {

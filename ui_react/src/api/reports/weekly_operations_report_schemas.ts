@@ -119,7 +119,7 @@ export const WeeklyOperationsSubsidyRowSchema = z.strictObject({
   const volume = [Number(row.subsidy_hours), Number(row.subsidy_days), row.service_days];
   const isZeroService = row.service_days === 0 || row.reconciliation_status === EstablishedUnservedSubsidyStatus;
   if (isZeroService) {
-    return (row.reconciliation_status === '' || row.reconciliation_status === EstablishedUnservedSubsidyStatus)
+    return (row.reconciliation_status === '' || row.reconciliation_status === '結案' || row.reconciliation_status === EstablishedUnservedSubsidyStatus)
       && [...volume, row.subsidy_amount_ntd, row.unit_price_ntd].every((value) => value === 0);
   }
   return volume.every((value) => value > 0);

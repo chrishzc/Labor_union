@@ -99,8 +99,8 @@ class WeeklyOperationsSubsidyRowView(GovernmentSubsidyReportRowView):
             or self.reconciliation_status == OrderLifecycleStatus.ESTABLISHED_UNSERVED
         )
         if is_zero_service:
-            if self.reconciliation_status not in ("", OrderLifecycleStatus.ESTABLISHED_UNSERVED):
-                raise ValueError("established unserved requires unclosed reconciliation status")
+            if self.reconciliation_status not in ("", "結案", OrderLifecycleStatus.ESTABLISHED_UNSERVED):
+                raise ValueError("established unserved requires valid reconciliation status")
             if any(value != 0 for value in (*volume, self.subsidy_amount_ntd, self.unit_price_ntd)):
                 raise ValueError("established unserved requires zero subsidy and service days")
         elif any(value <= 0 for value in volume):
