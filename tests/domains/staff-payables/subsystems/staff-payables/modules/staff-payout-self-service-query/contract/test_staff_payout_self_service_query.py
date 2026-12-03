@@ -241,6 +241,26 @@ def test_same_month_installments_sum_once_without_adding_the_root_total() -> Non
         assert items[0].payment_status == "partially_paid"
 
 
+def test_unconfirmed_installment_split_keeps_one_main_payable_without_guessing_months() -> None:
+    with closing(_cross_month_database()) as database:
+        database.execute(
+            "UPDATE staff_obligation_installments SET amount_ntd=11000 "
+            "WHERE obligation_identity='obligation:17' AND funding_kind='subsidy'"
+        )
+        repo = _repository(database)
+
+        november = repo.query_by_staff_and_payment_month(3, 2026, 11)
+        december = repo.query_by_staff_and_payment_month(3, 2026, 12)
+
+        assert len(november) == 1
+        assert november[0].total_payable == Decimal("48000")
+        assert november[0].amount_paid == Decimal("36000")
+        assert november[0].amount_remaining == Decimal("12000")
+        assert november[0].due_date == date(2026, 11, 15)
+        assert sum((event.amount for event in november[0].transactions), Decimal(0)) == Decimal("36000")
+        assert december == ()
+
+
 def test_undated_installment_portion_appears_only_in_unscheduled_query() -> None:
     with closing(_cross_month_database()) as database:
         database.execute(

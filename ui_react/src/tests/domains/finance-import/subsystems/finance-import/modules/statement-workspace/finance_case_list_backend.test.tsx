@@ -48,7 +48,7 @@ describe('original finance case list with the backend page', () => {
     if (!row) throw new Error('case 21 is missing');
     expect(within(row).getByText('NT$ 0')).toBeVisible();
     expect(readPage).toHaveBeenLastCalledWith(expect.objectContaining({ after_case_no: 'CASE-020', page_size: 20 }), expect.any(AbortSignal));
-    expect(reminders).toHaveBeenLastCalledWith(['CASE-021'], expect.any(AbortSignal));
+    expect(reminders).not.toHaveBeenCalled();
 
     fireEvent.change(screen.getByPlaceholderText('案件編號、客戶或月嫂'), { target: { value: 'CASE-021' } });
     fireEvent.click(screen.getByRole('button', { name: '查詢案件' }));
