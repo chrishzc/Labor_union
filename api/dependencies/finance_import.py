@@ -303,6 +303,8 @@ def get_finance_case_list_query():
                     total = sum(item.expected_ntd for item in payables)
                 elif case.scheme_case_total_ntd is not None:
                     total = case.scheme_case_total_ntd
+                elif case.cancellation_settlement is not None or status in ("訂單取消", "歷史訂單－已取消"):
+                    total = 0
                 else:
                     total = query_case_pricing_total(connection, case_no, fallback_to_agreed_estimate=True) or 0
                 result[case_no] = CaseListSource(

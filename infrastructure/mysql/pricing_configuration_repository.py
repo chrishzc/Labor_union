@@ -1289,7 +1289,7 @@ class MySqlPricingConfigurationRepository:
         salary = cursor.fetchone()
         if salary is None:
             raise ValueError("case_pricing_payroll_snapshot_required")
-        correction = load_explicit_case_service_rate(cursor, order["case_no"])
+        correction = load_explicit_case_service_rate(cursor, order["case_no"], use_bound_policy_without_start=True)
         salary_rate = correction.hourly_rate_ntd if correction else int(salary["hourly_rate_ntd"])
         client_rate = finance.payment_terms.client_hourly_rate.amount
         return CasePricingTerms(identity, rule, cap, HourlyRates(client_rate, client_rate), HourlyRates(salary_rate, salary_rate))
