@@ -132,6 +132,47 @@ def test_batch_attribution_previews_and_commits_one_generation_for_four_staff(mo
     repository.persist_attribution.assert_called_once()
 
 
+@pytest.mark.parametrize("selected,replacement,expected_due", [
+    (date(2026, 11, 30), date(2026, 12, 1), date(2027, 1, 15)),
+    (date(2026, 11, 29), date(2026, 11, 28), date(2026, 12, 15)),
+])
+def test_attribution_preview_recalculates_staff_payment_due_date_from_new_service_end(
+        monkeypatch, selected, replacement, expected_due):
+    from unittest.mock import MagicMock
+    from domains.orders.terms import OrderTerms, ServiceTimeTerms
+    from shared_kernel.money import MoneyNTD
+    from subsystems.orders import official_service_date_correction_workflow as module
+    from subsystems.payroll.terms_impact import PayrollTermsSourceFacts
+
+    captured = {}
+    payroll = SimpleNamespace(blockers=(), actions=(), fingerprint=fingerprint_payload({"payroll": 1}),
+                              payroll=SimpleNamespace(assignments=()))
+
+    def capture(payroll_facts, *_args, **_kwargs):
+        captured["due_date"] = payroll_facts.staff_payment_due_date
+        return payroll
+
+    monkeypatch.setattr(module, "build_payroll_handover_impact", capture)
+    monkeypatch.setattr(module, "_scope_attribution_payroll", lambda value, _affected: value)
+    days = (date(2026, 11, 27), date(2026, 11, 29), date(2026, 11, 30))
+    facts = replace(_Workflow().query("ISSUE-492"), service_days=3, actual_start_date=days[0],
+                    actual_end_date=days[-1], assignments=(
+                        OfficialAssignmentDates(13, 7, 1, "completed", days),))
+    payroll_facts = PayrollTermsSourceFacts("ISSUE-492", 1, (), (), date(2026, 12, 15))
+    terms = SimpleNamespace(
+        payroll=payroll_facts,
+        order=SimpleNamespace(terms=OrderTerms(days[0], 2, 8, MoneyNTD(0), ServiceTimeTerms(None, None, None))),
+    )
+    repository = MagicMock()
+    repository.load_attribution.return_value = facts, terms, (), (), module.AttributionFundingFacts()
+    workflow = OfficialServiceDateCorrectionWorkflow(repository, MagicMock())
+    change = ServiceAttributionChange(13, 7, (selected,), "confirmed", replacement_dates=(replacement,))
+
+    workflow.preview_attribution(facts.case_no, change)
+
+    assert captured["due_date"] == expected_due
+
+
 def test_batch_request_contract_accepts_moves_and_rejects_mixed_request():
     body = {"scope": "served", "evidence": "confirmed", "moves": [
         {"source_assignment_id": 13, "staff_id": 8, "source_date": "2026-09-19",

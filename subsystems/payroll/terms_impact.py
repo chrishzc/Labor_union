@@ -424,7 +424,8 @@ def _handover_root_actions(facts, root, total, key, children, change_identity, a
             actions.append(PayrollTermsAction(
                 PayrollTermsActionKind.ESTABLISH, _obligation_identity(change_identity, facts.case_no, key),
                 None, root.source_assignment_id, key, root.staff_id, StaffObligationKind.SERVICE_PAY,
-                StaffObligationDirection.PAYABLE_TO_STAFF, total, root.due_date,
+                StaffObligationDirection.PAYABLE_TO_STAFF, total,
+                facts.staff_payment_due_date if facts.staff_payment_due_date is not None else root.due_date,
             ))
         return
     previous = root.contractual_amount.amount + sum(
