@@ -61,7 +61,7 @@ LINE binding不簽發或傳遞一般後台Admin Session，LIFF也不導向React 
 
 ## Contracts
 - `architecture_declared`：`.arch-map/requirements/20_LINE客服與月嫂自助服務正式規格.md` §2、§5.1.1 與 §5.2 規定客服工單待辦退役、留言由 LINE 官方帳號處理，舊手機入口導向待辦工作台。舊 Query 與歷史保留依 `19_Global_Entry_Point_Governance.md` §3.2。
-- `architecture_declared`：`.arch-map/requirements/20_LINE客服與月嫂自助服務正式規格.md` §5.1.1 的 `LINE-TODO-03`、`LINE-TODO-REG-01～03`、客戶綁定提醒的 `LINE-TODO-04` 及 `LINE-TODO-BIND-02` 定義兩端分類、原申請導航及單案移除驗收。
+- `architecture_declared`：`.arch-map/requirements/20_LINE客服與月嫂自助服務正式規格.md` §5.1.1 的 `LINE-TODO-03`、`LINE-TODO-REG-01～03`、客戶綁定提醒的 `LINE-TODO-BIND-01` 及 `LINE-TODO-BIND-02` 定義兩端分類、原申請導航及單案移除驗收。
 - `architecture_declared`：`.arch-map/requirements/20_LINE客服與月嫂自助服務正式規格.md` §5.1.1 的 `service_start` 來源只呈現服務中換人需求。開工、延期衝突與局部代班不列通知待辦及總數，入口退役依 `19_Global_Entry_Point_Governance.md`。
 
 ## Verification
