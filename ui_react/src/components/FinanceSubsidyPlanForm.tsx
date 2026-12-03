@@ -10,9 +10,9 @@ const blockingPlanReasons = new Set([
  'full_subsidy_direct_not_ready', 'direct_arrangement_confirmation_required',
  'direct_arrangement_subsidy_cash_conflict',
 ]);
-export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[],subsidyAmount,arrangement,canConfirmDirect=false,fullSubsidy=false}:{
+export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[],subsidyAmount,arrangement,fullSubsidy=false}:{
  caseNo:string;source:CaseSubsidyPlan;onSaved:(source:CaseSubsidyPlan|CaseArrangement)=>void;onBack:()=>void;bankMemos?:CaseBankMemo[];
- subsidyAmount?:number|null;arrangement?:CaseArrangement|null;canConfirmDirect?:boolean;fullSubsidy?:boolean;
+ subsidyAmount?:number|null;arrangement?:CaseArrangement|null;fullSubsidy?:boolean;
 }){
  const[plan,setPlan]=useState(source),[choice,setChoice]=useState<SubsidyPlanCommand['scheme']|''>(source.events.at(-1)?.scheme??''),[busy,setBusy]=useState(false),[unknown,setUnknown]=useState(false),[error,setError]=useState('');
  const original=useRef<{command:SubsidyPlanCommand;key:string}|null>(null);

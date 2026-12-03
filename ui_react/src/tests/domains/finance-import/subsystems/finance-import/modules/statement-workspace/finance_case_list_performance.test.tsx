@@ -223,6 +223,8 @@ async function allPageRows(): Promise<VisibleRow[]> {
     await loaded();
     await waitFor(() => expect(rowIds()).not.toEqual(ids));
   }
+  const forwardRequests = traces.slice(requestCount).filter(trace => trace.path.startsWith(listPath)).length;
+  const backwardRequestCount = traces.length;
   for (const ids of pages.slice(0, -1).reverse()) {
     const previous = screen.getByRole('button', { name: '上一頁' });
     expect(previous).toBeEnabled();
@@ -232,7 +234,10 @@ async function allPageRows(): Promise<VisibleRow[]> {
   }
   const firstPrevious = screen.queryByRole('button', { name: '上一頁' });
   if (firstPrevious) expect(firstPrevious).toBeDisabled();
-  if (usesList) expect(traces.slice(requestCount).filter(trace => trace.path.startsWith(listPath))).toHaveLength(2 * (pages.length - 1));
+  if (usesList) {
+    expect(forwardRequests).toBeLessThanOrEqual(pages.length - 1);
+    expect(traces.slice(backwardRequestCount).filter(trace => trace.path.startsWith(listPath))).toHaveLength(0);
+  }
   if (!usesList) expect(traces).toHaveLength(requestCount);
   expect(active).toBe(0);
   return rows;

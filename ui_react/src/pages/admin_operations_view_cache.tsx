@@ -365,22 +365,22 @@ export function useOperationsQuery<T>({ cache, queryKey, read, refreshKey = 0, e
     const controller = new AbortController();
     const revision = cache.revision;
     setStatus({ key: queryKey, status: { kind: 'loading' } });
-    queueMicrotask(() => {
-      if (controller.signal.aborted) return;
-      void read(controller.signal).then(data => {
-        if (!controller.signal.aborted && cache.write(queryKey, data, revision)) {
-          setStatus({ key: queryKey, status: { kind: 'ready' } });
-        }
-      }).catch((error: unknown) => {
-        if (!controller.signal.aborted && revision === cache.revision) {
-          if (isViewAccessDenied(error)) {
-            cache.forget(queryKey);
+    void read(controller.signal).then(data => {
+      if (!controller.signal.aborted && cache.write(queryKey, data, revision)) {
+        setStatus({ key: queryKey, status: { kind: 'ready' } });
+      }
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted && revision === cache.revision) {
+        if (isViewAccessDenied(error)) {
+          cache.forget(queryKey);
+          const status = error instanceof Error && 'status' in error ? error.status : undefined;
+          if (status === 401) {
             if (resetViews) resetViews();
             else views?.reset();
           }
-          setStatus({ key: queryKey, status: { kind: 'failed', error } });
         }
-      });
+        setStatus({ key: queryKey, status: { kind: 'failed', error } });
+      }
     });
     return () => controller.abort();
   }, [cache, queryKey, read, refreshKey, enabled, resetViews, views]);

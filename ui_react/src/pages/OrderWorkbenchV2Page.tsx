@@ -21,7 +21,7 @@ import './OrdersPage.css';
 import './OrderTrackerPage.css';
 import './OrderWorkbenchV2Page.css';
 import { OrderWorkbenchV2Drawer, type WorkbenchCaseReadbackScope } from '../components/OrderWorkbenchV2Drawer';
-import { isViewAccessDenied, useAdminOperationsViews, useOperationsQuery, useOperationsScroll, viewTimestamp } from './admin_operations_view_cache';
+import { isFresh, isViewAccessDenied, useAdminOperationsViews, useOperationsQuery, useOperationsScroll, viewTimestamp } from './admin_operations_view_cache';
 import { WorkbenchCaseStatistics } from '../components/WorkbenchCaseStatistics';
 import { loadCurrentImportFieldIssuesForCases, importFieldIssueHref, type ImportFieldIssueCase } from '../api/case_import/import_field_issues';
 import {
@@ -197,12 +197,13 @@ export const OrderWorkbenchV2Page: FC<{ homeNavigationRequest?: number }> = ({ h
 
   const intakeKey = JSON.stringify([queryKey, ...(view?.items ?? []).map(item => item.id)]);
   const readIntake = useCallback(async (signal: AbortSignal) => {
-    const reviews = await loadCurrentImportFieldIssuesForCases((view?.items ?? []).map(item => item.id), { signal });
+    const itemIds = (JSON.parse(intakeKey) as string[]).slice(1);
+    const reviews = await loadCurrentImportFieldIssuesForCases(itemIds, { signal });
     return new Map(reviews.map(review => [review.case_no, review]));
-  }, [view]);
+  }, [intakeKey]);
   const intake = useOperationsQuery({
     cache: cache.intake, queryKey: intakeKey, read: readIntake, refreshKey: cache.intake.revision + returnCheck,
-    enabled: view !== null && core.status.kind === 'ready',
+    enabled: view !== null && core.status.kind === 'ready' && isFresh(core.snapshot),
   });
   const intakeReviews = intake.snapshot?.data ?? EMPTY_INTAKE;
   const intakeReviewsError = intake.status.kind === 'failed';
