@@ -641,7 +641,7 @@ def test_historical_accounting_requires_unique_assignment_end_for_missing_instal
 
 
 def test_historical_accounting_estimates_unique_formal_single_subsidy_payment_without_writes(database):
-    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+    from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState, build_accounting_workspace
 
     case_no = 'history-single-date-' + uuid4().hex[:10]
     staff_id, assignment_id = seed_historical_accounting_case(case_no, '補助市民', 80, 120, with_staff=True)
@@ -671,8 +671,21 @@ def test_historical_accounting_estimates_unique_formal_single_subsidy_payment_wi
                 cursor.execute('SELECT * FROM client_ledger_entries WHERE case_no=%s', (case_no,))
                 return obligations, installments, cursor.fetchall()
 
+        workspace = build_accounting_workspace(connection)
         before = snapshot()
-        result = build_accounting_workspace(connection).query(case_no)
+        unset = workspace.query(case_no)
+        assert unset.full_subsidy and unset.staff_receivable_ntd == 28000
+        assert len(unset.staff_accounting_availability) == 1
+        assert unset.staff_accounting_availability[0].estimated_subsidy_date is None
+        assert 'historical_payroll_funding_source_missing' in unset.staff_accounting_availability[0].pending_reasons
+        assert snapshot() == before
+
+        # An already saved arrangement provides the direction without inventing a disbursement.
+        MySqlAccountingWorkspaceState(connection).append_subsidy_plan(
+            case_no, 1, 'split', 'synthetic', case_no + ':confirmed-scheme')
+        connection.commit()
+        before = snapshot()
+        result = workspace.query(case_no)
 
         assert result.full_subsidy and result.staff_receivable_ntd == 28000
         assert len(result.staff_accounting_availability) == 1

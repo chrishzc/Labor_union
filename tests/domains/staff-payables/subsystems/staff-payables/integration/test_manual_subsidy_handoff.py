@@ -67,6 +67,27 @@ def test_split_routes_only_formal_remaining_subsidy_within_total_and_never_pays_
     assert aggregate_accounts_payable_rows((exhausted,), ()) == ()
 
 
+@pytest.mark.parametrize('overrides,expected_blocked', [
+    ({}, False),
+    ({'corrected_split_self_pay_ntd': None}, True),
+    ({'corrected_split_self_pay_ntd': 2000}, True),
+    ({'customer_evidence_ambiguous': True}, True),
+    ({'customer_amount_ntd': 14000}, True),
+    ({'customer_paid_ntd': 14400}, True),
+    ({'has_customer_subsidy_payable': True}, True),
+    ({'staff_subsidy_paid_ntd': 12001}, True),
+    ({'staff_paid_ntd': 14400}, True),
+    ({'funding_conflict': True}, True),
+    ({'order_status': '服務中'}, True),
+])
+def test_split_with_formal_shortened_service_only_exempts_the_explained_surplus(overrides, expected_blocked):
+    initial = dict(manual_scheme='split', total_ntd=14400, subsidy_ntd=12000,
+        customer_amount_ntd=14400, customer_paid_ntd=12000, corrected_split_self_pay_ntd=2400)
+    result = handoff(**(initial | overrides))
+    assert (result.staff_subsidy_reason is not None) is expected_blocked
+    assert result.subsidy_ntd == 12000
+
+
 @pytest.mark.parametrize('paid', [None, 0, 18000])
 def test_advance_choice_without_real_customer_advance_cannot_authorize_a_refund(paid):
     assert '墊款依據不足' in handoff(customer_paid_ntd=paid).client_subsidy_reason

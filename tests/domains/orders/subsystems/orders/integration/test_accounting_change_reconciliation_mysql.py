@@ -959,6 +959,9 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
 
     confirmed = workspace.query(_CASE_NO)
     assert confirmed.scheme == 'split'
+    from infrastructure.mysql.accounting_workspace_repository import query_subsidy_payable_handoff
+
+    assert query_subsidy_payable_handoff(connection, _CASE_NO).staff_subsidy_reason is None
     staff_item = next(item for item in confirmed.staff_items
                       if item.direction == 'payable' and item.summary_included)
     with connection.cursor() as cursor:
