@@ -108,6 +108,12 @@
 - **服務前換人的簽回清除**。`labor_union_2026_11_30_contract_signback_rematch_v1.json` 使用 `1089_contract_signback_rematch.sql` 新增同案的簽回清除清單及寫入限制，保留所有發行前既有資料，不執行回填。NAS 使用限定換人事件與同案紀錄的固定程序，維護角色只更新檔案清除結果。正式簽回刪除由個案 [換人確認](21_Contract_Signing_Commitment與正常驗收資料鏈正式規格.md#34-分開文件回收手工證明與本機測試跳過) 提交，與結構升級分開驗收。
 - **既有簽回來源的結構接續**。`1090_contract_signback_existing_sources.sql` 接續 `1089`，以同案換人事件核對原工作簿簽回與正式定稿，並新增對應的檔案清除工作。副本升級保留所有來源資料、回執與檔案。個案確認後才清除當次簽回。驗收須核對 `1089` 來源與資料保留，並分別以工作簿簽回及正式定稿完成預覽、確認及檔案刪除結果核對。
 
+- **客戶主檔區域欄位**。`labor_union_2026_12_02_client_district_v1.json` 接續 `1090` 發行，以既有 `1091_client_district.sql` 新增 `clients.district VARCHAR(20) NULL`，無種子或資料回填。新建庫與保留資料升級採相同欄位契約；Windows 選項 7 沿原備份、還原副本、升級、驗證與切換流程處理，保留來源庫及既有客戶資料。
+  - S：來源庫尚無 `district`，已有客戶備註與其他資料。
+  - T：升級至可讀取客戶區域與契約備註的版本。
+  - A：以 Windows 選項 7 的正式流程升級副本，核對結果後重跑版本檢查；另以型別或可空設定不符的欄位執行預檢。
+  - R：副本新增精確欄位，既有欄位的資料與筆數保持一致，來源庫保留；已符合版本時不重複執行 DDL，結構不符時阻擋升級。
+
 ### 6.1 本機開發 DB 受控驗收（§9.1）
 
 - 僅限 `APP_ENV=development`（或等價 validation profile）與 `localhost` 之 `union_db` 或 `lu_test_*`；每次執行前必回讀 environment、host、database 與 credential class（目標不符 fail closed）。

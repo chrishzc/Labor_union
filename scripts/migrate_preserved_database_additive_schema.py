@@ -400,6 +400,7 @@ DEFAULT_RELEASE_MANIFESTS = (
     "labor_union_2026_11_27_faq_permanent_delete_guard_v1.json",
     "labor_union_2026_11_30_contract_signback_rematch_v1.json",
     "labor_union_2026_12_01_contract_signback_existing_sources_v1.json",
+    "labor_union_2026_12_02_client_district_v1.json",
 )
 _STAFF_WEB_PROFILE_ARTIFACT = "1083_staff_web_profile.sql"
 _STAFF_WEB_FILE_MANAGEMENT_ARTIFACT = "1085_staff_web_file_management.sql"
@@ -7232,6 +7233,14 @@ def _canonical_artifact_descriptor(part_name: str) -> dict[str, Any]:
         descriptor["parent_columns"]["clients"] = {
             "hcm_review_status": _column_contract("enum('符合','不符合')", "YES", None),
         }
+    if part_name == "1091_client_district.sql":
+        descriptor["parent_columns"]["clients"] = {
+            "district": {
+                **_column_contract("varchar(20)", "YES"),
+                "character_set_name": "utf8mb4",
+                "collation_name": "utf8mb4_unicode_ci",
+            },
+        }
     if part_name == "1071_pending_order_terms_receipt_status.sql":
         descriptor["parent_columns"]["order_terms_apply_receipts"] = {
             "lifecycle_status": _column_contract("enum('洽談中','訂單成立','服務中','訂單完成','訂單取消','歷史訂單－服務完成','歷史訂單－帳務完成','待補件')", "NO"),
@@ -7650,6 +7659,7 @@ def _release_descriptor_metadata_state(
         _STAFF_WEB_PROFILE_ARTIFACT,
         _STAFF_WEB_FEEDBACK_ARTIFACT,
         _STAFF_PAYABLE_ZERO_ARTIFACT,
+        "1091_client_district.sql",
     }:
         if released.get("parent_columns") != canonical.get("parent_columns"):
             raise UpgradeBlocked(

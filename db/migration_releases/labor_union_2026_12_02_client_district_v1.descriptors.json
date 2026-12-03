@@ -1,0 +1,26 @@
+{
+  "contract": "migration-owned-object-descriptors/v1",
+  "release_id": "labor-union-client-district-2026-12-02-v1",
+  "descriptors": {
+    "1091_client_district.sql": {
+      "tables": {},
+      "parent_columns": {
+        "clients": {
+          "district": {
+            "column_type": "varchar(20)",
+            "is_nullable": "YES",
+            "column_default": null,
+            "extra": "",
+            "character_set_name": "utf8mb4",
+            "collation_name": "utf8mb4_unicode_ci"
+          }
+        }
+      },
+      "indexes": {},
+      "foreign_keys": {},
+      "checks": {},
+      "triggers": [],
+      "views": {}
+    }
+  }
+}
