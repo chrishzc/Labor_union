@@ -70,17 +70,10 @@ def load_explicit_case_service_rate(
         str(birth_count),
     ).value
     service_start = row.get("start_date")
-    if isinstance(service_start, date):
-        cursor.execute(
-            "SELECT policy_version,policy_kind,hourly_rate_ntd "
-            "FROM payroll_rate_policies WHERE policy_kind=%s AND effective_from<=%s "
-            "AND (effective_until IS NULL OR effective_until>=%s) "
-            "ORDER BY effective_from DESC,policy_version DESC LIMIT 2" + lock_clause,
-            (policy_kind, service_start, service_start),
-        )
-    elif use_bound_policy_without_start:
-        # Client Finance can correct the rate against the case's recorded policy
-        # version without inferring a service date or choosing a new policy.
+    policies: tuple[Any, ...] = ()
+    if use_bound_policy_without_start:
+        # Client Finance can resolve the rate against the case's recorded policy
+        # version before falling back to date-based policy lookup.
         cursor.execute(
             "SELECT policy.policy_version,policy.policy_kind,policy.hourly_rate_ntd "
             "FROM case_payroll_rate_policy_snapshots snapshot "
@@ -88,9 +81,19 @@ def load_explicit_case_service_rate(
             "WHERE snapshot.case_no=%s AND policy.policy_kind=%s" + lock_clause,
             (case_no, policy_kind),
         )
-    else:
-        raise ValueError("planned_service_start_date_required")
-    policies = tuple(cursor.fetchall() or ())
+        policies = tuple(cursor.fetchall() or ())
+    if not policies:
+        if isinstance(service_start, date):
+            cursor.execute(
+                "SELECT policy_version,policy_kind,hourly_rate_ntd "
+                "FROM payroll_rate_policies WHERE policy_kind=%s AND effective_from<=%s "
+                "AND (effective_until IS NULL OR effective_until>=%s) "
+                "ORDER BY effective_from DESC,policy_version DESC LIMIT 2" + lock_clause,
+                (policy_kind, service_start, service_start),
+            )
+            policies = tuple(cursor.fetchall() or ())
+        elif not use_bound_policy_without_start:
+            raise ValueError("planned_service_start_date_required")
     if len(policies) != 1:
         raise ValueError("payroll_rate_policy_not_found")
     policy = policies[0]

@@ -41,11 +41,14 @@ def test_mobile_payment_reminders_delegate_exact_period_and_preserve_conflicts(m
     app.dependency_overrides[get_payment_overdue_reminders]=lambda:Application()
     with TestClient(app) as client:
         response=client.post('/api/v1/line/mobile-admin/payment-overdue-reminders',json={'line_id_token':'synthetic-liff','page':2,'page_size':25})
-        assert response.status_code == 200 and response.json()['data']['total']==26
-        assert calls==[('query',2,25)], 'query must not create reminder tasks'
-        snapshot=response.json()['data']['items'][0]['payment']
-        response=client.post('/api/v1/line/mobile-admin/payment-overdue-reminders/send',json={**snapshot,'line_id_token':'synthetic-liff','idempotency_key':'same-operation'})
-        assert response.status_code==409 and '款項或收件對象已更新' in response.text
+        assert response.status_code == 410 and response.json()['detail']['error']['code']=='manual_payment_notification_retired'
+        assert calls==[], 'retired endpoint must not query or create reminder tasks'
+        send_resp=client.post('/api/v1/line/mobile-admin/payment-overdue-reminders/send',json={
+            'case_no':payment.case_no,'payment_stage':payment.payment_stage,'obligation_identity':payment.obligation_identity,
+            'projection_version':payment.projection_version,'obligation_event_id':payment.obligation_event_id,
+            'due_date':str(payment.due_date),'remaining_amount_ntd':payment.remaining_amount_ntd,
+            'line_id_token':'synthetic-liff','idempotency_key':'same-operation'})
+        assert send_resp.status_code==410 and send_resp.json()['detail']['error']['code']=='manual_payment_notification_retired'
     assert [capability for _,capability in capabilities] == [LineCapability.CUSTOMER_SERVICE_HANDLE]*2
 
 

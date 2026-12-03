@@ -108,13 +108,13 @@ def cancellation_previews(
     principal: AdminPrincipal = Depends(require_customer_service_handler),
     app=Depends(cancellation_application),
 ):
-    try:
-        previews = app.previews(case_no, admin_actor_context(principal))
-        return BaseResponse(data=[asdict(preview) for preview in previews])
-    except LineCapabilityDeniedError as error:
-        raise typed_http_error(403, "forbidden", "cancellation_notice_forbidden", "目前帳號沒有發送通知的權限。", "cancellation-notice") from error
-    except OperationalError as error:
-        raise typed_http_error(503, "unavailable", "cancellation_notice_unavailable", "取消結算通知暫時無法取得。", "cancellation-notice") from error
+    raise typed_http_error(
+        410,
+        "gone",
+        "manual_payment_notification_retired",
+        "手動取消結算通知已退役，系統僅保留繳款提醒排程。",
+        "cancellation-notice",
+    )
 
 
 @router.post("/cancellation-notices/{case_no}/send", response_model=BaseResponse[ReceiptResult])
@@ -124,12 +124,10 @@ def send_cancellation_notice(
     principal: AdminPrincipal = Depends(require_customer_service_handler),
     app=Depends(cancellation_application),
 ):
-    try:
-        task_id, status = app.send(case_no, body.kind, body.fingerprint, admin_actor_context(principal))
-        return BaseResponse(data={"task_id": task_id, "status": status})
-    except CancellationNoticeConflict as error:
-        raise typed_http_error(409, "conflict", str(error), "帳務、LINE 綁定或通知範本已變更，請重新預覽。", "cancellation-notice") from error
-    except LineCapabilityDeniedError as error:
-        raise typed_http_error(403, "forbidden", "cancellation_notice_forbidden", "目前帳號沒有發送通知的權限。", "cancellation-notice") from error
-    except OperationalError as error:
-        raise typed_http_error(503, "unavailable", "cancellation_notice_unavailable", "寄送工作結果未確認，請重新查詢寄送狀態。", "cancellation-notice") from error
+    raise typed_http_error(
+        410,
+        "gone",
+        "manual_payment_notification_retired",
+        "手動取消結算通知已退役，系統僅保留繳款提醒排程。",
+        "cancellation-notice",
+    )

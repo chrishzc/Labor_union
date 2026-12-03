@@ -86,9 +86,9 @@ export const LINE_MESSAGE_FLOWS: readonly FlowJourneyDefinition[] = [
       { id: 'signing-reminders', title: '簽署提醒', summary: '工會人員在 LINE 官方帳號聊天後台手動選用範本，發給需要提醒的客戶或月嫂。' },
     ] },
     { title: '收款與建群', nodes: [
-      { id: 'deposit-reminder', title: '訂金繳費提醒', delivery: ['automatic', 'manual'], ids: ['deposit-reminder'], summary: '雙方簽約完成且資料齊備後，依排程自動私訊客戶；工會人員也可從待辦手動發送。' },
+      { id: 'deposit-reminder', title: '訂金繳費提醒', delivery: ['automatic'], ids: ['deposit-reminder'], summary: '雙方簽約完成且資料齊備後，依排程自動私訊客戶。' },
       { id: 'deposit-settled', title: '訂金確認入帳', summary: '確認入帳後，由工會人員在 LINE 官方帳號聊天後台使用預設訊息手動發送，並於系統內標記已通知以消除待辦。' },
-      { id: 'deposit-overdue', title: '訂金逾期－私訊補寄與人工提醒', delivery: ['automatic', 'manual'], ids: ['payment-overdue-deposit'], summary: '逾期且距原提醒滿 24 小時、客戶未回覆時自動補寄一次；任何私訊或按鈕回覆後改人工提醒，未核銷款項保留待辦。' },
+      { id: 'deposit-overdue', title: '訂金逾期－私訊補寄與人工提醒', delivery: ['automatic'], ids: ['payment-overdue-deposit'], summary: '逾期且距原提醒滿 24 小時、客戶未回覆時自動補寄一次；任何私訊或按鈕回覆後停止自動補寄，未核銷款項保留待辦，如需再提醒由工會人員在 LINE 官方帳號聊天後台自行處理。' },
       { id: 'payment-reported', title: '已匯款回報受理', delivery: ['reply'], ids: ['payment-reminder-ack'], summary: '客戶從繳費提醒回報已匯款後，系統在原聊天室回覆受理。實際入帳仍需工會核對。' },
       { id: 'group-bind-replies', title: '案件群組綁定回覆', delivery: ['reply'], ids: ORDER_GROUP_BIND_REPLY_TEMPLATES.map(({ id }) => id) },
       { id: 'group-invitation-replies', title: '案件群組邀請指令回覆', delivery: ['reply'], ids: ORDER_GROUP_INVITE_REPLY_TEMPLATES.map(({ id }) => id) },
@@ -104,11 +104,11 @@ export const LINE_MESSAGE_FLOWS: readonly FlowJourneyDefinition[] = [
       { id: 'group-guidelines', title: '客戶常見疑問', internal: true, summary: '共用「LINE 常見問答」題庫與分類版面；月嫂在案件群組小幫手點選「客戶常見疑問」，即以 Reply 回覆已發布的分類選單與標準回答（0 Push 額度）。' },
     ] },
     { title: '持續服務與異動', nodes: [
-      { id: 'first-overdue', title: '第一期款逾期－私訊補寄與人工提醒', delivery: ['automatic', 'manual'], ids: ['payment-overdue-first'], summary: '逾期且距原提醒滿 24 小時、客戶未回覆時自動私訊補寄一次；後續人工提醒也走客戶私訊。' },
+      { id: 'first-overdue', title: '第一期款逾期－私訊補寄與人工提醒', delivery: ['automatic'], ids: ['payment-overdue-first'], summary: '逾期且距原提醒滿 24 小時、客戶未回覆時自動私訊補寄一次；後續如需再提醒，由工會人員在 LINE 官方帳號聊天後台自行處理。' },
       { id: 'first-payment-settled', title: '第一期款確認入帳', summary: '工會在 LINE 官方帳號私聊手動發送入帳通知，並在系統標記已通知。' },
       { id: 'second-payment', title: '第二期款到期提醒', delivery: ['automatic'], ids: ['payment-second-reminder'], summary: '到期當天仍有餘額時，依排程自動私訊客戶；不需第二期或已結清不催繳。' },
       { id: 'second-payment-settled', title: '第二期款入帳收據', summary: '確認入帳後，由工會人員在 LINE 官方帳號聊天後台使用預設訊息手動發送，並於系統內標記已通知以消除待辦。' },
-      { id: 'second-overdue', title: '第二期款逾期－私訊補寄與人工提醒', delivery: ['automatic', 'manual'], ids: ['payment-overdue-second'], summary: '逾期且距原提醒滿 24 小時、客戶未回覆時自動補寄一次；回覆後改人工提醒，未核銷款項保留待辦。' },
+      { id: 'second-overdue', title: '第二期款逾期－私訊補寄與人工提醒', delivery: ['automatic'], ids: ['payment-overdue-second'], summary: '逾期且距原提醒滿 24 小時、客戶未回覆時自動補寄一次；回覆後停止自動補寄，未核銷款項保留待辦，如需再提醒由工會人員在 LINE 官方帳號聊天後台自行處理。' },
     ] },
     { title: '完工與結案', nodes: [
       { id: 'service-completion', title: '滿意度調查問卷', delivery: ['reply'], ids: ['helper-satisfaction-survey'], summary: '正式完工後，本案客戶與服務月嫂可從群組小幫手點選問卷。系統在原群組回覆目前範本文字。文案與問卷網址可在「通知與發送」編輯。' },
@@ -140,11 +140,11 @@ export const LINE_MESSAGE_FLOWS: readonly FlowJourneyDefinition[] = [
   ] },
   { id: 'cancellation', name: '取消與結算', stages: [
     { title: '確認取消結算', nodes: [
-      { id: 'cancellation-settlement', title: '通知取消結算明細', delivery: ['manual'], ids: ['cancellation-notice-settlement'], summary: '案件正式取消後，由工會人員在帳務頁預覽並發送。' },
+      { id: 'cancellation-settlement', title: '通知取消結算明細', ids: ['cancellation-notice-settlement'], summary: '案件正式取消後，由工會人員在 LINE 官方帳號聊天後台參考此範本自行發送；系統不建立 Push。' },
     ] },
     { title: '退款或補收完成', nodes: [
-      { id: 'cancellation-refund', title: '通知退款完成', delivery: ['manual'], ids: ['cancellation-notice-refund'], summary: '退款全額核銷後，由工會人員在帳務頁預覽並發送。' },
-      { id: 'cancellation-collection', title: '通知補收入帳', delivery: ['manual'], ids: ['cancellation-notice-collection'], summary: '補收全額核銷後，由工會人員在帳務頁預覽並發送。' },
+      { id: 'cancellation-refund', title: '通知退款完成', ids: ['cancellation-notice-refund'], summary: '退款全額核銷後，由工會人員在 LINE 官方帳號聊天後台參考此範本自行發送；系統不建立 Push。' },
+      { id: 'cancellation-collection', title: '通知補收入帳', ids: ['cancellation-notice-collection'], summary: '補收全額核銷後，由工會人員在 LINE 官方帳號聊天後台參考此範本自行發送；系統不建立 Push。' },
     ] },
   ] },
 ];

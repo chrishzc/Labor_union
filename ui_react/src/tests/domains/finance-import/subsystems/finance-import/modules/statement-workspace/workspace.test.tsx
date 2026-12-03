@@ -1,30 +1,26 @@
 import {ClientReceiptReconciliationPanel} from '../../../../../../../components/ClientReceiptReconciliationPanel';
 import {AccountingDifferencePanel} from '../../../../../../../components/AccountingDifferencePanel';
-import {paymentOverdueReminderClient} from '../../../../../../../api/line_order_groups/payment_overdue_reminder_client';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { FinanceCaseAccounting, FinanceAccountingWarnings, AccountingWarningList } from '../../../../../../../components/FinanceCaseAccounting';
-import { loadAllCoreStageTimelines } from '../../../../../../../api/orders/load_all_core_stage_timelines';
 import { FinanceCaseList } from '../../../../../../../components/FinanceCaseList';
 import { FinanceGovernmentSubsidyList } from '../../../../../../../components/FinanceGovernmentSubsidyList';
 import { weeklyOperationsReportQueryClient } from '../../../../../../../api/reports/weekly_operations_report_query_client';
 import { WEEKLY_OPERATIONS_REPORT } from '../../../../../../fixtures/reports/weekly_operations_report_contract_fixtures';
 import { FinanceStatementArchive } from '../../../../../../../components/FinanceStatementArchive';
-import { financeAccountingClient, type CaseAccounting } from '../../../../../../../api/finance_import/finance_accounting_client';
+import { financeAccountingClient, type CaseAccounting, type FinanceCaseListPage } from '../../../../../../../api/finance_import/finance_accounting_client';
 import { ordersQueryClient } from '../../../../../../../api/orders/order_query_client';
 import { clientReceiptQueryClient } from '../../../../../../../api/client_finance/client_receipt_query_client';
 import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
 import { differenceResolutionClient, type ClientDifferenceView } from '../../../../../../../api/client_finance/difference_resolution_client';
 import { clientReceiptReconciliationClient, type ReceiptPreview } from '../../../../../../../api/client_finance/client_receipt_reconciliation_client';
-vi.mock('../../../../../../../api/line_order_groups/payment_overdue_reminder_client',()=>({paymentOverdueReminderClient:{case:vi.fn(async()=>[]),sendCase:vi.fn()}}));
-vi.mock('../../../../../../../api/orders/load_all_core_stage_timelines',()=>({loadAllCoreStageTimelines:vi.fn()}));
 vi.mock('../../../../../../../api/reports/subsidy_report_query_client',()=>({subsidyReportQueryClient:{query:vi.fn()}}));
 vi.mock('../../../../../../../api/client_finance/client_receipt_reconciliation_client',()=>({clientReceiptReconciliationClient:{preview:vi.fn(),apply:vi.fn()}}));
 vi.mock('../../../../../../../api/client_finance/difference_resolution_client',()=>({differenceResolutionClient:{client:vi.fn(async(case_no:string)=>({case_no,version:0,items:[],events:[]})),payroll:vi.fn(async(case_no:string)=>({case_no,version:0,items:[],events:[]})),staff:vi.fn(async(case_no:string)=>({case_no,items:[],events:[]}))}}));
 vi.mock('../../../../../../../api/client_finance/client_receipt_query_client',()=>({clientReceiptQueryClient:{query:vi.fn()}}));
 vi.mock('../../../../../../../api/orders/order_query_client', async importOriginal => ({ ...await importOriginal<typeof import('../../../../../../../api/orders/order_query_client')>(), ordersQueryClient: { getOrderSummaries: vi.fn(), getOrderDetail: vi.fn().mockResolvedValue({case_no:'115000701',actual_start_date:'2026-10-01',actual_end_date:'2026-10-31'}) } }));
 
-vi.mock('../../../../../../../api/finance_import/finance_accounting_client', async importOriginal => ({ ...await importOriginal<typeof import('../../../../../../../api/finance_import/finance_accounting_client')>(), financeAccountingClient: { arrangement:vi.fn(),confirmArrangement:vi.fn(),query: vi.fn(), warnings: vi.fn(), dismiss: vi.fn(), duplicate: vi.fn(), download: vi.fn(), downloadLegacyReferences: vi.fn() } }));
+vi.mock('../../../../../../../api/finance_import/finance_accounting_client', async importOriginal => ({ ...await importOriginal<typeof import('../../../../../../../api/finance_import/finance_accounting_client')>(), financeAccountingClient: { arrangement:vi.fn(),confirmArrangement:vi.fn(),query: vi.fn(), queryCaseList: vi.fn(), warnings: vi.fn(), dismiss: vi.fn(), duplicate: vi.fn(), download: vi.fn(), downloadLegacyReferences: vi.fn() } }));
 
 function detail(caseNo = '115000701'): CaseAccounting {
   return { case_no: caseNo, client_name: '測試客戶', receivable_ntd: 10000, received_ntd: 10030, payable_ntd: 10000, paid_ntd: 9970, pending_warning_count: 1,
@@ -34,13 +30,21 @@ function detail(caseNo = '115000701'): CaseAccounting {
     warnings: [{ item_identity: 'client-deposit', kind: 'over_received', expected_ntd: 10000, actual_ntd: 10030, difference_ntd: -30, source_version: '1:0:0', dismissed: false, dismissed_by: null, dismissed_at: null }],
   };
 }
-const ongoingTestCases=new Set<string>();
 function orderPage(cases: string[], client_name = '測試客戶', next_cursor: string | null = null): Awaited<ReturnType<typeof ordersQueryClient.getOrderSummaries>> {
-  cases.forEach(caseNo=>ongoingTestCases.add(caseNo));
   return { items: cases.map(case_no => ({ case_no, client_name, order_status: '訂單完成', staff_name: null, identity_status: null,
     start_date: null, end_date: null, actual_start_date: null, actual_end_date: null, service_days: null, total_employer_self_pay_payable: null })), next_cursor, etag: 'a'.repeat(64) };
 }
-beforeEach(() => { vi.clearAllMocks(); vi.mocked(paymentOverdueReminderClient.case).mockResolvedValue([]); vi.mocked(paymentOverdueReminderClient.cases).mockResolvedValue([]); ongoingTestCases.clear(); vi.mocked(loadAllCoreStageTimelines).mockImplementation(async()=>({items:[...ongoingTestCases].map(case_no=>({case_no,current_core_stage_ordinal:8,historical_current_owner_stage_ordinal:null,core_stages:[]})),next_cursor:null} as unknown as Awaited<ReturnType<typeof loadAllCoreStageTimelines>>)); vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValue(orderPage([])); vi.mocked(clientReceiptQueryClient.query).mockResolvedValue({case_no:'115000701',account_version:0,bank_facts:[],obligations:[]}); });
+function listPage(cases: string[], client = '測試客戶'): FinanceCaseListPage {
+  return { items: orderPage(cases, client).items.map(order => ({
+    order, accounting: null, accounting_read_failed: false, client_line_bound: false, client_line_name: null,
+  })), next_cursor: null, total_count: cases.length, unknown_timeline_count: 0, unresolved_accounting_count: 0 };
+}
+function listAccounting(stage: 'deposit' | 'first' | 'scheme' = 'deposit', completed = false): NonNullable<FinanceCaseListPage['items'][number]['accounting']> {
+  return { case_total_ntd: 10000, ongoing_completed: completed, collection_progress: {
+    stage, sources_complete: true, expected_ntd: 6000, received_ntd: 0, remaining_ntd: 6000, due_date: '2099-11-05',
+  } };
+}
+beforeEach(() => { vi.clearAllMocks(); vi.mocked(financeAccountingClient.queryCaseList).mockResolvedValue(listPage([])); vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValue(orderPage([])); vi.mocked(clientReceiptQueryClient.query).mockResolvedValue({case_no:'115000701',account_version:0,bank_facts:[],obligations:[]}); });
 describe('案件帳務及成功明細', () => {
   it('refreshes original difference facts after reconciliation in the owning tools', async () => {
     let received = 0;
@@ -113,9 +117,21 @@ describe('案件帳務及成功明細', () => {
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
   });
 
-  it('keeps same-name cases distinct until explicit selection',async()=>{vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValue(orderPage(['115000701','115000702'],'同名客戶'));vi.mocked(financeAccountingClient.query).mockImplementation(async caseNo=>detail(caseNo));const onCase=vi.fn();render(<FinanceCaseList onCase={onCase}/>);await screen.findByRole('button',{name:'115000702'});expect(onCase).not.toHaveBeenCalled();fireEvent.click(screen.getByRole('button',{name:'115000702'}));expect(onCase).toHaveBeenCalledWith('115000702');});
-  it('lists explicitly selectable non-citizen cases',async()=>{vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValue(orderPage(['115000701','A115001']));vi.mocked(financeAccountingClient.query).mockImplementation(async caseNo=>detail(caseNo));const onCase=vi.fn();render(<FinanceCaseList onCase={onCase}/>);await screen.findByRole('button',{name:'A115001'});expect(onCase).not.toHaveBeenCalled();fireEvent.click(screen.getByRole('button',{name:'A115001'}));expect(onCase).toHaveBeenCalledWith('A115001');});
-  it('continues source pages and filters partial case numbers without auto-selection',async()=>{vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValueOnce(orderPage(['115000701'],'測試客戶','115000701')).mockResolvedValueOnce(orderPage(['A115001'])).mockResolvedValueOnce(orderPage(['115000702','115000703'],'同名客戶'));vi.mocked(financeAccountingClient.query).mockImplementation(async caseNo=>detail(caseNo));const onCase=vi.fn();render(<FinanceCaseList onCase={onCase}/>);await screen.findByRole('button',{name:'A115001'});expect(ordersQueryClient.getOrderSummaries).toHaveBeenNthCalledWith(2,expect.objectContaining({after_case_no:'115000701',page_size:100}),expect.any(Object));fireEvent.change(screen.getByPlaceholderText('案件編號、客戶或月嫂'),{target:{value:'1150007'}});fireEvent.click(screen.getByRole('button',{name:'查詢案件'}));await screen.findByRole('button',{name:'115000703'});expect(screen.queryByRole('button',{name:'A115001'})).not.toBeInTheDocument();expect(onCase).not.toHaveBeenCalled();});
+  it('keeps same-name cases distinct until explicit selection',async()=>{vi.mocked(financeAccountingClient.queryCaseList).mockResolvedValue(listPage(['115000701','115000702'],'同名客戶'));vi.mocked(financeAccountingClient.query).mockImplementation(async caseNo=>detail(caseNo));const onCase=vi.fn();render(<FinanceCaseList onCase={onCase}/>);await screen.findByRole('button',{name:'115000702'});expect(onCase).not.toHaveBeenCalled();fireEvent.click(screen.getByRole('button',{name:'115000702'}));expect(onCase).toHaveBeenCalledWith('115000702');});
+  it('lists explicitly selectable non-citizen cases',async()=>{vi.mocked(financeAccountingClient.queryCaseList).mockResolvedValue(listPage(['115000701','A115001']));vi.mocked(financeAccountingClient.query).mockImplementation(async caseNo=>detail(caseNo));const onCase=vi.fn();render(<FinanceCaseList onCase={onCase}/>);await screen.findByRole('button',{name:'A115001'});expect(onCase).not.toHaveBeenCalled();fireEvent.click(screen.getByRole('button',{name:'A115001'}));expect(onCase).toHaveBeenCalledWith('A115001');});
+  it('passes partial case numbers to the backend without auto-selection', async () => {
+    const page = vi.mocked(financeAccountingClient.queryCaseList).mockResolvedValueOnce(listPage(['115000701', 'A115001']))
+      .mockResolvedValueOnce(listPage(['115000702', '115000703'], '同名客戶'));
+    const onCase = vi.fn();
+    render(<FinanceCaseList onCase={onCase}/>);
+    await screen.findByRole('button', { name: 'A115001' });
+    fireEvent.change(screen.getByPlaceholderText('案件編號、客戶或月嫂'), { target: { value: '1150007' } });
+    fireEvent.click(screen.getByRole('button', { name: '查詢案件' }));
+    await screen.findByRole('button', { name: '115000703' });
+    expect(page).toHaveBeenLastCalledWith(expect.objectContaining({ query_text: '1150007', page_size: 20 }), expect.any(AbortSignal));
+    expect(screen.queryByRole('button', { name: 'A115001' })).not.toBeInTheDocument();
+    expect(onCase).not.toHaveBeenCalled();
+  });
   it('opens an explicit case independently of a failed list query',async()=>{vi.mocked(ordersQueryClient.getOrderSummaries).mockRejectedValue(Error('unavailable'));vi.mocked(financeAccountingClient.query).mockResolvedValue(detail('A115001'));render(<FinanceCaseAccounting initialCase="A115001"/>);expect(await screen.findByRole('heading',{name:'A115001 · 測試客戶'})).toBeInTheDocument();expect(financeAccountingClient.query).toHaveBeenCalledWith('A115001',expect.any(AbortSignal));});
   it('provides shared warnings and a case entry', async () => {
     vi.mocked(financeAccountingClient.warnings).mockResolvedValue([detail()]);
@@ -142,26 +158,26 @@ describe('案件帳務及成功明細', () => {
 
 describe('正式案件與政府清單',()=>{
  it('allows the same query to retry after a failure without changing the search',async()=>{
-  vi.mocked(ordersQueryClient.getOrderSummaries).mockRejectedValueOnce(new Error('unavailable')).mockResolvedValue(orderPage(['115000701']));
-  vi.mocked(financeAccountingClient.query).mockResolvedValue(detail());
+  const pages = vi.mocked(financeAccountingClient.queryCaseList)
+    .mockRejectedValueOnce(new Error('unavailable')).mockResolvedValue(listPage(['115000701']));
   render(<FinanceCaseList onCase={vi.fn()}/>);
   await screen.findByRole('alert');
   fireEvent.click(screen.getByRole('button',{name:'查詢案件'}));
   expect(await screen.findByRole('button',{name:'115000701'})).toBeInTheDocument();
   expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  expect(pages.mock.calls[0]?.[0]).toEqual(pages.mock.calls[1]?.[0]);
  });
  it('keeps missing dates, source failure and zero-net pending cases visible without asserting completion',async()=>{
-  const page=orderPage(['115000701','115000702']);page.items[0].actual_start_date='2026-10-01';
-  vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValue(page);
-  vi.mocked(financeAccountingClient.query).mockImplementation(async caseNo=>{
-   if(caseNo==='115000702')throw Error('unavailable');
-   return {...detail(caseNo),scheme:'unknown',cash_net_ntd:0,customer_fully_received:true,remaining_in_ntd:0,remaining_out_ntd:0,cash_by_flow:{C:10000,G:0,PS:10000,PT:0,RS:0,RT:0}};
-  });
+  const page = listPage(['115000701','115000702']);
+  page.items[0].order.actual_start_date = '2026-10-01';
+  page.items[1].accounting_read_failed = true;
+  page.unresolved_accounting_count = 1;
+  vi.mocked(financeAccountingClient.queryCaseList).mockResolvedValue(page);
   const onCase=vi.fn();render(<FinanceCaseList onCase={onCase}/>);
   await screen.findByRole('button',{name:'115000701'});
   const row=screen.getByRole('row',{name:/115000701/});
-  expect(row).toHaveTextContent('開始 2026-10-01');expect(row).toHaveTextContent('結束 待確認');expect(row).toHaveTextContent('帳務來源待確認');
-  expect(screen.getByRole('row',{name:/115000702/})).toHaveTextContent('帳務來源待確認');
+  expect(row).toHaveTextContent('開始 2026-10-01');expect(row).toHaveTextContent('結束 待確認');expect(row).toHaveTextContent('還不能銷帳');
+  expect(screen.getByRole('row',{name:/115000702/})).toHaveTextContent('還不能銷帳');
   expect(within(row).queryByRole('button',{name:'發出提醒'})).not.toBeInTheDocument();
   fireEvent.click(within(row).getByRole('button',{name:'查看案件'}));expect(onCase).toHaveBeenCalledWith('115000701');
   expect(screen.getByRole('row',{name:/115000702/})).toBeInTheDocument();
@@ -180,64 +196,60 @@ describe('正式案件與政府清單',()=>{
 });
 
 
-it('filters the complete ongoing scope with six columns and displays all ongoing cases without page limits',async()=>{
+it('filters the complete ongoing scope before displaying a cursor page with six columns',async()=>{
  const cases=Array.from({length:21},(_,i)=>'115'+String(i+1).padStart(6,'0'));
- vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValueOnce(orderPage(cases.slice(0,20),'Synthetic',cases[19])).mockResolvedValueOnce(orderPage(cases.slice(20)));
- vi.mocked(financeAccountingClient.query).mockImplementation(async caseNo=>({...detail(caseNo),collection_progress:{stage:caseNo===cases[20]?'scheme':'deposit',sources_complete:true,expected_ntd:6000,received_ntd:0,remaining_ntd:6000,due_date:'2099-11-05'}}));
+ const read = vi.mocked(financeAccountingClient.queryCaseList).mockImplementation(async request => {
+  if (request.stage === 'scheme' || request.after_case_no) {
+   const page = listPage(cases.slice(20));
+   page.items[0].accounting = listAccounting('scheme');
+   return {...page, total_count: request.stage === 'scheme' ? 1 : 21};
+  }
+  const page = listPage(cases.slice(0,20));
+  return {...page, total_count: request.timing === 'future' ? 20 : 21,
+    next_cursor: request.timing === 'future' ? null : cases[19]};
+ });
  render(<FinanceCaseList onCase={vi.fn()}/>);
  await screen.findByText(/搜尋範圍共 21 案/);
  expect(screen.getAllByRole('columnheader').map(cell=>cell.textContent)).toEqual(['案件／客戶','實際開始／結束日','相關月嫂','案件總額 T','應操作／目前狀態','操作']);
- expect(screen.getByRole('button',{name:cases[20]})).toBeInTheDocument();
+ expect(screen.queryByRole('button',{name:cases[20]})).not.toBeInTheDocument();
+ expect(screen.getAllByRole('button',{name:/^115\d{6}$/})).toHaveLength(20);
+ fireEvent.click(screen.getByRole('button',{name:'下一頁'}));
+ expect(await screen.findByRole('button',{name:cases[20]})).toBeInTheDocument();
  fireEvent.change(screen.getByLabelText('目前階段'),{target:{value:'scheme'}});
- expect(screen.getByRole('button',{name:cases[20]})).toBeInTheDocument();
- expect(screen.getByText(/搜尋範圍共 1 案/)).toBeInTheDocument();
+ expect(await screen.findByRole('button',{name:cases[20]})).toBeInTheDocument();
+ expect(await screen.findByText(/搜尋範圍共 1 案/)).toBeInTheDocument();
+ expect(read).toHaveBeenLastCalledWith(expect.objectContaining({stage:'scheme'}), expect.any(AbortSignal));
  const actions=within(screen.getByRole('row',{name:new RegExp(cases[20])})).getAllByRole('button');
  expect(actions.slice(-1).map(button=>button.textContent)).toEqual(['查看案件']);
  expect(screen.queryByRole('button',{name:'發出提醒'})).not.toBeInTheDocument();
  fireEvent.change(screen.getByLabelText('目前階段'),{target:{value:'all'}});
  fireEvent.change(screen.getByLabelText('時效篩選'),{target:{value:'future'}});
- expect(screen.getByText(/搜尋範圍共 20 案/)).toBeInTheDocument();
+ expect(await screen.findByText(/搜尋範圍共 20 案/)).toBeInTheDocument();
 });
 
 
 
 
 
-it('uses the canonical step8 projection without treating service dates as entry evidence',async()=>{
- vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValue(orderPage(['115000701','115000702']));
- vi.mocked(loadAllCoreStageTimelines).mockResolvedValue({items:[{case_no:'115000701',current_core_stage_ordinal:7,historical_current_owner_stage_ordinal:null,core_stages:[]},{case_no:'115000702',current_core_stage_ordinal:8,historical_current_owner_stage_ordinal:null,core_stages:[]}],next_cursor:null} as unknown as Awaited<ReturnType<typeof loadAllCoreStageTimelines>>);
- vi.mocked(financeAccountingClient.query).mockResolvedValue({...detail('115000702'),collection_progress:{stage:'deposit',sources_complete:true,expected_ntd:6000,received_ntd:0,remaining_ntd:6000,due_date:'2099-11-05'}});
+it('shows the server-selected eligible case without a second order or accounting query',async()=>{
+ const page = listPage(['115000702']);
+ page.items[0].accounting = listAccounting();
+ vi.mocked(financeAccountingClient.queryCaseList).mockResolvedValue(page);
  render(<FinanceCaseList onCase={vi.fn()}/>);
  await screen.findByRole('button',{name:'115000702'});
  expect(screen.queryByRole('button',{name:'115000701'})).not.toBeInTheDocument();
- expect(financeAccountingClient.query).toHaveBeenCalledTimes(1);
- expect(screen.getByText('待收訂金')).toBeInTheDocument();
- expect(screen.getByText('未到期')).toBeInTheDocument();
+ expect(financeAccountingClient.query).not.toHaveBeenCalled();
+ expect(ordersQueryClient.getOrderSummaries).not.toHaveBeenCalled();
+ expect(screen.getByText('可以銷帳')).toBeInTheDocument();
+ expect(screen.getByText(/訂金 · 未到期/)).toBeInTheDocument();
 });
 
 it('switches between ongoing cases and all cases tabs in case accounting workspace', async () => {
- const page = orderPage(['115000701', '115000702']);
- vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValue(page);
- vi.mocked(financeAccountingClient.query).mockImplementation(async (caseNo) => {
-  if (caseNo === '115000702') {
-   return {
-    ...detail(caseNo),
-    ongoing_completed: true,
-    collection_progress: null,
-   };
-  }
-  return {
-   ...detail(caseNo),
-   ongoing_completed: false,
-   collection_progress: {
-    stage: 'deposit',
-    sources_complete: true,
-    expected_ntd: 6000,
-    received_ntd: 0,
-    remaining_ntd: 6000,
-    due_date: '2099-11-05',
-   },
-  };
+ vi.mocked(financeAccountingClient.queryCaseList).mockImplementation(async ({ sub_tab }) => {
+  const page = listPage(sub_tab === 'ongoing' ? ['115000701'] : ['115000701','115000702']);
+  page.items[0].accounting = listAccounting();
+  if (page.items[1]) page.items[1].accounting = listAccounting('deposit', true);
+  return page;
  });
  render(<FinanceCaseList onCase={vi.fn()} />);
 
@@ -246,21 +258,21 @@ it('switches between ongoing cases and all cases tabs in case accounting workspa
 
  await screen.findByRole('button', { name: '115000701' });
  expect(screen.queryByRole('button', { name: '115000702' })).not.toBeInTheDocument();
- expect(screen.getByText(/已顯示全部進行中案件/)).toBeInTheDocument();
+ expect(await screen.findByText(/已顯示全部進行中案件/)).toBeInTheDocument();
 
  fireEvent.click(screen.getByRole('tab', { name: '所有案件' }));
  expect(screen.getByRole('tab', { name: '所有案件' })).toHaveClass('active');
  expect(screen.getByRole('tab', { name: '進行中案件' })).not.toHaveClass('active');
 
- expect(screen.getByRole('button', { name: '115000701' })).toBeInTheDocument();
- expect(screen.getByRole('button', { name: '115000702' })).toBeInTheDocument();
+ expect(await screen.findByRole('button', { name: '115000701' })).toBeInTheDocument();
+ expect(await screen.findByRole('button', { name: '115000702' })).toBeInTheDocument();
  expect(screen.getByText('已結清')).toBeInTheDocument();
- expect(screen.getByText(/已顯示全部案件/)).toBeInTheDocument();
+ expect(await screen.findByText(/已顯示全部案件/)).toBeInTheDocument();
 
  fireEvent.click(screen.getByRole('tab', { name: '進行中案件' }));
- expect(screen.getByRole('button', { name: '115000701' })).toBeInTheDocument();
+ expect(await screen.findByRole('button', { name: '115000701' })).toBeInTheDocument();
  expect(screen.queryByRole('button', { name: '115000702' })).not.toBeInTheDocument();
- expect(screen.getByText(/已顯示全部進行中案件/)).toBeInTheDocument();
+ expect(await screen.findByText(/已顯示全部進行中案件/)).toBeInTheDocument();
 });
 
 describe('案件免繳唯讀 API 解碼契約', () => {
@@ -303,9 +315,16 @@ describe('案件免繳唯讀 API 解碼契約', () => {
   });
 });
 
-it('列表提醒開啟正確期別預覽，不在列表發送',async()=>{
- vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValue(orderPage(['115000701']));
- vi.mocked(financeAccountingClient.query).mockResolvedValue({...detail(),collection_progress:{stage:'first',sources_complete:true,expected_ntd:1000,received_ntd:0,remaining_ntd:1000,due_date:'2026-11-01'}});
- vi.mocked(paymentOverdueReminderClient.case).mockResolvedValue([{case_no:'115000701',payment_stage:'first',payment:{case_no:'115000701',payment_stage:'first',obligation_identity:'first',projection_version:1,obligation_event_id:1,due_date:'2026-11-01',remaining_amount_ntd:1000},recipient_label:'合成客戶',can_send:true,unavailable_reason:null,message:'繳款提醒',history:[]}]);
- const open=vi.fn();render(<FinanceCaseList onCase={open}/>);fireEvent.click(await screen.findByRole('button',{name:'發出提醒'}));expect(open).toHaveBeenCalledWith('115000701','first');expect(paymentOverdueReminderClient.sendCase).not.toHaveBeenCalled();
+it('清單移除發出提醒按鈕並顯示客戶綁定 LINE 名稱',async()=>{
+ const page = listPage(['115000701']);
+ page.items[0].accounting = listAccounting('first');
+ page.items[0].client_line_bound = true;
+ page.items[0].client_line_name = '王小美LINE';
+ vi.mocked(financeAccountingClient.queryCaseList).mockResolvedValue(page);
+ const open=vi.fn();render(<FinanceCaseList onCase={open}/>);
+ await screen.findByText('LINE：王小美LINE');
+ expect(screen.queryByRole('button',{name:'發出提醒'})).not.toBeInTheDocument();
+ expect(screen.getByText('可以銷帳')).toBeInTheDocument();
+ fireEvent.click(screen.getByRole('button',{name:'查看案件'}));
+ expect(open).toHaveBeenCalledWith('115000701');
 });

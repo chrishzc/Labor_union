@@ -100,3 +100,13 @@
 | 驗收資料與舊測試 | 方案二人為改成 7,201 元的資料，只是負向測試；不當作現場漏帳、不新增人工流程來處理。改掉把「寫出一筆未安排付款的正式應付」當通過的斷言，保留正常 7,200＋5,600 與已付款不變的對照。既有銀行沖正、真實來源檢查及跨月分期不能跟著刪。 |
 
 清理驗收：一般／歷史正式入口、粗估／細估、方案一分銀行及已付款保護仍按原業務通過；同一份生效班表不再有兩套重算分支。每個刪除項需有替代入口與引用檢查；沒有證明不再被正式使用的先保留。來源不足的歷史紀錄只保留資料核對責任，不因此擴張正常畫面或流程。
+
+## 12/03 對齊後追查：同日換人與真正改期不能共用同一個「不改帳」判斷
+
+查核版 `30c4ee375a9dab37400732072c9b705c947a46f9`。靜態追蹤正式入口，未使用正式資料，也未跑 MySQL／LINE 場景。後續更新本 PR 前先讀遠端最新 head（含 Gemini 的提交／留言）及 main；以正常合併更新草稿分支、不強推，舊證據保留當時 SHA，新結論另標重查基準。
+
+1. **原日換人是應保留的行為，不是缺口。** [Scheduling 規格 §3.4.1](https://github.com/chrishzc/Labor_union/blob/30c4ee375a9dab37400732072c9b705c947a46f9/.arch-map/requirements/02_Assignments_Scheduling_Domain.md#L124-L130) 明定同一天由別人代班，客戶原應收和到期日要保留。共用帳務重算應能判定「客戶端這次無變更」，不等於每條入口都要重寫客戶帳。
+2. **真正改期且跨完工月份，普通未付薪資的預計日可留在舊月。** [服務歸屬更正](https://github.com/chrishzc/Labor_union/blob/30c4ee375a9dab37400732072c9b705c947a46f9/subsystems/orders/official_service_date_correction_workflow.py#L397-L445) 的 `upcoming` 能提交不同日期；[Apply](https://github.com/chrishzc/Labor_union/blob/30c4ee375a9dab37400732072c9b705c947a46f9/infrastructure/mysql/official_service_date_correction_repository.py#L453-L498) 換班表、寫 Payroll，並把案件結束日改成新班表最後一天。可是同一月嫂未付款的原義務，[Payroll 更正](https://github.com/chrishzc/Labor_union/blob/30c4ee375a9dab37400732072c9b705c947a46f9/subsystems/payroll/terms_impact.py#L409-L429) 關閉重建時把舊義務 `root.due_date` 傳給新義務；[付款分期](https://github.com/chrishzc/Labor_union/blob/30c4ee375a9dab37400732072c9b705c947a46f9/infrastructure/mysql/payroll_installments.py#L69-L94) 會用新班表最後一天重算**有分段計薪的部分**，對不分段的薪資直接略過。這是目前找到的分支差異，不表示所有改期都會留舊日。
+   - 地端正例：從後台「多月嫂排班」使用正式編輯，讓同一位月嫂的最後服務日由某月 30 日移至次月 1 日；同案無假日額外調整，已建一般非分段薪資且尚未付款。查新班表及新生效薪資義務：例如從 11/30 改到 12/1，原預計 12/15 應改為次年 1/15，原有實付紀錄應不變。用同日換人保留客戶日期、同月改期仍同一薪資付款月、已付款不覆寫、有分段從新班表計日期作對照。若正式介面限制此種改期，請從正式 API 驗條件；若也拒絕，不認定業務入口可達。
+   - 最小方向：只更正未付、安全可重算的預計日期，取有效替代班表與既有 Payroll 付款日期規則。不能把舊日期直接搬至新義務，也不能把已實付日期或原核銷連結替換。一般排班、實際開工／改期、正式更正共用同一份生效班表及規則，不先新增日期欄。
+3. **另外留一項查證，不先判錯：** 同一路徑的 [排班預覽](https://github.com/chrishzc/Labor_union/blob/30c4ee375a9dab37400732072c9b705c947a46f9/subsystems/orders/official_service_date_correction_workflow.py#L469-L495) 會把原班次的雙倍標記跟著舊日移動，[排班 writer](https://github.com/chrishzc/Labor_union/blob/30c4ee375a9dab37400732072c9b705c947a46f9/infrastructure/mysql/scheduling_replacement_writer.py#L250-L261) 照該標記寫入；[Payroll](https://github.com/chrishzc/Labor_union/blob/30c4ee375a9dab37400732072c9b705c947a46f9/subsystems/payroll/terms_impact.py#L458-L464) 卻重新用啟用假日過濾。下一步用原入口驗平日移到已啟用假日、已啟用假日移回平日，觀察正式班表旗標和雙方帳務是否同口徑。已正式收付時保留兩方原帳，不把政策保護當成錯誤；沒有證明畫面或客戶應收真受影響前，不刪除舊分支。

@@ -210,16 +210,13 @@ def test_closed_command_rejects_client_text_or_recipient_and_read_only_actor(ser
     app.dependency_overrides[route.cancellation_application] = lambda: application
     path = f"/api/v1/line/payment-overdue-reminders/cancellation-notices/{SOURCE.case_no}"
     with TestClient(app) as client:
-        preview, = client.get(path).json()["data"]
+        preview_resp = client.get(path)
+        assert preview_resp.status_code == 410
+        assert preview_resp.json()["detail"]["error"]["code"] == "manual_payment_notification_retired"
+        send_resp = client.post(path + "/send", json={"kind": "settlement", "fingerprint": "0" * 64})
+        assert send_resp.status_code == 410
+        assert send_resp.json()["detail"]["error"]["code"] == "manual_payment_notification_retired"
         assert unit.commits == 0
-        body = {"kind": preview["kind"], "fingerprint": preview["fingerprint"]}
-        for extra in ("text", "recipient"):
-            assert client.post(path + "/send", json={**body, extra: "forged"}).status_code == 422
-        assert client.post(path + "/send", json={**body, "fingerprint": "0" * 64}).status_code == 409
-        assert unit.commits == 0
-        assert client.post(path + "/send", json=body).json()["data"]["status"] == "pending"
-        app.dependency_overrides[require_admin] = lambda: AdminPrincipal(2, "reader", "唯讀", "read_only")
-        assert client.post(path + "/send", json=body).status_code == 403
 
 
 def test_configuration_previews_render_edited_copy_with_fixed_accounting_details():

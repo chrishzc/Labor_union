@@ -100,7 +100,7 @@ export const notificationTasksClient = {
       ...notificationOptions(signal),params:{cursor}});
     return pageSchema.parse(raw.data);
   },
-  async send(item:NotificationItem,key:string) {
+  async send(item:NotificationItem,_key:string) {
     if(item.source==='payment_receipt') {
       if(!item.case_no || !item.receipt || item.receipt.amount_ntd == null || item.receipt.source_version == null || !item.receipt.source_reference) {
         throw new Error('請前往帳務頁面確認並標記已通知。');
@@ -116,14 +116,7 @@ export const notificationTasksClient = {
       const result = z.object({task_id:z.number().int().positive(),status:z.string()}).strict().parse(raw.data);
       return result.task_id;
     }
-    const path = item.source === 'overdue' ? '/api/v1/line/payment-overdue-reminders/send'
-      : '/api/v1/line/notification-task-actions/deposit-reminder';
-    const body = item.source === 'overdue' ? {...item.payment,idempotency_key:key}
-      : {case_no:item.case_no,expected_version:item.expected_version,idempotency_key:key};
-    const raw = await transport.post<{data:unknown}>(path,body,notificationOptions());
-    const result = z.union([z.object({task_id:z.number().int().positive(),status:z.string()}).strict(),
-      z.object({task_id:z.number().int().positive(),delivery_status:z.string()}).strict()]).parse(raw.data);
-    return result.task_id;
+    throw new Error('手動帳務通知已退役，系統僅保留繳款提醒排程。');
   },
 };
 export function notificationFailure(error:unknown):string {

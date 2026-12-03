@@ -124,17 +124,15 @@ export const FinancePage: React.FC = () => {
   const [bankReviewBusy, setBankReviewBusy] = useState(false);
   const [bankRowActionBusy, setBankRowActionBusy] = useState(false);
   const [caseClientName, setCaseClientName] = useState('');
-  const [caseNotice, setCaseNotice] = useState<'deposit' | 'first' | 'second' | undefined>();
   const [monthlyRange, setMonthlyRange] = useState<AccountingRange>(() => ({
     start_month: currentMonth(),
     end_month: currentMonth(),
     category: 'all',
   }));
 
-  const openCase = (caseNo: string, noticeStage?: 'deposit' | 'first' | 'second') => {
+  const openCase = (caseNo: string) => {
     closeCase();
     setCaseClientName('');
-    setCaseNotice(noticeStage);
     setCaseDrawer(caseNo);
   };
 
@@ -622,7 +620,6 @@ export const FinancePage: React.FC = () => {
             embedded
             initialCase={caseDrawer}
             onOpenGovernmentList={openGovernmentList}
-            initialNoticeStage={caseNotice}
             settlementFocus={caseDrawer === entry.caseNo &&
               (entry.settlementFocus === 'client_settlement' || entry.settlementFocus === 'staff_payout')
               ? entry.settlementFocus : undefined}

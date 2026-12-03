@@ -1550,7 +1550,7 @@ def _enrich_bank_transactions(
             amount = _integer_money(row)
 
             def amount_within_fee_limit(amount_due: int) -> bool:
-                return is_within_staff_payout_transfer_fee_limit(amount_due, amount)
+                return amount is not None and is_within_staff_payout_transfer_fee_limit(amount_due, amount)
 
             singles = [item for item in month_rows if amount_within_fee_limit(int(item["amount_due_ntd"]))]
             grouped = len(month_rows) > 1 and amount_within_fee_limit(sum(int(item["amount_due_ntd"]) for item in month_rows))
@@ -1560,7 +1560,7 @@ def _enrich_bank_transactions(
             unique_undated_staff = (
                 row.get("format_id") == "sinopac" and row.get("direction") == "outgoing"
                 and c_type in {"staff_payout", "staff_salary"} and target_staff_id is not None
-                and bool(row.get("transaction_date")) and amount > 0
+                and bool(row.get("transaction_date")) and amount is not None and amount > 0
                 and len(scoped_rows) == 1 and (len(target_rows) == 1 or paired_case or memo_suffixes)
                 and not scoped_rows[0].get("due_date")
                 and scoped_rows[0].get("uses_funding_split") == 0

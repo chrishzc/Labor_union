@@ -1,5 +1,4 @@
 import { useUnsavedDraft, useUnsavedNavigation } from './UnsavedChanges';
-import { CancellationSettlementNotices } from './CancellationSettlementNotices';
 import { useStaffIdentityLabels } from './StaffIdentityProvider';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type FC } from 'react';
 import { orderCancellationClient, type OrderCancellationPreview, type OrderCancellationQuery,
@@ -548,7 +547,6 @@ export const OrderCancellationPanel: FC<Props> = ({ caseNo, onObserved, onBusyCh
       {cancellationObserved && !historicalCorrectionComplete && <>
         <p role="status">{query?.lifecycle_status === '成立後未服務' ? '已讀回正式狀態' : '訂單取消已完成正式回讀'}：{query?.lifecycle_status}</p>
         {!historicalUnservedCorrection && financeLink}
-        {query?.lifecycle_status === '訂單取消' && <CancellationSettlementNotices key={caseNo} caseNo={caseNo} settlementOnly />}
       </>}
       {showCopyCaseLink && (historicalUnservedCorrection ? <div className="historical-unserved-actions">
         {showFinanceLink && financeLink}

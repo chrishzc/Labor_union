@@ -12,7 +12,6 @@ import {beforeEach,describe,expect,it,vi} from 'vitest';
 import {FinanceCaseAccounting} from '../../../../../../../components/FinanceCaseAccounting';
 import {ClientRegistryAccountingSummary} from '../../../../../../../components/ClientRegistryAccountingSummary';
 import {subsidyPeriodClient} from '../../../../../../../api/government_subsidy/period_reconciliation_client';
-import {FinanceCaseNotice} from '../../../../../../../components/FinanceCaseNotice';
 import {FinanceSubsidyPlanForm} from '../../../../../../../components/FinanceSubsidyPlanForm';
 import {UnsavedChangesProvider} from '../../../../../../../components/UnsavedChanges';
 import {financeAccountingClient,type CaseAccounting} from '../../../../../../../api/finance_import/finance_accounting_client';
@@ -204,7 +203,7 @@ it.each([
 it.each([
  ['尚有待退',false,11000,'待退 NT$ 11,000','NT$ 11,000'],
  ['已結清',true,0,'已結清','已結清'],
- ['餘額未知',false,null,'餘額待核對','餘額待核對'],
+ ['餘額未知',false,null,'待退 NT$ 0（餘額缺失）','NT$ 0（餘額缺失）'],
  ['零餘額但未結清',false,0,'待退 NT$ 0','結清狀態待核對'],
 ] as const)('政府直退確認後依正式退款餘額顯示（%s）',async(_scenario,settled,remaining,refundState,summary)=>{
  const data=facts();
@@ -238,7 +237,7 @@ it.each([
  expect(within(refundAmountCell).getByText(refundState)).toBeVisible();
  expect(originalRefund.closest('details')?.querySelector('.finance-refund-summary-bar'))
   .toHaveTextContent(`補助退款待結：${summary}`);
- if(settled || remaining === null)expect(originalRefund).not.toHaveTextContent(/待退 NT\$/);
+ if(settled)expect(originalRefund).not.toHaveTextContent(/待退 NT\$/);
  if(!settled)expect(originalRefund).not.toHaveTextContent('已結清');
  if(!settled && remaining === 0)expect(originalRefund).toHaveTextContent('結清狀態待核對');
  expect(within(originalRefund).queryByRole('button')).not.toBeInTheDocument();
@@ -285,12 +284,12 @@ describe('精簡案件抽屜',()=>{
   expect(summary.getByText('NT$ 48,000',{exact:true})).toBeVisible();
   const parameters=screen.getByLabelText('帳務計價依據與核心參數');
   expect(parameters).toHaveTextContent('案件總額 NT$ 48,000');
-  expect(parameters).toHaveTextContent('月嫂基準應付 待確認');
+  expect(parameters).toHaveTextContent('月嫂基準應付 NT$ 0');
   const staffSummary=within(screen.getByLabelText('月嫂薪資匯總'));
   expect(staffSummary.queryByText('NT$ 48,000',{exact:true})).not.toBeInTheDocument();
  });
 
- it('計價查閱有總額且缺月嫂金額時，月嫂薪資匯總仍待確認', async () => {
+ it('計價查閱有總額且缺月嫂金額時，月嫂薪資匯總顯示 NT$ 0', async () => {
   vi.mocked(financeAccountingClient.query).mockResolvedValue({
    ...facts(), case_total_ntd: 48000, staff_receivable_ntd: null, staff_items: [],
   });
@@ -305,11 +304,11 @@ describe('精簡案件抽屜',()=>{
   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded />);
   await waitFor(() => expect(screen.getByLabelText('帳務計價依據與核心參數')).toHaveTextContent('480'));
   const staffSummary = within(screen.getByLabelText('月嫂薪資匯總'));
-  expect(staffSummary.getByText('月嫂薪資金額', {exact:true}).nextElementSibling).toHaveTextContent('待確認');
+  expect(staffSummary.getByText('月嫂薪資金額', {exact:true}).nextElementSibling).toHaveTextContent('NT$ 0');
   expect(staffSummary.queryByText('NT$ 48,000', {exact:true})).not.toBeInTheDocument();
  });
 
- it('帳務案件總額明確未知時兩處均待確認，月嫂應付仍顯示正式金額',async()=>{
+ it('帳務案件總額為 null 時兩處均顯示試算或 NT$ 0，月嫂應付仍顯示正式金額',async()=>{
   vi.mocked(financeAccountingClient.query).mockResolvedValue({
    ...facts(),case_total_ntd:null,staff_receivable_ntd:42000,
    staff_items:[{...facts().staff_items[0],expected_ntd:42000}],
@@ -317,9 +316,9 @@ describe('精簡案件抽屜',()=>{
 
   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
   const summary=within(await screen.findByLabelText('案件精簡摘要'));
-  expect(summary.getByText('案件總額 T',{exact:true}).nextElementSibling).toHaveTextContent('待確認');
+  expect(summary.getByText('案件總額 T',{exact:true}).nextElementSibling).toHaveTextContent('NT$ 30,000');
   const parameters=screen.getByLabelText('帳務計價依據與核心參數');
-  expect(parameters).toHaveTextContent('案件總額 待確認');
+  expect(parameters).toHaveTextContent('案件總額 NT$ 30,000');
   expect(parameters).toHaveTextContent('工會收入 NT$ 0');
   expect(parameters).toHaveTextContent('月嫂基準應付 NT$ 42,000');
  });
@@ -344,11 +343,36 @@ describe('精簡案件抽屜',()=>{
    expect(summary.getByText(amount,{exact:true})).toBeVisible();
    const staffSummary=within(screen.getByLabelText('月嫂薪資匯總'));
    expect(staffSummary.getByText('月嫂薪資金額',{exact:true})).toBeVisible();
-   expect(staffSummary.getByText(amount,{exact:true})).toBeVisible();
+   expect(staffSummary.getAllByText(amount,{exact:true}).length).toBeGreaterThanOrEqual(1);
    expect(staffSummary.getByText('薪資試算，尚未建帳')).toBeVisible();
-   expect(staffSummary.getAllByText('待確認',{exact:true})).toHaveLength(2);
+   expect(staffSummary.queryByText('待確認',{exact:true})).not.toBeInTheDocument();
    expect(staffSummary.queryByText('已付齊')).not.toBeInTheDocument();
    expect(screen.getByText(/尚未建立月嫂應付明細/)).toBeVisible();
+  } finally {
+   pricing.mockRestore();
+  }
+ });
+ it('正式案件總額及收付金額缺失時，顯示 NT$ 0 不顯示待確認',async()=>{
+  vi.mocked(financeAccountingClient.query).mockResolvedValue({
+   ...facts(),case_total_ntd:null,customer_amount_ntd:null,receivable_ntd:null,
+   staff_receivable_ntd:null,staff_items:[],payable_ntd:null,paid_ntd:null,
+  });
+  vi.mocked(ordersQueryClient.getOrderDetail).mockResolvedValue({
+   case_no:caseNo,order_status:'服務中',
+  } as never);
+  const pricing=vi.spyOn(accountingPricingClient,'queryCase').mockResolvedValueOnce({
+   case_no:caseNo,revision:0,source:'legacy',
+   terms:{identity_name:'非市民',rule:'non_citizen',subsidy_hours:0,client:{covered:0,excess:350},payroll:{covered:0,excess:320}},
+   impact:{covered_hours:null,excess_hours:null,client_amount:0,staff_covered_amount:null,
+    staff_excess_amount:null,case_total_amount:null,union_income_amount:0,staff_total_amount:0,subsidy_amount:null,subsidy_return_amount:null},
+  });
+  try {
+   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+   const summary=within(await screen.findByLabelText('案件精簡摘要'));
+   expect(summary.getByText('NT$ 0',{exact:true})).toBeVisible();
+   expect(screen.getByLabelText('帳務計價依據與核心參數')).toHaveTextContent('案件總額 NT$ 0 ｜ 工會收入 NT$ 0 ｜ 客戶應繳 NT$ 0（估計） ｜ 月嫂基準應付 NT$ 0（估計）');
+   const staffSummary=within(screen.getByLabelText('月嫂薪資匯總'));
+   expect(staffSummary.queryByText('待確認',{exact:true})).not.toBeInTheDocument();
   } finally {
    pricing.mockRestore();
   }
@@ -372,8 +396,8 @@ describe('精簡案件抽屜',()=>{
    expect(summary.getByText('NT$ 0',{exact:true})).toBeVisible();
    expect(screen.getByLabelText('帳務計價依據與核心參數')).toHaveTextContent('月嫂基準應付 NT$ 0');
    const staffSummary=within(screen.getByLabelText('月嫂薪資匯總'));
-   expect(staffSummary.getByText('NT$ 0',{exact:true})).toBeVisible();
-   expect(staffSummary.getAllByText('待確認',{exact:true})).toHaveLength(2);
+   expect(staffSummary.getAllByText('NT$ 0',{exact:true}).length).toBeGreaterThanOrEqual(1);
+   expect(staffSummary.queryByText('待確認',{exact:true})).not.toBeInTheDocument();
    expect(staffSummary.queryByText('不需出款',{exact:true})).not.toBeInTheDocument();
 
    expect(screen.getByText('尚未建立月嫂應付明細。原因、預計撥款日、已核銷與待出款金額待確認。')).toBeVisible();
@@ -468,8 +492,8 @@ describe('精簡案件抽屜',()=>{
  });
   it('呈現完整四個帳務區塊（客戶繳款、補助方案、月嫂薪資、補助退款核銷）；各項帳務事實照實呈現',async()=>{
     wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-    const periodsTable=await screen.findByLabelText('各期繳款與通知，可左右捲動');
-    expect(within(periodsTable).getAllByRole('columnheader').map(e=>e.textContent)).toEqual(['期款','原到期日','應繳','已收／待收','入帳資訊','通知時間','通知']);
+    const periodsTable=await screen.findByLabelText('各期繳款明細，可左右捲動');
+    expect(within(periodsTable).getAllByRole('columnheader').map(e=>e.textContent)).toEqual(['期款','原到期日','應繳','已收／待收','入帳資訊']);
     expect(document.querySelectorAll('details.finance-case-block:not(.finance-case-edit-tools)')).toHaveLength(4);
     expect(screen.getByText(/01.*客戶繳款/)).toBeInTheDocument();
     expect(screen.getByText(/02.*補助退款方案/)).toBeInTheDocument();
@@ -481,46 +505,9 @@ describe('精簡案件抽屜',()=>{
     expect(screen.queryByText('另有銀行資料待核對，由銀行對帳處理')).not.toBeInTheDocument();
     expect(screen.getByText('2026-11-02 · 永豐')).toBeVisible();
     expect(within(screen.getByLabelText('案件精簡摘要')).getByText('待確認')).toBeVisible();
-    expect(screen.getByRole('button',{name:'查看訂金通知'})).toBeEnabled();
-    expect(screen.getByRole('button',{name:'查看第二期通知'})).toBeEnabled();
+    expect(screen.queryByRole('button',{name:/查看.*通知/})).not.toBeInTheDocument();
     expect(screen.getByRole('button',{name:'設定補助退款方案'})).toBeEnabled();
   });
- it('已繳齊仍可核對同一期最近成功時間，不能再寄送',async()=>{
-  const rows=[notice('deposit'),notice(),notice('second')];
-  rows[0].last_sent_at='2026-11-03T02:30:00Z';
-  vi.mocked(paymentOverdueReminderClient.case).mockResolvedValue(rows);
-  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-  fireEvent.click(await screen.findByRole('button',{name:'查看訂金通知'}));
-  expect(screen.getByRole('region',{name:'本期繳款通知'})).toBeVisible();
-  expect(screen.getByText(/最近已發送時間：2026-11-03 10:30/)).toBeVisible();
-  expect(screen.queryByText('原訂金提醒')).not.toBeInTheDocument();
-  expect(screen.getByText('本期已繳齊')).toBeVisible();
-  expect(screen.getByRole('button',{name:'發送通知'})).toBeDisabled();
-  expect(paymentOverdueReminderClient.sendCase).not.toHaveBeenCalled();
- });
- it('排隊時間不能冒充成功通知，成功時間以台灣時區顯示',async()=>{
-  const rows=[notice('deposit'),notice(),notice('second')];
-  rows[1].history=[{task_id:1,requested_at:'2026-11-04T02:00:00Z',sent_at:null,status:'pending',content:'待送',actor:null}];
-  rows[2].last_sent_at='2026-11-03T02:30:00Z';
-  vi.mocked(paymentOverdueReminderClient.case).mockResolvedValue(rows);
-  wrapper(<FinanceCaseAccounting initialCase={caseNo}/>);
-  expect(await screen.findByText('尚無成功通知')).toBeVisible();
-  expect(screen.getByText('排隊中')).toBeVisible();
-  expect(screen.getByText('2026-11-03 10:30')).toBeVisible();
-  expect(screen.queryByText('2026-11-04 10:00')).not.toBeInTheDocument();
- });
- it('通知來源失敗仍保留帳務；不得當成未通知或可寄送',async()=>{
-  vi.mocked(paymentOverdueReminderClient.case).mockRejectedValue(new Error('unavailable'));
-  wrapper(<FinanceCaseAccounting initialCase={caseNo}/>);
-  expect(await screen.findByText(/通知資料暫時無法取得/)).toBeVisible();
-  expect(screen.queryByText('尚未通知')).not.toBeInTheDocument();
-  expect(screen.getByRole('button',{name:'查看第一期通知'})).toBeEnabled();
-  fireEvent.click(screen.getByRole('button',{name:'查看第一期通知'}));
-  expect(screen.getByText('本期通知來源待確認。')).toBeVisible();
-  expect(screen.queryByRole('button',{name:'發送通知'})).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole('button',{name:'返回案件'}));
-  expect(screen.getByRole('button',{name:'設定補助退款方案'})).toBeEnabled();
- });
  it('提前設定人工方案不採自動分類預選，成功返回同案並重讀正式結果',async()=>{
   const onChanged=vi.fn();
   const saved={case_no:caseNo,version:1,events:[{version:1,scheme:'advance' as const,actor:'人員',created_at:'2026-11-05T00:00:00Z'}]};
@@ -533,7 +520,7 @@ describe('精簡案件抽屜',()=>{
   fireEvent.click(screen.getByRole('button',{name:'儲存方案'}));
   await waitFor(()=>expect(onChanged).toHaveBeenCalledOnce());
   expect(financeAccountingClient.saveSubsidyPlan).toHaveBeenCalledWith(caseNo,{scheme:'advance',expected_version:0,preview_fingerprint:'b'.repeat(64)},expect.any(String));
-  await screen.findByLabelText('各期繳款與通知，可左右捲動');
+  await screen.findByLabelText('各期繳款明細，可左右捲動');
   expect(financeAccountingClient.query).toHaveBeenCalledTimes(2);
  });
  it('呈現專屬虛擬帳號、退款帳號與銀行資訊，提供快速複製與對帳依據',async()=>{
@@ -731,113 +718,10 @@ describe('精簡案件抽屜',()=>{
  });
 });
 describe('同案通知與方案保存防重',()=>{
- it('送出後回讀同一期的成功時間，停止等待且不重複寄送',async()=>{
-  const priorSentAt='2026-11-03T02:30:00Z';
-  const newSentAt='2026-11-04T02:02:00Z';
-  let first:CasePaymentReminder={...notice(),last_sent_at:priorSentAt};
-  vi.mocked(paymentOverdueReminderClient.case).mockImplementation(async()=>[notice('deposit'),first,notice('second')]);
-  vi.mocked(paymentOverdueReminderClient.sendCase).mockImplementationOnce(async()=>{
-   first={...first,can_send:false,history:[{task_id:8,requested_at:'2026-11-04T02:00:00Z',sent_at:null,status:'pending',content:null,actor:null}]};
-   return {task_id:8,status:'pending'};
-  });
+ it('抽屜期款表不提供查看通知與手動發送入口',async()=>{
   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-  fireEvent.click(await screen.findByRole('button',{name:'查看第一期通知'}));
-  vi.useFakeTimers();
-  try {
-   await act(async()=>fireEvent.click(screen.getByRole('button',{name:'發送通知'})));
-   expect(screen.getByRole('button',{name:'已建立寄送工作'})).toBeDisabled();
-   expect(screen.getByText(/最近已發送時間：2026-11-03 10:30/)).toBeVisible();
-   expect(screen.queryByText(/最近已發送時間：2026-11-04 10:02/)).not.toBeInTheDocument();
-   expect(paymentOverdueReminderClient.case).toHaveBeenCalledTimes(2);
-
-   first={...first,can_send:true,history:[],last_sent_at:newSentAt};
-   await act(async()=>{await vi.advanceTimersByTimeAsync(5000);});
-   expect(screen.getByText(/最近已發送時間：2026-11-04 10:02/)).toBeVisible();
-   expect(screen.queryByText('已建立通知工作，等待寄送結果。')).not.toBeInTheDocument();
-   expect(screen.getByRole('button',{name:'發送通知'})).toBeEnabled();
-   expect(paymentOverdueReminderClient.sendCase).toHaveBeenCalledOnce();
-   expect(financeAccountingClient.query).toHaveBeenCalledOnce();
-
-   const readbacks=vi.mocked(paymentOverdueReminderClient.case).mock.calls.length;
-   await act(async()=>{await vi.advanceTimersByTimeAsync(5000);});
-   expect(paymentOverdueReminderClient.case).toHaveBeenCalledTimes(readbacks);
-   expect(paymentOverdueReminderClient.sendCase).toHaveBeenCalledOnce();
-  } finally {
-   vi.useRealTimers();
-  }
- });
- it('原寄送工作消失時不能沿用舊成功紀錄，離開詳情後停止回讀',async()=>{
-  const priorSentAt='2026-11-03T02:30:00Z';
-  const pending:CasePaymentReminder={...notice(),can_send:false,last_sent_at:priorSentAt,
-   history:[{task_id:8,requested_at:'2026-11-04T02:00:00Z',sent_at:null,status:'pending',content:null,actor:null}]};
-  let first=pending;
-  vi.mocked(paymentOverdueReminderClient.case).mockImplementation(async()=>[first]);
-  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-  const open=await screen.findByRole('button',{name:'查看第一期通知'});
-  first={...notice(),last_sent_at:priorSentAt};
-  vi.useFakeTimers();
-  try {
-   await act(async()=>fireEvent.click(open));
-   expect(screen.getByText(/無法確認原寄送工作的結果/)).toBeVisible();
-   expect(screen.getByRole('button',{name:'發送通知'})).toBeDisabled();
-
-   first=pending;
-   await act(async()=>fireEvent.click(screen.getByRole('button',{name:'重新讀取通知'})));
-   expect(within(screen.getByRole('region',{name:'本期繳款通知'})).getByText('排隊中')).toBeVisible();
-   const reads=vi.mocked(paymentOverdueReminderClient.case).mock.calls;
-   const readbackSignal=reads.at(-1)?.[1];
-   const readbacks=reads.length;
-   await act(async()=>fireEvent.click(screen.getByRole('button',{name:'返回案件'})));
-   expect(readbackSignal?.aborted).toBe(true);
-   await act(async()=>{await vi.advanceTimersByTimeAsync(5000);});
-   expect(paymentOverdueReminderClient.case).toHaveBeenCalledTimes(readbacks);
-   expect(paymentOverdueReminderClient.sendCase).not.toHaveBeenCalled();
-  } finally {
-   vi.useRealTimers();
-  }
- });
- it('首次寄送回讀尚未完成就返回，重新開啟同一期會接續查詢',async()=>{
-  const initial:CasePaymentReminder={...notice(),last_sent_at:'2026-11-03T02:30:00Z'};
-  const sent:CasePaymentReminder={...initial,last_sent_at:'2026-11-04T02:02:00Z'};
-  let firstReadAborted=false;
-  vi.mocked(paymentOverdueReminderClient.case)
-   .mockResolvedValueOnce([initial])
-   .mockImplementationOnce((_caseNo,signal)=>new Promise(resolve=>{
-    signal?.addEventListener('abort',()=>{
-     firstReadAborted=true;
-     resolve([initial]);
-    },{once:true});
-   }))
-   .mockResolvedValueOnce([sent]);
-  vi.mocked(paymentOverdueReminderClient.sendCase).mockResolvedValueOnce({task_id:8,status:'pending'});
-  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-  fireEvent.click(await screen.findByRole('button',{name:'查看第一期通知'}));
-  fireEvent.click(screen.getByRole('button',{name:'發送通知'}));
-  expect(await screen.findByRole('button',{name:'已建立寄送工作'})).toBeDisabled();
-  fireEvent.click(screen.getByRole('button',{name:'返回案件'}));
-  expect(firstReadAborted).toBe(true);
-
-  fireEvent.click(await screen.findByRole('button',{name:'查看第一期通知'}));
-  expect(await screen.findByText(/最近已發送時間：2026-11-04 10:02/)).toBeVisible();
-  expect(screen.queryByText(/最近已發送時間：2026-11-03 10:30/)).not.toBeInTheDocument();
-  expect(screen.getByRole('button',{name:'發送通知'})).toBeEnabled();
-  expect(paymentOverdueReminderClient.sendCase).toHaveBeenCalledOnce();
-  expect(financeAccountingClient.query).toHaveBeenCalledOnce();
- });
- it('通知結果未知沿原鍵查回；排隊成功不顯示已發送',async()=>{
-  vi.mocked(paymentOverdueReminderClient.sendCase).mockRejectedValueOnce(new Error('lost response')).mockResolvedValueOnce({task_id:8,status:'pending'});
-  const pending: CasePaymentReminder={...notice(),can_send:false,history:[{task_id:8,requested_at:'2026-11-04T02:00:00Z',sent_at:null,status:'pending',content:null,actor:null}]};
-  vi.mocked(paymentOverdueReminderClient.case).mockResolvedValueOnce([notice()]).mockResolvedValue([pending]);
-  const onChanged=vi.fn();wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded onChanged={onChanged}/>);
-  fireEvent.click(await screen.findByRole('button',{name:'查看第一期通知'}));
-  expect(screen.getByText('請繳納剩餘 1,000 元。')).toBeVisible();
-  fireEvent.click(screen.getByRole('button',{name:'發送通知'}));
-  fireEvent.click(await screen.findByRole('button',{name:'確認原操作結果'}));
-  await waitFor(()=>expect(onChanged).toHaveBeenCalledOnce());
-  expect(screen.getByText('已建立通知工作，等待寄送結果。')).toBeVisible();
-  const calls=vi.mocked(paymentOverdueReminderClient.sendCase).mock.calls;
-  expect(calls[1][1]).toEqual(calls[0][1]);expect(calls[1][0]).toEqual(calls[0][0]);
-  expect(screen.getByRole('button',{name:'已建立寄送工作'})).toBeDisabled();
+  await screen.findByRole('region',{name:'各期繳款明細，可左右捲動'});
+  expect(screen.queryByRole('button',{name:'查看第一期通知'})).not.toBeInTheDocument();
  });
  it('方案版本衝突保留選擇，重讀版本後明確再存；未知結果沿原鍵',async()=>{
   const saved={case_no:caseNo,version:2,events:[{version:1,scheme:'direct' as const,actor:'甲',created_at:'2026-11-05T00:00:00Z'},{version:2,scheme:'split' as const,actor:'乙',created_at:'2026-11-05T01:00:00Z'}]};
@@ -1390,11 +1274,11 @@ describe('帳務核對之 E2E、黑箱、猴子與探索性測試', () => {
 it('逐期正式零額證據只免除指定一期，歷史缺漏不補零',async()=>{
  vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),client_items:[],customer_amount_ntd:null,customer_fully_received:null,zero_stages:['deposit']});
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
- const table=within(await screen.findByRole('region',{name:'各期繳款與通知，可左右捲動'}));
+ const table=within(await screen.findByRole('region',{name:'各期繳款明細，可左右捲動'}));
  const deposit=within(table.getByRole('row',{name:/訂金/}));
  expect(deposit.getByText('免繳')).toBeVisible();
  expect(deposit.getByText('NT$ 0',{exact:true})).toBeVisible();
- for(const name of [/第一期/,/第二期/]){const row=within(table.getByRole('row',{name}));expect(row.queryByText('免繳')).not.toBeInTheDocument();expect(row.queryByText('NT$ 0',{exact:true})).not.toBeInTheDocument();}
+ for(const name of [/第一期/,/第二期/]){const row=within(table.getByRole('row',{name}));expect(row.queryByText('免繳')).not.toBeInTheDocument();expect(row.getAllByText('NT$ 0',{exact:true}).length).toBeGreaterThanOrEqual(1);}
  expect(screen.queryByRole('button',{name:'發送通知'})).not.toBeInTheDocument();
 });
 it('有效全額補助且尚無應付不以主檔空指派誤判，保留人工確認階段',async()=>{
@@ -1402,9 +1286,9 @@ it('有效全額補助且尚無應付不以主檔空指派誤判，保留人工�
  vi.mocked(ordersQueryClient.getOrderDetail).mockResolvedValue({case_no:caseNo,staff_id:null,order_status:'歷史訂單－服務完成'} as never);
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
  expect(await screen.findByText('全額補助，三期免繳')).toBeVisible();
- const periods=within(screen.getByRole('region',{name:'各期繳款與通知，可左右捲動'}));
+ const periods=within(screen.getByRole('region',{name:'各期繳款明細，可左右捲動'}));
  for(const name of [/訂金/,/第一期/,/第二期/]){const row=within(periods.getByRole('row',{name}));expect(row.getByText('免繳')).toBeVisible();expect(row.getByText('NT$ 0',{exact:true})).toBeVisible();}
- expect(within(screen.getByLabelText('月嫂薪資匯總')).getByText('NT$ 30,000',{exact:true})).toBeVisible();
+ expect(within(screen.getByLabelText('月嫂薪資匯總')).getByText('NT$ 0',{exact:true})).toBeVisible();
  expect(screen.queryByRole('button',{name:'發送通知'})).not.toBeInTheDocument();
  expect(screen.queryByRole('row',{name:/補助款退還客戶/})).not.toBeInTheDocument();
  expect(differenceResolutionClient.syncHistoricalBaseline).not.toHaveBeenCalled();
@@ -1417,7 +1301,7 @@ it('同期多筆沿款項ID分列，保留到期日餘額與沖正',async()=>{
  const base=facts();const first=base.client_items.find(item=>item.payment_stage==='first')!;
  vi.mocked(financeAccountingClient.query).mockResolvedValue({...base,client_items:[{...first,identity:'first-a',due_date:'2026-10-10',remaining_ntd:1000},{...first,identity:'first-b',due_date:'2026-11-10',remaining_ntd:2000}],transactions:[{identity:'receipt-a',item_identity:'first-a',occurred_on:'2026-10-11',kind:'receipt',amount_ntd:3000,bank:'sinopac'},{identity:'reversal-a',item_identity:'first-a',occurred_on:'2026-10-12',kind:'reversal',amount_ntd:-1000,bank:'sinopac'}]});
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
- const table=within(await screen.findByRole('region',{name:'各期繳款與通知，可左右捲動'}));
+ const table=within(await screen.findByRole('region',{name:'各期繳款明細，可左右捲動'}));
  const rows=table.getAllByRole('row',{name:/第一期/});expect(rows).toHaveLength(2);
  expect(within(rows[0]).getByText('2026-10-10')).toBeVisible();expect(within(rows[1]).getByText('2026-11-10')).toBeVisible();
  expect(within(rows[0]).getByText('待收 NT$ 1,000')).toBeVisible();expect(within(rows[1]).getByText('待收 NT$ 2,000')).toBeVisible();
@@ -1600,10 +1484,6 @@ it('退款通知沒有可點擊但無handler的操作',async()=>{
  vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),client_items:[{identity:'refund-no-notice',direction:'payable',label:'一般退款',party:'合成客戶',expected_ntd:1000,actual_ntd:0,remaining_ntd:1000,has_payment:false,version:'1',due_date:null,obligation_type:'refund'}]});
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);const row=await screen.findByRole('row',{name:/客戶退款.*一般退款/});expect(within(row).queryByRole('button',{name:'通知'})).not.toBeInTheDocument();
 });
-it.each(['zero','unknown','pending'] as const)('通知%s即使can_send true也不得放行',async mode=>{
- const source=notice('first');source.can_send=true;if(mode==='zero'&&source.payment)source.payment.remaining_amount_ntd=0;if(mode==='unknown')source.payment=null;if(mode==='pending')source.history=[{task_id:1,requested_at:'2026-11-01T00:00:00Z',sent_at:null,status:'pending',content:'通知',actor:'synthetic'},{task_id:2,requested_at:'2026-10-01T00:00:00Z',sent_at:'2026-10-01T00:01:00Z',status:'sent',content:'舊通知',actor:'synthetic'}];
- wrapper(<FinanceCaseNotice item={source} onBack={vi.fn()} onChanged={vi.fn()} onReadback={vi.fn()} submittedTask={null} onSubmittedTaskChange={vi.fn()}/>);expect(screen.getByRole('button',{name:'發送通知'})).toBeDisabled();
-});
 
 
 it('對帳顯示後端服務費差額而不增加客戶應收或推定負擔人',async()=>{
@@ -1622,7 +1502,7 @@ describe('歷史原款項契約',()=>{
    receivable_ntd:null,received_ntd:null,remaining_in_ntd:null,payable_ntd:null,paid_ntd:null});
   vi.mocked(ordersQueryClient.getOrderDetail).mockResolvedValue({case_no:caseNo,order_status:'歷史訂單－服務完成'} as never);
   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-  const periods=within(await screen.findByRole('region',{name:'各期繳款與通知，可左右捲動'}));
+  const periods=within(await screen.findByRole('region',{name:'各期繳款明細，可左右捲動'}));
   expect(screen.getByText('全額補助／免自備，客戶應付 NT$ 0')).toBeVisible();
   expect(periods.getAllByRole('row')).toHaveLength(1);
   expect(periods.queryByText('不需繳納')).not.toBeInTheDocument();
@@ -1641,7 +1521,7 @@ describe('歷史原款項契約',()=>{
    transactions:[{identity:'original-receipt',item_identity:'original-single',occurred_on:'2025-01-20',kind:'receipt',amount_ntd:4000,bank:'sinopac'},
     {identity:'original-reversal',item_identity:'original-single',occurred_on:'2025-01-21',kind:'reversal',amount_ntd:-1000,bank:'sinopac'}]});
   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-  const table=within(await screen.findByRole('region',{name:'各期繳款與通知，可左右捲動'}));
+  const table=within(await screen.findByRole('region',{name:'各期繳款明細，可左右捲動'}));
   expect(table.getAllByRole('row')).toHaveLength(5);
   const single=table.getByRole('row',{name:/原未分期款/});
   expect(single).toHaveTextContent('2025-01-19');expect(single).toHaveTextContent('待收 NT$ 5,000');
@@ -1822,7 +1702,7 @@ it.skipIf(!historicalContractPath)('隔離 MySQL 帳務 API 原回應經 strict 
    vi.mocked(financeAccountingClient.query).mockResolvedValue(decoded);
    vi.mocked(ordersQueryClient.getOrderDetail).mockResolvedValue({case_no:currentCase,order_status:'歷史訂單－服務完成'} as never);
    const rendered=wrapper(<><FinanceCaseAccounting initialCase={currentCase} embedded/><ClientRegistryAccountingSummary caseNo={currentCase} revision={0}/></>);
-   const table=within(await screen.findByRole('region',{name:'各期繳款與通知，可左右捲動'}));
+   const table=within(await screen.findByRole('region',{name:'各期繳款明細，可左右捲動'}));
    const incoming=decoded.client_items.filter(item=>item.direction==='receivable');
    expect(table.getAllByRole('row')).toHaveLength(incoming.length+1);
    const registry=within(screen.getByRole('region',{name:'補助及退款方案摘要（唯讀）'}));

@@ -105,3 +105,21 @@ def test_overlapping_effective_rate_policies_fail_closed():
 
     with pytest.raises(ValueError, match="payroll_rate_policy_not_found"):
         load_explicit_case_service_rate(cursor, "CASE-AMBIGUOUS")
+
+
+def test_dated_client_rate_prefers_bound_policy_snapshot_when_present():
+    source = {
+        "identity_status": "一般市民",
+        "start_date": date(2026, 12, 10),
+        "effective_values_json": '{"multi_birth_count":"單胞胎"}',
+    }
+    cursor = _Cursor([source, ({
+        "policy_version": "approved-rates-v1", "policy_kind": "citizen", "hourly_rate_ntd": 300,
+    },)])
+    rate = load_explicit_case_service_rate(
+        cursor, "115000002", use_bound_policy_without_start=True,
+    )
+    assert rate is not None
+    assert (rate.policy_version, rate.policy_kind, rate.hourly_rate_ntd) == ("approved-rates-v1", "citizen", 300)
+    assert len(cursor.statements) == 2
+    assert "case_payroll_rate_policy_snapshots" in cursor.statements[1][0]

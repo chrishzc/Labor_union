@@ -61,15 +61,12 @@ export const AccountingParametersCard: React.FC<AccountingParametersCardProps> =
   const coveredHours = pricing?.impact.covered_hours;
   const excessHours = pricing?.impact.excess_hours;
 
-  const displayCustomerAmount = customerAmountNtd != null
-    ? customerAmountNtd.toLocaleString()
-    : pricing?.impact?.client_amount?.toLocaleString();
-
-  const displayCaseTotal = caseTotalNtd === undefined ? pricing?.impact.case_total_amount : caseTotalNtd;
-
-  const displayStaffAmount = staffAmountNtd != null
-    ? staffAmountNtd.toLocaleString()
-    : pricing?.impact?.staff_total_amount?.toLocaleString();
+  const displayCustomerAmount = customerAmountNtd ?? pricing?.impact.client_amount ?? null;
+  const displayCaseTotal = caseTotalNtd ?? pricing?.impact.case_total_amount ?? null;
+  const displayIncome = pricing?.impact.union_income_amount ?? null;
+  const displayStaffAmount = staffAmountNtd ?? pricing?.impact.staff_total_amount ?? null;
+  const formatAmount = (amount: number | bigint | null, isEstimate = false): string =>
+    amount == null ? 'NT$ 0（來源缺失）' : isEstimate ? `NT$ ${amount.toLocaleString('zh-TW')}（估計）` : `NT$ ${amount.toLocaleString('zh-TW')}`;
 
   return (
     <div className="accounting-params-card" aria-label="帳務計價依據與核心參數">
@@ -139,7 +136,7 @@ export const AccountingParametersCard: React.FC<AccountingParametersCardProps> =
           {totalHours == null || coveredHours == null || excessHours == null ? '服務時數計價依據待確認' : <>💡 計價依據：服務總時數 {totalHours}h（補助範圍 {coveredHours}h + 超額 {excessHours}h）</>}
         </span>
         <span style={{ fontWeight: 600, color: 'var(--md-sys-color-primary)' }}>
-          案件總額 {displayCaseTotal == null ? '待確認' : `NT$ ${displayCaseTotal.toLocaleString('zh-TW')}`} ｜ 工會收入 {pricing?.impact.union_income_amount == null ? '待確認' : `NT$ ${pricing.impact.union_income_amount.toLocaleString()}`} ｜ 客戶應繳 {displayCustomerAmount == null ? '待確認' : `NT$ ${displayCustomerAmount}`} ｜ 月嫂基準應付 {displayStaffAmount == null ? '待確認' : `NT$ ${displayStaffAmount}`}
+          案件總額 {formatAmount(displayCaseTotal, caseTotalNtd == null && pricing?.impact.case_total_amount != null)} ｜ 工會收入 {formatAmount(displayIncome)} ｜ 客戶應繳 {formatAmount(displayCustomerAmount, customerAmountNtd == null && pricing?.impact.client_amount != null)} ｜ 月嫂基準應付 {formatAmount(displayStaffAmount, staffAmountNtd == null && pricing?.impact.staff_total_amount != null)}
         </span>
       </div>
     </div>

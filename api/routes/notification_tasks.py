@@ -90,7 +90,7 @@ _WORK_CATEGORIES: tuple[tuple[NotificationCategory, str, tuple[Source, ...]], ..
     ('applications', '申請與資料', (Source.REGISTRATION, Source.STAFF_PROFILE, Source.IMPORT_FIELDS)),
     ('identity', 'LINE 身分', (Source.IDENTITY, Source.CUSTOMER_BINDING, Source.STAFF_BINDING)),
     ('coordination', '媒合、簽約與交接', (Source.FOLLOWUP, Source.RECOMMENDATION, Source.SERVICE_START)),
-    ('payments', '款項', (Source.DEPOSIT, Source.RECEIPT, Source.OVERDUE)),
+    ('payments', '款項', (Source.RECEIPT,)),
     ('groups', '案件群組', (Source.GROUP,)),
     ('delivery_issues', '通知寄送異常', (Source.DELIVERY, Source.NOTIFICATION_FAILURE)),
 )

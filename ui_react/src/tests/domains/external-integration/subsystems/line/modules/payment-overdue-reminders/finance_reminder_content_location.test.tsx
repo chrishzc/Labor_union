@@ -14,15 +14,14 @@ vi.mock('../../../../../../../components/LineNotificationWorkbench', () => ({
 }));
 vi.mock('../../../../../../../components/FinanceCaseAccounting',()=>({FinanceAccountingWarnings:()=> <p>原有帳務警示</p>}));
 vi.mock('../../../../../../../components/PaymentReminderSchedulePanel',()=>({PaymentReminderSchedulePanel:()=> <p>正式提醒排程設定</p>}));
-vi.mock('../../../../../../../components/PaymentOverdueReminderWorkbench',()=>({PaymentOverdueReminderWorkbench:()=> <p>正式逾期款項清單</p>}));
 vi.mock('../../../../../../../components/LineMessageFlow',()=>({LineMessageFlow:()=>null}));
 
 describe('帳務範本集中於通知與發送',()=>{
-  it('舊逾期深連結保留實際逾期清單，新入口也能查閱',()=>{
+  it('舊逾期深連結不再顯示手動逾期清單，預設留在待辦警示',()=>{
     window.history.replaceState(null,'','#finance?tab=receipts&view=overdue');
     render(<FinanceWarningWorkspace onCase={()=>{}}/>);
-    expect(screen.getByRole('tab',{name:'逾期款項'})).toHaveAttribute('aria-selected','true');
-    expect(screen.getByText('正式逾期款項清單')).toBeInTheDocument();
+    expect(screen.getByRole('tab',{name:'待處理警示'})).toHaveAttribute('aria-selected','true');
+    expect(screen.queryByRole('tab',{name:'逾期款項'})).not.toBeInTheDocument();
   });
   it('原警示保留，同頁可切換排程',()=>{
     window.history.replaceState(null,'','#finance?tab=accounting-warnings');

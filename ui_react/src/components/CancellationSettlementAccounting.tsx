@@ -1,5 +1,4 @@
 import type { CaseAccounting } from '../api/finance_import/finance_accounting_client';
-import { CancellationSettlementNotices } from './CancellationSettlementNotices';
 import { financeMoney } from './FinanceReceiptsWorkspace';
 
 const money = (value: number | bigint | null | undefined) => value == null ? '待確認' : financeMoney(value);
@@ -36,7 +35,6 @@ export function CancellationSettlementAccounting({ data, registry = false }: { d
     <p role="status">{settlement.obligation_identity
       ? remaining === 0 || remaining === 0n ? '已結清' : item ? '待核銷' : '核銷來源待確認'
       : '無待收付差額'}</p>
-    <CancellationSettlementNotices key={data.case_no} caseNo={data.case_no} />
     {registry && <p>核銷請由銀行對帳辦理。</p>}
   </div></section>;
 }
