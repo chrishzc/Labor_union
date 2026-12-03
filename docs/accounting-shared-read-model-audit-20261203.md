@@ -53,13 +53,10 @@
 
 要求仍是所有「正式班表成功儲存」都透過同一份帳務重算契約；各入口可保有不同前置條件，不把「儲存成功」改成按鈕各算。先用同一組服務日期、已付款、未付款與雙倍薪案例實驗三條原入口，比對單案、預計付款日和既有核銷。重用現有 Client Finance 與 Payroll 各自的公式；確認差異後再決定最小共用範圍，不另造通用事件系統，也不要求金額與日期由同一函式計算。
 
-## 新增：銀行明細可能把暫停出款的月嫂應付列為核銷候選
+## 待證：正式薪資明細能否在款源未確認時成立
 
-**證據狀態：** 已從 main `4e6a6e1` 確認候選與核銷門檻不同。尚未走真實入口重現畫面；沒有證據顯示款項會被錯誤核銷。
+**業務前提（已確認）：** 正常流程有正式薪資明細時，款源就應已確定。「正式明細存在但款源未確認」不是要支援的業務狀態，不應先改候選清單來容納它。
 
-- [銀行明細候選](https://github.com/chrishzc/Labor_union/blob/4e6a6e197b447d32eb44e99711ce4188f153494f/subsystems/finance_import/query.py#L1327-L1391) 查月嫂、開放應付與月份，排除 `staff-handover:` 明細，但不檢查共用的 `staff_obligation_funding_not_held`。若該筆仍屬開放或部分已付，符合對象和月份，就可能被放入核銷候選。
-- [自動配對](https://github.com/chrishzc/Labor_union/blob/4e6a6e197b447d32eb44e99711ce4188f153494f/infrastructure/mysql/finance_import_owning_domain_composite.py#L1255-L1290) 用 [共用的款源暫停條件](https://github.com/chrishzc/Labor_union/blob/4e6a6e197b447d32eb44e99711ce4188f153494f/infrastructure/mysql/staff_payable_correction_sql.py#L24-L31) 排除應付。此條件取案件最新帶有 `funding_review` 的正式服務歸屬更正／確認事件。即使人工指定候選，[Staff Payables Preview](https://github.com/chrishzc/Labor_union/blob/4e6a6e197b447d32eb44e99711ce4188f153494f/infrastructure/mysql/staff_payout_repository.py#L338-L355) 仍會以 `staff_installment_funding_unconfirmed` 擋住。要確認的是銀行明細是否讓人先選一筆已知不能核銷的應付，不是放寬寫入檢查。
+**靜態觀察：** [候選查詢](https://github.com/chrishzc/Labor_union/blob/4e6a6e197b447d32eb44e99711ce4188f153494f/subsystems/finance_import/query.py#L1327-L1391) 沒有使用[自動配對的款源暫停條件](https://github.com/chrishzc/Labor_union/blob/4e6a6e197b447d32eb44e99711ce4188f153494f/infrastructure/mysql/staff_payable_correction_sql.py#L24-L31)；[核銷預覽](https://github.com/chrishzc/Labor_union/blob/4e6a6e197b447d32eb44e99711ce4188f153494f/infrastructure/mysql/staff_payout_repository.py#L338-L355) 仍會拒絕被暫停的應付。這只證明讀取條件不同，不證明現行正式入口能產生該狀態，也不證明曾錯誤核銷。
 
-**地端重現：** 選正式服務歸屬更正後、薪資款源仍待確認的案件。先核實最新事件的 `funding_review.obligation_ids` 含目標應付，且同筆應付仍開放或部分已付。用同月、同案、同月嫂的永豐待核銷款，在原銀行明細讀候選，再核對重新配對與 Staff Payables Preview。若明細提供該應付但 Preview 拒絕，判定候選規則不一致。正向對照是同條件但款源已正式確認的應付仍可配對；反向對照是款源未確認時沒有核銷事件、分配或餘額變動。若無法透過正式操作形成此前提，標為未重現，不為合成資料另設流程。
-
-**最小修正方向：** 若地端重現，讓銀行明細沿用現有款源資格或明確標示暫不能核銷。不要刪除明細、繞過 Preview／Apply 的檢查或增修資料庫。
+**地端查核順序：** 用正常建帳及正式服務歸屬更正入口，追蹤何時產生正式薪資明細、何時確定款源。對照更正後最新事件的 `funding_review.obligation_ids` 和同筆正式應付，區分原已成立的應付、差額調整列及更正預覽。不要直接插入合成暫停標記來證明業務可達。若正式操作可達，先定位是哪個寫入入口破壞「有正式明細就有款源」的規則，再決定最小修法；若只有人工造資料才可觸發，維持正常流程，不立候選清單修正項。正式入口尚未實測。
