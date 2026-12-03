@@ -52,11 +52,11 @@ def load_explicit_case_service_rate(
         "SELECT clients.identity_status,orders.start_date,state.effective_values_json "
         "FROM orders JOIN clients ON clients.id=orders.client_id "
         "LEFT JOIN (SELECT bound_case_no,MAX(id) AS id FROM beclass_records "
-        "WHERE bound_case_no IS NOT NULL GROUP BY bound_case_no HAVING COUNT(*)=1) source "
+        "WHERE bound_case_no=%s GROUP BY bound_case_no HAVING COUNT(*)=1) source "
         "ON source.bound_case_no=orders.case_no "
         "LEFT JOIN beclass_record_correction_states state ON state.beclass_record_id=source.id "
         "WHERE orders.case_no=%s" + lock_clause,
-        (case_no,),
+        (case_no, case_no),
     )
     row = cursor.fetchone()
     if not isinstance(row, Mapping):

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
 
 from domains.orders.lifecycle import OrderLifecycleScope, OrderLifecycleStatus
 from infrastructure.mysql.orders_stage_projection_repository import (
+    MySqlOrdersStageProjectionRepository,
     _PAGE_SQL,
+    _candidate_filters,
     _cursor,
     _limit,
     _settlement_timestamps,
@@ -42,11 +43,8 @@ _HISTORICAL_PAGE_SQL = _PAGE_SQL.replace(
 )
 
 
-class MySqlHistoricalAwareOrdersStageProjectionRepository:
+class MySqlHistoricalAwareOrdersStageProjectionRepository(MySqlOrdersStageProjectionRepository):
     """Keep historical Step-11 work visible without redefining normal unfinished."""
-
-    def __init__(self, connection: Any) -> None:
-        self._connection = connection
 
     def fetch_page(
         self,
@@ -54,14 +52,32 @@ class MySqlHistoricalAwareOrdersStageProjectionRepository:
         after_case_no: str | None,
         page_size: int,
         lifecycle_scope: OrderLifecycleScope = OrderLifecycleScope.ALL,
+        case_nos: tuple[str, ...] | None = None,
+        lifecycle_statuses: frozenset[OrderLifecycleStatus] | None = None,
     ) -> tuple[Mapping[str, object], ...]:
+        if lifecycle_scope is OrderLifecycleScope.ALL:
+            return super().fetch_page(
+                after_case_no=after_case_no,
+                page_size=page_size,
+                lifecycle_scope=lifecycle_scope,
+                case_nos=case_nos,
+                lifecycle_statuses=lifecycle_statuses,
+            )
+
+        # Unfinished historical work can depend on owner aggregates evaluated below.
         cursor_identity = _cursor(after_case_no)
         result_limit = _limit(page_size)
+        filters, filter_parameters = _candidate_filters(case_nos, lifecycle_statuses)
+        sql = _HISTORICAL_PAGE_SQL.replace(
+            " WHERE o.case_no > %s\n",
+            f" WHERE o.case_no > %s\n{filters}",
+        )
         with self._connection.cursor() as cursor:
             cursor.execute(
-                _HISTORICAL_PAGE_SQL,
+                sql,
                 (
                     cursor_identity,
+                    *filter_parameters,
                     lifecycle_scope.value,
                     OrderLifecycleStatus.COMPLETED.value,
                     OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED.value,

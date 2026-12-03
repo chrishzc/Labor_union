@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import datetime, timezone
+from typing import Literal
 
 import pytest
 
@@ -352,7 +353,7 @@ def test_partial_unfiltered_page_does_not_reuse_whole_source_etag():
 
 @pytest.mark.parametrize("scope,statuses", [
     ("in_progress", {"待補件", "洽談中", "訂單成立", "服務中", "歷史訂單－未服務", "歷史訂單－服務中"}),
-    ("completed", {"訂單完成", "歷史訂單－服務完成", "歷史訂單－帳務完成"}),
+    ("completed", {"訂單完成", "成立後未服務", "歷史訂單－服務完成", "歷史訂單－帳務完成"}),
     ("cancelled", {"訂單取消"}),
 ])
 def test_workbench_categories_cover_current_lifecycle_with_stable_pagination(scope, statuses):
@@ -410,6 +411,38 @@ def test_completed_service_with_open_client_settlement_remains_in_progress_step_
     assert in_progress.items[0].current_core_stage_code == "client_settlement"
     assert in_progress.stage_counts["client_settlement"] == 1
     assert completed_page.items == ()
+
+
+@pytest.mark.parametrize("pending_side", ["client_settlement", "staff_payout"])
+def test_established_unserved_stays_in_progress_with_either_settlement_pending(
+    pending_side: Literal["client_settlement", "staff_payout"],
+) -> None:
+    unserved = _timeline(
+        "CASE-UNSERVED",
+        lifecycle=OrderLifecycleStatus.ESTABLISHED_UNSERVED,
+        current_step=None,
+    )
+    settlement_stage = unserved.stages[-1]
+    service, client, staff = settlement_stage.settlement
+    pending = replace(
+        unserved,
+        stages=unserved.stages[:-1] + (
+            replace(settlement_stage, settlement=(
+                replace(service, status="unavailable", occurred_at=None),
+                replace(client, status="blocked") if pending_side == "client_settlement" else client,
+                replace(staff, status="blocked") if pending_side == "staff_payout" else staff,
+            )),
+        ),
+    )
+    source = _Source({None: _page(pending)})
+
+    in_progress = query_core_stage_page(source, CoreStageProjectionFilterQuery(50, workbench_scope="in_progress"))
+    completed = query_core_stage_page(source, CoreStageProjectionFilterQuery(50, workbench_scope="completed"))
+
+    assert [(item.case_no, item.lifecycle_status) for item in in_progress.items] == [
+        ("CASE-UNSERVED", OrderLifecycleStatus.ESTABLISHED_UNSERVED),
+    ]
+    assert completed.items == ()
 
 
 def test_unrelated_cancelled_projection_drift_does_not_disable_active_workbench():

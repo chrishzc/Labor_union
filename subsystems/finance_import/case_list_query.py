@@ -112,18 +112,6 @@ def _walk_order_summaries(
         cursor = page.next_cursor
 
 
-def _walk_timelines(read: Callable[[StageProjectionQuery], OrderOperationalTimelinePage]) -> Iterator[OrderOperationalTimeline]:
-    cursor = None
-    while True:
-        page = read(StageProjectionQuery(100, cursor))
-        yield from page.items
-        if page.next_cursor is None:
-            return
-        if not page.items or page.next_cursor == cursor:
-            raise ValueError("case_list_timeline_cursor_invalid")
-        cursor = page.next_cursor
-
-
 def _deposit_entered(source: OrderOperationalTimeline) -> bool:
     timeline = project_core_stage_timeline(source)
     return ((timeline.current_core_stage_ordinal or 0) >= 8
@@ -143,9 +131,6 @@ def query_finance_case_list_page(
     if not 1 <= page_size <= 100:
         raise ValueError("case_list_page_size_invalid")
     membership_needs_accounting = filters.sub_tab == "ongoing" or filters.stage is not None or filters.timing != "all"
-    timeline_source = _walk_timelines(timelines)
-    timeline = None
-    timeline_started = False
     rows: list[CaseListEntry] = []
     page_sources: dict[str, str] = {}
     total = unknown_timeline = unresolved_accounting = 0
@@ -159,21 +144,18 @@ def query_finance_case_list_page(
         )
 
     for order_batch in _walk_order_summaries(orders, query_text):
-        status_by_case: dict[str, bool | None] = {}
-        if order_batch and not timeline_started:
-            timeline = next(timeline_source, None)
-            timeline_started = True
-        for order in order_batch:
-            key = order.case_no.casefold()
-            while timeline is not None and timeline.case_no.casefold() < key:
-                timeline = next(timeline_source, None)
-            known = timeline is not None and timeline.case_no.casefold() == key
-            status_by_case[order.case_no] = _deposit_entered(timeline) if known and timeline is not None else None
+        if not order_batch:
+            continue
+        case_nos = tuple(order.case_no for order in order_batch)
+        timeline_page = timelines(StageProjectionQuery(len(case_nos), case_nos=case_nos))
+        if timeline_page.next_cursor is not None:
+            raise ValueError("case_list_timeline_batch_not_bounded")
+        status_by_case = {timeline.case_no.casefold(): _deposit_entered(timeline) for timeline in timeline_page.items}
         sources = accounting({
-            item.case_no: item.order_status for item in order_batch if status_by_case[item.case_no] is True
+            item.case_no: item.order_status for item in order_batch if status_by_case.get(item.case_no.casefold()) is True
         }) if membership_needs_accounting else {}
         for order in order_batch:
-            entered = status_by_case[order.case_no]
+            entered = status_by_case.get(order.case_no.casefold())
             source = sources.get(order.case_no)
             snapshot = source.accounting if source is not None else None
             progress = snapshot.collection_progress if snapshot is not None else None

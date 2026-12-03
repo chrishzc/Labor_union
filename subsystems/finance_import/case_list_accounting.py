@@ -1,0 +1,139 @@
+"""Canonical collection and confirmed subsidy decisions shared by list and drawer."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from domains.client_finance.subsidy_coverage import is_full_subsidy_case
+from domains.finance_import.statement_archive import (
+    CaseArrangement, CaseSubsidyPlan, CollectionProgress, CollectionStageSource,
+    ReconciledSubsidyEvidence, case_accounting_scheme, current_collection_progress,
+    direct_arrangement_ready,
+)
+from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientCasePaymentTerms
+
+
+@dataclass(frozen=True)
+class CaseCollectionAccounting:
+    customer_amount: int | None
+    customer_paid: int | None
+    fully_received: bool | None
+    staff_total: int | None
+    subsidy: int | None
+    eligibility: bool | None
+    full_subsidy: bool
+    service_difference: int | None
+    scheme_total: int | None
+    scheme: str
+    scheme_reason: str | None
+    scheme_sources: tuple[str, ...]
+    conflict: bool
+    direct_ready: bool
+    pending_reasons: tuple[str, ...]
+    collection_progress: CollectionProgress
+    ongoing_completed: bool
+
+
+def resolve_case_collection(
+    client_items: tuple[ClientAccountingItem, ...], terms: ClientCasePaymentTerms,
+    *, has_client_cash: bool, staff_total: int | None, subsidy: int | None,
+    gross_total: int | None, evidence: ReconciledSubsidyEvidence,
+    arrangement: CaseArrangement | None, plan: CaseSubsidyPlan | None,
+    case_total_available: bool = True,
+) -> CaseCollectionAccounting:
+    stages = [item for item in client_items if item.payment_stage in {"deposit", "first", "second"}]
+    customer_items = [item for item in client_items if item.direction == 'receivable'] if terms.historical_stages else stages
+    recorded_stages = {item.payment_stage for item in stages}
+    collection_sources = (
+        *(CollectionStageSource(item.payment_stage, item.expected_ntd, item.actual_ntd, item.due_date,
+                                item.subsidy_covered_ntd) for item in stages if item.payment_stage is not None),
+        *(CollectionStageSource(stage.value, 0, 0, None) for stage in terms.zero_stages if stage not in recorded_stages),
+    )
+    complete_terms = bool(customer_items) if terms.historical_stages else (
+        len(collection_sources) == 3 and {item.stage for item in collection_sources} == {"deposit", "first", "second"})
+    if terms.historical_stages:
+        customer_amount = sum(item.expected_ntd for item in customer_items) if complete_terms else None
+        customer_paid = sum(item.actual_ntd for item in customer_items) if complete_terms else None
+        fully_received = all(item.remaining_ntd == 0 for item in customer_items) if complete_terms else None
+    else:
+        customer_amount = sum(item.expected_ntd for item in collection_sources) if complete_terms else None
+        customer_paid = sum(item.received_ntd for item in collection_sources) if complete_terms else None
+        fully_received = all(item.received_ntd >= item.expected_ntd for item in collection_sources) if complete_terms else None
+    # Coverage clears a receivable, but is not a customer cash receipt.
+    coverage_settles_collection = (
+        not terms.historical_stages and complete_terms
+        and any(item.subsidy_covered_ntd > 0 for item in collection_sources)
+        and all(item.received_ntd + item.subsidy_covered_ntd >= item.expected_ntd for item in collection_sources)
+    )
+    funding = terms.funding
+    eligibility = terms.full_subsidy_eligibility
+    if eligibility is None and funding is not None:
+        eligibility = is_full_subsidy_case(funding.identity_status, funding.service_hours, funding.subsidy_limit)
+    full_subsidy = eligibility is True and funding is not None
+    pending_reasons = list(terms.pending_reasons)
+    funding_conflict = False
+    service_difference = None
+    holiday_funding_difference = bool(full_subsidy and funding is not None and not terms.historical_stages and gross_total is not None
+        and subsidy is not None and gross_total > subsidy
+        and subsidy == funding.total_ntd
+        and not funding.has_subsidy_return
+        and not any(item.expected_ntd or item.actual_ntd or item.noncash_ntd for item in stages))
+    if full_subsidy and gross_total is not None and subsidy is not None:
+        service_difference = max(0, gross_total - (customer_amount or 0) - subsidy)
+    if full_subsidy and funding is not None:
+        funding_conflict = (any(reason.endswith('requires_review') or reason == 'historical_client_payment_evidence_stale'
+                                for reason in pending_reasons) or funding.has_subsidy_return
+            or any(item.expected_ntd or item.actual_ntd or item.noncash_ntd or item.payment_evidence for item in client_items)
+            or has_client_cash
+            or (staff_total is not None and staff_total != funding.total_ntd and not holiday_funding_difference)
+            or (subsidy is not None and subsidy != funding.total_ntd))
+        if any(item.expected_ntd or item.actual_ntd or item.noncash_ntd or item.payment_evidence for item in client_items):
+            pending_reasons.append('historical_original_client_amount_requires_review' if terms.historical_stages else 'original_client_amount_requires_review')
+        if has_client_cash:
+            pending_reasons.append('historical_client_cash_requires_review' if terms.historical_stages else 'client_cash_requires_review')
+        if subsidy is not None and subsidy != funding.total_ntd:
+            pending_reasons.append('subsidy_amount_conflict')
+        if staff_total is not None and staff_total != funding.total_ntd and not holiday_funding_difference:
+            pending_reasons.append('staff_total_amount_conflict')
+        if not funding_conflict and not pending_reasons:
+            if not terms.historical_stages and not holiday_funding_difference:
+                staff_total = funding.total_ntd
+            customer_amount, subsidy, fully_received = 0, funding.total_ntd, True
+            customer_paid = 0
+    full_subsidy = full_subsidy and not pending_reasons
+    direct = bool(arrangement and arrangement.direct_confirmed)
+    scheme_total = gross_total
+    if not case_total_available and funding:
+        scheme_total = funding.total_ntd
+    decision = case_accounting_scheme(scheme_total, subsidy, evidence)
+    direct_ready = eligibility is not True and not funding_conflict and direct_arrangement_ready(scheme_total, subsidy, evidence)
+    saved_scheme = plan.selected_scheme if plan is not None else None
+    saved_source = plan.confirmation_source if plan is not None else None
+    event = plan.events[-1] if plan and plan.events else None
+    conflict = funding_conflict or (direct and (not direct_ready or saved_scheme not in (None, "direct")))
+    scheme, scheme_reason, scheme_sources = "unknown", decision.pending_reason, ()
+    if conflict:
+        scheme_reason = "subsidy_confirmation_evidence_changed"
+    elif direct:
+        scheme, scheme_reason = "direct", None
+    elif full_subsidy and funding is not None:
+        scheme, scheme_reason = "split", None
+    elif saved_source == "manual" and saved_scheme is not None:
+        scheme, scheme_reason = saved_scheme, None
+    elif event is not None:
+        if decision.scheme == saved_scheme and event.evidence_identity in decision.evidence_identities:
+            scheme, scheme_reason, scheme_sources = decision.scheme, None, decision.evidence_identities
+        else:
+            scheme_reason = "subsidy_confirmation_evidence_changed"
+            conflict = True
+    elif decision.source is not None:
+        scheme_reason = "subsidy_confirmation_receipt_required"
+    return CaseCollectionAccounting(
+        customer_amount, customer_paid, fully_received, staff_total, subsidy,
+        eligibility, full_subsidy, service_difference,
+        scheme_total, scheme, scheme_reason, scheme_sources, conflict, direct_ready,
+        tuple(pending_reasons),
+        CollectionProgress("scheme", True) if full_subsidy and not funding_conflict else current_collection_progress(collection_sources, historical=terms.historical_stages),
+        (fully_received is True or (scheme == "split" and coverage_settles_collection)) and (
+            (direct and scheme == "direct") or (saved_scheme is not None and scheme == saved_scheme)
+        ),
+    )
