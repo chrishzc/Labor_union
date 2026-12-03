@@ -13,6 +13,7 @@ from domains.client_finance.obligation_balance_projection import (
 from domains.client_finance.subsidy_funded_settlement import (
     AppliedCoverage,
     CoverageFacts,
+    CoveragePlan,
     CoverageStatus,
     CustomerCash,
     GovernmentFunding,
@@ -260,90 +261,107 @@ def reverse_subsidy_coverage_for_source(
     return tuple(applied)
 
 
-def attempt_subsidy_coverage(
-    connection: Any, *, case_no: str, actor: str, reason: str,
-) -> tuple[StoredCoverageReceipt, ...]:
-    """Write noncash coverage only when the original formal sources are complete.
-
-    The caller is one of the original money entries and owns the transaction.
-    Incomplete or conflicting evidence is a no-write result; a ready plan that
-    the writer rejects still rolls back with the caller's transaction.
-    """
+def _prepare_subsidy_coverage(connection, cursor, repository, case_no: str, *, lock: bool) -> CoveragePlan | None:
+    """Evaluate the same evidence for the owner write and the read-only pending reason."""
     from infrastructure.mysql.accounting_workspace_repository import (
         MySqlAccountingWorkspaceState, query_reconciled_subsidy_evidence,
     )
     from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
     from infrastructure.mysql.pricing_configuration_repository import query_case_pricing_total
 
+    rows = _coverage_stage_rows(cursor, case_no, lock=lock)
+    if not rows or len({row["obligation_type"] for row in rows.values()}) != len(rows):
+        return None
+    if not lock and sum(int(row["amount_due_ntd"]) > 0 for row in rows.values()) < 2:
+        return None
+    try:
+        facts = tuple(_facts(cursor, case_no, identity, row, lock=lock) for identity, row in rows.items())
+    except SubsidyCoverageReceiptConflict:
+        return None
+    balances = load_case_obligation_balances(repository, case_no, facts, lock=lock)
+    if isinstance(balances, BalanceReconciliationNeeded):
+        return None
+    before = {balance.facts.identity: balance for balance in balances}
+    if any(
+        before[identity].due.amount != int(row["amount_due_ntd"])
+        or before[identity].settled != (row["status"] == "settled")
+        for identity, row in rows.items()
+    ):
+        return None
+    total = query_case_pricing_total(connection, case_no, for_update=lock)
+    subsidy = query_case_subsidy_amount(connection, case_no, lock=lock).amount_ntd
+    if total is None or subsidy is None or sum(int(row["nominal"]) for row in rows.values()) != total:
+        return None
+    state = MySqlAccountingWorkspaceState(connection)
+    if state.subsidy_plan(case_no, for_update=lock).selected_scheme != "split":
+        return None
+    if state.arrangement(case_no, for_update=lock).direct_confirmed:
+        return None
+    evidence = query_reconciled_subsidy_evidence(connection, case_no, for_update=lock)
+    if evidence.ambiguous or evidence.customer_refunds or not evidence.receipts:
+        return None
+    receipt_ids = tuple(int(identity.split(":", 1)[1]) for identity, _ in evidence.receipts)
+    cash_amount = evidence.customer_received
+    if cash_amount <= 0 or sum(balance.facts.cash_received.amount for balance in balances) != cash_amount:
+        return None
+    government_id = _coverage_government_receipt(cursor, case_no, subsidy, lock=lock)
+    if government_id is None:
+        return None
+    if sum(balance.due.amount for balance in balances) == 0:
+        return None
+    # A NOWAIT contention here must not be read as missing evidence:
+    # _coverage_staff_allocations raises SubsidyCoverageLockContention,
+    # and the original entry rolls back retryably instead of committing
+    # without the offset. Missing rows still return None below.
+    staff_allocations = _coverage_staff_allocations(cursor, case_no, lock=lock)
+    if staff_allocations is None:
+        return None
+    applied = _coverage_applied(repository, case_no, staff_allocations, lock=lock)
+    if applied is None:
+        return None
+    applied_ids = {int(item.payout_allocation_id) for item in applied}
+    unapplied = tuple(item for item in staff_allocations if item[0] not in applied_ids)
+    if sum(balance.due.amount for balance in balances) != sum(amount for _, amount in unapplied):
+        return None
+    targets = _coverage_targets(rows, before, unapplied)
+    plan = plan_subsidy_funded_settlement(CoverageFacts(
+        case_no, total, subsidy,
+        CustomerCash(case_no, tuple(f"client:{receipt_id}" for receipt_id in receipt_ids), cash_amount),
+        GovernmentFunding(case_no, str(government_id), subsidy),
+        staff_payouts=tuple(PayoutAllocation(case_no, str(allocation_id), amount)
+                            for allocation_id, amount in staff_allocations),
+        targets=targets or (), applied=applied, billing_basis="gross",
+    ))
+    if (plan.reason == "receivable_coverage_unverified" and targets is None
+            and sum(balance.due.amount > 0 for balance in balances) > 1):
+        return replace(plan, reason="subsidy_coverage_stage_ambiguous")
+    return plan
+
+
+def query_subsidy_coverage_pending_reason(connection, case_no: str) -> str | None:
+    with connection.cursor() as cursor:
+        plan = _prepare_subsidy_coverage(
+            connection, cursor, MySqlClientSubsidyCoverageReceipts(connection), case_no, lock=False,
+        )
+    return plan.reason if plan is not None and plan.reason == "subsidy_coverage_stage_ambiguous" else None
+
+
+def attempt_subsidy_coverage(
+    connection: Any, *, case_no: str, actor: str, reason: str,
+) -> tuple[StoredCoverageReceipt, ...]:
+    """Write noncash coverage only when the original formal sources are complete.
+
+    The caller owns the transaction; incomplete evidence never writes coverage.
+    """
     repository = MySqlClientSubsidyCoverageReceipts(connection)
     with connection.cursor() as cursor:
         version = _lock_case_account(cursor, case_no)
-        rows = _coverage_stage_rows(cursor, case_no)
-        if not rows or len({row["obligation_type"] for row in rows.values()}) != len(rows):
-            return ()
-        try:
-            facts = tuple(_facts(cursor, case_no, identity, row) for identity, row in rows.items())
-        except SubsidyCoverageReceiptConflict:
-            return ()
-        balances = load_case_obligation_balances(repository, case_no, facts, lock=True)
-        if isinstance(balances, BalanceReconciliationNeeded):
-            return ()
-        before = {balance.facts.identity: balance for balance in balances}
-        if any(
-            before[identity].due.amount != int(row["amount_due_ntd"])
-            or before[identity].settled != (row["status"] == "settled")
-            for identity, row in rows.items()
-        ):
-            return ()
-        total = query_case_pricing_total(connection, case_no, for_update=True)
-        subsidy = query_case_subsidy_amount(connection, case_no, lock=True).amount_ntd
-        if total is None or subsidy is None or sum(int(row["nominal"]) for row in rows.values()) != total:
-            return ()
-        state = MySqlAccountingWorkspaceState(connection)
-        if state.subsidy_plan(case_no, for_update=True).selected_scheme != "split":
-            return ()
-        if state.arrangement(case_no, for_update=True).direct_confirmed:
-            return ()
-        evidence = query_reconciled_subsidy_evidence(connection, case_no, for_update=True)
-        if evidence.ambiguous or evidence.customer_refunds or not evidence.receipts:
-            return ()
-        receipt_ids = tuple(int(identity.split(":", 1)[1]) for identity, _ in evidence.receipts)
-        cash_amount = evidence.customer_received
-        if cash_amount <= 0 or sum(balance.facts.cash_received.amount for balance in balances) != cash_amount:
-            return ()
-        government_id = _coverage_government_receipt(cursor, case_no, subsidy)
-        if government_id is None:
-            return ()
-        if sum(balance.due.amount for balance in balances) == 0:
-            return ()
-        # A NOWAIT contention here must not be read as missing evidence:
-        # _coverage_staff_allocations raises SubsidyCoverageLockContention,
-        # and the original entry rolls back retryably instead of committing
-        # without the offset. Missing rows still return None below.
-        staff_allocations = _coverage_staff_allocations(cursor, case_no)
-        if staff_allocations is None:
-            return ()
-        applied = _coverage_applied(repository, case_no, staff_allocations)
-        if applied is None:
-            return ()
-        applied_ids = {int(item.payout_allocation_id) for item in applied}
-        unapplied = tuple(item for item in staff_allocations if item[0] not in applied_ids)
-        if sum(balance.due.amount for balance in balances) != sum(amount for _, amount in unapplied):
-            return ()
-        targets = _coverage_targets(rows, before, unapplied)
-        if targets is None:
-            return ()
-        plan = plan_subsidy_funded_settlement(CoverageFacts(
-            case_no, total, subsidy,
-            CustomerCash(case_no, tuple(f"client:{receipt_id}" for receipt_id in receipt_ids), cash_amount),
-            GovernmentFunding(case_no, str(government_id), subsidy),
-            staff_payouts=tuple(PayoutAllocation(case_no, str(allocation_id), amount)
-                                for allocation_id, amount in staff_allocations),
-            targets=targets, applied=applied, billing_basis="gross",
-        ))
-        if plan.status is not CoverageStatus.READY:
+        plan = _prepare_subsidy_coverage(connection, cursor, repository, case_no, lock=True)
+        if plan is None or plan.status is not CoverageStatus.READY or not plan.credits:
             return ()
         credits = plan.credits
+        government_id = int(credits[0].government_member_id)
+        receipt_ids = tuple(sorted(int(identity.split(":", 1)[1]) for identity in credits[0].customer_receipt_ids))
 
     applied_receipts: list[StoredCoverageReceipt] = []
     for credit in credits:
@@ -395,7 +413,7 @@ def attempt_subsidy_coverage(
     return tuple(applied_receipts)
 
 
-def _coverage_stage_rows(cursor: Any, case_no: str) -> dict[str, dict[str, Any]]:
+def _coverage_stage_rows(cursor: Any, case_no: str, *, lock: bool = True) -> dict[str, dict[str, Any]]:
     cursor.execute(
         "SELECT o.obligation_identity,o.obligation_type,o.current_event_id,o.amount_due_ntd,"
         "o.projection_version,o.status,e.after_amount_ntd AS nominal FROM client_obligations o "
@@ -403,13 +421,13 @@ def _coverage_stage_rows(cursor: Any, case_no: str) -> dict[str, dict[str, Any]]
         "AND e.obligation_identity=o.obligation_identity "
         "WHERE o.case_no=%s AND o.direction='receivable_from_client' "
         "AND o.obligation_type IN ('deposit','first','second') AND o.status IN ('open','settled') "
-        "ORDER BY FIELD(o.obligation_type,'deposit','first','second'),o.obligation_identity FOR UPDATE",
+        "ORDER BY FIELD(o.obligation_type,'deposit','first','second'),o.obligation_identity" + (" FOR UPDATE" if lock else ""),
         (case_no,),
     )
     return {row["obligation_identity"]: row for row in cursor.fetchall()}
 
 
-def _coverage_government_receipt(cursor: Any, case_no: str, subsidy: int) -> int | None:
+def _coverage_government_receipt(cursor: Any, case_no: str, subsidy: int, *, lock: bool = True) -> int | None:
     cursor.execute(
         "SELECT entry.id,member.amount_ntd FROM government_subsidy_period_members member "
         "JOIN government_subsidy_period_entries entry ON entry.id=member.receipt_id "
@@ -419,7 +437,7 @@ def _coverage_government_receipt(cursor: Any, case_no: str, subsidy: int) -> int
         "AND NOT EXISTS (SELECT 1 FROM government_subsidy_period_operations operation "
         "JOIN government_subsidy_period_balances balance "
         "ON balance.balance_identity=operation.balance_identity WHERE balance.root_receipt_id=entry.id) "
-        "ORDER BY entry.id FOR UPDATE",
+        "ORDER BY entry.id" + (" FOR UPDATE" if lock else ""),
         (case_no,),
     )
     rows = cursor.fetchall()
@@ -428,7 +446,7 @@ def _coverage_government_receipt(cursor: Any, case_no: str, subsidy: int) -> int
     return int(rows[0]["id"])
 
 
-def _coverage_staff_allocations(cursor: Any, case_no: str) -> tuple[tuple[int, int], ...] | None:
+def _coverage_staff_allocations(cursor: Any, case_no: str, *, lock: bool = True) -> tuple[tuple[int, int], ...] | None:
     try:
         cursor.execute(
             "SELECT links.id,links.allocated_amount_ntd FROM staff_payout_obligation_links links "
@@ -441,7 +459,7 @@ def _coverage_staff_allocations(cursor: Any, case_no: str) -> tuple[tuple[int, i
             "AND COALESCE(bank.summary,'')<>'人工補登' "
             "AND NOT EXISTS (SELECT 1 FROM staff_payout_events reopen "
             "WHERE reopen.reversal_of_event_id=events.id AND reopen.event_type IN ('return','reversal')) "
-            "ORDER BY links.id FOR UPDATE NOWAIT",
+            "ORDER BY links.id" + (" FOR UPDATE NOWAIT" if lock else ""),
             (case_no,),
         )
     except Exception as error:
@@ -458,13 +476,13 @@ def _coverage_staff_allocations(cursor: Any, case_no: str) -> tuple[tuple[int, i
 
 def _coverage_applied(
     repository: MySqlClientSubsidyCoverageReceipts, case_no: str,
-    staff_allocations: tuple[tuple[int, int], ...],
+    staff_allocations: tuple[tuple[int, int], ...], *, lock: bool = True,
 ) -> tuple[AppliedCoverage, ...] | None:
     staff_ids = {allocation_id for allocation_id, _ in staff_allocations}
     originals: dict[int, StoredCoverageReceipt] = {}
     after_key = None
     while True:
-        page = repository.list_for_case(case_no, after_key=after_key, limit=100, lock=True)
+        page = repository.list_for_case(case_no, after_key=after_key, limit=100, lock=lock)
         for receipt in page.receipts:
             payload = receipt.payload
             if payload.reversal is not None:
@@ -517,10 +535,10 @@ def _coverage_targets(
     )
 
 
-def _facts(cursor: Any, case_no: str, identity: str, row: dict[str, Any]) -> ObligationBalanceFacts:
+def _facts(cursor: Any, case_no: str, identity: str, row: dict[str, Any], *, lock: bool = True) -> ObligationBalanceFacts:
     cursor.execute(
         "SELECT current_event_id FROM historical_client_payment_projections "
-        "WHERE case_no=%s AND obligation_identity=%s FOR UPDATE", (case_no, identity),
+        "WHERE case_no=%s AND obligation_identity=%s" + (" FOR UPDATE" if lock else ""), (case_no, identity),
     )
     if cursor.fetchone() is not None:
         _reject("subsidy_coverage_historical_confirmation_unverified")
@@ -529,7 +547,7 @@ def _facts(cursor: Any, case_no: str, identity: str, row: dict[str, Any]) -> Obl
         "base.entry_type AS original_entry_type FROM client_ledger_obligation_allocations a "
         "JOIN client_ledger_entries l ON l.id=a.ledger_entry_id "
         "LEFT JOIN client_ledger_entries base ON base.id=l.reversal_of_entry_id "
-        "WHERE a.obligation_identity=%s FOR UPDATE",
+        "WHERE a.obligation_identity=%s" + (" FOR UPDATE" if lock else ""),
         (identity,),
     )
     cash = 0
@@ -540,7 +558,7 @@ def _facts(cursor: Any, case_no: str, identity: str, row: dict[str, Any]) -> Obl
             _reject("subsidy_coverage_cash_lineage_unverified")
         cash += int(item["amount_ntd"]) * (-1 if item["entry_type"] == "reversal" else 1)
     cursor.execute("SELECT case_no,amount_ntd FROM client_finance_noncash_events "
-                   "WHERE target_identity=%s FOR UPDATE", (identity,))
+                   "WHERE target_identity=%s" + (" FOR UPDATE" if lock else ""), (identity,))
     relief = 0
     for item in cursor.fetchall():
         if item["case_no"] != case_no:

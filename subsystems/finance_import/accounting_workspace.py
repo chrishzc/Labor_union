@@ -231,7 +231,8 @@ class AccountingWorkspace:
                  bank=None, subsidy=None, payment_terms=None, plan=None, cancellation=None, bank_memos=None,
                  subsidy_plan_preview=None, subsidy_plan_apply=None, subsidy_detail=None, staff_availability=None,
                  case_total: Callable[..., int | None] | None = None,
-                 subsidy_evidence: Callable[..., ReconciledSubsidyEvidence] | None = None):
+                 subsidy_evidence: Callable[..., ReconciledSubsidyEvidence] | None = None,
+                 subsidy_coverage_pending_reason: Callable[[str], str | None] | None = None):
         self.state, self.client, self.staff = state, client, staff
         self.bank = bank
         self.subsidy = subsidy
@@ -243,6 +244,7 @@ class AccountingWorkspace:
         self.subsidy_plan_apply = subsidy_plan_apply
         self.case_total = case_total
         self.subsidy_evidence = subsidy_evidence
+        self.subsidy_coverage_pending_reason = subsidy_coverage_pending_reason
         self.subsidy_detail = subsidy_detail
         self.staff_availability = staff_availability
 
@@ -537,6 +539,10 @@ class AccountingWorkspace:
                 )
             ):
                 pending_reasons.append("historical_client_obligations_total_mismatch")
+        if include_sources and saved_scheme == "split" and self.subsidy_coverage_pending_reason is not None:
+            coverage_reason = self.subsidy_coverage_pending_reason(case_no)
+            if coverage_reason is not None:
+                pending_reasons.append(coverage_reason)
         from domains.client_finance.subsidy_advance import subsidy_advance_due_date
         estimated_subsidy_payment_date = (
             subsidy_advance_due_date(terms.service_end_date).isoformat()

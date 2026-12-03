@@ -1695,6 +1695,20 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
         assert receipt.reconciled_count == 1
         assert app.apply_batch(command) == receipt
 
+    def read_case_response():
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from api.routes.finance_statement_workspace import get_accounting_workspace, require_admin, router
+        from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+        app = FastAPI()
+        app.include_router(router)
+        app.dependency_overrides[require_admin] = lambda: object()
+        app.dependency_overrides[get_accounting_workspace] = lambda: build_accounting_workspace(connection)
+        with TestClient(app) as client:
+            response = client.get(f"/cases/{case}/accounting")
+        assert response.status_code == 200, response.text
+        return response
+
     if last_source == 'client':
         seed_government()
         seed_staff_payout()
@@ -1703,6 +1717,8 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
         seed_client_cash()
         seed_staff_payout()
         seed_split_plan()
+        if ambiguous:
+            assert "subsidy_coverage_stage_ambiguous" not in read_case_response().json()["data"]["accounting_pending_reasons"]
         apply_government_entry()
     else:
         seed_client_cash()
@@ -1724,25 +1740,28 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
     if ambiguous:
         assert government_id is not None
         assert receipts == ()
+        response = read_case_response()
+        data = response.json()["data"]
+        assert "subsidy_coverage_stage_ambiguous" in data["accounting_pending_reasons"]
+        open_stages = {item["identity"]: item for item in data["client_items"] if item["remaining_ntd"] > 0}
+        assert set(open_stages) == {target, case + ':second'}
+        assert all(item["remaining_ntd"] == 6000 and item["subsidy_covered_ntd"] == 0
+                   for item in open_stages.values())
+        assert MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts == ()
+        if contract_path := os.environ.get("SUBSIDY_COVERAGE_CONTRACT_PATH"):
+            from pathlib import Path
+
+            output = Path(contract_path).with_stem(Path(contract_path).stem + "-ambiguous")
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(response.text, encoding="utf-8")
         return
     assert len(receipts) == 1
     assert receipts[0].payload.government_period_receipt_id == government_id
     assert receipts[0].payload.targets[0].obligation_identity == target
     assert receipts[0].payload.targets[0].amount_ntd == 12000
 
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    from api.routes.finance_statement_workspace import get_accounting_workspace, require_admin, router
-    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
-
-    app = FastAPI()
-    app.include_router(router)
-    app.dependency_overrides[require_admin] = lambda: object()
-    app.dependency_overrides[get_accounting_workspace] = lambda: build_accounting_workspace(connection)
-    with TestClient(app) as client:
-        response = client.get(f"/cases/{case}/accounting")
-    assert response.status_code == 200, response.text
+    response = read_case_response()
+    assert "subsidy_coverage_stage_ambiguous" not in response.json()["data"]["accounting_pending_reasons"]
     item = next(row for row in response.json()["data"]["client_items"] if row["identity"] == target)
     assert (item["expected_ntd"], item["actual_ntd"], item["subsidy_covered_ntd"],
             item["noncash_ntd"], item["remaining_ntd"], item["settled"]) == (48000, 36000, 12000, 0, 0, True)
