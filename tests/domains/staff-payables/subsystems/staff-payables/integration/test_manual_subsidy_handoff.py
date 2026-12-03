@@ -442,3 +442,27 @@ def test_established_unserved_order_is_treated_as_completed_for_subsidy_handoff(
 
     assert decision.client_subsidy_reason is None
     assert decision.staff_subsidy_reason is None
+
+
+def test_split_allows_uncredited_customer_gross_amount_when_paid_within_self_pay() -> None:
+    allowed = handoff(
+        manual_scheme='split',
+        total_ntd=36000,
+        subsidy_ntd=12000,
+        customer_amount_ntd=36000,
+        customer_paid_ntd=24000,
+        staff_paid_ntd=24000,
+        bank_candidate=False,
+    )
+    assert allowed.staff_subsidy_reason is None
+
+    overpaid = handoff(
+        manual_scheme='split',
+        total_ntd=36000,
+        subsidy_ntd=12000,
+        customer_amount_ntd=36000,
+        customer_paid_ntd=36000,
+        staff_paid_ntd=0,
+        bank_candidate=False,
+    )
+    assert overpaid.staff_subsidy_reason == '客戶期款或實收款金額與分別入款安排不符，請由原帳務流程核對。'

@@ -377,3 +377,78 @@ def test_apply_rejects_another_command_for_existing_idempotency_key():
         workflow.apply(different)
 
     assert raised.value.error.category is ErrorCategory.IDEMPOTENCY_MISMATCH
+
+
+def test_prepare_subsidy_split_allows_uncredited_customer_gross_and_blocks_overpaid(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+    from infrastructure.mysql import accounting_workspace_repository as workspace_repo
+    from infrastructure.mysql import payroll_installments as payroll_installments_repo
+    from infrastructure.mysql.staff_payout_repository import MySqlStaffPayoutRepository
+
+    class _FakeCursor:
+        def execute(self, *_args, **_kwargs):
+            return 0
+
+        def fetchone(self):
+            return None
+
+    class _FakeConnection:
+        def cursor(self):
+            return _FakeCursor()
+
+    def run_prepare(customer_paid_ntd: int):
+        case_view = SimpleNamespace(
+            staff_receivable_ntd=36000,
+            subsidy_ntd=12000,
+            scheme_conflict=False,
+            customer_amount_ntd=36000,
+            customer_paid_ntd=customer_paid_ntd,
+            staff_items=(SimpleNamespace(identity="obligation:1", actual_ntd=0),),
+        )
+        monkeypatch.setattr(
+            workspace_repo,
+            "MySqlAccountingWorkspaceState",
+            lambda _conn: SimpleNamespace(
+                subsidy_plan=lambda _case_no: SimpleNamespace(version=1, selected_scheme="split")
+            ),
+        )
+        monkeypatch.setattr(
+            workspace_repo,
+            "build_accounting_workspace",
+            lambda _conn: SimpleNamespace(query=lambda _case_no: case_view),
+        )
+        monkeypatch.setattr(
+            payroll_installments_repo,
+            "query_subsidy_completion_date",
+            lambda _cursor, _case_no: date(2026, 11, 10),
+        )
+        import infrastructure.mysql.staff_payout_repository as payout_repo_mod
+        monkeypatch.setattr(payout_repo_mod, "query_staff_funding_portions", lambda *_a, **_kw: ())
+        monkeypatch.setattr(payout_repo_mod, "_funding_settlements", lambda *_a, **_kw: ({"client": 0, "subsidy": 0}, False))
+
+        repo = MySqlStaffPayoutRepository(_FakeConnection())
+        obligation_rows = [{
+            "obligation_identity": "obligation:1",
+            "case_no": "CASE-36K",
+            "due_date": date(2026, 12, 15),
+            "requires_funding_split": 1,
+        }]
+        obligations = [StaffPayableFacts("obligation:1", 1, MoneyNTD(36000))]
+        bank_rows = [{"id": 1, "format_id": "sinopac"}]
+        return repo._prepare_subsidy_split(_FakeCursor(), bank_rows, obligation_rows, obligations, False)
+
+    # 正例：總額 36,000、補助 12,000、客戶應收總額仍為 36,000、已實收自備款 24,000（第二期尚未抵充）
+    split = run_prepare(customer_paid_ntd=24000)
+    assert split.total_ntd == 36000
+    assert split.subsidy_ntd == 12000
+    assert split.client_remaining_ntd == 24000
+    assert split.subsidy_remaining_ntd == 12000
+    assert [(item.funding_kind, item.amount) for item in split.installments] == [
+        ("client", 24000),
+        ("subsidy", 12000),
+    ]
+
+    # 反例：客戶已核銷實收為全額 36,000（超過自備款 24,000）仍必須攔截
+    with pytest.raises(ValueError, match="staff_subsidy_split_amount_conflict"):
+        run_prepare(customer_paid_ntd=36000)

@@ -574,8 +574,9 @@ class MySqlStaffPayoutRepository:
         valid_subsidy = 0 <= subsidy <= total if bank_rows[0]['format_id'] == 'taishin' else 0 <= subsidy < total
         if total != payable.amount_due.amount or not valid_subsidy or case.scheme_conflict:
             raise ValueError('staff_subsidy_split_amount_conflict')
-        if bank_rows[0]['format_id'] in _SINOPAC_PAYOUT_FORMATS and ((case.customer_amount_ntd is not None and case.customer_amount_ntd != total - subsidy)
-                or (case.customer_paid_ntd is not None and case.customer_paid_ntd > total - subsidy)):
+        if bank_rows[0]['format_id'] in _SINOPAC_PAYOUT_FORMATS and (
+            case.customer_paid_ntd is not None and case.customer_paid_ntd > total - subsidy
+        ):
             raise ValueError('staff_subsidy_split_amount_conflict')
         cursor.execute("SELECT 1 FROM client_obligations WHERE case_no=%s AND obligation_type='subsidy_return' AND status<>'cancelled' AND amount_due_ntd>0 LIMIT 1", (case_no,))
         if cursor.fetchone():
