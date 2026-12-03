@@ -1987,3 +1987,27 @@ it('歷史案件顯示總額與期款合計不一致的待核對提示並可直�
  await waitFor(()=>expect(differenceResolutionClient.client).toHaveBeenCalledWith(caseNo,expect.any(AbortSignal)));
  expect(await screen.findByRole('option',{name:/^第一期/})).toBeInTheDocument();
 });
+
+const subsidyCoverageContractPath=process.env.SUBSIDY_COVERAGE_CONTRACT_PATH;
+it.skipIf(!subsidyCoverageContractPath)('隔離 MySQL 方案一正式 API 回應呈現非現金抵充與結清',async()=>{
+ if(!subsidyCoverageContractPath)throw new Error('缺少 SUBSIDY_COVERAGE_CONTRACT_PATH');
+ const payload:unknown=JSON.parse(readFileSync(subsidyCoverageContractPath,'utf8'));
+ const {data:{case_no:currentCase}}=z.object({data:z.object({case_no:z.string()})}).parse(payload);
+ const {financeAccountingClient:actualClient}=await vi.importActual<typeof import('../../../../../../../api/finance_import/finance_accounting_client')>('../../../../../../../api/finance_import/finance_accounting_client');
+ const token=vi.spyOn(sessionClient,'getToken').mockReturnValue('synthetic-contract-token');
+ const request=vi.spyOn(transport,'get').mockResolvedValueOnce(payload);
+ try{
+  const decoded=await actualClient.query(currentCase);
+  expect(decoded.client_items.find(item=>item.subsidy_covered_ntd===12000)).toMatchObject({
+   actual_ntd:36000,remaining_ntd:0,settled:true,
+  });
+  vi.mocked(financeAccountingClient.query).mockResolvedValue(decoded);
+  wrapper(<FinanceCaseAccounting initialCase={currentCase} embedded/>);
+  const drawer=within(await screen.findByRole('region',{name:'各期繳款與通知，可左右捲動'}));
+  const row=drawer.getByRole('row',{name:/補助抵充/});
+  expect(row).toHaveTextContent('已收 NT$ 36,000');
+  expect(row).toHaveTextContent('補助抵充 NT$ 12,000');
+  expect(row).toHaveTextContent('已結清');
+  expect(row).not.toHaveTextContent('已繳齊');
+ }finally{request.mockRestore();token.mockRestore();}
+});

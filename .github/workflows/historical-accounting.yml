@@ -185,6 +185,7 @@ jobs:
         env:
           DB_DATABASE: lu_test_subsidy_b_${{ github.run_id }}_${{ github.run_attempt }}
           SUBSIDY_CONFIRMATION_MYSQL: "1"
+          SUBSIDY_COVERAGE_CONTRACT_PATH: ${{ github.workspace }}/scratch/historical-accounting-drawer/subsidy-coverage.json
         run: |
           python - <<'PY'
           import os
@@ -214,6 +215,7 @@ jobs:
         working-directory: ui_react
         env:
           HISTORICAL_ACCOUNTING_CONTRACT_PATH: ${{ github.workspace }}/scratch/historical-accounting-drawer/api-contract.json
+          SUBSIDY_COVERAGE_CONTRACT_PATH: ${{ github.workspace }}/scratch/historical-accounting-drawer/subsidy-coverage.json
         run: >-
           npm test --
           src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/compact_case_drawer.test.tsx

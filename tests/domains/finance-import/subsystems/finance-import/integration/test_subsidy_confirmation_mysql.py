@@ -1746,6 +1746,13 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
     item = next(row for row in response.json()["data"]["client_items"] if row["identity"] == target)
     assert (item["expected_ntd"], item["actual_ntd"], item["subsidy_covered_ntd"],
             item["noncash_ntd"], item["remaining_ntd"], item["settled"]) == (48000, 36000, 12000, 0, 0, True)
+    contract_path = os.environ.get("SUBSIDY_COVERAGE_CONTRACT_PATH")
+    if contract_path and last_source == "government":
+        from pathlib import Path
+
+        output = Path(contract_path)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(response.text, encoding="utf-8")
 
 
 def _seed_coverage_lock_case(connection, *, with_government, with_staff_payout=True):
