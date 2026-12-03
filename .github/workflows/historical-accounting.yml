@@ -145,6 +145,20 @@ jobs:
                   for suffix in ('leave', 'historical'):
                       cursor.execute(f"GRANT ALL PRIVILEGES ON `{base}_{suffix}`.* TO 'lu_due_fixture'@'%'")
           PY
+          set_fixture_trust() {
+            python - "$1" <<'PY'
+          import sys
+          import pymysql
+          with pymysql.connect(host='127.0.0.1', port=3307, user='root', password='', autocommit=True) as connection:
+              with connection.cursor() as cursor:
+                  cursor.execute("SELECT @@GLOBAL.log_bin_trust_function_creators")
+                  previous = int(cursor.fetchone()[0])
+                  cursor.execute("SET GLOBAL log_bin_trust_function_creators = %s", (int(sys.argv[1]),))
+                  print(previous)
+          PY
+          }
+          previous_fixture_trust="$(set_fixture_trust 1)"
+          trap 'set_fixture_trust "$previous_fixture_trust" >/dev/null' EXIT
           export DB_USER="$LABOR_UNION_TEST_MYSQL_USER" DB_PASSWORD="$LABOR_UNION_TEST_MYSQL_PASSWORD"
           run_scenario() {
             local suffix="$1" scenario="$2"
