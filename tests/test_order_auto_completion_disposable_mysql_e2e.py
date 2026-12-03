@@ -79,7 +79,20 @@ def test_real_leave_apply_stales_old_completion_then_recomputed_completion_succe
     assert leave_receipt.order_version == 1
     _assert_leave_delta(before_leave, after_leave)
 
+    from infrastructure.mysql.mysql_adapter import get_connection
+    from infrastructure.mysql.order_auto_completion_job_repository import MySqlDueOrderAutoCompletionRepository
     from subsystems.orders.auto_completion_workflow import AutoCompletionWorkflowError
+
+    connection = get_connection()
+    try:
+        reader = MySqlDueOrderAutoCompletionRepository(connection)
+        old_cutoff = datetime.fromisoformat("2026-08-04T17:00:00+08:00")
+        new_cutoff = datetime.fromisoformat("2026-08-05T17:00:00+08:00")
+        assert _CASE_NO not in {item.case_no for item in reader.find_due_orders(old_cutoff, None, 20)}
+        due = next(item for item in reader.find_due_orders(new_cutoff, None, 20) if item.case_no == _CASE_NO)
+        assert (due.lifecycle_version, due.completion_instant, due.completion_kind) == (1, new_cutoff, "normal")
+    finally:
+        connection.close()
 
     with pytest.raises(AutoCompletionWorkflowError) as stale_error:
         _auto_apply(expected_version=0, key="g05-stale-completion", evaluation_at="2026-08-04T17:00:00+08:00")

@@ -57,7 +57,7 @@ def test_due_order_repository_only_discovers_normal_in_service_orders():
     completion = datetime(2026, 8, 4, 17)
     cursor.fetchall.return_value = [{
         "case_no": "CASE-NORMAL", "lifecycle_version": 2,
-        "completion_instant": completion, "completion_kind": "normal",
+        "completion_instant": completion,
     }]
     reader = MySqlDueOrderAutoCompletionRepository(connection)
     assert reader.find_due_orders(completion.replace(tzinfo=TAIPEI_TIME_ZONE), "CASE-0", 20) == (

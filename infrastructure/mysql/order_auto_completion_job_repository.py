@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 from infrastructure.mysql.background_job_repository import BackgroundJobRepository
 from shared_kernel.clock import TAIPEI_TIME_ZONE
@@ -87,14 +87,11 @@ def _due_order(row: dict[str, Any]) -> DueOrderAutoCompletion:
         case_no=str(row["case_no"]),
         lifecycle_version=int(row["lifecycle_version"]),
         completion_instant=completion.replace(tzinfo=TAIPEI_TIME_ZONE),
-        completion_kind=cast(
-            Literal["normal", "historical"], str(row["completion_kind"])
-        ),
     )
 
 
 _DUE_ORDER_SQL = """
-SELECT due.case_no,due.lifecycle_version,due.completion_instant,due.completion_kind
+SELECT due.case_no,due.lifecycle_version,due.completion_instant
 FROM (
     SELECT
         orders.case_no,
@@ -109,8 +106,7 @@ FROM (
                 DATE_ADD(orders.actual_end_date, INTERVAL orders.service_end_day_offset DAY),
                 orders.service_end_time
             )
-        END AS completion_instant,
-        'normal' AS completion_kind
+        END AS completion_instant
     FROM orders
     JOIN scheduling_aggregates aggregate_root
       ON aggregate_root.case_no = orders.case_no
