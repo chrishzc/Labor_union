@@ -223,7 +223,7 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
       window.financeTiming = { firstRowMs: -1, start };
       window.financeObserver = new MutationObserver(() => {
         const row = document.querySelector('[data-accounting-case="SYN-0002"]');
-        if (window.financeTiming.firstRowMs < 0 && row?.textContent?.includes(money) && row.textContent.includes('通知')) window.financeTiming.firstRowMs = performance.now() - start;
+        if (window.financeTiming.firstRowMs < 0 && row?.textContent?.includes(money) && row.textContent.includes('待收')) window.financeTiming.firstRowMs = performance.now() - start;
       });
       window.financeObserver.observe(document.body, { subtree: true, childList: true, characterData: true });
       if (phase === 'initial') window.financeMount();
@@ -479,8 +479,9 @@ window.financeRefresh=()=>{revision++;render();};
         const rows = await current.rows();
         const accounting = rows.find(row => row.caseNo === 'SYN-0002');
         const notice = rows.find(row => row.caseNo === 'SYN-0004');
-        assert(accounting?.status.includes(usesList ? '還不能銷帳' : '帳務來源待確認'));
-        assert(notice?.status.includes('通知紀錄待確認'));
+        assert(accounting?.status.includes(usesList ? '帳務讀取失敗' : '帳務來源待確認'));
+        if (usesList) assert.deepEqual(notice?.status, small.expectedRows.find(row => row.caseNo === 'SYN-0004')?.status);
+        else assert(notice?.status.includes('通知紀錄待確認'));
         assert(!accounting.actions.includes('發出提醒'));
         assert(!notice.actions.includes('發出提醒'));
         assert.deepEqual(current.traces.filter(trace => trace.outcome === 'failure').map(trace => trace.path).sort(),
@@ -490,7 +491,8 @@ window.financeRefresh=()=>{revision++;render();};
         const caseNo = accountingDenied ? 'SYN-0002' : 'SYN-0004';
         const row = (await current.rows()).find(row => row.caseNo === caseNo);
         assert(row);
-        assert(row.status.includes(accountingDenied ? (usesList ? '還不能銷帳' : '帳務來源待確認') : '通知紀錄待確認'));
+        if (usesList && !accountingDenied) assert.deepEqual(row.status, small.expectedRows.find(expected => expected.caseNo === caseNo)?.status);
+        else assert(row.status.includes(accountingDenied ? (usesList ? '帳務讀取失敗' : '帳務來源待確認') : '通知紀錄待確認'));
         assert(!row.actions.includes('發出提醒'));
         assert(!row.status.includes('尚無成功通知紀錄'));
         if (accountingDenied) assert.notEqual(row.amount, small.expectedRows.find(row => row.caseNo === caseNo)?.amount);

@@ -185,8 +185,9 @@ function expectedRows(size: number, updatedAmount?: number): VisibleRow[] {
         : ['可以銷帳', `${label} · ${state}`, '待收 NT$ 4,000', date ? `原到期日 ${date}` : '到期日待確認', '部分已收 NT$ 1,000'])
       : (!known ? [`${label}來源待確認`, scheme ? '未設定' : '來源待確認']
         : scheme ? ['設定補助退款方案', '未設定']
-        : [`待收${label}`, state, '待收 NT$ 4,000', date ? `原到期日 ${date}` : '到期日待確認', '部分已收 NT$ 1,000']);
-    return { caseNo, amount: `NT$ ${(index === 2 && updatedAmount !== undefined ? updatedAmount : 10000 + index).toLocaleString('zh-TW')}`, status, actions: ['查看案件'] };
+        : [`待收${label}`, state, '待收 NT$ 4,000', date ? `原到期日 ${date}` : '到期日待確認', '部分已收 NT$ 1,000', '尚無成功通知紀錄']);
+    const actions = !usesList && known && !scheme ? ['查看案件', '發出提醒'] : ['查看案件'];
+    return { caseNo, amount: `NT$ ${(index === 2 && updatedAmount !== undefined ? updatedAmount : 10000 + index).toLocaleString('zh-TW')}`, status, actions };
   });
 }
 function visibleRows(): VisibleRow[] {
@@ -266,7 +267,10 @@ async function measure(scenario: string, size: number, action: () => void, updat
   }
   const reminderRequests = traces.filter(trace => trace.path.startsWith(reminderPath));
   const completionTrace = structuredClone(traces);
-  expect(reminderRequests).toHaveLength(0);
+  if (usesList) expect(reminderRequests).toHaveLength(0);
+  else expect(reminderRequests.map(trace => trace.path).sort()).toEqual(
+    fixture.orders.slice(1).map(order => `${reminderPath}${order.case_no}`).sort(),
+  );
   if (usesList) {
     expect(completionTrace.filter(trace => !trace.path.startsWith(reminderPath))).toHaveLength(1);
     expect(completionTrace[0]?.path).toContain(listPath);
@@ -347,9 +351,14 @@ describe('Finance case list synthetic behavior and latency', () => {
     expect(rowIds()).toEqual(['SYN-0004']);
     const row = within(screen.getByRole('row', { name: /SYN-0004/ }));
     expect(row.getByText('NT$ 10,004')).toBeVisible();
-    expect(row.queryByText('尚無成功通知紀錄')).not.toBeInTheDocument();
-    if (usesList) expect(row.getByText('可以銷帳')).toBeVisible();
-    expect(row.queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
+    if (usesList) {
+      expect(row.queryByText('尚無成功通知紀錄')).not.toBeInTheDocument();
+      expect(row.getByText('可以銷帳')).toBeVisible();
+      expect(row.queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
+    } else {
+      expect(row.getByText('尚無成功通知紀錄')).toBeVisible();
+      expect(row.getByRole('button', { name: '發出提醒' })).toBeVisible();
+    }
     fireEvent.click(row.getByRole('button', { name: '查看案件' }));
     expect(selected).toHaveBeenCalledWith('SYN-0004');
   });
@@ -360,7 +369,8 @@ describe('Finance case list synthetic behavior and latency', () => {
     const failedAccounting = within(screen.getByRole('row', { name: /SYN-0002/ }));
     expect(failedAccounting.getByText(usesList ? '帳務讀取失敗' : '帳務來源待確認')).toBeVisible();
     expect(failedAccounting.queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
+    if (usesList) expect(screen.queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
+    else expect(screen.getAllByRole('button', { name: '發出提醒' }).length).toBeGreaterThan(0);
     expect(traces.filter(trace => trace.outcome === 'failure').map(trace => trace.path).sort()).toEqual([
       ...(usesList ? [] : ['/api/v1/finance-import/cases/SYN-0002/accounting']),
     ]);
