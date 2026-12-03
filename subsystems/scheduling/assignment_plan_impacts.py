@@ -11,7 +11,7 @@ from domains.client_finance.obligation_planning import (
     build_client_finance_terms_impact,
     deposit_gate_override_survives_terms_impact,
 )
-from domains.client_finance.subsidy_coverage import derive_subsidy_coverage
+from domains.client_finance.subsidy_coverage import default_subsidy_hour_cap, is_full_subsidy_case
 from domains.payroll.payment_due_date import calculate_staff_payment_due_date
 from domains.orders.lifecycle import build_terms_lifecycle_impact
 from domains.scheduling.generation import SchedulingGenerationCandidate
@@ -164,18 +164,13 @@ def _staff_payment_due_date(
         return facts.payroll.staff_payment_due_date
     service_end = max(dates)
     client_payable = sum(stage.amount.amount for stage in client_finance.payload.stage_plans)
-    if client_payable > 0:
-        return calculate_staff_payment_due_date(service_end, client_payable, False)
     hours = sum((Decimal(str(item.actual_hours)) for item in scheduling.assignments), Decimal(0))
     pricing = facts.client_finance.pricing
     if pricing is not None:
         full_subsidy = pricing.is_full_subsidy(hours) is True
     else:
-        full_subsidy = derive_subsidy_coverage(
-            facts.client_finance.identity_status,
-            hours,
-            Decimal(facts.order_terms.floor_fee.amount),
-        ).is_full_subsidy_order
+        identity = facts.client_finance.identity_status
+        full_subsidy = is_full_subsidy_case(identity, hours, default_subsidy_hour_cap(identity or "")) is True
     return calculate_staff_payment_due_date(service_end, client_payable, full_subsidy)
 
 

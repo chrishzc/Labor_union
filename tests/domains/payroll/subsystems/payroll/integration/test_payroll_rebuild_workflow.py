@@ -489,11 +489,14 @@ def test_apply_rejects_stale_preview_version_with_typed_conflict():
 
 
 @pytest.mark.parametrize('identity,amount,hours,expected', [
-    ('補助市民',24000,8,date(2026,11,15)),
-    ('社福',24000,8,date(2026,11,15)),
+    ('補助市民',24000,8,date(2026,12,15)),
+    ('社福',24000,8,date(2026,12,15)),
     ('社福',0,8,date(2026,12,15)),
-    ('一般市民',None,8,None),
-    ('一般市民',0,8,None),
+    ('補助市民',0,13,date(2026,11,15)),
+    ('原住民',None,8,date(2026,12,15)),
+    ('原住民',0,9,date(2026,11,15)),
+    ('一般市民',None,8,date(2026,11,15)),
+    ('一般市民',0,8,date(2026,11,15)),
 ])
 def test_official_schedule_can_form_missing_payment_date_without_waiting_for_completion(identity,amount,hours,expected):
     root={'staff_payment_due_date':None,'order_status':'訂單完成','actual_end_date':date(2026,10,12),'client_payable_ntd':amount,'identity_status':identity,'service_days':10,'service_hours_per_day':hours,'floor_fee':0}
@@ -506,15 +509,19 @@ def test_official_schedule_can_form_missing_payment_date_without_waiting_for_com
     assert mysql_rebuild._payment_due_date(root) is None
 
 
-@pytest.mark.parametrize(("identity", "client_payable", "expected_due_date"), [
-    ("一般市民", None, None),
-    ("一般市民", 0, None),
-    ("一般市民", 12000, date(2026, 11, 15)),
-    ("原住民", None, date(2026, 12, 15)),
-    ("補助市民", 0, date(2026, 12, 15)),
+@pytest.mark.parametrize(("identity", "client_payable", "days", "expected_due_date"), [
+    ("一般市民", None, 1, date(2026, 11, 15)),
+    ("一般市民", 0, 1, date(2026, 11, 15)),
+    ("一般市民", 12000, 1, date(2026, 11, 15)),
+    ("原住民", None, 5, date(2026, 12, 15)),
+    ("原住民", 500, 5, date(2026, 12, 15)),
+    ("補助市民", 500, 5, date(2026, 12, 15)),
+    ("原住民", 0, 6, date(2026, 11, 15)),
+    ("補助市民", None, 6, date(2026, 11, 15)),
+    (None, None, 5, None),
 ])
-def test_bound_pricing_does_not_infer_self_pay_from_an_unknown_client_obligation(
-    identity, client_payable, expected_due_date,
+def test_bound_pricing_uses_effective_cap_independent_of_client_amount(
+    identity, client_payable, days, expected_due_date,
 ):
     root = {
         "staff_payment_due_date": None,
@@ -524,8 +531,26 @@ def test_bound_pricing_does_not_infer_self_pay_from_an_unknown_client_obligation
         "service_hours_per_day": 8,
     }
     assert mysql_rebuild._payment_due_date(
-        root, SimpleNamespace(subsidy_hours=40), service_day_count=1,
+        root, SimpleNamespace(subsidy_hours=40), service_day_count=days,
     ) == expected_due_date
+
+
+@pytest.mark.parametrize("identity", ["補助市民", "原民", " 原住民市民 "])
+def test_full_subsidy_payment_date_ignores_client_floor_fee(identity):
+    from decimal import Decimal
+
+    from domains.client_finance.subsidy_coverage import derive_subsidy_coverage
+    from domains.payroll.payment_due_date import calculate_staff_payment_due_date, is_full_subsidy_eligible
+
+    hours = Decimal("40")
+    floor_fee = Decimal("500")
+    coverage = derive_subsidy_coverage(identity, hours, floor_fee)
+    assert coverage.is_full_subsidy_order
+    assert is_full_subsidy_eligible(identity, hours, Decimal("40")) is True
+    assert is_full_subsidy_eligible(identity, hours, Decimal("39")) is False
+    assert calculate_staff_payment_due_date(
+        date(2026, 11, 30), floor_fee, coverage.is_full_subsidy_order,
+    ) == date(2027, 1, 15)
 
 
 @pytest.mark.parametrize("completed_on", [None, date(2026, 10, 31)])
