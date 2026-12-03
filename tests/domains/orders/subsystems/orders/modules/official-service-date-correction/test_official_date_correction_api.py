@@ -80,6 +80,66 @@ class _Workflow:
         raise RuntimeError("scheduling_version_conflict")
 
 
+@pytest.mark.parametrize(("status", "rowcount", "error"), [
+    ("訂單完成", 1, None),
+    ("服務中", 1, "official_date_completed_assignment_required"),
+    ("訂單完成", 0, "official_date_version_conflict"),
+])
+def test_date_only_repository_requires_completed_order_and_projected_row(
+    status, rowcount, error, monkeypatch,
+):
+    from unittest.mock import MagicMock, Mock
+    from domains.scheduling.generation import AssignmentIdentityResolution
+    from infrastructure.mysql import official_service_date_correction_repository as repository
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+    from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
+    from subsystems.orders.official_service_date_correction_workflow import OfficialDateSelection, _candidate, _preview
+    from subsystems.orders.terms_workflow import SchedulingReplacementCommand, SchedulingReplacementResult
+
+    facts = _Workflow().query("CASE-1")
+    corrected_end = date(2026, 9, 21)
+    preview = _preview(facts, (OfficialDateSelection(13, (date(2026, 9, 19), corrected_end)),))
+    candidate = _candidate(preview)
+    command = SchedulingReplacementCommand(
+        candidate, "orders_official_service_date_correction", facts.order_version,
+        preview.fingerprint, preview.fingerprint, IdempotencyKey("date-change"),
+        ActorContext("admin"), "confirm date correction", CorrelationId("date-change"),
+    )
+    result = SchedulingReplacementResult(
+        12, 2, 21, 31, AssignmentIdentityResolution({candidate.assignments[0].candidate_key: 14}),
+    )
+    replace_generation = Mock(return_value=result)
+    monkeypatch.setattr(repository, "persist_scheduling_replacement", replace_generation)
+    monkeypatch.setattr(repository, "persist_actual_start_rate_snapshot_carry", Mock())
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = {"status": status, "lifecycle_version": facts.order_version}
+    cursor.rowcount = rowcount
+    writer = repository.MySqlOfficialServiceDateCorrectionRepository(connection)
+
+    if error:
+        with pytest.raises(ValueError, match=error), MySqlUnitOfWork(connection):
+            writer.replace_and_record(command, preview)
+        connection.rollback.assert_called_once()
+        connection.commit.assert_not_called()
+    else:
+        with MySqlUnitOfWork(connection) as transaction:
+            receipt = writer.replace_and_record(command, preview)
+            transaction.commit()
+        connection.commit.assert_called_once()
+        assert receipt.order_version == 2
+        assert receipt.effective_dates[0].service_dates[-1] == corrected_end
+
+    order_updates = [call.args[1] for call in cursor.execute.call_args_list
+                     if call.args[0].startswith("UPDATE orders ")]
+    if status == "服務中":
+        replace_generation.assert_not_called()
+        assert order_updates == []
+    else:
+        replace_generation.assert_called_once_with(cursor, command)
+        assert order_updates == [(date(2026, 9, 19), corrected_end, 2, "CASE-1", 1)]
+
+
 def _client():
     app = FastAPI()
     app.include_router(router)

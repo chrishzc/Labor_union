@@ -309,6 +309,39 @@ def test_formal_adjustment_and_restore_persist_the_service_dates_through_orders(
     assert all(token not in sql for token in ("status=", "staff_payment_due_date="))
 
 
+def test_planned_adjustment_preserves_unset_orders_projection(monkeypatch):
+    first, second, target = date(2026, 11, 1), date(2026, 11, 2), date(2026, 11, 3)
+    facts = ServiceDateAdjustmentFacts(
+        "CASE-1", 3, 4, 2, None, Decimal(4), (ServiceDay(first, 3, None), ServiceDay(second, 3, None)),
+        ((3, "Staff"),), (), 2, (), actual_start_date=None,
+    )
+    intent = ServiceDateAdjustmentIntent((first, second), (AdjustmentTarget(target, 3),))
+    planning_repository = Mock()
+    planning_repository.load.return_value = facts
+    preview = ServiceDateAdjustmentWorkflow(planning_repository, Mock()).preview("CASE-1", intent)
+    cursor = MagicMock(lastrowid=42)
+    cursor.fetchone.return_value = {"version": 2}
+    connection = MagicMock()
+    connection.cursor.return_value.__enter__.return_value = cursor
+    invalidate = Mock()
+    monkeypatch.setattr(
+        "infrastructure.mysql.service_date_adjustment_repository."
+        "MySqlMatchingScheduleConfirmationRepository.invalidate_current_snapshot", invalidate,
+    )
+
+    receipt = MySqlServiceDateAdjustmentRepository(connection).save(
+        preview, intent, key="adjust-before-first-schedule", fingerprint="a" * 64, actor="admin",
+    )
+
+    assert receipt.confirmed_version == 3
+    assert receipt.scheduling_version == 4
+    invalidate.assert_called_once_with("CASE-1")
+    assert not any("UPDATE orders SET" in call.args[0] for call in cursor.execute.call_args_list)
+    insert_sql, day_rows = cursor.executemany.call_args.args
+    assert "INSERT INTO confirmed_service_date_days" in insert_sql
+    assert day_rows == [(42, 1, target, 3, 8)]
+
+
 def test_first_assignment_orders_impact_uses_the_adjusted_bounds():
     from datetime import datetime, time
     from domains.client_finance.obligation_planning import ClientFinanceTermsSourceFacts, ClientPaymentTerms

@@ -198,6 +198,78 @@ def test_specified_replacement_moves_only_selected_service_and_conserves_days():
     assert candidate.outcomes[0].resulting_service_date == date(2026, 9, 22)
 
 
+@pytest.mark.parametrize("effective_end_matches", [True, False])
+def test_leave_replacement_projects_formal_dates_once_or_rejects_mismatched_bounds(
+    effective_end_matches, monkeypatch,
+):
+    from unittest.mock import MagicMock, Mock
+    from domains.orders.lifecycle import LifecycleImpactCandidate, OrderLifecycleStatus
+    from domains.scheduling.generation import AssignmentIdentityResolution
+    from infrastructure.mysql.leave_substitution_impact_ports import MySqlOrdersLeaveImpactPort
+    from shared_kernel.clock import SystemBusinessClock
+    from shared_kernel.fingerprints import fingerprint_payload
+    from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
+    from subsystems.orders.terms_workflow import SchedulingReplacementResult
+    from subsystems.scheduling.assignment_plan_impacts import AssignmentPlanDomainImpact, OrdersAssignmentImpactPayload
+    from subsystems.scheduling.assignment_plan_workflow import AssignmentPlanPersistenceContext
+    from subsystems.scheduling.leave_substitution_workflow import LeaveSubstitutionWorkflowError
+
+    case_no = "CASE-LEAVE"
+    first_day, old_end, deferred_end = date(2026, 8, 3), date(2026, 8, 4), date(2026, 8, 5)
+    assignment = EffectiveAssignmentFact(1, 1, 1, first_day, old_end, (first_day, old_end))
+    facts = LeaveSubstitutionFacts(
+        AssignmentPlanFacts(case_no, 7, 3, 3, 1, 1, 2, 8, True, (assignment,)),
+        (OfficialScheduleFact(10, 1, 1, first_day), OfficialScheduleFact(11, 1, 1, old_end)), False,
+    )
+    intent = LeaveSubstitutionBatchIntent(1, (
+        LeaveSubstitutionItem(11, old_end, LeaveResolutionType.DEFER_FOLLOWING_ASSIGNMENTS,
+                              replacement_work_date=deferred_end),
+    ))
+    candidate = build_leave_substitution_candidate(facts, intent).scheduling
+    assert candidate.assignments[0].service_dates == (first_day, deferred_end)
+    resolution = AssignmentIdentityResolution({candidate.assignments[0].candidate_key: 93})
+    replace_generation = Mock(return_value=SchedulingReplacementResult(12, 4, 31, 21, resolution))
+    monkeypatch.setattr(leave_substitution_repository, "persist_scheduling_replacement", replace_generation)
+    fingerprint = fingerprint_payload({"case": case_no})
+    context = AssignmentPlanPersistenceContext(
+        IdempotencyKey("leave"), ActorContext("admin"), "approved leave", CorrelationId("leave"),
+        fingerprint, fingerprint, 7, (),
+    )
+    lifecycle = LifecycleImpactCandidate(
+        case_no, OrderLifecycleStatus.IN_SERVICE, OrderLifecycleStatus.IN_SERVICE, deferred_end,
+        None, first_day, False, False, False, (), fingerprint,
+    )
+    impact = AssignmentPlanDomainImpact(7, 8, fingerprint, (), OrdersAssignmentImpactPayload(
+        lifecycle, fingerprint, actual_start_date=first_day,
+    ))
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = {
+        "first_day": first_day, "last_day": deferred_end if effective_end_matches else old_end,
+    }
+    cursor.rowcount = 1
+    cursor.lastrowid = 40
+    repository = leave_substitution_repository.MySqlLeaveSubstitutionRepository(connection)
+    result = repository.replace_scheduling_generation(candidate, context)
+    assert replace_generation.call_args.args[1].expected_order_version == 7
+    orders = MySqlOrdersLeaveImpactPort(connection, SystemBusinessClock())
+    if effective_end_matches:
+        orders.persist_leave_substitution(impact, context, result)
+    else:
+        with pytest.raises(LeaveSubstitutionWorkflowError) as caught:
+            orders.persist_leave_substitution(impact, context, result)
+        assert caught.value.error.code == "leave_substitution_schedule_projection_conflict"
+
+    sql, arguments = cursor.execute.call_args_list[0].args
+    assert "MIN(s.work_date)" in sql and "MAX(s.work_date)" in sql
+    assert arguments == (case_no, 12)
+    order_updates = [call.args[1] for call in cursor.execute.call_args_list
+                     if call.args[0].startswith("UPDATE orders ")]
+    assert order_updates == ([("服務中", deferred_end, first_day, None, 8, case_no, 7)]
+                             if effective_end_matches else [])
+    connection.commit.assert_not_called()
+
+
 def test_specified_replacement_rejects_rest_or_existing_service_date():
     service_dates = (date(2026, 9, 18), date(2026, 9, 21))
     assignment = EffectiveAssignmentFact(1, 1, 1, service_dates[0], service_dates[-1], service_dates)

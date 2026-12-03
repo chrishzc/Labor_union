@@ -53,8 +53,13 @@ def decide_subsidy_handoff(facts: SubsidyHandoffFacts) -> SubsidyPayableHandoff:
     scheme = facts.manual_scheme if confirmed else facts.historical_scheme if historical else 'unknown'
     full = facts.full_subsidy_order or (facts.customer_amount_ntd == 0 and facts.total_ntd is not None and facts.total_ntd == facts.subsidy_ntd)
     staff_reason = client_reason = None
-    if full and scheme == 'direct':
+    if full and scheme == 'advance':
+        staff_reason = client_reason = '免自備正式款項與人工補助歸屬矛盾，保留原金額並待確認。'
+    elif full and scheme == 'direct':
         staff_reason = '本案補助由政府直撥月嫂，請核對政府給付紀錄。'
+        if any((amount or 0) > 0 for amount in (
+            facts.government_received_ntd, facts.staff_subsidy_paid_ntd, facts.customer_subsidy_paid_ntd)):
+            client_reason = '政府直付安排與工會已經手的補助金流矛盾，請核對原始依據。'
     elif facts.full_subsidy_order and not confirmed:
         staff_reason = client_reason = '待確認補助撥款方式：方案 1 或方案 3。'
     elif facts.direct_arrangement_active and scheme != 'direct':
@@ -64,7 +69,7 @@ def decide_subsidy_handoff(facts: SubsidyHandoffFacts) -> SubsidyPayableHandoff:
             staff_reason = client_reason = '補助方案尚未正式確認，請由人工或銀行明細確認補助歸屬。'
         elif facts.historical_conflict:
             staff_reason = client_reason = '歷史補助方案或金額來源互相衝突，請由原帳務流程核對。'
-    elif facts.full_subsidy_order and (facts.historical_conflict or scheme == 'advance'):
+    elif facts.full_subsidy_order and facts.historical_conflict:
         staff_reason = client_reason = '全額免自備的補助方案或金額來源衝突，請核對原帳。'
     elif not completed:
         staff_reason = client_reason = '服務尚未正式結束，補助款尚未交接應付流程。'
@@ -76,8 +81,6 @@ def decide_subsidy_handoff(facts: SubsidyHandoffFacts) -> SubsidyPayableHandoff:
         staff_reason = client_reason = '正式客戶計價與月嫂應收來源互相矛盾，請由原帳務流程核對。'
     elif facts.full_subsidy_order and (facts.customer_amount_ntd != 0 or (facts.customer_paid_ntd or 0) > 0 or facts.subsidy_ntd != facts.total_ntd):
         staff_reason = client_reason = '免自備正式來源與既有客戶款項矛盾，保留原證據並待確認。'
-    elif full and scheme != 'split':
-        staff_reason = client_reason = '免自備正式款項與人工補助歸屬矛盾，保留原金額並待確認。'
     elif scheme == 'split':
         self_pay = facts.total_ntd - facts.subsidy_ntd
         if (facts.staff_subsidy_paid_ntd or 0) > facts.subsidy_ntd:

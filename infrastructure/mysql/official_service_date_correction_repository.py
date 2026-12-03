@@ -36,11 +36,12 @@ from subsystems.orders.official_service_date_correction_workflow import (
     OfficialDateFacts,
     OfficialDateHistoryRecord,
     OfficialDateOccupancyConflict,
+    OfficialDatePreview,
     OfficialDateReceipt,
     OfficialDateSelection,
     MonetaryBlocker,
 )
-from subsystems.orders.terms_workflow import PayrollImpactPersistenceCommand
+from subsystems.orders.terms_workflow import PayrollImpactPersistenceCommand, SchedulingReplacementCommand
 from subsystems.staff_payables.overpayment_recovery import (
     StaffOverpaymentRecoveryCreationApplication, StaffOverpaymentRecoveryCreationRequest,
 )
@@ -519,8 +520,15 @@ class MySqlOfficialServiceDateCorrectionRepository:
             ) for assignment in command.candidate.assignments), preview.fingerprint, bool(preview.funding_review_staff),
         )
 
-    def replace_and_record(self, command, preview) -> OfficialDateReceipt:
+    def replace_and_record(
+        self, command: SchedulingReplacementCommand, preview: OfficialDatePreview,
+    ) -> OfficialDateReceipt:
         with self._connection.cursor() as cursor:
+            order = select_order(cursor, command.candidate.case_no, lock=True)
+            if order["status"] != "訂單完成":
+                raise ValueError("official_date_completed_assignment_required")
+            if int(order["lifecycle_version"]) != preview.facts.order_version:
+                raise ValueError("official_date_version_conflict")
             result = persist_scheduling_replacement(cursor, command)
             persist_actual_start_rate_snapshot_carry(cursor, command, result)
             effective_dates = tuple(OfficialDateSelection(
