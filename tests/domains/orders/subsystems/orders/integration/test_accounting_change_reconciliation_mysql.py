@@ -842,11 +842,13 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     """Early completion x scheme-1 partial subsidy with deposit-only receipts.
 
     Independent oracle from the pricing inputs chosen here: citizen rule,
-    300 NTD/hour, 40 subsidy hours, 8 service hours/day. Only the deposit
-    stage (12,000) is received, below the original 26,400 total and unequal to the original 14,400 self-pay. After
+    300 NTD/hour, 40 subsidy hours, 4 subsidized hours/day, 8 service
+    hours/day. Only the deposit stage (12,000) is received, below the
+    original 26,400 total and unequal to the original 14,400 self-pay. After
     shortening to 6 days the salary total is 48*300=14,400, the subsidy is
-    40*300=12,000, and the formal self-pay is 2,400, so the general refund
-    must be 12,000-2,400=9,600 once scheme 1 is confirmed at completion.
+    min(40, 6*4)*300=7,200, and the formal self-pay is 7,200, so the general
+    refund must be 12,000-7,200=4,800 once scheme 1 is confirmed at
+    completion.
     The subsidy is never client cash.
     """
     from decimal import Decimal
@@ -904,7 +906,7 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     after = workspace.query(_CASE_NO)
     stages = [item for item in after.client_items if item.payment_stage in {'deposit', 'first', 'second'}]
     assert sum(item.expected_ntd for item in stages) == 14400
-    assert after.subsidy_ntd == 12000
+    assert after.subsidy_ntd == 7200
     salary_total = sum(item.expected_ntd for item in after.staff_items
                        if item.direction == 'payable' and item.summary_included)
     assert 0 < after.subsidy_ntd < salary_total == 14400
@@ -922,7 +924,7 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     assert cash_snapshot(connection) == cash_before
     if not deposit_reconciled:
         assert before_plan.reconciled_subsidy_evidence.customer_received == 0
-        assert before_plan.subsidy_ntd == 12000
+        assert before_plan.subsidy_ntd == 7200
         assert not before_plan.subsidy_plan.events
         with connection.cursor() as cursor:
             cursor.execute('SELECT status,actual_end_date FROM orders WHERE case_no=%s', (_CASE_NO,))
@@ -937,7 +939,7 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
         assert not plan.payables
     else:
         assert {(item.recipient, item.amount_ntd) for item in plan.payables} == {
-            ('staff:client', 2400), ('staff:subsidy', 12000)}
+            ('staff:client', 7200), ('staff:subsidy', 7200)}
         with connection.cursor() as cursor:
             cursor.execute('SELECT funding_kind,amount_ntd FROM staff_obligation_installments '
                            'WHERE obligation_identity=%s', (plan.payables[0].identity,))
@@ -965,11 +967,11 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
         cursor.execute('SELECT funding_kind,amount_ntd FROM staff_obligation_installments '
                        'WHERE obligation_identity=%s', (staff_item.identity,))
         assert {(row['funding_kind'], int(row['amount_ntd'])) for row in cursor.fetchall()} == {
-            ('client', 2400), ('subsidy', 12000)}
+            ('client', 7200), ('subsidy', 7200)}
 
     confirmed_refunds = [item for item in confirmed.client_items if item.obligation_type == 'refund']
     assert [(item.expected_ntd, item.actual_ntd, item.remaining_ntd) for item in confirmed_refunds] == [
-        (9600, 0, 9600)
+        (4800, 0, 4800)
     ], 'Confirmed scheme 1 must not wait for staff payouts to establish the client refund.'
     assert str(confirmed_refunds[0].due_date) == '2026-11-15'
     assert [(item.identity, item.expected_ntd, item.actual_ntd)
@@ -985,12 +987,12 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     before_payout = cash_snapshot(connection)
     with pytest.raises(StaffPayoutReconciliationError, match='staff_payout_difference_mode_invalid'):
         with MySqlUnitOfWork(connection):
-            supplement.execute(_CASE_NO, 'taishin', 'staff_salary', staff_item.identity, 12000, '2026-12-15',
+            supplement.execute(_CASE_NO, 'taishin', 'staff_salary', staff_item.identity, 7200, '2026-12-15',
                 '完整付清台新分段不是少付', 'split-deposit-invalid-partial', 'synthetic-accounting', 'partial')
     assert cash_snapshot(connection) == before_payout
     for bank, amount, when, key, mode in (
-        ('taishin', 12000, '2026-12-15', 'split-deposit-staff-subsidy', 'exact'),
-        ('sinopac', 2400, '2026-11-15', 'split-deposit-staff-client', 'exact'),
+        ('taishin', 7200, '2026-12-15', 'split-deposit-staff-subsidy', 'exact'),
+        ('sinopac', 7200, '2026-11-15', 'split-deposit-staff-client', 'exact'),
     ):
         with MySqlUnitOfWork(connection) as unit:
             supplement.execute(_CASE_NO, bank, 'staff_salary', staff_item.identity, amount, when,
@@ -1003,19 +1005,19 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     assert (staff_item.actual_ntd, staff_item.remaining_ntd) == (14400, 0)
     refunds = [item for item in settled_staff.client_items if item.obligation_type == 'refund']
     refund_total = sum(item.expected_ntd for item in refunds)
-    assert refund_total == 9600, (
-        f'expected general refund 9600 (verified client cash 12000 - formal self-pay 2400), '
+    assert refund_total == 4800, (
+        f'expected general refund 4800 (verified client cash 12000 - formal self-pay 7200), '
         f'actual {refund_total} from {[(item.expected_ntd, item.actual_ntd, item.remaining_ntd) for item in refunds]}')
     assert str(refunds[0].due_date) == '2026-11-15'
 
     with MySqlUnitOfWork(connection) as unit:
-        supplement.execute(_CASE_NO, 'sinopac', 'client_refund', refunds[0].identity, 9600,
+        supplement.execute(_CASE_NO, 'sinopac', 'client_refund', refunds[0].identity, 4800,
             '2026-11-15', '合成原出款', 'split-deposit-general-refund', 'synthetic-accounting')
         unit.commit()
 
     settled = workspace.query(_CASE_NO)
     refund = next(item for item in settled.client_items if item.obligation_type == 'refund')
-    assert (refund.actual_ntd, refund.remaining_ntd) == (9600, 0)
+    assert (refund.actual_ntd, refund.remaining_ntd) == (4800, 0)
     after_cash = cash_snapshot(connection)
     assert all(row in after_cash[table] for table, rows in cash_before.items() for row in rows)
     with connection.cursor() as cursor:

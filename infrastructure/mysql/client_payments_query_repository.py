@@ -107,7 +107,7 @@ def _query_current_case_payment_terms(
 def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end_date: date | None) -> ClientCasePaymentTerms:
     from domains.client_finance.pricing_policy import calculate_case_total_amount
     from domains.client_finance.subsidy_coverage import (
-        HistoricalAggregateVolume, default_subsidy_hour_cap, is_full_subsidy_case,
+        HistoricalAggregateVolume, is_full_subsidy_case,
         normalize_subsidy_policy_identity,
     )
     from domains.orders.floor_fee import historical_pricing_floor_fee
@@ -144,8 +144,9 @@ def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end
         identity = None
         pending.append('historical_client_identity_missing')
     legacy = pricing is None and order.get('pricing_policy_id') is None and identity is not None
-    if legacy:
-        limit = default_subsidy_hour_cap(identity)
+    legacy_pricing = load_legacy_case_pricing(cursor, case_no, identity) if legacy else None
+    if legacy_pricing is not None:
+        limit = legacy_pricing.subsidy_hours
     if hours is None:
         pending.append('historical_service_hours_missing')
     if limit is None:
@@ -180,10 +181,9 @@ def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end
         pending.append('historical_client_bank_reconciliation_required')
     funding = None
     if pricing is not None and hours is not None and floor is not None and identity is not None:
-        total = calculate_case_total_amount(pricing, ((hours, False),), floor)
+        total = calculate_case_total_amount(pricing, ((hours, False),), floor, apply_daily_cap=False)
         funding = ClientCaseFunding(case_no, identity, hours, pricing.subsidy_hours, total)
     elif legacy and eligibility is True and hours is not None and floor is not None and identity is not None:
-        legacy_pricing = load_legacy_case_pricing(cursor, case_no, identity)
         if adopted_volume is not None:
             floor = historical_pricing_floor_fee(
                 str(order["status"]), int(order["floor_fee"]) if order.get("floor_fee") is not None else None,
