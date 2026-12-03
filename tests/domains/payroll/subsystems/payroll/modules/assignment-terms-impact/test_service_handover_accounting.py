@@ -220,6 +220,38 @@ def test_formal_generation_after_pricing_root_establishes_without_identity_colli
                for item in candidate.actions)
 
 
+def test_unpaid_root_replacement_uses_recalculated_due_date_after_cross_month_move():
+    unpaid = ExistingStaffObligationTermsFact("original", 1, 7, StaffObligationKind.SERVICE_PAY,
+        StaffObligationDirection.PAYABLE_TO_STAFF, MoneyNTD(5800), MoneyNTD(5800),
+        MoneyNTD(0), False, date(2027, 12, 15))
+    facts = PayrollTermsSourceFacts("HANDOVER", 3,
+        (SourceAssignmentPayrollTerms(1, 7, "frozen-rate", PayrollPolicyKind.CITIZEN),),
+        (unpaid,), date(2028, 1, 15))
+    dates = (date(2027, 11, 30), date(2027, 12, 1))
+    generation = SchedulingGenerationCandidate("HANDOVER", 2, 1, 2, (1,), (
+        AssignmentCandidate("HANDOVER:g2:a1", 1, 7, 1, dates[0], dates[-1], dates, 16),), ())
+
+    candidate = build_payroll_handover_impact(facts, generation, TERMS, "cross-month-492")
+
+    closed, created = candidate.actions
+    assert closed.action is PayrollTermsActionKind.CLOSE_UNPAID
+    assert closed.obligation_identity == "original"
+    assert created.action is PayrollTermsActionKind.ESTABLISH
+    assert created.due_date == date(2028, 1, 15)
+    resent = build_payroll_handover_impact(facts, generation, TERMS, "cross-month-492")
+    assert resent.actions == candidate.actions
+
+
+def test_paid_root_keeps_original_due_date_when_candidate_date_moves():
+    facts = replace(source(2000), staff_payment_due_date=date(2028, 1, 15))
+
+    candidate = build_payroll_handover_impact(facts, scheduling(), TERMS, "paid-cross-month-492")
+
+    assert all(action.action is not PayrollTermsActionKind.ESTABLISH for action in candidate.actions)
+    assert candidate.actions[0].due_date == DUE
+    assert candidate.frozen_settlements[0].obligation_identity == "original"
+
+
 def test_formal_generation_recovers_existing_pricing_root_with_reserved_generation_identity():
     legacy = ExistingStaffObligationTermsFact(_identity("service"), 1, 7,
         StaffObligationKind.SERVICE_PAY, StaffObligationDirection.PAYABLE_TO_STAFF,

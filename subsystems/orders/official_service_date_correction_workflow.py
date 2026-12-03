@@ -489,8 +489,11 @@ def _attribution_preview(facts, terms, payable_versions, change, manual_amounts=
     manual_split = any(item.kind != "unsplit" and item.staff_id not in tiered_staff for item in funding.sources)
     review_staff = tuple(sorted(affected)) if funding.pending_event_id is not None or manual_split else ()
     review_roots = tuple(sorted({item.identity for item in funding.sources})) if review_staff else ()
+    payroll_facts = _payroll_facts_with_recalculated_due_date(
+        terms.payroll, max(official_days), max(resulting_dates),
+    )
     payroll = build_payroll_handover_impact(
-        terms.payroll, scheduling, terms.order.terms,
+        payroll_facts, scheduling, terms.order.terms,
         f"service-attribution:{facts.case_no}:{facts.scheduling_version + 1}",
         funding_staff=frozenset(review_staff),
     )
@@ -518,6 +521,35 @@ def _attribution_preview(facts, terms, payable_versions, change, manual_amounts=
     })
     return ServiceAttributionPreview(facts, scheduling, payroll, fingerprint, change.evidence.strip(),
                                      manual_amounts, funding_rows, review_staff, review_roots)
+
+
+def _payroll_facts_with_recalculated_due_date(payroll_facts, old_service_end, new_service_end):
+    """Shift the formal expected payment date by its proven funding offset.
+
+    The existing formal due date already encodes whether this case pays one
+    or two months after the service-end month. A schedule correction that
+    moves the service-end month keeps that offset; without a proven formal
+    reference date the facts stay unchanged instead of guessing.
+    """
+    current = getattr(payroll_facts, "staff_payment_due_date", None)
+    reference = current
+    if reference is None:
+        candidates = {
+            item.due_date for item in getattr(payroll_facts, "existing_obligations", ())
+            if getattr(item.obligation_kind, "value", item.obligation_kind) == "service_pay"
+            and not item.payout_history_exists and item.due_date is not None
+        }
+        reference = candidates.pop() if len(candidates) == 1 else None
+    if reference is None or reference.day != 15:
+        return payroll_facts
+    offset = (reference.year - old_service_end.year) * 12 + reference.month - old_service_end.month
+    if offset not in (1, 2):
+        return payroll_facts
+    month_index = new_service_end.month - 1 + offset
+    recalculated = date(new_service_end.year + month_index // 12, month_index % 12 + 1, 15)
+    if recalculated == current:
+        return payroll_facts
+    return replace(payroll_facts, staff_payment_due_date=recalculated)
 
 
 def _funding_preview(funding, payroll, affected_staff, last_day, pending):
