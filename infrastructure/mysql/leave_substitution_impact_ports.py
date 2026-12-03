@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
 from dataclasses import replace
-from shared_kernel.fingerprints import fingerprint_payload
+from typing import Any
 
+from domains.orders.lifecycle import OrderLifecycleStatus
 from infrastructure.mysql.client_finance_terms_writer import (
     persist_client_finance_terms_impact,
 )
@@ -16,11 +16,15 @@ from infrastructure.mysql.order_lifecycle_impact_writer import (
 from infrastructure.mysql.payroll_terms_writer import (
     persist_payroll_terms_impact,
 )
+from infrastructure.mysql.scheduling_replacement_writer import load_effective_service_date_bounds
 from shared_kernel.clock import BusinessClock
+from shared_kernel.errors import ErrorCategory, TypedError
+from shared_kernel.fingerprints import fingerprint_payload
 from subsystems.orders.terms_workflow import (
     ClientFinanceImpactPersistenceCommand,
     LifecycleImpactPersistenceCommand,
     PayrollImpactPersistenceCommand,
+    SchedulingReplacementResult,
 )
 from subsystems.scheduling.assignment_plan_impacts import (
     AssignmentPlanDomainImpact,
@@ -29,6 +33,8 @@ from subsystems.scheduling.assignment_plan_impacts import (
     build_orders_assignment_impact,
     build_payroll_assignment_impact,
 )
+from subsystems.scheduling.assignment_plan_workflow import AssignmentPlanPersistenceContext
+from subsystems.scheduling.leave_substitution_workflow import LeaveSubstitutionWorkflowError
 
 
 class MySqlClientFinanceLeaveImpactPort:
@@ -89,6 +95,10 @@ class MySqlOrdersLeaveImpactPort:
         self._clock = clock
 
     def preview_leave_substitution(self, facts, scheduling, client_finance):
+        if facts.lifecycle.current_status in {
+            OrderLifecycleStatus.CANCELLED, OrderLifecycleStatus.ESTABLISHED_UNSERVED,
+        }:
+            raise ValueError("leave_substitution_order_cancelled")
         start = min(day for assignment in scheduling.assignments for day in assignment.service_dates)
         impact = build_orders_assignment_impact(
             replace(facts, lifecycle=replace(facts.lifecycle,actual_start_date=start)),
@@ -99,8 +109,12 @@ class MySqlOrdersLeaveImpactPort:
         return replace(impact, payload=replace(impact.payload,actual_start_date=start),
             fingerprint=fingerprint_payload({'impact':impact.fingerprint.value,'actual_start_date':str(start)}))
 
-    def persist_leave_substitution(self, candidate, context, scheduling_result):
-        del scheduling_result
+    def persist_leave_substitution(
+        self, candidate: object, context: AssignmentPlanPersistenceContext,
+        scheduling_result: object,
+    ) -> None:
+        if not isinstance(scheduling_result, SchedulingReplacementResult):
+            raise TypeError("leave/substitution scheduling result is invalid")
         impact = _domain_impact(candidate)
         payload = _orders_payload(impact)
         command = LifecycleImpactPersistenceCommand(
@@ -117,8 +131,28 @@ class MySqlOrdersLeaveImpactPort:
             actual_start_date=payload.actual_start_date,
         )
         with self._connection.cursor() as cursor:
+            first_day, last_day = load_effective_service_date_bounds(
+                cursor, payload.lifecycle.case_no, scheduling_result.generation_id,
+            )
+            if first_day is None or (first_day, last_day) != (
+                command.actual_start_date, payload.lifecycle.actual_end_date,
+            ):
+                raise LeaveSubstitutionWorkflowError(TypedError(
+                    ErrorCategory.CONFLICT, "leave_substitution_schedule_projection_conflict",
+                    "正式排班日期與預覽不一致，請重新讀取班表後再預覽。",
+                    context.correlation_id,
+                ))
             persist_order_lifecycle_impact(cursor, command)
-            persist_order_lifecycle_projection(cursor, command)
+            try:
+                persist_order_lifecycle_projection(cursor, command)
+            except RuntimeError as error:
+                if str(error) != "order_version_conflict":
+                    raise
+                raise LeaveSubstitutionWorkflowError(TypedError(
+                    ErrorCategory.CONFLICT, "stale_version",
+                    "訂單版本已變更，請重新讀取案件後再預覽。",
+                    context.correlation_id,
+                )) from error
 
 
 def _domain_impact(candidate):

@@ -1,25 +1,32 @@
-# 帳務與正式排班一致性：#492 後續工單
+# 帳務瘦身：#492 後續工單（#498）
 
-來源：[PR #492](https://github.com/chrishzc/Labor_union/pull/492)，稽核固定版 `dfba1ea5fba9391481804fb62bb2a2515639ae97`。已交付的跨月付款日、月薪分期及方案一修正保留，相關提交 `d69b724`、`2e04f63`、`df0586c`。本工單起點 `eaa716e`，不以稽核草稿為基底，也不要求合併 #492。
+此工單接續 #492 未完成項目，不需先合併 #492。保留已交付的跨月期日、薪資分期與原核銷證據。各階段先驗證再往下；這份文件描述目標，不代表正式規格或實作已改。
 
-各階段按順序驗證，前一階段未通過不進下一階段。Client Finance 與 Payroll 保留各自公式；共用的是正式班表事實、觸發與交易協調。不複製計價，不改已核銷、已實付、已鎖定或人工更正的帳。只用隔離測資或已獲授權的去識別證據，不查寫正式 DB、不新增 schema/index。正式規格遵守 15 §1，由 owner 維護，不在多處抄寫。
+## 決策邊界
 
-## Phase 1：修現有漂移與回歸
+- 標準案：案件未核銷、未實付、未人工拆帳或改額，也無既有假日凍結時，自動重算。共用的是決策與觸發；Client Finance 和 Payroll 仍各算自己的金額。
+- 已介入：部分付款也算，不因沖正後目前餘額為零就當作無紀錄。保存排班／方案本身，保留原應收、應付、分期、已核銷／已實付和原期日，不追加自動調整；回傳具體提示，請會計從既有應收／應付入口手動確認差額。
+- 讀取：LIFF、月報、資金需求沿用正式應收／應付及分期，不從排班重算帳。未核銷的銀行明細不是已付款；財務規則不改成讓模糊配對通過。
+- 不改資料庫結構，不讀寫正式資料，不合併或部署。正式規格以 15 §1 為準，實作與其擁有文件一起更新；不提前把草稿當現行。
 
-1. **替換服務日**：追 `official_service_date_correction_workflow.py` 的 `effective_flags`、`scheduling_replacement_writer.py` 的寫入，以及 `terms_impact.py` 的 `enabled_dates`。用同一權威事實判定變更後適用假日，不把舊日期旗標平移。以平日→啟用假日、啟用假日→平日、未啟用假日作正反例，確認正式班表、客戶應收與月嫂應付一致；歷史雙倍規則及雙邊付款凍結不回歸。
-2. **我的薪資 LIFF**：在 `staff_payout_self_service_query_repository.py` 對齊彙總與交易明細的 `staff-handover:` 排除。驗有效交易按人員、付款月份與分期歸屬，明細加總與彙總一致；同時保留歷史實付、沖正及正常交易。不把 `staff_obligation_funding_not_held` 的清冊出款限制變成實付歷史的可見限制。
-3. **兩支回歸**：`test_date_without_formal_assignment_is_not_projected_as_service_started` 修正 `_service_started` 呼叫缺少 status，仍斷言只有日期不等於服務開始。對 `test_formal_assignment_preserves_only_current_unpaid_override` 查明撤銷未付 override 後出現 `waiting_lock_conversion.deposit_required` 的候選狀態來源；維持 AssignmentPlanWorkflow 阻擋寫入，補驗有正式指派的正向情境。不得只改測試預期值。
+## Phase 1｜止血與回歸
 
-## Phase 2：三入口共用正式班表入帳重算
+1. **服務日替換**：由現有正式排班有效假日來源判斷新日期，不平移舊 `is_double_pay`。在標準案驗平日→啟用假日、啟用假日→平日、未啟用假日，正式班表、客戶應收與月嫂應付一致。已有收付或人工介入的案件另驗班表正確、兩邊原帳都不動，且有提醒。現況 `persist_attribution` 寫班表與 Payroll，沒有呼叫 Client Finance；不接受只改旗標而讓客戶應收漂移。
+2. **LIFF**：彙總／明細共用 `staff-handover:` 排除條件，保留歷史已實付和沖正；不得把清冊出款暫停條件用來隱藏實付。#498 既有實作已對齊。
+3. **原兩支回歸**：`test_date_without_formal_assignment_is_not_projected_as_service_started` 補 `status`，維持無正式指派不投影服務中；`test_formal_assignment_preserves_only_current_unpaid_override` 驗訂金不足時投影洽談中且阻擋寫入。#498 既有實作在與 `09a6007` 對齊後，和 LIFF 合計 71 項測試通過。
 
-接合 `assignment_plan_workflow.py`、`terms_workflow.py`、`order_actual_start_repository.py::synchronize_accounting_after_actual_start`。使用同一契約讀取正式生效事實、安排既有 Client Finance/Payroll 重算順序並回傳結果。保留不同命令必要的 source/command family、失敗與重試語意。用相同已生效班表、費率、假日與部分核銷對照三正式入口的可觀察結果；驗已收付凍結、人工更正、草稿/失敗零異動及同一交易回滾。
+## Phase 2｜方案三與永豐足額核銷
 
-## Phase 3：接管舊 funding-review
+- 核對既有 `subsidy-plan/preview` / `subsidy-plan` 的 `direct` 表單、型別與 writer。一般市民、補助市民皆可設定；政府直發給客戶或月嫂不立工會補助應收、應付或退款，只保留工會經手的正常款項。既有方案一、二用各自原流程。
+- 在原永豐入口驗證已達唯一、足額、其餘資格均通過的實際銀行出／入款，不得只因尚未設定補助方案而阻擋；保留對象、用途、款額、日期、沖正、冪等與多人候選的既有限制。
+- 已核銷後才補設或切換方案，只保存方案與差額提醒，不自動補建、回溯重算或重拆原帳。驗核銷先後兩種順序、方案三負向出款／應收斷言、與任何原交易及分期無異動。
 
-1. 先核對事件、資料讀寫和 UI/API 調用。從測試資料／可授權證據確認現有未結案情境與安全收尾策略。不能證明無未結案資料或已提供可行接續時，不下線。
-2. 讓已確認的分期與金額和正式班表在同一 Apply 交易中提交，讓預覽維持唯讀。不得新增 `review_staff` 或 `staff_obligation_funding_not_held` 過渡狀態、不得留下半筆帳。接管成功、舊待核案件可結案且呼叫完成遷移後，再清理原 routes、掛載和前端死碼。
-3. 同步更新 03 §3.2、27 §6.3.1 以及 historical-service-accounting 架構頁，依證據更新其他 owner 連結。03 §3.5.1 人工應付金額保護不刪不弱化。
+## Phase 3｜共用凍結判斷與退役 funding-review
+
+1. 正式排班的三個入口（`AssignmentPlanWorkflow`、`OrderTermsWorkflow` 與確認實際開工日）採同一凍結規則。有效新班表在既有外層交易內提交：標準案同時重算，不更動同日替換的原客戶到期日；已介入只存正式排班並回傳「此案已有核銷／手動調整紀錄，帳務未自動重算，請至應收／應付頁面手動確認差額」。保留雙邊假日凍結、人工修改應付金額與既有回滾保護。
+2. 正式服務歸屬更正遇人工拆帳、已核銷時不再新增 `review_staff` 或出款暫停中間狀態。既有未結案案件須保留安全結清方式；取得必要授權並確認沒有未結案資料／相容路徑已驗證、前端沒有依賴後，才移除對應端點與死碼。不會為了移除 funding-review 拆掉同一 router 的有效入口。
+3. 更新 03 §3.2、27 §6.3.1、historical-service-accounting 架構頁與各 owner 的方案三／足額核銷條款；不刪不弱化 03 §3.5.1 人工改額保護。
 
 ## 交付
 
-每一階段附固定 SHA、受影響檔、共用契約、實跑正反例、CI 和未跑項。終驗逐項核對班表/應收/應付一致、LIFF 彙總/明細一致且保留實付、雙邊凍結和人工改額保護、舊待核案件可結案、實作與正式規格同步。PR 不合併、不部署。
+各階段附固定 SHA、修改檔案、保留／移除的分支及路由、正反例實跑結果、CI 和未驗項。方案一提前完工已有核銷的情況，不另開自動重拆例外；用凍結與人工差額驗收，舊有自動退款案例在改動正式規則與入口後才替換為新的正反例。

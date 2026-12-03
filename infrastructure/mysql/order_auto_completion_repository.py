@@ -170,8 +170,10 @@ class MySqlOrderAutoCompletionRepository:
     def synchronize_completion_accounting(self, request, lifecycle_event_id):
         from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
         from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_return
-        from infrastructure.mysql.payroll_installments import establish_confirmed_subsidy_installments
-        from infrastructure.mysql.subsidy_confirmation_repository import preview_manual_subsidy_plan
+        from infrastructure.mysql.subsidy_confirmation_repository import (
+            persist_previewed_staff_installments,
+            preview_manual_subsidy_plan,
+        )
         from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
         from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
         with self._connection.cursor() as cursor:
@@ -203,11 +205,8 @@ class MySqlOrderAutoCompletionRepository:
                 preview = preview_manual_subsidy_plan(
                     self._connection, request.case_no, 'split', plan.version, for_update=True,
                 )
-                if not preview.blocker and preview.installments:
-                    establish_confirmed_subsidy_installments(
-                        cursor, preview.staff_identity, preview.installments,
-                        replace_unpaid_client_only=preview.replace_unpaid_client_only,
-                    )
+                if not preview.blocker:
+                    persist_previewed_staff_installments(cursor, preview)
             else:
                 synchronize_terminal_subsidy_return(
                     cursor, request.case_no, actor=request.actor, key=request.idempotency_key,

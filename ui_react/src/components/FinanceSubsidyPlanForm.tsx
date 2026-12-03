@@ -3,11 +3,12 @@ import {financeAccountingClient,type CaseSubsidyPlan,type SubsidyPlanCommand,typ
 import {ApiHttpError} from '../api/shared/typed_errors';
 import {useUnsavedDraft} from './UnsavedChanges';
 import {accountingReason, fullSubsidyPlanLabels, fullSubsidyDirectTarget} from './case_accounting_presentation';
-export const subsidyPlanLabels={split:'客戶與政府分別入款',advance:'客戶先墊後退',direct:'政府直接付客戶'};
-export const subsidyPlanTargets={split:'補助轉交月嫂，已包含在案件總額內',advance:'補助退還先墊款的客戶',direct:'政府直接付客戶，工會無補助退款應付'};
+export const subsidyPlanLabels={split:'客戶與政府分別入款',advance:'客戶先墊後退',direct:'政府直接發放補助'};
+export const subsidyPlanTargets={split:'補助轉交月嫂，已包含在案件總額內',advance:'補助退還先墊款的客戶',direct:'政府直接發放補助（一般市民付客戶／補助市民付月嫂，不建立工會補助應收應付）'};
 const blockingPlanReasons = new Set([
  'full_subsidy_advance_not_allowed', 'full_subsidy_scheme_source_conflict',
  'full_subsidy_direct_not_ready', 'direct_arrangement_confirmation_required',
+ 'direct_arrangement_subsidy_cash_conflict',
 ]);
 export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[],subsidyAmount,arrangement,canConfirmDirect=false,fullSubsidy=false}:{
  caseNo:string;source:CaseSubsidyPlan;onSaved:(source:CaseSubsidyPlan|CaseArrangement)=>void;onBack:()=>void;bankMemos?:CaseBankMemo[];
@@ -16,7 +17,7 @@ export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[
  const[plan,setPlan]=useState(source),[choice,setChoice]=useState<SubsidyPlanCommand['scheme']|''>(source.events.at(-1)?.scheme??''),[busy,setBusy]=useState(false),[unknown,setUnknown]=useState(false),[error,setError]=useState('');
  const original=useRef<{command:SubsidyPlanCommand;key:string}|null>(null);
  const baseline=plan.events.at(-1)?.scheme??'';
- const options: readonly SubsidyPlanCommand['scheme'][] = fullSubsidy ? ['split', 'direct'] : ['split', 'advance'];
+ const options: readonly SubsidyPlanCommand['scheme'][] = fullSubsidy ? ['split', 'direct'] : ['split', 'advance', 'direct'];
  const validChoice = choice !== '' && options.includes(choice);
 
  const[preview,setPreview]=useState<SubsidyPlanPreview|null>(null),[checking,setChecking]=useState(false);
@@ -43,9 +44,6 @@ export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[
    {error&&<p role="alert">{error}</p>}
    <div className="finance-row-actions"><button type="button" disabled={busy||unknown} className="finance-btn-secondary" onClick={onBack}>返回案件</button><button className="finance-btn-primary" disabled={busy||unknown||checking||!preview||selectionBlocked||!validChoice||choice===baseline}>{busy?'正在保存…':'儲存方案'}</button>{error&&!unknown&&<button type="button" disabled={busy} onClick={()=>void reload()}>重新讀取方案</button>}{unknown&&<button type="button" disabled={busy} onClick={()=>{const pending=original.current;if(pending)void execute(pending.command,pending.key);}}>確認原操作結果</button>}</div>
   </form>
-  {!fullSubsidy && arrangement && (canConfirmDirect
-    ? <FinanceDirectArrangement caseNo={caseNo} action="confirm_direct" version={arrangement.version} onSaved={onSaved} />
-    : <p>政府直接退給客戶需先確認本案實收及同案補助金流。</p>)}
   </>}
   {arrangement?.events.at(-1)?.action === 'confirm_direct' && <button type="button" className="finance-btn-secondary" onClick={onBack}>返回案件</button>}
  </section>;

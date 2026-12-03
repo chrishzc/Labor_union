@@ -456,7 +456,7 @@ def test_historical_direct_arrangement_preserves_money_and_original_bank_candida
     original = workspace.query(case.case_no)
     assert (original.scheme_case_total_ntd, original.customer_paid_ntd, original.subsidy_ntd) == (72000, 24000, 12000)
     assert not original.can_confirm_direct
-    with pytest.raises(ArrangementNotReady, match='direct_arrangement_confirmation_required'):
+    with pytest.raises(AccountingConflict, match='subsidy_plan_preview_changed'):
         workspace.save_subsidy_plan(case.case_no, 'direct', 0, case.case_no + '-plan', 'synthetic')
     command = (case.case_no, 'confirm_direct', '確認政府直接退客戶', 0, case.case_no + '-direct', 'synthetic')
     with pytest.raises(ArrangementNotReady, match='direct_arrangement_not_ready'):
