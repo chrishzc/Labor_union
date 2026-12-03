@@ -38,6 +38,112 @@ _POLICY_IDENTITY_BY_SOURCE_IDENTITY = {
 
 
 @dataclass(frozen=True, slots=True)
+class DailyScheduleVolume:
+    """Explicit per-day service hours with double-pay flags."""
+
+    days: tuple[tuple[Decimal, bool], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AgreedVolume:
+    """Unscheduled contract estimate defined by agreed days and daily hours."""
+
+    service_days: int
+    daily_hours: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalAggregateVolume:
+    """Historical total service hours without per-day schedule; never daily-capped."""
+
+    total_hours: Decimal
+
+
+ServiceVolumeBasis = DailyScheduleVolume | AgreedVolume | HistoricalAggregateVolume
+
+
+@dataclass(frozen=True, slots=True)
+class SubsidyAllocationSegment:
+    hours: Decimal
+    covered_hours: Decimal
+    excess_hours: Decimal
+    double_pay: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SubsidyAllocationResult:
+    segments: tuple[SubsidyAllocationSegment, ...]
+    covered_hours: Decimal
+    excess_hours: Decimal
+    consumed_after: Decimal
+
+
+def allocate_subsidy_hours(
+    volume: ServiceVolumeBasis,
+    *,
+    subsidy_limit: Decimal,
+    daily_subsidy_limit: Decimal | None = None,
+    consumed: Decimal = _ZERO,
+) -> SubsidyAllocationResult:
+    """Split service hours into covered vs. excess using one canonical rule."""
+    limit = Decimal(str(subsidy_limit))
+    current_consumed = Decimal(str(consumed))
+    if not limit.is_finite() or limit < _ZERO or not current_consumed.is_finite() or current_consumed < _ZERO:
+        raise ValueError("pricing_subsidy_hours_invalid")
+
+    if isinstance(volume, HistoricalAggregateVolume):
+        hours = Decimal(str(volume.total_hours))
+        if not hours.is_finite() or hours < _ZERO:
+            raise ValueError("pricing_service_hours_invalid")
+        covered = min(hours, max(_ZERO, limit - current_consumed))
+        excess = hours - covered
+        return SubsidyAllocationResult(
+            segments=(SubsidyAllocationSegment(hours, covered, excess, False),),
+            covered_hours=covered,
+            excess_hours=excess,
+            consumed_after=current_consumed + covered,
+        )
+
+    if isinstance(volume, AgreedVolume):
+        if type(volume.service_days) is not int or volume.service_days < 0:
+            raise ValueError("pricing_service_days_invalid")
+        daily_hours = Decimal(str(volume.daily_hours))
+        if not daily_hours.is_finite() or daily_hours < _ZERO:
+            raise ValueError("pricing_service_hours_invalid")
+        day_entries = tuple((daily_hours, False) for _ in range(volume.service_days))
+    elif isinstance(volume, DailyScheduleVolume):
+        day_entries = volume.days
+    else:
+        raise TypeError("unsupported service volume basis")
+
+    daily_cap = None if daily_subsidy_limit is None else Decimal(str(daily_subsidy_limit))
+    if daily_cap is not None and (not daily_cap.is_finite() or daily_cap < _ZERO):
+        raise ValueError("pricing_daily_subsidy_hours_invalid")
+
+    segments: list[SubsidyAllocationSegment] = []
+    total_covered = _ZERO
+    total_excess = _ZERO
+    for raw_hours, double_pay in day_entries:
+        hours = Decimal(str(raw_hours))
+        if not hours.is_finite() or hours < _ZERO:
+            raise ValueError("pricing_service_hours_invalid")
+        cap = hours if daily_cap is None else daily_cap
+        covered = min(hours, cap, max(_ZERO, limit - current_consumed))
+        excess = hours - covered
+        segments.append(SubsidyAllocationSegment(hours, covered, excess, double_pay))
+        total_covered += covered
+        total_excess += excess
+        current_consumed += covered
+
+    return SubsidyAllocationResult(
+        segments=tuple(segments),
+        covered_hours=total_covered,
+        excess_hours=total_excess,
+        consumed_after=current_consumed,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class SubsidyCoverage:
     """Coverage result; eligibility never itself states a client amount."""
 
@@ -129,7 +235,14 @@ def is_full_subsidy_case(identity_status: str | None, service_hours: Decimal | N
 
 
 __all__ = [
+    "AgreedVolume",
+    "DailyScheduleVolume",
+    "HistoricalAggregateVolume",
+    "ServiceVolumeBasis",
+    "SubsidyAllocationResult",
+    "SubsidyAllocationSegment",
     "SubsidyCoverage",
+    "allocate_subsidy_hours",
     "default_daily_subsidy_hour_cap",
     "default_subsidy_hour_cap",
     "derive_subsidy_coverage",

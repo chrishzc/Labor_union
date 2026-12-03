@@ -16,7 +16,14 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 
 from domains.case_import.order_information import project_order_information
-from domains.client_finance.subsidy_coverage import default_daily_subsidy_hour_cap, default_subsidy_hour_cap, normalize_subsidy_policy_identity
+from domains.client_finance.subsidy_coverage import (
+    AgreedVolume,
+    HistoricalAggregateVolume,
+    allocate_subsidy_hours,
+    default_daily_subsidy_hour_cap,
+    default_subsidy_hour_cap,
+    normalize_subsidy_policy_identity,
+)
 from domains.orders.lifecycle import OrderLifecycleStatus
 from infrastructure.mysql.pricing_configuration_repository import CASE_PRICING_FACTS_SQL
 
@@ -434,12 +441,19 @@ def _subsidy_terms(
         return Decimal("0"), Decimal("0")
     if service_days is not None and daily_hours is not None:
         daily_cap = default_daily_subsidy_hour_cap(eligibility) if daily_subsidy_hours is None else Decimal(str(daily_subsidy_hours))
-        effective_daily = min(daily_hours, daily_cap)
-        if effective_daily <= 0 or service_days <= 0:
+        if min(daily_hours, daily_cap) <= 0 or service_days <= 0:
             return Decimal("0"), Decimal("0")
-        subsidy_hours = min(hour_limit, service_days * effective_daily)
+        allocation = allocate_subsidy_hours(
+            AgreedVolume(int(service_days), daily_hours),
+            subsidy_limit=hour_limit,
+            daily_subsidy_limit=daily_cap,
+        )
     else:
-        subsidy_hours = min(hour_limit, total_service_hours)
+        allocation = allocate_subsidy_hours(
+            HistoricalAggregateVolume(total_service_hours),
+            subsidy_limit=hour_limit,
+        )
+    subsidy_hours = allocation.covered_hours
     if payroll_hourly_rate_ntd is None:
         raise ValueError("government_subsidy_payroll_rate_snapshot_missing")
     return subsidy_hours, Decimal(str(payroll_hourly_rate_ntd))

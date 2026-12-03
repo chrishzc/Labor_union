@@ -14,13 +14,13 @@ from zoneinfo import ZoneInfo
 from pymysql.cursors import DictCursor
 
 from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
-from domains.client_finance.subsidy_coverage import normalize_subsidy_policy_identity
+from domains.client_finance.subsidy_coverage import AgreedVolume, HistoricalAggregateVolume, normalize_subsidy_policy_identity
 from domains.orders.floor_fee import prorate_historical_floor_fee
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.orders.terms import OrderTerms
 from domains.payroll.calculation import PayrollPolicyKind, standard_hourly_rate
 from domains.payroll.historical_calculation import historical_service_salary
-from domains.payroll.tiered_rates import TieredPayrollRate
+from domains.payroll.tiered_rates import TieredPayrollRate, price_volume
 from infrastructure.mysql.case_category_query import BOUND_POLICY_IDENTITY_SQL
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from shared_kernel.money import MoneyNTD
@@ -172,6 +172,23 @@ def _legacy_rule_and_cap(identity_status: str) -> tuple[IdentityRule, Decimal]:
     return resolved
 
 
+def load_legacy_case_pricing(
+    cursor: DictCursor, case_no: str, identity: str, *, lock: bool = False,
+) -> CasePricingTerms | None:
+    """Read the legacy identity rule and case's original client rate."""
+    rule, cap = _legacy_rule_and_cap(identity)
+    cursor.execute(
+        "SELECT client_hourly_rate_ntd FROM client_payment_terms WHERE case_no=%s"
+        + (" FOR UPDATE" if lock else ""), (case_no,),
+    )
+    original = cursor.fetchone()
+    if not original or not original["client_hourly_rate_ntd"]:
+        return None
+    rate = int(original["client_hourly_rate_ntd"])
+    rates = HourlyRates(rate, rate)
+    return CasePricingTerms(identity, rule, cap, rates, rates)
+
+
 def _is_twins(cursor, case_no, lock):
     from infrastructure.mysql.case_architecture_bootstrap_repository import _effective_multi_birth_count
     cursor.execute("SELECT b.survey_details,s.effective_values_json FROM beclass_records b "
@@ -265,16 +282,11 @@ def query_case_pricing_total(
             order = select_order(cursor, case_no, lock=for_update)
             pricing = load_case_pricing(cursor, order, lock=for_update)
             if pricing is None:
-                cursor.execute("SELECT client_hourly_rate_ntd FROM client_payment_terms WHERE case_no=%s" + lock,
-                               (case_no,))
-                original = cursor.fetchone()
-                if not original or not original['client_hourly_rate_ntd']:
+                pricing = load_legacy_case_pricing(
+                    cursor, case_no, str(order["client_identity_status"]), lock=for_update,
+                )
+                if pricing is None:
                     return None
-                identity = str(order['client_identity_status'])
-                rule, cap = _legacy_rule_and_cap(identity)
-                rate = int(original['client_hourly_rate_ntd'])
-                rates = HourlyRates(rate, rate)
-                pricing = CasePricingTerms(identity, rule, cap, rates, rates)
             if str(order["status"]).startswith('歷史'):
                 cursor.execute(
                     "SELECT p.total_actual_service_hours,p.total_actual_service_days,e.historical_floor_fee_ntd "
@@ -293,7 +305,7 @@ def query_case_pricing_total(
                             MoneyNTD(int(order["floor_fee"])), int(order["service_days"]),
                             int(volume["total_actual_service_days"]),
                         ).amount
-                    return calculate_case_total_amount(pricing, ((hours, False),), floor)
+                    return pricing.calculate_total_for_volume(HistoricalAggregateVolume(hours), floor)
                 cursor.execute("SELECT id FROM historical_order_adoption_receipts "
                                "WHERE case_no=%s AND outcome='adopted' LIMIT 1" + lock, (case_no,))
                 if cursor.fetchone() is None:
@@ -301,7 +313,7 @@ def query_case_pricing_total(
                 if any(order.get(key) is None for key in ('floor_fee', 'service_hours_per_day', 'service_days')):
                     return None
                 hours = Decimal(str(order['service_hours_per_day'])) * int(order['service_days'])
-                return calculate_case_total_amount(pricing, ((hours, False),), int(order['floor_fee']))
+                return pricing.calculate_total_for_volume(HistoricalAggregateVolume(hours), int(order['floor_fee']))
             service_days = order.get('service_days')
             shortening = find_service_shortening_pricing_basis(cursor, order, lock=for_update)
             frozen = load_frozen_holiday_case_total(cursor, case_no, shortening=shortening)
@@ -314,8 +326,7 @@ def query_case_pricing_total(
             days = load_client_pricing_charge_days(cursor, order, lock=for_update, allow_planned=shortening is None)
             if not days:
                 if fallback_to_agreed_estimate:
-                    hours = daily_hours * int(service_days)
-                    return calculate_case_total_amount(pricing, ((hours, False),), floor)
+                    return pricing.calculate_total_for_volume(AgreedVolume(int(service_days), daily_hours), floor)
                 return None
             if shortening is not None:
                 start, end = order.get('actual_start_date'), order.get('actual_end_date')
@@ -850,7 +861,7 @@ def _person_amounts(terms: CasePricingTerms, facts: CasePricingFacts, *,
         elif own_rate:
             salary = legacy_historical_service_salary(person, person.hours)
         else:
-            covered, excess = price_hours(((person.hours, False),), payroll_tiers(terms), consumed or Decimal(0), apply_daily_cap=False)
+            covered, excess = price_volume(HistoricalAggregateVolume(person.hours), payroll_tiers(terms), consumed or Decimal(0))
             salary = covered + excess
         if consumed is not None:
             consumed += person.hours
@@ -1218,7 +1229,7 @@ class MySqlPricingConfigurationRepository:
                 raise ValueError("case_pricing_service_facts_required")
             hours = Decimal(str(order["service_hours_per_day"])) * days
             floor = prorate_historical_floor_fee(MoneyNTD(int(order["floor_fee"])), int(order["service_days"]), days)
-            return calculate_case_total_amount(terms, ((hours, False),), floor.amount)
+            return terms.calculate_total_for_volume(HistoricalAggregateVolume(hours), floor.amount)
 
     def case_for_query(self, case_no: str) -> CasePricingFacts | CasePricingKnownTerms:
         from infrastructure.mysql.order_terms_read_model import select_order

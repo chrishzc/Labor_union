@@ -501,4 +501,74 @@ describe('AccountingParametersDrawer component', () => {
     expect(accountingPricingClient.previewCase).not.toHaveBeenCalled();
     expect(clientRegistryClient.preview).not.toHaveBeenCalled();
   });
+
+  it('displays synthetic 40h historical total without 4h truncation and supports daily_subsidy_hours override on unscheduled estimate', async () => {
+    const historicalCitizen: CasePricing = {
+      case_no: 'SYNTH-HIST-40H',
+      revision: 1,
+      source: 'policy',
+      historical: true,
+      terms: {
+        identity_name: '一般市民',
+        rule: 'citizen',
+        subsidy_hours: 40,
+        daily_subsidy_hours: 4,
+        client: { covered: 300, excess: 400 },
+        payroll: { covered: 300, excess: 400 },
+      },
+      impact: {
+        covered_hours: 40,
+        excess_hours: 0,
+        case_total_amount: 12000,
+        union_income_amount: 0,
+        client_amount: 12000,
+        staff_covered_amount: 12000,
+        staff_excess_amount: 0,
+        staff_total_amount: 12000,
+        subsidy_amount: 12000,
+        subsidy_return_amount: 12000,
+      },
+    };
+    const { unmount } = render(<AccountingParametersCard caseNo={historicalCitizen.case_no} pricing={historicalCitizen} multiBirthCount="單胞胎" onOpenEdit={vi.fn()} />);
+    expect(screen.getByText('一般市民 (40h / 每日 4h)')).toBeVisible();
+    expect(screen.getByText(/案件總額 NT\$ 12,000（估計）/)).toBeVisible();
+    expect(screen.queryByText(/NT\$ 15,600/)).not.toBeInTheDocument();
+
+    unmount();
+    const unscheduledEstimate: CasePricing = {
+      ...historicalCitizen,
+      case_no: 'SYNTH-AGREED-5X8',
+      historical: false,
+      impact: {
+        ...historicalCitizen.impact,
+        covered_hours: 20,
+        excess_hours: 20,
+        case_total_amount: 14000,
+        client_amount: 14000,
+        staff_covered_amount: 6000,
+        staff_excess_amount: 8000,
+        staff_total_amount: 14000,
+        subsidy_amount: 6000,
+        subsidy_return_amount: 6000,
+      },
+    };
+    vi.mocked(accountingPricingClient.queryCase).mockResolvedValue(unscheduledEstimate);
+    vi.mocked(accountingPricingClient.applyCase).mockResolvedValue({ revision: 2 });
+    const onClose = vi.fn();
+    render(<AccountingParametersDrawer caseNo={unscheduledEstimate.case_no} isOpen onClose={onClose} onCommitted={vi.fn()} />);
+
+    const dailyInput = await screen.findByLabelText(/每日最高補助時數上限/);
+    expect(dailyInput).toHaveValue(4);
+    fireEvent.change(dailyInput, { target: { value: '6' } });
+    fireEvent.click(screen.getByRole('button', { name: '儲存本案帳務參數並重算' }));
+
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(accountingPricingClient.applyCase).toHaveBeenCalledWith(
+      unscheduledEstimate.case_no,
+      expect.objectContaining({ daily_subsidy_hours: 6 }),
+      1,
+      '',
+      expect.any(String),
+    );
+  });
 });
