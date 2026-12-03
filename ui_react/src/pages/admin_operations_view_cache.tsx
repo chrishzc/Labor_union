@@ -163,7 +163,7 @@ class AdminOperationsViews {
       cursorHistory: [null] as (string | null)[],
       monthlyRange: null as AccountingRange | null,
     } satisfies FinanceListSelection,
-    caseList: new ViewCache<FinanceCaseListPage>(12),
+    caseList: new ViewCache<FinanceCaseListPage>(20),
     monthly: new ViewCache<MonthlyAccountingReport>(6),
     subsidy: new ViewCache<ReturnType<typeof adaptSubsidyReport> | ReturnType<typeof adaptWeeklyOperationsReport>>(8),
   };

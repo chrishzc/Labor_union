@@ -28,20 +28,23 @@ function dateStatus(row: Row, today: string) {
 export function FinanceCaseList({
   onCase,
   revision = 0,
-  initialSubTab = 'ongoing',
+  initialSubTab,
 }: {
   onCase: (caseNo: string, noticeStage?: 'deposit' | 'first' | 'second') => void;
   revision?: number;
   initialSubTab?: 'ongoing' | 'all';
 }) {
   const views = useAdminOperationsViews();
-  const [subTab, setSubTab] = useState<'ongoing' | 'all'>(() => initialSubTab ?? views.finance.selection.subTab);
-  const [input, setInput] = useState(() => views.finance.selection.query);
-  const [query, setQuery] = useState(() => views.finance.selection.query);
-  const [stage, setStage] = useState<FinanceCaseListStage | 'all'>(() => views.finance.selection.stage as FinanceCaseListStage | 'all');
-  const [timing, setTiming] = useState<'all' | 'action' | 'future'>(() => views.finance.selection.timing);
+  const savedSelection = views.finance.selection;
+  const [subTab, setSubTab] = useState<'ongoing' | 'all'>(() => initialSubTab ?? savedSelection.subTab);
+  const [input, setInput] = useState(() => savedSelection.query);
+  const [query, setQuery] = useState(() => savedSelection.query);
+  const [stage, setStage] = useState<FinanceCaseListStage | 'all'>(() => savedSelection.stage as FinanceCaseListStage | 'all');
+  const [timing, setTiming] = useState<'all' | 'action' | 'future'>(() => savedSelection.timing);
   const [request, setRequest] = useState(0);
-  const [cursorHistory, setCursorHistory] = useState<Array<string | null>>(() => [...views.finance.selection.cursorHistory]);
+  const [cursorHistory, setCursorHistory] = useState<Array<string | null>>(() => (
+    initialSubTab && initialSubTab !== savedSelection.subTab ? [null] : [...savedSelection.cursorHistory]
+  ));
   const prevRevisionRef = useRef(revision);
   const staleDescriptionId = useId();
   const today = taipeiDate();
