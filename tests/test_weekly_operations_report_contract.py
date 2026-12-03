@@ -428,17 +428,19 @@ def test_weekly_report_projects_order_cancellation_reasons_in_v5_and_excel():
     assert all(case_rows[serial][24].value is None for serial in (8, 9))
 
 
-def test_weekly_service_keeps_partial_rows_and_uses_order_completion_only():
+def test_weekly_service_keeps_partial_rows_and_uses_case_last_service_date():
     class PartialFacts(_Facts):
         def list_service_facts(self, _start_date, _end_date):
             return [
                 WeeklyServiceFact(
                     41, "115000041", "缺時數雇主", "甲月嫂", None, None,
                     None, 3, date(2026, 8, 17), date(2026, 8, 23), "服務中", "completed",
+                    case_last_service_date=date(2026, 8, 28),
                 ),
                 WeeklyServiceFact(
                     42, "115000042", "已完成雇主", "乙月嫂", date(2026, 8, 1), date(2026, 8, 31),
                     8, 2, date(2026, 8, 17), date(2026, 8, 23), "歷史訂單－服務完成", "active",
+                    case_last_service_date=date(2026, 8, 21),
                 ),
             ]
 
@@ -453,12 +455,16 @@ def test_weekly_service_keeps_partial_rows_and_uses_order_completion_only():
     assert partial.weekly_work_days == 3
     assert partial.service_hours_per_day is None
     assert partial.weekly_hours is None
+    assert partial.period_end_date == date(2026, 8, 23)
     assert partial.completed is False
+    assert partial.is_closed == ""
     assert partial.data_quality_codes == (
         "service_hours_per_day_missing",
         "service_period_missing",
     )
+    assert completed.period_end_date == date(2026, 8, 21)
     assert completed.completed is True
+    assert completed.is_closed == "結案"
     assert any(issue.code == "service_row_incomplete" and issue.row_count == 1 for issue in report.data_quality_issues)
 
 
@@ -935,3 +941,176 @@ def test_weekly_export_handles_service_row_with_missing_period_dates():
     assert worksheet.cell(row=3, column=6).value in (None, "")
     assert worksheet.cell(row=3, column=7).value in (None, "")
     assert "正式服務期間缺值" in worksheet.cell(row=3, column=3).comment.text
+
+
+def test_weekly_service_final_week_and_non_final_week_rules_with_export():
+    from subsystems.reporting.weekly_operations_report_export import export_weekly_operations_report
+
+    class MultiWeekFacts(_Facts):
+        def list_case_facts(self, _start_date, _end_date):
+            return []
+
+        def list_subsidy_facts(self, _start_date, _end_date):
+            return SubsidyFacts((), ())
+
+        def list_weekly_metrics(self, _start_date, _end_date):
+            return []
+
+        def list_service_facts(self, _start_date, _end_date):
+            return [
+                # 案件 A：最後一週提前於 12/04 結束，訂單仍為「服務中」
+                WeeklyServiceFact(
+                    101, "115000101", "提前結束雇主", "甲月嫂", date(2026, 11, 30), date(2026, 12, 4),
+                    8, 5, date(2026, 11, 30), date(2026, 12, 6), "服務中", "active",
+                    case_last_service_date=date(2026, 12, 4),
+                ),
+                # 案件 B：訂單已完成，第 1、2 週非最後一週，僅第 3 週為最後一週
+                WeeklyServiceFact(
+                    102, "115000102", "歷史完成雇主", "乙月嫂", date(2026, 11, 16), date(2026, 11, 22),
+                    9, 5, date(2026, 11, 16), date(2026, 11, 22), "訂單完成", "completed",
+                    case_last_service_date=date(2026, 12, 2),
+                ),
+                WeeklyServiceFact(
+                    103, "115000102", "歷史完成雇主", "乙月嫂", date(2026, 11, 23), date(2026, 11, 29),
+                    9, 5, date(2026, 11, 23), date(2026, 11, 29), "訂單完成", "completed",
+                    case_last_service_date=date(2026, 12, 2),
+                ),
+                WeeklyServiceFact(
+                    104, "115000102", "歷史完成雇主", "丙月嫂", date(2026, 11, 30), date(2026, 12, 2),
+                    9, 3, date(2026, 11, 30), date(2026, 12, 6), "訂單完成", "completed",
+                    case_last_service_date=date(2026, 12, 2),
+                ),
+                # 案件 C：11/30–12/06 之後仍有排班（最後一天在 12/10），本週不應判為最後一週
+                WeeklyServiceFact(
+                    105, "115000103", "跨週續服雇主", "丁月嫂", date(2026, 11, 30), date(2026, 12, 6),
+                    8, 5, date(2026, 11, 30), date(2026, 12, 6), "服務中", "active",
+                    case_last_service_date=date(2026, 12, 10),
+                ),
+            ]
+
+    report = WeeklyOperationsReportQuery(
+        MultiWeekFacts(),
+        lambda: datetime(2026, 12, 3, 12, tzinfo=TAIPEI_TIME_ZONE),
+    ).query(date(2026, 11, 16), date(2026, 12, 6))
+
+    by_id = {row.assignment_id: row for row in report.service_rows}
+    # 案件 A 最後一週提前結束，訂單仍為服務中 -> 12/04 + 結案
+    assert by_id[101].period_end_date == date(2026, 12, 4)
+    assert by_id[101].completed is True
+    assert by_id[101].is_closed == "結案"
+    # 案件 B 非最後一週即使訂單完成 -> 維持週日 + ""
+    assert by_id[102].period_end_date == date(2026, 11, 22)
+    assert by_id[102].completed is False
+    assert by_id[102].is_closed == ""
+    assert by_id[103].period_end_date == date(2026, 11, 29)
+    assert by_id[103].completed is False
+    assert by_id[103].is_closed == ""
+    # 案件 B 第 3 週（最後一週） -> 12/02 + 結案
+    assert by_id[104].period_end_date == date(2026, 12, 2)
+    assert by_id[104].completed is True
+    assert by_id[104].is_closed == "結案"
+    # 案件 C 仍有後續週排班 -> 維持週日 + ""
+    assert by_id[105].period_end_date == date(2026, 12, 6)
+    assert by_id[105].completed is False
+    assert by_id[105].is_closed == ""
+
+    workbook = load_workbook(BytesIO(export_weekly_operations_report(report)), data_only=True)
+    sheet = workbook["每周服務中說明"]
+    exported_rows = {
+        row[2]: (row[6], row[10] or "")
+        for row in sheet.iter_rows(min_row=2, values_only=True)
+        if row[2] in {"115000101", "115000103"}
+    }
+    assert exported_rows["115000101"] == ("2026/12/4", "結案")
+    assert exported_rows["115000103"] == ("2026/12/6", "")
+
+
+def test_subsidy_daily_service_hours_adapter_and_export_consistency():
+    from infrastructure.mysql.weekly_operations_report_query_adapter import _subsidy_fact
+    from subsystems.government_subsidy.reconciliation_register_query import _register_row
+    from subsystems.reporting.weekly_operations_report_export import export_weekly_operations_report
+
+    register_row = _register_row(
+        {
+            "case_no": "115000201",
+            "identity_status": "一般市民",
+            "employer_name": "王雇主",
+            "staff_name": "陳月嫂",
+            "service_hours_per_day": Decimal("9.0"),
+            "order_status": "訂單完成",
+        },
+        date(2026, 8, 1),
+        date(2026, 8, 20),
+        Decimal("40"),
+        Decimal("4.44"),
+        20,
+        Decimal("300"),
+    )
+    assert register_row["每日服務時數"] == Decimal("9.0")
+
+    base_row = {
+        "序號": 1,
+        "市府訂單號碼": "115000201",
+        "補助資格": "一般市民",
+        "服務開始": date(2026, 8, 1),
+        "服務結束": date(2026, 8, 20),
+        "補助時數": Decimal("40"),
+        "補助天數": Decimal("5"),
+        "服務天數": 20,
+        "補助款金額": 12000,
+        "單價": 300,
+        "雇主": "王雇主",
+        "服務人員": "陳月嫂",
+        "核銷月份": "2026年第三季",
+        "核銷狀態": "結案",
+    }
+    assert _subsidy_fact({**base_row, "每日服務時數": Decimal("9.0")}).notes == "9"
+    assert _subsidy_fact({**base_row, "每日服務時數": Decimal("8.50")}).notes == "8.5"
+    assert _subsidy_fact({**base_row, "每日服務時數": 10.0}).notes == "10"
+    assert _subsidy_fact({**base_row, "每日服務時數": None}).notes == ""
+
+    class SubsidyHoursFacts(_Facts):
+        def list_subsidy_facts(self, _start_date, _end_date):
+            return SubsidyFacts(
+                general=(
+                    _subsidy_fact({**base_row, "每日服務時數": Decimal("9.0")}),
+                ),
+                subsidized=(
+                    _subsidy_fact({**base_row, "序號": 2, "市府訂單號碼": "115000202", "每日服務時數": Decimal("8.50")}),
+                ),
+                indigenous=(
+                    _subsidy_fact({**base_row, "序號": 3, "市府訂單號碼": "115000203", "每日服務時數": None}),
+                ),
+            )
+
+    report = WeeklyOperationsReportQuery(
+        SubsidyHoursFacts(),
+        lambda: datetime(2026, 8, 26, 12, tzinfo=TAIPEI_TIME_ZONE),
+    ).query(date(2026, 8, 20), date(2026, 8, 26))
+
+    workbook = load_workbook(BytesIO(export_weekly_operations_report(report)), data_only=True)
+    subsidy_sheet = workbook["補助案件統計表"]
+    assert subsidy_sheet.cell(row=7, column=10).value == "每日服務時數"
+    hours_by_case = {
+        row[1]: (row[9] if row[9] is not None else "")
+        for row in subsidy_sheet.iter_rows(min_row=8, values_only=True)
+        if row[1] in {"115000201", "115000202", "115000203"}
+    }
+    assert hours_by_case == {
+        "115000201": "9",
+        "115000202": "8.5",
+        "115000203": "",
+    }
+
+
+def test_service_facts_sql_computes_untruncated_case_last_service_date():
+    from infrastructure.mysql.weekly_operations_report_query_adapter import _SERVICE_FACTS_SQL
+
+    assert "case_last_service_date" in _SERVICE_FACTS_SQL
+    assert "MAX(ss2.work_date) AS case_last_service_date" in _SERVICE_FACTS_SQL
+    assert "g2.effective_marker=1" in _SERVICE_FACTS_SQL
+    assert "ss2.effective_marker=1 AND ss2.is_work_day=1" in _SERVICE_FACTS_SQL
+    assert "a2.status NOT IN ('cancelled','replaced')" in _SERVICE_FACTS_SQL
+    assert "GROUP BY a2.case_no" in _SERVICE_FACTS_SQL
+    assert "ss2.work_date >=" not in _SERVICE_FACTS_SQL
+    assert "ss2.work_date <=" not in _SERVICE_FACTS_SQL

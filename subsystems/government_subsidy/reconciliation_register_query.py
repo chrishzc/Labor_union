@@ -598,6 +598,7 @@ def _register_row(
         "區域": source.get("employer_district"),
         "簽領": "",
         "訂單狀態": source.get("order_status") or "",
+        "每日服務時數": source.get("service_hours_per_day"),
     }
 
 
