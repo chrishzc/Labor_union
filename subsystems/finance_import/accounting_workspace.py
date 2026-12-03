@@ -12,7 +12,7 @@ from domains.finance_import.statement_archive import (
     CaseSubsidyPlan,
 )
 from domains.finance_import.statement_archive import CollectionProgress
-from subsystems.finance_import.case_list_accounting import resolve_case_collection
+from subsystems.finance_import.case_list_accounting import historical_obligations_mismatch, resolve_case_collection
 from subsystems.client_finance.case_accounting_query import (
     ClientAccountingItem, ClientAccountingTransaction, ClientCancellationAccounting, ClientCaseFunding, ClientCasePaymentTerms,
 )
@@ -274,16 +274,21 @@ class AccountingWorkspace:
                     raise AccountingConflict("subsidy_plan_command_changed")
                 result = SubsidyPlanApplyResult(case_no, expected_version + 1, self.state.subsidy_plan(case_no))
             else:
-                if scheme == "direct":
-                    raise ArrangementNotReady("direct_arrangement_confirmation_required")
                 if self.bank is not None and self.state.arrangement(case_no).direct_confirmed:
                     raise ArrangementNotReady("subsidy_direct_arrangement_active")
                 current = self.state.subsidy_plan(case_no)
                 if current.version != expected_version:
                     raise AccountingConflict("subsidy_plan_version_changed")
                 preview = self.subsidy_plan_preview(case_no, scheme, expected_version, for_update=True) if self.subsidy_plan_preview else None
+                if scheme == "direct" and preview is None:
+                    raise ArrangementNotReady("direct_arrangement_confirmation_required")
                 if preview is not None:
-                    if ((preview.payables or preview.blocker or preview_fingerprint is not None)
+                    if preview.blocker in {
+                        "full_subsidy_advance_not_allowed", "full_subsidy_scheme_source_conflict",
+                        "full_subsidy_direct_not_ready", "direct_arrangement_confirmation_required",
+                    }:
+                        raise ArrangementNotReady(preview.blocker)
+                    if ((scheme == "direct" or preview.payables or preview.blocker or preview_fingerprint is not None)
                             and preview_fingerprint != preview.fingerprint.value):
                         raise AccountingConflict('subsidy_plan_preview_changed')
                 self.state.append_subsidy_plan(case_no, expected_version + 1, scheme, actor, key)
@@ -320,7 +325,7 @@ class AccountingWorkspace:
                 raise AccountingConflict("arrangement_version_changed")
             if action == "confirm_direct":
                 fresh = self.query(case_no, for_update=True)
-                if not fresh.can_confirm_direct:
+                if fresh.full_subsidy_eligibility is True or not fresh.can_confirm_direct:
                     raise ArrangementNotReady("direct_arrangement_not_ready")
             elif not current.direct_confirmed:
                 raise ArrangementNotReady("direct_arrangement_not_confirmed")
@@ -401,7 +406,6 @@ class AccountingWorkspace:
         terms = self.payment_terms(case_no) if include_sources and self.payment_terms is not None else ClientCasePaymentTerms()
         stages = [item for item in client_items if item.payment_stage in {"deposit", "first", "second"}]
         recorded_stages = {item.payment_stage for item in stages}
-        customer_items = [item for item in client_items if item.direction == "receivable"] if terms.historical_stages else stages
         staff_due = [item for item in staff_items if item.direction == "payable" and item.summary_included]
         subsidy_detail = None
         if include_sources and self.subsidy_detail is not None:
@@ -433,38 +437,9 @@ class AccountingWorkspace:
         cancellation_settlement = (
             self.cancellation(case_no) if include_sources and self.cancellation else None
         )
-        if (
-            terms.historical_stages
-            and not full_subsidy
-            and gross_total is not None
-            and customer_items
-            and cancellation_settlement is None
-        ):
-            net_client_billed = (
-                sum(item.expected_ntd for item in customer_items)
-                - sum(
-                    item.expected_ntd
-                    for item in client_items
-                    if item.direction == "payable" and item.obligation_type == "refund"
-                )
-            )
-            if (
-                net_client_billed > gross_total
-                or (subsidy is not None and subsidy == 0 and net_client_billed != gross_total)
-                or (
-                    subsidy is not None
-                    and subsidy > 0
-                    and scheme in ("advance", "direct")
-                    and net_client_billed != gross_total
-                )
-                or (
-                    subsidy is not None
-                    and subsidy > 0
-                    and scheme == "split"
-                    and net_client_billed != max(0, gross_total - subsidy)
-                )
-            ):
-                pending_reasons.append("historical_client_obligations_total_mismatch")
+        if (terms.historical_stages and cancellation_settlement is None
+                and historical_obligations_mismatch(client_items, collection, gross_total)):
+            pending_reasons.append("historical_client_obligations_total_mismatch")
         if include_sources and saved_scheme == "split" and self.subsidy_coverage_pending_reason is not None:
             coverage_reason = self.subsidy_coverage_pending_reason(case_no)
             if coverage_reason is not None:
@@ -489,7 +464,7 @@ class AccountingWorkspace:
             collection.staff_total, collection.customer_amount, collection.fully_received, collection.subsidy, scheme, cash_flows, cash_net,
             0 if full_subsidy and not conflict else (
                 collection.staff_total - collection.subsidy if collection.staff_total is not None and collection.subsidy is not None else None),
-            arrangement, conflict, collection.direct_ready and saved_scheme in (None, "direct"),
+            arrangement, conflict, collection.direct_ready and (full_subsidy or saved_scheme in (None, "direct")),
             collection.collection_progress, plan, collection.ongoing_completed,
             scheme_pending_reason=collection.scheme_reason, scheme_evidence_identities=collection.scheme_sources,
             reconciled_subsidy_evidence=evidence if include_sources else None,

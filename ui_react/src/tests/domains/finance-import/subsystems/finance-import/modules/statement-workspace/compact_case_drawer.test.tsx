@@ -1297,6 +1297,20 @@ it('有效全額補助且尚無應付不以主檔空指派誤判，保留人工�
  expect(screen.queryByRole('button',{name:'更新帳務計算'})).not.toBeInTheDocument();
  expect(financeAccountingClient.saveSubsidyPlan).not.toHaveBeenCalled();
 });
+it('全額免自備案件僅可選方案 1 或方案 3',async()=>{
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({
+   ...facts(), scheme:'unknown', full_subsidy:true, subsidy_plan:plan, customer_amount_ntd:0,
+   customer_fully_received:true, scheme_pending_reason:'full_subsidy_scheme_required',
+ });
+ wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+ expect(await screen.findByText('待確認補助撥款方式：方案 1 或方案 3。')).toBeVisible();
+ fireEvent.click(screen.getByRole('button',{name:'設定補助退款方案'}));
+ const options=within(screen.getByRole('group',{name:'補助款歸屬'}));
+ expect(options.getAllByRole('radio')).toHaveLength(2);
+ expect(options.getByRole('radio',{name:/方案 1（補助款給月嫂）/})).toBeEnabled();
+ expect(options.getByRole('radio',{name:/方案 3（政府直撥給月嫂）/})).toBeEnabled();
+ expect(options.queryByRole('radio',{name:/客戶先墊後退/})).not.toBeInTheDocument();
+});
 it('同期多筆沿款項ID分列，保留到期日餘額與沖正',async()=>{
  const base=facts();const first=base.client_items.find(item=>item.payment_stage==='first')!;
  vi.mocked(financeAccountingClient.query).mockResolvedValue({...base,client_items:[{...first,identity:'first-a',due_date:'2026-10-10',remaining_ntd:1000},{...first,identity:'first-b',due_date:'2026-11-10',remaining_ntd:2000}],transactions:[{identity:'receipt-a',item_identity:'first-a',occurred_on:'2026-10-11',kind:'receipt',amount_ntd:3000,bank:'sinopac'},{identity:'reversal-a',item_identity:'first-a',occurred_on:'2026-10-12',kind:'reversal',amount_ntd:-1000,bank:'sinopac'}]});
@@ -1368,6 +1382,7 @@ it('退款正式日期缺值保留待確認，不以市府核撥代替',async()=
 it.each([false,true])('方案一已確認時，整期入款不列為單案實收（共享流水 %s）',async shared=>{
  const openGovernmentList=vi.fn();
  vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),scheme:'split',full_subsidy:true,
+  subsidy_plan:{...plan,version:1,events:[{version:1,scheme:'split',actor:'synthetic',created_at:'2026-11-01T00:00:00Z'}]},
   cash_by_flow:{C:0,G:shared?0:5000,PS:0,PT:0,RS:0,RT:0},
   bank_facts:[{identity:'whole',occurred_on:'2026-11-10',direction:'in',amount_ntd:5000,cases:shared?[caseNo,'OTHER']:[caseNo],bank:'taishin',cash_flow:'G'}]});
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded onOpenGovernmentList={openGovernmentList}/>);

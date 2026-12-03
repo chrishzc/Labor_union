@@ -366,13 +366,14 @@ def query_subsidy_payable_handoff(
         corrected_split_self_pay = total - case.subsidy_ntd
     proof = _load_existing_advance_correction(connection, case_no) if candidate_has_correction else (0, None, None, None, None)
     return decide_subsidy_handoff(SubsidyHandoffFacts(
-        proposed_scheme if proposed_scheme is not None else case.scheme if case.scheme in {"split", "advance", "direct"} and not case.full_subsidy else None,
+        proposed_scheme if proposed_scheme is not None and not (bank_candidate and case.full_subsidy_eligibility is True)
+        else case.scheme if case.scheme in {"split", "advance", "direct"} else None,
         case.scheme, case.scheme_conflict, status, total,
         case.subsidy_ntd, case.customer_amount_ntd, customer_paid,
         sum(item.actual_ntd for item in staff) if staff else None,
         None if cash is None else cash['PT'], None if cash is None else cash['RT'],
         None if cash is None else cash['G'], bool(row['has_customer_subsidy_payable']),
-        funding.full_subsidy if funding is not None else False,
+        case.full_subsidy_eligibility is True,
         funding_conflict,
         'bank' if proposed_scheme is not None else case.subsidy_plan.confirmation_source if case.subsidy_plan else None,
         bank_candidate, bool(case.arrangement and case.arrangement.direct_confirmed),

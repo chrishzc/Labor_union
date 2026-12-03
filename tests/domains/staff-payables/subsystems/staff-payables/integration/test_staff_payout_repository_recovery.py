@@ -118,6 +118,27 @@ def test_staff_payout_source_reason_is_specific_for_preview_and_fresh_apply(lock
             ({'transaction_date': occurred_on, 'currency': currency},), (), lock)
 
 
+@pytest.mark.parametrize("lock", [False, True])
+@pytest.mark.parametrize("scheme,reason", [
+    ("direct", "subsidy_direct_arrangement_active"),
+    (None, "full_subsidy_scheme_required"),
+    ("advance", "full_subsidy_scheme_required"),
+])
+def test_full_subsidy_payout_requires_confirmed_split(monkeypatch, lock, scheme, reason):
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from infrastructure.mysql import client_payments_query_repository
+    from subsystems.client_finance.case_accounting_query import ClientCaseFunding, ClientCasePaymentTerms
+
+    terms = ClientCasePaymentTerms(ClientCaseFunding("CASE", "原住民", Decimal(80), Decimal(80), 28000))
+    monkeypatch.setattr(client_payments_query_repository, "query_case_payment_terms", lambda *args: terms)
+    repository = MySqlStaffPayoutRepository(object())
+    selection = SimpleNamespace(event_type=StaffPayoutEventType.PAYOUT)
+    with pytest.raises(ValueError, match=reason):
+        repository._assemble_facts(object(), selection, 7, 0, (),
+                                   ({"case_no": "CASE", "subsidy_plan_scheme": scheme},), lock)
+
+
 @pytest.mark.parametrize('paid,client_remaining,subsidy_remaining', [
     ((), 18000, 12000),
     (({'format_id': 'sinopac', 'settled_ntd': 18000},), 0, 12000),

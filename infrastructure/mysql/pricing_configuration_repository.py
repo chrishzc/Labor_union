@@ -15,7 +15,7 @@ from pymysql.cursors import DictCursor
 
 from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
 from domains.client_finance.subsidy_coverage import AgreedVolume, HistoricalAggregateVolume, normalize_subsidy_policy_identity
-from domains.orders.floor_fee import prorate_historical_floor_fee
+from domains.orders.floor_fee import historical_pricing_floor_fee, prorate_historical_floor_fee
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.orders.terms import OrderTerms
 from domains.payroll.calculation import PayrollPolicyKind, standard_hourly_rate
@@ -299,12 +299,13 @@ def query_case_pricing_total(
                     if volume['total_actual_service_hours'] is None or volume['historical_floor_fee_ntd'] is None:
                         return None
                     hours, floor = Decimal(str(volume['total_actual_service_hours'])), int(volume['historical_floor_fee_ntd'])
-                    if (order["status"] in ("歷史訂單－服務完成", "歷史訂單－帳務完成")
-                            and order.get("floor_fee") is not None and order.get("service_days") is not None):
-                        floor = prorate_historical_floor_fee(
-                            MoneyNTD(int(order["floor_fee"])), int(order["service_days"]),
-                            int(volume["total_actual_service_days"]),
-                        ).amount
+                    floor = historical_pricing_floor_fee(
+                        str(order["status"]), int(order["floor_fee"]) if order.get("floor_fee") is not None else None,
+                        int(order["service_days"]) if order.get("service_days") is not None else None,
+                        int(volume["total_actual_service_days"]), floor,
+                    )
+                    if floor is None:
+                        return None
                     return pricing.calculate_total_for_volume(HistoricalAggregateVolume(hours), floor)
                 cursor.execute("SELECT id FROM historical_order_adoption_receipts "
                                "WHERE case_no=%s AND outcome='adopted' LIMIT 1" + lock, (case_no,))

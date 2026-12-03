@@ -1,5 +1,8 @@
 import type {CaseAccounting} from '../api/finance_import/finance_accounting_client';
 
+export const fullSubsidyPlanLabels = { split: '方案 1（補助款給月嫂）', direct: '方案 3（政府直撥給月嫂）' };
+export const fullSubsidyDirectTarget = '政府將補助直接撥給月嫂';
+
 const accountingReasons: Record<string,string> = {
  subsidy_coverage_stage_ambiguous: '本案已有多筆補助出款，原紀錄無法確認各筆抵充哪些款項。',
  subsidy_case_total_unknown: '缺少本案正式總額，補助方案待確認。',
@@ -13,6 +16,12 @@ const accountingReasons: Record<string,string> = {
  subsidy_evidence_ambiguous: '收付款的案件或對象不唯一，請核對原交易。',
  subsidy_confirmation_receipt_required: '已有可供辨識的款項，正式確認仍待核銷回執。',
  subsidy_confirmation_evidence_changed: '原確認證據已變動，歷史方案保留，請核對目前有效的收付款。',
+ full_subsidy_scheme_required: '待確認補助撥款方式：方案 1 或方案 3。',
+ full_subsidy_advance_not_allowed: '全額免自備案件僅可選方案 1 或方案 3。',
+ full_subsidy_scheme_source_conflict: '請先核對本案原收付與補助金額。',
+ full_subsidy_direct_not_ready: '請核對本案既有補助金流及月嫂應付款，再確認政府直撥。',
+ historical_client_period_evidence_missing: '沒有原期款證據，請進案件明細核對。',
+ client_payment_stages_incomplete: '缺少有效期款來源或期別不齊，請核對原期款。',
  historical_client_bank_reconciliation_required: '已有本案銀行收付款待核對，不能視為沒有收付或自行分配期款。',
  historical_client_cash_requires_review: '原收付款與免自備判定不相容，請核對原帳。',
  historical_subsidy_limit_missing: '缺少本案有效補助上限，免自備資格待確認。',

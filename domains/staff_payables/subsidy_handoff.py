@@ -50,22 +50,25 @@ def decide_subsidy_handoff(facts: SubsidyHandoffFacts) -> SubsidyPayableHandoff:
     manual = confirmed and facts.confirmation_source not in {'bank', 'receipt'}
     historical = facts.order_status.startswith('歷史')
     completed = facts.order_status in {'訂單完成', '訂單取消', '成立後未服務', '歷史訂單－服務完成', '歷史訂單－帳務完成'}
-    automatic_full = not confirmed and facts.full_subsidy_order
-    scheme = facts.manual_scheme if confirmed else 'split' if automatic_full else facts.historical_scheme if historical else 'unknown'
+    scheme = facts.manual_scheme if confirmed else facts.historical_scheme if historical else 'unknown'
     full = facts.full_subsidy_order or (facts.customer_amount_ntd == 0 and facts.total_ntd is not None and facts.total_ntd == facts.subsidy_ntd)
     staff_reason = client_reason = None
-    if facts.direct_arrangement_active and scheme != 'direct':
+    if full and scheme == 'direct':
+        staff_reason = '本案補助由政府直撥月嫂，請核對政府給付紀錄。'
+    elif facts.full_subsidy_order and not confirmed:
+        staff_reason = client_reason = '待確認補助撥款方式：方案 1 或方案 3。'
+    elif facts.direct_arrangement_active and scheme != 'direct':
         staff_reason = client_reason = '本案有政府直付安排，請沿原入口核對。'
-    elif not confirmed and not automatic_full:
+    elif not confirmed:
         if not historical:
             staff_reason = client_reason = '補助方案尚未正式確認，請由人工或銀行明細確認補助歸屬。'
         elif facts.historical_conflict:
             staff_reason = client_reason = '歷史補助方案或金額來源互相衝突，請由原帳務流程核對。'
-    elif automatic_full and facts.historical_conflict:
-        staff_reason = client_reason = '正式補助方案或金額來源互相衝突，請由原帳務流程核對。'
+    elif facts.full_subsidy_order and (facts.historical_conflict or scheme == 'advance'):
+        staff_reason = client_reason = '全額免自備的補助方案或金額來源衝突，請核對原帳。'
     elif not completed:
         staff_reason = client_reason = '服務尚未正式結束，補助款尚未交接應付流程。'
-    elif facts.total_ntd is None or facts.subsidy_ntd is None or (automatic_full and facts.total_ntd <= 0):
+    elif facts.total_ntd is None or facts.subsidy_ntd is None or (facts.full_subsidy_order and facts.total_ntd <= 0):
         staff_reason = client_reason = '案件總額或正式補助金額來源待確認。'
     elif not 0 <= facts.subsidy_ntd <= facts.total_ntd:
         staff_reason = client_reason = '正式補助金額與案件總額矛盾，請由原帳務流程核對。'
@@ -128,7 +131,8 @@ def decide_subsidy_handoff(facts: SubsidyHandoffFacts) -> SubsidyPayableHandoff:
         client_reason = client_reason or '既有客戶補助退款與案件方案的受款對象不符，請由原帳務流程更正。'
     elif scheme not in {'advance'} and not (historical and not confirmed and not facts.historical_conflict):
         client_reason = client_reason or '補助退款方案與對象待核對；既有款項保留。'
-    return SubsidyPayableHandoff(scheme, manual, completed, facts.subsidy_ntd, full, confirmed or (not historical and not automatic_full), staff_reason, client_reason, confirmed)
+    return SubsidyPayableHandoff(scheme, manual, completed, facts.subsidy_ntd, full,
+        confirmed or not historical or facts.full_subsidy_order, staff_reason, client_reason, confirmed)
 
 
 def subsidy_refund_amount_reason(subsidy_ntd: int | None, remaining_ntd: int, refunded_ntd: int) -> str | None:

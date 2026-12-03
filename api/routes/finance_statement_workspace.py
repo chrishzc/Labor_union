@@ -48,6 +48,10 @@ def _error(error):
     if isinstance(error, ValueError) and str(error).startswith("invalid_accounting_"):
         return typed_http_error(422, "validation", "invalid_accounting_range", "請選擇有效的起訖月份、案件類別及統計口徑，起始月份不可晚於結束月份。", "finance-workspace")
     if isinstance(error, ArrangementNotReady):
+        if str(error) == "full_subsidy_advance_not_allowed":
+            return typed_http_error(422, "validation", str(error), "全額免自備案件僅可選方案 1 或方案 3。", "finance-workspace")
+        if str(error) in {"full_subsidy_scheme_source_conflict", "full_subsidy_direct_not_ready"}:
+            return typed_http_error(422, "validation", str(error), "請先核對本案既有款項與補助流向。", "finance-workspace")
         return typed_http_error(422, "validation", str(error), "請核對已核銷客戶實收、案件總額和補助流向。直付的確認與撤回均使用逐案直付安排。", "finance-workspace")
     if isinstance(error, AccountingConflict) and str(error).startswith("arrangement_"):
         return typed_http_error(409, "conflict", "arrangement_source_changed", "安排已由其他人更正，或原操作內容不同。請重新讀取並保留本次輸入後核對。", "finance-workspace")

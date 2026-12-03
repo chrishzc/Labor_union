@@ -151,7 +151,7 @@ function caseListFixture() {
           case_total_ntd: accounting.case_total_ntd ?? null, collection_progress: progress,
           ongoing_completed: accounting.ongoing_completed ?? false,
           accounting_pending_reasons: [], scheme_pending_reason: null,
-          has_formal_obligations: false, historical_stages: false,
+          has_formal_obligations: false, historical_stages: false, full_subsidy: false, estimate_stage: null,
         } : null,
       }] : [],
       total_count: visible ? 1 : 0, unresolved_accounting_count: accountingReadFailed ? 1 : 0,
@@ -239,8 +239,8 @@ describe('current finance workspaces', () => {
     fireEvent.change(screen.getByLabelText('目前階段'), { target: { value: 'all' } });
     await waitFor(() => expect(screen.getByRole('button', { name: '查詢案件' })).toBeEnabled());
     const row = list.getByRole('row', { name: /SYN-RETURN-001/ });
-    expect(row).toHaveTextContent('還不能銷帳');
-    expect(row).toHaveTextContent('未建帳');
+    expect(row).toHaveTextContent('帳務讀取失敗');
+    expect(row).not.toHaveTextContent('未建帳');
     expect(row).not.toHaveTextContent('NT$ 10,000');
     expect(row).not.toHaveTextContent('待收 NT$ 4,000');
   });

@@ -22,9 +22,11 @@ from domains.client_finance.subsidy_coverage import (
     allocate_subsidy_hours,
     default_daily_subsidy_hour_cap,
     default_subsidy_hour_cap,
+    is_full_subsidy_case,
     normalize_subsidy_policy_identity,
 )
 from domains.orders.lifecycle import OrderLifecycleStatus
+from domains.orders.floor_fee import historical_pricing_floor_fee
 from infrastructure.mysql.pricing_configuration_repository import CASE_PRICING_FACTS_SQL
 
 QUARTERLY_HEADERS = (
@@ -223,7 +225,7 @@ def _select_established_cases(
                        pricing.pricing_override_active,pricing.pricing_payroll_covered,pricing.pricing_twins_payroll_covered,
                        COALESCE(o.actual_start_date, o.start_date) AS actual_start_date,
                        COALESCE(o.actual_end_date, o.end_date) AS actual_end_date,
-                       o.service_days, o.service_hours_per_day,
+                       o.service_days, o.service_hours_per_day, o.floor_fee,
                        (current_schedule.effective_generation_id IS NOT NULL
                         AND (current_generation.id IS NULL
                              OR current_generation.case_no<>o.case_no
@@ -247,6 +249,7 @@ def _select_established_cases(
                         {_CASE_PAYROLL_RATE_SQL} AS payroll_hourly_rate_ntd,
                        historical_service.total_actual_service_days AS historical_actual_service_days,
                        historical_service.total_actual_service_hours AS historical_actual_service_hours,
+                       historical_event.historical_floor_fee_ntd,
                        (SELECT COUNT(DISTINCT schedule.work_date)
                         FROM case_staff_assignments assignment
                         JOIN scheduling_generations generation ON generation.id=assignment.generation_id
@@ -270,6 +273,8 @@ def _select_established_cases(
                     ON payroll_policy.case_no = o.case_no
                 LEFT JOIN historical_service_day_projections historical_service
                     ON historical_service.case_no = o.case_no
+                LEFT JOIN historical_service_day_events historical_event
+                    ON historical_event.id=historical_service.current_event_id AND historical_event.case_no=o.case_no
                 WHERE {scope_clause}
                   AND ((c.identity_status IN (%s, %s) OR c.identity_status IN ('社福','低收入戶','中低收入戶','原住民','原民','原住民市民')) OR pricing.pricing_active=1)
                 {period_clause}
@@ -497,16 +502,28 @@ def project_receivable_estimate(source: dict, *, require_frozen_rate: bool = Fal
     rate = Decimal(str(rate))
     if not rate.is_finite() or rate <= 0:
         return SubsidyReceivableEstimate(None, "rate_snapshot_missing")
+    legacy_full_subsidy = (
+        source.get("order_status") in HISTORICAL_ORDER_STATUSES
+        and not source.get("pricing_active")
+        and is_full_subsidy_case(source["identity_status"], total_hours, _subsidy_hour_limit(source["identity_status"]))
+    )
     subsidy_hours, unit_price = _subsidy_terms(
         source["identity_status"],
         total_hours,
         rate,
         source.get("pricing_subsidy_hours"),
-        service_days=Decimal(str(effective_days or 0)),
+        service_days=None if legacy_full_subsidy else Decimal(str(effective_days or 0)),
         daily_hours=hours,
         daily_subsidy_hours=source.get("pricing_daily_subsidy_hours"),
     )
     amount = subsidy_hours * unit_price
+    if legacy_full_subsidy:
+        actual_days = source.get("historical_actual_service_days")
+        floor = source.get("floor_fee")
+        amount += historical_pricing_floor_fee(
+            source["order_status"], floor, int(days), actual_days,
+            source.get("historical_floor_fee_ntd") if actual_days is not None else floor,
+        ) or 0
     if not amount.is_finite() or amount != amount.to_integral_value():
         return SubsidyReceivableEstimate(None, "amount_not_integer")
     return SubsidyReceivableEstimate(int(amount), None)

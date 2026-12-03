@@ -18,7 +18,7 @@ function result(caseNos: string[], total: number, next: string | null, failures 
       accounting: {
         ongoing_completed: false, case_total_ntd: case_no.endsWith('021') ? 0 : 9007199254740993n,
         accounting_pending_reasons: [], scheme_pending_reason: null,
-        has_formal_obligations: false, historical_stages: false,
+        has_formal_obligations: false, historical_stages: false, full_subsidy: false, estimate_stage: null,
         collection_progress: { stage: 'first', sources_complete: true, expected_ntd: 500,
           received_ntd: 100, remaining_ntd: 400, due_date: '2026-11-28' },
       },

@@ -11,14 +11,16 @@ from domains.client_finance.obligation_balance_projection import BalanceReconcil
 from domains.finance_import.statement_archive import ReconciledSubsidyEvidence
 from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
 from infrastructure.mysql.client_payments_query_repository import ClientCoverageReconciliationRequired, query_case_payment_terms
+from infrastructure.mysql.client_subsidy_obligation_writer import query_subsidy_coverage_pending_reason
 from infrastructure.mysql.client_subsidy_coverage_receipt_repository import MySqlClientSubsidyCoverageReceipts
 from infrastructure.mysql.client_subsidy_obligation_balance import load_case_obligation_balances
 from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
+from infrastructure.mysql.order_terms_read_model import select_scheduling_aggregate
 from infrastructure.mysql.pricing_configuration_repository import query_case_pricing_total
 from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_amount, selectable_staff_obligation
 from shared_kernel.money import MoneyNTD
 from subsystems.client_finance.case_accounting_query import ClientAccountingItem
-from subsystems.finance_import.case_list_accounting import resolve_case_collection
+from subsystems.finance_import.case_list_accounting import historical_obligations_mismatch, resolve_case_collection
 from subsystems.finance_import.case_list_query import CaseListAccounting, CaseListSource
 
 
@@ -370,14 +372,24 @@ def query_case_list_accounting(connection: _CursorConnection, case_no: str, orde
     staff_total, parties = _query_staff_total(connection, case_no)
     state = MySqlAccountingWorkspaceState(connection)
     terms = query_case_payment_terms(connection, case_no)
+    plan = state.subsidy_plan(case_no)
+    gross_total = query_case_pricing_total(connection, case_no)
     collection = resolve_case_collection(
         client_items, terms,
         has_client_cash=_has_client_cash(connection, case_no), staff_total=staff_total,
         subsidy=query_case_subsidy_amount(connection, case_no).amount_ntd,
-        gross_total=query_case_pricing_total(connection, case_no),
+        gross_total=gross_total,
         evidence=_query_evidence(connection, case_no),
-        arrangement=state.arrangement(case_no), plan=state.subsidy_plan(case_no),
+        arrangement=state.arrangement(case_no), plan=plan,
     )
+    pending = list(collection.pending_reasons)
+    if (terms.historical_stages and historical_obligations_mismatch(client_items, collection, gross_total)
+            and not _has_cancellation_settlement(connection, case_no)):
+        pending.append("historical_client_obligations_total_mismatch")
+    if plan.selected_scheme == "split":
+        coverage_reason = query_subsidy_coverage_pending_reason(connection, case_no)
+        if coverage_reason is not None:
+            pending.append(coverage_reason)
     if order_status == "成立後未服務":
         total = staff_total or 0
     elif collection.scheme_total is not None:
@@ -386,15 +398,25 @@ def query_case_list_accounting(connection: _CursorConnection, case_no: str, orde
         total = 0
     else:
         total = query_case_pricing_total(connection, case_no, fallback_to_agreed_estimate=True)
+    formal = bool(client_items or staff_total is not None)
+    estimate_stage = None
+    if total is not None and not formal and not terms.historical_stages and order_status not in {
+        "訂單取消", "成立後未服務", "訂單完成",
+    }:
+        with connection.cursor() as cursor:
+            schedule = select_scheduling_aggregate(cursor, case_no, lock=False)
+        estimate_stage = "detailed" if schedule["effective_generation_id"] is not None else "rough"
     return CaseListSource(
         CaseListAccounting(
             total,
             collection.collection_progress,
             collection.ongoing_completed,
-            accounting_pending_reasons=collection.pending_reasons,
+            accounting_pending_reasons=tuple(dict.fromkeys(pending)),
             scheme_pending_reason=collection.scheme_reason,
-            has_formal_obligations=bool(client_items or staff_total is not None),
+            has_formal_obligations=formal,
             historical_stages=terms.historical_stages,
+            full_subsidy=collection.full_subsidy and not collection.conflict,
+            estimate_stage=estimate_stage,
         ),
         parties,
     )

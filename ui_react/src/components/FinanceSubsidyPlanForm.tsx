@@ -2,20 +2,29 @@ import {useEffect,useRef,useState} from 'react';
 import {financeAccountingClient,type CaseSubsidyPlan,type SubsidyPlanCommand,type CaseBankMemo,type SubsidyPlanPreview,type CaseArrangement,type ArrangementCommand} from '../api/finance_import/finance_accounting_client';
 import {ApiHttpError} from '../api/shared/typed_errors';
 import {useUnsavedDraft} from './UnsavedChanges';
+import {accountingReason, fullSubsidyPlanLabels, fullSubsidyDirectTarget} from './case_accounting_presentation';
 export const subsidyPlanLabels={split:'客戶與政府分別入款',advance:'客戶先墊後退',direct:'政府直接付客戶'};
 export const subsidyPlanTargets={split:'補助轉交月嫂，已包含在案件總額內',advance:'補助退還先墊款的客戶',direct:'政府直接付客戶，工會無補助退款應付'};
-export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[],subsidyAmount,arrangement,canConfirmDirect=false}:{
+const blockingPlanReasons = new Set([
+ 'full_subsidy_advance_not_allowed', 'full_subsidy_scheme_source_conflict',
+ 'full_subsidy_direct_not_ready', 'direct_arrangement_confirmation_required',
+]);
+export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[],subsidyAmount,arrangement,canConfirmDirect=false,fullSubsidy=false}:{
  caseNo:string;source:CaseSubsidyPlan;onSaved:(source:CaseSubsidyPlan|CaseArrangement)=>void;onBack:()=>void;bankMemos?:CaseBankMemo[];
- subsidyAmount?:number|null;arrangement?:CaseArrangement|null;canConfirmDirect?:boolean;
+ subsidyAmount?:number|null;arrangement?:CaseArrangement|null;canConfirmDirect?:boolean;fullSubsidy?:boolean;
 }){
- const[plan,setPlan]=useState(source),[choice,setChoice]=useState(source.events.at(-1)?.scheme??''),[busy,setBusy]=useState(false),[unknown,setUnknown]=useState(false),[error,setError]=useState('');
+ const[plan,setPlan]=useState(source),[choice,setChoice]=useState<SubsidyPlanCommand['scheme']|''>(source.events.at(-1)?.scheme??''),[busy,setBusy]=useState(false),[unknown,setUnknown]=useState(false),[error,setError]=useState('');
  const original=useRef<{command:SubsidyPlanCommand;key:string}|null>(null);
  const baseline=plan.events.at(-1)?.scheme??'';
+ const options: readonly SubsidyPlanCommand['scheme'][] = fullSubsidy ? ['split', 'direct'] : ['split', 'advance'];
+ const validChoice = choice !== '' && options.includes(choice);
+
  const[preview,setPreview]=useState<SubsidyPlanPreview|null>(null),[checking,setChecking]=useState(false);
- useEffect(()=>{setPreview(null);if(!choice||choice===baseline)return;const controller=new AbortController();setChecking(true);setError('');void financeAccountingClient.previewSubsidyPlan(caseNo,{scheme:choice as SubsidyPlanCommand['scheme'],expected_version:plan.version},controller.signal).then(result=>{if(!controller.signal.aborted)setPreview(result);}).catch(()=>{if(!controller.signal.aborted)setError('預檢未完成，請重新選擇方案或讀取目前資料。');}).finally(()=>{if(!controller.signal.aborted)setChecking(false);});return()=>controller.abort();},[caseNo,choice,baseline,plan.version]);
+ const selectionBlocked = preview?.blocker != null && blockingPlanReasons.has(preview.blocker);
+ useEffect(()=>{setPreview(null);if(!validChoice||choice===baseline)return;const controller=new AbortController();setChecking(true);setError('');void financeAccountingClient.previewSubsidyPlan(caseNo,{scheme:choice,expected_version:plan.version},controller.signal).then(result=>{if(!controller.signal.aborted)setPreview(result);}).catch(()=>{if(!controller.signal.aborted)setError('預檢未完成，請重新選擇方案或讀取目前資料。');}).finally(()=>{if(!controller.signal.aborted)setChecking(false);});return()=>controller.abort();},[caseNo,choice,baseline,plan.version,validChoice]);
  const form=useUnsavedDraft('人工補助退款方案',{'補助方案':choice},{baseline:{'補助方案':baseline},busy:busy||unknown,discard:()=>{setChoice(baseline);original.current=null;}});
  async function execute(command:SubsidyPlanCommand,key:string){setBusy(true);setError('');try{const result=await financeAccountingClient.saveSubsidyPlan(caseNo,command,key);setPlan(result.plan);setChoice(result.plan.events.at(-1)?.scheme??'');setUnknown(false);original.current=null;onSaved(result.plan);}catch(failure){const status=failure instanceof ApiHttpError?failure.status:0;const uncertain=status===0||status>=500||status===408;setUnknown(uncertain);setError(uncertain?'保存結果尚未確認，請查回原操作結果，勿另建新次操作。':status===409?'方案版本已變更；選擇已保留，請重新讀取後核對。':'目前無法保存，請確認登入或權限。');}finally{setBusy(false);}}
- async function submit(){if(!choice||busy||unknown||checking||!preview||choice===baseline)return;const command={scheme:choice as SubsidyPlanCommand['scheme'],expected_version:plan.version,preview_fingerprint:preview.preview_fingerprint};const pending={command,key:crypto.randomUUID()};original.current=pending;await execute(pending.command,pending.key);}
+ async function submit(){if(!validChoice||busy||unknown||checking||!preview||selectionBlocked||choice===baseline)return;const command={scheme:choice,expected_version:plan.version,preview_fingerprint:preview.preview_fingerprint};const pending={command,key:crypto.randomUUID()};original.current=pending;await execute(pending.command,pending.key);}
  async function reload(){setBusy(true);setError('');try{setPlan(await financeAccountingClient.subsidyPlan(caseNo));original.current=null;}catch{setError('方案來源暫時無法讀取。');}finally{setBusy(false);}}
  const amount=preview?preview.subsidy_ntd:subsidyAmount;
  return <section className="finance-case-subview" aria-label="設定補助退款方案"><h3 tabIndex={-1}>設定補助退款方案</h3>
@@ -25,16 +34,16 @@ export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[
     <FinanceDirectArrangement caseNo={caseNo} action="withdraw_direct" version={arrangement.version} onSaved={onSaved} />
   ) : <>
   <form ref={form} onSubmit={e=>{e.preventDefault();void submit();}}>
-   <fieldset className="finance-manual-plan-options" disabled={busy||unknown}><legend>補助款歸屬</legend>{(['split','advance'] as const).map(scheme=><label key={scheme}><input type="radio" name="subsidy-plan" value={scheme} checked={choice===scheme} onChange={()=>setChoice(scheme)}/><span><strong>{subsidyPlanLabels[scheme]}</strong><small>{subsidyPlanTargets[scheme]}</small></span></label>)}</fieldset>
+   <fieldset className="finance-manual-plan-options" disabled={busy||unknown}><legend>補助款歸屬</legend>{options.map(scheme=><label key={scheme}><input type="radio" name="subsidy-plan" value={scheme} checked={choice===scheme} onChange={()=>setChoice(scheme)}/><span><strong>{fullSubsidy && scheme !== 'advance' ? fullSubsidyPlanLabels[scheme] : subsidyPlanLabels[scheme]}</strong><small>{fullSubsidy && scheme === 'direct' ? fullSubsidyDirectTarget : subsidyPlanTargets[scheme]}</small></span></label>)}</fieldset>
    {checking&&<p role="status">正在確認補助給付條件…</p>}
    {preview&&<div aria-label="方案保存前預檢">
-    {preview.blocker?<p role="alert">{preview.blocker}。仍可儲存補助方案，給付金額待核對。</p>:preview.confirmation_only?<p>服務尚未結束。本次只確認補助方案，給付金額仍待確認。</p>:preview.payables.length>0?<p>儲存方案時會記錄下列給付金額。付款與核銷另行辦理。</p>:<p>本次只確認補助方案。付款與核銷另行辦理。</p>}
+    {preview.blocker?<p role="alert">{selectionBlocked ? accountingReason(preview.blocker) : preview.blocker + '。仍可儲存補助方案，給付金額待核對。'}</p>:preview.confirmation_only?<p>服務尚未結束。本次只確認補助方案，給付金額仍待確認。</p>:preview.payables.length>0?<p>儲存方案時會記錄下列給付金額。付款與核銷另行辦理。</p>:<p>本次只確認補助方案。付款與核銷另行辦理。</p>}
     {preview.payables.length>0&&<ul>{preview.payables.map((item,i)=><li key={item.identity+':'+i}>{item.recipient==='client'?'應退客戶補助':item.recipient==='staff:subsidy'?'應付月嫂補助':'應付月嫂自備款'}：{new Intl.NumberFormat('zh-TW').format(item.amount_ntd)} 元，日期 {item.due_date??'待確認'}</li>)}</ul>}
    </div>}
    {error&&<p role="alert">{error}</p>}
-   <div className="finance-row-actions"><button type="button" disabled={busy||unknown} className="finance-btn-secondary" onClick={onBack}>返回案件</button><button className="finance-btn-primary" disabled={busy||unknown||checking||!preview||!choice||choice===baseline}>{busy?'正在保存…':'儲存方案'}</button>{error&&!unknown&&<button type="button" disabled={busy} onClick={()=>void reload()}>重新讀取方案</button>}{unknown&&<button type="button" disabled={busy} onClick={()=>{const pending=original.current;if(pending)void execute(pending.command,pending.key);}}>確認原操作結果</button>}</div>
+   <div className="finance-row-actions"><button type="button" disabled={busy||unknown} className="finance-btn-secondary" onClick={onBack}>返回案件</button><button className="finance-btn-primary" disabled={busy||unknown||checking||!preview||selectionBlocked||!validChoice||choice===baseline}>{busy?'正在保存…':'儲存方案'}</button>{error&&!unknown&&<button type="button" disabled={busy} onClick={()=>void reload()}>重新讀取方案</button>}{unknown&&<button type="button" disabled={busy} onClick={()=>{const pending=original.current;if(pending)void execute(pending.command,pending.key);}}>確認原操作結果</button>}</div>
   </form>
-  {arrangement && (canConfirmDirect
+  {!fullSubsidy && arrangement && (canConfirmDirect
     ? <FinanceDirectArrangement caseNo={caseNo} action="confirm_direct" version={arrangement.version} onSaved={onSaved} />
     : <p>政府直接退給客戶需先確認本案實收及同案補助金流。</p>)}
   </>}
