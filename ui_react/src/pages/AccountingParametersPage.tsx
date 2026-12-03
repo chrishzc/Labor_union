@@ -1,15 +1,15 @@
 import { ManagementPageHeader } from '../components/ManagementPageHeader';
 import { useEffect, useState } from 'react';
-import { accountingPricingClient, policyDepositDays, PricingPolicySchema, pricingTermsError, pricingIdentityLabel, pricingPolicyDraft, type PricingCatalog, type PricingPolicy, type PricingPolicyIdentity } from '../api/client_finance/accounting_pricing_client';
+import { accountingPricingClient, defaultDailySubsidyHours, policyDepositDays, PricingPolicySchema, pricingTermsError, pricingIdentityLabel, pricingPolicyDraft, type PricingCatalog, type PricingPolicy, type PricingPolicyIdentity } from '../api/client_finance/accounting_pricing_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { useUnsavedChanges, useUnsavedNavigation } from '../components/UnsavedChanges';
 import './AccountingParametersPage.css';
 
 const today = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Taipei' }).format(new Date());
-const identity = (identity_name: string, rule: PricingPolicyIdentity['rule'], subsidy_hours: number, rate: number): PricingPolicyIdentity =>
-  ({ identity_name, rule, subsidy_hours, client: { covered: rule === 'non_citizen' ? 0 : rate, excess: rate }, payroll: { covered: rule === 'non_citizen' ? 0 : rate, excess: rate } });
+const identity = (identity_name: string, rule: PricingPolicyIdentity['rule'], subsidy_hours: number, daily_subsidy_hours: number, rate: number): PricingPolicyIdentity =>
+  ({ identity_name, rule, subsidy_hours, daily_subsidy_hours, client: { covered: rule === 'non_citizen' ? 0 : rate, excess: rate }, payroll: { covered: rule === 'non_citizen' ? 0 : rate, excess: rate } });
 export function initialPricingPolicy(): PricingPolicy {
-  return pricingPolicyDraft({ effective_on: today(), identities: [identity('一般市民', 'citizen', 40, 300), identity('補助市民', 'social', 120, 350), identity('非市民', 'non_citizen', 0, 320)],
+  return pricingPolicyDraft({ effective_on: today(), identities: [identity('一般市民', 'citizen', 40, 4, 300), identity('補助市民', 'social', 120, 8, 350), identity('非市民', 'non_citizen', 0, 0, 320)],
     twins_client: { covered: 450, excess: 450 }, twins_payroll: { covered: 450, excess: 450 } });
 }
 const copy = <T,>(value: T): T => structuredClone(value);
@@ -67,12 +67,13 @@ export function AccountingParametersPage() {
   const historyPolicy = catalog?.versions.find(item => item.revision === viewVersion)?.policy;
   const shown = tab === 'history' ? historyPolicy : draft;
   const renderRows = (policy: PricingPolicy, readOnly: boolean) => <div className="pricing-table-wrap"><table className="pricing-table pricing-identity-table"><thead>
-    <tr><th rowSpan={2}>身分</th><th rowSpan={2}>補助上限（小時）</th><th colSpan={2}>客戶收費時薪（元）</th><th colSpan={2}>月嫂薪資時薪（元）</th><th className="pricing-deposit-heading" rowSpan={2}>訂金天數</th></tr>
+    <tr><th rowSpan={2}>身分</th><th rowSpan={2}>補助上限（小時）</th><th rowSpan={2}>每日最高補助時數上限（小時）</th><th colSpan={2}>客戶收費時薪（元）</th><th colSpan={2}>月嫂薪資時薪（元）</th><th className="pricing-deposit-heading" rowSpan={2}>訂金天數</th></tr>
     <tr><th>補助內</th><th>用盡後</th><th>補助內</th><th>用盡後</th></tr></thead><tbody>{policy.identities.map((item, index) => <tr key={item.identity_name}>
       <th scope="row">{readOnly ? pricingIdentityLabel(item) : item.identity_name}
         {readOnly && pricingIdentityLabel(item) !== item.identity_name && <div className="pricing-note">原版本名稱：{item.identity_name}</div>}
       </th>
       <td><span className="pricing-mobile-label" aria-hidden="true">補助上限（小時）</span><input aria-label={`${item.identity_name} 補助上限`} type="number" min="0" step="0.5" value={item.subsidy_hours} disabled={readOnly || item.rule === 'non_citizen'} onChange={event => update(index, { subsidy_hours: Number(event.target.value) })} /></td>
+      <td><span className="pricing-mobile-label" aria-hidden="true">每日最高補助時數上限（小時）</span><input aria-label={`${item.identity_name} 每日最高補助時數上限`} type="number" min="0" max="24" step="0.5" value={item.daily_subsidy_hours ?? defaultDailySubsidyHours(item.identity_name, item.rule)} disabled={readOnly || item.rule === 'non_citizen'} onChange={event => update(index, { daily_subsidy_hours: Number(event.target.value) })} /></td>
       {(['client', 'payroll'] as const).flatMap(owner => (['covered', 'excess'] as const).map(tier => {
         const label = `${owner === 'client' ? '客戶' : '月嫂'}${tier === 'covered' ? '補助內' : '用盡後'}時薪`;
         return <td key={`${owner}-${tier}`}><span className="pricing-mobile-label" aria-hidden="true">{label}</span><input aria-label={`${item.identity_name} ${label}`} type="number" min={tier === 'covered' && item.subsidy_hours === 0 ? 0 : 1} step="1" value={item[owner][tier]} disabled={readOnly || (item.rule === 'non_citizen' && tier === 'covered')} onChange={event => update(index, { [owner]: { ...item[owner], [tier]: Number(event.target.value) } })} /></td>;

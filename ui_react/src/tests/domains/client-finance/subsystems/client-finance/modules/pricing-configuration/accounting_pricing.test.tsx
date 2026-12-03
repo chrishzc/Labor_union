@@ -102,7 +102,8 @@ describe('Standalone accounting parameter policy', () => {
     const original = structuredClone(policy);
     const draft = pricingPolicyDraft(policy);
     expect(draft.identities.map(item => item.identity_name)).toEqual(['一般市民', '補助市民', '原住民']);
-    expect(draft.identities.map(({ identity_name: _name, deposit_service_days: _days, ...terms }) => terms))
+    expect(draft.identities.map(item => item.daily_subsidy_hours)).toEqual([4, 8, 8]);
+    expect(draft.identities.map(({ identity_name: _name, deposit_service_days: _days, daily_subsidy_hours: _daily, ...terms }) => terms))
       .toEqual(policy.identities.map(({ identity_name: _name, ...terms }) => terms));
     expect(draft.identities[2].deposit_service_days).toBe(3);
     vi.mocked(accountingPricingClient.catalog).mockResolvedValue({ revision: 7, versions: [{ revision: 7, policy, actor: 'synthetic-admin', reason: '' }] });

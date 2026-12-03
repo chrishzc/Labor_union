@@ -7,7 +7,11 @@ from datetime import date
 from decimal import Decimal
 from enum import StrEnum
 
-from domains.client_finance.subsidy_coverage import is_full_subsidy_case, normalize_subsidy_policy_identity
+from domains.client_finance.subsidy_coverage import (
+    default_daily_subsidy_hour_cap,
+    is_full_subsidy_case,
+    normalize_subsidy_policy_identity,
+)
 
 
 class IdentityRule(StrEnum):
@@ -34,6 +38,7 @@ class CasePricingTerms:
     client: HourlyRates
     payroll: HourlyRates
     deposit_service_days: int | None = None
+    daily_subsidy_hours: Decimal | None = None
 
     def __post_init__(self):
         if not self.identity_name.strip() or len(self.identity_name) > 100:
@@ -50,6 +55,22 @@ class CasePricingTerms:
             raise ValueError("pricing_subsidy_hours_invalid")
         if self.rule is IdentityRule.NON_CITIZEN and hours != 0:
             raise ValueError("pricing_non_citizen_subsidy_hours_must_be_zero")
+        raw_daily = self.daily_subsidy_hours
+        if raw_daily is None:
+            if self.rule is IdentityRule.NON_CITIZEN:
+                daily = Decimal("0")
+            elif self.identity_name == "補助市民" and self.rule is IdentityRule.CITIZEN:
+                daily = Decimal("4")
+            elif self.identity_name == "社福" and self.rule is IdentityRule.SOCIAL:
+                daily = Decimal("8")
+            else:
+                daily = default_daily_subsidy_hour_cap(self.identity_name)
+        else:
+            daily = Decimal(str(raw_daily))
+        if not daily.is_finite() or daily < 0 or daily > 24 or daily * 2 != (daily * 2).to_integral_value():
+            raise ValueError("pricing_daily_subsidy_hours_invalid")
+        if self.rule is IdentityRule.NON_CITIZEN and daily != 0:
+            raise ValueError("pricing_non_citizen_daily_subsidy_hours_must_be_zero")
         if hours > 0 and (self.client.covered == 0 or self.payroll.covered == 0):
             raise ValueError("pricing_covered_rate_must_be_positive")
         if self.rule is IdentityRule.NON_CITIZEN:
@@ -57,6 +78,7 @@ class CasePricingTerms:
             object.__setattr__(self, "client", HourlyRates(0, self.client.excess))
             object.__setattr__(self, "payroll", HourlyRates(0, self.payroll.excess))
         object.__setattr__(self, "subsidy_hours", hours)
+        object.__setattr__(self, "daily_subsidy_hours", daily)
 
     def validate_subsidy_rates(self) -> None:
         """Guard new settings; historical unequal settings remain readable."""
@@ -76,17 +98,32 @@ class CasePricingTerms:
             return False
         return is_full_subsidy_case(self.identity_name, total_hours, self.subsidy_hours)
 
-    def client_charge(self, hours: Decimal, consumed: Decimal = Decimal(0)) -> int:
+    def client_charge(self, hours: Decimal, consumed: Decimal = Decimal(0), *, apply_daily_cap: bool = True) -> int:
         remaining = max(Decimal(0), self.subsidy_hours - consumed)
-        covered = min(Decimal(str(hours)), remaining)
+        daily_cap = (
+            self.daily_subsidy_hours
+            if apply_daily_cap and self.daily_subsidy_hours is not None
+            else self.subsidy_hours
+        )
+        covered = min(Decimal(str(hours)), daily_cap, remaining)
         excess = Decimal(str(hours)) - covered
         amount = excess * self.client.excess
         if self.rule is not IdentityRule.SOCIAL:
             amount += covered * self.client.covered
         return whole_ntd(amount)
 
-    def subsidy_return(self, total_hours: Decimal) -> int:
-        covered, _ = self.split_hours(total_hours)
+    def subsidy_return(
+        self,
+        total_hours: Decimal,
+        *,
+        service_days: int | None = None,
+        daily_hours: Decimal | None = None,
+    ) -> int:
+        if service_days is not None and daily_hours is not None:
+            daily_cap = self.daily_subsidy_hours if self.daily_subsidy_hours is not None else daily_hours
+            covered = min(self.subsidy_hours, Decimal(service_days) * min(Decimal(str(daily_hours)), daily_cap))
+        else:
+            covered, _ = self.split_hours(total_hours)
         return whole_ntd(covered * self.client.covered) if self.rule is IdentityRule.CITIZEN else 0
 
 @dataclass(frozen=True, slots=True)
@@ -132,7 +169,7 @@ class PricingPolicy:
             return result
         return CasePricingTerms(result.identity_name, result.rule, result.subsidy_hours,
             self.twins_client if twins else result.client, self.twins_payroll if twins else result.payroll,
-            deposit_days)
+            deposit_days, result.daily_subsidy_hours)
 
     @property
     def uses_legacy_identity_names(self) -> bool:
@@ -152,7 +189,13 @@ class PricingPolicy:
             raise ValueError("pricing_covered_rate_must_be_positive")
 
 
-def calculate_case_total_amount(terms: CasePricingTerms, service_hours: tuple[tuple[Decimal, bool], ...], floor_fee: int) -> int:
+def calculate_case_total_amount(
+    terms: CasePricingTerms,
+    service_hours: tuple[tuple[Decimal, bool], ...],
+    floor_fee: int,
+    *,
+    apply_daily_cap: bool = True,
+) -> int:
     """Full service charge before subsidy funding, plus the case's fixed fee.
 
     Funding rules change who pays; they do not remove covered service from T.
@@ -162,13 +205,18 @@ def calculate_case_total_amount(terms: CasePricingTerms, service_hours: tuple[tu
         raise ValueError("pricing_floor_fee_invalid")
     consumed = Decimal(0)
     amount = Decimal(floor_fee)
+    daily_cap = (
+        terms.daily_subsidy_hours
+        if apply_daily_cap and terms.daily_subsidy_hours is not None
+        else terms.subsidy_hours
+    )
     for hours, double_pay in service_hours:
         hours = Decimal(str(hours))
         if not hours.is_finite() or hours < 0:
             raise ValueError("pricing_service_hours_invalid")
-        covered = min(hours, max(Decimal(0), terms.subsidy_hours - consumed))
+        covered = min(hours, daily_cap, max(Decimal(0), terms.subsidy_hours - consumed))
         amount += (covered * terms.client.covered + (hours - covered) * terms.client.excess) * (2 if double_pay else 1)
-        consumed += hours
+        consumed += covered
     return whole_ntd(amount)
 
 
@@ -186,9 +234,11 @@ def calculate_holiday_premium(
     rates = terms.payroll if payroll else terms.client
     consumed = Decimal(0)
     amount = Decimal(0)
+    daily_cap = terms.daily_subsidy_hours if terms.daily_subsidy_hours is not None else terms.subsidy_hours
     for hours, segments in service_hours:
+        day_covered = min(hours, daily_cap, max(Decimal(0), terms.subsidy_hours - consumed))
         for offset, premium_hours in segments:
-            covered = min(premium_hours, max(Decimal(0), terms.subsidy_hours - consumed - offset))
+            covered = min(premium_hours, max(Decimal(0), day_covered - offset))
             amount += covered * rates.covered + (premium_hours - covered) * rates.excess
-        consumed += hours
+        consumed += day_covered
     return whole_ntd(amount)

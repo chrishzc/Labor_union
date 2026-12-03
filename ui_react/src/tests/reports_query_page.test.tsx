@@ -52,7 +52,7 @@ describe('ReportsPage query-only presentation', () => {
     const weeklySubsidyTable = screen.getByRole('table', { name: '一般市民補助案件統計明細' });
     expect(within(weeklySubsidyTable).getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual([
       '序號', '案件編號', '年度與身分', '年度接案', '訂單號碼', '起日', '訖日', '補助時數', '補助天數', '每日服務時數',
-      '補助款金額', '單價', '結案/核銷', '年度季度', '區域',
+      '補助款金額', '單價', '結案', '年度季度', '區域',
     ]);
     expect(within(weeklySubsidyTable).getAllByText('CASE-RPT-001')).toHaveLength(2);
     expect(within(weeklySubsidyTable).getByText('(114)一般市民')).toBeInTheDocument();
@@ -97,25 +97,31 @@ describe('ReportsPage query-only presentation', () => {
     expect(screen.queryByText(/未開放|後端尚未提供/)).not.toBeInTheDocument();
   });
 
-  it('WEEKLY-SUB-01 顯示成立後未服務為結案與零補助，分區為 2 筆與 NT$ 12,000', async () => {
+  it('WEEKLY-SUB-01 顯示未結案與成立後未服務為空白與零補助，分區為 3 筆與 NT$ 24,000', async () => {
     const report = structuredClone(WEEKLY_OPERATIONS_REPORT);
     const general = report.subsidy_partitions[0];
-    const served = { ...general.rows[0], case_no: '115000007', application_roc_year: 115 };
-    general.rows = [served, {
-      ...served, serial_number: 2, case_no: '115000099',
+    const servedClosed = { ...general.rows[0], case_no: '115000007', application_roc_year: 115 };
+    const servedOpen = {
+      ...servedClosed, serial_number: 2, case_no: '115000008', reconciliation_status: '',
+    };
+    const unserved = {
+      ...servedClosed, serial_number: 3, case_no: '115000099',
       subsidy_hours: '0', subsidy_days: '0.00', service_days: 0,
-      subsidy_amount_ntd: 0, unit_price_ntd: 0, reconciliation_status: '成立後未服務',
-    }];
-    general.row_count = 2;
+      subsidy_amount_ntd: 0, unit_price_ntd: 0, reconciliation_status: '',
+    };
+    general.rows = [servedClosed, servedOpen, unserved];
+    general.row_count = 3;
+    general.total_amount_ntd = 24000;
     vi.mocked(weeklyOperationsReportQueryClient.query).mockResolvedValue(report);
 
     render(<FinanceGovernmentSubsidyList onCase={vi.fn()} />);
     const table = await screen.findByRole('table', { name: '一般市民補助案件統計明細' });
-    expect(within(table).getAllByRole('row')).toHaveLength(3);
-    expect(screen.getByText('2筆｜NT$ 12,000')).toBeInTheDocument();
-    const row = within(table).getByRole('row', { name: /115000099/ });
-    const cells = within(row).getAllByRole('cell').map((cell) => cell.textContent);
-    expect([cells[7], cells[8], cells[10], cells[12]]).toEqual(['0', '0.00', 'NT$ 0', '結案']);
+    expect(within(table).getAllByRole('row')).toHaveLength(4);
+    expect(screen.getByText('3筆｜NT$ 24,000')).toBeInTheDocument();
+    const openCells = within(within(table).getByRole('row', { name: /115000008/ })).getAllByRole('cell').map((cell) => cell.textContent);
+    expect(openCells[12]).toBe('');
+    const unservedCells = within(within(table).getByRole('row', { name: /115000099/ })).getAllByRole('cell').map((cell) => cell.textContent);
+    expect([unservedCells[7], unservedCells[8], unservedCells[10], unservedCells[12]]).toEqual(['0', '0.00', 'NT$ 0', '']);
   });
 
   it('日期範圍與 reload 變更會清除 stale export success', async () => {

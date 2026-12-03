@@ -102,7 +102,7 @@ class SubsidyFact:
     address: str | None
     application_roc_year: int | None = None
     claim_period_label: str = ""
-    reconciliation_status: str = "結案"
+    reconciliation_status: str = ""
     notes: str = ""
     staff_union_no: str | None = None
     district: str | None = None
@@ -223,7 +223,7 @@ class WeeklySubsidyRow:
     address: str
     application_roc_year: int | None = None
     claim_period_label: str = ""
-    reconciliation_status: str = "結案"
+    reconciliation_status: str = ""
     notes: str = ""
     staff_union_no: str | None = None
     district: str | None = None
@@ -427,16 +427,22 @@ class WeeklyOperationsReportQuery:
             case_rows.append(self._case_row(fact, serial_number=idx, month_label=month_str))
         case_rows_tuple = tuple(case_rows)
 
+        service_facts = tuple(self._facts.list_service_facts(start_date, end_date))
         service_rows = tuple(
             self._service_row(fact, idx)
-            for idx, fact in enumerate(self._facts.list_service_facts(start_date, end_date), start=1)
+            for idx, fact in enumerate(service_facts, start=1)
         )
+        service_end_by_case = {
+            fact.case_no: fact.case_last_service_date
+            for fact in service_facts
+            if fact.case_last_service_date is not None
+        }
         incomplete_service_count = sum(bool(row.data_quality_codes) for row in service_rows)
         subsidies = self._facts.list_subsidy_facts(start_date, end_date)
         subsidy_partitions = (
-            self._subsidy_partition("general", subsidies.general),
-            self._subsidy_partition("subsidized", subsidies.subsidized),
-            self._subsidy_partition("indigenous", subsidies.indigenous),
+            self._subsidy_partition("general", subsidies.general, end_date, service_end_by_case),
+            self._subsidy_partition("subsidized", subsidies.subsidized, end_date, service_end_by_case),
+            self._subsidy_partition("indigenous", subsidies.indigenous, end_date, service_end_by_case),
         )
         weekly_metrics = tuple(self._facts.list_weekly_metrics(start_date, end_date))
 
@@ -665,10 +671,24 @@ class WeeklyOperationsReportQuery:
         )
 
     @staticmethod
-    def _subsidy_partition(kind: str, facts: tuple[SubsidyFact, ...]) -> WeeklySubsidyPartition:
-        return WeeklySubsidyPartition(
-            citizen_kind=kind,
-            rows=tuple(
+    def _subsidy_partition(
+        kind: str,
+        facts: tuple[SubsidyFact, ...],
+        report_end_date: date,
+        service_end_by_case: dict[str, date],
+    ) -> WeeklySubsidyPartition:
+        rows: list[WeeklySubsidyRow] = []
+        for fact in facts:
+            # 同源最後服務日：優先取每週服務中與工時的 case_last_service_date，無則取 fact.service_end
+            # 成立後未服務（零服務）無實際服務日 → 留空
+            last_service_date = service_end_by_case.get(fact.case_no) or fact.service_end
+            is_closed = (
+                fact.reconciliation_status != OrderLifecycleStatus.ESTABLISHED_UNSERVED
+                and last_service_date is not None
+                and last_service_date <= report_end_date
+            )
+            reconciliation_status = "結案" if is_closed else ""
+            rows.append(
                 WeeklySubsidyRow(
                     serial_number=fact.serial_number,
                     case_no=fact.case_no,
@@ -682,17 +702,19 @@ class WeeklyOperationsReportQuery:
                     unit_price_ntd=fact.unit_price_ntd,
                     employer_name=_canonical_name(fact.employer_name),
                     staff_name=_canonical_name(fact.staff_name),
-            staff_union_no=fact.staff_union_no,
+                    staff_union_no=fact.staff_union_no,
                     identity_card=_canonical_identity_card(fact.identity_card),
                     address=str(fact.address or "").strip() or "—",
                     application_roc_year=fact.application_roc_year,
                     claim_period_label=fact.claim_period_label or "",
-                    reconciliation_status=fact.reconciliation_status or "結案",
+                    reconciliation_status=reconciliation_status,
                     notes=fact.notes or "",
                     district=fact.district,
                 )
-                for fact in facts
-            ),
+            )
+        return WeeklySubsidyPartition(
+            citizen_kind=kind,
+            rows=tuple(rows),
         )
 
     @staticmethod

@@ -728,7 +728,7 @@ def test_weekly_subsidy_established_unserved_increases_count_not_amount_in_json_
     assert isinstance(row["subsidy_hours"], str) and Decimal(row["subsidy_hours"]) == 0
     assert isinstance(row["subsidy_days"], str) and Decimal(row["subsidy_days"]) == 0
     assert (row["service_days"], row["subsidy_amount_ntd"], row["unit_price_ntd"]) == (0, 0, 0)
-    assert row["reconciliation_status"] == "成立後未服務"
+    assert row["reconciliation_status"] == ""
     assert (subsidized["row_count"], subsidized["total_amount_ntd"]) == (1, 0)
     carried_in, = subsidized["rows"]
     assert (carried_in["case_no"], carried_in["application_roc_year"], carried_in["claim_period_label"]) == (
@@ -742,7 +742,7 @@ def test_weekly_subsidy_established_unserved_increases_count_not_amount_in_json_
     assert (sheet["G3"].value, sheet["K3"].value) == (1, 0)
     for case_no in ("115000099", "114000098"):
         exported_row, = (row for row in sheet.values if row[1] == case_no)
-        assert (exported_row[7], exported_row[8], exported_row[10], exported_row[12]) == (0, 0, 0, "結案")
+        assert (exported_row[7], exported_row[8], exported_row[10], exported_row[12] or "") == (0, 0, 0, "")
         assert exported_row[13] == "2026年第三季"
 
     repeated = client.get("/api/v1/operations-reports/weekly", params=params)
@@ -1119,3 +1119,114 @@ def test_service_facts_sql_computes_untruncated_case_last_service_date():
     assert "GROUP BY a2.case_no" in _SERVICE_FACTS_SQL
     assert "ss2.work_date >=" not in _SERVICE_FACTS_SQL
     assert "ss2.work_date <=" not in _SERVICE_FACTS_SQL
+
+
+def test_weekly_subsidy_reconciliation_status_follows_report_end_date_and_export_header():
+    class PeriodClosingFacts(_Facts):
+        def list_case_facts(self, _start_date, _end_date):
+            return []
+
+        def list_weekly_metrics(self, _start_date, _end_date):
+            return []
+
+        def list_service_facts(self, _start_date, _end_date):
+            return [
+                WeeklyServiceFact(
+                    201, "115000302", "週內結束雇主", "甲月嫂", date(2026, 11, 23), date(2026, 12, 10),
+                    8, 5, date(2026, 11, 30), date(2026, 12, 6), "服務中", "active",
+                    case_last_service_date=date(2026, 12, 4),
+                ),
+            ]
+
+        def list_subsidy_facts(self, _start_date, _end_date):
+            def row(
+                serial: int,
+                case_no: str,
+                start: date | None,
+                end: date | None,
+                *,
+                hours: Decimal = Decimal("40"),
+                days: Decimal = Decimal("5"),
+                service_days: int = 5,
+                amount: int = 12000,
+                unit_price: int = 300,
+                status: str = "",
+                eligibility: str = "一般市民",
+            ) -> SubsidyFact:
+                return SubsidyFact(
+                    serial, case_no, eligibility, start, end,
+                    hours, days, service_days, amount, unit_price,
+                    "王小美", "陳月嫂", "A123456789", "完整地址",
+                    application_roc_year=115,
+                    claim_period_label="2026年第四季",
+                    reconciliation_status=status,
+                )
+
+            return SubsidyFacts(
+                general=(
+                    row(1, "115000301", date(2026, 3, 1), date(2026, 3, 21)),
+                    row(2, "115000302", date(2026, 11, 23), date(2026, 12, 10)),
+                    row(3, "115000303", date(2026, 11, 30), date(2026, 12, 20)),
+                    row(4, "115000304", date(2026, 12, 10), date(2026, 12, 25)),
+                ),
+                subsidized=(
+                    row(
+                        1, "115000306", date(2026, 11, 30), date(2026, 11, 30),
+                        hours=Decimal(0), days=Decimal(0), service_days=0,
+                        amount=0, unit_price=0, status="成立後未服務", eligibility="補助市民",
+                    ),
+                ),
+            )
+
+    app = _app()
+    app.dependency_overrides[get_weekly_operations_report_query] = lambda: WeeklyOperationsReportQuery(
+        PeriodClosingFacts(), lambda: datetime(2026, 12, 3, 12, tzinfo=TAIPEI_TIME_ZONE),
+    )
+    client = TestClient(app)
+    params = {"start_date": "2026-11-30", "end_date": "2026-12-06"}
+
+    response = client.get("/api/v1/operations-reports/weekly", params=params)
+    assert response.status_code == 200
+    partitions = response.json()["data"]["subsidy_partitions"]
+    status_by_case = {
+        row["case_no"]: row["reconciliation_status"]
+        for partition in partitions
+        for row in partition["rows"]
+    }
+    assert status_by_case == {
+        "115000301": "結案",
+        "115000302": "結案",
+        "115000303": "",
+        "115000304": "",
+        "115000306": "",
+    }
+
+    # 無結束日情境在 Query 層也應留空
+    no_end_partition = WeeklyOperationsReportQuery._subsidy_partition(
+        "general",
+        (
+            SubsidyFact(
+                5, "115000305", "一般市民", date(2026, 12, 1), None,
+                Decimal("40"), Decimal("5"), 5, 12000, 300,
+                "王小美", "陳月嫂", "A123456789", "完整地址",
+            ),
+        ),
+        date(2026, 12, 6),
+        {},
+    )
+    assert no_end_partition.rows[0].reconciliation_status == ""
+
+    export = client.get("/api/v1/operations-reports/weekly/export", params=params)
+    assert export.status_code == 200
+    sheet = load_workbook(BytesIO(export.content), data_only=True)["補助案件統計表"]
+    assert sheet.cell(row=7, column=13).value == "結案"
+    all_cells = [str(cell) for row in sheet.iter_rows(values_only=True) for cell in row if cell is not None]
+    assert "結案/核銷" not in all_cells
+    subtotal_row, = (row for row in sheet.iter_rows(values_only=True) if row[5] == "社福市民總計:")
+    assert subtotal_row[12] == "結案"
+    exported_status = {
+        row[1]: (row[12] if row[12] is not None else "")
+        for row in sheet.iter_rows(min_row=8, values_only=True)
+        if row[1] in status_by_case
+    }
+    assert exported_status == status_by_case

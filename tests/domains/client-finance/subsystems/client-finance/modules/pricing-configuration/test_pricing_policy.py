@@ -98,7 +98,7 @@ def test_current_policy_selects_40_and_120_without_merging_names():
     policy.validate_current_identity_names()
     general, subsidized = policy.for_case('一般市民'), policy.for_case('補助市民')
     assert (general.subsidy_hours, subsidized.subsidy_hours) == (40, 120)
-    assert (general.client_charge(Decimal(100)), subsidized.client_charge(Decimal(100))) == (30000, 0)
+    assert (general.client_charge(Decimal(100), apply_daily_cap=False), subsidized.client_charge(Decimal(100), apply_daily_cap=False)) == (30000, 0)
     assert (general.subsidy_return(Decimal(100)), subsidized.subsidy_return(Decimal(100))) == (12000, 0)
 
 
@@ -769,3 +769,55 @@ def test_pricing_read_does_not_turn_missing_charge_days_into_zero(recorded, expe
     assert (impact.case_total_amount, impact.client_amount, impact.staff_total_amount) == expected
     assert impact.union_income_amount is None
     assert impact.covered_hours is None
+
+
+def test_daily_subsidy_hours_cap_applies_to_domain_pricing_and_rejects_non_citizen_nonzero():
+    from infrastructure.mysql.pricing_configuration_repository import terms_from_payload
+    from api.schemas.accounting_pricing import CasePricingTermsBody
+
+    legacy_citizen = terms_from_payload({
+        "identity_name": "一般市民",
+        "rule": "citizen",
+        "subsidy_hours": "40",
+        "client": {"covered": 300, "excess": 400},
+        "payroll": {"covered": 300, "excess": 400},
+    })
+    assert legacy_citizen.daily_subsidy_hours == Decimal("4")
+
+    legacy_social = terms_from_payload({
+        "identity_name": "補助市民",
+        "rule": "social",
+        "subsidy_hours": "120",
+        "client": {"covered": 350, "excess": 400},
+        "payroll": {"covered": 350, "excess": 400},
+    })
+    assert legacy_social.daily_subsidy_hours == Decimal("8")
+
+    # 一般市民 8h x 7 天（未滿 10 天）-> 每日補助上限 4h -> 28h 補助內, 28h 超額
+    seven_days = tuple(PricingServiceDay(date(2026, 12, d), Decimal(8)) for d in range(1, 8))
+    impact_7 = pricing_impact(
+        legacy_citizen,
+        CasePricingFacts("CASE-7D", 0, (1, 1, 1, 0, 1, 1), legacy_citizen, "policy", seven_days, 0),
+    )
+    assert (impact_7.covered_hours, impact_7.excess_hours, impact_7.subsidy_amount, impact_7.subsidy_return_amount) == (
+        Decimal("28"), Decimal("28"), 8400, 8400,
+    )
+
+    # 非市民：daily_subsidy_hours 固定 0，後端拒絕非零值
+    with pytest.raises(ValueError, match="pricing_non_citizen_daily_subsidy_hours_must_be_zero"):
+        CasePricingTermsBody(
+            identity_name="非市民",
+            rule="non_citizen",
+            subsidy_hours=0,
+            daily_subsidy_hours=2,
+            client={"covered": 0, "excess": 320},
+            payroll={"covered": 0, "excess": 320},
+        ).domain()
+
+    # 調整每日上限為 6 小時時，套用新上限的案件按 6h/日計算
+    updated_citizen = replace(legacy_citizen, daily_subsidy_hours=Decimal("6"))
+    impact_6 = pricing_impact(
+        updated_citizen,
+        CasePricingFacts("CASE-6H", 0, (1, 1, 1, 0, 1, 1), updated_citizen, "policy", seven_days, 0),
+    )
+    assert (impact_6.covered_hours, impact_6.subsidy_amount) == (Decimal("40"), 12000)

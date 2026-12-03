@@ -16,7 +16,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 
 from domains.case_import.order_information import project_order_information
-from domains.client_finance.subsidy_coverage import default_subsidy_hour_cap, normalize_subsidy_policy_identity
+from domains.client_finance.subsidy_coverage import default_daily_subsidy_hour_cap, default_subsidy_hour_cap, normalize_subsidy_policy_identity
 from domains.orders.lifecycle import OrderLifecycleStatus
 from infrastructure.mysql.pricing_configuration_repository import CASE_PRICING_FACTS_SQL
 
@@ -127,6 +127,7 @@ def _fetch_completed_cases(connection_factory: Callable[[], Any]) -> list[dict]:
                 f"""
                 SELECT o.case_no, o.status AS order_status, c.identity_status, o.actual_start_date,
                        pricing.pricing_active,pricing.pricing_rule,pricing.pricing_subsidy_hours,
+                       pricing.pricing_daily_subsidy_hours,
                        pricing.pricing_override_active,pricing.pricing_payroll_covered,pricing.pricing_twins_payroll_covered,
                        o.actual_end_date, o.service_days, o.service_hours_per_day,
                        c.name AS employer_name, c.district AS employer_district, c.address AS employer_address,
@@ -211,6 +212,7 @@ def _select_established_cases(
                 f"""
                 SELECT o.case_no, o.status AS order_status, c.identity_status,
                        pricing.pricing_active,pricing.pricing_rule,pricing.pricing_subsidy_hours,
+                       pricing.pricing_daily_subsidy_hours,
                        pricing.pricing_override_active,pricing.pricing_payroll_covered,pricing.pricing_twins_payroll_covered,
                        COALESCE(o.actual_start_date, o.start_date) AS actual_start_date,
                        COALESCE(o.actual_end_date, o.end_date) AS actual_end_date,
@@ -422,11 +424,22 @@ def _subsidy_terms(
     total_service_hours: Decimal,
     payroll_hourly_rate_ntd: object | None = None,
     subsidy_hour_limit: object | None = None,
+    *,
+    service_days: Decimal | None = None,
+    daily_hours: Decimal | None = None,
+    daily_subsidy_hours: object | None = None,
 ) -> tuple[Decimal, Decimal]:
     hour_limit = _subsidy_hour_limit(eligibility) if subsidy_hour_limit is None else Decimal(str(subsidy_hour_limit))
     if hour_limit <= 0:
         return Decimal("0"), Decimal("0")
-    subsidy_hours = min(hour_limit, total_service_hours)
+    if service_days is not None and daily_hours is not None:
+        daily_cap = default_daily_subsidy_hour_cap(eligibility) if daily_subsidy_hours is None else Decimal(str(daily_subsidy_hours))
+        effective_daily = min(daily_hours, daily_cap)
+        if effective_daily <= 0 or service_days <= 0:
+            return Decimal("0"), Decimal("0")
+        subsidy_hours = min(hour_limit, service_days * effective_daily)
+    else:
+        subsidy_hours = min(hour_limit, total_service_hours)
     if payroll_hourly_rate_ntd is None:
         raise ValueError("government_subsidy_payroll_rate_snapshot_missing")
     return subsidy_hours, Decimal(str(payroll_hourly_rate_ntd))
@@ -463,14 +476,22 @@ def project_receivable_estimate(source: dict, *, require_frozen_rate: bool = Fal
     days, hours = Decimal(str(days)), Decimal(str(hours))
     if not days.is_finite() or not hours.is_finite() or days <= 0 or hours <= 0:
         return SubsidyReceivableEstimate(None, "service_volume_pending")
-    total_hours, _ = _service_volume(source, hours, days)
+    total_hours, effective_days = _service_volume(source, hours, days)
     rate = _effective_payroll_rate(source, require_frozen_rate=require_frozen_rate)
     if rate is None:
         return SubsidyReceivableEstimate(None, "rate_snapshot_missing")
     rate = Decimal(str(rate))
     if not rate.is_finite() or rate <= 0:
         return SubsidyReceivableEstimate(None, "rate_snapshot_missing")
-    subsidy_hours, unit_price = _subsidy_terms(source["identity_status"], total_hours, rate, source.get("pricing_subsidy_hours"))
+    subsidy_hours, unit_price = _subsidy_terms(
+        source["identity_status"],
+        total_hours,
+        rate,
+        source.get("pricing_subsidy_hours"),
+        service_days=Decimal(str(effective_days or 0)),
+        daily_hours=hours,
+        daily_subsidy_hours=source.get("pricing_daily_subsidy_hours"),
+    )
     amount = subsidy_hours * unit_price
     if not amount.is_finite() or amount != amount.to_integral_value():
         return SubsidyReceivableEstimate(None, "amount_not_integer")
@@ -557,21 +578,31 @@ def _to_register_row(source: dict) -> dict | None:
         daily_hours,
         service_days,
     )
+    daily_cap = (
+        default_daily_subsidy_hour_cap(source.get("identity_status"))
+        if source.get("pricing_daily_subsidy_hours") is None
+        else Decimal(str(source.get("pricing_daily_subsidy_hours")))
+    )
+    effective_daily = min(daily_hours, daily_cap)
     subsidy_hours, unit_price = _subsidy_terms(
         source.get("identity_status"),
         total_service_hours,
         _effective_payroll_rate(source),
         source.get("pricing_subsidy_hours"),
+        service_days=Decimal(str(displayed_service_days or 0)),
+        daily_hours=daily_hours,
+        daily_subsidy_hours=source.get("pricing_daily_subsidy_hours"),
     )
     if (
         subsidy_hours <= 0
         or unit_price <= 0
+        or effective_daily <= 0
     ):
         return None
 
     return _register_row(
         source, actual_start, actual_end, subsidy_hours,
-        (subsidy_hours / daily_hours).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+        (subsidy_hours / effective_daily).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
         displayed_service_days, unit_price,
     )
 

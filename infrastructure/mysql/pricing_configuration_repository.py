@@ -42,6 +42,7 @@ CASE_PRICING_FACTS_SQL = f"""SELECT o.case_no,1 AS pricing_active,
  (e.id IS NOT NULL) AS pricing_override_active,
  COALESCE(JSON_UNQUOTE(JSON_EXTRACT(e.pricing_json,'$.rule')),i.rule_name) AS pricing_rule,
  COALESCE(JSON_UNQUOTE(JSON_EXTRACT(e.pricing_json,'$.subsidy_hours')),i.subsidy_hours) AS pricing_subsidy_hours,
+ COALESCE(JSON_UNQUOTE(JSON_EXTRACT(e.pricing_json,'$.daily_subsidy_hours')),i.daily_subsidy_hours) AS pricing_daily_subsidy_hours,
  COALESCE(JSON_UNQUOTE(JSON_EXTRACT(e.pricing_json,'$.client.covered')),i.client_covered) AS pricing_client_covered,
  COALESCE(JSON_UNQUOTE(JSON_EXTRACT(e.pricing_json,'$.client.excess')),i.client_excess) AS pricing_client_excess,
  COALESCE(JSON_UNQUOTE(JSON_EXTRACT(e.pricing_json,'$.payroll.covered')),i.payroll_covered) AS pricing_payroll_covered,
@@ -52,7 +53,8 @@ FROM orders o JOIN clients c ON c.id=o.client_id
 LEFT JOIN accounting_pricing_policies p ON p.id=o.pricing_policy_id
 LEFT JOIN JSON_TABLE(p.policy_json,'$.identities[*]' COLUMNS (
  identity_name VARCHAR(100) PATH '$.identity_name', rule_name VARCHAR(20) PATH '$.rule',
- subsidy_hours VARCHAR(100) PATH '$.subsidy_hours', client_covered VARCHAR(30) PATH '$.client.covered',
+ subsidy_hours VARCHAR(100) PATH '$.subsidy_hours', daily_subsidy_hours VARCHAR(100) PATH '$.daily_subsidy_hours',
+ client_covered VARCHAR(30) PATH '$.client.covered',
  client_excess VARCHAR(30) PATH '$.client.excess', payroll_covered VARCHAR(30) PATH '$.payroll.covered',
  payroll_excess VARCHAR(30) PATH '$.payroll.excess'
 )) i ON BINARY i.identity_name=BINARY {BOUND_POLICY_IDENTITY_SQL}
@@ -83,8 +85,10 @@ def _event_rate_authority(payload: object) -> HistoricalRateAuthority:
 
 def terms_from_payload(value):
     value = _object(value)
+    daily = value.get("daily_subsidy_hours")
     return CasePricingTerms(value["identity_name"], IdentityRule(value["rule"]), Decimal(str(value["subsidy_hours"])),
-        HourlyRates(**value["client"]), HourlyRates(**value["payroll"]), value.get("deposit_service_days"))
+        HourlyRates(**value["client"]), HourlyRates(**value["payroll"]), value.get("deposit_service_days"),
+        Decimal(str(daily)) if daily is not None else None)
 
 
 def policy_from_payload(value):
@@ -328,7 +332,8 @@ def query_case_pricing_total(
 
 
 def payroll_tiers(terms):
-    return TieredPayrollRate(terms.payroll.covered, terms.payroll.excess, terms.subsidy_hours, terms.rule is IdentityRule.SOCIAL)
+    return TieredPayrollRate(terms.payroll.covered, terms.payroll.excess, terms.subsidy_hours,
+        terms.rule is IdentityRule.SOCIAL, terms.daily_subsidy_hours)
 
 
 def citizen_reclassification_terms(cursor, order_row, *, lock=False):
@@ -845,7 +850,7 @@ def _person_amounts(terms: CasePricingTerms, facts: CasePricingFacts, *,
         elif own_rate:
             salary = legacy_historical_service_salary(person, person.hours)
         else:
-            covered, excess = price_hours(((person.hours, False),), payroll_tiers(terms), consumed or Decimal(0))
+            covered, excess = price_hours(((person.hours, False),), payroll_tiers(terms), consumed or Decimal(0), apply_daily_cap=False)
             salary = covered + excess
         if consumed is not None:
             consumed += person.hours

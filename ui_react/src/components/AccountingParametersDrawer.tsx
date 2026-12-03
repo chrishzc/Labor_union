@@ -7,6 +7,7 @@ import React, { useEffect, useEffectEvent, useRef, useState } from 'react';
 import {
   accountingPricingClient,
   type CasePricing,
+  defaultDailySubsidyHours,
   type PricingPreview,
   type PricingTerms,
   PricingTermsSchema,
@@ -97,6 +98,11 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
   const birthDraftChanges = isOpen && birthChanged ? [{ label: '胎數', before: savedBirthLabel, after: birthCount }] : [];
   const pricingDraftChanges = isOpen && current && draft ? [
     { label: '補助上限', before: String(current.terms.subsidy_hours), after: String(draft.subsidy_hours) },
+    {
+      label: '每日最高補助時數上限',
+      before: String(current.terms.daily_subsidy_hours ?? defaultDailySubsidyHours(current.terms.identity_name, current.terms.rule)),
+      after: String(draft.daily_subsidy_hours ?? defaultDailySubsidyHours(draft.identity_name, draft.rule)),
+    },
     ...(['client', 'payroll'] as const).flatMap(owner => (['covered', 'excess'] as const).map(tier => ({
       label: `${owner === 'client' ? '客戶' : '月嫂'}${tier === 'covered' ? '補助內' : '超額'}時薪`,
       before: String(current.terms[owner][tier]), after: String(draft[owner][tier]),
@@ -410,6 +416,31 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
                 />
                 <p className="accounting-drawer-hint">
                   補助上限按本案實際服務時數累計，超過上限的時數按用盡後時薪計價。
+                </p>
+              </div>
+
+              <div className="accounting-drawer-form-group">
+                <label className="accounting-drawer-label" htmlFor="param-daily-subsidy-hours">
+                  ⏱️ 每日最高補助時數上限（小時）
+                </label>
+                <input
+                  id="param-daily-subsidy-hours"
+                  type="number"
+                  min="0"
+                  max="24"
+                  step="0.5"
+                  className="form-input"
+                  value={draft.daily_subsidy_hours ?? defaultDailySubsidyHours(draft.identity_name, draft.rule)}
+                  disabled={pricingFieldsDisabled || draft.rule === 'non_citizen'}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      daily_subsidy_hours: Math.min(24, Math.max(0, Number(e.target.value))),
+                    })
+                  }
+                />
+                <p className="accounting-drawer-hint">
+                  每日補助內時數以本上限與實際服務時數較小值為準。
                 </p>
               </div>
 

@@ -23,12 +23,15 @@ class CasePricingTermsBody(PricingModel):
     identity_name: str = Field(min_length=1, max_length=100)
     rule: Literal["citizen", "social", "non_citizen"]
     subsidy_hours: float = Field(ge=0, multiple_of=0.5, allow_inf_nan=False)
+    daily_subsidy_hours: float | None = Field(default=None, ge=0, le=24, multiple_of=0.5, allow_inf_nan=False)
     client: HourlyRatesBody
     payroll: HourlyRatesBody
 
     def domain(self):
+        daily = Decimal(str(self.daily_subsidy_hours)) if self.daily_subsidy_hours is not None else None
         return CasePricingTerms(self.identity_name.strip(), IdentityRule(self.rule), Decimal(str(self.subsidy_hours)),
-            HourlyRates(**self.client.model_dump()), HourlyRates(**self.payroll.model_dump()))
+            HourlyRates(**self.client.model_dump()), HourlyRates(**self.payroll.model_dump()),
+            daily_subsidy_hours=daily)
 
 
 class PolicyIdentityBody(CasePricingTermsBody):

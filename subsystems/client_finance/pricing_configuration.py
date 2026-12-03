@@ -308,7 +308,8 @@ def _base_pricing_impact(terms: CasePricingTerms, facts: CasePricingFacts, *,
         hours = facts.historical_service_hours
         covered, excess = terms.split_hours(hours)
         staff_covered, staff_excess = price_hours(((hours, False),),
-            TieredPayrollRate(terms.payroll.covered, terms.payroll.excess, terms.subsidy_hours, terms.rule.value == "social"))
+            TieredPayrollRate(terms.payroll.covered, terms.payroll.excess, terms.subsidy_hours, terms.rule.value == "social", terms.daily_subsidy_hours),
+            apply_daily_cap=False)
         if facts.historical_people and all(person.hours is not None for person in facts.historical_people):
             consumed = Decimal(0)
             staff_covered = staff_excess = 0
@@ -326,7 +327,7 @@ def _base_pricing_impact(terms: CasePricingTerms, facts: CasePricingFacts, *,
                     excess_amount = legacy_historical_service_salary(person, person.hours - covered_hours)
                 else:
                     covered_amount, excess_amount = price_hours(((person.hours, False),),
-                        TieredPayrollRate(terms.payroll.covered, terms.payroll.excess, terms.subsidy_hours, terms.rule.value == "social"), consumed)
+                        TieredPayrollRate(terms.payroll.covered, terms.payroll.excess, terms.subsidy_hours, terms.rule.value == "social", terms.daily_subsidy_hours), consumed, apply_daily_cap=False)
                 staff_covered += covered_amount
                 staff_excess += excess_amount
                 consumed += person.hours
@@ -334,16 +335,20 @@ def _base_pricing_impact(terms: CasePricingTerms, facts: CasePricingFacts, *,
         staff_total = staff_covered + staff_excess + facts.floor_fee + facts.payroll_adjustment
         if facts.historical and (not facts.historical_people or any(person.hours is None for person in facts.historical_people)):
             staff_covered = staff_excess = staff_total = None
-        return PricingImpact(covered, excess, 0 if full_subsidy else terms.client_charge(hours) + facts.floor_fee,
+        return PricingImpact(covered, excess, 0 if full_subsidy else terms.client_charge(hours, apply_daily_cap=False) + facts.floor_fee,
             staff_covered, staff_excess, staff_total,
-            calculate_case_total_amount(terms, ((hours, False),), facts.floor_fee) if full_subsidy else
+            calculate_case_total_amount(terms, ((hours, False),), facts.floor_fee, apply_daily_cap=False) if full_subsidy else
             subsidy_claim_amount(hours, terms.subsidy_hours, terms.payroll.covered), terms.subsidy_return(hours))
     service_hours = tuple((day.hours, day.double_pay) for day in sorted(facts.days, key=lambda item: item.occurred_on))
     total_hours = sum((hours for hours, _ in service_hours), Decimal(0))
-    covered, excess = terms.split_hours(total_hours)
+    daily_cap = terms.daily_subsidy_hours if terms.daily_subsidy_hours is not None else terms.subsidy_hours
+    covered = Decimal(0)
+    for hours, _ in service_hours:
+        covered += min(hours, daily_cap, max(Decimal(0), terms.subsidy_hours - covered))
+    excess = total_hours - covered
     staff_covered, staff_excess = price_hours(
         service_hours,
-        TieredPayrollRate(terms.payroll.covered, terms.payroll.excess, terms.subsidy_hours, terms.rule.value == "social"),
+        TieredPayrollRate(terms.payroll.covered, terms.payroll.excess, terms.subsidy_hours, terms.rule.value == "social", terms.daily_subsidy_hours),
     )
     staff_total = staff_covered + staff_excess + facts.floor_fee + facts.payroll_adjustment
     if terms.is_full_subsidy(total_hours):
@@ -353,11 +358,12 @@ def _base_pricing_impact(terms: CasePricingTerms, facts: CasePricingFacts, *,
     consumed = Decimal(0)
     client = facts.floor_fee
     for hours, double_pay in service_hours:
+        day_covered = min(hours, daily_cap, max(Decimal(0), terms.subsidy_hours - consumed))
         client += terms.client_charge(hours, consumed) * (2 if double_pay else 1)
-        consumed += hours
+        consumed += day_covered
     return PricingImpact(covered, excess, client, staff_covered,
-        staff_excess, staff_total, subsidy_claim_amount(total_hours, terms.subsidy_hours, terms.payroll.covered),
-        terms.subsidy_return(total_hours))
+        staff_excess, staff_total, subsidy_claim_amount(covered, terms.subsidy_hours, terms.payroll.covered),
+        terms.subsidy_return(covered))
 
 
 def _holiday_premium(terms: CasePricingTerms, facts: CasePricingFacts, *, payroll: bool = False) -> int:

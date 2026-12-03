@@ -477,13 +477,14 @@ describe('AccountingParametersDrawer component', () => {
     expect(identity).toHaveValue(label);
     expect(identity).toHaveAttribute('readonly');
     if (name !== label) expect(screen.getByText(`原版本名稱：${name}`)).toBeVisible();
-    const cap = screen.getByLabelText(/補助時數上限/);
+    const cap = screen.getByLabelText(/^(?:⏱️\s*)?補助時數上限/);
+    const dailyCap = screen.getByLabelText(/每日最高補助時數上限/);
     const clientCovered = screen.getByLabelText('補助範圍內客戶時薪');
     const payrollCovered = screen.getByLabelText('補助範圍內月嫂時薪');
     expect(cap).toHaveValue(hours);
     expect(clientCovered).toHaveValue(covered);
     expect(payrollCovered).toHaveValue(covered);
-    for (const input of [cap, clientCovered, payrollCovered]) {
+    for (const input of [cap, dailyCap, clientCovered, payrollCovered]) {
       if (rule === 'non_citizen') expect(input).toBeDisabled();
       else expect(input).toBeEnabled();
     }

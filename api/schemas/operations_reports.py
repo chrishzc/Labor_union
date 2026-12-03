@@ -94,7 +94,13 @@ class WeeklyOperationsSubsidyRowView(GovernmentSubsidyReportRowView):
     @model_validator(mode="after")
     def validate_subsidy_volume(self) -> "WeeklyOperationsSubsidyRowView":
         volume = (self.subsidy_hours, self.subsidy_days, self.service_days)
-        if self.reconciliation_status == OrderLifecycleStatus.ESTABLISHED_UNSERVED:
+        is_zero_service = (
+            self.service_days == 0
+            or self.reconciliation_status == OrderLifecycleStatus.ESTABLISHED_UNSERVED
+        )
+        if is_zero_service:
+            if self.reconciliation_status not in ("", OrderLifecycleStatus.ESTABLISHED_UNSERVED):
+                raise ValueError("established unserved requires unclosed reconciliation status")
             if any(value != 0 for value in (*volume, self.subsidy_amount_ntd, self.unit_price_ntd)):
                 raise ValueError("established unserved requires zero subsidy and service days")
         elif any(value <= 0 for value in volume):

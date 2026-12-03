@@ -17,7 +17,7 @@ def test_invalid_effective_schedule_is_unknown_and_cannot_be_exported_as_payable
     source = {"case_no":"SYNTHETIC", "identity_status":"一般市民", "order_status":"服務中",
               "service_days":6, "service_hours_per_day":8, "payroll_hourly_rate_ntd":300,
               "actual_start_date":date(2026,10,19), "actual_end_date":date(2026,10,24)}
-    assert register.project_receivable_estimate(source).amount_ntd == 12000
+    assert register.project_receivable_estimate(source).amount_ntd == 7200
     invalid = {**source,"scheduling_source_invalid":1}
     estimate = register.project_receivable_estimate(invalid)
     assert estimate.amount_ntd is None
@@ -30,7 +30,7 @@ def test_receivable_estimate_reuses_caps_and_frozen_rates_and_never_fills_unknow
     general = {"identity_status": "一般市民", "order_status": "服務中", "service_days": 20, "service_hours_per_day": 8, "payroll_hourly_rate_ntd": 300}
     assert register.project_receivable_estimate(general).amount_ntd == 12000
     assert register.project_receivable_estimate({**general, "identity_status": "補助市民", "payroll_hourly_rate_ntd": 350}).amount_ntd == 42000
-    assert register.project_receivable_estimate({**general, "service_days": 1}).amount_ntd == 2400
+    assert register.project_receivable_estimate({**general, "service_days": 1}).amount_ntd == 1200
     assert register.project_receivable_estimate({**general, "survey_details": {"特殊計費:胎數": "雙胞胎"}}).amount_ntd == 18000
     for key, value, reason in [("payroll_hourly_rate_ntd", None, "rate_snapshot_missing"), ("service_days", None, "service_volume_pending"), ("service_hours_per_day", 0, "service_volume_pending"), ("identity_status", None, "eligibility_pending")]:
         estimate = register.project_receivable_estimate({**general, key: value})
@@ -134,7 +134,7 @@ def test_quarterly_register_includes_established_orders_without_claim_batch():
 
     assert [row["\u5e02\u5e9c\u8a02\u55ae\u865f\u78bc"] for row in result["general_citizen_rows"]] == ["115000002"]
     assert [row["\u5e02\u5e9c\u8a02\u55ae\u865f\u78bc"] for row in result["subsidized_citizen_rows"]] == ["115000001"]
-    assert result["general_citizen_rows"][0]["補助天數"] == Decimal("5.00")
+    assert result["general_citizen_rows"][0]["補助天數"] == Decimal("10.00")
     assert result["general_citizen_rows"][0]["補助款金額"] == Decimal("12000")
     assert result["general_citizen_rows"][0]["服務人員"] == "月嫂甲"
     assert result["general_citizen_rows"][0]["身分證字號"] == "A123456789"
@@ -361,8 +361,8 @@ def test_register_caps_subsidy_hours_at_case_total_service_hours():
         "survey_details": {},
     })
 
-    assert row["補助時數"] == Decimal("27")
-    assert row["補助款金額"] == Decimal("8100")
+    assert row["補助時數"] == Decimal("12")
+    assert row["補助款金額"] == Decimal("3600")
 
 
 def test_cancelled_order_uses_only_confirmed_official_service_hours():
@@ -379,8 +379,8 @@ def test_cancelled_order_uses_only_confirmed_official_service_hours():
     })
 
     assert row["服務天數"] == 4
-    assert row["補助時數"] == Decimal("32")
-    assert row["補助款金額"] == Decimal("14400")
+    assert row["補助時數"] == Decimal("16")
+    assert row["補助款金額"] == Decimal("7200")
 
 
 def test_register_uses_case_payroll_snapshot_as_subsidy_unit_price():
@@ -393,7 +393,7 @@ def test_register_uses_case_payroll_snapshot_as_subsidy_unit_price():
         "survey_details": {"特殊計費:胎數": "雙胞胎"},
     })
 
-    assert row["補助時數"] == Decimal("40")
+    assert row["補助時數"] == Decimal("20")
     assert row["單價"] == Decimal("450")
 
 
@@ -408,9 +408,9 @@ def test_register_uses_effective_twin_correction_for_historical_unit_price():
         "beclass_effective_values": '{"multi_birth_count":"雙胞胎"}',
     })
 
-    assert row["補助時數"] == Decimal("40")
+    assert row["補助時數"] == Decimal("20")
     assert row["單價"] == Decimal("450")
-    assert row["補助款金額"] == Decimal("18000")
+    assert row["補助款金額"] == Decimal("9000")
 
 
 def test_historical_register_uses_confirmed_actual_service_volume():
@@ -533,3 +533,29 @@ def test_operations_report_splits_indigenous_partition_with_80h_350_defaults():
     assert result["indigenous_citizen_rows"][0]["補助資格"] == "原住民"
     assert result["indigenous_citizen_rows"][0]["補助時數"] == Decimal("80")
     assert result["indigenous_citizen_rows"][0]["補助款金額"] == Decimal("28000")
+
+
+@pytest.mark.parametrize(
+    ("identity_status", "service_days", "daily_hours", "unit_price", "expected_hours", "expected_amount", "expected_days"),
+    [
+        ("一般市民", 15, Decimal("8"), Decimal("300"), Decimal("40"), Decimal("12000"), Decimal("10.00")),
+        ("一般市民", 7, Decimal("8"), Decimal("300"), Decimal("28"), Decimal("8400"), Decimal("7.00")),
+        ("一般市民", 10, Decimal("4"), Decimal("300"), Decimal("40"), Decimal("12000"), Decimal("10.00")),
+        ("補助市民", 15, Decimal("8"), Decimal("350"), Decimal("120"), Decimal("42000"), Decimal("15.00")),
+        ("原住民", 10, Decimal("8"), Decimal("350"), Decimal("80"), Decimal("28000"), Decimal("10.00")),
+    ],
+)
+def test_register_daily_subsidy_hours_cap_acceptance_cases(
+    identity_status, service_days, daily_hours, unit_price, expected_hours, expected_amount, expected_days,
+):
+    row = register._to_register_row(_order_row(
+        case_no=f"CAP-{identity_status}-{service_days}",
+        identity_status=identity_status,
+        service_days=service_days,
+        service_hours_per_day=daily_hours,
+        payroll_hourly_rate_ntd=unit_price,
+    ))
+    assert row is not None
+    assert row["補助時數"] == expected_hours
+    assert row["補助款金額"] == expected_amount
+    assert row["補助天數"] == expected_days

@@ -11,6 +11,7 @@ class TieredPayrollRate:
     excess_rate: int
     subsidy_hours: Decimal
     directly_subsidized: bool
+    daily_subsidy_hours: Decimal | None = None
 
     def __post_init__(self):
         if (type(self.covered_rate) is not int or self.covered_rate < 0
@@ -18,6 +19,10 @@ class TieredPayrollRate:
             raise ValueError("payroll_tiered_rate_invalid")
         if not self.subsidy_hours.is_finite() or self.subsidy_hours < 0:
             raise ValueError("payroll_subsidy_hours_invalid")
+        if self.daily_subsidy_hours is not None and (
+            not self.daily_subsidy_hours.is_finite() or self.daily_subsidy_hours < 0
+        ):
+            raise ValueError("payroll_daily_subsidy_hours_invalid")
         if self.subsidy_hours > 0 and self.covered_rate == 0:
             raise ValueError("payroll_tiered_rate_invalid")
 
@@ -32,15 +37,22 @@ def funding_due_date(completed_on: date, *, directly_subsidized: bool) -> date:
     return date(completed_on.year + index // 12, index % 12 + 1, 15)
 
 
-def price_hours(days: tuple[tuple[Decimal, bool], ...], rate: TieredPayrollRate, consumed=Decimal(0)) -> tuple[int, int]:
+def price_hours(
+    days: tuple[tuple[Decimal, bool], ...],
+    rate: TieredPayrollRate,
+    consumed=Decimal(0),
+    *,
+    apply_daily_cap: bool = True,
+) -> tuple[int, int]:
     covered_amount = Decimal(0)
     excess_amount = Decimal(0)
     for hours, double_pay in days:
-        covered = min(hours, max(Decimal(0), rate.subsidy_hours - consumed))
+        daily_cap = hours if (not apply_daily_cap or rate.daily_subsidy_hours is None) else rate.daily_subsidy_hours
+        covered = min(hours, daily_cap, max(Decimal(0), rate.subsidy_hours - consumed))
         multiplier = 2 if double_pay else 1
         covered_amount += covered * rate.covered_rate * multiplier
         excess_amount += (hours - covered) * rate.excess_rate * multiplier
-        consumed += hours
+        consumed += covered
     if any(value != value.to_integral_value() for value in (covered_amount, excess_amount)):
         raise ValueError("payroll_tiered_amount_must_be_whole_ntd")
     return int(covered_amount), int(excess_amount)

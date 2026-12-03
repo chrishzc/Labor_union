@@ -16,6 +16,12 @@ _SUBSIDY_HOUR_CAPS = {
     "原住民": Decimal("80"),
     "非市民": _ZERO,
 }
+_DAILY_SUBSIDY_HOUR_CAPS = {
+    "一般市民": Decimal("4"),
+    "補助市民": Decimal("8"),
+    "原住民": Decimal("8"),
+    "非市民": _ZERO,
+}
 _SUBSIDY_CLAIM_HOURLY_RATES = {
     "一般市民": Decimal("300"),
     "補助市民": Decimal("350"),
@@ -44,17 +50,19 @@ class SubsidyCoverage:
 
     @property
     def is_full_subsidy_order(self) -> bool:
-        return (
-            self.identity_status == "補助市民"
-            and self.self_pay_service_hours == _ZERO
-            and self.client_floor_fee == _ZERO
-        )
+        return is_full_subsidy_case(
+            self.identity_status, self.total_service_hours, self.subsidy_hours,
+        ) is True
 
 
 def derive_subsidy_coverage(
     identity_status: str,
     total_service_hours: Decimal,
     client_floor_fee: Decimal,
+    *,
+    service_days: int | None = None,
+    daily_service_hours: Decimal | None = None,
+    daily_hours_sequence: tuple[Decimal, ...] | None = None,
 ) -> SubsidyCoverage:
     """Derive capped subsidy hours and the self-pay portion of a service case."""
     policy_identity_status = normalize_subsidy_policy_identity(identity_status)
@@ -64,10 +72,18 @@ def derive_subsidy_coverage(
         raise ValueError("total_service_hours cannot be negative")
     if client_floor_fee < _ZERO:
         raise ValueError("client_floor_fee cannot be negative")
-    subsidy_hours = min(
-        _SUBSIDY_HOUR_CAPS[policy_identity_status],
-        total_service_hours,
-    )
+    hour_cap = _SUBSIDY_HOUR_CAPS[policy_identity_status]
+    daily_cap = _DAILY_SUBSIDY_HOUR_CAPS[policy_identity_status]
+    if daily_hours_sequence is not None:
+        raw_subsidy_hours = sum(
+            (min(Decimal(str(day_hours)), daily_cap) for day_hours in daily_hours_sequence),
+            _ZERO,
+        )
+    elif service_days is not None and daily_service_hours is not None:
+        raw_subsidy_hours = Decimal(service_days) * min(Decimal(str(daily_service_hours)), daily_cap)
+    else:
+        raw_subsidy_hours = total_service_hours
+    subsidy_hours = min(hour_cap, raw_subsidy_hours)
     return SubsidyCoverage(
         policy_identity_status,
         total_service_hours,
@@ -80,12 +96,18 @@ def derive_subsidy_coverage(
 
 def normalize_subsidy_policy_identity(identity_status: str) -> str:
     """Map recorded low-income identities to their approved subsidy policy."""
+    identity_status = identity_status.strip()
     return _POLICY_IDENTITY_BY_SOURCE_IDENTITY.get(identity_status, identity_status)
 
 
 def default_subsidy_hour_cap(identity_status: str) -> Decimal:
     """Return the default statutory subsidy hour cap for a normalized identity."""
     return _SUBSIDY_HOUR_CAPS.get(normalize_subsidy_policy_identity(identity_status), _ZERO)
+
+
+def default_daily_subsidy_hour_cap(identity_status: str) -> Decimal:
+    """Return the default daily subsidy hour cap for a normalized identity."""
+    return _DAILY_SUBSIDY_HOUR_CAPS.get(normalize_subsidy_policy_identity(identity_status), _ZERO)
 
 
 def is_full_subsidy_case(identity_status: str | None, service_hours: Decimal | None,
@@ -108,6 +130,7 @@ def is_full_subsidy_case(identity_status: str | None, service_hours: Decimal | N
 
 __all__ = [
     "SubsidyCoverage",
+    "default_daily_subsidy_hour_cap",
     "default_subsidy_hour_cap",
     "derive_subsidy_coverage",
     "normalize_subsidy_policy_identity",

@@ -53,6 +53,7 @@ export const AccountingParametersCard: React.FC<AccountingParametersCardProps> =
   const isTwins = multiBirthCount === '雙胞胎';
   const identityName = pricing?.terms.identity_name ?? '待確認';
   const subsidyHours = pricing?.terms.subsidy_hours;
+  const dailySubsidyHours = pricing?.terms.daily_subsidy_hours;
   const clientCovered = pricing?.terms.client.covered;
   const clientExcess = pricing?.terms.client.excess;
   const staffRate = pricing?.terms.payroll.excess;
@@ -107,7 +108,12 @@ export const AccountingParametersCard: React.FC<AccountingParametersCardProps> =
           <dt>補助身分與上限</dt>
           <dd>
             <span className="chip-subsidy">
-              {identityName}{subsidyHours == null ? '（補助時數待確認）' : ` (${subsidyHours}h)`}
+              {identityName}
+              {subsidyHours == null
+                ? '（補助時數待確認）'
+                : dailySubsidyHours == null
+                  ? ` (${subsidyHours}h)`
+                  : ` (${subsidyHours}h / 每日 ${dailySubsidyHours}h)`}
             </span>
           </dd>
         </div>

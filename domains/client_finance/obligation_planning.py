@@ -984,7 +984,8 @@ def _daily_charge(facts: ClientFinanceTermsFacts, charge_day: ClientChargeDay) -
     if facts.pricing is None and _holiday_funding_pending(facts):
         premium = Decimal(0)
     if facts.pricing is not None:
-        consumed = Decimal(facts.charge_days.index(charge_day)) * hours
+        daily_cap = facts.pricing.daily_subsidy_hours if facts.pricing.daily_subsidy_hours is not None else hours
+        consumed = Decimal(facts.charge_days.index(charge_day)) * min(hours, daily_cap)
         segments = charge_day.holiday_hour_segments or ((Decimal(0), premium),)
         from domains.client_finance.pricing_policy import calculate_holiday_premium
         premium_inputs = ((consumed, ()), (hours, segments))

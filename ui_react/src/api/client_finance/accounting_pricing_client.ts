@@ -8,7 +8,9 @@ import type { ApiHttpError } from '../shared/typed_errors';
 const money = z.number().int().positive();
 const rates = z.strictObject({ covered: z.number().int().nonnegative(), excess: money });
 export const PricingTermsSchema = z.strictObject({ identity_name: z.string().min(1).max(100),
-  rule: z.enum(['citizen', 'social', 'non_citizen']), subsidy_hours: z.number().nonnegative().multipleOf(0.5), client: rates, payroll: rates });
+  rule: z.enum(['citizen', 'social', 'non_citizen']), subsidy_hours: z.number().nonnegative().multipleOf(0.5),
+  daily_subsidy_hours: z.number().min(0).max(24).multipleOf(0.5).optional(),
+  client: rates, payroll: rates });
 const depositDays = z.number().int().min(0).max(2147483647).nullable().optional();
 const policyIdentity = PricingTermsSchema.extend({ deposit_service_days: depositDays });
 export const PricingPolicySchema = z.strictObject({ effective_on: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
@@ -55,15 +57,26 @@ export function pricingIdentityLabel(terms: PricingTerms): string {
   return { citizen: '一般市民', social: '補助市民', non_citizen: '非市民' }[terms.rule];
 }
 
+export function defaultDailySubsidyHours(identityName: string, rule: PricingTerms['rule']): number {
+  if (rule === 'non_citizen') return 0;
+  if (rule === 'social' || ['補助市民', '社福', '低收入戶', '中低收入戶', '原住民', '原民', '原住民市民'].includes(identityName)) return 8;
+  return 4;
+}
+
 /** Copy a stored policy into a new draft; amounts and historical versions stay intact. */
 export function pricingPolicyDraft(policy: PricingPolicy): PricingPolicy {
   const { indigenous_deposit_service_days, ...draft } = structuredClone(policy);
-  const identities = draft.identities.map(item => ({
-    ...item, identity_name: pricingIdentityLabel(item), deposit_service_days: policyDepositDays(policy, item),
-  }));
+  const identities = draft.identities.map(item => {
+    const label = pricingIdentityLabel(item);
+    return {
+      ...item, identity_name: label,
+      daily_subsidy_hours: item.daily_subsidy_hours ?? defaultDailySubsidyHours(label, item.rule),
+      deposit_service_days: policyDepositDays(policy, item),
+    };
+  });
   if (!identities.some(item => item.identity_name === '原住民')) {
     identities.push({
-      identity_name: '原住民', rule: 'citizen', subsidy_hours: 80,
+      identity_name: '原住民', rule: 'citizen', subsidy_hours: 80, daily_subsidy_hours: 8,
       client: { covered: 350, excess: 300 }, payroll: { covered: 350, excess: 300 },
       deposit_service_days: indigenous_deposit_service_days ?? null,
     });
@@ -76,7 +89,7 @@ export function policyDepositDays(policy: PricingPolicy, item: PricingPolicyIden
 }
 
 export function pricingTermsError(terms: PricingTerms): string {
-  if (terms.rule === 'non_citizen' && (terms.subsidy_hours !== 0 || terms.client.covered !== 0 || terms.payroll.covered !== 0)) return '非市民的補助時數與補助內時薪必須為 0。';
+  if (terms.rule === 'non_citizen' && (terms.subsidy_hours !== 0 || (terms.daily_subsidy_hours ?? 0) !== 0 || terms.client.covered !== 0 || terms.payroll.covered !== 0)) return '非市民的補助時數、每日補助上限與補助內時薪必須為 0。';
   if (terms.client.covered !== terms.payroll.covered) return '補助範圍內的客戶時薪與月嫂時薪必須相等，才能向政府報帳。';
   if (terms.subsidy_hours > 0 && terms.client.covered <= 0) return '有補助時數時，補助內時薪必須為正整數。';
   return '';

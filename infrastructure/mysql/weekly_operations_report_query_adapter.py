@@ -163,7 +163,7 @@ def _subsidy_fact(row: dict[str, object]) -> SubsidyFact:
         district=_optional_text(row.get("區域")),
         application_roc_year=_case_application_roc_year(case_no),
         claim_period_label=str(row.get("核銷月份") or ""),
-        reconciliation_status=str(row.get("核銷狀態") or "結案"),
+        reconciliation_status=str(row.get("核銷狀態") or ""),
         notes=_format_service_hours_per_day(
             row.get("每日服務時數") if "每日服務時數" in row else row.get("service_hours_per_day")
         ),
