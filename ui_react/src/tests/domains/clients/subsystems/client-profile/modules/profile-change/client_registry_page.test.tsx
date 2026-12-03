@@ -260,7 +260,7 @@ describe('Client registry owner editing', () => {
     expect(within(profile).getByLabelText('姓名')).toHaveValue('已保存姓名');
     expect(within(profile).getByLabelText('身分證字號')).toHaveValue('invalid');
     expect(screen.getByText('客戶主檔已儲存。')).toBeVisible();
-    expect(screen.getByLabelText('待辦快取版本')).toHaveTextContent('1');
+    await waitFor(() => expect(screen.getByLabelText('待辦快取版本')).toHaveTextContent('1'));
   });
 
   it('opens the customer roster when an old profile review link is used', () => {

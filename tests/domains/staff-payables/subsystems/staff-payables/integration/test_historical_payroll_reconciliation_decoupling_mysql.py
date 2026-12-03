@@ -36,7 +36,7 @@ from domains.staff_payables.historical_payout import (
     HistoricalStaffPayoutIntent,
     HistoricalStaffSourceAvailability,
 )
-from domains.staff_payables.reconciliation import StaffPayoutEventType
+from domains.staff_payables.reconciliation import StaffPayoutCandidate, StaffPayoutEventType
 from infrastructure.mysql import mysql_adapter
 from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
 from infrastructure.mysql.accounts_payable_export_sources import MySqlStaffPayableExportSource
@@ -1882,10 +1882,13 @@ def test_completed_payable_readback_keeps_root_date_until_unpaid_installment_dat
     scope = {"case_nos": (case_no,), "staff_ids": (staff_id,)}
     payout_app = build_staff_payout_application(mysql_connection)
 
-    def read_dates():
+    def read_dates() -> tuple[str | None, object]:
         before = _snapshot_tables(mysql_connection, **scope)
         drawer, = query_case_staff_accounting(mysql_connection, case_no)[0]
-        payable, = payout_app.query(staff_id)["obligations"]
+        obligations = payout_app.query(staff_id)["obligations"]
+        assert isinstance(obligations, tuple)
+        payable, = obligations
+        assert isinstance(payable, dict)
         assert _snapshot_tables(mysql_connection, **scope) == before
         return drawer.due_date, payable["due_date"]
 
@@ -1968,17 +1971,20 @@ def test_taishin_preview_uses_confirmed_subsidy_month_and_independent_funding_ho
     payout_app = build_staff_payout_application(mysql_connection)
     scope = {"case_nos": (case_no,), "staff_ids": (staff_id,), "bank_row_ids": bank_ids}
 
-    def preview(row_id):
-        return payout_app.preview(StaffPayoutSelection(
+    def preview(row_id: int) -> StaffPayoutCandidate:
+        result = payout_app.preview(StaffPayoutSelection(
             event_type=StaffPayoutEventType.PAYOUT,
             bank_fact_identities=(str(row_id),), obligation_identities=(identity,),
         ), CorrelationId(f"taishin-month-{row_id}"))
+        candidate = result.candidate
+        assert isinstance(candidate, StaffPayoutCandidate)
+        return candidate
 
     before = _snapshot_tables(mysql_connection, **scope)
-    assert preview(bank_ids[0]).candidate.obligation_total.amount == 12000
+    assert preview(bank_ids[0]).obligation_total.amount == 12000
     with pytest.raises(StaffPayoutReconciliationError, match="outgoing_staff_payout_month_no_match"):
         preview(bank_ids[1])
-    assert preview(bank_ids[2]).candidate.obligation_total.amount == 12000
+    assert preview(bank_ids[2]).obligation_total.amount == 12000
     assert _snapshot_tables(mysql_connection, **scope) == before
     with mysql_connection.cursor() as cursor:
         cursor.execute(
