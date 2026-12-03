@@ -471,6 +471,18 @@ class PricingConfigurationApplication:
                 staff_covered_amount=None, staff_excess_amount=None, staff_total_amount=None,
                 subsidy_amount=None, subsidy_return_amount=None, case_total_amount=facts.case_total_amount,
             )
+        if facts.historical_service_hours is None and not any(day.hours > 0 for day in facts.days):
+            # In a read view, missing charge days are not a zero-hour quote.
+            # Preserve independent formal sources, including explicitly recorded zero.
+            frozen_client, frozen_staff = facts.frozen_amounts or (None, None)
+            return facts, PricingImpact(
+                covered_hours=None, excess_hours=None,
+                client_amount=facts.formal_client_amount if facts.formal_client_amount is not None else frozen_client,
+                staff_covered_amount=None, staff_excess_amount=None,
+                staff_total_amount=facts.formal_staff_amount if facts.formal_staff_amount is not None else frozen_staff,
+                subsidy_amount=None, subsidy_return_amount=None,
+                case_total_amount=facts.frozen_case_total,
+            )
         return facts, current_pricing_impact(facts)
 
     def preview_case(self, case_no: str, terms: CasePricingTerms, expected_revision: int) -> CasePricingPreview:

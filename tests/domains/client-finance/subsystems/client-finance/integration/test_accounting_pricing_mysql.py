@@ -2829,6 +2829,183 @@ def test_historical_accounting_completed_birth_forward_reverse_uses_bound_policy
         connection.close()
 
 
+def _seed_historical_total_original_rate(cursor, case_no):
+    source = case_no + ':original-terms'
+    cursor.execute(
+        "INSERT INTO client_payment_terms_events(case_no,policy_version,client_hourly_rate_ntd,"
+        "deposit_service_days,deposit_due_date,first_payment_due_date,expected_account_version,"
+        "source_event_identity,idempotency_key,actor,reason) "
+        "VALUES(%s,'historical-total-fixture',200,0,'2026-09-29','2026-09-30',0,%s,%s,"
+        "'synthetic','historical T parity')", (case_no, source, source))
+    cursor.execute(
+        "INSERT INTO client_payment_terms(case_no,policy_version,client_hourly_rate_ntd,"
+        "deposit_service_days,deposit_due_date,first_payment_due_date,current_event_id) "
+        "VALUES(%s,'historical-total-fixture',200,0,'2026-09-29','2026-09-30',%s)",
+        (case_no, cursor.lastrowid))
+
+
+def _seed_current_financial_generation(
+    cursor, case_no: str, number: int, staff_ids: tuple[int, ...],
+    rows: tuple[tuple[int, date, int | None, bool], ...], *, effective: bool = True,
+) -> None:
+    cursor.execute(
+        'INSERT INTO scheduling_generations(case_no,generation_number,resulting_aggregate_version,'
+        'status,effective_marker,created_by,change_reason,cancelled_at) '
+        "VALUES(%s,%s,%s,%s,%s,'synthetic','financial day parity',%s)",
+        (case_no, number, number, 'effective' if effective else 'cancelled',
+         1 if effective else None, None if effective else datetime(2037, 1, 1)),
+    )
+    generation = int(cursor.lastrowid)
+    assignments = []
+    for ordinal, staff in enumerate(staff_ids, 1):
+        cursor.execute(
+            'INSERT INTO case_staff_assignments(case_no,generation_id,staff_id,assignment_sequence,'
+            'assigned_start_date,assigned_end_date,status) '
+            "VALUES(%s,%s,%s,%s,'2040-01-01','2049-12-31','active')",
+            (case_no, generation, staff, ordinal),
+        )
+        assignments.append(int(cursor.lastrowid))
+    cursor.executemany(
+        'INSERT INTO staff_schedule(case_no,generation_id,assignment_id,staff_id,work_date,'
+        'is_work_day,effective_marker,service_hours_override) VALUES(%s,%s,%s,%s,%s,1,%s,%s)',
+        [(case_no, generation, assignments[owner], staff_ids[owner], day, 1 if current else None, hours)
+         for owner, day, hours, current in rows],
+    )
+    if effective:
+        cursor.execute(
+            'INSERT INTO scheduling_aggregates(case_no,aggregate_version,generation_counter,effective_generation_id) '
+            'VALUES(%s,%s,%s,%s)', (case_no, number, number, generation),
+        )
+
+
+
+def test_historical_accounting_case_list_route_paginates_past_first_page_real_mysql(database: str) -> None:
+    from api.dependencies.admin_auth import require_admin
+    from api.routes.finance_import import router as finance_router
+
+    prefix = 'list466-' + uuid4().hex[:8]
+    early, late = prefix + '-01', prefix + '-02'
+    for case_no in (early, late):
+        seed_historical_accounting_case(case_no, '一般市民', 80, 40)
+
+    app = FastAPI()
+    app.include_router(finance_router)
+    def principal():
+        return AdminPrincipal(
+            id=None, username='list-test', display_name='Synthetic finance list', role='system_admin',
+        )
+
+    app.dependency_overrides[require_system_admin] = principal
+    app.dependency_overrides[require_admin] = principal
+    path = '/api/v1/finance-import/accounting/case-list'
+    with TestClient(app) as http:
+        def get_page(**params):
+            response = http.get(path, params={'sub_tab': 'all', 'page_size': 1, **params})
+            assert response.status_code == 200, response.text
+            return response.json()['data']
+
+        first = get_page(query_text=prefix)
+        assert first['total_count'] == 2
+        assert first['next_cursor'] == early
+        assert [row['order']['case_no'] for row in first['items']] == [early]
+
+        second = get_page(query_text=prefix, after_case_no=first['next_cursor'])
+        assert second['total_count'] == 2
+        assert second['next_cursor'] is None
+        assert [row['order']['case_no'] for row in second['items']] == [late]
+
+        matched = get_page(query_text=late)
+        assert matched['total_count'] == 1
+        assert matched['items'] == second['items']
+        assert matched['unknown_timeline_count'] == matched['unresolved_accounting_count'] == 0
+
+        detail = http.get(f'/api/v1/finance-import/cases/{late}/accounting')
+        assert detail.status_code == 200, detail.text
+        item = matched['items'][0]['accounting']
+        assert item is not None
+        original = detail.json()['data']
+        assert item['case_total_ntd'] == original['case_total_ntd']
+        assert item['collection_progress'] == original['collection_progress']
+        assert item['ongoing_completed'] == original['ongoing_completed']
+
+
+def test_historical_accounting_case_list_current_route_returns_client_gross_not_staff_mysql(database: str) -> None:
+    from api.dependencies.admin_auth import require_admin
+    from api.routes.finance_import import router as finance_router
+
+    case_no = 'list466-current-' + uuid4().hex[:8]
+    seed_case(case_no, '非市民')
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute('INSERT INTO client_finance_accounts(case_no) VALUES(%s)', (case_no,))
+            _seed_historical_total_original_rate(cursor, case_no)
+            cursor.execute(
+                "INSERT INTO case_pricing_events(case_no,resulting_revision,pricing_json,actor,reason,created_at_utc) "
+                "VALUES(%s,1,%s,'synthetic','current case list T parity',UTC_TIMESTAMP(6))",
+                (case_no, json.dumps({'identity_name': '非市民', 'rule': 'non_citizen', 'subsidy_hours': 0,
+                                      'client': {'covered': 0, 'excess': 355},
+                                      'payroll': {'covered': 0, 'excess': 337}})),
+            )
+            cursor.execute(
+                "UPDATE orders SET status='服務中',start_date='2048-02-01',actual_start_date='2048-02-01',"
+                "pricing_policy_id=NULL,pricing_override_event_id=%s,pricing_revision=1 WHERE case_no=%s",
+                (cursor.lastrowid, case_no),
+            )
+            cursor.execute("INSERT INTO staff(name) VALUES('Synthetic Effective Schedule Staff')")
+            scheduled_staff = int(cursor.lastrowid)
+            _seed_current_financial_generation(cursor, case_no, 1, (scheduled_staff,), tuple(
+                (0, date(2048, 2, 1) + timedelta(days=day), None, True) for day in range(20)
+            ))
+            cursor.execute("INSERT INTO staff(name) VALUES('Synthetic Formal Payee')")
+            formal_staff = int(cursor.lastrowid)
+            cursor.execute(
+                "INSERT INTO case_staff_assignments(case_no,staff_id,assignment_sequence,status) "
+                "VALUES(%s,%s,2,'completed')", (case_no, formal_staff),
+            )
+            assignment_id = cursor.lastrowid
+            identity = f'{case_no}:formal-payable'
+            cursor.execute(
+                "INSERT INTO staff_obligation_events(obligation_identity,assignment_id,case_no,staff_id,"
+                "obligation_kind,direction,event_type,before_amount_ntd,after_amount_ntd,payroll_fingerprint,"
+                "expected_payroll_version,resulting_payroll_version,idempotency_key,actor,reason) "
+                "VALUES(%s,%s,%s,%s,'service_pay','payable_to_staff','established',0,54000,%s,0,1,%s,'synthetic','formal payee')",
+                (identity, assignment_id, case_no, formal_staff, 'd' * 64, identity + ':event'),
+            )
+            cursor.execute(
+                "INSERT INTO staff_obligations(obligation_identity,assignment_id,case_no,staff_id,"
+                "obligation_kind,direction,amount_due_ntd,status,current_event_id,payroll_version) "
+                "VALUES(%s,%s,%s,%s,'service_pay','payable_to_staff',54000,'open',%s,1)",
+                (identity, assignment_id, case_no, formal_staff, cursor.lastrowid),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    app = FastAPI()
+    app.include_router(finance_router)
+    def principal():
+        return AdminPrincipal(id=None, username='list-test', display_name='Synthetic finance list', role='system_admin')
+
+    app.dependency_overrides[require_system_admin] = principal
+    app.dependency_overrides[require_admin] = principal
+    with TestClient(app) as http:
+        listing = http.get('/api/v1/finance-import/accounting/case-list',
+                           params={'sub_tab': 'all', 'query_text': case_no})
+        details = http.get(f'/api/v1/finance-import/cases/{case_no}/accounting')
+        assert listing.status_code == details.status_code == 200, (listing.text, details.text)
+        page = listing.json()['data']
+        assert page['total_count'] == 1
+        assert page['items'][0]['order']['case_no'] == case_no
+        # 20 days × 8 hours × 355 client rate, not the formal payroll amount.
+        assert page['items'][0]['accounting']['case_total_ntd'] == 56800
+        original = details.json()['data']
+        assert original['case_total_ntd'] == 56800
+        payee, = (item for item in original['staff_items'] if item['direction'] == 'payable')
+        assert (payee['party'], payee['expected_ntd']) == ('Synthetic Formal Payee', 54000)
+        assert page['items'][0]['order']['staff_display_label'] == payee['party']
+
+
 def test_historical_accounting_subsidy_coverage_receipts_keep_exact_lineage_and_outer_rollback(database):
     from dataclasses import replace
 

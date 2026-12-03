@@ -1,303 +1,120 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { financeAccountingClient, type FinanceCaseListPage } from '../../../../../../../api/finance_import/finance_accounting_client';
+import { paymentOverdueReminderClient } from '../../../../../../../api/line_order_groups/payment_overdue_reminder_client';
 import { FinanceCaseList } from '../../../../../../../components/FinanceCaseList';
-import * as orderLoader from '../../../../../../../api/orders/order_query_client';
-import * as timelineLoader from '../../../../../../../api/orders/load_all_core_stage_timelines';
-import type { OrderSummaryItem } from '../../../../../../../api/orders/order_query_schemas';
-import { CORE_STAGE_CODES, SUBSTATUS_BY_STAGE_STATUS, OrderCoreStageTimelinePageSchema, type OrderCoreStageTimeline } from '../../../../../../../api/orders/order_core_stage_projection_schemas';
-import { financeAccountingClient, type CaseAccounting } from '../../../../../../../api/finance_import/finance_accounting_client';
-import { paymentOverdueReminderClient, type CasePaymentReminder, type CasePaymentReminderBatchResult } from '../../../../../../../api/line_order_groups/payment_overdue_reminder_client';
-import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
 
-function deferred<T>() {
-  let resolve: (value: T | PromiseLike<T>) => void = () => { throw new Error('Deferred not initialized'); };
-  let reject: (reason?: unknown) => void = () => { throw new Error('Deferred not initialized'); };
-  const promise = new Promise<T>((accept, fail) => { resolve = accept; reject = fail; });
-  return { promise, resolve, reject };
-}
-type PendingCase = {
-  accounting: ReturnType<typeof deferred<CaseAccounting>>;
-};
-const cases = ['SYN-P-001', 'SYN-P-002', 'SYN-P-003', 'SYN-P-004'];
-const digest = 'b'.repeat(64);
-let pending: Map<string, PendingCase>;
-let noticeResults: Map<string, CasePaymentReminderBatchResult>;
-const sentNotice: CasePaymentReminder = {
-  case_no: 'SYN-P-001', payment_stage: 'deposit', payment: null, recipient_label: '合成收件者', can_send: false,
-  unavailable_reason: null, message: null, history: [], last_sent_at: '2026-01-01T00:00:00Z',
-};
-
-function order(case_no: string): OrderSummaryItem {
-  return { case_no, client_name: `合成客戶 ${case_no}`, order_status: '訂單成立', staff_name: '合成人員', identity_status: null, start_date: null, end_date: null, actual_start_date: null, actual_end_date: null, service_days: null, total_employer_self_pay_payable: null };
-}
-function timeline(case_no: string): OrderCoreStageTimeline {
+function result(caseNos: string[], total: number, next: string | null, failures = 0): FinanceCaseListPage {
   return {
-    case_no, base_revision: 1, lifecycle_status: '訂單成立', branch_type: 'normal', current_core_stage_code: 'deposit_settlement', current_core_stage_ordinal: 8,
-    historical_current_owner_stage_code: null, historical_current_owner_stage_ordinal: null, source_projection_digest: digest,
-    core_stages: CORE_STAGE_CODES.map((code, index) => {
-      const status = index < 7 ? 'completed' : index === 7 ? 'in_progress' : 'not_started';
-      const substatus_code = SUBSTATUS_BY_STAGE_STATUS[code][status];
-      if (!substatus_code) throw new Error(`Missing synthetic stage ${code}`);
-      return { ordinal: index + 1, code, label: code, owner: 'Synthetic owner', status, substatus_code, source: { owner: 'Synthetic owner', identity: case_no, version: 1 }, occurred_at: null, blockers: [], warnings: [], available_read_actions: [], availability_reason: null };
-    }),
+    total_count: total, next_cursor: next, unknown_timeline_count: 0, unresolved_accounting_count: failures,
+    items: caseNos.map(case_no => ({
+      order: {
+        case_no, client_name: '同名客戶', order_status: '成立後未服務', staff_name: null,
+        identity_status: '一般市民', start_date: null, end_date: null, actual_start_date: null,
+        actual_end_date: null, service_days: null, total_employer_self_pay_payable: null,
+      },
+      accounting_read_failed: false,
+      client_line_bound: false,
+      client_line_name: null,
+      accounting: {
+        ongoing_completed: false, case_total_ntd: case_no.endsWith('021') ? 0 : 9007199254740993n,
+        collection_progress: { stage: 'first', sources_complete: true, expected_ntd: 500,
+          received_ntd: 100, remaining_ntd: 400, due_date: '2026-11-28' },
+      },
+    })),
   };
 }
-function accounting(case_no: string, amount = 11000, completed = false, sourcesComplete = true): CaseAccounting {
-  return { case_no, client_name: `合成客戶 ${case_no}`, receivable_ntd: 5000, received_ntd: 1000, payable_ntd: 9000, paid_ntd: 0, staff_receivable_ntd: amount,
-    pending_warning_count: 0, warnings: [], transactions: [], client_items: [], staff_items: [], ongoing_completed: completed,
-    collection_progress: { stage: 'deposit', sources_complete: sourcesComplete, expected_ntd: 5000, received_ntd: 1000, remaining_ntd: 4000, due_date: '2099-12-31' } };
-}
-function generation(ids = cases): void {
-  pending = new Map(ids.map(id => [id, { accounting: deferred<CaseAccounting>() }]));
-  vi.mocked(orderLoader.loadAllOrderSummaries).mockResolvedValue({ items: ids.map(order), next_cursor: null, etag: digest });
-  vi.mocked(timelineLoader.loadAllCoreStageTimelines).mockResolvedValue(OrderCoreStageTimelinePageSchema.parse({
-    items: ids.map(timeline), stage_counts: Object.fromEntries(CORE_STAGE_CODES.map(code => [code, 0])), substatus_counts: {},
-    historical_lifecycle_counts: { unserved: 0, in_service: 0, service_completed: 0, accounting_completed: 0 }, next_cursor: null, etag: digest,
-  }));
-}
-function pendingCase(id: string): PendingCase {
-  const value = pending.get(id);
-  if (!value) throw new Error(`Missing synthetic case ${id}`);
-  return value;
-}
-async function finish(id: string, amount = 11000, completed = false, sourcesComplete = true): Promise<void> {
-  const value = pendingCase(id);
-  await act(async () => { value.accounting.resolve(accounting(id, amount, completed, sourcesComplete)); });
-}
-function rowIds(): string[] {
-  return screen.queryAllByRole('button', { name: /^SYN-P-/ }).map(button => button.textContent ?? '');
-}
-function expectAmount(id: string, amount: string): void {
-  const row = screen.getByRole('button', { name: id }).closest('tr');
-  if (!row) throw new Error(`Missing visible case ${id}`);
-  expect(within(row).getByText(amount)).toBeVisible();
-}
-const staleText = '更新中，顯示上次資料';
-function expectStale(id: string, stale: boolean): void {
-  const row = screen.getByRole('button', { name: id }).closest('tr');
-  if (!row) throw new Error(`Missing visible case ${id}`);
-  if (!stale) {
-    expect(within(row).queryByText(staleText)).not.toBeInTheDocument();
-    expect(row).not.toHaveAccessibleDescription(staleText);
-    return;
-  }
-  const staleMark = within(row).queryByText(staleText);
-  if (!staleMark) throw new Error('STALE_ROW_MARK_MISSING');
-  expect(staleMark).toBeVisible();
-  expect(row).toHaveAccessibleDescription(staleText);
-  const descriptionIds = row.getAttribute('aria-describedby')?.split(/\s+/) ?? [];
-  expect(descriptionIds.some(id => document.getElementById(id)?.textContent === staleText)).toBe(true);
-}
-function expectIncomplete(): void {
-  expect(screen.getByRole('button', { name: '查詢案件' })).toBeDisabled();
-  expect(screen.getByText('—')).toBeVisible();
-  expect(screen.queryByText(/已顯示全部/)).not.toBeInTheDocument();
-  expect(screen.queryByText('目前沒有符合條件的進行中案件。')).not.toBeInTheDocument();
-}
-async function loaded(): Promise<void> {
-  await waitFor(() => expect(screen.getByRole('button', { name: '查詢案件' })).toBeEnabled());
-}
-async function started(id = 'SYN-P-004'): Promise<void> {
-  await waitFor(() => expect(financeAccountingClient.query).toHaveBeenCalledWith(id, expect.any(AbortSignal)));
-}
 
-beforeEach(() => {
-  vi.spyOn(orderLoader, 'loadAllOrderSummaries');
-  vi.spyOn(timelineLoader, 'loadAllCoreStageTimelines');
-  vi.spyOn(financeAccountingClient, 'query').mockImplementation(caseNo => pendingCase(caseNo).accounting.promise);
-  noticeResults = new Map();
-  vi.spyOn(paymentOverdueReminderClient, 'cases').mockImplementation(async caseNos => caseNos.map(case_no =>
-    noticeResults.get(case_no) ?? { status: 'success', case_no, notices: [] }));
-  generation();
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
 });
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
-describe('Finance case list progressive owner results', () => {
-  it('shows complete rows before the slow owners finish, preserving owner order and incomplete status', async () => {
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
+const search = () => screen.getByRole('button', { name: '查詢案件' });
+const row = (id: string) => {
+  const item = screen.getByRole('button', { name: id }).closest('tr');
+  if (!item) throw new Error('Missing case row: ' + id);
+  return item;
+};
+const staleText = '更新中，顯示上次資料';
+const query = <T extends FinanceCaseListPage>(value: T) =>
+  vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue(value);
+
+describe('Finance case list server-page generation and notice authority', () => {
+  it('marks stale refresh rows accessibly until the replacement page arrives', async () => {
+    const first = result(['CASE-001', 'CASE-021'], 2, null);
+    const next = deferred<FinanceCaseListPage>();
+    query(first).mockImplementationOnce(async () => first).mockReturnValueOnce(next.promise);
+    vi.spyOn(paymentOverdueReminderClient, 'cases').mockResolvedValue([]);
     render(<FinanceCaseList onCase={vi.fn()} />);
-    await started();
-    expectIncomplete();
-    await act(async () => { pendingCase('SYN-P-003').accounting.resolve(accounting('SYN-P-003', 13000, false, false)); });
-    expect(rowIds()).toEqual(['SYN-P-003']);
-    expectAmount('SYN-P-003', 'NT$ 13,000');
-    expectIncomplete();
-    await finish('SYN-P-001', 12000, false, false);
-    expect(rowIds()).toEqual(['SYN-P-001', 'SYN-P-003']);
-    expectIncomplete();
-    await finish('SYN-P-004', 14000);
-    await finish('SYN-P-002', 15000);
-    await loaded();
-    expect(rowIds()).toEqual(cases);
-    expect(screen.getByText('4')).toBeVisible();
-    expect(screen.getByText(/搜尋範圍共 4 案；已顯示全部/)).toBeVisible();
+    await screen.findByRole('button', { name: 'CASE-001' });
+    await waitFor(() => expect(search()).toBeEnabled());
+    fireEvent.click(search());
+    const old = row('CASE-001');
+    if (!within(old).queryByText(staleText)) throw new Error('STALE_ROW_MARK_MISSING');
+    expect(old).toHaveAccessibleDescription(staleText);
+    expect(within(row('CASE-021')).getByText('NT$ 0')).toBeVisible();
+    await act(async () => { next.resolve(result(['CASE-001'], 1, null)); });
+    expect(row('CASE-001')).not.toHaveAccessibleDescription(staleText);
+    expect(screen.queryByRole('button', { name: 'CASE-021' })).not.toBeInTheDocument();
   });
 
-  it('shows a fast completed row with its successful reminder while another accounting case is pending', async () => {
-    const batch = deferred<CasePaymentReminderBatchResult[]>();
-    vi.mocked(paymentOverdueReminderClient.cases).mockReturnValue(batch.promise);
+  it('retains a final-page cursor on failure, and falls back only after a complete empty page', async () => {
+    const ids = Array.from({length: 20}, (_, i) => 'CASE-' + String(i + 1).padStart(3, '0'));
+    const first = result(ids, 21, 'CASE-020');
+    const last = result(['CASE-021'], 21, null);
+    const read = query(first).mockResolvedValueOnce(first).mockResolvedValueOnce(last)
+      .mockRejectedValueOnce(new Error('Read failed')).mockResolvedValueOnce(last)
+      .mockResolvedValueOnce(result([], 20, null))
+      .mockResolvedValueOnce(result(ids, 20, null));
+    vi.spyOn(paymentOverdueReminderClient, 'cases').mockResolvedValue([]);
     render(<FinanceCaseList onCase={vi.fn()} />);
-    await started();
-    await waitFor(() => expect(paymentOverdueReminderClient.cases).toHaveBeenCalledTimes(1));
-    expect(paymentOverdueReminderClient.cases).toHaveBeenCalledWith(cases, expect.any(AbortSignal));
-    await act(async () => {
-      batch.resolve(cases.map(case_no => case_no === 'SYN-P-001'
-        ? { status: 'success', case_no, notices: [sentNotice] }
-        : { status: 'success', case_no, notices: [] }));
-    });
-    await finish('SYN-P-001', 12000);
-    expect(rowIds()).toEqual(['SYN-P-001']);
-    const fastRow = screen.getByRole('button', { name: 'SYN-P-001' }).closest('tr');
-    if (!fastRow) throw new Error('Missing fast synthetic case');
-    expect(within(fastRow).getByText('已發送 2026-01-01 08:00')).toBeVisible();
-    expect(rowIds()).not.toContain('SYN-P-002');
-    expectIncomplete();
-  });
-
-  it('maps a partial batch by case number and keeps successful notices when another case fails', async () => {
-    noticeResults.set('SYN-P-001', { status: 'success', case_no: 'SYN-P-001', notices: [sentNotice] });
-    noticeResults.set('SYN-P-002', { status: 'error', case_no: 'SYN-P-002', error_code: 'reminder_read_failed' });
-    noticeResults.set('SYN-P-003', {
-      status: 'success', case_no: 'SYN-P-003',
-      notices: [{ ...sentNotice, case_no: 'SYN-P-003', last_sent_at: null }],
-    });
-    vi.mocked(paymentOverdueReminderClient.cases).mockImplementation(async caseNos => [...caseNos].reverse().map(case_no =>
-      noticeResults.get(case_no) ?? { status: 'success', case_no, notices: [] }));
-    render(<FinanceCaseList onCase={vi.fn()} />);
-    await started();
-    for (const id of cases) await finish(id, 11000, id === 'SYN-P-004');
-    await loaded();
-    expect(paymentOverdueReminderClient.cases).toHaveBeenCalledTimes(1);
-    expect(paymentOverdueReminderClient.cases).toHaveBeenCalledWith(cases, expect.any(AbortSignal));
-    expect(screen.getByText('已發送 2026-01-01 08:00')).toBeVisible();
-    const failedRow = screen.getByRole('button', { name: 'SYN-P-002' }).closest('tr');
-    const successfulRow = screen.getByRole('button', { name: 'SYN-P-003' }).closest('tr');
-    if (!failedRow || !successfulRow) throw new Error('Missing synthetic reminder rows');
-    expect(within(failedRow).getByText('通知紀錄待確認')).toBeVisible();
-    expect(within(successfulRow).getByText('尚無成功通知紀錄')).toBeVisible();
-  });
-
-  it('keeps reminder rows stale until the batch refresh completes', async () => {
-    const view = render(<FinanceCaseList onCase={vi.fn()} />);
-    await started();
-    for (const id of cases) await finish(id);
-    await loaded();
-    expect(rowIds()).toEqual(cases);
-    generation(['SYN-P-001', 'SYN-P-002', 'SYN-P-003']);
-    vi.mocked(financeAccountingClient.query).mockClear();
-    view.rerender(<FinanceCaseList onCase={vi.fn()} revision={1} />);
-    await started('SYN-P-003');
-    expectAmount('SYN-P-002', 'NT$ 11,000');
-    expectStale('SYN-P-001', true);
-    expectStale('SYN-P-002', true);
-    await finish('SYN-P-001', 21000);
-    expectAmount('SYN-P-001', 'NT$ 21,000');
-    expectStale('SYN-P-001', false);
-    expectStale('SYN-P-002', true);
-    expectAmount('SYN-P-002', 'NT$ 11,000');
-    expectIncomplete();
-    await finish('SYN-P-002', 22000);
-    await finish('SYN-P-003', 23000, true);
-    await loaded();
-    expect(rowIds()).toEqual(['SYN-P-001', 'SYN-P-002']);
-    expectAmount('SYN-P-001', 'NT$ 21,000');
-    expectAmount('SYN-P-002', 'NT$ 22,000');
-    expect(screen.queryByText(staleText)).not.toBeInTheDocument();
-    expect(screen.getByText(/搜尋範圍共 2 案；已顯示全部/)).toBeVisible();
-  });
-
-  it.each(['revision', 'search'])('ignores late owner resolutions after partial publication and a %s change', async change => {
-    const view = render(<FinanceCaseList onCase={vi.fn()} />);
-    await started();
-    const firstSignal = vi.mocked(financeAccountingClient.query).mock.calls[0]?.[1];
-    const oldPending = pending;
-    await finish('SYN-P-003', 13000, false, false);
-    expect(rowIds()).toEqual(['SYN-P-003']);
-    generation(['SYN-P-001']);
-    vi.mocked(financeAccountingClient.query).mockClear();
-    if (change === 'revision') {
-      view.rerender(<FinanceCaseList onCase={vi.fn()} revision={1} />);
-    } else {
-      const input = screen.getByRole('textbox', { name: '搜尋案件或對象' });
-      fireEvent.change(input, { target: { value: 'SYN-P-001' } });
-      const form = input.closest('form');
-      if (!form) throw new Error('Missing case search form');
-      fireEvent.submit(form);
-    }
-    await started('SYN-P-001');
-    expect(firstSignal?.aborted).toBe(true);
-    await finish('SYN-P-001', 31000);
-    await loaded();
-    expect(rowIds()).toEqual(['SYN-P-001']);
-    expectAmount('SYN-P-001', 'NT$ 31,000');
-    await act(async () => {
-      for (const [id, value] of oldPending) {
-        value.accounting.resolve(accounting(id, 99000));
-      }
-    });
-    expect(rowIds()).toEqual(['SYN-P-001']);
-    expectAmount('SYN-P-001', 'NT$ 31,000');
-    expect(screen.queryByText('NT$ 99,000')).not.toBeInTheDocument();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-    expect(screen.getByText(/搜尋範圍共 1 案；已顯示全部/)).toBeVisible();
-  });
-
-
-  it.each(['accounting', 'notices'])('does not reuse successful sensitive %s data after refresh denies that owner', async owner => {
-    noticeResults.set('SYN-P-001', {
-      status: 'success', case_no: 'SYN-P-001', notices: [{
-        ...sentNotice, can_send: true,
-        payment: { case_no: 'SYN-P-001', payment_stage: 'deposit', obligation_identity: 'synthetic-deposit',
-          projection_version: 1, obligation_event_id: 1, due_date: '2099-12-31', remaining_amount_ntd: 4000 },
-      }],
-    });
-    const view = render(<FinanceCaseList onCase={vi.fn()} />);
-    await started();
-    for (const id of cases) await finish(id, 41000, id === 'SYN-P-004');
-    await loaded();
-    expect(screen.getByText('已發送 2026-01-01 08:00')).toBeVisible();
-    expect(screen.getByRole('button', { name: '發出提醒' })).toBeVisible();
-    expectAmount('SYN-P-001', 'NT$ 41,000');
-    expect(rowIds()).not.toContain('SYN-P-004');
-    generation();
-    if (owner === 'notices') noticeResults.set('SYN-P-001', { status: 'error', case_no: 'SYN-P-001', error_code: 'reminder_read_failed' });
-    vi.mocked(financeAccountingClient.query).mockClear();
-    view.rerender(<FinanceCaseList onCase={vi.fn()} revision={1} />);
-    await started();
-    expect(rowIds()).not.toContain('SYN-P-004');
-    const value = pendingCase('SYN-P-001');
-    await act(async () => {
-      const denied = new ApiHttpError(403, 'FORBIDDEN', 'Synthetic access revoked');
-      if (owner === 'accounting') value.accounting.reject(denied);
-      else value.accounting.resolve(accounting('SYN-P-001', 51000));
-    });
-    for (const id of cases.slice(1)) await finish(id, 51000, id === 'SYN-P-004');
-    const row = screen.getByRole('button', { name: 'SYN-P-001' }).closest('tr');
-    if (!row) throw new Error('Missing denied case');
-    expect(within(row).queryByText('NT$ 41,000')).not.toBeInTheDocument();
-    expect(within(row).getByText(owner === 'accounting' ? '帳務來源待確認' : '通知紀錄待確認')).toBeVisible();
-    expect(within(row).queryByText('尚無成功通知紀錄')).not.toBeInTheDocument();
-    expect(within(row).queryByText(/已發送/)).not.toBeInTheDocument();
-    expect(within(row).queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
-    await loaded();
-    expect(rowIds()).not.toContain('SYN-P-004');
-    expect(screen.queryByText(staleText)).not.toBeInTheDocument();
-  });
-
-  it.each(['orders', 'timelines'])('hides previously visible sensitive rows when the refreshed %s owner denies access', async owner => {
-    const view = render(<FinanceCaseList onCase={vi.fn()} />);
-    await started();
-    for (const id of cases) await finish(id, 41000);
-    await loaded();
-    expectAmount('SYN-P-001', 'NT$ 41,000');
-    generation();
-    const denied = new ApiHttpError(403, 'FORBIDDEN', 'Synthetic access revoked');
-    if (owner === 'orders') vi.mocked(orderLoader.loadAllOrderSummaries).mockRejectedValueOnce(denied);
-    else vi.mocked(timelineLoader.loadAllCoreStageTimelines).mockRejectedValueOnce(denied);
-    view.rerender(<FinanceCaseList onCase={vi.fn()} revision={1} />);
+    await waitFor(() => expect(screen.getByRole('button', { name: '下一頁' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: '下一頁' }));
+    await screen.findByRole('button', { name: 'CASE-021' });
+    await waitFor(() => expect(search()).toBeEnabled());
+    fireEvent.click(search());
     expect(await screen.findByRole('alert')).toBeVisible();
-    await loaded();
-    expect(rowIds()).toEqual([]);
-    expect(screen.queryByText('NT$ 41,000')).not.toBeInTheDocument();
-    expect(screen.queryByText('目前沒有符合條件的進行中案件。')).not.toBeInTheDocument();
+    fireEvent.click(search());
+    await screen.findByRole('button', { name: 'CASE-021' });
+    await waitFor(() => expect(search()).toBeEnabled());
+    expect(read.mock.calls[3]?.[0].after_case_no).toBe('CASE-020');
+    fireEvent.click(search());
+    expect(await screen.findByRole('button', { name: 'CASE-020' })).toBeVisible();
+    expect(read.mock.lastCall?.[0].after_case_no).toBeUndefined();
+  });
+
+  it('shows accounting rows before the reminder read and never turns a failed reminder into send authority', async () => {
+    const first = result(['CASE-001', 'CASE-021'], 2, null);
+    const pending = deferred<Awaited<ReturnType<typeof paymentOverdueReminderClient.cases>>>();
+    query(first);
+    const read = vi.spyOn(paymentOverdueReminderClient, 'cases').mockReturnValue(pending.promise);
+    const select = vi.fn();
+    render(<FinanceCaseList onCase={select} />);
+    await screen.findByRole('button', { name: 'CASE-001' });
+    expect(within(row('CASE-001')).getByText('通知紀錄待確認')).toBeVisible();
+    expect(within(row('CASE-001')).queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
+    expect(read).toHaveBeenCalledWith(['CASE-001', 'CASE-021'], expect.any(AbortSignal));
+    await act(async () => { pending.resolve([
+      { status: 'error', case_no: 'CASE-001', error_code: 'reminder_read_failed' },
+      { status: 'success', case_no: 'CASE-021', notices: [{
+        case_no: 'CASE-021', payment_stage: 'first', recipient_label: '合成收件者', can_send: true,
+        unavailable_reason: null, history: [], message: null,
+        payment: { case_no: 'CASE-021', payment_stage: 'first', obligation_identity: 'payer:first',
+          projection_version: 1, obligation_event_id: 1, due_date: '2026-11-28', remaining_amount_ntd: 400 },
+      }] },
+    ]); });
+    expect(within(row('CASE-001')).queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
+    expect(within(row('CASE-021')).queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
+    expect(within(row('CASE-021')).getByText('可以銷帳')).toBeVisible();
+    expect(select).not.toHaveBeenCalled();
+    fireEvent.click(search());
+    expect(within(row('CASE-021')).queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
   });
 });

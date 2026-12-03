@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from api.schemas.base import ExactNtd
+from api.schemas.order_summary import OrderSummaryItemView
 from api.schemas.staff_payout import StaffFundingPortionView
 from subsystems.finance_import.accounting_workspace import AccountingBankFact
 from subsystems.finance_import.monthly_accounting import (
@@ -297,6 +298,28 @@ class StaffAccountingAvailabilityView(_StrictModel):
     estimated_subsidy_date: str | None = None
     recorded_due_date: str | None = None
     estimated_amount_ntd: ExactNtd | None = None
+
+
+class FinanceCaseListAccountingView(_StrictModel):
+    case_total_ntd: ExactNtd | None
+    collection_progress: CollectionProgressView | None
+    ongoing_completed: bool
+
+
+class FinanceCaseListEntryView(_StrictModel):
+    order: OrderSummaryItemView
+    accounting: FinanceCaseListAccountingView | None
+    accounting_read_failed: bool
+    client_line_bound: bool = False
+    client_line_name: str | None = None
+
+
+class FinanceCaseListPageView(_StrictModel):
+    items: tuple[FinanceCaseListEntryView, ...]
+    total_count: int
+    unknown_timeline_count: int
+    unresolved_accounting_count: int
+    next_cursor: str | None
 
 
 class CaseAccountingView(_StrictModel):

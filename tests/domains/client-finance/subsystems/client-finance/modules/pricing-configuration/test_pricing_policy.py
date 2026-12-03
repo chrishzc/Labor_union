@@ -747,3 +747,25 @@ def test_legacy_person_rate_correction_preserves_floor_allocation_and_manual_eff
     unresolved = replace(facts, historical_people=(replace(person, rate_snapshot=None),))
     with pytest.raises(PricingConflict, match='case_pricing_payroll_snapshot_required'):
         pricing_impact(facts.terms, unresolved, use_legacy_person_rates=True)
+
+
+@pytest.mark.parametrize(
+    ("recorded", "expected"),
+    [
+        ({}, (None, None, None)),
+        ({"formal_client_amount": 0, "formal_staff_amount": 0}, (None, 0, 0)),
+        ({"frozen_case_total": 56800, "frozen_amounts": (56800, 54000)}, (56800, 56800, 54000)),
+    ],
+)
+def test_pricing_read_does_not_turn_missing_charge_days_into_zero(recorded, expected):
+    from unittest.mock import Mock
+
+    facts = replace(CasePricingFacts("missing-charge-days", 0, (), terms(), "policy", (), 0), **recorded)
+    repository = Mock()
+    repository.case_for_query.return_value = facts
+    app = PricingConfigurationApplication(repository, Mock())
+    _, impact = app.query_case(facts.case_no)
+
+    assert (impact.case_total_amount, impact.client_amount, impact.staff_total_amount) == expected
+    assert impact.union_income_amount is None
+    assert impact.covered_hours is None

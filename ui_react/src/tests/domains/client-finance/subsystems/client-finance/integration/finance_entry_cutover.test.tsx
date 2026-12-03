@@ -13,6 +13,7 @@ import { CORE_STAGE_CODES } from '../../../../../../api/orders/order_core_stage_
 const ORDERS_SUMMARY_ENDPOINT = '/api/v1/orders/summaries';
 const CLIENT_RECEIPT_ENDPOINT = '/api/v1/orders/CASE-FIN-001/client-finance/receipt-reconciliation';
 const CORE_STAGE_ENDPOINT = '/api/orders/core-stage-timelines';
+const CASE_LIST_ENDPOINT = '/api/v1/finance-import/accounting/case-list';
 const BANK_TRANSACTIONS_ENDPOINT = '/api/v1/finance-import/bank-transactions';
 const IMPORT_HISTORY_ENDPOINT = '/api/v1/finance-import/import-history';
 const FINANCE_BATCHES_ENDPOINT = '/api/v1/finance-import/batches';
@@ -156,6 +157,11 @@ function installFetchStub(options: FetchStubOptions = {}): RequestRecord[] {
     requests.push({ path, method: String(init?.method ?? 'GET').toUpperCase() });
 
     if (path === SYSTEM_STATUS_ENDPOINT) return response(systemStatusResponse());
+    if (path === CASE_LIST_ENDPOINT) return options.stageUnavailable ? response(typedUnavailableResponse(), 503) : response({
+      success: true, message: 'ok', error: null, data: {
+        items: [], next_cursor: null, total_count: 0, unknown_timeline_count: 0, unresolved_accounting_count: 0,
+      },
+    });
     if (path === ORDERS_SUMMARY_ENDPOINT) return response(ordersSummaryResponse(Boolean(options.emptyCases)));
     if (path === CORE_STAGE_ENDPOINT) return options.stageUnavailable ? response(typedUnavailableResponse(), 503) : response({
       success: true,
@@ -236,8 +242,9 @@ describe('Finance #finance entry static subgate', () => {
     expect(window.location.hash).toBe('#finance');
     expect(screen.getByRole('heading', { name: '帳務中心' })).toBeInTheDocument();
     expect(within(screen.getByRole('navigation', { name: '帳務工作區' })).getAllByRole('button').map(button => button.textContent)).toEqual(['案件帳務', '銀行對帳', '政府補助清單', '每月帳務']);
-    expect(countPath(requests, ORDERS_SUMMARY_ENDPOINT)).toBeGreaterThanOrEqual(1);
-    expect(countPath(requests, CORE_STAGE_ENDPOINT)).toBeGreaterThanOrEqual(1);
+    expect(countPath(requests, CASE_LIST_ENDPOINT)).toBeGreaterThanOrEqual(1);
+    expect(countPath(requests, ORDERS_SUMMARY_ENDPOINT)).toBe(0);
+    expect(countPath(requests, CORE_STAGE_ENDPOINT)).toBe(0);
     expect(countPath(requests, '/api/v1/client-payments')).toBe(0);
     expect(countPath(requests, CLIENT_RECEIPT_ENDPOINT)).toBe(0);
     expect(countPath(requests, BANK_TRANSACTIONS_ENDPOINT)).toBe(0);
@@ -290,7 +297,7 @@ describe('Finance #finance entry static subgate', () => {
     expect(screen.queryByText(/HTTP 503|correlation_id|finance-secret-detail/)).not.toBeInTheDocument();
     expect(screen.queryByText('目前沒有符合條件的進行中案件。')).not.toBeInTheDocument();
     expect(screen.queryByText('CASE-FIN-001')).not.toBeInTheDocument();
-    expect(countPath(unavailableRequests, CORE_STAGE_ENDPOINT)).toBeGreaterThanOrEqual(1);
+    expect(countPath(unavailableRequests, CASE_LIST_ENDPOINT)).toBeGreaterThanOrEqual(1);
     expect(unavailableRequests.every(request => request.method === 'GET')).toBe(true);
   });
 });

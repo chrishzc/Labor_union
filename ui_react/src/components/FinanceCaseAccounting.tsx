@@ -64,7 +64,7 @@ export function formatBankDisplay(code: string | null | undefined): string {
 }
 
 const labels={over_received:'客戶超收',over_paid:'付款超付',under_paid:'付款差額超過 100 元'};
-const money=(value:number|bigint|null|undefined)=>value==null?'待確認':financeMoney(value);
+const money=(value:number|bigint|null|undefined)=>financeMoney(value??0);
 type Stage='deposit'|'first'|'second';
 const stageNames:Record<Stage,string>={deposit:'訂金',first:'第一期',second:'第二期'};
 const stages:Stage[]=['deposit','first','second'];
@@ -746,9 +746,9 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
  const isEstablishedUnserved=state.order?.order_status==='成立後未服務';
  const reportedCaseTotal = data?.case_total_ntd;
  const caseTotal = isEstablishedUnserved ? staffPayableTotal
-  : reportedCaseTotal === undefined ? pricingTotal : reportedCaseTotal;
- const estimatedStaffAmount = state.pricing?.case_no === initialCase ? state.pricing.impact.staff_total_amount : null;
- const staffEstimate = data?.historical_stages ? null : isEstablishedUnserved ? staffPayableTotal : estimatedStaffAmount;
+  : (reportedCaseTotal ?? pricingTotal ?? 0);
+ const quotedStaffAmount = state.pricing?.case_no === initialCase ? state.pricing.impact.staff_total_amount : null;
+ const staffEstimate = data?.historical_stages ? null : isEstablishedUnserved ? staffPayableTotal : (quotedStaffAmount ?? 0);
 
  const refundItems = data?.client_items.filter(row => row.direction === 'payable').map(row => {
   const remaining = row.remaining_ntd == null ? null : BigInt(row.remaining_ntd);
@@ -761,7 +761,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
   const total = openItems.reduce((sum, {remaining}) =>
    remaining !== null && remaining > 0n ? sum + remaining : sum, 0n);
   if (openItems.some(item => item.remaining === null)) {
-   return total > 0n ? `已知待退 ${money(total)}，部分餘額待核對` : '餘額待核對';
+   return total > 0n ? `${money(total)}（部分餘額缺失）` : 'NT$ 0（餘額缺失）';
   }
   return total > 0n ? money(total) : openItems.length ? '結清狀態待核對'
    : items.length ? '已結清' : empty;
@@ -812,7 +812,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
                   {isSettled ? (
                     <small className="finance-paid">已結清</small>
                   ) : (
-                    <small>{remaining === null ? '餘額待核對' : `待退 ${money(remaining)}`}</small>
+                    <small>{remaining === null ? '待退 NT$ 0（餘額缺失）' : `待退 ${money(remaining)}`}</small>
                   )}
                 </td>
                 <td>
@@ -1030,9 +1030,9 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
  const name=stage===null?item?.label??'期別待確認':stageNames[stage];
  return <tr key={item?.identity??stage} data-payment-stage={stage??undefined} data-payment-identity={item?.identity} className={stage!==null&&data.collection_progress?.stage===stage?'is-current':''}>
   <td><strong>{name}</strong>{stage==='deposit'&&<small>含樓層／其他費用</small>}{data.historical_stages&&item&&<><small>{item.identity}</small>{stage===null&&<small>期別待確認</small>}{item.source_event_identity&&<small>原事件 {item.source_event_identity}</small>}</>}</td>
-  <td>{item?.due_date??(!data.historical_stages&&expected===0?'不需繳納':'日期待確認')}{remaining!=null&&remaining>0&&item?.due_date&&<small>{item.due_date>today?'未到期':item.due_date===today?'今日到期':'逾期'}</small>}</td>
+  <td>{item?.due_date??(!data.historical_stages&&expected===0?'不需繳納':item?'日期待確認':'尚未建帳')}{remaining!=null&&remaining>0&&item?.due_date&&<small>{item.due_date>today?'未到期':item.due_date===today?'今日到期':'逾期'}</small>}</td>
   <td>{money(expected)}</td><td><span>已收 {money(actual)}</span>{remaining===0?<small className="finance-paid">{expected===0?'免繳':item?.payment_evidence?'依歷史證據結清':item?.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0?'已結清':'已繳齊'}</small>:<small>待收 {money(remaining)}</small>}{item?.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0&&<small>補助抵充 {money(item.subsidy_covered_ntd)}</small>}{item?.noncash_ntd!=null&&item.noncash_ntd>0&&<small>非現金結清 {money(item.noncash_ntd)}</small>}</td>
-  <td>{receipts.length?<>{receipts.map(row=><p key={row.identity}><span>{row.occurred_on} · {receiptSource(row.bank)}</span> · {row.kind==='reversal'||row.amount_ntd<0?'沖正':'入帳'} · {money(row.amount_ntd)}</p>)}</>:<span>{item?.payment_evidence==='historical_paid'?'歷史已付證據，非銀行入帳':item?.payment_evidence==='historical_settled'?'歷史結清證據，非銀行入帳':item||exempt?'尚無已核銷入帳':'來源待確認'}</span>}{item?.payment_date&&<small>歷史付款證據日期 {item.payment_date}</small>}</td>
+  <td>{receipts.length?<>{receipts.map(row=><p key={row.identity}><span>{row.occurred_on} · {receiptSource(row.bank)}</span> · {row.kind==='reversal'||row.amount_ntd<0?'沖正':'入帳'} · {money(row.amount_ntd)}</p>)}</>:<span>{item?.payment_evidence==='historical_paid'?'歷史已付證據，非銀行入帳':item?.payment_evidence==='historical_settled'?'歷史結清證據，非銀行入帳':item||exempt?'尚無已核銷入帳':'尚未建帳'}</span>}{item?.payment_date&&<small>歷史付款證據日期 {item.payment_date}</small>}</td>
   <td>{last?notificationTime(last):notice?(notice.history.length?'尚無成功通知':'尚未通知'):data.historical_stages?'未提供本款通知來源':'待確認'}{notice&&notificationStatus(notice)&&<small>{notificationStatus(notice)}</small>}</td>
   <td>{stage!==null&&(!data.historical_stages||notice)?<div className="finance-case-period-actions"><button type="button" className="finance-btn-primary finance-case-notice-button" aria-label={'查看'+stageNames[stage]+'通知'} disabled={!!state.loading} title="查看本期通知內容、紀錄與寄送條件" onClick={()=>open(stage)}>查看通知</button></div>:'—'}</td>
  </tr>;
@@ -1119,7 +1119,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
     <div className="finance-staff-summary-card">
       <small>尚待出款</small>
       <strong className={staffItems.length > 0 && staffRemainingTotal === 0 ? 'finance-paid' : ''}>
-        {staffItems.length === 0 ? '待確認' : staffRemainingTotal === 0 ? (staffPaidTotal > 0 ? '已付齊' : '已結清') : money(staffRemainingTotal)}
+        {staffItems.length === 0 ? money(staffEstimate) : staffRemainingTotal === 0 ? (staffPaidTotal > 0 ? '已付齊' : '已結清') : money(staffRemainingTotal)}
       </strong>
     </div>
   </div>
@@ -1264,7 +1264,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,i
       {staffSubsidyPortions.map(({item, portion}) => <li key={item.identity}>
         {item.party || '月嫂待確認'} · {item.label || '月嫂服務費'} · 正式補助分期 {money(portion.amount_ntd)}
         {' · '}{portion.due_date ?? '日期待確認'}
-        {' · '}{portion.remaining_ntd === 0 ? '已結清' : portion.remaining_ntd == null ? '待付金額待確認' : `待付 ${money(portion.remaining_ntd)}`}
+        {' · '}{portion.remaining_ntd === 0 ? '已結清' : `待付 ${money(portion.remaining_ntd)}`}
         {portion.settled_ntd != null && portion.settled_ntd > 0 && <> · 已核銷 {money(portion.settled_ntd)}</>}
       </li>)}
     </ul> : <p>尚無正式補助分期明細</p>}
