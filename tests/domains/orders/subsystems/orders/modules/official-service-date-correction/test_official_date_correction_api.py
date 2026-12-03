@@ -233,6 +233,80 @@ def test_attribution_preview_recalculates_staff_payment_due_date_from_new_servic
     assert captured["due_date"] == expected_due
 
 
+@pytest.mark.parametrize("selected,replacement,initial_double,enabled_holidays,expected_double", [
+    ((date(2026, 11, 29),), (date(2026, 11, 26),), (), (date(2026, 11, 26),), (date(2026, 11, 26),)),
+    ((date(2026, 11, 29),), (date(2026, 11, 26),), (date(2026, 11, 29),), (), ()),
+    ((date(2026, 11, 29),), (date(2026, 11, 26),), (), (), ()),
+])
+def test_attribution_preview_determines_double_pay_from_enabled_holidays(
+        monkeypatch, selected, replacement, initial_double, enabled_holidays, expected_double):
+    from unittest.mock import MagicMock
+    from domains.orders.terms import OrderTerms, ServiceTimeTerms
+    from shared_kernel.money import MoneyNTD
+    from subsystems.orders import official_service_date_correction_workflow as module
+    from subsystems.payroll.terms_impact import PayrollTermsSourceFacts
+
+    payroll = SimpleNamespace(blockers=(), actions=(), fingerprint=fingerprint_payload({"payroll": 1}),
+                              payroll=SimpleNamespace(assignments=()))
+    monkeypatch.setattr(module, "build_payroll_handover_impact", lambda *_args, **_kwargs: payroll)
+    monkeypatch.setattr(module, "_scope_attribution_payroll", lambda value, _affected: value)
+    days = (date(2026, 11, 27), date(2026, 11, 29), date(2026, 11, 30))
+    facts = replace(_Workflow().query("ISSUE-492"), service_days=3, actual_start_date=days[0],
+                    actual_end_date=days[-1], assignments=(
+                        OfficialAssignmentDates(13, 7, 1, "completed", days, double_pay_dates=initial_double),))
+    payroll_facts = PayrollTermsSourceFacts("ISSUE-492", 1, (), (), date(2026, 12, 15),
+                                            double_pay_dates=enabled_holidays)
+    terms = SimpleNamespace(
+        payroll=payroll_facts,
+        order=SimpleNamespace(terms=OrderTerms(days[0], 2, 8, MoneyNTD(0), ServiceTimeTerms(None, None, None))),
+    )
+    repository = MagicMock()
+    repository.load_attribution.return_value = facts, terms, (), (), module.AttributionFundingFacts()
+    workflow = OfficialServiceDateCorrectionWorkflow(repository, MagicMock())
+    change = ServiceAttributionChange(13, 7, selected, "confirmed", replacement_dates=replacement)
+
+    preview = workflow.preview_attribution(facts.case_no, change)
+
+    assert preview.scheduling.assignments[0].double_pay_dates == expected_double
+    assert preview.accounting_freeze_reminder is None
+
+
+def test_attribution_preview_sets_freeze_reminder_for_intervened_date_replacement(monkeypatch):
+    from unittest.mock import MagicMock
+    from domains.orders.terms import OrderTerms, ServiceTimeTerms
+    from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
+    from shared_kernel.money import MoneyNTD
+    from subsystems.orders import official_service_date_correction_workflow as module
+    from subsystems.payroll.terms_impact import PayrollTermsSourceFacts
+
+    payroll = SimpleNamespace(blockers=(), actions=(), fingerprint=fingerprint_payload({"payroll": 1}),
+                              payroll=SimpleNamespace(assignments=()), frozen_settlements=())
+    monkeypatch.setattr(module, "build_payroll_handover_impact", lambda *_args, **_kwargs: payroll)
+    monkeypatch.setattr(module, "_scope_attribution_payroll", lambda value, _affected: value)
+    days = (date(2026, 11, 27), date(2026, 11, 29), date(2026, 11, 30))
+    facts = replace(_Workflow().query("ISSUE-492"), service_days=3, actual_start_date=days[0],
+                    actual_end_date=days[-1], assignments=(
+                        OfficialAssignmentDates(13, 7, 1, "completed", days),))
+    payroll_facts = PayrollTermsSourceFacts("ISSUE-492", 1, (), (), date(2026, 12, 15),
+                                            double_pay_dates=(date(2026, 11, 26),))
+    terms = SimpleNamespace(
+        payroll=payroll_facts,
+        order=SimpleNamespace(terms=OrderTerms(days[0], 2, 8, MoneyNTD(0), ServiceTimeTerms(None, None, None))),
+        accounting_frozen=True,
+    )
+    repository = MagicMock()
+    repository.load_attribution.return_value = facts, terms, (), (), module.AttributionFundingFacts(pending_event_id=9)
+    workflow = OfficialServiceDateCorrectionWorkflow(repository, MagicMock())
+    change = ServiceAttributionChange(13, 7, (days[1],), "confirmed", replacement_dates=(date(2026, 11, 26),))
+
+    preview = workflow.preview_attribution(facts.case_no, change)
+
+    assert preview.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
+    assert preview.scheduling.assignments[0].double_pay_dates == (date(2026, 11, 26),)
+    assert preview.funding_review_staff == ()
+    assert preview.manual_amounts == ()
+
+
 def test_batch_request_contract_accepts_moves_and_rejects_mixed_request():
     body = {"scope": "served", "evidence": "confirmed", "moves": [
         {"source_assignment_id": 13, "staff_id": 8, "source_date": "2026-09-19",
