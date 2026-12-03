@@ -35,6 +35,13 @@ class SubsidyPlanPayable:
 
 
 @dataclass(frozen=True)
+class SubsidyPlanStaffInstallments:
+    identity: str
+    portions: tuple[PayrollInstallment, ...]
+    replace_unpaid_client_only: bool = False
+
+
+@dataclass(frozen=True)
 class SubsidyPlanPreview:
     case_no: str
     scheme: str
@@ -46,9 +53,7 @@ class SubsidyPlanPreview:
     blocker: str | None
     fingerprint: PreviewFingerprint
     refund_plan: ClientSubsidyReturnPlan | None = None
-    staff_identity: str | None = None
-    installments: tuple[PayrollInstallment, ...] = ()
-    replace_unpaid_client_only: bool = False
+    installments: tuple[SubsidyPlanStaffInstallments, ...] = ()
 
 
 class AccountingConflict(ValueError):
@@ -274,23 +279,25 @@ class AccountingWorkspace:
                     raise AccountingConflict("subsidy_plan_command_changed")
                 result = SubsidyPlanApplyResult(case_no, expected_version + 1, self.state.subsidy_plan(case_no))
             else:
-                if self.bank is not None and self.state.arrangement(case_no).direct_confirmed:
+                active_direct = self.bank is not None and self.state.arrangement(case_no).direct_confirmed
+                if active_direct and scheme == "split":
                     raise ArrangementNotReady("subsidy_direct_arrangement_active")
                 current = self.state.subsidy_plan(case_no)
                 if current.version != expected_version:
                     raise AccountingConflict("subsidy_plan_version_changed")
                 preview = self.subsidy_plan_preview(case_no, scheme, expected_version, for_update=True) if self.subsidy_plan_preview else None
-                if scheme == "direct" and preview is None:
-                    raise ArrangementNotReady("direct_arrangement_confirmation_required")
                 if preview is not None:
                     if preview.blocker in {
                         "full_subsidy_advance_not_allowed", "full_subsidy_scheme_source_conflict",
                         "full_subsidy_direct_not_ready", "direct_arrangement_confirmation_required",
+                        "direct_arrangement_subsidy_cash_conflict",
                     }:
                         raise ArrangementNotReady(preview.blocker)
-                    if ((scheme == "direct" or preview.payables or preview.blocker or preview_fingerprint is not None)
+                    if ((preview.payables or preview.blocker or preview_fingerprint is not None)
                             and preview_fingerprint != preview.fingerprint.value):
                         raise AccountingConflict('subsidy_plan_preview_changed')
+                if active_direct and scheme != "direct":
+                    raise ArrangementNotReady("subsidy_direct_arrangement_active")
                 self.state.append_subsidy_plan(case_no, expected_version + 1, scheme, actor, key)
                 if preview is not None and self.subsidy_plan_apply is not None:
                     self.subsidy_plan_apply(preview, actor, key)

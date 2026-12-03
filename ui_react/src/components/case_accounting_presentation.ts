@@ -20,6 +20,7 @@ const accountingReasons: Record<string,string> = {
  full_subsidy_advance_not_allowed: '全額免自備案件僅可選方案 1 或方案 3。',
  full_subsidy_scheme_source_conflict: '請先核對本案原收付與補助金額。',
  full_subsidy_direct_not_ready: '請核對本案既有補助金流及月嫂應付款，再確認政府直撥。',
+ direct_arrangement_subsidy_cash_conflict: '本案已有工會經手補助金流（G／P台／R台），不可設定方案三政府直接發放。',
  historical_client_period_evidence_missing: '沒有原期款證據，請進案件明細核對。',
  client_payment_stages_incomplete: '缺少有效期款來源或期別不齊，請核對原期款。',
  historical_client_bank_reconciliation_required: '已有本案銀行收付款待核對，不能視為沒有收付或自行分配期款。',

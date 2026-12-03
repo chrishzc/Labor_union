@@ -125,6 +125,8 @@ class MySqlServiceDateAdjustmentRepository:
         frozen_total = repricing.prepare_case(facts.case_no) if facts.generation_id is not None else None
         with self._connection.cursor() as cursor:
             if facts.generation_id is None:
+                # Before the first formal workday, this adjusts confirmed planning dates.
+                # The first formal schedule publishes the Orders start and end projection.
                 scheduling_version, confirmed_version = facts.scheduling_version, _write_confirmed(
                     cursor, preview, actor,
                 )
