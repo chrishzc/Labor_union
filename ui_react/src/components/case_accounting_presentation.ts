@@ -1,7 +1,7 @@
 import type {CaseAccounting} from '../api/finance_import/finance_accounting_client';
 
 const accountingReasons: Record<string,string> = {
- subsidy_coverage_stage_ambiguous: '補助已具證據，但抵充期別待確認。',
+ subsidy_coverage_stage_ambiguous: '本案已有多筆補助出款，原紀錄無法確認各筆抵充哪些款項。',
  subsidy_case_total_unknown: '缺少本案正式總額，補助方案待確認。',
  subsidy_amount_unknown: '缺少本案正式補助金額，補助方案待確認。',
  subsidy_amount_invalid: '本案補助金額與案件總額不符，請核對正式來源。',

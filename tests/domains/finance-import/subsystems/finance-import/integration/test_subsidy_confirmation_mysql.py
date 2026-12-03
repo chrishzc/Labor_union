@@ -1539,10 +1539,11 @@ def test_reconciled_subsidy_payout_and_receipt_in_both_orders(connection, tmp_pa
         _assert_original_split_payout_and_government_reversals(connection, case)
 
 
-@pytest.mark.parametrize(('last_source', 'ambiguous'), [
-    ('client', False), ('government', False), ('staff', False), ('government', True),
-], ids=['client', 'government', 'staff', 'government-multiple-open-stages'])
-def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, last_source, ambiguous):
+@pytest.mark.parametrize(('last_source', 'multi_stage', 'ambiguous'), [
+    ('client', False, False), ('government', False, False), ('staff', False, False),
+    ('government', True, False), ('government', True, True),
+], ids=['client', 'government', 'staff', 'one-payout-clears-two-stages', 'multi-payout-lineage-ambiguous'])
+def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, last_source, multi_stage, ambiguous):
     import hashlib
     import json
 
@@ -1561,8 +1562,8 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
     from subsystems.government_subsidy.period_reconciliation import SubsidyPeriodView
 
     # The multi-stage control starts with gross customer receivables before adopting the split plan.
-    case, name, staff_identity = seed(connection, False, 'advance' if ambiguous else 'split',
-                                     paid=False, total=48000, single_receivable=not ambiguous)
+    case, name, staff_identity = seed(connection, False, 'advance' if multi_stage else 'split',
+                                     paid=False, total=48000, single_receivable=not multi_stage)
     target = case + ':first'
     correlation = CorrelationId(case + ':coverage-last')
     actor = ActorContext('synthetic')
@@ -1575,7 +1576,7 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
                       "VALUES(%s,'receipt',36000,'2026-09-02',%s,%s,'synthetic','Original allocated receipt fixture')",
                       (case, case + ':cash-ref', case + ':cash'))
             entry = q.lastrowid
-            allocations = (('deposit', 5000, 0), ('first', 4000, 6000), ('second', 27000, 6000)) if ambiguous else (
+            allocations = (('deposit', 5000, 0), ('first', 4000, 6000), ('second', 27000, 6000)) if multi_stage else (
                 ('first', 36000, 12000),
             )
             for ordinal, (stage, receipts, remaining) in enumerate(allocations, 1):
@@ -1606,18 +1607,19 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
         with connection.cursor() as q:
             q.execute('SELECT staff_id FROM staff_obligations WHERE obligation_identity=%s', (staff_identity,))
             staff_id = q.fetchone()['staff_id']
-            q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,debit,direction,"
-                      "bank_references,warnings,raw_payload,classification_type) "
-                      "VALUES(%s,'taishin','2026-11-15',12000,'outgoing','{}','[]','{}','staff_payout')",
-                      (uuid4().hex + uuid4().hex,))
-            bank_id = q.lastrowid
-            q.execute("INSERT INTO staff_payout_events(staff_id,finance_import_row_id,event_type,amount_ntd,occurred_on,"
-                      "bank_account_identity_hash,reconciliation_reference,idempotency_key,actor,reason) "
-                      "VALUES(%s,%s,'payout',12000,'2026-11-15',%s,%s,%s,'synthetic','Original Taishin payout fixture')",
-                      (staff_id, bank_id, 'a' * 64, case + ':staff-payout', case + ':staff-payout'))
-            event_id = q.lastrowid
-            q.execute('INSERT INTO staff_payout_obligation_links(payout_event_id,obligation_identity,'
-                      'allocated_amount_ntd,allocation_ordinal) VALUES(%s,%s,12000,1)', (event_id, staff_identity))
+            for index, amount in enumerate((5000, 7000) if ambiguous else (12000,), 1):
+                q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,debit,direction,"
+                          "bank_references,warnings,raw_payload,classification_type) "
+                          "VALUES(%s,'taishin','2026-11-15',%s,'outgoing','{}','[]','{}','staff_payout')",
+                          (uuid4().hex + uuid4().hex, amount))
+                bank_id = q.lastrowid
+                q.execute("INSERT INTO staff_payout_events(staff_id,finance_import_row_id,event_type,amount_ntd,occurred_on,"
+                          "bank_account_identity_hash,reconciliation_reference,idempotency_key,actor,reason) "
+                          "VALUES(%s,%s,'payout',%s,'2026-11-15',%s,%s,%s,'synthetic','Original Taishin payout fixture')",
+                          (staff_id, bank_id, amount, 'a' * 64, case + f':staff-payout:{index}', case + f':staff-payout:{index}'))
+                event_id = q.lastrowid
+                q.execute('INSERT INTO staff_payout_obligation_links(payout_event_id,obligation_identity,'
+                          'allocated_amount_ntd,allocation_ordinal) VALUES(%s,%s,%s,1)', (event_id, staff_identity, amount))
             q.execute("INSERT INTO staff_payable_projections(obligation_identity,staff_id,obligation_amount_ntd,"
                       "net_paid_ntd,balance_ntd,status,aggregate_version,current_event_id) "
                       "VALUES(%s,%s,48000,12000,36000,'partially_paid',1,%s)", (staff_identity, staff_id, event_id))
@@ -1729,9 +1731,10 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
         q.execute('SELECT amount_due_ntd,status FROM client_obligations WHERE obligation_identity=%s', (target,))
         assert q.fetchone() == ({'amount_due_ntd': 6000, 'status': 'open'} if ambiguous else
                                 {'amount_due_ntd': 0, 'status': 'settled'})
-        if ambiguous:
+        if multi_stage:
             q.execute('SELECT amount_due_ntd,status FROM client_obligations WHERE obligation_identity=%s', (case + ':second',))
-            assert q.fetchone() == {'amount_due_ntd': 6000, 'status': 'open'}
+            assert q.fetchone() == ({'amount_due_ntd': 6000, 'status': 'open'} if ambiguous else
+                                    {'amount_due_ntd': 0, 'status': 'settled'})
         q.execute("SELECT amount_ntd FROM client_ledger_entries WHERE case_no=%s AND entry_type='receipt' ORDER BY id", (case,))
         assert [row['amount_ntd'] for row in q.fetchall()] == [36000]
         q.execute("SELECT COUNT(*) AS refund_count FROM client_obligations WHERE case_no=%s AND obligation_type='refund'", (case,))
@@ -1757,21 +1760,47 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
         return
     assert len(receipts) == 1
     assert receipts[0].payload.government_period_receipt_id == government_id
-    assert receipts[0].payload.targets[0].obligation_identity == target
-    assert receipts[0].payload.targets[0].amount_ntd == 12000
+    expected_targets = {target: 6000, case + ':second': 6000} if multi_stage else {target: 12000}
+    assert {row.obligation_identity: row.amount_ntd for row in receipts[0].payload.targets} == expected_targets
 
     response = read_case_response()
     assert "subsidy_coverage_stage_ambiguous" not in response.json()["data"]["accounting_pending_reasons"]
-    item = next(row for row in response.json()["data"]["client_items"] if row["identity"] == target)
-    assert (item["expected_ntd"], item["actual_ntd"], item["subsidy_covered_ntd"],
-            item["noncash_ntd"], item["remaining_ntd"], item["settled"]) == (48000, 36000, 12000, 0, 0, True)
-    contract_path = os.environ.get("SUBSIDY_COVERAGE_CONTRACT_PATH")
-    if contract_path and last_source == "government":
-        from pathlib import Path
+    covered_items = {row["identity"]: row for row in response.json()["data"]["client_items"]
+                     if row["subsidy_covered_ntd"] > 0}
+    assert {identity: row["subsidy_covered_ntd"] for identity, row in covered_items.items()} == expected_targets
+    assert all(row["noncash_ntd"] == 0 and row["remaining_ntd"] == 0 and row["settled"]
+               for row in covered_items.values())
+    assert sum(row["actual_ntd"] for row in response.json()["data"]["client_items"]) == 36000
+    if contract_path := os.environ.get("SUBSIDY_COVERAGE_CONTRACT_PATH"):
+        if last_source == "government":
+            from pathlib import Path
 
-        output = Path(contract_path)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(response.text, encoding="utf-8")
+            output = Path(contract_path)
+            if multi_stage:
+                output = output.with_stem(output.stem + "-multi")
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(response.text, encoding="utf-8")
+
+    if multi_stage:
+        from subsystems.government_subsidy.period_reconciliation import PeriodReconciliationApplication
+
+        with connection.cursor() as q:
+            q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,direction,credit,debit,"
+                      "currency,bank_references,warnings,raw_payload,classification_type) "
+                      "VALUES(%s,'legacy','2026-11-21','outgoing',0,12000,'TWD','{}','[]','{}','government_subsidy')",
+                      (uuid4().hex + uuid4().hex,))
+            bank_id = q.lastrowid
+        connection.commit()
+        government = PeriodReconciliationApplication(
+            MySqlGovernmentSubsidyPeriodRepository(connection), lambda: MySqlUnitOfWork(connection),
+        )
+        key = case + ':reverse-coverage'
+        reversed_result = government.reverse(government_id, bank_id, key, 'synthetic')
+        assert government.reverse(government_id, bank_id, key, 'synthetic') == reversed_result
+        after = read_case_response().json()["data"]["client_items"]
+        assert {row["identity"]: row["remaining_ntd"] for row in after if row["remaining_ntd"] > 0} == expected_targets
+        assert not any(row["subsidy_covered_ntd"] for row in after)
+        assert sum(row["actual_ntd"] for row in after) == 36000
 
 
 def _seed_coverage_lock_case(connection, *, with_government, with_staff_payout=True):

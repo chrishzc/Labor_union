@@ -515,24 +515,31 @@ def _coverage_targets(
     rows: dict[str, dict[str, Any]], before: dict[str, Any],
     unapplied: tuple[tuple[int, int], ...],
 ) -> tuple[ReceivableCoverageProof, ...] | None:
-    # A Taishin payout allocation identifies the case and staff obligation,
-    # not the customer's installment. Only a sole outstanding stage is proven
-    # by exclusion; multiple open balances must not be mapped by order or amount.
-    candidates = tuple(identity for identity in rows if before[identity].due.amount > 0)
-    if len(candidates) != 1 or not unapplied:
+    # Original per-stage balances come from the shared Client Finance projection.
+    # An exact single source covers all open stages by their actual balances;
+    # with one stage, each original source has that same unambiguous target.
+    open_balances = {identity: before[identity].due.amount for identity in rows
+                     if before[identity].due.amount > 0}
+    if (not open_balances or not unapplied or any(amount <= 0 for _, amount in unapplied)
+            or sum(open_balances.values()) != sum(amount for _, amount in unapplied)):
         return None
-    identity, = candidates
-    balance = before[identity]
-    if any(amount <= 0 for _, amount in unapplied) or sum(amount for _, amount in unapplied) != balance.due.amount:
-        return None
-    return tuple(
-        ReceivableCoverageProof(
+
+    def proof(allocation_id: int, identity: str, covered: int) -> ReceivableCoverageProof:
+        balance = before[identity]
+        return ReceivableCoverageProof(
             balance.facts.case_no, str(allocation_id), identity,
             f"client-obligation-event:{int(rows[identity]['current_event_id'])}",
-            amount, balance.due.amount,
+            covered, balance.due.amount,
         )
-        for allocation_id, amount in unapplied
-    )
+
+    if len(unapplied) == 1:
+        allocation_id, _ = unapplied[0]
+        return tuple(proof(allocation_id, identity, amount) for identity, amount in open_balances.items())
+    if len(open_balances) == 1:
+        identity, = open_balances
+        return tuple(proof(allocation_id, identity, amount) for allocation_id, amount in unapplied)
+    # Several sources and several targets need documented allocation for precise reversal.
+    return None
 
 
 def _facts(cursor: Any, case_no: str, identity: str, row: dict[str, Any], *, lock: bool = True) -> ObligationBalanceFacts:
