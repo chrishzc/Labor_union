@@ -77,7 +77,7 @@ const caseDetail = detail.extend({
 });
 const receipt = z.strictObject({ identity: z.string().nullable(), saved_count: money, excluded_count: money });
 const envelope = <T extends z.ZodTypeAny>(data: T) => z.strictObject({ success: z.literal(true), message: z.string(), data, error: z.string().nullable().optional() });
-const financeCaseListSchema = z.strictObject({
+export const financeCaseListSchema = z.strictObject({
   items: z.array(z.strictObject({
     order: OrderSummaryItemSchema,
     accounting: z.strictObject({
@@ -91,6 +91,10 @@ const financeCaseListSchema = z.strictObject({
         due_date: z.string().nullable(),
       }).nullable(),
       ongoing_completed: z.boolean(),
+      accounting_pending_reasons: z.array(z.string()).default([]),
+      scheme_pending_reason: z.string().nullable().default(null),
+      has_formal_obligations: z.boolean().default(false),
+      historical_stages: z.boolean().default(false),
     }).nullable(),
     accounting_read_failed: z.boolean(),
     client_line_bound: z.boolean().default(false),

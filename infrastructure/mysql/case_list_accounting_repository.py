@@ -369,8 +369,9 @@ def query_case_list_accounting(connection: _CursorConnection, case_no: str, orde
     client_items = _query_client_items(connection, case_no)
     staff_total, parties = _query_staff_total(connection, case_no)
     state = MySqlAccountingWorkspaceState(connection)
+    terms = query_case_payment_terms(connection, case_no)
     collection = resolve_case_collection(
-        client_items, query_case_payment_terms(connection, case_no),
+        client_items, terms,
         has_client_cash=_has_client_cash(connection, case_no), staff_total=staff_total,
         subsidy=query_case_subsidy_amount(connection, case_no).amount_ntd,
         gross_total=query_case_pricing_total(connection, case_no),
@@ -385,4 +386,15 @@ def query_case_list_accounting(connection: _CursorConnection, case_no: str, orde
         total = 0
     else:
         total = query_case_pricing_total(connection, case_no, fallback_to_agreed_estimate=True)
-    return CaseListSource(CaseListAccounting(total, collection.collection_progress, collection.ongoing_completed), parties)
+    return CaseListSource(
+        CaseListAccounting(
+            total,
+            collection.collection_progress,
+            collection.ongoing_completed,
+            accounting_pending_reasons=collection.pending_reasons,
+            scheme_pending_reason=collection.scheme_reason,
+            has_formal_obligations=bool(client_items or staff_total is not None),
+            historical_stages=terms.historical_stages,
+        ),
+        parties,
+    )

@@ -304,6 +304,10 @@ class FinanceCaseListAccountingView(_StrictModel):
     case_total_ntd: ExactNtd | None
     collection_progress: CollectionProgressView | None
     ongoing_completed: bool
+    accounting_pending_reasons: tuple[str, ...] = ()
+    scheme_pending_reason: str | None = None
+    has_formal_obligations: bool = False
+    historical_stages: bool = False
 
 
 class FinanceCaseListEntryView(_StrictModel):

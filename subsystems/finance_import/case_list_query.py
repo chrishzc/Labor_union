@@ -72,6 +72,10 @@ class CaseListAccounting:
     case_total_ntd: int | None
     collection_progress: CollectionProgress | None
     ongoing_completed: bool
+    accounting_pending_reasons: tuple[str, ...] = ()
+    scheme_pending_reason: str | None = None
+    has_formal_obligations: bool = False
+    historical_stages: bool = False
 
 
 @dataclass(frozen=True, slots=True)

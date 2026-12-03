@@ -1436,6 +1436,69 @@ def test_finance_case_list_all_reads_formal_facts_without_timeline_or_progress()
     assert page().items == first.items
 
 
+def test_finance_case_list_exposes_pending_reasons_and_scheme_reason():
+    from dataclasses import asdict
+    from api.schemas.finance_import import FinanceCaseListAccountingView
+    from domains.finance_import.statement_archive import ReconciledSubsidyEvidence
+    from subsystems.client_finance.case_accounting_query import ClientCaseFunding, ClientCasePaymentTerms
+    from subsystems.finance_import.case_list_accounting import resolve_case_collection
+    from subsystems.finance_import.case_list_query import CaseListAccounting
+
+    # 1. 歷史全額補助案缺有效補助上限（114000001 情境）
+    terms_missing_limit = ClientCasePaymentTerms(
+        historical_stages=True,
+        pending_reasons=('historical_subsidy_limit_missing',),
+        funding=ClientCaseFunding('114000001', '補助市民', None, None, 42000),
+    )
+    resolved_missing = resolve_case_collection(
+        (), terms_missing_limit,
+        has_client_cash=False, staff_total=42000, subsidy=42000, gross_total=42000,
+        evidence=ReconciledSubsidyEvidence(), arrangement=None, plan=None,
+    )
+    assert resolved_missing.pending_reasons == ('historical_subsidy_limit_missing',)
+    assert resolved_missing.collection_progress.sources_complete is False
+    list_missing = CaseListAccounting(
+        42000,
+        resolved_missing.collection_progress,
+        resolved_missing.ongoing_completed,
+        accounting_pending_reasons=resolved_missing.pending_reasons,
+        scheme_pending_reason=resolved_missing.scheme_reason,
+        has_formal_obligations=True,
+        historical_stages=True,
+    )
+    view_missing = FinanceCaseListAccountingView.model_validate(asdict(list_missing))
+    assert view_missing.accounting_pending_reasons == ('historical_subsidy_limit_missing',)
+    assert view_missing.has_formal_obligations is True
+    assert view_missing.historical_stages is True
+
+    # 2. 客戶款已收齊但待設定方案（114000002 情境）
+    terms_scheme = ClientCasePaymentTerms(
+        historical_stages=False,
+        full_subsidy_eligibility=True,
+        funding=ClientCaseFunding('114000002', '補助市民', None, None, 42000),
+    )
+    resolved_scheme = resolve_case_collection(
+        (), terms_scheme,
+        has_client_cash=False, staff_total=42000, subsidy=42000, gross_total=42000,
+        evidence=ReconciledSubsidyEvidence(), arrangement=None, plan=None,
+    )
+    assert resolved_scheme.collection_progress.stage == 'scheme'
+    assert resolved_scheme.ongoing_completed is False
+    list_scheme = CaseListAccounting(
+        42000,
+        resolved_scheme.collection_progress,
+        resolved_scheme.ongoing_completed,
+        accounting_pending_reasons=resolved_scheme.pending_reasons,
+        scheme_pending_reason='subsidy_confirmation_receipt_required',
+        has_formal_obligations=True,
+        historical_stages=False,
+    )
+    view_scheme = FinanceCaseListAccountingView.model_validate(asdict(list_scheme))
+    assert view_scheme.collection_progress.stage == 'scheme'
+    assert view_scheme.ongoing_completed is False
+    assert view_scheme.scheme_pending_reason == 'subsidy_confirmation_receipt_required'
+
+
 @pytest.mark.parametrize("phase", ["no_receipt", "covered", "reversed", "corrupt"])
 def test_client_accounting_coverage_is_not_cash_and_reversal_restores_due(phase):
     from infrastructure.mysql.client_payments_query_repository import (

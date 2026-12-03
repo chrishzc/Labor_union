@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { financeAccountingClient, type FinanceCaseListPage } from '../../../../../../../api/finance_import/finance_accounting_client';
+import { financeAccountingClient, financeCaseListSchema, type FinanceCaseListPage } from '../../../../../../../api/finance_import/finance_accounting_client';
 import { paymentOverdueReminderClient } from '../../../../../../../api/line_order_groups/payment_overdue_reminder_client';
 import { FinanceCaseList } from '../../../../../../../components/FinanceCaseList';
 
@@ -20,6 +20,10 @@ function result(caseNos: string[], total: number, next: string | null, failures 
         ongoing_completed: false, case_total_ntd: case_no.endsWith('021') ? 0 : 9007199254740993n,
         collection_progress: { stage: 'first', sources_complete: true, expected_ntd: 500,
           received_ntd: 100, remaining_ntd: 400, due_date: '2026-11-28' },
+        accounting_pending_reasons: [],
+        scheme_pending_reason: null,
+        has_formal_obligations: true,
+        historical_stages: false,
       },
     })),
   };
@@ -66,5 +70,100 @@ describe('original finance case list with the backend page', () => {
     expect(screen.queryByText('目前沒有符合條件的進行中案件。')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '查詢案件' }));
     expect(await screen.findByText('目前沒有符合條件的進行中案件。')).toBeVisible();
+  });
+
+  it('renders blocking reasons, pending scheme, write-off, completed, and strict schema defaults accurately', async () => {
+    const rawPayload = {
+      total_count: 4,
+      unknown_timeline_count: 0,
+      unresolved_accounting_count: 0,
+      next_cursor: null,
+      items: [
+        {
+          order: {
+            case_no: '114000001', client_name: '歷史客戶', order_status: '歷史訂單－帳務完成', staff_name: '甲月嫂',
+            identity_status: '補助市民', start_date: null, end_date: null, actual_start_date: '2025-12-01',
+            actual_end_date: '2025-12-15', service_days: 15, total_employer_self_pay_payable: null,
+          },
+          accounting_read_failed: false,
+          client_line_bound: false,
+          client_line_name: null,
+          accounting: {
+            case_total_ntd: 42000,
+            collection_progress: { stage: 'deposit', sources_complete: false, expected_ntd: null, received_ntd: null, remaining_ntd: null, due_date: null },
+            ongoing_completed: false,
+            accounting_pending_reasons: ['historical_subsidy_limit_missing'],
+            scheme_pending_reason: null,
+            has_formal_obligations: true,
+            historical_stages: true,
+          },
+        },
+        {
+          order: {
+            case_no: '114000002', client_name: '待設方案客戶', order_status: '訂單完成', staff_name: '乙月嫂',
+            identity_status: '一般市民', start_date: null, end_date: null, actual_start_date: '2026-10-01',
+            actual_end_date: '2026-10-20', service_days: 20, total_employer_self_pay_payable: null,
+          },
+          accounting_read_failed: false,
+          accounting: {
+            case_total_ntd: 30000,
+            collection_progress: { stage: 'scheme', sources_complete: true, expected_ntd: 18000, received_ntd: 18000, remaining_ntd: 0, due_date: null },
+            ongoing_completed: false,
+            scheme_pending_reason: 'subsidy_confirmation_receipt_required',
+          },
+        },
+        {
+          order: {
+            case_no: '115000003', client_name: '可銷帳客戶', order_status: '服務中', staff_name: '丙月嫂',
+            identity_status: '一般市民', start_date: null, end_date: null, actual_start_date: '2026-11-01',
+            actual_end_date: null, service_days: 15, total_employer_self_pay_payable: null,
+          },
+          accounting_read_failed: false,
+          accounting: {
+            case_total_ntd: 30000,
+            collection_progress: { stage: 'first', sources_complete: true, expected_ntd: 10000, received_ntd: 0, remaining_ntd: 10000, due_date: '2026-11-10' },
+            ongoing_completed: false,
+            has_formal_obligations: true,
+          },
+        },
+        {
+          order: {
+            case_no: '115000004', client_name: '已結清客戶', order_status: '訂單完成', staff_name: '丁月嫂',
+            identity_status: '一般市民', start_date: null, end_date: null, actual_start_date: '2026-09-01',
+            actual_end_date: '2026-09-20', service_days: 20, total_employer_self_pay_payable: null,
+          },
+          accounting_read_failed: false,
+          accounting: {
+            case_total_ntd: 30000,
+            collection_progress: { stage: 'scheme', sources_complete: true, expected_ntd: 18000, received_ntd: 18000, remaining_ntd: 0, due_date: null },
+            ongoing_completed: true,
+          },
+        },
+      ],
+    };
+
+    const parsed = financeCaseListSchema.parse(rawPayload);
+    vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue(parsed);
+    render(<FinanceCaseList onCase={vi.fn()} />);
+
+    const row1 = (await screen.findByRole('button', { name: '114000001' })).closest('tr')!;
+    expect(within(row1).getByText('尚無法銷帳（資料待核對）')).toBeVisible();
+    expect(within(row1).getByText('資料待核對')).toBeVisible();
+    expect(within(row1).getByText('缺少本案有效補助上限，免自備資格待確認。')).toBeVisible();
+    expect(within(row1).queryByText('未建帳')).not.toBeInTheDocument();
+
+    const row2 = screen.getByRole('button', { name: '114000002' }).closest('tr')!;
+    expect(within(row2).getByText('待設定補助方案')).toBeVisible();
+    expect(within(row2).getByText('待設定方案')).toBeVisible();
+    expect(within(row2).getByText('已有可供辨識的款項，正式確認仍待核銷回執。')).toBeVisible();
+    expect(within(row2).queryByText('還不能銷帳')).not.toBeInTheDocument();
+    expect(within(row2).queryByText('未建帳')).not.toBeInTheDocument();
+
+    const row3 = screen.getByRole('button', { name: '115000003' }).closest('tr')!;
+    expect(within(row3).getByText('可以銷帳')).toBeVisible();
+    expect(within(row3).getByText(/第一期/)).toBeVisible();
+
+    const row4 = screen.getByRole('button', { name: '115000004' }).closest('tr')!;
+    expect(within(row4).getAllByText('已結清').length).toBeGreaterThanOrEqual(1);
   });
 });

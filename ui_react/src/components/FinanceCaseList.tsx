@@ -2,6 +2,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import './FinanceCaseAccounting.css';
 import { financeAccountingClient, type FinanceCaseListPage, type FinanceCaseListStage } from '../api/finance_import/finance_accounting_client';
+import { accountingReason } from './case_accounting_presentation';
 import { financeMoney } from './FinanceReceiptsWorkspace';
 
 type Row = FinanceCaseListPage['items'][number] & {
@@ -200,6 +201,43 @@ export function FinanceCaseList({
                 const current = progress?.stage;
                 const state = dateStatus(row, today);
                 const canWriteOff = !isCompleted && Boolean(progress?.sources_complete && current && current !== 'scheme' && (progress.remaining_ntd ?? 0) > 0);
+                const pendingReasons = a?.accounting_pending_reasons ?? [];
+                const schemeReason = a?.scheme_pending_reason ?? null;
+                const hasFormal = Boolean(a?.has_formal_obligations);
+                const hasEstimate = caseTotal !== null && caseTotal !== undefined;
+                const needsDataReview = !isCompleted && !canWriteOff && current !== 'scheme' && (
+                  pendingReasons.length > 0 || (!progress?.sources_complete && hasFormal)
+                );
+                const inEstimateStage = !isCompleted && !canWriteOff && current !== 'scheme' && !needsDataReview && !hasFormal && hasEstimate;
+                const mainStatusLabel = isCompleted
+                  ? '已結清'
+                  : canWriteOff
+                  ? '可以銷帳'
+                  : current === 'scheme'
+                  ? '待設定補助方案'
+                  : needsDataReview
+                  ? '尚無法銷帳（資料待核對）'
+                  : inEstimateStage
+                  ? '粗估／細估階段'
+                  : row.accounting_read_failed
+                  ? '帳務讀取失敗'
+                  : '尚未建帳';
+                const badgeLabel = canWriteOff
+                  ? `${stageLabels[current as FinanceCaseListStage]} · ${state}`
+                  : isCompleted
+                  ? '已結清'
+                  : current === 'scheme'
+                  ? '待設定方案'
+                  : needsDataReview
+                  ? '資料待核對'
+                  : inEstimateStage
+                  ? '粗估／細估中'
+                  : row.accounting_read_failed
+                  ? '讀取失敗'
+                  : '未建帳';
+                const badgeTone = canWriteOff ? (state === '未到期' ? 'future' : 'overdue') : 'completed';
+                const reasonTexts = pendingReasons.map(accountingReason);
+                const schemeReasonText = schemeReason ? accountingReason(schemeReason) : null;
                 const clientLineLabel = row.client_line_name
                   ? `LINE：${row.client_line_name}`
                   : row.client_line_bound
@@ -224,34 +262,32 @@ export function FinanceCaseList({
                     <td className="finance-num">{money(caseTotal)}</td>
                     <td>
                       <div className="finance-ongoing-item">
-                        <strong>{canWriteOff ? '可以銷帳' : '還不能銷帳'}</strong>
-                        <span
-                          className={
-                            'finance-ongoing-status ' +
-                            (canWriteOff ? (state === '未到期' ? 'future' : 'overdue') : 'completed')
-                          }
-                        >
-                          {canWriteOff
-                            ? `${stageLabels[current as FinanceCaseListStage]} · ${state}`
-                            : isCompleted
-                            ? '已結清'
-                            : current === 'scheme'
-                            ? '待設定方案'
-                            : '未建帳'}
+                        <strong>{mainStatusLabel}</strong>
+                        <span className={`finance-ongoing-status ${badgeTone}`}>
+                          {badgeLabel}
                         </span>
                         {isCompleted ? (
                           <small>客戶款已齊 · 方案已設定</small>
-                        ) : (
-                          progress?.sources_complete && current !== 'scheme' && (
-                            <>
-                              <span>待收 {money(progress.remaining_ntd)}</span>
-                              <small>{progress.due_date ? '原到期日 ' + progress.due_date : '到期日待確認'}</small>
-                              {(progress.received_ntd ?? 0) > 0 && (
-                                <small>部分已收 {money(progress.received_ntd)}</small>
-                              )}
-                            </>
-                          )
-                        )}
+                        ) : current === 'scheme' ? (
+                          schemeReasonText && <small title={schemeReasonText}>{schemeReasonText}</small>
+                        ) : progress?.sources_complete ? (
+                          <>
+                            <span>待收 {money(progress.remaining_ntd)}</span>
+                            <small>{progress.due_date ? '原到期日 ' + progress.due_date : '到期日待確認'}</small>
+                            {(progress.received_ntd ?? 0) > 0 && (
+                              <small>部分已收 {money(progress.received_ntd)}</small>
+                            )}
+                          </>
+                        ) : reasonTexts.length > 0 ? (
+                          <small title={reasonTexts.join('；')}>
+                            {reasonTexts[0]}
+                            {reasonTexts.length > 1 ? `（另有 ${reasonTexts.length - 1} 項待核對）` : ''}
+                          </small>
+                        ) : needsDataReview ? (
+                          <small>沒有原期款證據，請進案件明細核對。</small>
+                        ) : inEstimateStage ? (
+                          <small>尚未進入正式三期收款。</small>
+                        ) : null}
                       </div>
                     </td>
                     <td>
