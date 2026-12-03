@@ -35,6 +35,75 @@ def _disposable_access_control_database(monkeypatch):
     monkeypatch.setenv("ACCESS_CONTROL_ACCOUNT_RECEIPT_HMAC_KEY", base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii"))
 
 
+def test_recent_session_reads_complete_while_mysql_row_is_write_locked() -> None:
+    from subsystems.access import authentication_session as auth
+
+    assert os.environ['LABOR_UNION_TEST_MYSQL_HOST'] in {'127.0.0.1', 'localhost'}
+    with _connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO admin_users(username,password_hash,display_name,role) "
+                "VALUES (%s,'not-a-login-credential','Synthetic session test','line_agent')",
+                ("session-read-" + secrets.token_hex(6),),
+            )
+            account_id = cursor.lastrowid
+        connection.commit()
+    token = _seed_active_session(account_id)
+    key = auth._token_hash(token)
+    # Normalize the legacy seed so the first read is already within the throttle.
+    assert auth.renew_admin_session(token, connection_factory=_connection, session_minutes=30) is not None
+
+    def read():
+        def open_reader():
+            conn = _connection()
+            with conn.cursor() as cursor:
+                cursor.execute("SET SESSION innodb_lock_wait_timeout=2")
+            return conn
+        return auth.get_admin_session(token, connection_factory=open_reader)
+
+    with _connection() as locker:
+        with locker.cursor() as cursor:
+            cursor.execute("SELECT last_seen_at FROM admin_sessions WHERE session_token_hash=%s FOR UPDATE", (key,))
+            recent = cursor.fetchone()["last_seen_at"]
+        try:
+            # A write on any of these distinct connections cannot succeed while
+            # the original transaction holds the row's exclusive lock.
+            with ThreadPoolExecutor(max_workers=8) as readers:
+                principals = list(readers.map(lambda _: read(), range(8)))
+            assert all(principal is not None and principal.id == account_id for principal in principals)
+            with locker.cursor() as cursor:
+                cursor.execute("SELECT last_seen_at FROM admin_sessions WHERE session_token_hash=%s", (key,))
+                assert cursor.fetchone()["last_seen_at"] == recent
+        finally:
+            locker.rollback()
+
+    with _connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE admin_sessions SET last_seen_at=UTC_TIMESTAMP()-INTERVAL 6 MINUTE WHERE session_token_hash=%s",
+                (key,),
+            )
+            cursor.execute("SELECT last_seen_at,absolute_expires_at FROM admin_sessions WHERE session_token_hash=%s", (key,))
+            old = cursor.fetchone()
+        connection.commit()
+    assert read() is not None
+    with _connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT last_seen_at,absolute_expires_at FROM admin_sessions WHERE session_token_hash=%s", (key,))
+            touched = cursor.fetchone()
+            assert touched["last_seen_at"] > old["last_seen_at"]
+            assert touched["absolute_expires_at"] == old["absolute_expires_at"]
+            cursor.execute("UPDATE admin_users SET enabled=FALSE WHERE id=%s", (account_id,))
+        connection.commit()
+    assert read() is None
+    assert auth.revoke_admin_session(token, connection_factory=_connection)
+    with _connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE admin_users SET enabled=TRUE WHERE id=%s", (account_id,))
+        connection.commit()
+    assert read() is None
+
+
 def test_account_center_security_transitions_are_atomic_and_root_is_protected(monkeypatch) -> None:
     from subsystems.access import authentication_session
 
