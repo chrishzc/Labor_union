@@ -82,3 +82,9 @@
 - [測試對照](https://github.com/chrishzc/Labor_union/blob/91eb9d94848df4e30e0b6eda94adc3e37f970e18/tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py#L1504-L1518)：兩案均為已確認方案二，客戶已付 12,800，補助 5,600。正常對照中 A 舊應付及已付是 7,200、B 待補建 5,600，合計 12,800，B 的預計付款日正常。衝突組**刻意**把 A 的舊應付和實付都改成 7,201，其餘不變，合計為 12,801。
 - [比對位置](https://github.com/chrishzc/Labor_union/blob/91eb9d94848df4e30e0b6eda94adc3e37f970e18/infrastructure/mysql/accounting_workspace_repository.py#L334-L342)會比較補助帳務的正式金額與完整薪資合計；[規則](https://github.com/chrishzc/Labor_union/blob/91eb9d94848df4e30e0b6eda94adc3e37f970e18/domains/staff_payables/subsidy_handoff.py#L68-L73)刻意拒絕矛盾來源。取固定版本的純判定函式驗兩組：7,200 組沒有 staff blocker，7,201 組回「正式客戶計價與月嫂應收來源互相矛盾」。這不是完整 API／MySQL 實跑，也沒有證明正常操作會產生多出的 1 元。
 - 不能把此案例定義成一般流程，也不要為它新增補助或人工確認步驟。正常對照仍應照原路徑建帳。對已存在的矛盾，只核對正式計價、原應付／已付與服務歸屬；先不讓補建新增無付款安排的正式應付，不改已付或硬讓兩個合法不同口徑的金額相等。另查正常更正是否會留下相同的口徑差異，待原入口證據再定修哪個來源。
+
+### 歷史單人、多人：先核對服務天數的來源，不用款源檢核代替
+
+按本次要核對的業務流程：歷史單人沒有正式排班時以案件條件粗估；歷史案更正成多月嫂並已成功儲存正式排班時，按每人的正式班表細估，仍沿用歷史計薪規則，不補算歷史雙倍薪。不要為舊資料補造班表。
+
+現行補建不完全按這條分流：[單人](https://github.com/chrishzc/Labor_union/blob/91eb9d94848df4e30e0b6eda94adc3e37f970e18/subsystems/payroll/historical_baseline_obligation_sync.py#L257-L281)依序讀歷史更正明細、案件總天數、班表天數；[多人](https://github.com/chrishzc/Labor_union/blob/91eb9d94848df4e30e0b6eda94adc3e37f970e18/subsystems/payroll/historical_baseline_obligation_sync.py#L427-L440)優先採每人歷史明細、沒有才讀生效班表，兩者均無時不拿整案天數攤給同一人。更早已有正式歷史歸屬更正事件時，[補建直接回讀更正後應付](https://github.com/chrishzc/Labor_union/blob/91eb9d94848df4e30e0b6eda94adc3e37f970e18/subsystems/payroll/historical_baseline_obligation_sync.py#L174-L192)，不再跑上述兩支。此處是否有實際錯取，需要用正式更正入口儲存後回讀；不從讀取優先序推定已算錯。前述方案二 +1 元衝突來自測試欄位被刻意改動，與粗估／細估模式切換無關。
