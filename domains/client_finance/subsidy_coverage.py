@@ -44,11 +44,9 @@ class SubsidyCoverage:
 
     @property
     def is_full_subsidy_order(self) -> bool:
-        return (
-            self.identity_status == "補助市民"
-            and self.self_pay_service_hours == _ZERO
-            and self.client_floor_fee == _ZERO
-        )
+        return is_full_subsidy_case(
+            self.identity_status, self.total_service_hours, self.subsidy_hours,
+        ) is True
 
 
 def derive_subsidy_coverage(
@@ -80,6 +78,7 @@ def derive_subsidy_coverage(
 
 def normalize_subsidy_policy_identity(identity_status: str) -> str:
     """Map recorded low-income identities to their approved subsidy policy."""
+    identity_status = identity_status.strip()
     return _POLICY_IDENTITY_BY_SOURCE_IDENTITY.get(identity_status, identity_status)
 
 

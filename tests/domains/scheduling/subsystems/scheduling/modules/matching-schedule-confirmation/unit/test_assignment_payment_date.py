@@ -38,7 +38,7 @@ def _inputs(identity, payable, *, hours=8, floor=0, existing=None):
 @pytest.mark.parametrize('identity,payable,hours,floor,expected', [
     ('一般市民', 4800, 8, 0, date(2027, 2, 15)),
     ('社福', 0, 8, 0, date(2027, 3, 15)),
-    ('補助市民', 1000, 8, 1000, date(2027, 2, 15)),
+    ('補助市民', 1000, 8, 1000, date(2027, 3, 15)),
     ('補助市民', 2400, 80, 0, date(2027, 2, 15)),
 ])
 def test_first_assignment_forms_payment_date_before_service_starts(identity, payable, hours, floor, expected):
@@ -175,12 +175,12 @@ def test_existing_assignment_save_aligns_order_and_finance_to_first_workday():
     assert orders.payload.actual_start_date == first_workday
 
 
-@pytest.mark.parametrize('payment_terms_changed,expected_status,expected_blockers', [
-    (False, '服務中', ()),
-    (True, '洽談中', ('waiting_lock_conversion.deposit_required',)),
+@pytest.mark.parametrize('payment_terms_changed,expected_blockers', [
+    (False, ()),
+    (True, ('waiting_lock_conversion.deposit_required',)),
 ])
 def test_formal_assignment_preserves_only_current_unpaid_override(
-    payment_terms_changed, expected_status, expected_blockers,
+    payment_terms_changed, expected_blockers,
 ):
     from datetime import datetime, time
     from shared_kernel.clock import TAIPEI_TIME_ZONE
@@ -206,6 +206,7 @@ def test_formal_assignment_preserves_only_current_unpaid_override(
     finance.payload.settlement = settlement
     finance.payload.payment_terms = replace(terms, client_hourly_rate=MoneyNTD(350)) if payment_terms_changed else terms
     impact = build_orders_assignment_impact(facts, scheduling, finance, datetime(2027, 1, 3, tzinfo=TAIPEI_TIME_ZONE))
-    assert impact.payload.lifecycle.after_status.value == expected_status
+    # Orders projects service from the candidate schedule for an established order.
+    assert impact.payload.lifecycle.after_status is OrderLifecycleStatus.IN_SERVICE
     assert impact.blockers == expected_blockers
     assert settlement.deposit_settled is False

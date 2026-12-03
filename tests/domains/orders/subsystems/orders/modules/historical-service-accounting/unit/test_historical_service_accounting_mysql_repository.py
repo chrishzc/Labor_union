@@ -517,6 +517,9 @@ def test_formal_dates_continue_through_repository_funding_review(monkeypatch, du
     repository = MySqlHistoricalServiceAccountingRepository(connection)
     monkeypatch.setattr(repository, "load", lambda case_no, *, for_update: facts)
     monkeypatch.setattr(mysql, "select_current_assignments", lambda *args: ({"id": 19, "staff_id": 3},))
+    monkeypatch.setattr(mysql, "select_order", lambda *args, **kwargs: {
+        "staff_payment_due_date": facts.staff_payment_due_date,
+    })
     monkeypatch.setattr(mysql, "_select_staff_obligations", lambda *args: obligations)
     monkeypatch.setattr(mysql, "_staff_obligation", lambda row: row)
     monkeypatch.setattr(mysql, "_select_case_payroll_policy", lambda *args, **kwargs:
@@ -524,7 +527,7 @@ def test_formal_dates_continue_through_repository_funding_review(monkeypatch, du
     monkeypatch.setattr(mysql, "query_staff_funding_portions", lambda *args, **kwargs:
         (SimpleNamespace(settled_ntd=0),))
     monkeypatch.setattr(baseline, "_funding_schedule", lambda *args:
-        baseline.HistoricalFundingSchedule(due_date=None))
+        baseline.HistoricalFundingSchedule(due_date=due_date, pending_reason="historical_payroll_funding_pending"))
     validations = []
     monkeypatch.setattr(repository, "validate_formal_schedule", lambda *args, **kwargs: validations.append(True))
     intent = HistoricalAttributionIntent(facts.case_no, ((3, 3), (4, 2)), "逐人服務紀錄",

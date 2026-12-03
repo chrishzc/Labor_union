@@ -29,8 +29,8 @@ from domains.payroll.monthly_aggregation import (
 )
 from domains.payroll.historical_calculation import HistoricalCasePayrollCandidate
 from domains.orders.lifecycle import OrderLifecycleStatus
-from domains.payroll.payment_due_date import calculate_staff_payment_due_date
-from domains.client_finance.subsidy_coverage import derive_subsidy_coverage, is_full_subsidy_case
+from domains.client_finance.subsidy_coverage import default_subsidy_hour_cap, is_full_subsidy_case
+from domains.payroll.tiered_rates import funding_due_date
 from infrastructure.mysql.effective_case_service_rate import (
     load_explicit_case_service_rate,
 )
@@ -384,6 +384,11 @@ def _rebuild_facts(
     )
     service_dates = tuple(day for assignment in service_facts for day in assignment.service_dates)
     service_end_date = max(service_dates) if service_dates else None
+    completed = root.get("order_status") in {
+        OrderLifecycleStatus.COMPLETED,
+        OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+        OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
+    }
     return PayrollRebuildFacts(
         case_no=str(root["case_no"]),
         payroll_version=int(root["aggregate_version"]),
@@ -393,42 +398,28 @@ def _rebuild_facts(
         adjustments=(),
         existing_obligations=_existing_obligations(obligations),
         staff_payment_due_date=_payment_due_date(
-            root, pricing, len(set(service_dates)), service_end_date,
+            root, pricing, len(set(service_dates)) if service_dates else None, service_end_date,
         ),
         order_status=OrderLifecycleStatus(root["order_status"]) if root.get("order_status") else None,
-        recalculate_projected_due_date=service_end_date is not None,
+        recalculate_projected_due_date=service_end_date is not None and not completed,
     )
 
 
-def _payment_due_date(root, pricing=None, service_day_count=0, service_end_date=None):
-    existing = root["staff_payment_due_date"]
-    completed_on = service_end_date if service_end_date is not None else root.get("actual_end_date")
-    if service_end_date is None and existing is not None:
+def _payment_due_date(root, pricing=None, service_day_count=None, service_end_date=None):
+    existing = root.get("staff_payment_due_date")
+    actual_end_date = root.get("actual_end_date")
+    if existing is not None and (service_end_date is None or actual_end_date is not None):
         return existing
+    completed_on = actual_end_date or service_end_date
     if completed_on is None:
         return existing
-    payable = root.get("client_payable_ntd")
-    if pricing is not None:
-        from domains.payroll.tiered_rates import funding_due_date
-
-        if payable is not None and payable > 0:
-            return funding_due_date(completed_on, directly_subsidized=False)
-        hours = Decimal(str(root["service_hours_per_day"])) * service_day_count
-        if payable in (None, 0) and is_full_subsidy_case(
-            root["identity_status"], hours, pricing.subsidy_hours,
-        ) is True:
-            return funding_due_date(completed_on, directly_subsidized=True)
-        return existing
-    if payable is None:
-        return existing
-    coverage = derive_subsidy_coverage(
-        str(root["identity_status"]),
-        Decimal(str(root["service_days"])) * Decimal(str(root["service_hours_per_day"])),
-        Decimal(str(root["floor_fee"])),
-    )
-    if payable == 0 and not coverage.is_full_subsidy_order:
-        return existing
-    return calculate_staff_payment_due_date(completed_on, payable, coverage.is_full_subsidy_order)
+    identity = root.get("identity_status", root.get("client_identity_status"))
+    days = service_day_count if service_day_count is not None else root.get("service_days")
+    hours_per_day = root.get("service_hours_per_day")
+    hours = Decimal(str(days)) * Decimal(str(hours_per_day)) if days and hours_per_day else None
+    limit = pricing.subsidy_hours if pricing is not None else default_subsidy_hour_cap(identity or "")
+    full_subsidy = is_full_subsidy_case(identity, hours, limit)
+    return existing if full_subsidy is None else funding_due_date(completed_on, directly_subsidized=full_subsidy)
 
 
 def _schedule_index(assignments, schedules):
@@ -858,15 +849,19 @@ def _sync_projected_order_due_date(cursor, persistence: PayrollRebuildPersistenc
     target_due = next(iter(due_dates))
     cursor.execute(
         "SELECT 1 FROM staff_obligations WHERE case_no=%s AND obligation_kind='service_pay' "
-        "AND status<>'cancelled' AND (payout_history_exists=1 "
+        "AND status<>'cancelled' AND (status='settled' OR payout_history_exists=1 "
         "OR EXISTS(SELECT 1 FROM staff_payout_obligation_links l "
-        "WHERE l.obligation_identity=staff_obligations.obligation_identity)) LIMIT 1",
+        "WHERE l.obligation_identity=staff_obligations.obligation_identity) "
+        "OR EXISTS(SELECT 1 FROM historical_staff_payout_projections h "
+        "WHERE h.obligation_identity=staff_obligations.obligation_identity)) LIMIT 1",
         (persistence.request.case_no,),
     )
     if cursor.fetchone() is not None:
         return
     cursor.execute(
-        "UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s",
+        "UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s "
+        "AND (staff_payment_due_date IS NULL OR (actual_end_date IS NULL "
+        "AND status NOT IN ('訂單完成','歷史訂單－服務完成','歷史訂單－帳務完成')))",
         (target_due, persistence.request.case_no),
     )
 
@@ -1053,10 +1048,6 @@ def _lock_clause(lock):
 _ROOT_SELECT_SQL = (
     "SELECT o.case_no,o.service_days,o.service_hours_per_day,o.floor_fee,"
     "o.status AS order_status,o.actual_end_date,o.pricing_policy_id,o.pricing_override_event_id,o.pricing_revision,c.identity_status,"
-    "(SELECT SUM(event.after_amount_ntd) FROM client_obligations obligation "
-    "JOIN client_obligation_events event ON event.id=obligation.current_event_id "
-    "WHERE obligation.case_no=o.case_no AND obligation.status IN ('open','settled') "
-    "AND obligation.obligation_type IN ('deposit','first','second','adjustment')) AS client_payable_ntd,"
     "o.staff_payment_due_date,account.aggregate_version,"
     "aggregate.case_no AS scheduling_case_no,aggregate.effective_generation_id,generation.status AS generation_status "
     "FROM orders o JOIN clients c ON c.case_no=o.case_no "
@@ -1082,8 +1073,10 @@ _ADJUSTMENT_SELECT_SQL = (
 )
 _EXISTING_OBLIGATION_SELECT_SQL = (
     "SELECT base.assignment_id,base.obligation_identity,base.due_date,"
-    "(base.payout_history_exists OR EXISTS(SELECT 1 FROM staff_payout_obligation_links history "
-    "WHERE history.obligation_identity=base.obligation_identity)) AS payout_history_exists,"
+    "(base.status='settled' OR base.payout_history_exists OR EXISTS(SELECT 1 FROM staff_payout_obligation_links history "
+    "WHERE history.obligation_identity=base.obligation_identity) "
+    "OR EXISTS(SELECT 1 FROM historical_staff_payout_projections h "
+    "WHERE h.obligation_identity=base.obligation_identity)) AS payout_history_exists,"
     "EXISTS(SELECT 1 FROM staff_obligations handover_delta "
     "WHERE handover_delta.source_obligation_identity=base.obligation_identity "
     "AND handover_delta.obligation_identity LIKE 'staff-handover:%%' "

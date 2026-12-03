@@ -38,6 +38,7 @@ from infrastructure.mysql.staff_payable_correction_sql import (
 from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.identities import IdempotencyKey
 from shared_kernel.money import MoneyNTD
+from subsystems.staff_payables.case_accounting_query import StaffFundingPortion
 from subsystems.staff_payables.payout_reconciliation import (
     StaffPayoutApplyRequest,
     StaffPayoutReceipt,
@@ -1629,8 +1630,6 @@ def project_staff_funding_portions(
     settled_total: int | None = None,
     amount_total: int | None = None,
 ):
-    from subsystems.staff_payables.case_accounting_query import StaffFundingPortion
-
     funding = tuple(
         (str(row['funding_kind']), int(row['amount_ntd']), row['due_date'], paid[str(row['funding_kind'])])
         for row in installments
@@ -1648,6 +1647,19 @@ def project_staff_funding_portions(
         )
         for kind, amount, due_date, settled in funding
     )
+
+
+def earliest_unpaid_installment_due_date(portions: Sequence[StaffFundingPortion]) -> date | None:
+    unpaid_dates = []
+    for portion in portions:
+        if portion.remaining_ntd is None:
+            return None
+        if portion.remaining_ntd <= 0:
+            continue
+        if portion.due_date is None:
+            return None
+        unpaid_dates.append(portion.due_date)
+    return min(unpaid_dates, default=None)
 
 
 def _query_obligation_rows(cursor, staff_id):
@@ -1680,12 +1692,9 @@ def _query_obligation_rows(cursor, staff_id):
             settled_total=int(row['net_paid_ntd']), amount_total=int(row['amount_due_ntd'])) if row.get('has_installments') else ()
         item = {k: v for k, v in row.items() if k != 'has_installments'}
         item['funding_portions'] = [{**asdict(p), 'due_date': _date_text(p.due_date)} for p in portions]
-        if any(p.remaining_ntd is None for p in portions):
-            item['due_date'] = None
-        else:
-            unpaid = [p for p in portions if p.remaining_ntd > 0]
-            if unpaid:
-                item['due_date'] = None if any(p.due_date is None for p in unpaid) else _date_text(min(p.due_date for p in unpaid))
+        installment_due_date = earliest_unpaid_installment_due_date(portions)
+        if installment_due_date is not None:
+            item['due_date'] = _date_text(installment_due_date)
         result.append(item)
     return tuple(result)
 
