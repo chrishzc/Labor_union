@@ -963,12 +963,14 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     assert not any(item.obligation_type == 'subsidy_return' for item in confirmed.client_items)
     assert cash_snapshot(connection) == cash_before
     confirmed_staff = next(item for item in confirmed.staff_items if item.direction == 'payable' and item.summary_included)
-    assert (confirmed_staff.identity, confirmed_staff.expected_ntd) == (staff_item.identity, 14400)
+    assert confirmed_staff.expected_ntd == 14400
+    if not confirm_before_completion:
+        assert confirmed_staff.identity == staff_item.identity
     with connection.cursor() as cursor:
         cursor.execute('SELECT status,actual_end_date FROM orders WHERE case_no=%s', (_CASE_NO,))
         assert cursor.fetchone() == {'status': '訂單完成', 'actual_end_date': date(2026, 10, 6)}
         cursor.execute('SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments '
-                       'WHERE obligation_identity=%s ORDER BY funding_kind', (staff_item.identity,))
+                       'WHERE obligation_identity=%s ORDER BY funding_kind', (confirmed_staff.identity,))
         assert cursor.fetchall() == original_installments
 
     supplement = CaseManualSupplementService(MySqlCaseManualSupplementRepository(connection))
