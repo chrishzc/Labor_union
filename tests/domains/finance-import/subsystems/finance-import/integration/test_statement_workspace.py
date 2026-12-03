@@ -1423,12 +1423,27 @@ def test_manual_split_validates_each_staff_allocation_with_mock_db(monkeypatch, 
         assert existing == before
 
 
-def test_direct_plan_requires_the_arrangement_command():
-    from subsystems.finance_import.accounting_workspace import ArrangementNotReady
+def test_direct_plan_saves_without_requiring_c_equals_t_and_blocks_subsidy_cash_conflict():
+    from domains.staff_payables.subsidy_handoff import SubsidyHandoffFacts, decide_subsidy_handoff
+
     state, workspace = _plan_workspace()
-    with pytest.raises(ArrangementNotReady, match='direct_arrangement_confirmation_required'):
-        workspace.save_subsidy_plan('PLAN-CASE', 'direct', 0, 'operation', 'admin:1')
-    assert not state.events and state.rollbacks == 1
+    saved = workspace.save_subsidy_plan('PLAN-CASE', 'direct', 0, 'operation', 'admin:1')
+    assert saved.applied_version == 1
+    assert state.events[-1].scheme == 'direct' and state.commits == 1
+
+    # 一般市民未收足 (C < T) 與全額免自備皆放行 direct
+    general_unpaid = decide_subsidy_handoff(SubsidyHandoffFacts(
+        'direct', 'unknown', False, '訂單完成', 60000, 12000, 60000, 20000, 0, 0, 0, 0, False,
+    ))
+    assert general_unpaid.scheme == 'direct'
+    assert general_unpaid.staff_subsidy_reason is None
+    assert general_unpaid.client_subsidy_reason != '政府直付安排與客戶原期款或實收金額不符，請由原帳務流程核對。'
+
+    # 若已有 G / P台 / R台 經手金流，仍須阻擋
+    with_gov_cash = decide_subsidy_handoff(SubsidyHandoffFacts(
+        'direct', 'unknown', False, '訂單完成', 60000, 12000, 60000, 60000, 0, 0, 0, 12000, False,
+    ))
+    assert with_gov_cash.client_subsidy_reason == '政府直付安排與工會已經手的補助金流矛盾，請核對原始依據。'
 
 
 @pytest.mark.parametrize('received,selected,completed',[(False,'split',False),(None,'direct',False),(True,None,False),(True,'advance',True),(True,'direct',True)])

@@ -286,15 +286,14 @@ class AccountingWorkspace:
                 if current.version != expected_version:
                     raise AccountingConflict("subsidy_plan_version_changed")
                 preview = self.subsidy_plan_preview(case_no, scheme, expected_version, for_update=True) if self.subsidy_plan_preview else None
-                if scheme == "direct" and preview is None:
-                    raise ArrangementNotReady("direct_arrangement_confirmation_required")
                 if preview is not None:
                     if preview.blocker in {
                         "full_subsidy_advance_not_allowed", "full_subsidy_scheme_source_conflict",
                         "full_subsidy_direct_not_ready", "direct_arrangement_confirmation_required",
+                        "direct_arrangement_subsidy_cash_conflict",
                     }:
                         raise ArrangementNotReady(preview.blocker)
-                    if ((scheme == "direct" or preview.payables or preview.blocker or preview_fingerprint is not None)
+                    if ((preview.payables or preview.blocker or preview_fingerprint is not None)
                             and preview_fingerprint != preview.fingerprint.value):
                         raise AccountingConflict('subsidy_plan_preview_changed')
                 if active_direct and scheme != "direct":

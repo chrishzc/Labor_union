@@ -566,20 +566,29 @@ def preview_manual_subsidy_plan(
     from infrastructure.mysql.staff_payout_repository import _funding_settlements
     case = build_accounting_workspace(connection).query(case_no, for_update=for_update)
     full_subsidy = case.full_subsidy_eligibility is True
+    evidence = case.reconciled_subsidy_evidence
+    has_subsidy_cash_conflict = bool(
+        evidence is not None
+        and (evidence.government_received or evidence.staff_payouts or evidence.customer_refunds)
+    ) or any(
+        portion.funding_kind == 'subsidy' and portion.amount_ntd > 0
+        for item in case.staff_items
+        for portion in item.funding_portions
+    )
     if full_subsidy and scheme == 'advance':
         blocker = 'full_subsidy_advance_not_allowed'
-    elif scheme == 'direct':
-        blocker = (
-            'direct_arrangement_confirmation_required' if not full_subsidy else
-            'full_subsidy_direct_not_ready' if not case.can_confirm_direct or any(
-                item.actual_ntd > 0 or any(
-                    portion.funding_kind == 'subsidy' and portion.amount_ntd > 0
-                    for portion in item.funding_portions
-                ) for item in case.staff_items
-            ) else None
-        )
     elif full_subsidy and not case.full_subsidy:
         blocker = 'full_subsidy_scheme_source_conflict'
+    elif scheme == 'direct':
+        if full_subsidy and (
+            has_subsidy_cash_conflict
+            or any(item.actual_ntd > 0 for item in case.staff_items)
+        ):
+            blocker = 'full_subsidy_direct_not_ready'
+        elif has_subsidy_cash_conflict:
+            blocker = 'direct_arrangement_subsidy_cash_conflict'
+        else:
+            blocker = None
     else:
         blocker = None
     handoff = query_subsidy_payable_handoff(connection, case_no, proposed_scheme=scheme, bank_candidate=bank_candidate)

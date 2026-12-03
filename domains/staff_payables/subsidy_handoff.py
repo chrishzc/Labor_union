@@ -125,8 +125,6 @@ def decide_subsidy_handoff(facts: SubsidyHandoffFacts) -> SubsidyPayableHandoff:
             client_reason = '客戶實際墊款依據不足，保留既有款項並待確認。'
         elif (facts.staff_subsidy_paid_ntd or 0) > 0:
             client_reason = '補助已有轉交月嫂紀錄，與退客戶安排矛盾；請由原帳務流程核對。'
-    elif scheme == 'direct' and (facts.customer_amount_ntd != facts.total_ntd or (facts.customer_paid_ntd is not None and facts.customer_paid_ntd < facts.total_ntd)):
-        client_reason = '政府直付安排與客戶原期款或實收金額不符，請由原帳務流程核對。'
     elif scheme == 'direct' and any((amount or 0) > 0 for amount in (
         facts.government_received_ntd, facts.staff_subsidy_paid_ntd, facts.customer_subsidy_paid_ntd)):
         client_reason = '政府直付安排與工會已經手的補助金流矛盾，請核對原始依據。'
