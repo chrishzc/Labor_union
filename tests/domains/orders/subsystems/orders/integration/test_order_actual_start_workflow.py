@@ -402,8 +402,9 @@ def test_mysql_query_allows_missing_scheduling_finance_and_payroll_roots() -> No
 
 
 def test_date_without_formal_assignment_is_not_projected_as_service_started() -> None:
-    assert _service_started(date(2026, 9, 2), ()) is False
-    assert _service_started(date(2026, 9, 2), (object(),)) is True
+    assert _service_started(date(2026, 9, 2), (), OrderLifecycleStatus.IN_SERVICE) is False
+    assert _service_started(date(2026, 9, 2), (object(),), OrderLifecycleStatus.ESTABLISHED) is False
+    assert _service_started(date(2026, 9, 2), (object(),), OrderLifecycleStatus.IN_SERVICE) is True
 
 
 def test_actual_start_lifecycle_impact_cannot_bypass_auto_completion_owner() -> None:

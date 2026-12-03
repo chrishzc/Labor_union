@@ -200,6 +200,13 @@ def _date(value) -> date:
     return date.fromisoformat(str(value).split(" ", 1)[0])
 
 
+_SELF_SERVICE_PAYABLE_FILTER = """
+obligations.direction = 'payable_to_staff'
+  AND obligations.obligation_identity NOT LIKE 'staff-handover:%%'
+  AND obligations.status <> 'cancelled'
+""".strip()
+
+
 _OBLIGATIONS_SQL = f"""
 SELECT obligations.assignment_id,
        obligations.case_no,
@@ -217,15 +224,13 @@ FROM staff_obligations obligations
 LEFT JOIN staff_payable_projections projection
   ON projection.obligation_identity = obligations.obligation_identity
 WHERE obligations.staff_id = %s
-  AND obligations.direction = 'payable_to_staff'
-  AND obligations.obligation_identity NOT LIKE 'staff-handover:%%'
-  AND obligations.status <> 'cancelled'
+  AND {_SELF_SERVICE_PAYABLE_FILTER}
 ORDER BY obligations.due_date ASC, obligations.case_no ASC,
          obligations.assignment_id ASC, obligations.obligation_identity ASC
 """
 
 
-_TRANSACTIONS_SQL = """
+_TRANSACTIONS_SQL = f"""
 SELECT obligations.obligation_identity,
        obligations.assignment_id,
        obligations.case_no,
@@ -247,8 +252,7 @@ LEFT JOIN staff_payout_events original
 LEFT JOIN finance_import_rows original_bank
   ON original_bank.id = original.finance_import_row_id
 WHERE obligations.staff_id = %s
-  AND obligations.direction = 'payable_to_staff'
-  AND obligations.status <> 'cancelled'
+  AND {_SELF_SERVICE_PAYABLE_FILTER}
 GROUP BY obligations.obligation_identity, obligations.assignment_id,
          obligations.case_no, obligations.due_date,
          events.id, events.event_type, events.occurred_on,

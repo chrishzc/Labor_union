@@ -186,6 +186,10 @@ def _build_lifecycle_candidate(
 ) -> Any:
     if "waiting_lock_conversion.service_time_required" in blockers:
         return None
+    if "waiting_lock_conversion.deposit_required" in blockers and not facts.assignment_plan.effective_assignments:
+        # A blocked first schedule is only a proposal, never an effective execution schedule.
+        scheduling = replace(scheduling, assignments=())
+        effective_service_end = None
     return build_terms_lifecycle_impact(
         facts.lifecycle,
         facts.order_terms,

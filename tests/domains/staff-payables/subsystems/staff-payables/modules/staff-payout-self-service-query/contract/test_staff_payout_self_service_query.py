@@ -165,6 +165,26 @@ def test_query_preserves_payment_status_and_canonical_remaining(
         assert database.total_changes == changes_before
 
 
+def test_handover_difference_links_do_not_inflate_original_paid_transactions() -> None:
+    with closing(sqlite3.connect(":memory:")) as database:
+        database.row_factory = sqlite3.Row
+        database.executescript(_SCHEMA + """
+            INSERT INTO staff_obligations VALUES
+                (17, 'CASE-7', 3, '2026-08-15', 'obligation:17', 3000, 'payable_to_staff', 'open', NULL),
+                (17, 'CASE-7', 3, '2026-08-15', 'staff-handover:17', 600, 'payable_to_staff', 'open', 'obligation:17');
+            INSERT INTO staff_payable_projections VALUES ('obligation:17', 3000, 2700, 300, 'partially_paid');
+            INSERT INTO staff_payout_events VALUES
+                (1, 'payout', '2026-08-14', NULL, NULL),
+                (2, 'return', '2026-08-15', NULL, 1);
+            INSERT INTO staff_payout_obligation_links VALUES
+                ('obligation:17', 1, 3000), ('obligation:17', 2, 300), ('staff-handover:17', 1, 600);
+        """)
+        item, = _repository(database).query_by_staff_and_payment_month(3, 2026, 8)
+        assert item.total_payable == Decimal("3000")
+        assert item.amount_paid == Decimal("2700")
+        assert [transaction.amount for transaction in item.transactions] == [Decimal("3000"), Decimal("-300")]
+
+
 def test_unscheduled_obligations_stay_out_of_month_list_and_query_separately() -> None:
     with closing(sqlite3.connect(":memory:")) as database:
         database.row_factory = sqlite3.Row
