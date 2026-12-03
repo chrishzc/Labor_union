@@ -8,6 +8,7 @@ import { ManagementPageHeader } from '../components/ManagementPageHeader';
 import { useUnsavedDraft, useUnsavedNavigation } from '../components/UnsavedChanges';
 import { useStaffIdentityLabels } from '../components/StaffIdentityProvider';
 import { notifyCaseAccountingChanged, subscribeCaseAccountingChanges } from '../api/shared/case_accounting_changes';
+import { useAdminOperationsViews } from './admin_operations_view_cache';
 import { Drawer } from '../components/Drawer';
 import './FinancePage.css';
 import { FinanceWorkbookSnapshot, financeImportMutationClient, type FinanceImportBatchOutcome, type FinanceImportBatchPreview, type FinanceImportJobAccepted, type FinanceWorkbookIngestionReceipt } from '../api/finance_import/finance_import_mutation_client';
@@ -94,23 +95,32 @@ function financeErrorMessage(error: unknown, fallback: string): string {
 }
 
 export const FinancePage: React.FC = () => {
+  const views = useAdminOperationsViews();
   const { requestLeave } = useUnsavedNavigation();
   useStaffIdentityLabels();
   const [entry] = useState(() => {
     const params = new URLSearchParams(window.location.hash.split('?')[1] ?? '');
+    const explicitSubTab = params.get('subtab');
     return {
       tab: params.get('tab'),
       overdue: params.get('view') === 'overdue',
       caseNo: (params.get('case_no') ?? '').slice(0, 50),
       fromWorkbench: params.get('from') === 'workbench',
       settlementFocus: params.get('focus'),
-      subTab: params.get('subtab') === 'all' ? ('all' as const) : ('ongoing' as const),
+      subTab: explicitSubTab === 'all' ? ('all' as const) : ('ongoing' as const),
+      hasExplicitSubTab: explicitSubTab === 'all' || explicitSubTab === 'ongoing',
       receiptNotice: Boolean(params.get('receipt_stage') || params.get('settlement_identity') || params.get('tab') === 'receipt-notices'),
     };
   });
-  const [activeTab, setActiveTab] = useState<FinanceTab>(() =>
-    normalizeFinanceTab(entry.tab, entry.overdue, Boolean(entry.caseNo))
-  );
+  const [activeTab, setActiveTabState] = useState<FinanceTab>(() => (
+    entry.tab || entry.overdue || entry.caseNo
+      ? normalizeFinanceTab(entry.tab, entry.overdue, Boolean(entry.caseNo))
+      : (views.finance.selection.activeTab ?? 'case-accounting')
+  ));
+  const setActiveTab = (next: FinanceTab) => {
+    views.finance.selection.activeTab = next;
+    setActiveTabState(next);
+  };
   const [caseDrawer, setCaseDrawer] = useState(entry.caseNo);
   const [caseFromBankDetail, setCaseFromBankDetail] = useState(false);
   const [payableReview, setPayableReview] = useState<HistoricalPayableAuditItem | null>(null);
@@ -124,11 +134,13 @@ export const FinancePage: React.FC = () => {
   const [bankReviewBusy, setBankReviewBusy] = useState(false);
   const [bankRowActionBusy, setBankRowActionBusy] = useState(false);
   const [caseClientName, setCaseClientName] = useState('');
-  const [monthlyRange, setMonthlyRange] = useState<AccountingRange>(() => ({
-    start_month: currentMonth(),
-    end_month: currentMonth(),
-    category: 'all',
-  }));
+  const [monthlyRange, setMonthlyRange] = useState<AccountingRange>(() => (
+    views.finance.selection.monthlyRange ?? {
+      start_month: currentMonth(),
+      end_month: currentMonth(),
+      category: 'all',
+    }
+  ));
 
   const openCase = (caseNo: string) => {
     closeCase();
@@ -198,7 +210,10 @@ export const FinancePage: React.FC = () => {
   const [applyJob, setApplyJob] = useState<LoadState<FinanceImportJobAccepted>>({ kind: 'idle' });
   const [batchOutcome, setBatchOutcome] = useState<LoadState<FinanceImportBatchOutcome>>({ kind: 'idle' });
   const [reload, setReload] = useState(0);
-  useEffect(() => subscribeCaseAccountingChanges(() => setReload(value => value + 1)), []);
+  useEffect(() => subscribeCaseAccountingChanges(() => {
+    views.invalidateFinance();
+    setReload(value => value + 1);
+  }), [views]);
   const controllers = useRef(new Map<string, AbortController>());
   const sequences = useRef(new Map<string, number>());
   const financeApplyCommandByPreview = useRef(new Map<string, { idempotencyKey: string; correlationId: string; reason: string }>());
@@ -527,7 +542,7 @@ export const FinancePage: React.FC = () => {
       {activeTab === 'case-accounting' && (
         <FinanceCaseList
           revision={reload}
-          initialSubTab={entry.subTab}
+          initialSubTab={entry.hasExplicitSubTab ? entry.subTab : undefined}
           onCase={openCase}
         />
       )}
@@ -578,7 +593,10 @@ export const FinancePage: React.FC = () => {
         <FinanceMonthlyAccounting
           revision={reload}
           initialRange={monthlyRange}
-          onRangeChange={setMonthlyRange}
+          onRangeChange={next => {
+            views.finance.selection.monthlyRange = next;
+            setMonthlyRange(next);
+          }}
           onCase={openCase}
           onPayableReview={item => {
             openCase(item.case_no);

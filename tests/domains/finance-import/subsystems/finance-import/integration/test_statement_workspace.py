@@ -44,7 +44,14 @@ def test_case_list_total_preserves_unknown_and_formal_zero(
         arrangement=lambda _: CaseArrangement(case_no), subsidy_plan=lambda _: CaseSubsidyPlan(case_no),
     ))
 
-    source = repository.query_case_list_accounting(cast(Connection, object()), case_no, status)
+    from contextlib import nullcontext
+    monkeypatch.setattr(repository, "select_scheduling_aggregate",
+                        lambda *_, **__: {"effective_generation_id": None})
+    source = repository.query_case_list_accounting(
+        SimpleNamespace(cursor=lambda: nullcontext(None)), case_no, status,
+    )
+    if status == "洽談中" and estimate is not None:
+        assert source.accounting.estimate_stage == "rough"
 
     assert source.accounting.case_total_ntd == expected
 
@@ -94,6 +101,7 @@ def test_case_list_producer_requires_current_formal_scheme_for_covered_collectio
         arrangement=lambda _: CaseArrangement(case_no), subsidy_plan=lambda _: plan,
     ))
 
+    monkeypatch.setattr(repository, "query_subsidy_coverage_pending_reason", lambda *_: None)
     result = repository.query_case_list_accounting(cast(Connection, object()), case_no, "訂單完成")
 
     assert result.staff_parties == "甲、乙"
@@ -696,7 +704,8 @@ def test_full_subsidy_case_does_not_require_customer_receipts_or_three_zero_stag
     terms = ClientCaseFunding('CASE-FULL',identity,Decimal(hours),Decimal(limit),12000)
     result = AccountingWorkspace(State(),lambda *a,**kw:((),()),lambda *a,**kw:((),()),
         subsidy=lambda _:None,payment_terms=lambda _:ClientCasePaymentTerms(terms)).query('CASE-FULL')
-    assert result.scheme == 'split'
+    assert result.scheme == 'unknown'
+    assert result.scheme_pending_reason == 'full_subsidy_scheme_required'
     assert result.customer_amount_ntd == 0 and result.customer_fully_received is True
     assert result.staff_receivable_ntd == result.subsidy_ntd == 12000
     assert not result.scheme_conflict
@@ -734,7 +743,7 @@ def test_full_subsidy_effective_scheme_outweighs_old_advance_confirmation():
         payment_terms=lambda _: terms, plan=lambda _: plan,
     ).query('CASE-FULL')
     projected = _case_view(result).model_dump(mode='json')
-    assert projected['full_subsidy'] is True and projected['scheme'] == 'split'
+    assert projected['full_subsidy'] is True and projected['scheme'] == 'unknown'
     assert projected['ongoing_completed'] is False
     assert projected['client_items'] == [] and projected['staff_items'] == []
     assert all(payment['recipient'] == 'staff' for payment in projected['subsidy_payments'])
@@ -849,9 +858,11 @@ def test_full_subsidy_unknown_identity_remains_distinct_from_inapplicable(identi
     ('補助市民', 120, None, True, True, None),
     ('原住民', 80, None, True, True, None),
     ('補助市民', 120, 128, True, False, None),
-    ('補助市民', None, None, True, None, 'historical_subsidy_limit_missing'),
+    ('補助市民', None, None, True, True, None),
+    ('原民', None, 79, True, True, None),
+    ('原住民', None, 81, True, False, None),
     (None, None, None, True, None, 'historical_client_identity_missing'),
-    ('一般市民', None, None, True, False, 'historical_subsidy_limit_missing'),
+    ('一般市民', None, None, True, False, None),
     ('補助市民', 120, None, False, True, 'historical_client_finance_source_missing'),
 ])
 def test_historical_terms_use_effective_case_limit_and_adopted_uncapped_volume(
@@ -862,8 +873,9 @@ def test_historical_terms_use_effective_case_limit_and_adopted_uncapped_volume(
     from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
     from infrastructure.mysql import order_terms_read_model, pricing_configuration_repository
 
-    order = dict(case_no='CASE-HISTORY', status='歷史訂單－服務完成', actual_end_date=date(2026, 11, 20),
-                 end_date=None, service_days=10, service_hours_per_day=8, floor_fee=0,
+    order = dict(case_no='114000001', pricing_policy_id=1 if cap is not None else None,
+                 status='歷史訂單－服務完成', actual_end_date=date(2025, 6, 20),
+                 end_date=None, service_days=10, service_hours_per_day=8, floor_fee=1000,
                  client_identity_status=identity)
     pricing = (CasePricingTerms(identity, IdentityRule.SOCIAL if identity == '補助市民' else IdentityRule.CITIZEN,
                                 Decimal(cap), HourlyRates(350, 300), HourlyRates(350, 300))
@@ -875,7 +887,7 @@ def test_historical_terms_use_effective_case_limit_and_adopted_uncapped_volume(
         def __enter__(self): return self
         def __exit__(self, *_): pass
         def execute(self, sql, params):
-            assert sql.startswith('SELECT') and params == ('CASE-HISTORY',)
+            assert sql.startswith('SELECT') and params == ('114000001',)
             if 'FROM historical_service_day_projections' in sql:
                 self.row = ({'total_actual_service_hours': adopted_hours,
                              'total_actual_service_days': 16, 'historical_floor_fee_ntd': 0}
@@ -886,6 +898,8 @@ def test_historical_terms_use_effective_case_limit_and_adopted_uncapped_volume(
                 self.row = {'aggregate_version': 0} if has_account else None
             elif 'FROM client_ledger_entries' in sql:
                 self.row = {'entry_count': 0}
+            elif 'FROM client_payment_terms' in sql:
+                self.row = {'client_hourly_rate_ntd': 350}
             elif 'FROM finance_import_rows fir' in sql:
                 self.rows = ()
             else:
@@ -897,7 +911,7 @@ def test_historical_terms_use_effective_case_limit_and_adopted_uncapped_volume(
     class Connection:
         def cursor(self): return Cursor()
 
-    terms = query_case_payment_terms(Connection(), 'CASE-HISTORY')
+    terms = query_case_payment_terms(Connection(), '114000001')
     assert terms.full_subsidy_eligibility is expected
     assert terms.historical_stages and not terms.zero_stages
     if reason:
@@ -906,7 +920,30 @@ def test_historical_terms_use_effective_case_limit_and_adopted_uncapped_volume(
         assert not terms.pending_reasons
     if terms.funding is not None:
         assert terms.funding.service_hours == Decimal(adopted_hours if adopted_hours is not None else 80)
-        assert terms.funding.subsidy_limit == Decimal(cap)
+        assert terms.funding.subsidy_limit == Decimal(cap if cap is not None else 120 if identity == '補助市民' else 80)
+    if cap is None and expected is True:
+        from domains.finance_import.statement_archive import ReconciledSubsidyEvidence
+        from subsystems.finance_import.case_list_accounting import resolve_case_collection
+        assert terms.funding is not None
+        from subsystems.government_subsidy.reconciliation_register_query import project_receivable_estimate
+        total = terms.funding.total_ntd
+        subsidy = project_receivable_estimate({
+            "order_status": order["status"], "identity_status": identity,
+            "service_days": order["service_days"], "service_hours_per_day": order["service_hours_per_day"],
+            "historical_actual_service_hours": adopted_hours,
+            "historical_actual_service_days": 16 if adopted_hours is not None else None,
+            "floor_fee": order["floor_fee"], "historical_floor_fee_ntd": 0,
+            "payroll_hourly_rate_ntd": 350,
+        }, require_frozen_rate=True)
+        assert subsidy.unavailable_reason is None and subsidy.amount_ntd == total
+        result = resolve_case_collection(
+            (), terms, has_client_cash=False, staff_total=total, subsidy=subsidy.amount_ntd, gross_total=total,
+            evidence=ReconciledSubsidyEvidence(), arrangement=None, plan=None,
+        )
+        assert total == terms.funding.service_hours * 350 + (1600 if adopted_hours is not None else 1000)
+        assert result.full_subsidy and result.customer_amount == 0
+        assert result.scheme_reason == 'full_subsidy_scheme_required'
+        assert not result.ongoing_completed
 
 
 def test_case_cash_and_stage_progress_keep_partial_zero_stage_and_shared_source_distinct():
@@ -1232,6 +1269,47 @@ def test_manual_plan_replays_original_operation_after_later_change_and_rejects_c
     assert len(state.events)==2 and state.rollbacks==2
 
 
+@pytest.mark.parametrize("scheme", ["advance", "split", "direct"])
+def test_full_subsidy_manual_plan_validates_preview_and_apply(monkeypatch, scheme):
+    from contextlib import nullcontext
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from infrastructure.mysql import accounting_workspace_repository, payroll_installments, subsidy_confirmation_repository
+    from subsystems.client_finance.case_accounting_query import ClientCaseFunding, ClientCasePaymentTerms
+    from subsystems.finance_import.accounting_workspace import ArrangementNotReady
+
+    state, workspace = _plan_workspace()
+    terms = ClientCasePaymentTerms(
+        ClientCaseFunding("PLAN-CASE", "原住民", Decimal(80), Decimal(80), 28000),
+        historical_stages=True,
+    )
+    workspace.client = workspace.staff = lambda *a, **kw: ((), ())
+    state.dismissed = lambda *a, **kw: {}
+    workspace.payment_terms = lambda _: terms
+    workspace.plan = state.subsidy_plan
+    connection = SimpleNamespace(cursor=lambda: nullcontext(None))
+    monkeypatch.setattr(accounting_workspace_repository, "build_accounting_workspace", lambda _: workspace)
+    monkeypatch.setattr(accounting_workspace_repository, "query_subsidy_payable_handoff",
+                        lambda *a, **kw: SimpleNamespace(service_completed=False))
+    monkeypatch.setattr(payroll_installments, "query_subsidy_completion_date", lambda *a, **kw: None)
+    workspace.subsidy_plan_preview = lambda *a, **kw: subsidy_confirmation_repository.preview_manual_subsidy_plan(
+        connection, *a, **kw,
+    )
+
+    preview = workspace.preview_subsidy_plan("PLAN-CASE", scheme, 0)
+    if scheme == "advance":
+        assert preview.blocker == "full_subsidy_advance_not_allowed"
+        with pytest.raises(ArrangementNotReady, match=preview.blocker):
+            workspace.save_subsidy_plan("PLAN-CASE", scheme, 0, "operation", "admin:1", preview.fingerprint.value)
+        assert not state.events and state.rollbacks == 1
+    else:
+        assert preview.blocker is None
+        workspace.save_subsidy_plan("PLAN-CASE", scheme, 0, "operation", "admin:1", preview.fingerprint.value)
+        detail = workspace.query("PLAN-CASE")
+        assert detail.scheme == scheme and detail.ongoing_completed
+        assert detail.scheme_pending_reason is None and state.commits == 1
+
+
 def test_direct_plan_requires_the_arrangement_command():
     from subsystems.finance_import.accounting_workspace import ArrangementNotReady
     state, workspace = _plan_workspace()
@@ -1489,14 +1567,14 @@ def test_finance_case_list_exposes_pending_reasons_and_scheme_reason():
         resolved_scheme.collection_progress,
         resolved_scheme.ongoing_completed,
         accounting_pending_reasons=resolved_scheme.pending_reasons,
-        scheme_pending_reason='subsidy_confirmation_receipt_required',
+        scheme_pending_reason=resolved_scheme.scheme_reason,
         has_formal_obligations=True,
         historical_stages=False,
     )
     view_scheme = FinanceCaseListAccountingView.model_validate(asdict(list_scheme))
     assert view_scheme.collection_progress.stage == 'scheme'
     assert view_scheme.ongoing_completed is False
-    assert view_scheme.scheme_pending_reason == 'subsidy_confirmation_receipt_required'
+    assert view_scheme.scheme_pending_reason == 'full_subsidy_scheme_required'
 
 
 @pytest.mark.parametrize("phase", ["no_receipt", "covered", "reversed", "corrupt"])
@@ -1637,3 +1715,51 @@ def test_current_split_coverage_completes_collection_without_inventing_cash(cove
     assert result.remaining_in_ntd == remaining
     assert result.collection_progress is not None and result.collection_progress.stage == progress
     assert result.ongoing_completed is complete
+
+
+def test_finance_case_list_ongoing_skips_historical_accounting_completed_and_preserves_unknown(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+
+    from domains.finance_import.statement_archive import CollectionProgress
+    from domains.orders.lifecycle import OrderLifecycleStatus
+    from subsystems.finance_import import case_list_query as case_list
+    from subsystems.orders.summary_query import OrderSummaryItem, OrderSummaryPage
+
+    orders = (
+        OrderSummaryItem("CASE-HIST-DONE", "已結清客戶", OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED.value, None, None, None, None, None, None, None, None),
+        OrderSummaryItem("CASE-ONGOING", "進行中客戶", OrderLifecycleStatus.ESTABLISHED.value, None, None, None, None, None, None, None, None),
+    )
+    monkeypatch.setattr(case_list, "_deposit_entered", lambda _source: True)
+    seen_timelines: list[tuple[str, ...]] = []
+    seen_accounting: list[tuple[str, ...]] = []
+
+    def read_orders(_request):
+        return OrderSummaryPage(orders, None, "fixture")
+
+    def read_timelines(request):
+        seen_timelines.append(request.case_nos or ())
+        return SimpleNamespace(
+            items=tuple(SimpleNamespace(case_no=c) for c in (request.case_nos or ())),
+            next_cursor=None,
+        )
+
+    def read_accounting(cases):
+        seen_accounting.append(tuple(cases))
+        return {
+            case_no: case_list.CaseListSource(
+                case_list.CaseListAccounting(36000, CollectionProgress("first", True), False),
+            )
+            for case_no in cases
+        }
+
+    result = case_list.query_finance_case_list_page(
+        read_orders, read_timelines, read_accounting,
+        case_list.CaseListFilter("ongoing", None, "all", date(2026, 12, 3)),
+        query_text=None, after_case_no=None, page_size=20,
+    )
+    assert tuple(row.order.case_no for row in result.items) == ("CASE-ONGOING",)
+    assert seen_timelines == [("CASE-ONGOING",)]
+    assert seen_accounting == [("CASE-ONGOING",)]
+    assert result.unknown_timeline_count == 0
+    assert result.unresolved_accounting_count == 0

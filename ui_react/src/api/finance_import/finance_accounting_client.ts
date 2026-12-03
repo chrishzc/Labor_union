@@ -95,6 +95,8 @@ export const financeCaseListSchema = z.strictObject({
       scheme_pending_reason: z.string().nullable().default(null),
       has_formal_obligations: z.boolean().default(false),
       historical_stages: z.boolean().default(false),
+      full_subsidy: z.boolean().default(false),
+      estimate_stage: z.enum(['rough', 'detailed']).nullable().default(null),
     }).nullable(),
     accounting_read_failed: z.boolean(),
     client_line_bound: z.boolean().default(false),

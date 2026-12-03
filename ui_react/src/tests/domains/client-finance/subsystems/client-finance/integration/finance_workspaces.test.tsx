@@ -151,7 +151,7 @@ function caseListFixture() {
           case_total_ntd: accounting.case_total_ntd ?? null, collection_progress: progress,
           ongoing_completed: accounting.ongoing_completed ?? false,
           accounting_pending_reasons: [], scheme_pending_reason: null,
-          has_formal_obligations: false, historical_stages: false,
+          has_formal_obligations: false, historical_stages: false, full_subsidy: false, estimate_stage: null,
         } : null,
       }] : [],
       total_count: visible ? 1 : 0, unresolved_accounting_count: accountingReadFailed ? 1 : 0,

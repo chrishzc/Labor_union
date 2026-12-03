@@ -294,7 +294,7 @@ describe('Reports #reports cross-owner entry static subgate', () => {
 
     // Neither the quarterly nor the annual view should fetch another weekly report.
     expect(countPath(requests, WEEKLY_ENDPOINT)).toBe(2);
-    expect(countPath(requests, QUARTERLY_ENDPOINT)).toBeGreaterThanOrEqual(3);
+    expect(countPath(requests, QUARTERLY_ENDPOINT)).toBeGreaterThanOrEqual(2);
     expect(requests.every((request) => request.method === 'GET')).toBe(true);
     // The authenticated shell reads its badge catalog independently of the current page.
     expect(requests.filter((request) => !isAppShellNotificationCatalogRequest(request) && ![

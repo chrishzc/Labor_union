@@ -22,6 +22,7 @@ import {
 } from '../../adapters/reports/weekly_operations_report_adapter';
 import { WeeklyOperationsReportError } from '../../api/reports/weekly_operations_report_errors';
 import { WeeklyMetricsEditor } from './WeeklyMetricsEditor';
+import { isFresh, isViewAccessDenied, useAdminOperationsViews } from '../../pages/admin_operations_view_cache';
 
 type ReportKind = 'weekly' | 'quarterly' | 'annual';
 type WeeklyTab = 'cases' | 'subsidy' | 'service';
@@ -293,18 +294,23 @@ function ReportCase({caseNo,onCase}: {caseNo: string; onCase?: (caseNo: string) 
 }
 
 export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsidy'; onCase?: (caseNo: string) => void; revision?: number }> = ({mode, onCase, revision = 0}) => {
+  const views = useAdminOperationsViews();
   const subsidyOnly = mode === 'subsidy';
   const period = currentPeriod();
-  const [reportKind, setReportKind] = useState<ReportKind>('weekly');
-  const [weeklyTab, setWeeklyTab] = useState<WeeklyTab>(subsidyOnly ? 'subsidy' : 'cases');
+  const [reportKind, setReportKind] = useState<ReportKind>(() => subsidyOnly ? 'weekly' : views.reports.selection.reportKind);
+  const [weeklyTab, setWeeklyTab] = useState<WeeklyTab>(() => subsidyOnly ? 'subsidy' : views.reports.selection.weeklyTab);
   const initialReportPeriod = currentTaipeiReportPeriod();
-  const [startDate, setStartDate] = useState(initialReportPeriod.startDate);
-  const [endDate, setEndDate] = useState(initialReportPeriod.endDate);
-  const [dateDraft, setDateDraft] = useState(initialReportPeriod);
-  const [year, setYear] = useState(period.year);
-  const [quarter, setQuarter] = useState(period.quarter);
+  const [startDate, setStartDate] = useState(() => (!subsidyOnly && views.reports.selection.startDate) || initialReportPeriod.startDate);
+  const [endDate, setEndDate] = useState(() => (!subsidyOnly && views.reports.selection.endDate) || initialReportPeriod.endDate);
+  const [dateDraft, setDateDraft] = useState(() => ({
+    startDate: (!subsidyOnly && views.reports.selection.startDate) || initialReportPeriod.startDate,
+    endDate: (!subsidyOnly && views.reports.selection.endDate) || initialReportPeriod.endDate,
+  }));
+  const [year, setYear] = useState(() => (!subsidyOnly && views.reports.selection.year) || period.year);
+  const [quarter, setQuarter] = useState(() => (!subsidyOnly && views.reports.selection.quarter) || period.quarter);
   const [state, setState] = useState<ReportState>({ kind: 'idle' });
   const [reload, setReload] = useState(0);
+  const prevRevisionRef = useRef(revision);
   const [exportState, setExportState] = useState<'idle' | 'loading' | 'success' | { error: string }>('idle');
   const annualPreview = useRef<AnnualPreview | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
@@ -364,14 +370,59 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
     clearExportState();
     if (!validQuery || draftPending) return;
     annualPreview.current = null;
+    if (subsidyOnly) views.finance.subsidy.invalidate();
+    else {
+      views.reports.weekly.invalidate();
+      views.reports.subsidy.invalidate();
+    }
     setState({kind: 'loading'});
     setReload((value) => value + 1);
   };
 
   useEffect(() => {
+    if (!subsidyOnly) {
+      views.reports.selection.reportKind = reportKind;
+      views.reports.selection.weeklyTab = weeklyTab;
+      views.reports.selection.startDate = startDate;
+      views.reports.selection.endDate = endDate;
+      views.reports.selection.year = year;
+      views.reports.selection.quarter = quarter;
+    }
+  }, [subsidyOnly, views, reportKind, weeklyTab, startDate, endDate, year, quarter]);
+
+  useEffect(() => {
+    if (prevRevisionRef.current !== revision) {
+      prevRevisionRef.current = revision;
+      if (subsidyOnly) views.finance.subsidy.invalidate();
+      else {
+        views.reports.weekly.invalidate();
+        views.reports.subsidy.invalidate();
+      }
+    }
+  }, [revision, subsidyOnly, views]);
+
+  useEffect(() => {
     controllerRef.current?.abort();
     clearExportState();
     if (reportKind !== 'weekly' && !validYear) return;
+    const cacheKey = reportKind === 'weekly'
+      ? `weekly:${startDate}:${endDate}`
+      : reportKind === 'quarterly'
+        ? `quarterly:${year}:${quarter}`
+        : `annual:${year}`;
+    if (reportKind === 'weekly') {
+      const cached = subsidyOnly ? views.finance.subsidy.read(cacheKey) : views.reports.weekly.read(cacheKey);
+      if (isFresh(cached) && cached && 'caseRows' in cached.data) {
+        setState({ kind: 'weekly-ready', data: cached.data });
+        return;
+      }
+    } else {
+      const cached = subsidyOnly ? views.finance.subsidy.read(cacheKey) : views.reports.subsidy.read(cacheKey);
+      if (isFresh(cached) && cached && 'partitions' in cached.data) {
+        setState({ kind: 'subsidy-ready', data: cached.data });
+        return;
+      }
+    }
     const token = reportKind === 'annual' ? sessionClient.getToken() : null;
     if (annualPreview.current && !currentAnnualPreview(annualPreview.current, year, revision)) {
       annualPreview.current = null;
@@ -383,6 +434,8 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
     const controller = new AbortController();
     controllerRef.current = controller;
     const sequence = ++sequenceRef.current;
+    const weeklyCacheRevision = subsidyOnly ? views.finance.subsidy.revision : views.reports.weekly.revision;
+    const subsidyCacheRevision = subsidyOnly ? views.finance.subsidy.revision : views.reports.subsidy.revision;
     let cancelled = false;
     queueMicrotask(() => {
       if (cancelled) return;
@@ -400,9 +453,13 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
           if (controller.signal.aborted || sequence !== sequenceRef.current) return;
           if (reportKind === 'weekly' && 'schema_version' in result) {
             const data = adaptWeeklyOperationsReport(result);
+            if (subsidyOnly) views.finance.subsidy.write(cacheKey, data, weeklyCacheRevision);
+            else views.reports.weekly.write(cacheKey, data, weeklyCacheRevision);
             setState({ kind: 'weekly-ready', data });
           } else if ('total_row_count' in result) {
             const data = adaptSubsidyReport(result);
+            if (subsidyOnly) views.finance.subsidy.write(cacheKey, data, subsidyCacheRevision);
+            else views.reports.subsidy.write(cacheKey, data, subsidyCacheRevision);
             if (subsidyOnly && reportKind === 'annual' && token && token === sessionClient.getToken()) {
               annualPreview.current = {year, revision, token, data};
             }
@@ -411,6 +468,7 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
         })
         .catch((error: unknown) => {
           if (controller.signal.aborted || sequence !== sequenceRef.current) return;
+          if (isViewAccessDenied(error)) views.reset();
           setState({ kind: 'error', message: error instanceof Error ? error.message : '報表查詢失敗' });
         });
     });
@@ -418,7 +476,7 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
       cancelled = true;
       controller.abort();
     };
-  }, [reportKind, startDate, endDate, year, quarter, reload, revision, subsidyOnly]);
+  }, [reportKind, startDate, endDate, year, quarter, reload, revision, subsidyOnly, views]);
 
   useEffect(() => () => exportControllerRef.current?.abort(), []);
 

@@ -246,7 +246,7 @@ def test_historical_source_conflict_is_not_relaxed_by_the_new_manual_handoff():
 
 
 def full_handoff(**changes):
-    facts = dict(manual_scheme=None, total_ntd=30000, subsidy_ntd=30000,
+    facts = dict(manual_scheme='split', total_ntd=30000, subsidy_ntd=30000,
         customer_amount_ntd=0, customer_paid_ntd=0, staff_paid_ntd=18000,
         staff_subsidy_paid_ntd=18000, full_subsidy_order=True)
     facts.update(changes)
@@ -255,13 +255,13 @@ def full_handoff(**changes):
 
 @pytest.mark.parametrize('government_paid', [None, 0])
 @pytest.mark.parametrize('customer_paid', [None, 0])
-def test_formal_full_subsidy_needs_no_manual_plan_or_cash_receipt_to_export_remaining_payable(
+def test_formal_full_subsidy_with_split_needs_no_customer_cash_receipt_to_export_remaining_payable(
     government_paid, customer_paid,
 ):
     decision = full_handoff(government_received_ntd=government_paid, customer_paid_ntd=customer_paid)
 
     assert decision.scheme == 'split' and decision.full_subsidy
-    assert not decision.manual and not decision.confirmation_required
+    assert decision.manual and decision.confirmation_required
     assert decision.staff_subsidy_reason is None
     assert decision.client_subsidy_reason is not None
     rows = aggregate_accounts_payable_rows((_staff_fact(_staff_payment_route(staff_row(), decision)),), ())
@@ -274,20 +274,29 @@ def test_formal_full_subsidy_needs_no_manual_plan_or_cash_receipt_to_export_rema
 
 
 @pytest.mark.parametrize('changes', [
-    dict(full_subsidy_order=False), dict(total_ntd=None), dict(subsidy_ntd=None),
+    dict(full_subsidy_order=False, manual_scheme=None), dict(total_ntd=None), dict(subsidy_ntd=None),
     dict(customer_amount_ntd=None), dict(total_ntd=0, subsidy_ntd=0),
     dict(subsidy_ntd=12000), dict(customer_amount_ntd=1), dict(customer_paid_ntd=1),
     dict(funding_conflict=True), dict(historical_conflict=True), dict(order_status='服務中'),
     dict(staff_paid_ntd=30000), dict(staff_subsidy_paid_ntd=30001),
     dict(has_customer_subsidy_payable=True), dict(customer_subsidy_paid_ntd=1),
 ])
-def test_automatic_full_subsidy_keeps_missing_conflicting_or_exhausted_sources_blocked(changes):
+def test_confirmed_full_subsidy_keeps_missing_conflicting_or_exhausted_sources_blocked(changes):
     decision = full_handoff(**changes)
     fact = _staff_fact(_staff_payment_route(staff_row(), decision))
 
     assert decision.staff_subsidy_reason is not None
     if changes.get('full_subsidy_order') is not False:
         assert '尚未正式確認' not in decision.staff_subsidy_reason
+    assert fact.status is StaffPayableStatus.ANOMALY
+    assert aggregate_accounts_payable_rows((fact,), ()) == ()
+
+
+@pytest.mark.parametrize("scheme", [None, "advance", "direct"])
+def test_full_subsidy_requires_split_confirmation_before_exporting_staff_payment(scheme):
+    decision = full_handoff(manual_scheme=scheme, staff_paid_ntd=0, staff_subsidy_paid_ntd=0)
+    fact = _staff_fact(_staff_payment_route(staff_row(), decision))
+    assert decision.staff_subsidy_reason is not None
     assert fact.status is StaffPayableStatus.ANOMALY
     assert aggregate_accounts_payable_rows((fact,), ()) == ()
 
@@ -303,7 +312,7 @@ def test_full_subsidy_handoff_and_original_readers_feed_the_same_list_and_excel_
         funding=SimpleNamespace(full_subsidy=True, total_ntd=30000),
         staff_receivable_ntd=30000, subsidy_ntd=30000, customer_amount_ntd=0,
         scheme_case_total_ntd=None, reconciled_subsidy_evidence=ReconciledSubsidyEvidence(),
-        full_subsidy=True, arrangement=None,
+        full_subsidy=True, full_subsidy_eligibility=True, arrangement=None,
         subsidy_plan=None, scheme='split', scheme_conflict=False,
         cash_by_flow={'C': 0, 'G': 0, 'PS': 0, 'PT': paid, 'RS': 0, 'RT': 0},
         staff_items=(SimpleNamespace(direction='payable', summary_included=True, actual_ntd=paid),),
@@ -403,7 +412,7 @@ def test_historical_handoff_reads_formal_scheme_before_first_payable(
         reconciled_subsidy_evidence=ReconciledSubsidyEvidence(
             receipts=(('finance-import-row:1', 7000),) if received else (),
         ),
-        full_subsidy=False,
+        full_subsidy=False, full_subsidy_eligibility=False,
         subsidy_plan=SimpleNamespace(confirmation_source='bank') if scheme == 'split' else None,
         scheme=scheme, scheme_conflict=source_conflict, arrangement=None,
         cash_by_flow=None, staff_items=(),

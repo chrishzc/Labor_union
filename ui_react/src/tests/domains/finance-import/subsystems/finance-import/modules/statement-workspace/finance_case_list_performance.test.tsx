@@ -180,8 +180,8 @@ function expectedRows(size: number, updatedAmount?: number): VisibleRow[] {
     const date = index % 3 === 0 ? '2099-12-31' : index % 3 === 1 ? '2000-01-01' : null;
     const state = date === null ? '日期待確認' : date === '2099-12-31' ? '未到期' : '逾期';
     const status = usesList
-      ? (!known ? ['還不能銷帳', scheme ? '待設定方案' : '未建帳']
-        : scheme ? ['還不能銷帳', '待設定方案']
+      ? (scheme ? ['待設定補助方案', '待設定方案']
+        : !known ? ['資料待核對', label, '期款來源待確認。']
         : ['可以銷帳', `${label} · ${state}`, '待收 NT$ 4,000', date ? `原到期日 ${date}` : '到期日待確認', '部分已收 NT$ 1,000'])
       : (!known ? [`${label}來源待確認`, scheme ? '未設定' : '來源待確認']
         : scheme ? ['設定補助退款方案', '未設定']
@@ -353,7 +353,7 @@ describe('Finance case list synthetic behavior and latency', () => {
     render(<FinanceCaseList onCase={() => undefined} />);
     await loaded();
     const failedAccounting = within(screen.getByRole('row', { name: /SYN-0002/ }));
-    expect(failedAccounting.getByText(usesList ? '還不能銷帳' : '帳務來源待確認')).toBeVisible();
+    expect(failedAccounting.getByText(usesList ? '帳務讀取失敗' : '帳務來源待確認')).toBeVisible();
     expect(failedAccounting.queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
     expect(traces.filter(trace => trace.outcome === 'failure').map(trace => trace.path).sort()).toEqual([

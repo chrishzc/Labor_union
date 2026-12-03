@@ -106,8 +106,12 @@ def _query_current_case_payment_terms(
 
 def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end_date: date | None) -> ClientCasePaymentTerms:
     from domains.client_finance.pricing_policy import calculate_case_total_amount
-    from domains.client_finance.subsidy_coverage import is_full_subsidy_case, normalize_subsidy_policy_identity
-    from infrastructure.mysql.pricing_configuration_repository import load_case_pricing
+    from domains.client_finance.subsidy_coverage import (
+        HistoricalAggregateVolume, default_subsidy_hour_cap, is_full_subsidy_case,
+        normalize_subsidy_policy_identity,
+    )
+    from domains.orders.floor_fee import historical_pricing_floor_fee
+    from infrastructure.mysql.pricing_configuration_repository import load_case_pricing, load_legacy_case_pricing
     from infrastructure.mysql.historical_client_payment_repository import _CLIENT_BANK_CANDIDATES_SQL
     from subsystems.client_finance.case_accounting_query import ClientCaseFunding, ClientCasePaymentTerms
 
@@ -139,6 +143,9 @@ def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end
     if identity is None or normalize_subsidy_policy_identity(str(identity)) not in {'一般市民', '補助市民', '原住民', '非市民'}:
         identity = None
         pending.append('historical_client_identity_missing')
+    legacy = pricing is None and order.get('pricing_policy_id') is None and identity is not None
+    if legacy:
+        limit = default_subsidy_hour_cap(identity)
     if hours is None:
         pending.append('historical_service_hours_missing')
     if limit is None:
@@ -175,7 +182,18 @@ def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end
     if pricing is not None and hours is not None and floor is not None and identity is not None:
         total = calculate_case_total_amount(pricing, ((hours, False),), floor)
         funding = ClientCaseFunding(case_no, identity, hours, pricing.subsidy_hours, total)
-    elif eligibility is True:
+    elif legacy and eligibility is True and hours is not None and floor is not None and identity is not None:
+        legacy_pricing = load_legacy_case_pricing(cursor, case_no, identity)
+        if adopted_volume is not None:
+            floor = historical_pricing_floor_fee(
+                str(order["status"]), int(order["floor_fee"]) if order.get("floor_fee") is not None else None,
+                int(order["service_days"]) if order.get("service_days") is not None else None,
+                int(adopted_volume["total_actual_service_days"]), floor,
+            )
+        if legacy_pricing is not None and floor is not None:
+            total = legacy_pricing.calculate_total_for_volume(HistoricalAggregateVolume(hours), floor)
+            funding = ClientCaseFunding(case_no, identity, hours, legacy_pricing.subsidy_hours, total)
+    if funding is None and eligibility is True:
         pending.append('historical_total_amount_missing')
     return ClientCasePaymentTerms(
         funding, historical_stages=True, service_end_date=service_end_date,

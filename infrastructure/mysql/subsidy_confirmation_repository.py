@@ -514,14 +514,30 @@ def preview_manual_subsidy_plan(connection, case_no, scheme, version, *, for_upd
     from infrastructure.mysql.payroll_installments import is_unpaid_client_only_installment, query_subsidy_completion_date
     from infrastructure.mysql.staff_payout_repository import _funding_settlements
     case = build_accounting_workspace(connection).query(case_no, for_update=for_update)
+    full_subsidy = case.full_subsidy_eligibility is True
+    if full_subsidy and scheme == 'advance':
+        blocker = 'full_subsidy_advance_not_allowed'
+    elif scheme == 'direct':
+        blocker = (
+            'direct_arrangement_confirmation_required' if not full_subsidy else
+            'full_subsidy_direct_not_ready' if not case.can_confirm_direct or any(
+                item.actual_ntd > 0 or any(
+                    portion.funding_kind == 'subsidy' and portion.amount_ntd > 0
+                    for portion in item.funding_portions
+                ) for item in case.staff_items
+            ) else None
+        )
+    elif full_subsidy and not case.full_subsidy:
+        blocker = 'full_subsidy_scheme_source_conflict'
+    else:
+        blocker = None
     handoff = query_subsidy_payable_handoff(connection, case_no, proposed_scheme=scheme, bank_candidate=bank_candidate)
     payables, refund, staff_identity, installments = (), None, None, ()
     replace_unpaid_client_only = False
-    blocker = None
     only = not handoff.service_completed
     with connection.cursor() as cursor:
         completed_on = query_subsidy_completion_date(cursor, case_no, for_update=for_update)
-        if not only and scheme != 'direct' and case.subsidy_ntd != 0:
+        if not blocker and not only and scheme != 'direct' and case.subsidy_ntd != 0:
             blocker = handoff.client_subsidy_reason if scheme == 'advance' else handoff.staff_subsidy_reason
             if not blocker and completed_on is None:
                 blocker = 'subsidy_service_end_missing'

@@ -48,6 +48,19 @@ def prorate_historical_floor_fee(
     )
 
 
+def historical_pricing_floor_fee(
+    status: str, contractual_fee: int | None, contracted_days: int | None,
+    actual_days: int | None, recorded_fee: int | None,
+) -> int | None:
+    from domains.orders.lifecycle import OrderLifecycleStatus
+
+    if status in (OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+                  OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED):
+        if contractual_fee is not None and contracted_days is not None and actual_days is not None:
+            return prorate_historical_floor_fee(MoneyNTD(contractual_fee), contracted_days, actual_days).amount
+    return recorded_fee
+
+
 def allocate_largest_remainder(
     total: MoneyNTD,
     weights: Mapping[str, int],

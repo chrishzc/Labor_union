@@ -6,6 +6,9 @@ set -euo pipefail
 SCRIPT_DIR="${BASH_SOURCE[0]%/*}"
 cd "$SCRIPT_DIR/../.."
 
+ORDER_AUTO_COMPLETION_MODULE="scripts.run_order_auto_completion_scheduler"
+ORDER_AUTO_COMPLETION_PLAN="[Plan] Order Auto-Completion Scheduler would run python -m $ORDER_AUTO_COMPLETION_MODULE"
+
 # Docker Desktop on macOS can be installed without a global CLI symlink.
 if ! command -v docker >/dev/null 2>&1 && [[ -x /Applications/Docker.app/Contents/Resources/bin/docker ]]; then
   export PATH="/Applications/Docker.app/Contents/Resources/bin:$PATH"
@@ -26,7 +29,8 @@ if [[ "${1:-}" == "--dry-run" ]]; then
   if [[ "${REACT_ADMIN_RUNTIME_PROFILE:-}" == "artifact-runtime" ]]; then
     "$PY" -m scripts.launcher_preflight --profile artifact-runtime
   fi
-  exit $?
+  echo "$ORDER_AUTO_COMPLETION_PLAN"
+  exit 0
 fi
 
 if [[ "${1:-}" == "--smoke-test" ]]; then
@@ -38,6 +42,7 @@ if [[ "${1:-}" == "--smoke-test" ]]; then
     echo "Missing project virtual-environment Python."
     exit 1
   fi
+  echo "$ORDER_AUTO_COMPLETION_PLAN"
   exec "$PY" -m scripts.smoke_local_development_launcher
 fi
 
@@ -146,6 +151,8 @@ start_owned "Runtime Monitor" "$PY" -m scripts.run_service_monitor
 MONITOR_PID="$LAST_OWNED_PID"
 start_owned "Durable Background Worker" "$PY" -m scripts.run_durable_job_worker
 DURABLE_PID="$LAST_OWNED_PID"
+start_owned "Order Auto-Completion Scheduler" "$PY" -m "$ORDER_AUTO_COMPLETION_MODULE"
+ORDER_AUTO_COMPLETION_PID="$LAST_OWNED_PID"
 start_owned "Incident Maintenance Worker" "$PY" -m scripts.run_incident_worker
 INCIDENT_PID="$LAST_OWNED_PID"
 if grep -Eiq '^KNOWLEDGE_RETRIEVAL_RUNTIME_ENABLED=true$' .env 2>/dev/null; then
@@ -158,6 +165,7 @@ require_owned_process "FastAPI" "$API_PID"
 require_owned_process "React/Vite" "$REACT_PID"
 require_owned_process "Runtime Monitor" "$MONITOR_PID"
 require_owned_process "Durable Background Worker" "$DURABLE_PID"
+require_owned_process "Order Auto-Completion Scheduler" "$ORDER_AUTO_COMPLETION_PID"
 require_owned_process "Incident Maintenance Worker" "$INCIDENT_PID"
 if [[ -n "${LINE_PID:-}" ]]; then require_owned_process "LINE Worker" "$LINE_PID"; fi
 if [[ -n "${KNOWLEDGE_PID:-}" ]]; then require_owned_process "Knowledge Retrieval Worker" "$KNOWLEDGE_PID"; fi

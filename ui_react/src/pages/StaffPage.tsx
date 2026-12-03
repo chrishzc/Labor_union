@@ -19,6 +19,8 @@ import { StaffProfileChangeReview } from '../components/StaffProfileChangeReview
 import { StaffWebProfileManagement } from '../components/StaffWebProfileManagement';
 import { StaffWebFileManagement } from '../components/StaffWebFileManagement';
 import { sessionClient } from '../api/auth/session_client';
+import { notifyStaffDirectoryChanged } from '../api/shared/staff_directory_changes';
+import { isFresh, isViewAccessDenied, useAdminOperationsViews } from './admin_operations_view_cache';
 import { StaffQualificationEditor } from '../components/StaffQualificationEditor';
 import {
   loadAllStaffDirectoryPages,
@@ -567,9 +569,15 @@ function isEligibleEndPauseBlock(
 }
 
 const StaffRosterPage: React.FC = () => {
-  const [searchQuery, setSearchQuery] = useState('');
-  const [directory, setDirectory] = useState<DirectoryState>({ status: 'loading', items: [] });
-  const [rosterLifecycle, setRosterLifecycle] = useState<'active' | 'retired'>('active');
+  const views = useAdminOperationsViews();
+  const [searchQuery, setSearchQuery] = useState(() => views.staff.selection.search);
+  const [directory, setDirectory] = useState<DirectoryState>(() => {
+    const cached = views.staff.directory.read(views.staff.selection.lifecycle);
+    return isFresh(cached)
+      ? { status: 'ready', items: cached!.data, nextCursor: null }
+      : { status: 'loading', items: [] };
+  });
+  const [rosterLifecycle, setRosterLifecycle] = useState<'active' | 'retired'>(() => views.staff.selection.lifecycle);
   const [showWebProfiles, setShowWebProfiles] = useState(() => staffHashQuery().get('tab') === 'web');
   const rosterTabsId = useId();
   const staffTableRef = useRef<HTMLTableElement>(null);
@@ -650,12 +658,24 @@ const StaffRosterPage: React.FC = () => {
     && !signal.aborted
   );
 
+  useEffect(() => {
+    views.staff.selection.search = searchQuery;
+    views.staff.selection.lifecycle = rosterLifecycle;
+  }, [views, searchQuery, rosterLifecycle]);
+
   const loadInitialDirectory = useCallback(async () => {
+    const cached = views.staff.directory.read(rosterLifecycle);
+    if (isFresh(cached)) {
+      setDirectory({ status: 'ready', items: cached!.data, nextCursor: null });
+      return;
+    }
     activeControllerRef.current?.abort();
     const generation = requestGenerationRef.current + 1;
     requestGenerationRef.current = generation;
     const controller = new AbortController();
     activeControllerRef.current = controller;
+    const cacheRevision = views.staff.directory.revision;
+    const collected: StaffDirectoryCardViewModel[] = [];
     setDirectory({ status: 'loading', items: [] });
     try {
       await loadAllStaffDirectoryPages(
@@ -665,6 +685,10 @@ const StaffRosterPage: React.FC = () => {
         response => {
           if (!mountedRef.current || generation !== requestGenerationRef.current) return;
           const page = adaptStaffDirectoryPage(response);
+          collected.push(...page.items);
+          if (page.nextCursor === null) {
+            views.staff.directory.write(rosterLifecycle, [...collected], cacheRevision);
+          }
           setDirectory(current => {
             const items = [...current.items, ...page.items];
             return page.nextCursor === null
@@ -679,6 +703,10 @@ const StaffRosterPage: React.FC = () => {
         !mountedRef.current ||
         generation !== requestGenerationRef.current
       ) return;
+      if (isViewAccessDenied(error)) {
+        views.staff.directory.forget(rosterLifecycle);
+        views.reset();
+      }
       setDirectory({
         status: 'error',
         items: [],
@@ -686,7 +714,7 @@ const StaffRosterPage: React.FC = () => {
         retryCursor: null,
       });
     }
-  }, [rosterLifecycle]);
+  }, [rosterLifecycle, views]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -755,6 +783,8 @@ const StaffRosterPage: React.FC = () => {
       phone: value.phone, education: value.education, profile: value,
     }], next_cursor: null }).items[0];
     setDirectory((current) => ({ ...current, items: current.items.map((staff) => staff.id === refreshed.id ? { ...staff, ...refreshed } : staff) }));
+    views.invalidateStaff();
+    notifyStaffDirectoryChanged(staffId);
     setDirectorySearch((current) => ({ ...current, items: current.items.map((staff) => staff.id === refreshed.id ? { ...staff, ...refreshed } : staff) }));
     setSelectedStaff((current) => current?.id === refreshed.id ? { ...current, ...refreshed } : current);
   };
@@ -996,6 +1026,8 @@ const StaffRosterPage: React.FC = () => {
     setLifecycle({ status: 'ready', data: adaptStaffLifecycleView(view) });
     if (view.state !== rosterLifecycle) {
       setDirectory((current) => ({ ...current, items: current.items.filter((staff) => staff.id !== staffId) }));
+      views.invalidateStaff();
+      notifyStaffDirectoryChanged(staffId);
       setDirectorySearch((current) => ({ ...current, items: current.items.filter((staff) => staff.id !== staffId) }));
     }
     setLifecycleReasonCode('');

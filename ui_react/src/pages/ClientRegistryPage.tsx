@@ -5,16 +5,22 @@ import { LegacyVirtualAccountImport } from '../components/LegacyVirtualAccountIm
 import { RegistrationApplications } from '../components/RegistrationApplications';
 import { ClientRosterPage } from './ClientRosterPage';
 import type { RegistryEditState } from '../components/ClientRegistryDetailEditor';
+import { useAdminOperationsViews } from './admin_operations_view_cache';
 import './ClientRegistryPage.css';
 
 type RegistryTab = 'roster' | 'virtual-accounts' | 'applications';
 
 export const ClientRegistryPage: React.FC = () => {
+  const views = useAdminOperationsViews();
   const { requestLeave } = useUnsavedNavigation();
   const readLocation = () => {
     const params = new URLSearchParams(window.location.hash.split('?')[1] ?? '');
     const tab = params.get('tab');
-    const activeTab: RegistryTab = tab === 'applications' || tab === 'virtual-accounts' ? tab : 'roster';
+    const activeTab: RegistryTab = tab === 'applications' || tab === 'virtual-accounts'
+      ? tab
+      : tab === 'roster'
+        ? 'roster'
+        : views.clients.selection.activeTab;
     return { caseNo: params.get('case') ?? '', field: params.get('field') ?? '', fromWorkbench: params.get('from') === 'workbench',
       tab: activeTab,
       sourceCaseNo: params.get('source_case') ?? '', registration:params.get('registration') ?? '' };
@@ -26,7 +32,7 @@ export const ClientRegistryPage: React.FC = () => {
   const onEditStateChange = useCallback((state: RegistryEditState) => { editState.current = state; }, []);
   const selectTab = (tab: RegistryTab) => {
     if (tab === activeTab || editState.current.busy) return;
-    requestLeave(() => { editState.current = { dirty: false, busy: false }; setActiveTab(tab);
+    requestLeave(() => { editState.current = { dirty: false, busy: false }; views.clients.selection.activeTab = tab; setActiveTab(tab);
       const params=new URLSearchParams(window.location.hash.split('?')[1]);
       params.set('tab',tab);if(tab!=='applications'){params.delete('registration');params.delete('source_case');}
       window.history.replaceState(null,'',`#clients?${params}`);currentHash.current=window.location.hash;setLocation(readLocation());

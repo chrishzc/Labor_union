@@ -111,6 +111,7 @@ def test_completion_query_waits_for_formal_schedule_even_with_prefilled_dates() 
         "formal_last_service_date": None,
         "expected_order_version": 5,
         "completion_date_sync_fingerprint": None,
+        "background_job_failed": False,
     }
 
 

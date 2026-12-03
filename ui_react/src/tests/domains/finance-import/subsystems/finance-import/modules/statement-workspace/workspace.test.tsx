@@ -42,7 +42,7 @@ function listPage(cases: string[], client = '測試客戶'): FinanceCaseListPage
 function listAccounting(stage: 'deposit' | 'first' | 'scheme' = 'deposit', completed = false): NonNullable<FinanceCaseListPage['items'][number]['accounting']> {
   return { case_total_ntd: 10000, ongoing_completed: completed,
     accounting_pending_reasons: [], scheme_pending_reason: null,
-    has_formal_obligations: false, historical_stages: false, collection_progress: {
+    has_formal_obligations: false, historical_stages: false, full_subsidy: false, estimate_stage: null, collection_progress: {
     stage, sources_complete: true, expected_ntd: 6000, received_ntd: 0, remaining_ntd: 6000, due_date: '2099-11-05',
   } };
 }
@@ -190,13 +190,14 @@ describe('正式案件與政府清單',()=>{
   const row=screen.getByRole('row',{name:/115000701/});
   expect(row).toHaveTextContent('開始 2026-10-01');
   expect(row).toHaveTextContent('結束 待確認');
-  expect(row).toHaveTextContent('尚未建帳');
+  expect(row).toHaveTextContent('資料待核對');
   const readFailed = screen.getByRole('row',{name:/115000702/});
   expect(readFailed).toHaveTextContent('帳務讀取失敗');
   const zeroPending = screen.getByRole('row',{name:/115000703/});
-  expect(zeroPending).toHaveTextContent('尚無法銷帳（資料待核對）');
+  expect(zeroPending).toHaveTextContent('資料待核對');
   for (const unsettled of [row, readFailed, zeroPending]) {
     expect(unsettled).not.toHaveTextContent('已結清');
+    expect(unsettled).not.toHaveTextContent('可以銷帳');
   }
   expect(within(row).queryByRole('button',{name:'發出提醒'})).not.toBeInTheDocument();
   fireEvent.click(within(row).getByRole('button',{name:'查看案件'}));expect(onCase).toHaveBeenCalledWith('115000701');

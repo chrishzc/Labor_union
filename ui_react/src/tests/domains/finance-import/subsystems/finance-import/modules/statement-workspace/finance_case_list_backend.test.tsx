@@ -23,7 +23,7 @@ function result(caseNos: string[], total: number, next: string | null, failures 
         accounting_pending_reasons: [],
         scheme_pending_reason: null,
         has_formal_obligations: true,
-        historical_stages: false,
+        historical_stages: false, full_subsidy: false, estimate_stage: null,
       },
     })),
   };
@@ -143,11 +143,28 @@ describe('original finance case list with the backend page', () => {
     };
 
     const parsed = financeCaseListSchema.parse(rawPayload);
+    const estimateBase = parsed.items[0];
+    const schemeBase = parsed.items[1];
+    for (const [caseNo, estimateStage] of [['115000005', 'rough'], ['115000006', 'detailed']] as const) {
+      parsed.items.push({
+        ...estimateBase,
+        order: { ...estimateBase.order, case_no: caseNo, order_status: '洽談中' },
+        accounting: {
+          ...estimateBase.accounting!, accounting_pending_reasons: [], scheme_pending_reason: null,
+          collection_progress: null, estimate_stage: estimateStage, has_formal_obligations: false,
+        },
+      });
+    }
+    parsed.items.push({
+      ...schemeBase,
+      order: { ...schemeBase.order, case_no: '114000009' },
+      accounting: { ...schemeBase.accounting!, full_subsidy: true, scheme_pending_reason: 'full_subsidy_scheme_required' },
+    });
+    parsed.total_count = parsed.items.length;
     vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue(parsed);
     render(<FinanceCaseList onCase={vi.fn()} />);
 
     const row1 = (await screen.findByRole('button', { name: '114000001' })).closest('tr')!;
-    expect(within(row1).getByText('尚無法銷帳（資料待核對）')).toBeVisible();
     expect(within(row1).getByText('資料待核對')).toBeVisible();
     expect(within(row1).getByText('缺少本案有效補助上限，免自備資格待確認。')).toBeVisible();
     expect(within(row1).queryByText('未建帳')).not.toBeInTheDocument();
@@ -165,5 +182,24 @@ describe('original finance case list with the backend page', () => {
 
     const row4 = screen.getByRole('button', { name: '115000004' }).closest('tr')!;
     expect(within(row4).getAllByText('已結清').length).toBeGreaterThanOrEqual(1);
+    expect(within(screen.getByRole('button', { name: '115000005' }).closest('tr')!).getByText('粗估階段')).toBeVisible();
+    expect(within(screen.getByRole('button', { name: '115000006' }).closest('tr')!).getByText('細估階段')).toBeVisible();
+    const exempt = within(screen.getByRole('button', { name: '114000009' }).closest('tr')!);
+    expect(exempt.getByText('僅限方案 1／3')).toBeVisible();
+    expect(exempt.getByText('待確認補助撥款方式：方案 1 或方案 3。')).toBeVisible();
+
+
+    const nullable = { ...rawPayload.items[0].accounting!, ...{
+      collection_progress: null, accounting_pending_reasons: [], scheme_pending_reason: null,
+      estimate_stage: null, full_subsidy: false,
+    } };
+    expect(financeCaseListSchema.parse({ ...rawPayload, items: [
+      { ...rawPayload.items[0], accounting: nullable },
+      { ...rawPayload.items[1], accounting: { ...nullable, estimate_stage: 'rough' } },
+      { ...rawPayload.items[2], accounting: { ...nullable, estimate_stage: 'detailed' } },
+    ] }).items.map(row => row.accounting?.estimate_stage)).toEqual([null, 'rough', 'detailed']);
+    expect(financeCaseListSchema.safeParse({ ...rawPayload, items: [
+      { ...rawPayload.items[0], accounting: { ...nullable, unexpected: true } },
+    ] }).success).toBe(false);
   });
 });

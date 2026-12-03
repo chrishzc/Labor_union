@@ -82,12 +82,17 @@ def resolve_case_collection(
     if full_subsidy and funding is not None:
         funding_conflict = (any(reason.endswith('requires_review') or reason == 'historical_client_payment_evidence_stale'
                                 for reason in pending_reasons) or funding.has_subsidy_return
+            or evidence.ambiguous or bool(evidence.receipts or evidence.customer_refunds)
             or any(item.expected_ntd or item.actual_ntd or item.noncash_ntd or item.payment_evidence for item in client_items)
             or has_client_cash
             or (staff_total is not None and staff_total != funding.total_ntd and not holiday_funding_difference)
             or (subsidy is not None and subsidy != funding.total_ntd))
         if any(item.expected_ntd or item.actual_ntd or item.noncash_ntd or item.payment_evidence for item in client_items):
             pending_reasons.append('historical_original_client_amount_requires_review' if terms.historical_stages else 'original_client_amount_requires_review')
+        if evidence.ambiguous:
+            pending_reasons.append('subsidy_evidence_ambiguous')
+        if evidence.customer_refunds:
+            pending_reasons.append('subsidy_payout_conflict')
         if has_client_cash:
             pending_reasons.append('historical_client_cash_requires_review' if terms.historical_stages else 'client_cash_requires_review')
         if subsidy is not None and subsidy != funding.total_ntd:
@@ -102,21 +107,38 @@ def resolve_case_collection(
     full_subsidy = full_subsidy and not pending_reasons
     direct = bool(arrangement and arrangement.direct_confirmed)
     scheme_total = gross_total
-    if not case_total_available and funding:
+    if funding and (not case_total_available or (full_subsidy and scheme_total is None)):
         scheme_total = funding.total_ntd
     decision = case_accounting_scheme(scheme_total, subsidy, evidence)
-    direct_ready = eligibility is not True and not funding_conflict and direct_arrangement_ready(scheme_total, subsidy, evidence)
+    full_direct_ready = (
+        full_subsidy and scheme_total is not None and subsidy is not None
+        and 0 < subsidy <= scheme_total
+        and not evidence.ambiguous and not evidence.receipts
+        and not evidence.government_received and not evidence.staff_payouts and not evidence.customer_refunds
+    )
+    direct_ready = full_direct_ready if eligibility is True else (
+        not funding_conflict and direct_arrangement_ready(scheme_total, subsidy, evidence)
+    )
     saved_scheme = plan.selected_scheme if plan is not None else None
     saved_source = plan.confirmation_source if plan is not None else None
     event = plan.events[-1] if plan and plan.events else None
-    conflict = funding_conflict or (direct and (not direct_ready or saved_scheme not in (None, "direct")))
+    conflict = (
+        funding_conflict
+        or (direct and (not direct_ready or saved_scheme not in (None, "direct")))
+        or (full_subsidy and saved_scheme == "direct" and not full_direct_ready)
+    )
     scheme, scheme_reason, scheme_sources = "unknown", decision.pending_reason, ()
     if conflict:
         scheme_reason = "subsidy_confirmation_evidence_changed"
     elif direct:
         scheme, scheme_reason = "direct", None
-    elif full_subsidy and funding is not None:
-        scheme, scheme_reason = "split", None
+    elif eligibility is True:
+        if full_subsidy and saved_scheme in {"split", "direct"}:
+            scheme, scheme_reason = saved_scheme, None
+        else:
+            scheme_reason = "full_subsidy_scheme_required" if full_subsidy else (
+                pending_reasons[0] if pending_reasons else "historical_total_amount_missing"
+            )
     elif saved_source == "manual" and saved_scheme is not None:
         scheme, scheme_reason = saved_scheme, None
     elif event is not None:
@@ -127,13 +149,38 @@ def resolve_case_collection(
             conflict = True
     elif decision.source is not None:
         scheme_reason = "subsidy_confirmation_receipt_required"
+    progress = (CollectionProgress("scheme", True) if full_subsidy and not funding_conflict
+                else current_collection_progress(collection_sources, historical=terms.historical_stages))
+    if not progress.sources_complete and not pending_reasons:
+        if terms.historical_stages and not customer_items:
+            pending_reasons.append("historical_client_period_evidence_missing")
+        elif terms.historical_stages or stages or terms.zero_stages:
+            pending_reasons.append("client_payment_stages_incomplete")
     return CaseCollectionAccounting(
         customer_amount, customer_paid, fully_received, staff_total, subsidy,
         eligibility, full_subsidy, service_difference,
         scheme_total, scheme, scheme_reason, scheme_sources, conflict, direct_ready,
         tuple(pending_reasons),
-        CollectionProgress("scheme", True) if full_subsidy and not funding_conflict else current_collection_progress(collection_sources, historical=terms.historical_stages),
+        progress,
         (fully_received is True or (scheme == "split" and coverage_settles_collection)) and (
             (direct and scheme == "direct") or (saved_scheme is not None and scheme == saved_scheme)
         ),
     )
+
+
+def historical_obligations_mismatch(
+    client_items: tuple[ClientAccountingItem, ...], collection: CaseCollectionAccounting,
+    gross_total: int | None,
+) -> bool:
+    if collection.full_subsidy or gross_total is None or collection.customer_amount is None:
+        return False
+    net_client_billed = collection.customer_amount - sum(
+        item.expected_ntd for item in client_items
+        if item.direction == "payable" and item.obligation_type == "refund"
+    )
+    scheme, subsidy = collection.scheme, collection.subsidy
+    if net_client_billed > gross_total:
+        return True
+    if subsidy == 0 or (subsidy is not None and subsidy > 0 and scheme in {"advance", "direct"}):
+        return net_client_billed != gross_total
+    return subsidy is not None and subsidy > 0 and scheme == "split" and net_client_billed != max(0, gross_total - subsidy)

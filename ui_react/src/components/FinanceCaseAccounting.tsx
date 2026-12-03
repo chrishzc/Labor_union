@@ -37,7 +37,7 @@ import { AccountingParametersCard } from './AccountingParametersCard';
 import { AccountingParametersBar } from './AccountingParametersBar';
 import { AccountingParametersDrawer } from './AccountingParametersDrawer';
 import { accountingPricingClient, type CasePricing } from '../api/client_finance/accounting_pricing_client';
-import {accountingReason,isDirectSubsidyArrangement,unallocatedPaymentLabel} from './case_accounting_presentation';
+import {accountingReason,fullSubsidyPlanLabels,fullSubsidyDirectTarget,isDirectSubsidyArrangement,unallocatedPaymentLabel} from './case_accounting_presentation';
 import './FinanceCaseAccounting.css';
 import { OrderAttributionFundingReview } from './OrderAttributionFundingReview';
 import './FinanceCompactCase.css';
@@ -384,7 +384,7 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
   }
   if (isSubsidyReturn && isDirectSubsidyArrangement(data)) {
     return <section className="bank-fact-card" aria-label="未能核對原因">
-      <p>本案已確認政府直接退給客戶，工會無補助退款可核銷。</p>
+      <p>{data.full_subsidy ? '本案已確認政府直撥月嫂，工會無補助款可核銷。' : '本案已確認政府直接退給客戶，工會無補助退款可核銷。'}</p>
       {onViewCase && <button type="button" className="finance-btn-secondary" onClick={() => requestLeave(onViewCase)}>查看本案帳務</button>}
     </section>;
   }
@@ -695,7 +695,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  const planConfirmed = Boolean(planEvent) || directArrangement;
  const projection = data?.scheme;
  const hasFormalSelection = projection === 'direct' ? directArrangement
-   : planEvent?.scheme === projection || data?.full_subsidy === true;
+   : planEvent?.scheme === projection;
  const selected = hasFormalSelection && !data?.scheme_conflict
    && (projection === 'split' || projection === 'advance' || projection === 'direct') ? projection : undefined;
  const schemeSource = selected === 'direct' ? '人工確認'
@@ -1025,8 +1025,8 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
     <div className="finance-compact-plan">
       <div>
         <small>本案補助 {data.subsidy_ntd == null ? '金額待確認' : money(data.subsidy_ntd)}</small>
-        <strong>{selected ? subsidyPlanLabels[selected] : '補助方案待確認'}</strong>
-        {selected && <p>{subsidyPlanTargets[selected]}</p>}
+        <strong>{selected ? (data.full_subsidy && selected !== 'advance' ? fullSubsidyPlanLabels[selected] : subsidyPlanLabels[selected]) : '補助方案待確認'}</strong>
+        {selected && <p>{data.full_subsidy && selected === 'direct' ? fullSubsidyDirectTarget : subsidyPlanTargets[selected]}</p>}
         {schemeSource && <p>{schemeSource}</p>}
         {data.scheme_pending_reason && <p role="status">{accountingReason(data.scheme_pending_reason)}</p>}
         {data.scheme_conflict && !data.scheme_pending_reason && <p role="status">補助安排與收款來源衝突，待核對</p>}
@@ -1225,7 +1225,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  </div></details>
 
  <details className="finance-case-block" open><summary>04　補助退款與核銷</summary><div className="finance-case-block-body">
-  {selected === 'direct' && <p>政府直退／工會不經手</p>}
+  {selected === 'direct' && <p>{data.full_subsidy ? '政府直撥月嫂' : '政府直退／工會不經手'}</p>}
   {selected === 'split' && <section aria-label="補助款轉付月嫂">
     <strong>補助款轉付月嫂</strong>
     {staffSubsidyPortions.length > 0 ? <ul>
@@ -1282,7 +1282,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
   {onOpenGovernmentList && <button type="button" className="finance-btn-link" disabled={accountingBusy}
     onClick={onOpenGovernmentList}>前往政府補助清單</button>}
  </div></details>
- </div>{view==='plan'&&data.subsidy_plan&&<FinanceSubsidyPlanForm key={initialCase} caseNo={initialCase} source={data.subsidy_plan} subsidyAmount={data.subsidy_ntd} bankMemos={data.bank_memos??[]} arrangement={data.arrangement} canConfirmDirect={data.can_confirm_direct === true} onBack={back} onSaved={()=>{setView(null);refreshAfterAccountingChange();}}/>}
+ </div>{view==='plan'&&data.subsidy_plan&&<FinanceSubsidyPlanForm key={initialCase} caseNo={initialCase} source={data.subsidy_plan} subsidyAmount={data.subsidy_ntd} bankMemos={data.bank_memos??[]} arrangement={data.arrangement} canConfirmDirect={data.can_confirm_direct === true} fullSubsidy={data.full_subsidy === true || data.full_subsidy_eligibility === true} onBack={back} onSaved={()=>{setView(null);refreshAfterAccountingChange();}}/>}
  </>}
  {data && paramsDrawerOpen && (
    <AccountingParametersDrawer

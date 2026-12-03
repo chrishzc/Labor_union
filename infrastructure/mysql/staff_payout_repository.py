@@ -438,6 +438,18 @@ class MySqlStaffPayoutRepository:
         lock,
     ):
         if selection.event_type is StaffPayoutEventType.PAYOUT:
+            unchecked_schemes = {
+                row["case_no"]: row["subsidy_plan_scheme"] for row in obligation_rows
+                if "subsidy_plan_scheme" in row and row["subsidy_plan_scheme"] != "split"
+            }
+            if unchecked_schemes:
+                from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
+
+                for case_no, scheme in sorted(unchecked_schemes.items()):
+                    terms = query_case_payment_terms(self._connection, case_no)
+                    if terms.full_subsidy_eligibility is True or (terms.funding and terms.funding.full_subsidy):
+                        reason = "subsidy_direct_arrangement_active" if scheme == "direct" else "full_subsidy_scheme_required"
+                        raise ValueError(reason)
             if any(row.get("funding_not_held") == 0 for row in obligation_rows):
                 raise ValueError("staff_installment_funding_unconfirmed")
             for row in bank_rows:
@@ -751,10 +763,15 @@ def _formal_taishin_reopen_cases(cursor, selection) -> tuple[str, ...]:
 def _load_obligation_rows(cursor, identities, *, lock, nowait=False):
     placeholders = _placeholders(identities)
     suffix = " FOR UPDATE NOWAIT" if lock and nowait else " FOR UPDATE" if lock else ""
+    current_plan = (
+        "SELECT plan.scheme FROM finance_case_subsidy_plan_events plan WHERE plan.case_no=obligations.case_no "
+        "ORDER BY plan.version DESC LIMIT 1" + suffix
+    )
     cursor.execute(
         "SELECT obligations.obligation_identity,obligations.staff_id,obligations.case_no,obligations.due_date,"
         + staff_obligation_funding_not_held() + " AS funding_not_held,"
-        "COALESCE((SELECT plan.scheme FROM finance_case_subsidy_plan_events plan WHERE plan.case_no=obligations.case_no ORDER BY plan.version DESC LIMIT 1),'')='split' AS requires_funding_split,"
+        f"COALESCE(({current_plan}),'')='split' AS requires_funding_split,"
+        f"({current_plan}) AS subsidy_plan_scheme,"
         + effective_staff_obligation_amount() + " AS amount_due_ntd,EXISTS(SELECT 1 FROM staff_obligation_installments i WHERE i.obligation_identity=obligations.obligation_identity) AS has_installments "
         "FROM staff_obligations obligations "
         f"WHERE obligations.obligation_identity IN ({placeholders}) "

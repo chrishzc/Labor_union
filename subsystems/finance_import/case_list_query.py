@@ -7,6 +7,7 @@ from datetime import date
 from typing import Literal, TypeAlias
 
 from domains.finance_import.statement_archive import CollectionProgress
+from domains.orders.lifecycle import OrderLifecycleStatus
 from subsystems.orders.core_stage_projection_query import project_core_stage_timeline
 from subsystems.orders.stage_projection_query import OrderOperationalTimeline, OrderOperationalTimelinePage, StageProjectionQuery
 from subsystems.orders.summary_query import OrderSummaryItem, OrderSummaryPage, OrderSummaryQueryRequest
@@ -76,6 +77,8 @@ class CaseListAccounting:
     scheme_pending_reason: str | None = None
     has_formal_obligations: bool = False
     historical_stages: bool = False
+    full_subsidy: bool = False
+    estimate_stage: Literal["rough", "detailed"] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,13 +154,40 @@ def query_finance_case_list_page(
         if not order_batch:
             continue
         case_nos = tuple(order.case_no for order in order_batch)
-        timeline_page = timelines(StageProjectionQuery(len(case_nos), case_nos=case_nos))
+        skipped_historical_settled = {
+            item.case_no.casefold(): False
+            for item in order_batch
+            if filters.sub_tab == "ongoing" and item.order_status == OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED.value
+        }
+        ongoing_orders = tuple(
+            item for item in order_batch
+            if item.case_no.casefold() not in skipped_historical_settled
+        )
+        ongoing_case_nos = tuple(item.case_no for item in ongoing_orders)
+        timeline_page = (
+            timelines(StageProjectionQuery(len(ongoing_case_nos), case_nos=ongoing_case_nos))
+            if ongoing_case_nos
+            else OrderOperationalTimelinePage((), {}, None, "")
+        )
         if timeline_page.next_cursor is not None:
             raise ValueError("case_list_timeline_batch_not_bounded")
-        status_by_case = {timeline.case_no.casefold(): _deposit_entered(timeline) for timeline in timeline_page.items}
+        status_by_case = {
+            **skipped_historical_settled,
+            **{
+                timeline.case_no.casefold(): (
+                    False
+                    if (
+                        filters.sub_tab == "ongoing"
+                        and getattr(timeline, "lifecycle_status", None) == OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED
+                    )
+                    else _deposit_entered(timeline)
+                )
+                for timeline in timeline_page.items
+            },
+        }
         sources = accounting({
-            item.case_no: item.order_status for item in order_batch if status_by_case.get(item.case_no.casefold()) is True
-        }) if membership_needs_accounting else {}
+            item.case_no: item.order_status for item in ongoing_orders if status_by_case.get(item.case_no.casefold()) is True
+        }) if membership_needs_accounting and ongoing_orders else {}
         for order in order_batch:
             entered = status_by_case.get(order.case_no.casefold())
             source = sources.get(order.case_no)

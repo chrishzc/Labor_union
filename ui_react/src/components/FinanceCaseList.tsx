@@ -1,5 +1,7 @@
 /** Ongoing and all cases list; owner queries supply stages and accounting amounts. */
-import { useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useAdminOperationsViews } from '../pages/admin_operations_view_cache';
+import { useOperationsQuery } from '../pages/admin_operations_view_cache';
 import './FinanceCaseAccounting.css';
 import { financeAccountingClient, type FinanceCaseListPage, type FinanceCaseListStage } from '../api/finance_import/finance_accounting_client';
 import { accountingReason } from './case_accounting_presentation';
@@ -32,67 +34,76 @@ export function FinanceCaseList({
   revision?: number;
   initialSubTab?: 'ongoing' | 'all';
 }) {
-  const [subTab, setSubTab] = useState<'ongoing' | 'all'>(initialSubTab);
-  const [input, setInput] = useState('');
-  const [query, setQuery] = useState('');
-  const [rows, setRows] = useState<Row[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  const [stage, setStage] = useState<FinanceCaseListStage | 'all'>('all');
-  const [timing, setTiming] = useState<'all' | 'action' | 'future'>('all');
+  const views = useAdminOperationsViews();
+  const [subTab, setSubTab] = useState<'ongoing' | 'all'>(() => initialSubTab ?? views.finance.selection.subTab);
+  const [input, setInput] = useState(() => views.finance.selection.query);
+  const [query, setQuery] = useState(() => views.finance.selection.query);
+  const [stage, setStage] = useState<FinanceCaseListStage | 'all'>(() => views.finance.selection.stage as FinanceCaseListStage | 'all');
+  const [timing, setTiming] = useState<'all' | 'action' | 'future'>(() => views.finance.selection.timing);
   const [request, setRequest] = useState(0);
-  const [unknownScope, setUnknownScope] = useState(0);
-  const [cursorHistory, setCursorHistory] = useState<Array<string | null>>([null]);
-  const [unresolvedAccounting, setUnresolvedAccounting] = useState(0);
-  const [totalCount, setTotalCount] = useState(0);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
-  const scopeRef = useRef('');
+  const [cursorHistory, setCursorHistory] = useState<Array<string | null>>(() => [...views.finance.selection.cursorHistory]);
+  const prevRevisionRef = useRef(revision);
   const staleDescriptionId = useId();
   const today = taipeiDate();
 
+  useEffect(() => {
+    views.finance.selection.subTab = subTab;
+    views.finance.selection.query = query;
+    views.finance.selection.stage = stage;
+    views.finance.selection.timing = timing;
+    views.finance.selection.cursorHistory = [...cursorHistory];
+  }, [views, subTab, query, stage, timing, cursorHistory]);
+
+  if (prevRevisionRef.current !== revision) {
+    prevRevisionRef.current = revision;
+    views.finance.caseList.invalidate();
+  }
+
   const cursor = cursorHistory.at(-1) ?? null;
+  const queryKey = JSON.stringify([query, subTab, stage, timing, cursor]);
+  const read = useCallback((signal: AbortSignal) => financeAccountingClient.queryCaseList({
+    sub_tab: subTab,
+    ...(stage === 'all' ? {} : { stage }),
+    timing,
+    page_size: casePageSize,
+    ...(query ? { query_text: query } : {}),
+    ...(cursor ? { after_case_no: cursor } : {}),
+  }, signal), [query, subTab, stage, timing, cursor]);
+  const { snapshot, status } = useOperationsQuery({
+    cache: views.finance.caseList,
+    queryKey,
+    read,
+    refreshKey: revision + request,
+  });
+
+  useEffect(() => {
+    if (
+      status.kind === 'ready'
+      && snapshot
+      && !snapshot.data.items.length
+      && cursor !== null
+      && !snapshot.data.unresolved_accounting_count
+      && !snapshot.data.unknown_timeline_count
+    ) {
+      setCursorHistory(previous => previous.slice(0, -1));
+    }
+  }, [status.kind, snapshot, cursor]);
+
+  const loading = status.kind === 'loading';
+  const error = status.kind === 'failed' ? '暫時無法讀取案件帳務或案件進度。請按「查詢案件」重試。' : '';
+  const pageData = snapshot?.data;
+  const rows: Row[] = (pageData?.items ?? []).map(row => ({
+    ...row,
+    freshness: loading || snapshot?.invalidated ? 'stale' : 'current',
+  }));
+  const totalCount = pageData?.total_count ?? 0;
+  const unknownScope = pageData?.unknown_timeline_count ?? 0;
+  const unresolvedAccounting = pageData?.unresolved_accounting_count ?? 0;
+  const nextCursor = pageData?.next_cursor ?? null;
   const hasNextPage = nextCursor !== null;
   const shown = rows;
   const membershipNeedsAccounting = subTab === 'ongoing' || stage !== 'all' || timing !== 'all';
   const incompleteResults = membershipNeedsAccounting && (unresolvedAccounting > 0 || unknownScope > 0);
-
-  useEffect(() => {
-    const scope = JSON.stringify([query, subTab, stage, timing, cursor]);
-    if (scopeRef.current !== scope) {
-      scopeRef.current = scope;
-      setRows([]);
-    } else {
-      setRows(previous => previous.map(row => ({ ...row, freshness: 'stale' })));
-    }
-    const controller = new AbortController();
-    const { signal } = controller;
-    setLoading(true);
-    setError('');
-    void financeAccountingClient.queryCaseList({
-      sub_tab: subTab,
-      ...(stage === 'all' ? {} : { stage }),
-      timing,
-      page_size: casePageSize,
-      ...(query ? { query_text: query } : {}),
-      ...(cursor ? { after_case_no: cursor } : {}),
-    }, signal).then(page => {
-      if (signal.aborted) return;
-      if (!page.items.length && cursor !== null && !page.unresolved_accounting_count && !page.unknown_timeline_count) {
-        setCursorHistory(previous => previous.slice(0, -1));
-        return;
-      }
-      setRows(page.items.map(row => ({ ...row, freshness: 'current' })));
-      setTotalCount(page.total_count);
-      setUnknownScope(page.unknown_timeline_count);
-      setUnresolvedAccounting(page.unresolved_accounting_count);
-      setNextCursor(page.next_cursor);
-    }).catch(() => {
-      if (!signal.aborted) setError('暫時無法讀取案件帳務或案件進度。請按「查詢案件」重試。');
-    }).finally(() => {
-      if (!signal.aborted) setLoading(false);
-    });
-    return () => controller.abort();
-  }, [query, revision, request, subTab, stage, timing, cursor]);
 
   return (
     <section className="case-accounting finance-ongoing-list" aria-label={subTab === 'ongoing' ? '進行中案件清單' : '所有案件清單'}>
@@ -124,6 +135,7 @@ export function FinanceCaseList({
         onSubmit={event => {
           event.preventDefault();
           if (input.trim() !== query) setCursorHistory([null]);
+          views.finance.caseList.invalidate();
           setQuery(input.trim());
           setRequest(value => value + 1);
         }}
@@ -200,41 +212,23 @@ export function FinanceCaseList({
                 const progress = a?.collection_progress;
                 const current = progress?.stage;
                 const state = dateStatus(row, today);
-                const canWriteOff = !isCompleted && Boolean(progress?.sources_complete && current && current !== 'scheme' && (progress.remaining_ntd ?? 0) > 0);
+                const canWriteOff = !isCompleted && progress?.sources_complete === true
+                  && progress.stage !== 'scheme' && (progress.remaining_ntd ?? 0) > 0;
                 const pendingReasons = a?.accounting_pending_reasons ?? [];
                 const schemeReason = a?.scheme_pending_reason ?? null;
-                const hasFormal = Boolean(a?.has_formal_obligations);
-                const hasEstimate = caseTotal !== null && caseTotal !== undefined;
-                const needsDataReview = !isCompleted && !canWriteOff && current !== 'scheme' && (
-                  pendingReasons.length > 0 || (!progress?.sources_complete && hasFormal)
-                );
-                const inEstimateStage = !isCompleted && !canWriteOff && current !== 'scheme' && !needsDataReview && !hasFormal && hasEstimate;
-                const mainStatusLabel = isCompleted
-                  ? '已結清'
-                  : canWriteOff
-                  ? '可以銷帳'
-                  : current === 'scheme'
-                  ? '待設定補助方案'
-                  : needsDataReview
-                  ? '尚無法銷帳（資料待核對）'
-                  : inEstimateStage
-                  ? '粗估／細估階段'
-                  : row.accounting_read_failed
-                  ? '帳務讀取失敗'
-                  : '尚未建帳';
-                const badgeLabel = canWriteOff
-                  ? `${stageLabels[current as FinanceCaseListStage]} · ${state}`
-                  : isCompleted
-                  ? '已結清'
-                  : current === 'scheme'
-                  ? '待設定方案'
-                  : needsDataReview
-                  ? '資料待核對'
-                  : inEstimateStage
-                  ? '粗估／細估中'
-                  : row.accounting_read_failed
-                  ? '讀取失敗'
-                  : '未建帳';
+                const estimateLabel = a?.estimate_stage === 'rough' ? '粗估階段'
+                  : a?.estimate_stage === 'detailed' ? '細估階段' : null;
+                const mainStatusLabel = isCompleted ? '已結清'
+                  : canWriteOff ? '可以銷帳'
+                  : current === 'scheme' ? '待設定補助方案'
+                  : pendingReasons.length > 0 ? '資料待核對'
+                  : row.accounting_read_failed ? '帳務讀取失敗'
+                  : estimateLabel ?? '資料待核對';
+                const badgeLabel = canWriteOff ? `${stageLabels[progress.stage]} · ${state}`
+                  : isCompleted ? null
+                  : current === 'scheme' ? (a?.full_subsidy ? '僅限方案 1／3' : '待設定方案')
+                  : row.accounting_read_failed ? '讀取失敗'
+                  : current ? stageLabels[current] : null;
                 const badgeTone = canWriteOff ? (state === '未到期' ? 'future' : 'overdue') : 'completed';
                 const reasonTexts = pendingReasons.map(accountingReason);
                 const schemeReasonText = schemeReason ? accountingReason(schemeReason) : null;
@@ -263,14 +257,14 @@ export function FinanceCaseList({
                     <td>
                       <div className="finance-ongoing-item">
                         <strong>{mainStatusLabel}</strong>
-                        <span className={`finance-ongoing-status ${badgeTone}`}>
+                        {badgeLabel && <span className={`finance-ongoing-status ${badgeTone}`}>
                           {badgeLabel}
-                        </span>
+                        </span>}
                         {isCompleted ? (
                           <small>客戶款已齊 · 方案已設定</small>
                         ) : current === 'scheme' ? (
-                          schemeReasonText && <small title={schemeReasonText}>{schemeReasonText}</small>
-                        ) : progress?.sources_complete ? (
+                          (schemeReasonText || reasonTexts[0]) && <small>{schemeReasonText || reasonTexts[0]}</small>
+                        ) : canWriteOff ? (
                           <>
                             <span>待收 {money(progress.remaining_ntd)}</span>
                             <small>{progress.due_date ? '原到期日 ' + progress.due_date : '到期日待確認'}</small>
@@ -283,10 +277,10 @@ export function FinanceCaseList({
                             {reasonTexts[0]}
                             {reasonTexts.length > 1 ? `（另有 ${reasonTexts.length - 1} 項待核對）` : ''}
                           </small>
-                        ) : needsDataReview ? (
-                          <small>沒有原期款證據，請進案件明細核對。</small>
-                        ) : inEstimateStage ? (
+                        ) : estimateLabel ? (
                           <small>尚未進入正式三期收款。</small>
+                        ) : !row.accounting_read_failed ? (
+                          <small>期款來源待確認。</small>
                         ) : null}
                       </div>
                     </td>

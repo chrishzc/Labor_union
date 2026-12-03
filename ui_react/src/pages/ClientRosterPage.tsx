@@ -85,11 +85,25 @@ export interface ClientRosterPageProps {
 export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = false, initialCaseNo = '', focusField = '', onEditStateChange, onReturnToCase, onOpenServiceArrangement }) => {
   const views = useAdminOperationsViews();
   const staffIdentity = useStaffIdentityLabels();
-  const [filters, setFilters] = useState<RosterFilters>(defaultFilters);
+  const initialSelection: RosterFilters = {
+    query: views.clients.selection.query,
+    columnFilters: views.clients.selection.columnFilters,
+    sortBy: views.clients.selection.sortBy,
+    sortOrder: views.clients.selection.sortOrder,
+  };
+  const [filters, setFilters] = useState<RosterFilters>(initialSelection);
   const tableTitleId = useId();
-  const [appliedFilters, setAppliedFilters] = useState<RosterFilters>(defaultFilters);
-  const [page, setPage] = useState<ClientRegistryPageData | null>(null);
-  const [pageOffset, setPageOffset] = useState(0);
+  const [appliedFilters, setAppliedFilters] = useState<RosterFilters>(initialSelection);
+  const [pageOffset, setPageOffset] = useState(() => views.clients.selection.offset);
+  const [page, setPage] = useState<ClientRegistryPageData | null>(() => {
+    const cached = views.clients.roster.read(JSON.stringify({ ...initialSelection, offset: views.clients.selection.offset }));
+    return cached && !cached.invalidated ? cached.data : null;
+  });
+  const [loading, setLoading] = useState(() => {
+    const cached = views.clients.roster.read(JSON.stringify({ ...initialSelection, offset: views.clients.selection.offset }));
+    return !(cached && !cached.invalidated && Date.now() - cached.updatedAt < 30_000);
+  });
+  const [error, setError] = useState<string | null>(null);
   const [listIssues, setListIssues] = useState<ReadonlyMap<string, ImportFieldIssueCase>>(new Map());
   const [listIssuesError, setListIssuesError] = useState(false);
   useEffect(() => {
@@ -100,8 +114,6 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
       .catch(() => { if (!controller.signal.aborted) setListIssuesError(true); });
     return () => controller.abort();
   }, [page]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [selectedCaseNo, setSelectedCaseNo] = useState<string | null>(null);
   const [detail, setDetail] = useState<ClientRegistryDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -166,14 +178,34 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
     return () => observer.disconnect();
   }, [page, error, tableLayout.totalWidth, tableLayout.orderedVisibleColumns.length, syncScrollRail]);
 
-  const load = async (nextFilters: RosterFilters, nextOffset = 0) => {
+  const load = async (nextFilters: RosterFilters, nextOffset = 0, { force = true }: { force?: boolean } = {}) => {
+    views.clients.selection = {
+      ...views.clients.selection,
+      query: nextFilters.query,
+      columnFilters: nextFilters.columnFilters,
+      sortBy: nextFilters.sortBy,
+      sortOrder: nextFilters.sortOrder,
+      offset: nextOffset,
+    };
+    const key = JSON.stringify({ ...nextFilters, offset: nextOffset });
+    const cached = views.clients.roster.read(key);
+    if (!force && cached && !cached.invalidated && Date.now() - cached.updatedAt < 30_000) {
+      setPage(cached.data);
+      setAppliedFilters(nextFilters);
+      setPageOffset(nextOffset);
+      setError(null);
+      setLoading(false);
+      return;
+    }
     const requestId = ++listRequest.current;
+    const cacheRevision = views.clients.roster.revision;
     const request = toRequest(nextFilters, nextOffset || undefined);
     setLoading(true);
     setError(null);
     try {
       const result = await clientRegistryClient.list(request);
       if (requestId !== listRequest.current) return;
+      views.clients.roster.write(key, result, cacheRevision);
       setPage(result);
       setAppliedFilters(nextFilters);
       setPageOffset(nextOffset);
@@ -185,14 +217,16 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
     }
   };
 
-  useEffect(() => { void load(defaultFilters); }, []);
+  useEffect(() => { void load(initialSelection, views.clients.selection.offset, { force: false }); }, []);
 
   const applyFilters = (event: React.FormEvent) => {
     event.preventDefault();
+    views.clients.roster.invalidate();
     void load(filters);
   };
   const clearFilters = () => {
     setFilters(defaultFilters);
+    views.clients.roster.invalidate();
     void load(defaultFilters);
   };
   const changeSort = (sortBy: ClientRegistrySortBy, order?: ClientRegistrySortOrder) => {
@@ -206,6 +240,7 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
     if (predicate) columnFilters.push(predicate);
     const nextFilters = { ...appliedFilters, columnFilters };
     setFilters({ ...nextFilters, query: filters.query });
+    views.clients.roster.invalidate();
     void load(nextFilters);
   };
   const renderHeaderCell = (col: ClientRosterColumnConfig) => {
@@ -320,8 +355,12 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
     if (request !== detailRequest.current) throw new Error('案件已切換，請重新開啟。');
     setDetail(result);
     const listId = ++listRequest.current;
+    const cacheRevision = views.clients.roster.revision;
     const refreshedPage = await clientRegistryClient.list(toRequest(appliedFilters, pageOffset || undefined));
-    if (listId === listRequest.current) setPage(refreshedPage);
+    if (listId === listRequest.current) {
+      views.clients.roster.write(JSON.stringify({ ...appliedFilters, offset: pageOffset }), refreshedPage, cacheRevision);
+      setPage(refreshedPage);
+    }
     return result;
   };
   const { requestLeave } = useUnsavedNavigation();
@@ -346,6 +385,7 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
   const observedOrderOperation = () => {
     views.invalidateWorkbench();
     views.invalidateSchedulingMonths();
+    views.invalidateClients();
     if (orderOperation === 'reopen') setReopenObserved(true);
     void refreshAfterOrderOperation();
   };
@@ -492,6 +532,7 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
       {detail?.case_no === selectedCaseNo && <RegistryDeletionPanel key={`delete-${detail.case_no}`} kind="case" identity={detail.case_no} label={`案件 ${detail.case_no}`}
         disabled={editState.busy || editState.dirty} onBusyChange={setDeletionBusy} onDeleted={() => {
           ++detailRequest.current; ++listRequest.current;
+          views.clients.roster.invalidate();
           setPage(current => current ? { ...current, items: current.items.filter(item => item.case_no !== detail.case_no) } : current);
           setSelectedCaseNo(null); setDetail(null); setDetailError(null); setEditState({ dirty: false, busy: false });
           void load(appliedFilters, pageOffset);

@@ -41,10 +41,12 @@ def test_due_order_is_enqueued_then_completed_only_by_the_canonical_durable_work
     assert receipt.enqueued_count == 1
     assert receipt.duplicate_count == 0
     job_id = _single_job_id()
-    assert _job_status(job_id) == "queued"
+    job = _get_job(job_id)
+    assert job is not None and job.status == "queued"
 
     assert _run_worker_once() is True
-    assert _job_status(job_id) == "succeeded"
+    job = _get_job(job_id)
+    assert job is not None and job.status == "succeeded", job.error_payload if job else None
     assert _order_state() == ("訂單完成", 1)
     assert _count("order_auto_completion_apply_receipts") == 1
     assert _count("orders_domain_outbox") == 1
@@ -150,6 +152,17 @@ def _seed_due_order(service_day_count=1):
                 "VALUES ('G05-JOB',%s,%s,%s,'2026-08-04',1,0,1)",
                 (staff_id, assignment_id, generation_id),
             )
+            cursor.execute("INSERT INTO payroll_case_accounts(case_no,aggregate_version) VALUES ('G05-JOB',0)")
+            cursor.execute(
+                "INSERT INTO payroll_rate_policies(policy_version,policy_kind,hourly_rate_ntd,effective_from) "
+                "VALUES ('g05-job-e2e','citizen',300,'2026-01-01')"
+            )
+            cursor.execute(
+                "INSERT INTO assignment_payroll_rate_snapshots "
+                "(assignment_id,policy_version,policy_kind,hourly_rate_ntd,source_identity_status) "
+                "VALUES (%s,'g05-job-e2e','citizen',300,'fixture')",
+                (assignment_id,),
+            )
         connection.commit()
     finally:
         connection.close()
@@ -167,14 +180,13 @@ def _single_job_id():
         connection.close()
 
 
-def _job_status(job_id):
+def _get_job(job_id):
     from infrastructure.mysql.background_job_repository import BackgroundJobRepository
     from infrastructure.mysql.mysql_adapter import get_connection
 
     connection = get_connection()
     try:
-        job = BackgroundJobRepository(connection).get_job(job_id)
-        return job.status if job else None
+        return BackgroundJobRepository(connection).get_job(job_id)
     finally:
         connection.close()
 

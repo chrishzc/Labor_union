@@ -30,7 +30,9 @@ if /I "%~1"=="--dry-run" (
         "%PY%" -m scripts.launcher_preflight --profile artifact-runtime
         set "DRY_RUN_EXIT=!ERRORLEVEL!"
     )
-    exit /b !DRY_RUN_EXIT!
+    if not "!DRY_RUN_EXIT!"=="0" exit /b !DRY_RUN_EXIT!
+    call :SHOW_RUNTIME_PLAN
+    exit /b !ERRORLEVEL!
 )
 if /I "%~1"=="--smoke-test" goto :SMOKE_TEST
 if /I "%~1"=="--artifact-runtime-smoke" goto :ARTIFACT_RUNTIME_SMOKE
@@ -92,7 +94,13 @@ exit /b 0
 
 :SMOKE_TEST
 echo [Smoke] Phase5B GET-only dual-run; Docker, DB, monitor and workers disabled.
+call :SHOW_RUNTIME_PLAN
+if errorlevel 1 exit /b !ERRORLEVEL!
 "%PY%" -m scripts.smoke_local_development_launcher
+exit /b !ERRORLEVEL!
+
+:SHOW_RUNTIME_PLAN
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0supervise_local_runtime.ps1" -ProjectRoot "%PROJECT_ROOT%" -PythonPath "%PY%" -ApiPort 8000 -ReactPort 5173 -DryRun
 exit /b !ERRORLEVEL!
 
 :ARTIFACT_RUNTIME_SMOKE

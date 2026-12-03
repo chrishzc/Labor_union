@@ -4,13 +4,21 @@ import {OperationsReportsWorkspace} from '../components/reports/OperationsReport
 import {StaffPerformancePanel} from '../components/reports/StaffPerformancePanel';
 import {useUnsavedNavigation} from '../components/UnsavedChanges';
 import { ManagementPageHeader } from '../components/ManagementPageHeader';
+import { useAdminOperationsViews } from './admin_operations_view_cache';
 
 export const ReportsPage: React.FC = () => {
+  const views = useAdminOperationsViews();
   const [initialStaffId] = useState(() => {
     const value = Number(new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('staff_id'));
     return Number.isSafeInteger(value) && value > 0 ? value : undefined;
   });
-  const [workspace, setWorkspace] = useState<'operations' | 'staff'>(initialStaffId ? 'staff' : 'operations');
+  const [workspace, setWorkspaceState] = useState<'operations' | 'staff'>(
+    initialStaffId ? 'staff' : views.reports.selection.workspace,
+  );
+  const setWorkspace = (next: 'operations' | 'staff') => {
+    views.reports.selection.workspace = next;
+    setWorkspaceState(next);
+  };
   const { requestLeave } = useUnsavedNavigation();
   return <>
     <ManagementPageHeader
