@@ -4,6 +4,12 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
+from domains.client_finance.subsidy_coverage import (
+    DailyScheduleVolume,
+    ServiceVolumeBasis,
+    allocate_subsidy_hours,
+)
+
 
 @dataclass(frozen=True, slots=True)
 class TieredPayrollRate:
@@ -37,6 +43,29 @@ def funding_due_date(completed_on: date, *, directly_subsidized: bool) -> date:
     return date(completed_on.year + index // 12, index % 12 + 1, 15)
 
 
+def price_volume(
+    volume: ServiceVolumeBasis,
+    rate: TieredPayrollRate,
+    consumed: Decimal = Decimal(0),
+) -> tuple[int, int]:
+    """Compute covered and excess payroll amounts using the shared subsidy split kernel."""
+    allocation = allocate_subsidy_hours(
+        volume,
+        subsidy_limit=rate.subsidy_hours,
+        daily_subsidy_limit=rate.daily_subsidy_hours,
+        consumed=consumed,
+    )
+    covered_amount = Decimal(0)
+    excess_amount = Decimal(0)
+    for seg in allocation.segments:
+        multiplier = 2 if seg.double_pay else 1
+        covered_amount += seg.covered_hours * rate.covered_rate * multiplier
+        excess_amount += seg.excess_hours * rate.excess_rate * multiplier
+    if any(value != value.to_integral_value() for value in (covered_amount, excess_amount)):
+        raise ValueError("payroll_tiered_amount_must_be_whole_ntd")
+    return int(covered_amount), int(excess_amount)
+
+
 def price_hours(
     days: tuple[tuple[Decimal, bool], ...],
     rate: TieredPayrollRate,
@@ -44,15 +73,15 @@ def price_hours(
     *,
     apply_daily_cap: bool = True,
 ) -> tuple[int, int]:
-    covered_amount = Decimal(0)
-    excess_amount = Decimal(0)
-    for hours, double_pay in days:
-        daily_cap = hours if (not apply_daily_cap or rate.daily_subsidy_hours is None) else rate.daily_subsidy_hours
-        covered = min(hours, daily_cap, max(Decimal(0), rate.subsidy_hours - consumed))
-        multiplier = 2 if double_pay else 1
-        covered_amount += covered * rate.covered_rate * multiplier
-        excess_amount += (hours - covered) * rate.excess_rate * multiplier
-        consumed += covered
-    if any(value != value.to_integral_value() for value in (covered_amount, excess_amount)):
-        raise ValueError("payroll_tiered_amount_must_be_whole_ntd")
-    return int(covered_amount), int(excess_amount)
+    effective_rate = (
+        rate
+        if apply_daily_cap or rate.daily_subsidy_hours is None
+        else TieredPayrollRate(
+            rate.covered_rate,
+            rate.excess_rate,
+            rate.subsidy_hours,
+            rate.directly_subsidized,
+            None,
+        )
+    )
+    return price_volume(DailyScheduleVolume(days), effective_rate, consumed)

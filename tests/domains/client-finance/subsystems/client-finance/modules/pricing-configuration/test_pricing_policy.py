@@ -821,3 +821,30 @@ def test_daily_subsidy_hours_cap_applies_to_domain_pricing_and_rejects_non_citiz
         CasePricingFacts("CASE-6H", 0, (1, 1, 1, 0, 1, 1), updated_citizen, "policy", seven_days, 0),
     )
     assert (impact_6.covered_hours, impact_6.subsidy_amount) == (Decimal("40"), 12000)
+
+
+def test_shared_volume_abstraction_aligns_historical_total_and_unscheduled_agreed_estimate():
+    from domains.client_finance.subsidy_coverage import AgreedVolume, HistoricalAggregateVolume
+    from domains.payroll.tiered_rates import TieredPayrollRate, price_volume
+
+    citizen = CasePricingTerms(
+        "一般市民", IdentityRule.CITIZEN, Decimal(40), HourlyRates(300, 400), HourlyRates(300, 400),
+    )
+    # 1. 歷史完工案：一般市民 5 天 x 8h = 40h（無逐日班表），Client Finance T、抽屜與 Payroll 應付一致
+    hist_total = citizen.calculate_total_for_volume(HistoricalAggregateVolume(Decimal(40)), 0)
+    hist_impact = pricing_impact(
+        citizen,
+        CasePricingFacts("HIST-40H", 0, (1, 1, 1, 0, 1, 1), citizen, "policy", (), 0, historical_service_hours=Decimal(40)),
+    )
+    staff_covered, staff_excess = price_volume(
+        HistoricalAggregateVolume(Decimal(40)),
+        TieredPayrollRate(300, 400, Decimal(40), False, citizen.daily_subsidy_hours),
+    )
+    assert hist_total == 12000
+    assert hist_impact.case_total_amount == 12000
+    assert hist_impact.covered_hours == Decimal(40)
+    assert (staff_covered, staff_excess) == (12000, 0)
+
+    # 2. 一般案尚未排班粗估：5 天 x 8h -> 20h 補助內 (6,000) + 20h 超額 (8,000) = 14,000（不被截成單日 4h）
+    agreed_total = citizen.calculate_total_for_volume(AgreedVolume(5, Decimal(8)), 0)
+    assert agreed_total == 14000

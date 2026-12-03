@@ -7,11 +7,11 @@ from decimal import Decimal
 from typing import Callable, ContextManager, Literal, Protocol
 
 from domains.client_finance.pricing_policy import CasePricingTerms, PricingPolicy, calculate_case_total_amount, calculate_holiday_premium, whole_ntd
-from domains.payroll.tiered_rates import TieredPayrollRate, price_hours
+from domains.payroll.tiered_rates import TieredPayrollRate, price_hours, price_volume
 from domains.payroll.calculation import AssignmentRateSnapshot
 from domains.payroll.historical_calculation import historical_service_salary
 from domains.government_subsidy.pricing import subsidy_claim_amount
-from domains.client_finance.subsidy_coverage import normalize_subsidy_policy_identity
+from domains.client_finance.subsidy_coverage import HistoricalAggregateVolume, normalize_subsidy_policy_identity
 from shared_kernel.fingerprints import fingerprint_payload
 from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.money import MoneyNTD
@@ -307,9 +307,10 @@ def _base_pricing_impact(terms: CasePricingTerms, facts: CasePricingFacts, *,
     if facts.historical_service_hours is not None:
         hours = facts.historical_service_hours
         covered, excess = terms.split_hours(hours)
-        staff_covered, staff_excess = price_hours(((hours, False),),
+        staff_covered, staff_excess = price_volume(
+            HistoricalAggregateVolume(hours),
             TieredPayrollRate(terms.payroll.covered, terms.payroll.excess, terms.subsidy_hours, terms.rule.value == "social", terms.daily_subsidy_hours),
-            apply_daily_cap=False)
+        )
         if facts.historical_people and all(person.hours is not None for person in facts.historical_people):
             consumed = Decimal(0)
             staff_covered = staff_excess = 0
@@ -326,8 +327,11 @@ def _base_pricing_impact(terms: CasePricingTerms, facts: CasePricingFacts, *,
                     covered_amount = legacy_historical_service_salary(person, covered_hours)
                     excess_amount = legacy_historical_service_salary(person, person.hours - covered_hours)
                 else:
-                    covered_amount, excess_amount = price_hours(((person.hours, False),),
-                        TieredPayrollRate(terms.payroll.covered, terms.payroll.excess, terms.subsidy_hours, terms.rule.value == "social", terms.daily_subsidy_hours), consumed, apply_daily_cap=False)
+                    covered_amount, excess_amount = price_volume(
+                        HistoricalAggregateVolume(person.hours),
+                        TieredPayrollRate(terms.payroll.covered, terms.payroll.excess, terms.subsidy_hours, terms.rule.value == "social", terms.daily_subsidy_hours),
+                        consumed,
+                    )
                 staff_covered += covered_amount
                 staff_excess += excess_amount
                 consumed += person.hours
@@ -337,7 +341,7 @@ def _base_pricing_impact(terms: CasePricingTerms, facts: CasePricingFacts, *,
             staff_covered = staff_excess = staff_total = None
         return PricingImpact(covered, excess, 0 if full_subsidy else terms.client_charge(hours, apply_daily_cap=False) + facts.floor_fee,
             staff_covered, staff_excess, staff_total,
-            calculate_case_total_amount(terms, ((hours, False),), facts.floor_fee, apply_daily_cap=False) if full_subsidy else
+            terms.calculate_total_for_volume(HistoricalAggregateVolume(hours), facts.floor_fee) if full_subsidy else
             subsidy_claim_amount(hours, terms.subsidy_hours, terms.payroll.covered), terms.subsidy_return(hours))
     service_hours = tuple((day.hours, day.double_pay) for day in sorted(facts.days, key=lambda item: item.occurred_on))
     total_hours = sum((hours for hours, _ in service_hours), Decimal(0))
@@ -381,7 +385,9 @@ def case_total_amount(facts: CasePricingFacts) -> int | None:
     if facts.frozen_case_total is not None:
         return facts.frozen_case_total
     if facts.historical_service_hours is not None:
-        return calculate_case_total_amount(facts.terms, ((facts.historical_service_hours, False),), facts.floor_fee)
+        return facts.terms.calculate_total_for_volume(
+            HistoricalAggregateVolume(facts.historical_service_hours), facts.floor_fee,
+        )
     return calculate_case_total_amount(facts.terms,
         tuple((day.hours, day.double_pay) for day in sorted(facts.days, key=lambda item: item.occurred_on)), facts.floor_fee
     ) + _holiday_premium(facts.terms, facts)

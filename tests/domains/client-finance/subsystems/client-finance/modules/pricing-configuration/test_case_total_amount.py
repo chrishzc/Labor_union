@@ -8,8 +8,14 @@ from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates,
 
 @pytest.mark.parametrize("rule", [IdentityRule.CITIZEN, IdentityRule.SOCIAL])
 def test_full_case_charge_prices_subsidized_hours_with_holiday_multiplier(rule):
-    terms = CasePricingTerms("測試", rule, Decimal(40), HourlyRates(300, 350), HourlyRates(400, 450))
-    assert calculate_case_total_amount(terms, ((Decimal(30), False), (Decimal(20), True)), 1000) == 23000
+    identity = "一般市民" if rule is IdentityRule.CITIZEN else "補助市民"
+    terms = CasePricingTerms(
+        identity, rule, Decimal(40), HourlyRates(300, 350), HourlyRates(400, 450),
+        daily_subsidy_hours=Decimal(24),
+    )
+    assert calculate_case_total_amount(
+        terms, ((Decimal(30), False), (Decimal(20), True)), 1000, apply_daily_cap=False,
+    ) == 23000
     # Historical unequal salary rates must never replace the service price.
     assert calculate_case_total_amount(terms, ((Decimal('8.5'), False),), 500) == 3050
 

@@ -390,4 +390,50 @@ describe('Client registry case pricing section', () => {
     fireEvent.click(screen.getByRole('button', { name: '重新讀取本案參數' }));
     expect(accountingPricingClient.queryCase).toHaveBeenCalledTimes(1);
   });
+
+  it('saves a future effective-date daily_subsidy_hours policy and reads it back in history without affecting old cases', async () => {
+    let catalog: PricingCatalog = {
+      revision: 1,
+      versions: [{
+        revision: 1,
+        actor: 'synthetic-admin',
+        reason: '初始版本',
+        policy: {
+          effective_on: '2026-01-01',
+          identities: [
+            { identity_name: '一般市民', rule: 'citizen', subsidy_hours: 40, daily_subsidy_hours: 4, client: { covered: 300, excess: 400 }, payroll: { covered: 300, excess: 400 } },
+            { identity_name: '補助市民', rule: 'social', subsidy_hours: 120, daily_subsidy_hours: 8, client: { covered: 350, excess: 400 }, payroll: { covered: 350, excess: 400 } },
+            { identity_name: '非市民', rule: 'non_citizen', subsidy_hours: 0, daily_subsidy_hours: 0, client: { covered: 0, excess: 320 }, payroll: { covered: 0, excess: 320 } },
+          ],
+          twins_client: { covered: 450, excess: 450 },
+          twins_payroll: { covered: 450, excess: 450 },
+        },
+      }],
+    };
+    vi.mocked(accountingPricingClient.catalog).mockImplementation(async () => structuredClone(catalog));
+    vi.mocked(accountingPricingClient.savePolicy).mockImplementation(async (policy, revision, reason) => {
+      catalog = {
+        revision: revision + 1,
+        versions: [{ revision: revision + 1, policy, actor: 'synthetic-admin', reason }, ...catalog.versions],
+      };
+      return { revision: revision + 1 };
+    });
+
+    render(<UnsavedChangesProvider><AccountingParametersPage /></UnsavedChangesProvider>);
+    const citizenDailyInput = await screen.findByLabelText('一般市民 每日最高補助時數上限');
+    expect(citizenDailyInput).toHaveValue(4);
+    expect(screen.getByLabelText('非市民 每日最高補助時數上限')).toBeDisabled();
+    expect(screen.getByLabelText('非市民 每日最高補助時數上限')).toHaveValue(0);
+
+    fireEvent.change(screen.getByLabelText('生效日期'), { target: { value: '2099-12-31' } });
+    fireEvent.change(citizenDailyInput, { target: { value: '6' } });
+    fireEvent.click(screen.getByRole('button', { name: '儲存新版本' }));
+    await screen.findByText('版本 2 已儲存；依生效日期套用新案件。');
+
+    fireEvent.click(screen.getByRole('tab', { name: '版本紀錄' }));
+    fireEvent.click(screen.getByRole('button', { name: '版本 2' }));
+    expect(screen.getByLabelText('一般市民 每日最高補助時數上限')).toHaveValue(6);
+    fireEvent.click(screen.getByRole('button', { name: '版本 1' }));
+    expect(screen.getByLabelText('一般市民 每日最高補助時數上限')).toHaveValue(4);
+  });
 });

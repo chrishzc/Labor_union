@@ -8,6 +8,11 @@ from decimal import Decimal
 from enum import StrEnum
 
 from domains.client_finance.subsidy_coverage import (
+    AgreedVolume,
+    DailyScheduleVolume,
+    HistoricalAggregateVolume,
+    ServiceVolumeBasis,
+    allocate_subsidy_hours,
     default_daily_subsidy_hour_cap,
     is_full_subsidy_case,
     normalize_subsidy_policy_identity,
@@ -99,14 +104,18 @@ class CasePricingTerms:
         return is_full_subsidy_case(self.identity_name, total_hours, self.subsidy_hours)
 
     def client_charge(self, hours: Decimal, consumed: Decimal = Decimal(0), *, apply_daily_cap: bool = True) -> int:
-        remaining = max(Decimal(0), self.subsidy_hours - consumed)
-        daily_cap = (
-            self.daily_subsidy_hours
-            if apply_daily_cap and self.daily_subsidy_hours is not None
-            else self.subsidy_hours
+        volume: ServiceVolumeBasis = (
+            DailyScheduleVolume(((Decimal(str(hours)), False),))
+            if apply_daily_cap
+            else HistoricalAggregateVolume(Decimal(str(hours)))
         )
-        covered = min(Decimal(str(hours)), daily_cap, remaining)
-        excess = Decimal(str(hours)) - covered
+        allocation = allocate_subsidy_hours(
+            volume,
+            subsidy_limit=self.subsidy_hours,
+            daily_subsidy_limit=self.daily_subsidy_hours,
+            consumed=consumed,
+        )
+        covered, excess = allocation.covered_hours, allocation.excess_hours
         amount = excess * self.client.excess
         if self.rule is not IdentityRule.SOCIAL:
             amount += covered * self.client.covered
@@ -119,12 +128,36 @@ class CasePricingTerms:
         service_days: int | None = None,
         daily_hours: Decimal | None = None,
     ) -> int:
-        if service_days is not None and daily_hours is not None:
-            daily_cap = self.daily_subsidy_hours if self.daily_subsidy_hours is not None else daily_hours
-            covered = min(self.subsidy_hours, Decimal(service_days) * min(Decimal(str(daily_hours)), daily_cap))
-        else:
-            covered, _ = self.split_hours(total_hours)
-        return whole_ntd(covered * self.client.covered) if self.rule is IdentityRule.CITIZEN else 0
+        volume: ServiceVolumeBasis = (
+            AgreedVolume(service_days, Decimal(str(daily_hours)))
+            if service_days is not None and daily_hours is not None
+            else HistoricalAggregateVolume(Decimal(str(total_hours)))
+        )
+        allocation = allocate_subsidy_hours(
+            volume,
+            subsidy_limit=self.subsidy_hours,
+            daily_subsidy_limit=self.daily_subsidy_hours,
+        )
+        return whole_ntd(allocation.covered_hours * self.client.covered) if self.rule is IdentityRule.CITIZEN else 0
+
+    def calculate_total_for_volume(self, volume: ServiceVolumeBasis, floor_fee: int) -> int:
+        """Compute full service charge plus floor fee from canonical volume basis."""
+        if type(floor_fee) is not int or floor_fee < 0:
+            raise ValueError("pricing_floor_fee_invalid")
+        allocation = allocate_subsidy_hours(
+            volume,
+            subsidy_limit=self.subsidy_hours,
+            daily_subsidy_limit=self.daily_subsidy_hours,
+        )
+        amount = Decimal(floor_fee) + sum(
+            (
+                (seg.covered_hours * self.client.covered + seg.excess_hours * self.client.excess)
+                * (2 if seg.double_pay else 1)
+                for seg in allocation.segments
+            ),
+            Decimal(0),
+        )
+        return whole_ntd(amount)
 
 @dataclass(frozen=True, slots=True)
 class PricingPolicy:
@@ -203,20 +236,19 @@ def calculate_case_total_amount(
     """
     if type(floor_fee) is not int or floor_fee < 0:
         raise ValueError("pricing_floor_fee_invalid")
-    consumed = Decimal(0)
-    amount = Decimal(floor_fee)
-    daily_cap = (
-        terms.daily_subsidy_hours
-        if apply_daily_cap and terms.daily_subsidy_hours is not None
-        else terms.subsidy_hours
+    allocation = allocate_subsidy_hours(
+        DailyScheduleVolume(service_hours),
+        subsidy_limit=terms.subsidy_hours,
+        daily_subsidy_limit=terms.daily_subsidy_hours if apply_daily_cap else None,
     )
-    for hours, double_pay in service_hours:
-        hours = Decimal(str(hours))
-        if not hours.is_finite() or hours < 0:
-            raise ValueError("pricing_service_hours_invalid")
-        covered = min(hours, daily_cap, max(Decimal(0), terms.subsidy_hours - consumed))
-        amount += (covered * terms.client.covered + (hours - covered) * terms.client.excess) * (2 if double_pay else 1)
-        consumed += covered
+    amount = Decimal(floor_fee) + sum(
+        (
+            (seg.covered_hours * terms.client.covered + seg.excess_hours * terms.client.excess)
+            * (2 if seg.double_pay else 1)
+            for seg in allocation.segments
+        ),
+        Decimal(0),
+    )
     return whole_ntd(amount)
 
 
