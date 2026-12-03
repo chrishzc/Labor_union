@@ -160,7 +160,7 @@ def save_historical_accounting_contract(key, envelope):
 
 @pytest.mark.parametrize('identity,hours,cap,eligibility', [
     ('補助市民', 80, 120, True), ('原住民', 80, 80, True),
-    ('補助市民', 128, 120, False), ('補助市民', 80, None, None),
+    ('補助市民', 128, 120, False), ('補助市民', 80, None, True),
     ('一般市民', 80, 120, False),
 ])
 def test_historical_accounting_query_http_reads_real_eligibility_without_writing(database, identity, hours, cap, eligibility):
@@ -192,6 +192,9 @@ def test_historical_accounting_query_http_reads_real_eligibility_without_writing
         terms = query_case_payment_terms(connection, case_no)
         assert terms.full_subsidy_eligibility is eligibility
         assert terms.historical_stages and not terms.zero_stages
+        if eligibility is True and cap is not None:
+            assert terms.funding is not None
+            assert terms.funding.total_ntd == 28000
         app = FastAPI()
         app.include_router(accounting_router)
         app.dependency_overrides[require_admin] = lambda: object()
@@ -202,14 +205,17 @@ def test_historical_accounting_query_http_reads_real_eligibility_without_writing
         data = response.json()['data']
         assert data['historical_stages'] is True
         assert data['full_subsidy_eligibility'] is eligibility
-        assert data['full_subsidy'] is (eligibility is True)
+        expected_full_subsidy = eligibility is True and cap is not None
+        assert data['full_subsidy'] is expected_full_subsidy
         assert data['client_items'] == [] and data['zero_stages'] == []
         assert data['staff_items'] == [] and data['staff_receivable_ntd'] is None
-        assert data['customer_amount_ntd'] == (0 if eligibility is True else None)
+        assert data['customer_amount_ntd'] == (0 if expected_full_subsidy else None)
         assert data['receivable_ntd'] is None and data['payable_ntd'] is None
         if cap is None:
-            assert 'historical_subsidy_limit_missing' in data['accounting_pending_reasons']
-        if eligibility is True:
+            # A legacy cap proves eligibility, but never invents an original rate.
+            assert 'historical_total_amount_missing' in data['accounting_pending_reasons']
+            assert 'historical_subsidy_limit_missing' not in data['accounting_pending_reasons']
+        if expected_full_subsidy:
             save_historical_accounting_contract('main_case' if identity == '補助市民' else 'exact_cap', response.json())
         assert snapshot() == before
     finally:
