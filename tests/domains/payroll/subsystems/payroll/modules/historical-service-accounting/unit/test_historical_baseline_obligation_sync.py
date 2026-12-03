@@ -732,7 +732,7 @@ def test_multi_caregiver_sync_allocates_prorated_floor_fee_without_a_probe_rate(
     )
     replay = synchronize_historical_payroll(
         ReadOnlyConnection(order, None, (caregiver_a, caregiver_b), (paid_a, dated_b), ()),
-        "CASE-MULTI-FLOOR",
+        "CASE-MULTI-FLOOR", dry_run=True,
     )
     assert observed_totals == [30600]
     assert replay["action"] == "skipped"
