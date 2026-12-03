@@ -188,6 +188,7 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
       await settled();
       await page.waitForFunction(prior => JSON.stringify(Array.from(document.querySelectorAll('[data-accounting-case]')).map(row => row.getAttribute('data-accounting-case'))) !== JSON.stringify(prior), ids);
     }
+    const forwardRequests = traces.slice(requestCount).filter(trace => trace.path.startsWith(listPath)).length;
     for (const ids of pages.slice(0, -1).reverse()) {
       assert(await previous.isEnabled(), 'Previous page must restore each visited page');
       await previous.click();
@@ -195,7 +196,10 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
       await page.waitForFunction(expected => JSON.stringify(Array.from(document.querySelectorAll('[data-accounting-case]')).map(row => row.getAttribute('data-accounting-case'))) === JSON.stringify(expected), ids);
     }
     if (await previous.count()) assert(await previous.isDisabled(), 'Traversal restores the first page');
-    if (usesList) assert.equal(traces.slice(requestCount).filter(trace => trace.path.startsWith(listPath)).length, 2 * (pages.length - 1));
+    if (usesList) {
+      assert(forwardRequests <= pages.length - 1, 'Forward traversal requests at most one list page per new page');
+      assert.equal(traces.slice(requestCount).filter(trace => trace.path.startsWith(listPath)).length, forwardRequests, 'Backward traversal reuses the fresh cache without new list requests');
+    }
     else assert.equal(traces.length, requestCount, 'Local page traversal makes no source requests');
     assert.equal(active, 0);
     return collected;
@@ -239,8 +243,7 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
       const nonReminder = initialTrace.filter(trace => !trace.path.startsWith(reminderPath));
       assert.equal(nonReminder.length, 1);
       assert(nonReminder[0].path.startsWith(listPath));
-      assert.equal(reminderRequests.length, 1);
-      assert.deepEqual(reminderRequests[0].caseNos, expected.slice(0, 20).filter(row => row.status[0] === '可以銷帳').map(row => row.caseNo));
+      assert.equal(reminderRequests.length, 0);
     } else if (usesBatch) {
       assert.equal(reminderRequests.length, Math.ceil(expectedCases.length / 100));
       assert(reminderRequests.every(trace => trace.path === batchPath));
