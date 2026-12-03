@@ -9,6 +9,8 @@ from typing import Any
 from pymysql.err import IntegrityError
 
 from domains.orders.auto_completion import AutoCompletionCandidate
+from infrastructure.mysql.background_job_repository import BackgroundJobRepository
+from shared_kernel.durable_job_queue import DurableJobCommand
 from shared_kernel.errors import ErrorCategory, TypedError
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.identities import IdempotencyKey
@@ -139,6 +141,9 @@ class MySqlOrderAutoCompletionRepository:
             )
             if cursor.rowcount != 1:
                 raise AutoCompletionRepositoryConflictError("order_version_conflict")
+
+    def enqueue_auto_completion(self, command: DurableJobCommand) -> None:
+        BackgroundJobRepository(self._connection).enqueue_canonical_command(command)
 
     def has_failed_auto_completion_job(self, case_no: str, lifecycle_version: int, completion_instant: Any, completion_kind: str) -> bool:
         from subsystems.orders.auto_completion_job_dispatch import DueOrderAutoCompletion, build_auto_completion_job_command

@@ -3,7 +3,7 @@ File: test_order_auto_completion_workflow.py
 Description: 驗證 canonical Orders 服務完成 Preview、Apply、冪等與 typed blocker。
 """
 
-from datetime import date, datetime
+from datetime import date, datetime, tzinfo
 from types import SimpleNamespace
 
 import pytest
@@ -21,10 +21,12 @@ from infrastructure.mysql.accounting_workspace_repository import MySqlAccounting
 from infrastructure.mysql.order_auto_completion_repository import (
     MySqlOrderAutoCompletionRepository,
 )
+from shared_kernel.durable_job_queue import DurableJobCommand
 from shared_kernel.errors import ErrorCategory
 from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
 from shared_kernel.money import MoneyNTD
+from subsystems.orders import auto_completion_workflow
 from subsystems.orders.auto_completion_workflow import (
     AutoCompleteOrderService,
     AutoCompletionApplyRequest,
@@ -58,6 +60,9 @@ class _Repository:
     def append_outbox(self, *_): self.writes.append("outbox")
     def save_receipt(self, receipt): self.writes.append("receipt"); self.receipt = type("Stored", (), {"command_fingerprint": receipt.command_fingerprint, "receipt": receipt})()
     def has_failed_auto_completion_job(self, *_): return self.failed_job
+    def enqueue_auto_completion(self, command: DurableJobCommand) -> None:
+        self.writes.append(command)
+
     def update_actual_end_date(self, case_no, expected_version, actual_end_date):
         self.writes.append(("actual_end_date", case_no, expected_version, actual_end_date))
         self.facts["authoritative_facts"]["actual_end_date"] = actual_end_date
@@ -112,8 +117,12 @@ def _facts(*, blockers=(), status="服務中", cancellation=False, completion="2
     }
 
 
-def _sync_facts(*, status="服務中", actual_end="2026-12-04", official=("2026-11-25", "2026-11-26")):
-    facts = _facts(status=status)
+def _sync_facts(
+    *, status: str = "服務中", actual_end: str | None = "2026-12-04",
+    official: tuple[str, ...] = ("2026-11-25", "2026-11-26"),
+    completion: str = "2026-11-26T17:00:00+08:00", blockers: tuple[str, ...] = (),
+):
+    facts = _facts(status=status, completion=completion, blockers=blockers)
     facts["authoritative_facts"]["actual_end_date"] = actual_end
     facts["authoritative_facts"]["official_service_dates"] = official
     if not official:
@@ -128,7 +137,18 @@ def _sync_request(service, case_no="G05-CASE"):
     return status, CompletionDateSyncRequest(case_no, ExpectedVersion(status.expected_order_version), PreviewFingerprint(status.completion_date_sync_fingerprint or "0" * 64), ActorContext("sync-test"), CorrelationId("sync"))
 
 
-def test_completion_date_sync_updates_only_actual_end_date():
+@pytest.fixture
+def sync_clock_at_completion(monkeypatch: pytest.MonkeyPatch) -> None:
+    class SyncClock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            return datetime.fromisoformat("2026-11-26T17:00:00+08:00").astimezone(tz)
+
+    monkeypatch.setattr(auto_completion_workflow, "datetime", SyncClock)
+
+
+@pytest.mark.usefixtures("sync_clock_at_completion")
+def test_completion_date_sync_enqueues_due_completion_at_the_updated_version() -> None:
     repository = _Repository(_sync_facts())
     service = AutoCompleteOrderService(repository, _UnitOfWork)
     status, request = _sync_request(service)
@@ -137,20 +157,41 @@ def test_completion_date_sync_updates_only_actual_end_date():
     assert status.formal_last_service_date == "2026-11-26"
     receipt = service.sync_completion_date(request)
     assert receipt.changed is True
+    assert receipt.order_version == 4
     assert receipt.actual_end_date == "2026-11-26"
-    assert repository.writes == [("actual_end_date", "G05-CASE", 3, "2026-11-26")]
+    date_update, command = repository.writes
+    assert date_update == ("actual_end_date", "G05-CASE", 3, "2026-11-26")
+    assert isinstance(command, DurableJobCommand)
+    assert command.command_type == "orders_auto_completion_apply"
+    assert command.payload["case_no"] == "G05-CASE"
+    assert command.payload["expected_order_version"] == 4
+    assert command.payload["evaluation_at"] == "2026-11-26T17:00:00+08:00"
+
+    replay = service.sync_completion_date(request)
+    assert replay.changed is False
+    assert replay.order_version == 4
+    assert repository.writes == [date_update, command]
 
 
-def test_completion_date_sync_resend_after_sync_writes_nothing():
-    repository = _Repository(_sync_facts())
+@pytest.mark.usefixtures("sync_clock_at_completion")
+@pytest.mark.parametrize(
+    ("completion", "blockers"),
+    [
+        pytest.param("2026-11-26T17:00:00.000001+08:00", (), id="future"),
+        pytest.param("2026-11-26T17:00:00+08:00", ("auto_complete.human_hold_active",), id="blocked"),
+    ],
+)
+def test_completion_date_sync_updates_only_actual_end_date_when_not_eligible(
+    completion: str, blockers: tuple[str, ...],
+) -> None:
+    repository = _Repository(_sync_facts(completion=completion, blockers=blockers))
     service = AutoCompleteOrderService(repository, _UnitOfWork)
     _, request = _sync_request(service)
-    service.sync_completion_date(request)
-    status, request = _sync_request(service)
-    assert status.completion_date_sync_available is False
     receipt = service.sync_completion_date(request)
-    assert receipt.changed is False
-    assert len(repository.writes) == 1
+    assert receipt.changed is True
+    assert receipt.order_version == 4
+    assert receipt.actual_end_date == "2026-11-26"
+    assert repository.writes == [("actual_end_date", "G05-CASE", 3, "2026-11-26")]
 
 
 @pytest.mark.parametrize("facts", [
@@ -394,6 +435,15 @@ def test_non_service_or_cancelled_order_is_domain_blocked_without_writes(facts):
     with pytest.raises(AutoCompletionWorkflowError) as error:
         AutoCompleteOrderService(repository, _UnitOfWork).apply(_request())
     assert error.value.error.category is ErrorCategory.DOMAIN_BLOCKED
+    assert repository.writes == []
+
+
+def test_normal_apply_blocks_historical_in_service_order_without_writes() -> None:
+    repository = _Repository(_facts(status=OrderLifecycleStatus.HISTORICAL_IN_SERVICE.value))
+    with pytest.raises(AutoCompletionWorkflowError) as error:
+        AutoCompleteOrderService(repository, _UnitOfWork).apply(_request())
+    assert error.value.error.category is ErrorCategory.DOMAIN_BLOCKED
+    assert error.value.error.domain_blockers == ("auto_complete.order_not_in_service",)
     assert repository.writes == []
 
 

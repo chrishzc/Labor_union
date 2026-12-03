@@ -13,6 +13,7 @@ from domains.orders.auto_completion import (
     build_auto_completion_candidate,
 )
 from shared_kernel.errors import ErrorCategory, TypedError
+from shared_kernel.durable_job_queue import DurableJobCommand
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.identities import (
     ActorContext,
@@ -23,6 +24,10 @@ from shared_kernel.identities import (
 from shared_kernel.ports import UnitOfWork
 from shared_kernel.validation import require_canonical_text
 from shared_kernel.clock import TAIPEI_TIME_ZONE
+from subsystems.orders.auto_completion_job_dispatch import (
+    DueOrderAutoCompletion,
+    build_auto_completion_job_command,
+)
 from subsystems.orders.lifecycle_authoritative_facts import (
     validate_order_lifecycle_facts,
 )
@@ -146,6 +151,7 @@ class AutoCompletionWorkflowRepository(Protocol):
     def append_outbox(self, request: AutoCompletionApplyRequest, candidate: AutoCompletionCandidate, lifecycle_event_id: int) -> None: ...
     def save_receipt(self, receipt: AutoCompletionReceipt) -> None: ...
     def update_actual_end_date(self, case_no: str, expected_order_version: int, actual_end_date: str) -> None: ...
+    def enqueue_auto_completion(self, command: DurableJobCommand) -> None: ...
     def has_failed_auto_completion_job(self, case_no: str, lifecycle_version: int, completion_instant: datetime, completion_kind: Literal['normal', 'historical']) -> bool: ...
 
 
@@ -217,7 +223,7 @@ class AutoCompleteOrderService:
             raise _error(request, ErrorCategory.DOMAIN_BLOCKED, 'auto_completion_authoritative_facts_invalid', '服務完成資料尚未齊備或不一致。', ('auto_complete.authoritative_facts_invalid',)) from error
 
     def sync_completion_date(self, request: CompletionDateSyncRequest) -> CompletionDateSyncReceipt:
-        """Sync only Orders.actual_end_date to the formal schedule's last day."""
+        """Sync the formal last service date and queue completion when due."""
         preview_request = AutoCompletionPreviewRequest(
             request.case_no, datetime.now(TAIPEI_TIME_ZONE), request.correlation_id,
         )
@@ -233,8 +239,26 @@ class AutoCompleteOrderService:
                 if version != request.expected_order_version.value or sync['completion_date_sync_fingerprint'] != request.preview_fingerprint.value:
                     raise _error(request, ErrorCategory.CONFLICT, 'order_version_conflict', '訂單資料已更新，請重新預覽。')
                 self._repository.update_actual_end_date(request.case_no, version, sync['formal_last_service_date'])
+                updated = self._repository.load_preview_facts(preview_request)
+                order = updated['locked_order']
+                updated_version = int(order['lifecycle_version'])
+                facts = validate_order_lifecycle_facts(
+                    order['status'], 'evaluation_time_reached', updated['authoritative_facts'],
+                ).validated_facts
+                completion_instant = facts.completion_instant
+                if (
+                    order['status'] == '服務中'
+                    and facts.completion_facts_consistent
+                    and not facts.cancellation
+                    and not facts.transition_blockers['auto_complete']
+                    and completion_instant is not None
+                    and preview_request.evaluation_at >= completion_instant
+                ):
+                    self._repository.enqueue_auto_completion(build_auto_completion_job_command(
+                        DueOrderAutoCompletion(request.case_no, updated_version, completion_instant),
+                    ))
                 unit_of_work.commit()
-                return CompletionDateSyncReceipt(request.case_no, version + 1, sync['current_actual_end_date'], sync['formal_last_service_date'], True)
+                return CompletionDateSyncReceipt(request.case_no, updated_version, sync['current_actual_end_date'], sync['formal_last_service_date'], True)
         except AutoCompletionWorkflowError:
             raise
         except AutoCompletionRepositoryNotFoundError as error:

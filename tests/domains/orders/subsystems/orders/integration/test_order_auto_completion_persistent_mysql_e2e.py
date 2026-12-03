@@ -4,9 +4,14 @@ from __future__ import annotations
 
 from datetime import date, datetime
 import os
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import pytest
+
+if TYPE_CHECKING:
+    from shared_kernel.durable_job_queue import DurableJobCommand
+    from subsystems.orders.auto_completion_workflow import AutoCompleteOrderService, CompletionDateSyncRequest
 
 
 DATABASE = os.getenv("LABOR_UNION_TEST_MYSQL_DATABASE")
@@ -35,6 +40,103 @@ def test_auto_completion_enforces_time_and_version_then_replays_the_receipt():
         assert _snapshot(connection, case_no) == after
     finally:
         connection.close()
+
+
+def test_sync_completion_date_persists_the_scheduler_job_and_worker_completes_it() -> None:
+    from api.dependencies.durable_job_handlers import default_job_handlers
+    from infrastructure.mysql.background_job_repository import BackgroundJobRepository
+    from infrastructure.mysql.mysql_adapter import get_connection
+    from infrastructure.mysql.order_auto_completion_job_repository import MySqlDueOrderAutoCompletionRepository
+    from subsystems.jobs.command_application import DurableJobCommandApplication
+    from subsystems.jobs.durable_job_worker import DurableJobWorker
+    from subsystems.orders.auto_completion_job_dispatch import build_auto_completion_job_command
+
+    case_no = f"OAC-{uuid4().hex[:16]}"
+    _seed_in_service_completion_roots(case_no, actual_end_date=date(2026, 8, 5))
+    service, connection = _service()
+    try:
+        request = _sync_request(service, case_no)
+        receipt = service.sync_completion_date(request)
+        assert receipt.changed is True
+        assert receipt.order_version == 1
+        assert receipt.actual_end_date == "2026-08-04"
+        retry = service.sync_completion_date(request)
+        assert retry.changed is False
+        assert retry.order_version == receipt.order_version
+    finally:
+        connection.close()
+
+    worker_connection = get_connection()
+    try:
+        with worker_connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT status, lifecycle_version, actual_end_date FROM orders WHERE case_no=%s", (case_no,),
+            )
+            assert cursor.fetchone() == {
+                "status": "服務中", "lifecycle_version": 1, "actual_end_date": date(2026, 8, 4),
+            }
+        assert _snapshot(worker_connection, case_no) == (0, 0, 0, 0)
+
+        due_at = "2026-08-04T17:00:00+08:00"
+        reader = MySqlDueOrderAutoCompletionRepository(worker_connection)
+        due = _discovered_case(reader, case_no, due_at)
+        assert due is not None
+        scheduler_command = build_auto_completion_job_command(due)
+        repository = BackgroundJobRepository(worker_connection)
+        stored = repository.read_canonical_command_by_identity(scheduler_command.command_identity)
+        assert stored is not None
+        assert stored.command_type == "orders_auto_completion_apply"
+        assert stored.payload["case_no"] == case_no
+        assert stored.payload["expected_order_version"] == 1
+        assert stored.payload["evaluation_at"] == due_at
+        enqueuer = DurableJobCommandApplication(repository, worker_connection)
+        replay = enqueuer.enqueue(scheduler_command)
+        assert replay.replayed and replay.job_id == stored.job_id
+
+        worker = DurableJobWorker(repository, worker_connection, default_job_handlers(), "sync-completion-date")
+        assert worker.recover_and_run_once() is True
+        job = repository.get_job(stored.job_id)
+        assert job is not None and job.status == "succeeded"
+        _assert_completed(worker_connection, case_no, expected_order_version=2)
+    finally:
+        worker_connection.close()
+
+
+def test_sync_completion_date_rolls_back_date_and_job_when_enqueue_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from infrastructure.mysql.background_job_repository import BackgroundJobRepository
+    from infrastructure.mysql.mysql_adapter import get_connection
+
+    case_no = f"OAC-{uuid4().hex[:16]}"
+    unsynced_end_date = date(2026, 8, 5)
+    _seed_in_service_completion_roots(case_no, actual_end_date=unsynced_end_date)
+    enqueue = BackgroundJobRepository.enqueue_canonical_command
+    command_identities: list[str] = []
+
+    def enqueue_then_fail(repository: BackgroundJobRepository, command: DurableJobCommand) -> str:
+        enqueue(repository, command)
+        command_identities.append(command.command_identity)
+        raise RuntimeError("injected queue failure after insert")
+
+    monkeypatch.setattr(BackgroundJobRepository, "enqueue_canonical_command", enqueue_then_fail)
+    service, connection = _service()
+    try:
+        request = _sync_request(service, case_no)
+        with pytest.raises(RuntimeError, match="injected queue failure after insert"):
+            service.sync_completion_date(request)
+    finally:
+        connection.close()
+
+    observation = get_connection()
+    try:
+        with observation.cursor() as cursor:
+            cursor.execute("SELECT lifecycle_version, actual_end_date FROM orders WHERE case_no=%s", (case_no,))
+            assert cursor.fetchone() == {"lifecycle_version": 0, "actual_end_date": unsynced_end_date}
+        identity, = command_identities
+        assert BackgroundJobRepository(observation).read_canonical_command_by_identity(identity) is None
+    finally:
+        observation.close()
 
 
 @pytest.mark.parametrize(("floor_fee", "expected_ntd"), [(0, 2400), (300, 2700)])
@@ -552,6 +654,24 @@ def _request(case_no: str, expected_version: int, suffix: str, evaluation_at: st
     )
 
 
+def _sync_request(service: AutoCompleteOrderService, case_no: str) -> CompletionDateSyncRequest:
+    from shared_kernel.fingerprints import PreviewFingerprint
+    from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion
+    from subsystems.orders.auto_completion_workflow import AutoCompletionPreviewRequest, CompletionDateSyncRequest
+
+    correlation_id = CorrelationId(f"sync-completion-date:{case_no}")
+    status = service.query(AutoCompletionPreviewRequest(
+        case_no, datetime.fromisoformat("2026-08-06T17:00:00+08:00"), correlation_id,
+    ))
+    assert status.completion_date_sync_available
+    assert status.completion_date_sync_fingerprint is not None
+    return CompletionDateSyncRequest(
+        case_no, ExpectedVersion(status.expected_order_version),
+        PreviewFingerprint(status.completion_date_sync_fingerprint), ActorContext("lu-test-order-auto-completion"),
+        correlation_id,
+    )
+
+
 def _assert_early_completion_has_no_writes(service, case_no: str) -> None:
     from subsystems.orders.auto_completion_workflow import AutoCompletionWorkflowError
 
@@ -570,6 +690,7 @@ def _assert_stale_version_has_no_writes(service, case_no: str) -> None:
 
 def _seed_in_service_completion_roots(
     case_no: str, *, staff_due_date: date | None = date(2026, 8, 15), floor_fee: int = 0,
+    actual_end_date: date = date(2026, 8, 4),
 ) -> None:
     from infrastructure.mysql.mysql_adapter import get_connection
 
@@ -587,8 +708,8 @@ def _seed_in_service_completion_roots(
                 "service_hours_per_day,floor_fee,service_start_time,service_end_time,"
                 "service_end_day_offset,actual_start_date,actual_end_date,staff_payment_due_date) "
                 "VALUES (%s,%s,'服務中',0,'2026-08-01',1,8,%s,'09:00:00','17:00:00',"
-                "0,'2026-08-01','2026-08-04',%s)",
-                (case_no, client_id, floor_fee, staff_due_date),
+                "0,'2026-08-01',%s,%s)",
+                (case_no, client_id, floor_fee, actual_end_date, staff_due_date),
             )
             generation_id = _insert_scheduling_roots(cursor, case_no, staff_id)
             assignment_id = _insert_assignment_root(cursor, case_no, generation_id, staff_id)

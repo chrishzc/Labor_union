@@ -850,8 +850,16 @@ try {
     if (-not (Test-Path -LiteralPath $ProjectRoot -PathType Container)) { throw "Project root does not exist: $ProjectRoot" }
     if (-not (Test-Path -LiteralPath $PythonPath -PathType Leaf)) { throw "Python executable does not exist: $PythonPath" }
 
+    $schedulerEnabled = ($env:APP_ENV -ne 'production') -and [string]::IsNullOrWhiteSpace($env:WINDOWS_REMOTE_ARTIFACT_DIR)
+    $schedulerLabel = "Order Auto-Completion Scheduler"
+    $schedulerModule = "scripts.run_order_auto_completion_scheduler"
     if ($DryRun) {
-        Write-RuntimeEvent -Event "dry_run" -Detail "no child process started"
+        if ($schedulerEnabled) {
+            Write-RuntimeEvent -Event "dry_run" -Label $schedulerLabel -Detail "no child process started. Would run python -m $schedulerModule"
+        }
+        else {
+            Write-RuntimeEvent -Event "dry_run" -Detail "no child process started"
+        }
         exit 0
     }
 
@@ -962,6 +970,9 @@ try {
 
     $monitor = Start-Owned -Label "Runtime Monitor" -FilePath $PythonPath -ArgumentList @("-m", "scripts.run_service_monitor")
     $durable = Start-Owned -Label "Durable Background Worker" -FilePath $PythonPath -ArgumentList @("-m", "scripts.run_durable_job_worker")
+    if ($schedulerEnabled) {
+        $scheduler = Start-Owned -Label $schedulerLabel -FilePath $PythonPath -ArgumentList @("-m", $schedulerModule)
+    }
     $incident = Start-Owned -Label "Incident Maintenance Worker" -FilePath $PythonPath -ArgumentList @("-m", "scripts.run_incident_worker")
     if (Test-EnabledFromDotEnv -Name "KNOWLEDGE_RETRIEVAL_RUNTIME_ENABLED") {
         $knowledge = Start-Owned -Label "Knowledge Retrieval Worker" -FilePath $PythonPath -ArgumentList @("-m", "scripts.run_knowledge_worker")
