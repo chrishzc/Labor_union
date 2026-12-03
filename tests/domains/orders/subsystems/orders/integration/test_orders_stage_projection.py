@@ -13,6 +13,9 @@ import pytest
 
 from api.schemas.orders_core_stage_projection import OrderCoreStageTimelinePageView
 from domains.orders.lifecycle import OrderLifecycleScope, OrderLifecycleStatus
+from infrastructure.mysql.historical_orders_stage_projection_repository import (
+    MySqlHistoricalAwareOrdersStageProjectionRepository,
+)
 from infrastructure.mysql.orders_stage_projection_repository import MySqlOrdersStageProjectionRepository, _PAGE_SQL
 from shared_kernel.clock import FixedBusinessClock, TAIPEI_TIME_ZONE
 from subsystems.orders.core_stage_filter_query import CoreStageProjectionFilterQuery, query_core_stage_page
@@ -153,9 +156,32 @@ class _Repository:
     def __init__(self, rows: tuple[dict[str, object], ...]) -> None:
         self.rows = rows
 
-    def fetch_page(self, *, after_case_no: str | None, page_size: int, lifecycle_scope: OrderLifecycleScope):
+    def fetch_page(
+        self, *, after_case_no: str | None, page_size: int,
+        lifecycle_scope: OrderLifecycleScope,
+        case_nos: tuple[str, ...] | None = None,
+        lifecycle_statuses: frozenset[OrderLifecycleStatus] | None = None,
+    ):
         del after_case_no, page_size, lifecycle_scope
-        return self.rows
+        return tuple(
+            row for row in self.rows
+            if (case_nos is None or row["case_no"] in case_nos)
+            and (lifecycle_statuses is None or row["lifecycle_status"] in lifecycle_statuses)
+        )
+
+
+def test_workbench_excludes_irrelevant_rows_before_the_operational_projection() -> None:
+    service = OrderStageProjectionQueryService(_Repository((
+        _row("CASE-ACTIVE"),
+        {"case_no": "CASE-CANCELLED", "lifecycle_status": OrderLifecycleStatus.CANCELLED.value},
+    )), BUSINESS_CLOCK)
+
+    active = query_core_stage_page(
+        service, CoreStageProjectionFilterQuery(50, workbench_scope="in_progress")
+    )
+    assert tuple(item.case_no for item in active.items) == ("CASE-ACTIVE",)
+    with pytest.raises(OrderStageProjectionContractError, match="row fields are not canonical"):
+        query_core_stage_page(service, CoreStageProjectionFilterQuery(50, workbench_scope="cancelled"))
 
 
 @pytest.mark.parametrize("client_open,staff_open,expected_scope", [
@@ -1061,6 +1087,7 @@ def test_mysql_repository_uses_one_bounded_select_and_never_commits() -> None:
         "訂單完成",
         "歷史訂單－帳務完成",
         51,
+        51,
     )
     assert connection.last_cursor.sql.count("SELECT") >= 1
     assert "staff_schedule" in connection.last_cursor.sql
@@ -1089,6 +1116,44 @@ def test_mysql_repository_uses_one_bounded_select_and_never_commits() -> None:
     assert "FROM case_architecture_bootstrap_events" in connection.last_cursor.sql
     assert "LIMIT %s" in connection.last_cursor.sql
     assert not hasattr(connection, "commit")
+
+
+def test_historical_projection_pages_exact_cases_and_statuses_before_fact_joins() -> None:
+    connection = _Connection()
+    repository = MySqlHistoricalAwareOrdersStageProjectionRepository(connection)
+
+    repository.fetch_page(
+        after_case_no="CASE-001",
+        page_size=2,
+        case_nos=("CASE-002", "CASE-003"),
+        lifecycle_statuses=frozenset({OrderLifecycleStatus.COMPLETED}),
+    )
+
+    sql = connection.last_cursor.sql
+    candidates, facts = sql.split("projection_plans AS", 1)
+    assert "o.case_no IN (%s, %s)" in candidates
+    assert "o.status IN (%s)" in candidates
+    assert "ORDER BY o.case_no\n LIMIT %s" in candidates
+    assert "FROM page_client_obligations GROUP BY case_no" in facts
+    assert "JOIN projection_plans plan ON plan.id = fact.plan_id" in facts
+    assert connection.last_cursor.params == (
+        "CASE-001", "all", "訂單完成", "歷史訂單－帳務完成",
+        "CASE-002", "CASE-003", "訂單完成", 3, 3,
+    )
+
+
+def test_historical_unfinished_applies_its_limit_after_settlement_filters() -> None:
+    connection = _Connection()
+    repository = MySqlHistoricalAwareOrdersStageProjectionRepository(connection)
+
+    repository.fetch_page(after_case_no=None, page_size=2, lifecycle_scope=OrderLifecycleScope.UNFINISHED)
+
+    sql = connection.last_cursor.sql
+    assert sql.count("LIMIT %s") == 1
+    assert sql.index("OR COALESCE(staff_fact.staff_open_count, 0) > 0") < sql.index("LIMIT %s")
+    assert connection.last_cursor.params == (
+        "", "unfinished", "訂單完成", "歷史訂單－帳務完成", "訂單完成", 3,
+    )
 
 
 def test_in_service_without_completion_receipt_marks_completion_pending_not_missing() -> None:

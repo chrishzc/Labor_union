@@ -562,7 +562,7 @@ def test_mysql_registry_exposes_blank_editable_values_for_historical_case_withou
 
 def test_mysql_registry_list_preserves_filters_and_batches_visible_page_dates():
     connection = _SqlConnection([(
-        {"client_id": 7, "case_no": "115000001", "name": "王小明", "phone": "0912345678", "city": "新竹市", "address": "東區中央路1號", "multi_birth_count": "雙胞胎", "service_days": 26, "requires_cooking": True, "planned_start_date": None, "order_status": "洽談中"},
+        {"client_id": 7, "case_no": "115000001", "name": "王小明", "phone": "0912345678", "city": "新竹市", "district": "東區", "address": "東區中央路1號", "multi_birth_count": "雙胞胎", "service_days": 26, "requires_cooking": True, "planned_start_date": None, "order_status": "洽談中"},
         {"client_id": 8, "case_no": "115000002", "name": "林小華", "phone": "0922345678", "city": "新竹市", "address": None, "multi_birth_count": None, "service_days": 20, "requires_cooking": False, "planned_start_date": None, "order_status": "洽談中"},
         {"client_id": 9, "case_no": "115000003", "service_days": 10},
     ), (
@@ -583,7 +583,7 @@ def test_mysql_registry_list_preserves_filters_and_batches_visible_page_dates():
     statement, parameters = connection.cursor_instance.statements[0]
     assert len(connection.cursor_instance.statements) == 4
     assert "AS multi_birth_count" in statement and "o.service_days,o.requires_cooking" in statement
-    assert "c.city,c.address" in statement
+    assert "c.city,c.district,c.address" in statement
     assert "$.multi_birth_count" in statement and "特殊計費:胎數" in statement
     assert "o.status = %s" in statement and "o.requires_cooking = %s" in statement
     assert "ORDER BY o.service_days DESC, o.case_no ASC" in statement
@@ -622,33 +622,67 @@ def test_mysql_registry_list_preserves_filters_and_batches_visible_page_dates():
     ]
 
 
-@pytest.mark.parametrize("city,address,expected", [
-    ("東區", "中央路1號", None),
-    ("東區", None, None),
-    ("北區", "中央路1號", None),
-    ("香山區", "", None),
-    ("竹北市", "中央路1號", None),
-    ("東區", "新竹市中央路1號", None),
-    ("北區", "新竹市東區中央路1號", "東區"),
-    ("東區", "新竹市北區中央路1號", "北區"),
-    ("東區", "新竹市香山區中央路1號", "香山區"),
-    (None, "新竹縣竹北市中央路1號", "竹北市"),
-    ("東區", "苗栗縣竹南鎮中央路1號", "竹南鎮"),
-])
-def test_registry_district_comes_only_from_address(city, address, expected):
-    row = {
-        "client_id": 7, "case_no": "115000001", "name": "合成測試客戶",
-        "city": city, "address": address,
-    }
-    connection = _SqlConnection([(row,), (), (), ()])
-    response = list_client_registry(
-        query=None, multi_birth_count=None, order_status=None, requires_cooking=None,
-        sort_by="case_no", sort_order="asc", limit=25, after=None, offset=0,
-        principal=AdminPrincipal(9, "registry-reader", "Registry Reader", "system_admin"),
-        application=ClientRegistryQueryApplication(MySqlClientRegistryQueryRepository(connection)),
+def test_registry_list_and_filter_use_clients_district_column(monkeypatch):
+    import sqlite3
+    from infrastructure.mysql import client_registry_query_repository as adapter
+    from subsystems.client_profile.registry_filters import RegistryColumnFilter
+
+    sqlite_conn = sqlite3.connect(":memory:")
+    sqlite_conn.row_factory = sqlite3.Row
+    sqlite_conn.create_function("JSON_VALID", 1, lambda value: int(value is not None))
+    sqlite_conn.create_function("JSON_EXTRACT", 2, lambda *_: None)
+    sqlite_conn.create_function("JSON_UNQUOTE", 1, lambda value: value)
+    sqlite_conn.executescript("""
+        CREATE TABLE clients(id INTEGER,name TEXT,phone TEXT,city TEXT,district TEXT,address TEXT,service_type TEXT,identity_status TEXT);
+        CREATE TABLE orders(case_no TEXT,client_id INTEGER,service_days INTEGER,requires_cooking INTEGER,start_date TEXT,status TEXT,staff_payment_due_date TEXT,actual_end_date TEXT,end_date TEXT);
+        CREATE TABLE beclass_records(id INTEGER,bound_case_no TEXT,survey_details TEXT);
+        CREATE TABLE beclass_record_correction_states(beclass_record_id INTEGER,effective_values_json TEXT);
+    """)
+    sqlite_conn.executemany(
+        "INSERT INTO clients VALUES(?,?,?,?,?,?,?,?)",
+        [
+            (1, "市民甲", "0911111111", "新竹市", "東區", "中央路1號", "連續服務", "一般市民"),
+            (2, "非市民乙", "0922222222", "台南市", None, "東區中華東路1號", "連續服務", "非市民"),
+        ],
     )
-    assert response.data.items[0].city == city
-    assert response.data.items[0].district == expected
+    sqlite_conn.executemany(
+        "INSERT INTO orders VALUES(?,?,?,?,?,?,?,?,?)",
+        [
+            ("CASE-CITIZEN", 1, 26, 1, "2026-10-01", "服務中", None, None, None),
+            ("CASE-NONCITIZEN", 2, 26, 1, "2026-10-01", "服務中", None, None, None),
+        ],
+    )
+    monkeypatch.setattr(adapter, "_load_imported_virtual_accounts", lambda _cursor, cases: {c: () for c in cases})
+    monkeypatch.setattr(adapter, "_load_obligation_dates", lambda _cursor, cases: {c: {"client_obligation_dates": [], "staff_obligation_dates": []} for c in cases})
+
+    class _Cursor:
+        def __init__(self, conn):
+            self._conn = conn
+            self._result = None
+        def __enter__(self):
+            return self
+        def __exit__(self, *_):
+            return False
+        def execute(self, statement, parameters):
+            self._result = self._conn.execute(statement.replace("%s", "?"), parameters)
+        def fetchall(self):
+            return tuple(dict(row) for row in self._result.fetchall())
+
+    class _Conn:
+        def cursor(self):
+            return _Cursor(sqlite_conn)
+
+    try:
+        app = ClientRegistryQueryApplication(MySqlClientRegistryQueryRepository(_Conn()))
+        all_rows = app.list(query=None, limit=25, after=None)
+        assert {item.case_no: item.district for item in all_rows.items} == {
+            "CASE-CITIZEN": "東區",
+            "CASE-NONCITIZEN": None,
+        }
+        filtered = app.list(query=None, limit=25, after=None, column_filters=(RegistryColumnFilter("district", "in", ("東區",)),))
+        assert [item.case_no for item in filtered.items] == ["CASE-CITIZEN"]
+    finally:
+        sqlite_conn.close()
 
 
 def test_mysql_registry_list_keeps_null_distinct_from_explicit_cooking_filter():
@@ -1009,7 +1043,7 @@ def test_client_profile_district_derives_on_address_change_and_rejects_non_citiz
     class _FakeRepo:
         def __init__(self, row):
             self.row = dict(row)
-            self.receipt = None
+            self.receipts = {}
 
         def load_profile(self, client_id, *, for_update=False):
             return dict(self.row)
@@ -1020,8 +1054,8 @@ def test_client_profile_district_derives_on_address_change_and_rejects_non_citiz
         def claim_admin_command(self, **_kwargs):
             return None
 
-        def find_admin_receipt(self, _key, *, for_update=False):
-            return self.receipt
+        def find_admin_receipt(self, key, *, for_update=False):
+            return self.receipts.get(key)
 
         def apply_admin_change(self, *, expected_version, requested, **_kwargs):
             self.row.update(requested)
@@ -1029,7 +1063,7 @@ def test_client_profile_district_derives_on_address_change_and_rejects_non_citiz
             return expected_version + 1
 
         def save_admin_receipt(self, *, idempotency_key, command_fingerprint, preview_fingerprint, result, **_kwargs):
-            self.receipt = {
+            self.receipts[idempotency_key] = {
                 "command_fingerprint": command_fingerprint,
                 "preview_fingerprint": preview_fingerprint,
                 "result": result,
@@ -1085,12 +1119,37 @@ def test_client_profile_district_derives_on_address_change_and_rejects_non_citiz
     assert receipt.changed_fields == ("address", "district")
     assert repo.row["district"] == "北區"
 
-    preview_unknown = app.preview_admin("CASE-001", {"address": "台北市信義區市府路1號"}, ExpectedVersion(2))
-    assert preview_unknown.requested["district"] == ""
+    preview_unknown = app.preview_admin("CASE-001", {"address": "中央路1號3樓"}, ExpectedVersion(2))
+    assert preview_unknown.requested == {"address": "中央路1號3樓"}
+    app.apply_admin(
+        "CASE-001",
+        {"address": "中央路1號3樓"},
+        ExpectedVersion(2),
+        ActorContext("admin-1", ("system_admin",)),
+        "補樓層",
+        preview_unknown.preview_fingerprint,
+        IdempotencyKey("k-2"),
+        CorrelationId("c-2"),
+    )
+    assert repo.row["district"] == "北區"
 
-    preview_manual = app.preview_admin("CASE-001", {"district": "香山"}, ExpectedVersion(2))
+    preview_clear = app.preview_admin("CASE-001", {"district": ""}, ExpectedVersion(3))
+    assert preview_clear.requested == {"district": ""}
+    app.apply_admin(
+        "CASE-001",
+        {"district": ""},
+        ExpectedVersion(3),
+        ActorContext("admin-1", ("system_admin",)),
+        "手動清空",
+        preview_clear.preview_fingerprint,
+        IdempotencyKey("k-3"),
+        CorrelationId("c-3"),
+    )
+    assert repo.row["district"] == ""
+
+    preview_manual = app.preview_admin("CASE-001", {"district": "香山"}, ExpectedVersion(4))
     assert preview_manual.requested == {"district": "香山"}
 
     repo.row["identity_status"] = "非市民"
     with pytest.raises(ClientProfileValidationError, match="profile_district_non_citizen_not_allowed"):
-        app.preview_admin("CASE-001", {"district": "東區"}, ExpectedVersion(2))
+        app.preview_admin("CASE-001", {"district": "東區"}, ExpectedVersion(4))

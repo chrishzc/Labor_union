@@ -254,7 +254,7 @@ def _append_subsidy_partition_rows(ws, rows: list[WeeklySubsidyRow], identity_la
             row.service_end.isoformat() if row.service_end else "",
             row.subsidy_hours,
             row.subsidy_days,
-            "",  # 備註留空
+            row.notes or "",
             row.subsidy_amount_ntd,
             row.unit_price_ntd,
             "結案" if row.reconciliation_status == OrderLifecycleStatus.ESTABLISHED_UNSERVED
@@ -328,7 +328,7 @@ def _build_subsidy_sheet(ws, report: WeeklyOperationsReport) -> None:
     # R7: 表頭
     headers = (
         "序號", "  ", " ", "年度接案", "訂單號碼",
-        "起日", "訖日", "補助時數", "補助天數", "備註",
+        "起日", "訖日", "補助時數", "補助天數", "每日服務時數",
         "補助款金額", "單價", "結案/核銷", "年度季度", "區域",
     )
     ws.append(headers)

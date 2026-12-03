@@ -7,6 +7,145 @@ from openpyxl import load_workbook
 import pytest
 
 
+@pytest.mark.parametrize("status,estimate,staff_total,expected", [
+    ("洽談中", None, None, None),
+    ("洽談中", 0, None, 0),
+    ("洽談中", 120, None, 120),
+    ("成立後未服務", None, None, 0),
+    ("成立後未服務", None, 120, 120),
+])
+def test_case_list_total_preserves_unknown_and_formal_zero(
+    monkeypatch: pytest.MonkeyPatch, status: str, estimate: int | None,
+    staff_total: int | None, expected: int | None,
+) -> None:
+    from types import SimpleNamespace
+    from typing import cast
+    from pymysql.connections import Connection
+    from domains.finance_import.statement_archive import CaseArrangement, CaseSubsidyPlan, ReconciledSubsidyEvidence
+    from infrastructure.mysql import case_list_accounting_repository as repository
+    from subsystems.client_finance.case_accounting_query import ClientCasePaymentTerms
+
+    case_no = "synthetic-unknown-total"
+
+    def pricing_total(
+        _connection: Connection, _case_no: str, *, fallback_to_agreed_estimate: bool = False,
+    ) -> int | None:
+        return estimate if fallback_to_agreed_estimate else None
+
+    monkeypatch.setattr(repository, "_query_client_items", lambda *_: ())
+    monkeypatch.setattr(repository, "_query_staff_total", lambda *_: (staff_total, None))
+    monkeypatch.setattr(repository, "_has_client_cash", lambda *_: False)
+    monkeypatch.setattr(repository, "_has_cancellation_settlement", lambda *_: False)
+    monkeypatch.setattr(repository, "query_case_payment_terms", lambda *_: ClientCasePaymentTerms())
+    monkeypatch.setattr(repository, "query_case_subsidy_amount", lambda *_: SimpleNamespace(amount_ntd=None))
+    monkeypatch.setattr(repository, "query_case_pricing_total", pricing_total)
+    monkeypatch.setattr(repository, "_query_evidence", lambda *_: ReconciledSubsidyEvidence())
+    monkeypatch.setattr(repository, "MySqlAccountingWorkspaceState", lambda _: SimpleNamespace(
+        arrangement=lambda _: CaseArrangement(case_no), subsidy_plan=lambda _: CaseSubsidyPlan(case_no),
+    ))
+
+    source = repository.query_case_list_accounting(cast(Connection, object()), case_no, status)
+
+    assert source.accounting.case_total_ntd == expected
+
+
+@pytest.mark.parametrize("confirmation,evidence_ambiguous,expected_complete", [
+    ("none", False, False),
+    ("manual", False, True),
+    ("receipt", False, True),
+    ("receipt", True, False),
+    ("stale_receipt", False, False),
+])
+def test_case_list_producer_requires_current_formal_scheme_for_covered_collection(
+    monkeypatch: pytest.MonkeyPatch, confirmation: str, evidence_ambiguous: bool, expected_complete: bool,
+) -> None:
+    from types import SimpleNamespace
+    from typing import cast
+    from pymysql.connections import Connection
+    from domains.client_finance.reconciliation import PaymentStage
+    from domains.finance_import.statement_archive import CaseArrangement, CaseSubsidyPlan, ReconciledSubsidyEvidence, SubsidyPlanEvent
+    from infrastructure.mysql import case_list_accounting_repository as repository
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientCasePaymentTerms
+
+    case_no = "synthetic-list-case"
+    covered = ClientAccountingItem(
+        "deposit", "receivable", "", "", 200, 100, True, "1", None,
+        payment_stage="deposit", subsidy_covered_ntd=100,
+    )
+    plan = CaseSubsidyPlan(case_no)
+    if confirmation != "none":
+        source = "manual" if confirmation == "manual" else "receipt"
+        plan = CaseSubsidyPlan(case_no, 1, (SubsidyPlanEvent(
+            1, "split", "operator", "2026-12-01", source,
+            receipt_identity="client:2" if confirmation == "stale_receipt" else "client:1",
+        ),))
+    monkeypatch.setattr(repository, "_query_client_items", lambda *_: (covered,))
+    monkeypatch.setattr(repository, "_query_staff_total", lambda *_: (300, "甲、乙"))
+    monkeypatch.setattr(repository, "_has_client_cash", lambda *_: True)
+    monkeypatch.setattr(repository, "query_case_payment_terms", lambda *_: ClientCasePaymentTerms(
+        zero_stages=frozenset({PaymentStage.FIRST, PaymentStage.SECOND}),
+    ))
+    monkeypatch.setattr(repository, "query_case_subsidy_amount", lambda *_: SimpleNamespace(amount_ntd=100))
+    monkeypatch.setattr(repository, "query_case_pricing_total", lambda *_, **__: 300)
+    monkeypatch.setattr(repository, "_query_evidence", lambda *_: ReconciledSubsidyEvidence(
+        (("client:1", 200),), ambiguous=evidence_ambiguous,
+    ))
+    monkeypatch.setattr(repository, "MySqlAccountingWorkspaceState", lambda _: SimpleNamespace(
+        arrangement=lambda _: CaseArrangement(case_no), subsidy_plan=lambda _: plan,
+    ))
+
+    result = repository.query_case_list_accounting(cast(Connection, object()), case_no, "訂單完成")
+
+    assert result.staff_parties == "甲、乙"
+    assert result.accounting.case_total_ntd == 300
+    assert result.accounting.collection_progress.stage == "scheme"
+    assert result.accounting.ongoing_completed is expected_complete
+
+
+def test_case_list_owner_aggregate_keeps_historical_cash_separate_from_noncash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import cast
+    from pymysql.connections import Connection as MySqlConnection
+    from infrastructure.mysql import case_list_accounting_repository as repository
+
+    statements: list[tuple[str, tuple[str, ...]]] = []
+
+    class Cursor:
+        def __enter__(self) -> "Cursor":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def execute(self, sql: str, params: tuple[str, ...]) -> None:
+            statements.append((sql, params))
+
+        def fetchall(self) -> tuple[dict[str, object], ...]:
+            if len(statements) == 2:
+                return ()
+            return ({
+                "obligation_identity": "historical-first", "obligation_type": "first",
+                "direction": "receivable_from_client", "due_date": None, "status": "open",
+                "amount_due_ntd": 100, "after_amount_ntd": 150, "allocated_ntd": 30,
+                "allocation_count": 1, "recognized_ntd": 20, "overage_ntd": 10,
+                "confirmation_kind": "paid", "amount_snapshot_ntd": 100, "historical_event": 1,
+            },)
+
+    class Connection:
+        def cursor(self) -> Cursor:
+            return Cursor()
+
+    monkeypatch.setattr(repository, "load_case_obligation_balances", lambda *_: ())
+    [item] = repository._query_client_items(cast(MySqlConnection, Connection()), "synthetic-list-case")
+
+    assert (item.expected_ntd, item.actual_ntd, item.recognized_ntd, item.remaining_ntd) == (150, 140, 20, 0)
+    assert item.payment_evidence == "historical_paid"
+    assert all(sql.startswith("SELECT") and "FOR UPDATE" not in sql for sql, _ in statements)
+    assert "WHERE l.case_no=%s AND" in statements[0][0]
+    assert statements[0][1] == ("synthetic-list-case", "synthetic-list-case")
+
+
 @pytest.mark.parametrize("scheme,recipient", [("split", "staff"), ("advance", "client")])
 def test_subsidy_payment_estimate_and_formal_precedence(scheme, recipient):
     from datetime import date
@@ -1184,6 +1323,7 @@ def test_finance_case_list_page_filters_before_page_and_preserves_unknown_owner_
     timeline = tuple(SimpleNamespace(case_no=o.case_no) for o in orders)
     monkeypatch.setattr(case_list, '_deposit_entered', lambda _source: True)
     seen_order_queries = []
+    timeline_batches = []
     accounting_sizes = []
     def read_orders(request):
         seen_order_queries.append(request.query_text)
@@ -1193,8 +1333,9 @@ def test_finance_case_list_page_filters_before_page_and_preserves_unknown_owner_
         return OrderSummaryPage(source[:100], source[99].case_no if len(source) > 100 else None, 'fixture')
 
     def read_timeline(request):
-        source = tuple(t for t in timeline if request.after_case_no is None or t.case_no > request.after_case_no)
-        return SimpleNamespace(items=source[:100], next_cursor=source[99].case_no if len(source) > 100 else None)
+        assert request.case_nos is not None and request.after_case_no is None
+        timeline_batches.append(request.case_nos)
+        return SimpleNamespace(items=tuple(t for t in timeline if t.case_no in request.case_nos), next_cursor=None)
 
     def read_accounting(cases):
         accounting_sizes.append(len(cases))
@@ -1216,6 +1357,7 @@ def test_finance_case_list_page_filters_before_page_and_preserves_unknown_owner_
     assert result.total_count == 1 and result.unresolved_accounting_count == 1
     assert result.unknown_timeline_count == 0 and result.next_cursor is None
     assert accounting_sizes == [100, 1]
+    assert [len(batch) for batch in timeline_batches] == [100, 1]
 
     filtered = case_list.query_finance_case_list_page(
         read_orders, read_timeline, read_accounting, case_list.CaseListFilter('ongoing', 'first', 'all', today),
@@ -1223,6 +1365,7 @@ def test_finance_case_list_page_filters_before_page_and_preserves_unknown_owner_
     )
     assert filtered.total_count == 1 and filtered.unresolved_accounting_count == 0
     assert filtered.items == result.items and seen_order_queries[-1] == 'CASE-101'
+    assert timeline_batches[-1] == ('CASE-101',)
 
     accounting_sizes.clear()
     following = case_list.query_finance_case_list_page(

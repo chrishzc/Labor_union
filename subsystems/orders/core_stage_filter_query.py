@@ -179,6 +179,9 @@ def query_core_stage_page(
     single_source_etag: str | None = None
     source_page_count = 0
     requested_cursor_key = request.after_case_no.casefold() if request.after_case_no else None
+    lifecycle_statuses = (
+        _WORKBENCH_STATUSES[request.workbench_scope] if request.workbench_scope is not None else None
+    )
 
     while True:
         source_page = source.query(
@@ -186,6 +189,7 @@ def query_core_stage_page(
                 page_size=MAXIMUM_PAGE_SIZE,
                 after_case_no=source_cursor,
                 lifecycle_scope=request.lifecycle_scope,
+                lifecycle_statuses=lifecycle_statuses,
             )
         )
         _validate_source_page(source_page, source_cursor)
@@ -209,9 +213,8 @@ def query_core_stage_page(
             # not make the entire active queue unavailable.  Items inside the
             # requested scope are still projected fail-closed below.
             if (
-                request.workbench_scope is not None
-                and source_item.lifecycle_status
-                not in _WORKBENCH_STATUSES[request.workbench_scope]
+                lifecycle_statuses is not None
+                and source_item.lifecycle_status not in lifecycle_statuses
             ):
                 continue
 

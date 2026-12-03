@@ -121,6 +121,7 @@ class MySqlWeeklyOperationsReportQueryAdapter:
                 order_status=str(row["order_status"]),
                 assignment_status=str(row["assignment_status"]),
                 weekly_rest_days=_json_rest_days(row.get("weekly_rest_days")),
+                case_last_service_date=_optional_date(row.get("case_last_service_date")),
             )
             for row in rows
         ]
@@ -163,8 +164,22 @@ def _subsidy_fact(row: dict[str, object]) -> SubsidyFact:
         application_roc_year=_case_application_roc_year(case_no),
         claim_period_label=str(row.get("核銷月份") or ""),
         reconciliation_status=str(row.get("核銷狀態") or "結案"),
-        notes="",
+        notes=_format_service_hours_per_day(
+            row.get("每日服務時數") if "每日服務時數" in row else row.get("service_hours_per_day")
+        ),
     )
+
+
+def _format_service_hours_per_day(value: object) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    dec = Decimal(text)
+    if dec == dec.to_integral_value():
+        return str(int(dec))
+    return format(dec.normalize(), "f").rstrip("0").rstrip(".")
 
 
 def _case_application_roc_year(case_no: str) -> int | None:
@@ -313,7 +328,8 @@ SELECT MIN(a.id) AS assignment_id,a.case_no,c.name AS client_name,s.name AS staf
        DATE_SUB(ss.work_date, INTERVAL WEEKDAY(ss.work_date) DAY) AS week_start_date,
        DATE_ADD(DATE_SUB(ss.work_date, INTERVAL WEEKDAY(ss.work_date) DAY), INTERVAL 6 DAY) AS week_end_date,
        o.status AS order_status,MAX(a.status) AS assignment_status,
-       s.weekly_rest_days
+       s.weekly_rest_days,
+       case_last.case_last_service_date
 FROM case_staff_assignments a
 JOIN scheduling_generations g ON g.id=a.generation_id AND g.effective_marker=1
 JOIN staff_schedule ss ON ss.assignment_id=a.id AND ss.generation_id=a.generation_id
@@ -321,10 +337,19 @@ JOIN staff_schedule ss ON ss.assignment_id=a.id AND ss.generation_id=a.generatio
 JOIN orders o ON o.case_no=a.case_no
 JOIN clients c ON c.id=o.client_id
 JOIN staff s ON s.id=a.staff_id
+LEFT JOIN (
+    SELECT a2.case_no, MAX(ss2.work_date) AS case_last_service_date
+    FROM case_staff_assignments a2
+    JOIN scheduling_generations g2 ON g2.id=a2.generation_id AND g2.effective_marker=1
+    JOIN staff_schedule ss2 ON ss2.assignment_id=a2.id AND ss2.generation_id=a2.generation_id
+        AND ss2.effective_marker=1 AND ss2.is_work_day=1
+    WHERE a2.status NOT IN ('cancelled','replaced')
+    GROUP BY a2.case_no
+) case_last ON case_last.case_no=a.case_no
 WHERE a.status NOT IN ('cancelled','replaced')
   AND ss.work_date >= %s AND ss.work_date <= %s
 GROUP BY a.case_no,c.name,s.id,s.name,s.union_no,o.status,s.weekly_rest_days,
-         week_start_date,week_end_date
+         week_start_date,week_end_date,case_last.case_last_service_date
 ORDER BY week_start_date,assignment_id
 """
 

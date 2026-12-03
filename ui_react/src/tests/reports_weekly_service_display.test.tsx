@@ -222,4 +222,42 @@ describe('ReportsPage service-hours display', () => {
     expect(alert).toHaveTextContent('營運報表查詢失敗');
     expect(screen.getByRole('button', { name: '重試' })).toBeInTheDocument();
   });
+
+  it('同週內最後一週提前結束與未結束案件同表呈現各自結束日與結案欄', async () => {
+    const first = WEEKLY_OPERATIONS_REPORT.service_rows[0];
+    vi.spyOn(weeklyOperationsReportQueryClient, 'query').mockResolvedValue({
+      ...WEEKLY_OPERATIONS_REPORT,
+      service_rows: [
+        {
+          ...first,
+          assignment_id: 801,
+          case_no: '115000801',
+          period_start_date: '2026-11-30',
+          period_end_date: '2026-12-04',
+          completed: true,
+        },
+        {
+          ...first,
+          assignment_id: 802,
+          case_no: '115000802',
+          period_start_date: '2026-11-30',
+          period_end_date: '2026-12-06',
+          completed: false,
+        },
+      ],
+    });
+
+    render(<ReportsPage />);
+    await screen.findByRole('table', { name: '週報案件受理總表' });
+    fireEvent.click(screen.getByRole('tab', { name: '每週服務中與工時' }));
+
+    const tables = screen.getByRole('region', { name: '服務工時資料，可左右捲動' }).querySelectorAll('table');
+    expect(tables).toHaveLength(1);
+    const rows = within(tables[0]).getAllByRole('row');
+    expect(rows).toHaveLength(3);
+    expect(within(rows[1]).getByRole('cell', { name: '2026/12/4' })).toBeInTheDocument();
+    expect(within(rows[1]).getAllByRole('cell').at(-1)).toHaveTextContent('結案');
+    expect(within(rows[2]).getByRole('cell', { name: '2026/12/6' })).toBeInTheDocument();
+    expect(within(rows[2]).getAllByRole('cell').at(-1)).toBeEmptyDOMElement();
+  });
 });

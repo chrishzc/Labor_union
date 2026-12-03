@@ -49,13 +49,26 @@ def load_frozen_holiday_amounts(cursor: DictCursor, case_no: str, *, lock: bool 
 def load_frozen_holiday_case_total(
     cursor: DictCursor, case_no: str, *, shortening: ServiceShorteningPricingBasis | None = None,
 ) -> int | None:
-    cursor.execute("SELECT result_snapshot FROM admin_command_receipts "
-                   "WHERE command_family=%s ORDER BY id DESC", ("scheduling_holiday_maintenance/v2",))
+    predicates = [
+        "receipt.command_family=%s",
+        "BINARY result.case_no=BINARY %s",
+        "JSON_TYPE(JSON_EXTRACT(receipt.result_snapshot,CONCAT('$.case_results[',result.ordinal-1,'].case_no')))='STRING'",
+        "JSON_TYPE(JSON_EXTRACT(receipt.result_snapshot,CONCAT('$.case_results[',result.ordinal-1,'].case_total_amount')))<>'NULL'",
+    ]
+    parameters: list[str] = ["scheduling_holiday_maintenance/v2", case_no]
+    if shortening is not None:
+        predicates.append("JSON_EXTRACT(receipt.result_snapshot,%s)=CAST(%s AS JSON)")
+        parameters.extend(("$.service_shortening_receipts." + json.dumps(case_no, ensure_ascii=False), json.dumps(shortening.receipt_id)))
+    cursor.execute(
+        "SELECT receipt.result_snapshot FROM admin_command_receipts receipt "
+        "STRAIGHT_JOIN JSON_TABLE(receipt.result_snapshot,'$.case_results[*]' "
+        "COLUMNS(ordinal FOR ORDINALITY,case_no VARCHAR(50) PATH '$.case_no')) result ON TRUE "
+        "WHERE " + " AND ".join(predicates)
+        + " ORDER BY receipt.id DESC LIMIT 1", tuple(parameters),
+    )
     for row in cursor.fetchall():
         payload = row["result_snapshot"]
         payload = json.loads(payload) if isinstance(payload, str) else payload
-        if shortening is not None and payload.get("service_shortening_receipts", {}).get(case_no) != shortening.receipt_id:
-            continue
         for result in payload.get("case_results", ()):
             if result["case_no"] == case_no and result.get("case_total_amount") is not None:
                 return int(result["case_total_amount"])

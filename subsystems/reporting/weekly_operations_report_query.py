@@ -81,6 +81,7 @@ class WeeklyServiceFact:
     weekly_rest_days: list[int] | None = None
     staff_union_no: str | None = None
     weekly_hours: float | int | None = None
+    case_last_service_date: date | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -629,7 +630,12 @@ class WeeklyOperationsReportQuery:
         rest_days = fact.weekly_rest_days or [0, 6]
         rest_mode = "周休二日" if len(rest_days) >= 2 else "休周日"
         rest_count = max(0, 7 - fact.weekly_work_days)
-        completed = fact.order_status in _SERVICE_COMPLETED_STATUSES
+        is_final_week = (
+            fact.case_last_service_date is not None
+            and fact.week_start_date <= fact.case_last_service_date <= fact.week_end_date
+        )
+        period_end_date = fact.case_last_service_date if is_final_week else fact.week_end_date
+        completed = is_final_week
 
         return WeeklyServiceRow(
             assignment_id=fact.assignment_id,
@@ -640,7 +646,7 @@ class WeeklyOperationsReportQuery:
             service_start_date=fact.service_start_date,
             service_end_date=fact.service_end_date,
             period_start_date=fact.week_start_date,
-            period_end_date=fact.week_end_date,
+            period_end_date=period_end_date,
             service_hours_per_day=hours_per_day,
             weekly_work_days=fact.weekly_work_days,
             weekly_hours=(

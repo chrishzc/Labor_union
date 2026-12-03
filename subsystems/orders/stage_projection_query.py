@@ -62,6 +62,8 @@ class OrderStageProjectionRepository(Protocol):
     def fetch_page(
         self, *, after_case_no: str | None, page_size: int,
         lifecycle_scope: OrderLifecycleScope,
+        case_nos: tuple[str, ...] | None = None,
+        lifecycle_statuses: frozenset[OrderLifecycleStatus] | None = None,
     ) -> tuple[Mapping[str, object], ...]: ...
 
 
@@ -70,6 +72,8 @@ class StageProjectionQuery:
     page_size: int
     after_case_no: str | None = None
     lifecycle_scope: OrderLifecycleScope = OrderLifecycleScope.ALL
+    case_nos: tuple[str, ...] | None = None
+    lifecycle_statuses: frozenset[OrderLifecycleStatus] | None = None
 
     def __post_init__(self) -> None:
         require_positive_integer(self.page_size, "page_size")
@@ -79,6 +83,16 @@ class StageProjectionQuery:
             require_canonical_text(self.after_case_no, "after_case_no", 50)
         if not isinstance(self.lifecycle_scope, OrderLifecycleScope):
             raise TypeError("lifecycle_scope must be an OrderLifecycleScope")
+        if self.case_nos is not None:
+            if not isinstance(self.case_nos, tuple) or len(self.case_nos) > MAXIMUM_PAGE_SIZE:
+                raise ValueError("case_nos must be a tuple of at most 200 case identities")
+            for case_no in self.case_nos:
+                require_canonical_text(case_no, "case_no", 50)
+        if self.lifecycle_statuses is not None and (
+            not isinstance(self.lifecycle_statuses, frozenset)
+            or any(not isinstance(status, OrderLifecycleStatus) for status in self.lifecycle_statuses)
+        ):
+            raise TypeError("lifecycle_statuses must be a frozenset of OrderLifecycleStatus")
 
 
 @dataclass(frozen=True)
@@ -171,6 +185,12 @@ class OrderStageProjectionQueryService:
             after_case_no=request.after_case_no,
             page_size=request.page_size,
             lifecycle_scope=request.lifecycle_scope,
+            **({"case_nos": request.case_nos} if request.case_nos is not None else {}),
+            **(
+                {"lifecycle_statuses": request.lifecycle_statuses}
+                if request.lifecycle_statuses is not None
+                else {}
+            ),
         )
         if not isinstance(rows, tuple) or len(rows) > request.page_size + 1:
             raise OrderStageProjectionContractError("repository page is not bounded")

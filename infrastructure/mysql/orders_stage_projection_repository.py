@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timezone
+import re
 from typing import Any
 
 from domains.orders.lifecycle import OrderLifecycleScope, OrderLifecycleStatus
@@ -460,6 +461,88 @@ SELECT o.case_no,
 """
 
 
+_CASE_FACT_TABLES = (
+    "case_import_receipts",
+    "case_architecture_bootstrap_events",
+    "scheduling_aggregates",
+    "scheduling_command_receipts",
+    "historical_order_adoption_receipts",
+    "order_terms_change_events",
+    "caregiver_candidate_contact_pools",
+    "matching_records",
+    "order_contract_flow_events",
+    "contract_signing_command_receipts",
+    "client_obligations",
+    "scheduling_service_before_replacement_successors",
+    "case_staff_assignments",
+    "order_auto_completion_apply_receipts",
+    "client_over_refund_recoveries",
+    "staff_obligations",
+)
+_PLAN_FACT_KEYS = {
+    "matching_notification_intents": "plan_id",
+    "caregiver_matching_plan_segments": "plan_id",
+    "matching_response_events": "plan_id",
+    "contract_signing_events": "matching_plan_id",
+    "contract_document_versions": "matching_plan_id",
+}
+
+
+def _bounded_facts_sql() -> str:
+    """Restrict aggregate inputs to the selected cases and their active plans."""
+    body, _, _ = _PAGE_SQL.partition(" WHERE o.case_no > %s")
+    body = body.replace(
+        "FROM orders o FORCE INDEX (PRIMARY)",
+        "FROM projection_cases page JOIN orders o ON o.case_no = page.case_no",
+    )
+    ctes = [
+        """projection_plans AS (
+    SELECT plan.id
+      FROM caregiver_matching_plans plan
+      JOIN projection_cases page ON page.case_no = plan.case_no
+     WHERE plan.is_active = 1
+)"""
+    ]
+    for table in _CASE_FACT_TABLES:
+        ctes.append(
+            f"page_{table} AS (SELECT fact.* FROM {table} fact "
+            "JOIN projection_cases page ON page.case_no = fact.case_no)"
+        )
+        body = re.sub(rf"\b(FROM|JOIN) {table}\b", rf"\1 page_{table}", body)
+    for table, plan_key in _PLAN_FACT_KEYS.items():
+        ctes.append(
+            f"page_{table} AS (SELECT fact.* FROM {table} fact "
+            f"JOIN projection_plans plan ON plan.id = fact.{plan_key})"
+        )
+        # Signing events resolve their referenced document by primary key.
+        body = re.sub(rf"\bFROM {table}\b", f"FROM page_{table}", body)
+    return ",\n".join(ctes) + "\n" + body + " ORDER BY o.case_no\n LIMIT %s"
+
+
+_BOUNDED_FACTS_SQL = _bounded_facts_sql()
+
+
+def _candidate_filters(
+    case_nos: tuple[str, ...] | None,
+    lifecycle_statuses: frozenset[OrderLifecycleStatus] | None,
+) -> tuple[str, tuple[str, ...]]:
+    predicates = []
+    parameters: list[str] = []
+    statuses = (
+        None if lifecycle_statuses is None else tuple(sorted(status.value for status in lifecycle_statuses))
+    )
+    for column, values in (("case_no", case_nos), ("status", statuses)):
+        if values is None:
+            continue
+        if values:
+            placeholders = ", ".join("%s" for _ in values)
+            predicates.append(f"   AND o.{column} IN ({placeholders})\n")
+            parameters.extend(values)
+        else:
+            predicates.append("   AND FALSE\n")
+    return "".join(predicates), tuple(parameters)
+
+
 class MySqlOrdersStageProjectionRepository:
     def __init__(self, connection: Any) -> None:
         self._connection = connection
@@ -467,17 +550,33 @@ class MySqlOrdersStageProjectionRepository:
     def fetch_page(
         self, *, after_case_no: str | None, page_size: int,
         lifecycle_scope: OrderLifecycleScope = OrderLifecycleScope.ALL,
+        case_nos: tuple[str, ...] | None = None,
+        lifecycle_statuses: frozenset[OrderLifecycleStatus] | None = None,
     ) -> tuple[Mapping[str, object], ...]:
         cursor_identity = _cursor(after_case_no)
         result_limit = _limit(page_size)
+        filters, filter_parameters = _candidate_filters(case_nos, lifecycle_statuses)
+        sql = f"""
+WITH projection_cases AS (
+    SELECT o.case_no
+      FROM orders o
+ WHERE o.case_no > %s
+   AND (%s = 'all' OR o.status NOT IN (%s, %s))
+{filters} ORDER BY o.case_no
+ LIMIT %s
+),
+{_BOUNDED_FACTS_SQL}
+"""
         with self._connection.cursor() as cursor:
             cursor.execute(
-                _PAGE_SQL,
+                sql,
                 (
                     cursor_identity,
                     lifecycle_scope.value,
                     OrderLifecycleStatus.COMPLETED.value,
                     OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED.value,
+                    *filter_parameters,
+                    result_limit,
                     result_limit,
                 ),
             )

@@ -278,39 +278,23 @@ def get_finance_case_list_query():
     import os
     from api.dependencies.orders_stage_projection import build_orders_stage_projection_application
     from infrastructure.line.messaging_api_adapter import LineMessagingApiAdapter
-    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+    from infrastructure.mysql.case_list_accounting_repository import query_case_list_accounting
     from infrastructure.mysql.order_summary_query_repository import MySqlOrderSummaryQueryRepository
-    from infrastructure.mysql.pricing_configuration_repository import query_case_pricing_total
-    from subsystems.finance_import.case_list_query import CaseListAccounting, CaseListSource, query_finance_case_list_page
+    from subsystems.finance_import.case_list_query import CaseListSource, query_finance_case_list_page
     from subsystems.orders.summary_query import OrderSummaryQueryService
 
     connection = get_connection()
     try:
         with connection.cursor() as cursor:
             cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-        workspace = build_accounting_workspace(connection, include_staff_availability=False)
 
         def read_cases(cases: dict[str, str]) -> dict[str, CaseListSource | None]:
             result: dict[str, CaseListSource | None] = {}
             for case_no, status in cases.items():
                 try:
-                    case = workspace.query(case_no)
+                    result[case_no] = query_case_list_accounting(connection, case_no, status)
                 except (LookupError, ValueError):
                     result[case_no] = None
-                    continue
-                payables = tuple(item for item in case.staff_items if item.direction == "payable")
-                if status == "成立後未服務":
-                    total = sum(item.expected_ntd for item in payables)
-                elif case.scheme_case_total_ntd is not None:
-                    total = case.scheme_case_total_ntd
-                elif case.cancellation_settlement is not None or status in ("訂單取消", "歷史訂單－已取消"):
-                    total = 0
-                else:
-                    total = query_case_pricing_total(connection, case_no, fallback_to_agreed_estimate=True) or 0
-                result[case_no] = CaseListSource(
-                    CaseListAccounting(total, case.collection_progress, case.ongoing_completed),
-                    "、".join(dict.fromkeys(item.party for item in payables)) or None,
-                )
             return result
 
         def read_client_line_names(case_nos: tuple[str, ...]) -> dict[str, tuple[bool, str | None]]:
@@ -331,7 +315,10 @@ def get_finance_case_list_query():
                 rows = cursor.fetchall() or ()
             user_by_case = {str(row["case_no"]): str(row["line_user_id"]) for row in rows if row.get("line_user_id")}
             token = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
-            names = LineMessagingApiAdapter(token).display_names(tuple(user_by_case.values())) if token and user_by_case else {}
+            names = (
+                LineMessagingApiAdapter(token, timeout_seconds=1.0).display_names(tuple(user_by_case.values()))
+                if token and user_by_case else {}
+            )
             return {
                 case_no: (case_no in user_by_case, names.get(user_by_case[case_no]) if case_no in user_by_case else None)
                 for case_no in case_nos

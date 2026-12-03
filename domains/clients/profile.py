@@ -23,6 +23,13 @@ _HSINCHU_DISTRICT_MARKERS = (
 )
 
 
+_OTHER_CITY_COUNTY_MARKERS = (
+    "新竹縣", "苗栗", "桃園", "台北", "臺北", "新北", "基隆", "宜蘭",
+    "台中", "臺中", "彰化", "南投", "雲林", "嘉義", "台南", "臺南",
+    "高雄", "屏東", "花蓮", "台東", "臺東", "澎湖", "金門", "連江",
+)
+
+
 def derive_citizen_district(city: object, address: object, *, identity_status: object = None) -> str | None:
     """Derive Hsinchu citizen district (東區/北區/香山) or None when unknown/non-citizen."""
     if identity_status is not None and str(identity_status).strip() == "非市民":
@@ -30,7 +37,12 @@ def derive_citizen_district(city: object, address: object, *, identity_status: o
     city_text = str(city or "").strip()
     address_text = str(address or "").strip()
     combined = f"{city_text}{address_text}"
-    if "新竹市" in combined or city_text in {"東區", "北區", "香山", "香山區"}:
+    is_hsinchu_scope = (
+        "新竹市" in combined
+        or city_text in {"東區", "北區", "香山", "香山區"}
+        or (city_text in {"", "新竹"} and not any(m in combined for m in _OTHER_CITY_COUNTY_MARKERS))
+    )
+    if is_hsinchu_scope:
         for marker, label in _HSINCHU_DISTRICT_MARKERS:
             if marker in combined:
                 return label

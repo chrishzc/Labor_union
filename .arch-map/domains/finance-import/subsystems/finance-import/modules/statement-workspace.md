@@ -12,6 +12,7 @@
 月份查詢組合各 owner 正式到期款與已提交銀行事實；銀行來源單筆只計一次，人工原始明細不列現金，歷史案件標記整案排除統計。跨統計範圍而無正式分配金額的銀行款不拆算，現金結果回 unavailable/null，到期款查詢可繼續。案件歷史人工核銷僅寫 application metadata，保存當下原金額快照、原因、人員與時間，不改 owner 金額或 Orders。
 
 ## Implementation
+- `subsystems/finance_import/case_list_query.py` 按搜尋結果批次讀取同案階段。`infrastructure/mysql/case_list_accounting_repository.py` 從現有資料表讀取收款進度所需的事實，`subsystems/finance_import/case_list_accounting.py` 與單案帳務共用判定規則。
 - `infrastructure/mysql/client_service_end_receipt_preview.py` — 沿原永豐入款預覽核實正式歷史零服務更正與同案原取消結算；只讀既有 receipt／event，不補造收款或期款。
 - `ui_react/src/adapters/finance/finance_import_query_adapter.ts` — 原核對抽屜以既有原因碼顯示歷史原入款缺項，不提供通用配對繞過。
 - `ui_react/src/api/shared/case_accounting_changes.ts` — 本頁及跨分頁的 committed case invalidation；Terms／個案計價／取消沿正式成功收據發布，Finance Page／案件抽屜重查。抽屜借用既有 Terms 與個案計價面板，不擁有重算；依銀行 `row_id` 精確重查候選，儲存／未知核銷保留原命令，重新同步使舊預覽失效。

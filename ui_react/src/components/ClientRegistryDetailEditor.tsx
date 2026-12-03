@@ -279,7 +279,8 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
         <div className="registry-fields">{Object.entries(labels[section]).map(([field, label]) => {
           const value = drafts[section][field] ?? '';
           const capability = capabilities[field];
-          if ((field === 'identity_status' || field === 'district') && !capability?.editable) return null;
+          if (field === 'identity_status' && !capability?.editable) return null;
+          if (field === 'district' && capability?.reason === 'non_citizen_not_applicable') return null;
           const options = capability?.options;
           const disabled = pending || termsState.busy || capability?.editable === false;
           const id = `registry-${section === 'care' ? 'care' : owner(section)}-${field}`;

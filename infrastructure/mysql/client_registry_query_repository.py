@@ -63,11 +63,6 @@ _SORT_COLUMNS = {
     "service_days": "o.service_days",
     "expected_start_date": "o.start_date",
 }
-_SUPPORTED_DISTRICTS = (
-    "香山區", "東區", "北區", "竹北市", "竹東鎮", "新埔鎮", "關西鎮",
-    "湖口鄉", "新豐鄉", "芎林鄉", "橫山鄉", "北埔鄉", "寶山鄉", "峨眉鄉",
-    "尖石鄉", "五峰鄉", "頭份市", "竹南鎮",
-)
 
 
 class MySqlClientRegistryQueryRepository:
@@ -110,7 +105,7 @@ class MySqlClientRegistryQueryRepository:
         parameters.extend((limit + 1, offset))
         with self._connection.cursor() as cursor:
             cursor.execute(
-                "SELECT c.id AS client_id,o.case_no,c.name,c.phone,c.city,c.address,"
+                "SELECT c.id AS client_id,o.case_no,c.name,c.phone,c.city,c.district,c.address,"
                 + BIRTH_COUNT_SQL + " AS multi_birth_count,"
                 "o.service_days,o.requires_cooking,c.service_type,"
                 "o.start_date AS planned_start_date,o.status AS order_status,"
@@ -140,7 +135,7 @@ class MySqlClientRegistryQueryRepository:
             "imported_virtual_accounts": imported_virtual_accounts[str(row["case_no"])],
             "built_in_virtual_account": formula_accounts[str(row["case_no"])],
             "effective_virtual_account": effective_accounts.get(str(row["case_no"])),
-            "district": _client_district(row.get("address")),
+            "district": str(row.get("district") or "").strip() or None,
             **obligation_dates[str(row["case_no"])],
             **_claim_application_month(row),
             **_registry_payment_estimates(row),
@@ -554,9 +549,7 @@ def _scalar_filter_expression(field: str) -> str:
         "multi_birth_count": BIRTH_COUNT_SQL, "service_days": "o.service_days",
         "planned_start_date": "o.start_date", "staff_payment_due_date": "o.staff_payment_due_date",
         "requires_cooking": "CASE WHEN o.requires_cooking=1 THEN 'true' WHEN o.requires_cooking=0 THEN 'false' END",
-        "district": "CASE " + " ".join(
-            f"WHEN LOCATE('{district}',c.address)>0 THEN '{district}'" for district in _SUPPORTED_DISTRICTS
-        ) + " END",
+        "district": "c.district",
     }
     expression = columns[field]
     return f"NULLIF(TRIM({expression}),'')" if FIELD_KINDS[field] == "text" else expression
@@ -620,11 +613,6 @@ def _column_filter_sql(predicate: RegistryColumnFilter) -> tuple[str, list[objec
     if predicate.operator == "blank" or (predicate.operator == "in" and None in predicate.values):
         exists = f"({exists} OR NOT EXISTS(SELECT 1 FROM client_obligations cf WHERE {scope}))"
     return exists, values
-
-
-def _client_district(address: object) -> str | None:
-    location = str(address or "")
-    return next((district for district in _SUPPORTED_DISTRICTS if district in location), None)
 
 
 def _load_obligation_dates(cursor, case_nos: tuple[str, ...]) -> dict[str, dict[str, list[dict[str, Any]]]]:

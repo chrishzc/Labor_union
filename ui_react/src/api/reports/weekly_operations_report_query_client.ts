@@ -100,11 +100,18 @@ function assertWeeklyView(view: WeeklyOperationsReportData, startDate: string, e
       throw new WeeklyOperationsReportError('WEEKLY_REPORT_AGGREGATE_MISMATCH', '補助 partition aggregate 不一致。');
     }
   }
+  const SIX_DAYS_MS = 6 * 24 * 60 * 60 * 1000;
   for (const row of view.service_rows) {
     const weekStart = parseDate(row.period_start_date);
     const weekEnd = parseDate(row.period_end_date);
-    if (!weekStart || !weekEnd || weekStart.getUTCDay() !== 1 || weekEnd.getUTCDay() !== 0
-      || weekEnd.getTime() - weekStart.getTime() !== 6 * 24 * 60 * 60 * 1000) {
+    if (!weekStart || !weekEnd || weekStart.getUTCDay() !== 1) {
+      throw new WeeklyOperationsReportError('WEEKLY_REPORT_PERIOD_MISMATCH', '服務工時列不是星期一至星期日。');
+    }
+    const diffMs = weekEnd.getTime() - weekStart.getTime();
+    const isValidPeriod = row.completed
+      ? diffMs >= 0 && diffMs <= SIX_DAYS_MS
+      : weekEnd.getUTCDay() === 0 && diffMs === SIX_DAYS_MS;
+    if (!isValidPeriod) {
       throw new WeeklyOperationsReportError('WEEKLY_REPORT_PERIOD_MISMATCH', '服務工時列不是星期一至星期日。');
     }
     if (row.weekly_hours !== null && row.service_hours_per_day !== null
