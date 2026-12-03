@@ -497,26 +497,24 @@ def _coverage_targets(
     rows: dict[str, dict[str, Any]], before: dict[str, Any],
     unapplied: tuple[tuple[int, int], ...],
 ) -> tuple[ReceivableCoverageProof, ...] | None:
-    remaining = {identity: before[identity].due.amount for identity in rows}
-    targets: list[ReceivableCoverageProof] = []
-    for allocation_id, amount in unapplied:
-        needed = amount
-        for identity, row in rows.items():
-            if needed == 0:
-                break
-            covered = min(remaining[identity], needed)
-            if covered <= 0:
-                continue
-            targets.append(ReceivableCoverageProof(
-                before[identity].facts.case_no, str(allocation_id), identity,
-                f"client-obligation-event:{int(row['current_event_id'])}",
-                covered, before[identity].due.amount,
-            ))
-            remaining[identity] -= covered
-            needed -= covered
-        if needed != 0:
-            return None
-    return tuple(targets)
+    # A Taishin payout allocation identifies the case and staff obligation,
+    # not the customer's installment. Only a sole outstanding stage is proven
+    # by exclusion; multiple open balances must not be mapped by order or amount.
+    candidates = tuple(identity for identity in rows if before[identity].due.amount > 0)
+    if len(candidates) != 1 or not unapplied:
+        return None
+    identity, = candidates
+    balance = before[identity]
+    if any(amount <= 0 for _, amount in unapplied) or sum(amount for _, amount in unapplied) != balance.due.amount:
+        return None
+    return tuple(
+        ReceivableCoverageProof(
+            balance.facts.case_no, str(allocation_id), identity,
+            f"client-obligation-event:{int(rows[identity]['current_event_id'])}",
+            amount, balance.due.amount,
+        )
+        for allocation_id, amount in unapplied
+    )
 
 
 def _facts(cursor: Any, case_no: str, identity: str, row: dict[str, Any]) -> ObligationBalanceFacts:

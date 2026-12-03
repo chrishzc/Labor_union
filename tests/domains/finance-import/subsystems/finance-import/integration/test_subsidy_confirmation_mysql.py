@@ -1539,8 +1539,10 @@ def test_reconciled_subsidy_payout_and_receipt_in_both_orders(connection, tmp_pa
         _assert_original_split_payout_and_government_reversals(connection, case)
 
 
-@pytest.mark.parametrize('last_source', ['client', 'government', 'staff'])
-def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, last_source):
+@pytest.mark.parametrize(('last_source', 'ambiguous'), [
+    ('client', False), ('government', False), ('staff', False), ('government', True),
+], ids=['client', 'government', 'staff', 'government-multiple-open-stages'])
+def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, last_source, ambiguous):
     import hashlib
     import json
 
@@ -1558,7 +1560,9 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
     from subsystems.finance_import.import_workflow import FinanceImportApplyRequest
     from subsystems.government_subsidy.period_reconciliation import SubsidyPeriodView
 
-    case, name, staff_identity = seed(connection, False, 'split', paid=False, total=48000, single_receivable=True)
+    # The multi-stage control starts with gross customer receivables before adopting the split plan.
+    case, name, staff_identity = seed(connection, False, 'advance' if ambiguous else 'split',
+                                     paid=False, total=48000, single_receivable=not ambiguous)
     target = case + ':first'
     correlation = CorrelationId(case + ':coverage-last')
     actor = ActorContext('synthetic')
@@ -1571,9 +1575,15 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
                       "VALUES(%s,'receipt',36000,'2026-09-02',%s,%s,'synthetic','Original allocated receipt fixture')",
                       (case, case + ':cash-ref', case + ':cash'))
             entry = q.lastrowid
-            q.execute('INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,'
-                      'amount_ntd,allocation_ordinal) VALUES(%s,%s,36000,1)', (entry, target))
-            q.execute("UPDATE client_obligations SET amount_due_ntd=12000 WHERE obligation_identity=%s", (target,))
+            allocations = (('deposit', 5000, 0), ('first', 4000, 6000), ('second', 27000, 6000)) if ambiguous else (
+                ('first', 36000, 12000),
+            )
+            for ordinal, (stage, receipts, remaining) in enumerate(allocations, 1):
+                identity = f'{case}:{stage}'
+                q.execute('INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,'
+                          'amount_ntd,allocation_ordinal) VALUES(%s,%s,%s,%s)', (entry, identity, receipts, ordinal))
+                q.execute('UPDATE client_obligations SET amount_due_ntd=%s,status=%s WHERE obligation_identity=%s',
+                          (remaining, 'open' if remaining else 'settled', identity))
         connection.commit()
 
     def seed_government():
@@ -1701,16 +1711,41 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
 
     with connection.cursor() as q:
         q.execute('SELECT amount_due_ntd,status FROM client_obligations WHERE obligation_identity=%s', (target,))
-        assert q.fetchone() == {'amount_due_ntd': 0, 'status': 'settled'}
+        assert q.fetchone() == ({'amount_due_ntd': 6000, 'status': 'open'} if ambiguous else
+                                {'amount_due_ntd': 0, 'status': 'settled'})
+        if ambiguous:
+            q.execute('SELECT amount_due_ntd,status FROM client_obligations WHERE obligation_identity=%s', (case + ':second',))
+            assert q.fetchone() == {'amount_due_ntd': 6000, 'status': 'open'}
         q.execute("SELECT amount_ntd FROM client_ledger_entries WHERE case_no=%s AND entry_type='receipt' ORDER BY id", (case,))
         assert [row['amount_ntd'] for row in q.fetchall()] == [36000]
         q.execute("SELECT COUNT(*) AS refund_count FROM client_obligations WHERE case_no=%s AND obligation_type='refund'", (case,))
         assert q.fetchone()['refund_count'] == 0
     receipts = MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts
+    if ambiguous:
+        assert government_id is not None
+        assert receipts == ()
+        return
     assert len(receipts) == 1
     assert receipts[0].payload.government_period_receipt_id == government_id
     assert receipts[0].payload.targets[0].obligation_identity == target
     assert receipts[0].payload.targets[0].amount_ntd == 12000
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from api.routes.finance_statement_workspace import get_accounting_workspace, require_admin, router
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_admin] = lambda: object()
+    app.dependency_overrides[get_accounting_workspace] = lambda: build_accounting_workspace(connection)
+    with TestClient(app) as client:
+        response = client.get(f"/cases/{case}/accounting")
+    assert response.status_code == 200, response.text
+    item = next(row for row in response.json()["data"]["client_items"] if row["identity"] == target)
+    assert (item["expected_ntd"], item["actual_ntd"], item["subsidy_covered_ntd"],
+            item["noncash_ntd"], item["remaining_ntd"], item["settled"]) == (48000, 36000, 12000, 0, 0, True)
 
 
 def _seed_coverage_lock_case(connection, *, with_government, with_staff_payout=True):

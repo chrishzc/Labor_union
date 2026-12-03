@@ -95,11 +95,8 @@ def _case_view(case):
     for field in ("client_items", "staff_items"):
         for item, projected in zip(getattr(case, field), payload[field]):
             projected.update(remaining_ntd=item.remaining_ntd, noncash_ntd=item.noncash_ntd)
-            if field == 'client_items':
-                # Coverage is internal; the existing view exposes the resulting balance.
-                projected.pop('subsidy_covered_ntd')
-            else:
-                projected['funding_portions'] = list(projected['funding_portions'])
+            if field == "staff_items":
+                projected["funding_portions"] = list(projected["funding_portions"])
     payload["bank_facts"] = [
         {**bank, "cases": list(bank["cases"])} for bank in payload["bank_facts"]
     ]

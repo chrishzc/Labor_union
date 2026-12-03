@@ -1236,7 +1236,7 @@ def test_client_accounting_coverage_is_not_cash_and_reversal_restores_due(phase)
 
 
 @pytest.mark.parametrize("coverage, expected_remaining", [(0, 12000), (12000, 0)])
-def test_case_get_keeps_subsidy_coverage_internal_and_preserves_cash(coverage, expected_remaining):
+def test_case_get_exposes_subsidy_coverage_separately_from_cash(coverage, expected_remaining):
     from types import SimpleNamespace
     from subsystems.client_finance.case_accounting_query import ClientAccountingItem
     from subsystems.finance_import.accounting_workspace import CaseAccounting
@@ -1260,7 +1260,8 @@ def test_case_get_keeps_subsidy_coverage_internal_and_preserves_cash(coverage, e
 
     assert response.status_code == 200
     item = response.json()["data"]["client_items"][0]
-    assert "subsidy_covered_ntd" not in item
+    assert item["subsidy_covered_ntd"] == coverage
+    assert item["noncash_ntd"] == 0
     assert item["expected_ntd"] == 48000
     assert item["actual_ntd"] == 36000
     assert item["remaining_ntd"] == expected_remaining

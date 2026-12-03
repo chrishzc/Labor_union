@@ -125,6 +125,7 @@ class ClientAccountingItemView(AccountingItemView):
     remaining_ntd: ExactNtd | None = None
     noncash_ntd: ExactNtd = 0
     recognized_ntd: ExactNtd = 0
+    subsidy_covered_ntd: ExactNtd = 0
 
 
 class AccountingTransactionView(_StrictModel):
