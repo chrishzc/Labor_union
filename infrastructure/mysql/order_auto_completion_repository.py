@@ -177,6 +177,8 @@ class MySqlOrderAutoCompletionRepository:
         from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
         from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
         with self._connection.cursor() as cursor:
+            if _is_accounting_intervened(cursor, request.case_no):
+                return
             payroll = PayrollRebuildWorkflow(MySqlPayrollRebuildRepository(self._connection), None)
             try:
                 due_date = payroll.synchronize_in_unit_of_work(
@@ -223,6 +225,12 @@ class MySqlOrderAutoCompletionRepository:
         payload = _receipt_payload(receipt)
         with self._connection.cursor() as cursor:
             cursor.execute(_RECEIPT_INSERT_SQL, (receipt.idempotency_key.value, receipt.command_fingerprint.value, receipt.case_no, receipt.lifecycle_event_id, receipt.order_version, receipt.completion_instant, receipt.evaluation_at, _json(payload)))
+
+
+def _is_accounting_intervened(cursor, case_no: str) -> bool:
+    from infrastructure.mysql.accounting_freeze import is_case_accounting_intervened
+
+    return is_case_accounting_intervened(cursor, case_no, lock=True)
 
 
 def _terminal_closure_fields(request, candidate, cursor, event_id):

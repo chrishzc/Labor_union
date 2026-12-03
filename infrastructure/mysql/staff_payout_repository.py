@@ -260,10 +260,6 @@ class MySqlStaffPayoutRepository:
                     (row_id,),
                 )
                 cases = tuple(cursor.fetchall())
-            if len(cases) == 1:
-                from infrastructure.mysql.subsidy_confirmation_repository import confirm_reconciled_subsidy_scheme
-                confirm_reconciled_subsidy_scheme(self._connection, cases[0]['case_no'],
-                    request.actor.actor_id, key.value, bank_row_id=row_id)
             if cases:
                 from infrastructure.mysql.client_subsidy_obligation_writer import (
                     SubsidyCoverageLockContention, attempt_subsidy_coverage,

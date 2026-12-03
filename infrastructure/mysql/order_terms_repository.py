@@ -422,6 +422,9 @@ def _stored_receipt(row: Mapping[str, Any]) -> StoredTermsReceipt:
         preview_fingerprint=PreviewFingerprint(
             _required_text(payload, "preview_fingerprint")
         ),
+        accounting_freeze_reminder=_optional_text(
+            payload, "accounting_freeze_reminder"
+        ),
     )
     _validate_receipt_columns(row, receipt)
     return StoredTermsReceipt(
@@ -431,7 +434,7 @@ def _stored_receipt(row: Mapping[str, Any]) -> StoredTermsReceipt:
 
 
 def _receipt_payload(receipt: OrderTermsReceipt) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "cancelled_assignment_ids": receipt.cancelled_assignment_ids,
         "case_no": receipt.case_no,
         "client_finance_version": receipt.client_finance_version,
@@ -446,6 +449,9 @@ def _receipt_payload(receipt: OrderTermsReceipt) -> dict[str, object]:
         "scheduling_version": receipt.scheduling_version,
         "service_data_lock_formed": receipt.service_data_lock_formed,
     }
+    if receipt.accounting_freeze_reminder is not None:
+        payload["accounting_freeze_reminder"] = receipt.accounting_freeze_reminder
+    return payload
 
 
 def _validate_receipt_columns(row, receipt) -> None:
@@ -476,12 +482,24 @@ def _validate_receipt_columns(row, receipt) -> None:
 
 
 def _require_exact_receipt_keys(payload: Mapping[str, Any]) -> None:
-    if set(payload) != _RECEIPT_PAYLOAD_KEYS:
+    keys = set(payload)
+    if keys != _RECEIPT_PAYLOAD_KEYS and keys != (_RECEIPT_PAYLOAD_KEYS | {"accounting_freeze_reminder"}):
         raise ValueError("order_terms_receipt_integrity_violation")
 
 
 def _required_text(payload, key) -> str:
     value = payload[key]
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("order_terms_receipt_integrity_violation")
+    return value
+
+
+def _optional_text(payload: Mapping[str, Any], key: str) -> str | None:
+    if key not in payload:
+        return None
+    value = payload[key]
+    if value is None:
+        return None
     if not isinstance(value, str) or not value.strip():
         raise ValueError("order_terms_receipt_integrity_violation")
     return value

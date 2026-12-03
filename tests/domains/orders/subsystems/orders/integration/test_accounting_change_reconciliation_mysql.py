@@ -841,17 +841,18 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
         connection, monkeypatch, deposit_reconciled, confirm_before_completion):
     """Early completion x scheme-1 partial subsidy with deposit-only receipts.
 
-    Independent oracle from the pricing inputs chosen here: citizen rule,
-    300 NTD/hour, 40 subsidy hours, 8 service hours/day. Only the deposit
-    stage (12,000) is received, below the original 26,400 total and unequal to the original 14,400 self-pay. After
-    shortening to 6 days the salary total is 48*300=14,400, the subsidy is
-    40*300=12,000, and the formal self-pay is 2,400, so the general refund
-    must be 12,000-2,400=9,600 once scheme 1 is confirmed at completion.
-    The subsidy is never client cash.
+    Standard untouched cases (bank-import-only) recalculate both Client Finance
+    and Payroll (26,400 -> 14,400) while leaving subsidy scheme unset.
+    Once the deposit (12,000) is reconciled, early completion saves the new
+    6-day schedule, freezes both Client Finance and Payroll at their original
+    26,400 amounts/due dates with ACCOUNTING_FREEZE_REMINDER, and manual scheme-1
+    selection saves without auto-splitting or creating an auto-refund in both
+    confirmation orders.
     """
     from decimal import Decimal
     from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
     from infrastructure.mysql.pricing_configuration_repository import MySqlPricingConfigurationRepository
+    from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
     from subsystems.client_finance.pricing_configuration import PricingConfigurationApplication
 
     pricing = PricingConfigurationApplication(
@@ -872,6 +873,18 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     cash_before = cash_snapshot(connection)
     initial = build_accounting_workspace(connection).query(_CASE_NO)
     assert initial.subsidy_plan.selected_scheme is None
+    assert initial.scheme == 'unknown'
+    assert initial.scheme_pending_reason is None
+    initial_stages = [
+        (item.identity, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.due_date)
+        for item in initial.client_items if item.payment_stage in {'deposit', 'first', 'second'}
+    ]
+    initial_staff = [
+        (item.identity, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.due_date)
+        for item in initial.staff_items if item.direction == 'payable' and item.summary_included
+    ]
+    assert sum(item[1] for item in initial_stages) == 26400
+    assert sum(item[1] for item in initial_staff) == 26400
 
     with connection.cursor() as cursor:
         cursor.execute("UPDATE orders SET status='服務中',actual_start_date='2026-10-01',"
@@ -893,6 +906,12 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     workflow = OrderTermsWorkflow(repository, lambda: MySqlUnitOfWork(connection),
         FixedBusinessClock(datetime(2026, 10, 7, 12, tzinfo=TAIPEI_TIME_ZONE)))
     preview = workflow.preview(_CASE_NO, proposed, **replacement)
+    if deposit_reconciled:
+        assert preview.client_finance_impact is None
+        assert preview.payroll_impact is None
+        assert preview.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
+    else:
+        assert preview.accounting_freeze_reminder is None
     request = OrderTermsApplyRequest(_CASE_NO, proposed, ExpectedVersion(preview.order_version),
         ExpectedVersion(preview.scheduling_version), ExpectedVersion(preview.client_finance_version),
         ExpectedVersion(preview.payroll_version), preview.fingerprint, IdempotencyKey('split-shorten-11-to-6'),
@@ -900,53 +919,64 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     receipt = workflow.apply(request)
     assert workflow.apply(request) == receipt
     assert cash_snapshot(connection) == cash_before
+    assert repository.load_for_query(_CASE_NO).registry.order.terms.service_days == 6
 
     after = workspace.query(_CASE_NO)
     stages = [item for item in after.client_items if item.payment_stage in {'deposit', 'first', 'second'}]
-    assert sum(item.expected_ntd for item in stages) == 14400
+    staff_payables = [item for item in after.staff_items if item.direction == 'payable' and item.summary_included]
     assert after.subsidy_ntd == 12000
-    salary_total = sum(item.expected_ntd for item in after.staff_items
-                       if item.direction == 'payable' and item.summary_included)
-    assert 0 < after.subsidy_ntd < salary_total == 14400
-    assert not any(item.obligation_type == 'subsidy_return' for item in after.client_items)
+    assert not any(item.obligation_type in {'refund', 'subsidy_return'} for item in after.client_items)
     with connection.cursor() as cursor:
         cursor.execute('SELECT status,actual_end_date FROM orders WHERE case_no=%s', (_CASE_NO,))
         assert cursor.fetchone() == {'status': '服務中', 'actual_end_date': date(2026, 10, 6)}
+
+    if not deposit_reconciled:
+        assert receipt.accounting_freeze_reminder is None
+        assert sum(item.expected_ntd for item in stages) == 14400
+        salary_total = sum(item.expected_ntd for item in staff_payables)
+        assert 0 < after.subsidy_ntd < salary_total == 14400
+        _finish_service_via_durable_worker(connection, monkeypatch, date(2026, 10, 6))
+        completed_unpaid = workspace.query(_CASE_NO)
+        assert completed_unpaid.subsidy_plan.selected_scheme is None
+        assert completed_unpaid.scheme == 'unknown'
+        assert completed_unpaid.scheme_pending_reason is None
+        assert completed_unpaid.reconciled_subsidy_evidence.customer_received == 0
+        assert completed_unpaid.subsidy_ntd == 12000
+        assert not completed_unpaid.subsidy_plan.events
+        assert not any(item.obligation_type in {'refund', 'subsidy_return'} for item in completed_unpaid.client_items)
+        assert cash_snapshot(connection) == cash_before
+        return
+
+    assert receipt.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
+    assert receipt.client_finance_version == preview.client_finance_version
+    assert receipt.payroll_version == preview.payroll_version
+    assert [(item.identity, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.due_date)
+            for item in stages] == initial_stages
+    assert [(item.identity, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.due_date)
+            for item in staff_payables] == initial_staff
 
     if not confirm_before_completion:
         _finish_service_via_durable_worker(connection, monkeypatch, date(2026, 10, 6))
 
     before_plan = workspace.query(_CASE_NO)
     assert before_plan.subsidy_plan.selected_scheme is None
+    assert before_plan.scheme == 'unknown'
+    assert before_plan.scheme_pending_reason is None
     assert not any(item.obligation_type in {'refund', 'subsidy_return'} for item in before_plan.client_items)
     assert cash_snapshot(connection) == cash_before
-    if not deposit_reconciled:
-        assert before_plan.reconciled_subsidy_evidence.customer_received == 0
-        assert before_plan.subsidy_ntd == 12000
-        assert not before_plan.subsidy_plan.events
-        with connection.cursor() as cursor:
-            cursor.execute('SELECT status,actual_end_date FROM orders WHERE case_no=%s', (_CASE_NO,))
-            assert cursor.fetchone() == {'status': '訂單完成', 'actual_end_date': date(2026, 10, 6)}
-        return
     plan_version = before_plan.subsidy_plan.version
     plan = workspace.preview_subsidy_plan(_CASE_NO, 'split', plan_version)
     assert workspace.query(_CASE_NO).client_items == before_plan.client_items
     assert plan.blocker is None, f'scheme-1 confirmation blocked: {plan.blocker}'
-    assert plan.confirmation_only is confirm_before_completion
-    if confirm_before_completion:
-        assert not plan.payables
-    else:
-        assert {(item.recipient, item.amount_ntd) for item in plan.payables} == {
-            ('staff:client', 2400), ('staff:subsidy', 12000)}
-        with connection.cursor() as cursor:
-            cursor.execute('SELECT funding_kind,amount_ntd FROM staff_obligation_installments '
-                           'WHERE obligation_identity=%s', (plan.payables[0].identity,))
-            assert {(row['funding_kind'], int(row['amount_ntd'])) for row in cursor.fetchall()} == {
-                ('client', 14400), ('subsidy', 0)}
+    assert plan.confirmation_only is True
+    assert plan.payables == ()
+    assert plan.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
     applied = workspace.save_subsidy_plan(_CASE_NO, 'split', plan_version,
         'manual:split-deposit-only', 'synthetic-accounting', plan.fingerprint.value)
+    assert applied.plan.selected_scheme == 'split'
+    assert applied.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
     assert workspace.save_subsidy_plan(_CASE_NO, 'split', plan_version,
-        'manual:split-deposit-only', 'synthetic-accounting', plan.fingerprint.value) == applied
+        'manual:split-deposit-only', 'synthetic-accounting', plan.fingerprint.value).plan == applied.plan
     assert cash_snapshot(connection) == cash_before
     if confirm_before_completion:
         assert not any(item.obligation_type in {'refund', 'subsidy_return'}
@@ -959,69 +989,22 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
 
     confirmed = workspace.query(_CASE_NO)
     assert confirmed.scheme == 'split'
+    assert confirmed.subsidy_plan.selected_scheme == 'split'
+    assert [(item.identity, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.due_date)
+            for item in confirmed.client_items if item.payment_stage in {'deposit', 'first', 'second'}] == initial_stages
+    assert not any(item.obligation_type in {'refund', 'subsidy_return'} for item in confirmed.client_items)
     staff_item = next(item for item in confirmed.staff_items
                       if item.direction == 'payable' and item.summary_included)
+    assert (staff_item.identity, staff_item.expected_ntd, staff_item.actual_ntd,
+            staff_item.remaining_ntd, staff_item.due_date) == initial_staff[0]
     with connection.cursor() as cursor:
         cursor.execute('SELECT funding_kind,amount_ntd FROM staff_obligation_installments '
                        'WHERE obligation_identity=%s', (staff_item.identity,))
-        assert {(row['funding_kind'], int(row['amount_ntd'])) for row in cursor.fetchall()} == {
-            ('client', 2400), ('subsidy', 12000)}
-
-    confirmed_refunds = [item for item in confirmed.client_items if item.obligation_type == 'refund']
-    assert [(item.expected_ntd, item.actual_ntd, item.remaining_ntd) for item in confirmed_refunds] == [
-        (9600, 0, 9600)
-    ], 'Confirmed scheme 1 must not wait for staff payouts to establish the client refund.'
-    assert str(confirmed_refunds[0].due_date) == '2026-11-15'
-    assert [(item.identity, item.expected_ntd, item.actual_ntd)
-            for item in confirmed.client_items if item.payment_stage in {'deposit', 'first', 'second'}] == [
-        (item.identity, item.expected_ntd, item.actual_ntd)
-        for item in before_plan.client_items if item.payment_stage in {'deposit', 'first', 'second'}]
-    assert not any(item.obligation_type == 'subsidy_return' for item in confirmed.client_items)
-    assert staff_item.expected_ntd == 14400
-
-    from subsystems.staff_payables.payout_reconciliation import StaffPayoutReconciliationError
-
-    supplement = CaseManualSupplementService(MySqlCaseManualSupplementRepository(connection))
-    before_payout = cash_snapshot(connection)
-    with pytest.raises(StaffPayoutReconciliationError, match='staff_payout_difference_mode_invalid'):
-        with MySqlUnitOfWork(connection):
-            supplement.execute(_CASE_NO, 'taishin', 'staff_salary', staff_item.identity, 12000, '2026-12-15',
-                '完整付清台新分段不是少付', 'split-deposit-invalid-partial', 'synthetic-accounting', 'partial')
-    assert cash_snapshot(connection) == before_payout
-    for bank, amount, when, key, mode in (
-        ('taishin', 12000, '2026-12-15', 'split-deposit-staff-subsidy', 'exact'),
-        ('sinopac', 2400, '2026-11-15', 'split-deposit-staff-client', 'exact'),
-    ):
-        with MySqlUnitOfWork(connection) as unit:
-            supplement.execute(_CASE_NO, bank, 'staff_salary', staff_item.identity, amount, when,
-                '合成原出款', key, 'synthetic-accounting', mode)
-            unit.commit()
-
-    settled_staff = workspace.query(_CASE_NO)
-    staff_item = next(item for item in settled_staff.staff_items
-                      if item.direction == 'payable' and item.summary_included)
-    assert (staff_item.actual_ntd, staff_item.remaining_ntd) == (14400, 0)
-    refunds = [item for item in settled_staff.client_items if item.obligation_type == 'refund']
-    refund_total = sum(item.expected_ntd for item in refunds)
-    assert refund_total == 9600, (
-        f'expected general refund 9600 (verified client cash 12000 - formal self-pay 2400), '
-        f'actual {refund_total} from {[(item.expected_ntd, item.actual_ntd, item.remaining_ntd) for item in refunds]}')
-    assert str(refunds[0].due_date) == '2026-11-15'
-
-    with MySqlUnitOfWork(connection) as unit:
-        supplement.execute(_CASE_NO, 'sinopac', 'client_refund', refunds[0].identity, 9600,
-            '2026-11-15', '合成原出款', 'split-deposit-general-refund', 'synthetic-accounting')
-        unit.commit()
-
-    settled = workspace.query(_CASE_NO)
-    refund = next(item for item in settled.client_items if item.obligation_type == 'refund')
-    assert (refund.actual_ntd, refund.remaining_ntd) == (9600, 0)
-    after_cash = cash_snapshot(connection)
-    assert all(row in after_cash[table] for table, rows in cash_before.items() for row in rows)
-    with connection.cursor() as cursor:
+        assert cursor.fetchall() == ()
         cursor.execute("SELECT COALESCE(SUM(amount_ntd),0) total FROM client_ledger_entries "
                        "WHERE case_no=%s AND entry_type='receipt'", (_CASE_NO,))
         assert int(cursor.fetchone()['total']) == 12000
+    assert cash_snapshot(connection) == cash_before
 
 
 @pytest.mark.parametrize('connection', (10,), indirect=True)

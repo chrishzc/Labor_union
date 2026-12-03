@@ -270,7 +270,9 @@ def resolve_subsidy_confirmation(connection, candidate, *, for_update=False):
         plan = state.subsidy_plan(case_no, for_update=for_update)
         if state.arrangement(case_no, for_update=for_update).direct_confirmed:
             raise ValueError("subsidy_direct_arrangement_active")
-        if plan.selected_scheme not in (None, scheme):
+        if plan.selected_scheme is None:
+            raise ValueError("subsidy_scheme_selection_required")
+        if plan.selected_scheme != scheme:
             raise ValueError('subsidy_confirmation_plan_conflict')
         case = build_accounting_workspace(connection).query(case_no, for_update=for_update)
         if scheme == 'split' and '補助' not in (source.get('memo') or '') and not (
@@ -556,9 +558,27 @@ def _preview_multi_staff_installments(
     return tuple(plans), None
 
 
+def _subsidy_plan_freeze_state(
+    cursor: Cursor,
+    case_no: str,
+    handoff_reason: str | None,
+    *,
+    lock: bool,
+) -> bool:
+    from infrastructure.mysql.accounting_freeze import (
+        is_case_accounting_intervened,
+        is_subsidy_plan_accounting_frozen,
+    )
+
+    if is_subsidy_plan_accounting_frozen(cursor, case_no, lock=lock):
+        return True
+    return handoff_reason is not None and is_case_accounting_intervened(cursor, case_no, lock=lock)
+
+
 def preview_manual_subsidy_plan(
     connection: Any, case_no: str, scheme: str, version: int, *, for_update: bool = False, bank_candidate: bool = False,
 ) -> SubsidyPlanPreview:
+    from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
     from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace, query_subsidy_payable_handoff
     from subsystems.finance_import.accounting_workspace import SubsidyPlanPayable
     from domains.client_finance.obligation_planning import confirmed_subsidy_return_plan
@@ -595,8 +615,21 @@ def preview_manual_subsidy_plan(
     payables, refund = (), None
     installments: tuple[SubsidyPlanStaffInstallments, ...] = ()
     only = not handoff.service_completed
+    manual_reminder: str | None = None
     with connection.cursor() as cursor:
         completed_on = query_subsidy_completion_date(cursor, case_no, for_update=for_update)
+        handoff_reason = (
+            handoff.client_subsidy_reason
+            if scheme == 'advance'
+            else handoff.staff_subsidy_reason
+            if scheme == 'split'
+            else None
+        )
+        if not blocker and not bank_candidate and _subsidy_plan_freeze_state(
+            cursor, case_no, handoff_reason, lock=for_update,
+        ):
+            only = True
+            manual_reminder = ACCOUNTING_FREEZE_REMINDER
         if not blocker and not only and scheme != 'direct' and case.subsidy_ntd != 0:
             blocker = handoff.client_subsidy_reason if scheme == 'advance' else handoff.staff_subsidy_reason
             if not blocker and completed_on is None:
@@ -648,14 +681,18 @@ def preview_manual_subsidy_plan(
                         p.amount, p.due_date.isoformat() if p.due_date else None)
                     for plan in installments for p in plan.portions
                 )
-    fingerprint = fingerprint_payload({'case':case_no,'scheme':scheme,'version':version,
+    fingerprint_source = {'case':case_no,'scheme':scheme,'version':version,
         'S':case.subsidy_ntd,'T':case.staff_receivable_ntd,'only':only,
         'payables':[(p.identity,p.recipient,p.amount_ntd,p.due_date) for p in payables],
         'sources':[(p.identity,p.version,p.expected_ntd,p.actual_ntd,p.due_date) for p in (*case.client_items,*case.staff_items)],
         'blocker':blocker,
-        'replace_unpaid_client_only':[plan.identity for plan in installments if plan.replace_unpaid_client_only]})
+        'replace_unpaid_client_only':[plan.identity for plan in installments if plan.replace_unpaid_client_only]}
+    if manual_reminder is not None:
+        fingerprint_source['manual_adjustment_reminder'] = manual_reminder
+    fingerprint = fingerprint_payload(fingerprint_source)
     return SubsidyPlanPreview(case_no,scheme,version,case.subsidy_ntd,case.staff_receivable_ntd,only,
-        payables,blocker,fingerprint,refund,installments)
+        payables,blocker,fingerprint,refund,installments,
+        manual_adjustment_reminder=manual_reminder)
 
 
 def persist_previewed_staff_installments(cursor: Cursor, preview: SubsidyPlanPreview) -> None:
@@ -669,7 +706,7 @@ def persist_previewed_staff_installments(cursor: Cursor, preview: SubsidyPlanPre
 
 def apply_manual_subsidy_plan(connection: Any, preview: SubsidyPlanPreview, actor: str, key: str) -> None:
     from shared_kernel.identities import ActorContext
-    if not preview.blocker:
+    if not preview.blocker and not preview.confirmation_only:
         if preview.refund_plan is not None:
             source = f'{preview.case_no}:manual-plan:{preview.plan_version + 1}'
             persist_confirmed_refund(connection, preview.case_no, preview.refund_plan,

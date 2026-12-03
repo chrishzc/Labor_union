@@ -24,6 +24,7 @@ class SubsidyPlanApplyResult:
     case_no: str
     applied_version: int
     plan: CaseSubsidyPlan
+    manual_adjustment_reminder: str | None = None
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,7 @@ class SubsidyPlanPreview:
     fingerprint: PreviewFingerprint
     refund_plan: ClientSubsidyReturnPlan | None = None
     installments: tuple[SubsidyPlanStaffInstallments, ...] = ()
+    manual_adjustment_reminder: str | None = None
 
 
 class AccountingConflict(ValueError):
@@ -301,7 +303,12 @@ class AccountingWorkspace:
                 self.state.append_subsidy_plan(case_no, expected_version + 1, scheme, actor, key)
                 if preview is not None and self.subsidy_plan_apply is not None:
                     self.subsidy_plan_apply(preview, actor, key)
-                result = SubsidyPlanApplyResult(case_no, expected_version + 1, self.state.subsidy_plan(case_no))
+                result = SubsidyPlanApplyResult(
+                    case_no,
+                    expected_version + 1,
+                    self.state.subsidy_plan(case_no),
+                    manual_adjustment_reminder=preview.manual_adjustment_reminder if preview is not None else None,
+                )
             self.state.commit()
             return result
         except Exception:

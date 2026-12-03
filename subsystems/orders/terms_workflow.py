@@ -5,16 +5,19 @@ Description: 協調 Orders Terms 的 Query／Preview／Apply、跨域影響與�
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, timedelta
 from enum import StrEnum
 from typing import Any
 
 from domains.client_finance.obligation_planning import (
+    ClientFinanceTermsSourceFacts,
+    ClientSettlementProjection,
     build_preassignment_client_finance_terms_impact,
     build_client_finance_terms_impact,
     deposit_gate_override_survives_terms_impact,
 )
+from domains.client_finance.reconciliation import PaymentStage
 from domains.orders.lifecycle import (
     OrderLifecycleStatus,
     build_financial_correction_lifecycle_impact,
@@ -36,6 +39,7 @@ from domains.scheduling.generation import (
     build_preassignment_cooking_correction_candidate,
     build_preassignment_terms_candidate,
 )
+from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
 from shared_kernel.clock import BusinessClock
 from shared_kernel.errors import TypedError
 from shared_kernel.errors import ErrorCategory
@@ -103,6 +107,7 @@ class TermsWorkflowFacts:
     confirmed_service_dates: tuple[Any, ...] = ()
     actual_end_date: date | None = None
     historical_correction: HistoricalRepricingPlan | None = None
+    accounting_frozen: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +165,7 @@ class OrderTermsPreview:
     requires_formal_apply: bool = True
     historical_correction: HistoricalRepricingPlan | None = None
     actual_start_date: date | None = None
+    accounting_freeze_reminder: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +183,7 @@ class OrderTermsReceipt:
     official_service_day_count: int
     official_service_hours: float | int
     preview_fingerprint: Any
+    accounting_freeze_reminder: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -552,6 +559,7 @@ class OrderTermsWorkflow:
         if floor_fee_correction:
             change_identity = f"floor-fee:{facts.order.case_no}:order:{facts.order.version + 1}"
         if not facts.scheduling.segments:
+            accounting_freeze_reminder = None
             change_identity = f"terms:{scheduling.case_no}:order:{facts.order.version + 1}"
             if facts.client_finance is None and facts.payroll is None:
                 client_finance = None
@@ -593,26 +601,40 @@ class OrderTermsWorkflow:
             if actual_start is not None:
                 lifecycle_facts = replace(lifecycle_facts, actual_start_date=actual_start)
                 finance_facts = replace(finance_facts, effective_start_date=actual_start)
-            client_finance = build_client_finance_terms_impact(
-                finance_facts, effective_schedule_terms, scheduling, change_identity
-            )
-            payroll_builder = build_payroll_rate_correction_impact if reuses_assignments else build_payroll_terms_impact
-            payroll = payroll_builder(
-                facts.payroll, scheduling, effective_schedule_terms, change_identity
-            )
-            lifecycle = build_terms_lifecycle_impact(
-                replace(lifecycle_facts, deposit_gate_override_active=
-                        deposit_gate_override_survives_terms_impact(finance_facts, client_finance)),
-                effective_schedule_terms,
-                scheduling,
-                client_finance.settlement,
-                self._clock.now(),
-            )
+            if facts.accounting_frozen and not floor_fee_correction:
+                client_finance = None
+                payroll = None
+                lifecycle = build_terms_lifecycle_impact(
+                    lifecycle_facts,
+                    effective_schedule_terms,
+                    scheduling,
+                    _frozen_client_settlement(finance_facts),
+                    self._clock.now(),
+                )
+                accounting_freeze_reminder = ACCOUNTING_FREEZE_REMINDER
+            else:
+                client_finance = build_client_finance_terms_impact(
+                    finance_facts, effective_schedule_terms, scheduling, change_identity
+                )
+                payroll_builder = build_payroll_rate_correction_impact if reuses_assignments else build_payroll_terms_impact
+                payroll = payroll_builder(
+                    facts.payroll, scheduling, effective_schedule_terms, change_identity
+                )
+                lifecycle = build_terms_lifecycle_impact(
+                    replace(lifecycle_facts, deposit_gate_override_active=
+                            deposit_gate_override_survives_terms_impact(finance_facts, client_finance)),
+                    effective_schedule_terms,
+                    scheduling,
+                    client_finance.settlement,
+                    self._clock.now(),
+                )
+                accounting_freeze_reminder = None
         if floor_fee_correction:
             lifecycle = build_financial_correction_lifecycle_impact(
                 facts.lifecycle, facts.actual_end_date, self._clock.now())
         result = _preview_result(facts, proposed_terms, scheduling, client_finance, payroll, lifecycle,
-                                 replacement_service_dates)
+                                 replacement_service_dates,
+                                 accounting_freeze_reminder=accounting_freeze_reminder)
         result = replace(result, actual_start_date=actual_start)
         if floor_fee_correction:
             if result.scheduling_replacement_required:
@@ -871,6 +893,36 @@ def _scheduling_candidate(facts, proposed_terms, *, preserve_assignment_dates=Fa
     )
 
 
+def _frozen_client_settlement(source: ClientFinanceTermsSourceFacts) -> ClientSettlementProjection:
+    by_stage = {item.payment_stage: item for item in source.existing_obligations}
+    deposit = by_stage.get(PaymentStage.DEPOSIT)
+    deposit_settled = bool(
+        deposit is not None
+        and (
+            deposit.contracted_amount.is_zero
+            or (deposit.formal_history_exists and deposit.net_settled_amount.amount >= deposit.contracted_amount.amount)
+        )
+    )
+    all_settled = (
+        bool(source.existing_obligations)
+        and source.open_nonstage_obligation_count == 0
+        and all(
+            item.contracted_amount.is_zero
+            or (item.formal_history_exists and item.net_settled_amount.amount >= item.contracted_amount.amount)
+            for item in source.existing_obligations
+        )
+    )
+    return ClientSettlementProjection(
+        deposit_settled,
+        all_settled,
+        fingerprint_payload({
+            "mode": "accounting_frozen",
+            "deposit_settled": deposit_settled,
+            "all_formal_obligations_settled": all_settled,
+        }),
+    )
+
+
 def _preview_result(
     facts,
     proposed_terms,
@@ -881,6 +933,7 @@ def _preview_result(
     replacement_service_dates=None,
     *,
     preserve_confirmed_dates: bool = False,
+    accounting_freeze_reminder: str | None = None,
 ):
     planned_end_date = _planned_end_date(
         scheduling,
@@ -949,8 +1002,10 @@ def _preview_result(
                 planned_end_date,
                 confirmed_service_date_candidate,
                 scheduling_replacement_required,
+                accounting_freeze_reminder=accounting_freeze_reminder,
             )
         ),
+        accounting_freeze_reminder=accounting_freeze_reminder,
     )
 
 
@@ -964,8 +1019,10 @@ def _preview_fingerprint_payload(
     planned_end_date,
     confirmed_service_date_candidate,
     scheduling_replacement_required,
+    *,
+    accounting_freeze_reminder: str | None = None,
 ):
-    return {
+    payload = {
         "case_no": facts.order.case_no,
         "terms": proposed_terms.canonical_payload(),
         "order_version": facts.order.version,
@@ -1006,6 +1063,9 @@ def _preview_fingerprint_payload(
             }
         ),
     }
+    if accounting_freeze_reminder is not None:
+        payload["accounting_freeze_reminder"] = accounting_freeze_reminder
+    return payload
 
 
 def _scheduling_payload(scheduling):
@@ -1057,6 +1117,7 @@ def _build_receipt(preview):
         sum(len(item.service_dates) for item in assignments) if preview.scheduling_replacement_required else 0,
         sum(item.actual_hours for item in assignments) if preview.scheduling_replacement_required else 0,
         preview.fingerprint,
+        accounting_freeze_reminder=preview.accounting_freeze_reminder,
     )
 
 

@@ -510,7 +510,7 @@ def _assemble_facts(
     if office_first_schedule:
         dated_assignments = _service_dates_by_assignment(schedule_rows)
         assignment_rows = tuple(row for row in assignment_rows if row["id"] in dated_assignments)
-    return _facts_from_rows(
+    facts = _facts_from_rows(
         order_row,
         aggregate_row,
         generation_row,
@@ -522,6 +522,16 @@ def _assemble_facts(
         confirmed_service_date_version,
         confirmed_service_dates,
     )
+    if omit_preassignment_downstream and assignment_rows and not omit_payroll_details:
+        if _is_accounting_frozen(cursor, str(order_row["case_no"]), lock):
+            facts = replace(facts, accounting_frozen=True)
+    return facts
+
+
+def _is_accounting_frozen(cursor: Any, case_no: str, lock: bool) -> bool:
+    from infrastructure.mysql.accounting_freeze import is_case_accounting_intervened
+
+    return is_case_accounting_intervened(cursor, case_no, lock=lock)
 
 
 def _load_actual_start_payroll_version(cursor, case_no):

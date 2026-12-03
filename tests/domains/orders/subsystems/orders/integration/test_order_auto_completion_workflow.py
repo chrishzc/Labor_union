@@ -335,6 +335,8 @@ def test_formal_completion_forms_baseline_payment_date_without_a_subsidy_plan(mo
                         lambda *args: SimpleNamespace(selected_scheme=None))
     monkeypatch.setattr("infrastructure.mysql.automatic_client_accounting.synchronize_terminal_subsidy_return",
                         lambda *args, **kwargs: None)
+    monkeypatch.setattr("infrastructure.mysql.order_auto_completion_repository._is_accounting_intervened",
+                        lambda *args: False)
 
     repository = CompletionRepository(facts)
     completion = AutoCompleteOrderService(repository, _UnitOfWork)
@@ -354,6 +356,23 @@ def test_formal_completion_forms_baseline_payment_date_without_a_subsidy_plan(mo
         ),
         ("SELECT status,actual_end_date FROM orders WHERE case_no=%s", ("G05-CASE",)),
     ]
+
+
+def test_formal_completion_skips_accounting_sync_when_case_intervened(monkeypatch):
+    connection = _SqlConnection()
+    request = _request()
+    called = []
+    monkeypatch.setattr("infrastructure.mysql.order_auto_completion_repository._is_accounting_intervened",
+                        lambda *args: True)
+    monkeypatch.setattr(payroll_rebuild_repository, "MySqlPayrollRebuildRepository",
+                        lambda *args: called.append("payroll"))
+    monkeypatch.setattr("infrastructure.mysql.automatic_client_accounting.synchronize_terminal_subsidy_return",
+                        lambda *args, **kwargs: called.append("client"))
+
+    MySqlOrderAutoCompletionRepository(connection).synchronize_completion_accounting(request, 77)
+
+    assert called == []
+    assert connection.cursor_value.statements == []
 
 
 def test_auto_completion_event_immediately_forms_financial_principal_lock():
