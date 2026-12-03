@@ -268,6 +268,42 @@ describe('weekly operations report clients', () => {
     expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/v1/operations-reports/weekly/metrics/2026-08-24');
     expect(fetchMock.mock.calls[1]?.[1]?.body).toBe(JSON.stringify({ promotion_count: null, inquiry_count: 0 }));
   });
+
+  it('結案週允許 period_end_date 落在該週週一至週日之間，未結案週或超界仍拒絕', async () => {
+    const baseRow = WEEKLY_OPERATIONS_REPORT.service_rows[0];
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(jsonResponse({
+      ...WEEKLY_OPERATIONS_RESPONSE,
+      data: {
+        ...WEEKLY_OPERATIONS_REPORT,
+        service_rows: [{
+          ...baseRow,
+          completed: true,
+          period_start_date: '2026-11-30',
+          period_end_date: '2026-12-04',
+        }],
+      },
+    }));
+    const valid = await weeklyOperationsReportQueryClient.query('2026-08-20', '2026-08-26');
+    expect(valid.service_rows[0]?.period_end_date).toBe('2026-12-04');
+
+    for (const badPeriod of [
+      { completed: false, period_start_date: '2026-11-30', period_end_date: '2026-12-04' },
+      { completed: true, period_start_date: '2026-11-30', period_end_date: '2026-11-29' },
+      { completed: true, period_start_date: '2026-11-30', period_end_date: '2026-12-07' },
+    ]) {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(jsonResponse({
+        ...WEEKLY_OPERATIONS_RESPONSE,
+        data: {
+          ...WEEKLY_OPERATIONS_REPORT,
+          service_rows: [{ ...baseRow, ...badPeriod }],
+        },
+      }));
+      await expect(weeklyOperationsReportQueryClient.query('2026-08-20', '2026-08-26')).rejects.toMatchObject({
+        code: 'WEEKLY_REPORT_PERIOD_MISMATCH',
+        message: '服務工時列不是星期一至星期日。',
+      });
+    }
+  });
 });
 
 function legacyResponse() {

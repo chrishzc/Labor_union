@@ -129,7 +129,7 @@ class _Repository:
     def __init__(self):
         self.profile = {
             "client_id": 7, "client_profile_version": 0, "name": "王小明", "gender": "女",
-            "phone": "0912345678", "city": "新竹市", "address": "新竹市東區一號",
+            "phone": "0912345678", "city": "新竹市", "district": "東區", "address": "新竹市東區一號",
             "residence_type": "電梯大樓", "delivery_type": "自然產", "baby_info": "初生兒", "notes": "無",
         }
         self.admin_receipts = {}

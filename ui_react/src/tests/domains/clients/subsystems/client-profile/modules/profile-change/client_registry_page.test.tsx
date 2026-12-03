@@ -1340,6 +1340,39 @@ describe('Client registry owner editing', () => {
     expect(screen.queryByText('第一案晚回應')).not.toBeInTheDocument();
     expect(screen.getByText('第二案紀錄')).toBeInTheDocument();
   });
+
+  it('shows disabled district field for read-only citizen detail and hides it for non-citizen', () => {
+    const base = ClientRegistryDetailSchema.parse(detail);
+    const readOnlyCitizen = {
+      ...base,
+      client: {
+        ...base.client,
+        values: { ...base.client.values, district: '東區', identity_status: '一般市民' },
+        field_capabilities: {
+          ...base.client.field_capabilities,
+          district: { owner: 'client_profile', editable: false, reason: 'read_only_role', options: ['東區', '北區', '香山'] },
+        },
+      },
+    } satisfies typeof base;
+    const { rerender } = render(<ClientRegistryDetailEditor detail={readOnlyCitizen} onRefresh={async () => readOnlyCitizen} onStateChange={() => undefined} />);
+    const districtSelect = screen.getByLabelText(/區域/);
+    expect(districtSelect).toBeDisabled();
+    expect(districtSelect).toHaveValue('東區');
+
+    const nonCitizen = {
+      ...base,
+      client: {
+        ...base.client,
+        values: { ...base.client.values, district: null, identity_status: '非市民' },
+        field_capabilities: {
+          ...base.client.field_capabilities,
+          district: { owner: 'client_profile', editable: false, reason: 'non_citizen_not_applicable', options: null },
+        },
+      },
+    } satisfies typeof base;
+    rerender(<ClientRegistryDetailEditor detail={nonCitizen} onRefresh={async () => nonCitizen} onStateChange={() => undefined} />);
+    expect(screen.queryByLabelText(/區域/)).not.toBeInTheDocument();
+  });
 });
 
 vi.mock('../../../../../../../api/finance_import/finance_accounting_client', () => ({financeAccountingClient: {query: vi.fn().mockRejectedValue(new Error('synthetic unavailable summary'))}}));

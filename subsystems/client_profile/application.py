@@ -246,8 +246,8 @@ def _with_derived_district(profile: ClientProfileView, changes: Mapping[str, str
     if "city" in effective or "address" in effective or ("identity_status" in effective and not profile.values.get("district")):
         next_city = effective.get("city", profile.values.get("city", ""))
         next_address = effective.get("address", profile.values.get("address", ""))
-        derived = derive_citizen_district(next_city, next_address, identity_status=target_identity) or ""
-        if derived != str(profile.values.get("district") or ""):
+        derived = derive_citizen_district(next_city, next_address, identity_status=target_identity)
+        if derived and derived != str(profile.values.get("district") or ""):
             effective["district"] = derived
     return {key: effective[key] for key in sorted(effective)}
 

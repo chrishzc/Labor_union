@@ -583,6 +583,11 @@ def test_hsinchu_district_uses_three_business_labels_and_returns_none_when_unkno
     assert derive_citizen_district("新竹市", "新竹市香山區中華路 3 號") == "香山"
     assert derive_citizen_district("新竹市", "新竹市未分區測試路 4 號") is None
     assert derive_citizen_district("新竹市", "新竹市東區中央路一段 1 號", identity_status="非市民") is None
+    assert derive_citizen_district("", "東區光復路一段100號", identity_status="一般市民") == "東區"
+    assert derive_citizen_district("新竹", "香山區中華路") == "香山"
+    assert derive_citizen_district("台南市", "東區中華東路") is None
+    assert derive_citizen_district("新竹縣", "竹北市東區...") is None
+    assert derive_citizen_district("", "新竹市東區光復路", identity_status="非市民") is None
     assert "c.district" in _CASE_FACTS_SQL
 
 
