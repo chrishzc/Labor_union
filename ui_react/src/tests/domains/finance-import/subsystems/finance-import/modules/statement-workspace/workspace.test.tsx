@@ -40,7 +40,9 @@ function listPage(cases: string[], client = '測試客戶'): FinanceCaseListPage
   })), next_cursor: null, total_count: cases.length, unknown_timeline_count: 0, unresolved_accounting_count: 0 };
 }
 function listAccounting(stage: 'deposit' | 'first' | 'scheme' = 'deposit', completed = false): NonNullable<FinanceCaseListPage['items'][number]['accounting']> {
-  return { case_total_ntd: 10000, ongoing_completed: completed, collection_progress: {
+  return { case_total_ntd: 10000, ongoing_completed: completed,
+    accounting_pending_reasons: [], scheme_pending_reason: null,
+    has_formal_obligations: false, historical_stages: false, collection_progress: {
     stage, sources_complete: true, expected_ntd: 6000, received_ntd: 0, remaining_ntd: 6000, due_date: '2099-11-05',
   } };
 }
