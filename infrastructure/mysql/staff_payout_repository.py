@@ -507,10 +507,11 @@ class MySqlStaffPayoutRepository:
             obligations = (replace(obligations[0], installment_limit=MoneyNTD(remaining)),)
         if selection.event_type is StaffPayoutEventType.PAYOUT and bank_rows and subsidy_split is None:
             from dataclasses import replace
+            sinopac_full = _sinopac_full_settlement_allowed(cursor, bank_rows, obligation_rows, obligations)
             limits = {}
             for row in obligation_rows:
                 if not row.get("has_installments"):
-                    if row.get('requires_funding_split'):
+                    if row.get('requires_funding_split') and not sinopac_full:
                         raise ValueError('staff_installment_funding_unconfirmed')
                     continue
                 formats = {source['format_id'] for source in bank_rows}
@@ -738,6 +739,31 @@ def _read_account_version(cursor, staff_id, *, lock, nowait=False):
     )
     row = cursor.fetchone()
     return 0 if row is None else int(row["aggregate_version"])
+
+
+def _sinopac_full_settlement_allowed(cursor, bank_rows, obligation_rows, obligations) -> bool:
+    """Allow Sinopac full payout when no installments or Taishin subsidy payouts exist."""
+    if not bank_rows or not obligation_rows:
+        return False
+    if any(row.get("format_id") not in _SINOPAC_PAYOUT_FORMATS for row in bank_rows):
+        return False
+    if any(row.get("has_installments") or row.get("funding_not_held") == 0 for row in obligation_rows):
+        return False
+    bank_total = 0
+    for row in bank_rows:
+        amount, valid = _integer_money(row.get("debit"))
+        if not valid or amount.amount <= 0:
+            return False
+        bank_total += amount.amount
+    from domains.staff_payables.reconciliation import project_staff_payable
+    remaining_total = sum(project_staff_payable(item).balance.amount for item in obligations)
+    if not (0 < bank_total <= remaining_total <= bank_total + 100):
+        return False
+    for row in obligation_rows:
+        paid, unconfirmed = _funding_settlements(cursor, row["obligation_identity"])
+        if unconfirmed or paid["subsidy"] > 0:
+            return False
+    return True
 
 
 def _formal_taishin_reopen_cases(cursor, selection) -> tuple[str, ...]:

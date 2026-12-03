@@ -92,6 +92,22 @@ def persist_scheduling_replacement(
     )
 
 
+def load_effective_service_date_bounds(
+    cursor: Any, case_no: str, generation_id: int,
+) -> tuple[date | None, date | None]:
+    cursor.execute(
+        "SELECT MIN(s.work_date) AS first_day, MAX(s.work_date) AS last_day "
+        "FROM staff_schedule s "
+        "JOIN scheduling_generations g ON g.id=s.generation_id AND g.case_no=s.case_no "
+        "JOIN case_staff_assignments a ON a.id=s.assignment_id AND a.generation_id=g.id "
+        "WHERE s.case_no=%s AND g.id=%s AND g.status='effective' AND g.effective_marker=1 "
+        "AND s.effective_marker=1 AND s.is_work_day=1 AND a.status NOT IN ('cancelled','replaced')",
+        (case_no, generation_id),
+    )
+    bounds = cursor.fetchone()
+    return bounds["first_day"], bounds["last_day"]
+
+
 def _carry_confirmed_service_date_adjustment(cursor, command, previous_generation_id, generation_id):
     if command.command_family not in {"scheduling_assignment_plan", "orders_historical_restart_arrangement"}:
         return
