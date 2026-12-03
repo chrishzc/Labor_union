@@ -3,20 +3,21 @@ import {financeAccountingClient,type CaseSubsidyPlan,type SubsidyPlanCommand,typ
 import {ApiHttpError} from '../api/shared/typed_errors';
 import {useUnsavedDraft} from './UnsavedChanges';
 import {accountingReason, fullSubsidyPlanLabels, fullSubsidyDirectTarget} from './case_accounting_presentation';
-export const subsidyPlanLabels={split:'客戶與政府分別入款',advance:'客戶先墊後退',direct:'政府直接付客戶'};
-export const subsidyPlanTargets={split:'補助轉交月嫂，已包含在案件總額內',advance:'補助退還先墊款的客戶',direct:'政府直接付客戶，工會無補助退款應付'};
+export const subsidyPlanLabels={split:'客戶與政府分別入款',advance:'客戶先墊後退',direct:'政府直接發放補助'};
+export const subsidyPlanTargets={split:'補助轉交月嫂，已包含在案件總額內',advance:'補助退還先墊款的客戶',direct:'政府直接發放補助（一般市民付客戶／補助市民付月嫂，不建立工會補助應收應付）'};
 const blockingPlanReasons = new Set([
  'full_subsidy_advance_not_allowed', 'full_subsidy_scheme_source_conflict',
  'full_subsidy_direct_not_ready', 'direct_arrangement_confirmation_required',
+ 'direct_arrangement_subsidy_cash_conflict',
 ]);
-export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[],subsidyAmount,arrangement,canConfirmDirect=false,fullSubsidy=false}:{
+export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[],subsidyAmount,arrangement,fullSubsidy=false}:{
  caseNo:string;source:CaseSubsidyPlan;onSaved:(source:CaseSubsidyPlan|CaseArrangement)=>void;onBack:()=>void;bankMemos?:CaseBankMemo[];
- subsidyAmount?:number|null;arrangement?:CaseArrangement|null;canConfirmDirect?:boolean;fullSubsidy?:boolean;
+ subsidyAmount?:number|null;arrangement?:CaseArrangement|null;fullSubsidy?:boolean;
 }){
  const[plan,setPlan]=useState(source),[choice,setChoice]=useState<SubsidyPlanCommand['scheme']|''>(source.events.at(-1)?.scheme??''),[busy,setBusy]=useState(false),[unknown,setUnknown]=useState(false),[error,setError]=useState('');
  const original=useRef<{command:SubsidyPlanCommand;key:string}|null>(null);
  const baseline=plan.events.at(-1)?.scheme??'';
- const options: readonly SubsidyPlanCommand['scheme'][] = fullSubsidy ? ['split', 'direct'] : ['split', 'advance'];
+ const options: readonly SubsidyPlanCommand['scheme'][] = fullSubsidy ? ['split', 'direct'] : ['split', 'advance', 'direct'];
  const validChoice = choice !== '' && options.includes(choice);
 
  const[preview,setPreview]=useState<SubsidyPlanPreview|null>(null),[checking,setChecking]=useState(false);
@@ -31,7 +32,7 @@ export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[
   <p>本案補助金額：{amount==null?'待確認':new Intl.NumberFormat('zh-TW').format(amount)+' 元'}。方案決定補助款對象，不改各期應繳、已核銷金額或日期。</p>
   <FinanceCaseBankMemos notes={bankMemos}/>
   {arrangement?.events.at(-1)?.action === 'confirm_direct' ? (
-    <FinanceDirectArrangement caseNo={caseNo} action="withdraw_direct" version={arrangement.version} onSaved={onSaved} />
+    <FinanceDirectArrangement caseNo={caseNo} version={arrangement.version} onSaved={onSaved} />
   ) : <>
   <form ref={form} onSubmit={e=>{e.preventDefault();void submit();}}>
    <fieldset className="finance-manual-plan-options" disabled={busy||unknown}><legend>補助款歸屬</legend>{options.map(scheme=><label key={scheme}><input type="radio" name="subsidy-plan" value={scheme} checked={choice===scheme} onChange={()=>setChoice(scheme)}/><span><strong>{fullSubsidy && scheme !== 'advance' ? fullSubsidyPlanLabels[scheme] : subsidyPlanLabels[scheme]}</strong><small>{fullSubsidy && scheme === 'direct' ? fullSubsidyDirectTarget : subsidyPlanTargets[scheme]}</small></span></label>)}</fieldset>
@@ -43,30 +44,26 @@ export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[
    {error&&<p role="alert">{error}</p>}
    <div className="finance-row-actions"><button type="button" disabled={busy||unknown} className="finance-btn-secondary" onClick={onBack}>返回案件</button><button className="finance-btn-primary" disabled={busy||unknown||checking||!preview||selectionBlocked||!validChoice||choice===baseline}>{busy?'正在保存…':'儲存方案'}</button>{error&&!unknown&&<button type="button" disabled={busy} onClick={()=>void reload()}>重新讀取方案</button>}{unknown&&<button type="button" disabled={busy} onClick={()=>{const pending=original.current;if(pending)void execute(pending.command,pending.key);}}>確認原操作結果</button>}</div>
   </form>
-  {!fullSubsidy && arrangement && (canConfirmDirect
-    ? <FinanceDirectArrangement caseNo={caseNo} action="confirm_direct" version={arrangement.version} onSaved={onSaved} />
-    : <p>政府直接退給客戶需先確認本案實收及同案補助金流。</p>)}
   </>}
   {arrangement?.events.at(-1)?.action === 'confirm_direct' && <button type="button" className="finance-btn-secondary" onClick={onBack}>返回案件</button>}
  </section>;
 }
 
-function FinanceDirectArrangement({caseNo,action,version,onSaved}: {
- caseNo:string;action:ArrangementCommand['action'];version:number;onSaved:(arrangement:CaseArrangement)=>void;
+function FinanceDirectArrangement({caseNo,version,onSaved}: {
+ caseNo:string;version:number;onSaved:(arrangement:CaseArrangement)=>void;
 }) {
  const [reason,setReason] = useState('');
  const [busy,setBusy] = useState(false);
  const [unknown,setUnknown] = useState(false);
  const [error,setError] = useState('');
  const pending = useRef<{command:ArrangementCommand;key:string}|null>(null);
- const confirm = action === 'confirm_direct';
  const form = useUnsavedDraft('政府直接退給客戶', {原因:reason}, {
    baseline:{原因:''},busy:busy||unknown,discard:()=>{setReason('');pending.current=null;},
  });
  async function submit() {
    if (busy || !reason.trim()) return;
    const request = pending.current ?? {
-     command: {action,reason:reason.trim(),expected_version:version}, key:crypto.randomUUID(),
+     command: {action:'withdraw_direct' as const,reason:reason.trim(),expected_version:version}, key:crypto.randomUUID(),
    };
    pending.current = request;
    setBusy(true);
@@ -89,13 +86,13 @@ function FinanceDirectArrangement({caseNo,action,version,onSaved}: {
  }
  return <form ref={form} onSubmit={event=>{event.preventDefault();void submit();}}>
    <fieldset disabled={busy}>
-     <legend>{confirm?'確認政府直接退給客戶':'撤回政府直接退給客戶安排'}</legend>
-     <label>{confirm?'直退確認原因':'撤回原因'}
+     <legend>撤回政府直接退給客戶安排</legend>
+     <label>撤回原因
        <textarea value={reason} maxLength={500} disabled={unknown} onChange={event=>setReason(event.target.value)} />
      </label>
      {error && <p role="alert">{error}</p>}
      <button type="submit" className="finance-btn-primary" disabled={!reason.trim()}>
-       {unknown?'確認原直退操作結果':confirm?'確認政府直接退給客戶':'撤回直退安排'}
+       {unknown?'確認原直退操作結果':'撤回直退安排'}
      </button>
    </fieldset>
  </form>;

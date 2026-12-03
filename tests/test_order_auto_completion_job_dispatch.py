@@ -5,12 +5,12 @@ Description: 驗證 Orders Auto Completion 以 canonical Bridge 分頁enqueue、
 
 from datetime import datetime
 import hashlib
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
 from infrastructure.mysql.background_job_repository import BackgroundJob, BackgroundJobRepository
-from infrastructure.mysql.order_auto_completion_job_repository import MySqlAutoCompletionPayrollRecovery
+from infrastructure.mysql.order_auto_completion_job_repository import MySqlAutoCompletionPayrollRecovery, MySqlDueOrderAutoCompletionRepository
 from shared_kernel.clock import TAIPEI_TIME_ZONE
 from subsystems.jobs.command_application import DurableJobAcceptance
 from subsystems.orders.auto_completion_job_dispatch import (
@@ -49,6 +49,24 @@ def _due(case_no, version=0):
         version,
         datetime(2026, 8, 4, 17, tzinfo=TAIPEI_TIME_ZONE),
     )
+
+
+def test_due_order_repository_only_discovers_normal_in_service_orders():
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    completion = datetime(2026, 8, 4, 17)
+    cursor.fetchall.return_value = [{
+        "case_no": "CASE-NORMAL", "lifecycle_version": 2,
+        "completion_instant": completion, "completion_kind": "normal",
+    }]
+    reader = MySqlDueOrderAutoCompletionRepository(connection)
+    assert reader.find_due_orders(completion.replace(tzinfo=TAIPEI_TIME_ZONE), "CASE-0", 20) == (
+        _due("CASE-NORMAL", 2),
+    )
+    sql, params = cursor.execute.call_args.args
+    assert "orders.status = '服務中'" in sql
+    assert "'歷史訂單－服務中'" not in sql
+    assert params == (completion, "CASE-0", 20)
 
 
 def test_dispatcher_pages_due_orders_and_uses_the_due_instant_as_command_time():

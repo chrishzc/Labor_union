@@ -36,7 +36,7 @@ class MySqlDueOrderAutoCompletionRepository:
         with self._connection.cursor() as cursor:
             cursor.execute(
                 _DUE_ORDER_SQL,
-                (evaluation, evaluation, after_case_no or "", limit),
+                (evaluation, after_case_no or "", limit),
             )
             rows = cursor.fetchall()
         return tuple(_due_order(row) for row in rows)
@@ -175,17 +175,6 @@ FROM (
        )
        AND completion_instant <= %s
 
-    UNION ALL
-
-    SELECT
-        orders.case_no,
-        orders.lifecycle_version,
-        TIMESTAMP(DATE_ADD(orders.actual_end_date, INTERVAL 1 DAY), '00:00:00'),
-        'historical'
-    FROM orders
-    WHERE orders.status = '歷史訂單－服務中'
-      AND orders.actual_end_date IS NOT NULL
-      AND orders.actual_end_date < DATE(%s)
 ) AS due
 WHERE due.case_no > %s
 ORDER BY due.case_no

@@ -311,15 +311,13 @@ def test_compact_manual_plan_can_save_before_deposit_cas_replay_and_immutable(ht
     command={'scheme':'advance','expected_version':0}
     first=checked(http.post(url,json=command,headers={'Idempotency-Key':case+':plan1'}))
     assert first['applied_version']==1 and first['plan']['events'][0]['actor']=='admin_user_id:1'
-    direct=http.post(url,json={'scheme':'direct','expected_version':1},headers={'Idempotency-Key':case+':plan2'})
-    assert direct.status_code==422
-    assert direct.json()['detail']['error']['code']=='direct_arrangement_confirmation_required'
-    assert checked(http.get(url))==first['plan']
+    direct=checked(http.post(url,json={'scheme':'direct','expected_version':1},headers={'Idempotency-Key':case+':plan-direct'}))
+    assert direct['applied_version']==2 and direct['plan']['version']==2
     assert compact_finance_image(case)==before
-    second=checked(http.post(url,json={'scheme':'split','expected_version':1},headers={'Idempotency-Key':case+':plan2'}))
-    assert second['applied_version']==2 and second['plan']['version']==2
+    second=checked(http.post(url,json={'scheme':'split','expected_version':2},headers={'Idempotency-Key':case+':plan2'}))
+    assert second['applied_version']==3 and second['plan']['version']==3
     replay=checked(http.post(url,json=command,headers={'Idempotency-Key':case+':plan1'}))
-    assert replay['applied_version']==1 and replay['plan']['version']==2
+    assert replay['applied_version']==1 and replay['plan']['version']==3
     assert http.post(url,json=command,headers={'Idempotency-Key':case+':stale'}).status_code==409
     assert http.post(url,json={'scheme':'split','expected_version':0},headers={'Idempotency-Key':case+':plan1'}).status_code==409
     assert compact_finance_image(case)==before

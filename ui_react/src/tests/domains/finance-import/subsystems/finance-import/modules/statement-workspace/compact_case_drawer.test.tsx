@@ -171,11 +171,27 @@ it('方案未定仍顯示補助，預檢缺件只阻擋建款且先說明本次�
   subsidy_ntd:12000,total_ntd:30000,confirmation_only:false,payables:[],blocker:'客戶實際墊款依據不足',preview_fingerprint:'c'.repeat(64)});
  wrapper(<FinanceSubsidyPlanForm caseNo={caseNo} source={plan} subsidyAmount={12000} onSaved={vi.fn()} onBack={vi.fn()}/>);
  expect(screen.getByText(/本案補助金額：12,000 元/)).toBeVisible();
+ expect(screen.getByRole('radio',{name:/客戶與政府分別入款/})).toBeInTheDocument();
+ expect(screen.getByRole('radio',{name:/客戶先墊後退/})).toBeInTheDocument();
+ expect(screen.getByRole('radio',{name:/政府直接發放補助/})).toBeInTheDocument();
  fireEvent.click(screen.getByRole('radio',{name:/客戶先墊後退/}));
  await screen.findByRole('alert');
  expect(screen.getByRole('alert')).toHaveTextContent('仍可儲存補助方案');
  expect(screen.getByRole('alert')).toHaveTextContent('給付金額待核對');
  expect(financeAccountingClient.saveSubsidyPlan).not.toHaveBeenCalled();
+});
+it('一般市民可選擇方案三並預覽儲存，不建立補助應收應付',async()=>{
+ const saved={case_no:caseNo,version:1,events:[{version:1,scheme:'direct' as const,actor:'甲',created_at:'2026-12-03T00:00:00Z'}]};
+ vi.mocked(financeAccountingClient.previewSubsidyPlan).mockResolvedValue({case_no:caseNo,scheme:'direct',plan_version:0,
+  subsidy_ntd:12000,total_ntd:60000,confirmation_only:false,payables:[],blocker:null,preview_fingerprint:'d'.repeat(64)});
+ vi.mocked(financeAccountingClient.saveSubsidyPlan).mockResolvedValue({case_no:caseNo,applied_version:1,plan:saved});
+ const onSaved=vi.fn();
+ wrapper(<FinanceSubsidyPlanForm caseNo={caseNo} source={plan} subsidyAmount={12000} onSaved={onSaved} onBack={vi.fn()}/>);
+ fireEvent.click(screen.getByRole('radio',{name:/政府直接發放補助/}));
+ await waitFor(()=>expect(screen.getByRole('button',{name:'儲存方案'})).toBeEnabled());
+ fireEvent.click(screen.getByRole('button',{name:'儲存方案'}));
+ await waitFor(()=>expect(onSaved).toHaveBeenCalledWith(saved));
+ expect(vi.mocked(financeAccountingClient.saveSubsidyPlan).mock.calls[0][1]).toEqual({scheme:'direct',expected_version:0,preview_fingerprint:'d'.repeat(64)});
 });
 
 it.each([
@@ -207,27 +223,26 @@ it.each([
  ['零餘額但未結清',false,0,'待退 NT$ 0','結清狀態待核對'],
 ] as const)('政府直退確認後依正式退款餘額顯示（%s）',async(_scenario,settled,remaining,refundState,summary)=>{
  const data=facts();
- const confirmed={case_no:caseNo,version:1,events:[{version:1,action:'confirm_direct' as const,
-  actor:'synthetic',created_at:'2026-11-09T00:00:00Z',reason:'合成證據已查核'}]};
  const refund={identity:'refund',direction:'payable' as const,label:'一般退款',party:'合成客戶',
   expected_ntd:800,actual_ntd:0,remaining_ntd:800,settled:false,has_payment:false,version:'1',due_date:null,obligation_type:'refund'};
  vi.mocked(financeAccountingClient.query).mockResolvedValueOnce({...data,scheme:'unknown',can_confirm_direct:true,
-  arrangement:{case_no:caseNo,version:0,events:[]}})
-  .mockResolvedValue({...data,scheme:'direct',arrangement:confirmed,
+  subsidy_plan:{case_no:caseNo,version:0,events:[]}})
+  .mockResolvedValue({...data,scheme:'direct',subsidy_plan:{case_no:caseNo,version:1,events:[{version:1,scheme:'direct',actor:'synthetic',created_at:'2026-11-05T00:00:00Z'}]},
    client_items:[refund,{...refund,identity:'older-subsidy',label:'原帳補助',expected_ntd:12000,actual_ntd:1000,
     remaining_ntd:remaining,settled,has_payment:true,obligation_type:'subsidy_return'}]});
- vi.mocked(financeAccountingClient.confirmArrangement).mockResolvedValue({case_no:caseNo,applied_version:1,arrangement:confirmed});
+ vi.mocked(financeAccountingClient.previewSubsidyPlan).mockResolvedValue({case_no:caseNo,scheme:'direct',plan_version:0,
+  subsidy_ntd:12000,total_ntd:30000,confirmation_only:false,payables:[],blocker:null,preview_fingerprint:'d'.repeat(64)});
+ vi.mocked(financeAccountingClient.saveSubsidyPlan).mockResolvedValue({case_no:caseNo,applied_version:1,plan:{case_no:caseNo,version:1,events:[{version:1,scheme:'direct',actor:'synthetic',created_at:'2026-11-05T00:00:00Z'}]}});
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
  fireEvent.click(await screen.findByRole('button',{name:'設定補助退款方案'}));
- const submit=screen.getByRole('button',{name:'確認政府直接退給客戶'});
- expect(submit).toBeDisabled();
- fireEvent.change(screen.getByLabelText('直退確認原因'),{target:{value:'合成證據已查核'}});
+ fireEvent.click(screen.getByRole('radio',{name:/政府直接發放補助/}));
+ const submit=screen.getByRole('button',{name:'儲存方案'});
+ await waitFor(()=>expect(submit).toBeEnabled());
  fireEvent.click(submit);
  expect(await screen.findByText('人工確認')).toBeVisible();
- expect(financeAccountingClient.confirmArrangement).toHaveBeenCalledWith(caseNo,{
-  action:'confirm_direct',reason:'合成證據已查核',expected_version:0,
+ expect(financeAccountingClient.saveSubsidyPlan).toHaveBeenCalledWith(caseNo,{
+  scheme:'direct',expected_version:0,preview_fingerprint:'d'.repeat(64),
  },expect.any(String));
- expect(financeAccountingClient.saveSubsidyPlan).not.toHaveBeenCalled();
  expect(screen.getByRole('row',{name:/客戶退款.*一般退款/})).toHaveTextContent('待退 NT$ 800');
  expect(screen.getByText('政府直退／工會不經手')).toBeVisible();
  const originalRefund=screen.getByRole('row',{name:/原補助退款紀錄.*原帳補助/});
@@ -1234,19 +1249,36 @@ it('有效全額補助且尚無應付不以主檔空指派誤判，保留人工�
  expect(screen.queryByRole('button',{name:'更新帳務計算'})).not.toBeInTheDocument();
  expect(financeAccountingClient.saveSubsidyPlan).not.toHaveBeenCalled();
 });
-it('全額免自備案件僅可選方案 1 或方案 3',async()=>{
+it.each([
+ ['split', /方案 1（補助款給月嫂）/],
+ ['direct', /方案 3（政府直撥給月嫂）/],
+] as const)('全額免自備可保存 %s，不提供方案 2 或舊直退確認',async(scheme,label)=>{
+ const emptyPlan={case_no:caseNo,version:0,events:[]};
  vi.mocked(financeAccountingClient.query).mockResolvedValue({
-   ...facts(), scheme:'unknown', full_subsidy:true, subsidy_plan:plan, customer_amount_ntd:0,
-   customer_fully_received:true, scheme_pending_reason:'full_subsidy_scheme_required',
+   ...facts(), scheme:'unknown', full_subsidy:true, subsidy_plan:emptyPlan, customer_amount_ntd:0,
+   full_subsidy_eligibility:true, customer_fully_received:true, scheme_pending_reason:'full_subsidy_scheme_required',
+   can_confirm_direct:false,
  });
+ const preview_fingerprint='d'.repeat(64);
+ vi.mocked(financeAccountingClient.previewSubsidyPlan).mockResolvedValue({case_no:caseNo,scheme,plan_version:0,
+   subsidy_ntd:12000,total_ntd:12000,confirmation_only:false,payables:[],blocker:null,preview_fingerprint});
+ vi.mocked(financeAccountingClient.saveSubsidyPlan).mockResolvedValue({case_no:caseNo,applied_version:1,
+   plan:{case_no:caseNo,version:1,events:[{version:1,scheme,actor:'synthetic',created_at:'2026-11-05T00:00:00Z'}]}});
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
  expect(await screen.findByText('待確認補助撥款方式：方案 1 或方案 3。')).toBeVisible();
  fireEvent.click(screen.getByRole('button',{name:'設定補助退款方案'}));
  const options=within(screen.getByRole('group',{name:'補助款歸屬'}));
  expect(options.getAllByRole('radio')).toHaveLength(2);
- expect(options.getByRole('radio',{name:/方案 1（補助款給月嫂）/})).toBeEnabled();
- expect(options.getByRole('radio',{name:/方案 3（政府直撥給月嫂）/})).toBeEnabled();
  expect(options.queryByRole('radio',{name:/客戶先墊後退/})).not.toBeInTheDocument();
+ expect(screen.queryByRole('button',{name:'確認政府直接退給客戶'})).not.toBeInTheDocument();
+ fireEvent.click(options.getByRole('radio',{name:label}));
+ const submit=screen.getByRole('button',{name:'儲存方案'});
+ await waitFor(()=>expect(submit).toBeEnabled());
+ fireEvent.click(submit);
+ await waitFor(()=>expect(financeAccountingClient.saveSubsidyPlan).toHaveBeenCalledExactlyOnceWith(
+   caseNo,{scheme,expected_version:0,preview_fingerprint},expect.any(String)));
+ expect(financeAccountingClient.previewSubsidyPlan).toHaveBeenCalledWith(caseNo,{scheme,expected_version:0},expect.any(AbortSignal));
+ expect(financeAccountingClient.confirmArrangement).not.toHaveBeenCalled();
 });
 it('同期多筆沿款項ID分列，保留到期日餘額與沖正',async()=>{
  const base=facts();const first=base.client_items.find(item=>item.payment_stage==='first')!;

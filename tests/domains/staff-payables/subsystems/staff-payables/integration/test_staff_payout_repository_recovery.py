@@ -466,3 +466,47 @@ def test_bank_facts_version_is_safe_across_the_json_javascript_boundary() -> Non
     version = _bank_facts_version((row,), None)
 
     assert 0 <= version <= (2**53) - 1
+
+
+def test_sinopac_full_payout_succeeds_without_installments_even_when_requires_funding_split(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+    import infrastructure.mysql.staff_payout_repository as module
+    import infrastructure.mysql.manual_supplement_evidence as evidence
+    from domains.staff_payables.reconciliation import StaffPayableFacts
+    from shared_kernel.money import MoneyNTD
+    from subsystems.staff_payables.payout_reconciliation import StaffPayoutEventType
+
+    repository = module.MySqlStaffPayoutRepository(_Connection())
+    cursor = _Cursor()
+    monkeypatch.setattr(cursor, 'fetchone', lambda: None, raising=False)
+    monkeypatch.setattr(evidence, 'manual_source_matches', lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(module, '_load_bank_accounts', lambda *_: ())
+    monkeypatch.setattr(module, '_load_obligation_events', lambda *_: ())
+    monkeypatch.setattr(module, '_obligation_facts', lambda *_: (StaffPayableFacts('obligation:60k', 7, MoneyNTD(60000)),))
+    monkeypatch.setattr(module, '_load_blocking_anomalies', lambda *_: {})
+    monkeypatch.setattr(repository, '_outgoing_bank_facts', lambda *_: ())
+    monkeypatch.setattr(repository, '_reopen_fact', lambda *_: None)
+    monkeypatch.setattr(module, '_bank_facts_version', lambda *_: 1)
+    monkeypatch.setattr(module, '_funding_settlements', lambda *_args, **_kwargs: ({'client': 0, 'subsidy': 0}, False))
+
+    selection = SimpleNamespace(event_type=StaffPayoutEventType.PAYOUT, difference_mode=None, obligation_identities=('obligation:60k',))
+    obligation = {'obligation_identity': 'obligation:60k', 'case_no': 'CASE-60K', 'has_installments': False, 'requires_funding_split': True, 'funding_not_held': 1}
+
+    # 足額 60,000（或含 15 元手續費 59,985）永豐出款可正常核銷
+    for debit in (60000, 59985):
+        source = {'transaction_date': date(2026, 12, 1), 'currency': 'TWD', 'format_id': 'sinopac', 'memo': '', 'debit': debit}
+        facts = repository._assemble_facts(cursor, selection, 7, 1, (source,), (obligation,), True)
+        assert facts.obligations[0].obligation_identity == 'obligation:60k'
+        assert facts.obligations[0].installment_limit is None
+
+    # 未足額的部分永豐出款 (24,000) 在 requires_funding_split 下仍須阻擋
+    partial_source = {'transaction_date': date(2026, 12, 1), 'currency': 'TWD', 'format_id': 'sinopac', 'memo': '', 'debit': 24000}
+    with pytest.raises(ValueError, match='staff_installment_funding_unconfirmed'):
+        repository._assemble_facts(cursor, selection, 7, 1, (partial_source,), (obligation,), True)
+
+    # 已有 P台 補助出款時仍須阻擋
+    monkeypatch.setattr(module, '_funding_settlements', lambda *_args, **_kwargs: ({'client': 0, 'subsidy': 12000}, False))
+    full_source = {'transaction_date': date(2026, 12, 1), 'currency': 'TWD', 'format_id': 'sinopac', 'memo': '', 'debit': 60000}
+    with pytest.raises(ValueError, match='staff_installment_funding_unconfirmed'):
+        repository._assemble_facts(cursor, selection, 7, 1, (full_source,), (obligation,), True)

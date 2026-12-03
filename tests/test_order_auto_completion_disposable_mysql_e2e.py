@@ -98,6 +98,29 @@ def test_real_leave_apply_stales_old_completion_then_recomputed_completion_succe
     _assert_auto_delta(after_leave, after_completion, status="訂單完成", actual_end="2026-08-05")
 
 
+def test_unrestarted_historical_order_is_not_discovered_until_normal_service():
+    from infrastructure.mysql.mysql_adapter import get_connection
+    from infrastructure.mysql.order_auto_completion_job_repository import MySqlDueOrderAutoCompletionRepository
+
+    bootstrap(_arguments())
+    _seed_case()
+    connection = get_connection()
+    try:
+        reader = MySqlDueOrderAutoCompletionRepository(connection)
+        evaluation_at = datetime.fromisoformat("2026-08-06T12:00:00+08:00")
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE orders SET status=%s WHERE case_no=%s", ("歷史訂單－服務中", _CASE_NO))
+        connection.commit()
+        assert _CASE_NO not in {order.case_no for order in reader.find_due_orders(evaluation_at, None, 20)}
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE orders SET status=%s WHERE case_no=%s", ("服務中", _CASE_NO))
+        connection.commit()
+        due = {order.case_no: order for order in reader.find_due_orders(evaluation_at, None, 20)}
+        assert due[_CASE_NO].completion_kind == "normal"
+    finally:
+        connection.close()
+
+
 def _auto_apply(*, expected_version, key, evaluation_at):
     workflow, connection = _auto_workflow()
     try:
