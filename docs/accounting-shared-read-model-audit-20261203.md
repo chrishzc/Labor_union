@@ -122,3 +122,12 @@
 | 已付對照：同樣跨月、原金額全額核銷、薪資金額不變 | 不取消、不改原日期及付款分配 | 原應付保留 2027/12/15，原付款連結仍在，對照通過。 |
 
 這已證明舊日期由 Payroll 在產生更正動作時帶入、又被 writer 寫進**新應付**，不是 LIFF／抽屜才讀錯。仍未走正式 Apply、MySQL、前端或重新配對；正式入口驗收同案比對班表最後一天、新應付 `due_date`、付款清冊／銀行配對月份與原付款連結。保持一般無雙倍薪、不含人工拆款；這個重現不代表其他情境已驗。修正仍只應改未付的新預計日期，不改已付原始帳。
+
+## 對照使用者提供的獨立覆核（同版 `30c4ee375a9dab37400732072c9b705c947a46f9`）
+
+| 項目 | 交叉結果 |
+| --- | --- |
+| LIFF 暫停核銷款 | **已確認條件不同，未證實本人查閱違規。** [LIFF 有日期及未排日期的摘要／交易 SQL](https://github.com/chrishzc/Labor_union/blob/30c4ee375a9dab37400732072c9b705c947a46f9/infrastructure/mysql/staff_payout_self_service_query_repository.py#L125-L222) 沒用款源暫停篩選；[出款清冊](https://github.com/chrishzc/Labor_union/blob/30c4ee375a9dab37400732072c9b705c947a46f9/infrastructure/mysql/accounts_payable_export_sources.py#L449-L461) 有，Staff Payables 在正式出款預覽另擋。出款資格不等於本人能否查閱原薪資或原付款。先處理正常建帳／更正造成的暫停，再核對正式讀取契約，不能靠套用 WHERE 把過往薪資與收付從本人畫面刪掉。 |
+| LIFF 更正列混入交易 | **隔離 SQL 重現條件差，不代表正常寫入可達。** 摘要排除 `staff-handover:`，有日期、未排日期的交易 SQL 都沒排除。程式依指派、案件、付款日把交易併入已存在的摘要，所以落在相同分組才會混入；沒有對應摘要的孤立交易不會另外顯示。兩組合成資料（同一付款日及無付款日）均重現：摘要實付 1,000，交易帶出 1,000 及 2,000，另一位月嫂資料未帶入。但 2,000 的更正列付款連結是刻意植入；[正式出款的義務載入](https://github.com/chrishzc/Labor_union/blob/30c4ee375a9dab37400732072c9b705c947a46f9/infrastructure/mysql/staff_payout_repository.py#L630-L645) 排除更正列。須先查其他合法歷史來源是否能留下這種連結，若無就只作契約反例，不把它當現行 UI 缺陷。 |
+| 手動選案與無付款日期 | **已確認手動導向可用，不等於可自動核銷。** [銀行明細](https://github.com/chrishzc/Labor_union/blob/30c4ee375a9dab37400732072c9b705c947a46f9/subsystems/finance_import/query.py#L1598-L1615) 在 `due_date_missing` 仍回 `requires_selection: true`，這是保留原入口；[自動配對](https://github.com/chrishzc/Labor_union/blob/30c4ee375a9dab37400732072c9b705c947a46f9/infrastructure/mysql/finance_import_owning_domain_composite.py#L1348-L1371) 仍不猜付款月份。接著驗原手動 Preview／Apply 在缺正式付款日時的實際回應；在那之前，不能從 `requires_selection` 推斷它會正式入帳。 |
+| 規格連結、版本、CI | 已確認 main 的規格 27 為「歷史訂單生命週期與服務天數帳務正式規格」；目前本文件的連結已是正確檔名。草稿基底已對齊本版；較舊 SHA 是先前證據固定版本，不改寫成最新實跑。確認 [main 的 Python push CI](https://github.com/chrishzc/Labor_union/actions/runs/47021260391) 通過；Historical job 只接 PR 與手動執行，不以這個 push CI 算 MySQL 或端到端通過。 |
