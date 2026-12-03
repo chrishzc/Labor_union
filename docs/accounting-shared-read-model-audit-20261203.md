@@ -88,3 +88,15 @@
 按本次要核對的業務流程：歷史單人沒有正式排班時以案件條件粗估；歷史案更正成多月嫂並已成功儲存正式排班時，按每人的正式班表細估，仍沿用歷史計薪規則，不補算歷史雙倍薪。不要為舊資料補造班表。
 
 現行補建不完全按這條分流：[單人](https://github.com/chrishzc/Labor_union/blob/91eb9d94848df4e30e0b6eda94adc3e37f970e18/subsystems/payroll/historical_baseline_obligation_sync.py#L257-L281)依序讀歷史更正明細、案件總天數、班表天數；[多人](https://github.com/chrishzc/Labor_union/blob/91eb9d94848df4e30e0b6eda94adc3e37f970e18/subsystems/payroll/historical_baseline_obligation_sync.py#L427-L440)優先採每人歷史明細、沒有才讀生效班表，兩者均無時不拿整案天數攤給同一人。更早已有正式歷史歸屬更正事件時，[補建直接回讀更正後應付](https://github.com/chrishzc/Labor_union/blob/91eb9d94848df4e30e0b6eda94adc3e37f970e18/subsystems/payroll/historical_baseline_obligation_sync.py#L174-L192)，不再跑上述兩支。此處是否有實際錯取，需要用正式更正入口儲存後回讀；不從讀取優先序推定已算錯。前述方案二 +1 元衝突來自測試欄位被刻意改動，與粗估／細估模式切換無關。
+
+## 舊規格與舊模組清理（非正常流程不列缺口）
+
+本節以目前決策對照 `main` `91eb9d94848df4e30e0b6eda94adc3e37f970e18`，將**規格互斥**、**正式入口仍在使用的舊行為**、**可刪除的孤立實作**分開。先找現行入口、呼叫者、正式驗收與資料讀回，再決定取代、合併或刪除。此輪沒有實際刪檔或修改產品，沒有宣告任何核心模組已無使用者。
+
+| 清理對象 | 現況與處置 |
+| --- | --- |
+| Payroll §3.2 舊規格及對應架構書 | [正式需求 03 §3.2](https://github.com/chrishzc/Labor_union/blob/91eb9d94848df4e30e0b6eda94adc3e37f970e18/.arch-map/requirements/03_Payroll_Domain.md#L76-L79) 和[歷史薪資架構書](https://github.com/chrishzc/Labor_union/blob/91eb9d94848df4e30e0b6eda94adc3e37f970e18/.arch-map/domains/payroll/subsystems/payroll/modules/historical-service-accounting.md#L11-L21) 明寫「先建正式應付，款源／分期／付款日後補」。不是程式偶然漏接，而是舊契約；應隨新版將該條、架構敘述、舊正向測試與現行入口一起改掉。**保留**單人歷史案件不用補造班表的計薪、原應付與已核銷承接、逐人來源及重送防重。不因刪舊規格一併刪掉歷史補建入口。 |
+| 正式更正服務歸屬／代班後另確認人工拆款 | [正式需求 03](https://github.com/chrishzc/Labor_union/blob/91eb9d94848df4e30e0b6eda94adc3e37f970e18/.arch-map/requirements/03_Payroll_Domain.md#L134-L140) 仍要求保存人工分期的待核對，[歷史需求 27](https://github.com/chrishzc/Labor_union/blob/91eb9d94848df4e30e0b6eda94adc3e37f970e18/.arch-map/requirements/27_%E6%AD%B7%E5%8F%B2%E8%A8%82%E5%96%AE%E7%94%9F%E5%91%BD%E9%80%B1%E6%9C%9F%E8%88%87%E6%9C%8D%E5%8B%99%E5%A4%A9%E6%95%B8%E5%B8%B3%E5%8B%99%E6%AD%A3%E5%BC%8F%E8%A6%8F%E6%A0%BC.md#L120-L126) 也允許先存班表、薪資待核對。核對一般和歷史兩條入口各自採用哪些句子。若共用流程接管並實測通過，再移除「正式班表已生效但薪資仍待第二次確認」的舊規格、畫面、獨立 Apply 及工作流中只為此行為存在的分支。現有 [funding-review 路由](https://github.com/chrishzc/Labor_union/blob/91eb9d94848df4e30e0b6eda94adc3e37f970e18/api/routes/official_service_date_correction.py#L131-L163) 仍可被正式呼叫，不能先當死碼刪掉；已保存待處理事件是否仍需讀回／結束，要先從可用測試或歷史遷移契約核對，不私自刪 DB 事件。 |
+| 驗收資料與舊測試 | 方案二人為改成 7,201 元的資料，只是負向測試；不當作現場漏帳、不新增人工流程來處理。改掉把「寫出一筆未安排付款的正式應付」當通過的斷言，保留正常 7,200＋5,600 與已付款不變的對照。既有銀行沖正、真實來源檢查及跨月分期不能跟著刪。 |
+
+清理驗收：一般／歷史正式入口、粗估／細估、方案一分銀行及已付款保護仍按原業務通過；同一份生效班表不再有兩套重算分支。每個刪除項需有替代入口與引用檢查；沒有證明不再被正式使用的先保留。來源不足的歷史紀錄只保留資料核對責任，不因此擴張正常畫面或流程。
