@@ -1682,7 +1682,7 @@ it.each([undefined,0,'0'])('ordinary accounting strict client accepts subsidy co
   expect(decoded.client_items[0].has_payment).toBe(false);
   vi.mocked(financeAccountingClient.query).mockResolvedValue(decoded);
   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-  await screen.findByRole('region',{name:'各期繳款與通知，可左右捲動'});
+  await screen.findByRole('region',{name:'各期繳款明細，可左右捲動'});
   expect(screen.queryByText(/補助抵充/)).not.toBeInTheDocument();
  }finally{request.mockRestore();token.mockRestore();}
 });
@@ -1706,7 +1706,7 @@ it.each([
   expect(decoded.client_items[0].remaining_ntd).toBe(remaining);
   vi.mocked(financeAccountingClient.query).mockResolvedValue(decoded);
   wrapper(<><FinanceCaseAccounting initialCase={caseNo} embedded/><ClientRegistryAccountingSummary caseNo={caseNo} revision={0}/></>);
-  const drawer=within(await screen.findByRole('region',{name:'各期繳款與通知，可左右捲動'}));
+  const drawer=within(await screen.findByRole('region',{name:'各期繳款明細，可左右捲動'}));
   const drawerRow=drawer.getByRole('row',{name:/subsidy-covered-original/});
   expect(drawerRow).toHaveTextContent('已收 NT$ 36,000');
   expect(drawerRow).toHaveTextContent('補助抵充 NT$ 12,000');
@@ -1885,7 +1885,7 @@ it.skipIf(!subsidyCoverageContractPath).each([false,true])('隔離 MySQL 方案�
   expect(decoded.client_items.reduce((sum,item)=>sum+Number(item.actual_ntd),0)).toBe(36000);
   vi.mocked(financeAccountingClient.query).mockResolvedValue(decoded);
   wrapper(<FinanceCaseAccounting initialCase={currentCase} embedded/>);
-  const drawer=within(await screen.findByRole('region',{name:'各期繳款與通知，可左右捲動'}));
+  const drawer=within(await screen.findByRole('region',{name:'各期繳款明細，可左右捲動'}));
   const rows=drawer.getAllByRole('row',{name:/補助抵充/});
   expect(rows).toHaveLength(multiStage?2:1);
   for(const row of rows){
@@ -1911,7 +1911,7 @@ it.skipIf(!subsidyCoverageContractPath)('隔離 MySQL 期別歧義由正式 API 
   vi.mocked(financeAccountingClient.query).mockResolvedValue(decoded);
   wrapper(<FinanceCaseAccounting initialCase={currentCase} embedded/>);
   expect(await screen.findByText('本案已有多筆補助出款，原紀錄無法確認各筆抵充哪些款項。')).toBeVisible();
-  const drawer=within(screen.getByRole('region',{name:'各期繳款與通知，可左右捲動'}));
+  const drawer=within(screen.getByRole('region',{name:'各期繳款明細，可左右捲動'}));
   expect(drawer.getAllByText('待收 NT$ 6,000')).toHaveLength(2);
   expect(drawer.queryByText(/補助抵充 NT\$/)).not.toBeInTheDocument();
  }finally{request.mockRestore();token.mockRestore();}
