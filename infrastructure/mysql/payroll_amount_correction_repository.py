@@ -35,6 +35,23 @@ def _digest(command):
     return sha256(json.dumps({k:getattr(command,k) for k in command.__dataclass_fields__},sort_keys=True,ensure_ascii=False,default=str).encode()).hexdigest()
 
 
+def historical_payable_case_has_payment_history(cursor, case_no: str, *, lock: bool = False) -> bool:
+    """Use payment history, not net balances, to guard creation of a first payable."""
+    suffix = " FOR UPDATE" if lock else ""
+    for sql in (
+        "SELECT id FROM client_ledger_entries WHERE case_no=%s AND entry_type<>'adjustment' LIMIT 1",
+        "SELECT id FROM historical_client_payment_events WHERE case_no=%s LIMIT 1",
+        "SELECT id FROM historical_staff_payout_events WHERE case_no=%s LIMIT 1",
+        "SELECT o.obligation_identity FROM staff_obligations o WHERE o.case_no=%s "
+        "AND (o.payout_history_exists=1 OR EXISTS (SELECT 1 FROM staff_payout_obligation_links l "
+        "WHERE l.obligation_identity=o.obligation_identity)) LIMIT 1",
+    ):
+        cursor.execute(sql + suffix, (case_no,))
+        if cursor.fetchone():
+            return True
+    return False
+
+
 class MySqlPayrollAmountRepository:
     def __init__(self,connection):
         self.connection=connection
@@ -75,6 +92,11 @@ class MySqlPayrollAmountRepository:
             if len(assignments) != 1:
                 raise PayrollAmountConflict("historical_payable_assignment_not_unique")
             owner = (int(assignments[0]["id"]), command.case_no, command.staff_id, "service_pay", "payable_to_staff")
+
+            if command.obligation_identity is None and historical_payable_case_has_payment_history(
+                cursor, command.case_no, lock=True,
+            ):
+                raise PayrollAmountConflict("historical_payable_payment_evidence_exists")
 
             cursor.execute("INSERT IGNORE INTO payroll_case_accounts(case_no) VALUES(%s)", (command.case_no,))
             cursor.execute("SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s FOR UPDATE", (command.case_no,))

@@ -132,6 +132,17 @@ it.each([
   expect(screen.queryByText('補建未付應付', { selector: 'summary' })).not.toBeInTheDocument();
 });
 
+it('尚無應付但後端已判案件有收付歷史時只提供唯讀查核', () => {
+  const reason = '本案已有核銷、付款或結清紀錄，只能查核，不可補建未付應付。';
+  render(<HistoricalPayableEditor item={{
+    ...pending, source: 'order_facts', disposition: 'paid_or_settled', reason,
+    obligation_identity: null, current_event_id: null, amount_due_ntd: null, balance_ntd: null,
+  }} onSaved={vi.fn()} />);
+  expect(screen.getByText(reason)).toBeInTheDocument();
+  expect(screen.queryByText('補建未付應付', { selector: 'summary' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /同步月嫂應付|更正應付/ })).not.toBeInTheDocument();
+});
+
 it('已結清款項只顯示查核原因', () => {
   render(<HistoricalPayableEditor item={{
     ...pending, disposition: 'paid_or_settled', obligation_identity: 'original-42',

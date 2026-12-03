@@ -88,9 +88,12 @@ def decide_subsidy_handoff(facts: SubsidyHandoffFacts) -> SubsidyPayableHandoff:
         elif facts.has_customer_subsidy_payable or (facts.customer_subsidy_paid_ntd or 0) > 0:
             staff_reason = '補助轉交月嫂與既有客戶補助退款矛盾，保留原款項並待確認。'
         elif (facts.bank_candidate and (facts.customer_paid_ntd or 0) > facts.total_ntd) or (
-            not facts.bank_candidate and facts.corrected_split_self_pay_ntd != self_pay and (
+            not facts.bank_candidate and (
                 (facts.customer_paid_ntd or 0) > self_pay
-                or facts.customer_amount_ntd not in (self_pay, facts.total_ntd)
+                or (
+                    facts.customer_amount_ntd not in (self_pay, facts.total_ntd)
+                    and facts.corrected_split_self_pay_ntd != self_pay
+                )
             )
         ):
             staff_reason = '客戶期款或實收款金額與分別入款安排不符，請由原帳務流程核對。'

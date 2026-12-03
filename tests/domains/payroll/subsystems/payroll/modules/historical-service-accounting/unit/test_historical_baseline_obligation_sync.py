@@ -462,6 +462,37 @@ def test_staff_availability_preserves_reopened_formal_dates_and_estimates_only_m
     assert connection.selects[0][1] == ("CASE-1",)
 
 
+@pytest.mark.parametrize("has_customer_subsidy_payable", [False, True])
+def test_staff_availability_respects_full_subsidy_handoff_conflict(monkeypatch, has_customer_subsidy_payable):
+    from domains.staff_payables.subsidy_handoff import SubsidyHandoffFacts, decide_subsidy_handoff
+    from infrastructure.mysql.case_staff_accounting_repository import query_case_staff_accounting_availability
+
+    connection = ReadOnlyConnection(
+        _availability_root(staff_payment_due_date=None), (_availability_source(),), ({
+            "assignment_id": 17, "staff_id": 3, "staff_name": "合成月嫂甲",
+            "obligation_identity": "staff-existing:17", "due_date": None, "expected_ntd": 12000,
+            "has_installments": False, "missing_installment_date": False,
+        },),
+    )
+    handoff = decide_subsidy_handoff(SubsidyHandoffFacts(
+        "split", "unknown", False, "歷史訂單－服務完成", 12000, 12000, 0, 0,
+        0, 0, 0, 0, has_customer_subsidy_payable, full_subsidy_order=True,
+    ))
+    assert (handoff.staff_subsidy_reason is not None) is has_customer_subsidy_payable
+    monkeypatch.setattr("infrastructure.mysql.accounting_workspace_repository.query_subsidy_payable_handoff",
+                        lambda _connection, _case_no: handoff)
+
+    (available,) = query_case_staff_accounting_availability(connection, "CASE-1")
+
+    expected_reasons = ("historical_payroll_due_date_missing",)
+    if has_customer_subsidy_payable:
+        expected_reasons += ("historical_payroll_funding_source_missing",)
+    assert available.pending_reasons == expected_reasons
+    assert available.estimated_subsidy_date == (None if has_customer_subsidy_payable else "2027-01-15")
+    assert available.estimated_self_pay_date is None
+    assert available.obligation_identities == ("staff-existing:17",)
+
+
 def test_staff_availability_retains_existing_payables_when_original_assignment_is_missing():
     from infrastructure.mysql.case_staff_accounting_repository import query_case_staff_accounting_availability
 

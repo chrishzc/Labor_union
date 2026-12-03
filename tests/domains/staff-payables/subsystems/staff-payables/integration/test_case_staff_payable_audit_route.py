@@ -165,6 +165,71 @@ def test_historical_lookup_record_unpaid_and_correct_due_date():
         assert sum(row["amount_ntd"] for row in exported.json()["data"]["rows"] if case_no in row["case_numbers"]) == 12000
 
 
+@pytest.mark.skipif(
+    not os.getenv("LABOR_UNION_TEST_MYSQL_DATABASE", "").startswith("lu_test_")
+    or os.getenv("DB_DATABASE") != os.getenv("LABOR_UNION_TEST_MYSQL_DATABASE"),
+    reason="requires an explicitly configured disposable lu_test_* MySQL database",
+)
+@pytest.mark.parametrize("reversed_receipt", [False, True], ids=["partial-receipt", "reversed-to-zero"])
+def test_historical_first_payable_refuses_cash_history_in_lookup_and_apply(reversed_receipt):
+    token = uuid4().hex[:12]
+    case_no, staff_name = f"PAYABLE-FREEZE-{token}", f"合成月嫂-{token}"
+    _adopt_synthetic_case(case_no, staff_name, token)
+    app = FastAPI()
+    app.include_router(finance_reports.router)
+    app.include_router(accounting_differences.router)
+    principal = AdminPrincipal(7, "finance", "Finance", "system_admin")
+    app.dependency_overrides[require_admin] = lambda: principal
+    app.dependency_overrides[require_system_admin] = lambda: principal
+    connection = get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO client_ledger_entries (case_no,entry_type,amount_ntd,occurred_on,"
+                "reconciliation_reference,idempotency_key,actor,reason) "
+                "VALUES (%s,'receipt',1000,'2025-01-02',%s,%s,'synthetic','partial receipt evidence')",
+                (case_no, token, f"{token}-receipt"),
+            )
+            if reversed_receipt:
+                cursor.execute(
+                    "INSERT INTO client_ledger_entries (case_no,entry_type,amount_ntd,occurred_on,"
+                    "reconciliation_reference,reversal_of_entry_id,idempotency_key,actor,reason) "
+                    "VALUES (%s,'reversal',1000,'2025-01-03',%s,%s,%s,'synthetic','reverse receipt')",
+                    (case_no, token, cursor.lastrowid, f"{token}-reversal"),
+                )
+        connection.commit()
+
+        def snapshot():
+            with connection.cursor() as cursor:
+                result = {}
+                for table in ("staff_obligations", "staff_obligation_events", "payroll_case_accounts", "payroll_outbox"):
+                    cursor.execute(f"SELECT * FROM {table} WHERE case_no=%s", (case_no,))
+                    result[table] = cursor.fetchall()
+                return result
+
+        before = snapshot()
+        assert not before["staff_obligations"]
+        connection.rollback()
+        with TestClient(app) as client:
+            lookup = client.get(
+                "/api/v1/finance-reports/accounts-payable/historical-lookup",
+                params={"keyword": case_no, "target_month": "2025-02"},
+            )
+            assert lookup.status_code == 200, lookup.text
+            item, = lookup.json()["data"]
+            assert item["disposition"] == "paid_or_settled"
+            assert item["obligation_identity"] is None and item["balance_ntd"] is None
+            response = client.post(f"/api/v1/orders/{case_no}/payroll/historical-unpaid-payable", json={
+                "staff_id": item["staff_id"], "amount_ntd": 12000, "due_date": "2025-02-15",
+                "confirmed_unpaid": True, "evidence": "Synthetic register", "key": token,
+            })
+            assert response.status_code == 409, response.text
+            assert response.json()["detail"]["error"]["code"] == "historical_payable_payment_evidence_exists"
+        assert snapshot() == before
+    finally:
+        connection.close()
+
+
 def _adopt_synthetic_case(case_no, staff_name, token):
     connection = get_connection()
     try:

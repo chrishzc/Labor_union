@@ -16,6 +16,7 @@ from shared_kernel.money import MoneyNTD
 from subsystems.staff_payables.accounts_payable_export import CaseStaffPayableAuditItem, ClientRefundExportFact, StaffPayableExportFact
 from infrastructure.mysql.order_terms_read_model import select_current_assignments, select_scheduling_aggregate
 from infrastructure.mysql.payroll_installments import installment_export_sql
+from infrastructure.mysql.payroll_amount_correction_repository import historical_payable_case_has_payment_history
 from infrastructure.mysql.staff_payable_correction_sql import staff_obligation_funding_not_held
 
 
@@ -87,14 +88,32 @@ class MySqlStaffPayableExportSource:
                 cursor.execute("SELECT id,name FROM staff WHERE id IN (" + ",".join("%s" for _ in missing) + ")",
                                tuple(item["staff_id"] for item in missing))
                 names = {int(row["id"]): row["name"] for row in cursor.fetchall()}
+            history_blocks_creation = (
+                order_rows[0]["status"] in {
+                    OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+                    OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
+                }
+                and (bool(missing) or not items)
+                and (
+                    bool(order_rows[0].get("historical_accounting_settled"))
+                    or order_rows[0]["status"] == OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED
+                    or historical_payable_case_has_payment_history(cursor, case_no)
+                )
+            )
         missing_items = tuple(_missing_case_audit_item({**row, "staff_id": assignment["staff_id"] if assignment else None,
             "recipient_name": names.get(int(assignment["staff_id"])) if assignment else None})
             for row in order_rows for assignment in (missing or (() if items else (None,))))
+        if history_blocks_creation:
+            missing_items = tuple(replace(
+                item, disposition="paid_or_settled",
+                reason="本案已有核銷、付款或結清紀錄，只能查核，不可補建未付應付。",
+            ) for item in missing_items)
         unpaid_statuses = {"pending", "partially_paid"}
         if order_rows[0]["status"] in {
             OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
             OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
-        } and (missing_items or any(item.payment_status in unpaid_statuses for item in items)):
+        } and ((missing_items and not history_blocks_creation)
+               or any(item.payment_status in unpaid_statuses for item in items)):
             from subsystems.payroll.historical_baseline_obligation_sync import synchronize_historical_payroll
 
             outcome = synchronize_historical_payroll(self._connection, case_no, dry_run=True)
@@ -121,7 +140,7 @@ class MySqlStaffPayableExportSource:
                 for item in missing_items:
                     person = outcomes_by_staff.get(item.staff_id, []) if item.staff_id is not None else []
                     reason = _audit_reason_from_outcome(person[0], item.reason) if len(person) == 1 else item.reason
-                    missing_results.append(replace(item, reason=reason))
+                    missing_results.append(replace(item, reason=reason) if not history_blocks_creation else item)
                 missing_items = tuple(missing_results)
             else:
                 attribution_pending = outcome.get("reason") == "historical_payroll_attribution_pending"
@@ -137,7 +156,7 @@ class MySqlStaffPayableExportSource:
                 )
                 missing_items = tuple(
                     replace(item, reason=_audit_reason_from_outcome(outcome, item.reason))
-                    if outcome_staff in (None, item.staff_id) else item
+                    if not history_blocks_creation and outcome_staff in (None, item.staff_id) else item
                     for item in missing_items
                 )
         return items + missing_items
@@ -533,7 +552,9 @@ ORDER BY obligations.staff_id, obligations.obligation_identity
 
 
 _STAFF_PAYABLE_CASE_ORDER_FACTS_SQL = """
-SELECT orders.case_no,orders.staff_payment_due_date,orders.status
+SELECT orders.case_no,orders.staff_payment_due_date,orders.status,
+       EXISTS (SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no=orders.case_no)
+           AS historical_accounting_settled
 FROM orders
 WHERE orders.case_no = %s
 """

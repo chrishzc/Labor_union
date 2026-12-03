@@ -71,7 +71,8 @@ interface HistoricalPayableEditorProps {
 
 export function HistoricalPayableEditor(props: HistoricalPayableEditorProps) {
   const { item, onSaved, recheckRequired } = props;
-  const useSync = item.disposition !== 'paid_or_settled' && (!item.obligation_identity || item.effective_due_date === null);
+  if (item.disposition === 'paid_or_settled') return <HistoricalPayableCorrection item={item} onSaved={onSaved} />;
+  const useSync = !item.obligation_identity || item.effective_due_date === null;
   if (useSync) {
     const canEstablish = !recheckRequired && item.source === 'order_facts' && item.staff_id !== null
       && item.obligation_identity === null && item.current_event_id === null
@@ -87,10 +88,10 @@ export function HistoricalPayableEditor(props: HistoricalPayableEditorProps) {
   }
   if (recheckRequired) return <>
     <HistoricalPayableSync {...props} />
-    {item.disposition !== 'paid_or_settled' && <details className="case-accounting-card">
+    <details className="case-accounting-card">
       <summary>查看更正應付</summary>
       <HistoricalPayableCorrection item={item} onSaved={onSaved} />
-    </details>}
+    </details>
   </>;
   return <HistoricalPayableCorrection item={item} onSaved={onSaved} />;
 }
@@ -286,8 +287,8 @@ function HistoricalPayableCorrection({ item, onSaved, establish = false }: {
   const [error, setError] = useState('');
   const command = useRef<HistoricalUnpaidPayableCommand | null>(null);
   const validAmount = /^\d+$/.test(amount) && Number(amount) > 0 && Number(amount) <= 9999999999;
-  const editable = establish || (item.staff_id !== null && item.obligation_identity !== null
-    && item.current_event_id !== null && item.disposition !== 'paid_or_settled' && item.balance_ntd === item.amount_due_ntd);
+  const editable = item.disposition !== 'paid_or_settled' && (establish || (item.staff_id !== null
+    && item.obligation_identity !== null && item.current_event_id !== null && item.balance_ntd === item.amount_due_ntd));
   const title = establish ? '補建未付應付' : '更正應付';
   const amountLabel = establish ? '應付薪資金額' : '原應付金額';
   const dueDateLabel = establish ? '預計付款日' : '原付款日';

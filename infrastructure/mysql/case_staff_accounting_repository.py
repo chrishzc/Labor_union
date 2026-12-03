@@ -135,7 +135,8 @@ def query_case_staff_accounting_availability(
                         handoff = query_subsidy_payable_handoff(connection, case_no)
                         total = int(formal[0]["expected_ntd"])
                         subsidy = handoff.subsidy_ntd
-                        if (handoff.full_subsidy and subsidy == total and handoff.scheme != "advance"):
+                        if (handoff.staff_subsidy_reason is None and handoff.full_subsidy
+                                and subsidy == total and handoff.scheme != "advance"):
                             funding_known = True
                             estimated_subsidy = funding_due_date(end_date, directly_subsidized=True).isoformat()
                         elif (handoff.staff_subsidy_reason is None

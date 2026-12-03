@@ -67,6 +67,15 @@ def test_split_routes_only_formal_remaining_subsidy_within_total_and_never_pays_
     assert aggregate_accounts_payable_rows((exhausted,), ()) == ()
 
 
+@pytest.mark.parametrize('paid, blocked', [(18000, False), (18001, True)])
+def test_corrected_split_self_pay_never_bypasses_customer_cash_cap(paid, blocked):
+    decision = handoff(manual_scheme='split', corrected_split_self_pay_ntd=18000,
+                       customer_amount_ntd=20000, customer_paid_ntd=paid)
+
+    expected = '客戶期款或實收款金額與分別入款安排不符，請由原帳務流程核對。' if blocked else None
+    assert decision.staff_subsidy_reason == expected
+
+
 @pytest.mark.parametrize('paid', [None, 0, 18000])
 def test_advance_choice_without_real_customer_advance_cannot_authorize_a_refund(paid):
     assert '墊款依據不足' in handoff(customer_paid_ntd=paid).client_subsidy_reason
