@@ -11,6 +11,7 @@ from infrastructure.mysql.order_auto_completion_job_repository import (
     MySqlDueOrderAutoCompletionRepository,
 )
 from shared_kernel.clock import SystemBusinessClock
+from subsystems.jobs.command_application import DurableJobCommandApplication
 from subsystems.orders.auto_completion_job_dispatch import AutoCompletionJobDispatcher
 
 
@@ -29,7 +30,7 @@ def _dispatch_once(page_size: int):
     try:
         dispatcher = AutoCompletionJobDispatcher(
             MySqlDueOrderAutoCompletionRepository(connection),
-            BackgroundJobRepository(connection),
+            DurableJobCommandApplication(BackgroundJobRepository(connection), connection),
         )
         return dispatcher.dispatch_due_orders(SystemBusinessClock().now(), page_size)
     finally:
