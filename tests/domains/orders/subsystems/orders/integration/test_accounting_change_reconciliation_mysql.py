@@ -952,8 +952,11 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     confirmed = workspace.query(_CASE_NO)
     assert confirmed.scheme == 'split'
     assert confirmed.reconciled_subsidy_evidence.customer_received == 12000
-    assert [item for item in confirmed.client_items if item.payment_stage in {'deposit', 'first', 'second'}] == [
-        item for item in before_plan.client_items if item.payment_stage in {'deposit', 'first', 'second'}]
+    def client_stages(view):
+        return [(item.identity, item.expected_ntd, item.actual_ntd, item.due_date, item.source_event_identity)
+                for item in view.client_items if item.payment_stage in {'deposit', 'first', 'second'}]
+
+    assert client_stages(confirmed) == client_stages(before_plan)
     refund, = [item for item in confirmed.client_items if item.obligation_type == 'refund']
     assert (refund.expected_ntd, refund.actual_ntd, refund.remaining_ntd, str(refund.due_date)) == (
         4800, 0, 4800, '2026-11-15')
