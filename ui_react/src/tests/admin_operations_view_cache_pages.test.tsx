@@ -1,0 +1,195 @@
+import { act, render, screen, waitFor } from '@testing-library/react';
+import { useEffect, useState } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AdminOperationsViewProvider, useAdminOperationsViews } from '../pages/admin_operations_view_cache';
+import { FinanceCaseList } from '../components/FinanceCaseList';
+import { NotificationTasksPage } from '../pages/NotificationTasksPreviewPage';
+import { financeAccountingClient, type FinanceCaseListPage } from '../api/finance_import/finance_accounting_client';
+import { notificationTasksClient } from '../api/line_notifications/notification_tasks_client';
+import { notifyCaseAccountingChanged, subscribeCaseAccountingChanges } from '../api/shared/case_accounting_changes';
+import { ADMIN_SESSION_UNAUTHORIZED_EVENT } from '../api/shared/transport';
+import { UnsavedChangesProvider } from '../components/UnsavedChanges';
+
+const sampleCaseListPage: FinanceCaseListPage = {
+  items: [
+    {
+      order: {
+        case_no: 'CASE-CACHE-001',
+        client_name: '快取測試客戶',
+        order_status: '訂單成立',
+        identity_status: '一般市民',
+        service_days: 10,
+        start_date: '2026-12-01',
+        end_date: '2026-12-10',
+        actual_start_date: '2026-12-01',
+        actual_end_date: '2026-12-10',
+        staff_name: '月嫂甲',
+        total_employer_self_pay_payable: 24000,
+      },
+      accounting: {
+        case_total_ntd: 36000,
+        collection_progress: {
+          stage: 'first',
+          sources_complete: true,
+          expected_ntd: 20000,
+          received_ntd: 0,
+          remaining_ntd: 20000,
+          due_date: '2026-12-01',
+        },
+        ongoing_completed: false,
+        accounting_pending_reasons: [],
+        scheme_pending_reason: null,
+        has_formal_obligations: true,
+        historical_stages: false,
+        full_subsidy: false,
+        estimate_stage: null,
+      },
+      accounting_read_failed: false,
+      client_line_bound: true,
+      client_line_name: 'LINE客戶',
+    },
+  ],
+  total_count: 1,
+  next_cursor: null,
+  unknown_timeline_count: 0,
+  unresolved_accounting_count: 0,
+};
+
+describe('AdminOperationsViewProvider cache & SWR behavior', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    window.location.hash = '#finance';
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('reuses 30s FinanceCaseList cache across remount, invalidates on case accounting change, and resets on 401', async () => {
+    const querySpy = vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue(sampleCaseListPage);
+
+    function Harness({ showList }: { showList: boolean }) {
+      const views = useAdminOperationsViews();
+      const [revision, setRevision] = useState(0);
+      useEffect(() => subscribeCaseAccountingChanges(() => {
+        views.invalidateFinance();
+        setRevision(v => v + 1);
+      }), [views]);
+      return (
+        <div>
+          <span data-testid="cache-has-entry">{String(Boolean(views.finance.caseList.read(JSON.stringify(['', 'ongoing', 'all', 'all', null]))))}</span>
+          {showList && <FinanceCaseList revision={revision} onCase={() => {}} />}
+        </div>
+      );
+    }
+
+    const view = render(
+      <UnsavedChangesProvider>
+        <AdminOperationsViewProvider>
+          <Harness showList />
+        </AdminOperationsViewProvider>
+      </UnsavedChangesProvider>,
+    );
+
+    await screen.findByText('CASE-CACHE-001');
+    expect(querySpy).toHaveBeenCalledTimes(1);
+
+    // Unmount and remount FinanceCaseList within 30s -> cache hit, no extra API call
+    view.rerender(
+      <UnsavedChangesProvider>
+        <AdminOperationsViewProvider>
+          <Harness showList={false} />
+        </AdminOperationsViewProvider>
+      </UnsavedChangesProvider>,
+    );
+    view.rerender(
+      <UnsavedChangesProvider>
+        <AdminOperationsViewProvider>
+          <Harness showList />
+        </AdminOperationsViewProvider>
+      </UnsavedChangesProvider>,
+    );
+    expect(screen.getByText('CASE-CACHE-001')).toBeInTheDocument();
+    expect(querySpy).toHaveBeenCalledTimes(1);
+
+    // Accounting mutation invalidates cache -> refetches
+    act(() => {
+      notifyCaseAccountingChanged('CASE-CACHE-001');
+    });
+    await waitFor(() => expect(querySpy).toHaveBeenCalledTimes(2));
+
+    // 401 unauthorized event resets entire AdminOperationsViews instance
+    act(() => {
+      window.dispatchEvent(new CustomEvent(ADMIN_SESSION_UNAUTHORIZED_EVENT, { detail: { rejectedToken: 'expired' } }));
+    });
+    await waitFor(() => expect(querySpy).toHaveBeenCalledTimes(3));
+  });
+
+  it('always refetches NotificationTasksPage on mount and focus (stale-while-revalidate, never 30s skip)', async () => {
+    window.location.hash = '#notifications';
+    const catalogSpy = vi.spyOn(notificationTasksClient, 'catalog').mockResolvedValue([
+      {
+        source: 'deposit',
+        label: '訂金待通知',
+        category_id: 'payments',
+        category_label: '款項與群組',
+        group: 'reminder',
+        count: 1,
+        unavailable: false,
+      },
+    ]);
+    const listSpy = vi.spyOn(notificationTasksClient, 'list').mockResolvedValue({
+      source: 'deposit',
+      items: [
+        {
+          id: 'dep-1',
+          source: 'deposit',
+          title: '待繳訂金通知',
+          summary: 'CASE-NOTIF-001',
+          case_no: 'CASE-NOTIF-001',
+          time: '2026-12-03T10:00:00+08:00',
+          tag: '待通知',
+          reference_id: null,
+          unavailable_reason: null,
+        },
+      ],
+      total_count: 1,
+      next_cursor: null,
+    });
+
+    const view = render(
+      <UnsavedChangesProvider>
+        <AdminOperationsViewProvider>
+          <NotificationTasksPage />
+        </AdminOperationsViewProvider>
+      </UnsavedChangesProvider>,
+    );
+
+    await screen.findAllByText('CASE-NOTIF-001');
+    const initialCatalogCalls = catalogSpy.mock.calls.length;
+    const initialListCalls = listSpy.mock.calls.length;
+    expect(initialCatalogCalls).toBeGreaterThanOrEqual(1);
+    expect(initialListCalls).toBeGreaterThanOrEqual(1);
+
+    // Focus event must trigger immediate refetch (never skipped)
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await waitFor(() => expect(catalogSpy.mock.calls.length).toBeGreaterThan(initialCatalogCalls));
+    await waitFor(() => expect(listSpy.mock.calls.length).toBeGreaterThan(initialListCalls));
+    const afterFocusCatalogCalls = catalogSpy.mock.calls.length;
+    const afterFocusListCalls = listSpy.mock.calls.length;
+
+    // Remounting within 30s renders cached snapshot immediately AND still refetches
+    view.unmount();
+    render(
+      <UnsavedChangesProvider>
+        <AdminOperationsViewProvider>
+          <NotificationTasksPage />
+        </AdminOperationsViewProvider>
+      </UnsavedChangesProvider>,
+    );
+    await waitFor(() => expect(catalogSpy.mock.calls.length).toBeGreaterThan(afterFocusCatalogCalls));
+    await waitFor(() => expect(listSpy.mock.calls.length).toBeGreaterThan(afterFocusListCalls));
+  });
+});

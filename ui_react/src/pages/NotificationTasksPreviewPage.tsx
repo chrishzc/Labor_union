@@ -17,6 +17,7 @@ import { useUnsavedNavigation } from '../components/UnsavedChanges';
 import { formatTaipeiDateTime } from '../shared/taipeiTime';
 import { LineDeliveryTaskActions } from '../components/LineDeliveryTaskActions';
 import { LineNotificationFailureActions } from '../components/LineNotificationFailureActions';
+import { isViewAccessDenied, useAdminOperationsViews } from './admin_operations_view_cache';
 import './NotificationTasksPreviewPage.css';
 
 const ALL_TASKS = { id: 'all', label: '全部事項', icon: Inbox };
@@ -89,13 +90,14 @@ function row(item:NotificationItem):Row {
 }
 const PAGE_SIZE = 6;
 export function NotificationTasksPage() {
+  const views = useAdminOperationsViews();
   const {requestLeave}=useUnsavedNavigation();
   const legacyTarget = legacyDeliveryTarget(window.location.hash);
   const [group,setGroup]=useState('all');
   const [search,setSearch]=useState('');
   const [page,setPage]=useState(1);const [selectedId,setSelectedId]=useState('');const [notice,setNotice]=useState('');
-  const [catalog,setCatalog]=useState<NotificationCatalog>([]);
-  const [pools,setPools]=useState<Partial<Record<NotificationSource,NotificationPage>>>({});
+  const [catalog,setCatalog]=useState<NotificationCatalog>(() => views.notifications.snapshot?.catalog ?? []);
+  const [pools,setPools]=useState<Partial<Record<NotificationSource,NotificationPage>>>(() => views.notifications.snapshot?.pools ?? {});
   const [sourceReads,setSourceReads]=useState<Partial<Record<NotificationSource,SourceRead>>>({});
   const [queryError,setQueryError]=useState('');const [loading,setLoading]=useState(true);const [moreBusy,setMoreBusy]=useState(false);
   const [revision,setRevision]=useState(0);const [busy,setBusy]=useState(false);const [expanded,setExpanded]=useState('');
@@ -107,9 +109,18 @@ export function NotificationTasksPage() {
     setSourceReads(old => ({...old, [source]: state}));
   }, []);
   const recordRefreshFailure = useCallback((source: NotificationSource, error: unknown) => {
-    if (sourceAccessLost(error)) setPools(old => ({...old, [source]: undefined}));
+    if (isViewAccessDenied(error)) views.reset();
+    if (sourceAccessLost(error)) {
+      setPools(old => {
+        const next = {...old, [source]: undefined};
+        if (views.notifications.snapshot) {
+          views.notifications.snapshot = {...views.notifications.snapshot, pools: next};
+        }
+        return next;
+      });
+    }
     setSourceRead(source, {kind: 'refresh-failed', message: notificationFailure(error)});
-  }, [setSourceRead]);
+  }, [setSourceRead, views]);
   useEffect(()=>{
     const abort=new AbortController();const version=++generation.current;
     importFieldLoadedPages.current = 1;
@@ -117,7 +128,11 @@ export function NotificationTasksPage() {
     void client.catalog(abort.signal).then(async sources=>{
       if(abort.signal.aborted)return;
       setCatalog(sources);
-      setPools(old => Object.fromEntries(sources.map(({source}) => [source, old[source]])));
+      setPools(old => {
+        const next = Object.fromEntries(sources.map(({source}) => [source, old[source]]));
+        views.notifications.snapshot = { catalog: sources, pools: next, updatedAt: Date.now() };
+        return next;
+      });
       setGroup(previous=>previous==='all' || sources.some(source=>categoryId(source)===previous) ? previous : 'all');
       await Promise.all(sources.map(async source=>{
         const readVersion = sourceReadVersions.current[source.source];
@@ -126,7 +141,11 @@ export function NotificationTasksPage() {
         try {
           const result = await client.list(source.source, 0, abort.signal);
           if (!isCurrent()) return;
-          setPools(old => ({...old, [source.source]: result}));
+          setPools(old => {
+            const next = {...old, [source.source]: result};
+            views.notifications.snapshot = { catalog: sources, pools: next, updatedAt: Date.now() };
+            return next;
+          });
           setSourceRead(source.source, {kind: 'ready'});
         } catch (error) {
           if (isCurrent()) recordRefreshFailure(source.source, error);
@@ -134,16 +153,18 @@ export function NotificationTasksPage() {
       }));
     }).catch(error => {
       if (abort.signal.aborted) return;
+      if (isViewAccessDenied(error)) views.reset();
       setCatalog([]);
       setPools({});
       setQueryError(notificationFailure(error));
     }).finally(()=>{if(!abort.signal.aborted)setLoading(false);});
     return()=>abort.abort();
-  },[revision, recordRefreshFailure, setSourceRead]);
+  },[revision, recordRefreshFailure, setSourceRead, views]);
   useEffect(()=>{
     const recheck=()=>{if(window.location.hash.split('?')[0]==='#notifications'){setRevision(value=>value+1);}};
     window.addEventListener('hashchange',recheck);
-    return()=>window.removeEventListener('hashchange',recheck);
+    window.addEventListener('focus',recheck);
+    return()=>{window.removeEventListener('hashchange',recheck);window.removeEventListener('focus',recheck);};
   },[]);
   const refreshSource=useCallback(async(source:NotificationSource)=>{
     const version = generation.current;

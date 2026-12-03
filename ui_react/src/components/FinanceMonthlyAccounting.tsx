@@ -1,5 +1,6 @@
 import { taipeiDate } from '../shared/taipeiTime';
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
+import { useAdminOperationsViews, useOperationsQuery } from '../pages/admin_operations_view_cache';
 import { monthlyAccountingClient, type AccountingRange, type MonthlyAccountingReport } from '../api/finance_import/monthly_accounting_client';
 import { financeMoney } from './FinanceReceiptsWorkspace';
 import { accountsPayableExportClient } from '../api/accounts_payable/accounts_payable_export_client';
@@ -15,17 +16,18 @@ const monthNow = () => taipeiDate().slice(0, 7);
 const dueColumns: [AmountKey, string][] = [['expected_in_ntd', '應收'], ['remaining_in_ntd', '待收'], ['expected_out_ntd', '應付'], ['remaining_out_ntd', '待付']];
 
 export function FinanceMonthlyAccounting({ onCase, onPayableReview, initialRange, onRangeChange, revision = 0 }: { onCase: (caseNo: string) => void; onPayableReview?: (item: HistoricalPayableAuditItem) => void; initialRange?:AccountingRange; onRangeChange?:(range:AccountingRange)=>void; revision?: number }) {
+  const views = useAdminOperationsViews();
   const [draft, setDraft] = useState<AccountingRange>(() => initialRange??({ start_month: monthNow(), end_month: monthNow(), category: 'subsidy' }));
   const [range, setRange] = useState(draft);
   const [basis, setBasis] = useState<'due' | 'cash'>('due');
-  const [state, setState] = useState<{ data?: MonthlyAccountingReport; error?: string }>({});
   const [invalid, setInvalid] = useState('');
   const [expansions,setExpansions]=useState({due:'',cash:''});
   const expanded=expansions[basis];
   const setExpanded=(month:string)=>setExpansions(previous=>({...previous,[basis]:month}));
   const [download, setDownload] = useState('');
   const [downloading, setDownloading] = useState(false);
-  const [refreshing,setRefreshing]=useState(false);
+  const [manualRefresh, setManualRefresh] = useState(0);
+  const prevRevisionRef = useRef(revision);
   const downloadRequest = useRef<AbortController | null>(null);
   const [payablesDownloading, setPayablesDownloading] = useState(false);
   const [payablesDownloadNotice, setPayablesDownloadNotice] = useState('');
@@ -34,18 +36,30 @@ export function FinanceMonthlyAccounting({ onCase, onPayableReview, initialRange
   const payablesDownloadRequest = useRef<AbortController | null>(null);
   useEffect(() => () => payablesDownloadRequest.current?.abort(), []);
   useEffect(() => () => downloadRequest.current?.abort(), []);
-  useEffect(() => {
-    const controller = new AbortController(); setRefreshing(true);setState(previous=>previous.data?.start_month===range.start_month&&previous.data.end_month===range.end_month&&previous.data.category===range.category?previous:{});
-    queueMicrotask(()=>{if(controller.signal.aborted)return;
-    void monthlyAccountingClient.query(range, controller.signal).then(data => { if (!controller.signal.aborted) setState({ data }); }).catch(error => { if (!controller.signal.aborted) setState({ error: error instanceof Error ? error.message : '月份資料暫時無法取得，請重新查詢。' }); }).finally(()=>{if(!controller.signal.aborted)setRefreshing(false);});
-    });
-    return () => controller.abort();
-  }, [range, revision]);
+  if (prevRevisionRef.current !== revision) {
+    prevRevisionRef.current = revision;
+    views.finance.monthly.invalidate();
+  }
+  const queryKey = JSON.stringify(range);
+  const read = useCallback((signal: AbortSignal) => monthlyAccountingClient.query(range, signal), [range]);
+  const { snapshot, status } = useOperationsQuery({
+    cache: views.finance.monthly,
+    queryKey,
+    read,
+    refreshKey: revision + manualRefresh,
+  });
+  const refreshing = status.kind === 'loading';
+  const state: { data?: MonthlyAccountingReport; error?: string } = {
+    data: snapshot?.data,
+    error: status.kind === 'failed'
+      ? (status.error instanceof Error ? status.error.message : '月份資料暫時無法取得，請重新查詢。')
+      : undefined,
+  };
   const data = !invalid ? state.data : undefined;
   const total = (key: AmountKey) => data?.rows.reduce((sum, row) => sum + BigInt(row[key] ?? 0), 0n) ?? 0n;
   const cashUnavailable = basis === 'cash' && Boolean(data?.cash_unavailable_reason);
   const hasData = !cashUnavailable && (data?.rows.some(row => basis === 'due' ? row.items.length > 0 : row.bank_facts.length > 0) ?? false);
-  function query(next = draft) { if (!next.start_month || !next.end_month || next.start_month > next.end_month) { setInvalid('起始月份不可晚於結束月份。'); return; } setInvalid(''); setDownload(''); setExpansions({due:'',cash:''}); setRange({ ...next }); onRangeChange?.({...next}); }
+  function query(next = draft) { if (!next.start_month || !next.end_month || next.start_month > next.end_month) { setInvalid('起始月份不可晚於結束月份。'); return; } setInvalid(''); setDownload(''); setExpansions({due:'',cash:''}); if (next.start_month === range.start_month && next.end_month === range.end_month && next.category === range.category) { views.finance.monthly.invalidate(); setManualRefresh(v => v + 1); } setRange({ ...next }); onRangeChange?.({...next}); }
   function quick(unit: 'month' | 'quarter' | 'year') { const [year, month] = taipeiDate().split('-').map(Number); const first = unit === 'year' ? 1 : unit === 'quarter' ? Math.floor((month - 1) / 3) * 3 + 1 : month; const last = unit === 'year' ? 12 : unit === 'quarter' ? first + 2 : first; const next = { ...draft, start_month: `${year}-${String(first).padStart(2, '0')}`, end_month: `${year}-${String(last).padStart(2, '0')}` }; setDraft(next); query(next); }
   async function exportPayablesXlsx(month = payablesTargetMonth) {
     const controller = new AbortController(); payablesDownloadRequest.current = controller; setPayablesDownloading(true); setPayablesDownloadNotice('');

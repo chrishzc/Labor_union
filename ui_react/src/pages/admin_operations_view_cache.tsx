@@ -7,6 +7,21 @@ import type { CoreStageCode } from '../api/orders/order_core_stage_projection_sc
 import type { CaseStatisticsData } from '../api/reports/weekly_operations_report_schemas';
 import { subscribeStaffAvailabilityChanges } from '../api/staff_availability/staff_availability_changes';
 import { subscribeCaseAccountingChanges } from '../api/shared/case_accounting_changes';
+import { subscribeClientRegistryChanges } from '../api/shared/client_registry_changes';
+import { subscribeStaffDirectoryChanges } from '../api/shared/staff_directory_changes';
+import { ADMIN_SESSION_UNAUTHORIZED_EVENT } from '../api/shared/transport';
+import type { FinanceCaseListPage } from '../api/finance_import/finance_accounting_client';
+import type { AccountingRange, MonthlyAccountingReport } from '../api/finance_import/monthly_accounting_client';
+import type {
+  ClientRegistryColumnFilter,
+  ClientRegistryPage as ClientRegistryPageData,
+  ClientRegistrySortBy,
+  ClientRegistrySortOrder,
+} from '../api/client_registry/client_registry_schemas';
+import type { adaptSubsidyReport } from '../adapters/reports/subsidy_report_query_adapter';
+import type { adaptWeeklyOperationsReport } from '../adapters/reports/weekly_operations_report_adapter';
+import type { NotificationCatalog, NotificationPage, NotificationSource } from '../api/line_notifications/notification_tasks_client';
+import type { FinanceTab } from './FinancePage';
 import type { HolidayRow } from '../adapters/scheduling/holiday_flow_adapter';
 import type { CalendarMonthCacheEntry, CalendarCaseOptions, SchedulingViewSelection } from './SchedulingPage';
 
@@ -58,6 +73,11 @@ class ViewCache<T> {
       if (matches(key)) this.entries.set(key, { ...entry, invalidated: true });
     }
   }
+
+  clear(): void {
+    this.revision += 1;
+    this.entries.clear();
+  }
 }
 
 export function isFresh(snapshot: { updatedAt: number; invalidated: boolean } | undefined): boolean {
@@ -73,6 +93,46 @@ export function viewTimestamp(updatedAt: number): string {
 }
 
 export type StatisticsPeriod = Pick<CaseStatisticsData, 'year'> & { quarter: number; month: number };
+
+export type FinanceListSelection = {
+  activeTab: FinanceTab | null;
+  subTab: 'ongoing' | 'all';
+  query: string;
+  stage: string;
+  timing: 'all' | 'action' | 'future';
+  cursorHistory: (string | null)[];
+  monthlyRange: AccountingRange | null;
+};
+
+export type ClientRosterSelection = {
+  activeTab: 'roster' | 'virtual-accounts' | 'applications';
+  query: string;
+  columnFilters: ClientRegistryColumnFilter[];
+  sortBy: ClientRegistrySortBy;
+  sortOrder: ClientRegistrySortOrder;
+  offset: number;
+};
+
+export type StaffListSelection = {
+  lifecycle: 'active' | 'retired';
+  search: string;
+};
+
+export type ReportsViewSelection = {
+  workspace: 'operations' | 'staff';
+  reportKind: 'weekly' | 'quarterly' | 'annual';
+  weeklyTab: 'cases' | 'subsidy' | 'service';
+  startDate: string | null;
+  endDate: string | null;
+  year: number | null;
+  quarter: number | null;
+};
+
+export type NotificationSnapshot = {
+  catalog: NotificationCatalog;
+  pools: Partial<Record<NotificationSource, NotificationPage>>;
+  updatedAt: number;
+};
 
 class AdminOperationsViews {
   private workbenchRevision = 0;
@@ -92,6 +152,54 @@ class AdminOperationsViews {
     options: new ViewCache<CalendarCaseOptions>(1),
     holidays: new ViewCache<readonly HolidayRow[]>(12),
     months: new Map<string, CalendarMonthCacheEntry>(),
+  };
+  readonly finance = {
+    selection: {
+      activeTab: null as FinanceTab | null,
+      subTab: 'ongoing' as 'ongoing' | 'all',
+      query: '',
+      stage: 'all',
+      timing: 'all' as 'all' | 'action' | 'future',
+      cursorHistory: [null] as (string | null)[],
+      monthlyRange: null as AccountingRange | null,
+    } satisfies FinanceListSelection,
+    caseList: new ViewCache<FinanceCaseListPage>(12),
+    monthly: new ViewCache<MonthlyAccountingReport>(6),
+    subsidy: new ViewCache<ReturnType<typeof adaptSubsidyReport> | ReturnType<typeof adaptWeeklyOperationsReport>>(8),
+  };
+  readonly clients = {
+    selection: {
+      activeTab: 'roster' as 'roster' | 'virtual-accounts' | 'applications',
+      query: '',
+      columnFilters: [] as ClientRegistryColumnFilter[],
+      sortBy: 'case_no' as ClientRegistrySortBy,
+      sortOrder: 'asc' as ClientRegistrySortOrder,
+      offset: 0,
+    } satisfies ClientRosterSelection,
+    roster: new ViewCache<ClientRegistryPageData>(12),
+  };
+  readonly staff = {
+    selection: {
+      lifecycle: 'active' as 'active' | 'retired',
+      search: '',
+    } satisfies StaffListSelection,
+    directory: new ViewCache<StaffDirectoryCardViewModel[]>(4),
+  };
+  readonly reports = {
+    selection: {
+      workspace: 'operations' as 'operations' | 'staff',
+      reportKind: 'weekly' as 'weekly' | 'quarterly' | 'annual',
+      weeklyTab: 'cases' as 'cases' | 'subsidy' | 'service',
+      startDate: null as string | null,
+      endDate: null as string | null,
+      year: null as number | null,
+      quarter: null as number | null,
+    } satisfies ReportsViewSelection,
+    weekly: new ViewCache<ReturnType<typeof adaptWeeklyOperationsReport>>(8),
+    subsidy: new ViewCache<ReturnType<typeof adaptSubsidyReport>>(8),
+  };
+  readonly notifications = {
+    snapshot: null as NotificationSnapshot | null,
   };
   readonly scroll = new Map<'order-workbench-v2' | 'scheduling', number>();
 
@@ -121,15 +229,100 @@ class AdminOperationsViews {
       }
     }
   }
+
+  invalidateFinance(): void {
+    this.finance.caseList.invalidate();
+    this.finance.monthly.invalidate();
+    this.finance.subsidy.invalidate();
+    this.reports.weekly.invalidate();
+    this.reports.subsidy.invalidate();
+  }
+
+  invalidateClients(): void {
+    this.clients.roster.invalidate();
+    this.workbench.summaries.invalidate();
+    this.workbench.core.invalidate();
+    this.workbench.intake.invalidate();
+  }
+
+  invalidateStaff(): void {
+    this.staff.directory.invalidate();
+    this.scheduling.directory.invalidate();
+    this.scheduling.months.clear();
+    this.scheduling.options.invalidate();
+  }
+
+  reset(): void {
+    this.workbench.selection = { stage: null, search: '' };
+    this.workbench.core.clear();
+    this.workbench.summaries.clear();
+    this.workbench.intake.clear();
+    this.workbench.statistics.clear();
+    this.workbench.statisticsPeriods.clear();
+    this.scheduling.selection = null;
+    this.scheduling.directory.clear();
+    this.scheduling.options.clear();
+    this.scheduling.holidays.clear();
+    this.scheduling.months.clear();
+    this.finance.selection = {
+      activeTab: null, subTab: 'ongoing', query: '', stage: 'all', timing: 'all', cursorHistory: [null], monthlyRange: null,
+    };
+    this.finance.caseList.clear();
+    this.finance.monthly.clear();
+    this.finance.subsidy.clear();
+    this.clients.selection = {
+      activeTab: 'roster', query: '', columnFilters: [], sortBy: 'case_no', sortOrder: 'asc', offset: 0,
+    };
+    this.clients.roster.clear();
+    this.staff.selection = { lifecycle: 'active', search: '' };
+    this.staff.directory.clear();
+    this.reports.selection = {
+      workspace: 'operations', reportKind: 'weekly', weeklyTab: 'cases', startDate: null, endDate: null, year: null, quarter: null,
+    };
+    this.reports.weekly.clear();
+    this.reports.subsidy.clear();
+    this.notifications.snapshot = null;
+    this.scroll.clear();
+    this.workbenchRevision += 1;
+    this.workbenchListeners.forEach(listener => listener());
+  }
 }
 
 const AdminOperationsViewContext = createContext<AdminOperationsViews | null>(null);
+const AdminOperationsViewResetContext = createContext<(() => void) | null>(null);
 
 export function AdminOperationsViewProvider({ children }: { children: ReactNode }) {
-  const [views] = useState(() => new AdminOperationsViews());
-  useEffect(() => subscribeStaffAvailabilityChanges(staffId => views.invalidateSchedulingMonths(staffId)), [views]);
-  useEffect(() => subscribeCaseAccountingChanges(() => views.invalidateWorkbench()), [views]);
-  return <AdminOperationsViewContext.Provider value={views}>{children}</AdminOperationsViewContext.Provider>;
+  const [views, setViews] = useState(() => new AdminOperationsViews());
+  const resetViews = useState(() => () => {
+    setViews(current => {
+      current.reset();
+      return new AdminOperationsViews();
+    });
+  })[0];
+  useEffect(() => subscribeStaffAvailabilityChanges(staffId => {
+    views.invalidateSchedulingMonths(staffId);
+    views.invalidateStaff();
+  }), [views]);
+  useEffect(() => subscribeCaseAccountingChanges(() => {
+    views.invalidateWorkbench();
+    views.invalidateFinance();
+  }), [views]);
+  useEffect(() => subscribeClientRegistryChanges(() => {
+    views.invalidateClients();
+  }), [views]);
+  useEffect(() => subscribeStaffDirectoryChanges(() => {
+    views.invalidateStaff();
+  }), [views]);
+  useEffect(() => {
+    const onUnauthorized = () => resetViews();
+    window.addEventListener(ADMIN_SESSION_UNAUTHORIZED_EVENT, onUnauthorized);
+    return () => window.removeEventListener(ADMIN_SESSION_UNAUTHORIZED_EVENT, onUnauthorized);
+  }, [resetViews]);
+  return (
+    <AdminOperationsViewResetContext.Provider value={resetViews}>
+      <AdminOperationsViewContext.Provider value={views}>{children}</AdminOperationsViewContext.Provider>
+    </AdminOperationsViewResetContext.Provider>
+  );
 }
 
 export function useAdminOperationsViews(): AdminOperationsViews {
@@ -158,6 +351,8 @@ export function useOperationsQuery<T>({ cache, queryKey, read, refreshKey = 0, e
   refreshKey?: number;
   enabled?: boolean;
 }) {
+  const resetViews = useContext(AdminOperationsViewResetContext);
+  const views = useContext(AdminOperationsViewContext);
   const [status, setStatus] = useState<{ key: string; status: QueryStatus } | null>(null);
   const snapshot = cache.read(queryKey);
 
@@ -178,13 +373,17 @@ export function useOperationsQuery<T>({ cache, queryKey, read, refreshKey = 0, e
         }
       }).catch((error: unknown) => {
         if (!controller.signal.aborted && revision === cache.revision) {
-          if (isViewAccessDenied(error)) cache.forget(queryKey);
+          if (isViewAccessDenied(error)) {
+            cache.forget(queryKey);
+            if (resetViews) resetViews();
+            else views?.reset();
+          }
           setStatus({ key: queryKey, status: { kind: 'failed', error } });
         }
       });
     });
     return () => controller.abort();
-  }, [cache, queryKey, read, refreshKey, enabled]);
+  }, [cache, queryKey, read, refreshKey, enabled, resetViews, views]);
 
   const pending = status?.key === queryKey ? status.status : undefined;
   const currentStatus: QueryStatus = pending ?? (isFresh(snapshot) ? { kind: 'ready' } : { kind: 'loading' });
