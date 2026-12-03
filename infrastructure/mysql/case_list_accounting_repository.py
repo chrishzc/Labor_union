@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from datetime import date
+from typing import Protocol
 
 from pydantic import BaseModel
-from pymysql.connections import Connection
+from pymysql.cursors import Cursor
 
 from domains.client_finance.obligation_balance_projection import BalanceReconciliationNeeded, ObligationBalanceFacts
 from domains.finance_import.statement_archive import ReconciledSubsidyEvidence
@@ -19,6 +20,10 @@ from shared_kernel.money import MoneyNTD
 from subsystems.client_finance.case_accounting_query import ClientAccountingItem
 from subsystems.finance_import.case_list_accounting import resolve_case_collection
 from subsystems.finance_import.case_list_query import CaseListAccounting, CaseListSource
+
+
+class _CursorConnection(Protocol):
+    def cursor(self) -> Cursor: ...
 
 
 class _ClientObligation(BaseModel):
@@ -78,7 +83,7 @@ _ALLOCATION_KINDS = """(
 )"""
 
 
-def _query_client_items(connection: Connection, case_no: str) -> tuple[ClientAccountingItem, ...]:
+def _query_client_items(connection: _CursorConnection, case_no: str) -> tuple[ClientAccountingItem, ...]:
     with connection.cursor() as cursor:
         cursor.execute(
             "SELECT o.obligation_identity,o.obligation_type,o.direction,o.due_date,o.status,"
@@ -168,7 +173,7 @@ def _query_client_items(connection: Connection, case_no: str) -> tuple[ClientAcc
     return tuple(items)
 
 
-def _has_client_cash(connection: Connection, case_no: str) -> bool:
+def _has_client_cash(connection: _CursorConnection, case_no: str) -> bool:
     with connection.cursor() as cursor:
         cursor.execute(
             "SELECT 1 FROM client_ledger_entries l "
@@ -209,7 +214,7 @@ def _has_client_cash(connection: Connection, case_no: str) -> bool:
         return cursor.fetchone() is not None
 
 
-def _query_staff_total(connection: Connection, case_no: str) -> tuple[int | None, str | None]:
+def _query_staff_total(connection: _CursorConnection, case_no: str) -> tuple[int | None, str | None]:
     amount = effective_staff_obligation_amount("o")
     selectable = selectable_staff_obligation("o")
     with connection.cursor() as cursor:
@@ -251,7 +256,7 @@ def _query_staff_total(connection: Connection, case_no: str) -> tuple[int | None
     return total, "、".join(dict.fromkeys(parties)) or None
 
 
-def _query_evidence(connection: Connection, case_no: str) -> ReconciledSubsidyEvidence:
+def _query_evidence(connection: _CursorConnection, case_no: str) -> ReconciledSubsidyEvidence:
     with connection.cursor() as cursor:
         cursor.execute(
             "SELECT e.id,e.amount_ntd-COALESCE(SUM(r.amount_ntd),0) AS net_ntd,"
@@ -318,7 +323,7 @@ def _query_evidence(connection: Connection, case_no: str) -> ReconciledSubsidyEv
     return ReconciledSubsidyEvidence(receipts, payouts, refunds, government_received, ambiguous)
 
 
-def _has_other_bank_case(connection: Connection, case_no: str, bank_ids: tuple[int, ...]) -> bool:
+def _has_other_bank_case(connection: _CursorConnection, case_no: str, bank_ids: tuple[int, ...]) -> bool:
     marks = ",".join("%s" for _ in bank_ids)
     branches = (
         "SELECT 1 FROM client_ledger_entries e WHERE e.finance_import_row_id IN (" + marks + ") AND e.case_no<>%s",
@@ -343,7 +348,7 @@ def _has_other_bank_case(connection: Connection, case_no: str, bank_ids: tuple[i
     return False
 
 
-def _has_cancellation_settlement(connection: Connection, case_no: str) -> bool:
+def _has_cancellation_settlement(connection: _CursorConnection, case_no: str) -> bool:
     with connection.cursor() as cursor:
         cursor.execute(
             "SELECT 1 FROM client_finance_apply_receipts finance "
@@ -359,7 +364,7 @@ def _has_cancellation_settlement(connection: Connection, case_no: str) -> bool:
         return cursor.fetchone() is not None
 
 
-def query_case_list_accounting(connection: Connection, case_no: str, order_status: str) -> CaseListSource:
+def query_case_list_accounting(connection: _CursorConnection, case_no: str, order_status: str) -> CaseListSource:
     """Read the list facts within the caller's read-only snapshot."""
     client_items = _query_client_items(connection, case_no)
     staff_total, parties = _query_staff_total(connection, case_no)

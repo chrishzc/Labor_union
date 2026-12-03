@@ -306,10 +306,13 @@ def test_formal_completion_forms_baseline_payment_date_without_a_subsidy_plan(mo
     assert action.assignment_identity == assignment_identity
     assert action.after_amount == MoneyNTD(2400)
     assert action.due_date == date(2026, 9, 15)
-    assert connection.cursor_value.statements == [(
-        "UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s AND staff_payment_due_date IS NULL",
-        (date(2026, 9, 15), "G05-CASE"),
-    )]
+    assert connection.cursor_value.statements == [
+        (
+            "UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s AND staff_payment_due_date IS NULL",
+            (date(2026, 9, 15), "G05-CASE"),
+        ),
+        ("SELECT status,actual_end_date FROM orders WHERE case_no=%s", ("G05-CASE",)),
+    ]
 
 
 def test_auto_completion_event_immediately_forms_financial_principal_lock():
