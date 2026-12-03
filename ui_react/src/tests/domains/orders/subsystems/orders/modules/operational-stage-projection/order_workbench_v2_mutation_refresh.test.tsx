@@ -128,10 +128,12 @@ describe('Beta owner mutation 到清單與階段的完整 callback 接線', () =
       expect(screen.getByText('CASE-REFRESH')).toBeInTheDocument();
       expect(screen.getByRole('alert')).toHaveTextContent('顯示');
 
+      const readsBeforeDeniedRetry = mocks.core.mock.calls.length;
       mocks.core.mockRejectedValueOnce(new ApiHttpError(403, 'forbidden', '權限不足'));
       fireEvent.click(screen.getByRole('button', { name: '重試' }));
       await waitFor(() => expect(screen.queryByText('CASE-REFRESH')).not.toBeInTheDocument());
-      expect(screen.getByRole('alert')).toHaveTextContent('目前帳號無法查看案件清單。請聯絡系統管理員確認權限。');
+      expect(await screen.findByRole('alert')).toHaveTextContent('目前帳號無法查看案件清單。請聯絡系統管理員確認權限。');
+      expect(mocks.core).toHaveBeenCalledTimes(readsBeforeDeniedRetry + 1);
       fireEvent.click(screen.getByRole('button', { name: '重新整理' }));
       await screen.findByText('CASE-REFRESH');
 

@@ -84,7 +84,7 @@ export function isFresh(snapshot: { updatedAt: number; invalidated: boolean } | 
   return snapshot !== undefined && !snapshot.invalidated && Date.now() - snapshot.updatedAt < ADMIN_VIEW_FRESH_MS;
 }
 
-export function isViewAccessDenied(error: unknown): boolean {
+export function isViewAccessDenied(error: unknown): error is Error & { status: 401 | 403 } {
   return error instanceof Error && 'status' in error && (error.status === 401 || error.status === 403);
 }
 
@@ -375,8 +375,11 @@ export function useOperationsQuery<T>({ cache, queryKey, read, refreshKey = 0, e
         if (!controller.signal.aborted && revision === cache.revision) {
           if (isViewAccessDenied(error)) {
             cache.forget(queryKey);
-            if (resetViews) resetViews();
-            else views?.reset();
+            // A resource-level denial must not replace the provider and retry the same read.
+            if (error.status === 401) {
+              if (resetViews) resetViews();
+              else views?.reset();
+            }
           }
           setStatus({ key: queryKey, status: { kind: 'failed', error } });
         }
