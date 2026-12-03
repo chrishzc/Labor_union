@@ -212,6 +212,13 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
     if (drainVisibleError && await page.getByRole('alert').isVisible()) {
       await page.waitForLoadState('networkidle', { timeout: 30000 });
     }
+    // A cache-hit latest query can enable the button while a superseded
+    // request's synthetic route handler is still draining; wait for it to
+    // terminate, then keep the same zero-active guard.
+    const drainDeadline = Date.now() + 30000;
+    while (active !== 0 && Date.now() < drainDeadline) {
+      await new Promise(done => setTimeout(done, 10));
+    }
     assert.equal(active, 0, 'All synthetic HTTP requests must terminate');
     assert.deepEqual(errors, []);
   }
@@ -413,6 +420,7 @@ window.financeRefresh=()=>{revision++;render();};
         await current.page.getByLabel('目前階段', { exact: true }).selectOption('all');
         await current.page.getByLabel('時效篩選', { exact: true }).selectOption('all');
         await current.settled();
+        assert.equal((await current.rows()).length, 16, 'Double reset shows only the latest all/all filter');
         await current.page.getByPlaceholder('案件編號、客戶或月嫂').fill('SYN-0004');
         await current.page.getByRole('button', { name: '查詢案件', exact: true }).click();
         await current.settled();
