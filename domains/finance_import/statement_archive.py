@@ -120,6 +120,7 @@ class CollectionStageSource:
     expected_ntd: int
     received_ntd: int
     due_date: str | None
+    subsidy_covered_ntd: int = 0
 
 
 @dataclass(frozen=True)
@@ -143,9 +144,10 @@ def current_collection_progress(sources: tuple[CollectionStageSource, ...], *, h
         source = matches[0]
         if source.expected_ntd < 0 or source.received_ntd < 0:
             return CollectionProgress(stage, False)
-        if source.received_ntd < source.expected_ntd:
+        remaining = source.expected_ntd - source.received_ntd - source.subsidy_covered_ntd
+        if remaining > 0:
             return CollectionProgress(stage, True, source.expected_ntd, source.received_ntd,
-                                      source.expected_ntd - source.received_ntd, source.due_date)
+                                      remaining, source.due_date)
     return CollectionProgress("scheme", True)
 
 

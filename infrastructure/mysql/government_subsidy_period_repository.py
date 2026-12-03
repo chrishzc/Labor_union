@@ -235,6 +235,12 @@ class MySqlGovernmentSubsidyPeriodRepository:
                 synchronize_terminal_subsidy_return(cursor, line.case_no, actor=ActorContext(actor),
                     key=IdempotencyKey(child_key), correlation_id=CorrelationId('government-period:' + str(identity)),
                     source_family='government-period', source_id=identity)
+            from infrastructure.mysql.client_subsidy_obligation_writer import attempt_subsidy_coverage
+            for line in sorted(view.lines, key=lambda item: item.case_no):
+                attempt_subsidy_coverage(
+                    self.connection, case_no=line.case_no, actor=actor,
+                    reason='Government period receipt reconciled',
+                )
             return identity
 
     def reverse(self, receipt_id, bank_row_id, key, actor):
@@ -257,10 +263,36 @@ class MySqlGovernmentSubsidyPeriodRepository:
             cursor.execute('SELECT id FROM government_subsidy_period_entries WHERE reversal_of_id=%s', (receipt_id,))
             if cursor.fetchone():
                 raise PeriodReconciliationConflict('subsidy_period_already_reversed')
+            # The period lock precedes the affected Orders/Client roots, just as
+            # in reconciliation. Lock only members of this immutable receipt.
+            cursor.execute('SELECT case_no FROM government_subsidy_period_members '
+                           'WHERE receipt_id=%s ORDER BY case_no', (receipt_id,))
+            cases = tuple(member['case_no'] for member in cursor.fetchall())
+            for case_no in cases:
+                cursor.execute('SELECT case_no FROM orders WHERE case_no=%s FOR UPDATE', (case_no,))
+                cursor.fetchall()
+            accounting_cases = []
+            for case_no in cases:
+                cursor.execute('SELECT case_no FROM client_finance_accounts WHERE case_no=%s FOR UPDATE', (case_no,))
+                if cursor.fetchone():
+                    accounting_cases.append(case_no)
             if self.bank_amount(bank_row_id,reversal=True) != int(row['amount_ntd']):
                 raise PeriodReconciliationConflict('subsidy_period_amount_mismatch')
             identity = self._insert(cursor,period,bank_row_id,row['amount_ntd'],receipt_id,key,actor)
             self._advance_version(cursor,period.year)
+            if accounting_cases:
+                from infrastructure.mysql.client_subsidy_coverage_receipt_repository import SubsidyCoverageReceiptConflict
+                from infrastructure.mysql.client_subsidy_obligation_writer import reverse_subsidy_coverage_for_source
+
+                try:
+                    for case_no in accounting_cases:
+                        reverse_subsidy_coverage_for_source(
+                            self.connection, case_no=case_no, source_kind="government_receipt",
+                            source_id=receipt_id, source_event_identity=f"government-period:{identity}",
+                            actor=actor, reason="Original government period receipt reversed",
+                        )
+                except SubsidyCoverageReceiptConflict as error:
+                    raise PeriodReconciliationConflict(str(error)) from error
             return identity
 
     @staticmethod

@@ -359,13 +359,20 @@ class MySqlClientReceiptReconciliationRepository:
                     _canonical_json(_receipt_payload(receipt)),
                 ),
             )
-        confirm_reconciled_subsidy_scheme(
-            self._connection,
-            receipt.case_no,
-            request.actor.actor_id,
-            key.value,
-            receipt_identity=f"client:{min(self._ledger_entry_ids.values())}",
-        )
+        try:
+            confirm_reconciled_subsidy_scheme(
+                self._connection,
+                receipt.case_no,
+                request.actor.actor_id,
+                key.value,
+                receipt_identity=f"client:{min(self._ledger_entry_ids.values())}",
+            )
+        except OperationalError as error:
+            if error.args and int(error.args[0]) in _RETRYABLE_MYSQL_CODES:
+                raise ClientReceiptRepositoryUnavailable(
+                    "subsidy coverage lock contention requires exact retry"
+                ) from error
+            raise
         from infrastructure.mysql.client_difference_repository import (
             _completed_service_end, _stage_snapshot, reconcile_completed_case_refund,
         )
@@ -380,6 +387,25 @@ class MySqlClientReceiptReconciliationRepository:
                     actor=request.actor.actor_id, reason=request.reason,
                     version=receipt.account_version, formal_end_date=formal_end,
                 )
+        from infrastructure.mysql.client_subsidy_obligation_writer import (
+            SubsidyCoverageLockContention, attempt_subsidy_coverage,
+        )
+
+        try:
+            attempt_subsidy_coverage(
+                self._connection, case_no=receipt.case_no, actor=request.actor.actor_id,
+                reason=request.reason,
+            )
+        except SubsidyCoverageLockContention as error:
+            raise ClientReceiptRepositoryUnavailable(
+                "subsidy coverage lock contention requires exact retry"
+            ) from error
+        except OperationalError as error:
+            if error.args and int(error.args[0]) in _RETRYABLE_MYSQL_CODES:
+                raise ClientReceiptRepositoryUnavailable(
+                    "subsidy coverage lock contention requires exact retry"
+                ) from error
+            raise
 
     def query(self, case_no: str) -> dict[str, object]:
         with _mysql_cursor(self._connection) as cursor:

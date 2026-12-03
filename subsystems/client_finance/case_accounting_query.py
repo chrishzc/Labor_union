@@ -68,13 +68,15 @@ class ClientAccountingItem:
     payment_evidence: str | None = None
     payment_date: str | None = None
 
+    subsidy_covered_ntd: int = 0
+
     @property
     def remaining_ntd(self):
-        return 0 if self.settled else max(0, self.expected_ntd - self.actual_ntd - self.recognized_ntd)
+        return 0 if self.settled else max(0, self.expected_ntd - self.actual_ntd - self.recognized_ntd - self.subsidy_covered_ntd)
 
     @property
     def noncash_ntd(self):
-        return max(self.recognized_ntd, max(0, self.expected_ntd - self.actual_ntd) if self.settled else 0)
+        return max(self.recognized_ntd, max(0, self.expected_ntd - self.actual_ntd - self.subsidy_covered_ntd) if self.settled else 0)
 
 
 @dataclass(frozen=True)

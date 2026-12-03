@@ -182,3 +182,18 @@ it('separates established payable, pending payment arrangement, and reconciled v
   expect(screen.getByText(/已建立應付 · 月嫂乙／服務費：48,000 元，應付日 待確認 · 已核銷 48,000 元／剩餘 0 元/)).toBeInTheDocument();
   expect(screen.getByText('原正式應付缺少到期日，金額與付款紀錄保留。')).toBeInTheDocument();
 });
+
+
+it.each([undefined,0,12000n])('shows original subsidy coverage %s separately without changing owner cash or remaining',async coverage=>{
+  vi.spyOn(financeAccountingClient,'query').mockResolvedValue({...facts('split'),historical_stages:true,
+    client_items:[{identity:'original-covered',direction:'receivable',label:'原期款',party:'合成',
+      expected_ntd:coverage!=null&&coverage>0?52000:40000,actual_ntd:36000,remaining_ntd:1000,noncash_ntd:3000,
+      ...(coverage===undefined?{}:{subsidy_covered_ntd:coverage}),
+      has_payment:true,version:'1',due_date:'2026-11-15'}]});
+  render(<ClientRegistryAccountingSummary caseNo="SYNTHETIC-1" revision={0}/>);
+  const row=await screen.findByRole('row',{name:/original-covered/});
+  expect(row).toHaveTextContent('已收 36,000 元，待收 1,000 元');
+  expect(row).toHaveTextContent('非現金結清 3,000 元');
+  if(coverage!=null&&coverage>0)expect(within(row).getByText('補助抵充 12,000 元')).toBeVisible();
+  else expect(within(row).queryByText(/補助抵充/)).not.toBeInTheDocument();
+});

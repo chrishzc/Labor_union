@@ -124,7 +124,7 @@ export function bankReconciliationUnavailableReason(row: FinanceBankTransaction)
   }
   return RECONCILIATION_UNAVAILABLE_LABELS[code ?? '']
     ?? (isTaishinStaffSubsidy(row) ? staffPayoutBlockerMessage(code === 'bank_fact_not_eligible' ? 'outgoing_bank_fact_not_eligible' : code, row.bank) : undefined)
-    ?? '對應款項待確認';
+    ?? (isBlockedTerminalReceipt(row) ? '本案原入款的帳務資料需先核對。' : '對應款項待確認');
 }
 
 type BankReviewRoute = { kind: 'case'; caseNo: string } | { kind: 'subsidy-batch'; batchIdentity: string }

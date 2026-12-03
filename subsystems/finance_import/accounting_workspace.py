@@ -231,7 +231,8 @@ class AccountingWorkspace:
                  bank=None, subsidy=None, payment_terms=None, plan=None, cancellation=None, bank_memos=None,
                  subsidy_plan_preview=None, subsidy_plan_apply=None, subsidy_detail=None, staff_availability=None,
                  case_total: Callable[..., int | None] | None = None,
-                 subsidy_evidence: Callable[..., ReconciledSubsidyEvidence] | None = None):
+                 subsidy_evidence: Callable[..., ReconciledSubsidyEvidence] | None = None,
+                 subsidy_coverage_pending_reason: Callable[[str], str | None] | None = None):
         self.state, self.client, self.staff = state, client, staff
         self.bank = bank
         self.subsidy = subsidy
@@ -243,6 +244,7 @@ class AccountingWorkspace:
         self.subsidy_plan_apply = subsidy_plan_apply
         self.case_total = case_total
         self.subsidy_evidence = subsidy_evidence
+        self.subsidy_coverage_pending_reason = subsidy_coverage_pending_reason
         self.subsidy_detail = subsidy_detail
         self.staff_availability = staff_availability
 
@@ -401,7 +403,8 @@ class AccountingWorkspace:
         customer_items = [item for item in client_items if item.direction == 'receivable'] if terms.historical_stages else stages
         recorded_stages = {item.payment_stage for item in stages}
         collection_sources = (
-            *(CollectionStageSource(item.payment_stage, item.expected_ntd, item.actual_ntd, item.due_date) for item in stages),
+            *(CollectionStageSource(item.payment_stage, item.expected_ntd, item.actual_ntd, item.due_date,
+                                    item.subsidy_covered_ntd) for item in stages),
             *(CollectionStageSource(stage.value, 0, 0, None) for stage in terms.zero_stages if stage not in recorded_stages),
         )
         complete_terms = bool(customer_items) if terms.historical_stages else (
@@ -414,6 +417,12 @@ class AccountingWorkspace:
             customer_amount = sum(item.expected_ntd for item in collection_sources) if complete_terms else None
             customer_paid = sum(item.received_ntd for item in collection_sources) if complete_terms else None
             fully_received = all(item.received_ntd >= item.expected_ntd for item in collection_sources) if complete_terms else None
+        # Coverage clears a receivable, but is not a customer cash receipt.
+        coverage_settles_collection = (
+            not terms.historical_stages and complete_terms
+            and any(item.subsidy_covered_ntd > 0 for item in collection_sources)
+            and all(item.received_ntd + item.subsidy_covered_ntd >= item.expected_ntd for item in collection_sources)
+        )
         staff_due = [item for item in staff_items if item.direction == "payable" and item.summary_included]
         staff_total = sum(item.expected_ntd for item in staff_due) if staff_due else None
         subsidy_detail = None
@@ -530,6 +539,10 @@ class AccountingWorkspace:
                 )
             ):
                 pending_reasons.append("historical_client_obligations_total_mismatch")
+        if include_sources and saved_scheme == "split" and self.subsidy_coverage_pending_reason is not None:
+            coverage_reason = self.subsidy_coverage_pending_reason(case_no)
+            if coverage_reason is not None:
+                pending_reasons.append(coverage_reason)
         from domains.client_finance.subsidy_advance import subsidy_advance_due_date
         estimated_subsidy_payment_date = (
             subsidy_advance_due_date(terms.service_end_date).isoformat()
@@ -552,7 +565,7 @@ class AccountingWorkspace:
                 staff_total - subsidy if staff_total is not None and subsidy is not None else None),
             arrangement, conflict, direct_ready and saved_scheme in (None, "direct"),
             CollectionProgress("scheme", True) if full_subsidy and not funding_conflict else current_collection_progress(collection_sources, historical=terms.historical_stages),
-            plan, fully_received is True and (
+            plan, (fully_received is True or (scheme == 'split' and coverage_settles_collection)) and (
                 (direct and scheme == "direct") or (saved_scheme is not None and scheme == saved_scheme)
             ),
             scheme_pending_reason=scheme_reason, scheme_evidence_identities=scheme_sources,

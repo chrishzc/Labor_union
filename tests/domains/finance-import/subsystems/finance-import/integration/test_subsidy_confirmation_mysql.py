@@ -1535,6 +1535,631 @@ def test_reconciled_subsidy_payout_and_receipt_in_both_orders(connection, tmp_pa
     final_stage = next(item for item in final.client_items if item.identity == target)
     assert (final_stage.expected_ntd, final_stage.actual_ntd, final_stage.remaining_ntd) == (48000, 48000, 0)
 
+    if scheme == 'split' and not payout_first:
+        _assert_original_split_payout_and_government_reversals(connection, case)
+
+
+@pytest.mark.parametrize(('last_source', 'multi_stage', 'ambiguous'), [
+    ('client', False, False), ('government', False, False), ('staff', False, False),
+    ('government', True, False), ('government', True, True),
+], ids=['client', 'government', 'staff', 'one-payout-clears-two-stages', 'multi-payout-lineage-ambiguous'])
+def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, last_source, multi_stage, ambiguous):
+    import hashlib
+    import json
+
+    from domains.government_subsidy.period_reconciliation import SubsidyPeriod, SubsidyPeriodLine
+    from infrastructure.mysql.client_receipt_reconciliation_repository import (
+        ClientReceiptMySqlUnitOfWork, MySqlClientReceiptReconciliationRepository,
+    )
+    from infrastructure.mysql.client_subsidy_coverage_receipt_repository import MySqlClientSubsidyCoverageReceipts
+    from infrastructure.mysql.government_period_difference_repository import initialize_balance
+    from infrastructure.mysql.government_subsidy_period_repository import MySqlGovernmentSubsidyPeriodRepository
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+    from subsystems.client_finance.reconciliation_workflow import (
+        ClientReconciliationApplyRequest, ClientReconciliationWorkflow, ReconciliationSelection,
+    )
+    from subsystems.finance_import.import_workflow import FinanceImportApplyRequest
+    from subsystems.government_subsidy.period_reconciliation import SubsidyPeriodView
+
+    # The multi-stage control starts with gross customer receivables before adopting the split plan.
+    case, name, staff_identity = seed(connection, False, 'advance' if multi_stage else 'split',
+                                     paid=False, total=48000, single_receivable=not multi_stage)
+    target = case + ':first'
+    correlation = CorrelationId(case + ':coverage-last')
+    actor = ActorContext('synthetic')
+    government_id = None
+
+    def seed_client_cash():
+        with connection.cursor() as q:
+            q.execute("INSERT INTO client_ledger_entries(case_no,entry_type,amount_ntd,occurred_on,"
+                      "reconciliation_reference,idempotency_key,actor,reason) "
+                      "VALUES(%s,'receipt',36000,'2026-09-02',%s,%s,'synthetic','Original allocated receipt fixture')",
+                      (case, case + ':cash-ref', case + ':cash'))
+            entry = q.lastrowid
+            allocations = (('deposit', 5000, 0), ('first', 4000, 6000), ('second', 27000, 6000)) if multi_stage else (
+                ('first', 36000, 12000),
+            )
+            for ordinal, (stage, receipts, remaining) in enumerate(allocations, 1):
+                identity = f'{case}:{stage}'
+                q.execute('INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,'
+                          'amount_ntd,allocation_ordinal) VALUES(%s,%s,%s,%s)', (entry, identity, receipts, ordinal))
+                q.execute('UPDATE client_obligations SET amount_due_ntd=%s,status=%s WHERE obligation_identity=%s',
+                          (remaining, 'open' if remaining else 'settled', identity))
+        connection.commit()
+
+    def seed_government():
+        nonlocal government_id
+        period = SubsidyPeriod('month', 2026, 9)
+        government = MySqlGovernmentSubsidyPeriodRepository(connection)
+        with connection.cursor() as q:
+            q.execute("INSERT IGNORE INTO government_subsidy_period_years(period_year) VALUES (%s)", (period.year,))
+            q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,direction,credit,debit,"
+                      "currency,bank_references,warnings,raw_payload,classification_type) "
+                      "VALUES(%s,'legacy','2026-11-20','incoming',12000,0,'TWD','{}','[]','{}','government_subsidy')",
+                      (uuid4().hex + uuid4().hex,))
+            government_id = government._insert(q, period, q.lastrowid, 12000, None, case + ':gov-source', 'synthetic')
+            q.execute("INSERT INTO government_subsidy_period_members(receipt_id,case_no,service_end_date,amount_ntd) "
+                      "VALUES(%s,%s,'2026-09-10',12000)", (government_id, case))
+            initialize_balance(q, government_id, 12000, 12000)
+        connection.commit()
+
+    def seed_staff_payout():
+        with connection.cursor() as q:
+            q.execute('SELECT staff_id FROM staff_obligations WHERE obligation_identity=%s', (staff_identity,))
+            staff_id = q.fetchone()['staff_id']
+            for index, amount in enumerate((5000, 7000) if ambiguous else (12000,), 1):
+                q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,debit,direction,"
+                          "bank_references,warnings,raw_payload,classification_type) "
+                          "VALUES(%s,'taishin','2026-11-15',%s,'outgoing','{}','[]','{}','staff_payout')",
+                          (uuid4().hex + uuid4().hex, amount))
+                bank_id = q.lastrowid
+                q.execute("INSERT INTO staff_payout_events(staff_id,finance_import_row_id,event_type,amount_ntd,occurred_on,"
+                          "bank_account_identity_hash,reconciliation_reference,idempotency_key,actor,reason) "
+                          "VALUES(%s,%s,'payout',%s,'2026-11-15',%s,%s,%s,'synthetic','Original Taishin payout fixture')",
+                          (staff_id, bank_id, amount, 'a' * 64, case + f':staff-payout:{index}', case + f':staff-payout:{index}'))
+                event_id = q.lastrowid
+                q.execute('INSERT INTO staff_payout_obligation_links(payout_event_id,obligation_identity,'
+                          'allocated_amount_ntd,allocation_ordinal) VALUES(%s,%s,%s,1)', (event_id, staff_identity, amount))
+            q.execute("INSERT INTO staff_payable_projections(obligation_identity,staff_id,obligation_amount_ntd,"
+                      "net_paid_ntd,balance_ntd,status,aggregate_version,current_event_id) "
+                      "VALUES(%s,%s,48000,12000,36000,'partially_paid',1,%s)", (staff_identity, staff_id, event_id))
+            q.execute("INSERT INTO staff_payable_accounts(staff_id,aggregate_version) VALUES(%s,1) "
+                      "ON DUPLICATE KEY UPDATE aggregate_version=1", (staff_id,))
+        connection.commit()
+
+    def seed_split_plan():
+        with connection.cursor() as q:
+            q.execute("INSERT INTO finance_case_subsidy_plan_events(case_no,version,scheme,actor,operation_key) "
+                      "VALUES(%s,1,'split','synthetic',%s)", (case, case + ':split-plan'))
+        connection.commit()
+
+    def apply_client_entry():
+        with connection.cursor() as q:
+            q.execute("INSERT INTO finance_import_batches(format_id,sheet_name,header_row,row_count) "
+                      "VALUES('sinopac','synthetic',1,1)")
+            batch = q.lastrowid
+            q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,batch_id,format_id,transaction_date,credit,"
+                      "direction,bank_references,warnings,raw_payload,classification_type) "
+                      "VALUES(%s,%s,'sinopac','2026-09-02',36000,'incoming','{}','[]','{}','client_receipt')",
+                      (hashlib.sha256(case.encode()).hexdigest(), batch))
+            row_id = int(q.lastrowid)
+            q.execute("INSERT INTO finance_import_classification_events(batch_id,finance_import_row_id,classification_version,"
+                      "canonical_fact_version,classification_type,disposition,decision_facts_fingerprint,target_identities,"
+                      "evidence,available_actions,actor,reason) VALUES(%s,%s,1,1,'client_receipt','manual_review',%s,%s,"
+                      "'[]','[]','synthetic','same-case match')", (batch, row_id, 'a' * 64, json.dumps([target])))
+        connection.commit()
+        repository = MySqlClientReceiptReconciliationRepository(connection)
+        workflow = ClientReconciliationWorkflow(repository, lambda: ClientReceiptMySqlUnitOfWork(connection))
+        selection = ReconciliationSelection(case, None, (str(row_id),), (target,), allow_partial_receipt=True)
+        preview = workflow.preview(selection)
+        command = ClientReconciliationApplyRequest(
+            selection, ExpectedVersion(preview.account_version), preview.fingerprint,
+            IdempotencyKey(case + ':receipt'), actor, '確認同案部分實收', correlation,
+        )
+        repository.bind_apply_request(command)
+        try:
+            receipt = workflow.apply(command)
+            assert workflow.apply(command) == receipt
+        finally:
+            repository.clear_apply_request()
+
+    def apply_government_entry():
+        nonlocal government_id
+        period = SubsidyPeriod('month', 2026, 9)
+        with connection.cursor() as q:
+            q.execute("INSERT IGNORE INTO government_subsidy_period_years(period_year) VALUES (%s)", (period.year,))
+            q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,direction,credit,debit,"
+                      "currency,bank_references,warnings,raw_payload,classification_type) "
+                      "VALUES(%s,'legacy','2026-11-20','incoming',12000,0,'TWD','{}','[]','{}','government_subsidy')",
+                      (uuid4().hex + uuid4().hex,))
+            bank_id = q.lastrowid
+        connection.commit()
+        view = SubsidyPeriodView(
+            period, 0, (SubsidyPeriodLine(case, date(2026, 9, 10), 12000, None),), 12000,
+            (), (), (), (), True,
+        )
+        with MySqlUnitOfWork(connection) as work:
+            government_id = MySqlGovernmentSubsidyPeriodRepository(connection).save(
+                view, bank_id, case + ':gov-entry', 'synthetic',
+            )
+            work.commit()
+
+    def apply_staff_entry():
+        payout_batch = bank_source(connection, tmp_path, case, name, 'split')
+        app = application(connection)
+        preview = app.preview_batch(payout_batch, correlation)
+        assert len(preview.dispatchable_rows) == 1, [row.pending_reason for row in preview.rows]
+        command = FinanceImportApplyRequest(
+            payout_batch, ExpectedVersion(preview.batch_version), preview.fingerprint,
+            IdempotencyKey(case + ':payout'), actor, '確認同案台新補助出款', correlation,
+        )
+        receipt = app.apply_batch(command)
+        assert receipt.reconciled_count == 1
+        assert app.apply_batch(command) == receipt
+
+    def read_case_response():
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from api.routes.finance_statement_workspace import get_accounting_workspace, require_admin, router
+        from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+        app = FastAPI()
+        app.include_router(router)
+        app.dependency_overrides[require_admin] = lambda: object()
+        app.dependency_overrides[get_accounting_workspace] = lambda: build_accounting_workspace(connection)
+        with TestClient(app) as client:
+            response = client.get(f"/cases/{case}/accounting")
+        assert response.status_code == 200, response.text
+        return response
+
+    if last_source == 'client':
+        seed_government()
+        seed_staff_payout()
+        apply_client_entry()
+    elif last_source == 'government':
+        seed_client_cash()
+        seed_staff_payout()
+        seed_split_plan()
+        if ambiguous:
+            assert "subsidy_coverage_stage_ambiguous" not in read_case_response().json()["data"]["accounting_pending_reasons"]
+        apply_government_entry()
+    else:
+        seed_client_cash()
+        seed_government()
+        apply_staff_entry()
+
+    with connection.cursor() as q:
+        q.execute('SELECT amount_due_ntd,status FROM client_obligations WHERE obligation_identity=%s', (target,))
+        assert q.fetchone() == ({'amount_due_ntd': 6000, 'status': 'open'} if ambiguous else
+                                {'amount_due_ntd': 0, 'status': 'settled'})
+        if multi_stage:
+            q.execute('SELECT amount_due_ntd,status FROM client_obligations WHERE obligation_identity=%s', (case + ':second',))
+            assert q.fetchone() == ({'amount_due_ntd': 6000, 'status': 'open'} if ambiguous else
+                                    {'amount_due_ntd': 0, 'status': 'settled'})
+        q.execute("SELECT amount_ntd FROM client_ledger_entries WHERE case_no=%s AND entry_type='receipt' ORDER BY id", (case,))
+        assert [row['amount_ntd'] for row in q.fetchall()] == [36000]
+        q.execute("SELECT COUNT(*) AS refund_count FROM client_obligations WHERE case_no=%s AND obligation_type='refund'", (case,))
+        assert q.fetchone()['refund_count'] == 0
+    receipts = MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts
+    if ambiguous:
+        assert government_id is not None
+        assert receipts == ()
+        response = read_case_response()
+        data = response.json()["data"]
+        assert "subsidy_coverage_stage_ambiguous" in data["accounting_pending_reasons"]
+        open_stages = {item["identity"]: item for item in data["client_items"] if item["remaining_ntd"] > 0}
+        assert set(open_stages) == {target, case + ':second'}
+        assert all(item["remaining_ntd"] == 6000 and item["subsidy_covered_ntd"] == 0
+                   for item in open_stages.values())
+        assert MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts == ()
+        if contract_path := os.environ.get("SUBSIDY_COVERAGE_CONTRACT_PATH"):
+            from pathlib import Path
+
+            output = Path(contract_path).with_stem(Path(contract_path).stem + "-ambiguous")
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(response.text, encoding="utf-8")
+        return
+    assert len(receipts) == 1
+    assert receipts[0].payload.government_period_receipt_id == government_id
+    expected_targets = {target: 6000, case + ':second': 6000} if multi_stage else {target: 12000}
+    assert {row.obligation_identity: row.amount_ntd for row in receipts[0].payload.targets} == expected_targets
+
+    response = read_case_response()
+    assert "subsidy_coverage_stage_ambiguous" not in response.json()["data"]["accounting_pending_reasons"]
+    covered_items = {row["identity"]: row for row in response.json()["data"]["client_items"]
+                     if row["subsidy_covered_ntd"] > 0}
+    assert {identity: row["subsidy_covered_ntd"] for identity, row in covered_items.items()} == expected_targets
+    assert all(row["noncash_ntd"] == 0 and row["remaining_ntd"] == 0 and row["settled"]
+               for row in covered_items.values())
+    assert sum(row["actual_ntd"] for row in response.json()["data"]["client_items"]) == 36000
+    if contract_path := os.environ.get("SUBSIDY_COVERAGE_CONTRACT_PATH"):
+        if last_source == "government":
+            from pathlib import Path
+
+            output = Path(contract_path)
+            if multi_stage:
+                output = output.with_stem(output.stem + "-multi")
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(response.text, encoding="utf-8")
+
+    if multi_stage:
+        from subsystems.government_subsidy.period_reconciliation import PeriodReconciliationApplication
+
+        with connection.cursor() as q:
+            q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,direction,credit,debit,"
+                      "currency,bank_references,warnings,raw_payload,classification_type) "
+                      "VALUES(%s,'legacy','2026-11-21','outgoing',0,12000,'TWD','{}','[]','{}','government_subsidy')",
+                      (uuid4().hex + uuid4().hex,))
+            bank_id = q.lastrowid
+        connection.commit()
+        government = PeriodReconciliationApplication(
+            MySqlGovernmentSubsidyPeriodRepository(connection), lambda: MySqlUnitOfWork(connection),
+        )
+        key = case + ':reverse-coverage'
+        reversed_result = government.reverse(government_id, bank_id, key, 'synthetic')
+        assert government.reverse(government_id, bank_id, key, 'synthetic') == reversed_result
+        after = read_case_response().json()["data"]["client_items"]
+        assert {row["identity"]: row["remaining_ntd"] for row in after if row["remaining_ntd"] > 0} == expected_targets
+        assert not any(row["subsidy_covered_ntd"] for row in after)
+        assert sum(row["actual_ntd"] for row in after) == 36000
+
+
+def _seed_coverage_lock_case(connection, *, with_government, with_staff_payout=True):
+    from domains.government_subsidy.period_reconciliation import SubsidyPeriod
+    from infrastructure.mysql.government_period_difference_repository import initialize_balance
+    from infrastructure.mysql.government_subsidy_period_repository import MySqlGovernmentSubsidyPeriodRepository
+
+    case, _name, staff_identity = seed(
+        connection, False, 'split', paid=False, total=48000, single_receivable=True,
+    )
+    if with_government:
+        period = SubsidyPeriod('month', 2026, 9)
+        government = MySqlGovernmentSubsidyPeriodRepository(connection)
+        with connection.cursor() as q:
+            q.execute("INSERT IGNORE INTO government_subsidy_period_years(period_year) VALUES (%s)", (period.year,))
+            q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,direction,credit,debit,"
+                      "currency,bank_references,warnings,raw_payload,classification_type) "
+                      "VALUES(%s,'legacy','2026-11-20','incoming',12000,0,'TWD','{}','[]','{}','government_subsidy')",
+                      (uuid4().hex + uuid4().hex,))
+            government_id = government._insert(q, period, q.lastrowid, 12000, None, case + ':gov-source', 'synthetic')
+            q.execute("INSERT INTO government_subsidy_period_members(receipt_id,case_no,service_end_date,amount_ntd) "
+                      "VALUES(%s,%s,'2026-09-10',12000)", (government_id, case))
+            initialize_balance(q, government_id, 12000, 12000)
+    if not with_staff_payout:
+        connection.commit()
+        return case
+    with connection.cursor() as q:
+        q.execute('SELECT staff_id FROM staff_obligations WHERE obligation_identity=%s', (staff_identity,))
+        staff_id = q.fetchone()['staff_id']
+        q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,debit,direction,"
+                  "bank_references,warnings,raw_payload,classification_type) "
+                  "VALUES(%s,'taishin','2026-11-15',12000,'outgoing','{}','[]','{}','staff_payout')",
+                  (uuid4().hex + uuid4().hex,))
+        bank_id = q.lastrowid
+        q.execute("INSERT INTO staff_payout_events(staff_id,finance_import_row_id,event_type,amount_ntd,occurred_on,"
+                  "bank_account_identity_hash,reconciliation_reference,idempotency_key,actor,reason) "
+                  "VALUES(%s,%s,'payout',12000,'2026-11-15',%s,%s,%s,'synthetic','Original Taishin payout fixture')",
+                  (staff_id, bank_id, 'a' * 64, case + ':staff-payout', case + ':staff-payout'))
+        event_id = q.lastrowid
+        q.execute('INSERT INTO staff_payout_obligation_links(payout_event_id,obligation_identity,'
+                  'allocated_amount_ntd,allocation_ordinal) VALUES(%s,%s,12000,1)', (event_id, staff_identity))
+        q.execute("INSERT INTO staff_payable_projections(obligation_identity,staff_id,obligation_amount_ntd,"
+                  "net_paid_ntd,balance_ntd,status,aggregate_version,current_event_id) "
+                  "VALUES(%s,%s,48000,12000,36000,'partially_paid',1,%s)", (staff_identity, staff_id, event_id))
+        q.execute("INSERT INTO staff_payable_accounts(staff_id,aggregate_version) VALUES(%s,1) "
+                  "ON DUPLICATE KEY UPDATE aggregate_version=1", (staff_id,))
+    connection.commit()
+    return case
+
+
+def _coverage_lock_client_command(connection, case):
+    import hashlib
+    import json
+
+    from infrastructure.mysql.client_receipt_reconciliation_repository import (
+        ClientReceiptMySqlUnitOfWork, MySqlClientReceiptReconciliationRepository,
+    )
+    from subsystems.client_finance.reconciliation_workflow import (
+        ClientReconciliationApplyRequest, ClientReconciliationWorkflow, ReconciliationSelection,
+    )
+
+    target = case + ':first'
+    with connection.cursor() as q:
+        q.execute("INSERT INTO finance_import_batches(format_id,sheet_name,header_row,row_count) "
+                  "VALUES('sinopac','synthetic',1,1)")
+        batch = q.lastrowid
+        q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,batch_id,format_id,transaction_date,credit,"
+                  "direction,bank_references,warnings,raw_payload,classification_type) "
+                  "VALUES(%s,%s,'sinopac','2026-09-02',36000,'incoming','{}','[]','{}','client_receipt')",
+                  (hashlib.sha256(case.encode()).hexdigest(), batch))
+        row_id = int(q.lastrowid)
+        q.execute("INSERT INTO finance_import_classification_events(batch_id,finance_import_row_id,classification_version,"
+                  "canonical_fact_version,classification_type,disposition,decision_facts_fingerprint,target_identities,"
+                  "evidence,available_actions,actor,reason) VALUES(%s,%s,1,1,'client_receipt','manual_review',%s,%s,"
+                  "'[]','[]','synthetic','same-case match')", (batch, row_id, 'a' * 64, json.dumps([target])))
+    connection.commit()
+    repository = MySqlClientReceiptReconciliationRepository(connection)
+    workflow = ClientReconciliationWorkflow(repository, lambda: ClientReceiptMySqlUnitOfWork(connection))
+    selection = ReconciliationSelection(case, None, (str(row_id),), (target,), allow_partial_receipt=True)
+    preview = workflow.preview(selection)
+    command = ClientReconciliationApplyRequest(
+        selection, ExpectedVersion(preview.account_version), preview.fingerprint,
+        IdempotencyKey(case + ':receipt'), ActorContext('synthetic'), '確認同案部分實收',
+        CorrelationId(case + ':coverage-lock'),
+    )
+    return workflow, repository, command
+
+
+def _lock_staff_allocation(case):
+    from infrastructure.mysql import mysql_adapter
+
+    holder = pymysql.connect(**mysql_adapter.DB_CONFIG, cursorclass=pymysql.cursors.DictCursor, autocommit=False)
+    with holder.cursor() as q:
+        q.execute('SELECT links.id FROM staff_payout_obligation_links links '
+                  'JOIN staff_obligations obligations ON obligations.obligation_identity=links.obligation_identity '
+                  'WHERE obligations.case_no=%s', (case,))
+        link_id = q.fetchone()['id']
+        # Lock only the allocation link row: the same row the coverage
+        # writer locks NOWAIT, without widening the holder to obligations.
+        q.execute('SELECT id FROM staff_payout_obligation_links WHERE id=%s FOR UPDATE', (link_id,))
+        assert q.fetchone() is not None
+    return holder
+
+
+def test_subsidy_coverage_lock_contention_rolls_back_last_client_entry_then_retries(connection):
+    from infrastructure.mysql.client_receipt_reconciliation_repository import ClientReceiptRepositoryUnavailable
+    from infrastructure.mysql.client_subsidy_coverage_receipt_repository import MySqlClientSubsidyCoverageReceipts
+
+    case = _seed_coverage_lock_case(connection, with_government=True)
+    workflow, repository, command = _coverage_lock_client_command(connection, case)
+    holder = _lock_staff_allocation(case)
+    try:
+        repository.bind_apply_request(command)
+        try:
+            with pytest.raises(ClientReceiptRepositoryUnavailable, match='subsidy coverage lock contention'):
+                workflow.apply(command)
+        finally:
+            repository.clear_apply_request()
+        # Read on the original connection before a test-side rollback: a leaked
+        # transaction would expose the receipt that Apply attempted to write.
+        with connection.cursor() as q:
+            q.execute('SELECT amount_due_ntd,status FROM client_obligations WHERE obligation_identity=%s', (case + ':first',))
+            assert q.fetchone() == {'amount_due_ntd': 48000, 'status': 'open'}
+            q.execute("SELECT COUNT(*) AS n FROM client_ledger_entries WHERE case_no=%s AND entry_type='receipt'", (case,))
+            assert q.fetchone()['n'] == 0
+        assert MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts == ()
+    finally:
+        holder.rollback()
+        holder.close()
+    repository.bind_apply_request(command)
+    try:
+        receipt = workflow.apply(command)
+        assert workflow.apply(command) == receipt
+    finally:
+        repository.clear_apply_request()
+    with connection.cursor() as q:
+        q.execute('SELECT amount_due_ntd,status FROM client_obligations WHERE obligation_identity=%s', (case + ':first',))
+        assert q.fetchone() == {'amount_due_ntd': 0, 'status': 'settled'}
+        q.execute("SELECT amount_ntd FROM client_ledger_entries WHERE case_no=%s AND entry_type='receipt' ORDER BY id", (case,))
+        assert [row['amount_ntd'] for row in q.fetchall()] == [36000]
+    assert len(MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts) == 1
+
+
+@pytest.mark.parametrize('missing_source', ['staff', 'government'])
+def test_subsidy_coverage_missing_source_does_not_block_client_entry(connection, missing_source):
+    from infrastructure.mysql.client_subsidy_coverage_receipt_repository import MySqlClientSubsidyCoverageReceipts
+
+    # A genuinely missing source is different from a locked formal allocation.
+    case = _seed_coverage_lock_case(
+        connection, with_government=missing_source != 'government', with_staff_payout=missing_source != 'staff',
+    )
+    workflow, repository, command = _coverage_lock_client_command(connection, case)
+    repository.bind_apply_request(command)
+    try:
+        receipt = workflow.apply(command)
+        assert workflow.apply(command) == receipt
+    finally:
+        repository.clear_apply_request()
+    with connection.cursor() as q:
+        q.execute('SELECT amount_due_ntd,status FROM client_obligations WHERE obligation_identity=%s', (case + ':first',))
+        assert q.fetchone() == {'amount_due_ntd': 12000, 'status': 'open'}
+        q.execute("SELECT amount_ntd FROM client_ledger_entries WHERE case_no=%s AND entry_type='receipt' ORDER BY id", (case,))
+        assert [row['amount_ntd'] for row in q.fetchall()] == [36000]
+        q.execute("SELECT COUNT(*) AS refund_count FROM client_obligations WHERE case_no=%s AND obligation_type='refund'", (case,))
+        assert q.fetchone()['refund_count'] == 0
+    assert MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts == ()
+
+
+def _government_period_manual_client(connection):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from api.dependencies.admin_auth import require_system_admin
+    from api.routes.government_subsidy_periods import get_application, router
+    from infrastructure.mysql.government_subsidy_period_repository import MySqlGovernmentSubsidyPeriodRepository
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+    from subsystems.access.authentication_session import AdminPrincipal
+    from subsystems.government_subsidy.period_reconciliation import PeriodReconciliationApplication
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_application] = lambda: PeriodReconciliationApplication(
+        MySqlGovernmentSubsidyPeriodRepository(connection), lambda: MySqlUnitOfWork(connection),
+    )
+    app.dependency_overrides[require_system_admin] = lambda: AdminPrincipal(
+        id=None, username='synthetic', display_name='Synthetic', role='system_admin',
+    )
+    return TestClient(app)
+
+
+def _seed_government_manual_coverage_case(connection, year, *, with_client_cash):
+    case, _name, staff_identity = seed(
+        connection, False, 'split', paid=False, total=48000, single_receivable=True,
+        actual_end=date(year, 5, 10),
+    )
+    target = case + ':first'
+    with connection.cursor() as q:
+        q.execute("UPDATE orders SET start_date=%s, end_date=%s, actual_start_date=%s WHERE case_no=%s",
+                  (date(year, 5, 1), date(year, 5, 10), date(year, 5, 1), case))
+        q.execute("UPDATE government_subsidy_amount_controls SET period_year=%s WHERE case_no=%s", (year, case))
+        if with_client_cash:
+            q.execute("INSERT INTO client_ledger_entries(case_no,entry_type,amount_ntd,occurred_on,"
+                      "reconciliation_reference,idempotency_key,actor,reason) "
+                      "VALUES(%s,'receipt',36000,%s,%s,%s,'synthetic','Original allocated receipt fixture')",
+                      (case, date(year, 5, 2), case + ':cash-ref', case + ':cash'))
+            entry = q.lastrowid
+            q.execute('INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,'
+                      'amount_ntd,allocation_ordinal) VALUES(%s,%s,36000,1)', (entry, target))
+            q.execute("UPDATE client_obligations SET amount_due_ntd=12000 WHERE obligation_identity=%s", (target,))
+        q.execute("INSERT INTO finance_case_subsidy_plan_events(case_no,version,scheme,actor,operation_key) "
+                  "VALUES(%s,1,'split','synthetic',%s)", (case, case + ':split-plan'))
+        q.execute('SELECT staff_id FROM staff_obligations WHERE obligation_identity=%s', (staff_identity,))
+        staff_id = q.fetchone()['staff_id']
+        q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,debit,direction,"
+                  "bank_references,warnings,raw_payload,classification_type) "
+                  "VALUES(%s,'taishin',%s,12000,'outgoing','{}','[]','{}','staff_payout')",
+                  (uuid4().hex + uuid4().hex, date(year, 6, 1)))
+        bank_id = q.lastrowid
+        q.execute("INSERT INTO staff_payout_events(staff_id,finance_import_row_id,event_type,amount_ntd,occurred_on,"
+                  "bank_account_identity_hash,reconciliation_reference,idempotency_key,actor,reason) "
+                  "VALUES(%s,%s,'payout',12000,%s,%s,%s,%s,'synthetic','Original Taishin payout fixture')",
+                  (staff_id, bank_id, date(year, 6, 1), 'a' * 64, case + ':staff-payout', case + ':staff-payout'))
+        event_id = q.lastrowid
+        q.execute('INSERT INTO staff_payout_obligation_links(payout_event_id,obligation_identity,'
+                  'allocated_amount_ntd,allocation_ordinal) VALUES(%s,%s,12000,1)', (event_id, staff_identity))
+        q.execute("INSERT INTO staff_payable_projections(obligation_identity,staff_id,obligation_amount_ntd,"
+                  "net_paid_ntd,balance_ntd,status,aggregate_version,current_event_id) "
+                  "VALUES(%s,%s,48000,12000,36000,'partially_paid',1,%s)", (staff_identity, staff_id, event_id))
+        q.execute("INSERT INTO staff_payable_accounts(staff_id,aggregate_version) VALUES(%s,1) "
+                  "ON DUPLICATE KEY UPDATE aggregate_version=1", (staff_id,))
+        q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,direction,credit,debit,"
+                  "currency,bank_references,warnings,raw_payload,classification_type) "
+                  "VALUES(%s,'legacy',%s,'incoming',12000,0,'TWD','{}','[]','{}','government_subsidy')",
+                  (uuid4().hex + uuid4().hex, date(year, 6, 1)))
+        government_bank_id = q.lastrowid
+    connection.commit()
+    return case, government_bank_id
+
+
+def test_government_period_manual_reconcile_lock_contention_conflicts_then_retries(connection):
+    from infrastructure.mysql.client_subsidy_coverage_receipt_repository import MySqlClientSubsidyCoverageReceipts
+
+    case, bank_id = _seed_government_manual_coverage_case(connection, 2077, with_client_cash=True)
+    client = _government_period_manual_client(connection)
+    view = client.get('/api/v1/government-subsidy/periods', params={'unit': 'month', 'year': 2077, 'index': 5})
+    assert view.status_code == 200, view.text
+    body = {'unit': 'month', 'year': 2077, 'index': 5, 'bank_row_id': bank_id,
+            'expected_version': view.json()['data']['version'], 'idempotency_key': case + ':gov-manual'}
+    holder = _lock_staff_allocation(case)
+    try:
+        conflicted = client.post('/api/v1/government-subsidy/periods/reconcile', json=body)
+    finally:
+        holder.rollback()
+        holder.close()
+    assert conflicted.status_code == 409, conflicted.text
+    error = conflicted.json()['detail']['error']
+    assert error['code'] == 'subsidy_period_write_conflict'
+    assert error['retryable'] is True
+    with connection.cursor() as q:
+        q.execute('SELECT COUNT(*) AS n FROM government_subsidy_period_members WHERE case_no=%s', (case,))
+        assert q.fetchone()['n'] == 0
+        q.execute('SELECT amount_due_ntd,status FROM client_obligations WHERE obligation_identity=%s', (case + ':first',))
+        assert q.fetchone() == {'amount_due_ntd': 12000, 'status': 'open'}
+    assert MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts == ()
+    receipt = client.post('/api/v1/government-subsidy/periods/reconcile', json=body)
+    assert receipt.status_code == 200, receipt.text
+    replay = client.post('/api/v1/government-subsidy/periods/reconcile', json=body)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()['data'] == receipt.json()['data']
+    with connection.cursor() as q:
+        q.execute('SELECT amount_due_ntd,status FROM client_obligations WHERE obligation_identity=%s', (case + ':first',))
+        assert q.fetchone() == {'amount_due_ntd': 0, 'status': 'settled'}
+    assert len(MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts) == 1
+
+
+def test_government_period_manual_reconcile_incomplete_evidence_still_succeeds(connection):
+    from infrastructure.mysql.client_subsidy_coverage_receipt_repository import MySqlClientSubsidyCoverageReceipts
+
+    case, bank_id = _seed_government_manual_coverage_case(connection, 2078, with_client_cash=False)
+    client = _government_period_manual_client(connection)
+    view = client.get('/api/v1/government-subsidy/periods', params={'unit': 'month', 'year': 2078, 'index': 5})
+    assert view.status_code == 200, view.text
+    body = {'unit': 'month', 'year': 2078, 'index': 5, 'bank_row_id': bank_id,
+            'expected_version': view.json()['data']['version'], 'idempotency_key': case + ':gov-manual'}
+    receipt = client.post('/api/v1/government-subsidy/periods/reconcile', json=body)
+    assert receipt.status_code == 200, receipt.text
+    with connection.cursor() as q:
+        q.execute('SELECT COUNT(*) AS n FROM government_subsidy_period_members WHERE case_no=%s', (case,))
+        assert q.fetchone()['n'] == 1
+        q.execute('SELECT amount_due_ntd,status FROM client_obligations WHERE obligation_identity=%s', (case + ':first',))
+        assert q.fetchone() == {'amount_due_ntd': 48000, 'status': 'open'}
+    assert MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts == ()
+
+
+def _assert_original_split_payout_and_government_reversals(connection, case):
+    from api.dependencies.staff_payout import build_staff_payout_application
+    from domains.government_subsidy.period_reconciliation import SubsidyPeriod
+    from domains.staff_payables.reconciliation import StaffPayoutEventType
+    from infrastructure.mysql.government_period_difference_repository import initialize_balance
+    from infrastructure.mysql.government_subsidy_period_repository import MySqlGovernmentSubsidyPeriodRepository
+    from infrastructure.mysql.staff_payout_repository import build_reversal_reopen_identity
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+    from subsystems.government_subsidy.period_reconciliation import PeriodReconciliationApplication
+    from subsystems.staff_payables.payout_reconciliation import StaffPayoutApplyRequest, StaffPayoutSelection
+
+    period = SubsidyPeriod('month', 2026, 9)
+    government = MySqlGovernmentSubsidyPeriodRepository(connection)
+    with connection.cursor() as q:
+        q.execute("SELECT e.id,e.amount_ntd,l.obligation_identity,l.allocated_amount_ntd "
+                  "FROM staff_payout_events e JOIN staff_payout_obligation_links l ON l.payout_event_id=e.id "
+                  "JOIN staff_obligations o ON o.obligation_identity=l.obligation_identity "
+                  "WHERE o.case_no=%s AND e.event_type='payout'", (case,))
+        payout, = q.fetchall()
+        assert (payout['amount_ntd'], payout['allocated_amount_ntd']) == (11970, 12000)
+        q.execute("INSERT IGNORE INTO government_subsidy_period_years(period_year) VALUES (%s)", (period.year,))
+        for direction, credit, debit in (('incoming', 12000, 0), ('outgoing', 0, 12000)):
+            q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,direction,credit,debit,"
+                      "currency,bank_references,warnings,raw_payload,classification_type) "
+                      "VALUES(%s,'legacy','2026-11-20',%s,%s,%s,'TWD','{}','[]','{}','government_subsidy')",
+                      (uuid4().hex + uuid4().hex, direction, credit, debit))
+            if direction == 'incoming':
+                original_government = government._insert(q, period, q.lastrowid, credit, None, case + ':gov-source', 'synthetic')
+                q.execute("INSERT INTO government_subsidy_period_members(receipt_id,case_no,service_end_date,amount_ntd) "
+                          "VALUES(%s,%s,'2026-09-10',%s)", (original_government, case, credit))
+                initialize_balance(q, original_government, credit, credit)
+            else:
+                government_reversal_row = q.lastrowid
+    connection.commit()
+    assert [row['receipt_id'] for row in government.case_coverage(case)['coverage']] == [original_government]
+
+    staff = build_staff_payout_application(connection)
+    selection = StaffPayoutSelection(
+        StaffPayoutEventType.REVERSAL, (), (payout['obligation_identity'],),
+        reopen_fact_identity=build_reversal_reopen_identity(payout['id'], date(2026, 11, 20)),
+    )
+    correlation = CorrelationId(case + ':original-payout-reversal')
+    preview = staff.preview(selection, correlation)
+    command = StaffPayoutApplyRequest(
+        selection, ExpectedVersion(preview.staff_payables_version), ExpectedVersion(preview.bank_facts_version),
+        preview.fingerprint, IdempotencyKey(case + ':original-payout-reversal'),
+        ActorContext('synthetic'), 'Reopen original payout', correlation,
+    )
+    reversed_staff = staff.apply(command)
+    assert reversed_staff.event_type is StaffPayoutEventType.REVERSAL
+    assert staff.apply(command) == reversed_staff
+    assert [row['receipt_id'] for row in government.case_coverage(case)['coverage']] == [original_government]
+
+    app = PeriodReconciliationApplication(government, lambda: MySqlUnitOfWork(connection))
+    key = case + ':original-government-reversal'
+    reversed_government = app.reverse(original_government, government_reversal_row, key, 'synthetic')
+    assert app.reverse(original_government, government_reversal_row, key, 'synthetic') == reversed_government
+    assert not government.case_coverage(case)['coverage']
+    with connection.cursor() as q:
+        q.execute("SELECT amount_ntd FROM staff_payout_events WHERE reversal_of_event_id=%s", (payout['id'],))
+        assert [row['amount_ntd'] for row in q.fetchall()] == [12000]
+        q.execute("SELECT amount_ntd FROM client_ledger_entries WHERE case_no=%s AND entry_type='receipt'", (case,))
+        assert [row['amount_ntd'] for row in q.fetchall()] == [48000]
+    connection.rollback()
+
 
 def test_confirmed_direct_preserves_normal_refund_entry_and_receipt(connection):
     from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace

@@ -22,6 +22,7 @@ def build_accounting_workspace(connection, *, include_staff_availability: bool =
     from subsystems.finance_import.accounting_workspace import AccountingWorkspace
     from infrastructure.mysql.subsidy_confirmation_repository import preview_manual_subsidy_plan, apply_manual_subsidy_plan
     from infrastructure.mysql.pricing_configuration_repository import query_case_pricing_total
+    from infrastructure.mysql.client_subsidy_obligation_writer import query_subsidy_coverage_pending_reason
     state = MySqlAccountingWorkspaceState(connection)
     return AccountingWorkspace(state, partial(query_case_accounting, connection),
         partial(query_case_staff_accounting, connection), MySqlMonthlyAccountingSource(connection).case_bank_facts,
@@ -33,6 +34,7 @@ def build_accounting_workspace(connection, *, include_staff_availability: bool =
         subsidy_plan_apply=partial(apply_manual_subsidy_plan, connection),
         case_total=partial(query_case_pricing_total, connection),
         subsidy_evidence=partial(query_reconciled_subsidy_evidence, connection),
+        subsidy_coverage_pending_reason=partial(query_subsidy_coverage_pending_reason, connection),
         subsidy_detail=partial(query_case_subsidy_amount, connection),
         staff_availability=(partial(query_case_staff_accounting_availability, connection)
                             if include_staff_availability else None))

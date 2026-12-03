@@ -1291,3 +1291,143 @@ def test_finance_case_list_all_reads_formal_facts_without_timeline_or_progress()
     assert second.items[0].accounting == CaseListAccounting(54000, None, False)
     assert page(query_text='CASE-021').items == second.items
     assert page().items == first.items
+
+
+@pytest.mark.parametrize("phase", ["no_receipt", "covered", "reversed", "corrupt"])
+def test_client_accounting_coverage_is_not_cash_and_reversal_restores_due(phase):
+    from infrastructure.mysql.client_payments_query_repository import (
+        ClientCoverageReconciliationRequired, query_case_accounting,
+    )
+    from infrastructure.mysql.client_subsidy_coverage_receipt_repository import (
+        CoverageReceiptPayload, CoverageReceiptReversal, CoverageReceiptTarget,
+        _fingerprint, _key, _snapshot,
+    )
+
+    def receipt(receipt_id, reversal=None):
+        payload = CoverageReceiptPayload(
+            "case", 7, 3, (CoverageReceiptTarget("first:case", 12000),), "worker", "verified", reversal,
+        )
+        snapshot = _snapshot(payload)
+        return dict(
+            id=receipt_id, idempotency_key=_key("case", 7, reversal is not None), case_no="case",
+            command_fingerprint=_fingerprint(snapshot), result_snapshot=snapshot, resulting_account_version=3,
+        )
+
+    original = receipt(1)
+    receipts = [original] if phase != "no_receipt" else []
+    if phase in {"reversed", "corrupt"}:
+        receipts.append(receipt(2, CoverageReceiptReversal(1 if phase == "reversed" else 9, "rev:7")))
+
+    class Cursor:
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+
+        def execute(self, sql, _):
+            if "FROM client_finance_apply_receipts" in sql:
+                self.rows = [original] if "WHERE idempotency_key=%s" in sql else receipts
+            elif "FROM client_obligations o" in sql:
+                self.rows = [dict(
+                    obligation_identity="first:case", obligation_type="first", direction="receivable_from_client",
+                    due_date=None, status="settled" if phase == "covered" else "open",
+                    amount_due_ntd=0 if phase == "covered" else 12000, projection_version=3,
+                    after_amount_ntd=48000, account_version=3, client_name="Synthetic",
+                    confirmation_kind=None, historical_event=None,
+                )]
+            elif "HAVING unallocated_ntd>0" not in sql and "FROM client_ledger_entries l" in sql:
+                self.rows = [dict(
+                    id=1, entry_type="receipt", occurred_on="2026-10-29", reversal_of_entry_id=None,
+                    reversed_type=None, obligation_identity="first:case", amount_ntd=36000, format_id="sinopac",
+                )]
+            else:
+                self.rows = []
+
+        def fetchall(self): return self.rows
+        def fetchone(self): return next(iter(self.rows), None)
+
+    class Connection:
+        def cursor(self): return Cursor()
+
+    if phase == "corrupt":
+        with pytest.raises(ClientCoverageReconciliationRequired, match="invalid_coverage_lineage"):
+            query_case_accounting(Connection(), "case")
+        return
+
+    (item,), (cash,) = query_case_accounting(Connection(), "case")
+    assert item.expected_ntd == 48000
+    assert item.actual_ntd == cash.amount_ntd == 36000
+    assert item.noncash_ntd == 0
+    assert item.subsidy_covered_ntd == (12000 if phase == "covered" else 0)
+    assert item.remaining_ntd == (0 if phase == "covered" else 12000)
+    assert item.settled == (phase == "covered")
+
+
+@pytest.mark.parametrize("coverage, expected_remaining", [(0, 12000), (12000, 0)])
+def test_case_get_exposes_subsidy_coverage_separately_from_cash(coverage, expected_remaining):
+    from types import SimpleNamespace
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem
+    from subsystems.finance_import.accounting_workspace import CaseAccounting
+
+    case = CaseAccounting(
+        "115000001", "Synthetic", 48000, 36000, None, None, 0,
+        (ClientAccountingItem(
+            "first:case", "receivable", "第一期", "Synthetic", 48000, 36000,
+            True, "1", "2026-11-01", settled=bool(coverage), obligation_type="first",
+            subsidy_covered_ntd=coverage,
+        ),),
+        (), (), (),
+        subsidy_ntd=12000,
+    )
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_admin] = lambda: object()
+    app.dependency_overrides[get_accounting_workspace] = lambda: SimpleNamespace(query=lambda _: case)
+    with TestClient(app) as client:
+        response = client.get("/cases/115000001/accounting")
+
+    assert response.status_code == 200
+    item = response.json()["data"]["client_items"][0]
+    assert item["subsidy_covered_ntd"] == coverage
+    assert item["noncash_ntd"] == 0
+    assert item["expected_ntd"] == 48000
+    assert item["actual_ntd"] == 36000
+    assert item["remaining_ntd"] == expected_remaining
+    assert item["settled"] is bool(coverage)
+
+
+@pytest.mark.parametrize("coverage, remaining, progress, complete", [
+    (0, 12000, "first", False),
+    (11000, 1000, "first", False),
+    (12000, 0, "scheme", True),
+])
+def test_current_split_coverage_completes_collection_without_inventing_cash(coverage, remaining, progress, complete):
+    from domains.finance_import.statement_archive import CaseSubsidyPlan, SubsidyPlanEvent
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem
+    from subsystems.finance_import.accounting_workspace import AccountingWorkspace
+
+    class State:
+        def case_client(self, _): return "Synthetic"
+        def dismissed(self, _, **kwargs): return {}
+
+    case_no = "115000001"
+    items = tuple(
+        ClientAccountingItem(
+            stage, "receivable", stage, "Synthetic", expected, received, received > 0,
+            "1", "2026-11-01", settled=received + covered >= expected,
+            payment_stage=stage, subsidy_covered_ntd=covered,
+        )
+        for stage, expected, received, covered in (
+            ("deposit", 0, 0, 0), ("first", 48000, 36000, coverage), ("second", 0, 0, 0),
+        )
+    )
+    workspace = AccountingWorkspace(
+        State(), lambda *args, **kwargs: (items, ()), lambda *args, **kwargs: ((), ()),
+        plan=lambda case: CaseSubsidyPlan(case, 1, (SubsidyPlanEvent(1, "split", "admin:1", "2026-11-01"),)),
+    )
+    result = workspace.query(case_no)
+    assert result.scheme == "split"
+    assert result.receivable_ntd == 48000
+    assert result.received_ntd == result.customer_paid_ntd == 36000
+    assert result.customer_fully_received is False
+    assert result.remaining_in_ntd == remaining
+    assert result.collection_progress is not None and result.collection_progress.stage == progress
+    assert result.ongoing_completed is complete

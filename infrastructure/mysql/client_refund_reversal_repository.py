@@ -86,7 +86,18 @@ class MySqlClientRefundReversalRepository:
         with _mysql_cursor(self._connection) as cursor:
             if not _case_exists(cursor, selection.case_no):
                 raise ValueError("client_finance_case_not_found")
-            if for_update and selection.refund_purpose in {ClientRefundPurpose.SUBSIDY_RETURN, ClientRefundPurpose.SUBSIDY_ADVANCE}:
+            receipt_reversal = False
+            if for_update and selection.correction_type is ClientFinanceCorrectionType.REVERSAL:
+                target_ids = tuple(_positive_row_id(item) for item in selection.reversal_target_identities)
+                receipt_reversal = any(
+                    row["entry_type"] == "receipt"
+                    for row in _source_ledger_rows(cursor, target_ids, selection.case_no, lock=False)
+                )
+            if for_update and (
+                receipt_reversal or selection.refund_purpose in {
+                    ClientRefundPurpose.SUBSIDY_RETURN, ClientRefundPurpose.SUBSIDY_ADVANCE,
+                }
+            ):
                 cursor.execute('SELECT case_no FROM orders WHERE case_no=%s FOR UPDATE', (selection.case_no,))
                 cursor.fetchone()
             version = _load_account_version(
@@ -144,6 +155,17 @@ class MySqlClientRefundReversalRepository:
             else:
                 _reopen_receivable_obligations(cursor, candidate, totals, resulting_version)
             _advance_account_version(cursor, request, resulting_version)
+        if candidate.correction_type is ClientFinanceCorrectionType.REVERSAL and candidate.reversal_entry_type == "receipt":
+            from infrastructure.mysql.client_subsidy_obligation_writer import reverse_subsidy_coverage_for_source
+
+            for entry in candidate.entries:
+                reverse_subsidy_coverage_for_source(
+                    self._connection, case_no=candidate.case_no, source_kind="customer_receipt",
+                    source_id=_positive_row_id(entry.reversal_of_entry_identity),
+                    source_event_identity=f"client-ledger:{self._entry_ids[entry.identity]}",
+                    actor=request.actor.actor_id, reason=request.reason,
+                    account_version_already_advanced=True,
+                )
 
     def establish_over_refund_recovery(self, candidate, resulting_version) -> None:
         if candidate.correction_type is not ClientFinanceCorrectionType.REFUND_OVERAGE:

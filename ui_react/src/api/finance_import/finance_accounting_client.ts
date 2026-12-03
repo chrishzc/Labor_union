@@ -57,6 +57,7 @@ const caseDetail = detail.extend({
   payable_ntd: exactNtd.nullable(), paid_ntd: exactNtd.nullable(),
   remaining_in_ntd: exactNtd.nullable().optional(), remaining_out_ntd: exactNtd.nullable().optional(),
   client_items: z.array(item.extend({
+    subsidy_covered_ntd: exactNtd.refine(value => value >= 0, '補助抵充不得為負數。').optional(),
     obligation_type: z.string().nullable().optional(),
     source_event_identity: z.string().nullable().optional(),
     payment_evidence: z.enum(['historical_paid', 'historical_settled']).nullable().optional(),
