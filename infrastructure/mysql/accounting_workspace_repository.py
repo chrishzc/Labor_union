@@ -356,11 +356,7 @@ def query_subsidy_payable_handoff(
         and case.customer_amount_ntd in (None, total)
     )
     corrected_split_self_pay = None
-    saved_manual_split = bool(
-        proposed_scheme is None and case.scheme == 'split' and case.subsidy_plan is not None
-        and case.subsidy_plan.confirmation_source == 'manual' and case.subsidy_plan.selected_scheme == 'split'
-    )
-    if (not bank_candidate and (proposed_scheme == 'split' or saved_manual_split) and not case.full_subsidy
+    if (not bank_candidate and proposed_scheme == 'split' and not case.full_subsidy
             and evidence is not None and not evidence.ambiguous and total is not None
             and case.subsidy_ntd is not None and 0 < case.subsidy_ntd < total
             and case.customer_amount_ntd == total and customer_paid is not None
