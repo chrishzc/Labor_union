@@ -489,11 +489,26 @@ class MySqlOfficialServiceDateCorrectionRepository:
                          "obligation_ids": preview.funding_review_roots}} if preview.funding_review_staff else {}),
                  }, ensure_ascii=False)),
             )
-            cursor.execute(
-                "UPDATE orders SET actual_start_date=%s,actual_end_date=%s,lifecycle_version=lifecycle_version+1 "
-                "WHERE case_no=%s AND lifecycle_version=%s AND status=%s",
-                (start, end, facts.case_no, facts.order_version, facts.order_status),
+            establish_due_dates = {
+                action.due_date for action in preview.payroll.actions
+                if action.action.value == "establish" and action.due_date is not None
+            }
+            recalculated_due_date = (
+                establish_due_dates.pop() if dates_changed and len(establish_due_dates) == 1 else None
             )
+            if recalculated_due_date is not None:
+                cursor.execute(
+                    "UPDATE orders SET actual_start_date=%s,actual_end_date=%s,staff_payment_due_date=%s,"
+                    "lifecycle_version=lifecycle_version+1 "
+                    "WHERE case_no=%s AND lifecycle_version=%s AND status=%s",
+                    (start, end, recalculated_due_date, facts.case_no, facts.order_version, facts.order_status),
+                )
+            else:
+                cursor.execute(
+                    "UPDATE orders SET actual_start_date=%s,actual_end_date=%s,lifecycle_version=lifecycle_version+1 "
+                    "WHERE case_no=%s AND lifecycle_version=%s AND status=%s",
+                    (start, end, facts.case_no, facts.order_version, facts.order_status),
+                )
             if cursor.rowcount != 1:
                 raise ValueError("official_date_version_conflict")
         return OfficialDateReceipt(
