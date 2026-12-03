@@ -611,14 +611,14 @@ def isolated_event_matrix():
 def test_accounting_updates_after_each_real_event(event):
     event()
 
-def _record_funding_policy(policy_id):
+def _record_funding_policy(policy_id, *, citizen_daily_cap=None, effective_on='2026-01-01'):
     def pricing_identity(name, rule, subsidy_hours, rate):
         rates = {'covered': rate, 'excess': rate}
         return {'identity_name': name, 'rule': rule, 'subsidy_hours': subsidy_hours,
                 'client': rates, 'payroll': rates, 'deposit_service_days': 5}
 
     policy = {
-        'effective_on': '2026-01-01',
+        'effective_on': effective_on,
         'identities': [
             pricing_identity('一般市民', 'citizen', 40, 300),
             pricing_identity('補助市民', 'social', 120, 350),
@@ -627,6 +627,8 @@ def _record_funding_policy(policy_id):
         'twins_client': {'covered': 450, 'excess': 450},
         'twins_payroll': {'covered': 450, 'excess': 450},
     }
+    if citizen_daily_cap is not None:
+        policy['identities'][0]['daily_subsidy_hours'] = citizen_daily_cap
     write(
         "INSERT INTO accounting_pricing_policies(id,effective_on,policy_json,actor,reason,created_at_utc) "
         "VALUES (%s,%s,%s,'synthetic','completion test',UTC_TIMESTAMP(6))",
@@ -1253,7 +1255,12 @@ def _confirm_matrix_split_scheme(case):
 def test_terminal_sinopac_receipt_uses_formally_shortened_service_without_cancellation(
     import_before_completion, days, bank_amount, confirmed_split, service_due, refund_due, expected_scheme,
 ):
-    case, _ = new_case()
+    policy_id = None
+    if confirmed_split:
+        # This scenario tests refund routing at 40 covered hours, not the default daily cap.
+        policy_id = 9971 + int(import_before_completion)
+        _record_funding_policy(policy_id, citizen_daily_cap=8, effective_on='2025-01-01')
+    case, _ = new_case(pricing_policy_id=policy_id)
     seed_service(case)
     accounting_url = f'/api/v1/finance-import/cases/{case}/accounting'
     _seed_older_service_total(case)

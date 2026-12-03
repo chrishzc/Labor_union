@@ -842,7 +842,7 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     """Early completion x scheme-1 partial subsidy with deposit-only receipts.
 
     Independent oracle from the pricing inputs chosen here: citizen rule,
-    300 NTD/hour, 40 subsidy hours, 8 service hours/day. Only the deposit
+    300 NTD/hour, 40 subsidy hours, 8 service hours/day, and an explicit 8-hour daily subsidy cap. Only the deposit
     stage (12,000) is received, below the original 26,400 total and unequal to the original 14,400 self-pay. After
     shortening to 6 days the salary total is 48*300=14,400, the subsidy is
     40*300=12,000, and the formal self-pay is 2,400, so the general refund
@@ -858,7 +858,7 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
         MySqlPricingConfigurationRepository(connection), lambda: MySqlUnitOfWork(connection))
     facts, _ = pricing.query_case(_CASE_NO)
     terms = CasePricingTerms('一般市民', IdentityRule.CITIZEN, Decimal(40),
-                             HourlyRates(300, 300), HourlyRates(300, 300))
+                             HourlyRates(300, 300), HourlyRates(300, 300), daily_subsidy_hours=Decimal(8))
     pricing.apply_case(_CASE_NO, terms, facts.revision, None,
                        'synthetic-accounting', '補助計價', 'pricing-split-deposit-only')
 
