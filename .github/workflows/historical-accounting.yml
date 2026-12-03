@@ -360,6 +360,10 @@ jobs:
           src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/import_retry.test.tsx
           src/tests/domains/finance-import/subsystems/finance-import/modules/finance-import-correction/finance_import_correction_form.test.tsx
           src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/historical_payable_review.test.tsx
+          src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/workspace.test.tsx
+          src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/finance_case_list_progressive.test.tsx
+          src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/finance_case_list_backend.test.tsx
+          src/tests/finance_request_lifecycle.test.tsx
           src/tests/domains/client-finance/subsystems/client-finance/modules/pricing-configuration/accounting_pricing.test.tsx
           src/tests/domains/client-finance/subsystems/client-finance/modules/pricing-configuration/accounting_parameters_components.test.tsx
           src/tests/domains/clients/subsystems/client-profile/modules/profile-change/client_registry_accounting_summary.test.tsx
