@@ -76,3 +76,9 @@
 1. 歷史案由原補建 API 重跑具名 MySQL 情境。正例：已確認款源與日期時建正式應付，按對應銀行、月份可配對。負例：使正式事實發生款源衝突，只有正確薪資計算可以顯示，不新增無來源應付或空付款日；另一位已結算的薪資和銀行紀錄不變。補齊條件後重送一次只建一筆。測試不能直接插入目標異常列來充當結果。
 2. 一般案先用既有正式入口建立一般／方案一不同款源及分期，再透過正式服務歸屬更正或代班異動操作。先驗有足夠資料時，班表、應付、各分期付款日一起生效；按永豐客戶款、台新補助各自核銷，未跨用途，已付款不被覆寫。反向案例在無法推定人工拆款時，原班表與原正式帳不能一新一舊。不要人工寫入 `funding_review` 充當重現。
 3. 另驗一般無補助、一般有補助三種方案、全額免自備，以及原已結算的歷史帳。公式與顯示分別驗粗估／細估；缺事實與銀行核銷證據不變成第三種薪資結果。此版未改產品、API、DB 或核銷門檻。
+
+### 歷史方案二：現有衝突案例的確切原因與限制
+
+- [測試對照](https://github.com/chrishzc/Labor_union/blob/91eb9d94848df4e30e0b6eda94adc3e37f970e18/tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py#L1504-L1518)：兩案均為已確認方案二，客戶已付 12,800，補助 5,600。正常對照中 A 舊應付及已付是 7,200、B 待補建 5,600，合計 12,800，B 的預計付款日正常。衝突組**刻意**把 A 的舊應付和實付都改成 7,201，其餘不變，合計為 12,801。
+- [比對位置](https://github.com/chrishzc/Labor_union/blob/91eb9d94848df4e30e0b6eda94adc3e37f970e18/infrastructure/mysql/accounting_workspace_repository.py#L334-L342)會比較補助帳務的正式金額與完整薪資合計；[規則](https://github.com/chrishzc/Labor_union/blob/91eb9d94848df4e30e0b6eda94adc3e37f970e18/domains/staff_payables/subsidy_handoff.py#L68-L73)刻意拒絕矛盾來源。取固定版本的純判定函式驗兩組：7,200 組沒有 staff blocker，7,201 組回「正式客戶計價與月嫂應收來源互相矛盾」。這不是完整 API／MySQL 實跑，也沒有證明正常操作會產生多出的 1 元。
+- 不能把此案例定義成一般流程，也不要為它新增補助或人工確認步驟。正常對照仍應照原路徑建帳。對已存在的矛盾，只核對正式計價、原應付／已付與服務歸屬；先不讓補建新增無付款安排的正式應付，不改已付或硬讓兩個合法不同口徑的金額相等。另查正常更正是否會留下相同的口徑差異，待原入口證據再定修哪個來源。
