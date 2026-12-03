@@ -145,6 +145,24 @@ describe('Shared API Transport Client', () => {
     }
   });
 
+  it('較短逾時不會讓另一位等候者失去已共用的成功回應', async () => {
+    vi.useFakeTimers();
+    try {
+      const calls = pendingFetch();
+      const first = expect(transport.get('/api/v1/shared', { timeoutMs: 20 }))
+        .rejects.toMatchObject({ timeoutMs: 20 });
+      const second = transport.get('/api/v1/shared', { timeoutMs: 60 });
+      await vi.advanceTimersByTimeAsync(20);
+      await first;
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.signal.aborted).toBe(false);
+      calls[0]!.respond(jsonResponse({ value: 42 }));
+      await expect(second).resolves.toEqual({ value: 42 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('POST、no-store、下載與不同 Token 或 Headers 不共用 fetch', async () => {
     const calls = pendingFetch();
     const promises = [

@@ -7,7 +7,7 @@ from threading import Event, get_ident
 from types import SimpleNamespace
 
 import pytest
-from fastapi import Request, UploadFile
+from fastapi import HTTPException, Request, UploadFile
 
 from api.routes import client_beclass_import, historical_order_adoption, line_rich_menus
 
@@ -80,3 +80,18 @@ def test_rich_menu_config_and_image_storage_run_off_request_thread(monkeypatch):
         assert stages == ["configuration", "storage"]
 
     asyncio.run(scenario())
+
+
+def test_unknown_rich_menu_returns_404_before_reading_upload(monkeypatch):
+    class UnreadableUpload:
+        async def read(self, _size):
+            pytest.fail("unknown menu must not read the uploaded file")
+
+    def missing_menu(_menu_id):
+        raise HTTPException(status_code=404, detail="找不到 Rich Menu")
+
+    monkeypatch.setattr(line_rich_menus, "_menu", missing_menu)
+    request = Request({"type": "http", "headers": []})
+    with pytest.raises(HTTPException, match="找不到 Rich Menu") as error:
+        asyncio.run(line_rich_menus.upload_rich_menu_image("missing", request, UnreadableUpload()))
+    assert error.value.status_code == 404
