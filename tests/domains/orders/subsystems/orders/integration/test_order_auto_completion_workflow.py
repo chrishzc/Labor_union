@@ -47,7 +47,7 @@ class _UnitOfWork:
 
 class _Repository:
     def __init__(self, facts):
-        self.facts, self.receipt, self.writes = facts, None, []
+        self.facts, self.receipt, self.writes, self.failed_job = facts, None, [], False
 
     def claim_command(self, *_): return AutoCompletionClaimState.CREATED
     def find_receipt(self, *_): return self.receipt
@@ -57,6 +57,7 @@ class _Repository:
     def update_order(self, *_): self.writes.append("order")
     def append_outbox(self, *_): self.writes.append("outbox")
     def save_receipt(self, receipt): self.writes.append("receipt"); self.receipt = type("Stored", (), {"command_fingerprint": receipt.command_fingerprint, "receipt": receipt})()
+    def has_failed_auto_completion_job(self, *_): return self.failed_job
     def update_actual_end_date(self, case_no, expected_version, actual_end_date):
         self.writes.append(("actual_end_date", case_no, expected_version, actual_end_date))
         self.facts["authoritative_facts"]["actual_end_date"] = actual_end_date
@@ -198,6 +199,16 @@ def test_readonly_completion_status_preserves_authoritative_deadline_without_mut
     result = service.query(AutoCompletionPreviewRequest('G05-CASE', datetime.fromisoformat(evaluation), CorrelationId('completion-status')))
     assert result.state == state
     assert result.completion_instant == datetime.fromisoformat('2026-08-04T17:00:00+08:00')
+    assert result.background_job_failed is False
+
+
+def test_due_status_surfaces_failed_background_job_without_mutating_state():
+    repository = _Repository(_facts(status='服務中'))
+    repository.failed_job = True
+    service = AutoCompleteOrderService(repository, _UnitOfWork)
+    result = service.query(AutoCompletionPreviewRequest('G05-CASE', datetime.fromisoformat('2026-08-04T17:00:00+08:00'), CorrelationId('completion-status')))
+    assert result.state == 'due'
+    assert result.background_job_failed is True
     assert repository.writes == []
 
 

@@ -140,6 +140,20 @@ class MySqlOrderAutoCompletionRepository:
             if cursor.rowcount != 1:
                 raise AutoCompletionRepositoryConflictError("order_version_conflict")
 
+    def has_failed_auto_completion_job(self, case_no: str, lifecycle_version: int, completion_instant: Any, completion_kind: str) -> bool:
+        from subsystems.orders.auto_completion_job_dispatch import DueOrderAutoCompletion, build_auto_completion_job_command
+
+        kind = "historical" if completion_kind == "historical" else "normal"
+        identity = build_auto_completion_job_command(
+            DueOrderAutoCompletion(case_no, lifecycle_version, completion_instant, kind)
+        ).command_identity
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT 1 FROM background_jobs WHERE command_identity=%s AND status='failed' LIMIT 1",
+                (identity,),
+            )
+            return cursor.fetchone() is not None
+
     def append_outbox(self, request, candidate, lifecycle_event_id):
         self.synchronize_completion_accounting(request, lifecycle_event_id)
         payload = {"after_status": "訂單完成", "completion_instant": candidate.completion_instant.isoformat(), "correlation_id": request.correlation_id.value, "resulting_order_version": candidate.resulting_order_version,

@@ -6,6 +6,7 @@ Description: 編排 Durable Job recovery、claim、handler 與 terminal transiti
 from __future__ import annotations
 
 from collections.abc import Callable
+import logging
 from typing import Any
 
 from shared_kernel.durable_job_queue import (
@@ -17,6 +18,7 @@ from subsystems.jobs.contracts import DurableJobFailureOutcome, DurableJobSucces
 from subsystems.jobs.ports import CanonicalDurableJobRepository, DurableJobTransaction
 
 JobHandler = Callable[[dict[str, Any]], tuple[dict[str, Any], str]]
+_LOGGER = logging.getLogger(__name__)
 
 
 class DurableJobWorker:
@@ -73,7 +75,13 @@ class DurableJobWorker:
                 retryable=True,
             )
             self._record_failure(lease, outcome, self._retry_delay_seconds)
-        except Exception:
+        except Exception as error:
+            _LOGGER.warning(
+                "durable_job_execution_failed job_id=%s command_type=%s error_type=%s",
+                lease.job_id,
+                lease.command.command_type,
+                type(error).__name__,
+            )
             outcome = DurableJobFailureOutcome(
                 "internal",
                 "durable_job_execution_failed",

@@ -21,6 +21,7 @@ class OrderAutoCompletionStatusView(BaseModel):
     formal_last_service_date: str | None = None
     expected_order_version: int = 0
     completion_date_sync_fingerprint: str | None = None
+    background_job_failed: bool = False
 
 
 class CompletionDateSyncReceiptView(BaseModel):

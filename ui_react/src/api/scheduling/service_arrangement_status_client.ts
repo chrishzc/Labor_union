@@ -18,6 +18,7 @@ const completionSchema = z.strictObject({
   formal_last_service_date: z.string().nullable(),
   expected_order_version: z.number().int().nonnegative(),
   completion_date_sync_fingerprint: z.string().nullable(),
+  background_job_failed: z.boolean(),
 });
 export type AutomaticArrangementStatus = z.infer<typeof arrangementSchema>;
 export type AutomaticCompletionStatus = z.infer<typeof completionSchema>;

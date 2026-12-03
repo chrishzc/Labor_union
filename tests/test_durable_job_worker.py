@@ -130,7 +130,7 @@ def test_terminal_domain_error_is_preserved_as_queryable_job_error():
     assert repository.failed[0][2] is None
 
 
-def test_unexpected_handler_error_is_redacted_and_never_persists_str_error():
+def test_unexpected_handler_error_is_redacted_and_never_persists_str_error(caplog):
     repository = FakeRepository(_lease())
     transaction = FakeTransaction()
     failures = []
@@ -146,11 +146,14 @@ def test_unexpected_handler_error_is_redacted_and_never_persists_str_error():
         failure_log=lambda code, job_id: failures.append((code, job_id, transaction.calls[-1])),
     )
 
-    assert worker.recover_and_run_once() is True
+    with caplog.at_level("WARNING"):
+        assert worker.recover_and_run_once() is True
     payload = repository.failed[0][1].to_payload()
     assert payload["schema_version"] == 1
     assert payload["error"]["message"] == "Durable job execution failed."
     assert "secret-token" not in str(payload)
+    assert "secret-token" not in caplog.text
+    assert "error_type=RuntimeError" in caplog.text
     assert failures == [("durable_job_execution_failed", "job-1", "commit")]
 
 

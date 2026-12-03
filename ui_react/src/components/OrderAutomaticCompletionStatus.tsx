@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { orderServiceCompletionClient, type OrderServiceCompletionPreview } from '../api/orders/order_service_completion_client';
 import { serviceArrangementStatusClient, type AutomaticCompletionStatus } from '../api/scheduling/service_arrangement_status_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { sessionClient } from '../api/auth/session_client';
@@ -81,6 +82,9 @@ function CaseAutomaticCompletionStatus({ caseNo, revision, onObserved }: Complet
   const [syncSnapshot, setSyncSnapshot] = useState<{ current: string | null; formal: string | null; version: number; fingerprint: string } | null>(null);
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [manualPreview, setManualPreview] = useState<OrderServiceCompletionPreview | null>(null);
+  const [manualBusy, setManualBusy] = useState(false);
+  const [manualError, setManualError] = useState<string | null>(null);
   useEffect(() => {
     const controller = new AbortController();
     let polling = false;
@@ -143,6 +147,36 @@ function CaseAutomaticCompletionStatus({ caseNo, revision, onObserved }: Complet
           )}
         </dl>
         <p>{message.detail}</p>
+        {status.state === 'due' && status.background_job_failed && (
+          <div>
+            <p role="alert">自動完工背景工作執行失敗，請改由人工確認完工或聯繫系統管理員查核。</p>
+            {manualError && <p role="alert">{manualError}</p>}
+            {manualPreview ? (
+              <div>
+                <p>將手動推進案件至「訂單完成」（預計版本：{manualPreview.resulting_order_version}）。</p>
+                <button type="button" disabled={manualBusy} onClick={async () => {
+                  setManualBusy(true); setManualError(null);
+                  try {
+                    await orderServiceCompletionClient.apply(caseNo, manualPreview, '手動推進服務完成', `ui-order-service-completion-${crypto.randomUUID()}`);
+                    setManualPreview(null); onObserved?.();
+                  } catch (error) {
+                    setManualError(error instanceof ApiHttpError ? error.message : '手動完工失敗，請重新查詢後再試。');
+                  } finally { setManualBusy(false); }
+                }}>確認手動完工</button>
+                <button type="button" disabled={manualBusy} onClick={() => { setManualPreview(null); setManualError(null); }}>取消</button>
+              </div>
+            ) : (
+              <button type="button" disabled={manualBusy} onClick={async () => {
+                setManualBusy(true); setManualError(null);
+                try {
+                  setManualPreview(await orderServiceCompletionClient.preview(caseNo));
+                } catch (error) {
+                  setManualError(error instanceof ApiHttpError ? error.message : '無法產生完工預覽，請重新查詢後再試。');
+                } finally { setManualBusy(false); }
+              }}>手動確認完工</button>
+            )}
+          </div>
+        )}
         {status.completion_date_sync_available && status.completion_date_sync_fingerprint && sessionClient.getUser()?.capabilities.includes('line.matching.override') && (
           syncSnapshot ? (
             <div>

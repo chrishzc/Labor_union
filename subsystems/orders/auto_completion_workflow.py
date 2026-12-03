@@ -98,6 +98,7 @@ class AutoCompletionStatus:
     formal_last_service_date: str | None = None
     expected_order_version: int = 0
     completion_date_sync_fingerprint: str | None = None
+    background_job_failed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +146,7 @@ class AutoCompletionWorkflowRepository(Protocol):
     def append_outbox(self, request: AutoCompletionApplyRequest, candidate: AutoCompletionCandidate, lifecycle_event_id: int) -> None: ...
     def save_receipt(self, receipt: AutoCompletionReceipt) -> None: ...
     def update_actual_end_date(self, case_no: str, expected_order_version: int, actual_end_date: str) -> None: ...
+    def has_failed_auto_completion_job(self, case_no: str, lifecycle_version: int, completion_instant: datetime, completion_kind: Literal['normal', 'historical']) -> bool: ...
 
 
 class AutoCompletionWorkflowError(Exception):
@@ -195,7 +197,13 @@ class AutoCompleteOrderService:
             else:
                 state = 'due'
             sync = _completion_date_sync_projection(request.case_no, envelope)
-            return AutoCompletionStatus(request.case_no, status, completion_instant, state, blockers, **sync)
+            background_job_failed = False
+            if state == 'due' and completion_instant is not None:
+                completion_kind: Literal['normal', 'historical'] = 'historical' if status == '歷史訂單－服務中' else 'normal'
+                background_job_failed = self._repository.has_failed_auto_completion_job(
+                    request.case_no, int(envelope['locked_order']['lifecycle_version']), completion_instant, completion_kind,
+                )
+            return AutoCompletionStatus(request.case_no, status, completion_instant, state, blockers, background_job_failed=background_job_failed, **sync)
         except AutoCompletionRepositoryNotFoundError as error:
             raise _error(request, ErrorCategory.NOT_FOUND, 'order_not_found', '找不到此訂單。') from error
         except AutoCompletionRepositoryConflictError as error:
