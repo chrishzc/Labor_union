@@ -92,7 +92,7 @@ describe('Finance query request lifecycle', () => {
     });
     render(<FinancePage />);
     await waitFor(() => expect(financeAccountingClient.query).toHaveBeenCalledWith('CASE-FIN-001', expect.any(AbortSignal)));
-    expect(await screen.findByRole('region', { name: /各期繳款與通知/ })).toBeVisible();
+    expect(await screen.findByRole('region', { name: /各期繳款明細/ })).toBeVisible();
     expect(screen.queryByText('歷史收付款與既有查證工具')).not.toBeInTheDocument();
   });
 

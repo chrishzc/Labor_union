@@ -19,7 +19,6 @@ const reminderPath = '/api/v1/line/payment-overdue-reminders/cases/';
 const listPath = '/api/v1/finance-import/accounting/case-list';
 const usesList = process.env.FINANCE_SIDE === 'candidate';
 const batchPath = `${reminderPath}batch`;
-const usesBatch = process.env.FINANCE_SIDE !== 'baseline';
 const batchRequest = z.object({ case_nos: z.array(z.string()).min(1).max(100) });
 let fixture: Fixture;
 let traces: RequestTrace[];
@@ -183,12 +182,11 @@ function expectedRows(size: number, updatedAmount?: number): VisibleRow[] {
     const status = usesList
       ? (!known ? ['還不能銷帳', scheme ? '待設定方案' : '未建帳']
         : scheme ? ['還不能銷帳', '待設定方案']
-        : ['可以銷帳', `${label} · ${state}`, '待收 NT$ 4,000', date ? `原到期日 ${date}` : '到期日待確認', '部分已收 NT$ 1,000', '尚無成功通知紀錄'])
+        : ['可以銷帳', `${label} · ${state}`, '待收 NT$ 4,000', date ? `原到期日 ${date}` : '到期日待確認', '部分已收 NT$ 1,000'])
       : (!known ? [`${label}來源待確認`, scheme ? '未設定' : '來源待確認']
         : scheme ? ['設定補助退款方案', '未設定']
-        : [`待收${label}`, state, '待收 NT$ 4,000', date ? `原到期日 ${date}` : '到期日待確認', '部分已收 NT$ 1,000', '尚無成功通知紀錄']);
-    const actions = usesList ? ['查看案件'] : (known && !scheme ? ['查看案件', '發出提醒'] : ['查看案件']);
-    return { caseNo, amount: `NT$ ${(index === 2 && updatedAmount !== undefined ? updatedAmount : 10000 + index).toLocaleString('zh-TW')}`, status, actions };
+        : [`待收${label}`, state, '待收 NT$ 4,000', date ? `原到期日 ${date}` : '到期日待確認', '部分已收 NT$ 1,000']);
+    return { caseNo, amount: `NT$ ${(index === 2 && updatedAmount !== undefined ? updatedAmount : 10000 + index).toLocaleString('zh-TW')}`, status, actions: ['查看案件'] };
   });
 }
 function visibleRows(): VisibleRow[] {
@@ -247,7 +245,7 @@ async function measure(scenario: string, size: number, action: () => void, updat
   let firstRowMs = -1;
   const observer = new MutationObserver(() => {
     const target = document.querySelector('[data-accounting-case="SYN-0002"]');
-    if (firstRowMs < 0 && target?.textContent?.includes(expectedMoney) && target.textContent.includes('通知')) firstRowMs = performance.now() - start;
+    if (firstRowMs < 0 && target?.textContent?.includes(expectedMoney) && target.textContent.includes('待收')) firstRowMs = performance.now() - start;
   });
   observer.observe(document.body, { subtree: true, childList: true, characterData: true });
   action();
@@ -262,20 +260,11 @@ async function measure(scenario: string, size: number, action: () => void, updat
     expect(trace.outcome).toBe('success');
   }
   const reminderRequests = traces.filter(trace => trace.path.startsWith(reminderPath));
-  const expectedCases = fixture.orders.slice(1).map(order => order.case_no).sort();
   const completionTrace = structuredClone(traces);
+  expect(reminderRequests).toHaveLength(0);
   if (usesList) {
     expect(completionTrace.filter(trace => !trace.path.startsWith(reminderPath))).toHaveLength(1);
     expect(completionTrace[0]?.path).toContain(listPath);
-    const firstPage = expectedRows(size).slice(0, 20);
-    expect(reminderRequests).toHaveLength(1);
-    expect(reminderRequests[0]?.caseNos).toEqual(firstPage.filter(row => usesList ? row.status[0] === '可以銷帳' : row.actions.includes('發出提醒')).map(row => row.caseNo));
-  } else if (usesBatch) {
-    expect(reminderRequests).toHaveLength(Math.ceil(expectedCases.length / 100));
-    expect(reminderRequests.every(trace => trace.path === batchPath)).toBe(true);
-    expect(reminderRequests.flatMap(trace => trace.caseNos ?? []).sort()).toEqual(expectedCases);
-  } else {
-    expect(reminderRequests.map(trace => trace.path).sort()).toEqual(expectedCases.map(caseNo => `${reminderPath}${caseNo}`));
   }
   const rows = await allPageRows();
   expect(rows).toEqual(expectedRows(size, updatedAmount));
@@ -329,7 +318,7 @@ describe('Finance case list synthetic behavior and latency', () => {
       expect(await allPageRows()).toHaveLength(size - 2);
     }, 30000);
   }
-  it('preserves all, stage, timing, exact search, amounts and reminder actions', async () => {
+  it('preserves all, stage, timing, exact search and amounts without any manual reminder action', async () => {
     const selected = vi.fn();
     render(<FinanceCaseList onCase={selected} />);
     await loaded();
@@ -353,34 +342,23 @@ describe('Finance case list synthetic behavior and latency', () => {
     expect(rowIds()).toEqual(['SYN-0004']);
     const row = within(screen.getByRole('row', { name: /SYN-0004/ }));
     expect(row.getByText('NT$ 10,004')).toBeVisible();
-    expect(row.getByText('尚無成功通知紀錄')).toBeVisible();
-    if (usesList) {
-      expect(row.getByText('可以銷帳')).toBeVisible();
-      expect(row.queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
-      fireEvent.click(row.getByRole('button', { name: '查看案件' }));
-      expect(selected).toHaveBeenCalledWith('SYN-0004');
-    } else {
-      fireEvent.click(row.getByRole('button', { name: '發出提醒' }));
-      expect(selected).toHaveBeenCalledWith('SYN-0004', 'deposit');
-    }
+    expect(row.queryByText('尚無成功通知紀錄')).not.toBeInTheDocument();
+    if (usesList) expect(row.getByText('可以銷帳')).toBeVisible();
+    expect(row.queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
+    fireEvent.click(row.getByRole('button', { name: '查看案件' }));
+    expect(selected).toHaveBeenCalledWith('SYN-0004');
   });
-  it('keeps individual accounting and notice failures unknown and never fabricates send authority', async () => {
+  it('keeps an individual accounting failure unknown and offers no manual send authority', async () => {
     denied.add('/api/v1/finance-import/cases/SYN-0002/accounting');
-    failedReminderCases.add('SYN-0004');
     render(<FinanceCaseList onCase={() => undefined} />);
     await loaded();
     const failedAccounting = within(screen.getByRole('row', { name: /SYN-0002/ }));
     expect(failedAccounting.getByText(usesList ? '還不能銷帳' : '帳務來源待確認')).toBeVisible();
     expect(failedAccounting.queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
-    const failedNotice = within(screen.getByRole('row', { name: /SYN-0004/ }));
-    expect(failedNotice.getByText('通知紀錄待確認')).toBeVisible();
-    expect(failedNotice.queryByText('尚無成功通知紀錄')).not.toBeInTheDocument();
-    expect(failedNotice.queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
-    expect(within(screen.getByRole('row', { name: /SYN-0005/ })).getByText('尚無成功通知紀錄')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
     expect(traces.filter(trace => trace.outcome === 'failure').map(trace => trace.path).sort()).toEqual([
       ...(usesList ? [] : ['/api/v1/finance-import/cases/SYN-0002/accounting']),
-      ...(usesBatch ? [] : [`${reminderPath}SYN-0004`]),
-    ].sort());
+    ]);
   });
   it('distinguishes empty from denied and fresh token revocation', async () => {
     fixture = synthetic(0);

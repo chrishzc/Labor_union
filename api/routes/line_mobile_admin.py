@@ -402,16 +402,27 @@ def profile(
 @router.post('/payment-overdue-reminders', response_model=BaseResponse[overdue_reminder_routes.ReminderPageView])
 def mobile_payment_overdue_reminders(payload: _MobileTodoPageRequest,
                                     application=Depends(get_payment_overdue_reminders)):
-    principal, _ = _mobile_admin_context(payload.line_id_token, LineCapability.CUSTOMER_SERVICE_HANDLE)
-    return overdue_reminder_routes.list_reminders(payload.page, payload.page_size, principal, application)
+    _mobile_admin_context(payload.line_id_token, LineCapability.CUSTOMER_SERVICE_HANDLE)
+    raise typed_http_error(
+        410,
+        "gone",
+        "manual_payment_notification_retired",
+        "手動帳務通知已退役，系統僅保留繳款提醒排程。",
+        "line-mobile-admin",
+    )
 
 
 @router.post('/payment-overdue-reminders/send', response_model=BaseResponse[overdue_reminder_routes.ReminderReceiptView])
 def mobile_send_payment_overdue_reminder(payload: _MobileOverdueReminderSend,
                                        application=Depends(get_payment_overdue_reminders)):
-    principal, _ = _mobile_admin_context(payload.line_id_token, LineCapability.CUSTOMER_SERVICE_HANDLE)
-    body = overdue_reminder_routes.ReminderSend.model_validate(payload.model_dump(exclude={'line_id_token'}))
-    return overdue_reminder_routes.send_reminder(body, principal, application)
+    _mobile_admin_context(payload.line_id_token, LineCapability.CUSTOMER_SERVICE_HANDLE)
+    raise typed_http_error(
+        410,
+        "gone",
+        "manual_payment_notification_retired",
+        "手動帳務通知已退役，系統僅保留繳款提醒排程。",
+        "line-mobile-admin",
+    )
 
 
 @router.post('/log-reminders')

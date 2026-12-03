@@ -1,6 +1,5 @@
 import {ClientReceiptReconciliationPanel} from '../../../../../../../components/ClientReceiptReconciliationPanel';
 import {AccountingDifferencePanel} from '../../../../../../../components/AccountingDifferencePanel';
-import {paymentOverdueReminderClient} from '../../../../../../../api/line_order_groups/payment_overdue_reminder_client';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { FinanceCaseAccounting, FinanceAccountingWarnings, AccountingWarningList } from '../../../../../../../components/FinanceCaseAccounting';
@@ -15,7 +14,6 @@ import { clientReceiptQueryClient } from '../../../../../../../api/client_financ
 import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
 import { differenceResolutionClient, type ClientDifferenceView } from '../../../../../../../api/client_finance/difference_resolution_client';
 import { clientReceiptReconciliationClient, type ReceiptPreview } from '../../../../../../../api/client_finance/client_receipt_reconciliation_client';
-vi.mock('../../../../../../../api/line_order_groups/payment_overdue_reminder_client',()=>({paymentOverdueReminderClient:{case:vi.fn(async()=>[]),cases:vi.fn(async()=>[]),sendCase:vi.fn()}}));
 vi.mock('../../../../../../../api/reports/subsidy_report_query_client',()=>({subsidyReportQueryClient:{query:vi.fn()}}));
 vi.mock('../../../../../../../api/client_finance/client_receipt_reconciliation_client',()=>({clientReceiptReconciliationClient:{preview:vi.fn(),apply:vi.fn()}}));
 vi.mock('../../../../../../../api/client_finance/difference_resolution_client',()=>({differenceResolutionClient:{client:vi.fn(async(case_no:string)=>({case_no,version:0,items:[],events:[]})),payroll:vi.fn(async(case_no:string)=>({case_no,version:0,items:[],events:[]})),staff:vi.fn(async(case_no:string)=>({case_no,items:[],events:[]}))}}));
@@ -46,7 +44,7 @@ function listAccounting(stage: 'deposit' | 'first' | 'scheme' = 'deposit', compl
     stage, sources_complete: true, expected_ntd: 6000, received_ntd: 0, remaining_ntd: 6000, due_date: '2099-11-05',
   } };
 }
-beforeEach(() => { vi.clearAllMocks(); vi.mocked(financeAccountingClient.queryCaseList).mockResolvedValue(listPage([])); vi.mocked(paymentOverdueReminderClient.case).mockResolvedValue([]); vi.mocked(paymentOverdueReminderClient.cases).mockResolvedValue([]); vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValue(orderPage([])); vi.mocked(clientReceiptQueryClient.query).mockResolvedValue({case_no:'115000701',account_version:0,bank_facts:[],obligations:[]}); });
+beforeEach(() => { vi.clearAllMocks(); vi.mocked(financeAccountingClient.queryCaseList).mockResolvedValue(listPage([])); vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValue(orderPage([])); vi.mocked(clientReceiptQueryClient.query).mockResolvedValue({case_no:'115000701',account_version:0,bank_facts:[],obligations:[]}); });
 describe('案件帳務及成功明細', () => {
   it('refreshes original difference facts after reconciliation in the owning tools', async () => {
     let received = 0;
@@ -323,12 +321,10 @@ it('清單移除發出提醒按鈕並顯示客戶綁定 LINE 名稱',async()=>{
  page.items[0].client_line_bound = true;
  page.items[0].client_line_name = '王小美LINE';
  vi.mocked(financeAccountingClient.queryCaseList).mockResolvedValue(page);
- vi.mocked(paymentOverdueReminderClient.cases).mockResolvedValue([{status:'success',case_no:'115000701',notices:[{case_no:'115000701',payment_stage:'first',payment:{case_no:'115000701',payment_stage:'first',obligation_identity:'first',projection_version:1,obligation_event_id:1,due_date:'2026-11-01',remaining_amount_ntd:1000},recipient_label:'合成客戶',can_send:true,unavailable_reason:null,message:'繳款提醒',history:[]}]}]);
  const open=vi.fn();render(<FinanceCaseList onCase={open}/>);
  await screen.findByText('LINE：王小美LINE');
  expect(screen.queryByRole('button',{name:'發出提醒'})).not.toBeInTheDocument();
  expect(screen.getByText('可以銷帳')).toBeInTheDocument();
  fireEvent.click(screen.getByRole('button',{name:'查看案件'}));
  expect(open).toHaveBeenCalledWith('115000701');
- expect(paymentOverdueReminderClient.sendCase).not.toHaveBeenCalled();
 });

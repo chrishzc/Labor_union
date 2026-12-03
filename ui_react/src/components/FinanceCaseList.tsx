@@ -3,11 +3,8 @@ import { useEffect, useId, useRef, useState } from 'react';
 import './FinanceCaseAccounting.css';
 import { financeAccountingClient, type FinanceCaseListPage, type FinanceCaseListStage } from '../api/finance_import/finance_accounting_client';
 import { financeMoney } from './FinanceReceiptsWorkspace';
-import { paymentOverdueReminderClient, type CasePaymentReminder } from '../api/line_order_groups/payment_overdue_reminder_client';
-import { lastNotification, notificationTime, notificationStatus } from './FinanceCaseNotice';
 
 type Row = FinanceCaseListPage['items'][number] & {
-  notices?: CasePaymentReminder[];
   freshness: 'current' | 'stale';
 };
 const casePageSize = 20;
@@ -77,7 +74,7 @@ export function FinanceCaseList({
       page_size: casePageSize,
       ...(query ? { query_text: query } : {}),
       ...(cursor ? { after_case_no: cursor } : {}),
-    }, signal).then(async page => {
+    }, signal).then(page => {
       if (signal.aborted) return;
       if (!page.items.length && cursor !== null && !page.unresolved_accounting_count && !page.unknown_timeline_count) {
         setCursorHistory(previous => previous.slice(0, -1));
@@ -88,20 +85,6 @@ export function FinanceCaseList({
       setUnknownScope(page.unknown_timeline_count);
       setUnresolvedAccounting(page.unresolved_accounting_count);
       setNextCursor(page.next_cursor);
-      const reminderCases = page.items.flatMap(({ order, accounting }) =>
-        accounting && !accounting.ongoing_completed
-          && accounting.collection_progress?.sources_complete
-          && accounting.collection_progress.stage !== 'scheme' ? [order.case_no] : []);
-      if (reminderCases.length) {
-        await paymentOverdueReminderClient.cases(reminderCases, signal).then(results => {
-          if (signal.aborted) return;
-          const notices = new Map(results.flatMap(result => result.status === 'success'
-            ? [[result.case_no, result.notices] as const] : []));
-          setRows(previous => previous.map(row => ({
-            ...row, notices: notices.get(row.order.case_no),
-          })));
-        }).catch(() => {});
-      }
     }).catch(() => {
       if (!signal.aborted) setError('暫時無法讀取案件帳務或案件進度。請按「查詢案件」重試。');
     }).finally(() => {
@@ -216,8 +199,6 @@ export function FinanceCaseList({
                 const progress = a?.collection_progress;
                 const current = progress?.stage;
                 const state = dateStatus(row, today);
-                const notice = row.notices?.find(item => item.payment_stage === current);
-                const last = lastNotification(notice);
                 const canWriteOff = !isCompleted && Boolean(progress?.sources_complete && current && current !== 'scheme' && (progress.remaining_ntd ?? 0) > 0);
                 const clientLineLabel = row.client_line_name
                   ? `LINE：${row.client_line_name}`
@@ -268,14 +249,6 @@ export function FinanceCaseList({
                               {(progress.received_ntd ?? 0) > 0 && (
                                 <small>部分已收 {money(progress.received_ntd)}</small>
                               )}
-                              <small>
-                                {last
-                                  ? '已發送 ' + notificationTime(last)
-                                  : notice
-                                  ? '尚無成功通知紀錄'
-                                  : '通知紀錄待確認'}
-                                {notice && notificationStatus(notice) ? ' · ' + notificationStatus(notice) : ''}
-                              </small>
                             </>
                           )
                         )}

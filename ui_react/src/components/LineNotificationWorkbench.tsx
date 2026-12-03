@@ -425,7 +425,7 @@ export const LineNotificationWorkbench: FC<LineNotificationWorkbenchProps> = ({
                       {!stageEntries.length && <p className="notification-help">此步驟目前無訊息範本</p>}
                       {stageEntries.map(entry => <button type="button" key={entry.id} className="notification-message-item" aria-pressed={selected?.id === entry.id} data-notification-id={entry.id} aria-label={`${entry.data ? '編輯' : '查看'}${entry.name}內容`} disabled={saving} onClick={event => open(entry, event.currentTarget)}>
                         <span className="notification-message-icon" aria-hidden="true">{formatOf(entry) === 'flex' ? <LayoutPanelTop /> : <MessageSquare />}</span>
-                        <span><strong>{entry.name}</strong>{(CANCELLATION_NOTICE_MESSAGE_IDS.has(entry.id) || (entry.rule?.enabled === false && !FLOW_MANAGED_EVENTS.has(entry.rule.eventCode))) && <small>{CANCELLATION_NOTICE_MESSAGE_IDS.has(entry.id) ? '人工發送' : '已停用'}</small>}</span>
+                        <span><strong>{entry.name}</strong>{(CANCELLATION_NOTICE_MESSAGE_IDS.has(entry.id) || (entry.rule?.enabled === false && !FLOW_MANAGED_EVENTS.has(entry.rule.eventCode))) && <small>{CANCELLATION_NOTICE_MESSAGE_IDS.has(entry.id) ? '官方帳號手動發送' : '已停用'}</small>}</span>
                       </button>)}
                     </div>
                   </li>;

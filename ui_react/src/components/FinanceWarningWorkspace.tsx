@@ -3,25 +3,23 @@ import { FinanceAccountingWarnings } from './FinanceCaseAccounting';
 import { PaymentReminderSchedulePanel } from './PaymentReminderSchedulePanel';
 import { notificationMessageHref } from '../adapters/line_configuration/line_message_flow_adapter';
 import { useUnsavedNavigation } from './UnsavedChanges';
-import { PaymentOverdueReminderWorkbench } from './PaymentOverdueReminderWorkbench';
 
-type View='overdue'|'warnings'|'reminder-schedule';
-const views=[['overdue','逾期款項'],['warnings','待處理警示'],['reminder-schedule','提醒排程']] as const;
+type View='warnings'|'reminder-schedule';
+const views=[['warnings','待處理警示'],['reminder-schedule','提醒排程']] as const;
 function params(){return new URLSearchParams(window.location.hash.split('?')[1]??'');}
 
-export function FinanceWarningWorkspace({onCase,onBank}:{onCase:(caseNo:string)=>void;onBank?:(caseNo:string)=>void}){
+export function FinanceWarningWorkspace({onCase}:{onCase:(caseNo:string)=>void;onBank?:(caseNo:string)=>void}){
   const {requestLeave}=useUnsavedNavigation();
-  const [view,setView]=useState<View>(()=>{const value=params().get('view');return value==='overdue'||value==='reminder-schedule'||value==='warnings'?value:params().get('tab')==='accounting-warnings'?'warnings':'overdue';});
+  const [view,setView]=useState<View>(()=>{const value=params().get('view');return value==='reminder-schedule'?'reminder-schedule':'warnings';});
   useEffect(() => {
     const query = params();
     if (query.get('view') === 'reminder-content') window.location.replace(notificationMessageHref(query.get('message'), 'accounting'));
   }, []);
   function navigate(next:View,focus=false){requestLeave(()=>{setView(next);const query=params();query.set('tab','accounting-warnings');query.set('view',next);window.history.replaceState(null,'','#finance?'+query.toString());if(focus)document.getElementById('finance-warning-tab-'+next)?.focus();});}
-  return <section data-surface-id="finance.accounting-warnings"><h2>逾期提醒</h2><nav className="finance-warning-tabs" role="tablist" aria-label="逾期提醒功能">
+  return <section data-surface-id="finance.accounting-warnings"><h2>帳務警示與提醒排程</h2><nav className="finance-warning-tabs" role="tablist" aria-label="帳務警示功能">
     {views.map(([id,label],index)=><button key={id} type="button" role="tab" tabIndex={view===id?0:-1} aria-selected={view===id} aria-controls={'finance-warning-'+id} id={'finance-warning-tab-'+id} onClick={()=>navigate(id)} onKeyDown={event=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;event.preventDefault();const target=event.key==='Home'?0:event.key==='End'?views.length-1:(index+(event.key==='ArrowRight'?1:views.length-1))%views.length;navigate(views[target][0],true);}}>{label}</button>)}
   </nav>{views.map(([id])=><div key={id} id={'finance-warning-'+id} role="tabpanel" hidden={view!==id} aria-labelledby={'finance-warning-tab-'+id}>
     {view===id&&<>
-    {view==='overdue'&&<PaymentOverdueReminderWorkbench onOpenBank={onBank}/>}
     {view==='warnings'&&<FinanceAccountingWarnings onCase={onCase}/>}
     {view==='reminder-schedule'&&<PaymentReminderSchedulePanel/>}
     </>}

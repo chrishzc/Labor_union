@@ -1,7 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { financeAccountingClient, type FinanceCaseListPage } from '../../../../../../../api/finance_import/finance_accounting_client';
-import { paymentOverdueReminderClient } from '../../../../../../../api/line_order_groups/payment_overdue_reminder_client';
 import { FinanceCaseList } from '../../../../../../../components/FinanceCaseList';
 
 function result(caseNos: string[], total: number, next: string | null, failures = 0): FinanceCaseListPage {
@@ -51,7 +50,6 @@ describe('Finance case list server-page generation and notice authority', () => 
     const first = result(['CASE-001', 'CASE-021'], 2, null);
     const next = deferred<FinanceCaseListPage>();
     query(first).mockImplementationOnce(async () => first).mockReturnValueOnce(next.promise);
-    vi.spyOn(paymentOverdueReminderClient, 'cases').mockResolvedValue([]);
     render(<FinanceCaseList onCase={vi.fn()} />);
     await screen.findByRole('button', { name: 'CASE-001' });
     await waitFor(() => expect(search()).toBeEnabled());
@@ -73,7 +71,6 @@ describe('Finance case list server-page generation and notice authority', () => 
       .mockRejectedValueOnce(new Error('Read failed')).mockResolvedValueOnce(last)
       .mockResolvedValueOnce(result([], 20, null))
       .mockResolvedValueOnce(result(ids, 20, null));
-    vi.spyOn(paymentOverdueReminderClient, 'cases').mockResolvedValue([]);
     render(<FinanceCaseList onCase={vi.fn()} />);
     await waitFor(() => expect(screen.getByRole('button', { name: '下一頁' })).toBeEnabled());
     fireEvent.click(screen.getByRole('button', { name: '下一頁' }));
@@ -90,31 +87,15 @@ describe('Finance case list server-page generation and notice authority', () => 
     expect(read.mock.lastCall?.[0].after_case_no).toBeUndefined();
   });
 
-  it('shows accounting rows before the reminder read and never turns a failed reminder into send authority', async () => {
+  it('shows accounting rows without querying retired reminder notices or showing send authority', async () => {
     const first = result(['CASE-001', 'CASE-021'], 2, null);
-    const pending = deferred<Awaited<ReturnType<typeof paymentOverdueReminderClient.cases>>>();
     query(first);
-    const read = vi.spyOn(paymentOverdueReminderClient, 'cases').mockReturnValue(pending.promise);
     const select = vi.fn();
     render(<FinanceCaseList onCase={select} />);
     await screen.findByRole('button', { name: 'CASE-001' });
-    expect(within(row('CASE-001')).getByText('通知紀錄待確認')).toBeVisible();
-    expect(within(row('CASE-001')).queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
-    expect(read).toHaveBeenCalledWith(['CASE-001', 'CASE-021'], expect.any(AbortSignal));
-    await act(async () => { pending.resolve([
-      { status: 'error', case_no: 'CASE-001', error_code: 'reminder_read_failed' },
-      { status: 'success', case_no: 'CASE-021', notices: [{
-        case_no: 'CASE-021', payment_stage: 'first', recipient_label: '合成收件者', can_send: true,
-        unavailable_reason: null, history: [], message: null,
-        payment: { case_no: 'CASE-021', payment_stage: 'first', obligation_identity: 'payer:first',
-          projection_version: 1, obligation_event_id: 1, due_date: '2026-11-28', remaining_amount_ntd: 400 },
-      }] },
-    ]); });
     expect(within(row('CASE-001')).queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
     expect(within(row('CASE-021')).queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
     expect(within(row('CASE-021')).getByText('可以銷帳')).toBeVisible();
     expect(select).not.toHaveBeenCalled();
-    fireEvent.click(search());
-    expect(within(row('CASE-021')).queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
   });
 });

@@ -123,40 +123,39 @@ class ReminderReceiptView(BaseModel):
     status: str
 
 
+def _retired_manual_payment_notice() -> None:
+    raise typed_http_error(
+        410,
+        'gone',
+        'manual_payment_notification_retired',
+        '手動帳務通知已退役，系統僅保留繳款提醒排程。',
+        'payment-overdue-reminder',
+    )
+
+
 @router.get('', response_model=BaseResponse[ReminderPageView])
 def list_reminders(page: int=Query(1,ge=1),page_size: int=Query(25,ge=1,le=100),
     principal: AdminPrincipal=Depends(require_customer_service_handler),application=Depends(get_payment_overdue_reminders)):
-    items,total = application.list(page,page_size)
-    return BaseResponse(data={'items':[asdict(item) for item in items],'total':total,'page':page,'page_size':page_size})
+    _retired_manual_payment_notice()
 
 
 @router.post('/send', response_model=BaseResponse[ReminderReceiptView])
 def send_reminder(body: ReminderSend,principal: AdminPrincipal=Depends(require_customer_service_handler),
                   application=Depends(get_payment_overdue_reminders)):
-    try:
-        expected = OverdueClientPayment(**body.model_dump(exclude={'idempotency_key'}))
-        identity,status = application.send(expected,body.idempotency_key,admin_actor_context(principal))
-    except PaymentOverdueReminderConflict as error:
-        raise typed_http_error(409,'conflict',str(error),'款項或收件對象已更新，請重新整理後再操作。','payment-overdue-reminder') from error
-    return BaseResponse(data={'task_id':identity,'status':status})
+    _retired_manual_payment_notice()
 
 
 @router.get('/cases/{case_no}', response_model=BaseResponse[list[CaseReminderView]])
 def case_reminders(case_no: str,principal: AdminPrincipal=Depends(require_customer_service_handler),application=Depends(get_payment_overdue_reminders)):
-    return BaseResponse(data=[asdict(row) for row in application.case(case_no)])
+    _retired_manual_payment_notice()
 
 
 @router.post('/cases/batch', response_model=BaseResponse[list[CaseReminderBatchResultView]])
 def case_reminders_batch(body: CaseReminderBatchRequest,principal: AdminPrincipal=Depends(require_customer_service_handler),
                          application: PaymentOverdueReminderApplication=Depends(get_payment_overdue_reminders)) -> BaseResponse[list[CaseReminderBatchResultView]]:
-    return BaseResponse(data=[asdict(row) for row in application.cases(body.case_nos)])
+    _retired_manual_payment_notice()
 
 
 @router.post('/cases/send', response_model=BaseResponse[ReminderReceiptView])
 def send_case_reminder(body: ReminderSend,principal: AdminPrincipal=Depends(require_customer_service_handler),application=Depends(get_payment_overdue_reminders)):
-    try:
-        expected=OverdueClientPayment(**body.model_dump(exclude={'idempotency_key'}))
-        identity,status=application.send_case(expected,body.idempotency_key,admin_actor_context(principal))
-    except PaymentOverdueReminderConflict as error:
-        raise typed_http_error(409,'conflict',str(error),'款項、收件對象或原寄送工作已更新，請重新讀取後確認。','payment-case-reminder') from error
-    return BaseResponse(data={'task_id':identity,'status':status})
+    _retired_manual_payment_notice()

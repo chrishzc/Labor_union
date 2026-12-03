@@ -1,10 +1,8 @@
-import { fireEvent,render,screen,within,waitFor } from '@testing-library/react';
+import { fireEvent,render,screen,waitFor,within } from '@testing-library/react';
 import { describe,it,expect,vi } from 'vitest';
 import { PaymentOverdueReminderWorkbench } from '../../../../../../../components/PaymentOverdueReminderWorkbench';
 import type { PaymentOverdueReminderClient,PaymentOverdueTodo } from '../../../../../../../api/line_order_groups/payment_overdue_reminder_client';
 import { FinanceReceiptsWorkspace } from '../../../../../../../components/FinanceReceiptsWorkspace';
-import { LineManagementPage } from '../../../../../../../pages/LineManagementPage';
-import { paymentOverdueReminderClient } from '../../../../../../../api/line_order_groups/payment_overdue_reminder_client';
 import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
 
 const item=(stage:'deposit'|'first'|'second',amount:number):PaymentOverdueTodo=>({payment:{case_no:'CASE-1',payment_stage:stage,
@@ -61,17 +59,8 @@ describe('各期繳款逾期待辦',()=>{
     render(<PaymentOverdueReminderWorkbench client={api}/>);await screen.findByRole('alert');
     expect(screen.queryByText('目前沒有符合提醒資格的逾期款。')).not.toBeInTheDocument();expect(api.send).not.toHaveBeenCalled();
   });
-  it('帳務收款直接承接逾期提醒，舊 LINE 連結導向新位置',async()=>{
-    const api=client([item('deposit',18000)]);
-    const spy=vi.spyOn(paymentOverdueReminderClient,'list').mockImplementation(api.list);
-    window.history.replaceState(null,'','#finance?tab=receipts&view=overdue');
-    const view=render(<FinanceReceiptsWorkspace revision={0} initialView="overdue" onOpenCase={()=>{}} onOpenSubsidy={()=>{}}/>);
-    expect(await screen.findByRole('heading',{name:'逾期提醒'})).toBeInTheDocument();
-    expect(screen.getByRole('button',{name:'返回應收款'})).toBeVisible();
-    await screen.findByText('客戶私人聊天室');view.unmount();
-    window.history.replaceState(null,'','#line-management?tab=payment_overdue');
-    render(<LineManagementPage/>);
-    await waitFor(()=>expect(window.location.hash).toBe('#finance?tab=receipts&view=overdue'));
-    expect(screen.queryByRole('button',{name:'繳款逾期'})).not.toBeInTheDocument();spy.mockRestore();window.history.replaceState(null,'','/');
+  it('帳務收款不再承接手動逾期提醒畫面',async()=>{
+    render(<FinanceReceiptsWorkspace revision={0} onOpenCase={()=>{}} onOpenSubsidy={()=>{}}/>);
+    expect(screen.queryByRole('heading',{name:'逾期提醒'})).not.toBeInTheDocument();
   });
 });

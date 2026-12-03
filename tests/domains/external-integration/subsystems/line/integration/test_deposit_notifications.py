@@ -456,16 +456,16 @@ def test_verified_customer_route_and_staff_capability_guards(db, monkeypatch):
     result=client.post(staff,json={'line_id_token':'owner','page':1})
     assert result.status_code==200 and 'virtual_account' not in result.json()['data']['items'][0]
     assert result.json()['data']['total'] == 1
-    assert client.post(staff+'/remind',json={'line_id_token':'owner','case_no':CASE,'expected_version':2,'idempotency_key':'one'}).status_code==200
+    removed=client.post(staff+'/remind',json={'line_id_token':'owner','case_no':CASE,'expected_version':2,'idempotency_key':'one'})
+    assert removed.status_code==410 and removed.json()['detail']['error']['code']=='manual_payment_notification_retired'
     assert capabilities==[LineCapability.TASK_READ,LineCapability.TASK_SEND]
     db.execute('DELETE FROM order_contract_flow_events')
     db.commit()
     unsigned=client.post(staff,json={'line_id_token':'owner','page':1}).json()['data']
     assert unsigned['items']==[] and unsigned['total']==0
     response=client.post(staff+'/remind',json={'line_id_token':'owner','case_no':CASE,'expected_version':2,'idempotency_key':'unsigned'})
-    assert response.status_code==409
-    assert 'deposit_contract_not_completed' in response.text and '雙方簽約' in response.text
-    assert len(rows(db,'line_delivery_tasks'))==1
+    assert response.status_code==410
+    assert len(rows(db,'line_delivery_tasks'))==0
 
 
 @pytest.mark.parametrize('pending_count', [26, 101])

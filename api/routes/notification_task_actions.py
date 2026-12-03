@@ -215,19 +215,13 @@ class DepositReminder(BaseModel):
 
 @router.post('/deposit-reminder', response_model=BaseResponse[DepositReminderReceipt])
 def deposit_reminder(body: DepositReminder, principal=Depends(require_capability(LineCapability.TASK_SEND))):
-    try:
-        identity, status = get_deposit_notifications().send_reminder(body.case_no, body.expected_version,
-            IdempotencyKey(body.idempotency_key), admin_actor_context(principal))
-        return BaseResponse(data={'task_id':identity, 'delivery_status':status}, message='已建立寄送工作，尚未證明送達。')
-    except DepositNotificationConflict as error:
-        messages = {
-            'deposit_contract_not_completed':'客戶與所有月嫂尚未完成簽約，請完成雙方簽約後再提醒繳款。',
-            'deposit_customer_not_bound':'客戶尚未綁定 LINE，請先完成身分綁定。',
-            'deposit_payment_details_incomplete':'繳費資訊尚未完整，請核對到期日、銀行代碼與虛擬帳號。',
-            'deposit_liff_not_configured':'尚未設定繳費頁面，請先完成 LIFF 設定。',
-        }
-        raise typed_http_error(409, 'conflict', str(error), messages.get(str(error),
-            '繳費資料或狀態已更新，請重新整理後再操作。'), 'notification-deposit') from error
+    raise typed_http_error(
+        410,
+        'gone',
+        'manual_payment_notification_retired',
+        '手動訂金繳款提醒已退役，系統僅保留繳款提醒排程。',
+        'notification-deposit',
+    )
 
 
 @mobile_router.post('/registrations/{identity}/query')

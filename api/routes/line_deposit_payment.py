@@ -135,15 +135,14 @@ def deposit_staff_followups(payload: DepositStaffQuery):
 
 @router.post('/api/v1/line/mobile-admin/deposit-payments/remind', response_model=BaseResponse[DepositReminderReceipt])
 def send_deposit_reminder(payload: DepositReminderSend):
-    _, actor = _mobile_admin_context(payload.line_id_token, LineCapability.TASK_SEND)
-    try:
-        task_id, status = get_deposit_notifications().send_reminder(
-            payload.case_no, payload.expected_version, IdempotencyKey(payload.idempotency_key), actor,
-        )
-        return BaseResponse(data=DepositReminderReceipt(task_id=task_id, delivery_status=status),
-                            message='已建立寄送工作，尚未證明送達。')
-    except _ERRORS as error:
-        _raise_error(error)
+    _mobile_admin_context(payload.line_id_token, LineCapability.TASK_SEND)
+    raise typed_http_error(
+        410,
+        'gone',
+        'manual_payment_notification_retired',
+        '手動訂金繳款提醒已退役，系統僅保留繳款提醒排程。',
+        'line-deposit-payment',
+    )
 
 
 def _raise_error(error):
