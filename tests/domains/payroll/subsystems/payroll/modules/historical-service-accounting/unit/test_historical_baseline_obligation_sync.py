@@ -464,16 +464,22 @@ def test_staff_availability_preserves_reopened_formal_dates_and_estimates_only_m
 
 @pytest.mark.parametrize("has_customer_subsidy_payable", [False, True])
 def test_staff_availability_respects_full_subsidy_handoff_conflict(monkeypatch, has_customer_subsidy_payable):
+    from unittest.mock import create_autospec
+
+    from pymysql.connections import Connection
+
     from domains.staff_payables.subsidy_handoff import SubsidyHandoffFacts, decide_subsidy_handoff
     from infrastructure.mysql.case_staff_accounting_repository import query_case_staff_accounting_availability
 
-    connection = ReadOnlyConnection(
+    read_only = ReadOnlyConnection(
         _availability_root(staff_payment_due_date=None), (_availability_source(),), ({
             "assignment_id": 17, "staff_id": 3, "staff_name": "合成月嫂甲",
             "obligation_identity": "staff-existing:17", "due_date": None, "expected_ntd": 12000,
             "has_installments": False, "missing_installment_date": False,
         },),
     )
+    connection = create_autospec(Connection, instance=True)
+    connection.cursor.side_effect = read_only.cursor
     handoff = decide_subsidy_handoff(SubsidyHandoffFacts(
         "split", "unknown", False, "歷史訂單－服務完成", 12000, 12000, 0, 0,
         0, 0, 0, 0, has_customer_subsidy_payable, full_subsidy_order=True,

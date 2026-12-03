@@ -36,11 +36,9 @@ def _digest(command):
 
 
 def historical_payable_case_has_payment_history(cursor, case_no: str, *, lock: bool = False) -> bool:
-    """Use payment history, not net balances, to guard creation of a first payable."""
+    """Guard the first staff payable using staff payout evidence, including reversals."""
     suffix = " FOR UPDATE" if lock else ""
     for sql in (
-        "SELECT id FROM client_ledger_entries WHERE case_no=%s AND entry_type<>'adjustment' LIMIT 1",
-        "SELECT id FROM historical_client_payment_events WHERE case_no=%s LIMIT 1",
         "SELECT id FROM historical_staff_payout_events WHERE case_no=%s LIMIT 1",
         "SELECT o.obligation_identity FROM staff_obligations o WHERE o.case_no=%s "
         "AND (o.payout_history_exists=1 OR EXISTS (SELECT 1 FROM staff_payout_obligation_links l "

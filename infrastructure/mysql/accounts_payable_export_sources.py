@@ -106,7 +106,7 @@ class MySqlStaffPayableExportSource:
         if history_blocks_creation:
             missing_items = tuple(replace(
                 item, disposition="paid_or_settled",
-                reason="本案已有核銷、付款或結清紀錄，只能查核，不可補建未付應付。",
+                reason="本案已有月嫂出款、月嫂核銷或整案結清紀錄，只能查核，不可補建未付應付。",
             ) for item in missing_items)
         unpaid_statuses = {"pending", "partially_paid"}
         if order_rows[0]["status"] in {
