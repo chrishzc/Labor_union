@@ -189,6 +189,7 @@ export function CaseManualSupplementWorkbench({
 
     try {
       const updated = await financeAccountingClient.manualSupplement(caseNo, operation.command, operation.key);
+      if (updated.case_no !== caseNo) throw new Error('補登回執與目前案件不一致，請使用原操作查回結果。');
       setPending(null);
       onSuccess(updated);
       onClose();

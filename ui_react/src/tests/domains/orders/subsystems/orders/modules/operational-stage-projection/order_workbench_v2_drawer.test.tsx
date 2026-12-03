@@ -23,6 +23,15 @@ vi.mock('../../../../../../../components/OrderMultiCaregiverPlanPanel', () => ({
   </section>,
 }));
 
+vi.mock('../../../../../../../components/LineNotificationWorkStatus', async (original) => {
+  const module = await original<typeof import('../../../../../../../components/LineNotificationWorkStatus')>();
+  return {
+    ...module,
+    LineScopedNotificationStatus: ({ caseNo, onCommitted }: { caseNo?: string; onCommitted?: () => Promise<void> }) =>
+      caseNo ? <button type="button" onClick={() => void onCommitted?.()}>模擬通知完成回讀</button> : null,
+  };
+});
+
 const clientMocks = vi.hoisted(() => ({
   getCoreStageTimelines: vi.fn(),
   loadSummaries: vi.fn(),
@@ -256,6 +265,21 @@ describe('待辦看板 唯讀工作 Drawer', () => {
       case_no: caseNo, service_time: '舊來源時間', service_type: '連續服務', city: '測試縣市',
       delivery_type: null, residence_type: null, identity_status: '一般市民',
     }));
+  });
+
+  it('通知回讀不刷新案件核心、契約與正式排班', async () => {
+    const caseNo = 'CASE-LOCAL-NOTICE';
+    const observed = vi.fn();
+    clientMocks.getCoreStageTimelines.mockResolvedValue(page([timeline(caseNo, 'matching_pool', { lifecycle: '洽談中' })]));
+    setOwnerFacts(caseNo);
+    render(<OrderWorkbenchV2Drawer caseNo={caseNo} branchType="normal" onClose={vi.fn()} onObserved={observed} />);
+    const button = await screen.findByRole('button', { name: '模擬通知完成回讀' });
+    const reads = [clientMocks.getCoreStageTimelines, clientMocks.getOrderDetail, clientMocks.getOrderTerms, clientMocks.getAssignmentPlan];
+    const count = reads.map(read => read.mock.calls.length);
+    fireEvent.click(button);
+    await act(async () => {});
+    expect(reads.map(read => read.mock.calls.length)).toEqual(count);
+    expect(observed).not.toHaveBeenCalled();
   });
 
   it.each(['normal', 'cancelled'] as const)('案件動作區在 %s 案件都可帶入建立新非市民案', async (branch) => {

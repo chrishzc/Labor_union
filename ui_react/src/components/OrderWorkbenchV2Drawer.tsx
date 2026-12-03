@@ -262,6 +262,10 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
   }, [caseNo, historicalRestart.status, onClose, requestLeave]);
 
   useEffect(() => {
+    setSelectedStaff(branchType === 'normal' ? loading() : { status: 'skipped' });
+  }, [branchType, caseNo]);
+
+  useEffect(() => {
     const requestId = requestSequence.current + 1;
     requestSequence.current = requestId;
     const controller = new AbortController();
@@ -283,8 +287,6 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
       setHistoricalRestart({ status: 'idle', message: null });
 
     }
-    setSelectedStaff(branchType === 'normal' ? loading() : { status: 'skipped' });
-
     void orderCoreStageProjectionClient.getCoreStageTimelines({
       page_size: 20,
       lifecycle_scope: 'all',
@@ -360,11 +362,10 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
     if (branchType !== 'historical' || historicalRestart.status === 'applying') return;
     setHistoricalRestart({ status: 'applying', message: null });
     try {
-      const query = await historicalServiceAccountingClient.queryPrecisionRestart(caseNo);
-      if (query.blockers.length > 0) {
-        throw new Error(`目前不可重啟正常流程：${query.blockers.join('、')}`);
-      }
       const preview = await historicalServiceAccountingClient.previewPrecisionRestart(caseNo);
+      if (preview.blockers.length > 0) {
+        throw new Error(`目前不可重啟正常流程：${preview.blockers.join('、')}`);
+      }
       const receipt = await historicalServiceAccountingClient.applyPrecisionRestart(
         preview,
         '工會人員從案件處理頁 選擇重啟正常流程',
@@ -578,7 +579,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
           <h1 ref={pageHeadingRef} tabIndex={-1}>案件處理</h1>
           <div className="order-case-header-actions">
             <span className="order-case-lifecycle">{intakeOrderStatus ?? '讀取案件中'}</span>
-            <button type="button" disabled={navigationLocked || factsRefreshing} onClick={() => requestLeave(() => {
+            <button type="button" disabled={navigationLocked} onClick={() => requestLeave(() => {
               window.location.hash = `#clients?tab=applications&source_case=${encodeURIComponent(caseNo)}`;
             })}>以此案資料建立非市民新案</button>
             {timeline.status === 'ready' && currentBranch !== 'cancelled' && !terminalStatus &&
@@ -610,13 +611,11 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
           </>,
         }}
       />
-      {timeline.status === 'ready' && <LineScopedNotificationStatus caseNo={caseNo} revision={refreshRevision}
-        onCommitted={async () => refreshFacts()} />}
+      {timeline.status === 'ready' && <LineScopedNotificationStatus caseNo={caseNo} revision={refreshRevision} />}
       {timeline.status === 'ready' && activeGroup === 'service' && currentBranch !== 'historical' && !terminalStatus && <>
         {openingDate && openingDate >= taipeiDate() && /^\d{4}-\d{2}-\d{2}$/.test(openingDate)
           && <OpeningGreetingGroupCheck caseNo={caseNo} revision={refreshRevision} />}
-        <LineScopedNotificationStatus source="order_service_start_greeting" sourceIdentity={caseNo} revision={refreshRevision}
-          onCommitted={async () => refreshFacts()} />
+        <LineScopedNotificationStatus source="order_service_start_greeting" sourceIdentity={caseNo} revision={refreshRevision} />
       </>}
       {factsRefreshing && <p role="status" className="order-case-read-status">正在更新案件資料…</p>}
       {timeline.status === 'error' && <div role="alert" className="order-v2-drawer-error">案件進度暫時無法取得，請稍後重新整理。</div>}
@@ -781,7 +780,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
             setEditingCompletedDates(current => !current);
           }}>{editingCompletedDates ? '返回完工摘要' : '更正完工服務日期'}</button>}
             {completedService && !editingCompletedDates && currentServiceSegments.length > 0 &&
-              <button type="button" disabled={navigationLocked || factsRefreshing} onClick={() => setAttributionOpenOverride(!attributionPanel)}>
+              <button type="button" disabled={navigationLocked} onClick={() => setAttributionOpenOverride(!attributionPanel)}>
                 {attributionPanel ? '返回完工摘要' : '多月嫂排班'}
               </button>}
           </div>
@@ -804,9 +803,10 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
                 type="button"
                 className="btn-secondary-action"
                 data-control-id="orders.intake-repair.historical-restart"
+                disabled={historicalRestart.status === 'applying'}
                 onClick={() => void restartHistoricalOrderIntoNormalFlow()}
               >
-                前往重啟正常流程
+                {historicalRestart.status === 'applying' ? '正在檢查並重啟…' : '前往重啟正常流程'}
               </button>
             </fieldset>
           </section>
@@ -825,7 +825,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
               {canChangeActualStart && <p>開始日有變動時，請先核對各段排班的調整結果。</p>}
               <div className="order-case-action-row">
                 {currentBranch === 'normal' && !terminalStatus && hasOfficialSchedule &&
-                  <button type="button" disabled={navigationLocked || factsRefreshing} onClick={() => setAttributionOpenOverride(!attributionPanel)}>
+                  <button type="button" disabled={navigationLocked} onClick={() => setAttributionOpenOverride(!attributionPanel)}>
                     {attributionPanel ? '返回服務安排' : '多月嫂排班'}
                   </button>}
                 {canChangeActualStart && operation !== 'actual-start' && <button type="button" disabled={navigationLocked || factsRefreshing} onClick={() => setOperation('actual-start')}>{actualStartActionLabel}</button>}

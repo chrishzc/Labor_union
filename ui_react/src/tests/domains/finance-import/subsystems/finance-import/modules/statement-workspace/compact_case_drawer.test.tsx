@@ -33,7 +33,7 @@ import type {FinanceBankTransaction} from '../../../../../../../api/finance_impo
 import {differenceResolutionClient} from '../../../../../../../api/client_finance/difference_resolution_client';
 vi.mock('../../../../../../../api/finance_import/finance_import_query_client',()=>({financeImportQueryClient:{listBankTransactions:vi.fn(),pairBankTransaction:vi.fn()}}));
 vi.mock('../../../../../../../api/client_finance/client_receipt_reconciliation_client',()=>({clientReceiptReconciliationClient:{preview:vi.fn(),apply:vi.fn()}}));
-vi.mock('../../../../../../../api/finance_import/finance_accounting_client',()=>({financeAccountingClient:{query:vi.fn(),saveSubsidyPlan:vi.fn(),subsidyPlan:vi.fn(),previewSubsidyPlan:vi.fn(),confirmArrangement:vi.fn()}}));
+vi.mock('../../../../../../../api/finance_import/finance_accounting_client',()=>({financeAccountingClient:{query:vi.fn(),saveSubsidyPlan:vi.fn(),subsidyPlan:vi.fn(),previewSubsidyPlan:vi.fn(),confirmArrangement:vi.fn(),manualSupplement:vi.fn()}}));
 vi.mock('../../../../../../../api/line_order_groups/payment_overdue_reminder_client',()=>({paymentOverdueReminderClient:{case:vi.fn(),sendCase:vi.fn()}}));
 vi.mock('../../../../../../../api/orders/order_query_client',()=>({ordersQueryClient:{getOrderDetail:vi.fn()}}));
 vi.mock('../../../../../../../api/client_registry/client_registry_client',()=>({clientRegistryClient:{query:vi.fn()}}));
@@ -51,6 +51,23 @@ function WorkbenchRevision() {
 }
 const caseNo='115000701';
 const plan={case_no:caseNo,version:0,events:[]};
+it('補登套用正式回執，不再重抓單案的五份資料', async () => {
+  const onChanged=vi.fn();
+  const base=facts();
+  const updated={...base,client_name:'回執上的客戶'};
+  vi.mocked(financeAccountingClient.manualSupplement).mockResolvedValue(updated);
+  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded onChanged={onChanged}/>);
+  fireEvent.click(await screen.findByRole('button',{name:'手動補登款項'}));
+  const form=screen.getByRole('region',{name:'手動補登款項'});
+  fireEvent.change(within(form).getByLabelText('補登金額 (NT$)'),{target:{value:'1000'}});
+  const reads=[financeAccountingClient.query,ordersQueryClient.getOrderDetail,clientRegistryClient.query,
+    caseVirtualAccountClient.query,accountingPricingClient.queryCase];
+  const counts=reads.map(read=>vi.mocked(read).mock.calls.length);
+  fireEvent.click(within(form).getByRole('button',{name:'確認補登並自動銷帳'}));
+  await waitFor(()=>expect(onChanged).toHaveBeenCalledWith('snapshot'));
+  expect(reads.map(read=>vi.mocked(read).mock.calls.length)).toEqual(counts);
+});
+
 it.each([['taishin','台新銀行'],['sinopac','永豐銀行']])('退款回讀分開顯示 %s 實付與內扣手續費，不計為月嫂已核銷',async(bank,bankLabel)=>{
  const data={...facts(),subsidy_ntd:12000,paid_ntd:12000,
   staff_items:[{...facts().staff_items[0],expected_ntd:30000,actual_ntd:0,remaining_ntd:30000}],

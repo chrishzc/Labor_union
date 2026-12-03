@@ -550,7 +550,7 @@ describe('historical Drawer immutable evidence boundary', () => {
     expect(screen.queryByRole('button', { name: '更正全案實際開始日' })).not.toBeInTheDocument();
   });
 
-  it.each(['歷史訂單－未服務', '歷史訂單－服務中'])('%s keeps the blocked intake drawer open and restarts through owner Query / Preview / Apply / readback', async (status) => {
+  it.each(['歷史訂單－未服務', '歷史訂單－服務中'])('%s keeps the blocked intake drawer open and restarts through owner Preview / Apply / readback', async (status) => {
     useLiveDateWorkspace();
     mocks.detail.mockResolvedValue(orderDetail(status));
     mocks.core.mockResolvedValue({
@@ -572,14 +572,13 @@ describe('historical Drawer immutable evidence boundary', () => {
     fireEvent.click(screen.getByRole('button', { name: /確認服務日期與排班/ }));
     fireEvent.click(restart);
     await screen.findByText(/已重啟正常流程並正式回讀；已接續到服務日期精算/);
-    expect(mocks.restartQuery).toHaveBeenCalledWith('CASE-FUTURE');
+    expect(mocks.restartQuery).not.toHaveBeenCalled();
     expect(mocks.restartPreview).toHaveBeenCalledWith('CASE-FUTURE');
     expect(mocks.restartApply).toHaveBeenCalledTimes(1);
     expect(mocks.restartApply).toHaveBeenCalledWith(
       expect.objectContaining({ case_no: 'CASE-FUTURE', preview_fingerprint: '1'.repeat(64) }),
       expect.stringContaining('案件處理頁'),
     );
-    expect(mocks.restartQuery.mock.invocationCallOrder[0]).toBeLessThan(mocks.restartPreview.mock.invocationCallOrder[0]!);
     expect(mocks.restartPreview.mock.invocationCallOrder[0]).toBeLessThan(mocks.restartApply.mock.invocationCallOrder[0]!);
     expect(mocks.detail.mock.invocationCallOrder.at(-1)).toBeGreaterThan(mocks.restartApply.mock.invocationCallOrder[0]!);
     await waitFor(() => expect(screen.queryByRole('button', { name: '前往重啟正常流程' })).not.toBeInTheDocument());
@@ -632,12 +631,13 @@ describe('historical Drawer immutable evidence boundary', () => {
     expect(within(restartRegion).getByRole('button', { name: '前往重啟正常流程' })).toBeEnabled();
   });
 
-  it('stops before Preview and Apply when the restart owner returns blockers', async () => {
-    mocks.restartQuery.mockResolvedValue({ blockers: ['historical_restart_not_available'] });
+  it('does not Apply when the owner Preview returns blockers', async () => {
+    mocks.restartPreview.mockResolvedValue({ blockers: ['historical_restart_not_available'] });
     render(<OrderWorkbenchV2Drawer caseNo="CASE-FUTURE" branchType="historical" onClose={vi.fn()} />);
     fireEvent.click(await screen.findByRole('button', { name: '前往重啟正常流程' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('historical_restart_not_available');
-    expect(mocks.restartPreview).not.toHaveBeenCalled();
+    expect(mocks.restartQuery).not.toHaveBeenCalled();
+    expect(mocks.restartPreview).toHaveBeenCalledTimes(1);
     expect(mocks.restartApply).not.toHaveBeenCalled();
   });
 

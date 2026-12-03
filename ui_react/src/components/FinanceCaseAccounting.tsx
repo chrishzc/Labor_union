@@ -604,10 +604,11 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
   </section>;
 }
 
-export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,onIdentity,bankReconciliation,onPayableReview,reviewObligation,settlementFocus,onOpenGovernmentList}: {initialCase?:string;embedded?:boolean;onChanged?:()=>void;onIdentity?:(caseNo:string,name:string)=>void;onBank?:()=>void;onSubsidy?:(caseNo:string)=>void;onLegacy?:(caseNo:string)=>void;bankReconciliation?:{row:FinanceBankTransaction;onPosted:()=>void;onBusyChange:(busy:boolean)=>void;onViewCase?:()=>void;externalPurposeReview?:boolean;previewRefundOnMount?:boolean};onPayableReview?:(item:HistoricalPayableAuditItem)=>void;reviewObligation?:string;settlementFocus?:'client_settlement'|'staff_payout';onOpenGovernmentList?:()=>void}){
+export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,onIdentity,bankReconciliation,onPayableReview,reviewObligation,settlementFocus,onOpenGovernmentList}: {initialCase?:string;embedded?:boolean;onChanged?:(mode?:'snapshot')=>void;onIdentity?:(caseNo:string,name:string)=>void;onBank?:()=>void;onSubsidy?:(caseNo:string)=>void;onLegacy?:(caseNo:string)=>void;bankReconciliation?:{row:FinanceBankTransaction;onPosted:()=>void;onBusyChange:(busy:boolean)=>void;onViewCase?:()=>void;externalPurposeReview?:boolean;previewRefundOnMount?:boolean};onPayableReview?:(item:HistoricalPayableAuditItem)=>void;reviewObligation?:string;settlementFocus?:'client_settlement'|'staff_payout';onOpenGovernmentList?:()=>void}){
  const views=useAdminOperationsViews();
  const {requestLeave}=useUnsavedNavigation();
  const[state,setState]=useState<{caseNo:string;data?:CaseAccounting;order?:OrderDetail;registry?:ClientRegistryDetail;accountView?:CaseVirtualAccountView;pricing?:CasePricing;error?:string;loading?:boolean}>({caseNo:initialCase,loading:true});
+ const[recoveryRevision,setRecoveryRevision]=useState(0);
  const[recoveries,setRecoveries]=useState<StaffRecoveryView|null>(null);
  const[recoveryError,setRecoveryError]=useState(false);
  const[recoveryTarget,setRecoveryTarget]=useState<{staffId:number;identity:string}|null>(null);
@@ -616,7 +617,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  const isSubsidyRefundReview = bankReconciliation?.row.classification_type === 'client_subsidy_return' && !showFullCase;
  const[paramsDrawerOpen,setParamsDrawerOpen]=useState(false);
  const[revision,setRevision]=useState(0),[view,setView]=useState<'plan'|null>(null);
- useEffect(()=>{const controller=new AbortController();setRecoveries(null);setRecoveryError(false);setRecoveryTarget(null);if(initialCase&&!isSubsidyRefundReview)void differenceResolutionClient.staff(initialCase,controller.signal).then(value=>{if(!controller.signal.aborted&&value.case_no===initialCase)setRecoveries(value);}).catch(()=>{if(!controller.signal.aborted)setRecoveryError(true);});return()=>controller.abort();},[initialCase,isSubsidyRefundReview,revision]);
+ useEffect(()=>{const controller=new AbortController();setRecoveries(null);setRecoveryError(false);setRecoveryTarget(null);if(initialCase&&!isSubsidyRefundReview)void differenceResolutionClient.staff(initialCase,controller.signal).then(value=>{if(!controller.signal.aborted&&value.case_no===initialCase)setRecoveries(value);}).catch(()=>{if(!controller.signal.aborted)setRecoveryError(true);});return()=>controller.abort();},[initialCase,isSubsidyRefundReview,revision,recoveryRevision]);
  const[showSupplement,setShowSupplement]=useState(false);
  const[reconciliationBusy,setReconciliationBusy]=useState(false);
  const[editingOpen,setEditingOpen]=useState(false);
@@ -647,8 +648,10 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  },[initialCase,bankReconciliation?.row.row_id,revision]);
  const[copied,setCopied]=useState(false);
  const section=useRef<HTMLElement>(null),returnScroll=useRef(0),returnFocus=useRef<HTMLElement|null>(null);
+ const caseReadGeneration=useRef(0);
  useEffect(() => {
   const controller = new AbortController();
+  const readGeneration = ++caseReadGeneration.current;
   setState(old => old.caseNo === initialCase ? { ...old, loading: true, error: undefined } : { caseNo: initialCase, loading: true });
   if (initialCase) void Promise.allSettled([
    financeAccountingClient.query(initialCase, controller.signal),
@@ -657,7 +660,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
    caseVirtualAccountClient.query(initialCase, controller.signal),
    accountingPricingClient.queryCase(initialCase),
   ]).then(([accounting, order, registry, accountView, pricing]) => {
-   if (controller.signal.aborted) return;
+   if (controller.signal.aborted || readGeneration !== caseReadGeneration.current) return;
    if (accounting.status === 'rejected') {
     const status = accounting.reason instanceof ApiHttpError ? accounting.reason.status : 0;
     setState({ caseNo: initialCase, error: status===404?'找不到此案件，請確認案件編號。':status===401?'登入已失效，請重新登入後查詢。':status===403?'目前沒有查閱帳務的權限。':'帳務資料暫時無法取得，請稍後重新查詢。' });
@@ -979,8 +982,13 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
      initialStaffObligation={reviewObligation}
      subsidyNtd={data.subsidy_ntd ?? 0}
      onSuccess={updated => {
-       setState(old => ({ ...old, data: updated }));
-       refreshAfterAccountingChange();
+       caseReadGeneration.current += 1;
+       setState(old => old.caseNo === initialCase ? { ...old, data: updated, loading: false, error: undefined } : old);
+       // The receipt already includes the authoritative case projection. A
+       // list refresh can wait until the drawer closes; no duplicate case query.
+       views.invalidateFinance();
+       setRecoveryRevision(value=>value+1);
+       onChanged?.('snapshot');
      }}
      onClose={() => setShowSupplement(false)}
    />
