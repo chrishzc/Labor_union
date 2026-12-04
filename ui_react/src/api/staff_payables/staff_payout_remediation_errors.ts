@@ -40,6 +40,22 @@ const PAYOUT_BLOCKER_MESSAGES: Readonly<Record<string, string>> = {
   bank_transaction_date_missing: '原銀行流水缺少交易日，無法核銷月嫂付款，請先查核來源資料。',
   bank_currency_not_twd: '原銀行流水幣別不是新臺幣，無法核銷月嫂付款，請先查核來源資料。',
   outgoing_bank_fact_not_eligible: '原銀行出款未通過核銷資格檢查，原操作未留存更細的拒絕原因，請查核原流水。',
+  subsidy_scheme_selection_required: '尚未設定補助方案，請先至案件帳務手動確認本案適用的補助方案，再進行核銷。',
+  subsidy_direct_arrangement_active: '本案已設定為方案三（政府直接發放），不可核銷工會補助款。',
+  full_subsidy_scheme_required: '待確認補助撥款方式：請先至案件帳務選擇方案一或方案三。',
+  staff_subsidy_purpose_unconfirmed: '台新出款備註未標示補助用途且無對應方案紀錄，請先核對原交易。',
+  subsidy_case_not_unique: '同筆補助流水對應到多筆案件，請人工確認歸屬案件。',
+  bank_case_pairing_unavailable: '銀行流水與目標案件配對不一致，請重新核對來源流水。',
+  subsidy_amount_not_positive: '補助金額須大於 0 元。',
+  subsidy_confirmation_version_changed: '補助方案或案件資料已更新，請重新預覽後再確認。',
+  staff_payout_difference_candidate_missing: '找不到符合條件的差額調整對象，請重新查詢待核銷項目。',
+  staff_payout_difference_source_not_found: '找不到原始出款或銀行流水依據，請重新查詢原流水。',
+  staff_overpayment_recovery_source_bank_fact_invalid: '溢付追償的原始銀行流水資料不完整，請先核對原流水。',
+  government_subsidy_period_entry_required: '政府補助入款請改由「前往政府補助清單」入口核對。',
+  government_subsidy_single_batch_required: '單次僅能核銷同一批政府補助撥款。',
+  allocation_not_exact: '分配金額合計與銀行交易金額不一致，請重新核對。',
+  client_refund_return_manual_correction_required: '客戶退款沖正請改用人工更正流程處理。',
+  late_service_end_receipt_preview_stale: '預覽資料已過期，請重新預覽後再確認核銷。',
 };
 
 export const SINOPAC_PAYOUT_REASON_MESSAGES: Readonly<Record<string,string>> = {
@@ -66,6 +82,7 @@ export const TAISHIN_PAYOUT_REASON_MESSAGES: Readonly<Record<string,string>> = {
   staff_bank_account_ambiguous: '紀錄只留有帳戶檢查原因；現行台新月嫂補助核銷不要求帳號，請重新核對原始備註姓名及款項。',
   staff_payable_not_found: '所選應付款已不存在或無法讀取，請重新查詢目前款項。',
   invalid_staff_payout_intent: '核銷的流水或款項選取不完整，請重新查詢並選款。',
+  subsidy_scheme_selection_required: '尚未設定補助方案；若為台新月嫂補助出款，請先至案件帳務確認為方案一（補助轉交月嫂）後再核銷。',
 };
 
 export function staffPayoutBlockerMessage(code?: string | null, sourceBank?: string): string | undefined {
@@ -83,6 +100,6 @@ export function mapStaffPayoutRemediationError(error: unknown): StaffPayoutRemed
   if (error instanceof ApiTimeoutError) return new StaffPayoutRemediationError('STAFF_PAYOUT_TIMEOUT', error.message, true);
   if (error instanceof ApiNetworkError) return new StaffPayoutRemediationError('STAFF_PAYOUT_NETWORK', error.message, true);
   if (error instanceof ApiDecodeError) return new StaffPayoutRemediationError('STAFF_PAYOUT_SCHEMA_MISMATCH', error.message);
-  if (error instanceof ApiHttpError) return new StaffPayoutRemediationError(error.code, error.message, error.retryable, error.status);
+  if (error instanceof ApiHttpError) return new StaffPayoutRemediationError(error.code, staffPayoutBlockerMessage(error.code) ?? error.message, error.retryable, error.status);
   return new StaffPayoutRemediationError('STAFF_PAYOUT_UNKNOWN', extractErrorMessage(error));
 }

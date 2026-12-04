@@ -69,7 +69,43 @@ const accountingReasons: Record<string,string> = {
  historical_payroll_attribution_pending: '請在原歷史服務歸屬更正查核應付及付款證據。',
  historical_payroll_baseline_preview_unmatched: '尚未查回對應指派的計薪試算。',
  historical_service_not_completed: '歷史服務尚未完成，請在完工後查核正式應付。',
+ subsidy_scheme_selection_required: '尚未設定補助方案，請先至案件帳務手動確認本案適用的補助方案，再進行核銷。',
+ subsidy_direct_arrangement_active: '本案已設定為方案三（政府直接發放），不可核銷工會補助款。',
+ subsidy_service_end_missing: '缺少正式服務結束日，無法推算補助到期日。',
+ subsidy_return_lineage_ambiguous: '本案存在多筆補助退款紀錄，請先核對原退款項目。',
+ staff_subsidy_split_selection_invalid: '缺少月嫂應付總額或分期依據，無法拆分自備款與補助款。',
+ direct_arrangement_confirmation_required: '請先確認政府直接發放補助安排。',
+ staff_subsidy_purpose_unconfirmed: '台新出款備註未標示補助用途且無對應方案紀錄，請先核對原交易。',
+ subsidy_case_not_unique: '同筆補助流水對應到多筆案件，請人工確認歸屬案件。',
+ bank_case_pairing_unavailable: '銀行流水與目標案件配對不一致，請重新核對來源流水。',
+ subsidy_amount_not_positive: '補助金額須大於 0 元。',
+ subsidy_confirmation_version_changed: '補助方案或案件資料已更新，請重新預覽後再確認。',
+ government_subsidy_period_entry_required: '政府補助入款請改由「前往政府補助清單」入口核對。',
+ government_subsidy_single_batch_required: '單次僅能核銷同一批政府補助撥款。',
+ allocation_not_exact: '分配金額合計與銀行交易金額不一致，請重新核對。',
+ client_refund_return_manual_correction_required: '客戶退款沖正請改用人工更正流程處理。',
+ late_service_end_receipt_preview_stale: '預覽資料已過期，請重新預覽後再確認核銷。',
+ historical_payable_payment_evidence_exists: '本案已有月嫂出款、核銷或結清紀錄，已凍結不可補建未付應付。',
+ historical_case_already_settled: '本案已完成歷史結清，不可補建或更正應付。',
+ historical_payable_case_not_open: '僅「歷史訂單－服務完成」案件可補建或更正未付應付。',
+ historical_payable_already_exists: '此月嫂已有正式應付紀錄，請改用「更正應付」。',
+ historical_payable_assignment_not_unique: '本案該月嫂排班紀錄不唯一，請先至排班確認。',
+ historical_payable_evidence_required: '請填寫大於 0 的金額與原帳務依據。',
+ historical_payable_requires_owner_review: '本筆應付已有拆期、核銷或人工異動，請先人工查核。',
+ historical_payable_target_changed: '應付版本已更新，請重新讀取後再試。',
+ historical_payable_unchanged: '金額與付款日皆未變更，無須重複儲存。',
 };
+export function hasAccountingReason(reason:string):boolean {
+ return Object.prototype.hasOwnProperty.call(accountingReasons, reason);
+}
+export function isChineseUserMessage(message:string | null | undefined):boolean {
+ if (!message) return false;
+ const trimmed = message.trim();
+ return /[\u4e00-\u9fff]/.test(trimmed) && !/^[a-z0-9_.:-]+$/i.test(trimmed);
+}
+export function formatAccountingReasonForUser(reason:string, fallback = '帳務來源待核對。'):string {
+ return accountingReasons[reason] ?? fallback;
+}
 export function accountingReason(reason:string):string {
  return accountingReasons[reason] ?? `帳務來源待核對（${reason}）。`;
 }
