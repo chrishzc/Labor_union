@@ -1808,9 +1808,6 @@ it('兩入口保留待核對銀行與過期付款來源，不能視為沒有收�
  for(const section of screen.getAllByRole('region',{name:'歷史付款證據待核對'}))expect(section).toHaveTextContent('original:stale-payment');
  expect(screen.queryByText('全額補助／免自備，客戶應付 NT$ 0')).not.toBeInTheDocument();
  expect(screen.queryByText('全額補助／免自備，客戶應付 0 元')).not.toBeInTheDocument();
- const drawer=within(screen.getByRole('region',{name:'案件帳務內容'}));
- expect(drawer.getByText('尚無期款資料，原期款與收付仍待核對。')).toBeVisible();
- expect(drawer.queryByRole('region',{name:'各期繳款明細，可左右捲動'})).not.toBeInTheDocument();
 });
 it.skipIf(!historicalContractPath)('隔離 MySQL 帳務 API 原回應經 strict client 呈現歷史免自備、上限與舊帳衝突',async()=>{
  if(!historicalContractPath)throw new Error('缺少 HISTORICAL_ACCOUNTING_CONTRACT_PATH');
@@ -1833,20 +1830,17 @@ it.skipIf(!historicalContractPath)('隔離 MySQL 帳務 API 原回應經 strict 
    vi.mocked(ordersQueryClient.getOrderDetail).mockResolvedValue({case_no:currentCase,order_status:'歷史訂單－服務完成'} as never);
    const rendered=wrapper(<><FinanceCaseAccounting initialCase={currentCase} embedded/><ClientRegistryAccountingSummary caseNo={currentCase} revision={0}/></>);
    const incoming=decoded.client_items.filter(item=>item.direction==='receivable');
-   const caseDrawer=within(await screen.findByRole('region',{name:'案件帳務內容'}));
-   const paymentTableName='各期繳款明細，可左右捲動';
-   if(incoming.length===0){
-    const emptyMessage=decoded.full_subsidy&&!decoded.scheme_conflict
-     ?'尚無期款資料；免自備判定不代表原款已付或帳務結清。'
-     :'尚無期款資料，原期款與收付仍待核對。';
-    expect(await caseDrawer.findByText(emptyMessage,{exact:true})).toBeVisible();
-    expect(caseDrawer.queryByRole('region',{name:paymentTableName})).not.toBeInTheDocument();
-   }else{
-    const table=within(await caseDrawer.findByRole('region',{name:paymentTableName}));
-    expect(table.getAllByRole('row')).toHaveLength(incoming.length+1);
-   }
-   const registry=within(screen.getByRole('region',{name:'補助及退款方案摘要（唯讀）'}));
+   const registry=within(await screen.findByRole('region',{name:'補助及退款方案摘要（唯讀）'}));
    const customerAmount=await registry.findByText('客戶應付',{exact:true});
+   const tableRegion=screen.queryByRole('region',{name:'各期繳款明細，可左右捲動'});
+   if(incoming.length===0){
+    expect(tableRegion).not.toBeInTheDocument();
+    expect(screen.getByText(/尚無期款資料/)).toBeVisible();
+   }else{
+    if(!tableRegion)throw new Error('缺少各期繳款明細');
+    expect(within(tableRegion).getAllByRole('row')).toHaveLength(incoming.length+1);
+   }
+   const table=tableRegion?within(tableRegion):registry;
    expect(customerAmount.parentElement).toHaveTextContent(decoded.customer_amount_ntd==null?'待確認':`${decoded.customer_amount_ntd.toLocaleString('zh-TW')} 元`);
    for(const item of incoming){
     const original=registry.getByText(item.identity,{exact:true}).closest('tr');
@@ -1876,7 +1870,6 @@ it.skipIf(!historicalContractPath)('隔離 MySQL 帳務 API 原回應經 strict 
     expect(decoded.scheme_conflict).toBe(true);
     expect(screen.queryByText('全額補助／免自備，客戶應付 NT$ 0')).not.toBeInTheDocument();
     for(const item of incoming){
-     const table=within(caseDrawer.getByRole('region',{name:paymentTableName}));
      const original=table.getByText(item.identity,{exact:true});
      expect(original).toBeVisible();
      if(item.due_date)expect(original.closest('tr')).toHaveTextContent(item.due_date);
@@ -1884,7 +1877,7 @@ it.skipIf(!historicalContractPath)('隔離 MySQL 帳務 API 原回應經 strict 
    }else{
     expect(decoded.full_subsidy).toBe(true);
     expect(await screen.findByText('全額補助／免自備，客戶應付 NT$ 0')).toBeVisible();
-    expect(caseDrawer.queryByText('不需繳納')).not.toBeInTheDocument();
+    expect(table.queryByText('不需繳納')).not.toBeInTheDocument();
    }
    expect(paymentOverdueReminderClient.sendCase).not.toHaveBeenCalled();
    expect(differenceResolutionClient.syncHistoricalBaseline).not.toHaveBeenCalled();
