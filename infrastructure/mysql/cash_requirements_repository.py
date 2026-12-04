@@ -92,6 +92,7 @@ LEFT JOIN client_payment_terms terms ON terms.case_no=o.case_no
 LEFT JOIN historical_service_day_projections day_projection ON day_projection.case_no=o.case_no
 LEFT JOIN historical_service_day_events day_event ON day_event.id=day_projection.current_event_id
 WHERE (%s IS NULL OR o.case_no>%s)
+  AND NOT EXISTS (SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no=o.case_no)
   AND (EXISTS(SELECT 1 FROM case_staff_assignments a WHERE a.case_no=o.case_no
                AND a.status IN ('planned','active','completed')
                AND (a.generation_id=aggregate.effective_generation_id OR a.generation_id IS NULL))

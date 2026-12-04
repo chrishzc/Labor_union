@@ -20,7 +20,7 @@ function verifyArrangement(data:CaseArrangement,caseNo:string){
 const subsidyPlanSchema=z.strictObject({case_no:z.string(),version:z.number().int().nonnegative(),events:z.array(z.strictObject({version:z.number().int().positive(),scheme:z.enum(['split','advance','direct']),actor:z.string(),created_at:z.string().datetime({offset:true}),source:z.enum(['manual','bank','receipt']).optional(),bank_row_identity:z.string().nullable().optional(),receipt_identity:z.string().nullable().optional()}))});
 export type CaseSubsidyPlan=z.infer<typeof subsidyPlanSchema>;
 export type SubsidyPlanCommand={scheme:'split'|'advance'|'direct';expected_version:number;preview_fingerprint?:string};
-const subsidyPlanPreviewSchema=z.strictObject({case_no:z.string(),scheme:z.enum(['split','advance','direct']),plan_version:z.number().int().nonnegative(),subsidy_ntd:exactNtd.nullable(),total_ntd:exactNtd.nullable(),confirmation_only:z.boolean(),payables:z.array(z.strictObject({identity:z.string(),recipient:z.string(),amount_ntd:exactNtd,due_date:z.string().nullable()})),blocker:z.string().nullable(),preview_fingerprint:z.string().regex(/^[0-9a-f]{64}$/),manual_adjustment_reminder:z.string().nullable().optional()});
+const subsidyPlanPreviewSchema=z.strictObject({case_no:z.string(),scheme:z.enum(['split','advance','direct']),plan_version:z.number().int().nonnegative(),subsidy_ntd:exactNtd.nullable(),total_ntd:exactNtd.nullable(),confirmation_only:z.boolean(),payables:z.array(z.strictObject({identity:z.string(),recipient:z.string(),amount_ntd:exactNtd,due_date:z.string().nullable()})),blocker:z.string().nullable(),preview_fingerprint:z.string().regex(/^[0-9a-f]{64}$/)});
 export type SubsidyPlanPreview=z.infer<typeof subsidyPlanPreviewSchema>;
 function verifyPlan(plan:CaseSubsidyPlan,caseNo:string){if(plan.case_no!==caseNo||plan.version!==plan.events.length||plan.events.some((row,index)=>row.version!==index+1))throw new ApiDecodeError('人工方案來源或版本不一致。');return plan;}
 const item = z.strictObject({ funding_portions: z.array(StaffFundingPortionSchema).optional(), identity: z.string(), direction: z.enum(['receivable', 'payable']), label: z.string(), party: z.string(), expected_ntd: money, actual_ntd: money, has_payment: z.boolean(), version: z.string(), due_date: z.string().nullable(), summary_included: z.boolean().optional(), unallocated_surplus_ntd: money.optional(), remaining_ntd: money.nullable().optional(), noncash_ntd: money.optional(), settled: z.boolean().optional(), recognized_ntd: money.optional(), payment_stage: z.enum(['deposit','first','second']).nullable().optional() });
@@ -97,6 +97,8 @@ export const financeCaseListSchema = z.strictObject({
       historical_stages: z.boolean().default(false),
       full_subsidy: z.boolean().default(false),
       estimate_stage: z.enum(['rough', 'detailed']).nullable().default(null),
+      historical_marked: z.boolean().optional(),
+      historical_marker_reason: z.string().nullable().optional(),
     }).nullable(),
     accounting_read_failed: z.boolean(),
     client_line_bound: z.boolean().default(false),
@@ -130,7 +132,7 @@ export type CaseManualSupplementCommand = {
   settlement_mode?: 'exact' | 'partial' | 'overage';
 };
 export const statementColumns = ['帳號', '交易日', '計息日', '入帳日', '摘要', '幣別', '支出', '存入', '餘額', '票據號碼', '銷帳編號', '交易參考編號', '備註', '更正註記', '存摺備註'] as const;
-function options(signal?: AbortSignal, cache?: RequestCache) { const token = sessionClient.getToken(); if (!token) throw new ApiHttpError(401, 'UNAUTHENTICATED', '請先登入。'); return { token, signal, cache }; }
+function options(signal?: AbortSignal) { const token = sessionClient.getToken(); if (!token) throw new ApiHttpError(401, 'UNAUTHENTICATED', '請先登入。'); return { token, signal }; }
 function verify(data: CaseAccounting, caseNo: string) {
   if (data.case_no !== caseNo || data.pending_warning_count !== data.warnings.filter(row => !row.dismissed).length || new Set([...data.client_items, ...data.staff_items].map(row => row.identity)).size !== data.client_items.length + data.staff_items.length) throw new ApiDecodeError('案件帳務資料不一致。');
   if(data.arrangement)verifyArrangement(data.arrangement,caseNo);
@@ -155,7 +157,7 @@ export const financeAccountingClient = {
   },
   async previewSubsidyPlan(caseNo:string,command:SubsidyPlanCommand,signal?:AbortSignal){const result=decodePayload(envelope(subsidyPlanPreviewSchema),await transport.post(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting/subsidy-plan/preview`,command,options(signal))).data;if(result.case_no!==caseNo||result.scheme!==command.scheme||result.plan_version!==command.expected_version)throw new ApiDecodeError('補助方案預檢與目前案件或版本不一致。');return result;},
   async subsidyPlan(caseNo:string,signal?:AbortSignal){return verifyPlan(decodePayload(envelope(subsidyPlanSchema),await transport.get(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting/subsidy-plan`,options(signal))).data,caseNo);},
-  async saveSubsidyPlan(caseNo:string,command:SubsidyPlanCommand,key:string){const result=decodePayload(envelope(z.strictObject({case_no:z.string(),applied_version:z.number().int().positive(),plan:subsidyPlanSchema,manual_adjustment_reminder:z.string().nullable().optional()})),await transport.post(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting/subsidy-plan`,command,{...options(),headers:{'Idempotency-Key':key}})).data;if(result.case_no!==caseNo||result.applied_version!==command.expected_version+1||result.applied_version>result.plan.version)throw new ApiDecodeError('方案儲存結果與原操作不一致。');verifyPlan(result.plan,caseNo);return result;},
+  async saveSubsidyPlan(caseNo:string,command:SubsidyPlanCommand,key:string){const result=decodePayload(envelope(z.strictObject({case_no:z.string(),applied_version:z.number().int().positive(),plan:subsidyPlanSchema})),await transport.post(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting/subsidy-plan`,command,{...options(),headers:{'Idempotency-Key':key}})).data;if(result.case_no!==caseNo||result.applied_version!==command.expected_version+1||result.applied_version>result.plan.version)throw new ApiDecodeError('方案儲存結果與原操作不一致。');verifyPlan(result.plan,caseNo);return result;},
 
   async arrangement(caseNo:string,signal?:AbortSignal){return verifyArrangement(decodePayload(envelope(arrangementSchema),await transport.get(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting/arrangement`,options(signal))).data,caseNo);},
   async confirmArrangement(caseNo:string,command:ArrangementCommand,key:string){
@@ -163,7 +165,7 @@ export const financeAccountingClient = {
    if(result.case_no!==caseNo||result.applied_version!==command.expected_version+1||result.applied_version>result.arrangement.version)throw new ApiDecodeError('安排儲存結果與原操作不一致。');
    verifyArrangement(result.arrangement,caseNo);return result;
   },
-  async query(caseNo: string, signal?: AbortSignal, cache?: RequestCache) { return verify(decodePayload(envelope(caseDetail), await transport.get(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting`, options(signal, cache))).data, caseNo); },
+  async query(caseNo: string, signal?: AbortSignal) { return verify(decodePayload(envelope(caseDetail), await transport.get(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting`, options(signal))).data, caseNo); },
   async warnings(signal?: AbortSignal) { return decodePayload(envelope(z.array(caseDetail)), await transport.get('/api/v1/finance-import/accounting/warnings', options(signal))).data.map(row => verify(row, row.case_no)); },
   async dismiss(caseNo: string, source: AccountingWarning) {
     const { item_identity, kind, expected_ntd, actual_ntd, difference_ntd, source_version } = source;

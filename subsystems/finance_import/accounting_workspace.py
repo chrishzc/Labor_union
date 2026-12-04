@@ -24,13 +24,6 @@ class SubsidyPlanApplyResult:
     case_no: str
     applied_version: int
     plan: CaseSubsidyPlan
-    manual_adjustment_reminder: str | None = None
-
-
-@dataclass(frozen=True)
-class StoredSubsidyPlanCommand:
-    intent: tuple[str, int, str, str]
-    manual_adjustment_reminder: str | None = None
 
 
 @dataclass(frozen=True)
@@ -61,7 +54,6 @@ class SubsidyPlanPreview:
     fingerprint: PreviewFingerprint
     refund_plan: ClientSubsidyReturnPlan | None = None
     installments: tuple[SubsidyPlanStaffInstallments, ...] = ()
-    manual_adjustment_reminder: str | None = None
 
 
 class AccountingConflict(ValueError):
@@ -215,9 +207,8 @@ class AccountingStatePort(Protocol):
     def case_client(self, case_no: str) -> str: ...
     def arrangement(self, case_no: str) -> CaseArrangement: ...
     def subsidy_plan(self, case_no: str) -> CaseSubsidyPlan: ...
-    def subsidy_plan_command(self, key: str) -> StoredSubsidyPlanCommand | None: ...
-    def append_subsidy_plan(self, case_no: str, version: int, scheme: str, actor: str, key: str, *,
-                            preview: SubsidyPlanPreview | None = None) -> None: ...
+    def subsidy_plan_command(self, key: str) -> tuple[str, int, str, str] | None: ...
+    def append_subsidy_plan(self, case_no: str, version: int, scheme: str, actor: str, key: str) -> None: ...
     def lock_arrangement_case(self, case_no: str) -> None: ...
     def arrangement_command(self, key: str) -> tuple[str, int, str, str, str] | None: ...
     def append_arrangement(self, case_no: str, version: int, action: str, reason: str, actor: str, key: str) -> None: ...
@@ -284,12 +275,9 @@ class AccountingWorkspace:
             self.state.lock_arrangement_case(case_no)
             previous = self.state.subsidy_plan_command(key)
             if previous is not None:
-                if previous.intent != command:
+                if previous != command:
                     raise AccountingConflict("subsidy_plan_command_changed")
-                result = SubsidyPlanApplyResult(
-                    case_no, expected_version + 1, self.state.subsidy_plan(case_no),
-                    manual_adjustment_reminder=previous.manual_adjustment_reminder,
-                )
+                result = SubsidyPlanApplyResult(case_no, expected_version + 1, self.state.subsidy_plan(case_no))
             else:
                 active_direct = self.bank is not None and self.state.arrangement(case_no).direct_confirmed
                 if active_direct and scheme == "split":
@@ -310,15 +298,10 @@ class AccountingWorkspace:
                         raise AccountingConflict('subsidy_plan_preview_changed')
                 if active_direct and scheme != "direct":
                     raise ArrangementNotReady("subsidy_direct_arrangement_active")
-                self.state.append_subsidy_plan(case_no, expected_version + 1, scheme, actor, key, preview=preview)
+                self.state.append_subsidy_plan(case_no, expected_version + 1, scheme, actor, key)
                 if preview is not None and self.subsidy_plan_apply is not None:
                     self.subsidy_plan_apply(preview, actor, key)
-                result = SubsidyPlanApplyResult(
-                    case_no,
-                    expected_version + 1,
-                    self.state.subsidy_plan(case_no),
-                    manual_adjustment_reminder=preview.manual_adjustment_reminder if preview is not None else None,
-                )
+                result = SubsidyPlanApplyResult(case_no, expected_version + 1, self.state.subsidy_plan(case_no))
             self.state.commit()
             return result
         except Exception:
@@ -373,6 +356,11 @@ class AccountingWorkspace:
                 self.state.commit()
                 return self.state.marker(case_no)
             current = self.query(case_no, for_update=True, include_sources=False)
+            terms = self.payment_terms(case_no) if self.payment_terms is not None else ClientCasePaymentTerms()
+            if not terms.historical_stages:
+                raise ValueError("historical_accounting_historical_case_required")
+            if current.transactions:
+                raise AccountingConflict("historical_accounting_has_bank_transactions")
             if self.state.marker(case_no):
                 if self.state.marker_command(key) == (case_no, reason, actor, versions):
                     self.state.commit()

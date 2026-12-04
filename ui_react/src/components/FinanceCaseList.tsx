@@ -202,7 +202,7 @@ export function FinanceCaseList({
                 <th>案件／客戶</th>
                 <th>實際開始／結束日</th>
                 <th>相關月嫂</th>
-                <th className="finance-num">案件總額</th>
+                <th className="finance-num">案件總額 T</th>
                 <th>應操作／目前狀態</th>
                 <th>操作</th>
               </tr>
@@ -221,7 +221,8 @@ export function FinanceCaseList({
                 const schemeReason = a?.scheme_pending_reason ?? null;
                 const estimateLabel = a?.estimate_stage === 'rough' ? '粗估階段'
                   : a?.estimate_stage === 'detailed' ? '細估階段' : null;
-                const mainStatusLabel = isCompleted ? '已結清'
+                const mainStatusLabel = a?.historical_marked ? '歷史人工核銷（無佐證結案）'
+                  : isCompleted ? '已結清'
                   : canWriteOff ? '可以銷帳'
                   : current === 'scheme' ? '待設定補助方案'
                   : pendingReasons.length > 0 ? '資料待核對'

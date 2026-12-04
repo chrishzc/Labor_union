@@ -7,6 +7,7 @@ import {StaffOverpaymentRecoveryActions} from './StaffOverpaymentRecoveryActions
 import { CancellationSettlementAccounting } from './CancellationSettlementAccounting';
 import { OrderCancellationPanel } from './OrderCancellationPanel';
 import { OrderTermsMutationPanel } from './OrderTermsMutationPanel';
+import { CasePricingAdjustmentPanel } from './CasePricingAdjustmentPanel';
 import { AccountingDifferencePanel } from './AccountingDifferencePanel';
 import { financeImportQueryClient } from '../api/finance_import/finance_import_query_client';
 import { subscribeCaseAccountingChanges } from '../api/shared/case_accounting_changes';
@@ -14,6 +15,8 @@ import { useAdminOperationsViews } from '../pages/admin_operations_view_cache';
 import { ClientRefundReturnReconciliationPanel } from './ClientRefundReturnReconciliationPanel';
 import {useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
 import {financeAccountingClient,type CaseAccounting,type AccountingWarning} from '../api/finance_import/finance_accounting_client';
+import {monthlyAccountingClient,type HistoricalAccountingMarker} from '../api/finance_import/monthly_accounting_client';
+import {sessionClient} from '../api/auth/session_client';
 import {ordersQueryClient} from '../api/orders/order_query_client';
 import type {OrderDetail} from '../api/orders/order_query_schemas';
 import {clientRegistryClient} from '../api/client_registry/client_registry_client';
@@ -33,6 +36,7 @@ import { FinanceImportCorrectionForm } from './FinanceImportCorrectionForm';
 import { BankTransactionFacts } from './FinanceBankReconciliationWorkspace';
 import { bankReconciliationUnavailableReason, financeImportReviewReason, isTaishinStaffSubsidy } from '../adapters/finance/finance_import_query_adapter';
 import { AccountingParametersCard } from './AccountingParametersCard';
+import { AccountingParametersBar } from './AccountingParametersBar';
 import { AccountingParametersDrawer } from './AccountingParametersDrawer';
 import { accountingPricingClient, type CasePricing } from '../api/client_finance/accounting_pricing_client';
 import {accountingReason,fullSubsidyPlanLabels,fullSubsidyDirectTarget,isDirectSubsidyArrangement,unallocatedPaymentLabel} from './case_accounting_presentation';
@@ -323,7 +327,7 @@ function CaseRefundReconciliation({
   );
 }
 
-function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase, externalPurposeReview, previewRefundOnMount, onCancellationObserved, refundAccountNo, refundName }: {
+function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase, externalPurposeReview, previewRefundOnMount, onCancellationObserved, pricing, multiBirthCount, onOpenParamsEdit, refundAccountNo, refundName }: {
   row: FinanceBankTransaction;
   data: CaseAccounting;
   onPosted: () => void;
@@ -332,6 +336,9 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
   externalPurposeReview?: boolean;
   previewRefundOnMount?: boolean;
   onCancellationObserved: () => void;
+  pricing?: CasePricing | null;
+  multiBirthCount?: string | null;
+  onOpenParamsEdit?: () => void;
   refundAccountNo: string | null;
   refundName: string;
 }) {
@@ -419,6 +426,8 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
     </section>;
   }
   const initialKind = isSubsidyReturn ? 'client_subsidy_return' : 'client_refund';
+  const stage2 = data.client_items.find(item => item.identity.includes('second'));
+  const stage2Due = stage2 ? stage2.remaining_ntd ?? stage2.expected_ntd : undefined;
   return <section className="finance-case-subview" aria-label="案件銀行交易核對">
     <header>
       <h3>{isRefundReturn ? '客戶退匯' : isReceipt ? '客戶繳款' : isStaff ? (row.bank === 'taishin' ? '補助轉交月嫂' : '月嫂薪資') : '客戶退款'} · 核對交易</h3>
@@ -437,6 +446,15 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
       <OrderCancellationPanel caseNo={data.case_no} inBankReconciliation
         onBusyChange={reportBusy} onObserved={onCancellationObserved} />
     </> : <>
+    {onOpenParamsEdit && (
+      <AccountingParametersBar
+        caseNo={data.case_no}
+        pricing={pricing}
+        multiBirthCount={multiBirthCount}
+        customerStage2Due={stage2Due}
+        onOpenEdit={onOpenParamsEdit}
+      />
+    )}
     {((canConvertPurpose && !showCancellation && !showRefundCorrection)
       || (canCorrectToRefund && !showPurposeConversion)
       || (canOpenCancellation && !showRefundCorrection && !showPurposeConversion)) && (
@@ -599,6 +617,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
 
  const [showFullCase, setShowFullCase] = useState(false);
  const isSubsidyRefundReview = bankReconciliation?.row.classification_type === 'client_subsidy_return' && !showFullCase;
+ const[paramsDrawerOpen,setParamsDrawerOpen]=useState(false);
  const[revision,setRevision]=useState(0),[view,setView]=useState<'plan'|null>(null);
  useEffect(()=>{const controller=new AbortController();setRecoveries(null);setRecoveryError(false);setRecoveryTarget(null);if(initialCase&&!isSubsidyRefundReview)void differenceResolutionClient.staff(initialCase,controller.signal).then(value=>{if(!controller.signal.aborted&&value.case_no===initialCase)setRecoveries(value);}).catch(()=>{if(!controller.signal.aborted)setRecoveryError(true);});return()=>controller.abort();},[initialCase,isSubsidyRefundReview,revision,recoveryRevision]);
  const[showSupplement,setShowSupplement]=useState(false);
@@ -606,6 +625,14 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  const[editingOpen,setEditingOpen]=useState(false);
  const[showDifferencePanel,setShowDifferencePanel]=useState(false);
  useEffect(()=>{setShowDifferencePanel(false);},[initialCase]);
+ const[historicalMarker,setHistoricalMarker]=useState<HistoricalAccountingMarker|null>(null);
+ const[markerConfirmOpen,setMarkerConfirmOpen]=useState(false);
+ const[markerReason,setMarkerReason]=useState('歷史案件查無銀行銷帳佐證，人工確認結案');
+ const[markerConfirmed,setMarkerConfirmed]=useState(false);
+ const[markerBusy,setMarkerBusy]=useState(false);
+ const[markerError,setMarkerError]=useState('');
+ const isRoot=sessionClient.getCurrentUser()?.is_root===true;
+ useEffect(()=>{setHistoricalMarker(null);setMarkerConfirmOpen(false);setMarkerConfirmed(false);setMarkerError('');if(!initialCase)return;const controller=new AbortController();void monthlyAccountingClient.marker(initialCase,controller.signal).then(value=>{if(!controller.signal.aborted)setHistoricalMarker(value);}).catch(()=>{});return()=>controller.abort();},[initialCase,revision]);
  const[termsEditState,setTermsEditState]=useState({dirty:false,busy:false});
  const[pricingEditState,setPricingEditState]=useState({dirty:false,busy:false});
  const accountingBusy=reconciliationBusy||termsEditState.busy||pricingEditState.busy;
@@ -670,11 +697,6 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  }, [caseLoaded, initialCase, settlementFocus]);
  function refresh(){setRevision(v=>v+1);onChanged?.();}
  function refreshAfterAccountingChange(){views.invalidateWorkbench();refresh();}
- function refreshAfterPricingEdit(){
-   views.invalidateWorkbench();
-   setPendingAccountingRefresh(true);
-   onChanged?.();
- }
  function open(next:'plan'){returnFocus.current=document.activeElement instanceof HTMLElement?document.activeElement:null;returnScroll.current=section.current?.closest('.drawer-body')?.scrollTop??0;requestLeave(()=>setView(next));}
  function back(){requestLeave(()=>setView(null));}
  function copyVirtual(val:string){if(!val)return;if(typeof navigator!=='undefined'&&navigator.clipboard){void navigator.clipboard.writeText(val).then(()=>{setCopied(true);setTimeout(()=>setCopied(false),2000);});}}
@@ -756,6 +778,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  const refundName=state.registry?.beclass?.values?.name??state.registry?.client?.values?.name??data?.client_name??'';
  const contactPhone=state.registry?.beclass?.values?.phone??state.registry?.client?.values?.phone??null;
  const multiBirthCount=state.registry?.beclass?.status==='ready'?state.registry.beclass.values?.multi_birth_count:null;
+ const isBankReconciliation=bankReconciliation&&!showFullCase;
  const renderRefundRows = (items: typeof refundItems) => items.map(({row, remaining, isSettled}) => {
             const isSubsidyReturn = row.obligation_type === 'subsidy_return';
             const itemTransactions = (data?.transactions ?? []).filter(transaction => transaction.item_identity === row.identity);
@@ -826,39 +849,35 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
 
  return <section ref={section} className="case-accounting finance-compact-case" aria-label="案件帳務內容">
  {bankReconciliation&&!showFullCase&&<BankTransactionFacts row={freshBankRow??bankReconciliation.row} />}
- {!embedded&&data&&<h2>{data.case_no} · {data.client_name}</h2>}{state.error&&<p role="alert">{state.error}</p>}{state.loading&&<p role="status">正在讀取案件資料…</p>}{state.error&&<button type="button" className="finance-btn-secondary finance-case-retry" onClick={()=>setRevision(v=>v+1)}>重新讀取案件</button>}
- {data&&!isSubsidyRefundReview&&<div className="finance-case-action-bar" aria-label="案件主要操作">
-   <button type="button" className="finance-btn-primary" aria-expanded={editingOpen} disabled={accountingBusy} onClick={()=>editingOpen?requestLeave(()=>setEditingOpen(false)):setEditingOpen(true)}>調整服務與計價參數</button>
-   {(!bankReconciliation||showFullCase)&&data.subsidy_plan&&<button type="button" className="finance-btn-secondary" onClick={()=>open('plan')}>設定補助方案</button>}
-   {(!bankReconciliation||showFullCase)&&!settlementFocus&&<button type="button" className="finance-btn-secondary" aria-expanded={showDifferencePanel} onClick={()=>setShowDifferencePanel(open=>!open)}>{showDifferencePanel?'收合差額調整':'差額調整'}</button>}
-   {(!bankReconciliation||showFullCase)&&<button type="button" className="finance-btn-secondary" aria-expanded={showSupplement} onClick={()=>setShowSupplement(open=>!open)}>{showSupplement?'收合補登':'手動補登款項'}</button>}
- </div>}
- {data&&!isSubsidyRefundReview&&editingOpen&&<section className="finance-case-block finance-case-edit-tools" aria-label="服務與計價參數">
-   <div className="finance-case-block-body">
-     {bankReconciliation&&<p>儲存成功後，請重新核對本案帳務與原銀行流水，再進行核銷。</p>}
-     <div className="finance-case-edit-grid">
-       <section className="finance-case-edit-column" aria-label="服務條件">
-         <h4>服務條件（天數／起訖／樓層費）</h4>
-         <fieldset disabled={reconciliationBusy||pricingEditState.busy}>
-           {state.registry?.order_terms.status==='ready'&&state.registry.order_terms.data?
-             <OrderTermsMutationPanel key={initialCase} caseNo={initialCase} query={state.registry.order_terms.data} fromRegistry onObserved={()=>setPendingAccountingRefresh(true)} onEditStateChange={setTermsEditState}/>:
-             <p>目前無法讀取正式服務條件，請重新查詢案件後再更正。</p>}
-         </fieldset>
-       </section>
-       <section className="finance-case-edit-column" aria-label="計價與補助參數">
-         <h4>計價與補助參數（身分／胎數／時薪）</h4>
-         <fieldset disabled={reconciliationBusy||termsEditState.busy}>
-           <AccountingParametersDrawer key={initialCase} caseNo={initialCase} isOpen inline
-             onClose={()=>setEditingOpen(false)} initialPricing={state.pricing}
-             onEditStateChange={setPricingEditState} onCommitted={refreshAfterPricingEdit}/>
-         </fieldset>
-       </section>
-     </div>
-   </div>
+ {!embedded&&data&&<h2>{data.case_no} · {data.client_name}</h2>}{state.error&&<p role="alert">{state.error}</p>}{state.loading&&<p role="status">正在讀取案件資料…</p>}{state.error&&<button onClick={()=>setRevision(v=>v+1)}>重新讀取案件</button>}
+ {data&&!isSubsidyRefundReview&&(historicalMarker??data.historical_marker)?<section className="finance-case-block" aria-label="歷史無佐證結案狀態"><p role="status">已由 {(historicalMarker??data.historical_marker)!.actor} 於 {(historicalMarker??data.historical_marker)!.created_at} 標記為歷史無佐證結案 — 原因：{(historicalMarker??data.historical_marker)!.reason}</p></section>:null}
+ {data&&!isSubsidyRefundReview&&!(historicalMarker??data.historical_marker)&&isRoot&&data.historical_stages&&data.transactions.length===0&&<section className="finance-case-block" aria-label="歷史無佐證結案操作">
+  {!markerConfirmOpen?<button type="button" className="finance-btn-secondary" onClick={()=>setMarkerConfirmOpen(true)}>標記歷史無佐證結案（Root）</button>:<>
+   <label>結案原因<input value={markerReason} onChange={event=>setMarkerReason(event.target.value)}/></label>
+   <label><input type="checkbox" checked={markerConfirmed} onChange={event=>setMarkerConfirmed(event.target.checked)}/>確認查無銷帳證據，將移出進行中案件與帳務統計</label>
+   {markerError&&<p role="alert">{markerError}</p>}
+   <button type="button" className="finance-btn-secondary" disabled={!markerConfirmed||!markerReason.trim()||markerBusy} onClick={async()=>{setMarkerBusy(true);setMarkerError('');try{const sourceVersions=Object.fromEntries([...data.client_items,...data.staff_items].map(item=>[item.identity,item.version]));const marker=await monthlyAccountingClient.mark(data.case_no,markerReason.trim(),sourceVersions,crypto.randomUUID());setHistoricalMarker(marker);setMarkerConfirmOpen(false);views.invalidateFinance();refreshAfterAccountingChange();}catch{setMarkerError('標記未完成，請重新讀取案件後再確認。');}finally{setMarkerBusy(false);}}}>確認標記結案</button>
+   <button type="button" className="finance-btn-secondary" onClick={()=>setMarkerConfirmOpen(false)}>取消</button>
+  </>}
  </section>}
+ {data&&!isSubsidyRefundReview&&<details className="finance-case-block finance-case-edit-tools" onToggle={event=>{if(event.currentTarget.open)setEditingOpen(true);}}>
+   <summary>{isBankReconciliation?'調整本案服務條件':'調整本案服務條件／計價'}</summary>
+   {editingOpen&&<div className="finance-case-block-body">
+     <p>儲存成功後，本案帳務與原銀行流水的核銷款項會同步更新，請重新核對後核銷。</p>
+     <fieldset disabled={reconciliationBusy||pricingEditState.busy}>
+       {state.registry?.order_terms.status==='ready'&&state.registry.order_terms.data?
+         <OrderTermsMutationPanel caseNo={initialCase} query={state.registry.order_terms.data} fromRegistry onObserved={()=>setPendingAccountingRefresh(true)} onEditStateChange={setTermsEditState}/>:
+         <p>目前無法讀取正式服務條件，請重新查詢案件後再更正。</p>}
+     </fieldset>
+     {!isBankReconciliation && (
+       <CasePricingAdjustmentPanel caseNo={initialCase} revision={revision} disabled={reconciliationBusy||termsEditState.busy}
+         onCommitted={async()=>{setPendingAccountingRefresh(true);}} onStateChange={setPricingEditState}/>
+     )}
+   </div>}
+ </details>}
  {data&&bankReconciliation&&!showFullCase&&<fieldset style={{border:0,padding:0,margin:0,minWidth:0}} disabled={termsEditState.busy||termsEditState.dirty||pricingEditState.busy||pricingEditState.dirty||(pendingAccountingRefresh&&!reconciliationBusy)}>
    {cancellationObservedRowId===bankReconciliation.row.row_id&&<p role="status">取消結算已完成，請核對原流水與最新款項。</p>}
-   {bankRefreshError?<p role="alert">{bankRefreshError}<button type="button" className="finance-btn-secondary finance-case-retry" onClick={refresh}>重新查詢原流水</button></p>:!freshBankRow||freshBankRow.row_id!==bankReconciliation.row.row_id||state.loading?<p role="status">正在同步帳務與原流水的核銷款項…</p>:freshBankRow.status==='posted'?<p role="status">原流水已核銷，請查看最新案件帳務。</p>:<CaseBankReconciliation key={`${freshBankRow.row_identity}:${revision}`} data={data} {...bankReconciliation} row={freshBankRow} onPosted={()=>{views.invalidateWorkbench();bankReconciliation.onPosted();}} refundAccountNo={refundAccountNo} refundName={refundName} onBusyChange={reportReconciliationBusy} onViewCase={bankReconciliation.onViewCase??(()=>setShowFullCase(true))} onCancellationObserved={()=>{views.invalidateWorkbench();setCancellationObservedRowId(freshBankRow.row_id);setPendingAccountingRefresh(true);onChanged?.();}}/>}
+   {bankRefreshError?<p role="alert">{bankRefreshError}<button onClick={refresh}>重新查詢原流水</button></p>:!freshBankRow||freshBankRow.row_id!==bankReconciliation.row.row_id||state.loading?<p role="status">正在同步帳務與原流水的核銷款項…</p>:freshBankRow.status==='posted'?<p role="status">原流水已核銷，請查看最新案件帳務。</p>:<CaseBankReconciliation key={`${freshBankRow.row_identity}:${revision}`} data={data} {...bankReconciliation} row={freshBankRow} onPosted={()=>{views.invalidateWorkbench();bankReconciliation.onPosted();}} pricing={state.pricing} multiBirthCount={multiBirthCount} refundAccountNo={refundAccountNo} refundName={refundName} onOpenParamsEdit={isSubsidyRefundReview?undefined:()=>setParamsDrawerOpen(true)} onBusyChange={reportReconciliationBusy} onViewCase={bankReconciliation.onViewCase??(()=>setShowFullCase(true))} onCancellationObserved={()=>{views.invalidateWorkbench();setCancellationObservedRowId(freshBankRow.row_id);setPendingAccountingRefresh(true);onChanged?.();}}/>}
  </fieldset>}
  {data&&(!bankReconciliation||showFullCase)&&<><div hidden={view!==null}>
  <OrderAttributionFundingReview key={initialCase} caseNo={initialCase} revision={revision} onSaved={refreshAfterAccountingChange} />
@@ -888,10 +907,37 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
    customerAmountNtd={data.customer_amount_ntd ?? data.receivable_ntd}
    staffAmountNtd={isEstablishedUnserved?staffPayableTotal:data.staff_receivable_ntd}
    caseTotalNtd={caseTotal}
+   onOpenEdit={() => setParamsDrawerOpen(true)}
  />
- <dl className="finance-compact-facts" aria-label="案件精簡摘要"><div><dt>相關月嫂</dt><dd>{staff||state.order?.staff_name||'待確認'}</dd></div><div><dt>實際開始</dt><dd>{state.order?.actual_start_date??'待確認'}</dd></div><div><dt>實際結束</dt><dd>{state.order?.actual_end_date??'待確認'}</dd></div></dl>
- <details className="finance-reconciliation-card" aria-label="銀行對帳與帳戶資訊">
-   <summary>銀行對帳與退款帳戶資訊{(!virtualAccount||refundAccountStatus!=='complete')&&<span className="finance-tag-warn">帳戶資料未齊</span>}{contactPhone&&<span className="finance-reconciliation-phone">聯絡電話：{contactPhone}</span>}</summary>
+ <dl className="finance-compact-facts" aria-label="案件精簡摘要"><div><dt>相關月嫂</dt><dd>{staff||state.order?.staff_name||'待確認'}</dd></div><div><dt>實際開始</dt><dd>{state.order?.actual_start_date??'待確認'}</dd></div><div><dt>實際結束</dt><dd>{state.order?.actual_end_date??'待確認'}</dd></div><div><dt>案件總額 T</dt><dd>{money(caseTotal)}</dd></div></dl>
+ <section className="finance-reconciliation-card" aria-label="銀行對帳與帳戶資訊">
+   <div className="finance-reconciliation-header">
+     <div className="finance-reconciliation-title">
+       <h4>銀行對帳與帳戶核對資訊</h4>
+       <span className="finance-reconciliation-hint">核對永豐銷帳編號與台新退款／出款流水</span>
+     </div>
+     <div className="finance-reconciliation-actions">
+       {contactPhone && <span className="finance-reconciliation-phone">聯絡電話：{contactPhone}</span>}
+       {!settlementFocus && (
+         <button
+           type="button"
+           className="finance-btn-secondary"
+           onClick={() => setShowDifferencePanel((open) => !open)}
+           aria-expanded={showDifferencePanel}
+         >
+           {showDifferencePanel ? '收合差額調整' : '差額調整'}
+         </button>
+       )}
+       <button
+         type="button"
+         className="finance-btn-secondary"
+         onClick={() => setShowSupplement(!showSupplement)}
+         aria-expanded={showSupplement}
+       >
+         {showSupplement ? '收合補登' : '手動補登款項'}
+       </button>
+     </div>
+   </div>
    <dl className="finance-reconciliation-grid">
      <div className="finance-reconciliation-item">
        <dt>永豐專屬虛擬帳號</dt>
@@ -947,7 +993,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
    <div className="finance-reconciliation-footer">
      <small>銀行對帳單未配對時，可比對永豐入帳銷帳編號與本案虛擬帳號，或核對退款帳號與戶名。缺少帳號時可至客戶名冊補齊。</small>
    </div>
- </details>
+ </section>
  {showSupplement && (
    <CaseManualSupplementWorkbench
      caseNo={initialCase}
@@ -974,9 +1020,9 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
   {data.full_subsidy&&!data.scheme_conflict&&<p>全額補助／免自備，客戶應付 {money(data.customer_amount_ntd)}</p>}
   {!!data.pending_bank_row_identities?.length&&<section aria-label="本案銀行收付款待核對"><p>原銀行來源待核對，尚未認列本案實收或實付。</p><ul>{data.pending_bank_row_identities.map(identity=><li key={identity}>{identity}</li>)}</ul></section>}
   {!!data.stale_payment_evidence_identities?.length&&<section aria-label="歷史付款證據待核對"><p>歷史付款證據已過期待核對</p><ul>{data.stale_payment_evidence_identities.map(identity=><li key={identity}>{identity}</li>)}</ul></section>}
-  {clientRows.length===0&&<p>{data.full_subsidy&&!data.scheme_conflict?'尚無期款資料；免自備判定不代表原款已付或帳務結清。':'尚無期款資料，原期款與收付仍待核對。'}</p>}
+  {clientRows.length===0&&<p>{data.full_subsidy&&!data.scheme_conflict?'沒有原期款證據；免自備判定不代表原款已付或帳務結清。':'沒有原期款證據；整案總額僅供查閱，原期款與收付仍待核對。'}</p>}
  </>}
- {clientRows.length>0&&<div className="finance-table-container" tabIndex={0} role="region" aria-label="各期繳款明細，可左右捲動"><table className="finance-table finance-case-periods"><thead><tr><th>期款</th><th>原到期日</th><th>應繳</th><th>已收／待收</th><th>入帳資訊</th></tr></thead><tbody>{clientRows.map(({item,stage})=>{
+ <div className="finance-table-container" tabIndex={0} role="region" aria-label="各期繳款明細，可左右捲動"><table className="finance-table finance-case-periods"><thead><tr><th>期款</th><th>原到期日</th><th>應繳</th><th>已收／待收</th><th>入帳資訊</th></tr></thead><tbody>{clientRows.map(({item,stage})=>{
  const exempt=stage!==null&&!data.scheme_conflict&&(data.full_subsidy===true||data.zero_stages?.includes(stage)===true);
  const expected=item?.expected_ntd??(exempt?0:null),actual=item?.actual_ntd??(exempt?0:null),remaining=item?item.remaining_ntd:exempt?0:null;
  const receipts=item?data.transactions.filter(row=>row.item_identity===item.identity).slice().sort((a,b)=>b.occurred_on.localeCompare(a.occurred_on)):[];
@@ -987,7 +1033,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
   <td>{money(expected)}</td><td><span>已收 {money(actual)}</span>{remaining===0?<small className="finance-paid">{expected===0?'免繳':item?.payment_evidence?'依歷史證據結清':item?.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0?'已結清':'已繳齊'}</small>:<small>待收 {money(remaining)}</small>}{item?.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0&&<small>補助抵充 {money(item.subsidy_covered_ntd)}</small>}{item?.noncash_ntd!=null&&item.noncash_ntd>0&&<small>非現金結清 {money(item.noncash_ntd)}</small>}</td>
   <td>{receipts.length?<>{receipts.map(row=><p key={row.identity}><span>{row.occurred_on} · {receiptSource(row.bank)}</span> · {row.kind==='reversal'||row.amount_ntd<0?'沖正':'入帳'} · {money(row.amount_ntd)}</p>)}</>:<span>{item?.payment_evidence==='historical_paid'?'歷史已付證據，非銀行入帳':item?.payment_evidence==='historical_settled'?'歷史結清證據，非銀行入帳':item||exempt?'尚無已核銷入帳':'尚未建帳'}</span>}{item?.payment_date&&<small>歷史付款證據日期 {item.payment_date}</small>}</td>
  </tr>;
- })}</tbody></table></div>}
+ })}</tbody></table></div>
  {unallocatedClientTransactions.length>0&&<section aria-label="期別待確認的原收付款"><p>以下原收付款尚未分配到期款，保留原來源供核對。</p>{unallocatedClientTransactions.map(row=><p key={row.identity}>{row.occurred_on} · {receiptSource(row.bank)} · {unallocatedPaymentLabel(row.kind)} · {money(row.amount_ntd)} · {row.identity}</p>)}</section>}
  </div></details>
  <section className="finance-case-block" aria-label="一般退款">
@@ -1266,6 +1312,19 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  </div></details>
  </div>{view==='plan'&&data.subsidy_plan&&<FinanceSubsidyPlanForm key={initialCase} caseNo={initialCase} source={data.subsidy_plan} subsidyAmount={data.subsidy_ntd} bankMemos={data.bank_memos??[]} arrangement={data.arrangement} fullSubsidy={data.full_subsidy === true || data.full_subsidy_eligibility === true} onBack={back} onSaved={()=>{setView(null);refreshAfterAccountingChange();}}/>}
  </>}
+ {data && paramsDrawerOpen && (
+   <AccountingParametersDrawer
+     key={initialCase}
+     caseNo={initialCase}
+     isOpen={paramsDrawerOpen}
+     onClose={() => setParamsDrawerOpen(false)}
+     initialPricing={state.pricing}
+     onCommitted={() => {
+       setPendingAccountingRefresh(true);
+       refreshAfterAccountingChange();
+     }}
+   />
+ )}
  </section>;
 }
 export function FinanceAccountingWarnings({ onCase }: { onCase: (caseNo: string) => void }) {

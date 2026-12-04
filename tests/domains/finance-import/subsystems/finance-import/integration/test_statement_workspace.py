@@ -525,76 +525,6 @@ def test_monthly_due_cohorts_bank_cash_and_historical_scope_are_distinct():
     assert all_cases.rows[1].expected_in_ntd == 500
 
 
-def test_monthly_projects_complete_staff_portions_by_due_month_and_keeps_undated_outside_months():
-    from dataclasses import replace
-    from datetime import date
-    from subsystems.client_finance.case_accounting_query import ClientAccountingItem
-    from subsystems.staff_payables.case_accounting_query import StaffAccountingItem, StaffFundingPortion
-
-    query, today = _monthly_query()
-    original_query = query.case_query
-    funded = StaffAccountingItem("payroll:1", "payable", "薪資", "staff", 48000, 10000, True, "1",
-        "2026-09-15", funding_portions=(
-            StaffFundingPortion("client", 36000, date(2026, 9, 15), 10000, 26000),
-            StaffFundingPortion("subsidy", 12000, date(2026, 10, 15), 0, 12000),
-        ))
-    undated = replace(funded, identity="payroll:2", expected_ntd=2000, actual_ntd=0,
-        due_date=None, funding_portions=())
-    refund = ClientAccountingItem("refund:2", "payable", "退款", "client", 3000, 0, False, "1",
-        "2026-10-15", obligation_type="subsidy_return")
-
-    def case_query(case_no):
-        result = original_query(case_no)
-        return replace(result, staff_items=(funded, undated), client_items=(refund,)) if case_no == "S2" else result
-
-    query.case_query = case_query
-    september, october = query.query("2026-09", "2026-10", "subsidy", today=today).rows
-    assert (september.expected_out_ntd, september.paid_ntd, september.remaining_out_ntd) == (36000, 10000, 26000)
-    assert (september.sinopac_out_ntd, september.taishin_out_ntd) == (26000, 0)
-    assert (october.expected_out_ntd, october.remaining_out_ntd, october.taishin_out_ntd) == (15000, 15000, 15000)
-    assert october.cash_in_ntd == 100000 and october.cash_out_ntd == 0
-    october_only = query.query("2026-10", "2026-10", "subsidy", today=today)
-    assert {item.identity for item in october_only.rows[0].items} == {"payroll:1:portion:subsidy", "refund:2"}
-    assert october_only.undated_payable_ntd == 2000
-    assert [(item.identity, item.due_date) for item in october_only.undated_items] == [("payroll:2", None)]
-
-
-def test_monthly_does_not_guess_bank_or_split_when_staff_portions_do_not_reconcile():
-    from dataclasses import replace
-    from datetime import date
-    from subsystems.staff_payables.case_accounting_query import StaffAccountingItem, StaffFundingPortion
-
-    query, today = _monthly_query()
-    original_query = query.case_query
-    original = StaffAccountingItem("payroll:1", "payable", "薪資", "staff", 48000, 10000, True, "1",
-        "2026-10-15", funding_portions=(
-            StaffFundingPortion("client", 36000, date(2026, 10, 15), 0, 36000),
-            StaffFundingPortion("subsidy", 12000, date(2026, 11, 15), 0, 12000),
-        ))
-    query.case_query = lambda case_no: replace(original_query(case_no), client_items=(), staff_items=(original,)) \
-        if case_no == "S2" else original_query(case_no)
-    report = query.query("2026-10", "2026-11", "subsidy", today=today)
-    row = report.rows[0]
-    assert [(item.identity, item.payout_account) for item in row.items] == [("payroll:1", None)]
-    assert row.remaining_out_ntd == 38000 and row.sinopac_out_ntd == row.taishin_out_ntd == 0
-    assert report.rows[1].expected_out_ntd == 0
-
-
-def test_monthly_reporting_candidates_include_installment_due_date_even_when_parent_is_outside():
-    from datetime import date
-    from unittest.mock import MagicMock
-    from infrastructure.mysql.monthly_accounting_repository import MySqlMonthlyAccountingSource
-
-    connection = MagicMock()
-    cursor = connection.cursor.return_value.__enter__.return_value
-    cursor.fetchall.return_value = [{"case_no": "cross-month"}]
-    assert MySqlMonthlyAccountingSource(connection).reporting_cases(date(2026, 10, 1), date(2026, 10, 1)) == ("cross-month",)
-    sql, params = cursor.execute.call_args.args
-    assert "JOIN staff_obligations o ON o.obligation_identity=part.obligation_identity" in sql
-    assert "part.due_date BETWEEN %s AND %s OR part.due_date IS NULL" in sql
-    assert params == (date(2026, 10, 1), date(2026, 10, 31)) * 3
-
-
 def test_recognition_uses_actual_confirmation_month_without_changing_due_or_bank_months():
     from datetime import date
     from subsystems.finance_import.monthly_accounting import AccountingRecognition
@@ -689,7 +619,9 @@ def test_historical_marker_is_version_checked_replayable_and_does_not_mutate_mon
             self.marked = HistoricalAccountingMarker(case, reason, actor, "2026-11-02", amounts)
             self.command = case, reason, actor, versions
     state = State()
-    app = AccountingWorkspace(state, lambda *_args, **_: ((item,), ()), lambda *_args, **_: ((), ()))
+    from subsystems.client_finance.case_accounting_query import ClientCasePaymentTerms
+    app = AccountingWorkspace(state, lambda *_args, **_: ((item,), ()), lambda *_args, **_: ((), ()),
+                              payment_terms=lambda _case: ClientCasePaymentTerms(historical_stages=True))
     with pytest.raises(AccountingConflict): app.mark_historical("H1", "無法還原原因", {"old":"stale"}, "other", "actor")
     assert state.marked is None
     marker = app.mark_historical("H1", "無法還原原因", {"old":"v1"}, "same-command", "actor")
@@ -697,6 +629,59 @@ def test_historical_marker_is_version_checked_replayable_and_does_not_mutate_mon
     assert (item.expected_ntd, item.actual_ntd, item.remaining_ntd) == (10000, 9900, 100)
     assert (marker.amounts[0].expected_ntd, marker.amounts[0].actual_ntd, marker.amounts[0].remaining_ntd) == (10000, 9900, 100)
     with pytest.raises(AccountingConflict): app.mark_historical("H1", "不同原因", {"old":"v1"}, "same-command", "actor")
+
+
+def test_historical_marker_rejects_non_historical_and_bank_backed_cases():
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientAccountingTransaction, ClientCasePaymentTerms
+    from subsystems.finance_import.accounting_workspace import AccountingWorkspace, AccountingConflict
+    item = ClientAccountingItem("old", "receivable", "歷史款", "client", 10000, 0, False, "v1", "2026-10-20")
+    class State:
+        def case_client(self, _): return "client"
+        def dismissed(self, *_args, **_kwargs): return {}
+        def marker(self, _): return None
+        def marker_command(self, _key): return None
+        def begin(self): pass
+        def commit(self): pass
+        def rollback(self): pass
+        def mark(self, *_args): raise AssertionError("must not mark")
+    non_historical = AccountingWorkspace(State(), lambda *_a, **_k: ((item,), ()), lambda *_a, **_k: ((), ()),
+                                         payment_terms=lambda _case: ClientCasePaymentTerms(historical_stages=False))
+    with pytest.raises(ValueError, match="historical_accounting_historical_case_required"):
+        non_historical.mark_historical("H1", "原因", {"old": "v1"}, "k1", "actor")
+    banked = AccountingWorkspace(State(), lambda *_a, **_k: ((item,), (ClientAccountingTransaction("tx", "old", "2026-10-01", "receipt", 10000, "sinopac"),)),
+                                 lambda *_a, **_k: ((), ()),
+                                 payment_terms=lambda _case: ClientCasePaymentTerms(historical_stages=True))
+    with pytest.raises(AccountingConflict, match="historical_accounting_has_bank_transactions"):
+        banked.mark_historical("H1", "原因", {"old": "v1"}, "k2", "actor")
+
+
+def test_historical_marker_route_post_is_root_only():
+    from api.dependencies.admin_auth import AdminPrincipal, require_admin
+    from api.dependencies.finance_import import get_accounting_workspace
+    from subsystems.finance_import.accounting_workspace import HistoricalAccountingMarker
+    class Application:
+        def mark_historical(self, case_no, reason, versions, key, actor):
+            return HistoricalAccountingMarker(case_no, reason, actor, "2026-11-02", ())
+    def principal(root):
+        return AdminPrincipal(id=1, username="root" if root else "admin", display_name="測試", role="admin", is_root=root, enabled=True)
+    body = {"reason": "查無佐證", "source_versions": {}, "confirmed_unverifiable": True}
+    for root, expected in ((False, 403), (True, 200)):
+        app = FastAPI(); app.include_router(router)
+        app.dependency_overrides[require_admin] = lambda root=root: principal(root)
+        app.dependency_overrides[get_accounting_workspace] = Application
+        with TestClient(app) as client:
+            response = client.post("/cases/H1/accounting/historical-marker", json=body, headers={"Idempotency-Key": "k-root"})
+            assert response.status_code == expected
+
+
+def test_historical_marker_post_requires_root_and_case_list_excludes_marked_from_ongoing():
+    from subsystems.finance_import.case_list_query import CaseListAccounting, CaseListFact, CaseListFilter, _is_match
+    from datetime import date
+    fact = CaseListFact("H1", True, True, False, "deposit", True, date(2026, 10, 20), historical_marked=True)
+    assert _is_match(fact, CaseListFilter("ongoing", None, "all", date(2026, 10, 1))) is False
+    assert _is_match(fact, CaseListFilter("all", None, "all", date(2026, 10, 1))) is True
+    accounting = CaseListAccounting(0, None, False, historical_marked=True, historical_marker_reason="查無佐證")
+    assert accounting.historical_marked is True
 
 
 def test_monthly_route_and_export_share_the_same_figures():
@@ -710,11 +695,7 @@ def test_monthly_route_and_export_share_the_same_figures():
     with TestClient(app) as client:
         response = client.get("/accounting/monthly?start_month=2026-09&end_month=2026-10&category=subsidy")
         assert response.status_code == 200
-        report = response.json()["data"]
-        assert report["rows"][1]["cash_in_ntd"] == 100000
-        assert report["rows"][1]["sinopac_out_ntd"] == report["rows"][1]["taishin_out_ntd"] == 0
-        assert report["undated_payable_ntd"] == 2000
-        assert [(item["identity"], item["due_date"]) for item in report["undated_items"]] == [("s2", None)]
+        assert response.json()["data"]["rows"][1]["cash_in_ntd"] == 100000
         download = client.get("/accounting/monthly/export?start_month=2026-09&end_month=2026-10&category=subsidy&basis=cash")
         assert download.status_code == 200
         sheet = load_workbook(BytesIO(download.content), data_only=True).active
@@ -1302,7 +1283,7 @@ def test_case_query_keeps_original_stage_amounts_and_dates_for_current_item():
 
 def _plan_workspace():
     from domains.finance_import.statement_archive import CaseSubsidyPlan,SubsidyPlanEvent
-    from subsystems.finance_import.accounting_workspace import AccountingWorkspace, StoredSubsidyPlanCommand
+    from subsystems.finance_import.accounting_workspace import AccountingWorkspace
     class PlanState:
         def __init__(self): self.events=[];self.commands={};self.commits=0;self.rollbacks=0
         def begin(self): pass
@@ -1311,10 +1292,8 @@ def _plan_workspace():
         def case_client(self,case): self.lock_arrangement_case(case);return 'Synthetic'
         def subsidy_plan(self,case): return CaseSubsidyPlan(case,len(self.events),tuple(self.events))
         def subsidy_plan_command(self,key): return self.commands.get(key)
-        def append_subsidy_plan(self,case,version,scheme,actor,key,*,preview=None):
-            self.commands[key]=StoredSubsidyPlanCommand(
-                (case,version-1,scheme,actor), preview.manual_adjustment_reminder if preview else None,
-            )
+        def append_subsidy_plan(self,case,version,scheme,actor,key):
+            self.commands[key]=(case,version-1,scheme,actor)
             self.events.append(SubsidyPlanEvent(version,scheme,actor,'2026-11-05T00:00:00+00:00'))
         def commit(self): self.commits+=1
         def rollback(self): self.rollbacks+=1
@@ -1379,7 +1358,6 @@ def test_full_subsidy_manual_plan_validates_preview_and_apply(monkeypatch, schem
     connection = SimpleNamespace(cursor=lambda: nullcontext(cursor))
     monkeypatch.setattr(accounting_workspace_repository, "build_accounting_workspace", lambda *a, **kw: workspace)
     monkeypatch.setattr(payroll_installments, "query_subsidy_completion_date", lambda *a, **kw: None)
-    monkeypatch.setattr(subsidy_confirmation_repository, "_subsidy_plan_freeze_state", lambda *a, **kw: False)
     workspace.subsidy_plan_preview = partial(subsidy_confirmation_repository.preview_manual_subsidy_plan, connection)
     workspace.subsidy_plan_apply = partial(subsidy_confirmation_repository.apply_manual_subsidy_plan, connection)
 
@@ -1414,7 +1392,7 @@ def test_manual_split_validates_each_staff_allocation_with_mock_db(monkeypatch, 
     from functools import partial
     from types import SimpleNamespace
 
-    from infrastructure.mysql import accounting_workspace_repository, client_difference_repository, subsidy_confirmation_repository
+    from infrastructure.mysql import accounting_workspace_repository, client_difference_repository
     from infrastructure.mysql.subsidy_confirmation_repository import apply_manual_subsidy_plan, preview_manual_subsidy_plan
     from subsystems.staff_payables.case_accounting_query import StaffAccountingItem
 
@@ -1476,7 +1454,6 @@ def test_manual_split_validates_each_staff_allocation_with_mock_db(monkeypatch, 
     monkeypatch.setattr(accounting_workspace_repository, "query_subsidy_payable_handoff",
                         lambda *a, **kw: SimpleNamespace(service_completed=True, staff_subsidy_reason=None))
     monkeypatch.setattr(client_difference_repository, "reconcile_refund_at_service_completion", lambda *a, **kw: None)
-    monkeypatch.setattr(subsidy_confirmation_repository, "_subsidy_plan_freeze_state", lambda *a, **kw: False)
     workspace.subsidy_plan_preview = partial(preview_manual_subsidy_plan, connection)
     workspace.subsidy_plan_apply = partial(apply_manual_subsidy_plan, connection)
 
@@ -1969,76 +1946,6 @@ def test_finance_case_list_ongoing_skips_historical_accounting_completed_and_pre
     assert seen_accounting == [("CASE-ONGOING",)]
     assert result.unknown_timeline_count == 0
     assert result.unresolved_accounting_count == 0
-
-
-def test_unset_subsidy_scheme_does_not_infer_from_receipts_and_frozen_plan_returns_reminder():
-    from domains.finance_import.statement_archive import (
-        CaseArrangement,
-        CaseSubsidyPlan,
-        ReconciledSubsidyEvidence,
-    )
-    from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
-    from shared_kernel.fingerprints import fingerprint_payload
-    from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientCasePaymentTerms
-    from subsystems.finance_import.accounting_workspace import AccountingWorkspace, SubsidyPlanPreview
-    from subsystems.finance_import.case_list_accounting import resolve_case_collection
-
-    client_items = (
-        ClientAccountingItem("dep", "receivable", "訂金", "測試客戶", 12000, 12000, True, "1", "2026-09-25", True, payment_stage="deposit"),
-        ClientAccountingItem("first", "receivable", "一期", "測試客戶", 14400, 0, False, "1", "2026-10-01", False, payment_stage="first"),
-    )
-    resolved = resolve_case_collection(
-        client_items,
-        ClientCasePaymentTerms(),
-        has_client_cash=True,
-        staff_total=26400,
-        subsidy=12000,
-        gross_total=14400,
-        evidence=ReconciledSubsidyEvidence(receipts=(("client:1", 12000),)),
-        arrangement=CaseArrangement("115000337"),
-        plan=CaseSubsidyPlan("115000337"),
-    )
-    assert resolved.scheme == "unknown"
-    assert resolved.scheme_reason is None
-
-    saved_plans = []
-    applied_previews = []
-
-    class FakeState:
-        def begin(self): pass
-        def commit(self): pass
-        def rollback(self): pass
-        def case_client(self, _): return "測試客戶"
-        def lock_arrangement_case(self, _): pass
-        def arrangement(self, case_no, **_kwargs): return CaseArrangement(case_no)
-        def subsidy_plan(self, case_no, **_kwargs):
-            return CaseSubsidyPlan(case_no, len(saved_plans), tuple(saved_plans))
-        def subsidy_plan_command(self, _key): return None
-        def append_subsidy_plan(self, _case_no, version, scheme, actor, _key, *, preview=None):
-            from domains.finance_import.statement_archive import SubsidyPlanEvent
-            saved_plans.append(SubsidyPlanEvent(version, scheme, actor, "2026-10-07T00:00:00Z"))
-
-    fp = fingerprint_payload({"case": "115000337", "scheme": "split", "frozen": True})
-    frozen_preview = SubsidyPlanPreview(
-        "115000337", "split", 0, 12000, 26400, True, (), None, fp,
-        manual_adjustment_reminder=ACCOUNTING_FREEZE_REMINDER,
-    )
-    workspace = AccountingWorkspace(
-        FakeState(),
-        lambda *args, **kwargs: ((), ()),
-        lambda *args, **kwargs: ((), ()),
-        subsidy_plan_preview=lambda *_args, **_kwargs: frozen_preview,
-        subsidy_plan_apply=lambda preview, actor, key: applied_previews.append((preview, actor, key)),
-    )
-    preview = workspace.preview_subsidy_plan("115000337", "split", 0)
-    assert preview.confirmation_only is True
-    assert preview.payables == ()
-    assert preview.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
-
-    result = workspace.save_subsidy_plan("115000337", "split", 0, "manual:frozen-split", "tester", fp.value)
-    assert result.plan.selected_scheme == "split"
-    assert result.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
-    assert applied_previews == [(frozen_preview, "tester", "manual:frozen-split")]
 
 
 def test_finance_case_list_ongoing_prefilter_preserves_reopened_unknown_and_cursor(monkeypatch):

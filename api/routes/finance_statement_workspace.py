@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from openpyxl import Workbook
 from pymysql import MySQLError
 
-from api.dependencies.admin_auth import require_admin, require_system_admin
+from api.dependencies.admin_auth import require_admin, require_root, require_system_admin
 from api.dependencies.finance_import import get_accounting_workspace, get_statement_archive_application, get_monthly_accounting_query, get_finance_case_list_query
 from api.error_contracts import typed_http_error
 from api.schemas.base import BaseResponse
@@ -55,6 +55,10 @@ def _error(error):
         return typed_http_error(422, "validation", str(error), "請核對已核銷客戶實收、案件總額和補助流向。直付的確認與撤回均使用逐案直付安排。", "finance-workspace")
     if isinstance(error, AccountingConflict) and str(error).startswith("arrangement_"):
         return typed_http_error(409, "conflict", "arrangement_source_changed", "安排已由其他人更正，或原操作內容不同。請重新讀取並保留本次輸入後核對。", "finance-workspace")
+    if isinstance(error, AccountingConflict) and str(error).startswith("historical_accounting_"):
+        return typed_http_error(409, "conflict", str(error), "本案不符合歷史無佐證結案條件，請核對案件狀態與銀行核銷紀錄。", "finance-workspace")
+    if isinstance(error, ValueError) and str(error).startswith("historical_accounting_"):
+        return typed_http_error(422, "validation", str(error), "本案不符合歷史無佐證結案條件，請核對案件狀態與銀行核銷紀錄。", "finance-workspace")
     if isinstance(error, (AccountingConflict, StatementCommandConflict)):
         return typed_http_error(409, "conflict", "accounting_source_changed", "資料已變更，請重新整理後再確認。", "finance-workspace")
     if isinstance(error, LookupError):
@@ -251,8 +255,7 @@ def preview_subsidy_plan(case_no: str, body: SubsidyPlanBody,
         return BaseResponse(data=SubsidyPlanPreviewView(case_no=preview.case_no,scheme=preview.scheme,
             plan_version=preview.plan_version,subsidy_ntd=preview.subsidy_ntd,total_ntd=preview.total_ntd,
             confirmation_only=preview.confirmation_only,payables=[asdict(p) for p in preview.payables],
-            blocker=preview.blocker,preview_fingerprint=preview.fingerprint.value,
-            manual_adjustment_reminder=preview.manual_adjustment_reminder))
+            blocker=preview.blocker,preview_fingerprint=preview.fingerprint.value))
     except (LookupError, ValueError, MySQLError) as error:
         raise _error(error) from None
 
@@ -265,8 +268,7 @@ def save_subsidy_plan(case_no: str, body: SubsidyPlanBody,
         arguments = {'preview_fingerprint': body.preview_fingerprint} if body.preview_fingerprint is not None else {}
         result = application.save_subsidy_plan(case_no, body.scheme, body.expected_version, idempotency_key, _actor(principal), **arguments)
         return BaseResponse(data=SubsidyPlanApplyView(case_no=result.case_no, applied_version=result.applied_version,
-            plan=_subsidy_plan_view(result.plan), manual_adjustment_reminder=result.manual_adjustment_reminder),
-            message=result.manual_adjustment_reminder or "人工方案已保存；原各期金額及實際收付不變")
+            plan=_subsidy_plan_view(result.plan)), message="人工方案已保存；原各期金額及實際收付不變")
     except (LookupError, ValueError, MySQLError) as error:
         raise _error(error) from None
 
@@ -304,7 +306,7 @@ def historical_marker(case_no: str, principal=Depends(require_admin), applicatio
 @router.post("/cases/{case_no}/accounting/historical-marker", response_model=BaseResponse[HistoricalAccountingMarker])
 def mark_historical_accounting(case_no: str, body: HistoricalAccountingBody,
                                idempotency_key: Annotated[str, Header(min_length=1, max_length=191)],
-                               principal=Depends(require_admin), application=Depends(get_accounting_workspace)):
+                               principal=Depends(require_root), application=Depends(get_accounting_workspace)):
     try:
         if body.confirmed_unverifiable is not True:
             raise ValueError("historical_accounting_confirmation_required")
