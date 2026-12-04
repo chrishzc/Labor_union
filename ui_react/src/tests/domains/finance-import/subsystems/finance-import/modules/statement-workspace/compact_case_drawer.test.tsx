@@ -1467,14 +1467,16 @@ it('Root 可標記歷史無佐證結案，非 Root 不顯示按鈕',async()=>{
   expect(screen.queryByRole('button',{name:'標記歷史無佐證結案（Root）'})).not.toBeInTheDocument();
   first.unmount();
   current.mockReturnValue({is_root:true} as never);
-  vi.mocked(monthlyAccountingClient.mark).mockResolvedValue({case_no:caseNo,reason:'歷史案件查無銀行銷帳佐證，人工確認結案',actor:'admin_user_id:1',created_at:'2026-12-04T00:00:00+08:00'} as never);
+  const marker={case_no:caseNo,reason:'歷史案件查無銀行銷帳佐證，人工確認結案',actor:'admin_user_id:1',created_at:'2026-12-04T00:00:00+08:00'};
+  vi.mocked(monthlyAccountingClient.mark).mockResolvedValue(marker as never);
   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
   fireEvent.click(await screen.findByRole('button',{name:'標記歷史無佐證結案（Root）'}));
+  vi.mocked(monthlyAccountingClient.marker).mockResolvedValue(marker as never);
   fireEvent.click(screen.getByLabelText('確認查無銷帳證據，將移出進行中案件與帳務統計'));
   fireEvent.click(screen.getByRole('button',{name:'確認標記結案'}));
   await waitFor(()=>expect(monthlyAccountingClient.mark).toHaveBeenCalledWith(caseNo,'歷史案件查無銀行銷帳佐證，人工確認結案',expect.any(Object),expect.any(String)));
   expect(await screen.findByText(/標記為歷史無佐證結案/)).toBeVisible();
- }finally{current.mockRestore();}
+ }finally{current.mockRestore();vi.mocked(monthlyAccountingClient.marker).mockResolvedValue(null);}
 });
 it('有逐人薪資試算時仍無正式應付，缺費率只標在受影響的人',async()=>{
  vi.mocked(financeAccountingClient.query).mockResolvedValue({
