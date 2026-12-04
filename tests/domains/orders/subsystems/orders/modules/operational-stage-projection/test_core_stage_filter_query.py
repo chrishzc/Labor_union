@@ -503,3 +503,19 @@ def test_historical_active_owner_stage_participates_in_workbench_counts_only():
     assert filtered.stage_counts[owner_stage] == 1
     legacy = query_core_stage_page(source, CoreStageProjectionFilterQuery(50, branch_type="historical"))
     assert not any(legacy.stage_counts.values())
+
+
+def test_exact_case_query_passes_only_the_selected_case_to_the_source():
+    class ExactSource:
+        def __init__(self):
+            self.requests = []
+
+        def query(self, query):
+            self.requests.append(query)
+            assert query.case_nos == ("CASE-1",) and query.page_size == 1
+            return OrderOperationalTimelinePage(items=(_timeline("CASE-1"),), stage_counts={}, next_cursor=None, etag=_DIGEST)
+
+    source = ExactSource()
+    page = query_core_stage_page(source, CoreStageProjectionFilterQuery(page_size=1, case_no="CASE-1"))
+    assert [item.case_no for item in page.items] == ["CASE-1"]
+    assert len(source.requests) == 1 and page.next_cursor is None

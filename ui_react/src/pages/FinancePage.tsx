@@ -122,6 +122,7 @@ export const FinancePage: React.FC = () => {
     setActiveTabState(next);
   };
   const [caseDrawer, setCaseDrawer] = useState(entry.caseNo);
+  const deferredCaseListRefresh = useRef(false);
   const [caseFromBankDetail, setCaseFromBankDetail] = useState(false);
   const [payableReview, setPayableReview] = useState<HistoricalPayableAuditItem | null>(null);
   const [payableRecheckCases, setPayableRecheckCases] = useState<ReadonlySet<string>>(() => new Set());
@@ -156,6 +157,11 @@ export const FinancePage: React.FC = () => {
   };
 
   const closeCase = () => {
+    if (deferredCaseListRefresh.current) {
+      deferredCaseListRefresh.current = false;
+      views.invalidateWorkbench();
+      setReload(value => value + 1);
+    }
     controllers.current.get('bank-review-row')?.abort();
     setCaseDrawer('');
     setCaseFromBankDetail(false);
@@ -210,6 +216,10 @@ export const FinancePage: React.FC = () => {
   const [applyJob, setApplyJob] = useState<LoadState<FinanceImportJobAccepted>>({ kind: 'idle' });
   const [batchOutcome, setBatchOutcome] = useState<LoadState<FinanceImportBatchOutcome>>({ kind: 'idle' });
   const [reload, setReload] = useState(0);
+  const onCaseAccountingChanged = (mode?: 'snapshot') => {
+    if (mode === 'snapshot') deferredCaseListRefresh.current = true;
+    else setReload(value => value + 1);
+  };
   useEffect(() => subscribeCaseAccountingChanges(() => {
     views.invalidateFinance();
     setReload(value => value + 1);
@@ -646,7 +656,7 @@ export const FinancePage: React.FC = () => {
             onIdentity={(caseNo, name) => {
               if (caseNo === caseDrawer) setCaseClientName(name);
             }}
-            onChanged={() => setReload((value) => value + 1)}
+            onChanged={onCaseAccountingChanged}
           />}
         </Drawer>
       )}
@@ -665,7 +675,7 @@ export const FinancePage: React.FC = () => {
             </div>
             <FinanceCaseAccounting key={bankCaseView} initialCase={bankCaseView} embedded
               onOpenGovernmentList={openGovernmentList}
-              onChanged={() => setReload(value => value + 1)} />
+              onChanged={onCaseAccountingChanged} />
           </> : <>
             {reviewRoute?.kind !== 'case' && <BankTransactionFacts row={scopedBatchPosted ? {...bankReview, status:'posted'} : bankReview} />}
             {bankReviewCurrent.kind === 'loading' && <p role="status">正在查詢原流水及最新核對款項…</p>}
@@ -690,7 +700,7 @@ export const FinancePage: React.FC = () => {
               onOpenGovernmentList={openGovernmentList}
               bankReconciliation={{ row: reviewedRow, onPosted: bankReviewPosted, onBusyChange: setBankReviewBusy,
                 onViewCase: () => setBankCaseView(reviewRoute.caseNo), externalPurposeReview: true, previewRefundOnMount: bankReviewReturning }}
-              onChanged={() => setReload(value => value + 1)} />}
+              onChanged={onCaseAccountingChanged} />}
             {reviewedRow && reviewRoute?.kind === 'government' && <SubsidyPeriodWorkbench key={`subsidy-period:${reviewedRow.row_identity}`}
               bankSource={{ id: reviewedRow.row_id, direction: reviewRoute.direction, amountNtd: reviewedRow.amount_ntd }}
               onOpenCase={caseNo => requestLeave(() => setBankCaseView(caseNo))}

@@ -13,6 +13,7 @@ from infrastructure.file.storage_layout import (
 from typing import Annotated, NoReturn
 
 from fastapi import APIRouter, Depends, File, HTTPException, Path, Query, Request, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 
 from api.dependencies.admin_auth import (
@@ -407,10 +408,11 @@ async def upload_rich_menu_image(
     request: Request,
     image: UploadFile = File(...),
 ):
-    menu = _menu(menu_id)
+    menu = await run_in_threadpool(_menu, menu_id)
     content = await image.read(MAX_UPLOAD_BYTES + 1)
     try:
-        asset = store_uploaded_rich_menu_image(
+        asset = await run_in_threadpool(
+            store_uploaded_rich_menu_image,
             content,
             menu_id=menu_id,
             original_filename=image.filename or "rich-menu-image",

@@ -331,7 +331,7 @@ def test_apply_creates_valid_row_and_records_invalid_review(monkeypatch):
 ])
 def test_optional_care_fields_do_not_block_source_or_other_registry_values(monkeypatch, care_fields, expected_note, invalid_birth):
     from api.schemas.client_registry import ClientRegistryOrderInformationView
-    from domains.case_import.order_information import project_order_information
+    from domains.case_import.order_information import ORDER_INFORMATION_KEYS, project_order_information
 
     repository = _Repository()
     service = _service(repository)
@@ -345,7 +345,11 @@ def test_optional_care_fields_do_not_block_source_or_other_registry_values(monke
     source = json.loads(repository.created[0]["survey_details"])
     assert all(source[key] == value for key, value in care_fields.items())
     projection = project_order_information(source)
-    view = ClientRegistryOrderInformationView(status="ready", values=projection.values, field_issues=projection.issues)
+    view = ClientRegistryOrderInformationView(
+        status="ready",
+        values={field: projection.values[field] for field in ORDER_INFORMATION_KEYS},
+        field_issues={field: projection.issues[field] for field in ORDER_INFORMATION_KEYS if field in projection.issues},
+    )
     assert view.values.special_care_notes == expected_note
     assert view.values.dietary_habits is None
     assert (view.field_issues.get("multi_birth_count") == "invalid") is invalid_birth

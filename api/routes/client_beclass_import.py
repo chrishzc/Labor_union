@@ -6,17 +6,17 @@ Description: 提供 authenticated Client BeClass temporary workbook Preview／Ap
 import logging
 from dataclasses import replace
 from pathlib import Path
-import tempfile
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile, status
 from pydantic import Field, TypeAdapter, ValidationError
-from starlette.concurrency import run_in_threadpool
+from fastapi.concurrency import run_in_threadpool
 
 from api.dependencies.admin_auth import require_admin
 from api.dependencies.client_beclass_import import get_client_beclass_workbook_import_service
 from api.schemas.base import BaseResponse
 from api.schemas.client_beclass_import import ClientBeClassPairingSelection, ClientBeClassWorkbookPreviewView, ClientBeClassWorkbookReceiptView
+from api.workbook_upload import write_uploaded_workbook
 from shared_kernel.errors import ErrorCategory, TypedError
 from shared_kernel.identities import CorrelationId
 from subsystems.access.authentication_session import AdminPrincipal
@@ -84,8 +84,8 @@ async def _with_workbook(workbook: UploadFile, operation, message: str, correlat
     correlation = CorrelationId(correlation_id)
     try:
         path = await _persist_workbook(workbook)
-        result = await run_in_threadpool(operation, path)
-        return BaseResponse(data=result.as_dict(), message=message)
+        data = await run_in_threadpool(lambda file: operation(file).as_dict(), path)
+        return BaseResponse(data=data, message=message)
     except TermsWorkflowError as error:
         status_code = {
             ErrorCategory.VALIDATION: 422,
@@ -138,7 +138,7 @@ async def _with_workbook(workbook: UploadFile, operation, message: str, correlat
         ) from error
     finally:
         if path is not None:
-            path.unlink(missing_ok=True)
+            await run_in_threadpool(lambda file: file.unlink(missing_ok=True), path)
 
 
 def _error_code(error: Exception, fallback: str) -> str:
@@ -175,6 +175,4 @@ async def _persist_workbook(workbook: UploadFile) -> Path:
         raise ValueError("client_beclass_workbook_empty")
     if len(content) > _MAXIMUM_WORKBOOK_BYTES:
         raise ValueError("client_beclass_workbook_exceeds_20_mib")
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as target:
-        target.write(content)
-        return Path(target.name)
+    return await run_in_threadpool(write_uploaded_workbook, content, suffix)

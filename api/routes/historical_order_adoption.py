@@ -5,19 +5,19 @@ Description: 提供歷史訂單 workbook Preview／Apply 路由、排程衝突�
 
 import logging
 from pathlib import Path
-import tempfile
 from traceback import extract_tb
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile, status
 from pymysql import MySQLError
-from starlette.concurrency import run_in_threadpool
+from fastapi.concurrency import run_in_threadpool
 
 from api.dependencies.admin_auth import require_admin
 from api.dependencies.historical_order_adoption import get_historical_order_workbook_import_service
 from api.exception_handlers.historical_order_database import historical_database_http_error
 from api.schemas.base import BaseResponse
 from api.schemas.historical_order_adoption import HistoricalOrderWorkbookPreviewView, HistoricalOrderWorkbookReceiptView
+from api.workbook_upload import write_uploaded_workbook
 from shared_kernel.errors import ErrorCategory, FieldError, TypedError
 from shared_kernel.identities import CorrelationId
 from subsystems.access.authentication_session import AdminPrincipal
@@ -111,8 +111,8 @@ async def _with_workbook(
     correlation = CorrelationId(correlation_id)
     try:
         upload_path = await _persist_uploaded_workbook(workbook)
-        result = await run_in_threadpool(operation, upload_path)
-        return BaseResponse(data=result.as_dict(), message=message)
+        data = await run_in_threadpool(lambda file: operation(file).as_dict(), upload_path)
+        return BaseResponse(data=data, message=message)
     except HistoricalOrderSourceScheduleConflictError as error:
         logger.warning(
             "歷史訂單工作簿跨案件排程衝突: conflict_count=%s correlation_id=%s",
@@ -179,7 +179,7 @@ async def _with_workbook(
         raise historical_database_http_error(error, correlation.value) from error
     finally:
         if upload_path is not None:
-            upload_path.unlink(missing_ok=True)
+            await run_in_threadpool(lambda file: file.unlink(missing_ok=True), upload_path)
 
 
 def _actual_start_error_status(category: ErrorCategory) -> int:
@@ -280,6 +280,4 @@ async def _persist_uploaded_workbook(workbook: UploadFile) -> Path:
         raise ValueError("historical_order_workbook_empty")
     if len(content) > _MAXIMUM_WORKBOOK_BYTES:
         raise ValueError("historical_order_workbook_exceeds_20_mib")
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as target:
-        target.write(content)
-        return Path(target.name)
+    return await run_in_threadpool(write_uploaded_workbook, content, suffix)

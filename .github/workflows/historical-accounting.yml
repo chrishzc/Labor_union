@@ -123,6 +123,52 @@ jobs:
             tests/domains/orders/subsystems/orders/integration/test_order_auto_completion_persistent_mysql_e2e.py::test_completed_payroll_retry_reads_legacy_receipt_and_its_creation_events
           python -m pytest -vv tests/domains/orders/subsystems/orders/modules/historical-adoption/integration/test_wp80_disposable_mysql_e2e.py::test_rollover_creates_undated_payroll_and_preserves_unknown_funding_reason
           python -m pytest -vv tests/domains/staff-payables/subsystems/staff-payables/integration/test_case_staff_payable_audit_route.py
+          python -m pytest -vv tests/domains/external-integration/subsystems/access/integration/test_access_control_disposable_mysql_e2e.py::test_recent_session_reads_complete_while_mysql_row_is_write_locked
+      - name: Verify leave rescheduling and due-order discovery on isolated MySQL
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        env:
+          LABOR_UNION_TEST_MYSQL_HOST: 127.0.0.1
+          LABOR_UNION_TEST_MYSQL_PORT: "3307"
+          LABOR_UNION_TEST_MYSQL_USER: lu_due_fixture
+        run: |
+          password="$(python -c 'import secrets; print(secrets.token_hex(24))')"
+          echo "::add-mask::$password"
+          export LABOR_UNION_TEST_MYSQL_PASSWORD="$password"
+          python - <<'PY'
+          import os
+          import pymysql
+
+          base = f"lu_test_due_{int(os.environ['GITHUB_RUN_ID'])}_{int(os.environ['GITHUB_RUN_ATTEMPT'])}"
+          with pymysql.connect(host='127.0.0.1', port=3307, user='root', password='', autocommit=True) as connection:
+              with connection.cursor() as cursor:
+                  cursor.execute("CREATE USER 'lu_due_fixture'@'%%' IDENTIFIED BY %s",
+                                 (os.environ['LABOR_UNION_TEST_MYSQL_PASSWORD'],))
+                  for suffix in ('leave', 'historical'):
+                      cursor.execute(f"GRANT ALL PRIVILEGES ON `{base}_{suffix}`.* TO 'lu_due_fixture'@'%'")
+          PY
+          set_fixture_trust() {
+            python - "$1" <<'PY'
+          import sys
+          import pymysql
+          with pymysql.connect(host='127.0.0.1', port=3307, user='root', password='', autocommit=True) as connection:
+              with connection.cursor() as cursor:
+                  cursor.execute("SELECT @@GLOBAL.log_bin_trust_function_creators")
+                  previous = int(cursor.fetchone()[0])
+                  cursor.execute("SET GLOBAL log_bin_trust_function_creators = %s", (int(sys.argv[1]),))
+                  print(previous)
+          PY
+          }
+          previous_fixture_trust="$(set_fixture_trust 1)"
+          trap 'set_fixture_trust "$previous_fixture_trust" >/dev/null' EXIT
+          export DB_USER="$LABOR_UNION_TEST_MYSQL_USER" DB_PASSWORD="$LABOR_UNION_TEST_MYSQL_PASSWORD"
+          run_scenario() {
+            local suffix="$1" scenario="$2"
+            local schema="lu_test_due_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}_${suffix}"
+            DB_DATABASE="$schema" LABOR_UNION_TEST_MYSQL_DATABASE="$schema" \
+              python -m pytest -vv "tests/test_order_auto_completion_disposable_mysql_e2e.py::$scenario"
+          }
+          run_scenario leave test_real_leave_apply_stales_old_completion_then_recomputed_completion_succeeds
+          run_scenario historical test_unrestarted_historical_order_is_not_discovered_until_normal_service
       - name: Verify refunds from confirmed service shortening
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         env:

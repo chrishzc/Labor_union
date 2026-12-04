@@ -66,6 +66,132 @@ describe('Shared API Transport Client', () => {
     expect(res.data.status).toBe('healthy');
   });
 
+  const jsonResponse = (data: object) =>
+    new Response(JSON.stringify(data), { headers: { 'content-type': 'application/json' } });
+
+  function pendingFetch() {
+    const calls: { signal: AbortSignal; respond: (response: Response) => void }[] = [];
+    const mock = vi.fn((_url: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((resolve, reject) => {
+        const signal = init?.signal;
+        if (!signal) throw new Error('Missing transport abort signal');
+        calls.push({ signal, respond: resolve });
+        signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+      }));
+    globalThis.fetch = mock;
+    return calls;
+  }
+
+  it('同一進行中 JSON GET 只發一筆；完成後重新發送', async () => {
+    const calls = pendingFetch();
+    const first = transport.get('/api/v1/shared', { params: { case: 'A' }, token: 'alpha' });
+    const second = transport.get('/api/v1/shared?case=A', { token: 'alpha' });
+    expect(calls).toHaveLength(1);
+    calls[0]!.respond(jsonResponse({ value: 1 }));
+    await expect(Promise.all([first, second])).resolves.toEqual([{ value: 1 }, { value: 1 }]);
+    const next = transport.get('/api/v1/shared?case=A', { token: 'alpha' });
+    expect(calls).toHaveLength(2);
+    calls[1]!.respond(jsonResponse({ value: 2 }));
+    await expect(next).resolves.toEqual({ value: 2 });
+  });
+
+  it('單方取消不影響同一請求的其他等候者', async () => {
+    const calls = pendingFetch();
+    const cancelled = new AbortController();
+    const first = transport.get('/api/v1/shared', { signal: cancelled.signal });
+    const second = transport.get('/api/v1/shared');
+    const rejected = expect(first).rejects.toBeInstanceOf(ApiAbortError);
+    cancelled.abort();
+    await rejected;
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.signal.aborted).toBe(false);
+    calls[0]!.respond(jsonResponse({ ok: true }));
+    await expect(second).resolves.toEqual({ ok: true });
+  });
+
+  it('全部取消才中止底層 fetch；新請求不黏到已取消的舊 fetch', async () => {
+    const calls = pendingFetch();
+    const first = new AbortController();
+    const second = new AbortController();
+    const p1 = expect(transport.get('/api/v1/shared', { signal: first.signal })).rejects.toBeInstanceOf(ApiAbortError);
+    const p2 = expect(transport.get('/api/v1/shared', { signal: second.signal })).rejects.toBeInstanceOf(ApiAbortError);
+    first.abort();
+    expect(calls[0]!.signal.aborted).toBe(false);
+    second.abort();
+    expect(calls[0]!.signal.aborted).toBe(true);
+    const next = transport.get('/api/v1/shared');
+    expect(calls).toHaveLength(2);
+    await Promise.all([p1, p2]);
+    const nextSubscriber = transport.get('/api/v1/shared');
+    expect(calls).toHaveLength(2);
+    calls[1]!.respond(jsonResponse({ fresh: true }));
+    await expect(Promise.all([next, nextSubscriber])).resolves.toEqual([{ fresh: true }, { fresh: true }]);
+  });
+
+  it('等候者各自逾時，最後一筆逾時才取銷共用 fetch', async () => {
+    vi.useFakeTimers();
+    try {
+      const calls = pendingFetch();
+      const sooner = expect(transport.get('/api/v1/shared', { timeoutMs: 20 })).rejects.toMatchObject({ timeoutMs: 20 });
+      const later = expect(transport.get('/api/v1/shared', { timeoutMs: 60 })).rejects.toMatchObject({ timeoutMs: 60 });
+      await vi.advanceTimersByTimeAsync(20);
+      await sooner;
+      expect(calls[0]!.signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(40);
+      await later;
+      expect(calls[0]!.signal.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('較短逾時不會讓另一位等候者失去已共用的成功回應', async () => {
+    vi.useFakeTimers();
+    try {
+      const calls = pendingFetch();
+      const first = expect(transport.get('/api/v1/shared', { timeoutMs: 20 }))
+        .rejects.toMatchObject({ timeoutMs: 20 });
+      const second = transport.get('/api/v1/shared', { timeoutMs: 60 });
+      await vi.advanceTimersByTimeAsync(20);
+      await first;
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.signal.aborted).toBe(false);
+      calls[0]!.respond(jsonResponse({ value: 42 }));
+      await expect(second).resolves.toEqual({ value: 42 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('POST、no-store、下載與不同 Token 或 Headers 不共用 fetch', async () => {
+    const calls = pendingFetch();
+    const promises = [
+      transport.post('/api/v1/shared', { one: 1 }), transport.post('/api/v1/shared', { one: 1 }),
+      transport.get('/api/v1/shared', { cache: 'no-store' }), transport.get('/api/v1/shared', { cache: 'no-store' }),
+      transport.get('/api/v1/shared', { token: 'alpha' }), transport.get('/api/v1/shared', { token: 'beta' }),
+      transport.get('/api/v1/shared', { token: 'alpha', headers: { 'X-Request-Scope': 'review' } }),
+      transport.get('/api/v1/shared', { responseType: 'blob' }), transport.get('/api/v1/shared', { responseType: 'blob' }),
+    ];
+    expect(calls).toHaveLength(9);
+    for (const call of calls) call.respond(jsonResponse({ ok: true }));
+    await Promise.all(promises);
+  });
+
+  it('HTTP 失敗後會移除暫存，已取消的訊號不觸發 fetch', async () => {
+    const calls = pendingFetch();
+    const controller = new AbortController();
+    controller.abort();
+    await expect(transport.get('/api/v1/shared', { signal: controller.signal })).rejects.toBeInstanceOf(ApiAbortError);
+    expect(calls).toHaveLength(0);
+    const failure = expect(transport.get('/api/v1/shared')).rejects.toBeInstanceOf(ApiHttpError);
+    calls[0]!.respond(new Response('temporarily unavailable', { status: 503 }));
+    await failure;
+    const next = transport.get('/api/v1/shared');
+    expect(calls).toHaveLength(2);
+    calls[1]!.respond(jsonResponse({ ok: true }));
+    await next;
+  });
+
   it('應成功執行 POST 請求並序列化 JSON Body', async () => {
     const mockResponse = {
       ok: true,

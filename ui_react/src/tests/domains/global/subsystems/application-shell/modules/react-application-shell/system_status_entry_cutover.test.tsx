@@ -173,7 +173,7 @@ describe('System Status entry cutover contract', () => {
     expect(requestHeaders).not.toHaveProperty('authorization');
   });
 
-  it('custom options 不與預設 in-flight query 錯誤共用 request', async () => {
+  it('不同自訂 header 的 snapshot 不共用進行中的 GET', async () => {
     authenticate();
     let resolveDefault!: (response: Response) => void;
     const defaultResponse = new Promise<Response>((resolve) => {
@@ -184,13 +184,30 @@ describe('System Status entry cutover contract', () => {
       .mockResolvedValueOnce(jsonResponse(snapshotEnvelope({ request_count: 9 })));
 
     const defaultQuery = fetchPerformanceSnapshot();
-    const customQuery = fetchPerformanceSnapshot({ timeoutMs: 4321 });
+    const customQuery = fetchPerformanceSnapshot({ headers: { 'X-Candidate-Probe': 'separate' } });
 
     expect(fetchSpy).toHaveBeenCalledTimes(2);
     resolveDefault(jsonResponse(snapshotEnvelope({ request_count: 8 })));
 
     await expect(defaultQuery).resolves.toMatchObject({ request_count: 8 });
     await expect(customQuery).resolves.toMatchObject({ request_count: 9 });
+  });
+
+  it('帶 no-store 的 snapshot 不與預設 GET 共用請求', async () => {
+    authenticate();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse(snapshotEnvelope({ request_count: 8 })))
+      .mockResolvedValueOnce(jsonResponse(snapshotEnvelope({ request_count: 9 })));
+
+    await expect(Promise.all([
+      fetchPerformanceSnapshot(),
+      fetchPerformanceSnapshot({ cache: 'no-store' }),
+    ])).resolves.toMatchObject([{ request_count: 8 }, { request_count: 9 }]);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      2, SYSTEM_STATUS_ENDPOINT, expect.objectContaining({ cache: 'no-store' })
+    );
   });
 
   it('non-System page 的 Shell status query 在 StrictMode 下也只送一次 GET', async () => {
