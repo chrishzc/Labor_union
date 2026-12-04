@@ -615,7 +615,8 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  const[markerBusy,setMarkerBusy]=useState(false);
  const[markerError,setMarkerError]=useState('');
  const isRoot=sessionClient.getCurrentUser()?.is_root===true;
- useEffect(()=>{setHistoricalMarker(null);setMarkerConfirmOpen(false);setMarkerConfirmed(false);setMarkerError('');if(!initialCase)return;const controller=new AbortController();void monthlyAccountingClient.marker(initialCase,controller.signal).then(value=>{if(!controller.signal.aborted)setHistoricalMarker(value);}).catch(()=>{});return()=>controller.abort();},[initialCase,revision]);
+ useEffect(()=>{setHistoricalMarker(null);setMarkerConfirmOpen(false);setMarkerConfirmed(false);setMarkerError('');},[initialCase]);
+ useEffect(()=>{if(!initialCase)return;const controller=new AbortController();void monthlyAccountingClient.marker(initialCase,controller.signal).then(value=>{if(!controller.signal.aborted)setHistoricalMarker(value);}).catch(()=>{});return()=>controller.abort();},[initialCase,revision]);
  const[termsEditState,setTermsEditState]=useState({dirty:false,busy:false});
  const[pricingEditState,setPricingEditState]=useState({dirty:false,busy:false});
  const accountingBusy=reconciliationBusy||termsEditState.busy||pricingEditState.busy;
