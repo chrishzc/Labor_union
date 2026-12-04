@@ -61,6 +61,7 @@ class _OutboxRuntime:
 
 
 def test_corrected_historical_workbook_writes_both_same_day_shifts_to_mysql(monkeypatch):
+    monkeypatch.setenv("ENABLE_HISTORICAL_ORDER_IMPORT", "1")
     token = uuid4().hex
     connection = get_connection()
     try:

@@ -17,6 +17,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 from pymysql.err import DataError, IntegrityError, InterfaceError, OperationalError, ProgrammingError
+from starlette.requests import Request
 
 from api.dependencies.admin_auth import require_admin
 from api.dependencies.historical_order_adoption import get_historical_order_workbook_import_service
@@ -72,7 +73,46 @@ class _Service:
         )
 
 
-def test_preview_and_apply_remove_server_temporary_workbooks():
+@pytest.fixture(autouse=True)
+def enable_historical_import_for_legacy_contract_tests(monkeypatch):
+    monkeypatch.setenv("ENABLE_HISTORICAL_ORDER_IMPORT", "1")
+
+
+@pytest.mark.parametrize("operation", ["preview", "apply"])
+@pytest.mark.parametrize("setting", [None, "0", "false"])
+def test_disabled_import_rejects_before_reading_body_or_resolving_dependencies(monkeypatch, operation, setting):
+    if setting is None:
+        monkeypatch.delenv("ENABLE_HISTORICAL_ORDER_IMPORT")
+    else:
+        monkeypatch.setenv("ENABLE_HISTORICAL_ORDER_IMPORT", setting)
+
+    def unexpected(*args):
+        pytest.fail("disabled import must not parse the upload or resolve the import service")
+
+    monkeypatch.setattr(Request, "form", unexpected)
+    application = FastAPI()
+    application.include_router(router)
+    application.add_middleware(CorrelationBoundaryMiddleware)
+    install_typed_error_handlers(application)
+    application.dependency_overrides[get_historical_order_workbook_import_service] = unexpected
+    application.dependency_overrides[require_admin] = unexpected
+
+    response = TestClient(application).post(
+        f"/api/v1/orders/historical-adoption/workbooks/{operation}",
+        headers=_headers(), data={"preview_fingerprint": "2" * 64}, files=_file(),
+    )
+
+    assert response.status_code == 403
+    error = response.json()["detail"]["error"]
+    assert error["category"] == "forbidden"
+    assert error["code"] == "historical_order_import_disabled"
+    assert error["message"] == "歷史訂單匯入功能已停用，以避免誤觸檔外取消既有訂單。"
+    assert error["correlation_id"] == "historical-order-router-test"
+
+
+@pytest.mark.parametrize("setting", ["1", "true"])
+def test_preview_and_apply_remove_server_temporary_workbooks(monkeypatch, setting):
+    monkeypatch.setenv("ENABLE_HISTORICAL_ORDER_IMPORT", setting)
     service = _Service()
     client = _client(service)
     preview = client.post("/api/v1/orders/historical-adoption/workbooks/preview", files=_file())

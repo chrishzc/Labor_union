@@ -4,13 +4,15 @@ Description: 提供歷史訂單 workbook Preview／Apply 路由、排程衝突�
 """
 
 import logging
+import os
 from pathlib import Path
 from traceback import extract_tb
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, Response, UploadFile, status
 from pymysql import MySQLError
 from fastapi.concurrency import run_in_threadpool
+from fastapi.routing import APIRoute
 
 from api.dependencies.admin_auth import require_admin
 from api.dependencies.historical_order_adoption import get_historical_order_workbook_import_service
@@ -29,7 +31,6 @@ from subsystems.orders.historical_order_workbook_import import (
 )
 
 
-router = APIRouter(prefix="/api/v1/orders/historical-adoption/workbooks", tags=["Orders Historical Adoption"])
 logger = logging.getLogger(__name__)
 _MAXIMUM_WORKBOOK_BYTES = 20 * 1024 * 1024
 _IdempotencyHeader = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=191)]
@@ -65,6 +66,35 @@ _VALIDATION_MESSAGES = {
     "historical_order_import_counts_not_conserved": "系統核對匯入結果時，來源列數與結果筆數不一致，請提供追蹤編號。",
     "historical_order_not_imported_rows_not_conserved": "系統核對匯入結果時，未匯入列的明細與筆數不一致，請提供追蹤編號。",
 }
+
+
+class _HistoricalWorkbookRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def guarded(request: Request) -> Response:
+            # A FastAPI dependency runs after multipart parsing; this gate must run before it.
+            if os.getenv("ENABLE_HISTORICAL_ORDER_IMPORT") not in {"true", "1"}:
+                correlation = getattr(request.state, "correlation_id", "historical-order-import-disabled")
+                raise _http_error(
+                    status.HTTP_403_FORBIDDEN,
+                    TypedError(
+                        ErrorCategory.FORBIDDEN,
+                        "historical_order_import_disabled",
+                        "歷史訂單匯入功能已停用，以避免誤觸檔外取消既有訂單。",
+                        CorrelationId(correlation),
+                    ),
+                )
+            return await handler(request)
+
+        return guarded
+
+
+router = APIRouter(
+    prefix="/api/v1/orders/historical-adoption/workbooks",
+    tags=["Orders Historical Adoption"],
+    route_class=_HistoricalWorkbookRoute,
+)
 
 
 @router.post("/preview", response_model=BaseResponse[HistoricalOrderWorkbookPreviewView])

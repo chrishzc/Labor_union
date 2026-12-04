@@ -111,7 +111,7 @@ describe('DataImport HCM receipt review', () => {
   it('does not restore the current HCM review section when switching import types', () => {
     vi.spyOn(hcmResubmissionClient, 'current').mockResolvedValue({ items: [], next_cursor: null });
     render(<DataImportPage />);
-    for (const name of ['客戶 BeClass', '月嫂歷史資料', '歷史訂單', 'HCM 案件']) {
+    for (const name of ['客戶 BeClass', '月嫂歷史資料', 'HCM 案件']) {
       fireEvent.click(screen.getByRole('button', { name }));
       expect(screen.queryByText('目前 HCM 欄位待修正資料')).not.toBeInTheDocument();
       expect(screen.queryByRole('button', { name: '讀取目前問題' })).not.toBeInTheDocument();
