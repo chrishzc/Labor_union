@@ -2,6 +2,15 @@
 
 from datetime import date
 import json
+from types import SimpleNamespace
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from api.dependencies.admin_auth import require_system_admin
+from api.dependencies.historical_order_adoption_evidence import get_historical_order_adoption_evidence_repository
+from api.routes.historical_order_adoption import router as import_router
+from api.routes.orders_core_stage_projection import router as evidence_router
 
 from api.schemas.historical_order_adoption_evidence import (
     HistoricalOrderAdoptionEvidenceView,
@@ -112,3 +121,25 @@ def test_future_source_period_and_evidence_only_staff_are_visible_without_becomi
     )
     assert view.paired_staff[0].staff_name == "陳月嫂"
     assert "masked_staff_name" not in view.paired_staff[0].model_dump()
+
+
+
+def test_read_only_evidence_http_stays_available_when_import_is_disabled(monkeypatch):
+    monkeypatch.delenv("ENABLE_HISTORICAL_ORDER_IMPORT", raising=False)
+    repository = MySqlHistoricalOrderAdoptionEvidenceRepository(_Connection())
+    app = FastAPI()
+    app.include_router(import_router)
+    app.include_router(evidence_router)
+    app.dependency_overrides[require_system_admin] = lambda: SimpleNamespace(username="test-admin")
+    app.dependency_overrides[get_historical_order_adoption_evidence_repository] = lambda: repository
+
+    with TestClient(app) as client:
+        blocked = client.post("/api/v1/orders/historical-adoption/workbooks/preview")
+        assert blocked.status_code == 403
+        evidence = client.get("/api/orders/CASE-FUTURE/historical-adoption-evidence")
+
+    assert evidence.status_code == 200, evidence.text
+    data = evidence.json()["data"]
+    assert data["receipt_identity"] == "historical-order-adoption-receipt:77"
+    assert data["source_start_date"] == "2026-09-03"
+    assert data["source_end_date"] == "2026-09-22"

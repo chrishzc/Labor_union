@@ -21,7 +21,7 @@ describe('DataImportPage zero fake mutation gate', () => {
     render(<DataImportPage />);
     expect(screen.queryByText(/目前沒有待處理的 HCM 異常/)).not.toBeInTheDocument();
     expect(anomalyQueryClient.queryImportWarningTasks).not.toHaveBeenCalled();
-    for (const id of ['imports.hcm-historical.preview', 'imports.hcm-historical.apply', 'imports.bank-statements.preview', 'imports.bank-statements.apply']) {
+    for (const id of ['imports.historic-orders.preview', 'imports.historic-orders.apply', 'imports.hcm-historical.preview', 'imports.hcm-historical.apply', 'imports.bank-statements.preview', 'imports.bank-statements.apply']) {
       expect(document.querySelector(`[data-control-id="${id}"]`), id).toBeNull();
     }
     expect(alertSpy).not.toHaveBeenCalled();

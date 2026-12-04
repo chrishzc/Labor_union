@@ -1,4 +1,4 @@
-/** Data Import remains a four-card entry and does not load persistent HCM anomalies. */
+/** Data Import defaults to a three-card entry and does not load persistent HCM anomalies. */
 import { StrictMode } from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -24,14 +24,12 @@ const ACTIVE_PREVIEW_CONTROL_IDS = [
   'imports.hcm-current.preview',
   'imports.client-beclass.preview',
   'imports.staff-historical.preview',
-  'imports.historic-orders.preview',
 ] as const;
 
 const ACTIVE_APPLY_CONTROL_IDS = [
   'imports.hcm-current.apply',
   'imports.client-beclass.apply',
   'imports.staff-historical.apply',
-  'imports.historic-orders.apply',
 ] as const;
 
 describe('Data Import entry', () => {
@@ -39,6 +37,7 @@ describe('Data Import entry', () => {
     sessionClient.clearSession();
     window.history.replaceState(null, '', '#');
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it('does not render or query the retired lower HCM anomaly workbench', async () => {
@@ -66,12 +65,15 @@ describe('Data Import entry', () => {
     expect(requests).not.toContain('/api/v1/import-warning-tracking/tasks');
   });
 
-  it('exposes four Preview controls and explains why Preview or Apply cannot run yet', () => {
+  it('exposes three Preview controls and explains why Preview or Apply cannot run yet', () => {
+    vi.stubEnv('VITE_ENABLE_HISTORICAL_ORDER_IMPORT', '');
     render(<DataImportPage />);
+    expect(screen.queryByRole('button', { name: /^歷史訂單$/ })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('選擇歷史訂單 Workbook')).not.toBeInTheDocument();
 
     expect(document.querySelector('[data-control-id="imports.hcm-current.open-preview"]')).toBeInTheDocument();
     for (const [index, controlId] of ACTIVE_PREVIEW_CONTROL_IDS.entries()) {
-      fireEvent.click(screen.getByRole('button', { name: ['HCM 案件', '客戶 BeClass', '月嫂歷史資料', '歷史訂單'][index] }));
+      fireEvent.click(screen.getByRole('button', { name: ['HCM 案件', '客戶 BeClass', '月嫂歷史資料'][index] }));
       const control = document.querySelector(`[data-control-id="${controlId}"]`);
       expect(control, controlId).toBeInTheDocument();
       expect(control, controlId).toBeDisabled();

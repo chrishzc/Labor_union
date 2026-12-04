@@ -404,6 +404,8 @@ const WORKBOOK_IMPORT_OPTIONS: ReadonlyArray<{ kind: WorkbookImportKind; label: 
 ];
 
 export const DataImportPage: React.FC = () => {
+  const historicalImportEnabled = import.meta.env.VITE_ENABLE_HISTORICAL_ORDER_IMPORT === 'true';
+  const importOptions = WORKBOOK_IMPORT_OPTIONS.filter(option => option.kind !== 'historic-orders' || historicalImportEnabled);
   const [activeImportKind, setActiveImportKind] = useState<WorkbookImportKind>('hcm-current');
   const hcmCurrent = useCaseWorkbookFlow(HcmWorkbookSnapshot.fromFile,
     (snapshot, options) => hcmWorkbookPreviewClient.preview(snapshot, options),
@@ -432,7 +434,7 @@ export const DataImportPage: React.FC = () => {
   return <div data-surface-id="imports.page">
   <ManagementPageHeader title="批次資料匯入" description="選擇檔案後按「匯入」。" />
   <div className="import-page-container import-simple-page">
-    <nav className="import-kind-selector" aria-label="選擇匯入類型"><div>{WORKBOOK_IMPORT_OPTIONS.map(option => <button type="button" key={option.kind} className={activeImportKind === option.kind ? 'active' : ''} aria-pressed={activeImportKind === option.kind} onClick={() => setActiveImportKind(option.kind)}>{option.label}</button>)}</div></nav>
+    <nav className="import-kind-selector" aria-label="選擇匯入類型"><div>{importOptions.map(option => <button type="button" key={option.kind} className={activeImportKind === option.kind ? 'active' : ''} aria-pressed={activeImportKind === option.kind} onClick={() => setActiveImportKind(option.kind)}>{option.label}</button>)}</div></nav>
     <CaseWorkbookPreviewCard key={activeImportKind} id={activeImportKind} title={title} inputLabel={inputLabel} openPreviewControlId={activeImportKind === 'hcm-current' ? 'imports.hcm-current.open-preview' : undefined}
       beclassPreview={activeImportKind === 'client-beclass' && clientBeClass.previewState.kind === 'ready' ? clientBeClass.previewState.preview : undefined}
       selectedWorkbook={flow.selectedWorkbook} previewState={flow.previewState} applyState={flow.applyState} mutationLocked={mutationLocked}
