@@ -251,6 +251,11 @@ def _preview_payload(preview) -> dict[str, Any]:
         "lifecycle_impact": _materialize(preview.lifecycle_impact),
         "preview_fingerprint": preview.fingerprint.value,
         **reset,
+        **(
+            {"accounting_freeze_reminder": preview.accounting_freeze_reminder}
+            if getattr(preview, "accounting_freeze_reminder", None) is not None
+            else {}
+        ),
     }
 
 
@@ -285,6 +290,11 @@ def _apply_payload(result) -> dict[str, Any]:
         **_adjustment_reset_payload(
             result.service_date_adjustment_reset
             if isinstance(result, ActualStartRescheduleReceipt) else None
+        ),
+        **(
+            {"accounting_freeze_reminder": result.accounting_freeze_reminder}
+            if getattr(result, "accounting_freeze_reminder", None) is not None
+            else {}
         ),
     }
 

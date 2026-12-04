@@ -236,6 +236,8 @@ def _attribution_payload(preview):
             "after_ntd": item.revised_entitlement.amount, "paid_ntd": item.paid_net_amount.amount,
             "recovery_increase_ntd": item.recovery_increase.amount,
         } for item in preview.payroll.frozen_settlements],
+        **({"accounting_freeze_reminder": preview.accounting_freeze_reminder}
+           if getattr(preview, "accounting_freeze_reminder", None) is not None else {}),
     }
 
 
@@ -340,6 +342,8 @@ def _receipt_payload(receipt) -> dict[str, Any]:
         } for item in receipt.effective_dates],
         "preview_fingerprint": receipt.preview_fingerprint.value,
         "funding_review_pending": receipt.funding_review_pending,
+        **({"accounting_freeze_reminder": receipt.accounting_freeze_reminder}
+           if getattr(receipt, "accounting_freeze_reminder", None) is not None else {}),
     }
 
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 from typing import Callable, Literal, Protocol
@@ -10,6 +10,7 @@ from typing import Callable, Literal, Protocol
 from domains.scheduling.generation import AssignmentCandidate, SchedulingGenerationCandidate
 from domains.payroll.installments import PayrollInstallment, payroll_installments
 from domains.payroll.tiered_rates import funding_due_date
+from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from subsystems.orders.terms_workflow import SchedulingReplacementCommand
@@ -103,6 +104,7 @@ class OfficialDateReceipt:
     effective_dates: tuple[OfficialDateSelection, ...]
     preview_fingerprint: PreviewFingerprint
     funding_review_pending: bool = False
+    accounting_freeze_reminder: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +173,7 @@ class ServiceAttributionPreview:
     funding: tuple[tuple[int, str, int, int | None, int | None], ...] = ()
     funding_review_staff: tuple[int, ...] = ()
     funding_review_roots: tuple[str, ...] = ()
+    accounting_freeze_reminder: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -466,9 +469,11 @@ def _attribution_preview(facts, terms, payable_versions, change, manual_amounts=
                 for (assignment_id, staff_id), days in segment_days.items() if days]
     if change.moves and len(segments) > max(4, len(facts.assignments)):
         raise ValueError("service_attribution_assignment_limit")
-    moves = set(selected)
+    removed_dates = set(selected) - set(replacement)
+    added_dates = set(replacement) - set(selected)
+    enabled_holidays = frozenset(getattr(terms.payroll, "double_pay_dates", ()))
     flagged = {day for item in facts.assignments for day in item.double_pay_dates}
-    effective_flags = (flagged - moves) | {new for old, new in zip(selected, replacement) if old in flagged}
+    effective_flags = (flagged - removed_dates) | (added_dates & enabled_holidays)
     assignments = tuple(
         AssignmentCandidate(
             f"service-attribution:{facts.case_no}:{facts.scheduling_version + 1}:{index}",
@@ -485,10 +490,16 @@ def _attribution_preview(facts, terms, payable_versions, change, manual_amounts=
         facts.scheduling_version + 1, tuple(item.assignment_id for item in facts.assignments),
         assignments, (),
     )
+    dates_changed = set(official_days) != set(resulting_dates)
     tiered_staff = {item.staff_id for item in terms.payroll.source_terms if item.tiered}
     manual_split = any(item.kind != "unsplit" and item.staff_id not in tiered_staff for item in funding.sources)
-    review_staff = tuple(sorted(affected)) if funding.pending_event_id is not None or manual_split else ()
-    review_roots = tuple(sorted({item.identity for item in funding.sources})) if review_staff else ()
+    accounting_freeze_reminder = (
+        ACCOUNTING_FREEZE_REMINDER
+        if bool(getattr(terms, "accounting_frozen", False)) or manual_split
+        else None
+    )
+    review_staff = ()
+    review_roots = ()
     payroll_facts = _payroll_facts_with_recalculated_due_date(
         terms.payroll, max(official_days), max(resulting_dates),
     )
@@ -497,12 +508,18 @@ def _attribution_preview(facts, terms, payable_versions, change, manual_amounts=
         f"service-attribution:{facts.case_no}:{facts.scheduling_version + 1}",
         funding_staff=frozenset(review_staff),
     )
-    if payroll.blockers:
+    if payroll.blockers and accounting_freeze_reminder is None:
         raise ValueError(payroll.blockers[0])
     payroll = _scope_attribution_payroll(payroll, affected)
     replaced = {item.obligation_identity for item in payroll.actions if item.action.value == "close_unpaid"}
-    manual_amounts = tuple(item for item in manual_amounts if item[0] in replaced)
-    funding_rows = _funding_preview(funding.sources, payroll, affected, max(resulting_dates), bool(review_staff))
+    manual_amounts = (
+        () if accounting_freeze_reminder is not None
+        else tuple(item for item in manual_amounts if item[0] in replaced)
+    )
+    funding_rows = (
+        () if accounting_freeze_reminder is not None
+        else _funding_preview(funding.sources, payroll, affected, max(resulting_dates), bool(review_staff))
+    )
     fingerprint = fingerprint_payload({
         "case": facts.case_no, "status": facts.order_status, "order": facts.order_version,
         "scheduling": facts.scheduling_version, "generation": facts.generation_id,
@@ -515,12 +532,17 @@ def _attribution_preview(facts, terms, payable_versions, change, manual_amounts=
                if change.replacement_dates or change.scope != "served" else {}),
         }),
         "evidence": change.evidence.strip(),
+        **({"accounting_freeze_reminder": accounting_freeze_reminder}
+           if accounting_freeze_reminder is not None else {}),
         **({"manual_amounts": manual_amounts} if manual_amounts else {}),
         **({"funding": funding_rows} if funding_rows else {}),
         **({"funding_review": (funding.pending_event_id, review_staff, review_roots)} if review_staff else {}),
     })
-    return ServiceAttributionPreview(facts, scheduling, payroll, fingerprint, change.evidence.strip(),
-                                     manual_amounts, funding_rows, review_staff, review_roots)
+    return ServiceAttributionPreview(
+        facts, scheduling, payroll, fingerprint, change.evidence.strip(),
+        manual_amounts, funding_rows, review_staff, review_roots,
+        accounting_freeze_reminder=accounting_freeze_reminder,
+    )
 
 
 def _payroll_facts_with_recalculated_due_date(payroll_facts, old_service_end, new_service_end):

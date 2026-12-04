@@ -14,7 +14,6 @@ const accountingReasons: Record<string,string> = {
  subsidy_payout_missing: '已收全額，尚無同案已核銷的補助出款。',
  subsidy_payout_conflict: '同案有互相衝突的補助出款證據，請核對款項與對象。',
  subsidy_evidence_ambiguous: '收付款的案件或對象不唯一，請核對原交易。',
- subsidy_confirmation_receipt_required: '已有可供辨識的款項，正式確認仍待核銷回執。',
  subsidy_confirmation_evidence_changed: '原確認證據已變動，歷史方案保留，請核對目前有效的收付款。',
  full_subsidy_scheme_required: '待確認補助撥款方式：方案 1 或方案 3。',
  full_subsidy_advance_not_allowed: '全額免自備案件僅可選方案 1 或方案 3。',

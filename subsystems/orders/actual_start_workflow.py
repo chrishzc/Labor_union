@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Callable, Protocol
 
@@ -29,6 +29,7 @@ from domains.orders.lifecycle import (
     OrderLifecycleStatus,
     build_terms_lifecycle_impact,
 )
+from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
 from domains.scheduling.generation import SchedulingGenerationCandidate
 from shared_kernel.clock import BusinessClock
 from shared_kernel.errors import ErrorCategory, TypedError
@@ -88,6 +89,7 @@ class ActualStartPreview:
     unpersisted_source_assignment_ids: tuple[int, ...]
     fingerprint: PreviewFingerprint
     service_date_adjustment_reset: ActualStartServiceDateAdjustmentReset | None = None
+    accounting_freeze_reminder: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +162,7 @@ class ActualStartRescheduleReceipt(OrderTermsReceipt):
             receipt.lifecycle_status, receipt.service_data_lock_formed, receipt.cancelled_assignment_ids,
             receipt.created_assignment_keys, receipt.official_service_day_count, receipt.official_service_hours,
             receipt.preview_fingerprint, reset,
+            accounting_freeze_reminder=receipt.accounting_freeze_reminder,
         )
 
 
@@ -1075,6 +1078,25 @@ def _preview_result(
     calendar_version=None,
     reset: ActualStartServiceDateAdjustmentReset | None = None,
 ):
+    status_value = (
+        lifecycle.after_status.value
+        if isinstance(lifecycle.after_status, OrderLifecycleStatus)
+        else str(lifecycle.after_status)
+    )
+    accounting_freeze_reminder = (
+        ACCOUNTING_FREEZE_REMINDER
+        if (
+            getattr(facts, "accounting_frozen", False)
+            and bool(scheduling.assignments)
+            and not status_value.startswith("歷史")
+            and status_value not in (
+                OrderLifecycleStatus.COMPLETED.value,
+                OrderLifecycleStatus.CANCELLED.value,
+                OrderLifecycleStatus.ESTABLISHED_UNSERVED.value,
+            )
+        )
+        else None
+    )
     payload = _preview_fingerprint_payload(
         facts,
         actual_start,
@@ -1085,6 +1107,8 @@ def _preview_result(
     )
     if reset is not None:
         payload["service_date_adjustment_reset"] = reset.fingerprint_payload()
+    if accounting_freeze_reminder is not None:
+        payload["accounting_freeze_reminder"] = accounting_freeze_reminder
     return ActualStartPreview(
         facts.lifecycle.actual_start_date,
         actual_start.actual_start_date,
@@ -1101,6 +1125,7 @@ def _preview_result(
         unpersisted_source_assignment_ids,
         fingerprint_payload(payload),
         reset,
+        accounting_freeze_reminder=accounting_freeze_reminder,
     )
 
 
@@ -1139,7 +1164,7 @@ def _confirmation_command(request, candidate, settlement_identity, actual_start_
 
 def _build_receipt(preview):
     assignments = preview.scheduling.assignments
-    return OrderTermsReceipt(preview.scheduling.case_no, preview.order_version + 1, preview.scheduling.resulting_aggregate_version, preview.scheduling.generation_number, preview.client_finance_version, preview.payroll_version, preview.lifecycle_impact.after_status, preview.lifecycle_impact.service_data_lock_should_exist and not preview.lifecycle_impact.service_data_lock_was_present, preview.scheduling.cancelled_assignment_ids, tuple(item.candidate_key for item in assignments), sum(len(item.service_dates) for item in assignments), sum(item.actual_hours for item in assignments), preview.fingerprint)
+    return OrderTermsReceipt(preview.scheduling.case_no, preview.order_version + 1, preview.scheduling.resulting_aggregate_version, preview.scheduling.generation_number, preview.client_finance_version, preview.payroll_version, preview.lifecycle_impact.after_status, preview.lifecycle_impact.service_data_lock_should_exist and not preview.lifecycle_impact.service_data_lock_was_present, preview.scheduling.cancelled_assignment_ids, tuple(item.candidate_key for item in assignments), sum(len(item.service_dates) for item in assignments), sum(item.actual_hours for item in assignments), preview.fingerprint, accounting_freeze_reminder=preview.accounting_freeze_reminder)
 
 
 def _validate_reset_confirmation(

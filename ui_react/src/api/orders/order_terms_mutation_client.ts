@@ -82,6 +82,7 @@ export const OrderTermsPreviewSchema = z.strictObject({
   lifecycle_impact: z.record(z.string(), z.unknown()),
   requires_formal_apply: z.boolean(),
   preview_fingerprint: FingerprintSchema,
+  accounting_freeze_reminder: z.string().nullable().optional(),
 });
 
 export const OrderTermsReceiptSchema = z.strictObject({
@@ -98,6 +99,7 @@ export const OrderTermsReceiptSchema = z.strictObject({
   official_service_day_count: z.number().int().nonnegative(),
   official_service_hours: z.number().nonnegative().multipleOf(0.5),
   preview_fingerprint: FingerprintSchema,
+  accounting_freeze_reminder: z.string().nullable().optional(),
 });
 
 export const OrderTermsPreviewPayloadSchema = z.strictObject({

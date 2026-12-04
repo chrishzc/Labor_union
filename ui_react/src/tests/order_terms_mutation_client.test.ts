@@ -178,4 +178,20 @@ describe('orderTermsMutationClient', () => {
       }),
     );
   });
+
+  it('decodes the accounting freeze reminder from preview and apply', async () => {
+    const reminder = '此案已有核銷／手動調整紀錄，帳務未自動重算，請至應收／應付頁面手動確認差額';
+    vi.spyOn(transport, 'post')
+      .mockResolvedValueOnce({
+        success: true, message: 'ok', data: { ...preview, accounting_freeze_reminder: reminder }, error: null,
+      })
+      .mockResolvedValueOnce({
+        success: true, message: 'ok', data: { ...receipt, accounting_freeze_reminder: reminder }, error: null,
+      });
+
+    await expect(orderTermsMutationClient.preview('CASE-1', proposed))
+      .resolves.toMatchObject({ accounting_freeze_reminder: reminder });
+    await expect(orderTermsMutationClient.apply('CASE-1', applyPayload, { idempotencyKey: 'terms-freeze-1' }))
+      .resolves.toMatchObject({ accounting_freeze_reminder: reminder });
+  });
 });

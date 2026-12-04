@@ -268,6 +268,7 @@ def _preview_payload(preview) -> dict[str, Any]:
             preview.historical_correction.pending if preview.historical_correction else ()
         ),
         "preview_fingerprint": preview.fingerprint.value,
+        "accounting_freeze_reminder": preview.accounting_freeze_reminder,
     }
 
 

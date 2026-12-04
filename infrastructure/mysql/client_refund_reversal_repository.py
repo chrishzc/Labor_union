@@ -248,12 +248,6 @@ class MySqlClientRefundReversalRepository:
                 ),
             )
 
-        if (request.selection.refund_purpose in {ClientRefundPurpose.SUBSIDY_RETURN, ClientRefundPurpose.SUBSIDY_ADVANCE}
-                and len(request.selection.bank_fact_identities) == 1):
-            from infrastructure.mysql.subsidy_confirmation_repository import confirm_reconciled_subsidy_scheme
-            confirm_reconciled_subsidy_scheme(self._connection, receipt.case_no,
-                request.actor.actor_id, key.value, bank_row_id=int(request.selection.bank_fact_identities[0]))
-
     def query(self, case_no: str):
         with _mysql_cursor(self._connection) as cursor:
             if not _case_exists(cursor, case_no):

@@ -236,6 +236,8 @@ def test_case_pricing_recalculates_terms_and_reconciles_waiting_original_source(
 
 @pytest.mark.parametrize('paid', (0, 1000))
 def test_early_service_end_replaces_bank_candidates_and_receives_original_source(connection, paid, monkeypatch):
+    from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
+
     change_fee(connection, 1000, 'terms-before-early-end')
     original = receipt_application(connection).query(_CASE_NO)['obligations']
     if paid:
@@ -272,18 +274,24 @@ def test_early_service_end_replaces_bank_candidates_and_receives_original_source
         ExpectedVersion(preview.payroll_version),preview.fingerprint,IdempotencyKey('early-end'),
         ActorContext('synthetic-accounting'),'確認實際提前結束',CorrelationId('early-end'), **replacement)
     if paid:
+        assert preview.client_finance_impact is None
+        assert preview.payroll_impact is None
+        assert preview.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
+
         class FailingRepository(MySqlOrderTermsRepository):
-            def persist_payroll_impact(self, command):
-                super().persist_payroll_impact(command)
-                raise RuntimeError('synthetic early-end payroll rollback')
+            def persist_lifecycle_impact(self, command):
+                super().persist_lifecycle_impact(command)
+                raise RuntimeError('synthetic early-end frozen lifecycle rollback')
+
         failure = OrderTermsWorkflow(FailingRepository(connection), lambda: MySqlUnitOfWork(connection),
             FixedBusinessClock(datetime(2026,10,3,12,tzinfo=TAIPEI_TIME_ZONE)))
-        with pytest.raises(RuntimeError, match='synthetic early-end payroll rollback'):
+        with pytest.raises(RuntimeError, match='synthetic early-end frozen lifecycle rollback'):
             failure.apply(request)
         assert cash_snapshot(connection) == original_cash
         assert MySqlOrderTermsRepository(connection).load_for_query(_CASE_NO) == before
         items, _ = query_case_staff_accounting(connection, _CASE_NO)
         assert sum(item.expected_ntd for item in items if item.direction=='payable' and item.summary_included) == 13000
+
     receipt = workflow.apply(request)
     assert workflow.apply(request) == receipt
     assert cash_snapshot(connection) == original_cash
@@ -292,6 +300,28 @@ def test_early_service_end_replaces_bank_candidates_and_receives_original_source
         assert cursor.fetchone() == {'status':'服務中', 'service_days':2, 'actual_end_date':date(2026,10,2)}
         cursor.execute('SELECT COUNT(*) AS count FROM order_cancellation_events WHERE case_no=%s', (_CASE_NO,))
         assert cursor.fetchone()['count'] == 0
+    if paid:
+        assert receipt.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
+        assert receipt.client_finance_version == preview.client_finance_version
+        assert receipt.payroll_version == preview.payroll_version
+        terms_payroll, _ = query_case_staff_accounting(connection, _CASE_NO)
+        assert sum(item.expected_ntd for item in terms_payroll
+                   if item.direction == 'payable' and item.summary_included) == 13000
+        _finish_yesterdays_service_via_durable_worker(connection, monkeypatch)
+        items, _ = query_case_staff_accounting(connection, _CASE_NO)
+        payables = [item for item in items if item.direction=='payable' and item.summary_included]
+        assert sum(item.expected_ntd for item in payables) == 13000
+        assert sum(item.actual_ntd for item in payables) == paid
+        assert sum(item.remaining_ntd for item in payables) == 13000-paid
+        current_client = receipt_application(connection).query(_CASE_NO)
+        assert current_client['account_version'] == client_before_early_end['account_version']
+        assert [(item['obligation_identity'], item['amount_due_ntd']) for item in current_client['obligations']] == [
+            (item['obligation_identity'], item['amount_due_ntd']) for item in client_before_early_end['obligations']
+        ]
+        assert cash_snapshot(connection) == original_cash
+        return
+
+    assert receipt.accounting_freeze_reminder is None
     terms_payroll, _ = query_case_staff_accounting(connection, _CASE_NO)
     assert sum(item.expected_ntd for item in terms_payroll
                if item.direction == 'payable' and item.summary_included) == 5800, _early_end_diagnostic(connection)
@@ -330,463 +360,6 @@ def test_early_service_end_replaces_bank_candidates_and_receives_original_source
     assert all(row in after_cash[table] for table, rows in original_cash.items() for row in rows)
     assert after_cash['staff_payout_events'] == original_cash['staff_payout_events']
     assert after_cash['staff_payout_obligation_links'] == original_cash['staff_payout_obligation_links']
-
-
-@pytest.mark.parametrize('connection', (10,), indirect=True)
-@pytest.mark.parametrize(('deposit_paid', 'partial_first_paid', 'followup'), (
-    (False, 0, False), (True, 0, False), (True, 3000, False),
-    pytest.param(True, 3000, 'partial-refund', id='partially-refunded-then-corrected'),
-    pytest.param(True, 3000, 'reversed-refund', id='refund-reversed-then-corrected'),
-    pytest.param(True, 0, 'price-round-trip', id='raised-then-restored-unpaid-adjustment'),
-    pytest.param(True, 0, 'partially-paid-adjustment', id='raised-part-paid-then-restored'),
-    pytest.param(True, 3000, 'closed-refund', id='waived-refund-stays-closed'),
-    pytest.param(True, 3000, 'closed-then-reversed-refund', id='waived-refund-reversed-then-corrected'),
-    pytest.param(True, 3000, 'closed-reversed-cancelled-refund', id='waived-refund-cancelled-then-corrected'),
-    pytest.param(True, 3000, 'cancelled-then-rebuilt-refund', id='corrected-cancelled-refund-rebuilt'),
-))
-def test_early_end_creates_refund_only_for_formally_received_surplus(
-        connection, deposit_paid, partial_first_paid, followup, monkeypatch):
-    from decimal import Decimal
-    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
-    from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
-    from infrastructure.mysql.pricing_configuration_repository import MySqlPricingConfigurationRepository
-    from subsystems.client_finance.pricing_configuration import PricingConfigurationApplication
-
-    pricing = PricingConfigurationApplication(
-        MySqlPricingConfigurationRepository(connection), lambda: MySqlUnitOfWork(connection))
-    pricing_facts, _ = pricing.query_case(_CASE_NO)
-    no_subsidy = CasePricingTerms('一般市民', IdentityRule.CITIZEN, Decimal(0),
-                                  HourlyRates(300, 400), HourlyRates(300, 300))
-    pricing.apply_case(_CASE_NO, no_subsidy, pricing_facts.revision, None,
-                       'synthetic-accounting', '本案補助上限為零', 'pricing-no-subsidy')
-    assert query_case_subsidy_amount(connection, _CASE_NO).amount_ntd == 0
-
-    change_fee(connection, 1000, 'terms-before-shortening')
-    original = {item['payment_stage']: item for item in receipt_application(connection).query(_CASE_NO)['obligations']}
-    assert int(original['deposit']['amount_due_ntd']) == 17000
-    assert int(original['first']['amount_due_ntd']) == 16000
-    if deposit_paid:
-        target = original['deposit']['obligation_identity']
-        receive(connection, bank_source(connection, 17000, (target,)), (target,), 'original-deposit')
-    if partial_first_paid:
-        target = original['first']['obligation_identity']
-        receive(connection, bank_source(connection, partial_first_paid, (target,)), (target,),
-                'original-partial-first', partial=True)
-    with connection.cursor() as cursor:
-        cursor.execute("UPDATE orders SET status='服務中',actual_start_date='2026-10-01',"
-                       "service_start_time='09:00:00',service_end_time='17:00:00',service_end_day_offset=0 "
-                       "WHERE case_no=%s", (_CASE_NO,))
-        cursor.execute('SELECT a.id FROM case_staff_assignments a JOIN scheduling_aggregates s '
-                       'ON s.case_no=a.case_no AND s.effective_generation_id=a.generation_id '
-                       'WHERE a.case_no=%s', (_CASE_NO,))
-        assignment_id = cursor.fetchone()['id']
-    connection.commit()
-
-    workspace = build_accounting_workspace(connection)
-    cash = cash_snapshot(connection)
-    before = workspace.query(_CASE_NO)
-    assert not any(item.obligation_type == 'refund' for item in before.client_items)
-    assert sum(item.expected_ntd for item in before.staff_items
-               if item.direction == 'payable' and item.summary_included) == 25000
-    repository = MySqlOrderTermsRepository(connection)
-    facts = repository.load_for_query(_CASE_NO)
-    proposed = replace(facts.registry.order.terms, service_days=5)
-    days = tuple(date(2026, 10, 1) + timedelta(days=index) for index in range(5))
-    replacement = dict(replacement_service_dates=days, replacement_allocations=((assignment_id, 5),),
-                       replacement_assignment_dates=((assignment_id, days),), allow_started_service_change=True)
-    clock = FixedBusinessClock(datetime(2026, 10, 6, 12, tzinfo=TAIPEI_TIME_ZONE))
-    workflow = OrderTermsWorkflow(repository, lambda: MySqlUnitOfWork(connection), clock)
-    preview = workflow.preview(_CASE_NO, proposed, **replacement)
-    assert [item.direction_amount_ntd for item in preview.client_finance_impact.actions
-            if item.direction.value == 'refund_due'] == ([3000] if partial_first_paid else [])
-    readback = workspace.query(_CASE_NO)
-    assert readback.client_items == before.client_items
-    assert readback.staff_items == before.staff_items
-    request = OrderTermsApplyRequest(_CASE_NO, proposed, ExpectedVersion(preview.order_version),
-        ExpectedVersion(preview.scheduling_version), ExpectedVersion(preview.client_finance_version),
-        ExpectedVersion(preview.payroll_version), preview.fingerprint, IdempotencyKey('shorten-10-to-5'),
-        ActorContext('synthetic-accounting'), '確認實際服務五天', CorrelationId('shorten-10-to-5'), **replacement)
-
-    if partial_first_paid:
-        class FailingRepository(MySqlOrderTermsRepository):
-            def persist_payroll_impact(self, command):
-                super().persist_payroll_impact(command)
-                raise RuntimeError('synthetic rollback after planned refund')
-
-        failing = OrderTermsWorkflow(FailingRepository(connection), lambda: MySqlUnitOfWork(connection), clock)
-        with pytest.raises(RuntimeError, match='synthetic rollback after planned refund'):
-            failing.apply(request)
-        assert workspace.query(_CASE_NO).client_items == before.client_items
-        assert repository.load_for_query(_CASE_NO) == facts
-    receipt = workflow.apply(request)
-    assert workflow.apply(request) == receipt
-    assert cash_snapshot(connection) == cash
-    after = workspace.query(_CASE_NO)
-    refunds = [item for item in after.client_items if item.obligation_type == 'refund']
-    assert [(item.remaining_ntd, item.actual_ntd) for item in refunds] == ([(3000, 0)] if partial_first_paid else [])
-    assert sum(item.expected_ntd for item in after.staff_items
-               if item.direction == 'payable' and item.summary_included) == 13000
-    assert repository.load_for_query(_CASE_NO).registry.order.terms.service_days == 5
-    with connection.cursor() as cursor:
-        cursor.execute('SELECT actual_end_date,status FROM orders WHERE case_no=%s', (_CASE_NO,))
-        assert cursor.fetchone() == {'actual_end_date': days[-1], 'status': '服務中'}
-
-    # The Terms Apply already projects the refund once the final shift is past.
-    # The separately committed lifecycle transition must not issue another one.
-    refund_snapshot = tuple(
-        (item.identity, item.remaining_ntd, item.actual_ntd, item.due_date)
-        for item in refunds
-    )
-    assert [(str(item.due_date), item.remaining_ntd) for item in refunds] == (
-        [('2026-11-15', 3000)] if partial_first_paid else []
-    )
-    _finish_service_via_durable_worker(connection, monkeypatch, days[-1])
-    finalized = workspace.query(_CASE_NO)
-    assert tuple(
-        (item.identity, item.remaining_ntd, item.actual_ntd, item.due_date)
-        for item in finalized.client_items if item.obligation_type == 'refund'
-    ) == refund_snapshot
-    assert cash_snapshot(connection) == cash
-    correction_clock = datetime(2026, 11, 16, 12, tzinfo=TAIPEI_TIME_ZONE)
-    if followup in {'price-round-trip', 'partially-paid-adjustment'}:
-        def open_adjustments():
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    "SELECT obligation_identity,amount_due_ntd FROM client_obligations "
-                    "WHERE case_no=%s AND obligation_type='adjustment' AND direction='receivable_from_client' "
-                    "AND status='open' ORDER BY obligation_identity", (_CASE_NO,),
-                )
-                return tuple(cursor.fetchall())
-
-        assert open_adjustments() == ()
-        change_fee(connection, 3000, 'raise-completed-floor-fee', closed=True, now=correction_clock)
-        [adjustment] = open_adjustments()
-        assert adjustment['amount_due_ntd'] == 2000
-        paid = followup == 'partially-paid-adjustment'
-        if paid:
-            target = adjustment['obligation_identity']
-            receive(connection, bank_source(connection, 1000, (target,)), (target,),
-                    'original-partial-adjustment', partial=True)
-            assert open_adjustments() == ({'obligation_identity': target, 'amount_due_ntd': 1000},)
-        actual_cash = cash_snapshot(connection)
-        change_fee(connection, 1000, 'restore-completed-floor-fee', closed=True, now=correction_clock)
-        assert open_adjustments() == ()
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT status,amount_due_ntd FROM client_obligations WHERE obligation_identity=%s",
-                           (adjustment['obligation_identity'],))
-            assert cursor.fetchone() == {'status': 'settled' if paid else 'cancelled', 'amount_due_ntd': 0}
-        open_refunds = [item.remaining_ntd for item in workspace.query(_CASE_NO).client_items if item.obligation_type == 'refund']
-        assert open_refunds == ([1000] if paid else [])
-        assert cash_snapshot(connection) == actual_cash
-    elif followup == 'closed-refund':
-        from infrastructure.mysql.client_difference_repository import MySqlClientDifferenceRepository
-        from subsystems.client_finance.difference_resolution import ClientDifferenceApplication, ClientDifferenceCommand
-
-        differences = ClientDifferenceApplication(MySqlClientDifferenceRepository(connection), lambda: MySqlUnitOfWork(connection))
-        close = ClientDifferenceCommand(
-            _CASE_NO, refunds[0].identity, 'close_refund', None, '客戶確認不用再退款',
-            differences.query(_CASE_NO).version, 'close-general-refund', 'synthetic-accounting',
-        )
-        closed = differences.apply(close)
-        target = next(item for item in closed.items if item.identity == refunds[0].identity)
-        assert (target.status, target.remaining_ntd, target.actual_ntd) == ('已確認不用再退款', 0, 0)
-        change_fee(connection, 2500, 'correct-after-waived-general-refund', closed=True, now=correction_clock)
-        readback = [item for item in differences.query(_CASE_NO).items if item.kind == 'refund']
-        assert [(item.identity, item.status, item.remaining_ntd) for item in readback] == [
-            (target.identity, '已確認不用再退款', 0),
-        ]
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT COUNT(*) AS n FROM client_obligations WHERE case_no=%s "
-                "AND obligation_type='adjustment' AND direction='receivable_from_client' AND status='open'",
-                (_CASE_NO,),
-            )
-            assert cursor.fetchone()['n'] == 0
-        assert cash_snapshot(connection) == cash
-    elif followup == 'closed-then-reversed-refund':
-        _assert_waived_refund_survives_reversal_and_correction(
-            connection, workspace, refunds[0].identity)
-    elif followup == 'closed-reversed-cancelled-refund':
-        _assert_waived_refund_survives_cancellation_and_correction(
-            connection, workspace, refunds[0].identity)
-    elif followup == 'cancelled-then-rebuilt-refund':
-        _assert_cancelled_refund_rebuilt_after_later_correction(
-            connection, workspace, refunds[0].identity)
-    elif followup:
-        _assert_partial_refund_survives_later_terms_correction(
-            connection, workspace, refunds[0].identity, reverse=followup == 'reversed-refund',
-        )
-
-
-def _assert_waived_refund_survives_reversal_and_correction(connection, workspace, refund_identity):
-    """Waived principal stays waived when the paid part is reversed and corrected."""
-    from api.dependencies.client_refund_reversal import ClientRefundReversalApplication
-    from domains.client_finance.client_refund_reversal import ClientFinanceCorrectionType
-    from infrastructure.mysql.client_difference_repository import MySqlClientDifferenceRepository
-    from infrastructure.mysql.client_refund_reversal_repository import (
-        ClientRefundReversalMySqlUnitOfWork, MySqlClientRefundReversalRepository,
-    )
-    from subsystems.client_finance.client_refund_reversal_workflow import (
-        ClientRefundReversalApplyRequest, ClientRefundReversalSelection, ClientRefundReversalWorkflow,
-    )
-    from subsystems.client_finance.difference_resolution import ClientDifferenceApplication, ClientDifferenceCommand
-
-    repo = MySqlClientRefundReversalRepository(connection)
-    app = ClientRefundReversalApplication(repo, ClientRefundReversalWorkflow(
-        repo, lambda: ClientRefundReversalMySqlUnitOfWork(connection)))
-
-    def read_refunds():
-        return [item for item in workspace.query(_CASE_NO).client_items if item.obligation_type == 'refund']
-
-    bank_row = _sinopac_refund_bank_fact(connection, 1000)
-    selection = ClientRefundReversalSelection(
-        _CASE_NO, ClientFinanceCorrectionType.REFUND, bank_fact_identities=(str(bank_row),),
-        obligation_identities=(refund_identity,), allow_partial_refund_recovery=True)
-    correlation = CorrelationId('waived-partial-general-refund')
-    preview = app.preview(selection, correlation)
-    request = ClientRefundReversalApplyRequest(
-        selection, ExpectedVersion(preview.account_version), preview.fingerprint,
-        IdempotencyKey('waived-partial-general-refund'), ActorContext('synthetic-accounting'),
-        '核銷部分一般退款', correlation)
-    receipt = app.apply(request)
-    assert app.apply(request) == receipt
-    [partial] = read_refunds()
-    assert (partial.identity, partial.actual_ntd, partial.remaining_ntd) == (refund_identity, 1000, 2000)
-
-    differences = ClientDifferenceApplication(
-        MySqlClientDifferenceRepository(connection), lambda: MySqlUnitOfWork(connection))
-    close = ClientDifferenceCommand(
-        _CASE_NO, refund_identity, 'close_refund', None, '客戶確認餘下不用再退款',
-        differences.query(_CASE_NO).version, 'close-remaining-general-refund', 'synthetic-accounting')
-    closed = differences.apply(close)
-    target = next(item for item in closed.items if item.identity == refund_identity)
-    assert (target.status, target.expected_ntd, target.actual_ntd, target.remaining_ntd) == (
-        '已確認不用再退款', 3000, 1000, 0)
-
-    with connection.cursor() as cursor:
-        cursor.execute("SELECT id FROM client_ledger_entries WHERE case_no=%s AND entry_type='refund'", (_CASE_NO,))
-        original_id = cursor.fetchone()['id']
-    selection = ClientRefundReversalSelection(
-        _CASE_NO, ClientFinanceCorrectionType.REVERSAL,
-        reversal_target_identities=(str(original_id),), reversal_occurred_on='2026-11-16')
-    key = 'reverse-waived-general-refund'
-    correlation = CorrelationId(key)
-    preview = app.preview(selection, correlation)
-    assert tuple(entry.entry_type for entry in preview.candidate.entries) == ('refund_reversal',)
-    request = ClientRefundReversalApplyRequest(
-        selection, ExpectedVersion(preview.account_version), preview.fingerprint,
-        IdempotencyKey(key), ActorContext('synthetic-accounting'), '沖正原一般退款', correlation)
-    receipt = app.apply(request)
-    assert app.apply(request) == receipt
-    [reopened] = read_refunds()
-    assert (reopened.identity, reopened.actual_ntd, reopened.remaining_ntd) == (refund_identity, 0, 1000)
-    reversed_cash = cash_snapshot(connection)
-
-    change_fee(connection, 1500, 'correct-after-waived-refund-reversal', closed=True,
-               now=datetime(2026, 11, 16, 12, tzinfo=TAIPEI_TIME_ZONE))
-    [corrected] = read_refunds()
-    assert (corrected.identity, corrected.actual_ntd, corrected.remaining_ntd, str(corrected.due_date)) == (
-        refund_identity, 0, 500, '2026-11-15')
-    assert cash_snapshot(connection) == reversed_cash
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT o.amount_due_ntd,e.after_amount_ntd nominal FROM client_obligations o "
-            "JOIN client_obligation_events e ON e.id=o.current_event_id WHERE o.obligation_identity=%s",
-            (refund_identity,))
-        row = cursor.fetchone()
-        assert (int(row['nominal']), int(row['amount_due_ntd'])) == (2500, 500)
-        cursor.execute(
-            "SELECT COUNT(*) AS n FROM client_obligations WHERE case_no=%s "
-            "AND obligation_type='adjustment' AND direction='receivable_from_client' AND status='open'",
-            (_CASE_NO,))
-        assert cursor.fetchone()['n'] == 0
-
-
-def _assert_waived_refund_survives_cancellation_and_correction(connection, workspace, refund_identity):
-    """A waived row cancelled by a later reduction keeps its waived gap."""
-    from api.dependencies.client_refund_reversal import ClientRefundReversalApplication
-    from domains.client_finance.client_refund_reversal import ClientFinanceCorrectionType
-    from infrastructure.mysql.client_difference_repository import MySqlClientDifferenceRepository
-    from infrastructure.mysql.client_refund_reversal_repository import (
-        ClientRefundReversalMySqlUnitOfWork, MySqlClientRefundReversalRepository,
-    )
-    from subsystems.client_finance.client_refund_reversal_workflow import (
-        ClientRefundReversalApplyRequest, ClientRefundReversalSelection, ClientRefundReversalWorkflow,
-    )
-    from subsystems.client_finance.difference_resolution import ClientDifferenceApplication, ClientDifferenceCommand
-
-    repo = MySqlClientRefundReversalRepository(connection)
-    app = ClientRefundReversalApplication(repo, ClientRefundReversalWorkflow(
-        repo, lambda: ClientRefundReversalMySqlUnitOfWork(connection)))
-
-    def read_refunds():
-        return [item for item in workspace.query(_CASE_NO).client_items if item.obligation_type == 'refund']
-
-    def refund_row():
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT o.status,o.amount_due_ntd,e.after_amount_ntd nominal FROM client_obligations o "
-                "JOIN client_obligation_events e ON e.id=o.current_event_id WHERE o.obligation_identity=%s",
-                (refund_identity,))
-            return cursor.fetchone()
-
-    bank_row = _sinopac_refund_bank_fact(connection, 1000)
-    selection = ClientRefundReversalSelection(
-        _CASE_NO, ClientFinanceCorrectionType.REFUND, bank_fact_identities=(str(bank_row),),
-        obligation_identities=(refund_identity,), allow_partial_refund_recovery=True)
-    correlation = CorrelationId('waived-cancel-partial-refund')
-    preview = app.preview(selection, correlation)
-    request = ClientRefundReversalApplyRequest(
-        selection, ExpectedVersion(preview.account_version), preview.fingerprint,
-        IdempotencyKey('waived-cancel-partial-refund'), ActorContext('synthetic-accounting'),
-        '核銷部分一般退款', correlation)
-    assert app.apply(request) == app.apply(request)
-
-    differences = ClientDifferenceApplication(
-        MySqlClientDifferenceRepository(connection), lambda: MySqlUnitOfWork(connection))
-    close = ClientDifferenceCommand(
-        _CASE_NO, refund_identity, 'close_refund', None, '客戶確認餘下不用再退款',
-        differences.query(_CASE_NO).version, 'close-remaining-cancel-refund', 'synthetic-accounting')
-    differences.apply(close)
-
-    with connection.cursor() as cursor:
-        cursor.execute("SELECT id FROM client_ledger_entries WHERE case_no=%s AND entry_type='refund'", (_CASE_NO,))
-        original_id = cursor.fetchone()['id']
-    selection = ClientRefundReversalSelection(
-        _CASE_NO, ClientFinanceCorrectionType.REVERSAL,
-        reversal_target_identities=(str(original_id),), reversal_occurred_on='2026-11-16')
-    correlation = CorrelationId('reverse-waived-cancel-refund')
-    preview = app.preview(selection, correlation)
-    request = ClientRefundReversalApplyRequest(
-        selection, ExpectedVersion(preview.account_version), preview.fingerprint,
-        IdempotencyKey('reverse-waived-cancel-refund'), ActorContext('synthetic-accounting'),
-        '沖正原一般退款', correlation)
-    assert app.apply(request) == app.apply(request)
-    [reopened] = read_refunds()
-    assert (reopened.actual_ntd, reopened.remaining_ntd) == (0, 1000)
-    reversed_cash = cash_snapshot(connection)
-    correction_clock = datetime(2026, 11, 16, 12, tzinfo=TAIPEI_TIME_ZONE)
-
-    change_fee(connection, 2500, 'cancel-waived-refund-by-correction', closed=True, now=correction_clock)
-    assert read_refunds() == []
-    row = refund_row()
-    assert (row['status'], int(row['nominal']), int(row['amount_due_ntd'])) == ('cancelled', 2000, 0)
-    assert cash_snapshot(connection) == reversed_cash
-
-    change_fee(connection, 2000, 'raise-after-waived-refund-cancelled', closed=True, now=correction_clock)
-    assert read_refunds() == []
-    row = refund_row()
-    assert (row['status'], int(row['nominal']), int(row['amount_due_ntd'])) == ('cancelled', 2000, 0)
-    assert cash_snapshot(connection) == reversed_cash
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT COUNT(*) AS n FROM client_obligations WHERE case_no=%s "
-            "AND obligation_type='adjustment' AND direction='receivable_from_client' AND status='open'",
-            (_CASE_NO,))
-        assert cursor.fetchone()['n'] == 0
-
-
-def _assert_cancelled_refund_rebuilt_after_later_correction(connection, workspace, refund_identity):
-    """A pure correction cancellation has no waived gap and can be rebuilt."""
-    def read_refunds():
-        return [item for item in workspace.query(_CASE_NO).client_items if item.obligation_type == 'refund']
-
-    original_cash = cash_snapshot(connection)
-    correction_clock = datetime(2026, 11, 16, 12, tzinfo=TAIPEI_TIME_ZONE)
-    change_fee(connection, 4000, 'cancel-refund-by-correction', closed=True, now=correction_clock)
-    assert read_refunds() == []
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT o.status,o.amount_due_ntd,e.after_amount_ntd nominal FROM client_obligations o "
-            "JOIN client_obligation_events e ON e.id=o.current_event_id WHERE o.obligation_identity=%s",
-            (refund_identity,))
-        row = cursor.fetchone()
-        assert (row['status'], int(row['nominal']), int(row['amount_due_ntd'])) == ('cancelled', 0, 0)
-
-    change_fee(connection, 2000, 'rebuild-refund-after-cancellation', closed=True, now=correction_clock)
-    rebuilt = read_refunds()
-    assert sum(item.remaining_ntd for item in rebuilt) == 2000
-    assert sum(item.actual_ntd for item in rebuilt) == 0
-    assert all(str(item.due_date) == '2026-11-15' for item in rebuilt)
-    assert cash_snapshot(connection) == original_cash
-
-
-def _assert_partial_refund_survives_later_terms_correction(connection, workspace, refund_identity, *, reverse=False):
-    """A paid refund stays paid when a later correction changes the total."""
-    from api.dependencies.client_refund_reversal import ClientRefundReversalApplication
-    from domains.client_finance.client_refund_reversal import ClientFinanceCorrectionType
-    from infrastructure.mysql.client_refund_reversal_repository import (
-        ClientRefundReversalMySqlUnitOfWork, MySqlClientRefundReversalRepository,
-    )
-    from subsystems.client_finance.client_refund_reversal_workflow import (
-        ClientRefundReversalApplyRequest, ClientRefundReversalSelection, ClientRefundReversalWorkflow,
-    )
-
-    repo = MySqlClientRefundReversalRepository(connection)
-    app = ClientRefundReversalApplication(repo, ClientRefundReversalWorkflow(
-        repo, lambda: ClientRefundReversalMySqlUnitOfWork(connection)))
-    bank_row = _sinopac_refund_bank_fact(connection, 1000)
-    selection = ClientRefundReversalSelection(
-        _CASE_NO, ClientFinanceCorrectionType.REFUND, bank_fact_identities=(str(bank_row),),
-        obligation_identities=(refund_identity,), allow_partial_refund_recovery=True)
-    correlation = CorrelationId('partial-general-refund')
-    preview = app.preview(selection, correlation)
-    request = ClientRefundReversalApplyRequest(
-        selection, ExpectedVersion(preview.account_version), preview.fingerprint,
-        IdempotencyKey('partial-general-refund'), ActorContext('synthetic-accounting'),
-        '核銷部分一般退款', correlation)
-    receipt = app.apply(request)
-    assert app.apply(request) == receipt
-
-    def read_refunds():
-        return [item for item in workspace.query(_CASE_NO).client_items if item.obligation_type == 'refund']
-
-    [partial] = read_refunds()
-    assert (partial.identity, partial.actual_ntd, partial.remaining_ntd) == (refund_identity, 1000, 2000)
-    if reverse:
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT id FROM client_ledger_entries WHERE case_no=%s AND entry_type='refund'", (_CASE_NO,))
-            original_id = cursor.fetchone()['id']
-        selection = ClientRefundReversalSelection(
-            _CASE_NO, ClientFinanceCorrectionType.REVERSAL,
-            reversal_target_identities=(str(original_id),), reversal_occurred_on='2026-11-16',
-        )
-        key = 'reverse-general-refund'
-        correlation = CorrelationId(key)
-        preview = app.preview(selection, correlation)
-        assert tuple(entry.entry_type for entry in preview.candidate.entries) == ('refund_reversal',)
-        request = ClientRefundReversalApplyRequest(
-            selection, ExpectedVersion(preview.account_version), preview.fingerprint,
-            IdempotencyKey(key), ActorContext('synthetic-accounting'), '沖正原一般退款', correlation,
-        )
-        receipt = app.apply(request)
-        assert app.apply(request) == receipt
-        [reopened] = read_refunds()
-        assert (reopened.identity, reopened.actual_ntd, reopened.remaining_ntd) == (refund_identity, 0, 3000)
-        reversed_cash = cash_snapshot(connection)
-        change_fee(connection, 2500, 'correct-after-general-refund-reversal', closed=True,
-                   now=datetime(2026, 11, 16, 12, tzinfo=TAIPEI_TIME_ZONE))
-        [corrected] = read_refunds()
-        assert (corrected.identity, corrected.actual_ntd, corrected.remaining_ntd, str(corrected.due_date)) == (
-            refund_identity, 0, 1500, '2026-11-15',
-        )
-        assert cash_snapshot(connection) == reversed_cash
-        return
-    original_cash = cash_snapshot(connection)
-    correction_clock = datetime(2026, 11, 16, 12, tzinfo=TAIPEI_TIME_ZONE)
-    change_fee(connection, 2500, 'correct-floor-increase-after-partial-refund', closed=True, now=correction_clock)
-    [reduced] = read_refunds()
-    assert (reduced.identity, reduced.actual_ntd, reduced.remaining_ntd, str(reduced.due_date)) == (
-        refund_identity, 1000, 500, '2026-11-15')
-    assert cash_snapshot(connection) == original_cash
-
-    change_fee(connection, 500, 'correct-floor-decrease-after-partial-refund', closed=True, now=correction_clock)
-    revised = read_refunds()
-    assert sum(item.actual_ntd for item in revised) == 1000
-    assert sum(item.remaining_ntd for item in revised) == 2500
-    assert all(str(item.due_date) == '2026-11-15' for item in revised)
-    assert next(item for item in revised if item.identity == refund_identity).actual_ntd == 1000
-    assert cash_snapshot(connection) == original_cash
 
 
 @pytest.mark.parametrize('connection', (10,), indirect=True)
@@ -837,17 +410,22 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_blocks_befo
     [(True, False), (True, True), (False, False)],
     ids=('deposit-reconciled', 'split-before-completion', 'bank-import-only'),
 )
-def test_early_end_creates_refund_only_for_formally_received_surplus_split_scheme1_keeps_staff_installments(
+def test_early_end_creates_refund_only_for_formally_received_surplus_split_scheme1(
         connection, monkeypatch, deposit_reconciled, confirm_before_completion):
-    """Keep original staff installments while handling confirmed client cash separately.
+    """Early completion x scheme-1 partial subsidy with deposit-only receipts.
 
-    At 300 per hour for six eight-hour days, the total is 14,400, with
-    7,200 subsidized at four hours per day and 7,200 self-pay. The settled
-    deposit exceeds self-pay, so preserving the staff split still leaves a 4,800 client refund.
+    Standard untouched cases (bank-import-only) recalculate both Client Finance
+    and Payroll (26,400 -> 14,400) while leaving subsidy scheme unset.
+    Once the deposit (12,000) is reconciled, early completion saves the new
+    6-day schedule, freezes both Client Finance and Payroll at their original
+    26,400 amounts/due dates with ACCOUNTING_FREEZE_REMINDER, and manual scheme-1
+    selection saves without auto-splitting or creating an auto-refund in both
+    confirmation orders.
     """
     from decimal import Decimal
     from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
     from infrastructure.mysql.pricing_configuration_repository import MySqlPricingConfigurationRepository
+    from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
     from subsystems.client_finance.pricing_configuration import PricingConfigurationApplication
 
     pricing = PricingConfigurationApplication(
@@ -868,8 +446,26 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     cash_before = cash_snapshot(connection)
     initial = build_accounting_workspace(connection).query(_CASE_NO)
     assert initial.subsidy_plan.selected_scheme is None
+    assert initial.scheme == 'unknown'
+    assert initial.scheme_pending_reason is None
+    initial_stages = [
+        (item.identity, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.due_date)
+        for item in initial.client_items if item.payment_stage in {'deposit', 'first', 'second'}
+    ]
+    initial_staff = [
+        (item.identity, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.due_date)
+        for item in initial.staff_items if item.direction == 'payable' and item.summary_included
+    ]
+    assert sum(item[1] for item in initial_stages) == 26400
+    assert sum(item[1] for item in initial_staff) == 26400
 
     with connection.cursor() as cursor:
+        cursor.execute('SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments '
+                       'WHERE obligation_identity=%s ORDER BY funding_kind', (initial_staff[0][0],))
+        initial_installments = tuple(
+            (row['funding_kind'], int(row['amount_ntd']), row['due_date']) for row in cursor.fetchall()
+        )
+        assert {(kind, amount) for kind, amount, _ in initial_installments} == {('client', 26400), ('subsidy', 0)}
         cursor.execute("UPDATE orders SET status='服務中',actual_start_date='2026-10-01',"
                        "service_start_time='09:00:00',service_end_time='17:00:00',service_end_day_offset=0 "
                        "WHERE case_no=%s", (_CASE_NO,))
@@ -889,6 +485,12 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     workflow = OrderTermsWorkflow(repository, lambda: MySqlUnitOfWork(connection),
         FixedBusinessClock(datetime(2026, 10, 7, 12, tzinfo=TAIPEI_TIME_ZONE)))
     preview = workflow.preview(_CASE_NO, proposed, **replacement)
+    if deposit_reconciled:
+        assert preview.client_finance_impact is None
+        assert preview.payroll_impact is None
+        assert preview.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
+    else:
+        assert preview.accounting_freeze_reminder is None
     request = OrderTermsApplyRequest(_CASE_NO, proposed, ExpectedVersion(preview.order_version),
         ExpectedVersion(preview.scheduling_version), ExpectedVersion(preview.client_finance_version),
         ExpectedVersion(preview.payroll_version), preview.fingerprint, IdempotencyKey('split-shorten-11-to-6'),
@@ -896,98 +498,94 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     receipt = workflow.apply(request)
     assert workflow.apply(request) == receipt
     assert cash_snapshot(connection) == cash_before
+    assert repository.load_for_query(_CASE_NO).registry.order.terms.service_days == 6
 
     after = workspace.query(_CASE_NO)
     stages = [item for item in after.client_items if item.payment_stage in {'deposit', 'first', 'second'}]
-    assert sum(item.expected_ntd for item in stages) == 14400
+    staff_payables = [item for item in after.staff_items if item.direction == 'payable' and item.summary_included]
     assert after.subsidy_ntd == 7200
-    salary_total = sum(item.expected_ntd for item in after.staff_items
-                       if item.direction == 'payable' and item.summary_included)
-    assert 0 < after.subsidy_ntd < salary_total == 14400
-    assert not any(item.obligation_type == 'subsidy_return' for item in after.client_items)
+    assert not any(item.obligation_type in {'refund', 'subsidy_return'} for item in after.client_items)
     with connection.cursor() as cursor:
         cursor.execute('SELECT status,actual_end_date FROM orders WHERE case_no=%s', (_CASE_NO,))
         assert cursor.fetchone() == {'status': '服務中', 'actual_end_date': date(2026, 10, 6)}
+
+    if not deposit_reconciled:
+        assert receipt.accounting_freeze_reminder is None
+        assert sum(item.expected_ntd for item in stages) == 14400
+        salary_total = sum(item.expected_ntd for item in staff_payables)
+        assert 0 < after.subsidy_ntd < salary_total == 14400
+        _finish_service_via_durable_worker(connection, monkeypatch, date(2026, 10, 6))
+        completed_unpaid = workspace.query(_CASE_NO)
+        assert completed_unpaid.subsidy_plan.selected_scheme is None
+        assert completed_unpaid.scheme == 'unknown'
+        assert completed_unpaid.scheme_pending_reason is None
+        assert completed_unpaid.reconciled_subsidy_evidence.customer_received == 0
+        assert completed_unpaid.subsidy_ntd == 7200
+        assert not completed_unpaid.subsidy_plan.events
+        assert not any(item.obligation_type in {'refund', 'subsidy_return'} for item in completed_unpaid.client_items)
+        assert cash_snapshot(connection) == cash_before
+        return
+
+    assert receipt.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
+    assert receipt.client_finance_version == preview.client_finance_version
+    assert receipt.payroll_version == preview.payroll_version
+    assert [(item.identity, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.due_date)
+            for item in stages] == initial_stages
+    assert [(item.identity, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.due_date)
+            for item in staff_payables] == initial_staff
 
     if not confirm_before_completion:
         _finish_service_via_durable_worker(connection, monkeypatch, date(2026, 10, 6))
 
     before_plan = workspace.query(_CASE_NO)
     assert before_plan.subsidy_plan.selected_scheme is None
+    assert before_plan.scheme == 'unknown'
+    assert before_plan.scheme_pending_reason is None
     assert not any(item.obligation_type in {'refund', 'subsidy_return'} for item in before_plan.client_items)
     assert cash_snapshot(connection) == cash_before
-    if not deposit_reconciled:
-        assert before_plan.reconciled_subsidy_evidence.customer_received == 0
-        assert before_plan.subsidy_ntd == 7200
-        assert not before_plan.subsidy_plan.events
-        with connection.cursor() as cursor:
-            cursor.execute('SELECT status,actual_end_date FROM orders WHERE case_no=%s', (_CASE_NO,))
-            assert cursor.fetchone() == {'status': '訂單完成', 'actual_end_date': date(2026, 10, 6)}
-        return
     plan_version = before_plan.subsidy_plan.version
     plan = workspace.preview_subsidy_plan(_CASE_NO, 'split', plan_version)
     assert workspace.query(_CASE_NO).client_items == before_plan.client_items
-    assert plan.confirmation_only is confirm_before_completion
-    assert not plan.payables
-    if confirm_before_completion:
-        assert plan.blocker is None
-    else:
-        assert plan.blocker == '客戶期款或實收款金額與分別入款安排不符，請由原帳務流程核對。'
-
-    staff_item = next(item for item in before_plan.staff_items if item.direction == 'payable' and item.summary_included)
-    with connection.cursor() as cursor:
-        cursor.execute('SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments '
-                       'WHERE obligation_identity=%s ORDER BY funding_kind', (staff_item.identity,))
-        original_installments = cursor.fetchall()
-    assert {(row['funding_kind'], int(row['amount_ntd'])) for row in original_installments} == {
-        ('client', 14400), ('subsidy', 0)}
-
+    assert plan.blocker is None, f'scheme-1 confirmation blocked: {plan.blocker}'
+    assert plan.confirmation_only is True
+    assert plan.payables == ()
+    assert plan.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
     applied = workspace.save_subsidy_plan(_CASE_NO, 'split', plan_version,
         'manual:split-deposit-only', 'synthetic-accounting', plan.fingerprint.value)
+    assert applied.plan.selected_scheme == 'split'
+    assert applied.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
     assert workspace.save_subsidy_plan(_CASE_NO, 'split', plan_version,
-        'manual:split-deposit-only', 'synthetic-accounting', plan.fingerprint.value) == applied
-    if confirm_before_completion:
-        _finish_service_via_durable_worker(connection, monkeypatch, date(2026, 10, 6))
-
-    confirmed = workspace.query(_CASE_NO)
-    assert confirmed.scheme == 'split'
-    assert confirmed.reconciled_subsidy_evidence.customer_received == 12000
-    def client_stages(view):
-        return [(item.identity, item.expected_ntd, item.actual_ntd, item.due_date, item.source_event_identity)
-                for item in view.client_items if item.payment_stage in {'deposit', 'first', 'second'}]
-
-    assert client_stages(confirmed) == client_stages(before_plan)
-    refund, = [item for item in confirmed.client_items if item.obligation_type == 'refund']
-    assert (refund.expected_ntd, refund.actual_ntd, refund.remaining_ntd, str(refund.due_date)) == (
-        4800, 0, 4800, '2026-11-15')
-    assert not any(item.obligation_type == 'subsidy_return' for item in confirmed.client_items)
+        'manual:split-deposit-only', 'synthetic-accounting', plan.fingerprint.value).plan == applied.plan
     assert cash_snapshot(connection) == cash_before
-    confirmed_staff = next(item for item in confirmed.staff_items if item.direction == 'payable' and item.summary_included)
-    assert confirmed_staff.expected_ntd == 14400
-    if not confirm_before_completion:
-        assert confirmed_staff.identity == staff_item.identity
+    if confirm_before_completion:
+        assert not any(item.obligation_type in {'refund', 'subsidy_return'}
+                       for item in workspace.query(_CASE_NO).client_items)
+        _finish_service_via_durable_worker(connection, monkeypatch, date(2026, 10, 6))
+        assert cash_snapshot(connection) == cash_before
     with connection.cursor() as cursor:
         cursor.execute('SELECT status,actual_end_date FROM orders WHERE case_no=%s', (_CASE_NO,))
         assert cursor.fetchone() == {'status': '訂單完成', 'actual_end_date': date(2026, 10, 6)}
-        cursor.execute('SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments '
-                       'WHERE obligation_identity=%s ORDER BY funding_kind', (confirmed_staff.identity,))
-        assert cursor.fetchall() == original_installments
 
-    supplement = CaseManualSupplementService(MySqlCaseManualSupplementRepository(connection))
-    with MySqlUnitOfWork(connection) as unit:
-        supplement.execute(_CASE_NO, 'sinopac', 'client_refund', refund.identity, 4800,
-            '2026-11-15', '合成原出款', 'split-deposit-general-refund', 'synthetic-accounting')
-        unit.commit()
-
-    settled = workspace.query(_CASE_NO)
-    refund, = [item for item in settled.client_items if item.obligation_type == 'refund']
-    assert (refund.actual_ntd, refund.remaining_ntd) == (4800, 0)
-    after_cash = cash_snapshot(connection)
-    assert all(row in after_cash[table] for table, rows in cash_before.items() for row in rows)
+    confirmed = workspace.query(_CASE_NO)
+    assert confirmed.scheme == 'split'
+    assert confirmed.subsidy_plan.selected_scheme == 'split'
+    assert [(item.identity, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.due_date)
+            for item in confirmed.client_items if item.payment_stage in {'deposit', 'first', 'second'}] == initial_stages
+    assert not any(item.obligation_type in {'refund', 'subsidy_return'} for item in confirmed.client_items)
+    staff_item = next(item for item in confirmed.staff_items
+                      if item.direction == 'payable' and item.summary_included)
+    assert (staff_item.identity, staff_item.expected_ntd, staff_item.actual_ntd,
+            staff_item.remaining_ntd, staff_item.due_date) == initial_staff[0]
     with connection.cursor() as cursor:
+        cursor.execute('SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments '
+                       'WHERE obligation_identity=%s ORDER BY funding_kind', (staff_item.identity,))
+        assert tuple(
+            (row['funding_kind'], int(row['amount_ntd']), row['due_date']) for row in cursor.fetchall()
+        ) == initial_installments
         cursor.execute("SELECT COALESCE(SUM(amount_ntd),0) total FROM client_ledger_entries "
                        "WHERE case_no=%s AND entry_type='receipt'", (_CASE_NO,))
         assert int(cursor.fetchone()['total']) == 12000
+    assert cash_snapshot(connection) == cash_before
 
 
 @pytest.mark.parametrize('connection', (10,), indirect=True)

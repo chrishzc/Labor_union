@@ -139,7 +139,7 @@ function HistoricalPayableSync({ item, onSaved, recheckRequired, onRecheckRequir
       return;
     }
     try {
-      const accounting = await financeAccountingClient.query(item.case_no);
+      const accounting = await financeAccountingClient.query(item.case_no, undefined, 'no-store');
       setState({ kind: 'sync', messages: outcomes.map(outcome => historicalReadback(outcome, accounting)) });
     } catch {
       requireRecheck('尚未查回正式應付，請重新查核本案。');

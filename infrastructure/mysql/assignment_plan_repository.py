@@ -381,7 +381,17 @@ class MySqlAssignmentPlanRepository:
         adjusted_days = ()
         if not any(item.official_service_dates for item in plan.effective_assignments):
             _, adjusted_days = load_first_schedule_dates(cursor, plan.case_no, lock=lock)
-        return replace(facts, assignment_plan=plan, first_schedule_adjusted_days=adjusted_days)
+        accounting_frozen = False
+        if plan.effective_assignments:
+            from infrastructure.mysql.accounting_freeze import is_case_accounting_intervened
+
+            accounting_frozen = is_case_accounting_intervened(cursor, plan.case_no, lock=lock)
+        return replace(
+            facts,
+            assignment_plan=plan,
+            first_schedule_adjusted_days=adjusted_days,
+            accounting_frozen=accounting_frozen,
+        )
 
     def claim_command(
         self,
@@ -765,6 +775,12 @@ def _claim_state(request, fingerprint, row) -> CommandClaimState:
 
 
 def _stored_receipt(row) -> StoredAssignmentPlanReceipt:
+    from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
+
+    frozen = (
+        int(row["expected_client_finance_version"]) == int(row["resulting_client_finance_version"])
+        and int(row["expected_payroll_version"]) == int(row["resulting_payroll_version"])
+    )
     return StoredAssignmentPlanReceipt(
         PreviewFingerprint(str(row["command_fingerprint"])),
         AssignmentPlanReceipt(
@@ -787,12 +803,23 @@ def _stored_receipt(row) -> StoredAssignmentPlanReceipt:
             preview_fingerprint=PreviewFingerprint(
                 str(row["preview_fingerprint"])
             ),
+            accounting_freeze_reminder=ACCOUNTING_FREEZE_REMINDER if frozen else None,
         ),
     )
 
 
 def _receipt_values(key, stored, scheduling_result, context):
     receipt = stored.receipt
+    expected_client = (
+        context.expected_client_finance_version
+        if getattr(context, "expected_client_finance_version", None) is not None
+        else max(0, receipt.client_finance_version - 1)
+    )
+    expected_payroll = (
+        context.expected_payroll_version
+        if getattr(context, "expected_payroll_version", None) is not None
+        else max(0, receipt.payroll_version - 1)
+    )
     return (
         key.value,
         stored.command_fingerprint.value,
@@ -803,9 +830,9 @@ def _receipt_values(key, stored, scheduling_result, context):
         receipt.scheduling_version - 1,
         receipt.scheduling_version,
         receipt.scheduling_generation,
-        receipt.client_finance_version - 1,
+        expected_client,
         receipt.client_finance_version,
-        receipt.payroll_version - 1,
+        expected_payroll,
         receipt.payroll_version,
         scheduling_result.scheduling_receipt_id,
         _canonical_json(receipt.cancelled_assignment_ids),
@@ -831,7 +858,8 @@ def _canonical_json(value) -> str:
 _RECEIPT_SELECT_SQL = (
     "SELECT command_fingerprint,preview_fingerprint,case_no,"
     "resulting_order_version,resulting_scheduling_version,"
-    "resulting_generation_number,resulting_client_finance_version,"
+    "resulting_generation_number,expected_client_finance_version,"
+    "resulting_client_finance_version,expected_payroll_version,"
     "resulting_payroll_version,cancelled_assignment_ids,"
     "created_assignment_keys FROM assignment_plan_apply_receipts "
     "WHERE idempotency_key=%s"

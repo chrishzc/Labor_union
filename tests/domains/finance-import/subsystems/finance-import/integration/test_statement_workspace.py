@@ -1228,7 +1228,7 @@ def test_case_query_keeps_original_stage_amounts_and_dates_for_current_item():
 
 def _plan_workspace():
     from domains.finance_import.statement_archive import CaseSubsidyPlan,SubsidyPlanEvent
-    from subsystems.finance_import.accounting_workspace import AccountingWorkspace
+    from subsystems.finance_import.accounting_workspace import AccountingWorkspace, StoredSubsidyPlanCommand
     class PlanState:
         def __init__(self): self.events=[];self.commands={};self.commits=0;self.rollbacks=0
         def begin(self): pass
@@ -1237,8 +1237,10 @@ def _plan_workspace():
         def case_client(self,case): self.lock_arrangement_case(case);return 'Synthetic'
         def subsidy_plan(self,case): return CaseSubsidyPlan(case,len(self.events),tuple(self.events))
         def subsidy_plan_command(self,key): return self.commands.get(key)
-        def append_subsidy_plan(self,case,version,scheme,actor,key):
-            self.commands[key]=(case,version-1,scheme,actor)
+        def append_subsidy_plan(self,case,version,scheme,actor,key,*,preview=None):
+            self.commands[key]=StoredSubsidyPlanCommand(
+                (case,version-1,scheme,actor), preview.manual_adjustment_reminder if preview else None,
+            )
             self.events.append(SubsidyPlanEvent(version,scheme,actor,'2026-11-05T00:00:00+00:00'))
         def commit(self): self.commits+=1
         def rollback(self): self.rollbacks+=1
@@ -1303,6 +1305,7 @@ def test_full_subsidy_manual_plan_validates_preview_and_apply(monkeypatch, schem
     connection = SimpleNamespace(cursor=lambda: nullcontext(cursor))
     monkeypatch.setattr(accounting_workspace_repository, "build_accounting_workspace", lambda *a, **kw: workspace)
     monkeypatch.setattr(payroll_installments, "query_subsidy_completion_date", lambda *a, **kw: None)
+    monkeypatch.setattr(subsidy_confirmation_repository, "_subsidy_plan_freeze_state", lambda *a, **kw: False)
     workspace.subsidy_plan_preview = partial(subsidy_confirmation_repository.preview_manual_subsidy_plan, connection)
     workspace.subsidy_plan_apply = partial(subsidy_confirmation_repository.apply_manual_subsidy_plan, connection)
 
@@ -1337,7 +1340,7 @@ def test_manual_split_validates_each_staff_allocation_with_mock_db(monkeypatch, 
     from functools import partial
     from types import SimpleNamespace
 
-    from infrastructure.mysql import accounting_workspace_repository, client_difference_repository
+    from infrastructure.mysql import accounting_workspace_repository, client_difference_repository, subsidy_confirmation_repository
     from infrastructure.mysql.subsidy_confirmation_repository import apply_manual_subsidy_plan, preview_manual_subsidy_plan
     from subsystems.staff_payables.case_accounting_query import StaffAccountingItem
 
@@ -1399,6 +1402,7 @@ def test_manual_split_validates_each_staff_allocation_with_mock_db(monkeypatch, 
     monkeypatch.setattr(accounting_workspace_repository, "query_subsidy_payable_handoff",
                         lambda *a, **kw: SimpleNamespace(service_completed=True, staff_subsidy_reason=None))
     monkeypatch.setattr(client_difference_repository, "reconcile_refund_at_service_completion", lambda *a, **kw: None)
+    monkeypatch.setattr(subsidy_confirmation_repository, "_subsidy_plan_freeze_state", lambda *a, **kw: False)
     workspace.subsidy_plan_preview = partial(preview_manual_subsidy_plan, connection)
     workspace.subsidy_plan_apply = partial(apply_manual_subsidy_plan, connection)
 
@@ -1891,6 +1895,76 @@ def test_finance_case_list_ongoing_skips_historical_accounting_completed_and_pre
     assert seen_accounting == [("CASE-ONGOING",)]
     assert result.unknown_timeline_count == 0
     assert result.unresolved_accounting_count == 0
+
+
+def test_unset_subsidy_scheme_does_not_infer_from_receipts_and_frozen_plan_returns_reminder():
+    from domains.finance_import.statement_archive import (
+        CaseArrangement,
+        CaseSubsidyPlan,
+        ReconciledSubsidyEvidence,
+    )
+    from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
+    from shared_kernel.fingerprints import fingerprint_payload
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientCasePaymentTerms
+    from subsystems.finance_import.accounting_workspace import AccountingWorkspace, SubsidyPlanPreview
+    from subsystems.finance_import.case_list_accounting import resolve_case_collection
+
+    client_items = (
+        ClientAccountingItem("dep", "receivable", "訂金", "測試客戶", 12000, 12000, True, "1", "2026-09-25", True, payment_stage="deposit"),
+        ClientAccountingItem("first", "receivable", "一期", "測試客戶", 14400, 0, False, "1", "2026-10-01", False, payment_stage="first"),
+    )
+    resolved = resolve_case_collection(
+        client_items,
+        ClientCasePaymentTerms(),
+        has_client_cash=True,
+        staff_total=26400,
+        subsidy=12000,
+        gross_total=14400,
+        evidence=ReconciledSubsidyEvidence(receipts=(("client:1", 12000),)),
+        arrangement=CaseArrangement("115000337"),
+        plan=CaseSubsidyPlan("115000337"),
+    )
+    assert resolved.scheme == "unknown"
+    assert resolved.scheme_reason is None
+
+    saved_plans = []
+    applied_previews = []
+
+    class FakeState:
+        def begin(self): pass
+        def commit(self): pass
+        def rollback(self): pass
+        def case_client(self, _): return "測試客戶"
+        def lock_arrangement_case(self, _): pass
+        def arrangement(self, case_no, **_kwargs): return CaseArrangement(case_no)
+        def subsidy_plan(self, case_no, **_kwargs):
+            return CaseSubsidyPlan(case_no, len(saved_plans), tuple(saved_plans))
+        def subsidy_plan_command(self, _key): return None
+        def append_subsidy_plan(self, _case_no, version, scheme, actor, _key, *, preview=None):
+            from domains.finance_import.statement_archive import SubsidyPlanEvent
+            saved_plans.append(SubsidyPlanEvent(version, scheme, actor, "2026-10-07T00:00:00Z"))
+
+    fp = fingerprint_payload({"case": "115000337", "scheme": "split", "frozen": True})
+    frozen_preview = SubsidyPlanPreview(
+        "115000337", "split", 0, 12000, 26400, True, (), None, fp,
+        manual_adjustment_reminder=ACCOUNTING_FREEZE_REMINDER,
+    )
+    workspace = AccountingWorkspace(
+        FakeState(),
+        lambda *args, **kwargs: ((), ()),
+        lambda *args, **kwargs: ((), ()),
+        subsidy_plan_preview=lambda *_args, **_kwargs: frozen_preview,
+        subsidy_plan_apply=lambda preview, actor, key: applied_previews.append((preview, actor, key)),
+    )
+    preview = workspace.preview_subsidy_plan("115000337", "split", 0)
+    assert preview.confirmation_only is True
+    assert preview.payables == ()
+    assert preview.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
+
+    result = workspace.save_subsidy_plan("115000337", "split", 0, "manual:frozen-split", "tester", fp.value)
+    assert result.plan.selected_scheme == "split"
+    assert result.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
+    assert applied_previews == [(frozen_preview, "tester", "manual:frozen-split")]
 
 
 def test_finance_case_list_ongoing_prefilter_preserves_reopened_unknown_and_cursor(monkeypatch):

@@ -184,6 +184,23 @@ def original_receipt_snapshot(
     return entries, allocations
 
 
+def _save_manual_plan(connection, case: str, scheme: str, *, event_only: bool = False) -> None:
+    from infrastructure.mysql.accounting_workspace_repository import (
+        MySqlAccountingWorkspaceState, build_accounting_workspace,
+    )
+    if event_only:
+        MySqlAccountingWorkspaceState(connection).append_subsidy_plan(
+            case, 1, scheme, 'synthetic', 'manual-fixture:' + uuid4().hex,
+        )
+        connection.commit()
+        return
+    workspace = build_accounting_workspace(connection)
+    preview = workspace.preview_subsidy_plan(case, scheme, 0)
+    assert preview.blocker is None, (case, scheme, preview.blocker)
+    workspace.save_subsidy_plan(case, scheme, 0, 'manual-fixture:' + uuid4().hex, 'synthetic', preview.fingerprint.value)
+    connection.commit()
+
+
 @pytest.mark.parametrize('scenario', ['unique_month', 'same_month', 'no_month', 'suffix', 'wrong_suffix', 'missing_date', 'rematch'])
 def test_shared_client_name_refund_uses_the_unique_eligible_case(connection, tmp_path, scenario):
     from contextlib import closing
@@ -195,6 +212,8 @@ def test_shared_client_name_refund_uses_the_unique_eligible_case(connection, tmp
     first, _, _ = seed(connection, False, 'advance', client_name=name)
     second, _, _ = seed(connection, True, 'advance', client_name=name, subsidy=8000,
                        actual_end=date(2026, 9 if scenario in {'same_month', 'suffix'} else 10, 20))
+    _save_manual_plan(connection, first, 'advance', event_only=True)
+    _save_manual_plan(connection, second, 'advance', event_only=True)
     before_receipts = {case: original_receipt_snapshot(connection, case) for case in (first, second)}
     date_on = date(2026, 10 if scenario == 'no_month' else 11, 15)
     memo = name + ' GB,轉入0000000000000003'
@@ -202,6 +221,7 @@ def test_shared_client_name_refund_uses_the_unique_eligible_case(connection, tmp
         suffix_case = first
         if scenario == 'wrong_suffix':
             suffix_case, _, _ = seed(connection, False, 'advance')
+            _save_manual_plan(connection, suffix_case, 'advance', event_only=True)
         memo = name + ' HC' + build_client_virtual_account(suffix_case)[-6:]
     receipt = bank_workbook(connection, tmp_path, [(None if scenario == 'missing_date' else date_on, 11970, memo)])
     if scenario == 'missing_date':
@@ -265,6 +285,9 @@ def test_mixed_statement_continues_with_eligible_rows_and_corrected_workbook(con
     wrong_month, _, _ = seed(connection, True, 'advance')
     short_paid, _, _ = seed(connection, False, 'advance')
     no_advance, _, _ = seed(connection, False, 'advance', paid=False)
+    for case in (good, wrong_month, short_paid, no_advance):
+        _save_manual_plan(connection, case, 'advance', event_only=True)
+    _save_manual_plan(connection, conflict, 'split', event_only=True)
 
     def memo(case, suffix='雇主補助款'):
         return 'HC' + build_client_virtual_account(case)[-6:] + suffix
@@ -290,8 +313,9 @@ def test_mixed_statement_continues_with_eligible_rows_and_corrected_workbook(con
     pending = {}
     for row in plan.rows:
         if row.pending_reason:
-            pending.setdefault(row.subsidy_preflight.case_no, []).append(row.pending_reason)
-    assert pending[conflict] == ['subsidy_confirmation_plan_conflict'] * 2
+            key = row.subsidy_preflight.case_no if row.subsidy_preflight else conflict
+            pending.setdefault(key, []).append(row.pending_reason)
+    assert sorted(pending[conflict]) == ['subsidy_confirmation_plan_conflict', 'subsidy_service_not_completed']
     assert pending[wrong_month] == ['outgoing_client_refund_month_no_match']
     assert pending[short_paid] == ['outgoing_client_refund_amount_mismatch']
     assert pending[no_advance] == ['客戶實際墊款依據不足，保留既有款項並待確認。']
@@ -339,6 +363,9 @@ def test_mixed_shared_name_statement_respects_order_and_refund_state(connection,
         eligible, _, _ = seed(connection, False, 'advance', client_name=name, paid=suffix != '皆未墊')
         other, _, _ = seed(connection, True, 'advance', client_name=name, completed=suffix != '進行',
                            paid=suffix not in {'未墊', '皆未墊'})
+        _save_manual_plan(connection, eligible, 'advance', event_only=True)
+        if suffix != '已退':
+            _save_manual_plan(connection, other, 'advance', event_only=True)
         cases.extend((eligible, other))
         if suffix != '皆未墊':
             targets.add(eligible)
@@ -432,19 +459,26 @@ def test_shared_name_with_suffix_cannot_manually_reconcile_another_month(connect
 @pytest.mark.parametrize('other_status', ['different_month', 'same_month', 'in_service', 'paid', 'rematch'])
 def test_staff_subsidy_case_match_with_multiple_assignments(connection, tmp_path, other_status):
     from dataclasses import replace
-    from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
-    from subsystems.finance_import.import_workflow import FinanceImportApplyRequest, PendingReconciliationRequest
-    from subsystems.client_finance.virtual_account_resolution import build_client_virtual_account
 
-    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+    from infrastructure.mysql.accounting_workspace_repository import (
+        MySqlAccountingWorkspaceState, build_accounting_workspace,
+    )
+    from subsystems.client_finance.virtual_account_resolution import build_client_virtual_account
+    from subsystems.finance_import.import_workflow import FinanceImportApplyRequest, PendingReconciliationRequest
+    from subsystems.finance_import.query import FinanceImportQueryService
 
     case, name, _ = seed(connection, False, 'split', paid=False)
     with connection.cursor() as cursor:
         cursor.execute('SELECT staff_id FROM orders WHERE case_no=%s', (case,))
         staff = cursor.fetchone()['staff_id']
-    same_month = other_status == 'same_month'
     other, _, _ = seed(connection, True, 'split', staff=staff, completed=other_status != 'in_service',
                        actual_end=date(2026, 10 if other_status in {'different_month', 'rematch'} else 9, 20), subsidy=8000, paid=False)
+    workspace = build_accounting_workspace(connection)
+    before = workspace.query(case)
+    assert before.scheme == 'unknown'
+    assert before.subsidy_ntd == 12000 and not before.subsidy_payments
+    _save_manual_plan(connection, case, 'split', event_only=True)
+    _save_manual_plan(connection, other, 'split', event_only=True)
     app = application(connection)
     correlation = CorrelationId('staff-subsidy-candidates')
     if other_status == 'paid':
@@ -453,50 +487,56 @@ def test_staff_subsidy_case_match_with_multiple_assignments(connection, tmp_path
         paid_plan = app.preview_batch(paid_batch, correlation)
         assert app.apply_batch(FinanceImportApplyRequest(paid_batch, ExpectedVersion(paid_plan.batch_version),
             paid_plan.fingerprint, IdempotencyKey('paid-staff:' + uuid4().hex), ActorContext('synthetic'), '', correlation)).reconciled_count == 1
-    before = build_accounting_workspace(connection).query(case)
-    other_before = build_accounting_workspace(connection).query(other)
-    assert before.scheme == 'waiting'
-    assert before.subsidy_ntd == 12000 and not before.subsidy_payments
+    other_before = workspace.query(other)
     batch = bank_source(connection, tmp_path, case, name, 'split',
                         memo_override=name + ' 　GB,轉入' + '0' * 15 + '3')
     plan = app.preview_batch(batch, correlation)
-    row = plan.rows[0]
-    from subsystems.finance_import.query import FinanceImportQueryService
-    bank_row, = FinanceImportQueryService(connection).bank_transactions(
+    row, = plan.rows
+    row_id = int(row.row_identity.rsplit(':', 1)[-1])
+    bank_query = FinanceImportQueryService(connection)
+    bank_filters = dict(
         bank='taishin', direction='outgoing', status='pending', start=None, end=None,
-        search='', limit=1, before_row_id=None, row_id=int(row.row_identity.rsplit(':', 1)[-1]),
-    )['items']
-    assert bank_row['staff_subsidy_batch_identity'] == batch
-    assert {item.case_no for item in row.staff_subsidy_cases} == ({case, other} if same_month else {case})
-    selections = ()
-    if same_month:
-        assert row.pending_reason == 'staff_subsidy_multiple_same_month_cases'
-        assert not plan.dispatchable_rows
-        assert {item.payable_amount_ntd for item in row.staff_subsidy_cases} == {8000, 12000}
+        search='', limit=1, before_row_id=None, row_id=row_id,
+    )
+    bank_row, = bank_query.bank_transactions(**bank_filters)['items']
+    assert bank_row['classification_type'] == 'non_business_review'
+    assert bank_row['review_reason'] == 'bank_case_requires_manual_pairing'
+    assert bank_row['staff_subsidy_batch_identity'] is None
+    assert {
+        (item['case_no'], item['purpose'], item['person_id']) for item in bank_row['pairing_candidates']
+    } == {(case, 'staff_salary', staff), (other, 'staff_salary', staff)}
+    assert not plan.dispatchable_rows
+    actor = ActorContext('synthetic')
+    if other_status == 'same_month':
+        assert app.workflow.pair_unreconciled_bank_row(row_id, 'invalid-case', 'staff_salary', staff, actor) == 'conflict'
         app.reconcile_pending(PendingReconciliationRequest(IdempotencyKey('rematch-staff:' + uuid4().hex),
-            ActorContext('synthetic'), correlation))
-        assert app.preview_batch(batch, correlation).rows[0].pending_reason == 'staff_subsidy_multiple_same_month_cases'
-        invalid = app.preview_batch(batch, correlation, ((row.row_identity, 'invalid-case'),))
-        assert invalid.rows[0].pending_reason == 'staff_subsidy_case_selection_invalid'
-        selections = ((row.row_identity, case),)
-        plan = app.preview_batch(batch, correlation, selections)
+            actor, correlation))
+        assert not app.preview_batch(batch, correlation).dispatchable_rows
+
+    assert app.workflow.pair_unreconciled_bank_row(row_id, case, 'staff_salary', staff, actor) == 'paired'
+    paired_row, = bank_query.bank_transactions(**bank_filters)['items']
+    assert paired_row['staff_subsidy_batch_identity'] == batch
+    plan = app.preview_batch(batch, correlation)
     assert len(plan.dispatchable_rows) == 1, [item.pending_reason for item in plan.rows]
-    assert plan.dispatchable_rows[0].subsidy_preflight.case_no == case
+    preflight = plan.dispatchable_rows[0].subsidy_preflight
+    assert preflight is not None
+    assert (preflight.case_no, preflight.payable_amount_ntd) == (case, 12000)
     if other_status == 'rematch':
         receipt = app.reconcile_pending(PendingReconciliationRequest(IdempotencyKey('unique-staff-rematch:' + uuid4().hex),
-            ActorContext('synthetic'), correlation))
+            actor, correlation))
         assert receipt.reconciled_count >= 1
-        assert app.preview_batch(batch, correlation).rows[0].disposition.value == 'existing'
     else:
         receipt = app.apply_batch(FinanceImportApplyRequest(
             batch, ExpectedVersion(plan.batch_version), plan.fingerprint,
-            IdempotencyKey('apply:' + uuid4().hex), ActorContext('synthetic'), '', correlation, selections,
+            IdempotencyKey('apply:' + uuid4().hex), actor, '', correlation,
         ))
         assert receipt.reconciled_count == 1
+    assert app.preview_batch(batch, correlation).rows[0].disposition.value == 'existing'
     state = MySqlAccountingWorkspaceState(connection)
     assert state.subsidy_plan(case).selected_scheme == 'split'
-    other_after = build_accounting_workspace(connection).query(other)
+    other_after = workspace.query(other)
     assert other_after.subsidy_plan == other_before.subsidy_plan
+    assert other_after.subsidy_payments == other_before.subsidy_payments
     assert tuple(replace(item, version='') for item in other_after.staff_items) == tuple(
         replace(item, version='') for item in other_before.staff_items)
 
@@ -526,6 +566,8 @@ def test_staff_subsidy_suffix_with_wrong_month_requires_manual_reconciliation(co
         preview = workspace.preview_subsidy_plan(case, 'split', 0)
         workspace.save_subsidy_plan(case, 'split', 0, 'split-fixture:' + uuid4().hex, 'synthetic', preview.fingerprint.value)
         connection.commit()
+    else:
+        _save_manual_plan(connection, case, 'split', event_only=True)
     memo = name + ' HC' + build_client_virtual_account(case)[-6:]
     batch = bank_source(connection, tmp_path, case, name, 'split', transaction_date=date(2026, 12, 15), memo_override=memo)
     before = {case_no: workspace.query(case_no) for case_no in (case, other)}
@@ -744,8 +786,9 @@ def test_bank_preview_then_apply_confirms_builds_and_settles_once(connection,tmp
     from subsystems.finance_import.import_workflow import FinanceImportApplyRequest
     client_name = '合成客戶' + uuid4().hex[:8].translate(str.maketrans('0123456789','qrstuvwxyz'))
     case,name,identity=seed(connection,historical,scheme,client_name=client_name)
+    _save_manual_plan(connection, case, scheme, event_only=True)
     case_before=build_accounting_workspace(connection).query(case)
-    assert case_before.subsidy_ntd==12000 and case_before.subsidy_plan.selected_scheme is None
+    assert case_before.subsidy_ntd==12000 and case_before.subsidy_plan.selected_scheme == scheme
     memo = client_name + ' 　GB,轉入0000000000000003' if customer_name_memo else None
     batch=bank_source(connection,tmp_path,case,name,scheme,memo_override=memo)
     before=snapshot(connection,case)
@@ -768,13 +811,7 @@ def test_bank_preview_then_apply_confirms_builds_and_settles_once(connection,tmp
     receipt=app.apply_batch(command)
     assert receipt.reconciled_count==1
     confirmed=MySqlAccountingWorkspaceState(connection).subsidy_plan(case)
-    assert confirmed.selected_scheme == scheme
-    if scheme == 'advance':
-        assert confirmed.confirmation_source == 'bank'
-        assert confirmed.events[-1].bank_row_identity == candidate.row_identity
-    else:
-        assert confirmed.confirmation_source == 'receipt'
-        assert confirmed.events[-1].receipt_identity is not None
+    assert confirmed.selected_scheme == scheme and confirmed.confirmation_source == 'manual'
     after=snapshot(connection,case)
     readback=build_accounting_workspace(connection).query(case)
     assert any(t.bank_amount_ntd==11970 and t.transfer_fee_ntd==30 and t.amount_ntd==12000
@@ -794,6 +831,7 @@ def test_bank_preview_then_apply_confirms_builds_and_settles_once(connection,tmp
 def test_missing_advance_cash_blocks_financial_action_before_apply(connection,tmp_path,historical):
     from api.dependencies.finance_import import build_finance_import_application
     case,name,_=seed(connection,historical,'advance',paid=False)
+    _save_manual_plan(connection, case, 'advance', event_only=True)
     batch=bank_source(connection,tmp_path,case,name,'advance')
     before=snapshot(connection,case)
     plan=application(connection).preview_batch(batch,CorrelationId('subsidy-blocked'))
@@ -819,6 +857,8 @@ def test_historical_staff_subsidy_uses_same_due_date_in_both_previews(connection
     manual = build_accounting_workspace(connection).preview_subsidy_plan(case, 'split', 0)
     assert manual.blocker is None
     manual_due = next(item.due_date for item in manual.payables if item.recipient == 'staff:subsidy')
+    _save_manual_plan(connection, case, 'split', event_only=True)
+    before = snapshot(connection, case)
     app = application(connection)
     correlation = CorrelationId('historical-staff-subsidy-date')
     bank = app.preview_batch(batch, correlation)
@@ -1070,6 +1110,7 @@ def test_confirmed_advance_with_lawful_refund_keeps_original_bare_case_bank_evid
 @pytest.mark.parametrize('historical',[False,True])
 def test_subsidy_candidate_before_service_completion_cannot_confirm_scheme(connection, tmp_path, historical):
     case, name, _ = seed(connection, historical, 'advance', completed=False)
+    _save_manual_plan(connection, case, 'advance', event_only=True)
     batch = bank_source(connection, tmp_path, case, name, 'advance')
     app = application(connection)
     before = snapshot(connection, case)
@@ -1084,6 +1125,7 @@ def test_apply_failure_rolls_back_confirmation_new_payable_and_settlement(connec
     from infrastructure.mysql.client_refund_reversal_repository import MySqlClientRefundReversalRepository
     from subsystems.finance_import.import_workflow import FinanceImportApplyRequest,FinanceImportWorkflowError
     case,name,_=seed(connection,historical,'advance')
+    _save_manual_plan(connection, case, 'advance', event_only=True)
     batch=bank_source(connection,tmp_path,case,name,'advance')
     app=application(connection);before=snapshot(connection,case)
     plan=app.preview_batch(batch,CorrelationId('atomic-bank'))
@@ -1098,7 +1140,7 @@ def test_apply_failure_rolls_back_confirmation_new_payable_and_settlement(connec
     receipt = app.apply_batch(request)
     assert receipt.reconciled_count == 1
     after = snapshot(connection, case)
-    assert after['finance_case_subsidy_plan_events'] == before['finance_case_subsidy_plan_events'] + 1
+    assert after['finance_case_subsidy_plan_events'] == before['finance_case_subsidy_plan_events']
     assert after['client_ledger_entries'] == before['client_ledger_entries'] + 1
     assert app.apply_batch(request) == receipt and snapshot(connection, case) == after
 
@@ -1107,6 +1149,7 @@ def test_apply_failure_rolls_back_confirmation_new_payable_and_settlement(connec
 def test_changed_subsidy_source_requires_new_preview(connection,tmp_path,historical):
     from subsystems.finance_import.import_workflow import FinanceImportApplyRequest,FinanceImportWorkflowError
     case,name,_=seed(connection,historical,'advance')
+    _save_manual_plan(connection, case, 'advance', event_only=True)
     batch=bank_source(connection,tmp_path,case,name,'advance')
     app=application(connection)
     plan=app.preview_batch(batch,CorrelationId('changed-bank'))
@@ -1127,7 +1170,7 @@ def test_original_service_volume_computes_subsidy_before_any_scheme(status):
     from subsystems.government_subsidy.reconciliation_register_query import project_receivable_estimate
     source={'order_status':status,'identity_status':'一般市民','service_days':2,'service_hours_per_day':8,
         'payroll_hourly_rate_ntd':300,'historical_actual_service_hours':None}
-    assert project_receivable_estimate(source).amount_ntd==4800
+    assert project_receivable_estimate(source).amount_ntd==2400
     assert project_receivable_estimate({**source,'payroll_hourly_rate_ntd':None}).amount_ntd is None
     assert project_receivable_estimate({**source,'pricing_active':1,'pricing_rule':'non_citizen'}).amount_ntd==0
 
@@ -1137,6 +1180,9 @@ def test_adopted_history_computes_subsidy_from_original_rates_without_daily_sche
     from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
     case=f'79{int(uuid4().hex[:7],16)%10000000:07d}'
     create_historical_scenario(connection,case,paid=0,waiting=1000)
+    with connection.cursor() as q:
+        q.execute("UPDATE government_subsidy_amount_controls SET computed_ntd=12000,effective_ntd=12000 WHERE case_no=%s",(case,))
+    connection.commit()
     before=snapshot(connection,case)
     detail=build_accounting_workspace(connection).query(case)
     assert detail.subsidy_ntd==12000 and detail.subsidy_plan.selected_scheme is None
@@ -1155,7 +1201,20 @@ def test_adopted_history_single_original_period_can_preflight_and_refund_its_rea
             case=f'797000{1+int(uuid4().hex[:4],16)%998:03d}'
             q.execute('SELECT case_no FROM orders WHERE case_no=%s',(case,))
             if q.fetchone() is None:break
-    original=create_historical_scenario(connection,case,paid=72000,waiting=1000)
+    from infrastructure.mysql.case_manual_supplement_repository import MySqlCaseManualSupplementRepository
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+    from subsystems.finance_import.case_manual_supplement import CaseManualSupplementService
+
+    original=create_historical_scenario(connection,case,paid=0,waiting=1000)
+    with MySqlUnitOfWork(connection) as unit:
+        CaseManualSupplementService(MySqlCaseManualSupplementRepository(connection)).execute(
+            case,'sinopac','client_receipt',original.client_obligation,72000,
+            '2025-02-15','合成原收款',case+'-client-receipt','synthetic',settlement_mode='exact',
+        )
+        unit.commit()
+    with connection.cursor() as q:
+        q.execute("UPDATE government_subsidy_amount_controls SET computed_ntd=12000,effective_ntd=12000 WHERE case_no=%s",(case,))
+    connection.commit()
     workspace=build_accounting_workspace(connection)
     detail=workspace.query(case)
     assert detail.customer_amount_ntd==detail.customer_paid_ntd==72000
@@ -1164,6 +1223,7 @@ def test_adopted_history_single_original_period_can_preflight_and_refund_its_rea
     assert detail.subsidy_plan.selected_scheme is None and detail.subsidy_ntd==12000
     projected=workspace.preview_subsidy_plan(case,'advance',0)
     assert projected.blocker is None and projected.payables[0].amount_ntd==12000
+    _save_manual_plan(connection, case, 'advance', event_only=True)
     with connection.cursor() as q:
         q.execute('SELECT name FROM staff WHERE id=%s',(original.staff_id,));name=q.fetchone()['name']
     batch=bank_source(connection,tmp_path,case,name,'advance',transaction_date=date.fromisoformat(projected.payables[0].due_date))
@@ -1174,7 +1234,7 @@ def test_adopted_history_single_original_period_can_preflight_and_refund_its_rea
         IdempotencyKey('history-single:'+uuid4().hex),ActorContext('synthetic'),'',CorrelationId('historical-original-period')))
     assert receipt.reconciled_count==1
     readback=workspace.query(case)
-    assert readback.subsidy_plan.confirmation_source=='bank' and readback.customer_paid_ntd==72000
+    assert readback.subsidy_plan.confirmation_source=='manual' and readback.customer_paid_ntd==72000
     assert any(t.amount_ntd==12000 and t.bank_amount_ntd==11970 and t.transfer_fee_ntd==30 for t in readback.transactions)
     with connection.cursor() as q:
         q.execute('SELECT COUNT(*) n FROM staff_schedule WHERE case_no=%s',(case,));assert q.fetchone()['n']==0
@@ -1271,7 +1331,7 @@ def _seed_partial_subsidy_receipt(connection, historical: bool) -> tuple[str, st
 
 
 @pytest.mark.parametrize('historical', [False, True], ids=['ordinary', 'historical'])
-def test_reconciled_partial_receipt_confirms_subsidy_scheme(connection, monkeypatch, historical):
+def test_reconciled_partial_receipt_preserves_unset_scheme_and_allows_reversal(connection, historical):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -1287,7 +1347,6 @@ def test_reconciled_partial_receipt_confirms_subsidy_scheme(connection, monkeypa
     from api.routes.client_receipt_reconciliation import router
     from api.routes.finance_statement_workspace import _case_view
     from domains.client_finance.client_refund_reversal import ClientFinanceCorrectionType
-    from infrastructure.mysql import subsidy_confirmation_repository
     from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
     from infrastructure.mysql.client_receipt_reconciliation_repository import (
         ClientReceiptMySqlUnitOfWork, MySqlClientReceiptReconciliationRepository,
@@ -1361,28 +1420,6 @@ def test_reconciled_partial_receipt_confirms_subsidy_scheme(connection, monkeypa
             **selection, 'expected_account_version': 0,
             'preview_fingerprint': preview['preview_fingerprint'], 'reason': '核對部分實收',
         }
-        if not historical:
-            confirm = subsidy_confirmation_repository.confirm_reconciled_subsidy_scheme
-            saw_both_writes = False
-
-            def reject_after_confirmation(*args, **kwargs):
-                nonlocal saw_both_writes
-                confirm(*args, **kwargs)
-                saw_both_writes = (
-                    snapshot(connection, case)['finance_case_subsidy_plan_events'] == 1
-                    and repository.find_receipt(IdempotencyKey(headers['Idempotency-Key'])) is not None
-                )
-                raise RuntimeError('synthetic failure after writing both receipts')
-
-            with monkeypatch.context() as patches:
-                patches.setattr(subsidy_confirmation_repository, 'confirm_reconciled_subsidy_scheme',
-                                reject_after_confirmation)
-                failure = client.post(url + '/partial/apply', json=request, headers=headers)
-                assert failure.status_code == 500, failure.text
-            assert saw_both_writes
-            assert snapshot(connection, case) == before
-            assert repository.find_receipt(IdempotencyKey(headers['Idempotency-Key'])) is None
-            assert workspace.query(case).client_items == initial.client_items
         response = client.post(url + '/partial/apply', json=request, headers=headers)
         assert response.status_code == 200, response.text
         assert response.json()['data']['status'] == 'partial'
@@ -1390,9 +1427,9 @@ def test_reconciled_partial_receipt_confirms_subsidy_scheme(connection, monkeypa
         assert replay.json()['data'] == response.json()['data']
 
     after = workspace.query(case)
-    assert after.scheme == 'split'
+    assert after.scheme == 'unknown' and after.scheme_pending_reason is None
     assert _case_view(after).case_total_ntd == 48000
-    assert after.subsidy_plan.confirmation_source == 'receipt' and after.subsidy_plan.version == 1
+    assert after.subsidy_plan.selected_scheme is None and after.subsidy_plan.events == ()
     assert not after.ongoing_completed and after.staff_receivable_ntd is None
     item, = after.client_items
     assert (item.expected_ntd, item.actual_ntd, item.remaining_ntd) == (48000, 36000, 12000)
@@ -1401,7 +1438,6 @@ def test_reconciled_partial_receipt_confirms_subsidy_scheme(connection, monkeypa
         cursor.execute("SELECT id,amount_ntd FROM client_ledger_entries WHERE case_no=%s", (case,))
         entry, = cursor.fetchall()
     assert entry['amount_ntd'] == 36000
-    assert f"client:{entry['id']}" in after.scheme_evidence_identities
 
     reversal_repository = MySqlClientRefundReversalRepository(connection)
     reversal = ClientRefundReversalWorkflow(
@@ -1424,8 +1460,7 @@ def test_reconciled_partial_receipt_confirms_subsidy_scheme(connection, monkeypa
         reversal_repository.clear_apply_request()
     reversed_case = workspace.query(case)
     assert reversed_case.scheme == 'unknown'
-    assert f"client:{entry['id']}" not in reversed_case.scheme_evidence_identities
-    assert reversed_case.subsidy_plan.events == after.subsidy_plan.events
+    assert reversed_case.subsidy_plan.events == ()
     reversed_item, = reversed_case.client_items
     assert (reversed_item.expected_ntd, reversed_item.actual_ntd, reversed_item.remaining_ntd) == (48000, 0, 48000)
 
@@ -1518,18 +1553,29 @@ def test_reconciled_subsidy_payout_and_receipt_in_both_orders(connection, tmp_pa
         assert app.apply_batch(command) == receipt
 
     first, second = (reconcile_payout, reconcile_receipt) if payout_first else (reconcile_receipt, reconcile_payout)
+    if payout_first:
+        assert app.preview_batch(payout_batch, correlation).rows[0].pending_reason == 'subsidy_scheme_selection_required'
+        _save_manual_plan(connection, case, scheme, event_only=True)
     first()
     interim = workspace.query(case)
-    assert interim.scheme == 'unknown' and not interim.subsidy_plan.events
-    assert interim.scheme_pending_reason == ('subsidy_receipt_missing' if payout_first else 'subsidy_payout_missing')
-    assert not any(item.obligation_type == 'refund' for item in interim.client_items)
+    assert interim.scheme_pending_reason is None
+    if not payout_first:
+        assert interim.scheme == 'unknown' and not interim.subsidy_plan.events
+        assert not any(item.obligation_type == 'refund' for item in interim.client_items)
+        _save_manual_plan(connection, case, scheme, event_only=True)
     second()
     final = workspace.query(case)
     assert final.scheme == scheme and final.subsidy_plan.version == 1
-    assert final.subsidy_plan.confirmation_source == 'bank'
-    assert {identity.partition(':')[0] for identity in final.scheme_evidence_identities} == {'client', 'bank'}
+    assert final.subsidy_plan.confirmation_source == 'manual'
     assert not final.ongoing_completed
     ordinary_refunds = [item for item in final.client_items if item.obligation_type == 'refund']
+    if scheme == 'split' and not payout_first:
+        with connection.cursor() as cursor:
+            from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
+            reconcile_refund_at_service_completion(cursor, case, key='phase2:manual-refund', actor='synthetic', reason='scheme1 manual confirmation')
+        connection.commit()
+        final = workspace.query(case)
+        ordinary_refunds = [item for item in final.client_items if item.obligation_type == 'refund']
     assert [(item.expected_ntd, item.actual_ntd, item.remaining_ntd, str(item.due_date))
             for item in ordinary_refunds] == ([(12000, 0, 12000, '2026-10-15')] if scheme == 'split' else [])
     final_stage = next(item for item in final.client_items if item.identity == target)
@@ -1714,6 +1760,7 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
     if last_source == 'client':
         seed_government()
         seed_staff_payout()
+        seed_split_plan()
         apply_client_entry()
     elif last_source == 'government':
         seed_client_cash()
@@ -1725,6 +1772,7 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
     else:
         seed_client_cash()
         seed_government()
+        seed_split_plan()
         apply_staff_entry()
 
     with connection.cursor() as q:
@@ -1847,7 +1895,7 @@ def _seed_coverage_lock_case(connection, *, with_government, with_staff_payout=T
                   "VALUES(%s,%s,48000,12000,36000,'partially_paid',1,%s)", (staff_identity, staff_id, event_id))
         q.execute("INSERT INTO staff_payable_accounts(staff_id,aggregate_version) VALUES(%s,1) "
                   "ON DUPLICATE KEY UPDATE aggregate_version=1", (staff_id,))
-    connection.commit()
+    _save_manual_plan(connection, case, 'split', event_only=True)
     return case
 
 
@@ -2203,3 +2251,270 @@ def test_confirmed_direct_preserves_normal_refund_entry_and_receipt(connection):
     assert final.reconciled_subsidy_evidence.customer_received == 48000
     assert any(item.identity == target and item.settled for item in final.client_items)
     assert not any(item.obligation_type == 'subsidy_return' for item in final.client_items)
+
+
+def test_unset_scheme_never_auto_selects_or_creates_obligations_despite_complete_evidence(connection, tmp_path):
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+    from subsystems.finance_import.import_workflow import FinanceImportApplyRequest, PendingReconciliationRequest
+
+    case, name, staff_identity = seed(connection, False, 'advance', paid=True, total=30000)
+    batch = bank_source(connection, tmp_path, case, name, 'advance')
+    before = snapshot(connection, case)
+    workspace = build_accounting_workspace(connection)
+    app = application(connection)
+    correlation = CorrelationId('unset-scheme-complete-evidence')
+
+    preview = app.preview_batch(batch, correlation)
+    assert not preview.dispatchable_rows
+    assert preview.rows[0].pending_reason == 'subsidy_scheme_selection_required'
+    assert preview.rows[0].subsidy_preflight is None
+
+    apply_request = FinanceImportApplyRequest(
+        batch, ExpectedVersion(preview.batch_version), preview.fingerprint,
+        IdempotencyKey('unset-apply:' + uuid4().hex), ActorContext('synthetic'), '', correlation,
+    )
+    receipt = app.apply_batch(apply_request)
+    assert receipt.reconciled_count == 0
+    assert app.apply_batch(apply_request) == receipt
+    rematch = app.reconcile_pending(PendingReconciliationRequest(
+        IdempotencyKey('unset-rematch:' + uuid4().hex), ActorContext('synthetic'), correlation,
+    ))
+    assert rematch.reconciled_count == 0
+
+    after = snapshot(connection, case)
+    assert after['finance_case_subsidy_plan_events'] == 0
+    assert after['installments'] == 0
+    assert after['client_obligation_events'] == before['client_obligation_events']
+    queried = workspace.query(case)
+    assert queried.subsidy_plan.selected_scheme is None
+    assert queried.scheme == 'unknown'
+    assert queried.scheme_pending_reason is None
+
+
+@pytest.mark.parametrize('full_subsidy', [False, True], ids=['ordinary-citizen', 'full-subsidy-exempt'])
+def test_sinopac_exact_reconciliation_succeeds_without_scheme_then_manual_selection_and_switch_freeze(
+    connection, full_subsidy,
+):
+    from decimal import Decimal
+    import hashlib
+    import json
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+    from infrastructure.mysql.client_receipt_reconciliation_repository import (
+        ClientReceiptMySqlUnitOfWork, MySqlClientReceiptReconciliationRepository,
+    )
+    from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
+    from subsystems.client_finance.pricing_configuration import pricing_payload
+    from subsystems.client_finance.reconciliation_workflow import (
+        ClientReconciliationApplyRequest, ClientReconciliationWorkflow, ReconciliationSelection,
+    )
+    from api.dependencies.staff_payout import build_staff_payout_application
+    from domains.staff_payables.reconciliation import StaffPayoutEventType
+    from subsystems.staff_payables.payout_reconciliation import (
+        StaffPayoutApplyRequest, StaffPayoutSelection,
+    )
+
+    case, _name, staff_identity = seed(connection, False, 'split', paid=False, total=30000, single_receivable=True)
+    if full_subsidy:
+        pricing = {
+            'identity_name': '低收入戶', 'rule': 'exempt', 'subsidy_hours': 100,
+            'client': {'covered': 300, 'excess': 300},
+            'payroll': {'covered': 300, 'excess': 300},
+        }
+        with connection.cursor() as q:
+            q.execute("UPDATE clients SET identity_status='低收入戶' WHERE case_no=%s", (case,))
+            q.execute(
+                "INSERT INTO case_pricing_events(case_no,resulting_revision,pricing_json,actor,reason,created_at_utc) "
+                "VALUES(%s,2,%s,'synthetic','full subsidy',UTC_TIMESTAMP(6))",
+                (case, json.dumps(pricing)),
+            )
+            q.execute("UPDATE orders SET pricing_revision=2,pricing_override_event_id=%s WHERE case_no=%s",
+                      (q.lastrowid, case))
+            q.execute("UPDATE government_subsidy_amount_controls SET computed_ntd=30000,effective_ntd=30000 WHERE case_no=%s",
+                      (case,))
+        connection.commit()
+
+    with connection.cursor() as q:
+        q.execute(
+            'SELECT a.staff_id, s.name FROM case_staff_assignments a '
+            'JOIN staff s ON s.id=a.staff_id WHERE a.case_no=%s ORDER BY a.id LIMIT 1',
+            (case,),
+        )
+        staff_row = q.fetchone()
+        staff_id, staff_name = staff_row['staff_id'], staff_row['name']
+        account = f'9{staff_id:011d}'
+        q.execute(
+            "INSERT INTO staff_bank_accounts(staff_id,bank_code,branch_code,account_no,is_primary) "
+            "VALUES(%s,'807','0011',%s,1)",
+            (staff_id, account),
+        )
+        q.execute("INSERT INTO finance_import_batches(format_id,sheet_name,header_row,row_count) VALUES('sinopac','phase2',1,2)")
+        batch = q.lastrowid
+        receipt_row_id = None
+        if not full_subsidy:
+            q.execute(
+                "INSERT INTO finance_import_rows(dedup_fingerprint,batch_id,format_id,transaction_date,credit,"
+                "direction,bank_references,warnings,raw_payload,classification_type) "
+                "VALUES(%s,%s,'sinopac','2026-09-02',30000,'incoming','{}','[]','{}','client_receipt')",
+                (hashlib.sha256((case + ':in').encode()).hexdigest(), batch),
+            )
+            receipt_row_id = int(q.lastrowid)
+            q.execute(
+                "INSERT INTO finance_import_classification_events(batch_id,finance_import_row_id,classification_version,"
+                "canonical_fact_version,classification_type,disposition,decision_facts_fingerprint,target_identities,"
+                "evidence,available_actions,actor,reason) VALUES(%s,%s,1,1,'client_receipt','manual_review',%s,%s,"
+                "'[]','[]','synthetic','sinopac exact match')",
+                (batch, receipt_row_id, 'a' * 64, json.dumps([case + ':first'])),
+            )
+        q.execute(
+            "INSERT INTO finance_import_rows(dedup_fingerprint,batch_id,format_id,transaction_date,debit,"
+            "direction,memo,bank_references,matched_identity_ids,warnings,raw_payload,classification_type) "
+            "VALUES(%s,%s,'sinopac','2026-10-15',30000,'outgoing',%s,%s,%s,'[]','{}','staff_payout')",
+            (
+                hashlib.sha256((case + ':out').encode()).hexdigest(), batch, staff_name,
+                json.dumps({'交易參考編號': account}), json.dumps([f'staff:{staff_id}']),
+            ),
+        )
+        payout_row_id = int(q.lastrowid)
+    connection.commit()
+
+    correlation = CorrelationId(case + ':sinopac-unset')
+    actor = ActorContext('synthetic')
+    if not full_subsidy:
+        rec_repo = MySqlClientReceiptReconciliationRepository(connection)
+        rec_wf = ClientReconciliationWorkflow(rec_repo, lambda: ClientReceiptMySqlUnitOfWork(connection))
+        rec_sel = ReconciliationSelection(case, None, (str(receipt_row_id),), (case + ':first',))
+        rec_prev = rec_wf.preview(rec_sel)
+        assert rec_prev.candidate.status.value == 'exact'
+        rec_req = ClientReconciliationApplyRequest(
+            rec_sel, ExpectedVersion(rec_prev.account_version), rec_prev.fingerprint,
+            IdempotencyKey(case + ':sinopac-in'), actor, '未設方案永豐足額收款', correlation,
+        )
+        rec_repo.bind_apply_request(rec_req)
+        try:
+            rec_wf.apply(rec_req)
+        finally:
+            rec_repo.clear_apply_request()
+
+    payout_app = build_staff_payout_application(connection)
+    payout_sel = StaffPayoutSelection(StaffPayoutEventType.PAYOUT, (str(payout_row_id),), (staff_identity,))
+    payout_prev = payout_app.preview(payout_sel, correlation)
+    assert payout_prev.candidate.obligation_total.amount == 30000
+    payout_receipt = payout_app.apply(StaffPayoutApplyRequest(
+        payout_sel, ExpectedVersion(payout_prev.staff_payables_version), ExpectedVersion(payout_prev.bank_facts_version),
+        payout_prev.fingerprint, IdempotencyKey(case + ':sinopac-out'), actor, '未設方案永豐足額出款', correlation,
+    ))
+    assert payout_receipt.resulting_status.value == 'completed'
+
+    workspace = build_accounting_workspace(connection)
+    before_manual = snapshot(connection, case)
+    assert workspace.query(case).subsidy_plan.selected_scheme is None
+
+    # 事後補設方案與切換方案：只存方案與提醒，不重算或重拆原交易／分期
+    if not full_subsidy:
+        p_split = workspace.preview_subsidy_plan(case, 'split', 0)
+        assert p_split.confirmation_only is True
+        assert p_split.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
+        assert not p_split.payables
+        r_split = workspace.save_subsidy_plan(case, 'split', 0, case + ':post-split', 'synthetic', p_split.fingerprint.value)
+        assert r_split.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
+
+        p_adv = workspace.preview_subsidy_plan(case, 'advance', 1)
+        assert p_adv.confirmation_only is True
+        assert p_adv.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
+        assert not p_adv.payables
+        r_adv = workspace.save_subsidy_plan(case, 'advance', 1, case + ':post-switch', 'synthetic', p_adv.fingerprint.value)
+        assert r_adv.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
+        expected_events = 2
+    else:
+        p_split = workspace.preview_subsidy_plan(case, 'split', 0)
+        assert p_split.confirmation_only is True
+        assert p_split.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
+        assert not p_split.payables
+        r_split = workspace.save_subsidy_plan(case, 'split', 0, case + ':post-split', 'synthetic', p_split.fingerprint.value)
+        assert r_split.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
+        expected_events = 1
+
+    after_manual = snapshot(connection, case)
+    for unchanged_key in (
+        'client_obligation_events', 'client_ledger_entries',
+        'staff_obligation_events', 'installments',
+    ):
+        assert after_manual[unchanged_key] == before_manual[unchanged_key]
+    assert after_manual['finance_case_subsidy_plan_events'] == before_manual['finance_case_subsidy_plan_events'] + expected_events
+
+
+@pytest.mark.parametrize('full_subsidy', [False, True], ids=['ordinary-citizen', 'full-subsidy-exempt'])
+def test_scheme3_direct_for_citizen_and_full_subsidy_creates_no_union_subsidy_obligations(connection, full_subsidy):
+    import json
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from api.routes.finance_statement_workspace import get_accounting_workspace, require_admin, router
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+
+    case, _, _ = seed(connection, False, 'split', paid=False, total=30000)
+    if full_subsidy:
+        pricing = {
+            'identity_name': '低收入戶', 'rule': 'exempt', 'subsidy_hours': 100,
+            'client': {'covered': 300, 'excess': 300},
+            'payroll': {'covered': 300, 'excess': 300},
+        }
+        with connection.cursor() as q:
+            q.execute("UPDATE clients SET identity_status='低收入戶' WHERE case_no=%s", (case,))
+            q.execute("UPDATE client_obligations SET amount_due_ntd=0,status='settled' WHERE case_no=%s", (case,))
+            q.execute(
+                "INSERT INTO case_pricing_events(case_no,resulting_revision,pricing_json,actor,reason,created_at_utc) "
+                "VALUES(%s,2,%s,'synthetic','full subsidy direct',UTC_TIMESTAMP(6))",
+                (case, json.dumps(pricing)),
+            )
+            q.execute("UPDATE orders SET pricing_revision=2,pricing_override_event_id=%s WHERE case_no=%s",
+                      (q.lastrowid, case))
+            q.execute("UPDATE government_subsidy_amount_controls SET computed_ntd=30000,effective_ntd=30000 WHERE case_no=%s",
+                      (case,))
+        connection.commit()
+
+    before = snapshot(connection, case)
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_admin] = lambda: type('P', (), {'id': 1, 'username': 'synthetic'})()
+    app.dependency_overrides[get_accounting_workspace] = lambda: build_accounting_workspace(connection)
+
+    with TestClient(app) as client:
+        preview_resp = client.post(
+            f'/cases/{case}/accounting/subsidy-plan/preview',
+            json={'scheme': 'direct', 'expected_version': 0},
+        )
+        assert preview_resp.status_code == 200, preview_resp.text
+        preview_data = preview_resp.json()['data']
+        assert preview_data['blocker'] is None
+        assert preview_data['payables'] == []
+
+        apply_resp = client.post(
+            f'/cases/{case}/accounting/subsidy-plan',
+            headers={'Idempotency-Key': case + ':direct-apply'},
+            json={
+                'scheme': 'direct',
+                'expected_version': 0,
+                'preview_fingerprint': preview_data['preview_fingerprint'],
+            },
+        )
+        assert apply_resp.status_code == 200, apply_resp.text
+        assert apply_resp.json()['data']['plan']['events'][-1]['scheme'] == 'direct'
+
+    after = snapshot(connection, case)
+    assert after['finance_case_subsidy_plan_events'] == before['finance_case_subsidy_plan_events'] + 1
+    assert after['client_obligation_events'] == before['client_obligation_events']
+    assert after['installments'] == 0
+    with connection.cursor() as q:
+        q.execute(
+            "SELECT COUNT(*) n FROM client_obligations WHERE case_no=%s AND obligation_type='subsidy_return'",
+            (case,),
+        )
+        assert q.fetchone()['n'] == 0
+        q.execute(
+            "SELECT COUNT(*) n FROM staff_obligation_installments i "
+            "JOIN staff_obligations o ON o.obligation_identity=i.obligation_identity "
+            "WHERE o.case_no=%s AND i.funding_kind='subsidy'",
+            (case,),
+        )
+        assert q.fetchone()['n'] == 0

@@ -402,8 +402,9 @@ def test_mysql_query_allows_missing_scheduling_finance_and_payroll_roots() -> No
 
 
 def test_date_without_formal_assignment_is_not_projected_as_service_started() -> None:
-    assert _service_started(date(2026, 9, 2), ()) is False
-    assert _service_started(date(2026, 9, 2), (object(),)) is True
+    assert _service_started(date(2026, 9, 2), (), OrderLifecycleStatus.IN_SERVICE) is False
+    assert _service_started(date(2026, 9, 2), (object(),), OrderLifecycleStatus.ESTABLISHED) is False
+    assert _service_started(date(2026, 9, 2), (object(),), OrderLifecycleStatus.IN_SERVICE) is True
 
 
 def test_actual_start_lifecycle_impact_cannot_bypass_auto_completion_owner() -> None:
@@ -1346,6 +1347,9 @@ def test_actual_start_syncs_client_and_payroll_in_same_uow_and_respects_22a_prot
                 return {"1": 1} if self._has_payroll else None
             return None
 
+        def fetchall(self):
+            return ()
+
     class FakeConnection:
         def __init__(self, has_payroll: bool):
             self._has_payroll = has_payroll
@@ -1392,3 +1396,65 @@ def test_actual_start_syncs_client_and_payroll_in_same_uow_and_respects_22a_prot
         request, holiday_preview, receipt, 100,
     )
     assert calls == []
+
+    # Shared intervention freeze also protects non-holiday intervened cases (manual overrides/splits/cash).
+    calls.clear()
+    monkeypatch.setattr(holiday_repricing, "load_frozen_holiday_amounts", lambda *a, **kw: None)
+    monkeypatch.setattr(holiday_repricing, "load_frozen_holiday_case_total", lambda *a, **kw: None)
+    from infrastructure.mysql import accounting_freeze
+    monkeypatch.setattr(accounting_freeze, "is_case_accounting_intervened", lambda *a, **kw: True)
+    repo_mod.MySqlOrderActualStartRepository(FakeConnection(True)).synchronize_accounting_after_actual_start(
+        request, preview, receipt, 101,
+    )
+    assert calls == []
+
+
+def test_actual_start_workflow_propagates_accounting_freeze_reminder_and_receipt_roundtrip() -> None:
+    from datetime import timedelta
+    from infrastructure.mysql.order_actual_start_repository import _receipt_from_payload, _require_exact_receipt_keys
+    from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
+    from shared_kernel.fingerprints import fingerprint_payload
+    from subsystems.orders.actual_start_workflow import _build_receipt, _preview_result
+
+    target = date(2026, 8, 3)
+    base_facts = SimpleNamespace(
+        order=SimpleNamespace(case_no="CASE-1", version=2),
+        scheduling=SimpleNamespace(aggregate_version=3, generation_number=2),
+        client_finance=SimpleNamespace(account_version=1),
+        payroll=SimpleNamespace(payroll_version=1),
+        lifecycle=SimpleNamespace(actual_start_date=date(2026, 8, 1)),
+        accounting_frozen=True,
+    )
+    preview_res = _preview_result(
+        base_facts,
+        SimpleNamespace(
+            actual_start_date=target,
+            actual_end_date=target + timedelta(days=5),
+            fingerprint=fingerprint_payload({"actual": 1}),
+        ),
+        SimpleNamespace(
+            case_no="CASE-1",
+            resulting_aggregate_version=4,
+            generation_number=3,
+            cancelled_assignment_ids=(),
+            assignments=(SimpleNamespace(candidate_key="a:1", service_dates=(target,), actual_hours=8.0),),
+        ),
+        SimpleNamespace(deposit_settled=True, all_formal_obligations_settled=False, fingerprint=fingerprint_payload({"cs": 1})),
+        SimpleNamespace(
+            after_status=OrderLifecycleStatus.IN_SERVICE,
+            service_data_lock_should_exist=True,
+            service_data_lock_was_present=False,
+            fingerprint=fingerprint_payload({"lc": 1}),
+        ),
+        ActualStartReconfirmationAction if False else SimpleNamespace(
+            action=ActualStartReconfirmationAction.NO_OP, settlement_identity=None, fingerprint=fingerprint_payload({"rc": 1}),
+        ),
+        (),
+    )
+    assert preview_res.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
+    receipt = _build_receipt(preview_res)
+    assert isinstance(receipt, OrderTermsReceipt)
+    assert receipt.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
+    payload = json.loads(json.dumps(_receipt_payload(receipt)))
+    _require_exact_receipt_keys(payload)
+    assert _receipt_from_payload(payload) == receipt

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from enum import Enum
 from typing import Callable, Protocol
@@ -21,6 +21,7 @@ from domains.scheduling.assignment_plan import (
 from domains.scheduling.commitment_execution import CommitmentExecutionMismatch
 from domains.scheduling.generation import SchedulingGenerationCandidate
 from domains.scheduling.service_date_adjustment import ServiceDay
+from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
 from shared_kernel.errors import ErrorCategory, TypedError
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.identities import (
@@ -76,6 +77,7 @@ class AssignmentPlanWorkflowFacts:
     payroll: PayrollTermsSourceFacts
     lifecycle: OrderLifecycleRootFacts
     first_schedule_adjusted_days: tuple[ServiceDay, ...] = ()
+    accounting_frozen: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +120,7 @@ class AssignmentPlanPreview:
     client_finance_version: int
     payroll_version: int
     fingerprint: PreviewFingerprint
+    accounting_freeze_reminder: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +134,7 @@ class AssignmentPlanReceipt:
     cancelled_assignment_ids: tuple[int, ...]
     created_assignment_keys: tuple[str, ...]
     preview_fingerprint: PreviewFingerprint
+    accounting_freeze_reminder: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +160,8 @@ class AssignmentPlanPersistenceContext:
     command_fingerprint: PreviewFingerprint
     expected_order_version: int
     waiting_lock_ids: tuple[int, ...]
+    expected_client_finance_version: int | None = None
+    expected_payroll_version: int | None = None
 
 
 class CommandClaimState(Enum):
@@ -289,10 +295,22 @@ class AssignmentPlanWorkflow:
         except ValueError as exception:
             raise _impact_workflow_error(correlation_id, exception) from exception
         _raise_if_impacts_blocked(correlation_id, client_finance, payroll, orders)
-        return _preview_result(facts.assignment_plan, candidate, client_finance, payroll, orders)
+        reminder = ACCOUNTING_FREEZE_REMINDER if facts.accounting_frozen else None
+        return _preview_result(facts.assignment_plan, candidate, client_finance, payroll, orders, accounting_freeze_reminder=reminder)
 
     def _persist(self, request: AssignmentPlanApplyRequest, preview: AssignmentPlanPreview, command_fingerprint: PreviewFingerprint, receipt: AssignmentPlanReceipt) -> None:
-        context = AssignmentPlanPersistenceContext(request.idempotency_key, request.actor, request.reason, request.correlation_id, preview.fingerprint, command_fingerprint, preview.order_version, preview.candidate.waiting_lock_ids)
+        context = AssignmentPlanPersistenceContext(
+            request.idempotency_key,
+            request.actor,
+            request.reason,
+            request.correlation_id,
+            preview.fingerprint,
+            command_fingerprint,
+            preview.order_version,
+            preview.candidate.waiting_lock_ids,
+            expected_client_finance_version=request.expected_client_finance_version.value,
+            expected_payroll_version=request.expected_payroll_version.value,
+        )
         scheduling_result = self._repository.replace_scheduling_generation(preview.candidate.scheduling, context)
         self._client_finance_port.persist_assignment_plan(preview.client_finance_impact, context, scheduling_result)
         self._payroll_port.persist_assignment_plan(preview.payroll_impact, context, scheduling_result)
@@ -300,17 +318,20 @@ class AssignmentPlanWorkflow:
         self._repository.save_receipt(request.idempotency_key, StoredAssignmentPlanReceipt(command_fingerprint, receipt), scheduling_result, context)
 
 
-def _preview_result(facts: AssignmentPlanFacts, candidate: AssignmentPlanCandidate, client_finance: VersionedImpactCandidate, payroll: VersionedImpactCandidate, orders: VersionedImpactCandidate) -> AssignmentPlanPreview:
-    return AssignmentPlanPreview(candidate, client_finance, payroll, orders, facts.order_version, facts.scheduling_version, facts.client_finance_version, facts.payroll_version, _combined_preview_fingerprint(candidate, client_finance, payroll, orders))
+def _preview_result(facts: AssignmentPlanFacts, candidate: AssignmentPlanCandidate, client_finance: VersionedImpactCandidate, payroll: VersionedImpactCandidate, orders: VersionedImpactCandidate, *, accounting_freeze_reminder: str | None = None) -> AssignmentPlanPreview:
+    return AssignmentPlanPreview(candidate, client_finance, payroll, orders, facts.order_version, facts.scheduling_version, facts.client_finance_version, facts.payroll_version, _combined_preview_fingerprint(candidate, client_finance, payroll, orders, accounting_freeze_reminder=accounting_freeze_reminder), accounting_freeze_reminder=accounting_freeze_reminder)
 
 
-def _combined_preview_fingerprint(candidate: AssignmentPlanCandidate, client_finance: VersionedImpactCandidate, payroll: VersionedImpactCandidate, orders: VersionedImpactCandidate) -> PreviewFingerprint:
-    return fingerprint_payload({"assignment_plan": candidate.fingerprint.value, "client_finance_impact": client_finance.fingerprint.value, "payroll_impact": payroll.fingerprint.value, "orders_impact": orders.fingerprint.value})
+def _combined_preview_fingerprint(candidate: AssignmentPlanCandidate, client_finance: VersionedImpactCandidate, payroll: VersionedImpactCandidate, orders: VersionedImpactCandidate, *, accounting_freeze_reminder: str | None = None) -> PreviewFingerprint:
+    payload: dict[str, object] = {"assignment_plan": candidate.fingerprint.value, "client_finance_impact": client_finance.fingerprint.value, "payroll_impact": payroll.fingerprint.value, "orders_impact": orders.fingerprint.value}
+    if accounting_freeze_reminder is not None:
+        payload["accounting_freeze_reminder"] = accounting_freeze_reminder
+    return fingerprint_payload(payload)
 
 
 def _build_receipt(preview: AssignmentPlanPreview) -> AssignmentPlanReceipt:
     scheduling = preview.candidate.scheduling
-    return AssignmentPlanReceipt(scheduling.case_no, preview.orders_impact.resulting_version, scheduling.generation_number, scheduling.resulting_aggregate_version, preview.client_finance_impact.resulting_version, preview.payroll_impact.resulting_version, scheduling.cancelled_assignment_ids, tuple(item.candidate_key for item in scheduling.assignments), preview.fingerprint)
+    return AssignmentPlanReceipt(scheduling.case_no, preview.orders_impact.resulting_version, scheduling.generation_number, scheduling.resulting_aggregate_version, preview.client_finance_impact.resulting_version, preview.payroll_impact.resulting_version, scheduling.cancelled_assignment_ids, tuple(item.candidate_key for item in scheduling.assignments), preview.fingerprint, accounting_freeze_reminder=preview.accounting_freeze_reminder)
 
 
 def _validate_locked_staff_set(request: AssignmentPlanApplyRequest, facts: AssignmentPlanFacts, preflight: tuple[int, ...]) -> None:

@@ -231,12 +231,14 @@ class SubsidyPlanPreviewView(_StrictModel):
     payables: list[SubsidyPlanPayableView]
     blocker: str | None
     preview_fingerprint: str
+    manual_adjustment_reminder: str | None = None
 
 
 class SubsidyPlanApplyView(_StrictModel):
     case_no: str
     applied_version: int = Field(gt=0)
     plan: CaseSubsidyPlanView
+    manual_adjustment_reminder: str | None = None
 
 
 class CollectionProgressView(_StrictModel):

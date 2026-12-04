@@ -260,10 +260,6 @@ class MySqlStaffPayoutRepository:
                     (row_id,),
                 )
                 cases = tuple(cursor.fetchall())
-            if len(cases) == 1:
-                from infrastructure.mysql.subsidy_confirmation_repository import confirm_reconciled_subsidy_scheme
-                confirm_reconciled_subsidy_scheme(self._connection, cases[0]['case_no'],
-                    request.actor.actor_id, key.value, bank_row_id=row_id)
             if cases:
                 from infrastructure.mysql.client_subsidy_obligation_writer import (
                     SubsidyCoverageLockContention, attempt_subsidy_coverage,
@@ -438,18 +434,6 @@ class MySqlStaffPayoutRepository:
         lock,
     ):
         if selection.event_type is StaffPayoutEventType.PAYOUT:
-            unchecked_schemes = {
-                row["case_no"]: row["subsidy_plan_scheme"] for row in obligation_rows
-                if "subsidy_plan_scheme" in row and row["subsidy_plan_scheme"] != "split"
-            }
-            if unchecked_schemes:
-                from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
-
-                for case_no, scheme in sorted(unchecked_schemes.items()):
-                    terms = query_case_payment_terms(self._connection, case_no)
-                    if terms.full_subsidy_eligibility is True or (terms.funding and terms.funding.full_subsidy):
-                        reason = "subsidy_direct_arrangement_active" if scheme == "direct" else "full_subsidy_scheme_required"
-                        raise ValueError(reason)
             if any(row.get("funding_not_held") == 0 for row in obligation_rows):
                 raise ValueError("staff_installment_funding_unconfirmed")
             for row in bank_rows:
@@ -485,6 +469,26 @@ class MySqlStaffPayoutRepository:
             lock,
         )
         obligations = _obligation_facts(obligation_rows, events)
+        if selection.event_type is StaffPayoutEventType.PAYOUT:
+            unchecked_schemes = {
+                row["case_no"]: row["subsidy_plan_scheme"] for row in obligation_rows
+                if "subsidy_plan_scheme" in row and row["subsidy_plan_scheme"] != "split"
+            }
+            if unchecked_schemes:
+                from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
+
+                sinopac_full = (
+                    not getattr(selection, "confirm_subsidy_split", False)
+                    and _sinopac_full_settlement_allowed(cursor, bank_rows, obligation_rows, obligations)
+                )
+                for case_no, scheme in sorted(unchecked_schemes.items()):
+                    terms = query_case_payment_terms(self._connection, case_no)
+                    if terms.full_subsidy_eligibility is True or (terms.funding and terms.funding.full_subsidy):
+                        if scheme == "direct":
+                            raise ValueError("subsidy_direct_arrangement_active")
+                        if scheme is None and sinopac_full:
+                            continue
+                        raise ValueError("full_subsidy_scheme_required")
         subsidy_split = None
         implicit_bank_split = (selection.event_type is StaffPayoutEventType.PAYOUT
             and len(bank_rows) == 1 and bank_rows[0]['format_id'] == 'taishin' and len(obligation_rows) == 1

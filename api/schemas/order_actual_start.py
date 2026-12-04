@@ -45,6 +45,7 @@ class ActualStartDateOnlyPreviewView(BaseModel):
     payroll_version: int | None = Field(default=None, ge=0)
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     service_date_adjustment_reset: ActualStartServiceDateAdjustmentResetView | None = None
+    accounting_freeze_reminder: str | None = None
 
 
 class ActualStartReschedulePreviewView(BaseModel):
@@ -62,6 +63,7 @@ class ActualStartReschedulePreviewView(BaseModel):
     lifecycle_impact: dict[str, Any]
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     service_date_adjustment_reset: ActualStartServiceDateAdjustmentResetView | None = None
+    accounting_freeze_reminder: str | None = None
 
 
 ActualStartPreviewView = Annotated[
@@ -102,6 +104,7 @@ class ActualStartRescheduleReceiptView(BaseModel):
     official_service_hours: float = Field(ge=0, multiple_of=0.5)
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     service_date_adjustment_reset: ActualStartServiceDateAdjustmentResetView | None = None
+    accounting_freeze_reminder: str | None = None
 
 
 ActualStartReceiptView = Annotated[

@@ -24,6 +24,13 @@ class SubsidyPlanApplyResult:
     case_no: str
     applied_version: int
     plan: CaseSubsidyPlan
+    manual_adjustment_reminder: str | None = None
+
+
+@dataclass(frozen=True)
+class StoredSubsidyPlanCommand:
+    intent: tuple[str, int, str, str]
+    manual_adjustment_reminder: str | None = None
 
 
 @dataclass(frozen=True)
@@ -54,6 +61,7 @@ class SubsidyPlanPreview:
     fingerprint: PreviewFingerprint
     refund_plan: ClientSubsidyReturnPlan | None = None
     installments: tuple[SubsidyPlanStaffInstallments, ...] = ()
+    manual_adjustment_reminder: str | None = None
 
 
 class AccountingConflict(ValueError):
@@ -207,8 +215,9 @@ class AccountingStatePort(Protocol):
     def case_client(self, case_no: str) -> str: ...
     def arrangement(self, case_no: str) -> CaseArrangement: ...
     def subsidy_plan(self, case_no: str) -> CaseSubsidyPlan: ...
-    def subsidy_plan_command(self, key: str) -> tuple[str, int, str, str] | None: ...
-    def append_subsidy_plan(self, case_no: str, version: int, scheme: str, actor: str, key: str) -> None: ...
+    def subsidy_plan_command(self, key: str) -> StoredSubsidyPlanCommand | None: ...
+    def append_subsidy_plan(self, case_no: str, version: int, scheme: str, actor: str, key: str, *,
+                            preview: SubsidyPlanPreview | None = None) -> None: ...
     def lock_arrangement_case(self, case_no: str) -> None: ...
     def arrangement_command(self, key: str) -> tuple[str, int, str, str, str] | None: ...
     def append_arrangement(self, case_no: str, version: int, action: str, reason: str, actor: str, key: str) -> None: ...
@@ -275,9 +284,12 @@ class AccountingWorkspace:
             self.state.lock_arrangement_case(case_no)
             previous = self.state.subsidy_plan_command(key)
             if previous is not None:
-                if previous != command:
+                if previous.intent != command:
                     raise AccountingConflict("subsidy_plan_command_changed")
-                result = SubsidyPlanApplyResult(case_no, expected_version + 1, self.state.subsidy_plan(case_no))
+                result = SubsidyPlanApplyResult(
+                    case_no, expected_version + 1, self.state.subsidy_plan(case_no),
+                    manual_adjustment_reminder=previous.manual_adjustment_reminder,
+                )
             else:
                 active_direct = self.bank is not None and self.state.arrangement(case_no).direct_confirmed
                 if active_direct and scheme == "split":
@@ -298,10 +310,15 @@ class AccountingWorkspace:
                         raise AccountingConflict('subsidy_plan_preview_changed')
                 if active_direct and scheme != "direct":
                     raise ArrangementNotReady("subsidy_direct_arrangement_active")
-                self.state.append_subsidy_plan(case_no, expected_version + 1, scheme, actor, key)
+                self.state.append_subsidy_plan(case_no, expected_version + 1, scheme, actor, key, preview=preview)
                 if preview is not None and self.subsidy_plan_apply is not None:
                     self.subsidy_plan_apply(preview, actor, key)
-                result = SubsidyPlanApplyResult(case_no, expected_version + 1, self.state.subsidy_plan(case_no))
+                result = SubsidyPlanApplyResult(
+                    case_no,
+                    expected_version + 1,
+                    self.state.subsidy_plan(case_no),
+                    manual_adjustment_reminder=preview.manual_adjustment_reminder if preview is not None else None,
+                )
             self.state.commit()
             return result
         except Exception:

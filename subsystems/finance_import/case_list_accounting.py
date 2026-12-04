@@ -127,7 +127,7 @@ def resolve_case_collection(
         or (direct and (not direct_ready or saved_scheme not in (None, "direct")))
         or (full_subsidy and saved_scheme == "direct" and not full_direct_ready)
     )
-    scheme, scheme_reason, scheme_sources = "unknown", decision.pending_reason, ()
+    scheme, scheme_reason, scheme_sources = "unknown", None, ()
     if conflict:
         scheme_reason = "subsidy_confirmation_evidence_changed"
     elif direct:
@@ -147,8 +147,6 @@ def resolve_case_collection(
         else:
             scheme_reason = "subsidy_confirmation_evidence_changed"
             conflict = True
-    elif decision.source is not None:
-        scheme_reason = "subsidy_confirmation_receipt_required"
     progress = (CollectionProgress("scheme", True) if full_subsidy and not funding_conflict
                 else current_collection_progress(collection_sources, historical=terms.historical_stages))
     if not progress.sources_complete and not pending_reasons:

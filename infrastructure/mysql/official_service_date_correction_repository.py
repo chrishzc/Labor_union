@@ -8,11 +8,17 @@ from domains.staff_payables.overpayment_recovery import PayrollCorrectionRecover
 from infrastructure.mysql.scheduling_occupancy_facts import load_case_service_time, load_occupancy_snapshot
 
 import json
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-
+from domains.client_finance.obligation_planning import (
+    ClientObligationActionKind, build_client_finance_terms_candidate,
+)
+from infrastructure.mysql.accounting_freeze import is_case_accounting_intervened
+from infrastructure.mysql.client_finance_terms_writer import persist_client_finance_terms_impact
 from infrastructure.mysql.order_terms_read_model import (
+    load_calculable_client_finance_facts,
     load_locked_facts,
     load_preview_facts,
     lock_staff_mutexes,
@@ -41,7 +47,11 @@ from subsystems.orders.official_service_date_correction_workflow import (
     OfficialDateSelection,
     MonetaryBlocker,
 )
-from subsystems.orders.terms_workflow import PayrollImpactPersistenceCommand, SchedulingReplacementCommand
+from subsystems.orders.terms_workflow import (
+    ClientFinanceImpactPersistenceCommand,
+    PayrollImpactPersistenceCommand,
+    SchedulingReplacementCommand,
+)
 from subsystems.staff_payables.overpayment_recovery import (
     StaffOverpaymentRecoveryCreationApplication, StaffOverpaymentRecoveryCreationRequest,
 )
@@ -201,6 +211,8 @@ class MySqlOfficialServiceDateCorrectionRepository:
                     return None
             else:
                 terms = load_preview_facts(cursor, case_no)
+            if terms is not None and is_case_accounting_intervened(cursor, case_no, lock=lock):
+                terms = replace(terms, accounting_frozen=True)
             facts = self.load(case_no, lock=lock, include_special_pay=True)
             if change is not None:
                 current_owners = {item.assignment_id: item.staff_id for item in facts.assignments}
@@ -375,12 +387,14 @@ class MySqlOfficialServiceDateCorrectionRepository:
             dates = {}
             for item in cursor.fetchall():
                 dates.setdefault(int(item["assignment_id"]), []).append(item["work_date"])
+        snapshot = json.loads(event["facts_snapshot"])
         return OfficialDateReceipt(
             str(row["case_no"]), int(event["expected_version"]) + 1,
             int(row["resulting_scheduling_version"]), int(row["resulting_generation_id"]),
             tuple(OfficialDateSelection(identity, tuple(values)) for identity, values in dates.items()),
             PreviewFingerprint(str(row["preview_fingerprint"])),
-            bool(json.loads(event["facts_snapshot"]).get("funding_review")),
+            bool(snapshot.get("funding_review")),
+            accounting_freeze_reminder=snapshot.get("accounting_freeze_reminder"),
         )
 
     def replay_funding_review(self, case_no: str, key: str, digest: str, *, lock: bool = False):
@@ -462,14 +476,43 @@ class MySqlOfficialServiceDateCorrectionRepository:
                 replace_unpaid_amount_controls=tuple(item[0] for item in preview.manual_amounts),
                 installment_staff_ids=frozenset(row[0] for row in preview.funding),
             )
-            if preview.funding_review_staff:
-                persist_payroll_rate_snapshots(cursor, payroll)
-            else:
-                persist_payroll_terms_impact(cursor, payroll)
             before = {str(a.assignment_id): [d.isoformat() for d in a.service_dates] for a in facts.assignments}
             after = {str(result.assignment_resolution.assignment_id_by_candidate_key[a.candidate_key]):
                      [d.isoformat() for d in a.service_dates] for a in command.candidate.assignments}
             dates_changed = {d for dates in before.values() for d in dates} != {d for dates in after.values() for d in dates}
+            if preview.accounting_freeze_reminder is not None or preview.funding_review_staff:
+                persist_payroll_rate_snapshots(cursor, payroll)
+            else:
+                persist_payroll_terms_impact(cursor, payroll)
+            if (
+                preview.accounting_freeze_reminder is None
+                and dates_changed
+                and facts.client_finance_version is not None
+            ):
+                order = select_order(cursor, facts.case_no, lock=True)
+                client_facts, _ = load_calculable_client_finance_facts(
+                    cursor, order, lock=True, allow_planned=False, preserve_payment_due_dates=True,
+                )
+                if client_facts is not None:
+                    client_candidate = build_client_finance_terms_candidate(
+                        client_facts, f"service-attribution:{facts.case_no}:{result.scheduling_version}",
+                    )
+                    if client_candidate.blockers:
+                        raise ValueError(client_candidate.blockers[0])
+                    if (
+                        any(action.action is not ClientObligationActionKind.UNCHANGED for action in client_candidate.actions)
+                        or client_candidate.payment_terms != client_facts.payment_terms
+                        or client_candidate.subsidy_return_plan is not None
+                    ):
+                        persist_client_finance_terms_impact(
+                            cursor,
+                            ClientFinanceImpactPersistenceCommand(
+                                client_candidate, command.idempotency_key, command.actor,
+                                command.reason, command.correlation_id,
+                                "service-attribution", result.rebuild_event_id,
+                            ),
+                            synchronize_government=False,
+                        )
             dates = tuple(day for assignment in command.candidate.assignments for day in assignment.service_dates)
             end = max(dates) if dates_changed else facts.actual_end_date
             start = min(dates)
@@ -486,6 +529,8 @@ class MySqlOfficialServiceDateCorrectionRepository:
                      "scheduling_receipt_id": result.scheduling_receipt_id,
                      "before": before, "after": after,
                      "reason": command.reason, "evidence": preview.evidence,
+                     **({"accounting_freeze_reminder": preview.accounting_freeze_reminder}
+                        if preview.accounting_freeze_reminder is not None else {}),
                      **({"funding_review": {"state": "pending", "staff_ids": preview.funding_review_staff,
                          "obligation_ids": preview.funding_review_roots}} if preview.funding_review_staff else {}),
                  }, ensure_ascii=False)),
@@ -495,7 +540,9 @@ class MySqlOfficialServiceDateCorrectionRepository:
                 if action.action.value == "establish" and action.due_date is not None
             }
             recalculated_due_date = (
-                establish_due_dates.pop() if dates_changed and len(establish_due_dates) == 1 else None
+                establish_due_dates.pop()
+                if preview.accounting_freeze_reminder is None and dates_changed and len(establish_due_dates) == 1
+                else None
             )
             if recalculated_due_date is not None:
                 cursor.execute(
@@ -518,6 +565,7 @@ class MySqlOfficialServiceDateCorrectionRepository:
                 result.assignment_resolution.assignment_id_by_candidate_key[assignment.candidate_key],
                 assignment.service_dates,
             ) for assignment in command.candidate.assignments), preview.fingerprint, bool(preview.funding_review_staff),
+            accounting_freeze_reminder=preview.accounting_freeze_reminder,
         )
 
     def replace_and_record(

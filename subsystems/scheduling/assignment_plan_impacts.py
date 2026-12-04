@@ -8,6 +8,7 @@ from decimal import Decimal
 from typing import Any
 
 from domains.client_finance.obligation_planning import (
+    ClientSettlementProjection,
     build_client_finance_terms_impact,
     deposit_gate_override_survives_terms_impact,
 )
@@ -16,6 +17,7 @@ from domains.payroll.payment_due_date import calculate_staff_payment_due_date
 from domains.orders.lifecycle import build_terms_lifecycle_impact
 from domains.scheduling.generation import SchedulingGenerationCandidate
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
+from subsystems.orders.terms_workflow import _frozen_client_settlement
 from subsystems.payroll.terms_impact import build_payroll_cancellation_impact, build_payroll_handover_impact
 from subsystems.scheduling.assignment_plan_workflow import (
     AssignmentPlanWorkflowFacts,
@@ -33,6 +35,11 @@ class AssignmentPlanDomainImpact(VersionedImpactCandidate):
 
 
 @dataclass(frozen=True, slots=True)
+class FrozenClientFinanceAssignmentPayload:
+    settlement: ClientSettlementProjection
+
+
+@dataclass(frozen=True, slots=True)
 class OrdersAssignmentImpactPayload:
     lifecycle: Any
     client_settlement_fingerprint: PreviewFingerprint
@@ -44,6 +51,19 @@ def build_client_finance_assignment_impact(
     facts: AssignmentPlanWorkflowFacts,
     scheduling: SchedulingGenerationCandidate,
 ) -> AssignmentPlanDomainImpact:
+    if facts.accounting_frozen:
+        version = facts.assignment_plan.client_finance_version
+        return AssignmentPlanDomainImpact(
+            version,
+            version,
+            fingerprint_payload({
+                "mode": "accounting_frozen",
+                "case_no": scheduling.case_no,
+                "version": version,
+            }),
+            (),
+            FrozenClientFinanceAssignmentPayload(_frozen_client_settlement(facts.client_finance)),
+        )
     actual_start_date = _first_formal_service_date(facts, scheduling)
     client_finance = facts.client_finance
     if actual_start_date is not None:
@@ -69,6 +89,19 @@ def build_payroll_assignment_impact(
     client_finance: VersionedImpactCandidate,
     *, handover: bool = False,
 ) -> AssignmentPlanDomainImpact:
+    if facts.accounting_frozen:
+        version = facts.assignment_plan.payroll_version
+        return AssignmentPlanDomainImpact(
+            version,
+            version,
+            fingerprint_payload({
+                "mode": "accounting_frozen",
+                "case_no": scheduling.case_no,
+                "version": version,
+            }),
+            (),
+            None,
+        )
     candidate = (build_payroll_handover_impact if handover else build_payroll_cancellation_impact)(
         replace(facts.payroll, staff_payment_due_date=_staff_payment_due_date(
             facts, scheduling, client_finance,
@@ -96,8 +129,12 @@ def build_orders_assignment_impact(
     adjusted_days = facts.first_schedule_adjusted_days
     effective_service_end = max((day.service_date for day in adjusted_days), default=None)
     settlement = client_finance.payload.settlement
-    override_active = deposit_gate_override_survives_terms_impact(
-        facts.client_finance, client_finance.payload,
+    override_active = (
+        facts.lifecycle.deposit_gate_override_active
+        if facts.accounting_frozen
+        else deposit_gate_override_survives_terms_impact(
+            facts.client_finance, client_finance.payload,
+        )
     )
     facts = replace(facts, lifecycle=replace(
         facts.lifecycle, deposit_gate_override_active=override_active,
@@ -105,7 +142,11 @@ def build_orders_assignment_impact(
     ), client_finance=replace(
         facts.client_finance, deposit_gate_override_active=override_active,
     ))
-    payment_due_date = _staff_payment_due_date(facts, scheduling, client_finance)
+    payment_due_date = (
+        facts.payroll.staff_payment_due_date
+        if facts.accounting_frozen
+        else _staff_payment_due_date(facts, scheduling, client_finance)
+    )
     blockers = _assignment_plan_readiness_blockers(facts, settlement)
     lifecycle = _build_lifecycle_candidate(
         facts,
@@ -186,6 +227,10 @@ def _build_lifecycle_candidate(
 ) -> Any:
     if "waiting_lock_conversion.service_time_required" in blockers:
         return None
+    if "waiting_lock_conversion.deposit_required" in blockers and not facts.assignment_plan.effective_assignments:
+        # A blocked first schedule is only a proposal, never an effective execution schedule.
+        scheduling = replace(scheduling, assignments=())
+        effective_service_end = None
     return build_terms_lifecycle_impact(
         facts.lifecycle,
         facts.order_terms,

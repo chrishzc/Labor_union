@@ -119,6 +119,7 @@ def test_assigned_terms_reader_keeps_full_downstream_facts(monkeypatch, override
     monkeypatch.setattr(order_terms_read_model, "_load_client_finance", lambda *_: finance)
     monkeypatch.setattr(order_terms_read_model, "_load_payroll", lambda *_: payroll)
     monkeypatch.setattr(order_terms_read_model, "_load_lifecycle", lambda *_: lifecycle)
+    monkeypatch.setattr(order_terms_read_model, "_is_accounting_frozen", lambda *_: False)
     monkeypatch.setattr(order_terms_read_model, "_facts_from_rows", lambda *values: values)
 
     result = order_terms_read_model._assemble_facts(
@@ -188,3 +189,151 @@ def test_historical_terms_protect_formal_workdays_from_clock_and_hours_changes(m
         preview = workflow.preview(case_no, proposed)
         assert preview.after == proposed
         assert preview.scheduling_replacement_required is False
+
+
+@pytest.mark.parametrize("accounting_frozen", [False, True])
+def test_assigned_early_completion_freezes_accounting_when_intervened(accounting_frozen):
+    from datetime import datetime, timedelta
+    from domains.client_finance.obligation_planning import (
+        ClientFinanceTermsSourceFacts,
+        ClientPaymentTerms,
+        ExistingClientStageObligation,
+    )
+    from domains.client_finance.reconciliation import PaymentStage
+    from domains.payroll.calculation import PayrollPolicyKind
+    from domains.scheduling.generation import (
+        EffectiveAssignmentSegment,
+        SchedulingGenerationFacts,
+    )
+    from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
+    from shared_kernel.clock import FixedBusinessClock, TAIPEI_TIME_ZONE
+    from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+    from subsystems.orders.terms_workflow import OrderTermsApplyRequest, TermsWorkflowFacts
+    from subsystems.payroll.terms_impact import (
+        CasePayrollPolicyTerms,
+        ExistingStaffObligationTermsFact,
+        PayrollTermsSourceFacts,
+        SourceAssignmentPayrollTerms,
+        StaffObligationDirection,
+        StaffObligationKind,
+    )
+
+    case_no = "CASE-FREEZE-UNIT"
+    start = date(2026, 10, 1)
+    original_dates = tuple(start + timedelta(days=i) for i in range(11))
+    shortened_dates = tuple(start + timedelta(days=i) for i in range(6))
+    current = OrderTerms(start, 11, 8, MoneyNTD(0), ServiceTimeTerms(time(9), time(17), 0))
+    proposed = replace(current, service_days=6)
+    facts = TermsWorkflowFacts(
+        order=OrderAggregateFacts(case_no, 2, current, False, "一般市民"),
+        scheduling=SchedulingGenerationFacts(
+            case_no, 3, 1,
+            (EffectiveAssignmentSegment(1, 7, 1, 11, start, original_dates[-1], original_dates),),
+            service_started=True,
+        ),
+        planned_service_dates=original_dates,
+        planned_end_date=original_dates[-1],
+        client_finance=ClientFinanceTermsSourceFacts(
+            case_no, 4,
+            ClientPaymentTerms(5, MoneyNTD(300), date(2026, 9, 25), start, None),
+            (),
+            (
+                ExistingClientStageObligation(
+                    "client-dep", PaymentStage.DEPOSIT, MoneyNTD(12000), MoneyNTD(12000),
+                    date(2026, 9, 25), True, MoneyNTD(12000),
+                ),
+                ExistingClientStageObligation(
+                    "client-first", PaymentStage.FIRST, MoneyNTD(14400), MoneyNTD(0),
+                    start, False, MoneyNTD(0),
+                ),
+            ),
+            effective_start_date=start,
+        ),
+        payroll=PayrollTermsSourceFacts(
+            case_no, 5,
+            (SourceAssignmentPayrollTerms(1, 7, "p1", PayrollPolicyKind.CITIZEN, hourly_rate=MoneyNTD(300)),),
+            (ExistingStaffObligationTermsFact(
+                "staff-ob", 1, 7, StaffObligationKind.SERVICE_PAY,
+                StaffObligationDirection.PAYABLE_TO_STAFF, MoneyNTD(26400), MoneyNTD(26400),
+                MoneyNTD(0), False, date(2026, 11, 15),
+            ),),
+            date(2026, 11, 15),
+            CasePayrollPolicyTerms("p1", PayrollPolicyKind.CITIZEN, MoneyNTD(300)),
+        ),
+        lifecycle=OrderLifecycleRootFacts(
+            case_no, OrderLifecycleStatus.IN_SERVICE, True, start, True, False, False,
+        ),
+        confirmed_service_date_version=1,
+        confirmed_service_dates=original_dates,
+        accounting_frozen=accounting_frozen,
+    )
+
+    calls: list[str] = []
+
+    class FakeUow:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def commit(self): calls.append("commit")
+
+    class FakeRepo:
+        def load_for_preview(self, *_args, **_kwargs): return facts
+        def preflight_impacted_staff_ids(self, _case_no): return (7,)
+        def claim_command(self, *_args): return SimpleNamespace(value="created")
+        def find_receipt(self, *_args, **_kwargs): return None
+        def load_for_apply(self, *_args, **_kwargs): return facts
+        def append_terms_event(self, *_args):
+            calls.append("terms_event")
+            return 10
+        def replace_scheduling_generation(self, *_args):
+            calls.append("scheduling")
+            return SimpleNamespace(scheduling_receipt_id=20, assignment_resolution=object())
+        def persist_client_finance_impact(self, *_args):
+            calls.append("client_finance")
+        def persist_payroll_impact(self, *_args):
+            calls.append("payroll")
+        def persist_lifecycle_impact(self, cmd):
+            calls.append(f"lifecycle:{cmd.candidate.actual_end_date.isoformat()}")
+            return 30
+        def update_order_terms(self, cmd):
+            calls.append(f"order:{cmd.terms.service_days}:{cmd.actual_end_date.isoformat()}")
+        def replace_confirmed_service_dates(self, *_args):
+            calls.append("confirmed_dates")
+        def save_receipt(self, *_args):
+            calls.append("save_receipt")
+
+    workflow = OrderTermsWorkflow(
+        FakeRepo(), FakeUow, FixedBusinessClock(datetime(2026, 10, 7, 12, tzinfo=TAIPEI_TIME_ZONE)),
+    )
+    replacement = dict(
+        replacement_service_dates=shortened_dates,
+        replacement_allocations=((1, 6),),
+        replacement_assignment_dates=((1, shortened_dates),),
+        allow_started_service_change=True,
+    )
+    preview = workflow.preview(case_no, proposed, **replacement)
+    if accounting_frozen:
+        assert preview.client_finance_impact is None
+        assert preview.payroll_impact is None
+        assert preview.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
+    else:
+        assert preview.client_finance_impact is not None
+        assert preview.payroll_impact is not None
+        assert preview.accounting_freeze_reminder is None
+
+    receipt = workflow.apply(OrderTermsApplyRequest(
+        case_no, proposed, ExpectedVersion(2), ExpectedVersion(3), ExpectedVersion(4), ExpectedVersion(5),
+        preview.fingerprint, IdempotencyKey("freeze-unit-test"), ActorContext("tester"),
+        "縮短服務天數", CorrelationId("freeze-unit-corr"), **replacement,
+    ))
+    if accounting_frozen:
+        assert receipt.client_finance_version == 4
+        assert receipt.payroll_version == 5
+        assert receipt.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
+        assert "client_finance" not in calls
+        assert "payroll" not in calls
+        assert "scheduling" in calls
+        assert "order:6:2026-10-06" in calls
+    else:
+        assert receipt.accounting_freeze_reminder is None
+        assert "client_finance" in calls
+        assert "payroll" in calls

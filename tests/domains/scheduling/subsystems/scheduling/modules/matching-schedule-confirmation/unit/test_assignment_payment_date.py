@@ -206,7 +206,7 @@ def test_formal_assignment_preserves_only_current_unpaid_override(
     finance.payload.settlement = settlement
     finance.payload.payment_terms = replace(terms, client_hourly_rate=MoneyNTD(350)) if payment_terms_changed else terms
     impact = build_orders_assignment_impact(facts, scheduling, finance, datetime(2027, 1, 3, tzinfo=TAIPEI_TIME_ZONE))
-    # Orders projects service from the candidate schedule for an established order.
-    assert impact.payload.lifecycle.after_status is OrderLifecycleStatus.IN_SERVICE
     assert impact.blockers == expected_blockers
+    expected_status = OrderLifecycleStatus.DISCUSSION if payment_terms_changed else OrderLifecycleStatus.IN_SERVICE
+    assert impact.payload.lifecycle.after_status is expected_status
     assert settlement.deposit_settled is False
