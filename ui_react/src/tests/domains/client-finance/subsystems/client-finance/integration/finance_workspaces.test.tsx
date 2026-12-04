@@ -103,7 +103,13 @@ function openFinance(tab = 'monthly') {
   return render(<FinancePage />);
 }
 
+function openAdvanced() {
+  const button = screen.getByRole('button', { name: '進階查詢' });
+  if (button.getAttribute('aria-expanded') === 'false') fireEvent.click(button);
+}
+
 async function monthDetails() {
+  openAdvanced();
   fireEvent.click(await screen.findByRole('button', { name: '展開明細' }));
   return within(await screen.findByRole('region', { name: /明細/ }));
 }
@@ -122,7 +128,6 @@ async function openGovernment() {
 
 function changeCategory(category: AccountingRange['category']) {
   fireEvent.change(screen.getByLabelText('案件類別'), { target: { value: category } });
-  fireEvent.click(screen.getByRole('button', { name: '查詢' }));
 }
 
 function caseListFixture() {
@@ -247,7 +252,7 @@ describe('current finance workspaces', () => {
 
   it('redirects the retired payment destination link to monthly accounting', async () => {
     openFinance('payment-destination');
-    await screen.findByRole('heading', { name: '每月帳務狀況' });
+    await screen.findByRole('heading', { name: '每月帳戶備款預測' });
     await waitFor(() => expect(monthlyAccountingClient.query).toHaveBeenCalled());
     expect(screen.queryByRole('heading', { name: '工會／代收付帳戶' })).not.toBeInTheDocument();
   });
@@ -258,6 +263,7 @@ describe('current finance workspaces', () => {
     vi.mocked(monthlyAccountingClient.query).mockImplementation(async range => report(range,
       range.category === 'all' ? [...citizen, ...nonCitizen] : range.category === 'non_citizen' ? nonCitizen : citizen));
     openFinance();
+    openAdvanced();
     changeCategory('subsidy');
     await screen.findByText('待收 NT$ 100');
     expect((await monthDetails()).getByRole('button', { name: caseNo })).toBeVisible();
@@ -297,6 +303,7 @@ describe('current finance workspaces', () => {
       item('SETTLED', 'payable', 24000, 0, 0, 24000),
     ]));
     openFinance();
+    openAdvanced();
     expect(await screen.findByText('待付 NT$ 5,000')).toBeVisible();
     const table = await monthDetails();
     expect(within(table.getByRole('row', { name: /HISTORICAL/ })).getAllByRole('cell')[4]).toHaveTextContent('NT$ 24,000');
@@ -324,6 +331,7 @@ describe('current finance workspaces', () => {
       events: [],
     });
     openFinance();
+    openAdvanced();
     expect(await screen.findByText('待付 NT$ 0')).toBeVisible();
     const drawer = await openCase(await monthDetails(), 'HANDOVER');
     expect(await drawer.findByText(/正式未解除追償 NT\$ 700/)).toBeVisible();
@@ -388,6 +396,7 @@ describe('current finance workspaces', () => {
     caseWorkspace.unmount();
 
     openFinance('monthly');
+    openAdvanced();
     expect(await screen.findByText('待付 NT$ 12,000')).toBeVisible();
     expect(screen.getByText(/另有 1 筆未定到期日款項未分入月份/)).toBeVisible();
     expect(screen.queryByText(/NT\$ 21,000/)).not.toBeInTheDocument();
@@ -407,6 +416,7 @@ describe('current finance workspaces', () => {
     vi.mocked(monthlyAccountingClient.query).mockImplementation(async range => report(range,
       [item('FORMAL', 'payable', 9000, 0, 9000)]));
     openFinance();
+    openAdvanced();
     expect(await screen.findByText('待付 NT$ 9,000')).toBeVisible();
     const table = await monthDetails();
     expect(table.getByRole('button', { name: 'FORMAL' })).toBeVisible();

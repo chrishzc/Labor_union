@@ -229,7 +229,7 @@ class MonthlyAccountingQuery:
             if current == end:
                 break
             current = date(current.year + (current.month == 12), current.month % 12 + 1, 1)
-        undated_payables = tuple(item for item in undated if item.direction == "payable")
+        undated_payables = tuple(item for item in undated if item.direction == "payable" and item.remaining_ntd > 0)
         return MonthlyAccountingReport(start_month, end_month, category, today.isoformat(), tuple(months),
             tuple(sorted(excluded)), len(undated), cash_unavailable, tuple(recognitions), recognition_unavailable,
             undated_payable_ntd=sum(item.remaining_ntd for item in undated_payables),

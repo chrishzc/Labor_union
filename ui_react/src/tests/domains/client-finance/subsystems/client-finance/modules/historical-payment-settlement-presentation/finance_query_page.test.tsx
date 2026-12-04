@@ -72,6 +72,7 @@ describe('FinancePage query and guarded import presentation', () => {
     const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     window.history.replaceState(null, '', '#finance?tab=monthly');
     render(<FinancePage />);
+    fireEvent.click(await screen.findByRole('button', { name: '進階查詢' }));
     fireEvent.click(await screen.findByRole('button', { name: '展開明細' }));
     expect(screen.getByText('去敏人員')).toBeVisible();
     expect(screen.queryByText(/000012345678|MOCK-ID-001/)).not.toBeInTheDocument();
