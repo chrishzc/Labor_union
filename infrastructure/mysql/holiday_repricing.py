@@ -108,7 +108,8 @@ def load_frozen_holiday_case_totals_batch(
     adjustments: dict[str, list[Mapping[str, Any]]] = {}
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT result.case_no,receipt.id,receipt.result_snapshot,1 AS is_admin "
+            "SELECT CONVERT(result.case_no USING utf8mb4) COLLATE utf8mb4_unicode_ci AS case_no,"
+            "receipt.id,receipt.result_snapshot,1 AS is_admin "
             "FROM admin_command_receipts receipt "
             "STRAIGHT_JOIN JSON_TABLE(receipt.result_snapshot,'$.case_results[*]' "
             "COLUMNS(ordinal FOR ORDINALITY,case_no VARCHAR(50) PATH '$.case_no')) result ON TRUE "
