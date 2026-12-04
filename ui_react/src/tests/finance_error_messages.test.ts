@@ -1,0 +1,60 @@
+import { describe, expect, it } from 'vitest';
+import {
+  accountingReason,
+  formatAccountingReasonForUser,
+  hasAccountingReason,
+  isChineseUserMessage,
+} from '../components/case_accounting_presentation';
+import { mapStaffPayoutRemediationError, staffPayoutBlockerMessage } from '../api/staff_payables/staff_payout_remediation_errors';
+import { ApiHttpError } from '../api/shared/typed_errors';
+
+describe('finance and reconciliation Traditional Chinese error mappings (v2)', () => {
+  it('translates PR #496 and #498 subsidy, freeze, and historical payable codes without raw English', () => {
+    const codes = [
+      'subsidy_scheme_selection_required',
+      'subsidy_direct_arrangement_active',
+      'subsidy_service_end_missing',
+      'subsidy_return_lineage_ambiguous',
+      'staff_subsidy_split_selection_invalid',
+      'direct_arrangement_confirmation_required',
+      'historical_payable_payment_evidence_exists',
+      'historical_case_already_settled',
+      'government_subsidy_period_entry_required',
+      'allocation_not_exact',
+    ];
+    for (const code of codes) {
+      expect(hasAccountingReason(code)).toBe(true);
+      const message = accountingReason(code);
+      expect(message).not.toContain(code);
+      expect(message).toMatch(/[\u4e00-\u9fff]/);
+    }
+  });
+
+  it('never leaks raw English codes for unlisted preview blockers or backend save errors', () => {
+    const unknownBlocker = 'some_future_unmapped_blocker_code';
+    const previewMsg = formatAccountingReasonForUser(unknownBlocker, '本案給付條件尚待核對');
+    expect(previewMsg).toBe('本案給付條件尚待核對');
+    expect(previewMsg).not.toContain(unknownBlocker);
+
+    expect(isChineseUserMessage('unmapped_backend_english_error')).toBe(false);
+    expect(isChineseUserMessage('Invalid subsidy state')).toBe(false);
+    expect(isChineseUserMessage('請先核對本案既有款項與補助流向。')).toBe(true);
+  });
+
+  it('does not recommend scheme 2 for generic/full-subsidy subsidy_scheme_selection_required and tailors Taishin staff payout guidance', () => {
+    const genericMsg = accountingReason('subsidy_scheme_selection_required');
+    expect(genericMsg).toContain('尚未設定補助方案');
+    expect(genericMsg).not.toContain('方案二');
+
+    const taishinStaffMsg = staffPayoutBlockerMessage('subsidy_scheme_selection_required', 'taishin');
+    expect(taishinStaffMsg).toContain('方案一');
+    expect(taishinStaffMsg).not.toContain('方案二');
+
+    const mapped = mapStaffPayoutRemediationError(
+      new ApiHttpError(422, 'subsidy_scheme_selection_required', 'subsidy_scheme_selection_required', false),
+    );
+    expect(mapped.message).toContain('尚未設定補助方案');
+    expect(mapped.message).not.toContain('subsidy_scheme_selection_required');
+    expect(mapped.message).not.toContain('方案二');
+  });
+});

@@ -3,6 +3,7 @@ import { accountsPayableQueryClient, type HistoricalPayrollSyncItem, type Histor
 import type { HistoricalPayableAuditItem } from '../api/accounts_payable/accounts_payable_query_schemas';
 import { financeAccountingClient, type CaseAccounting } from '../api/finance_import/finance_accounting_client';
 import { ApiDecodeError, ApiHttpError } from '../api/shared/typed_errors';
+import { accountingReason, hasAccountingReason } from './case_accounting_presentation';
 import { useUnsavedChanges } from './UnsavedChanges';
 import { financeMoney } from './FinanceReceiptsWorkspace';
 
@@ -324,6 +325,7 @@ function HistoricalPayableCorrection({ item, onSaved, establish = false }: {
       if (!unresolved) command.current = null;
       setError(unresolved ? '結果尚未確認，請查回原次處理結果。'
         : error instanceof ApiHttpError && error.status === 403 ? '目前沒有補登或更正應付的權限。'
+        : error instanceof ApiHttpError && hasAccountingReason(error.code) ? accountingReason(error.code)
           : '本案帳務已變動，或有付款、分筆、金額控制等關聯須另行查核。請回清冊重新查核。');
     } finally {
       setBusy(false);
