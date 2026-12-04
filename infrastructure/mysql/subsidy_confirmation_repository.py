@@ -8,7 +8,7 @@ owner; public manual commands cannot claim that source namespace.
 from dataclasses import replace
 from collections.abc import Mapping
 from datetime import date
-from typing import Any
+from typing import Any, cast
 
 from pymysql.cursors import Cursor, DictCursor
 
@@ -293,8 +293,8 @@ def resolve_subsidy_confirmation(connection, candidate, *, for_update=False):
             raise ValueError('bank_transaction_date_missing')
         if source.get('currency') is not None and str(source['currency']).upper() not in {'TWD','NTD'}:
             raise ValueError('bank_currency_not_twd')
-        with connection.cursor(DictCursor) as cursor:
-            frozen = _subsidy_plan_freeze_state(cursor, case_no, None, lock=for_update)
+        with connection.cursor() as cursor:
+            frozen = _subsidy_plan_freeze_state(cast(DictCursor, cursor), case_no, None, lock=for_update)
         if scheme == 'advance':
             with connection.cursor() as cursor:
                 cursor.execute("SELECT obligation_identity FROM client_obligations WHERE case_no=%s AND obligation_type='subsidy_return'", (case_no,))
@@ -573,7 +573,7 @@ def preview_manual_subsidy_plan(
     installments: tuple[SubsidyPlanStaffInstallments, ...] = ()
     only = not handoff.service_completed
     manual_reminder: str | None = None
-    with connection.cursor(DictCursor) as cursor:
+    with connection.cursor() as cursor:
         completed_on = query_subsidy_completion_date(cursor, case_no, for_update=for_update)
         handoff_reason = (
             handoff.client_subsidy_reason
@@ -584,7 +584,7 @@ def preview_manual_subsidy_plan(
         )
         previous_scheme = getattr(getattr(case, 'subsidy_plan', None), 'selected_scheme', None)
         if not blocker and not bank_candidate and _subsidy_plan_freeze_state(
-            cursor, case_no, handoff_reason, lock=for_update,
+            cast(DictCursor, cursor), case_no, handoff_reason, lock=for_update,
             previous_scheme=previous_scheme, scheme=scheme,
         ):
             only = True
