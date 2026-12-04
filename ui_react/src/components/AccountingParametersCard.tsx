@@ -16,7 +16,6 @@ interface AccountingParametersCardProps {
   staffAmountNtd?: number | bigint | null;
   caseTotalNtd?: number | bigint | null;
   disabled?: boolean;
-  onOpenEdit: () => void;
 }
 
 export const AccountingParametersCard: React.FC<AccountingParametersCardProps> = ({
@@ -27,8 +26,6 @@ export const AccountingParametersCard: React.FC<AccountingParametersCardProps> =
   customerAmountNtd,
   staffAmountNtd,
   caseTotalNtd,
-  disabled = false,
-  onOpenEdit,
 }) => {
   const [pricing, setPricing] = useState<CasePricing | null>(propPricing ?? null);
 
@@ -76,18 +73,6 @@ export const AccountingParametersCard: React.FC<AccountingParametersCardProps> =
           <span className="accounting-params-eyebrow">帳務核心參數</span>
           <h3>本案計價身分、胎數與服務時薪依據</h3>
         </div>
-        <button
-          type="button"
-          className="finance-btn-primary"
-          disabled={disabled}
-          onClick={onOpenEdit}
-          title="調整單雙胞胎、補助時數或服務時薪"
-        >
-          <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24" style={{ marginRight: '4px' }}>
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
-          </svg>
-          調整帳務參數
-        </button>
       </div>
 
       {!pricing && <p role="status">計價依據待確認，既有應繳／應付金額仍依正式帳務來源顯示。</p>}

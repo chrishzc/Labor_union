@@ -36,7 +36,8 @@
 - shared: `api/schemas/base.py`, `ui_react/src/api/shared/exact_ntd.ts` — transport preserves whole NTD above the browser's safe integer range.
 - `ui_react/src/api/finance_import/finance_accounting_client.ts`
 - `ui_react/src/api/finance_import/monthly_accounting_client.ts`
-- `ui_react/src/components/FinanceMonthlyAccounting.tsx`、`FinanceMonthlyAccounting.css`
+- `subsystems/finance_import/monthly_accounting.py`、`infrastructure/mysql/monthly_accounting_repository.py` — 沿用正式案件帳務，候選範圍包含月嫂分期到期日；唯讀投影分期、同月備款與未排期應付。銀行現金流仍走原已核銷來源，不從備款反推。
+- `ui_react/src/components/FinanceMonthlyAccounting.tsx`、`FinanceMonthlyAccounting.css` — 照 API 呈現月度永豐／台新備款與未排期應付，不在前端猜付款銀行。見 [22B 每月帳務畫面配置](../../../../../requirements/22B_帳務差額處置與工作台UI正式規格.md#每月帳務畫面配置)。
 - `ui_react/src/components/FinanceReceivableItems.tsx` — 按到期月份列出正式應收款，未定日期款分到待確認；同一 typed Query 不建立第二份案件總額。
 - `ui_react/src/pages/FinancePage.tsx` — 進行中案件（預設）、銀行對帳、政府補助清單、每月帳務；所有案件入口開同一右側抽屜，原核銷與查證工具保留可達入口。
 - `ui_react/src/components/FinanceCaseList.tsx` — 後端以原 Orders 搜尋及正式階段、原單案帳務查詢決定案件範圍，按唯一案號升冪游標回傳每頁 20 案。不加清單專用計價。未指定期別與時效的「所有案件」只讀當頁帳務；進行中或有帳務篩選時，先用原單案規則判斷完整候選範圍、計數，再切頁，可能仍逐案讀來源。搜尋或篩選變更回第一頁；重查保留有效游標。來源整體失敗不顯示空結果，篩選資格未知不宣稱精確總數；只影響當頁欄位的失敗不改案件總數。原六欄、期別與移出規則沿 22B §3.2／22A §2.2；列表僅保留「查看案件」進入共用抽屜，已退役手動「發出提醒」與各期「查看通知」入口。

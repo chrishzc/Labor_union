@@ -123,18 +123,16 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     expect(onReconcile).toHaveBeenCalledWith(row);
   });
 
-  it('passes a pending transaction without a target to the review drawer from both entry points', async () => {
+  it('passes a pending transaction without a target to the review drawer from the single entry point', async () => {
     const row: FinanceBankTransaction = {
       ...taishin, direction: 'outgoing', classification_type: 'client_subsidy_return',
       reconciliation_unavailable_reason: 'case_unconfirmed',
     };
     vi.mocked(financeImportQueryClient.listBankTransactions).mockResolvedValue({ items: [row], pending_count: 1, next_before_row_id: null });
     render(<FinanceBankReconciliationWorkspace {...defaultProps} />);
+    expect(screen.queryByRole('button', { name: `查看交易 ${row.row_identity}` })).not.toBeInTheDocument();
     fireEvent.click(await screen.findByRole('button', { name: /核對交易/ }));
-    fireEvent.click(screen.getByRole('button', { name: `查看交易 ${row.row_identity}` }));
-    const detail = screen.getByRole('dialog', { name: '待核對交易明細' });
-    fireEvent.click(within(detail).getByRole('button', { name: '核對交易' }));
-    expect(onReconcile.mock.calls).toEqual([[row], [row]]);
+    expect(onReconcile.mock.calls).toEqual([[row]]);
     expect(onCase).not.toHaveBeenCalled();
   });
 
@@ -180,7 +178,7 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
       expect(await review.findByText(reason)).toBeVisible();
       expect(readCase).toHaveBeenCalledTimes(subsidyNtd === undefined ? 0 : 1);
       expect(staffRecovery).not.toHaveBeenCalled();
-      fireEvent.click(review.getByRole('button', { name: '查看本案帳務' }));
+      fireEvent.click(review.getByRole('button', { name: /開啟案件/ }));
       const caseView = within(await screen.findByRole('dialog', { name: `案件帳務 · ${caseNo}` }));
       expect(await caseView.findByText(/^本案補助 /)).toBeVisible();
       staffRecovery.mockClear();
@@ -269,8 +267,8 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
       fireEvent.click(previewButton);
       await reviewDrawer.findByRole('button', { name: '確認核銷' });
 
-      await waitFor(() => expect(reviewDrawer.getByRole('button', { name: '查看本案帳務' })).toBeEnabled());
-      fireEvent.click(reviewDrawer.getByRole('button', { name: '查看本案帳務' }));
+      await waitFor(() => expect(reviewDrawer.getByRole('button', { name: /開啟案件/ })).toBeEnabled());
+      fireEvent.click(reviewDrawer.getByRole('button', { name: /開啟案件/ }));
       const rowLookups = vi.mocked(financeImportQueryClient.listBankTransactions).mock.calls.filter(([query]) => query.row_id === row.row_id).length;
       expect(preview).toHaveBeenCalledTimes(2);
       fireEvent.click(await reviewDrawer.findByRole('button', { name: '返回核對交易' }));
@@ -494,9 +492,7 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
       const firstGroup = await review.findByRole('group', { name: '選擇同月補助案件' });
       expect(within(firstGroup).getByRole('button', { name: /115000001.*12,000/ })).toHaveAttribute('aria-pressed', 'false');
       fireEvent.click(screen.getByRole('button', { name: '關閉核對交易' }));
-      fireEvent.click(await screen.findByRole('button', { name: `查看交易 ${rowIdentity}` }));
-      const detail = screen.getByRole('dialog', { name: '待核對交易明細' });
-      fireEvent.click(within(detail).getByRole('button', { name: '核對交易' }));
+      fireEvent.click(await screen.findByRole('button', { name: /核對交易/ }));
       const reopenedReview = within(screen.getByRole('dialog', { name: '核對交易' }));
       const group = await reopenedReview.findByRole('group', { name: '選擇同月補助案件' });
       expect(preview).toHaveBeenCalledTimes(2);
@@ -930,9 +926,7 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     expect(tableRow.queryByText('有多個候選款項')).not.toBeInTheDocument();
     fireEvent.click(tableRow.getByRole('button',{name:'核對交易 Sheet1#2'}));
     expect(onReconcile).toHaveBeenLastCalledWith(original);
-    fireEvent.click(screen.getByRole('button',{name:'查看交易 finance-import-row:101'}));
-    const details=within(screen.getByRole('dialog',{name:'待核對交易明細'}));
-    expect(details.getByText(message)).toBeVisible();
+    expect(screen.queryByRole('dialog',{name:'待核對交易明細'})).not.toBeInTheDocument();
     expect(row).toEqual(original);
   });
 
@@ -998,7 +992,7 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     ['sinopac_valid_virtual_account', null, /未留存當次未核銷原因，請進入核對確認/],
     ['unrecognized_historical_reason', null, /未留存當次未核銷原因，請進入核對確認/],
     [null, null, /未留存當次未核銷原因，請進入核對確認/],
-  ] as const)('shows the concrete reason in transaction details (%s, %s)', async (review_reason, dispatch_reason, message) => {
+  ] as const)('shows the concrete reason in the pending list and opens review from the shared entry (%s, %s)', async (review_reason, dispatch_reason, message) => {
     vi.mocked(financeImportQueryClient.listBankTransactions).mockResolvedValue({
       items: [{ ...sinopac, review_reason, dispatch_reason }],
       pending_count: 1,
@@ -1006,11 +1000,11 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     });
     render(<FinanceBankReconciliationWorkspace {...defaultProps} />);
 
-    fireEvent.click(await screen.findByRole('button', { name: '查看交易 finance-import-row:101' }));
-    const dialog = screen.getByRole('dialog', { name: '待核對交易明細' });
-    expect(within(dialog).getByRole('heading', { name: '未自動核銷原因' })).toBeVisible();
-    expect(within(dialog).getByText(message)).toBeVisible();
-    expect(onReconcile).not.toHaveBeenCalled();
+    const tableRow = within(await screen.findByRole('row', { name: /Sheet1#2/ }));
+    expect(tableRow.getByText(message)).toBeVisible();
+    fireEvent.click(tableRow.getByRole('button', { name: /核對交易/ }));
+    expect(onReconcile).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog', { name: '待核對交易明細' })).not.toBeInTheDocument();
   });
 
   it('shows recorded same-month candidates and their due dates in the existing reason field', async () => {
@@ -1027,9 +1021,9 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
 
     const reason = /同月有多筆候選期款.*第一期（到期日 2026-10-19）、第二期（到期日 2026-10-27）/;
     expect(within(await screen.findByRole('row', { name: /Sheet1#2/ })).getByText(reason)).toBeVisible();
-    fireEvent.click(screen.getByRole('button', { name: '查看交易 finance-import-row:101' }));
-    expect(within(screen.getByRole('dialog', { name: '待核對交易明細' })).getByText(reason)).toBeVisible();
-    expect(onReconcile).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: /核對交易/ }));
+    expect(onReconcile).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog', { name: '待核對交易明細' })).not.toBeInTheDocument();
   });
 
   it('keeps the reconciliation entry for a period with no due date and displays that actual cause',async()=>{
@@ -1323,7 +1317,7 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
       expect(screen.getByRole('button', { name: '確認配對' })).toBeDisabled();
       fireEvent.click(selected);
       fireEvent.click(screen.getByRole('button', { name: '確認配對' }));
-      await screen.findByRole('button', { name: '查看本案帳務' });
+      await screen.findByRole('button', { name: /開啟案件/ });
       expect(financeImportQueryClient.listBankTransactions).toHaveBeenCalledWith(expect.objectContaining({ row_id: source.row_id }), expect.anything());
       expect(post).toHaveBeenCalledWith(`/api/v1/finance-import/bank-transactions/${source.row_id}/pair`, candidate, expect.anything());
     } finally {
@@ -1366,7 +1360,7 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     } finally { readCase.mockRestore(); window.location.hash = ''; }
   });
 
-  it('keeps details read-only and requires a reason to exclude from the review drawer', async () => {
+  it('opens the shared review entry directly and requires a reason to exclude', async () => {
     window.location.hash = '#finance?tab=bank';
     let excluded = false;
     vi.mocked(financeImportQueryClient.listBankTransactions).mockImplementation(async () => ({
@@ -1376,10 +1370,8 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     const readCase = vi.spyOn(financeAccountingClient, 'query').mockRejectedValue(new Error('synthetic case'));
     try {
       render(<FinancePage />);
-      fireEvent.click(await screen.findByRole('button', { name: `查看交易 ${sinopac.row_identity}` }));
-      const detail = within(screen.getByRole('dialog', { name: '待核對交易明細' }));
-      expect(detail.queryByRole('button', { name: '移除誤匯入明細' })).not.toBeInTheDocument();
-      fireEvent.click(detail.getByRole('button', { name: '核對交易' }));
+      fireEvent.click(await screen.findByRole('button', { name: /核對交易/ }));
+      expect(screen.queryByRole('dialog', { name: '待核對交易明細' })).not.toBeInTheDocument();
       const review = within(screen.getByRole('dialog', { name: '核對交易' }));
       fireEvent.click(await review.findByRole('button', { name: '移除誤匯入明細' }));
       expect(review.getByRole('button', { name: '確認移除' })).toBeDisabled();
@@ -1444,10 +1436,10 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
       render(<FinancePage />);
       fireEvent.click(await screen.findByRole('button', { name: `核對交易 ${row.reference}` }));
       const drawer = within(screen.getByRole('dialog', { name: '核對交易' }));
-      fireEvent.click(await drawer.findByRole('button', { name: '查看本案帳務' }));
+      fireEvent.click(await drawer.findByRole('button', { name: /開啟案件/ }));
       await waitFor(() => expect(scope).toHaveBeenCalledWith('115000001', expect.anything()));
       fireEvent.click(drawer.getByRole('button', { name: '返回核對交易' }));
-      expect(await drawer.findByRole('button', { name: '查看本案帳務' })).toBeVisible();
+      expect(await drawer.findByRole('button', { name: /開啟案件/ })).toBeVisible();
       expect(drawer.queryByRole('button', { name: '單筆人工核對' })).not.toBeInTheDocument();
     } finally { scope.mockRestore(); window.location.hash = ''; }
   });
@@ -1463,7 +1455,7 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     const dialog = await screen.findByRole('dialog', { name: '匯入紀錄' });
     expect(await within(dialog).findByText('statement.xlsx', { exact: false })).toBeInTheDocument();
     expect(within(dialog).getByText('交易指紋已存在，重複列已略過')).toBeVisible();
-    expect(screen.getAllByRole('button', { name: '查看交易 finance-import-row:101' })).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: '查看交易 finance-import-row:101' })).not.toBeInTheDocument();
     expect(within(dialog).getByText('本次核銷')).toBeInTheDocument();
     expect(screen.getByLabelText('篩選銀行')).toHaveValue('sinopac');
   });

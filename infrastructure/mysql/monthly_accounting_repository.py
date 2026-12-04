@@ -119,8 +119,12 @@ class MySqlMonthlyAccountingSource:
                 "AND (due_date BETWEEN %s AND %s OR due_date IS NULL) "
                 "UNION SELECT case_no FROM staff_obligations WHERE status<>'cancelled' "
                 "AND (due_date BETWEEN %s AND %s OR due_date IS NULL) "
+                "UNION SELECT o.case_no FROM staff_obligation_installments part "
+                "JOIN staff_obligations o ON o.obligation_identity=part.obligation_identity "
+                "WHERE o.status<>'cancelled' AND part.amount_ntd>0 "
+                "AND (part.due_date BETWEEN %s AND %s OR part.due_date IS NULL) "
                 "UNION SELECT case_no FROM client_over_refund_recoveries WHERE status<>'cancelled' "
-                "UNION SELECT o.case_no FROM staff_overpayment_recoveries r JOIN staff_obligations o ON JSON_CONTAINS(r.source_obligation_identities,JSON_QUOTE(o.obligation_identity))", (start, end_date, start, end_date))
+                "UNION SELECT o.case_no FROM staff_overpayment_recoveries r JOIN staff_obligations o ON JSON_CONTAINS(r.source_obligation_identities,JSON_QUOTE(o.obligation_identity))", (start, end_date, start, end_date, start, end_date))
             return tuple(row["case_no"] for row in cursor.fetchall())
 
     def bank_facts(self, start: date, end: date):

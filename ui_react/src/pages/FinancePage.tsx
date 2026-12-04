@@ -677,6 +677,11 @@ export const FinancePage: React.FC = () => {
               onOpenGovernmentList={openGovernmentList}
               onChanged={onCaseAccountingChanged} />
           </> : <>
+            {linkedCaseNo && <div className="finance-reconciliation-return-banner">
+              <span>{bankReview.reference}</span>
+              <button type="button" className="finance-btn-secondary" disabled={bankDrawerBusy}
+                onClick={() => requestLeave(() => setBankCaseView(linkedCaseNo))}>開啟案件 {linkedCaseNo}</button>
+            </div>}
             {reviewRoute?.kind !== 'case' && <BankTransactionFacts row={scopedBatchPosted ? {...bankReview, status:'posted'} : bankReview} />}
             {bankReviewCurrent.kind === 'loading' && <p role="status">正在查詢原流水及最新核對款項…</p>}
             {bankReviewCurrent.kind === 'error' && <div role="alert">
@@ -719,8 +724,6 @@ export const FinancePage: React.FC = () => {
               <button type="button" className="finance-btn-secondary" disabled={bankDrawerBusy}
                 onClick={() => { clearScopedBankPreview(); setBankReviewManual(true); }}>單筆人工核對</button>
             )}
-            {linkedCaseNo && reviewRoute?.kind !== 'case' && <button type="button" className="finance-btn-secondary"
-              disabled={bankDrawerBusy} onClick={() => requestLeave(() => setBankCaseView(linkedCaseNo))}>查看本案帳務</button>}
             {!scopedBatchPosted && reviewedRow?.status === 'pending' && <BankTransactionReviewActions key={`bank-row-actions:${reviewedRow.row_identity}`} row={reviewedRow}
               offerPairing={reviewRoute?.kind !== 'case' && reviewRoute?.kind !== 'service-end'
                 && reviewedRow.disposition !== 'blocked' && !isBlockedTerminalReceipt(reviewedRow)}

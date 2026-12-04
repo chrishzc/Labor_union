@@ -362,3 +362,101 @@
   color: var(--md-sys-color-primary, #c2410c);
   font-weight: 700;
 }
+
+.finance-case-edit-tools { container-type: inline-size; }
+.finance-case-edit-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 16px;
+}
+.finance-case-edit-column {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--md-sys-color-outline-variant, #e7dfd8);
+  border-radius: 12px;
+}
+.finance-case-edit-column > fieldset { border: 0; margin: 0; min-width: 0; padding: 0; }
+.finance-edit-parameters-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+@container (max-width: 640px) {
+  .finance-case-edit-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* Shared hierarchy for case edits and bank reconciliation actions. */
+.finance-compact-case {
+  --case-action-accent: #8a491e;
+  --case-action-solid: #8a491e;
+  --case-action-solid-hover: #713910;
+  --case-action-outline: #ceb7a3;
+  --case-action-soft: #f9eee3;
+}
+
+.finance-compact-case :is(.finance-case-action-bar, .finance-case-edit-tools, .finance-case-subview, .finance-advanced-reconciliation-card) button:is(.finance-btn-primary, .finance-btn-secondary),
+.finance-compact-case button.finance-case-retry,
+.finance-compact-case .finance-case-edit-tools :is(button.pricing-primary, .order-terms-editor .order-v2-drawer-actions > button:only-child) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .5rem;
+  min-height: 42px;
+  padding: .58rem .95rem;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  font: inherit;
+  font-size: .875rem;
+  font-weight: 650;
+  line-height: 1.35;
+  text-align: center;
+  white-space: normal;
+  transition: background-color .16s ease, border-color .16s ease, box-shadow .16s ease;
+}
+.finance-compact-case :is(.finance-case-action-bar, .finance-case-edit-tools, .finance-case-subview, .finance-advanced-reconciliation-card) .finance-btn-primary,
+.finance-compact-case .finance-case-edit-tools :is(button.pricing-primary, .order-terms-editor .order-v2-drawer-actions > button:only-child) {
+  background: var(--case-action-solid);
+  color: #fff;
+  box-shadow: 0 1px 2px #4d260b24;
+}
+.finance-compact-case :is(.finance-case-action-bar, .finance-case-edit-tools, .finance-case-subview, .finance-advanced-reconciliation-card) .finance-btn-primary:hover:not(:disabled),
+.finance-compact-case .finance-case-edit-tools :is(button.pricing-primary, .order-terms-editor .order-v2-drawer-actions > button:only-child):hover:not(:disabled) {
+  background: var(--case-action-solid-hover);
+}
+.finance-compact-case :is(.finance-case-action-bar, .finance-case-edit-tools, .finance-case-subview, .finance-advanced-reconciliation-card) button.finance-btn-secondary,
+.finance-compact-case button.finance-case-retry {
+  background: var(--md-sys-color-surface, #fff);
+  border-color: var(--case-action-outline);
+  color: var(--case-action-accent);
+  box-shadow: none;
+}
+.finance-compact-case :is(.finance-case-action-bar, .finance-case-edit-tools, .finance-case-subview, .finance-advanced-reconciliation-card) button.finance-btn-secondary:hover:not(:disabled),
+.finance-compact-case button.finance-case-retry:hover:not(:disabled) {
+  background: var(--case-action-soft);
+  border-color: var(--case-action-accent);
+}
+.finance-compact-case .finance-case-action-bar .finance-btn-primary[aria-expanded]::after {
+  content: "";
+  display: inline-block;
+  width: .45rem;
+  height: .45rem;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-1px) rotate(45deg);
+}
+.finance-compact-case .finance-case-action-bar .finance-btn-primary[aria-expanded="true"]::after {
+  transform: translateY(1px) rotate(225deg);
+}
+.finance-compact-case :is(.finance-case-action-bar, .finance-case-edit-tools, .finance-case-subview, .finance-advanced-reconciliation-card) button:focus-visible,
+.finance-compact-case button.finance-case-retry:focus-visible {
+  outline: 2px solid var(--case-action-accent);
+  outline-offset: 3px;
+}
+.finance-compact-case :is(.finance-case-action-bar, .finance-case-edit-tools, .finance-case-subview, .finance-advanced-reconciliation-card) button:is(.finance-btn-primary, .finance-btn-secondary, .pricing-primary, .order-v2-drawer-actions > button:only-child):disabled {
+  opacity: .55;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+.finance-compact-case button.finance-case-retry { margin-inline-start: .5rem; }
+@media (pointer: coarse) {
+  .finance-compact-case :is(.finance-case-action-bar, .finance-case-edit-tools, .finance-case-subview, .finance-advanced-reconciliation-card) button:is(.finance-btn-primary, .finance-btn-secondary, .pricing-primary, .order-v2-drawer-actions > button:only-child) { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .finance-compact-case :is(.finance-case-action-bar, .finance-case-edit-tools, .finance-case-subview, .finance-advanced-reconciliation-card) button { transition: none; }
+}

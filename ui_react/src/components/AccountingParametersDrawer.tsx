@@ -29,6 +29,8 @@ interface AccountingParametersDrawerProps {
   onClose: () => void;
   onCommitted: () => Promise<void> | void;
   initialPricing?: CasePricing | null;
+  inline?: boolean;
+  onEditStateChange?: (state: { dirty: boolean; busy: boolean }) => void;
 }
 
 type BirthCount = '單胞胎' | '雙胞胎';
@@ -75,6 +77,8 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
   onClose,
   onCommitted,
   initialPricing,
+  inline = false,
+  onEditStateChange,
 }) => {
   const [current, setCurrent] = useState<CasePricing | null>(null);
   const [birthCount, setBirthCount] = useState<BirthCount | null>(null);
@@ -85,6 +89,7 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
   const [saving, setSaving] = useState<boolean>(false);
   const [error, setError] = useState<string>('');
   const [pendingSave, setPendingSave] = useState<PendingSave | null>(null);
+  const [reload, setReload] = useState(0);
   const [saveNotice, setSaveNotice] = useState('');
   const { requestLeave } = useUnsavedNavigation();
   const inFlight = useRef<boolean>(false);
@@ -111,6 +116,12 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
   const drawerRef = useUnsavedChanges('更正本案計價參數', [...birthDraftChanges, ...pricingDraftChanges], {
     busy: isOpen && (saving || saveUncertain),
   });
+  const editing = birthDraftChanges.length > 0 || pricingDraftChanges.length > 0;
+  const editBusy = isOpen && (saving || saveUncertain || pendingSave?.stage === 'confirm');
+  useEffect(() => {
+    onEditStateChange?.({ dirty: editing, busy: editBusy });
+  }, [onEditStateChange, editing, editBusy]);
+  useEffect(() => () => onEditStateChange?.({ dirty: false, busy: false }), [onEditStateChange]);
   const resetPricingForOpen = useEffectEvent(() => {
     const fallback = initialPricing?.case_no === caseNo ? initialPricing : null;
     setCurrent(fallback);
@@ -145,7 +156,7 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
       setLoading(false);
     });
     return () => controller.abort();
-  }, [isOpen, caseNo]);
+  }, [isOpen, caseNo, reload]);
 
   if (!isOpen) return null;
 
@@ -263,7 +274,9 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
       setPendingSave(null);
       stage = 'refresh';
       await onCommitted();
-      if (command.kind === 'standard') onClose();
+      if (command.kind === 'standard') {
+        if (inline) setReload(value => value + 1); else onClose();
+      }
     } catch (err: unknown) {
       const owner = stage === 'birth' || (stage === 'preview' && submitBirth) ? '胎數' : '計價參數';
       const outcomeUncertain = (stage === 'birth' || stage === 'pricing')
@@ -293,35 +306,9 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
     }
   };
 
-  return (
-    <div
-      className="drawer-backdrop open"
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !saving && !saveUncertain) close();
-      }}
-      role="dialog"
-      aria-modal="true"
-      aria-label="調整本案帳務參數抽屜"
-    >
-      <div ref={drawerRef} className="drawer-container drawer-size-normal" onClick={(e) => e.stopPropagation()}>
-        {/* 抽屜標題列 */}
-        <div className="drawer-header">
-          <div className="drawer-title">
-            <span>調整本案帳務參數 · {caseNo}</span>
-          </div>
-          <button
-            type="button"
-            className="drawer-close-btn"
-            disabled={saving || saveUncertain}
-            onClick={close}
-            title="關閉抽屜"
-          >
-            ✕
-          </button>
-        </div>
-
+  const form = (<>
         {/* 抽屜內容主體 */}
-        <div className="drawer-body">
+        <div className={inline ? "finance-edit-parameters-body" : "drawer-body"}>
           <div className="case-banner-note" style={{ margin: '0 0 16px 0' }}>
             <span>💡</span>
             <span>
@@ -557,7 +544,7 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
         </div>
 
         {/* 抽屜底部操作按鈕 */}
-        <div className="drawer-footer">
+        <div className={inline ? "finance-edit-parameters-actions" : "drawer-footer"}>
           <button
             type="button"
             className="finance-btn-secondary"
@@ -579,6 +566,37 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
               : '儲存本案帳務參數並重算'}
           </button>
         </div>
+  </>);
+  if (inline) return <div ref={drawerRef}>{form}</div>;
+
+  return (
+    <div
+      className="drawer-backdrop open"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !saving && !saveUncertain) close();
+      }}
+      role="dialog"
+      aria-modal="true"
+      aria-label="調整本案帳務參數抽屜"
+    >
+      <div ref={drawerRef} className="drawer-container drawer-size-normal" onClick={(e) => e.stopPropagation()}>
+        {/* 抽屜標題列 */}
+        <div className="drawer-header">
+          <div className="drawer-title">
+            <span>調整本案帳務參數 · {caseNo}</span>
+          </div>
+          <button
+            type="button"
+            className="drawer-close-btn"
+            disabled={saving || saveUncertain}
+            onClick={close}
+            title="關閉抽屜"
+          >
+            ✕
+          </button>
+        </div>
+
+        {form}
       </div>
     </div>
   );
