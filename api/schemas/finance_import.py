@@ -52,12 +52,16 @@ class MonthlyAccountingRowView(MonthlyAccountingRow):
     other_in_ntd: ExactNtd = 0
     other_out_ntd: ExactNtd = 0
     cash_by_flow: dict[str, ExactNtd] | None = None
+    sinopac_out_ntd: ExactNtd = 0
+    taishin_out_ntd: ExactNtd = 0
 
 
 @dataclass(frozen=True)
 class MonthlyAccountingReportView(MonthlyAccountingReport):
     rows: tuple[MonthlyAccountingRowView, ...]
     recognitions: tuple[AccountingRecognitionView, ...] = ()
+    undated_payable_ntd: ExactNtd = 0
+    undated_items: tuple[MonthlyAccountingItemView, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -231,12 +235,14 @@ class SubsidyPlanPreviewView(_StrictModel):
     payables: list[SubsidyPlanPayableView]
     blocker: str | None
     preview_fingerprint: str
+    manual_adjustment_reminder: str | None = None
 
 
 class SubsidyPlanApplyView(_StrictModel):
     case_no: str
     applied_version: int = Field(gt=0)
     plan: CaseSubsidyPlanView
+    manual_adjustment_reminder: str | None = None
 
 
 class CollectionProgressView(_StrictModel):

@@ -255,7 +255,8 @@ def preview_subsidy_plan(case_no: str, body: SubsidyPlanBody,
         return BaseResponse(data=SubsidyPlanPreviewView(case_no=preview.case_no,scheme=preview.scheme,
             plan_version=preview.plan_version,subsidy_ntd=preview.subsidy_ntd,total_ntd=preview.total_ntd,
             confirmation_only=preview.confirmation_only,payables=[asdict(p) for p in preview.payables],
-            blocker=preview.blocker,preview_fingerprint=preview.fingerprint.value))
+            blocker=preview.blocker,preview_fingerprint=preview.fingerprint.value,
+            manual_adjustment_reminder=preview.manual_adjustment_reminder))
     except (LookupError, ValueError, MySQLError) as error:
         raise _error(error) from None
 
@@ -268,7 +269,8 @@ def save_subsidy_plan(case_no: str, body: SubsidyPlanBody,
         arguments = {'preview_fingerprint': body.preview_fingerprint} if body.preview_fingerprint is not None else {}
         result = application.save_subsidy_plan(case_no, body.scheme, body.expected_version, idempotency_key, _actor(principal), **arguments)
         return BaseResponse(data=SubsidyPlanApplyView(case_no=result.case_no, applied_version=result.applied_version,
-            plan=_subsidy_plan_view(result.plan)), message="人工方案已保存；原各期金額及實際收付不變")
+            plan=_subsidy_plan_view(result.plan), manual_adjustment_reminder=result.manual_adjustment_reminder),
+            message=result.manual_adjustment_reminder or "人工方案已保存；原各期金額及實際收付不變")
     except (LookupError, ValueError, MySQLError) as error:
         raise _error(error) from None
 
