@@ -22,6 +22,7 @@ from subsystems.orders.terms_workflow import (
 )
 from subsystems.scheduling.assignment_plan_impacts import (
     AssignmentPlanDomainImpact,
+    FrozenClientFinanceAssignmentPayload,
     OrdersAssignmentImpactPayload,
     build_client_finance_assignment_impact,
     build_orders_assignment_impact,
@@ -43,6 +44,8 @@ class MySqlClientFinanceAssignmentImpactPort:
         scheduling_result,
     ) -> None:
         impact = _domain_impact(candidate)
+        if impact.payload is None or isinstance(impact.payload, FrozenClientFinanceAssignmentPayload):
+            return
         command = ClientFinanceImpactPersistenceCommand(
             candidate=impact.payload,
             idempotency_key=context.idempotency_key,
@@ -70,6 +73,8 @@ class MySqlPayrollAssignmentImpactPort:
         scheduling_result,
     ) -> None:
         impact = _domain_impact(candidate)
+        if impact.payload is None:
+            return
         command = PayrollImpactPersistenceCommand(
             candidate=impact.payload,
             assignment_resolution=scheduling_result.assignment_resolution,

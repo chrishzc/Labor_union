@@ -298,3 +298,13 @@ def test_intervened_service_date_replacement_preserves_original_ledgers_and_retu
         assert cursor.fetchone()["aggregate_version"] == cf_ver_before
         cursor.execute("SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s", (_CASE_NO,))
         assert cursor.fetchone()["aggregate_version"] == pr_ver_before
+        assert preview.funding_review_staff == ()
+        assert receipt.funding_review_pending is False
+        cursor.execute(
+            "SELECT facts_snapshot FROM order_lifecycle_state_events "
+            "WHERE case_no=%s AND trigger_event='official_service_attribution_corrected' ORDER BY id DESC LIMIT 1",
+            (_CASE_NO,),
+        )
+        snap = json.loads(cursor.fetchone()["facts_snapshot"])
+        assert snap["accounting_freeze_reminder"] == ACCOUNTING_FREEZE_REMINDER
+        assert "funding_review" not in snap

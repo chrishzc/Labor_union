@@ -64,6 +64,7 @@ class AssignmentPlanPreviewView(BaseModel):
     payroll_impact: dict[str, Any]
     orders_impact: dict[str, Any]
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    accounting_freeze_reminder: str | None = None
 
 
 class AssignmentPlanReceiptView(BaseModel):
@@ -78,6 +79,7 @@ class AssignmentPlanReceiptView(BaseModel):
     cancelled_assignment_ids: list[int]
     created_assignment_keys: list[str]
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    accounting_freeze_reminder: str | None = None
 
 
 class AssignmentPlanTypedErrorView(BaseModel):

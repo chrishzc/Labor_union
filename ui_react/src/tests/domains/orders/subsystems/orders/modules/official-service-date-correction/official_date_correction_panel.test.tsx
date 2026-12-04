@@ -168,6 +168,31 @@ it('adds a fourth calendar and previews transfers from multiple source blocks in
   });
 });
 
+it('displays accounting_freeze_reminder when attribution preview returns frozen accounting', async () => {
+  const reminder = '此案已有核銷／手動調整紀錄，帳務未自動重算，請至應收／應付頁面手動確認差額';
+  const day = '2099-11-25';
+  mocks.previewAttribution.mockClear().mockResolvedValue({
+    proposed_assignments: [{ staff_id: 8, service_dates: [day] }],
+    staff_entitlements: [], funding: [], paid_obligations: [], manual_amounts: [],
+    funding_review_pending: false,
+    accounting_freeze_reminder: reminder,
+  });
+  render(<OrderServiceAttributionPanel caseNo="ISSUE-346" upcomingOnly onSaved={vi.fn()} onBusyChange={vi.fn()}
+    segments={[{
+      assignment_id: 13, staff_id: 7, candidate_key: null, sequence: 1,
+      assigned_start_date: day, assigned_end_date: day, official_service_dates: [day],
+      actual_hours: null, lineage_source_assignment_ids: [],
+    }]} />);
+  fireEvent.click(screen.getByRole('button', { name: '＋ 新增月嫂' }));
+  fireEvent.change(screen.getByLabelText('選擇月嫂'), { target: { value: '8' } });
+  const target = within(screen.getByRole('region', { name: '月嫂 8' }));
+  fireEvent.click(target.getByRole('button', { name: /2099-11-25.*目前由 月嫂 7/ }));
+  fireEvent.change(screen.getByLabelText('調整與代班協調依據（必填）'), { target: { value: '電話確認' } });
+  fireEvent.change(screen.getByLabelText('調整原因（必填）'), { target: { value: '交接' } });
+  fireEvent.click(screen.getByRole('button', { name: '預覽排班與帳務' }));
+  expect(await screen.findByText(reminder)).toBeVisible();
+});
+
 describe('official date correction panel', () => {
   beforeEach(() => {
     vi.clearAllMocks();

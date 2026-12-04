@@ -491,18 +491,15 @@ def _attribution_preview(facts, terms, payable_versions, change, manual_amounts=
         assignments, (),
     )
     dates_changed = set(official_days) != set(resulting_dates)
-    accounting_freeze_reminder = (
-        ACCOUNTING_FREEZE_REMINDER
-        if dates_changed and bool(getattr(terms, "accounting_frozen", False))
-        else None
-    )
     tiered_staff = {item.staff_id for item in terms.payroll.source_terms if item.tiered}
     manual_split = any(item.kind != "unsplit" and item.staff_id not in tiered_staff for item in funding.sources)
-    review_staff = (
-        () if accounting_freeze_reminder is not None
-        else tuple(sorted(affected)) if funding.pending_event_id is not None or manual_split else ()
+    accounting_freeze_reminder = (
+        ACCOUNTING_FREEZE_REMINDER
+        if bool(getattr(terms, "accounting_frozen", False)) or manual_split
+        else None
     )
-    review_roots = tuple(sorted({item.identity for item in funding.sources})) if review_staff else ()
+    review_staff = ()
+    review_roots = ()
     payroll_facts = _payroll_facts_with_recalculated_due_date(
         terms.payroll, max(official_days), max(resulting_dates),
     )

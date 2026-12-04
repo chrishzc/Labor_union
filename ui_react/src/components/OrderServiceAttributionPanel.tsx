@@ -168,6 +168,8 @@ export function OrderServiceAttributionPanel({ caseNo, segments, onSaved, onBusy
         原應付 NT$ {item.before_ntd.toLocaleString('zh-TW')} · 已核銷 {item.settled_ntd === null ? '待核對' : `NT$ ${item.settled_ntd.toLocaleString('zh-TW')}`} ·
         調整後應付 {item.after_ntd === null ? '待核對' : `NT$ ${item.after_ntd.toLocaleString('zh-TW')}`}
       </p>)}
+      {pending.preview.accounting_freeze_reminder &&
+        <p role="status">{pending.preview.accounting_freeze_reminder}</p>}
       {pending.preview.funding_review_pending &&
         <p role="status">正式排班可先儲存。受影響的人工分期將列為帳務待核對，待補齊各區段補助金額後再拆付。</p>}
       {!pending.preview.funding_review_pending && pending.preview.paid_obligations.map((item, index) => <p key={index}>{staff.label(item.staff_id)} · 原應付 NT$ {item.before_ntd.toLocaleString('zh-TW')} · 原實付 NT$ {item.paid_ntd.toLocaleString('zh-TW')} · 新增追償 NT$ {item.recovery_increase_ntd.toLocaleString('zh-TW')}</p>)}

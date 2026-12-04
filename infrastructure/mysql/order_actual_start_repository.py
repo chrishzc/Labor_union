@@ -172,8 +172,12 @@ class MySqlOrderActualStartRepository:
                 ))
 
     def load_for_preview(self, case_no: str) -> ActualStartWorkflowContext:
+        from infrastructure.mysql.accounting_freeze import is_case_accounting_intervened
+
         with self._connection.cursor() as cursor:
             shared_facts = load_actual_start_preview_facts(cursor, case_no)
+            if shared_facts.scheduling.segments and is_case_accounting_intervened(cursor, case_no, lock=False):
+                shared_facts = replace(shared_facts, accounting_frozen=True)
             reconfirmation = _load_reconfirmation_facts(
                 cursor,
                 case_no,
@@ -190,12 +194,16 @@ class MySqlOrderActualStartRepository:
         case_no: str,
         preflight_staff_ids: tuple[int, ...],
     ) -> ActualStartWorkflowContext:
+        from infrastructure.mysql.accounting_freeze import is_case_accounting_intervened
+
         with self._connection.cursor() as cursor:
             shared_facts = load_actual_start_locked_facts(
                 cursor,
                 case_no,
                 preflight_staff_ids,
             )
+            if shared_facts.scheduling.segments and is_case_accounting_intervened(cursor, case_no, lock=True):
+                shared_facts = replace(shared_facts, accounting_frozen=True)
             reconfirmation = _load_reconfirmation_facts(
                 cursor,
                 case_no,
@@ -652,33 +660,13 @@ class MySqlOrderActualStartRepository:
             OrderLifecycleStatus.ESTABLISHED_UNSERVED.value,
         ):
             return
+        from infrastructure.mysql.accounting_freeze import is_case_accounting_intervened
         from infrastructure.mysql.automatic_client_accounting import synchronize_client_charges
-        from infrastructure.mysql.holiday_repricing import load_frozen_holiday_amounts
-        from infrastructure.mysql.order_terms_read_model import _enabled_holiday_dates, select_order
         from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
         from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
 
         with self._connection.cursor() as cursor:
-            order = select_order(cursor, request.case_no, lock=True)
-            enabled_holidays = _enabled_holiday_dates(cursor, order, lock=True)
-            new_dates = {
-                day
-                for item in preview.scheduling.assignments
-                for day in item.service_dates
-            }
-            frozen = load_frozen_holiday_amounts(cursor, request.case_no, lock=True)
-            prior_holiday = False
-            if frozen is not None and enabled_holidays:
-                prior_holiday = any(day in enabled_holidays for day in new_dates)
-                if not prior_holiday:
-                    cursor.execute(
-                        "SELECT 1 FROM staff_schedule s JOIN scheduling_generations g ON g.id=s.generation_id "
-                        "WHERE g.case_no=%s AND s.is_work_day=1 AND s.is_double_pay=1 LIMIT 1 FOR UPDATE",
-                        (request.case_no,),
-                    )
-                    prior_holiday = cursor.fetchone() is not None
-            if frozen is not None and prior_holiday:
-                # 22A bilateral protection: preserve already-paid/reconciled amounts when holidays are involved.
+            if is_case_accounting_intervened(cursor, request.case_no, lock=True):
                 return
             synchronize_client_charges(
                 cursor,
@@ -1091,6 +1079,11 @@ def _receipt_from_payload(payload: Mapping[str, Any]) -> OrderTermsReceipt:
         preview_fingerprint=PreviewFingerprint(
             _required_text(payload, "preview_fingerprint")
         ),
+        accounting_freeze_reminder=(
+            payload.get("accounting_freeze_reminder")
+            if isinstance(payload.get("accounting_freeze_reminder"), str)
+            else None
+        ),
     )
     if "service_date_adjustment_reset" not in payload:
         return receipt
@@ -1137,6 +1130,8 @@ def _receipt_payload(receipt):
         "scheduling_version": receipt.scheduling_version,
         "service_data_lock_formed": receipt.service_data_lock_formed,
     }
+    if getattr(receipt, "accounting_freeze_reminder", None) is not None:
+        payload["accounting_freeze_reminder"] = receipt.accounting_freeze_reminder
     if isinstance(receipt, ActualStartRescheduleReceipt):
         reset = receipt.service_date_adjustment_reset
         assert reset.confirmed_version is not None
@@ -1177,9 +1172,8 @@ def _validate_receipt_columns(row, receipt):
 
 
 def _require_exact_receipt_keys(payload):
-    if set(payload) not in (
-        _RECEIPT_PAYLOAD_KEYS, _RECEIPT_PAYLOAD_KEYS | {"service_date_adjustment_reset"},
-    ):
+    keys = set(payload)
+    if not (_RECEIPT_PAYLOAD_KEYS <= keys and keys <= (_RECEIPT_PAYLOAD_KEYS | {"service_date_adjustment_reset", "accounting_freeze_reminder"})):
         raise ValueError("actual_start_receipt_integrity_violation")
 
 

@@ -64,6 +64,7 @@ const ReceiptSchema = z.object({
   })),
   preview_fingerprint: z.string(),
   funding_review_pending: z.boolean().default(false),
+  accounting_freeze_reminder: z.string().nullable().optional(),
 });
 
 const AttributionPreviewSchema = z.object({
@@ -72,6 +73,7 @@ const AttributionPreviewSchema = z.object({
   scheduling_version: z.number().int(),
   preview_fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
   funding_review_pending: z.boolean().default(false),
+  accounting_freeze_reminder: z.string().nullable().optional(),
   proposed_assignments: z.array(AssignmentSchema.pick({ staff_id: true, service_dates: true })),
   staff_entitlements: z.array(z.object({ staff_id: z.number().int(), amount_ntd: z.number().int() })),
   manual_amounts: z.array(z.object({ staff_id: z.number().int(), previous_calculated_ntd: z.number().int(), manual_ntd: z.number().int() })).default([]),

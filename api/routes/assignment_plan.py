@@ -315,6 +315,11 @@ def _preview_payload(preview) -> dict[str, Any]:
         "payroll_impact": _materialize(preview.payroll_impact),
         "orders_impact": _materialize(preview.orders_impact),
         "preview_fingerprint": preview.fingerprint.value,
+        **(
+            {"accounting_freeze_reminder": preview.accounting_freeze_reminder}
+            if getattr(preview, "accounting_freeze_reminder", None) is not None
+            else {}
+        ),
     }
 
 
