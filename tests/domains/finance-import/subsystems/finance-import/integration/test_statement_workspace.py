@@ -559,6 +559,26 @@ def test_monthly_projects_complete_staff_portions_by_due_month_and_keeps_undated
     assert [(item.identity, item.due_date) for item in october_only.undated_items] == [("payroll:2", None)]
 
 
+def test_monthly_undated_payables_include_only_positive_remaining_balances():
+    from dataclasses import replace
+    from subsystems.staff_payables.case_accounting_query import StaffAccountingItem
+
+    query, today = _monthly_query()
+    original_query = query.case_query
+    unpaid = StaffAccountingItem("unpaid-without-date", "payable", "薪資", "staff", 2000, 0, False, "1", None)
+    paid = replace(unpaid, identity="paid-without-date", expected_ntd=5000, actual_ntd=5000, has_payment=True)
+
+    def case_query(case_no):
+        case = original_query(case_no)
+        return replace(case, client_items=(), staff_items=(paid, unpaid)) if case_no == "S2" else case
+
+    query.case_query = case_query
+    report = query.query("2026-09", "2026-10", "subsidy", today=today)
+    assert report.undated_payable_ntd == 2000
+    assert [(item.identity, item.remaining_ntd) for item in report.undated_items] == [("unpaid-without-date", 2000)]
+    assert all(row.remaining_out_ntd == 0 for row in report.rows)
+
+
 def test_monthly_does_not_guess_bank_or_split_when_staff_portions_do_not_reconcile():
     from dataclasses import replace
     from datetime import date

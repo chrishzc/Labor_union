@@ -1,4 +1,3 @@
-import { taipeiDate } from '../shared/taipeiTime';
 /**
  * File: FinancePage.tsx
  * Description: 呈現帳務四大工作區（案件帳務、銀行對帳、政府補助清單、每月帳務）並協調銀行對帳單匯入與自動核銷生命週期。
@@ -37,10 +36,6 @@ const FINANCE_OUTCOME_POLL_DELAY_MS = 500;
 
 function canApplyImportedBatch(preview: FinanceImportBatchPreview): boolean {
   return preview.apply_allowed && preview.counts.ready_dispatch > 0;
-}
-
-function currentMonth(): string {
-  return taipeiDate().slice(0, 7);
 }
 
 function normalizeFinanceTab(tab: string | null, overdue: boolean, hasCaseNo: boolean): FinanceTab {
@@ -135,13 +130,9 @@ export const FinancePage: React.FC = () => {
   const [bankReviewBusy, setBankReviewBusy] = useState(false);
   const [bankRowActionBusy, setBankRowActionBusy] = useState(false);
   const [caseClientName, setCaseClientName] = useState('');
-  const [monthlyRange, setMonthlyRange] = useState<AccountingRange>(() => (
-    views.finance.selection.monthlyRange ?? {
-      start_month: currentMonth(),
-      end_month: currentMonth(),
-      category: 'all',
-    }
-  ));
+  const [monthlyRange, setMonthlyRange] = useState<AccountingRange | undefined>(
+    () => views.finance.selection.monthlyRange ?? undefined,
+  );
 
   const openCase = (caseNo: string) => {
     closeCase();
