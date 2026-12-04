@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 from infrastructure.mysql.background_job_repository import BackgroundJobRepository
 from shared_kernel.clock import TAIPEI_TIME_ZONE
@@ -36,7 +36,7 @@ class MySqlDueOrderAutoCompletionRepository:
         with self._connection.cursor() as cursor:
             cursor.execute(
                 _DUE_ORDER_SQL,
-                (evaluation, evaluation, after_case_no or "", limit),
+                (evaluation, after_case_no or "", limit),
             )
             rows = cursor.fetchall()
         return tuple(_due_order(row) for row in rows)
@@ -87,14 +87,11 @@ def _due_order(row: dict[str, Any]) -> DueOrderAutoCompletion:
         case_no=str(row["case_no"]),
         lifecycle_version=int(row["lifecycle_version"]),
         completion_instant=completion.replace(tzinfo=TAIPEI_TIME_ZONE),
-        completion_kind=cast(
-            Literal["normal", "historical"], str(row["completion_kind"])
-        ),
     )
 
 
 _DUE_ORDER_SQL = """
-SELECT due.case_no,due.lifecycle_version,due.completion_instant,due.completion_kind
+SELECT due.case_no,due.lifecycle_version,due.completion_instant
 FROM (
     SELECT
         orders.case_no,
@@ -109,8 +106,7 @@ FROM (
                 DATE_ADD(orders.actual_end_date, INTERVAL orders.service_end_day_offset DAY),
                 orders.service_end_time
             )
-        END AS completion_instant,
-        'normal' AS completion_kind
+        END AS completion_instant
     FROM orders
     JOIN scheduling_aggregates aggregate_root
       ON aggregate_root.case_no = orders.case_no
@@ -175,17 +171,6 @@ FROM (
        )
        AND completion_instant <= %s
 
-    UNION ALL
-
-    SELECT
-        orders.case_no,
-        orders.lifecycle_version,
-        TIMESTAMP(DATE_ADD(orders.actual_end_date, INTERVAL 1 DAY), '00:00:00'),
-        'historical'
-    FROM orders
-    WHERE orders.status = '歷史訂單－服務中'
-      AND orders.actual_end_date IS NOT NULL
-      AND orders.actual_end_date < DATE(%s)
 ) AS due
 WHERE due.case_no > %s
 ORDER BY due.case_no

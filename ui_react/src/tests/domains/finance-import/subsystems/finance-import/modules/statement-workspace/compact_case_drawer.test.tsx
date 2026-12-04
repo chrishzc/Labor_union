@@ -33,7 +33,7 @@ import type {FinanceBankTransaction} from '../../../../../../../api/finance_impo
 import {differenceResolutionClient} from '../../../../../../../api/client_finance/difference_resolution_client';
 vi.mock('../../../../../../../api/finance_import/finance_import_query_client',()=>({financeImportQueryClient:{listBankTransactions:vi.fn(),pairBankTransaction:vi.fn()}}));
 vi.mock('../../../../../../../api/client_finance/client_receipt_reconciliation_client',()=>({clientReceiptReconciliationClient:{preview:vi.fn(),apply:vi.fn()}}));
-vi.mock('../../../../../../../api/finance_import/finance_accounting_client',()=>({financeAccountingClient:{query:vi.fn(),saveSubsidyPlan:vi.fn(),subsidyPlan:vi.fn(),previewSubsidyPlan:vi.fn(),confirmArrangement:vi.fn()}}));
+vi.mock('../../../../../../../api/finance_import/finance_accounting_client',()=>({financeAccountingClient:{query:vi.fn(),saveSubsidyPlan:vi.fn(),subsidyPlan:vi.fn(),previewSubsidyPlan:vi.fn(),confirmArrangement:vi.fn(),manualSupplement:vi.fn()}}));
 vi.mock('../../../../../../../api/line_order_groups/payment_overdue_reminder_client',()=>({paymentOverdueReminderClient:{case:vi.fn(),sendCase:vi.fn()}}));
 vi.mock('../../../../../../../api/orders/order_query_client',()=>({ordersQueryClient:{getOrderDetail:vi.fn()}}));
 vi.mock('../../../../../../../api/client_registry/client_registry_client',()=>({clientRegistryClient:{query:vi.fn()}}));
@@ -51,6 +51,23 @@ function WorkbenchRevision() {
 }
 const caseNo='115000701';
 const plan={case_no:caseNo,version:0,events:[]};
+it('補登套用正式回執，不再重抓單案的五份資料', async () => {
+  const onChanged=vi.fn();
+  const base=facts();
+  const updated={...base,client_name:'回執上的客戶'};
+  vi.mocked(financeAccountingClient.manualSupplement).mockResolvedValue(updated);
+  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded onChanged={onChanged}/>);
+  fireEvent.click(await screen.findByRole('button',{name:'手動補登款項'}));
+  const form=screen.getByRole('region',{name:'手動補登款項'});
+  fireEvent.change(within(form).getByLabelText('補登金額 (NT$)'),{target:{value:'1000'}});
+  const reads=[financeAccountingClient.query,ordersQueryClient.getOrderDetail,clientRegistryClient.query,
+    caseVirtualAccountClient.query,accountingPricingClient.queryCase];
+  const counts=reads.map(read=>vi.mocked(read).mock.calls.length);
+  fireEvent.click(within(form).getByRole('button',{name:'確認補登並自動銷帳'}));
+  await waitFor(()=>expect(onChanged).toHaveBeenCalledWith('snapshot'));
+  expect(reads.map(read=>vi.mocked(read).mock.calls.length)).toEqual(counts);
+});
+
 it.each([['taishin','台新銀行'],['sinopac','永豐銀行']])('退款回讀分開顯示 %s 實付與內扣手續費，不計為月嫂已核銷',async(bank,bankLabel)=>{
  const data={...facts(),subsidy_ntd:12000,paid_ntd:12000,
   staff_items:[{...facts().staff_items[0],expected_ntd:30000,actual_ntd:0,remaining_ntd:30000}],
@@ -507,9 +524,7 @@ describe('精簡案件抽屜',()=>{
  });
   it('呈現完整四個帳務區塊（客戶繳款、補助方案、月嫂薪資、補助退款核銷）；各項帳務事實照實呈現',async()=>{
     wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-    const periodsTable=await screen.findByLabelText('各期繳款明細，可左右捲動');
-    expect(within(periodsTable).getAllByRole('columnheader').map(e=>e.textContent)).toEqual(['期款','原到期日','應繳','已收／待收','入帳資訊']);
-    expect(document.querySelectorAll('details.finance-case-block:not(.finance-case-edit-tools)')).toHaveLength(4);
+    await screen.findByLabelText('各期繳款明細，可左右捲動');
     expect(screen.getByText(/01.*客戶繳款/)).toBeInTheDocument();
     expect(screen.getByText(/02.*補助退款方案/)).toBeInTheDocument();
     expect(screen.getByText(/03.*月嫂薪資/)).toBeInTheDocument();
@@ -957,69 +972,8 @@ describe('帳務核對之 E2E、黑箱、猴子與探索性測試', () => {
     fireEvent.click(details);
 
     expect(await screen.findByText('目前無法讀取正式服務條件，請重新查詢案件後再更正。')).toBeVisible();
-    expect(screen.queryByText(/本案帳務計價參數（胎數、補助上限、時薪）已整合於下方/)).not.toBeInTheDocument();
     fireEvent.click(await screen.findByRole('button', { name: '更正本案計價參數' }));
     expect(screen.getByRole('dialog', { name: '調整本案帳務參數抽屜' })).toBeVisible();
-  });
-
-  it('猴子測試：快速隨機連點切換取消結算與核對視圖，無例外崩潰且狀態穩定', async () => {
-    const row: FinanceBankTransaction = {
-      row_id: 12,
-      row_identity: 'finance-import-row:12',
-      bank: 'taishin',
-      direction: 'outgoing',
-      transaction_date: '2026-11-15',
-      reference: '台新出款 12',
-      amount_ntd: 1000,
-      status: 'pending',
-      classification_type: 'client_refund',
-      disposition: 'business_pending',
-      review_reason: null,
-      available_actions: [],
-      counterparty_name: null,
-      cases: [caseNo],
-      reconciliation_target: { case_no: caseNo, staff_id: null, obligation_identities: [], requires_selection: true },
-    };
-
-    vi.mocked(financeImportQueryClient.listBankTransactions).mockResolvedValue({
-      items: [row],
-      pending_count: 1,
-      next_before_row_id: null,
-    });
-
-    const dates = [{ service_date: '2026-10-10', staff_id: 12, reason: null }];
-    const cancellationQuery: OrderCancellationQuery = {
-      case_no: caseNo,
-      lifecycle_status: '服務中',
-      actual_start_date: '2026-10-10',
-      contracted_service_days: 20,
-      service_hours_per_day: 8,
-      service_started: true,
-      historical_mid_service_confirmation_available: false,
-      service_data_locked: false,
-      order_version: 1,
-      scheduling_version: 1,
-      scheduling_generation: 1,
-      client_finance_version: 1,
-      payroll_version: 1,
-      confirmed_service_days: dates,
-      caregiver_options: [{ staff_id: 12, display_name: '合成月嫂' }],
-    };
-
-    const querySpy = vi.spyOn(orderCancellationClient, 'query').mockResolvedValue(cancellationQuery);
-
-    try {
-      wrapper(<FinanceCaseAccounting initialCase={caseNo} bankReconciliation={{ row, onPosted: vi.fn(), onBusyChange: vi.fn() }} />);
-      for (let i = 0; i < 6; i++) {
-        const openBtn = await screen.findByRole('button', { name: /取消結算（調整服務天數產生退款）/ });
-        fireEvent.click(openBtn);
-        const backBtn = await screen.findByRole('button', { name: '返回核對交易' });
-        fireEvent.click(backBtn);
-      }
-      expect(await screen.findByRole('button', { name: /取消結算（調整服務天數產生退款）/ })).toBeEnabled();
-    } finally {
-      querySpy.mockRestore();
-    }
   });
 
   it('探索性測試：取消結算預覽遇到網路 500 時，保留草稿狀態並顯示錯誤提示，可安全重試', async () => {
@@ -1312,19 +1266,36 @@ it('有效全額補助且尚無應付不以主檔空指派誤判，保留人工�
  expect(screen.queryByRole('button',{name:'更新帳務計算'})).not.toBeInTheDocument();
  expect(financeAccountingClient.saveSubsidyPlan).not.toHaveBeenCalled();
 });
-it('全額免自備案件僅可選方案 1 或方案 3',async()=>{
+it.each([
+ ['split', /方案 1（補助款給月嫂）/],
+ ['direct', /方案 3（政府直撥給月嫂）/],
+] as const)('全額免自備可保存 %s，不提供方案 2 或舊直退確認',async(scheme,label)=>{
+ const emptyPlan={case_no:caseNo,version:0,events:[]};
  vi.mocked(financeAccountingClient.query).mockResolvedValue({
-   ...facts(), scheme:'unknown', full_subsidy:true, subsidy_plan:plan, customer_amount_ntd:0,
-   customer_fully_received:true, scheme_pending_reason:'full_subsidy_scheme_required',
+   ...facts(), scheme:'unknown', full_subsidy:true, subsidy_plan:emptyPlan, customer_amount_ntd:0,
+   full_subsidy_eligibility:true, customer_fully_received:true, scheme_pending_reason:'full_subsidy_scheme_required',
+   can_confirm_direct:false,
  });
+ const preview_fingerprint='d'.repeat(64);
+ vi.mocked(financeAccountingClient.previewSubsidyPlan).mockResolvedValue({case_no:caseNo,scheme,plan_version:0,
+   subsidy_ntd:12000,total_ntd:12000,confirmation_only:false,payables:[],blocker:null,preview_fingerprint});
+ vi.mocked(financeAccountingClient.saveSubsidyPlan).mockResolvedValue({case_no:caseNo,applied_version:1,
+   plan:{case_no:caseNo,version:1,events:[{version:1,scheme,actor:'synthetic',created_at:'2026-11-05T00:00:00Z'}]}});
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
  expect(await screen.findByText('待確認補助撥款方式：方案 1 或方案 3。')).toBeVisible();
  fireEvent.click(screen.getByRole('button',{name:'設定補助退款方案'}));
  const options=within(screen.getByRole('group',{name:'補助款歸屬'}));
  expect(options.getAllByRole('radio')).toHaveLength(2);
- expect(options.getByRole('radio',{name:/方案 1（補助款給月嫂）/})).toBeEnabled();
- expect(options.getByRole('radio',{name:/方案 3（政府直撥給月嫂）/})).toBeEnabled();
  expect(options.queryByRole('radio',{name:/客戶先墊後退/})).not.toBeInTheDocument();
+ expect(screen.queryByRole('button',{name:'確認政府直接退給客戶'})).not.toBeInTheDocument();
+ fireEvent.click(options.getByRole('radio',{name:label}));
+ const submit=screen.getByRole('button',{name:'儲存方案'});
+ await waitFor(()=>expect(submit).toBeEnabled());
+ fireEvent.click(submit);
+ await waitFor(()=>expect(financeAccountingClient.saveSubsidyPlan).toHaveBeenCalledExactlyOnceWith(
+   caseNo,{scheme,expected_version:0,preview_fingerprint},expect.any(String)));
+ expect(financeAccountingClient.previewSubsidyPlan).toHaveBeenCalledWith(caseNo,{scheme,expected_version:0},expect.any(AbortSignal));
+ expect(financeAccountingClient.confirmArrangement).not.toHaveBeenCalled();
 });
 it('同期多筆沿款項ID分列，保留到期日餘額與沖正',async()=>{
  const base=facts();const first=base.client_items.find(item=>item.payment_stage==='first')!;

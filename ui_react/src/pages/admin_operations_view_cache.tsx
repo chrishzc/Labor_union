@@ -84,7 +84,7 @@ export function isFresh(snapshot: { updatedAt: number; invalidated: boolean } | 
   return snapshot !== undefined && !snapshot.invalidated && Date.now() - snapshot.updatedAt < ADMIN_VIEW_FRESH_MS;
 }
 
-export function isViewAccessDenied(error: unknown): boolean {
+export function isViewAccessDenied(error: unknown): error is Error & { status: 401 | 403 } {
   return error instanceof Error && 'status' in error && (error.status === 401 || error.status === 403);
 }
 
@@ -163,7 +163,7 @@ class AdminOperationsViews {
       cursorHistory: [null] as (string | null)[],
       monthlyRange: null as AccountingRange | null,
     } satisfies FinanceListSelection,
-    caseList: new ViewCache<FinanceCaseListPage>(12),
+    caseList: new ViewCache<FinanceCaseListPage>(20),
     monthly: new ViewCache<MonthlyAccountingReport>(6),
     subsidy: new ViewCache<ReturnType<typeof adaptSubsidyReport> | ReturnType<typeof adaptWeeklyOperationsReport>>(8),
   };
@@ -389,10 +389,13 @@ export function useOperationsQuery<T>({ cache, queryKey, read, refreshKey = 0, e
       }).catch((error: unknown) => {
         if (!controller.signal.aborted && revision === cache.revision) {
           if (isViewAccessDenied(error)) {
-            deniedRef.current = { queryKey, deniedRefreshKey: refreshKey, resetPending: Boolean(resetViews || views), error };
+            deniedRef.current = { queryKey, deniedRefreshKey: refreshKey, resetPending: error.status === 401 && Boolean(resetViews || views), error };
             cache.forget(queryKey);
-            if (resetViews) resetViews();
-            else views?.reset();
+            // A resource-level denial must not replace the provider and retry the same read.
+            if (error.status === 401) {
+              if (resetViews) resetViews();
+              else views?.reset();
+            }
           }
           setStatus({ key: queryKey, status: { kind: 'failed', error } });
         }

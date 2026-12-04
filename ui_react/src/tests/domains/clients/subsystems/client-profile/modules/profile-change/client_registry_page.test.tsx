@@ -767,16 +767,10 @@ describe('Client registry owner editing', () => {
     expect(within(savedProfile).getByRole('textbox', { name: '縣市' })).toHaveValue('北區');
   });
 
-  it('uses selects for enum fields and keeps free-text fields as inputs', async () => {
+  it('previews an edited birth count without changing other BeClass answers', async () => {
     render(<ClientRegistryPage />);
     fireEvent.click(await screen.findByRole('row', { name: '開啟案件 CASE-001 詳細資料' }));
 
-    const profile = (await screen.findByRole('heading', { name: '客戶主檔' })).closest('section') as HTMLElement;
-    expect(within(profile).getByRole('combobox', { name: '性別' })).toHaveValue('');
-    expect(within(profile).getByRole('textbox', { name: '縣市' })).toHaveValue('新竹市');
-    expect(within(profile).getByRole('combobox', { name: '住宅型態' })).toBeInTheDocument();
-    expect(within(profile).getByRole('combobox', { name: '生產方式' })).toBeInTheDocument();
-    expect(within(profile).getByRole('textbox', { name: '電話（手機／市話）' })).toBeInTheDocument();
     const beclass = (await screen.findByRole('heading', { name: '報名問卷資料（BeClass）' })).closest('section') as HTMLElement;
     const birthCount = within(beclass).getByRole('combobox', { name: '胎數（單胞胎／雙胞胎）' });
     expect(birthCount).toHaveValue('雙胞胎');

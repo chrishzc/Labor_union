@@ -49,19 +49,27 @@ describe('通知事項實際接線',()=>{
   it('移除歷史案件的進件提醒後讀回清單，保留另一案的欄位待辦', async () => {
     const historical = {...importTodo('CASE-HISTORY'), can_dismiss: true, dismissal_id: `rd_${'a'.repeat(64)}`};
     const other = importTodo('CASE-OTHER');
-    vi.mocked(client.catalog).mockResolvedValue([importSource]);
-    vi.mocked(client.list).mockResolvedValue({items: [historical, other], total: 2, next_cursor: null});
+    vi.mocked(client.catalog).mockResolvedValue([importSource, {source: 'overdue', label: '各期款項逾期', group: 'reminder'}]);
+    let importItems = [historical, other];
+    vi.mocked(client.list).mockImplementation(async source => {
+      const items = source === 'import_fields' ? importItems : [item()];
+      return {items, total: items.length, next_cursor: null};
+    });
     vi.spyOn(sessionClient, 'getToken').mockReturnValue('synthetic');
     const post = vi.spyOn(transport, 'post').mockImplementation(async () => {
-      vi.mocked(client.list).mockResolvedValue({items: [other], total: 1, next_cursor: null});
+      importItems = [other];
       return {data: {dismissed: true, replayed: false}};
     });
 
     render(<NotificationTasksPage />);
     fireEvent.click(await screen.findByRole('button', {name: /CASE-HISTORY/}));
+    await screen.findByRole('button', {name: /訂金逾期未清/});
+    vi.mocked(client.list).mockClear();
     fireEvent.click(screen.getByRole('button', {name: '移除提醒'}));
     await waitFor(() => expect(screen.queryByRole('button', {name: /CASE-HISTORY/})).not.toBeInTheDocument());
     expect(screen.getByRole('button', {name: /CASE-OTHER/})).toBeInTheDocument();
+    expect(screen.getByRole('button', {name: /訂金逾期未清/})).toBeEnabled();
+    expect(vi.mocked(client.list).mock.calls.map(([source]) => source)).toEqual(['import_fields']);
     expect(post).toHaveBeenCalledExactlyOnceWith('/api/v1/line/notification-task-actions/reminders/dismiss', {
       source: 'import_fields', item_id: historical.dismissal_id, idempotency_key: expect.any(String),
     }, expect.objectContaining({token: 'synthetic'}));

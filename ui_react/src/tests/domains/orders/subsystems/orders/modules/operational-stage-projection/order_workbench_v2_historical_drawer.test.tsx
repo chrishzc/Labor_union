@@ -271,6 +271,10 @@ function openCompletedDrawer(facts: HistoricalServiceAccountingQuery = completed
   return render(<StaffIdentityProvider><OrderWorkbenchV2Drawer caseNo="CASE-FUTURE" branchType="historical" onClose={vi.fn()} /></StaffIdentityProvider>);
 }
 
+async function openHistoricalSection() {
+  fireEvent.click(await screen.findByRole('button', { name: '查看歷史服務與帳務' }));
+}
+
 async function previewHistoricalOrderStart() {
   await configureHistoricalCalendarDirectory();
   const facts = { ...completedAccounting(), can_correct_order_actual_start_date: true, order_actual_start_date: '2026-09-03' };
@@ -278,6 +282,7 @@ async function previewHistoricalOrderStart() {
   const preview = attributionPreview({ order_actual_start_date_change: { before: '2026-09-03', after: command.order_actual_start_date } });
   mocks.attributionPreview.mockResolvedValue(preview);
   openCompletedDrawer(facts);
+  await openHistoricalSection();
   const entry = await screen.findByRole('button', { name: '更正排班與薪資' });
   await waitFor(() => expect(entry).toBeEnabled());
   fireEvent.click(entry);
@@ -307,6 +312,7 @@ async function openHistoricalDateDraft() {
   await configureHistoricalCalendarDirectory();
   const facts = completedAccounting();
   openCompletedDrawer(facts);
+  await openHistoricalSection();
   const entry = await screen.findByRole('button', { name: '更正排班與薪資' });
   await waitFor(() => expect(entry).toBeEnabled());
   fireEvent.click(entry);
@@ -462,7 +468,15 @@ describe('historical Drawer immutable evidence boundary', () => {
     expect(mocks.serviceDatesRender).not.toHaveBeenCalled();
     expect(within(dialog).getAllByText('尚未確認').length).toBeGreaterThan(0);
 
-    expect(within(evidenceRegion).getByText(/2026-09-03 → 2026-09-22/)).toBeInTheDocument();
+    expect(mocks.evidence).not.toHaveBeenCalled();
+    expect(mocks.accounting).not.toHaveBeenCalled();
+    const coreReads = [mocks.core, mocks.detail, mocks.terms, mocks.assignment];
+    expect(coreReads.map(read => read.mock.calls.length)).toEqual([1, 1, 1, 1]);
+    await openHistoricalSection();
+    expect(await within(evidenceRegion).findByText(/2026-09-03 → 2026-09-22/)).toBeInTheDocument();
+    expect(mocks.evidence).toHaveBeenCalledTimes(1);
+    expect(mocks.accounting).toHaveBeenCalledTimes(1);
+    expect(coreReads.map(read => read.mock.calls.length)).toEqual([1, 1, 1, 1]);
     expect(within(evidenceRegion).getByText(/陳月嫂/)).toBeInTheDocument();
     expect(within(evidenceRegion).queryByText(/陳\*嫂/)).not.toBeInTheDocument();
     expect(within(evidenceRegion).getByText(/不代表目前已確認的服務安排/)).toBeInTheDocument();
@@ -486,6 +500,8 @@ describe('historical Drawer immutable evidence boundary', () => {
     mocks.terms.mockRejectedValue(new Error('client_finance_bootstrap_required'));
 
     const view = render(<OrderWorkbenchV2Drawer caseNo="CASE-FUTURE" branchType="historical" onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: /確認服務日期與排班/ }));
+    await openHistoricalSection();
     await screen.findByText('歷史匯入期間');
     const context = view.container.querySelector('.order-case-context');
     if (!(context instanceof HTMLElement)) throw new Error('找不到案件摘要區');
@@ -550,7 +566,7 @@ describe('historical Drawer immutable evidence boundary', () => {
     expect(screen.queryByRole('button', { name: '更正全案實際開始日' })).not.toBeInTheDocument();
   });
 
-  it.each(['歷史訂單－未服務', '歷史訂單－服務中'])('%s keeps the blocked intake drawer open and restarts through owner Query / Preview / Apply / readback', async (status) => {
+  it.each(['歷史訂單－未服務', '歷史訂單－服務中'])('%s keeps the blocked intake drawer open and restarts through owner Preview / Apply / readback', async (status) => {
     useLiveDateWorkspace();
     mocks.detail.mockResolvedValue(orderDetail(status));
     mocks.core.mockResolvedValue({
@@ -570,16 +586,16 @@ describe('historical Drawer immutable evidence boundary', () => {
     expect(within(intake).queryByRole('button', { name: '確認完成進件補齊' })).not.toBeInTheDocument();
     expect(screen.getByRole('region', { name: '案件 CASE-FUTURE' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /確認服務日期與排班/ }));
+    const detailReadsBeforeRestart = mocks.detail.mock.calls.length;
     fireEvent.click(restart);
     await screen.findByText(/已重啟正常流程並正式回讀；已接續到服務日期精算/);
-    expect(mocks.restartQuery).toHaveBeenCalledWith('CASE-FUTURE');
+    expect(mocks.restartQuery).not.toHaveBeenCalled();
     expect(mocks.restartPreview).toHaveBeenCalledWith('CASE-FUTURE');
     expect(mocks.restartApply).toHaveBeenCalledTimes(1);
     expect(mocks.restartApply).toHaveBeenCalledWith(
       expect.objectContaining({ case_no: 'CASE-FUTURE', preview_fingerprint: '1'.repeat(64) }),
       expect.stringContaining('案件處理頁'),
     );
-    expect(mocks.restartQuery.mock.invocationCallOrder[0]).toBeLessThan(mocks.restartPreview.mock.invocationCallOrder[0]!);
     expect(mocks.restartPreview.mock.invocationCallOrder[0]).toBeLessThan(mocks.restartApply.mock.invocationCallOrder[0]!);
     expect(mocks.detail.mock.invocationCallOrder.at(-1)).toBeGreaterThan(mocks.restartApply.mock.invocationCallOrder[0]!);
     await waitFor(() => expect(screen.queryByRole('button', { name: '前往重啟正常流程' })).not.toBeInTheDocument());
@@ -587,6 +603,7 @@ describe('historical Drawer immutable evidence boundary', () => {
     expect(mocks.serviceDatesRender).toHaveBeenLastCalledWith(
       expect.objectContaining({ calculationRevision: 1 }),
     );
+    expect(mocks.detail).toHaveBeenCalledTimes(detailReadsBeforeRestart + 1);
     const startInput = await screen.findByLabelText('實際開始日');
     await waitFor(() => expect(startInput).toHaveValue('2026-09-03'));
     expect(mocks.applyStart).not.toHaveBeenCalled();
@@ -632,12 +649,13 @@ describe('historical Drawer immutable evidence boundary', () => {
     expect(within(restartRegion).getByRole('button', { name: '前往重啟正常流程' })).toBeEnabled();
   });
 
-  it('stops before Preview and Apply when the restart owner returns blockers', async () => {
-    mocks.restartQuery.mockResolvedValue({ blockers: ['historical_restart_not_available'] });
+  it('does not Apply when the owner Preview returns blockers', async () => {
+    mocks.restartPreview.mockResolvedValue({ blockers: ['historical_restart_not_available'] });
     render(<OrderWorkbenchV2Drawer caseNo="CASE-FUTURE" branchType="historical" onClose={vi.fn()} />);
     fireEvent.click(await screen.findByRole('button', { name: '前往重啟正常流程' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('historical_restart_not_available');
-    expect(mocks.restartPreview).not.toHaveBeenCalled();
+    expect(mocks.restartQuery).not.toHaveBeenCalled();
+    expect(mocks.restartPreview).toHaveBeenCalledTimes(1);
     expect(mocks.restartApply).not.toHaveBeenCalled();
   });
 
@@ -712,6 +730,7 @@ describe('historical Drawer immutable evidence boundary', () => {
     window.history.replaceState(null, '', '#order-workbench-v2?case=CASE-FUTURE&work=service&from=clients');
     render(<OrderWorkbenchV2Drawer caseNo="CASE-FUTURE" branchType="historical" onClose={vi.fn()} />);
     await screen.findAllByText(status);
+    await openHistoricalSection();
     fireEvent.click(await screen.findByRole('button', { name: status === '歷史訂單－服務完成' ? '更正排班與薪資' : '轉換為多月嫂' }));
     expect(screen.getByRole('region', { name: status === '歷史訂單－服務完成' ? '更正排班與薪資' : '按月嫂天數拆應付' })).toBeVisible();
     expect(screen.queryByRole('button', { name: '前往重啟正常流程' })).not.toBeInTheDocument();
@@ -741,6 +760,7 @@ describe('historical Drawer immutable evidence boundary', () => {
         total_actual_service_days: 2, client_obligation_amount_ntd: 0, staff_obligation_amount_ntd: 9999, preview_fingerprint: preview.preview_fingerprint, accounting_pending: [], replayed: false };
     });
     openCompletedDrawer(accounting);
+    await openHistoricalSection();
     const entry = await screen.findByRole('button', { name: '更正排班與薪資' });
     await waitFor(() => expect(entry).toBeEnabled());
     fireEvent.click(entry);
@@ -822,6 +842,7 @@ describe('historical Drawer immutable evidence boundary', () => {
     const after = { ...before, service_end_time: '17:00', service_hours_per_day: '8' };
     const accounting = completedAccounting();
     openCompletedDrawer({ ...accounting, assignments: [{ ...accounting.assignments[0], actual_service_hours: '14', service_fact: before }] });
+    await openHistoricalSection();
     const entry = await screen.findByRole('button', { name: '更正排班與薪資' });
     await waitFor(() => expect(entry).toBeEnabled());
     fireEvent.click(entry);
@@ -856,6 +877,7 @@ describe('historical Drawer immutable evidence boundary', () => {
     const { schedule_period, ...facts } = completedAccounting();
     void schedule_period;
     openCompletedDrawer({ ...facts, official_service_dates: [{ staff_id: 42, service_dates: ['2026-09-03', '2026-09-06'] }] });
+    await openHistoricalSection();
     const entry = await screen.findByRole('button', { name: '查看正式班表' });
     await waitFor(() => expect(entry).toBeEnabled());
     fireEvent.click(entry);
@@ -992,6 +1014,7 @@ describe('historical Drawer immutable evidence boundary', () => {
     window.history.replaceState(null, '', '#order-workbench-v2?case=CASE-FUTURE&work=service&from=clients');
     render(<OrderWorkbenchV2Drawer caseNo="CASE-FUTURE" branchType="historical" onClose={vi.fn()} />);
     await screen.findByRole('heading', { name: '服務完工' });
+    await openHistoricalSection();
     const evidence = screen.getByRole('heading', { name: '歷史服務資料' }).closest('section')!;
     const alert = await within(evidence).findByRole('alert');
     expect(alert.textContent).toBe(`歷史帳務資料暫時無法取得：${message}`);

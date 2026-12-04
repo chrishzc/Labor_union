@@ -13,27 +13,6 @@ import {
 
 export const SYSTEM_STATUS_ENDPOINT = '/api/v1/system/status/performance-snapshot';
 
-let inFlightSnapshot: {
-  token: string;
-  optionsKey: string;
-  promise: Promise<PerformanceSnapshot>;
-} | null = null;
-
-function coalescingKey(
-  options: Omit<RequestOptions, 'method' | 'body'> | undefined,
-  headers: Record<string, string>
-): string | null {
-  if (options?.signal !== undefined) return null;
-  const sortEntries = (values: Record<string, unknown>) =>
-    Object.entries(values).sort(([left], [right]) => left.localeCompare(right));
-  return JSON.stringify({
-    headers: sortEntries(headers),
-    params: sortEntries(options?.params ?? {}),
-    timeoutMs: options?.timeoutMs ?? null,
-    baseUrl: options?.baseUrl ?? '',
-  });
-}
-
 export async function fetchPerformanceSnapshot(
   options?: Omit<RequestOptions, 'method' | 'body'>
 ): Promise<PerformanceSnapshot> {
@@ -51,32 +30,11 @@ export async function fetchPerformanceSnapshot(
     if (key.toLowerCase() === 'authorization') delete headers[key];
   }
 
-  const optionsKey = coalescingKey(options, headers);
-  if (
-    optionsKey !== null &&
-    inFlightSnapshot?.token === token &&
-    inFlightSnapshot.optionsKey === optionsKey
-  ) {
-    return inFlightSnapshot.promise;
-  }
-
-  const promise = transport
-    .get(SYSTEM_STATUS_ENDPOINT, {
-      ...options,
-      headers,
-      token,
-    })
-    .then((raw) => decodeEnvelope(PerformanceSnapshotSchema, raw));
-
-  if (optionsKey !== null) {
-    inFlightSnapshot = { token, optionsKey, promise };
-    const clear = () => {
-      if (inFlightSnapshot?.promise === promise) inFlightSnapshot = null;
-    };
-    void promise.then(clear, clear);
-  }
-
-  return promise;
+  return transport.get(SYSTEM_STATUS_ENDPOINT, {
+    ...options,
+    headers,
+    token,
+  }).then((raw) => decodeEnvelope(PerformanceSnapshotSchema, raw));
 }
 
 export { PerformanceSnapshotSchema, type PerformanceSnapshot };

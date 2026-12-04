@@ -301,7 +301,7 @@ describe('Beta Drawer 受控操作整合與跨支線回讀', () => {
     mocks.detail.mockResolvedValue({ case_no: CASE, client_name: '測試客戶', client_id: 1, order_status: '訂單取消', identity_status: null, actual_start_date: '2026-09-01' });
     fireEvent.click(screen.getByRole('button', { name: '模擬收據與正式回讀完成' }));
     await waitFor(() => expect(mocks.core).toHaveBeenCalledTimes(2));
-    expect(mocks.core).toHaveBeenLastCalledWith({ page_size: 20, lifecycle_scope: 'all', case_no_search: CASE }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(mocks.core).toHaveBeenLastCalledWith({ page_size: 1, lifecycle_scope: 'all', case_no: CASE }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(mocks.detail).toHaveBeenCalledTimes(2); expect(mocks.terms).toHaveBeenCalledTimes(2); expect(mocks.assignment).toHaveBeenCalledTimes(2);
     expect(onObserved).toHaveBeenCalledTimes(1); expect(input).toHaveValue('保留收據');
     expect(screen.getByText('此面板已觀察完成')).toBeInTheDocument();

@@ -35,6 +35,7 @@
 ### 3.2 根事實、登入、統一網頁 Bootstrap 與離線 Root 重置
 
 - **根事實與狀態機**：管理員帳號（`enabled ↔ disabled`，`root` 不可停權／降級／線上轉移）、10–256 字元密碼 hash、加密 TOTP factor（`unbound → enrollment_pending → active → rotated | revoked`）、single-use recovery code、password／enrollment challenge（`issued → consumed | expired`）、hashed session token（最多 `8` 小時絕對有效期、無閒置續期，缺期限 fail closed）及 hashed rate-limit 記錄。
+- **Session 讀取與活動紀錄**：每次驗證與 refresh 直接讀庫檢查撤銷、絕對期限、帳號啟用、角色及權限版本，不快取授權結果。有活動紀錄且未滿 300 秒、也已記錄絕對期限時，不寫入 Session；其餘只在原 Session 仍有效時有條件補記活動或舊期限欄，不延長 8 小時絕對期限。
 - **兩段式安全登入**：Stage 1 驗證帳密；未綁 MFA 時 `POST /api/v1/admin/auth/login/challenges` 回 HTTP `200` `mfa_enrollment` 短效 challenge＋provisioning URI（限記憶體畫面顯示，禁進錯誤回應／log／URL／WebStorage），已綁定回 `factor_verification`；Stage 2 驗 TOTP／復原碼建立 bearer session。兩段錯誤一律回泛化 `invalid_credentials_or_factor` 或 `429`。
 - **統一網頁首次建帳 Bootstrap（`GET／POST /api/v1/admin/setup`）**：
   - 不分主機環境皆以 MySQL `admin_root_account` 是否存在 `root` 決定首次設定（全面移除環境變數自動建 root 分支；需同源與 HTTPS 或 loopback）。

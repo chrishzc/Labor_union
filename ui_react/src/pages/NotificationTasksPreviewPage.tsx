@@ -184,17 +184,30 @@ export function NotificationTasksPage() {
       }
       if (!isCurrent()) return;
       if (source === 'import_fields') importFieldLoadedPages.current = loadedPages;
-      setPools(old => ({...old, [source]: {...result, items}}));
+      const refreshedPage = {...result, items};
+      const snapshot = views.notifications.snapshot;
+      if (snapshot) {
+        views.notifications.snapshot = {...snapshot, pools: {...snapshot.pools, [source]: refreshedPage}};
+      }
+      setPools(old => ({...old, [source]: refreshedPage}));
       setSourceRead(source, {kind: 'ready'});
     } catch (error) {
       if (!isCurrent()) return;
       recordRefreshFailure(source, error);
     }
-  },[recordRefreshFailure, setSourceRead]);
+  },[recordRefreshFailure, setSourceRead, views]);
   const refreshAfterCommit=useCallback(async()=>{
     notifyNotificationTasksChanged();
     await Promise.all(catalog.map(({source}) => refreshSource(source)));
   },[catalog,refreshSource]);
+  const refreshAfterReminderDismissal = async (source: NotificationSource) => {
+    if (source !== 'import_fields' && source !== 'customer_binding') {
+      await refreshAfterCommit();
+      return;
+    }
+    if (source === 'import_fields') notifyNotificationTasksChanged();
+    await refreshSource(source);
+  };
   const reloadNotifications = () => {
     setRevision(value => value + 1);
     notifyNotificationTasksChanged();
@@ -373,7 +386,8 @@ export function NotificationTasksPage() {
           </div>
           {(selected.can_dismiss || expanded===selected.id || selected.source==='customer_binding' || (selected.source==='staff_binding' && !selectedPreviousData)) && <div className="notification-task-operation" key={selected.id}>
             <fieldset className="notification-preview-operation-guard" disabled={!!selectedPreviousData}>
-              <NotificationTaskActions item={selected} expanded={expanded===selected.id && !selectedPreviousData} onCommitted={async () => {
+              <NotificationTaskActions item={selected} expanded={expanded===selected.id && !selectedPreviousData}
+                onReminderDismissed={() => refreshAfterReminderDismissal(selected.source)} onCommitted={async () => {
                 if (selected.source === 'delivery' || selected.source === 'notification_failure') setNotice('操作已受理。請查看最新通知狀態。');
                 await refreshAfterCommit();
               }} />

@@ -32,7 +32,7 @@ export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[
   <p>本案補助金額：{amount==null?'待確認':new Intl.NumberFormat('zh-TW').format(amount)+' 元'}。方案決定補助款對象，不改各期應繳、已核銷金額或日期。</p>
   <FinanceCaseBankMemos notes={bankMemos}/>
   {arrangement?.events.at(-1)?.action === 'confirm_direct' ? (
-    <FinanceDirectArrangement caseNo={caseNo} action="withdraw_direct" version={arrangement.version} onSaved={onSaved} />
+    <FinanceDirectArrangement caseNo={caseNo} version={arrangement.version} onSaved={onSaved} />
   ) : <>
   <form ref={form} onSubmit={e=>{e.preventDefault();void submit();}}>
    <fieldset className="finance-manual-plan-options" disabled={busy||unknown}><legend>補助款歸屬</legend>{options.map(scheme=><label key={scheme}><input type="radio" name="subsidy-plan" value={scheme} checked={choice===scheme} onChange={()=>setChoice(scheme)}/><span><strong>{fullSubsidy && scheme !== 'advance' ? fullSubsidyPlanLabels[scheme] : subsidyPlanLabels[scheme]}</strong><small>{fullSubsidy && scheme === 'direct' ? fullSubsidyDirectTarget : subsidyPlanTargets[scheme]}</small></span></label>)}</fieldset>
@@ -49,22 +49,21 @@ export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[
  </section>;
 }
 
-function FinanceDirectArrangement({caseNo,action,version,onSaved}: {
- caseNo:string;action:ArrangementCommand['action'];version:number;onSaved:(arrangement:CaseArrangement)=>void;
+function FinanceDirectArrangement({caseNo,version,onSaved}: {
+ caseNo:string;version:number;onSaved:(arrangement:CaseArrangement)=>void;
 }) {
  const [reason,setReason] = useState('');
  const [busy,setBusy] = useState(false);
  const [unknown,setUnknown] = useState(false);
  const [error,setError] = useState('');
  const pending = useRef<{command:ArrangementCommand;key:string}|null>(null);
- const confirm = action === 'confirm_direct';
  const form = useUnsavedDraft('政府直接退給客戶', {原因:reason}, {
    baseline:{原因:''},busy:busy||unknown,discard:()=>{setReason('');pending.current=null;},
  });
  async function submit() {
    if (busy || !reason.trim()) return;
    const request = pending.current ?? {
-     command: {action,reason:reason.trim(),expected_version:version}, key:crypto.randomUUID(),
+     command: {action:'withdraw_direct' as const,reason:reason.trim(),expected_version:version}, key:crypto.randomUUID(),
    };
    pending.current = request;
    setBusy(true);
@@ -87,13 +86,13 @@ function FinanceDirectArrangement({caseNo,action,version,onSaved}: {
  }
  return <form ref={form} onSubmit={event=>{event.preventDefault();void submit();}}>
    <fieldset disabled={busy}>
-     <legend>{confirm?'確認政府直接退給客戶':'撤回政府直接退給客戶安排'}</legend>
-     <label>{confirm?'直退確認原因':'撤回原因'}
+     <legend>撤回政府直接退給客戶安排</legend>
+     <label>撤回原因
        <textarea value={reason} maxLength={500} disabled={unknown} onChange={event=>setReason(event.target.value)} />
      </label>
      {error && <p role="alert">{error}</p>}
      <button type="submit" className="finance-btn-primary" disabled={!reason.trim()}>
-       {unknown?'確認原直退操作結果':confirm?'確認政府直接退給客戶':'撤回直退安排'}
+       {unknown?'確認原直退操作結果':'撤回直退安排'}
      </button>
    </fieldset>
  </form>;

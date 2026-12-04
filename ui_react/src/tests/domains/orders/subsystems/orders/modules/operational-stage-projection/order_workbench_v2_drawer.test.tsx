@@ -23,6 +23,27 @@ vi.mock('../../../../../../../components/OrderMultiCaregiverPlanPanel', () => ({
   </section>,
 }));
 
+vi.mock('../../../../../../../components/LineNotificationWorkStatus', async (original) => {
+  const module = await original<typeof import('../../../../../../../components/LineNotificationWorkStatus')>();
+  return {
+    ...module,
+    LineScopedNotificationStatus: ({ caseNo, onCommitted }: { caseNo?: string; onCommitted?: () => Promise<void> }) =>
+      caseNo ? <button type="button" onClick={() => void onCommitted?.()}>模擬通知完成回讀</button> : null,
+  };
+});
+
+vi.mock('../../../../../../../components/OrderCandidateContactStatusPanel', async (original) => {
+  const module = await original<typeof import('../../../../../../../components/OrderCandidateContactStatusPanel')>();
+  const ContactStatus = module.OrderCandidateContactStatusPanel;
+  return {
+    ...module,
+    OrderCandidateContactStatusPanel: (props: Parameters<typeof ContactStatus>[0]) => <>
+      <ContactStatus {...props} />
+      <button type="button" onClick={props.onObserved}>模擬候選聯絡回讀完成</button>
+    </>,
+  };
+});
+
 const clientMocks = vi.hoisted(() => ({
   getCoreStageTimelines: vi.fn(),
   loadSummaries: vi.fn(),
@@ -258,6 +279,40 @@ describe('待辦看板 唯讀工作 Drawer', () => {
     }));
   });
 
+  it('通知回讀不刷新案件核心、契約與正式排班', async () => {
+    const caseNo = 'CASE-LOCAL-NOTICE';
+    const observed = vi.fn();
+    clientMocks.getCoreStageTimelines.mockResolvedValue(page([timeline(caseNo, 'matching_pool', { lifecycle: '洽談中' })]));
+    setOwnerFacts(caseNo);
+    render(<OrderWorkbenchV2Drawer caseNo={caseNo} branchType="normal" onClose={vi.fn()} onObserved={observed} />);
+    const button = await screen.findByRole('button', { name: '模擬通知完成回讀' });
+    const reads = [clientMocks.getCoreStageTimelines, clientMocks.getOrderDetail, clientMocks.getOrderTerms, clientMocks.getAssignmentPlan];
+    const count = reads.map(read => read.mock.calls.length);
+    fireEvent.click(button);
+    await act(async () => {});
+    expect(reads.map(read => read.mock.calls.length)).toEqual(count);
+    expect(observed).not.toHaveBeenCalled();
+  });
+
+  it('候選聯絡回讀只刷新同案進度，不重抓訂單明細、條件或班表', async () => {
+    const caseNo = 'CASE-LOCAL-CONTACT';
+    const observed = vi.fn();
+    clientMocks.getCoreStageTimelines.mockResolvedValue(page([timeline(caseNo, 'matching_pool', { lifecycle: '洽談中' })]));
+    setOwnerFacts(caseNo);
+    render(<OrderWorkbenchV2Drawer caseNo={caseNo} branchType="normal" onClose={vi.fn()} onObserved={observed} />);
+    const button = await screen.findByRole('button', { name: '模擬候選聯絡回讀完成' });
+    const reads = [clientMocks.getOrderDetail, clientMocks.getOrderTerms, clientMocks.getAssignmentPlan];
+    const before = reads.map(read => read.mock.calls.length);
+    const timelineReads = clientMocks.getCoreStageTimelines.mock.calls.length;
+    fireEvent.click(button);
+    await waitFor(() => expect(clientMocks.getCoreStageTimelines).toHaveBeenCalledTimes(timelineReads + 1));
+    expect(clientMocks.getCoreStageTimelines).toHaveBeenLastCalledWith(
+      { case_no: caseNo, page_size: 1, lifecycle_scope: 'all' }, expect.anything(),
+    );
+    expect(reads.map(read => read.mock.calls.length)).toEqual(before);
+    expect(observed).toHaveBeenCalledWith('matching');
+  });
+
   it.each(['normal', 'cancelled'] as const)('案件動作區在 %s 案件都可帶入建立新非市民案', async (branch) => {
     const caseNo = 'CASE-SOURCE-ENTRY';
     clientMocks.getCoreStageTimelines.mockResolvedValue(page([timeline(caseNo, 'matching_pool', { branch, lifecycle: branch === 'cancelled' ? '訂單取消' : '洽談中' })]));
@@ -437,7 +492,7 @@ describe('待辦看板 唯讀工作 Drawer', () => {
     render(<OrderWorkbenchV2Page />);
     const work = await screen.findByRole('region', { name: `案件 ${caseNo}` });
     await within(work).findByRole('heading', { name: '尋找月嫂與詢問意願', level: 2 });
-    expect(clientMocks.getCoreStageTimelines).toHaveBeenCalledWith({ lifecycle_scope: 'all', case_no_search: caseNo, page_size: 20 }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(clientMocks.getCoreStageTimelines).toHaveBeenCalledWith({ lifecycle_scope: 'all', case_no: caseNo, page_size: 1 }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
     fireEvent.click(within(work).getByRole('button', { name: '← 返回待辦看板' }));
     await waitFor(() => expect(window.location.hash).toBe('#order-workbench-v2'));
     window.location.hash = '';
@@ -476,7 +531,7 @@ describe('待辦看板 唯讀工作 Drawer', () => {
       warnings: [{ code: 'service_warning', message: '確認服務開始資訊' }],
     });
     clientMocks.getCoreStageTimelines.mockImplementation(async (params: OrderCoreStageProjectionQueryParams) => (
-      params.case_no_search === 'CASE-DRAWER'
+      params.case_no === 'CASE-DRAWER'
         ? page([row])
         : page([row], params.stage)
     ));
@@ -507,12 +562,12 @@ describe('待辦看板 唯讀工作 Drawer', () => {
     expect(clientMocks.getCoreStageTimelines).toHaveBeenCalledWith(
       expect.objectContaining({
         lifecycle_scope: 'all',
-        case_no_search: 'CASE-DRAWER',
+        case_no: 'CASE-DRAWER',
       }),
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     const drawerQuery = clientMocks.getCoreStageTimelines.mock.calls.find(
-      ([params]) => params.case_no_search === 'CASE-DRAWER',
+      ([params]) => params.case_no === 'CASE-DRAWER',
     );
     expect(drawerQuery?.[0]).not.toHaveProperty('branch_type');
     expect(clientMocks.getOrderDetail).toHaveBeenCalledWith('CASE-DRAWER', expect.objectContaining({ signal: expect.any(AbortSignal) }));
@@ -533,7 +588,7 @@ describe('待辦看板 唯讀工作 Drawer', () => {
       lifecycle: '歷史訂單－服務完成',
     });
     clientMocks.getCoreStageTimelines.mockImplementation(async (params: OrderCoreStageProjectionQueryParams) => {
-      if (params.case_no_search === 'CASE-HISTORY') return page([historical]);
+      if (params.case_no === 'CASE-HISTORY') return page([historical]);
       if (params.workbench_scope === 'completed') return page([historical]);
       return page([normal], params.stage);
     });
@@ -570,6 +625,8 @@ describe('待辦看板 唯讀工作 Drawer', () => {
     await within(dialog).findByRole('heading', { name: '服務完工' });
     const assignmentSection = dialog.querySelector('.order-case-context')! as HTMLElement;
     await waitFor(() => expect(within(assignmentSection).getByText('服務月嫂').parentElement).toHaveTextContent(/^服務月嫂未設定 正式月嫂乙$/));
+    expect(clientMocks.historicalQuery).not.toHaveBeenCalled();
+    fireEvent.click(await within(dialog).findByRole('button', { name: '查看歷史服務與帳務' }));
     const historicalRegion = within(dialog).getByRole('heading', { name: '歷史服務資料' }).closest('section')!;
     await waitFor(() => expect(within(historicalRegion).getByText(/歷史月嫂/)).toBeInTheDocument());
     expect(within(assignmentSection).queryByText(/歷史月嫂/)).not.toBeInTheDocument();
@@ -614,7 +671,7 @@ describe('待辦看板 唯讀工作 Drawer', () => {
     const opensFromLink = entry === '案件連結';
     const row = timeline('CASE-STRICT', opensFromLink ? 'intake_validation' : 'matching_pool');
     clientMocks.getCoreStageTimelines.mockImplementation(async (params: OrderCoreStageProjectionQueryParams) => (
-      params.case_no_search === 'CASE-STRICT'
+      params.case_no === 'CASE-STRICT'
         ? page([row])
         : page([row], params.stage)
     ));

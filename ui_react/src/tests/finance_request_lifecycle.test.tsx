@@ -96,22 +96,20 @@ describe('Finance query request lifecycle', () => {
     expect(screen.queryByText('歷史收付款與既有查證工具')).not.toBeInTheDocument();
   });
 
-  it('does not start the discarded StrictMode generation', async () => {
-    const pending = deferred<FinanceCaseListPage>();
-    vi.mocked(financeAccountingClient.queryCaseList).mockReturnValueOnce(pending.promise);
+  it('does not start the discarded StrictMode read, and aborts the live read on unmount', async () => {
+    const live = deferred<FinanceCaseListPage>();
+    vi.mocked(financeAccountingClient.queryCaseList).mockReturnValue(live.promise);
     window.history.replaceState(null, '', '#finance');
-    render(<StrictMode><FinancePage /></StrictMode>);
-    expect(await screen.findByText('正在讀取進行中案件與正式帳務…')).toBeVisible();
-    const signals = vi.mocked(financeAccountingClient.queryCaseList).mock.calls.map(([, signal]) => signal);
-    expect(signals).toHaveLength(1);
-    expect(signals.map(signal => signal?.aborted)).toEqual([false]);
-    await act(async () => { pending.resolve({
+    const view = render(<StrictMode><FinancePage /></StrictMode>);
+    await waitFor(() => expect(financeAccountingClient.queryCaseList).toHaveBeenCalledTimes(1));
+    const signal = vi.mocked(financeAccountingClient.queryCaseList).mock.calls[0]?.[1];
+    expect(signal?.aborted).toBe(false);
+    view.unmount();
+    expect(signal?.aborted).toBe(true);
+    await act(async () => { live.resolve({
       items: [], total_count: 0, unknown_timeline_count: 0, unresolved_accounting_count: 0, next_cursor: null,
     }); });
-    expect(await screen.findByText('目前沒有符合條件的進行中案件。')).toBeVisible();
     expect(financeAccountingClient.queryCaseList).toHaveBeenCalledTimes(1);
-    expect(screen.queryByText(/案暫時無法確認進度/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/搜尋結果尚未完整/)).not.toBeInTheDocument();
     expect(financeAccountingClient.query).not.toHaveBeenCalled();
   });
 

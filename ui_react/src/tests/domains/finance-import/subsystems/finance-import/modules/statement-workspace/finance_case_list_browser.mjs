@@ -188,6 +188,7 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
       await settled();
       await page.waitForFunction(prior => JSON.stringify(Array.from(document.querySelectorAll('[data-accounting-case]')).map(row => row.getAttribute('data-accounting-case'))) !== JSON.stringify(prior), ids);
     }
+    const forwardRequests = traces.slice(requestCount).filter(trace => trace.path.startsWith(listPath)).length;
     for (const ids of pages.slice(0, -1).reverse()) {
       assert(await previous.isEnabled(), 'Previous page must restore each visited page');
       await previous.click();
@@ -195,7 +196,10 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
       await page.waitForFunction(expected => JSON.stringify(Array.from(document.querySelectorAll('[data-accounting-case]')).map(row => row.getAttribute('data-accounting-case'))) === JSON.stringify(expected), ids);
     }
     if (await previous.count()) assert(await previous.isDisabled(), 'Traversal restores the first page');
-    if (usesList) assert.equal(traces.slice(requestCount).filter(trace => trace.path.startsWith(listPath)).length, 2 * (pages.length - 1));
+    if (usesList) {
+      assert(forwardRequests <= pages.length - 1, 'Forward traversal requests at most one list page per new page');
+      assert.equal(traces.slice(requestCount).filter(trace => trace.path.startsWith(listPath)).length, forwardRequests, 'Backward traversal reuses the fresh cache without new list requests');
+    }
     else assert.equal(traces.length, requestCount, 'Local page traversal makes no source requests');
     assert.equal(active, 0);
     return collected;
@@ -208,6 +212,13 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
     if (drainVisibleError && await page.getByRole('alert').isVisible()) {
       await page.waitForLoadState('networkidle', { timeout: 30000 });
     }
+    // A cache-hit latest query can enable the button while a superseded
+    // request's synthetic route handler is still draining; wait for it to
+    // terminate, then keep the same zero-active guard.
+    const drainDeadline = Date.now() + 30000;
+    while (active !== 0 && Date.now() < drainDeadline) {
+      await new Promise(done => setTimeout(done, 10));
+    }
     assert.equal(active, 0, 'All synthetic HTTP requests must terminate');
     assert.deepEqual(errors, []);
   }
@@ -219,7 +230,7 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
       window.financeTiming = { firstRowMs: -1, start };
       window.financeObserver = new MutationObserver(() => {
         const row = document.querySelector('[data-accounting-case="SYN-0002"]');
-        if (window.financeTiming.firstRowMs < 0 && row?.textContent?.includes(money) && row.textContent.includes('通知')) window.financeTiming.firstRowMs = performance.now() - start;
+        if (window.financeTiming.firstRowMs < 0 && row?.textContent?.includes(money) && row.textContent.includes('待收')) window.financeTiming.firstRowMs = performance.now() - start;
       });
       window.financeObserver.observe(document.body, { subtree: true, childList: true, characterData: true });
       if (phase === 'initial') window.financeMount();
@@ -239,8 +250,7 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
       const nonReminder = initialTrace.filter(trace => !trace.path.startsWith(reminderPath));
       assert.equal(nonReminder.length, 1);
       assert(nonReminder[0].path.startsWith(listPath));
-      assert.equal(reminderRequests.length, 1);
-      assert.deepEqual(reminderRequests[0].caseNos, expected.slice(0, 20).filter(row => row.status[0] === '可以銷帳').map(row => row.caseNo));
+      assert.equal(reminderRequests.length, 0);
     } else if (usesBatch) {
       assert.equal(reminderRequests.length, Math.ceil(expectedCases.length / 100));
       assert(reminderRequests.every(trace => trace.path === batchPath));
@@ -410,6 +420,7 @@ window.financeRefresh=()=>{revision++;render();};
         await current.page.getByLabel('目前階段', { exact: true }).selectOption('all');
         await current.page.getByLabel('時效篩選', { exact: true }).selectOption('all');
         await current.settled();
+        assert.equal((await current.rows()).length, 16, 'Double reset shows only the latest all/all filter');
         await current.page.getByPlaceholder('案件編號、客戶或月嫂').fill('SYN-0004');
         await current.page.getByRole('button', { name: '查詢案件', exact: true }).click();
         await current.settled();
@@ -476,8 +487,9 @@ window.financeRefresh=()=>{revision++;render();};
         const rows = await current.rows();
         const accounting = rows.find(row => row.caseNo === 'SYN-0002');
         const notice = rows.find(row => row.caseNo === 'SYN-0004');
-        assert(accounting?.status.includes(usesList ? '還不能銷帳' : '帳務來源待確認'));
-        assert(notice?.status.includes('通知紀錄待確認'));
+        assert(accounting?.status.includes(usesList ? '帳務讀取失敗' : '帳務來源待確認'));
+        if (usesList) assert.deepEqual(notice?.status, small.expectedRows.find(row => row.caseNo === 'SYN-0004')?.status);
+        else assert(notice?.status.includes('通知紀錄待確認'));
         assert(!accounting.actions.includes('發出提醒'));
         assert(!notice.actions.includes('發出提醒'));
         assert.deepEqual(current.traces.filter(trace => trace.outcome === 'failure').map(trace => trace.path).sort(),
@@ -487,7 +499,8 @@ window.financeRefresh=()=>{revision++;render();};
         const caseNo = accountingDenied ? 'SYN-0002' : 'SYN-0004';
         const row = (await current.rows()).find(row => row.caseNo === caseNo);
         assert(row);
-        assert(row.status.includes(accountingDenied ? (usesList ? '還不能銷帳' : '帳務來源待確認') : '通知紀錄待確認'));
+        if (usesList && !accountingDenied) assert.deepEqual(row.status, small.expectedRows.find(expected => expected.caseNo === caseNo)?.status);
+        else assert(row.status.includes(accountingDenied ? (usesList ? '帳務讀取失敗' : '帳務來源待確認') : '通知紀錄待確認'));
         assert(!row.actions.includes('發出提醒'));
         assert(!row.status.includes('尚無成功通知紀錄'));
         if (accountingDenied) assert.notEqual(row.amount, small.expectedRows.find(row => row.caseNo === caseNo)?.amount);

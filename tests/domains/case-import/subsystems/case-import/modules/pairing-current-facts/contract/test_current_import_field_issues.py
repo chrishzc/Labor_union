@@ -123,7 +123,8 @@ def test_mysql_accepted_receipt_binding_and_current_correction_are_both_required
     from infrastructure.mysql.import_field_issues_repository import MySqlImportFieldIssuesRepository
     connection = Connection([
         None,
-        [{"id": 17, "refund_bank_code": None, "refund_account_no": None,
+        [{"id": 17, "review_identity": "review:beclass-17",
+          "refund_bank_code": None, "refund_account_no": None,
           "issue_codes": [BANK_CODE, ACCOUNT_CODE]}],
         {"email": "client@example.invalid", "city": "新竹縣竹北市"},
         [{"id": 17}],
@@ -132,6 +133,7 @@ def test_mysql_accepted_receipt_binding_and_current_correction_are_both_required
     ])
     issues = MySqlImportFieldIssuesRepository(connection).query_case("CASE-17")
     assert [issue.field for issue in issues] == ["refund_account_no"]
+    assert issues[0].source_generation == "17:review:beclass-17"
     sql = connection.calls[1][0]
     assert "$.root_id" in sql and "$.review_identity" in sql
     assert "$.outcome'))='created'" in sql
@@ -148,7 +150,8 @@ def test_mysql_locked_cooking_issue_uses_current_order_value(requires_cooking):
     from infrastructure.mysql.import_field_issues_repository import MySqlImportFieldIssuesRepository
     connection = Connection([
         None,
-        [{"id": 17, "issue_codes": ["service_data_locked"]}],
+        [{"id": 17, "review_identity": "review:beclass-17",
+          "issue_codes": ["service_data_locked"]}],
         {"email": None, "city": None, "requires_cooking": requires_cooking},
         [{"id": 17}],
         None,
@@ -173,7 +176,8 @@ def _mysql_bank_issues(corrections, receipts, *, version=1):
     from infrastructure.mysql.import_field_issues_repository import MySqlImportFieldIssuesRepository
     connection = Connection([
         None,
-        [{"id": 17, "refund_bank_code": None, "refund_account_no": None,
+        [{"id": 17, "review_identity": "review:beclass-17",
+          "refund_bank_code": None, "refund_account_no": None,
           "issue_codes": [BANK_CODE, ACCOUNT_CODE]}],
         {"email": "client@example.invalid", "city": "新竹縣竹北市"},
         [{"id": 17}],
