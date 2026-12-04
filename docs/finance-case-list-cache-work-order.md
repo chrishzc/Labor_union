@@ -22,3 +22,11 @@
 | 歷年已結案資料混有未清或重開 | 同一批資料在改前改後做交錯比較，翻頁及搜尋 | 結果、順序、筆數與游標一致；計算呼叫減少，未清及重開沒有漏列 |
 
 執行 `.github/workflows/finance-case-list-performance.yml` 中指定的 progressive、backend、performance、finance_workspaces 測試；交回固定 SHA、CI、前後呼叫數和未跑項。若最新 main 已有失敗，記錄同條件基線，不用刪測試或放寬期望換綠燈。
+
+## 驗證摘要（PR #497）
+
+本 PR 定位為前端切頁快取與既有 prefilter 驗證，未另改 `case_list_query.py` 商業邏輯。固定版本：基底 main `09a6007f91a834d9b4f32664bba680f4792f9ea0`，對齊後 main `0c58f63eaa6b0d3e6716e6f43cfa743572f8a9d4`（含 PR #496 合併）。
+
+- 切頁快取：30 秒內切回保留子頁／篩選／第 2 頁游標且清單 API 不重打（呼叫計數 5→5）；`finance.caseList` 容量 20，第 21 頁才淘汰最舊頁。
+- 403 策略與 main 統一：沿用 main 的 `deniedRef` 與 `resetViews()` 處理（401/403 皆清除授權失效視圖並保留拒絕提示至合法刷新）；保留同步啟動查詢，讓被捨棄的 StrictMode 世代即時取消。
+- Prefilter 驗證（33 案交錯：6 案歷史已結清、2 案重開、1 案 timeline 缺漏、1 案帳務讀取失敗、1 案 ongoing_completed）：ongoing 精確 `total_count` 25、游標邊界不變；accounting 涵蓋由無預過濾的 32 案降為 26 案，重開與未清案件無漏列。

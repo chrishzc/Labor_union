@@ -71,14 +71,27 @@ interface HistoricalPayableEditorProps {
 
 export function HistoricalPayableEditor(props: HistoricalPayableEditorProps) {
   const { item, onSaved, recheckRequired } = props;
-  const useSync = item.disposition !== 'paid_or_settled' && (!item.obligation_identity || item.effective_due_date === null);
-  if (useSync) return <HistoricalPayableSync {...props} />;
+  if (item.disposition === 'paid_or_settled') return <HistoricalPayableCorrection item={item} onSaved={onSaved} />;
+  const useSync = !item.obligation_identity || item.effective_due_date === null;
+  if (useSync) {
+    const canEstablish = !recheckRequired && item.source === 'order_facts' && item.staff_id !== null
+      && item.obligation_identity === null && item.current_event_id === null
+      && item.amount_due_ntd === null && item.balance_ntd === null
+      && (item.disposition === 'date_not_formed' || item.disposition === 'missing_calculation_basis');
+    return <>
+      <HistoricalPayableSync {...props} />
+      {canEstablish && <details className="case-accounting-card">
+        <summary>補建未付應付</summary>
+        <HistoricalPayableCorrection item={item} onSaved={onSaved} establish />
+      </details>}
+    </>;
+  }
   if (recheckRequired) return <>
     <HistoricalPayableSync {...props} />
-    {item.disposition !== 'paid_or_settled' && <details className="case-accounting-card">
+    <details className="case-accounting-card">
       <summary>查看更正應付</summary>
       <HistoricalPayableCorrection item={item} onSaved={onSaved} />
-    </details>}
+    </details>
   </>;
   return <HistoricalPayableCorrection item={item} onSaved={onSaved} />;
 }
@@ -259,9 +272,13 @@ function historicalReadback(outcome: HistoricalPayrollSyncItem, accounting: Case
   return `${name} · 正式應付 ${financeMoney(payable.expected_ntd)} · ${status}${detail}`;
 }
 
-function HistoricalPayableCorrection({ item, onSaved }: { item: HistoricalPayableAuditItem; onSaved: () => void }) {
+function HistoricalPayableCorrection({ item, onSaved, establish = false }: {
+  item: HistoricalPayableAuditItem;
+  onSaved: () => void;
+  establish?: boolean;
+}) {
   const [amount, setAmount] = useState(item.amount_due_ntd?.toString() ?? '');
-  const [dueDate, setDueDate] = useState(item.effective_due_date ?? '');
+  const [dueDate, setDueDate] = useState((establish ? item.order_due_date : item.effective_due_date) ?? '');
   const [evidence, setEvidence] = useState('');
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -270,13 +287,16 @@ function HistoricalPayableCorrection({ item, onSaved }: { item: HistoricalPayabl
   const [error, setError] = useState('');
   const command = useRef<HistoricalUnpaidPayableCommand | null>(null);
   const validAmount = /^\d+$/.test(amount) && Number(amount) > 0 && Number(amount) <= 9999999999;
-  const targetKnown = item.staff_id !== null && item.current_event_id !== null;
-  const editable = targetKnown && item.disposition !== 'paid_or_settled' && item.balance_ntd === item.amount_due_ntd;
-  const title = '更正應付';
+  const editable = item.disposition !== 'paid_or_settled' && (establish || (item.staff_id !== null
+    && item.obligation_identity !== null && item.current_event_id !== null && item.balance_ntd === item.amount_due_ntd));
+  const title = establish ? '補建未付應付' : '更正應付';
+  const amountLabel = establish ? '應付薪資金額' : '原應付金額';
+  const dueDateLabel = establish ? '預計付款日' : '原付款日';
+  const validInput = confirmed && validAmount && !!evidence.trim() && (!establish || !!dueDate);
 
   useUnsavedChanges(title, saved ? [] : [
-    { label: '原應付金額', before: item.amount_due_ntd?.toString() ?? '', after: amount },
-    { label: '付款日', before: item.effective_due_date ?? '', after: dueDate },
+    { label: amountLabel, before: item.amount_due_ntd?.toString() ?? '', after: amount },
+    { label: dueDateLabel, before: (establish ? item.order_due_date : item.effective_due_date) ?? '', after: dueDate },
     { label: '原帳務依據', before: '', after: evidence },
   ].filter(change => change.before !== change.after), { busy: busy || unknown });
 
@@ -284,7 +304,7 @@ function HistoricalPayableCorrection({ item, onSaved }: { item: HistoricalPayabl
     event.preventDefault();
     if (busy || saved || !editable || item.staff_id === null) return;
     if (!command.current) {
-      if (!confirmed || !validAmount || !evidence.trim()) return;
+      if (!validInput) return;
       command.current = {
         staff_id: item.staff_id, obligation_identity: item.obligation_identity, expected_event_id: item.current_event_id,
         amount_ntd: Number(amount), due_date: dueDate || null, evidence: evidence.trim(),
@@ -310,19 +330,22 @@ function HistoricalPayableCorrection({ item, onSaved }: { item: HistoricalPayabl
     }
   }
 
-  return <section className="case-accounting-card" aria-label="歷史月嫂款查核">
-    <h3>{item.recipient_name ?? '月嫂待確認'} · 應付清冊查核</h3>
-    <p>{item.reason}</p>
-    {item.disposition === 'blocked' && <p>缺少收款帳戶時，請到 <a href="#staff">服務人員名冊</a> 查核這位月嫂。</p>}
-    <p>如需更正服務天數，請到 <a href={`#clients?case=${encodeURIComponent(item.case_no)}`}>本案客戶名冊</a> 查核。</p>
-    {saved ? <p role="status">原應付已更新，清冊查核結果已重新讀取。</p>
+  return <section className="case-accounting-card" aria-label={establish ? title : '歷史月嫂款查核'}>
+    {!establish && <>
+      <h3>{item.recipient_name ?? '月嫂待確認'} · 應付清冊查核</h3>
+      <p>{item.reason}</p>
+      {item.disposition === 'blocked' && <p>缺少收款帳戶時，請到 <a href="#staff">服務人員名冊</a> 查核這位月嫂。</p>}
+      <p>如需更正服務天數，請到 <a href={`#clients?case=${encodeURIComponent(item.case_no)}`}>本案客戶名冊</a> 查核。</p>
+    </>}
+    {saved ? <p role="status">{establish ? '已補建未付應付，請核對本案最新帳務。' : '原應付已更新，清冊查核結果已重新讀取。'}</p>
       : editable ? <form onSubmit={submit}>
-        <p>更正前請先核對原薪資、付款日及付款紀錄。已付款或付款狀態不明的款項須先查核。</p>
+        <p>{establish ? '請依原帳務依據填寫金額及預計付款日。這裡只建應付，不會出款或核銷。'
+          : '更正前請先核對原薪資、付款日及付款紀錄。已付款或付款狀態不明的款項須先查核。'}</p>
         <fieldset disabled={busy || unknown} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px', border: '1px solid #ebdcd1', borderRadius: '8px', padding: '16px', margin: '14px 0' }}>
           <legend style={{ fontWeight: 700, padding: '0 8px' }}>{title}</legend>
-          <label style={{ display: 'grid', gap: '6px' }}>原應付金額<input className="finance-input" type="number" min="1" max="9999999999" step="1" required value={amount}
+          <label style={{ display: 'grid', gap: '6px' }}>{amountLabel}<input className="finance-input" type="number" min="1" max="9999999999" step="1" required value={amount}
             onChange={event => { setAmount(event.target.value); setConfirmed(false); }} /></label>
-          <label style={{ display: 'grid', gap: '6px' }}>原付款日<input className="finance-input" type="date" value={dueDate}
+          <label style={{ display: 'grid', gap: '6px' }}>{dueDateLabel}<input className="finance-input" type="date" required={establish} value={dueDate}
             onChange={event => { setDueDate(event.target.value); setConfirmed(false); }} /></label>
           <label style={{ display: 'grid', gap: '6px', gridColumn: '1 / -1' }}>原帳務依據<textarea className="finance-input" style={{ minHeight: '64px', resize: 'vertical' }} required maxLength={500} value={evidence}
             onChange={event => { setEvidence(event.target.value); setConfirmed(false); }} /></label>
@@ -330,7 +353,7 @@ function HistoricalPayableCorrection({ item, onSaved }: { item: HistoricalPayabl
             已核對原帳務及付款紀錄，確認這筆款項全額未付</label>
         </fieldset>
         <button type="submit" className="finance-btn-primary"
-          disabled={busy || (!unknown && (!confirmed || !validAmount || !evidence.trim()))}>
+          disabled={busy || (!unknown && !validInput)}>
           {busy ? '處理中…' : unknown ? '查回原次處理結果' : title}
         </button>
         {error && <p role="alert">{error}</p>}

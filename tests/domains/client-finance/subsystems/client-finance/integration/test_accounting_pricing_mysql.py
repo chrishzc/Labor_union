@@ -160,7 +160,8 @@ def save_historical_accounting_contract(key, envelope):
 
 @pytest.mark.parametrize('identity,hours,cap,eligibility', [
     ('補助市民', 80, 120, True), ('原住民', 80, 80, True),
-    ('補助市民', 128, 120, False), ('補助市民', 80, None, None),
+    ('補助市民', 128, 120, False), ('補助市民', 80, None, True),
+    ('補助市民', 128, None, False), ('原住民', 80, None, True),
     ('一般市民', 80, 120, False),
 ])
 def test_historical_accounting_query_http_reads_real_eligibility_without_writing(database, identity, hours, cap, eligibility):
@@ -202,14 +203,16 @@ def test_historical_accounting_query_http_reads_real_eligibility_without_writing
         data = response.json()['data']
         assert data['historical_stages'] is True
         assert data['full_subsidy_eligibility'] is eligibility
-        assert data['full_subsidy'] is (eligibility is True)
+        priced_full_subsidy = eligibility is True and cap is not None
+        assert data['full_subsidy'] is priced_full_subsidy
         assert data['client_items'] == [] and data['zero_stages'] == []
         assert data['staff_items'] == [] and data['staff_receivable_ntd'] is None
-        assert data['customer_amount_ntd'] == (0 if eligibility is True else None)
+        assert data['customer_amount_ntd'] == (0 if priced_full_subsidy else None)
         assert data['receivable_ntd'] is None and data['payable_ntd'] is None
         if cap is None:
-            assert 'historical_subsidy_limit_missing' in data['accounting_pending_reasons']
-        if eligibility is True:
+            assert terms.funding is None and data['subsidy_ntd'] is None
+            assert 'historical_subsidy_limit_missing' not in data['accounting_pending_reasons']
+        if priced_full_subsidy:
             save_historical_accounting_contract('main_case' if identity == '補助市民' else 'exact_cap', response.json())
         assert snapshot() == before
     finally:
@@ -634,8 +637,11 @@ def test_historical_accounting_requires_unique_assignment_end_for_missing_instal
         connection.close()
 
 
-def test_historical_accounting_estimates_unique_formal_single_subsidy_payment_without_writes(database):
-    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+@pytest.mark.parametrize('arrangement', ['split', 'split-with-existing-return', 'unconfirmed'])
+def test_historical_accounting_estimates_unique_formal_single_subsidy_payment_without_writes(database, arrangement):
+    from infrastructure.mysql.accounting_workspace_repository import (
+        build_accounting_workspace, query_subsidy_payable_handoff,
+    )
 
     case_no = 'history-single-date-' + uuid4().hex[:10]
     staff_id, assignment_id = seed_historical_accounting_case(case_no, '補助市民', 80, 120, with_staff=True)
@@ -643,6 +649,25 @@ def test_historical_accounting_estimates_unique_formal_single_subsidy_payment_wi
     identity = case_no + ':formal-staff'
     try:
         with connection.cursor() as cursor:
+            if arrangement != 'unconfirmed':
+                cursor.execute(
+                    "INSERT INTO finance_case_subsidy_plan_events(case_no,version,scheme,actor,operation_key) "
+                    "VALUES(%s,1,'split','synthetic',%s)", (case_no, case_no + ':split'),
+                )
+            if arrangement == 'split-with-existing-return':
+                refund = case_no + ':existing-subsidy-return'
+                cursor.execute(
+                    "INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,event_type,"
+                    "before_amount_ntd,after_amount_ntd,after_due_date,source_event_identity,expected_account_version,"
+                    "idempotency_key,actor,reason) VALUES(%s,%s,'subsidy_return','payable_to_client','established',0,28000,"
+                    "'2026-12-15',%s,0,%s,'synthetic','existing subsidy return conflicts with the saved split plan')",
+                    (refund, case_no, refund, refund),
+                )
+                cursor.execute(
+                    "INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,amount_due_ntd,"
+                    "due_date,status,current_event_id,projection_version) VALUES(%s,%s,'subsidy_return','payable_to_client',"
+                    "28000,'2026-12-15','open',%s,0)", (refund, case_no, cursor.lastrowid),
+                )
             cursor.execute('INSERT INTO payroll_case_accounts(case_no,aggregate_version) VALUES(%s,1)', (case_no,))
             cursor.execute("INSERT INTO staff_obligation_events(obligation_identity,assignment_id,case_no,staff_id,"
                            "obligation_kind,direction,event_type,before_amount_ntd,after_amount_ntd,due_date,payroll_fingerprint,"
@@ -663,18 +688,29 @@ def test_historical_accounting_estimates_unique_formal_single_subsidy_payment_wi
                 cursor.execute('SELECT * FROM staff_obligation_installments WHERE obligation_identity=%s', (identity,))
                 installments = cursor.fetchall()
                 cursor.execute('SELECT * FROM client_ledger_entries WHERE case_no=%s', (case_no,))
-                return obligations, installments, cursor.fetchall()
+                ledger = cursor.fetchall()
+                cursor.execute('SELECT * FROM client_obligations WHERE case_no=%s', (case_no,))
+                return obligations, installments, ledger, cursor.fetchall()
 
         before = snapshot()
         result = build_accounting_workspace(connection).query(case_no)
-
-        assert result.full_subsidy and result.staff_receivable_ntd == 28000
+        handoff = query_subsidy_payable_handoff(connection, case_no)
+        funding_known = arrangement == 'split'
+        assert handoff.full_subsidy
+        assert (handoff.staff_subsidy_reason is None) is funding_known
+        assert result.full_subsidy is (arrangement != 'split-with-existing-return')
+        assert result.staff_receivable_ntd == 28000
         assert len(result.staff_accounting_availability) == 1
         available = result.staff_accounting_availability[0]
         assert available.obligation_identities == (identity,)
-        assert available.estimated_subsidy_date == '2026-12-15'
+        estimated_due = '2026-12-15' if funding_known else None
+        assert available.estimated_subsidy_date == estimated_due
         assert available.estimated_self_pay_date is None and available.recorded_due_date is None
-        assert available.pending_reasons == ('historical_payroll_due_date_missing',)
+        reasons = ('historical_payroll_due_date_missing',)
+        if not funding_known:
+            reasons += ('historical_payroll_funding_source_missing',)
+        assert available.pending_reasons == reasons
+        # The ordinary master payable date is independent of the funding estimate.
         assert result.staff_items[0].due_date == '2026-12-15'
         assert snapshot() == before
         assert not before[1] and not before[2]
