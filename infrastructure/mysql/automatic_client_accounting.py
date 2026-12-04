@@ -51,13 +51,12 @@ def synchronize_terminal_subsidy_return(cursor, case_no, *, actor, key, correlat
         '歷史訂單－服務完成', '歷史訂單－帳務完成',
     ):
         return
-    from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState, query_subsidy_payable_handoff
+    from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
     from infrastructure.mysql.subsidy_confirmation_repository import preview_manual_subsidy_plan, persist_confirmed_refund
     current = MySqlAccountingWorkspaceState(cursor.connection).subsidy_plan(case_no)
-    scheme = current.selected_scheme or query_subsidy_payable_handoff(cursor.connection, case_no).scheme
-    if scheme != 'advance':
+    if current.selected_scheme != 'advance':
         return
-    preview = preview_manual_subsidy_plan(cursor.connection, case_no, scheme, current.version, for_update=True)
+    preview = preview_manual_subsidy_plan(cursor.connection, case_no, 'advance', current.version, for_update=True)
     if preview.blocker or preview.refund_plan is None:
         return
     persist_confirmed_refund(cursor.connection, case_no, preview.refund_plan, actor, key,

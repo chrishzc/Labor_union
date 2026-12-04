@@ -293,11 +293,13 @@ def resolve_subsidy_confirmation(connection, candidate, *, for_update=False):
             raise ValueError('bank_transaction_date_missing')
         if source.get('currency') is not None and str(source['currency']).upper() not in {'TWD','NTD'}:
             raise ValueError('bank_currency_not_twd')
+        with connection.cursor() as cursor:
+            frozen = _subsidy_plan_freeze_state(cursor, case_no, None, lock=for_update)
         if scheme == 'advance':
             with connection.cursor() as cursor:
                 cursor.execute("SELECT obligation_identity FROM client_obligations WHERE case_no=%s AND obligation_type='subsidy_return'", (case_no,))
                 existing = tuple(cursor.fetchall())
-            if not existing:
+            if not existing and not frozen:
                 return _preview_new_refund(connection, pending, source, case)
             ready = _resolve_client_subsidy_return(connection, pending)
         else:
@@ -305,7 +307,7 @@ def resolve_subsidy_confirmation(connection, candidate, *, for_update=False):
                 cursor.execute("SELECT o.obligation_identity,EXISTS(SELECT 1 FROM staff_obligation_installments i WHERE i.obligation_identity=o.obligation_identity) has_installments "
                     "FROM staff_obligations o WHERE o.case_no=%s AND o.direction='payable_to_staff' AND o.status<>'cancelled'", (case_no,))
                 roots = tuple(cursor.fetchall())
-            if len(roots) == 1 and not roots[0]['has_installments']:
+            if len(roots) == 1 and not roots[0]['has_installments'] and not frozen:
                 return _preview_staff_split(connection, pending, source, case, roots[0]['obligation_identity'])
             ready = _resolve_staff_payout(connection, pending)
         if plan.selected_scheme == scheme and ready.disposition is FinanceImportDisposition.CREATE:
@@ -441,56 +443,6 @@ def apply_subsidy_confirmation(connection, candidate, context):
             context.actor, context.idempotency_key, context.correlation_id, candidate.row_identity)
 
 
-def confirm_reconciled_subsidy_scheme(
-    connection, case_no: str, actor: str, operation_key: str, *,
-    receipt_identity: str | None = None, bank_row_id: int | None = None,
-) -> None:
-    """Called once by the successful money owner's Apply in the same transaction."""
-    from domains.finance_import.statement_archive import case_accounting_scheme
-    from infrastructure.mysql.accounting_workspace_repository import (
-        MySqlAccountingWorkspaceState, query_reconciled_subsidy_evidence,
-    )
-    from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
-    from infrastructure.mysql.pricing_configuration_repository import query_case_pricing_total
-
-    state = MySqlAccountingWorkspaceState(connection)
-    state.lock_arrangement_case(case_no)
-    plan = state.subsidy_plan(case_no, for_update=True)
-    if plan.confirmation_source == "manual" or state.arrangement(case_no, for_update=True).direct_confirmed:
-        return
-    evidence = query_reconciled_subsidy_evidence(connection, case_no, for_update=True)
-    if receipt_identity is not None and receipt_identity not in dict(evidence.receipts):
-        return
-    if bank_row_id is not None and f"bank:{bank_row_id}" not in (*evidence.staff_payouts, *evidence.customer_refunds):
-        return
-    total = query_case_pricing_total(connection, case_no, for_update=True)
-    subsidy = query_case_subsidy_amount(connection, case_no, lock=True).amount_ntd
-    decision = case_accounting_scheme(total, subsidy, evidence)
-    if plan.events:
-        previous = plan.events[-1]
-        if previous.scheme != decision.scheme or previous.evidence_identity in decision.evidence_identities:
-            return
-    if decision.source == "receipt":
-        source = receipt_identity or evidence.receipts[-1][0]
-        state.append_subsidy_plan(case_no, plan.version + 1, decision.scheme, actor, operation_key,
-            receipt_id=int(source.split(':')[1]))
-    elif decision.source == "bank":
-        source = f"bank:{bank_row_id}" if bank_row_id is not None else decision.evidence_identities[-1]
-        state.append_subsidy_plan(case_no, plan.version + 1, decision.scheme, actor, operation_key,
-            bank_row_id=int(source.split(':')[1]))
-    else:
-        return
-    if bank_row_id is not None:
-        # Receipt Apply already reconciles the refund after saving its plan.
-        # Outgoing evidence uses the versioned Client Finance owner instead.
-        from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
-
-        with connection.cursor() as cursor:
-            reconcile_refund_at_service_completion(cursor, case_no,
-                key=f'{operation_key}:subsidy-bank:{bank_row_id}', actor=actor,
-                reason='銀行證據正式確認補助方案後重算一般退款')
-
-
 def persist_confirmed_refund(connection, case_no, plan, actor, key, correlation, source, *, advance_version=True):
     from hashlib import sha256
     from domains.client_finance.obligation_planning import ClientFinanceTermsCandidate, ClientSettlementProjection
@@ -564,6 +516,8 @@ def _subsidy_plan_freeze_state(
     handoff_reason: str | None,
     *,
     lock: bool,
+    previous_scheme: str | None = None,
+    scheme: str | None = None,
 ) -> bool:
     from infrastructure.mysql.accounting_freeze import (
         is_case_accounting_intervened,
@@ -572,7 +526,10 @@ def _subsidy_plan_freeze_state(
 
     if is_subsidy_plan_accounting_frozen(cursor, case_no, lock=lock):
         return True
-    return handoff_reason is not None and is_case_accounting_intervened(cursor, case_no, lock=lock)
+    switching_existing_scheme = previous_scheme is not None and scheme is not None and previous_scheme != scheme
+    return (handoff_reason is not None or switching_existing_scheme) and is_case_accounting_intervened(
+        cursor, case_no, lock=lock,
+    )
 
 
 def preview_manual_subsidy_plan(
@@ -585,8 +542,8 @@ def preview_manual_subsidy_plan(
     from infrastructure.mysql.payroll_installments import is_unpaid_client_only_installment, query_subsidy_completion_date
     from infrastructure.mysql.staff_payout_repository import _funding_settlements
     case = build_accounting_workspace(connection).query(case_no, for_update=for_update)
-    full_subsidy = case.full_subsidy_eligibility is True
-    evidence = case.reconciled_subsidy_evidence
+    full_subsidy = getattr(case, 'full_subsidy_eligibility', None) is True
+    evidence = getattr(case, 'reconciled_subsidy_evidence', None)
     has_subsidy_cash_conflict = bool(
         evidence is not None
         and (evidence.government_received or evidence.staff_payouts or evidence.customer_refunds)
@@ -625,8 +582,10 @@ def preview_manual_subsidy_plan(
             if scheme == 'split'
             else None
         )
+        previous_scheme = getattr(getattr(case, 'subsidy_plan', None), 'selected_scheme', None)
         if not blocker and not bank_candidate and _subsidy_plan_freeze_state(
             cursor, case_no, handoff_reason, lock=for_update,
+            previous_scheme=previous_scheme, scheme=scheme,
         ):
             only = True
             manual_reminder = ACCOUNTING_FREEZE_REMINDER

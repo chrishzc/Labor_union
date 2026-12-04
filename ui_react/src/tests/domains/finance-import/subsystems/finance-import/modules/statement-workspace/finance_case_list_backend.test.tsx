@@ -109,7 +109,7 @@ describe('original finance case list with the backend page', () => {
             case_total_ntd: 30000,
             collection_progress: { stage: 'scheme', sources_complete: true, expected_ntd: 18000, received_ntd: 18000, remaining_ntd: 0, due_date: null },
             ongoing_completed: false,
-            scheme_pending_reason: 'subsidy_confirmation_receipt_required',
+            scheme_pending_reason: null,
           },
         },
         {
@@ -172,7 +172,7 @@ describe('original finance case list with the backend page', () => {
     const row2 = screen.getByRole('button', { name: '114000002' }).closest('tr')!;
     expect(within(row2).getByText('待設定補助方案')).toBeVisible();
     expect(within(row2).getByText('待設定方案')).toBeVisible();
-    expect(within(row2).getByText('已有可供辨識的款項，正式確認仍待核銷回執。')).toBeVisible();
+    expect(within(row2).queryByText('已有可供辨識的款項，正式確認仍待核銷回執。')).not.toBeInTheDocument();
     expect(within(row2).queryByText('還不能銷帳')).not.toBeInTheDocument();
     expect(within(row2).queryByText('未建帳')).not.toBeInTheDocument();
 

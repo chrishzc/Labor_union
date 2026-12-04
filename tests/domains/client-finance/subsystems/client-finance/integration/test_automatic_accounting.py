@@ -282,7 +282,10 @@ def test_manual_handoff_writer_waits_for_formal_end_and_never_rewrites_an_existi
     monkeypatch.setattr(workspace, "build_accounting_workspace",
                         lambda _: SimpleNamespace(query=lambda *_, **__: SimpleNamespace(
                             subsidy_ntd=12000, staff_receivable_ntd=30000, client_items=(), staff_items=(),
+                            full_subsidy_eligibility=False, full_subsidy=False, reconciled_subsidy_evidence=None,
+                            subsidy_plan=SimpleNamespace(selected_scheme=selected_scheme),
                         )))
+    monkeypatch.setattr(confirmation, "_subsidy_plan_freeze_state", lambda *_a, **_k: False)
     monkeypatch.setattr(workspace, "query_subsidy_payable_handoff",
                         lambda *_, **__: SubsidyPayableHandoff("advance", True, True, 12000, False))
     monkeypatch.setattr(confirmation, "persist_confirmed_refund", persist)

@@ -109,8 +109,8 @@ it.each([
  }
 });
 it.each(['2027-02-15',null])('方案未定的補助預估唯讀（日期 %s），候選資料不變成正式款項',async(date)=>{
- vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),scheme:'advance',
-  scheme_pending_reason:'subsidy_confirmation_receipt_required',estimated_subsidy_payment_date:date,
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),scheme:'unknown',
+  scheme_pending_reason:null,estimated_subsidy_payment_date:date,
   subsidy_payments:[{recipient:'client',party:'合成客戶',amount_ntd:12000,due_date:date,source:'estimate'}]});
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
  const details=within(await screen.findByRole('region',{name:'補助退款與政府核銷明細，可左右捲動'}));
