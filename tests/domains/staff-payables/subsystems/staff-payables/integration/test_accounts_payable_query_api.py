@@ -18,6 +18,7 @@ from api.dependencies.accounts_payable_export import (
 )
 from api.dependencies.admin_auth import require_admin
 from api.routes.finance_reports import router
+from domains.orders.lifecycle import OrderLifecycleStatus
 from infrastructure.mysql.accounts_payable_export_sources import (
     MySqlClientRefundExportSource,
     MySqlStaffPayableExportSource,
@@ -69,7 +70,12 @@ class _Connection:
         elif statement == installment_export_sql(_STAFF_PAYABLE_CASE_AUDIT_SQL):
             self.rows = (dict(self.row),) if parameters[0] == self.row["case_no"] else ()
         elif statement == _STAFF_PAYABLE_CASE_ORDER_FACTS_SQL:
-            self.rows = ({"case_no": self.row["case_no"], "staff_payment_due_date": self.row["order_due_date"]},)
+            self.rows = ({
+                "case_no": self.row["case_no"],
+                "staff_payment_due_date": self.row["order_due_date"],
+                "status": OrderLifecycleStatus.COMPLETED.value,
+                "historical_accounting_settled": False,
+            },)
         elif statement == _CLIENT_REFUNDS_SQL or "FROM scheduling_aggregates" in statement or "FROM case_staff_assignments assignment" in statement:
             self.rows = ()
         else:
@@ -173,7 +179,9 @@ def test_requery_reads_reduced_balance_and_removes_paid_items_without_changing_m
 def test_composed_export_download_matches_persistent_archive(tmp_path, monkeypatch, configured_archive):
     from domains.staff_payables.subsidy_handoff import SubsidyPayableHandoff
     monkeypatch.setattr('infrastructure.mysql.accounting_workspace_repository.query_subsidy_payable_handoff',
-        lambda connection, case_no: SubsidyPayableHandoff('unknown',False,True,None,False))
+        lambda connection, case_no: SubsidyPayableHandoff(
+            scheme="unknown", manual=False, service_completed=True, subsidy_ntd=0, full_subsidy=False,
+        ))
     from api.dependencies import accounts_payable_export as composition
     from infrastructure.archive.accounts_payable import LocalAccountsPayableArchive
 
@@ -224,7 +232,9 @@ def test_composed_export_download_matches_persistent_archive(tmp_path, monkeypat
 def test_composed_export_does_not_download_when_archive_is_unwritable(tmp_path, monkeypatch):
     from domains.staff_payables.subsidy_handoff import SubsidyPayableHandoff
     monkeypatch.setattr('infrastructure.mysql.accounting_workspace_repository.query_subsidy_payable_handoff',
-        lambda connection, case_no: SubsidyPayableHandoff('unknown',False,True,None,False))
+        lambda connection, case_no: SubsidyPayableHandoff(
+            scheme="unknown", manual=False, service_completed=True, subsidy_ntd=0, full_subsidy=False,
+        ))
     from api.dependencies import accounts_payable_export as composition
 
     blocked_root = tmp_path / "not-a-directory"

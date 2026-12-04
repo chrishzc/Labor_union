@@ -847,7 +847,8 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
    {(!bankReconciliation||showFullCase)&&<button type="button" className="finance-btn-secondary" aria-expanded={showSupplement} onClick={()=>setShowSupplement(open=>!open)}>{showSupplement?'收合補登':'手動補登款項'}</button>}
  </div>}
  {data&&!isSubsidyRefundReview&&displayedMarker?<section className="finance-case-block" aria-label="歷史無佐證結案狀態"><p role="status">已由 {displayedMarker!.actor} 於 {displayedMarker!.created_at} 標記為歷史無佐證結案 — 原因：{displayedMarker!.reason}</p></section>:null}
- {data&&!isSubsidyRefundReview&&!displayedMarker&&isRoot&&data.historical_stages&&data.transactions.length===0&&<section className="finance-case-block" aria-label="歷史無佐證結案操作">
+ {data&&!isSubsidyRefundReview&&!displayedMarker&&isRoot&&data.historical_stages&&data.transactions.length===0
+  &&(data.bank_facts?.length??0)===0&&<section className="finance-case-block" aria-label="歷史無佐證結案操作">
   {!markerConfirmOpen?<button type="button" className="finance-btn-secondary" onClick={()=>setMarkerConfirmOpen(true)}>標記歷史無佐證結案（Root）</button>:<>
    <label>結案原因<input value={markerReason} onChange={event=>setMarkerReason(event.target.value)}/></label>
    <label><input type="checkbox" checked={markerConfirmed} onChange={event=>setMarkerConfirmed(event.target.checked)}/>確認查無銷帳證據，將移出進行中案件與帳務統計</label>

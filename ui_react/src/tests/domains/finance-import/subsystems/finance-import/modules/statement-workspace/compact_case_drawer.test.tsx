@@ -7,7 +7,7 @@ import { useSyncExternalStore } from 'react';
 import {readFileSync} from 'node:fs';
 import {z} from 'zod';
 import {transport} from '../../../../../../../api/shared/transport';
-import {sessionClient} from '../../../../../../../api/auth/session_client';
+import {AdminPublicSchema,sessionClient} from '../../../../../../../api/auth/session_client';
 import {beforeEach,describe,expect,it,vi} from 'vitest';
 import {FinanceCaseAccounting} from '../../../../../../../components/FinanceCaseAccounting';
 import {ClientRegistryAccountingSummary} from '../../../../../../../components/ClientRegistryAccountingSummary';
@@ -1478,6 +1478,27 @@ it('Root 可標記歷史無佐證結案，非 Root 不顯示按鈕',async()=>{
   expect(screen.getByText(/標記為歷史無佐證結案/)).toBeVisible();
   expect(screen.queryByRole('button',{name:'標記歷史無佐證結案（Root）'})).not.toBeInTheDocument();
  }finally{current.mockRestore();vi.mocked(monthlyAccountingClient.marker).mockResolvedValue(null);}
+});
+it('Root 遇到政府補助銀行核銷仍不顯示歷史無佐證結案', async () => {
+  vi.mocked(financeAccountingClient.query).mockResolvedValue({
+    ...facts(),
+    historical_stages: true,
+    transactions: [],
+    bank_facts: [{
+      identity: 'bank:101', occurred_on: '2026-10-01', direction: 'in', amount_ntd: 10000,
+      cases: [caseNo], bank: 'taishin', cash_flow: 'G',
+    }],
+  });
+  const current = vi.spyOn(sessionClient, 'getCurrentUser').mockReturnValue(
+    AdminPublicSchema.parse({id: 1, username: 'root', display_name: '測試', role: 'admin', is_root: true}),
+  );
+  try {
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+    await screen.findByRole('region', {name: '各期繳款明細，可左右捲動'});
+    expect(screen.queryByRole('button', {name: '標記歷史無佐證結案（Root）'})).not.toBeInTheDocument();
+  } finally {
+    current.mockRestore();
+  }
 });
 it('關閉抽屜後重新開啟改由正式帳務讀回標記狀態',async()=>{
  const marker={case_no:caseNo,reason:'歷史案件查無銀行銷帳佐證，人工確認結案',actor:'admin_user_id:1',created_at:'2026-12-04T00:00:00+08:00'};
