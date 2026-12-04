@@ -32,6 +32,26 @@ describe('每月帳務',()=>{
     await waitFor(()=>expect(monthlyAccountingClient.receivables).toHaveBeenLastCalledWith(null,'subsidy',true,expect.any(AbortSignal)));
     expect(screen.queryByLabelText('到期月份')).not.toBeInTheDocument();
   });
+  it('shows bank funding in due mode and keeps undated payables outside monthly and cash totals', async () => {
+    const data = report();
+    const [september, october] = data.rows;
+    const payable = { ...september.items[0], identity:'staff:subsidy', direction:'payable' as const,
+      label:'薪資・補助段', due_date:'2026-10-15', expected_ntd:12000, actual_ntd:0, remaining_ntd:12000, payout_account:'taishin' as const };
+    vi.mocked(monthlyAccountingClient.query).mockResolvedValue({
+      ...data, undated_payable_ntd:2000, undated_items:[{...payable,identity:'staff:undated',due_date:null,expected_ntd:2000,remaining_ntd:2000}],
+      rows:[{...september,sinopac_out_ntd:0,taishin_out_ntd:0},
+        {...october,expected_out_ntd:13000,remaining_out_ntd:13000,sinopac_out_ntd:0,taishin_out_ntd:12000,items:[payable]}],
+    });
+    render(<FinanceMonthlyAccounting initialRange={{start_month:'2026-09',end_month:'2026-10',category:'subsidy'}} onCase={vi.fn()}/>);
+    expect(await screen.findByRole('columnheader',{name:'台新備款'})).toBeVisible();
+    expect(screen.getByRole('row',{name:/2026-10/})).toHaveTextContent('NT$ 12,000');
+    expect(screen.getByText(/另有 NT\$ 1,000 的待付未分配出款銀行/)).toBeVisible();
+    fireEvent.click(screen.getByText(/未排期應付 · 待付 NT\$ 2,000/));
+    expect(screen.getByRole('table',{name:'未排期應付明細'})).toHaveTextContent('NT$ 2,000');
+    fireEvent.click(screen.getByRole('tab',{name:'已核銷收付款'}));
+    expect(screen.queryByRole('columnheader',{name:'台新備款'})).not.toBeInTheDocument();
+    expect(screen.queryByRole('table',{name:'未排期應付明細'})).not.toBeInTheDocument();
+  });
   it('keeps due progress available when a shared bank source cannot be split across the selected scope',async()=>{
     const data={...report(),cash_unavailable_reason:'mixed_accounting_bank_scope' as const,rows:report().rows.map(row=>({...row,cash_in_ntd:null,cash_out_ntd:null,bank_facts:[]}))};
     vi.mocked(monthlyAccountingClient.query).mockResolvedValue(data);

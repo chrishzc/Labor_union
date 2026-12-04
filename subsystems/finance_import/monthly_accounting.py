@@ -2,9 +2,15 @@
 from dataclasses import dataclass
 from datetime import date, datetime
 from shared_kernel.clock import TAIPEI_TIME_ZONE
-from typing import Protocol
+from typing import Literal, Protocol
 
+from subsystems.client_finance.case_accounting_query import ClientAccountingItem
 from subsystems.finance_import.accounting_workspace import CaseAccounting, AccountingBankFact
+from subsystems.staff_payables.case_accounting_query import StaffAccountingItem
+
+PayoutAccount = Literal["sinopac", "taishin"]
+FundingItem = ClientAccountingItem | StaffAccountingItem
+_PAYOUT_ACCOUNT: dict[str, PayoutAccount] = {"client": "sinopac", "subsidy": "taishin"}
 
 
 @dataclass(frozen=True)
@@ -20,6 +26,7 @@ class MonthlyAccountingItem:
     actual_ntd: int
     noncash_ntd: int
     remaining_ntd: int
+    payout_account: PayoutAccount | None = None
 
 
 @dataclass(frozen=True)
@@ -47,6 +54,8 @@ class MonthlyAccountingRow:
     other_in_ntd: int = 0
     other_out_ntd: int = 0
     cash_by_flow: dict[str, int] | None = None
+    sinopac_out_ntd: int = 0
+    taishin_out_ntd: int = 0
 
 
 @dataclass(frozen=True)
@@ -61,6 +70,8 @@ class MonthlyAccountingReport:
     cash_unavailable_reason: str | None = None
     recognitions: tuple[AccountingRecognition,...] = ()
     recognition_unavailable_reason: str | None = None
+    undated_payable_ntd: int = 0
+    undated_items: tuple[MonthlyAccountingItem, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -93,6 +104,48 @@ def month_start(value: str) -> date:
     return result
 
 
+def _project_items(case_no: str, client_name: str, item: FundingItem) -> tuple[MonthlyAccountingItem, ...]:
+    account: PayoutAccount | None = None
+    if item.direction == "payable" and isinstance(item, StaffAccountingItem):
+        # The reporting rows must reconcile to the unchanged formal obligation.
+        portions = item.funding_portions
+        projected = []
+        for portion in portions:
+            account = _PAYOUT_ACCOUNT.get(portion.funding_kind)
+            settled, remaining = portion.settled_ntd, portion.remaining_ntd
+            if account is None or settled is None or remaining is None or min(settled, remaining) < 0:
+                break
+            other = portion.amount_ntd - settled - remaining
+            if other < 0:
+                break
+            projected.append(MonthlyAccountingItem(
+                case_no, client_name, f"{item.identity}:portion:{portion.funding_kind}", item.direction,
+                f"{item.label}・{'補助段' if account == 'taishin' else '自付段'}", item.party,
+                portion.due_date.isoformat() if portion.due_date is not None else None,
+                portion.amount_ntd, settled, other, remaining, account,
+            ))
+        if (
+            portions and len(projected) == len(portions)
+            and len({row.identity for row in projected}) == len(portions)
+            and sum(row.expected_ntd for row in projected) == item.expected_ntd
+            and sum(row.actual_ntd for row in projected) == item.actual_ntd
+            and sum(row.noncash_ntd for row in projected) == item.noncash_ntd
+            and sum(row.remaining_ntd for row in projected) == item.remaining_ntd
+        ):
+            return tuple(projected)
+        # Incomplete splits remain a single obligation; do not guess a payout bank.
+        account = None if portions else "sinopac"
+    elif item.direction == "payable" and isinstance(item, ClientAccountingItem):
+        if item.obligation_type == "subsidy_return":
+            account = "taishin"
+        elif item.obligation_type == "refund":
+            account = "sinopac"
+    return (MonthlyAccountingItem(
+        case_no, client_name, item.identity, item.direction, item.label, item.party, item.due_date,
+        item.expected_ntd, item.actual_ntd, item.noncash_ntd, item.remaining_ntd, account,
+    ),)
+
+
 class MonthlyAccountingQuery:
     def __init__(self, source: MonthlyAccountingSource, case_query):
         self.source, self.case_query = source, case_query
@@ -109,9 +162,8 @@ class MonthlyAccountingQuery:
             for item in (*case.client_items, *case.staff_items):
                 if not getattr(item, "summary_included", True):
                     continue
-                projected = MonthlyAccountingItem(case_no, case.client_name, item.identity, item.direction,
-                    item.label, item.party, item.due_date, item.expected_ntd, item.actual_ntd, item.noncash_ntd, item.remaining_ntd)
-                (undated if item.due_date is None else dated).append(projected)
+                for projected in _project_items(case_no, case.client_name, item):
+                    (undated if projected.due_date is None else dated).append(projected)
         return selected, excluded, dated, undated
 
     def receivables(self, due_month: str | None, category: str, *, undated_only: bool = False):
@@ -171,9 +223,14 @@ class MonthlyAccountingQuery:
                 None if cash_unavailable else sum(b.amount_ntd for b in cash if b.direction == "out"), cohort, cash,
                 sum(i.noncash_ntd for i in incoming), sum(i.noncash_ntd for i in outgoing),
                 None if cash_unavailable or any(bank.cash_flow is None for bank in cash) else
-                {flow: sum(bank.amount_ntd for bank in cash if bank.cash_flow == flow) for flow in ("C", "G", "PS", "PT", "RS", "RT")}))
+                {flow: sum(bank.amount_ntd for bank in cash if bank.cash_flow == flow) for flow in ("C", "G", "PS", "PT", "RS", "RT")},
+                sinopac_out_ntd=sum(item.remaining_ntd for item in outgoing if item.payout_account == "sinopac"),
+                taishin_out_ntd=sum(item.remaining_ntd for item in outgoing if item.payout_account == "taishin")))
             if current == end:
                 break
             current = date(current.year + (current.month == 12), current.month % 12 + 1, 1)
+        undated_payables = tuple(item for item in undated if item.direction == "payable")
         return MonthlyAccountingReport(start_month, end_month, category, today.isoformat(), tuple(months),
-            tuple(sorted(excluded)), len(undated), cash_unavailable,tuple(recognitions),recognition_unavailable)
+            tuple(sorted(excluded)), len(undated), cash_unavailable, tuple(recognitions), recognition_unavailable,
+            undated_payable_ntd=sum(item.remaining_ntd for item in undated_payables),
+            undated_items=undated_payables)

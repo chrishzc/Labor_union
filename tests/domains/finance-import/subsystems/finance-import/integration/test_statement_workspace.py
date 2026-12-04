@@ -525,6 +525,76 @@ def test_monthly_due_cohorts_bank_cash_and_historical_scope_are_distinct():
     assert all_cases.rows[1].expected_in_ntd == 500
 
 
+def test_monthly_projects_complete_staff_portions_by_due_month_and_keeps_undated_outside_months():
+    from dataclasses import replace
+    from datetime import date
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem
+    from subsystems.staff_payables.case_accounting_query import StaffAccountingItem, StaffFundingPortion
+
+    query, today = _monthly_query()
+    original_query = query.case_query
+    funded = StaffAccountingItem("payroll:1", "payable", "薪資", "staff", 48000, 10000, True, "1",
+        "2026-09-15", funding_portions=(
+            StaffFundingPortion("client", 36000, date(2026, 9, 15), 10000, 26000),
+            StaffFundingPortion("subsidy", 12000, date(2026, 10, 15), 0, 12000),
+        ))
+    undated = replace(funded, identity="payroll:2", expected_ntd=2000, actual_ntd=0,
+        due_date=None, funding_portions=())
+    refund = ClientAccountingItem("refund:2", "payable", "退款", "client", 3000, 0, False, "1",
+        "2026-10-15", obligation_type="subsidy_return")
+
+    def case_query(case_no):
+        result = original_query(case_no)
+        return replace(result, staff_items=(funded, undated), client_items=(refund,)) if case_no == "S2" else result
+
+    query.case_query = case_query
+    september, october = query.query("2026-09", "2026-10", "subsidy", today=today).rows
+    assert (september.expected_out_ntd, september.paid_ntd, september.remaining_out_ntd) == (36000, 10000, 26000)
+    assert (september.sinopac_out_ntd, september.taishin_out_ntd) == (26000, 0)
+    assert (october.expected_out_ntd, october.remaining_out_ntd, october.taishin_out_ntd) == (15000, 15000, 15000)
+    assert october.cash_in_ntd == 100000 and october.cash_out_ntd == 0
+    october_only = query.query("2026-10", "2026-10", "subsidy", today=today)
+    assert {item.identity for item in october_only.rows[0].items} == {"payroll:1:portion:subsidy", "refund:2"}
+    assert october_only.undated_payable_ntd == 2000
+    assert [(item.identity, item.due_date) for item in october_only.undated_items] == [("payroll:2", None)]
+
+
+def test_monthly_does_not_guess_bank_or_split_when_staff_portions_do_not_reconcile():
+    from dataclasses import replace
+    from datetime import date
+    from subsystems.staff_payables.case_accounting_query import StaffAccountingItem, StaffFundingPortion
+
+    query, today = _monthly_query()
+    original_query = query.case_query
+    original = StaffAccountingItem("payroll:1", "payable", "薪資", "staff", 48000, 10000, True, "1",
+        "2026-10-15", funding_portions=(
+            StaffFundingPortion("client", 36000, date(2026, 10, 15), 0, 36000),
+            StaffFundingPortion("subsidy", 12000, date(2026, 11, 15), 0, 12000),
+        ))
+    query.case_query = lambda case_no: replace(original_query(case_no), client_items=(), staff_items=(original,)) \
+        if case_no == "S2" else original_query(case_no)
+    report = query.query("2026-10", "2026-11", "subsidy", today=today)
+    row = report.rows[0]
+    assert [(item.identity, item.payout_account) for item in row.items] == [("payroll:1", None)]
+    assert row.remaining_out_ntd == 38000 and row.sinopac_out_ntd == row.taishin_out_ntd == 0
+    assert report.rows[1].expected_out_ntd == 0
+
+
+def test_monthly_reporting_candidates_include_installment_due_date_even_when_parent_is_outside():
+    from datetime import date
+    from unittest.mock import MagicMock
+    from infrastructure.mysql.monthly_accounting_repository import MySqlMonthlyAccountingSource
+
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.fetchall.return_value = [{"case_no": "cross-month"}]
+    assert MySqlMonthlyAccountingSource(connection).reporting_cases(date(2026, 10, 1), date(2026, 10, 1)) == ("cross-month",)
+    sql, params = cursor.execute.call_args.args
+    assert "JOIN staff_obligations o ON o.obligation_identity=part.obligation_identity" in sql
+    assert "part.due_date BETWEEN %s AND %s OR part.due_date IS NULL" in sql
+    assert params == (date(2026, 10, 1), date(2026, 10, 31)) * 3
+
+
 def test_recognition_uses_actual_confirmation_month_without_changing_due_or_bank_months():
     from datetime import date
     from subsystems.finance_import.monthly_accounting import AccountingRecognition
@@ -640,7 +710,11 @@ def test_monthly_route_and_export_share_the_same_figures():
     with TestClient(app) as client:
         response = client.get("/accounting/monthly?start_month=2026-09&end_month=2026-10&category=subsidy")
         assert response.status_code == 200
-        assert response.json()["data"]["rows"][1]["cash_in_ntd"] == 100000
+        report = response.json()["data"]
+        assert report["rows"][1]["cash_in_ntd"] == 100000
+        assert report["rows"][1]["sinopac_out_ntd"] == report["rows"][1]["taishin_out_ntd"] == 0
+        assert report["undated_payable_ntd"] == 2000
+        assert [(item["identity"], item["due_date"]) for item in report["undated_items"]] == [("s2", None)]
         download = client.get("/accounting/monthly/export?start_month=2026-09&end_month=2026-10&category=subsidy&basis=cash")
         assert download.status_code == 200
         sheet = load_workbook(BytesIO(download.content), data_only=True).active
