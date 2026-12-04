@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from datetime import date
 from typing import Any
 
-from pymysql.cursors import Cursor
+from pymysql.cursors import Cursor, DictCursor
 
 from domains.finance_import.planning import (
     FinanceClassificationType, FinanceImportDisposition, STAFF_FUNDING_SEGMENT_CLIENT_EVIDENCE,
@@ -293,7 +293,7 @@ def resolve_subsidy_confirmation(connection, candidate, *, for_update=False):
             raise ValueError('bank_transaction_date_missing')
         if source.get('currency') is not None and str(source['currency']).upper() not in {'TWD','NTD'}:
             raise ValueError('bank_currency_not_twd')
-        with connection.cursor() as cursor:
+        with connection.cursor(DictCursor) as cursor:
             frozen = _subsidy_plan_freeze_state(cursor, case_no, None, lock=for_update)
         if scheme == 'advance':
             with connection.cursor() as cursor:
@@ -511,7 +511,7 @@ def _preview_multi_staff_installments(
 
 
 def _subsidy_plan_freeze_state(
-    cursor: Cursor,
+    cursor: DictCursor,
     case_no: str,
     handoff_reason: str | None,
     *,
@@ -573,7 +573,7 @@ def preview_manual_subsidy_plan(
     installments: tuple[SubsidyPlanStaffInstallments, ...] = ()
     only = not handoff.service_completed
     manual_reminder: str | None = None
-    with connection.cursor() as cursor:
+    with connection.cursor(DictCursor) as cursor:
         completed_on = query_subsidy_completion_date(cursor, case_no, for_update=for_update)
         handoff_reason = (
             handoff.client_subsidy_reason

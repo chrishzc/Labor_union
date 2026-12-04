@@ -76,9 +76,9 @@ it('帶入同案及月嫂，同步後重新查核清冊', async () => {
   expect(screen.queryByLabelText('原付款日')).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: '同步月嫂應付' }));
   await waitFor(() => expect(sync).toHaveBeenCalledWith('CASE-OLD-1'));
-  expect(await screen.findByText(/列入所選付款月份/)).toBeInTheDocument();
+    expect(await screen.findByText(/列入所選付款月份/)).toBeInTheDocument();
   expect(lookup).toHaveBeenCalledTimes(2);
-  expect(readback).toHaveBeenCalledWith('CASE-OLD-1');
+  expect(readback).toHaveBeenCalledWith('CASE-OLD-1', undefined, 'no-store');
 });
 
 it('歷史完工案沒有舊應付明細時，可從案件查核補建首筆未付應付', async () => {
@@ -233,7 +233,7 @@ it.each([17, 99])('同步回執逐人讀回應付，驗證指派 %s 與另一人
 
   const status = await screen.findByRole('status');
   expect(screen.queryByText(pending.reason)).not.toBeInTheDocument();
-  expect(query).toHaveBeenCalledWith(pending.case_no);
+  expect(query).toHaveBeenCalledWith(pending.case_no, undefined, 'no-store');
   expect(status).toHaveTextContent('合成月嫂乙 · 請查核本案保存的月嫂時薪。');
   if (assignmentId === 17) {
     expect(status).toHaveTextContent('合成月嫂甲 · 正式應付 NT$ 48,000 · 付款安排待確認');

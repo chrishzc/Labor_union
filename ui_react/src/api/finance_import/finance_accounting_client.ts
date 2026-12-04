@@ -130,7 +130,7 @@ export type CaseManualSupplementCommand = {
   settlement_mode?: 'exact' | 'partial' | 'overage';
 };
 export const statementColumns = ['帳號', '交易日', '計息日', '入帳日', '摘要', '幣別', '支出', '存入', '餘額', '票據號碼', '銷帳編號', '交易參考編號', '備註', '更正註記', '存摺備註'] as const;
-function options(signal?: AbortSignal) { const token = sessionClient.getToken(); if (!token) throw new ApiHttpError(401, 'UNAUTHENTICATED', '請先登入。'); return { token, signal }; }
+function options(signal?: AbortSignal, cache?: RequestCache) { const token = sessionClient.getToken(); if (!token) throw new ApiHttpError(401, 'UNAUTHENTICATED', '請先登入。'); return { token, signal, cache }; }
 function verify(data: CaseAccounting, caseNo: string) {
   if (data.case_no !== caseNo || data.pending_warning_count !== data.warnings.filter(row => !row.dismissed).length || new Set([...data.client_items, ...data.staff_items].map(row => row.identity)).size !== data.client_items.length + data.staff_items.length) throw new ApiDecodeError('案件帳務資料不一致。');
   if(data.arrangement)verifyArrangement(data.arrangement,caseNo);
@@ -163,7 +163,7 @@ export const financeAccountingClient = {
    if(result.case_no!==caseNo||result.applied_version!==command.expected_version+1||result.applied_version>result.arrangement.version)throw new ApiDecodeError('安排儲存結果與原操作不一致。');
    verifyArrangement(result.arrangement,caseNo);return result;
   },
-  async query(caseNo: string, signal?: AbortSignal) { return verify(decodePayload(envelope(caseDetail), await transport.get(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting`, options(signal))).data, caseNo); },
+  async query(caseNo: string, signal?: AbortSignal, cache?: RequestCache) { return verify(decodePayload(envelope(caseDetail), await transport.get(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting`, options(signal, cache))).data, caseNo); },
   async warnings(signal?: AbortSignal) { return decodePayload(envelope(z.array(caseDetail)), await transport.get('/api/v1/finance-import/accounting/warnings', options(signal))).data.map(row => verify(row, row.case_no)); },
   async dismiss(caseNo: string, source: AccountingWarning) {
     const { item_identity, kind, expected_ntd, actual_ntd, difference_ntd, source_version } = source;
