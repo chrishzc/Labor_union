@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { OrderCoreStageWorkbenchViewModel } from '../adapters/orders/order_core_stage_projection_adapter';
 import type { OrderSummaryCardViewModel } from '../adapters/orders/order_summary_adapter';
 import type { StaffDirectoryCardViewModel } from '../adapters/staff/staff_directory_adapter';
@@ -354,10 +354,25 @@ export function useOperationsQuery<T>({ cache, queryKey, read, refreshKey = 0, e
   const resetViews = useContext(AdminOperationsViewResetContext);
   const views = useContext(AdminOperationsViewContext);
   const [status, setStatus] = useState<{ key: string; status: QueryStatus } | null>(null);
+  const deniedRef = useRef<{ queryKey: string; deniedRefreshKey: number; resetPending: boolean; resetRefreshKey?: number; error: unknown } | null>(null);
   const snapshot = cache.read(queryKey);
 
   useLayoutEffect(() => {
     if (!enabled) return;
+    const denied = deniedRef.current;
+    if (denied?.queryKey === queryKey) {
+      if (denied.resetPending && denied.resetRefreshKey === undefined) denied.resetRefreshKey = refreshKey;
+      const preserveDenied = denied.resetPending
+        ? denied.resetRefreshKey === refreshKey
+        : denied.deniedRefreshKey === refreshKey;
+      if (preserveDenied) {
+        setStatus({ key: queryKey, status: { kind: 'failed', error: denied.error } });
+        return;
+      }
+      deniedRef.current = null;
+    } else if (denied) {
+      deniedRef.current = null;
+    }
     if (isFresh(cache.read(queryKey))) {
       setStatus({ key: queryKey, status: { kind: 'ready' } });
       return;
@@ -374,6 +389,7 @@ export function useOperationsQuery<T>({ cache, queryKey, read, refreshKey = 0, e
       }).catch((error: unknown) => {
         if (!controller.signal.aborted && revision === cache.revision) {
           if (isViewAccessDenied(error)) {
+            deniedRef.current = { queryKey, deniedRefreshKey: refreshKey, resetPending: error.status === 401 && Boolean(resetViews || views), error };
             cache.forget(queryKey);
             // A resource-level denial must not replace the provider and retry the same read.
             if (error.status === 401) {

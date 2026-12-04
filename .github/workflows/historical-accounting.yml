@@ -122,6 +122,7 @@ jobs:
             tests/domains/orders/subsystems/orders/integration/test_order_auto_completion_persistent_mysql_e2e.py::test_completed_payroll_retry_reports_original_creation_after_queue_failure \
             tests/domains/orders/subsystems/orders/integration/test_order_auto_completion_persistent_mysql_e2e.py::test_completed_payroll_retry_reads_legacy_receipt_and_its_creation_events
           python -m pytest -vv tests/domains/orders/subsystems/orders/modules/historical-adoption/integration/test_wp80_disposable_mysql_e2e.py::test_rollover_creates_undated_payroll_and_preserves_unknown_funding_reason
+          python -m pytest -vv tests/domains/staff-payables/subsystems/staff-payables/integration/test_case_staff_payable_audit_route.py
           python -m pytest -vv tests/domains/external-integration/subsystems/access/integration/test_access_control_disposable_mysql_e2e.py::test_recent_session_reads_complete_while_mysql_row_is_write_locked
       - name: Verify leave rescheduling and due-order discovery on isolated MySQL
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}

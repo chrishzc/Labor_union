@@ -143,6 +143,7 @@ def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end
         identity = None
         pending.append('historical_client_identity_missing')
     legacy = pricing is None and order.get('pricing_policy_id') is None and identity is not None
+    legacy_pricing = load_legacy_case_pricing(cursor, case_no, identity) if legacy else None
     if legacy:
         limit = default_subsidy_hour_cap(identity)
     if hours is None:
@@ -182,7 +183,6 @@ def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end
         total = pricing.calculate_total_for_volume(HistoricalAggregateVolume(hours), floor)
         funding = ClientCaseFunding(case_no, identity, hours, pricing.subsidy_hours, total)
     elif legacy and eligibility is True and hours is not None and floor is not None and identity is not None:
-        legacy_pricing = load_legacy_case_pricing(cursor, case_no, identity)
         if adopted_volume is not None:
             floor = historical_pricing_floor_fee(
                 str(order["status"]), int(order["floor_fee"]) if order.get("floor_fee") is not None else None,
