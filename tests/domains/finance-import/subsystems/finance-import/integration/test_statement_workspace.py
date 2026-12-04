@@ -1891,3 +1891,84 @@ def test_finance_case_list_ongoing_skips_historical_accounting_completed_and_pre
     assert seen_accounting == [("CASE-ONGOING",)]
     assert result.unknown_timeline_count == 0
     assert result.unresolved_accounting_count == 0
+
+
+def test_finance_case_list_ongoing_prefilter_preserves_reopened_unknown_and_cursor(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+
+    from domains.finance_import.statement_archive import CollectionProgress
+    from domains.orders.lifecycle import OrderLifecycleStatus
+    from subsystems.finance_import import case_list_query as case_list
+    from subsystems.orders.summary_query import OrderSummaryItem, OrderSummaryPage
+
+    done = {"CASE-002", "CASE-005", "CASE-011", "CASE-017", "CASE-023", "CASE-029"}
+    reopened = {"CASE-007", "CASE-019"}
+
+    def order(number):
+        case_no = f"CASE-{number:03}"
+        if case_no in done:
+            status = OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED.value
+        elif case_no in reopened:
+            status = OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED.value
+        else:
+            status = OrderLifecycleStatus.ESTABLISHED.value
+        return OrderSummaryItem(case_no, "合成客戶", status, None, None, None, None, None, None, None, None)
+
+    orders = tuple(order(number) for number in range(1, 34))
+    monkeypatch.setattr(case_list, "_deposit_entered", lambda _source: True)
+    seen_timelines: list[tuple[str, ...]] = []
+    seen_accounting: list[tuple[str, ...]] = []
+
+    def read_orders(_request):
+        return OrderSummaryPage(orders, None, "fixture")
+
+    def read_timelines(request):
+        case_nos = request.case_nos or ()
+        seen_timelines.append(case_nos)
+        return SimpleNamespace(
+            items=tuple(SimpleNamespace(case_no=c) for c in case_nos if c != "CASE-013"),
+            next_cursor=None,
+        )
+
+    def read_accounting(cases):
+        seen_accounting.append(tuple(cases))
+        return {
+            case_no: None if case_no == "CASE-021" else case_list.CaseListSource(
+                case_list.CaseListAccounting(
+                    36000, CollectionProgress("first", True), case_no == "CASE-027",
+                ),
+            )
+            for case_no in cases
+        }
+
+    expected = tuple(
+        o.case_no for o in orders
+        if o.case_no not in done and o.case_no not in {"CASE-013", "CASE-027"}
+    )
+    assert len(expected) == 25
+
+    first = case_list.query_finance_case_list_page(
+        read_orders, read_timelines, read_accounting,
+        case_list.CaseListFilter("ongoing", None, "all", date(2026, 12, 3)),
+        query_text=None, after_case_no=None, page_size=20,
+    )
+    assert tuple(row.order.case_no for row in first.items) == expected[:20]
+    assert first.total_count == 25
+    assert first.next_cursor == expected[19]
+    assert first.unknown_timeline_count == 1
+    assert first.unresolved_accounting_count == 1
+    assert seen_timelines == [tuple(o.case_no for o in orders if o.case_no not in done)]
+    assert len(seen_timelines[0]) == 27
+    assert seen_accounting == [tuple(c for c in seen_timelines[0] if c != "CASE-013")]
+    assert len(seen_accounting[0]) == 26
+    assert reopened <= set(seen_accounting[0])
+
+    second = case_list.query_finance_case_list_page(
+        read_orders, read_timelines, read_accounting,
+        case_list.CaseListFilter("ongoing", None, "all", date(2026, 12, 3)),
+        query_text=None, after_case_no=first.next_cursor, page_size=20,
+    )
+    assert tuple(row.order.case_no for row in second.items) == expected[20:]
+    assert second.total_count == 25
+    assert second.next_cursor is None

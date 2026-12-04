@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useEffect, useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdminOperationsViewProvider, useAdminOperationsViews } from '../pages/admin_operations_view_cache';
@@ -123,6 +123,97 @@ describe('AdminOperationsViewProvider cache & SWR behavior', () => {
       window.dispatchEvent(new CustomEvent(ADMIN_SESSION_UNAUTHORIZED_EVENT, { detail: { rejectedToken: 'expired' } }));
     });
     await waitFor(() => expect(querySpy).toHaveBeenCalledTimes(3));
+  });
+
+  it('preserves finance subtab filters and page across tab remount, while explicit subtab resets cursor', async () => {
+    const pageFor = (caseNo: string, nextCursor: string | null): FinanceCaseListPage => {
+      const item = sampleCaseListPage.items[0];
+      if (!item) throw new Error('sample case missing');
+      return {
+        ...sampleCaseListPage,
+        total_count: 21,
+        next_cursor: nextCursor,
+        items: [{ ...item, order: { ...item.order, case_no: caseNo } }],
+      };
+    };
+    const querySpy = vi.spyOn(financeAccountingClient, 'queryCaseList').mockImplementation(async request => {
+      if (request.sub_tab === 'ongoing') return pageFor('CASE-CACHE-009', null);
+      if (request.after_case_no === 'CASE-CACHE-001') return pageFor('CASE-CACHE-002', null);
+      return pageFor('CASE-CACHE-001', 'CASE-CACHE-001');
+    });
+
+    function Harness({ showList, initialSubTab }: { showList: boolean; initialSubTab?: 'ongoing' | 'all' }) {
+      return showList ? <FinanceCaseList initialSubTab={initialSubTab} onCase={() => {}} /> : <div>銀行對帳</div>;
+    }
+
+    const renderHarness = (showList: boolean, initialSubTab?: 'ongoing' | 'all') => (
+      <UnsavedChangesProvider>
+        <AdminOperationsViewProvider>
+          <Harness showList={showList} initialSubTab={initialSubTab} />
+        </AdminOperationsViewProvider>
+      </UnsavedChangesProvider>
+    );
+
+    const view = render(renderHarness(true));
+    await screen.findByText('CASE-CACHE-009');
+    expect(querySpy).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('tab', { name: '所有案件' }));
+    await screen.findByText('CASE-CACHE-001');
+    fireEvent.change(screen.getByLabelText('目前階段'), { target: { value: 'first' } });
+    await waitFor(() => expect(querySpy).toHaveBeenCalledTimes(3));
+    fireEvent.change(screen.getByLabelText('時效篩選'), { target: { value: 'action' } });
+    await waitFor(() => expect(querySpy).toHaveBeenCalledTimes(4));
+    fireEvent.click(screen.getByRole('button', { name: '下一頁' }));
+    await screen.findByText('CASE-CACHE-002');
+    expect(querySpy).toHaveBeenCalledTimes(5);
+
+    view.rerender(renderHarness(false));
+    view.rerender(renderHarness(true));
+    expect(screen.getByText('CASE-CACHE-002')).toBeInTheDocument();
+    expect(querySpy).toHaveBeenCalledTimes(5);
+    expect(screen.getByRole('tab', { name: '所有案件' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByLabelText('目前階段')).toHaveValue('first');
+    expect(screen.getByLabelText('時效篩選')).toHaveValue('action');
+    expect(screen.getByRole('button', { name: '上一頁' })).toBeEnabled();
+
+    view.rerender(renderHarness(false));
+    view.rerender(renderHarness(true, 'ongoing'));
+    await screen.findByText('CASE-CACHE-009');
+    expect(querySpy).toHaveBeenCalledTimes(6);
+    expect(querySpy.mock.calls[5]?.[0]).toMatchObject({ sub_tab: 'ongoing', stage: 'first', timing: 'action' });
+    expect(querySpy.mock.calls[5]?.[0]).not.toHaveProperty('after_case_no');
+
+    view.rerender(renderHarness(false));
+    view.rerender(renderHarness(true, 'all'));
+    expect(screen.getByText('CASE-CACHE-001')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '上一頁' })).toBeDisabled();
+    expect(querySpy).toHaveBeenCalledTimes(6);
+  });
+
+  it('keeps twenty finance case-list pages before evicting the oldest', () => {
+    let captured: ReturnType<typeof useAdminOperationsViews> | undefined;
+    function Probe() {
+      captured = useAdminOperationsViews();
+      return null;
+    }
+
+    render(
+      <AdminOperationsViewProvider>
+        <Probe />
+      </AdminOperationsViewProvider>,
+    );
+
+    if (!captured) throw new Error('views not captured');
+    const cache = captured.finance.caseList;
+    for (let page = 1; page <= 20; page += 1) {
+      expect(cache.write(`page-${page}`, sampleCaseListPage, cache.revision)).toBeDefined();
+    }
+    expect(cache.read('page-1')).toBeDefined();
+    expect(cache.write('page-21', sampleCaseListPage, cache.revision)).toBeDefined();
+    expect(cache.read('page-1')).toBeUndefined();
+    expect(cache.read('page-2')).toBeDefined();
+    expect(cache.read('page-21')).toBeDefined();
   });
 
   it('always refetches NotificationTasksPage on mount and focus (stale-while-revalidate, never 30s skip)', async () => {
