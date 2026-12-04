@@ -17,11 +17,11 @@ describe('Order Workbench V2 parity reconciliation', () => {
     expect(drawerSource).toContain('<OrderIntakeRepairPanel');
     expect(drawerSource).toContain('aria-label="歷史訂單精算天數重啟"');
     expect(drawerSource).toContain('void restartHistoricalOrderIntoNormalFlow()');
-    expect(drawerSource).toContain('historicalServiceAccountingClient.queryPrecisionRestart(caseNo)');
+    expect(drawerSource).not.toContain('historicalServiceAccountingClient.queryPrecisionRestart(caseNo)');
     expect(drawerSource).toContain('historicalServiceAccountingClient.previewPrecisionRestart(caseNo)');
     expect(drawerSource).toContain('historicalServiceAccountingClient.applyPrecisionRestart(');
     expect(drawerSource).toContain("observed.order_status !== '訂單成立'");
-    expect(drawerSource).toContain('openReplacementRequest={replacementRequest}');
+    expect(drawerSource).toContain('<OrderServiceBeforeRematch');
     expect(recommendationSource).toContain('<OrderRecommendationReplacementPanel caseNo={caseNo}');
     expect(replacementSource).toContain('<ServiceBeforeReplacementActions caseNo={caseNo}');
     expect(drawerSource).toContain("historicalAccounting.status === 'error'");

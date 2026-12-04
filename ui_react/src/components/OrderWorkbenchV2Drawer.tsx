@@ -52,7 +52,7 @@ import { isCancellationTerminalStatus, OrderCancellationPanel } from './OrderCan
 import { OrderActualStartPanel } from './OrderActualStartPanel';
 import { CandidateInquiryDialog } from './CandidateInquiryDialog';
 
-export type WorkbenchCaseReadbackScope = 'calendar' | 'actual-start-date';
+export type WorkbenchCaseReadbackScope = 'calendar' | 'actual-start-date' | 'matching';
 
 interface OrderWorkbenchV2DrawerProps {
   caseNo: string;
@@ -163,8 +163,11 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
   onObserved,
 }) => {
   const requestSequence = useRef(0);
+  const restartDetailReadback = useRef<{ caseNo: string; revision: number } | null>(null);
   const staffIdentity = useStaffIdentityLabels();
   const [refreshRevision, setRefreshRevision] = useState(0);
+  const [matchingTimelineRevision, setMatchingTimelineRevision] = useState(0);
+  const [candidatePoolRevision, setCandidatePoolRevision] = useState(0);
   const [serviceDatesCalculationRevision, setServiceDatesCalculationRevision] = useState(() => new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('recalculate') === '1' ? 1 : 0);
   const [factsRefreshing, setFactsRefreshing] = useState(true);
   const [timeline, setTimeline] = useState<ReadState<OrderCoreStageTimeline>>(loading);
@@ -172,12 +175,10 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
   const [terms, setTerms] = useState<ReadState<OrderTerms>>(loading);
   const [assignmentPlan, setAssignmentPlan] = useState<ReadState<AssignmentPlan>>(loading);
   const [selectedStaff, setSelectedStaff] = useState<ReadState<{ staff_id: number; staff_name?: string | null; staff_union_no?: string | null }[]>>({ status: 'skipped' });
-  const [historicalEvidence, setHistoricalEvidence] = useState<ReadState<HistoricalOrderAdoptionEvidence>>(
-    () => branchType === 'historical' ? loading<HistoricalOrderAdoptionEvidence>() : { status: 'skipped' },
-  );
-  const [historicalAccounting, setHistoricalAccounting] = useState<ReadState<HistoricalServiceAccountingQuery>>(
-    () => branchType === 'historical' ? loading<HistoricalServiceAccountingQuery>() : { status: 'skipped' },
-  );
+  const [historicalOpenCase, setHistoricalOpenCase] = useState<string | null>(null);
+  const historicalOpen = branchType === 'historical' && historicalOpenCase === caseNo;
+  const [historicalEvidence, setHistoricalEvidence] = useState<ReadState<HistoricalOrderAdoptionEvidence>>({ status: 'skipped' });
+  const [historicalAccounting, setHistoricalAccounting] = useState<ReadState<HistoricalServiceAccountingQuery>>({ status: 'skipped' });
   const [historicalRestart, setHistoricalRestart] = useState<HistoricalRestartState>({ status: 'idle', message: null });
   const [selectedGroup, setSelectedGroup] = useState<WorkGroup | null>(() => {
     if (openUpcomingStaffing) return 'service';
@@ -210,6 +211,9 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
   const [attributionOpenOverride, setAttributionOpenOverride] = useState<boolean | null>(null);
   useEffect(() => {
     setHistoricalSaveMessage('');
+    setHistoricalOpenCase(null);
+    setHistoricalEvidence({ status: 'skipped' });
+    setHistoricalAccounting({ status: 'skipped' });
     setEditingCompletedDates(false);
     setAttributionOpenOverride(null);
   }, [caseNo]);
@@ -238,6 +242,10 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
     setRefreshRevision((revision) => revision + 1);
     onObserved?.();
   }, [onObserved]);
+  const refreshMatchingTimeline = useCallback(() => {
+    setMatchingTimelineRevision(value => value + 1);
+    onObserved?.('matching');
+  }, [onObserved]);
   const refreshSchedulingFacts = useCallback(() => {
     setRefreshRevision((revision) => revision + 1);
     onObserved?.('calendar');
@@ -262,42 +270,37 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
   }, [caseNo, historicalRestart.status, onClose, requestLeave]);
 
   useEffect(() => {
+    setSelectedStaff(branchType === 'normal' ? loading() : { status: 'skipped' });
+  }, [branchType, caseNo]);
+
+  useEffect(() => {
     const requestId = requestSequence.current + 1;
     requestSequence.current = requestId;
     const controller = new AbortController();
     const current = () => !controller.signal.aborted && requestSequence.current === requestId;
     setFactsRefreshing(true);
-    let pendingReads = branchType === 'historical' ? 6 : 4;
+    const readback = restartDetailReadback.current;
+    const hasRestartDetail = readback?.caseNo === caseNo && readback.revision === refreshRevision;
+    let pendingReads = hasRestartDetail ? 2 : 3;
     const finished = () => {
       pendingReads -= 1;
       if (pendingReads === 0 && current()) setFactsRefreshing(false);
     };
 
     if (refreshRevision === 0) {
-      setTimeline(loading());
+
       setDetail(loading());
       setTerms(loading());
       setAssignmentPlan(loading());
-      setHistoricalEvidence(branchType === 'historical' ? loading() : { status: 'skipped' });
-      setHistoricalAccounting(branchType === 'historical' ? loading() : { status: 'skipped' });
       setHistoricalRestart({ status: 'idle', message: null });
 
     }
-    setSelectedStaff(branchType === 'normal' ? loading() : { status: 'skipped' });
-
-    void orderCoreStageProjectionClient.getCoreStageTimelines({
-      page_size: 20,
-      lifecycle_scope: 'all',
-      case_no_search: caseNo,
-    }, { signal: controller.signal })
-      .then((page) => { if (current()) setTimeline({ status: 'ready', data: timelineForCase(page, caseNo) }); })
-      .catch((error) => { if (current()) setTimeline({ status: 'error', message: errorMessage(error) }); })
-      .finally(finished);
-
-    void ordersQueryClient.getOrderDetail(caseNo, { signal: controller.signal })
-      .then((data) => { if (current()) setDetail({ status: 'ready', data }); })
-      .catch((error) => { if (current()) setDetail({ status: 'error', message: errorMessage(error) }); })
-      .finally(finished);
+    if (!hasRestartDetail) {
+      void ordersQueryClient.getOrderDetail(caseNo, { signal: controller.signal })
+        .then((data) => { if (current()) setDetail({ status: 'ready', data }); })
+        .catch((error) => { if (current()) setDetail({ status: 'error', message: errorMessage(error) }); })
+        .finally(finished);
+    }
 
     void ordersQueryClient.getOrderTerms(caseNo, { signal: controller.signal })
       .then((data) => { if (current()) setTerms({ status: 'ready', data }); })
@@ -337,34 +340,56 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
       .catch((error) => { if (current()) setAssignmentPlan({ status: 'error', message: errorMessage(error) }); })
       .finally(finished);
 
-    if (branchType === 'historical') {
-      void historicalServiceAccountingClient.query(caseNo)
-        .then((data) => { if (current()) setHistoricalAccounting({ status: 'ready', data }); })
-        .catch((error) => {
-          if (current()) setHistoricalAccounting({ status: 'error', message: historicalAccountingReadErrorMessage(error) });
-        })
-        .finally(finished);
-      void historicalAdoptionEvidenceClient.queryByCase(caseNo, { signal: controller.signal })
-        .then((data) => { if (current()) setHistoricalEvidence({ status: 'ready', data }); })
-        .catch((error) => { if (current()) setHistoricalEvidence({ status: 'error', message: errorMessage(error) }); })
-        .finally(finished);
-    }
-
     return () => {
       controller.abort();
       if (requestSequence.current === requestId) requestSequence.current += 1;
     };
   }, [branchType, caseNo, refreshRevision]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    setTimeline(current => current.status === 'ready' && current.data.case_no !== caseNo ? loading() : current);
+    void orderCoreStageProjectionClient.getCoreStageTimelines({
+      page_size: 1,
+      lifecycle_scope: 'all',
+      case_no: caseNo,
+    }, { signal: controller.signal })
+      .then((page) => { if (!controller.signal.aborted) setTimeline({ status: 'ready', data: timelineForCase(page, caseNo) }); })
+      .catch((error) => { if (!controller.signal.aborted) setTimeline({ status: 'error', message: errorMessage(error) }); });
+
+    return () => controller.abort();
+  }, [caseNo, refreshRevision, matchingTimelineRevision]);
+
+  useEffect(() => {
+    if (!historicalOpen) return;
+    const controller = new AbortController();
+    setHistoricalEvidence(current => current.status === 'ready' ? current : loading());
+    setHistoricalAccounting(current => current.status === 'ready' ? current : loading());
+    void historicalServiceAccountingClient.query(caseNo)
+      .then(data => {
+        if (!controller.signal.aborted) setHistoricalAccounting({ status: 'ready', data });
+      })
+      .catch(error => {
+        if (!controller.signal.aborted) setHistoricalAccounting({ status: 'error', message: historicalAccountingReadErrorMessage(error) });
+      });
+    void historicalAdoptionEvidenceClient.queryByCase(caseNo, { signal: controller.signal })
+      .then(data => {
+        if (!controller.signal.aborted) setHistoricalEvidence({ status: 'ready', data });
+      })
+      .catch(error => {
+        if (!controller.signal.aborted) setHistoricalEvidence({ status: 'error', message: errorMessage(error) });
+      });
+    return () => controller.abort();
+  }, [caseNo, historicalOpen, refreshRevision]);
+
   const restartHistoricalOrderIntoNormalFlow = async () => {
     if (branchType !== 'historical' || historicalRestart.status === 'applying') return;
     setHistoricalRestart({ status: 'applying', message: null });
     try {
-      const query = await historicalServiceAccountingClient.queryPrecisionRestart(caseNo);
-      if (query.blockers.length > 0) {
-        throw new Error(`目前不可重啟正常流程：${query.blockers.join('、')}`);
-      }
       const preview = await historicalServiceAccountingClient.previewPrecisionRestart(caseNo);
+      if (preview.blockers.length > 0) {
+        throw new Error(`目前不可重啟正常流程：${preview.blockers.join('、')}`);
+      }
       const receipt = await historicalServiceAccountingClient.applyPrecisionRestart(
         preview,
         '工會人員從案件處理頁 選擇重啟正常流程',
@@ -376,6 +401,8 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
       if (observed.order_status !== '訂單成立') {
         throw new Error('重啟收據已回傳，但正式案件回讀尚未觀察到「訂單成立」。');
       }
+      requestSequence.current += 1;
+      restartDetailReadback.current = { caseNo, revision: refreshRevision + 1 };
       setDetail({ status: 'ready', data: observed });
       setHistoricalRestart({
         status: 'completed',
@@ -524,6 +551,27 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
       </div>
     : null;
 
+  const historicalSection = branchType === 'historical' ? <section className="order-v2-drawer-section order-case-wide" aria-label="歷史服務資料">
+    <h2>歷史服務資料</h2>
+    <button type="button" aria-expanded={historicalOpen} disabled={navigationLocked}
+      onClick={() => setHistoricalOpenCase(historicalOpen ? null : caseNo)}>
+      {historicalOpen ? '收起歷史服務與帳務' : '查看歷史服務與帳務'}
+    </button>
+    {historicalOpen && <>
+      <p>以下為匯入時保留的資料，不代表目前已確認的服務安排。</p>
+      {(historicalEvidence.status === 'loading' || historicalAccounting.status === 'loading')
+        && <p role="status">正在讀取歷史服務與帳務…</p>}
+      {historicalEvidence.status === 'error' && <p role="alert">歷史服務資料暫時無法取得：{historicalEvidence.message}</p>}
+      {historicalAccounting.status === 'error' && <p role="alert">歷史帳務資料暫時無法取得：{historicalAccounting.message}</p>}
+      {historicalEvidence.status === 'ready' && <p>歷史服務期間：{evidencePeriod(historicalEvidence.data)}</p>}
+      {historicalEvidence.status === 'ready' && <p>歷史記載月嫂：{historicalEvidence.data.paired_staff.map(
+        staff => staffIdentity.label(staff.staff_id, staff.staff_name)).join('、') || '未登錄'}</p>}
+      {historicalAccounting.status === 'ready' && <p>歷史約定天數：{historicalAccounting.data.contracted_service_days} 日；月嫂：{
+        historicalAccounting.data.assignments.map(item => staffIdentity.label(item.staff_id, item.staff_name)).join('、') || '未登錄'}</p>}
+      {historicalAttribution}
+    </>}
+  </section> : null;
+
   const officeScheduleStaff = currentBranch === 'normal' && !historicalBinding
     && intakeOrderStatus === '訂單成立'
     && assignmentPlan.status === 'ready' && assignmentPlan.data.assignments.every(segment => segment.official_service_dates.length === 0)
@@ -578,7 +626,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
           <h1 ref={pageHeadingRef} tabIndex={-1}>案件處理</h1>
           <div className="order-case-header-actions">
             <span className="order-case-lifecycle">{intakeOrderStatus ?? '讀取案件中'}</span>
-            <button type="button" disabled={navigationLocked || factsRefreshing} onClick={() => requestLeave(() => {
+            <button type="button" disabled={navigationLocked} onClick={() => requestLeave(() => {
               window.location.hash = `#clients?tab=applications&source_case=${encodeURIComponent(caseNo)}`;
             })}>以此案資料建立非市民新案</button>
             {timeline.status === 'ready' && currentBranch !== 'cancelled' && !terminalStatus &&
@@ -602,7 +650,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
             <span><small>實際開始</small>{actualStart}</span>
             <span><small>{establishedUnserved ? '實際服務量' : '服務量'}</small>{establishedUnserved ? '0 日 · 0 小時' : serviceVolume}</span>
             <span><small>服務月嫂</small>{assignedStaff}</span>
-            {branchType === 'historical' && historicalEvidence.status === 'ready' && <span><small>歷史匯入期間</small>{evidencePeriod(historicalEvidence.data)}</span>}
+            {historicalOpen && historicalEvidence.status === 'ready' && <span><small>歷史匯入期間</small>{evidencePeriod(historicalEvidence.data)}</span>}
           </>,
           actions: <>
             {!showCompletion && <a aria-disabled={navigationLocked || undefined} onClick={(event) => { if (navigationLocked) event.preventDefault(); }} href={`#finance?tab=client-receipts&case_no=${encodeURIComponent(caseNo)}&from=workbench`}>查看本案帳務 →</a>}
@@ -610,13 +658,11 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
           </>,
         }}
       />
-      {timeline.status === 'ready' && <LineScopedNotificationStatus caseNo={caseNo} revision={refreshRevision}
-        onCommitted={async () => refreshFacts()} />}
+      {timeline.status === 'ready' && <LineScopedNotificationStatus caseNo={caseNo} revision={refreshRevision} />}
       {timeline.status === 'ready' && activeGroup === 'service' && currentBranch !== 'historical' && !terminalStatus && <>
         {openingDate && openingDate >= taipeiDate() && /^\d{4}-\d{2}-\d{2}$/.test(openingDate)
           && <OpeningGreetingGroupCheck caseNo={caseNo} revision={refreshRevision} />}
-        <LineScopedNotificationStatus source="order_service_start_greeting" sourceIdentity={caseNo} revision={refreshRevision}
-          onCommitted={async () => refreshFacts()} />
+        <LineScopedNotificationStatus source="order_service_start_greeting" sourceIdentity={caseNo} revision={refreshRevision} />
       </>}
       {factsRefreshing && <p role="status" className="order-case-read-status">正在更新案件資料…</p>}
       {timeline.status === 'error' && <div role="alert" className="order-v2-drawer-error">案件進度暫時無法取得，請稍後重新整理。</div>}
@@ -677,7 +723,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
                 refreshSchedulingFacts();
               }}
             />}
-            <fieldset disabled={operationBusy || factsRefreshing}>
+            <fieldset disabled={operationBusy}>
               {(activeGroup === 'intake' || visitedGroups.includes('intake')) && <div hidden={activeGroup !== 'intake'}>
               {intakeOrderStatus !== null && (
                 <OrderIntakeRepairPanel
@@ -701,14 +747,14 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
                    {rematchNotice.file_cleanup === 'pending' && '原簽回檔案待清除。'}
                    {rematchNotice.file_cleanup === 'failed' && '原簽回檔案清除失敗，請管理員核對受控儲存。'}
                  </p>}
-                <OrderCandidateContactStatusPanel caseNo={caseNo} revision={refreshRevision} onObserved={() => { setSelectedGroup('matching'); refreshFacts(); }}
+                <OrderCandidateContactStatusPanel caseNo={caseNo} revision={refreshRevision + candidatePoolRevision} onObserved={() => { setSelectedGroup('matching'); refreshMatchingTimeline(); }}
                   presentation="workbench" visible={activeGroup === 'matching' && matchingView === 'candidates'} focusedCandidateId={focusedCandidateId} onEditStateChange={setCandidateContactState} onAddCandidates={() => setAddingCandidates(true)}
                   onOpenCustomerConfirmation={id => { setRecommendedCandidateId(id); openGroup('recommendation'); }} />
                 {addingCandidates && <CandidateInquiryDialog title="新增候選月嫂" wide busy={candidateAddState.busy}
                   onClose={() => { requestLeave(() => setAddingCandidates(false)); }}>
                   <div className="candidate-inquiry-dialog-content">
                     <OrderCandidateQueryPanel caseNo={caseNo} presentation="workbench" includeMultiCaregiver={false} onEditStateChange={setCandidateAddState}
-                      onPoolReadback={ids => { setFocusedCandidateId(ids?.[0]); refreshFacts(); }} />
+                      onPoolReadback={ids => { setFocusedCandidateId(ids?.[0]); setCandidatePoolRevision(value => value + 1); refreshMatchingTimeline(); }} />
                   </div>
                 </CandidateInquiryDialog>}
                 </div>
@@ -781,14 +827,13 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
             setEditingCompletedDates(current => !current);
           }}>{editingCompletedDates ? '返回完工摘要' : '更正完工服務日期'}</button>}
             {completedService && !editingCompletedDates && currentServiceSegments.length > 0 &&
-              <button type="button" disabled={navigationLocked || factsRefreshing} onClick={() => setAttributionOpenOverride(!attributionPanel)}>
+              <button type="button" disabled={navigationLocked} onClick={() => setAttributionOpenOverride(!attributionPanel)}>
                 {attributionPanel ? '返回完工摘要' : '多月嫂排班'}
               </button>}
           </div>
           {completedService && !editingCompletedDates && attributionPanel}
           {completedService && !editingCompletedDates && currentBranch === 'normal' && currentServiceSegments.length > 0 &&
             <OrderAttributionFundingReview key={caseNo} caseNo={caseNo} revision={refreshRevision} onSaved={refreshFacts} />}
-          {showCompletion && historicalAttribution}
         </section>}
         {currentBranch === 'historical' && (intakeOrderStatus === '歷史訂單－未服務' || intakeOrderStatus === '歷史訂單－服務中') && (
           <section  className={`order-v2-drawer-current-task${activeGroup === 'contracts' ? ' contract-workspace' : ''}`} aria-label="歷史訂單精算天數重啟">
@@ -804,28 +849,22 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
                 type="button"
                 className="btn-secondary-action"
                 data-control-id="orders.intake-repair.historical-restart"
+                disabled={historicalRestart.status === 'applying'}
                 onClick={() => void restartHistoricalOrderIntoNormalFlow()}
               >
-                前往重啟正常流程
+                {historicalRestart.status === 'applying' ? '正在檢查並重啟…' : '前往重啟正常流程'}
               </button>
             </fieldset>
           </section>
         )}
 
           {(activeGroup === 'service' || visitedGroups.includes('service')) && <div hidden={activeGroup !== 'service'}>
-        {branchType === 'historical' && <section className="order-v2-drawer-section order-case-wide"><h2>歷史服務資料</h2><p>以下為匯入時保留的資料，不代表目前已確認的服務安排。</p>
-          {historicalEvidence.status === 'error' && <p role="alert">歷史服務資料暫時無法取得：{historicalEvidence.message}</p>}
-          {historicalAccounting.status === 'error' && <p role="alert">歷史帳務資料暫時無法取得：{historicalAccounting.message}</p>}
-          {historicalEvidence.status === 'ready' && <p>歷史服務期間：{evidencePeriod(historicalEvidence.data)}</p>}
-          {historicalEvidence.status === 'ready' && <p>歷史記載月嫂：{historicalEvidence.data.paired_staff.map((staff) => staffIdentity.label(staff.staff_id, staff.staff_name)).join('、') || '未登錄'}</p>}
-          {historicalAccounting.status === 'ready' && <p>歷史約定天數：{historicalAccounting.data.contracted_service_days} 日；月嫂：{historicalAccounting.data.assignments.map((item) => staffIdentity.label(item.staff_id, item.staff_name)).join('、') || '未登錄'}</p>}
-          {!showCompletion && historicalAttribution}
-        </section>}
+            {historicalSection}
             {!completedService && <section className="order-v2-drawer-section service-arrangement-related-actions" aria-label="服務安排相關操作">
               {canChangeActualStart && <p>開始日有變動時，請先核對各段排班的調整結果。</p>}
               <div className="order-case-action-row">
                 {currentBranch === 'normal' && !terminalStatus && hasOfficialSchedule &&
-                  <button type="button" disabled={navigationLocked || factsRefreshing} onClick={() => setAttributionOpenOverride(!attributionPanel)}>
+                  <button type="button" disabled={navigationLocked} onClick={() => setAttributionOpenOverride(!attributionPanel)}>
                     {attributionPanel ? '返回服務安排' : '多月嫂排班'}
                   </button>}
                 {canChangeActualStart && operation !== 'actual-start' && <button type="button" disabled={navigationLocked || factsRefreshing} onClick={() => setOperation('actual-start')}>{actualStartActionLabel}</button>}

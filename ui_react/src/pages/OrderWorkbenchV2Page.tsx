@@ -85,6 +85,12 @@ export const OrderWorkbenchV2Page: FC<{ homeNavigationRequest?: number }> = ({ h
     views.invalidateWorkbench();
   }, [views]);
   const observeChanged = useCallback((scope?: WorkbenchCaseReadbackScope) => {
+    if (scope === 'matching') {
+      // The open drawer refreshes its exact case timeline. The list refetches
+      // only when it becomes visible again (returnCheck).
+      views.workbench.core.invalidate();
+      return;
+    }
     if (scope === 'calendar' || scope === 'actual-start-date') views.invalidateSchedulingMonths();
     else views.scheduling.options.invalidate();
     views.invalidateWorkbench(scope === 'actual-start-date' ? scope : 'all');

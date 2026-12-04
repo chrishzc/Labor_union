@@ -1,4 +1,4 @@
-import { applicationFetch } from './application_fetch';
+import { applicationFetch, applicationUrl } from './application_fetch';
 /**
  * File: transport.ts
  * Description: 統一 Fetch 傳輸、嚴格 Global error 解碼與 HTTP fallback。
@@ -100,25 +100,6 @@ export async function request<T = unknown>(
     }
   }
 
-  // Setup abort controller & timeout
-  const controller = new AbortController();
-  let isTimedOut = false;
-
-  const timer = resolvedTimeoutMs > 0 ? setTimeout(() => {
-    isTimedOut = true;
-    controller.abort();
-  }, resolvedTimeoutMs) : undefined;
-
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      clearTimeout(timer);
-      throw new ApiAbortError();
-    }
-    externalSignal.addEventListener('abort', () => {
-      controller.abort();
-    });
-  }
-
   // Prepare request headers
   const reqHeaders: Record<string, string> = {
     Accept: 'application/json',
@@ -144,18 +125,104 @@ export async function request<T = unknown>(
     }
   }
 
+  const init: RequestInit = { method, headers: reqHeaders, body: serializedBody, cache };
+  if (externalSignal?.aborted) throw new ApiAbortError();
+  if (method === 'GET' && responseType === 'json' && cache !== 'no-store' && serializedBody === undefined) {
+    const key = JSON.stringify([applicationUrl(url), token ?? '', cache ?? 'default', Array.from(new Headers(reqHeaders).entries())]);
+    return await requestSharedGet(key, url, init, token, externalSignal, resolvedTimeoutMs) as T;
+  }
+
+  const controller = new AbortController();
+  let isTimedOut = false;
+  const onAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onAbort, { once: true });
+  const timer = resolvedTimeoutMs > 0 ? setTimeout(() => {
+    isTimedOut = true;
+    controller.abort();
+  }, resolvedTimeoutMs) : undefined;
   try {
-    const response = await applicationFetch(url, {
-      method,
-      headers: reqHeaders,
-      body: serializedBody,
-      signal: controller.signal,
-      cache,
-    });
+    return await fetchResponse(url, { ...init, signal: controller.signal }, token, responseType) as T;
+  } catch (error) {
+    if (isTimedOut && error instanceof ApiAbortError) throw new ApiTimeoutError(resolvedTimeoutMs);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onAbort);
+  }
+}
+
+type InFlightGet = {
+  controller: AbortController;
+  result: Promise<unknown>;
+  waiters: number;
+};
+const inFlightGets = new Map<string, InFlightGet>();
+
+function requestSharedGet(
+  key: string,
+  url: string,
+  init: RequestInit,
+  token: string | null | undefined,
+  externalSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): Promise<unknown> {
+  const current = inFlightGets.get(key) ?? startSharedGet(key, url, init, token);
+  current.waiters += 1;
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const finish = (settle: () => void) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', abort);
+      current.waiters -= 1;
+      if (current.waiters === 0 && inFlightGets.get(key) === current) {
+        inFlightGets.delete(key);
+        current.controller.abort();
+      }
+      settle();
+    };
+    const abort = () => finish(() => reject(new ApiAbortError()));
+    const timer = timeoutMs > 0 ? setTimeout(() => {
+      finish(() => reject(new ApiTimeoutError(timeoutMs)));
+    }, timeoutMs) : undefined;
+    externalSignal?.addEventListener('abort', abort, { once: true });
+    if (externalSignal?.aborted) abort();
+    // Register both handlers even when this waiter aborts, so a later failure
+    // from the detached fetch is still consumed.
+    void current.result.then(
+      value => finish(() => resolve(value)),
+      error => finish(() => reject(error)),
+    );
+  });
+}
+
+function startSharedGet(key: string, url: string, init: RequestInit, token: string | null | undefined): InFlightGet {
+  const controller = new AbortController();
+  const flight: InFlightGet = {
+    controller,
+    result: fetchResponse(url, { ...init, signal: controller.signal }, token, 'json').finally(() => {
+      if (inFlightGets.get(key) === flight) inFlightGets.delete(key);
+    }),
+    waiters: 0,
+  };
+  inFlightGets.set(key, flight);
+  return flight;
+}
+
+async function fetchResponse(
+  url: string,
+  init: RequestInit,
+  token: string | null | undefined,
+  responseType: 'json' | 'blob',
+): Promise<unknown> {
+  try {
+    const response = await applicationFetch(url, init);
+    if (init.signal?.aborted) throw new ApiAbortError();
 
     // Parse response body
     if (response.ok && responseType === 'blob') {
-      return await response.blob() as T;
+      return await response.blob();
     }
     let responseData: unknown = null;
     const contentType = response.headers.get('content-type') || '';
@@ -173,6 +240,8 @@ export async function request<T = unknown>(
         responseData = text;
       }
     }
+
+    if (init.signal?.aborted) throw new ApiAbortError();
 
     if (!response.ok) {
       let code = `HTTP_${response.status}`;
@@ -241,34 +310,17 @@ export async function request<T = unknown>(
       );
     }
 
-    return responseData as T;
+    return responseData;
   } catch (error) {
-    clearTimeout(timer);
-
-    if (error instanceof ApiHttpError) {
-      throw error;
-    }
-
-    if (isTimedOut) {
-      throw new ApiTimeoutError(resolvedTimeoutMs);
-    }
-
-    if (
-      (error instanceof DOMException && error.name === 'AbortError') ||
-      (error instanceof Error && error.name === 'AbortError')
-    ) {
-      if (isTimedOut) {
-        throw new ApiTimeoutError(resolvedTimeoutMs);
-      }
+    if (error instanceof ApiHttpError || error instanceof ApiAbortError) throw error;
+    if (init.signal?.aborted || (error instanceof Error && error.name === 'AbortError')
+       || (error instanceof DOMException && error.name === 'AbortError')) {
       throw new ApiAbortError();
     }
-
     throw new ApiNetworkError(
       error instanceof Error ? error.message : '網路請求失敗',
-      error
+      error,
     );
-  } finally {
-    clearTimeout(timer);
   }
 }
 

@@ -1132,53 +1132,69 @@ def complete_mfa_enrollment(
         conn.close()
 
 
-def get_admin_session(token: str, *, connection_factory: ConnectionFactory) -> AdminPrincipal | None:
+_ADMIN_SESSION_TOUCH_INTERVAL_SECONDS = 300
+_VALID_ADMIN_SESSION_PREDICATE = """
+    s.session_token_hash=%s AND s.revoked_at IS NULL
+    AND s.absolute_expires_at > UTC_TIMESTAMP() AND u.enabled=TRUE
+"""
+_ADMIN_SESSION_TOUCH_DUE = f"""
+    (s.last_seen_at IS NULL
+     OR s.last_seen_at <= UTC_TIMESTAMP() - INTERVAL {_ADMIN_SESSION_TOUCH_INTERVAL_SECONDS} SECOND
+     OR s.expires_at < s.absolute_expires_at)
+"""
+_ADMIN_SESSION_SELECT = f"""
+    SELECT u.id, u.username, u.display_name, u.role, u.linked_line_user_id,
+           u.access_control_version, s.last_seen_at, s.expires_at, s.absolute_expires_at,
+           EXISTS(SELECT 1 FROM admin_root_account r WHERE r.admin_user_id=u.id) AS is_root,
+           {_ADMIN_SESSION_TOUCH_DUE} AS touch_due
+    FROM admin_sessions s JOIN admin_users u ON u.id=s.admin_user_id
+    WHERE {_VALID_ADMIN_SESSION_PREDICATE}
+    LIMIT 1
+"""
+_ADMIN_SESSION_TOUCH = f"""
+    UPDATE admin_sessions s JOIN admin_users u ON u.id=s.admin_user_id
+    SET s.expires_at=s.absolute_expires_at, s.last_seen_at=UTC_TIMESTAMP()
+    WHERE {_VALID_ADMIN_SESSION_PREDICATE} AND {_ADMIN_SESSION_TOUCH_DUE}
+"""
+
+
+def _read_active_admin_session(token: str, connection_factory: ConnectionFactory) -> dict[str, Any] | None:
     if not token:
         return None
+    token_hash = _token_hash(token)
     conn = connection_factory()
-    unit_of_work = AccessControlUnitOfWork(conn)
+    unit_of_work = None
     try:
-        unit_of_work.__enter__()
         with conn.cursor(pymysql.cursors.DictCursor) as cursor:
-            cursor.execute(
-                """
-                SELECT u.id, u.username, u.display_name, u.role,
-                       u.linked_line_user_id, u.access_control_version,
-                       EXISTS(SELECT 1 FROM admin_root_account r
-                              WHERE r.admin_user_id=u.id) AS is_root
-                FROM admin_sessions s
-                JOIN admin_users u ON u.id=s.admin_user_id
-                WHERE s.session_token_hash=%s
-                  AND s.revoked_at IS NULL
-                  AND s.absolute_expires_at > UTC_TIMESTAMP()
-                  AND u.enabled=TRUE
-                LIMIT 1
-                """,
-                (_token_hash(token),),
-            )
+            cursor.execute(_ADMIN_SESSION_SELECT, (token_hash,))
             row = cursor.fetchone()
-            if not row:
-                unit_of_work.rollback()
-                return None
-            cursor.execute(
-                """
-                UPDATE admin_sessions
-                SET expires_at=absolute_expires_at,
-                    last_seen_at=UTC_TIMESTAMP()
-                WHERE session_token_hash=%s
-                  AND revoked_at IS NULL
-                  AND absolute_expires_at > UTC_TIMESTAMP()
-                """,
-                (_token_hash(token),),
-            )
-            principal = _principal_from_row(cursor, row)
-        unit_of_work.commit()
-        return principal
+            if not row or not row["touch_due"]:
+                return row
+            # The write rechecks freshness: identical concurrent reads may
+            # reach this branch, but only the first touch changes the row.
+            unit_of_work = AccessControlUnitOfWork(conn)
+            unit_of_work.__enter__()
+            cursor.execute(_ADMIN_SESSION_TOUCH, (token_hash,))
+            if cursor.rowcount > 0:
+                unit_of_work.commit()
+                return row
+            # Zero changed rows can also mean revocation or expiry during
+            # the touch. Read current eligibility rather than accepting it.
+            unit_of_work.rollback()
+            unit_of_work = None
+            cursor.execute(_ADMIN_SESSION_SELECT, (token_hash,))
+            return cursor.fetchone()
     except pymysql.MySQLError as error:
-        unit_of_work.rollback()
+        if unit_of_work is not None:
+            unit_of_work.rollback()
         raise AdminSessionStorageError("管理員 Session 服務暫時無法使用") from error
     finally:
         conn.close()
+
+
+def get_admin_session(token: str, *, connection_factory: ConnectionFactory) -> AdminPrincipal | None:
+    row = _read_active_admin_session(token, connection_factory)
+    return _principal_from_row(None, row) if row else None
 
 
 def revoke_admin_session(token: str, *, connection_factory: ConnectionFactory) -> bool:
@@ -1208,42 +1224,10 @@ def revoke_admin_session(token: str, *, connection_factory: ConnectionFactory) -
 
 
 def renew_admin_session(token: str, *, connection_factory: ConnectionFactory, session_minutes: int) -> datetime | None:
-    """Extend a valid session without exposing or replacing its stored hash."""
-    if not token:
-        return None
+    """Report the unchanged hard deadline for an active session."""
     del session_minutes
-    conn = connection_factory()
-    unit_of_work = AccessControlUnitOfWork(conn)
-    try:
-        unit_of_work.__enter__()
-        with conn.cursor() as cursor:
-            cursor.execute(
-                """
-                UPDATE admin_sessions s
-                JOIN admin_users u ON u.id=s.admin_user_id
-                SET s.expires_at=s.absolute_expires_at,
-                    s.last_seen_at=UTC_TIMESTAMP()
-                WHERE s.session_token_hash=%s
-                  AND s.revoked_at IS NULL
-                  AND s.absolute_expires_at > UTC_TIMESTAMP()
-                  AND u.enabled=TRUE
-                """,
-                (_token_hash(token),),
-            )
-            renewed = cursor.rowcount > 0
-            if renewed:
-                cursor.execute(
-                    "SELECT expires_at FROM admin_sessions WHERE session_token_hash=%s",
-                    (_token_hash(token),),
-                )
-                row = cursor.fetchone()
-        unit_of_work.commit()
-        return row[0] if renewed and row else None
-    except pymysql.MySQLError as error:
-        unit_of_work.rollback()
-        raise AdminSessionStorageError("管理員 Session 服務暫時無法使用") from error
-    finally:
-        conn.close()
+    row = _read_active_admin_session(token, connection_factory)
+    return row["absolute_expires_at"] if row else None
 
 
 def _require_admin_session_schema(cursor: Any) -> None:

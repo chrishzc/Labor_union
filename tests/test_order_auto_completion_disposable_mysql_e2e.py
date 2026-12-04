@@ -79,7 +79,20 @@ def test_real_leave_apply_stales_old_completion_then_recomputed_completion_succe
     assert leave_receipt.order_version == 1
     _assert_leave_delta(before_leave, after_leave)
 
+    from infrastructure.mysql.mysql_adapter import get_connection
+    from infrastructure.mysql.order_auto_completion_job_repository import MySqlDueOrderAutoCompletionRepository
     from subsystems.orders.auto_completion_workflow import AutoCompletionWorkflowError
+
+    connection = get_connection()
+    try:
+        reader = MySqlDueOrderAutoCompletionRepository(connection)
+        old_cutoff = datetime.fromisoformat("2026-08-04T17:00:00+08:00")
+        new_cutoff = datetime.fromisoformat("2026-08-05T17:00:00+08:00")
+        assert _CASE_NO not in {item.case_no for item in reader.find_due_orders(old_cutoff, None, 20)}
+        due = next(item for item in reader.find_due_orders(new_cutoff, None, 20) if item.case_no == _CASE_NO)
+        assert (due.lifecycle_version, due.completion_instant, due.completion_kind) == (1, new_cutoff, "normal")
+    finally:
+        connection.close()
 
     with pytest.raises(AutoCompletionWorkflowError) as stale_error:
         _auto_apply(expected_version=0, key="g05-stale-completion", evaluation_at="2026-08-04T17:00:00+08:00")
@@ -96,6 +109,29 @@ def test_real_leave_apply_stales_old_completion_then_recomputed_completion_succe
 
     assert receipt.order_version == 2
     _assert_auto_delta(after_leave, after_completion, status="訂單完成", actual_end="2026-08-05")
+
+
+def test_unrestarted_historical_order_is_not_discovered_until_normal_service():
+    from infrastructure.mysql.mysql_adapter import get_connection
+    from infrastructure.mysql.order_auto_completion_job_repository import MySqlDueOrderAutoCompletionRepository
+
+    bootstrap(_arguments())
+    _seed_case()
+    connection = get_connection()
+    try:
+        reader = MySqlDueOrderAutoCompletionRepository(connection)
+        evaluation_at = datetime.fromisoformat("2026-08-06T12:00:00+08:00")
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE orders SET status=%s WHERE case_no=%s", ("歷史訂單－服務中", _CASE_NO))
+        connection.commit()
+        assert _CASE_NO not in {order.case_no for order in reader.find_due_orders(evaluation_at, None, 20)}
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE orders SET status=%s WHERE case_no=%s", ("服務中", _CASE_NO))
+        connection.commit()
+        due = {order.case_no: order for order in reader.find_due_orders(evaluation_at, None, 20)}
+        assert due[_CASE_NO].completion_kind == "normal"
+    finally:
+        connection.close()
 
 
 def _auto_apply(*, expected_version, key, evaluation_at):

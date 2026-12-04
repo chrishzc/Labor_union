@@ -9,7 +9,6 @@ from api.dependencies.admin_auth import require_admin, require_line_matching_sen
 from api.routes import notification_tasks as query, notification_task_actions as actions, line_mobile_admin
 from api.schemas.notification_tasks import NotificationSource, NotificationPage, NotificationItem
 from subsystems.access.authentication_session import AdminPrincipal
-from subsystems.line.deposit_notifications import DepositNotificationConflict
 
 PRINCIPAL=AdminPrincipal(1,'synthetic-notifications','Synthetic','system_admin')
 
@@ -543,7 +542,7 @@ def test_recommendation_notifications_use_owner_page_and_plan_status_identity(mo
 def test_catalog_does_not_grant_inaccessible_source(monkeypatch):
     monkeypatch.setattr(query,'has_required_capability',lambda principal,cap:cap=='line.task.read')
     assert {r.source for r in query._catalog(PRINCIPAL)} == {
-        NotificationSource.REGISTRATION, NotificationSource.DEPOSIT, NotificationSource.DELIVERY,
+        NotificationSource.REGISTRATION, NotificationSource.DELIVERY,
     }
     with pytest.raises(HTTPException) as failure:query.query_source(NotificationSource.OVERDUE,0,PRINCIPAL)
     assert failure.value.status_code==403
@@ -566,7 +565,7 @@ def test_work_categories_share_order_and_keep_legacy_groups(monkeypatch):
         'applications': ('申請與資料', 'review', ('registration', 'staff_profile', 'import_fields')),
         'identity': ('LINE 身分', 'review', ('identity', 'customer_binding', 'staff_binding')),
         'coordination': ('媒合、簽約與交接', 'review', ('followup', 'recommendation', 'service_start')),
-        'payments': ('款項', 'reminder', ('deposit', 'payment_receipt', 'overdue')),
+        'payments': ('款項', 'reminder', ('payment_receipt',)),
         'groups': ('案件群組', 'reminder', ('group',)),
         'delivery_issues': ('通知寄送異常', 'support', ('delivery', 'notification_failure')),
     }
@@ -718,17 +717,18 @@ def test_mobile_binding_dismiss_checks_capability_and_reuses_case_command(monkey
     assert stale.json()['detail']['error']['code'] == 'binding_reminder_subject_changed'
 
 
-@pytest.mark.parametrize('code,message',[('deposit_customer_not_bound','尚未綁定 LINE'),('deposit_payment_details_incomplete','繳費資訊尚未完整'),('deposit_liff_not_configured','LIFF')])
-def test_deposit_failures_are_actionable_without_enqueue(monkeypatch,code,message):
-    captured=[]
-    def send(*args):captured.append(args);raise DepositNotificationConflict(code)
-    monkeypatch.setattr(actions,'get_deposit_notifications',lambda:SimpleNamespace(send_reminder=send))
+def test_manual_deposit_reminder_is_retired_without_enqueue(monkeypatch):
+    monkeypatch.setattr(
+        actions, 'get_deposit_notifications',
+        lambda: pytest.fail('retired reminder must not construct a writer'),
+    )
     with pytest.raises(HTTPException) as failure:
-        actions.deposit_reminder(actions.DepositReminder(case_no='116000001',expected_version=7,idempotency_key='same-intent'),PRINCIPAL)
-    assert failure.value.status_code==409
-    assert message in failure.value.detail['error']['message']
-    assert captured[0][0:2]==('116000001',7)
-    assert captured[0][2].value=='same-intent'
+        actions.deposit_reminder(
+            actions.DepositReminder(case_no='116000001', expected_version=7, idempotency_key='same-intent'),
+            PRINCIPAL,
+        )
+    assert failure.value.status_code == 410
+    assert failure.value.detail['error']['code'] == 'manual_payment_notification_retired'
 
 
 def test_mobile_registration_uses_binding_auth_and_original_approval(monkeypatch):

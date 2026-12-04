@@ -4,6 +4,7 @@ Description: 在 Access canonical regression root 驗證 TOTP、Session 與開�
 """
 
 import asyncio
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -259,7 +260,7 @@ def test_login_enrollment_and_session_queries_load_the_account_version():
     source = Path(authentication_session.__file__).read_text(encoding="utf-8")
 
     assert source.count("u.access_control_version") >= 2
-    assert "enabled, access_control_version, " in source
+    assert re.search(r"u\.enabled,\s*u\.access_control_version\b", source)
 
 
 class _SchemaMissingCursor:

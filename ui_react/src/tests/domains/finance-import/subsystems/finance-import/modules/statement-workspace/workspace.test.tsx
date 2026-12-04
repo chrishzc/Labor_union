@@ -170,16 +170,35 @@ describe('正式案件與政府清單',()=>{
   expect(pages.mock.calls[0]?.[0]).toEqual(pages.mock.calls[1]?.[0]);
  });
  it('keeps missing dates, source failure and zero-net pending cases visible without asserting completion',async()=>{
-  const page = listPage(['115000701','115000702']);
+  const page = listPage(['115000701','115000702','115000703']);
   page.items[0].order.actual_start_date = '2026-10-01';
   page.items[1].accounting_read_failed = true;
+  const pending = listAccounting();
+  page.items[2].accounting = {
+    ...pending,
+    case_total_ntd: 0,
+    has_formal_obligations: true,
+    collection_progress: {
+      stage: 'deposit', sources_complete: false, expected_ntd: 0,
+      received_ntd: 0, remaining_ntd: 0, due_date: null,
+    },
+  };
   page.unresolved_accounting_count = 1;
   vi.mocked(financeAccountingClient.queryCaseList).mockResolvedValue(page);
   const onCase=vi.fn();render(<FinanceCaseList onCase={onCase}/>);
   await screen.findByRole('button',{name:'115000701'});
   const row=screen.getByRole('row',{name:/115000701/});
-  expect(row).toHaveTextContent('開始 2026-10-01');expect(row).toHaveTextContent('結束 待確認');expect(row).toHaveTextContent('資料待核對');
-  expect(screen.getByRole('row',{name:/115000702/})).toHaveTextContent('帳務讀取失敗');
+  expect(row).toHaveTextContent('開始 2026-10-01');
+  expect(row).toHaveTextContent('結束 待確認');
+  expect(row).toHaveTextContent('資料待核對');
+  const readFailed = screen.getByRole('row',{name:/115000702/});
+  expect(readFailed).toHaveTextContent('帳務讀取失敗');
+  const zeroPending = screen.getByRole('row',{name:/115000703/});
+  expect(zeroPending).toHaveTextContent('資料待核對');
+  for (const unsettled of [row, readFailed, zeroPending]) {
+    expect(unsettled).not.toHaveTextContent('已結清');
+    expect(unsettled).not.toHaveTextContent('可以銷帳');
+  }
   expect(within(row).queryByRole('button',{name:'發出提醒'})).not.toBeInTheDocument();
   fireEvent.click(within(row).getByRole('button',{name:'查看案件'}));expect(onCase).toHaveBeenCalledWith('115000701');
   expect(screen.getByRole('row',{name:/115000702/})).toBeInTheDocument();
@@ -268,7 +287,8 @@ it('switches between ongoing cases and all cases tabs in case accounting workspa
 
  expect(await screen.findByRole('button', { name: '115000701' })).toBeInTheDocument();
  expect(await screen.findByRole('button', { name: '115000702' })).toBeInTheDocument();
- expect(screen.getByText('已結清')).toBeInTheDocument();
+ expect(screen.getByRole('row', { name: /115000702/ })).toHaveTextContent('已結清');
+ expect(screen.getByRole('row', { name: /115000701/ })).not.toHaveTextContent('已結清');
  expect(await screen.findByText(/已顯示全部案件/)).toBeInTheDocument();
 
  fireEvent.click(screen.getByRole('tab', { name: '進行中案件' }));

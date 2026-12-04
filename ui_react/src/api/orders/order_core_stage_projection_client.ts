@@ -41,6 +41,7 @@ export interface OrderCoreStageProjectionQueryParams {
   stage?: CoreStageCode;
   substatus_code?: CoreStageSubstatusCode;
   case_no_search?: string;
+  case_no?: string;
   blocker_only?: boolean;
   warning_only?: boolean;
   branch_type?: CoreStageBranchType;
@@ -62,6 +63,7 @@ const ParamsSchema = z.strictObject({
   stage: z.enum(CORE_STAGE_CODES).optional(),
   substatus_code: z.enum(CORE_STAGE_SUBSTATUS_CODES).optional(),
   case_no_search: z.string().trim().min(1).max(50).optional(),
+  case_no: z.string().trim().min(1).max(50).optional(),
   blocker_only: z.boolean().optional(),
   warning_only: z.boolean().optional(),
   branch_type: z.enum(CORE_STAGE_BRANCH_TYPES).optional(),
@@ -148,6 +150,7 @@ export async function getOrderCoreStageTimelines(
   if (parsed.stage !== undefined) query.stage = parsed.stage;
   if (parsed.substatus_code !== undefined) query.substatus_code = parsed.substatus_code;
   if (parsed.case_no_search !== undefined) query.case_no_search = parsed.case_no_search;
+  if (parsed.case_no !== undefined) query.case_no = parsed.case_no;
   if (parsed.blocker_only !== undefined) query.blocker_only = parsed.blocker_only;
   if (parsed.warning_only !== undefined) query.warning_only = parsed.warning_only;
   if (parsed.branch_type !== undefined) query.branch_type = parsed.branch_type;

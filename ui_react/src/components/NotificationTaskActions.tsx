@@ -29,12 +29,15 @@ export function notificationHref(item:NotificationItem):string | null {
   }
 }
 
-export function NotificationTaskActions({ item, onCommitted, expanded }: {
-  item: NotificationItem; onCommitted: () => Promise<void>; expanded: boolean;
+export function NotificationTaskActions({ item, onCommitted, onReminderDismissed, expanded }: {
+  item: NotificationItem;
+  onCommitted: () => Promise<void>;
+  onReminderDismissed: () => Promise<void>;
+  expanded: boolean;
 }) {
   const canDismiss = item.can_dismiss && (item.source !== 'customer_binding' || Boolean(item.reference_id && item.case_no));
   return <>
-    {canDismiss && <ReminderDismissal key={item.dismissal_id ?? item.id} item={item} onCommitted={onCommitted} />}
+    {canDismiss && <ReminderDismissal key={item.dismissal_id ?? item.id} item={item} onCommitted={onReminderDismissed} />}
     {item.source === 'staff_binding' && <StaffBindingReminder key={item.id} item={item} />}
     {item.source === 'delivery' && expanded && item.reference_id !== null && (
       <LineDeliveryTaskActions id={item.reference_id} onCommitted={onCommitted} />

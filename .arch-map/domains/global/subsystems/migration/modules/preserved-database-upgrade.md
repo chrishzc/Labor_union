@@ -240,7 +240,7 @@ flowchart TD
 - contract: `tests/domains/global/subsystems/migration/modules/preserved-database-upgrade/contract/test_order_service_hours_half_precision_schema.py`
 - contract: `tests/domains/global/subsystems/migration/modules/preserved-database-upgrade/contract/test_historical_manual_beclass_origin_schema.py`
 
-- contract: `tests/domains/global/subsystems/migration/modules/preserved-database-upgrade/contract/test_finance_case_subsidy_plans_schema.py` — fresh245/preserve1067 byte identity, exact immutable metadata, ordered release/hash binding and zero backfill.
+- contract: `tests/domains/global/subsystems/migration/modules/preserved-database-upgrade/contract/test_finance_case_schema.py` — fresh245/preserve1067 byte identity, exact immutable metadata, ordered release/hash binding and zero backfill.
 
 ## Provenance
 - Preserve-data upgrade is a Global Migration capability distinct from fresh reset —

@@ -54,6 +54,7 @@
   - **未達時刻**：一筆服務中的訂單已符合其他自動完工條件，最後正式服務日的班次為 21:00 至次日 05:00。系統在次日 04:59 評估時，該次評估不會將訂單轉為「訂單完成」，也不會建立完工服務資料鎖。
   - **達到時刻**：同一案件在次日 05:00 或之後接受系統評估，且無完工阻擋時，訂單轉為「訂單完成」，服務日期、時數、服務單價與樓層費同時鎖定。承辦人不需在工作台另行確認完工。
 - **唯一正式持久化入口**：`AutoCompleteOrderService` 於單一 outer UoW 鎖定 lifecycle aggregate、effective Scheduling generation、assignment-owned 正式服務日、`actual_end_date`、完整時段 tuple 與 active controls，當 `evaluation_at >= completion_instant` 且無 `auto_complete` blocker（與 Scheduling 請假代班原子序列化 CAS Orders version），轉為 `訂單完成` 並立即建立 `order_service_data_locks` 凍結服務日期、時數、服務單價與樓層費（非財務聯絡個資仍可獨立更正）。完工 outbox 保留 `line_service_completion_notification=true` 標記。LINE 投遞依 [Gateway 正式規格](17A_LINE_Gateway_Inbox與通知投遞正式規格.md#2-line-webhook-inbox-與-delivery-task-骨架)。
+- **自動派工範圍**：只發現一般「服務中」案件。尚未重啟的「歷史訂單－服務中」不排入自動完工；重啟後進入一般服務流程才依生效班表及完工時刻派工。
 - **完工帳務交接**：同一交易先同步正式月嫂應付，再由原帳務規則檢查已確認的補助方案。轉付月嫂承接有效補助分期，先墊後退須有客戶實際墊款才建立正式退款，政府直付或方案未確認時不建立客戶補助退款。
 - **唯讀狀態查詢**：`GET /api/v1/orders/{case_no}/service-completion` 回報權威完成時刻與目前進度。已成立且尚未首排的正常案件回 `200`、`awaiting_schedule`，完成時刻留空並指出缺少正式排班。權威事實不一致時按共同錯誤契約回傳錯誤代碼及阻擋原因。一般工作台無人工「辦理完工確認」，由背景工作委派正式完工處理。
 - **同步完工日期（服務中例外）**：在「確認服務日期與排班」的自動完工狀態旁提供小型文字按鈕「同步完工日期」。僅對有案件編輯權限、案件仍為「服務中」、且訂單既有實際結束日與目前生效正式班表最後一個有效工作日不一致時顯示。預覽顯示訂單舊日期與正式班表最後一日，不提供手填日期。其他狀態、無可信正式班表、日期一致時不提供操作。

@@ -103,6 +103,7 @@ class CoreStageProjectionFilterQuery:
     branch_type: CoreStageBranchType | None = None
     historical_lifecycle: HistoricalLifecycleFacet | None = None
     workbench_scope: WorkbenchScope | None = None
+    case_no: str | None = None
 
     def __post_init__(self) -> None:
         StageProjectionQuery(self.page_size, self.after_case_no, self.lifecycle_scope)
@@ -124,6 +125,8 @@ class CoreStageProjectionFilterQuery:
                 raise ValueError("stage is required when substatus_code is provided")
             if self.substatus_code not in _SUBSTATUS_BY_CODE[self.stage].values():
                 raise ValueError("substatus_code does not belong to stage")
+        if self.case_no is not None:
+            require_canonical_text(self.case_no, "case_no", 50)
         if self.case_no_search is not None:
             require_canonical_text(self.case_no_search, "case_no_search", 50)
         if not isinstance(self.blocker_only, bool):
@@ -186,7 +189,8 @@ def query_core_stage_page(
     while True:
         source_page = source.query(
             StageProjectionQuery(
-                page_size=MAXIMUM_PAGE_SIZE,
+                page_size=1 if request.case_no is not None else MAXIMUM_PAGE_SIZE,
+                case_nos=(request.case_no,) if request.case_no is not None else None,
                 after_case_no=source_cursor,
                 lifecycle_scope=request.lifecycle_scope,
                 lifecycle_statuses=lifecycle_statuses,
@@ -218,6 +222,8 @@ def query_core_stage_page(
             ):
                 continue
 
+            if request.case_no is not None and source_item.case_no != request.case_no:
+                continue
             item = project_core_stage_timeline(source_item)
 
             if not _matches_common_filters(item, request):
@@ -398,6 +404,7 @@ def _can_reuse_single_source_etag(
         and request.stage is None
         and request.substatus_code is None
         and request.case_no_search is None
+        and request.case_no is None
         and not request.blocker_only
         and not request.warning_only
         and request.workbench_scope is None
