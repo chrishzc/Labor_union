@@ -215,6 +215,13 @@ function setFinanceHash(): void {
   act(() => window.history.replaceState(null, '', '#finance'));
 }
 
+async function renderFinanceRoute(): Promise<void> {
+  render(<StrictMode><App /></StrictMode>);
+  await act(async () => {
+    await vi.dynamicImportSettled();
+  });
+}
+
 function countPath(requests: readonly RequestRecord[], path: string): number {
   return requests.filter((request) => request.path === path).length;
 }
@@ -236,7 +243,7 @@ describe('Finance #finance entry static subgate', () => {
   it('uses the current four workspaces and keeps bank import guarded before file selection', async () => {
     authenticate();
     const requests = installFetchStub({ emptyCases: true });
-    render(<StrictMode><App /></StrictMode>);
+    await renderFinanceRoute();
 
     await screen.findByText('目前沒有符合條件的進行中案件。');
     expect(window.location.hash).toBe('#finance');
@@ -262,7 +269,7 @@ describe('Finance #finance entry static subgate', () => {
   it('opens import history separately without reading historical batch identities', async () => {
     authenticate();
     const requests = installFetchStub({ noPublicBatchIdentity: true });
-    render(<StrictMode><App /></StrictMode>);
+    await renderFinanceRoute();
 
     fireEvent.click(await screen.findByRole('button', { name: '銀行對帳' }));
     await screen.findByText('目前沒有符合條件的銀行交易資料。');
@@ -282,7 +289,7 @@ describe('Finance #finance entry static subgate', () => {
   it('distinguishes an empty active list from typed unavailability of the stage source', async () => {
     authenticate();
     const emptyRequests = installFetchStub({ emptyCases: true });
-    render(<StrictMode><App /></StrictMode>);
+    await renderFinanceRoute();
 
     expect(await screen.findByText('目前沒有符合條件的進行中案件。')).toBeVisible();
     expect(screen.queryByText('CASE-FIN-001')).not.toBeInTheDocument();
@@ -292,7 +299,7 @@ describe('Finance #finance entry static subgate', () => {
     cleanup();
     authenticate();
     const unavailableRequests = installFetchStub({ stageUnavailable: true });
-    render(<StrictMode><App /></StrictMode>);
+    await renderFinanceRoute();
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('暫時無法讀取案件帳務或案件進度。請按「查詢案件」重試。'));
     expect(screen.queryByText(/HTTP 503|correlation_id|finance-secret-detail/)).not.toBeInTheDocument();
     expect(screen.queryByText('目前沒有符合條件的進行中案件。')).not.toBeInTheDocument();

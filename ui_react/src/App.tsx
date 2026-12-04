@@ -20,12 +20,20 @@ import { getAdminSessionScopeRevision, sessionClient, subscribeAdminSessionScope
 import { AdminOperationsViewProvider } from './pages/admin_operations_view_cache';
 import { ADMIN_SESSION_UNAUTHORIZED_EVENT } from './api/shared/transport';
 import { OrderWorkbenchV2Page } from './pages/OrderWorkbenchV2Page';
-import { SchedulingPage } from './pages/SchedulingPage';
-import { StaffPage } from './pages/StaffPage';
-import { ClientRegistryPage } from './pages/ClientRegistryPage';
-import { FinancePage } from './pages/FinancePage';
 import './pages/LineManagementPage.css';
 
+const SchedulingPage = lazy(() =>
+  import('./pages/SchedulingPage').then((m) => ({ default: m.SchedulingPage }))
+);
+const StaffPage = lazy(() =>
+  import('./pages/StaffPage').then((m) => ({ default: m.StaffPage }))
+);
+const ClientRegistryPage = lazy(() =>
+  import('./pages/ClientRegistryPage').then((m) => ({ default: m.ClientRegistryPage }))
+);
+const FinancePage = lazy(() =>
+  import('./pages/FinancePage').then((m) => ({ default: m.FinancePage }))
+);
 const DataImportPage = lazy(() =>
   import('./pages/DataImportPage').then((m) => ({ default: m.DataImportPage }))
 );

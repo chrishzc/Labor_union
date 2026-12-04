@@ -38,6 +38,10 @@ export class ErrorBoundary extends Component<Props, State> {
         return this.props.fallback;
       }
 
+      const { error } = this.state;
+      const isChunkLoadError = error?.name === 'ChunkLoadError'
+        || /(?:failed to fetch|error loading) dynamically imported module|importing a module script failed|loading chunk|unable to preload css for/i.test(error?.message ?? '');
+
       return (
         <div style={{
           display: 'flex',
@@ -58,7 +62,9 @@ export class ErrorBoundary extends Component<Props, State> {
             畫面載入發生異常
           </h2>
           <p style={{ fontSize: '0.9rem', color: '#7c2d12', maxWidth: '480px', marginBottom: '16px', lineHeight: 1.5 }}>
-            系統在此區域遇到意外錯誤。您可以點擊下方按鈕重試，或重新整理頁面。
+            {isChunkLoadError
+              ? '頁面載入失敗，可能是系統剛完成更新。請點擊「重新載入頁面」取得最新畫面。'
+              : '系統在此區域遇到意外錯誤。您可以點擊下方按鈕重試，或重新整理頁面。'}
           </p>
           <div style={{ display: 'flex', gap: '12px' }}>
             <button

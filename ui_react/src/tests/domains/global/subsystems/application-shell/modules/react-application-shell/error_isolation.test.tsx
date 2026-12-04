@@ -1,8 +1,10 @@
 /** Page crashes and server errors must leave authenticated navigation usable. */
 import { act, fireEvent, render, screen } from '@testing-library/react';
+import { lazy, Suspense } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../../../../../../App';
 import { sessionClient } from '../../../../../../../api/auth/session_client';
+import { ErrorBoundary } from '../../../../../../../components/ErrorBoundary';
 
 vi.mock('../../../../../../../pages/OrderWorkbenchV2Page', () => ({
   OrderWorkbenchV2Page: () => <h1>測試待辦內容</h1>,
@@ -42,9 +44,10 @@ afterEach(() => {
 
 describe('Application error isolation', () => {
   it('contains a page crash, releases its busy guard, and resets when navigating back', async () => {
-    render(<App />);
-    fireEvent.click(screen.getByRole('button', { name: '模擬畫面錯誤' }));
+    await act(async () => { render(<App />); });
+    fireEvent.click(await screen.findByRole('button', { name: '模擬畫面錯誤' }));
     expect(await screen.findByText('畫面載入發生異常')).toBeInTheDocument();
+    expect(screen.queryByText(/取得最新畫面/)).not.toBeInTheDocument();
     expect(screen.queryByText('PRIVATE_RENDER_DETAIL')).not.toBeInTheDocument();
     expect(sessionClient.isAuthenticated()).toBe(true);
     fireEvent.click(screen.getByTitle('待辦看板'));
@@ -55,9 +58,26 @@ describe('Application error isolation', () => {
     expect(screen.queryByText('畫面載入發生異常')).not.toBeInTheDocument();
   });
 
+  it('points users to the existing reload action when a lazy import rejects', async () => {
+    const FailedPage = lazy(() => Promise.reject(new TypeError('Failed to fetch dynamically imported module')));
+    await act(async () => {
+      render(
+        <ErrorBoundary>
+          <Suspense fallback={<div role="status">載入頁面中…</div>}>
+            <FailedPage />
+          </Suspense>
+        </ErrorBoundary>,
+      );
+    });
+
+    expect(await screen.findByText(/請點擊「重新載入頁面」取得最新畫面/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重新嘗試' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重新載入頁面' })).toBeInTheDocument();
+  });
+
   it('retries just the failed content without reloading the shell or logging out', async () => {
-    render(<App />);
-    fireEvent.click(screen.getByRole('button', { name: '模擬畫面錯誤' }));
+    await act(async () => { render(<App />); });
+    fireEvent.click(await screen.findByRole('button', { name: '模擬畫面錯誤' }));
     fireEvent.click(await screen.findByRole('button', { name: '重新嘗試' }));
     expect(screen.getByRole('button', { name: '模擬畫面錯誤' })).toBeInTheDocument();
     expect(screen.getByTitle('待辦看板')).toBeInTheDocument();
