@@ -16,7 +16,6 @@ interface AccountingParametersCardProps {
   staffAmountNtd?: number | bigint | null;
   caseTotalNtd?: number | bigint | null;
   disabled?: boolean;
-  onOpenEdit: () => void;
 }
 
 export const AccountingParametersCard: React.FC<AccountingParametersCardProps> = ({

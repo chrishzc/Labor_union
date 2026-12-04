@@ -242,7 +242,7 @@ const RegistryOrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, qu
   return <>
     {error ? <div>
       <p role="alert">{error}</p>
-      <button type="button" onClick={() => { setFailure(null); setAttempt((current) => current + 1); }}>重新讀取服務條件</button>
+      <button type="button" className="finance-btn-secondary" onClick={() => { setFailure(null); setAttempt((current) => current + 1); }}>重新讀取服務條件</button>
     </div> : refreshing && <p role="status">正在讀取服務條件…</p>}
     {loaded && <fieldset disabled={refreshing || error !== null} className="registry-terms-fieldset">
       <OrderTermsEditor {...editorProps} caseNo={caseNo} query={loaded.query} />

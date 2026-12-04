@@ -114,7 +114,7 @@ describe('AccountingParametersCard component', () => {
   it('keeps missing pricing unknown and uses only the supplied formal amounts', async () => {
     vi.mocked(accountingPricingClient.queryCase).mockRejectedValue(new Error('source unavailable'));
     render(<AccountingParametersCard caseNo="115000088" customerAmountNtd={12000}
-      staffAmountNtd={30000} onOpenEdit={vi.fn()} />);
+      staffAmountNtd={30000} />);
     await waitFor(() => expect(accountingPricingClient.queryCase).toHaveBeenCalledWith('115000088'));
     expect(screen.getByRole('status')).toHaveTextContent('計價依據待確認');
     expect(screen.getByText('待確認（補助時數待確認）')).toBeVisible();
@@ -132,7 +132,6 @@ describe('AccountingParametersCard component', () => {
         multiBirthCount="雙胞胎"
         customerAmountNtd={12000}
         staffAmountNtd={72000}
-        onOpenEdit={handleOpenEdit}
       />
     );
 
@@ -152,16 +151,16 @@ describe('AccountingParametersCard component', () => {
       ...mockPricing.impact, case_total_amount: 5600, client_amount: 5600,
       staff_total_amount: 5120, union_income_amount: 480,
     } };
-    const { rerender } = render(<AccountingParametersCard caseNo={pricing.case_no} pricing={pricing} onOpenEdit={vi.fn()} />);
+    const { rerender } = render(<AccountingParametersCard caseNo={pricing.case_no} pricing={pricing} />);
     expect(screen.getByText(/案件總額 NT\$ 5,600（估計） ｜ 工會收入 NT\$ 480/)).toBeVisible();
     expect(screen.getByText(/月嫂基準應付 NT\$ 5,120（估計）/)).toBeVisible();
-    rerender(<AccountingParametersCard caseNo={pricing.case_no} pricing={{ ...pricing, impact: { ...pricing.impact, union_income_amount: null } }} onOpenEdit={vi.fn()} />);
+    rerender(<AccountingParametersCard caseNo={pricing.case_no} pricing={{ ...pricing, impact: { ...pricing.impact, union_income_amount: null } }} />);
     expect(screen.getByText(/工會收入 NT\$ 0（來源缺失）/)).toBeVisible();
   });
 
   it('shows the registered singleton at a 450 hourly rate', () => {
     render(<AccountingParametersCard caseNo={mockPricing.case_no} pricing={mockPricing}
-      multiBirthCount="單胞胎" onOpenEdit={vi.fn()} />);
+      multiBirthCount="單胞胎" />);
     expect(screen.getByText(/單胞胎/)).toBeVisible();
     expect(screen.queryByText(/雙胞胎/)).not.toBeInTheDocument();
   });
@@ -529,7 +528,7 @@ describe('AccountingParametersDrawer component', () => {
         subsidy_return_amount: 12000,
       },
     };
-    const { unmount } = render(<AccountingParametersCard caseNo={historicalCitizen.case_no} pricing={historicalCitizen} multiBirthCount="單胞胎" onOpenEdit={vi.fn()} />);
+    const { unmount } = render(<AccountingParametersCard caseNo={historicalCitizen.case_no} pricing={historicalCitizen} multiBirthCount="單胞胎" />);
     expect(screen.getByText('一般市民 (40h / 每日 4h)')).toBeVisible();
     expect(screen.getByText(/案件總額 NT\$ 12,000（估計）/)).toBeVisible();
     expect(screen.queryByText(/NT\$ 15,600/)).not.toBeInTheDocument();

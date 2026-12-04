@@ -27,6 +27,7 @@ import {financeImportQueryClient} from '../../../../../../../api/finance_import/
 import {clientReceiptReconciliationClient} from '../../../../../../../api/client_finance/client_receipt_reconciliation_client';
 import {clientRefundReturnClient,clientSettlementRemediationClient} from '../../../../../../../api/client_finance/client_settlement_remediation_client';
 import {financeImportCorrectionClient} from '../../../../../../../api/finance_import/finance_import_correction_client';
+import {orderTermsMutationClient} from '../../../../../../../api/orders/order_terms_mutation_client';
 import {orderCancellationClient,type OrderCancellationQuery} from '../../../../../../../api/orders/order_cancellation_client';
 import {orderMutationFlowStore} from '../../../../../../../adapters/orders/order_mutation_flow_store';
 import type {FinanceBankTransaction} from '../../../../../../../api/finance_import/finance_import_query_schemas';
@@ -312,7 +313,7 @@ describe('精簡案件抽屜',()=>{
   ));
 
   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-  const summary=within(await screen.findByLabelText('案件精簡摘要'));
+  await screen.findByLabelText('案件精簡摘要');
   expect(screen.getByLabelText('帳務計價依據與核心參數')).toHaveTextContent('案件總額 NT$ 48,000');
   const parameters=screen.getByLabelText('帳務計價依據與核心參數');
   expect(parameters).toHaveTextContent('案件總額 NT$ 48,000');
@@ -371,7 +372,7 @@ describe('精簡案件抽屜',()=>{
   });
   try {
    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-   const summary=within(await screen.findByLabelText('案件精簡摘要'));
+   await screen.findByLabelText('案件精簡摘要');
    expect(screen.getByLabelText('帳務計價依據與核心參數')).toHaveTextContent(`案件總額 ${amount}`);
    const staffSummary=within(screen.getByLabelText('月嫂薪資匯總'));
    expect(staffSummary.getByText('月嫂薪資金額',{exact:true})).toBeVisible();
@@ -400,7 +401,7 @@ describe('精簡案件抽屜',()=>{
   });
   try {
    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-   const summary=within(await screen.findByLabelText('案件精簡摘要'));
+   await screen.findByLabelText('案件精簡摘要');
    expect(screen.getByLabelText('帳務計價依據與核心參數')).toHaveTextContent('案件總額 NT$ 0');
    expect(screen.getByLabelText('帳務計價依據與核心參數')).toHaveTextContent('案件總額 NT$ 0 ｜ 工會收入 NT$ 0 ｜ 客戶應繳 NT$ 0（估計） ｜ 月嫂基準應付 NT$ 0（估計）');
    const staffSummary=within(screen.getByLabelText('月嫂薪資匯總'));
@@ -424,7 +425,7 @@ describe('精簡案件抽屜',()=>{
   });
   try {
    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-   const summary=within(await screen.findByLabelText('案件精簡摘要'));
+   await screen.findByLabelText('案件精簡摘要');
    expect(screen.getByLabelText('帳務計價依據與核心參數')).toHaveTextContent('案件總額 NT$ 0');
    expect(screen.getByLabelText('帳務計價依據與核心參數')).toHaveTextContent('月嫂基準應付 NT$ 0');
    const staffSummary=within(screen.getByLabelText('月嫂薪資匯總'));
@@ -446,7 +447,7 @@ describe('精簡案件抽屜',()=>{
   });
   vi.mocked(ordersQueryClient.getOrderDetail).mockResolvedValue({case_no:caseNo,order_status:'成立後未服務'} as never);
   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-  const summary=within(await screen.findByLabelText('案件精簡摘要'));
+  await screen.findByLabelText('案件精簡摘要');
   expect(screen.getByLabelText('帳務計價依據與核心參數')).toHaveTextContent('案件總額 NT$ 1,000');
   expect(screen.getByLabelText('帳務計價依據與核心參數')).toHaveTextContent('月嫂基準應付 NT$ 1,000');
   const staffSummary=within(screen.getByLabelText('月嫂薪資匯總'));
@@ -944,7 +945,21 @@ describe('帳務核對之 E2E、黑箱、猴子與探索性測試', () => {
     }
   });
 
-  it('核對交易時，服務與計價參數共用單一入口', async () => {
+  it.each([true, false])('核對交易時，服務與計價參數共用單一入口（有正式服務條件：%s）', async (hasTerms) => {
+    const registry = await clientRegistryClient.query(caseNo);
+    const terms = {
+      case_no: caseNo, order_version: 1, scheduling_version: 0, scheduling_generation: 0,
+      client_finance_version: 0, payroll_version: 0, service_data_locked: false,
+      terms: {
+        planned_start_date: '2026-10-01', service_days: 20, service_hours_per_day: 5,
+        requires_cooking: false, floor_fee_ntd: 0,
+        service_time: { start_time: '09:00:00', end_time: '14:00:00', end_day_offset: 0 },
+      },
+    };
+    vi.mocked(clientRegistryClient.query).mockResolvedValue({
+      ...registry, order_terms: { ...registry.order_terms, data: hasTerms ? terms : null },
+    });
+    using termsQuery = vi.spyOn(orderTermsMutationClient, 'query').mockResolvedValue(terms);
     const row: FinanceBankTransaction = {
       row_id: 11,
       row_identity: 'finance-import-row:11',
@@ -972,9 +987,26 @@ describe('帳務核對之 E2E、黑箱、猴子與探索性測試', () => {
     wrapper(<FinanceCaseAccounting initialCase={caseNo} bankReconciliation={{ row, onPosted: vi.fn(), onBusyChange: vi.fn() }} />);
     fireEvent.click(await screen.findByRole('button', { name: '調整服務與計價參數' }));
 
-    expect(await screen.findByText('目前無法讀取正式服務條件，請重新查詢案件後再更正。')).toBeVisible();
-    fireEvent.click(await screen.findByRole('button', { name: '更正本案計價參數' }));
-    expect(screen.getByRole('dialog', { name: '調整本案帳務參數抽屜' })).toBeVisible();
+    const editor = screen.getByRole('region', { name: '服務與計價參數' });
+    const service = within(editor).getByRole('region', { name: '服務條件' });
+    expect(await within(editor).findByLabelText('補助身分')).toHaveValue('一般市民');
+    const rate = within(editor).getByLabelText('補助用盡後客戶時薪');
+    expect(rate).toBeEnabled();
+    if (hasTerms) {
+      const serviceDays = await within(service).findByRole('spinbutton', { name: '服務天數' });
+      expect(serviceDays).toHaveValue(20);
+      fireEvent.change(serviceDays, { target: { value: '18' } });
+      expect(rate).toBeEnabled();
+      fireEvent.change(rate, { target: { value: '320' } });
+      expect(serviceDays).toHaveValue(18);
+      expect(rate).toHaveValue(320);
+      expect(termsQuery).toHaveBeenCalledWith(caseNo, expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    } else {
+      expect(within(service).getByText('目前無法讀取正式服務條件，請重新查詢案件後再更正。')).toBeVisible();
+      expect(termsQuery).not.toHaveBeenCalled();
+    }
+    expect(screen.queryByRole('button', { name: /更正本案計價參數|開啟計價參數調整/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: '調整本案帳務參數抽屜' })).not.toBeInTheDocument();
   });
 
   it('探索性測試：取消結算預覽遇到網路 500 時，保留草稿狀態並顯示錯誤提示，可安全重試', async () => {
