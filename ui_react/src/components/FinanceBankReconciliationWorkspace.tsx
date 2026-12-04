@@ -514,7 +514,7 @@ export function FinanceBankReconciliationWorkspace({
       ? 'apply_failed'
       : undefined;
   const viewedTransaction = otherDrawerOpen ? null : viewedRow;
-  const detailTitle = viewedTransaction?.status === 'posted' ? '已核銷交易明細' : '待核對交易明細';
+  const detailTitle = '已核銷交易明細';
   const reviewBusy = importBusy || batchPreview.kind === 'loading' || applyJob.kind === 'loading'
     || batchOutcome.kind === 'loading' || (submittedFinanceCommand !== undefined && batchOutcome.kind !== 'ready');
 
@@ -865,14 +865,6 @@ export function FinanceBankReconciliationWorkspace({
                           && row.classification_type !== 'government_subsidy' && (
                           <small className="bank-reconcile-sub">{bankReconciliationUnavailableReason(row)}</small>
                         )}
-                        <button
-                          type="button"
-                          className="bank-btn-action btn-view"
-                          onClick={() => setViewedRow(row)}
-                          aria-label={`查看交易 ${row.row_identity}`}
-                        >
-                          查看明細
-                        </button>
                       </td>
                     </tr>
                   );

@@ -123,7 +123,7 @@ describe('AccountingParametersCard component', () => {
     expect(screen.getByText(/月嫂基準應付 NT\$ 30,000/)).toBeVisible();
   });
 
-  it('renders twin rates, subsidy identity, hourly rates and triggers onOpenEdit', () => {
+  it('renders twin rates, subsidy identity and hourly rates without a duplicate edit entry', () => {
     const handleOpenEdit = vi.fn();
     render(
       <AccountingParametersCard
@@ -143,8 +143,8 @@ describe('AccountingParametersCard component', () => {
     expect(screen.getByText(/客戶應繳 NT\$ 12,000/)).toBeInTheDocument();
     expect(screen.getByText(/月嫂基準應付 NT\$ 72,000/)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /調整帳務參數/ }));
-    expect(handleOpenEdit).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: /調整帳務參數/ })).not.toBeInTheDocument();
+    expect(handleOpenEdit).not.toHaveBeenCalled();
   });
 
   it('reads separate case total and union income from backend and preserves unknown income', () => {

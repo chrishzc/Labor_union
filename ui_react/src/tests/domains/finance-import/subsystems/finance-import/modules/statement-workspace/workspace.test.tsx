@@ -231,7 +231,7 @@ it('filters the complete ongoing scope before displaying a cursor page with six 
  });
  render(<FinanceCaseList onCase={vi.fn()}/>);
  await screen.findByText(/搜尋範圍共 21 案/);
- expect(screen.getAllByRole('columnheader').map(cell=>cell.textContent)).toEqual(['案件／客戶','實際開始／結束日','相關月嫂','案件總額 T','應操作／目前狀態','操作']);
+ expect(screen.getAllByRole('columnheader').map(cell=>cell.textContent)).toEqual(['案件／客戶','實際開始／結束日','相關月嫂','案件總額','應操作／目前狀態','操作']);
  expect(screen.queryByRole('button',{name:cases[20]})).not.toBeInTheDocument();
  expect(screen.getAllByRole('button',{name:/^115\d{6}$/})).toHaveLength(20);
  fireEvent.click(screen.getByRole('button',{name:'下一頁'}));
