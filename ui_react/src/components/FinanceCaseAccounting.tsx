@@ -609,14 +609,15 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  const[showDifferencePanel,setShowDifferencePanel]=useState(false);
  useEffect(()=>{setShowDifferencePanel(false);},[initialCase]);
  const[historicalMarker,setHistoricalMarker]=useState<HistoricalAccountingMarker|null>(null);
+ const[confirmedMarker,setConfirmedMarker]=useState<{caseNo:string;marker:HistoricalAccountingMarker}|null>(null);
  const[markerConfirmOpen,setMarkerConfirmOpen]=useState(false);
  const[markerReason,setMarkerReason]=useState('歷史案件查無銀行銷帳佐證，人工確認結案');
  const[markerConfirmed,setMarkerConfirmed]=useState(false);
  const[markerBusy,setMarkerBusy]=useState(false);
  const[markerError,setMarkerError]=useState('');
  const isRoot=sessionClient.getCurrentUser()?.is_root===true;
- useEffect(()=>{setHistoricalMarker(null);setMarkerConfirmOpen(false);setMarkerConfirmed(false);setMarkerError('');},[initialCase]);
- useEffect(()=>{if(!initialCase)return;const controller=new AbortController();void monthlyAccountingClient.marker(initialCase,controller.signal).then(value=>{if(!controller.signal.aborted)setHistoricalMarker(value);}).catch(()=>{});return()=>controller.abort();},[initialCase,revision]);
+ useEffect(()=>{setHistoricalMarker(null);setConfirmedMarker(null);setMarkerConfirmOpen(false);setMarkerConfirmed(false);setMarkerError('');},[initialCase]);
+ useEffect(()=>{if(!initialCase||confirmedMarker?.caseNo===initialCase)return;const controller=new AbortController();void monthlyAccountingClient.marker(initialCase,controller.signal).then(value=>{if(!controller.signal.aborted)setHistoricalMarker(value);}).catch(()=>{});return()=>controller.abort();},[initialCase,revision,confirmedMarker]);
  const[termsEditState,setTermsEditState]=useState({dirty:false,busy:false});
  const[pricingEditState,setPricingEditState]=useState({dirty:false,busy:false});
  const accountingBusy=reconciliationBusy||termsEditState.busy||pricingEditState.busy;
@@ -690,6 +691,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  function back(){requestLeave(()=>setView(null));}
  function copyVirtual(val:string){if(!val)return;if(typeof navigator!=='undefined'&&navigator.clipboard){void navigator.clipboard.writeText(val).then(()=>{setCopied(true);setTimeout(()=>setCopied(false),2000);});}}
  const data=state.caseNo===initialCase?state.data:undefined;
+ const displayedMarker=(confirmedMarker?.caseNo===initialCase?confirmedMarker.marker:null)??historicalMarker??data?.historical_marker??null;
  const today=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Taipei',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
  if(!initialCase)return <p>請從案件清單選擇案件。</p>;
  const planEvent = data?.subsidy_plan?.events.at(-1);
@@ -844,13 +846,13 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
    {(!bankReconciliation||showFullCase)&&!settlementFocus&&<button type="button" className="finance-btn-secondary" aria-expanded={showDifferencePanel} onClick={()=>setShowDifferencePanel(open=>!open)}>{showDifferencePanel?'收合差額調整':'差額調整'}</button>}
    {(!bankReconciliation||showFullCase)&&<button type="button" className="finance-btn-secondary" aria-expanded={showSupplement} onClick={()=>setShowSupplement(open=>!open)}>{showSupplement?'收合補登':'手動補登款項'}</button>}
  </div>}
- {data&&!isSubsidyRefundReview&&(historicalMarker??data.historical_marker)?<section className="finance-case-block" aria-label="歷史無佐證結案狀態"><p role="status">已由 {(historicalMarker??data.historical_marker)!.actor} 於 {(historicalMarker??data.historical_marker)!.created_at} 標記為歷史無佐證結案 — 原因：{(historicalMarker??data.historical_marker)!.reason}</p></section>:null}
- {data&&!isSubsidyRefundReview&&!(historicalMarker??data.historical_marker)&&isRoot&&data.historical_stages&&data.transactions.length===0&&<section className="finance-case-block" aria-label="歷史無佐證結案操作">
+ {data&&!isSubsidyRefundReview&&displayedMarker?<section className="finance-case-block" aria-label="歷史無佐證結案狀態"><p role="status">已由 {displayedMarker!.actor} 於 {displayedMarker!.created_at} 標記為歷史無佐證結案 — 原因：{displayedMarker!.reason}</p></section>:null}
+ {data&&!isSubsidyRefundReview&&!displayedMarker&&isRoot&&data.historical_stages&&data.transactions.length===0&&<section className="finance-case-block" aria-label="歷史無佐證結案操作">
   {!markerConfirmOpen?<button type="button" className="finance-btn-secondary" onClick={()=>setMarkerConfirmOpen(true)}>標記歷史無佐證結案（Root）</button>:<>
    <label>結案原因<input value={markerReason} onChange={event=>setMarkerReason(event.target.value)}/></label>
    <label><input type="checkbox" checked={markerConfirmed} onChange={event=>setMarkerConfirmed(event.target.checked)}/>確認查無銷帳證據，將移出進行中案件與帳務統計</label>
    {markerError&&<p role="alert">{markerError}</p>}
-   <button type="button" className="finance-btn-secondary" disabled={!markerConfirmed||!markerReason.trim()||markerBusy} onClick={async()=>{setMarkerBusy(true);setMarkerError('');try{const sourceVersions=Object.fromEntries([...data.client_items,...data.staff_items].map(item=>[item.identity,item.version]));const marker=await monthlyAccountingClient.mark(data.case_no,markerReason.trim(),sourceVersions,crypto.randomUUID());setHistoricalMarker(marker);setMarkerConfirmOpen(false);views.invalidateFinance();refreshAfterAccountingChange();}catch{setMarkerError('標記未完成，請重新讀取案件後再確認。');}finally{setMarkerBusy(false);}}}>確認標記結案</button>
+   <button type="button" className="finance-btn-secondary" disabled={!markerConfirmed||!markerReason.trim()||markerBusy} onClick={async()=>{setMarkerBusy(true);setMarkerError('');try{const sourceVersions=Object.fromEntries([...data.client_items,...data.staff_items].map(item=>[item.identity,item.version]));const marker=await monthlyAccountingClient.mark(data.case_no,markerReason.trim(),sourceVersions,crypto.randomUUID());setConfirmedMarker({caseNo:data.case_no,marker});setHistoricalMarker(marker);setMarkerConfirmOpen(false);views.invalidateFinance();refreshAfterAccountingChange();}catch{setMarkerError('標記未完成，請重新讀取案件後再確認。');}finally{setMarkerBusy(false);}}}>確認標記結案</button>
    <button type="button" className="finance-btn-secondary" onClick={()=>setMarkerConfirmOpen(false)}>取消</button>
   </>}
  </section>}

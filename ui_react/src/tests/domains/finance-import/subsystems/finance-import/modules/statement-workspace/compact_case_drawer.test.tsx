@@ -1471,12 +1471,43 @@ it('Root 可標記歷史無佐證結案，非 Root 不顯示按鈕',async()=>{
   vi.mocked(monthlyAccountingClient.mark).mockResolvedValue(marker as never);
   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
   fireEvent.click(await screen.findByRole('button',{name:'標記歷史無佐證結案（Root）'}));
-  vi.mocked(monthlyAccountingClient.marker).mockResolvedValue(marker as never);
   fireEvent.click(screen.getByLabelText('確認查無銷帳證據，將移出進行中案件與帳務統計'));
   fireEvent.click(screen.getByRole('button',{name:'確認標記結案'}));
   await waitFor(()=>expect(monthlyAccountingClient.mark).toHaveBeenCalledWith(caseNo,'歷史案件查無銀行銷帳佐證，人工確認結案',expect.any(Object),expect.any(String)));
-  await waitFor(()=>expect(screen.getByText(/標記為歷史無佐證結案/)).toBeVisible());
+  await act(async()=>{await new Promise(resolve=>setTimeout(resolve,50));});
+  expect(screen.getByText(/標記為歷史無佐證結案/)).toBeVisible();
+  expect(screen.queryByRole('button',{name:'標記歷史無佐證結案（Root）'})).not.toBeInTheDocument();
  }finally{current.mockRestore();vi.mocked(monthlyAccountingClient.marker).mockResolvedValue(null);}
+});
+it('關閉抽屜後重新開啟改由正式帳務讀回標記狀態',async()=>{
+ const marker={case_no:caseNo,reason:'歷史案件查無銀行銷帳佐證，人工確認結案',actor:'admin_user_id:1',created_at:'2026-12-04T00:00:00+08:00'};
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),historical_stages:true,transactions:[],historical_marker:marker} as never);
+ const current=vi.spyOn(sessionClient,'getCurrentUser').mockReturnValue({is_root:true} as never);
+ try{
+  const first=wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+  await waitFor(()=>expect(screen.getByText(/標記為歷史無佐證結案/)).toBeVisible());
+  first.unmount();
+  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+  await waitFor(()=>expect(screen.getByText(/標記為歷史無佐證結案/)).toBeVisible());
+  expect(screen.queryByRole('button',{name:'標記歷史無佐證結案（Root）'})).not.toBeInTheDocument();
+ }finally{current.mockRestore();}
+});
+it('不關抽屜切換案號不殘留前案已結案狀態',async()=>{
+ const caseB='115000702';
+ const marker={case_no:caseNo,reason:'歷史案件查無銀行銷帳佐證，人工確認結案',actor:'admin_user_id:1',created_at:'2026-12-04T00:00:00+08:00'};
+ vi.mocked(financeAccountingClient.query).mockImplementation(async requested=>({...facts(),case_no:requested,historical_stages:true,transactions:[]}) as never);
+ vi.mocked(monthlyAccountingClient.mark).mockResolvedValue(marker as never);
+ const current=vi.spyOn(sessionClient,'getCurrentUser').mockReturnValue({is_root:true} as never);
+ try{
+  const view=wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+  fireEvent.click(await screen.findByRole('button',{name:'標記歷史無佐證結案（Root）'}));
+  fireEvent.click(screen.getByLabelText('確認查無銷帳證據，將移出進行中案件與帳務統計'));
+  fireEvent.click(screen.getByRole('button',{name:'確認標記結案'}));
+  await waitFor(()=>expect(screen.getByText(/標記為歷史無佐證結案/)).toBeVisible());
+  view.rerender(<UnsavedChangesProvider><FinanceCaseAccounting initialCase={caseB} embedded/></UnsavedChangesProvider>);
+  expect(await screen.findByRole('button',{name:'標記歷史無佐證結案（Root）'})).toBeVisible();
+  expect(screen.queryByText(/標記為歷史無佐證結案/)).not.toBeInTheDocument();
+ }finally{current.mockRestore();}
 });
 it('有逐人薪資試算時仍無正式應付，缺費率只標在受影響的人',async()=>{
  vi.mocked(financeAccountingClient.query).mockResolvedValue({
