@@ -316,6 +316,8 @@ class FinanceCaseListAccountingView(_StrictModel):
     historical_stages: bool = False
     full_subsidy: bool = False
     estimate_stage: Literal["rough", "detailed"] | None = None
+    historical_marked: bool = False
+    historical_marker_reason: str | None = None
 
 
 class FinanceCaseListEntryView(_StrictModel):

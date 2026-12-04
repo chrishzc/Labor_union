@@ -417,6 +417,8 @@ def query_case_list_accounting(connection: _CursorConnection, case_no: str, orde
             historical_stages=terms.historical_stages,
             full_subsidy=collection.full_subsidy and not collection.conflict,
             estimate_stage=estimate_stage,
+            historical_marked=(marker := (state.marker(case_no) if callable(getattr(state, "marker", None)) else None)) is not None,
+            historical_marker_reason=marker.reason if marker is not None else None,
         ),
         parties,
     )

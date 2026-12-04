@@ -373,6 +373,11 @@ class AccountingWorkspace:
                 self.state.commit()
                 return self.state.marker(case_no)
             current = self.query(case_no, for_update=True, include_sources=False)
+            terms = self.payment_terms(case_no) if self.payment_terms is not None else ClientCasePaymentTerms()
+            if not terms.historical_stages:
+                raise ValueError("historical_accounting_historical_case_required")
+            if current.transactions:
+                raise AccountingConflict("historical_accounting_has_bank_transactions")
             if self.state.marker(case_no):
                 if self.state.marker_command(key) == (case_no, reason, actor, versions):
                     self.state.commit()
