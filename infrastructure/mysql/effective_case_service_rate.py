@@ -61,9 +61,8 @@ def load_explicit_case_service_rate(
     row = cursor.fetchone()
     if not isinstance(row, Mapping):
         raise ValueError("order_not_found")
-    values = _mapping(row.get("effective_values_json"))
-    birth_count = values.get("multi_birth_count")
-    if birth_count not in {"單胞胎", "雙胞胎"}:
+    birth_count = _explicit_birth_count(row.get("effective_values_json"))
+    if birth_count is None:
         return None
     policy_kind = payroll_policy_kind_for_case(
         str(row["identity_status"]),
@@ -94,6 +93,17 @@ def load_explicit_case_service_rate(
             policies = tuple(cursor.fetchall() or ())
         elif not use_bound_policy_without_start:
             raise ValueError("planned_service_start_date_required")
+    return _resolved_case_service_rate(policies, birth_count)
+
+
+def _explicit_birth_count(payload: object) -> str | None:
+    value = _mapping(payload).get("multi_birth_count")
+    return str(value) if value in {"單胞胎", "雙胞胎"} else None
+
+
+def _resolved_case_service_rate(
+    policies: tuple[Mapping[str, Any], ...], birth_count: str,
+) -> EffectiveCaseServiceRate:
     if len(policies) != 1:
         raise ValueError("payroll_rate_policy_not_found")
     policy = policies[0]
@@ -103,6 +113,51 @@ def load_explicit_case_service_rate(
         int(policy["hourly_rate_ntd"]),
         str(birth_count),
     )
+
+
+def load_explicit_case_service_rates_batch(
+    connection: Any, sources: Mapping[str, Mapping[str, Any]],
+) -> dict[str, EffectiveCaseServiceRate | ValueError | None]:
+    """Match only explicit birth corrections, preferring a case's bound payroll policy."""
+    requests: dict[str, tuple[str, str]] = {}
+    results: dict[str, EffectiveCaseServiceRate | ValueError | None] = {}
+    for case_no, order in sources.items():
+        try:
+            if order["rate_client_id"] is None:
+                raise ValueError("order_not_found")
+            count = None if order["ambiguous_birth_source"] else _explicit_birth_count(order["effective_values_json"])
+            if count is not None:
+                kind = payroll_policy_kind_for_case(str(order["rate_client_identity"]), count).value
+                requests[case_no] = (kind, count)
+            else:
+                results[case_no] = None
+        except ValueError as error:
+            results[case_no] = error
+    if not requests:
+        return results
+    target_sql = " UNION ALL ".join("SELECT %s AS case_no,%s AS policy_kind" for _ in requests)
+    rows: dict[str, list[Mapping[str, Any]]] = {}
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT target.case_no,policy.policy_version,policy.policy_kind,policy.hourly_rate_ntd,"
+            "COALESCE(snapshot.policy_version=policy.policy_version,0) AS is_bound "
+            f"FROM ({target_sql}) target JOIN orders o ON o.case_no=target.case_no "
+            "LEFT JOIN case_payroll_rate_policy_snapshots snapshot ON snapshot.case_no=o.case_no "
+            "JOIN payroll_rate_policies policy ON policy.policy_kind=target.policy_kind "
+            "AND (policy.policy_version=snapshot.policy_version OR "
+            "(policy.effective_from<=o.start_date AND (policy.effective_until IS NULL OR policy.effective_until>=o.start_date)))",
+            tuple(value for case_no, (kind, _) in requests.items() for value in (case_no, kind)),
+        )
+        for row in cursor.fetchall():
+            rows.setdefault(str(row["case_no"]), []).append(row)
+    for case_no, (_, birth_count) in requests.items():
+        try:
+            policies = tuple(rows.get(case_no, ()))
+            bound = tuple(row for row in policies if row["is_bound"])
+            results[case_no] = _resolved_case_service_rate(bound or policies, birth_count)
+        except ValueError as error:
+            results[case_no] = error
+    return results
 
 
 def _mapping(value: object) -> dict[str, object]:

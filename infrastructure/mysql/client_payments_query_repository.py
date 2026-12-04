@@ -10,7 +10,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping, TYPE_CHECKING
 
 from pymysql.err import OperationalError
 from infrastructure.mysql.case_category_query import CASE_CATEGORY_SQL
@@ -28,6 +28,11 @@ from subsystems.client_finance.client_payments_query import (
     ClientFinancePageQuery,
 )
 
+if TYPE_CHECKING:
+    from domains.client_finance.obligation_planning import ClientFinanceTermsFacts
+    from domains.client_finance.pricing_policy import CasePricingTerms
+    from infrastructure.mysql.pricing_configuration_repository import CaseListPricingFacts
+
 
 class ClientFinanceCaseNotFound(ValueError):
     """The requested case has no canonical Client Finance account."""
@@ -39,6 +44,99 @@ def query_case_payment_terms(connection, case_no: str) -> ClientCasePaymentTerms
     with connection.cursor() as cursor:
         order = select_order(cursor, case_no, lock=False)
         return _query_current_case_payment_terms(cursor, order, lock=False)
+
+
+def query_case_payment_terms_batch(
+    connection: Any, case_nos: tuple[str, ...], *,
+    preloaded: Mapping[str, CaseListPricingFacts] | None = None,
+) -> dict[str, ClientCasePaymentTerms | LookupError | ValueError]:
+    from infrastructure.mysql.effective_case_service_rate import load_explicit_case_service_rates_batch
+    from infrastructure.mysql.pricing_configuration_repository import load_case_list_pricing_facts
+    from infrastructure.mysql.order_terms_read_model import (
+        _calculable_client_finance_facts, _client_finance_source, _with_client_pricing,
+        client_pricing_charge_days_from_batch, load_client_stage_obligations_batch,
+    )
+
+    sources = load_case_list_pricing_facts(connection, case_nos) if preloaded is None else preloaded
+    historical = tuple(case_no for case_no, source in sources.items() if str(source.order["status"]).startswith("歷史"))
+    current = {
+        case_no: source.order for case_no, source in sources.items()
+        if not str(source.order["status"]).startswith("歷史") and _can_price_current_terms(source.order)
+        and source.order["client_account_case_no"] is not None and source.order["terms_event_id"] is not None
+    }
+    evidence, candidates = _historical_evidence_batch(connection, historical)
+    obligations = load_client_stage_obligations_batch(connection, tuple(current))
+    rates = load_explicit_case_service_rates_batch(connection, current)
+
+    results: dict[str, ClientCasePaymentTerms | LookupError | ValueError] = {}
+    for case_no in case_nos:
+        try:
+            source = sources.get(case_no)
+            if source is None:
+                raise ValueError("order_not_found")
+            order = source.order
+            status = str(order["status"])
+            service_end_date = order["actual_end_date"] or order["end_date"]
+            if status.startswith("歷史"):
+                terms = _historical_terms_from_facts(
+                    order, service_end_date, source.pricing(), source.volume, source.adopted, source.legacy_pricing,
+                    order["client_account_case_no"] is not None, bool(order["has_client_ledger"]),
+                    tuple(evidence.get(case_no, ())), tuple(candidates.get(case_no, ())),
+                )
+            elif case_no not in current:
+                terms = ClientCasePaymentTerms(service_end_date=service_end_date)
+            else:
+                assert source.service is not None
+                allow_planned = status not in ("訂單完成", "訂單取消", "成立後未服務")
+                days = client_pricing_charge_days_from_batch(order, source.service, allow_planned=allow_planned)
+                if not days and not allow_planned:
+                    results[case_no] = ClientCasePaymentTerms(service_end_date=service_end_date)
+                    continue
+                rate = rates[case_no]
+                if isinstance(rate, ValueError):
+                    raise rate
+                finance_source = _client_finance_source(
+                    {**order, "aggregate_version": order["client_account_version"],
+                     "identity_status": order["client_identity_status"]},
+                    obligations.get(case_no, ()), rate,
+                )
+                facts, _ = _calculable_client_finance_facts(
+                    order, days, _with_client_pricing(finance_source, source.pricing()), False,
+                )
+                terms = _current_terms_from_facts(order, service_end_date, facts)
+            results[case_no] = terms
+        except (LookupError, ValueError) as error:
+            results[case_no] = error
+    return results
+
+
+def _historical_evidence_batch(
+    connection: Any, case_nos: tuple[str, ...],
+) -> tuple[dict[str, list[Mapping[str, Any]]], dict[str, list[str]]]:
+    from infrastructure.mysql.historical_client_payment_repository import _CLIENT_BANK_CANDIDATES_SQL
+
+    evidence: dict[str, list[Mapping[str, Any]]] = {}
+    candidates: dict[str, list[str]] = {}
+    if not case_nos:
+        return evidence, candidates
+    marks = ",".join("%s" for _ in case_nos)
+    evidence_sql = _HISTORICAL_EVIDENCE_SELECT.replace("SELECT ", "SELECT p.case_no,NULL AS bank_row_id,", 1)
+    bank_sql = _CLIENT_BANK_CANDIDATES_SQL.removesuffix(" ORDER BY fir.id").replace(
+        "SELECT fir.id,", "SELECT selected_order.case_no,fir.id,NULL AS obligation_identity,", 1,
+    ).replace("selected_order.case_no=%s", f"selected_order.case_no IN ({marks})", 1)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            evidence_sql + f" WHERE p.case_no IN ({marks}) UNION ALL " + bank_sql
+            + " ORDER BY obligation_identity,bank_row_id",
+            (*case_nos, *case_nos),
+        )
+        for row in cursor.fetchall():
+            case_no = str(row["case_no"])
+            if row["bank_row_id"] is None:
+                evidence.setdefault(case_no, []).append(row)
+            elif row["is_current"]:
+                candidates.setdefault(case_no, []).append(str(row["bank_row_id"]))
+    return evidence, candidates
 
 
 def first_schedule_deposit_satisfied(
@@ -62,22 +160,14 @@ def first_schedule_deposit_satisfied(
 def _query_current_case_payment_terms(
     cursor: Any, order: Mapping[str, Any], *, lock: bool,
 ) -> ClientCasePaymentTerms:
-    from decimal import Decimal
-    from domains.client_finance.obligation_planning import confirmed_zero_payment_stages
-    from domains.client_finance.pricing_policy import calculate_case_total_amount
     from infrastructure.mysql.order_terms_read_model import load_calculable_client_finance_facts
-    from subsystems.client_finance.case_accounting_query import ClientCaseFunding, ClientCasePaymentTerms
     case_no = str(order["case_no"])
     status = str(order['status'])
     service_end_date = order["actual_end_date"] or order["end_date"]
     if status.startswith('歷史'):
         # Historical obligations retain their original legal period grain.
         return _historical_payment_terms(cursor, order, service_end_date)
-    if any(order.get(key) is None for key in
-            ('start_date', 'service_days', 'service_hours_per_day', 'floor_fee', 'client_identity_status')):
-        return ClientCasePaymentTerms(service_end_date=service_end_date)
-    if (order['pricing_policy_id'] is None and order['pricing_override_event_id'] is None
-            and order['client_identity_status'] not in {'一般市民', '非市民'}):
+    if not _can_price_current_terms(order):
         return ClientCasePaymentTerms(service_end_date=service_end_date)
     cursor.execute('SELECT 1 FROM client_finance_accounts a JOIN client_payment_terms t ON t.case_no=a.case_no '
         'JOIN client_payment_terms_events e ON e.id=t.current_event_id WHERE a.case_no=%s'
@@ -86,39 +176,47 @@ def _query_current_case_payment_terms(
         return ClientCasePaymentTerms(service_end_date=service_end_date)
     facts, _ = load_calculable_client_finance_facts(cursor, order, lock=lock,
         allow_planned=status not in ('訂單完成', '訂單取消', '成立後未服務'))
+    return _current_terms_from_facts(order, service_end_date, facts)
+
+
+def _can_price_current_terms(order: Mapping[str, Any]) -> bool:
+    return all(order.get(key) is not None for key in (
+        "start_date", "service_days", "service_hours_per_day", "floor_fee", "client_identity_status",
+    )) and (order["pricing_policy_id"] is not None or order["pricing_override_event_id"] is not None
+            or order["client_identity_status"] in {"一般市民", "非市民"})
+
+
+def _current_terms_from_facts(
+    order: Mapping[str, Any], service_end_date: date | None, facts: ClientFinanceTermsFacts | None,
+) -> ClientCasePaymentTerms:
+    from domains.client_finance.obligation_planning import confirmed_zero_payment_stages
+    from domains.client_finance.pricing_policy import calculate_case_total_amount
+    from subsystems.client_finance.case_accounting_query import ClientCaseFunding
+
     if facts is None or not facts.charge_days:
         return ClientCasePaymentTerms(service_end_date=service_end_date)
     pricing = facts.pricing
     funding = None
     if pricing is not None:
         hours = Decimal(str(facts.service_hours_per_day))
-        funding = ClientCaseFunding(case_no, facts.identity_status, hours * len(facts.charge_days),
+        funding = ClientCaseFunding(str(order["case_no"]), facts.identity_status, hours * len(facts.charge_days),
             pricing.subsidy_hours, calculate_case_total_amount(pricing,
                 tuple((hours, False) for day in facts.charge_days), facts.floor_fee.amount),
             facts.existing_subsidy_return_count > 0)
 
     # Cancellation has separate actual-service terms. An incomplete service
     # schedule or inconsistent amounts cannot establish a zero stage.
-    if status in ('訂單取消', '成立後未服務') or len(facts.charge_days) != int(order['service_days']):
+    if str(order["status"]) in ('訂單取消', '成立後未服務') or len(facts.charge_days) != int(order['service_days']):
         return ClientCasePaymentTerms(funding, service_end_date=service_end_date)
     return ClientCasePaymentTerms(funding, confirmed_zero_payment_stages(facts), service_end_date=service_end_date)
 
 
 def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end_date: date | None) -> ClientCasePaymentTerms:
-    from domains.client_finance.subsidy_coverage import (
-        HistoricalAggregateVolume, default_subsidy_hour_cap, is_full_subsidy_case,
-        normalize_subsidy_policy_identity,
-    )
-    from domains.orders.floor_fee import historical_pricing_floor_fee
     from infrastructure.mysql.pricing_configuration_repository import load_case_pricing, load_legacy_case_pricing
     from infrastructure.mysql.historical_client_payment_repository import _CLIENT_BANK_CANDIDATES_SQL
-    from subsystems.client_finance.case_accounting_query import ClientCaseFunding, ClientCasePaymentTerms
 
     case_no = str(order['case_no'])
-    pending: list[str] = []
     pricing = load_case_pricing(cursor, order, lock=False)
-    identity = pricing.identity_name if pricing is not None else order.get('client_identity_status')
-    limit = pricing.subsidy_hours if pricing is not None else None
     cursor.execute(
         'SELECT p.total_actual_service_hours,p.total_actual_service_days,e.historical_floor_fee_ntd '
         'FROM historical_service_day_projections p '
@@ -130,20 +228,64 @@ def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end
         "SELECT id FROM historical_order_adoption_receipts WHERE case_no=%s AND outcome='adopted' "
         'ORDER BY id DESC LIMIT 1', (case_no,),
     )
-    adoption = cursor.fetchone()
+    adopted = cursor.fetchone() is not None
+    cursor.execute('SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s', (case_no,))
+    has_account = cursor.fetchone() is not None
+    cursor.execute(
+        'SELECT COUNT(*) AS entry_count FROM client_ledger_entries WHERE case_no=%s', (case_no,),
+    )
+    has_entries = bool(int(cursor.fetchone()['entry_count']))
+    cursor.execute(_HISTORICAL_EVIDENCE_SELECT + ' WHERE p.case_no=%s ORDER BY p.obligation_identity', (case_no,))
+    evidence = tuple(cursor.fetchall())
+    cursor.execute(_CLIENT_BANK_CANDIDATES_SQL, (case_no,))
+    bank_candidates = tuple(str(row['id']) for row in cursor.fetchall() if row['matches_selected_case'])
+    return _historical_terms_from_facts(
+        order, service_end_date, pricing, adopted_volume, adopted,
+        lambda identity: load_legacy_case_pricing(cursor, case_no, identity),
+        has_account, has_entries, evidence, bank_candidates,
+    )
+
+
+_HISTORICAL_EVIDENCE_SELECT = (
+    'SELECT p.obligation_identity,COALESCE(o.case_no=p.case_no '
+    "AND o.status<>'cancelled' AND o.projection_version=p.obligation_projection_version "
+    'AND o.amount_due_ntd=p.amount_snapshot_ntd AND p.account_version=a.aggregate_version,0) AS is_current '
+    'FROM historical_client_payment_projections p '
+    'LEFT JOIN client_obligations o ON o.obligation_identity=p.obligation_identity '
+    'LEFT JOIN client_finance_accounts a ON a.case_no=p.case_no'
+)
+
+
+def _historical_terms_from_facts(
+    order: Mapping[str, Any], service_end_date: date | None, pricing: CasePricingTerms | None,
+    adopted_volume: Mapping[str, Any] | None, adopted: bool,
+    load_legacy_pricing: Callable[[str], CasePricingTerms | None],
+    has_account: bool, has_entries: bool,
+    evidence: tuple[Mapping[str, Any], ...], bank_candidates: tuple[str, ...],
+) -> ClientCasePaymentTerms:
+    from domains.client_finance.subsidy_coverage import (
+        HistoricalAggregateVolume, default_subsidy_hour_cap, is_full_subsidy_case, normalize_subsidy_policy_identity,
+    )
+    from domains.orders.floor_fee import historical_pricing_floor_fee
+    from subsystems.client_finance.case_accounting_query import ClientCaseFunding
+
+    case_no = str(order["case_no"])
+    pending: list[str] = []
+    identity = pricing.identity_name if pricing is not None else order.get("client_identity_status")
+    limit = pricing.subsidy_hours if pricing is not None else None
     hours = None
     floor = None
     if adopted_volume is not None:
         hours = Decimal(str(adopted_volume['total_actual_service_hours']))
         floor = int(adopted_volume['historical_floor_fee_ntd'])
-    elif adoption is not None and order.get('service_days') is not None and order.get('service_hours_per_day') is not None:
+    elif adopted and order.get('service_days') is not None and order.get('service_hours_per_day') is not None:
         hours = Decimal(str(order['service_days'])) * Decimal(str(order['service_hours_per_day']))
         floor = int(order['floor_fee']) if order.get('floor_fee') is not None else None
     if identity is None or normalize_subsidy_policy_identity(str(identity)) not in {'一般市民', '補助市民', '原住民', '非市民'}:
         identity = None
         pending.append('historical_client_identity_missing')
     legacy = pricing is None and order.get('pricing_policy_id') is None and identity is not None
-    legacy_pricing = load_legacy_case_pricing(cursor, case_no, identity) if legacy else None
+    legacy_pricing = load_legacy_pricing(identity) if legacy else None
     if legacy:
         limit = default_subsidy_hour_cap(identity)
     if hours is None:
@@ -151,31 +293,15 @@ def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end
     if limit is None:
         pending.append('historical_subsidy_limit_missing')
     eligibility = pricing.is_full_subsidy(hours) if pricing is not None else is_full_subsidy_case(identity, hours, limit)
-    cursor.execute('SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s', (case_no,))
-    if cursor.fetchone() is None:
+    if not has_account:
         pending.append('historical_client_finance_source_missing')
-    cursor.execute(
-        'SELECT COUNT(*) AS entry_count FROM client_ledger_entries WHERE case_no=%s', (case_no,),
-    )
-    if int(cursor.fetchone()['entry_count']):
+    if has_entries:
         pending.append('historical_client_cash_requires_review')
-    cursor.execute(
-        'SELECT p.obligation_identity,COALESCE(o.case_no=p.case_no '
-        "AND o.status<>'cancelled' AND o.projection_version=p.obligation_projection_version "
-        'AND o.amount_due_ntd=p.amount_snapshot_ntd AND p.account_version=a.aggregate_version,0) AS is_current '
-        'FROM historical_client_payment_projections p '
-        'LEFT JOIN client_obligations o ON o.obligation_identity=p.obligation_identity '
-        'LEFT JOIN client_finance_accounts a ON a.case_no=p.case_no '
-        'WHERE p.case_no=%s ORDER BY p.obligation_identity', (case_no,),
-    )
-    evidence = tuple(cursor.fetchall())
     stale_evidence = tuple(str(row['obligation_identity']) for row in evidence if not row['is_current'])
     if any(row['is_current'] for row in evidence):
         pending.append('historical_client_payment_evidence_requires_review')
     if stale_evidence:
         pending.append('historical_client_payment_evidence_stale')
-    cursor.execute(_CLIENT_BANK_CANDIDATES_SQL, (case_no,))
-    bank_candidates = tuple(str(row['id']) for row in cursor.fetchall() if row['matches_selected_case'])
     if bank_candidates:
         pending.append('historical_client_bank_reconciliation_required')
     funding = None

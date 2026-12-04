@@ -182,6 +182,25 @@ def query_case_bank_memos(connection, case_no):
         return tuple(result)
 
 
+def _subsidy_plan_event(row: dict) -> SubsidyPlanEvent:
+    namespace, _, source_key = str(row["operation_key"]).partition(":")
+    source_id = source_key.partition(":")[0]
+    source = {"bank-subsidy": "bank", "receipt-subsidy": "receipt"}.get(namespace, "manual")
+    return SubsidyPlanEvent(
+        int(row["version"]), row["scheme"], row["actor"],
+        datetime.fromtimestamp(int(row["created_epoch"]), timezone.utc).isoformat(), source,
+        f"finance-import-row:{source_id}" if source == "bank" else None,
+        f"client:{source_id}" if source == "receipt" else None,
+    )
+
+
+def _arrangement_event(row: dict) -> ArrangementEvent:
+    return ArrangementEvent(
+        int(row["version"]), row["action"], row["reason"], row["actor"],
+        datetime.fromtimestamp(int(row["created_epoch"]), timezone.utc).isoformat(),
+    )
+
+
 class MySqlAccountingWorkspaceState:
     def __init__(self, connection):
         self.connection = connection
@@ -206,16 +225,44 @@ class MySqlAccountingWorkspaceState:
             cursor.execute("SELECT version,scheme,actor,operation_key,UNIX_TIMESTAMP(created_at) created_epoch "
                 "FROM finance_case_subsidy_plan_events WHERE case_no=%s ORDER BY version"
                 + (" FOR UPDATE" if for_update else ""), (case_no,))
-            events = []
-            for row in cursor.fetchall():
-                namespace, _, source_key = str(row["operation_key"]).partition(':')
-                source_id = source_key.partition(':')[0]
-                source = {"bank-subsidy": "bank", "receipt-subsidy": "receipt"}.get(namespace, "manual")
-                events.append(SubsidyPlanEvent(int(row["version"]), row["scheme"], row["actor"],
-                    datetime.fromtimestamp(int(row["created_epoch"]), timezone.utc).isoformat(), source,
-                    f"finance-import-row:{source_id}" if source == "bank" else None,
-                    f"client:{source_id}" if source == "receipt" else None))
-        return CaseSubsidyPlan(case_no, events[-1].version if events else 0, tuple(events))
+            events = tuple(_subsidy_plan_event(row) for row in cursor.fetchall())
+        return CaseSubsidyPlan(case_no, events[-1].version if events else 0, events)
+
+    def case_list_plan_arrangement_batch(
+        self, case_nos: tuple[str, ...],
+    ) -> dict[str, tuple[CaseSubsidyPlan, CaseArrangement] | ValueError | LookupError]:
+        if not case_nos:
+            return {}
+        marks = ",".join("%s" for _ in case_nos)
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT e.case_no,e.version,e.scheme,e.actor,e.operation_key,"
+                "UNIX_TIMESTAMP(e.created_at) created_epoch FROM finance_case_subsidy_plan_events e "
+                f"WHERE e.case_no IN ({marks}) AND e.version=(SELECT MAX(latest.version) "
+                "FROM finance_case_subsidy_plan_events latest WHERE latest.case_no=e.case_no)",
+                case_nos,
+            )
+            plans = {row["case_no"]: row for row in cursor.fetchall()}
+            cursor.execute(
+                "SELECT e.case_no,e.version,e.action,e.reason,e.actor,"
+                "UNIX_TIMESTAMP(e.created_at) created_epoch FROM finance_case_arrangement_events e "
+                f"WHERE e.case_no IN ({marks}) AND e.version=(SELECT MAX(latest.version) "
+                "FROM finance_case_arrangement_events latest WHERE latest.case_no=e.case_no)",
+                case_nos,
+            )
+            arrangements = {row["case_no"]: row for row in cursor.fetchall()}
+        result: dict[str, tuple[CaseSubsidyPlan, CaseArrangement] | ValueError | LookupError] = {}
+        for case_no in case_nos:
+            try:
+                plan = _subsidy_plan_event(plans[case_no]) if case_no in plans else None
+                arrangement = _arrangement_event(arrangements[case_no]) if case_no in arrangements else None
+                result[case_no] = (
+                    CaseSubsidyPlan(case_no, plan.version, (plan,)) if plan else CaseSubsidyPlan(case_no),
+                    CaseArrangement(case_no, arrangement.version, (arrangement,)) if arrangement else CaseArrangement(case_no),
+                )
+            except (LookupError, ValueError) as error:
+                result[case_no] = error
+        return result
 
     def subsidy_plan_command(self, key):
         with self.connection.cursor() as cursor:
@@ -261,7 +308,7 @@ class MySqlAccountingWorkspaceState:
     def arrangement(self, case_no, *, for_update=False):
         with self.connection.cursor() as cursor:
             cursor.execute("SELECT version,action,reason,actor,UNIX_TIMESTAMP(created_at) created_epoch FROM finance_case_arrangement_events WHERE case_no=%s ORDER BY version" + (" FOR UPDATE" if for_update else ""), (case_no,))
-            events = tuple(ArrangementEvent(int(row["version"]), row["action"], row["reason"], row["actor"], datetime.fromtimestamp(int(row["created_epoch"]), timezone.utc).isoformat()) for row in cursor.fetchall())
+            events = tuple(_arrangement_event(row) for row in cursor.fetchall())
         return CaseArrangement(case_no, events[-1].version if events else 0, events)
 
     def arrangement_command(self, key):

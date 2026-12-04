@@ -4,10 +4,11 @@ import json
 import re
 from dataclasses import dataclass, replace
 from hashlib import sha256
-from typing import Any, Literal
+from typing import Any, Iterable, Literal, Mapping
 
 from domains.client_finance.obligation_balance_projection import (
     BalanceReconciliationNeeded,
+    ObligationBalance,
     ObligationBalanceFacts,
 )
 from domains.client_finance.subsidy_funded_settlement import (
@@ -21,17 +22,22 @@ from domains.client_finance.subsidy_funded_settlement import (
     ReceivableCoverageProof,
     plan_subsidy_funded_settlement,
 )
+from domains.finance_import.statement_archive import CaseArrangement, ReconciledSubsidyEvidence
 from infrastructure.mysql.client_subsidy_coverage_receipt_repository import (
     CoverageReceiptLineage,
     CoverageReceiptPayload,
     CoverageReceiptReversal,
     CoverageReceiptTarget,
+    CoverageReceipts,
     CoverageTargetProof,
     MySqlClientSubsidyCoverageReceipts,
     StoredCoverageReceipt,
     SubsidyCoverageReceiptConflict,
 )
-from infrastructure.mysql.client_subsidy_obligation_balance import load_case_obligation_balances
+from infrastructure.mysql.client_subsidy_obligation_balance import (
+    load_case_obligation_balances,
+    project_case_obligation_balances,
+)
 from shared_kernel.money import MoneyNTD
 
 
@@ -270,27 +276,18 @@ def _prepare_subsidy_coverage(connection, cursor, repository, case_no: str, *, l
     from infrastructure.mysql.pricing_configuration_repository import query_case_pricing_total
 
     rows = _coverage_stage_rows(cursor, case_no, lock=lock)
-    if not rows or len({row["obligation_type"] for row in rows.values()}) != len(rows):
-        return None
-    if not lock and sum(int(row["amount_due_ntd"]) > 0 for row in rows.values()) < 2:
+    if not _coverage_stages_eligible(rows, lock=lock):
         return None
     try:
         facts = tuple(_facts(cursor, case_no, identity, row, lock=lock) for identity, row in rows.items())
     except SubsidyCoverageReceiptConflict:
         return None
     balances = load_case_obligation_balances(repository, case_no, facts, lock=lock)
-    if isinstance(balances, BalanceReconciliationNeeded):
-        return None
-    before = {balance.facts.identity: balance for balance in balances}
-    if any(
-        before[identity].due.amount != int(row["amount_due_ntd"])
-        or before[identity].settled != (row["status"] == "settled")
-        for identity, row in rows.items()
-    ):
+    if isinstance(balances, BalanceReconciliationNeeded) or not _coverage_balances_match(rows, balances):
         return None
     total = query_case_pricing_total(connection, case_no, for_update=lock)
     subsidy = query_case_subsidy_amount(connection, case_no, lock=lock).amount_ntd
-    if total is None or subsidy is None or sum(int(row["nominal"]) for row in rows.values()) != total:
+    if total is None or subsidy is None or not _coverage_total_matches(rows, total):
         return None
     state = MySqlAccountingWorkspaceState(connection)
     if state.subsidy_plan(case_no, for_update=lock).selected_scheme != "split":
@@ -298,11 +295,8 @@ def _prepare_subsidy_coverage(connection, cursor, repository, case_no: str, *, l
     if state.arrangement(case_no, for_update=lock).direct_confirmed:
         return None
     evidence = query_reconciled_subsidy_evidence(connection, case_no, for_update=lock)
-    if evidence.ambiguous or evidence.customer_refunds or not evidence.receipts:
-        return None
-    receipt_ids = tuple(int(identity.split(":", 1)[1]) for identity, _ in evidence.receipts)
-    cash_amount = evidence.customer_received
-    if cash_amount <= 0 or sum(balance.facts.cash_received.amount for balance in balances) != cash_amount:
+    customer_cash = _coverage_customer_cash(case_no, evidence, balances)
+    if customer_cash is None:
         return None
     government_id = _coverage_government_receipt(cursor, case_no, subsidy, lock=lock)
     if government_id is None:
@@ -317,16 +311,57 @@ def _prepare_subsidy_coverage(connection, cursor, repository, case_no: str, *, l
     if staff_allocations is None:
         return None
     applied = _coverage_applied(repository, case_no, staff_allocations, lock=lock)
+    return _plan_verified_coverage(case_no, rows, balances, total, subsidy, customer_cash, government_id,
+                                   staff_allocations, applied)
+
+
+def _coverage_stages_eligible(rows: dict[str, dict[str, Any]], *, lock: bool) -> bool:
+    return (
+        bool(rows) and len({row["obligation_type"] for row in rows.values()}) == len(rows)
+        and (lock or sum(int(row["amount_due_ntd"]) > 0 for row in rows.values()) >= 2)
+    )
+
+
+def _coverage_balances_match(rows: dict[str, dict[str, Any]], balances: tuple[ObligationBalance, ...]) -> bool:
+    before = {balance.facts.identity: balance for balance in balances}
+    return all(
+        before[identity].due.amount == int(row["amount_due_ntd"])
+        and before[identity].settled == (row["status"] == "settled")
+        for identity, row in rows.items()
+    )
+
+
+def _coverage_total_matches(rows: dict[str, dict[str, Any]], total: int) -> bool:
+    return sum(int(row["nominal"]) for row in rows.values()) == total
+
+
+def _coverage_customer_cash(
+    case_no: str, evidence: ReconciledSubsidyEvidence, balances: tuple[ObligationBalance, ...],
+) -> CustomerCash | None:
+    if evidence.ambiguous or evidence.customer_refunds or not evidence.receipts:
+        return None
+    receipt_ids = tuple(int(identity.split(":", 1)[1]) for identity, _ in evidence.receipts)
+    amount = evidence.customer_received
+    if amount <= 0 or sum(balance.facts.cash_received.amount for balance in balances) != amount:
+        return None
+    return CustomerCash(case_no, tuple(f"client:{receipt_id}" for receipt_id in receipt_ids), amount)
+
+
+def _plan_verified_coverage(
+    case_no: str, rows: dict[str, dict[str, Any]], balances: tuple[ObligationBalance, ...],
+    total: int, subsidy: int, customer_cash: CustomerCash, government_id: int,
+    staff_allocations: tuple[tuple[int, int], ...], applied: tuple[AppliedCoverage, ...] | None,
+) -> CoveragePlan | None:
     if applied is None:
         return None
     applied_ids = {int(item.payout_allocation_id) for item in applied}
     unapplied = tuple(item for item in staff_allocations if item[0] not in applied_ids)
     if sum(balance.due.amount for balance in balances) != sum(amount for _, amount in unapplied):
         return None
-    targets = _coverage_targets(rows, before, unapplied)
+    targets = _coverage_targets(rows, {balance.facts.identity: balance for balance in balances}, unapplied)
     plan = plan_subsidy_funded_settlement(CoverageFacts(
         case_no, total, subsidy,
-        CustomerCash(case_no, tuple(f"client:{receipt_id}" for receipt_id in receipt_ids), cash_amount),
+        customer_cash,
         GovernmentFunding(case_no, str(government_id), subsidy),
         staff_payouts=tuple(PayoutAllocation(case_no, str(allocation_id), amount)
                             for allocation_id, amount in staff_allocations),
@@ -343,7 +378,136 @@ def query_subsidy_coverage_pending_reason(connection, case_no: str) -> str | Non
         plan = _prepare_subsidy_coverage(
             connection, cursor, MySqlClientSubsidyCoverageReceipts(connection), case_no, lock=False,
         )
+    return _pending_coverage_reason(plan)
+
+
+def _pending_coverage_reason(plan: CoveragePlan | None) -> str | None:
     return plan.reason if plan is not None and plan.reason == "subsidy_coverage_stage_ambiguous" else None
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingCoverageFacts:
+    balances: tuple[ObligationBalance, ...]
+    total: int
+    subsidy: int
+    customer_cash: CustomerCash
+
+
+def query_subsidy_coverage_pending_reason_batch(
+    connection: Any,
+    case_nos: tuple[str, ...],
+    *,
+    totals: Mapping[str, int | None],
+    subsidies: Mapping[str, int | None],
+    arrangements: Mapping[str, CaseArrangement],
+    evidence: Mapping[str, ReconciledSubsidyEvidence],
+    receipts: Mapping[str, CoverageReceipts],
+) -> dict[str, str | None | LookupError | ValueError]:
+    """Read split coverage reasons from one bounded snapshot of case-list facts."""
+    if not case_nos:
+        return {}
+    result: dict[str, str | None | LookupError | ValueError] = dict.fromkeys(case_nos)
+    with connection.cursor() as cursor:
+        stage_rows = _group_coverage_rows(cursor, _BATCH_STAGE_SQL, case_nos)
+        stages: dict[str, dict[str, dict[str, Any]]] = {}
+        for case_no in case_nos:
+            try:
+                rows = {row["obligation_identity"]: row for row in stage_rows.get(case_no, ())}
+                if _coverage_stages_eligible(rows, lock=False) and not any(
+                    row["has_historical_projection"] for row in rows.values()
+                ):
+                    stages[case_no] = rows
+            except (LookupError, ValueError) as error:
+                result[case_no] = error
+        if not stages:
+            return result
+
+        allocation_rows = _group_coverage_rows(cursor, _BATCH_ALLOCATION_SQL, tuple(stages))
+        pending: dict[str, _PendingCoverageFacts] = {}
+        for case_no, rows in stages.items():
+            try:
+                facts = _read_pending_coverage_facts(
+                    case_no, rows, allocation_rows.get(case_no, ()), receipts[case_no],
+                    totals[case_no], subsidies[case_no], arrangements[case_no], evidence[case_no],
+                )
+                if facts is not None:
+                    pending[case_no] = facts
+            except (LookupError, ValueError) as error:
+                result[case_no] = error
+        if not pending:
+            return result
+
+        government_rows = _group_coverage_rows(cursor, _BATCH_GOVERNMENT_COVERAGE_SQL, tuple(pending))
+        government_ids: dict[str, int] = {}
+        for case_no, facts in pending.items():
+            try:
+                government_id = _coverage_government_id(government_rows.get(case_no, ()), facts.subsidy)
+                if government_id is not None:
+                    government_ids[case_no] = government_id
+            except (LookupError, ValueError) as error:
+                result[case_no] = error
+        if not government_ids:
+            return result
+
+        payout_rows = _group_coverage_rows(cursor, _BATCH_STAFF_COVERAGE_SQL, tuple(government_ids))
+
+    for case_no, government_id in government_ids.items():
+        try:
+            allocations = _positive_staff_allocations(payout_rows.get(case_no, ()))
+            if allocations is None:
+                continue
+            case_receipts = receipts[case_no]
+            if isinstance(case_receipts, SubsidyCoverageReceiptConflict):
+                continue
+            facts = pending[case_no]
+            plan = _plan_verified_coverage(
+                case_no, stages[case_no], facts.balances, facts.total, facts.subsidy, facts.customer_cash,
+                government_id, allocations, _coverage_applied_from_receipts(case_no, allocations, case_receipts),
+            )
+            result[case_no] = _pending_coverage_reason(plan)
+        except (LookupError, ValueError) as error:
+            result[case_no] = error
+    return result
+
+
+def _read_pending_coverage_facts(
+    case_no: str, rows: dict[str, dict[str, Any]], allocation_rows: Iterable[dict[str, Any]],
+    receipts: CoverageReceipts, total: int | None, subsidy: int | None,
+    arrangement: CaseArrangement, evidence: ReconciledSubsidyEvidence,
+) -> _PendingCoverageFacts | None:
+    cash_rows: dict[str, list[dict[str, Any]]] = {}
+    relief_rows: dict[str, list[dict[str, Any]]] = {}
+    for row in allocation_rows:
+        group = cash_rows if row["fact_kind"] == "cash" else relief_rows
+        group.setdefault(row["obligation_identity"], []).append(row)
+    try:
+        facts = tuple(_balance_facts(
+            case_no, identity, row,
+            _coverage_cash_amount(case_no, cash_rows.get(identity, ())),
+            _coverage_relief_amount(case_no, relief_rows.get(identity, ())),
+        ) for identity, row in rows.items())
+    except SubsidyCoverageReceiptConflict:
+        return None
+    balances = project_case_obligation_balances(case_no, facts, receipts)
+    if isinstance(balances, BalanceReconciliationNeeded) or not _coverage_balances_match(rows, balances):
+        return None
+    if total is None or subsidy is None or not _coverage_total_matches(rows, total) or arrangement.direct_confirmed:
+        return None
+    customer_cash = _coverage_customer_cash(case_no, evidence, balances)
+    if customer_cash is None:
+        return None
+    return _PendingCoverageFacts(balances, total, subsidy, customer_cash)
+
+
+def _group_coverage_rows(
+    cursor: Any, sql: str, case_nos: tuple[str, ...],
+) -> dict[str, list[dict[str, Any]]]:
+    marks = ",".join("%s" for _ in case_nos)
+    cursor.execute(sql.format(cases=marks), case_nos)
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in cursor.fetchall():
+        grouped.setdefault(row["scope_case_no"], []).append(row)
+    return grouped
 
 
 def attempt_subsidy_coverage(
@@ -413,54 +577,80 @@ def attempt_subsidy_coverage(
     return tuple(applied_receipts)
 
 
+_STAGE_FIELDS = (
+    "o.obligation_identity,o.obligation_type,o.current_event_id,o.amount_due_ntd,"
+    "o.projection_version,o.status,e.after_amount_ntd AS nominal"
+)
+_STAGE_FROM = (
+    " FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id AND e.case_no=o.case_no "
+    "AND e.obligation_identity=o.obligation_identity WHERE "
+)
+_STAGE_PREDICATE = (
+    " AND o.direction='receivable_from_client' "
+    "AND o.obligation_type IN ('deposit','first','second') AND o.status IN ('open','settled') "
+)
+_STAGE_ORDER = "ORDER BY FIELD(o.obligation_type,'deposit','first','second'),o.obligation_identity"
+
+
 def _coverage_stage_rows(cursor: Any, case_no: str, *, lock: bool = True) -> dict[str, dict[str, Any]]:
     cursor.execute(
-        "SELECT o.obligation_identity,o.obligation_type,o.current_event_id,o.amount_due_ntd,"
-        "o.projection_version,o.status,e.after_amount_ntd AS nominal FROM client_obligations o "
-        "JOIN client_obligation_events e ON e.id=o.current_event_id AND e.case_no=o.case_no "
-        "AND e.obligation_identity=o.obligation_identity "
-        "WHERE o.case_no=%s AND o.direction='receivable_from_client' "
-        "AND o.obligation_type IN ('deposit','first','second') AND o.status IN ('open','settled') "
-        "ORDER BY FIELD(o.obligation_type,'deposit','first','second'),o.obligation_identity" + (" FOR UPDATE" if lock else ""),
-        (case_no,),
+        "SELECT " + _STAGE_FIELDS + _STAGE_FROM + "o.case_no=%s" + _STAGE_PREDICATE + _STAGE_ORDER
+        + (" FOR UPDATE" if lock else ""), (case_no,),
     )
     return {row["obligation_identity"]: row for row in cursor.fetchall()}
 
 
+_GOVERNMENT_COVERAGE_FROM = (
+    " FROM government_subsidy_period_members member "
+    "JOIN government_subsidy_period_entries entry ON entry.id=member.receipt_id WHERE "
+)
+_GOVERNMENT_COVERAGE_PREDICATE = (
+    " AND entry.reversal_of_id IS NULL "
+    "AND NOT EXISTS (SELECT 1 FROM government_subsidy_period_entries reversal "
+    "WHERE reversal.reversal_of_id=entry.id) "
+    "AND NOT EXISTS (SELECT 1 FROM government_subsidy_period_operations operation "
+    "JOIN government_subsidy_period_balances balance "
+    "ON balance.balance_identity=operation.balance_identity WHERE balance.root_receipt_id=entry.id) "
+    "ORDER BY entry.id"
+)
+
+
 def _coverage_government_receipt(cursor: Any, case_no: str, subsidy: int, *, lock: bool = True) -> int | None:
     cursor.execute(
-        "SELECT entry.id,member.amount_ntd FROM government_subsidy_period_members member "
-        "JOIN government_subsidy_period_entries entry ON entry.id=member.receipt_id "
-        "WHERE member.case_no=%s AND entry.reversal_of_id IS NULL "
-        "AND NOT EXISTS (SELECT 1 FROM government_subsidy_period_entries reversal "
-        "WHERE reversal.reversal_of_id=entry.id) "
-        "AND NOT EXISTS (SELECT 1 FROM government_subsidy_period_operations operation "
-        "JOIN government_subsidy_period_balances balance "
-        "ON balance.balance_identity=operation.balance_identity WHERE balance.root_receipt_id=entry.id) "
-        "ORDER BY entry.id" + (" FOR UPDATE" if lock else ""),
-        (case_no,),
+        "SELECT entry.id,member.amount_ntd" + _GOVERNMENT_COVERAGE_FROM + "member.case_no=%s"
+        + _GOVERNMENT_COVERAGE_PREDICATE + (" FOR UPDATE" if lock else ""), (case_no,),
     )
-    rows = cursor.fetchall()
+    return _coverage_government_id(cursor.fetchall(), subsidy)
+
+
+def _coverage_government_id(rows: list[dict[str, Any]] | tuple[dict[str, Any], ...], subsidy: int) -> int | None:
     if len(rows) != 1 or int(rows[0]["amount_ntd"]) != subsidy:
         return None
     return int(rows[0]["id"])
 
 
+_STAFF_COVERAGE_FROM = (
+    " FROM staff_payout_obligation_links links "
+    "JOIN staff_obligations obligations ON obligations.obligation_identity=links.obligation_identity "
+    "JOIN staff_payout_events events ON events.id=links.payout_event_id "
+    "AND events.staff_id=obligations.staff_id "
+    "JOIN finance_import_rows bank ON bank.id=events.finance_import_row_id WHERE "
+)
+_STAFF_COVERAGE_PREDICATE = (
+    " AND events.event_type='payout' "
+    "AND bank.format_id='taishin' AND bank.direction='outgoing' "
+    "AND COALESCE(bank.summary,'')<>'人工補登' "
+    "AND NOT EXISTS (SELECT 1 FROM staff_payout_events reopen "
+    "WHERE reopen.reversal_of_event_id=events.id AND reopen.event_type IN ('return','reversal')) "
+    "ORDER BY links.id"
+)
+
+
 def _coverage_staff_allocations(cursor: Any, case_no: str, *, lock: bool = True) -> tuple[tuple[int, int], ...] | None:
     try:
         cursor.execute(
-            "SELECT links.id,links.allocated_amount_ntd FROM staff_payout_obligation_links links "
-            "JOIN staff_obligations obligations ON obligations.obligation_identity=links.obligation_identity "
-            "JOIN staff_payout_events events ON events.id=links.payout_event_id "
-            "AND events.staff_id=obligations.staff_id "
-            "JOIN finance_import_rows bank ON bank.id=events.finance_import_row_id "
-            "WHERE obligations.case_no=%s AND events.event_type='payout' "
-            "AND bank.format_id='taishin' AND bank.direction='outgoing' "
-            "AND COALESCE(bank.summary,'')<>'人工補登' "
-            "AND NOT EXISTS (SELECT 1 FROM staff_payout_events reopen "
-            "WHERE reopen.reversal_of_event_id=events.id AND reopen.event_type IN ('return','reversal')) "
-            "ORDER BY links.id" + (" FOR UPDATE NOWAIT" if lock else ""),
-            (case_no,),
+            "SELECT links.id,links.allocated_amount_ntd" + _STAFF_COVERAGE_FROM + "obligations.case_no=%s"
+            + _STAFF_COVERAGE_PREDICATE + (" FOR UPDATE NOWAIT" if lock else ""), (case_no,),
         )
     except Exception as error:
         if getattr(error, "args", (None,))[0] == 3572:
@@ -468,7 +658,10 @@ def _coverage_staff_allocations(cursor: Any, case_no: str, *, lock: bool = True)
                 "subsidy coverage staff allocation lock contention"
             ) from error
         raise
-    rows = cursor.fetchall()
+    return _positive_staff_allocations(cursor.fetchall())
+
+
+def _positive_staff_allocations(rows: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> tuple[tuple[int, int], ...] | None:
     if not rows or any(int(row["allocated_amount_ntd"]) <= 0 for row in rows):
         return None
     return tuple((int(row["id"]), int(row["allocated_amount_ntd"])) for row in rows)
@@ -478,21 +671,21 @@ def _coverage_applied(
     repository: MySqlClientSubsidyCoverageReceipts, case_no: str,
     staff_allocations: tuple[tuple[int, int], ...], *, lock: bool = True,
 ) -> tuple[AppliedCoverage, ...] | None:
+    return _coverage_applied_from_receipts(case_no, staff_allocations, repository.iter_for_case(case_no, lock=lock))
+
+
+def _coverage_applied_from_receipts(
+    case_no: str, staff_allocations: tuple[tuple[int, int], ...], receipts: Iterable[StoredCoverageReceipt],
+) -> tuple[AppliedCoverage, ...] | None:
     staff_ids = {allocation_id for allocation_id, _ in staff_allocations}
     originals: dict[int, StoredCoverageReceipt] = {}
-    after_key = None
-    while True:
-        page = repository.list_for_case(case_no, after_key=after_key, limit=100, lock=lock)
-        for receipt in page.receipts:
-            payload = receipt.payload
-            if payload.reversal is not None:
-                continue
-            if payload.payout_allocation_id in originals:
-                return None
-            originals[payload.payout_allocation_id] = receipt
-        if page.next_key is None:
-            break
-        after_key = page.next_key
+    for receipt in receipts:
+        payload = receipt.payload
+        if payload.reversal is not None:
+            continue
+        if payload.payout_allocation_id in originals:
+            return None
+        originals[payload.payout_allocation_id] = receipt
     applied: list[AppliedCoverage] = []
     for allocation_id, receipt in originals.items():
         if allocation_id not in staff_ids:
@@ -557,19 +750,61 @@ def _facts(cursor: Any, case_no: str, identity: str, row: dict[str, Any], *, loc
         "WHERE a.obligation_identity=%s" + (" FOR UPDATE" if lock else ""),
         (identity,),
     )
+    cash = _coverage_cash_amount(case_no, cursor.fetchall())
+    cursor.execute("SELECT case_no,amount_ntd FROM client_finance_noncash_events "
+                   "WHERE target_identity=%s" + (" FOR UPDATE" if lock else ""), (identity,))
+    relief = _coverage_relief_amount(case_no, cursor.fetchall())
+    return _balance_facts(case_no, identity, row, cash, relief)
+
+
+def _coverage_cash_amount(case_no: str, rows: Iterable[dict[str, Any]]) -> int:
     cash = 0
-    for item in cursor.fetchall():
+    for item in rows:
         if (item["case_no"] != case_no or item["entry_type"] not in ("receipt", "reversal")
                 or (item["entry_type"] == "reversal"
                     and (item["original_case"], item["original_entry_type"]) != (case_no, "receipt"))):
             _reject("subsidy_coverage_cash_lineage_unverified")
         cash += int(item["amount_ntd"]) * (-1 if item["entry_type"] == "reversal" else 1)
-    cursor.execute("SELECT case_no,amount_ntd FROM client_finance_noncash_events "
-                   "WHERE target_identity=%s" + (" FOR UPDATE" if lock else ""), (identity,))
+    return cash
+
+
+def _coverage_relief_amount(case_no: str, rows: Iterable[dict[str, Any]]) -> int:
     relief = 0
-    for item in cursor.fetchall():
+    for item in rows:
         if item["case_no"] != case_no:
             _reject("subsidy_coverage_relief_lineage_unverified")
         relief += int(item["amount_ntd"])
+    return relief
+
+
+def _balance_facts(case_no: str, identity: str, row: dict[str, Any], cash: int, relief: int) -> ObligationBalanceFacts:
     return ObligationBalanceFacts(case_no, identity, "gross", MoneyNTD(int(row["nominal"])),
                                   MoneyNTD(cash), MoneyNTD(relief))
+
+
+_BATCH_STAGE_SQL = (
+    "SELECT o.case_no AS scope_case_no," + _STAGE_FIELDS + ",EXISTS (SELECT 1 "
+    "FROM historical_client_payment_projections h WHERE h.case_no=o.case_no "
+    "AND h.obligation_identity=o.obligation_identity) AS has_historical_projection"
+    + _STAGE_FROM + "o.case_no IN ({cases})" + _STAGE_PREDICATE + _STAGE_ORDER
+)
+_BATCH_ALLOCATION_SQL = (
+    "WITH coverage_stages AS (SELECT o.case_no,o.obligation_identity FROM client_obligations o "
+    "WHERE o.case_no IN ({cases})" + _STAGE_PREDICATE + ") "
+    "SELECT o.case_no AS scope_case_no,o.obligation_identity,'cash' AS fact_kind,"
+    "l.case_no,l.entry_type,a.amount_ntd,base.case_no AS original_case,base.entry_type AS original_entry_type "
+    "FROM coverage_stages o JOIN client_ledger_obligation_allocations a ON a.obligation_identity=o.obligation_identity "
+    "JOIN client_ledger_entries l ON l.id=a.ledger_entry_id "
+    "LEFT JOIN client_ledger_entries base ON base.id=l.reversal_of_entry_id "
+    "UNION ALL "
+    "SELECT o.case_no,o.obligation_identity,'relief',n.case_no,NULL,n.amount_ntd,NULL,NULL "
+    "FROM coverage_stages o JOIN client_finance_noncash_events n ON n.target_identity=o.obligation_identity"
+)
+_BATCH_GOVERNMENT_COVERAGE_SQL = (
+    "SELECT member.case_no AS scope_case_no,entry.id,member.amount_ntd"
+    + _GOVERNMENT_COVERAGE_FROM + "member.case_no IN ({cases})" + _GOVERNMENT_COVERAGE_PREDICATE
+)
+_BATCH_STAFF_COVERAGE_SQL = (
+    "SELECT obligations.case_no AS scope_case_no,links.id,links.allocated_amount_ntd"
+    + _STAFF_COVERAGE_FROM + "obligations.case_no IN ({cases})" + _STAFF_COVERAGE_PREDICATE
+)

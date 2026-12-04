@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from collections.abc import Mapping, Sequence
 import json
 import re
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 from pymysql.connections import Connection
 from pymysql.cursors import DictCursor
 
@@ -66,14 +67,27 @@ def load_frozen_holiday_case_total(
         "WHERE " + " AND ".join(predicates)
         + " ORDER BY receipt.id DESC LIMIT 1", tuple(parameters),
     )
-    for row in cursor.fetchall():
+    admin_total = _admin_frozen_total(cursor.fetchall(), case_no)
+    if admin_total is not None:
+        return admin_total
+    cursor.execute("SELECT result_snapshot FROM service_date_adjustment_receipts WHERE case_no=%s ORDER BY id DESC", (case_no,))
+    return _date_adjustment_frozen_total(cursor.fetchall(), shortening)
+
+
+def _admin_frozen_total(rows: Sequence[Mapping[str, Any]], case_no: str) -> int | None:
+    for row in rows:
         payload = row["result_snapshot"]
         payload = json.loads(payload) if isinstance(payload, str) else payload
         for result in payload.get("case_results", ()):
             if result["case_no"] == case_no and result.get("case_total_amount") is not None:
                 return int(result["case_total_amount"])
-    cursor.execute("SELECT result_snapshot FROM service_date_adjustment_receipts WHERE case_no=%s ORDER BY id DESC", (case_no,))
-    for row in cursor.fetchall():
+    return None
+
+
+def _date_adjustment_frozen_total(
+    rows: Sequence[Mapping[str, Any]], shortening: ServiceShorteningPricingBasis | None,
+) -> int | None:
+    for row in rows:
         payload = row["result_snapshot"]
         payload = json.loads(payload) if isinstance(payload, str) else payload
         if shortening is not None and payload.get("scheduling_version", -1) <= shortening.scheduling_version:
@@ -81,6 +95,63 @@ def load_frozen_holiday_case_total(
         if payload.get("frozen_case_total_amount") is not None:
             return int(payload["frozen_case_total_amount"])
     return None
+
+
+def load_frozen_holiday_case_totals_batch(
+    connection: Any, cases: Mapping[str, ServiceShorteningPricingBasis | None],
+) -> dict[str, int | LookupError | ValueError | None]:
+    if not cases:
+        return {}
+    case_nos = tuple(cases)
+    marks = ",".join("%s" for _ in case_nos)
+    admin: dict[str, list[Mapping[str, Any]]] = {}
+    adjustments: dict[str, list[Mapping[str, Any]]] = {}
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT result.case_no,receipt.id,receipt.result_snapshot,1 AS is_admin "
+            "FROM admin_command_receipts receipt "
+            "STRAIGHT_JOIN JSON_TABLE(receipt.result_snapshot,'$.case_results[*]' "
+            "COLUMNS(ordinal FOR ORDINALITY,case_no VARCHAR(50) PATH '$.case_no')) result ON TRUE "
+            "WHERE receipt.command_family='scheduling_holiday_maintenance/v2' "
+            f"AND BINARY result.case_no IN ({marks}) "
+            "AND JSON_TYPE(JSON_EXTRACT(receipt.result_snapshot,CONCAT('$.case_results[',result.ordinal-1,'].case_no')))='STRING' "
+            "AND JSON_TYPE(JSON_EXTRACT(receipt.result_snapshot,CONCAT('$.case_results[',result.ordinal-1,"
+            "'].case_total_amount')))<>'NULL' "
+            "UNION ALL SELECT r.case_no,r.id,r.result_snapshot,0 AS is_admin FROM service_date_adjustment_receipts r "
+            f"WHERE r.case_no IN ({marks}) ORDER BY id DESC",
+            (*case_nos, *case_nos),
+        )
+        for row in cursor.fetchall():
+            grouped = admin if row["is_admin"] else adjustments
+            grouped.setdefault(str(row["case_no"]), []).append(row)
+    results: dict[str, int | LookupError | ValueError | None] = {}
+    for case_no, shortening in cases.items():
+        try:
+            admin_rows = admin.get(case_no, ())
+            if shortening is not None:
+                admin_rows = tuple(
+                    row for row in admin_rows
+                    if _shortening_snapshot_matches(row, case_no, shortening.receipt_id)
+                )
+            total = _admin_frozen_total(admin_rows[:1], case_no)
+            results[case_no] = total if total is not None else _date_adjustment_frozen_total(
+                adjustments.get(case_no, ()), shortening,
+            )
+        except (LookupError, ValueError) as error:
+            results[case_no] = error
+    return results
+
+
+def _shortening_snapshot_matches(row: Mapping[str, Any], case_no: str, receipt_id: int) -> bool:
+    payload = row["result_snapshot"]
+    payload = json.loads(payload) if isinstance(payload, str) else payload
+    if not isinstance(payload, Mapping):
+        return False
+    receipts = payload.get("service_shortening_receipts")
+    if not isinstance(receipts, Mapping):
+        return False
+    value = receipts.get(case_no)
+    return type(value) in (int, float) and value == receipt_id
 
 
 def _has_current_service_date_adjustment(cursor: DictCursor, case_no: str) -> bool:
