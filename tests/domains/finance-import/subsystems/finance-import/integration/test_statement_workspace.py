@@ -1228,7 +1228,7 @@ def test_case_query_keeps_original_stage_amounts_and_dates_for_current_item():
 
 def _plan_workspace():
     from domains.finance_import.statement_archive import CaseSubsidyPlan,SubsidyPlanEvent
-    from subsystems.finance_import.accounting_workspace import AccountingWorkspace
+    from subsystems.finance_import.accounting_workspace import AccountingWorkspace, StoredSubsidyPlanCommand
     class PlanState:
         def __init__(self): self.events=[];self.commands={};self.commits=0;self.rollbacks=0
         def begin(self): pass
@@ -1237,8 +1237,10 @@ def _plan_workspace():
         def case_client(self,case): self.lock_arrangement_case(case);return 'Synthetic'
         def subsidy_plan(self,case): return CaseSubsidyPlan(case,len(self.events),tuple(self.events))
         def subsidy_plan_command(self,key): return self.commands.get(key)
-        def append_subsidy_plan(self,case,version,scheme,actor,key):
-            self.commands[key]=(case,version-1,scheme,actor)
+        def append_subsidy_plan(self,case,version,scheme,actor,key,*,preview=None):
+            self.commands[key]=StoredSubsidyPlanCommand(
+                (case,version-1,scheme,actor), preview.manual_adjustment_reminder if preview else None,
+            )
             self.events.append(SubsidyPlanEvent(version,scheme,actor,'2026-11-05T00:00:00+00:00'))
         def commit(self): self.commits+=1
         def rollback(self): self.rollbacks+=1
@@ -1938,7 +1940,7 @@ def test_unset_subsidy_scheme_does_not_infer_from_receipts_and_frozen_plan_retur
         def subsidy_plan(self, case_no, **_kwargs):
             return CaseSubsidyPlan(case_no, len(saved_plans), tuple(saved_plans))
         def subsidy_plan_command(self, _key): return None
-        def append_subsidy_plan(self, _case_no, version, scheme, actor, _key):
+        def append_subsidy_plan(self, _case_no, version, scheme, actor, _key, *, preview=None):
             from domains.finance_import.statement_archive import SubsidyPlanEvent
             saved_plans.append(SubsidyPlanEvent(version, scheme, actor, "2026-10-07T00:00:00Z"))
 

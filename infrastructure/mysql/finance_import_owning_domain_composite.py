@@ -11,6 +11,8 @@ import hashlib
 import json
 from typing import Any, overload
 
+from pymysql.err import OperationalError
+
 from domains.client_finance.reconciliation import (
     PaymentStage,
     ReconciliationStatus,

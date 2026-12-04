@@ -72,6 +72,7 @@ class OrderTermsPreviewView(BaseModel):
     requires_formal_apply: bool
     historical_accounting_pending: list[str] = Field(default_factory=list)
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    accounting_freeze_reminder: str | None = None
 
 
 class OrderTermsReceiptView(BaseModel):
@@ -90,6 +91,7 @@ class OrderTermsReceiptView(BaseModel):
     official_service_day_count: int = Field(ge=0)
     official_service_hours: float = Field(ge=0, multiple_of=0.5)
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    accounting_freeze_reminder: str | None = None
 
 
 class OrderTermsTypedErrorView(BaseModel):

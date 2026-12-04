@@ -202,9 +202,18 @@ def test_unsafe_or_stale_split_cannot_partially_save(connection,kind):
                 q.execute("INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,event_type,before_amount_ntd,after_amount_ntd,after_due_date,source_event_identity,expected_account_version,idempotency_key,actor,reason) VALUES(%s,%s,%s,'receivable_from_client','established',0,10000,'2026-10-15',%s,0,%s,'synthetic','conflict fixture')",(identity,data['case'],stage,identity,identity))
                 event=q.lastrowid
                 q.execute("INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,amount_due_ntd,due_date,status,current_event_id,projection_version) VALUES(%s,%s,%s,'receivable_from_client',10000,'2026-10-15','open',%s,0)",(identity,data['case'],stage,event))
-                q.execute("INSERT INTO client_ledger_entries(case_no,entry_type,amount_ntd,transaction_date,idempotency_key,actor,reason) VALUES(%s,'receipt',10000,'2026-10-01',%s,'synthetic','overpaid fixture')",(data['case'],uuid4().hex))
+                q.execute(
+                    "INSERT INTO client_ledger_entries(case_no,entry_type,amount_ntd,occurred_on,"
+                    "reconciliation_reference,idempotency_key,actor,reason) "
+                    "VALUES(%s,'receipt',10000,'2026-10-01',%s,%s,'synthetic','overpaid fixture')",
+                    (data['case'], identity, uuid4().hex),
+                )
                 ledger_id=q.lastrowid
-                q.execute("INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,amount_ntd) VALUES(%s,%s,10000)",(ledger_id,identity))
+                q.execute(
+                    "INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,"
+                    "amount_ntd,allocation_ordinal) VALUES(%s,%s,10000,1)",
+                    (ledger_id, identity),
+                )
         c.commit()
     if kind=='refund_conflict':
         with c.cursor() as q:
@@ -217,7 +226,10 @@ def test_unsafe_or_stale_split_cannot_partially_save(connection,kind):
     application=build_staff_payout_application(c); selection=selected(data,row)
     before=counts(c,data)
     if kind in {'other_plan','missing_subsidy','wrong_bank','customer_amount_conflict','refund_conflict'}:
-        with pytest.raises(StaffPayoutReconciliationError): application.preview(selection,CorrelationId('blocked'))
+        with pytest.raises(StaffPayoutReconciliationError) as failure:
+            application.preview(selection, CorrelationId('blocked'))
+        if kind == 'customer_amount_conflict':
+            assert failure.value.error.code == 'staff_subsidy_split_amount_conflict'
     else:
         checked=application.preview(selection,CorrelationId('stale'))
         if kind=='subsidy_changed':

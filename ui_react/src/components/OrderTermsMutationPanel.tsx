@@ -868,10 +868,11 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
             <p>每日時數：{preview.before.service_hours_per_day} 小時 → {preview.after.service_hours_per_day} 小時</p>
           )}
           <p>時段：{preview.before.service_time.start_time}～{preview.before.service_time.end_time} → {preview.after.service_time.start_time}～{preview.after.service_time.end_time}</p>
+          {preview.accounting_freeze_reminder && <p role="status">{preview.accounting_freeze_reminder}</p>}
           {startedServiceUnlocked && <div>
             <p>全案約定時數：{preview.before.service_days * preview.before.service_hours_per_day} → {preview.after.service_days * preview.after.service_hours_per_day} 小時</p>
             <p>確認後，新條件將套用到已服務及後續日期的有效資料。請核對既有排班、統計及帳務影響。</p>
-            {preview.after.service_days < preview.before.service_days && <p>若縮短服務後有已入帳款項須退還，儲存後可在案件帳務查看待退款。</p>}
+            {!preview.accounting_freeze_reminder && preview.after.service_days < preview.before.service_days && <p>若縮短服務後有已入帳款項須退還，儲存後可在案件帳務查看待退款。</p>}
             {!outcomeUnknown && <button type="button" disabled={savingLocked || !startedChangeReady} onClick={() => void applyTerms()}>確認並儲存</button>}
           </div>}
 
@@ -885,6 +886,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
       {ordinaryApplied && readback && (
         <p role="status">服務條件已儲存並重新讀取確認；合約服務 {readback.terms.service_days} 日。</p>
       )}
+      {receipt?.accounting_freeze_reminder && <p role="status">{receipt.accounting_freeze_reminder}</p>}
       {historicalTermsCorrection && <HistoricalAccountingPending pending={currentQuery.historical_accounting_pending ?? []} />}
       {receipt && !readback && (
         <div><p role="status">服務條件已送出，尚未確認儲存結果。</p>

@@ -245,7 +245,10 @@ def test_service_attribution_correction_changes_only_the_proven_day(http, comple
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from api.routes.official_service_date_correction import router
-    from api.routes.staff_payout import router as staff_payout_router
+    from infrastructure.mysql.historical_staff_payables_completion_read_adapter import (
+        MySqlStaffPayablesCompletionReadAdapter,
+    )
+    from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
 
     case, staff, assignment = setup(http)
     original = schedule(case)
@@ -257,6 +260,13 @@ def test_service_attribution_correction_changes_only_the_proven_day(http, comple
     )
     original_links = rows(payout_query, (case,))
     assert original_links
+    installment_query = (
+        "SELECT installments.* FROM staff_obligation_installments installments "
+        "JOIN staff_obligations o ON o.obligation_identity=installments.obligation_identity "
+        "WHERE o.case_no=%s ORDER BY installments.obligation_identity,installments.funding_kind"
+    )
+    original_installments = rows(installment_query, (case,))
+    original_money = money(case)
     if completed:
         write("UPDATE orders SET status='訂單完成' WHERE case_no=%s", (case,))
         write("UPDATE case_staff_assignments SET status='completed' WHERE id=%s", (assignment,))
@@ -265,31 +275,33 @@ def test_service_attribution_correction_changes_only_the_proven_day(http, comple
               "service_dates": [selected.isoformat()], "evidence": "Synthetic attendance confirmation"}
     app = FastAPI()
     app.include_router(router)
-    app.include_router(staff_payout_router)
     app.dependency_overrides.update(http.app.dependency_overrides)
     path = f"/api/v1/orders/{case}/service-attribution"
     headers = {"Idempotency-Key": case + ":attribution", "X-Correlation-ID": case}
     with TestClient(app) as client:
         preview = checked(client.post(path + "/preview", json=change))
         assert schedule(case) == original
+        assert money(case) == original_money
+        assert preview["accounting_freeze_reminder"] == ACCOUNTING_FREEZE_REMINDER
+        assert preview["funding_review_pending"] is False
         command = {**change, "expected_order_version": preview["order_version"],
                    "expected_scheduling_version": preview["scheduling_version"],
                    "preview_fingerprint": preview["preview_fingerprint"],
                    "reason": "Correct reported caregiver"}
         receipt = checked(client.post(path + "/apply", json=command, headers=headers))
+        assert receipt["accounting_freeze_reminder"] == ACCOUNTING_FREEZE_REMINDER
+        assert receipt["funding_review_pending"] is False
         assert checked(client.post(path + "/apply", json=command, headers=headers)) == receipt
     assert schedule(case) == [
         {**row, "staff_id": staff[1][0]} if row["work_date"] == selected else row
         for row in original
     ]
+    assert money(case) == original_money
+    assert rows(installment_query, (case,)) == original_installments
     assert rows(payout_query, (case,)) == original_links
-    recoveries = rows(
-        "SELECT recovery_identity,remaining_amount_ntd FROM staff_overpayment_recoveries WHERE staff_id=%s",
-        (staff[0][0],),
-    )
-    assert len(recoveries) == 1 and recoveries[0]["remaining_amount_ntd"] == 2400
-    from infrastructure.mysql.historical_staff_payables_completion_read_adapter import (
-        MySqlStaffPayablesCompletionReadAdapter,
+    assert not rows(
+        "SELECT recovery_identity FROM staff_overpayment_recoveries WHERE staff_id IN (%s,%s)",
+        (staff[0][0], staff[1][0]),
     )
     connection = mysql_adapter.get_connection()
     try:
@@ -297,42 +309,8 @@ def test_service_attribution_correction_changes_only_the_proven_day(http, comple
     finally:
         connection.close()
     assert settlement is not None and settlement.readback_available, settlement
-    assert settlement.open_obligation_count == 1
-    assert settlement.open_payroll_recovery_count == 1
-    if completed:
-        account = base["h"]["staff_account"](staff[0][0])
-        incoming = write(
-            "INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,direction,credit,debit,"
-            "currency,counterparty_account,resolved_counterparty_account,bank_references,warnings,raw_payload,classification_type) "
-            "VALUES(%s,'legacy',%s,'incoming',2400,0,'TWD',%s,%s,'{}','[]','{}','staff_payout_return')",
-            (uuid4().hex + uuid4().hex, TODAY, account, account),
-        )
-        selection = {
-            "recovery_identity": recoveries[0]["recovery_identity"],
-            "finance_import_row_id": incoming,
-            "evidence_reference": "Synthetic repayment evidence",
-        }
-        recovery_path = "/api/v1/staff-payables/overpayment-recoveries"
-        with TestClient(app) as client:
-            for action in ("matching", "matched"):
-                preview = checked(client.post(f"{recovery_path}/{action}/preview", json=selection))
-                receipt = checked(client.post(f"{recovery_path}/{action}/apply", json={
-                    **selection, "expected_recovery_version": preview["recovery_version"],
-                    "expected_staff_payables_version": preview["staff_payables_version"],
-                    "preview_fingerprint": preview["preview_fingerprint"], "reason": "Synthetic repayment",
-                }, headers={"Idempotency-Key": f"{case}:{action}", "X-Correlation-ID": case}))
-                if action == "matching":
-                    selection.update(matching_identity=receipt["matching_identity"],
-                                     matching_version=receipt["matching_version"])
-        connection = mysql_adapter.get_connection()
-        try:
-            cleared = MySqlStaffPayablesCompletionReadAdapter(connection).load_completion_readback(case)
-        finally:
-            connection.close()
-        assert cleared is not None and cleared.readback_available, cleared
-        assert cleared.open_payroll_recovery_count == 0
-        assert cleared.open_obligation_count == 1
-        assert rows(payout_query, (case,)) == original_links
+    assert settlement.open_obligation_count == 0
+    assert settlement.open_payroll_recovery_count == 0
 
 
 def test_handover_transaction_failure_rolls_back_all_owner_changes_and_can_replay(http,monkeypatch):

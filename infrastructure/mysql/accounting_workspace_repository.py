@@ -2,12 +2,18 @@
 import json
 from dataclasses import asdict
 from datetime import datetime, timezone
+from hashlib import sha256
 from pymysql.err import IntegrityError
 from domains.finance_import.statement_archive import ArrangementEvent, CaseArrangement, SubsidyPlanEvent, CaseSubsidyPlan, ReconciledSubsidyEvidence
 
-from subsystems.finance_import.accounting_workspace import CaseBankMemo, HistoricalAccountingMarker, HistoricalAccountingAmount, AccountingConflict
+from infrastructure.mysql.admin_command_repository import AdminCommandRepository
+from shared_kernel.fingerprints import fingerprint_payload
+from subsystems.finance_import.accounting_workspace import CaseBankMemo, HistoricalAccountingMarker, HistoricalAccountingAmount, AccountingConflict, StoredSubsidyPlanCommand, SubsidyPlanPreview
 from domains.finance_import.cancellation_code import extract_sinopac_memo_case_suffix
 from subsystems.client_finance.virtual_account_resolution import resolve_case_virtual_account, resolve_client_virtual_account_suffix
+
+
+_SUBSIDY_PLAN_RECEIPT_FAMILY = "finance_subsidy_plan/v1"
 
 
 def build_accounting_workspace(connection, *, include_staff_availability: bool = True):
@@ -215,13 +221,21 @@ class MySqlAccountingWorkspaceState:
         with self.connection.cursor() as cursor:
             cursor.execute("SELECT case_no,version,scheme,actor FROM finance_case_subsidy_plan_events WHERE operation_key=%s", (key,))
             row = cursor.fetchone()
-        return None if row is None else (row["case_no"], int(row["version"])-1, row["scheme"], row["actor"])
+        if row is None:
+            return None
+        receipt = AdminCommandRepository(self.connection).load_receipt(
+            _SUBSIDY_PLAN_RECEIPT_FAMILY, sha256(key.encode()).hexdigest(),
+        )
+        reminder = json.loads(receipt["result_snapshot"])["manual_adjustment_reminder"] if receipt else None
+        return StoredSubsidyPlanCommand(
+            (row["case_no"], int(row["version"]) - 1, row["scheme"], row["actor"]), reminder,
+        )
 
-    def append_subsidy_plan(self, case_no, version, scheme, actor, key, *, bank_row_id=None, receipt_id=None):
+    def append_subsidy_plan(self, case_no, version, scheme, actor, key, *, bank_row_id=None, receipt_id=None,
+                            preview: SubsidyPlanPreview | None = None):
         if key.startswith(("bank-subsidy:", "receipt-subsidy:")):
             raise ValueError("reserved_subsidy_confirmation_key")
         if bank_row_id is not None or receipt_id is not None:
-            from hashlib import sha256
             source_id = bank_row_id if bank_row_id is not None else receipt_id
             if type(source_id) is not int or source_id <= 0:
                 raise ValueError("subsidy_confirmation_source_invalid")
@@ -230,6 +244,15 @@ class MySqlAccountingWorkspaceState:
         try:
             with self.connection.cursor() as cursor:
                 cursor.execute("INSERT INTO finance_case_subsidy_plan_events(case_no,version,scheme,actor,operation_key) VALUES (%s,%s,%s,%s,%s)", (case_no,version,scheme,actor,key))
+            if preview is not None and preview.manual_adjustment_reminder is not None:
+                request_fingerprint = fingerprint_payload({
+                    "case_no": case_no, "expected_version": version - 1, "scheme": scheme, "actor": actor,
+                })
+                AdminCommandRepository(self.connection).save_receipt(
+                    _SUBSIDY_PLAN_RECEIPT_FAMILY, sha256(key.encode()).hexdigest(),
+                    request_fingerprint.value, preview.fingerprint.value, actor, "Confirm subsidy plan",
+                    {"manual_adjustment_reminder": preview.manual_adjustment_reminder},
+                )
         except IntegrityError as error:
             if error.args[0] == 1062:
                 raise AccountingConflict("subsidy_plan_version_changed") from None

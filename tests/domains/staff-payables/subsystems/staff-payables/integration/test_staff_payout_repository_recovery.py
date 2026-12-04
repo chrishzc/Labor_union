@@ -126,17 +126,23 @@ def test_staff_payout_source_reason_is_specific_for_preview_and_fresh_apply(lock
 ])
 def test_full_subsidy_payout_requires_confirmed_split(monkeypatch, lock, scheme, reason):
     from decimal import Decimal
-    from types import SimpleNamespace
     from infrastructure.mysql import client_payments_query_repository
     from subsystems.client_finance.case_accounting_query import ClientCaseFunding, ClientCasePaymentTerms
+
+    class Cursor(_Cursor):
+        def fetchall(self):
+            return ()
 
     terms = ClientCasePaymentTerms(ClientCaseFunding("CASE", "原住民", Decimal(80), Decimal(80), 28000))
     monkeypatch.setattr(client_payments_query_repository, "query_case_payment_terms", lambda *args: terms)
     repository = MySqlStaffPayoutRepository(object())
-    selection = SimpleNamespace(event_type=StaffPayoutEventType.PAYOUT)
+    selection = StaffPayoutSelection(StaffPayoutEventType.PAYOUT, ("33",), ("obligation:1",))
+    bank_rows = ({"id": 33, "format_id": "sinopac", "transaction_date": date(2026, 11, 8),
+                  "currency": "TWD", "debit": 10000},)
+    obligation_rows = ({"obligation_identity": "obligation:1", "staff_id": 7, "amount_due_ntd": 28000,
+                        "case_no": "CASE", "subsidy_plan_scheme": scheme},)
     with pytest.raises(ValueError, match=reason):
-        repository._assemble_facts(object(), selection, 7, 0, (),
-                                   ({"case_no": "CASE", "subsidy_plan_scheme": scheme},), lock)
+        repository._assemble_facts(Cursor(), selection, 7, 0, bank_rows, obligation_rows, lock)
 
 
 @pytest.mark.parametrize('paid,client_remaining,subsidy_remaining', [

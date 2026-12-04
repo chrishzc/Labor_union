@@ -459,21 +459,22 @@ def test_shared_name_with_suffix_cannot_manually_reconcile_another_month(connect
 @pytest.mark.parametrize('other_status', ['different_month', 'same_month', 'in_service', 'paid', 'rematch'])
 def test_staff_subsidy_case_match_with_multiple_assignments(connection, tmp_path, other_status):
     from dataclasses import replace
-    from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
-    from subsystems.finance_import.import_workflow import FinanceImportApplyRequest, PendingReconciliationRequest
-    from subsystems.client_finance.virtual_account_resolution import build_client_virtual_account
 
-    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+    from infrastructure.mysql.accounting_workspace_repository import (
+        MySqlAccountingWorkspaceState, build_accounting_workspace,
+    )
+    from subsystems.client_finance.virtual_account_resolution import build_client_virtual_account
+    from subsystems.finance_import.import_workflow import FinanceImportApplyRequest, PendingReconciliationRequest
+    from subsystems.finance_import.query import FinanceImportQueryService
 
     case, name, _ = seed(connection, False, 'split', paid=False)
     with connection.cursor() as cursor:
         cursor.execute('SELECT staff_id FROM orders WHERE case_no=%s', (case,))
         staff = cursor.fetchone()['staff_id']
-    same_month = other_status == 'same_month'
     other, _, _ = seed(connection, True, 'split', staff=staff, completed=other_status != 'in_service',
                        actual_end=date(2026, 10 if other_status in {'different_month', 'rematch'} else 9, 20), subsidy=8000, paid=False)
-    before = build_accounting_workspace(connection).query(case)
-    other_before = build_accounting_workspace(connection).query(other)
+    workspace = build_accounting_workspace(connection)
+    before = workspace.query(case)
     assert before.scheme == 'unknown'
     assert before.subsidy_ntd == 12000 and not before.subsidy_payments
     _save_manual_plan(connection, case, 'split', event_only=True)
@@ -486,46 +487,56 @@ def test_staff_subsidy_case_match_with_multiple_assignments(connection, tmp_path
         paid_plan = app.preview_batch(paid_batch, correlation)
         assert app.apply_batch(FinanceImportApplyRequest(paid_batch, ExpectedVersion(paid_plan.batch_version),
             paid_plan.fingerprint, IdempotencyKey('paid-staff:' + uuid4().hex), ActorContext('synthetic'), '', correlation)).reconciled_count == 1
+    other_before = workspace.query(other)
     batch = bank_source(connection, tmp_path, case, name, 'split',
                         memo_override=name + ' 　GB,轉入' + '0' * 15 + '3')
     plan = app.preview_batch(batch, correlation)
-    row = plan.rows[0]
-    from subsystems.finance_import.query import FinanceImportQueryService
-    bank_row, = FinanceImportQueryService(connection).bank_transactions(
+    row, = plan.rows
+    row_id = int(row.row_identity.rsplit(':', 1)[-1])
+    bank_query = FinanceImportQueryService(connection)
+    bank_filters = dict(
         bank='taishin', direction='outgoing', status='pending', start=None, end=None,
-        search='', limit=1, before_row_id=None, row_id=int(row.row_identity.rsplit(':', 1)[-1]),
-    )['items']
-    assert bank_row['staff_subsidy_batch_identity'] == batch
-    assert {item.case_no for item in row.staff_subsidy_cases} == ({case, other} if same_month else {case})
-    selections = ()
-    if same_month:
-        assert row.pending_reason == 'staff_subsidy_multiple_same_month_cases'
-        assert not plan.dispatchable_rows
-        assert {item.payable_amount_ntd for item in row.staff_subsidy_cases} == {8000, 12000}
+        search='', limit=1, before_row_id=None, row_id=row_id,
+    )
+    bank_row, = bank_query.bank_transactions(**bank_filters)['items']
+    assert bank_row['classification_type'] == 'non_business_review'
+    assert bank_row['review_reason'] == 'bank_case_requires_manual_pairing'
+    assert bank_row['staff_subsidy_batch_identity'] is None
+    assert {
+        (item['case_no'], item['purpose'], item['person_id']) for item in bank_row['pairing_candidates']
+    } == {(case, 'staff_salary', staff), (other, 'staff_salary', staff)}
+    assert not plan.dispatchable_rows
+    actor = ActorContext('synthetic')
+    if other_status == 'same_month':
+        assert app.workflow.pair_unreconciled_bank_row(row_id, 'invalid-case', 'staff_salary', staff, actor) == 'conflict'
         app.reconcile_pending(PendingReconciliationRequest(IdempotencyKey('rematch-staff:' + uuid4().hex),
-            ActorContext('synthetic'), correlation))
-        assert app.preview_batch(batch, correlation).rows[0].pending_reason == 'staff_subsidy_multiple_same_month_cases'
-        invalid = app.preview_batch(batch, correlation, ((row.row_identity, 'invalid-case'),))
-        assert invalid.rows[0].pending_reason == 'staff_subsidy_case_selection_invalid'
-        selections = ((row.row_identity, case),)
-        plan = app.preview_batch(batch, correlation, selections)
+            actor, correlation))
+        assert not app.preview_batch(batch, correlation).dispatchable_rows
+
+    assert app.workflow.pair_unreconciled_bank_row(row_id, case, 'staff_salary', staff, actor) == 'paired'
+    paired_row, = bank_query.bank_transactions(**bank_filters)['items']
+    assert paired_row['staff_subsidy_batch_identity'] == batch
+    plan = app.preview_batch(batch, correlation)
     assert len(plan.dispatchable_rows) == 1, [item.pending_reason for item in plan.rows]
-    assert plan.dispatchable_rows[0].subsidy_preflight.case_no == case
+    preflight = plan.dispatchable_rows[0].subsidy_preflight
+    assert preflight is not None
+    assert (preflight.case_no, preflight.payable_amount_ntd) == (case, 12000)
     if other_status == 'rematch':
         receipt = app.reconcile_pending(PendingReconciliationRequest(IdempotencyKey('unique-staff-rematch:' + uuid4().hex),
-            ActorContext('synthetic'), correlation))
+            actor, correlation))
         assert receipt.reconciled_count >= 1
-        assert app.preview_batch(batch, correlation).rows[0].disposition.value == 'existing'
     else:
         receipt = app.apply_batch(FinanceImportApplyRequest(
             batch, ExpectedVersion(plan.batch_version), plan.fingerprint,
-            IdempotencyKey('apply:' + uuid4().hex), ActorContext('synthetic'), '', correlation, selections,
+            IdempotencyKey('apply:' + uuid4().hex), actor, '', correlation,
         ))
         assert receipt.reconciled_count == 1
+    assert app.preview_batch(batch, correlation).rows[0].disposition.value == 'existing'
     state = MySqlAccountingWorkspaceState(connection)
     assert state.subsidy_plan(case).selected_scheme == 'split'
-    other_after = build_accounting_workspace(connection).query(other)
+    other_after = workspace.query(other)
     assert other_after.subsidy_plan == other_before.subsidy_plan
+    assert other_after.subsidy_payments == other_before.subsidy_payments
     assert tuple(replace(item, version='') for item in other_after.staff_items) == tuple(
         replace(item, version='') for item in other_before.staff_items)
 
