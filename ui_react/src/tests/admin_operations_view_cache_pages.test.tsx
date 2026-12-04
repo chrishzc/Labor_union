@@ -134,26 +134,32 @@ describe('AdminOperationsViewProvider cache & SWR behavior', () => {
         category_id: 'payments',
         category_label: '款項與群組',
         group: 'reminder',
-        count: 1,
-        unavailable: false,
       },
     ]);
     const listSpy = vi.spyOn(notificationTasksClient, 'list').mockResolvedValue({
-      source: 'deposit',
       items: [
         {
           id: 'dep-1',
           source: 'deposit',
+          group: 'reminder',
           title: '待繳訂金通知',
           summary: 'CASE-NOTIF-001',
           case_no: 'CASE-NOTIF-001',
+          person: '測試客戶',
+          reason: '待繳訂金',
           time: '2026-12-03T10:00:00+08:00',
           tag: '待通知',
           reference_id: null,
+          recipient: null,
+          message: null,
           unavailable_reason: null,
+          expected_version: null,
+          delivery_status: null,
+          payment: null,
+          log: null,
         },
       ],
-      total_count: 1,
+      total: 1,
       next_cursor: null,
     });
 

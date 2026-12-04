@@ -1247,7 +1247,7 @@ def _confirm_matrix_split_scheme(case):
 @pytest.mark.parametrize(
     "days,bank_amount,confirmed_split,service_due,refund_due,expected_scheme",
     [(15, 50000, False, 36000, 0, 'unknown'), (15, 24000, False, 36000, 0, 'split'),
-     (6, 12000, True, 2400, 9600, 'split')],
+     (6, 12000, True, 7200, 4800, 'split')],
     ids=['unconfirmed-surplus', 'receipt-confirms-split', 'formal-split-before-receipt'],
 )
 def test_terminal_sinopac_receipt_uses_formally_shortened_service_without_cancellation(
@@ -1275,7 +1275,7 @@ def test_terminal_sinopac_receipt_uses_formally_shortened_service_without_cancel
     assert not rows('SELECT id FROM order_cancellation_apply_receipts WHERE case_no=%s', (case,))
     before_scheme = 'split' if confirmed_split else 'unknown'
     assert (int(before_accounting['case_total_ntd']), int(before_accounting['subsidy_ntd']), before_accounting['scheme']) == (
-        days * 8 * 300, 12000, before_scheme,
+        days * 8 * 300, min(40, days * 4) * 300, before_scheme,
     )
     url = '/api/v1/finance-import/corrections'
     selection = {'row_identity': f'finance-import-row:{bid}', 'classification_type': 'client_receipt',

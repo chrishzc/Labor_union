@@ -223,8 +223,6 @@ it.each([
  ['零餘額但未結清',false,0,'待退 NT$ 0','結清狀態待核對'],
 ] as const)('政府直退確認後依正式退款餘額顯示（%s）',async(_scenario,settled,remaining,refundState,summary)=>{
  const data=facts();
- const confirmed={case_no:caseNo,version:1,events:[{version:1,action:'confirm_direct' as const,
-  actor:'synthetic',created_at:'2026-11-09T00:00:00Z',reason:'合成證據已查核'}]};
  const refund={identity:'refund',direction:'payable' as const,label:'一般退款',party:'合成客戶',
   expected_ntd:800,actual_ntd:0,remaining_ntd:800,settled:false,has_payment:false,version:'1',due_date:null,obligation_type:'refund'};
  vi.mocked(financeAccountingClient.query).mockResolvedValueOnce({...data,scheme:'unknown',can_confirm_direct:true,

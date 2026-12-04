@@ -96,20 +96,20 @@ describe('Finance query request lifecycle', () => {
     expect(screen.queryByText('歷史收付款與既有查證工具')).not.toBeInTheDocument();
   });
 
-  it('cancels the discarded initial generation under StrictMode', async () => {
-    const discarded = deferred<FinanceCaseListPage>();
-    vi.mocked(financeAccountingClient.queryCaseList).mockReturnValueOnce(discarded.promise);
+  it('does not start the discarded StrictMode generation', async () => {
+    const pending = deferred<FinanceCaseListPage>();
+    vi.mocked(financeAccountingClient.queryCaseList).mockReturnValueOnce(pending.promise);
     window.history.replaceState(null, '', '#finance');
     render(<StrictMode><FinancePage /></StrictMode>);
-    expect(await screen.findByText('目前沒有符合條件的進行中案件。')).toBeVisible();
+    expect(await screen.findByText('正在讀取進行中案件與正式帳務…')).toBeVisible();
     const signals = vi.mocked(financeAccountingClient.queryCaseList).mock.calls.map(([, signal]) => signal);
-    expect(signals).toHaveLength(2);
-    expect(signals.map(signal => signal?.aborted)).toEqual([true, false]);
-    await act(async () => { discarded.resolve({
-      items: ORDER_PAGE.items.map(order => ({ order, accounting: null, accounting_read_failed: false, client_line_bound: false, client_line_name: null })),
-      total_count: 1, unknown_timeline_count: 1, unresolved_accounting_count: 0, next_cursor: null,
+    expect(signals).toHaveLength(1);
+    expect(signals.map(signal => signal?.aborted)).toEqual([false]);
+    await act(async () => { pending.resolve({
+      items: [], total_count: 0, unknown_timeline_count: 0, unresolved_accounting_count: 0, next_cursor: null,
     }); });
-    expect(screen.getByText('目前沒有符合條件的進行中案件。')).toBeVisible();
+    expect(await screen.findByText('目前沒有符合條件的進行中案件。')).toBeVisible();
+    expect(financeAccountingClient.queryCaseList).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(/案暫時無法確認進度/)).not.toBeInTheDocument();
     expect(screen.queryByText(/搜尋結果尚未完整/)).not.toBeInTheDocument();
     expect(financeAccountingClient.query).not.toHaveBeenCalled();

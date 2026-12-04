@@ -81,6 +81,68 @@ it('帶入同案及月嫂，同步後重新查核清冊', async () => {
   expect(readback).toHaveBeenCalledWith('CASE-OLD-1');
 });
 
+it('歷史完工案沒有舊應付明細時，可從案件查核補建首筆未付應付', async () => {
+  vi.spyOn(accountsPayableQueryClient, 'lookupHistorical').mockResolvedValue([pending]);
+  const post = vi.spyOn(transport, 'post').mockResolvedValue({ success: true });
+  const reload = vi.fn();
+
+  function CaseDrawer() {
+    const [selected, setSelected] = useState<HistoricalPayableAuditItem>();
+    return <>
+      <HistoricalPayableLookup caseNo={pending.case_no} month="2026-10" revision={0} onCase={setSelected} />
+      {selected && <HistoricalPayableEditor item={selected} onSaved={reload} />}
+    </>;
+  }
+
+  render(<CaseDrawer />);
+  fireEvent.click(screen.getByText('查未列入原因'));
+  fireEvent.click(screen.getByRole('button', { name: '查核歷史月嫂款' }));
+  fireEvent.click(await screen.findByRole('button', { name: '處理這筆款項' }));
+  fireEvent.click(screen.getByText('補建未付應付', { selector: 'summary' }));
+  const editor = within(screen.getByRole('region', { name: '補建未付應付' }));
+  const save = editor.getByRole('button', { name: '補建未付應付' });
+  expect(editor.getByLabelText('應付薪資金額')).toHaveValue(null);
+  fireEvent.change(editor.getByLabelText('應付薪資金額'), { target: { value: '14400' } });
+  fireEvent.change(editor.getByLabelText('原帳務依據'), { target: { value: '原始薪資核算表' } });
+  const confirmed = editor.getByRole('checkbox', { name: /確認這筆款項全額未付/ });
+  fireEvent.click(confirmed);
+  expect(save).toBeDisabled();
+  fireEvent.change(editor.getByLabelText('預計付款日'), { target: { value: '2026-11-15' } });
+  expect(save).toBeDisabled();
+  expect(post).not.toHaveBeenCalled();
+
+  fireEvent.click(confirmed);
+  fireEvent.click(save);
+  expect(await editor.findByRole('status')).toHaveTextContent('已補建未付應付');
+  expect(post).toHaveBeenCalledExactlyOnceWith(
+    '/api/v1/orders/CASE-OLD-1/payroll/historical-unpaid-payable',
+    { staff_id: 42, obligation_identity: null, expected_event_id: null, amount_ntd: 14400,
+      due_date: '2026-11-15', evidence: '原始薪資核算表', confirmed_unpaid: true, key: expect.any(String) },
+    expect.any(Object),
+  );
+  expect(reload).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  { label: '查不到所屬月嫂', item: { ...pending, staff_id: null } },
+  { label: '已有舊付款證據', item: { ...pending, source: 'historical_projection', disposition: 'paid_or_settled' } },
+  { label: '已有正式應付但還沒有日期', item: { ...pending, source: 'formal_obligation', obligation_identity: 'original-42' } },
+] satisfies { label: string; item: HistoricalPayableAuditItem }[])('$label 不提供補建入口', ({ item }) => {
+  render(<HistoricalPayableEditor item={item} onSaved={vi.fn()} />);
+  expect(screen.queryByText('補建未付應付', { selector: 'summary' })).not.toBeInTheDocument();
+});
+
+it('尚無應付但後端已判案件有收付歷史時只提供唯讀查核', () => {
+  const reason = '本案已有核銷、付款或結清紀錄，只能查核，不可補建未付應付。';
+  render(<HistoricalPayableEditor item={{
+    ...pending, source: 'order_facts', disposition: 'paid_or_settled', reason,
+    obligation_identity: null, current_event_id: null, amount_due_ntd: null, balance_ntd: null,
+  }} onSaved={vi.fn()} />);
+  expect(screen.getByText(reason)).toBeInTheDocument();
+  expect(screen.queryByText('補建未付應付', { selector: 'summary' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /同步月嫂應付|更正應付/ })).not.toBeInTheDocument();
+});
+
 it('已結清款項只顯示查核原因', () => {
   render(<HistoricalPayableEditor item={{
     ...pending, disposition: 'paid_or_settled', obligation_identity: 'original-42',
