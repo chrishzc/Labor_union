@@ -1,6 +1,9 @@
+import json
 import os
 import re
+from argparse import Namespace
 from datetime import date
+from uuid import uuid4
 
 import pymysql
 import pytest
@@ -281,6 +284,210 @@ def test_historical_marker_excludes_client_and_subsidy_refunds_from_export():
             cursor.execute("INSERT INTO finance_case_accounting_markers(case_no,reason,actor) VALUES ('CASE-MARKED','歷史案件查無銀行銷帳佐證，人工確認結案','admin_user_id:1')")
         refunds = MySqlClientRefundExportSource(connection).load(date(2026, 10, 15))
         assert {item.obligation_identity for item in refunds} == {'open-refund', 'open-subsidy'}
+    finally:
+        connection.close()
+        _drop_database()
+
+
+def _bootstrap_formal_schema():
+    from scripts.bootstrap_disposable_mysql_schema import bootstrap
+
+    _drop_database()
+    bootstrap(Namespace(
+        host=os.environ["LABOR_UNION_TEST_MYSQL_HOST"],
+        port=int(os.environ["LABOR_UNION_TEST_MYSQL_PORT"]),
+        user=os.environ["LABOR_UNION_TEST_MYSQL_USER"],
+        password=os.environ["LABOR_UNION_TEST_MYSQL_PASSWORD"],
+        database=DATABASE, confirm_database=DATABASE,
+    ))
+
+
+def _seed_formal_case(cursor, case_no, identity="補助市民"):
+    cursor.execute(
+        "INSERT INTO clients(case_no,name,identity_status,service_type,created_at) "
+        "VALUES(%s,'Synthetic Export Client',%s,'連續服務','2026-10-01')", (case_no, identity))
+    client_id = cursor.lastrowid
+    cursor.execute(
+        "INSERT INTO orders(case_no,client_id,status,lifecycle_version,start_date,service_days,"
+        "service_hours_per_day,floor_fee,requires_cooking,service_start_time,service_end_time,"
+        "service_end_day_offset) VALUES(%s,%s,'訂單完成',0,'2026-10-01',20,8,0,0,'09:00:00','17:00:00',0)",
+        (case_no, client_id))
+    cursor.execute(
+        "INSERT INTO beclass_records(bound_case_no,record_origin,survey_details) VALUES(%s,'admin_manual',%s)",
+        (case_no, '{"特殊計費:胎數":"單胞胎"}'))
+    return client_id
+
+
+def test_formal_refund_writeoff_and_return_drive_export_amounts():
+    from api.dependencies.client_refund_reversal import ClientRefundReversalApplication
+    from domains.client_finance.client_refund_reversal import ClientFinanceCorrectionType
+    from infrastructure.mysql.client_refund_reversal_repository import (
+        ClientRefundReversalMySqlUnitOfWork, MySqlClientRefundReversalRepository,
+    )
+    from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+    from subsystems.client_finance.client_refund_reversal_workflow import (
+        ClientRefundReversalApplyRequest, ClientRefundReversalSelection, ClientRefundReversalWorkflow,
+    )
+
+    _bootstrap_formal_schema()
+    connection = _connection()
+    case_no = "AP-REFUND-1"
+    identity = "refund:" + case_no
+    try:
+        with connection.cursor() as cursor:
+            _seed_formal_case(cursor, case_no)
+            cursor.execute(
+                "INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,"
+                "event_type,before_amount_ntd,after_amount_ntd,after_due_date,source_event_identity,"
+                "expected_account_version,idempotency_key,actor,reason) VALUES(%s,%s,'refund',"
+                "'payable_to_client','established',0,3000,'2026-10-15',%s,0,%s,'synthetic','formal refund')",
+                (identity, case_no, identity, identity))
+            cursor.execute(
+                "INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,"
+                "amount_due_ntd,due_date,status,current_event_id,projection_version) VALUES(%s,%s,'refund',"
+                "'payable_to_client',3000,'2026-10-15','open',%s,0)", (identity, case_no, cursor.lastrowid))
+            cursor.execute(
+                "INSERT INTO client_refund_recipient_snapshots(refund_obligation_identity,case_no,bank_code,"
+                "bank_account,source_kind) VALUES(%s,%s,'004','0000007004','amount_correction')",
+                (identity, case_no))
+
+            def bank_row(debit, credit, direction, classification, day):
+                cursor.execute(
+                    "INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,debit,credit,"
+                    "direction,bank_references,warnings,raw_payload,classification_type,reconciliation_status,"
+                    "currency) VALUES(%s,'legacy',%s,%s,%s,%s,%s,'[]','{}',%s,'pending','TWD')",
+                    (uuid4().hex + uuid4().hex, day, debit, credit, direction,
+                     json.dumps({"transaction_reference": "0000007004"}), classification))
+                return cursor.lastrowid
+
+            partial_row = bank_row(1200, 0, "outgoing", "client_refund", "2026-10-16")
+            remainder_row = bank_row(1800, 0, "outgoing", "client_refund", "2026-10-17")
+            return_row = bank_row(0, 1200, "incoming", "client_refund_return", "2026-10-18")
+        connection.commit()
+
+        repository = MySqlClientRefundReversalRepository(connection)
+        application = ClientRefundReversalApplication(
+            repository, ClientRefundReversalWorkflow(
+                repository, lambda: ClientRefundReversalMySqlUnitOfWork(connection)))
+
+        def apply(selection, key):
+            preview = application.preview(selection, CorrelationId(key))
+            return application.apply(ClientRefundReversalApplyRequest(
+                selection, ExpectedVersion(preview.account_version), preview.fingerprint,
+                IdempotencyKey(key), ActorContext("synthetic"), "formal refund write-off", CorrelationId(key)))
+
+        def exported():
+            return [(item.obligation_identity, item.amount.amount)
+                    for item in MySqlClientRefundExportSource(connection).load(date(2026, 10, 15))]
+
+        assert exported() == [(identity, 3000)]
+        apply(ClientRefundReversalSelection(
+            case_no, ClientFinanceCorrectionType.REFUND,
+            bank_fact_identities=(str(partial_row),), obligation_identities=(identity,), allow_partial_refund_recovery=True), case_no + ":partial")
+        assert exported() == [(identity, 1800)]
+        apply(ClientRefundReversalSelection(
+            case_no, ClientFinanceCorrectionType.REFUND,
+            bank_fact_identities=(str(remainder_row),), obligation_identities=(identity,)), case_no + ":remainder")
+        assert exported() == []
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT id FROM client_ledger_entries WHERE case_no=%s AND entry_type='refund' ORDER BY id ASC",
+                (case_no,))
+            refund_entry_id = cursor.fetchone()["id"]
+        apply(ClientRefundReversalSelection(
+            case_no, ClientFinanceCorrectionType.REFUND_RETURN,
+            bank_fact_identities=(str(return_row),), reversal_target_identities=(str(refund_entry_id),)),
+            case_no + ":return")
+        assert exported() == [(identity, 1200)]
+    finally:
+        connection.close()
+        _drop_database()
+
+
+def test_saved_direct_scheme_from_database_drives_formal_staff_export():
+    from infrastructure.mysql.accounting_workspace_repository import query_subsidy_payable_handoff
+
+    _bootstrap_formal_schema()
+    connection = _connection()
+    try:
+        seeded = {}
+        with connection.cursor() as cursor:
+            for case_no, identity_status, hours, cap in (
+                ("AP-FULL-1", "補助市民", 80, 120),
+                ("AP-CITIZEN-1", "一般市民", 80, 120),
+            ):
+                _seed_formal_case(cursor, case_no, identity_status)
+                cursor.execute(
+                    "UPDATE orders SET status='歷史訂單－服務完成',service_days=%s,actual_end_date='2026-10-20',"
+                    "end_date='2026-10-20',lifecycle_version=1,pricing_policy_id=NULL,pricing_override_event_id=NULL "
+                    "WHERE case_no=%s", (hours // 8, case_no))
+                cursor.execute("INSERT INTO client_finance_accounts(case_no) VALUES(%s)", (case_no,))
+                cursor.execute("INSERT INTO staff(name) VALUES('Synthetic Export Staff')")
+                staff_id = cursor.lastrowid
+                cursor.execute(
+                    "INSERT INTO case_staff_assignments(case_no,staff_id,assignment_sequence,assigned_start_date,"
+                    "assigned_end_date,status) VALUES(%s,%s,1,'2026-10-01','2026-10-20','completed')",
+                    (case_no, staff_id))
+                assignment_id = cursor.lastrowid
+                cursor.execute(
+                    "INSERT INTO order_lifecycle_state_events(case_no,trigger_event,before_status,after_status,"
+                    "actor,business_date,expected_version,idempotency_key,facts_snapshot) VALUES(%s,"
+                    "'historical_order_adoption','洽談中','歷史訂單－服務完成','synthetic','2026-10-20',0,%s,'{}')",
+                    (case_no, case_no + ":lifecycle"))
+                lifecycle_event = cursor.lastrowid
+                cursor.execute(
+                    "INSERT INTO historical_order_adoption_receipts(idempotency_key,command_fingerprint,"
+                    "source_event_identity,source_fingerprint,preview_fingerprint,case_no,outcome,expected_version,"
+                    "resulting_version,lifecycle_event_id,assignment_count,result_snapshot,actor,reason,"
+                    "correlation_id) VALUES(%s,%s,%s,%s,%s,%s,'adopted',0,1,%s,1,'{}','synthetic',"
+                    "'historical accounting query fixture',%s)",
+                    (case_no + ":adopt", "a" * 64, case_no + ":source", "b" * 64, "c" * 64,
+                     case_no, lifecycle_event, case_no + ":correlation"))
+                cursor.execute(
+                    "INSERT INTO historical_order_pairing_evidence(receipt_id,caregiver_ordinal,staff_name,staff_id,"
+                    "resolution,source_start_date,source_end_date,assignment_id,issue_codes) VALUES(%s,1,"
+                    "'Synthetic Export Staff',%s,'assignment_candidate','2026-10-01','2026-10-20',%s,'[]')",
+                    (cursor.lastrowid, staff_id, assignment_id))
+                payload = {"identity_name": identity_status,
+                           "rule": "social" if identity_status == "補助市民" else "citizen",
+                           "subsidy_hours": cap, "client": {"covered": 350, "excess": 300},
+                           "payroll": {"covered": 350, "excess": 300}}
+                cursor.execute(
+                    "INSERT INTO case_pricing_events(case_no,resulting_revision,pricing_json,actor,reason,"
+                    "created_at_utc) VALUES(%s,1,%s,'synthetic','bound historical limit',UTC_TIMESTAMP(6))",
+                    (case_no, json.dumps(payload)))
+                cursor.execute(
+                    "UPDATE orders SET pricing_override_event_id=%s,pricing_revision=1 WHERE case_no=%s",
+                    (cursor.lastrowid, case_no))
+                cursor.execute(
+                    "INSERT INTO finance_case_subsidy_plan_events(case_no,version,scheme,actor,operation_key) "
+                    "VALUES(%s,1,'direct','synthetic',%s)", (case_no, case_no + ":direct"))
+                cursor.execute(
+                    "INSERT INTO staff_bank_accounts(staff_id,is_primary,bank_code,account_no) VALUES(%s,1,'012',%s)",
+                    (staff_id, "synthetic-" + case_no))
+                cursor.execute("INSERT INTO payroll_case_accounts(case_no,aggregate_version) VALUES(%s,1)", (case_no,))
+                obligation = case_no + ":formal-staff"
+                cursor.execute(
+                    "INSERT INTO staff_obligation_events(obligation_identity,assignment_id,case_no,staff_id,"
+                    "obligation_kind,direction,event_type,before_amount_ntd,after_amount_ntd,due_date,"
+                    "payroll_fingerprint,expected_payroll_version,resulting_payroll_version,idempotency_key,actor,"
+                    "reason) VALUES(%s,%s,%s,%s,'service_pay','payable_to_staff','established',0,28000,"
+                    "'2026-10-15',%s,0,1,%s,'synthetic','original unpaid amount')",
+                    (obligation, assignment_id, case_no, staff_id, "d" * 64, obligation + ":event"))
+                cursor.execute(
+                    "INSERT INTO staff_obligations(obligation_identity,assignment_id,case_no,staff_id,obligation_kind,"
+                    "direction,amount_due_ntd,due_date,status,current_event_id,payroll_version) VALUES(%s,%s,%s,%s,"
+                    "'service_pay','payable_to_staff',28000,'2026-10-15','open',%s,1)",
+                    (obligation, assignment_id, case_no, staff_id, cursor.lastrowid))
+                seeded[case_no] = obligation
+        connection.commit()
+
+        staff = MySqlStaffPayableExportSource(
+            connection, case_query=lambda case_no: query_subsidy_payable_handoff(connection, case_no),
+        ).load(date(2026, 10, 15))
+        exported = aggregate_accounts_payable_rows(staff, ())
+        assert [(row.obligation_identities, row.amount.amount, row.outgoing_bank) for row in exported] == [
+            ((seeded["AP-CITIZEN-1"],), 28000, "31")]
     finally:
         connection.close()
         _drop_database()
