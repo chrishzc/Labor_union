@@ -492,6 +492,7 @@ GROUP BY obligations.obligation_identity,
          obligations.staff_id,
          staff.name,
           staff.union_no,
+         staff.identity_card,
          obligations.amount_due_ntd,
          obligations.due_date,
          projection.balance_ntd,
@@ -598,6 +599,7 @@ WHERE obligations.due_date <= %s
   AND obligations.obligation_type IN ('refund', 'subsidy_return')
   AND obligations.status = 'open'
   AND obligations.amount_due_ntd > 0
+  AND NOT EXISTS (SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no = obligations.case_no)
 GROUP BY obligations.obligation_identity,
          obligations.case_no,
          obligations.obligation_type,
