@@ -64,7 +64,6 @@ jobs:
           tests/domains/finance-import/subsystems/finance-import/integration/test_finance_import_staging.py
           tests/domains/staff-payables/subsystems/staff-payables/integration/test_staff_payout_repository_recovery.py
           tests/domains/staff-payables/subsystems/staff-payables/integration/test_staff_payout_reconciliation_workflow.py
-          tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_export_sources.py
           tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_query_api.py
           tests/domains/staff-payables/subsystems/staff-payables/integration/test_cash_requirements_api.py
           tests/domains/staff-payables/subsystems/staff-payables/integration/test_cash_requirements_query.py
@@ -94,6 +93,64 @@ jobs:
         run: |
           python -m pytest -vv tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_pricing_mysql.py -k "historical_accounting or staff_coverage_reversal"
           python -m pytest -vv tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py
+      - name: Verify accounts payable exports on disposable MySQL
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        env:
+          ACCOUNTS_PAYABLE_EXPORT_MYSQL_REQUIRED: "1"
+          LABOR_UNION_TEST_MYSQL_DATABASE: lu_test_ap_export_${{ github.run_id }}_${{ github.run_attempt }}
+          LABOR_UNION_TEST_MYSQL_HOST: ${{ env.DB_HOST }}
+          LABOR_UNION_TEST_MYSQL_PORT: ${{ env.DB_PORT }}
+          LABOR_UNION_TEST_MYSQL_USER: lu_ap_export_fixture
+        run: |
+          password="$(python -c 'import secrets; print(secrets.token_hex(24))')"
+          if [ "${GITHUB_ACTIONS:-}" = true ]; then
+            echo "::add-mask::$password"
+          fi
+          export LABOR_UNION_TEST_MYSQL_PASSWORD="$password"
+          python - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+          import pymysql
+
+          database = os.environ['LABOR_UNION_TEST_MYSQL_DATABASE']
+          assert re.fullmatch(r'lu_test_ap_export_[0-9]+_[0-9]+', database), database
+          assert os.environ['DB_HOST'] == '127.0.0.1'
+          user = os.environ['LABOR_UNION_TEST_MYSQL_USER']
+          with pymysql.connect(
+              host=os.environ['DB_HOST'], port=int(os.environ['DB_PORT']),
+              user=os.environ['DB_USER'], password=os.environ.get('DB_PASSWORD', ''),
+              autocommit=True,
+          ) as connection, connection.cursor() as cursor:
+              cursor.execute('CREATE USER %s@%s IDENTIFIED BY %s', (
+                  user, '%', os.environ['LABOR_UNION_TEST_MYSQL_PASSWORD'],
+              ))
+              # Database-level GRANT uses underscore as a wildcard unless escaped.
+              for schema in (database, database + '_ap_export', database + '_event_matrix'):
+                  grant_scope = schema.replace('_', r'\_')
+                  cursor.execute(f'GRANT ALL PRIVILEGES ON `{grant_scope}`.* TO %s@%s', (user, '%'))
+              # The canonical fixture creates triggers on the disposable CI service.
+              cursor.execute('SELECT @@GLOBAL.log_bin_trust_function_creators')
+              previous = int(cursor.fetchone()[0])
+              cursor.execute('SET GLOBAL log_bin_trust_function_creators = 1')
+              try:
+                  result = subprocess.run(
+                      [sys.executable, '-m', 'pytest', '-vv',
+                       'tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_export_sources.py',
+                       'tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_export_workflow.py',
+                       'tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_export_disposable_mysql.py',
+                       'tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_event_matrix_mysql.py::test_accounting_updates_after_each_real_event[customer_refund]'],
+                      env={**os.environ, 'DB_USER': user,
+                           'DB_PASSWORD': os.environ['LABOR_UNION_TEST_MYSQL_PASSWORD'],
+                           'DB_DATABASE': database},
+                      check=False,
+                  )
+              finally:
+                  connection.ping(reconnect=True)
+                  cursor.execute('SET GLOBAL log_bin_trust_function_creators = %s', (previous,))
+          sys.exit(result.returncode)
+          PY
       - name: Verify completion creates payroll without bank rematch
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: |
@@ -278,8 +335,11 @@ jobs:
           ruff check --select E9,F63,F7,F82 domains/client_finance/subsidy_coverage.py infrastructure/mysql/client_payments_query_repository.py infrastructure/mysql/case_staff_accounting_repository.py infrastructure/mysql/staff_payout_repository.py infrastructure/mysql/subsidy_confirmation_repository.py subsystems/client_finance/case_accounting_query.py subsystems/staff_payables/case_accounting_query.py subsystems/finance_import/accounting_workspace.py subsystems/finance_import/query.py api/schemas/finance_import.py api/dependencies/finance_import.py api/routes/finance_statement_workspace.py subsystems/payroll/historical_baseline_obligation_sync.py infrastructure/mysql/finance_import_owning_domain_composite.py infrastructure/mysql/accounts_payable_export_sources.py infrastructure/mysql/payroll_rebuild_repository.py infrastructure/mysql/finance_import_repository.py infrastructure/mysql/historical_staff_payout_repository.py subsystems/orders/historical_adoption_workflow.py \
             infrastructure/mysql/accounting_workspace_repository.py \
             tests/domains/payroll/subsystems/payroll/modules/historical-service-accounting/unit/test_historical_baseline_obligation_sync.py \
-            tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py
-          pyright domains/client_finance/subsidy_coverage.py subsystems/client_finance/case_accounting_query.py subsystems/staff_payables/case_accounting_query.py subsystems/payroll/historical_baseline_obligation_sync.py infrastructure/mysql/accounts_payable_export_sources.py
+            tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py \
+            tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_export_disposable_mysql.py \
+            tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_event_matrix_mysql.py
+          pyright domains/client_finance/subsidy_coverage.py subsystems/client_finance/case_accounting_query.py subsystems/staff_payables/case_accounting_query.py subsystems/payroll/historical_baseline_obligation_sync.py infrastructure/mysql/accounts_payable_export_sources.py \
+            tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_export_disposable_mysql.py
           python - <<'PY'
           import ast
           from collections import Counter
@@ -298,6 +358,7 @@ jobs:
               'infrastructure/mysql/accounting_workspace_repository.py',
               'tests/domains/payroll/subsystems/payroll/modules/historical-service-accounting/unit/test_historical_baseline_obligation_sync.py',
               'tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py',
+              'tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_event_matrix_mysql.py',
           )
           candidate = Path.cwd().resolve()
           temporary = Path(os.environ['RUNNER_TEMP']).resolve()
