@@ -3,6 +3,7 @@ import json
 from dataclasses import asdict
 from datetime import datetime, timezone
 from hashlib import sha256
+from typing import Any
 from pymysql.err import IntegrityError
 from domains.finance_import.statement_archive import ArrangementEvent, CaseArrangement, SubsidyPlanEvent, CaseSubsidyPlan, ReconciledSubsidyEvidence
 
@@ -14,6 +15,20 @@ from subsystems.client_finance.virtual_account_resolution import resolve_case_vi
 
 
 _SUBSIDY_PLAN_RECEIPT_FAMILY = "finance_subsidy_plan/v1"
+_CASE_MARKER_SQL = (
+    "SELECT case_no,reason,actor,created_at,accounting_snapshot "
+    "FROM finance_case_accounting_markers WHERE case_no"
+)
+
+
+def _historical_marker_from_row(row: dict[str, Any]) -> HistoricalAccountingMarker:
+    snapshot = row["accounting_snapshot"]
+    if isinstance(snapshot, str):
+        snapshot = json.loads(snapshot)
+    return HistoricalAccountingMarker(
+        row["case_no"], row["reason"], row["actor"], str(row["created_at"]),
+        tuple(HistoricalAccountingAmount(**item) for item in snapshot["amounts"]),
+    )
 
 
 def build_accounting_workspace(connection, *, include_staff_availability: bool = True):
@@ -327,16 +342,28 @@ class MySqlAccountingWorkspaceState:
                 raise AccountingConflict("arrangement_version_changed") from None
             raise
 
-    def marker(self, case_no):
+    def marker(self, case_no: str) -> HistoricalAccountingMarker | None:
         with self.connection.cursor() as cursor:
-            cursor.execute("SELECT case_no,reason,actor,created_at,accounting_snapshot FROM finance_case_accounting_markers WHERE case_no=%s", (case_no,))
+            cursor.execute(_CASE_MARKER_SQL + "=%s", (case_no,))
             row = cursor.fetchone()
-        if row is None:
-            return None
-        snapshot = row["accounting_snapshot"]
-        if isinstance(snapshot, str):
-            snapshot = json.loads(snapshot)
-        return HistoricalAccountingMarker(row["case_no"], row["reason"], row["actor"], str(row["created_at"]), tuple(HistoricalAccountingAmount(**item) for item in snapshot["amounts"]))
+        return _historical_marker_from_row(row) if row is not None else None
+
+    def case_list_markers_batch(
+        self, case_nos: tuple[str, ...],
+    ) -> dict[str, HistoricalAccountingMarker | LookupError | ValueError]:
+        if not case_nos:
+            return {}
+        marks = ",".join("%s" for _ in case_nos)
+        with self.connection.cursor() as cursor:
+            cursor.execute(_CASE_MARKER_SQL + f" IN ({marks})", case_nos)
+            rows = cursor.fetchall()
+        markers: dict[str, HistoricalAccountingMarker | LookupError | ValueError] = {}
+        for row in rows:
+            try:
+                markers[row["case_no"]] = _historical_marker_from_row(row)
+            except (LookupError, ValueError) as error:
+                markers[row["case_no"]] = error
+        return markers
 
     def marker_command(self, key):
         with self.connection.cursor() as cursor:

@@ -486,6 +486,7 @@ WHERE obligations.due_date = %s
   AND COALESCE(projection.status, 'payable') IN ('payable', 'partially_paid')
   AND COALESCE(projection.balance_ntd, obligations.amount_due_ntd) > 0
   AND historical_confirmation.obligation_identity IS NULL
+  AND NOT EXISTS (SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no = obligations.case_no)
 GROUP BY obligations.obligation_identity,
          obligations.case_no,
          obligations.staff_id,

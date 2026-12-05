@@ -221,7 +221,8 @@ export function FinanceCaseList({
                 const schemeReason = a?.scheme_pending_reason ?? null;
                 const estimateLabel = a?.estimate_stage === 'rough' ? '粗估階段'
                   : a?.estimate_stage === 'detailed' ? '細估階段' : null;
-                const mainStatusLabel = isCompleted ? '已結清'
+                const mainStatusLabel = a?.historical_marked ? '歷史人工核銷（無佐證結案）'
+                  : isCompleted ? '已結清'
                   : canWriteOff ? '可以銷帳'
                   : current === 'scheme' ? '待設定補助方案'
                   : pendingReasons.length > 0 ? '資料待核對'

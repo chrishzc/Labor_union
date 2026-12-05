@@ -23,6 +23,7 @@ from infrastructure.mysql.pricing_configuration_repository import query_case_pri
 from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_amount, selectable_staff_obligation
 from shared_kernel.money import MoneyNTD
 from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientCasePaymentTerms
+from subsystems.finance_import.accounting_workspace import HistoricalAccountingMarker
 from subsystems.finance_import.case_list_accounting import CaseCollectionAccounting, historical_obligations_mismatch, resolve_case_collection
 from subsystems.finance_import.case_list_query import CaseListAccounting, CaseListSource
 
@@ -501,7 +502,9 @@ def query_case_list_accounting(connection: _CursorConnection, case_no: str, orde
         with connection.cursor() as cursor:
             schedule = select_scheduling_aggregate(cursor, case_no, lock=False)
         estimate_stage = "detailed" if schedule["effective_generation_id"] is not None else "rough"
-    return projection.source(total, mismatch, coverage_reason, estimate_stage)
+    read_marker = getattr(state, "marker", None)
+    marker = read_marker(case_no) if callable(read_marker) else None
+    return projection.source(total, mismatch, coverage_reason, estimate_stage, marker)
 
 
 _CANCELLED = frozenset({"訂單取消", "歷史訂單－已取消"})
@@ -547,6 +550,7 @@ class _CaseListProjection:
 
     def source(
         self, total: int | None, historical_mismatch: bool, coverage_reason: str | None, estimate_stage: str | None,
+        marker: HistoricalAccountingMarker | None,
     ) -> CaseListSource:
         collection = self.collection
         pending = list(collection.pending_reasons)
@@ -563,6 +567,8 @@ class _CaseListProjection:
                 historical_stages=self.terms.historical_stages,
                 full_subsidy=collection.full_subsidy and not collection.conflict,
                 estimate_stage=estimate_stage,
+                historical_marked=marker is not None,
+                historical_marker_reason=marker.reason if marker is not None else None,
             ),
             self.parties,
         )
@@ -685,7 +691,9 @@ def _query_case_list_chunk(
 
     receipt_reader = MySqlClientSubsidyCoverageReceipts(connection)
     receipts = receipt_reader.list_for_cases(case_nos)
-    workspace = MySqlAccountingWorkspaceState(connection).case_list_plan_arrangement_batch(case_nos)
+    state = MySqlAccountingWorkspaceState(connection)
+    workspace = state.case_list_plan_arrangement_batch(case_nos)
+    markers = state.case_list_markers_batch(case_nos)
     subsidies = query_case_subsidy_amount_batch(connection, case_nos)
     pricing_facts = load_case_list_pricing_facts(connection, case_nos)
     pricing = query_case_pricing_total_batch(connection, case_nos, preloaded=pricing_facts)
@@ -777,7 +785,7 @@ def _query_case_list_chunk(
                 estimate_stage = "detailed" if schedule["effective_generation_id"] is not None else "rough"
             result[case_no] = projections[case_no].source(
                 total, case_no in historical_mismatches and case_no not in cancellations,
-                _value(coverage_reasons.get(case_no)), estimate_stage,
+                _value(coverage_reasons.get(case_no)), estimate_stage, _value(markers.get(case_no)),
             )
         except (LookupError, ValueError):
             continue

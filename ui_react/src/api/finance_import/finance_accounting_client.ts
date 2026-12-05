@@ -97,6 +97,8 @@ export const financeCaseListSchema = z.strictObject({
       historical_stages: z.boolean().default(false),
       full_subsidy: z.boolean().default(false),
       estimate_stage: z.enum(['rough', 'detailed']).nullable().default(null),
+      historical_marked: z.boolean().optional(),
+      historical_marker_reason: z.string().nullable().optional(),
     }).nullable(),
     accounting_read_failed: z.boolean(),
     client_line_bound: z.boolean().default(false),

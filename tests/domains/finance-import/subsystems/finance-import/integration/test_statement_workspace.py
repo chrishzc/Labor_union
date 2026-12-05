@@ -709,7 +709,9 @@ def test_historical_marker_is_version_checked_replayable_and_does_not_mutate_mon
             self.marked = HistoricalAccountingMarker(case, reason, actor, "2026-11-02", amounts)
             self.command = case, reason, actor, versions
     state = State()
-    app = AccountingWorkspace(state, lambda *_args, **_: ((item,), ()), lambda *_args, **_: ((), ()))
+    from subsystems.client_finance.case_accounting_query import ClientCasePaymentTerms
+    app = AccountingWorkspace(state, lambda *_args, **_: ((item,), ()), lambda *_args, **_: ((), ()),
+                              payment_terms=lambda _case: ClientCasePaymentTerms(historical_stages=True))
     with pytest.raises(AccountingConflict): app.mark_historical("H1", "無法還原原因", {"old":"stale"}, "other", "actor")
     assert state.marked is None
     marker = app.mark_historical("H1", "無法還原原因", {"old":"v1"}, "same-command", "actor")
@@ -717,6 +719,59 @@ def test_historical_marker_is_version_checked_replayable_and_does_not_mutate_mon
     assert (item.expected_ntd, item.actual_ntd, item.remaining_ntd) == (10000, 9900, 100)
     assert (marker.amounts[0].expected_ntd, marker.amounts[0].actual_ntd, marker.amounts[0].remaining_ntd) == (10000, 9900, 100)
     with pytest.raises(AccountingConflict): app.mark_historical("H1", "不同原因", {"old":"v1"}, "same-command", "actor")
+
+
+def test_historical_marker_rejects_non_historical_and_bank_backed_cases():
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientAccountingTransaction, ClientCasePaymentTerms
+    from subsystems.finance_import.accounting_workspace import AccountingWorkspace, AccountingConflict
+    item = ClientAccountingItem("old", "receivable", "歷史款", "client", 10000, 0, False, "v1", "2026-10-20")
+    class State:
+        def case_client(self, _): return "client"
+        def dismissed(self, *_args, **_kwargs): return {}
+        def marker(self, _): return None
+        def marker_command(self, _key): return None
+        def begin(self): pass
+        def commit(self): pass
+        def rollback(self): pass
+        def mark(self, *_args): raise AssertionError("must not mark")
+    non_historical = AccountingWorkspace(State(), lambda *_a, **_k: ((item,), ()), lambda *_a, **_k: ((), ()),
+                                         payment_terms=lambda _case: ClientCasePaymentTerms(historical_stages=False))
+    with pytest.raises(ValueError, match="historical_accounting_historical_case_required"):
+        non_historical.mark_historical("H1", "原因", {"old": "v1"}, "k1", "actor")
+    banked = AccountingWorkspace(State(), lambda *_a, **_k: ((item,), (ClientAccountingTransaction("tx", "old", "2026-10-01", "receipt", 10000, "sinopac"),)),
+                                 lambda *_a, **_k: ((), ()),
+                                 payment_terms=lambda _case: ClientCasePaymentTerms(historical_stages=True))
+    with pytest.raises(AccountingConflict, match="historical_accounting_has_bank_transactions"):
+        banked.mark_historical("H1", "原因", {"old": "v1"}, "k2", "actor")
+
+
+def test_historical_marker_route_post_is_root_only():
+    from api.dependencies.admin_auth import AdminPrincipal, require_admin
+    from api.dependencies.finance_import import get_accounting_workspace
+    from subsystems.finance_import.accounting_workspace import HistoricalAccountingMarker
+    class Application:
+        def mark_historical(self, case_no, reason, versions, key, actor):
+            return HistoricalAccountingMarker(case_no, reason, actor, "2026-11-02", ())
+    def principal(root):
+        return AdminPrincipal(id=1, username="root" if root else "admin", display_name="測試", role="admin", is_root=root, enabled=True)
+    body = {"reason": "查無佐證", "source_versions": {}, "confirmed_unverifiable": True}
+    for root, expected in ((False, 403), (True, 200)):
+        app = FastAPI(); app.include_router(router)
+        app.dependency_overrides[require_admin] = lambda root=root: principal(root)
+        app.dependency_overrides[get_accounting_workspace] = Application
+        with TestClient(app) as client:
+            response = client.post("/cases/H1/accounting/historical-marker", json=body, headers={"Idempotency-Key": "k-root"})
+            assert response.status_code == expected
+
+
+def test_historical_marker_post_requires_root_and_case_list_excludes_marked_from_ongoing():
+    from subsystems.finance_import.case_list_query import CaseListAccounting, CaseListFact, CaseListFilter, _is_match
+    from datetime import date
+    fact = CaseListFact("H1", True, True, False, "deposit", True, date(2026, 10, 20), historical_marked=True)
+    assert _is_match(fact, CaseListFilter("ongoing", None, "all", date(2026, 10, 1))) is False
+    assert _is_match(fact, CaseListFilter("all", None, "all", date(2026, 10, 1))) is True
+    accounting = CaseListAccounting(0, None, False, historical_marked=True, historical_marker_reason="查無佐證")
+    assert accounting.historical_marked is True
 
 
 def test_monthly_route_and_export_share_the_same_figures():

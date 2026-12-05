@@ -19,6 +19,7 @@ _Row = dict[str, object]
 _START = date(2026, 11, 4)
 _END = date(2026, 11, 5)
 _HISTORICAL_START = date(2025, 9, 1)
+_HISTORICAL_MARKER_REASON = "未能還原歷史帳務"
 _KINDS = (
     "active", "full", "indigenous", "historical", "substitute", "refund", "cancelled",
     "cross_bank", "invalid", "missing", "split", "lookup",
@@ -252,6 +253,10 @@ class _CountingCursor:
         if "FROM finance_case_subsidy_plan_events " in sql:
             return [{"case_no": case.number, "version": 1, "scheme": "split", "actor": "operator",
                      "operation_key": "manual", "created_epoch": 1793894400} for case in cases if case.kind == "split"]
+        if "FROM finance_case_accounting_markers " in sql:
+            return [{"case_no": case.number, "reason": _HISTORICAL_MARKER_REASON, "actor": "operator",
+                     "created_at": _START, "accounting_snapshot": '{"amounts": []}'}
+                    for case in cases if case.kind == "historical" and case.sequence <= len(_KINDS)]
         if ("AS net_ntd" in sql and "FROM client_ledger_entries e " in sql) or "r.amount_ntd reversed_ntd" in sql:
             return [row for case in cases for row in case.ledger()]
         if " AS bank_id," in sql or sql.startswith("SELECT row_id FROM (") or (
@@ -389,6 +394,13 @@ def test_batch_case_list_matches_single_case_for_mixed_states(_lookup_error_case
     assert full is not None and full.accounting.full_subsidy
     assert indigenous is not None and indigenous.accounting.full_subsidy
     assert historical is not None and historical.accounting.historical_stages
+    assert historical.accounting.historical_marked
+    assert historical.accounting.historical_marker_reason == _HISTORICAL_MARKER_REASON
+    unmarked_case = next(case for case in fixtures[len(_KINDS):] if case.kind == "historical")
+    unmarked = after[unmarked_case.number]
+    assert unmarked is not None and unmarked.accounting.historical_stages
+    assert not unmarked.accounting.historical_marked
+    assert unmarked.accounting.historical_marker_reason is None
     assert substitute is not None and substitute.staff_parties == "照服員甲、照服員乙"
     assert substitute.accounting.case_total_ntd == 800
     assert refund is not None and refund.accounting.has_formal_obligations
@@ -440,3 +452,5 @@ def test_batch_reads_orders_in_case_chunks(_lookup_error_case: None) -> None:
     assert tuple(rows) == tuple(cases)
     order_queries = [sql for sql in connection.statements if sql.startswith("SELECT o.case_no,o.status,o.lifecycle_version,")]
     assert [sql.count("%s") for sql in order_queries] == [200, 1]
+    marker_queries = [sql for sql in connection.statements if "FROM finance_case_accounting_markers " in sql]
+    assert [sql.count("%s") for sql in marker_queries] == [200, 1]

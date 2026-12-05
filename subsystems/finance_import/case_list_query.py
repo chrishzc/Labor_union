@@ -30,6 +30,7 @@ class CaseListFact:
     sources_complete: bool | None
     due_date: date | None
     accounting_read_failed: bool = False
+    historical_marked: bool = False
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,8 @@ class CaseListFilter:
 def _is_match(row: CaseListFact, filters: CaseListFilter) -> bool:
     completed = row.ongoing_completed is True
     if filters.sub_tab == "ongoing":
+        if row.historical_marked:
+            return False
         if completed or not row.timeline_known or not row.deposit_eligible:
             return False
 
@@ -79,6 +82,8 @@ class CaseListAccounting:
     historical_stages: bool = False
     full_subsidy: bool = False
     estimate_stage: Literal["rough", "detailed"] | None = None
+    historical_marked: bool = False
+    historical_marker_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,6 +210,7 @@ def query_finance_case_list_page(
                 progress.sources_complete if progress is not None else None,
                 date.fromisoformat(progress.due_date) if progress is not None and progress.due_date else None,
                 accounting_read_failed=failed,
+                historical_marked=snapshot.historical_marked if snapshot is not None else False,
             )
             if not _is_match(fact, filters):
                 continue
