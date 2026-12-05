@@ -3,7 +3,7 @@
  * Description: 驗證 #staff StrictMode 查詢預算、資格分片與無永久假控制項。
  */
 import { StrictMode } from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../../../../../App';
 import { sessionClient } from '../../../../../../api/auth/session_client';
@@ -131,6 +131,13 @@ function countPath(requests: readonly FetchRecord[], path: string): number {
   return requests.filter((request) => request.path === path).length;
 }
 
+async function renderStaffRoute(): Promise<void> {
+  render(<StrictMode><App /></StrictMode>);
+  await act(async () => {
+    await vi.dynamicImportSettled();
+  });
+}
+
 function expectOnlyGet(requests: readonly FetchRecord[]): void {
   expect(requests.every((request) => request.method === 'GET')).toBe(true);
 }
@@ -152,7 +159,7 @@ describe('Staff #staff entry cutover candidate', () => {
     authenticate();
     const requests = installFetchStub();
 
-    render(<StrictMode><App /></StrictMode>);
+    await renderStaffRoute();
 
     await waitFor(() => expect(screen.getByText('去敏人員甲')).toBeInTheDocument());
     expect(window.location.hash).toBe('#staff');
@@ -165,7 +172,7 @@ describe('Staff #staff entry cutover candidate', () => {
     authenticate();
     const requests = installFetchStub();
 
-    render(<StrictMode><App /></StrictMode>);
+    await renderStaffRoute();
     await waitFor(() => expect(screen.getByText('去敏人員甲')).toBeInTheDocument());
     fireEvent.change(screen.getByLabelText('即時搜尋月嫂'), { target: { value: '去敏人員甲' } });
     await screen.findByText('搜尋結果 1 位服務人員');
@@ -184,7 +191,7 @@ describe('Staff #staff entry cutover candidate', () => {
     authenticate();
     const requests = installFetchStub();
 
-    render(<StrictMode><App /></StrictMode>);
+    await renderStaffRoute();
     await waitFor(() => expect(screen.getByText('去敏人員甲')).toBeInTheDocument());
     fireEvent.click(screen.getByRole('button', { name: /查看 去敏人員甲 的詳情/ }));
 
@@ -199,7 +206,7 @@ describe('Staff #staff entry cutover candidate', () => {
     authenticate();
     const requests = installFetchStub();
 
-    render(<StrictMode><App /></StrictMode>);
+    await renderStaffRoute();
     await waitFor(() => expect(screen.getByText('去敏人員甲')).toBeInTheDocument());
     fireEvent.click(screen.getByRole('button', { name: /查看 去敏人員甲 的詳情/ }));
     await waitFor(() => expect(countPath(requests, AVAILABILITY_ENDPOINT)).toBe(1));
@@ -210,7 +217,7 @@ describe('Staff #staff entry cutover candidate', () => {
     authenticate();
     const requests = installFetchStub();
 
-    render(<StrictMode><App /></StrictMode>);
+    await renderStaffRoute();
     await waitFor(() => expect(screen.getByText('去敏人員甲')).toBeInTheDocument());
     fireEvent.click(screen.getByRole('button', { name: /查看 去敏人員甲 的詳情/ }));
     expect(document.querySelector('[data-control-id="staff.preferences.cooking-skills"]')).not.toBeInTheDocument();

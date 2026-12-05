@@ -202,13 +202,20 @@ def _select_established_cases(
     period_start: date | None,
     period_end: date | None,
     order_statuses: tuple[str, ...] = ESTABLISHED_ORDER_STATUSES,
-    *, lock: bool = False, case_no: str | None = None,
+    *, lock: bool = False, case_no: str | None = None, case_nos: tuple[str, ...] | None = None,
 ) -> list[dict]:
     if (period_start is None) != (period_end is None):
         raise ValueError("period_start and period_end must both be provided or omitted")
     status_placeholders = ", ".join("%s" for _ in order_statuses)
-    scope_clause = f"o.status IN ({status_placeholders})" if case_no is None else "o.case_no=%s"
-    scope_params = order_statuses if case_no is None else (case_no,)
+    if case_nos is not None:
+        if not case_nos:
+            return []
+        scope_clause = "o.case_no IN (" + ",".join("%s" for _ in case_nos) + ")"
+        scope_params = case_nos
+    elif case_no is not None:
+        scope_clause, scope_params = "o.case_no=%s", (case_no,)
+    else:
+        scope_clause, scope_params = f"o.status IN ({status_placeholders})", order_statuses
     period_clause = ""
     period_params: tuple[date, ...] = ()
     if period_start is not None and period_end is not None:

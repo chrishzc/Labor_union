@@ -27,7 +27,9 @@ function EditablePage() {
   return <label>編輯欄位<input value={text} onChange={event => setText(event.target.value)} /></label>;
 }
 const warning = () => screen.getByRole('dialog', { name: '尚有未儲存的變更' });
-const edit = () => fireEvent.change(screen.getByLabelText('編輯欄位'), { target: { value: '尚未儲存' } });
+const edit = async () => {
+  fireEvent.change(await screen.findByLabelText('編輯欄位'), { target: { value: '尚未儲存' } });
+};
 
 describe('App 未儲存變更導航', () => {
   beforeEach(() => {
@@ -37,7 +39,8 @@ describe('App 未儲存變更導航', () => {
   });
 
   it('主選單切頁先保留編輯頁；取消保留網址與內容，捨棄才切換', async () => {
-    render(<App />); edit();
+    render(<App />);
+    await edit();
     fireEvent.click(screen.getByRole('button', { name: '主選單月嫂' }));
     await screen.findByRole('dialog', { name: '尚有未儲存的變更' });
     expect(window.location.hash).toBe('#clients?case=TEST');
@@ -52,7 +55,8 @@ describe('App 未儲存變更導航', () => {
   });
 
   it('直接 hash／瀏覽器歷史導航也會在卸載前攔截', async () => {
-    render(<App />); edit();
+    render(<App />);
+    await edit();
     await act(async () => {
       const oldURL = window.location.href;
       window.history.replaceState(null, '', '#finance');
@@ -65,7 +69,8 @@ describe('App 未儲存變更導航', () => {
   });
 
   it('登出不會先清除會話；確認捨棄後才呼叫原登出流程', async () => {
-    render(<App />); edit();
+    render(<App />);
+    await edit();
     fireEvent.click(screen.getByRole('button', { name: '確認登出' }));
     expect(sessionClient.logout).not.toHaveBeenCalled();
     fireEvent.click(within(warning()).getByRole('button', { name: '繼續編輯' }));

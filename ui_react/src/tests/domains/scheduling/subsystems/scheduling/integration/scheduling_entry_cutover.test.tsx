@@ -417,6 +417,12 @@ function setSchedulingHash(): void {
   window.history.replaceState(null, '', '#scheduling');
 }
 
+async function renderSchedulingRoute(): Promise<ReturnType<typeof render>> {
+  const view = render(<StrictMode><App /></StrictMode>);
+  await act(async () => { await vi.dynamicImportSettled(); });
+  return view;
+}
+
 function requestsAt(requests: readonly FetchRecord[], path: string): FetchRecord[] {
   return requests.filter((request) => request.path === path);
 }
@@ -447,7 +453,7 @@ describe('Scheduling #scheduling query entry cutover candidate', () => {
     authenticate();
     const requests = installFetchStub('ready');
 
-    render(<StrictMode><App /></StrictMode>);
+    await renderSchedulingRoute();
 
     await waitFor(() => {
       expect(screen.getAllByText('CASE-SCH-011').length).toBeGreaterThan(0);
@@ -463,7 +469,7 @@ describe('Scheduling #scheduling query entry cutover candidate', () => {
     authenticate();
     const requests = installFetchStub('terms_incomplete');
 
-    render(<StrictMode><App /></StrictMode>);
+    await renderSchedulingRoute();
     expect(await screen.findByText(/^該服務人員所屬訂單的每日服務時段尚未完整。/, { selector: '[role="alert"]' })).toBeVisible();
     expect(screen.getByText(/^2 位服務人員的排班資料載入失敗/, { selector: '[role="alert"]' })).toBeVisible();
 
@@ -476,7 +482,7 @@ describe('Scheduling #scheduling query entry cutover candidate', () => {
     authenticate();
     const requests = installFetchStub('empty');
 
-    render(<StrictMode><App /></StrictMode>);
+    await renderSchedulingRoute();
     await waitFor(() => expect(calendarRequests(requests)).toHaveLength(2));
 
     await waitFor(() => expect(screen.getByRole('combobox', { name: '資格查詢案件編號' })).toBeEnabled());
@@ -499,7 +505,7 @@ describe('Scheduling #scheduling query entry cutover candidate', () => {
     authenticate();
     const requests = installFetchStub('ready');
 
-    render(<StrictMode><App /></StrictMode>);
+    await renderSchedulingRoute();
     await waitFor(() => expect(screen.getAllByText('CASE-SCH-011').length).toBeGreaterThan(0));
     const initial = calendarRequests(requests).length;
     const initialRangeStart = calendarRequests(requests).at(-1)?.query.get('range_start');
@@ -528,7 +534,7 @@ describe('Scheduling #scheduling query entry cutover candidate', () => {
     authenticate();
     const requests = installFetchStub('retry');
 
-    render(<StrictMode><App /></StrictMode>);
+    await renderSchedulingRoute();
     const retry = await screen.findByRole('button', { name: '重試月曆查詢' });
     expect(retry.closest('[role="alert"]')).toHaveTextContent(/1 位服務人員的排班資料載入失敗/);
     expect(screen.getAllByText('CASE-SCH-012').length).toBeGreaterThan(0);
@@ -554,7 +560,7 @@ describe('Scheduling #scheduling query entry cutover candidate', () => {
     authenticate();
     const requests = installFetchStub(mode);
 
-    render(<StrictMode><App /></StrictMode>);
+    await renderSchedulingRoute();
     await waitFor(() => expect(screen.getAllByText(new RegExp(expectedText)).length).toBeGreaterThan(0));
     expect(screen.queryByText('CASE-SCH-011')).not.toBeInTheDocument();
     expect(screen.queryByText('正式服務日', { selector: '.span-case-name' })).not.toBeInTheDocument();
@@ -579,7 +585,7 @@ describe('Scheduling #scheduling query entry cutover candidate', () => {
       throw new Error(`Unexpected API path: ${url.pathname}`);
     });
 
-    const rendered = render(<StrictMode><App /></StrictMode>);
+    const rendered = await renderSchedulingRoute();
     await waitFor(() => expect(requestsAt(requests, STAFF_SUMMARY_ENDPOINT)).toHaveLength(1));
     const directoryRequest = requestsAt(requests, STAFF_SUMMARY_ENDPOINT)[0];
     expect(directoryRequest?.signal?.aborted).toBe(false);
@@ -600,7 +606,7 @@ describe('Scheduling #scheduling query entry cutover candidate', () => {
     authenticate();
     const requests = installFetchStub('ready');
 
-    render(<StrictMode><App /></StrictMode>);
+    await renderSchedulingRoute();
     await waitFor(() => expect(screen.getAllByText('CASE-SCH-011').length).toBeGreaterThan(0));
     const beforeControls = requests.length;
 
@@ -634,7 +640,7 @@ describe('Scheduling #scheduling query entry cutover candidate', () => {
       throw new Error(`Unexpected API path: ${url.pathname}`);
     });
 
-    render(<StrictMode><App /></StrictMode>);
+    await renderSchedulingRoute();
     await waitFor(() => expect(screen.getByText('目前沒有可顯示的服務人員摘要。')).toBeInTheDocument());
     expect(requestsAt(requests, STAFF_SUMMARY_ENDPOINT)).toHaveLength(1);
     expect(calendarRequests(requests)).toHaveLength(0);

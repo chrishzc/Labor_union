@@ -247,7 +247,13 @@ describe('Reports #reports cross-owner entry static subgate', () => {
     expect(screen.queryByRole('tab', {name:'補助案件統計表'})).not.toBeInTheDocument();
     const link=screen.getByRole('link',{name:'前往政府補助清單 →'});
     expect(link).toHaveAttribute('href','#finance?tab=government-list');
-    act(()=>{window.history.replaceState(null,'','#finance?tab=government-list');window.dispatchEvent(new HashChangeEvent('hashchange'));});
+    act(() => {
+      window.history.replaceState(null, '', '#finance?tab=government-list');
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
     await screen.findByRole('table',{name:'一般市民補助案件統計明細'});
     expect(window.location.hash).toBe('#finance?tab=government-list');
     // The subsidy workspace opens its own weekly report after navigation.

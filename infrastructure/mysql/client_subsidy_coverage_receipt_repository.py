@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from dataclasses import asdict, dataclass
-from typing import Any, Literal
+from typing import Any, Iterator, Literal, TypeAlias
 
 
 class SubsidyCoverageReceiptConflict(ValueError):
@@ -122,6 +122,9 @@ class CoverageReceiptPage:
     next_key: str | None
 
 
+CoverageReceipts: TypeAlias = tuple[StoredCoverageReceipt, ...] | SubsidyCoverageReceiptConflict
+
+
 def _prefix(case_no: str) -> str:
     if not _text(case_no, 50):
         raise SubsidyCoverageReceiptConflict("invalid_subsidy_coverage_case")
@@ -206,6 +209,54 @@ class MySqlClientSubsidyCoverageReceipts:
         page = decoded[:limit]
         return CoverageReceiptPage(page, page[-1].idempotency_key if len(decoded) > limit else None)
 
+    def iter_for_case(self, case_no: str, *, lock: bool = False) -> Iterator[StoredCoverageReceipt]:
+        after_key = None
+        while True:
+            page = self.list_for_case(case_no, after_key=after_key, lock=lock)
+            yield from page.receipts
+            if page.next_key is None:
+                return
+            after_key = page.next_key
+
+    def list_for_cases(self, case_nos: tuple[str, ...]) -> dict[str, CoverageReceipts]:
+        """Preload verified receipts for one bounded case-list chunk."""
+        result: dict[str, CoverageReceipts] = {}
+        rows_by_case: dict[str, list[dict[str, Any]]] = {}
+        params: list[str] = []
+        for case_no in dict.fromkeys(case_nos):
+            try:
+                prefix = _prefix(case_no)
+            except SubsidyCoverageReceiptConflict as error:
+                result[case_no] = error
+                continue
+            rows_by_case[case_no] = []
+            params.extend((case_no, prefix + "%", prefix))
+        if not rows_by_case:
+            return result
+
+        # Use the indexed key namespace and the requested case label so even a
+        # receipt stored under a different row case number reaches validation.
+        branch = (
+            _SELECT.replace("SELECT ", "SELECT %s AS requested_case_no, ", 1)
+            + _INDEX + "WHERE idempotency_key LIKE %s AND idempotency_key>%s"
+        )
+        with self._connection.cursor() as cursor:
+            cursor.execute(" UNION ALL ".join([branch] * len(rows_by_case))
+                           + " ORDER BY idempotency_key", tuple(params))
+            for row in cursor.fetchall():
+                rows_by_case[row["requested_case_no"]].append(row)
+        for case_no, rows in rows_by_case.items():
+            try:
+                receipts = tuple(_decode(row, case_no) for row in rows)
+                originals = {r.payload.payout_allocation_id: r for r in receipts if r.payload.reversal is None}
+                for receipt in receipts:
+                    if receipt.payload.reversal is not None:
+                        _verify_reversal_lineage(receipt.payload, originals.get(receipt.payload.payout_allocation_id))
+                result[case_no] = receipts
+            except SubsidyCoverageReceiptConflict as error:
+                result[case_no] = error
+        return result
+
     def list_active_for_source(
         self,
         case_no: str,
@@ -287,11 +338,7 @@ class MySqlClientSubsidyCoverageReceipts:
         if payload.reversal is None:
             return
         original = self.load(payload.case_no, payload.payout_allocation_id, lock=lock)
-        if (original is None or original.id != payload.reversal.original_receipt_id
-                or original.payload.government_period_receipt_id != payload.government_period_receipt_id
-                or original.payload.targets != payload.targets
-                or original.payload.lineage != payload.lineage):
-            raise SubsidyCoverageReceiptConflict("subsidy_coverage_reversal_lineage_mismatch")
+        _verify_reversal_lineage(payload, original)
 
     def _verify_source_rows(self, lineage: CoverageReceiptLineage) -> None:
         cash_ids = lineage.customer_receipt_ids
@@ -317,6 +364,14 @@ class MySqlClientSubsidyCoverageReceipts:
                     or any(row["case_no"] != lineage.case_no
                            or events.get(row["id"]) != row["obligation_identity"] for row in rows)):
                 raise SubsidyCoverageReceiptConflict("subsidy_coverage_target_proof_scope_mismatch")
+
+
+def _verify_reversal_lineage(payload: CoverageReceiptPayload, original: StoredCoverageReceipt | None) -> None:
+    if (payload.reversal is None or original is None or original.id != payload.reversal.original_receipt_id
+            or original.payload.government_period_receipt_id != payload.government_period_receipt_id
+            or original.payload.targets != payload.targets
+            or original.payload.lineage != payload.lineage):
+        raise SubsidyCoverageReceiptConflict("subsidy_coverage_reversal_lineage_mismatch")
 
 
 def _decode(row: dict[str, Any], case_no: str) -> StoredCoverageReceipt:

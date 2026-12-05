@@ -4,8 +4,8 @@ import json
 from dataclasses import asdict
 from subsystems.scheduling.holiday_maintenance import HolidayCaseRepricingResult
 from dataclasses import dataclass
-from collections.abc import Mapping, Sequence
-from typing import Literal, NotRequired, TypedDict
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Literal, NotRequired, TypedDict
 from pymysql.cursors import DictCursor
 from datetime import date
 from decimal import Decimal
@@ -400,34 +400,57 @@ def _holiday_priced_rows(
 def load_unadjusted_service_dates(cursor, generation_id, assignment_ids, service_days, *, lock):
     """Read normal-day history and its one-to-one path to current assignments."""
     suffix = " FOR UPDATE" if lock else ""
+
+    def read_dates(generation: int) -> tuple[Mapping[str, Any], ...]:
+        cursor.execute(
+            "SELECT assignment_id,work_date FROM staff_schedule "
+            "WHERE generation_id=%s AND is_work_day=1 AND service_hours_override IS NULL "
+            "ORDER BY assignment_id,work_date" + suffix, (generation,),
+        )
+        return tuple(cursor.fetchall())
+
+    def read_lineage(generation: int) -> tuple[Mapping[str, Any], ...]:
+        cursor.execute(_SERVICE_DATE_LINEAGE_SELECT + _SERVICE_DATE_REBUILD_WHERE + suffix, (generation,))
+        return tuple(cursor.fetchall())
+
+    return _unadjusted_service_dates(generation_id, assignment_ids, service_days, read_dates, read_lineage)
+
+
+_SERVICE_DATE_LINEAGE_SELECT = (
+    "SELECT lineage.new_assignment_id,old.id AS source_assignment_id,old.generation_id AS source_generation_id "
+    "FROM scheduling_rebuild_lineage lineage "
+    "JOIN scheduling_command_receipts receipt ON receipt.rebuild_event_id=lineage.rebuild_event_id "
+    "JOIN case_staff_assignments current_assignment ON current_assignment.id=lineage.new_assignment_id "
+    "JOIN case_staff_assignments old ON lineage.old_assignment_identity=CONCAT('assignment:',old.id)"
+)
+_SERVICE_DATE_LINEAGE_WHERE = (
+    " WHERE current_assignment.generation_id=%s AND old.case_no=current_assignment.case_no "
+    "AND old.staff_id=current_assignment.staff_id"
+)
+_SERVICE_DATE_LINEAGE_ORDER = " ORDER BY lineage.new_assignment_id,lineage.lineage_ordinal"
+_SERVICE_DATE_REBUILD_WHERE = (
+    _SERVICE_DATE_LINEAGE_WHERE + " AND receipt.command_family='orders_actual_start_rebuild'" + _SERVICE_DATE_LINEAGE_ORDER
+)
+
+
+def _unadjusted_service_dates(
+    generation_id: int, assignment_ids: tuple[int, ...], service_days: int,
+    read_dates: Callable[[int], tuple[Mapping[str, Any], ...]],
+    read_lineage: Callable[[int], tuple[Mapping[str, Any], ...]],
+) -> tuple[Mapping[str, Any], ...]:
     current_generation = generation_id
     identities = {assignment_id: assignment_id for assignment_id in assignment_ids}
     visited = set()
     while current_generation not in visited:
         visited.add(current_generation)
-        cursor.execute(
-            "SELECT assignment_id,work_date FROM staff_schedule "
-            "WHERE generation_id=%s AND is_work_day=1 AND service_hours_override IS NULL "
-            "ORDER BY assignment_id,work_date" + suffix, (current_generation,),
-        )
-        original = tuple(cursor.fetchall())
+        original = read_dates(current_generation)
         if len(original) == service_days:
             current_by_source = {source: current for current, source in identities.items()}
             if all(int(row["assignment_id"]) in current_by_source for row in original):
                 return tuple({"assignment_id": current_by_source[int(row["assignment_id"])],
                               "financial_assignment_identity": f"assignment:{int(row['assignment_id'])}",
                               "work_date": row["work_date"]} for row in original)
-        cursor.execute(
-            "SELECT lineage.new_assignment_id,old.id AS source_assignment_id,old.generation_id AS source_generation_id "
-            "FROM scheduling_rebuild_lineage lineage "
-            "JOIN scheduling_command_receipts receipt ON receipt.rebuild_event_id=lineage.rebuild_event_id "
-            "JOIN case_staff_assignments current_assignment ON current_assignment.id=lineage.new_assignment_id "
-            "JOIN case_staff_assignments old ON lineage.old_assignment_identity=CONCAT('assignment:',old.id) "
-            "WHERE current_assignment.generation_id=%s AND old.case_no=current_assignment.case_no "
-            "AND old.staff_id=current_assignment.staff_id AND receipt.command_family='orders_actual_start_rebuild' "
-            "ORDER BY lineage.new_assignment_id,lineage.lineage_ordinal" + suffix, (current_generation,),
-        )
-        sources = tuple(cursor.fetchall())
+        sources = read_lineage(current_generation)
         by_assignment = {int(row["new_assignment_id"]): int(row["source_assignment_id"]) for row in sources}
         source_generations = {int(row["source_generation_id"]) for row in sources}
         if (len(by_assignment) != len(sources) or len(set(by_assignment.values())) != len(sources)
@@ -442,16 +465,25 @@ def load_unadjusted_service_dates(cursor, generation_id, assignment_ids, service
 def _cancellation_floor_identities(cursor, generation_id, service_days, rows, *, lock):
     suffix = " FOR UPDATE" if lock else ""
     cursor.execute(
-        "SELECT lineage.new_assignment_id,old.id AS source_assignment_id,old.generation_id AS source_generation_id "
-        "FROM scheduling_rebuild_lineage lineage "
-        "JOIN scheduling_command_receipts receipt ON receipt.rebuild_event_id=lineage.rebuild_event_id "
-        "JOIN case_staff_assignments current_assignment ON current_assignment.id=lineage.new_assignment_id "
-        "JOIN case_staff_assignments old ON lineage.old_assignment_identity=CONCAT('assignment:',old.id) "
-        "WHERE current_assignment.generation_id=%s AND old.case_no=current_assignment.case_no "
-        "AND old.staff_id=current_assignment.staff_id AND receipt.command_family='orders_cancellation' "
-        "ORDER BY lineage.new_assignment_id,lineage.lineage_ordinal" + suffix, (generation_id,),
+        _SERVICE_DATE_LINEAGE_SELECT + _SERVICE_DATE_LINEAGE_WHERE
+        + " AND receipt.command_family='orders_cancellation'" + _SERVICE_DATE_LINEAGE_ORDER + suffix, (generation_id,),
     )
     lineage = tuple(cursor.fetchall())
+
+    def read_parent(parent_generation: int) -> tuple[Mapping[str, Any], ...]:
+        cursor.execute(
+            "SELECT id,staff_id FROM case_staff_assignments WHERE generation_id=%s ORDER BY id" + suffix,
+            (parent_generation,),
+        )
+        return load_payroll_service_dates(cursor, parent_generation, tuple(cursor.fetchall()), service_days, lock=lock)
+
+    return _with_cancellation_floor_identities(generation_id, rows, lineage, read_parent)
+
+
+def _with_cancellation_floor_identities(
+    generation_id: int, rows: tuple[Mapping[str, Any], ...], lineage: tuple[Mapping[str, Any], ...],
+    read_parent: Callable[[int], tuple[Mapping[str, Any], ...]],
+) -> tuple[Mapping[str, Any], ...]:
     if not lineage:
         return rows
     parents = {int(row["new_assignment_id"]): int(row["source_assignment_id"]) for row in lineage}
@@ -461,12 +493,7 @@ def _cancellation_floor_identities(cursor, generation_id, service_days, rows, *,
     parent_generation = next(iter(generations))
     if parent_generation >= generation_id:
         raise ValueError("payroll_assignment_lineage_invalid")
-    cursor.execute(
-        "SELECT id,staff_id FROM case_staff_assignments WHERE generation_id=%s ORDER BY id" + suffix,
-        (parent_generation,),
-    )
-    assignments = tuple(cursor.fetchall())
-    basis = load_payroll_service_dates(cursor, parent_generation, assignments, service_days, lock=lock)
+    basis = read_parent(parent_generation)
     identities = {int(row["assignment_id"]): row.get("financial_assignment_identity", f"assignment:{row['assignment_id']}")
                   for row in basis}
     return tuple(dict(row, financial_assignment_identity=identities.get(
@@ -474,6 +501,131 @@ def _cancellation_floor_identities(cursor, generation_id, service_days, rows, *,
         f"assignment:{parents[int(row['assignment_id'])]}" if int(row["assignment_id"]) in parents
         else row.get("financial_assignment_identity", f"assignment:{row['assignment_id']}"),
     )) for row in rows)
+
+
+@dataclass(frozen=True, slots=True)
+class BatchHolidayServiceDates:
+    schedules: Mapping[int, Sequence[Mapping[str, Any]]]
+    assignments: Mapping[int, Sequence[Mapping[str, Any]]]
+    rebuild_lineage: Mapping[int, Sequence[Mapping[str, Any]]]
+    cancellation_lineage: Mapping[int, Sequence[Mapping[str, Any]]]
+    receipts: Mapping[str, Sequence[Mapping[str, Any]]]
+    confirmations: Mapping[str, Sequence[Mapping[str, Any]]]
+    barriers: Mapping[str, int]
+    enabled_dates: frozenset[date]
+
+    def _payroll_dates(
+        self, generation_id: int, assignments: Sequence[Mapping[str, Any]], service_days: int,
+    ) -> tuple[Mapping[str, Any], ...]:
+        def days(generation: int, *, original: bool) -> tuple[Mapping[str, Any], ...]:
+            return tuple(sorted((
+                row for row in self.schedules.get(generation, ())
+                if row["is_work_day"] and (
+                    row["service_hours_override"] is None if original else row["effective_marker"] == 1
+                )
+            ), key=lambda row: (row["assignment_id"], row["work_date"])))
+
+        original = _unadjusted_service_dates(
+            generation_id, tuple(int(row["id"]) for row in assignments), service_days,
+            lambda generation: days(generation, original=True),
+            lambda generation: tuple(self.rebuild_lineage.get(generation, ())),
+        )
+        return _with_cancellation_floor_identities(
+            generation_id, original or days(generation_id, original=False),
+            tuple(self.cancellation_lineage.get(generation_id, ())),
+            lambda parent: self._payroll_dates(parent, self.assignments.get(parent, ()), service_days),
+        )
+
+    def priced_days(
+        self, generation_id: int, service_days: int, hours_per_day: Decimal,
+        effective_schedules: Sequence[Mapping[str, Any]],
+    ) -> tuple[HolidayPricedServiceDate, ...]:
+        all_assignments = self.assignments.get(generation_id, ())
+        assignments = tuple(row for row in all_assignments if row["status"] not in {"cancelled", "replaced"})
+        financial = self._payroll_dates(generation_id, assignments, service_days)
+        effective = tuple(row for row in effective_schedules if row["is_work_day"])
+        if not any(row["work_date"] in self.enabled_dates for row in effective):
+            return tuple(dict(row, holiday_hours=Decimal(0), holiday_hour_segments=()) for row in financial)
+        if not all_assignments:
+            raise HolidayServiceAttributionError("generation_case_binding")
+        bound_case = str(all_assignments[0]["case_no"])
+        versions = self.confirmations.get(bound_case, ())
+        current = next((row for row in versions if row["is_current"]), None)
+        receipts = _current_formal_receipts(
+            tuple(self.receipts.get(bound_case, ())), current,
+            {row["version"]: row["scheduling_version"] for row in versions}, self.barriers.get(bound_case),
+        )
+        return _holiday_priced_rows(
+            financial, effective, {int(row["id"]): int(row["staff_id"]) for row in assignments},
+            receipts, hours_per_day, self.enabled_dates,
+        )
+
+
+def load_batch_holiday_service_dates(
+    connection: Any, case_nos: tuple[str, ...], schedules: Mapping[int, Sequence[Mapping[str, Any]]],
+) -> BatchHolidayServiceDates | None:
+    from infrastructure.mysql.scheduling_holiday_query import MySqlSchedulingHolidayQuery
+
+    if not case_nos:
+        return None
+    marks = ",".join("%s" for _ in case_nos)
+    assignments: dict[int, list[Mapping[str, Any]]] = {}
+    rebuild: dict[int, list[Mapping[str, Any]]] = {}
+    cancellation: dict[int, list[Mapping[str, Any]]] = {}
+    receipts: dict[str, list[Mapping[str, Any]]] = {}
+    versions: dict[str, list[Mapping[str, Any]]] = {}
+    barriers: dict[str, int] = {}
+    dates = {row["work_date"] for rows in schedules.values() for row in rows
+             if row["is_work_day"] and row["effective_marker"] == 1}
+    enabled = frozenset()
+    if dates:
+        calendar = MySqlSchedulingHolidayQuery(connection).query(min(dates), max(dates), lock=False)
+        enabled = frozenset(day.holiday_date for day in calendar.holidays if day.is_double_pay_default)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT id,case_no,generation_id,staff_id,status FROM case_staff_assignments "
+            f"WHERE case_no IN ({marks}) AND generation_id IS NOT NULL ORDER BY id",
+            case_nos,
+        )
+        for row in cursor.fetchall():
+            assignments.setdefault(int(row["generation_id"]), []).append(row)
+        cursor.execute(
+            _SERVICE_DATE_LINEAGE_SELECT.replace(
+                "SELECT ", "SELECT current_assignment.generation_id,receipt.command_family,", 1,
+            )
+            + f" WHERE current_assignment.case_no IN ({marks}) AND old.case_no=current_assignment.case_no "
+            "AND old.staff_id=current_assignment.staff_id "
+            "AND receipt.command_family IN ('orders_actual_start_rebuild','orders_cancellation')"
+            + _SERVICE_DATE_LINEAGE_ORDER,
+            case_nos,
+        )
+        for row in cursor.fetchall():
+            grouped = rebuild if row["command_family"] == "orders_actual_start_rebuild" else cancellation
+            grouped.setdefault(int(row["generation_id"]), []).append(row)
+        if not dates.isdisjoint(enabled):
+            cursor.execute(
+                "SELECT case_no,id,reverse_receipt_id,result_snapshot,NULL AS version,NULL AS scheduling_version,"
+                "0 AS is_current,'receipt' AS kind FROM service_date_adjustment_receipts "
+                f"WHERE case_no IN ({marks}) "
+                "UNION ALL SELECT case_no,id,NULL,NULL,version,scheduling_version,is_current,'version' "
+                f"FROM confirmed_service_date_versions WHERE case_no IN ({marks}) "
+                "UNION ALL SELECT receipt.case_no,NULL,NULL,NULL,NULL,MAX(receipt.resulting_scheduling_version),0,'barrier' "
+                "FROM scheduling_command_receipts receipt JOIN order_actual_start_apply_receipts actual_receipt "
+                "ON actual_receipt.scheduling_command_receipt_id=receipt.id AND actual_receipt.case_no=receipt.case_no "
+                f"WHERE receipt.case_no IN ({marks}) AND receipt.command_family='orders_actual_start_rebuild' "
+                "AND JSON_CONTAINS_PATH(actual_receipt.result_snapshot,'one','$.service_date_adjustment_reset')=1 "
+                "GROUP BY receipt.case_no ORDER BY id",
+                (*case_nos, *case_nos, *case_nos),
+            )
+            for row in cursor.fetchall():
+                case_no = str(row["case_no"])
+                if row["kind"] == "receipt":
+                    receipts.setdefault(case_no, []).append(row)
+                elif row["kind"] == "version":
+                    versions.setdefault(case_no, []).append(row)
+                else:
+                    barriers[case_no] = int(row["scheduling_version"])
+    return BatchHolidayServiceDates(schedules, assignments, rebuild, cancellation, receipts, versions, barriers, enabled)
 
 
 def _validate_formal_targets(
@@ -588,6 +740,16 @@ def _load_formal_receipts(cursor, case_no, current_confirmation, suffix):
         "WHERE case_no=%s" + suffix, (case_no,),
     )
     confirmation_versions = {row["version"]: row["scheduling_version"] for row in cursor.fetchall()}
+    return _current_formal_receipts(
+        receipts, current_confirmation, confirmation_versions,
+        rebuild_barrier["resulting_scheduling_version"] if rebuild_barrier is not None else None,
+    )
+
+
+def _current_formal_receipts(
+    receipts: tuple[Mapping[str, Any], ...], current_confirmation: Mapping[str, Any] | None,
+    confirmation_versions: Mapping[int, int], barrier: int | None,
+) -> tuple[Mapping[str, Any], ...]:
     active_planned = {row["id"] for row in _planned_receipt_chain(receipts, current_confirmation)}
     active = []
     for row in receipts:
@@ -596,8 +758,7 @@ def _load_formal_receipts(cursor, case_no, current_confirmation, suffix):
             if row["id"] in active_planned:
                 active.append(row)
             continue
-        if (rebuild_barrier is None
-                or snapshot["scheduling_version"] > rebuild_barrier["resulting_scheduling_version"]):
+        if barrier is None or snapshot["scheduling_version"] > barrier:
             active.append(row)
     return tuple(active)
 

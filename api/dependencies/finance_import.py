@@ -278,7 +278,7 @@ def get_finance_case_list_query():
     import os
     from api.dependencies.orders_stage_projection import build_orders_stage_projection_application
     from infrastructure.line.messaging_api_adapter import LineMessagingApiAdapter
-    from infrastructure.mysql.case_list_accounting_repository import query_case_list_accounting
+    from infrastructure.mysql.case_list_accounting_repository import query_case_list_accounting_batch
     from infrastructure.mysql.order_summary_query_repository import MySqlOrderSummaryQueryRepository
     from subsystems.finance_import.case_list_query import CaseListSource, query_finance_case_list_page
     from subsystems.orders.summary_query import OrderSummaryQueryService
@@ -289,13 +289,7 @@ def get_finance_case_list_query():
             cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
 
         def read_cases(cases: dict[str, str]) -> dict[str, CaseListSource | None]:
-            result: dict[str, CaseListSource | None] = {}
-            for case_no, status in cases.items():
-                try:
-                    result[case_no] = query_case_list_accounting(connection, case_no, status)
-                except (LookupError, ValueError):
-                    result[case_no] = None
-            return result
+            return query_case_list_accounting_batch(connection, cases)
 
         def read_client_line_names(case_nos: tuple[str, ...]) -> dict[str, tuple[bool, str | None]]:
             if not case_nos:

@@ -2,13 +2,15 @@
 File: government_subsidy_period_repository.py
 Description: 政府補助整期核銷 MySQL repository，由上層單一交易擁有 commit。
 """
+from collections import defaultdict
 from dataclasses import replace
+from typing import Any
 from domains.government_subsidy.period_reconciliation import (
     PeriodReconciliationConflict, SubsidyPeriod, SubsidyPeriodLine,
 )
 from subsystems.government_subsidy.period_reconciliation import CasePeriodCoverage, PeriodBankRow, PeriodCoverage, SubsidyPeriodView,GovernmentAmountChange
 from subsystems.government_subsidy.reconciliation_register_query import (
-    ESTABLISHED_ORDER_STATUSES, _select_established_cases, project_receivable_estimate,
+    ESTABLISHED_ORDER_STATUSES, SubsidyReceivableEstimate, _select_established_cases, project_receivable_estimate,
 )
 
 
@@ -18,18 +20,50 @@ _RECOVERED = "(SELECT COALESCE(SUM(ledger.amount_ntd-COALESCE((SELECT SUM(revers
 
 def query_case_subsidy_amount(connection, case_no, *, lock=False):
     """S uses the government owner's calculation, independent of scheme/payables."""
-    from subsystems.government_subsidy.reconciliation_register_query import SubsidyReceivableEstimate
     sources = _select_established_cases(connection, None, None, case_no=case_no, lock=lock)
-    estimate = (project_receivable_estimate(sources[0],
-                require_frozen_rate=str(sources[0]['order_status']).startswith('歷史')) if len(sources) == 1
-                else SubsidyReceivableEstimate(None, 'subsidy_case_source_missing'))
+    estimate = _project_case_subsidy(sources)
     with connection.cursor() as cursor:
         cursor.execute('SELECT amount_mode,effective_ntd FROM government_subsidy_amount_controls WHERE case_no=%s'
                        + (' FOR UPDATE' if lock else ''), (case_no,))
         control = cursor.fetchone()
+    return _apply_subsidy_amount_control(estimate, control)
+
+
+def _project_case_subsidy(sources: list[dict]) -> SubsidyReceivableEstimate:
+    if len(sources) != 1:
+        return SubsidyReceivableEstimate(None, 'subsidy_case_source_missing')
+    source = sources[0]
+    return project_receivable_estimate(source, require_frozen_rate=str(source['order_status']).startswith('歷史'))
+
+
+def _apply_subsidy_amount_control(estimate: SubsidyReceivableEstimate, control: dict | None) -> SubsidyReceivableEstimate:
     if control and control['amount_mode'] == 'manual':
         return SubsidyReceivableEstimate(int(control['effective_ntd']), None)
     return estimate
+
+
+def query_case_subsidy_amount_batch(
+    connection: Any, case_nos: tuple[str, ...],
+) -> dict[str, SubsidyReceivableEstimate | LookupError | ValueError]:
+    if not case_nos:
+        return {}
+    sources: dict[str, list[dict]] = defaultdict(list)
+    for row in _select_established_cases(connection, None, None, case_nos=case_nos):
+        sources[row['case_no']].append(row)
+    marks = ','.join('%s' for _ in case_nos)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            f'SELECT case_no,amount_mode,effective_ntd FROM government_subsidy_amount_controls WHERE case_no IN ({marks})',
+            case_nos,
+        )
+        controls = {row['case_no']: row for row in cursor.fetchall()}
+    result: dict[str, SubsidyReceivableEstimate | LookupError | ValueError] = {}
+    for case_no in case_nos:
+        try:
+            result[case_no] = _apply_subsidy_amount_control(_project_case_subsidy(sources[case_no]), controls.get(case_no))
+        except (LookupError, ValueError) as error:
+            result[case_no] = error
+    return result
 
 
 class MySqlGovernmentSubsidyPeriodRepository:
