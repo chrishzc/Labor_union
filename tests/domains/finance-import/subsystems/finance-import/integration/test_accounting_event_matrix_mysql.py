@@ -447,18 +447,31 @@ def customer_refund():
     case, _ = new_case()
     bank(case, 12000, 1)
     cancel(case, [])
-    root = rows("SELECT obligation_identity,amount_due_ntd FROM client_obligations WHERE case_no=%s AND direction='payable_to_client' AND obligation_type='refund' AND status='open'", (case,))[0]
+    root = rows("SELECT obligation_identity,amount_due_ntd,due_date FROM client_obligations WHERE case_no=%s AND direction='payable_to_client' AND obligation_type='refund' AND status='open'", (case,))[0]
     account = '7' * 12 + case[-4:]
     write("INSERT INTO client_refund_recipient_snapshots(refund_obligation_identity,case_no,bank_code,bank_account,source_kind) VALUES (%s,%s,'0040000',%s,'synthetic-acceptance')", (root['obligation_identity'], case, account))
-    bid, _ = stage(case, int(root['amount_due_ntd']), 24, refund_account=account)
+    amount = int(root['amount_due_ntd'])
+    target_month = root['due_date'].strftime('%Y-%m')
+    client = http
+    assert client is not None
+
+    def exported_refund_amounts() -> list[int]:
+        report = checked(client.get(f'/api/v1/finance-reports/accounts-payable?target_month={target_month}'))
+        return [row['amount_ntd'] for row in report['rows']
+                if row['payment_type'] == 'client_refund' and case in row['case_numbers']]
+
+    assert exported_refund_amounts() == [amount]
+    bid, _ = stage(case, amount, 24, refund_account=account)
     owner_apply(f'/api/v1/orders/{case}/client-finance/refund', {'finance_import_row_ids': [bid], 'obligation_identities': [root['obligation_identity']]}, case=case, key=case + ':refund', versions={'account': 'account_version'})
     entry = rows("SELECT id FROM client_ledger_entries WHERE case_no=%s AND entry_type='refund'", (case,))[0]['id']
     assert rows('SELECT status FROM client_obligations WHERE obligation_identity=%s', (root['obligation_identity'],)) == [{'status': 'settled'}]
-    bid = classified_return(case, int(root['amount_due_ntd']), date(2026, 11, 25), 'client_refund_return')
+    assert exported_refund_amounts() == []
+    bid = classified_return(case, amount, date(2026, 11, 25), 'client_refund_return')
     owner_apply(f'/api/v1/orders/{case}/client-finance/refund-return',
                 {'finance_import_row_id': bid, 'refund_ledger_entry_id': entry},
                 case=case, key=case + ':refund-return', versions={'account': 'account_version'})
     assert rows('SELECT status FROM client_obligations WHERE obligation_identity=%s', (root['obligation_identity'],)) == [{'status': 'open'}]
+    assert exported_refund_amounts() == [amount]
 
 def partial_customer_refund():
     case, _ = new_case()
