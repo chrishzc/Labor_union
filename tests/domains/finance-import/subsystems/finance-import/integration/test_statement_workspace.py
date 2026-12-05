@@ -745,23 +745,66 @@ def test_historical_marker_rejects_non_historical_and_bank_backed_cases():
         banked.mark_historical("H1", "原因", {"old": "v1"}, "k2", "actor")
 
 
-def test_historical_marker_route_post_is_root_only():
+@pytest.mark.parametrize("root,banked,expected", [(False, False, 403), (True, False, 200), (True, True, 409)])
+def test_historical_marker_route_post_requires_root_and_no_bank_proof(
+    root: bool, banked: bool, expected: int,
+) -> None:
+    from unittest.mock import MagicMock
     from api.dependencies.admin_auth import AdminPrincipal, require_admin
     from api.dependencies.finance_import import get_accounting_workspace
-    from subsystems.finance_import.accounting_workspace import HistoricalAccountingMarker
-    class Application:
-        def mark_historical(self, case_no, reason, versions, key, actor):
-            return HistoricalAccountingMarker(case_no, reason, actor, "2026-11-02", ())
-    def principal(root):
-        return AdminPrincipal(id=1, username="root" if root else "admin", display_name="測試", role="admin", is_root=root, enabled=True)
+    from infrastructure.mysql.monthly_accounting_repository import MySqlMonthlyAccountingSource
+    from subsystems.client_finance.case_accounting_query import ClientCasePaymentTerms
+    from subsystems.finance_import.accounting_workspace import (
+        AccountingStatePort, AccountingWorkspace, HistoricalAccountingAmount, HistoricalAccountingMarker,
+    )
+
+    state = MagicMock(spec=AccountingStatePort)
+    state.case_client.return_value = "合成客戶"
+    state.dismissed.return_value = {}
+    state.marker.return_value = None
+    state.marker_command.return_value = None
+
+    def save_marker(
+        case_no: str, reason: str, actor: str, _versions: dict[str, str], _key: str,
+        amounts: tuple[HistoricalAccountingAmount, ...],
+    ) -> None:
+        state.marker.return_value = HistoricalAccountingMarker(case_no, reason, actor, "2026-11-02", amounts)
+
+    state.mark.side_effect = save_marker
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.fetchall.return_value = [{
+        "id": 101, "transaction_date": "2026-10-01", "direction": "incoming",
+        "credit": 10000, "debit": 0, "case_no": "H1", "format_id": "taishin", "government_proof": True,
+    }] if banked else []
+    application = AccountingWorkspace(
+        state, lambda *_args, **_kwargs: ((), ()), lambda *_args, **_kwargs: ((), ()),
+        bank=MySqlMonthlyAccountingSource(connection).case_bank_facts,
+        payment_terms=lambda _case: ClientCasePaymentTerms(historical_stages=True),
+    )
+    principal = AdminPrincipal(
+        id=1, username="root" if root else "admin", display_name="測試", role="admin", is_root=root, enabled=True,
+    )
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_admin] = lambda: principal
+    app.dependency_overrides[get_accounting_workspace] = lambda: application
     body = {"reason": "查無佐證", "source_versions": {}, "confirmed_unverifiable": True}
-    for root, expected in ((False, 403), (True, 200)):
-        app = FastAPI(); app.include_router(router)
-        app.dependency_overrides[require_admin] = lambda root=root: principal(root)
-        app.dependency_overrides[get_accounting_workspace] = Application
-        with TestClient(app) as client:
-            response = client.post("/cases/H1/accounting/historical-marker", json=body, headers={"Idempotency-Key": "k-root"})
-            assert response.status_code == expected
+    with TestClient(app) as client:
+        response = client.post("/cases/H1/accounting/historical-marker", json=body, headers={"Idempotency-Key": "k-root"})
+
+    assert response.status_code == expected
+    if expected == 200:
+        state.mark.assert_called_once()
+        state.commit.assert_called_once()
+    else:
+        state.mark.assert_not_called()
+        state.commit.assert_not_called()
+    if banked:
+        error = response.json()["detail"]["error"]
+        assert error["category"] == "conflict"
+        assert error["code"] == "historical_accounting_has_bank_transactions"
+        state.rollback.assert_called_once()
 
 
 def test_historical_marker_post_requires_root_and_case_list_excludes_marked_from_ongoing():

@@ -242,7 +242,8 @@ class StaffAccountingPort(Protocol):
 
 class AccountingWorkspace:
     def __init__(self, state: AccountingStatePort, client: ClientAccountingPort, staff: StaffAccountingPort,
-                 bank=None, subsidy=None, payment_terms=None, plan=None, cancellation=None, bank_memos=None,
+                 bank: Callable[[str], tuple[AccountingBankFact, ...]] | None = None,
+                 subsidy=None, payment_terms=None, plan=None, cancellation=None, bank_memos=None,
                  subsidy_plan_preview=None, subsidy_plan_apply=None, subsidy_detail=None, staff_availability=None,
                  case_total: Callable[..., int | None] | None = None,
                  subsidy_evidence: Callable[..., ReconciledSubsidyEvidence] | None = None,
@@ -376,7 +377,7 @@ class AccountingWorkspace:
             terms = self.payment_terms(case_no) if self.payment_terms is not None else ClientCasePaymentTerms()
             if not terms.historical_stages:
                 raise ValueError("historical_accounting_historical_case_required")
-            if current.transactions:
+            if current.transactions or (self.bank is not None and self.bank(case_no)):
                 raise AccountingConflict("historical_accounting_has_bank_transactions")
             if self.state.marker(case_no):
                 if self.state.marker_command(key) == (case_no, reason, actor, versions):
