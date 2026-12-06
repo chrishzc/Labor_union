@@ -1,5 +1,6 @@
 import os
 import re
+from dataclasses import replace
 from datetime import date
 
 import pymysql
@@ -407,17 +408,32 @@ def test_full_subsidy_direct_scheme_staff_payable_never_reaches_export_rows():
             cursor.execute("INSERT INTO staff_bank_accounts VALUES (1,7,1,'012','synthetic-a'),(2,8,1,'012','synthetic-b')")
             cursor.execute("INSERT INTO staff_obligations(obligation_identity,case_no,staff_id,amount_due_ntd,due_date,direction,status,payroll_version) VALUES ('staff:full','CASE-FULL',7,12000,'2026-10-15','payable_to_staff','open',1)")
             cursor.execute("INSERT INTO staff_obligations(obligation_identity,case_no,staff_id,amount_due_ntd,due_date,direction,status,payroll_version) VALUES ('staff:citizen','CASE-CITIZEN',8,30000,'2026-10-15','payable_to_staff','open',1)")
-        base = dict(manual_scheme='direct', historical_scheme='unknown', historical_conflict=False,
-                    order_status='訂單完成', staff_paid_ntd=0, staff_subsidy_paid_ntd=0,
-                    customer_subsidy_paid_ntd=0, government_received_ntd=0,
-                    has_customer_subsidy_payable=False, confirmation_source='manual')
+        citizen_facts = SubsidyHandoffFacts(
+            manual_scheme="direct",
+            historical_scheme="unknown",
+            historical_conflict=False,
+            order_status="訂單完成",
+            total_ntd=30000,
+            subsidy_ntd=12000,
+            customer_amount_ntd=30000,
+            customer_paid_ntd=30000,
+            staff_paid_ntd=0,
+            staff_subsidy_paid_ntd=0,
+            customer_subsidy_paid_ntd=0,
+            government_received_ntd=0,
+            has_customer_subsidy_payable=False,
+            confirmation_source="manual",
+        )
+        full_subsidy_facts = replace(
+            citizen_facts,
+            total_ntd=12000,
+            customer_amount_ntd=0,
+            customer_paid_ntd=0,
+            full_subsidy_order=True,
+        )
         handoffs = {
-            'CASE-FULL': decide_subsidy_handoff(SubsidyHandoffFacts(
-                **base, total_ntd=12000, subsidy_ntd=12000, customer_amount_ntd=0,
-                customer_paid_ntd=0, full_subsidy_order=True)),
-            'CASE-CITIZEN': decide_subsidy_handoff(SubsidyHandoffFacts(
-                **base, total_ntd=30000, subsidy_ntd=12000, customer_amount_ntd=30000,
-                customer_paid_ntd=30000)),
+            "CASE-FULL": decide_subsidy_handoff(full_subsidy_facts),
+            "CASE-CITIZEN": decide_subsidy_handoff(citizen_facts),
         }
         staff = MySqlStaffPayableExportSource(connection, case_query=handoffs.__getitem__).load(date(2026, 10, 15))
         exported = aggregate_accounts_payable_rows(staff, ())
@@ -535,7 +551,9 @@ def test_formal_refund_writeoff_and_return_drive_export_amounts():
             cursor.execute(
                 "SELECT id FROM client_ledger_entries WHERE case_no=%s AND entry_type='refund' ORDER BY id ASC",
                 (case_no,))
-            refund_entry_id = cursor.fetchone()["id"]
+            refund_entry = cursor.fetchone()
+            assert refund_entry is not None, "formal refund must create a ledger entry"
+            refund_entry_id = refund_entry["id"]
         apply(ClientRefundReversalSelection(
             case_no, ClientFinanceCorrectionType.REFUND_RETURN,
             bank_fact_identities=(str(return_row),), reversal_target_identities=(str(refund_entry_id),)),
@@ -635,5 +653,3 @@ def test_saved_direct_scheme_from_database_drives_formal_staff_export():
     finally:
         connection.close()
         _drop_database()
-
-
