@@ -353,6 +353,22 @@ jobs:
           npm test --
           src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/compact_case_drawer.test.tsx
           -t 隔離
+      - name: Verify Sinopac partial payout without subsidy installments
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        env:
+          DB_DATABASE: lu_test_subsidy_b_underpay_${{ github.run_id }}_${{ github.run_attempt }}
+          SUBSIDY_CONFIRMATION_MYSQL: "1"
+        run: |
+          python - <<'PYSETUP'
+          import os
+          from argparse import Namespace
+          from scripts.bootstrap_disposable_mysql_schema import bootstrap
+          database = os.environ['DB_DATABASE']
+          assert database.startswith('lu_test_subsidy_b_underpay_')
+          bootstrap(Namespace(host='127.0.0.1', port=3307, user='root', password='',
+                              database=database, confirm_database=database))
+          PYSETUP
+          python -m pytest -vv tests/domains/finance-import/subsystems/finance-import/integration/test_subsidy_confirmation_mysql.py::test_sinopac_underpayment_preserves_unsplit_payable
       - name: Check Python types and lint at the affected boundaries
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         env:

@@ -545,10 +545,19 @@ class MySqlStaffPayoutRepository:
         if selection.event_type is StaffPayoutEventType.PAYOUT and bank_rows and subsidy_split is None:
             from dataclasses import replace
             sinopac_full = _sinopac_full_settlement_allowed(cursor, bank_rows, obligation_rows, obligations)
+            sinopac_partial = (
+                selection.difference_mode is StaffPayoutDifferenceMode.UNDERPAYMENT
+                and explicit_scheme is None
+                and any(row.get("requires_funding_split") and not row.get("has_installments")
+                        for row in obligation_rows)
+                and _sinopac_unsplit_underpayment_allowed(
+                    self._connection, cursor, bank_rows, obligation_rows, obligations, lock=lock,
+                )
+            )
             limits = {}
             for row in obligation_rows:
                 if not row.get("has_installments"):
-                    if row.get('requires_funding_split') and not sinopac_full:
+                    if row.get('requires_funding_split') and not (sinopac_full or sinopac_partial):
                         raise ValueError('staff_installment_funding_unconfirmed')
                     continue
                 formats = {source['format_id'] for source in bank_rows}
@@ -810,6 +819,10 @@ def _read_account_version(cursor, staff_id, *, lock, nowait=False):
 
 def _sinopac_full_settlement_allowed(cursor, bank_rows, obligation_rows, obligations) -> bool:
     """Allow Sinopac full payout when no installments or Taishin subsidy payouts exist."""
+    return _sinopac_unsplit_settlement_allowed(cursor, bank_rows, obligation_rows, obligations)
+
+
+def _sinopac_unsplit_settlement_allowed(cursor, bank_rows, obligation_rows, obligations, *, partial=False) -> bool:
     if not bank_rows or not obligation_rows:
         return False
     if any(row.get("format_id") not in _SINOPAC_PAYOUT_FORMATS for row in bank_rows):
@@ -824,11 +837,36 @@ def _sinopac_full_settlement_allowed(cursor, bank_rows, obligation_rows, obligat
         bank_total += amount.amount
     from domains.staff_payables.reconciliation import project_staff_payable
     remaining_total = sum(project_staff_payable(item).balance.amount for item in obligations)
-    if not (0 < bank_total <= remaining_total <= bank_total + 100):
+    if partial:
+        if not 0 < bank_total < remaining_total:
+            return False
+    elif not 0 < bank_total <= remaining_total <= bank_total + 100:
         return False
     for row in obligation_rows:
         paid, unconfirmed = _funding_settlements(cursor, row["obligation_identity"])
         if unconfirmed or paid["subsidy"] > 0:
+            return False
+    return True
+
+
+def _sinopac_unsplit_underpayment_allowed(
+    connection, cursor, bank_rows, obligation_rows, obligations, *, lock: bool,
+) -> bool:
+    from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
+    from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
+
+    if any(row.get("direction") != "outgoing" for row in bank_rows):
+        return False
+    if any(row.get("subsidy_plan_scheme") == "direct" or not row.get("case_no") for row in obligation_rows):
+        return False
+    if not _sinopac_unsplit_settlement_allowed(cursor, bank_rows, obligation_rows, obligations, partial=True):
+        return False
+    state = MySqlAccountingWorkspaceState(connection)
+    for case_no in sorted({row["case_no"] for row in obligation_rows}):
+        terms = query_case_payment_terms(connection, case_no)
+        if (terms.full_subsidy_eligibility is not False
+                or (terms.funding is not None and terms.funding.full_subsidy)
+                or state.arrangement(case_no, for_update=lock).direct_confirmed):
             return False
     return True
 

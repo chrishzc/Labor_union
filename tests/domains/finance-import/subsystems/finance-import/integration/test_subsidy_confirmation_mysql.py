@@ -2438,6 +2438,93 @@ def test_unset_scheme_never_auto_selects_or_creates_obligations_despite_complete
     assert queried.scheme_pending_reason is None
 
 
+
+@pytest.mark.parametrize(("selected_scheme", "full_subsidy"), [
+    (None, False), ("split", False), ("split", True), ("split", None),
+], ids=["no-scheme", "unsplit-scheme-one", "full-subsidy-blocked", "unknown-eligibility-blocked"])
+def test_sinopac_underpayment_preserves_unsplit_payable(connection, selected_scheme, full_subsidy):
+    import hashlib
+    import json
+    from decimal import Decimal
+
+    from api.dependencies.staff_payout import build_staff_payout_application
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from domains.staff_payables.reconciliation import StaffPayoutDifferenceMode, StaffPayoutEventType
+    from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
+    from subsystems.client_finance.pricing_configuration import pricing_payload
+    from subsystems.staff_payables.payout_reconciliation import (
+        StaffPayoutApplyRequest, StaffPayoutReconciliationError, StaffPayoutSelection,
+    )
+
+    case, name, identity = seed(connection, full_subsidy is not None, "split", paid=False, total=26000)
+    if selected_scheme:
+        _save_manual_plan(connection, case, selected_scheme, event_only=True)
+    with connection.cursor() as q:
+        if full_subsidy:
+            pricing = CasePricingTerms(
+                "補助市民", IdentityRule.SOCIAL, Decimal("100"), HourlyRates(260, 260), HourlyRates(260, 260),
+            )
+            q.execute("UPDATE clients SET identity_status='補助市民' WHERE case_no=%s", (case,))
+            q.execute(
+                "INSERT INTO case_pricing_events(case_no,resulting_revision,pricing_json,actor,reason,created_at_utc) "
+                "VALUES(%s,2,%s,'synthetic','full subsidy',UTC_TIMESTAMP(6))", (case, json.dumps(pricing_payload(pricing))),
+            )
+            q.execute("UPDATE orders SET pricing_revision=2,pricing_override_event_id=%s WHERE case_no=%s",
+                      (q.lastrowid, case))
+            q.execute("UPDATE government_subsidy_amount_controls SET computed_ntd=26000,effective_ntd=26000 "
+                      "WHERE case_no=%s", (case,))
+        q.execute("SELECT staff_id FROM staff_obligations WHERE obligation_identity=%s", (identity,))
+        staff_id = int(q.fetchone()["staff_id"])
+        account = f"9{staff_id:011d}"
+        q.execute("INSERT INTO staff_bank_accounts(staff_id,bank_code,branch_code,account_no,is_primary) "
+                  "VALUES(%s,'807','0011',%s,1)", (staff_id, account))
+        q.execute("INSERT INTO finance_import_batches(format_id,sheet_name,header_row,row_count) "
+                  "VALUES('sinopac','synthetic underpayment',1,1)")
+        batch = q.lastrowid
+        q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,batch_id,format_id,transaction_date,"
+                  "debit,direction,memo,bank_references,matched_identity_ids,warnings,raw_payload,classification_type) "
+                  "VALUES(%s,%s,'sinopac','2026-10-15',12000,'outgoing',%s,%s,%s,'[]','{}','staff_payout')",
+                  (hashlib.sha256((case + ":underpayment").encode()).hexdigest(), batch, name,
+                   json.dumps({"交易參考編號": account}), json.dumps([f"staff:{staff_id}"])))
+        bank_id = str(q.lastrowid)
+    connection.commit()
+    assert query_case_payment_terms(connection, case).full_subsidy_eligibility is full_subsidy
+    app = build_staff_payout_application(connection)
+    correlation = CorrelationId(case + ":partial")
+    if selected_scheme:
+        with pytest.raises(StaffPayoutReconciliationError, match="staff_installment_funding_unconfirmed"):
+            app.preview(StaffPayoutSelection(StaffPayoutEventType.PAYOUT, (bank_id,), (identity,)), correlation)
+    selection = StaffPayoutSelection(StaffPayoutEventType.PAYOUT, (bank_id,), (identity,),
+        difference_mode=StaffPayoutDifferenceMode.UNDERPAYMENT)
+    if full_subsidy is not False:
+        with pytest.raises(StaffPayoutReconciliationError, match="staff_installment_funding_unconfirmed"):
+            app.preview(selection, correlation)
+        with connection.cursor() as q:
+            q.execute("SELECT COUNT(*) AS n FROM staff_payout_events WHERE finance_import_row_id=%s", (bank_id,))
+            assert q.fetchone()["n"] == 0
+        return
+    preview = app.preview(selection, correlation)
+    with connection.cursor() as q:
+        q.execute("SELECT COUNT(*) AS n FROM staff_payout_events WHERE finance_import_row_id=%s", (bank_id,))
+        assert q.fetchone()["n"] == 0
+    command = StaffPayoutApplyRequest(
+        selection, ExpectedVersion(preview.staff_payables_version), ExpectedVersion(preview.bank_facts_version),
+        preview.fingerprint, IdempotencyKey(case + ":partial"), ActorContext("synthetic"), "核銷實付", correlation,
+    )
+    assert app.apply(command).resulting_status.value == "partially_paid"
+    assert app.apply(command).resulting_status.value == "partially_paid"
+    with connection.cursor() as q:
+        q.execute("SELECT COUNT(*) AS n FROM staff_payout_events WHERE finance_import_row_id=%s", (bank_id,))
+        assert q.fetchone()["n"] == 1
+        q.execute("SELECT obligation_amount_ntd,net_paid_ntd,balance_ntd FROM staff_payable_projections "
+                  "WHERE obligation_identity=%s", (identity,))
+        assert q.fetchone() == {"obligation_amount_ntd": 26000, "net_paid_ntd": 12000, "balance_ntd": 14000}
+        q.execute("SELECT COUNT(*) AS n FROM staff_obligation_installments WHERE obligation_identity=%s", (identity,))
+        assert q.fetchone()["n"] == 0
+        q.execute("SELECT scheme FROM finance_case_subsidy_plan_events WHERE case_no=%s ORDER BY version", (case,))
+        assert [row["scheme"] for row in q.fetchall()] == ([selected_scheme] if selected_scheme else [])
+
+
 @pytest.mark.parametrize('full_subsidy', [False, True], ids=['ordinary-citizen', 'full-subsidy-exempt'])
 def test_sinopac_exact_reconciliation_succeeds_without_scheme_then_manual_selection_and_switch_freeze(
     connection, full_subsidy,
