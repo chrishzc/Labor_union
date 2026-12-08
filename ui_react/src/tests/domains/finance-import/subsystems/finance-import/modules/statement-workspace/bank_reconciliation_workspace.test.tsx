@@ -1360,7 +1360,7 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     } finally { readCase.mockRestore(); window.location.hash = ''; }
   });
 
-  it('opens the shared review entry directly and requires a reason to exclude', async () => {
+  it('opens the shared review entry directly and allows excluding without a reason', async () => {
     window.location.hash = '#finance?tab=bank';
     let excluded = false;
     vi.mocked(financeImportQueryClient.listBankTransactions).mockImplementation(async () => ({
@@ -1374,11 +1374,10 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
       expect(screen.queryByRole('dialog', { name: '待核對交易明細' })).not.toBeInTheDocument();
       const review = within(screen.getByRole('dialog', { name: '核對交易' }));
       fireEvent.click(await review.findByRole('button', { name: '移除誤匯入明細' }));
-      expect(review.getByRole('button', { name: '確認移除' })).toBeDisabled();
-      fireEvent.change(review.getByLabelText('移除原因'), { target: { value: '與案件無關' } });
+      expect(review.getByRole('button', { name: '確認移除' })).toBeEnabled();
       fireEvent.click(review.getByRole('button', { name: '確認移除' }));
       await screen.findByText('目前沒有符合條件的銀行交易資料。');
-      expect(financeImportQueryClient.excludeBankTransaction).toHaveBeenCalledWith(sinopac.row_id, '與案件無關');
+      expect(financeImportQueryClient.excludeBankTransaction).toHaveBeenCalledWith(sinopac.row_id, '');
     } finally { readCase.mockRestore(); window.location.hash = ''; }
   });
 

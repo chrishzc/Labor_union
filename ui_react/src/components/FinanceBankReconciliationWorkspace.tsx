@@ -135,8 +135,8 @@ export function BankTransactionReviewActions({ row, offerPairing, disabled, onBu
     {reason === null ? <button type="button" className="finance-btn-secondary" disabled={disabled}
       onClick={() => { setError(''); setReason(''); }}>移除誤匯入明細</button> : (
       <section className="bank-fact-card" aria-label="移除誤匯入明細">
-        <label>移除原因<textarea maxLength={500} value={reason} disabled={disabled} onChange={event => setReason(event.target.value)} /></label>
-        <button type="button" className="finance-btn-primary" disabled={disabled || !reason.trim()} onClick={() => void run(
+        <label>移除原因（選填）<textarea maxLength={500} value={reason} disabled={disabled} onChange={event => setReason(event.target.value)} /></label>
+        <button type="button" className="finance-btn-primary" disabled={disabled} onClick={() => void run(
           () => financeImportQueryClient.excludeBankTransaction(row.row_id, reason.trim()), onExcluded, '移除未確認，請重新查詢。',
         )}>確認移除</button>
         <button type="button" className="finance-btn-secondary" disabled={disabled} onClick={() => { setReason(null); setError(''); }}>取消移除</button>

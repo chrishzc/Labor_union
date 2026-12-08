@@ -109,7 +109,7 @@ def test_automatic_source_conflict_stops_before_canonical_write(monkeypatch):
     assert raised.value.error.code == 'automatic_first_schedule_already_effective'
 
 
-def test_office_preview_requires_reason_when_signed_allocation_changes():
+def test_office_preview_allows_empty_reason_when_signed_allocation_changes():
     cursor = _Cursor()
     days = tuple(date(2030, 1, day) for day in (1, 2, 3))
     cursor.commitment_days = [{"staff_id": staff_id, "service_date": day} for staff_id, day in zip((7, 8, 8), days)]
@@ -124,8 +124,7 @@ def test_office_preview_requires_reason_when_signed_allocation_changes():
             cursor, "CASE-1", days, (17,), lock=False, execution_reader=execution_reader, office_preview=True,
         )
 
-    with pytest.raises(ValueError, match="office_schedule_reallocation_reason_required"):
-        verify(execution_days)
+    assert verify(execution_days) == 11
     reason = "已協調"
     assert verify(execution_days) == 11
     assert all("FOR UPDATE" not in statement for statement in cursor.statements)

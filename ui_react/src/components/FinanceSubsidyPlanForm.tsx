@@ -61,7 +61,7 @@ function FinanceDirectArrangement({caseNo,version,onSaved}: {
    baseline:{原因:''},busy:busy||unknown,discard:()=>{setReason('');pending.current=null;},
  });
  async function submit() {
-   if (busy || !reason.trim()) return;
+   if (busy) return;
    const request = pending.current ?? {
      command: {action:'withdraw_direct' as const,reason:reason.trim(),expected_version:version}, key:crypto.randomUUID(),
    };
@@ -87,11 +87,11 @@ function FinanceDirectArrangement({caseNo,version,onSaved}: {
  return <form ref={form} onSubmit={event=>{event.preventDefault();void submit();}}>
    <fieldset disabled={busy}>
      <legend>撤回政府直接退給客戶安排</legend>
-     <label>撤回原因
+     <label>撤回原因（選填）
        <textarea value={reason} maxLength={500} disabled={unknown} onChange={event=>setReason(event.target.value)} />
      </label>
      {error && <p role="alert">{error}</p>}
-     <button type="submit" className="finance-btn-primary" disabled={!reason.trim()}>
+     <button type="submit" className="finance-btn-primary" disabled={busy}>
        {unknown?'確認原直退操作結果':'撤回直退安排'}
      </button>
    </fieldset>

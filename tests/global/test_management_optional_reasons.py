@@ -13,7 +13,12 @@ from api.schemas.staff_availability import StaffAvailabilityApplyBody
 from api.schemas.staff_registry_mutation import StaffBankAccountApplyRequest
 from api.schemas.staff_retirement import StaffLifecycleTransitionInput
 from api.routes.client_deposit_skip import ApplyBody as DepositSkipApplyBody
+from api.routes.accounting_differences import DifferenceBody
+from api.routes.finance_import import ExcludeBankTransactionBody
+from api.routes.finance_statement_workspace import HistoricalAccountingBody
 from api.routes.order_reopen import OrderReopenApplyBody
+from api.schemas.finance_import import ArrangementBody
+from api.schemas.historical_service_accounting import HistoricalAttributionApplyBody
 from api.routes.service_date_confirmation import ServiceDateApplyBody, HistoricalArrangementApplyBody
 from api.routes.contract_signing import ManualContractAttestationBody
 from domains.staff.retirement import StaffLifecycleFact, StaffLifecycleState, StaffLifecycleTransition, build_transition
@@ -40,6 +45,11 @@ IDENTITY = {"idempotency_key": "management-save-1", "correlation_id": "managemen
     (ServiceDateApplyBody, {"service_dates": ["2026-10-21"], "expected_order_version": 1, "expected_scheduling_version": 2, "preview_fingerprint": FINGERPRINT}),
     (HistoricalArrangementApplyBody, {"segments": [{"staff_id": 1, "service_dates": ["2026-10-21"]}], "expected_order_version": 1, "expected_scheduling_version": 2, "expected_confirmed_version": 3, "preview_fingerprint": FINGERPRINT}),
     (ManualContractAttestationBody, {"confirmation_method": "phone"}),
+    (ExcludeBankTransactionBody, {}),
+    (HistoricalAccountingBody, {"confirmed_unverifiable": True, "source_versions": {}}),
+    (ArrangementBody, {"action": "confirm_direct", "expected_version": 0}),
+    (HistoricalAttributionApplyBody, {"caregivers": [{"staff_id": 1, "actual_service_days": 5}], "evidence": "測試佐證", "preview_fingerprint": FINGERPRINT}),
+    (DifferenceBody, {"identity": "obligation:1", "action": "loss", "expected_version": 0, "key": "difference-1"}),
 ])
 def test_operator_reason_can_be_omitted_or_blank(model, payload):
     assert model.model_validate(payload).reason == ""

@@ -32,7 +32,7 @@ class DismissCustomerBindingReminder(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
     subject_reference: int = Field(gt=0)
     case_no: str = Field(min_length=1, max_length=50)
-    reason: str = Field(min_length=1, max_length=500)
+    reason: str = Field(default="", max_length=500)
     idempotency_key: str = Field(min_length=1, max_length=128)
 
 

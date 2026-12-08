@@ -21,6 +21,17 @@ def test_staff_can_cancel_only_while_request_is_pending():
         actor_is_staff=True,
         reason="行程變更",
     ) is StaffLeaveRequestStatus.CANCELLED
+    assert transition_request(
+        StaffLeaveRequestStatus.PENDING,
+        action="cancel",
+        actor_is_staff=True,
+        reason="",
+    ) is StaffLeaveRequestStatus.CANCELLED
+    assert transition_request(
+        StaffLeaveRequestStatus.PENDING,
+        action="cancel",
+        actor_is_staff=True,
+    ) is StaffLeaveRequestStatus.CANCELLED
     with pytest.raises(StaffLeaveRequestDomainError) as error:
         transition_request(
             StaffLeaveRequestStatus.ACCEPTED_FOR_PROCESSING,

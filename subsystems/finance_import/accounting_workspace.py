@@ -332,7 +332,7 @@ class AccountingWorkspace:
 
     def confirm_arrangement(self, case_no: str, action: str, reason: str, expected_version: int, key: str, actor: str):
         reason = reason.strip()
-        if action not in {"confirm_direct", "withdraw_direct"} or not reason or len(reason) > 500 or not key.strip() or expected_version < 0:
+        if action not in {"confirm_direct", "withdraw_direct"} or len(reason) > 500 or not key.strip() or expected_version < 0:
             raise ArrangementNotReady("arrangement_command_invalid")
         command = (case_no, expected_version, action, reason, actor)
         self.state.begin()
@@ -363,7 +363,8 @@ class AccountingWorkspace:
             raise
 
     def mark_historical(self, case_no: str, reason: str, versions: dict[str, str], key: str, actor: str):
-        if not reason.strip() or not key.strip():
+        reason = reason.strip()
+        if not key.strip():
             raise ValueError("historical_accounting_reason_required")
         self.state.begin()
         try:

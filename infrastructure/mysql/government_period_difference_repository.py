@@ -146,7 +146,7 @@ def apply_government_difference(repository,command):
 
 def _correct_case(cursor,command,view):
     item=next((i for i in view.amount_controls if i.case_no==command.identity),None)
-    if not item or not command.reason.strip():
+    if not item:
         raise PeriodReconciliationConflict('subsidy_case_amount_invalid')
     after=item.computed_ntd if command.action=='adopt_calculation' else command.amount_ntd
     if after is None or after<0:

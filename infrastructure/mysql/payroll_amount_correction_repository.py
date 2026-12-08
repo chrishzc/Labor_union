@@ -201,7 +201,7 @@ class MySqlPayrollAmountRepository:
             if cursor.fetchone():
                 raise PayrollAmountConflict('historical_case_already_settled')
             item=next((r for r in self.query(command.case_no).items if r.identity==command.identity),None)
-            if not item or not command.reason.strip():
+            if not item:
                 raise PayrollAmountConflict('payroll_amount_target_invalid')
             decision=payroll_amount_decision(item.mode,item.effective_ntd,item.computed_ntd,command.action,command.amount_ntd)
             _persist_amount(self.connection,cursor,command.case_no,item.identity,decision.mode,item.computed_ntd,decision.effective_ntd,

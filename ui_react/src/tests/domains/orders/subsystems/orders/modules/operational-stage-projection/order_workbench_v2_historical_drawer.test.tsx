@@ -290,7 +290,7 @@ async function previewHistoricalOrderStart() {
   fireEvent.click(editor.getByRole('button', { name: '更正全案實際開始日' }));
   fireEvent.change(editor.getByLabelText('更正後的全案實際開始日'), { target: { value: command.order_actual_start_date } });
   fireEvent.change(editor.getByLabelText('服務日期依據'), { target: { value: command.evidence } });
-  fireEvent.change(editor.getByLabelText('更正原因'), { target: { value: '核對原始紀錄' } });
+  fireEvent.change(editor.getByLabelText('更正原因（選填）'), { target: { value: '核對原始紀錄' } });
   fireEvent.click(editor.getByRole('button', { name: '預覽實際開始日更正' }));
   await editor.findByText('原日期 2026-09-03，儲存日期 2026-09-02');
   return { editor, command, preview, facts };
@@ -324,7 +324,7 @@ async function openHistoricalDateDraft() {
   fireEvent.click(within(within(editor).getByRole('region', { name: /陳月嫂/ })).getByRole('button', { name: /服務日期 2026-09-03/ }));
   fireEvent.click(within(within(editor).getByRole('region', { name: /林月嫂/ })).getByRole('button', { name: /服務日期 2026-09-06/ }));
   fireEvent.change(within(editor).getByLabelText('服務日期依據'), { target: { value: '逐日簽到紀錄' } });
-  fireEvent.change(within(editor).getByLabelText('更正原因'), { target: { value: '核對後更正' } });
+  fireEvent.change(within(editor).getByLabelText('更正原因（選填）'), { target: { value: '核對後更正' } });
   return { editor, facts, serviceDates: [{ staff_id: 42, service_dates: ['2026-09-03'] }, { staff_id: 43, service_dates: ['2026-09-06'] }] };
 }
 
@@ -788,7 +788,7 @@ describe('historical Drawer immutable evidence boundary', () => {
     expect(within(first).getByText('負責 1 日')).toBeVisible();
     expect(within(second).getByText('負責 1 日')).toBeVisible();
     fireEvent.change(within(editor).getByLabelText('服務日期依據'), { target: { value: command.evidence } });
-    fireEvent.change(within(editor).getByLabelText('更正原因'), { target: { value: '補登逐日班表' } });
+    fireEvent.change(within(editor).getByLabelText('更正原因（選填）'), { target: { value: '補登逐日班表' } });
     fireEvent.click(within(editor).getByRole('button', { name: '預覽班表與薪資' }));
     await within(editor).findByRole('heading', { name: '核對正式班表日期' });
     expect(mocks.attributionPreview).toHaveBeenCalledWith('CASE-FUTURE', command);
@@ -854,7 +854,7 @@ describe('historical Drawer immutable evidence boundary', () => {
       fireEvent.change(within(editor).getByLabelText(label), { target: { value } });
     }
     fireEvent.change(within(editor).getByLabelText('服務更正依據'), { target: { value: '已簽名服務紀錄' } });
-    fireEvent.change(within(editor).getByLabelText('更正原因'), { target: { value: '更正實際時段' } });
+    fireEvent.change(within(editor).getByLabelText('更正原因（選填）'), { target: { value: '更正實際時段' } });
     mocks.attributionPreview.mockResolvedValue(attributionPreview({
       client_delta_ntd: 0, subsidy_delta_ntd: 0,
       service_facts: [{ assignment_identity: 'assignment:42', before, after }],

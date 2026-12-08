@@ -339,6 +339,30 @@ def test_cancellation_fee_initializes_only_client_finance_with_approved_terms():
     assert workflow.apply(request) == receipt
 
 
+def test_cancellation_fee_without_reason_previews_and_applies():
+    from api.routes.order_cancellation import OrderCancellationPreviewBody
+
+    facts = _facts()
+    terms = ClientPaymentTermsRootFacts("policy", MoneyNTD(100), 2, date(2026, 7, 1), date(2026, 8, 1))
+    facts = replace(facts, order=replace(facts.order, service_started=False),
+                    scheduling=CancellationSchedulingFacts("CASE-1", None, None, ()),
+                    client_finance=None, payroll=None, initial_client_payment_terms=terms)
+    body = OrderCancellationPreviewBody.model_validate(
+        {"confirmed_service_days": [], "fee_ntd": 500, "fee_reason": ""})
+    assert body.fee_reason == ""
+    repo = _Repository(facts)
+    workflow = _workflow(repo)
+    preview = workflow.preview("CASE-1", (), 500, "")
+    impact = preview.client_finance_impact
+    assert impact is not None and impact.cancellation_settlement is not None
+    assert impact.cancellation_settlement.additional_charge_due_ntd == 500
+    request = replace(_request(preview), confirmed_service_days=(), expected_scheduling_version=None,
+                      expected_client_finance_version=None, expected_payroll_version=None,
+                      fee_ntd=500, fee_reason="")
+    receipt = workflow.apply(request)
+    assert receipt.client_finance_version == 1 and repo.commits == 1
+
+
 def test_large_cancellation_fee_preview_serializes_exact_decimal_values():
     from api.routes.order_cancellation import _preview_payload
     from api.schemas.order_cancellation import OrderCancellationPreviewView

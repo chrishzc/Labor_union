@@ -114,11 +114,9 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
   const staffDirectory = useStaffIdentityDirectory();
   const [officeStaff, setOfficeStaff] = useState<typeof officeScheduleStaff | null>(null);
   const [officeEditingOverride, setOfficeEditingOverride] = useState<boolean | null>(null);
-  const [officeReasonRequired, setOfficeReasonRequired] = useState(false);
   useEffect(() => {
     setOfficeEditingOverride(null);
     setOfficeStaff(null);
-    setOfficeReasonRequired(false);
   }, [caseNo]);
   const [working, setWorking] = useState<WorkingAction>(null);
   const [queryView, setQueryView] = useState<ServiceDateConfirmationQueryView | null>(null);
@@ -636,7 +634,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
       setStartDate(start.current_actual_start_date ?? start.planned_start_date);
       setPrecision(null); setSuggestedDates([]); setRestWeekdays(null); setReason('');
       setAdjustmentCase(null); setOfficeStaff(null); setOfficeEditingOverride(null);
-      setOfficeReasonRequired(false); setSavedSchedule(null);
+      setSavedSchedule(null);
       finishStartConfirmation();
       setBasisNotice(null);
       setSuccess('實際開始日及重排服務日期已儲存。');
@@ -748,7 +746,6 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
   const cancelOfficeEditing = () => {
     setOfficeEditingOverride(false);
     setOfficeStaff(null);
-    setOfficeReasonRequired(false);
     setAllocation({});
     setRestWeekdays(null);
     setSuccess(null);
@@ -820,7 +817,6 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
       setSuccess('班表已儲存並回讀正式排班。');
       setOfficeEditingOverride(false);
       setOfficeStaff(null);
-      setOfficeReasonRequired(false);
       onObserved?.();
     } catch (caught) {
       const rejected = !request.receipt && (caught instanceof OrderMutationError || caught instanceof ApiHttpError)
@@ -830,9 +826,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
       }
       if (renderedCaseNo.current === caseNo) {
         setError(request.receipt ? '班表已提交，請重新讀取結果。' : errorMessage(caught));
-        if (rejected && request.office && caught.code === 'office_schedule_reallocation_reason_required') {
-          setOfficeReasonRequired(true);
-        } else if (rejected && isServiceDateConflict(caught)) {
+        if (rejected && isServiceDateConflict(caught)) {
           conflict = errorMessage(caught);
         }
       }
@@ -854,8 +848,6 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
     && !needsBasisUpdate && !inputInvalid && !manualNeedsReview && !startUnresolved && !actualStart?.service_data_locked;
   const canSaveSchedule = canSave && !!startDate && scheduleSegments !== null
     && scheduleDates.length === requiredDateCount;
-  const scheduleReasonRequired = officeSchedule && (officeStaff !== null || officeReasonRequired);
-  const needsScheduleReason = scheduleReasonRequired && !reason.trim();
   const missingOfficeDates = multiCaregiverEditing && selectedOfficeStaff.length > 1
     && scheduleDates.some(date => !selectedOfficeStaff.some(person => person.staff_id === scheduleAllocation[date]));
   const emptyOfficeBlock = multiCaregiverEditing && selectedOfficeStaff.length > 1
@@ -864,7 +856,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
     ? `請先回到服務日期月曆選滿 ${requiredDateCount} 個服務日，再進行月嫂分配。`
     : missingOfficeDates ? '請分配所有服務日。'
     : emptyOfficeBlock ? '請為每位月嫂分配服務日，或移除未排班的月嫂。'
-    : needsScheduleReason ? '請填寫調整原因及協調依據。' : null;
+    : null;
 
   useEffect(() => {
     if (initialCalculation.current === caseNo || queryView?.case_no !== caseNo || queryView.current_dates.length > 0
@@ -1128,7 +1120,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
               else next[date] = staffId;
               return next;
             })} />}
-          {effectiveServiceDates === null && <label className="service-date-reason">{scheduleReasonRequired ? '調整原因及協調依據（必填）' : '原因（選填）'}<textarea required={scheduleReasonRequired} maxLength={500} value={reason} disabled={working !== null || !!scheduleRecovery || isRecoveryActive} onChange={event => setReason(event.target.value)} /></label>}
+          {effectiveServiceDates === null && <label className="service-date-reason">原因（選填）<textarea maxLength={500} value={reason} disabled={working !== null || !!scheduleRecovery || isRecoveryActive} onChange={event => setReason(event.target.value)} /></label>}
           <div className="service-date-footer">
             {schedulePending && multiCaregiverEditing && !scheduleRecovery && working === null && officeScheduleIssue &&
               <p>{officeScheduleIssue}</p>}
@@ -1137,7 +1129,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
             {!schedulePending && effectiveServiceDates === null && queryView.current_dates.length > 0 &&
               <p>雙方確認後會依服務日期自動排班。</p>}
             {effectiveServiceDates ? onOpenArrangement && <button type="button" onClick={onOpenArrangement}>查看排班結果 →</button> : <button type="button" className="order-v2-open-drawer service-date-primary"
-              disabled={schedulePending ? working !== null || (!scheduleRecovery && (!canSaveSchedule || needsScheduleReason)) : !canSave}
+              disabled={schedulePending ? working !== null || (!scheduleRecovery && !canSaveSchedule) : !canSave}
               onClick={() => void (schedulePending ? runScheduleSave() : runApply(true))}>
               {working === 'apply' ? '儲存並確認中…' : schedulePending
                 ? scheduleRecovery ? scheduleRecovery.receipt ? '重新讀取班表' : '確認原儲存結果'

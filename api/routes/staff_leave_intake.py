@@ -361,10 +361,9 @@ def cancel_staff_leave_request(
             "leave_request_stale": "請假待辦已由其他人更新；請重新查詢目前狀態後再決定是否取消。",
             "leave_request_state_conflict": "此請假已受理或結束，月嫂只能自行取消尚未受理的申請；請重新查詢狀態，需撤回已受理申請時請聯繫工會。",
             "leave_request_not_found": "找不到本人這筆請假待辦；請重新查詢本人的申請。",
-            "leave_request_reason_required": "取消請假必須填寫原因；請補上取消原因後重新送出。",
         }
-        status = 404 if code == "leave_request_not_found" else 422 if code == "leave_request_reason_required" else 409
-        category = "not_found" if status == 404 else "validation" if status == 422 else "conflict"
+        status = 404 if code == "leave_request_not_found" else 409
+        category = "not_found" if status == 404 else "conflict"
         raise typed_http_error(status, category, code, messages.get(code, "目前無法取消這筆請假；請重新查詢最新狀態或聯繫工會。"), "staff-leave-cancel") from error
     except ValueError as error:
         if str(error) != "leave_request_idempotency_conflict":

@@ -192,7 +192,7 @@ class ArrangementApplyView(_StrictModel):
 
 class ArrangementBody(_StrictModel):
     action: Literal["confirm_direct", "withdraw_direct"]
-    reason: str = Field(min_length=1, max_length=500)
+    reason: str = Field(default="", max_length=500)
     expected_version: int = Field(ge=0, strict=True)
 
 

@@ -324,7 +324,7 @@ def list_bank_transactions(
 
 class ExcludeBankTransactionBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    reason: str = Field(min_length=1, max_length=500)
+    reason: str = Field(default="", max_length=500)
 
 
 class PairBankTransactionBody(BaseModel):
@@ -370,7 +370,7 @@ def exclude_bank_transaction(
 ):
     correlation = CorrelationId(_request_correlation(request))
     reason = body.reason.strip()
-    if row_id < 1 or not reason:
+    if row_id < 1:
         _raise_validation_error(ValueError("bank_exclusion_invalid"), correlation)
     try:
         result = application.workflow.exclude_unreconciled_bank_row(

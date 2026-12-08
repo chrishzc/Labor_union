@@ -120,7 +120,7 @@ def _case_view(case):
 class HistoricalAccountingBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirmed_unverifiable: StrictBool
-    reason: str = Field(min_length=1, max_length=500)
+    reason: str = Field(default="", max_length=500)
     source_versions: dict[str, str]
 
 

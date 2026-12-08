@@ -264,8 +264,6 @@ class OfficialServiceDateCorrectionWorkflow:
                           preview_fingerprint: str, actor: str, reason: str,
                           idempotency_key: str, correlation_id: str,
                           adopt_calculated_amounts: bool = False) -> OfficialDateReceipt:
-        if not reason.strip():
-            raise ValueError("service_attribution_reason_required")
         command_fingerprint = fingerprint_payload({
             "case_no": case_no, **change.selection_payload(),
             **({"adopt_calculated_amounts": True} if adopt_calculated_amounts else {}),

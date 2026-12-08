@@ -617,7 +617,6 @@ def _require_exact_commitment_days(cursor, case_no, execution_days, lock_ids, *,
         if not office_preview or office_reallocation:
             raise
         require_exact_commitment_execution(*verification, **options, office_reallocation=True)
-        raise ValueError("office_schedule_reallocation_reason_required") from None
     return commitment_id
 
 

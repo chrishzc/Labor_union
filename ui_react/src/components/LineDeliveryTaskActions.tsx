@@ -35,7 +35,7 @@ export function LineDeliveryTaskActions({id,onCommitted,surface='detail'}:{
     try {
       const raw=sessionStorage.getItem(storageKey);
       if(raw){
-        const saved=z.strictObject({task_id:z.number().int().positive(),action:z.literal('cancel'),key:z.string().uuid(),reason:z.string().min(1)}).parse(JSON.parse(raw));
+        const saved=z.strictObject({task_id:z.number().int().positive(),action:z.literal('cancel'),key:z.string().uuid(),reason:z.string()}).parse(JSON.parse(raw));
         if(saved.task_id!==id)throw new Error('scope mismatch');
         intent.current={action:saved.action,key:saved.key,reason:saved.reason};setReason(saved.reason);setReview(true);
       } else {
@@ -58,7 +58,6 @@ export function LineDeliveryTaskActions({id,onCommitted,surface='detail'}:{
       ? canRetry || intent.current?.action === 'retry'
       : view?.handling.allowed_actions.some(item => item === 'cancel' || item === 'close') || intent.current?.action === 'cancel';
     if(locked.current || recoveryError || !allowed)return;
-    if(action==='cancel' && !reason.trim()){setError('請填寫結清原因。');return;}
     if(intent.current && intent.current.action!==action){setError('前次操作結果尚未確認，請重新核對原操作。');return;}
     locked.current=true;setBusy(true);setError('');setNotice('');
     intent.current??={action,key:crypto.randomUUID(),reason:reason.trim()};
@@ -101,8 +100,8 @@ export function LineDeliveryTaskActions({id,onCommitted,surface='detail'}:{
           <button className="np-button" disabled={busy || !!recoveryError} onClick={()=>setReview(true)}>不再寄送／結清</button>
           {review && <div aria-label="結清範圍">
             <p>這項操作只會停止本筆通知後續寄送，並留下停止寄送的原因。</p>
-            <label>結清原因<input value={reason} disabled={busy || intent.current!==null} onChange={event=>setReason(event.target.value)} /></label>
-            <button className="np-button" disabled={busy || !reason.trim()} onClick={()=>void control('cancel')}>確認結清寄送工作</button>
+            <label>結清原因（選填）<input value={reason} disabled={busy || intent.current!==null} onChange={event=>setReason(event.target.value)} /></label>
+            <button className="np-button" disabled={busy} onClick={()=>void control('cancel')}>確認結清寄送工作</button>
           </div>}
         </>}
     </>}

@@ -19,7 +19,6 @@ class StaffLeaveRequestStatus(StrEnum):
 class StaffLeaveRequestIssue(StrEnum):
     INVALID_DATE_RANGE = "leave_request_invalid"
     INVALID_TRANSITION = "leave_request_state_conflict"
-    REASON_REQUIRED = "leave_request_reason_required"
     RECEIPT_CONFLICT = "leave_request_receipt_conflict"
 
 
