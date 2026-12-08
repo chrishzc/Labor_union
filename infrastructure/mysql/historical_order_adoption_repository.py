@@ -173,11 +173,11 @@ class MySqlHistoricalOrderAdoptionRepository:
         )
 
     def _synchronize_completed_subsidy_return(self, request, receipt_id):
-        from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_return
+        from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_outcomes
         from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 
         with self._connection.cursor() as cursor:
-            synchronize_terminal_subsidy_return(
+            synchronize_terminal_subsidy_outcomes(
                 cursor, request.row.case_no, actor=ActorContext(request.actor),
                 key=IdempotencyKey(request.idempotency_key), correlation_id=CorrelationId(request.correlation_id),
                 source_family="historical-order-adoption", source_id=receipt_id,

@@ -215,13 +215,69 @@ it('已保存先墊後退可用同一方案預檢並補建，不必切換方案'
   blocker:null,preview_fingerprint:fingerprint});
  vi.mocked(financeAccountingClient.saveSubsidyPlan).mockResolvedValue({case_no:caseNo,applied_version:2,plan:saved});
  const onSaved=vi.fn();
- wrapper(<FinanceSubsidyPlanForm caseNo={caseNo} source={original} allowAdvanceRecovery onSaved={onSaved} onBack={vi.fn()}/>);
+ wrapper(<FinanceSubsidyPlanForm caseNo={caseNo} source={original} reconfirmationRequired onSaved={onSaved} onBack={vi.fn()}/>);
  await waitFor(()=>expect(screen.getByRole('button',{name:'確認補建退款'})).toBeEnabled());
  fireEvent.click(screen.getByRole('button',{name:'確認補建退款'}));
  await waitFor(()=>expect(onSaved).toHaveBeenCalledWith(saved));
  expect(vi.mocked(financeAccountingClient.saveSubsidyPlan).mock.calls[0][1]).toEqual({
   scheme:'advance',expected_version:1,preview_fingerprint:fingerprint,
  });
+});
+it.each([
+ {scheme:'split', evidenceChanged:true, subsidyInstallmentNtd:12000, button:'重新確認方案'},
+ {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:null, button:'確認補建分期'},
+ {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:0, button:'確認補建分期'},
+ {scheme:'direct', evidenceChanged:true, subsidyInstallmentNtd:12000, button:'重新確認方案'},
+ {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:6000, button:'確認補建分期'},
+ {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:12000, button:'儲存方案'},
+ {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:12000, clientOnlyStaff:true, button:'儲存方案'},
+ {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:null, caseSubsidy:0, button:'儲存方案'},
+] as const)('同方案確認依帳務狀態放行 %o',async(scenario)=>{
+ const {scheme,evidenceChanged,subsidyInstallmentNtd,button} = scenario;
+ const caseSubsidy = scenario.caseSubsidy ?? 12000;
+ const missingInstallments = caseSubsidy > (subsidyInstallmentNtd ?? 0);
+ const base = facts();
+ const original = {case_no:caseNo,version:1,events:[{version:1,scheme,actor:'甲',created_at:'2026-12-03T00:00:00Z'}]};
+ const saved = {...original,version:2};
+ const fingerprint = 'e'.repeat(64);
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({
+  ...base,
+  scheme:evidenceChanged ? 'unknown' : scheme,
+  scheme_conflict:evidenceChanged,
+  scheme_pending_reason:evidenceChanged ? 'subsidy_confirmation_evidence_changed' : null,
+  subsidy_plan:original,
+  subsidy_ntd:caseSubsidy,
+  staff_items:[{...base.staff_items[0],funding_portions:subsidyInstallmentNtd === null ? [] : [
+   {funding_kind:'subsidy',amount_ntd:subsidyInstallmentNtd,due_date:null,settled_ntd:0,remaining_ntd:subsidyInstallmentNtd},
+  ]}, ...('clientOnlyStaff' in scenario ? [{
+   ...base.staff_items[0],identity:'staff:client-only',funding_portions:[
+    {funding_kind:'client' as const,amount_ntd:5000,due_date:null,settled_ntd:0,remaining_ntd:5000},
+   ],
+  }] : [])],
+ });
+ const order = await ordersQueryClient.getOrderDetail(caseNo);
+ vi.mocked(ordersQueryClient.getOrderDetail).mockResolvedValue({...order,order_status:'訂單完成'});
+ vi.mocked(financeAccountingClient.previewSubsidyPlan).mockResolvedValue({
+  case_no:caseNo,scheme,plan_version:1,subsidy_ntd:12000,total_ntd:30000,
+  confirmation_only:false,blocker:null,preview_fingerprint:fingerprint,
+  payables:missingInstallments ? [{identity:'staff:1',recipient:'staff:subsidy',amount_ntd:12000,due_date:null}] : [],
+ });
+ vi.mocked(financeAccountingClient.saveSubsidyPlan).mockResolvedValue({case_no:caseNo,applied_version:2,plan:saved});
+ wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+ fireEvent.click(await screen.findByRole('button',{name:'設定補助方案'}));
+ const submit = screen.getByRole('button',{name:button});
+ if (!evidenceChanged && !missingInstallments) {
+  expect(submit).toBeDisabled();
+  expect(financeAccountingClient.previewSubsidyPlan).not.toHaveBeenCalled();
+  expect(financeAccountingClient.saveSubsidyPlan).not.toHaveBeenCalled();
+  return;
+ }
+ await waitFor(()=>expect(submit).toBeEnabled());
+ expect(financeAccountingClient.previewSubsidyPlan).toHaveBeenCalledWith(caseNo,{scheme,expected_version:1},expect.anything());
+ fireEvent.click(submit);
+ await waitFor(()=>expect(financeAccountingClient.saveSubsidyPlan).toHaveBeenCalledWith(
+  caseNo,{scheme,expected_version:1,preview_fingerprint:fingerprint},expect.any(String),
+ ));
 });
 it.each(['split','advance','direct'] as const)('證據待重確認時可預檢並保存原方案 %s',async(scheme)=>{
  const event={version:1,scheme,actor:'甲',created_at:'2026-12-03T00:00:00Z'};
@@ -233,10 +289,10 @@ it.each(['split','advance','direct'] as const)('證據待重確認時可預檢�
  vi.mocked(financeAccountingClient.saveSubsidyPlan).mockResolvedValue({case_no:caseNo,applied_version:2,plan:saved});
  const onSaved=vi.fn();
  wrapper(<FinanceSubsidyPlanForm caseNo={caseNo} source={original} fullSubsidy={scheme === 'split'}
-  reconfirmationRequired onSaved={onSaved} onBack={vi.fn()}/>);
- await waitFor(()=>expect(screen.getByRole('button',{name:'儲存方案'})).toBeEnabled());
+  reconfirmationRequired confirmationEvidenceChanged onSaved={onSaved} onBack={vi.fn()}/>);
+ await waitFor(()=>expect(screen.getByRole('button',{name:'重新確認方案'})).toBeEnabled());
  expect(financeAccountingClient.previewSubsidyPlan).toHaveBeenCalledWith(caseNo,{scheme,expected_version:1},expect.any(AbortSignal));
- fireEvent.click(screen.getByRole('button',{name:'儲存方案'}));
+ fireEvent.click(screen.getByRole('button',{name:'重新確認方案'}));
  await waitFor(()=>expect(onSaved).toHaveBeenCalledWith(saved));
  expect(financeAccountingClient.saveSubsidyPlan).toHaveBeenCalledWith(caseNo,{
   scheme,expected_version:1,preview_fingerprint:fingerprint,
@@ -248,9 +304,9 @@ it('全額免自備重確認仍阻擋不相容的原方案',async()=>{
   subsidy_ntd:12000,total_ntd:12000,confirmation_only:false,payables:[],blocker:'full_subsidy_scheme_source_conflict',
   preview_fingerprint:'e'.repeat(64)});
  wrapper(<FinanceSubsidyPlanForm caseNo={caseNo} source={original} fullSubsidy
-  reconfirmationRequired onSaved={vi.fn()} onBack={vi.fn()}/>);
+  reconfirmationRequired confirmationEvidenceChanged onSaved={vi.fn()} onBack={vi.fn()}/>);
  await screen.findByRole('alert');
- expect(screen.getByRole('button',{name:'儲存方案'})).toBeDisabled();
+ expect(screen.getByRole('button',{name:'重新確認方案'})).toBeDisabled();
  expect(screen.queryByRole('radio',{name:/客戶先墊後退/})).not.toBeInTheDocument();
  expect(financeAccountingClient.saveSubsidyPlan).not.toHaveBeenCalled();
 });
@@ -1728,10 +1784,10 @@ it('有逐人薪資試算時仍無正式應付，逐人顯示應付狀態',async
  const availabilityEl=await screen.findByRole('region',{name:'歷史月嫂應付依據'});
  const availability=within(availabilityEl);
  expect(availability.getByText('合成月嫂甲')).toBeVisible();
- expect(availability.getByText('合成月嫂甲').parentElement).toHaveTextContent('可建帳，尚未同步');
+ expect(availabilityEl).not.toHaveTextContent('可建帳，尚未同步');
  expect(availability.getByText('合成月嫂甲').parentElement).toHaveTextContent('薪資試算 NT$ 48,000，尚未建帳');
  expect(availability.getByText('合成月嫂乙')).toBeVisible();
- expect(availability.getByText('合成月嫂乙').parentElement).toHaveTextContent('應付來源待核對');
+ expect(availabilityEl).not.toHaveTextContent('應付來源待核對');
  expect(availabilityEl).not.toHaveTextContent('缺少本人的有效計薪費率');
  expect(availability.getByText('合成月嫂乙').parentElement).not.toHaveTextContent('NT$ 48,000');
  const table=screen.getByRole('region',{name:'月嫂薪資與核銷明細，可左右捲動'});
@@ -1752,7 +1808,7 @@ it('已建立應付但付款日與補助流向未定時顯示付款安排待確�
  expect(table).toHaveTextContent('尚無已核銷出款');
  expect(table).toHaveTextContent('付款安排待確認');
  expect(table).not.toHaveTextContent('待排程出款');
- expect(screen.getByText('已有正式應付')).toBeVisible();
+ expect(screen.queryByText('已有正式應付')).not.toBeInTheDocument();
  expect(screen.queryByText('原正式應付缺少到期日，金額與付款紀錄保留。')).not.toBeInTheDocument();
  expect(screen.queryByText('應付來源待核對')).not.toBeInTheDocument();
 });
@@ -1929,8 +1985,8 @@ it('多人中一位來源缺項仍保留他人正式應付與原日期',async()=
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
  const source=within(await screen.findByRole('region',{name:'歷史月嫂應付依據'}));
  expect(source.getByText('缺項月嫂')).toBeVisible();expect(source.getByText('已確認月嫂')).toBeVisible();
- expect(source.getByText('已確認月嫂').parentElement).toHaveTextContent('已有正式應付');
- expect(source.getByText('缺項月嫂').parentElement).toHaveTextContent('應付來源待核對');
+ expect(source.queryByText('已有正式應付')).not.toBeInTheDocument();
+ expect(source.queryByText('應付來源待核對')).not.toBeInTheDocument();
  expect(source.queryByText('缺少歷史服務量依據。')).not.toBeInTheDocument();
  const formal=within(screen.getByRole('region',{name:'月嫂薪資與核銷明細，可左右捲動'})).getByRole('row',{name:/已確認月嫂/});
  expect(formal).toHaveTextContent('2026-11-03');expect(formal).toHaveTextContent('NT$ 30,000');

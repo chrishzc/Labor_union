@@ -333,7 +333,7 @@ class MySqlHistoricalServiceCompletionWriter:
         )
         from infrastructure.mysql.automatic_client_accounting import (
             synchronize_client_refund_at_completion,
-            synchronize_terminal_subsidy_return,
+            synchronize_terminal_subsidy_outcomes,
         )
         from subsystems.payroll.historical_baseline_obligation_sync import synchronize_historical_payroll
 
@@ -347,14 +347,14 @@ class MySqlHistoricalServiceCompletionWriter:
             event_id = persist_order_lifecycle_impact(
                 cursor, command, historical_payroll_sync=payroll_snapshot,
             )
-            synchronize_terminal_subsidy_return(
-                cursor, request.case_no, actor=request.actor, key=request.idempotency_key,
-                correlation_id=request.correlation_id, source_family="historical-service-completion",
-                source_id=event_id,
-            )
             synchronize_client_refund_at_completion(
                 cursor, request.case_no, key=request.idempotency_key.value,
                 actor=request.actor.actor_id, reason=request.reason,
+            )
+            synchronize_terminal_subsidy_outcomes(
+                cursor, request.case_no, actor=request.actor, key=request.idempotency_key,
+                correlation_id=request.correlation_id, source_family="historical-service-completion",
+                source_id=event_id,
             )
         return HistoricalServiceCompletionReceipt(
             request.case_no,

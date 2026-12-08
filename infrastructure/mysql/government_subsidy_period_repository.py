@@ -263,10 +263,10 @@ class MySqlGovernmentSubsidyPeriodRepository:
             # The government receipt and a newly confirmed customer return share this outer UoW.
             from hashlib import sha256
             from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
-            from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_return
+            from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_outcomes
             for line in view.lines:
                 child_key = 'government-return:' + sha256((key + ':' + line.case_no).encode()).hexdigest()
-                synchronize_terminal_subsidy_return(cursor, line.case_no, actor=ActorContext(actor),
+                synchronize_terminal_subsidy_outcomes(cursor, line.case_no, actor=ActorContext(actor),
                     key=IdempotencyKey(child_key), correlation_id=CorrelationId('government-period:' + str(identity)),
                     source_family='government-period', source_id=identity)
             from infrastructure.mysql.client_subsidy_obligation_writer import attempt_subsidy_coverage

@@ -151,7 +151,6 @@ def test_service_completion_keeps_payroll_outcome_in_event_and_receipt(monkeypat
         assert active_cursor is cursor
         assert case_no == "CASE-1"
         assert source_id == 92
-        assert "orders_domain_outbox" in cursor.calls[-1][0]
         accounting_calls.append("subsidy")
 
     def synchronize_refund(active_cursor, case_no, *, key, actor, reason):
@@ -159,10 +158,11 @@ def test_service_completion_keeps_payroll_outcome_in_event_and_receipt(monkeypat
         assert (case_no, key, actor, reason) == (
             request.case_no, request.idempotency_key.value, request.actor.actor_id, request.reason,
         )
+        assert "orders_domain_outbox" in cursor.calls[-1][0]
         accounting_calls.append("general_refund")
 
     monkeypatch.setattr(
-        "infrastructure.mysql.automatic_client_accounting.synchronize_terminal_subsidy_return",
+        "infrastructure.mysql.automatic_client_accounting.synchronize_terminal_subsidy_outcomes",
         synchronize_subsidy,
     )
     monkeypatch.setattr(
@@ -202,7 +202,7 @@ def test_service_completion_keeps_payroll_outcome_in_event_and_receipt(monkeypat
     writer = MySqlHistoricalServiceCompletionWriter(connection)
     receipt = writer.persist_service_completion(request, candidate)
 
-    assert accounting_calls == ["subsidy", "general_refund"]
+    assert accounting_calls == ["general_refund", "subsidy"]
     _, event = cursor.calls[1]
     assert event[1] == "historical_service_period_elapsed"
     snapshot = json.loads(event[-1])

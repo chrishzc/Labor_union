@@ -12,8 +12,9 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import re
-from typing import Iterator, Mapping
+from typing import Iterator, Mapping, cast
 
+from pymysql.cursors import DictCursor
 from pymysql.err import IntegrityError, OperationalError
 
 from domains.client_finance.reconciliation import (
@@ -228,10 +229,6 @@ class MySqlClientReceiptReconciliationRepository:
                     fully_settled=stage in self._settled_stages,
                     receipt_amounts={identity:allocated.get(identity,0) for identity in identities},
                     purpose='projection' if selection.payment_stage is not None else 'projection:'+stage.value)
-            from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_return
-            synchronize_terminal_subsidy_return(cursor, selection.case_no, actor=request.actor,
-                key=request.idempotency_key, correlation_id=request.correlation_id,
-                source_family="client-receipt", source_id=resulting_version, advance_version=False)
 
     def establish_overage_refund(self, candidate, resulting_version) -> None:
         if candidate.status is not ReconciliationStatus.OVERAGE:
@@ -391,6 +388,16 @@ class MySqlClientReceiptReconciliationRepository:
                     "subsidy coverage lock contention requires exact retry"
                 ) from error
             raise
+
+        # Coverage owns the NOWAIT lock on formal payout allocations.
+        from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_outcomes
+
+        with _mysql_cursor(self._connection) as cursor:
+            synchronize_terminal_subsidy_outcomes(
+                cast(DictCursor, cursor), receipt.case_no, actor=request.actor,
+                key=request.idempotency_key, correlation_id=request.correlation_id,
+                source_family="client-receipt", source_id=receipt.account_version, advance_version=False,
+            )
 
     def query(self, case_no: str) -> dict[str, object]:
         with _mysql_cursor(self._connection) as cursor:

@@ -26,8 +26,6 @@ import {useUnsavedChanges,useUnsavedNavigation} from './UnsavedChanges';
 import {ApiHttpError} from '../api/shared/typed_errors';
 import {FinanceSubsidyPlanForm,FinanceCaseBankMemos,subsidyPlanLabels,subsidyPlanTargets} from './FinanceSubsidyPlanForm';
 import {CaseManualSupplementWorkbench} from './CaseManualSupplementWorkbench';
-import { HistoricalPayableLookup } from './HistoricalPayableReview';
-import type { HistoricalPayableAuditItem } from '../api/accounts_payable/accounts_payable_query_schemas';
 import type { FinanceBankTransaction } from '../api/finance_import/finance_import_query_schemas';
 import { ClientReceiptReconciliationPanel } from './ClientReceiptReconciliationPanel';
 import { StaffPayoutRemediationWorkbench } from './StaffPayoutRemediationWorkbench';
@@ -620,7 +618,7 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
   </section>;
 }
 
-export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,onIdentity,bankReconciliation,onPayableReview,reviewObligation,settlementFocus,onOpenGovernmentList}: {initialCase?:string;embedded?:boolean;onChanged?:(mode?:'snapshot')=>void;onIdentity?:(caseNo:string,name:string)=>void;onBank?:()=>void;onSubsidy?:(caseNo:string)=>void;onLegacy?:(caseNo:string)=>void;bankReconciliation?:{row:FinanceBankTransaction;onPosted:()=>void;onBusyChange:(busy:boolean)=>void;onViewCase?:()=>void;externalPurposeReview?:boolean;previewRefundOnMount?:boolean};onPayableReview?:(item:HistoricalPayableAuditItem)=>void;reviewObligation?:string;settlementFocus?:'client_settlement'|'staff_payout';onOpenGovernmentList?:()=>void}){
+export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,onIdentity,bankReconciliation,reviewObligation,settlementFocus,onOpenGovernmentList}: {initialCase?:string;embedded?:boolean;onChanged?:(mode?:'snapshot')=>void;onIdentity?:(caseNo:string,name:string)=>void;onBank?:()=>void;onSubsidy?:(caseNo:string)=>void;onLegacy?:(caseNo:string)=>void;bankReconciliation?:{row:FinanceBankTransaction;onPosted:()=>void;onBusyChange:(busy:boolean)=>void;onViewCase?:()=>void;externalPurposeReview?:boolean;previewRefundOnMount?:boolean};reviewObligation?:string;settlementFocus?:'client_settlement'|'staff_payout';onOpenGovernmentList?:()=>void}){
  const views=useAdminOperationsViews();
  const {requestLeave}=useUnsavedNavigation();
  const[state,setState]=useState<{caseNo:string;data?:CaseAccounting;order?:OrderDetail;registry?:ClientRegistryDetail;accountView?:CaseVirtualAccountView;pricing?:CasePricing;error?:string;loading?:boolean}>({caseNo:initialCase,loading:true});
@@ -729,7 +727,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  if(!initialCase)return <p>請從案件清單選擇案件。</p>;
  const planEvent = data?.subsidy_plan?.events.at(-1);
  const fullSubsidy = data?.full_subsidy === true || data?.full_subsidy_eligibility === true;
- const reconfirmationRequired = Boolean(planEvent && (
+ const confirmationEvidenceChanged = Boolean(planEvent && (
   data?.scheme_conflict || data?.scheme_pending_reason || (fullSubsidy && planEvent.scheme === 'split')
  ));
  const directArrangement = data ? isDirectSubsidyArrangement(data) : false;
@@ -793,7 +791,13 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
    || (selected === 'advance' && !hasFormalSubsidyRefund && payment.recipient === 'client')));
  const hasPositiveSubsidy = data?.subsidy_ntd != null && data.subsidy_ntd > 0;
  const orderStatus=state.order?.order_status;
- const subsidyRefundPending = (selected === 'advance' || data?.subsidy_plan?.events.at(-1)?.scheme === 'advance') && !hasFormalSubsidyRefund;
+ const subsidyRefundPending = (selected === 'advance' || planEvent?.scheme === 'advance') && !hasFormalSubsidyRefund;
+ const serviceCompleted = orderStatus === '訂單完成' || orderStatus === '歷史訂單－服務完成'
+  || orderStatus === '歷史訂單－帳務完成';
+ const allocatedSubsidy = staffSubsidyPortions.reduce((sum, {portion}) => sum + portion.amount_ntd, 0);
+ const subsidyInstallmentsPending = planEvent?.scheme === 'split' && serviceCompleted
+  && hasPositiveSubsidy && allocatedSubsidy < (data?.subsidy_ntd ?? 0);
+ const reconfirmationRequired = confirmationEvidenceChanged || subsidyRefundPending || subsidyInstallmentsPending;
  const subsidyRefundSummary = summarizeRefunds(subsidyRefundItems, subsidyRefundPending ? '尚無正式退款' : '目前無退款');
  const generalRefundSummary = summarizeRefunds(generalRefundItems, '目前無退款');
  const showUnassignedSubsidyEstimate = !selected && hasPositiveSubsidy;
@@ -1154,7 +1158,6 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
   {data.staff_accounting_availability&&data.staff_accounting_availability.length>0&&<section aria-label="歷史月嫂應付依據">
     {data.staff_accounting_availability.map((item,index)=><div key={`${item.assignment_id??'unknown'}:${item.staff_id??'unknown'}:${index}`}>
       <strong>{item.party||'月嫂歸屬待確認'}</strong>
-      <p>{item.status==='formal'?'已有正式應付':item.status==='not_established'?'可建帳，尚未同步':'應付來源待核對'}</p>
       {item.status==='not_established'&&item.estimated_amount_ntd!=null&&<p>薪資試算 {money(item.estimated_amount_ntd)}，尚未建帳。</p>}
       {item.estimated_self_pay_date&&<p>自備款預計付款日 {item.estimated_self_pay_date}</p>}
       {item.estimated_subsidy_date&&<p>補助款預計付款日 {item.estimated_subsidy_date}</p>}
@@ -1162,8 +1165,6 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
     </div>)}
   </section>}
 
-  {onPayableReview && state.order?.order_status.startsWith('歷史訂單－') &&
-    <HistoricalPayableLookup caseNo={initialCase} month={today.slice(0, 7)} revision={revision} onCase={onPayableReview} />}
   <div className="finance-staff-summary-cards" aria-label="月嫂薪資匯總">
     <div className="finance-staff-summary-card">
       <small>{staffItems.length
@@ -1377,7 +1378,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
   {onOpenGovernmentList && <button type="button" className="finance-btn-link" disabled={accountingBusy}
     onClick={onOpenGovernmentList}>前往政府補助清單</button>}
  </div></details>
- </div>{view==='plan'&&data.subsidy_plan&&<FinanceSubsidyPlanForm key={initialCase} caseNo={initialCase} source={data.subsidy_plan} subsidyAmount={data.subsidy_ntd} bankMemos={data.bank_memos??[]} arrangement={data.arrangement} allowAdvanceRecovery={subsidyRefundPending} fullSubsidy={fullSubsidy} reconfirmationRequired={reconfirmationRequired} onBack={back} onSaved={()=>{setView(null);refreshAfterAccountingChange();}}/>}
+ </div>{view==='plan'&&data.subsidy_plan&&<FinanceSubsidyPlanForm key={initialCase} caseNo={initialCase} source={data.subsidy_plan} subsidyAmount={data.subsidy_ntd} bankMemos={data.bank_memos??[]} arrangement={data.arrangement} reconfirmationRequired={reconfirmationRequired} confirmationEvidenceChanged={confirmationEvidenceChanged} fullSubsidy={fullSubsidy} onBack={back} onSaved={()=>{setView(null);refreshAfterAccountingChange();}}/>}
  </>}
  </section>;
 }
