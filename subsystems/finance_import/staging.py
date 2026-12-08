@@ -87,17 +87,6 @@ def _review_unresolved_outgoing(cursor, row, identity_maps):
     return None
 
 
-def _taishin_pairing_required(cursor, row, classification, identity_maps):
-    if row["format_id"] != "taishin" or sinopac_memo_case_suffixes(row.get("memo")):
-        return False
-    if (classification["classification_type"] == "client_subsidy_return"
-            and classification["reason"] == TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON):
-        return False
-    if classification["classification_type"] not in {"staff_salary", "staff_legacy_subsidy", "client_subsidy_return"}:
-        return False
-    return len(bank_case_candidates(cursor, row, identity_maps)) > 1
-
-
 def bank_case_candidates(cursor, row, identity_maps, *, recipient_evidence=None):
     if row["direction"] != "outgoing":
         return ()
@@ -138,6 +127,32 @@ def bank_case_candidates(cursor, row, identity_maps, *, recipient_evidence=None)
             if not scoped_cases or case_no in scoped_cases:
                 candidates.append({"case_no": str(case_no), "purpose": kind, "person_id": int(candidate["person_id"])})
     return tuple(sorted(candidates, key=lambda item: (item["case_no"], item["purpose"], item["person_id"])))
+
+
+def dated_subsidy_refund_candidates(cursor, candidates, transaction_date):
+    """Rank open, dated subsidy refunds for manual pairing, never for auto-dispatch."""
+    if not transaction_date or not candidates:
+        return ()
+    cases = tuple(dict.fromkeys(candidate['case_no'] for candidate in candidates))
+    placeholders = ','.join('%s' for _ in cases)
+    cursor.execute(
+        "SELECT case_no,due_date FROM client_obligations "
+        f"WHERE case_no IN ({placeholders}) AND direction='payable_to_client' "
+        "AND obligation_type='subsidy_return' AND status='open' AND amount_due_ntd>0 "
+        "AND due_date IS NOT NULL", cases,
+    )
+    distance_by_case = {}
+    for item in cursor.fetchall():
+        distance = abs((_bank_due_date(item['due_date']) - _bank_due_date(transaction_date)).days)
+        case_no = str(item['case_no'])
+        distance_by_case[case_no] = min(distance, distance_by_case.get(case_no, distance))
+    return tuple(sorted((candidate for candidate in candidates if candidate['case_no'] in distance_by_case),
+        key=lambda candidate: (distance_by_case[candidate['case_no']], candidate['case_no'], candidate['person_id'])))
+
+
+def _bank_due_date(value):
+    return date.fromisoformat(value) if isinstance(value, str) else value
+
 
 
 def sinopac_purpose_candidates(cursor, row, classification_type, evidence, target_identities, *, case_no=None):
@@ -418,8 +433,10 @@ def _has_unique_import_case(cursor, row, classification, identity_maps):
     owner_ids = classification["matched_identity_ids"]
     if len(owner_ids) != 1:
         return False
-    if (kind == "staff_legacy_subsidy" and row["format_id"] == "taishin"
+    if (kind in {"staff_legacy_subsidy", "client_subsidy_return"} and row["format_id"] == "taishin"
             and row["direction"] == "outgoing" and not sinopac_memo_case_suffixes(row.get("memo"))):
+        # A verified recipient does not imply a case. Preserve the classification
+        # and let the owner prefer a unique due month or leave the row pending.
         return True
     owner_id = owner_ids[0]
     owner_column = "client_id"
@@ -555,8 +572,6 @@ def stage_finance_rows(
                 and classification["classification_type"] != "government_subsidy"
                 and (not admitted or sinopac_memo_case_suffixes(row.get("memo")))
             ) else None
-            if reason is None and row["direction"] == "outgoing" and _taishin_pairing_required(cursor, row, classification, identity_maps):
-                reason = MANUAL_BANK_CASE_REASON
             if (not admitted and reason is None and row["format_id"] == "sinopac"
                     and row["direction"] == "outgoing"):
                 suffix = extract_sinopac_memo_case_suffix(row.get("memo"))

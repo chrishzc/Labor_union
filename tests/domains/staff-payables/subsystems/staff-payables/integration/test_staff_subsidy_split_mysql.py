@@ -8,7 +8,7 @@ import pymysql
 import pytest
 
 from api.dependencies.staff_payout import build_staff_payout_application
-from domains.staff_payables.reconciliation import StaffPayoutEventType, StaffPayoutDifferenceMode
+from domains.staff_payables.reconciliation import StaffPayoutCandidate, StaffPayoutEventType, StaffPayoutDifferenceMode
 from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
 from infrastructure.mysql.case_staff_accounting_repository import query_case_staff_accounting
 from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
@@ -66,23 +66,32 @@ def connection(disposable_schema):
     c.close()
 
 
-def seed(c, *, installments=False, scheme=None, subsidy=12000, customer_terms=False, service_days=10):
+def seed(c, *, installments=False, scheme=None, subsidy=12000, customer_terms=False, service_days=10,
+         staff_source=None, service_month=9):
+    client_due, subsidy_due = date(2026, service_month + 1, 15), date(2026, service_month + 2, 15)
     payable_ntd = service_days * 10 * 300
     tag = uuid4().hex
     case = f'87{int(tag[:8], 16) % 10000000:07d}'
     identity = 'split-command-test:' + tag
     name = '合成方案月嫂' + tag[:8].translate(str.maketrans('0123456789', 'qrstuvwxyz'))
     account = str(int(tag[:12], 16) % 10**12).zfill(12)
+    if staff_source is not None:
+        name, account = staff_source['name'], staff_source['account']
     with c.cursor() as q:
         q.execute("INSERT INTO clients(case_no,name,identity_status) VALUES(%s,'Synthetic Split Client','一般市民')", (case,))
-        q.execute("INSERT INTO orders(case_no,client_id,status,actual_start_date,actual_end_date,service_days,service_hours_per_day) VALUES(%s,%s,'訂單完成','2026-09-01',%s,%s,10)", (case, q.lastrowid, date(2026, 9, service_days), service_days))
+        q.execute("INSERT INTO orders(case_no,client_id,status,actual_start_date,actual_end_date,service_days,service_hours_per_day) VALUES(%s,%s,'訂單完成',%s,%s,%s,10)",
+                  (case, q.lastrowid, date(2026, service_month, 1), date(2026, service_month, service_days), service_days))
         q.execute('INSERT INTO client_finance_accounts(case_no,aggregate_version) VALUES(%s,0)', (case,))
-        q.execute('INSERT INTO staff(name) VALUES(%s)', (name,)); staff = q.lastrowid
+        if staff_source is None:
+            q.execute('INSERT INTO staff(name) VALUES(%s)', (name,))
+            staff = q.lastrowid
+            q.execute("INSERT INTO staff_bank_accounts(staff_id,bank_code,account_no,is_primary) VALUES(%s,'000',%s,1)", (staff, account))
+        else:
+            staff = staff_source['staff']
         q.execute('UPDATE orders SET staff_id=%s WHERE case_no=%s', (staff, case))
-        q.execute("INSERT INTO staff_bank_accounts(staff_id,bank_code,account_no,is_primary) VALUES(%s,'000',%s,1)", (staff, account))
         q.execute("INSERT INTO case_staff_assignments(case_no,staff_id,assignment_sequence,status) VALUES(%s,%s,1,'completed')", (case, staff)); assignment = q.lastrowid
-        q.execute("INSERT INTO staff_obligation_events(obligation_identity,assignment_id,case_no,staff_id,obligation_kind,direction,event_type,before_amount_ntd,after_amount_ntd,due_date,payroll_fingerprint,expected_payroll_version,resulting_payroll_version,idempotency_key,actor,reason) VALUES(%s,%s,%s,%s,'service_pay','payable_to_staff','established',0,%s,'2026-10-15',%s,0,1,%s,'synthetic','split fixture')", (identity, assignment, case, staff, payable_ntd, 'a'*64, identity)); event = q.lastrowid
-        q.execute("INSERT INTO staff_obligations(obligation_identity,assignment_id,case_no,staff_id,obligation_kind,direction,amount_due_ntd,due_date,status,current_event_id,payroll_version) VALUES(%s,%s,%s,%s,'service_pay','payable_to_staff',%s,'2026-10-15','open',%s,1)", (identity, assignment, case, staff, payable_ntd, event))
+        q.execute("INSERT INTO staff_obligation_events(obligation_identity,assignment_id,case_no,staff_id,obligation_kind,direction,event_type,before_amount_ntd,after_amount_ntd,due_date,payroll_fingerprint,expected_payroll_version,resulting_payroll_version,idempotency_key,actor,reason) VALUES(%s,%s,%s,%s,'service_pay','payable_to_staff','established',0,%s,%s,%s,0,1,%s,'synthetic','split fixture')", (identity, assignment, case, staff, payable_ntd, client_due, 'a'*64, identity)); event = q.lastrowid
+        q.execute("INSERT INTO staff_obligations(obligation_identity,assignment_id,case_no,staff_id,obligation_kind,direction,amount_due_ntd,due_date,status,current_event_id,payroll_version) VALUES(%s,%s,%s,%s,'service_pay','payable_to_staff',%s,%s,'open',%s,1)", (identity, assignment, case, staff, payable_ntd, client_due, event))
         if subsidy is not None:
             q.execute("INSERT INTO government_subsidy_amount_controls(case_no,period_year,amount_mode,computed_ntd,effective_ntd) VALUES(%s,2026,'manual',%s,%s)", (case, subsidy, subsidy))
         if customer_terms:
@@ -90,23 +99,23 @@ def seed(c, *, installments=False, scheme=None, subsidy=12000, customer_terms=Fa
             for stage, amount in zip(('deposit', 'first', 'second'), (deposit, deposit, payable_ntd - subsidy - 2 * deposit)):
                 term = f'{case}:{stage}'
                 q.execute("INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,event_type,before_amount_ntd,after_amount_ntd,after_due_date,source_event_identity,expected_account_version,idempotency_key,actor,reason) "
-                    "VALUES(%s,%s,%s,'receivable_from_client','established',0,%s,'2026-10-15',%s,0,%s,'synthetic','split customer term')",
-                    (term, case, stage, amount, term, term))
+                    "VALUES(%s,%s,%s,'receivable_from_client','established',0,%s,%s,%s,0,%s,'synthetic','split customer term')",
+                    (term, case, stage, amount, client_due, term, term))
                 q.execute("INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,amount_due_ntd,due_date,status,current_event_id,projection_version) "
-                    "VALUES(%s,%s,%s,'receivable_from_client',%s,'2026-10-15','open',%s,0)", (term, case, stage, amount, q.lastrowid))
+                    "VALUES(%s,%s,%s,'receivable_from_client',%s,%s,'open',%s,0)", (term, case, stage, amount, client_due, q.lastrowid))
         if installments:
             q.executemany('INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) VALUES(%s,%s,%s,%s)',
-                ((identity, 'client', payable_ntd-subsidy, date(2026,10,15)), (identity, 'subsidy', subsidy, date(2026,11,15))))
+                ((identity, 'client', payable_ntd-subsidy, client_due), (identity, 'subsidy', subsidy, subsidy_due)))
     if scheme:
         MySqlAccountingWorkspaceState(c).append_subsidy_plan(case, 1, scheme, 'synthetic', uuid4().hex)
     c.commit()
     return {'case': case, 'identity': identity, 'staff': staff, 'name': name, 'account': account}
 
 
-def source(c, data, cash=17935, bank='sinopac', *, direction='outgoing'):
+def source(c, data, cash=17935, bank='sinopac', *, direction='outgoing', occurred_on=None):
     with c.cursor() as q:
         q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,debit,credit,direction,currency,warnings,raw_payload,memo,bank_references,matched_identity_ids,classification_type,reconciliation_status) VALUES(%s,%s,%s,%s,%s,%s,'TWD','[]','{}',%s,%s,%s,'staff_payout','pending')",
-            (uuid4().hex+uuid4().hex, bank, '2026-11-15' if bank == 'taishin' else '2026-10-15',
+            (uuid4().hex+uuid4().hex, bank, occurred_on or ('2026-11-15' if bank == 'taishin' else '2026-10-15'),
              cash if direction == 'outgoing' else 0, cash if direction == 'incoming' else 0, direction,
              data['name'], json.dumps({'交易參考編號':data['account']}), json.dumps([f"staff:{data['staff']}"])))
         row = q.lastrowid
@@ -437,11 +446,135 @@ def test_full_sinopac_scheme_round_trips_durable_job_and_rejects_split(scheme):
     from shared_kernel.fingerprints import PreviewFingerprint
 
     fields = dict(finance_import_row_ids=[1], obligation_identities=['obligation:1'], confirm_subsidy_scheme=scheme)
-    selection = _payout_selection(PayoutPreviewBody(**fields))
+    selection = _payout_selection(PayoutPreviewBody.model_validate(fields))
     command = StaffPayoutApplyRequest(
         selection, ExpectedVersion(0), ExpectedVersion(0), PreviewFingerprint('a' * 64),
         IdempotencyKey('full-sinopac-contract'), ActorContext('synthetic'), '', CorrelationId('full-sinopac-contract'),
     )
     assert _staff_payout_request(_staff_payout_payload(command)) == command
     with pytest.raises((ValidationError, ValueError)):
-        _payout_selection(PayoutPreviewBody(**fields, confirm_subsidy_split=True))
+        _payout_selection(PayoutPreviewBody.model_validate({**fields, 'confirm_subsidy_split': True}))
+
+
+def _taishin_group_selection(row_id, *cases, confirm_combined=True):
+    return StaffPayoutSelection(
+        StaffPayoutEventType.PAYOUT, (row_id,), tuple(sorted(case['identity'] for case in cases)),
+        confirm_taishin_combined=confirm_combined and len(cases) > 1,
+    )
+
+
+def test_taishin_staff_payout_cross_month_keeps_case_and_funding_limits(connection):
+    case = seed(connection, installments=True, scheme='split', customer_terms=True, service_month=6)
+    row_id = source(connection, case, 12000, 'taishin', occurred_on=date(2026, 9, 5))
+    selection = _taishin_group_selection(row_id, case)
+    application = build_staff_payout_application(connection)
+
+    preview = application.preview(selection, CorrelationId('cross-month-taishin'))
+    assert isinstance(preview.candidate, StaffPayoutCandidate)
+    assert preview.candidate.obligation_total.amount == 12000
+    application.apply(request(selection, preview))
+    payables, _ = query_case_staff_accounting(connection, case['case'])
+    payable, = payables
+    assert {p.funding_kind: (p.remaining_ntd, p.due_date) for p in payable.funding_portions} == {
+        'client': (18000, date(2026, 7, 15)), 'subsidy': (0, date(2026, 8, 15)),
+    }
+
+
+def test_taishin_one_outgoing_payout_settles_two_cases_with_15_ntd_fee(connection):
+    first = seed(connection, installments=True, scheme='split', customer_terms=True, service_month=6)
+    second = seed(connection, staff_source=first, customer_terms=True, service_month=7)
+    row_id = source(connection, first, 23985, 'taishin', occurred_on=date(2026, 9, 5))
+    application = build_staff_payout_application(connection)
+    selection = _taishin_group_selection(row_id, first, second)
+    before = counts(connection, second)
+
+    without_confirmation = _taishin_group_selection(row_id, first, second, confirm_combined=False)
+    with pytest.raises(StaffPayoutReconciliationError) as error:
+        application.preview(without_confirmation, CorrelationId('combined-without-confirmation'))
+    assert error.value.error.code == 'staff_installment_funding_unconfirmed'
+    assert counts(connection, second) == before
+
+    preview = application.preview(selection, CorrelationId('combined-taishin'))
+    assert isinstance(preview.candidate, StaffPayoutCandidate)
+    assert {line.obligation_identity: line.amount.amount for line in preview.candidate.allocations} == {
+        first['identity']: 12000, second['identity']: 12000,
+    }
+    assert preview.candidate.transfer_fee.amount == 15
+    assert len(preview.subsidy_splits) == 1
+    assert preview.subsidy_splits[0].case_no == second['case']
+    assert counts(connection, second) == before
+
+    command = request(selection, preview)
+    receipt = application.apply(command)
+    assert receipt.obligation_link_count == 2
+    assert application.apply(command) == receipt
+    for case in (first, second):
+        assert MySqlAccountingWorkspaceState(connection).subsidy_plan(case['case']).selected_scheme == 'split'
+        assert counts(connection, case)['finance_case_subsidy_plan_events'] == 1
+        payables, _ = query_case_staff_accounting(connection, case['case'])
+        payable, = payables
+        assert payable.identity == case['identity'] and payable.remaining_ntd == 18000
+        assert {p.funding_kind: p.remaining_ntd for p in payable.funding_portions} == {
+            'client': 18000, 'subsidy': 0,
+        }
+    with connection.cursor() as cursor:
+        cursor.execute(
+            'SELECT e.amount_ntd, SUM(l.allocated_amount_ntd) AS allocated '
+            'FROM staff_payout_events e JOIN staff_payout_obligation_links l ON l.payout_event_id=e.id '
+            'WHERE e.finance_import_row_id=%s GROUP BY e.id, e.amount_ntd', (int(row_id),),
+        )
+        event, = cursor.fetchall()
+        assert (int(event['amount_ntd']), int(event['allocated'])) == (23985, 24000)
+
+
+@pytest.mark.parametrize('blocked', ['advance', 'direct', 'different_staff', 'fee_over_cap', 'full_customer_paid'])
+def test_taishin_combined_selection_rejects_one_invalid_target_without_writes(connection, blocked):
+    first = seed(connection, installments=True, scheme='split', customer_terms=True)
+    if blocked == 'full_customer_paid':
+        second = seed(connection, staff_source=first)
+        _seed_full_customer_receipt(connection, second['case'])
+        assert _refunds(connection, second['case']) == ()
+    else:
+        second = seed(
+            connection, installments=True, customer_terms=True,
+            scheme=blocked if blocked in ('advance', 'direct') else 'split',
+            staff_source=None if blocked == 'different_staff' else first,
+        )
+    row_id = source(connection, first, 23899 if blocked == 'fee_over_cap' else 23985, 'taishin')
+    application = build_staff_payout_application(connection)
+    selection = _taishin_group_selection(row_id, first, second)
+    before = [counts(connection, case) for case in (first, second)]
+
+    with pytest.raises(StaffPayoutReconciliationError) as error:
+        application.preview(selection, CorrelationId('blocked-combined-taishin'))
+    expected = {
+        'advance': 'staff_subsidy_split_plan_conflict',
+        'direct': 'staff_subsidy_split_plan_conflict',
+        'different_staff': 'cross_staff_allocation_forbidden',
+        'fee_over_cap': 'staff_payout_amount_mismatch',
+        'full_customer_paid': '客戶期款或實收款金額與分別入款安排不符，請由原帳務流程核對。',
+    }
+    assert error.value.error.code == expected[blocked]
+    assert [counts(connection, case) for case in (first, second)] == before
+
+
+def test_taishin_combined_apply_rolls_back_splits_plans_events_and_links(connection, monkeypatch):
+    first = seed(connection, customer_terms=True)
+    second = seed(connection, staff_source=first, customer_terms=True)
+    row_id = source(connection, first, 24000, 'taishin')
+    application = build_staff_payout_application(connection)
+    selection = _taishin_group_selection(row_id, first, second)
+    before = [counts(connection, case) for case in (first, second)]
+    preview = application.preview(selection, CorrelationId('rollback-combined-taishin'))
+    assert {split.case_no for split in preview.subsidy_splits} == {first['case'], second['case']}
+
+    def reject_receipt(*_args):
+        raise RuntimeError('synthetic receipt failure after all case and payout writes')
+
+    monkeypatch.setattr(application.repository, 'save_receipt', reject_receipt)
+    with pytest.raises(StaffPayoutReconciliationError):
+        application.apply(request(selection, preview))
+    assert [counts(connection, case) for case in (first, second)] == before
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT reconciliation_status FROM finance_import_rows WHERE id=%s', (int(row_id),))
+        assert cursor.fetchone() == {'reconciliation_status': 'pending'}

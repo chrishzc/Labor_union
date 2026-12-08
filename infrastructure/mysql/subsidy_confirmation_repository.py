@@ -5,7 +5,7 @@ The caller's existing Finance Import UoW owns confirmation, establishment and
 settlement. Bank confirmations use a reserved key in the existing plan event
 owner; public manual commands cannot claim that source namespace.
 """
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from collections.abc import Mapping
 from datetime import date
 from typing import Any, cast
@@ -22,7 +22,7 @@ from shared_kernel.fingerprints import fingerprint_payload
 from shared_kernel.identities import CorrelationId, IdempotencyKey
 from shared_kernel.money import MoneyNTD
 from subsystems.finance_import.accounting_workspace import CaseAccounting, SubsidyPlanPreview, SubsidyPlanStaffInstallments
-from subsystems.finance_import.query import StaffSubsidyManualReviewQualification
+from subsystems.finance_import.query import StaffSubsidyManualReviewQualification, StaffSubsidyReviewTarget
 
 
 def qualify_staff_subsidy_manual_review(
@@ -30,55 +30,58 @@ def qualify_staff_subsidy_manual_review(
 ) -> StaffSubsidyManualReviewQualification:
     from domains.finance_import.cancellation_code import sinopac_memo_case_suffixes
     from domains.finance_import.transaction_classifier import _is_same_month
-    from domains.staff_payables.reconciliation import StaffPayoutEventType, project_staff_payable
-    from infrastructure.mysql.staff_payout_repository import MySqlStaffPayoutRepository, query_staff_funding_portions
+    from infrastructure.mysql.finance_import_repository import paired_bank_case
+    from infrastructure.mysql.staff_payout_repository import _verify_taishin_memo_recipients
     from subsystems.client_finance.virtual_account_resolution import resolve_client_virtual_account_suffix
-    from subsystems.staff_payables.payout_reconciliation import StaffPayoutSelection
 
     if (row.get('transaction_status') != 'pending' or row.get('disposition') == 'blocked'
             or row.get('format_id') != 'taishin' or row.get('direction') != 'outgoing'
             or row.get('classification_type') not in {'staff_payout', 'staff_salary', 'staff_legacy_subsidy'}
             or row.get('is_manual_supplement')):
         return StaffSubsidyManualReviewQualification()
-    if target is None or not target.get('obligation_identities') or target.get('staff_id') is None:
-        return StaffSubsidyManualReviewQualification(unavailable_reason='no_open_items')
     if row.get('transaction_date') is None:
         return StaffSubsidyManualReviewQualification(unavailable_reason='bank_transaction_date_missing')
-    suffixes = sinopac_memo_case_suffixes(row.get('memo'))
-    if len(suffixes) != 1:
-        return StaffSubsidyManualReviewQualification(unavailable_reason='case_reference_unconfirmed')
-    with connection.cursor() as cursor:
-        resolved = resolve_client_virtual_account_suffix(cursor, next(iter(suffixes)))
-    if resolved.get('result') != 'resolved' or resolved.get('case_no') != target['case_no']:
-        return StaffSubsidyManualReviewQualification(unavailable_reason='staff_memo_case_mismatch')
-    selection = StaffPayoutSelection(StaffPayoutEventType.PAYOUT, (str(row['row_id']),), tuple(target['obligation_identities']))
     try:
-        facts = MySqlStaffPayoutRepository(connection).load(selection, for_update=False)
+        with connection.cursor() as cursor:
+            row_id = int(row['row_id'])
+            paired = paired_bank_case(cursor, row_id) if row.get('event_reason') == 'manual_bank_case_pairing' else None
+            verified, = _verify_taishin_memo_recipients(
+                cursor, ({**row, 'id': row_id, 'manually_paired': paired is not None},), False,
+            )
+            staff_id = verified.get('taishin_memo_staff_id')
+            if staff_id is None or (target and target.get('staff_id') not in (None, staff_id)):
+                raise ValueError('staff_memo_recipient_unconfirmed')
+            cases = _staff_subsidy_related_cases(cursor, staff_id)
+            suffixes = sinopac_memo_case_suffixes(row.get('memo'))
+            if suffixes:
+                if len(suffixes) != 1:
+                    raise ValueError('staff_memo_case_mismatch')
+                resolved = resolve_client_virtual_account_suffix(cursor, next(iter(suffixes)))
+                if resolved.get('result') != 'resolved' or resolved.get('case_no') not in cases:
+                    raise ValueError('staff_memo_case_mismatch')
+                cases = (resolved['case_no'],)
+            if paired:
+                cases = tuple(case for case in cases if case == paired[0])
+        candidates, missing_due_date = _staff_subsidy_payable_candidates(connection, staff_id, cases, manual_review=True)
     except ValueError as error:
         return StaffSubsidyManualReviewQualification(unavailable_reason=str(error))
-    if (not facts.bank_facts or any(not bank.eligible for bank in facts.bank_facts)
-            or facts.blocking_anomalies or any(bank.blocking_anomalies for bank in facts.bank_facts)):
-        return StaffSubsidyManualReviewQualification(unavailable_reason='bank_fact_not_eligible')
-    if (any(bank.taishin_memo_staff_id != target['staff_id'] for bank in facts.bank_facts)
-            or any(item.staff_id != target['staff_id'] for item in facts.obligations)):
-        return StaffSubsidyManualReviewQualification(unavailable_reason='staff_memo_recipient_unconfirmed')
-    if any(project_staff_payable(item).balance.amount <= 0 for item in facts.obligations):
-        return StaffSubsidyManualReviewQualification(unavailable_reason='no_open_items')
-    if facts.subsidy_split is not None:
-        portions = [(item.due_date, facts.subsidy_split.subsidy_remaining_ntd)
-            for item in facts.subsidy_split.installments if item.funding_kind == 'subsidy']
-    else:
-        with connection.cursor() as cursor:
-            portions = [(portion.due_date, portion.remaining_ntd)
-                for identity in selection.obligation_identities
-                for portion in query_staff_funding_portions(cursor, identity)
-                if portion.funding_kind == 'subsidy']
-    if not portions or any(amount is None or amount <= 0 for _, amount in portions):
-        return StaffSubsidyManualReviewQualification(unavailable_reason='no_open_items')
-    if any(due is None for due, _ in portions):
-        return StaffSubsidyManualReviewQualification(unavailable_reason='due_date_missing')
-    cross_month = not all(_is_same_month(row['transaction_date'], due) for due, _ in portions)
-    return StaffSubsidyManualReviewQualification(allowed=cross_month)
+    if len({entry.case_no for entry in candidates}) < 2:
+        candidates = tuple(entry for entry in candidates if not entry.combined_only)
+    if not candidates:
+        reason = 'due_date_missing' if missing_due_date else 'no_open_items'
+        return StaffSubsidyManualReviewQualification(unavailable_reason=reason)
+    transaction_date = _as_date(row['transaction_date'])
+    candidates = sorted(candidates, key=lambda entry: (
+        not _is_same_month(transaction_date, entry.due_date), abs((entry.due_date - transaction_date).days),
+        entry.case_no, entry.identity,
+    ))
+    identities = tuple(dict.fromkeys(entry.identity for entry in candidates))
+    if len(identities) == 1 and _is_same_month(transaction_date, candidates[0].due_date):
+        return StaffSubsidyManualReviewQualification()
+    cases = tuple(dict.fromkeys(entry.case_no for entry in candidates))
+    return StaffSubsidyManualReviewQualification(
+        allowed=True, target=StaffSubsidyReviewTarget(cases[0], identities, staff_id, cases),
+    )
 
 
 def _staff_subsidy_related_cases(cursor, staff_id):
@@ -89,9 +92,21 @@ def _staff_subsidy_related_cases(cursor, staff_id):
     return tuple(sorted({row['case_no'] for row in cursor.fetchall()}))
 
 
-def _staff_subsidy_month_cases(connection, transaction_date, staff_id, cases):
+@dataclass(frozen=True, slots=True)
+class _StaffSubsidyPayableCandidate:
+    case_no: str
+    identity: str
+    due_date: date
+    remaining_ntd: int
+    combined_only: bool = False
+
+
+def _as_date(value):
+    return date.fromisoformat(value) if isinstance(value, str) else value
+
+
+def _staff_subsidy_payable_candidates(connection, staff_id, cases, *, manual_review=False):
     from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace, query_subsidy_payable_handoff
-    from infrastructure.mysql.finance_import_owning_domain_composite import _is_same_month
     from infrastructure.mysql.staff_payout_repository import _funding_settlements, _query_obligation_rows
 
     with connection.cursor() as cursor:
@@ -100,7 +115,7 @@ def _staff_subsidy_month_cases(connection, transaction_date, staff_id, cases):
     for row in eligible:
         if row['balance_ntd'] > 0 and row['payout_status'] in {'payable', 'partially_paid'}:
             open_identities.setdefault(row['case_no'], set()).add(row['obligation_identity'])
-    candidates = []
+    candidates: list[_StaffSubsidyPayableCandidate] = []
     missing_due_date = False
     workspace = build_accounting_workspace(connection)
     for case_no in cases:
@@ -109,30 +124,49 @@ def _staff_subsidy_month_cases(connection, transaction_date, staff_id, cases):
         case = workspace.query(case_no)
         if case.subsidy_plan.selected_scheme not in (None, 'split') or not case.subsidy_ntd:
             continue
-        handoff = query_subsidy_payable_handoff(connection, case_no, proposed_scheme='split', bank_candidate=True)
-        if not handoff.service_completed or handoff.staff_subsidy_reason:
-            continue
         staff_identities = open_identities[case_no]
         staff_items = [item for item in case.staff_items if item.identity in staff_identities and item.remaining_ntd > 0]
-        portions = [(portion.due_date, portion.remaining_ntd) for item in staff_items
+        unsplit = {item.identity for item in staff_items if not item.funding_portions}
+        # A new plan in explicit multi-selection must pass the stricter manual
+        # handoff (including customer self-pay), not the bank auto-match gate.
+        combined_only = bool(manual_review and unsplit and case.subsidy_plan.selected_scheme is None)
+        handoff = query_subsidy_payable_handoff(connection, case_no, proposed_scheme='split', bank_candidate=not combined_only)
+        if not handoff.service_completed or handoff.staff_subsidy_reason:
+            continue
+        portions = [(item.identity, portion.due_date, portion.remaining_ntd) for item in staff_items
                     for portion in item.funding_portions if portion.funding_kind == 'subsidy']
-        if not portions and staff_items:
-            preview = preview_manual_subsidy_plan(connection, case_no, 'split', case.subsidy_plan.version, bank_candidate=True)
-            identities = {item.identity for item in staff_items}
+        if unsplit:
+            preview = preview_manual_subsidy_plan(connection, case_no, 'split', case.subsidy_plan.version,
+                                                  bank_candidate=not combined_only)
             missing_due_date |= preview.blocker == 'subsidy_service_end_missing'
             if not preview.blocker:
                 with connection.cursor() as cursor:
                     for item in preview.payables:
-                        if item.recipient == 'staff:subsidy' and item.identity in identities:
+                        if item.recipient == 'staff:subsidy' and item.identity in unsplit:
                             paid, _ = _funding_settlements(cursor, item.identity)
-                            portions.append((item.due_date, item.amount_ntd - paid['subsidy']))
-        monthly = [(due, amount) for due, amount in portions
-                   if amount and amount > 0 and _is_same_month(transaction_date, due)]
-        missing_due_date |= any(due is None and amount and amount > 0 for due, amount in portions)
-        if monthly:
-            earliest = min(due if isinstance(due, str) else due.isoformat() for due, _ in monthly)
-            candidates.append(StaffSubsidyCaseCandidate(case_no, earliest, sum(amount for _, amount in monthly)))
+                            portions.append((item.identity, item.due_date, item.amount_ntd - paid['subsidy']))
+        for identity, due, amount in portions:
+            if amount is None or amount <= 0:
+                continue
+            if due is None:
+                missing_due_date = True
+                continue
+            candidates.append(_StaffSubsidyPayableCandidate(case_no, identity, _as_date(due), amount, combined_only and identity in unsplit))
     return tuple(candidates), missing_due_date
+
+
+def _staff_subsidy_month_cases(connection, transaction_date, staff_id, cases):
+    from domains.finance_import.transaction_classifier import _is_same_month
+    portions, missing_due_date = _staff_subsidy_payable_candidates(connection, staff_id, cases)
+    monthly: dict[str, list[_StaffSubsidyPayableCandidate]] = {}
+    for portion in portions:
+        if _is_same_month(transaction_date, portion.due_date):
+            monthly.setdefault(portion.case_no, []).append(portion)
+    return tuple(
+        StaffSubsidyCaseCandidate(case_no, min(item.due_date for item in group).isoformat(),
+                                  sum(item.remaining_ntd for item in group))
+        for case_no, group in monthly.items()
+    ), missing_due_date
 
 
 def match_client_subsidy_month(connection, cursor, transaction_date, client_ids, *, lock=False):

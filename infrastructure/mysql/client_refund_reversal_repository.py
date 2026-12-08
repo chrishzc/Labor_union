@@ -25,7 +25,7 @@ from domains.client_finance.client_refund_reversal import (
 )
 from domains.finance_import.cancellation_code import extract_sinopac_account_reference, sinopac_memo_case_suffixes
 from domains.finance_import.transaction_classifier import (
-    ORDINARY_REFUND_MEMO_MARKERS, TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON, _is_same_month, extract_name_from_row_text,
+    ORDINARY_REFUND_MEMO_MARKERS, extract_name_from_row_text,
 )
 from subsystems.client_finance.virtual_account_resolution import resolve_client_virtual_account_suffix
 from subsystems.finance_import.identity_maps import load_client_name_identities, resolve_client_memo_case
@@ -532,12 +532,6 @@ def _load_subsidy_payout_funding(cursor, selection, bank_rows, lock, *, proposed
         obligations = proposed_rows
     if tuple(row['obligation_identity'] for row in obligations) != selection.obligation_identities or not bank_rows:
         raise ValueError('subsidy_advance_settlement_ambiguous')
-    for row in bank_rows:
-        if row.get('format_id') == 'taishin' and row.get('classification_reason') == TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON:
-            if any(obligation['due_date'] is None for obligation in obligations):
-                raise ValueError('due_date_missing')
-            if not all(_is_same_month(row['transaction_date'], obligation['due_date']) for obligation in obligations):
-                raise ValueError('outgoing_client_refund_month_no_match')
     amount = sum(_integer_money(row['amount_due_ntd']).amount for row in obligations)
     facts = []
     for paid_on in sorted({row['transaction_date'] for row in bank_rows}):

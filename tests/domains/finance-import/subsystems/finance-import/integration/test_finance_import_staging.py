@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from domains.finance_import.transaction_classifier import TAISHIN_CLIENT_SUBSIDY_NAME_MEMO_REASON
 from subsystems.finance_import import staging
 
 
@@ -638,7 +639,9 @@ def test_workbook_staging_retains_name_only_taishin_staff_without_formal_account
         FakeCursor(staff_cases={12: ("115000001", "115000002")}), _normalized([row]),
         {"all_staff_names": (name,), "staff_name_identities": {name: staff_ids}}, business_only=True,
     )
-    assert result["staged_rows"][0]["classification_type"] == "non_business_review"
+    row, = result["staged_rows"]
+    assert row["classification_type"] == ("staff_legacy_subsidy" if len(staff_ids) == 1 else "non_business_review")
+    assert row["matched_identity_ids"] == (staff_ids if len(staff_ids) == 1 else [])
 
 
 @pytest.mark.parametrize("resolved", [True, False])
@@ -950,12 +953,12 @@ def test_taishin_client_subsidy_shared_name_preserves_refund_preflight_evidence(
 
     assert len(result["staged_rows"]) == 1
     saved = result["staged_rows"][0]
-    assert saved["classification_type"] == ("client_subsidy_return" if shared_name else "non_business_review")
-    assert saved["matched_identity_ids"] == (list(owners) if shared_name else [])
+    assert saved["classification_type"] == "client_subsidy_return"
+    assert saved["matched_identity_ids"] == list(owners)
     assert saved["reconciliation_status"] == "pending"
     updates = [params for sql, params in cursor.executed if sql.startswith("UPDATE finance_import_rows")]
     assert updates[0][3] == (
-        staging.TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON if shared_name else staging.MANUAL_BANK_CASE_REASON
+        staging.TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON if shared_name else TAISHIN_CLIENT_SUBSIDY_NAME_MEMO_REASON
     )
     inserts = [params for sql, params in cursor.executed if sql.startswith("INSERT INTO finance_import_rows")]
     assert len(inserts) == 1
@@ -990,6 +993,27 @@ def test_taishin_memo_staff_with_explicit_subsidy_purpose_keeps_source_for_match
     }, business_only=True)
 
     assert len(result["staged_rows"]) == 1
-    assert result["staged_rows"][0]["classification_type"] == ("non_business_review" if case_count > 1 else "staff_legacy_subsidy")
-    assert result["staged_rows"][0]["matched_identity_ids"] == ([] if case_count > 1 else [7])
+    assert result["staged_rows"][0]["classification_type"] == "staff_legacy_subsidy"
+    assert result["staged_rows"][0]["matched_identity_ids"] == [7]
     assert result["staged_rows"][0]["reconciliation_status"] == "pending"
+
+
+def test_taishin_subsidy_refund_manual_candidates_exclude_nonopen_and_sort_cross_month_by_distance():
+    from datetime import date
+
+    class DueDates(FakeCursor):
+        def fetchall(self):
+            return (
+                {"case_no": "august", "due_date": date(2026, 8, 15)},
+                {"case_no": "july", "due_date": date(2026, 7, 15)},
+                {"case_no": "october", "due_date": date(2026, 10, 15)},
+            )
+
+    cursor = DueDates()
+    candidates = tuple({"case_no": case, "person_id": 7, "purpose": "client_subsidy_return"}
+                       for case in ("july", "october", "closed", "august"))
+    assert [row['case_no'] for row in staging.dated_subsidy_refund_candidates(cursor, candidates, '2026-09-05')] == [
+        'august', 'october', 'july',
+    ]
+    assert "status='open' AND amount_due_ntd>0" in cursor.executed[0][0]
+    assert "due_date IS NOT NULL" in cursor.executed[0][0]

@@ -52,17 +52,23 @@ const ReopenCandidateSchema = z.strictObject({
   fingerprint: FingerprintSchema,
 });
 
+const SubsidySplitSchema = z.strictObject({
+  case_no: z.string(), total_ntd: z.number().int().positive(), subsidy_ntd: z.number().int().nonnegative(),
+  client_remaining_ntd: z.number().int().nonnegative(), subsidy_remaining_ntd: z.number().int().nonnegative(),
+  client_due_date: z.string().nullable(), subsidy_due_date: z.string().nullable(),
+});
+
 export const StaffPayoutPreviewSchema = z.strictObject({
   event_type: z.string().min(1),
   staff_payables_version: z.number().int().nonnegative(),
   bank_facts_version: z.number().int().nonnegative(),
   candidate: z.union([CandidateSchema, ReopenCandidateSchema]),
   preview_fingerprint: FingerprintSchema,
-  subsidy_split: z.strictObject({
-    case_no: z.string(), total_ntd: z.number().int().positive(), subsidy_ntd: z.number().int().nonnegative(),
-    client_remaining_ntd: z.number().int().nonnegative(), subsidy_remaining_ntd: z.number().int().nonnegative(),
-    client_due_date: z.string().nullable(), subsidy_due_date: z.string().nullable(),
-  }).nullish(),
+  subsidy_split: SubsidySplitSchema.nullish(),
+  subsidy_splits: z.array(SubsidySplitSchema.extend({
+    confirms_scheme_one: z.boolean(),
+    establishes_installments: z.boolean(),
+  })).optional(),
   subsidy_confirmation: z.strictObject({
     scheme: z.enum(['advance', 'direct']),
     subsidy_ntd: z.number().int().nonnegative().nullable(),

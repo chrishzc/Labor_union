@@ -128,7 +128,7 @@ export function bankReconciliationUnavailableReason(row: FinanceBankTransaction)
 }
 
 type BankReviewRoute = { kind: 'case'; caseNo: string } | { kind: 'subsidy-batch'; batchIdentity: string }
-  | { kind: 'government'; direction: 'incoming' | 'outgoing' } | { kind: 'unavailable' };
+  | { kind: 'staff-combined' } | { kind: 'government'; direction: 'incoming' | 'outgoing' } | { kind: 'unavailable' };
 
 export function isTaishinStaffSubsidy(row: FinanceBankTransaction): boolean {
   return row.bank === 'taishin' && ['staff_payout', 'staff_salary', 'staff_legacy_subsidy'].includes(row.classification_type);
@@ -152,7 +152,8 @@ export function bankReviewRoute(row: FinanceBankTransaction, manual = false): Ba
   if (isTaishinStaffSubsidy(row)) {
     if (row.direction !== 'outgoing') return { kind: 'unavailable' };
     if (manual && target?.staff_id && target.obligation_identities.length && row.staff_subsidy_manual_review_allowed === true) {
-      return { kind: 'case', caseNo: target.case_no };
+      return target.requires_selection && new Set(row.cases).size > 1 && target.obligation_identities.length > 1
+        ? { kind: 'staff-combined' } : { kind: 'case', caseNo: target.case_no };
     }
     if (row.staff_subsidy_batch_identity) return { kind: 'subsidy-batch', batchIdentity: row.staff_subsidy_batch_identity };
     return { kind: 'unavailable' };

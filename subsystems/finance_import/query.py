@@ -23,7 +23,8 @@ from domains.finance_import.cancellation_code import (
 from domains.finance_import.statement_archive import bank_import_type
 from domains.finance_import.ingestion import FinanceWorkbookIngestionReceipt
 from domains.finance_import.transaction_classifier import (
-    TAISHIN_CASE_MEMO_REASON, TAISHIN_CLIENT_SUBSIDY_MEMO_REASON, TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON,
+    TAISHIN_CASE_MEMO_REASON, TAISHIN_CLIENT_SUBSIDY_MEMO_REASON, TAISHIN_CLIENT_SUBSIDY_NAME_MEMO_REASON,
+    TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON,
     _is_same_month, extract_name_from_row_text,
 )
 from domains.staff_payables.reconciliation import is_within_staff_payout_transfer_fee_limit
@@ -32,7 +33,9 @@ from subsystems.client_finance.virtual_account_resolution import (
     resolve_client_virtual_account_suffix,
 )
 from subsystems.finance_import.identity_maps import load_client_name_identities, resolve_client_memo_case
-from subsystems.finance_import.staging import MANUAL_BANK_CASE_REASONS, bank_case_candidates, sinopac_purpose_candidates
+from subsystems.finance_import.staging import (
+    MANUAL_BANK_CASE_REASONS, bank_case_candidates, dated_subsidy_refund_candidates, sinopac_purpose_candidates,
+)
 
 
 _MAXIMUM_PAGE_SIZE = 100
@@ -215,6 +218,15 @@ class FinanceImportQueryNotFound(ValueError):
 class StaffSubsidyManualReviewQualification:
     allowed: bool = False
     unavailable_reason: str | None = None
+    target: StaffSubsidyReviewTarget | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StaffSubsidyReviewTarget:
+    case_no: str
+    obligation_identities: tuple[str, ...]
+    staff_id: int
+    cases: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -563,6 +575,15 @@ class FinanceImportQueryService:
                         and self._qualify_staff_subsidy_manual_review is not None):
                     qualification = self._qualify_staff_subsidy_manual_review(row, item['reconciliation_target'])
                     item['staff_subsidy_manual_review_allowed'] = qualification.allowed
+                    if qualification.target is not None:
+                        manual = qualification.target
+                        item['cases'] = list(manual.cases)
+                        item['reconciliation_target'] = {
+                            'case_no': manual.case_no, 'staff_id': manual.staff_id,
+                            'obligation_identities': list(manual.obligation_identities),
+                            'requires_selection': True,
+                        }
+                        item['reconciliation_unavailable_reason'] = None
                     if qualification.unavailable_reason is not None:
                         item['reconciliation_unavailable_reason'] = qualification.unavailable_reason
                 if (row["format_id"] in {"sinopac", "taishin"} and row["direction"] == "outgoing"
@@ -578,20 +599,22 @@ class FinanceImportQueryService:
                     if candidates:
                         item["purpose_review"] = {"classification_version": row["classification_version"], "candidates": candidates}
                         item["pairing_memo"] = re.sub(r"\d[\d\s\-－]{6,}\d", "****", row.get("memo") or "")[:500]
-                legacy_shared_name = (
+                manual_subsidy_refund_pairing = (
                     row["format_id"] == "taishin" and row["direction"] == "outgoing"
-                    and row["review_reason"] == TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON
+                    and row["review_reason"] in {TAISHIN_CLIENT_SUBSIDY_NAME_MEMO_REASON, TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON}
                     and not sinopac_memo_case_suffixes(row.get("memo"))
                 )
-                if ((item["reconciliation_target"] is not None and not legacy_shared_name)
+                if (item["reconciliation_target"] is not None
                         or row.get("event_reason") == "manual_bank_case_pairing"):
                     continue
-                if row["review_reason"] not in MANUAL_BANK_CASE_REASONS and not legacy_shared_name:
+                if row["review_reason"] not in MANUAL_BANK_CASE_REASONS and not manual_subsidy_refund_pairing:
                     continue
                 if maps is None:
                     from subsystems.finance_import.identity_maps import load_finance_identity_maps
                     maps = load_finance_identity_maps(cursor)
                 candidates = bank_case_candidates(cursor, row, maps)
+                if row['format_id'] == 'taishin' and row['classification_type'] == 'client_subsidy_return':
+                    candidates = dated_subsidy_refund_candidates(cursor, candidates, row.get('transaction_date'))
                 if candidates:
                     item["pairing_candidates"] = candidates
                     item["pairing_memo"] = re.sub(r"\d[\d\s\-－]{6,}\d", "****", row.get("memo") or "")[:500]
@@ -1610,8 +1633,7 @@ def _enrich_bank_transactions(
                 unavailable = "due_date_missing" if not any(item.get("due_date") for item in scoped_rows) else "no_same_month_items"
             else:
                 unavailable = "items_not_unique" if selected or len(month_rows) > 1 else "no_eligible_item"
-            shared_name_date_blocked = taishin_subsidy and row['review_reason'] == TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON and not month_rows
-            if target is None and not shared_name_date_blocked and unavailable not in {"staff_unconfirmed", "client_unconfirmed"}:
+            if target is None and unavailable not in {"staff_unconfirmed", "client_unconfirmed"}:
                 # An unresolved installment is a reason for manual selection,
                 # not a reason to hide the same-case bank reconciliation entry.
                 target = {

@@ -2,7 +2,7 @@
  * File: FinancePage.tsx
  * Description: 呈現帳務四大工作區（案件帳務、銀行對帳、政府補助清單、每月帳務）並協調銀行對帳單匯入與自動核銷生命週期。
  */
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ManagementPageHeader } from '../components/ManagementPageHeader';
 import { useUnsavedDraft, useUnsavedNavigation } from '../components/UnsavedChanges';
 import { useStaffIdentityLabels } from '../components/StaffIdentityProvider';
@@ -24,6 +24,7 @@ import { financeImportQueryClient } from '../api/finance_import/finance_import_q
 import { bankReconciliationUnavailableReason, bankReviewRoute, isBlockedTerminalReceipt, isTaishinStaffSubsidy } from '../adapters/finance/finance_import_query_adapter';
 import { SubsidyPeriodWorkbench } from '../components/SubsidyPeriodWorkbench';
 import { FinanceCaseAccounting } from '../components/FinanceCaseAccounting';
+import { StaffPayoutRemediationWorkbench } from '../components/StaffPayoutRemediationWorkbench';
 import { FinanceImportCorrectionForm } from '../components/FinanceImportCorrectionForm';
 import { BankTransactionFacts, BankTransactionReviewActions, FinanceBankReconciliationWorkspace, SubsidyBankReview } from '../components/FinanceBankReconciliationWorkspace';
 import { PaymentReceiptNoticeWorkbench } from '../components/PaymentReceiptNoticeWorkbench';
@@ -493,6 +494,12 @@ export const FinancePage: React.FC = () => {
   const reviewRoute = terminalReceiptCase ? { kind: 'service-end' as const }
     : reviewedRow ? bankReviewRoute(reviewedRow, bankReviewManual) : null;
   const manualReviewRoute = reviewedRow && bankReviewRoute(reviewedRow, true);
+  const reconciliationTarget = reviewedRow?.reconciliation_target;
+  const combinedStaffTarget = useMemo(() => {
+    if (!reconciliationTarget?.staff_id || !reconciliationTarget.obligation_identities.length) return null;
+    return { staffId: reconciliationTarget.staff_id, obligationIdentity: reconciliationTarget.obligation_identities[0],
+      obligationIdentities: reconciliationTarget.obligation_identities };
+  }, [reconciliationTarget]);
   const scopedBatchPosted = reviewedRow?.row_identity === reviewRowIdentity && batchOutcome.kind === 'ready'
     && batchOutcome.data.status === 'succeeded' && Boolean(batchOutcome.data.receipt?.reconciled_count);
   const postedSubsidyCaseNo = scopedBatchPosted && batchPreview.kind === 'ready'
@@ -672,7 +679,7 @@ export const FinancePage: React.FC = () => {
               <button type="button" className="finance-btn-secondary" disabled={bankDrawerBusy}
                 onClick={() => requestLeave(() => setBankCaseView(linkedCaseNo))}>開啟案件 {linkedCaseNo}</button>
             </div>}
-            {reviewRoute?.kind !== 'case' && <BankTransactionFacts row={scopedBatchPosted ? {...bankReview, status:'posted'} : bankReview} />}
+            {reviewRoute?.kind !== 'case' && reviewRoute?.kind !== 'staff-combined' && <BankTransactionFacts row={scopedBatchPosted ? {...bankReview, status:'posted'} : bankReview} />}
             {bankReviewCurrent.kind === 'loading' && <p role="status">正在查詢原流水及最新核對款項…</p>}
             {bankReviewCurrent.kind === 'error' && <div role="alert">
               <p>{bankReviewCurrent.message}</p>
@@ -689,6 +696,14 @@ export const FinancePage: React.FC = () => {
               bankReconciliation={{ row: reviewedRow, onPosted: bankReviewPosted, onBusyChange: setBankReviewBusy,
                 onViewCase: () => setBankCaseView(reviewRoute.caseNo), externalPurposeReview: true, previewRefundOnMount: bankReviewReturning }}
               onChanged={onCaseAccountingChanged} />}
+            {reviewedRow && reviewRoute?.kind === 'staff-combined' && combinedStaffTarget && <StaffPayoutRemediationWorkbench
+              key={reviewedRow.row_identity} target={combinedStaffTarget} financeImportRowId={reviewedRow.row_id}
+              sourceBank="taishin" bankSource={reviewedRow} selectTaishinSubsidies confirmPreview onBusyChange={setBankReviewBusy}
+              onPosted={caseNos => {
+                for (const caseNo of caseNos) notifyCaseAccountingChanged(caseNo);
+                refreshReviewedRow();
+                setReload(value => value + 1);
+              }} />}
             {reviewedRow && reviewRoute?.kind === 'government' && <SubsidyPeriodWorkbench key={`subsidy-period:${reviewedRow.row_identity}`}
               bankSource={{ id: reviewedRow.row_id, direction: reviewRoute.direction, amountNtd: reviewedRow.amount_ntd }}
               onOpenCase={caseNo => requestLeave(() => setBankCaseView(caseNo))}
@@ -702,10 +717,10 @@ export const FinancePage: React.FC = () => {
               onObserve={(jobId, expected) => void observeApplyOutcome(jobId, expected)} />}
             {!scopedBatchPosted && reviewedRow && reviewRoute?.kind === 'subsidy-batch' && isTaishinStaffSubsidy(reviewedRow)
               && reviewedRow.reconciliation_unavailable_reason && reviewedRow.staff_subsidy_manual_review_allowed !== true && <p>{bankReconciliationUnavailableReason(reviewedRow)}</p>}
-            {!scopedBatchPosted && reviewedRow?.status === 'pending' && reviewRoute?.kind !== 'case' && reviewedRow.staff_subsidy_manual_review_allowed === true
-              && manualReviewRoute?.kind === 'case' && isTaishinStaffSubsidy(reviewedRow) && (
+            {!scopedBatchPosted && reviewedRow?.status === 'pending' && reviewRoute?.kind !== 'case' && reviewRoute?.kind !== 'staff-combined' && reviewedRow.staff_subsidy_manual_review_allowed === true
+              && (manualReviewRoute?.kind === 'case' || manualReviewRoute?.kind === 'staff-combined') && isTaishinStaffSubsidy(reviewedRow) && (
               <button type="button" className="finance-btn-secondary" disabled={bankDrawerBusy}
-                onClick={() => { clearScopedBankPreview(); setBankReviewManual(true); }}>單筆人工核對</button>
+                onClick={() => { clearScopedBankPreview(); setBankReviewManual(true); }}>{manualReviewRoute.kind === 'staff-combined' ? '選擇案件補助款核銷' : '單筆人工核對'}</button>
             )}
             {!scopedBatchPosted && reviewedRow?.status === 'pending' && reviewRoute?.kind === 'unavailable'
               && reviewedRow.reconciliation_unavailable_reason
@@ -713,7 +728,7 @@ export const FinancePage: React.FC = () => {
                 || (!reviewedRow.pairing_candidates?.length && !reviewedRow.purpose_review?.candidates.length))
               && <p role="status">{bankReconciliationUnavailableReason(reviewedRow)}</p>}
             {!scopedBatchPosted && reviewedRow?.status === 'pending' && <BankTransactionReviewActions key={`bank-row-actions:${reviewedRow.row_identity}`} row={reviewedRow}
-              offerPairing={reviewRoute?.kind !== 'case' && reviewRoute?.kind !== 'service-end'
+              offerPairing={reviewRoute?.kind !== 'case' && reviewRoute?.kind !== 'staff-combined' && reviewRoute?.kind !== 'service-end'
                 && reviewedRow.disposition !== 'blocked' && !isBlockedTerminalReceipt(reviewedRow)}
               disabled={bankDrawerBusy} onBusyChange={setBankRowActionBusy}
               onPaired={() => { refreshReviewedRow(); setReload(value => value + 1); }}
