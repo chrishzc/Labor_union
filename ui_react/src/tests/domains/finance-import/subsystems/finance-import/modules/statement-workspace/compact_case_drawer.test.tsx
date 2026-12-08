@@ -2086,8 +2086,12 @@ it.skipIf(!historicalContractPath)('隔離 MySQL 帳務 API 原回應經 strict 
    }
    const table=tableRegion?within(tableRegion):registry;
    expect(customerAmount.parentElement).toHaveTextContent(decoded.customer_amount_ntd==null?'待確認':`${decoded.customer_amount_ntd.toLocaleString('zh-TW')} 元`);
-   for(const item of incoming){
-    const original=registry.getByText(item.identity,{exact:true}).closest('tr');
+    const originalRows=within(registry.getByRole('region',{name:'歷史客戶原款項'})).queryAllByRole('row').slice(1);
+    expect(originalRows).toHaveLength(incoming.length);
+    for(const [index,item] of incoming.entries()){
+     const original=originalRows[index];
+     expect(within(original).getByText(item.label,{exact:true})).toBeVisible();
+     expect(original).not.toHaveTextContent(item.identity);
     if(item.due_date)expect(original).toHaveTextContent(item.due_date);
     if(item.remaining_ntd!=null)expect(original).toHaveTextContent(`${item.remaining_ntd.toLocaleString('zh-TW')} 元`);
    }
