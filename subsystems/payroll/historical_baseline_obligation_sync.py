@@ -379,9 +379,10 @@ def _synchronize_single_assignment(
 
 
 def price_bound_historical_payroll(
-    cursor, order: Mapping[str, Any], payroll: HistoricalCasePayrollCandidate, hours: Decimal, *, lock: bool,
+    cursor, order: Mapping[str, Any], payroll: HistoricalCasePayrollCandidate,
+    hours_by_assignment: tuple[tuple[str, Decimal], ...], *, lock: bool,
 ) -> HistoricalCasePayrollCandidate:
-    """Price one historical caregiver against the same bound policy as case pricing."""
+    """Price historical caregivers against the same bound policy as case pricing."""
     if order.get("pricing_policy_id") is None and order.get("pricing_override_event_id") is None:
         return payroll
     from infrastructure.mysql.pricing_configuration_repository import load_case_pricing, payroll_tiers
@@ -389,19 +390,21 @@ def price_bound_historical_payroll(
     pricing = load_case_pricing(cursor, order, lock=lock)
     if pricing is None:
         return payroll
-    (person,) = payroll.assignments
-    salary = MoneyNTD(price_historical_assignments(((person.assignment_identity, hours),), payroll_tiers(pricing))[person.assignment_identity])
-    amount = salary + person.floor_fee_allocated + person.effective_adjustments
-    return replace(
-        payroll, total_payable=amount,
-        assignments=(replace(
-            person, service_salary=salary, total_payable=amount,
+    salaries = price_historical_assignments(tuple(sorted(hours_by_assignment)), payroll_tiers(pricing))
+    assignments = []
+    for person in payroll.assignments:
+        salary = MoneyNTD(salaries[person.assignment_identity])
+        assignments.append(replace(
+            person, service_salary=salary, total_payable=salary + person.floor_fee_allocated + person.effective_adjustments,
             hourly_rate=MoneyNTD(pricing.payroll.covered or pricing.payroll.excess),
-        ),),
+        ))
+    return replace(
+        payroll, total_payable=MoneyNTD(sum(person.total_payable.amount for person in assignments)),
+        assignments=tuple(assignments),
         fingerprint=fingerprint_payload({
             "historical_payroll": payroll.fingerprint.value,
             "bound_pricing": [order.get("pricing_policy_id"), order.get("pricing_override_event_id")],
-            "service_salary_ntd": salary.amount,
+            "service_salary_ntd": sorted(salaries.items()),
         }),
     )
 
