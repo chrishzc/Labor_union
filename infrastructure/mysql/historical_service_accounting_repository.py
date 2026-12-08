@@ -404,7 +404,12 @@ class MySqlHistoricalServiceAccountingRepository:
             impacted = tuple(sorted(set(staff_ids) | {int(row["staff_id"]) for row in current}))
             if for_update:
                 lock_staff_mutexes(cursor, impacted)
-            facts = self.load(case_no, for_update=for_update)
+            try:
+                facts = self.load(case_no, for_update=for_update)
+            except ValueError as error:
+                if initial_completed_on is None and str(error) == "historical_order_completion_date_missing":
+                    raise ValueError("historical_attribution_funding_review_required") from error
+                raise
             if facts.lifecycle_status not in {
                 OrderLifecycleStatus.HISTORICAL_IN_SERVICE, OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
                 OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
