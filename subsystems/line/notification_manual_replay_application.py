@@ -90,8 +90,8 @@ class LineNotificationManualReplayApplication:
     def apply_warning_skip(self, issue_key: str, expected_snapshot: str, approved_fingerprint: str,
                            actor: ActorContext, idempotency_key: IdempotencyKey, *, reason: str) -> LineNotificationWarningSkipReceipt:
         require_line_capability(actor, LineCapability.CONFIG_MANAGE)
-        if not reason.strip() or len(reason) > 500:
-            raise LineNotificationWarningSkipConflict('line_warning_skip_reason_required')
+        if len(reason.strip()) > 500:
+            raise LineNotificationWarningSkipConflict('line_warning_skip_reason_too_long')
         command_fingerprint = fingerprint_payload({"operation": LINE_NOTIFICATION_WARNING_SKIP_ACTION,
             "issue_key": issue_key, "owner_snapshot_token": expected_snapshot,
             "preview_fingerprint": approved_fingerprint, "actor": actor.actor_id, 'reason': reason.strip()})

@@ -504,8 +504,8 @@ describe('服務日期自動讀取與單次儲存流程', () => {
     expect(saveButton).toBeEnabled();
     fireEvent.click(saveButton);
     expect(await screen.findByRole('alert')).toHaveTextContent('請填寫調整原因及協調依據');
-    expect(saveButton).toBeDisabled();
-    fireEvent.change(screen.getByLabelText('調整原因及協調依據（必填）'), { target: { value: '已與兩位月嫂確認' } });
+    expect(saveButton).toBeEnabled();
+    fireEvent.change(screen.getByLabelText('原因（選填）'), { target: { value: '已與兩位月嫂確認' } });
     expect(saveButton).toBeEnabled();
     fireEvent.click(saveButton);
     await screen.findByText('班表已儲存並回讀正式排班。');

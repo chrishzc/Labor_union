@@ -381,6 +381,20 @@ def linked_attribution_body():
     }
 
 
+def test_attribution_apply_accepts_empty_or_omitted_reason_and_keeps_length_limit():
+    body = {"scope": "served", "evidence": "confirmed", "moves": [
+        {"source_assignment_id": 13, "staff_id": 8, "source_date": "2026-09-19",
+         "replacement_date": "2026-09-19", "target_assignment_id": 14},
+    ]}
+    apply = TypeAdapter(AttributionApplyBody | AttributionBatchApplyBody)
+    common = {"expected_order_version": 1, "expected_scheduling_version": 1, "preview_fingerprint": "a" * 64}
+    assert apply.validate_python({**body, **common}).reason == ""
+    assert apply.validate_python({**body, "reason": "  ", **common}).reason == "  "
+    assert apply.validate_python({**body, "reason": "已核對", **common}).reason == "已核對"
+    with pytest.raises(ValidationError):
+        apply.validate_python({**body, "reason": "x" * 501, **common})
+
+
 def test_retired_linked_attribution_rejects_new_preview_and_apply(linked_attribution_body):
     from unittest.mock import MagicMock
 

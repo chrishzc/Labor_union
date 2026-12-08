@@ -332,7 +332,7 @@ class AccountingWorkspace:
 
     def confirm_arrangement(self, case_no: str, action: str, reason: str, expected_version: int, key: str, actor: str):
         reason = reason.strip()
-        if action not in {"confirm_direct", "withdraw_direct"} or not reason or len(reason) > 500 or not key.strip() or expected_version < 0:
+        if action not in {"confirm_direct", "withdraw_direct"} or len(reason) > 500 or not key.strip() or expected_version < 0:
             raise ArrangementNotReady("arrangement_command_invalid")
         command = (case_no, expected_version, action, reason, actor)
         self.state.begin()
@@ -366,10 +366,9 @@ class AccountingWorkspace:
         self, case_no: str, reason: str, versions: dict[str, str], key: str, actor: str, *,
         allow_existing_bank_evidence: bool = False,
     ):
+        reason = reason.strip()
         if not key.strip():
             raise ValueError("historical_accounting_idempotency_key_required")
-        if not reason.strip():
-            reason = "歷史帳務證據不全，Root 確認結案"
         self.state.begin()
         try:
             previous = self.state.marker_command(key)

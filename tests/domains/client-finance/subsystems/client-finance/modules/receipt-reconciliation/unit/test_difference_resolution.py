@@ -22,8 +22,10 @@ def test_human_options_distinguish_customer_service_debt_from_overrefund_recover
 @pytest.mark.parametrize('action',['loss','reduce_service_fee','union_bank_fee'])
 def test_explicit_recognition_validates_amount_and_basis_instead_of_guessing_small_difference(action):
     assert require_client_disposition(target(),action,30,'人員確認')==70
+    assert require_client_disposition(target(),action,30,'')==70
+    assert require_client_disposition(target(),action,30,'   ')==70
     with pytest.raises(ClientDifferenceConflict):require_client_disposition(target(),action,101,'人員確認')
-    with pytest.raises(ClientDifferenceConflict):require_client_disposition(target(),action,30,'')
+    with pytest.raises(ClientDifferenceConflict):require_client_disposition(target(),action,101,'')
 
 
 def test_simple_close_is_only_a_whole_selected_customer_refund_and_paid_correction_is_separate():

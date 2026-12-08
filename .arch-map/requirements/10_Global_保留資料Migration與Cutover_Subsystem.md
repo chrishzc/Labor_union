@@ -114,6 +114,12 @@
   - A：以 Windows 選項 7 的正式流程升級副本，核對結果後重跑版本檢查；另以型別或可空設定不符的欄位執行預檢。
   - R：副本新增精確欄位，既有欄位的資料與筆數保持一致，來源庫保留；已符合版本時不重複執行 DDL，結構不符時阻擋升級。
 
+- **多入口原因改為選填之 CHECK 放寬**。`labor_union_2026_12_08_optional_reason_checks_v1.json` 接續 `1091` 發行，以共用 fresh／preserve artifact `1092_optional_reason_checks.sql` 放寬五張既有表（`client_finance_noncash_events`、`staff_recovery_noncash_events`、`finance_case_accounting_markers`、`finance_case_arrangement_events`、`scheduling_leave_substitution_batches`）的 `reason` 非空 CHECK，僅允許保存 `""` 並保留 `CHAR_LENGTH(reason) <= 500` 與其餘非空／數量約束；schema-only、無回填與既有列改寫。
+  - S：來源庫仍具 `1063`／`1064`／`1066`／`180`（或其前置 `120`）的必填 `reason` CHECK。
+  - T：升級至允許原因留空寫入 `""` 的版本。
+  - A：在隔離 MySQL 還原至升級前 CHECK 狀態並驗證判定為 `absent`，執行 `1092_optional_reason_checks.sql` 後重新檢查並嘗試寫入 `""` 與超長字串。
+  - R：五項 CHECK 精確轉為 `exact`，既有資料保留，寫入 `""` 回讀為 `""`，超長字串仍被拒絕。
+
 ### 6.1 本機開發 DB 受控驗收（§9.1）
 
 - 僅限 `APP_ENV=development`（或等價 validation profile）與 `localhost` 之 `union_db` 或 `lu_test_*`；每次執行前必回讀 environment、host、database 與 credential class（目標不符 fail closed）。

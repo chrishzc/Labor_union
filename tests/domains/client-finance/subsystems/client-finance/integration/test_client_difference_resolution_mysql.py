@@ -241,3 +241,15 @@ def test_partial_cash_then_lower_calculation_preserves_allocated_principal_and_o
         source=next(r for r in _select_client_obligations(cursor,case,False) if r['obligation_identity']==identities[1])
         fact=_client_obligation(source)
         assert fact.net_settled_amount==fact.contracted_amount==MoneyNTD(4000)
+
+
+def test_noncash_accepts_empty_reason_and_persists_empty_string(connection):
+    case='DIFF-EMPTY-'+uuid4().hex[:6];_cash(connection,case,partial=True)
+    app=_app(connection);before=app.query(case);item=next(i for i in before.items if i.remaining_ntd)
+    command=ClientDifferenceCommand(case,item.identity,'loss',1000,'',before.version,case+':empty-reason','synthetic')
+    after=app.apply(command)
+    assert after.events[-1].reason==''
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT reason FROM client_finance_noncash_events WHERE operation_key=%s',(command.key,))
+        row=cursor.fetchone()
+        assert row=={'reason':''}

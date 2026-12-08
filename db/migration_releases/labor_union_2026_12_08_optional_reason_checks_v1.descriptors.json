@@ -1,0 +1,110 @@
+{
+  "contract": "migration-owned-object-descriptors/v1",
+  "release_id": "labor-union-optional-reason-checks-2026-12-08-v1",
+  "descriptors": {
+    "1092_optional_reason_checks.sql": {
+      "tables": {},
+      "parent_columns": {
+        "client_finance_noncash_events": {
+          "reason": {
+            "column_type": "varchar(500)",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          }
+        },
+        "staff_recovery_noncash_events": {
+          "reason": {
+            "column_type": "varchar(500)",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          }
+        },
+        "finance_case_accounting_markers": {
+          "reason": {
+            "column_type": "varchar(500)",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "actor": {
+            "column_type": "varchar(100)",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "operation_key": {
+            "column_type": "varchar(191)",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          }
+        },
+        "finance_case_arrangement_events": {
+          "reason": {
+            "column_type": "varchar(500)",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "actor": {
+            "column_type": "varchar(100)",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "operation_key": {
+            "column_type": "varchar(191)",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          }
+        },
+        "scheduling_leave_substitution_batches": {
+          "item_count": {
+            "column_type": "int unsigned",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "batch_key": {
+            "column_type": "varchar(191)",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "actor": {
+            "column_type": "varchar(100)",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "reason": {
+            "column_type": "varchar(500)",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "correlation_id": {
+            "column_type": "varchar(191)",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          }
+        }
+      },
+      "indexes": {},
+      "foreign_keys": {},
+      "checks": {
+        "client_finance_noncash_events.chk_client_noncash_reason": "atom(char_length(reason)<=500)",
+        "staff_recovery_noncash_events.chk_staff_noncash_reason": "atom(char_length(reason)<=500)",
+        "finance_case_accounting_markers.chk_finance_case_marker_text": "and(atom(char_length(trim(actor))>0),atom(char_length(trim(operation_key))>0))",
+        "finance_case_arrangement_events.chk_finance_arrangement_text": "and(atom(char_length(trim(actor))>0),atom(char_length(trim(operation_key))>0))",
+        "scheduling_leave_substitution_batches.chk_scheduling_leave_batch_identity": "and(atom(item_count>=0),atom(char_length(trim(batch_key))>0),atom(char_length(trim(actor))>0),atom(char_length(trim(correlation_id))>0))"
+      },
+      "triggers": [],
+      "views": {}
+    }
+  }
+}

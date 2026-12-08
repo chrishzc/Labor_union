@@ -44,7 +44,7 @@ it('makes date changes explicit and previews only the affected days before savin
   expect(screen.getByText(/已分配 2／2 日/)).toBeVisible();
   expect(screen.queryByLabelText('2099-11-25 改至')).not.toBeInTheDocument();
   fireEvent.change(screen.getByLabelText('調整與代班協調依據（必填）'), { target: { value: '電話確認' } });
-  fireEvent.change(screen.getByLabelText('調整原因（必填）'), { target: { value: '改期' } });
+  fireEvent.change(screen.getByLabelText('原因（選填）'), { target: { value: '改期' } });
   const preview = screen.getByRole('button', { name: '預覽排班與帳務' });
   expect(preview).toBeDisabled();
   fireEvent.click(screen.getByRole('checkbox', { name: '調整服務日期' }));
@@ -94,7 +94,7 @@ it('saves a manual staffing change once per click burst and confirms the formal 
     fireEvent.change(screen.getByLabelText('選擇月嫂'), { target: { value: '8' } });
     fireEvent.click(within(screen.getByRole('region', { name: '月嫂 8' }))
       .getByRole('button', { name: /2099-11-25.*目前由 月嫂 7/ }));
-    fireEvent.change(screen.getByLabelText('調整原因（必填）'), { target: { value: '臨時代班' } });
+    fireEvent.change(screen.getByLabelText('原因（選填）'), { target: { value: '臨時代班' } });
     const previewButton = screen.getByRole('button', { name: '預覽排班與帳務' });
     expect(previewButton).toBeDisabled();
     fireEvent.change(screen.getByLabelText('調整與代班協調依據（必填）'), { target: { value: '電話確認月嫂同意代班' } });
@@ -157,7 +157,7 @@ it('adds a fourth calendar and previews transfers from multiple source blocks in
   expect(within(screen.getByRole('region', { name: '月嫂 7' })).getByText('負責 0 日')).toBeVisible();
   expect(screen.getByRole('button', { name: '＋ 新增月嫂' })).toBeDisabled();
   fireEvent.change(screen.getByLabelText('調整與代班協調依據（必填）'), { target: { value: '電話確認' } });
-  fireEvent.change(screen.getByLabelText('調整原因（必填）'), { target: { value: '交接' } });
+  fireEvent.change(screen.getByLabelText('原因（選填）'), { target: { value: '交接' } });
   fireEvent.click(screen.getByRole('button', { name: '預覽排班與帳務' }));
   expect(await screen.findByRole('row', { name: /2099-11-25.*月嫂 7.*月嫂 10/ })).toBeVisible();
   expect(mocks.previewAttribution).toHaveBeenCalledOnce();
@@ -165,6 +165,34 @@ it('adds a fourth calendar and previews transfers from multiple source blocks in
     scope: 'upcoming', evidence: '電話確認', moves: dates.slice(0, 2).map((date, index) => ({
       source_assignment_id: 13 + index, source_date: date, staff_id: 10, replacement_date: date, target_assignment_id: null,
     })),
+  });
+});
+
+it('previews attribution with an empty reason when only the evidence is filled', async () => {
+  const dates = ['2099-11-25', '2099-11-26'];
+  mocks.previewAttribution.mockClear().mockResolvedValue({
+    proposed_assignments: [{ staff_id: 10, service_dates: [dates[0]] }],
+    staff_entitlements: [], funding: [], paid_obligations: [], manual_amounts: [],
+  });
+  render(<OrderServiceAttributionPanel caseNo="ISSUE-346" upcomingOnly onSaved={vi.fn()} onBusyChange={vi.fn()}
+    segments={[7, 8].map((id, index) => ({
+      assignment_id: 13 + index, staff_id: id, candidate_key: null, sequence: index + 1,
+      assigned_start_date: dates[index], assigned_end_date: dates[index],
+      official_service_dates: [dates[index]], actual_hours: null, lineage_source_assignment_ids: [],
+    }))} />);
+  fireEvent.click(screen.getByRole('button', { name: '＋ 新增月嫂' }));
+  fireEvent.change(screen.getByLabelText('選擇月嫂'), { target: { value: '10' } });
+  const fourth = within(screen.getByRole('region', { name: '月嫂 10' }));
+  fireEvent.click(fourth.getByRole('button', { name: /2099-11-25.*目前由 月嫂 7/ }));
+  fireEvent.change(screen.getByLabelText('調整與代班協調依據（必填）'), { target: { value: '電話確認' } });
+  const previewButton = screen.getByRole('button', { name: '預覽排班與帳務' });
+  expect(previewButton).toBeEnabled();
+  fireEvent.click(previewButton);
+  await waitFor(() => expect(mocks.previewAttribution).toHaveBeenCalledOnce());
+  expect(mocks.previewAttribution).toHaveBeenCalledWith('ISSUE-346', {
+    scope: 'upcoming', evidence: '電話確認', moves: [{
+      source_assignment_id: 13, source_date: dates[0], staff_id: 10, replacement_date: dates[0], target_assignment_id: null,
+    }],
   });
 });
 
@@ -188,7 +216,7 @@ it('displays accounting_freeze_reminder when attribution preview returns frozen 
   const target = within(screen.getByRole('region', { name: '月嫂 8' }));
   fireEvent.click(target.getByRole('button', { name: /2099-11-25.*目前由 月嫂 7/ }));
   fireEvent.change(screen.getByLabelText('調整與代班協調依據（必填）'), { target: { value: '電話確認' } });
-  fireEvent.change(screen.getByLabelText('調整原因（必填）'), { target: { value: '交接' } });
+  fireEvent.change(screen.getByLabelText('原因（選填）'), { target: { value: '交接' } });
   fireEvent.click(screen.getByRole('button', { name: '預覽排班與帳務' }));
   expect(await screen.findByText(reminder)).toBeVisible();
 });

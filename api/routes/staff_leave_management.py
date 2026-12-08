@@ -26,7 +26,7 @@ class ReviewBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_version: int = Field(ge=1)
     action: Literal["accept", "reject", "cancel"]
-    reason: str = Field(default="", max_length=1000)
+    reason: str = Field(default="", max_length=500)
 
 
 @router.get("", response_model=BaseResponse[list[StaffLeaveInboxItemView]])

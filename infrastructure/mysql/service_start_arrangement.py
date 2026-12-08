@@ -549,9 +549,6 @@ def preview_office_schedule(
         first_service_date = min((day.service_date for day in adjusted), default=dates[0])
         intent = _office_assignment_intent(segments, dates, actual_start_date)
         _require_retired_staff_assignment_preservation(cursor, facts, intent, lock=lock)
-        existing_staff = {item.staff_id for item in facts.scheduling.segments}
-        if existing_staff and existing_staff != set(staff_ids) and not reason.strip():
-            raise ValueError('office_schedule_reallocation_reason_required')
         existing = {item.staff_id: item.assignment_id for item in facts.scheduling.segments}
         assignments = tuple(AssignmentCandidate(
             f'office-preview:{index}', existing.get(segment.staff_id), segment.staff_id, index,
@@ -593,7 +590,6 @@ def preview_office_schedule(
                     raise
                 options["office_reallocation"] = True
                 require_exact_commitment_execution(commitment.matching_plan_id, plan_ids, signed_days, execution_days, **options)
-                raise ValueError("office_schedule_reallocation_reason_required") from None
         service_time = load_case_service_time(cursor, case_no, lock=lock)
         try:
             validate_shift_occupancy(case_no, service_time, assignments, occupied)
@@ -692,10 +688,6 @@ def save_office_schedule(
         if preview_fingerprint is None:
             with connection.cursor() as cursor:
                 _require_office_assignment_ownership(cursor, case_no, lock=True)
-        staff_ids = {segment.staff_id for segment in segments}
-        if (current.effective_assignments and {a.staff_id for a in current.effective_assignments} != staff_ids
-                and not reallocation_reason):
-            raise ValueError("office_schedule_reallocation_reason_required")
         start = actual_repository.load_actual_start_query(case_no, for_update=True)
         if start.service_data_locked:
             raise ValueError("office_schedule_locked_blocked")

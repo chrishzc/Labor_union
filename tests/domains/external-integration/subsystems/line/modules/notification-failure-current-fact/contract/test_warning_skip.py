@@ -4,14 +4,19 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
+from pydantic import TypeAdapter, ValidationError
 
+from api.schemas.line_notification_rules import LineNotificationWarningSkipApplyRequest
 from shared_kernel.identities import ActorContext, IdempotencyKey
 from subsystems.line.notification_failure_current_fact import (
-    LINE_NOTIFICATION_WARNING_SKIP_ACTION, LineNotificationFailureCurrentFactReadback,
-    LineNotificationFailureReason, LineNotificationUnresolvedReason,
+    LINE_NOTIFICATION_WARNING_SKIP_ACTION,
+    LineNotificationFailureCurrentFactReadback,
+    LineNotificationFailureReason,
+    LineNotificationUnresolvedReason,
 )
 from subsystems.line.notification_manual_replay_application import (
-    LineNotificationManualReplayApplication, LineNotificationWarningSkipConflict,
+    LineNotificationManualReplayApplication,
+    LineNotificationWarningSkipConflict,
 )
 
 ISSUE = 'ci_' + 'a' * 64
@@ -79,6 +84,26 @@ def apply(app, preview, **changes):
     values = dict(issue_key=ISSUE, expected_snapshot=preview.owner_snapshot_token,
                   approved_fingerprint=preview.preview_fingerprint, actor=ACTOR, idempotency_key=IdempotencyKey('skip-1'), reason='不需再寄送')
     return app.apply_warning_skip(**{**values, **changes})
+
+
+def test_warning_skip_apply_request_accepts_empty_reason_and_keeps_length_limit():
+    adapter = TypeAdapter(LineNotificationWarningSkipApplyRequest)
+    base = {"owner_snapshot_token": "b" * 64, "preview_fingerprint": "a" * 64, "idempotency_key": "skip-1"}
+    assert adapter.validate_python(base).reason == ""
+    assert adapter.validate_python({**base, "reason": "不需再寄送"}).reason == "不需再寄送"
+    with pytest.raises(ValidationError):
+        adapter.validate_python({**base, "reason": "x" * 501})
+
+
+def test_empty_reason_skip_saves_and_overlong_reason_is_rejected():
+    uow = Uow()
+    app = application(uow)
+    preview = app.preview_warning_skip(ISSUE, ACTOR)
+    receipt = apply(app, preview, reason='')
+    assert receipt.issue_key == ISSUE and receipt.replayed is False
+    assert uow.commits == 1 and len(uow.audit_events) == 1
+    with pytest.raises(LineNotificationWarningSkipConflict, match='line_warning_skip_reason_too_long'):
+        apply(app, preview, reason='x' * 501, idempotency_key=IdempotencyKey('skip-too-long'))
 
 
 def test_preview_cancel_zero_writes_confirm_exact_replay_audit_and_recheck():

@@ -69,7 +69,7 @@ export function OrderServiceAttributionPanel({ caseNo, segments, onSaved, onBusy
   const datesValid = replacementDates.every(Boolean) && new Set(allDates).size === allDates.length;
   const canPreview = moves.length > 0 && Object.keys(allocation).length === availableDays.length
     && addedStaff.every(id => Object.values(allocation).includes(-id))
-    && datesValid && !!evidence.trim() && !!reason.trim();
+    && datesValid && !!evidence.trim();
   async function submit() {
     if (submissionInProgress.current) return;
     submissionInProgress.current = true;
@@ -148,7 +148,7 @@ export function OrderServiceAttributionPanel({ caseNo, segments, onSaved, onBusy
       {editDates && !datesValid && <p role="status">請填妥改期日期，並排除重複的服務日。</p>}
       <div className="service-attribution-fields">
         <label>{scope === 'upcoming' ? '調整與代班協調依據（必填）' : '調整依據（必填）'} <input maxLength={500} value={evidence} onChange={event => setEvidence(event.target.value)} /></label>
-        <label>調整原因（必填） <input maxLength={500} value={reason} onChange={event => setReason(event.target.value)} /></label>
+        <label>原因（選填） <input maxLength={500} value={reason} onChange={event => setReason(event.target.value)} /></label>
       </div>
       <a href={`#clients?case=${encodeURIComponent(caseNo)}&field=intake&from=workbench`}>變更約定天數、時數或價金</a>
     </fieldset> : <div>

@@ -37,7 +37,7 @@ class LineNotificationWarningSkipPreviewView(_ClosedModel):
 
 
 class LineNotificationWarningSkipApplyRequest(_ClosedModel):
-    reason: Annotated[StrictStr, Field(min_length=1, max_length=500)]
+    reason: Annotated[StrictStr, Field(default="", max_length=500)]
     owner_snapshot_token: Sha256Hex
     preview_fingerprint: Sha256Hex
     idempotency_key: Annotated[StrictStr, Field(min_length=1, max_length=191)]

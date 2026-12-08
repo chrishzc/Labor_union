@@ -166,6 +166,24 @@ def test_whole_order_actual_start_correction_round_trip_without_schedule_period(
     assert replay.json()["data"] == {**receipt, "replayed": True}
 
 
+def test_whole_order_actual_start_correction_apply_accepts_empty_reason():
+    client = _client()
+    repository = _ActualStartRepository()
+    client.app.dependency_overrides[get_historical_service_accounting_workflow] = lambda: HistoricalServiceAccountingWorkflow(repository, _Unit)  # type: ignore[arg-type]
+    path = "/api/v1/orders/CASE-19/historical-service-accounting"
+    body = {"caregivers": [], "evidence": "紙本首次服務紀錄", "order_actual_start_date": "2026-04-04"}
+    preview = client.post(path + "/attribution/preview", json=body)
+    assert preview.status_code == 200
+    applied = client.post(
+        path + "/attribution/apply",
+        headers={"X-Correlation-ID": "correct-start-empty-reason", "Idempotency-Key": "correct-start-empty-reason:19"},
+        json={**body, "preview_fingerprint": preview.json()["data"]["preview_fingerprint"], "reason": ""},
+    )
+    assert applied.status_code == 200
+    assert applied.json()["data"]["order_actual_start_date"] == "2026-04-04"
+    assert repository.stored is not None
+
+
 def test_whole_order_actual_start_correction_rejects_formal_schedule_created_after_preview():
     client = _client()
     repository = _ActualStartRepository()

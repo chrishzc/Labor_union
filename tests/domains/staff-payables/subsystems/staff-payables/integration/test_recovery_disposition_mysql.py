@@ -61,3 +61,18 @@ def test_after_partial_absorption_actual_recovery_still_uses_the_existing_bank_w
         banks=MySqlMonthlyAccountingSource(connection).bank_facts(date(2026,11,1),date(2026,11,1))
         assert sum(b.amount_ntd for b in banks if b.identity==f'bank:{incoming}')==30
     finally:connection.close()
+
+
+def test_recovery_disposition_accepts_empty_reason_and_persists_empty_string(http):
+    case,_,_=base['seed_paid_correction'](http)[:3]
+    connection=get_connection()
+    try:
+        application=StaffRecoveryDispositionApplication(MySqlStaffRecoveryDispositionRepository(connection),lambda:MySqlUnitOfWork(connection))
+        target=application.query(case).items[0]
+        command=StaffRecoveryDispositionCommand(case,target.identity,'loss',100,'',target.version,case+':empty-loss','synthetic')
+        after=application.apply(command)
+        assert after.events[-1].reason==''
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT reason FROM staff_recovery_noncash_events WHERE operation_key=%s',(command.key,))
+            assert cursor.fetchone()=={'reason':''}
+    finally:connection.close()

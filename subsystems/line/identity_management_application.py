@@ -170,8 +170,8 @@ class LineIdentityManagementApplication:
     def dismiss_customer_binding_reminder(self, subject_reference: int, case_no: str,
             reason: str, key: IdempotencyKey, actor: ActorContext) -> bool:
         require_line_capability(actor, LineCapability.IDENTITY_BINDING_MANAGE)
-        if subject_reference <= 0 or not case_no.strip() or not reason.strip():
-            raise ValueError('binding_reminder_reason_required')
+        if subject_reference <= 0 or not case_no.strip():
+            raise LookupError('binding_reminder_subject_changed')
         fingerprint = fingerprint_payload({'action':'dismiss_customer_binding_reminder',
             'subject_reference':subject_reference, 'case_no':case_no, 'reason':reason.strip()})
         reference = f'binding-reminder-dismissed:customer:{subject_reference}:{case_no}'

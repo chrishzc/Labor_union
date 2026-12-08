@@ -87,14 +87,8 @@ def client_apply(case_no:str,body:DifferenceBody,principal=Depends(require_syste
     reason = body.reason.strip()
     if action == 'settle_direct':
         action = 'reduce_service_fee'
-        if not reason:
-            reason = '人員確認直接銷帳'
     elif action == 'recognize_diff':
         action = 'loss'
-        if not reason:
-            reason = '人員確認認列差額'
-    elif not reason and action in ('loss','reduce_service_fee','union_bank_fee','absorb_overpayment'):
-        reason = '人員確認差額處置'
     return _call(lambda:application.apply(ClientDifferenceCommand(case_no,body.identity,action,body.amount_ntd,reason,body.expected_version,body.key,admin_actor_context(principal).actor_id)))
 
 
@@ -105,7 +99,7 @@ def payroll_query(case_no:str,principal=Depends(require_admin),application=Depen
 
 @router.post('/payroll/amount-corrections',response_model=BaseResponse[PayrollAmountView])
 def payroll_apply(case_no:str,body:DifferenceBody,principal=Depends(require_system_admin),application=Depends(get_payroll_application)):
-    return _call(lambda:application.apply(PayrollAmountCommand(case_no,body.identity,body.action,body.amount_ntd,body.reason,body.expected_version,body.key,admin_actor_context(principal).actor_id)))
+    return _call(lambda:application.apply(PayrollAmountCommand(case_no,body.identity,body.action,body.amount_ntd,body.reason.strip(),body.expected_version,body.key,admin_actor_context(principal).actor_id)))
 
 
 @router.post('/payroll/historical-unpaid-payable', response_model=BaseResponse[str])
@@ -148,12 +142,6 @@ def staff_apply(case_no:str,body:DifferenceBody,principal=Depends(require_system
     reason = body.reason.strip()
     if action == 'settle_direct':
         action = 'absorb_overpayment'
-        if not reason:
-            reason = '人員確認直接銷帳'
     elif action == 'recognize_diff':
         action = 'loss'
-        if not reason:
-            reason = '人員確認認列差額'
-    elif not reason:
-        reason = '人員確認差額處置'
     return _call(lambda:application.apply(StaffRecoveryDispositionCommand(case_no,body.identity,action,body.amount_ntd or 0,reason,body.expected_version,body.key,admin_actor_context(principal).actor_id)))

@@ -129,7 +129,7 @@ class MySqlClientDifferenceRepository:
             target=ClientDifferenceTarget(item.identity,item.kind,item.direction,item.expected_ntd,item.actual_ntd,item.remaining_ntd,item.noncash_ntd)
             if command.action in ('manual_amount','adopt_calculation'):
                 effective=item.computed_ntd if command.action=='adopt_calculation' else command.amount_ntd
-                if effective is None or not command.reason.strip() or item.kind=='over_refund_recovery':
+                if effective is None or item.kind=='over_refund_recovery':
                     raise ClientDifferenceConflict('client_amount_correction_invalid')
                 before=item.effective_ntd
                 _set_client_amount(cursor,command.case_no,item.identity,effective,before,command.key,command.actor,command.reason,command.expected_version+1)

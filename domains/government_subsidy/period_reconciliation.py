@@ -110,7 +110,7 @@ def require_government_balance_action(balance,action,amount,reason):
     if not isinstance(amount,int) or isinstance(amount,bool) or amount<=0:
         raise PeriodReconciliationConflict('subsidy_period_amount_invalid')
     if action=='loss':
-        if balance.direction!='receivable' or amount>balance.remaining_ntd or not reason.strip():
+        if balance.direction!='receivable' or amount>balance.remaining_ntd:
             raise PeriodReconciliationConflict('subsidy_period_loss_invalid')
     elif action=='refund':
         limit=balance.refund_due_ntd if balance.direction=='receivable' else balance.remaining_ntd

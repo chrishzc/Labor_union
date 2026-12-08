@@ -244,10 +244,14 @@ def _add_pairing_amounts(cursor, items, load_amounts):
     amounts = load_amounts(cursor, scopes)
 
     def enrich(candidates, item) -> tuple[dict, ...]:
-        return tuple({
-            **candidate,
-            "outstanding_amount": amounts.get(_pairing_amount_scope(candidate, item), {"status": "unknown"}),
-        } for candidate in candidates)
+        result = []
+        for candidate in candidates:
+            amount = amounts.get(_pairing_amount_scope(candidate, item), {"status": "unknown"})
+            if (candidate["purpose"] == "staff_salary" and amount.get("status") == "known"
+                    and amount.get("amount_ntd") == 0):
+                continue
+            result.append({**candidate, "outstanding_amount": amount})
+        return tuple(result)
 
     for item, pairing, purpose_review in candidates_by_item:
         if pairing:
@@ -574,8 +578,6 @@ class FinanceImportQueryService:
                     if candidates:
                         item["purpose_review"] = {"classification_version": row["classification_version"], "candidates": candidates}
                         item["pairing_memo"] = re.sub(r"\d[\d\s\-－]{6,}\d", "****", row.get("memo") or "")[:500]
-                        if not item["cases"]:
-                            item["cases"] = (candidates[0]["case_no"],)
                 legacy_shared_name = (
                     row["format_id"] == "taishin" and row["direction"] == "outgoing"
                     and row["review_reason"] == TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON
@@ -593,6 +595,12 @@ class FinanceImportQueryService:
                 if candidates:
                     item["pairing_candidates"] = candidates
                     item["pairing_memo"] = re.sub(r"\d[\d\s\-－]{6,}\d", "****", row.get("memo") or "")[:500]
+            if row_id is not None and self._load_pairing_amounts is not None:
+                _add_pairing_amounts(cursor, items, self._load_pairing_amounts)
+            for item in items:
+                purpose_candidates = (item.get("purpose_review") or {}).get("candidates", ())
+                if not item["cases"] and purpose_candidates:
+                    item["cases"] = (purpose_candidates[0]["case_no"],)
             if self._load_payment_estimates is not None:
                 case_nos = tuple(dict.fromkeys(
                     candidate["case_no"]
@@ -607,8 +615,6 @@ class FinanceImportQueryService:
                                 {**candidate, **estimates_by_case.get(candidate["case_no"], {})}
                                 for candidate in item["pairing_candidates"]
                             )
-            if row_id is not None and self._load_pairing_amounts is not None:
-                _add_pairing_amounts(cursor, items, self._load_pairing_amounts)
         return {
             "items": items,
             "pending_count": pending_count,
