@@ -2005,9 +2005,12 @@ it.skipIf(!historicalContractPath)('隔離 MySQL 帳務 API 原回應經 strict 
     expect(decoded.scheme_conflict).toBe(true);
     expect(screen.queryByText('全額補助／免自備，客戶應付 NT$ 0')).not.toBeInTheDocument();
     for(const item of incoming){
-     const original=table.getByText(item.identity,{exact:true});
-     expect(original).toBeVisible();
-     if(item.due_date)expect(original.closest('tr')).toHaveTextContent(item.due_date);
+     // 抽屜不再顯示原始識別字串，改以列上的 data-payment-identity 定位同一期款。
+     const row=tableRegion?.querySelector(`tr[data-payment-identity="${item.identity}"]`);
+     if(!row)throw new Error(`缺少期款列 ${item.identity}`);
+     expect(row).toBeVisible();
+     expect(row).not.toHaveTextContent(item.identity);
+     if(item.due_date)expect(row).toHaveTextContent(item.due_date);
     }
    }else{
     expect(decoded.full_subsidy).toBe(true);
