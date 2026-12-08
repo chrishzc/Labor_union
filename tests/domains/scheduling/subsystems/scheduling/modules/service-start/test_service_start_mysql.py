@@ -297,11 +297,10 @@ def test_office_schedule_saves_dates_and_caregivers_once(http, placeholder, inte
     }
     headers = {'Idempotency-Key': case + ':office'}
     if interleaved:
-        blocked = http.post(endpoint + '/office-schedule/apply', json=body, headers=headers)
-        assert blocked.status_code == 409, blocked.text
-        assert blocked.json()['detail']['error']['code'] == 'office_schedule_reallocation_reason_required'
-        assert checked(http.get(endpoint)) == before
-        body['reason'] = '確認兩位月嫂交錯服務與天數調整'
+        # Empty reallocation reason is now accepted: the first apply saves
+        # the interleaved allocation instead of returning 409.
+        saved = checked(http.post(endpoint + '/office-schedule/apply', json=body, headers=headers))
+        assert checked(http.post(endpoint + '/office-schedule/apply', json=body, headers=headers)) == saved
     saved = checked(http.post(endpoint + '/office-schedule/apply', json=body, headers=headers))
     assert checked(http.post(endpoint + '/office-schedule/apply', json=body, headers=headers)) == saved
     observed = checked(http.get(endpoint))

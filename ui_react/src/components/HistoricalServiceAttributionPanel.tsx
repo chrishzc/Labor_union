@@ -268,7 +268,7 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
       {validationMessage && (useCalendar || mode !== 'dates') && <p role="status">{validationMessage}</p>}
       {!correctOrderStart && <p>排好後填寫依據及原因，再預覽薪資。預覽不會儲存。</p>}
       <label>{correctOrderStart || useCalendar ? '服務日期依據' : correctServiceFacts ? '服務更正依據' : '天數依據'} <input maxLength={500} value={evidence} onChange={event => setEvidence(event.target.value)} /></label>
-      <label>更正原因 <input maxLength={500} value={reason} onChange={event => setReason(event.target.value)} /></label>
+      <label>更正原因（選填） <input maxLength={500} value={reason} onChange={event => setReason(event.target.value)} /></label>
     </fieldset> : <>
       {pending.preview.official_service_dates?.length ? <><h4>核對正式班表日期</h4>
         <ul>{pending.preview.official_service_dates.map(item => <li key={item.staff_id}>
@@ -300,7 +300,7 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
       </label>}
       {!submitted && <button type="button" disabled={busy} onClick={() => setPending(null)}>返回編輯</button>}
     </>}
-    <button type="button" disabled={busy || (!!pending?.preview.manual_amounts.length && !adoptCalculatedAmounts) || (!pending && (!canPreview || !reason.trim() || !evidence.trim()))}
+    <button type="button" disabled={busy || (!!pending?.preview.manual_amounts.length && !adoptCalculatedAmounts) || (!pending && (!canPreview || !evidence.trim()))}
       onClick={() => void submit()}>{submitted ? '以原操作重新確認'
         : pending ? (pending.command.service_dates_by_staff ? '確認儲存班表與薪資' : '確認更正')
           : correctOrderStart ? '預覽實際開始日更正' : useCalendar ? '預覽班表與薪資' : '預覽帳務影響'}</button>

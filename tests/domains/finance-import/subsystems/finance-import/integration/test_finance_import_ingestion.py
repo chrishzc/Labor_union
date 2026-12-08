@@ -87,6 +87,11 @@ def test_identity_ids_reject_non_array_or_nonpositive_values(value) -> None:
         _integer_tuple(value)
 
 
+def test_blank_classification_reason_is_accepted_as_empty_evidence() -> None:
+    facts = InitialClassificationFacts(4, "non_business_review", (), "")
+    assert facts.classification_reason == ""
+
+
 def test_duplicate_staged_row_still_creates_only_one_canonical_event(monkeypatch) -> None:
     cursor = _Cursor()
     monkeypatch.setattr(

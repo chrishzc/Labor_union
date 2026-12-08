@@ -134,7 +134,7 @@ def build_staff_overpayment_recovery_adjustment_candidate(
 def require_recovery_noncash_disposition(action: str, amount: int, remaining: int, reason: str) -> int:
     if action not in ('loss','absorb_overpayment'):
         raise ValueError('staff_recovery_disposition_invalid')
-    if not isinstance(amount,int) or isinstance(amount,bool) or not 0<amount<=remaining or not reason.strip():
+    if not isinstance(amount,int) or isinstance(amount,bool) or not 0<amount<=remaining:
         raise ValueError('staff_recovery_disposition_amount_invalid')
     return remaining-amount
 

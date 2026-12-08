@@ -891,7 +891,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
    setMarkerReason('');setMarkerConfirmed(false);setMarkerError('');setMarkerConfirmOpen(true);
   }}>標記歷史結案（Root）</button>:<>
    {hasExistingBankEvidence&&<p>本案已有既有的交易／銀行紀錄；確認結案會保留原紀錄不刪除，僅將案件移出進行中案件、帳務統計與應付匯出清冊。</p>}
-   <label>結案原因（選填）<input value={markerReason} onChange={event=>{
+   <label>結案原因（選填）<input maxLength={500} value={markerReason} onChange={event=>{
     setMarkerReason(event.target.value);setMarkerConfirmed(false);
    }}/></label>
    <label><input type="checkbox" checked={markerConfirmed} onChange={event=>setMarkerConfirmed(event.target.checked)}/>

@@ -634,7 +634,7 @@ class HistoricalServiceAccountingWorkflow:
         actor: ActorContext, reason: str, key: IdempotencyKey, correlation: CorrelationId,
         adopt_calculated_amounts: bool = False,
     ) -> HistoricalServiceAccountingReceipt:
-        require_canonical_text(reason, "reason", 500)
+        require_canonical_text(reason, "reason", 500, allow_empty=True)
         command = fingerprint_payload({
             "kind": "historical-service-attribution", "case_no": intent.case_no,
             "days": tuple(sorted(intent.days_by_staff)), "evidence": intent.evidence,

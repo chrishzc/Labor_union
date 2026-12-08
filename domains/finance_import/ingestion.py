@@ -41,8 +41,6 @@ class InitialClassificationFacts:
         )
         if self.legacy_classification_type not in _CLASSIFICATION_MAP:
             raise ValueError("unsupported_initial_classification")
-        if not self.classification_reason.strip():
-            raise ValueError("classification reason is required")
 
 
 @dataclass(frozen=True, slots=True)

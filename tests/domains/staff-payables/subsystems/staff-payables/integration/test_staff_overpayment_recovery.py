@@ -9,6 +9,7 @@ from domains.staff_payables.overpayment_recovery import (
     StaffRecoveryIncomingBankFact,
     build_staff_overpayment_recovery_adjustment_candidate,
     build_staff_overpayment_recovery_collection_candidate,
+    require_recovery_noncash_disposition,
 )
 from shared_kernel.errors import ErrorCategory
 from shared_kernel.fingerprints import PreviewFingerprint
@@ -45,6 +46,17 @@ def _incoming(amount: int = 1_000, staff_id: int = 7) -> StaffRecoveryIncomingBa
     return StaffRecoveryIncomingBankFact(
         "finance-import-row:11", staff_id, MoneyNTD(amount), "2026-08-11", True,
     )
+
+
+def test_noncash_disposition_accepts_blank_reason_but_still_validates_amount():
+    assert require_recovery_noncash_disposition('loss', 400, 1000, '') == 600
+    assert require_recovery_noncash_disposition('absorb_overpayment', 1000, 1000, '   ') == 0
+    with pytest.raises(ValueError, match='staff_recovery_disposition_amount_invalid'):
+        require_recovery_noncash_disposition('loss', 0, 1000, '')
+    with pytest.raises(ValueError, match='staff_recovery_disposition_amount_invalid'):
+        require_recovery_noncash_disposition('loss', 1001, 1000, '')
+    with pytest.raises(ValueError, match='staff_recovery_disposition_invalid'):
+        require_recovery_noncash_disposition('receipt', 100, 1000, '')
 
 
 def test_collection_uses_canonical_incoming_and_can_settle_recovery():

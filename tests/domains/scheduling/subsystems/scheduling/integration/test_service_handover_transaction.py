@@ -168,8 +168,10 @@ def test_preview_is_zero_write_and_apply_commits_all_owners_once_then_replays_be
     assert preview.accounting.client.difference_ntd == 0
     assert preview.calendar_candidate.leave_day_count == 0
     request = command(preview)
+    assert request.reason == ""
     receipt = application.apply(request)
     assert uow.commits == 1
+    assert repository.state["header"].reason == ""
     assert set(repository.state) == {"claim", "generation", "header", "outcomes", "client", "payroll", "payables", "outbox", "orders", "receipt"}
     before = deepcopy(repository.state)
     application._clock = FixedBusinessClock(datetime(2026, 10, 22, 10, tzinfo=TAIPEI_TIME_ZONE))

@@ -466,7 +466,7 @@ def _control(action, task_id, payload, principal):
     command = ControlLineDeliveryTaskCommand(
         LineDeliveryTaskId(task_id),
         admin_actor_context(principal),
-        payload.reason.strip() or "管理員執行 LINE 任務操作",
+        payload.reason.strip(),
         IdempotencyKey(payload.idempotency_key.strip() or f"line-task:{action}:{suffix}"),
         CorrelationId(payload.correlation_id.strip() or f"line-task:{action}:{suffix}"),
     )

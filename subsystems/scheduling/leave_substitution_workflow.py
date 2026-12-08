@@ -134,8 +134,9 @@ class LeaveSubstitutionApplyRequest:
     def __post_init__(self) -> None:
         _validate_case_number(self.case_no)
         require_canonical_text(self.reason, "leave/substitution reason", _REASON_MAXIMUM_LENGTH, allow_empty=True)
-        if not self.reason.strip():
-            object.__setattr__(self, "reason", "服務中換人" if self.intent.handover_date is not None else "排班代班調整")
+        # Empty reason stays empty (stripped); the persistence writer supplies
+        # its own display label for the NOT NULL change_reason column.
+        object.__setattr__(self, "reason", self.reason.strip())
         if self.intent.handover_date is not None and self.linked_request is not None:
             raise ValueError("handover_linked_leave_not_supported")
 

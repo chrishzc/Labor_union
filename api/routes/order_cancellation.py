@@ -73,7 +73,7 @@ class OrderCancellationPreviewBody(BaseModel):
 
     @model_validator(mode="after")
     def validate_fee_reason(self):
-        if bool(self.fee_ntd) != bool(self.fee_reason.strip()) or self.fee_reason != self.fee_reason.strip():
+        if self.fee_reason != self.fee_reason.strip():
             raise ValueError("cancellation_fee_reason_invalid")
         if self.historical_unserved_correction is not None and (self.confirmed_service_days or self.fee_ntd):
             raise ValueError("historical_unserved_correction_has_service_or_fee")
@@ -208,7 +208,7 @@ def _apply_request(case_no, body, key, correlation, principal):
         PreviewFingerprint(body.preview_fingerprint),
         IdempotencyKey(key),
         ActorContext(str(principal.username or "").strip()),
-        correction.reason if correction is not None else body.reason,
+        correction.reason if correction is not None else body.reason.strip(),
         CorrelationId(correlation),
         body.fee_ntd,
         body.fee_reason,

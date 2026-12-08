@@ -721,7 +721,7 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
         assert snapshot(case) == before
 
         marker = checked(http.post(marker_url, json=override, headers=key))
-        assert marker['case_no'] == case and marker['reason'].strip()
+        assert marker['case_no'] == case and marker['reason'] == ''
         assert checked(http.post(marker_url, json=override, headers=key)) == marker
 
     saved = checked(http.get(accounting_url))

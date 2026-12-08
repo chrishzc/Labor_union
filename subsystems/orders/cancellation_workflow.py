@@ -591,9 +591,7 @@ def _command_fingerprint(request):
 def _validate_fee(amount, reason):
     if type(amount) is not int or not 0 <= amount <= 9_223_372_036_854_775_807:
         raise ValueError("cancellation_fee_invalid")
-    require_canonical_text(reason, "cancellation fee reason", _REASON_MAXIMUM_LENGTH, allow_empty=amount == 0)
-    if not amount and reason:
-        raise ValueError("cancellation_fee_reason_without_fee")
+    require_canonical_text(reason, "cancellation fee reason", _REASON_MAXIMUM_LENGTH, allow_empty=True)
 
 
 def _command_payload(request):

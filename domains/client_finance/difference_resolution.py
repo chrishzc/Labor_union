@@ -48,11 +48,8 @@ def require_client_disposition(target: ClientDifferenceTarget, action: str, amou
         raise ClientDifferenceConflict('client_difference_action_not_allowed')
     if not isinstance(amount, int) or isinstance(amount, bool) or not 0 < amount <= target.remaining_ntd:
         raise ClientDifferenceConflict('client_difference_amount_invalid')
-    if action == 'close_refund':
-        if amount != target.remaining_ntd:
-            raise ClientDifferenceConflict('client_refund_close_requires_remaining')
-    elif not reason.strip():
-        raise ClientDifferenceConflict('client_difference_reason_required')
+    if action == 'close_refund' and amount != target.remaining_ntd:
+        raise ClientDifferenceConflict('client_refund_close_requires_remaining')
     return target.remaining_ntd - amount
 
 

@@ -30,7 +30,6 @@ class CancellationBlocker(StrEnum):
     )
     SERVICE_DATE_BEFORE_ACTUAL_START = "cancellation_service_date_before_actual_start"
     SERVICE_DATE_IN_FUTURE = "cancellation_service_date_in_future"
-    SERVICE_DAY_REASON_REQUIRED = "cancellation_service_day_reason_required"
     SERVICE_START_FACT_INCONSISTENT = (
         "cancellation_service_start_fact_inconsistent"
     )

@@ -202,6 +202,8 @@ def test_complex_service_updates_each_caregiver_and_preserves_received_money(cli
         body.update(preview_fingerprint=plan['preview_fingerprint'], reason='')
         headers = {'Idempotency-Key': case + ':change'}
         checked(client.post(f'/api/v1/orders/{case}/leave-substitution/apply', json=body, headers=headers))
+        assert rows("SELECT reason FROM scheduling_leave_substitution_batches WHERE case_no=%s", (case,)) == [{'reason': ''}]
+        assert rows("SELECT change_reason FROM scheduling_generations WHERE case_no=%s AND status='effective'", (case,)) == [{'change_reason': '服務安排更動'}]
         saved = money_snapshot(case)
         checked(client.post(f'/api/v1/orders/{case}/leave-substitution/apply', json=body, headers=headers))
         assert money_snapshot(case) == saved

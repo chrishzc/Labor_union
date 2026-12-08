@@ -186,8 +186,8 @@ export const OrderCancellationPanel: FC<Props> = ({ caseNo, onObserved, onBusyCh
     if (!supportsServiceDays && typed.length !== 0) { setError('服務尚未開始，實際服務日必須為 0 天。'); return; }
     if (historicalRepair && typed.length === 0) { setError('歷史取消補登至少需一日實際服務事實。'); return; }
     const fee = chargeFee && !historicalRepair && !historicalUnservedCorrection ? { fee_ntd: feeAmount.trim(), fee_reason: feeNote.trim() } : undefined;
-    if (fee && (!/^\d+$/.test(fee.fee_ntd) || BigInt(fee.fee_ntd) === 0n || !fee.fee_reason)) {
-      setError('收取違約金時，請填寫正整數金額及收取原因。'); return;
+    if (fee && (!/^\d+$/.test(fee.fee_ntd) || BigInt(fee.fee_ntd) === 0n)) {
+      setError('收取違約金時，請填寫正整數金額。'); return;
     }
     if (fee && BigInt(fee.fee_ntd) > 9_223_372_036_854_775_807n) {
       setError('違約金金額超出帳務可精確記錄的範圍。'); return;

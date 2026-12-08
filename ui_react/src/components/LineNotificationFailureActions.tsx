@@ -33,7 +33,7 @@ export function LineNotificationFailureActions({issueKey,onCommitted,showRelated
     try {
       const raw=sessionStorage.getItem(closeStorageKey);
       if(raw){
-        const saved=z.strictObject({key:z.string().uuid(),reason:z.string().min(1),preview:closePreviewSchema}).parse(JSON.parse(raw));
+        const saved=z.strictObject({key:z.string().uuid(),reason:z.string(),preview:closePreviewSchema}).parse(JSON.parse(raw));
         if(saved.preview.issue_key!==issueKey)throw new Error('scope mismatch');
         closeIntent.current=saved;setPreview(saved.preview);setReason(saved.reason);
       }
@@ -47,7 +47,6 @@ export function LineNotificationFailureActions({issueKey,onCommitted,showRelated
   useUnsavedDraft('通知補送與結清',{reason}, {busy});
   const close=async(confirm:boolean)=>{
     if(locked.current || recoveryError || (!detail?.handling.allowed_actions.includes('close') && !(confirm && closeIntent.current)))return;
-    if(confirm && !reason.trim()){setError('請填寫結清原因。');return;}
     locked.current=true;setBusy(true);setError('');
     try {
       const path=`/api/v1/line/notification-rules/failures/${issueKey}/skip`;
@@ -109,8 +108,8 @@ export function LineNotificationFailureActions({issueKey,onCommitted,showRelated
       <p>案件 {preview.case_no}，原通知 {reasonLabel(preview.notification_reason)}。停止以下範圍的後續寄送，並留下停止寄送的原因。</p>
       <p>來源事件：{preview.source_event_ids.join('、') || '無'}</p>
       {preview.tasks.map(task=><p key={task.task_id}>寄送工作 #{task.task_id}：{statusLabel(task.status)}</p>)}
-      <label>結清原因<input value={reason} disabled={busy || closeIntent.current!==null} onChange={event=>setReason(event.target.value)} /></label>
-      <button className="np-button" disabled={busy || !!recoveryError || !reason.trim()} onClick={()=>void close(true)}>確認結清原通知</button>
+      <label>結清原因（選填）<input maxLength={500} value={reason} disabled={busy || closeIntent.current!==null} onChange={event=>setReason(event.target.value)} /></label>
+      <button className="np-button" disabled={busy || !!recoveryError} onClick={()=>void close(true)}>確認結清原通知</button>
     </div>}
     {detail?.sources.map((source, index)=><div key={source.source_event_id}>
       {detail.sources.length > 1 && <p>通知項目 {index + 1}</p>}

@@ -2,8 +2,21 @@
 from datetime import date
 import pytest
 from domains.government_subsidy.period_reconciliation import (
-    PeriodReconciliationConflict,SubsidyPeriod,SubsidyPeriodLine,require_exact_period_receipt,
+    GovernmentPeriodBalance,PeriodReconciliationConflict,SubsidyPeriod,SubsidyPeriodLine,require_exact_period_receipt,
+    require_government_balance_action,
 )
+
+
+def test_reason_is_optional_for_government_balance_loss_but_amount_and_direction_still_checked():
+    balance = GovernmentPeriodBalance('balance:1', 1, 'period', 'CASE-1', 'receivable', 10000, 9000, 0, 0)
+    assert balance.remaining_ntd == 1000
+    require_government_balance_action(balance, 'loss', 1000, '')
+    require_government_balance_action(balance, 'loss', 1000, '   ')
+    with pytest.raises(PeriodReconciliationConflict, match='subsidy_period_loss_invalid'):
+        require_government_balance_action(balance, 'loss', 1001, '')
+    payable = GovernmentPeriodBalance('balance:2', 2, 'period', 'CASE-2', 'payable', 10000, 0, 0, 0)
+    with pytest.raises(PeriodReconciliationConflict, match='subsidy_period_loss_invalid'):
+        require_government_balance_action(payable, 'loss', 100, '')
 
 
 def test_months_quarters_and_year_share_identical_membership_and_totals():

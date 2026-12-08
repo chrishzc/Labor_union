@@ -44,8 +44,10 @@ def test_wrong_case_has_no_receipt_or_commit():
     with pytest.raises(LookupError):app.dismiss_customer_binding_reminder(7,'OTHER','誤報',IdempotencyKey('wrong'),actor)
     assert not unit.saved and unit.commits==0
 
-def test_empty_reason_and_readonly_actor_cannot_dismiss():
+def test_empty_reason_can_dismiss_and_readonly_actor_cannot_dismiss():
     app,unit,actor=setup()
-    with pytest.raises(ValueError):app.dismiss_customer_binding_reminder(7,'SYNTH-CASE','  ',IdempotencyKey('empty'),actor)
     with pytest.raises(PermissionError):app.dismiss_customer_binding_reminder(7,'SYNTH-CASE','誤報',IdempotencyKey('denied'),ActorContext('viewer'))
     assert not unit.saved and unit.commits==0
+    assert app.dismiss_customer_binding_reminder(7,'SYNTH-CASE','  ',IdempotencyKey('empty'),actor) is False
+    assert unit.commits==1 and len(unit.audits)==1
+    assert unit.snapshots[0]['reason']==''

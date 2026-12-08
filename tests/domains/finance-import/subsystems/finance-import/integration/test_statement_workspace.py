@@ -815,7 +815,7 @@ def test_historical_marker_route_requires_root_and_explicit_opt_in_for_bank_evid
     if expected == 200:
         state.mark.assert_called_once()
         state.commit.assert_called_once()
-        assert response.json()["data"]["reason"] == "歷史帳務證據不全，Root 確認結案"
+        assert response.json()["data"]["reason"] == ""
     else:
         state.mark.assert_not_called()
         state.commit.assert_not_called()
@@ -824,6 +824,53 @@ def test_historical_marker_route_requires_root_and_explicit_opt_in_for_bank_evid
         assert error["category"] == "conflict"
         assert error["code"] == "historical_accounting_has_bank_transactions"
         state.rollback.assert_called_once()
+
+
+def test_historical_marker_route_accepts_omitted_reason_and_stores_empty_string():
+    from unittest.mock import MagicMock
+
+    from api.dependencies.admin_auth import AdminPrincipal, require_admin
+    from api.dependencies.finance_import import get_accounting_workspace
+    from subsystems.client_finance.case_accounting_query import ClientCasePaymentTerms
+    from subsystems.finance_import.accounting_workspace import (
+        AccountingStatePort,
+        AccountingWorkspace,
+        HistoricalAccountingAmount,
+        HistoricalAccountingMarker,
+    )
+    state = MagicMock(spec=AccountingStatePort)
+    state.case_client.return_value = "合成客戶"
+    state.dismissed.return_value = {}
+    state.marker.return_value = None
+    state.marker_command.return_value = None
+
+    def save_marker(
+        case_no: str, reason: str, actor: str, _versions: dict[str, str], _key: str,
+        amounts: tuple[HistoricalAccountingAmount, ...],
+    ) -> None:
+        state.marker.return_value = HistoricalAccountingMarker(case_no, reason, actor, "2026-11-02", amounts)
+
+    state.mark.side_effect = save_marker
+    application = AccountingWorkspace(
+        state, lambda *_args, **_kwargs: ((), ()), lambda *_args, **_kwargs: ((), ()),
+        bank=lambda _case: (),
+        payment_terms=lambda _case: ClientCasePaymentTerms(historical_stages=True),
+    )
+    principal = AdminPrincipal(
+        id=1, username="root", display_name="測試", role="admin", is_root=True, enabled=True,
+    )
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_admin] = lambda: principal
+    app.dependency_overrides[get_accounting_workspace] = lambda: application
+    with TestClient(app) as client:
+        response = client.post("/cases/H1/accounting/historical-marker",
+                               json={"source_versions": {}, "confirmed_unverifiable": True},
+                               headers={"Idempotency-Key": "k-blank-reason"})
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["reason"] == ""
+    state.mark.assert_called_once()
+    assert state.mark.call_args.args[1] == ""
 
 
 def test_historical_marker_post_requires_root_and_case_list_excludes_marked_from_ongoing():
@@ -1322,6 +1369,15 @@ def test_direct_arrangement_confirmation_replay_stale_and_full_correction_histor
     assert all(e.created_at for e in events)
     after=query.query('DIRECT')
     assert (after.client_items,after.staff_items,after.bank_facts)==(original.client_items,original.staff_items,original.bank_facts)
+
+
+def test_direct_arrangement_accepts_blank_reason_and_stores_empty_string():
+    query, state = _direct_arrangement_workspace()
+    result = query.confirm_arrangement('DIRECT', 'confirm_direct', '', 0, 'blank-reason-command', 'admin:1')
+    assert result.applied_version == 1
+    events = state.arrangement('DIRECT').events
+    assert [(e.version, e.action, e.actor, e.reason) for e in events] == [(1, 'confirm_direct', 'admin:1', '')]
+    assert query.confirm_arrangement('DIRECT', 'confirm_direct', '   ', 0, 'blank-reason-command', 'admin:1') == result
 
 
 @pytest.mark.parametrize('flow,direction,bank',[('G','in','taishin'),('PT','out','taishin'),('RT','out','taishin')])
