@@ -115,6 +115,7 @@ class AccountingItemView(_StrictModel):
     noncash_ntd: int = 0
     settled: bool = False
     recognized_ntd: int = 0
+    root_settled_ntd: int = 0
     payment_stage: Literal["deposit", "first", "second"] | None = None
     funding_portions: list[StaffFundingPortionView] = Field(default_factory=list)
 
@@ -130,6 +131,7 @@ class ClientAccountingItemView(AccountingItemView):
     remaining_ntd: ExactNtd | None = None
     noncash_ntd: ExactNtd = 0
     recognized_ntd: ExactNtd = 0
+    root_settled_ntd: ExactNtd = 0
     subsidy_covered_ntd: ExactNtd = 0
 
 
@@ -160,6 +162,7 @@ class HistoricalAccountingAmountView(_StrictModel):
     expected_ntd: int
     actual_ntd: int
     remaining_ntd: int
+    root_settled_ntd: int = 0
 
 
 class HistoricalAccountingMarkerView(_StrictModel):

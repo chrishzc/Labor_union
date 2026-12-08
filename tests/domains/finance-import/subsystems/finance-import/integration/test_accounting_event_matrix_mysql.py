@@ -730,6 +730,19 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
     saved = checked(http.get(accounting_url))
     assert saved['historical_marker'] == marker
     assert saved['transactions'] == current['transactions'] and saved['bank_facts'] == current['bank_facts']
+
+    for family in ('client_items', 'staff_items'):
+        prior = {item['identity']: item for item in current[family]}
+        closed = {item['identity']: item for item in saved[family]}
+        assert closed.keys() == prior.keys()
+        assert any(item['remaining_ntd'] > 0 for item in prior.values()), family
+        for identity, item in prior.items():
+            result = closed[identity]
+            assert result['actual_ntd'] == item['actual_ntd'], identity
+            assert result['expected_ntd'] == item['expected_ntd'], identity
+            assert result['remaining_ntd'] == 0, identity
+            assert result['root_settled_ntd'] == item['remaining_ntd'], identity
+            assert result['noncash_ntd'] == item['noncash_ntd'] + item['remaining_ntd'], identity
     assert snapshot(case) == before
     assert rows('SELECT status FROM orders WHERE case_no=%s', (case,))[0]['status'] == status
     assert rows('SELECT * FROM finance_import_rows WHERE id=%s', (bank_id,)) == original_bank

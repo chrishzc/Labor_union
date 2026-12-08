@@ -201,6 +201,7 @@ class HistoricalAccountingAmount:
     expected_ntd: int
     actual_ntd: int
     remaining_ntd: int
+    root_settled_ntd: int = 0
 
 
 @dataclass(frozen=True)
@@ -210,6 +211,9 @@ class HistoricalAccountingMarker:
     actor: str
     created_at: str
     amounts: tuple[HistoricalAccountingAmount, ...] = ()
+
+    def line_settlements(self) -> dict[str, int]:
+        return {item.identity: item.root_settled_ntd for item in self.amounts if item.root_settled_ntd}
 
 
 class AccountingStatePort(Protocol):
@@ -401,7 +405,7 @@ class AccountingWorkspace:
             fresh = {item.identity: item.version for item in (*current.client_items, *current.staff_items)}
             if fresh != versions:
                 raise AccountingConflict("historical_accounting_source_changed")
-            amounts = tuple(HistoricalAccountingAmount(item.identity, item.direction, item.expected_ntd, item.actual_ntd, item.remaining_ntd)
+            amounts = tuple(HistoricalAccountingAmount(item.identity, item.direction, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.remaining_ntd)
                             for item in (*current.client_items, *current.staff_items) if getattr(item, "summary_included", True))
             self.state.mark(case_no, reason, actor, versions, key, amounts)
             self.state.commit()
@@ -428,11 +432,16 @@ class AccountingWorkspace:
         client_name = self.state.case_client(case_no)
         client_items, client_transactions = self.client(case_no, for_update=for_update)
         staff_items, staff_transactions = self.staff(case_no, for_update=for_update)
+        marker = self.state.marker(case_no) if self.bank is not None else None
+        settlements = marker.line_settlements() if marker is not None else {}
+        if settlements:
+            client_items = tuple(replace(item, root_settled_ntd=settlements.get(item.identity, 0)) for item in client_items)
+            staff_items = tuple(replace(item, root_settled_ntd=settlements.get(item.identity, 0)) for item in staff_items)
         dismissals = self.state.dismissed(case_no, for_update=for_update)
         warnings = []
         items = (*client_items, *staff_items)
         for item in items:
-            if item.settled and item.actual_ntd<=item.expected_ntd:
+            if (item.settled or (item.root_settled_ntd > 0 and item.remaining_ntd == 0)) and item.actual_ntd <= item.expected_ntd:
                 continue
             kind = accounting_warning(item.direction, item.expected_ntd, item.actual_ntd, item.has_payment)
             if kind is None:
@@ -503,7 +512,7 @@ class AccountingWorkspace:
             sum(not warning.dismissed for warning in warnings), client_items, staff_items,
             (*client_transactions, *staff_transactions), tuple(warnings),
             banks,
-            self.state.marker(case_no) if include_sources and self.bank is not None else None,
+            marker if include_sources else None,
             sum(item.remaining_ntd for item in incoming) if incoming else None,
             sum(item.remaining_ntd for item in outgoing) if outgoing else None,
             collection.staff_total, collection.customer_amount, collection.fully_received, collection.subsidy, scheme, cash_flows, cash_net,
