@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -15,6 +16,7 @@ from domains.payroll.calculation import (
     PayrollTerms,
     assignment_floor_fee_order,
 )
+from domains.payroll.tiered_rates import TieredPayrollRate
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.money import MoneyNTD
 from shared_kernel.validation import require_positive_integer
@@ -55,6 +57,14 @@ class HistoricalAssignmentPayrollCandidate:
 
 
 @dataclass(frozen=True, slots=True)
+class HistoricalAssignmentPolicyPay:
+    rate: TieredPayrollRate
+    service_salary: MoneyNTD
+    floor_fee: MoneyNTD
+    adjustment: MoneyNTD
+
+
+@dataclass(frozen=True, slots=True)
 class HistoricalCasePayrollCandidate:
     assignments: tuple[HistoricalAssignmentPayrollCandidate, ...]
     earned_floor_fee: MoneyNTD
@@ -67,6 +77,8 @@ def build_historical_case_payroll_candidate(
     rate_snapshots: tuple[AssignmentRateSnapshot, ...],
     terms: PayrollTerms,
     adjustments: tuple[PayrollAdjustment, ...] = (),
+    *,
+    policy_pay: Mapping[str, HistoricalAssignmentPolicyPay] | None = None,
 ) -> HistoricalCasePayrollCandidate:
     identities = tuple(item.assignment_identity for item in service_facts)
     if not identities:
@@ -74,23 +86,26 @@ def build_historical_case_payroll_candidate(
     if identities != tuple(sorted(set(identities))):
         raise ValueError("historical_actual_service_days_assignment_mismatch")
     rates = {item.assignment_identity: item for item in rate_snapshots}
-    if set(rates) != set(identities) or len(rates) != len(rate_snapshots):
+    priced = policy_pay or {}
+    if (not set(priced) <= set(identities) or set(rates) != set(identities) - set(priced)
+            or len(rates) != len(rate_snapshots)):
         raise ValueError("payroll_rate_policy_not_found")
     adjustment_totals = {identity: MoneyNTD(0) for identity in identities}
     for adjustment in adjustments:
         if adjustment.assignment_identity not in adjustment_totals:
             raise ValueError("payroll_adjustment_assignment_not_effective")
         adjustment_totals[adjustment.assignment_identity] += adjustment.amount
-    floor_fee, floor_allocations = allocate_historical_floor_fee(
+    _, floor_allocations = allocate_historical_floor_fee(
         service_facts, terms.contracted_service_days, terms.floor_fee,
     )
     assignments = tuple(
         _assignment_candidate(
             item,
-            rates[item.assignment_identity],
+            rates.get(item.assignment_identity),
             terms,
             floor_allocations[item.assignment_identity],
             adjustment_totals[item.assignment_identity],
+            priced.get(item.assignment_identity),
         )
         for item in service_facts
     )
@@ -120,7 +135,7 @@ def build_historical_case_payroll_candidate(
     }
     return HistoricalCasePayrollCandidate(
         assignments=assignments,
-        earned_floor_fee=floor_fee,
+        earned_floor_fee=MoneyNTD(sum(item.floor_fee_allocated.amount for item in assignments)),
         total_payable=MoneyNTD(sum(item.total_payable.amount for item in assignments)),
         fingerprint=fingerprint_payload(payload),
     )
@@ -144,24 +159,35 @@ def allocate_historical_floor_fee(
 
 
 def _assignment_candidate(
-    facts: HistoricalAssignmentServiceFacts, rate: AssignmentRateSnapshot,
+    facts: HistoricalAssignmentServiceFacts, rate: AssignmentRateSnapshot | None,
     terms: PayrollTerms, floor_fee: MoneyNTD, adjustments: MoneyNTD,
+    policy_pay: HistoricalAssignmentPolicyPay | None,
 ) -> HistoricalAssignmentPayrollCandidate:
     actual_hours = (facts.actual_service_hours if facts.actual_service_hours is not None
                     else facts.actual_service_days * terms.service_hours_per_day)
     actual_hours = float(actual_hours)
-    service_salary = historical_service_salary(actual_hours, rate.hourly_rate)
+    if policy_pay is not None:
+        hourly_rate = MoneyNTD(policy_pay.rate.base_rate)
+        service_salary = policy_pay.service_salary
+        floor_fee = policy_pay.floor_fee
+        effective_adjustments = policy_pay.adjustment
+    else:
+        if rate is None:
+            raise ValueError("payroll_rate_policy_not_found")
+        hourly_rate = rate.hourly_rate
+        service_salary = historical_service_salary(actual_hours, hourly_rate)
+        effective_adjustments = MoneyNTD(0)
     return HistoricalAssignmentPayrollCandidate(
         assignment_identity=facts.assignment_identity,
         staff_id=facts.staff_id,
         actual_service_days=facts.actual_service_days,
         actual_hours=actual_hours,
         double_pay_hours=0,
-        hourly_rate=rate.hourly_rate,
+        hourly_rate=hourly_rate,
         service_salary=service_salary,
         floor_fee_allocated=floor_fee,
-        effective_adjustments=MoneyNTD(0),
-        total_payable=service_salary + floor_fee,
+        effective_adjustments=effective_adjustments,
+        total_payable=service_salary + floor_fee + effective_adjustments,
     )
 
 
@@ -177,6 +203,7 @@ def _whole_ntd(value: Decimal | float | int) -> int:
 
 __all__ = [
     "HistoricalAssignmentPayrollCandidate",
+    "HistoricalAssignmentPolicyPay",
     "HistoricalAssignmentServiceFacts",
     "HistoricalCasePayrollCandidate",
     "build_historical_case_payroll_candidate",

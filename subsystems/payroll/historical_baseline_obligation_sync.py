@@ -11,16 +11,17 @@ from typing import Any, cast
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.payroll.calculation import AssignmentRateSnapshot, PayrollPolicyKind, PayrollTerms
 from domains.payroll.historical_calculation import (
+    HistoricalAssignmentPolicyPay,
     HistoricalAssignmentServiceFacts,
     allocate_historical_floor_fee,
     build_historical_case_payroll_candidate,
 )
 from domains.payroll.installments import PayrollInstallment, confirmed_subsidy_installments
+from domains.payroll.tiered_rates import TieredPayrollRate, price_historical_assignments
 from infrastructure.mysql.payroll_rebuild_repository import (
     MySqlPayrollRebuildRepository,
     _amount_index,
     _load_adjustments,
-    _payroll_adjustments,
     _payment_due_date,
     lock_service_pay_owners,
 )
@@ -65,7 +66,8 @@ class _PlannedAssignmentSync:
     assignment_id: int
     staff_id: int
     service_fact: HistoricalAssignmentServiceFacts
-    rate_snapshot: AssignmentRateSnapshot
+    rate_snapshot: AssignmentRateSnapshot | None
+    policy_pay: HistoricalAssignmentPolicyPay | None
     action: StaffObligationAction
     effective_amount: MoneyNTD
     source_end_date: date | None
@@ -272,21 +274,30 @@ def _synchronize_single_assignment(
     if days <= 0 or service_hours is None:
         return _skipped("historical_payroll_service_basis_missing")
     identity = f"assignment:{assignment_id}"
-    rate = _historical_assignment_rate(identity, assignment)
-    if rate is None:
+    tiers = _bound_historical_payroll_tiers(cursor, order) if original is None else None
+    rate = _historical_assignment_rate(identity, assignment) if tiers is None else None
+    if tiers is None and rate is None:
         return _skipped("payroll_rate_policy_not_found")
 
     person_order = {**order, "actual_end_date": assignment.get("source_end_date")}
-    terms = PayrollTerms(
-        days,
-        service_hours,
-        MoneyNTD(int(order.get("floor_fee") or 0)),
-    )
+    floor_fee = MoneyNTD(int(order.get("floor_fee") or 0))
+    terms = PayrollTerms(days, service_hours, floor_fee)
+    hours = None
+    priced: dict[str, HistoricalAssignmentPolicyPay] = {}
+    if tiers is not None:
+        hours = _bound_service_hours(assignment, days, service_hours)
+        if hours is None:
+            return _skipped("historical_payroll_service_basis_missing")
+        salary = price_historical_assignments(((identity, hours),), tiers)[identity]
+        adjustments = _amount_index(_load_adjustments(cursor, (assignment,), not dry_run))
+        priced[identity] = HistoricalAssignmentPolicyPay(
+            tiers, MoneyNTD(salary), floor_fee, adjustments.get(int(assignment_id), MoneyNTD(0)),
+        )
     payroll = build_historical_case_payroll_candidate(
-        (HistoricalAssignmentServiceFacts(identity, staff_id, days),),
-        (rate,),
+        (HistoricalAssignmentServiceFacts(identity, staff_id, days, hours),),
+        (rate,) if rate is not None else (),
         terms,
-        (),
+        policy_pay=priced,
     )
     source_amount = MoneyNTD(int(original["amount_due_ntd"])) if original else payroll.total_payable
     effective_amount = MoneyNTD(int(original["effective_amount_due_ntd"])) if original else source_amount
@@ -375,6 +386,25 @@ def _synchronize_multiple_assignments(
         floor_fee_blocked = has_incomplete_peer
 
     service_hours = _historical_service_hours(order.get("service_hours_per_day"))
+    new_assignments = any(
+        (only_create is None or int(entry["id"]) in only_create)
+        and not existing_by_assignment.get(int(entry["id"]))
+        and int(entry["staff_id"]) not in orphan_staff_ids
+        for entry in valid_entries
+    )
+    tiers = _bound_historical_payroll_tiers(cursor, order) if new_assignments and service_hours is not None else None
+    hours_by_identity: dict[str, Decimal | None] = {}
+    if tiers is not None and service_hours is not None:
+        hours_by_identity = {
+            f"assignment:{entry['id']}": _bound_service_hours(
+                entry, _positive_int_or_zero(entry.get("item_service_days") or entry.get("schedule_service_days")),
+                service_hours,
+            ) for entry in valid_entries
+        }
+    policy_salaries = (
+        price_historical_assignments(tuple(sorted(hours_by_identity.items())), tiers) if tiers is not None else {}
+    )
+
     case_floor_allocations: dict[str, MoneyNTD] = {}
     if floor_fee_ntd > 0 and not floor_fee_blocked and valid_entries:
         floor_facts = tuple(
@@ -454,8 +484,9 @@ def _synchronize_multiple_assignments(
         if only_create is not None and assignment_id not in only_create:
             continue
         identity = f"assignment:{assignment_id}"
-        person_rate = _historical_assignment_rate(identity, entry)
-        if person_rate is None:
+        bound = tiers if original is None else None
+        person_rate = _historical_assignment_rate(identity, entry) if bound is None else None
+        if bound is None and person_rate is None:
             outcomes.append({
                 "assignment_id": assignment_id,
                 "staff_id": staff_id,
@@ -478,12 +509,28 @@ def _synchronize_multiple_assignments(
             if item_floor is not None
             else case_floor_allocations.get(identity, MoneyNTD(0))
         )
-        person_fact = HistoricalAssignmentServiceFacts(identity, staff_id, days)
+        person_hours = None
+        policy_pay = None
+        if bound is not None:
+            person_hours = hours_by_identity.get(identity)
+            salary = policy_salaries.get(identity)
+            if person_hours is None or salary is None:
+                outcomes.append({
+                    "assignment_id": assignment_id,
+                    "staff_id": staff_id,
+                    **_skipped("historical_payroll_service_basis_missing"),
+                })
+                continue
+            policy_pay = HistoricalAssignmentPolicyPay(
+                bound, MoneyNTD(salary), allocated_floor,
+                adjustments_by_identity.get(assignment_id, MoneyNTD(0)),
+            )
+        person_fact = HistoricalAssignmentServiceFacts(identity, staff_id, days, person_hours)
         person_payroll = build_historical_case_payroll_candidate(
             (person_fact,),
-            (person_rate,),
+            (person_rate,) if person_rate is not None else (),
             PayrollTerms(days, service_hours, allocated_floor),
-            (),
+            policy_pay={identity: policy_pay} if policy_pay is not None else None,
         )
         source_amount = MoneyNTD(int(original["amount_due_ntd"])) if original else person_payroll.total_payable
         effective_amount = original_effective_amount if original_effective_amount is not None else source_amount
@@ -508,7 +555,7 @@ def _synchronize_multiple_assignments(
             None,
         )
         outcomes.append(_PlannedAssignmentSync(
-            assignment_id, staff_id, person_fact, person_rate, action, effective_amount,
+            assignment_id, staff_id, person_fact, person_rate, policy_pay, action, effective_amount,
             entry.get("source_end_date"), original,
         ))
 
@@ -625,9 +672,12 @@ def _synchronize_multiple_assignments(
         )
         batch_payroll = build_historical_case_payroll_candidate(
             tuple(item.service_fact for item in ordered),
-            tuple(item.rate_snapshot for item in ordered),
+            tuple(item.rate_snapshot for item in ordered if item.rate_snapshot is not None),
             batch_terms,
-            (),
+            policy_pay={
+                item.service_fact.assignment_identity: item.policy_pay
+                for item in ordered if item.policy_pay is not None
+            },
         )
         all_dates = {item.action.due_date for item in ordered}
         has_skipped = any(item["action"] == "skipped" for item in items)
@@ -911,6 +961,24 @@ def _historical_service_hours(value: object) -> Decimal | None:
     return hours
 
 
+def _bound_historical_payroll_tiers(cursor, order: Mapping[str, Any]) -> TieredPayrollRate | None:
+    if order.get("pricing_policy_id") is None and order.get("pricing_override_event_id") is None:
+        return None
+    from infrastructure.mysql.pricing_configuration_repository import load_case_pricing, payroll_tiers
+
+    pricing = load_case_pricing(cursor, order)
+    return payroll_tiers(pricing) if pricing is not None else None
+
+
+def _bound_service_hours(
+    assignment: Mapping[str, Any], days: int, service_hours: Decimal,
+) -> Decimal | None:
+    if days <= 0:
+        return None
+    actual = assignment.get("item_service_hours")
+    return days * service_hours if actual is None else _historical_service_hours(actual)
+
+
 def _historical_assignment_rate(identity: str, row: Mapping[str, Any]) -> AssignmentRateSnapshot | None:
     version = row.get("policy_version")
     kind = row.get("policy_kind")
@@ -969,6 +1037,11 @@ SELECT a.id,a.staff_id,e.staff_id AS evidence_staff_id,e.caregiver_ordinal,e.res
         JOIN historical_service_day_items item ON item.event_id=day_proj.current_event_id
         WHERE day_proj.case_no=r.case_no AND item.assignment_id=a.id AND item.staff_id=a.staff_id
         LIMIT 1{lock}) AS item_service_days,
+       (SELECT item.actual_service_hours
+        FROM historical_service_day_projections day_proj
+        JOIN historical_service_day_items item ON item.event_id=day_proj.current_event_id
+        WHERE day_proj.case_no=r.case_no AND item.assignment_id=a.id AND item.staff_id=a.staff_id
+        LIMIT 1{lock}) AS item_service_hours,
        (SELECT item.floor_fee_allocated_ntd
         FROM historical_service_day_projections day_proj
         JOIN historical_service_day_items item ON item.event_id=day_proj.current_event_id

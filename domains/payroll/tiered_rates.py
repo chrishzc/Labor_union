@@ -6,6 +6,7 @@ from decimal import Decimal
 
 from domains.client_finance.subsidy_coverage import (
     DailyScheduleVolume,
+    HistoricalAggregateVolume,
     ServiceVolumeBasis,
     allocate_subsidy_hours,
 )
@@ -64,6 +65,27 @@ def price_volume(
     if any(value != value.to_integral_value() for value in (covered_amount, excess_amount)):
         raise ValueError("payroll_tiered_amount_must_be_whole_ntd")
     return int(covered_amount), int(excess_amount)
+
+
+def price_historical_assignments(
+    ordered_hours: tuple[tuple[str, Decimal | None], ...],
+    rate: TieredPayrollRate,
+) -> dict[str, int]:
+    """Price in ownership order without guessing an unknown tier."""
+    salaries: dict[str, int] = {}
+    consumed: Decimal | None = Decimal(0)
+    for identity, hours in ordered_hours:
+        if hours is None:
+            if consumed is not None and consumed < rate.subsidy_hours:
+                consumed = None
+            continue
+        if consumed is None and rate.covered_rate != rate.excess_rate:
+            continue
+        covered, excess = price_volume(HistoricalAggregateVolume(hours), rate, consumed or Decimal(0))
+        salaries[identity] = covered + excess
+        if consumed is not None:
+            consumed += hours
+    return salaries
 
 
 def price_hours(

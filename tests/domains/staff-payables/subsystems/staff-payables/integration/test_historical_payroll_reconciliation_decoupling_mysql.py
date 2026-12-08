@@ -29,6 +29,7 @@ from api.dependencies.admin_auth import require_admin
 from api.dependencies.finance_import import get_finance_import_query_service
 from api.dependencies.staff_payout import build_staff_payout_application
 from api.routes.accounting_differences import router as accounting_differences_router
+from api.routes.accounting_pricing import router as accounting_pricing_router
 from api.routes.finance_import import router as finance_import_router
 from domains.payroll.calculation import DEFAULT_PAYROLL_POLICY_VERSION, PayrollPolicyKind
 from domains.staff_payables.historical_payout import (
@@ -419,6 +420,7 @@ def _bank_api_client(connection) -> TestClient:
     app = FastAPI()
     app.include_router(finance_import_router)
     app.include_router(accounting_differences_router)
+    app.include_router(accounting_pricing_router)
     app.dependency_overrides[require_admin] = lambda: AdminPrincipal(
         id=1,
         username="pr425-verifier",
@@ -543,6 +545,158 @@ def test_historical_baseline_sync_admin_entry_reads_back_dated_48000_once(mysql_
         assert replay["details"][0]["obligation_identity"] == identity
         assert _snapshot_tables(mysql_connection, **snapshot_scope) == after_sync
         mysql_connection.commit()
+
+
+def _bind_twin_override(cursor: pymysql.cursors.DictCursor, case_no: str) -> None:
+    twin_rate = {"covered": 450, "excess": 450}
+    cursor.execute(
+        "INSERT INTO case_pricing_events(case_no,resulting_revision,pricing_json,actor,reason,created_at_utc) "
+        "VALUES(%s,1,%s,'synthetic','confirmed twin pricing',UTC_TIMESTAMP(6))",
+        (case_no, json.dumps({"identity_name": "一般市民", "rule": "citizen", "subsidy_hours": 40,
+                              "client": twin_rate, "payroll": twin_rate})),
+    )
+    override_id = cursor.lastrowid
+    assert override_id is not None
+    cursor.execute(
+        "UPDATE orders SET pricing_override_event_id=%s,pricing_revision=1 WHERE case_no=%s",
+        (override_id, case_no),
+    )
+
+
+@pytest.mark.parametrize(
+    ("binding", "case_no", "staff_card", "expected"),
+    (
+        ("override", "115995451", "F223455451", 144000),
+        ("policy", "115995452", "F223455452", 144000),
+        ("legacy", "115995453", "F223455453", 96000),
+        ("override-split", "115995454", "F223455454", 144000),
+    ),
+    ids=("effective-override", "bound-policy", "legacy-snapshot", "split-funding"),
+)
+def test_historical_twin_baseline_uses_case_pricing_mysql(
+    mysql_connection: pymysql.connections.Connection,
+    binding: str,
+    case_no: str,
+    staff_card: str,
+    expected: int,
+) -> None:
+    client_name = "Synthetic historical twin client"
+    end_date = date(2026, 11, 9)
+    with mysql_connection.cursor(pymysql.cursors.DictCursor) as cursor:
+        _, staff = _seed_historical_case(
+            cursor, case_no=case_no, client_name=client_name,
+            service_days=40, start_day=date(2026, 10, 1), end_day=end_date,
+            staff_specs=({"name": "Synthetic historical twin caregiver", "identity_card": staff_card},),
+        )
+        cursor.execute(
+            "INSERT INTO beclass_records(bound_case_no,record_origin,survey_details) VALUES(%s,'admin_manual',%s)",
+            (case_no, json.dumps({"特殊計費:胎數": "雙胞胎"})),
+        )
+        if binding == "policy":
+            policy_id = 425451
+            base_rate = {"covered": 300, "excess": 300}
+            twin_rate = {"covered": 450, "excess": 450}
+            policy = {
+                "effective_on": "2025-01-01",
+                "identities": [
+                    {"identity_name": identity, "rule": rule, "subsidy_hours": cap,
+                     "client": base_rate, "payroll": base_rate}
+                    for identity, rule, cap in (
+                        ("一般市民", "citizen", 40), ("補助市民", "social", 120), ("非市民", "non_citizen", 0),
+                    )
+                ],
+                "twins_client": twin_rate,
+                "twins_payroll": twin_rate,
+            }
+            cursor.execute(
+                "INSERT INTO accounting_pricing_policies(id,effective_on,policy_json,actor,reason,created_at_utc) "
+                "VALUES(%s,'2025-01-01',%s,'synthetic','bound standard twin policy',UTC_TIMESTAMP(6))",
+                (policy_id, json.dumps(policy)),
+            )
+            cursor.execute("UPDATE orders SET pricing_policy_id=%s WHERE case_no=%s", (policy_id, case_no))
+        elif binding in {"override", "override-split"}:
+            _bind_twin_override(cursor, case_no)
+        if binding == "override-split":
+            _seed_client_full_payment(
+                cursor, case_no=case_no, client_name=client_name, amount_ntd=126000, tx_date=end_date,
+            )
+            cursor.execute(
+                "INSERT INTO finance_case_subsidy_plan_events(case_no,version,scheme,actor,operation_key) "
+                "VALUES(%s,1,'split','synthetic',%s)", (case_no, f"manual-split:{case_no}"),
+            )
+        assignment = staff[0]
+        cursor.execute(
+            "SELECT hourly_rate_ntd FROM assignment_payroll_rate_snapshots WHERE assignment_id=%s",
+            (assignment["assignment_id"],),
+        )
+        assert cursor.fetchone() == {"hourly_rate_ntd": 300}
+    mysql_connection.commit()
+    case_nos = (case_no,)
+    staff_ids = (assignment["staff_id"],)
+    before = _snapshot_tables(mysql_connection, case_nos=case_nos, staff_ids=staff_ids)
+    assert before["staff_obligations"] == []
+    mysql_connection.commit()
+
+    accounting_url = f"/api/v1/finance-import/cases/{case_no}/accounting"
+    pricing_url = f"/api/v1/accounting-pricing/cases/{case_no}"
+    sync_url = f"/api/v1/orders/{case_no}/payroll/sync-historical-baseline-obligations"
+    with _bank_api_client(mysql_connection) as client:
+        if binding != "legacy":
+            pricing = client.get(pricing_url)
+            assert pricing.status_code == 200, pricing.text
+            impact = pricing.json()["data"]["impact"]
+            assert impact["case_total_amount"] == impact["staff_total_amount"] == expected
+            if binding != "override-split":
+                assert impact["client_amount"] == expected
+        preview = client.get(accounting_url)
+        assert preview.status_code == 200, preview.text
+        initial = preview.json()["data"]
+        assert initial["staff_items"] == []
+        availability, = initial["staff_accounting_availability"]
+        assert availability["estimated_amount_ntd"] == expected
+        assert _snapshot_tables(mysql_connection, case_nos=case_nos, staff_ids=staff_ids) == before
+        mysql_connection.commit()
+
+        sync = client.post(sync_url)
+        assert sync.status_code == 200, sync.text
+        receipt = sync.json()["data"]
+        assert receipt["created_count"] == 1, receipt
+        detail, = receipt["details"]
+        assert detail["amount_ntd"] == expected, detail
+        assert detail["assignment_id"] == assignment["assignment_id"]
+        assert detail["staff_id"] == assignment["staff_id"]
+
+        after = client.get(accounting_url)
+        assert after.status_code == 200, after.text
+        formal, = after.json()["data"]["staff_items"]
+        assert formal["identity"] == detail["obligation_identity"]
+        assert formal["expected_ntd"] == formal["remaining_ntd"] == expected
+        assert not formal["has_payment"]
+        if binding != "legacy":
+            pricing = client.get(pricing_url)
+            assert pricing.status_code == 200, pricing.text
+            assert pricing.json()["data"]["impact"]["staff_total_amount"] == expected
+        with closing(mysql_adapter.get_connection()) as read_connection:
+            created = _snapshot_tables(read_connection, case_nos=case_nos, staff_ids=staff_ids)
+        row, = created["staff_obligations"]
+        assert row["amount_due_ntd"] == expected
+        assert len(created["staff_obligation_events"]) == 1
+        if binding == "override-split":
+            assert {part["funding_kind"]: part["amount_ntd"] for part in created["staff_obligation_installments"]} == {
+                "client": 126000, "subsidy": 18000,
+            }
+
+        if binding == "legacy":
+            mysql_connection.commit()
+            with mysql_connection.cursor(pymysql.cursors.DictCursor) as cursor:
+                _bind_twin_override(cursor, case_no)
+            mysql_connection.commit()
+            repeat = client.post(sync_url)
+            assert repeat.status_code == 200, repeat.text
+            replay = repeat.json()["data"]
+            assert replay["created_count"] == replay["updated_count"] == 0, replay
+            with closing(mysql_adapter.get_connection()) as read_connection:
+                assert _snapshot_tables(read_connection, case_nos=case_nos, staff_ids=staff_ids) == created
 
 
 def test_historical_completed_payroll_replays_the_committed_creation(mysql_connection):
@@ -1529,7 +1683,7 @@ def test_historical_sync_two_caregivers_with_confirmed_advance_leaves_actual_fun
 ) -> None:
     _assert_historical_sync_with_confirmed_advance(
         mysql_connection, case_no="115000438", identity_cards=("F223456050", "F223456051"),
-        paid_first=True, paid_amount=7201, expect_funding_conflict=True,
+        paid_first=True, paid_amount=8001, expect_funding_conflict=True,
     )
 
 
@@ -1564,7 +1718,7 @@ def _assert_historical_sync_with_confirmed_advance(
     case_no: str,
     identity_cards: tuple[str, str],
     paid_first: bool,
-    paid_amount: int = 7200,
+    paid_amount: int = 8000,
     expect_funding_conflict: bool = False,
 ) -> None:
     august_end = date(2026, 8, 31)
@@ -1663,8 +1817,8 @@ def _assert_historical_sync_with_confirmed_advance(
 
     snapshot_scope = {"case_nos": (case_no,), "staff_ids": tuple(row["staff_id"] for row in staff)}
     expected = {
-        (staff[0]["assignment_id"], staff[0]["staff_id"]): (paid_amount if paid_first else 7200, "2026-09-15"),
-        (staff[1]["assignment_id"], staff[1]["staff_id"]): (5600, "2026-10-15"),
+        (staff[0]["assignment_id"], staff[0]["staff_id"]): (paid_amount if paid_first else 8000, "2026-09-15"),
+        (staff[1]["assignment_id"], staff[1]["staff_id"]): (4800, "2026-10-15"),
     }
     accounting_url = f"/api/v1/finance-import/cases/{case_no}/accounting"
     sync_url = f"/api/v1/orders/{case_no}/payroll/sync-historical-baseline-obligations"
