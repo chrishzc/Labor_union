@@ -76,7 +76,9 @@ def synchronize_terminal_subsidy_outcomes(
     scheme = current.selected_scheme
     if scheme not in ('advance', 'split'):
         return
-    preview = preview_manual_subsidy_plan(cursor.connection, case_no, scheme, current.version, for_update=True)
+    preview = preview_manual_subsidy_plan(
+        cursor.connection, case_no, scheme, current.version, for_update=True, require_effective_scheme=True,
+    )
     if preview.blocker or preview.confirmation_only:
         return
     if scheme == 'advance' and preview.refund_plan is not None:

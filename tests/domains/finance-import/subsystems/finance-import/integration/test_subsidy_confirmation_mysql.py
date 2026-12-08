@@ -1131,6 +1131,44 @@ def test_terminal_split_sync_preserves_frozen_client_installment(connection):
         assert tuple(cursor.fetchall()) == before
 
 
+@pytest.mark.parametrize('protection', ['none', 'root_marker', 'stale_receipt'])
+def test_terminal_split_sync_requires_current_scheme_and_unclosed_case(connection, protection):
+    from infrastructure.mysql.accounting_workspace_repository import (
+        MySqlAccountingWorkspaceState,
+        build_accounting_workspace,
+    )
+    from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_outcomes
+
+    case, _, identity = seed(connection, protection == 'root_marker', 'split', paid=False)
+    state = MySqlAccountingWorkspaceState(connection)
+    workspace = build_accounting_workspace(connection)
+    if protection == 'stale_receipt':
+        state.append_subsidy_plan(case, 1, 'split', 'synthetic', f'legacy:{case}', receipt_id=1)
+        connection.commit()
+        assert workspace.query(case).scheme_pending_reason == 'subsidy_confirmation_evidence_changed'
+        assert workspace.query(case).scheme == 'unknown'
+    else:
+        _save_manual_plan(connection, case, 'split', event_only=True)
+    if protection == 'root_marker':
+        current = workspace.query(case)
+        versions = {item.identity: item.version for item in (*current.client_items, *current.staff_items)}
+        workspace.mark_historical(case, '', versions, f'close:{case}', 'synthetic')
+        assert workspace.query(case).historical_marker is not None
+
+    with connection.cursor() as cursor:
+        synchronize_terminal_subsidy_outcomes(
+            cursor, case, actor=ActorContext('synthetic'), key=IdempotencyKey(f'sync:{case}'),
+            correlation_id=CorrelationId(f'sync:{case}'), source_family='service-completion', source_id=1,
+        )
+        cursor.execute("SELECT funding_kind,amount_ntd FROM staff_obligation_installments "
+                       "WHERE obligation_identity=%s ORDER BY funding_kind", (identity,))
+        amounts = tuple((row['funding_kind'], row['amount_ntd']) for row in cursor.fetchall())
+    if protection == 'none':
+        assert amounts == (('client', 18000), ('subsidy', 12000))
+    else:
+        assert amounts == ()
+
+
 @pytest.mark.parametrize('historical',[False,True])
 def test_reconfirm_advance_restores_cancelled_refund_for_bank_reconciliation(connection,tmp_path,historical):
     from dataclasses import replace

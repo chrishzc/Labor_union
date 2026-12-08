@@ -533,7 +533,8 @@ def _subsidy_plan_freeze_state(
 
 
 def preview_manual_subsidy_plan(
-    connection: Any, case_no: str, scheme: str, version: int, *, for_update: bool = False, bank_candidate: bool = False,
+    connection: Any, case_no: str, scheme: str, version: int, *,
+    for_update: bool = False, bank_candidate: bool = False, require_effective_scheme: bool = False,
 ) -> SubsidyPlanPreview:
     from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
     from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace, query_subsidy_payable_handoff
@@ -560,7 +561,11 @@ def preview_manual_subsidy_plan(
         for item in case.staff_items
         for portion in item.funding_portions
     )
-    if full_subsidy and scheme == 'advance':
+    if require_effective_scheme and case.historical_marker is not None:
+        blocker = 'historical_accounting_already_marked'
+    elif require_effective_scheme and case.scheme != scheme:
+        blocker = 'subsidy_confirmation_evidence_changed'
+    elif full_subsidy and scheme == 'advance':
         blocker = 'full_subsidy_advance_not_allowed'
     elif full_subsidy and not case.full_subsidy:
         blocker = 'full_subsidy_scheme_source_conflict'
