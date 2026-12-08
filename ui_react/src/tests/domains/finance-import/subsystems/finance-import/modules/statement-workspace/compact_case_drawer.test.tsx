@@ -1574,7 +1574,7 @@ it.each(['refund-only', 'bank-only'] as const)('Root 可結案已有 %s 證據�
     const open = () => fireEvent.click(screen.getByRole('button', {name: '標記歷史結案（Root）'}));
     await screen.findByRole('button', {name: '標記歷史結案（Root）'});
     open();
-    expect(screen.getByText('本案已有既有的交易／銀行紀錄；確認結案會保留原紀錄不刪除，僅將案件移出進行中案件、帳務統計與應付匯出清冊。')).toBeVisible();
+    expect(screen.getByText('本案已有既有的交易／銀行紀錄，請確認後再結案。')).toBeVisible();
     const submit = () => screen.getByRole('button', {name: '確認標記結案'});
     const confirm = () => screen.getByRole('checkbox', {name: '我確認保留原交易與銀行紀錄並標記結案'});
     expect(submit()).toBeDisabled();
@@ -1602,6 +1602,41 @@ it.each(['refund-only', 'bank-only'] as const)('Root 可結案已有 %s 證據�
   }
 });
 
+
+it.each([
+  ['訂單取消', ''],
+  ['成立後未服務', '  '],
+] as const)('Root 可為%s標記帳務結案，先確認保留原銀行紀錄，空白原因送出空字串', async (orderStatus, reason) => {
+  const original = facts();
+  vi.mocked(ordersQueryClient.getOrderDetail).mockResolvedValue({case_no: caseNo, order_status: orderStatus} as never);
+  vi.mocked(financeAccountingClient.query).mockResolvedValue({
+    ...original, historical_stages: false, accounting_close_eligible: true,
+    bank_facts: [{identity: 'bank:101', occurred_on: '2026-10-01', direction: 'out', amount_ntd: 400,
+      cases: [caseNo], bank: 'sinopac', cash_flow: 'RS'}],
+  });
+  vi.mocked(monthlyAccountingClient.mark).mockResolvedValue({
+    case_no: caseNo, reason: '', actor: 'root', created_at: '2026-12-04',
+  });
+  const current = vi.spyOn(sessionClient, 'getCurrentUser').mockReturnValue(
+    AdminPublicSchema.parse({id: 1, username: 'root', display_name: '測試', role: 'admin', is_root: true}),
+  );
+  try {
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+    fireEvent.click(await screen.findByRole('button', {name: '標記帳務結案（Root）'}));
+    expect(screen.getByText(/Root 將逐筆結清未清金額/)).toBeVisible();
+    fireEvent.change(screen.getByLabelText('結案原因（選填）'), {target: {value: reason}});
+    const submit = screen.getByRole('button', {name: '確認標記結案'});
+    expect(submit).toBeDisabled();
+    fireEvent.click(screen.getByRole('checkbox', {name: '我確認保留原交易與銀行紀錄並標記結案'}));
+    fireEvent.click(submit);
+    expect(await screen.findByText(/標記為帳務結案/)).toBeVisible();
+    expect(monthlyAccountingClient.mark).toHaveBeenCalledWith(
+      caseNo, '', expect.any(Object), expect.any(String), true,
+    );
+  } finally {
+    current.mockRestore();
+  }
+});
 
 it('結案 client 只在明確要求時才傳送銀行證據確認', async () => {
   const path = '../../../../../../../api/finance_import/monthly_accounting_client';
@@ -1648,13 +1683,16 @@ it('案件重讀發現新銀行紀錄時要求重新確認', async () => {
   }
 });
 
-it('Root 的非歷史案不顯示歷史結案按鈕', async () => {
+it('Root 的不符合資格案件不顯示結案按鈕', async () => {
   const current = vi.spyOn(sessionClient, 'getCurrentUser').mockReturnValue({is_root: true} as never);
   try {
-    vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(), historical_stages: false});
+    vi.mocked(financeAccountingClient.query).mockResolvedValue({
+      ...facts(), historical_stages: false, accounting_close_eligible: false,
+    });
     wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
     await screen.findByRole('region', {name: '各期繳款明細，可左右捲動'});
     expect(screen.queryByRole('button', {name: '標記歷史結案（Root）'})).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', {name: '標記帳務結案（Root）'})).not.toBeInTheDocument();
   } finally {
     current.mockRestore();
   }

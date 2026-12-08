@@ -326,7 +326,7 @@ class HistoricalServiceAccountingRepository(Protocol):
         self, schedule: SchedulingGenerationCandidate, facts: HistoricalFormalScheduleFacts, *, for_update: bool,
     ) -> None: ...
 
-    def price_initial_single_calendar(
+    def price_initial_calendar(
         self, comparison: HistoricalServiceAccountingCandidate, completed_on: date, *, for_update: bool,
     ) -> tuple[HistoricalServiceAccountingCandidate, HistoricalFundingSchedule]: ...
 
@@ -443,15 +443,35 @@ class HistoricalServiceAccountingWorkflow:
                 "prior_actual_end": facts.completed_on.isoformat() if facts.completed_on else None,
                 "dates": [item.payload() for item in _canonical_schedule_dates(intent.service_dates_by_staff)],
             }}
-        initial_funding = None
-        if single_calendar and schedule is not None and not source.existing_obligations and not pending:
-            comparison, initial_funding = self._repository.price_initial_single_calendar(
-                comparison, max(item.service_dates[-1] for item in schedule.assignments), for_update=lock,
+        initial_funding_rows: list[tuple[int, str, int, int, date | None]] = []
+        if schedule is not None and not pending and source is not None and not source.existing_obligations:
+            completed_on = max(item.service_dates[-1] for item in schedule.assignments)
+            comparison, initial_funding = self._repository.price_initial_calendar(
+                comparison, completed_on, for_update=lock,
             )
             if initial_funding.due_date is None or initial_funding.pending_reason == "historical_payroll_funding_conflict":
                 pending = ("historical_attribution_funding_review_required",)
             else:
                 source = replace(source, staff_payment_due_date=initial_funding.due_date)
+                if single_calendar:
+                    staff_id = next(iter(days))
+                    initial_funding_rows.extend((staff_id, part.funding_kind, part.amount, 0, part.due_date)
+                                                for part in initial_funding.portions)
+                elif initial_funding.portions:
+                    subsidy = allocate_historical_subsidy(
+                        sum(part.amount for part in initial_funding.portions if part.funding_kind == "subsidy"), days,
+                    )
+                    for person in comparison.payroll.assignments:
+                        total = person.total_payable.amount
+                        if subsidy[person.staff_id] > total:
+                            pending = ("historical_attribution_funding_review_required",)
+                            break
+                        if total <= 0:
+                            continue
+                        for part in confirmed_subsidy_installments(
+                            total, subsidy[person.staff_id], initial_funding.due_date, completed_on,
+                        ):
+                            initial_funding_rows.append((person.staff_id, part.funding_kind, part.amount, 0, part.due_date))
         if pending:
             return HistoricalAttributionPreview(
                 comparison, None, fingerprint_payload({
@@ -481,11 +501,7 @@ class HistoricalServiceAccountingWorkflow:
             or any(item.recovery_increase.amount > 0 or item.revised_entitlement.amount > item.paid_net_amount.amount
                    for item in impact.frozen_settlements)
         )
-        funding = []
-        if initial_funding is not None:
-            staff_id = next(iter(days))
-            funding.extend((staff_id, part.funding_kind, part.amount, 0, part.due_date)
-                           for part in initial_funding.portions)
+        funding = initial_funding_rows
         original_funding: list[tuple[int, str, int, int, date | None]] = []
         for staff_id, portion in previous_funding:
             settled_ntd = portion.settled_ntd

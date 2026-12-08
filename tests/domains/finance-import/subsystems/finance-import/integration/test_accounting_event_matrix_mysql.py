@@ -16,6 +16,7 @@ import json, runpy
 from uuid import uuid4
 import pandas as pd
 from fastapi.testclient import TestClient
+from domains.orders.lifecycle import OrderLifecycleStatus
 from infrastructure.mysql import mysql_adapter
 h = runpy.run_path('tests/domains/scheduling/subsystems/scheduling/integration/test_complex_service_accounting_mysql.py')
 http = None
@@ -625,8 +626,13 @@ def test_accounting_updates_after_each_real_event(event):
     event()
 
 
+@pytest.mark.parametrize(("status", "policy_id"), [
+    (OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED, 99512),
+    (OrderLifecycleStatus.CANCELLED, 99513),
+    (OrderLifecycleStatus.ESTABLISHED_UNSERVED, 99514),
+])
 def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_reports(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, status: OrderLifecycleStatus, policy_id: int,
 ) -> None:
     from dataclasses import replace
 
@@ -636,14 +642,13 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
     from subsystems.access.authentication_session import AdminPrincipal
 
     assert http is not None and isinstance(http.app, FastAPI)
-    policy_id = 99512
     _record_funding_policy(policy_id)
     case, _ = new_case(identity='非市民', days=6, pricing_policy_id=policy_id)
     staff_id, = seed_service(case, 6)
     complete(case)
     due = date(2026, 11, 15)
     refund = case + ':historical-refund'
-    write("UPDATE orders SET status='歷史訂單－服務完成' WHERE case_no=%s", (case,))
+    write("UPDATE orders SET status=%s WHERE case_no=%s", (status, case))
     write("UPDATE staff_bank_accounts SET bank_code='012' WHERE staff_id=%s", (staff_id,))
     event_id = write(
         "INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,event_type,"
@@ -660,8 +665,8 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
     )
     write(
         "INSERT INTO client_refund_recipient_snapshots(refund_obligation_identity,case_no,bank_code,bank_account,"
-        "source_kind) VALUES(%s,%s,'0040000','synthetic-refund-account','synthetic-acceptance')",
-        (refund, case),
+        "source_kind) VALUES(%s,%s,'0040000',%s,'synthetic-acceptance')",
+        (refund, case, '7' * 12 + case[-4:]),
     )
     bank_id = write(
         "INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,direction,credit,debit,"
@@ -687,14 +692,16 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
     payables_url = '/api/v1/finance-reports/accounts-payable?target_month=2026-11'
     forecast_url = '/api/v1/finance-reports/accounts-payable/cash-requirements?page_size=200'
     current = checked(http.get(accounting_url))
-    assert current['historical_stages'] and current['historical_marker'] is None
+    assert current['historical_stages'] is (status is OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED)
+    assert current['accounting_close_eligible'] is True and current['historical_marker'] is None
     assert [item['kind'] for item in current['transactions']] == ['refund']
     assert current['bank_facts']
     before = snapshot(case)
     original_bank = rows('SELECT * FROM finance_import_rows WHERE id=%s', (bank_id,))
     original_ledger = rows('SELECT * FROM client_ledger_entries WHERE id=%s', (ledger_id,))
     original_allocation = rows('SELECT * FROM client_ledger_obligation_allocations WHERE ledger_entry_id=%s', (ledger_id,))
-    assert checked(http.get(ongoing_url))['items'][0]['order']['case_no'] == case
+    if status is OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED:
+        assert checked(http.get(ongoing_url))['items'][0]['order']['case_no'] == case
     before_month, = checked(http.get(monthly_url))['rows']
     assert {item['identity'] for item in before_month['items'] if item['case_no'] == case} >= {refund}
     assert any(case in item['cases'] for item in before_month['bank_facts'])
@@ -727,7 +734,21 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
     saved = checked(http.get(accounting_url))
     assert saved['historical_marker'] == marker
     assert saved['transactions'] == current['transactions'] and saved['bank_facts'] == current['bank_facts']
+
+    for family in ('client_items', 'staff_items'):
+        prior = {item['identity']: item for item in current[family]}
+        closed = {item['identity']: item for item in saved[family]}
+        assert closed.keys() == prior.keys()
+        assert any(item['remaining_ntd'] > 0 for item in prior.values()), family
+        for identity, item in prior.items():
+            result = closed[identity]
+            assert result['actual_ntd'] == item['actual_ntd'], identity
+            assert result['expected_ntd'] == item['expected_ntd'], identity
+            assert result['remaining_ntd'] == 0, identity
+            assert result['root_settled_ntd'] == item['remaining_ntd'], identity
+            assert result['noncash_ntd'] == item['noncash_ntd'] + item['remaining_ntd'], identity
     assert snapshot(case) == before
+    assert rows('SELECT status FROM orders WHERE case_no=%s', (case,))[0]['status'] == status
     assert rows('SELECT * FROM finance_import_rows WHERE id=%s', (bank_id,)) == original_bank
     assert rows('SELECT * FROM client_ledger_entries WHERE id=%s', (ledger_id,)) == original_ledger
     assert rows('SELECT * FROM client_ledger_obligation_allocations WHERE ledger_entry_id=%s', (ledger_id,)) == original_allocation
@@ -738,6 +759,22 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
     assert not any(case in item['cases'] for item in after_month['bank_facts'])
     assert not any(case in row['case_numbers'] for row in checked(http.get(payables_url))['rows'])
     assert not any(row['case_no'] == case for row in checked(http.get(forecast_url))['rows'])
+
+    later_bank_id, _ = stage(case, 800, 29, refund_account='7' * 12 + case[-4:])
+    before_retry = snapshot(case)
+    rejected_refund = http.post(f'/api/v1/orders/{case}/client-finance/refund/preview', json={
+        'finance_import_row_ids': [later_bank_id], 'obligation_identities': [refund],
+    })
+    assert rejected_refund.status_code == 409, rejected_refund.text
+    assert rejected_refund.json()['detail']['error']['code'] == 'outgoing_client_refund_no_open_obligation'
+    staff_payable = next(item['identity'] for item in current['staff_items']
+                        if item['direction'] == 'payable' and item['remaining_ntd'] > 0)
+    rejected_payout = http.post('/api/v1/staff-payables/payout/preview', json={
+        'finance_import_row_ids': [later_bank_id], 'obligation_identities': [staff_payable],
+    })
+    assert rejected_payout.status_code == 409, rejected_payout.text
+    assert rejected_payout.json()['detail']['error']['code'] == 'staff_obligation_root_settled'
+    assert snapshot(case) == before_retry
 
 
 def _record_funding_policy(policy_id, *, citizen_daily_cap=None):
@@ -847,12 +884,17 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(
     assert http is not None
     row: int | None = None
     case, _ = new_case()
+    refund_account = '7' * 12 + case[-4:]
+    write(
+        'INSERT INTO beclass_records(query_no,bound_case_no,refund_bank_code,refund_account_no) VALUES (%s,%s,%s,%s)',
+        (case,case,'0040000',refund_account),
+    )
     if prior_cancellation:
         cancel(case, [])
     else:
         write("UPDATE orders SET status='歷史訂單－未服務' WHERE case_no=%s", (case,))
     if import_before:
-        row, _ = stage(case, 5000, 19, incoming=True)
+        row, _ = stage(case, 12000, 19, incoming=True)
     url = f"/api/v1/orders/{case}/cancellation"
     correction = {"confirmed_service_days": [], "historical_unserved_correction": {
         "reason": "Synthetic workbook correction", "confirmed_actual_service_day_count": 0,
@@ -872,7 +914,7 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(
     assert checked(http.post(url + "/apply", json=correction, headers=key)) == corrected
     assert snapshot(case) == correction_after
     if not import_before:
-        row, _ = stage(case, 5000, 19, incoming=True)
+        row, _ = stage(case, 12000, 19, incoming=True)
     assert row is not None
 
     before = snapshot(case)
@@ -881,6 +923,7 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(
     query_url = f"/api/v1/finance-import/bank-transactions?row_id={row}&transaction_status=all"
     original, = checked(http.get(query_url))["items"]
     assert original["service_end_receipt_case_no"] == case, original
+    assert original["service_end_receipt_new_refund_ntd"] == 12000
     url = "/api/v1/finance-import/corrections"
     selection = {
         "row_identity": f"finance-import-row:{row}", "classification_type": "client_receipt",
@@ -896,7 +939,7 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(
 
     preview = checked(http.post(url + "/preview", json=selection))
     assert preview["candidate"]["allocations"] == []
-    assert preview["candidate"]["service_end_receipt"]["new_refund_ntd"] == 5000
+    assert preview["candidate"]["service_end_receipt"]["new_refund_ntd"] == 12000
     assert preview["candidate"]["service_end_receipt"]["original_deposit_ntd"] is None
     assert snapshot(case) == before
     body = {**selection, **{f"expected_{owner}_version": preview[f"{owner}_version"]
@@ -910,7 +953,7 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(
     after = snapshot(case)
     for unchanged in ("order", "schedule", "payroll"):
         assert after[unchanged] == before[unchanged]
-    assert [(item["entry_type"], item["amount_ntd"]) for item in after["ledger"]] == [("receipt", 5000)]
+    assert [(item["entry_type"], item["amount_ntd"]) for item in after["ledger"]] == [("receipt", 12000)]
     original_cash, = rows(
         "SELECT finance_import_row_id FROM client_ledger_entries WHERE case_no=%s", (case,),
     )
@@ -919,7 +962,7 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(
         item for item in before["client"] if item["direction"] == "receivable_from_client"
     ]
     assert [(item["status"], item["amount_due_ntd"]) for item in after["client"]
-            if item["obligation_type"] == "refund"] == [("open", 5000)]
+            if item["obligation_type"] == "refund"] == [("open", 12000)]
     transaction, = checked(http.get(query_url))["items"]
     assert transaction["status"] == "posted"
     from infrastructure.mysql.client_payments_query_repository import query_cancellation_accounting
@@ -927,13 +970,39 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(
     connection = mysql_adapter.get_connection()
     try:
         settlement = query_cancellation_accounting(connection, case)
-        assert settlement is not None and settlement.net_received_ntd == 5000
-        assert settlement.refund_due_ntd == 5000 and settlement.bank_refunded_ntd == 0
+        assert settlement is not None and settlement.net_received_ntd == 12000
+        assert settlement.refund_due_ntd == 12000 and settlement.bank_refunded_ntd == 0
     finally:
         connection.close()
     assert checked(http.post(url + "/apply", json=body, headers=key), 202)["replayed"] is True
     assert http.post(url + "/preview", json=selection).status_code == 409
     assert snapshot(case) == after
+    refund, = rows(
+        "SELECT obligation_identity,due_date FROM client_obligations WHERE case_no=%s AND obligation_type='refund'",
+        (case,),
+    )
+    formal_end, = rows(
+        "SELECT cancellation_date FROM order_cancellation_events WHERE case_no=%s ORDER BY id LIMIT 1",
+        (case,),
+    )
+    terminal = formal_end["cancellation_date"]
+    next_month = (terminal.replace(day=28) + timedelta(days=4)).replace(day=15)
+    assert refund["due_date"] == next_month
+    report_url = f"/api/v1/finance-reports/accounts-payable?target_month={next_month:%Y-%m}"
+    client = http
+    assert client is not None
+
+    def exported_refund_amounts() -> list[int]:
+        return [item['amount_ntd'] for item in checked(client.get(report_url))["rows"]
+                if item['payment_type'] == 'client_refund' and case in item['case_numbers']]
+    assert exported_refund_amounts() == [12000]
+    outgoing, _ = stage(case, 12000, 24, refund_account=refund_account)
+    owner_apply(f'/api/v1/orders/{case}/client-finance/refund',
+                {'finance_import_row_ids': [outgoing], 'obligation_identities': [refund['obligation_identity']]},
+                case=case, key=case + ':late-refund-payout', versions={'account': 'account_version'})
+    assert rows("SELECT status,amount_due_ntd FROM client_obligations WHERE obligation_identity=%s",
+                (refund["obligation_identity"],)) == [{"status":"settled","amount_due_ntd":0}]
+    assert exported_refund_amounts() == []
 
 
 def test_terminal_sinopac_receipt_reports_unverified_termination_without_installment_fallback() -> None:

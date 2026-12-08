@@ -237,10 +237,10 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
   };
   const previewInitialSelection = useEffectEvent(() => { void review(); });
   useEffect(() => {
-    if (!previewOnMount || !hasLockedObligations || initialPreviewStarted.current) return;
+    if (!previewOnMount || (!hasLockedObligations && !serviceEndCaseNo) || initialPreviewStarted.current) return;
     initialPreviewStarted.current = true;
     previewInitialSelection();
-  }, [previewOnMount, hasLockedObligations]);
+  }, [previewOnMount, hasLockedObligations, serviceEndCaseNo]);
   const apply = async () => {
     if (!preview || !selection || submitted || correctionInFlight.current) return;
     const command: CorrectionCommand = retryCommand ?? {

@@ -26,6 +26,7 @@ export class StaffPayoutRemediationError extends ApiError {
 }
 
 const PAYOUT_BLOCKER_MESSAGES: Readonly<Record<string, string>> = {
+  staff_obligation_root_settled: '這筆月嫂應付已由 Root 非現金結清，不能再核銷。',
   staff_payout_subsidy_scheme_conflict: '本案已確認不同補助方案。請回案件帳務核對原方案，本次沒有核銷或變更方案。',
   staff_payout_subsidy_scheme_selection_invalid: '方案二／三足額核銷只接受同一案件的一筆月嫂應付及一筆永豐出款。',
   staff_payout_subsidy_scheme_bank_source_unconfirmed: '銀行流水未確認為永豐出款，無法同步保存補助方案。',

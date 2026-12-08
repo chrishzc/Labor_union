@@ -814,6 +814,9 @@ def test_late_sinopac_owner_preview_requires_real_case_and_prices_earned_service
                 self.row = {"confirmation": None}
             elif "FROM order_lifecycle_control_state" in sql:
                 self.row = {"cancellation_event_id": 12}
+            elif "SELECT cancellation_date FROM order_cancellation_events" in sql:
+                assert parameters == (order["case_no"], 12)
+                self.row = {"cancellation_date": date(2026, 9, 29)}
             elif "precontract_service_commitments" in sql:
                 assert parameters == (order["case_no"],)
                 self.row = None
@@ -853,7 +856,7 @@ def test_late_sinopac_owner_preview_requires_real_case_and_prices_earned_service
     result = module.preview_client_service_end_receipt(connection, row_id=10, case_no=order["case_no"])
     assert result.bank_amount_ntd == 5000
     assert result.balance.pending_refund_ntd == (3000 if terminal == "訂單完成" else 5000)
-    assert result.refund_due_date == (date(2026, 11, 15) if terminal == "訂單完成" else None)
+    assert result.refund_due_date == (date(2026, 11, 15) if terminal == "訂單完成" else date(2026, 10, 15))
     assert result.cancellation_event_id == (None if terminal == "訂單完成" else 12)
     changed = module.preview_client_service_end_receipt(connection, row_id=10, case_no=order["case_no"], lock=True)
     assert changed.fingerprint == result.fingerprint
@@ -916,6 +919,9 @@ def test_historical_classification_only_receipt_requires_same_case_formal_prior_
             elif "FROM order_cancellation_apply_receipts" in sql:
                 assert parameters == (case, 22, 4)
                 self.row = {"cancellation_event_id": prior_event} if prior_event is not None else None
+            elif "SELECT cancellation_date FROM order_cancellation_events" in sql:
+                assert parameters == (case, prior_event)
+                self.row = {"cancellation_date": date(2026, 8, 26)}
             elif "FROM client_obligations" in sql:
                 self.row = None
             else:
@@ -949,6 +955,7 @@ def test_historical_classification_only_receipt_requires_same_case_formal_prior_
     else:
         preview = module.preview_client_service_end_receipt(connection, row_id=10, case_no=case)
         assert preview.cancellation_event_id == prior_event
+        assert preview.refund_due_date == date(2026, 9, 15)
         assert preview.balance.new_refund_ntd == 5000
         assert calls == [(case, prior_event)]
 
