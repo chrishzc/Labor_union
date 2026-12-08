@@ -26,6 +26,26 @@ describe('PAYOUT-001 remediation client', () => {
   beforeEach(() => sessionClient.setSession('payout-token', { id: 7, username: 'admin', display_name: 'Admin', role: 'admin' }));
   afterEach(() => { globalThis.fetch = originalFetch; sessionClient.clearSession(); vi.restoreAllMocks(); });
 
+  it.each([
+    ['subsidy_advance', 'advance'], ['subsidy_direct', 'direct'],
+  ] as const)('選擇 %s 時，預覽與 Apply 走足額核銷並帶方案 %s', async (differenceMode, scheme) => {
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(response(preview))
+      .mockResolvedValueOnce(response({ job_id: 'scheme-job', status_url: '/api/v1/jobs/scheme-job' }, 202));
+    const selection = { financeImportRowIds: [91], obligationIdentities: ['obligation:11:CASE-1'], differenceMode };
+    const checked = await staffPayoutRemediationClient.preview(selection);
+    await staffPayoutRemediationClient.apply(checked, selection, '', {idempotencyKey:'same-command',correlationId:'scheme'});
+    const [previewCall, applyCall] = vi.mocked(globalThis.fetch).mock.calls;
+    expect(previewCall[0]).toBe('/api/v1/staff-payables/payout/preview');
+    expect(applyCall[0]).toBe('/api/v1/staff-payables/payout/apply');
+    for (const call of [previewCall, applyCall]) {
+      const body = JSON.parse(String(call[1]?.body));
+      expect(body.confirm_subsidy_scheme).toBe(scheme);
+      expect(body.confirm_subsidy_split).toBeUndefined();
+      expect(body.mode).toBeUndefined();
+    }
+    expect(JSON.parse(String(applyCall[1]?.body)).preview_fingerprint).toBe(checked.preview_fingerprint);
+  });
+
   it('方案一選項走原正式付款入口並將共同確認旗標帶入Preview與背景Apply', async () => {
     globalThis.fetch = vi.fn().mockResolvedValueOnce(response(preview))
       .mockResolvedValueOnce(response({ job_id: 'split-job', status_url: '/api/v1/jobs/split-job' }, 202));
