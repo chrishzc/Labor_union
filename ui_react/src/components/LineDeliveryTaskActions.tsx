@@ -100,7 +100,7 @@ export function LineDeliveryTaskActions({id,onCommitted,surface='detail'}:{
           <button className="np-button" disabled={busy || !!recoveryError} onClick={()=>setReview(true)}>不再寄送／結清</button>
           {review && <div aria-label="結清範圍">
             <p>這項操作只會停止本筆通知後續寄送，並留下停止寄送的原因。</p>
-            <label>結清原因（選填）<input value={reason} disabled={busy || intent.current!==null} onChange={event=>setReason(event.target.value)} /></label>
+            <label>結清原因（選填）<input maxLength={500} value={reason} disabled={busy || intent.current!==null} onChange={event=>setReason(event.target.value)} /></label>
             <button className="np-button" disabled={busy} onClick={()=>void control('cancel')}>確認結清寄送工作</button>
           </div>}
         </>}

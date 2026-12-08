@@ -850,7 +850,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  {data&&!isSubsidyRefundReview&&!displayedMarker&&isRoot&&data.historical_stages&&data.transactions.length===0
   &&(data.bank_facts?.length??0)===0&&<section className="finance-case-block" aria-label="歷史無佐證結案操作">
   {!markerConfirmOpen?<button type="button" className="finance-btn-secondary" onClick={()=>setMarkerConfirmOpen(true)}>標記歷史無佐證結案（Root）</button>:<>
-   <label>結案原因（選填）<input value={markerReason} onChange={event=>setMarkerReason(event.target.value)}/></label>
+   <label>結案原因（選填）<input maxLength={500} value={markerReason} onChange={event=>setMarkerReason(event.target.value)}/></label>
    <label><input type="checkbox" checked={markerConfirmed} onChange={event=>setMarkerConfirmed(event.target.checked)}/>確認查無銷帳證據，將移出進行中案件與帳務統計</label>
    {markerError&&<p role="alert">{markerError}</p>}
    <button type="button" className="finance-btn-secondary" disabled={!markerConfirmed||markerBusy} onClick={async()=>{setMarkerBusy(true);setMarkerError('');try{const sourceVersions=Object.fromEntries([...data.client_items,...data.staff_items].map(item=>[item.identity,item.version]));const marker=await monthlyAccountingClient.mark(data.case_no,markerReason.trim(),sourceVersions,crypto.randomUUID());setConfirmedMarker({caseNo:data.case_no,marker});setHistoricalMarker(marker);setMarkerConfirmOpen(false);views.invalidateFinance();refreshAfterAccountingChange();}catch{setMarkerError('標記未完成，請重新讀取案件後再確認。');}finally{setMarkerBusy(false);}}}>確認標記結案</button>

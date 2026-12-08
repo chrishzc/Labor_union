@@ -614,7 +614,7 @@ def _require_exact_commitment_days(cursor, case_no, execution_days, lock_ids, *,
     try:
         require_exact_commitment_execution(*verification, **options, office_reallocation=office_reallocation)
     except CommitmentExecutionMismatch:
-        if not office_preview or office_reallocation:
+        if not (office_preview or proof.get("office_command_key")) or office_reallocation:
             raise
         require_exact_commitment_execution(*verification, **options, office_reallocation=True)
     return commitment_id

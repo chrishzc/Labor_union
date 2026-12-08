@@ -401,6 +401,7 @@ DEFAULT_RELEASE_MANIFESTS = (
     "labor_union_2026_11_30_contract_signback_rematch_v1.json",
     "labor_union_2026_12_01_contract_signback_existing_sources_v1.json",
     "labor_union_2026_12_02_client_district_v1.json",
+    "labor_union_2026_12_08_optional_reason_checks_v1.json",
 )
 _STAFF_WEB_PROFILE_ARTIFACT = "1083_staff_web_profile.sql"
 _STAFF_WEB_FILE_MANAGEMENT_ARTIFACT = "1085_staff_web_file_management.sql"
@@ -2968,6 +2969,86 @@ def _established_unserved_schema_state(snapshot, descriptor):
     return "exact" if states == {"successor"} else "absent" if states == {"predecessor"} else "partial"
 
 
+def _holiday_180_batch_check_clause() -> str:
+    holiday_180_sql = (
+        ROOT / "db/schema_parts/180_leave_substitution_holiday_only_batch_contract.sql"
+    ).read_text(encoding="utf-8")
+    holiday_180_open = re.search(
+        r"ADD\s+CONSTRAINT\s+chk_scheduling_leave_batch_identity\s+CHECK\s*\(",
+        holiday_180_sql,
+        re.I,
+    ).end() - 1
+    holiday_180_clause, _ = _extract_parenthesized(holiday_180_sql, holiday_180_open)
+    return _normalize_sql_contract(holiday_180_clause)
+
+
+def _optional_reason_checks_state(
+    snapshot: Mapping[str, Any],
+    descriptor: dict[str, Any],
+    *,
+    defer_missing_triggers: bool,
+) -> str:
+    """Verify the five relaxed reason CHECKs against their exact predecessors."""
+    parent = {**descriptor, "checks": {}}
+    parent_state = _artifact_metadata_state(
+        snapshot, parent, "1092_optional_reason_checks.sql",
+        defer_missing_triggers=defer_missing_triggers,
+    )
+    if parent_state != "exact":
+        return "partial" if parent_state == "absent" else parent_state
+    predecessor_map = {
+        ("client_finance_noncash_events", "chk_client_noncash_reason"): (
+            _canonical_artifact_descriptor("1064_accounting_difference_resolution.sql")["checks"][
+                ("client_finance_noncash_events", "chk_client_noncash_reason")
+            ],
+        ),
+        ("staff_recovery_noncash_events", "chk_staff_noncash_reason"): (
+            _canonical_artifact_descriptor("1064_accounting_difference_resolution.sql")["checks"][
+                ("staff_recovery_noncash_events", "chk_staff_noncash_reason")
+            ],
+        ),
+        ("finance_case_accounting_markers", "chk_finance_case_marker_text"): (
+            _canonical_artifact_descriptor("1063_finance_case_accounting_markers.sql")["checks"][
+                ("finance_case_accounting_markers", "chk_finance_case_marker_text")
+            ],
+        ),
+        ("finance_case_arrangement_events", "chk_finance_arrangement_text"): (
+            _canonical_artifact_descriptor("1066_finance_case_arrangements.sql")["checks"][
+                ("finance_case_arrangement_events", "chk_finance_arrangement_text")
+            ],
+        ),
+        ("scheduling_leave_substitution_batches", "chk_scheduling_leave_batch_identity"): (
+            _canonical_artifact_descriptor("120_leave_substitution_workflow.sql")["checks"][
+                ("scheduling_leave_substitution_batches", "chk_scheduling_leave_batch_identity")
+            ],
+            _holiday_180_batch_check_clause(),
+        ),
+    }
+    states: set[str] = set()
+    for key, expected_clause in descriptor["checks"].items():
+        matches = [
+            row for row in snapshot.get("constraints", ())
+            if (row["table_name"], row["constraint_name"]) == key
+        ]
+        if not matches:
+            states.add("missing")
+            continue
+        if len(matches) != 1 or matches[0].get("constraint_type") != "CHECK" or matches[0].get("enforced") != "YES":
+            return "drift"
+        actual = _normalize_check_contract(matches[0].get("check_clause", ""))
+        if actual == _normalize_check_contract(expected_clause):
+            states.add("successor")
+        elif any(actual == _normalize_check_contract(clause) for clause in predecessor_map[key]):
+            states.add("predecessor")
+        else:
+            return "drift"
+    if states == {"successor"}:
+        return "exact"
+    if states == {"predecessor"}:
+        return "absent"
+    return "partial"
+
+
 def _metadata_state_for_artifact(
     snapshot: Mapping[str, Any],
     descriptor: dict[str, Any],
@@ -3037,6 +3118,10 @@ def _metadata_state_for_artifact(
             return "exact"
         predecessor = _canonical_artifact_descriptor(check_predecessors[artifact])["checks"][key]
         return "absent" if actual == _normalize_check_contract(predecessor) else "drift"
+    if artifact == "1092_optional_reason_checks.sql":
+        return _optional_reason_checks_state(
+            snapshot, descriptor, defer_missing_triggers=defer_missing_triggers,
+        )
     # Current fresh databases omit retired structures; deployed historical
     # structures may remain. Neither case schedules DDL or weakens contracts
     # for any retained owner object.
@@ -4484,6 +4569,12 @@ def _local_classify_statement(statement: str) -> str:
                 (sql,) = split_sql(canonical.read_text(encoding="utf-8"))
                 if normalized.rstrip(";") == re.sub(r"\s+", " ", sql.strip()).casefold().rstrip(";"):
                     return "alter_add_only"
+        optional_reason_checks = ROOT / "db/schema_parts/1092_optional_reason_checks.sql"
+        if normalized.rstrip(";") in {
+            re.sub(r"\s+", " ", statement.strip()).casefold().rstrip(";")
+            for statement in split_sql(optional_reason_checks.read_text(encoding="utf-8"))
+        }:
+            return "alter_add_only"
         reused_pairing = ROOT / "db/schema_parts/1065_historical_order_reused_pairing_check.sql"
         if normalized.startswith("alter table historical_order_pairing_evidence ") and normalized.rstrip(';') == re.sub(r"\s+", " ", split_sql(reused_pairing.read_text(encoding="utf-8"))[0].strip()).casefold().rstrip(';'):
             return "alter_add_only"
@@ -6664,6 +6755,39 @@ def _canonical_artifact_descriptor(part_name: str) -> dict[str, Any]:
         opening = re.search(r"ADD\s+CONSTRAINT\s+chk_scheduling_staff_unavailability_reason\s+CHECK\s*\(", sql, re.I).end() - 1
         clause, _ = _extract_parenthesized(sql, opening)
         descriptor["checks"][(table, check)] = _normalize_sql_contract(clause)
+    if part_name == "1092_optional_reason_checks.sql":
+        descriptor["parent_columns"] = {
+            "client_finance_noncash_events": {"reason": _column_contract("varchar(500)", "NO")},
+            "staff_recovery_noncash_events": {"reason": _column_contract("varchar(500)", "NO")},
+            "finance_case_accounting_markers": {
+                "reason": _column_contract("varchar(500)", "NO"),
+                "actor": _column_contract("varchar(100)", "NO"),
+                "operation_key": _column_contract("varchar(191)", "NO"),
+            },
+            "finance_case_arrangement_events": {
+                "reason": _column_contract("varchar(500)", "NO"),
+                "actor": _column_contract("varchar(100)", "NO"),
+                "operation_key": _column_contract("varchar(191)", "NO"),
+            },
+            "scheduling_leave_substitution_batches": {
+                "item_count": _column_contract("int unsigned", "NO"),
+                "batch_key": _column_contract("varchar(191)", "NO"),
+                "actor": _column_contract("varchar(100)", "NO"),
+                "reason": _column_contract("varchar(500)", "NO"),
+                "correlation_id": _column_contract("varchar(191)", "NO"),
+            },
+        }
+        check_tables = {
+            "chk_client_noncash_reason": "client_finance_noncash_events",
+            "chk_staff_noncash_reason": "staff_recovery_noncash_events",
+            "chk_finance_case_marker_text": "finance_case_accounting_markers",
+            "chk_finance_arrangement_text": "finance_case_arrangement_events",
+            "chk_scheduling_leave_batch_identity": "scheduling_leave_substitution_batches",
+        }
+        for check, table in check_tables.items():
+            opening = re.search(rf"ADD\s+CONSTRAINT\s+{check}\s+CHECK\s*\(", sql, re.I).end() - 1
+            clause, _ = _extract_parenthesized(sql, opening)
+            descriptor["checks"][(table, check)] = _normalize_sql_contract(clause)
     if part_name == "1072_case_architecture_bootstrap_reason_optional.sql":
         table = "case_architecture_bootstrap_events"
         check = "chk_case_architecture_bootstrap_text"
@@ -7660,6 +7784,7 @@ def _release_descriptor_metadata_state(
         _STAFF_WEB_FEEDBACK_ARTIFACT,
         _STAFF_PAYABLE_ZERO_ARTIFACT,
         "1091_client_district.sql",
+        "1092_optional_reason_checks.sql",
     }:
         if released.get("parent_columns") != canonical.get("parent_columns"):
             raise UpgradeBlocked(
@@ -7756,6 +7881,7 @@ def _release_descriptor_metadata_state(
         "1072_case_architecture_bootstrap_reason_optional.sql",
         "1073_client_beclass_query_case_uniqueness.sql",
         "1076_staff_availability_optional_reason.sql",
+        "1092_optional_reason_checks.sql",
     }:
         return _metadata_state_for_artifact(snapshot, canonical, part_name, defer_missing_triggers=defer_missing_triggers)
     predecessor_state = _modified_parent_predecessor_absent_state(
@@ -9080,6 +9206,32 @@ def _allowed_later_artifact_checks(
     if part_name == "123_order_reopen_workflow.sql" and any(path.name == "1062_order_reopen_reason_optional.sql" for path in SCHEMA_PARTS):
         successor = _canonical_artifact_descriptor("1062_order_reopen_reason_optional.sql")
         return {key: (clause,) for key, clause in successor["checks"].items()}
+    if part_name in {
+        "1063_finance_case_accounting_markers.sql",
+        "1064_accounting_difference_resolution.sql",
+        "1066_finance_case_arrangements.sql",
+        "120_leave_substitution_workflow.sql",
+    } and any(path.name == "1092_optional_reason_checks.sql" for path in SCHEMA_PARTS):
+        successor = _canonical_artifact_descriptor("1092_optional_reason_checks.sql")
+        tables_by_part = {
+            "1063_finance_case_accounting_markers.sql": {"finance_case_accounting_markers"},
+            "1064_accounting_difference_resolution.sql": {
+                "client_finance_noncash_events",
+                "staff_recovery_noncash_events",
+            },
+            "1066_finance_case_arrangements.sql": {"finance_case_arrangement_events"},
+            "120_leave_substitution_workflow.sql": {"scheduling_leave_substitution_batches"},
+        }
+        owned_tables = tables_by_part[part_name]
+        allowed = {
+            key: [clause] for key, clause in successor["checks"].items()
+            if key[0] in owned_tables
+        }
+        if part_name == "120_leave_substitution_workflow.sql":
+            allowed[("scheduling_leave_substitution_batches", "chk_scheduling_leave_batch_identity")].append(
+                _holiday_180_batch_check_clause()
+            )
+        return {key: tuple(clauses) for key, clauses in allowed.items()}
     if part_name == "111_client_finance_ledger.sql":
         successor = _canonical_artifact_descriptor(
             "1046_client_zero_obligation_establishment.sql"

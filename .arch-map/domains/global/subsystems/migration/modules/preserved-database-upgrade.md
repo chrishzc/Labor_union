@@ -11,6 +11,7 @@
 不得修改 source root facts或繞過非schema data-effect。
 
 ## Implementation
+- `db/schema_parts/1092_optional_reason_checks.sql` 由 `db/migration_releases/labor_union_2026_12_08_optional_reason_checks_v1.json` 與同名 descriptors 登錄，接續 `1091`。放寬五張既有表之 `reason` 非空 CHECK 為允許 `""`（保留 `CHAR_LENGTH(reason) <= 500` 與其餘約束），fresh 與保留資料升級共用，無資料回填。靜態與隔離 MySQL 契約位於 `tests/domains/global/subsystems/migration/modules/preserved-database-upgrade/contract/test_optional_reason_checks_schema.py`。
 - `db/schema_parts/1091_client_district.sql` 由 `db/migration_releases/labor_union_2026_12_02_client_district_v1.json` 與同名 descriptors 登錄，接續 `1090`。既有 nullable 客戶區域欄位納入保留資料升級，Windows 選項 7 沿原副本流程補欄，無資料回填。靜態契約位於 `tests/domains/global/subsystems/migration/modules/preserved-database-upgrade/contract/test_client_district_schema.py`。
 - 服務前換人簽回清除：`db/schema_parts/1090_contract_signback_existing_sources.sql` 接續 `1089`，為工作簿簽回及正式定稿安裝同案清除佇列與守衛。發行清單與精確描述位於 `db/migration_releases/labor_union_2026_12_01_contract_signback_existing_sources_v1*.json`。升級時只檢查及調整結構，舊簽回的查詢與刪除由個案確認及清除工作承接。
 - `db/schema_parts/1084_staff_payable_projection_zero.sql` 由 `db/migration_releases/labor_union_2026_11_24_staff_payable_projection_zero_v1.json` 及同名 descriptors 登錄。Fresh 與保留資料升級共用有效應付可為 0 元的金額 CHECK。驗證舊、新 CHECK 時同時核對既有投影表結構與狀態 CHECK。升級不改寫出款、核銷或既有投影列。Contract 位於 `tests/domains/global/subsystems/migration/modules/preserved-database-upgrade/contract/test_staff_payable_projection_zero_schema.py`。

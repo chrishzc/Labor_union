@@ -2221,6 +2221,16 @@ def test_confirmed_direct_preserves_normal_refund_entry_and_receipt(connection):
     workspace.confirm_arrangement(case, 'confirm_direct', '經辦確認政府直退客戶', 0, case + ':direct', 'synthetic')
     direct = workspace.query(case)
     assert direct.scheme == 'direct' and direct.subsidy_payments == ()
+    withdrawn = workspace.confirm_arrangement(case, 'withdraw_direct', '', 1, case + ':withdraw-empty', 'synthetic')
+    assert withdrawn.arrangement.events[-1].reason == ''
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT reason FROM finance_case_arrangement_events WHERE case_no=%s AND action='withdraw_direct'",
+            (case,),
+        )
+        assert cursor.fetchone() == {'reason': ''}
+    workspace.confirm_arrangement(case, 'confirm_direct', '經辦再次確認直退', 2, case + ':reconfirm', 'synthetic')
+    direct = workspace.query(case)
     assert direct.subsidy_plan.events == ()
     assert not any(item.obligation_type == 'refund' for item in direct.client_items)
 
@@ -2518,3 +2528,17 @@ def test_scheme3_direct_for_citizen_and_full_subsidy_creates_no_union_subsidy_ob
             (case,),
         )
         assert q.fetchone()['n'] == 0
+
+
+def test_mark_historical_accepts_empty_reason_and_persists_empty_string(connection):
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+
+    case, _, _ = seed(connection, True, 'split', paid=False, total=48000)
+    workspace = build_accounting_workspace(connection)
+    before = workspace.query(case)
+    versions = {item.identity: item.version for item in (*before.client_items, *before.staff_items)}
+    marker = workspace.mark_historical(case, '   ', versions, case + ':mark-empty', 'synthetic')
+    assert marker.reason == ''
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT reason FROM finance_case_accounting_markers WHERE case_no=%s', (case,))
+        assert cursor.fetchone() == {'reason': ''}

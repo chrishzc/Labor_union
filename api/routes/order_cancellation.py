@@ -208,7 +208,7 @@ def _apply_request(case_no, body, key, correlation, principal):
         PreviewFingerprint(body.preview_fingerprint),
         IdempotencyKey(key),
         ActorContext(str(principal.username or "").strip()),
-        correction.reason if correction is not None else body.reason,
+        correction.reason if correction is not None else body.reason.strip(),
         CorrelationId(correlation),
         body.fee_ntd,
         body.fee_reason,

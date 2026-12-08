@@ -1192,7 +1192,7 @@ CREATE TABLE `client_finance_noncash_events` (
   CONSTRAINT `fk_client_noncash_case` FOREIGN KEY (`case_no`) REFERENCES `orders` (`case_no`) ON DELETE RESTRICT ON UPDATE RESTRICT,
   CONSTRAINT `fk_client_noncash_fee` FOREIGN KEY (`bank_fee_row_id`) REFERENCES `finance_import_rows` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT,
   CONSTRAINT `chk_client_noncash_amount` CHECK (((`original_ntd` >= 0) and (`amount_ntd` > 0) and (`before_remaining_ntd` >= `amount_ntd`) and (`after_remaining_ntd` = (`before_remaining_ntd` - `amount_ntd`)))),
-  CONSTRAINT `chk_client_noncash_reason` CHECK ((char_length(trim(`reason`)) > 0))
+  CONSTRAINT `chk_client_noncash_reason` CHECK ((char_length(`reason`) <= 500))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE `client_finance_outbox` (
@@ -2732,7 +2732,7 @@ CREATE TABLE `finance_case_accounting_markers` (
   PRIMARY KEY (`case_no`),
   UNIQUE KEY `uk_finance_case_marker_operation` (`operation_key`),
   CONSTRAINT `chk_finance_case_marker_snapshot` CHECK ((json_type(`accounting_snapshot`) = _utf8mb4'OBJECT')),
-  CONSTRAINT `chk_finance_case_marker_text` CHECK (((char_length(trim(`reason`)) > 0) and (char_length(trim(`actor`)) > 0) and (char_length(trim(`operation_key`)) > 0))),
+  CONSTRAINT `chk_finance_case_marker_text` CHECK (((char_length(trim(`actor`)) > 0) and (char_length(trim(`operation_key`)) > 0))),
   CONSTRAINT `chk_finance_case_marker_versions` CHECK ((json_type(`source_versions`) = _utf8mb4'OBJECT'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -2746,7 +2746,7 @@ CREATE TABLE `finance_case_arrangement_events` (
   `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`case_no`,`version`),
   UNIQUE KEY `uk_finance_arrangement_operation` (`operation_key`),
-  CONSTRAINT `chk_finance_arrangement_text` CHECK (((char_length(trim(`reason`)) > 0) and (char_length(trim(`actor`)) > 0) and (char_length(trim(`operation_key`)) > 0))),
+  CONSTRAINT `chk_finance_arrangement_text` CHECK (((char_length(trim(`actor`)) > 0) and (char_length(trim(`operation_key`)) > 0))),
   CONSTRAINT `chk_finance_arrangement_version` CHECK ((`version` > 0))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -6824,7 +6824,7 @@ CREATE TABLE `scheduling_leave_substitution_batches` (
   CONSTRAINT `fk_scheduling_leave_batch_case` FOREIGN KEY (`case_no`) REFERENCES `orders` (`case_no`) ON DELETE RESTRICT ON UPDATE RESTRICT,
   CONSTRAINT `fk_scheduling_leave_batch_original_assignment` FOREIGN KEY (`original_assignment_id`) REFERENCES `case_staff_assignments` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT,
   CONSTRAINT `chk_scheduling_leave_batch_fingerprints` CHECK ((regexp_like(`command_fingerprint`,_ascii'^[0-9a-f]{64}$') and regexp_like(`preview_fingerprint`,_ascii'^[0-9a-f]{64}$') and regexp_like(`request_fingerprint`,_ascii'^[0-9a-f]{64}$'))),
-  CONSTRAINT `chk_scheduling_leave_batch_identity` CHECK (((`item_count` >= 0) and (char_length(trim(`batch_key`)) > 0) and (char_length(trim(`actor`)) > 0) and (char_length(trim(`reason`)) > 0) and (char_length(trim(`correlation_id`)) > 0)))
+  CONSTRAINT `chk_scheduling_leave_batch_identity` CHECK (((`item_count` >= 0) and (char_length(trim(`batch_key`)) > 0) and (char_length(trim(`actor`)) > 0) and (char_length(trim(`correlation_id`)) > 0)))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE `scheduling_leave_substitution_outcomes` (
@@ -8253,7 +8253,7 @@ CREATE TABLE `staff_recovery_noncash_events` (
   KEY `ix_staff_noncash_recovery` (`recovery_identity`,`id`),
   CONSTRAINT `fk_staff_noncash_recovery` FOREIGN KEY (`recovery_identity`) REFERENCES `staff_overpayment_recoveries` (`recovery_identity`) ON DELETE RESTRICT ON UPDATE RESTRICT,
   CONSTRAINT `chk_staff_noncash_amount` CHECK (((`amount_ntd` > 0) and (`before_remaining_ntd` >= `amount_ntd`) and (`after_remaining_ntd` = (`before_remaining_ntd` - `amount_ntd`)))),
-  CONSTRAINT `chk_staff_noncash_reason` CHECK ((char_length(trim(`reason`)) > 0))
+  CONSTRAINT `chk_staff_noncash_reason` CHECK ((char_length(`reason`) <= 500))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE `staff_regions` (

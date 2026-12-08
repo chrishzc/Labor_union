@@ -206,7 +206,7 @@ class StaffLeaveRequestCancel(StaffLiffRequest):
     model_config = ConfigDict(extra="forbid")
 
     expected_version: int = Field(ge=1)
-    reason: str = Field(default="", max_length=1000)
+    reason: str = Field(default="", max_length=500)
 
 
 class StaffServiceDayLogMediaAttachment(BaseModel):
