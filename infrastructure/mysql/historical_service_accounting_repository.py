@@ -490,8 +490,8 @@ class MySqlHistoricalServiceAccountingRepository:
                 cursor.execute("SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s" + suffix, (case_no,))
                 if cursor.fetchone() is not None:
                     raise ValueError("historical_accounting_already_marked")
-            initial_single = single_calendar and len(current) == 1 and not obligations
-            if initial_single:
+            initial_calendar = calendar_completed_on is not None and not obligations
+            if initial_calendar:
                 cursor.execute(
                     "SELECT EXISTS(SELECT 1 FROM historical_staff_payout_projections WHERE case_no=%s) "
                     "OR EXISTS(SELECT 1 FROM staff_obligations WHERE case_no=%s) "
@@ -533,21 +533,25 @@ class MySqlHistoricalServiceAccountingRepository:
         return (facts, source, int(projection["total_actual_service_days"]) if projection else facts.contracted_service_days,
                 people, payable_versions, manual_amounts, tuple(previous_funding), pending)
 
-    def price_initial_single_calendar(self, comparison, completed_on, *, for_update):
+    def price_initial_calendar(self, comparison, completed_on, *, for_update):
         from subsystems.payroll.historical_baseline_obligation_sync import (
             _funding_schedule, price_bound_historical_payroll,
         )
 
         case_no = comparison.facts.case_no
-        (allocation,) = comparison.service_days.allocations
+        allocations = comparison.service_days.allocations
+        total_days = sum(allocation.actual_service_days for allocation in allocations)
+        total_hours = sum((allocation.actual_service_hours for allocation in allocations), Decimal(0))
         with _cursor(self._connection) as cursor:
             order = select_order(cursor, case_no, lock=for_update)
             payroll = price_bound_historical_payroll(
-                cursor, order, comparison.payroll, allocation.actual_service_hours, lock=for_update,
+                cursor, order, comparison.payroll,
+                tuple((item.assignment_identity, item.actual_service_hours) for item in allocations),
+                lock=for_update,
             )
         order = {
-            **order, "actual_end_date": completed_on, "service_days": allocation.actual_service_days,
-            "service_hours_per_day": allocation.actual_service_hours / allocation.actual_service_days,
+            **order, "actual_end_date": completed_on, "service_days": total_days,
+            "service_hours_per_day": total_hours / total_days,
         }
         funding = _funding_schedule(self._connection, case_no, order, payroll.total_payable.amount)
         return replace(comparison, payroll=payroll), funding

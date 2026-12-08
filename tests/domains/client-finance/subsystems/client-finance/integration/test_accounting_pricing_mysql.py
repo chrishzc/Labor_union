@@ -2953,9 +2953,13 @@ def test_historical_accounting_single_calendar_creates_schedule_and_payable_mysq
         assert tuple(cursor.fetchall()) == ({'staff_id': staff_id, 'amount_due_ntd': 14400},)
 
 
-@pytest.mark.parametrize('legacy_pending', [False, True], ids=['first-save', 'repair-old-save'])
+@pytest.mark.parametrize(('legacy_pending', 'existing_payable', 'prior_history', 'fixed_scheme'),
+                         [(False, True, False, False), (True, True, False, False), (False, False, False, False),
+                          (False, False, True, False), (False, False, False, True)],
+                         ids=['first-save', 'repair-old-save', 'first-payables', 'preserve-history', 'conflicting-split'])
 def test_historical_accounting_multi_calendar_rebuilds_unpaid_baseline_before_funding_is_confirmed(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, legacy_pending: bool,
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, legacy_pending: bool, existing_payable: bool,
+    prior_history: bool, fixed_scheme: bool,
 ) -> None:
     from infrastructure.mysql import accounting_freeze
     from infrastructure.mysql.accounting_workspace_repository import query_subsidy_payable_handoff
@@ -2972,10 +2976,20 @@ def test_historical_accounting_multi_calendar_rebuilds_unpaid_baseline_before_fu
             staff_id = int(cursor.lastrowid)
             cursor.execute('INSERT INTO staff_payable_accounts(staff_id) VALUES(%s)', (staff_id,))
             extra_staff.append(staff_id)
-        before = synchronize_historical_payroll(connection, case_no)
-        assert before['action'] == 'created' and before['amount_ntd'] == 72000, before
-        handoff = query_subsidy_payable_handoff(connection, case_no)
-        assert handoff.scheme == 'unknown' and handoff.subsidy_ntd is not None and handoff.subsidy_ntd > 0
+        if existing_payable or prior_history:
+            before = synchronize_historical_payroll(connection, case_no)
+            assert before['action'] == 'created' and before['amount_ntd'] == 72000, before
+            handoff = query_subsidy_payable_handoff(connection, case_no)
+            assert handoff.scheme == 'unknown' and handoff.subsidy_ntd is not None and handoff.subsidy_ntd > 0
+            if prior_history:
+                cursor.execute("UPDATE staff_obligations SET status='cancelled',amount_due_ntd=0 WHERE case_no=%s", (case_no,))
+        else:
+            cursor.execute('SELECT obligation_identity FROM staff_obligations WHERE case_no=%s', (case_no,))
+            assert not cursor.fetchall()
+        if fixed_scheme:
+            from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
+
+            MySqlAccountingWorkspaceState(connection).append_subsidy_plan(case_no, 1, 'split', 'test', case_no + ':split')
         connection.commit()
 
     path = f'/api/v1/orders/{case_no}/historical-service-accounting/attribution'
@@ -3019,8 +3033,19 @@ def test_historical_accounting_multi_calendar_rebuilds_unpaid_baseline_before_fu
                 (staff_id, day) for staff_id, days in dates.items() for day in days
             }
     preview = post(client, path + '/preview', body, case_no + ':preview')
-    assert not preview['accounting_pending'], preview
     command = {**body, 'preview_fingerprint': preview['preview_fingerprint'], 'reason': 'Confirmed actual dates'}
+    if prior_history or fixed_scheme:
+        blocker = ('historical_attribution_actual_payout_evidence_missing' if prior_history
+                   else 'historical_attribution_funding_review_required')
+        assert preview['accounting_pending'] == [blocker]
+        applied = post(client, path + '/apply', command, case_no + ':apply')
+        assert applied['accounting_pending'] == [blocker]
+        with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+            cursor.execute("SELECT staff_id,status,amount_due_ntd FROM staff_obligations WHERE case_no=%s", (case_no,))
+            expected = ({'staff_id': original_staff, 'status': 'cancelled', 'amount_due_ntd': 0},) if prior_history else ()
+            assert tuple(cursor.fetchall()) == expected
+        return
+    assert not preview['accounting_pending'], preview
     applied = post(client, path + '/apply', command, case_no + ':apply')
     assert not applied['accounting_pending'], applied
     assert post(client, path + '/apply', command, case_no + ':apply')['replayed'] is True
@@ -3034,6 +3059,18 @@ def test_historical_accounting_multi_calendar_rebuilds_unpaid_baseline_before_fu
         assert {row['staff_id']: row['amount_due_ntd'] for row in rows} == {
             original_staff: 67200, extra_staff[0]: 2400, extra_staff[1]: 2400,
         }
+        if not existing_payable:
+            cursor.execute(
+                "SELECT due_date FROM staff_obligations WHERE case_no=%s AND status='open'", (case_no,),
+            )
+            assert [item['due_date'] for item in cursor.fetchall()] == [date(2026, 12, 15)] * 3
+            assert query_subsidy_payable_handoff(connection, case_no).scheme == 'unknown'
+            cursor.execute(
+                "SELECT o.staff_id,i.funding_kind,i.amount_ntd FROM staff_obligation_installments i "
+                "JOIN staff_obligations o ON o.obligation_identity=i.obligation_identity WHERE o.case_no=%s",
+                (case_no,),
+            )
+            assert not cursor.fetchall()
         statuses = query_case_staff_accounting_availability(connection, case_no)
         for row in statuses:
             assert 'historical_payroll_assignment_source_missing' not in row.pending_reasons, row

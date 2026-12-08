@@ -509,6 +509,8 @@ def test_formal_dates_continue_through_repository_funding_review(monkeypatch, du
                 self._all = ({"id": 3, "name": "月嫂甲"}, {"id": 4, "name": "月嫂乙"})
             elif "FROM payroll_case_accounts" in statement:
                 self._one = {"aggregate_version": 4}
+            elif " AS has_history" in statement:
+                self._one = {"has_history": 0}
             elif " AS entitlement " in statement:
                 self._one = {"entitlement": 300}
             elif "FROM historical_service_day_projections" in statement:
@@ -528,8 +530,12 @@ def test_formal_dates_continue_through_repository_funding_review(monkeypatch, du
         CasePayrollPolicyTerms("policy:1", PayrollPolicyKind.CITIZEN, MoneyNTD(300)))
     monkeypatch.setattr(mysql, "query_staff_funding_portions", lambda *args, **kwargs:
         (SimpleNamespace(settled_ntd=0),))
+    funding_conflict = True
     monkeypatch.setattr(baseline, "_funding_schedule", lambda *args:
-        baseline.HistoricalFundingSchedule(due_date=due_date, pending_reason="historical_payroll_funding_pending"))
+        baseline.HistoricalFundingSchedule(
+            due_date=due_date,
+            pending_reason="historical_payroll_funding_conflict" if funding_conflict else None,
+        ))
     validations = []
     monkeypatch.setattr(repository, "validate_formal_schedule", lambda *args, **kwargs: validations.append(True))
     intent = HistoricalAttributionIntent(facts.case_no, ((3, 3), (4, 2)), "逐人服務紀錄",
@@ -587,6 +593,7 @@ def test_formal_dates_continue_through_repository_funding_review(monkeypatch, du
         workflow.preview_attribution(replace(intent, service_dates_by_staff=None))
 
     if not duplicate_funding:
+        funding_conflict = False
         facts = replace(facts, staff_payment_due_date=due_date)
         resolved = workflow.preview_attribution(intent)
         assert resolved.accounting_pending == ()
