@@ -797,13 +797,18 @@ def test_staff_subsidy_without_suffix_supports_manual_cross_month(connection, tm
 
 
 @pytest.mark.parametrize('cash', [500, 15000])
-def test_staff_subsidy_cross_month_qualification_preserves_manual_amount_choices(connection, tmp_path, cash):
+@pytest.mark.parametrize('confirmed_split', [False, True])
+def test_staff_subsidy_cross_month_qualification_preserves_manual_amount_choices(
+    connection, tmp_path, cash, confirmed_split,
+):
     from functools import partial
     from infrastructure.mysql.subsidy_confirmation_repository import qualify_staff_subsidy_manual_review
     from subsystems.client_finance.virtual_account_resolution import build_client_virtual_account
     from subsystems.finance_import.query import FinanceImportQueryService
 
-    case, name, _ = seed(connection, False, 'split')
+    case, name, identity = seed(connection, False, 'split')
+    if confirmed_split:
+        _save_manual_plan(connection, case, 'split', event_only=True)
     batch = bank_source(connection, tmp_path, case, name, 'split', cash=cash,
         transaction_date=date(2026, 12, 15), memo_override=name + ' HC' + build_client_virtual_account(case)[-6:])
     row, = application(connection).preview_batch(batch, CorrelationId('manual-amount-choices')).rows
@@ -813,7 +818,9 @@ def test_staff_subsidy_cross_month_qualification_preserves_manual_amount_choices
         qualify_staff_subsidy_manual_review=partial(qualify_staff_subsidy_manual_review, connection))
     listed, = query.bank_transactions(bank='taishin', direction='outgoing', status='pending', start=None,
         end=None, search='', limit=1, before_row_id=None, row_id=row_id)['items']
-    assert listed['staff_subsidy_manual_review_allowed']
+    assert listed['staff_subsidy_manual_review_allowed'] is confirmed_split
+    if confirmed_split:
+        assert listed['reconciliation_target']['obligation_identities'] == [identity]
     assert snapshot(connection, case) == before
 
 
