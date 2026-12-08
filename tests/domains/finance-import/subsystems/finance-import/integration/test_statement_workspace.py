@@ -1867,6 +1867,20 @@ def test_finance_case_list_page_filters_before_page_and_preserves_unknown_owner_
     assert incomplete_page.items[1].accounting is not None
 
 
+def test_finance_case_list_anomaly_is_visible_except_for_confirmed_root_close_or_before_deposit():
+    from datetime import date
+    from dataclasses import replace
+
+    from subsystems.finance_import.case_list_query import CaseListFact, CaseListFilter, _is_match
+
+    filters = CaseListFilter('ongoing', 'first', 'future', date(2026, 12, 8))
+    suspect = CaseListFact('CASE-01', True, True, True, None, None, None, accounting_read_failed=True)
+    assert _is_match(suspect, filters)
+    assert not _is_match(replace(suspect, historical_marked=True), filters)
+    assert not _is_match(replace(suspect, deposit_eligible=False), filters)
+    assert not _is_match(replace(suspect, accounting_read_failed=False), filters)
+
+
 def test_finance_case_list_all_reads_formal_facts_without_timeline_or_progress():
     from datetime import date
 

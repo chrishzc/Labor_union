@@ -46,10 +46,12 @@ def _is_match(row: CaseListFact, filters: CaseListFilter) -> bool:
     if filters.sub_tab == "ongoing":
         if row.historical_marked:
             return False
-        if completed or not row.timeline_known or not row.deposit_eligible:
+        if not row.timeline_known or not row.deposit_eligible:
             return False
         if row.accounting_read_failed:
             return True
+        if completed:
+            return False
 
     if filters.stage is not None and row.stage != filters.stage:
         return False
@@ -202,7 +204,8 @@ def query_finance_case_list_page(
             snapshot = source.accounting if source is not None else None
             progress = snapshot.collection_progress if snapshot is not None else None
             failed = membership_needs_accounting and entered is True and (
-                source is None or source.accounting_read_failed or progress is None
+                source is None or source.accounting_read_failed
+                or (progress is None and not source.accounting.ongoing_completed)
             )
             unknown_timeline += entered is None
             stage = progress.stage if progress is not None else None
