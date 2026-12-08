@@ -45,6 +45,24 @@ def synchronize_client_charges(cursor, case_no, *, actor, key, correlation_id, s
     return candidate.resulting_account_version
 
 
+def synchronize_terminal_subsidy_return(
+    cursor: DictCursor,
+    case_no: str,
+    *,
+    actor: ActorContext,
+    key: IdempotencyKey,
+    correlation_id: CorrelationId,
+    source_family: str,
+    source_id: int | str,
+    advance_version: bool = True,
+) -> None:
+    """Keep the released subsidy-policy migration limited to refunds."""
+    synchronize_terminal_subsidy_outcomes(
+        cursor, case_no, actor=actor, key=key, correlation_id=correlation_id,
+        source_family=source_family, source_id=source_id, advance_version=advance_version, allow_split=False,
+    )
+
+
 def synchronize_terminal_subsidy_outcomes(
     cursor: DictCursor,
     case_no: str,
@@ -55,6 +73,7 @@ def synchronize_terminal_subsidy_outcomes(
     source_family: str,
     source_id: int | str,
     advance_version: bool = True,
+    allow_split: bool = True,
 ) -> None:
     order = select_order(cursor, case_no, lock=True)
     if str(order['status']) not in (
@@ -74,7 +93,7 @@ def synchronize_terminal_subsidy_outcomes(
 
     current = MySqlAccountingWorkspaceState(cursor.connection).subsidy_plan(case_no, for_update=True)
     scheme = current.selected_scheme
-    if scheme not in ('advance', 'split'):
+    if scheme != 'advance' and not (allow_split and scheme == 'split'):
         return
     preview = preview_manual_subsidy_plan(
         cursor.connection, case_no, scheme, current.version, for_update=True, require_effective_scheme=True,

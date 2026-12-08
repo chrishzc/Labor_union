@@ -228,9 +228,14 @@ it.each([
  {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:null, button:'確認補建分期'},
  {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:0, button:'確認補建分期'},
  {scheme:'direct', evidenceChanged:true, subsidyInstallmentNtd:12000, button:'重新確認方案'},
+ {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:6000, button:'確認補建分期'},
  {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:12000, button:'儲存方案'},
-] as const)('同方案確認依帳務狀態放行 $scheme $button $subsidyInstallmentNtd',async({scheme,evidenceChanged,subsidyInstallmentNtd,button})=>{
- const missingInstallments = !subsidyInstallmentNtd;
+ {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:12000, clientOnlyStaff:true, button:'儲存方案'},
+ {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:null, caseSubsidy:0, button:'儲存方案'},
+] as const)('同方案確認依帳務狀態放行 %o',async(scenario)=>{
+ const {scheme,evidenceChanged,subsidyInstallmentNtd,button} = scenario;
+ const caseSubsidy = scenario.caseSubsidy ?? 12000;
+ const missingInstallments = caseSubsidy > (subsidyInstallmentNtd ?? 0);
  const base = facts();
  const original = {case_no:caseNo,version:1,events:[{version:1,scheme,actor:'甲',created_at:'2026-12-03T00:00:00Z'}]};
  const saved = {...original,version:2};
@@ -241,9 +246,14 @@ it.each([
   scheme_conflict:evidenceChanged,
   scheme_pending_reason:evidenceChanged ? 'subsidy_confirmation_evidence_changed' : null,
   subsidy_plan:original,
+  subsidy_ntd:caseSubsidy,
   staff_items:[{...base.staff_items[0],funding_portions:subsidyInstallmentNtd === null ? [] : [
    {funding_kind:'subsidy',amount_ntd:subsidyInstallmentNtd,due_date:null,settled_ntd:0,remaining_ntd:subsidyInstallmentNtd},
-  ]}],
+  ]}, ...('clientOnlyStaff' in scenario ? [{
+   ...base.staff_items[0],identity:'staff:client-only',funding_portions:[
+    {funding_kind:'client' as const,amount_ntd:5000,due_date:null,settled_ntd:0,remaining_ntd:5000},
+   ],
+  }] : [])],
  });
  const order = await ordersQueryClient.getOrderDetail(caseNo);
  vi.mocked(ordersQueryClient.getOrderDetail).mockResolvedValue({...order,order_status:'訂單完成'});

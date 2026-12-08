@@ -47,7 +47,7 @@ Query 依注入的台北業務日期排除未來排班，人員核對當日是�
 - outbound: `scheduling/scheduling` — 取消有效 generation 與 assignment 重建。
 - outbound: `client-finance/client-finance` — 取消退款／義務 impact。
 - outbound: `payroll/payroll` — 服務人員薪資 impact。
-- outbound: `government-subsidy/government-subsidy` — 取消的 Finance 委派不做中途補助同步；Orders 保存終止狀態後，才在原 outer UoW 委派 `government_period_difference_repository.synchronize_government_case_amount`。成立後未服務使用正式零量，缺少結束日期仍可更正既有凍結金額；保留人工核定金額及整期銀行快照，只追加原 owner 差額，不列入政府核銷報表。補助退還沿 `automatic_client_accounting.synchronize_terminal_subsidy_return` 與既有方案 Preview 判定。
+- outbound: `government-subsidy/government-subsidy` — 取消的 Finance 委派不做中途補助同步；Orders 保存終止狀態後，才在原 outer UoW 委派 `government_period_difference_repository.synchronize_government_case_amount`。成立後未服務使用正式零量，缺少結束日期仍可更正既有凍結金額；保留人工核定金額及整期銀行快照，只追加原 owner 差額，不列入政府核銷報表。補助退還沿 `automatic_client_accounting.synchronize_terminal_subsidy_outcomes` 與既有方案 Preview 判定。
 
 ## Contracts
 - `.arch-map/requirements/01_Orders_Domain.md` — §3.5 cancellation 與 Preview／Apply typed errors。

@@ -1137,7 +1137,10 @@ def test_terminal_split_sync_requires_current_scheme_and_unclosed_case(connectio
         MySqlAccountingWorkspaceState,
         build_accounting_workspace,
     )
-    from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_outcomes
+    from infrastructure.mysql.automatic_client_accounting import (
+        synchronize_terminal_subsidy_outcomes,
+        synchronize_terminal_subsidy_return,
+    )
 
     case, _, identity = seed(connection, protection == 'root_marker', 'split', paid=False)
     state = MySqlAccountingWorkspaceState(connection)
@@ -1156,6 +1159,14 @@ def test_terminal_split_sync_requires_current_scheme_and_unclosed_case(connectio
         assert workspace.query(case).historical_marker is not None
 
     with connection.cursor() as cursor:
+        if protection == 'none':
+            synchronize_terminal_subsidy_return(
+                cursor, case, actor=ActorContext('synthetic'), key=IdempotencyKey(f'migration:{case}'),
+                correlation_id=CorrelationId(f'migration:{case}'), source_family='migration', source_id=case,
+            )
+            cursor.execute("SELECT funding_kind FROM staff_obligation_installments WHERE obligation_identity=%s",
+                           (identity,))
+            assert not cursor.fetchall()
         synchronize_terminal_subsidy_outcomes(
             cursor, case, actor=ActorContext('synthetic'), key=IdempotencyKey(f'sync:{case}'),
             correlation_id=CorrelationId(f'sync:{case}'), source_family='service-completion', source_id=1,
