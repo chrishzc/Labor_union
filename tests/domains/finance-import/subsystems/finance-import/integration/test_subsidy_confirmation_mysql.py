@@ -2303,8 +2303,8 @@ def test_unset_scheme_never_auto_selects_or_creates_obligations_despite_complete
 
 
 @pytest.mark.parametrize(("selected_scheme", "full_subsidy"), [
-    (None, False), ("split", False), ("split", True),
-], ids=["no-scheme", "unsplit-scheme-one", "full-subsidy-blocked"])
+    (None, False), ("split", False), ("split", True), ("split", None),
+], ids=["no-scheme", "unsplit-scheme-one", "full-subsidy-blocked", "unknown-eligibility-blocked"])
 def test_sinopac_underpayment_preserves_unsplit_payable(connection, selected_scheme, full_subsidy):
     import hashlib
     import json
@@ -2316,7 +2316,7 @@ def test_sinopac_underpayment_preserves_unsplit_payable(connection, selected_sch
         StaffPayoutApplyRequest, StaffPayoutReconciliationError, StaffPayoutSelection,
     )
 
-    case, name, identity = seed(connection, True, "split", paid=False, total=26000)
+    case, name, identity = seed(connection, full_subsidy is not None, "split", paid=False, total=26000)
     if selected_scheme:
         _save_manual_plan(connection, case, selected_scheme, event_only=True)
     with connection.cursor() as q:
@@ -2357,7 +2357,7 @@ def test_sinopac_underpayment_preserves_unsplit_payable(connection, selected_sch
             app.preview(StaffPayoutSelection(StaffPayoutEventType.PAYOUT, (bank_id,), (identity,)), correlation)
     selection = StaffPayoutSelection(StaffPayoutEventType.PAYOUT, (bank_id,), (identity,),
         difference_mode=StaffPayoutDifferenceMode.UNDERPAYMENT)
-    if full_subsidy:
+    if full_subsidy is not False:
         with pytest.raises(StaffPayoutReconciliationError, match="staff_installment_funding_unconfirmed"):
             app.preview(selection, correlation)
         with connection.cursor() as q:
