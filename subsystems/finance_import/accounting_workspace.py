@@ -362,9 +362,14 @@ class AccountingWorkspace:
             self.state.rollback()
             raise
 
-    def mark_historical(self, case_no: str, reason: str, versions: dict[str, str], key: str, actor: str):
-        if not reason.strip() or not key.strip():
-            raise ValueError("historical_accounting_reason_required")
+    def mark_historical(
+        self, case_no: str, reason: str, versions: dict[str, str], key: str, actor: str, *,
+        allow_existing_bank_evidence: bool = False,
+    ):
+        if not key.strip():
+            raise ValueError("historical_accounting_idempotency_key_required")
+        if not reason.strip():
+            reason = "歷史帳務證據不全，Root 確認結案"
         self.state.begin()
         try:
             previous = self.state.marker_command(key)
@@ -377,7 +382,9 @@ class AccountingWorkspace:
             terms = self.payment_terms(case_no) if self.payment_terms is not None else ClientCasePaymentTerms()
             if not terms.historical_stages:
                 raise ValueError("historical_accounting_historical_case_required")
-            if current.transactions or (self.bank is not None and self.bank(case_no)):
+            if not allow_existing_bank_evidence and (
+                current.transactions or (self.bank is not None and self.bank(case_no))
+            ):
                 raise AccountingConflict("historical_accounting_has_bank_transactions")
             if self.state.marker(case_no):
                 if self.state.marker_command(key) == (case_no, reason, actor, versions):
