@@ -93,14 +93,9 @@ export function BankTransactionReviewActions({ row, offerPairing, disabled, onBu
   )) return null;
 
   const purposeReview = !isSubsidyReturn && row.disposition !== 'blocked' ? row.purpose_review : null;
-  const candidateSource = reviewPurpose ? purposeReview?.candidates ?? [] : offerPairing && !isSubsidyReturn
+  const candidates = reviewPurpose ? purposeReview?.candidates ?? [] : offerPairing && !isSubsidyReturn
     ? row.pairing_candidates ?? []
     : [];
-  const candidates = candidateSource.filter(candidate =>
-    candidate.purpose !== 'staff_salary'
-    || candidate.outstanding_amount?.status !== 'known'
-    || BigInt(candidate.outstanding_amount.amount_ntd) !== 0n,
-  );
   const run = async (action: () => Promise<number>, onDone: () => void, failure: string) => {
     if (disabled || active.current) return;
     active.current = true;

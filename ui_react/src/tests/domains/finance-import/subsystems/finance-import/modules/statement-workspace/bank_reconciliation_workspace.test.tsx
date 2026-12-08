@@ -415,6 +415,7 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
       await drawer.findByRole('region', { name: '銀行原始交易事實' });
       await waitFor(() => expect(drawer.queryByText(/正在查詢原流水及最新核對款項/)).not.toBeInTheDocument());
       expect(drawer.queryByRole('heading', { name: '未能核對原因' })).not.toBeInTheDocument();
+      expect(drawer.getByText('本案缺少可核對的正式零服務終止紀錄，無法核銷原入款。')).toBeVisible();
       expect(drawer.queryByText('候選案件')).not.toBeInTheDocument();
       expect(drawer.queryByRole('button', { name: '預覽核銷' })).not.toBeInTheDocument();
     } finally {
@@ -1297,9 +1298,9 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     };
     const source = {
       ...bankRow,
+      reconciliation_unavailable_reason: 'case_unconfirmed',
       pairing_candidates: [
         { ...candidate, outstanding_amount: { status: 'known', amount_ntd: 8000 }, estimated_subsidy_payment_date: '2026-10-15', estimated_self_funded_staff_due_date: '2026-09-15' },
-        { ...candidate, case_no: 'A15000003', outstanding_amount: { status: 'known', amount_ntd: 0 }, estimated_subsidy_payment_date: null, estimated_self_funded_staff_due_date: '2026-08-15' },
         { ...candidate, case_no: '115000004', outstanding_amount: { status: 'not_established' }, estimated_subsidy_payment_date: null, estimated_self_funded_staff_due_date: null },
         { ...candidate, case_no: '115000005', outstanding_amount: { status: 'unknown' } },
         { ...candidate, case_no: '115000006', outstanding_amount: { status: 'known', amount_ntd: 11000 } },
@@ -1327,11 +1328,12 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
       render(<FinancePage />);
       fireEvent.click(await screen.findByRole('button', { name: `核對交易 ${source.reference}` }));
       const group = within(await screen.findByRole('group', { name: '候選案件' }));
+      expect(within(screen.getByRole('dialog', { name: '核對交易' }))
+        .queryByText('尚未確認唯一案件。')).not.toBeInTheDocument();
       const selected = group.getByRole('radio', { name: /115000002.*付月嫂/ });
       const closeMatch = group.getByRole('row', { name: /115000002/ });
       expect(group.getAllByRole('row')[1]).toBe(closeMatch);
       expect(closeMatch).toHaveTextContent(/8,000.*相差 100 元內.*2026-09-15.*2026-10-15/);
-      expect(group.queryByRole('row', { name: /A15000003/ })).not.toBeInTheDocument();
       expect(group.getByRole('row', { name: /115000004/ })).toHaveTextContent('尚未建帳');
       expect(group.getByRole('row', { name: /115000005/ })).toHaveTextContent('金額待確認');
       expect(group.getByRole('row', { name: /115000006/ })).toHaveTextContent('11,000');
@@ -1340,7 +1342,6 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
       const confirm = group.getByRole('button', { name: '確認配對' });
       expect(confirm).toBeDisabled();
       fireEvent.click(group.getByRole('checkbox', { name: '隱藏 NT$ 0' }));
-      expect(group.queryByRole('row', { name: /A15000003/ })).not.toBeInTheDocument();
       expect(group.getByRole('row', { name: /115000005/ })).toBeVisible();
       expect(confirm).toBeDisabled();
       expect(post).not.toHaveBeenCalled();
@@ -1416,7 +1417,7 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     [undefined, ['115000001'], '對應款項待確認'],
     ['case_unconfirmed', [], '尚未確認唯一案件。'],
     ['staff_unconfirmed', ['115000001'], '案件已定位，尚未確認這筆出款的月嫂。'],
-  ] as const)('shows original facts without a duplicated reason panel for an unresolved transaction (%s)', async (reason, cases, text) => {
+  ] as const)('shows a single actionable reason beside the original facts when no pairing is available (%s)', async (reason, cases, text) => {
     window.location.hash = '#finance?tab=bank';
     const row: FinanceBankTransaction = { ...sinopac, cases: [...cases], reconciliation_target: null,
       reconciliation_unavailable_reason: reason };
@@ -1427,7 +1428,8 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
       const drawer = within(screen.getByRole('dialog', { name: '核對交易' }));
       expect(await drawer.findByRole('region', { name: '銀行原始交易事實' })).toHaveTextContent('15,000');
       await waitFor(() => expect(drawer.queryByText(/正在查詢原流水及最新核對款項/)).not.toBeInTheDocument());
-      expect(drawer.queryByText(text)).not.toBeInTheDocument();
+      expect(drawer.queryAllByText(text)).toHaveLength(reason === undefined ? 0 : 1);
+      expect(drawer.queryByRole('heading', { name: '未能核對原因' })).not.toBeInTheDocument();
       expect(drawer.queryByRole('button', { name: /確認核銷|選擇案件/ })).not.toBeInTheDocument();
     } finally { window.location.hash = ''; }
   });

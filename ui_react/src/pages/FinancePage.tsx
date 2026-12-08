@@ -708,6 +708,11 @@ export const FinancePage: React.FC = () => {
               <button type="button" className="finance-btn-secondary" disabled={bankDrawerBusy}
                 onClick={() => { clearScopedBankPreview(); setBankReviewManual(true); }}>單筆人工核對</button>
             )}
+            {!scopedBatchPosted && reviewedRow?.status === 'pending' && reviewRoute?.kind === 'unavailable'
+              && reviewedRow.reconciliation_unavailable_reason
+              && (reviewedRow.disposition === 'blocked' || isBlockedTerminalReceipt(reviewedRow)
+                || (!reviewedRow.pairing_candidates?.length && !reviewedRow.purpose_review?.candidates.length))
+              && <p role="status">{bankReconciliationUnavailableReason(reviewedRow)}</p>}
             {!scopedBatchPosted && reviewedRow?.status === 'pending' && <BankTransactionReviewActions key={`bank-row-actions:${reviewedRow.row_identity}`} row={reviewedRow}
               offerPairing={reviewRoute?.kind !== 'case' && reviewRoute?.kind !== 'service-end'
                 && reviewedRow.disposition !== 'blocked' && !isBlockedTerminalReceipt(reviewedRow)}
