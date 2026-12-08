@@ -455,7 +455,8 @@ class MySqlStaffPayoutRepository:
     ):
         if selection.event_type is StaffPayoutEventType.PAYOUT:
             if selection.confirm_subsidy_scheme is not None and any(
-                row.get("format_id") != "sinopac" or row.get("direction") != "outgoing" for row in bank_rows
+                row.get("format_id") not in _SINOPAC_PAYOUT_FORMATS or row.get("direction") != "outgoing"
+                for row in bank_rows
             ):
                 raise ValueError("staff_payout_subsidy_scheme_bank_source_unconfirmed")
             if any(row.get("funding_not_held") == 0 for row in obligation_rows):
