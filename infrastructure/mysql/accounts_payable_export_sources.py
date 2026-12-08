@@ -14,6 +14,7 @@ from domains.staff_payables.reconciliation import StaffPayableStatus
 from domains.staff_payables.subsidy_handoff import subsidy_refund_amount_reason
 from shared_kernel.money import MoneyNTD
 from subsystems.staff_payables.accounts_payable_export import CaseStaffPayableAuditItem, ClientRefundExportFact, StaffPayableExportFact
+from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from infrastructure.mysql.order_terms_read_model import select_current_assignments, select_scheduling_aggregate
 from infrastructure.mysql.payroll_installments import installment_export_sql
 from infrastructure.mysql.payroll_amount_correction_repository import historical_payable_case_has_payment_history
@@ -486,7 +487,7 @@ WHERE obligations.due_date = %s
   AND COALESCE(projection.status, 'payable') IN ('payable', 'partially_paid')
   AND COALESCE(projection.balance_ntd, obligations.amount_due_ntd) > 0
   AND historical_confirmation.obligation_identity IS NULL
-  AND NOT EXISTS (SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no = obligations.case_no)
+  AND {root_obligation_is_open_sql("obligations.case_no", "obligations.obligation_identity", include_legacy=True)}
 GROUP BY obligations.obligation_identity,
          obligations.case_no,
          obligations.staff_id,
@@ -562,7 +563,7 @@ WHERE orders.case_no = %s
 """
 
 
-_CLIENT_REFUNDS_SQL = """
+_CLIENT_REFUNDS_SQL = f"""
 SELECT obligations.obligation_identity,
        obligations.case_no,
        obligations.obligation_type,
@@ -599,7 +600,7 @@ WHERE obligations.due_date <= %s
   AND obligations.obligation_type IN ('refund', 'subsidy_return')
   AND obligations.status = 'open'
   AND obligations.amount_due_ntd > 0
-  AND NOT EXISTS (SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no = obligations.case_no)
+  AND {root_obligation_is_open_sql("obligations.case_no", "obligations.obligation_identity", include_legacy=True)}
 GROUP BY obligations.obligation_identity,
          obligations.case_no,
          obligations.obligation_type,

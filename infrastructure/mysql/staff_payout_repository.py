@@ -31,6 +31,7 @@ from domains.staff_payables.reconciliation import (
     StaffPayoutReopenFact,
     StaffPrimaryBankAccount,
 )
+from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from infrastructure.mysql.staff_payable_correction_sql import (
     effective_staff_obligation_amount, selectable_staff_obligation, staff_obligation_funding_not_held,
@@ -454,6 +455,8 @@ class MySqlStaffPayoutRepository:
         lock,
     ):
         if selection.event_type is StaffPayoutEventType.PAYOUT:
+            if any(row.get("root_obligation_open") == 0 for row in obligation_rows):
+                raise ValueError("staff_obligation_root_settled")
             if selection.confirm_subsidy_scheme is not None and any(
                 row.get("format_id") not in _SINOPAC_PAYOUT_FORMATS or row.get("direction") != "outgoing"
                 for row in bank_rows
@@ -860,6 +863,7 @@ def _load_obligation_rows(cursor, identities, *, lock, nowait=False):
     cursor.execute(
         "SELECT obligations.obligation_identity,obligations.staff_id,obligations.case_no,obligations.due_date,"
         + staff_obligation_funding_not_held() + " AS funding_not_held,"
+        f"{root_obligation_is_open_sql('obligations.case_no', 'obligations.obligation_identity')} AS root_obligation_open,"
         f"COALESCE(({current_plan}),'')='split' AS requires_funding_split,"
         f"({current_plan}) AS subsidy_plan_scheme,"
         + effective_staff_obligation_amount() + " AS amount_due_ntd,EXISTS(SELECT 1 FROM staff_obligation_installments i WHERE i.obligation_identity=obligations.obligation_identity) AS has_installments "

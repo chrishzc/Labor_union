@@ -29,6 +29,7 @@ from domains.finance_import.transaction_classifier import (
 )
 from subsystems.client_finance.virtual_account_resolution import resolve_client_virtual_account_suffix
 from subsystems.finance_import.identity_maps import load_client_name_identities, resolve_client_memo_case
+from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.money import MoneyNTD
@@ -570,6 +571,7 @@ def _load_refund_obligation_rows(cursor, selection, lock, read_account=False):
         "AND obligation.case_no=%s AND obligation.direction='payable_to_client' AND obligation.status='open' "
         "AND obligation.amount_due_ntd>0 "
         f"AND obligation.obligation_type IN ({_placeholders(obligation_types)}) "
+        f"AND {root_obligation_is_open_sql('obligation.case_no', 'obligation.obligation_identity')} "
         f"ORDER BY obligation.obligation_identity{suffix}",
         (*selection.obligation_identities, selection.case_no, *obligation_types),
     )

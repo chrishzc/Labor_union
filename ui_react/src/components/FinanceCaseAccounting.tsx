@@ -763,7 +763,8 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
 
  const refundItems = data?.client_items.filter(row => row.direction === 'payable').map(row => {
   const remaining = row.remaining_ntd == null ? null : BigInt(row.remaining_ntd);
-  return {row, remaining, isSettled: row.settled ?? (remaining === 0n)};
+  const rootSettled = row.root_settled_ntd != null && BigInt(row.root_settled_ntd) > 0n && remaining === 0n;
+  return {row, remaining, isSettled: rootSettled || (row.settled ?? (remaining === 0n)), rootSettled};
  }) ?? [];
  const generalRefundItems = refundItems.filter(({row}) => row.obligation_type !== 'subsidy_return');
  const subsidyRefundItems = refundItems.filter(({row}) => row.obligation_type === 'subsidy_return');
@@ -802,7 +803,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  const refundName=state.registry?.beclass?.values?.name??state.registry?.client?.values?.name??data?.client_name??'';
  const contactPhone=state.registry?.beclass?.values?.phone??state.registry?.client?.values?.phone??null;
  const multiBirthCount=state.registry?.beclass?.status==='ready'?state.registry.beclass.values?.multi_birth_count:null;
- const renderRefundRows = (items: typeof refundItems) => items.map(({row, remaining, isSettled}) => {
+ const renderRefundRows = (items: typeof refundItems) => items.map(({row, remaining, isSettled, rootSettled}) => {
             const isSubsidyReturn = row.obligation_type === 'subsidy_return';
             const itemTransactions = (data?.transactions ?? []).filter(transaction => transaction.item_identity === row.identity);
             const isOriginalSubsidyRefund = isSubsidyReturn && (directArrangement || selected === 'split');
@@ -820,7 +821,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
                 <td>
                   <span>已退 {money(row.actual_ntd)}</span>
                   {isSettled ? (
-                    <small className="finance-paid">已結清</small>
+                    <small className="finance-paid">{rootSettled ? 'Root 已結清（非銀行核銷）' : '已結清'}</small>
                   ) : (
                     <small>{remaining === null ? '待退 NT$ 0（餘額缺失）' : `待退 ${money(remaining)}`}</small>
                   )}
@@ -884,18 +885,19 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
    {(!bankReconciliation||showFullCase)&&<button type="button" className="finance-btn-secondary" aria-expanded={showSupplement} onClick={()=>setShowSupplement(open=>!open)}>{showSupplement?'收合補登':'手動補登款項'}</button>}
  </div>}
  {data&&!isSubsidyRefundReview&&displayedMarker?<section className="finance-case-block" aria-label="歷史結案狀態">
-  <p role="status">已由 {displayedMarker.actor} 於 {displayedMarker.created_at} 標記為歷史結案{displayedMarker.reason?<>，原因：{displayedMarker.reason}</>:null}</p>
+  <p role="status">已由 {displayedMarker.actor} 於 {displayedMarker.created_at} 標記為{data.historical_stages?'歷史結案':'帳務結案'}{displayedMarker.reason?<>，原因：{displayedMarker.reason}</>:null}</p>
  </section>:null}
- {data&&!isSubsidyRefundReview&&!displayedMarker&&isRoot&&data.historical_stages&&<section className="finance-case-block" aria-label="歷史結案操作">
+ {data&&!isSubsidyRefundReview&&!displayedMarker&&isRoot&&(data.accounting_close_eligible??data.historical_stages)&&<section className="finance-case-block" aria-label="歷史結案操作">
   {!markerConfirmOpen?<button type="button" className="finance-btn-secondary" onClick={()=>{
    setMarkerReason('');setMarkerConfirmed(false);setMarkerError('');setMarkerConfirmOpen(true);
-  }}>標記歷史結案（Root）</button>:<>
-   {hasExistingBankEvidence&&<p>本案已有既有的交易／銀行紀錄；確認結案會保留原紀錄不刪除，僅將案件移出進行中案件、帳務統計與應付匯出清冊。</p>}
+  }}>{data.historical_stages?'標記歷史結案（Root）':'標記帳務結案（Root）'}</button>:<>
+   <p>Root 將逐筆結清未清金額。原實收、實付與銀行紀錄保留，不會退款、出款或補造銀行核銷。</p>
+   {hasExistingBankEvidence&&<p>本案已有既有的交易／銀行紀錄，請確認後再結案。</p>}
    <label>結案原因（選填）<input maxLength={500} value={markerReason} onChange={event=>{
     setMarkerReason(event.target.value);setMarkerConfirmed(false);
    }}/></label>
    <label><input type="checkbox" checked={markerConfirmed} onChange={event=>setMarkerConfirmed(event.target.checked)}/>
-    {hasExistingBankEvidence?'我確認保留原交易與銀行紀錄並標記結案':'確認查無銷帳證據，將移出進行中案件與帳務統計'}
+    {hasExistingBankEvidence?'我確認保留原交易與銀行紀錄並標記結案':data.historical_stages?'確認查無銷帳證據，將移出進行中案件與帳務統計':'我確認標記本案帳務結案'}
    </label>
    {markerError&&<p role="alert">{markerError}</p>}
    <button type="button" className="finance-btn-secondary" disabled={!markerConfirmed||markerBusy} onClick={async()=>{
@@ -1092,7 +1094,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  return <tr key={item?.identity??stage} data-payment-stage={stage??undefined} data-payment-identity={item?.identity} className={stage!==null&&data.collection_progress?.stage===stage?'is-current':''}>
   <td><strong>{name}</strong>{stage==='deposit'&&<small>含樓層／其他費用</small>}{data.historical_stages&&item&&stage===null&&<small>期別待確認</small>}</td>
   <td>{item?.due_date??(!data.historical_stages&&expected===0?'不需繳納':item?'日期待確認':'尚未建帳')}{remaining!=null&&remaining>0&&item?.due_date&&<small>{item.due_date>today?'未到期':item.due_date===today?'今日到期':'逾期'}</small>}</td>
-  <td>{money(expected)}</td><td>{exemptZero?<span>免繳</span>:<><span>已收 {money(actual)}</span>{remaining===0?<small className="finance-paid">{expected===0?'免繳':item?.payment_evidence?'依歷史證據結清':item?.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0?'已結清':'已繳齊'}</small>:<small>待收 {money(remaining)}</small>}{item?.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0&&<small>補助抵充 {money(item.subsidy_covered_ntd)}</small>}{item?.noncash_ntd!=null&&item.noncash_ntd>0&&<small>非現金結清 {money(item.noncash_ntd)}</small>}</>}</td>
+  <td>{money(expected)}</td><td>{exemptZero?<span>免繳</span>:<><span>已收 {money(actual)}</span>{remaining===0?<small className="finance-paid">{expected===0?'免繳':(item?.root_settled_ntd??0)>0?'Root 已結清':item?.payment_evidence?'依歷史證據結清':item?.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0?'已結清':'已繳齊'}</small>:<small>待收 {money(remaining)}</small>}{item?.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0&&<small>補助抵充 {money(item.subsidy_covered_ntd)}</small>}{item?.noncash_ntd!=null&&item.noncash_ntd>0&&<small>非現金結清 {money(item.noncash_ntd)}</small>}</>}</td>
   <td>{receipts.length?<>{receipts.map(row=><p key={row.identity}><span>{row.occurred_on} · {receiptSource(row.bank)}</span> · {row.kind==='reversal'||row.amount_ntd<0?'沖正':'入帳'} · {money(row.amount_ntd)}</p>)}</>:<span>{item?.payment_evidence==='historical_paid'?'歷史已付證據，非銀行入帳':item?.payment_evidence==='historical_settled'?'歷史結清證據，非銀行入帳':expected===0?'免繳':item||exempt?'尚無已核銷入帳':'尚未建帳'}</span>}{item?.payment_date&&<small>歷史付款證據日期 {item.payment_date}</small>}</td>
  </tr>;
  })}</tbody></table></div>}
@@ -1173,7 +1175,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
     <div className="finance-staff-summary-card">
       <small>尚待出款</small>
       <strong className={staffItems.length > 0 && staffRemainingTotal === 0 ? 'finance-paid' : ''}>
-        {staffItems.length === 0 ? money(staffEstimate) : staffRemainingTotal === 0 ? (staffPaidTotal > 0 ? '已付齊' : '已結清') : money(staffRemainingTotal)}
+        {staffItems.length === 0 ? money(staffEstimate) : staffRemainingTotal === 0 ? (staffItems.some(item => (item.root_settled_ntd ?? 0) > 0) ? 'Root 已結清' : staffPaidTotal > 0 ? '已付齊' : '已結清') : money(staffRemainingTotal)}
       </strong>
     </div>
   </div>
@@ -1269,6 +1271,8 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
                 <td>
                   {isFeeSettled ? (
                     <span className="finance-tag-imported" title="跨行轉帳 100 元以內手續費由收款方負擔並結清">手續費內扣結清</span>
+                  ) : isSettled && (item.root_settled_ntd ?? 0) > 0 ? (
+                    <span className="finance-paid">Root 已結清（非銀行核銷）</span>
                   ) : isSettled ? (
                     <span className="finance-paid">{item.has_payment && item.actual_ntd > 0 ? '出款已結清' : '應付已結清'}</span>
                   ) : item.has_payment ? (

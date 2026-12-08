@@ -738,7 +738,7 @@ def test_historical_marker_rejects_non_historical_and_bank_backed_cases():
         def mark(self, *_args): raise AssertionError("must not mark")
     non_historical = AccountingWorkspace(State(), lambda *_a, **_k: ((item,), ()), lambda *_a, **_k: ((), ()),
                                          payment_terms=lambda _case: ClientCasePaymentTerms(historical_stages=False))
-    with pytest.raises(ValueError, match="historical_accounting_historical_case_required"):
+    with pytest.raises(ValueError, match="historical_accounting_ineligible_order_status"):
         non_historical.mark_historical(
             "H1", "原因", {"old": "v1"}, "k1", "actor", allow_existing_bank_evidence=True,
         )

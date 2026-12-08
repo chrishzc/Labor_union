@@ -23,7 +23,7 @@ export type SubsidyPlanCommand={scheme:'split'|'advance'|'direct';expected_versi
 const subsidyPlanPreviewSchema=z.strictObject({case_no:z.string(),scheme:z.enum(['split','advance','direct']),plan_version:z.number().int().nonnegative(),subsidy_ntd:exactNtd.nullable(),total_ntd:exactNtd.nullable(),confirmation_only:z.boolean(),payables:z.array(z.strictObject({identity:z.string(),recipient:z.string(),amount_ntd:exactNtd,due_date:z.string().nullable()})),blocker:z.string().nullable(),preview_fingerprint:z.string().regex(/^[0-9a-f]{64}$/),manual_adjustment_reminder:z.string().nullable().optional()});
 export type SubsidyPlanPreview=z.infer<typeof subsidyPlanPreviewSchema>;
 function verifyPlan(plan:CaseSubsidyPlan,caseNo:string){if(plan.case_no!==caseNo||plan.version!==plan.events.length||plan.events.some((row,index)=>row.version!==index+1))throw new ApiDecodeError('人工方案來源或版本不一致。');return plan;}
-const item = z.strictObject({ funding_portions: z.array(StaffFundingPortionSchema).optional(), identity: z.string(), direction: z.enum(['receivable', 'payable']), label: z.string(), party: z.string(), expected_ntd: money, actual_ntd: money, has_payment: z.boolean(), version: z.string(), due_date: z.string().nullable(), summary_included: z.boolean().optional(), unallocated_surplus_ntd: money.optional(), remaining_ntd: money.nullable().optional(), noncash_ntd: money.optional(), settled: z.boolean().optional(), recognized_ntd: money.optional(), payment_stage: z.enum(['deposit','first','second']).nullable().optional() });
+const item = z.strictObject({ funding_portions: z.array(StaffFundingPortionSchema).optional(), identity: z.string(), direction: z.enum(['receivable', 'payable']), label: z.string(), party: z.string(), expected_ntd: money, actual_ntd: money, has_payment: z.boolean(), version: z.string(), due_date: z.string().nullable(), summary_included: z.boolean().optional(), unallocated_surplus_ntd: money.optional(), remaining_ntd: money.nullable().optional(), noncash_ntd: money.optional(), root_settled_ntd: money.optional(), settled: z.boolean().optional(), recognized_ntd: money.optional(), payment_stage: z.enum(['deposit','first','second']).nullable().optional() });
 const warning = z.strictObject({ item_identity: z.string(), kind: z.enum(['over_received', 'over_paid', 'under_paid']), expected_ntd: money, actual_ntd: money, difference_ntd: money, source_version: z.string(), dismissed: z.boolean(), dismissed_by: z.string().nullable(), dismissed_at: z.string().nullable() });
 const bankMemoSchema=z.strictObject({identity:z.string(),occurred_on:z.string().nullable(),memo:z.string()});
 export type CaseBankMemo=z.infer<typeof bankMemoSchema>;
@@ -35,6 +35,7 @@ const caseDetail = detail.extend({
   zero_stages: z.array(z.enum(["deposit", "first", "second"])).optional(),
   full_subsidy: z.boolean().optional(),
   historical_stages: z.boolean().optional(),
+  accounting_close_eligible: z.boolean().optional(),
   full_subsidy_eligibility: z.boolean().nullable().optional(),
   accounting_pending_reasons: z.array(z.string()).optional(),
   stale_payment_evidence_identities: z.array(z.string()).optional(),
@@ -63,7 +64,7 @@ const caseDetail = detail.extend({
     payment_evidence: z.enum(['historical_paid', 'historical_settled']).nullable().optional(),
     payment_date: z.string().nullable().optional(),
     expected_ntd: exactNtd, actual_ntd: exactNtd, remaining_ntd: exactNtd.nullable().optional(),
-    noncash_ntd: exactNtd.optional(), recognized_ntd: exactNtd.optional(), unallocated_surplus_ntd: exactNtd.optional(),
+    noncash_ntd: exactNtd.optional(), root_settled_ntd: exactNtd.optional(), recognized_ntd: exactNtd.optional(), unallocated_surplus_ntd: exactNtd.optional(),
   })),
   cancellation_settlement: z.strictObject({
     processed_on: z.string(), service_due_ntd: exactNtd, fee_ntd: exactNtd, net_received_ntd: exactNtd,

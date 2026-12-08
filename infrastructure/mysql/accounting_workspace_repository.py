@@ -6,6 +6,7 @@ from hashlib import sha256
 from typing import Any
 from pymysql.err import IntegrityError
 from domains.finance_import.statement_archive import ArrangementEvent, CaseArrangement, SubsidyPlanEvent, CaseSubsidyPlan, ReconciledSubsidyEvidence
+from domains.orders.lifecycle import OrderLifecycleStatus
 
 from infrastructure.mysql.admin_command_repository import AdminCommandRepository
 from shared_kernel.fingerprints import fingerprint_payload
@@ -28,6 +29,7 @@ def _historical_marker_from_row(row: dict[str, Any]) -> HistoricalAccountingMark
     return HistoricalAccountingMarker(
         row["case_no"], row["reason"], row["actor"], str(row["created_at"]),
         tuple(HistoricalAccountingAmount(**item) for item in snapshot["amounts"]),
+        line_settlement_recorded=snapshot.get("line_settlement_recorded") is True,
     )
 
 
@@ -57,6 +59,7 @@ def build_accounting_workspace(connection, *, include_staff_availability: bool =
         subsidy_evidence=partial(query_reconciled_subsidy_evidence, connection),
         subsidy_coverage_pending_reason=partial(query_subsidy_coverage_pending_reason, connection),
         subsidy_detail=partial(query_case_subsidy_amount, connection),
+        order_status_allows_accounting_close=state.order_status_allows_accounting_close,
         staff_availability=(partial(query_case_staff_accounting_availability, connection)
                             if include_staff_availability else None))
 
@@ -365,6 +368,18 @@ class MySqlAccountingWorkspaceState:
                 markers[row["case_no"]] = error
         return markers
 
+    def order_status_allows_accounting_close(self, case_no: str, *, for_update: bool = False) -> bool:
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT status FROM orders WHERE case_no=%s" + (" FOR UPDATE" if for_update else ""),
+                (case_no,),
+            )
+            row = cursor.fetchone()
+        return row is not None and row["status"] in (
+            OrderLifecycleStatus.CANCELLED,
+            OrderLifecycleStatus.ESTABLISHED_UNSERVED,
+        )
+
     def marker_command(self, key):
         with self.connection.cursor() as cursor:
             cursor.execute("SELECT case_no,reason,actor,source_versions FROM finance_case_accounting_markers WHERE operation_key=%s", (key,))
@@ -377,7 +392,7 @@ class MySqlAccountingWorkspaceState:
     def mark(self, case_no, reason, actor, versions, key, amounts):
         with self.connection.cursor() as cursor:
             try:
-                cursor.execute("INSERT INTO finance_case_accounting_markers(case_no,reason,actor,source_versions,operation_key,accounting_snapshot) VALUES (%s,%s,%s,%s,%s,%s)", (case_no, reason, actor, json.dumps(versions, sort_keys=True), key, json.dumps({"amounts": [asdict(item) for item in amounts]}, sort_keys=True)))
+                cursor.execute("INSERT INTO finance_case_accounting_markers(case_no,reason,actor,source_versions,operation_key,accounting_snapshot) VALUES (%s,%s,%s,%s,%s,%s)", (case_no, reason, actor, json.dumps(versions, sort_keys=True), key, json.dumps({"amounts": [asdict(item) for item in amounts], "line_settlement_recorded": True}, sort_keys=True)))
             except IntegrityError as error:
                 if error.args[0] == 1062:
                     raise AccountingConflict("historical_accounting_already_marked") from None

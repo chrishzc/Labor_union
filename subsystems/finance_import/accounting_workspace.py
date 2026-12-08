@@ -183,6 +183,7 @@ class CaseAccounting:
     stale_payment_evidence_identities: tuple[str, ...] = ()
     pending_bank_row_identities: tuple[str, ...] = ()
     historical_stages: bool = False
+    accounting_close_eligible: bool = False
     full_subsidy_eligibility: bool | None = None
     scheme_pending_reason: str | None = None
     scheme_evidence_identities: tuple[str, ...] = ()
@@ -200,6 +201,7 @@ class HistoricalAccountingAmount:
     expected_ntd: int
     actual_ntd: int
     remaining_ntd: int
+    root_settled_ntd: int = 0
 
 
 @dataclass(frozen=True)
@@ -209,6 +211,10 @@ class HistoricalAccountingMarker:
     actor: str
     created_at: str
     amounts: tuple[HistoricalAccountingAmount, ...] = ()
+    line_settlement_recorded: bool = False
+
+    def line_settlements(self) -> dict[str, int]:
+        return {item.identity: item.root_settled_ntd for item in self.amounts if item.root_settled_ntd}
 
 
 class AccountingStatePort(Protocol):
@@ -247,7 +253,8 @@ class AccountingWorkspace:
                  subsidy_plan_preview=None, subsidy_plan_apply=None, subsidy_detail=None, staff_availability=None,
                  case_total: Callable[..., int | None] | None = None,
                  subsidy_evidence: Callable[..., ReconciledSubsidyEvidence] | None = None,
-                 subsidy_coverage_pending_reason: Callable[[str], str | None] | None = None):
+                 subsidy_coverage_pending_reason: Callable[[str], str | None] | None = None,
+                 order_status_allows_accounting_close: Callable[..., bool] | None = None):
         self.state, self.client, self.staff = state, client, staff
         self.bank = bank
         self.subsidy = subsidy
@@ -262,6 +269,13 @@ class AccountingWorkspace:
         self.subsidy_coverage_pending_reason = subsidy_coverage_pending_reason
         self.subsidy_detail = subsidy_detail
         self.staff_availability = staff_availability
+        self.order_status_allows_accounting_close = order_status_allows_accounting_close
+
+    def _accounting_close_eligible(self, case_no: str, terms: ClientCasePaymentTerms, *, for_update=False) -> bool:
+        return terms.historical_stages or (
+            self.order_status_allows_accounting_close is not None
+            and self.order_status_allows_accounting_close(case_no, for_update=for_update)
+        )
 
     def subsidy_plan_history(self, case_no: str):
         self.state.case_client(case_no)
@@ -377,10 +391,10 @@ class AccountingWorkspace:
                     raise AccountingConflict("historical_accounting_command_changed")
                 self.state.commit()
                 return self.state.marker(case_no)
-            current = self.query(case_no, for_update=True, include_sources=False)
             terms = self.payment_terms(case_no) if self.payment_terms is not None else ClientCasePaymentTerms()
-            if not terms.historical_stages:
-                raise ValueError("historical_accounting_historical_case_required")
+            if not self._accounting_close_eligible(case_no, terms, for_update=True):
+                raise ValueError("historical_accounting_ineligible_order_status")
+            current = self.query(case_no, for_update=True, include_sources=False)
             if not allow_existing_bank_evidence and (
                 current.transactions or (self.bank is not None and self.bank(case_no))
             ):
@@ -393,8 +407,13 @@ class AccountingWorkspace:
             fresh = {item.identity: item.version for item in (*current.client_items, *current.staff_items)}
             if fresh != versions:
                 raise AccountingConflict("historical_accounting_source_changed")
-            amounts = tuple(HistoricalAccountingAmount(item.identity, item.direction, item.expected_ntd, item.actual_ntd, item.remaining_ntd)
-                            for item in (*current.client_items, *current.staff_items) if getattr(item, "summary_included", True))
+            amounts = tuple(
+                HistoricalAccountingAmount(
+                    item.identity, item.direction, item.expected_ntd, item.actual_ntd,
+                    item.remaining_ntd, item.remaining_ntd,
+                )
+                for item in (*current.client_items, *current.staff_items)
+            )
             self.state.mark(case_no, reason, actor, versions, key, amounts)
             self.state.commit()
             return self.state.marker(case_no)
@@ -416,15 +435,37 @@ class AccountingWorkspace:
                 cases.append(replace(case, warnings=tuple(warnings), pending_warning_count=sum(not row.dismissed for row in warnings)))
         return tuple(cases)
 
+    def _root_settled_lines(
+        self, marker: HistoricalAccountingMarker | None,
+        client_items: tuple[ClientAccountingItem, ...], staff_items: tuple[StaffAccountingItem, ...],
+    ) -> tuple[tuple[ClientAccountingItem, ...], tuple[StaffAccountingItem, ...]]:
+        settlements = marker.line_settlements() if marker is not None else {}
+        if not settlements:
+            return client_items, staff_items
+        return (
+            tuple(replace(item, root_settled_ntd=settlements.get(item.identity, 0)) for item in client_items),
+            tuple(replace(item, root_settled_ntd=settlements.get(item.identity, 0)) for item in staff_items),
+        )
+
+    def root_close_balances_cleared(self, marker: HistoricalAccountingMarker) -> bool:
+        if not marker.line_settlement_recorded:
+            return True  # Keep legacy explicit exclusions without inventing past line settlements.
+        client_items, _ = self.client(marker.case_no)
+        staff_items, _ = self.staff(marker.case_no)
+        client_items, staff_items = self._root_settled_lines(marker, client_items, staff_items)
+        return not any(item.remaining_ntd for item in (*client_items, *staff_items))
+
     def query(self, case_no, *, for_update=False, include_sources=True):
         client_name = self.state.case_client(case_no)
         client_items, client_transactions = self.client(case_no, for_update=for_update)
         staff_items, staff_transactions = self.staff(case_no, for_update=for_update)
+        marker = self.state.marker(case_no) if self.bank is not None else None
+        client_items, staff_items = self._root_settled_lines(marker, client_items, staff_items)
         dismissals = self.state.dismissed(case_no, for_update=for_update)
         warnings = []
         items = (*client_items, *staff_items)
         for item in items:
-            if item.settled and item.actual_ntd<=item.expected_ntd:
+            if (item.settled or (item.root_settled_ntd > 0 and item.remaining_ntd == 0)) and item.actual_ntd <= item.expected_ntd:
                 continue
             kind = accounting_warning(item.direction, item.expected_ntd, item.actual_ntd, item.has_payment)
             if kind is None:
@@ -495,7 +536,7 @@ class AccountingWorkspace:
             sum(not warning.dismissed for warning in warnings), client_items, staff_items,
             (*client_transactions, *staff_transactions), tuple(warnings),
             banks,
-            self.state.marker(case_no) if include_sources and self.bank is not None else None,
+            marker if include_sources else None,
             sum(item.remaining_ntd for item in incoming) if incoming else None,
             sum(item.remaining_ntd for item in outgoing) if outgoing else None,
             collection.staff_total, collection.customer_amount, collection.fully_received, collection.subsidy, scheme, cash_flows, cash_net,
@@ -519,6 +560,7 @@ class AccountingWorkspace:
             stale_payment_evidence_identities=terms.stale_payment_evidence_identities,
             pending_bank_row_identities=terms.pending_bank_row_identities,
             historical_stages=terms.historical_stages,
+            accounting_close_eligible=include_sources and self._accounting_close_eligible(case_no, terms),
             full_subsidy_eligibility=collection.eligibility,
             accounting_pending_reasons=tuple(dict.fromkeys(pending_reasons)),
             subsidy_pending_reason=subsidy_detail.unavailable_reason if subsidy_detail is not None else None,
