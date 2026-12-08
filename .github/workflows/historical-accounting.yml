@@ -80,6 +80,7 @@ jobs:
           tests/domains/orders/subsystems/orders/modules/historical-adoption/unit/test_historical_order_adoption.py
           tests/domains/orders/subsystems/orders/modules/historical-adoption/contract/test_historical_service_accounting_router.py
           tests/domains/orders/subsystems/orders/integration/test_order_auto_completion_workflow.py
+          tests/domains/orders/subsystems/orders/modules/historical-completion/test_historical_completion_writer.py
           tests/domains/orders/subsystems/orders/integration/test_order_cancellation_cross_domain_chain.py
           tests/domains/payroll/subsystems/payroll/integration/test_payroll_rebuild_workflow.py
           tests/domains/payroll/subsystems/payroll/integration/test_completed_payroll_backfill_jobs.py
