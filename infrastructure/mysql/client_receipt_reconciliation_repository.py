@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from infrastructure.mysql.beclass_refund_account import load_effective_refund_account
 
 from contextlib import contextmanager
@@ -549,6 +550,7 @@ def _load_selected_obligations(cursor, selection, *, lock):
         f"WHERE obligation_identity IN ({placeholders}) "
         "AND case_no=%s AND direction='receivable_from_client' "
         "AND status='open' AND amount_due_ntd>0 "
+        f"AND {root_obligation_is_open_sql('client_obligations.case_no', 'client_obligations.obligation_identity')} "
         f"ORDER BY obligation_identity{suffix}",
         (*selection.obligation_identities, selection.case_no),
     )

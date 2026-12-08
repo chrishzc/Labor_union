@@ -661,8 +661,8 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
     )
     write(
         "INSERT INTO client_refund_recipient_snapshots(refund_obligation_identity,case_no,bank_code,bank_account,"
-        "source_kind) VALUES(%s,%s,'0040000','synthetic-refund-account','synthetic-acceptance')",
-        (refund, case),
+        "source_kind) VALUES(%s,%s,'0040000',%s,'synthetic-acceptance')",
+        (refund, case, '7' * 12 + case[-4:]),
     )
     bank_id = write(
         "INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,direction,credit,debit,"
@@ -755,6 +755,22 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
     assert not any(case in item['cases'] for item in after_month['bank_facts'])
     assert not any(case in row['case_numbers'] for row in checked(http.get(payables_url))['rows'])
     assert not any(row['case_no'] == case for row in checked(http.get(forecast_url))['rows'])
+
+    later_bank_id, _ = stage(case, 800, 29, refund_account='7' * 12 + case[-4:])
+    before_retry = snapshot(case)
+    rejected_refund = http.post(f'/api/v1/orders/{case}/client-finance/refund/preview', json={
+        'finance_import_row_ids': [later_bank_id], 'obligation_identities': [refund],
+    })
+    assert rejected_refund.status_code == 409, rejected_refund.text
+    assert rejected_refund.json()['detail']['error']['code'] == 'outgoing_client_refund_no_open_obligation'
+    staff_payable = next(item['identity'] for item in current['staff_items']
+                        if item['direction'] == 'payable' and item['remaining_ntd'] > 0)
+    rejected_payout = http.post('/api/v1/staff-payables/payout/preview', json={
+        'finance_import_row_ids': [later_bank_id], 'obligation_identities': [staff_payable],
+    })
+    assert rejected_payout.status_code == 409, rejected_payout.text
+    assert rejected_payout.json()['detail']['error']['code'] == 'staff_obligation_root_settled'
+    assert snapshot(case) == before_retry
 
 
 def _record_funding_policy(policy_id, *, citizen_daily_cap=None):
