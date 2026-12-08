@@ -2875,9 +2875,11 @@ def test_historical_accounting_single_calendar_creates_schedule_and_payable_mysq
         assert tuple(cursor.fetchall()) == ({'staff_id': staff_id, 'amount_due_ntd': 14400},)
 
 
+@pytest.mark.parametrize('legacy_pending', [False, True], ids=['first-save', 'repair-old-save'])
 def test_historical_accounting_multi_calendar_rebuilds_unpaid_baseline_before_funding_is_confirmed(
-    client: TestClient,
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, legacy_pending: bool,
 ) -> None:
+    from infrastructure.mysql import accounting_freeze
     from infrastructure.mysql.accounting_workspace_repository import query_subsidy_payable_handoff
     from infrastructure.mysql.case_staff_accounting_repository import query_case_staff_accounting_availability
     from subsystems.payroll.historical_baseline_obligation_sync import synchronize_historical_payroll
@@ -2909,18 +2911,49 @@ def test_historical_accounting_multi_calendar_rebuilds_unpaid_baseline_before_fu
         'service_dates_by_staff': [{'staff_id': staff, 'service_dates': days} for staff, days in dates.items()],
         'evidence': 'Verified original and two substitute shifts',
     }
+    if legacy_pending:
+        from infrastructure.mysql.nas_mutations import ensure_nas_procedures
+
+        with mysql_adapter.get_connection() as connection:
+            ensure_nas_procedures(connection)
+        blocker = 'historical_attribution_funding_review_required'
+        with monkeypatch.context() as legacy:
+            legacy.setattr(accounting_freeze, 'is_case_accounting_intervened', lambda *_args, **_kwargs: True)
+            old_preview = post(client, path + '/preview', body, case_no + ':old-preview')
+            assert old_preview['accounting_pending'] == [blocker], old_preview
+            old_receipt = post(client, path + '/apply', {
+                **body, 'preview_fingerprint': old_preview['preview_fingerprint'], 'reason': 'Saved under old rule',
+            }, case_no + ':old-apply')
+            assert old_receipt['accounting_pending'] == [blocker], old_receipt
+        with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT staff_id,amount_due_ntd FROM staff_obligations WHERE case_no=%s AND status='open'",
+                (case_no,),
+            )
+            assert tuple(cursor.fetchall()) == ({'staff_id': original_staff, 'amount_due_ntd': 72000},)
+            cursor.execute(
+                'SELECT s.staff_id,s.work_date FROM staff_schedule s JOIN scheduling_aggregates a '
+                'ON a.case_no=s.case_no AND a.effective_generation_id=s.generation_id '
+                'WHERE s.case_no=%s AND s.is_work_day=1 AND s.effective_marker=1',
+                (case_no,),
+            )
+            assert {(row['staff_id'], row['work_date'].isoformat()) for row in cursor.fetchall()} == {
+                (staff_id, day) for staff_id, days in dates.items() for day in days
+            }
     preview = post(client, path + '/preview', body, case_no + ':preview')
     assert not preview['accounting_pending'], preview
-    applied = post(client, path + '/apply', {
-        **body, 'preview_fingerprint': preview['preview_fingerprint'], 'reason': 'Confirmed actual dates',
-    }, case_no + ':apply')
+    command = {**body, 'preview_fingerprint': preview['preview_fingerprint'], 'reason': 'Confirmed actual dates'}
+    applied = post(client, path + '/apply', command, case_no + ':apply')
     assert not applied['accounting_pending'], applied
+    assert post(client, path + '/apply', command, case_no + ':apply')['replayed'] is True
     with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
         cursor.execute(
             "SELECT staff_id,amount_due_ntd FROM staff_obligations WHERE case_no=%s AND status='open'",
             (case_no,),
         )
-        assert {row['staff_id']: row['amount_due_ntd'] for row in cursor.fetchall()} == {
+        rows = tuple(cursor.fetchall())
+        assert len(rows) == 3
+        assert {row['staff_id']: row['amount_due_ntd'] for row in rows} == {
             original_staff: 67200, extra_staff[0]: 2400, extra_staff[1]: 2400,
         }
         statuses = query_case_staff_accounting_availability(connection, case_no)

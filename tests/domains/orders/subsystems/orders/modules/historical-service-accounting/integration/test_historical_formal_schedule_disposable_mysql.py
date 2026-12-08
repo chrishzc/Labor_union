@@ -182,7 +182,7 @@ def test_completed_historical_attribution_persists_formal_schedule_and_accountin
         assert saved.lifecycle_status is OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED
         assert saved.order_actual_start_date == dates[0]
         assert saved.completed_on == initially.completed_on
-        assert saved.formal_schedule.period == (range_start, initially.completed_on)
+        assert saved.formal_schedule.period == (dates[0], dates[-1])
         assert saved.formal_schedule.current_dates == selected
         changed_import, changed_receipt = _reimport_historical_scenario(connection, case.case_no, changed_source=True)
         assert changed_import.issue_codes == ("historical_order_corrected_start_date_conflict",)
