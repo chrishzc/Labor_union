@@ -1161,10 +1161,11 @@ def test_early_end_settles_paid_deposit_on_full_subsidy(connection, monkeypatch,
     workflow = terms_workflow(connection, now=datetime(2026, 10, 5,
         12 if save_before_final_shift else 18, tzinfo=TAIPEI_TIME_ZONE))
     repository = MySqlOrderTermsRepository(connection)
+    original_assignment, = repository.load_for_query(_CASE_NO).assignments
 
     def change_days(count, key):
         facts = repository.load_for_query(_CASE_NO)
-        assignment_id, = (segment.assignment_id for segment in facts.registry.scheduling.segments)
+        assignment_id, = (segment.assignment_id for segment in facts.assignments)
         dates = tuple(date(2026, 10, 1) + timedelta(days=day) for day in range(count))
         proposed = replace(facts.registry.order.terms, service_days=count)
         replacement = dict(replacement_service_dates=dates, replacement_allocations=((assignment_id, count),),
@@ -1182,9 +1183,18 @@ def test_early_end_settles_paid_deposit_on_full_subsidy(connection, monkeypatch,
     assert (settlement.before_open_general_refund_ntd, settlement.after_open_general_refund_ntd) == (0, 6000)
     receipt = workflow.apply(request)
     assert workflow.apply(request) == receipt
+    replacement_assignment, = repository.load_for_query(_CASE_NO).assignments
+    assert replacement_assignment.assignment_id != original_assignment.assignment_id
     with connection.cursor() as cursor:
         cursor.execute("SELECT amount_due_ntd FROM client_obligations WHERE obligation_identity=%s", (first,))
         assert cursor.fetchone()['amount_due_ntd'] == 0
+        cursor.execute(
+            "SELECT policy_version,policy_kind,hourly_rate_ntd "
+            "FROM assignment_payroll_rate_snapshots WHERE assignment_id IN (%s,%s)",
+            (original_assignment.assignment_id, replacement_assignment.assignment_id),
+        )
+        original_rate, replacement_rate = cursor.fetchall()
+        assert replacement_rate == original_rate
     if save_before_final_shift:
         pending = workspace.query(_CASE_NO)
         assert 'client_cash_requires_review' in pending.accounting_pending_reasons

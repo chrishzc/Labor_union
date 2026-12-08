@@ -45,7 +45,7 @@ from .order_terms_read_model import (
 from .order_lifecycle_impact_writer import persist_order_lifecycle_impact
 from .scheduling_replacement_writer import persist_scheduling_replacement
 from .scheduling_occupancy_facts import _waiting_lock_rows, load_occupancy_snapshot
-from .payroll_terms_writer import persist_payroll_terms_impact
+from .payroll_terms_writer import persist_actual_start_rate_snapshot_carry, persist_payroll_terms_impact
 
 
 class MySqlOrderTermsRepository:
@@ -175,7 +175,10 @@ class MySqlOrderTermsRepository:
         command: SchedulingReplacementCommand,
     ) -> SchedulingReplacementResult:
         with self._connection.cursor() as cursor:
-            return persist_scheduling_replacement(cursor, command)
+            result = persist_scheduling_replacement(cursor, command)
+            if command.carry_existing_payroll_rates:
+                persist_actual_start_rate_snapshot_carry(cursor, command, result)
+            return result
 
     def update_order_terms(
         self,

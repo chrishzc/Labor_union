@@ -207,6 +207,7 @@ class SchedulingReplacementCommand:
     service_time: Any = None
     actual_start_date: date | None = None
     business_today: date | None = None
+    carry_existing_payroll_rates: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -696,6 +697,11 @@ class OrderTermsWorkflow:
                     service_time=request.proposed_terms.service_time,
                     preserve_leave_occupancy=request.allow_started_service_change,
                     actual_start_date=preview.actual_start_date,
+                    carry_existing_payroll_rates=(
+                        request.allow_started_service_change
+                        and request.replacement_service_dates is not None
+                        and preview.accounting_freeze_reminder is not None
+                    ),
                 )
             )
             scheduling_receipt_id = scheduling_result.scheduling_receipt_id
