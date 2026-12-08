@@ -2966,7 +2966,9 @@ def test_historical_accounting_counts_creates_first_bound_payables_mysql(
         with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
             cursor.execute("UPDATE orders SET actual_end_date='2026-10-21' WHERE case_no=%s", (case_no,))
             connection.commit()
-        stale = client.post(path + '/apply', json=command, headers={'Idempotency-Key': case_no + ':stale'})
+        stale = client.post(path + '/apply', json=command, headers={
+            'Idempotency-Key': case_no + ':stale', 'X-Correlation-ID': case_no + ':stale',
+        })
         assert stale.status_code == 409, stale.text
         assert stale.json()['detail']['error']['code'] == 'historical_attribution_preview_stale'
         with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
