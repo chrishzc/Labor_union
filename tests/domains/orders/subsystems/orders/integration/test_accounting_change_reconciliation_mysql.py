@@ -1096,8 +1096,13 @@ def _settle_advance_staff_sinopac(connection, workspace):
 
 
 @pytest.mark.parametrize('connection', [18], indirect=True)
-@pytest.mark.parametrize('save_before_final_shift', [False, True])
-def test_early_end_settles_paid_deposit_on_full_subsidy(connection, monkeypatch, save_before_final_shift):
+@pytest.mark.parametrize(
+    ('save_before_final_shift', 'has_waived_refund'),
+    [(False, False), (True, False), (False, True)],
+    ids=('completed', 'before-last-shift', 'prior-manual-waiver'),
+)
+def test_early_end_settles_paid_deposit_on_full_subsidy(
+        connection, monkeypatch, save_before_final_shift, has_waived_refund):
     from decimal import Decimal
     from domains.client_finance.obligation_planning import build_client_finance_terms_candidate
     from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
@@ -1158,6 +1163,34 @@ def test_early_end_settles_paid_deposit_on_full_subsidy(connection, monkeypatch,
     workspace.save_subsidy_plan(_CASE_NO, 'split', 0,
         'initial-split', 'synthetic', plan.fingerprint.value)
 
+    refund_id = 'client-correction:synthetic-waived'
+    if has_waived_refund:
+        from infrastructure.mysql.client_difference_repository import (
+            MySqlClientDifferenceRepository,
+            _obligation_event,
+        )
+        from subsystems.client_finance.difference_resolution import (
+            ClientDifferenceCommand,
+        )
+
+        repo = MySqlClientDifferenceRepository(connection)
+        with connection.cursor() as cursor:
+            paid_stage = {'case_no': _CASE_NO, 'due_date': date(2026, 11, 15)}
+            version = repo.query(_CASE_NO).version
+            event = _obligation_event(cursor, paid_stage, refund_id, 'refund', 'payable_to_client', 0, 2000,
+                                      'waiver-fixture', 'synthetic', 'original general refund', version + 1, deposit)
+            cursor.execute("INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,source_obligation_identity,amount_due_ntd,due_date,status,current_event_id,projection_version) "
+                "VALUES(%s,%s,'refund','payable_to_client',%s,2000,'2026-11-15','open',%s,%s)", (refund_id, _CASE_NO, deposit, event, version))
+        connection.commit()
+        with MySqlUnitOfWork(connection) as uow:
+            repo.apply(ClientDifferenceCommand(_CASE_NO, refund_id, 'close_refund', 2000, '人工確認不用再退', version,
+                                               'waiver-fixture-close', 'synthetic'))
+            uow.commit()
+        connection.commit()
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT status,amount_due_ntd FROM client_obligations WHERE obligation_identity=%s", (refund_id,))
+            assert cursor.fetchone() == {'status':'settled','amount_due_ntd':0}
+
     workflow = terms_workflow(connection, now=datetime(2026, 10, 5,
         12 if save_before_final_shift else 18, tzinfo=TAIPEI_TIME_ZONE))
     repository = MySqlOrderTermsRepository(connection)
@@ -1178,6 +1211,29 @@ def test_early_end_settles_paid_deposit_on_full_subsidy(connection, monkeypatch,
         return preview, request
 
     preview, request = change_days(5, 'shorten-into-full-subsidy')
+    if has_waived_refund:
+        assert preview.client_finance_impact is None
+        assert preview.accounting_freeze_reminder is not None
+        receipt = workflow.apply(request)
+        assert workflow.apply(request) == receipt
+        _finish_service_via_durable_worker(connection, monkeypatch, date(2026, 10, 5))
+        confirmed = workspace.query(_CASE_NO)
+        assert 'client_cash_requires_review' in confirmed.accounting_pending_reasons
+        assert workspace.preview_subsidy_plan(_CASE_NO, 'split', confirmed.subsidy_plan.version).blocker == (
+            'full_subsidy_scheme_source_conflict'
+        )
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT status,amount_due_ntd FROM client_obligations WHERE obligation_identity=%s",
+                           (refund_id,))
+            assert cursor.fetchone() == {'status': 'settled', 'amount_due_ntd': 0}
+            cursor.execute("SELECT amount_due_ntd FROM client_obligations WHERE obligation_identity=%s", (first,))
+            assert cursor.fetchone()['amount_due_ntd'] == 9600
+            cursor.execute("SELECT COUNT(*) n FROM client_obligations WHERE case_no=%s AND "
+                           "obligation_type='refund' AND status='open'", (_CASE_NO,))
+            assert cursor.fetchone()['n'] == 0
+        assert cash_snapshot(connection) == cash_before
+        return
+
     settlement = preview.client_finance_impact.full_subsidy_cash_settlement
     assert (settlement.before_unpaid_receivable_ntd, settlement.after_unpaid_receivable_ntd) == (9600, 0)
     assert (settlement.before_open_general_refund_ntd, settlement.after_open_general_refund_ntd) == (0, 6000)

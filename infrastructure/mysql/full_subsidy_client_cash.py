@@ -4,6 +4,26 @@ from typing import Any
 
 from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
 
+# Aliases o and e denote the refund obligation and its current event.
+# close_refund preserves nominal principal but records neither cash nor noncash.
+REFUND_WAIVED_PRINCIPAL_SQL = """
+    GREATEST(0, e.after_amount_ntd - o.amount_due_ntd
+        - COALESCE((
+            SELECT SUM(CASE
+                WHEN l.entry_type IN ('reversal','refund_reversal','subsidy_return_reversal')
+                THEN -a.amount_ntd ELSE a.amount_ntd END)
+            FROM client_ledger_obligation_allocations a
+            JOIN client_ledger_entries l ON l.id=a.ledger_entry_id
+            WHERE a.obligation_identity=o.obligation_identity
+            AND l.entry_type IN ('receipt','refund','subsidy_return','subsidy_advance',
+                'reversal','refund_reversal','subsidy_return_reversal')
+        ), 0)
+        - COALESCE((
+            SELECT SUM(n.amount_ntd) FROM client_finance_noncash_events n
+            WHERE n.target_identity=o.obligation_identity
+        ), 0))
+"""
+
 
 def load_full_subsidy_client_cash(
     cursor: Any, case_nos: tuple[str, ...],
@@ -74,6 +94,13 @@ def load_full_subsidy_client_cash(
             (COALESCE(obligations.subsidy_return,0) OR COALESCE(cash.subsidy_cash,0)<>0) AS subsidy_conflict,
             (COALESCE(obligations.unsupported_obligation,0)
                 OR COALESCE(cash.unexplained_cash,0) OR COALESCE(cash.unallocated_receipt,0)<>0
+                OR EXISTS (
+                    SELECT 1 FROM client_obligations o
+                    JOIN client_obligation_events e ON e.id=o.current_event_id
+                    WHERE o.case_no=a.case_no AND o.obligation_type='refund'
+                    AND o.status IN ('open','settled','cancelled')
+                    AND {REFUND_WAIVED_PRINCIPAL_SQL}>0
+                )
                 OR EXISTS (SELECT 1 FROM client_over_refund_recoveries r WHERE r.case_no=a.case_no)
                 OR EXISTS (SELECT 1 FROM client_receipt_overage_dispositions d WHERE d.case_no=a.case_no)
             ) AS unsupported_history

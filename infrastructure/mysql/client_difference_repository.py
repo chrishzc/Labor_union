@@ -475,15 +475,16 @@ def reconcile_completed_case_refund(
     # dispositions, and reconciler reductions all preserve that gap: a pure
     # correction that cancels a row lowers nominal with due (gap 0), while
     # a waived row cancelled by a later reduction keeps its gap.
-    cursor.execute('SELECT o.obligation_identity,o.amount_due_ntd,e.after_amount_ntd nominal '
+    from infrastructure.mysql.full_subsidy_client_cash import (
+        REFUND_WAIVED_PRINCIPAL_SQL,
+    )
+
+    cursor.execute(f'SELECT {REFUND_WAIVED_PRINCIPAL_SQL} AS waived_ntd '
         'FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id '
         f"WHERE o.case_no=%s AND o.obligation_type='refund' AND {refund_scope} "
         "AND o.status IN ('open','settled','cancelled') "
         f"{overage_exclusion} ORDER BY o.obligation_identity FOR UPDATE", (case_no, *stage_ids))
-    waived = sum(max(0, int(row['nominal']) - int(row['amount_due_ntd'])
-                     - _cash(cursor, row['obligation_identity'])
-                     - _noncash(cursor, row['obligation_identity']))
-                 for row in cursor.fetchall())
+    waived = sum(int(row['waived_ntd']) for row in cursor.fetchall())
     desired_pending = current_pending if refund_balance is None else max(0, -refund_balance - refunded - waived)
     reconciled = False
     if desired_pending > current_pending and zero_client_payable:
