@@ -1476,7 +1476,7 @@ def test_bank_candidate_amounts_keep_the_exact_person_purpose_and_bank_scope():
     items = [
         {"bank": "sinopac", "pairing_candidates": (candidate(7), candidate(8), candidate(9), candidate(10), candidate(11), candidate(12), candidate(13)),
          "purpose_review": {"classification_version": 4, "candidates": (
-             candidate(7, "client_refund"), candidate(7, "client_subsidy_return"), candidate(7),
+             candidate(7, "client_refund"), candidate(7, "client_subsidy_return"), candidate(7), candidate(8),
          )}},
         {"bank": "taishin", "pairing_candidates": (candidate(9),)},
     ]
@@ -1495,8 +1495,8 @@ def test_bank_candidate_amounts_keep_the_exact_person_purpose_and_bank_scope():
         BankPairingAmountScope("A", "staff_salary", 9, "taishin"),
     )]
     assert [item["outstanding_amount"] for item in items[0]["pairing_candidates"]] == [
-        {"status": "known", "amount_ntd": 8000}, {"status": "known", "amount_ntd": 0},
-        {"status": "known", "amount_ntd": 2000}, {"status": "unknown"}, {"status": "not_established"},
+        {"status": "known", "amount_ntd": 8000}, {"status": "known", "amount_ntd": 2000},
+        {"status": "unknown"}, {"status": "not_established"},
         {"status": "unknown"}, {"status": "unknown"},
     ]
     assert items[0]["purpose_review"]["classification_version"] == 4
@@ -1505,7 +1505,7 @@ def test_bank_candidate_amounts_keep_the_exact_person_purpose_and_bank_scope():
         {"status": "known", "amount_ntd": 8000},
     ]
     assert items[1]["pairing_candidates"][0]["outstanding_amount"] == {"status": "known", "amount_ntd": 6000}
-    assert [item["person_id"] for item in items[0]["pairing_candidates"]] == [7, 8, 9, 10, 11, 12, 13]
+    assert [item["person_id"] for item in items[0]["pairing_candidates"]] == [7, 9, 10, 11, 12, 13]
     assert len(cursor.calls) == 4
     assert all(sql.startswith("SELECT ") and "FOR UPDATE" not in sql for sql, _ in cursor.calls)
     assert cursor.calls[0][1] == ("A", 7, "A", 8, "A", 9, "A", 10, "A", 11, "A", 12, "A", 13)
