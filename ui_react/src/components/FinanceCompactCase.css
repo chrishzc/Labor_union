@@ -460,6 +460,8 @@
 @media (prefers-reduced-motion: reduce) {
   .finance-compact-case :is(.finance-case-action-bar, .finance-case-edit-tools, .finance-case-subview, .finance-advanced-reconciliation-card) button { transition: none; }
 }
+.finance-compact-plan>div>strong{font-size:1.05rem;line-height:1.6}
+.finance-compact-plan .finance-plan-target{font-size:1rem;line-height:1.7;color:var(--md-sys-color-on-surface,#1a1a1a);font-weight:600}
 
 /* 帳務介面全面翻新：狀態色塊、放大銀行事實、候選案件清單與雙邊金額比對 */
 .finance-case-status-header {
