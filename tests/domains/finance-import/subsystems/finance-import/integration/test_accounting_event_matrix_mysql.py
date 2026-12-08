@@ -686,6 +686,7 @@ def test_completed_service_establishes_payable_with_or_without_deposit(identity,
 
 @pytest.mark.parametrize('receipt_first', [True, False], ids=['completion-last', 'receipt-last'])
 def test_terminal_sinopac_receipt_or_completion_materializes_confirmed_customer_subsidy(receipt_first):
+    assert http is not None
     policy_id = 9960 + int(receipt_first)
     _record_funding_policy(policy_id, citizen_daily_cap=8)
     case, _ = new_case(days=6, pricing_policy_id=policy_id)

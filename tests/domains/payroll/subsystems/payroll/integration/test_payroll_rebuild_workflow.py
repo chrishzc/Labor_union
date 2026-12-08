@@ -536,7 +536,7 @@ def test_bound_pricing_uses_effective_cap_independent_of_client_amount(
 
 
 @pytest.mark.parametrize("identity", ["補助市民", "原民", " 原住民市民 "])
-def test_full_subsidy_payment_date_ignores_client_floor_fee(identity):
+def test_full_subsidy_payment_date_accounts_for_client_floor_fee(identity):
     from decimal import Decimal
 
     from domains.client_finance.subsidy_coverage import derive_subsidy_coverage
@@ -545,12 +545,13 @@ def test_full_subsidy_payment_date_ignores_client_floor_fee(identity):
     hours = Decimal("40")
     floor_fee = Decimal("500")
     coverage = derive_subsidy_coverage(identity, hours, floor_fee)
-    assert coverage.is_full_subsidy_order
+    assert not coverage.is_full_subsidy_order
+    assert is_full_subsidy_eligible(identity, hours, Decimal("40"), floor_fee=floor_fee) is False
     assert is_full_subsidy_eligible(identity, hours, Decimal("40")) is True
     assert is_full_subsidy_eligible(identity, hours, Decimal("39")) is False
     assert calculate_staff_payment_due_date(
         date(2026, 11, 30), floor_fee, coverage.is_full_subsidy_order,
-    ) == date(2027, 1, 15)
+    ) == date(2026, 12, 15)
 
 
 @pytest.mark.parametrize("completed_on", [None, date(2026, 10, 31)])

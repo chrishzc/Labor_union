@@ -67,9 +67,16 @@ def resolve_case_collection(
     funding = terms.funding
     eligibility = terms.full_subsidy_eligibility
     contract_total = gross_total if gross_total is not None else funding.total_ntd if funding else None
-    # A manually reduced government amount is not proof of a new customer charge.
-    self_pay = (contract_total - subsidy if not subsidy_amount_manual and contract_total is not None
-                and subsidy is not None and subsidy > 0 else None)
+    # Neither a manual subsidy adjustment nor an unallocated holiday premium
+    # is evidence of a new customer charge.
+    holiday_funding_difference = bool(
+        funding is not None and funding.floor_fee_ntd in (None, 0) and not terms.historical_stages
+        and gross_total is not None and subsidy is not None and gross_total > subsidy
+        and subsidy == funding.total_ntd and not funding.has_subsidy_return
+        and not any(item.expected_ntd or item.actual_ntd or item.noncash_ntd for item in stages)
+    )
+    self_pay = (contract_total - subsidy if not subsidy_amount_manual and not holiday_funding_difference
+                and contract_total is not None and subsidy is not None and subsidy > 0 else None)
     if funding is not None and eligibility is None:
         eligibility = is_full_subsidy_case(
             funding.identity_status, funding.service_hours, funding.subsidy_limit,
@@ -91,11 +98,6 @@ def resolve_case_collection(
     ]
     funding_conflict = False
     service_difference = None
-    holiday_funding_difference = bool(full_subsidy and funding is not None and not terms.historical_stages and gross_total is not None
-        and subsidy is not None and gross_total > subsidy
-        and subsidy == funding.total_ntd
-        and not funding.has_subsidy_return
-        and not any(item.expected_ntd or item.actual_ntd or item.noncash_ntd for item in stages))
     if full_subsidy and gross_total is not None and subsidy is not None:
         service_difference = max(0, gross_total - (customer_amount or 0) - subsidy)
     if full_subsidy and funding is not None:
