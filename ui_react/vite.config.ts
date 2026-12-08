@@ -1,6 +1,6 @@
 /**
  * File: vite.config.ts
- * Description: Vite 建置設定，含受控環境隔離、manifest 輸出、vendor 拆分與開發代理。
+ * Description: Vite 建置設定，含受控環境隔離、manifest 輸出與開發代理。
  */
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
@@ -63,27 +63,6 @@ export default defineConfig({
   },
   build: {
     manifest: '.vite/manifest.json',
-    rollupOptions: {
-      output: {
-        manualChunks(id: string) {
-          if (!id.includes('node_modules')) return undefined;
-          if (
-            id.includes('/react/') ||
-            id.includes('\\react\\') ||
-            id.includes('/react-dom/') ||
-            id.includes('\\react-dom\\') ||
-            id.includes('/scheduler/') ||
-            id.includes('\\scheduler\\')
-          ) {
-            return 'vendor-react';
-          }
-          if (id.includes('lucide-react')) {
-            return 'vendor-icons';
-          }
-          return 'vendor-utils';
-        },
-      },
-    },
   },
   // @ts-expect-error vitest configuration is read directly by vitest runner
   test: {
