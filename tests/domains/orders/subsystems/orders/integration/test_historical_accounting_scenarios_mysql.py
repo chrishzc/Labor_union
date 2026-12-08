@@ -269,9 +269,9 @@ def test_historical_contract_terms_save_updates_service_amounts_and_deposit(scen
 
 
 @pytest.mark.parametrize(("dedicated", "change_volume", "case_no", "expected"), [
-    (True, False, "115990025", 73500),
-    (False, False, "115990026", 73500),
-    (False, True, "115990027", 61500),
+    (True, False, "115990525", 73500),
+    (False, False, "115990526", 73500),
+    (False, True, "115990527", 61500),
 ])
 def test_historical_floor_fee_updates_untouched_payroll(scenarios, dedicated, change_volume, case_no, expected):
     from infrastructure.mysql.client_payments_query_repository import query_case_accounting
