@@ -442,7 +442,7 @@ def test_historical_formal_schedule_uses_only_selected_dates_and_rejects_duplica
 
     class Repository:
         def load_attribution(
-            self, case_no, staff_ids, *, for_update, single_calendar=False, calendar_completed_on=None,
+            self, case_no, staff_ids, *, for_update, initial_completed_on=None,
         ):
             assert case_no == facts.case_no
             assert staff_ids == (3, 4)

@@ -11,6 +11,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 import json
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from domains.bootstrap.case_architecture import payroll_policy_kind_for_case
@@ -47,6 +48,7 @@ from subsystems.orders.historical_service_accounting_workflow import (
     HISTORICAL_ORDER_ACTUAL_START_FAMILY,
     HistoricalFormalScheduleFacts,
     HistoricalServiceAccountingAssignmentFacts,
+    HistoricalServiceAccountingCandidate,
     HistoricalAttributionIntent,
     HistoricalAttributionPreview,
     HistoricalOrderActualStartDateFacts,
@@ -64,6 +66,10 @@ from subsystems.orders.terms_workflow import (
 )
 from subsystems.payroll.terms_impact import CasePayrollPolicyTerms, PayrollTermsSourceFacts, SourceAssignmentPayrollTerms
 from subsystems.client_finance.pricing_configuration import pricing_payload
+
+if TYPE_CHECKING:
+    from subsystems.payroll.historical_baseline_obligation_sync import HistoricalFundingSchedule
+    from subsystems.staff_payables.case_accounting_query import StaffFundingPortion
 
 _PARTIAL_SERVICE_FAMILY = "historical_completed_service_facts/v1"
 
@@ -384,14 +390,26 @@ class MySqlHistoricalServiceAccountingRepository:
             for_update=for_update,
         )
 
-    def load_attribution(self, case_no, staff_ids, *, for_update, single_calendar=False, calendar_completed_on=None):
+    def load_attribution(
+        self, case_no: str, staff_ids: tuple[int, ...], *, for_update: bool,
+        initial_completed_on: date | None = None,
+    ) -> tuple[
+        HistoricalServiceAccountingFacts, PayrollTermsSourceFacts, int, dict[int, str],
+        tuple[tuple[int, int], ...], tuple[tuple[str, int, int, int], ...],
+        tuple[tuple[int, StaffFundingPortion], ...], tuple[str, ...],
+    ]:
         suffix = " FOR UPDATE" if for_update else ""
         with _cursor(self._connection) as cursor:
             current = select_current_assignments(cursor, case_no, None)
             impacted = tuple(sorted(set(staff_ids) | {int(row["staff_id"]) for row in current}))
             if for_update:
                 lock_staff_mutexes(cursor, impacted)
-            facts = self.load(case_no, for_update=for_update)
+            try:
+                facts = self.load(case_no, for_update=for_update)
+            except ValueError as error:
+                if initial_completed_on is None and str(error) == "historical_order_completion_date_missing":
+                    raise ValueError("historical_attribution_funding_review_required") from error
+                raise
             if facts.lifecycle_status not in {
                 OrderLifecycleStatus.HISTORICAL_IN_SERVICE, OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
                 OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
@@ -486,12 +504,10 @@ class MySqlHistoricalServiceAccountingRepository:
                       for item in obligations),
                 facts.staff_payment_due_date, policy,
             )
-            if calendar_completed_on is not None:
-                cursor.execute("SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s" + suffix, (case_no,))
-                if cursor.fetchone() is not None:
-                    raise ValueError("historical_accounting_already_marked")
-            initial_calendar = calendar_completed_on is not None and not obligations
-            if initial_calendar:
+            cursor.execute("SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s" + suffix, (case_no,))
+            if cursor.fetchone() is not None:
+                raise ValueError("historical_accounting_already_marked")
+            if not obligations:
                 cursor.execute(
                     "SELECT EXISTS(SELECT 1 FROM historical_staff_payout_projections WHERE case_no=%s) "
                     "OR EXISTS(SELECT 1 FROM staff_obligations WHERE case_no=%s) "
@@ -499,7 +515,8 @@ class MySqlHistoricalServiceAccountingRepository:
                     (case_no, case_no, case_no),
                 )
                 if cursor.fetchone()["has_history"]:
-                    pending = ("historical_attribution_actual_payout_evidence_missing",)
+                    pending = (("historical_attribution_actual_payout_evidence_missing",)
+                               if initial_completed_on is not None else ("historical_attribution_funding_review_required",))
             elif source.staff_payment_due_date is None or any(
                 item.obligation_kind.value == "service_pay" and item.staff_id not in funded
                 and not item.payout_history_exists and not item.historically_settled
@@ -508,11 +525,11 @@ class MySqlHistoricalServiceAccountingRepository:
                 from subsystems.payroll.historical_baseline_obligation_sync import _funding_schedule
                 order = select_order(cursor, case_no, lock=for_update)
                 funding = _funding_schedule(
-                    self._connection, case_no, {**order, "actual_end_date": calendar_completed_on or facts.completed_on},
+                    self._connection, case_no, {**order, "actual_end_date": initial_completed_on or facts.completed_on},
                     sum(item.contractual_amount.amount for item in obligations) or 1,
                 )
                 separate_unconfirmed_funding = False
-                if (calendar_completed_on is not None and bool(obligations) and not pending
+                if (initial_completed_on is not None and bool(obligations) and not pending
                         and not funded and not historical_payouts and not manual_amounts and funding.pending_reason == "historical_payroll_funding_pending"
                         and funding.due_date is not None and not funding.portions
                         and all(not item.payout_history_exists and not item.historically_settled
@@ -533,7 +550,9 @@ class MySqlHistoricalServiceAccountingRepository:
         return (facts, source, int(projection["total_actual_service_days"]) if projection else facts.contracted_service_days,
                 people, payable_versions, manual_amounts, tuple(previous_funding), pending)
 
-    def price_initial_calendar(self, comparison, completed_on, *, for_update):
+    def price_initial_historical_attribution(
+        self, comparison: HistoricalServiceAccountingCandidate, completed_on: date, *, for_update: bool,
+    ) -> tuple[HistoricalServiceAccountingCandidate, HistoricalFundingSchedule]:
         from subsystems.payroll.historical_baseline_obligation_sync import (
             _funding_schedule, price_bound_historical_payroll,
         )
