@@ -2089,15 +2089,16 @@ it.skipIf(!historicalContractPath)('隔離 MySQL 帳務 API 原回應經 strict 
    const originalRows=within(registry.getByRole('region',{name:'歷史客戶原款項'})).queryAllByRole('row').slice(1);
    expect(originalRows).toHaveLength(incoming.length);
    incoming.forEach((item,index)=>{
-    const row=within(originalRows[index]);
-    expect(row.getAllByRole('cell')[0]).toHaveTextContent(item.label);
-    expect(row.queryByText(item.identity,{exact:true})).not.toBeInTheDocument();
-    expect(row.getAllByRole('cell')[1]).toHaveTextContent(item.due_date??'日期待確認');
+    const original=originalRows[index];
+    const [label,dueDate,,balance]=within(original).getAllByRole('cell');
+    expect(within(label).getByText(item.label,{exact:true})).toBeVisible();
+    expect(original).not.toHaveTextContent(item.identity);
+    expect(dueDate).toHaveTextContent(item.due_date??'日期待確認');
     if(item.remaining_ntd!=null) {
      const exemptZero=item.payment_stage!=null&&!decoded.scheme_conflict
       &&(decoded.full_subsidy===true||decoded.zero_stages?.includes(item.payment_stage)===true)
       &&item.expected_ntd===0&&item.remaining_ntd===0&&item.actual_ntd===0;
-     expect(row.getAllByRole('cell')[3]).toHaveTextContent(exemptZero
+     expect(balance).toHaveTextContent(exemptZero
       ? '免繳' : `待收 ${item.remaining_ntd.toLocaleString('zh-TW')} 元`);
     }
    });
