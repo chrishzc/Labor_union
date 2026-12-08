@@ -12,6 +12,7 @@ import { ClientReceiptQuerySchema } from '../../../../../../../api/client_financ
 import type { ClientReceiptQuery } from '../../../../../../../api/client_finance/client_receipt_query_schemas';
 import { financeAccountingClient, type CaseAccounting } from '../../../../../../../api/finance_import/finance_accounting_client';
 import { financeImportQueryClient } from '../../../../../../../api/finance_import/finance_import_query_client';
+import { financeImportCorrectionClient } from '../../../../../../../api/finance_import/finance_import_correction_client';
 vi.mock('../../../../../../../api/finance_import/finance_accounting_client',()=>({financeAccountingClient:{query:vi.fn()}}));
 vi.mock('../../../../../../../api/finance_import/finance_import_query_client',()=>({financeImportQueryClient:{listBankTransactions:vi.fn(async()=>({items:[],pending_count:0,next_before_row_id:null}))}}));
 vi.mock('../../../../../../../api/client_finance/client_receipt_query_client',()=>({clientReceiptQueryClient:{query:vi.fn()}}));
@@ -422,17 +423,43 @@ describe('本案客戶入款核銷',()=>{
         status: 'pending',
         cases: ['CASE'],
         service_end_receipt_case_no: 'CASE',
+        service_end_receipt_new_refund_ntd: 12000,
         reconciliation_target: null,
         reconciliation_unavailable_reason: 'no_open_items',
       }] as never,
       pending_count: 1,
       next_before_row_id: null,
     });
-    const onOpenServiceEnd = vi.fn();
-    render(<ClientReceiptReconciliationPanel caseNo="CASE" onChanged={vi.fn()} onOpenServiceEndReceipt={onOpenServiceEnd} />);
-    const button = await screen.findByRole('button', { name: '開啟成立後未服務結算預覽' });
+    const refresh = vi.fn();
+    const row_identity = 'finance-import-row:216';
+    const batch_identity = 'finance-import-batch:7';
+    const preview_fingerprint = 'a'.repeat(64);
+    const quote = vi.spyOn(financeImportCorrectionClient,'preview').mockResolvedValueOnce({
+      batch_version:1, canonical_fact_version:1, alert_version:0, preview_fingerprint,
+      candidate:{row_identity,batch_identity,classification_type:'client_receipt',bank_amount_ntd:12000,allocations:[],
+        service_end_receipt:{case_no:'CASE',service_due_ntd:0,fee_ntd:0,new_refund_ntd:12000,pending_refund_ntd:12000}},
+    } as never);
+    const apply = vi.spyOn(financeImportCorrectionClient,'apply').mockResolvedValueOnce({job_id:'terminal-job'} as never);
+    const outcome = vi.spyOn(financeImportCorrectionClient,'queryOutcome').mockResolvedValueOnce({
+      status:'succeeded',receipt:{row_identity,batch_identity,preview_fingerprint},
+    } as never);
+    const view=render(<ClientReceiptReconciliationPanel caseNo="CASE" onChanged={refresh} />);
+    expect(await screen.findByText(/NT\$ 12,000 後，將建立等額一般客戶退款待結/)).toBeVisible();
+    const button = screen.getByRole('button', { name: '核對本案入款' });
+    expect(button).toBeEnabled();
     fireEvent.click(button);
-    expect(onOpenServiceEnd).toHaveBeenCalledTimes(1);
+    expect(await screen.findByLabelText('永豐入款結算預覽')).toHaveTextContent('本次新增待退款NT$ 12,000');
+    expect(quote).toHaveBeenCalledWith(expect.objectContaining({
+      row_identity,service_end_case_no:'CASE',target_obligation_identities:[],
+    }));
+    expect(clientReceiptReconciliationClient.preview).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button',{name:'確認核銷'}));
+    await waitFor(()=>expect(refresh).toHaveBeenCalledOnce());
+    expect(apply).toHaveBeenCalledOnce();
+    expect(outcome).toHaveBeenCalledWith('terminal-job');
+    expect(clientReceiptReconciliationClient.apply).not.toHaveBeenCalled();
+    view.unmount();
+    quote.mockRestore(); apply.mockRestore(); outcome.mockRestore();
 
     vi.mocked(clientReceiptQueryClient.query).mockResolvedValueOnce({
       case_no: 'CASE',
@@ -462,5 +489,6 @@ describe('本案客戶入款核銷',()=>{
     });
     render(<ClientReceiptReconciliationPanel caseNo="CASE" refreshVersion={1} onChanged={vi.fn()} />);
     expect(await screen.findByText('本案缺少客戶帳務資料，無法核銷這筆原入款。')).toBeInTheDocument();
+    expect(screen.getByRole('button',{name:'核對本案入款'})).toBeDisabled();
   });
 });
