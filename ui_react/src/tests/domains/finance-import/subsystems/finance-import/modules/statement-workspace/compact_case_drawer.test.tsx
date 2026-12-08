@@ -2028,11 +2028,21 @@ it.skipIf(!historicalContractPath)('隔離 MySQL 帳務 API 原回應經 strict 
    }
    const table=tableRegion?within(tableRegion):registry;
    expect(customerAmount.parentElement).toHaveTextContent(decoded.customer_amount_ntd==null?'待確認':`${decoded.customer_amount_ntd.toLocaleString('zh-TW')} 元`);
-   for(const item of incoming){
-    const original=registry.getByText(item.identity,{exact:true}).closest('tr');
-    if(item.due_date)expect(original).toHaveTextContent(item.due_date);
-    if(item.remaining_ntd!=null)expect(original).toHaveTextContent(`${item.remaining_ntd.toLocaleString('zh-TW')} 元`);
-   }
+   const originalRows=within(registry.getByRole('region',{name:'歷史客戶原款項'})).queryAllByRole('row').slice(1);
+   expect(originalRows).toHaveLength(incoming.length);
+   incoming.forEach((item,index)=>{
+    const row=within(originalRows[index]);
+    expect(row.getAllByRole('cell')[0]).toHaveTextContent(item.label);
+    expect(row.queryByText(item.identity,{exact:true})).not.toBeInTheDocument();
+    expect(row.getAllByRole('cell')[1]).toHaveTextContent(item.due_date??'日期待確認');
+    if(item.remaining_ntd!=null) {
+     const exemptZero=item.payment_stage!=null&&!decoded.scheme_conflict
+      &&(decoded.full_subsidy===true||decoded.zero_stages?.includes(item.payment_stage)===true)
+      &&item.expected_ntd===0&&item.remaining_ntd===0&&item.actual_ntd===0;
+     expect(row.getAllByRole('cell')[3]).toHaveTextContent(exemptZero
+      ? '免繳' : `待收 ${item.remaining_ntd.toLocaleString('zh-TW')} 元`);
+    }
+   });
    if(scenario.startsWith('date_')){
     const formal=decoded.staff_items[0];
     if(!formal)throw new Error('缺少歷史正式應付契約');
@@ -2056,9 +2066,9 @@ it.skipIf(!historicalContractPath)('隔離 MySQL 帳務 API 原回應經 strict 
     expect(decoded.scheme_conflict).toBe(true);
     expect(screen.queryByText('全額補助／免自備，客戶應付 NT$ 0')).not.toBeInTheDocument();
     for(const item of incoming){
-     const original=table.getByText(item.identity,{exact:true});
+     const original=table.getAllByRole('row').find(row=>row.dataset.paymentIdentity===item.identity);
      expect(original).toBeVisible();
-     if(item.due_date)expect(original.closest('tr')).toHaveTextContent(item.due_date);
+     if(item.due_date)expect(original).toHaveTextContent(item.due_date);
     }
    }else{
     expect(decoded.full_subsidy).toBe(true);
