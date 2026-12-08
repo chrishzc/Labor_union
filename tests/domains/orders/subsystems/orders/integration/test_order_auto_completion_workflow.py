@@ -17,7 +17,6 @@ from domains.payroll.calculation import (
     rate_snapshot,
 )
 from infrastructure.mysql import payroll_rebuild_repository
-from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
 from infrastructure.mysql.order_auto_completion_repository import (
     MySqlOrderAutoCompletionRepository,
 )
@@ -331,9 +330,7 @@ def test_formal_completion_forms_baseline_payment_date_without_a_subsidy_plan(mo
             super().append_outbox(request, candidate, lifecycle_event_id)
 
     monkeypatch.setattr(payroll_rebuild_repository, "MySqlPayrollRebuildRepository", make_payroll_repository)
-    monkeypatch.setattr(MySqlAccountingWorkspaceState, "subsidy_plan",
-                        lambda *args: SimpleNamespace(selected_scheme=None))
-    monkeypatch.setattr("infrastructure.mysql.automatic_client_accounting.synchronize_terminal_subsidy_return",
+    monkeypatch.setattr("infrastructure.mysql.automatic_client_accounting.synchronize_terminal_subsidy_outcomes",
                         lambda *args, **kwargs: None)
     monkeypatch.setattr("infrastructure.mysql.order_auto_completion_repository._is_accounting_intervened",
                         lambda *args: False)
@@ -358,7 +355,7 @@ def test_formal_completion_forms_baseline_payment_date_without_a_subsidy_plan(mo
     ]
 
 
-def test_formal_completion_skips_rebuild_but_checks_refund_owner_when_case_intervened(monkeypatch):
+def test_formal_completion_skips_rebuild_and_synchronizes_subsidy_when_case_intervened(monkeypatch):
     connection = _SqlConnection()
     request = _request()
     called = []
@@ -366,12 +363,12 @@ def test_formal_completion_skips_rebuild_but_checks_refund_owner_when_case_inter
                         lambda *args: True)
     monkeypatch.setattr(payroll_rebuild_repository, "MySqlPayrollRebuildRepository",
                         lambda *args: called.append("payroll"))
-    monkeypatch.setattr("infrastructure.mysql.automatic_client_accounting.synchronize_terminal_subsidy_return",
-                        lambda *args, **kwargs: called.append("client"))
+    monkeypatch.setattr("infrastructure.mysql.automatic_client_accounting.synchronize_terminal_subsidy_outcomes",
+                        lambda *args, **kwargs: called.append("subsidy"))
 
     MySqlOrderAutoCompletionRepository(connection).synchronize_completion_accounting(request, 77)
 
-    assert called == ["client"]
+    assert called == ["subsidy"]
     assert connection.cursor_value.statements == []
 
 

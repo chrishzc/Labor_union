@@ -42,6 +42,8 @@ def test_zero_service_terminated_sync_preserves_account_without_recreating_regis
     })
     load_normal_terms = Mock(side_effect=AssertionError("must not recalculate registered services"))
     synchronize_government = Mock(side_effect=AssertionError("zero-service must not create subsidy"))
+    synchronize_subsidy = Mock()
+    monkeypatch.setattr(writer, "synchronize_terminal_subsidy_outcomes", synchronize_subsidy)
     monkeypatch.setattr(writer, "load_calculable_client_finance_facts", load_normal_terms)
     monkeypatch.setattr(government, "synchronize_government_case_amount", synchronize_government)
     assert writer.synchronize_client_charges(
@@ -50,6 +52,7 @@ def test_zero_service_terminated_sync_preserves_account_without_recreating_regis
     ) == 7
     load_normal_terms.assert_not_called()
     synchronize_government.assert_not_called()
+    synchronize_subsidy.assert_called_once()
     assert cursor.execute.call_count == 1
 
 
@@ -277,8 +280,12 @@ def test_manual_handoff_writer_waits_for_formal_end_and_never_rewrites_an_existi
     caller = SimpleNamespace(connection=connection)
     persist = Mock()
     monkeypatch.setattr(writer,'select_order',lambda *_a,**_k:order)
-    monkeypatch.setattr(workspace.MySqlAccountingWorkspaceState, "subsidy_plan",
-                        lambda *_: SimpleNamespace(selected_scheme=selected_scheme, version=1))
+    def load_subsidy_plan(_state, case_no, *, for_update):
+        assert case_no == "AUTO-1"
+        assert for_update
+        return SimpleNamespace(selected_scheme=selected_scheme, version=1)
+
+    monkeypatch.setattr(workspace.MySqlAccountingWorkspaceState, "subsidy_plan", load_subsidy_plan)
     monkeypatch.setattr(workspace, "build_accounting_workspace",
                         lambda _: SimpleNamespace(query=lambda *_, **__: SimpleNamespace(
                             subsidy_ntd=12000, staff_receivable_ntd=30000, client_items=(), staff_items=(),
@@ -291,22 +298,22 @@ def test_manual_handoff_writer_waits_for_formal_end_and_never_rewrites_an_existi
     monkeypatch.setattr(confirmation, "persist_confirmed_refund", persist)
     options=dict(actor=ActorContext('test:handoff'),key=IdempotencyKey('handoff:test'),
         correlation_id=CorrelationId('handoff:test'),source_family='service-completion',source_id=1)
-    writer.synchronize_terminal_subsidy_return(caller,'AUTO-1',**options)
+    writer.synchronize_terminal_subsidy_outcomes(caller,'AUTO-1',**options)
     assert not reads
     persist.assert_not_called()
 
     order['status']=terminal_status
-    writer.synchronize_terminal_subsidy_return(caller,'AUTO-1',**options)
+    writer.synchronize_terminal_subsidy_outcomes(caller,'AUTO-1',**options)
     persist.assert_called_once()
     refund = persist.call_args.args[2]
     assert refund.amount == MoneyNTD(12000)
     assert refund.due_date == date(2027, 1, 15)
 
     existing_refunds.append({"obligation_identity": refund.obligation_identity, "status": "open"})
-    writer.synchronize_terminal_subsidy_return(caller,'AUTO-1',**options)
+    writer.synchronize_terminal_subsidy_outcomes(caller,'AUTO-1',**options)
     persist.assert_called_once()
 
     existing_refunds.clear()
     selected_scheme = "direct"
-    writer.synchronize_terminal_subsidy_return(caller,'AUTO-1',**options)
+    writer.synchronize_terminal_subsidy_outcomes(caller,'AUTO-1',**options)
     persist.assert_called_once()
