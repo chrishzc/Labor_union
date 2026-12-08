@@ -2311,11 +2311,12 @@ def test_sinopac_underpayment_preserves_unsplit_payable(connection, selected_sch
 
     from api.dependencies.staff_payout import build_staff_payout_application
     from domains.staff_payables.reconciliation import StaffPayoutDifferenceMode, StaffPayoutEventType
+    from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
     from subsystems.staff_payables.payout_reconciliation import (
         StaffPayoutApplyRequest, StaffPayoutReconciliationError, StaffPayoutSelection,
     )
 
-    case, name, identity = seed(connection, False, "split", paid=False, total=26000)
+    case, name, identity = seed(connection, True, "split", paid=False, total=26000)
     if selected_scheme:
         _save_manual_plan(connection, case, selected_scheme, event_only=True)
     with connection.cursor() as q:
@@ -2348,6 +2349,7 @@ def test_sinopac_underpayment_preserves_unsplit_payable(connection, selected_sch
                    json.dumps({"交易參考編號": account}), json.dumps([f"staff:{staff_id}"])))
         bank_id = str(q.lastrowid)
     connection.commit()
+    assert query_case_payment_terms(connection, case).full_subsidy_eligibility is full_subsidy
     app = build_staff_payout_application(connection)
     correlation = CorrelationId(case + ":partial")
     if selected_scheme:
