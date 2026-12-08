@@ -309,6 +309,7 @@ class HistoricalServiceAccountingRepository(Protocol):
 
     def load_attribution(
         self, case_no: str, staff_ids: tuple[int, ...], *, for_update: bool, single_calendar: bool = False,
+        calendar_completed_on: date | None = None,
     ) -> tuple[
         HistoricalServiceAccountingFacts, PayrollTermsSourceFacts, int, dict[int, str],
         tuple[tuple[int, int], ...], tuple[tuple[str, int, int, int], ...],
@@ -383,10 +384,14 @@ class HistoricalServiceAccountingWorkflow:
         ):
             raise ValueError("historical_attribution_days_invalid")
         single_calendar = len(days) == 1 and intent.service_dates_by_staff is not None
-        attribution = (
-            self._repository.load_attribution(intent.case_no, tuple(sorted(days)), for_update=lock, single_calendar=True)
-            if single_calendar else self._repository.load_attribution(intent.case_no, tuple(sorted(days)), for_update=lock)
-        )
+        if intent.service_dates_by_staff is not None:
+            last_selected_day = max((day for row in intent.service_dates_by_staff for day in row.service_dates), default=None)
+            attribution = self._repository.load_attribution(
+                intent.case_no, tuple(sorted(days)), for_update=lock, single_calendar=single_calendar,
+                calendar_completed_on=last_selected_day,
+            )
+        else:
+            attribution = self._repository.load_attribution(intent.case_no, tuple(sorted(days)), for_update=lock)
         facts, source, current_days, people, payable_versions, manual_amounts, previous_funding, pending = attribution
         if "historical_attribution_funding_review_required" in pending and intent.service_dates_by_staff is None:
             raise ValueError("historical_attribution_funding_review_required")
@@ -434,6 +439,8 @@ class HistoricalServiceAccountingWorkflow:
                 "version": schedule.expected_aggregate_version,
                 "generation": schedule.generation_number,
                 "clock": schedule_facts.service_time.canonical_payload() if schedule_facts.service_time else None,
+                "prior_actual_start": facts.order_actual_start_date.isoformat() if facts.order_actual_start_date else None,
+                "prior_actual_end": facts.completed_on.isoformat() if facts.completed_on else None,
                 "dates": [item.payload() for item in _canonical_schedule_dates(intent.service_dates_by_staff)],
             }}
         initial_funding = None
@@ -735,14 +742,14 @@ def _canonical_schedule_dates(
 
 def _require_formal_schedule_compatible_fact(
     fact: HistoricalAssignmentServiceFact, dates: tuple[date, ...],
-    service_time: ServiceTimeTerms | None, hours_per_day: Decimal,
+    service_time: ServiceTimeTerms | None, hours_per_day: Decimal, *, check_date_range: bool = True,
 ) -> None:
     if (
         ServiceTimeTerms(fact.service_start_time, fact.service_end_time, fact.service_end_day_offset) != service_time
         or fact.service_hours_per_day != hours_per_day
     ):
         raise ValueError("historical_formal_schedule_service_time_conflict")
-    if dates[0] < fact.actual_start_date or dates[-1] > fact.actual_end_date:
+    if check_date_range and (dates[0] < fact.actual_start_date or dates[-1] > fact.actual_end_date):
         raise ValueError("historical_formal_schedule_dates_outside_period")
 
 
@@ -757,7 +764,7 @@ def _formal_schedule_candidate(
         raise ValueError("historical_formal_schedule_period_missing")
     if not schedule.can_replace:
         raise ValueError("historical_formal_schedule_generation_conflict")
-    start_date, end_date = schedule.period
+    start_date, _ = schedule.period
     if schedule.service_time is None or schedule.service_time.service_interval(start_date) is None:
         raise ValueError("historical_formal_schedule_service_time_missing")
     canonical = _canonical_schedule_dates(rows)
@@ -770,8 +777,6 @@ def _formal_schedule_candidate(
         len(item.service_dates) != by_staff[item.staff_id].actual_service_days for item in canonical
     ):
         raise ValueError("historical_formal_schedule_assignment_mismatch")
-    if any(day < start_date or day > end_date for day in all_dates):
-        raise ValueError("historical_formal_schedule_dates_outside_period")
     if any(day > today for day in all_dates):
         raise ValueError("historical_formal_schedule_future_date")
     source_by_staff = dict(schedule.current_assignment_ids)
@@ -788,7 +793,9 @@ def _formal_schedule_candidate(
         if allocation.actual_service_hours != hours_per_day * len(dates):
             raise ValueError("historical_formal_schedule_service_time_conflict")
         if allocation.service_fact:
-            _require_formal_schedule_compatible_fact(allocation.service_fact, dates, schedule.service_time, hours_per_day)
+            _require_formal_schedule_compatible_fact(
+                allocation.service_fact, dates, schedule.service_time, hours_per_day, check_date_range=False,
+            )
         assignments.append(AssignmentCandidate(
             f"historical-completed-schedule:{facts.case_no}:{generation_number}:{item.staff_id}",
             source_by_staff.get(item.staff_id), item.staff_id,

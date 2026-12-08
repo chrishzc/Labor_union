@@ -27,7 +27,8 @@ from infrastructure.mysql.assignment_plan_repository import ensure_scheduling_ag
 from infrastructure.mysql.effective_case_service_rate import BIRTH_COUNT_JOINS, BIRTH_COUNT_SQL
 from infrastructure.mysql.historical_assignment_writer import MySqlHistoricalAssignmentWriter
 from infrastructure.mysql.order_lifecycle_impact_writer import (
-    persist_historical_order_actual_start_date, persist_order_lifecycle_impact, persist_order_lifecycle_projection,
+    persist_historical_order_actual_start_date, persist_historical_order_service_dates,
+    persist_order_lifecycle_impact, persist_order_lifecycle_projection,
 )
 from infrastructure.mysql.order_terms_read_model import (
     _select_case_payroll_policy, _select_staff_obligations, _staff_obligation,
@@ -273,7 +274,8 @@ class MySqlHistoricalServiceAccountingRepository:
         with _cursor(self._connection) as cursor:
             try:
                 occupancy, _ = load_occupancy_snapshot(
-                    cursor, staff_ids, schedule.case_no, lock=for_update, actual_start_date=facts.start_date,
+                    cursor, staff_ids, schedule.case_no, lock=for_update,
+                    actual_start_date=min(assignment.service_dates[0] for assignment in schedule.assignments),
                     include_completed=True,
                 )
             except CompletedOccupancyReadConflict as error:
@@ -382,7 +384,7 @@ class MySqlHistoricalServiceAccountingRepository:
             for_update=for_update,
         )
 
-    def load_attribution(self, case_no, staff_ids, *, for_update, single_calendar=False):
+    def load_attribution(self, case_no, staff_ids, *, for_update, single_calendar=False, calendar_completed_on=None):
         suffix = " FOR UPDATE" if for_update else ""
         with _cursor(self._connection) as cursor:
             current = select_current_assignments(cursor, case_no, None)
@@ -484,11 +486,12 @@ class MySqlHistoricalServiceAccountingRepository:
                       for item in obligations),
                 facts.staff_payment_due_date, policy,
             )
-            initial_single = single_calendar and len(current) == 1 and not obligations
-            if initial_single:
+            if calendar_completed_on is not None:
                 cursor.execute("SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s" + suffix, (case_no,))
                 if cursor.fetchone() is not None:
                     raise ValueError("historical_accounting_already_marked")
+            initial_single = single_calendar and len(current) == 1 and not obligations
+            if initial_single:
                 cursor.execute(
                     "SELECT EXISTS(SELECT 1 FROM historical_staff_payout_projections WHERE case_no=%s) "
                     "OR EXISTS(SELECT 1 FROM staff_obligations WHERE case_no=%s) "
@@ -505,10 +508,23 @@ class MySqlHistoricalServiceAccountingRepository:
                 from subsystems.payroll.historical_baseline_obligation_sync import _funding_schedule
                 order = select_order(cursor, case_no, lock=for_update)
                 funding = _funding_schedule(
-                    self._connection, case_no, {**order, "actual_end_date": facts.completed_on},
+                    self._connection, case_no, {**order, "actual_end_date": calendar_completed_on or facts.completed_on},
                     sum(item.contractual_amount.amount for item in obligations) or 1,
                 )
-                if funding.pending_reason is not None or funding.portions:
+                separate_unconfirmed_funding = False
+                if (calendar_completed_on is not None and bool(obligations) and not pending
+                        and not funded and not historical_payouts and not manual_amounts and funding.pending_reason == "historical_payroll_funding_pending"
+                        and funding.due_date is not None and not funding.portions
+                        and all(not item.payout_history_exists and not item.historically_settled
+                                and item.paid_net_amount.is_zero for item in obligations)):
+                    from infrastructure.mysql.accounting_freeze import (
+                        is_case_accounting_intervened, is_subsidy_plan_accounting_frozen,
+                    )
+                    separate_unconfirmed_funding = (
+                        not is_case_accounting_intervened(cursor, case_no, lock=for_update)
+                        and not is_subsidy_plan_accounting_frozen(cursor, case_no, lock=for_update)
+                    )
+                if (funding.pending_reason is not None and not separate_unconfirmed_funding) or funding.portions:
                     pending = tuple(dict.fromkeys((*pending, "historical_attribution_funding_review_required")))
                 elif source.staff_payment_due_date is None:
                     source = replace(source, staff_payment_due_date=funding.due_date)
@@ -648,16 +664,17 @@ class MySqlHistoricalServiceAccountingRepository:
             for item in schedule.assignments
         ))
         try:
+            change = preview.order_actual_start_date_change
+            assert change is not None
             persist_scheduling_replacement(cursor, SchedulingReplacementCommand(
                 schedule, HISTORICAL_COMPLETED_SCHEDULE_FAMILY, facts.lifecycle_version, command,
                 preview.fingerprint, key, actor, reason, correlation,
-                service_time=schedule_facts.service_time, actual_start_date=schedule_facts.start_date,
+                service_time=schedule_facts.service_time, actual_start_date=change.after,
             ))
-            change = preview.order_actual_start_date_change
-            assert change is not None
-            if change.before != change.after:
-                persist_historical_order_actual_start_date(
-                    cursor, case_no=facts.case_no, actual_start_date=change.after,
+            actual_end_date = max(assignment.service_dates[-1] for assignment in schedule.assignments)
+            if change.before != change.after or facts.completed_on != actual_end_date:
+                persist_historical_order_service_dates(
+                    cursor, case_no=facts.case_no, actual_start_date=change.after, actual_end_date=actual_end_date,
                     expected_order_version=facts.lifecycle_version,
                 )
         except CompletedOccupancyReadConflict as error:

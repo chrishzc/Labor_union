@@ -66,6 +66,8 @@ const accountingReasons: Record<string,string> = {
  historical_payroll_obligation_binding_conflict: '現有應付與歷史指派不一致，請核對原應付歸屬。',
  historical_payroll_settled_source_required: '本案已帳務完成，請核對原應付及付款證據。',
  historical_payroll_nonpositive_amount: '計薪結果須大於零，請核對服務與費率來源。',
+ historical_attribution_funding_review_required: '正式班表有服務日期，但原月嫂應付的付款來源或分期仍待核對，這次未重建薪資。',
+ historical_attribution_actual_payout_evidence_missing: '原帳已有歷史付款紀錄，但缺少可核對的實付證明，這次未重建薪資。',
  historical_payroll_attribution_pending: '請在原歷史服務歸屬更正查核應付及付款證據。',
  historical_payroll_baseline_preview_unmatched: '尚未查回對應指派的計薪試算。',
  historical_service_not_completed: '歷史服務尚未完成，請在完工後查核正式應付。',

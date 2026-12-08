@@ -2838,7 +2838,7 @@ def test_historical_accounting_single_calendar_creates_schedule_and_payable_mysq
     case_no = 'hist-calendar-single-' + uuid4().hex[:12]
     staff_id, _ = _seed_single_historical_accounting_correction(case_no, original_hours_per_day=4)
     path = f'/api/v1/orders/{case_no}/historical-service-accounting/attribution'
-    dates = [date(2026, 10, 1) + timedelta(days=offset) for offset in range(12)]
+    dates = [date(2026, 9, 30)] + [date(2026, 10, 1) + timedelta(days=offset) for offset in range(10)] + [date(2026, 10, 26)]
     selections = [{'staff_id': staff_id, 'service_dates': [day.isoformat() for day in dates]}]
     body = {
         'caregivers': [{'staff_id': staff_id, 'actual_service_days': 12}],
@@ -2869,8 +2869,64 @@ def test_historical_accounting_single_calendar_creates_schedule_and_payable_mysq
             'WHERE s.case_no=%s AND s.is_work_day=1 AND s.effective_marker=1 ORDER BY s.work_date', (case_no,),
         )
         assert [(item['staff_id'], item['work_date']) for item in cursor.fetchall()] == [(staff_id, day) for day in dates]
+        cursor.execute('SELECT actual_start_date,actual_end_date FROM orders WHERE case_no=%s', (case_no,))
+        assert cursor.fetchone() == {'actual_start_date': dates[0], 'actual_end_date': dates[-1]}
         cursor.execute('SELECT staff_id,amount_due_ntd FROM staff_obligations WHERE case_no=%s', (case_no,))
         assert tuple(cursor.fetchall()) == ({'staff_id': staff_id, 'amount_due_ntd': 14400},)
+
+
+def test_historical_accounting_multi_calendar_rebuilds_unpaid_baseline_before_funding_is_confirmed(
+    client: TestClient,
+) -> None:
+    from infrastructure.mysql.accounting_workspace_repository import query_subsidy_payable_handoff
+    from infrastructure.mysql.case_staff_accounting_repository import query_case_staff_accounting_availability
+    from subsystems.payroll.historical_baseline_obligation_sync import synchronize_historical_payroll
+
+    case_no = 'hist-calendar-three-' + uuid4().hex[:12]
+    original_staff, _ = _seed_single_historical_accounting_correction(case_no, original_hours_per_day=8)
+    with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+        cursor.execute("UPDATE orders SET service_days=30,actual_end_date='2026-10-30' WHERE case_no=%s", (case_no,))
+        extra_staff = []
+        for name in ('Synthetic cover A', 'Synthetic cover B'):
+            cursor.execute('INSERT INTO staff(name) VALUES(%s)', (name,))
+            staff_id = int(cursor.lastrowid)
+            cursor.execute('INSERT INTO staff_payable_accounts(staff_id) VALUES(%s)', (staff_id,))
+            extra_staff.append(staff_id)
+        before = synchronize_historical_payroll(connection, case_no)
+        assert before['action'] == 'created' and before['amount_ntd'] == 72000, before
+        handoff = query_subsidy_payable_handoff(connection, case_no)
+        assert handoff.scheme == 'unknown' and handoff.subsidy_ntd is not None and handoff.subsidy_ntd > 0
+        connection.commit()
+
+    path = f'/api/v1/orders/{case_no}/historical-service-accounting/attribution'
+    dates = {
+        original_staff: [f'2026-10-{day:02d}' for day in range(1, 29)],
+        extra_staff[0]: ['2026-10-31'],
+        extra_staff[1]: ['2026-11-02'],
+    }
+    body = {
+        'caregivers': [{'staff_id': staff, 'actual_service_days': len(days)} for staff, days in dates.items()],
+        'service_dates_by_staff': [{'staff_id': staff, 'service_dates': days} for staff, days in dates.items()],
+        'evidence': 'Verified original and two substitute shifts',
+    }
+    preview = post(client, path + '/preview', body, case_no + ':preview')
+    assert not preview['accounting_pending'], preview
+    applied = post(client, path + '/apply', {
+        **body, 'preview_fingerprint': preview['preview_fingerprint'], 'reason': 'Confirmed actual dates',
+    }, case_no + ':apply')
+    assert not applied['accounting_pending'], applied
+    with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT staff_id,amount_due_ntd FROM staff_obligations WHERE case_no=%s AND status='open'",
+            (case_no,),
+        )
+        assert {row['staff_id']: row['amount_due_ntd'] for row in cursor.fetchall()} == {
+            original_staff: 67200, extra_staff[0]: 2400, extra_staff[1]: 2400,
+        }
+        statuses = query_case_staff_accounting_availability(connection, case_no)
+        for row in statuses:
+            assert 'historical_payroll_assignment_source_missing' not in row.pending_reasons, row
+        assert {row.staff_id for row in statuses if row.status == 'formal'} == set(dates)
 
 
 def test_historical_accounting_multi_calendar_preserves_payout_without_bank_evidence_mysql(client: TestClient) -> None:

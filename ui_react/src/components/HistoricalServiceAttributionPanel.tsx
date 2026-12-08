@@ -5,6 +5,7 @@ import {
 } from '../api/orders/historical_service_accounting_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { OrderCaregiverScheduleCalendars } from './OrderCaregiverScheduleCalendars';
+import { formatAccountingReasonForUser } from './case_accounting_presentation';
 import { useStaffIdentityDirectory, useStaffIdentityLabels } from './StaffIdentityProvider';
 
 type CorrectionMode = 'dates' | 'counts' | 'service-facts' | 'order-start';
@@ -27,6 +28,7 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
   const directory = useStaffIdentityDirectory();
   const staff = useStaffIdentityLabels();
   const schedulePeriod = facts.schedule_period;
+  const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Taipei' }).format(new Date());
   const officialDates = facts.official_service_dates ?? [];
   const hasOfficialDates = officialDates.length > 0;
   const completed = facts.lifecycle_status === '歷史訂單－服務完成';
@@ -71,6 +73,7 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
   }
   const originalStaff = new Set(facts.assignments.map(item => item.staff_id));
   const dates = Object.keys(allocation).sort();
+  const latestSelectedDate = dates.at(-1);
   const totalServiceDays = facts.assignments.every(item => item.actual_service_days != null)
     ? facts.assignments.reduce((sum, item) => sum + (item.actual_service_days ?? 0), 0)
     : facts.contracted_service_days;
@@ -86,7 +89,7 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
     : rows.length === 0 ? '請先選擇月嫂。'
     : rows.length < 2 && (!useCalendar || !completed) ? (allowDaysOnly
       ? '請新增至少一位月嫂，再填寫各自的服務天數。' : '請新增至少一位月嫂，再分配各人的實際服務日期。')
-    : useCalendar && dates.some(date => date < schedulePeriod.start_date || date > schedulePeriod.end_date) ? '所選日期超出可核對的服務期間，請先核對原正式日期。'
+    : useCalendar && dates.some(date => date > today) ? '歷史完工案不能選取未來服務日。'
     : useCalendar && dates.length !== totalServiceDays ? `已分配 ${dates.length}／全案 ${totalServiceDays} 天，${dates.length < totalServiceDays ? `尚差 ${totalServiceDays - dates.length} 天` : `多選 ${dates.length - totalServiceDays} 天`}。請依服務紀錄核對。`
     : useCalendar && rows.some(row => !dates.some(date => allocation[date] === row.staff_id)) ? '每位月嫂至少需選取一個實際服務日。'
     : allowDaysOnly && rows.some(item => !Number.isInteger(item.actual_service_days) || item.actual_service_days <= 0) ? '請填寫每位月嫂可證實的正整數天數。'
@@ -202,8 +205,14 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
   const title = completed ? '更正排班與薪資' : schedulePeriod ? '多月嫂排班與帳務' : '按月嫂天數拆應付';
   return <section className="formal-recommendation-inline-form" aria-label={title}>
     <h3>{title}</h3>
+    {hasOfficialDates && !!facts.accounting_pending?.length && <div role="status">
+      <p>正式班表已儲存，以下原因使月嫂薪資尚未更新：</p>
+      <ul>{facts.accounting_pending.map(code => <li key={code}>{formatAccountingReasonForUser(code, `薪資待核對（${code}）。`)}</li>)}</ul>
+    </div>}
     {useCalendar && !hasOfficialDates && <p>尚未建立正式班表；選取的日期會在預覽並確認後儲存。</p>}
-    {useCalendar ? <p>依服務紀錄選取每位月嫂實際服務的日期。</p>
+    {useCalendar && schedulePeriod && latestSelectedDate && latestSelectedDate > schedulePeriod.end_date &&
+      <p role="status">已選日期晚於原結束日。確認儲存後，實際結束日將更新為 {latestSelectedDate}。</p>}
+    {useCalendar ? <p>依服務紀錄選取實際服務日，請假日直接跳過。日期不受原起訖日限制。</p>
       : allowDaysOnly && <p>輸入各月嫂可證實的天數。逐日日期待核對時，先依天數處理應付。</p>}
     {!pending ? <fieldset disabled={busy}>
       {canCorrectOrderStart && !correctOrderStart && <button type="button" onClick={() => setMode('order-start')}>更正全案實際開始日</button>}
@@ -216,7 +225,7 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
       {schedulePeriod && useCalendar && <OrderCaregiverScheduleCalendars
         caseNo={facts.case_no} actualStartDate={facts.order_actual_start_date ?? schedulePeriod.start_date}
         blocks={rows.map(row => ({ key: row.staff_id, staffId: row.staff_id, name: facts.assignments.find(item => item.staff_id === row.staff_id)?.staff_name }))}
-        dates={dates} totalServiceDays={totalServiceDays} selectablePeriod={[schedulePeriod.start_date, schedulePeriod.end_date]} allocation={allocation}
+        dates={dates} totalServiceDays={totalServiceDays} historicalDates={{ initialDate: schedulePeriod.start_date, through: today }} allocation={allocation}
         onSelect={selectDate} management={{
           options: [...(directory?.people.values() ?? [])].map(person => ({ staffId: person.id, name: person.name ?? undefined })),
           limit: 20, onAdd: addStaff, onRemove: removeStaff, canRemove: staffId => !originalStaff.has(staffId),

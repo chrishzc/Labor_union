@@ -740,7 +740,7 @@ describe('historical Drawer immutable evidence boundary', () => {
     expect(mocks.intakeApply).not.toHaveBeenCalled();
   });
 
-  it('單月嫂歷史完工案選滿十二個服務日後可預覽並確認正式班表與薪資', async () => {
+  it('單月嫂歷史完工案可選原起訖日之外的實際日期，總數核對後儲存', async () => {
     await configureHistoricalCalendarDirectory();
     const accounting = completedAccounting();
     const facts = {
@@ -748,7 +748,7 @@ describe('historical Drawer immutable evidence boundary', () => {
       schedule_period: { start_date: '2026-09-03', end_date: '2026-09-14' },
       assignments: [{ ...accounting.assignments[0], actual_service_days: 12 }],
     };
-    const serviceDates = Array.from({ length: 12 }, (_, index) => `2026-09-${String(index + 3).padStart(2, '0')}`);
+    const serviceDates = ['2026-09-02', ...Array.from({ length: 10 }, (_, index) => `2026-09-${String(index + 4).padStart(2, '0')}`), '2026-09-16'];
     const officialDates = [{ staff_id: 42, service_dates: serviceDates }];
     const caregivers = [{ staff_id: 42, actual_service_days: 12 }];
     const command = { evidence: '逐日簽到紀錄', caregivers, service_dates_by_staff: officialDates };
@@ -779,12 +779,18 @@ describe('historical Drawer immutable evidence boundary', () => {
     expect(editor.queryByText(/此入口需至少兩位月嫂/)).not.toBeInTheDocument();
     fireEvent.change(editor.getByLabelText('服務日期依據'), { target: { value: command.evidence } });
     fireEvent.change(editor.getByLabelText('更正原因'), { target: { value: '補登逐日班表' } });
+    expect(calendar.getByRole('button', { name: '上一個月' })).toBeEnabled();
     for (const date of serviceDates.slice(0, 11)) {
-      fireEvent.click(calendar.getByRole('button', { name: new RegExp(`服務日期 ${date}`) }));
+      const serviceDate = calendar.getByRole('button', { name: new RegExp(`服務日期 ${date}`) });
+      expect(serviceDate).toBeEnabled();
+      fireEvent.click(serviceDate);
     }
     expect(previewButton).toBeDisabled();
     expect(mocks.attributionPreview).not.toHaveBeenCalled();
-    fireEvent.click(calendar.getByRole('button', { name: /服務日期 2026-09-14/ }));
+    const laterDate = calendar.getByRole('button', { name: /服務日期 2026-09-16/ });
+    expect(laterDate).toBeEnabled();
+    fireEvent.click(laterDate);
+    expect(editor.getByText(/實際結束日將更新為 2026-09-16/)).toBeVisible();
     expect(previewButton).toBeEnabled();
     fireEvent.click(previewButton);
 
@@ -828,7 +834,7 @@ describe('historical Drawer immutable evidence boundary', () => {
     expect(within(editor).getByText(/已分配 0／全案 2 天 ·/)).toBeVisible();
     expect(within(editor).queryByRole('spinbutton', { name: /服務天數/ })).not.toBeInTheDocument();
     const first = within(editor).getByRole('region', { name: /陳月嫂/ });
-    expect(within(first).getByRole('button', { name: /服務日期 2026-09-02/ })).toBeDisabled();
+    expect(within(first).getByRole('button', { name: /服務日期 2026-09-02/ })).toBeEnabled();
     await waitFor(() => expect(within(editor).getByRole('button', { name: /新增月嫂/ })).toBeEnabled());
     fireEvent.click(within(editor).getByRole('button', { name: /新增月嫂/ }));
     fireEvent.change(within(editor).getByRole('combobox', { name: '選擇月嫂' }), { target: { value: '43' } });
