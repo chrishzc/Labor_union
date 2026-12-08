@@ -805,7 +805,10 @@ _ATTRIBUTED_PERSON_MISSING_PAYABLE = {"assignment_id": 18, "staff_id": 4, "oblig
     (None, (_ATTRIBUTED_PAYABLE,), "already_synced"),
 ])
 def test_attribution_requires_current_formal_payables(pending_count, payables, expected_reason):
-    connection = ReadOnlyConnection(_ORDER, {"event_id": 41, "pending_count": pending_count}, payables)
+    attribution = {"event_id": 41, "pending_count": pending_count, "result_snapshot": {
+        "service_attribution_evidence": "Former assignment split",
+    }}
+    connection = ReadOnlyConnection(_ORDER, attribution, payables)
 
     result = synchronize_historical_payroll(connection, "CASE-1")
 
