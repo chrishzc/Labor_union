@@ -251,6 +251,8 @@ jobs:
           python -m pytest -vv
           tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_partial_payment_overpayment_creates_and_adjusts_general_pending_refund
           tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_open_stage_reduction_preserves_other_stage_adjustment
+          tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_floor_fee_updates_untouched_payroll
+          tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_closed_fee_formal_preview_does_not_require_daily_schedule
       - name: Verify late Sinopac receipts through real bank review
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         env:
