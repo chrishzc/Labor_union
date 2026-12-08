@@ -451,6 +451,17 @@ def test_batch_case_list_query_count_is_fixed_for_20_and_40_cases(_lookup_error_
     assert counts[40][0] > counts[20][0] > counts[20][1]
 
 
+def test_evidence_parser_accepts_new_type_without_inventing_subsidy_proof() -> None:
+    new_client_entry = repository._EvidenceEntry.model_validate({
+        "id": 12, "net_ntd": 100, "entry_type": "future_ledger_type", "finance_import_row_id": 99,
+    })
+    staff = repository._StaffEvidence.model_validate({
+        "finance_import_row_id": 98, "event_type": "new_owner_metadata",
+    })
+    evidence = repository._assemble_evidence((new_client_entry,), (staff,), False, False)
+    assert evidence == repository.ReconciledSubsidyEvidence((), ("bank:98",), (), False, False)
+
+
 def test_empty_case_list_batch_does_not_touch_the_connection() -> None:
     connection = _CountingConnection(())
     assert repository.query_case_list_accounting_batch(cast(repository._CursorConnection, connection), {}) == {}
