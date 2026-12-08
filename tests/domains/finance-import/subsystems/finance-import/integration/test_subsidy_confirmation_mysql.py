@@ -2306,6 +2306,7 @@ def test_unset_scheme_never_auto_selects_or_creates_obligations_despite_complete
     (None, False), ("split", False), ("split", True),
 ], ids=["no-scheme", "unsplit-scheme-one", "full-subsidy-blocked"])
 def test_sinopac_underpayment_preserves_unsplit_payable(connection, selected_scheme, full_subsidy):
+    import hashlib
     import json
 
     from api.dependencies.staff_payout import build_staff_payout_application
@@ -2343,7 +2344,8 @@ def test_sinopac_underpayment_preserves_unsplit_payable(connection, selected_sch
         q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,batch_id,format_id,transaction_date,"
                   "debit,direction,memo,bank_references,matched_identity_ids,warnings,raw_payload,classification_type) "
                   "VALUES(%s,%s,'sinopac','2026-10-15',12000,'outgoing',%s,%s,%s,'[]','{}','staff_payout')",
-                  (uuid4().hex, batch, name, json.dumps({"交易參考編號": account}), json.dumps([f"staff:{staff_id}"])))
+                  (hashlib.sha256((case + ":underpayment").encode()).hexdigest(), batch, name,
+                   json.dumps({"交易參考編號": account}), json.dumps([f"staff:{staff_id}"])))
         bank_id = str(q.lastrowid)
     connection.commit()
     app = build_staff_payout_application(connection)
