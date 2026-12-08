@@ -570,8 +570,9 @@ def _bind_twin_override(cursor: pymysql.cursors.DictCursor, case_no: str) -> Non
         ("policy", "115995452", "F223455452", 144000),
         ("legacy", "115995453", "F223455453", 96000),
         ("override-split", "115995454", "F223455454", 144000),
+        ("override-floor", "115995455", "F223455455", 72600),
     ),
-    ids=("effective-override", "bound-policy", "legacy-snapshot", "split-funding"),
+    ids=("effective-override", "bound-policy", "legacy-snapshot", "split-funding", "prorated-floor"),
 )
 def test_historical_twin_baseline_uses_case_pricing_mysql(
     mysql_connection: pymysql.connections.Connection,
@@ -588,6 +589,8 @@ def test_historical_twin_baseline_uses_case_pricing_mysql(
             service_days=40, start_day=date(2026, 10, 1), end_day=end_date,
             staff_specs=({"name": "Synthetic historical twin caregiver", "identity_card": staff_card},),
         )
+        if binding == "override-floor":
+            cursor.execute("UPDATE orders SET floor_fee=1200 WHERE case_no=%s", (case_no,))
         cursor.execute(
             "INSERT INTO beclass_records(bound_case_no,record_origin,survey_details) VALUES(%s,'admin_manual',%s)",
             (case_no, json.dumps({"特殊計費:胎數": "雙胞胎"})),
@@ -614,7 +617,7 @@ def test_historical_twin_baseline_uses_case_pricing_mysql(
                 (policy_id, json.dumps(policy)),
             )
             cursor.execute("UPDATE orders SET pricing_policy_id=%s WHERE case_no=%s", (policy_id, case_no))
-        elif binding in {"override", "override-split"}:
+        elif binding in {"override", "override-split", "override-floor"}:
             _bind_twin_override(cursor, case_no)
         if binding == "override-split":
             _seed_client_full_payment(
@@ -625,6 +628,33 @@ def test_historical_twin_baseline_uses_case_pricing_mysql(
                 "VALUES(%s,1,'split','synthetic',%s)", (case_no, f"manual-split:{case_no}"),
             )
         assignment = staff[0]
+        if binding == "override-floor":
+            cursor.execute(
+                "INSERT INTO historical_service_day_events(event_identity,case_no,historical_adoption_receipt_id,"
+                "expected_day_revision,resulting_day_revision,total_actual_service_days,total_actual_service_hours,"
+                "historical_floor_fee_ntd,client_obligation_amount_ntd,staff_obligation_amount_ntd,"
+                "preview_fingerprint,command_fingerprint,idempotency_key,actor_id,reason,correlation_id,result_snapshot) "
+                "SELECT %s,case_no,id,0,1,20,160,600,48600,48600,%s,%s,%s,'synthetic',"
+                "'preserved legacy historical day correction',%s,'{}' "
+                "FROM historical_order_adoption_receipts WHERE case_no=%s",
+                (f"{case_no}:legacy-days", _fingerprint(f"{case_no}:days-preview"),
+                 _fingerprint(f"{case_no}:days-command"), f"{case_no}:days", f"{case_no}:days-corr", case_no),
+            )
+            event_id = cursor.lastrowid
+            assert event_id is not None
+            cursor.execute(
+                "INSERT INTO historical_service_day_items(event_id,assignment_id,staff_id,item_ordinal,"
+                "actual_service_days,actual_service_hours,floor_fee_allocated_ntd,staff_obligation_amount_ntd,"
+                "payroll_policy_version,payroll_policy_kind,hourly_rate_ntd) "
+                "VALUES(%s,%s,%s,1,20,160,600,48600,'pr425-rate-300',%s,300)",
+                (event_id, assignment["assignment_id"], assignment["staff_id"], PayrollPolicyKind.CITIZEN.value),
+            )
+            cursor.execute(
+                "INSERT INTO historical_service_day_projections(case_no,current_event_id,"
+                "historical_adoption_receipt_id,day_revision,total_actual_service_days,total_actual_service_hours) "
+                "SELECT case_no,id,historical_adoption_receipt_id,1,20,160 FROM historical_service_day_events WHERE id=%s",
+                (event_id,),
+            )
         cursor.execute(
             "SELECT hourly_rate_ntd FROM assignment_payroll_rate_snapshots WHERE assignment_id=%s",
             (assignment["assignment_id"],),
