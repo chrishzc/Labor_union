@@ -205,10 +205,12 @@ def query_finance_case_list_page(
                 source is None or source.accounting_read_failed or progress is None
             )
             unknown_timeline += entered is None
+            stage = progress.stage if progress is not None else None
+            known_stage = stage if stage == 'deposit' or stage == 'first' or stage == 'second' or stage == 'scheme' else None
             fact = CaseListFact(
                 order.case_no, entered is not None, entered is True,
                 snapshot.ongoing_completed if snapshot is not None else None,
-                progress.stage if progress is not None else None,
+                known_stage,
                 progress.sources_complete if progress is not None else None,
                 date.fromisoformat(progress.due_date) if not failed and progress is not None and progress.due_date else None,
                 accounting_read_failed=failed,

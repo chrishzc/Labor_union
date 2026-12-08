@@ -6,10 +6,10 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 import logging
 from datetime import date
-from typing import Any, Protocol, TypeVar
+from typing import Any, Literal, Protocol, TypeVar
 
 from pydantic import BaseModel
-from pymysql.cursors import Cursor
+from pymysql.cursors import DictCursor
 
 from domains.client_finance.obligation_balance_projection import BalanceReconciliationNeeded, ObligationBalance, ObligationBalanceFacts
 from domains.finance_import.statement_archive import CaseArrangement, CaseSubsidyPlan, ReconciledSubsidyEvidence
@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 
 class _CursorConnection(Protocol):
-    def cursor(self) -> Cursor: ...
+    def cursor(self) -> DictCursor: ...
 
 
 class _ClientObligation(BaseModel):
@@ -510,7 +510,8 @@ def query_case_list_accounting(connection: _CursorConnection, case_no: str, orde
             schedule = select_scheduling_aggregate(cursor, case_no, lock=False)
         estimate_stage = "detailed" if schedule["effective_generation_id"] is not None else "rough"
     read_marker = getattr(state, "marker", None)
-    marker = read_marker(case_no) if callable(read_marker) else None
+    marker_value = read_marker(case_no) if callable(read_marker) else None
+    marker = marker_value if isinstance(marker_value, HistoricalAccountingMarker) else None
     return projection.source(
         total, mismatch, coverage_reason, estimate_stage, marker,
         marker is not None and build_accounting_workspace(connection).root_close_balances_cleared(marker),
@@ -559,7 +560,7 @@ class _CaseListProjection:
         }
 
     def source(
-        self, total: int | None, historical_mismatch: bool, coverage_reason: str | None, estimate_stage: str | None,
+        self, total: int | None, historical_mismatch: bool, coverage_reason: str | None, estimate_stage: Literal["rough", "detailed"] | None,
         marker: HistoricalAccountingMarker | None, root_balances_cleared: bool,
         *, read_errors: tuple[str, ...] = (),
     ) -> CaseListSource:
@@ -605,7 +606,7 @@ def _case_filter(case_nos: tuple[str, ...]) -> str:
 
 
 def _group_rows(
-    cursor: Cursor, sql: str, case_nos: tuple[str, ...], *, repeats: int = 1, **format_args: str,
+    cursor: DictCursor, sql: str, case_nos: tuple[str, ...], *, repeats: int = 1, **format_args: str,
 ) -> dict[str, list[_Row]]:
     rows: dict[str, list[_Row]] = defaultdict(list)
     if case_nos:
@@ -615,13 +616,13 @@ def _group_rows(
     return rows
 
 
-def _client_cash_cases(cursor: Cursor, case_nos: tuple[str, ...]) -> set[str]:
+def _client_cash_cases(cursor: DictCursor, case_nos: tuple[str, ...]) -> set[str]:
     sql = " UNION ".join((_ALLOCATED_CASH_SQL, _RECOVERY_CASH_SQL, _UNALLOCATED_CASH_SQL))
     return set(_group_rows(cursor, sql, case_nos, repeats=3, limit=""))
 
 
 def _batch_evidence_links(
-    cursor: Cursor,
+    cursor: DictCursor,
     evidence_rows: Mapping[str, tuple[tuple[_EvidenceEntry, ...], tuple[_StaffEvidence, ...]]],
 ) -> set[str]:
     cases_by_bank: dict[int, set[str]] = defaultdict(set)
