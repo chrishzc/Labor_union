@@ -192,7 +192,7 @@ describe('正式案件與政府清單',()=>{
   expect(row).toHaveTextContent('結束 待確認');
   expect(row).toHaveTextContent('資料待核對');
   const readFailed = screen.getByRole('row',{name:/115000702/});
-  expect(readFailed).toHaveTextContent('帳務讀取失敗');
+  expect(readFailed).toHaveTextContent('帳務待查核（點擊開啟）');
   const zeroPending = screen.getByRole('row',{name:/115000703/});
   expect(zeroPending).toHaveTextContent('資料待核對');
   for (const unsettled of [row, readFailed, zeroPending]) {
