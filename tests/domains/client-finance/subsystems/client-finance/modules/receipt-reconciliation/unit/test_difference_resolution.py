@@ -501,3 +501,26 @@ def test_formal_early_completion_creates_refund_once():
     )
     assert _completion_reconcile(replay) is False
     assert not any('INSERT INTO client_obligations' in sql for sql, _ in replay.statements)
+
+
+
+@pytest.mark.parametrize(
+    ('unpaid', 'received', 'open_refund', 'refunded', 'subsidy_conflict', 'expected'),
+    [
+        (0, 0, 0, 0, False, True),
+        (0, 6000, 6000, 0, False, True),
+        (0, 6000, 4000, 2000, False, True),
+        (0, 6000, 0, 6000, False, True),
+        (9600, 6000, 6000, 0, False, False),
+        (0, 6000, 0, 0, False, False),
+        (0, 6000, 6000, 0, True, False),
+        (0, -1, 0, 0, False, False),
+    ],
+)
+def test_full_subsidy_client_cash_reconciled(unpaid, received, open_refund, refunded, subsidy_conflict, expected):
+    from domains.client_finance.subsidy_coverage import is_full_subsidy_client_cash_reconciled
+
+    assert is_full_subsidy_client_cash_reconciled(
+        unpaid_receivable_ntd=unpaid, net_received_ntd=received, open_general_refund_ntd=open_refund,
+        net_general_refunded_ntd=refunded, has_subsidy_return_conflict=subsidy_conflict,
+    ) is expected

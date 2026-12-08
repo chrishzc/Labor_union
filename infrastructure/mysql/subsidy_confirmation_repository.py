@@ -562,7 +562,10 @@ def preview_manual_subsidy_plan(
     )
     if full_subsidy and scheme == 'advance':
         blocker = 'full_subsidy_advance_not_allowed'
-    elif full_subsidy and not case.full_subsidy:
+    elif full_subsidy and (
+        not case.full_subsidy
+        or ((cash := getattr(case, 'full_subsidy_client_cash', None)) is not None and not cash.reconciled)
+    ):
         blocker = 'full_subsidy_scheme_source_conflict'
     elif scheme == 'direct':
         if full_subsidy and (

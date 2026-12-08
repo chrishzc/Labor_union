@@ -23,8 +23,10 @@ def persist_client_finance_terms_impact(cursor, command, *, synchronize_governme
     )
     cancellation = getattr(command.candidate, "cancellation_settlement", None)
     formal_end = None if cancellation else getattr(command, "completion_correction_end_date", None)
+    full_subsidy_settlement = getattr(command.candidate, "full_subsidy_cash_settlement", None)
     defer_refund = formal_end is not None or (
-        not cancellation and getattr(command, "defer_refund_until_completion", False)
+        not cancellation and (full_subsidy_settlement is not None
+                              or getattr(command, "defer_refund_until_completion", False))
     )
     before_effective, frozen_identities = (
         _stage_snapshot(cursor, command.candidate.case_no) if formal_end is not None else ({}, set())
@@ -68,7 +70,8 @@ def persist_client_finance_terms_impact(cursor, command, *, synchronize_governme
             frozen_identities=frozen_identities, key=command.idempotency_key.value,
             actor=command.actor.actor_id, reason=command.reason,
             version=command.candidate.resulting_account_version,
-            formal_end_date=formal_end, require_amount_change=True,
+            formal_end_date=formal_end, require_amount_change=full_subsidy_settlement is None,
+            force_zero_client_payable=full_subsidy_settlement is not None,
         )
     changed = False
     if getattr(command.candidate, "subsidy_return_plan", None) is not None:

@@ -3,6 +3,7 @@
  * Description: 嚴格解碼 Orders Terms Query／Preview／Apply，並保存 fresh version 與冪等標頭契約。
  */
 import { z } from 'zod';
+import { FullSubsidyCashSettlementSchema } from '../client_finance/full_subsidy_cash_settlement';
 import { notifyCaseAccountingChanged } from '../shared/case_accounting_changes';
 import { sessionClient } from '../auth/session_client';
 import { decodePayload } from '../shared/runtime_decoder';
@@ -76,7 +77,7 @@ export const OrderTermsPreviewSchema = z.strictObject({
   client_finance_version: VersionSchema.nullable(),
   payroll_version: VersionSchema.nullable(),
   scheduling: z.record(z.string(), z.unknown()),
-  client_finance_impact: z.record(z.string(), z.unknown()).nullable(),
+  client_finance_impact: z.looseObject({ full_subsidy_cash_settlement: FullSubsidyCashSettlementSchema.nullish() }).nullable(),
   payroll_impact: z.record(z.string(), z.unknown()).nullable(),
   historical_accounting_pending: z.array(z.string().min(1)).optional(),
   lifecycle_impact: z.record(z.string(), z.unknown()),

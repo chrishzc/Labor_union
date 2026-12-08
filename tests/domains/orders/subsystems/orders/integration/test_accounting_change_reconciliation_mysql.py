@@ -1095,6 +1095,132 @@ def _settle_advance_staff_sinopac(connection, workspace):
     return item.identity, bank_row
 
 
+@pytest.mark.parametrize('connection', [18], indirect=True)
+@pytest.mark.parametrize('save_before_final_shift', [False, True])
+def test_early_end_settles_paid_deposit_on_full_subsidy(connection, monkeypatch, save_before_final_shift):
+    from decimal import Decimal
+    from domains.client_finance.obligation_planning import build_client_finance_terms_candidate
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
+    from infrastructure.mysql.accounts_payable_export_sources import MySqlClientRefundExportSource
+    from infrastructure.mysql.client_finance_terms_writer import persist_client_finance_terms_impact
+    from infrastructure.mysql.order_terms_read_model import load_calculable_client_finance_facts, select_order
+    from subsystems.client_finance.pricing_configuration import pricing_payload
+    from subsystems.orders.terms_workflow import ClientFinanceImpactPersistenceCommand
+    from subsystems.staff_payables.accounts_payable_export import aggregate_accounts_payable_rows
+
+    # Bind an original policy and materialize the initial client stages. This
+    # fixture concerns an existing deposit before Payroll creates a payable.
+    rates = HourlyRates(150, 150)
+    policy = PricingPolicy(date(2026, 9, 1), (
+        CasePricingTerms('一般市民', IdentityRule.CITIZEN, Decimal(40), rates, rates),
+        CasePricingTerms('補助市民', IdentityRule.SOCIAL, Decimal(40), rates, rates, deposit_service_days=5),
+        CasePricingTerms('非市民', IdentityRule.NON_CITIZEN, Decimal(0), rates, rates),
+    ), rates, rates)
+    with connection.cursor() as cursor:
+        cursor.execute("UPDATE clients SET identity_status='補助市民' WHERE case_no=%s", (_CASE_NO,))
+        cursor.execute(
+            "INSERT INTO beclass_records(bound_case_no,record_origin,refund_bank_code,refund_account_no) "
+            "VALUES(%s,'admin_manual','0040000','000001')", (_CASE_NO,),
+        )
+        cursor.execute("UPDATE orders SET status='服務中',actual_start_date='2026-10-01',"
+                       "service_start_time='09:00:00',service_end_time='17:00:00',service_end_day_offset=0 "
+                       "WHERE case_no=%s", (_CASE_NO,))
+        cursor.execute("SELECT COALESCE(MAX(id),0)+1 AS id FROM accounting_pricing_policies")
+        policy_id = cursor.fetchone()['id']
+        cursor.execute(
+            "INSERT INTO accounting_pricing_policies(id,effective_on,policy_json,actor,reason,created_at_utc) "
+            "VALUES(%s,%s,%s,'synthetic','initial pricing',UTC_TIMESTAMP(6))",
+            (policy_id, policy.effective_on, json.dumps(pricing_payload(policy))),
+        )
+        cursor.execute(
+            "UPDATE orders SET pricing_policy_id=%s WHERE case_no=%s",
+            (policy_id, _CASE_NO),
+        )
+        finance, _ = load_calculable_client_finance_facts(cursor, select_order(cursor, _CASE_NO, lock=True), lock=True)
+        candidate = build_client_finance_terms_candidate(finance, 'full-subsidy-original-terms')
+        persist_client_finance_terms_impact(cursor, ClientFinanceImpactPersistenceCommand(
+            candidate, IdempotencyKey('full-subsidy-original-terms'), ActorContext('synthetic'),
+            'initial pricing', CorrelationId('full-subsidy-original-terms'), 'case-pricing', policy_id,
+        ))
+    connection.commit()
+
+    workspace = build_accounting_workspace(connection)
+    original = {item['payment_stage']: item for item in receipt_application(connection).query(_CASE_NO)['obligations']}
+    assert original['deposit']['amount_due_ntd'] == 6000
+    assert original['first']['amount_due_ntd'] == 9600
+    deposit = original['deposit']['obligation_identity']
+    first = original['first']['obligation_identity']
+    bank_row = bank_source(connection, 6000, (deposit,))
+    receive(connection, bank_row, (deposit,), 'full-subsidy-original-deposit')
+    cash_before = cash_snapshot(connection)
+    plan = workspace.preview_subsidy_plan(_CASE_NO, 'split', 0)
+    assert plan.blocker is None
+    workspace.save_subsidy_plan(_CASE_NO, 'split', 0,
+        'initial-split', 'synthetic', plan.fingerprint.value)
+
+    workflow = terms_workflow(connection, now=datetime(2026, 10, 5,
+        12 if save_before_final_shift else 18, tzinfo=TAIPEI_TIME_ZONE))
+    repository = MySqlOrderTermsRepository(connection)
+
+    def change_days(count, key):
+        facts = repository.load_for_query(_CASE_NO)
+        assignment_id, = (segment.assignment_id for segment in facts.registry.scheduling.segments)
+        dates = tuple(date(2026, 10, 1) + timedelta(days=day) for day in range(count))
+        proposed = replace(facts.registry.order.terms, service_days=count)
+        replacement = dict(replacement_service_dates=dates, replacement_allocations=((assignment_id, count),),
+            replacement_assignment_dates=((assignment_id, dates),), allow_started_service_change=True)
+        preview = workflow.preview(_CASE_NO, proposed, **replacement)
+        request = OrderTermsApplyRequest(_CASE_NO, proposed, ExpectedVersion(preview.order_version),
+            ExpectedVersion(preview.scheduling_version), ExpectedVersion(preview.client_finance_version),
+            ExpectedVersion(preview.payroll_version), preview.fingerprint, IdempotencyKey(key),
+            ActorContext('synthetic'), '確認服務天數', CorrelationId(key), **replacement)
+        return preview, request
+
+    preview, request = change_days(5, 'shorten-into-full-subsidy')
+    settlement = preview.client_finance_impact.full_subsidy_cash_settlement
+    assert (settlement.before_unpaid_receivable_ntd, settlement.after_unpaid_receivable_ntd) == (9600, 0)
+    assert (settlement.before_open_general_refund_ntd, settlement.after_open_general_refund_ntd) == (0, 6000)
+    receipt = workflow.apply(request)
+    assert workflow.apply(request) == receipt
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT amount_due_ntd FROM client_obligations WHERE obligation_identity=%s", (first,))
+        assert cursor.fetchone()['amount_due_ntd'] == 0
+    if save_before_final_shift:
+        pending = workspace.query(_CASE_NO)
+        assert 'client_cash_requires_review' in pending.accounting_pending_reasons
+        assert not any(item.obligation_type == 'refund' for item in pending.client_items)
+        assert workspace.preview_subsidy_plan(_CASE_NO, 'split', pending.subsidy_plan.version).blocker == (
+            'full_subsidy_scheme_source_conflict'
+        )
+    else:
+        _, restore = change_days(18, 'restore-service-days')
+        workflow.apply(restore)
+        _, repeat = change_days(5, 'shorten-into-full-subsidy-again')
+        workflow.apply(repeat)
+
+    _finish_service_via_durable_worker(connection, monkeypatch, date(2026, 10, 5))
+    confirmed = workspace.query(_CASE_NO)
+    assert confirmed.full_subsidy and confirmed.customer_amount_ntd == 0
+    assert 'client_cash_requires_review' not in confirmed.accounting_pending_reasons
+    original_deposit, = [item for item in confirmed.client_items if item.identity == deposit]
+    assert original_deposit.actual_ntd == 6000
+    refund, = [item for item in confirmed.client_items if item.obligation_type == 'refund']
+    assert refund.remaining_ntd == refund.expected_ntd == 6000
+    assert cash_snapshot(connection) == cash_before
+    version = confirmed.subsidy_plan.version
+    advance = workspace.preview_subsidy_plan(_CASE_NO, 'advance', version)
+    assert advance.blocker == 'full_subsidy_advance_not_allowed'
+    split = workspace.preview_subsidy_plan(_CASE_NO, 'split', version)
+    assert split.blocker is None
+    assert workspace.save_subsidy_plan(_CASE_NO, 'split', version,
+        'reconfirm-split', 'synthetic', split.fingerprint.value).plan.selected_scheme == 'split'
+    exported, = [item for item in MySqlClientRefundExportSource(connection).load(date(2026, 11, 15))
+                 if item.case_no == _CASE_NO]
+    assert exported.refund_type == 'customer_refund' and exported.amount.amount == 6000
+    export_row, = aggregate_accounts_payable_rows((), (exported,))
+    assert export_row.payment_type == 'client_refund' and export_row.amount.amount == 6000
+
+
 def _finish_service_via_durable_worker(connection, monkeypatch, expected_end):
     from api.dependencies.durable_job_handlers import default_job_handlers
     from infrastructure.mysql.background_job_repository import BackgroundJobRepository

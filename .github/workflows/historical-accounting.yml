@@ -242,7 +242,7 @@ jobs:
         run: >-
           python -m pytest -vv
           tests/domains/orders/subsystems/orders/integration/test_accounting_change_reconciliation_mysql.py
-          -k test_early_end_creates_refund_only_for_formally_received_surplus
+          -k 'test_early_end_creates_refund_only_for_formally_received_surplus or test_early_end_settles_paid_deposit_on_full_subsidy'
       - name: Verify historical completed correction against whole-case cash
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         env:

@@ -12,6 +12,7 @@ from domains.payroll.calculation import AssignmentRateSnapshot
 from domains.payroll.historical_calculation import historical_service_salary
 from domains.government_subsidy.pricing import subsidy_claim_amount
 from domains.client_finance.subsidy_coverage import HistoricalAggregateVolume, normalize_subsidy_policy_identity
+from domains.client_finance.subsidy_coverage import FullSubsidyCashSettlement, FullSubsidyClientCash
 from shared_kernel.fingerprints import fingerprint_payload
 from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.money import MoneyNTD
@@ -123,6 +124,7 @@ class CasePricingFacts:
     accounting_carry: tuple["HistoricalAccountingCarry", ...] = ()
     historical_payroll_rate: MoneyNTD | None = None
     historical_payroll: tuple["HistoricalPersonPricing", ...] = ()
+    full_subsidy_client_cash: FullSubsidyClientCash | None = None
 
 
 @dataclass(frozen=True)
@@ -146,6 +148,7 @@ class CasePricingPreview:
     after: PricingImpact
     fingerprint: str
     historical_plan: "HistoricalRepricingPlan | None" = None
+    full_subsidy_cash_settlement: FullSubsidyCashSettlement | None = None
 
 
 @dataclass(frozen=True)
@@ -211,6 +214,7 @@ class HistoricalRepricingPlan:
     pending_floor_fee_basis: int | None = None
     pending_service_basis: tuple[int, float] | None = None
     floor_source_versions: tuple[int, ...] = ()
+    full_subsidy_cash_settlement: FullSubsidyCashSettlement | None = None
 
     @property
     def fingerprint(self) -> str:
@@ -218,7 +222,9 @@ class HistoricalRepricingPlan:
 
     @property
     def client_changed(self):
-        return any(i.computed != i.before_computed or i.effective != i.before_effective for i in self.client_updates)
+        return self.full_subsidy_cash_settlement is not None or any(
+            i.computed != i.before_computed or i.effective != i.before_effective for i in self.client_updates
+        )
 
     @property
     def payroll_changed(self):
@@ -512,14 +518,21 @@ class PricingConfigurationApplication:
 
     def _preview(self, facts, terms, expected_revision, plan=None):
         self._validate_case_terms(facts, terms, expected_revision)
+        after = pricing_impact(terms, facts)
+        cash = facts.full_subsidy_client_cash
+        settles = cash.settlement if (
+            not facts.historical and cash is not None and cash.can_settle and after.client_amount == 0
+            and terms.is_full_subsidy(sum((day.hours for day in facts.days), Decimal(0)), floor_fee=facts.floor_fee)
+        ) else None
         fingerprint = _fingerprint({"case_no": facts.case_no, "revision": facts.revision,
             "owner_versions": facts.versions, "candidate": terms, "days": facts.days,
             "floor_fee": facts.floor_fee, "payroll_adjustment":facts.payroll_adjustment,
             "legacy_client_amount":facts.legacy_client_amount, "before": facts.terms,
             "historical_service_hours": facts.historical_service_hours,
             "historical_people": facts.historical_people, "financial_sources_digest": facts.financial_sources_digest,
-            "historical_plan": plan})
-        return CasePricingPreview(facts, terms, current_pricing_impact(facts), pricing_impact(terms, facts), fingerprint, plan)
+            "historical_plan": plan,
+            "full_subsidy_cash_settlement": settles})
+        return CasePricingPreview(facts, terms, current_pricing_impact(facts), after, fingerprint, plan, settles)
 
     def apply_case(self, case_no, terms, expected_revision, preview_fingerprint, actor, reason, key):
         reason = reason.strip()

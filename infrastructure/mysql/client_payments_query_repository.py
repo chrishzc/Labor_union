@@ -13,6 +13,8 @@ from decimal import Decimal
 from typing import Any, Callable, Iterator, Mapping, TYPE_CHECKING
 
 from pymysql.err import OperationalError
+from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+from infrastructure.mysql.full_subsidy_client_cash import load_full_subsidy_client_cash
 from infrastructure.mysql.case_category_query import CASE_CATEGORY_SQL
 from subsystems.client_finance.client_payments_query import FinanceCaseCategory
 from subsystems.client_finance.case_accounting_query import (
@@ -65,6 +67,11 @@ def query_case_payment_terms_batch(
         and source.order["client_account_case_no"] is not None and source.order["terms_event_id"] is not None
     }
     evidence, candidates = _historical_evidence_batch(connection, historical)
+    cash_cases = tuple(case_no for case_no in (*historical, *current)
+        if sources[case_no].order["has_client_ledger"]
+        and sources[case_no].order["client_identity_status"] in {"補助市民", "原住民"})
+    with connection.cursor() as cursor:
+        full_subsidy_cash = load_full_subsidy_client_cash(cursor, cash_cases)
     obligations = load_client_stage_obligations_batch(connection, tuple(current))
     rates = load_explicit_case_service_rates_batch(connection, current)
 
@@ -82,6 +89,7 @@ def query_case_payment_terms_batch(
                     order, service_end_date, source.pricing(), source.volume, source.adopted, source.legacy_pricing,
                     order["client_account_case_no"] is not None, bool(order["has_client_ledger"]),
                     tuple(evidence.get(case_no, ())), tuple(candidates.get(case_no, ())),
+                    full_subsidy_cash.get(case_no),
                 )
             elif case_no not in current:
                 terms = ClientCasePaymentTerms(service_end_date=service_end_date)
@@ -103,7 +111,7 @@ def query_case_payment_terms_batch(
                 facts, _ = _calculable_client_finance_facts(
                     order, days, _with_client_pricing(finance_source, source.pricing()), False,
                 )
-                terms = _current_terms_from_facts(order, service_end_date, facts)
+                terms = _current_terms_from_facts(order, service_end_date, facts, full_subsidy_cash.get(case_no))
             results[case_no] = terms
         except (LookupError, ValueError) as error:
             results[case_no] = error
@@ -188,6 +196,7 @@ def _can_price_current_terms(order: Mapping[str, Any]) -> bool:
 
 def _current_terms_from_facts(
     order: Mapping[str, Any], service_end_date: date | None, facts: ClientFinanceTermsFacts | None,
+    cash: FullSubsidyClientCash | None = None,
 ) -> ClientCasePaymentTerms:
     from domains.client_finance.obligation_planning import confirmed_zero_payment_stages
     from domains.client_finance.pricing_policy import calculate_case_total_amount
@@ -206,12 +215,15 @@ def _current_terms_from_facts(
             facts.existing_subsidy_return_count > 0, facts.floor_fee.amount)
         eligibility = pricing.is_full_subsidy(funding.service_hours, floor_fee=facts.floor_fee.amount)
 
+    cash = cash if cash is not None else facts.full_subsidy_client_cash
+
     # Cancellation has separate actual-service terms. An incomplete service
     # schedule or inconsistent amounts cannot establish a zero stage.
     if str(order["status"]) in ('訂單取消', '成立後未服務') or len(facts.charge_days) != int(order['service_days']):
-        return ClientCasePaymentTerms(funding, service_end_date=service_end_date, full_subsidy_eligibility=eligibility)
+        return ClientCasePaymentTerms(funding, service_end_date=service_end_date, full_subsidy_eligibility=eligibility,
+                                      full_subsidy_client_cash=cash)
     return ClientCasePaymentTerms(funding, confirmed_zero_payment_stages(facts), service_end_date=service_end_date,
-                                  full_subsidy_eligibility=eligibility)
+                                  full_subsidy_eligibility=eligibility, full_subsidy_client_cash=cash)
 
 
 def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end_date: date | None) -> ClientCasePaymentTerms:
@@ -238,6 +250,7 @@ def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end
         'SELECT COUNT(*) AS entry_count FROM client_ledger_entries WHERE case_no=%s', (case_no,),
     )
     has_entries = bool(int(cursor.fetchone()['entry_count']))
+    cash = load_full_subsidy_client_cash(cursor, (case_no,)).get(case_no) if has_entries else None
     cursor.execute(_HISTORICAL_EVIDENCE_SELECT + ' WHERE p.case_no=%s ORDER BY p.obligation_identity', (case_no,))
     evidence = tuple(cursor.fetchall())
     cursor.execute(_CLIENT_BANK_CANDIDATES_SQL, (case_no,))
@@ -245,7 +258,7 @@ def _historical_payment_terms(cursor: Any, order: Mapping[str, Any], service_end
     return _historical_terms_from_facts(
         order, service_end_date, pricing, adopted_volume, adopted,
         lambda identity: load_legacy_case_pricing(cursor, case_no, identity),
-        has_account, has_entries, evidence, bank_candidates,
+        has_account, has_entries, evidence, bank_candidates, cash,
     )
 
 
@@ -265,6 +278,7 @@ def _historical_terms_from_facts(
     load_legacy_pricing: Callable[[str], CasePricingTerms | None],
     has_account: bool, has_entries: bool,
     evidence: tuple[Mapping[str, Any], ...], bank_candidates: tuple[str, ...],
+    cash: FullSubsidyClientCash | None = None,
 ) -> ClientCasePaymentTerms:
     from domains.client_finance.subsidy_coverage import (
         HistoricalAggregateVolume, default_subsidy_hour_cap, is_full_subsidy_case, normalize_subsidy_policy_identity,
@@ -305,7 +319,7 @@ def _historical_terms_from_facts(
                    else is_full_subsidy_case(identity, hours, limit, floor_fee=floor))
     if not has_account:
         pending.append('historical_client_finance_source_missing')
-    if has_entries and eligibility is True:
+    if has_entries and eligibility is True and not (cash and cash.reconciled):
         pending.append('historical_client_cash_requires_review')
     stale_evidence = tuple(str(row['obligation_identity']) for row in evidence if not row['is_current'])
     if any(row['is_current'] for row in evidence):
@@ -330,6 +344,7 @@ def _historical_terms_from_facts(
         funding, historical_stages=True, service_end_date=service_end_date,
         full_subsidy_eligibility=eligibility, pending_reasons=tuple(pending),
         stale_payment_evidence_identities=stale_evidence, pending_bank_row_identities=bank_candidates,
+        full_subsidy_client_cash=cash,
     )
 
 

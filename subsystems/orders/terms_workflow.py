@@ -603,6 +603,16 @@ class OrderTermsWorkflow:
                 finance_facts = replace(finance_facts, effective_start_date=actual_start)
             if facts.accounting_frozen and not floor_fee_correction:
                 client_finance = None
+                if (
+                    allow_started_service_change and facts.order.terms.service_days > effective_schedule_terms.service_days
+                    and finance_facts.full_subsidy_client_cash is not None
+                ):
+                    settlement = build_client_finance_terms_impact(
+                        finance_facts, effective_schedule_terms, scheduling, change_identity,
+                        settle_full_subsidy=True,
+                    )
+                    if settlement.full_subsidy_cash_settlement is not None:
+                        client_finance = settlement
                 payroll = None
                 lifecycle = build_terms_lifecycle_impact(
                     lifecycle_facts,
@@ -611,7 +621,10 @@ class OrderTermsWorkflow:
                     _frozen_client_settlement(finance_facts),
                     self._clock.now(),
                 )
-                accounting_freeze_reminder = ACCOUNTING_FREEZE_REMINDER
+                accounting_freeze_reminder = (
+                    "既有核銷與月嫂帳務維持原紀錄，未收期款與一般退款依預覽調整。"
+                    if client_finance is not None else ACCOUNTING_FREEZE_REMINDER
+                )
             else:
                 client_finance = build_client_finance_terms_impact(
                     finance_facts, effective_schedule_terms, scheduling, change_identity

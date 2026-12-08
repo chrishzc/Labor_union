@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Callable, Protocol
 from domains.client_finance.obligation_planning import ClientSubsidyReturnPlan
+from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
 from domains.payroll.installments import PayrollInstallment
 from shared_kernel.fingerprints import PreviewFingerprint
 
@@ -192,6 +193,7 @@ class CaseAccounting:
     accounting_pending_reasons: tuple[str, ...] = ()
     subsidy_pending_reason: str | None = None
     staff_accounting_availability: tuple[StaffAccountingAvailability, ...] = ()
+    full_subsidy_client_cash: FullSubsidyClientCash | None = None
 
 
 @dataclass(frozen=True)
@@ -547,6 +549,7 @@ class AccountingWorkspace:
             scheme_pending_reason=collection.scheme_reason, scheme_evidence_identities=collection.scheme_sources,
             reconciled_subsidy_evidence=evidence if include_sources else None,
             scheme_case_total_ntd=collection.scheme_total,
+            full_subsidy_client_cash=collection.full_subsidy_client_cash,
             customer_paid_ntd=collection.customer_paid, funding=funding,
             cancellation_settlement=cancellation_settlement,
             bank_memos=self.bank_memos(case_no) if include_sources and self.bank_memos else (),

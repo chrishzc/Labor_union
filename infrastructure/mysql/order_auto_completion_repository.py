@@ -178,6 +178,12 @@ class MySqlOrderAutoCompletionRepository:
         from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
         with self._connection.cursor() as cursor:
             if _is_accounting_intervened(cursor, request.case_no):
+                from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
+
+                reconcile_refund_at_service_completion(
+                    cursor, request.case_no, key=request.idempotency_key.value,
+                    actor=request.actor.actor_id, reason=request.reason, full_subsidy_only=True,
+                )
                 # The refund writer checks its own freeze and formal cash evidence.
                 # The existing accounts must not be rebuilt to establish this payable.
                 synchronize_terminal_subsidy_return(

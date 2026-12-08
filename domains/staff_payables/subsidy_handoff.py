@@ -1,6 +1,8 @@
 """HANDOFF-01..06: subsidy purpose never creates or rewrites a financial obligation."""
 from dataclasses import dataclass
 
+from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+
 
 @dataclass(frozen=True, slots=True)
 class SubsidyHandoffFacts:
@@ -30,6 +32,7 @@ class SubsidyHandoffFacts:
     correction_refund_ntd: int | None = None
     customer_evidence_ambiguous: bool = False
     corrected_split_self_pay_ntd: int | None = None
+    full_subsidy_client_cash: FullSubsidyClientCash | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +60,9 @@ def decide_subsidy_handoff(facts: SubsidyHandoffFacts) -> SubsidyPayableHandoff:
     full = facts.full_subsidy_order if facts.full_subsidy_order is not None else (
         facts.customer_amount_ntd == 0 and facts.total_ntd is not None and facts.total_ntd == facts.subsidy_ntd
     )
+    cash = facts.full_subsidy_client_cash
+    paid = facts.customer_paid_ntd or 0
+    cash_reconciled = cash.reconciled if cash is not None else paid == 0
     staff_reason = client_reason = None
     if full and scheme == 'advance':
         staff_reason = client_reason = '免自備正式款項與人工補助歸屬矛盾，保留原金額並待確認。'
@@ -84,17 +90,18 @@ def decide_subsidy_handoff(facts: SubsidyHandoffFacts) -> SubsidyPayableHandoff:
         staff_reason = client_reason = '正式補助金額與案件總額矛盾，請由原帳務流程核對。'
     elif facts.funding_conflict:
         staff_reason = client_reason = '正式客戶計價與月嫂應收來源互相矛盾，請由原帳務流程核對。'
-    elif facts.full_subsidy_order and (facts.customer_amount_ntd != 0 or (facts.customer_paid_ntd or 0) > 0 or facts.subsidy_ntd != facts.total_ntd):
+    elif facts.full_subsidy_order and (facts.customer_amount_ntd != 0 or not cash_reconciled or facts.subsidy_ntd != facts.total_ntd):
         staff_reason = client_reason = '免自備正式來源與既有客戶款項矛盾，保留原證據並待確認。'
     elif scheme == 'split':
         self_pay = facts.total_ntd - facts.subsidy_ntd
+        self_pay_cash = 0 if full and cash_reconciled else paid
         if (facts.staff_subsidy_paid_ntd or 0) > facts.subsidy_ntd:
             staff_reason = '已轉交月嫂的補助超出本案正式補助，請由原帳務流程核對。'
         elif facts.has_customer_subsidy_payable or (facts.customer_subsidy_paid_ntd or 0) > 0:
             staff_reason = '補助轉交月嫂與既有客戶補助退款矛盾，保留原款項並待確認。'
-        elif (facts.bank_candidate and (facts.customer_paid_ntd or 0) > facts.total_ntd) or (
+        elif (facts.bank_candidate and self_pay_cash > facts.total_ntd) or (
             not facts.bank_candidate and (
-                (facts.customer_paid_ntd or 0) > self_pay
+                self_pay_cash > self_pay
                 or (
                     facts.customer_amount_ntd not in (self_pay, facts.total_ntd)
                     and facts.corrected_split_self_pay_ntd != self_pay

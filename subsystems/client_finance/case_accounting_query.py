@@ -4,7 +4,7 @@ from decimal import Decimal
 from datetime import date
 
 from domains.client_finance.reconciliation import PaymentStage
-from domains.client_finance.subsidy_coverage import is_full_subsidy_case
+from domains.client_finance.subsidy_coverage import FullSubsidyClientCash, is_full_subsidy_case
 
 
 @dataclass(frozen=True)
@@ -35,6 +35,7 @@ class ClientCasePaymentTerms:
     pending_reasons: tuple[str, ...] = ()
     stale_payment_evidence_identities: tuple[str, ...] = ()
     pending_bank_row_identities: tuple[str, ...] = ()
+    full_subsidy_client_cash: FullSubsidyClientCash | None = None
 
 
 @dataclass(frozen=True)

@@ -500,7 +500,7 @@ def query_subsidy_payable_handoff(
         'bank' if proposed_scheme is not None else case.subsidy_plan.confirmation_source if case.subsidy_plan else None,
         bank_candidate, bool(case.arrangement and case.arrangement.direct_confirmed),
         saved_advance, *proof, bool(evidence is not None and evidence.ambiguous),
-        corrected_split_self_pay))
+        corrected_split_self_pay, case.full_subsidy_client_cash))
 
 
 def _has_current_shortened_service_receipt(connection, case_no):
