@@ -1697,10 +1697,10 @@ it('有逐人薪資試算時仍無正式應付，逐人顯示應付狀態',async
  const availabilityEl=await screen.findByRole('region',{name:'歷史月嫂應付依據'});
  const availability=within(availabilityEl);
  expect(availability.getByText('合成月嫂甲')).toBeVisible();
- expect(availability.getByText('合成月嫂甲').parentElement).toHaveTextContent('可建帳，尚未同步');
+ expect(availabilityEl).not.toHaveTextContent('可建帳，尚未同步');
  expect(availability.getByText('合成月嫂甲').parentElement).toHaveTextContent('薪資試算 NT$ 48,000，尚未建帳');
  expect(availability.getByText('合成月嫂乙')).toBeVisible();
- expect(availability.getByText('合成月嫂乙').parentElement).toHaveTextContent('應付來源待核對');
+ expect(availabilityEl).not.toHaveTextContent('應付來源待核對');
  expect(availabilityEl).not.toHaveTextContent('缺少本人的有效計薪費率');
  expect(availability.getByText('合成月嫂乙').parentElement).not.toHaveTextContent('NT$ 48,000');
  const table=screen.getByRole('region',{name:'月嫂薪資與核銷明細，可左右捲動'});
@@ -1721,7 +1721,7 @@ it('已建立應付但付款日與補助流向未定時顯示付款安排待確�
  expect(table).toHaveTextContent('尚無已核銷出款');
  expect(table).toHaveTextContent('付款安排待確認');
  expect(table).not.toHaveTextContent('待排程出款');
- expect(screen.getByText('已有正式應付')).toBeVisible();
+ expect(screen.queryByText('已有正式應付')).not.toBeInTheDocument();
  expect(screen.queryByText('原正式應付缺少到期日，金額與付款紀錄保留。')).not.toBeInTheDocument();
  expect(screen.queryByText('應付來源待核對')).not.toBeInTheDocument();
 });
@@ -1898,8 +1898,8 @@ it('多人中一位來源缺項仍保留他人正式應付與原日期',async()=
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
  const source=within(await screen.findByRole('region',{name:'歷史月嫂應付依據'}));
  expect(source.getByText('缺項月嫂')).toBeVisible();expect(source.getByText('已確認月嫂')).toBeVisible();
- expect(source.getByText('已確認月嫂').parentElement).toHaveTextContent('已有正式應付');
- expect(source.getByText('缺項月嫂').parentElement).toHaveTextContent('應付來源待核對');
+ expect(source.queryByText('已有正式應付')).not.toBeInTheDocument();
+ expect(source.queryByText('應付來源待核對')).not.toBeInTheDocument();
  expect(source.queryByText('缺少歷史服務量依據。')).not.toBeInTheDocument();
  const formal=within(screen.getByRole('region',{name:'月嫂薪資與核銷明細，可左右捲動'})).getByRole('row',{name:/已確認月嫂/});
  expect(formal).toHaveTextContent('2026-11-03');expect(formal).toHaveTextContent('NT$ 30,000');
