@@ -940,13 +940,29 @@ def test_historical_payroll_via_real_browser(mysql_connection, monkeypatch, tmp_
             assert session_status == 200
 
             def open_review(case_no, recipient, before_ready):
-                page.goto(f"{base}/admin/?payroll_e2e_case={case_no}#finance?case_no={case_no}", wait_until="domcontentloaded")
+                # The case drawer no longer embeds the historical-payable lookup
+                # (PR #514); open it from the monthly accounting page instead.
+                # A hash-only navigation does not reload the page, so close the
+                # previous case drawer first or it keeps covering the page.
+                page.goto(f"{base}/admin/#finance?tab=monthly", wait_until="domcontentloaded")
+                close_case = page.get_by_role("button", name="關閉案件", exact=True)
+                if close_case.count():
+                    close_case.first.click()
+                # "進階查詢" and "查未列入原因" are toggles whose open state
+                # survives the hash-only navigation; only open them when closed.
+                advanced_toggle = page.get_by_role("button", name="進階查詢")
+                if advanced_toggle.get_attribute("aria-expanded") != "true":
+                    advanced_toggle.click()
+                    expect(page.get_by_text("查未列入原因", exact=True)).to_be_visible(timeout=20000)
+                keyword = page.get_by_label("案號、月嫂完整姓名或公會編號")
+                if not keyword.is_visible():
+                    page.get_by_text("查未列入原因", exact=True).click()
+                page.get_by_label("案號、月嫂完整姓名或公會編號").fill(case_no)
+                page.get_by_role("button", name="查核歷史月嫂款").click()
+                entry = page.locator("strong", has_text=f"{case_no} · {recipient}").locator("..")
+                expect(entry.get_by_text(before_ready, exact=False)).to_be_visible(timeout=20000)
+                entry.get_by_role("button", name="查看本案帳務").click()
                 drawer = page.get_by_role("dialog", name=f"案件帳務 · {case_no}")
-                expect(drawer.get_by_text(before_ready, exact=False)).to_be_visible(timeout=20000)
-                drawer.get_by_text("查未列入原因", exact=True).click()
-                drawer.get_by_role("button", name="查核歷史月嫂款").click()
-                entry = drawer.locator("strong", has_text=f"{case_no} · {recipient}").locator("..")
-                entry.get_by_role("button", name="處理這筆款項").click()
                 return drawer.get_by_role("region", name="歷史月嫂款查核")
 
             def synchronize(case_no, review):
@@ -968,7 +984,7 @@ def test_historical_payroll_via_real_browser(mysql_connection, monkeypatch, tmp_
                 }""", case_no)
 
             before = snapshot(single, single_staff)
-            review = open_review(single, names[0], "薪資試算 NT$ 48,000，尚未建帳。")
+            review = open_review(single, names[0], "可同步月嫂應付")
             estimate = accounting(single)
             assert estimate["staff_items"] == []
             assert estimate["staff_accounting_availability"][0]["estimated_amount_ntd"] == 48000
@@ -997,7 +1013,7 @@ def test_historical_payroll_via_real_browser(mysql_connection, monkeypatch, tmp_
             assert after == snapshot(single, single_staff)
 
             before = snapshot(missing, missing_staff)
-            review = open_review(missing, names[1], "應付來源待核對")
+            review = open_review(missing, names[1], "請查核本案保存的月嫂費率")
             result = synchronize(missing, review)
             assert result["created_count"] == 0
             assert result["details"][0]["reason"] == "payroll_rate_policy_not_found"
@@ -1005,7 +1021,7 @@ def test_historical_payroll_via_real_browser(mysql_connection, monkeypatch, tmp_
             assert accounting(missing)["staff_items"] == []
             assert before == snapshot(missing, missing_staff)
 
-            review = open_review(partial, names[2], "薪資試算 NT$ 28,800，尚未建帳。")
+            review = open_review(partial, names[2], "可同步月嫂應付")
             result = synchronize(partial, review)
             items = {item["staff_id"]: item for item in result["details"][0]["items"]}
             assert items[partial_staff[0]["staff_id"]]["action"] == "created"
