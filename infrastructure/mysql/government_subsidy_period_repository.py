@@ -38,7 +38,7 @@ def _project_case_subsidy(sources: list[dict]) -> SubsidyReceivableEstimate:
 
 def _apply_subsidy_amount_control(estimate: SubsidyReceivableEstimate, control: dict | None) -> SubsidyReceivableEstimate:
     if control and control['amount_mode'] == 'manual':
-        return SubsidyReceivableEstimate(int(control['effective_ntd']), None)
+        return SubsidyReceivableEstimate(int(control['effective_ntd']), None, manually_controlled=True)
     return estimate
 
 

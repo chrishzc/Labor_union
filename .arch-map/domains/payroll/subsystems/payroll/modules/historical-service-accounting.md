@@ -12,7 +12,7 @@
 - `domains/payroll/historical_calculation.py` — 候選要求服務事實與費率快照逐筆對應，快照缺漏、重複或多出時拒絕。
 - `subsystems/payroll/historical_baseline_obligation_sync.py` — historical source synchronization in the caller's transaction；拆開正式應付建立與資金分期／預計付款日形成（`HistoricalFundingSchedule`）。單人與多人歷史完工案按已採納指派逐筆評估：可證實服務量與費率且無衝突者先建立正式應付（`due_date` 與分期未確認時保留 `None` 及具體原因，不填假日期、不預設補助為零），資料不足或已有原帳／衝突者保留待查或原狀；後續補齊付款日時由 `infrastructure/mysql/payroll_rebuild_repository.py::_set_historical_missing_due_date` 沿既有應付識別與版本更新日期，不改寫應付金額。
 - `api/routes/accounting_differences.py`：管理員在應付清冊「查未列入原因」→「查核歷史月嫂款」選擇案件後，若處理面板提供「同步月嫂應付」，由 `POST /api/v1/orders/{case_no}/payroll/sync-historical-baseline-obligations` 觸發正式建帳；打開帳務頁或查核結果不寫入。既有維運入口為 `scripts/sync_historical_staff_obligations.py`。
-  - `created` 是首次建立；`updated` 是已存在且可更新；`skipped` 要看原因，不能當成已入帳。若已有正式服務歸屬更正，基準同步只讀回該更正應付與待核對，不從早期採納資料另外建帳；若歷史帳務完成卻沒有原應付，也不由基準同步補造。
+  - `created` 是首次建立；`updated` 是已存在且可更新；`skipped` 要看原因，不能當成已入帳。若已有正式服務歸屬更正，基準同步只讀回該更正應付與待核對，不從早期採納資料另外建帳。舊版單月嫂服務事實更正若只有已確認的服務量，且無正向付款證據、原應付或實際多人拆分，則沿既有首次建帳路徑使用已更正的服務事實；若歷史帳務完成卻沒有原應付，也不由基準同步補造。
   - 「已有計薪來源，正式應付尚未建立」是唯讀判定，不表示正式同步已執行。缺付款日或補助資金分期時，按實際建帳回執區分「尚未建立」與「已建立、付款安排待確認」。
   - **接線契約**：查核使用 `GET /api/v1/finance-reports/accounts-payable/historical-lookup`，傳 `keyword`、`target_month`，同案核對案號與月嫂；參考 [應付清冊查核](../../../../staff-payables/subsystems/staff-payables/modules/accounts-payable-export.md)。同步的 `POST` 由管理員提交，案號在路徑，不需要 request body。寫入範圍是該案，不是畫面上單一月嫂；按該案已採納指派逐筆查核。
   - **正式讀回**：同步回應的 `data.details` 可能為空；以相同 `case_no` 找到案件結果。多人時看 `items` 的各筆結果、理由與付款安排，不把摘要的 `created`／`updated` 當成全員成功。空結果、請求失敗或回應案號不符都不能判建帳成功。重新查核同案同人，讀正式應付和金額；原已存在或付款安排未定要分開判讀。清冊未列入不等於無正式應付。

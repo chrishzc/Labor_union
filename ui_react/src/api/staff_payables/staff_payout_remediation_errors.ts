@@ -26,6 +26,19 @@ export class StaffPayoutRemediationError extends ApiError {
 }
 
 const PAYOUT_BLOCKER_MESSAGES: Readonly<Record<string, string>> = {
+  staff_payout_subsidy_scheme_conflict: '本案已確認不同補助方案。請回案件帳務核對原方案，本次沒有核銷或變更方案。',
+  staff_payout_subsidy_scheme_selection_invalid: '方案二／三足額核銷只接受同一案件的一筆月嫂應付及一筆永豐出款。',
+  staff_payout_subsidy_scheme_bank_source_unconfirmed: '銀行流水未確認為永豐出款，無法同步保存補助方案。',
+  staff_payout_subsidy_scheme_full_settlement_required: '這個選項只允許足額核銷（含 0～100 元內扣手續費），請核對應付餘額和銀行實付。',
+  staff_payout_subsidy_scheme_amount_missing: '本案正式補助金額尚未確認，請先核對補助來源。',
+  full_subsidy_advance_not_allowed: '本案全額免自備，不可設定為先墊後退。',
+  full_subsidy_scheme_source_conflict: '免自備安排與現有帳務不一致，請核對原收付款。',
+  full_subsidy_direct_not_ready: '已有出款或補助金流，無法在本次核銷同步確認政府直發。',
+  direct_arrangement_subsidy_cash_conflict: '本案已存在工會經手的補助金流，不能改為政府直接發放。',
+  direct_arrangement_confirmation_required: '政府直發的條件尚未確認，請先核對正式金流。',
+  subsidy_service_end_missing: '尚無正式服務結束日，這次只確認方案，不建立補助退款。',
+  subsidy_return_lineage_ambiguous: '本案已有多筆補助退款，請先核對原退款。',
+  subsidy_service_not_completed: '服務尚未完工，這次只確認方案，不建立補助退款。',
   staff_subsidy_split_selection_invalid: '補助方案一每次核對同一案件的一筆月嫂應付及一筆出款：客戶自備款用永豐，補助款用台新。',
   staff_subsidy_split_bank_source_unconfirmed: '原銀行流水未能證明為永豐或台新，無法分別核銷客戶自備款與補助款。請查核原匯入來源；重選補助方案不會修正來源。',
   staff_subsidy_split_plan_conflict: '本案已有不同補助方案，請先回案件帳務確認原方案及已成立的收付款。',

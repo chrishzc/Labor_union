@@ -31,13 +31,35 @@ def test_split_flag_is_closed_to_payout_and_survives_the_original_job_payload():
     with pytest.raises(ValidationError): PayoutPreviewBody(**{**fields,'confirm_subsidy_split':'true'})
 
 
+@pytest.fixture(scope='module')
+def disposable_schema():
+    """Bootstrap a dedicated disposable schema; never mutate the caller's database."""
+    from argparse import Namespace
+    from scripts.bootstrap_disposable_mysql_schema import bootstrap
+
+    assert os.environ['APP_ENV'] == 'development'
+    host = os.environ['DB_HOST']
+    assert host in {'localhost', '127.0.0.1'}
+    config = dict(
+        host=host, port=int(os.environ.get('DB_PORT', '3306')),
+        user=os.environ['DB_USER'], password=os.environ.get('DB_PASSWORD', ''),
+    )
+    database = 'lu_test_staff_subsidy_' + uuid4().hex[:12]
+    bootstrap(Namespace(**config, database=database, confirm_database=database))
+    try:
+        yield database
+    finally:
+        with pymysql.connect(**config, autocommit=True) as cleanup, cleanup.cursor() as cursor:
+            cursor.execute(f'DROP DATABASE IF EXISTS `{database}`')
+
+
 @pytest.fixture
-def connection():
+def connection(disposable_schema):
     assert os.environ['APP_ENV'] == 'development'
     assert os.environ['DB_HOST'] in {'localhost', '127.0.0.1'}
     assert os.environ['DB_DATABASE'].startswith('lu_test_')
     c = pymysql.connect(host=os.environ['DB_HOST'], port=int(os.environ.get('DB_PORT', '3306')),
-        user=os.environ['DB_USER'], password=os.environ.get('DB_PASSWORD'), database=os.environ['DB_DATABASE'],
+        user=os.environ['DB_USER'], password=os.environ.get('DB_PASSWORD'), database=disposable_schema,
         charset='utf8mb4', cursorclass=pymysql.cursors.DictCursor, autocommit=False)
     yield c
     c.rollback()
@@ -241,3 +263,162 @@ def test_unsafe_or_stale_split_cannot_partially_save(connection,kind):
         with pytest.raises(StaffPayoutReconciliationError) as failure: application.apply(request(selection,checked))
         assert failure.value.error.category.value=='conflict'
     assert counts(c,data)==before
+
+def _seed_full_customer_receipt(connection, case_no):
+    """Record three settled receivables and exact same-case receipt allocations."""
+    reference = f'{case_no}:full-customer'
+    amount = 10000
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO client_ledger_entries(case_no,entry_type,amount_ntd,occurred_on,"
+            "reconciliation_reference,idempotency_key,actor,reason) "
+            "VALUES(%s,'receipt',30000,'2026-09-11',%s,%s,'synthetic','fixture')",
+            (case_no, reference, reference),
+        )
+        entry_id = cursor.lastrowid
+        for ordinal, stage in enumerate(('deposit', 'first', 'second'), 1):
+            term = f'{case_no}:{stage}'
+            cursor.execute(
+                "INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,"
+                "event_type,before_amount_ntd,after_amount_ntd,after_due_date,source_event_identity,"
+                "expected_account_version,idempotency_key,actor,reason) "
+                "VALUES(%s,%s,%s,'receivable_from_client','established',0,%s,'2026-10-15',%s,0,%s,'synthetic','fixture')",
+                (term, case_no, stage, amount, term, term),
+            )
+            cursor.execute(
+                "INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,"
+                "amount_due_ntd,due_date,status,current_event_id,projection_version) "
+                "VALUES(%s,%s,%s,'receivable_from_client',0,'2026-10-15','settled',%s,0)",
+                (term, case_no, stage, cursor.lastrowid),
+            )
+            cursor.execute(
+                "INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,"
+                "amount_ntd,allocation_ordinal) VALUES(%s,%s,%s,%s)",
+                (entry_id, term, amount, ordinal),
+            )
+    connection.commit()
+
+
+def _scheme_selection(data, row, scheme):
+    return StaffPayoutSelection(
+        StaffPayoutEventType.PAYOUT, (row,), (data['identity'],),
+        confirm_subsidy_scheme=scheme,
+    )
+
+
+def _refunds(connection, case_no):
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT amount_due_ntd,due_date,status FROM client_obligations "
+            "WHERE case_no=%s AND obligation_type='subsidy_return'", (case_no,),
+        )
+        return tuple(cursor.fetchall())
+
+
+@pytest.mark.parametrize('scheme,fee,already_confirmed', [
+    ('advance', 30, False), ('direct', 15, False), ('direct', 0, True),
+])
+def test_confirm_full_sinopac_payout_scheme_atomically(connection, scheme, fee, already_confirmed):
+    data = seed(connection, scheme=scheme if already_confirmed else None)
+    _seed_full_customer_receipt(connection, data['case'])
+    row = source(connection, data, 30000 - fee)
+    application = build_staff_payout_application(connection)
+    selection = _scheme_selection(data, row, scheme)
+    before = counts(connection, data)
+    preview = application.preview(selection, CorrelationId('full-sinopac-preview'))
+    summary = preview.subsidy_confirmation
+    assert summary is not None
+    assert (summary.scheme, summary.subsidy_ntd, summary.already_confirmed) == (scheme, 12000, already_confirmed)
+    if scheme == 'advance':
+        assert summary.refund_plan is not None
+        assert (summary.refund_plan.amount.amount, summary.refund_plan.due_date) == (12000, date(2026, 11, 15))
+    else:
+        assert summary.refund_plan is None
+    assert preview.candidate.obligation_total.amount == 30000
+    assert preview.candidate.transfer_fee.amount == fee
+    assert counts(connection, data) == before
+    assert _refunds(connection, data['case']) == ()
+
+    command = request(selection, preview)
+    settled = application.apply(command)
+    assert settled.resulting_status.value == 'completed'
+    assert application.apply(command) == settled
+    obligation, = application.query(data['staff'])['obligations']
+    assert (int(obligation['net_paid_ntd']), int(obligation['balance_ntd'])) == (30000, 0)
+    _, transactions = query_case_staff_accounting(connection, data['case'])
+    payout, = [item for item in transactions if item.kind == 'payout']
+    assert payout.transfer_fee_ntd == fee
+
+    after = counts(connection, data)
+    assert after['finance_case_subsidy_plan_events'] == 1
+    assert after['staff_obligation_installments'] == 0
+    assert after['staff_payout_events'] == 1
+    assert after['staff_payables_apply_receipts'] == 1
+    assert MySqlAccountingWorkspaceState(connection).subsidy_plan(data['case']).selected_scheme == scheme
+    expected = ({'amount_due_ntd': 12000, 'due_date': date(2026, 11, 15), 'status': 'open'},)
+    assert _refunds(connection, data['case']) == (expected if scheme == 'advance' else ())
+
+
+@pytest.mark.parametrize('scheme,scenario', [
+    ('advance', 'existing_split'), ('direct', 'existing_split'), ('direct', 'fee_above_limit'),
+])
+def test_reject_full_sinopac_payout_scheme_without_writes(connection, scheme, scenario):
+    data = seed(connection, scheme='split' if scenario == 'existing_split' else None)
+    _seed_full_customer_receipt(connection, data['case'])
+    row = source(connection, data, 29899 if scenario == 'fee_above_limit' else 29985)
+    application = build_staff_payout_application(connection)
+    before = counts(connection, data)
+    with pytest.raises(StaffPayoutReconciliationError) as failure:
+        application.preview(_scheme_selection(data, row, scheme), CorrelationId('full-sinopac-blocked'))
+    assert failure.value.error.code == (
+        'staff_payout_subsidy_scheme_conflict' if scenario == 'existing_split' else 'staff_payout_amount_mismatch'
+    )
+    assert counts(connection, data) == before
+    assert _refunds(connection, data['case']) == ()
+
+
+def test_full_sinopac_payout_scheme_rolls_back_after_writes(connection, monkeypatch):
+    data = seed(connection)
+    _seed_full_customer_receipt(connection, data['case'])
+    row = source(connection, data, 29970)
+    application = build_staff_payout_application(connection)
+    selection = _scheme_selection(data, row, 'advance')
+    preview = application.preview(selection, CorrelationId('full-sinopac-rollback'))
+    before = counts(connection, data)
+    reached = False
+
+    def fail_receipt(*_):
+        nonlocal reached
+        reached = True
+        assert MySqlAccountingWorkspaceState(connection).subsidy_plan(data['case']).selected_scheme == 'advance'
+        assert _refunds(connection, data['case'])
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT COUNT(*) n FROM staff_payout_events WHERE staff_id=%s', (data['staff'],))
+            assert cursor.fetchone()['n'] == 1
+        raise RuntimeError('synthetic failure after all accounting writes')
+
+    monkeypatch.setattr(application.repository, 'save_receipt', fail_receipt)
+    with pytest.raises(StaffPayoutReconciliationError):
+        application.apply(request(selection, preview))
+    assert reached
+    assert counts(connection, data) == before
+    assert _refunds(connection, data['case']) == ()
+
+
+@pytest.mark.parametrize('scheme', ['advance', 'direct'])
+def test_full_sinopac_scheme_round_trips_durable_job_and_rejects_split(scheme):
+    from pydantic import ValidationError
+    from api.dependencies.durable_job_handlers import _staff_payout_request
+    from api.routes.staff_payout import _payout_selection, _staff_payout_payload
+    from api.schemas.staff_payout import PayoutPreviewBody
+    from shared_kernel.fingerprints import PreviewFingerprint
+
+    fields = dict(finance_import_row_ids=[1], obligation_identities=['obligation:1'], confirm_subsidy_scheme=scheme)
+    selection = _payout_selection(PayoutPreviewBody(**fields))
+    command = StaffPayoutApplyRequest(
+        selection, ExpectedVersion(0), ExpectedVersion(0), PreviewFingerprint('a' * 64),
+        IdempotencyKey('full-sinopac-contract'), ActorContext('synthetic'), '', CorrelationId('full-sinopac-contract'),
+    )
+    assert _staff_payout_request(_staff_payout_payload(command)) == command
+    with pytest.raises((ValidationError, ValueError)):
+        _payout_selection(PayoutPreviewBody(**fields, confirm_subsidy_split=True))

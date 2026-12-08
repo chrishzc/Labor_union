@@ -20,7 +20,7 @@ from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.orders.terms import OrderTerms
 from domains.payroll.calculation import PayrollPolicyKind, standard_hourly_rate
 from domains.payroll.historical_calculation import historical_service_salary
-from domains.payroll.tiered_rates import TieredPayrollRate, price_volume
+from domains.payroll.tiered_rates import TieredPayrollRate, price_historical_assignments
 from infrastructure.mysql.case_category_query import BOUND_POLICY_IDENTITY_SQL
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from shared_kernel.money import MoneyNTD
@@ -870,8 +870,8 @@ def _defer_historical_terms_client_amounts(
     before_impact = pricing_impact(before.terms, before)
     client_basis = before_impact.client_amount
     if client_basis is not None and before.historical_service_hours is not None and after.historical_service_hours is not None:
-        old_floor = 0 if before.terms.is_full_subsidy(before.historical_service_hours) else before.floor_fee
-        new_floor = 0 if after.terms.is_full_subsidy(after.historical_service_hours) else after.floor_fee
+        old_floor = 0 if before.terms.is_full_subsidy(before.historical_service_hours, floor_fee=before.floor_fee) else before.floor_fee
+        new_floor = 0 if after.terms.is_full_subsidy(after.historical_service_hours, floor_fee=after.floor_fee) else after.floor_fee
         client_basis += new_floor - old_floor
     carry = [*plan.carry]
     components = {item.component for item in carry}
@@ -1068,7 +1068,6 @@ def historical_repricing_plan(connection, facts: CasePricingFacts, terms: CasePr
 def _person_amounts(terms: CasePricingTerms, facts: CasePricingFacts, *,
         use_legacy_person_rates: bool = False) -> dict[str, int]:
     from domains.orders.floor_fee import allocate_largest_remainder
-    from domains.payroll.tiered_rates import price_hours
     people = facts.historical_people
     if not people:
         return {}
@@ -1078,24 +1077,21 @@ def _person_amounts(terms: CasePricingTerms, facts: CasePricingFacts, *,
         {person.assignment_identity: person.actual_service_days for person in people if person.actual_service_days is not None})
         if facts.floor_fee else {})
     amounts: dict[str, int] = {}
-    consumed: Decimal | None = Decimal(0)
+    own_rate = use_legacy_person_rates and facts.source == 'legacy'
+    policy_salaries = {} if own_rate else price_historical_assignments(
+        tuple((person.assignment_identity, person.hours) for person in people), payroll_tiers(terms),
+    )
     for person in people:
         if person.hours is None:
-            if consumed is not None and consumed < terms.subsidy_hours:
-                consumed = None
-            continue
-        own_rate = use_legacy_person_rates and facts.source == 'legacy'
-        if not own_rate and consumed is None and terms.payroll.covered != terms.payroll.excess:
             continue
         if own_rate and facts.historical_payroll_rate is not None:
             salary = historical_service_salary(person.hours, facts.historical_payroll_rate).amount
         elif own_rate:
             salary = legacy_historical_service_salary(person, person.hours)
+        elif person.assignment_identity in policy_salaries:
+            salary = policy_salaries[person.assignment_identity]
         else:
-            covered, excess = price_volume(HistoricalAggregateVolume(person.hours), payroll_tiers(terms), consumed or Decimal(0))
-            salary = covered + excess
-        if consumed is not None:
-            consumed += person.hours
+            continue
         amounts[person.assignment_identity] = (salary
             + (floor[person.assignment_identity].amount if floor else 0) + person.adjustment)
     return amounts
@@ -1131,13 +1127,13 @@ def _partial_historical_repricing_plan(facts: CasePricingFacts, terms: CasePrici
         before.client_amount if facts.historical_service_hours is not None else None)
     volume_known = after_facts.historical_service_hours is not None
     before_billed_floor = (facts.floor_fee if separate_client_floor and facts.historical_service_hours is not None
-        and not facts.terms.is_full_subsidy(facts.historical_service_hours) else 0)
+        and not facts.terms.is_full_subsidy(facts.historical_service_hours, floor_fee=facts.floor_fee) else 0)
     after_billed_floor = (after_facts.floor_fee if separate_client_floor and after_facts.historical_service_hours is not None
-        and not terms.is_full_subsidy(after_facts.historical_service_hours) else 0)
+        and not terms.is_full_subsidy(after_facts.historical_service_hours, floor_fee=after_facts.floor_fee) else 0)
     client_floor_change = after_billed_floor - before_billed_floor
     client_delta = (after.client_amount - client_basis - client_floor_change
         if client_basis is not None and after.client_amount is not None else None)
-    client_exempt = client_exempt and volume_known and terms.is_full_subsidy(after_facts.historical_service_hours) is True
+    client_exempt = client_exempt and volume_known and terms.is_full_subsidy(after_facts.historical_service_hours, floor_fee=after_facts.floor_fee) is True
     if client_prior and (client_basis is None or birth_blockers.intersection(client_prior.pending)):
         client_delta = None
         defer('client', facts.case_no, None, client_prior.pending)

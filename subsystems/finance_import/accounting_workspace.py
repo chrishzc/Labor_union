@@ -362,10 +362,13 @@ class AccountingWorkspace:
             self.state.rollback()
             raise
 
-    def mark_historical(self, case_no: str, reason: str, versions: dict[str, str], key: str, actor: str):
+    def mark_historical(
+        self, case_no: str, reason: str, versions: dict[str, str], key: str, actor: str, *,
+        allow_existing_bank_evidence: bool = False,
+    ):
         reason = reason.strip()
         if not key.strip():
-            raise ValueError("historical_accounting_reason_required")
+            raise ValueError("historical_accounting_idempotency_key_required")
         self.state.begin()
         try:
             previous = self.state.marker_command(key)
@@ -378,7 +381,9 @@ class AccountingWorkspace:
             terms = self.payment_terms(case_no) if self.payment_terms is not None else ClientCasePaymentTerms()
             if not terms.historical_stages:
                 raise ValueError("historical_accounting_historical_case_required")
-            if current.transactions or (self.bank is not None and self.bank(case_no)):
+            if not allow_existing_bank_evidence and (
+                current.transactions or (self.bank is not None and self.bank(case_no))
+            ):
                 raise AccountingConflict("historical_accounting_has_bank_transactions")
             if self.state.marker(case_no):
                 if self.state.marker_command(key) == (case_no, reason, actor, versions):
@@ -455,6 +460,7 @@ class AccountingWorkspace:
             staff_total=sum(item.expected_ntd for item in staff_due) if staff_due else None,
             subsidy=subsidy, gross_total=gross_total, evidence=evidence,
             arrangement=arrangement, plan=plan, case_total_available=self.case_total is not None,
+            subsidy_amount_manual=bool(subsidy_detail and getattr(subsidy_detail, "manually_controlled", False)),
         )
         subsidy = collection.subsidy
         funding = terms.funding

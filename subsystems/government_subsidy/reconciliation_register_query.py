@@ -26,7 +26,6 @@ from domains.client_finance.subsidy_coverage import (
     normalize_subsidy_policy_identity,
 )
 from domains.orders.lifecycle import OrderLifecycleStatus
-from domains.orders.floor_fee import historical_pricing_floor_fee
 from infrastructure.mysql.pricing_configuration_repository import CASE_PRICING_FACTS_SQL
 
 QUARTERLY_HEADERS = (
@@ -475,6 +474,7 @@ def _subsidy_terms(
 class SubsidyReceivableEstimate:
     amount_ntd: int | None
     unavailable_reason: str | None
+    manually_controlled: bool = False
 
 
 def project_receivable_estimate(source: dict, *, require_frozen_rate: bool = False) -> SubsidyReceivableEstimate:
@@ -524,13 +524,6 @@ def project_receivable_estimate(source: dict, *, require_frozen_rate: bool = Fal
         daily_subsidy_hours=source.get("pricing_daily_subsidy_hours"),
     )
     amount = subsidy_hours * unit_price
-    if legacy_full_subsidy:
-        actual_days = source.get("historical_actual_service_days")
-        floor = source.get("floor_fee")
-        amount += historical_pricing_floor_fee(
-            source["order_status"], floor, int(days), actual_days,
-            source.get("historical_floor_fee_ntd") if actual_days is not None else floor,
-        ) or 0
     if not amount.is_finite() or amount != amount.to_integral_value():
         return SubsidyReceivableEstimate(None, "amount_not_integer")
     return SubsidyReceivableEstimate(int(amount), None)

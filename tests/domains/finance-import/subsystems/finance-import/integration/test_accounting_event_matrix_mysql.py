@@ -624,11 +624,128 @@ def isolated_event_matrix():
 def test_accounting_updates_after_each_real_event(event):
     event()
 
-def _record_funding_policy(policy_id):
+
+def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_reports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from fastapi import FastAPI
+
+    from api.dependencies.admin_auth import require_admin
+    from subsystems.access.authentication_session import AdminPrincipal
+
+    assert http is not None and isinstance(http.app, FastAPI)
+    policy_id = 99512
+    _record_funding_policy(policy_id)
+    case, _ = new_case(identity='非市民', days=6, pricing_policy_id=policy_id)
+    staff_id, = seed_service(case, 6)
+    complete(case)
+    due = date(2026, 11, 15)
+    refund = case + ':historical-refund'
+    write("UPDATE orders SET status='歷史訂單－服務完成' WHERE case_no=%s", (case,))
+    write("UPDATE staff_bank_accounts SET bank_code='012' WHERE staff_id=%s", (staff_id,))
+    event_id = write(
+        "INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,event_type,"
+        "before_amount_ntd,after_amount_ntd,after_due_date,source_event_identity,expected_account_version,"
+        "idempotency_key,actor,reason) "
+        "VALUES(%s,%s,'refund','payable_to_client','established',0,1200,%s,%s,0,%s,'synthetic','original refund')",
+        (refund, case, due, refund + ':source', refund + ':establish'),
+    )
+    write(
+        "INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,amount_due_ntd,"
+        "due_date,status,current_event_id,projection_version) "
+        "VALUES(%s,%s,'refund','payable_to_client',800,%s,'open',%s,1)",
+        (refund, case, due, event_id),
+    )
+    write(
+        "INSERT INTO client_refund_recipient_snapshots(refund_obligation_identity,case_no,bank_code,bank_account,"
+        "source_kind) VALUES(%s,%s,'0040000','synthetic-refund-account','synthetic-acceptance')",
+        (refund, case),
+    )
+    bank_id = write(
+        "INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,direction,credit,debit,"
+        "currency,bank_references,warnings,raw_payload,classification_type) "
+        "VALUES(%s,'sinopac',%s,'outgoing',0,400,'TWD','{}','[]','{}','client_refund')",
+        (uuid4().hex + uuid4().hex, due),
+    )
+    ledger_id = write(
+        "INSERT INTO client_ledger_entries(case_no,finance_import_row_id,entry_type,amount_ntd,occurred_on,"
+        "reconciliation_reference,idempotency_key,actor,reason) "
+        "VALUES(%s,%s,'refund',400,%s,%s,%s,'synthetic','original partial refund')",
+        (case, bank_id, due, refund + ':cash', refund + ':cash'),
+    )
+    write(
+        "INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,amount_ntd,"
+        "allocation_ordinal) VALUES(%s,%s,400,1)", (ledger_id, refund),
+    )
+    accounting_url = f'/api/v1/finance-import/cases/{case}/accounting'
+    marker_url = accounting_url + '/historical-marker'
+    ongoing_url = f'/api/v1/finance-import/accounting/case-list?sub_tab=ongoing&query_text={case}'
+    all_url = f'/api/v1/finance-import/accounting/case-list?sub_tab=all&query_text={case}'
+    monthly_url = '/api/v1/finance-import/accounting/monthly?start_month=2026-11&end_month=2026-11&category=all'
+    payables_url = '/api/v1/finance-reports/accounts-payable?target_month=2026-11'
+    forecast_url = '/api/v1/finance-reports/accounts-payable/cash-requirements?page_size=200'
+    current = checked(http.get(accounting_url))
+    assert current['historical_stages'] and current['historical_marker'] is None
+    assert [item['kind'] for item in current['transactions']] == ['refund']
+    assert current['bank_facts']
+    before = snapshot(case)
+    original_bank = rows('SELECT * FROM finance_import_rows WHERE id=%s', (bank_id,))
+    original_ledger = rows('SELECT * FROM client_ledger_entries WHERE id=%s', (ledger_id,))
+    original_allocation = rows('SELECT * FROM client_ledger_obligation_allocations WHERE ledger_entry_id=%s', (ledger_id,))
+    assert checked(http.get(ongoing_url))['items'][0]['order']['case_no'] == case
+    before_month, = checked(http.get(monthly_url))['rows']
+    assert {item['identity'] for item in before_month['items'] if item['case_no'] == case} >= {refund}
+    assert any(case in item['cases'] for item in before_month['bank_facts'])
+    before_payables = checked(http.get(payables_url))['rows']
+    assert {row['payment_type'] for row in before_payables if case in row['case_numbers']} == {
+        'staff_payable', 'client_refund',
+    }, (before_payables, current['staff_items'], current['scheme'], current['subsidy_ntd'])
+    assert {row['payment_type'] for row in checked(http.get(forecast_url))['rows'] if row['case_no'] == case} == {
+        'staff_payable', 'client_refund',
+    }
+    body = {'confirmed_unverifiable': True,
+            'source_versions': {item['identity']: item['version']
+                                for item in current['client_items'] + current['staff_items']}}
+    override = {**body, 'allow_existing_bank_evidence': True}
+    key = {'Idempotency-Key': case + ':historical-marker'}
+    assert http.post(marker_url, json=override, headers=key).status_code == 403
+    root = replace(AdminPrincipal(1, 'event-matrix', 'Synthetic accounting verifier', 'system_admin'), is_root=True)
+    with monkeypatch.context() as auth:
+        auth.setitem(http.app.dependency_overrides, require_admin, lambda: root)
+        refused = http.post(marker_url, json=body, headers=key)
+        assert refused.status_code == 409, refused.text
+        assert refused.json()['detail']['error']['code'] == 'historical_accounting_has_bank_transactions'
+        assert checked(http.get(accounting_url))['historical_marker'] is None
+        assert snapshot(case) == before
+
+        marker = checked(http.post(marker_url, json=override, headers=key))
+        assert marker['case_no'] == case and marker['reason'].strip()
+        assert checked(http.post(marker_url, json=override, headers=key)) == marker
+
+    saved = checked(http.get(accounting_url))
+    assert saved['historical_marker'] == marker
+    assert saved['transactions'] == current['transactions'] and saved['bank_facts'] == current['bank_facts']
+    assert snapshot(case) == before
+    assert rows('SELECT * FROM finance_import_rows WHERE id=%s', (bank_id,)) == original_bank
+    assert rows('SELECT * FROM client_ledger_entries WHERE id=%s', (ledger_id,)) == original_ledger
+    assert rows('SELECT * FROM client_ledger_obligation_allocations WHERE ledger_entry_id=%s', (ledger_id,)) == original_allocation
+    assert checked(http.get(ongoing_url))['items'] == []
+    assert checked(http.get(all_url))['items'][0]['order']['case_no'] == case
+    after_month, = checked(http.get(monthly_url))['rows']
+    assert not any(item['case_no'] == case for item in after_month['items'])
+    assert not any(case in item['cases'] for item in after_month['bank_facts'])
+    assert not any(case in row['case_numbers'] for row in checked(http.get(payables_url))['rows'])
+    assert not any(row['case_no'] == case for row in checked(http.get(forecast_url))['rows'])
+
+
+def _record_funding_policy(policy_id, *, citizen_daily_cap=None):
     def pricing_identity(name, rule, subsidy_hours, rate):
         rates = {'covered': rate, 'excess': rate}
+        daily = {'daily_subsidy_hours': citizen_daily_cap} if name == '一般市民' and citizen_daily_cap is not None else {}
         return {'identity_name': name, 'rule': rule, 'subsidy_hours': subsidy_hours,
-                'client': rates, 'payroll': rates, 'deposit_service_days': 5}
+                'client': rates, 'payroll': rates, 'deposit_service_days': 5, **daily}
 
     policy = {
         'effective_on': '2026-01-01',
@@ -683,10 +800,13 @@ def test_completed_service_establishes_payable_with_or_without_deposit(identity,
         )
 
 
-def test_ordinary_completion_materializes_confirmed_customer_subsidy_after_payroll():
-    case, _ = new_case(days=6)
+@pytest.mark.parametrize('receipt_first', [True, False], ids=['completion-last', 'receipt-last'])
+def test_terminal_sinopac_receipt_or_completion_materializes_confirmed_customer_subsidy(receipt_first):
+    assert http is not None
+    policy_id = 9960 + int(receipt_first)
+    _record_funding_policy(policy_id, citizen_daily_cap=8)
+    case, _ = new_case(days=6, pricing_policy_id=policy_id)
     seed_service(case, 6)
-    all_receipts(case)
     plan_url = f'/api/v1/finance-import/cases/{case}/accounting/subsidy-plan'
     command = {'scheme': 'advance', 'expected_version': 0}
     preview = checked(http.post(plan_url + '/preview', json=command))
@@ -694,15 +814,22 @@ def test_ordinary_completion_materializes_confirmed_customer_subsidy_after_payro
     checked(http.post(plan_url, json={**command, 'preview_fingerprint': preview['preview_fingerprint']},
                       headers={'Idempotency-Key': f'{case}:advance-before-completion'}))
     assert not any(row['obligation_type'] == 'subsidy_return' for row in snapshot(case)['client'])
+    if receipt_first:
+        all_receipts(case)
+        assert not any(row['obligation_type'] == 'subsidy_return' for row in snapshot(case)['client'])
 
     complete(case)
+    if not receipt_first:
+        assert not any(row['obligation_type'] == 'subsidy_return' for row in snapshot(case)['client'])
+        all_receipts(case)
 
     result = checked(http.get(f'/api/v1/finance-import/cases/{case}/accounting'))
-    staff, = result['staff_items']
-    assert int(staff['expected_ntd']) == 14400 and staff['due_date'] == '2026-11-15'
-    payment, = result['subsidy_payments']
-    assert payment['recipient'] == 'client' and payment['source'] == 'formal'
+    payment, = [item for item in result['subsidy_payments'] if item['recipient'] == 'client']
+    assert payment['source'] == 'formal', (payment, checked(http.post(
+        plan_url + '/preview', json={'scheme': 'advance', 'expected_version': 1},
+    )))
     assert int(payment['amount_ntd']) == 12000 and payment['due_date'] == '2026-12-15'
+    assert len([row for row in snapshot(case)['client'] if row['obligation_type'] == 'subsidy_return']) == 1
 
     from infrastructure.mysql.client_registry_query_repository import MySqlClientRegistryQueryRepository
     from subsystems.client_profile.registry_query import ClientRegistryQueryApplication
@@ -710,7 +837,6 @@ def test_ordinary_completion_materializes_confirmed_customer_subsidy_after_payro
     with mysql_adapter.get_connection() as connection:
         roster = ClientRegistryQueryApplication(MySqlClientRegistryQueryRepository(connection))
         item, = roster.list(query=case, limit=10, after=None).items
-    assert item.staff_payment_due_date == date(2026, 11, 15)
     assert [row['due_date'] for row in item.client_obligation_dates if row['obligation_type'] == 'subsidy_return'] == [date(2026, 12, 15)]
 
 

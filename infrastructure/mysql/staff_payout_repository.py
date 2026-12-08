@@ -13,7 +13,7 @@ import hashlib
 import json
 import unicodedata
 import re
-from typing import Any, Iterator, Mapping, Sequence, cast
+from typing import Any, Iterator, Literal, Mapping, Sequence, cast
 
 from pymysql.cursors import DictCursor
 from pymysql.err import IntegrityError, OperationalError
@@ -45,6 +45,7 @@ from subsystems.staff_payables.payout_reconciliation import (
     StaffPayoutReconciliationFacts,
     StaffPayoutRepositoryUnavailable,
     StaffPayoutSelection,
+    StaffSubsidyConfirmation,
     StoredStaffPayoutReceipt,
 )
 
@@ -127,6 +128,23 @@ class MySqlStaffPayoutRepository:
                 MySqlAccountingWorkspaceState(self._connection).append_subsidy_plan(
                     split.case_no, split.plan_version + 1, 'split', request.actor.actor_id,
                     request.idempotency_key.value)
+
+    def save_subsidy_confirmation(self, confirmation: StaffSubsidyConfirmation) -> None:
+        from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
+        from infrastructure.mysql.subsidy_confirmation_repository import persist_confirmed_refund
+
+        request = self._require_request()
+        if not confirmation.already_confirmed:
+            MySqlAccountingWorkspaceState(self._connection).append_subsidy_plan(
+                confirmation.case_no, confirmation.plan_version + 1, confirmation.scheme,
+                request.actor.actor_id, request.idempotency_key.value,
+            )
+        if confirmation.refund_plan is not None:
+            persist_confirmed_refund(
+                self._connection, confirmation.case_no, confirmation.refund_plan,
+                request.actor, request.idempotency_key, request.correlation_id,
+                request.selection.bank_fact_identities[0],
+            )
 
     def load(self, selection, *, for_update):
         with _mysql_cursor(self._connection) as cursor:
@@ -364,10 +382,12 @@ class MySqlStaffPayoutRepository:
             cursor.execute('SELECT format_id FROM finance_import_rows WHERE id=%s', (int(bank_ids[0]),))
             source = cursor.fetchone()
             taishin = bool(source and source['format_id'] == 'taishin')
-        if (getattr(selection, 'confirm_subsidy_split', False) or taishin) and for_update:
+        explicit_scheme = getattr(selection, 'confirm_subsidy_scheme', None)
+        if (getattr(selection, 'confirm_subsidy_split', False) or explicit_scheme or taishin) and for_update:
             cases = {row['case_no'] for row in obligation_rows}
             if len(cases) != 1 or len(obligation_rows) != 1:
-                raise ValueError('staff_subsidy_split_selection_invalid')
+                raise ValueError('staff_payout_subsidy_scheme_selection_invalid' if explicit_scheme
+                                 else 'staff_subsidy_split_selection_invalid')
             case_no = next(iter(cases))
             cursor.execute('SELECT case_no FROM orders WHERE case_no=%s FOR UPDATE', (case_no,))
             cursor.fetchall()
@@ -434,6 +454,10 @@ class MySqlStaffPayoutRepository:
         lock,
     ):
         if selection.event_type is StaffPayoutEventType.PAYOUT:
+            if selection.confirm_subsidy_scheme is not None and any(
+                row.get("format_id") != "sinopac" or row.get("direction") != "outgoing" for row in bank_rows
+            ):
+                raise ValueError("staff_payout_subsidy_scheme_bank_source_unconfirmed")
             if any(row.get("funding_not_held") == 0 for row in obligation_rows):
                 raise ValueError("staff_installment_funding_unconfirmed")
             for row in bank_rows:
@@ -469,6 +493,11 @@ class MySqlStaffPayoutRepository:
             lock,
         )
         obligations = _obligation_facts(obligation_rows, events)
+        explicit_scheme = getattr(selection, 'confirm_subsidy_scheme', None)
+        subsidy_confirmation = (
+            self._prepare_subsidy_confirmation(explicit_scheme, bank_rows, obligation_rows, lock=lock)
+            if explicit_scheme is not None else None
+        )
         if selection.event_type is StaffPayoutEventType.PAYOUT:
             unchecked_schemes = {
                 row["case_no"]: row["subsidy_plan_scheme"] for row in obligation_rows
@@ -484,7 +513,7 @@ class MySqlStaffPayoutRepository:
                 for case_no, scheme in sorted(unchecked_schemes.items()):
                     terms = query_case_payment_terms(self._connection, case_no)
                     if terms.full_subsidy_eligibility is True or (terms.funding and terms.funding.full_subsidy):
-                        if scheme == "direct":
+                        if scheme == "direct" or explicit_scheme == "direct":
                             raise ValueError("subsidy_direct_arrangement_active")
                         if scheme is None and sinopac_full:
                             continue
@@ -559,6 +588,36 @@ class MySqlStaffPayoutRepository:
             reopen_fact,
             _global_blockers(blockers),
             subsidy_split,
+            subsidy_confirmation,
+        )
+
+    def _prepare_subsidy_confirmation(
+        self, scheme: Literal['advance', 'direct'], bank_rows, obligation_rows, *, lock: bool,
+    ) -> StaffSubsidyConfirmation:
+        from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
+        from infrastructure.mysql.subsidy_confirmation_repository import preview_manual_subsidy_plan
+
+        if len(bank_rows) != 1 or len(obligation_rows) != 1 or not obligation_rows[0].get('case_no'):
+            raise ValueError('staff_payout_subsidy_scheme_selection_invalid')
+
+        case_no = str(obligation_rows[0]['case_no'])
+        state = MySqlAccountingWorkspaceState(self._connection)
+        plan = state.subsidy_plan(case_no, for_update=lock)
+        if plan.selected_scheme not in (None, scheme):
+            raise ValueError('staff_payout_subsidy_scheme_conflict')
+        if state.arrangement(case_no, for_update=lock).direct_confirmed and scheme != 'direct':
+            raise ValueError('subsidy_direct_arrangement_active')
+
+        preview = preview_manual_subsidy_plan(self._connection, case_no, scheme, plan.version, for_update=lock)
+        if preview.blocker:
+            raise ValueError(preview.blocker)
+        reason = preview.manual_adjustment_reminder
+        if reason is None and preview.confirmation_only:
+            reason = '服務尚未正式結束，本次只確認補助方案。'
+        return StaffSubsidyConfirmation(
+            case_no, scheme, plan.version, preview.fingerprint, preview.subsidy_ntd,
+            preview.confirmation_only, plan.selected_scheme == scheme,
+            preview.refund_plan if scheme == 'advance' else None, reason,
         )
 
     def _prepare_subsidy_split(self, cursor, bank_rows, obligation_rows, obligations, lock):
