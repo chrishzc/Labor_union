@@ -61,15 +61,28 @@ describe('original finance case list with the backend page', () => {
     expect(reminders).not.toHaveBeenCalled();
   });
 
-  it('distinguishes a failed eligibility read from a complete zero', async () => {
-    vi.spyOn(financeAccountingClient, 'queryCaseList')
-      .mockResolvedValueOnce(result([], 0, null, 1))
-      .mockResolvedValueOnce(result([], 0, null));
-    render(<FinanceCaseList onCase={vi.fn()}/>);
-    await screen.findByText(/有 1 案期別待確認/);
-    expect(screen.queryByText('目前沒有符合條件的進行中案件。')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '查詢案件' }));
-    expect(await screen.findByText('目前沒有符合條件的進行中案件。')).toBeVisible();
+  it('keeps a failed accounting row visible, counted, and openable', async () => {
+    const data = result(['115000027'], 1, null, 1);
+    data.items[0] = { ...data.items[0], accounting: null, accounting_read_failed: true };
+    vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue(data);
+    const onCase = vi.fn();
+    render(<FinanceCaseList onCase={onCase}/>);
+
+    const review = await screen.findByRole('button', { name: '帳務待查核（點擊開啟）' });
+    const row = review.closest('tr')!;
+    expect(within(row).getByText('同名客戶')).toBeVisible();
+    expect(within(row).getByText('—')).toBeVisible();
+    expect(within(row).queryByText('NT$ 0')).not.toBeInTheDocument();
+    expect(screen.getByText('有 1 案帳務異常待查核，已保留於清單中，請點擊該案查看')).toBeVisible();
+    expect(screen.getByText('搜尋範圍共 1 案；已顯示全部進行中案件')).toBeVisible();
+    expect(screen.queryByText(/搜尋結果尚未完整/)).not.toBeInTheDocument();
+    fireEvent.click(review);
+    expect(onCase).toHaveBeenCalledTimes(1);
+    expect(onCase).toHaveBeenLastCalledWith('115000027');
+    fireEvent.click(within(row).getByText('同名客戶'));
+    expect(onCase).toHaveBeenCalledTimes(2);
+    expect(onCase).toHaveBeenLastCalledWith('115000027');
+
   });
 
   it('renders blocking reasons, pending scheme, write-off, completed, and strict schema defaults accurately', async () => {

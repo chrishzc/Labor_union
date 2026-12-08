@@ -1830,8 +1830,9 @@ def test_finance_case_list_page_filters_before_page_and_preserves_unknown_owner_
         read_orders, read_timeline, read_accounting, case_list.CaseListFilter('ongoing', 'first', 'all', today),
         query_text=None, after_case_no=None, page_size=20,
     )
-    assert tuple(row.order.case_no for row in result.items) == ('CASE-101',)
-    assert result.total_count == 1 and result.unresolved_accounting_count == 1
+    assert tuple(row.order.case_no for row in result.items) == ('CASE-100', 'CASE-101')
+    assert result.items[0].accounting_read_failed and result.items[0].accounting is None
+    assert result.total_count == 2 and result.unresolved_accounting_count == 1
     assert result.unknown_timeline_count == 0 and result.next_cursor is None
     assert accounting_sizes == [100, 1]
     assert [len(batch) for batch in timeline_batches] == [100, 1]
@@ -1841,7 +1842,7 @@ def test_finance_case_list_page_filters_before_page_and_preserves_unknown_owner_
         query_text='CASE-101', after_case_no=None, page_size=20,
     )
     assert filtered.total_count == 1 and filtered.unresolved_accounting_count == 0
-    assert filtered.items == result.items and seen_order_queries[-1] == 'CASE-101'
+    assert filtered.items == result.items[1:] and seen_order_queries[-1] == 'CASE-101'
     assert timeline_batches[-1] == ('CASE-101',)
 
     accounting_sizes.clear()
@@ -1864,6 +1865,20 @@ def test_finance_case_list_page_filters_before_page_and_preserves_unknown_owner_
     assert incomplete_page.unresolved_accounting_count == 1
     assert incomplete_page.items[0].accounting_read_failed and incomplete_page.items[0].accounting is None
     assert incomplete_page.items[1].accounting is not None
+
+
+def test_finance_case_list_anomaly_is_visible_except_for_confirmed_root_close_or_before_deposit():
+    from datetime import date
+    from dataclasses import replace
+
+    from subsystems.finance_import.case_list_query import CaseListFact, CaseListFilter, _is_match
+
+    filters = CaseListFilter('ongoing', 'first', 'future', date(2026, 12, 8))
+    suspect = CaseListFact('CASE-01', True, True, True, None, None, None, accounting_read_failed=True)
+    assert _is_match(suspect, filters)
+    assert not _is_match(replace(suspect, historical_marked=True), filters)
+    assert not _is_match(replace(suspect, deposit_eligible=False), filters)
+    assert not _is_match(replace(suspect, accounting_read_failed=False), filters)
 
 
 def test_finance_case_list_all_reads_formal_facts_without_timeline_or_progress():

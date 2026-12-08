@@ -85,7 +85,6 @@ export function FinanceCaseList({
       && snapshot
       && !snapshot.data.items.length
       && cursor !== null
-      && !snapshot.data.unresolved_accounting_count
       && !snapshot.data.unknown_timeline_count
     ) {
       setCursorHistory(previous => previous.slice(0, -1));
@@ -106,7 +105,7 @@ export function FinanceCaseList({
   const hasNextPage = nextCursor !== null;
   const shown = rows;
   const membershipNeedsAccounting = subTab === 'ongoing' || stage !== 'all' || timing !== 'all';
-  const incompleteResults = membershipNeedsAccounting && (unresolvedAccounting > 0 || unknownScope > 0);
+  const incompleteResults = membershipNeedsAccounting && unknownScope > 0;
 
   return (
     <section className="case-accounting finance-ongoing-list" aria-label={subTab === 'ongoing' ? '進行中案件清單' : '所有案件清單'}>
@@ -180,9 +179,7 @@ export function FinanceCaseList({
       {loading && <p role="status">正在讀取{subTab === 'ongoing' ? '進行中案件' : '所有案件'}與正式帳務…</p>}
       {error && <p role="alert">{error}</p>}
       {!loading && !error && unresolvedAccounting > 0 && (
-        <p role="status">{membershipNeedsAccounting
-          ? `有 ${unresolvedAccounting} 案期別待確認，搜尋結果尚未完整。`
-          : `本頁有 ${unresolvedAccounting} 案帳務待確認，案件總數不受影響。`}請按「查詢案件」重試。</p>
+        <p role="status">有 {unresolvedAccounting} 案帳務異常待查核，已保留於清單中，請點擊該案查看</p>
       )}
       {!loading && !error && unknownScope > 0 && (
         <p role="status">有 {unknownScope} 案暫時無法確認進度，{subTab === 'ongoing' ? '未列入此清單。請到「待辦看板」核對案件進度。' : '可在全部階段與全部狀態中查看。請到「待辦看板」核對案件進度。'}</p>
@@ -215,7 +212,8 @@ export function FinanceCaseList({
                 const progress = a?.collection_progress;
                 const current = progress?.stage;
                 const state = dateStatus(row, today);
-                const canWriteOff = !isCompleted && progress?.sources_complete === true
+                const needsReview = row.accounting_read_failed;
+                const canWriteOff = !needsReview && !isCompleted && progress?.sources_complete === true
                   && progress.stage !== 'scheme' && (progress.remaining_ntd ?? 0) > 0;
                 const pendingReasons = a?.accounting_pending_reasons ?? [];
                 const schemeReason = a?.scheme_pending_reason ?? null;
@@ -226,12 +224,10 @@ export function FinanceCaseList({
                   : canWriteOff ? '可以銷帳'
                   : current === 'scheme' ? '待設定補助方案'
                   : pendingReasons.length > 0 ? '資料待核對'
-                  : row.accounting_read_failed ? '帳務讀取失敗'
                   : estimateLabel ?? '資料待核對';
                 const badgeLabel = canWriteOff ? `${stageLabels[progress.stage]} · ${state}`
                   : isCompleted ? null
                   : current === 'scheme' ? (a?.full_subsidy ? '僅限方案 1／3' : '待設定方案')
-                  : row.accounting_read_failed ? '讀取失敗'
                   : current ? stageLabels[current] : null;
                 const badgeTone = canWriteOff ? (state === '未到期' ? 'future' : 'overdue') : 'completed';
                 const reasonTexts = pendingReasons.map(accountingReason);
@@ -243,7 +239,14 @@ export function FinanceCaseList({
                   : 'LINE：未綁定';
                 const staleId = row.freshness === 'stale' ? `${staleDescriptionId}-${order.case_no}` : undefined;
                 return (
-                  <tr key={order.case_no} data-accounting-case={order.case_no} aria-describedby={staleId}>
+                  <tr
+                    key={order.case_no}
+                    data-accounting-case={order.case_no}
+                    aria-describedby={staleId}
+                    onClick={needsReview ? event => {
+                      if (event.target instanceof Element && !event.target.closest('button')) onCase(order.case_no);
+                    } : undefined}
+                  >
                     <td>
                       <button className="finance-btn-link" aria-describedby={staleId} onClick={() => onCase(order.case_no)}>
                         {order.case_no}
@@ -257,14 +260,18 @@ export function FinanceCaseList({
                       <small>實際結束 {order.actual_end_date ?? '待確認'}</small>
                     </td>
                     <td>{order.staff_display_label ?? order.staff_name ?? '待確認'}</td>
-                    <td className="finance-num">{money(caseTotal)}</td>
+                    <td className="finance-num">{caseTotal == null ? '—' : money(caseTotal)}</td>
                     <td>
                       <div className="finance-ongoing-item">
-                        <strong>{mainStatusLabel}</strong>
-                        {badgeLabel && <span className={`finance-ongoing-status ${badgeTone}`}>
+                        {needsReview ? (
+                          <button type="button" className="finance-btn-link" onClick={() => onCase(order.case_no)}>
+                            <strong>帳務待查核（點擊開啟）</strong>
+                          </button>
+                        ) : <strong>{mainStatusLabel}</strong>}
+                        {!needsReview && badgeLabel && <span className={`finance-ongoing-status ${badgeTone}`}>
                           {badgeLabel}
                         </span>}
-                        {isCompleted ? (
+                        {needsReview ? null : isCompleted ? (
                           <small>客戶款已齊 · 方案已設定</small>
                         ) : current === 'scheme' ? (
                           (schemeReasonText || reasonTexts[0]) && <small>{schemeReasonText || reasonTexts[0]}</small>
@@ -283,9 +290,9 @@ export function FinanceCaseList({
                           </small>
                         ) : estimateLabel ? (
                           <small>尚未進入正式三期收款。</small>
-                        ) : !row.accounting_read_failed ? (
+                        ) : (
                           <small>期款來源待確認。</small>
-                        ) : null}
+                        )}
                       </div>
                     </td>
                     <td>

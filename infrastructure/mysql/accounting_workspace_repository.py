@@ -366,6 +366,10 @@ class MySqlAccountingWorkspaceState:
                 markers[row["case_no"]] = _historical_marker_from_row(row)
             except (LookupError, ValueError) as error:
                 markers[row["case_no"]] = error
+            except TypeError as error:
+                invalid = ValueError("historical_accounting_marker_invalid")
+                invalid.__cause__ = error
+                markers[row["case_no"]] = invalid
         return markers
 
     def order_status_allows_accounting_close(self, case_no: str, *, for_update: bool = False) -> bool:

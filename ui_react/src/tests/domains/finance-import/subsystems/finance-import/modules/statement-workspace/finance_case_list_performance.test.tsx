@@ -367,7 +367,7 @@ describe('Finance case list synthetic behavior and latency', () => {
     render(<FinanceCaseList onCase={() => undefined} />);
     await loaded();
     const failedAccounting = within(screen.getByRole('row', { name: /SYN-0002/ }));
-    expect(failedAccounting.getByText(usesList ? '帳務讀取失敗' : '帳務來源待確認')).toBeVisible();
+    expect(failedAccounting.getByText(usesList ? '帳務待查核（點擊開啟）' : '帳務來源待確認')).toBeVisible();
     expect(failedAccounting.queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
     if (usesList) expect(screen.queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
     else expect(screen.getAllByRole('button', { name: '發出提醒' }).length).toBeGreaterThan(0);
