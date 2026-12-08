@@ -20,7 +20,7 @@ from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.orders.terms import OrderTerms
 from domains.payroll.calculation import PayrollPolicyKind, standard_hourly_rate
 from domains.payroll.historical_calculation import historical_service_salary
-from domains.payroll.tiered_rates import TieredPayrollRate, price_volume
+from domains.payroll.tiered_rates import TieredPayrollRate, price_historical_assignments
 from infrastructure.mysql.case_category_query import BOUND_POLICY_IDENTITY_SQL
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from shared_kernel.money import MoneyNTD
@@ -1068,7 +1068,6 @@ def historical_repricing_plan(connection, facts: CasePricingFacts, terms: CasePr
 def _person_amounts(terms: CasePricingTerms, facts: CasePricingFacts, *,
         use_legacy_person_rates: bool = False) -> dict[str, int]:
     from domains.orders.floor_fee import allocate_largest_remainder
-    from domains.payroll.tiered_rates import price_hours
     people = facts.historical_people
     if not people:
         return {}
@@ -1078,24 +1077,21 @@ def _person_amounts(terms: CasePricingTerms, facts: CasePricingFacts, *,
         {person.assignment_identity: person.actual_service_days for person in people if person.actual_service_days is not None})
         if facts.floor_fee else {})
     amounts: dict[str, int] = {}
-    consumed: Decimal | None = Decimal(0)
+    own_rate = use_legacy_person_rates and facts.source == 'legacy'
+    policy_salaries = {} if own_rate else price_historical_assignments(
+        tuple((person.assignment_identity, person.hours) for person in people), payroll_tiers(terms),
+    )
     for person in people:
         if person.hours is None:
-            if consumed is not None and consumed < terms.subsidy_hours:
-                consumed = None
-            continue
-        own_rate = use_legacy_person_rates and facts.source == 'legacy'
-        if not own_rate and consumed is None and terms.payroll.covered != terms.payroll.excess:
             continue
         if own_rate and facts.historical_payroll_rate is not None:
             salary = historical_service_salary(person.hours, facts.historical_payroll_rate).amount
         elif own_rate:
             salary = legacy_historical_service_salary(person, person.hours)
+        elif person.assignment_identity in policy_salaries:
+            salary = policy_salaries[person.assignment_identity]
         else:
-            covered, excess = price_volume(HistoricalAggregateVolume(person.hours), payroll_tiers(terms), consumed or Decimal(0))
-            salary = covered + excess
-        if consumed is not None:
-            consumed += person.hours
+            continue
         amounts[person.assignment_identity] = (salary
             + (floor[person.assignment_identity].amount if floor else 0) + person.adjustment)
     return amounts
