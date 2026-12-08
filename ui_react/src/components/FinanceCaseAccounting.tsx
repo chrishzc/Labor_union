@@ -989,8 +989,8 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
   .map(reason=><p key={reason} role="status">{accountingReason(reason)}</p>)}
  {data.historical_stages&&<>
   {data.full_subsidy&&!data.scheme_conflict&&<p>全額補助／免自備，客戶應付 {money(data.customer_amount_ntd)}</p>}
-  {!!data.pending_bank_row_identities?.length&&<section aria-label="本案銀行收付款待核對"><p>原銀行來源待核對，尚未認列本案實收或實付。</p><ul>{data.pending_bank_row_identities.map(identity=><li key={identity}>{identity}</li>)}</ul></section>}
-  {!!data.stale_payment_evidence_identities?.length&&<section aria-label="歷史付款證據待核對"><p>歷史付款證據已過期待核對</p><ul>{data.stale_payment_evidence_identities.map(identity=><li key={identity}>{identity}</li>)}</ul></section>}
+  {!!data.pending_bank_row_identities?.length&&<section aria-label="本案銀行收付款待核對"><p>原銀行來源待核對，尚未認列本案實收或實付。</p><p>共 {data.pending_bank_row_identities.length} 筆待核對。</p></section>}
+  {!!data.stale_payment_evidence_identities?.length&&<section aria-label="歷史付款證據待核對"><p>歷史付款證據已過期待核對</p><p>共 {data.stale_payment_evidence_identities.length} 筆待核對。</p></section>}
   {clientRows.length===0&&<p>{data.full_subsidy&&!data.scheme_conflict?'尚無期款資料；免自備判定不代表原款已付或帳務結清。':'尚無期款資料，原期款與收付仍待核對。'}</p>}
  </>}
  {clientRows.length>0&&<div className="finance-table-container" tabIndex={0} role="region" aria-label="各期繳款明細，可左右捲動"><table className="finance-table finance-case-periods"><thead><tr><th>期款</th><th>原到期日</th><th>應繳</th><th>已收／待收</th><th>入帳資訊</th></tr></thead><tbody>{clientRows.map(({item,stage})=>{
@@ -1006,7 +1006,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
   <td>{receipts.length?<>{receipts.map(row=><p key={row.identity}><span>{row.occurred_on} · {receiptSource(row.bank)}</span> · {row.kind==='reversal'||row.amount_ntd<0?'沖正':'入帳'} · {money(row.amount_ntd)}</p>)}</>:<span>{item?.payment_evidence==='historical_paid'?'歷史已付證據，非銀行入帳':item?.payment_evidence==='historical_settled'?'歷史結清證據，非銀行入帳':expected===0?'免繳':item||exempt?'尚無已核銷入帳':'尚未建帳'}</span>}{item?.payment_date&&<small>歷史付款證據日期 {item.payment_date}</small>}</td>
  </tr>;
  })}</tbody></table></div>}
- {unallocatedClientTransactions.length>0&&<section aria-label="期別待確認的原收付款"><p>以下原收付款尚未分配到期款，保留原來源供核對。</p>{unallocatedClientTransactions.map(row=><p key={row.identity}>{row.occurred_on} · {receiptSource(row.bank)} · {unallocatedPaymentLabel(row.kind)} · {money(row.amount_ntd)} · {row.identity}</p>)}</section>}
+ {unallocatedClientTransactions.length>0&&<section aria-label="期別待確認的原收付款"><p>以下原收付款尚未分配到期款，保留原來源供核對。</p>{unallocatedClientTransactions.map(row=><p key={row.identity}>{row.occurred_on} · {receiptSource(row.bank)} · {unallocatedPaymentLabel(row.kind)} · {money(row.amount_ntd)}</p>)}</section>}
  </div></details>
  <section className="finance-case-block" aria-label="一般退款">
   <div className="finance-case-block-body">

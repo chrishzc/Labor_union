@@ -1657,9 +1657,11 @@ describe('歷史原款項契約',()=>{
    full_subsidy_eligibility:true,scheme_conflict:true,accounting_pending_reasons:['historical_client_cash_requires_review'],
    client_items:[],transactions:[{identity:'unallocated-receipt-2',item_identity:'unallocated',occurred_on:'2025-04-23',kind:'receipt',amount_ntd:4500,bank:'sinopac'}]});
   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-  const receipts=within(await screen.findByRole('region',{name:'期別待確認的原收付款'}));
+  const region=await screen.findByRole('region',{name:'期別待確認的原收付款'});
+  const receipts=within(region);
   expect(receipts.getByText(/2025-04-23/)).toBeVisible();expect(receipts.getByText(/4,500/)).toBeVisible();
   expect(receipts.getByText(/永豐/)).toBeVisible();
+  expect(region).not.toHaveTextContent('unallocated-receipt-2');
   expect(screen.queryByText('全額補助／免自備，客戶應付 NT$ 0')).not.toBeInTheDocument();
   expect(screen.getByText('原收付款與免自備判定不相容，請核對原帳。')).toBeVisible();
   expect(paymentOverdueReminderClient.sendCase).not.toHaveBeenCalled();
@@ -1929,8 +1931,16 @@ it('兩入口保留待核對銀行與過期付款來源，不能視為沒有收�
  vi.mocked(financeAccountingClient.query).mockResolvedValue(data);
  wrapper(<><FinanceCaseAccounting initialCase={caseNo} embedded/><ClientRegistryAccountingSummary caseNo={caseNo} revision={0}/></>);
  await waitFor(()=>expect(screen.getAllByRole('region',{name:'本案銀行收付款待核對'})).toHaveLength(2));
- for(const section of screen.getAllByRole('region',{name:'本案銀行收付款待核對'}))expect(section).toHaveTextContent('bank-row:original-1');
- for(const section of screen.getAllByRole('region',{name:'歷史付款證據待核對'}))expect(section).toHaveTextContent('original:stale-payment');
+ // 案件抽屜只顯示待核對筆數摘要，不再列出原始識別；客戶名冊摘要仍保留原始識別供核對。
+ const bankSections=screen.getAllByRole('region',{name:'本案銀行收付款待核對'});
+ expect(bankSections[0]).toHaveTextContent('共 1 筆待核對');
+ expect(bankSections[0]).not.toHaveTextContent('bank-row:original-1');
+ expect(bankSections[1]).toHaveTextContent('bank-row:original-1');
+ const staleSections=screen.getAllByRole('region',{name:'歷史付款證據待核對'});
+ expect(staleSections).toHaveLength(2);
+ expect(staleSections[0]).toHaveTextContent('共 1 筆待核對');
+ expect(staleSections[0]).not.toHaveTextContent('original:stale-payment');
+ expect(staleSections[1]).toHaveTextContent('original:stale-payment');
  expect(screen.queryByText('全額補助／免自備，客戶應付 NT$ 0')).not.toBeInTheDocument();
  expect(screen.queryByText('全額補助／免自備，客戶應付 0 元')).not.toBeInTheDocument();
 });
