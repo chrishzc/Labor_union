@@ -9650,8 +9650,10 @@ def _faq_guard_reconcile_journal(
     expected_boundary = _faq_guard_drop_boundary(predecessor, data_sha256, operation_fingerprint)
     if "before_schema_fingerprint" not in boundary:
         expected_boundary.pop("before_schema_fingerprint")
-    elif schema_complete and plan["backfills"]:
+    elif schema_complete and (plan["backfills"] or _receipt_applied_parts_after(receipt, part.name)):
         expected_boundary["before_schema_sha256"] = boundary.get("before_schema_sha256")
+        if _receipt_applied_parts_after(receipt, part.name):
+            expected_boundary["before_schema_fingerprint"] = boundary.get("before_schema_fingerprint")
     if boundary != expected_boundary:
         raise UpgradeBlocked("FAQ deletion guard candidate changed after DROP")
     states = _owned_classification(predecessor)
@@ -9659,6 +9661,17 @@ def _faq_guard_reconcile_journal(
     if not _candidate_schema_is_exact(states):
         raise UpgradeBlocked("FAQ deletion guard candidate has other unfinished or drifted artifacts")
     return first, last
+
+
+def _receipt_applied_parts_after(receipt: Mapping[str, Any], part_name: str) -> bool:
+    seen_target = False
+    for step in receipt.get("schema_steps", ()):
+        step_part = step.get("part")
+        if step_part == part_name:
+            seen_target = True
+        elif seen_target and type(step.get("index")) is int and step["index"] > 0:
+            return True
+    return False
 
 
 @contextmanager

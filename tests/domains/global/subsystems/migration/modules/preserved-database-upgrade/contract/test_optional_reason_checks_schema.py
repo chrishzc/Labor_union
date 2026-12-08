@@ -151,6 +151,125 @@ def test_predecessor_parts_accept_relaxed_1092_check_clauses() -> None:
             }
 
 
+def test_faq_guard_reconcile_journal_allows_executed_post_1088_parts_on_schema_complete(tmp_path, monkeypatch) -> None:
+    part = ROOT / "db/schema_parts" / migration._FAQ_PERMANENT_DELETE_GUARD_ARTIFACT
+    drop_sql, create_sql = migration._faq_guard_statements(part)
+    pred_trigger, succ_trigger = migration._faq_permanent_delete_guard_contracts()
+    pred_trigger = {"trigger_name": migration._FAQ_PERMANENT_DELETE_TRIGGER, **pred_trigger}
+    succ_trigger = {"trigger_name": migration._FAQ_PERMANENT_DELETE_TRIGGER, **succ_trigger}
+
+    monkeypatch.setattr(
+        migration,
+        "_owned_classification",
+        lambda snap, **_kw: {
+            migration._FAQ_PERMANENT_DELETE_GUARD_ARTIFACT: (
+                "absent"
+                if any(row == pred_trigger for row in snap["triggers"])
+                else "exact"
+            )
+        },
+    )
+
+    def snapshot(trigger_row, check_clause):
+        payload = {
+            "columns": [],
+            "indexes": [],
+            "foreign_keys": [],
+            "key_columns": [],
+            "constraints": [
+                {
+                    "table_name": "client_finance_noncash_events",
+                    "constraint_name": "chk_client_noncash_reason",
+                    "constraint_type": "CHECK",
+                    "enforced": "YES",
+                    "check_clause": check_clause,
+                }
+            ],
+            "triggers": [trigger_row],
+            "views": [],
+            "show_create_tables": {},
+        }
+        payload["sha256"] = migration._sha256_bytes(migration._canonical_json(payload))
+        return payload
+
+    receipt_path = tmp_path / "op.json"
+    candidate_identity = {"database": "lu_test_cand", "server": "srv"}
+    plan = {
+        "candidate_exists": False,
+        "release_id": "rel-1",
+        "release_fingerprint": "f" * 64,
+        "plan_fingerprint": "p" * 64,
+        "backfills": [{"backfill_id": "shared-line-faq-cutover-v1"}],
+        "source": {"database": "lu_test_src", "server": "srv"},
+        "source_data": {},
+    }
+    receipt = {
+        "kind": "preserved_database_upgrade",
+        "status": "schema_applied",
+        "phase": "schema_complete",
+        "restored_at": "2026-12-08T00:00:00Z",
+        "release_id": "rel-1",
+        "plan_release_fingerprint": "f" * 64,
+        "source": plan["source"],
+        "candidate": candidate_identity,
+        "restored_data": {},
+        "source_dump": {"database": "lu_test_src", "server": "srv", "sha256": "a" * 64},
+        "schema_steps": [],
+    }
+    op_fp = migration._faq_guard_operation_fingerprint(plan, receipt, receipt_path, candidate_identity)
+    before_1088 = snapshot(pred_trigger, "CHAR_LENGTH(TRIM(reason)) > 0")
+    after_1092 = snapshot(succ_trigger, "CHAR_LENGTH(reason) <= 500")
+    receipt["schema_steps"] = [
+        {
+            "part": part.name,
+            "index": 1,
+            "status": "applied",
+            "before_part_state": "absent",
+            "statement_sha256": migration._sha256_bytes(drop_sql.encode("utf-8")),
+            "faq_guard_drop": migration._faq_guard_drop_boundary(before_1088, "d" * 64, op_fp),
+        },
+        {
+            "part": part.name,
+            "index": 2,
+            "status": "exact",
+            "before_part_state": "absent",
+            "after_part_state": "exact",
+            "after_schema_sha256": after_1092["sha256"],
+            "statement_sha256": migration._sha256_bytes(create_sql.encode("utf-8")),
+        },
+        {
+            "part": ARTIFACT,
+            "index": 1,
+            "status": "exact",
+        },
+    ]
+
+    first, last = migration._faq_guard_reconcile_journal(
+        part, after_1092, None, plan, receipt, receipt_path, candidate_identity,
+        exact_part_snapshot=after_1092, schema_complete=True,
+    )
+    assert first["index"] == 1 and last["index"] == 2
+
+    receipt["schema_steps"][0]["faq_guard_drop"]["operation_fingerprint"] = "0" * 64
+    with pytest.raises(migration.UpgradeBlocked, match="FAQ deletion guard candidate changed after DROP"):
+        migration._faq_guard_reconcile_journal(
+            part, after_1092, None, plan, receipt, receipt_path, candidate_identity,
+            exact_part_snapshot=after_1092, schema_complete=True,
+        )
+
+    receipt["schema_steps"][0]["faq_guard_drop"]["operation_fingerprint"] = op_fp
+    receipt["status"] = "partial"
+    receipt["phase"] = "schema_apply"
+    receipt["schema_steps"] = receipt["schema_steps"][:1]
+    dropped_later = snapshot(succ_trigger, "CHAR_LENGTH(reason) <= 500")
+    dropped_later["triggers"] = []
+    with pytest.raises(migration.UpgradeBlocked, match="FAQ deletion guard candidate changed after DROP"):
+        migration._faq_guard_reconcile_journal(
+            part, dropped_later, None, plan, receipt, receipt_path, candidate_identity,
+            exact_part_snapshot=None, schema_complete=False,
+        )
+
+
 def test_optional_reason_checks_preserve_upgrade_mysql() -> None:
     import os
     import pymysql
