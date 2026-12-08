@@ -642,7 +642,6 @@ export const FinancePage: React.FC = () => {
             settlementFocus={caseDrawer === entry.caseNo &&
               (entry.settlementFocus === 'client_settlement' || entry.settlementFocus === 'staff_payout')
               ? entry.settlementFocus : undefined}
-            onPayableReview={payableReview ? undefined : setPayableReview}
             reviewObligation={payableReview && (payableReview.balance_ntd ?? 0) > 0 ? payableReview.obligation_identity ?? undefined : undefined}
             onIdentity={(caseNo, name) => {
               if (caseNo === caseDrawer) setCaseClientName(name);

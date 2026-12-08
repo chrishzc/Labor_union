@@ -26,8 +26,6 @@ import {useUnsavedChanges,useUnsavedNavigation} from './UnsavedChanges';
 import {ApiHttpError} from '../api/shared/typed_errors';
 import {FinanceSubsidyPlanForm,FinanceCaseBankMemos,subsidyPlanLabels,subsidyPlanTargets} from './FinanceSubsidyPlanForm';
 import {CaseManualSupplementWorkbench} from './CaseManualSupplementWorkbench';
-import { HistoricalPayableLookup } from './HistoricalPayableReview';
-import type { HistoricalPayableAuditItem } from '../api/accounts_payable/accounts_payable_query_schemas';
 import type { FinanceBankTransaction } from '../api/finance_import/finance_import_query_schemas';
 import { ClientReceiptReconciliationPanel } from './ClientReceiptReconciliationPanel';
 import { StaffPayoutRemediationWorkbench } from './StaffPayoutRemediationWorkbench';
@@ -213,7 +211,6 @@ function CaseRefundReconciliation({
                         </div>
                         <div className="finance-recon-ob-meta">
                           <span>待退 <strong>{money(item.remaining_ntd)}</strong></span>
-                          <small className="finance-mono-sub">{item.identity}</small>
                         </div>
                       </div>
                     </label>
@@ -590,7 +587,7 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
   </section>;
 }
 
-export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,onIdentity,bankReconciliation,onPayableReview,reviewObligation,settlementFocus,onOpenGovernmentList}: {initialCase?:string;embedded?:boolean;onChanged?:(mode?:'snapshot')=>void;onIdentity?:(caseNo:string,name:string)=>void;onBank?:()=>void;onSubsidy?:(caseNo:string)=>void;onLegacy?:(caseNo:string)=>void;bankReconciliation?:{row:FinanceBankTransaction;onPosted:()=>void;onBusyChange:(busy:boolean)=>void;onViewCase?:()=>void;externalPurposeReview?:boolean;previewRefundOnMount?:boolean};onPayableReview?:(item:HistoricalPayableAuditItem)=>void;reviewObligation?:string;settlementFocus?:'client_settlement'|'staff_payout';onOpenGovernmentList?:()=>void}){
+export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,onIdentity,bankReconciliation,reviewObligation,settlementFocus,onOpenGovernmentList}: {initialCase?:string;embedded?:boolean;onChanged?:(mode?:'snapshot')=>void;onIdentity?:(caseNo:string,name:string)=>void;onBank?:()=>void;onSubsidy?:(caseNo:string)=>void;onLegacy?:(caseNo:string)=>void;bankReconciliation?:{row:FinanceBankTransaction;onPosted:()=>void;onBusyChange:(busy:boolean)=>void;onViewCase?:()=>void;externalPurposeReview?:boolean;previewRefundOnMount?:boolean};reviewObligation?:string;settlementFocus?:'client_settlement'|'staff_payout';onOpenGovernmentList?:()=>void}){
  const views=useAdminOperationsViews();
  const {requestLeave}=useUnsavedNavigation();
  const[state,setState]=useState<{caseNo:string;data?:CaseAccounting;order?:OrderDetail;registry?:ClientRegistryDetail;accountView?:CaseVirtualAccountView;pricing?:CasePricing;error?:string;loading?:boolean}>({caseNo:initialCase,loading:true});
@@ -702,10 +699,6 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
    : planEvent?.scheme === projection;
  const selected = hasFormalSelection && !data?.scheme_conflict
    && (projection === 'split' || projection === 'advance' || projection === 'direct') ? projection : undefined;
- const schemeSource = selected === 'direct' ? '人工確認'
-   : !selected || planEvent?.scheme !== selected ? null
-   : planEvent.source === 'receipt' ? '依正式客戶實收確認方案'
-   : planEvent.source === 'bank' ? '依正式補助出款確認方案' : '人工確認';
  const clientRows: {item: CaseAccounting['client_items'][number]|undefined;stage:Stage|null}[] =
   data?.historical_stages
    ? data.client_items.filter(row=>row.direction==='receivable').map(item=>({item,stage:item.payment_stage??null}))
@@ -1003,13 +996,14 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  {clientRows.length>0&&<div className="finance-table-container" tabIndex={0} role="region" aria-label="各期繳款明細，可左右捲動"><table className="finance-table finance-case-periods"><thead><tr><th>期款</th><th>原到期日</th><th>應繳</th><th>已收／待收</th><th>入帳資訊</th></tr></thead><tbody>{clientRows.map(({item,stage})=>{
  const exempt=stage!==null&&!data.scheme_conflict&&(data.full_subsidy===true||data.zero_stages?.includes(stage)===true);
  const expected=item?.expected_ntd??(exempt?0:null),actual=item?.actual_ntd??(exempt?0:null),remaining=item?item.remaining_ntd:exempt?0:null;
+ const exemptZero=expected===0&&remaining===0&&(actual??0)===0;
  const receipts=item?data.transactions.filter(row=>row.item_identity===item.identity).slice().sort((a,b)=>b.occurred_on.localeCompare(a.occurred_on)):[];
  const name=stage===null?item?.label??'期別待確認':stageNames[stage];
  return <tr key={item?.identity??stage} data-payment-stage={stage??undefined} data-payment-identity={item?.identity} className={stage!==null&&data.collection_progress?.stage===stage?'is-current':''}>
-  <td><strong>{name}</strong>{stage==='deposit'&&<small>含樓層／其他費用</small>}{data.historical_stages&&item&&<><small>{item.identity}</small>{stage===null&&<small>期別待確認</small>}{item.source_event_identity&&<small>原事件 {item.source_event_identity}</small>}</>}</td>
+  <td><strong>{name}</strong>{stage==='deposit'&&<small>含樓層／其他費用</small>}{data.historical_stages&&item&&stage===null&&<small>期別待確認</small>}</td>
   <td>{item?.due_date??(!data.historical_stages&&expected===0?'不需繳納':item?'日期待確認':'尚未建帳')}{remaining!=null&&remaining>0&&item?.due_date&&<small>{item.due_date>today?'未到期':item.due_date===today?'今日到期':'逾期'}</small>}</td>
-  <td>{money(expected)}</td><td><span>已收 {money(actual)}</span>{remaining===0?<small className="finance-paid">{expected===0?'免繳':item?.payment_evidence?'依歷史證據結清':item?.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0?'已結清':'已繳齊'}</small>:<small>待收 {money(remaining)}</small>}{item?.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0&&<small>補助抵充 {money(item.subsidy_covered_ntd)}</small>}{item?.noncash_ntd!=null&&item.noncash_ntd>0&&<small>非現金結清 {money(item.noncash_ntd)}</small>}</td>
-  <td>{receipts.length?<>{receipts.map(row=><p key={row.identity}><span>{row.occurred_on} · {receiptSource(row.bank)}</span> · {row.kind==='reversal'||row.amount_ntd<0?'沖正':'入帳'} · {money(row.amount_ntd)}</p>)}</>:<span>{item?.payment_evidence==='historical_paid'?'歷史已付證據，非銀行入帳':item?.payment_evidence==='historical_settled'?'歷史結清證據，非銀行入帳':item||exempt?'尚無已核銷入帳':'尚未建帳'}</span>}{item?.payment_date&&<small>歷史付款證據日期 {item.payment_date}</small>}</td>
+  <td>{money(expected)}</td><td>{exemptZero?<span>免繳</span>:<><span>已收 {money(actual)}</span>{remaining===0?<small className="finance-paid">{expected===0?'免繳':item?.payment_evidence?'依歷史證據結清':item?.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0?'已結清':'已繳齊'}</small>:<small>待收 {money(remaining)}</small>}{item?.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0&&<small>補助抵充 {money(item.subsidy_covered_ntd)}</small>}{item?.noncash_ntd!=null&&item.noncash_ntd>0&&<small>非現金結清 {money(item.noncash_ntd)}</small>}</>}</td>
+  <td>{receipts.length?<>{receipts.map(row=><p key={row.identity}><span>{row.occurred_on} · {receiptSource(row.bank)}</span> · {row.kind==='reversal'||row.amount_ntd<0?'沖正':'入帳'} · {money(row.amount_ntd)}</p>)}</>:<span>{item?.payment_evidence==='historical_paid'?'歷史已付證據，非銀行入帳':item?.payment_evidence==='historical_settled'?'歷史結清證據，非銀行入帳':expected===0?'免繳':item||exempt?'尚無已核銷入帳':'尚未建帳'}</span>}{item?.payment_date&&<small>歷史付款證據日期 {item.payment_date}</small>}</td>
  </tr>;
  })}</tbody></table></div>}
  {unallocatedClientTransactions.length>0&&<section aria-label="期別待確認的原收付款"><p>以下原收付款尚未分配到期款，保留原來源供核對。</p>{unallocatedClientTransactions.map(row=><p key={row.identity}>{row.occurred_on} · {receiptSource(row.bank)} · {unallocatedPaymentLabel(row.kind)} · {money(row.amount_ntd)} · {row.identity}</p>)}</section>}
@@ -1032,8 +1026,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
       <div>
         <small>本案補助 {data.subsidy_ntd == null ? '金額待確認' : money(data.subsidy_ntd)}</small>
         <strong>{selected ? (data.full_subsidy && selected !== 'advance' ? fullSubsidyPlanLabels[selected] : subsidyPlanLabels[selected]) : '補助方案待確認'}</strong>
-        {selected && <p>{data.full_subsidy && selected === 'direct' ? fullSubsidyDirectTarget : subsidyPlanTargets[selected]}</p>}
-        {schemeSource && <p>{schemeSource}</p>}
+        {selected && <p className="finance-plan-target">{data.full_subsidy && selected === 'direct' ? fullSubsidyDirectTarget : subsidyPlanTargets[selected]}</p>}
         {data.scheme_pending_reason && <p role="status">{accountingReason(data.scheme_pending_reason)}</p>}
         {data.scheme_conflict && !data.scheme_pending_reason && <p role="status">補助安排與收款來源衝突，待核對</p>}
         {data.subsidy_pending_reason && <p>{accountingReason(data.subsidy_pending_reason)}</p>}
@@ -1057,9 +1050,6 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
       })}</ul>
     </details>}
     <FinanceCaseBankMemos notes={data.bank_memos ?? []}/>
-    {selected && planConfirmed && <p role="status">{data.ongoing_completed
-      ? '各期已繳清或免繳，且方案已正式確認，已移出進行中案件。'
-      : '方案已正式確認，各期尚未繳清或免繳時仍保留在進行中案件。'}</p>}
   </div>
  </details>
  {data.unallocated_service_difference_ntd != null && <p className="finance-unallocated-service-difference">待人工對帳服務費差額 {money(data.unallocated_service_difference_ntd)}，負擔歸屬待確認。</p>}
@@ -1067,17 +1057,13 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
   {data.staff_accounting_availability&&data.staff_accounting_availability.length>0&&<section aria-label="歷史月嫂應付依據">
     {data.staff_accounting_availability.map((item,index)=><div key={`${item.assignment_id??'unknown'}:${item.staff_id??'unknown'}:${index}`}>
       <strong>{item.party||'月嫂歸屬待確認'}</strong>
-      <p>{item.status==='formal'?'已有正式應付':item.status==='not_established'?'可建帳，尚未同步':'應付來源待核對'}</p>
       {item.status==='not_established'&&item.estimated_amount_ntd!=null&&<p>薪資試算 {money(item.estimated_amount_ntd)}，尚未建帳。</p>}
-      {item.pending_reasons.map(reason=><p key={reason}>{accountingReason(reason)}</p>)}
       {item.estimated_self_pay_date&&<p>自備款預計付款日 {item.estimated_self_pay_date}</p>}
       {item.estimated_subsidy_date&&<p>補助款預計付款日 {item.estimated_subsidy_date}</p>}
       {item.recorded_due_date&&<p>原已保存付款日 {item.recorded_due_date}</p>}
     </div>)}
   </section>}
 
-  {onPayableReview && state.order?.order_status.startsWith('歷史訂單－') &&
-    <HistoricalPayableLookup caseNo={initialCase} month={today.slice(0, 7)} revision={revision} onCase={onPayableReview} />}
   <div className="finance-staff-summary-cards" aria-label="月嫂薪資匯總">
     <div className="finance-staff-summary-card">
       <small>{staffItems.length
@@ -1116,6 +1102,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
         {staffItems.length > 0 ? (
           staffItems.map(item => {
             const itemTransactions = staffTransactions.filter(t => t.item_identity === item.identity);
+            const noPayable = item.expected_ntd === 0 && (item.actual_ntd ?? 0) === 0 && itemTransactions.length === 0;
             const hasConfirmedFee = itemTransactions.some(t => (t.transfer_fee_ntd ?? 0) > 0);
             const isSettled = item.settled || item.remaining_ntd === 0 || (item.actual_ntd >= item.expected_ntd && item.has_payment);
             const isFeeSettled = isSettled && hasConfirmedFee;
@@ -1166,7 +1153,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
                 <td>
                   {itemTransactions.length ? itemTransactions.map(t => <small key={t.identity}>
                     {t.transfer_fee_ntd == null ? '手續費未留存' : `${t.occurred_on} · ${money(t.transfer_fee_ntd)}（本筆銀行出款，含合併款）`}
-                  </small>) : '尚無已核銷出款'}
+                  </small>) : (noPayable ? '無需出款' : '尚無已核銷出款')}
                 </td>
                 <td>
                   {itemTransactions.length > 0 ? (
@@ -1182,7 +1169,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
                       )}
                     </>
                   ) : (
-                    <span>尚無已核銷出款</span>
+                    <span>{noPayable ? '無需出款' : '尚無已核銷出款'}</span>
                   )}
                 </td>
                 <td>
