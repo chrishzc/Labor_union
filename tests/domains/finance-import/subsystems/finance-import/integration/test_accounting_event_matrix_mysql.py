@@ -637,7 +637,7 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
     from subsystems.access.authentication_session import AdminPrincipal
 
     assert http is not None and isinstance(http.app, FastAPI)
-    policy_id = 99512
+    policy_id = 99512 if status.startswith("歷史") else 99513
     _record_funding_policy(policy_id)
     case, _ = new_case(identity='非市民', days=6, pricing_policy_id=policy_id)
     staff_id, = seed_service(case, 6)
