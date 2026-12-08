@@ -254,7 +254,7 @@ class AccountingWorkspace:
                  case_total: Callable[..., int | None] | None = None,
                  subsidy_evidence: Callable[..., ReconciledSubsidyEvidence] | None = None,
                  subsidy_coverage_pending_reason: Callable[[str], str | None] | None = None,
-                 cancelled_order: Callable[..., bool] | None = None):
+                 order_status_allows_accounting_close: Callable[..., bool] | None = None):
         self.state, self.client, self.staff = state, client, staff
         self.bank = bank
         self.subsidy = subsidy
@@ -269,11 +269,12 @@ class AccountingWorkspace:
         self.subsidy_coverage_pending_reason = subsidy_coverage_pending_reason
         self.subsidy_detail = subsidy_detail
         self.staff_availability = staff_availability
-        self.cancelled_order = cancelled_order
+        self.order_status_allows_accounting_close = order_status_allows_accounting_close
 
     def _accounting_close_eligible(self, case_no: str, terms: ClientCasePaymentTerms, *, for_update=False) -> bool:
         return terms.historical_stages or (
-            self.cancelled_order is not None and self.cancelled_order(case_no, for_update=for_update)
+            self.order_status_allows_accounting_close is not None
+            and self.order_status_allows_accounting_close(case_no, for_update=for_update)
         )
 
     def subsidy_plan_history(self, case_no: str):

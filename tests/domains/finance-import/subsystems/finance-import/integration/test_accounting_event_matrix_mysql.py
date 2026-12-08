@@ -16,6 +16,7 @@ import json, runpy
 from uuid import uuid4
 import pandas as pd
 from fastapi.testclient import TestClient
+from domains.orders.lifecycle import OrderLifecycleStatus
 from infrastructure.mysql import mysql_adapter
 h = runpy.run_path('tests/domains/scheduling/subsystems/scheduling/integration/test_complex_service_accounting_mysql.py')
 http = None
@@ -625,9 +626,13 @@ def test_accounting_updates_after_each_real_event(event):
     event()
 
 
-@pytest.mark.parametrize("status", ["歷史訂單－服務完成", "訂單取消"])
+@pytest.mark.parametrize(("status", "policy_id"), [
+    (OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED, 99512),
+    (OrderLifecycleStatus.CANCELLED, 99513),
+    (OrderLifecycleStatus.ESTABLISHED_UNSERVED, 99514),
+])
 def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_reports(
-    monkeypatch: pytest.MonkeyPatch, status: str,
+    monkeypatch: pytest.MonkeyPatch, status: OrderLifecycleStatus, policy_id: int,
 ) -> None:
     from dataclasses import replace
 
@@ -637,7 +642,6 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
     from subsystems.access.authentication_session import AdminPrincipal
 
     assert http is not None and isinstance(http.app, FastAPI)
-    policy_id = 99512 if status.startswith("歷史") else 99513
     _record_funding_policy(policy_id)
     case, _ = new_case(identity='非市民', days=6, pricing_policy_id=policy_id)
     staff_id, = seed_service(case, 6)
@@ -688,7 +692,7 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
     payables_url = '/api/v1/finance-reports/accounts-payable?target_month=2026-11'
     forecast_url = '/api/v1/finance-reports/accounts-payable/cash-requirements?page_size=200'
     current = checked(http.get(accounting_url))
-    assert current['historical_stages'] is status.startswith('歷史')
+    assert current['historical_stages'] is (status is OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED)
     assert current['accounting_close_eligible'] is True and current['historical_marker'] is None
     assert [item['kind'] for item in current['transactions']] == ['refund']
     assert current['bank_facts']
@@ -696,7 +700,7 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
     original_bank = rows('SELECT * FROM finance_import_rows WHERE id=%s', (bank_id,))
     original_ledger = rows('SELECT * FROM client_ledger_entries WHERE id=%s', (ledger_id,))
     original_allocation = rows('SELECT * FROM client_ledger_obligation_allocations WHERE ledger_entry_id=%s', (ledger_id,))
-    if status.startswith('歷史'):
+    if status is OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED:
         assert checked(http.get(ongoing_url))['items'][0]['order']['case_no'] == case
     before_month, = checked(http.get(monthly_url))['rows']
     assert {item['identity'] for item in before_month['items'] if item['case_no'] == case} >= {refund}

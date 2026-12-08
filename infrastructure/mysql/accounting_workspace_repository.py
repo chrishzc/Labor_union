@@ -6,6 +6,7 @@ from hashlib import sha256
 from typing import Any
 from pymysql.err import IntegrityError
 from domains.finance_import.statement_archive import ArrangementEvent, CaseArrangement, SubsidyPlanEvent, CaseSubsidyPlan, ReconciledSubsidyEvidence
+from domains.orders.lifecycle import OrderLifecycleStatus
 
 from infrastructure.mysql.admin_command_repository import AdminCommandRepository
 from shared_kernel.fingerprints import fingerprint_payload
@@ -58,7 +59,7 @@ def build_accounting_workspace(connection, *, include_staff_availability: bool =
         subsidy_evidence=partial(query_reconciled_subsidy_evidence, connection),
         subsidy_coverage_pending_reason=partial(query_subsidy_coverage_pending_reason, connection),
         subsidy_detail=partial(query_case_subsidy_amount, connection),
-        cancelled_order=state.cancelled_order,
+        order_status_allows_accounting_close=state.order_status_allows_accounting_close,
         staff_availability=(partial(query_case_staff_accounting_availability, connection)
                             if include_staff_availability else None))
 
@@ -367,14 +368,17 @@ class MySqlAccountingWorkspaceState:
                 markers[row["case_no"]] = error
         return markers
 
-    def cancelled_order(self, case_no: str, *, for_update: bool = False) -> bool:
+    def order_status_allows_accounting_close(self, case_no: str, *, for_update: bool = False) -> bool:
         with self.connection.cursor() as cursor:
             cursor.execute(
                 "SELECT status FROM orders WHERE case_no=%s" + (" FOR UPDATE" if for_update else ""),
                 (case_no,),
             )
             row = cursor.fetchone()
-        return row is not None and row["status"] == "訂單取消"
+        return row is not None and row["status"] in (
+            OrderLifecycleStatus.CANCELLED,
+            OrderLifecycleStatus.ESTABLISHED_UNSERVED,
+        )
 
     def marker_command(self, key):
         with self.connection.cursor() as cursor:

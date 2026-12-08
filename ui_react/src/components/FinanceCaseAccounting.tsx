@@ -904,7 +904,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
     setMarkerBusy(true);setMarkerError('');
     try{
      const sourceVersions=Object.fromEntries([...data.client_items,...data.staff_items].map(item=>[item.identity,item.version]));
-     const marker=await monthlyAccountingClient.mark(data.case_no,markerReason.trim()||(!data.historical_stages?'已取消訂單，Root 確認帳務結案':''),sourceVersions,crypto.randomUUID(),hasExistingBankEvidence);
+     const marker=await monthlyAccountingClient.mark(data.case_no,markerReason.trim(),sourceVersions,crypto.randomUUID(),hasExistingBankEvidence);
      views.invalidateFinance();
      if(markerCase.current!==data.case_no)return;
      setConfirmedMarker({caseNo:data.case_no,marker});
