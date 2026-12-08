@@ -227,8 +227,8 @@ class MySqlClientReceiptReconciliationRepository:
                     fully_settled=stage in self._settled_stages,
                     receipt_amounts={identity:allocated.get(identity,0) for identity in identities},
                     purpose='projection' if selection.payment_stage is not None else 'projection:'+stage.value)
-            from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_return
-            synchronize_terminal_subsidy_return(cursor, selection.case_no, actor=request.actor,
+            from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_outcomes
+            synchronize_terminal_subsidy_outcomes(cursor, selection.case_no, actor=request.actor,
                 key=request.idempotency_key, correlation_id=request.correlation_id,
                 source_family="client-receipt", source_id=resulting_version, advance_version=False)
 

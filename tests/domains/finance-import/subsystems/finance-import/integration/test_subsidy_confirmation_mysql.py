@@ -1043,6 +1043,94 @@ def test_staff_subsidy_suffix_with_wrong_month_requires_manual_reconciliation_co
     assert _staff_payout_state(connection, case) == {'events': 0, 'allocated': 0}
 
 
+def test_manual_last_client_receipt_establishes_one_confirmed_advance_refund(connection):
+    from infrastructure.mysql.case_manual_supplement_repository import MySqlCaseManualSupplementRepository
+    from subsystems.finance_import.case_manual_supplement import CaseManualSupplementService
+
+    case, _, _ = seed(connection, False, 'advance', paid=False)
+    _save_manual_plan(connection, case, 'advance', event_only=True)
+    service = CaseManualSupplementService(MySqlCaseManualSupplementRepository(connection))
+
+    def confirm_receipt(stage: str, amount: int):
+        return service.execute(
+            case_no=case, bank='sinopac', direction='client_receipt', target_item=f'{case}:{stage}',
+            amount_ntd=amount, transaction_date='2026-09-10', reason=None,
+            idempotency_key=f'manual-receipt:{case}:{stage}', actor='synthetic', settlement_mode='exact',
+        )
+
+    def refunds():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT obligation_identity, amount_due_ntd, status FROM client_obligations "
+                "WHERE case_no=%s AND obligation_type='subsidy_return'", (case,),
+            )
+            return tuple(cursor.fetchall())
+
+    confirm_receipt('deposit', 5000)
+    confirm_receipt('first', 10000)
+    assert refunds() == ()
+    final = confirm_receipt('second', 15000)
+    refund, = refunds()
+    assert refund['amount_due_ntd'] == 12000 and refund['status'] == 'open'
+    assert confirm_receipt('second', 15000) == final
+    assert refunds() == (refund,)
+
+
+def test_reconfirm_same_split_supersedes_stale_legacy_evidence(connection):
+    from infrastructure.mysql.accounting_workspace_repository import (
+        MySqlAccountingWorkspaceState,
+        build_accounting_workspace,
+    )
+
+    case, _, _ = seed(connection, False, 'split', paid=False)
+    state = MySqlAccountingWorkspaceState(connection)
+    state.append_subsidy_plan(case, 1, 'split', 'synthetic', f'legacy:{case}', receipt_id=1)
+    connection.commit()
+    workspace = build_accounting_workspace(connection)
+    before = workspace.query(case)
+    assert before.scheme_pending_reason == 'subsidy_confirmation_evidence_changed'
+    preview = workspace.preview_subsidy_plan(case, 'split', 1)
+    assert preview.blocker is None
+    result = workspace.save_subsidy_plan(
+        case, 'split', 1, f'reconfirm:{case}', 'synthetic', preview.fingerprint.value,
+    )
+    assert result.applied_version == 2
+    historical_event, current_event = result.plan.events
+    assert historical_event == before.subsidy_plan.events[0] and historical_event.source == 'receipt'
+    assert current_event.scheme == 'split' and current_event.source == 'manual'
+    after = workspace.query(case)
+    assert after.scheme == 'split' and after.scheme_pending_reason is None
+
+
+def test_terminal_split_sync_preserves_frozen_client_installment(connection):
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+    from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_outcomes
+
+    case, _, staff_identity = seed(connection, False, 'split', paid=False)
+    _save_manual_plan(connection, case, 'split', event_only=True)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
+            "VALUES (%s,'client',30000,'2026-10-15')", (staff_identity,),
+        )
+        cursor.execute("UPDATE staff_obligations SET payout_history_exists=1 WHERE obligation_identity=%s",
+                       (staff_identity,))
+    connection.commit()
+    workspace = build_accounting_workspace(connection)
+    preview = workspace.preview_subsidy_plan(case, 'split', 1)
+    assert preview.confirmation_only and preview.manual_adjustment_reminder
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT * FROM staff_obligation_installments WHERE obligation_identity=%s", (staff_identity,))
+        before = tuple(cursor.fetchall())
+        for attempt in ('first', 'rerun'):
+            synchronize_terminal_subsidy_outcomes(
+                cursor, case, actor=ActorContext('synthetic'), key=IdempotencyKey(f'frozen:{case}:{attempt}'),
+                correlation_id=CorrelationId(f'frozen:{case}'), source_family='service-completion', source_id=attempt,
+            )
+        cursor.execute("SELECT * FROM staff_obligation_installments WHERE obligation_identity=%s", (staff_identity,))
+        assert tuple(cursor.fetchall()) == before
+
+
 @pytest.mark.parametrize('historical',[False,True])
 def test_reconfirm_advance_restores_cancelled_refund_for_bank_reconciliation(connection,tmp_path,historical):
     from dataclasses import replace

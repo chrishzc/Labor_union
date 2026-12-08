@@ -201,6 +201,111 @@ def test_auto_completion_worker_creates_one_formal_payable_without_bank_rematch(
         observation.close()
 
 
+@pytest.mark.parametrize("intervened", [False, True], ids=["untouched", "client-receipt"])
+def test_auto_completion_establishes_confirmed_split_installments(intervened: bool) -> None:
+    import json
+
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+    from infrastructure.mysql.case_manual_supplement_repository import MySqlCaseManualSupplementRepository
+    from infrastructure.mysql.order_auto_completion_repository import _is_accounting_intervened
+    from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
+    from shared_kernel.identities import IdempotencyKey
+    from subsystems.finance_import.case_manual_supplement import CaseManualSupplementService
+    from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
+
+    case_no = f"115{int(uuid4().hex[:10], 16) % 1_000_000:06d}"
+    _seed_in_service_completion_roots(case_no)
+    service, connection = _service()
+    request = _request(case_no, 0, "split", "2026-08-04T17:00:00+08:00")
+    pricing = {
+        'identity_name': '一般市民', 'rule': 'citizen', 'subsidy_hours': 2,
+        'client': {'covered': 300, 'excess': 300},
+        'payroll': {'covered': 300, 'excess': 300},
+    }
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE clients SET identity_status='一般市民' WHERE case_no=%s", (case_no,),
+            )
+            cursor.execute(
+                "INSERT INTO case_pricing_events(case_no,resulting_revision,pricing_json,actor,reason,created_at_utc) "
+                "VALUES(%s,1,%s,'synthetic','subsidy pricing fixture',UTC_TIMESTAMP(6))",
+                (case_no, json.dumps(pricing)),
+            )
+            cursor.execute(
+                "UPDATE orders SET pricing_revision=1,pricing_override_event_id=%s WHERE case_no=%s",
+                (cursor.lastrowid, case_no),
+            )
+            cursor.execute(
+                "INSERT INTO government_subsidy_amount_controls"
+                "(case_no,period_year,amount_mode,computed_ntd,effective_ntd) VALUES(%s,2026,'manual',600,600)",
+                (case_no,),
+            )
+            for stage in ('deposit', 'first', 'second'):
+                identity = f'{case_no}:{stage}'
+                cursor.execute(
+                    "INSERT INTO client_obligation_events"
+                    "(obligation_identity,case_no,obligation_type,direction,event_type,before_amount_ntd,after_amount_ntd,"
+                    "after_due_date,source_event_identity,expected_account_version,idempotency_key,actor,reason) "
+                    "VALUES(%s,%s,%s,'receivable_from_client','established',0,600,'2026-08-01',%s,0,%s,"
+                    "'synthetic','original customer receivable fixture')",
+                    (identity, case_no, stage, identity, identity),
+                )
+                cursor.execute(
+                    "INSERT INTO client_obligations"
+                    "(obligation_identity,case_no,obligation_type,direction,amount_due_ntd,due_date,status,"
+                    "current_event_id,projection_version) "
+                    "VALUES(%s,%s,%s,'receivable_from_client',600,'2026-08-01','open',%s,0)",
+                    (identity, case_no, stage, cursor.lastrowid),
+                )
+        connection.commit()
+        if intervened:
+            PayrollRebuildWorkflow(MySqlPayrollRebuildRepository(connection), None).synchronize_in_unit_of_work(
+                case_no, actor=request.actor, key=IdempotencyKey(f'payroll-before:{case_no}'),
+                correlation_id=request.correlation_id,
+            )
+            connection.commit()
+            CaseManualSupplementService(MySqlCaseManualSupplementRepository(connection)).execute(
+                case_no=case_no, bank='sinopac', direction='client_receipt', target_item=f'{case_no}:deposit',
+                amount_ntd=600, transaction_date='2026-08-01', reason=None,
+                idempotency_key=f'deposit-before:{case_no}', actor='synthetic', settlement_mode='exact',
+            )
+            connection.commit()
+
+        workspace = build_accounting_workspace(connection)
+        preview = workspace.preview_subsidy_plan(case_no, 'split', 0)
+        assert preview.confirmation_only and not preview.payables
+        workspace.save_subsidy_plan(
+            case_no, 'split', 0, f'split-before:{case_no}', 'synthetic', preview.fingerprint.value,
+        )
+        with connection.cursor() as cursor:
+            assert _is_accounting_intervened(cursor, case_no) is intervened
+            cursor.execute(
+                "SELECT EXISTS(SELECT 1 FROM staff_obligation_installments i JOIN staff_obligations o "
+                "ON o.obligation_identity=i.obligation_identity WHERE o.case_no=%s "
+                "AND i.funding_kind='subsidy' AND i.amount_ntd>0) AS paid_by_subsidy", (case_no,),
+            )
+            assert not cursor.fetchone()['paid_by_subsidy']
+        connection.rollback()
+
+        receipt = service.apply(request)
+        assert service.apply(request) == receipt
+        _assert_completed(connection, case_no)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT i.funding_kind, i.amount_ntd FROM staff_obligation_installments i "
+                "JOIN staff_obligations o ON o.obligation_identity=i.obligation_identity "
+                "WHERE o.case_no=%s ORDER BY i.funding_kind", (case_no,),
+            )
+            assert list(cursor.fetchall()) == [
+                {'funding_kind': 'client', 'amount_ntd': 1800},
+                {'funding_kind': 'subsidy', 'amount_ntd': 600},
+            ]
+        assert workspace.subsidy_plan_history(case_no).version == 1
+    finally:
+        connection.close()
+
+
 def test_competing_payroll_backfills_create_one_payable_without_replaying_completion():
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier

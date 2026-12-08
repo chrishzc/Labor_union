@@ -1,4 +1,6 @@
 """Borrow existing owner writers inside the caller's transaction; never commit or send."""
+from pymysql.cursors import DictCursor
+
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.client_finance.obligation_planning import (
     ClientObligationActionKind, build_client_finance_terms_candidate,
@@ -7,6 +9,7 @@ from infrastructure.mysql.client_finance_terms_writer import (
     persist_client_finance_terms_impact,
 )
 from infrastructure.mysql.order_terms_read_model import load_calculable_client_finance_facts, select_order
+from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from subsystems.orders.terms_workflow import ClientFinanceImpactPersistenceCommand
 
 
@@ -20,6 +23,10 @@ def synchronize_client_charges(cursor, case_no, *, actor, key, correlation_id, s
         OrderLifecycleStatus.ESTABLISHED_UNSERVED.value,
     ):
         # Historical/terminal amounts require their actual-service owner writer.
+        synchronize_terminal_subsidy_outcomes(
+            cursor, case_no, actor=actor, key=key, correlation_id=correlation_id,
+            source_family=source_family, source_id=source_id,
+        )
         cursor.execute("SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s FOR UPDATE", (case_no,))
         account = cursor.fetchone()
         if account is None:
@@ -31,33 +38,51 @@ def synchronize_client_charges(cursor, case_no, *, actor, key, correlation_id, s
         return facts.account_version  # Keep protected history; the case query exposes the conflict.
     if (all(action.action is ClientObligationActionKind.UNCHANGED for action in candidate.actions)
             and candidate.payment_terms == facts.payment_terms and candidate.subsidy_return_plan is None):
-        synchronize_terminal_subsidy_return(cursor, case_no, actor=actor, key=key,
-            correlation_id=correlation_id, source_family=source_family, source_id=source_id)
-        cursor.execute('SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s', (case_no,))
-        return int(cursor.fetchone()['aggregate_version'])
+        return facts.account_version
     persist_client_finance_terms_impact(cursor, ClientFinanceImpactPersistenceCommand(
         candidate, key, actor, "系統依完整案件資料同步客戶應付", correlation_id, source_family, source_id,
     ))
-    synchronize_terminal_subsidy_return(cursor, case_no, actor=actor, key=key,
-        correlation_id=correlation_id, source_family=source_family, source_id=source_id, advance_version=False)
     return candidate.resulting_account_version
 
 
-def synchronize_terminal_subsidy_return(cursor, case_no, *, actor, key, correlation_id,
-                                       source_family, source_id, advance_version=True):
+def synchronize_terminal_subsidy_outcomes(
+    cursor: DictCursor,
+    case_no: str,
+    *,
+    actor: ActorContext,
+    key: IdempotencyKey,
+    correlation_id: CorrelationId,
+    source_family: str,
+    source_id: int | str,
+    advance_version: bool = True,
+) -> None:
     order = select_order(cursor, case_no, lock=True)
     if str(order['status']) not in (
-        '訂單完成', '訂單取消', OrderLifecycleStatus.ESTABLISHED_UNSERVED.value,
-        '歷史訂單－服務完成', '歷史訂單－帳務完成',
+        OrderLifecycleStatus.COMPLETED.value,
+        OrderLifecycleStatus.CANCELLED.value,
+        OrderLifecycleStatus.ESTABLISHED_UNSERVED.value,
+        OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED.value,
+        OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED.value,
     ):
         return
     from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
-    from infrastructure.mysql.subsidy_confirmation_repository import preview_manual_subsidy_plan, persist_confirmed_refund
-    current = MySqlAccountingWorkspaceState(cursor.connection).subsidy_plan(case_no)
-    if current.selected_scheme != 'advance':
+    from infrastructure.mysql.subsidy_confirmation_repository import (
+        persist_confirmed_refund,
+        persist_previewed_staff_installments,
+        preview_manual_subsidy_plan,
+    )
+
+    current = MySqlAccountingWorkspaceState(cursor.connection).subsidy_plan(case_no, for_update=True)
+    scheme = current.selected_scheme
+    if scheme not in ('advance', 'split'):
         return
-    preview = preview_manual_subsidy_plan(cursor.connection, case_no, 'advance', current.version, for_update=True)
-    if preview.blocker or preview.refund_plan is None:
+    preview = preview_manual_subsidy_plan(cursor.connection, case_no, scheme, current.version, for_update=True)
+    if preview.blocker or preview.confirmation_only:
         return
-    persist_confirmed_refund(cursor.connection, case_no, preview.refund_plan, actor, key,
-        correlation_id, str(source_id), advance_version=advance_version)
+    if scheme == 'advance' and preview.refund_plan is not None:
+        persist_confirmed_refund(
+            cursor.connection, case_no, preview.refund_plan, actor, key,
+            correlation_id, str(source_id), advance_version=advance_version,
+        )
+    elif scheme == 'split' and preview.installments:
+        persist_previewed_staff_installments(cursor, preview)
