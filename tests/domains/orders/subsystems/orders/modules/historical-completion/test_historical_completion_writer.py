@@ -151,7 +151,7 @@ def test_service_completion_keeps_payroll_outcome_in_event_and_receipt(monkeypat
         assert "orders_domain_outbox" in cursor.calls[-1][0]
 
     monkeypatch.setattr(
-        "infrastructure.mysql.automatic_client_accounting.synchronize_terminal_subsidy_return",
+        "infrastructure.mysql.automatic_client_accounting.synchronize_terminal_subsidy_outcomes",
         synchronize_subsidy,
     )
     lifecycle = LifecycleImpactCandidate(

@@ -10,6 +10,7 @@ from pymysql.err import IntegrityError
 
 from domains.orders.auto_completion import AutoCompletionCandidate
 from infrastructure.mysql.background_job_repository import BackgroundJobRepository
+from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from shared_kernel.durable_job_queue import DurableJobCommand
 from shared_kernel.errors import ErrorCategory, TypedError
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
@@ -168,60 +169,45 @@ class MySqlOrderAutoCompletionRepository:
             cursor.execute(_OUTBOX_INSERT_SQL, (request.case_no, lifecycle_event_id, _child_identity(request, "orders-outbox"), "lifecycle_projection_changed", _json(payload)))
 
     def synchronize_completion_accounting(self, request, lifecycle_event_id):
-        from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
-        from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_return
-        from infrastructure.mysql.subsidy_confirmation_repository import (
-            persist_previewed_staff_installments,
-            preview_manual_subsidy_plan,
-        )
+        from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_outcomes
         from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
         from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
         with self._connection.cursor() as cursor:
-            if _is_accounting_intervened(cursor, request.case_no):
-                # The refund writer checks its own freeze and formal cash evidence.
-                # The existing accounts must not be rebuilt to establish this payable.
-                synchronize_terminal_subsidy_return(
-                    cursor, request.case_no, actor=request.actor, key=request.idempotency_key,
-                    correlation_id=request.correlation_id, source_family="service-completion",
-                    source_id=lifecycle_event_id,
+            intervened = _is_accounting_intervened(cursor, request.case_no)
+            if not intervened:
+                payroll = PayrollRebuildWorkflow(
+                    MySqlPayrollRebuildRepository(self._connection),
+                    lambda: MySqlUnitOfWork(self._connection),
                 )
+                try:
+                    due_date = payroll.synchronize_in_unit_of_work(
+                        request.case_no,
+                        actor=request.actor,
+                        key=request.idempotency_key,
+                        correlation_id=request.correlation_id,
+                    )
+                except ValueError as error:
+                    code = str(error)
+                    message = _PAYROLL_COMPLETION_BLOCKERS.get(code)
+                    if message is None:
+                        raise
+                    raise AutoCompletionWorkflowError(TypedError(
+                        ErrorCategory.DOMAIN_BLOCKED,
+                        code,
+                        message,
+                        request.correlation_id,
+                        domain_blockers=(code,),
+                    )) from error
+                if due_date is not None:
+                    cursor.execute("UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s AND staff_payment_due_date IS NULL",
+                                   (due_date, request.case_no))
+            synchronize_terminal_subsidy_outcomes(
+                cursor, request.case_no, actor=request.actor, key=request.idempotency_key,
+                correlation_id=request.correlation_id, source_family="service-completion",
+                source_id=lifecycle_event_id,
+            )
+            if intervened:
                 return
-            payroll = PayrollRebuildWorkflow(MySqlPayrollRebuildRepository(self._connection), None)
-            try:
-                due_date = payroll.synchronize_in_unit_of_work(
-                    request.case_no,
-                    actor=request.actor,
-                    key=request.idempotency_key,
-                    correlation_id=request.correlation_id,
-                )
-            except ValueError as error:
-                code = str(error)
-                message = _PAYROLL_COMPLETION_BLOCKERS.get(code)
-                if message is None:
-                    raise
-                raise AutoCompletionWorkflowError(TypedError(
-                    ErrorCategory.DOMAIN_BLOCKED,
-                    code,
-                    message,
-                    request.correlation_id,
-                    domain_blockers=(code,),
-                )) from error
-            if due_date is not None:
-                cursor.execute("UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s AND staff_payment_due_date IS NULL",
-                               (due_date, request.case_no))
-            plan = MySqlAccountingWorkspaceState(self._connection).subsidy_plan(request.case_no)
-            if plan.selected_scheme == 'split':
-                preview = preview_manual_subsidy_plan(
-                    self._connection, request.case_no, 'split', plan.version, for_update=True,
-                )
-                if not preview.blocker:
-                    persist_previewed_staff_installments(cursor, preview)
-            else:
-                synchronize_terminal_subsidy_return(
-                    cursor, request.case_no, actor=request.actor, key=request.idempotency_key,
-                    correlation_id=request.correlation_id, source_family="service-completion",
-                    source_id=lifecycle_event_id,
-                )
             from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
             reconcile_refund_at_service_completion(
                 cursor, request.case_no, key=request.idempotency_key.value,

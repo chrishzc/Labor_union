@@ -42,6 +42,8 @@ def test_zero_service_terminated_sync_preserves_account_without_recreating_regis
     })
     load_normal_terms = Mock(side_effect=AssertionError("must not recalculate registered services"))
     synchronize_government = Mock(side_effect=AssertionError("zero-service must not create subsidy"))
+    synchronize_subsidy = Mock()
+    monkeypatch.setattr(writer, "synchronize_terminal_subsidy_outcomes", synchronize_subsidy)
     monkeypatch.setattr(writer, "load_calculable_client_finance_facts", load_normal_terms)
     monkeypatch.setattr(government, "synchronize_government_case_amount", synchronize_government)
     assert writer.synchronize_client_charges(
@@ -50,6 +52,7 @@ def test_zero_service_terminated_sync_preserves_account_without_recreating_regis
     ) == 7
     load_normal_terms.assert_not_called()
     synchronize_government.assert_not_called()
+    synchronize_subsidy.assert_called_once()
     assert cursor.execute.call_count == 1
 
 
@@ -239,8 +242,9 @@ def test_full_subsidy_keeps_formed_dates_and_blocks_automatic_conversion_of_paid
     assert all(item.net_settled_amount == item.contracted_amount for item in source.existing_obligations)
 
 
+@pytest.mark.parametrize('entrypoint', ['outcomes', 'return'])
 @pytest.mark.parametrize('terminal_status', ['訂單完成', '成立後未服務'])
-def test_manual_handoff_writer_waits_for_formal_end_and_never_rewrites_an_existing_payable(monkeypatch, terminal_status):
+def test_manual_handoff_writer_waits_for_formal_end_and_never_rewrites_an_existing_payable(monkeypatch, terminal_status, entrypoint):
     from types import SimpleNamespace
     from unittest.mock import Mock
     import infrastructure.mysql.automatic_client_accounting as writer
@@ -275,14 +279,23 @@ def test_manual_handoff_writer_waits_for_formal_end_and_never_rewrites_an_existi
 
     connection = SimpleNamespace(cursor=Cursor)
     caller = SimpleNamespace(connection=connection)
+    synchronize = (
+        writer.synchronize_terminal_subsidy_outcomes if entrypoint == 'outcomes'
+        else writer.synchronize_terminal_subsidy_return
+    )
     persist = Mock()
     monkeypatch.setattr(writer,'select_order',lambda *_a,**_k:order)
-    monkeypatch.setattr(workspace.MySqlAccountingWorkspaceState, "subsidy_plan",
-                        lambda *_: SimpleNamespace(selected_scheme=selected_scheme, version=1))
+    def load_subsidy_plan(_state, case_no, *, for_update):
+        assert case_no == "AUTO-1"
+        assert for_update
+        return SimpleNamespace(selected_scheme=selected_scheme, version=1)
+
+    monkeypatch.setattr(workspace.MySqlAccountingWorkspaceState, "subsidy_plan", load_subsidy_plan)
     monkeypatch.setattr(workspace, "build_accounting_workspace",
                         lambda _: SimpleNamespace(query=lambda *_, **__: SimpleNamespace(
                             subsidy_ntd=12000, staff_receivable_ntd=30000, client_items=(), staff_items=(),
                             full_subsidy_eligibility=False, full_subsidy=False, reconciled_subsidy_evidence=None,
+                            historical_marker=None, scheme=selected_scheme,
                             subsidy_plan=SimpleNamespace(selected_scheme=selected_scheme),
                         )))
     monkeypatch.setattr(confirmation, "_subsidy_plan_freeze_state", lambda *_a, **_k: False)
@@ -291,22 +304,53 @@ def test_manual_handoff_writer_waits_for_formal_end_and_never_rewrites_an_existi
     monkeypatch.setattr(confirmation, "persist_confirmed_refund", persist)
     options=dict(actor=ActorContext('test:handoff'),key=IdempotencyKey('handoff:test'),
         correlation_id=CorrelationId('handoff:test'),source_family='service-completion',source_id=1)
-    writer.synchronize_terminal_subsidy_return(caller,'AUTO-1',**options)
+    synchronize(caller,'AUTO-1',**options)
     assert not reads
     persist.assert_not_called()
 
     order['status']=terminal_status
-    writer.synchronize_terminal_subsidy_return(caller,'AUTO-1',**options)
+    synchronize(caller,'AUTO-1',**options)
     persist.assert_called_once()
     refund = persist.call_args.args[2]
     assert refund.amount == MoneyNTD(12000)
     assert refund.due_date == date(2027, 1, 15)
 
     existing_refunds.append({"obligation_identity": refund.obligation_identity, "status": "open"})
-    writer.synchronize_terminal_subsidy_return(caller,'AUTO-1',**options)
+    synchronize(caller,'AUTO-1',**options)
     persist.assert_called_once()
 
     existing_refunds.clear()
     selected_scheme = "direct"
-    writer.synchronize_terminal_subsidy_return(caller,'AUTO-1',**options)
+    synchronize(caller,'AUTO-1',**options)
     persist.assert_called_once()
+
+
+
+def test_released_policy_migration_entrypoint_does_not_preview_or_write_split(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from infrastructure.mysql import accounting_workspace_repository, automatic_client_accounting, subsidy_confirmation_repository
+    from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
+
+    preview = Mock(return_value=SimpleNamespace(blocker=None, confirmation_only=False, installments=('split',)))
+    persist = Mock()
+    monkeypatch.setattr(automatic_client_accounting, 'select_order', lambda *_a, **_kw: {'status': '訂單完成'})
+    monkeypatch.setattr(
+        accounting_workspace_repository.MySqlAccountingWorkspaceState, 'subsidy_plan',
+        lambda *_a, **_kw: SimpleNamespace(selected_scheme='split', version=1),
+    )
+    monkeypatch.setattr(subsidy_confirmation_repository, 'preview_manual_subsidy_plan', preview)
+    monkeypatch.setattr(subsidy_confirmation_repository, 'persist_previewed_staff_installments', persist)
+    cursor = Mock()
+    context = dict(actor=ActorContext('test:migration'), key=IdempotencyKey('migration:test'),
+                   correlation_id=CorrelationId('migration:test'), source_family='migration', source_id='AUTO-1')
+
+    automatic_client_accounting.synchronize_terminal_subsidy_return(cursor, 'AUTO-1', **context)
+    preview.assert_not_called()
+    persist.assert_not_called()
+
+    automatic_client_accounting.synchronize_terminal_subsidy_outcomes(cursor, 'AUTO-1', **context)
+    preview.assert_called_once_with(cursor.connection, 'AUTO-1', 'split', 1,
+                                    for_update=True, require_effective_scheme=True)
+    persist.assert_called_once_with(cursor, preview.return_value)

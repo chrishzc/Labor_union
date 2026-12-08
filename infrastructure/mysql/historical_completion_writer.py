@@ -331,7 +331,7 @@ class MySqlHistoricalServiceCompletionWriter:
             request.correlation_id,
             "historical_service_period_elapsed",
         )
-        from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_return
+        from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_outcomes
         from subsystems.payroll.historical_baseline_obligation_sync import synchronize_historical_payroll
 
         # Payroll reads the completed projection in the same transaction.
@@ -344,7 +344,7 @@ class MySqlHistoricalServiceCompletionWriter:
             event_id = persist_order_lifecycle_impact(
                 cursor, command, historical_payroll_sync=payroll_snapshot,
             )
-            synchronize_terminal_subsidy_return(
+            synchronize_terminal_subsidy_outcomes(
                 cursor, request.case_no, actor=request.actor, key=request.idempotency_key,
                 correlation_id=request.correlation_id, source_family="historical-service-completion",
                 source_id=event_id,
