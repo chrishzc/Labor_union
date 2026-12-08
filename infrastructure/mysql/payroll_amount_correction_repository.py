@@ -15,6 +15,8 @@ def persist_historical_source_amounts(connection, plan, actor, reason, key):
     """Keep paid roots and cash; let Payroll create linked amount differences."""
     if not plan.payroll_changed:
         return
+    from infrastructure.mysql.payroll_installments import is_unpaid_client_only_installment
+
     with connection.cursor() as cursor:
         cursor.execute('SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s FOR UPDATE',(plan.case_no,))
         if int(cursor.fetchone()['aggregate_version']) != plan.payroll_version:
@@ -26,6 +28,15 @@ def persist_historical_source_amounts(connection, plan, actor, reason, key):
             child = 'historical-payroll-source:' + sha256((key + ':' + item.identity).encode()).hexdigest()
             _persist_amount(connection,cursor,plan.case_no,item.identity,item.mode,item.computed,item.effective,
                 item.before_effective,'source_update',child,sha256(child.encode()).hexdigest(),actor,reason,version)
+            if (item.mode == "automatic" and item.before_effective != item.effective
+                    and is_unpaid_client_only_installment(cursor, item.identity, item.before_effective, for_update=True)):
+                cursor.execute(
+                    "UPDATE staff_obligation_installments SET amount_ntd=%s "
+                    "WHERE obligation_identity=%s AND funding_kind='client' "
+                    "AND NOT EXISTS (SELECT 1 FROM payroll_amount_controls c "
+                    "WHERE c.obligation_identity=%s AND c.settlement_base_ntd IS NOT NULL)",
+                    (item.effective, item.identity, item.identity),
+                )
         cursor.execute('UPDATE payroll_case_accounts SET aggregate_version=%s WHERE case_no=%s',(version,plan.case_no))
         cursor.execute("INSERT INTO payroll_outbox(case_no,intent_key,intent_type,payload_snapshot) VALUES(%s,%s,'staff_obligation_changed',%s)",
             (plan.case_no,'historical-pricing:'+sha256(key.encode()).hexdigest(),json.dumps({'case_no':plan.case_no,'payroll_version':version})))

@@ -15,7 +15,7 @@ from pymysql.cursors import DictCursor
 
 from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
 from domains.client_finance.subsidy_coverage import AgreedVolume, HistoricalAggregateVolume, normalize_subsidy_policy_identity
-from domains.orders.floor_fee import historical_pricing_floor_fee, prorate_historical_floor_fee
+from domains.orders.floor_fee import allocate_largest_remainder, historical_pricing_floor_fee, prorate_historical_floor_fee
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.orders.terms import OrderTerms
 from domains.payroll.calculation import PayrollPolicyKind, standard_hourly_rate
@@ -782,6 +782,7 @@ def historical_terms_accounting_plan(
             or prior.get("carry")):
         return None
     plan = HistoricalRepricingPlan(case_no, client_version or 0, None, (), ())
+    before = after = None
     if volume_changed or pending_service_basis or prior.get("carry"):
         connection = cursor.connection
         baseline_terms = (
@@ -859,6 +860,8 @@ def historical_terms_accounting_plan(
                 tuple(item["pending"]), item["financial_sources_digest"], item.get("subsidy_claim_basis"))
                 for item in prior.get("carry", ())),
             source_versions=tuple(prior.get("source_versions", ())) or plan.source_versions)
+    plan = include_historical_payroll_floor_fee(cursor, order, current, proposed, plan,
+        lock=lock, after=after, previous_fee=before.floor_fee if before is not None else None)
     return replace(plan, terms_pricing_revision=revision, pending_floor_fee_basis=pending_basis,
         pending_service_basis=pending_service_basis)
 
@@ -928,6 +931,8 @@ class HistoricalClientAmountRow(HistoricalAmountRow):
 class HistoricalStaffAmountRow(HistoricalAmountRow):
     assignment_id: int | None
     staff_id: int
+    status: str
+    settlement_base_ntd: int | None
 
 
 def _historical_amount_facts(row: HistoricalAmountRow) -> HistoricalAmountFacts:
@@ -945,7 +950,7 @@ def _amount_update(source: HistoricalAmountFacts, delta: int) -> HistoricalAmoun
 
 
 def _historical_staff_rows(cursor, case_no: str, suffix: str) -> tuple[HistoricalStaffAmountRow, ...]:
-    cursor.execute('SELECT o.obligation_identity,o.assignment_id,o.staff_id,o.current_event_id,o.status,o.amount_due_ntd,o.due_date,e.after_amount_ntd nominal,c.amount_mode,c.computed_ntd,c.effective_ntd '
+    cursor.execute('SELECT o.obligation_identity,o.assignment_id,o.staff_id,o.current_event_id,o.status,o.amount_due_ntd,o.due_date,e.after_amount_ntd nominal,c.amount_mode,c.computed_ntd,c.effective_ntd,c.settlement_base_ntd '
         'FROM staff_obligations o JOIN staff_obligation_events e ON e.id=o.current_event_id '
         'LEFT JOIN payroll_amount_controls c ON c.obligation_identity=o.obligation_identity '
         "WHERE o.case_no=%s AND o.status<>'cancelled' AND o.obligation_kind='service_pay' AND o.direction='payable_to_staff' AND o.source_obligation_identity IS NULL" + suffix, (case_no,))
@@ -1065,17 +1070,97 @@ def historical_repricing_plan(connection, facts: CasePricingFacts, terms: CasePr
         subsidy_source=_historical_amount_facts(subsidy_rows[0]) if subsidy_rows else None)
 
 
+def _allocate_historical_payroll_floor(facts: CasePricingFacts) -> dict[str, MoneyNTD] | None:
+    if not facts.floor_fee:
+        return {}
+    days = {person.assignment_identity: person.actual_service_days for person in facts.historical_people
+        if person.actual_service_days is not None and person.actual_service_days > 0}
+    if not days or len(days) != len(facts.historical_people):
+        return None
+    return allocate_largest_remainder(MoneyNTD(facts.floor_fee), days)
+
+
+def include_historical_payroll_floor_fee(
+    cursor: DictCursor, order: Mapping[str, object], current: OrderTerms, proposed: OrderTerms,
+    plan: HistoricalRepricingPlan, *, lock: bool, after: CasePricingFacts | None = None,
+    previous_fee: int | None = None,
+) -> HistoricalRepricingPlan:
+    if (current.floor_fee == proposed.floor_fee
+            or order.get("status") != OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED):
+        return plan
+    from infrastructure.mysql.accounting_freeze import is_case_accounting_intervened
+
+    if is_case_accounting_intervened(cursor, plan.case_no, lock=lock):
+        return plan
+    suffix = " FOR UPDATE" if lock else ""
+    cursor.execute("SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s" + suffix, (plan.case_no,))
+    if cursor.fetchone() is not None:
+        return plan
+    staff = _historical_staff_rows(cursor, plan.case_no, suffix)
+    if not staff or any(row["status"] != "open" or row["settlement_base_ntd"] is not None for row in staff):
+        return plan
+    if after is None:
+        try:
+            after = load_historical_pricing_facts(cursor.connection, plan.case_no, lock=lock,
+                order=order, contract_terms=proposed)
+        except ValueError as error:
+            if str(error) not in {
+                "historical_client_payment_terms_missing", "historical_payroll_rate_policy_missing",
+                "historical_order_completion_date_missing", "case_pricing_payroll_snapshot_required",
+            }:
+                raise
+            return plan
+    if after is None or not after.historical_people:
+        return plan
+    cursor.execute("SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s" + suffix, (plan.case_no,))
+    account = cursor.fetchone()
+    if account is None:
+        return plan
+    if previous_fee is None:
+        days = sum(person.actual_service_days or 0 for person in after.historical_people)
+        if not days:
+            return plan
+        previous_fee = prorate_historical_floor_fee(current.floor_fee, current.service_days, days).amount
+    old_shares = _allocate_historical_payroll_floor(replace(after, floor_fee=previous_fee))
+    new_shares = _allocate_historical_payroll_floor(after)
+    if old_shares is None or new_shares is None:
+        return plan
+    updates = {item.identity: item for item in plan.staff_updates}
+    matched: set[str] = set()
+    deltas: dict[str, int] = {}
+    for person in after.historical_people:
+        identity = person.assignment_identity
+        matches = _original_payables(person, staff)
+        if len(matches) != 1:
+            return plan
+        source = _historical_amount_facts(matches[0])
+        if source.mode != "automatic" or source.identity in matched:
+            return plan
+        matched.add(source.identity)
+        delta = new_shares.get(identity, MoneyNTD(0)).amount - old_shares.get(identity, MoneyNTD(0)).amount
+        prior = updates.get(source.identity)
+        if delta:
+            update = _amount_update(source, delta + (prior.computed - source.computed if prior else 0))
+            updates[source.identity] = update
+            deltas[identity] = delta
+    if len(matched) != len(staff) or not deltas:
+        return plan
+    return replace(plan, staff_updates=tuple(updates.values()), payroll_version=int(account["aggregate_version"]),
+        source_versions=plan.source_versions or after.versions,
+        persons=tuple(replace(person,
+            after_amount=person.after_amount + deltas.get(person.assignment_identity, 0),
+            delta=person.delta + deltas.get(person.assignment_identity, 0) if person.delta is not None else None,
+            calculated_amount=person.calculated_amount + deltas.get(person.assignment_identity, 0)
+                if person.calculated_amount is not None else None)
+            if person.after_amount is not None else person for person in plan.persons))
+
+
 def _person_amounts(terms: CasePricingTerms, facts: CasePricingFacts, *,
         use_legacy_person_rates: bool = False) -> dict[str, int]:
-    from domains.orders.floor_fee import allocate_largest_remainder
     people = facts.historical_people
-    if not people:
+    floor = _allocate_historical_payroll_floor(facts)
+    if not people or floor is None:
         return {}
-    if facts.floor_fee and any(person.actual_service_days is None or person.actual_service_days <= 0 for person in people):
-        return {}
-    floor = (allocate_largest_remainder(MoneyNTD(facts.floor_fee),
-        {person.assignment_identity: person.actual_service_days for person in people if person.actual_service_days is not None})
-        if facts.floor_fee else {})
     amounts: dict[str, int] = {}
     own_rate = use_legacy_person_rates and facts.source == 'legacy'
     policy_salaries = {} if own_rate else price_historical_assignments(
