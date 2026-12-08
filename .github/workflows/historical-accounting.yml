@@ -314,20 +314,21 @@ jobs:
       - name: Verify exact subsidy policy migration replay on disposable MySQL
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         env:
-          DB_DATABASE: lu_test_subsidy_replay_${{ github.run_id }}_${{ github.run_attempt }}
-          SUBSIDY_PERIOD_TEST_DB: lu_test_subsidy_replay_${{ github.run_id }}_${{ github.run_attempt }}
+          DB_DATABASE: lu_test_subsidy_b_replay_${{ github.run_id }}_${{ github.run_attempt }}
+          SUBSIDY_PERIOD_TEST_DB: lu_test_subsidy_b_replay_${{ github.run_id }}_${{ github.run_attempt }}
+          SUBSIDY_CONFIRMATION_MYSQL: "1"
         run: |
           python - <<'PY'
           import os
           from argparse import Namespace
           from scripts.bootstrap_disposable_mysql_schema import bootstrap
           database = os.environ['SUBSIDY_PERIOD_TEST_DB']
-          assert database == os.environ['DB_DATABASE'] and database.startswith('lu_test_subsidy_replay_')
+          assert database == os.environ['DB_DATABASE'] and database.startswith('lu_test_subsidy_b_replay_')
           bootstrap(Namespace(host='127.0.0.1', port=3307, user='root', password='',
                               database=database, confirm_database=database))
           PY
           python -m pytest -vv \
-            tests/domains/government-subsidy/subsystems/government-subsidy/integration/test_period_reconciliation_mysql.py::test_policy_replay_resynchronizes_repaired_cases_without_relabel_or_duplicate_events \
+            tests/domains/finance-import/subsystems/finance-import/integration/test_subsidy_confirmation_mysql.py::test_released_subsidy_policy_replay_writes_only_confirmed_advance_refund \
             tests/domains/global/subsystems/migration/modules/preserved-database-upgrade/contract/test_subsidy_period_schema.py::test_one_time_legacy_labels_preserve_meaning_and_never_relabel_new_citizens_on_replay
       - uses: actions/setup-node@v6
         with:

@@ -2679,3 +2679,40 @@ def test_mark_historical_accepts_empty_reason_and_persists_empty_string(connecti
     with connection.cursor() as cursor:
         cursor.execute('SELECT reason FROM finance_case_accounting_markers WHERE case_no=%s', (case,))
         assert cursor.fetchone() == {'reason': ''}
+
+
+
+def test_released_subsidy_policy_replay_writes_only_confirmed_advance_refund(connection):
+    from infrastructure.mysql.subsidy_confirmation_repository import preview_manual_subsidy_plan
+    from scripts.migrate_subsidy_period_policy import apply, plan
+
+    advance, _, _ = seed(connection, False, 'advance')
+    split, _, split_identity = seed(connection, False, 'split', paid=False)
+    _save_manual_plan(connection, advance, 'advance', event_only=True)
+    _save_manual_plan(connection, split, 'split', event_only=True)
+    # The split can be written by the live synchronizer, but not by this released migration.
+    advance_preview = preview_manual_subsidy_plan(connection, advance, 'advance', 1, require_effective_scheme=True)
+    assert advance_preview.blocker is None and not advance_preview.confirmation_only and advance_preview.refund_plan
+    split_preview = preview_manual_subsidy_plan(connection, split, 'split', 1, require_effective_scheme=True)
+    assert split_preview.blocker is None and not split_preview.confirmation_only and split_preview.installments
+
+    assert plan(connection) == []
+    def refund_and_split_rows():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT obligation_identity,amount_due_ntd,due_date,status FROM client_obligations "
+                "WHERE case_no=%s AND obligation_type='subsidy_return'", (advance,),
+            )
+            refunds = tuple(cursor.fetchall())
+            cursor.execute("SELECT funding_kind FROM staff_obligation_installments WHERE obligation_identity=%s",
+                           (split_identity,))
+            return refunds, tuple(cursor.fetchall())
+
+    assert refund_and_split_rows() == ((), ())
+    apply(connection, [])
+    refunds, installments = refund_and_split_rows()
+    refund, = refunds
+    assert (refund['amount_due_ntd'], refund['due_date'], refund['status']) == (12000, date(2026, 11, 15), 'open')
+    assert installments == ()
+    apply(connection, [])
+    assert refund_and_split_rows() == (refunds, ())
