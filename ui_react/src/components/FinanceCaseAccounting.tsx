@@ -728,7 +728,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  const planEvent = data?.subsidy_plan?.events.at(-1);
  const fullSubsidy = data?.full_subsidy === true || data?.full_subsidy_eligibility === true;
  const confirmationEvidenceChanged = Boolean(planEvent && (
-  data?.scheme_conflict || data?.scheme_pending_reason || (fullSubsidy && planEvent.scheme === 'split')
+  data?.scheme_conflict || data?.scheme_pending_reason
  ));
  const directArrangement = data ? isDirectSubsidyArrangement(data) : false;
  const planConfirmed = Boolean(planEvent) || directArrangement;

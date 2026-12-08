@@ -232,6 +232,9 @@ it.each([
  {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:12000, button:'儲存方案'},
  {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:12000, clientOnlyStaff:true, button:'儲存方案'},
  {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:null, caseSubsidy:0, button:'儲存方案'},
+ {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:12000, fullSubsidy:true, button:'儲存方案'},
+ {scheme:'split', evidenceChanged:true, subsidyInstallmentNtd:12000, fullSubsidy:true, button:'重新確認方案'},
+ {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:null, fullSubsidy:true, button:'確認補建分期'},
 ] as const)('同方案確認依帳務狀態放行 %o',async(scenario)=>{
  const {scheme,evidenceChanged,subsidyInstallmentNtd,button} = scenario;
  const caseSubsidy = scenario.caseSubsidy ?? 12000;
@@ -243,6 +246,7 @@ it.each([
  vi.mocked(financeAccountingClient.query).mockResolvedValue({
   ...base,
   scheme:evidenceChanged ? 'unknown' : scheme,
+  full_subsidy:'fullSubsidy' in scenario && scenario.fullSubsidy,
   scheme_conflict:evidenceChanged,
   scheme_pending_reason:evidenceChanged ? 'subsidy_confirmation_evidence_changed' : null,
   subsidy_plan:original,
