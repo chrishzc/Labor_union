@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, asdict
-from typing import Callable, Protocol, TypeAlias
+from typing import Callable, Literal, Protocol, TypeAlias
+
+from domains.client_finance.obligation_planning import ClientSubsidyReturnPlan
 
 from domains.staff_payables.reconciliation import (
     OutgoingBankFact,
@@ -39,6 +41,7 @@ class StaffPayoutSelection:
     reopen_fact_identity: str | None = None
     difference_mode: StaffPayoutDifferenceMode | None = None
     confirm_subsidy_split: bool = False
+    confirm_subsidy_scheme: Literal['advance', 'direct'] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.event_type, StaffPayoutEventType):
@@ -48,6 +51,12 @@ class StaffPayoutSelection:
         if not isinstance(self.confirm_subsidy_split, bool) or (self.confirm_subsidy_split and (
                 self.event_type is not StaffPayoutEventType.PAYOUT or self.difference_mode is not None)):
             raise ValueError('staff_subsidy_split_selection_invalid')
+        if self.confirm_subsidy_scheme is not None and (
+            self.confirm_subsidy_scheme not in ('advance', 'direct') or self.confirm_subsidy_split
+            or self.event_type is not StaffPayoutEventType.PAYOUT or self.difference_mode is not None
+            or len(self.bank_fact_identities) != 1 or len(self.obligation_identities) != 1
+        ):
+            raise ValueError('staff_payout_subsidy_scheme_selection_invalid')
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +74,19 @@ class StaffSubsidySplit:
 
 
 @dataclass(frozen=True, slots=True)
+class StaffSubsidyConfirmation:
+    case_no: str
+    scheme: Literal['advance', 'direct']
+    plan_version: int
+    plan_fingerprint: PreviewFingerprint
+    subsidy_ntd: int | None
+    confirmation_only: bool
+    already_confirmed: bool
+    refund_plan: ClientSubsidyReturnPlan | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class StaffPayoutReconciliationFacts:
     staff_payables_version: int
     bank_facts_version: int
@@ -74,6 +96,7 @@ class StaffPayoutReconciliationFacts:
     reopen_fact: StaffPayoutReopenFact | None = None
     blocking_anomalies: tuple[str, ...] = ()
     subsidy_split: StaffSubsidySplit | None = None
+    subsidy_confirmation: StaffSubsidyConfirmation | None = None
 
     def __post_init__(self) -> None:
         require_nonnegative_integer(self.staff_payables_version, "staff payables version")
@@ -91,6 +114,7 @@ class StaffPayoutReconciliationPreview:
     bank_facts_version: int
     fingerprint: PreviewFingerprint
     subsidy_split: StaffSubsidySplit | None = None
+    subsidy_confirmation: StaffSubsidyConfirmation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +163,7 @@ class StaffPayoutReconciliationRepository(Protocol):
     def append_outbox(self, candidate: StaffPayoutFormalCandidate) -> None: ...
     def save_receipt(self, key: IdempotencyKey, stored_receipt: StoredStaffPayoutReceipt) -> None: ...
     def save_subsidy_split(self, split: StaffSubsidySplit) -> None: ...
+    def save_subsidy_confirmation(self, confirmation: StaffSubsidyConfirmation) -> None: ...
 
 
 class StaffPayoutRepositoryUnavailable(RuntimeError):
@@ -199,15 +224,15 @@ class StaffPayoutReconciliationWorkflow:
         try:
             facts = self._repository.load(request.selection, for_update=True)
         except ValueError as error:
-            if request.selection.confirm_subsidy_split:
-                raise _stale_error(request, 'Subsidy split facts changed after Preview.') from error
+            if request.selection.confirm_subsidy_split or request.selection.confirm_subsidy_scheme:
+                raise _stale_error(request, 'Subsidy plan facts changed after Preview.') from error
             raise _domain_error(request.correlation_id, str(error)) from error
         _validate_expected_versions(request, facts)
         try:
             preview = _build_typed_preview(request.selection, facts, request.correlation_id)
         except StaffPayoutReconciliationError as error:
-            if request.selection.confirm_subsidy_split:
-                raise _stale_error(request, 'Subsidy split facts no longer match Preview.') from error
+            if request.selection.confirm_subsidy_split or request.selection.confirm_subsidy_scheme:
+                raise _stale_error(request, 'Subsidy plan facts no longer match Preview.') from error
             raise
         if preview.fingerprint != request.preview_fingerprint:
             raise _stale_error(request, "Staff payout facts changed after Preview.")
@@ -222,6 +247,8 @@ class StaffPayoutReconciliationWorkflow:
         if isinstance(candidate, StaffPayoutCandidate) and candidate.recovery is not None:
             self._repository.append_overpayment_recovery(candidate)
         self._repository.update_payable_projection(request.selection, receipt.staff_payables_version, receipt.resulting_status)
+        if preview.subsidy_confirmation is not None:
+            self._repository.save_subsidy_confirmation(preview.subsidy_confirmation)
         self._repository.append_outbox(candidate)
         self._repository.save_receipt(request.idempotency_key, StoredStaffPayoutReceipt(command_fingerprint, receipt))
 
@@ -236,6 +263,11 @@ def _build_typed_preview(selection, facts, correlation_id):
 def _build_preview(selection, facts):
     _validate_loaded_facts(selection, facts)
     candidate = _build_candidate(selection, facts)
+    if selection.confirm_subsidy_scheme is not None:
+        if facts.subsidy_confirmation is None or facts.subsidy_confirmation.scheme != selection.confirm_subsidy_scheme:
+            raise ValueError('staff_payout_subsidy_scheme_selection_invalid')
+        if candidate.resulting_status is not StaffPayableStatus.COMPLETED:
+            raise ValueError('staff_payout_subsidy_scheme_full_settlement_required')
     fingerprint = fingerprint_payload({
         "selection": _selection_payload(selection),
         "staff_payables_version": facts.staff_payables_version,
@@ -243,7 +275,10 @@ def _build_preview(selection, facts):
         "root_facts": _root_facts_payload(facts),
         "candidate_fingerprint": candidate.fingerprint.value,
     })
-    return StaffPayoutReconciliationPreview(candidate, facts.staff_payables_version, facts.bank_facts_version, fingerprint, facts.subsidy_split)
+    return StaffPayoutReconciliationPreview(
+        candidate, facts.staff_payables_version, facts.bank_facts_version, fingerprint,
+        facts.subsidy_split, facts.subsidy_confirmation,
+    )
 
 
 def _build_candidate(selection, facts):
@@ -320,6 +355,8 @@ def _selection_payload(selection):
     payload = {"event_type": selection.event_type.value, "bank_fact_identities": selection.bank_fact_identities, "obligation_identities": selection.obligation_identities, "reopen_fact_identity": selection.reopen_fact_identity, "difference_mode": None if selection.difference_mode is None else selection.difference_mode.value}
     if selection.confirm_subsidy_split:
         payload['confirm_subsidy_split'] = True
+    if selection.confirm_subsidy_scheme is not None:
+        payload['confirm_subsidy_scheme'] = selection.confirm_subsidy_scheme
     return payload
 
 
@@ -329,6 +366,16 @@ def _root_facts_payload(facts):
         split = asdict(facts.subsidy_split)
         split['installments'] = [{**p, 'due_date': None if p['due_date'] is None else p['due_date'].isoformat()} for p in split['installments']]
         payload['subsidy_split'] = split
+    if facts.subsidy_confirmation is not None:
+        confirmation = facts.subsidy_confirmation
+        refund = confirmation.refund_plan
+        payload['subsidy_confirmation'] = {
+            "case_no": confirmation.case_no, "scheme": confirmation.scheme,
+            "plan_version": confirmation.plan_version, "plan_fingerprint": confirmation.plan_fingerprint.value,
+            "already_confirmed": confirmation.already_confirmed, "reason": confirmation.reason,
+            "confirmation_only": confirmation.confirmation_only, "subsidy_ntd": confirmation.subsidy_ntd,
+            "refund": None if refund is None else (refund.obligation_identity, refund.amount.amount, refund.due_date.isoformat()),
+        }
     return payload
 
 
@@ -377,7 +424,25 @@ def _reopen_fact_payload(reopen_fact):
 def _domain_error(correlation_id, code):
     category = _domain_error_category(code)
     blockers = (code,) if category is ErrorCategory.DOMAIN_BLOCKED else ()
-    return StaffPayoutReconciliationError(TypedError(category, code, "Staff payout facts do not permit a formal ledger event.", correlation_id, domain_blockers=blockers))
+    message = _SUBSIDY_PAYOUT_BLOCKER_MESSAGES.get(code, "Staff payout facts do not permit a formal ledger event.")
+    return StaffPayoutReconciliationError(
+        TypedError(category, code, message, correlation_id, domain_blockers=blockers)
+    )
+
+
+_SUBSIDY_PAYOUT_BLOCKER_MESSAGES = {
+    "staff_payout_subsidy_scheme_conflict": "案件已確認其他補助方案，不能在核銷時改選。",
+    "staff_payout_subsidy_scheme_selection_invalid": "請選擇一筆永豐出款與一筆月嫂應付，且只能同時確認一種補助方案。",
+    "staff_payout_subsidy_scheme_bank_source_unconfirmed": "只有永豐出款才能在月嫂核銷時同時確認補助方案。",
+    "staff_payout_subsidy_scheme_full_settlement_required": "請選擇能足額結清本筆月嫂應付的出款。",
+    "full_subsidy_advance_not_allowed": "全額免自備案件沒有可先墊的款項，不能設定先墊後退。",
+    "full_subsidy_scheme_source_conflict": "本案已有與補助方案衝突的收付款紀錄，請先核對帳務。",
+    "full_subsidy_direct_not_ready": "全額免自備案件由政府直接出款，不可使用工會永豐款核銷。",
+    "direct_arrangement_subsidy_cash_conflict": "本案已有與政府直接發放衝突的補助金流，請先核對帳務。",
+    "subsidy_direct_arrangement_active": "本案已確認政府直接發放，不能在核銷時改選先墊後退。",
+    "subsidy_service_end_missing": "缺少正式服務結束日期，無法安排補助退款。",
+    "subsidy_return_lineage_ambiguous": "無法辨識現有補助退款對應的帳務，請先核對。",
+}
 
 
 def _domain_error_category(code):

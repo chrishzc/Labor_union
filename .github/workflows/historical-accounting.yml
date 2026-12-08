@@ -93,6 +93,11 @@ jobs:
         run: |
           python -m pytest -vv tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_pricing_mysql.py -k "historical_accounting or staff_coverage_reversal"
           python -m pytest -vv tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py
+      - name: Verify Sinopac payout and subsidy plan atomicity on disposable MySQL
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        env:
+          STAFF_SUBSIDY_SPLIT_MYSQL: "1"
+        run: python -m pytest -vv tests/domains/staff-payables/subsystems/staff-payables/integration/test_staff_subsidy_split_mysql.py
       - name: Verify accounts payable exports on disposable MySQL
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         env:

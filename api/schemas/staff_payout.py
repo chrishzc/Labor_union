@@ -26,12 +26,14 @@ class PayoutPreviewBody(_StrictModel):
     finance_import_row_ids: list[int] = Field(min_length=1)
     obligation_identities: list[str] = Field(min_length=1)
     confirm_subsidy_split: StrictBool = False
+    confirm_subsidy_scheme: Literal['advance', 'direct'] | None = None
 
 
 class PayoutApplyBody(StaffPayoutApplyFields):
     finance_import_row_ids: list[int] = Field(min_length=1)
     obligation_identities: list[str] = Field(min_length=1)
     confirm_subsidy_split: StrictBool = False
+    confirm_subsidy_scheme: Literal['advance', 'direct'] | None = None
 
 
 class PayoutDifferencePreviewBody(_StrictModel):
@@ -321,6 +323,20 @@ class StaffSubsidySplitPreviewView(_StrictModel):
     subsidy_due_date: date | None
 
 
+class StaffSubsidyRefundPreviewView(_StrictModel):
+    amount_ntd: int
+    due_date: date
+
+
+class StaffSubsidyConfirmationPreviewView(_StrictModel):
+    scheme: Literal['advance', 'direct']
+    subsidy_ntd: int | None
+    confirmation_only: bool
+    already_confirmed: bool
+    refund: StaffSubsidyRefundPreviewView | None
+    reason: str | None
+
+
 class StaffPayoutPreviewView(_StrictModel):
     event_type: str
     staff_payables_version: int = Field(ge=0)
@@ -328,6 +344,7 @@ class StaffPayoutPreviewView(_StrictModel):
     candidate: StaffPayoutCandidatePreviewView | StaffPayoutReopenCandidatePreviewView
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     subsidy_split: StaffSubsidySplitPreviewView | None = None
+    subsidy_confirmation: StaffSubsidyConfirmationPreviewView | None = None
 
 
 class StaffPayoutReceiptView(_StrictModel):
