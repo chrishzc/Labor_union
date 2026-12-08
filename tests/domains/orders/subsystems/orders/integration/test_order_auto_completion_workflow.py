@@ -5,6 +5,7 @@ Description: 驗證 canonical Orders 服務完成 Preview、Apply、冪等與 ty
 
 from datetime import date, datetime, tzinfo
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -17,14 +18,21 @@ from domains.payroll.calculation import (
     rate_snapshot,
 )
 from infrastructure.mysql import payroll_rebuild_repository
-from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
+from infrastructure.mysql.accounting_workspace_repository import (
+    MySqlAccountingWorkspaceState,
+)
 from infrastructure.mysql.order_auto_completion_repository import (
     MySqlOrderAutoCompletionRepository,
 )
 from shared_kernel.durable_job_queue import DurableJobCommand
 from shared_kernel.errors import ErrorCategory
 from shared_kernel.fingerprints import PreviewFingerprint
-from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+from shared_kernel.identities import (
+    ActorContext,
+    CorrelationId,
+    ExpectedVersion,
+    IdempotencyKey,
+)
 from shared_kernel.money import MoneyNTD
 from subsystems.orders import auto_completion_workflow
 from subsystems.orders.auto_completion_workflow import (
@@ -38,7 +46,10 @@ from subsystems.orders.auto_completion_workflow import (
     AutoCompletionWorkflowError,
     CompletionDateSyncRequest,
 )
-from subsystems.payroll.rebuild_workflow import PayrollRebuildFacts, StaffObligationActionKind
+from subsystems.payroll.rebuild_workflow import (
+    PayrollRebuildFacts,
+    StaffObligationActionKind,
+)
 
 
 class _UnitOfWork:
@@ -335,6 +346,9 @@ def test_formal_completion_forms_baseline_payment_date_without_a_subsidy_plan(mo
                         lambda *args: SimpleNamespace(selected_scheme=None))
     monkeypatch.setattr("infrastructure.mysql.automatic_client_accounting.synchronize_terminal_subsidy_return",
                         lambda *args, **kwargs: None)
+    synchronize_refund = Mock()
+    monkeypatch.setattr("infrastructure.mysql.automatic_client_accounting.synchronize_client_refund_at_completion",
+                        synchronize_refund)
     monkeypatch.setattr("infrastructure.mysql.order_auto_completion_repository._is_accounting_intervened",
                         lambda *args: False)
 
@@ -343,6 +357,10 @@ def test_formal_completion_forms_baseline_payment_date_without_a_subsidy_plan(mo
     receipt = completion.apply(request)
     assert completion.apply(request) == receipt
     assert repository.writes == ["event", "order", "outbox", "receipt"]
+    synchronize_refund.assert_called_once_with(
+        connection.cursor_value, request.case_no, key=request.idempotency_key.value,
+        actor=request.actor.actor_id, reason=request.reason,
+    )
     assert len(persisted_payroll) == 1
     action, = persisted_payroll[0].preview.actions
     assert action.action is StaffObligationActionKind.CREATE
@@ -354,7 +372,6 @@ def test_formal_completion_forms_baseline_payment_date_without_a_subsidy_plan(mo
             "UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s AND staff_payment_due_date IS NULL",
             (date(2026, 9, 15), "G05-CASE"),
         ),
-        ("SELECT status,actual_end_date FROM orders WHERE case_no=%s", ("G05-CASE",)),
     ]
 
 
@@ -369,8 +386,16 @@ def test_formal_completion_skips_rebuild_but_checks_refund_owner_when_case_inter
     monkeypatch.setattr("infrastructure.mysql.automatic_client_accounting.synchronize_terminal_subsidy_return",
                         lambda *args, **kwargs: called.append("client"))
 
+    synchronize_refund = Mock()
+    monkeypatch.setattr("infrastructure.mysql.automatic_client_accounting.synchronize_client_refund_at_completion",
+                        synchronize_refund)
+
     MySqlOrderAutoCompletionRepository(connection).synchronize_completion_accounting(request, 77)
 
+    synchronize_refund.assert_called_once_with(
+        connection.cursor_value, request.case_no, key=request.idempotency_key.value,
+        actor=request.actor.actor_id, reason=request.reason, accounting_intervened=True,
+    )
     assert called == ["client"]
     assert connection.cursor_value.statements == []
 
