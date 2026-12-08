@@ -444,7 +444,7 @@ class HistoricalServiceAccountingWorkflow:
                 "dates": [item.payload() for item in _canonical_schedule_dates(intent.service_dates_by_staff)],
             }}
         initial_funding_rows: list[tuple[int, str, int, int, date | None]] = []
-        if schedule is not None and not source.existing_obligations and not pending:
+        if schedule is not None and not pending and source is not None and not source.existing_obligations:
             completed_on = max(item.service_dates[-1] for item in schedule.assignments)
             comparison, initial_funding = self._repository.price_initial_calendar(
                 comparison, completed_on, for_update=lock,
