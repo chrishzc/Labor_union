@@ -171,6 +171,7 @@ class HistoricalAccountingMarkerView(_StrictModel):
     actor: str
     created_at: str
     amounts: list[HistoricalAccountingAmountView] = Field(default_factory=list)
+    line_settlement_recorded: bool = False
 
 
 class ArrangementEventView(_StrictModel):

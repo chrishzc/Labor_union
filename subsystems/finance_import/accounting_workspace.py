@@ -211,6 +211,7 @@ class HistoricalAccountingMarker:
     actor: str
     created_at: str
     amounts: tuple[HistoricalAccountingAmount, ...] = ()
+    line_settlement_recorded: bool = False
 
     def line_settlements(self) -> dict[str, int]:
         return {item.identity: item.root_settled_ntd for item in self.amounts if item.root_settled_ntd}
@@ -405,8 +406,13 @@ class AccountingWorkspace:
             fresh = {item.identity: item.version for item in (*current.client_items, *current.staff_items)}
             if fresh != versions:
                 raise AccountingConflict("historical_accounting_source_changed")
-            amounts = tuple(HistoricalAccountingAmount(item.identity, item.direction, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.remaining_ntd)
-                            for item in (*current.client_items, *current.staff_items) if getattr(item, "summary_included", True))
+            amounts = tuple(
+                HistoricalAccountingAmount(
+                    item.identity, item.direction, item.expected_ntd, item.actual_ntd,
+                    item.remaining_ntd, item.remaining_ntd,
+                )
+                for item in (*current.client_items, *current.staff_items)
+            )
             self.state.mark(case_no, reason, actor, versions, key, amounts)
             self.state.commit()
             return self.state.marker(case_no)
@@ -428,15 +434,32 @@ class AccountingWorkspace:
                 cases.append(replace(case, warnings=tuple(warnings), pending_warning_count=sum(not row.dismissed for row in warnings)))
         return tuple(cases)
 
+    def _root_settled_lines(
+        self, marker: HistoricalAccountingMarker | None,
+        client_items: tuple[ClientAccountingItem, ...], staff_items: tuple[StaffAccountingItem, ...],
+    ) -> tuple[tuple[ClientAccountingItem, ...], tuple[StaffAccountingItem, ...]]:
+        settlements = marker.line_settlements() if marker is not None else {}
+        if not settlements:
+            return client_items, staff_items
+        return (
+            tuple(replace(item, root_settled_ntd=settlements.get(item.identity, 0)) for item in client_items),
+            tuple(replace(item, root_settled_ntd=settlements.get(item.identity, 0)) for item in staff_items),
+        )
+
+    def root_close_balances_cleared(self, marker: HistoricalAccountingMarker) -> bool:
+        if not marker.line_settlement_recorded:
+            return True  # Keep legacy explicit exclusions without inventing past line settlements.
+        client_items, _ = self.client(marker.case_no)
+        staff_items, _ = self.staff(marker.case_no)
+        client_items, staff_items = self._root_settled_lines(marker, client_items, staff_items)
+        return not any(item.remaining_ntd for item in (*client_items, *staff_items))
+
     def query(self, case_no, *, for_update=False, include_sources=True):
         client_name = self.state.case_client(case_no)
         client_items, client_transactions = self.client(case_no, for_update=for_update)
         staff_items, staff_transactions = self.staff(case_no, for_update=for_update)
         marker = self.state.marker(case_no) if self.bank is not None else None
-        settlements = marker.line_settlements() if marker is not None else {}
-        if settlements:
-            client_items = tuple(replace(item, root_settled_ntd=settlements.get(item.identity, 0)) for item in client_items)
-            staff_items = tuple(replace(item, root_settled_ntd=settlements.get(item.identity, 0)) for item in staff_items)
+        client_items, staff_items = self._root_settled_lines(marker, client_items, staff_items)
         dismissals = self.state.dismissed(case_no, for_update=for_update)
         warnings = []
         items = (*client_items, *staff_items)

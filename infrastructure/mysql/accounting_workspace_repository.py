@@ -28,6 +28,7 @@ def _historical_marker_from_row(row: dict[str, Any]) -> HistoricalAccountingMark
     return HistoricalAccountingMarker(
         row["case_no"], row["reason"], row["actor"], str(row["created_at"]),
         tuple(HistoricalAccountingAmount(**item) for item in snapshot["amounts"]),
+        line_settlement_recorded=snapshot.get("line_settlement_recorded") is True,
     )
 
 
@@ -387,7 +388,7 @@ class MySqlAccountingWorkspaceState:
     def mark(self, case_no, reason, actor, versions, key, amounts):
         with self.connection.cursor() as cursor:
             try:
-                cursor.execute("INSERT INTO finance_case_accounting_markers(case_no,reason,actor,source_versions,operation_key,accounting_snapshot) VALUES (%s,%s,%s,%s,%s,%s)", (case_no, reason, actor, json.dumps(versions, sort_keys=True), key, json.dumps({"amounts": [asdict(item) for item in amounts]}, sort_keys=True)))
+                cursor.execute("INSERT INTO finance_case_accounting_markers(case_no,reason,actor,source_versions,operation_key,accounting_snapshot) VALUES (%s,%s,%s,%s,%s,%s)", (case_no, reason, actor, json.dumps(versions, sort_keys=True), key, json.dumps({"amounts": [asdict(item) for item in amounts], "line_settlement_recorded": True}, sort_keys=True)))
             except IntegrityError as error:
                 if error.args[0] == 1062:
                     raise AccountingConflict("historical_accounting_already_marked") from None

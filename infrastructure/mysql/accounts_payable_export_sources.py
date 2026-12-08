@@ -452,6 +452,31 @@ def _date_value(value) -> date:
     raise TypeError("payment date must be a date")
 
 
+def _root_settlement_pending_sql() -> str:
+    # The amount is matched by obligation, never by the case marker alone.
+    # A settled identity is never exported at its original amount again.
+    # Legacy snapshots without line settlements retain their existing exclusions.
+    return """
+NOT EXISTS (
+    SELECT 1 FROM finance_case_accounting_markers m
+    WHERE m.case_no = obligations.case_no
+      AND (
+        JSON_EXTRACT(m.accounting_snapshot,'$.line_settlement_recorded') IS NULL
+        OR EXISTS (
+          SELECT 1 FROM JSON_TABLE(
+            m.accounting_snapshot, '$.amounts[*]' COLUMNS (
+              line_identity VARCHAR(255) PATH '$.identity',
+              settled_ntd BIGINT PATH '$.root_settled_ntd' DEFAULT '0' ON EMPTY
+            )
+          ) root_line
+          WHERE CAST(root_line.line_identity AS BINARY) = CAST(obligations.obligation_identity AS BINARY)
+            AND root_line.settled_ntd > 0
+        )
+      )
+)
+"""
+
+
 _STAFF_PAYABLES_SQL = f"""
 SELECT obligations.obligation_identity,
        obligations.case_no,
@@ -486,7 +511,7 @@ WHERE obligations.due_date = %s
   AND COALESCE(projection.status, 'payable') IN ('payable', 'partially_paid')
   AND COALESCE(projection.balance_ntd, obligations.amount_due_ntd) > 0
   AND historical_confirmation.obligation_identity IS NULL
-  AND NOT EXISTS (SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no = obligations.case_no)
+  AND {_root_settlement_pending_sql()}
 GROUP BY obligations.obligation_identity,
          obligations.case_no,
          obligations.staff_id,
@@ -562,7 +587,7 @@ WHERE orders.case_no = %s
 """
 
 
-_CLIENT_REFUNDS_SQL = """
+_CLIENT_REFUNDS_SQL = f"""
 SELECT obligations.obligation_identity,
        obligations.case_no,
        obligations.obligation_type,
@@ -599,7 +624,7 @@ WHERE obligations.due_date <= %s
   AND obligations.obligation_type IN ('refund', 'subsidy_return')
   AND obligations.status = 'open'
   AND obligations.amount_due_ntd > 0
-  AND NOT EXISTS (SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no = obligations.case_no)
+  AND {_root_settlement_pending_sql()}
 GROUP BY obligations.obligation_identity,
          obligations.case_no,
          obligations.obligation_type,

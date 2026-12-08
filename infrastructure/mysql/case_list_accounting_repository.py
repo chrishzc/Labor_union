@@ -12,7 +12,7 @@ from pymysql.cursors import Cursor
 
 from domains.client_finance.obligation_balance_projection import BalanceReconciliationNeeded, ObligationBalance, ObligationBalanceFacts
 from domains.finance_import.statement_archive import CaseArrangement, CaseSubsidyPlan, ReconciledSubsidyEvidence
-from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
+from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState, build_accounting_workspace
 from infrastructure.mysql.client_payments_query_repository import ClientCoverageReconciliationRequired, query_case_payment_terms
 from infrastructure.mysql.client_subsidy_obligation_writer import query_subsidy_coverage_pending_reason
 from infrastructure.mysql.client_subsidy_coverage_receipt_repository import MySqlClientSubsidyCoverageReceipts
@@ -505,7 +505,10 @@ def query_case_list_accounting(connection: _CursorConnection, case_no: str, orde
         estimate_stage = "detailed" if schedule["effective_generation_id"] is not None else "rough"
     read_marker = getattr(state, "marker", None)
     marker = read_marker(case_no) if callable(read_marker) else None
-    return projection.source(total, mismatch, coverage_reason, estimate_stage, marker)
+    return projection.source(
+        total, mismatch, coverage_reason, estimate_stage, marker,
+        marker is not None and build_accounting_workspace(connection).root_close_balances_cleared(marker),
+    )
 
 
 _CANCELLED = frozenset({"訂單取消", "歷史訂單－已取消"})
@@ -551,7 +554,7 @@ class _CaseListProjection:
 
     def source(
         self, total: int | None, historical_mismatch: bool, coverage_reason: str | None, estimate_stage: str | None,
-        marker: HistoricalAccountingMarker | None,
+        marker: HistoricalAccountingMarker | None, root_balances_cleared: bool,
     ) -> CaseListSource:
         collection = self.collection
         pending = list(collection.pending_reasons)
@@ -568,7 +571,7 @@ class _CaseListProjection:
                 historical_stages=self.terms.historical_stages,
                 full_subsidy=collection.full_subsidy and not collection.conflict,
                 estimate_stage=estimate_stage,
-                historical_marked=marker is not None,
+                historical_marked=root_balances_cleared,
                 historical_marker_reason=marker.reason if marker is not None else None,
             ),
             self.parties,
@@ -786,9 +789,11 @@ def _query_case_list_chunk(
             if case_no in schedules:
                 schedule = _value(schedules[case_no])
                 estimate_stage = "detailed" if schedule["effective_generation_id"] is not None else "rough"
+            marker = _value(markers.get(case_no))
             result[case_no] = projections[case_no].source(
                 total, case_no in historical_mismatches and case_no not in cancellations,
-                _value(coverage_reasons.get(case_no)), estimate_stage, _value(markers.get(case_no)),
+                _value(coverage_reasons.get(case_no)), estimate_stage, marker,
+                marker is not None and build_accounting_workspace(connection).root_close_balances_cleared(marker),
             )
         except (LookupError, ValueError):
             continue

@@ -1528,7 +1528,7 @@ it.each(['refund-only', 'bank-only'] as const)('Root 可結案已有 %s 證據�
     const open = () => fireEvent.click(screen.getByRole('button', {name: '標記歷史結案（Root）'}));
     await screen.findByRole('button', {name: '標記歷史結案（Root）'});
     open();
-    expect(screen.getByText('本案已有既有的交易／銀行紀錄；確認結案會保留原紀錄不刪除，僅將案件移出進行中案件、帳務統計與應付匯出清冊。')).toBeVisible();
+    expect(screen.getByText('本案已有既有的交易／銀行紀錄，請確認後再結案。')).toBeVisible();
     const submit = () => screen.getByRole('button', {name: '確認標記結案'});
     const confirm = () => screen.getByRole('checkbox', {name: '我確認保留原交易與銀行紀錄並標記結案'});
     expect(submit()).toBeDisabled();
@@ -1573,7 +1573,7 @@ it('Root 可為一般取消訂單標記帳務結案，先確認保留原銀行�
   try {
     wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
     fireEvent.click(await screen.findByRole('button', {name: '標記帳務結案（Root）'}));
-    expect(screen.getByText(/結案不會自動退款或核銷/)).toBeVisible();
+    expect(screen.getByText(/Root 將逐筆結清未清金額/)).toBeVisible();
     const submit = screen.getByRole('button', {name: '確認標記結案'});
     expect(submit).toBeDisabled();
     fireEvent.click(screen.getByRole('checkbox', {name: '我確認保留原交易與銀行紀錄並標記結案'}));
