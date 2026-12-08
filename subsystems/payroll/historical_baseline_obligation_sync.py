@@ -10,6 +10,7 @@ from typing import Any, cast
 
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.payroll.calculation import AssignmentRateSnapshot, PayrollPolicyKind, PayrollTerms
+from domains.orders.floor_fee import prorate_historical_floor_fee
 from domains.payroll.historical_calculation import (
     HistoricalAssignmentPolicyPay,
     HistoricalAssignmentServiceFacts,
@@ -290,8 +291,10 @@ def _synchronize_single_assignment(
             return _skipped("historical_payroll_service_basis_missing")
         salary = price_historical_assignments(((identity, hours),), tiers)[identity]
         adjustments = _amount_index(_load_adjustments(cursor, (assignment,), not dry_run))
+        contracted_days = _positive_int_or_zero(order.get("service_days")) or days
+        earned_floor = prorate_historical_floor_fee(floor_fee, contracted_days, days)
         priced[identity] = HistoricalAssignmentPolicyPay(
-            tiers, MoneyNTD(salary), floor_fee, adjustments.get(int(assignment_id), MoneyNTD(0)),
+            tiers, MoneyNTD(salary), earned_floor, adjustments.get(int(assignment_id), MoneyNTD(0)),
         )
     payroll = build_historical_case_payroll_candidate(
         (HistoricalAssignmentServiceFacts(identity, staff_id, days, hours),),
