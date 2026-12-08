@@ -64,6 +64,19 @@ def persist_historical_order_actual_start_date(
         raise RuntimeError("order_version_conflict")
 
 
+def persist_historical_order_service_dates(
+    cursor: Any, *, case_no: str, actual_start_date: date, actual_end_date: date,
+    expected_order_version: int,
+) -> None:
+    cursor.execute(
+        "UPDATE orders SET actual_start_date=%s,actual_end_date=%s,lifecycle_version=lifecycle_version+1 "
+        "WHERE case_no=%s AND lifecycle_version=%s",
+        (actual_start_date, actual_end_date, case_no, expected_order_version),
+    )
+    if cursor.rowcount != 1:
+        raise RuntimeError("order_version_conflict")
+
+
 def persist_order_scheduled_date_projection(
     cursor: Any, *, case_no: str, previous_actual_start_date: date | None,
     actual_start_date: date, actual_end_date: date,

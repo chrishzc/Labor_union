@@ -61,7 +61,9 @@ describe('HistoricalStaffPayoutWorkbench', () => {
 
     const left = vi.fn();
     render(<UnsavedChangesProvider><LeaveAction onLeave={left} /><HistoricalStaffPayoutWorkbench caseNo="CASE-1" staffId={7} /></UnsavedChangesProvider>);
-    fireEvent.click(await screen.findByLabelText(/staff-obligation:1/));
+    const payout = await screen.findByRole('checkbox', { name: /案件 CASE-1 月嫂應付款.*NT\$ 8,000/ });
+    expect(payout).not.toHaveAccessibleName(/staff-obligation:1/);
+    fireEvent.click(payout);
     fireEvent.change(screen.getByLabelText('付款日期（不確定可留空）'), { target: { value: '2026-09-01' } });
     fireEvent.change(screen.getByLabelText('證據參考（選填）'), { target: { value: 'phone-log:staff-7:payment' } });
     fireEvent.click(screen.getByRole('button', { name: '離開付款頁' }));

@@ -93,6 +93,11 @@ jobs:
         run: |
           python -m pytest -vv tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_pricing_mysql.py -k "historical_accounting or staff_coverage_reversal"
           python -m pytest -vv tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py
+      - name: Verify Sinopac payout and subsidy plan atomicity on disposable MySQL
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        env:
+          STAFF_SUBSIDY_SPLIT_MYSQL: "1"
+        run: python -m pytest -vv tests/domains/staff-payables/subsystems/staff-payables/integration/test_staff_subsidy_split_mysql.py
       - name: Verify accounts payable exports on disposable MySQL
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         env:
@@ -140,7 +145,8 @@ jobs:
                        'tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_export_sources.py',
                        'tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_export_workflow.py',
                        'tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_export_disposable_mysql.py',
-                       'tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_event_matrix_mysql.py::test_accounting_updates_after_each_real_event[customer_refund]'],
+                       'tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_event_matrix_mysql.py::test_accounting_updates_after_each_real_event[customer_refund]',
+                       'tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_event_matrix_mysql.py::test_root_historical_marker_preserves_refund_without_receipt_and_excludes_reports'],
                       env={**os.environ, 'DB_USER': user,
                            'DB_PASSWORD': os.environ['LABOR_UNION_TEST_MYSQL_PASSWORD'],
                            'DB_DATABASE': database},

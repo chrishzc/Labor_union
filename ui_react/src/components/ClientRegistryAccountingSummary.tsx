@@ -42,19 +42,27 @@ export function ClientRegistryAccountingSummary({caseNo, revision}: {caseNo: str
             ?'沒有原期款證據；免自備判定不代表原款已付或帳務結清。'
             :'沒有原期款證據；整案總額僅供查閱，原期款與收付仍待核對。'}</p>
             :<table><thead><tr><th>原款項</th><th>原到期日</th><th>應繳</th><th>已收／待收</th><th>入帳來源</th></tr></thead><tbody>
-              {originalClientItems.map(item=><tr key={item.identity}>
-                <td>{item.label}<small>{item.identity}</small>{!item.payment_stage&&<small>期別待確認</small>}{item.source_event_identity&&<small>{item.source_event_identity}</small>}</td>
-                <td>{item.due_date??'日期待確認'}</td><td>{money(item.expected_ntd)}</td>
-                <td>已收 {money(item.actual_ntd)}，待收 {money(item.remaining_ntd)}{item.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0&&<small>補助抵充 {money(item.subsidy_covered_ntd)}</small>}{item.noncash_ntd!=null&&item.noncash_ntd>0&&<small>非現金結清 {money(item.noncash_ntd)}</small>}</td>
-                <td>{state.data?.transactions.filter(row=>row.item_identity===item.identity).map(row=><p key={row.identity}>{row.occurred_on} · {row.bank?receiptSources[row.bank]??'原來源':'原來源'} · {row.kind==='reversal'||row.amount_ntd<0?'沖正':'入帳'} · {money(row.amount_ntd)}</p>)}
-                  {item.payment_evidence==='historical_paid'&&<p>歷史已付證據，非銀行入帳</p>}{item.payment_evidence==='historical_settled'&&<p>歷史結清證據，非銀行入帳</p>}
-                  {item.payment_date&&<p>歷史付款證據日期 {item.payment_date}</p>}
-                </td>
-              </tr>)}
+              {originalClientItems.map(item=>{
+                const itemReceipts = state.data?.transactions.filter(row=>row.item_identity===item.identity) ?? [];
+                const exemptZero = item.payment_stage != null && !state.data?.scheme_conflict
+                  && (state.data?.full_subsidy === true || state.data?.zero_stages?.includes(item.payment_stage) === true)
+                  && item.expected_ntd === 0 && item.remaining_ntd === 0 && item.actual_ntd === 0;
+                return <tr key={item.identity}>
+                  <td><strong>{item.label}</strong>{!item.payment_stage&&<small>期別待確認</small>}</td>
+                  <td>{item.due_date??'日期待確認'}</td><td>{money(item.expected_ntd)}</td>
+                  <td>{exemptZero?<span className="finance-paid">免繳</span>:<>已收 {money(item.actual_ntd)}，待收 {money(item.remaining_ntd)}</>}
+                    {item.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0&&<small>補助抵充 {money(item.subsidy_covered_ntd)}</small>}{item.noncash_ntd!=null&&item.noncash_ntd>0&&<small>非現金結清 {money(item.noncash_ntd)}</small>}
+                  </td>
+                  <td>{itemReceipts.map(row=><p key={row.identity}>{row.occurred_on} · {row.bank?receiptSources[row.bank]??'原來源':'原來源'} · {row.kind==='reversal'||row.amount_ntd<0?'沖正':'入帳'} · {money(row.amount_ntd)}</p>)}
+                    {item.payment_evidence==='historical_paid'&&<p>歷史已付證據，非銀行入帳</p>}{item.payment_evidence==='historical_settled'&&<p>歷史結清證據，非銀行入帳</p>}
+                    {item.payment_date&&<p>歷史付款證據日期 {item.payment_date}</p>}
+                  </td>
+                </tr>;
+              })}
             </tbody></table>}
         </section>
         {unallocatedTransactions.length>0&&<section aria-label="期別待確認的原收付款"><p>以下原收付款尚未分配到期款，保留原來源供核對。</p>
-          {unallocatedTransactions.map(row=><p key={row.identity}>{row.occurred_on} · {row.bank?receiptSources[row.bank]??'原來源':'原來源'} · {unallocatedPaymentLabel(row.kind)} · {money(row.amount_ntd)} · {row.identity}</p>)}
+          {unallocatedTransactions.map(row=><p key={row.identity}>{row.occurred_on} · {row.bank?receiptSources[row.bank]??'原來源':'原來源'} · {unallocatedPaymentLabel(row.kind)} · {money(row.amount_ntd)}</p>)}
         </section>}
       </>}
       <dl className="registry-information-fields">

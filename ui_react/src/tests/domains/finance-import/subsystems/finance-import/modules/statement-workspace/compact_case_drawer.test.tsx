@@ -144,13 +144,18 @@ it.each(['2027-02-15',null])('方案未定的補助預估唯讀（日期 %s）�
  expect(screen.getByText('補助方案待確認')).toBeVisible();
  expect(details.queryByRole('row',{name:/補助款退還客戶|補助款轉付月嫂/})).not.toBeInTheDocument();
 });
-it('方案二已保存但沒有正式退款時，仍指出款項待建立',async()=>{
+it('方案二已保存但沒有正式退款時，直接顯示正式預檢的中文阻擋原因',async()=>{
+ vi.mocked(financeAccountingClient.previewSubsidyPlan).mockResolvedValue({
+  case_no:caseNo,scheme:'advance',plan_version:1,subsidy_ntd:12000,total_ntd:19500,
+  confirmation_only:false,payables:[],blocker:'客戶實際墊款依據不足，保留既有款項並待確認。',
+  preview_fingerprint:'b'.repeat(64),
+ });
  vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),scheme:'advance',subsidy_ntd:12000,
   client_items:facts().client_items.filter(row=>row.direction!=='payable'),
   subsidy_plan:{case_no:caseNo,version:1,events:[{version:1,scheme:'advance',actor:'synthetic',created_at:'2026-10-01T00:00:00Z'}]},
  });
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
- expect(await screen.findByText(/已確認先墊後退，正式補助退款尚未建立/)).toBeVisible();
+ expect(await screen.findByText(/正式補助退款尚未建立。客戶實際墊款依據不足/)).toBeVisible();
 });
 it.each([false,true])('方案二正式補助退款只列一次（已退 %s）',async(settled)=>{
  const subsidy={identity:'subsidy-return',obligation_type:'subsidy_return',label:'補助退款／工會代墊',
@@ -199,6 +204,24 @@ it('方案未定仍顯示補助，預檢缺件只阻擋建款且先說明本次�
  expect(screen.getByRole('alert')).toHaveTextContent('仍可儲存補助方案');
  expect(screen.getByRole('alert')).toHaveTextContent('給付金額待核對');
  expect(financeAccountingClient.saveSubsidyPlan).not.toHaveBeenCalled();
+});
+it('已保存先墊後退可用同一方案預檢並補建，不必切換方案',async()=>{
+ const original={case_no:caseNo,version:1,events:[{version:1,scheme:'advance' as const,actor:'甲',created_at:'2026-12-03T00:00:00Z'}]};
+ const saved={...original,version:2};
+ const fingerprint='a'.repeat(64);
+ vi.mocked(financeAccountingClient.previewSubsidyPlan).mockResolvedValue({case_no:caseNo,scheme:'advance',plan_version:1,
+  subsidy_ntd:12000,total_ntd:19500,confirmation_only:false,
+  payables:[{identity:'subsidy-return',recipient:'client',amount_ntd:12000,due_date:'2027-02-15'}],
+  blocker:null,preview_fingerprint:fingerprint});
+ vi.mocked(financeAccountingClient.saveSubsidyPlan).mockResolvedValue({case_no:caseNo,applied_version:2,plan:saved});
+ const onSaved=vi.fn();
+ wrapper(<FinanceSubsidyPlanForm caseNo={caseNo} source={original} allowAdvanceRecovery onSaved={onSaved} onBack={vi.fn()}/>);
+ await waitFor(()=>expect(screen.getByRole('button',{name:'確認補建退款'})).toBeEnabled());
+ fireEvent.click(screen.getByRole('button',{name:'確認補建退款'}));
+ await waitFor(()=>expect(onSaved).toHaveBeenCalledWith(saved));
+ expect(vi.mocked(financeAccountingClient.saveSubsidyPlan).mock.calls[0][1]).toEqual({
+  scheme:'advance',expected_version:1,preview_fingerprint:fingerprint,
+ });
 });
 it('一般市民可選擇方案三並預覽儲存，不建立補助應收應付',async()=>{
  const saved={case_no:caseNo,version:1,events:[{version:1,scheme:'direct' as const,actor:'甲',created_at:'2026-12-03T00:00:00Z'}]};
@@ -1466,38 +1489,126 @@ it('Root 可標記歷史無佐證結案，非 Root 不顯示按鈕',async()=>{
   current.mockReturnValue({is_root:false} as never);
   const first=wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
   await screen.findByRole('region',{name:'各期繳款明細，可左右捲動'});
-  expect(screen.queryByRole('button',{name:'標記歷史無佐證結案（Root）'})).not.toBeInTheDocument();
+  expect(screen.queryByRole('button',{name:'標記歷史結案（Root）'})).not.toBeInTheDocument();
   first.unmount();
   current.mockReturnValue({is_root:true} as never);
   const marker={case_no:caseNo,reason:'歷史案件查無銀行銷帳佐證，人工確認結案',actor:'admin_user_id:1',created_at:'2026-12-04T00:00:00+08:00'};
   vi.mocked(monthlyAccountingClient.mark).mockResolvedValue(marker as never);
   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-  fireEvent.click(await screen.findByRole('button',{name:'標記歷史無佐證結案（Root）'}));
+  fireEvent.click(await screen.findByRole('button',{name:'標記歷史結案（Root）'}));
   fireEvent.click(screen.getByLabelText('確認查無銷帳證據，將移出進行中案件與帳務統計'));
   fireEvent.click(screen.getByRole('button',{name:'確認標記結案'}));
-  await waitFor(()=>expect(monthlyAccountingClient.mark).toHaveBeenCalledWith(caseNo,'歷史案件查無銀行銷帳佐證，人工確認結案',expect.any(Object),expect.any(String)));
+  await waitFor(()=>expect(monthlyAccountingClient.mark).toHaveBeenCalledWith(caseNo,'',expect.any(Object),expect.any(String),false));
   await act(async()=>{await new Promise(resolve=>setTimeout(resolve,50));});
-  expect(screen.getByText(/標記為歷史無佐證結案/)).toBeVisible();
-  expect(screen.queryByRole('button',{name:'標記歷史無佐證結案（Root）'})).not.toBeInTheDocument();
+  expect(screen.getByText(/標記為歷史結案/)).toBeVisible();
+  expect(screen.queryByRole('button',{name:'標記歷史結案（Root）'})).not.toBeInTheDocument();
  }finally{current.mockRestore();vi.mocked(monthlyAccountingClient.marker).mockResolvedValue(null);}
 });
-it('Root 遇到政府補助銀行核銷仍不顯示歷史無佐證結案', async () => {
+it.each(['refund-only', 'bank-only'] as const)('Root 可結案已有 %s 證據的歷史案，需明確確認', async evidence => {
+  const original = facts();
   vi.mocked(financeAccountingClient.query).mockResolvedValue({
-    ...facts(),
-    historical_stages: true,
-    transactions: [],
-    bank_facts: [{
-      identity: 'bank:101', occurred_on: '2026-10-01', direction: 'in', amount_ntd: 10000,
-      cases: [caseNo], bank: 'taishin', cash_flow: 'G',
-    }],
+    ...original, historical_stages: true, received_ntd: 0,
+    transactions: evidence === 'refund-only' ? [{
+      identity: 'historical-refund', item_identity: 'refund:1', occurred_on: '2026-10-01',
+      kind: 'refund', amount_ntd: 10000, bank: 'sinopac',
+    }] : [],
+    bank_facts: evidence === 'bank-only' ? [{
+      identity: 'bank:101', occurred_on: '2026-10-01', direction: 'out', amount_ntd: 10000,
+      cases: [caseNo], bank: 'sinopac', cash_flow: 'RS',
+    }] : [],
+  });
+  vi.mocked(monthlyAccountingClient.mark).mockResolvedValue({
+    case_no: caseNo, reason: '', actor: 'admin_user_id:1', created_at: '2026-12-04T00:00:00+08:00',
   });
   const current = vi.spyOn(sessionClient, 'getCurrentUser').mockReturnValue(
     AdminPublicSchema.parse({id: 1, username: 'root', display_name: '測試', role: 'admin', is_root: true}),
   );
   try {
     wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+    const open = () => fireEvent.click(screen.getByRole('button', {name: '標記歷史結案（Root）'}));
+    await screen.findByRole('button', {name: '標記歷史結案（Root）'});
+    open();
+    expect(screen.getByText('本案已有既有的交易／銀行紀錄；確認結案會保留原紀錄不刪除，僅將案件移出進行中案件、帳務統計與應付匯出清冊。')).toBeVisible();
+    const submit = () => screen.getByRole('button', {name: '確認標記結案'});
+    const confirm = () => screen.getByRole('checkbox', {name: '我確認保留原交易與銀行紀錄並標記結案'});
+    expect(submit()).toBeDisabled();
+    fireEvent.click(submit());
+    expect(monthlyAccountingClient.mark).not.toHaveBeenCalled();
+    fireEvent.click(confirm());
+    expect(submit()).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', {name: '取消'}));
+    open();
+    expect(confirm()).not.toBeChecked();
+    fireEvent.click(confirm());
+    fireEvent.change(screen.getByRole('textbox', {name: '結案原因（選填）'}), {target: {value: '不保留舊表單的確認'}});
+    expect(submit()).toBeDisabled();
+    fireEvent.change(screen.getByRole('textbox', {name: '結案原因（選填）'}), {target: {value: ''}});
+    fireEvent.click(confirm());
+    fireEvent.click(submit());
+    await waitFor(() => expect(monthlyAccountingClient.mark).toHaveBeenCalledWith(
+      caseNo, '', Object.fromEntries([...original.client_items, ...original.staff_items].map(item => [item.identity, item.version])),
+      expect.any(String), true,
+    ));
+    expect(await screen.findByText(/標記為歷史結案/)).toBeVisible();
+    expect(screen.queryByRole('button', {name: '標記歷史結案（Root）'})).not.toBeInTheDocument();
+  } finally {
+    current.mockRestore();
+  }
+});
+
+
+it('結案 client 只在明確要求時才傳送銀行證據確認', async () => {
+  const path = '../../../../../../../api/finance_import/monthly_accounting_client';
+  const { monthlyAccountingClient: realClient } = await vi.importActual<typeof import('../../../../../../../api/finance_import/monthly_accounting_client')>(path);
+  const token = vi.spyOn(sessionClient, 'getToken').mockReturnValue('synthetic-token');
+  const post = vi.spyOn(transport, 'post').mockResolvedValue({
+    success: true, message: '', data: {case_no: caseNo, reason: '', actor: 'root', created_at: '2026-12-04'},
+  });
+  try {
+    const url = `/api/v1/finance-import/cases/${caseNo}/accounting/historical-marker`;
+    const base = {reason: '', source_versions: {refund: '1'}, confirmed_unverifiable: true};
+    await realClient.mark(caseNo, '', {refund: '1'}, 'plain');
+    expect(post).toHaveBeenNthCalledWith(1, url, base, expect.objectContaining({headers: {'Idempotency-Key': 'plain'}}));
+    await realClient.mark(caseNo, '', {refund: '1'}, 'explicit', true);
+    expect(post).toHaveBeenNthCalledWith(2, url, {...base, allow_existing_bank_evidence: true},
+      expect.objectContaining({headers: {'Idempotency-Key': 'explicit'}}));
+  } finally {
+    post.mockRestore();
+    token.mockRestore();
+  }
+});
+
+it('案件重讀發現新銀行紀錄時要求重新確認', async () => {
+  const original = {...facts(), historical_stages: true, transactions: []};
+  vi.mocked(financeAccountingClient.query).mockResolvedValue({...original, bank_facts: [{
+    identity: 'new-refund', occurred_on: '2026-10-01', direction: 'out', amount_ntd: 10000,
+    cases: [caseNo], bank: 'sinopac',
+  }]}).mockResolvedValueOnce(original);
+  vi.mocked(monthlyAccountingClient.mark).mockRejectedValueOnce(
+    new ApiHttpError(409, 'historical_accounting_has_bank_transactions', 'requires confirmation'),
+  );
+  const current = vi.spyOn(sessionClient, 'getCurrentUser').mockReturnValue({is_root: true} as never);
+  try {
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+    fireEvent.click(await screen.findByRole('button', {name: '標記歷史結案（Root）'}));
+    fireEvent.click(screen.getByRole('checkbox', {name: '確認查無銷帳證據，將移出進行中案件與帳務統計'}));
+    fireEvent.click(screen.getByRole('button', {name: '確認標記結案'}));
+    expect(await screen.findByText('本案有交易或銀行紀錄，請核對重讀後的資料，再勾選確認。')).toBeVisible();
+    expect(await screen.findByRole('checkbox', {name: '我確認保留原交易與銀行紀錄並標記結案'})).not.toBeChecked();
+    expect(screen.getByRole('button', {name: '確認標記結案'})).toBeDisabled();
+    expect(monthlyAccountingClient.mark).toHaveBeenCalledTimes(1);
+  } finally {
+    current.mockRestore();
+  }
+});
+
+it('Root 的非歷史案不顯示歷史結案按鈕', async () => {
+  const current = vi.spyOn(sessionClient, 'getCurrentUser').mockReturnValue({is_root: true} as never);
+  try {
+    vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(), historical_stages: false});
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
     await screen.findByRole('region', {name: '各期繳款明細，可左右捲動'});
-    expect(screen.queryByRole('button', {name: '標記歷史無佐證結案（Root）'})).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', {name: '標記歷史結案（Root）'})).not.toBeInTheDocument();
   } finally {
     current.mockRestore();
   }
@@ -1508,11 +1619,11 @@ it('關閉抽屜後重新開啟改由正式帳務讀回標記狀態',async()=>{
  const current=vi.spyOn(sessionClient,'getCurrentUser').mockReturnValue({is_root:true} as never);
  try{
   const first=wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-  await waitFor(()=>expect(screen.getByText(/標記為歷史無佐證結案/)).toBeVisible());
+  await waitFor(()=>expect(screen.getByText(/標記為歷史結案/)).toBeVisible());
   first.unmount();
   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-  await waitFor(()=>expect(screen.getByText(/標記為歷史無佐證結案/)).toBeVisible());
-  expect(screen.queryByRole('button',{name:'標記歷史無佐證結案（Root）'})).not.toBeInTheDocument();
+  await waitFor(()=>expect(screen.getByText(/標記為歷史結案/)).toBeVisible());
+  expect(screen.queryByRole('button',{name:'標記歷史結案（Root）'})).not.toBeInTheDocument();
  }finally{current.mockRestore();}
 });
 it('不關抽屜切換案號不殘留前案已結案狀態',async()=>{
@@ -1523,13 +1634,13 @@ it('不關抽屜切換案號不殘留前案已結案狀態',async()=>{
  const current=vi.spyOn(sessionClient,'getCurrentUser').mockReturnValue({is_root:true} as never);
  try{
   const view=wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-  fireEvent.click(await screen.findByRole('button',{name:'標記歷史無佐證結案（Root）'}));
+  fireEvent.click(await screen.findByRole('button',{name:'標記歷史結案（Root）'}));
   fireEvent.click(screen.getByLabelText('確認查無銷帳證據，將移出進行中案件與帳務統計'));
   fireEvent.click(screen.getByRole('button',{name:'確認標記結案'}));
-  await waitFor(()=>expect(screen.getByText(/標記為歷史無佐證結案/)).toBeVisible());
+  await waitFor(()=>expect(screen.getByText(/標記為歷史結案/)).toBeVisible());
   view.rerender(<UnsavedChangesProvider><FinanceCaseAccounting initialCase={caseB} embedded/></UnsavedChangesProvider>);
-  expect(await screen.findByRole('button',{name:'標記歷史無佐證結案（Root）'})).toBeVisible();
-  expect(screen.queryByText(/標記為歷史無佐證結案/)).not.toBeInTheDocument();
+  expect(await screen.findByRole('button',{name:'標記歷史結案（Root）'})).toBeVisible();
+  expect(screen.queryByText(/標記為歷史結案/)).not.toBeInTheDocument();
  }finally{current.mockRestore();}
 });
 it('有逐人薪資試算時仍無正式應付，逐人顯示應付狀態',async()=>{
@@ -1851,7 +1962,7 @@ it.each([
  {coverage:'12000',expected:48000,remaining:0,noncash:0},
 ])('strict client preserves subsidy coverage $coverage with remaining $remaining separately from cash and other noncash in both read views',async({coverage,expected,remaining,noncash})=>{
  const {financeAccountingClient:actualClient}=await vi.importActual<typeof import('../../../../../../../api/finance_import/finance_accounting_client')>('../../../../../../../api/finance_import/finance_accounting_client');
- const raw={...facts(),historical_stages:true,client_items:[{...facts().client_items[0],identity:'subsidy-covered-original',
+ const raw={...facts(),historical_stages:true,client_items:[{...facts().client_items[0],identity:'subsidy-covered-original',label:'原補助抵充期款',
   expected_ntd:expected,actual_ntd:36000,remaining_ntd:remaining,noncash_ntd:noncash,subsidy_covered_ntd:coverage}],transactions:[]};
  const token=vi.spyOn(sessionClient,'getToken').mockReturnValue('synthetic-contract-token');
  const request=vi.spyOn(transport,'get').mockResolvedValue({success:true,message:'ok',data:raw});
@@ -1877,7 +1988,7 @@ it.each([
    expect(drawerRow).toHaveTextContent('非現金結清 NT$ 3,000');
   }
   const registry=within(await screen.findByRole('region',{name:'歷史客戶原款項'}));
-  const registryRow=registry.getByRole('row',{name:/subsidy-covered-original/});
+  const registryRow=registry.getByRole('row',{name:/^原補助抵充期款/});
   expect(registryRow).toHaveTextContent(remaining===0?'已收 36,000 元，待收 0 元':'已收 36,000 元，待收 1,000 元');
   expect(registryRow).toHaveTextContent('補助抵充 12,000 元');
   if(noncash>0)expect(registryRow).toHaveTextContent('非現金結清 3,000 元');

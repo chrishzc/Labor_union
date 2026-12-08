@@ -7,7 +7,7 @@ from domains.client_finance.subsidy_coverage import is_full_subsidy_case
 from domains.finance_import.statement_archive import (
     CaseArrangement, CaseSubsidyPlan, CollectionProgress, CollectionStageSource,
     ReconciledSubsidyEvidence, case_accounting_scheme, current_collection_progress,
-    direct_arrangement_ready,
+    direct_arrangement_ready, proves_historical_full_customer_advance,
 )
 from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientCasePaymentTerms
 
@@ -38,7 +38,7 @@ def resolve_case_collection(
     *, has_client_cash: bool, staff_total: int | None, subsidy: int | None,
     gross_total: int | None, evidence: ReconciledSubsidyEvidence,
     arrangement: CaseArrangement | None, plan: CaseSubsidyPlan | None,
-    case_total_available: bool = True,
+    case_total_available: bool = True, subsidy_amount_manual: bool = False,
 ) -> CaseCollectionAccounting:
     stages = [item for item in client_items if item.payment_stage in {"deposit", "first", "second"}]
     customer_items = [item for item in client_items if item.direction == 'receivable'] if terms.historical_stages else stages
@@ -66,17 +66,38 @@ def resolve_case_collection(
     )
     funding = terms.funding
     eligibility = terms.full_subsidy_eligibility
-    if eligibility is None and funding is not None:
-        eligibility = is_full_subsidy_case(funding.identity_status, funding.service_hours, funding.subsidy_limit)
+    contract_total = gross_total if gross_total is not None else funding.total_ntd if funding else None
+    # Neither a manual subsidy adjustment nor an unallocated holiday premium
+    # is evidence of a new customer charge.
+    holiday_funding_difference = bool(
+        funding is not None and funding.floor_fee_ntd in (None, 0) and not terms.historical_stages
+        and gross_total is not None and subsidy is not None and gross_total > subsidy
+        and subsidy == funding.total_ntd and not funding.has_subsidy_return
+        and not any(item.expected_ntd or item.actual_ntd or item.noncash_ntd for item in stages)
+    )
+    self_pay = (contract_total - subsidy if not subsidy_amount_manual and not holiday_funding_difference
+                and contract_total is not None and subsidy is not None and subsidy > 0 else None)
+    if funding is not None and eligibility is None:
+        eligibility = is_full_subsidy_case(
+            funding.identity_status, funding.service_hours, funding.subsidy_limit,
+            floor_fee=funding.floor_fee_ntd, customer_self_pay_ntd=self_pay,
+        )
+    if eligibility is True and (
+        (funding is not None and funding.floor_fee_ntd not in (None, 0))
+        or (self_pay is not None and self_pay > 0)
+        or (
+            terms.historical_stages and plan is not None and plan.selected_scheme == "advance"
+            and proves_historical_full_customer_advance(contract_total, subsidy, customer_amount, evidence)
+        )
+    ):
+        eligibility = False
     full_subsidy = eligibility is True and funding is not None
-    pending_reasons = list(terms.pending_reasons)
+    pending_reasons = [
+        reason for reason in terms.pending_reasons
+        if eligibility is not False or reason != "historical_client_cash_requires_review"
+    ]
     funding_conflict = False
     service_difference = None
-    holiday_funding_difference = bool(full_subsidy and funding is not None and not terms.historical_stages and gross_total is not None
-        and subsidy is not None and gross_total > subsidy
-        and subsidy == funding.total_ntd
-        and not funding.has_subsidy_return
-        and not any(item.expected_ntd or item.actual_ntd or item.noncash_ntd for item in stages))
     if full_subsidy and gross_total is not None and subsidy is not None:
         service_difference = max(0, gross_total - (customer_amount or 0) - subsidy)
     if full_subsidy and funding is not None:

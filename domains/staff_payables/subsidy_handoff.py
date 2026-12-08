@@ -17,7 +17,7 @@ class SubsidyHandoffFacts:
     customer_subsidy_paid_ntd: int | None
     government_received_ntd: int | None
     has_customer_subsidy_payable: bool
-    full_subsidy_order: bool = False
+    full_subsidy_order: bool | None = None
     funding_conflict: bool = False
     confirmation_source: str | None = None
     bank_candidate: bool = False
@@ -46,12 +46,17 @@ class SubsidyPayableHandoff:
 
 
 def decide_subsidy_handoff(facts: SubsidyHandoffFacts) -> SubsidyPayableHandoff:
-    confirmed = facts.manual_scheme in {'split', 'advance', 'direct'}
+    manual_scheme = facts.manual_scheme
+    confirmed = manual_scheme in {'split', 'advance', 'direct'}
     manual = confirmed and facts.confirmation_source not in {'bank', 'receipt'}
     historical = facts.order_status.startswith('歷史')
     completed = facts.order_status in {'訂單完成', '訂單取消', '成立後未服務', '歷史訂單－服務完成', '歷史訂單－帳務完成'}
-    scheme = facts.manual_scheme if confirmed else facts.historical_scheme if historical else 'unknown'
-    full = facts.full_subsidy_order or (facts.customer_amount_ntd == 0 and facts.total_ntd is not None and facts.total_ntd == facts.subsidy_ntd)
+    scheme = manual_scheme if confirmed and manual_scheme is not None else (
+        facts.historical_scheme if historical else 'unknown'
+    )
+    full = facts.full_subsidy_order if facts.full_subsidy_order is not None else (
+        facts.customer_amount_ntd == 0 and facts.total_ntd is not None and facts.total_ntd == facts.subsidy_ntd
+    )
     staff_reason = client_reason = None
     if full and scheme == 'advance':
         staff_reason = client_reason = '免自備正式款項與人工補助歸屬矛盾，保留原金額並待確認。'
@@ -118,7 +123,7 @@ def decide_subsidy_handoff(facts: SubsidyHandoffFacts) -> SubsidyPayableHandoff:
             and facts.customer_amount_ntd in (None, facts.total_ntd)
             and facts.correction_refund_ntd == facts.customer_paid_ntd - facts.total_ntd
         )
-        if full or (facts.customer_paid_ntd != facts.total_ntd and not (
+        if full or facts.customer_evidence_ambiguous or (facts.customer_paid_ntd != facts.total_ntd and not (
             facts.bank_candidate and facts.has_customer_subsidy_payable
             and facts.customer_paid_ntd is not None and 0 <= facts.customer_paid_ntd < facts.total_ntd
         ) and not correction_explained):
@@ -133,7 +138,7 @@ def decide_subsidy_handoff(facts: SubsidyHandoffFacts) -> SubsidyPayableHandoff:
     elif scheme not in {'advance'} and not (historical and not confirmed and not facts.historical_conflict):
         client_reason = client_reason or '補助退款方案與對象待核對；既有款項保留。'
     return SubsidyPayableHandoff(scheme, manual, completed, facts.subsidy_ntd, full,
-        confirmed or not historical or facts.full_subsidy_order, staff_reason, client_reason, confirmed)
+        confirmed or not historical or facts.full_subsidy_order is True, staff_reason, client_reason, confirmed)
 
 
 def subsidy_refund_amount_reason(subsidy_ntd: int | None, remaining_ntd: int, refunded_ntd: int) -> str | None:

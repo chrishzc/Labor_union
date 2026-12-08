@@ -27,8 +27,9 @@ def is_full_subsidy_eligible(
     client_identity_status: str | None,
     service_hours: Decimal | None,
     effective_subsidy_limit: Decimal | None,
+    *, floor_fee: Decimal | int | None = None,
 ) -> bool | None:
-    return is_full_subsidy_case(client_identity_status, service_hours, effective_subsidy_limit)
+    return is_full_subsidy_case(client_identity_status, service_hours, effective_subsidy_limit, floor_fee=floor_fee)
 
 
 def _nonnegative_decimal(value: Decimal | int) -> Decimal:

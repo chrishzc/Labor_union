@@ -42,6 +42,15 @@ class ReconciledSubsidyEvidence:
         return sum(amount for _, amount in self.receipts)
 
 
+def proves_historical_full_customer_advance(
+    total: int | None, subsidy: int | None, billed: int | None, evidence: ReconciledSubsidyEvidence,
+) -> bool:
+    """Only reconciled, same-case customer cash can prove a historical advance."""
+    return (total is not None and subsidy is not None and 0 < subsidy <= total
+            and billed == total and evidence.customer_received == total and not evidence.ambiguous
+            and not evidence.staff_payouts)
+
+
 @dataclass(frozen=True)
 class SubsidySchemeDecision:
     scheme: str = "unknown"

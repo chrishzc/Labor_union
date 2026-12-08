@@ -37,7 +37,8 @@ def test_case_list_total_preserves_unknown_and_formal_zero(
     monkeypatch.setattr(repository, "_has_client_cash", lambda *_: False)
     monkeypatch.setattr(repository, "_has_cancellation_settlement", lambda *_: False)
     monkeypatch.setattr(repository, "query_case_payment_terms", lambda *_: ClientCasePaymentTerms())
-    monkeypatch.setattr(repository, "query_case_subsidy_amount", lambda *_: SimpleNamespace(amount_ntd=None))
+    from subsystems.government_subsidy.reconciliation_register_query import SubsidyReceivableEstimate
+    monkeypatch.setattr(repository, "query_case_subsidy_amount", lambda *_: SubsidyReceivableEstimate(None, None))
     monkeypatch.setattr(repository, "query_case_pricing_total", pricing_total)
     monkeypatch.setattr(repository, "_query_evidence", lambda *_: ReconciledSubsidyEvidence())
     monkeypatch.setattr(repository, "MySqlAccountingWorkspaceState", lambda _: SimpleNamespace(
@@ -92,7 +93,8 @@ def test_case_list_producer_requires_current_formal_scheme_for_covered_collectio
     monkeypatch.setattr(repository, "query_case_payment_terms", lambda *_: ClientCasePaymentTerms(
         zero_stages=frozenset({PaymentStage.FIRST, PaymentStage.SECOND}),
     ))
-    monkeypatch.setattr(repository, "query_case_subsidy_amount", lambda *_: SimpleNamespace(amount_ntd=100))
+    from subsystems.government_subsidy.reconciliation_register_query import SubsidyReceivableEstimate
+    monkeypatch.setattr(repository, "query_case_subsidy_amount", lambda *_: SubsidyReceivableEstimate(100, None))
     monkeypatch.setattr(repository, "query_case_pricing_total", lambda *_, **__: 300)
     monkeypatch.setattr(repository, "_query_evidence", lambda *_: ReconciledSubsidyEvidence(
         (("client:1", 200),), ambiguous=evidence_ambiguous,
@@ -737,7 +739,9 @@ def test_historical_marker_rejects_non_historical_and_bank_backed_cases():
     non_historical = AccountingWorkspace(State(), lambda *_a, **_k: ((item,), ()), lambda *_a, **_k: ((), ()),
                                          payment_terms=lambda _case: ClientCasePaymentTerms(historical_stages=False))
     with pytest.raises(ValueError, match="historical_accounting_historical_case_required"):
-        non_historical.mark_historical("H1", "原因", {"old": "v1"}, "k1", "actor")
+        non_historical.mark_historical(
+            "H1", "原因", {"old": "v1"}, "k1", "actor", allow_existing_bank_evidence=True,
+        )
     banked = AccountingWorkspace(State(), lambda *_a, **_k: ((item,), (ClientAccountingTransaction("tx", "old", "2026-10-01", "receipt", 10000, "sinopac"),)),
                                  lambda *_a, **_k: ((), ()),
                                  payment_terms=lambda _case: ClientCasePaymentTerms(historical_stages=True))
@@ -745,9 +749,19 @@ def test_historical_marker_rejects_non_historical_and_bank_backed_cases():
         banked.mark_historical("H1", "原因", {"old": "v1"}, "k2", "actor")
 
 
-@pytest.mark.parametrize("root,banked,expected", [(False, False, 403), (True, False, 200), (True, True, 409)])
-def test_historical_marker_route_post_requires_root_and_no_bank_proof(
-    root: bool, banked: bool, expected: int,
+@pytest.mark.parametrize(
+    "root,banked,allow_evidence,reason,expected",
+    [
+        (False, True, True, None, 403),
+        (True, False, None, None, 200),
+        (True, True, None, None, 409),
+        (True, True, False, "", 409),
+        (True, True, True, "", 200),
+        (True, True, "true", "", 422),
+    ],
+)
+def test_historical_marker_route_requires_root_and_explicit_opt_in_for_bank_evidence(
+    root: bool, banked: bool, allow_evidence: bool | str | None, reason: str | None, expected: int,
 ) -> None:
     from unittest.mock import MagicMock
     from api.dependencies.admin_auth import AdminPrincipal, require_admin
@@ -789,7 +803,11 @@ def test_historical_marker_route_post_requires_root_and_no_bank_proof(
     app.include_router(router)
     app.dependency_overrides[require_admin] = lambda: principal
     app.dependency_overrides[get_accounting_workspace] = lambda: application
-    body = {"reason": "查無佐證", "source_versions": {}, "confirmed_unverifiable": True}
+    body: dict[str, object] = {"source_versions": {}, "confirmed_unverifiable": True}
+    if reason is not None:
+        body["reason"] = reason
+    if allow_evidence is not None:
+        body["allow_existing_bank_evidence"] = allow_evidence
     with TestClient(app) as client:
         response = client.post("/cases/H1/accounting/historical-marker", json=body, headers={"Idempotency-Key": "k-root"})
 
@@ -797,10 +815,11 @@ def test_historical_marker_route_post_requires_root_and_no_bank_proof(
     if expected == 200:
         state.mark.assert_called_once()
         state.commit.assert_called_once()
+        assert response.json()["data"]["reason"] == "歷史帳務證據不全，Root 確認結案"
     else:
         state.mark.assert_not_called()
         state.commit.assert_not_called()
-    if banked:
+    if expected == 409:
         error = response.json()["detail"]["error"]
         assert error["category"] == "conflict"
         assert error["code"] == "historical_accounting_has_bank_transactions"
@@ -1067,7 +1086,7 @@ def test_historical_terms_use_effective_case_limit_and_adopted_uncapped_volume(
 
     order = dict(case_no='114000001', pricing_policy_id=1 if cap is not None else None,
                  status='歷史訂單－服務完成', actual_end_date=date(2025, 6, 20),
-                 end_date=None, service_days=10, service_hours_per_day=8, floor_fee=1000,
+                 end_date=None, service_days=10, service_hours_per_day=8, floor_fee=0,
                  client_identity_status=identity)
     pricing = (CasePricingTerms(identity, IdentityRule.SOCIAL if identity == '補助市民' else IdentityRule.CITIZEN,
                                 Decimal(cap), HourlyRates(350, 300), HourlyRates(350, 300))
@@ -1132,7 +1151,7 @@ def test_historical_terms_use_effective_case_limit_and_adopted_uncapped_volume(
             (), terms, has_client_cash=False, staff_total=total, subsidy=subsidy.amount_ntd, gross_total=total,
             evidence=ReconciledSubsidyEvidence(), arrangement=None, plan=None,
         )
-        assert total == terms.funding.service_hours * 350 + (1600 if adopted_hours is not None else 1000)
+        assert total == terms.funding.service_hours * 350
         assert result.full_subsidy and result.customer_amount == 0
         assert result.scheme_reason == 'full_subsidy_scheme_required'
         assert not result.ongoing_completed

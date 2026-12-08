@@ -21,7 +21,39 @@ import { mapStaffPayoutRemediationError, StaffPayoutRemediationError } from './s
 
 export interface StaffPayoutRemediationOptions { signal?: AbortSignal; timeoutMs?: number; baseUrl?: string; }
 export interface StaffPayoutRemediationCommand { idempotencyKey: string; correlationId: string; signal?: AbortSignal; }
-export interface StaffPayoutSelection { financeImportRowIds: number[]; obligationIdentities: string[]; differenceMode?: 'underpayment' | 'overpayment' | 'subsidy_split'; }
+export type StaffPayoutMode = 'underpayment' | 'overpayment' | 'subsidy_split' | 'subsidy_advance' | 'subsidy_direct';
+export interface StaffPayoutSelection { financeImportRowIds: number[]; obligationIdentities: string[]; differenceMode?: StaffPayoutMode; }
+
+export function staffPayoutMode(value: string): StaffPayoutMode | undefined {
+  switch (value) {
+    case 'underpayment': case 'overpayment': case 'subsidy_split': case 'subsidy_advance': case 'subsidy_direct':
+      return value;
+    default:
+      return undefined;
+  }
+}
+
+export function payoutSubsidyScheme(mode: StaffPayoutMode | undefined): 'advance' | 'direct' | undefined {
+  if (mode === 'subsidy_advance') return 'advance';
+  if (mode === 'subsidy_direct') return 'direct';
+  return undefined;
+}
+
+function payoutRequest(selection: StaffPayoutSelection) {
+  const mode = selection.differenceMode;
+  const isDifference = mode === 'underpayment' || mode === 'overpayment';
+  const scheme = payoutSubsidyScheme(mode);
+  return {
+    endpoint: isDifference ? 'payout-difference' : 'payout',
+    body: {
+      finance_import_row_ids: selection.financeImportRowIds,
+      obligation_identities: selection.obligationIdentities,
+      ...(isDifference ? { mode } : {}),
+      ...(mode === 'subsidy_split' ? { confirm_subsidy_split: true } : {}),
+      ...(scheme ? { confirm_subsidy_scheme: scheme } : {}),
+    },
+  };
+}
 export interface StaffPayoutRemediationClient {
   query(staffId: number, options?: StaffPayoutRemediationOptions): Promise<StaffPayablesQuery>;
   preview(selection: StaffPayoutSelection, options?: StaffPayoutRemediationOptions): Promise<StaffPayoutPreview>;
@@ -65,7 +97,7 @@ function decode<T extends z.ZodTypeAny>(schema: T, raw: unknown, label: string):
   }
 }
 function normalizeSelection(selection: StaffPayoutSelection): StaffPayoutSelection {
-  if (selection.differenceMode !== undefined && !['underpayment', 'overpayment', 'subsidy_split'].includes(selection.differenceMode)) throw new StaffPayoutRemediationError('STAFF_PAYOUT_INPUT_INVALID', '核銷方式無效。');
+  if (selection.differenceMode !== undefined && !staffPayoutMode(selection.differenceMode)) throw new StaffPayoutRemediationError('STAFF_PAYOUT_INPUT_INVALID', '核銷方式無效。');
   return { financeImportRowIds: ids(selection.financeImportRowIds, 'finance_import_row_ids'), obligationIdentities: identities(selection.obligationIdentities, 'obligation_identities'), differenceMode: selection.differenceMode };
 }
 function commandHeaders(command: StaffPayoutRemediationCommand): Record<string, string> {
@@ -82,11 +114,8 @@ class DefaultStaffPayoutRemediationClient implements StaffPayoutRemediationClien
   async preview(selection: StaffPayoutSelection, options?: StaffPayoutRemediationOptions): Promise<StaffPayoutPreview> {
     const normalized = normalizeSelection(selection);
     try {
-      return decode(StaffPayoutPreviewSchema, await transport.post(`/api/v1/staff-payables/${normalized.differenceMode && normalized.differenceMode !== 'subsidy_split' ? 'payout-difference' : 'payout'}/preview`, {
-        ...(normalized.differenceMode === 'subsidy_split' ? { confirm_subsidy_split: true } : normalized.differenceMode ? { mode: normalized.differenceMode } : {}),
-        finance_import_row_ids: normalized.financeImportRowIds,
-        obligation_identities: normalized.obligationIdentities,
-      }, authOptions(options ?? {}, { 'X-Correlation-ID': `staff-payout-preview-${crypto.randomUUID()}` })), 'PAYOUT Preview');
+      const { endpoint, body } = payoutRequest(normalized);
+      return decode(StaffPayoutPreviewSchema, await transport.post(`/api/v1/staff-payables/${endpoint}/preview`, body, authOptions(options ?? {}, { 'X-Correlation-ID': `staff-payout-preview-${crypto.randomUUID()}` })), 'PAYOUT Preview');
     } catch (error) { throw mapStaffPayoutRemediationError(error); }
   }
   async apply(preview: StaffPayoutPreview, selection: StaffPayoutSelection, reason: string, command: StaffPayoutRemediationCommand, options?: StaffPayoutRemediationOptions): Promise<StaffPayoutJobAccepted> {
@@ -95,10 +124,9 @@ class DefaultStaffPayoutRemediationClient implements StaffPayoutRemediationClien
     if (normalizedReason.length > 500) throw new StaffPayoutRemediationError('STAFF_PAYOUT_REASON_INVALID', '處理理由不得超過500字。');
     if (!preview.preview_fingerprint || !/^[0-9a-f]{64}$/.test(preview.preview_fingerprint)) throw new StaffPayoutRemediationError('STAFF_PAYOUT_PREVIEW_INVALID', 'Preview fingerprint 無效。');
     try {
-      return decode(StaffPayoutJobAcceptedSchema, await transport.post(`/api/v1/staff-payables/${normalized.differenceMode && normalized.differenceMode !== 'subsidy_split' ? 'payout-difference' : 'payout'}/apply`, {
-        ...(normalized.differenceMode === 'subsidy_split' ? { confirm_subsidy_split: true } : normalized.differenceMode ? { mode: normalized.differenceMode } : {}),
-        finance_import_row_ids: normalized.financeImportRowIds,
-        obligation_identities: normalized.obligationIdentities,
+      const { endpoint, body } = payoutRequest(normalized);
+      return decode(StaffPayoutJobAcceptedSchema, await transport.post(`/api/v1/staff-payables/${endpoint}/apply`, {
+        ...body,
         expected_staff_payables_version: preview.staff_payables_version,
         expected_bank_facts_version: preview.bank_facts_version,
         preview_fingerprint: preview.preview_fingerprint,

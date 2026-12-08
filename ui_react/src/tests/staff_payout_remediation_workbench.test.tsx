@@ -27,6 +27,33 @@ function clientFor(values: { query?: typeof initial; preview?: typeof preview; j
 describe('PAYOUT-001 remediation workbench', () => {
   afterEach(() => vi.restoreAllMocks());
 
+  it.each([
+    ['subsidy_advance', 'advance', '方案二', 30], ['subsidy_direct', 'direct', '方案三', 15],
+  ] as const)('永豐 %s 顯示 %s 與手續費，預覽後才 Apply', async (mode, scheme, label, fee) => {
+    const client = clientFor({settled});
+    client.preview = vi.fn().mockResolvedValue({
+      ...preview, candidate: {...preview.candidate, bank_total:{amount:12000-fee}, transfer_fee:{amount:fee}},
+      subsidy_confirmation: {scheme, subsidy_ntd:12000, already_confirmed:false, confirmation_only:false, reason:null,
+        refund: scheme === 'advance' ? {amount_ntd:12000,due_date:'2026-12-15'} : null},
+    });
+    render(<StaffPayoutRemediationWorkbench target={{staffId:11,obligationIdentity:initial.obligations[0].obligation_identity}}
+      sourceBank="sinopac" financeImportRowId={91} client={client} pollIntervalMs={0}/>);
+    await screen.findByText(/餘額 NT\$ 12,000/);
+    expect(screen.getByRole('option',{name:/補助方案二：足額核銷/})).toBeInTheDocument();
+    expect(screen.getByRole('option',{name:/補助方案三：足額核銷/})).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('核銷方式'),{target:{value:mode}});
+    fireEvent.click(screen.getByRole('button',{name:'預覽核銷'}));
+    expect(await screen.findByText(`內扣手續費：NT$ ${fee}`)).toBeInTheDocument();
+    expect(screen.getByText(new RegExp(`同步保存補助${label}`))).toBeInTheDocument();
+    if (scheme === 'advance') expect(screen.getByText(/將建立客戶補助退款：NT\$ 12,000.*2026-12-15/)).toBeInTheDocument();
+    else expect(screen.queryByText(/將建立客戶補助退款/)).not.toBeInTheDocument();
+    expect(client.apply).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button',{name:`確認${label}並核銷`}));
+    await waitFor(()=>expect(client.apply).toHaveBeenCalledWith(
+      expect.objectContaining({subsidy_confirmation:expect.objectContaining({scheme})}),
+      expect.objectContaining({differenceMode:mode}), '', expect.anything(), expect.anything()));
+  });
+
   it('尚無方案與分期可明選方案一，必須預覽確認才保存並核銷', async () => {
     const client = clientFor({});
     const before = { ...initial, obligations: [{...initial.obligations[0],amount_due_ntd:30000,balance_ntd:30000}] };

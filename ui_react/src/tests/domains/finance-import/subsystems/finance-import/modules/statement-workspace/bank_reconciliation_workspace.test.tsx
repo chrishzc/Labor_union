@@ -1277,7 +1277,7 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
   it('shows candidate amounts and date estimates without changing the pairing command', async () => {
     const candidate = { case_no: '115000002', purpose: 'staff_salary' as const, person_id: 12 };
     const bankRow = {
-      ...taishin, direction: 'outgoing' as const, classification_type: 'staff_salary', review_reason: 'bank_case_suffix_not_found',
+      ...taishin, direction: 'outgoing' as const, amount_ntd: 7900, classification_type: 'staff_salary', review_reason: 'bank_case_suffix_not_found',
     };
     const source = {
       ...bankRow,
@@ -1287,6 +1287,7 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
         { ...candidate, case_no: '115000004', outstanding_amount: { status: 'not_established' }, estimated_subsidy_payment_date: null, estimated_self_funded_staff_due_date: null },
         { ...candidate, case_no: '115000005', outstanding_amount: { status: 'unknown' } },
         { ...candidate, case_no: '115000006', outstanding_amount: { status: 'known', amount_ntd: 11000 } },
+        { ...candidate, case_no: '115000007', outstanding_amount: { status: 'known', amount_ntd: '9007199254740993' } },
       ],
     };
     const fresh = {
@@ -1309,14 +1310,30 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     try {
       render(<FinancePage />);
       fireEvent.click(await screen.findByRole('button', { name: `核對交易 ${source.reference}` }));
-      const selected = await screen.findByRole('radio', { name: /115000002.*待核銷金額.*8,000.*預估補助入帳 2026-10-15.*預估薪資入帳 2026-09-15/ });
-      expect(screen.getByRole('radio', { name: /A15000003.*待核銷金額[^0-9]*0.*預估補助入帳 —.*預估薪資入帳 2026-08-15/ })).toBeVisible();
-      expect(screen.getByRole('radio', { name: /115000004.*待核銷金額 尚未建帳.*預估補助入帳 —.*預估薪資入帳 —/ })).toBeVisible();
-      expect(screen.getByRole('radio', { name: /115000005.*待核銷金額 金額待確認/ })).toBeVisible();
-      expect(screen.getByRole('radio', { name: /115000006.*待核銷金額.*11,000/ })).toBeVisible();
-      expect(screen.getByRole('button', { name: '確認配對' })).toBeDisabled();
+      const group = within(await screen.findByRole('group', { name: '候選案件' }));
+      const selected = group.getByRole('radio', { name: /115000002.*付月嫂/ });
+      const closeMatch = group.getByRole('row', { name: /115000002/ });
+      expect(group.getAllByRole('row')[1]).toBe(closeMatch);
+      expect(closeMatch).toHaveTextContent(/8,000.*相差 100 元內.*2026-09-15.*2026-10-15/);
+      const zero = group.getByRole('row', { name: /A15000003/ });
+      expect(within(zero).getByRole('cell', { name: 'NT$ 0' })).toBeVisible();
+      expect(zero).toHaveTextContent('2026-08-15');
+      expect(group.getByRole('row', { name: /115000004/ })).toHaveTextContent('尚未建帳');
+      expect(group.getByRole('row', { name: /115000005/ })).toHaveTextContent('金額待確認');
+      expect(group.getByRole('row', { name: /115000006/ })).toHaveTextContent('11,000');
+      expect(group.getByRole('row', { name: /115000006/ })).not.toHaveTextContent('相差 100 元內');
+      expect(group.getByRole('row', { name: /115000007/ })).toHaveTextContent('9,007,199,254,740,993');
+      const confirm = group.getByRole('button', { name: '確認配對' });
+      expect(confirm).toBeDisabled();
+      fireEvent.click(within(zero).getByRole('radio'));
+      fireEvent.click(group.getByRole('checkbox', { name: '隱藏 NT$ 0' }));
+      expect(group.queryByRole('row', { name: /A15000003/ })).not.toBeInTheDocument();
+      expect(group.getByRole('row', { name: /115000005/ })).toBeVisible();
+      expect(confirm).toBeDisabled();
+      expect(post).not.toHaveBeenCalled();
       fireEvent.click(selected);
-      fireEvent.click(screen.getByRole('button', { name: '確認配對' }));
+      expect(group.getByText('+NT$ 100')).toBeVisible();
+      fireEvent.click(confirm);
       await screen.findByRole('button', { name: /開啟案件/ });
       expect(financeImportQueryClient.listBankTransactions).toHaveBeenCalledWith(expect.objectContaining({ row_id: source.row_id }), expect.anything());
       expect(post).toHaveBeenCalledWith(`/api/v1/finance-import/bank-transactions/${source.row_id}/pair`, candidate, expect.anything());

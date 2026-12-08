@@ -63,6 +63,17 @@ export const StaffPayoutPreviewSchema = z.strictObject({
     client_remaining_ntd: z.number().int().nonnegative(), subsidy_remaining_ntd: z.number().int().nonnegative(),
     client_due_date: z.string().nullable(), subsidy_due_date: z.string().nullable(),
   }).nullish(),
+  subsidy_confirmation: z.strictObject({
+    scheme: z.enum(['advance', 'direct']),
+    subsidy_ntd: z.number().int().nonnegative().nullable(),
+    confirmation_only: z.boolean(),
+    already_confirmed: z.boolean(),
+    refund: z.strictObject({
+      amount_ntd: z.number().int().positive(),
+      due_date: z.string(),
+    }).nullable(),
+    reason: z.string().nullable(),
+  }).nullish(),
 });
 
 export const StaffPayoutJobAcceptedSchema = z.strictObject({

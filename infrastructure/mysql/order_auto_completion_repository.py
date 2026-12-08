@@ -178,6 +178,13 @@ class MySqlOrderAutoCompletionRepository:
         from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
         with self._connection.cursor() as cursor:
             if _is_accounting_intervened(cursor, request.case_no):
+                # The refund writer checks its own freeze and formal cash evidence.
+                # The existing accounts must not be rebuilt to establish this payable.
+                synchronize_terminal_subsidy_return(
+                    cursor, request.case_no, actor=request.actor, key=request.idempotency_key,
+                    correlation_id=request.correlation_id, source_family="service-completion",
+                    source_id=lifecycle_event_id,
+                )
                 return
             payroll = PayrollRebuildWorkflow(MySqlPayrollRebuildRepository(self._connection), None)
             try:

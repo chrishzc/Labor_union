@@ -110,9 +110,8 @@ def test_payable_projection_persists_balance_and_status(obligation, net_paid, ba
     (date(2026, 11, 8), 'USD', 'bank_currency_not_twd'),
 ])
 def test_staff_payout_source_reason_is_specific_for_preview_and_fresh_apply(lock, occurred_on, currency, code):
-    from types import SimpleNamespace
     repository = MySqlStaffPayoutRepository(object())
-    selection = SimpleNamespace(event_type=StaffPayoutEventType.PAYOUT)
+    selection = StaffPayoutSelection(StaffPayoutEventType.PAYOUT, ('33',), ('obligation:1',))
     with pytest.raises(ValueError, match=code):
         repository._assemble_facts(object(), selection, 7, 0,
             ({'transaction_date': occurred_on, 'currency': currency},), (), lock)
@@ -182,7 +181,6 @@ def test_funding_projection_uses_settlement_links_by_bank_including_fee_and_reop
 def test_owner_load_checks_taishin_memo_case_and_month_and_limits_each_bank_installment(
     monkeypatch, bank, occurred_on, memo, subsidy_due, expected, error,
 ):
-    from types import SimpleNamespace
     from domains.finance_import.statement_archive import ArrangementEvent, CaseArrangement
     from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
     from subsystems.staff_payables.case_accounting_query import StaffFundingPortion
@@ -214,7 +212,7 @@ def test_owner_load_checks_taishin_memo_case_and_month_and_limits_each_bank_inst
 
     monkeypatch.setattr(MySqlAccountingWorkspaceState, 'arrangement', read_arrangement)
     monkeypatch.setattr(cursor, 'fetchone', lambda: None, raising=False)
-    selection = SimpleNamespace(event_type=StaffPayoutEventType.PAYOUT, difference_mode=None, obligation_identities=('obligation:1',))
+    selection = StaffPayoutSelection(StaffPayoutEventType.PAYOUT, ('33',), ('obligation:1',))
     monkeypatch.setattr(evidence, 'manual_source_matches', lambda *_args, **_kwargs: False)
     monkeypatch.setattr(module, '_load_bank_accounts', lambda *_: ())
     monkeypatch.setattr(module, '_load_obligation_events', lambda *_: ())
@@ -476,7 +474,6 @@ def test_bank_facts_version_is_safe_across_the_json_javascript_boundary() -> Non
 
 def test_sinopac_full_payout_succeeds_without_installments_even_when_requires_funding_split(monkeypatch):
     from datetime import date
-    from types import SimpleNamespace
     import infrastructure.mysql.staff_payout_repository as module
     import infrastructure.mysql.manual_supplement_evidence as evidence
     from domains.staff_payables.reconciliation import StaffPayableFacts
@@ -496,7 +493,7 @@ def test_sinopac_full_payout_succeeds_without_installments_even_when_requires_fu
     monkeypatch.setattr(module, '_bank_facts_version', lambda *_: 1)
     monkeypatch.setattr(module, '_funding_settlements', lambda *_args, **_kwargs: ({'client': 0, 'subsidy': 0}, False))
 
-    selection = SimpleNamespace(event_type=StaffPayoutEventType.PAYOUT, difference_mode=None, obligation_identities=('obligation:60k',))
+    selection = StaffPayoutSelection(StaffPayoutEventType.PAYOUT, ('33',), ('obligation:60k',))
     obligation = {'obligation_identity': 'obligation:60k', 'case_no': 'CASE-60K', 'has_installments': False, 'requires_funding_split': True, 'funding_not_held': 1}
 
     # 足額 60,000（或含 15 元手續費 59,985）永豐出款可正常核銷

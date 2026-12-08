@@ -577,9 +577,11 @@ def test_staff_availability_does_not_require_historical_evidence_for_normal_orde
 
 @pytest.mark.parametrize("scheme,subsidy,identity,floor,expected_due", [
     ("unknown", None, "一般市民", 0, date(2026, 12, 15)),
-    ("unknown", 5000, "補助市民", 100, date(2027, 1, 15)),
+    ("unknown", 5000, "補助市民", 0, date(2027, 1, 15)),
+    ("unknown", 5000, "補助市民", 100, date(2026, 12, 15)),
     ("waiting", 5000, "原民", 0, date(2027, 1, 15)),
-    ("waiting", 5000, "原住民", 100, date(2027, 1, 15)),
+    ("waiting", 5000, "原住民", 0, date(2027, 1, 15)),
+    ("waiting", 5000, "原住民", 100, date(2026, 12, 15)),
 ])
 def test_unknown_payment_source_establishes_payable_with_baseline_date_and_no_installments(
     monkeypatch, scheme, subsidy, identity, floor, expected_due,
@@ -805,7 +807,10 @@ _ATTRIBUTED_PERSON_MISSING_PAYABLE = {"assignment_id": 18, "staff_id": 4, "oblig
     (None, (_ATTRIBUTED_PAYABLE,), "already_synced"),
 ])
 def test_attribution_requires_current_formal_payables(pending_count, payables, expected_reason):
-    connection = ReadOnlyConnection(_ORDER, {"event_id": 41, "pending_count": pending_count}, payables)
+    attribution = {"event_id": 41, "pending_count": pending_count, "result_snapshot": {
+        "service_attribution_evidence": "Former assignment split",
+    }}
+    connection = ReadOnlyConnection(_ORDER, attribution, payables)
 
     result = synchronize_historical_payroll(connection, "CASE-1")
 

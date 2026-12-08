@@ -10,7 +10,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from enum import Enum
 import uuid
-from typing import Annotated
+from typing import Annotated, NoReturn
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, status
 from pymysql.err import OperationalError
@@ -157,9 +157,13 @@ def apply_payout(
     principal: AdminPrincipal = Depends(require_system_admin),
     job_application: DurableJobCommandApplication = Depends(get_durable_job_application),
 ):
+    try:
+        selection = _payout_selection(body)
+    except ValueError as error:
+        _raise_value_error(error, CorrelationId(correlation_id))
     return _apply_response(
         lambda: _apply_request(
-            _payout_selection(body),
+            selection,
             body,
             idempotency_key,
             correlation_id,
@@ -638,6 +642,7 @@ def _staff_payout_payload(request):
             "reopen_fact_identity": selection.reopen_fact_identity,
             "difference_mode": None if selection.difference_mode is None else selection.difference_mode.value,
             **({'confirm_subsidy_split': True} if selection.confirm_subsidy_split else {}),
+            **({'confirm_subsidy_scheme': selection.confirm_subsidy_scheme} if selection.confirm_subsidy_scheme else {}),
         },
     }
 
@@ -648,6 +653,7 @@ def _payout_selection(body) -> StaffPayoutSelection:
         _canonical_integer_identities(body.finance_import_row_ids),
         _canonical_text_identities(body.obligation_identities),
         confirm_subsidy_split=body.confirm_subsidy_split,
+        confirm_subsidy_scheme=body.confirm_subsidy_scheme,
     )
 
 
@@ -776,6 +782,18 @@ def _preview_payload(preview, event_type) -> StaffPayoutPreviewView:
         'client_due_date': next((p.due_date for p in split.installments if p.funding_kind == 'client'), None),
         'subsidy_due_date': next((p.due_date for p in split.installments if p.funding_kind == 'subsidy'), None),
     }
+    confirmation = getattr(preview, 'subsidy_confirmation', None)
+    confirmation_view = None if confirmation is None else {
+        'scheme': confirmation.scheme,
+        'subsidy_ntd': confirmation.subsidy_ntd,
+        'confirmation_only': confirmation.confirmation_only,
+        'already_confirmed': confirmation.already_confirmed,
+        'refund': None if confirmation.refund_plan is None else {
+            'amount_ntd': confirmation.refund_plan.amount.amount,
+            'due_date': confirmation.refund_plan.due_date,
+        },
+        'reason': confirmation.reason,
+    }
     return StaffPayoutPreviewView.model_validate(
         {
             "event_type": event_type.value,
@@ -784,6 +802,7 @@ def _preview_payload(preview, event_type) -> StaffPayoutPreviewView:
             "candidate": _materialize(preview.candidate),
             "preview_fingerprint": preview.fingerprint.value,
             'subsidy_split': split_view,
+            'subsidy_confirmation': confirmation_view,
         }
     )
 
@@ -900,12 +919,17 @@ def _raise_mysql_error(error, correlation_id):
     raise _http_error(status_code, typed, headers=headers) from error
 
 
-def _raise_value_error(error, correlation_id):
+def _raise_value_error(error, correlation_id) -> NoReturn:
     code = str(error) or "invalid_staff_payout_intent"
+    message = (
+        "請選擇一筆永豐出款與一筆月嫂應付，且只能同時確認一種補助方案。"
+        if code == "staff_payout_subsidy_scheme_selection_invalid"
+        else "月嫂付款核銷請求未通過驗證。"
+    )
     typed = TypedError(
         ErrorCategory.VALIDATION,
         code,
-        "月嫂付款核銷請求未通過驗證。",
+        message,
         correlation_id,
     )
     raise _http_error(422, typed) from error

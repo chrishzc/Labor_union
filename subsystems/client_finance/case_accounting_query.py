@@ -15,10 +15,14 @@ class ClientCaseFunding:
     subsidy_limit: Decimal
     total_ntd: int
     has_subsidy_return: bool = False
+    floor_fee_ntd: int | None = None
 
     @property
     def full_subsidy(self) -> bool:
-        return is_full_subsidy_case(self.identity_status, self.service_hours, self.subsidy_limit) is True
+        return is_full_subsidy_case(
+            self.identity_status, self.service_hours, self.subsidy_limit,
+            floor_fee=self.floor_fee_ntd,
+        ) is True
 
 
 @dataclass(frozen=True)
