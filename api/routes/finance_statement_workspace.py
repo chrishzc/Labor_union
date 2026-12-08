@@ -120,8 +120,9 @@ def _case_view(case):
 class HistoricalAccountingBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirmed_unverifiable: StrictBool
-    reason: str = Field(min_length=1, max_length=500)
+    reason: str = Field(default="", max_length=500)
     source_versions: dict[str, str]
+    allow_existing_bank_evidence: StrictBool = False
 
 
 @router.get("/accounting/case-list", response_model=BaseResponse[FinanceCaseListPageView])
@@ -312,8 +313,11 @@ def mark_historical_accounting(case_no: str, body: HistoricalAccountingBody,
     try:
         if body.confirmed_unverifiable is not True:
             raise ValueError("historical_accounting_confirmation_required")
-        marker = application.mark_historical(case_no, body.reason, body.source_versions, idempotency_key, _actor(principal))
-        return BaseResponse(data=marker, message="案件帳務已人工核銷；原始金額保留")
+        marker = application.mark_historical(
+            case_no, body.reason, body.source_versions, idempotency_key, _actor(principal),
+            allow_existing_bank_evidence=body.allow_existing_bank_evidence,
+        )
+        return BaseResponse(data=marker, message="案件已標記歷史結案；原始交易與銀行紀錄保留")
     except (LookupError, ValueError, MySQLError) as error:
         raise _error(error) from None
 
