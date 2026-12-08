@@ -1903,3 +1903,49 @@ def test_staff_liffs_have_no_residual_old_service_start_or_leave_spec() -> None:
     assert "回報服務開始安排" not in schedule_content
     assert "leaveSection" not in schedule_content
     assert "reloadLeaveCases" not in schedule_content
+
+
+def test_non_group_faq_v1_postback_falls_through_to_service_help() -> None:
+    from subsystems.line.webhook_identity_handlers import LineWebhookIdentityHandlers
+
+    fixed_now = datetime(2026, 6, 5, 2, 0, tzinfo=timezone.utc)
+    helper = _make_app(now=fixed_now)
+    uow = _FakeGroupHelperUoW(is_started=False)
+
+    user_faq_inbox = _make_inbox(
+        "evt-user-faq",
+        {"type": "postback", "postback": {"data": "faq:v1:question:qa-ingredients"}},
+        source_type=LineSourceType.USER,
+        group_id="U-user-1",
+        user_id="U-user-1",
+    )
+    assert helper.handle_postback(user_faq_inbox, uow) is False
+
+    user_group_only_inbox = _make_inbox(
+        "evt-user-group-only",
+        {"type": "postback", "postback": {"data": "group-helper:menu"}},
+        source_type=LineSourceType.USER,
+        group_id="U-user-1",
+        user_id="U-user-1",
+    )
+    assert helper.handle_postback(user_group_only_inbox, uow) is True
+
+    forwarded: list[tuple[str, str]] = []
+
+    class _StubServiceHelp:
+        def handle_postback(self, inbox: Any, unit_of_work: Any, line_user_id: Any, postback_data: str) -> bool:
+            forwarded.append((line_user_id.value, postback_data))
+            return True
+
+    handlers = LineWebhookIdentityHandlers(
+        lambda: fixed_now,
+        lambda flow_id, purpose: f"https://example.test/{purpose}?flow_id={flow_id}",
+        group_helper_application=helper,
+        service_help_application=_StubServiceHelp(),
+    )
+    handlers.handle_postback(user_faq_inbox, uow)
+    assert handlers.handle_reply_postback(user_faq_inbox, uow) is True
+    assert forwarded == [
+        ("U-user-1", "faq:v1:question:qa-ingredients"),
+        ("U-user-1", "faq:v1:question:qa-ingredients"),
+    ]

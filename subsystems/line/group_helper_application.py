@@ -422,7 +422,7 @@ class LineGroupHelperApplication:
             return False
         event = inbox.event
         if getattr(event.source, "source_type", None) is not LineSourceType.GROUP:
-            return True
+            return not data.startswith("faq:v1:")
         group_id = _extract_group_id(event.source)
         user_id_obj = getattr(event.source, "user_id", None)
         user_id = getattr(user_id_obj, "value", None)
