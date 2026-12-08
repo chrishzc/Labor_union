@@ -64,6 +64,15 @@ function AdvanceRefundPending({caseNo, version}: {caseNo: string; version: numbe
  return <p role="status">已確認先墊後退，正式補助退款尚未建立。{reason}</p>;
 }
 
+function orderStatusBadgeClass(status: string): string {
+  if (status === '服務中' || status === '歷史訂單－服務中') return 'finance-order-status-badge is-in-service';
+  if (status === '訂單完成' || status === '歷史訂單－服務完成' || status === '歷史訂單－帳務完成') {
+    return 'finance-order-status-badge is-completed';
+  }
+  if (status === '訂單取消') return 'finance-order-status-badge is-cancelled';
+  return 'finance-order-status-badge is-unserved';
+}
+
 const TAIWAN_BANKS: Record<string, string> = {
   '004': '臺灣銀行', '005': '土地銀行', '006': '合作金庫', '007': '第一銀行', '008': '華南銀行', '009': '彰化銀行',
   '011': '上海商銀', '012': '台北富邦', '013': '國泰世華', '016': '高雄銀行', '017': '兆豐銀行', '050': '臺灣企銀',
@@ -860,8 +869,12 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
         });
 
  return <section ref={section} className="case-accounting finance-compact-case" aria-label="案件帳務內容">
+ {data&&<header className="finance-case-status-header" aria-label="案件狀態與客戶摘要">
+   {!embedded?<h2>{data.case_no} · {data.client_name}</h2>:<span className="finance-client-name-chip">{data.client_name}</span>}
+   {orderStatus&&<span className={orderStatusBadgeClass(orderStatus)}>{orderStatus}</span>}
+ </header>}
  {bankReconciliation&&!showFullCase&&<BankTransactionFacts row={freshBankRow??bankReconciliation.row} />}
- {!embedded&&data&&<h2>{data.case_no} · {data.client_name}</h2>}{state.error&&<p role="alert">{state.error}</p>}{state.loading&&<p role="status">正在讀取案件資料…</p>}{state.error&&<button type="button" className="finance-btn-secondary finance-case-retry" onClick={()=>setRevision(v=>v+1)}>重新讀取案件</button>}
+ {state.error&&<p role="alert">{state.error}</p>}{state.loading&&<p role="status">正在讀取案件資料…</p>}{state.error&&<button type="button" className="finance-btn-secondary finance-case-retry" onClick={()=>setRevision(v=>v+1)}>重新讀取案件</button>}
  {data&&!isSubsidyRefundReview&&<div className="finance-case-action-bar" aria-label="案件主要操作">
    <button type="button" className="finance-btn-primary" aria-expanded={editingOpen} disabled={accountingBusy} onClick={()=>editingOpen?requestLeave(()=>setEditingOpen(false)):setEditingOpen(true)}>調整服務與計價參數</button>
    {(!bankReconciliation||showFullCase)&&data.subsidy_plan&&<button type="button" className="finance-btn-secondary" onClick={()=>open('plan')}>設定補助方案</button>}
@@ -935,7 +948,22 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
    staffAmountNtd={isEstablishedUnserved?staffPayableTotal:data.staff_receivable_ntd}
    caseTotalNtd={caseTotal}
  />
- <dl className="finance-compact-facts" aria-label="案件精簡摘要"><div><dt>相關月嫂</dt><dd>{staff||state.order?.staff_name||'待確認'}</dd></div><div><dt>實際開始</dt><dd>{state.order?.actual_start_date??'待確認'}</dd></div><div><dt>實際結束</dt><dd>{state.order?.actual_end_date??'待確認'}</dd></div></dl>
+ <dl className="finance-compact-facts" aria-label="案件精簡摘要">
+   <div><dt>客戶姓名</dt><dd>{data.client_name||'待確認'}</dd></div>
+   <div><dt>相關月嫂</dt><dd>{staff||state.order?.staff_name||'待確認'}</dd></div>
+   <div><dt>實際開始</dt><dd>{state.order?.actual_start_date??'待確認'}</dd></div>
+   <div><dt>實際結束</dt><dd>{state.order?.actual_end_date??'待確認'}</dd></div>
+   <div><dt>聯絡電話</dt><dd>{contactPhone||'未留存'}</dd></div>
+   <div>
+     <dt>專屬虛擬帳號</dt>
+     <dd>{virtualAccount ? (
+       <span className="finance-account-mono-group">
+         <strong className="finance-mono-text">{virtualAccount}</strong>
+         <button type="button" className="finance-copy-chip" onClick={()=>copyVirtual(virtualAccount)} aria-label="複製專屬虛擬帳號">{copied?'已複製':'複製'}</button>
+       </span>
+     ) : '無'}</dd>
+   </div>
+ </dl>
  <details className="finance-reconciliation-card" aria-label="銀行對帳與帳戶資訊">
    <summary>銀行對帳與退款帳戶資訊{(!virtualAccount||refundAccountStatus!=='complete')&&<span className="finance-tag-warn">帳戶資料未齊</span>}{contactPhone&&<span className="finance-reconciliation-phone">聯絡電話：{contactPhone}</span>}</summary>
    <dl className="finance-reconciliation-grid">

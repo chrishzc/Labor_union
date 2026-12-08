@@ -460,3 +460,94 @@
 @media (prefers-reduced-motion: reduce) {
   .finance-compact-case :is(.finance-case-action-bar, .finance-case-edit-tools, .finance-case-subview, .finance-advanced-reconciliation-card) button { transition: none; }
 }
+
+/* 案件帳務與核對交易：訂單狀態色塊、客戶姓名與放大銀行原始交易事實 */
+.finance-case-status-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.finance-case-status-header h2 {
+  margin: 0;
+}
+.finance-client-name-chip {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: #5c493e;
+  background: #f6ede6;
+  padding: 3px 10px;
+  border-radius: 6px;
+}
+.finance-order-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 0.84rem;
+  font-weight: 700;
+  border: 1px solid transparent;
+}
+.finance-order-status-badge::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.finance-order-status-badge.is-in-service {
+  background: #e8f2ff;
+  color: #1558b0;
+  border-color: #c2dcff;
+}
+.finance-order-status-badge.is-completed {
+  background: #e6f6ec;
+  color: #166c3c;
+  border-color: #bde6cc;
+}
+.finance-order-status-badge.is-cancelled {
+  background: #fdecec;
+  color: #b42318;
+  border-color: #f8c6c6;
+}
+.finance-order-status-badge.is-unserved {
+  background: #fff4e5;
+  color: #a15206;
+  border-color: #f6d5a8;
+}
+
+.bank-fact-card--prominent .bank-fact-headline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 1.5rem;
+  line-height: 1.3;
+  margin: 6px 0 8px;
+}
+.bank-fact-card--prominent .bank-fact-amount {
+  color: #b54714;
+}
+.bank-fact-card--prominent .bank-fact-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  font-size: 1.02rem;
+  font-weight: 600;
+  color: #2a1d16;
+  margin: 0 0 10px;
+}
+.bank-fact-card--prominent .bank-fact-memo {
+  font-size: 1.06rem;
+  font-weight: 600;
+  color: #3a2214;
+  background: #fff3e6;
+  border: 1px solid #f0cfb3;
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin: 0 0 12px;
+}

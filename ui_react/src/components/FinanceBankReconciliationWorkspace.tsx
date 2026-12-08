@@ -45,18 +45,26 @@ const bankShortNameMap: Record<string, string> = {
 
 export function BankTransactionFacts({ row }: { row: FinanceBankTransaction }) {
   const memo = row.bank_memo ?? row.pairing_memo;
-  return <section className="bank-fact-card" aria-label="銀行原始交易事實">
+  return <section className="bank-fact-card bank-fact-card--prominent" aria-label="銀行原始交易事實">
     <span className="eyebrow">銀行原始交易事實</span>
-    <h3>{bankNameMap[row.bank]} · {directionLabel(row.direction)} {financeMoney(row.amount_ntd)}</h3>
-    <p>{row.transaction_date ?? '日期待確認'} · 識別：{row.reference}</p>
-    {row.counterparty_name && <p>交易對象 {row.counterparty_name}</p>}
-    {memo && <p>{memo}</p>}
+    <h3 className="bank-fact-headline">
+      <span>{bankNameMap[row.bank]} · {directionLabel(row.direction)}</span>
+      <span className="bank-fact-amount">{financeMoney(row.amount_ntd)}</span>
+    </h3>
+    <p className="bank-fact-meta">
+      <span>交易日期：{row.transaction_date ?? '日期待確認'}</span>
+      {row.counterparty_name && <span>交易對象：{row.counterparty_name}</span>}
+      <span>識別：{row.reference}</span>
+    </p>
+    {memo && <p className="bank-fact-memo">{memo}</p>}
     <div className="bank-fact-grid">
       <div><span>款項用途</span><strong>{bankPurposeLabel(row)}</strong></div>
-      <div><span>處理狀態</span>{row.status === 'posted'
-        ? <span className="bank-chip-green">已核銷 · 唯讀查閱</span>
-        : <span className="bank-chip-amber">{row.disposition === 'blocked' ? '銷帳受阻' : '待核對'}</span>}
-      </div>
+      {row.status === 'posted' && (
+        <div><span>處理狀態</span><span className="bank-chip-green">已核銷 · 唯讀查閱</span></div>
+      )}
+      {row.status !== 'posted' && row.disposition === 'blocked' && (
+        <div><span>處理狀態</span><span className="bank-chip-amber">銷帳受阻</span></div>
+      )}
     </div>
   </section>;
 }
