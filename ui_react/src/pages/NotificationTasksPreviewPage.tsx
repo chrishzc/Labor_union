@@ -80,7 +80,7 @@ function sourceAccessLost(error: unknown): boolean {
 async function readSourcePages({
   readPage, depth, isCurrent,
 }: {
-  readPage: (cursor?: number) => Promise<NotificationPage>;
+  readPage: (cursor?: NonNullable<NotificationPage['next_cursor']>) => Promise<NotificationPage>;
   depth: number;
   isCurrent: () => boolean;
 }): Promise<{page: NotificationPage; depth: number} | null> {
