@@ -2732,6 +2732,223 @@ def test_historical_accounting_saves_initial_partial_service_facts_without_inven
         connection.close()
 
 
+def _seed_single_historical_accounting_correction(case_no: str, *, original_hours_per_day: int) -> tuple[int, int]:
+    person = seed_historical_accounting_case(case_no, '一般市民', 96, None, with_staff=True)
+    assert person is not None
+    staff_id, assignment_id = map(int, person)
+    with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+        _seed_historical_total_original_rate(cursor, case_no)
+        cursor.execute(
+            "UPDATE orders SET actual_start_date='2026-10-01',service_hours_per_day=%s,"
+            "service_end_time=%s WHERE case_no=%s",
+            (original_hours_per_day, f'{9 + original_hours_per_day:02}:00:00', case_no),
+        )
+        cursor.execute('INSERT INTO staff_payable_accounts(staff_id) VALUES(%s)', (staff_id,))
+        cursor.execute(
+            "INSERT INTO case_architecture_bootstrap_events(case_no,order_version,client_payment_terms_event_id,"
+            "client_policy_version,client_hourly_rate_ntd,payroll_policy_version,payroll_policy_kind,"
+            "payroll_hourly_rate_ntd,source_identity_status,candidate_fingerprint,idempotency_key,actor,reason,"
+            "correlation_id) SELECT case_no,0,current_event_id,policy_version,client_hourly_rate_ntd,"
+            "'approved-rates-v1','citizen',300,'一般市民',%s,%s,'test','fixture',%s "
+            "FROM client_payment_terms WHERE case_no=%s",
+            ('a' * 64, f'{case_no}-bootstrap', f'{case_no}-bootstrap-correlation', case_no),
+        )
+        cursor.execute(
+            "INSERT INTO case_payroll_rate_policy_snapshots(case_no,policy_version,policy_kind,"
+            "hourly_rate_ntd,source_identity_status,source_event_id) "
+            "VALUES(%s,'approved-rates-v1','citizen',300,'一般市民',%s)",
+            (case_no, cursor.lastrowid),
+        )
+        cursor.execute(
+            "INSERT INTO assignment_payroll_rate_snapshots(assignment_id,policy_version,policy_kind,"
+            "hourly_rate_ntd,source_identity_status) VALUES(%s,'approved-rates-v1','citizen',300,'一般市民')",
+            (assignment_id,),
+        )
+        connection.commit()
+    return staff_id, assignment_id
+
+
+def _mark_single_historical_closed(cursor, case_no: str) -> None:
+    cursor.execute(
+        "INSERT INTO finance_case_accounting_markers"
+        "(case_no,reason,actor,source_versions,operation_key,accounting_snapshot) "
+        "VALUES(%s,'Historical accounting closed','test',JSON_OBJECT(),%s,JSON_OBJECT())",
+        (case_no, f'{case_no}-closed'),
+    )
+
+
+def test_historical_accounting_single_service_facts_can_establish_first_payable_mysql(client: TestClient) -> None:
+    from subsystems.payroll.historical_baseline_obligation_sync import synchronize_historical_payroll
+
+    case_no = 'hist-service-single-' + uuid4().hex[:12]
+    staff_id, assignment_id = _seed_single_historical_accounting_correction(case_no, original_hours_per_day=8)
+    path = f'/api/v1/orders/{case_no}/historical-service-accounting/attribution'
+    body = {
+        'caregivers': [], 'evidence': 'Twelve historical days; original daily hours and end date corrected',
+        'service_facts': [{
+            'assignment_identity': f'assignment:{assignment_id}', 'staff_id': staff_id,
+            'actual_start_date': '2026-10-26', 'actual_end_date': '2026-11-06',
+            'service_start_time': '09:00:00', 'service_end_time': '13:00:00',
+            'service_hours_per_day': '4', 'service_end_day_offset': 0,
+        }],
+    }
+    preview = post(client, path + '/preview', body, case_no + ':preview')
+    receipt = post(client, path + '/apply', {
+        **body, 'preview_fingerprint': preview['preview_fingerprint'], 'reason': 'Confirmed original hours and dates',
+    }, case_no + ':apply')
+    assert receipt['accounting_pending']
+    with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT e.id,JSON_CONTAINS_PATH(e.result_snapshot,'one','$.service_attribution_evidence') AS attribution,"
+            "i.actual_service_days,i.actual_service_hours FROM historical_service_day_projections p "
+            "JOIN historical_service_day_events e ON e.id=p.current_event_id "
+            "JOIN historical_service_day_items i ON i.event_id=e.id WHERE p.case_no=%s", (case_no,),
+        )
+        persisted = cursor.fetchone()
+        assert persisted is not None
+        assert (persisted['attribution'], persisted['actual_service_days'], persisted['actual_service_hours']) == (1, 12, 48)
+        payable_sql = ('SELECT assignment_id,staff_id,amount_due_ntd,due_date FROM staff_obligations '
+                       'WHERE case_no=%s ORDER BY obligation_identity')
+        cursor.execute(payable_sql, (case_no,))
+        assert not cursor.fetchall()
+        _mark_single_historical_closed(cursor, case_no)
+        assert synchronize_historical_payroll(connection, case_no)['action'] != 'created'
+        cursor.execute(payable_sql, (case_no,))
+        assert not cursor.fetchall()
+        connection.rollback()
+        sync = synchronize_historical_payroll(connection, case_no)
+        assert sync['action'] == 'created', sync
+        connection.commit()
+        cursor.execute(payable_sql, (case_no,))
+        assert tuple(cursor.fetchall()) == ({
+            'assignment_id': assignment_id, 'staff_id': staff_id, 'amount_due_ntd': 14400,
+            'due_date': date(2026, 12, 15),
+        },)
+        replay = synchronize_historical_payroll(connection, case_no)
+        assert replay['action'] != 'created', replay
+        cursor.execute(payable_sql, (case_no,))
+        assert len(cursor.fetchall()) == 1
+        connection.rollback()
+
+
+@pytest.mark.parametrize('closed', [False, True], ids=['first-payable', 'root-closed'])
+def test_historical_accounting_single_calendar_creates_schedule_and_payable_mysql(
+    client: TestClient, closed: bool,
+) -> None:
+    case_no = 'hist-calendar-single-' + uuid4().hex[:12]
+    staff_id, _ = _seed_single_historical_accounting_correction(case_no, original_hours_per_day=4)
+    path = f'/api/v1/orders/{case_no}/historical-service-accounting/attribution'
+    dates = [date(2026, 10, 1) + timedelta(days=offset) for offset in range(12)]
+    selections = [{'staff_id': staff_id, 'service_dates': [day.isoformat() for day in dates]}]
+    body = {
+        'caregivers': [{'staff_id': staff_id, 'actual_service_days': 12}],
+        'service_dates_by_staff': selections, 'evidence': 'Confirmed all twelve actual service dates',
+    }
+    if closed:
+        with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+            _mark_single_historical_closed(cursor, case_no)
+            connection.commit()
+        rejected = client.post(path + '/preview', json=body)
+        assert rejected.status_code == 422, rejected.text
+        assert rejected.json()['detail']['error']['code'] == 'historical_accounting_already_marked'
+        with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+            cursor.execute('SELECT staff_id FROM staff_obligations WHERE case_no=%s', (case_no,))
+            assert not cursor.fetchall()
+        return
+    preview = post(client, path + '/preview', body, case_no + ':preview')
+    assert preview['official_service_dates'] == selections
+    assert not preview['accounting_pending'], preview
+    apply = {**body, 'preview_fingerprint': preview['preview_fingerprint'], 'reason': 'Save confirmed historical schedule'}
+    receipt = post(client, path + '/apply', apply, case_no + ':apply')
+    assert receipt['staff_obligation_amount_ntd'] == 14400
+    assert post(client, path + '/apply', apply, case_no + ':apply')['replayed'] is True
+    with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+        cursor.execute(
+            'SELECT s.staff_id,s.work_date FROM staff_schedule s JOIN scheduling_aggregates a '
+            'ON a.case_no=s.case_no AND a.effective_generation_id=s.generation_id '
+            'WHERE s.case_no=%s AND s.is_work_day=1 AND s.effective_marker=1 ORDER BY s.work_date', (case_no,),
+        )
+        assert [(item['staff_id'], item['work_date']) for item in cursor.fetchall()] == [(staff_id, day) for day in dates]
+        cursor.execute('SELECT staff_id,amount_due_ntd FROM staff_obligations WHERE case_no=%s', (case_no,))
+        assert tuple(cursor.fetchall()) == ({'staff_id': staff_id, 'amount_due_ntd': 14400},)
+
+
+def test_historical_accounting_multi_calendar_preserves_payout_without_bank_evidence_mysql(client: TestClient) -> None:
+    from domains.staff_payables.historical_payout import (
+        HistoricalStaffConfirmationKind, HistoricalStaffPayoutIntent, HistoricalStaffSourceAvailability,
+    )
+    from infrastructure.mysql.historical_staff_payout_repository import (
+        HistoricalStaffPayoutMySqlUnitOfWork, MySqlHistoricalStaffPayoutRepository,
+    )
+    from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+    from subsystems.payroll.historical_baseline_obligation_sync import synchronize_historical_payroll
+    from subsystems.staff_payables.historical_payment_settlement import (
+        ApplyHistoricalStaffPayout, HistoricalStaffPayoutWorkflow,
+    )
+
+    case_no = 'hist-calendar-payout-' + uuid4().hex[:12]
+    people = seed_historical_completed_pricing_people(case_no)
+    staff_id, assignment_id = people[0]
+    original = f'{case_no}:original:{assignment_id}'
+    with mysql_adapter.get_connection() as connection:
+        repository = MySqlHistoricalStaffPayoutRepository(connection)
+        workflow = HistoricalStaffPayoutWorkflow(repository, lambda: HistoricalStaffPayoutMySqlUnitOfWork(connection))
+        intent = HistoricalStaffPayoutIntent(
+            case_no, staff_id, HistoricalStaffConfirmationKind.PAID, (original,), date(2026, 11, 15), None,
+            HistoricalStaffSourceAvailability.UNRECOVERABLE, case_no + ':historical-evidence',
+        )
+        candidate = workflow.preview(intent).candidate
+        assert candidate.can_apply and candidate.adoption_receipt_id is not None
+        key = case_no + ':historical-payout'
+        workflow.apply(ApplyHistoricalStaffPayout(
+            intent, ExpectedVersion(candidate.staff_payables_version), candidate.adoption_receipt_id,
+            candidate.fingerprint, IdempotencyKey(key), ActorContext('synthetic'),
+            'Historical payout confirmed without a recoverable bank entry', CorrelationId(key),
+        ))
+
+    def payment_snapshot() -> tuple[tuple[object, ...], ...]:
+        with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+            results: list[tuple[object, ...]] = []
+            for sql in (
+                'SELECT * FROM staff_obligations WHERE case_no=%s ORDER BY obligation_identity',
+                'SELECT * FROM staff_obligation_events WHERE case_no=%s ORDER BY id',
+                'SELECT * FROM historical_staff_payout_events WHERE case_no=%s ORDER BY id',
+                'SELECT * FROM historical_staff_payout_projections WHERE case_no=%s ORDER BY obligation_identity',
+                'SELECT l.* FROM staff_payout_obligation_links l JOIN staff_obligations o '
+                'ON o.obligation_identity=l.obligation_identity WHERE o.case_no=%s ORDER BY l.id',
+            ):
+                cursor.execute(sql, (case_no,))
+                results.append(tuple(cursor.fetchall()))
+        return tuple(results)
+
+    before = payment_snapshot()
+    assert len(before[0]) == 2 and len(before[2]) == len(before[3]) == 1 and not before[4]
+    path = f'/api/v1/orders/{case_no}/historical-service-accounting/attribution'
+    body = {
+        'caregivers': [{'staff_id': staff, 'actual_service_days': 5} for staff, _ in people],
+        'service_dates_by_staff': [
+            {'staff_id': staff, 'service_dates': [
+                (date(2026, 10, 1) + timedelta(days=index * 5 + offset)).isoformat() for offset in range(5)
+            ]}
+            for index, (staff, _) in enumerate(people)
+        ],
+        'evidence': 'Confirmed dates; legacy payout lacks its bank evidence',
+    }
+    blocker = 'historical_attribution_actual_payout_evidence_missing'
+    preview = post(client, path + '/preview', body, case_no + ':preview')
+    assert blocker in preview['accounting_pending']
+    assert payment_snapshot() == before
+    receipt = post(client, path + '/apply', {
+        **body, 'preview_fingerprint': preview['preview_fingerprint'], 'reason': 'Keep the original payout pending evidence',
+    }, case_no + ':apply')
+    assert blocker in receipt['accounting_pending']
+    with mysql_adapter.get_connection() as connection:
+        sync = synchronize_historical_payroll(connection, case_no)
+        assert sync['action'] == 'skipped' and sync['reason'] == 'historical_payroll_attribution_pending', sync
+        connection.commit()
+    assert payment_snapshot() == before
+
+
 def test_historical_accounting_completed_pricing_settled_subsidy_is_pending_without_blocking_payroll(client):
     case_no = 'hist-subsidy-' + uuid4().hex[:12]
     seed_historical_completed_pricing_people(case_no)

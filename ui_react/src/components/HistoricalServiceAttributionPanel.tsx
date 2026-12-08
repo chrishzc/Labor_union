@@ -83,7 +83,9 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
     : correctServiceFacts ? (serviceRows.some(item => item.enabled) ? '' : '請選擇要更正的月嫂服務資料。')
     : mode === 'dates' && !schedulePeriod ? '缺少可核對的服務期間或時段，尚不能選取正式日期。請先核對來源，或使用其他更正方式。'
     : duplicateOfficialDates ? '原正式班表有重複服務日期，請先核對來源，不能直接覆蓋。'
-    : rows.length < 2 ? '請新增至少一位月嫂，再分配各人的實際服務日期；此入口需至少兩位月嫂。'
+    : rows.length === 0 ? '請先選擇月嫂。'
+    : rows.length < 2 && (!useCalendar || !completed) ? (allowDaysOnly
+      ? '請新增至少一位月嫂，再填寫各自的服務天數。' : '請新增至少一位月嫂，再分配各人的實際服務日期。')
     : useCalendar && dates.some(date => date < schedulePeriod.start_date || date > schedulePeriod.end_date) ? '所選日期超出可核對的服務期間，請先核對原正式日期。'
     : useCalendar && dates.length !== totalServiceDays ? `已分配 ${dates.length}／全案 ${totalServiceDays} 天，${dates.length < totalServiceDays ? `尚差 ${totalServiceDays - dates.length} 天` : `多選 ${dates.length - totalServiceDays} 天`}。請依服務紀錄核對。`
     : useCalendar && rows.some(row => !dates.some(date => allocation[date] === row.staff_id)) ? '每位月嫂至少需選取一個實際服務日。'

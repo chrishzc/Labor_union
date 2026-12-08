@@ -6,16 +6,21 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal, InvalidOperation
+import json
 from typing import Any, cast
 
+from domains.client_finance.subsidy_coverage import HistoricalAggregateVolume
+from domains.orders.historical_service_accounting import HistoricalAssignmentServiceFact
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.payroll.calculation import AssignmentRateSnapshot, PayrollPolicyKind, PayrollTerms
 from domains.payroll.historical_calculation import (
     HistoricalAssignmentServiceFacts,
+    HistoricalCasePayrollCandidate,
     allocate_historical_floor_fee,
     build_historical_case_payroll_candidate,
 )
 from domains.payroll.installments import PayrollInstallment, confirmed_subsidy_installments
+from domains.payroll.tiered_rates import price_volume
 from infrastructure.mysql.payroll_rebuild_repository import (
     MySqlPayrollRebuildRepository,
     _amount_index,
@@ -25,6 +30,7 @@ from infrastructure.mysql.payroll_rebuild_repository import (
     lock_service_pay_owners,
 )
 from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_amount
+from shared_kernel.fingerprints import fingerprint_payload
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from shared_kernel.money import MoneyNTD
 from shared_kernel.validation import require_positive_half_hour
@@ -179,15 +185,25 @@ def synchronize_historical_payroll(
             return _skipped("historical_service_not_completed")
         lock = " FOR UPDATE" if _backfill_scope is not None else ""
         cursor.execute(
-            "SELECT e.id AS event_id, JSON_LENGTH(e.result_snapshot, '$.accounting_pending') AS pending_count "
+            "SELECT e.id AS event_id,e.result_snapshot,p.historical_adoption_receipt_id, "
+            "JSON_LENGTH(e.result_snapshot, '$.accounting_pending') AS pending_count "
             "FROM historical_service_day_projections p "
             "JOIN historical_service_day_events e ON e.id=p.current_event_id "
             "WHERE p.case_no=%s AND JSON_CONTAINS_PATH(e.result_snapshot,'one','$.service_attribution_evidence')" + lock,
             (case_no,),
         )
         attribution = cursor.fetchone()
-        if attribution:
-            outcome = _read_attributed_payables(cursor, case_no, attribution)
+        correction = (
+            _single_service_facts_correction(cursor, case_no, attribution)
+            if attribution and order["status"] == _COMPLETED[0] else None
+        )
+        if attribution and (correction is None or correction[1]):
+            # A materialized first payable may resolve the missing-original condition
+            # without editing the immutable historical correction event.
+            outcome = _read_attributed_payables(
+                cursor, case_no, attribution,
+                read_existing=correction is not None and correction[1] == "already_synced",
+            )
             if _backfill_scope is None or _backfill_scope == (None, None) or not outcome.get("items"):
                 return outcome
             assignment_id, staff_id = _backfill_scope
@@ -229,10 +245,17 @@ def synchronize_historical_payroll(
             (case_no,),
         )
         existing = tuple(cursor.fetchall())
+        if correction is not None:
+            service_fact = correction[0]
+            if (existing or len(assignments) != 1
+                    or f"assignment:{assignments[0]['id']}" != service_fact.assignment_identity
+                    or assignments[0]["staff_id"] != service_fact.staff_id):
+                return _skipped("historical_payroll_attribution_pending")
         if len(assignments) == 1:
             return _synchronize_single_assignment(
                 connection, cursor, case_no, order, assignments[0], existing, dry_run=dry_run, actor=actor,
                 missing_only=only_create is not None,
+                correction=correction[0] if correction is not None else None,
                 durable_backfill_identity=_durable_backfill_identity,
             )
         return _synchronize_multiple_assignments(
@@ -244,6 +267,7 @@ def synchronize_historical_payroll(
 
 def _synchronize_single_assignment(
     connection, cursor, case_no, order, assignment, existing, *, dry_run, actor, missing_only=False,
+    correction: HistoricalAssignmentServiceFact | None = None,
     durable_backfill_identity: DurablePayrollBackfillIdentity | None = None,
 ):
     assignment_id = assignment.get("id")
@@ -268,7 +292,10 @@ def _synchronize_single_assignment(
         or order.get("service_days")
         or assignment.get("schedule_service_days")
     )
-    service_hours = _historical_service_hours(order.get("service_hours_per_day"))
+    service_hours = (
+        correction.service_hours_per_day if correction is not None
+        else _historical_service_hours(order.get("service_hours_per_day"))
+    )
     if days <= 0 or service_hours is None:
         return _skipped("historical_payroll_service_basis_missing")
     identity = f"assignment:{assignment_id}"
@@ -277,8 +304,13 @@ def _synchronize_single_assignment(
         return _skipped("payroll_rate_policy_not_found")
 
     person_order = {**order, "actual_end_date": assignment.get("source_end_date")}
+    if correction is not None:
+        person_order.update(
+            actual_end_date=correction.actual_end_date, service_days=days,
+            service_hours_per_day=service_hours,
+        )
     terms = PayrollTerms(
-        days,
+        int(order.get("service_days") or days) if correction is not None else days,
         service_hours,
         MoneyNTD(int(order.get("floor_fee") or 0)),
     )
@@ -288,6 +320,8 @@ def _synchronize_single_assignment(
         terms,
         (),
     )
+    if correction is not None:
+        payroll = price_bound_historical_payroll(cursor, order, payroll, days * service_hours, lock=not dry_run)
     source_amount = MoneyNTD(int(original["amount_due_ntd"])) if original else payroll.total_payable
     effective_amount = MoneyNTD(int(original["effective_amount_due_ntd"])) if original else source_amount
     if effective_amount.amount <= 0:
@@ -332,6 +366,35 @@ def _synchronize_single_assignment(
         backfill_result=_historical_backfill_result(result) if durable_backfill_identity else None,
     )
     return result
+
+
+def price_bound_historical_payroll(
+    cursor, order: Mapping[str, Any], payroll: HistoricalCasePayrollCandidate, hours: Decimal, *, lock: bool,
+) -> HistoricalCasePayrollCandidate:
+    """Price one historical caregiver against the same bound policy as case pricing."""
+    if order.get("pricing_policy_id") is None and order.get("pricing_override_event_id") is None:
+        return payroll
+    from infrastructure.mysql.pricing_configuration_repository import load_case_pricing, payroll_tiers
+
+    pricing = load_case_pricing(cursor, order, lock=lock)
+    if pricing is None:
+        return payroll
+    covered, excess = price_volume(HistoricalAggregateVolume(hours), payroll_tiers(pricing))
+    (person,) = payroll.assignments
+    salary = MoneyNTD(covered + excess)
+    amount = salary + person.floor_fee_allocated + person.effective_adjustments
+    return replace(
+        payroll, total_payable=amount,
+        assignments=(replace(
+            person, service_salary=salary, total_payable=amount,
+            hourly_rate=MoneyNTD(pricing.payroll.covered or pricing.payroll.excess),
+        ),),
+        fingerprint=fingerprint_payload({
+            "historical_payroll": payroll.fingerprint.value,
+            "bound_pricing": [order.get("pricing_policy_id"), order.get("pricing_override_event_id")],
+            "covered_ntd": covered, "excess_ntd": excess,
+        }),
+    )
 
 
 def _synchronize_multiple_assignments(
@@ -789,9 +852,54 @@ def _single_sync_outcome(
     return result
 
 
-def _read_attributed_payables(cursor, case_no, attribution):
+def _single_service_facts_correction(cursor, case_no, attribution):
+    from infrastructure.mysql.historical_service_accounting_repository import _service_fact
+
+    snapshot = attribution["result_snapshot"]
+    if isinstance(snapshot, (str, bytes)):
+        snapshot = json.loads(snapshot)
+    if not isinstance(snapshot, Mapping) or snapshot.get("comparison_amounts_basis") not in {
+        "legacy_rate_snapshot_comparison_only", "preserved_incomplete_attribution_baseline",
+    }:
+        return None
+    rows = snapshot.get("service_facts")
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], Mapping):
+        return None
+    pending = snapshot.get("accounting_pending", ())
+    if not isinstance(pending, (list, tuple)) or any(
+        not isinstance(code, str) or code.startswith(("historical_attribution_", "historical_completed_service_volume_unresolved:"))
+        for code in pending
+    ):
+        return None
+    try:
+        fact = _service_fact(dict(rows[0]))
+        assignment_id = int(fact.assignment_identity.removeprefix("assignment:"))
+    except (KeyError, TypeError, ValueError, InvalidOperation):
+        return None
+    if (fact.assignment_identity != f"assignment:{assignment_id}"
+            or f"historical_pricing_original_payable_required:{fact.assignment_identity}" not in pending):
+        return None
+    cursor.execute(
+        _SINGLE_SERVICE_FACTS_SQL,
+        (attribution["event_id"], assignment_id, fact.staff_id, attribution["historical_adoption_receipt_id"], case_no),
+    )
+    source = cursor.fetchone()
+    if source is None:
+        return None
+    days = source["actual_service_days"]
+    if (days > (fact.actual_end_date - fact.actual_start_date).days + 1
+            or Decimal(str(source["actual_service_hours"])) != days * fact.service_hours_per_day):
+        return None
+    if source["has_payment"] or source["has_payment_link"]:
+        return None
+    if source["has_payroll_history"]:
+        return fact, "already_synced" if source["has_open_baseline"] else "blocked"
+    return fact, None
+
+
+def _read_attributed_payables(cursor, case_no, attribution, *, read_existing=False):
     reason = "historical_payroll_attribution_pending"
-    if attribution["pending_count"]:
+    if attribution["pending_count"] and not read_existing:
         return _skipped(reason, "原付款證據仍待核對，請從歷史服務歸屬更正補證後重查。")
     cursor.execute(_ATTRIBUTED_PAYABLES_SQL, (case_no, attribution["event_id"]))
     payables = tuple(cursor.fetchall())
@@ -955,6 +1063,36 @@ LEFT JOIN staff_obligations o
        OR (o.status='settled' AND o.payout_history_exists=1))
 WHERE item.event_id=%s
 ORDER BY item.assignment_id,o.obligation_identity
+"""
+
+
+_SINGLE_SERVICE_FACTS_SQL = """
+SELECT item.actual_service_days,item.actual_service_hours,
+       (EXISTS(SELECT 1 FROM staff_obligations o WHERE o.case_no=a.case_no)
+        OR EXISTS(SELECT 1 FROM staff_obligation_events e WHERE e.case_no=a.case_no)) AS has_payroll_history,
+       EXISTS(SELECT 1 FROM historical_staff_payout_projections p WHERE p.case_no=a.case_no) AS has_payment,
+       EXISTS(SELECT 1 FROM staff_payout_obligation_links p
+              JOIN staff_obligations o ON o.obligation_identity=p.obligation_identity
+              WHERE o.case_no=a.case_no) AS has_payment_link,
+       EXISTS(SELECT 1 FROM staff_obligations o
+              WHERE o.case_no=a.case_no AND o.assignment_id=a.id AND o.staff_id=a.staff_id
+                AND o.obligation_identity=CONCAT('staff-obligation:assignment:',a.id)
+                AND o.obligation_kind='service_pay' AND o.direction='payable_to_staff'
+                AND o.status='open' AND o.amount_due_ntd>0 AND o.payout_history_exists=0) AS has_open_baseline
+FROM historical_service_day_items item
+JOIN case_staff_assignments a ON a.id=item.assignment_id AND a.staff_id=item.staff_id
+WHERE item.event_id=%s AND item.assignment_id=%s AND item.staff_id=%s
+  AND a.generation_id IS NULL AND a.status IN ('planned','active','completed')
+  AND item.actual_service_days>0 AND item.actual_service_hours>0
+  AND EXISTS(SELECT 1 FROM historical_order_pairing_evidence e
+             WHERE e.receipt_id=%s AND e.assignment_id=a.id AND e.staff_id=a.staff_id)
+  AND a.case_no=%s
+  AND NOT EXISTS(SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no=a.case_no)
+  AND NOT EXISTS(SELECT 1 FROM historical_service_day_items other
+                 WHERE other.event_id=item.event_id AND other.assignment_id<>item.assignment_id)
+  AND NOT EXISTS(SELECT 1 FROM case_staff_assignments other
+                 WHERE other.case_no=a.case_no AND other.staff_id<>a.staff_id
+                   AND other.status IN ('planned','active','completed'))
 """
 
 

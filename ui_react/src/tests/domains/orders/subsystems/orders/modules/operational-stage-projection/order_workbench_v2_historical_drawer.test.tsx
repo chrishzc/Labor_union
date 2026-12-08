@@ -740,6 +740,63 @@ describe('historical Drawer immutable evidence boundary', () => {
     expect(mocks.intakeApply).not.toHaveBeenCalled();
   });
 
+  it('單月嫂歷史完工案選滿十二個服務日後可預覽並確認正式班表與薪資', async () => {
+    await configureHistoricalCalendarDirectory();
+    const accounting = completedAccounting();
+    const facts = {
+      ...accounting, contracted_service_days: 12, service_hours_per_day: 4,
+      schedule_period: { start_date: '2026-09-03', end_date: '2026-09-14' },
+      assignments: [{ ...accounting.assignments[0], actual_service_days: 12 }],
+    };
+    const serviceDates = Array.from({ length: 12 }, (_, index) => `2026-09-${String(index + 3).padStart(2, '0')}`);
+    const officialDates = [{ staff_id: 42, service_dates: serviceDates }];
+    const caregivers = [{ staff_id: 42, actual_service_days: 12 }];
+    const command = { evidence: '逐日簽到紀錄', caregivers, service_dates_by_staff: officialDates };
+    const preview = attributionPreview({
+      official_service_dates: officialDates,
+      caregivers: [{ ...caregivers[0], entitlement_ntd: 14400 }],
+    });
+    mocks.attributionPreview.mockResolvedValue(preview);
+    mocks.attributionApply.mockImplementation(async () => {
+      mocks.accounting.mockResolvedValue({
+        ...facts, historical_day_revision: 1, client_finance_version: 3, payroll_version: 3, official_service_dates: officialDates,
+      });
+      return {
+        case_no: 'CASE-FUTURE', resulting_historical_day_revision: 1, resulting_client_finance_version: 3, resulting_payroll_version: 3,
+        total_actual_service_days: 12, client_obligation_amount_ntd: 0, staff_obligation_amount_ntd: 14400,
+        preview_fingerprint: preview.preview_fingerprint, accounting_pending: [], replayed: false,
+      };
+    });
+    openCompletedDrawer(facts);
+    await openHistoricalSection();
+    const entry = await screen.findByRole('button', { name: '更正排班與薪資' });
+    await waitFor(() => expect(entry).toBeEnabled());
+    fireEvent.click(entry);
+
+    const editor = within(screen.getByRole('region', { name: '更正排班與薪資' }));
+    const calendar = within(editor.getByRole('region', { name: /陳月嫂/ }));
+    const previewButton = editor.getByRole('button', { name: '預覽班表與薪資' });
+    expect(editor.queryByText(/此入口需至少兩位月嫂/)).not.toBeInTheDocument();
+    fireEvent.change(editor.getByLabelText('服務日期依據'), { target: { value: command.evidence } });
+    fireEvent.change(editor.getByLabelText('更正原因'), { target: { value: '補登逐日班表' } });
+    for (const date of serviceDates.slice(0, 11)) {
+      fireEvent.click(calendar.getByRole('button', { name: new RegExp(`服務日期 ${date}`) }));
+    }
+    expect(previewButton).toBeDisabled();
+    expect(mocks.attributionPreview).not.toHaveBeenCalled();
+    fireEvent.click(calendar.getByRole('button', { name: /服務日期 2026-09-14/ }));
+    expect(previewButton).toBeEnabled();
+    fireEvent.click(previewButton);
+
+    await editor.findByRole('heading', { name: '核對正式班表日期' });
+    expect(mocks.attributionPreview).toHaveBeenCalledWith('CASE-FUTURE', command);
+    expect(mocks.attributionApply).not.toHaveBeenCalled();
+    expect(editor.getByText(/陳月嫂.*更正後應付 NT\$ 14,400/)).toBeVisible();
+    fireEvent.click(editor.getByRole('button', { name: '確認儲存班表與薪資' }));
+    expect(await screen.findByText('班表與薪資已更新。')).toBeVisible();
+    expect(mocks.attributionApply).toHaveBeenCalledWith('CASE-FUTURE', command, preview, '補登逐日班表', expect.any(String), false);
+  });
+
   it('從名冊深連結加入第二位月嫂選日期，自動計天數並以原回應預覽薪資後確認讀回', async () => {
     await configureHistoricalCalendarDirectory();
     const accounting = completedAccounting();

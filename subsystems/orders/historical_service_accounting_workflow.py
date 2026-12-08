@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 from datetime import date
 from decimal import Decimal
-from typing import Callable, Protocol
+from typing import TYPE_CHECKING, Callable, Protocol
 
 from domains.client_finance.historical_obligation_calculation import (
     HistoricalClientObligationCandidate,
@@ -50,6 +50,9 @@ from subsystems.payroll.terms_impact import (
     build_historical_payroll_attribution_impact,
 )
 from subsystems.client_finance.pricing_configuration import HistoricalRepricingPlan
+
+if TYPE_CHECKING:
+    from subsystems.payroll.historical_baseline_obligation_sync import HistoricalFundingSchedule
 
 
 @dataclass(frozen=True, slots=True)
@@ -304,7 +307,9 @@ class HistoricalServiceAccountingRepository(Protocol):
         self, case_no: str, *, for_update: bool,
     ) -> HistoricalOrderActualStartDateFacts: ...
 
-    def load_attribution(self, case_no: str, staff_ids: tuple[int, ...], *, for_update: bool) -> tuple[
+    def load_attribution(
+        self, case_no: str, staff_ids: tuple[int, ...], *, for_update: bool, single_calendar: bool = False,
+    ) -> tuple[
         HistoricalServiceAccountingFacts, PayrollTermsSourceFacts, int, dict[int, str],
         tuple[tuple[int, int], ...], tuple[tuple[str, int, int, int], ...],
         tuple[tuple[int, StaffFundingPortion], ...], tuple[str, ...],
@@ -319,6 +324,10 @@ class HistoricalServiceAccountingRepository(Protocol):
     def validate_formal_schedule(
         self, schedule: SchedulingGenerationCandidate, facts: HistoricalFormalScheduleFacts, *, for_update: bool,
     ) -> None: ...
+
+    def price_initial_single_calendar(
+        self, comparison: HistoricalServiceAccountingCandidate, completed_on: date, *, for_update: bool,
+    ) -> tuple[HistoricalServiceAccountingCandidate, HistoricalFundingSchedule]: ...
 
     def preview_service_volume(
         self, case_no: str, before: dict[str, Decimal], after: dict[str, Decimal], *, for_update: bool,
@@ -368,13 +377,17 @@ class HistoricalServiceAccountingWorkflow:
                 raise ValueError("historical_formal_schedule_service_facts_separate")
             return self._preview_completed_service_facts(intent, lock=lock)
         days = dict(intent.days_by_staff)
-        if len(days) != len(intent.days_by_staff) or len(days) < 2 or any(
+        minimum_caregivers = 1 if intent.service_dates_by_staff is not None else 2
+        if len(days) != len(intent.days_by_staff) or len(days) < minimum_caregivers or any(
             staff_id <= 0 or count <= 0 for staff_id, count in intent.days_by_staff
         ):
             raise ValueError("historical_attribution_days_invalid")
-        facts, source, current_days, people, payable_versions, manual_amounts, previous_funding, pending = self._repository.load_attribution(
-            intent.case_no, tuple(sorted(days)), for_update=lock,
+        single_calendar = len(days) == 1 and intent.service_dates_by_staff is not None
+        attribution = (
+            self._repository.load_attribution(intent.case_no, tuple(sorted(days)), for_update=lock, single_calendar=True)
+            if single_calendar else self._repository.load_attribution(intent.case_no, tuple(sorted(days)), for_update=lock)
         )
+        facts, source, current_days, people, payable_versions, manual_amounts, previous_funding, pending = attribution
         if "historical_attribution_funding_review_required" in pending and intent.service_dates_by_staff is None:
             raise ValueError("historical_attribution_funding_review_required")
         schedule_facts = facts.formal_schedule
@@ -423,6 +436,15 @@ class HistoricalServiceAccountingWorkflow:
                 "clock": schedule_facts.service_time.canonical_payload() if schedule_facts.service_time else None,
                 "dates": [item.payload() for item in _canonical_schedule_dates(intent.service_dates_by_staff)],
             }}
+        initial_funding = None
+        if single_calendar and schedule is not None and not source.existing_obligations and not pending:
+            comparison, initial_funding = self._repository.price_initial_single_calendar(
+                comparison, max(item.service_dates[-1] for item in schedule.assignments), for_update=lock,
+            )
+            if initial_funding.due_date is None or initial_funding.pending_reason == "historical_payroll_funding_conflict":
+                pending = ("historical_attribution_funding_review_required",)
+            else:
+                source = replace(source, staff_payment_due_date=initial_funding.due_date)
         if pending:
             return HistoricalAttributionPreview(
                 comparison, None, fingerprint_payload({
@@ -453,6 +475,10 @@ class HistoricalServiceAccountingWorkflow:
                    for item in impact.frozen_settlements)
         )
         funding = []
+        if initial_funding is not None:
+            staff_id = next(iter(days))
+            funding.extend((staff_id, part.funding_kind, part.amount, 0, part.due_date)
+                           for part in initial_funding.portions)
         original_funding: list[tuple[int, str, int, int, date | None]] = []
         for staff_id, portion in previous_funding:
             settled_ntd = portion.settled_ntd
@@ -749,7 +775,11 @@ def _formal_schedule_candidate(
     if any(day > today for day in all_dates):
         raise ValueError("historical_formal_schedule_future_date")
     source_by_staff = dict(schedule.current_assignment_ids)
-    hours_per_day = _decimal_hours(facts.service_hours_per_day)
+    single_service_fact = by_staff[canonical[0].staff_id].service_fact if len(canonical) == 1 else None
+    hours_per_day = (
+        single_service_fact.service_hours_per_day if single_service_fact is not None
+        else _decimal_hours(facts.service_hours_per_day)
+    )
     generation_number = schedule.generation_number + 1
     assignments = []
     for sequence, item in enumerate(canonical, 1):
