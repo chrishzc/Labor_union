@@ -46,7 +46,11 @@ def _is_match(row: CaseListFact, filters: CaseListFilter) -> bool:
     if filters.sub_tab == "ongoing":
         if row.historical_marked:
             return False
-        if completed or not row.timeline_known or not row.deposit_eligible:
+        if not row.timeline_known or not row.deposit_eligible:
+            return False
+        if row.accounting_read_failed:
+            return True
+        if completed:
             return False
 
     if filters.stage is not None and row.stage != filters.stage:
@@ -90,6 +94,7 @@ class CaseListAccounting:
 class CaseListSource:
     accounting: CaseListAccounting
     staff_parties: str | None = None
+    accounting_read_failed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,21 +204,24 @@ def query_finance_case_list_page(
             snapshot = source.accounting if source is not None else None
             progress = snapshot.collection_progress if snapshot is not None else None
             failed = membership_needs_accounting and entered is True and (
-                snapshot is None or progress is None
+                source is None or source.accounting_read_failed
+                or (progress is None and not source.accounting.ongoing_completed)
             )
             unknown_timeline += entered is None
-            unresolved_accounting += failed
+            stage = progress.stage if progress is not None else None
+            known_stage = stage if stage == 'deposit' or stage == 'first' or stage == 'second' or stage == 'scheme' else None
             fact = CaseListFact(
                 order.case_no, entered is not None, entered is True,
                 snapshot.ongoing_completed if snapshot is not None else None,
-                progress.stage if progress is not None else None,
+                known_stage,
                 progress.sources_complete if progress is not None else None,
-                date.fromisoformat(progress.due_date) if progress is not None and progress.due_date else None,
+                date.fromisoformat(progress.due_date) if not failed and progress is not None and progress.due_date else None,
                 accounting_read_failed=failed,
                 historical_marked=snapshot.historical_marked if snapshot is not None else False,
             )
             if not _is_match(fact, filters):
                 continue
+            unresolved_accounting += failed
             total += 1
             if after_case_no is not None and order.case_no.casefold() <= after_case_no.casefold():
                 continue
@@ -227,11 +235,14 @@ def query_finance_case_list_page(
     shown = rows[:page_size]
     if page_sources:
         sources = accounting(page_sources)
-        unresolved_accounting = sum(sources.get(case_no) is None for case_no in page_sources)
+        def source_failed(source: CaseListSource | None) -> bool:
+            return source is None or source.accounting_read_failed
+
+        unresolved_accounting = sum(source_failed(sources.get(case_no)) for case_no in page_sources)
         shown = [
-            entry(row.order, sources.get(row.order.case_no), sources.get(row.order.case_no) is None)
-            if row.order.case_no in page_sources else row
+            entry(row.order, source, source_failed(source))
             for row in shown
+            for source in (sources.get(row.order.case_no),)
         ]
     if client_line_names is not None and shown:
         line_by_case = client_line_names(tuple(row.order.case_no for row in shown))

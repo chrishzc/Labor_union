@@ -457,7 +457,7 @@ window.financeRefresh=()=>{revision++;render();};
       totals.accounting.set('SYN-0007', withoutTotal);
       await totals.mount();
       const rows = await totals.rows();
-      const fallbackAmount = usesList ? 'NT$ 0' : '待確認';
+      const fallbackAmount = usesList ? '—' : '待確認';
       for (const [caseNo, amount] of [
         ['SYN-0002', fallbackAmount], ['SYN-0003', 'NT$ 12,000'], ['SYN-0004', 'NT$ 0'],
         ['SYN-0005', 'NT$ 9,007,199,254,740,993'], ['SYN-0006', fallbackAmount], ['SYN-0007', fallbackAmount],
@@ -487,7 +487,7 @@ window.financeRefresh=()=>{revision++;render();};
         const rows = await current.rows();
         const accounting = rows.find(row => row.caseNo === 'SYN-0002');
         const notice = rows.find(row => row.caseNo === 'SYN-0004');
-        assert(accounting?.status.includes(usesList ? '帳務讀取失敗' : '帳務來源待確認'));
+        assert(accounting?.status.includes(usesList ? '帳務待查核（點擊開啟）' : '帳務來源待確認'));
         if (usesList) assert.deepEqual(notice?.status, small.expectedRows.find(row => row.caseNo === 'SYN-0004')?.status);
         else assert(notice?.status.includes('通知紀錄待確認'));
         assert(!accounting.actions.includes('發出提醒'));
@@ -500,7 +500,7 @@ window.financeRefresh=()=>{revision++;render();};
         const row = (await current.rows()).find(row => row.caseNo === caseNo);
         assert(row);
         if (usesList && !accountingDenied) assert.deepEqual(row.status, small.expectedRows.find(expected => expected.caseNo === caseNo)?.status);
-        else assert(row.status.includes(accountingDenied ? (usesList ? '帳務讀取失敗' : '帳務來源待確認') : '通知紀錄待確認'));
+        else assert(row.status.includes(accountingDenied ? (usesList ? '帳務待查核（點擊開啟）' : '帳務來源待確認') : '通知紀錄待確認'));
         assert(!row.actions.includes('發出提醒'));
         assert(!row.status.includes('尚無成功通知紀錄'));
         if (accountingDenied) assert.notEqual(row.amount, small.expectedRows.find(row => row.caseNo === caseNo)?.amount);

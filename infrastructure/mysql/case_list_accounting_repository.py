@@ -4,11 +4,12 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+import logging
 from datetime import date
-from typing import Any, Protocol, TypeVar
+from typing import Any, Literal, Protocol, TypeVar
 
 from pydantic import BaseModel
-from pymysql.cursors import Cursor
+from pymysql.cursors import DictCursor
 
 from domains.client_finance.obligation_balance_projection import BalanceReconciliationNeeded, ObligationBalance, ObligationBalanceFacts
 from domains.finance_import.statement_archive import CaseArrangement, CaseSubsidyPlan, ReconciledSubsidyEvidence
@@ -28,8 +29,11 @@ from subsystems.finance_import.case_list_accounting import CaseCollectionAccount
 from subsystems.finance_import.case_list_query import CaseListAccounting, CaseListSource
 
 
+logger = logging.getLogger(__name__)
+
+
 class _CursorConnection(Protocol):
-    def cursor(self) -> Cursor: ...
+    def cursor(self) -> DictCursor: ...
 
 
 class _ClientObligation(BaseModel):
@@ -71,11 +75,12 @@ class _Amount(BaseModel):
 
 
 class _EvidenceEntry(BaseModel):
+    # The shared single-case and batch reader validates only evidence used here.
     id: int
     net_ntd: int
     entry_type: str
     finance_import_row_id: int | None
-    direction: str | None
+    direction: str | None = None
 
 
 class _StaffEvidence(BaseModel):
@@ -421,7 +426,8 @@ def _assemble_evidence(
 ) -> ReconciledSubsidyEvidence:
     receipts = tuple((f"client:{row.id}", row.net_ntd) for row in ledger if row.entry_type == "receipt" and row.net_ntd > 0)
     payouts = tuple(dict.fromkeys(f"bank:{row.finance_import_row_id}" for row in staff))
-    refunds = tuple(dict.fromkeys(f"bank:{row.finance_import_row_id}" for row in ledger if row.entry_type != "receipt" and row.net_ntd > 0))
+    refunds = tuple(dict.fromkeys(f"bank:{row.finance_import_row_id}" for row in ledger if row.entry_type in {"subsidy_return", "subsidy_advance"}
+        and row.finance_import_row_id is not None and row.net_ntd > 0))
     ambiguous = any(row.net_ntd < 0 or (row.net_ntd > 0 and row.entry_type == "receipt"
                     and row.finance_import_row_id is not None and row.direction != "incoming") for row in ledger)
     return ReconciledSubsidyEvidence(receipts, payouts, refunds, government_received, ambiguous or cross_case)
@@ -504,7 +510,8 @@ def query_case_list_accounting(connection: _CursorConnection, case_no: str, orde
             schedule = select_scheduling_aggregate(cursor, case_no, lock=False)
         estimate_stage = "detailed" if schedule["effective_generation_id"] is not None else "rough"
     read_marker = getattr(state, "marker", None)
-    marker = read_marker(case_no) if callable(read_marker) else None
+    marker_value = read_marker(case_no) if callable(read_marker) else None
+    marker = marker_value if isinstance(marker_value, HistoricalAccountingMarker) else None
     return projection.source(
         total, mismatch, coverage_reason, estimate_stage, marker,
         marker is not None and build_accounting_workspace(connection).root_close_balances_cleared(marker),
@@ -553,11 +560,12 @@ class _CaseListProjection:
         }
 
     def source(
-        self, total: int | None, historical_mismatch: bool, coverage_reason: str | None, estimate_stage: str | None,
+        self, total: int | None, historical_mismatch: bool, coverage_reason: str | None, estimate_stage: Literal["rough", "detailed"] | None,
         marker: HistoricalAccountingMarker | None, root_balances_cleared: bool,
+        *, read_errors: tuple[str, ...] = (),
     ) -> CaseListSource:
         collection = self.collection
-        pending = list(collection.pending_reasons)
+        pending = [*collection.pending_reasons, *read_errors]
         if historical_mismatch:
             pending.append("historical_client_obligations_total_mismatch")
         if coverage_reason is not None:
@@ -574,7 +582,7 @@ class _CaseListProjection:
                 historical_marked=root_balances_cleared,
                 historical_marker_reason=marker.reason if marker is not None else None,
             ),
-            self.parties,
+            self.parties, accounting_read_failed=bool(read_errors),
         )
 
 
@@ -598,7 +606,7 @@ def _case_filter(case_nos: tuple[str, ...]) -> str:
 
 
 def _group_rows(
-    cursor: Cursor, sql: str, case_nos: tuple[str, ...], *, repeats: int = 1, **format_args: str,
+    cursor: DictCursor, sql: str, case_nos: tuple[str, ...], *, repeats: int = 1, **format_args: str,
 ) -> dict[str, list[_Row]]:
     rows: dict[str, list[_Row]] = defaultdict(list)
     if case_nos:
@@ -608,13 +616,13 @@ def _group_rows(
     return rows
 
 
-def _client_cash_cases(cursor: Cursor, case_nos: tuple[str, ...]) -> set[str]:
+def _client_cash_cases(cursor: DictCursor, case_nos: tuple[str, ...]) -> set[str]:
     sql = " UNION ".join((_ALLOCATED_CASH_SQL, _RECOVERY_CASH_SQL, _UNALLOCATED_CASH_SQL))
     return set(_group_rows(cursor, sql, case_nos, repeats=3, limit=""))
 
 
 def _batch_evidence_links(
-    cursor: Cursor,
+    cursor: DictCursor,
     evidence_rows: Mapping[str, tuple[tuple[_EvidenceEntry, ...], tuple[_StaffEvidence, ...]]],
 ) -> set[str]:
     cases_by_bank: dict[int, set[str]] = defaultdict(set)
@@ -667,6 +675,20 @@ def _query_case_list_chunk(
     from infrastructure.mysql.order_terms_read_model import select_scheduling_aggregate_batch
     from infrastructure.mysql.pricing_configuration_repository import load_case_list_pricing_facts, query_case_pricing_total_batch
 
+    result: dict[str, CaseListSource | None] = dict.fromkeys(case_nos)
+    errors: dict[str, list[str]] = defaultdict(list)
+
+    def record_error(case_no: str, reason: str, error: Exception, *, traceback: bool = False) -> None:
+        logger.warning("case list case_no=%s reason=%s error_type=%s",
+            case_no, reason, type(error).__name__, exc_info=traceback)
+        errors[case_no].append(reason)
+
+    def fallback(case_no: str, reason: str) -> CaseListSource:
+        return CaseListSource(CaseListAccounting(
+            None, None, False, accounting_pending_reasons=(reason,),
+            historical_stages=cases[case_no].startswith("歷史訂單"),
+        ), accounting_read_failed=True)
+
     selectable = selectable_staff_obligation("o")
     with connection.cursor() as cursor:
         obligations = _group_rows(cursor, _CLIENT_OBLIGATIONS_SQL, case_nos, repeats=2)
@@ -689,8 +711,10 @@ def _query_case_list_chunk(
                     tuple(_EvidenceEntry.model_validate(row) for row in ledger[case_no]),
                     tuple(_StaffEvidence.model_validate(row) for row in payouts[case_no]),
                 )
-            except (LookupError, ValueError):
-                continue
+            except (LookupError, ValueError) as error:
+                reason = "case_list_evidence_unavailable"
+                record_error(case_no, reason, error)
+                result[case_no] = fallback(case_no, reason)
         cross_case = _batch_evidence_links(cursor, evidence_rows)
 
     receipt_reader = MySqlClientSubsidyCoverageReceipts(connection)
@@ -730,7 +754,11 @@ def _query_case_list_chunk(
             )
             plan, arrangement = _value(workspace[case_no])
             case_terms = _value(terms[case_no])
-            gross_total = _value(_value(pricing[case_no])[0])
+            try:
+                gross_total = _value(_value(pricing[case_no])[0])
+            except (LookupError, ValueError) as error:
+                gross_total = None
+                record_error(case_no, "case_list_pricing_unavailable", error)
             subsidy_detail = _value(subsidies[case_no])
             subsidy = subsidy_detail.amount_ntd
             evidence = _assemble_evidence(ledger_rows, staff_rows, case_no in government, case_no in cross_case)
@@ -745,8 +773,14 @@ def _query_case_list_chunk(
             projections[case_no] = projection
             if plan.selected_scheme == "split":
                 split[case_no] = (arrangement, evidence, subsidy)
-        except (LookupError, ValueError):
-            continue
+        except ClientCoverageReconciliationRequired as error:
+            reason = str(error)
+            record_error(case_no, reason, error)
+            result[case_no] = fallback(case_no, reason)
+        except (LookupError, ValueError) as error:
+            reason = "case_list_accounting_unavailable"
+            record_error(case_no, reason, error)
+            result[case_no] = fallback(case_no, reason)
 
     cancellation_cases = tuple(
         case_no for case_no, projection in projections.items()
@@ -775,26 +809,38 @@ def _query_case_list_chunk(
             if projection.shows_estimate_stage(order_status, total):
                 schedule_cases.append(case_no)
             case_totals[case_no] = total
-        except (LookupError, ValueError):
-            continue
+        except (LookupError, ValueError) as error:
+            record_error(case_no, "case_list_pricing_unavailable", error)
+            case_totals[case_no] = None
     schedules = select_scheduling_aggregate_batch(
         connection, tuple(schedule_cases),
         preloaded_orders={case_no: pricing_facts[case_no].order for case_no in schedule_cases},
     )
 
-    result: dict[str, CaseListSource | None] = dict.fromkeys(case_nos)
     for case_no, total in case_totals.items():
+        estimate_stage = None
         try:
-            estimate_stage = None
             if case_no in schedules:
                 schedule = _value(schedules[case_no])
                 estimate_stage = "detailed" if schedule["effective_generation_id"] is not None else "rough"
+        except (LookupError, ValueError) as error:
+            record_error(case_no, "case_list_schedule_unavailable", error)
+        marker = None
+        cleared = False
+        try:
             marker = _value(markers.get(case_no))
-            result[case_no] = projections[case_no].source(
-                total, case_no in historical_mismatches and case_no not in cancellations,
-                _value(coverage_reasons.get(case_no)), estimate_stage, marker,
-                marker is not None and build_accounting_workspace(connection).root_close_balances_cleared(marker),
-            )
-        except (LookupError, ValueError):
-            continue
+            cleared = marker is not None and build_accounting_workspace(connection).root_close_balances_cleared(marker)
+        except (LookupError, ValueError, TypeError) as error:
+            record_error(case_no, "case_list_marker_unreadable", error, traceback=True)
+            marker = None
+        coverage_reason = None
+        try:
+            coverage_reason = _value(coverage_reasons.get(case_no))
+        except (LookupError, ValueError) as error:
+            record_error(case_no, "case_list_coverage_unavailable", error)
+        result[case_no] = projections[case_no].source(
+            total, case_no in historical_mismatches and case_no not in cancellations,
+            coverage_reason, estimate_stage, marker, cleared,
+            read_errors=tuple(errors[case_no]),
+        )
     return result

@@ -20,7 +20,7 @@ from subsystems.orders.terms_workflow import OrderTermsWorkflow
 from subsystems.orders.historical_service_accounting_workflow import HistoricalServiceAccountingWorkflow,ConfirmHistoricalServiceDaysIntent,ApplyHistoricalServiceAccounting
 from domains.orders.historical_service_accounting import HistoricalActualServiceDaysInput
 from domains.orders.terms import ServiceTimeTerms
-from subsystems.finance_import.accounting_workspace import ArrangementNotReady
+from subsystems.finance_import.accounting_workspace import AccountingConflict, ArrangementNotReady
 from subsystems.finance_import.query import FinanceImportQueryService
 from infrastructure.mysql.client_receipt_reconciliation_repository import MySqlClientReceiptReconciliationRepository
 from api.dependencies.client_receipt_reconciliation import ClientReceiptReconciliationApplication
@@ -265,6 +265,59 @@ def test_historical_contract_terms_save_updates_service_amounts_and_deposit(scen
     assert (first.expected_ntd, first.actual_ntd, first.remaining_ntd) == (56250, 24000, 32250)
     (deposit,) = (item for item in items if item.payment_stage == "deposit")
     assert (deposit.expected_ntd, deposit.actual_ntd, deposit.remaining_ntd) == (1200, 0, 1200)
+
+
+
+@pytest.mark.parametrize(("dedicated", "change_volume", "case_no", "expected"), [
+    (True, False, "115990525", 73500),
+    (False, False, "115990526", 73500),
+    (False, True, "115990527", 61500),
+])
+def test_historical_floor_fee_updates_untouched_payroll(scenarios, dedicated, change_volume, case_no, expected):
+    from infrastructure.mysql.client_payments_query_repository import query_case_accounting
+    from subsystems.orders.terms_workflow import OrderTermsApplyRequest
+
+    connection, _ = scenarios
+    case = _scenario["create_historical_scenario"](connection, case_no, paid=0)
+    if dedicated:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
+                "VALUES(%s,'client',72000,'2025-02-15')", (case.staff_obligation,),
+            )
+        connection.commit()
+    before = _scenario["cash_snapshot"](connection, case)
+    repository = MySqlOrderTermsRepository(connection)
+    workflow = OrderTermsWorkflow(repository, lambda: MySqlUnitOfWork(connection), SystemBusinessClock())
+    original = repository.load_for_query(case_no).registry.order.terms
+    proposed = replace(original, floor_fee=MoneyNTD(1500),
+        service_days=25 if change_volume else original.service_days)
+    assert_payroll_expected(connection, case, 72000)
+
+    preview = workflow.preview(case_no, proposed, floor_fee_correction=dedicated)
+    assert preview.payroll_version is not None
+    assert preview.client_finance_version is not None
+    assert _scenario["cash_snapshot"](connection, case) == before
+    assert_payroll_expected(connection, case, 72000)
+    key = case_no + "-floor-and-payroll"
+    request = OrderTermsApplyRequest(case_no, proposed, ExpectedVersion(preview.order_version),
+        ExpectedVersion(preview.scheduling_version), ExpectedVersion(preview.client_finance_version),
+        ExpectedVersion(preview.payroll_version), preview.fingerprint, IdempotencyKey(key),
+        ActorContext("synthetic"), "補正原樓層費", CorrelationId(key), floor_fee_correction=dedicated)
+    receipt = workflow.apply(request)
+    assert workflow.apply(request) == receipt
+    assert_payroll_expected(connection, case, expected)
+    if dedicated:
+        from infrastructure.mysql.staff_payout_repository import query_staff_funding_portions
+
+        with connection.cursor() as cursor:
+            (portion,) = query_staff_funding_portions(cursor, case.staff_obligation, settled_total=0, amount_total=expected)
+        assert portion.remaining_ntd == expected
+        assert portion.due_date == date(2025, 2, 15)
+    items, _ = query_case_accounting(connection, case_no)
+    assert sum(item.expected_ntd for item in items if item.payment_stage == "deposit") == 1500
+    assert _scenario["cash_snapshot"](connection, case) == before
+    assert_historical_service_preserved(connection, case)
 
 
 @pytest.mark.parametrize(('identity', 'new_case', 'original_case'), [

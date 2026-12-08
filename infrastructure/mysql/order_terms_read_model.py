@@ -584,6 +584,7 @@ def _assemble_facts(
         from infrastructure.mysql.pricing_configuration_repository import (
             historical_deposit_floor_fee_plan,
             historical_terms_accounting_plan,
+            include_historical_payroll_floor_fee,
         )
         terms = proposed_terms if proposed_terms is not None else _order_facts(order_row).terms
         generation = _select_generation(cursor, aggregate_row, lock)
@@ -602,8 +603,13 @@ def _assemble_facts(
             payroll = HistoricalFinancialVersions(0, payroll_version) if payroll_version is not None else None
         else:
             plan = historical_deposit_floor_fee_plan(cursor, order_row, terms.floor_fee, lock=lock)
-            finance = HistoricalFinancialVersions(plan.client_version, plan.payroll_version)
-            payroll = finance
+            if current_order is not None:
+                plan = include_historical_payroll_floor_fee(
+                    cursor, order_row, current_order.terms, terms, plan, lock=lock,
+                )
+            finance = HistoricalFinancialVersions(plan.client_version, None)
+            payroll = (HistoricalFinancialVersions(0, plan.payroll_version)
+                       if plan.payroll_version is not None else None)
         facts = _facts_from_rows(order_row, aggregate_row, generation, (), schedule_rows, finance, payroll,
             _load_lifecycle(cursor, order_row, lock), None, ())
         return replace(facts, historical_correction=plan)
