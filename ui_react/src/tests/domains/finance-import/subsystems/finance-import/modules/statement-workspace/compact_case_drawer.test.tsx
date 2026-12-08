@@ -215,8 +215,8 @@ it('一般市民可選擇方案三並預覽儲存，不建立補助應收應付'
 });
 
 it.each([
- ['receipt', 'split', '補助轉交月嫂，已包含在案件總額內', 'client:11'],
- ['bank', 'advance', '補助退還先墊款的客戶', 'bank:12'],
+ ['receipt', 'split', '依正式客戶實收確認方案', 'client:11'],
+ ['bank', 'advance', '依正式補助出款確認方案', 'bank:12'],
 ] as const)('正式 %s 來源可查閱，來源失效後只顯示待確認',async(source,scheme,label,identity)=>{
  const data:CaseAccounting={...facts(),scheme,scheme_evidence_identities:[identity],
   transactions:[{identity:'client-entry:11:first',item_identity:'first',occurred_on:'2026-11-06',
@@ -228,8 +228,6 @@ it.each([
  });
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
  expect(await screen.findByText(label)).toBeVisible();
- expect(screen.queryByText('依正式客戶實收確認方案')).not.toBeInTheDocument();
- expect(screen.queryByText('依正式補助出款確認方案')).not.toBeInTheDocument();
  expect(screen.getByText(new RegExp(identity))).toHaveTextContent(source==='receipt'?'2026-11-06 · 客戶入款':'2026-11-09 · NT$ 12,000');
  expect(financeAccountingClient.saveSubsidyPlan).not.toHaveBeenCalled();
  act(()=>notifyCaseAccountingChanged(caseNo));
@@ -261,8 +259,8 @@ it.each([
  const submit=screen.getByRole('button',{name:'儲存方案'});
  await waitFor(()=>expect(submit).toBeEnabled());
  fireEvent.click(submit);
+ expect(await screen.findByText('人工確認')).toBeVisible();
  expect(await screen.findByText('政府直退／工會不經手')).toBeVisible();
- expect(screen.queryByText('人工確認')).not.toBeInTheDocument();
  expect(screen.queryByText(/已移出進行中案件|仍保留在進行中案件/)).not.toBeInTheDocument();
  expect(financeAccountingClient.saveSubsidyPlan).toHaveBeenCalledWith(caseNo,{
   scheme:'direct',expected_version:0,preview_fingerprint:'d'.repeat(64),
@@ -1534,7 +1532,7 @@ it('不關抽屜切換案號不殘留前案已結案狀態',async()=>{
   expect(screen.queryByText(/標記為歷史無佐證結案/)).not.toBeInTheDocument();
  }finally{current.mockRestore();}
 });
-it('有逐人薪資試算時仍無正式應付，只保留月嫂姓名與試算，不顯示系統診斷',async()=>{
+it('有逐人薪資試算時仍無正式應付，逐人顯示應付狀態',async()=>{
  vi.mocked(financeAccountingClient.query).mockResolvedValue({
   ...facts(), historical_stages:true, scheme:'waiting', staff_items:[],
   staff_accounting_availability:[{
@@ -1550,10 +1548,10 @@ it('有逐人薪資試算時仍無正式應付，只保留月嫂姓名與試算�
  const availabilityEl=await screen.findByRole('region',{name:'歷史月嫂應付依據'});
  const availability=within(availabilityEl);
  expect(availability.getByText('合成月嫂甲')).toBeVisible();
+ expect(availability.getByText('合成月嫂甲').parentElement).toHaveTextContent('可建帳，尚未同步');
  expect(availability.getByText('合成月嫂甲').parentElement).toHaveTextContent('薪資試算 NT$ 48,000，尚未建帳');
  expect(availability.getByText('合成月嫂乙')).toBeVisible();
- expect(availabilityEl).not.toHaveTextContent('可建帳，尚未同步');
- expect(availabilityEl).not.toHaveTextContent('應付來源待核對');
+ expect(availability.getByText('合成月嫂乙').parentElement).toHaveTextContent('應付來源待核對');
  expect(availabilityEl).not.toHaveTextContent('缺少本人的有效計薪費率');
  expect(availability.getByText('合成月嫂乙').parentElement).not.toHaveTextContent('NT$ 48,000');
  const table=screen.getByRole('region',{name:'月嫂薪資與核銷明細，可左右捲動'});
@@ -1574,9 +1572,9 @@ it('已建立應付但付款日與補助流向未定時顯示付款安排待確�
  expect(table).toHaveTextContent('尚無已核銷出款');
  expect(table).toHaveTextContent('付款安排待確認');
  expect(table).not.toHaveTextContent('待排程出款');
+ expect(screen.getByText('已有正式應付')).toBeVisible();
  expect(screen.queryByText('原正式應付缺少到期日，金額與付款紀錄保留。')).not.toBeInTheDocument();
  expect(screen.queryByText('應付來源待核對')).not.toBeInTheDocument();
- expect(screen.queryByText('已有正式應付')).not.toBeInTheDocument();
 });
 it('既有永豐出款核銷後讀回 48,000 應付、47,985 實付、15 手續費與 0 剩餘待付，補助仍待查',async()=>{
  vi.mocked(financeAccountingClient.query).mockResolvedValue({
@@ -1751,9 +1749,9 @@ it('多人中一位來源缺項仍保留他人正式應付與原日期',async()=
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
  const source=within(await screen.findByRole('region',{name:'歷史月嫂應付依據'}));
  expect(source.getByText('缺項月嫂')).toBeVisible();expect(source.getByText('已確認月嫂')).toBeVisible();
+ expect(source.getByText('已確認月嫂').parentElement).toHaveTextContent('已有正式應付');
+ expect(source.getByText('缺項月嫂').parentElement).toHaveTextContent('應付來源待核對');
  expect(source.queryByText('缺少歷史服務量依據。')).not.toBeInTheDocument();
- expect(source.queryByText('應付來源待核對')).not.toBeInTheDocument();
- expect(source.queryByText('已有正式應付')).not.toBeInTheDocument();
  const formal=within(screen.getByRole('region',{name:'月嫂薪資與核銷明細，可左右捲動'})).getByRole('row',{name:/已確認月嫂/});
  expect(formal).toHaveTextContent('2026-11-03');expect(formal).toHaveTextContent('NT$ 30,000');
  expect(differenceResolutionClient.syncHistoricalBaseline).not.toHaveBeenCalled();
