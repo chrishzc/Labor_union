@@ -149,11 +149,12 @@ def _synthetic_subsidy_amount(monkeypatch: pytest.MonkeyPatch) -> None:
 class _ReconcileCursor:
     """Synthetic cursor for once-per-case completed refund reconciliation."""
 
-    def __init__(self, stages, cash, *, refunded=0, pending=(), overage_refunded=0, overage_pending=()):
+    def __init__(self, stages, cash, *, refunded=0, waived=0, pending=(), overage_refunded=0, overage_pending=()):
         self.connection = self
         self.stages = stages
         self.cash = cash
         self.refunded = refunded
+        self.waived = waived
         self.pending = list(pending)
         self.overage_refunded = overage_refunded
         self.overage_pending = list(overage_pending)
@@ -169,8 +170,8 @@ class _ReconcileCursor:
             self._rows = list(self.stages)
         elif "o.obligation_type='refund'" in sql and "status='open'" in sql:
             self._rows = list(self.pending) if excludes_overage else list(self.pending) + list(self.overage_pending)
-        elif "o.obligation_type='refund'" in sql and "o.status='settled'" in sql:
-            self._rows = []
+        elif "AS waived_ntd" in sql:
+            self._rows = [{"waived_ntd": self.waived}] if self.waived else []
         elif "o.direction<>%s" in sql and "o.source_obligation_identity=%s" in sql:
             self._rows = []
         elif 'client_ledger_obligation_allocations' in sql and "o.obligation_type='refund'" in sql:
@@ -274,6 +275,15 @@ def test_reconcile_already_refunded_principal_is_not_refunded_twice():
     )
     _reconcile(cursor, before={'case:first': 48000})
     assert not any('INSERT INTO client_obligations' in sql for sql, _ in cursor.statements)
+
+
+def test_reconcile_waived_principal_is_not_refunded():
+    cursor = _ReconcileCursor(
+        [_stage('case:first', 'first', 44000)], {'case:first': 48000}, waived=2000,
+    )
+    _reconcile(cursor, before={'case:first': 48000})
+    inserts = [params for sql, params in cursor.statements if 'INSERT INTO client_obligations' in sql]
+    assert len(inserts) == 1 and inserts[0][3] == 2000
 
 
 def test_reconcile_refund_reversal_reopens_desired_pending():
