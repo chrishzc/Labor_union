@@ -1,4 +1,5 @@
 """Staff owner projection for one case, including effective historical facts."""
+import json
 from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
@@ -8,6 +9,7 @@ from pymysql.connections import Connection
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.payroll.tiered_rates import funding_due_date
 from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_amount, selectable_staff_obligation
+from subsystems.orders.historical_service_accounting_workflow import HISTORICAL_COMPLETED_SCHEDULE_FAMILY
 from subsystems.staff_payables.case_accounting_query import (
     StaffAccountingAvailability, StaffAccountingItem, StaffAccountingTransaction,
 )
@@ -21,11 +23,13 @@ def query_case_staff_accounting_availability(
         cursor.execute(
             "SELECT o.status,"
             "o.staff_payment_due_date,p.current_event_id AS day_event_id,"
+            "JSON_EXTRACT(day_event.result_snapshot,'$.accounting_pending') AS attribution_accounting_pending,"
             "(SELECT receipt.id FROM historical_order_adoption_receipts receipt "
             "WHERE receipt.case_no=o.case_no AND receipt.outcome='adopted' "
             "ORDER BY receipt.id DESC LIMIT 1) AS adoption_receipt_id "
             "FROM orders o LEFT JOIN historical_service_day_projections p ON p.case_no=o.case_no "
-            "WHERE o.case_no=%s", (case_no,),
+            "LEFT JOIN historical_service_day_events day_event ON day_event.id=p.current_event_id "
+            "AND day_event.case_no=o.case_no WHERE o.case_no=%s", (case_no,),
         )
         root = cursor.fetchone()
         if root is None or (root["adoption_receipt_id"] is None and root["day_event_id"] is None
@@ -41,13 +45,26 @@ def query_case_staff_accounting_availability(
                 "AND evidence.staff_id=item.staff_id) AS source_end_date,"
                 "(SELECT COUNT(*) FROM historical_order_pairing_evidence evidence "
                 "WHERE evidence.receipt_id=%s AND evidence.assignment_id=item.assignment_id "
-                "AND evidence.staff_id=item.staff_id) AS pairing_evidence_count "
+                "AND evidence.staff_id=item.staff_id) AS pairing_evidence_count,"
+                "(SELECT MAX(day.work_date) FROM scheduling_aggregates agg "
+                "JOIN scheduling_command_receipts receipt ON receipt.case_no=agg.case_no "
+                "AND receipt.resulting_generation_id=agg.effective_generation_id "
+                "AND receipt.command_family=%s AND receipt.idempotency_key=event.idempotency_key "
+                "JOIN scheduling_rebuild_lineage lineage ON lineage.rebuild_event_id=receipt.rebuild_event_id "
+                "AND lineage.new_generation_id=receipt.resulting_generation_id "
+                "AND lineage.old_assignment_identity=CONCAT('assignment:',item.assignment_id) "
+                "JOIN staff_schedule day ON day.case_no=agg.case_no AND day.generation_id=agg.effective_generation_id "
+                "AND day.assignment_id=lineage.new_assignment_id AND day.staff_id=item.staff_id "
+                "AND day.effective_marker=1 AND day.is_work_day=1 "
+                "WHERE agg.case_no=event.case_no) AS official_end_date "
                 "FROM historical_service_day_items item "
+                "JOIN historical_service_day_events event ON event.id=item.event_id "
                 "LEFT JOIN case_staff_assignments a ON a.id=item.assignment_id "
                 "AND a.staff_id=item.staff_id AND a.case_no=%s "
                 "LEFT JOIN staff s ON s.id=item.staff_id "
                 "WHERE item.event_id=%s ORDER BY item.item_ordinal",
-                (root["adoption_receipt_id"], root["adoption_receipt_id"], case_no, root["day_event_id"]),
+                (root["adoption_receipt_id"], root["adoption_receipt_id"], HISTORICAL_COMPLETED_SCHEDULE_FAMILY,
+                 case_no, root["day_event_id"]),
             )
         else:
             cursor.execute(
@@ -87,6 +104,10 @@ def query_case_staff_accounting_availability(
         )
         obligations = tuple(cursor.fetchall())
 
+    raw_pending = root.get("attribution_accounting_pending")
+    if isinstance(raw_pending, str):
+        raw_pending = json.loads(raw_pending)
+    attribution_pending = tuple(code for code in raw_pending if isinstance(code, str)) if isinstance(raw_pending, list) else ()
     source_by_person = {}
     for row in sources:
         source_by_person.setdefault((row["assignment_id"], row["staff_id"]), []).append(row)
@@ -104,14 +125,18 @@ def query_case_staff_accounting_availability(
         formal = tuple(row for row in obligations if (row["assignment_id"], row["staff_id"]) == (assignment_id, staff_id))
         party = str((source or (formal[0] if formal else {})).get("staff_name") or "")
         pairing_evidence_count = int(source["pairing_evidence_count"]) if source is not None else 0
-        source_is_unique = source is not None and bool(source["assignment_valid"]) and pairing_evidence_count == 1
-        end_date = _availability_date(source["source_end_date"]) if source is not None and source_is_unique else None
+        official_end_date = _availability_date(source.get("official_end_date")) if source is not None else None
+        source_is_unique = source is not None and bool(source["assignment_valid"]) and (
+            pairing_evidence_count == 1 or official_end_date is not None
+        )
+        end_date = (official_end_date or _availability_date(source["source_end_date"])
+                    if source is not None and source_is_unique else None)
         reasons: list[str] = []
-        if len(person_sources) > 1 or pairing_evidence_count > 1:
+        if len(person_sources) > 1 or (pairing_evidence_count > 1 and official_end_date is None):
             reasons.append("historical_payroll_assignment_source_ambiguous")
         estimated_self_pay = estimated_subsidy = None
         if formal:
-            if not person_sources or (source is not None and (not source["assignment_valid"] or pairing_evidence_count == 0)):
+            if not person_sources or (source is not None and not source_is_unique):
                 reasons.append("historical_payroll_assignment_source_missing")
             if any(row["missing_installment_date"] for row in formal):
                 reasons.append("historical_payroll_installment_date_pending")
@@ -166,9 +191,11 @@ def query_case_staff_accounting_availability(
                 recorded_due_date=recorded_due.isoformat() if recorded_due is not None else None,
             ))
             continue
-        if not person_sources or (source is not None and (not source["assignment_valid"] or pairing_evidence_count == 0)):
+        if not person_sources or (source is not None and not source_is_unique):
             reasons.append("historical_payroll_assignment_source_missing")
         estimated_amount = None
+        if not reasons and official_end_date is not None:
+            reasons.extend(attribution_pending)
         if not reasons:
             if root["status"] == "歷史訂單－帳務完成":
                 reasons.append("historical_payroll_settled_source_required")
