@@ -132,6 +132,14 @@ def preview_client_service_end_receipt(
                         connection, case_no, for_update=lock,
                     ).customer_received
                     allocation_due = max(0, stage_due - prior_receipts)
+        else:
+            # Use the already-verified terminal event, not the bank receipt or review date.
+            cursor.execute(
+                "SELECT cancellation_date FROM order_cancellation_events WHERE case_no=%s AND id=%s" + suffix,
+                (case_no, cancellation_event_id),
+            )
+            cancellation = cursor.fetchone()
+            refund_due_date = _refund_due_date(cancellation["cancellation_date"]) if cancellation else None
         effective_account_version = 0 if account_version is None else account_version
         original_deposit = (
             query_original_terminal_deposit(cursor, case_no, cancellation_event_id)

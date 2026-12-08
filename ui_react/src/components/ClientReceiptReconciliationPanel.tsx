@@ -2,7 +2,7 @@
  * File: ClientReceiptReconciliationPanel.tsx
  * Description: 本案銀行入款待核銷沖帳工作卡，支援多筆銀行流水與應收期款手動對帳沖銷。
  */
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { clientReceiptQueryClient } from '../api/client_finance/client_receipt_query_client';
 import type { ClientReceiptQuery } from '../api/client_finance/client_receipt_query_schemas';
 import { clientReceiptReconciliationClient, type ReceiptAction, type ReceiptCommand, type ReceiptPreview, type ReceiptSelection } from '../api/client_finance/client_receipt_reconciliation_client';
@@ -13,6 +13,7 @@ import { financeAccountingClient, type CaseAccounting } from '../api/finance_imp
 import { financeImportQueryClient } from '../api/finance_import/finance_import_query_client';
 import type { FinanceBankTransaction } from '../api/finance_import/finance_import_query_schemas';
 import { bankReconciliationUnavailableReason } from '../adapters/finance/finance_import_query_adapter';
+import { FinanceImportCorrectionForm } from './FinanceImportCorrectionForm';
 
 function caseReceivableBalance(facts:ClientReceiptQuery,accounting:CaseAccounting|undefined,requiredIdentities:readonly string[]):bigint|undefined{
   if(!accounting||accounting.case_no!==facts.case_no||accounting.customer_amount_ntd==null
@@ -73,6 +74,11 @@ export function ClientReceiptReconciliationPanel({caseNo,onChanged,refreshVersio
 }){
   const [facts,setFacts]=useState<ClientReceiptQuery>();
   const [bankDetail,setBankDetail]=useState<FinanceBankTransaction>();
+  const [terminalRow,setTerminalRow]=useState<FinanceBankTransaction>();
+  const [terminalBusy,setTerminalBusy]=useState(false);
+  const terminalPending=useRef(false);
+  const reportTerminalBusy=useCallback((value:boolean)=>{terminalPending.current=value;setTerminalBusy(value);},[]);
+  const terminalPostedCase=useRef<string>(undefined);
   const [caseBalance,setCaseBalance]=useState<bigint>();
   const [pendingReasons,setPendingReasons]=useState<string[]>([]);
   const [selectedBanks,setSelectedBanks]=useState<number[]>([]);
@@ -87,12 +93,13 @@ export function ClientReceiptReconciliationPanel({caseNo,onChanged,refreshVersio
   const command=useRef<ReceiptCommand|undefined>(undefined);
   const postedReceipt=useRef<{caseNo:string;accountVersion:number;message:string;obligationIdentities:string[]}|undefined>(undefined);
   const operationPending=useRef(false);operationPending.current=busy||unknown;
-  useUnsavedChanges('客戶收款核銷',[],{busy:busy||unknown});
-  useEffect(() => { onBusyChange?.(busy || unknown); return () => onBusyChange?.(false); }, [busy, unknown, onBusyChange]);
+  useUnsavedChanges('客戶收款核銷',[],{busy:busy||unknown||terminalBusy});
+  useEffect(() => { onBusyChange?.(busy || unknown || terminalBusy); return () => onBusyChange?.(false); }, [busy, unknown, terminalBusy, onBusyChange]);
   useEffect(()=>{
-    if(operationPending.current)return;
+    if(operationPending.current||terminalPending.current)return;
     if(postedReceipt.current?.caseNo===caseNo)setResult(postedReceipt.current.message);
-    else{postedReceipt.current=undefined;setResult('');}
+    else{postedReceipt.current=undefined;setResult(terminalPostedCase.current===caseNo?'永豐入款已核銷。待退款請查閱本案帳務，尚未出款。':'');}
+    setTerminalRow(undefined);
     command.current=undefined;setAction('');
     const controller=new AbortController();setFacts(undefined);setBankDetail(undefined);setCaseBalance(undefined);setPendingReasons([]);setPreview(undefined);setError('');
     queueMicrotask(()=>{if(controller.signal.aborted)return;
@@ -129,7 +136,9 @@ export function ClientReceiptReconciliationPanel({caseNo,onChanged,refreshVersio
   },[caseNo,revision,refreshVersion,requiredBankRowId,initialObligationId]);
 
   const selectableObligations=facts?.obligations.filter(item=>isSelectableReceiptObligation(item,initialObligationId))??[];
-  const targetBankRowId=requiredBankRowId??(selectedBanks.length===1?selectedBanks[0]:facts?.bank_facts[0]?.finance_import_row_id);
+  const targetBankRowId=selectedBanks.length===1?selectedBanks[0]:undefined;
+  const eligibleTerminalRow=facts?.obligations.length===0&&targetBankRowId!==undefined&&bankDetail?.row_id===targetBankRowId
+    &&bankDetail.service_end_receipt_case_no===caseNo&&bankDetail.status==='pending'?bankDetail:undefined;
   useEffect(()=>{
     if(!facts||facts.bank_facts.length===0||selectableObligations.length>0||targetBankRowId===undefined){
       setBankDetail(undefined);
@@ -145,8 +154,12 @@ export function ClientReceiptReconciliationPanel({caseNo,onChanged,refreshVersio
   const bankTotal=facts?.bank_facts.filter(row=>selectedBanks.includes(row.finance_import_row_id)).reduce((sum,row)=>sum+BigInt(row.amount_ntd),0n)??0n;
   const dueTotal=selectableObligations.filter(row=>selectedItems.includes(row.obligation_identity)).reduce((sum,row)=>sum+BigInt(row.amount_due_ntd),0n);
   const diff=bankTotal-dueTotal;
-  const selectionHint=facts&&!selectableObligations.length
-    ? '本案目前沒有未清期款，無款項可核銷。請回案件帳務查核。'
+  const selectionHint=eligibleTerminalRow
+    ? eligibleTerminalRow.service_end_receipt_new_refund_ntd===eligibleTerminalRow.amount_ntd
+      ? `本案無開放期款。核銷本次入款 ${financeMoney(bankTotal)} 後，將建立等額一般客戶退款待結。`
+      : '本案無開放期款。請核對本次入款及預計新增的待退款。'
+    : facts&&!selectableObligations.length
+    ? facts.obligations.length===0&&selectedBanks.length>1?'終止入款請一次勾選一筆原銀行流水核對。':'本案目前沒有未清期款，無款項可核銷。請回案件帳務查核。'
     : !selectedItems.length ? '請先選擇本次要核銷的期款，再核對金額。'
     : !selectedBanks.length ? '請先選擇本次要核銷的銀行入款，再核對金額。' : '';
   const previewRows=preview&&preview.candidate.status!=='review_required' ? selectableObligations.filter(item=>selectedItems.includes(item.obligation_identity)).map(item=>{
@@ -155,7 +168,7 @@ export function ClientReceiptReconciliationPanel({caseNo,onChanged,refreshVersio
   }) : undefined;
   const allocatedTotal=previewRows?.reduce((sum,item)=>sum+item.allocated,0n)??0n;
   const caseRemaining=caseBalance===undefined||caseBalance<allocatedTotal?undefined:caseBalance-allocatedTotal;
-  const invalidate=()=>{setPreview(undefined);setAction('');command.current=undefined;postedReceipt.current=undefined;setResult('');};
+  const invalidate=()=>{setTerminalRow(undefined);setPreview(undefined);setAction('');command.current=undefined;postedReceipt.current=undefined;setResult('');};
 
   async function inspect(next:ReceiptAction='exact'){
     setBusy(true);setError('');setPreview(undefined);
@@ -242,7 +255,7 @@ export function ClientReceiptReconciliationPanel({caseNo,onChanged,refreshVersio
                             <input
                               aria-label={`納入銀行款 ${row.finance_import_row_id}`}
                               type="checkbox"
-                              disabled={busy||unknown}
+                              disabled={busy||unknown||terminalBusy}
                               checked={selectedBanks.includes(row.finance_import_row_id)}
                               onChange={event => {
                                 invalidate();
@@ -282,12 +295,12 @@ export function ClientReceiptReconciliationPanel({caseNo,onChanged,refreshVersio
                   <summary>查看／調整本次核對款項</summary>
                   {selectableObligations.length === 0 ? (
                     <div className="finance-reconciliation-empty-box">
-                      {bankDetail?.service_end_receipt_case_no === caseNo ? (
+                      {eligibleTerminalRow ? (
                         <>
-                          <p>本案已確認為「成立後未服務」，原有期款已取消。請改用永豐入款結算預覽核銷並計算待退款。</p>
+                          <p>已確認本筆可用永豐入款結算預覽，無需指定期款。</p>
                           {onOpenServiceEndReceipt && (
                             <button type="button" className="finance-btn-primary" disabled={busy || unknown}
-                              onClick={() => onOpenServiceEndReceipt(bankDetail)}>
+                              onClick={() => onOpenServiceEndReceipt(eligibleTerminalRow)}>
                               開啟成立後未服務結算預覽
                             </button>
                           )}
@@ -368,19 +381,33 @@ export function ClientReceiptReconciliationPanel({caseNo,onChanged,refreshVersio
                 )}
               </div>
 
-              {!preview && (
+              {!preview && !terminalRow && (
                 <div className="finance-recon-action-row">
                   <button
                     type="button"
                     className="finance-btn-primary finance-btn-lg"
-                    disabled={busy||unknown||!selectedBanks.length||!selectedItems.length}
-                    onClick={() => void inspect()}
+                    disabled={busy||unknown||(!eligibleTerminalRow&&(!selectedBanks.length||!selectedItems.length))}
+                    onClick={() => eligibleTerminalRow ? setTerminalRow(eligibleTerminalRow) : void inspect()}
                   >
                     核對本案入款
                   </button>
                 </div>
               )}
             </div>
+
+            {terminalRow?.service_end_receipt_case_no===caseNo&&(
+              <>
+              <FinanceImportCorrectionForm key={terminalRow.row_identity}
+                rowIdentity={terminalRow.row_identity} sourceLabel="永豐對帳單已驗證同案入款"
+                staff={[]} initialCaseNo={caseNo} serviceEndCaseNo={caseNo} lockedObligations={[]}
+                previewOnMount onBusyChange={reportTerminalBusy}
+                onPosted={()=>{terminalPostedCase.current=caseNo;reportTerminalBusy(false);setTerminalRow(undefined);setSelectedBanks([]);
+                  setRevision(value=>value+1);onChanged();}}
+              />
+              <button type="button" className="finance-btn-secondary" disabled={terminalBusy}
+                onClick={()=>setTerminalRow(undefined)}>返回選擇入款</button>
+              </>
+            )}
 
             {/* 預覽與確認核銷結果 */}
             {preview && (

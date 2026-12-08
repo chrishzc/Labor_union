@@ -513,6 +513,7 @@ class FinanceBankTransactionView(_StrictModel):
     row_id: int
     bank_memo: str | None = None
     service_end_receipt_case_no: str | None = None
+    service_end_receipt_new_refund_ntd: int | None = None
     reconciliation_records: list[FinanceBankReconciliationRecordView] = Field(default_factory=list)
     staff_subsidy_manual_review_allowed: bool = False
     staff_subsidy_batch_identity: str | None = None

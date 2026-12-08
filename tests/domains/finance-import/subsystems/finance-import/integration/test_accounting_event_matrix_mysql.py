@@ -847,12 +847,17 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(
     assert http is not None
     row: int | None = None
     case, _ = new_case()
+    refund_account = '7' * 12 + case[-4:]
+    write(
+        'INSERT INTO beclass_records(query_no,bound_case_no,refund_bank_code,refund_account_no) VALUES (%s,%s,%s,%s)',
+        (case,case,'0040000',refund_account),
+    )
     if prior_cancellation:
         cancel(case, [])
     else:
         write("UPDATE orders SET status='歷史訂單－未服務' WHERE case_no=%s", (case,))
     if import_before:
-        row, _ = stage(case, 5000, 19, incoming=True)
+        row, _ = stage(case, 12000, 19, incoming=True)
     url = f"/api/v1/orders/{case}/cancellation"
     correction = {"confirmed_service_days": [], "historical_unserved_correction": {
         "reason": "Synthetic workbook correction", "confirmed_actual_service_day_count": 0,
@@ -872,7 +877,7 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(
     assert checked(http.post(url + "/apply", json=correction, headers=key)) == corrected
     assert snapshot(case) == correction_after
     if not import_before:
-        row, _ = stage(case, 5000, 19, incoming=True)
+        row, _ = stage(case, 12000, 19, incoming=True)
     assert row is not None
 
     before = snapshot(case)
@@ -881,6 +886,7 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(
     query_url = f"/api/v1/finance-import/bank-transactions?row_id={row}&transaction_status=all"
     original, = checked(http.get(query_url))["items"]
     assert original["service_end_receipt_case_no"] == case, original
+    assert original["service_end_receipt_new_refund_ntd"] == 12000
     url = "/api/v1/finance-import/corrections"
     selection = {
         "row_identity": f"finance-import-row:{row}", "classification_type": "client_receipt",
@@ -896,7 +902,7 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(
 
     preview = checked(http.post(url + "/preview", json=selection))
     assert preview["candidate"]["allocations"] == []
-    assert preview["candidate"]["service_end_receipt"]["new_refund_ntd"] == 5000
+    assert preview["candidate"]["service_end_receipt"]["new_refund_ntd"] == 12000
     assert preview["candidate"]["service_end_receipt"]["original_deposit_ntd"] is None
     assert snapshot(case) == before
     body = {**selection, **{f"expected_{owner}_version": preview[f"{owner}_version"]
@@ -910,7 +916,7 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(
     after = snapshot(case)
     for unchanged in ("order", "schedule", "payroll"):
         assert after[unchanged] == before[unchanged]
-    assert [(item["entry_type"], item["amount_ntd"]) for item in after["ledger"]] == [("receipt", 5000)]
+    assert [(item["entry_type"], item["amount_ntd"]) for item in after["ledger"]] == [("receipt", 12000)]
     original_cash, = rows(
         "SELECT finance_import_row_id FROM client_ledger_entries WHERE case_no=%s", (case,),
     )
@@ -919,7 +925,7 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(
         item for item in before["client"] if item["direction"] == "receivable_from_client"
     ]
     assert [(item["status"], item["amount_due_ntd"]) for item in after["client"]
-            if item["obligation_type"] == "refund"] == [("open", 5000)]
+            if item["obligation_type"] == "refund"] == [("open", 12000)]
     transaction, = checked(http.get(query_url))["items"]
     assert transaction["status"] == "posted"
     from infrastructure.mysql.client_payments_query_repository import query_cancellation_accounting
@@ -927,13 +933,39 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(
     connection = mysql_adapter.get_connection()
     try:
         settlement = query_cancellation_accounting(connection, case)
-        assert settlement is not None and settlement.net_received_ntd == 5000
-        assert settlement.refund_due_ntd == 5000 and settlement.bank_refunded_ntd == 0
+        assert settlement is not None and settlement.net_received_ntd == 12000
+        assert settlement.refund_due_ntd == 12000 and settlement.bank_refunded_ntd == 0
     finally:
         connection.close()
     assert checked(http.post(url + "/apply", json=body, headers=key), 202)["replayed"] is True
     assert http.post(url + "/preview", json=selection).status_code == 409
     assert snapshot(case) == after
+    refund, = rows(
+        "SELECT obligation_identity,due_date FROM client_obligations WHERE case_no=%s AND obligation_type='refund'",
+        (case,),
+    )
+    formal_end, = rows(
+        "SELECT cancellation_date FROM order_cancellation_events WHERE case_no=%s ORDER BY id LIMIT 1",
+        (case,),
+    )
+    terminal = formal_end["cancellation_date"]
+    next_month = (terminal.replace(day=28) + timedelta(days=4)).replace(day=15)
+    assert refund["due_date"] == next_month
+    report_url = f"/api/v1/finance-reports/accounts-payable?target_month={next_month:%Y-%m}"
+    client = http
+    assert client is not None
+
+    def exported_refund_amounts() -> list[int]:
+        return [item['amount_ntd'] for item in checked(client.get(report_url))["rows"]
+                if item['payment_type'] == 'client_refund' and case in item['case_numbers']]
+    assert exported_refund_amounts() == [12000]
+    outgoing, _ = stage(case, 12000, 24, refund_account=refund_account)
+    owner_apply(f'/api/v1/orders/{case}/client-finance/refund',
+                {'finance_import_row_ids': [outgoing], 'obligation_identities': [refund['obligation_identity']]},
+                case=case, key=case + ':late-refund-payout', versions={'account': 'account_version'})
+    assert rows("SELECT status,amount_due_ntd FROM client_obligations WHERE obligation_identity=%s",
+                (refund["obligation_identity"],)) == [{"status":"settled","amount_due_ntd":0}]
+    assert exported_refund_amounts() == []
 
 
 def test_terminal_sinopac_receipt_reports_unverified_termination_without_installment_fallback() -> None:
