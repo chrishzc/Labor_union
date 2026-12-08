@@ -31,7 +31,7 @@ export const monthlyAccountingClient = {
   async marker(caseNo: string, signal?: AbortSignal) {
     return decodePayload(envelope(marker.nullable()), await transport.get(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting/historical-marker`, options(signal))).data;
   },
-  async mark(caseNo: string, reason: string, versions: Record<string, string>, key: string) {
-    return decodePayload(envelope(marker), await transport.post(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting/historical-marker`, { reason, source_versions: versions, confirmed_unverifiable: true }, { ...options(), headers: { 'Idempotency-Key': key } })).data;
+  async mark(caseNo: string, reason: string, versions: Record<string, string>, key: string, allowExistingBankEvidence = false) {
+    return decodePayload(envelope(marker), await transport.post(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting/historical-marker`, { reason, source_versions: versions, confirmed_unverifiable: true, ...(allowExistingBankEvidence ? { allow_existing_bank_evidence: true } : {}) }, { ...options(), headers: { 'Idempotency-Key': key } })).data;
   },
 };
