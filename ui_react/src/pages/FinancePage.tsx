@@ -21,7 +21,7 @@ import { HistoricalPayableEditor } from '../components/HistoricalPayableReview';
 import type { AccountingRange } from '../api/finance_import/monthly_accounting_client';
 import type { FinanceBankTransaction } from '../api/finance_import/finance_import_query_schemas';
 import { financeImportQueryClient } from '../api/finance_import/finance_import_query_client';
-import { bankReconciliationUnavailableReason, bankReviewRoute, financeImportReviewReason, isBlockedTerminalReceipt, isTaishinStaffSubsidy } from '../adapters/finance/finance_import_query_adapter';
+import { bankReconciliationUnavailableReason, bankReviewRoute, isBlockedTerminalReceipt, isTaishinStaffSubsidy } from '../adapters/finance/finance_import_query_adapter';
 import { SubsidyPeriodWorkbench } from '../components/SubsidyPeriodWorkbench';
 import { FinanceCaseAccounting } from '../components/FinanceCaseAccounting';
 import { FinanceImportCorrectionForm } from '../components/FinanceImportCorrectionForm';
@@ -680,13 +680,6 @@ export const FinancePage: React.FC = () => {
               <button type="button" className="finance-btn-secondary" onClick={refreshReviewedRow}>重新查詢原流水</button>
             </div>}
             {reviewedRow?.status === 'posted' && <p role="status">原流水已核銷，可在交易明細查閱記錄。</p>}
-            {reviewedRow && reviewRoute?.kind === 'unavailable' && reviewedRow.status === 'pending' && (
-              <section className="bank-fact-card" aria-label="未能核對原因">
-                <h4>未能核對原因</h4>
-                {!isBlockedTerminalReceipt(reviewedRow) && <p>{financeImportReviewReason(reviewedRow)}</p>}
-                <p>{bankReconciliationUnavailableReason(reviewedRow)}</p>
-              </section>
-            )}
             {reviewedRow && reviewRoute?.kind === 'service-end' && terminalReceiptCase && <FinanceImportCorrectionForm key={`service-end:${reviewedRow.row_identity}`}
               rowIdentity={reviewedRow.row_identity} sourceLabel="永豐對帳單已驗證同案入款" staff={[]}
               initialCaseNo={terminalReceiptCase} serviceEndCaseNo={terminalReceiptCase} lockedObligations={[]}
