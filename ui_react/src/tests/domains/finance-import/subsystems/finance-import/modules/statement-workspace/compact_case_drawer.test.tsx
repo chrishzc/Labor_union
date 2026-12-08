@@ -224,11 +224,13 @@ it('已保存先墊後退可用同一方案預檢並補建，不必切換方案'
  });
 });
 it.each([
- {scheme:'split', evidenceChanged:true, missingInstallments:false, button:'重新確認方案'},
- {scheme:'split', evidenceChanged:false, missingInstallments:true, button:'確認補建分期'},
- {scheme:'direct', evidenceChanged:true, missingInstallments:false, button:'重新確認方案'},
- {scheme:'split', evidenceChanged:false, missingInstallments:false, button:'儲存方案'},
-] as const)('同方案確認依帳務狀態放行 $scheme $button',async({scheme,evidenceChanged,missingInstallments,button})=>{
+ {scheme:'split', evidenceChanged:true, subsidyInstallmentNtd:12000, button:'重新確認方案'},
+ {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:null, button:'確認補建分期'},
+ {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:0, button:'確認補建分期'},
+ {scheme:'direct', evidenceChanged:true, subsidyInstallmentNtd:12000, button:'重新確認方案'},
+ {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:12000, button:'儲存方案'},
+] as const)('同方案確認依帳務狀態放行 $scheme $button $subsidyInstallmentNtd',async({scheme,evidenceChanged,subsidyInstallmentNtd,button})=>{
+ const missingInstallments = !subsidyInstallmentNtd;
  const base = facts();
  const original = {case_no:caseNo,version:1,events:[{version:1,scheme,actor:'甲',created_at:'2026-12-03T00:00:00Z'}]};
  const saved = {...original,version:2};
@@ -239,8 +241,8 @@ it.each([
   scheme_conflict:evidenceChanged,
   scheme_pending_reason:evidenceChanged ? 'subsidy_confirmation_evidence_changed' : null,
   subsidy_plan:original,
-  staff_items:[{...base.staff_items[0],funding_portions:missingInstallments ? [] : [
-   {funding_kind:'subsidy',amount_ntd:12000,due_date:null,settled_ntd:0,remaining_ntd:12000},
+  staff_items:[{...base.staff_items[0],funding_portions:subsidyInstallmentNtd === null ? [] : [
+   {funding_kind:'subsidy',amount_ntd:subsidyInstallmentNtd,due_date:null,settled_ntd:0,remaining_ntd:subsidyInstallmentNtd},
   ]}],
  });
  const order = await ordersQueryClient.getOrderDetail(caseNo);
@@ -252,7 +254,7 @@ it.each([
  });
  vi.mocked(financeAccountingClient.saveSubsidyPlan).mockResolvedValue({case_no:caseNo,applied_version:2,plan:saved});
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
- fireEvent.click(await screen.findByRole('button',{name:'設定補助方案',exact:true}));
+ fireEvent.click(await screen.findByRole('button',{name:'設定補助方案'}));
  const submit = screen.getByRole('button',{name:button});
  if (!evidenceChanged && !missingInstallments) {
   expect(submit).toBeDisabled();

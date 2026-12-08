@@ -792,7 +792,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  const serviceCompleted = orderStatus === '訂單完成' || orderStatus === '歷史訂單－服務完成'
   || orderStatus === '歷史訂單－帳務完成';
  const subsidyInstallmentsPending = planEvent?.scheme === 'split' && serviceCompleted
-  && staffItems.some(item => !item.funding_portions?.some(portion => portion.funding_kind === 'subsidy'));
+  && staffItems.some(item => !item.funding_portions?.some(portion => portion.funding_kind === 'subsidy' && portion.amount_ntd > 0));
  const confirmationEvidenceChanged = data?.scheme_pending_reason === 'subsidy_confirmation_evidence_changed';
  const reconfirmationRequired = confirmationEvidenceChanged || subsidyRefundPending || subsidyInstallmentsPending;
  const subsidyRefundSummary = summarizeRefunds(subsidyRefundItems, subsidyRefundPending ? '尚無正式退款' : '目前無退款');
