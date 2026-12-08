@@ -420,6 +420,7 @@ def query_subsidy_payable_handoff(
     complete_payroll_total: int | None = None, bank_candidate=False,
 ):
     """Borrow current Orders, owner money facts and the last saved plan; query only."""
+    from domains.finance_import.statement_archive import proves_historical_full_customer_advance
     from domains.staff_payables.subsidy_handoff import SubsidyHandoffFacts, decide_subsidy_handoff
     with connection.cursor() as cursor:
         cursor.execute(
@@ -463,7 +464,14 @@ def query_subsidy_payable_handoff(
         corrected_split_self_pay = total - case.subsidy_ntd
     proof = _load_existing_advance_correction(connection, case_no) if candidate_has_correction else (0, None, None, None, None)
     confirmed_scheme = case.scheme if case.scheme in {"split", "advance", "direct"} else None
-    if proposed_scheme is not None and not (bank_candidate and case.full_subsidy_eligibility is True):
+    historical_paid_advance = (
+        (proposed_scheme or confirmed_scheme) == 'advance' and case.historical_stages
+        and evidence is not None and proves_historical_full_customer_advance(
+            total, case.subsidy_ntd, case.customer_amount_ntd, evidence,
+        )
+    )
+    full_subsidy_eligibility = False if historical_paid_advance else case.full_subsidy_eligibility
+    if proposed_scheme is not None and not (bank_candidate and full_subsidy_eligibility is True):
         confirmed_scheme = proposed_scheme
     return decide_subsidy_handoff(SubsidyHandoffFacts(
         confirmed_scheme,
@@ -472,7 +480,7 @@ def query_subsidy_payable_handoff(
         sum(item.actual_ntd for item in staff) if staff else None,
         None if cash is None else cash['PT'], None if cash is None else cash['RT'],
         None if cash is None else cash['G'], bool(row['has_customer_subsidy_payable']),
-        case.full_subsidy_eligibility is True,
+        full_subsidy_eligibility,
         funding_conflict,
         'bank' if proposed_scheme is not None else case.subsidy_plan.confirmation_source if case.subsidy_plan else None,
         bank_candidate, bool(case.arrangement and case.arrangement.direct_confirmed),

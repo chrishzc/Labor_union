@@ -147,6 +147,84 @@ def seed_historical_accounting_case(case_no, identity, hours, cap, *, with_staff
     return staff_assignment
 
 
+@pytest.mark.parametrize('floor,paid', [(7500, True), (0, True), (0, False)])
+def test_historical_accounting_advance_recovery_and_full_coverage_guard(database, floor, paid):
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace, query_subsidy_payable_handoff
+    from infrastructure.mysql.accounts_payable_export_sources import MySqlClientRefundExportSource
+    from subsystems.finance_import.accounting_workspace import ArrangementNotReady
+
+    case = 'hist-advance-' + uuid4().hex[:12]
+    seed_historical_accounting_case(case, '補助市民', 40, 120)
+    with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+        cursor.execute("UPDATE orders SET floor_fee=%s WHERE case_no=%s", (floor, case))
+        cursor.execute(
+            "UPDATE case_pricing_events SET pricing_json=JSON_SET(pricing_json,"
+            "'$.client.covered',300,'$.payroll.covered',300) WHERE case_no=%s", (case,),
+        )
+        if paid:
+            for stage, amount in (('deposit', floor), ('first', 12000)):
+                if not amount:
+                    continue
+                identity = f'{case}:{stage}'
+                cursor.execute(
+                    "INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,"
+                    "event_type,before_amount_ntd,after_amount_ntd,after_due_date,source_event_identity,"
+                    "expected_account_version,idempotency_key,actor,reason) "
+                    "VALUES(%s,%s,%s,'receivable_from_client','established',0,%s,'2026-10-20',%s,0,%s,'test','fixture')",
+                    (identity, case, stage, amount, identity + ':source', identity + ':event'),
+                )
+                cursor.execute(
+                    "INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,"
+                    "amount_due_ntd,due_date,status,current_event_id,projection_version) "
+                    "VALUES(%s,%s,%s,'receivable_from_client',0,'2026-10-20','settled',%s,0)",
+                    (identity, case, stage, cursor.lastrowid),
+                )
+                cursor.execute(
+                    "INSERT INTO client_ledger_entries(case_no,entry_type,amount_ntd,occurred_on,"
+                    "reconciliation_reference,idempotency_key,actor,reason) "
+                    "VALUES(%s,'receipt',%s,'2026-10-20',%s,%s,'test','fixture')",
+                    (case, amount, identity + ':receipt', identity + ':receipt'),
+                )
+                cursor.execute(
+                    'INSERT INTO client_ledger_obligation_allocations'
+                    '(ledger_entry_id,obligation_identity,amount_ntd,allocation_ordinal) VALUES(%s,%s,%s,1)',
+                    (cursor.lastrowid, identity, amount),
+                )
+        connection.commit()
+        workspace = build_accounting_workspace(connection)
+        before = workspace.query(case)
+        if not paid:
+            assert before.full_subsidy_eligibility is True
+            assert workspace.preview_subsidy_plan(case, 'advance', 0).blocker == 'full_subsidy_advance_not_allowed'
+            with pytest.raises(ArrangementNotReady):
+                workspace.save_subsidy_plan(case, 'advance', 0, case + ':blocked', 'test')
+            return
+        if floor:
+            assert before.full_subsidy_eligibility is False
+            assert 'historical_client_cash_requires_review' not in before.accounting_pending_reasons
+        assert before.scheme_case_total_ntd == floor + 12000
+        assert before.subsidy_ntd == 12000
+        workspace.state.append_subsidy_plan(case, 1, 'advance', 'test', case + ':legacy-choice')
+        connection.commit()
+        preview = workspace.preview_subsidy_plan(case, 'advance', 1)
+        assert preview.blocker is None and len(preview.payables) == 1, preview
+        workspace.save_subsidy_plan(case, 'advance', 1, case + ':restore', 'test', preview.fingerprint.value)
+        assert not workspace.preview_subsidy_plan(case, 'advance', 2).payables
+        after = workspace.query(case)
+        assert 'historical_client_cash_requires_review' not in after.accounting_pending_reasons
+        refund, = [item for item in after.client_items if item.obligation_type == 'subsidy_return']
+        assert refund.expected_ntd == refund.remaining_ntd == 12000
+        cursor.execute(
+            "INSERT INTO client_refund_recipient_snapshots"
+            "(refund_obligation_identity,case_no,bank_code,bank_account,source_kind) "
+            "VALUES(%s,%s,'0040000','00000000123456','synthetic-acceptance')",
+            (refund.identity, case),
+        )
+        source = MySqlClientRefundExportSource(connection, case_query=lambda no: query_subsidy_payable_handoff(connection, no))
+        exported, = [item for item in source.load(date(2026, 12, 15)) if item.case_no == case]
+        assert exported.refund_type == 'subsidy_return' and exported.amount.amount == 12000 and exported.payable
+
+
 def save_historical_accounting_contract(key, envelope):
     destination = os.getenv('HISTORICAL_ACCOUNTING_CONTRACT_PATH')
     if not destination:

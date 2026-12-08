@@ -86,6 +86,7 @@ const accountingReasons: Record<string,string> = {
  client_refund_return_manual_correction_required: '客戶退款沖正請改用人工更正流程處理。',
  late_service_end_receipt_preview_stale: '預覽資料已過期，請重新預覽後再確認核銷。',
  historical_payable_payment_evidence_exists: '本案已有月嫂出款、核銷或結清紀錄，已凍結不可補建未付應付。',
+ historical_accounting_already_marked: '本案已標記帳務結清，不能補建退款。',
  historical_case_already_settled: '本案已完成歷史結清，不可補建或更正應付。',
  historical_payable_case_not_open: '僅「歷史訂單－服務完成」案件可補建或更正未付應付。',
  historical_payable_already_exists: '此月嫂已有正式應付紀錄，請改用「更正應付」。',

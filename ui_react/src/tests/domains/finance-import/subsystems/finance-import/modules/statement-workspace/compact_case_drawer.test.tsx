@@ -144,13 +144,18 @@ it.each(['2027-02-15',null])('方案未定的補助預估唯讀（日期 %s）�
  expect(screen.getByText('補助方案待確認')).toBeVisible();
  expect(details.queryByRole('row',{name:/補助款退還客戶|補助款轉付月嫂/})).not.toBeInTheDocument();
 });
-it('方案二已保存但沒有正式退款時，仍指出款項待建立',async()=>{
+it('方案二已保存但沒有正式退款時，直接顯示正式預檢的中文阻擋原因',async()=>{
+ vi.mocked(financeAccountingClient.previewSubsidyPlan).mockResolvedValue({
+  case_no:caseNo,scheme:'advance',plan_version:1,subsidy_ntd:12000,total_ntd:19500,
+  confirmation_only:false,payables:[],blocker:'客戶實際墊款依據不足，保留既有款項並待確認。',
+  preview_fingerprint:'b'.repeat(64),
+ });
  vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),scheme:'advance',subsidy_ntd:12000,
   client_items:facts().client_items.filter(row=>row.direction!=='payable'),
   subsidy_plan:{case_no:caseNo,version:1,events:[{version:1,scheme:'advance',actor:'synthetic',created_at:'2026-10-01T00:00:00Z'}]},
  });
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
- expect(await screen.findByText(/已確認先墊後退，正式補助退款尚未建立/)).toBeVisible();
+ expect(await screen.findByText(/正式補助退款尚未建立。客戶實際墊款依據不足/)).toBeVisible();
 });
 it.each([false,true])('方案二正式補助退款只列一次（已退 %s）',async(settled)=>{
  const subsidy={identity:'subsidy-return',obligation_type:'subsidy_return',label:'補助退款／工會代墊',
@@ -199,6 +204,24 @@ it('方案未定仍顯示補助，預檢缺件只阻擋建款且先說明本次�
  expect(screen.getByRole('alert')).toHaveTextContent('仍可儲存補助方案');
  expect(screen.getByRole('alert')).toHaveTextContent('給付金額待核對');
  expect(financeAccountingClient.saveSubsidyPlan).not.toHaveBeenCalled();
+});
+it('已保存先墊後退可用同一方案預檢並補建，不必切換方案',async()=>{
+ const original={case_no:caseNo,version:1,events:[{version:1,scheme:'advance' as const,actor:'甲',created_at:'2026-12-03T00:00:00Z'}]};
+ const saved={...original,version:2};
+ const fingerprint='a'.repeat(64);
+ vi.mocked(financeAccountingClient.previewSubsidyPlan).mockResolvedValue({case_no:caseNo,scheme:'advance',plan_version:1,
+  subsidy_ntd:12000,total_ntd:19500,confirmation_only:false,
+  payables:[{identity:'subsidy-return',recipient:'client',amount_ntd:12000,due_date:'2027-02-15'}],
+  blocker:null,preview_fingerprint:fingerprint});
+ vi.mocked(financeAccountingClient.saveSubsidyPlan).mockResolvedValue({case_no:caseNo,applied_version:2,plan:saved});
+ const onSaved=vi.fn();
+ wrapper(<FinanceSubsidyPlanForm caseNo={caseNo} source={original} allowAdvanceRecovery onSaved={onSaved} onBack={vi.fn()}/>);
+ await waitFor(()=>expect(screen.getByRole('button',{name:'確認補建退款'})).toBeEnabled());
+ fireEvent.click(screen.getByRole('button',{name:'確認補建退款'}));
+ await waitFor(()=>expect(onSaved).toHaveBeenCalledWith(saved));
+ expect(vi.mocked(financeAccountingClient.saveSubsidyPlan).mock.calls[0][1]).toEqual({
+  scheme:'advance',expected_version:1,preview_fingerprint:fingerprint,
+ });
 });
 it('一般市民可選擇方案三並預覽儲存，不建立補助應收應付',async()=>{
  const saved={case_no:caseNo,version:1,events:[{version:1,scheme:'direct' as const,actor:'甲',created_at:'2026-12-03T00:00:00Z'}]};

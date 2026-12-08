@@ -97,11 +97,17 @@ class CasePricingTerms:
         covered = min(total, self.subsidy_hours)
         return covered, total - covered
 
-    def is_full_subsidy(self, total_hours: Decimal | None) -> bool | None:
+    def is_full_subsidy(
+        self, total_hours: Decimal | None, *, floor_fee: Decimal | int | None = None,
+        customer_self_pay_ntd: int | None = None,
+    ) -> bool | None:
         if self.identity_name == "補助市民" and self.rule is IdentityRule.CITIZEN:
             # The same label denotes a general citizen in a bound legacy policy.
             return False
-        return is_full_subsidy_case(self.identity_name, total_hours, self.subsidy_hours)
+        return is_full_subsidy_case(
+            self.identity_name, total_hours, self.subsidy_hours,
+            floor_fee=floor_fee, customer_self_pay_ntd=customer_self_pay_ntd,
+        )
 
     def client_charge(self, hours: Decimal, consumed: Decimal = Decimal(0), *, apply_daily_cap: bool = True) -> int:
         volume: ServiceVolumeBasis = (

@@ -158,6 +158,7 @@ class SubsidyCoverage:
     def is_full_subsidy_order(self) -> bool:
         return is_full_subsidy_case(
             self.identity_status, self.total_service_hours, self.subsidy_hours,
+            floor_fee=self.client_floor_fee,
         ) is True
 
 
@@ -216,15 +217,21 @@ def default_daily_subsidy_hour_cap(identity_status: str) -> Decimal:
     return _DAILY_SUBSIDY_HOUR_CAPS.get(normalize_subsidy_policy_identity(identity_status), _ZERO)
 
 
-def is_full_subsidy_case(identity_status: str | None, service_hours: Decimal | None,
-                         subsidy_limit: Decimal | None) -> bool | None:
-    """FULL-01: use the case's effective limit, never a fixed identity threshold."""
+def is_full_subsidy_case(
+    identity_status: str | None, service_hours: Decimal | None, subsidy_limit: Decimal | None,
+    *, floor_fee: Decimal | int | None = None, customer_self_pay_ntd: int | None = None,
+) -> bool | None:
+    """Resolve full coverage from applicable hours and any known self-pay amounts."""
     if identity_status is None:
         return None
     identity = normalize_subsidy_policy_identity(identity_status)
     if identity not in _SUBSIDY_HOUR_CAPS:
         return None
     if identity not in {"補助市民", "原住民"}:
+        return False
+    if (floor_fee is not None and floor_fee != 0) or (
+        customer_self_pay_ntd is not None and customer_self_pay_ntd > 0
+    ):
         return False
     if service_hours is None or subsidy_limit is None:
         return None

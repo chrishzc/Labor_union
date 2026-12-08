@@ -968,7 +968,7 @@ def _full_subsidy(facts: ClientFinanceTermsFacts) -> bool:
     if facts.pricing is None:
         return facts.client_service_charge_waived
     hours = Decimal(len(facts.charge_days)) * Decimal(str(facts.service_hours_per_day))
-    return facts.pricing.is_full_subsidy(hours) is True
+    return facts.pricing.is_full_subsidy(hours, floor_fee=facts.floor_fee.amount) is True
 
 
 def _holiday_funding_pending(facts: ClientFinanceTermsFacts) -> bool:

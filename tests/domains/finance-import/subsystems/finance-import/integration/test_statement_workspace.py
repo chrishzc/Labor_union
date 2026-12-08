@@ -37,7 +37,8 @@ def test_case_list_total_preserves_unknown_and_formal_zero(
     monkeypatch.setattr(repository, "_has_client_cash", lambda *_: False)
     monkeypatch.setattr(repository, "_has_cancellation_settlement", lambda *_: False)
     monkeypatch.setattr(repository, "query_case_payment_terms", lambda *_: ClientCasePaymentTerms())
-    monkeypatch.setattr(repository, "query_case_subsidy_amount", lambda *_: SimpleNamespace(amount_ntd=None))
+    from subsystems.government_subsidy.reconciliation_register_query import SubsidyReceivableEstimate
+    monkeypatch.setattr(repository, "query_case_subsidy_amount", lambda *_: SubsidyReceivableEstimate(None, None))
     monkeypatch.setattr(repository, "query_case_pricing_total", pricing_total)
     monkeypatch.setattr(repository, "_query_evidence", lambda *_: ReconciledSubsidyEvidence())
     monkeypatch.setattr(repository, "MySqlAccountingWorkspaceState", lambda _: SimpleNamespace(
@@ -92,7 +93,8 @@ def test_case_list_producer_requires_current_formal_scheme_for_covered_collectio
     monkeypatch.setattr(repository, "query_case_payment_terms", lambda *_: ClientCasePaymentTerms(
         zero_stages=frozenset({PaymentStage.FIRST, PaymentStage.SECOND}),
     ))
-    monkeypatch.setattr(repository, "query_case_subsidy_amount", lambda *_: SimpleNamespace(amount_ntd=100))
+    from subsystems.government_subsidy.reconciliation_register_query import SubsidyReceivableEstimate
+    monkeypatch.setattr(repository, "query_case_subsidy_amount", lambda *_: SubsidyReceivableEstimate(100, None))
     monkeypatch.setattr(repository, "query_case_pricing_total", lambda *_, **__: 300)
     monkeypatch.setattr(repository, "_query_evidence", lambda *_: ReconciledSubsidyEvidence(
         (("client:1", 200),), ambiguous=evidence_ambiguous,
@@ -1067,7 +1069,7 @@ def test_historical_terms_use_effective_case_limit_and_adopted_uncapped_volume(
 
     order = dict(case_no='114000001', pricing_policy_id=1 if cap is not None else None,
                  status='歷史訂單－服務完成', actual_end_date=date(2025, 6, 20),
-                 end_date=None, service_days=10, service_hours_per_day=8, floor_fee=1000,
+                 end_date=None, service_days=10, service_hours_per_day=8, floor_fee=0,
                  client_identity_status=identity)
     pricing = (CasePricingTerms(identity, IdentityRule.SOCIAL if identity == '補助市民' else IdentityRule.CITIZEN,
                                 Decimal(cap), HourlyRates(350, 300), HourlyRates(350, 300))
@@ -1132,7 +1134,7 @@ def test_historical_terms_use_effective_case_limit_and_adopted_uncapped_volume(
             (), terms, has_client_cash=False, staff_total=total, subsidy=subsidy.amount_ntd, gross_total=total,
             evidence=ReconciledSubsidyEvidence(), arrangement=None, plan=None,
         )
-        assert total == terms.funding.service_hours * 350 + (1600 if adopted_hours is not None else 1000)
+        assert total == terms.funding.service_hours * 350
         assert result.full_subsidy and result.customer_amount == 0
         assert result.scheme_reason == 'full_subsidy_scheme_required'
         assert not result.ongoing_completed
