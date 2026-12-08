@@ -59,6 +59,7 @@ export function BankTransactionFacts({ row }: { row: FinanceBankTransaction }) {
     {memo && <p className="bank-fact-memo">{memo}</p>}
     <div className="bank-fact-grid">
       <div><span>款項用途</span><strong>{bankPurposeLabel(row)}</strong></div>
+      <div><span>本筆銀行{directionLabel(row.direction)}金額</span><strong className="bank-fact-amount">{financeMoney(row.amount_ntd)}</strong></div>
       {row.status === 'posted' && (
         <div><span>處理狀態</span><span className="bank-chip-green">已核銷 · 唯讀查閱</span></div>
       )}
@@ -80,6 +81,7 @@ export function BankTransactionReviewActions({ row, offerPairing, disabled, onBu
   type Candidate = NonNullable<FinanceBankTransaction['pairing_candidates']>[number];
   const [reviewPurpose, setReviewPurpose] = useState(false);
   const [selected, setSelected] = useState<Candidate | null>(null);
+  const [hideZeroCandidates, setHideZeroCandidates] = useState(false);
   const [reason, setReason] = useState<string | null>(null);
   const [error, setError] = useState('');
   const active = useRef(false);
@@ -117,29 +119,124 @@ export function BankTransactionReviewActions({ row, offerPairing, disabled, onBu
       onClick={() => { setReviewPurpose(value => !value); setSelected(null); setError(''); }}>
       {reviewPurpose ? '返回核對交易' : '更正出款用途'}
     </button>}
-    {!!candidates.length && <fieldset className="bank-fact-card" disabled={disabled}>
-      <legend>{reviewPurpose ? '出款用途' : '候選案件'}</legend>
-      {candidates.map(candidate => <p key={`${candidate.case_no}:${candidate.purpose}:${candidate.person_id}`}>
-        <label>
-          <input type="radio" name="bank-case-candidate" checked={selected === candidate} onChange={() => setSelected(candidate)} />
-          {candidate.case_no} · {purposeLabels[candidate.purpose]}
-          {candidate.purpose === 'staff_salary' && ` · ${candidate.person_name ?? `月嫂編號 ${candidate.person_id}`}`}
-          {' · 待核銷金額 '}
-          {candidate.outstanding_amount?.status === 'known'
-            ? financeMoney(candidate.outstanding_amount.amount_ntd)
-            : candidate.outstanding_amount?.status === 'not_established' ? '尚未建帳' : '金額待確認'}
-          {!reviewPurpose && <> · 預估補助入帳 {candidate.estimated_subsidy_payment_date ?? '—'}
-            {candidate.purpose === 'staff_salary' && <> · 預估薪資入帳 {candidate.estimated_self_funded_staff_due_date ?? '—'}</>}
-          </>}
-        </label>
-      </p>)}
-      <button type="button" className="finance-btn-primary" disabled={!selected || disabled} onClick={() => {
-        if (!selected) return;
-        void run(() => reviewPurpose && purposeReview
-          ? financeImportQueryClient.pairBankTransaction(row.row_id, selected, purposeReview.classification_version)
-          : financeImportQueryClient.pairBankTransaction(row.row_id, selected), onPaired, '配對未確認，請重新查詢。');
-      }}>{reviewPurpose ? '確認用途' : '確認配對'}</button>
-    </fieldset>}
+    {!!candidates.length && (() => {
+      const bankAmount = row.amount_ntd;
+      const exactBankAmount = BigInt(bankAmount);
+      const absolute = (amount: bigint) => amount < 0n ? -amount : amount;
+      const knownAmount = (candidate: Candidate) => candidate.outstanding_amount?.status === 'known'
+        ? BigInt(candidate.outstanding_amount.amount_ntd) : null;
+      const nearMatch = (amount: bigint | null) => amount !== null && amount > 0n && absolute(amount - exactBankAmount) <= 100n;
+      const candidateRank = (amount: bigint | null) => nearMatch(amount) ? 0 : amount === null ? 2 : amount > 0n ? 1 : 3;
+      const visibleCandidates = candidates
+        .filter(candidate => !hideZeroCandidates || knownAmount(candidate) !== 0n)
+        .sort((a, b) => {
+          const left = knownAmount(a);
+          const right = knownAmount(b);
+          const rankDifference = candidateRank(left) - candidateRank(right);
+          if (rankDifference !== 0 || left === null || right === null) return rankDifference;
+          const distanceDifference = absolute(left - exactBankAmount) - absolute(right - exactBankAmount);
+          return distanceDifference === 0n ? 0 : distanceDifference < 0n ? -1 : 1;
+        });
+      const currentSelection = visibleCandidates.find(candidate => candidate === selected);
+      const selectedAmount = currentSelection ? knownAmount(currentSelection) : null;
+      const selectedDiff = selectedAmount !== null ? selectedAmount - exactBankAmount : null;
+      return <fieldset className="bank-fact-card bank-candidate-card" disabled={disabled}>
+        <legend>{reviewPurpose ? '出款用途' : '候選案件'}</legend>
+        <div className="bank-candidate-header">
+          <div className="bank-candidate-toolbar">
+            <span className="bank-candidate-count">顯示 {visibleCandidates.length} / {candidates.length} 筆</span>
+            <label className="bank-candidate-filter">
+              <input type="checkbox" checked={hideZeroCandidates} onChange={event => {
+                setHideZeroCandidates(event.target.checked);
+                if (event.target.checked && selectedAmount === 0n) setSelected(null);
+              }} />
+              <span>隱藏 NT$ 0</span>
+            </label>
+          </div>
+        </div>
+        <div className="finance-table-container">
+          <table className="finance-table bank-candidate-table">
+            <thead>
+              <tr>
+                <th>選取</th>
+                <th>案號</th>
+                <th>款項用途</th>
+                <th>對象</th>
+                <th className="bank-candidate-num">待核銷金額</th>
+                {!reviewPurpose && <><th>預估薪資入帳</th><th>預估補助入帳</th></>}
+              </tr>
+            </thead>
+            <tbody>
+              {visibleCandidates.map(candidate => {
+                const amountVal = knownAmount(candidate);
+                const match = nearMatch(amountVal);
+                const isSelected = currentSelection === candidate;
+                const amountStatus = candidate.outstanding_amount?.status;
+                const person = candidate.purpose === 'staff_salary'
+                  ? candidate.person_name ?? `月嫂編號 ${candidate.person_id}` : null;
+                const choice = [candidate.case_no, purposeLabels[candidate.purpose], person].filter(Boolean).join(' ');
+                return <tr
+                  key={`${candidate.case_no}:${candidate.purpose}:${candidate.person_id}`}
+                  className={`bank-candidate-row${match ? ' is-match' : ''}${isSelected ? ' is-selected' : ''}`}
+                  onClick={() => !disabled && setSelected(candidate)}
+                >
+                  <td>
+                    <input
+                      type="radio"
+                      name="bank-case-candidate"
+                      aria-label={`選擇案件 ${choice}`}
+                      checked={isSelected}
+                      onChange={() => setSelected(candidate)}
+                    />
+                  </td>
+                  <td><strong>{candidate.case_no}</strong></td>
+                  <td><span className="bank-candidate-purpose">{purposeLabels[candidate.purpose]}</span></td>
+                  <td>{person ?? '—'}</td>
+                  <td className="bank-candidate-num">
+                    {amountVal !== null ? (
+                      <>
+                        <strong className={match ? 'bank-candidate-amount-match' : amountVal === 0n ? 'bank-candidate-amount-zero' : ''}>
+                          {financeMoney(amountVal)}
+                        </strong>
+                        {match && <span className="bank-candidate-match-badge">{amountVal === exactBankAmount ? '金額相同' : '相差 100 元內'}</span>}
+                      </>
+                    ) : (
+                      <span className="bank-candidate-amount-pending">
+                        {amountStatus === 'not_established' ? '尚未建帳' : '金額待確認'}
+                      </span>
+                    )}
+                  </td>
+                  {!reviewPurpose && <>
+                    <td>{candidate.purpose === 'staff_salary' ? (candidate.estimated_self_funded_staff_due_date ?? '—') : '—'}</td>
+                    <td>{candidate.estimated_subsidy_payment_date ?? '—'}</td>
+                  </>}
+                </tr>;
+              })}
+            </tbody>
+          </table>
+        </div>
+        <div className="bank-candidate-confirm-bar">
+          <div className="bank-candidate-compare">
+            <div><small>銀行{directionLabel(row.direction)}金額</small><strong className="bank-fact-amount">{financeMoney(bankAmount)}</strong></div>
+            <div><small>所選案件待核銷</small><strong>{currentSelection ? (selectedAmount !== null ? financeMoney(selectedAmount) : '金額待確認') : '尚未選擇'}</strong></div>
+            {selectedDiff !== null && (
+              <div>
+                <small>差額比對</small>
+                <strong className={nearMatch(selectedAmount) ? 'bank-candidate-amount-match' : 'bank-candidate-amount-warn'}>
+                  {`${selectedDiff === 0n ? '' : selectedDiff > 0n ? '+' : '-'}${financeMoney(absolute(selectedDiff))}`}
+                </strong>
+              </div>
+            )}
+          </div>
+          <button type="button" className="finance-btn-primary" disabled={!currentSelection || disabled} onClick={() => {
+            if (!currentSelection) return;
+            void run(() => reviewPurpose && purposeReview
+              ? financeImportQueryClient.pairBankTransaction(row.row_id, currentSelection, purposeReview.classification_version)
+              : financeImportQueryClient.pairBankTransaction(row.row_id, currentSelection), onPaired, '配對未確認，請重新查詢。');
+          }}>{reviewPurpose ? '確認用途' : '確認配對'}</button>
+        </div>
+      </fieldset>;
+    })()}
     {reason === null ? <button type="button" className="finance-btn-secondary" disabled={disabled}
       onClick={() => { setError(''); setReason(''); }}>移除誤匯入明細</button> : (
       <section className="bank-fact-card" aria-label="移除誤匯入明細">

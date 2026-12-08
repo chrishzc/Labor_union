@@ -1913,7 +1913,7 @@ it.each([
  {coverage:'12000',expected:48000,remaining:0,noncash:0},
 ])('strict client preserves subsidy coverage $coverage with remaining $remaining separately from cash and other noncash in both read views',async({coverage,expected,remaining,noncash})=>{
  const {financeAccountingClient:actualClient}=await vi.importActual<typeof import('../../../../../../../api/finance_import/finance_accounting_client')>('../../../../../../../api/finance_import/finance_accounting_client');
- const raw={...facts(),historical_stages:true,client_items:[{...facts().client_items[0],identity:'subsidy-covered-original',
+ const raw={...facts(),historical_stages:true,client_items:[{...facts().client_items[0],identity:'subsidy-covered-original',label:'原補助抵充期款',
   expected_ntd:expected,actual_ntd:36000,remaining_ntd:remaining,noncash_ntd:noncash,subsidy_covered_ntd:coverage}],transactions:[]};
  const token=vi.spyOn(sessionClient,'getToken').mockReturnValue('synthetic-contract-token');
  const request=vi.spyOn(transport,'get').mockResolvedValue({success:true,message:'ok',data:raw});
@@ -1938,7 +1938,7 @@ it.each([
    expect(drawerRow).toHaveTextContent('非現金結清 NT$ 3,000');
   }
   const registry=within(await screen.findByRole('region',{name:'歷史客戶原款項'}));
-  const registryRow=registry.getByRole('row',{name:/subsidy-covered-original/});
+  const registryRow=registry.getByRole('row',{name:/^原補助抵充期款/});
   expect(registryRow).toHaveTextContent(remaining===0?'已收 36,000 元，待收 0 元':'已收 36,000 元，待收 1,000 元');
   expect(registryRow).toHaveTextContent('補助抵充 12,000 元');
   if(noncash>0)expect(registryRow).toHaveTextContent('非現金結清 3,000 元');

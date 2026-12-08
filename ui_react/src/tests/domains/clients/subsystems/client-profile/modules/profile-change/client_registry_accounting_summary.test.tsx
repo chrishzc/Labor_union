@@ -74,7 +74,7 @@ it('shows verified historical exemption without creating periods or claiming pay
   expect(screen.queryByRole('button')).not.toBeInTheDocument();
 });
 
-it('preserves same-period original identities, dates, balances and historical payment evidence during conflicts', async () => {
+it('preserves same-period dates, balances and historical evidence without exposing source IDs', async () => {
   const original={direction:'receivable' as const,label:'第一期',party:'合成',expected_ntd:1000,
     actual_ntd:400,remaining_ntd:600,has_payment:true,version:'1',due_date:'2025-12-31',payment_stage:'first' as const};
   vi.spyOn(financeAccountingClient, 'query').mockResolvedValue({
@@ -89,16 +89,33 @@ it('preserves same-period original identities, dates, balances and historical pa
   render(<ClientRegistryAccountingSummary caseNo="SYNTHETIC-1" revision={0}/>);
   const originalRows=within(await screen.findByRole('region',{name:'歷史客戶原款項'}));
   expect(originalRows.getAllByRole('row')).toHaveLength(3);
-  expect(originalRows.getByText('original-a').closest('tr')).toHaveTextContent('2025-12-31');
-  expect(originalRows.getByText('original-a').closest('tr')).toHaveTextContent('待收 600 元');
-  expect(originalRows.getByText('source-a')).toBeInTheDocument();
-  expect(originalRows.getByText('original-b').closest('tr')).toHaveTextContent('歷史已付證據，非銀行入帳');
-  expect(originalRows.getByText('original-b').closest('tr')).toHaveTextContent('2025-12-20');
+  expect(originalRows.getByRole('row', {name:/第一期.*待收 600 元/})).toHaveTextContent('2025-12-31');
+  expect(originalRows.getByRole('row', {name:/第一期.*歷史已付證據，非銀行入帳/})).toHaveTextContent('2025-12-20');
+  expect(screen.getByRole('region',{name:'歷史客戶原款項'})).not.toHaveTextContent(/original-[ab]|source-a/);
   expect(originalRows.getByText(/2025-12-21.*沖正.*-100 元/)).toBeInTheDocument();
   expect(screen.getByRole('region',{name:'期別待確認的原收付款'})).toHaveTextContent('2025-12-22');
   expect(screen.getByRole('region',{name:'期別待確認的原收付款'})).toHaveTextContent('200 元');
+  expect(screen.getByRole('region',{name:'期別待確認的原收付款'})).not.toHaveTextContent('unallocated-a');
   expect(screen.getByText('原客戶款項與免自備判定不相容，請核對原帳。')).toBeInTheDocument();
   expect(screen.queryByText('全額補助／免自備，客戶應付 0 元')).not.toBeInTheDocument();
+});
+
+it('uses the confirmed exempt stages and keeps unclassified zero amounts as original facts', async () => {
+  const zero = {direction:'receivable' as const,party:'合成',expected_ntd:0,actual_ntd:0,
+    remaining_ntd:0,has_payment:false,version:'1',due_date:null};
+  vi.spyOn(financeAccountingClient, 'query').mockResolvedValue({
+    ...facts('direct'),historical_stages:true,zero_stages:['deposit'],transactions:[],
+    client_items:[
+      {...zero,identity:'confirmed-exempt',label:'訂金',payment_stage:'deposit'},
+      {...zero,identity:'unclassified-zero',label:'原款',payment_stage:null},
+    ],
+  });
+  render(<ClientRegistryAccountingSummary caseNo="SYNTHETIC-1" revision={0}/>);
+  const original = within(await screen.findByRole('region',{name:'歷史客戶原款項'}));
+  expect(original.getByRole('row',{name:/訂金/})).toHaveTextContent('免繳');
+  const unclassified = original.getByRole('row',{name:/^原款.*期別待確認/});
+  expect(unclassified).toHaveTextContent('期別待確認');
+  expect(unclassified).not.toHaveTextContent('免繳');
 });
 
 it('keeps each formal payable visible beside another person missing a rate and government subsidy evidence', async () => {
@@ -191,7 +208,7 @@ it.each([undefined,0,12000n])('shows original subsidy coverage %s separately wit
       ...(coverage===undefined?{}:{subsidy_covered_ntd:coverage}),
       has_payment:true,version:'1',due_date:'2026-11-15'}]});
   render(<ClientRegistryAccountingSummary caseNo="SYNTHETIC-1" revision={0}/>);
-  const row=await screen.findByRole('row',{name:/original-covered/});
+  const row=await screen.findByRole('row',{name:/^原期款/});
   expect(row).toHaveTextContent('已收 36,000 元，待收 1,000 元');
   expect(row).toHaveTextContent('非現金結清 3,000 元');
   if(coverage!=null&&coverage>0)expect(within(row).getByText('補助抵充 12,000 元')).toBeVisible();

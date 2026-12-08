@@ -461,7 +461,7 @@
   .finance-compact-case :is(.finance-case-action-bar, .finance-case-edit-tools, .finance-case-subview, .finance-advanced-reconciliation-card) button { transition: none; }
 }
 
-/* 案件帳務與核對交易：訂單狀態色塊、客戶姓名與放大銀行原始交易事實 */
+/* 帳務介面全面翻新：狀態色塊、放大銀行事實、候選案件清單與雙邊金額比對 */
 .finance-case-status-header {
   display: flex;
   flex-wrap: wrap;
@@ -550,4 +550,155 @@
   border-radius: 8px;
   padding: 10px 14px;
   margin: 0 0 12px;
+}
+
+.bank-candidate-card {
+  padding: 0;
+  overflow: hidden;
+}
+.bank-candidate-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  background: #fffbf8;
+  border-bottom: 1px solid #eadcd2;
+}
+.bank-candidate-card > legend {
+  font-weight: 800;
+  font-size: 0.98rem;
+  padding: 0;
+}
+.bank-candidate-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.bank-candidate-count {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #6f5b50;
+  background: #f4ebe4;
+  padding: 2px 10px;
+  border-radius: 999px;
+}
+.bank-candidate-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.84rem;
+  cursor: pointer;
+}
+.bank-candidate-table .bank-candidate-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.bank-candidate-row {
+  cursor: pointer;
+}
+.bank-candidate-row:hover {
+  background: #fff8f2;
+}
+.bank-candidate-row.is-match {
+  background: #f2fbf5;
+}
+.bank-candidate-row.is-selected {
+  background: #ffeede;
+}
+.bank-candidate-row.is-match.is-selected {
+  background: #dff4e7;
+}
+.bank-candidate-purpose {
+  display: inline-block;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #6a3d1f;
+  background: #f5eae1;
+  padding: 2px 8px;
+  border-radius: 6px;
+}
+.bank-candidate-amount-match {
+  color: #166c3c;
+}
+.bank-candidate-amount-zero {
+  color: #9c8a7e;
+  font-weight: 500;
+}
+.bank-candidate-amount-pending {
+  color: #a15206;
+  font-weight: 600;
+  font-size: 0.86rem;
+}
+.bank-candidate-amount-warn {
+  color: #b42318;
+}
+.bank-candidate-match-badge {
+  display: inline-block;
+  margin-left: 6px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: #166c3c;
+  background: #e6f6ec;
+  border: 1px solid #b7e4c7;
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+.bank-candidate-confirm-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  background: #fdf8f4;
+  border-top: 1px solid #eadcd2;
+}
+.bank-candidate-compare {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 20px;
+}
+.bank-candidate-compare small {
+  display: block;
+  font-size: 0.75rem;
+  color: #6f5b50;
+}
+.bank-candidate-compare strong {
+  font-size: 1.02rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.finance-pick-list {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0;
+}
+.finance-pick-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 1px solid #eadcd2;
+  border-radius: 8px;
+  background: #fdf8f4;
+  cursor: pointer;
+}
+.finance-pick-card.is-checked {
+  border-color: #b54714;
+  background: #fff5ee;
+}
+.finance-pick-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.finance-pick-amount {
+  font-size: 1.04rem;
+  font-variant-numeric: tabular-nums;
 }
