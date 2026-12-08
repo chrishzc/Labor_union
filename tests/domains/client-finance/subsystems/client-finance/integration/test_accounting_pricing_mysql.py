@@ -2810,8 +2810,10 @@ def test_historical_accounting_saves_initial_partial_service_facts_without_inven
         connection.close()
 
 
-def _seed_single_historical_accounting_correction(case_no: str, *, original_hours_per_day: int) -> tuple[int, int]:
-    person = seed_historical_accounting_case(case_no, '一般市民', 96, None, with_staff=True)
+def _seed_single_historical_accounting_correction(
+    case_no: str, *, original_hours_per_day: int, identity: str = '一般市民', subsidy_cap: int | None = None,
+) -> tuple[int, int]:
+    person = seed_historical_accounting_case(case_no, identity, 96, subsidy_cap, with_staff=True)
     assert person is not None
     staff_id, assignment_id = map(int, person)
     with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
@@ -2907,6 +2909,97 @@ def test_historical_accounting_single_service_facts_can_establish_first_payable_
         cursor.execute(payable_sql, (case_no,))
         assert len(cursor.fetchall()) == 1
         connection.rollback()
+
+
+@pytest.mark.parametrize('scenario', ['confirmed-split', 'source-end', 'missing-end', 'root-closed'])
+def test_historical_accounting_counts_creates_first_bound_payables_mysql(
+    client: TestClient, scenario: str,
+) -> None:
+    from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
+
+    case_no = 'hist-counts-initial-' + uuid4().hex[:12]
+    staff_id, _ = _seed_single_historical_accounting_correction(
+        case_no, original_hours_per_day=8, identity='補助市民', subsidy_cap=120,
+    )
+    with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+        cursor.execute("INSERT INTO staff(name) VALUES('Synthetic counts caregiver')")
+        substitute_id = int(cursor.lastrowid)
+        cursor.execute('INSERT INTO staff_payable_accounts(staff_id) VALUES(%s)', (substitute_id,))
+        cursor.execute('SELECT obligation_identity FROM staff_obligations WHERE case_no=%s', (case_no,))
+        assert not cursor.fetchall()
+        MySqlAccountingWorkspaceState(connection).append_subsidy_plan(case_no, 1, 'split', 'test', case_no + ':split')
+        if scenario == 'missing-end':
+            cursor.execute('UPDATE orders SET actual_end_date=NULL,end_date=NULL WHERE case_no=%s', (case_no,))
+        elif scenario == 'source-end':
+            cursor.execute('UPDATE orders SET actual_end_date=NULL WHERE case_no=%s', (case_no,))
+        elif scenario == 'root-closed':
+            _mark_single_historical_closed(cursor, case_no)
+        connection.commit()
+
+    path = f'/api/v1/orders/{case_no}/historical-service-accounting/attribution'
+    body = {
+        'caregivers': [
+            {'staff_id': staff_id, 'actual_service_days': 8},
+            {'staff_id': substitute_id, 'actual_service_days': 4},
+        ],
+        'evidence': 'Original historical day counts by caregiver',
+    }
+    if scenario in ('missing-end', 'root-closed'):
+        preview = client.post(path + '/preview', json=body)
+        assert preview.status_code == 422, preview.text
+        assert preview.json()['detail']['error']['code'] == (
+            'historical_accounting_already_marked' if scenario == 'root-closed'
+            else 'historical_attribution_funding_review_required'
+        )
+        with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+            cursor.execute('SELECT obligation_identity FROM staff_obligations WHERE case_no=%s', (case_no,))
+            assert not cursor.fetchall()
+        return
+
+    preview = post(client, path + '/preview', body, case_no + ':preview')
+    assert not preview['accounting_pending'], preview
+    assert [(item['staff_id'], item['entitlement_ntd']) for item in preview['caregivers']] == [
+        (staff_id, 22400), (substitute_id, 11200),
+    ]
+    command = {**body, 'preview_fingerprint': preview['preview_fingerprint'], 'reason': 'Adopt verified day counts'}
+    if scenario == 'confirmed-split':
+        with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+            cursor.execute("UPDATE orders SET actual_end_date='2026-10-21' WHERE case_no=%s", (case_no,))
+            connection.commit()
+        stale = client.post(path + '/apply', json=command, headers={'Idempotency-Key': case_no + ':stale'})
+        assert stale.status_code == 409, stale.text
+        assert stale.json()['detail']['error']['code'] == 'historical_attribution_preview_stale'
+        with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+            cursor.execute('SELECT obligation_identity FROM staff_obligations WHERE case_no=%s', (case_no,))
+            assert not cursor.fetchall()
+        new_preview = post(client, path + '/preview', body, case_no + ':fresh-preview')
+        command['preview_fingerprint'] = new_preview['preview_fingerprint']
+
+    receipt = post(client, path + '/apply', command, case_no + ':apply')
+    assert receipt['staff_obligation_amount_ntd'] == 33600
+    assert not receipt['accounting_pending'], receipt
+    assert post(client, path + '/apply', command, case_no + ':apply')['replayed'] is True
+    with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+        cursor.execute(
+            'SELECT staff_id,amount_due_ntd FROM staff_obligations WHERE case_no=%s ORDER BY staff_id', (case_no,),
+        )
+        assert [(row['staff_id'], row['amount_due_ntd']) for row in cursor.fetchall()] == [
+            (staff_id, 22400), (substitute_id, 11200),
+        ]
+        cursor.execute(
+            'SELECT o.staff_id,i.funding_kind,i.amount_ntd,i.due_date FROM staff_obligation_installments i '
+            'JOIN staff_obligations o ON o.obligation_identity=i.obligation_identity '
+            'WHERE o.case_no=%s ORDER BY o.staff_id,i.funding_kind', (case_no,),
+        )
+        assert [(row['staff_id'], row['funding_kind'], row['amount_ntd'], row['due_date'])
+                for row in cursor.fetchall()] == [
+            (staff_id, 'client', 0, date(2026, 12, 15)),
+            (staff_id, 'subsidy', 22400, date(2026, 12, 15)),
+            (substitute_id, 'client', 0, date(2026, 12, 15)),
+            (substitute_id, 'subsidy', 11200, date(2026, 12, 15)),
+        ]
+        cursor.execute('SELECT id FROM staff_schedule WHERE case_no=%s', (case_no,))
+        assert not cursor.fetchall()
 
 
 @pytest.mark.parametrize('closed', [False, True], ids=['first-payable', 'root-closed'])

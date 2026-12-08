@@ -308,8 +308,8 @@ class HistoricalServiceAccountingRepository(Protocol):
     ) -> HistoricalOrderActualStartDateFacts: ...
 
     def load_attribution(
-        self, case_no: str, staff_ids: tuple[int, ...], *, for_update: bool, single_calendar: bool = False,
-        calendar_completed_on: date | None = None,
+        self, case_no: str, staff_ids: tuple[int, ...], *, for_update: bool,
+        initial_completed_on: date | None = None,
     ) -> tuple[
         HistoricalServiceAccountingFacts, PayrollTermsSourceFacts, int, dict[int, str],
         tuple[tuple[int, int], ...], tuple[tuple[str, int, int, int], ...],
@@ -326,7 +326,7 @@ class HistoricalServiceAccountingRepository(Protocol):
         self, schedule: SchedulingGenerationCandidate, facts: HistoricalFormalScheduleFacts, *, for_update: bool,
     ) -> None: ...
 
-    def price_initial_calendar(
+    def price_initial_historical_attribution(
         self, comparison: HistoricalServiceAccountingCandidate, completed_on: date, *, for_update: bool,
     ) -> tuple[HistoricalServiceAccountingCandidate, HistoricalFundingSchedule]: ...
 
@@ -384,14 +384,12 @@ class HistoricalServiceAccountingWorkflow:
         ):
             raise ValueError("historical_attribution_days_invalid")
         single_calendar = len(days) == 1 and intent.service_dates_by_staff is not None
-        if intent.service_dates_by_staff is not None:
-            last_selected_day = max((day for row in intent.service_dates_by_staff for day in row.service_dates), default=None)
-            attribution = self._repository.load_attribution(
-                intent.case_no, tuple(sorted(days)), for_update=lock, single_calendar=single_calendar,
-                calendar_completed_on=last_selected_day,
-            )
-        else:
-            attribution = self._repository.load_attribution(intent.case_no, tuple(sorted(days)), for_update=lock)
+        initial_completed_on = max(
+            (day for row in (intent.service_dates_by_staff or ()) for day in row.service_dates), default=None,
+        )
+        attribution = self._repository.load_attribution(
+            intent.case_no, tuple(sorted(days)), for_update=lock, initial_completed_on=initial_completed_on,
+        )
         facts, source, current_days, people, payable_versions, manual_amounts, previous_funding, pending = attribution
         if "historical_attribution_funding_review_required" in pending and intent.service_dates_by_staff is None:
             raise ValueError("historical_attribution_funding_review_required")
@@ -444,11 +442,20 @@ class HistoricalServiceAccountingWorkflow:
                 "dates": [item.payload() for item in _canonical_schedule_dates(intent.service_dates_by_staff)],
             }}
         initial_funding_rows: list[tuple[int, str, int, int, date | None]] = []
-        if schedule is not None and not pending and source is not None and not source.existing_obligations:
-            completed_on = max(item.service_dates[-1] for item in schedule.assignments)
-            comparison, initial_funding = self._repository.price_initial_calendar(
+        initial_accounting_payload: dict[str, object] = {}
+        if not pending and not source.existing_obligations:
+            completed_on = (max(item.service_dates[-1] for item in schedule.assignments)
+                            if schedule is not None else facts.completed_on)
+            if completed_on is None:
+                raise ValueError("historical_attribution_funding_review_required")
+            comparison, initial_funding = self._repository.price_initial_historical_attribution(
                 comparison, completed_on, for_update=lock,
             )
+            initial_accounting_payload["initial_accounting"] = {
+                "completed_on": completed_on.isoformat(),
+                "due_date": initial_funding.due_date.isoformat() if initial_funding.due_date else None,
+                "pending_reason": initial_funding.pending_reason,
+            }
             if initial_funding.due_date is None or initial_funding.pending_reason == "historical_payroll_funding_conflict":
                 pending = ("historical_attribution_funding_review_required",)
             else:
@@ -473,10 +480,13 @@ class HistoricalServiceAccountingWorkflow:
                         ):
                             initial_funding_rows.append((person.staff_id, part.funding_kind, part.amount, 0, part.due_date))
         if pending:
+            if schedule is None and "historical_attribution_funding_review_required" in pending:
+                raise ValueError("historical_attribution_funding_review_required")
             return HistoricalAttributionPreview(
                 comparison, None, fingerprint_payload({
                     "comparison": comparison.fingerprint.value, "pending": pending,
-                    "staff_payables": payable_versions, "evidence": intent.evidence, **schedule_payload,
+                    "staff_payables": payable_versions, "evidence": intent.evidence,
+                    **initial_accounting_payload, **schedule_payload,
                 }), facts.lifecycle_status is OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
                 accounting_pending=pending, formal_schedule=schedule, order_actual_start_date_change=start_date_change,
             )
@@ -530,7 +540,7 @@ class HistoricalServiceAccountingWorkflow:
             "staff_payables": payable_versions, "manual_amounts": manual_amounts, "evidence": intent.evidence,
             "funding": tuple((*row[:-1], row[-1].isoformat() if row[-1] else None) for row in funding),
             "original_funding": tuple((*row[:-1], row[-1].isoformat() if row[-1] else None) for row in original_funding),
-            **schedule_payload,
+            **initial_accounting_payload, **schedule_payload,
         }), reopen, manual_amounts, tuple(funding), tuple(original_funding),
             (), formal_schedule=schedule, order_actual_start_date_change=start_date_change)
 
