@@ -418,7 +418,7 @@ def _payment_due_date(root, pricing=None, service_day_count=None, service_end_da
     hours_per_day = root.get("service_hours_per_day")
     hours = Decimal(str(days)) * Decimal(str(hours_per_day)) if days and hours_per_day else None
     limit = pricing.subsidy_hours if pricing is not None else default_subsidy_hour_cap(identity or "")
-    full_subsidy = is_full_subsidy_case(identity, hours, limit)
+    full_subsidy = is_full_subsidy_case(identity, hours, limit, floor_fee=root.get("floor_fee"))
     return existing if full_subsidy is None else funding_due_date(completed_on, directly_subsidized=full_subsidy)
 
 

@@ -358,7 +358,7 @@ def test_formal_completion_forms_baseline_payment_date_without_a_subsidy_plan(mo
     ]
 
 
-def test_formal_completion_skips_accounting_sync_when_case_intervened(monkeypatch):
+def test_formal_completion_skips_rebuild_but_checks_refund_owner_when_case_intervened(monkeypatch):
     connection = _SqlConnection()
     request = _request()
     called = []
@@ -371,7 +371,7 @@ def test_formal_completion_skips_accounting_sync_when_case_intervened(monkeypatc
 
     MySqlOrderAutoCompletionRepository(connection).synchronize_completion_accounting(request, 77)
 
-    assert called == []
+    assert called == ["client"]
     assert connection.cursor_value.statements == []
 
 

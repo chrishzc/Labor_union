@@ -37,10 +37,32 @@ import { bankReconciliationUnavailableReason, financeImportReviewReason, isTaish
 import { AccountingParametersCard } from './AccountingParametersCard';
 import { AccountingParametersDrawer } from './AccountingParametersDrawer';
 import { accountingPricingClient, type CasePricing } from '../api/client_finance/accounting_pricing_client';
-import {accountingReason,fullSubsidyPlanLabels,fullSubsidyDirectTarget,isDirectSubsidyArrangement,unallocatedPaymentLabel} from './case_accounting_presentation';
+import {accountingReason,formatAccountingReasonForUser,isChineseUserMessage,fullSubsidyPlanLabels,fullSubsidyDirectTarget,isDirectSubsidyArrangement,unallocatedPaymentLabel} from './case_accounting_presentation';
 import './FinanceCaseAccounting.css';
 import { OrderAttributionFundingReview } from './OrderAttributionFundingReview';
 import './FinanceCompactCase.css';
+
+function AdvanceRefundPending({caseNo, version}: {caseNo: string; version: number}) {
+ const [reason, setReason] = useState('正在檢查未建立原因。');
+ useEffect(() => {
+  const controller = new AbortController();
+  setReason('正在檢查未建立原因。');
+  void financeAccountingClient.previewSubsidyPlan(caseNo, {
+   scheme: 'advance', expected_version: version,
+  }, controller.signal).then(preview => {
+   if (controller.signal.aborted) return;
+   setReason(preview.manual_adjustment_reminder ||
+    (preview.blocker ? formatAccountingReasonForUser(preview.blocker,
+       isChineseUserMessage(preview.blocker) ? preview.blocker : undefined)
+     : preview.confirmation_only ? '服務尚未正式結束。'
+     : preview.payables.length ? '已符合條件，可到補助方案重新確認並補建退款。' : '請確認本案補助金額及現有退款明細。'));
+  }).catch(() => {
+   if (!controller.signal.aborted) setReason('暫時無法取得未建立原因，請重新讀取案件。');
+  });
+  return () => controller.abort();
+ }, [caseNo, version]);
+ return <p role="status">已確認先墊後退，正式補助退款尚未建立。{reason}</p>;
+}
 
 const TAIWAN_BANKS: Record<string, string> = {
   '004': '臺灣銀行', '005': '土地銀行', '006': '合作金庫', '007': '第一銀行', '008': '華南銀行', '009': '彰化銀行',
@@ -755,7 +777,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
    || (selected === 'advance' && !hasFormalSubsidyRefund && payment.recipient === 'client')));
  const hasPositiveSubsidy = data?.subsidy_ntd != null && data.subsidy_ntd > 0;
  const orderStatus=state.order?.order_status;
- const subsidyRefundPending = selected === 'advance' && !hasFormalSubsidyRefund;
+ const subsidyRefundPending = (selected === 'advance' || data?.subsidy_plan?.events.at(-1)?.scheme === 'advance') && !hasFormalSubsidyRefund;
  const subsidyRefundSummary = summarizeRefunds(subsidyRefundItems, subsidyRefundPending ? '尚無正式退款' : '目前無退款');
  const generalRefundSummary = summarizeRefunds(generalRefundItems, '目前無退款');
  const showUnassignedSubsidyEstimate = !selected && hasPositiveSubsidy;
@@ -1245,7 +1267,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
     {staffSubsidyPortions.length > 0 && <p>原出款與核銷明細見月嫂薪資。</p>}
   </section>}
   {subsidyRefundPending &&
-    <p role="status">已確認先墊後退，正式補助退款尚未建立。可開啟補助退款方案查看給付預檢。</p>}
+    <AdvanceRefundPending key={initialCase} caseNo={initialCase} version={data.subsidy_plan?.version ?? 0}/>}
   {subsidyEstimate && <p>
     預估補助給付 {money(subsidyEstimate.amount_ntd)} · {subsidyEstimate.party || '收款對象待確認'}
     {' · '}{subsidyEstimate.due_date ?? '日期待確認'}
@@ -1288,7 +1310,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
   {onOpenGovernmentList && <button type="button" className="finance-btn-link" disabled={accountingBusy}
     onClick={onOpenGovernmentList}>前往政府補助清單</button>}
  </div></details>
- </div>{view==='plan'&&data.subsidy_plan&&<FinanceSubsidyPlanForm key={initialCase} caseNo={initialCase} source={data.subsidy_plan} subsidyAmount={data.subsidy_ntd} bankMemos={data.bank_memos??[]} arrangement={data.arrangement} fullSubsidy={data.full_subsidy === true || data.full_subsidy_eligibility === true} onBack={back} onSaved={()=>{setView(null);refreshAfterAccountingChange();}}/>}
+ </div>{view==='plan'&&data.subsidy_plan&&<FinanceSubsidyPlanForm key={initialCase} caseNo={initialCase} source={data.subsidy_plan} subsidyAmount={data.subsidy_ntd} bankMemos={data.bank_memos??[]} arrangement={data.arrangement} allowAdvanceRecovery={subsidyRefundPending} fullSubsidy={data.full_subsidy === true || data.full_subsidy_eligibility === true} onBack={back} onSaved={()=>{setView(null);refreshAfterAccountingChange();}}/>}
  </>}
  </section>;
 }

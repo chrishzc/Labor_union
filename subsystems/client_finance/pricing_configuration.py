@@ -335,7 +335,7 @@ def _base_pricing_impact(terms: CasePricingTerms, facts: CasePricingFacts, *,
                 staff_covered += covered_amount
                 staff_excess += excess_amount
                 consumed += person.hours
-        full_subsidy = facts.historical and terms.is_full_subsidy(hours) is True
+        full_subsidy = facts.historical and terms.is_full_subsidy(hours, floor_fee=facts.floor_fee) is True
         staff_total = staff_covered + staff_excess + facts.floor_fee + facts.payroll_adjustment
         if facts.historical and (not facts.historical_people or any(person.hours is None for person in facts.historical_people)):
             staff_covered = staff_excess = staff_total = None
@@ -355,7 +355,7 @@ def _base_pricing_impact(terms: CasePricingTerms, facts: CasePricingFacts, *,
         TieredPayrollRate(terms.payroll.covered, terms.payroll.excess, terms.subsidy_hours, terms.rule.value == "social", terms.daily_subsidy_hours),
     )
     staff_total = staff_covered + staff_excess + facts.floor_fee + facts.payroll_adjustment
-    if terms.is_full_subsidy(total_hours):
+    if terms.is_full_subsidy(total_hours, floor_fee=facts.floor_fee, customer_self_pay_ntd=int(excess > 0)):
         subsidy = calculate_case_total_amount(terms, service_hours, facts.floor_fee)
         return PricingImpact(covered, excess, 0, staff_covered, staff_excess, staff_total, subsidy, 0)
 
@@ -404,7 +404,8 @@ def pricing_impact(terms: CasePricingTerms, facts: CasePricingFacts, *,
     staff_premium = _holiday_premium(terms, facts, payroll=True)
     total = case_total_amount(replace(facts, terms=terms))
     hours = facts.historical_service_hours if facts.historical_service_hours is not None else sum((day.hours for day in facts.days), Decimal(0))
-    full_subsidy = terms.is_full_subsidy(hours)
+    full_subsidy = terms.is_full_subsidy(hours, floor_fee=facts.floor_fee,
+                                          customer_self_pay_ntd=int((base.excess_hours or 0) > 0))
     subsidy = base.subsidy_amount
     if full_subsidy and facts.historical_service_hours is None:
         subsidy = calculate_case_total_amount(terms, tuple((day.hours, False) for day in facts.days), facts.floor_fee)

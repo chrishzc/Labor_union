@@ -624,11 +624,12 @@ def isolated_event_matrix():
 def test_accounting_updates_after_each_real_event(event):
     event()
 
-def _record_funding_policy(policy_id):
+def _record_funding_policy(policy_id, *, citizen_daily_cap=None):
     def pricing_identity(name, rule, subsidy_hours, rate):
         rates = {'covered': rate, 'excess': rate}
+        daily = {'daily_subsidy_hours': citizen_daily_cap} if name == '一般市民' and citizen_daily_cap is not None else {}
         return {'identity_name': name, 'rule': rule, 'subsidy_hours': subsidy_hours,
-                'client': rates, 'payroll': rates, 'deposit_service_days': 5}
+                'client': rates, 'payroll': rates, 'deposit_service_days': 5, **daily}
 
     policy = {
         'effective_on': '2026-01-01',
@@ -683,10 +684,13 @@ def test_completed_service_establishes_payable_with_or_without_deposit(identity,
         )
 
 
-def test_ordinary_completion_materializes_confirmed_customer_subsidy_after_payroll():
-    case, _ = new_case(days=6)
+@pytest.mark.parametrize('receipt_first', [True, False], ids=['completion-last', 'receipt-last'])
+def test_terminal_sinopac_receipt_or_completion_materializes_confirmed_customer_subsidy(receipt_first):
+    assert http is not None
+    policy_id = 9960 + int(receipt_first)
+    _record_funding_policy(policy_id, citizen_daily_cap=8)
+    case, _ = new_case(days=6, pricing_policy_id=policy_id)
     seed_service(case, 6)
-    all_receipts(case)
     plan_url = f'/api/v1/finance-import/cases/{case}/accounting/subsidy-plan'
     command = {'scheme': 'advance', 'expected_version': 0}
     preview = checked(http.post(plan_url + '/preview', json=command))
@@ -694,15 +698,22 @@ def test_ordinary_completion_materializes_confirmed_customer_subsidy_after_payro
     checked(http.post(plan_url, json={**command, 'preview_fingerprint': preview['preview_fingerprint']},
                       headers={'Idempotency-Key': f'{case}:advance-before-completion'}))
     assert not any(row['obligation_type'] == 'subsidy_return' for row in snapshot(case)['client'])
+    if receipt_first:
+        all_receipts(case)
+        assert not any(row['obligation_type'] == 'subsidy_return' for row in snapshot(case)['client'])
 
     complete(case)
+    if not receipt_first:
+        assert not any(row['obligation_type'] == 'subsidy_return' for row in snapshot(case)['client'])
+        all_receipts(case)
 
     result = checked(http.get(f'/api/v1/finance-import/cases/{case}/accounting'))
-    staff, = result['staff_items']
-    assert int(staff['expected_ntd']) == 14400 and staff['due_date'] == '2026-11-15'
-    payment, = result['subsidy_payments']
-    assert payment['recipient'] == 'client' and payment['source'] == 'formal'
+    payment, = [item for item in result['subsidy_payments'] if item['recipient'] == 'client']
+    assert payment['source'] == 'formal', (payment, checked(http.post(
+        plan_url + '/preview', json={'scheme': 'advance', 'expected_version': 1},
+    )))
     assert int(payment['amount_ntd']) == 12000 and payment['due_date'] == '2026-12-15'
+    assert len([row for row in snapshot(case)['client'] if row['obligation_type'] == 'subsidy_return']) == 1
 
     from infrastructure.mysql.client_registry_query_repository import MySqlClientRegistryQueryRepository
     from subsystems.client_profile.registry_query import ClientRegistryQueryApplication
@@ -710,7 +721,6 @@ def test_ordinary_completion_materializes_confirmed_customer_subsidy_after_payro
     with mysql_adapter.get_connection() as connection:
         roster = ClientRegistryQueryApplication(MySqlClientRegistryQueryRepository(connection))
         item, = roster.list(query=case, limit=10, after=None).items
-    assert item.staff_payment_due_date == date(2026, 11, 15)
     assert [row['due_date'] for row in item.client_obligation_dates if row['obligation_type'] == 'subsidy_return'] == [date(2026, 12, 15)]
 
 

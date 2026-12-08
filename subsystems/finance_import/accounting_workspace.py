@@ -454,6 +454,7 @@ class AccountingWorkspace:
             staff_total=sum(item.expected_ntd for item in staff_due) if staff_due else None,
             subsidy=subsidy, gross_total=gross_total, evidence=evidence,
             arrangement=arrangement, plan=plan, case_total_available=self.case_total is not None,
+            subsidy_amount_manual=bool(subsidy_detail and getattr(subsidy_detail, "manually_controlled", False)),
         )
         subsidy = collection.subsidy
         funding = terms.funding

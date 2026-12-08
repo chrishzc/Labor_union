@@ -207,11 +207,14 @@ def _staff_payment_due_date(
     client_payable = sum(stage.amount.amount for stage in client_finance.payload.stage_plans)
     hours = sum((Decimal(str(item.actual_hours)) for item in scheduling.assignments), Decimal(0))
     pricing = facts.client_finance.pricing
+    floor_fee = facts.order_terms.floor_fee.amount
     if pricing is not None:
-        full_subsidy = pricing.is_full_subsidy(hours) is True
+        full_subsidy = pricing.is_full_subsidy(hours, floor_fee=floor_fee) is True
     else:
         identity = facts.client_finance.identity_status
-        full_subsidy = is_full_subsidy_case(identity, hours, default_subsidy_hour_cap(identity or "")) is True
+        full_subsidy = is_full_subsidy_case(
+            identity, hours, default_subsidy_hour_cap(identity or ""), floor_fee=floor_fee,
+        ) is True
     return calculate_staff_payment_due_date(service_end, client_payable, full_subsidy)
 
 

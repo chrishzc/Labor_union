@@ -480,10 +480,11 @@ def query_case_list_accounting(connection: _CursorConnection, case_no: str, orde
     terms = query_case_payment_terms(connection, case_no)
     plan = state.subsidy_plan(case_no)
     gross_total = query_case_pricing_total(connection, case_no)
+    subsidy_detail = query_case_subsidy_amount(connection, case_no)
     collection = resolve_case_collection(
         client_items, terms,
         has_client_cash=_has_client_cash(connection, case_no), staff_total=staff_total,
-        subsidy=query_case_subsidy_amount(connection, case_no).amount_ntd,
+        subsidy=subsidy_detail.amount_ntd, subsidy_amount_manual=subsidy_detail.manually_controlled,
         gross_total=gross_total,
         evidence=_query_evidence(connection, case_no),
         arrangement=state.arrangement(case_no), plan=plan,
@@ -727,11 +728,13 @@ def _query_case_list_chunk(
             plan, arrangement = _value(workspace[case_no])
             case_terms = _value(terms[case_no])
             gross_total = _value(_value(pricing[case_no])[0])
-            subsidy = _value(subsidies[case_no]).amount_ntd
+            subsidy_detail = _value(subsidies[case_no])
+            subsidy = subsidy_detail.amount_ntd
             evidence = _assemble_evidence(ledger_rows, staff_rows, case_no in government, case_no in cross_case)
             collection = resolve_case_collection(
                 items, case_terms, has_client_cash=case_no in cash, staff_total=staff_total,
                 subsidy=subsidy, gross_total=gross_total, evidence=evidence, arrangement=arrangement, plan=plan,
+                subsidy_amount_manual=subsidy_detail.manually_controlled,
             )
             projection = _CaseListProjection(items, staff_total, staff_names, case_terms, gross_total, collection)
             if projection.historical_mismatch():

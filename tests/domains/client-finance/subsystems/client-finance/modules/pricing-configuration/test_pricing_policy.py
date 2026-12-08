@@ -148,17 +148,19 @@ def test_covered_rates_match_and_excess_tiers_remain_independent():
     assert impact.subsidy_return_amount == 0
 
 
-@pytest.mark.parametrize(("identity", "rule", "limit", "partial_due", "partial_return"), [
-    ("補助市民", IdentityRule.SOCIAL, 120, 1350, 0),
-    ("原住民", IdentityRule.CITIZEN, 80, 29000, 27650),
+@pytest.mark.parametrize(("identity", "rule", "limit", "floor", "current_due", "current_return", "partial_due", "partial_return"), [
+    ("補助市民", IdentityRule.SOCIAL, 120, 0, 0, 0, 350, 0),
+    ("原住民", IdentityRule.CITIZEN, 80, 0, 0, 0, 28000, 27650),
+    ("補助市民", IdentityRule.SOCIAL, 120, 1000, 1000, 0, 1350, 0),
+    ("原住民", IdentityRule.CITIZEN, 80, 1000, 29000, 28000, 29000, 27650),
 ])
-def test_case_pricing_query_and_preview_use_full_subsidy_funding(
-    identity, rule, limit, partial_due, partial_return,
+def test_case_pricing_query_and_preview_separate_floor_from_subsidy(
+    identity, rule, limit, floor, current_due, current_return, partial_due, partial_return,
 ):
     rates = HourlyRates(350, 350)
     current = CasePricingTerms(identity, rule, Decimal(limit), rates, rates)
     facts = CasePricingFacts("case-1", 0, (1, 2, 3), current, "policy",
-        tuple(PricingServiceDay(date(2026, 10, day), Decimal(8)) for day in range(1, 11)), 1000)
+        tuple(PricingServiceDay(date(2026, 10, day), Decimal(8)) for day in range(1, 11)), floor)
 
     class Repository:
         accounting_pending = ()
@@ -170,8 +172,8 @@ def test_case_pricing_query_and_preview_use_full_subsidy_funding(
 
     application = PricingConfigurationApplication(Repository(), lambda: pytest.fail("preview opened transaction"))
     _, impact = application.query_case("case-1")
-    assert (impact.client_amount, impact.subsidy_amount, impact.subsidy_return_amount) == (0, 29000, 0)
-    assert impact.staff_total_amount == 29000
+    assert (impact.client_amount, impact.subsidy_amount, impact.subsidy_return_amount) == (current_due, 28000, current_return)
+    assert impact.staff_total_amount == 28000 + floor
 
     candidate = replace(current, subsidy_hours=Decimal(79))
     preview = application.preview_case("case-1", candidate, 0)

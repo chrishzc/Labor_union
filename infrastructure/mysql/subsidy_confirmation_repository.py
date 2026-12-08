@@ -542,8 +542,16 @@ def preview_manual_subsidy_plan(
     from infrastructure.mysql.payroll_installments import is_unpaid_client_only_installment, query_subsidy_completion_date
     from infrastructure.mysql.staff_payout_repository import _funding_settlements
     case = build_accounting_workspace(connection).query(case_no, for_update=for_update)
-    full_subsidy = getattr(case, 'full_subsidy_eligibility', None) is True
+    from domains.finance_import.statement_archive import proves_historical_full_customer_advance
+
     evidence = getattr(case, 'reconciled_subsidy_evidence', None)
+    historical_paid_advance = (
+        scheme == 'advance' and getattr(case, 'historical_stages', False) and evidence is not None
+        and proves_historical_full_customer_advance(
+            case.scheme_case_total_ntd, case.subsidy_ntd, case.customer_amount_ntd, evidence,
+        )
+    )
+    full_subsidy = getattr(case, 'full_subsidy_eligibility', None) is True and not historical_paid_advance
     has_subsidy_cash_conflict = bool(
         evidence is not None
         and (evidence.government_received or evidence.staff_payouts or evidence.customer_refunds)
@@ -593,6 +601,8 @@ def preview_manual_subsidy_plan(
             blocker = handoff.client_subsidy_reason if scheme == 'advance' else handoff.staff_subsidy_reason
             if not blocker and completed_on is None:
                 blocker = 'subsidy_service_end_missing'
+            if not blocker and scheme == 'advance' and getattr(case, 'historical_marker', None) is not None:
+                blocker = 'historical_accounting_already_marked'
             if not blocker and scheme == 'advance':
                 cursor.execute(
                     "SELECT obligation_identity,status FROM client_obligations WHERE case_no=%s "

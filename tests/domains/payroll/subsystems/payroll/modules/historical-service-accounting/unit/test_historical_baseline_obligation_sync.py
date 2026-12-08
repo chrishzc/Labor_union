@@ -577,9 +577,11 @@ def test_staff_availability_does_not_require_historical_evidence_for_normal_orde
 
 @pytest.mark.parametrize("scheme,subsidy,identity,floor,expected_due", [
     ("unknown", None, "一般市民", 0, date(2026, 12, 15)),
-    ("unknown", 5000, "補助市民", 100, date(2027, 1, 15)),
+    ("unknown", 5000, "補助市民", 0, date(2027, 1, 15)),
+    ("unknown", 5000, "補助市民", 100, date(2026, 12, 15)),
     ("waiting", 5000, "原民", 0, date(2027, 1, 15)),
-    ("waiting", 5000, "原住民", 100, date(2027, 1, 15)),
+    ("waiting", 5000, "原住民", 0, date(2027, 1, 15)),
+    ("waiting", 5000, "原住民", 100, date(2026, 12, 15)),
 ])
 def test_unknown_payment_source_establishes_payable_with_baseline_date_and_no_installments(
     monkeypatch, scheme, subsidy, identity, floor, expected_due,
