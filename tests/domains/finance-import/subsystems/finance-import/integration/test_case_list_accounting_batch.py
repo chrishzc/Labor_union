@@ -356,6 +356,18 @@ def _read_one_by_one(
     return result
 
 
+def _assert_healthy_parity(
+    before: dict[str, CaseListSource | None], after: dict[str, CaseListSource | None],
+) -> None:
+    assert tuple(after) == tuple(before)
+    for case_no, source in before.items():
+        if source is not None:
+            assert after[case_no] == source
+        else:
+            degraded = after[case_no]
+            assert degraded is not None and degraded.accounting_read_failed
+
+
 @pytest.fixture
 def _lookup_error_case(monkeypatch: pytest.MonkeyPatch) -> None:
     from infrastructure.mysql import government_subsidy_period_repository as government
@@ -380,11 +392,13 @@ def test_batch_case_list_matches_single_case_for_mixed_states(_lookup_error_case
         cast(repository._CursorConnection, _CountingConnection(fixtures)), cases,
     )
 
-    assert after == before
+    _assert_healthy_parity(before, after)
     by_kind = {case.kind: after[case.number] for case in fixtures[:len(_KINDS)]}
-    assert by_kind["invalid"] is None
-    assert by_kind["missing"] is None
-    assert by_kind["lookup"] is None
+    for kind in ("invalid", "missing", "lookup"):
+        unavailable = by_kind[kind]
+        assert unavailable is not None and unavailable.accounting_read_failed
+        assert unavailable.accounting.accounting_pending_reasons
+        assert not unavailable.accounting.ongoing_completed
     active, full, indigenous, historical, substitute, refund, cancelled, cross_bank, split = (
         by_kind[kind] for kind in (
             "active", "full", "indigenous", "historical", "substitute", "refund", "cancelled", "cross_bank", "split",
@@ -424,7 +438,7 @@ def test_batch_case_list_query_count_is_fixed_for_20_and_40_cases(_lookup_error_
             start = perf_counter()
             after = repository.query_case_list_accounting_batch(cast(repository._CursorConnection, candidate), cases)
             durations["batch"].append((perf_counter() - start) * 1_000)
-            assert after == before
+            _assert_healthy_parity(before, after)
             counts[size] = len(baseline.statements), len(candidate.statements)
         single_ms, batch_ms = durations["single"], durations["batch"]
         print(
