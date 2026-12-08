@@ -2308,10 +2308,13 @@ def test_unset_scheme_never_auto_selects_or_creates_obligations_despite_complete
 def test_sinopac_underpayment_preserves_unsplit_payable(connection, selected_scheme, full_subsidy):
     import hashlib
     import json
+    from decimal import Decimal
 
     from api.dependencies.staff_payout import build_staff_payout_application
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
     from domains.staff_payables.reconciliation import StaffPayoutDifferenceMode, StaffPayoutEventType
     from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
+    from subsystems.client_finance.pricing_configuration import pricing_payload
     from subsystems.staff_payables.payout_reconciliation import (
         StaffPayoutApplyRequest, StaffPayoutReconciliationError, StaffPayoutSelection,
     )
@@ -2321,14 +2324,13 @@ def test_sinopac_underpayment_preserves_unsplit_payable(connection, selected_sch
         _save_manual_plan(connection, case, selected_scheme, event_only=True)
     with connection.cursor() as q:
         if full_subsidy:
-            pricing = {
-                "identity_name": "低收入戶", "rule": "exempt", "subsidy_hours": 100,
-                "client": {"covered": 260, "excess": 260}, "payroll": {"covered": 260, "excess": 260},
-            }
-            q.execute("UPDATE clients SET identity_status='低收入戶' WHERE case_no=%s", (case,))
+            pricing = CasePricingTerms(
+                "補助市民", IdentityRule.SOCIAL, Decimal("100"), HourlyRates(260, 260), HourlyRates(260, 260),
+            )
+            q.execute("UPDATE clients SET identity_status='補助市民' WHERE case_no=%s", (case,))
             q.execute(
                 "INSERT INTO case_pricing_events(case_no,resulting_revision,pricing_json,actor,reason,created_at_utc) "
-                "VALUES(%s,2,%s,'synthetic','full subsidy',UTC_TIMESTAMP(6))", (case, json.dumps(pricing)),
+                "VALUES(%s,2,%s,'synthetic','full subsidy',UTC_TIMESTAMP(6))", (case, json.dumps(pricing_payload(pricing))),
             )
             q.execute("UPDATE orders SET pricing_revision=2,pricing_override_event_id=%s WHERE case_no=%s",
                       (q.lastrowid, case))
