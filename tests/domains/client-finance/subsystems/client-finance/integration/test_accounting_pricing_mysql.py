@@ -2946,7 +2946,8 @@ def test_historical_accounting_counts_creates_first_bound_payables_mysql(
     }
     if scenario in ('missing-end', 'root-closed'):
         preview = client.post(path + '/preview', json=body)
-        assert preview.status_code == 422, preview.text
+        expected_status = 409 if scenario == 'missing-end' else 422
+        assert preview.status_code == expected_status, preview.text
         assert preview.json()['detail']['error']['code'] == (
             'historical_accounting_already_marked' if scenario == 'root-closed'
             else 'historical_attribution_funding_review_required'
