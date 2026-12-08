@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import Any, cast
 
 from domains.client_finance.obligation_planning import (
     ClientFinanceTermsSourceFacts,
@@ -586,7 +586,8 @@ class OrderTermsWorkflow:
                 ) if facts.payroll is not None else None
                 lifecycle = build_terms_lifecycle_impact(
                     replace(facts.lifecycle, deposit_gate_override_active=
-                            deposit_gate_override_survives_terms_impact(facts.client_finance, client_finance)),
+                            deposit_gate_override_survives_terms_impact(
+                                cast(ClientFinanceTermsSourceFacts, facts.client_finance), client_finance)),
                     proposed_terms,
                     scheduling,
                     client_finance.settlement,

@@ -563,7 +563,8 @@ def _assemble_facts(
     floor_fee_correction: bool = False,
 ) -> TermsWorkflowFacts:
     current_order = _order_facts(order_row) if proposed_terms is not None else None
-    if (current_order is not None and (current_order.service_data_locked or current_order.historical_service_completed)
+    if (proposed_terms is not None and current_order is not None
+            and (current_order.service_data_locked or current_order.historical_service_completed)
             and is_unique_cooking_requirement_correction(current_order.terms, proposed_terms)
             and (not current_order.historical_terms_correction_available
                 or current_order.terms.requires_cooking != proposed_terms.requires_cooking)):

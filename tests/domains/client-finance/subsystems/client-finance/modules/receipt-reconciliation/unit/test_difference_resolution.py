@@ -151,6 +151,7 @@ class _ReconcileCursor:
 
     def __init__(self, stages, cash, *, refunded=0, waived=0, pending=(), overage_refunded=0, overage_pending=()):
         self.connection = self
+        self.subsidy = 0
         self.stages = stages
         self.cash = cash
         self.refunded = refunded
@@ -534,3 +535,41 @@ def test_full_subsidy_client_cash_reconciled(unpaid, received, open_refund, refu
         unpaid_receivable_ntd=unpaid, net_received_ntd=received, open_general_refund_ntd=open_refund,
         net_general_refunded_ntd=refunded, has_subsidy_return_conflict=subsidy_conflict,
     ) is expected
+
+
+@pytest.mark.parametrize(
+    ('received', 'open_refund', 'unsupported', 'should_reconcile'),
+    [
+        (6000, 0, False, True),
+        (6000, 6000, False, False),
+        (4000, 6000, False, True),
+        (0, 0, False, False),
+        (6000, 0, True, False),
+    ],
+)
+def test_full_subsidy_completion_reconciles_only_changed_supported_cash(
+    monkeypatch, received, open_refund, unsupported, should_reconcile,
+):
+    from unittest.mock import Mock
+    from infrastructure.mysql import client_difference_repository, client_payments_query_repository
+    from infrastructure.mysql.automatic_client_accounting import synchronize_client_refund_at_completion
+    from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+    from subsystems.client_finance.case_accounting_query import ClientCasePaymentTerms
+
+    cash = FullSubsidyClientCash(0, received, open_refund, 0, False, unsupported)
+    terms = ClientCasePaymentTerms(full_subsidy_eligibility=True, full_subsidy_client_cash=cash)
+    reconcile = Mock()
+    cursor = Mock()
+    monkeypatch.setattr(client_payments_query_repository, 'query_case_payment_terms', Mock(return_value=terms))
+    monkeypatch.setattr(client_difference_repository, 'reconcile_refund_at_service_completion', reconcile)
+
+    synchronize_client_refund_at_completion(
+        cursor, 'case', key='completion', actor='actor', reason='', accounting_intervened=True,
+    )
+
+    if should_reconcile:
+        reconcile.assert_called_once_with(
+            cursor, 'case', key='completion', actor='actor', reason='', force_zero_client_payable=True,
+        )
+    else:
+        reconcile.assert_not_called()

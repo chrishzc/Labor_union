@@ -715,8 +715,7 @@ def _settle_cancellation(candidate, source, change_identity, net_cash_received, 
     settlement_obligation = None
     unidentified_difference = has_unidentified_cancellation_cash_difference(source, prior_balance)
     review_required = confirmed_zero_service and unidentified_difference
-    pending_balance = prior_balance is not None and not prior_balance.remaining_amount.is_zero
-    if pending_balance and not review_required:
+    if prior_balance is not None and not prior_balance.remaining_amount.is_zero and not review_required:
         direction_matches = (
             (net_due < 0 and prior_balance.payment_stage is PaymentStage.REFUND)
             or (net_due > 0 and prior_balance.payment_stage is PaymentStage.ADJUSTMENT)

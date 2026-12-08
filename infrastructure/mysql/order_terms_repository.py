@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import json
-from typing import Any
+from typing import Any, cast
 
 from pymysql.err import IntegrityError
 
@@ -139,7 +139,7 @@ class MySqlOrderTermsRepository:
         with self._connection.cursor() as cursor:
             if _insert_command_claim(cursor, request, command_fingerprint):
                 return CommandClaimState.CREATED
-            claim_row = _lock_command_claim(cursor, request.idempotency_key)
+            claim_row = _lock_command_claim(cursor, cast(IdempotencyKey, request.idempotency_key))
         return _claim_state(request, command_fingerprint, claim_row)
 
     def find_receipt(
@@ -206,7 +206,7 @@ class MySqlOrderTermsRepository:
             candidate,
             actor=request.actor.actor_id,
             reason=request.reason,
-            idempotency_key=request.idempotency_key.value,
+            idempotency_key=cast(IdempotencyKey, request.idempotency_key).value,
             command_fingerprint=command_fingerprint.value,
         )
         MySqlMatchingScheduleConfirmationRepository(
@@ -629,8 +629,10 @@ _RECEIPT_PAYLOAD_KEYS = {
 }
 
 
-def _required_service_hours(payload):
+def _required_service_hours(payload: Mapping[str, object]) -> int | float:
     value = payload.get("official_service_hours")
-    if type(value) not in (int, float) or value < 0 or (isinstance(value, float) and not (value * 2).is_integer()):
+    if type(value) is not int and type(value) is not float:
+        raise ValueError("order_terms_receipt_integrity_violation")
+    if value < 0 or (isinstance(value, float) and not (value * 2).is_integer()):
         raise ValueError("order_terms_receipt_integrity_violation")
     return value

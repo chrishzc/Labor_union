@@ -13,6 +13,7 @@ from decimal import Decimal
 from typing import Any, Callable, Iterator, Mapping, TYPE_CHECKING
 
 from pymysql.err import OperationalError
+from pymysql.cursors import DictCursor
 from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
 from infrastructure.mysql.full_subsidy_client_cash import load_full_subsidy_client_cash
 from infrastructure.mysql.case_category_query import CASE_CATEGORY_SQL
@@ -302,8 +303,9 @@ def _historical_terms_from_facts(
         identity = None
         pending.append('historical_client_identity_missing')
     legacy = pricing is None and order.get('pricing_policy_id') is None and identity is not None
-    legacy_pricing = load_legacy_pricing(identity) if legacy else None
-    if legacy:
+    legacy_pricing = None
+    if legacy and identity is not None:
+        legacy_pricing = load_legacy_pricing(identity)
         limit = default_subsidy_hour_cap(identity)
     if hours is None:
         pending.append('historical_service_hours_missing')
@@ -522,7 +524,7 @@ def _datetime_value(value) -> datetime:
 
 
 @contextmanager
-def _mysql_cursor(connection) -> Iterator[object]:
+def _mysql_cursor(connection) -> Iterator[DictCursor]:
     try:
         with connection.cursor() as cursor:
             yield cursor

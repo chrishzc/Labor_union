@@ -70,7 +70,8 @@ def load_full_subsidy_client_cash(
                 SUM(CASE WHEN o.status='open' AND o.direction='payable_to_client'
                     AND o.obligation_type='refund' THEN o.amount_due_ntd ELSE 0 END) AS open_refund,
                 MAX(o.obligation_type='subsidy_return') AS subsidy_return,
-                MAX(COALESCE(control.amount_mode='manual',0)
+                (SUM(o.status='open' AND o.direction='payable_to_client' AND o.obligation_type='refund') > 1
+                    OR MAX(COALESCE(control.amount_mode='manual',0)
                     OR (o.obligation_type IN ('adjustment','refund') AND (
                         original_stage.obligation_type IS NULL
                         OR original_stage.obligation_type NOT IN ('deposit','first','second')
@@ -78,7 +79,7 @@ def load_full_subsidy_client_cash(
                             AND o.obligation_identity NOT LIKE 'client-correction:%%')
                     ))
                     OR EXISTS (SELECT 1 FROM client_finance_noncash_events n
-                        WHERE n.target_identity=o.obligation_identity)) AS unsupported_obligation
+                        WHERE n.target_identity=o.obligation_identity))) AS unsupported_obligation
             FROM client_obligations o
             LEFT JOIN client_obligations original_stage
                 ON original_stage.obligation_identity=o.source_obligation_identity AND original_stage.case_no=o.case_no

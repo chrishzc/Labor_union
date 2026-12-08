@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
-from typing import Any, Literal, TYPE_CHECKING, TypedDict
+from typing import Any, Literal, TYPE_CHECKING, TypedDict, cast
 from zoneinfo import ZoneInfo
 
 from pymysql.cursors import DictCursor
@@ -648,7 +648,7 @@ def load_historical_pricing_facts(connection, case_no, *, lock=False, order=None
             payroll_policy = cursor.fetchone()
             staff_rate = int(payroll_policy['hourly_rate_ntd']) if payroll_policy else (
                 source.assignments[0].rate_snapshot.hourly_rate.amount if len(source.assignments) == 1
-                else _select_historical_default_payroll_policy(cursor, case_no, lock).hourly_rate.amount)
+                else cast(MoneyNTD, _select_historical_default_payroll_policy(cursor, case_no, lock).hourly_rate).amount)
             if staff_rate <= 0:
                 raise PricingConflict('case_pricing_payroll_snapshot_required')
             terms = CasePricingTerms(source.client_identity_status, rule, cap,
@@ -1431,7 +1431,7 @@ class MySqlPricingConfigurationRepository:
             if cursor.rowcount != 1:
                 raise PricingConflict("pricing_policy_stale")
 
-    def reporting_case_total_amount(self, case_no: str) -> int:
+    def reporting_case_total_amount(self, case_no: str) -> int | None:
         """Read customer pricing without the repricing writer's payroll prerequisites."""
         from domains.client_finance.pricing_policy import calculate_case_total_amount
         from infrastructure.mysql.order_terms_read_model import select_order

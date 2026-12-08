@@ -10,6 +10,7 @@ from pymysql.err import IntegrityError
 
 from domains.orders.auto_completion import AutoCompletionCandidate
 from infrastructure.mysql.background_job_repository import BackgroundJobRepository
+from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from shared_kernel.durable_job_queue import DurableJobCommand
 from shared_kernel.errors import ErrorCategory, TypedError
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
@@ -160,14 +161,6 @@ class MySqlOrderAutoCompletionRepository:
             return cursor.fetchone() is not None
 
     def append_outbox(self, request, candidate, lifecycle_event_id):
-        from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
-
-        with self._connection.cursor() as cursor:
-            if _is_accounting_intervened(cursor, request.case_no):
-                reconcile_refund_at_service_completion(
-                    cursor, request.case_no, key=request.idempotency_key.value,
-                    actor=request.actor.actor_id, reason=request.reason, full_subsidy_only=True,
-                )
         self.synchronize_completion_accounting(request, lifecycle_event_id)
         payload = {"after_status": "訂單完成", "completion_instant": candidate.completion_instant.isoformat(), "correlation_id": request.correlation_id.value, "resulting_order_version": candidate.resulting_order_version,
                    "line_service_completion_notification": True}
@@ -177,7 +170,10 @@ class MySqlOrderAutoCompletionRepository:
 
     def synchronize_completion_accounting(self, request, lifecycle_event_id):
         from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
-        from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_return
+        from infrastructure.mysql.automatic_client_accounting import (
+            synchronize_client_refund_at_completion,
+            synchronize_terminal_subsidy_return,
+        )
         from infrastructure.mysql.subsidy_confirmation_repository import (
             persist_previewed_staff_installments,
             preview_manual_subsidy_plan,
@@ -186,6 +182,10 @@ class MySqlOrderAutoCompletionRepository:
         from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
         with self._connection.cursor() as cursor:
             if _is_accounting_intervened(cursor, request.case_no):
+                synchronize_client_refund_at_completion(
+                    cursor, request.case_no, key=request.idempotency_key.value,
+                    actor=request.actor.actor_id, reason=request.reason, accounting_intervened=True,
+                )
                 # The refund writer checks its own freeze and formal cash evidence.
                 # The existing accounts must not be rebuilt to establish this payable.
                 synchronize_terminal_subsidy_return(
@@ -194,7 +194,10 @@ class MySqlOrderAutoCompletionRepository:
                     source_id=lifecycle_event_id,
                 )
                 return
-            payroll = PayrollRebuildWorkflow(MySqlPayrollRebuildRepository(self._connection), None)
+            payroll = PayrollRebuildWorkflow(
+                MySqlPayrollRebuildRepository(self._connection),
+                lambda: MySqlUnitOfWork(self._connection),
+            )
             try:
                 due_date = payroll.synchronize_in_unit_of_work(
                     request.case_no,
@@ -230,8 +233,7 @@ class MySqlOrderAutoCompletionRepository:
                     correlation_id=request.correlation_id, source_family="service-completion",
                     source_id=lifecycle_event_id,
                 )
-            from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
-            reconcile_refund_at_service_completion(
+            synchronize_client_refund_at_completion(
                 cursor, request.case_no, key=request.idempotency_key.value,
                 actor=request.actor.actor_id, reason=request.reason,
             )

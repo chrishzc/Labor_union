@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+from typing import Mapping, Protocol, TypedDict, cast
 from uuid import uuid4
 
 import pymysql
@@ -43,6 +44,29 @@ from shared_kernel.migration_release import load_migration_release_manifest
 pytestmark = pytest.mark.skipif(os.getenv('ACCOUNTING_SYNC_MYSQL') != '1', reason='opt-in localhost acceptance')
 
 
+class _ServiceReplacement(TypedDict):
+    replacement_service_dates: tuple[date, ...]
+    replacement_allocations: tuple[tuple[int, int], ...]
+    replacement_assignment_dates: tuple[tuple[int, tuple[date, ...]], ...]
+    allow_started_service_change: bool
+
+
+class _SchemaTargetReader(Protocol):
+    def __call__(self, config: ReadOnlyRuntimeConfig, source: str, artifact: str,
+                 descriptor: Mapping[str, object], /) -> Mapping[str, object]: ...
+
+
+class _ReceiptObligation(TypedDict):
+    obligation_identity: str
+    payment_stage: str
+    amount_due_ntd: int
+
+
+class _ReceiptFacts(TypedDict):
+    account_version: int
+    obligations: tuple[_ReceiptObligation, ...]
+
+
 @pytest.fixture
 def connection(request):
     config = mysql_adapter._database_config_from_environment()
@@ -58,7 +82,8 @@ def connection(request):
         release = load_migration_release_manifest(
             ROOT / 'db/migration_releases/labor_union_2026_11_23_order_established_unserved_v1.json', ROOT,
         )
-        schema_state = local_additive_target_state(
+        read_target = cast(_SchemaTargetReader, local_additive_target_state)
+        schema_state = read_target(
             ReadOnlyRuntimeConfig({**config, 'database': name}), name, artifact,
             release.owned_object_descriptors(ROOT)[artifact],
         )
@@ -117,6 +142,20 @@ def receipt_application(connection):
     return ClientReceiptReconciliationApplication(repository, ClientReconciliationWorkflow(repository, lambda: MySqlUnitOfWork(connection)))
 
 
+def receipt_facts(connection) -> _ReceiptFacts:
+    result = receipt_application(connection).query(_CASE_NO)
+    account_version, obligations = result['account_version'], result['obligations']
+    assert isinstance(account_version, int)
+    assert isinstance(obligations, tuple)
+    stages: list[_ReceiptObligation] = []
+    for row in obligations:
+        assert isinstance(row, dict)
+        identity, stage, due = row['obligation_identity'], row['payment_stage'], row['amount_due_ntd']
+        assert isinstance(identity, str) and isinstance(stage, str) and isinstance(due, int)
+        stages.append({'obligation_identity': identity, 'payment_stage': stage, 'amount_due_ntd': due})
+    return {'account_version': account_version, 'obligations': tuple(stages)}
+
+
 def receive(connection, row, targets, key, *, partial=False):
     app = receipt_application(connection)
     selection = ReconciliationSelection(_CASE_NO, None, (str(row),), tuple(targets), allow_partial_receipt=partial)
@@ -158,7 +197,7 @@ def close_service(connection):
 
 def test_closed_fee_preserves_receipt_and_reconciles_original_waiting_bank_source(connection):
     change_fee(connection, 1000, 'initial-terms')
-    items = receipt_application(connection).query(_CASE_NO)['obligations']
+    items = receipt_facts(connection)['obligations']
     targets = [item['obligation_identity'] for item in items]
     initial = bank_source(connection, sum(int(item['amount_due_ntd']) for item in items), targets)
     receive(connection, initial, targets, 'initial-receipt')
@@ -208,7 +247,7 @@ def test_closed_fee_preserves_receipt_and_reconciles_original_waiting_bank_sourc
     assert bank_candidate(connection, initial)['status'] == 'posted'
     assert build_accounting_workspace(connection).query(_CASE_NO).received_ntd == sum(int(item['amount_due_ntd']) for item in items) + 1500
     change_fee(connection, 3000, 'closed-fee-second', closed=True)
-    assert sum(item['amount_due_ntd'] for item in receipt_application(connection).query(_CASE_NO)['obligations']) == 500
+    assert sum(item['amount_due_ntd'] for item in receipt_facts(connection)['obligations']) == 500
     with pytest.raises(TermsWorkflowError):
         workflow.apply(replace(request, proposed_terms=replace(request.proposed_terms, floor_fee=MoneyNTD(3000))))
 
@@ -219,14 +258,14 @@ def test_case_pricing_recalculates_terms_and_reconciles_waiting_original_source(
     from infrastructure.mysql.pricing_configuration_repository import MySqlPricingConfigurationRepository
     from subsystems.client_finance.pricing_configuration import PricingConfigurationApplication
     change_fee(connection, 1000, 'terms-before-pricing')
-    initial = receipt_application(connection).query(_CASE_NO)['obligations']
+    initial = receipt_facts(connection)['obligations']
     waiting = bank_source(connection, 19000, [item['obligation_identity'] for item in initial])
     application = PricingConfigurationApplication(MySqlPricingConfigurationRepository(connection), lambda: MySqlUnitOfWork(connection))
     facts, _ = application.query_case(_CASE_NO)
     terms = CasePricingTerms('一般市民', IdentityRule.CITIZEN, Decimal(0), HourlyRates(350,450), HourlyRates(350,450))
     revision = application.apply_case(_CASE_NO, terms, facts.revision, None, 'synthetic-accounting', '個案費率更正', 'pricing-change')
     assert application.apply_case(_CASE_NO, terms, facts.revision, None, 'synthetic-accounting', '個案費率更正', 'pricing-change') == revision
-    current = receipt_application(connection).query(_CASE_NO)['obligations']
+    current = receipt_facts(connection)['obligations']
     assert sum(item['amount_due_ntd'] for item in current) == 19000
     target = bank_candidate(connection, waiting)['reconciliation_target']
     assert target is not None
@@ -239,7 +278,7 @@ def test_early_service_end_replaces_bank_candidates_and_receives_original_source
     from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
 
     change_fee(connection, 1000, 'terms-before-early-end')
-    original = receipt_application(connection).query(_CASE_NO)['obligations']
+    original = receipt_facts(connection)['obligations']
     if paid:
         staff_items, _ = query_case_staff_accounting(connection, _CASE_NO)
         staff_item = next(item for item in staff_items if item.direction == 'payable')
@@ -251,7 +290,7 @@ def test_early_service_end_replaces_bank_candidates_and_receives_original_source
                 unit.commit()
     original_cash = cash_snapshot(connection)
     waiting = bank_source(connection, 7400-paid, [item['obligation_identity'] for item in original])
-    client_before_early_end = receipt_application(connection).query(_CASE_NO)
+    client_before_early_end = receipt_facts(connection)
     assert sum(item['amount_due_ntd'] for item in client_before_early_end['obligations']) > 7400-paid
     with connection.cursor() as cursor:
         cursor.execute("UPDATE orders SET status='服務中',actual_start_date='2026-10-01',"
@@ -265,7 +304,7 @@ def test_early_service_end_replaces_bank_candidates_and_receives_original_source
     before = MySqlOrderTermsRepository(connection).load_for_query(_CASE_NO)
     proposed = replace(before.registry.order.terms, service_days=2)
     days = (date(2026,10,1), date(2026,10,2))
-    replacement = dict(replacement_service_dates=days, replacement_allocations=((assignment_id, 2),),
+    replacement = _ServiceReplacement(replacement_service_dates=days, replacement_allocations=((assignment_id, 2),),
                        replacement_assignment_dates=((assignment_id, days),), allow_started_service_change=True)
     preview = workflow.preview(_CASE_NO, proposed, **replacement)
     assert MySqlOrderTermsRepository(connection).load_for_query(_CASE_NO) == before
@@ -313,7 +352,7 @@ def test_early_service_end_replaces_bank_candidates_and_receives_original_source
         assert sum(item.expected_ntd for item in payables) == 13000
         assert sum(item.actual_ntd for item in payables) == paid
         assert sum(item.remaining_ntd for item in payables) == 13000-paid
-        current_client = receipt_application(connection).query(_CASE_NO)
+        current_client = receipt_facts(connection)
         assert current_client['account_version'] == client_before_early_end['account_version']
         assert [(item['obligation_identity'], item['amount_due_ntd']) for item in current_client['obligations']] == [
             (item['obligation_identity'], item['amount_due_ntd']) for item in client_before_early_end['obligations']
@@ -334,7 +373,7 @@ def test_early_service_end_replaces_bank_candidates_and_receives_original_source
     assert sum(item.remaining_ntd for item in payables) == 5800-paid
     target = bank_candidate(connection, waiting)['reconciliation_target']
     assert target is not None
-    current_client = receipt_application(connection).query(_CASE_NO)
+    current_client = receipt_facts(connection)
     assert receipt.client_finance_version is not None
     assert receipt.client_finance_version > client_before_early_end['account_version']
     assert current_client['account_version'] >= receipt.client_finance_version
@@ -366,7 +405,7 @@ def test_early_service_end_replaces_bank_candidates_and_receives_original_source
 def test_early_end_creates_refund_only_for_formally_received_surplus_blocks_before_last_shift(connection):
     """The same calendar day is insufficient before the last shift ends."""
     change_fee(connection, 1000, 'terms-before-future-shortening')
-    original = {item['payment_stage']: item for item in receipt_application(connection).query(_CASE_NO)['obligations']}
+    original = {item['payment_stage']: item for item in receipt_facts(connection)['obligations']}
     deposit = original['deposit']['obligation_identity']
     first = original['first']['obligation_identity']
     receive(connection, bank_source(connection, 17000, (deposit,)), (deposit,), 'future-original-deposit')
@@ -387,7 +426,7 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_blocks_befo
     facts = repository.load_for_query(_CASE_NO)
     proposed = replace(facts.registry.order.terms, service_days=5)
     days = tuple(date(2026, 10, 1) + timedelta(days=index) for index in range(5))
-    replacement = dict(replacement_service_dates=days, replacement_allocations=((assignment_id, 5),),
+    replacement = _ServiceReplacement(replacement_service_dates=days, replacement_allocations=((assignment_id, 5),),
                        replacement_assignment_dates=((assignment_id, days),), allow_started_service_change=True)
     clock = FixedBusinessClock(datetime(2026, 10, 5, 16, 59, tzinfo=TAIPEI_TIME_ZONE))
     workflow = OrderTermsWorkflow(repository, lambda: MySqlUnitOfWork(connection), clock)
@@ -436,7 +475,7 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     pricing.apply_case(_CASE_NO, terms, facts.revision, None,
                        'synthetic-accounting', '補助計價', 'pricing-split-deposit-only')
 
-    original = {item['payment_stage']: item for item in receipt_application(connection).query(_CASE_NO)['obligations']}
+    original = {item['payment_stage']: item for item in receipt_facts(connection)['obligations']}
     assert int(original['deposit']['amount_due_ntd']) == 12000
     assert int(original['first']['amount_due_ntd']) == 14400
     deposit = original['deposit']['obligation_identity']
@@ -480,7 +519,7 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     facts = repository.load_for_query(_CASE_NO)
     proposed = replace(facts.registry.order.terms, service_days=6)
     days = tuple(date(2026, 10, 1) + timedelta(days=index) for index in range(6))
-    replacement = dict(replacement_service_dates=days, replacement_allocations=((assignment_id, 6),),
+    replacement = _ServiceReplacement(replacement_service_dates=days, replacement_allocations=((assignment_id, 6),),
                        replacement_assignment_dates=((assignment_id, days),), allow_started_service_change=True)
     workflow = OrderTermsWorkflow(repository, lambda: MySqlUnitOfWork(connection),
         FixedBusinessClock(datetime(2026, 10, 7, 12, tzinfo=TAIPEI_TIME_ZONE)))
@@ -616,7 +655,7 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_advance_cor
         HourlyRates(300, 300), HourlyRates(300, 300)), facts.revision, None,
         'synthetic-accounting', '補助計價', 'pricing-advance-original')
 
-    original = {item['payment_stage']: item for item in receipt_application(connection).query(_CASE_NO)['obligations']}
+    original = {item['payment_stage']: item for item in receipt_facts(connection)['obligations']}
     targets = tuple(item['obligation_identity'] for item in original.values()
                     if int(item['amount_due_ntd']) > 0)
     assert sum(int(x['amount_due_ntd']) for x in original.values()) == 26400
@@ -769,7 +808,7 @@ def _advance_corrected_case(connection, monkeypatch, tmp_path, *, correct_fee=Tr
     pricing.apply_case(_CASE_NO, CasePricingTerms('一般市民', IdentityRule.CITIZEN, Decimal(40),
         HourlyRates(300, 300), HourlyRates(300, 300)), facts.revision, None,
         'synthetic-accounting', '補助計價', 'pricing-advance-refund-order')
-    original = {item['payment_stage']: item for item in receipt_application(connection).query(_CASE_NO)['obligations']}
+    original = {item['payment_stage']: item for item in receipt_facts(connection)['obligations']}
     targets = tuple(item['obligation_identity'] for item in original.values()
                     if int(item['amount_due_ntd']) > 0)
     assert sum(int(x['amount_due_ntd']) for x in original.values()) == 26400
@@ -1049,6 +1088,7 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_advance_ref
 def _settle_advance_staff_sinopac(connection, workspace):
     """Reconcile the actual formal staff obligation via the existing Sinopac owner."""
     from api.dependencies.staff_payout import build_staff_payout_application
+    from domains.staff_payables.reconciliation import StaffPayoutCandidate
     from subsystems.staff_payables.payout_reconciliation import (
         StaffPayoutApplyRequest, StaffPayoutEventType, StaffPayoutSelection,
     )
@@ -1077,6 +1117,7 @@ def _settle_advance_staff_sinopac(connection, workspace):
         StaffPayoutEventType.PAYOUT, (str(bank_row),), (item.identity,))
     correlation = CorrelationId('advance-staff-sinopac')
     preview = app.preview(selection, correlation)
+    assert isinstance(preview.candidate, StaffPayoutCandidate)
     assert preview.candidate.obligation_total.amount == 24000
     assert preview.candidate.bank_total.amount == 24000
     request = StaffPayoutApplyRequest(
@@ -1097,12 +1138,12 @@ def _settle_advance_staff_sinopac(connection, workspace):
 
 @pytest.mark.parametrize('connection', [18], indirect=True)
 @pytest.mark.parametrize(
-    ('save_before_final_shift', 'has_waived_refund'),
-    [(False, False), (True, False), (False, True)],
-    ids=('completed', 'before-last-shift', 'prior-manual-waiver'),
+    ('save_before_final_shift', 'has_waived_refund', 'has_receipt'),
+    [(False, False, True), (True, False, True), (False, True, True), (True, False, False)],
+    ids=('after-last-shift', 'before-last-shift', 'prior-manual-waiver', 'before-last-shift-unpaid'),
 )
 def test_early_end_settles_paid_deposit_on_full_subsidy(
-        connection, monkeypatch, save_before_final_shift, has_waived_refund):
+        connection, monkeypatch, save_before_final_shift, has_waived_refund, has_receipt):
     from decimal import Decimal
     from domains.client_finance.obligation_planning import build_client_finance_terms_candidate
     from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
@@ -1142,6 +1183,7 @@ def test_early_end_settles_paid_deposit_on_full_subsidy(
             (policy_id, _CASE_NO),
         )
         finance, _ = load_calculable_client_finance_facts(cursor, select_order(cursor, _CASE_NO, lock=True), lock=True)
+        assert finance is not None
         candidate = build_client_finance_terms_candidate(finance, 'full-subsidy-original-terms')
         persist_client_finance_terms_impact(cursor, ClientFinanceImpactPersistenceCommand(
             candidate, IdempotencyKey('full-subsidy-original-terms'), ActorContext('synthetic'),
@@ -1150,13 +1192,14 @@ def test_early_end_settles_paid_deposit_on_full_subsidy(
     connection.commit()
 
     workspace = build_accounting_workspace(connection)
-    original = {item['payment_stage']: item for item in receipt_application(connection).query(_CASE_NO)['obligations']}
+    original = {item['payment_stage']: item for item in receipt_facts(connection)['obligations']}
     assert original['deposit']['amount_due_ntd'] == 6000
     assert original['first']['amount_due_ntd'] == 9600
     deposit = original['deposit']['obligation_identity']
     first = original['first']['obligation_identity']
-    bank_row = bank_source(connection, 6000, (deposit,))
-    receive(connection, bank_row, (deposit,), 'full-subsidy-original-deposit')
+    if has_receipt:
+        bank_row = bank_source(connection, 6000, (deposit,))
+        receive(connection, bank_row, (deposit,), 'full-subsidy-original-deposit')
     cash_before = cash_snapshot(connection)
     plan = workspace.preview_subsidy_plan(_CASE_NO, 'split', 0)
     assert plan.blocker is None
@@ -1196,12 +1239,12 @@ def test_early_end_settles_paid_deposit_on_full_subsidy(
     repository = MySqlOrderTermsRepository(connection)
     original_assignment, = repository.load_for_query(_CASE_NO).assignments
 
-    def change_days(count, key):
+    def change_days(count: int, key: str):
         facts = repository.load_for_query(_CASE_NO)
         assignment_id, = (segment.assignment_id for segment in facts.assignments)
         dates = tuple(date(2026, 10, 1) + timedelta(days=day) for day in range(count))
         proposed = replace(facts.registry.order.terms, service_days=count)
-        replacement = dict(replacement_service_dates=dates, replacement_allocations=((assignment_id, count),),
+        replacement = _ServiceReplacement(replacement_service_dates=dates, replacement_allocations=((assignment_id, count),),
             replacement_assignment_dates=((assignment_id, dates),), allow_started_service_change=True)
         preview = workflow.preview(_CASE_NO, proposed, **replacement)
         request = OrderTermsApplyRequest(_CASE_NO, proposed, ExpectedVersion(preview.order_version),
@@ -1211,6 +1254,15 @@ def test_early_end_settles_paid_deposit_on_full_subsidy(
         return preview, request
 
     preview, request = change_days(5, 'shorten-into-full-subsidy')
+    if not has_receipt:
+        assert workflow.apply(request).case_no == _CASE_NO
+        assert not any(item.obligation_type == 'refund' for item in workspace.query(_CASE_NO).client_items)
+        _finish_service_via_durable_worker(connection, monkeypatch, date(2026, 10, 5))
+        confirmed = workspace.query(_CASE_NO)
+        assert confirmed.full_subsidy and confirmed.customer_amount_ntd == 0
+        assert not any(item.obligation_type == 'refund' for item in confirmed.client_items)
+        assert cash_snapshot(connection) == cash_before
+        return
     if has_waived_refund:
         assert preview.client_finance_impact is None
         assert preview.accounting_freeze_reminder is not None
@@ -1234,7 +1286,9 @@ def test_early_end_settles_paid_deposit_on_full_subsidy(
         assert cash_snapshot(connection) == cash_before
         return
 
+    assert preview.client_finance_impact is not None
     settlement = preview.client_finance_impact.full_subsidy_cash_settlement
+    assert settlement is not None
     assert (settlement.before_unpaid_receivable_ntd, settlement.after_unpaid_receivable_ntd) == (9600, 0)
     assert (settlement.before_open_general_refund_ntd, settlement.after_open_general_refund_ntd) == (0, 6000)
     receipt = workflow.apply(request)
@@ -1259,10 +1313,15 @@ def test_early_end_settles_paid_deposit_on_full_subsidy(
             'full_subsidy_scheme_source_conflict'
         )
     else:
+        immediate, = [item for item in workspace.query(_CASE_NO).client_items if item.obligation_type == 'refund']
+        assert immediate.remaining_ntd == 6000
         _, restore = change_days(18, 'restore-service-days')
         workflow.apply(restore)
         _, repeat = change_days(5, 'shorten-into-full-subsidy-again')
-        workflow.apply(repeat)
+        repeat_receipt = workflow.apply(repeat)
+        assert workflow.apply(repeat) == repeat_receipt
+        repeated, = [item for item in workspace.query(_CASE_NO).client_items if item.obligation_type == 'refund']
+        assert repeated.identity == immediate.identity and repeated.remaining_ntd == 6000
 
     _finish_service_via_durable_worker(connection, monkeypatch, date(2026, 10, 5))
     confirmed = workspace.query(_CASE_NO)
@@ -1276,6 +1335,8 @@ def test_early_end_settles_paid_deposit_on_full_subsidy(
     version = confirmed.subsidy_plan.version
     advance = workspace.preview_subsidy_plan(_CASE_NO, 'advance', version)
     assert advance.blocker == 'full_subsidy_advance_not_allowed'
+    direct = workspace.preview_subsidy_plan(_CASE_NO, 'direct', version)
+    assert direct.blocker is None
     split = workspace.preview_subsidy_plan(_CASE_NO, 'split', version)
     assert split.blocker is None
     assert workspace.save_subsidy_plan(_CASE_NO, 'split', version,

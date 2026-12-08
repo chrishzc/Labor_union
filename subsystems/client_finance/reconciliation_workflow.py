@@ -8,6 +8,7 @@ from domains.client_finance.reconciliation import (ClientObligation, ClientRecon
 from shared_kernel.errors import ErrorCategory, TypedError
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+from shared_kernel.ports import UnitOfWork
 from shared_kernel.validation import require_canonical_text, require_nonnegative_integer
 
 CLIENT_FINANCE_CANDIDATE_STALE = "client_finance_candidate_stale"
@@ -54,10 +55,10 @@ class ClientReconciliationRepository(Protocol):
     def update_projection(self, selection: ReconciliationSelection, resulting_version: int) -> None: ...
     def append_orders_deposit_intent(self, candidate: ClientReconciliationCandidate) -> None: ...
     def append_anomaly_intent(self, candidate: ClientReconciliationCandidate) -> None: ...
-    def save_receipt(self, key: IdempotencyKey, receipt: StoredClientReconciliationReceipt) -> None: ...
+    def save_receipt(self, key: IdempotencyKey, receipt: StoredClientReconciliationReceipt, /) -> None: ...
 
 class ClientReconciliationWorkflow:
-    def __init__(self, repository: ClientReconciliationRepository, unit_of_work_factory: Callable[[], object]): self._repository=repository; self._unit_of_work_factory=unit_of_work_factory
+    def __init__(self, repository: ClientReconciliationRepository, unit_of_work_factory: Callable[[], UnitOfWork]): self._repository=repository; self._unit_of_work_factory=unit_of_work_factory
     def preview(self, selection: ReconciliationSelection) -> ClientReconciliationPreview:
         return _preview(selection, self._repository.load(selection, for_update=False))
     def apply(self, request: ClientReconciliationApplyRequest) -> ClientReconciliationReceipt:
@@ -109,4 +110,15 @@ def _ids(values):
 def _selection(s): return {"case_no":s.case_no,"payment_stage":s.payment_stage.value if s.payment_stage is not None else None,"bank_fact_identities":s.bank_fact_identities,"obligation_identities":s.obligation_identities,"allow_overage_disposition":s.allow_overage_disposition,**({"allow_partial_receipt":True} if s.allow_partial_receipt else {})}
 def _command(r): return fingerprint_payload({"selection":_selection(r.selection),"expected_account_version":r.expected_account_version.value,"preview_fingerprint":r.preview_fingerprint.value,"actor":r.actor.actor_id,"reason":r.reason})
 def _error(correlation, category, code, current=None): return ClientReconciliationError(TypedError(category,code,"Client receipt reconciliation failed.",correlation,current_version=None if current is None else ExpectedVersion(current)))
-__all__=[name for name in globals() if name.startswith("Client") or name=="ReconciliationSelection"]
+__all__ = [
+    "ClientObligation",
+    "ClientReconciliationApplyRequest",
+    "ClientReconciliationCandidate",
+    "ClientReconciliationError",
+    "ClientReconciliationFacts",
+    "ClientReconciliationPreview",
+    "ClientReconciliationReceipt",
+    "ClientReconciliationRepository",
+    "ClientReconciliationWorkflow",
+    "ReconciliationSelection",
+]

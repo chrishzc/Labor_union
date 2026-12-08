@@ -10,7 +10,7 @@ from domains.client_finance.subsidy_coverage import FullSubsidyClientCash, is_fu
 @dataclass(frozen=True)
 class ClientCaseFunding:
     case_no: str
-    identity_status: str
+    identity_status: str | None
     service_hours: Decimal
     subsidy_limit: Decimal
     total_ntd: int

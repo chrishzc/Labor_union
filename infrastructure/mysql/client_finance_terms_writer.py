@@ -126,12 +126,17 @@ def _persist_payment_terms(cursor, command):
     current = cursor.fetchone()
     if current is None:
         raise ValueError("client_finance_bootstrap_required")
+    if terms is not None:
+        second_due_date = terms.second_payment_due_date
+    else:
+        assert second is not None
+        second_due_date = second.due_date
     values = {
         "client_hourly_rate_ntd": terms.client_hourly_rate.amount if terms is not None else current["client_hourly_rate_ntd"],
         "deposit_service_days": terms.deposit_service_days if terms is not None else current["deposit_service_days"],
         "deposit_due_date": terms.deposit_due_date if terms is not None else current["deposit_due_date"],
         "first_payment_due_date": terms.first_payment_due_date if terms is not None else current["first_payment_due_date"],
-        "second_payment_due_date": terms.second_payment_due_date if terms is not None else second.due_date,
+        "second_payment_due_date": second_due_date,
     }
     if all(current[name] == value for name, value in values.items()):
         return

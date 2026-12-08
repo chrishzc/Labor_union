@@ -380,7 +380,7 @@ class MySqlAccountingWorkspaceState:
             OrderLifecycleStatus.ESTABLISHED_UNSERVED,
         )
 
-    def marker_command(self, key):
+    def marker_command(self, key: str) -> tuple[str, str, str, dict[str, str]] | None:
         with self.connection.cursor() as cursor:
             cursor.execute("SELECT case_no,reason,actor,source_versions FROM finance_case_accounting_markers WHERE operation_key=%s", (key,))
             row = cursor.fetchone()
@@ -398,7 +398,7 @@ class MySqlAccountingWorkspaceState:
                     raise AccountingConflict("historical_accounting_already_marked") from None
                 raise
 
-    def dismissed(self, case_no, *, for_update=False):
+    def dismissed(self, case_no: str, *, for_update: bool = False) -> dict[tuple[str, str, int], tuple[str, str]]:
         with self.connection.cursor() as cursor:
             cursor.execute("SELECT item_identity,warning_kind,difference_ntd,actor,created_at FROM finance_accounting_dismissals WHERE case_no=%s OR item_identity LIKE 'staff-overpayment:%%'" + (" FOR UPDATE" if for_update else ""), (case_no,))
             rows = cursor.fetchall()

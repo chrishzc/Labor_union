@@ -223,6 +223,37 @@ it('已保存先墊後退可用同一方案預檢並補建，不必切換方案'
   scheme:'advance',expected_version:1,preview_fingerprint:fingerprint,
  });
 });
+it.each(['split','advance','direct'] as const)('證據待重確認時可預檢並保存原方案 %s',async(scheme)=>{
+ const event={version:1,scheme,actor:'甲',created_at:'2026-12-03T00:00:00Z'};
+ const original={case_no:caseNo,version:1,events:[event]};
+ const saved={...original,version:2,events:[event,{...event,version:2}]};
+ const fingerprint='e'.repeat(64);
+ vi.mocked(financeAccountingClient.previewSubsidyPlan).mockResolvedValue({case_no:caseNo,scheme,plan_version:1,
+  subsidy_ntd:12000,total_ntd:12000,confirmation_only:false,payables:[],blocker:null,preview_fingerprint:fingerprint});
+ vi.mocked(financeAccountingClient.saveSubsidyPlan).mockResolvedValue({case_no:caseNo,applied_version:2,plan:saved});
+ const onSaved=vi.fn();
+ wrapper(<FinanceSubsidyPlanForm caseNo={caseNo} source={original} fullSubsidy={scheme === 'split'}
+  reconfirmationRequired onSaved={onSaved} onBack={vi.fn()}/>);
+ await waitFor(()=>expect(screen.getByRole('button',{name:'儲存方案'})).toBeEnabled());
+ expect(financeAccountingClient.previewSubsidyPlan).toHaveBeenCalledWith(caseNo,{scheme,expected_version:1},expect.any(AbortSignal));
+ fireEvent.click(screen.getByRole('button',{name:'儲存方案'}));
+ await waitFor(()=>expect(onSaved).toHaveBeenCalledWith(saved));
+ expect(financeAccountingClient.saveSubsidyPlan).toHaveBeenCalledWith(caseNo,{
+  scheme,expected_version:1,preview_fingerprint:fingerprint,
+ },expect.any(String));
+});
+it('全額免自備重確認仍阻擋不相容的原方案',async()=>{
+ const original={case_no:caseNo,version:1,events:[{version:1,scheme:'split' as const,actor:'甲',created_at:'2026-12-03T00:00:00Z'}]};
+ vi.mocked(financeAccountingClient.previewSubsidyPlan).mockResolvedValue({case_no:caseNo,scheme:'split',plan_version:1,
+  subsidy_ntd:12000,total_ntd:12000,confirmation_only:false,payables:[],blocker:'full_subsidy_scheme_source_conflict',
+  preview_fingerprint:'e'.repeat(64)});
+ wrapper(<FinanceSubsidyPlanForm caseNo={caseNo} source={original} fullSubsidy
+  reconfirmationRequired onSaved={vi.fn()} onBack={vi.fn()}/>);
+ await screen.findByRole('alert');
+ expect(screen.getByRole('button',{name:'儲存方案'})).toBeDisabled();
+ expect(screen.queryByRole('radio',{name:/客戶先墊後退/})).not.toBeInTheDocument();
+ expect(financeAccountingClient.saveSubsidyPlan).not.toHaveBeenCalled();
+});
 it('一般市民可選擇方案三並預覽儲存，不建立補助應收應付',async()=>{
  const saved={case_no:caseNo,version:1,events:[{version:1,scheme:'direct' as const,actor:'甲',created_at:'2026-12-03T00:00:00Z'}]};
  vi.mocked(financeAccountingClient.previewSubsidyPlan).mockResolvedValue({case_no:caseNo,scheme:'direct',plan_version:0,

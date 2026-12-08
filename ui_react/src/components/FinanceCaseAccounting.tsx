@@ -728,6 +728,10 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  const today=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Taipei',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
  if(!initialCase)return <p>請從案件清單選擇案件。</p>;
  const planEvent = data?.subsidy_plan?.events.at(-1);
+ const fullSubsidy = data?.full_subsidy === true || data?.full_subsidy_eligibility === true;
+ const reconfirmationRequired = Boolean(planEvent && (
+  data?.scheme_conflict || data?.scheme_pending_reason || (fullSubsidy && planEvent.scheme === 'split')
+ ));
  const directArrangement = data ? isDirectSubsidyArrangement(data) : false;
  const planConfirmed = Boolean(planEvent) || directArrangement;
  const projection = data?.scheme;
@@ -1373,7 +1377,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
   {onOpenGovernmentList && <button type="button" className="finance-btn-link" disabled={accountingBusy}
     onClick={onOpenGovernmentList}>前往政府補助清單</button>}
  </div></details>
- </div>{view==='plan'&&data.subsidy_plan&&<FinanceSubsidyPlanForm key={initialCase} caseNo={initialCase} source={data.subsidy_plan} subsidyAmount={data.subsidy_ntd} bankMemos={data.bank_memos??[]} arrangement={data.arrangement} allowAdvanceRecovery={subsidyRefundPending} fullSubsidy={data.full_subsidy === true || data.full_subsidy_eligibility === true} onBack={back} onSaved={()=>{setView(null);refreshAfterAccountingChange();}}/>}
+ </div>{view==='plan'&&data.subsidy_plan&&<FinanceSubsidyPlanForm key={initialCase} caseNo={initialCase} source={data.subsidy_plan} subsidyAmount={data.subsidy_ntd} bankMemos={data.bank_memos??[]} arrangement={data.arrangement} allowAdvanceRecovery={subsidyRefundPending} fullSubsidy={fullSubsidy} reconfirmationRequired={reconfirmationRequired} onBack={back} onSaved={()=>{setView(null);refreshAfterAccountingChange();}}/>}
  </>}
  </section>;
 }

@@ -1,4 +1,6 @@
 """Borrow existing owner writers inside the caller's transaction; never commit or send."""
+from pymysql.cursors import DictCursor
+
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.client_finance.obligation_planning import (
     ClientObligationActionKind, build_client_finance_terms_candidate,
@@ -8,6 +10,30 @@ from infrastructure.mysql.client_finance_terms_writer import (
 )
 from infrastructure.mysql.order_terms_read_model import load_calculable_client_finance_facts, select_order
 from subsystems.orders.terms_workflow import ClientFinanceImpactPersistenceCommand
+
+
+def synchronize_client_refund_at_completion(
+    cursor: DictCursor, case_no: str, *, key: str, actor: str, reason: str,
+    accounting_intervened: bool = False,
+) -> None:
+    from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
+    from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
+
+    terms = query_case_payment_terms(cursor.connection, case_no)
+    full_subsidy = terms.full_subsidy_eligibility is True
+    if full_subsidy:
+        cash = terms.full_subsidy_client_cash
+        if cash is None or not cash.can_settle:
+            return
+        settlement = cash.settlement
+        if settlement.after_open_general_refund_ntd == settlement.before_open_general_refund_ntd:
+            return
+    elif accounting_intervened:
+        return
+    reconcile_refund_at_service_completion(
+        cursor, case_no, key=key, actor=actor, reason=reason,
+        force_zero_client_payable=full_subsidy,
+    )
 
 
 def synchronize_client_charges(cursor, case_no, *, actor, key, correlation_id, source_family, source_id):
@@ -26,6 +52,8 @@ def synchronize_client_charges(cursor, case_no, *, actor, key, correlation_id, s
             raise ValueError("client_finance_bootstrap_required")
         return int(account["aggregate_version"])
     facts, _ = load_calculable_client_finance_facts(cursor, order, lock=True)
+    if facts is None:
+        raise ValueError("client_finance_bootstrap_required")
     candidate = build_client_finance_terms_candidate(facts, f"{source_family}:{source_id}")
     if candidate.blockers:
         return facts.account_version  # Keep protected history; the case query exposes the conflict.

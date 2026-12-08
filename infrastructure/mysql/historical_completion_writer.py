@@ -331,7 +331,10 @@ class MySqlHistoricalServiceCompletionWriter:
             request.correlation_id,
             "historical_service_period_elapsed",
         )
-        from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_return
+        from infrastructure.mysql.automatic_client_accounting import (
+            synchronize_client_refund_at_completion,
+            synchronize_terminal_subsidy_return,
+        )
         from subsystems.payroll.historical_baseline_obligation_sync import synchronize_historical_payroll
 
         # Payroll reads the completed projection in the same transaction.
@@ -349,10 +352,9 @@ class MySqlHistoricalServiceCompletionWriter:
                 correlation_id=request.correlation_id, source_family="historical-service-completion",
                 source_id=event_id,
             )
-            from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
-            reconcile_refund_at_service_completion(
+            synchronize_client_refund_at_completion(
                 cursor, request.case_no, key=request.idempotency_key.value,
-                actor=getattr(request.actor, 'actor_id', request.actor), reason=request.reason,
+                actor=request.actor.actor_id, reason=request.reason,
             )
         return HistoricalServiceCompletionReceipt(
             request.case_no,

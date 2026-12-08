@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime
 from hashlib import sha256
 import json
+from typing import Protocol
 from zoneinfo import ZoneInfo
 
 from pymysql.cursors import DictCursor
@@ -381,7 +382,9 @@ def _unallocated_completed_receipt_cash(cursor: DictCursor, case_no: str) -> int
         f"WHERE late.case_no=%s AND {_COMPLETED_TERMINAL_RECEIPT}",
         (case_no,),
     )
-    return int(cursor.fetchone()['amount'])
+    row = cursor.fetchone()
+    assert row is not None
+    return int(row['amount'])
 
 
 def reconcile_completed_case_refund(
@@ -628,8 +631,13 @@ class CompletedRefundPayable:
     uses_split_self_pay: bool = False
 
 
+class _ConnectionCursor(Protocol):
+    @property
+    def connection(self) -> object: ...
+
+
 def query_completed_refund_payable(
-    cursor: DictCursor, case_no: str, billed_ntd: int, *, lock: bool = False,
+    cursor: _ConnectionCursor, case_no: str, billed_ntd: int, *, lock: bool = False,
 ) -> CompletedRefundPayable | None:
     """Use the same formal scheme for late receipts and completed-case adjustments."""
     from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
@@ -658,7 +666,7 @@ def query_completed_refund_payable(
 
 
 def _completed_refund_balance(
-    cursor: DictCursor, case_no: str, stages: list[tuple[int, int, int]],
+    cursor: _ConnectionCursor, case_no: str, stages: list[tuple[int, int, int]],
     stage_balance: int, unallocated_cash: int,
 ) -> int | None:
     cash = sum(stage[1] for stage in stages) + unallocated_cash
@@ -673,7 +681,7 @@ def _completed_refund_balance(
 
 
 def reconcile_refund_at_service_completion(
-    cursor, case_no, *, key, actor, reason, full_subsidy_only: bool = False,
+    cursor, case_no, *, key, actor, reason, force_zero_client_payable: bool = False,
 ):
     """Reconcile the general refund when the completion owner persists.
 
@@ -685,13 +693,6 @@ def reconcile_refund_at_service_completion(
     formal_end = _completed_service_end(cursor, case_no)
     if formal_end is None:
         return False
-    if full_subsidy_only:
-        from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
-
-        terms = query_case_payment_terms(cursor.connection, case_no)
-        cash = terms.full_subsidy_client_cash
-        if terms.full_subsidy_eligibility is not True or cash is None or not cash.can_settle:
-            return False
     cursor.execute('SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s FOR UPDATE', (case_no,))
     account = cursor.fetchone()
     if not account:
@@ -702,7 +703,7 @@ def reconcile_refund_at_service_completion(
     reconciled = reconcile_completed_case_refund(
         cursor, case_no, before_effective=before_effective,
         frozen_identities=frozen_identities, key=key, actor=actor, reason=reason,
-        version=version, formal_end_date=formal_end, force_zero_client_payable=full_subsidy_only,
+        version=version, formal_end_date=formal_end, force_zero_client_payable=force_zero_client_payable,
     )
     if not reconciled:
         return False
