@@ -625,8 +625,9 @@ def test_accounting_updates_after_each_real_event(event):
     event()
 
 
+@pytest.mark.parametrize("status", ["歷史訂單－服務完成", "訂單取消"])
 def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_reports(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, status: str,
 ) -> None:
     from dataclasses import replace
 
@@ -643,7 +644,7 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
     complete(case)
     due = date(2026, 11, 15)
     refund = case + ':historical-refund'
-    write("UPDATE orders SET status='歷史訂單－服務完成' WHERE case_no=%s", (case,))
+    write("UPDATE orders SET status=%s WHERE case_no=%s", (status, case))
     write("UPDATE staff_bank_accounts SET bank_code='012' WHERE staff_id=%s", (staff_id,))
     event_id = write(
         "INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,event_type,"
@@ -687,14 +688,16 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
     payables_url = '/api/v1/finance-reports/accounts-payable?target_month=2026-11'
     forecast_url = '/api/v1/finance-reports/accounts-payable/cash-requirements?page_size=200'
     current = checked(http.get(accounting_url))
-    assert current['historical_stages'] and current['historical_marker'] is None
+    assert current['historical_stages'] is status.startswith('歷史')
+    assert current['accounting_close_eligible'] is True and current['historical_marker'] is None
     assert [item['kind'] for item in current['transactions']] == ['refund']
     assert current['bank_facts']
     before = snapshot(case)
     original_bank = rows('SELECT * FROM finance_import_rows WHERE id=%s', (bank_id,))
     original_ledger = rows('SELECT * FROM client_ledger_entries WHERE id=%s', (ledger_id,))
     original_allocation = rows('SELECT * FROM client_ledger_obligation_allocations WHERE ledger_entry_id=%s', (ledger_id,))
-    assert checked(http.get(ongoing_url))['items'][0]['order']['case_no'] == case
+    if status.startswith('歷史'):
+        assert checked(http.get(ongoing_url))['items'][0]['order']['case_no'] == case
     before_month, = checked(http.get(monthly_url))['rows']
     assert {item['identity'] for item in before_month['items'] if item['case_no'] == case} >= {refund}
     assert any(case in item['cases'] for item in before_month['bank_facts'])
@@ -728,6 +731,7 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
     assert saved['historical_marker'] == marker
     assert saved['transactions'] == current['transactions'] and saved['bank_facts'] == current['bank_facts']
     assert snapshot(case) == before
+    assert rows('SELECT status FROM orders WHERE case_no=%s', (case,))[0]['status'] == status
     assert rows('SELECT * FROM finance_import_rows WHERE id=%s', (bank_id,)) == original_bank
     assert rows('SELECT * FROM client_ledger_entries WHERE id=%s', (ledger_id,)) == original_ledger
     assert rows('SELECT * FROM client_ledger_obligation_allocations WHERE ledger_entry_id=%s', (ledger_id,)) == original_allocation

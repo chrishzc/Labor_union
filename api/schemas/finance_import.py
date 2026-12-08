@@ -378,6 +378,7 @@ class CaseAccountingView(_StrictModel):
     stale_payment_evidence_identities: list[str] = Field(default_factory=list)
     pending_bank_row_identities: list[str] = Field(default_factory=list)
     historical_stages: bool = False
+    accounting_close_eligible: bool = False
     full_subsidy_eligibility: bool | None = None
     accounting_pending_reasons: list[str] = Field(default_factory=list)
     subsidy_pending_reason: str | None = None

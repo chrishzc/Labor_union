@@ -884,25 +884,26 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
    {(!bankReconciliation||showFullCase)&&<button type="button" className="finance-btn-secondary" aria-expanded={showSupplement} onClick={()=>setShowSupplement(open=>!open)}>{showSupplement?'收合補登':'手動補登款項'}</button>}
  </div>}
  {data&&!isSubsidyRefundReview&&displayedMarker?<section className="finance-case-block" aria-label="歷史結案狀態">
-  <p role="status">已由 {displayedMarker.actor} 於 {displayedMarker.created_at} 標記為歷史結案{displayedMarker.reason?<>，原因：{displayedMarker.reason}</>:null}</p>
+  <p role="status">已由 {displayedMarker.actor} 於 {displayedMarker.created_at} 標記為{data.historical_stages?'歷史結案':'帳務結案'}{displayedMarker.reason?<>，原因：{displayedMarker.reason}</>:null}</p>
  </section>:null}
- {data&&!isSubsidyRefundReview&&!displayedMarker&&isRoot&&data.historical_stages&&<section className="finance-case-block" aria-label="歷史結案操作">
+ {data&&!isSubsidyRefundReview&&!displayedMarker&&isRoot&&(data.accounting_close_eligible??data.historical_stages)&&<section className="finance-case-block" aria-label="歷史結案操作">
   {!markerConfirmOpen?<button type="button" className="finance-btn-secondary" onClick={()=>{
    setMarkerReason('');setMarkerConfirmed(false);setMarkerError('');setMarkerConfirmOpen(true);
-  }}>標記歷史結案（Root）</button>:<>
-   {hasExistingBankEvidence&&<p>本案已有既有的交易／銀行紀錄；確認結案會保留原紀錄不刪除，僅將案件移出進行中案件、帳務統計與應付匯出清冊。</p>}
+  }}>{data.historical_stages?'標記歷史結案（Root）':'標記帳務結案（Root）'}</button>:<>
+   {!data.historical_stages&&<p>結案不會自動退款或核銷，會保留原帳務與銀行紀錄，並將案件移出進行中案件、帳務統計與應付匯出清冊。</p>}
+   {data.historical_stages&&hasExistingBankEvidence&&<p>本案已有既有的交易／銀行紀錄；確認結案會保留原紀錄不刪除，僅將案件移出進行中案件、帳務統計與應付匯出清冊。</p>}
    <label>結案原因（選填）<input maxLength={500} value={markerReason} onChange={event=>{
     setMarkerReason(event.target.value);setMarkerConfirmed(false);
    }}/></label>
    <label><input type="checkbox" checked={markerConfirmed} onChange={event=>setMarkerConfirmed(event.target.checked)}/>
-    {hasExistingBankEvidence?'我確認保留原交易與銀行紀錄並標記結案':'確認查無銷帳證據，將移出進行中案件與帳務統計'}
+    {hasExistingBankEvidence?'我確認保留原交易與銀行紀錄並標記結案':data.historical_stages?'確認查無銷帳證據，將移出進行中案件與帳務統計':'我確認標記本案帳務結案'}
    </label>
    {markerError&&<p role="alert">{markerError}</p>}
    <button type="button" className="finance-btn-secondary" disabled={!markerConfirmed||markerBusy} onClick={async()=>{
     setMarkerBusy(true);setMarkerError('');
     try{
      const sourceVersions=Object.fromEntries([...data.client_items,...data.staff_items].map(item=>[item.identity,item.version]));
-     const marker=await monthlyAccountingClient.mark(data.case_no,markerReason.trim(),sourceVersions,crypto.randomUUID(),hasExistingBankEvidence);
+     const marker=await monthlyAccountingClient.mark(data.case_no,markerReason.trim()||(!data.historical_stages?'已取消訂單，Root 確認帳務結案':''),sourceVersions,crypto.randomUUID(),hasExistingBankEvidence);
      views.invalidateFinance();
      if(markerCase.current!==data.case_no)return;
      setConfirmedMarker({caseNo:data.case_no,marker});

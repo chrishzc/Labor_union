@@ -317,7 +317,7 @@ def mark_historical_accounting(case_no: str, body: HistoricalAccountingBody,
             case_no, body.reason, body.source_versions, idempotency_key, _actor(principal),
             allow_existing_bank_evidence=body.allow_existing_bank_evidence,
         )
-        return BaseResponse(data=marker, message="案件已標記歷史結案；原始交易與銀行紀錄保留")
+        return BaseResponse(data=marker, message="案件已標記帳務結案；原始交易與銀行紀錄保留")
     except (LookupError, ValueError, MySQLError) as error:
         raise _error(error) from None
 

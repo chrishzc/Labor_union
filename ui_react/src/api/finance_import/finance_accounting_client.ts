@@ -35,6 +35,7 @@ const caseDetail = detail.extend({
   zero_stages: z.array(z.enum(["deposit", "first", "second"])).optional(),
   full_subsidy: z.boolean().optional(),
   historical_stages: z.boolean().optional(),
+  accounting_close_eligible: z.boolean().optional(),
   full_subsidy_eligibility: z.boolean().nullable().optional(),
   accounting_pending_reasons: z.array(z.string()).optional(),
   stale_payment_evidence_identities: z.array(z.string()).optional(),

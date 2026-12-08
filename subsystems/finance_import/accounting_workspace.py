@@ -183,6 +183,7 @@ class CaseAccounting:
     stale_payment_evidence_identities: tuple[str, ...] = ()
     pending_bank_row_identities: tuple[str, ...] = ()
     historical_stages: bool = False
+    accounting_close_eligible: bool = False
     full_subsidy_eligibility: bool | None = None
     scheme_pending_reason: str | None = None
     scheme_evidence_identities: tuple[str, ...] = ()
@@ -247,7 +248,8 @@ class AccountingWorkspace:
                  subsidy_plan_preview=None, subsidy_plan_apply=None, subsidy_detail=None, staff_availability=None,
                  case_total: Callable[..., int | None] | None = None,
                  subsidy_evidence: Callable[..., ReconciledSubsidyEvidence] | None = None,
-                 subsidy_coverage_pending_reason: Callable[[str], str | None] | None = None):
+                 subsidy_coverage_pending_reason: Callable[[str], str | None] | None = None,
+                 cancelled_order: Callable[..., bool] | None = None):
         self.state, self.client, self.staff = state, client, staff
         self.bank = bank
         self.subsidy = subsidy
@@ -262,6 +264,12 @@ class AccountingWorkspace:
         self.subsidy_coverage_pending_reason = subsidy_coverage_pending_reason
         self.subsidy_detail = subsidy_detail
         self.staff_availability = staff_availability
+        self.cancelled_order = cancelled_order
+
+    def _accounting_close_eligible(self, case_no: str, terms: ClientCasePaymentTerms, *, for_update=False) -> bool:
+        return terms.historical_stages or (
+            self.cancelled_order is not None and self.cancelled_order(case_no, for_update=for_update)
+        )
 
     def subsidy_plan_history(self, case_no: str):
         self.state.case_client(case_no)
@@ -377,10 +385,10 @@ class AccountingWorkspace:
                     raise AccountingConflict("historical_accounting_command_changed")
                 self.state.commit()
                 return self.state.marker(case_no)
-            current = self.query(case_no, for_update=True, include_sources=False)
             terms = self.payment_terms(case_no) if self.payment_terms is not None else ClientCasePaymentTerms()
-            if not terms.historical_stages:
-                raise ValueError("historical_accounting_historical_case_required")
+            if not self._accounting_close_eligible(case_no, terms, for_update=True):
+                raise ValueError("historical_accounting_ineligible_order_status")
+            current = self.query(case_no, for_update=True, include_sources=False)
             if not allow_existing_bank_evidence and (
                 current.transactions or (self.bank is not None and self.bank(case_no))
             ):
@@ -519,6 +527,7 @@ class AccountingWorkspace:
             stale_payment_evidence_identities=terms.stale_payment_evidence_identities,
             pending_bank_row_identities=terms.pending_bank_row_identities,
             historical_stages=terms.historical_stages,
+            accounting_close_eligible=include_sources and self._accounting_close_eligible(case_no, terms),
             full_subsidy_eligibility=collection.eligibility,
             accounting_pending_reasons=tuple(dict.fromkeys(pending_reasons)),
             subsidy_pending_reason=subsidy_detail.unavailable_reason if subsidy_detail is not None else None,

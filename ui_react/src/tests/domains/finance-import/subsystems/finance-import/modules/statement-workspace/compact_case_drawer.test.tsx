@@ -1557,6 +1557,36 @@ it.each(['refund-only', 'bank-only'] as const)('Root 可結案已有 %s 證據�
 });
 
 
+it('Root 可為一般取消訂單標記帳務結案，先確認保留原銀行紀錄', async () => {
+  const original = facts();
+  vi.mocked(financeAccountingClient.query).mockResolvedValue({
+    ...original, historical_stages: false, accounting_close_eligible: true,
+    bank_facts: [{identity: 'bank:101', occurred_on: '2026-10-01', direction: 'out', amount_ntd: 400,
+      cases: [caseNo], bank: 'sinopac', cash_flow: 'RS'}],
+  });
+  vi.mocked(monthlyAccountingClient.mark).mockResolvedValue({
+    case_no: caseNo, reason: '已取消訂單，Root 確認帳務結案', actor: 'root', created_at: '2026-12-04',
+  });
+  const current = vi.spyOn(sessionClient, 'getCurrentUser').mockReturnValue(
+    AdminPublicSchema.parse({id: 1, username: 'root', display_name: '測試', role: 'admin', is_root: true}),
+  );
+  try {
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+    fireEvent.click(await screen.findByRole('button', {name: '標記帳務結案（Root）'}));
+    expect(screen.getByText(/結案不會自動退款或核銷/)).toBeVisible();
+    const submit = screen.getByRole('button', {name: '確認標記結案'});
+    expect(submit).toBeDisabled();
+    fireEvent.click(screen.getByRole('checkbox', {name: '我確認保留原交易與銀行紀錄並標記結案'}));
+    fireEvent.click(submit);
+    expect(await screen.findByText(/標記為帳務結案/)).toBeVisible();
+    expect(monthlyAccountingClient.mark).toHaveBeenCalledWith(
+      caseNo, '已取消訂單，Root 確認帳務結案', expect.any(Object), expect.any(String), true,
+    );
+  } finally {
+    current.mockRestore();
+  }
+});
+
 it('結案 client 只在明確要求時才傳送銀行證據確認', async () => {
   const path = '../../../../../../../api/finance_import/monthly_accounting_client';
   const { monthlyAccountingClient: realClient } = await vi.importActual<typeof import('../../../../../../../api/finance_import/monthly_accounting_client')>(path);

@@ -57,6 +57,7 @@ def build_accounting_workspace(connection, *, include_staff_availability: bool =
         subsidy_evidence=partial(query_reconciled_subsidy_evidence, connection),
         subsidy_coverage_pending_reason=partial(query_subsidy_coverage_pending_reason, connection),
         subsidy_detail=partial(query_case_subsidy_amount, connection),
+        cancelled_order=state.cancelled_order,
         staff_availability=(partial(query_case_staff_accounting_availability, connection)
                             if include_staff_availability else None))
 
@@ -364,6 +365,15 @@ class MySqlAccountingWorkspaceState:
             except (LookupError, ValueError) as error:
                 markers[row["case_no"]] = error
         return markers
+
+    def cancelled_order(self, case_no: str, *, for_update: bool = False) -> bool:
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT status FROM orders WHERE case_no=%s" + (" FOR UPDATE" if for_update else ""),
+                (case_no,),
+            )
+            row = cursor.fetchone()
+        return row is not None and row["status"] == "訂單取消"
 
     def marker_command(self, key):
         with self.connection.cursor() as cursor:
