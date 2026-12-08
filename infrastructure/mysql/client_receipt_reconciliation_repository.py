@@ -11,8 +11,9 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import re
-from typing import Iterator, Mapping
+from typing import Iterator, Mapping, cast
 
+from pymysql.cursors import DictCursor
 from pymysql.err import IntegrityError, OperationalError
 
 from domains.client_finance.reconciliation import (
@@ -228,7 +229,7 @@ class MySqlClientReceiptReconciliationRepository:
                     receipt_amounts={identity:allocated.get(identity,0) for identity in identities},
                     purpose='projection' if selection.payment_stage is not None else 'projection:'+stage.value)
             from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_outcomes
-            synchronize_terminal_subsidy_outcomes(cursor, selection.case_no, actor=request.actor,
+            synchronize_terminal_subsidy_outcomes(cast(DictCursor, cursor), selection.case_no, actor=request.actor,
                 key=request.idempotency_key, correlation_id=request.correlation_id,
                 source_family="client-receipt", source_id=resulting_version, advance_version=False)
 

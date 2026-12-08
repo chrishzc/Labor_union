@@ -209,6 +209,7 @@ def test_auto_completion_establishes_confirmed_split_installments(intervened: bo
     from infrastructure.mysql.case_manual_supplement_repository import MySqlCaseManualSupplementRepository
     from infrastructure.mysql.order_auto_completion_repository import _is_accounting_intervened
     from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
     from shared_kernel.identities import IdempotencyKey
     from subsystems.finance_import.case_manual_supplement import CaseManualSupplementService
     from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
@@ -260,7 +261,10 @@ def test_auto_completion_establishes_confirmed_split_installments(intervened: bo
                 )
         connection.commit()
         if intervened:
-            PayrollRebuildWorkflow(MySqlPayrollRebuildRepository(connection), None).synchronize_in_unit_of_work(
+            payroll = PayrollRebuildWorkflow(
+                MySqlPayrollRebuildRepository(connection), lambda: MySqlUnitOfWork(connection),
+            )
+            payroll.synchronize_in_unit_of_work(
                 case_no, actor=request.actor, key=IdempotencyKey(f'payroll-before:{case_no}'),
                 correlation_id=request.correlation_id,
             )
@@ -285,7 +289,8 @@ def test_auto_completion_establishes_confirmed_split_installments(intervened: bo
                 "ON o.obligation_identity=i.obligation_identity WHERE o.case_no=%s "
                 "AND i.funding_kind='subsidy' AND i.amount_ntd>0) AS paid_by_subsidy", (case_no,),
             )
-            assert not cursor.fetchone()['paid_by_subsidy']
+            split_installments = cursor.fetchone()
+            assert split_installments is not None and not split_installments['paid_by_subsidy']
         connection.rollback()
 
         receipt = service.apply(request)

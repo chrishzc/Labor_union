@@ -10,6 +10,7 @@ from pymysql.err import IntegrityError
 
 from domains.orders.auto_completion import AutoCompletionCandidate
 from infrastructure.mysql.background_job_repository import BackgroundJobRepository
+from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from shared_kernel.durable_job_queue import DurableJobCommand
 from shared_kernel.errors import ErrorCategory, TypedError
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
@@ -174,7 +175,10 @@ class MySqlOrderAutoCompletionRepository:
         with self._connection.cursor() as cursor:
             intervened = _is_accounting_intervened(cursor, request.case_no)
             if not intervened:
-                payroll = PayrollRebuildWorkflow(MySqlPayrollRebuildRepository(self._connection), None)
+                payroll = PayrollRebuildWorkflow(
+                    MySqlPayrollRebuildRepository(self._connection),
+                    lambda: MySqlUnitOfWork(self._connection),
+                )
                 try:
                     due_date = payroll.synchronize_in_unit_of_work(
                         request.case_no,
