@@ -788,7 +788,13 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
    || (selected === 'advance' && !hasFormalSubsidyRefund && payment.recipient === 'client')));
  const hasPositiveSubsidy = data?.subsidy_ntd != null && data.subsidy_ntd > 0;
  const orderStatus=state.order?.order_status;
- const subsidyRefundPending = (selected === 'advance' || data?.subsidy_plan?.events.at(-1)?.scheme === 'advance') && !hasFormalSubsidyRefund;
+ const subsidyRefundPending = (selected === 'advance' || planEvent?.scheme === 'advance') && !hasFormalSubsidyRefund;
+ const serviceCompleted = orderStatus === '訂單完成' || orderStatus === '歷史訂單－服務完成'
+  || orderStatus === '歷史訂單－帳務完成';
+ const subsidyInstallmentsPending = planEvent?.scheme === 'split' && serviceCompleted
+  && staffItems.some(item => !item.funding_portions?.some(portion => portion.funding_kind === 'subsidy'));
+ const confirmationEvidenceChanged = data?.scheme_pending_reason === 'subsidy_confirmation_evidence_changed';
+ const reconfirmationRequired = confirmationEvidenceChanged || subsidyRefundPending || subsidyInstallmentsPending;
  const subsidyRefundSummary = summarizeRefunds(subsidyRefundItems, subsidyRefundPending ? '尚無正式退款' : '目前無退款');
  const generalRefundSummary = summarizeRefunds(generalRefundItems, '目前無退款');
  const showUnassignedSubsidyEstimate = !selected && hasPositiveSubsidy;
@@ -1369,7 +1375,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
   {onOpenGovernmentList && <button type="button" className="finance-btn-link" disabled={accountingBusy}
     onClick={onOpenGovernmentList}>前往政府補助清單</button>}
  </div></details>
- </div>{view==='plan'&&data.subsidy_plan&&<FinanceSubsidyPlanForm key={initialCase} caseNo={initialCase} source={data.subsidy_plan} subsidyAmount={data.subsidy_ntd} bankMemos={data.bank_memos??[]} arrangement={data.arrangement} allowAdvanceRecovery={subsidyRefundPending} fullSubsidy={data.full_subsidy === true || data.full_subsidy_eligibility === true} onBack={back} onSaved={()=>{setView(null);refreshAfterAccountingChange();}}/>}
+ </div>{view==='plan'&&data.subsidy_plan&&<FinanceSubsidyPlanForm key={initialCase} caseNo={initialCase} source={data.subsidy_plan} subsidyAmount={data.subsidy_ntd} bankMemos={data.bank_memos??[]} arrangement={data.arrangement} reconfirmationRequired={reconfirmationRequired} confirmationEvidenceChanged={confirmationEvidenceChanged} fullSubsidy={data.full_subsidy === true || data.full_subsidy_eligibility === true} onBack={back} onSaved={()=>{setView(null);refreshAfterAccountingChange();}}/>}
  </>}
  </section>;
 }
