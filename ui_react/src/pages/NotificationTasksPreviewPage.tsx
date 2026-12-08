@@ -77,6 +77,26 @@ function sourceAccessLost(error: unknown): boolean {
   return error instanceof ApiHttpError && (error.status === 401 || error.status === 403 || error.status === 410);
 }
 
+async function readSourcePages({
+  readPage, depth, isCurrent,
+}: {
+  readPage: (cursor?: NonNullable<NotificationPage['next_cursor']>) => Promise<NotificationPage>;
+  depth: number;
+  isCurrent: () => boolean;
+}): Promise<{page: NotificationPage; depth: number} | null> {
+  let page = await readPage();
+  if (!isCurrent()) return null;
+  const items = new Map(page.items.map(item => [item.id, item]));
+  let pagesRead = 1;
+  while (pagesRead < depth && page.next_cursor != null) {
+    page = await readPage(page.next_cursor);
+    if (!isCurrent()) return null;
+    for (const item of page.items) items.set(item.id, item);
+    pagesRead += 1;
+  }
+  return {page: {...page, items: [...items.values()]}, depth: pagesRead};
+}
+
 function row(item:NotificationItem):Row {
   const caseLabel = item.source==='registration' ? `申請編號：${item.reference_id ?? '未提供'}`
     : item.case_no ?? (item.source==='staff_binding'?'月嫂資料':item.reference_id ? `申請／事項 #${item.reference_id}`:'系統事項');
@@ -103,7 +123,7 @@ export function NotificationTasksPage() {
   const [revision,setRevision]=useState(0);const [busy,setBusy]=useState(false);const [expanded,setExpanded]=useState('');
   const detailRef=useRef<HTMLElement>(null);const generation=useRef(0);const locked=useRef(false);
   const intents=useRef<Record<string,string>>({});
-  const importFieldLoadedPages = useRef(1);
+  const sourcePageDepths = useRef(new Map<NotificationSource, number>());
   const sourceReadVersions = useRef<Partial<Record<NotificationSource, number>>>({});
   const setSourceRead = useCallback((source: NotificationSource, state: SourceRead) => {
     setSourceReads(old => ({...old, [source]: state}));
@@ -111,6 +131,7 @@ export function NotificationTasksPage() {
   const recordRefreshFailure = useCallback((source: NotificationSource, error: unknown) => {
     if (isViewAccessDenied(error)) views.reset();
     if (sourceAccessLost(error)) {
+      sourcePageDepths.current.delete(source);
       setPools(old => {
         const next = {...old, [source]: undefined};
         if (views.notifications.snapshot) {
@@ -123,10 +144,13 @@ export function NotificationTasksPage() {
   }, [setSourceRead, views]);
   useEffect(()=>{
     const abort=new AbortController();const version=++generation.current;
-    importFieldLoadedPages.current = 1;
-    setLoading(true);setQueryError('');setSourceReads({});setExpanded('');
+    setLoading(true);setQueryError('');setSourceReads({});setExpanded('');setMoreBusy(false);
     void client.catalog(abort.signal).then(async sources=>{
-      if(abort.signal.aborted)return;
+      if (abort.signal.aborted || generation.current !== version) return;
+      const activeSources = new Set(sources.map(({source}) => source));
+      for (const source of sourcePageDepths.current.keys()) {
+        if (!activeSources.has(source)) sourcePageDepths.current.delete(source);
+      }
       setCatalog(sources);
       setPools(old => {
         const next = Object.fromEntries(sources.map(({source}) => [source, old[source]]));
@@ -134,26 +158,32 @@ export function NotificationTasksPage() {
         return next;
       });
       setGroup(previous=>previous==='all' || sources.some(source=>categoryId(source)===previous) ? previous : 'all');
-      await Promise.all(sources.map(async source=>{
-        const readVersion = sourceReadVersions.current[source.source];
+      await Promise.all(sources.map(async ({source}) => {
+        const readVersion = sourceReadVersions.current[source];
         const isCurrent = () => !abort.signal.aborted && generation.current === version
-          && sourceReadVersions.current[source.source] === readVersion;
+          && sourceReadVersions.current[source] === readVersion;
         try {
-          const result = await client.list(source.source, 0, abort.signal);
-          if (!isCurrent()) return;
+          const refreshed = await readSourcePages({
+            readPage: (cursor = 0) => client.list(source, cursor, abort.signal),
+            depth: sourcePageDepths.current.get(source) ?? 1,
+            isCurrent,
+          });
+          if (!refreshed || !isCurrent()) return;
+          sourcePageDepths.current.set(source, refreshed.depth);
           setPools(old => {
-            const next = {...old, [source.source]: result};
+            const next = {...old, [source]: refreshed.page};
             views.notifications.snapshot = { catalog: sources, pools: next, updatedAt: Date.now() };
             return next;
           });
-          setSourceRead(source.source, {kind: 'ready'});
+          setSourceRead(source, {kind: 'ready'});
         } catch (error) {
-          if (isCurrent()) recordRefreshFailure(source.source, error);
+          if (isCurrent()) recordRefreshFailure(source, error);
         }
       }));
     }).catch(error => {
-      if (abort.signal.aborted) return;
+      if (abort.signal.aborted || generation.current !== version) return;
       if (isViewAccessDenied(error)) views.reset();
+      sourcePageDepths.current.clear();
       setCatalog([]);
       setPools({});
       setQueryError(notificationFailure(error));
@@ -170,21 +200,17 @@ export function NotificationTasksPage() {
     const version = generation.current;
     const sourceVersion = (sourceReadVersions.current[source] ?? 0) + 1;
     sourceReadVersions.current[source] = sourceVersion;
-    const importPagesToReload = source === 'import_fields' ? importFieldLoadedPages.current : 1;
     const isCurrent = () => version === generation.current && sourceReadVersions.current[source] === sourceVersion;
     setSourceRead(source, {kind: 'refreshing'});
     try {
-      let result = await client.list(source);
-      const items = [...result.items];
-      let loadedPages = 1;
-      while (isCurrent() && loadedPages < importPagesToReload && result.next_cursor != null) {
-        result = await client.list(source, result.next_cursor);
-        items.push(...result.items);
-        loadedPages += 1;
-      }
-      if (!isCurrent()) return;
-      if (source === 'import_fields') importFieldLoadedPages.current = loadedPages;
-      const refreshedPage = {...result, items};
+      const refreshed = await readSourcePages({
+        readPage: cursor => cursor == null ? client.list(source) : client.list(source, cursor),
+        depth: sourcePageDepths.current.get(source) ?? 1,
+        isCurrent,
+      });
+      if (!refreshed || !isCurrent()) return;
+      sourcePageDepths.current.set(source, refreshed.depth);
+      const refreshedPage = refreshed.page;
       const snapshot = views.notifications.snapshot;
       if (snapshot) {
         views.notifications.snapshot = {...snapshot, pools: {...snapshot.pools, [source]: refreshedPage}};
@@ -272,7 +298,7 @@ export function NotificationTasksPage() {
       try {
         const next = await client.list(source, cursor);
         if (!isCurrent()) return;
-        if (source === 'import_fields') importFieldLoadedPages.current += 1;
+        sourcePageDepths.current.set(source, (sourcePageDepths.current.get(source) ?? 1) + 1);
         setPools(old => ({...old, [source]: {...next, items: [...new Map([...(old[source]?.items ?? []), ...next.items].map(item => [item.id, item])).values()]}}));
         setSourceRead(source, {kind: 'ready'});
       } catch (error) {
@@ -281,7 +307,7 @@ export function NotificationTasksPage() {
         else setSourceRead(source, {kind: 'page-failed', message: notificationFailure(error)});
       }
     }));
-    setMoreBusy(false);
+    if (version === generation.current) setMoreBusy(false);
   };
   const act=async(item:Row)=>{
     if(locked.current)return;
