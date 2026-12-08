@@ -932,6 +932,7 @@ class HistoricalStaffAmountRow(HistoricalAmountRow):
     assignment_id: int | None
     staff_id: int
     status: str
+    settlement_base_ntd: int | None
 
 
 def _historical_amount_facts(row: HistoricalAmountRow) -> HistoricalAmountFacts:
@@ -949,7 +950,7 @@ def _amount_update(source: HistoricalAmountFacts, delta: int) -> HistoricalAmoun
 
 
 def _historical_staff_rows(cursor, case_no: str, suffix: str) -> tuple[HistoricalStaffAmountRow, ...]:
-    cursor.execute('SELECT o.obligation_identity,o.assignment_id,o.staff_id,o.current_event_id,o.status,o.amount_due_ntd,o.due_date,e.after_amount_ntd nominal,c.amount_mode,c.computed_ntd,c.effective_ntd '
+    cursor.execute('SELECT o.obligation_identity,o.assignment_id,o.staff_id,o.current_event_id,o.status,o.amount_due_ntd,o.due_date,e.after_amount_ntd nominal,c.amount_mode,c.computed_ntd,c.effective_ntd,c.settlement_base_ntd '
         'FROM staff_obligations o JOIN staff_obligation_events e ON e.id=o.current_event_id '
         'LEFT JOIN payroll_amount_controls c ON c.obligation_identity=o.obligation_identity '
         "WHERE o.case_no=%s AND o.status<>'cancelled' AND o.obligation_kind='service_pay' AND o.direction='payable_to_staff' AND o.source_obligation_identity IS NULL" + suffix, (case_no,))
@@ -1096,7 +1097,7 @@ def include_historical_payroll_floor_fee(
     if cursor.fetchone() is not None:
         return plan
     staff = _historical_staff_rows(cursor, plan.case_no, suffix)
-    if not staff or any(row["status"] != "open" for row in staff):
+    if not staff or any(row["status"] != "open" or row["settlement_base_ntd"] is not None for row in staff):
         return plan
     if after is None:
         try:

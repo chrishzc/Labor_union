@@ -279,6 +279,13 @@ def test_historical_floor_fee_updates_untouched_payroll(scenarios, dedicated, ch
 
     connection, _ = scenarios
     case = _scenario["create_historical_scenario"](connection, case_no, paid=0)
+    if dedicated:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
+                "VALUES(%s,'client',72000,'2025-02-15')", (case.staff_obligation,),
+            )
+        connection.commit()
     before = _scenario["cash_snapshot"](connection, case)
     repository = MySqlOrderTermsRepository(connection)
     workflow = OrderTermsWorkflow(repository, lambda: MySqlUnitOfWork(connection), SystemBusinessClock())
@@ -300,6 +307,13 @@ def test_historical_floor_fee_updates_untouched_payroll(scenarios, dedicated, ch
     receipt = workflow.apply(request)
     assert workflow.apply(request) == receipt
     assert_payroll_expected(connection, case, expected)
+    if dedicated:
+        from infrastructure.mysql.staff_payout_repository import query_staff_funding_portions
+
+        with connection.cursor() as cursor:
+            (portion,) = query_staff_funding_portions(cursor, case.staff_obligation, settled_total=0, amount_total=expected)
+        assert portion.remaining_ntd == expected
+        assert portion.due_date == date(2025, 2, 15)
     items, _ = query_case_accounting(connection, case_no)
     assert sum(item.expected_ntd for item in items if item.payment_stage == "deposit") == 1500
     assert _scenario["cash_snapshot"](connection, case) == before
