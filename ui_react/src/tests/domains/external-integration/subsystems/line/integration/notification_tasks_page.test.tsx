@@ -279,30 +279,40 @@ it('空候選頁仍有後頁時提供載入更多，不宣稱已無待辦',async
 });
 
 it('視窗回到通知事項時重讀已載入的寄送分頁，不清空仍有效的明細', async () => {
-  window.history.replaceState(null, '', '#notifications');
+  window.history.replaceState(null, '', '/');
+  const initialCursor = 'opaque:delivery:initial';
+  const refreshedCursor = 'opaque:delivery:refreshed';
   const delivery = item({
     id: 'delivery:17', source: 'delivery', title: 'LINE 寄送異常 #17', reference_id: 17,
     summary: '等待核對前次結果', payment: null, unavailable_reason: null,
   });
   vi.mocked(client.catalog).mockResolvedValue([{source: 'delivery', label: '通知寄送異常', group: 'review'}]);
-  vi.mocked(client.list).mockImplementation(async (_source, cursor = 0) => cursor === 0
-    ? {items: [], total: null, next_cursor: 1}
-    : {items: [delivery], total: 1, next_cursor: null});
+  vi.mocked(client.list).mockImplementation(async (_source, cursor = 0) => {
+    if (cursor === 0) return {items: [], total: null, next_cursor: initialCursor};
+    if (cursor === initialCursor) return {items: [delivery], total: 1, next_cursor: null};
+    throw new Error('Unexpected initial delivery cursor');
+  });
   render(<NotificationTasksPage />);
   await screen.findByRole('heading', {name: '尚有事項待載入'});
   fireEvent.change(screen.getByRole('searchbox', {name: '搜尋通知事項'}), {target: {value: '116000001'}});
-  fireEvent.click(screen.getByRole('button', {name: '載入更多事項'}));
+  const loadMore = await screen.findByRole('button', {name: '載入更多事項'});
+  await waitFor(() => expect(loadMore).toBeEnabled());
+  fireEvent.click(loadMore);
   fireEvent.click(await screen.findByRole('button', {name: /LINE 寄送異常 #17/}));
   expect(screen.getByRole('heading', {name: delivery.title})).toBeVisible();
+  expect(client.list).toHaveBeenLastCalledWith('delivery', initialCursor);
   expect(screen.getByRole('button', {name: '核對與重送'})).toBeEnabled();
 
   let publishPage!: (page: NotificationPage) => void;
   const nextPage = new Promise<NotificationPage>(resolve => { publishPage = resolve; });
-  vi.mocked(client.list).mockImplementation((_source, cursor = 0) => cursor === 0
-    ? Promise.resolve({items: [], total: null, next_cursor: 5})
-    : nextPage);
+  vi.mocked(client.list).mockImplementation(async (_source, cursor = 0) => {
+    if (cursor === 0) return {items: [], total: null, next_cursor: refreshedCursor};
+    if (cursor === refreshedCursor) return nextPage;
+    throw new Error('Unexpected refreshed delivery cursor');
+  });
+  window.history.replaceState(null, '', '#notifications');
   fireEvent(window, new Event('focus'));
-  await waitFor(() => expect(client.list).toHaveBeenLastCalledWith('delivery', 5, expect.any(AbortSignal)));
+  await waitFor(() => expect(client.list).toHaveBeenLastCalledWith('delivery', refreshedCursor, expect.any(AbortSignal)));
   expect(screen.getByRole('heading', {name: delivery.title})).toBeVisible();
   expect(screen.queryByRole('heading', {name: '尚有事項待載入'})).not.toBeInTheDocument();
   expect(screen.getByRole('button', {name: '核對與重送'})).toBeDisabled();
