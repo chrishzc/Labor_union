@@ -33,8 +33,10 @@ def _rebalanced_successor_installments(cursor, candidate, controlled, carry):
         matches = successors.get((action.source_assignment_id, action.staff_id), ())
         if not successors:
             continue
+        control = carry.get(matches[0].obligation_identity) if len(matches) == 1 else None
+        old_total = int(control["effective_ntd"]) if control else action.amount.amount
         portions = validate_unpaid_installments_for_amount(
-            cursor, action.obligation_identity, action.amount.amount, action.amount.amount, for_update=True,
+            cursor, action.obligation_identity, old_total, old_total, for_update=True,
         )
         if not portions:
             continue
@@ -45,11 +47,8 @@ def _rebalanced_successor_installments(cursor, candidate, controlled, carry):
         successor = matches[0]
         if successor.obligation_identity in rebalanced:
             raise ValueError("staff_subsidy_split_schedule_changed")
-        control = carry.get(successor.obligation_identity)
-        new_total = int(control["effective_ntd"]) if control and control["amount_mode"] == "manual" else successor.amount.amount
-        rebalanced[successor.obligation_identity] = rebalance_unpaid_installments(
-            portions, action.amount.amount, new_total,
-        )
+        new_total = old_total if control and control["amount_mode"] == "manual" else successor.amount.amount
+        rebalanced[successor.obligation_identity] = rebalance_unpaid_installments(portions, old_total, new_total)
     return rebalanced
 
 
@@ -70,7 +69,14 @@ def persist_payroll_terms_impact(cursor, command) -> None:
         if action.obligation_identity in carry:
             carry_payroll_amount_control(cursor,command,action,carry[action.obligation_identity])
         if action.obligation_identity in rebalanced:
-            carry_rebalanced_installments(cursor, action.obligation_identity, rebalanced[action.obligation_identity])
+            installments = rebalanced[action.obligation_identity]
+            effective = sum(portion.amount for portion in installments)
+            if effective != action.amount.amount:
+                cursor.execute(
+                    "UPDATE staff_obligations SET amount_due_ntd=%s WHERE obligation_identity=%s",
+                    (effective, action.obligation_identity),
+                )
+            carry_rebalanced_installments(cursor, action.obligation_identity, installments)
     _advance_payroll_version(cursor, command)
     _append_outbox(cursor, command)
     if command.candidate.frozen_settlements:

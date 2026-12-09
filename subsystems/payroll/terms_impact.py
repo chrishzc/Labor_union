@@ -100,6 +100,7 @@ class ExistingStaffObligationTermsFact:
     source_obligation_identity: str | None = None
     historically_settled: bool = False
     confirmed_subsidy_installment_ntd: int = 0
+    amount_manually_controlled: bool = False
 
     def __post_init__(self) -> None:
         require_canonical_text(self.obligation_identity, "staff obligation identity", _IDENTITY_MAXIMUM_LENGTH)
@@ -423,7 +424,7 @@ def _handover_root_actions(facts, root, total, key, children, change_identity, a
             raise ValueError("handover_obligation_lineage_ambiguous")
         actions.append(_close_unpaid_action(root))
         if key is not None:
-            if root.confirmed_subsidy_installment_ntd:
+            if root.confirmed_subsidy_installment_ntd and not root.amount_manually_controlled:
                 from domains.payroll.installments import unpaid_client_installment_amount
                 unpaid_client_installment_amount(total.amount, root.confirmed_subsidy_installment_ntd)
             actions.append(PayrollTermsAction(
@@ -619,7 +620,7 @@ def _assignment_actions(facts, assignment, source_id, existing, change_identity)
         return (_establish_action(facts, assignment, source_id),)
     if existing.payout_history_exists:
         return (_frozen_action(facts, assignment, source_id, existing, change_identity),)
-    if existing.confirmed_subsidy_installment_ntd:
+    if existing.confirmed_subsidy_installment_ntd and not existing.amount_manually_controlled:
         from domains.payroll.installments import unpaid_client_installment_amount
         unpaid_client_installment_amount(assignment.total_payable.amount, existing.confirmed_subsidy_installment_ntd)
     replacement = _establish_action(facts, assignment, source_id)

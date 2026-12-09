@@ -523,7 +523,16 @@ def _persist_action(cursor, persistence, action, ordinal):
         if (action.delta_amount.is_zero and action.due_date is not None
                 and not isinstance(persistence.preview.payroll, HistoricalCasePayrollCandidate)
                 and _obligation_owner(cursor, action.obligation_identity)["due_date"] is None):
-            _replace_missing_due_date(cursor, persistence, action, ordinal)
+            from infrastructure.mysql.payroll_installments import (
+                has_confirmed_payroll_split, validate_unpaid_installments_for_amount,
+            )
+            portions = ()
+            if has_confirmed_payroll_split(cursor, persistence.request.case_no):
+                portions = validate_unpaid_installments_for_amount(
+                    cursor, action.obligation_identity, action.before_amount.amount, action.after_amount.amount,
+                    for_update=True,
+                )
+            _replace_missing_due_date(cursor, persistence, action, ordinal, installments=portions)
             return
         _replace_unpaid_obligation(cursor, persistence, action, ordinal)
         return
@@ -619,7 +628,7 @@ def _set_historical_missing_due_date(cursor, persistence, action):
         raise ValueError("staff_obligation_frozen")
 
 
-def _replace_missing_due_date(cursor, persistence, action, ordinal):
+def _replace_missing_due_date(cursor, persistence, action, ordinal, *, installments=()):
     old_owner = _obligation_owner(cursor, action.obligation_identity)
     if old_owner["due_date"] is not None:
         raise ValueError("staff_obligation_due_date_already_established")
@@ -686,6 +695,9 @@ def _replace_missing_due_date(cursor, persistence, action, ordinal):
         action.after_amount.amount,
         established_event_id,
     )
+    if installments:
+        from infrastructure.mysql.payroll_installments import carry_rebalanced_installments
+        carry_rebalanced_installments(cursor, successor_identity, installments)
 
 
 # Kept cohesive because delta sign owns direction, kind, lineage, and amount.

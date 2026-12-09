@@ -1352,6 +1352,7 @@ def _staff_obligation(row):
         source_obligation_identity=row.get("source_obligation_identity"),
         historically_settled=bool(row.get("historically_settled", False)),
         confirmed_subsidy_installment_ntd=int(row.get("confirmed_subsidy_installment_ntd") or 0),
+        amount_manually_controlled=bool(row.get("amount_manually_controlled")),
     )
 
 
@@ -1656,6 +1657,8 @@ _STAFF_OBLIGATIONS_SQL = (
     "WHERE plan.case_no=o.case_no ORDER BY plan.version DESC LIMIT 1)='split' THEN "
     "(SELECT i.amount_ntd FROM staff_obligation_installments i WHERE i.obligation_identity=o.obligation_identity "
     "AND i.funding_kind='subsidy') END AS confirmed_subsidy_installment_ntd,"
+    "EXISTS(SELECT 1 FROM payroll_amount_controls c WHERE c.obligation_identity=o.obligation_identity "
+    "AND c.amount_mode='manual') AS amount_manually_controlled,"
     "COALESCE((SELECT SUM(CASE p.event_type WHEN 'payout' "
     "THEN l.allocated_amount_ntd WHEN 'return' THEN -l.allocated_amount_ntd "
     "WHEN 'reversal' THEN -l.allocated_amount_ntd END) "
