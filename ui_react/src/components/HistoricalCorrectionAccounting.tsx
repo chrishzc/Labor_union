@@ -1,4 +1,5 @@
 import { historicalPendingLabel, type HistoricalRepricingPlan } from '../api/client_finance/accounting_pricing_client';
+import { FullSubsidyCashSettlementPreview } from './FullSubsidyCashSettlementPreview';
 
 const amount = (value: number | null): string => value === null ? '待核對' : `NT$ ${value.toLocaleString('zh-TW')}`;
 
@@ -40,6 +41,7 @@ export function HistoricalCorrectionAccounting({ impact }: { impact: HistoricalR
       <div><dt>補助退還計算差額</dt><dd>{amount(impact.subsidy_delta)}</dd></div>
     </dl>
     {impact.client_exempt && <p>本案已確認免自備，無須新增客戶期款。</p>}
+    {impact.full_subsidy_cash_settlement && <FullSubsidyCashSettlementPreview settlement={impact.full_subsidy_cash_settlement} />}
     {hasEffectiveRate && <HistoricalTwinsPayroll people={impact.persons} preview />}
     {!hasEffectiveRate && !!impact.persons.length && <table className="pricing-table">
       <thead><tr><th>月嫂</th><th>服務時數</th><th>更正前應付計算額</th><th>更正後應付計算額</th><th>差額</th></tr></thead>

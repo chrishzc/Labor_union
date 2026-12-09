@@ -19,7 +19,7 @@ from api.error_contracts import typed_http_error
 from api.schemas.accounting_pricing import (
     CasePricingApplyBody, CasePricingPreviewBody, CasePricingPreviewView, CasePricingView,
     PricingCatalogView, PricingImpactView, PricingReceiptView, CasePricingTermsBody, SavePricingPolicyBody,
-    HistoricalPersonPricingView, HistoricalRepricingPlanView,
+    FullSubsidyCashSettlementView, HistoricalPersonPricingView, HistoricalRepricingPlanView,
 )
 from api.schemas.base import BaseResponse
 from subsystems.access.authentication_session import AdminPrincipal
@@ -100,7 +100,9 @@ def preview_case(case_no: str, body: CasePricingPreviewBody, principal: Principa
             before=PricingImpactView.model_validate(preview.before), after=PricingImpactView.model_validate(preview.after),
             preview_fingerprint=preview.fingerprint,
             historical_plan=HistoricalRepricingPlanView.model_validate(preview.historical_plan)
-            if preview.historical_plan is not None else None), message="個案計價影響預覽")
+            if preview.historical_plan is not None else None,
+            full_subsidy_cash_settlement=FullSubsidyCashSettlementView.model_validate(preview.full_subsidy_cash_settlement)
+            if preview.full_subsidy_cash_settlement is not None else None), message="個案計價影響預覽")
     except (ValueError, OperationalError) as error:
         raise _error(error) from error
 

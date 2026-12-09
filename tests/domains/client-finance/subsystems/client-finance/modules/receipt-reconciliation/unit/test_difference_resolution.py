@@ -149,11 +149,13 @@ def _synthetic_subsidy_amount(monkeypatch: pytest.MonkeyPatch) -> None:
 class _ReconcileCursor:
     """Synthetic cursor for once-per-case completed refund reconciliation."""
 
-    def __init__(self, stages, cash, *, refunded=0, pending=(), overage_refunded=0, overage_pending=()):
+    def __init__(self, stages, cash, *, refunded=0, waived=0, pending=(), overage_refunded=0, overage_pending=()):
         self.connection = self
+        self.subsidy = 0
         self.stages = stages
         self.cash = cash
         self.refunded = refunded
+        self.waived = waived
         self.pending = list(pending)
         self.overage_refunded = overage_refunded
         self.overage_pending = list(overage_pending)
@@ -169,8 +171,8 @@ class _ReconcileCursor:
             self._rows = list(self.stages)
         elif "o.obligation_type='refund'" in sql and "status='open'" in sql:
             self._rows = list(self.pending) if excludes_overage else list(self.pending) + list(self.overage_pending)
-        elif "o.obligation_type='refund'" in sql and "o.status='settled'" in sql:
-            self._rows = []
+        elif "AS waived_ntd" in sql:
+            self._rows = [{"waived_ntd": self.waived}] if self.waived else []
         elif "o.direction<>%s" in sql and "o.source_obligation_identity=%s" in sql:
             self._rows = []
         elif 'client_ledger_obligation_allocations' in sql and "o.obligation_type='refund'" in sql:
@@ -274,6 +276,15 @@ def test_reconcile_already_refunded_principal_is_not_refunded_twice():
     )
     _reconcile(cursor, before={'case:first': 48000})
     assert not any('INSERT INTO client_obligations' in sql for sql, _ in cursor.statements)
+
+
+def test_reconcile_waived_principal_is_not_refunded():
+    cursor = _ReconcileCursor(
+        [_stage('case:first', 'first', 44000)], {'case:first': 48000}, waived=2000,
+    )
+    _reconcile(cursor, before={'case:first': 48000})
+    inserts = [params for sql, params in cursor.statements if 'INSERT INTO client_obligations' in sql]
+    assert len(inserts) == 1 and inserts[0][3] == 2000
 
 
 def test_reconcile_refund_reversal_reopens_desired_pending():
@@ -501,3 +512,64 @@ def test_formal_early_completion_creates_refund_once():
     )
     assert _completion_reconcile(replay) is False
     assert not any('INSERT INTO client_obligations' in sql for sql, _ in replay.statements)
+
+
+
+@pytest.mark.parametrize(
+    ('unpaid', 'received', 'open_refund', 'refunded', 'subsidy_conflict', 'expected'),
+    [
+        (0, 0, 0, 0, False, True),
+        (0, 6000, 6000, 0, False, True),
+        (0, 6000, 4000, 2000, False, True),
+        (0, 6000, 0, 6000, False, True),
+        (9600, 6000, 6000, 0, False, False),
+        (0, 6000, 0, 0, False, False),
+        (0, 6000, 6000, 0, True, False),
+        (0, -1, 0, 0, False, False),
+    ],
+)
+def test_full_subsidy_client_cash_reconciled(unpaid, received, open_refund, refunded, subsidy_conflict, expected):
+    from domains.client_finance.subsidy_coverage import is_full_subsidy_client_cash_reconciled
+
+    assert is_full_subsidy_client_cash_reconciled(
+        unpaid_receivable_ntd=unpaid, net_received_ntd=received, open_general_refund_ntd=open_refund,
+        net_general_refunded_ntd=refunded, has_subsidy_return_conflict=subsidy_conflict,
+    ) is expected
+
+
+@pytest.mark.parametrize(
+    ('received', 'open_refund', 'unsupported', 'should_reconcile'),
+    [
+        (6000, 0, False, True),
+        (6000, 6000, False, False),
+        (4000, 6000, False, True),
+        (0, 0, False, False),
+        (6000, 0, True, False),
+    ],
+)
+def test_full_subsidy_completion_reconciles_only_changed_supported_cash(
+    monkeypatch, received, open_refund, unsupported, should_reconcile,
+):
+    from unittest.mock import Mock
+    from infrastructure.mysql import client_difference_repository, client_payments_query_repository
+    from infrastructure.mysql.automatic_client_accounting import synchronize_client_refund_at_completion
+    from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+    from subsystems.client_finance.case_accounting_query import ClientCasePaymentTerms
+
+    cash = FullSubsidyClientCash(0, received, open_refund, 0, False, unsupported)
+    terms = ClientCasePaymentTerms(full_subsidy_eligibility=True, full_subsidy_client_cash=cash)
+    reconcile = Mock()
+    cursor = Mock()
+    monkeypatch.setattr(client_payments_query_repository, 'query_case_payment_terms', Mock(return_value=terms))
+    monkeypatch.setattr(client_difference_repository, 'reconcile_refund_at_service_completion', reconcile)
+
+    synchronize_client_refund_at_completion(
+        cursor, 'case', key='completion', actor='actor', reason='', accounting_intervened=True,
+    )
+
+    if should_reconcile:
+        reconcile.assert_called_once_with(
+            cursor, 'case', key='completion', actor='actor', reason='', force_zero_client_payable=True,
+        )
+    else:
+        reconcile.assert_not_called()

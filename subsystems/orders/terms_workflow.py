@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import Any, cast
 
 from domains.client_finance.obligation_planning import (
     ClientFinanceTermsSourceFacts,
@@ -207,6 +207,7 @@ class SchedulingReplacementCommand:
     service_time: Any = None
     actual_start_date: date | None = None
     business_today: date | None = None
+    carry_existing_payroll_rates: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -585,7 +586,8 @@ class OrderTermsWorkflow:
                 ) if facts.payroll is not None else None
                 lifecycle = build_terms_lifecycle_impact(
                     replace(facts.lifecycle, deposit_gate_override_active=
-                            deposit_gate_override_survives_terms_impact(facts.client_finance, client_finance)),
+                            deposit_gate_override_survives_terms_impact(
+                                cast(ClientFinanceTermsSourceFacts, facts.client_finance), client_finance)),
                     proposed_terms,
                     scheduling,
                     client_finance.settlement,
@@ -603,6 +605,16 @@ class OrderTermsWorkflow:
                 finance_facts = replace(finance_facts, effective_start_date=actual_start)
             if facts.accounting_frozen and not floor_fee_correction:
                 client_finance = None
+                if (
+                    allow_started_service_change and facts.order.terms.service_days > effective_schedule_terms.service_days
+                    and finance_facts.full_subsidy_client_cash is not None
+                ):
+                    settlement = build_client_finance_terms_impact(
+                        finance_facts, effective_schedule_terms, scheduling, change_identity,
+                        settle_full_subsidy=True,
+                    )
+                    if settlement.full_subsidy_cash_settlement is not None:
+                        client_finance = settlement
                 payroll = None
                 lifecycle = build_terms_lifecycle_impact(
                     lifecycle_facts,
@@ -611,7 +623,10 @@ class OrderTermsWorkflow:
                     _frozen_client_settlement(finance_facts),
                     self._clock.now(),
                 )
-                accounting_freeze_reminder = ACCOUNTING_FREEZE_REMINDER
+                accounting_freeze_reminder = (
+                    "既有核銷與月嫂帳務維持原紀錄，未收期款與一般退款依預覽調整。"
+                    if client_finance is not None else ACCOUNTING_FREEZE_REMINDER
+                )
             else:
                 client_finance = build_client_finance_terms_impact(
                     finance_facts, effective_schedule_terms, scheduling, change_identity
@@ -683,6 +698,11 @@ class OrderTermsWorkflow:
                     service_time=request.proposed_terms.service_time,
                     preserve_leave_occupancy=request.allow_started_service_change,
                     actual_start_date=preview.actual_start_date,
+                    carry_existing_payroll_rates=(
+                        request.allow_started_service_change
+                        and request.replacement_service_dates is not None
+                        and preview.accounting_freeze_reminder is not None
+                    ),
                 )
             )
             scheduling_receipt_id = scheduling_result.scheduling_receipt_id

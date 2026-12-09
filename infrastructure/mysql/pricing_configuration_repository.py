@@ -8,13 +8,14 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
-from typing import Any, Literal, TYPE_CHECKING, TypedDict
+from typing import Any, Literal, TYPE_CHECKING, TypedDict, cast
 from zoneinfo import ZoneInfo
 
 from pymysql.cursors import DictCursor
 
 from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
 from domains.client_finance.subsidy_coverage import AgreedVolume, HistoricalAggregateVolume, normalize_subsidy_policy_identity
+from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
 from domains.orders.floor_fee import allocate_largest_remainder, historical_pricing_floor_fee, prorate_historical_floor_fee
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.orders.terms import OrderTerms
@@ -647,7 +648,7 @@ def load_historical_pricing_facts(connection, case_no, *, lock=False, order=None
             payroll_policy = cursor.fetchone()
             staff_rate = int(payroll_policy['hourly_rate_ntd']) if payroll_policy else (
                 source.assignments[0].rate_snapshot.hourly_rate.amount if len(source.assignments) == 1
-                else _select_historical_default_payroll_policy(cursor, case_no, lock).hourly_rate.amount)
+                else cast(MoneyNTD, _select_historical_default_payroll_policy(cursor, case_no, lock).hourly_rate).amount)
             if staff_rate <= 0:
                 raise PricingConflict('case_pricing_payroll_snapshot_required')
             terms = CasePricingTerms(source.client_identity_status, rule, cap,
@@ -1064,7 +1065,8 @@ def historical_repricing_plan(connection, facts: CasePricingFacts, terms: CasePr
                 bool(period_sources or claim_sources), digest, include_payroll,
                 client_exempt=client_exempt, unknown_client_sources=bool(unknown_client_sources),
                 client_source_pending=client_source_pending, use_legacy_person_rates=use_legacy_person_rates,
-                separate_client_floor=separate_client_floor)
+                separate_client_floor=separate_client_floor,
+                full_subsidy_client_cash=payment_evidence.full_subsidy_client_cash)
     return build_historical_repricing_plan(facts, terms, tuple(_historical_amount_facts(r) for r in client_rows),
         _historical_amount_facts(staff_rows[0]),
         subsidy_source=_historical_amount_facts(subsidy_rows[0]) if subsidy_rows else None)
@@ -1189,7 +1191,8 @@ def _partial_historical_repricing_plan(facts: CasePricingFacts, terms: CasePrici
         client_exempt: bool = False, unknown_client_sources: bool = False,
         client_source_pending: tuple[str, ...] = (),
         use_legacy_person_rates: bool = False,
-        separate_client_floor: bool = False) -> HistoricalRepricingPlan:
+        separate_client_floor: bool = False,
+        full_subsidy_client_cash: FullSubsidyClientCash | None = None) -> HistoricalRepricingPlan:
     before = pricing_impact(facts.terms, facts)
     after = pricing_impact(terms, after_facts, use_legacy_person_rates=use_legacy_person_rates)
     pending: list[str] = []
@@ -1218,8 +1221,27 @@ def _partial_historical_repricing_plan(facts: CasePricingFacts, terms: CasePrici
     client_floor_change = after_billed_floor - before_billed_floor
     client_delta = (after.client_amount - client_basis - client_floor_change
         if client_basis is not None and after.client_amount is not None else None)
-    client_exempt = client_exempt and volume_known and terms.is_full_subsidy(after_facts.historical_service_hours, floor_fee=after_facts.floor_fee) is True
-    if client_prior and (client_basis is None or birth_blockers.intersection(client_prior.pending)):
+    full_subsidy = volume_known and terms.is_full_subsidy(
+        after_facts.historical_service_hours, floor_fee=after_facts.floor_fee,
+    ) is True
+    client_exempt = client_exempt and full_subsidy
+    cash = full_subsidy_client_cash
+    settlement = None
+    can_settle = (
+        full_subsidy and cash is not None and cash.can_settle and not subsidy_rows
+        and bool(client_rows) and not unknown_client_sources
+        and len({row['obligation_type'] for row in client_rows}) == len(client_rows)
+        and all(row['amount_mode'] != 'manual' for row in client_rows)
+        and not any(reason != 'historical_client_cash_requires_review' for reason in client_source_pending)
+    )
+    if can_settle:
+        settlement = cash.settlement if cash is not None else None
+        client_exempt = True
+        client_updates.extend(
+            _amount_update(source, -source.computed)
+            for source in (_historical_amount_facts(row) for row in client_rows)
+        )
+    elif client_prior and (client_basis is None or birth_blockers.intersection(client_prior.pending)):
         client_delta = None
         defer('client', facts.case_no, None, client_prior.pending)
     elif client_basis is None:
@@ -1330,7 +1352,8 @@ def _partial_historical_repricing_plan(facts: CasePricingFacts, terms: CasePrici
         ]
     return HistoricalRepricingPlan(facts.case_no, facts.versions[1], facts.versions[2],
         tuple(client_updates), tuple(staff_updates), facts.versions, None, tuple(persons),
-        tuple(dict.fromkeys(pending)), client_exempt, client_delta, subsidy_delta, digest, tuple(carry))
+        tuple(dict.fromkeys(pending)), client_exempt, client_delta, subsidy_delta, digest, tuple(carry),
+        full_subsidy_cash_settlement=settlement)
 
 
 def persist_historical_repricing(connection, plan, actor, reason, key):
@@ -1493,7 +1516,7 @@ class MySqlPricingConfigurationRepository:
             if cursor.rowcount != 1:
                 raise PricingConflict("pricing_policy_stale")
 
-    def reporting_case_total_amount(self, case_no: str) -> int:
+    def reporting_case_total_amount(self, case_no: str) -> int | None:
         """Read customer pricing without the repricing writer's payroll prerequisites."""
         from domains.client_finance.pricing_policy import calculate_case_total_amount
         from infrastructure.mysql.order_terms_read_model import select_order
@@ -1607,7 +1630,8 @@ class MySqlPricingConfigurationRepository:
             finance.floor_fee.amount,
             0,
             legacy_amount, frozen_amounts=frozen, frozen_case_total=frozen_total, formal_staff_amount=formal_staff,
-            formal_client_amount=sum(item.contracted_amount.amount for item in finance.existing_obligations) if finance.existing_obligations else None)
+            formal_client_amount=sum(item.contracted_amount.amount for item in finance.existing_obligations) if finance.existing_obligations else None,
+            full_subsidy_client_cash=finance.full_subsidy_client_cash)
 
     def _legacy_terms(self, cursor, order, finance):
         from infrastructure.mysql.effective_case_service_rate import load_explicit_case_service_rate
@@ -1672,7 +1696,9 @@ class MySqlPricingConfigurationRepository:
                 finance = replace(finance, payment_terms=replace(
                     finance.payment_terms, deposit_service_days=min(deposit_days, len(finance.charge_days)),
                 ))
-            candidate = build_client_finance_terms_candidate(finance, f"case-pricing:{event_id}")
+            candidate = build_client_finance_terms_candidate(
+                finance, f"case-pricing:{event_id}", settle_full_subsidy=not identity_reclassification,
+            )
             if candidate.blockers:
                 raise PricingConflict('full_subsidy_existing_financial_history_conflict')
             if identity_reclassification:
@@ -1680,8 +1706,14 @@ class MySqlPricingConfigurationRepository:
                 candidate = replace(candidate, payment_terms=replace(
                     finance.payment_terms, second_payment_due_date=second.due_date,
                 ))
+            from infrastructure.mysql.client_difference_repository import _completed_service_end
+
             persist_client_finance_terms_impact(cursor, ClientFinanceImpactPersistenceCommand(candidate,
-                IdempotencyKey(key), ActorContext(actor), reason, CorrelationId(key), "case-pricing", event_id))
+                IdempotencyKey(key), ActorContext(actor), reason, CorrelationId(key), "case-pricing", event_id,
+                completion_correction_end_date=(
+                    _completed_service_end(cursor, facts.case_no)
+                    if candidate.full_subsidy_cash_settlement is not None else None
+                )))
         self._synchronize_payroll(facts.case_no, event_id, actor, reason, key)
 
     def _synchronize_payroll(self, case_no, event_id, actor, reason, key):

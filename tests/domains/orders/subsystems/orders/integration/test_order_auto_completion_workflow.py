@@ -5,6 +5,7 @@ Description: 驗證 canonical Orders 服務完成 Preview、Apply、冪等與 ty
 
 from datetime import date, datetime, tzinfo
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -23,7 +24,12 @@ from infrastructure.mysql.order_auto_completion_repository import (
 from shared_kernel.durable_job_queue import DurableJobCommand
 from shared_kernel.errors import ErrorCategory
 from shared_kernel.fingerprints import PreviewFingerprint
-from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+from shared_kernel.identities import (
+    ActorContext,
+    CorrelationId,
+    ExpectedVersion,
+    IdempotencyKey,
+)
 from shared_kernel.money import MoneyNTD
 from subsystems.orders import auto_completion_workflow
 from subsystems.orders.auto_completion_workflow import (
@@ -37,7 +43,10 @@ from subsystems.orders.auto_completion_workflow import (
     AutoCompletionWorkflowError,
     CompletionDateSyncRequest,
 )
-from subsystems.payroll.rebuild_workflow import PayrollRebuildFacts, StaffObligationActionKind
+from subsystems.payroll.rebuild_workflow import (
+    PayrollRebuildFacts,
+    StaffObligationActionKind,
+)
 
 
 class _UnitOfWork:
@@ -329,9 +338,13 @@ def test_formal_completion_forms_baseline_payment_date_without_a_subsidy_plan(mo
             )
             super().append_outbox(request, candidate, lifecycle_event_id)
 
+    called = []
     monkeypatch.setattr(payroll_rebuild_repository, "MySqlPayrollRebuildRepository", make_payroll_repository)
     monkeypatch.setattr("infrastructure.mysql.automatic_client_accounting.synchronize_terminal_subsidy_outcomes",
-                        lambda *args, **kwargs: None)
+                        lambda *args, **kwargs: called.append("subsidy"))
+    synchronize_refund = Mock(side_effect=lambda *args, **kwargs: called.append("refund"))
+    monkeypatch.setattr("infrastructure.mysql.automatic_client_accounting.synchronize_client_refund_at_completion",
+                        synchronize_refund)
     monkeypatch.setattr("infrastructure.mysql.order_auto_completion_repository._is_accounting_intervened",
                         lambda *args: False)
 
@@ -340,6 +353,11 @@ def test_formal_completion_forms_baseline_payment_date_without_a_subsidy_plan(mo
     receipt = completion.apply(request)
     assert completion.apply(request) == receipt
     assert repository.writes == ["event", "order", "outbox", "receipt"]
+    synchronize_refund.assert_called_once_with(
+        connection.cursor_value, request.case_no, key=request.idempotency_key.value,
+        actor=request.actor.actor_id, reason=request.reason, accounting_intervened=False,
+    )
+    assert called == ["refund", "subsidy"]
     assert len(persisted_payroll) == 1
     action, = persisted_payroll[0].preview.actions
     assert action.action is StaffObligationActionKind.CREATE
@@ -351,7 +369,6 @@ def test_formal_completion_forms_baseline_payment_date_without_a_subsidy_plan(mo
             "UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s AND staff_payment_due_date IS NULL",
             (date(2026, 9, 15), "G05-CASE"),
         ),
-        ("SELECT status,actual_end_date FROM orders WHERE case_no=%s", ("G05-CASE",)),
     ]
 
 
@@ -366,9 +383,17 @@ def test_formal_completion_skips_rebuild_and_synchronizes_subsidy_when_case_inte
     monkeypatch.setattr("infrastructure.mysql.automatic_client_accounting.synchronize_terminal_subsidy_outcomes",
                         lambda *args, **kwargs: called.append("subsidy"))
 
+    synchronize_refund = Mock(side_effect=lambda *args, **kwargs: called.append("refund"))
+    monkeypatch.setattr("infrastructure.mysql.automatic_client_accounting.synchronize_client_refund_at_completion",
+                        synchronize_refund)
+
     MySqlOrderAutoCompletionRepository(connection).synchronize_completion_accounting(request, 77)
 
-    assert called == ["subsidy"]
+    synchronize_refund.assert_called_once_with(
+        connection.cursor_value, request.case_no, key=request.idempotency_key.value,
+        actor=request.actor.actor_id, reason=request.reason, accounting_intervened=True,
+    )
+    assert called == ["refund", "subsidy"]
     assert connection.cursor_value.statements == []
 
 

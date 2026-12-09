@@ -7,6 +7,7 @@ import { accountingPricingClient, PricingTermsSchema, pricingRequestError, prici
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { useUnsavedChanges } from './UnsavedChanges';
 import { HistoricalCorrectionAccounting, HistoricalTwinsPayroll } from './HistoricalCorrectionAccounting';
+import { FullSubsidyCashSettlementPreview } from './FullSubsidyCashSettlementPreview';
 import '../pages/AccountingParametersPage.css';
 
 type Props = { caseNo: string; revision: unknown; disabled?: boolean; onCommitted: () => Promise<unknown>; onStateChange: (state: { dirty: boolean; busy: boolean }) => void; onTwinsReviewAvailable?: (available: boolean) => void };
@@ -146,16 +147,18 @@ export function CasePricingAdjustmentPanel({ caseNo, revision, disabled = false,
         <label className="pricing-field">調整原因（選填）<textarea maxLength={500} value={reason} onChange={event => { setReason(event.target.value); setPreview(null); }} /></label>
       </fieldset>
       {!!current.accounting_pending?.length && <div role="status"><p>待核對帳務</p><ul>{current.accounting_pending.map(code => <li key={code}>{historicalPendingLabel(code)}</li>)}</ul></div>}
-      {preview && <section aria-label="歷史計價更正預覽"><h4>更正前後與差額</h4>
+      {preview && <section aria-label={current.historical ? "歷史計價更正預覽" : "個案計價預覽"}><h4>更正前後與差額</h4>
         <table className="pricing-table"><thead><tr><th>項目</th><th>更正前</th><th>更正後</th><th>差額</th></tr></thead><tbody>
           <tr><th>客戶應收計算額</th><td>{preview.before.client_amount ?? '待核對'}</td><td>{preview.after.client_amount ?? '待核對'}</td><td>{difference(preview.before.client_amount, preview.after.client_amount)}</td></tr>
           <tr><th>月嫂應付計算額</th><td>{preview.before.staff_total_amount ?? '待核對'}</td><td>{preview.after.staff_total_amount ?? '待核對'}</td><td>{preview.after.staff_total_amount === null || preview.before.staff_total_amount === null ? '待核對' : preview.after.staff_total_amount - preview.before.staff_total_amount}</td></tr>
           <tr><th>補助計算額</th><td>{preview.before.subsidy_amount ?? '待核對'}</td><td>{preview.after.subsidy_amount ?? '待核對'}</td><td>{difference(preview.before.subsidy_amount, preview.after.subsidy_amount)}</td></tr>
         </tbody></table>
+        {preview.full_subsidy_cash_settlement && <FullSubsidyCashSettlementPreview settlement={preview.full_subsidy_cash_settlement} />}
         {preview.historical_plan && <HistoricalCorrectionAccounting impact={preview.historical_plan} />}
       </section>}
       <p className="pricing-note">月嫂給付：客戶負擔部分為服務結束月次月 15 日；直接補助部分為次次月 15 日。兩者均不以實際入帳月起算。既有收付款與已簽文件保留原紀錄。</p>
-      <div className="pricing-actions"><button type="button" disabled={busy || disabled} onClick={reset}>取消修改</button><button type="button" className="pricing-primary" disabled={disabled || status === 'saving' || status === 'previewing' || needsReload || (!pending.current && (!!subsidyError || !dirty))} onClick={() => void apply()}>{status === 'saving' ? '儲存並確認中…' : status === 'previewing' ? '預覽中…' : pending.current ? '重試原操作與回讀' : current.historical ? preview ? '確認歷史計價更正' : '預覽歷史計價更正' : '儲存本案調整'}</button></div>
+      <div className="pricing-actions"><button type="button" disabled={busy || disabled} onClick={reset}>取消修改</button>
+        {!current.historical && !preview && !pending.current && <button type="button" disabled={busy || disabled || needsReload || !dirty || !!subsidyError} onClick={() => void prepare()}>預覽本案調整</button>}<button type="button" className="pricing-primary" disabled={disabled || status === 'saving' || status === 'previewing' || needsReload || (!pending.current && (!!subsidyError || !dirty))} onClick={() => void apply()}>{status === 'saving' ? '儲存並確認中…' : status === 'previewing' ? '預覽中…' : pending.current ? '重試原操作與回讀' : current.historical ? preview ? '確認歷史計價更正' : '預覽歷史計價更正' : '儲存本案調整'}</button></div>
     </>}
     {!busy && <button className="pricing-reload" disabled={disabled} onClick={() => void load(needsReload ? current?.terms : undefined)}>重新讀取本案參數</button>}
   </section>;

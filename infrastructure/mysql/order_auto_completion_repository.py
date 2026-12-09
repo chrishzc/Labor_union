@@ -169,7 +169,10 @@ class MySqlOrderAutoCompletionRepository:
             cursor.execute(_OUTBOX_INSERT_SQL, (request.case_no, lifecycle_event_id, _child_identity(request, "orders-outbox"), "lifecycle_projection_changed", _json(payload)))
 
     def synchronize_completion_accounting(self, request, lifecycle_event_id):
-        from infrastructure.mysql.automatic_client_accounting import synchronize_terminal_subsidy_outcomes
+        from infrastructure.mysql.automatic_client_accounting import (
+            synchronize_client_refund_at_completion,
+            synchronize_terminal_subsidy_outcomes,
+        )
         from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
         from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
         with self._connection.cursor() as cursor:
@@ -201,17 +204,14 @@ class MySqlOrderAutoCompletionRepository:
                 if due_date is not None:
                     cursor.execute("UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s AND staff_payment_due_date IS NULL",
                                    (due_date, request.case_no))
+            synchronize_client_refund_at_completion(
+                cursor, request.case_no, key=request.idempotency_key.value,
+                actor=request.actor.actor_id, reason=request.reason, accounting_intervened=intervened,
+            )
             synchronize_terminal_subsidy_outcomes(
                 cursor, request.case_no, actor=request.actor, key=request.idempotency_key,
                 correlation_id=request.correlation_id, source_family="service-completion",
                 source_id=lifecycle_event_id,
-            )
-            if intervened:
-                return
-            from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
-            reconcile_refund_at_service_completion(
-                cursor, request.case_no, key=request.idempotency_key.value,
-                actor=request.actor.actor_id, reason=request.reason,
             )
 
     def save_receipt(self, receipt: AutoCompletionReceipt) -> None:
