@@ -201,6 +201,188 @@ def test_auto_completion_worker_creates_one_formal_payable_without_bank_rematch(
         observation.close()
 
 
+@pytest.mark.parametrize("scenario", [
+    "first", "missing-date", "client-portion", "dated", "paid", "manual", "root", "missing-rate", "unknown-funding",
+])
+def test_completion_after_client_receipt_only_fills_payroll_gaps(scenario):
+    from infrastructure.mysql.case_manual_supplement_repository import MySqlCaseManualSupplementRepository
+    from infrastructure.mysql.mysql_adapter import get_connection
+    from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+    from shared_kernel.identities import IdempotencyKey
+    from subsystems.finance_import.case_manual_supplement import CaseManualSupplementService
+    from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
+
+    case_no = f"115{int(uuid4().hex[:10], 16) % 1_000_000:06d}"
+    original_date = date(2026, 9, 15) if scenario in {"dated", "paid"} else None
+    _seed_in_service_completion_roots(case_no, staff_due_date=original_date)
+    service, connection = _service()
+    request = _request(case_no, 0, "complete-after-receipt", "2026-08-04T17:00:00+08:00")
+    deposit = f"{case_no}:deposit"
+    try:
+        with connection.cursor() as cursor:
+            if scenario not in {"missing-date", "client-portion", "manual"}:
+                identity = "一般市民" if scenario == "unknown-funding" else "非市民"
+                cursor.execute("UPDATE clients SET identity_status=%s WHERE case_no=%s", (identity, case_no))
+            cursor.execute(
+                "INSERT INTO client_obligation_events"
+                "(obligation_identity,case_no,obligation_type,direction,event_type,before_amount_ntd,after_amount_ntd,"
+                "after_due_date,source_event_identity,expected_account_version,idempotency_key,actor,reason) "
+                "VALUES(%s,%s,'deposit','receivable_from_client','established',0,600,'2026-08-01',%s,0,%s,"
+                "'synthetic','original deposit fixture')", (deposit, case_no, deposit, deposit),
+            )
+            cursor.execute(
+                "INSERT INTO client_obligations"
+                "(obligation_identity,case_no,obligation_type,direction,amount_due_ntd,due_date,status,"
+                "current_event_id,projection_version) "
+                "VALUES(%s,%s,'deposit','receivable_from_client',600,'2026-08-01','open',%s,0)",
+                (deposit, case_no, cursor.lastrowid),
+            )
+        if scenario in {"missing-date", "client-portion", "dated", "paid", "manual"}:
+            payroll = PayrollRebuildWorkflow(
+                MySqlPayrollRebuildRepository(connection), lambda: MySqlUnitOfWork(connection),
+            )
+            payroll.synchronize_in_unit_of_work(
+                case_no, actor=request.actor, key=IdempotencyKey(f"payroll-before:{case_no}"),
+                correlation_id=request.correlation_id,
+            )
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT obligation_identity,due_date FROM staff_obligations WHERE case_no=%s", (case_no,))
+            old = cursor.fetchone()
+            if scenario in {"missing-date", "client-portion", "manual"}:
+                assert old is not None and old["due_date"] is None
+                cursor.execute("UPDATE clients SET identity_status='非市民' WHERE case_no=%s", (case_no,))
+            if scenario == "client-portion":
+                assert old is not None
+                cursor.execute(
+                    "INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
+                    "VALUES(%s,'client',2400,NULL)", (old["obligation_identity"],),
+                )
+        connection.commit()
+        supplement = CaseManualSupplementService(MySqlCaseManualSupplementRepository(connection))
+        supplement.execute(
+            case_no=case_no, bank="sinopac", direction="client_receipt", target_item=deposit,
+            amount_ntd=600, transaction_date="2026-08-01", reason=None, settlement_mode="exact",
+            idempotency_key=f"deposit-before:{case_no}", actor="synthetic",
+        )
+        if scenario == "paid":
+            assert old is not None
+            supplement.execute(
+                case_no=case_no, bank="sinopac", direction="staff_salary", target_item=old["obligation_identity"],
+                amount_ntd=2400, transaction_date="2026-08-02", reason=None,
+                idempotency_key=f"paid-before:{case_no}", actor="synthetic",
+            )
+        connection.commit()
+        with connection.cursor() as cursor:
+            if scenario == "manual":
+                assert old is not None
+                cursor.execute(
+                    "INSERT INTO payroll_amount_controls "
+                    "(obligation_identity,case_no,amount_mode,computed_ntd,effective_ntd) "
+                    "VALUES(%s,%s,'manual',2400,2400)", (old["obligation_identity"], case_no),
+                )
+            elif scenario == "root":
+                cursor.execute(
+                    "INSERT INTO finance_case_accounting_markers "
+                    "(case_no,reason,actor,source_versions,accounting_snapshot,operation_key) "
+                    "VALUES(%s,'原始結案','synthetic','{}','{}',%s)", (case_no, f"closed:{case_no}"),
+                )
+            elif scenario == "missing-rate":
+                cursor.execute(
+                    "DELETE FROM assignment_payroll_rate_snapshots WHERE assignment_id IN "
+                    "(SELECT id FROM case_staff_assignments WHERE case_no=%s)", (case_no,),
+                )
+            cursor.execute("SELECT * FROM client_ledger_entries WHERE case_no=%s ORDER BY id", (case_no,))
+            ledger = cursor.fetchall()
+            assert len(ledger) == 1
+            cursor.execute(
+                "SELECT DISTINCT e.id,e.event_type FROM staff_payout_events e "
+                "JOIN staff_payout_obligation_links l ON l.payout_event_id=e.id "
+                "JOIN staff_obligations o ON o.obligation_identity=l.obligation_identity "
+                "WHERE o.case_no=%s ORDER BY e.id", (case_no,),
+            )
+            payout_events = cursor.fetchall()
+            assert bool(payout_events) == (scenario == "paid")
+            cursor.execute("SELECT status,payout_history_exists FROM staff_obligations WHERE case_no=%s", (case_no,))
+            original_state = cursor.fetchone()
+        connection.commit()
+        connection.rollback()
+        if scenario == "first":
+            from concurrent.futures import ThreadPoolExecutor
+            from threading import Barrier
+            from subsystems.payroll.historical_baseline_obligation_sync import synchronize_missing_completed_payroll
+
+            start = Barrier(2, timeout=10)
+
+            def competing_backfill():
+                competing = get_connection()
+                try:
+                    start.wait()
+                    with MySqlUnitOfWork(competing) as uow:
+                        result = synchronize_missing_completed_payroll(
+                            competing, case_no, actor=request.actor,
+                            key=IdempotencyKey(f"competing-gap:{case_no}"), correlation_id=request.correlation_id,
+                        )
+                        uow.commit()
+                    return result
+                finally:
+                    competing.close()
+
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                job = executor.submit(competing_backfill)
+                start.wait()
+                receipt = service.apply(request)
+                # The backfill either sees the active case or the committed payable.
+                assert job.result(timeout=15).action in {"skipped", "unchanged"}
+        else:
+            receipt = service.apply(request)
+        assert service.apply(request) == receipt
+    finally:
+        connection.close()
+
+    with get_connection() as observation, observation.cursor() as cursor:
+        _assert_completed(observation, case_no)
+        cursor.execute(
+            "SELECT obligation_identity,amount_due_ntd,due_date,status,payout_history_exists FROM staff_obligations "
+            "WHERE case_no=%s AND obligation_kind='service_pay'", (case_no,),
+        )
+        payables = cursor.fetchall()
+        expected_due = None if scenario in {"unknown-funding", "manual", "root", "missing-rate"} else date(2026, 9, 15)
+        if scenario in {"root", "missing-rate"}:
+            assert not payables
+        else:
+            payable, = payables
+            assert payable["amount_due_ntd"] == 2400
+            assert payable["due_date"] == expected_due
+            if old is not None:
+                assert payable["obligation_identity"] == old["obligation_identity"]
+                assert original_state is not None
+                assert {name: payable[name] for name in original_state} == original_state
+            else:
+                assert payable["status"] == "open" and not payable["payout_history_exists"]
+        cursor.execute(
+            "SELECT DISTINCT e.id,e.event_type FROM staff_payout_events e "
+            "JOIN staff_payout_obligation_links l ON l.payout_event_id=e.id "
+            "JOIN staff_obligations o ON o.obligation_identity=l.obligation_identity "
+            "WHERE o.case_no=%s ORDER BY e.id", (case_no,),
+        )
+        assert cursor.fetchall() == payout_events
+        cursor.execute("SELECT staff_payment_due_date FROM orders WHERE case_no=%s", (case_no,))
+        order = cursor.fetchone()
+        assert order is not None and order["staff_payment_due_date"] == expected_due
+        cursor.execute("SELECT * FROM client_ledger_entries WHERE case_no=%s ORDER BY id", (case_no,))
+        assert cursor.fetchall() == ledger
+        cursor.execute(
+            "SELECT i.funding_kind,i.amount_ntd,i.due_date FROM staff_obligation_installments i "
+            "JOIN staff_obligations o ON o.obligation_identity=i.obligation_identity WHERE o.case_no=%s", (case_no,),
+        )
+        portions = cursor.fetchall()
+        if scenario == "client-portion":
+            assert list(portions) == [{"funding_kind": "client", "amount_ntd": 2400, "due_date": expected_due}]
+        else:
+            assert not any(row["funding_kind"] == "subsidy" for row in portions)
+
+
 @pytest.mark.parametrize("intervened", [False, True], ids=["untouched", "client-receipt"])
 def test_auto_completion_establishes_confirmed_split_installments(intervened: bool) -> None:
     import json

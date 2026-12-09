@@ -190,6 +190,7 @@ jobs:
           PY
           export DB_USER="$LABOR_UNION_TEST_MYSQL_USER" DB_PASSWORD="$LABOR_UNION_TEST_MYSQL_PASSWORD"
           python -m pytest -vv tests/domains/orders/subsystems/orders/integration/test_order_auto_completion_persistent_mysql_e2e.py::test_auto_completion_worker_creates_one_formal_payable_without_bank_rematch
+          python -m pytest -vv tests/domains/orders/subsystems/orders/integration/test_order_auto_completion_persistent_mysql_e2e.py::test_completion_after_client_receipt_only_fills_payroll_gaps
           python -m pytest -vv tests/domains/orders/subsystems/orders/integration/test_order_auto_completion_persistent_mysql_e2e.py::test_auto_completion_establishes_confirmed_split_installments
           python -m pytest -vv tests/domains/orders/subsystems/orders/integration/test_order_auto_completion_persistent_mysql_e2e.py::test_competing_payroll_backfills_create_one_payable_without_replaying_completion
           python -m pytest -vv \
