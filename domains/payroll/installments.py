@@ -14,6 +14,29 @@ class PayrollInstallment:
     due_date: date | None
 
 
+def unpaid_client_installment_amount(new_total: int, fixed_subsidy: int) -> int:
+    if new_total < fixed_subsidy:
+        raise ValueError("payroll_installment_amount_below_subsidy")
+    return new_total - fixed_subsidy
+
+
+def rebalance_unpaid_installments(
+    portions: tuple[PayrollInstallment, ...], old_total: int, new_total: int,
+) -> tuple[PayrollInstallment, ...]:
+    """Keep existing funding and dates; reprice only the unpaid self-pay portion."""
+    by_kind = {portion.funding_kind: portion for portion in portions}
+    if len(by_kind) != len(portions) or set(by_kind) not in ({"client"}, {"client", "subsidy"}):
+        raise ValueError("staff_subsidy_split_schedule_changed")
+    if sum(portion.amount for portion in portions) != old_total:
+        raise ValueError("staff_subsidy_split_schedule_changed")
+    fixed_subsidy = by_kind["subsidy"].amount if "subsidy" in by_kind else 0
+    client_amount = unpaid_client_installment_amount(new_total, fixed_subsidy)
+    return tuple(PayrollInstallment(
+        portion.funding_kind, client_amount if portion.funding_kind == "client" else portion.amount,
+        portion.due_date,
+    ) for portion in portions)
+
+
 def confirmed_subsidy_installments(total: int, subsidy: int, client_due: date | None, completed_on: date) -> tuple[PayrollInstallment, ...]:
     """Schedule a confirmed split of one existing entitlement; never add salary."""
     if any(not isinstance(v, int) or isinstance(v, bool) for v in (total, subsidy)) or total <= 0 or not 0 <= subsidy <= total:

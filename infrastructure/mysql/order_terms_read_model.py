@@ -574,10 +574,19 @@ def _assemble_facts(
                    if versions.payroll_version is not None else None)
         return _facts_from_rows(order_row, aggregate_row, generation, (), (), finance, payroll,
             _load_lifecycle(cursor, order_row, lock), None, ())
-    if omit_preassignment_downstream and str(order_row.get('status')) in ('歷史訂單－服務完成','歷史訂單－帳務完成'):
+    historical_in_service_floor_fee = (
+        current_order is not None and proposed_terms is not None
+        and current_order.is_historical_in_service_floor_fee_change(proposed_terms)
+    )
+    historical_closed_statuses = ('歷史訂單－服務完成', '歷史訂單－帳務完成')
+    if omit_preassignment_downstream and (
+        str(order_row.get('status')) in historical_closed_statuses or historical_in_service_floor_fee
+    ):
         cursor.execute("SELECT COLUMN_TYPE FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='order_terms_apply_receipts' AND column_name='lifecycle_status'")
         column = cursor.fetchone()
-        if column is None or any(status not in column['COLUMN_TYPE'] for status in ('歷史訂單－服務完成','歷史訂單－帳務完成')):
+        receipt_statuses = ((str(OrderLifecycleStatus.HISTORICAL_IN_SERVICE),)
+                            if historical_in_service_floor_fee else historical_closed_statuses)
+        if column is None or any(status not in column['COLUMN_TYPE'] for status in receipt_statuses):
             raise ValueError('historical_floor_fee_schema_upgrade_required')
         from infrastructure.mysql.pricing_configuration_repository import (
             historical_deposit_floor_fee_plan,
@@ -1342,6 +1351,7 @@ def _staff_obligation(row):
         due_date=row["due_date"],
         source_obligation_identity=row.get("source_obligation_identity"),
         historically_settled=bool(row.get("historically_settled", False)),
+        confirmed_subsidy_installment_ntd=int(row.get("confirmed_subsidy_installment_ntd") or 0),
     )
 
 
@@ -1509,6 +1519,7 @@ def _order_facts(row: Mapping[str, Any]) -> OrderAggregateFacts:
         str(row["client_identity_status"]),
         str(row.get('status')) in ('歷史訂單－服務完成','歷史訂單－帳務完成'),
         row.get("status") == OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+        historical_service_in_progress=row.get("status") == OrderLifecycleStatus.HISTORICAL_IN_SERVICE,
     )
 
 
@@ -1641,6 +1652,10 @@ _STAFF_OBLIGATIONS_SQL = (
     "(o.payout_history_exists OR EXISTS(SELECT 1 FROM staff_payout_obligation_links history "
     "WHERE history.obligation_identity=o.obligation_identity)) AS payout_history_exists,"
     "e.after_amount_ntd AS contracted_amount_ntd,"
+    "CASE WHEN (SELECT plan.scheme FROM finance_case_subsidy_plan_events plan "
+    "WHERE plan.case_no=o.case_no ORDER BY plan.version DESC LIMIT 1)='split' THEN "
+    "(SELECT i.amount_ntd FROM staff_obligation_installments i WHERE i.obligation_identity=o.obligation_identity "
+    "AND i.funding_kind='subsidy') END AS confirmed_subsidy_installment_ntd,"
     "COALESCE((SELECT SUM(CASE p.event_type WHEN 'payout' "
     "THEN l.allocated_amount_ntd WHEN 'return' THEN -l.allocated_amount_ntd "
     "WHEN 'reversal' THEN -l.allocated_amount_ntd END) "

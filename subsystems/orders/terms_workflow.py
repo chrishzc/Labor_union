@@ -428,6 +428,8 @@ class OrderTermsWorkflow:
     def _build_preview(self, facts, proposed_terms, replacement_service_dates=None,
                        replacement_allocations=(), floor_fee_correction=False,
                        allow_started_service_change=False, replacement_assignment_dates=()):
+        floor_fee_correction = (floor_fee_correction
+            or facts.order.is_historical_in_service_floor_fee_change(proposed_terms))
         validate_terms_change(facts.order, proposed_terms, floor_fee_correction=floor_fee_correction)
         if ((facts.order.service_data_locked or facts.order.historical_service_completed) and not floor_fee_correction
                 and is_unique_cooking_requirement_correction(facts.order.terms, proposed_terms)

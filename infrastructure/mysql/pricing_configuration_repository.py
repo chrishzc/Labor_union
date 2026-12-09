@@ -596,7 +596,7 @@ def citizen_reclassification_terms(cursor, order_row, *, lock=False):
 
 
 def load_historical_pricing_facts(connection, case_no, *, lock=False, order=None, readback=False,
-                                  contract_terms: OrderTerms | None = None):
+                                  contract_terms: OrderTerms | None = None, allow_in_service: bool = False):
     """Borrow confirmed historical volume, without manufacturing calendar days."""
     from infrastructure.mysql.order_terms_read_model import select_order
     from infrastructure.mysql.historical_service_accounting_repository import (
@@ -604,7 +604,9 @@ def load_historical_pricing_facts(connection, case_no, *, lock=False, order=None
     )
     with connection.cursor() as cursor:
         order = order if order is not None else select_order(cursor, case_no, lock=lock)
-        if str(order['status']) not in ('歷史訂單－服務完成', '歷史訂單－帳務完成'):
+        if (order['status'] not in (OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+                                    OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED)
+                and not (allow_in_service and order['status'] == OrderLifecycleStatus.HISTORICAL_IN_SERVICE)):
             return None
         source = MySqlHistoricalServiceAccountingRepository(connection).load(case_no, for_update=lock)
         suffix = ' FOR UPDATE' if lock else ''
@@ -1059,12 +1061,15 @@ def historical_repricing_plan(connection, facts: CasePricingFacts, terms: CasePr
                 'client_cash': client_cash, 'payroll_cash': payroll_cash, 'unknown_client': unknown_client_sources,
                 'client_pending': client_source_pending,
                 'bank_candidates': payment_evidence.pending_bank_row_identities})).value
-            return _partial_historical_repricing_plan(facts, terms, after_facts or facts,
+            plan = _partial_historical_repricing_plan(facts, terms, after_facts or facts,
                 tuple(client_rows), tuple(staff_rows), tuple(subsidy_rows),
                 bool(period_sources or claim_sources), digest, include_payroll,
                 client_exempt=client_exempt, unknown_client_sources=bool(unknown_client_sources),
                 client_source_pending=client_source_pending, use_legacy_person_rates=use_legacy_person_rates,
                 separate_client_floor=separate_client_floor)
+            if not separate_client_floor:
+                _validate_historical_staff_installment_updates(cursor, plan, lock=lock)
+            return plan
     return build_historical_repricing_plan(facts, terms, tuple(_historical_amount_facts(r) for r in client_rows),
         _historical_amount_facts(staff_rows[0]),
         subsidy_source=_historical_amount_facts(subsidy_rows[0]) if subsidy_rows else None)
@@ -1085,12 +1090,37 @@ def include_historical_payroll_floor_fee(
     plan: HistoricalRepricingPlan, *, lock: bool, after: CasePricingFacts | None = None,
     previous_fee: int | None = None,
 ) -> HistoricalRepricingPlan:
-    if (current.floor_fee == proposed.floor_fee
-            or order.get("status") != OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED):
-        return plan
-    from infrastructure.mysql.accounting_freeze import is_case_accounting_intervened
+    planned = _include_historical_payroll_floor_fee(
+        cursor, order, current, proposed, plan, lock=lock, after=after, previous_fee=previous_fee,
+    )
+    _validate_historical_staff_installment_updates(cursor, planned, lock=lock)
+    return planned
 
-    if is_case_accounting_intervened(cursor, plan.case_no, lock=lock):
+
+def _validate_historical_staff_installment_updates(
+    cursor: DictCursor, plan: HistoricalRepricingPlan, *, lock: bool,
+) -> None:
+    from infrastructure.mysql.payroll_installments import validate_unpaid_installments_for_amount
+
+    for item in plan.staff_updates:
+        if item.mode == "automatic" and item.before_effective != item.effective:
+            validate_unpaid_installments_for_amount(
+                cursor, item.identity, item.before_effective, item.effective, for_update=lock,
+            )
+
+
+def _include_historical_payroll_floor_fee(
+    cursor: DictCursor, order: Mapping[str, object], current: OrderTerms, proposed: OrderTerms,
+    plan: HistoricalRepricingPlan, *, lock: bool, after: CasePricingFacts | None,
+    previous_fee: int | None,
+) -> HistoricalRepricingPlan:
+    if (current.floor_fee == proposed.floor_fee
+            or order.get("status") not in (OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+                                          OrderLifecycleStatus.HISTORICAL_IN_SERVICE)):
+        return plan
+    from infrastructure.mysql.accounting_freeze import is_staff_payroll_accounting_frozen
+
+    if is_staff_payroll_accounting_frozen(cursor, plan.case_no, lock=lock):
         return plan
     suffix = " FOR UPDATE" if lock else ""
     cursor.execute("SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s" + suffix, (plan.case_no,))
@@ -1102,10 +1132,10 @@ def include_historical_payroll_floor_fee(
     if after is None:
         try:
             after = load_historical_pricing_facts(cursor.connection, plan.case_no, lock=lock,
-                order=order, contract_terms=proposed)
+                order=order, contract_terms=proposed, allow_in_service=True)
         except ValueError as error:
             if str(error) not in {
-                "historical_client_payment_terms_missing", "historical_payroll_rate_policy_missing",
+                "historical_order_not_found", "historical_client_payment_terms_missing", "historical_payroll_rate_policy_missing",
                 "historical_order_completion_date_missing", "case_pricing_payroll_snapshot_required",
             }:
                 raise

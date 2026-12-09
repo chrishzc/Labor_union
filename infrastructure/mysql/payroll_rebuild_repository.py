@@ -563,6 +563,12 @@ def _create_service_obligation(cursor, persistence, action, ordinal):
 
 # Kept cohesive because immutable rebuild event and projection CAS cannot separate.
 def _replace_unpaid_obligation(cursor, persistence, action, ordinal):
+    from infrastructure.mysql.payroll_installments import has_confirmed_payroll_split, sync_unpaid_installments_for_amount
+
+    if has_confirmed_payroll_split(cursor, persistence.request.case_no):
+        sync_unpaid_installments_for_amount(
+            cursor, action.obligation_identity, action.before_amount.amount, action.after_amount.amount,
+        )
     owner = _obligation_owner(cursor, action.obligation_identity)
     owner["due_date"] = action.due_date
     event_id = _insert_event(

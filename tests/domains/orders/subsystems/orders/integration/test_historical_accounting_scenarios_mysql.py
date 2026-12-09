@@ -858,3 +858,184 @@ def test_historical_open_stage_reduction_preserves_other_stage_adjustment(scenar
     apply(case.client_obligation, 5000, 4000, '-lower-B')
     assert open_receivables() == {('first', None): 4000, ('adjustment', deposit): 2000}
     assert _scenario['cash_snapshot'](connection, case) == cash
+
+
+def _seed_confirmed_staff_split(connection, case, *, total=72000, subsidy=12000):
+    from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
+
+    MySqlAccountingWorkspaceState(connection).append_subsidy_plan(
+        case.case_no, 1, 'split', 'synthetic', case.case_no + '-confirmed-split',
+    )
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "UPDATE government_subsidy_amount_controls SET computed_ntd=%s,effective_ntd=%s WHERE case_no=%s",
+            (subsidy, subsidy, case.case_no),
+        )
+        cursor.executemany(
+            "INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
+            "VALUES(%s,%s,%s,%s) ON DUPLICATE KEY UPDATE amount_ntd=VALUES(amount_ntd),due_date=VALUES(due_date)",
+            (
+                (case.staff_obligation, 'client', total - subsidy, date(2025, 2, 15)),
+                (case.staff_obligation, 'subsidy', subsidy, date(2025, 3, 15)),
+            ),
+        )
+    connection.commit()
+
+
+def _staff_installment_snapshot(connection, case):
+    with connection.cursor() as cursor:
+        cursor.execute(
+            'SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments '
+            'WHERE obligation_identity=%s ORDER BY funding_kind',
+            (case.staff_obligation,),
+        )
+        return tuple((r['funding_kind'], r['amount_ntd'], r['due_date']) for r in cursor.fetchall())
+
+
+@pytest.mark.parametrize(('case_no', 'status', 'intervention'), [
+    ('115990531', '歷史訂單－服務中', 'manual_client'),
+    ('115990532', '歷史訂單－服務中', 'received_deposit'),
+    ('115990533', '歷史訂單－服務完成', 'manual_client'),
+    ('115990534', '歷史訂單－服務完成', 'received_deposit'),
+    ('115990535', '歷史訂單－服務完成', 'none'),
+])
+def test_historical_floor_fee_syncs_confirmed_unpaid_split(scenarios, case_no, status, intervention):
+    from infrastructure.mysql.accounting_freeze import is_case_accounting_intervened, is_staff_payroll_accounting_frozen
+    from infrastructure.mysql.case_manual_supplement_repository import MySqlCaseManualSupplementRepository
+    from subsystems.finance_import.case_manual_supplement import CaseManualSupplementService
+    from subsystems.orders.terms_workflow import OrderTermsApplyRequest
+
+    connection, _ = scenarios
+    case = _scenario['create_historical_scenario'](
+        connection, case_no, paid=0, client_stage='deposit' if intervention == 'received_deposit' else 'first',
+    )
+    _seed_confirmed_staff_split(connection, case)
+    client_amounts = MySqlClientDifferenceRepository(connection)
+    if intervention == 'manual_client':
+        with MySqlUnitOfWork(connection) as unit:
+            client_amounts.apply(ClientDifferenceCommand(
+                case_no, case.client_obligation, 'manual_amount', 70000,
+                '人工確認客戶期款', client_amounts.query(case_no).version, case_no + '-manual-client', 'synthetic',
+            ))
+            unit.commit()
+    elif intervention == 'received_deposit':
+        with MySqlUnitOfWork(connection) as unit:
+            CaseManualSupplementService(MySqlCaseManualSupplementRepository(connection)).execute(
+                case_no, 'sinopac', 'client_receipt', case.client_obligation, 5000, '2025-02-15',
+                '原訂金付款', case_no + '-customer-paid', 'synthetic', settlement_mode='partial',
+            )
+            unit.commit()
+
+    with connection.cursor() as cursor:
+        if status == '歷史訂單－服務中':
+            cursor.execute('UPDATE orders SET status=%s WHERE case_no=%s', (status, case_no))
+        assert is_case_accounting_intervened(cursor, case_no) is (intervention != 'none')
+        assert not is_staff_payroll_accounting_frozen(cursor, case_no)
+    connection.commit()
+    before = _scenario['cash_snapshot'](connection, case)
+    assert not before['staff_cash']
+    assert bool(before['client_cash']) is (intervention == 'received_deposit')
+    repository = MySqlOrderTermsRepository(connection)
+    workflow = OrderTermsWorkflow(repository, lambda: MySqlUnitOfWork(connection), SystemBusinessClock())
+    original = repository.load_for_query(case_no).registry.order.terms
+    proposed = replace(original, floor_fee=MoneyNTD(1500))
+    preview = workflow.preview(case_no, proposed)
+
+    assert preview.historical_correction is not None
+    assert preview.historical_correction.staff_updates
+    assert preview.payroll_version is not None
+    assert preview.client_finance_version is not None
+    assert_payroll_expected(connection, case, 72000)
+    key = case_no + '-split-floor'
+    request = OrderTermsApplyRequest(
+        case_no, proposed, ExpectedVersion(preview.order_version), ExpectedVersion(preview.scheduling_version),
+        ExpectedVersion(preview.client_finance_version), ExpectedVersion(preview.payroll_version),
+        preview.fingerprint, IdempotencyKey(key), ActorContext('synthetic'), '新增樓層費', CorrelationId(key),
+    )
+    receipt = workflow.apply(request)
+    assert workflow.apply(request) == receipt
+    assert_payroll_expected(connection, case, 73500)
+    parts = _staff_installment_snapshot(connection, case)
+    assert parts == (('client', 61500, date(2025, 2, 15)), ('subsidy', 12000, date(2025, 3, 15)))
+    assert sum(amount for _, amount, _ in parts) == 73500
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT amount_due_ntd FROM staff_obligations WHERE obligation_identity=%s', (case.staff_obligation,))
+        assert cursor.fetchone()['amount_due_ntd'] == 73500
+    assert _scenario['cash_snapshot'](connection, case) == before
+    if intervention == 'manual_client':
+        (manual,) = tuple(item for item in client_amounts.query(case_no).items if item.identity == case.client_obligation)
+        assert manual.mode == 'manual' and manual.effective_ntd == 70000
+    assert_historical_service_preserved(connection, case, status)
+
+
+def test_historical_floor_fee_below_existing_subsidy_is_blocked_without_writes(scenarios):
+    from subsystems.orders.terms_workflow import TermsWorkflowError, OrderTermsApplyRequest
+
+    connection, _ = scenarios
+    case_no = '115990536'
+    case = _scenario['create_historical_scenario'](connection, case_no, paid=0)
+    repository = MySqlOrderTermsRepository(connection)
+    workflow = OrderTermsWorkflow(repository, lambda: MySqlUnitOfWork(connection), SystemBusinessClock())
+    original = repository.load_for_query(case_no).registry.order.terms
+    with_floor = replace(original, floor_fee=MoneyNTD(1500))
+    added = workflow.preview(case_no, with_floor)
+    assert added.payroll_version is not None
+    assert added.client_finance_version is not None
+    key = case_no + '-set-starting-floor'
+    workflow.apply(OrderTermsApplyRequest(
+        case_no, with_floor, ExpectedVersion(added.order_version), ExpectedVersion(added.scheduling_version),
+        ExpectedVersion(added.client_finance_version), ExpectedVersion(added.payroll_version),
+        added.fingerprint, IdempotencyKey(key), ActorContext('synthetic'), '設定原樓層費', CorrelationId(key),
+    ))
+    assert_payroll_expected(connection, case, 73500)
+    _seed_confirmed_staff_split(connection, case, total=73500, subsidy=72500)
+    before = _staff_installment_snapshot(connection, case)
+    cash = _scenario['cash_snapshot'](connection, case)
+    with pytest.raises((TermsWorkflowError, ValueError)) as blocked:
+        workflow.preview(case_no, original)
+    error = blocked.value
+    assert (error.error.code if isinstance(error, TermsWorkflowError) else str(error)) == 'payroll_installment_amount_below_subsidy'
+    assert repository.load_for_query(case_no).registry.order.terms == with_floor
+    assert_payroll_expected(connection, case, 73500)
+    assert _staff_installment_snapshot(connection, case) == before
+    assert _scenario['cash_snapshot'](connection, case) == cash
+
+
+@pytest.mark.parametrize(('case_no', 'confirmed_split'), [('115990537', False), ('115990538', True)])
+def test_historical_floor_fee_preserves_paid_staff_with_or_without_split(scenarios, case_no, confirmed_split):
+    from infrastructure.mysql.accounting_freeze import is_case_accounting_intervened, is_staff_payroll_accounting_frozen
+    from subsystems.orders.terms_workflow import OrderTermsApplyRequest
+
+    connection, _ = scenarios
+    case = _scenario['create_historical_scenario'](connection, case_no, paid=24000)
+    if confirmed_split:
+        _seed_confirmed_staff_split(connection, case)
+    before = _scenario['cash_snapshot'](connection, case)
+    installments = _staff_installment_snapshot(connection, case)
+    assert before['staff_cash'] and before['staff_allocations']
+    with connection.cursor() as cursor:
+        assert is_case_accounting_intervened(cursor, case_no)
+        assert is_staff_payroll_accounting_frozen(cursor, case_no)
+        cursor.execute('SELECT amount_due_ntd FROM staff_obligations WHERE obligation_identity=%s', (case.staff_obligation,))
+        amount_due = cursor.fetchone()['amount_due_ntd']
+
+    repository = MySqlOrderTermsRepository(connection)
+    workflow = OrderTermsWorkflow(repository, lambda: MySqlUnitOfWork(connection), SystemBusinessClock())
+    original = repository.load_for_query(case_no).registry.order.terms
+    proposed = replace(original, floor_fee=MoneyNTD(1500))
+    preview = workflow.preview(case_no, proposed, floor_fee_correction=True)
+    assert preview.historical_correction is not None
+    assert not preview.historical_correction.staff_updates
+    assert preview.client_finance_version is not None
+    key = case_no + '-paid-staff-floor'
+    workflow.apply(OrderTermsApplyRequest(
+        case_no, proposed, ExpectedVersion(preview.order_version), ExpectedVersion(preview.scheduling_version),
+        ExpectedVersion(preview.client_finance_version), None, preview.fingerprint, IdempotencyKey(key),
+        ActorContext('synthetic'), '更正樓層費不覆寫已付薪資', CorrelationId(key), floor_fee_correction=True,
+    ))
+    assert repository.load_for_query(case_no).registry.order.terms.floor_fee.amount == 1500
+    assert _scenario['cash_snapshot'](connection, case) == before
+    assert _staff_installment_snapshot(connection, case) == installments
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT amount_due_ntd FROM staff_obligations WHERE obligation_identity=%s', (case.staff_obligation,))
+        assert cursor.fetchone()['amount_due_ntd'] == amount_due

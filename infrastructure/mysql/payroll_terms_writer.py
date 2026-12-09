@@ -13,11 +13,53 @@ from infrastructure.mysql.effective_case_service_rate import (
 )
 
 
+def _rebalanced_successor_installments(cursor, candidate, controlled, carry):
+    from infrastructure.mysql.payroll_installments import (
+        has_confirmed_payroll_split, validate_unpaid_installments_for_amount,
+    )
+
+    if not has_confirmed_payroll_split(cursor, candidate.case_no):
+        return {}
+    successors = {}
+    for action in candidate.actions:
+        if action.action is PayrollTermsActionKind.ESTABLISH:
+            successors.setdefault((action.source_assignment_id, action.staff_id), []).append(action)
+    from domains.payroll.installments import rebalance_unpaid_installments
+
+    rebalanced = {}
+    for action in candidate.actions:
+        if action.action is not PayrollTermsActionKind.CLOSE_UNPAID or action.obligation_identity in controlled:
+            continue
+        matches = successors.get((action.source_assignment_id, action.staff_id), ())
+        if not successors:
+            continue
+        portions = validate_unpaid_installments_for_amount(
+            cursor, action.obligation_identity, action.amount.amount, action.amount.amount, for_update=True,
+        )
+        if not portions:
+            continue
+        if not matches and not any(p.funding_kind == "subsidy" and p.amount for p in portions):
+            continue
+        if len(matches) != 1:
+            raise ValueError("staff_subsidy_split_schedule_changed")
+        successor = matches[0]
+        if successor.obligation_identity in rebalanced:
+            raise ValueError("staff_subsidy_split_schedule_changed")
+        control = carry.get(successor.obligation_identity)
+        new_total = int(control["effective_ntd"]) if control and control["amount_mode"] == "manual" else successor.amount.amount
+        rebalanced[successor.obligation_identity] = rebalance_unpaid_installments(
+            portions, action.amount.amount, new_total,
+        )
+    return rebalanced
+
+
 def persist_payroll_terms_impact(cursor, command) -> None:
     if not command.reuse_existing_assignments:
         persist_payroll_rate_snapshots(cursor, command)
     from infrastructure.mysql.payroll_amount_correction_repository import controlled_payroll_terms,carry_payroll_amount_control
     controlled,carry=controlled_payroll_terms(cursor,command)
+    rebalanced = _rebalanced_successor_installments(cursor, command.candidate, controlled, carry)
+    from infrastructure.mysql.payroll_installments import carry_rebalanced_installments
     for ordinal, action in enumerate(command.candidate.actions, start=1):
         if (action.source_obligation_identity or action.obligation_identity) in controlled:
             continue
@@ -27,6 +69,8 @@ def persist_payroll_terms_impact(cursor, command) -> None:
         _persist_projection(cursor, command, action, event_id)
         if action.obligation_identity in carry:
             carry_payroll_amount_control(cursor,command,action,carry[action.obligation_identity])
+        if action.obligation_identity in rebalanced:
+            carry_rebalanced_installments(cursor, action.obligation_identity, rebalanced[action.obligation_identity])
     _advance_payroll_version(cursor, command)
     _append_outbox(cursor, command)
     if command.candidate.frozen_settlements:

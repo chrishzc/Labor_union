@@ -99,6 +99,7 @@ class ExistingStaffObligationTermsFact:
     due_date: date | None
     source_obligation_identity: str | None = None
     historically_settled: bool = False
+    confirmed_subsidy_installment_ntd: int = 0
 
     def __post_init__(self) -> None:
         require_canonical_text(self.obligation_identity, "staff obligation identity", _IDENTITY_MAXIMUM_LENGTH)
@@ -107,6 +108,7 @@ class ExistingStaffObligationTermsFact:
         _require_nonnegative_money(self.contractual_amount, "contractual amount")
         _require_nonnegative_money(self.outstanding_amount, "outstanding amount")
         _require_nonnegative_money(self.paid_net_amount, "paid net amount")
+        require_nonnegative_integer(self.confirmed_subsidy_installment_ntd, "confirmed subsidy installment")
         _validate_existing_obligation_state(self)
 
 
@@ -421,6 +423,9 @@ def _handover_root_actions(facts, root, total, key, children, change_identity, a
             raise ValueError("handover_obligation_lineage_ambiguous")
         actions.append(_close_unpaid_action(root))
         if key is not None:
+            if root.confirmed_subsidy_installment_ntd:
+                from domains.payroll.installments import unpaid_client_installment_amount
+                unpaid_client_installment_amount(total.amount, root.confirmed_subsidy_installment_ntd)
             actions.append(PayrollTermsAction(
                 PayrollTermsActionKind.ESTABLISH, _obligation_identity(change_identity, facts.case_no, key),
                 None, root.source_assignment_id, key, root.staff_id, StaffObligationKind.SERVICE_PAY,
@@ -614,6 +619,9 @@ def _assignment_actions(facts, assignment, source_id, existing, change_identity)
         return (_establish_action(facts, assignment, source_id),)
     if existing.payout_history_exists:
         return (_frozen_action(facts, assignment, source_id, existing, change_identity),)
+    if existing.confirmed_subsidy_installment_ntd:
+        from domains.payroll.installments import unpaid_client_installment_amount
+        unpaid_client_installment_amount(assignment.total_payable.amount, existing.confirmed_subsidy_installment_ntd)
     replacement = _establish_action(facts, assignment, source_id)
     # Older pricing writes could reserve this generation key while remaining on
     # the old assignment. Even closing that original row does not free its key.
