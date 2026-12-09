@@ -46,6 +46,24 @@ describe('PAYOUT-001 remediation client', () => {
     expect(JSON.parse(String(applyCall[1]?.body)).preview_fingerprint).toBe(checked.preview_fingerprint);
   });
 
+  it('台新多案沿用正式核銷入口，保留各案方案和分期變更的預覽', async () => {
+    const subsidySplits = [{ case_no: 'CASE-2', total_ntd: 15_000, subsidy_ntd: 8_000,
+      client_remaining_ntd: 7_000, subsidy_remaining_ntd: 8_000, client_due_date: '2026-07-15',
+      subsidy_due_date: '2026-08-15', confirms_scheme_one: true, establishes_installments: true }];
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(response({ ...preview, subsidy_splits: subsidySplits }))
+      .mockResolvedValueOnce(response({ job_id: 'combined-job', status_url: '/api/v1/jobs/combined-job' }, 202));
+    const selection = { financeImportRowIds: [91], obligationIdentities: ['obligation:11:CASE-1', 'obligation:11:CASE-2'], confirmTaishinCombined: true as const };
+    const checked = await staffPayoutRemediationClient.preview(selection);
+    expect(checked.subsidy_splits).toEqual(subsidySplits);
+    await staffPayoutRemediationClient.apply(checked, selection, '', { idempotencyKey: 'same-command', correlationId: 'combined' });
+    const [previewCall, applyCall] = vi.mocked(globalThis.fetch).mock.calls;
+    expect(previewCall[0]).toBe('/api/v1/staff-payables/payout/preview');
+    expect(applyCall[0]).toBe('/api/v1/staff-payables/payout/apply');
+    const expected = { finance_import_row_ids: [91], obligation_identities: selection.obligationIdentities, confirm_taishin_combined: true };
+    expect(JSON.parse(String(previewCall[1]?.body))).toEqual(expected);
+    expect(JSON.parse(String(applyCall[1]?.body))).toMatchObject({ ...expected, preview_fingerprint: checked.preview_fingerprint });
+  });
+
   it('方案一選項走原正式付款入口並將共同確認旗標帶入Preview與背景Apply', async () => {
     globalThis.fetch = vi.fn().mockResolvedValueOnce(response(preview))
       .mockResolvedValueOnce(response({ job_id: 'split-job', status_url: '/api/v1/jobs/split-job' }, 202));

@@ -9,20 +9,25 @@ from pydantic import ValidationError
 import pytest
 
 from api.dependencies.admin_auth import require_system_admin
+from api.dependencies.durable_job_handlers import _staff_payout_request
 from api.dependencies.staff_payout import get_staff_payout_application
-from api.routes.staff_payout import _preview_payload, router
+from api.routes.staff_payout import _payout_selection, _preview_payload, _staff_payout_payload, router
 from api.schemas.jobs import JobAcceptedResponse
-from api.schemas.staff_payout import PayoutDifferencePreviewBody, StaffPayoutPreviewView
+from api.schemas.staff_payout import PayoutDifferencePreviewBody, PayoutPreviewBody, StaffPayoutPreviewView
 from domains.staff_payables.reconciliation import (
     StaffPayableStatus,
     StaffPayoutCandidate,
     StaffPayoutEventStatus,
     StaffPayoutEventType,
     StaffPayoutLedgerEventCandidate,
+    StaffPayoutObligationLinkCandidate,
 )
 from shared_kernel.fingerprints import PreviewFingerprint
+from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
 from shared_kernel.money import MoneyNTD
-from subsystems.staff_payables.payout_reconciliation import StaffPayoutReconciliationPreview
+from subsystems.staff_payables.payout_reconciliation import (
+    StaffPayoutApplyRequest, StaffPayoutReconciliationPreview, StaffSubsidySplit,
+)
 
 
 class _PreviewOnlyPayoutApplication:
@@ -119,3 +124,50 @@ def test_preview_route_serializes_closed_candidate_union_without_a_payment_recei
     assert payload["data"]["candidate"]["bank_total"] == {"amount": 1200}
     assert payload["data"]["candidate"]["resulting_status"] == "completed"
     assert "event_count" not in payload["data"]
+
+
+def test_combined_payout_preview_names_the_case_receiving_a_new_scheme_and_installments():
+    fingerprint = PreviewFingerprint("c" * 64)
+    candidate = StaffPayoutCandidate(
+        staff_id=8,
+        bank_total=MoneyNTD(2_385),
+        obligation_total=MoneyNTD(2_400),
+        allocations=(),
+        fingerprint=fingerprint,
+        obligation_links=(
+            StaffPayoutObligationLinkCandidate("payout:8:1", "obligation:1", MoneyNTD(1_200)),
+            StaffPayoutObligationLinkCandidate("payout:8:1", "obligation:2", MoneyNTD(1_200)),
+        ),
+        transfer_fee=MoneyNTD(15),
+    )
+    split = StaffSubsidySplit("case:2", "obligation:2", 0, False, 2_000, 1_200, 800, 1_200, True, (), confirm_plan=True)
+    preview = StaffPayoutReconciliationPreview(candidate, 4, 9, fingerprint, subsidy_splits=(split,))
+    view = _preview_payload(preview, StaffPayoutEventType.PAYOUT)
+    assert view.model_dump()["subsidy_splits"] == [{
+        "case_no": "case:2",
+        "total_ntd": 2_000,
+        "subsidy_ntd": 1_200,
+        "client_remaining_ntd": 800,
+        "subsidy_remaining_ntd": 1_200,
+        "client_due_date": None,
+        "subsidy_due_date": None,
+        "confirms_scheme_one": True,
+        "establishes_installments": True,
+    }]
+
+
+def test_only_explicit_combined_taishin_confirmation_enters_the_durable_command():
+    facts = {"finance_import_row_ids": [8], "obligation_identities": ["obligation:1", "obligation:2"]}
+    for supplied in (False, True):
+        selection = _payout_selection(PayoutPreviewBody.model_validate({**facts, "confirm_taishin_combined": supplied}))
+        command = StaffPayoutApplyRequest(
+            selection, ExpectedVersion(4), ExpectedVersion(9), PreviewFingerprint("c" * 64),
+            IdempotencyKey("taishin-combined-contract"), ActorContext("synthetic"), "",
+            CorrelationId("taishin-combined-contract"),
+        )
+        payload = _staff_payout_payload(command)
+        assert ("confirm_taishin_combined" in payload["selection"]) is supplied
+        assert _staff_payout_request(payload) == command
+    assert PayoutPreviewBody.model_validate(facts).confirm_taishin_combined is False
+    with pytest.raises(ValidationError):
+        PayoutPreviewBody.model_validate({**facts, "confirm_taishin_combined": "true"})

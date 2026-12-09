@@ -42,6 +42,7 @@ class StaffPayoutSelection:
     difference_mode: StaffPayoutDifferenceMode | None = None
     confirm_subsidy_split: bool = False
     confirm_subsidy_scheme: Literal['advance', 'direct'] | None = None
+    confirm_taishin_combined: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.event_type, StaffPayoutEventType):
@@ -57,6 +58,12 @@ class StaffPayoutSelection:
             or len(self.bank_fact_identities) != 1 or len(self.obligation_identities) != 1
         ):
             raise ValueError('staff_payout_subsidy_scheme_selection_invalid')
+        if not isinstance(self.confirm_taishin_combined, bool) or (self.confirm_taishin_combined and (
+            self.event_type is not StaffPayoutEventType.PAYOUT or self.difference_mode is not None
+            or len(self.bank_fact_identities) != 1 or len(self.obligation_identities) < 2
+            or self.confirm_subsidy_split or self.confirm_subsidy_scheme is not None
+        )):
+            raise ValueError('staff_subsidy_split_selection_invalid')
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +78,7 @@ class StaffSubsidySplit:
     subsidy_remaining_ntd: int
     establish_installments: bool
     installments: tuple[PayrollInstallment, ...]
+    confirm_plan: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +103,7 @@ class StaffPayoutReconciliationFacts:
     obligations: tuple[StaffPayableFacts, ...]
     reopen_fact: StaffPayoutReopenFact | None = None
     blocking_anomalies: tuple[str, ...] = ()
-    subsidy_split: StaffSubsidySplit | None = None
+    subsidy_splits: tuple[StaffSubsidySplit, ...] = ()
     subsidy_confirmation: StaffSubsidyConfirmation | None = None
 
     def __post_init__(self) -> None:
@@ -113,8 +121,12 @@ class StaffPayoutReconciliationPreview:
     staff_payables_version: int
     bank_facts_version: int
     fingerprint: PreviewFingerprint
-    subsidy_split: StaffSubsidySplit | None = None
+    subsidy_splits: tuple[StaffSubsidySplit, ...] = ()
     subsidy_confirmation: StaffSubsidyConfirmation | None = None
+
+    @property
+    def subsidy_split(self) -> StaffSubsidySplit | None:
+        return self.subsidy_splits[0] if len(self.subsidy_splits) == 1 else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,8 +252,8 @@ class StaffPayoutReconciliationWorkflow:
 
     def _persist(self, request, preview, command_fingerprint, receipt) -> None:
         candidate = preview.candidate
-        if preview.subsidy_split is not None:
-            self._repository.save_subsidy_split(preview.subsidy_split)
+        for split in preview.subsidy_splits:
+            self._repository.save_subsidy_split(split)
         self._repository.append_events(candidate)
         self._repository.append_obligation_links(candidate)
         if isinstance(candidate, StaffPayoutCandidate) and candidate.recovery is not None:
@@ -277,7 +289,7 @@ def _build_preview(selection, facts):
     })
     return StaffPayoutReconciliationPreview(
         candidate, facts.staff_payables_version, facts.bank_facts_version, fingerprint,
-        facts.subsidy_split, facts.subsidy_confirmation,
+        facts.subsidy_splits, facts.subsidy_confirmation,
     )
 
 
@@ -357,15 +369,25 @@ def _selection_payload(selection):
         payload['confirm_subsidy_split'] = True
     if selection.confirm_subsidy_scheme is not None:
         payload['confirm_subsidy_scheme'] = selection.confirm_subsidy_scheme
+    if selection.confirm_taishin_combined:
+        payload['confirm_taishin_combined'] = True
     return payload
 
 
 def _root_facts_payload(facts):
     payload = {"bank_facts": _sorted_bank_fact_payloads(facts.bank_facts), "bank_accounts": _sorted_bank_account_payloads(facts.bank_accounts), "obligations": _sorted_obligation_payloads(facts.obligations), "reopen_fact": _reopen_fact_payload(facts.reopen_fact), "blocking_anomalies": facts.blocking_anomalies}
-    if facts.subsidy_split is not None:
-        split = asdict(facts.subsidy_split)
-        split['installments'] = [{**p, 'due_date': None if p['due_date'] is None else p['due_date'].isoformat()} for p in split['installments']]
-        payload['subsidy_split'] = split
+    if facts.subsidy_splits:
+        splits = []
+        for prepared in facts.subsidy_splits:
+            split = asdict(prepared)
+            if not prepared.confirm_plan:
+                del split['confirm_plan']
+            split['installments'] = [{**p, 'due_date': None if p['due_date'] is None else p['due_date'].isoformat()} for p in split['installments']]
+            splits.append(split)
+        if len(splits) == 1:
+            payload['subsidy_split'] = splits[0]
+        else:
+            payload['subsidy_splits'] = splits
     if facts.subsidy_confirmation is not None:
         confirmation = facts.subsidy_confirmation
         refund = confirmation.refund_plan

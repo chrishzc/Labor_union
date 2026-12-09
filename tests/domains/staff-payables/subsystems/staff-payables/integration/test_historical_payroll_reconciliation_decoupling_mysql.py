@@ -2127,7 +2127,7 @@ def test_completed_payable_readback_keeps_root_date_until_unpaid_installment_dat
     assert read_dates() == ("2026-09-15", "2026-09-15")
 
 
-def test_taishin_preview_uses_confirmed_subsidy_month_and_independent_funding_hold(mysql_connection):
+def test_taishin_preview_accepts_other_month_and_preserves_independent_funding_hold(mysql_connection):
     case_no = "115000446"
     staff_name = "歷史台新驗收月嫂"
     with mysql_connection.cursor() as cursor:
@@ -2182,8 +2182,7 @@ def test_taishin_preview_uses_confirmed_subsidy_month_and_independent_funding_ho
 
     before = _snapshot_tables(mysql_connection, **scope)
     assert preview(bank_ids[0]).obligation_total.amount == 12000
-    with pytest.raises(StaffPayoutReconciliationError, match="outgoing_staff_payout_month_no_match"):
-        preview(bank_ids[1])
+    assert preview(bank_ids[1]).obligation_total.amount == 12000
     assert preview(bank_ids[2]).obligation_total.amount == 12000
     assert _snapshot_tables(mysql_connection, **scope) == before
     with mysql_connection.cursor() as cursor:

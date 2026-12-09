@@ -451,6 +451,97 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     } finally { readCase.mockRestore(); window.location.hash = ''; }
   });
 
+  it('可就同一筆台新流水預覽並合併核銷同一月嫂的多案補助款', async () => {
+    window.location.hash = '#finance?tab=bank';
+    const first = 'staff:11:115000001';
+    const second = 'staff:11:115000002';
+    const row: FinanceBankTransaction = {
+      ...taishin, direction: 'outgoing', classification_type: 'staff_payout',
+      transaction_date: '2026-09-05', amount_ntd: 19_985, counterparty_name: '合成月嫂',
+      cases: ['115000001', '115000002'], staff_subsidy_manual_review_allowed: true,
+      reconciliation_target: { case_no: '115000002', staff_id: 11, obligation_identities: [second, first], requires_selection: true },
+    };
+    let posted = false;
+    vi.mocked(financeImportQueryClient.listBankTransactions).mockImplementation(async query => {
+      const current: FinanceBankTransaction = posted ? { ...row, status: 'posted' } : row;
+      return { items: query.row_id === row.row_id || query.transaction_status === current.status ? [current] : [],
+        pending_count: posted ? 0 : 1, next_before_row_id: null };
+    });
+    const previewFingerprint = 'b'.repeat(64);
+    const query = vi.spyOn(staffPayoutRemediationClient, 'query').mockResolvedValue({
+      staff_id: 11, staff_payables_version: 4, events: [],
+      obligations: [
+        { obligation_identity: first, case_no: '115000001', amount_due_ntd: 18_000, due_date: '2026-08-15',
+          net_paid_ntd: 0, balance_ntd: 18_000, payout_status: 'payable',
+          funding_portions: [{ funding_kind: 'subsidy', amount_ntd: 12_000, settled_ntd: 0, remaining_ntd: 12_000, due_date: '2026-08-15' }] },
+        { obligation_identity: second, case_no: '115000002', amount_due_ntd: 15_000, due_date: '2026-08-20',
+          net_paid_ntd: 0, balance_ntd: 15_000, payout_status: 'payable' },
+      ],
+    });
+    const checked: Awaited<ReturnType<typeof staffPayoutRemediationClient.preview>> = {
+      event_type: 'payout', staff_payables_version: 4, bank_facts_version: 8, preview_fingerprint: previewFingerprint,
+      subsidy_splits: [{ case_no: '115000002', total_ntd: 15_000, subsidy_ntd: 8_000,
+        client_remaining_ntd: 7_000, subsidy_remaining_ntd: 8_000, client_due_date: null, subsidy_due_date: '2026-08-20',
+        confirms_scheme_one: true, establishes_installments: true }],
+      candidate: { staff_id: 11, bank_total: { amount: 19_985 }, obligation_total: { amount: 20_000 },
+        transfer_fee: { amount: 15 }, allocations: [
+          { bank_fact_identity: 'bank:102', obligation_identity: first, amount: { amount: 12_000 } },
+          { bank_fact_identity: 'bank:102', obligation_identity: second, amount: { amount: 8_000 } },
+        ], fingerprint: 'a'.repeat(64), events: [], obligation_links: [], resulting_status: 'partially_paid',
+        difference_mode: null, recovery: null },
+    };
+    const preview = vi.spyOn(staffPayoutRemediationClient, 'preview')
+      .mockRejectedValueOnce(new Error('單案試算未成立'))
+      .mockResolvedValueOnce({ ...checked, candidate: { ...checked.candidate, staff_id: 99 } })
+      .mockResolvedValue(checked);
+    const apply = vi.spyOn(staffPayoutRemediationClient, 'apply').mockResolvedValue({ job_id: 'combined-job', status_url: '/api/v1/jobs/combined-job' });
+    const job = vi.spyOn(staffPayoutRemediationClient, 'queryJob').mockImplementation(async () => {
+      posted = true;
+      return { job_id: 'combined-job', status: 'succeeded', command_type: 'staff_payout_apply', attempt_count: 1,
+        max_attempts: 1, outcome: { kind: 'success', schema_version: 1, result_reference: 'staff_payout:11' } };
+    });
+    try {
+      render(<FinancePage />);
+      fireEvent.click(await screen.findByRole('button', { name: `核對交易 ${row.reference}` }));
+      const review = within(screen.getByRole('dialog', { name: '核對交易' }));
+      fireEvent.click(await review.findByRole('button', { name: '選擇案件補助款核銷' }));
+      const workbench = within(await review.findByRole('region', { name: '月嫂付款核銷' }));
+      const checkboxes = await workbench.findAllByRole('checkbox', { name: /核銷案件/ });
+      expect(checkboxes.map(checkbox => checkbox.getAttribute('aria-label'))).toEqual([
+        '核銷案件 115000002 補助款', '核銷案件 115000001 補助款',
+      ]);
+      expect(workbench.getByRole('button', { name: '預覽核銷' })).toBeDisabled();
+      fireEvent.click(checkboxes[0]);
+      fireEvent.click(workbench.getByRole('button', { name: '預覽核銷' }));
+      await workbench.findByRole('alert');
+      expect(preview).toHaveBeenCalledExactlyOnceWith({
+        financeImportRowIds: [row.row_id], obligationIdentities: [second],
+      }, expect.anything());
+      fireEvent.click(checkboxes[1]);
+      fireEvent.click(workbench.getByRole('button', { name: '預覽核銷' }));
+      await workbench.findByRole('alert');
+      expect(workbench.queryByRole('button', { name: '確認核銷' })).not.toBeInTheDocument();
+      expect(apply).not.toHaveBeenCalled();
+      fireEvent.click(workbench.getByRole('button', { name: '預覽核銷' }));
+      const confirmation = await workbench.findByRole('button', { name: '確認核銷' });
+      const selection = { financeImportRowIds: [row.row_id], obligationIdentities: [second, first], confirmTaishinCombined: true };
+      expect(preview).toHaveBeenCalledWith(selection, expect.anything());
+      expect(workbench.getByText(/補助核銷合計 NT\$ 20,000/)).toBeVisible();
+      expect(workbench.getByText('內扣手續費：NT$ 15')).toBeVisible();
+      expect(workbench.getByText('案件 115000001：補助沖抵 NT$ 12,000')).toBeVisible();
+      expect(workbench.getByText('案件 115000002：補助沖抵 NT$ 8,000')).toBeVisible();
+      expect(workbench.getByText('案件 115000002：確認時會一併保存補助方案一並建立分期。')).toBeVisible();
+      expect(workbench.queryByText(/案件 115000001：確認時會/)).not.toBeInTheDocument();
+      expect(apply).not.toHaveBeenCalled();
+      fireEvent.click(confirmation);
+      await review.findByText('原流水已核銷，可在交易明細查閱記錄。');
+      expect(apply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ preview_fingerprint: previewFingerprint }),
+        selection, '', expect.anything(), expect.anything());
+    } finally {
+      query.mockRestore(); preview.mockRestore(); apply.mockRestore(); job.mockRestore(); window.location.hash = '';
+    }
+  });
+
   it('previews and applies the selected same-month staff subsidy case for only the original transaction and refreshes after receipt', async () => {
     window.location.hash = '#finance?tab=bank';
     const rowIdentity = 'finance-import-row:102';

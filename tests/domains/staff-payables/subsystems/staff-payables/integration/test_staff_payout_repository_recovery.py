@@ -173,12 +173,12 @@ def test_funding_projection_uses_settlement_links_by_bank_including_fee_and_reop
     ('sinopac', date(2026, 10, 15), None, date(2026, 10, 15), 18000, None),
     ('taishin', date(2026, 10, 15), '合成月嫂甲', date(2026, 10, 15), 12000, None),
     ('taishin', date(2026, 11, 15), '合成月嫂甲 HC115807', date(2026, 10, 15), 12000, None),
-    ('taishin', date(2026, 11, 15), '合成月嫂甲', date(2026, 10, 15), None, 'outgoing_staff_payout_month_no_match'),
+    ('taishin', date(2026, 11, 15), '合成月嫂甲', date(2026, 10, 15), 12000, None),
     ('taishin', date(2026, 10, 15), '合成月嫂甲 HC115808', date(2026, 10, 15), None, 'staff_memo_case_mismatch'),
     ('taishin', date(2026, 11, 15), '合成月嫂甲', None, 12000, None),
     ('taishin', date(2026, 10, 15), '合成月嫂甲', date(2026, 10, 15), None, 'subsidy_direct_arrangement_active'),
 ])
-def test_owner_load_checks_taishin_memo_case_and_month_and_limits_each_bank_installment(
+def test_owner_load_checks_taishin_memo_case_and_limits_each_bank_installment_across_months(
     monkeypatch, bank, occurred_on, memo, subsidy_due, expected, error,
 ):
     from domains.finance_import.statement_archive import ArrangementEvent, CaseArrangement
@@ -224,7 +224,7 @@ def test_owner_load_checks_taishin_memo_case_and_month_and_limits_each_bank_inst
     monkeypatch.setattr(module, 'query_staff_funding_portions', lambda *_args, **_kwargs: (
         StaffFundingPortion('client', 18000, date(2026, 10, 15), 0, 18000),
         StaffFundingPortion('subsidy', 12000, subsidy_due, 0, 12000)))
-    def qualified_split(_cursor, _banks, roots, _obligations, _lock):
+    def qualified_split(_cursor, _banks, roots, _obligations, _lock, *, combined=False):
         from domains.payroll.installments import PayrollInstallment
         from subsystems.staff_payables.payout_reconciliation import StaffSubsidySplit
         if not roots[0]['has_installments']:

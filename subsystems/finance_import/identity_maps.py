@@ -306,6 +306,8 @@ def resolve_client_memo_case(cursor: Any, memo: str | None, names, *, lock=False
         return None
     cursor.execute('SELECT case_no FROM orders WHERE client_id=%s LIMIT 2' + (' FOR UPDATE' if lock else ''), client_ids)
     cases = cursor.fetchall()
+    if len(cases) > 1 and match_month is not None:
+        return match_month(cursor, client_ids)
     return str(cases[0]['case_no']) if len(cases) == 1 else None
 
 

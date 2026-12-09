@@ -94,6 +94,7 @@ from subsystems.staff_payables.payout_reconciliation import (
     StaffPayoutApplyRequest,
     StaffPayoutReconciliationError,
     StaffPayoutSelection,
+    StaffSubsidySplit,
 )
 from subsystems.staff_payables.overpayment_recovery import (
     StaffOverpaymentRecoveryAction,
@@ -643,6 +644,7 @@ def _staff_payout_payload(request):
             "difference_mode": None if selection.difference_mode is None else selection.difference_mode.value,
             **({'confirm_subsidy_split': True} if selection.confirm_subsidy_split else {}),
             **({'confirm_subsidy_scheme': selection.confirm_subsidy_scheme} if selection.confirm_subsidy_scheme else {}),
+            **({'confirm_taishin_combined': True} if selection.confirm_taishin_combined else {}),
         },
     }
 
@@ -654,6 +656,7 @@ def _payout_selection(body) -> StaffPayoutSelection:
         _canonical_text_identities(body.obligation_identities),
         confirm_subsidy_split=body.confirm_subsidy_split,
         confirm_subsidy_scheme=body.confirm_subsidy_scheme,
+        confirm_taishin_combined=body.confirm_taishin_combined,
     )
 
 
@@ -773,15 +776,29 @@ def _recovery_adjustment_preview_payload(preview):
     }
 
 
-def _preview_payload(preview, event_type) -> StaffPayoutPreviewView:
-    """Convert the Domain candidate once at the HTTP boundary into its closed public view."""
-    split = getattr(preview, 'subsidy_split', None)
-    split_view = None if split is None else {
+def _subsidy_split_preview_values(split: StaffSubsidySplit) -> dict[str, str | int | date | None]:
+    return {
         'case_no': split.case_no, 'total_ntd': split.total_ntd, 'subsidy_ntd': split.subsidy_ntd,
         'client_remaining_ntd': split.client_remaining_ntd, 'subsidy_remaining_ntd': split.subsidy_remaining_ntd,
         'client_due_date': next((p.due_date for p in split.installments if p.funding_kind == 'client'), None),
         'subsidy_due_date': next((p.due_date for p in split.installments if p.funding_kind == 'subsidy'), None),
     }
+
+
+def _preview_payload(preview, event_type) -> StaffPayoutPreviewView:
+    """Convert the Domain candidate once at the HTTP boundary into its closed public view."""
+    split = getattr(preview, 'subsidy_split', None)
+    split_view = None if split is None else _subsidy_split_preview_values(split)
+    prepared_splits = getattr(preview, 'subsidy_splits', ())
+    split_effects = [
+        {
+            **_subsidy_split_preview_values(prepared),
+            'confirms_scheme_one': prepared.confirm_plan,
+            'establishes_installments': prepared.establish_installments,
+        }
+        for prepared in prepared_splits
+        if prepared.confirm_plan or prepared.establish_installments
+    ] if event_type is StaffPayoutEventType.PAYOUT else []
     confirmation = getattr(preview, 'subsidy_confirmation', None)
     confirmation_view = None if confirmation is None else {
         'scheme': confirmation.scheme,
@@ -802,6 +819,7 @@ def _preview_payload(preview, event_type) -> StaffPayoutPreviewView:
             "candidate": _materialize(preview.candidate),
             "preview_fingerprint": preview.fingerprint.value,
             'subsidy_split': split_view,
+            'subsidy_splits': split_effects,
             'subsidy_confirmation': confirmation_view,
         }
     )
