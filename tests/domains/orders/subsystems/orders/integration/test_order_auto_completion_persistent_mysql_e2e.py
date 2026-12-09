@@ -318,12 +318,14 @@ def test_completion_after_client_receipt_only_fills_payroll_gaps(scenario):
                 competing = get_connection()
                 try:
                     start.wait()
+                    result = None
                     with MySqlUnitOfWork(competing) as uow:
                         result = synchronize_missing_completed_payroll(
                             competing, case_no, actor=request.actor,
                             key=IdempotencyKey(f"competing-gap:{case_no}"), correlation_id=request.correlation_id,
                         )
                         uow.commit()
+                    assert result is not None
                     return result
                 finally:
                     competing.close()
