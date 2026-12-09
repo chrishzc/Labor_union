@@ -372,7 +372,9 @@ def test_formal_completion_forms_baseline_payment_date_without_a_subsidy_plan(mo
     ]
 
 
-def test_formal_completion_skips_rebuild_and_synchronizes_subsidy_when_case_intervened(monkeypatch):
+def test_formal_completion_repairs_only_payroll_gaps_when_case_intervened(monkeypatch):
+    from subsystems.payroll.rebuild_workflow import CompletedPayrollBackfillResult
+
     connection = _SqlConnection()
     request = _request()
     called = []
@@ -380,6 +382,11 @@ def test_formal_completion_skips_rebuild_and_synchronizes_subsidy_when_case_inte
                         lambda *args: True)
     monkeypatch.setattr(payroll_rebuild_repository, "MySqlPayrollRebuildRepository",
                         lambda *args: called.append("payroll"))
+    def fill_gaps(*args, **kwargs):
+        called.append("gap-fill")
+        return CompletedPayrollBackfillResult("unchanged")
+
+    monkeypatch.setattr(payroll_rebuild_repository, "fill_completed_payroll_gaps", fill_gaps)
     monkeypatch.setattr("infrastructure.mysql.automatic_client_accounting.synchronize_terminal_subsidy_outcomes",
                         lambda *args, **kwargs: called.append("subsidy"))
 
@@ -393,7 +400,7 @@ def test_formal_completion_skips_rebuild_and_synchronizes_subsidy_when_case_inte
         connection.cursor_value, request.case_no, key=request.idempotency_key.value,
         actor=request.actor.actor_id, reason=request.reason, accounting_intervened=True,
     )
-    assert called == ["refund", "subsidy"]
+    assert called == ["gap-fill", "refund", "subsidy"]
     assert connection.cursor_value.statements == []
 
 
