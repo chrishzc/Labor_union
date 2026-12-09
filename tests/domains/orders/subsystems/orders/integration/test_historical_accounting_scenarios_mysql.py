@@ -538,6 +538,12 @@ def test_historical_direct_arrangement_preserves_money_and_original_bank_candida
     assert confirmed.customer_paid_ntd == confirmed.scheme_case_total_ntd == 72000
     assert confirmed.scheme == 'direct'
     assert confirmed.subsidy_plan == receipt.plan
+    assert not any(item.obligation_type == 'subsidy_return' for item in confirmed.client_items)
+    assert not any(
+        portion.funding_kind == 'subsidy'
+        for item in confirmed.staff_items
+        for portion in item.funding_portions
+    )
     assert bank_candidate(connection, case)['status'] == 'posted'
     assert_payroll_expected(connection, case, 72000)
 
@@ -621,6 +627,13 @@ def test_historical_day_count_freezes_settled_and_manual_obligations_and_flags_m
     connection, _ = scenarios
     settled_case, _ = _create_two_stage_historical_case(connection, '115990022', paid_first=12000)
     original_cash = _scenario['cash_snapshot'](connection, settled_case)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT amount_due_ntd,status,current_event_id FROM client_obligations WHERE obligation_identity=%s",
+            (settled_case.client_obligation,),
+        )
+        original_stage = cursor.fetchone()
+    assert (original_stage['status'], original_stage['amount_due_ntd']) == ('settled', 0)
     workflow = HistoricalServiceAccountingWorkflow(
         MySqlHistoricalServiceAccountingRepository(connection), lambda: MySqlUnitOfWork(connection),
     )
@@ -637,14 +650,14 @@ def test_historical_day_count_freezes_settled_and_manual_obligations_and_flags_m
     ))
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT obligation_identity,obligation_type,direction,amount_due_ntd,status "
+            "SELECT obligation_identity,obligation_type,direction,amount_due_ntd,status,current_event_id "
             "FROM client_obligations WHERE case_no=%s ORDER BY obligation_identity",
             (settled_case.case_no,),
         )
         rows = cursor.fetchall()
     by_id = {row['obligation_identity']: row for row in rows}
     first = by_id[settled_case.client_obligation]
-    assert (first['status'], first['amount_due_ntd']) == ('settled', 12000)
+    assert {key: first[key] for key in original_stage} == original_stage
     settled_accounting = build_accounting_workspace(connection).query(settled_case.case_no)
     # One installment is settled, but 12,000 received is below the revised
     # whole-case total of 14,400. The installment decrease is not a cash refund.
