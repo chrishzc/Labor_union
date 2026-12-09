@@ -4,6 +4,7 @@ import { sessionClient } from '../auth/session_client';
 import { decodePayload } from '../shared/runtime_decoder';
 import { transport } from '../shared/transport';
 import type { ApiHttpError } from '../shared/typed_errors';
+import { FullSubsidyCashSettlementSchema } from './full_subsidy_cash_settlement';
 
 const money = z.number().int().positive();
 const rates = z.strictObject({ covered: z.number().int().nonnegative(), excess: money });
@@ -34,13 +35,15 @@ export const HistoricalRepricingPlanSchema = z.strictObject({
   client_updates: z.array(historicalAmountUpdate), staff_updates: z.array(historicalAmountUpdate),
   persons: z.array(historicalPersonPricing),
   pending: z.array(z.string()), client_exempt: z.boolean(), client_delta: z.number().int().nullable(), subsidy_delta: z.number().int().nullable(),
+  full_subsidy_cash_settlement: FullSubsidyCashSettlementSchema.nullish(),
 });
 const caseView = z.strictObject({ case_no: z.string(), revision: z.number().int().nonnegative(),
   source: z.enum(['legacy', 'policy', 'manual']), terms: PricingTermsSchema, impact,
   historical: z.boolean().optional(), accounting_pending: z.array(z.string()).optional(),
   historical_payroll: z.array(historicalPersonPricing).optional() });
 const preview = z.strictObject({ current: caseView, candidate: PricingTermsSchema, before: impact, after: impact,
-  preview_fingerprint: z.string().regex(/^[0-9a-f]{64}$/), historical_plan: HistoricalRepricingPlanSchema.nullable().optional() });
+  preview_fingerprint: z.string().regex(/^[0-9a-f]{64}$/), historical_plan: HistoricalRepricingPlanSchema.nullable().optional(),
+  full_subsidy_cash_settlement: FullSubsidyCashSettlementSchema.nullish() });
 const receipt = z.strictObject({ revision: z.number().int().positive(), accounting_pending: z.array(z.string()).optional() });
 export type PricingTerms = z.infer<typeof PricingTermsSchema>;
 export type PricingPolicyIdentity = z.infer<typeof policyIdentity>;

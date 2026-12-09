@@ -23,8 +23,10 @@ def persist_client_finance_terms_impact(cursor, command, *, synchronize_governme
     )
     cancellation = getattr(command.candidate, "cancellation_settlement", None)
     formal_end = None if cancellation else getattr(command, "completion_correction_end_date", None)
+    full_subsidy_settlement = getattr(command.candidate, "full_subsidy_cash_settlement", None)
     defer_refund = formal_end is not None or (
-        not cancellation and getattr(command, "defer_refund_until_completion", False)
+        not cancellation and (full_subsidy_settlement is not None
+                              or getattr(command, "defer_refund_until_completion", False))
     )
     before_effective, frozen_identities = (
         _stage_snapshot(cursor, command.candidate.case_no) if formal_end is not None else ({}, set())
@@ -68,7 +70,8 @@ def persist_client_finance_terms_impact(cursor, command, *, synchronize_governme
             frozen_identities=frozen_identities, key=command.idempotency_key.value,
             actor=command.actor.actor_id, reason=command.reason,
             version=command.candidate.resulting_account_version,
-            formal_end_date=formal_end, require_amount_change=True,
+            formal_end_date=formal_end, require_amount_change=full_subsidy_settlement is None,
+            force_zero_client_payable=full_subsidy_settlement is not None,
         )
     changed = False
     if getattr(command.candidate, "subsidy_return_plan", None) is not None:
@@ -123,12 +126,17 @@ def _persist_payment_terms(cursor, command):
     current = cursor.fetchone()
     if current is None:
         raise ValueError("client_finance_bootstrap_required")
+    if terms is not None:
+        second_due_date = terms.second_payment_due_date
+    else:
+        assert second is not None
+        second_due_date = second.due_date
     values = {
         "client_hourly_rate_ntd": terms.client_hourly_rate.amount if terms is not None else current["client_hourly_rate_ntd"],
         "deposit_service_days": terms.deposit_service_days if terms is not None else current["deposit_service_days"],
         "deposit_due_date": terms.deposit_due_date if terms is not None else current["deposit_due_date"],
         "first_payment_due_date": terms.first_payment_due_date if terms is not None else current["first_payment_due_date"],
-        "second_payment_due_date": terms.second_payment_due_date if terms is not None else second.due_date,
+        "second_payment_due_date": second_due_date,
     }
     if all(current[name] == value for name, value in values.items()):
         return

@@ -509,30 +509,35 @@ def test_historical_direct_arrangement_preserves_money_and_original_bank_candida
     original = workspace.query(case.case_no)
     assert (original.scheme_case_total_ntd, original.customer_paid_ntd, original.subsidy_ntd) == (72000, 24000, 12000)
     assert not original.can_confirm_direct
-    with pytest.raises(AccountingConflict, match='subsidy_plan_preview_changed'):
-        workspace.save_subsidy_plan(case.case_no, 'direct', 0, case.case_no + '-plan', 'synthetic')
     command = (case.case_no, 'confirm_direct', '確認政府直接退客戶', 0, case.case_no + '-direct', 'synthetic')
     with pytest.raises(ArrangementNotReady, match='direct_arrangement_not_ready'):
         workspace.confirm_arrangement(*command)
+
+    preview = workspace.preview_subsidy_plan(case.case_no, 'direct', 0)
+    assert preview.blocker is None
+    assert not preview.payables
+    assert preview.refund_plan is None
+    plan_command = (case.case_no, 'direct', 0, case.case_no + '-plan', 'synthetic')
+    with pytest.raises(AccountingConflict, match='subsidy_plan_preview_changed'):
+        workspace.save_subsidy_plan(*plan_command, preview_fingerprint='0' * 64)
+    assert workspace.subsidy_plan_history(case.case_no) == original.subsidy_plan
+    assert workspace.arrangement_history(case.case_no).version == 0
+    assert _scenario['cash_snapshot'](connection, case) == original_cash
+
+    receipt = workspace.save_subsidy_plan(*plan_command, preview_fingerprint=preview.fingerprint.value)
+    assert receipt.applied_version == 1
+    assert receipt.plan.selected_scheme == 'direct'
+    assert workspace.save_subsidy_plan(*plan_command, preview_fingerprint=preview.fingerprint.value) == receipt
+    assert workspace.query(case.case_no).scheme == 'direct'
     assert workspace.arrangement_history(case.case_no).version == 0
     assert _scenario['cash_snapshot'](connection, case) == original_cash
 
     reconcile_original_source(connection, case)
     assert_original_cash_preserved(connection, case, original_cash)
-    reconciled_cash = _scenario['cash_snapshot'](connection, case)
-    ready = workspace.query(case.case_no)
-    assert ready.customer_paid_ntd == ready.scheme_case_total_ntd == 72000
-    assert ready.can_confirm_direct
-
-    receipt = workspace.confirm_arrangement(*command)
-    assert receipt.applied_version == 1
-    assert workspace.confirm_arrangement(*command) == receipt
     confirmed = workspace.query(case.case_no)
+    assert confirmed.customer_paid_ntd == confirmed.scheme_case_total_ntd == 72000
     assert confirmed.scheme == 'direct'
-    assert confirmed.arrangement == receipt.arrangement
-    assert tuple(event.action for event in receipt.arrangement.events) == ('confirm_direct',)
-    assert confirmed.subsidy_plan == original.subsidy_plan
-    assert _scenario['cash_snapshot'](connection, case) == reconciled_cash
+    assert confirmed.subsidy_plan == receipt.plan
     assert bank_candidate(connection, case)['status'] == 'posted'
     assert_payroll_expected(connection, case, 72000)
 
@@ -615,6 +620,7 @@ def test_historical_day_count_syncs_multi_stage_obligations_and_reconciliation(s
 def test_historical_day_count_freezes_settled_and_manual_obligations_and_flags_mismatch(scenarios):
     connection, _ = scenarios
     settled_case, _ = _create_two_stage_historical_case(connection, '115990022', paid_first=12000)
+    original_cash = _scenario['cash_snapshot'](connection, settled_case)
     workflow = HistoricalServiceAccountingWorkflow(
         MySqlHistoricalServiceAccountingRepository(connection), lambda: MySqlUnitOfWork(connection),
     )
@@ -637,12 +643,14 @@ def test_historical_day_count_freezes_settled_and_manual_obligations_and_flags_m
         )
         rows = cursor.fetchall()
     by_id = {row['obligation_identity']: row for row in rows}
-    assert by_id[settled_case.client_obligation]['status'] == 'settled'
-    refunds = [row for row in rows if row['obligation_identity'].startswith('client-correction:')]
-    assert len(refunds) == 1
-    assert refunds[0]['direction'] == 'payable_to_client' and refunds[0]['amount_due_ntd'] == 3600
+    first = by_id[settled_case.client_obligation]
+    assert (first['status'], first['amount_due_ntd']) == ('settled', 12000)
     settled_accounting = build_accounting_workspace(connection).query(settled_case.case_no)
-    assert 'historical_client_obligations_total_mismatch' not in settled_accounting.accounting_pending_reasons
+    # One installment is settled, but 12,000 received is below the revised
+    # whole-case total of 14,400. The installment decrease is not a cash refund.
+    assert (settled_accounting.customer_paid_ntd, settled_accounting.scheme_case_total_ntd) == (12000, 14400)
+    assert not any(row['obligation_type'] == 'refund' for row in rows)
+    assert _scenario['cash_snapshot'](connection, settled_case) == original_cash
 
     manual_case, _ = _create_two_stage_historical_case(connection, '115990023')
     diff_app = ClientDifferenceApplication(MySqlClientDifferenceRepository(connection), lambda: MySqlUnitOfWork(connection))

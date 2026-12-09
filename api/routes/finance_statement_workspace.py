@@ -12,6 +12,8 @@ from shared_kernel.errors import ErrorCategory
 from fastapi import APIRouter, Depends, Header, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from openpyxl import Workbook
+from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.worksheet import Worksheet
 from pymysql import MySQLError
 
 from api.dependencies.admin_auth import require_admin, require_root, require_system_admin
@@ -27,7 +29,7 @@ from api.schemas.finance_import import (
 from domains.finance_import.statement_archive import STATEMENT_COLUMNS
 from subsystems.finance_import.accounting_workspace import AccountingConflict, AccountingWarning, ArrangementNotReady
 from subsystems.finance_import.accounting_workspace import HistoricalAccountingMarker
-from api.schemas.finance_import import SubsidyPlanPreviewView
+from api.schemas.finance_import import SubsidyPlanPayableView, SubsidyPlanPreviewView
 from subsystems.finance_import.monthly_accounting import MonthlyAccountingUnavailable
 from subsystems.finance_import.statement_archive import StatementCommandConflict
 
@@ -89,6 +91,7 @@ def _case_view(case):
     payload.pop("funding")
     payload.pop("customer_paid_ntd")
     payload.pop("reconciled_subsidy_evidence")
+    payload.pop("full_subsidy_client_cash")
     payload["case_total_ntd"] = payload.pop("scheme_case_total_ntd")
     payload["scheme_evidence_identities"] = list(payload["scheme_evidence_identities"])
     payload["zero_stages"] = list(payload["zero_stages"])
@@ -186,6 +189,7 @@ def export_monthly_accounting(start_month: str, end_month: str, category: str = 
             raise MonthlyAccountingUnavailable(report.cash_unavailable_reason)
         book = Workbook()
         sheet = book.active
+        assert isinstance(sheet, Worksheet)
         sheet.title = "到期款進度" if basis == "due" else "實際收支"
         sheet.append(["月份", "應收", "已收", "收款其他處理", "待收", "應付", "已付", "付款其他處理", "待付", "應收減應付"] if basis == "due" else ["月份", "實際入款", "實際出款", "收支差額"])
         totals = [0] * (9 if basis == "due" else 3)
@@ -204,8 +208,8 @@ def export_monthly_accounting(start_month: str, end_month: str, category: str = 
         sheet.freeze_panes = "A2"
         sheet.auto_filter.ref = sheet.dimensions
         sheet.column_dimensions['A'].width = 18
-        for column in sheet.iter_cols(min_col=2):
-            sheet.column_dimensions[column[0].column_letter].width = 18
+        for column_index, column in enumerate(sheet.iter_cols(min_col=2), start=2):
+            sheet.column_dimensions[get_column_letter(column_index)].width = 18
             for cell in column[1:]:
                 cell.number_format = '#,##0'
         scope = book.create_sheet("統計口徑")
@@ -255,7 +259,7 @@ def preview_subsidy_plan(case_no: str, body: SubsidyPlanBody,
         preview = application.preview_subsidy_plan(case_no, body.scheme, body.expected_version)
         return BaseResponse(data=SubsidyPlanPreviewView(case_no=preview.case_no,scheme=preview.scheme,
             plan_version=preview.plan_version,subsidy_ntd=preview.subsidy_ntd,total_ntd=preview.total_ntd,
-            confirmation_only=preview.confirmation_only,payables=[asdict(p) for p in preview.payables],
+            confirmation_only=preview.confirmation_only,payables=[SubsidyPlanPayableView.model_validate(asdict(p)) for p in preview.payables],
             blocker=preview.blocker,preview_fingerprint=preview.fingerprint.value,
             manual_adjustment_reminder=preview.manual_adjustment_reminder))
     except (LookupError, ValueError, MySQLError) as error:
@@ -342,7 +346,7 @@ def export_legacy_statement_references(principal=Depends(require_admin), applica
 
 def _statement_export_response(rows, *, reference=False):
     workbook = Workbook()
-    workbook.remove(workbook.active)
+    workbook.remove(workbook.worksheets[0])
     banks = sorted({row.bank for row in rows}) or ["manual"]
     labels = {"sinopac": "永豐", "taishin": "台新", "legacy": "歷史格式", "manual": "歷史人工備查"}
     for bank in banks:

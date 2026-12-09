@@ -39,7 +39,8 @@ export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[
    .finally(()=>{if(!controller.signal.aborted)setChecking(false);});
   return ()=>controller.abort();
  },[caseNo,choice,baseline,plan.version,validChoice,reconfirming]);
- const canSubmit = validChoice && !busy && !unknown && !checking && preview !== null && !selectionBlocked
+ const canSubmit = validChoice && !busy && !unknown && !checking && preview?.scheme === choice
+  && preview.plan_version === plan.version && !selectionBlocked
   && (choice !== baseline || reconfirming)
   && (!recoveryOnly || preview.payables.length > 0);
  const submitLabel = busy ? '正在保存…'
@@ -49,7 +50,7 @@ export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[
   : '儲存方案';
  const form=useUnsavedDraft('人工補助退款方案',{'補助方案':choice},{baseline:{'補助方案':baseline},busy:busy||unknown,discard:()=>{setChoice(baseline);original.current=null;}});
  async function execute(command:SubsidyPlanCommand,key:string){setBusy(true);setError('');try{const result=await financeAccountingClient.saveSubsidyPlan(caseNo,command,key);setPlan(result.plan);setChoice(result.plan.events.at(-1)?.scheme??'');setUnknown(false);original.current=null;onSaved(result.plan);}catch(failure){const status=failure instanceof ApiHttpError?failure.status:0;const uncertain=status===0||status>=500||status===408;setUnknown(uncertain);setError(uncertain?'保存結果尚未確認，請查回原操作結果，勿另建新次操作。':status===409?'方案版本已變更；選擇已保留，請重新讀取後核對。':(status===401||status===403)?'目前沒有儲存補助方案的權限，請確認登入狀態或權限。':(failure instanceof ApiHttpError&&hasAccountingReason(failure.code))?accountingReason(failure.code):(failure instanceof ApiHttpError&&isChineseUserMessage(failure.message))?failure.message:'目前無法儲存補助方案，請重新核對本案資料。');}finally{setBusy(false);}}
- async function submit(){if(!canSubmit)return;const command={scheme:choice,expected_version:plan.version,preview_fingerprint:preview.preview_fingerprint};const pending={command,key:crypto.randomUUID()};original.current=pending;await execute(pending.command,pending.key);}
+ async function submit(){if(!canSubmit||!preview)return;const command={scheme:preview.scheme,expected_version:plan.version,preview_fingerprint:preview.preview_fingerprint};const pending={command,key:crypto.randomUUID()};original.current=pending;await execute(pending.command,pending.key);}
  async function reload(){setBusy(true);setError('');try{setPlan(await financeAccountingClient.subsidyPlan(caseNo));original.current=null;}catch{setError('方案來源暫時無法讀取。');}finally{setBusy(false);}}
  const amount=preview?preview.subsidy_ntd:subsidyAmount;
  return <section className="finance-case-subview" aria-label="設定補助退款方案"><h3 tabIndex={-1}>設定補助退款方案</h3>

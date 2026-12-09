@@ -241,9 +241,67 @@ def is_full_subsidy_case(
     return 0 < hours <= limit
 
 
+def is_full_subsidy_client_cash_reconciled(
+    *, unpaid_receivable_ntd: int, net_received_ntd: int, open_general_refund_ntd: int,
+    net_general_refunded_ntd: int, has_subsidy_return_conflict: bool,
+) -> bool:
+    return (
+        unpaid_receivable_ntd == 0
+        and net_received_ntd >= 0
+        and net_received_ntd == open_general_refund_ntd + net_general_refunded_ntd
+        and not has_subsidy_return_conflict
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class FullSubsidyCashSettlement:
+    before_unpaid_receivable_ntd: int
+    after_unpaid_receivable_ntd: int
+    before_open_general_refund_ntd: int
+    after_open_general_refund_ntd: int
+
+
+@dataclass(frozen=True, slots=True)
+class FullSubsidyClientCash:
+    unpaid_receivable_ntd: int
+    net_received_ntd: int
+    open_general_refund_ntd: int
+    net_general_refunded_ntd: int
+    has_subsidy_return_conflict: bool
+    unsupported_history: bool = False
+
+    @property
+    def reconciled(self) -> bool:
+        return not self.unsupported_history and is_full_subsidy_client_cash_reconciled(
+            unpaid_receivable_ntd=self.unpaid_receivable_ntd,
+            net_received_ntd=self.net_received_ntd,
+            open_general_refund_ntd=self.open_general_refund_ntd,
+            net_general_refunded_ntd=self.net_general_refunded_ntd,
+            has_subsidy_return_conflict=self.has_subsidy_return_conflict,
+        )
+
+    @property
+    def can_settle(self) -> bool:
+        return (
+            not self.unsupported_history
+            and not self.has_subsidy_return_conflict
+            and self.net_received_ntd > 0
+            and 0 <= self.net_general_refunded_ntd <= self.net_received_ntd
+        )
+
+    @property
+    def settlement(self) -> FullSubsidyCashSettlement:
+        return FullSubsidyCashSettlement(
+            self.unpaid_receivable_ntd, 0, self.open_general_refund_ntd,
+            self.net_received_ntd - self.net_general_refunded_ntd,
+        )
+
+
 __all__ = [
     "AgreedVolume",
     "DailyScheduleVolume",
+    "FullSubsidyCashSettlement",
+    "FullSubsidyClientCash",
     "HistoricalAggregateVolume",
     "ServiceVolumeBasis",
     "SubsidyAllocationResult",
@@ -255,4 +313,5 @@ __all__ = [
     "derive_subsidy_coverage",
     "normalize_subsidy_policy_identity",
     "is_full_subsidy_case",
+    "is_full_subsidy_client_cash_reconciled",
 ]

@@ -426,7 +426,7 @@ def _preview_staff_split(connection, candidate, source, case, identity):
         is_within_staff_payout_transfer_fee_limit,
     )
     from infrastructure.mysql.staff_payout_repository import MySqlStaffPayoutRepository
-    from subsystems.staff_payables.payout_reconciliation import StaffPayoutSelection, StaffPayoutReconciliationWorkflow, StaffPayoutReconciliationError
+    from subsystems.staff_payables.payout_reconciliation import StaffPayoutSelection, StaffPayoutReconciliationWorkflow, StaffPayoutReconciliationError, StaffSubsidySplit
     from infrastructure.mysql.finance_import_owning_domain_composite import BorrowedTransactionUnitOfWork, _is_same_month
     selection = StaffPayoutSelection(StaffPayoutEventType.PAYOUT, (str(source['id']),), (identity,), confirm_subsidy_split=True)
     try:
@@ -437,7 +437,7 @@ def _preview_staff_split(connection, candidate, source, case, identity):
             from subsystems.finance_import.import_workflow import FinanceImportWorkflowError
             raise FinanceImportWorkflowError(error.error) from error
         raise ValueError(error.error.code) from error
-    split = preview.subsidy_split
+    split = cast(StaffSubsidySplit, preview.subsidy_split)
     due = next(p.due_date for p in split.installments if p.funding_kind == 'subsidy')
     if not _is_same_month(source['transaction_date'], due):
         raise ValueError('outgoing_staff_payout_month_no_match')
@@ -601,7 +601,10 @@ def preview_manual_subsidy_plan(
         blocker = 'subsidy_confirmation_evidence_changed'
     elif full_subsidy and scheme == 'advance':
         blocker = 'full_subsidy_advance_not_allowed'
-    elif full_subsidy and not case.full_subsidy:
+    elif full_subsidy and (
+        not case.full_subsidy
+        or ((cash := getattr(case, 'full_subsidy_client_cash', None)) is not None and not cash.reconciled)
+    ):
         blocker = 'full_subsidy_scheme_source_conflict'
     elif scheme == 'direct':
         if full_subsidy and (
@@ -642,7 +645,7 @@ def preview_manual_subsidy_plan(
                 blocker = 'subsidy_service_end_missing'
             if not blocker and scheme == 'advance' and getattr(case, 'historical_marker', None) is not None:
                 blocker = 'historical_accounting_already_marked'
-            if not blocker and scheme == 'advance':
+            if not blocker and completed_on is not None and scheme == 'advance':
                 cursor.execute(
                     "SELECT obligation_identity,status FROM client_obligations WHERE case_no=%s "
                     "AND obligation_type='subsidy_return'",
@@ -658,7 +661,7 @@ def preview_manual_subsidy_plan(
                     payables = (SubsidyPlanPayable(refund.obligation_identity, 'client', refund.amount.amount, refund.due_date.isoformat()),)
             elif not blocker and scheme == 'split' and case.staff_receivable_ntd is None:
                 blocker = 'staff_subsidy_split_selection_invalid'
-            elif not blocker and scheme == 'split':
+            elif not blocker and completed_on is not None and scheme == 'split':
                 cursor.execute("SELECT o.obligation_identity,o.due_date,EXISTS(SELECT 1 FROM staff_obligation_installments i WHERE i.obligation_identity=o.obligation_identity) has_installments "
                     "FROM staff_obligations o WHERE o.case_no=%s AND o.direction='payable_to_staff' AND o.status<>'cancelled' "
                     "ORDER BY o.obligation_identity" + (" FOR UPDATE" if for_update else ""), (case_no,))

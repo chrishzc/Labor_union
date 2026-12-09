@@ -81,6 +81,7 @@ jobs:
           tests/domains/orders/subsystems/orders/modules/historical-adoption/unit/test_historical_order_adoption.py
           tests/domains/orders/subsystems/orders/modules/historical-adoption/contract/test_historical_service_accounting_router.py
           tests/domains/orders/subsystems/orders/integration/test_order_auto_completion_workflow.py
+          tests/domains/orders/subsystems/orders/modules/historical-completion/test_historical_completion_writer.py
           tests/domains/orders/subsystems/orders/integration/test_order_cancellation_cross_domain_chain.py
           tests/domains/payroll/subsystems/payroll/integration/test_payroll_rebuild_workflow.py
           tests/domains/payroll/subsystems/payroll/integration/test_unpaid_installment_repricing.py
@@ -250,7 +251,7 @@ jobs:
         run: >-
           python -m pytest -vv
           tests/domains/orders/subsystems/orders/integration/test_accounting_change_reconciliation_mysql.py
-          -k test_early_end_creates_refund_only_for_formally_received_surplus
+          -k 'test_early_end_creates_refund_only_for_formally_received_surplus or test_early_end_settles_paid_deposit_on_full_subsidy'
       - name: Verify historical completed correction against whole-case cash
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         env:
@@ -261,6 +262,8 @@ jobs:
           tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_open_stage_reduction_preserves_other_stage_adjustment
           tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_floor_fee_updates_untouched_payroll
           tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_closed_fee_formal_preview_does_not_require_daily_schedule
+          tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_direct_arrangement_preserves_money_and_original_bank_candidate
+          tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_day_count_freezes_settled_and_manual_obligations_and_flags_mismatch
       - name: Verify unpaid split conservation across historical and formal owners
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         env:
@@ -542,7 +545,8 @@ jobs:
           src/tests/staff_payout_remediation_workbench.test.tsx
           src/tests/staff_payout_remediation_client.test.ts
           src/tests/domains/client-finance/subsystems/client-finance/modules/pricing-configuration/accounting_pricing.test.tsx
-          src/tests/domains/client-finance/subsystems/client-finance/modules/pricing-configuration/accounting_parameters_components.test.tsx
+          src/tests/domains/client-finance/subsystems/client-finance/modules/pricing-configuration/accounting_parameters_components.test.tsx \
+          src/tests/domains/client-finance/subsystems/client-finance/modules/pricing-configuration/full_subsidy_cash_settlement_preview.test.tsx
           src/tests/domains/clients/subsystems/client-profile/modules/profile-change/client_registry_accounting_summary.test.tsx
           src/tests/domains/clients/subsystems/client-profile/modules/profile-change/client_registry_page.test.tsx
       - run: npm run lint

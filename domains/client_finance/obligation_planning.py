@@ -17,6 +17,8 @@ from domains.orders.floor_fee import prorate_floor_fee
 from domains.client_finance.subsidy_advance import subsidy_advance_due_date
 from domains.client_finance.pricing_policy import CasePricingTerms
 from domains.client_finance.subsidy_coverage import (
+    FullSubsidyCashSettlement,
+    FullSubsidyClientCash,
     derive_subsidy_coverage,
     normalize_subsidy_policy_identity,
 )
@@ -131,6 +133,7 @@ class ClientFinanceTermsFacts:
     existing_subsidy_return_count: int = 0
     subsidy_return_confirmed: bool = False
     confirmed_subsidy_amount: MoneyNTD | None = None
+    full_subsidy_client_cash: FullSubsidyClientCash | None = None
 
     def __post_init__(self) -> None:
         _validate_identity(self.case_no, "case number")
@@ -167,6 +170,7 @@ class ClientFinanceTermsSourceFacts:
     existing_subsidy_return_count: int = 0
     effective_start_date: date | None = None
     pricing: CasePricingTerms | None = None
+    full_subsidy_client_cash: FullSubsidyClientCash | None = None
 
     def __post_init__(self) -> None:
         _validate_identity(self.case_no, "case number")
@@ -244,6 +248,7 @@ class ClientFinanceTermsCandidate:
     cancellation_settlement: ClientCancellationSettlement | None = None
     cancellation_obligation_identity: str | None = None
     cancellation_cash_difference_requires_review: bool = False
+    full_subsidy_cash_settlement: FullSubsidyCashSettlement | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -379,6 +384,7 @@ def deposit_gate_override_survives_terms_impact(
 def build_client_finance_terms_candidate(
     facts: ClientFinanceTermsFacts,
     change_identity: str,
+    *, settle_full_subsidy: bool = False,
 ) -> ClientFinanceTermsCandidate:
     _validate_identity(change_identity, "change identity")
     stage_plans = _build_stage_plans(facts)
@@ -395,8 +401,29 @@ def build_client_finance_terms_candidate(
         for stage_plan in stage_plans
     )
     candidate = _candidate(facts, stage_plans, actions)
-    if _full_subsidy(facts) and (facts.existing_subsidy_return_count or any(
-            item.formal_history_exists and item.contracted_amount.amount > 0 for item in facts.existing_obligations)):
+    if not _full_subsidy(facts):
+        return candidate
+    cash = facts.full_subsidy_client_cash
+    if (
+        settle_full_subsidy and cash is not None and cash.can_settle
+        and not facts.existing_subsidy_return_count
+        and all(item.manual_amount is None for item in facts.existing_obligations)
+        and any(item.net_receipt_amount and item.net_receipt_amount.amount > 0 for item in facts.existing_obligations)
+    ):
+        return replace(
+            candidate,
+            full_subsidy_cash_settlement=cash.settlement,
+            fingerprint=fingerprint_payload({
+                'terms': candidate.fingerprint.value,
+                'unpaid_receivable_ntd': cash.unpaid_receivable_ntd,
+                'net_received_ntd': cash.net_received_ntd,
+                'open_general_refund_ntd': cash.open_general_refund_ntd,
+                'net_general_refunded_ntd': cash.net_general_refunded_ntd,
+            }),
+        )
+    if facts.existing_subsidy_return_count or any(
+        item.formal_history_exists and item.contracted_amount.amount > 0 for item in facts.existing_obligations
+    ):
         return replace(candidate, blockers=('full_subsidy_existing_financial_history_conflict',))
     return candidate
 
@@ -498,12 +525,13 @@ def build_client_finance_terms_impact(
     order_terms: OrderTerms,
     scheduling: SchedulingGenerationCandidate,
     change_identity: str,
+    *, settle_full_subsidy: bool = False,
 ) -> ClientFinanceTermsCandidate:
     source_facts = replace(source_facts, payment_terms=_payment_terms_for_order(
         source_facts.payment_terms, order_terms, source_facts.effective_start_date,
     ))
     facts = _materialize_terms_facts(source_facts, order_terms, scheduling)
-    return build_client_finance_terms_candidate(facts, change_identity)
+    return build_client_finance_terms_candidate(facts, change_identity, settle_full_subsidy=settle_full_subsidy)
 
 
 def payment_terms_inputs_changed(before: OrderTerms, after: OrderTerms) -> bool:
@@ -687,8 +715,7 @@ def _settle_cancellation(candidate, source, change_identity, net_cash_received, 
     settlement_obligation = None
     unidentified_difference = has_unidentified_cancellation_cash_difference(source, prior_balance)
     review_required = confirmed_zero_service and unidentified_difference
-    pending_balance = prior_balance is not None and not prior_balance.remaining_amount.is_zero
-    if pending_balance and not review_required:
+    if prior_balance is not None and not prior_balance.remaining_amount.is_zero and not review_required:
         direction_matches = (
             (net_due < 0 and prior_balance.payment_stage is PaymentStage.REFUND)
             or (net_due > 0 and prior_balance.payment_stage is PaymentStage.ADJUSTMENT)
@@ -866,6 +893,7 @@ def _terms_facts_from_service_dates(source_facts, order_terms, service_dates):
         source_facts.identity_status,
         source_facts.pricing,
         source_facts.existing_subsidy_return_count,
+        full_subsidy_client_cash=source_facts.full_subsidy_client_cash,
     )
 
 

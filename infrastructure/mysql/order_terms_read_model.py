@@ -213,6 +213,7 @@ def _materialize_contract_client_finance_facts(
         identity_status=source.identity_status,
         pricing=source.pricing,
         existing_subsidy_return_count=source.existing_subsidy_return_count,
+        full_subsidy_client_cash=source.full_subsidy_client_cash,
     )
 
 
@@ -562,7 +563,8 @@ def _assemble_facts(
     floor_fee_correction: bool = False,
 ) -> TermsWorkflowFacts:
     current_order = _order_facts(order_row) if proposed_terms is not None else None
-    if (current_order is not None and (current_order.service_data_locked or current_order.historical_service_completed)
+    if (proposed_terms is not None and current_order is not None
+            and (current_order.service_data_locked or current_order.historical_service_completed)
             and is_unique_cooking_requirement_correction(current_order.terms, proposed_terms)
             and (not current_order.historical_terms_correction_available
                 or current_order.terms.requires_cooking != proposed_terms.requires_cooking)):
@@ -974,6 +976,13 @@ def _load_client_finance(cursor, order_row, lock, *, historical_registry=False):
     from infrastructure.mysql.pricing_configuration_repository import load_case_pricing
     pricing = load_case_pricing(cursor, order_row, lock=lock)
     source = _with_client_pricing(source, pricing)
+    if source.identity_status in {'補助市民', '原住民'} and any(
+        item.formal_history_exists for item in source.existing_obligations
+    ):
+        from infrastructure.mysql.full_subsidy_client_cash import load_full_subsidy_client_cash
+
+        cash = load_full_subsidy_client_cash(cursor, (source.case_no,)).get(source.case_no)
+        source = replace(source, full_subsidy_client_cash=cash)
     return replace(source, effective_start_date=order_row.get('actual_start_date'),
                    double_pay_dates=_enabled_holiday_dates(cursor, order_row, lock))
 

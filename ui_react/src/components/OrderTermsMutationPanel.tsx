@@ -1,3 +1,4 @@
+import { FullSubsidyCashSettlementPreview } from './FullSubsidyCashSettlementPreview';
 import { useUnsavedDraft } from './UnsavedChanges';
 import { useStaffIdentityLabels } from './StaffIdentityProvider';
 import { OrderCaregiverScheduleCalendars } from './OrderCaregiverScheduleCalendars';
@@ -869,6 +870,10 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
           )}
           <p>時段：{preview.before.service_time.start_time}～{preview.before.service_time.end_time} → {preview.after.service_time.start_time}～{preview.after.service_time.end_time}</p>
           {preview.accounting_freeze_reminder && <p role="status">{preview.accounting_freeze_reminder}</p>}
+          {preview.client_finance_impact?.full_subsidy_cash_settlement && <>
+            <FullSubsidyCashSettlementPreview settlement={preview.client_finance_impact.full_subsidy_cash_settlement} />
+            <p>一般退款在服務完工後入帳。</p>
+          </>}
           {startedServiceUnlocked && <div>
             <p>全案約定時數：{preview.before.service_days * preview.before.service_hours_per_day} → {preview.after.service_days * preview.after.service_hours_per_day} 小時</p>
             <p>確認後，新條件將套用到已服務及後續日期的有效資料。請核對既有排班、統計及帳務影響。</p>

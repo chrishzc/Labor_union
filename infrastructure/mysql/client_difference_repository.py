@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime
 from hashlib import sha256
 import json
+from typing import Protocol
 from zoneinfo import ZoneInfo
 
 from pymysql.cursors import DictCursor
@@ -169,6 +170,7 @@ def persist_historical_source_amounts(connection, plan, actor, reason, key):
             raise ClientDifferenceConflict('client_difference_stale')
         version = plan.client_version + 1
         formal_end = _completed_service_end(cursor, plan.case_no)
+        full_subsidy_settlement = getattr(plan, 'full_subsidy_cash_settlement', None) is not None
         before_effective, frozen_identities = (
             _stage_snapshot(cursor, plan.case_no) if formal_end is not None else ({}, set())
         )
@@ -195,7 +197,7 @@ def persist_historical_source_amounts(connection, plan, actor, reason, key):
                 _set_client_amount(
                     cursor, plan.case_no, item.identity, item.effective, item.before_effective,
                     child, actor, reason, version, cash_refund_only=is_stage,
-                    defer_case_refund=formal_end is not None and is_stage,
+                    defer_case_refund=(formal_end is not None or full_subsidy_settlement) and is_stage,
                 )
             _amount_event(cursor, item.identity, 'source_update', item.before_effective, item.effective, item.computed, child, sha256(child.encode()).hexdigest(), actor, reason)
             cursor.execute('INSERT INTO client_finance_amount_controls(obligation_identity,case_no,amount_mode,computed_ntd,effective_ntd) '
@@ -205,7 +207,8 @@ def persist_historical_source_amounts(connection, plan, actor, reason, key):
             reconcile_completed_case_refund(
                 cursor, plan.case_no, before_effective=before_effective,
                 frozen_identities=frozen_identities, key=key, actor=actor, reason=reason,
-                version=version, formal_end_date=formal_end, require_amount_change=True,
+                version=version, formal_end_date=formal_end, require_amount_change=not full_subsidy_settlement,
+                force_zero_client_payable=full_subsidy_settlement,
             )
         cursor.execute('UPDATE client_finance_accounts SET aggregate_version=%s WHERE case_no=%s', (version,plan.case_no))
         cursor.execute("INSERT INTO client_finance_outbox(case_no,intent_type,intent_key,payload_snapshot) VALUES(%s,'projection_refresh',%s,%s)",
@@ -379,10 +382,15 @@ def _unallocated_completed_receipt_cash(cursor: DictCursor, case_no: str) -> int
         f"WHERE late.case_no=%s AND {_COMPLETED_TERMINAL_RECEIPT}",
         (case_no,),
     )
-    return int(cursor.fetchone()['amount'])
+    row = cursor.fetchone()
+    assert row is not None
+    return int(row['amount'])
 
 
-def reconcile_completed_case_refund(cursor, case_no, *, before_effective, frozen_identities, key, actor, reason, version, formal_end_date, require_amount_change=False):
+def reconcile_completed_case_refund(
+    cursor, case_no, *, before_effective, frozen_identities, key, actor, reason, version,
+    formal_end_date, require_amount_change=False, force_zero_client_payable: bool = False,
+):
     """Once-per-case general refund reconciliation for completed cases.
 
     Runs after every stage amount of the formal correction is written, in
@@ -458,24 +466,61 @@ def reconcile_completed_case_refund(cursor, case_no, *, before_effective, frozen
     pending_rows = cursor.fetchall()
     current_pending = sum(int(item['amount_due_ntd']) for item in pending_rows)
     unallocated_cash = _unallocated_completed_receipt_cash(cursor, case_no)
-    refund_balance = _completed_refund_balance(cursor, case_no, after_stages, merged_after, unallocated_cash)
+    cash_received = sum(stage[1] for stage in after_stages) + unallocated_cash
+    zero_client_payable = force_zero_client_payable and sum(stage[0] for stage in after_stages) == 0
+    if force_zero_client_payable and not zero_client_payable:
+        return False
+    refund_balance = (-cash_received if zero_client_payable else
+        _completed_refund_balance(cursor, case_no, after_stages, merged_after, unallocated_cash))
     # Manual close_refund intentionally leaves the nominal event untouched
     # and writes no cash or noncash disposition, so the waived principal is
     # the gap nominal - due - cash - noncash. Settlement, reversal, noncash
     # dispositions, and reconciler reductions all preserve that gap: a pure
     # correction that cancels a row lowers nominal with due (gap 0), while
     # a waived row cancelled by a later reduction keeps its gap.
-    cursor.execute('SELECT o.obligation_identity,o.amount_due_ntd,e.after_amount_ntd nominal '
+    from infrastructure.mysql.full_subsidy_client_cash import (
+        REFUND_WAIVED_PRINCIPAL_SQL,
+    )
+
+    cursor.execute(f'SELECT {REFUND_WAIVED_PRINCIPAL_SQL} AS waived_ntd '
         'FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id '
         f"WHERE o.case_no=%s AND o.obligation_type='refund' AND {refund_scope} "
         "AND o.status IN ('open','settled','cancelled') "
         f"{overage_exclusion} ORDER BY o.obligation_identity FOR UPDATE", (case_no, *stage_ids))
-    waived = sum(max(0, int(row['nominal']) - int(row['amount_due_ntd'])
-                     - _cash(cursor, row['obligation_identity'])
-                     - _noncash(cursor, row['obligation_identity']))
-                 for row in cursor.fetchall())
+    waived = sum(int(row['waived_ntd']) for row in cursor.fetchall())
     desired_pending = current_pending if refund_balance is None else max(0, -refund_balance - refunded - waived)
     reconciled = False
+    if desired_pending > current_pending and zero_client_payable:
+        candidate = pending_rows[0] if len(pending_rows) == 1 else None
+        if not pending_rows:
+            cursor.execute(
+                'SELECT o.*,e.after_amount_ntd nominal FROM client_obligations o '
+                'JOIN client_obligation_events e ON e.id=o.current_event_id '
+                f"WHERE o.case_no=%s AND o.obligation_type='refund' AND {refund_scope} "
+                "AND o.obligation_identity LIKE 'client-correction:%%' AND o.status='cancelled' "
+                "AND e.after_amount_ntd=0 AND NOT EXISTS (SELECT 1 FROM client_ledger_obligation_allocations a "
+                "WHERE a.obligation_identity=o.obligation_identity) "
+                f"{overage_exclusion} ORDER BY o.obligation_identity FOR UPDATE",
+                (case_no, *stage_ids),
+            )
+            reusable = cursor.fetchall()
+            if len(reusable) == 1:
+                candidate = reusable[0]
+        if candidate is not None:
+            added = desired_pending - current_pending
+            nominal = int(candidate['nominal'])
+            event = _obligation_event(
+                cursor, candidate, candidate['obligation_identity'], 'refund', 'payable_to_client',
+                nominal, nominal + added, key + ':merged', actor, reason, version,
+                candidate['source_obligation_identity'],
+            )
+            cursor.execute(
+                "UPDATE client_obligations SET amount_due_ntd=%s,status='open',current_event_id=%s,projection_version=%s "
+                "WHERE obligation_identity=%s",
+                (desired_pending, event, version, candidate['obligation_identity']),
+            )
+            current_pending = desired_pending
+            reconciled = True
     if desired_pending > current_pending:
         reconciled = True
         amount = desired_pending - current_pending
@@ -586,8 +631,13 @@ class CompletedRefundPayable:
     uses_split_self_pay: bool = False
 
 
+class _ConnectionCursor(Protocol):
+    @property
+    def connection(self) -> object: ...
+
+
 def query_completed_refund_payable(
-    cursor: DictCursor, case_no: str, billed_ntd: int, *, lock: bool = False,
+    cursor: _ConnectionCursor, case_no: str, billed_ntd: int, *, lock: bool = False,
 ) -> CompletedRefundPayable | None:
     """Use the same formal scheme for late receipts and completed-case adjustments."""
     from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
@@ -616,7 +666,7 @@ def query_completed_refund_payable(
 
 
 def _completed_refund_balance(
-    cursor: DictCursor, case_no: str, stages: list[tuple[int, int, int]],
+    cursor: _ConnectionCursor, case_no: str, stages: list[tuple[int, int, int]],
     stage_balance: int, unallocated_cash: int,
 ) -> int | None:
     cash = sum(stage[1] for stage in stages) + unallocated_cash
@@ -630,7 +680,9 @@ def _completed_refund_balance(
     return merged_same_purpose_balance(((payable.amount_ntd, cash, 0),))
 
 
-def reconcile_refund_at_service_completion(cursor, case_no, *, key, actor, reason):
+def reconcile_refund_at_service_completion(
+    cursor, case_no, *, key, actor, reason, force_zero_client_payable: bool = False,
+):
     """Reconcile the general refund when the completion owner persists.
 
     The caller holds the case lock and runs within the existing transaction,
@@ -651,7 +703,7 @@ def reconcile_refund_at_service_completion(cursor, case_no, *, key, actor, reaso
     reconciled = reconcile_completed_case_refund(
         cursor, case_no, before_effective=before_effective,
         frozen_identities=frozen_identities, key=key, actor=actor, reason=reason,
-        version=version, formal_end_date=formal_end,
+        version=version, formal_end_date=formal_end, force_zero_client_payable=force_zero_client_payable,
     )
     if not reconciled:
         return False

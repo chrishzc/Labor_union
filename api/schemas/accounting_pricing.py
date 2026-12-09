@@ -128,6 +128,13 @@ class HistoricalAmountUpdateView(PricingModel):
     mode: Literal['automatic', 'manual']
 
 
+class FullSubsidyCashSettlementView(PricingModel):
+    before_unpaid_receivable_ntd: int
+    after_unpaid_receivable_ntd: int
+    before_open_general_refund_ntd: int
+    after_open_general_refund_ntd: int
+
+
 class HistoricalRepricingPlanView(PricingModel):
     client_updates: list[HistoricalAmountUpdateView]
     staff_updates: list[HistoricalAmountUpdateView]
@@ -136,6 +143,7 @@ class HistoricalRepricingPlanView(PricingModel):
     client_exempt: bool
     client_delta: int | None
     subsidy_delta: int | None
+    full_subsidy_cash_settlement: FullSubsidyCashSettlementView | None = None
 
 
 class CasePricingPreviewView(PricingModel):
@@ -145,6 +153,7 @@ class CasePricingPreviewView(PricingModel):
     after: PricingImpactView
     preview_fingerprint: str
     historical_plan: HistoricalRepricingPlanView | None = None
+    full_subsidy_cash_settlement: FullSubsidyCashSettlementView | None = None
 
 
 class PricingReceiptView(PricingModel):

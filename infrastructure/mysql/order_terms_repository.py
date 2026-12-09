@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import json
-from typing import Any
+from typing import Any, cast
 
 from pymysql.err import IntegrityError
 
@@ -45,7 +45,7 @@ from .order_terms_read_model import (
 from .order_lifecycle_impact_writer import persist_order_lifecycle_impact
 from .scheduling_replacement_writer import persist_scheduling_replacement
 from .scheduling_occupancy_facts import _waiting_lock_rows, load_occupancy_snapshot
-from .payroll_terms_writer import persist_payroll_terms_impact
+from .payroll_terms_writer import persist_actual_start_rate_snapshot_carry, persist_payroll_terms_impact
 
 
 class MySqlOrderTermsRepository:
@@ -139,7 +139,7 @@ class MySqlOrderTermsRepository:
         with self._connection.cursor() as cursor:
             if _insert_command_claim(cursor, request, command_fingerprint):
                 return CommandClaimState.CREATED
-            claim_row = _lock_command_claim(cursor, request.idempotency_key)
+            claim_row = _lock_command_claim(cursor, cast(IdempotencyKey, request.idempotency_key))
         return _claim_state(request, command_fingerprint, claim_row)
 
     def find_receipt(
@@ -175,7 +175,10 @@ class MySqlOrderTermsRepository:
         command: SchedulingReplacementCommand,
     ) -> SchedulingReplacementResult:
         with self._connection.cursor() as cursor:
-            return persist_scheduling_replacement(cursor, command)
+            result = persist_scheduling_replacement(cursor, command)
+            if command.carry_existing_payroll_rates:
+                persist_actual_start_rate_snapshot_carry(cursor, command, result)
+            return result
 
     def update_order_terms(
         self,
@@ -203,7 +206,7 @@ class MySqlOrderTermsRepository:
             candidate,
             actor=request.actor.actor_id,
             reason=request.reason,
-            idempotency_key=request.idempotency_key.value,
+            idempotency_key=cast(IdempotencyKey, request.idempotency_key).value,
             command_fingerprint=command_fingerprint.value,
         )
         MySqlMatchingScheduleConfirmationRepository(
@@ -626,8 +629,10 @@ _RECEIPT_PAYLOAD_KEYS = {
 }
 
 
-def _required_service_hours(payload):
+def _required_service_hours(payload: Mapping[str, object]) -> int | float:
     value = payload.get("official_service_hours")
-    if type(value) not in (int, float) or value < 0 or (isinstance(value, float) and not (value * 2).is_integer()):
+    if type(value) is not int and type(value) is not float:
+        raise ValueError("order_terms_receipt_integrity_violation")
+    if value < 0 or (isinstance(value, float) and not (value * 2).is_integer()):
         raise ValueError("order_terms_receipt_integrity_violation")
     return value

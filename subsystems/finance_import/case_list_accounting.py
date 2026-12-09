@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from domains.client_finance.subsidy_coverage import is_full_subsidy_case
+from domains.client_finance.subsidy_coverage import FullSubsidyClientCash, is_full_subsidy_case
 from domains.finance_import.statement_archive import (
     CaseArrangement, CaseSubsidyPlan, CollectionProgress, CollectionStageSource,
     ReconciledSubsidyEvidence, case_accounting_scheme, current_collection_progress,
@@ -31,6 +31,7 @@ class CaseCollectionAccounting:
     pending_reasons: tuple[str, ...]
     collection_progress: CollectionProgress
     ongoing_completed: bool
+    full_subsidy_client_cash: FullSubsidyClientCash | None = None
 
 
 def resolve_case_collection(
@@ -97,24 +98,43 @@ def resolve_case_collection(
         if eligibility is not False or reason != "historical_client_cash_requires_review"
     ]
     funding_conflict = False
+    cash = None
     service_difference = None
     if full_subsidy and gross_total is not None and subsidy is not None:
         service_difference = max(0, gross_total - (customer_amount or 0) - subsidy)
     if full_subsidy and funding is not None:
-        funding_conflict = (any(reason.endswith('requires_review') or reason == 'historical_client_payment_evidence_stale'
-                                for reason in pending_reasons) or funding.has_subsidy_return
-            or evidence.ambiguous or bool(evidence.receipts or evidence.customer_refunds)
-            or any(item.expected_ntd or item.actual_ntd or item.noncash_ntd or item.payment_evidence for item in client_items)
-            or has_client_cash
+        receivables = tuple(item for item in client_items if item.direction == 'receivable')
+        general_refunds = tuple(item for item in client_items
+                                if item.direction == 'payable' and item.obligation_type == 'refund')
+        cash = terms.full_subsidy_client_cash or FullSubsidyClientCash(
+            unpaid_receivable_ntd=sum(item.remaining_ntd for item in receivables),
+            net_received_ntd=evidence.customer_received or sum(item.actual_ntd for item in receivables),
+            open_general_refund_ntd=sum(item.remaining_ntd for item in general_refunds),
+            net_general_refunded_ntd=sum(item.actual_ntd for item in general_refunds),
+            has_subsidy_return_conflict=funding.has_subsidy_return or bool(evidence.customer_refunds)
+                or any(item.obligation_type == 'subsidy_return' for item in client_items),
+            unsupported_history=has_client_cash and not evidence.receipts and not general_refunds,
+        )
+        unproven_original_amount = any(
+            item.noncash_ntd or item.subsidy_covered_ntd or item.payment_evidence
+            or (item.expected_ntd and (not cash.reconciled or item.expected_ntd != item.actual_ntd))
+            for item in receivables
+        )
+        cash_conflict = not cash.reconciled or funding.has_subsidy_return or bool(evidence.customer_refunds)
+        funding_conflict = (
+            any(reason.endswith('requires_review') or reason == 'historical_client_payment_evidence_stale'
+                for reason in pending_reasons)
+            or evidence.ambiguous or cash_conflict or unproven_original_amount
             or (staff_total is not None and staff_total != funding.total_ntd and not holiday_funding_difference)
-            or (subsidy is not None and subsidy != funding.total_ntd))
-        if any(item.expected_ntd or item.actual_ntd or item.noncash_ntd or item.payment_evidence for item in client_items):
+            or (subsidy is not None and subsidy != funding.total_ntd)
+        )
+        if unproven_original_amount:
             pending_reasons.append('historical_original_client_amount_requires_review' if terms.historical_stages else 'original_client_amount_requires_review')
         if evidence.ambiguous:
             pending_reasons.append('subsidy_evidence_ambiguous')
         if evidence.customer_refunds:
             pending_reasons.append('subsidy_payout_conflict')
-        if has_client_cash:
+        if cash_conflict:
             pending_reasons.append('historical_client_cash_requires_review' if terms.historical_stages else 'client_cash_requires_review')
         if subsidy is not None and subsidy != funding.total_ntd:
             pending_reasons.append('subsidy_amount_conflict')
@@ -124,7 +144,7 @@ def resolve_case_collection(
             if not terms.historical_stages and not holiday_funding_difference:
                 staff_total = funding.total_ntd
             customer_amount, subsidy, fully_received = 0, funding.total_ntd, True
-            customer_paid = 0
+            customer_paid = cash.net_received_ntd
     full_subsidy = full_subsidy and not pending_reasons
     direct = bool(arrangement and arrangement.direct_confirmed)
     scheme_total = gross_total
@@ -134,7 +154,7 @@ def resolve_case_collection(
     full_direct_ready = (
         full_subsidy and scheme_total is not None and subsidy is not None
         and 0 < subsidy <= scheme_total
-        and not evidence.ambiguous and not evidence.receipts
+        and not evidence.ambiguous and cash is not None and cash.reconciled
         and not evidence.government_received and not evidence.staff_payouts and not evidence.customer_refunds
     )
     direct_ready = full_direct_ready if eligibility is True else (
@@ -184,6 +204,7 @@ def resolve_case_collection(
         (fully_received is True or (scheme == "split" and coverage_settles_collection)) and (
             (direct and scheme == "direct") or (saved_scheme is not None and scheme == saved_scheme)
         ),
+        cash,
     )
 
 
