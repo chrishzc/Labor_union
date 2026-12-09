@@ -242,7 +242,7 @@ def test_taishin_raw_memo_owner_preview_apply_and_replay_without_accounts(monkey
             super().__init__(object());self.receipts={};self.events=[];self.links=[];self.version=4;self.commits=0;self.outbox=[]
         def load(self,selection,*,for_update):
             return self._assemble_facts(Cursor(),selection,7,self.version,(bank,),selected,for_update)
-        def _prepare_subsidy_split(self,cursor,bank_rows,obligation_rows,obligations,lock):
+        def _prepare_subsidy_split(self,cursor,bank_rows,obligation_rows,obligations,lock,*,combined=False):
             # This owner identity/fee test supplies an already qualified scheme;
             # the real scheme/money preflight is exercised by the MySQL tests.
             from domains.payroll.installments import PayrollInstallment

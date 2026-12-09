@@ -447,6 +447,7 @@ def _staff_payout_request(payload: dict[str, Any]):
             None if selection.get("difference_mode") is None else StaffPayoutDifferenceMode(selection["difference_mode"]),
             confirm_subsidy_split=selection.get('confirm_subsidy_split', False),
             confirm_subsidy_scheme=selection.get('confirm_subsidy_scheme'),
+            confirm_taishin_combined=selection.get('confirm_taishin_combined', False),
         ),
         ExpectedVersion(payload["expected_staff_payables_version"]),
         ExpectedVersion(payload["expected_bank_facts_version"]),

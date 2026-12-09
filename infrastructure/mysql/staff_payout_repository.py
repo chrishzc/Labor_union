@@ -6,7 +6,7 @@ Description: 讀取 MySQL Staff Payables 根事實並原子保存 payout、recov
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -47,6 +47,7 @@ from subsystems.staff_payables.payout_reconciliation import (
     StaffPayoutRepositoryUnavailable,
     StaffPayoutSelection,
     StaffSubsidyConfirmation,
+    StaffSubsidySplit,
     StoredStaffPayoutReceipt,
 )
 
@@ -125,10 +126,17 @@ class MySqlStaffPayoutRepository:
                     (int(request.selection.bank_fact_identities[0]),))
                 bank = cursor.fetchone()
             if bank and bank['format_id'] == 'sinopac':
-                # The separate explicit human confirmation on the SinoPac form.
                 MySqlAccountingWorkspaceState(self._connection).append_subsidy_plan(
                     split.case_no, split.plan_version + 1, 'split', request.actor.actor_id,
                     request.idempotency_key.value)
+            elif bank and bank['format_id'] == 'taishin' and split.confirm_plan:
+                # Combined selection is an operator confirmation, not inference on import.
+                operation_key = 'taishin-combined:' + hashlib.sha256(
+                    f'{request.idempotency_key.value}:{split.case_no}'.encode(),
+                ).hexdigest()
+                MySqlAccountingWorkspaceState(self._connection).append_subsidy_plan(
+                    split.case_no, split.plan_version + 1, 'split', request.actor.actor_id, operation_key,
+                )
 
     def save_subsidy_confirmation(self, confirmation: StaffSubsidyConfirmation) -> None:
         from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
@@ -379,25 +387,23 @@ class MySqlStaffPayoutRepository:
         staff_id = _intended_staff_id(obligation_rows)
         bank_ids = selection.bank_fact_identities if selection.event_type is StaffPayoutEventType.PAYOUT else ()
         taishin = False
-        if len(bank_ids) == 1 and len(obligation_rows) == 1:
+        if len(bank_ids) == 1:
             cursor.execute('SELECT format_id FROM finance_import_rows WHERE id=%s', (int(bank_ids[0]),))
             source = cursor.fetchone()
             taishin = bool(source and source['format_id'] == 'taishin')
         explicit_scheme = getattr(selection, 'confirm_subsidy_scheme', None)
-        if (getattr(selection, 'confirm_subsidy_split', False) or explicit_scheme or taishin) and for_update:
-            cases = {row['case_no'] for row in obligation_rows}
-            if len(cases) != 1 or len(obligation_rows) != 1:
-                raise ValueError('staff_payout_subsidy_scheme_selection_invalid' if explicit_scheme
-                                 else 'staff_subsidy_split_selection_invalid')
-            case_no = next(iter(cases))
-            cursor.execute('SELECT case_no FROM orders WHERE case_no=%s FOR UPDATE', (case_no,))
-            cursor.fetchall()
-            cursor.execute('SELECT case_no FROM client_finance_accounts WHERE case_no=%s FOR UPDATE', (case_no,))
-            cursor.fetchall()
-            cursor.execute('SELECT case_no FROM payroll_case_accounts WHERE case_no=%s FOR UPDATE', (case_no,))
-            cursor.fetchall()
-            cursor.execute('SELECT case_no FROM government_subsidy_amount_controls WHERE case_no=%s FOR UPDATE', (case_no,))
-            cursor.fetchall()
+        confirms_scheme = selection.confirm_subsidy_split or explicit_scheme is not None
+        if confirms_scheme and len(obligation_rows) != 1:
+            raise ValueError('staff_payout_subsidy_scheme_selection_invalid' if explicit_scheme
+                             else 'staff_subsidy_split_selection_invalid')
+        if taishin and len({row.get('staff_id', staff_id) for row in obligation_rows}) > 1:
+            raise ValueError('cross_staff_allocation_forbidden')
+        if for_update and (confirms_scheme or taishin):
+            for case_no in sorted({row['case_no'] for row in obligation_rows}):
+                for table in ('orders', 'client_finance_accounts', 'payroll_case_accounts',
+                              'government_subsidy_amount_controls'):
+                    cursor.execute(f'SELECT case_no FROM {table} WHERE case_no=%s FOR UPDATE', (case_no,))
+                    cursor.fetchall()
         taishin_reopen_cases = (
             _formal_taishin_reopen_cases(cursor, selection)
             if for_update and selection.event_type is not StaffPayoutEventType.PAYOUT
@@ -454,6 +460,19 @@ class MySqlStaffPayoutRepository:
         obligation_rows,
         lock,
     ):
+        is_taishin = selection.event_type is StaffPayoutEventType.PAYOUT and any(
+            row.get('format_id') == 'taishin' for row in bank_rows
+        )
+        if is_taishin and (len(bank_rows) != 1
+                           or (len(obligation_rows) > 1 and selection.difference_mode is not None)):
+            raise ValueError('staff_subsidy_split_selection_invalid')
+        if is_taishin and len({row.get('staff_id', staff_id) for row in obligation_rows}) > 1:
+            raise ValueError('cross_staff_allocation_forbidden')
+        taishin_combined = is_taishin and len({row['case_no'] for row in obligation_rows}) > 1
+        if selection.confirm_taishin_combined and not (
+            taishin_combined and bank_rows[0].get('direction') == 'outgoing'
+        ):
+            raise ValueError('staff_subsidy_split_selection_invalid')
         if selection.event_type is StaffPayoutEventType.PAYOUT:
             if any(row.get("root_obligation_open") == 0 for row in obligation_rows):
                 raise ValueError("staff_obligation_root_settled")
@@ -507,6 +526,9 @@ class MySqlStaffPayoutRepository:
                 row["case_no"]: row["subsidy_plan_scheme"] for row in obligation_rows
                 if "subsidy_plan_scheme" in row and row["subsidy_plan_scheme"] != "split"
             }
+            if is_taishin and bank_rows[0].get('manual_confirmed_staff_id') is None:
+                if any(scheme in ('advance', 'direct') for scheme in unchecked_schemes.values()):
+                    raise ValueError('staff_subsidy_split_plan_conflict')
             if unchecked_schemes:
                 from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
 
@@ -519,31 +541,20 @@ class MySqlStaffPayoutRepository:
                     if terms.full_subsidy_eligibility is True or (terms.funding and terms.funding.full_subsidy):
                         if scheme == "direct" or explicit_scheme == "direct":
                             raise ValueError("subsidy_direct_arrangement_active")
-                        if scheme is None and sinopac_full:
+                        if scheme is None and (sinopac_full or selection.confirm_taishin_combined):
                             continue
                         raise ValueError("full_subsidy_scheme_required")
-        subsidy_split = None
-        implicit_bank_split = (selection.event_type is StaffPayoutEventType.PAYOUT
-            and len(bank_rows) == 1 and bank_rows[0]['format_id'] == 'taishin' and len(obligation_rows) == 1
-            and bank_rows[0].get('manual_confirmed_staff_id') is None)
-        if implicit_bank_split and obligation_rows[0].get("has_installments"):
-            root = obligation_rows[0]
-            cursor.execute(
-                "SELECT 1 FROM order_lifecycle_state_events WHERE case_no=%s "
-                "AND trigger_event='official_service_attribution_funding_confirmed' "
-                "AND JSON_SEARCH(facts_snapshot,'one',%s,NULL,'$.approved_funding[*][0]') IS NOT NULL LIMIT 1",
-                (root["case_no"], root["obligation_identity"]),
-            )
-            implicit_bank_split = cursor.fetchone() is None
-        if getattr(selection, 'confirm_subsidy_split', False) or implicit_bank_split:
-            from dataclasses import replace
-            subsidy_split = self._prepare_subsidy_split(cursor, bank_rows, obligation_rows, obligations, lock)
-            remaining = subsidy_split.subsidy_remaining_ntd if bank_rows[0]['format_id'] == 'taishin' else subsidy_split.client_remaining_ntd
-            _verify_taishin_subsidy_month(self._connection, bank_rows, subsidy_split.case_no,
-                tuple(portion.due_date for portion in subsidy_split.installments if portion.funding_kind == 'subsidy'))
+        subsidy_splits: list[StaffSubsidySplit] = []
+        if selection.confirm_subsidy_split:
+            split = self._prepare_subsidy_split(cursor, bank_rows, obligation_rows, obligations, lock)
+            remaining = split.subsidy_remaining_ntd if is_taishin else split.client_remaining_ntd
             obligations = (replace(obligations[0], installment_limit=MoneyNTD(remaining)),)
-        if selection.event_type is StaffPayoutEventType.PAYOUT and bank_rows and subsidy_split is None:
-            from dataclasses import replace
+            subsidy_splits.append(split)
+        elif is_taishin and bank_rows[0].get('manual_confirmed_staff_id') is None:
+            obligations, subsidy_splits = self._taishin_subsidy_limits(
+                cursor, bank_rows, obligation_rows, obligations, lock, confirm_combined=selection.confirm_taishin_combined,
+            )
+        elif selection.event_type is StaffPayoutEventType.PAYOUT and bank_rows:
             sinopac_full = _sinopac_full_settlement_allowed(cursor, bank_rows, obligation_rows, obligations)
             sinopac_partial = (
                 selection.difference_mode is StaffPayoutDifferenceMode.UNDERPAYMENT
@@ -564,16 +575,8 @@ class MySqlStaffPayoutRepository:
                 if len(formats) != 1 or not formats <= (_SINOPAC_PAYOUT_FORMATS | {'taishin'}):
                     raise ValueError('staff_installment_funding_ambiguous')
                 funding = 'client' if formats <= _SINOPAC_PAYOUT_FORMATS else 'subsidy'
-                from domains.staff_payables.reconciliation import project_staff_payable
                 payable = next(item for item in obligations if item.obligation_identity == row['obligation_identity'])
-                portions = query_staff_funding_portions(cursor, row['obligation_identity'], lock=lock,
-                    settled_total=project_staff_payable(payable).net_paid.amount, amount_total=payable.amount_due.amount)
-                if any(p.remaining_ntd is None for p in portions):
-                    raise ValueError('staff_installment_funding_unconfirmed')
-                _verify_taishin_subsidy_month(self._connection, bank_rows, row['case_no'],
-                    tuple(p.due_date for p in portions if p.funding_kind == 'subsidy'
-                        and p.remaining_ntd is not None and p.remaining_ntd > 0))
-                limits[str(row['obligation_identity'])] = sum(p.remaining_ntd for p in portions if p.funding_kind == funding)
+                limits[payable.obligation_identity] = _remaining_funding_amount(cursor, payable, funding, lock)
             if limits:
                 obligations = tuple(replace(item, installment_limit=MoneyNTD(limits[item.obligation_identity]))
                     if item.obligation_identity in limits else item for item in obligations)
@@ -600,7 +603,7 @@ class MySqlStaffPayoutRepository:
             obligations,
             reopen_fact,
             _global_blockers(blockers),
-            subsidy_split,
+            tuple(subsidy_splits),
             subsidy_confirmation,
         )
 
@@ -633,7 +636,42 @@ class MySqlStaffPayoutRepository:
             preview.refund_plan if scheme == 'advance' else None, reason,
         )
 
-    def _prepare_subsidy_split(self, cursor, bank_rows, obligation_rows, obligations, lock):
+    def _taishin_subsidy_limits(self, cursor, bank_rows, obligation_rows, obligations, lock, *, confirm_combined):
+        limits: dict[str, int] = {}
+        splits: list[StaffSubsidySplit] = []
+        by_identity = {item.obligation_identity: item for item in obligations}
+        combined = len({row['case_no'] for row in obligation_rows}) > 1
+        for row in sorted(obligation_rows, key=lambda item: (item['case_no'], item['obligation_identity'])):
+            identity = row['obligation_identity']
+            payable = by_identity[identity]
+            if row.get('has_installments') and (
+                len(obligation_rows) > 1 or _has_approved_attribution_funding(cursor, row['case_no'], identity)
+            ):
+                _verify_no_customer_subsidy_refund(cursor, row['case_no'])
+                if combined:
+                    self._verify_subsidy_handoff(row['case_no'], bank_candidate=True)
+                remaining = _remaining_funding_amount(cursor, payable, 'subsidy', lock)
+            else:
+                if combined and not confirm_combined:
+                    raise ValueError('staff_installment_funding_unconfirmed')
+                split = self._prepare_subsidy_split(cursor, bank_rows, (row,), (payable,), lock, combined=confirm_combined)
+                splits.append(split)
+                remaining = split.subsidy_remaining_ntd
+            if remaining <= 0:
+                raise ValueError('staff_obligation_not_exactly_settled')
+            limits[identity] = remaining
+        return tuple(replace(item, installment_limit=MoneyNTD(limits[item.obligation_identity]))
+                     for item in obligations), splits
+
+    def _verify_subsidy_handoff(self, case_no: str, *, bank_candidate: bool) -> None:
+        from infrastructure.mysql.accounting_workspace_repository import query_subsidy_payable_handoff
+        handoff = query_subsidy_payable_handoff(
+            self._connection, case_no, proposed_scheme='split', bank_candidate=bank_candidate,
+        )
+        if handoff.staff_subsidy_reason:
+            raise ValueError(handoff.staff_subsidy_reason)
+
+    def _prepare_subsidy_split(self, cursor, bank_rows, obligation_rows, obligations, lock, *, combined=False):
         from domains.payroll.installments import confirmed_subsidy_installments, PayrollInstallment
         from domains.staff_payables.reconciliation import project_staff_payable
         from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace, MySqlAccountingWorkspaceState
@@ -653,10 +691,13 @@ class MySqlStaffPayoutRepository:
             raise ValueError('staff_subsidy_split_plan_conflict')
         case = build_accounting_workspace(self._connection).query(case_no)
         if bank_rows[0]['format_id'] == 'taishin':
-            from infrastructure.mysql.accounting_workspace_repository import query_subsidy_payable_handoff
-            handoff = query_subsidy_payable_handoff(self._connection, case_no, proposed_scheme='split', bank_candidate=True)
-            if handoff.staff_subsidy_reason:
-                raise ValueError(handoff.staff_subsidy_reason)
+            confirms_new_plan = combined and plan.selected_scheme is None
+            if confirms_new_plan:
+                from infrastructure.mysql.accounting_freeze import is_subsidy_plan_accounting_frozen
+
+                if is_subsidy_plan_accounting_frozen(cursor, case_no, lock=lock):
+                    raise ValueError('staff_installment_funding_unconfirmed')
+            self._verify_subsidy_handoff(case_no, bank_candidate=not confirms_new_plan)
         total, subsidy = case.staff_receivable_ntd, case.subsidy_ntd
         if subsidy is None:
             raise ValueError('staff_subsidy_split_amount_missing')
@@ -667,9 +708,7 @@ class MySqlStaffPayoutRepository:
             case.customer_paid_ntd is not None and case.customer_paid_ntd > total - subsidy
         ):
             raise ValueError('staff_subsidy_split_amount_conflict')
-        cursor.execute("SELECT 1 FROM client_obligations WHERE case_no=%s AND obligation_type='subsidy_return' AND status<>'cancelled' AND amount_due_ntd>0 LIMIT 1", (case_no,))
-        if cursor.fetchone():
-            raise ValueError('staff_subsidy_split_refund_conflict')
+        _verify_no_customer_subsidy_refund(cursor, case_no)
         existing = query_staff_funding_portions(cursor, root['obligation_identity'], lock=lock,
             settled_total=project_staff_payable(payable).net_paid.amount, amount_total=total)
         if existing:
@@ -692,7 +731,8 @@ class MySqlStaffPayoutRepository:
         if actual != project_staff_payable(payable).net_paid.amount:
             raise ValueError('staff_installment_funding_unconfirmed')
         return StaffSubsidySplit(case_no, root['obligation_identity'], plan.version, plan.selected_scheme == 'split',
-            total, subsidy, remaining.get('client', 0), remaining.get('subsidy', 0), not existing, installments)
+            total, subsidy, remaining.get('client', 0), remaining.get('subsidy', 0), not existing, installments,
+            confirm_plan=combined and not existing and plan.selected_scheme is None)
 
     def _outgoing_bank_facts(self, bank_rows, staff_id, blockers):
         facts = tuple(
@@ -1058,20 +1098,36 @@ def _verify_taishin_memo_recipients(
     return tuple(verified)
 
 
-def _verify_taishin_subsidy_month(
-    connection: Any, bank_rows: Sequence[Mapping[str, Any]], case_no: str, due_dates: Sequence[date | None],
-) -> None:
-    from domains.finance_import.transaction_classifier import _is_same_month
+def _has_approved_attribution_funding(cursor, case_no: str, obligation_identity: str) -> bool:
+    cursor.execute(
+        "SELECT 1 FROM order_lifecycle_state_events WHERE case_no=%s "
+        "AND trigger_event='official_service_attribution_funding_confirmed' "
+        "AND JSON_SEARCH(facts_snapshot,'one',%s,NULL,'$.approved_funding[*][0]') IS NOT NULL LIMIT 1",
+        (case_no, obligation_identity),
+    )
+    return cursor.fetchone() is not None
 
-    known_due_dates = tuple(due for due in due_dates if due is not None)
-    for row in bank_rows:
-        if row.get('format_id') != 'taishin' or row.get('manual_confirmed_staff_id') is not None:
-            continue
-        if not known_due_dates:
-            continue
-        if not all(_is_same_month(row.get('transaction_date'), due) for due in known_due_dates):
-            if row.get('taishin_memo_case_no') != case_no:
-                raise ValueError('outgoing_staff_payout_month_no_match')
+
+def _verify_no_customer_subsidy_refund(cursor, case_no: str) -> None:
+    cursor.execute(
+        "SELECT 1 FROM client_obligations WHERE case_no=%s "
+        "AND obligation_type='subsidy_return' AND status<>'cancelled' AND amount_due_ntd>0 LIMIT 1",
+        (case_no,),
+    )
+    if cursor.fetchone():
+        raise ValueError('staff_subsidy_split_refund_conflict')
+
+
+def _remaining_funding_amount(cursor, payable: StaffPayableFacts, funding: str, lock: bool) -> int:
+    from domains.staff_payables.reconciliation import project_staff_payable
+    portions = query_staff_funding_portions(
+        cursor, payable.obligation_identity, lock=lock,
+        settled_total=project_staff_payable(payable).net_paid.amount, amount_total=payable.amount_due.amount,
+    )
+    if any(portion.remaining_ntd is None for portion in portions):
+        raise ValueError('staff_installment_funding_unconfirmed')
+    return sum(portion.remaining_ntd for portion in portions
+               if portion.funding_kind == funding and portion.remaining_ntd is not None)
 
 
 def _payout_source_account(row):

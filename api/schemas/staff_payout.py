@@ -27,6 +27,7 @@ class PayoutPreviewBody(_StrictModel):
     obligation_identities: list[str] = Field(min_length=1)
     confirm_subsidy_split: StrictBool = False
     confirm_subsidy_scheme: Literal['advance', 'direct'] | None = None
+    confirm_taishin_combined: StrictBool = False
 
 
 class PayoutApplyBody(StaffPayoutApplyFields):
@@ -34,6 +35,7 @@ class PayoutApplyBody(StaffPayoutApplyFields):
     obligation_identities: list[str] = Field(min_length=1)
     confirm_subsidy_split: StrictBool = False
     confirm_subsidy_scheme: Literal['advance', 'direct'] | None = None
+    confirm_taishin_combined: StrictBool = False
 
 
 class PayoutDifferencePreviewBody(_StrictModel):
@@ -323,6 +325,11 @@ class StaffSubsidySplitPreviewView(_StrictModel):
     subsidy_due_date: date | None
 
 
+class StaffCombinedSubsidySplitPreviewView(StaffSubsidySplitPreviewView):
+    confirms_scheme_one: bool
+    establishes_installments: bool
+
+
 class StaffSubsidyRefundPreviewView(_StrictModel):
     amount_ntd: int
     due_date: date
@@ -344,6 +351,7 @@ class StaffPayoutPreviewView(_StrictModel):
     candidate: StaffPayoutCandidatePreviewView | StaffPayoutReopenCandidatePreviewView
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     subsidy_split: StaffSubsidySplitPreviewView | None = None
+    subsidy_splits: list[StaffCombinedSubsidySplitPreviewView] = Field(default_factory=list)
     subsidy_confirmation: StaffSubsidyConfirmationPreviewView | None = None
 
 

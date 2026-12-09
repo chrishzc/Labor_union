@@ -22,7 +22,12 @@ import { mapStaffPayoutRemediationError, StaffPayoutRemediationError } from './s
 export interface StaffPayoutRemediationOptions { signal?: AbortSignal; timeoutMs?: number; baseUrl?: string; }
 export interface StaffPayoutRemediationCommand { idempotencyKey: string; correlationId: string; signal?: AbortSignal; }
 export type StaffPayoutMode = 'underpayment' | 'overpayment' | 'subsidy_split' | 'subsidy_advance' | 'subsidy_direct';
-export interface StaffPayoutSelection { financeImportRowIds: number[]; obligationIdentities: string[]; differenceMode?: StaffPayoutMode; }
+export interface StaffPayoutSelection {
+  financeImportRowIds: number[];
+  obligationIdentities: string[];
+  differenceMode?: StaffPayoutMode;
+  confirmTaishinCombined?: true;
+}
 
 export function staffPayoutMode(value: string): StaffPayoutMode | undefined {
   switch (value) {
@@ -51,6 +56,7 @@ function payoutRequest(selection: StaffPayoutSelection) {
       ...(isDifference ? { mode } : {}),
       ...(mode === 'subsidy_split' ? { confirm_subsidy_split: true } : {}),
       ...(scheme ? { confirm_subsidy_scheme: scheme } : {}),
+      ...(selection.confirmTaishinCombined ? { confirm_taishin_combined: true } : {}),
     },
   };
 }
@@ -98,7 +104,12 @@ function decode<T extends z.ZodTypeAny>(schema: T, raw: unknown, label: string):
 }
 function normalizeSelection(selection: StaffPayoutSelection): StaffPayoutSelection {
   if (selection.differenceMode !== undefined && !staffPayoutMode(selection.differenceMode)) throw new StaffPayoutRemediationError('STAFF_PAYOUT_INPUT_INVALID', '核銷方式無效。');
-  return { financeImportRowIds: ids(selection.financeImportRowIds, 'finance_import_row_ids'), obligationIdentities: identities(selection.obligationIdentities, 'obligation_identities'), differenceMode: selection.differenceMode };
+  const financeImportRowIds = ids(selection.financeImportRowIds, 'finance_import_row_ids');
+  const obligationIdentities = identities(selection.obligationIdentities, 'obligation_identities');
+  if (selection.confirmTaishinCombined && (selection.differenceMode !== undefined || financeImportRowIds.length !== 1 || obligationIdentities.length < 2)) {
+    throw new StaffPayoutRemediationError('STAFF_PAYOUT_INPUT_INVALID', '台新合併核銷限單筆出款足額核銷多個案件的補助款。');
+  }
+  return { ...selection, financeImportRowIds, obligationIdentities };
 }
 function commandHeaders(command: StaffPayoutRemediationCommand): Record<string, string> {
   if (!command.idempotencyKey.trim() || !command.correlationId.trim()) throw new StaffPayoutRemediationError('STAFF_PAYOUT_COMMAND_INVALID', '命令識別不得為空白。');
