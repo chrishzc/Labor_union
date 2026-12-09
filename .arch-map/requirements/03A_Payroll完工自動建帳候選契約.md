@@ -3,7 +3,7 @@
 - 狀態：`candidate`（實作候選，非已上線行為；現行契約見 [03 Payroll Domain](03_Payroll_Domain.md)）
 - Owner：Payroll Domain
 
-本文件保存「完工自動建帳」的目標契約，作為候選／稽核依據。目標尚未由正式入口接管前，不寫成已上線行為；接管須以原正式入口的具名驗收證明後，再回 [03 §3.2.1](03_Payroll_Domain.md#payroll-lifecycle-readback) 修訂現行條文。
+本文件保存「完工自動建帳」的擴充目標，作為候選／稽核依據。一般自動完工補齊 Payroll 缺項依 [03 §3.2.1](03_Payroll_Domain.md#payroll-lifecycle-readback) 的現行契約，不以本候選文件推定舊案或其他入口的實際支援範圍。
 
 ## 目標契約
 

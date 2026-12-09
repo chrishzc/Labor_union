@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping
 from typing import Any
 
@@ -43,6 +44,9 @@ _PAYROLL_COMPLETION_BLOCKERS = {
     "payroll_rate_policy_not_found": "指派缺少可用的薪資費率快照，請核對指派費率。",
     "payroll_handover_settlement_required": "交班差額需先核對原應付與核銷。",
 }
+
+
+_logger = logging.getLogger(__name__)
 
 
 class MySqlOrderAutoCompletionRepository:
@@ -173,7 +177,9 @@ class MySqlOrderAutoCompletionRepository:
             synchronize_client_refund_at_completion,
             synchronize_terminal_subsidy_outcomes,
         )
-        from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
+        from infrastructure.mysql.payroll_rebuild_repository import (
+            MySqlPayrollRebuildRepository, fill_completed_payroll_gaps,
+        )
         from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
         with self._connection.cursor() as cursor:
             intervened = _is_accounting_intervened(cursor, request.case_no)
@@ -204,6 +210,14 @@ class MySqlOrderAutoCompletionRepository:
                 if due_date is not None:
                     cursor.execute("UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s AND staff_payment_due_date IS NULL",
                                    (due_date, request.case_no))
+            else:
+                result = fill_completed_payroll_gaps(
+                    self._connection, request.case_no, actor=request.actor,
+                    key=request.idempotency_key, correlation_id=request.correlation_id,
+                )
+                if result.reason is not None:
+                    _logger.info("Completion payroll outcome %s for %s: %s",
+                                 result.action, request.case_no, result.reason)
             synchronize_client_refund_at_completion(
                 cursor, request.case_no, key=request.idempotency_key.value,
                 actor=request.actor.actor_id, reason=request.reason, accounting_intervened=intervened,

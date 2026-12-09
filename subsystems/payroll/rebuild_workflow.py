@@ -146,6 +146,7 @@ class PayrollRebuildPersistence:
     command_fingerprint: PreviewFingerprint
     receipt: PayrollRebuildReceipt
     created_assignments_only: bool = False
+    synchronize_funding: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -311,6 +312,7 @@ class PayrollRebuildWorkflow:
         assignment_id: int | None,
         staff_id: int | None,
         record_durable_result: bool = False,
+        synchronize_funding: bool = True,
     ) -> CompletedPayrollBackfillResult:
         if facts.order_status is not OrderLifecycleStatus.COMPLETED:
             return CompletedPayrollBackfillResult("skipped", "payroll_backfill_order_not_completed")
@@ -348,6 +350,7 @@ class PayrollRebuildWorkflow:
             facts.case_no, _preview_result(facts, payroll, actions),
             actor=actor, key=key, correlation_id=correlation_id, created_assignments_only=True,
             backfill_result=result if record_durable_result else None,
+            synchronize_funding=synchronize_funding,
         )
         return result
 
@@ -384,6 +387,7 @@ class PayrollRebuildWorkflow:
         correlation_id: CorrelationId,
         created_assignments_only: bool = False,
         backfill_result: CompletedPayrollBackfillResult | None = None,
+        synchronize_funding: bool = True,
     ) -> None:
         request = PayrollRebuildRequest(case_no, ExpectedVersion(preview.payroll_version), preview.fingerprint,
             key, actor, _SOURCE_SYNC_REASON, correlation_id)
@@ -392,7 +396,7 @@ class PayrollRebuildWorkflow:
         if replay is None:
             self._persist(
                 request, preview, command, replace(_receipt(request, preview), backfill_result=backfill_result),
-                created_assignments_only=created_assignments_only,
+                created_assignments_only=created_assignments_only, synchronize_funding=synchronize_funding,
             )
 
     def _find_replay(self, request, command_fingerprint):
@@ -417,11 +421,12 @@ class PayrollRebuildWorkflow:
             raise _error(request, ErrorCategory.CONFLICT, "payroll_candidate_stale", "Payroll root facts changed after Preview.", current_version=facts.payroll_version)
         return preview
 
-    def _persist(self, request, preview, command_fingerprint, receipt, *, created_assignments_only=False) -> None:
+    def _persist(self, request, preview, command_fingerprint, receipt, *,
+                 created_assignments_only=False, synchronize_funding=True) -> None:
         if created_assignments_only and any(action.action is not StaffObligationActionKind.CREATE for action in preview.actions):
             raise ValueError("payroll_backfill_may_only_create")
         self._repository.persist_rebuild(PayrollRebuildPersistence(
-            request, preview, command_fingerprint, receipt, created_assignments_only,
+            request, preview, command_fingerprint, receipt, created_assignments_only, synchronize_funding,
         ))
 
 
