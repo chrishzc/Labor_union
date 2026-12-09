@@ -84,6 +84,7 @@ jobs:
           tests/domains/orders/subsystems/orders/modules/historical-completion/test_historical_completion_writer.py
           tests/domains/orders/subsystems/orders/integration/test_order_cancellation_cross_domain_chain.py
           tests/domains/payroll/subsystems/payroll/integration/test_payroll_rebuild_workflow.py
+          tests/domains/payroll/subsystems/payroll/integration/test_unpaid_installment_repricing.py
           tests/domains/payroll/subsystems/payroll/integration/test_completed_payroll_backfill_jobs.py
           tests/test_private_runtime_operations.py
           tests/domains/client-finance/subsystems/client-finance/modules/pricing-configuration/test_pricing_policy.py
@@ -261,6 +262,18 @@ jobs:
           tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_open_stage_reduction_preserves_other_stage_adjustment
           tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_floor_fee_updates_untouched_payroll
           tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_closed_fee_formal_preview_does_not_require_daily_schedule
+          tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_direct_arrangement_preserves_money_and_original_bank_candidate
+          tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_day_count_freezes_settled_and_manual_obligations_and_flags_mismatch
+      - name: Verify unpaid split conservation across historical and formal owners
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        env:
+          ACCOUNTING_SYNC_MYSQL: "1"
+        run: >-
+          python -m pytest -vv
+          tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_floor_fee_syncs_confirmed_unpaid_split
+          tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_floor_fee_below_existing_subsidy_is_blocked_without_writes
+          tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py::test_historical_floor_fee_preserves_paid_staff_with_or_without_split
+          tests/domains/orders/subsystems/orders/integration/test_accounting_change_reconciliation_mysql.py::test_unpaid_confirmed_split_survives_formal_terms_and_completion
       - name: Verify late Sinopac receipts through real bank review
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         env:

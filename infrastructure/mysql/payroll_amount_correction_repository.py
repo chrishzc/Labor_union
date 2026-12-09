@@ -11,12 +11,20 @@ def _today():
     return datetime.now(ZoneInfo('Asia/Taipei')).date()
 
 
+def _sync_unpaid_source_amount(cursor, identity, old_total, new_total):
+    from infrastructure.mysql.payroll_installments import sync_unpaid_installments_for_amount
+
+    if sync_unpaid_installments_for_amount(cursor, identity, old_total, new_total):
+        cursor.execute(
+            "UPDATE staff_obligations SET amount_due_ntd=%s WHERE obligation_identity=%s",
+            (new_total, identity),
+        )
+
+
 def persist_historical_source_amounts(connection, plan, actor, reason, key):
     """Keep paid roots and cash; let Payroll create linked amount differences."""
     if not plan.payroll_changed:
         return
-    from infrastructure.mysql.payroll_installments import is_unpaid_client_only_installment
-
     with connection.cursor() as cursor:
         cursor.execute('SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s FOR UPDATE',(plan.case_no,))
         if int(cursor.fetchone()['aggregate_version']) != plan.payroll_version:
@@ -25,18 +33,11 @@ def persist_historical_source_amounts(connection, plan, actor, reason, key):
         for item in plan.staff_updates:
             if item.computed == item.before_computed and item.effective == item.before_effective:
                 continue
+            if item.mode == "automatic" and item.before_effective != item.effective:
+                _sync_unpaid_source_amount(cursor, item.identity, item.before_effective, item.effective)
             child = 'historical-payroll-source:' + sha256((key + ':' + item.identity).encode()).hexdigest()
             _persist_amount(connection,cursor,plan.case_no,item.identity,item.mode,item.computed,item.effective,
                 item.before_effective,'source_update',child,sha256(child.encode()).hexdigest(),actor,reason,version)
-            if (item.mode == "automatic" and item.before_effective != item.effective
-                    and is_unpaid_client_only_installment(cursor, item.identity, item.before_effective, for_update=True)):
-                cursor.execute(
-                    "UPDATE staff_obligation_installments SET amount_ntd=%s "
-                    "WHERE obligation_identity=%s AND funding_kind='client' "
-                    "AND NOT EXISTS (SELECT 1 FROM payroll_amount_controls c "
-                    "WHERE c.obligation_identity=%s AND c.settlement_base_ntd IS NOT NULL)",
-                    (item.effective, item.identity, item.identity),
-                )
         cursor.execute('UPDATE payroll_case_accounts SET aggregate_version=%s WHERE case_no=%s',(version,plan.case_no))
         cursor.execute("INSERT INTO payroll_outbox(case_no,intent_key,intent_type,payload_snapshot) VALUES(%s,%s,'staff_obligation_changed',%s)",
             (plan.case_no,'historical-pricing:'+sha256(key.encode()).hexdigest(),json.dumps({'case_no':plan.case_no,'payroll_version':version})))
@@ -215,11 +216,17 @@ class MySqlPayrollAmountRepository:
             if not item:
                 raise PayrollAmountConflict('payroll_amount_target_invalid')
             decision=payroll_amount_decision(item.mode,item.effective_ntd,item.computed_ntd,command.action,command.amount_ntd)
+            from infrastructure.mysql.payroll_installments import has_confirmed_payroll_split, persist_payroll_installments
+
+            if decision.delta_ntd and has_confirmed_payroll_split(cursor, command.case_no):
+                try:
+                    _sync_unpaid_source_amount(cursor, item.identity, item.effective_ntd, decision.effective_ntd)
+                except ValueError as error:
+                    raise PayrollAmountConflict(str(error)) from error
             _persist_amount(self.connection,cursor,command.case_no,item.identity,decision.mode,item.computed_ntd,decision.effective_ntd,
                 item.effective_ntd,command.action,command.key,_digest(command),command.actor,command.reason,command.expected_version+1)
             from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
             from domains.payroll.calculation import build_case_payroll_candidate
-            from infrastructure.mysql.payroll_installments import persist_payroll_installments
             facts=MySqlPayrollRebuildRepository(self.connection).load(command.case_no,for_update=False)
             candidate=build_case_payroll_candidate(facts.service_facts,facts.rate_snapshots,facts.terms,facts.adjustments)
             persist_payroll_installments(cursor,command.case_no,candidate)
@@ -296,6 +303,13 @@ def persist_controlled_payroll_amount(connection,cursor,persistence,action):
         return False
     computed=action.after_amount.amount
     decision=payroll_amount_decision(control['amount_mode'],int(control['effective_ntd']),computed,'source_update',None)
+    if decision.mode == "automatic" and decision.delta_ntd:
+        from infrastructure.mysql.payroll_installments import has_confirmed_payroll_split
+
+        if has_confirmed_payroll_split(cursor, persistence.request.case_no):
+            _sync_unpaid_source_amount(
+                cursor, action.obligation_identity, int(control["effective_ntd"]), decision.effective_ntd,
+            )
     if computed!=int(control['computed_ntd']) or decision.delta_ntd:
         key='payroll-source:'+sha256((persistence.request.idempotency_key.value+':'+action.obligation_identity).encode()).hexdigest()
         _persist_amount(connection,cursor,persistence.request.case_no,action.obligation_identity,decision.mode,computed,decision.effective_ntd,int(control['effective_ntd']),

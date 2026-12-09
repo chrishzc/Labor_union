@@ -341,7 +341,11 @@ def _raise_mysql_error(error, correlation_id) -> None:
 
 def _raise_value_error(error, correlation_id) -> None:
     code = getattr(getattr(error, "issue", None), "value", str(error))
-    if code == "order_not_found":
+    message = "Orders Terms request was rejected."
+    if code == "payroll_installment_amount_below_subsidy":
+        category, status_code = ErrorCategory.DOMAIN_BLOCKED, 409
+        message = "新月嫂應付低於已確認的補助分期，未變更帳務。請先核對補助金額。"
+    elif code == "order_not_found":
         category, status_code = ErrorCategory.NOT_FOUND, 404
     elif code in {"service_data_locked", "service_started_replacement_blocked",
                   "started_service_change_unavailable"} or code.endswith("_required"):
@@ -352,7 +356,7 @@ def _raise_value_error(error, correlation_id) -> None:
         category, status_code = ErrorCategory.VALIDATION, 422
     raise _http_error(
         status_code,
-        TypedError(category, code, "Orders Terms request was rejected.", correlation_id),
+        TypedError(category, code, message, correlation_id),
     ) from error
 
 

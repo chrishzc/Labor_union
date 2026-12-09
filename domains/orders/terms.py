@@ -135,6 +135,14 @@ class OrderAggregateFacts:
     client_identity_status: str
     historical_service_completed: bool = False
     historical_terms_correction_available: bool = False
+    historical_service_in_progress: bool = False
+
+    def is_historical_in_service_floor_fee_change(self, proposed_terms: OrderTerms) -> bool:
+        return (
+            self.historical_service_in_progress
+            and self.terms.floor_fee != proposed_terms.floor_fee
+            and replace(proposed_terms, floor_fee=self.terms.floor_fee) == self.terms
+        )
 
     def __post_init__(self) -> None:
         require_canonical_text(
@@ -198,7 +206,8 @@ def validate_terms_change(
     *, floor_fee_correction: bool = False,
 ) -> None:
     if floor_fee_correction:
-        if not current.service_data_locked and not current.historical_service_completed:
+        if not (current.service_data_locked or current.historical_service_completed
+                or current.historical_service_in_progress):
             raise ValueError("floor_fee_correction_requires_closed_service")
         if replace(proposed_terms, floor_fee=current.terms.floor_fee) != current.terms:
             raise ValueError("floor_fee_correction_must_only_change_fee")

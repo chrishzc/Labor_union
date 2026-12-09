@@ -575,7 +575,11 @@ def test_created_obligation_persists_preview_payment_date_instead_of_null_compat
 
 
 @pytest.mark.parametrize('stored_due_date', [None, date(2026, 11, 15)])
-def test_missing_due_date_successor_uses_fresh_preview_before_orders_save(monkeypatch, stored_due_date):
+@pytest.mark.parametrize('confirmed_split', [False, True])
+def test_missing_due_date_successor_uses_fresh_preview_before_orders_save(monkeypatch, stored_due_date, confirmed_split):
+    from domains.payroll.installments import PayrollInstallment
+    from infrastructure.mysql import payroll_installments
+
     class Cursor:
         rowcount = 1
 
@@ -596,8 +600,16 @@ def test_missing_due_date_successor_uses_fresh_preview_before_orders_save(monkey
         assignment_identity='assignment:6', obligation_identity='original',
         before_amount=MoneyNTD(5800), after_amount=MoneyNTD(5800), due_date=date(2026, 11, 15),
     )
-    mysql_rebuild._replace_missing_due_date(Cursor(), persistence, action, 1)
+    portions = (
+        PayrollInstallment('client', 3_800, date(2026, 11, 15)),
+        PayrollInstallment('subsidy', 2_000, date(2026, 12, 15)),
+    ) if confirmed_split else ()
+    carried = []
+    monkeypatch.setattr(payroll_installments, 'carry_rebalanced_installments',
+                        lambda _cursor, identity, rows: carried.append((identity, rows)))
+    mysql_rebuild._replace_missing_due_date(Cursor(), persistence, action, 1, installments=portions)
     assert saved == [{'due_date': date(2026, 11, 15)}]
+    assert carried == ([('dated-successor', portions)] if confirmed_split else [])
 
 
 def test_missing_due_date_successor_rejects_different_existing_orders_date(monkeypatch):

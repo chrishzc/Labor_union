@@ -1501,3 +1501,105 @@ def _assert_early_end_monthly_payable(connection):
         'monthly_summary': repr(summary),
         'owner_facts': _early_end_diagnostic(connection),
     }
+
+
+@pytest.mark.parametrize('connection', (11,), indirect=True)
+def test_unpaid_confirmed_split_survives_formal_terms_and_completion(connection, monkeypatch):
+    from decimal import Decimal
+    from subsystems.orders.terms_workflow import OrderTermsReceipt
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from infrastructure.mysql.accounting_freeze import is_case_accounting_intervened
+    from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
+    from infrastructure.mysql.pricing_configuration_repository import MySqlPricingConfigurationRepository
+    from subsystems.client_finance.pricing_configuration import PricingConfigurationApplication
+
+    pricing = PricingConfigurationApplication(
+        MySqlPricingConfigurationRepository(connection), lambda: MySqlUnitOfWork(connection),
+    )
+    facts, _ = pricing.query_case(_CASE_NO)
+    pricing.apply_case(
+        _CASE_NO, CasePricingTerms('一般市民', IdentityRule.CITIZEN, Decimal(40), HourlyRates(300, 300), HourlyRates(300, 300)),
+        facts.revision, None, 'synthetic-accounting', '初始計價', 'unpaid-confirmed-split-pricing',
+    )
+    workspace = build_accounting_workspace(connection)
+    (original_payable,) = tuple(item for item in workspace.query(_CASE_NO).staff_items if item.summary_included)
+    assert original_payable.expected_ntd == 26400
+    MySqlAccountingWorkspaceState(connection).append_subsidy_plan(
+        _CASE_NO, 1, 'split', 'synthetic-accounting', 'unpaid-confirmed-split-plan',
+    )
+    with connection.cursor() as cursor:
+        cursor.executemany(
+            'INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) '
+            'VALUES(%s,%s,%s,%s) ON DUPLICATE KEY UPDATE amount_ntd=VALUES(amount_ntd),due_date=VALUES(due_date)',
+            (
+                (original_payable.identity, 'client', 14400, date(2026, 11, 15)),
+                (original_payable.identity, 'subsidy', 12000, date(2026, 12, 15)),
+            ),
+        )
+        assert not is_case_accounting_intervened(cursor, _CASE_NO, lock=True)
+    connection.commit()
+    cash = cash_snapshot(connection)
+
+    def assert_split(total):
+        case = workspace.query(_CASE_NO)
+        assert case.subsidy_plan is not None and case.subsidy_plan.selected_scheme == 'split'
+        stages = tuple(item for item in case.client_items if item.payment_stage in {'deposit', 'first', 'second'})
+        assert sum(item.expected_ntd for item in stages) == total
+        assert case.unallocated_service_difference_ntd in (None, 0)
+        (payable,) = tuple(item for item in case.staff_items if item.summary_included and item.direction == 'payable')
+        assert payable.expected_ntd == total
+        with connection.cursor() as cursor:
+            cursor.execute(
+                'SELECT o.amount_due_ntd,i.funding_kind,i.amount_ntd FROM staff_obligations o '
+                'JOIN staff_obligation_installments i ON i.obligation_identity=o.obligation_identity '
+                'WHERE o.obligation_identity=%s AND o.status=\'open\' ORDER BY i.funding_kind',
+                (payable.identity,),
+            )
+            rows = cursor.fetchall()
+        assert [(item['funding_kind'], item['amount_ntd']) for item in rows] == [('client', total - 12000), ('subsidy', 12000)]
+        assert all(item['amount_due_ntd'] == total for item in rows)
+        assert cash_snapshot(connection) == cash
+
+    assert_split(26400)
+    fee = change_fee(connection, 1500, 'unpaid-confirmed-split-floor')
+    assert isinstance(fee, OrderTermsReceipt)
+    assert fee.accounting_freeze_reminder is None
+    assert_split(27900)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "UPDATE orders SET status='服務中',actual_start_date='2026-10-01',service_start_time='09:00:00',"
+            "service_end_time='17:00:00',service_end_day_offset=0 WHERE case_no=%s",
+            (_CASE_NO,),
+        )
+        cursor.execute(
+            'SELECT a.id FROM case_staff_assignments a JOIN scheduling_aggregates s '
+            'ON s.case_no=a.case_no AND s.effective_generation_id=a.generation_id WHERE a.case_no=%s',
+            (_CASE_NO,),
+        )
+        assignment_id = int(cursor.fetchone()['id'])
+    connection.commit()
+
+    repository = MySqlOrderTermsRepository(connection)
+    original = repository.load_for_query(_CASE_NO).registry.order.terms
+    proposed = replace(original, service_days=6)
+    days = tuple(date(2026, 10, 1) + timedelta(days=index) for index in range(6))
+    allocations = ((assignment_id, 6),)
+    assignment_dates = ((assignment_id, days),)
+    workflow = terms_workflow(connection, now=datetime(2026, 10, 7, 12, tzinfo=TAIPEI_TIME_ZONE))
+    preview = workflow.preview(
+        _CASE_NO, proposed, replacement_service_dates=days, replacement_allocations=allocations,
+        replacement_assignment_dates=assignment_dates, allow_started_service_change=True,
+    )
+    assert preview.accounting_freeze_reminder is None
+    assert preview.client_finance_impact is not None and preview.payroll_impact is not None
+    key = 'unpaid-confirmed-split-shortening'
+    workflow.apply(OrderTermsApplyRequest(
+        _CASE_NO, proposed, ExpectedVersion(preview.order_version), ExpectedVersion(preview.scheduling_version),
+        ExpectedVersion(preview.client_finance_version), ExpectedVersion(preview.payroll_version),
+        preview.fingerprint, IdempotencyKey(key), ActorContext('synthetic-accounting'), '確認六天後完工',
+        CorrelationId(key), replacement_service_dates=days, replacement_allocations=allocations,
+        replacement_assignment_dates=assignment_dates, allow_started_service_change=True,
+    ))
+    assert_split(15900)
+    _finish_service_via_durable_worker(connection, monkeypatch, date(2026, 10, 6))
+    assert_split(15900)
