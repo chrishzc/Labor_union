@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { sessionClient } from '../../api/auth/session_client';
@@ -73,20 +73,29 @@ function caseFrom(recorded: RecordedResponse): string {
 function replay(...rows: { response: RecordedResponse; request?: RecordedResponse }[]) {
   const queue = [...rows];
   const visited: string[] = [];
+  const mismatches: unknown[] = [];
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const next = queue.shift();
-    if (!next) throw new Error(`Unexpected HTTP request after replay ended: ${String(input)}`);
-    const expected = next.request ?? next.response;
-    expect(String(input)).toBe(expected.path);
-    expect(init?.method ?? 'GET').toBe(expected.method);
-    if (expected.request_json !== null) {
-      expect(typeof init?.body).toBe('string');
-      expect(JSON.parse(String(init?.body))).toEqual(expected.request_json);
+    try {
+      const next = queue.shift();
+      if (!next) throw new Error(`Unexpected HTTP request after replay ended: ${String(input)}`);
+      const expected = next.request ?? next.response;
+      expect(String(input)).toBe(expected.path);
+      expect(init?.method ?? 'GET').toBe(expected.method);
+      if (expected.request_json !== null) {
+        expect(typeof init?.body).toBe('string');
+        expect(JSON.parse(String(init?.body))).toEqual(expected.request_json);
+      }
+      visited.push(expected.path);
+      return new Response(next.response.raw_body, { status: next.response.status, headers: next.response.headers });
+    } catch (error) {
+      mismatches.push(error);
+      throw error;
     }
-    visited.push(expected.path);
-    return new Response(next.response.raw_body, { status: next.response.status, headers: next.response.headers });
   }));
-  return { visited, assertConsumed: () => expect(queue).toHaveLength(0) };
+  return { visited, assertConsumed: () => {
+    expect(mismatches).toEqual([]);
+    expect(queue).toHaveLength(0);
+  } };
 }
 
 it.each(['date_only', 'reschedule'] as const)('decodes real Actual Start %s writes and reads back the same order', async operation => {
@@ -116,7 +125,8 @@ it('renders the freeze warning from the initial real Actual Start reschedule pre
   const query = entry('actual_reschedule_query', 200);
   const preview = entry('actual_reschedule_panel_preview', 200);
   const plan = ActualStartPreviewPayloadSchema.parse(preview.request_json);
-  const fixture = replay({ response: query }, { response: preview });
+  const holidays = entry('actual_reschedule_panel_holidays', 200);
+  const fixture = replay({ response: query }, { response: preview }, { response: holidays });
   const { data } = z.object({ data: z.object({ accounting_freeze_reminder: z.string().min(1) }) })
     .parse(JSON.parse(preview.raw_body));
   render(<OrderActualStartPanel caseNo={caseFrom(query)} autoLoad />);
@@ -124,7 +134,7 @@ it('renders the freeze warning from the initial real Actual Start reschedule pre
   fireEvent.change(dateInput, { target: { value: plan.new_actual_start_date } });
   fireEvent.click(screen.getByRole('button', { name: '預覽日期與逐段排班' }));
   expect(await screen.findByText(data.accounting_freeze_reminder)).toBeVisible();
-  fixture.assertConsumed();
+  await waitFor(fixture.assertConsumed);
 });
 
 it('decodes a real Order Terms rejection and then a successful preview, write and readback', async () => {
@@ -167,6 +177,24 @@ it('displays successful Order Terms saving only after the real readback', async 
   fireEvent.change(screen.getByLabelText('每日服務時數'), { target: { value: String(service_hours_per_day) } });
   fireEvent.click(screen.getByRole('button', { name: '儲存服務條件' }));
   expect(await screen.findByText(/服務條件已儲存並重新讀取確認/)).toBeVisible();
+  fixture.assertConsumed();
+});
+
+it('renders the real Terms rejection and does not send Apply', async () => {
+  const q = entry('terms_query', 200);
+  const rejected = entry('terms_rejected', 422);
+  const first = replay({ response: q });
+  const caseNo = caseFrom(q);
+  const query = await orderTermsMutationClient.query(caseNo);
+  first.assertConsumed();
+  const fixture = replay({ response: rejected });
+  const expected = GlobalTypedErrorResponseSchema.parse(JSON.parse(rejected.raw_body)).detail.error;
+  render(<OrderTermsMutationPanel caseNo={caseNo} query={query} />);
+  fireEvent.change(screen.getByLabelText('每日開始時間'), { target: { value: '' } });
+  fireEvent.change(screen.getByLabelText('每日結束時間'), { target: { value: '' } });
+  fireEvent.click(screen.getByRole('button', { name: '儲存服務條件' }));
+  expect(await screen.findByText(text => text.includes(expected.code))).toBeVisible();
+  expect(screen.queryByRole('button', { name: '重播同一筆條款提交' })).not.toBeInTheDocument();
   fixture.assertConsumed();
 });
 

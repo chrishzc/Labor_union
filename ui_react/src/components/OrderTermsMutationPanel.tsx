@@ -578,6 +578,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
   const applyTerms = async (calculatedPreview = preview, proposedPayload = proposedTermsPayload()) => {
     const preview = calculatedPreview;
     if (!preview || (closedService && !proposedPayload.floor_fee_correction && !cookingOnlyChange)) return;
+    const recovering = outcomeUnknown && pendingCommand.current !== null;
     setStatus('applying');
     setError(null);
     setReadback(null);
@@ -618,7 +619,9 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
     } catch (caught) {
       if (!mounted.current || activeCase.current !== caseNo) return;
       const conflict = definiteTermsRejectionMessage(caught);
-      if (conflict) {
+      if (conflict && recovering) {
+        setError(`${conflict} 原操作結果仍未確認；請保留同一筆提交並重新讀取正式條款。`);
+      } else if (conflict) {
         pendingCommand.current = null; setOutcomeUnknown(false);
         setPreview(null);
         setError(conflict);

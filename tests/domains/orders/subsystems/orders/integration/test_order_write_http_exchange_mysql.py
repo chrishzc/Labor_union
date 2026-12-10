@@ -2,6 +2,7 @@
 
 from argparse import Namespace
 from collections.abc import Iterator
+from copy import deepcopy
 from contextlib import contextmanager
 from datetime import date, datetime
 from importlib import import_module
@@ -17,13 +18,14 @@ from fastapi.testclient import TestClient
 import pymysql
 import pytest
 
-from api.dependencies.admin_auth import require_line_matching_override, require_system_admin
+from api.dependencies.admin_auth import require_admin, require_line_matching_override, require_system_admin
 from api.dependencies.assignment_plan import get_assignment_plan_application, build_assignment_plan_application
 from api.dependencies.jobs import get_durable_job_application
 from api.dependencies.official_service_date_correction import get_official_service_date_correction_workflow
 from api.dependencies.order_actual_start import ActualStartApplication, get_actual_start_application
 from api.dependencies.order_terms import OrderTermsApplication, get_order_terms_application
 from api.exception_handlers import CorrelationBoundaryMiddleware, install_typed_error_handlers
+from api.routes import holidays
 from api.routes import assignment_plan, matches, official_service_date_correction, order_actual_start, order_terms
 from api.schemas.errors import (
     GlobalErrorCategory,
@@ -32,12 +34,16 @@ from api.schemas.errors import (
     GlobalTypedErrorResponseView,
     GlobalTypedErrorView,
 )
+from domains.orders.service_date_confirmation import ConfirmedServiceDateCandidate
+from domains.scheduling.service_start import ServiceStartDecision, ServiceStartSubmission
 from infrastructure.mysql.background_job_repository import BackgroundJobRepository
 from infrastructure.mysql.nas_mutations import ensure_nas_procedures
 from infrastructure.mysql.official_service_date_correction_repository import MySqlOfficialServiceDateCorrectionRepository
 from infrastructure.mysql.order_actual_start_repository import MySqlOrderActualStartRepository
 from infrastructure.mysql.order_terms_repository import MySqlOrderTermsRepository
 from infrastructure.mysql.segmented_availability_repository import MySqlSegmentedAvailabilityFactsRepository
+from infrastructure.mysql.service_date_confirmation_repository import MySqlServiceDateConfirmationRepository
+from infrastructure.mysql.service_start_repository import MySqlServiceStartRepository
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from scripts.bootstrap_disposable_mysql_schema import bootstrap
 from shared_kernel.clock import FixedBusinessClock, TAIPEI_TIME_ZONE
@@ -45,6 +51,7 @@ from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.jobs.command_application import DurableJobCommandApplication
 from subsystems.orders.actual_start_workflow import ActualStartWorkflow
 from subsystems.orders.official_service_date_correction_workflow import OfficialServiceDateCorrectionWorkflow
+from subsystems.orders.service_date_confirmation_workflow import _command_fingerprint
 from subsystems.orders.terms_workflow import OrderTermsWorkflow
 from subsystems.scheduling import matching_plan_workflow
 
@@ -63,6 +70,7 @@ pytestmark = pytest.mark.skipif(
     reason="run with ORDERS_EXCHANGE_PATH to produce the same-run frontend exchange",
 )
 _DATE_CASE = "EXCHANGE-DATE-ONLY"
+_ASSIGNMENT_CASE = "EXCHANGE-ASSIGNMENT"
 _OFFICIAL_CASE = "ISSUE-346"
 _ACTOR = AdminPrincipal(1, "exchange-admin", "Synthetic Exchange Admin", "system_admin")
 _CLOCK = FixedBusinessClock(datetime(2026, 9, 22, 12, tzinfo=TAIPEI_TIME_ZONE))
@@ -117,9 +125,11 @@ def _client(connection, open_connection, monkeypatch) -> TestClient:
     app = FastAPI()
     app.add_middleware(CorrelationBoundaryMiddleware)
     install_typed_error_handlers(app)
-    for route in (order_actual_start, order_terms, assignment_plan, official_service_date_correction, matches):
+    for route in (order_actual_start, order_terms, assignment_plan, official_service_date_correction, matches, holidays):
         app.include_router(route.router)
     app.dependency_overrides[require_system_admin] = lambda: _ACTOR
+    app.dependency_overrides[require_admin] = lambda: _ACTOR
+    monkeypatch.setattr(holidays, "get_connection", open_connection)
     app.dependency_overrides[require_line_matching_override] = lambda: _ACTOR
     monkeypatch.setattr(matching_plan_workflow, "get_connection", open_connection)
     monkeypatch.setattr(matches, "_matching_facts_port", MySqlSegmentedAvailabilityFactsRepository(open_connection))
@@ -186,7 +196,7 @@ class _Exchange:
         self.cases[name] = {
             "method": method,
             "path": path,
-            "request_json": body,
+            "request_json": deepcopy(body),
             "status": response.status_code,
             "headers": {key: response.headers[key] for key in ("content-type", "x-correlation-id")},
             "raw_body": response.content.decode("utf-8"),
@@ -205,6 +215,9 @@ def _actual_start(
     if dates is not None:
         panel_preview = exchange.record("actual_reschedule_panel_preview", f"{path}/preview", body=body)
         assert panel_preview["accounting_freeze_reminder"]
+        exchange.record(
+            "actual_reschedule_panel_holidays", "/api/v1/holidays?from_date=2026-10-01&to_date=2026-10-31",
+        )
         body["selected_service_dates"] = dates
     preview = exchange.record(f"actual_{name}_preview", f"{path}/preview", body=body)
     assert preview["operation"] == name
@@ -259,9 +272,61 @@ def _terms(exchange: _Exchange, connection) -> None:
     assert exchange.record("terms_readback", path)["terms"] == proposed
 
 
+def _seed_confirmed_assignment_execution(
+    connection, case_no: str, query: dict[str, Any], assignment: dict[str, Any],
+) -> None:
+    """Persist the already-completed caregiver confirmation for the incumbent."""
+    dates = tuple(date.fromisoformat(value) for value in assignment["official_service_dates"])
+    staff_id = int(assignment["staff_id"])
+    candidate = ConfirmedServiceDateCandidate(
+        case_no, query["order_version"], query["scheduling_version"], dates, len(dates),
+    )
+    key = "orders-exchange-service-start"
+    confirmation = MySqlServiceDateConfirmationRepository(connection).save(
+        candidate, actor=_ACTOR.username, reason="Synthetic caregiver confirmation",
+        idempotency_key=f"{key}-dates",
+        command_fingerprint=_command_fingerprint(
+            case_no, dates, candidate.order_version, candidate.scheduling_version, candidate.fingerprint.value,
+        ),
+        staff_ids=(staff_id,) * len(dates),
+    )
+    start = MySqlServiceStartRepository(connection)
+    request_id = start.create_submission(
+        ServiceStartSubmission(case_no, staff_id, None, ServiceStartDecision.ACCEPTED, dates[0],
+                               candidate.order_version, key, assignment["assignment_id"]),
+        {"plan_id": None, "assignment_id": assignment["assignment_id"]},
+    )
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "UPDATE scheduling_service_start_requests r JOIN confirmed_service_date_versions v "
+            "ON v.case_no=r.case_no AND v.version=%s AND v.is_current=1 "
+            "SET r.execution_dates=%s,r.confirmed_version_id=v.id WHERE r.id=%s",
+            (confirmation.confirmed_version, json.dumps([{
+                "staff_id": staff_id, "start_date": dates[0].isoformat(),
+                "dates": [day.isoformat() for day in dates],
+            }]), request_id),
+        )
+        assert cursor.rowcount == 1
+    start.complete(request_id, {
+        "actual_start_date": dates[0].isoformat(), "actual_end_date": dates[-1].isoformat(),
+        "order_version": candidate.order_version,
+        "assignments": [{"staff_id": staff_id, "service_dates": [day.isoformat() for day in dates]}],
+    }, _ACTOR.username, key, enqueue_group_schedule=False)
+    connection.commit()
+
+
 def _assignment(exchange: _Exchange, connection) -> None:
-    path = f"/api/v1/orders/{_TERMS_CASE}/assignment-plan"
+    _seed_terms_case(connection, empty_service_time=False, case_no=_ASSIGNMENT_CASE)
+    _seed_effective_assignment(connection, case_no=_ASSIGNMENT_CASE)
+    _seed_manual_accounting(connection, case_no=_ASSIGNMENT_CASE)
+    path = f"/api/v1/orders/{_ASSIGNMENT_CASE}/assignment-plan"
+    seed_basis = exchange.client.get(path)
+    assert seed_basis.status_code == 200, seed_basis.text
+    before_confirmation = seed_basis.json()["data"]
+    incumbent, = before_confirmation["assignments"]
+    _seed_confirmed_assignment_execution(connection, _ASSIGNMENT_CASE, before_confirmation, incumbent)
     query = exchange.record("assignment_query", path)
+    assert query == before_confirmation
     old, = query["assignments"]
     body = {"segments": [{key: old[key] for key in (
         "staff_id", "assigned_start_date", "assigned_end_date", "official_service_dates",
@@ -286,7 +351,7 @@ def _assignment(exchange: _Exchange, connection) -> None:
     assert exchange.record("assignment_queued_readback", path) == query
 
 
-def _seed_manual_accounting(connection) -> None:
+def _seed_manual_accounting(connection, *, case_no: str = _TERMS_CASE) -> None:
     with connection.cursor() as cursor:
         cursor.execute(
             "INSERT INTO client_finance_amount_controls"
@@ -294,7 +359,7 @@ def _seed_manual_accounting(connection) -> None:
             "SELECT obligation_identity,case_no,'manual',amount_due_ntd,amount_due_ntd "
             "FROM client_obligations WHERE case_no=%s AND obligation_type='deposit' "
             "ON DUPLICATE KEY UPDATE amount_mode='manual'",
-            (_TERMS_CASE,),
+            (case_no,),
         )
         assert cursor.rowcount > 0
     connection.commit()

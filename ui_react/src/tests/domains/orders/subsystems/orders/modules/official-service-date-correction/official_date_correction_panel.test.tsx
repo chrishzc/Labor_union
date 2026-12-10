@@ -266,6 +266,34 @@ describe('official date correction panel', () => {
     expect(screen.getByRole('status')).toHaveTextContent('排班日期已更正');
   });
 
+  it('reuses the original correction when the response was lost', async () => {
+    mocks.apply.mockRejectedValueOnce(new ApiHttpError(503, 'unavailable', '暫時無法確認'));
+    render(<OrderOfficialDateCorrectionPanel caseNo="ISSUE-346" />);
+    fireEvent.click(await screen.findByRole('button', { name: '服務日期 2026-09-20' }));
+    fireEvent.click(screen.getByRole('button', { name: '服務日期 2026-09-21' }));
+    fireEvent.click(screen.getByRole('button', { name: '儲存更正' }));
+    const retry = await screen.findByRole('button', { name: '以原操作重新確認更正' });
+    expect(screen.getByRole('button', { name: '儲存更正' })).toBeDisabled();
+    fireEvent.click(retry);
+    await screen.findByText(/排班日期已更正/);
+    expect(mocks.preview).toHaveBeenCalledTimes(1);
+    expect(mocks.apply).toHaveBeenCalledTimes(2);
+    expect(mocks.apply.mock.calls[1]).toEqual(mocks.apply.mock.calls[0]);
+  });
+
+  it('does not repeat the correction after receiving a receipt but losing the readback', async () => {
+    mocks.query.mockReset().mockResolvedValueOnce(original)
+      .mockRejectedValueOnce(new Error('連線中斷')).mockResolvedValueOnce(changed);
+    render(<OrderOfficialDateCorrectionPanel caseNo="ISSUE-346" />);
+    fireEvent.click(await screen.findByRole('button', { name: '服務日期 2026-09-20' }));
+    fireEvent.click(screen.getByRole('button', { name: '服務日期 2026-09-21' }));
+    fireEvent.click(screen.getByRole('button', { name: '儲存更正' }));
+    fireEvent.click(await screen.findByRole('button', { name: '只重新讀取更正結果' }));
+    await screen.findByText(/排班日期已更正/);
+    expect(mocks.apply).toHaveBeenCalledTimes(1);
+    expect(mocks.query).toHaveBeenCalledTimes(3);
+  });
+
   it('preserves the saved confirmation when the case refreshes and clears it when changing cases', async () => {
     mocks.query.mockReset().mockResolvedValueOnce(original).mockResolvedValue(changed);
     function CasePage() {

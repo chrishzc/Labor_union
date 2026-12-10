@@ -8,7 +8,7 @@ import {
   type OfficialDateQuery,
   type OfficialDateSelection,
 } from '../api/orders/official_service_date_correction_client';
-import { formatOrderMutationError } from '../api/orders/order_mutation_errors';
+import { formatOrderMutationError, isDefinitiveOrderMutationRejection } from '../api/orders/order_mutation_errors';
 import { ordersMutationClient } from '../api/orders/order_mutation_client';
 import type { ServiceDateConfirmationQueryView } from '../api/orders/order_mutation_schemas';
 import { assertServiceDateAdjustmentObserved, OrderServiceDateAdjustment } from './OrderServiceDateAdjustment';
@@ -24,13 +24,21 @@ interface Props {
   onOpenDates?: () => void;
 }
 
+type CorrectionOperation = {
+  caseNo: string;
+  preview: OfficialDatePreview;
+  reason: string;
+  key: string;
+  receipt?: Awaited<ReturnType<typeof officialServiceDateCorrectionClient.apply>>;
+};
+
 export const OrderOfficialDateCorrectionPanel: FC<Props> = ({ caseNo, revision, onObserved, onBusyChange, view, onOpenDates }) => {
   const staffIdentity = useStaffIdentityLabels();
   const [facts, setFacts] = useState<OfficialDateQuery | null>(null);
   const [selections, setSelections] = useState<OfficialDateSelection[]>([]);
   const [preview, setPreview] = useState<OfficialDatePreview | null>(null);
   const [reason, setReason] = useState('');
-  const [, setKey] = useState('');
+  const [recovery, setRecovery] = useState<CorrectionOperation | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [reload, setReload] = useState(0);
@@ -60,7 +68,6 @@ export const OrderOfficialDateCorrectionPanel: FC<Props> = ({ caseNo, revision, 
     let active = true;
     setFacts(null);
     setPreview(null);
-    setKey('');
     setReason('');
     if (observedSave.current?.caseNo !== caseNo || observedSave.current.revision === revision) setMessage('');
     observedSave.current = null;
@@ -86,7 +93,8 @@ export const OrderOfficialDateCorrectionPanel: FC<Props> = ({ caseNo, revision, 
   const activeDates = selections.find(item => item.assignment_id === activeAssignmentId)?.service_dates ?? [];
   const countsValid = Boolean(facts?.assignments.length) && facts!.assignments.every(original =>
     selections.find(item => item.assignment_id === original.assignment_id)?.service_dates.length === original.service_dates.length);
-  const blocked = !facts || facts.order_status !== '訂單完成' || facts.monetary_change_blocker;
+  const currentRecovery = recovery?.caseNo === caseNo ? recovery : null;
+  const blocked = currentRecovery !== null || !facts || facts.order_status !== '訂單完成' || facts.monetary_change_blocker;
   const openAdjustment = async () => {
     setAdjustmentStatus(null);
     if (adjustmentDays.length > 0) {
@@ -113,7 +121,6 @@ export const OrderOfficialDateCorrectionPanel: FC<Props> = ({ caseNo, revision, 
       ? { ...item, service_dates: item.service_dates.includes(date) ? item.service_dates.filter(day => day !== date) : [...item.service_dates, date].sort() }
       : item));
     setPreview(null);
-    setKey('');
     setMessage('');
   };
 
@@ -125,10 +132,9 @@ export const OrderOfficialDateCorrectionPanel: FC<Props> = ({ caseNo, revision, 
         ...item,
         service_dates: [...item.service_dates].sort(),
       })));
+      if (currentCase.current !== caseNo) return;
       setPreview(result);
-      const operationKey = crypto.randomUUID();
-      setKey(operationKey);
-      await apply(result, operationKey);
+      await apply({ caseNo, preview: result, reason: reason.trim(), key: crypto.randomUUID() });
     } catch (error) {
       setMessage(formatOrderMutationError(error) ?? (error instanceof Error ? error.message : '更正預覽失敗'));
     } finally {
@@ -136,23 +142,29 @@ export const OrderOfficialDateCorrectionPanel: FC<Props> = ({ caseNo, revision, 
     }
   };
 
-  const apply = async (preview: OfficialDatePreview, key: string) => {
-    if (!key) return;
+  const apply = async (operation: CorrectionOperation, recovering = false) => {
     setBusy(true);
     setMessage('');
+    let receipt = operation.receipt;
     try {
-      const receipt = await officialServiceDateCorrectionClient.apply(caseNo, preview, reason.trim(), key);
-      const fresh = await officialServiceDateCorrectionClient.query(caseNo);
+      receipt ??= await officialServiceDateCorrectionClient.apply(
+        operation.caseNo, operation.preview, operation.reason, operation.key,
+      );
+      if (currentCase.current !== operation.caseNo) return;
+      const fresh = await officialServiceDateCorrectionClient.query(operation.caseNo);
+      if (currentCase.current !== operation.caseNo) return;
       const observed = new Map(fresh.assignments.map((item) => [item.assignment_id, [...item.service_dates].sort()]));
       const expected = new Map(receipt.effective_assignments.map((item) => [item.assignment_id, [...item.service_dates].sort()]));
       if (fresh.generation_id !== receipt.generation_id || observed.size !== expected.size ||
         [...expected].some(([assignmentId, dates]) => JSON.stringify(observed.get(assignmentId)) !== JSON.stringify(dates))) {
-        throw new Error('提交後排班回讀不一致，請重新查詢');
+        setRecovery({ ...operation, receipt });
+        setMessage('提交後排班回讀不一致，請只重新讀取結果。');
+        return;
       }
       setFacts(fresh);
       setSelections(fresh.assignments.map((item) => ({ assignment_id: item.assignment_id, service_dates: [...item.service_dates] })));
       setPreview(null);
-      setKey('');
+      setRecovery(null);
       setActiveAssignmentId(fresh.assignments[0]?.assignment_id ?? null);
       setMonth(fresh.assignments[0]?.service_dates[0]?.slice(0, 7) ?? '');
       setLocalView('dates');
@@ -161,9 +173,21 @@ export const OrderOfficialDateCorrectionPanel: FC<Props> = ({ caseNo, revision, 
       observedSave.current = { caseNo, revision };
       onObserved?.();
     } catch (error) {
-      setMessage(formatOrderMutationError(error) ?? (error instanceof Error ? error.message : '更正提交或回讀失敗；請重新查詢'));
+      if (currentCase.current !== operation.caseNo) return;
+      const details = formatOrderMutationError(error);
+      if (!receipt && !recovering && isDefinitiveOrderMutationRejection(error)) {
+        setRecovery(null);
+        setPreview(null);
+        setMessage(details ?? '本次更正未儲存。');
+      } else {
+        setRecovery({ ...operation, receipt });
+        const next = receipt
+          ? '更正已提交，尚未讀到正式排班；請只重新讀取結果。'
+          : '更正結果尚未確認，請以原操作重新確認，不要另送一筆。';
+        setMessage(details ? `${details}。 ${next}` : next);
+      }
     } finally {
-      setBusy(false);
+      if (currentCase.current === operation.caseNo) setBusy(false);
     }
   };
   useUnsavedDraft('正式服務日期修正', { '服務日期選擇': selections, '修正原因': reason }, { enabled: !!facts, resetKey: facts, busy });
@@ -228,6 +252,9 @@ export const OrderOfficialDateCorrectionPanel: FC<Props> = ({ caseNo, revision, 
         <button type="button" className="order-v2-open-drawer service-date-primary" disabled={busy || blocked || !countsValid} onClick={() => void createPreview()}>儲存更正</button>
       </div>
     </>}
+    {currentRecovery && <button type="button" disabled={busy} onClick={() => void apply(currentRecovery, true)}>
+      {currentRecovery.receipt ? '只重新讀取更正結果' : '以原操作重新確認更正'}
+    </button>}
     {facts && !datesView && !preview && <div className="service-date-footer"><p role="status">請先在「設定服務日期」核對月曆並儲存更正。</p>
       <button type="button" disabled={busy} onClick={() => { setLocalView('dates'); onOpenDates?.(); }}>返回設定服務日期</button>
     </div>}
