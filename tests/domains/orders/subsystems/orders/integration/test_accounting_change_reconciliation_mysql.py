@@ -18,7 +18,6 @@ _fixture = runpy.run_path(str(Path(__file__).with_name('test_order_terms_empty_s
 # a canonical imported case number so the real virtual-account resolver can bind it.
 _CASE_NO = '115000337'
 _seed, _seed_effective_assignment = (_fixture[name] for name in ('_seed', '_seed_effective_assignment'))
-_seed.__globals__['_CASE_NO'] = _CASE_NO
 from infrastructure.mysql import mysql_adapter
 from infrastructure.mysql.order_terms_repository import MySqlOrderTermsRepository
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
@@ -91,8 +90,8 @@ def connection(request):
         from infrastructure.mysql.nas_mutations import ensure_nas_procedures
         ensure_nas_procedures(connection)
         service_days = getattr(request, 'param', 5)
-        _seed(connection, service_days=service_days)
-        _seed_effective_assignment(connection, service_days=service_days)
+        _seed(connection, service_days=service_days, case_no=_CASE_NO)
+        _seed_effective_assignment(connection, service_days=service_days, case_no=_CASE_NO)
         yield connection
     finally:
         connection.rollback()
