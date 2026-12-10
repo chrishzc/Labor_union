@@ -141,6 +141,35 @@ describe('orderActualStartClient', () => {
     );
   });
 
+  it('accepts the existing accounting freeze reminder in both reschedule responses', async () => {
+    const reminder = '本案已有核銷或手動調整紀錄，請人工確認帳務差額。';
+    const preview = { ...previewFixture, accounting_freeze_reminder: reminder };
+    const receipt = { ...receiptFixture, accounting_freeze_reminder: reminder };
+    vi.spyOn(transport, 'post')
+      .mockResolvedValueOnce(envelope(preview))
+      .mockResolvedValueOnce(envelope(receipt));
+
+    await expect(orderActualStartClient.preview('CASE/1', {
+      new_actual_start_date: '2026-09-01',
+    })).resolves.toEqual(preview);
+    await expect(orderActualStartClient.apply('CASE/1', applyPayload, {
+      idempotencyKey: 'frozen-accounting',
+    })).resolves.toEqual(receipt);
+  });
+
+  it('accepts half-hour service totals without accepting other fractions', async () => {
+    const receipt = { ...receiptFixture, official_service_hours: 24.5 };
+    vi.spyOn(transport, 'post')
+      .mockResolvedValueOnce(envelope(receipt))
+      .mockResolvedValueOnce(envelope({ ...receipt, official_service_hours: 24.25 }));
+
+    const apply = () => orderActualStartClient.apply('CASE/1', applyPayload, {
+      idempotencyKey: 'half-hour-service',
+    });
+    await expect(apply()).resolves.toEqual(receipt);
+    await expect(apply()).rejects.toBeInstanceOf(ApiDecodeError);
+  });
+
   it('accepts a date-only preview and result without downstream versions', async () => {
     const dateOnlyPreview = {
       operation: 'date_only',

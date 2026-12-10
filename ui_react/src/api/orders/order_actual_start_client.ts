@@ -182,6 +182,7 @@ const ActualStartReschedulePreviewSchema = z.strictObject({
   scheduling: SchedulingGenerationSchema,
   lifecycle_impact: LifecycleImpactSchema,
   service_date_adjustment_reset: ServiceDateAdjustmentResetSchema.nullish(),
+  accounting_freeze_reminder: z.string().nullish(),
   preview_fingerprint: FingerprintSchema,
 });
 
@@ -215,8 +216,9 @@ const ActualStartRescheduleReceiptSchema = z.strictObject({
   cancelled_assignment_ids: z.array(PositiveIntegerSchema),
   created_assignment_keys: z.array(z.string().min(1)),
   official_service_day_count: NonnegativeIntegerSchema,
-  official_service_hours: NonnegativeIntegerSchema,
+  official_service_hours: z.number().nonnegative().multipleOf(0.5),
   service_date_adjustment_reset: ServiceDateAdjustmentResetSchema.nullish(),
+  accounting_freeze_reminder: z.string().nullish(),
   preview_fingerprint: FingerprintSchema,
 });
 
