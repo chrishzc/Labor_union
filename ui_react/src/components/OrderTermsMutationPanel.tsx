@@ -187,6 +187,9 @@ function conflictMessage(error: unknown): string | null {
   if (code === 'confirmed_service_dates_reconfirmation_required') {
     return '本案已有服務日期；變更服務天數前，請在本面板精算完整替代日期並填寫人員分配；本次未儲存任何變更。';
   }
+  if (code === 'service_time_terms_required' || code === 'service_time_terms_incomplete') {
+    return '缺少每日服務時段，這次沒有儲存。請補齊開始與結束時間，若隔天才結束，請將「結束時間是否跨日」設為「隔日」後再儲存。';
+  }
   if (code === 'scheduling_reallocation_required') return '請填寫每個既有指派的新服務天數，合計須等於新合約天數，再重新檢查。';
   if (code === 'service_data_locked') return '服務條件已鎖定，本次未儲存；請保留已完成服務與帳務歷史。';
   if (code === 'service_started_replacement_blocked' || code === 'started_service_change_unlock_required') {
@@ -219,9 +222,9 @@ function definiteTermsRejectionMessage(error: unknown): string | null {
   if (!(error instanceof OrderMutationError) || ![400, 401, 403, 404, 409, 422].includes(error.status)) return null;
   const code = /^[a-z][a-z0-9_]{0,95}$/.test(error.code) ? `（原因代碼：${error.code}）` : '';
   const message = error.isBackendGap || error.message === 'Orders Terms request was rejected.'
-    ? '服務條件未通過檢查，請核對填寫內容及目前案件狀態。'
+    ? '服務條件未儲存，系統沒有指出要修正哪一欄。請聯絡管理員查核。'
     : error.message;
-  return `${message}${code}`;
+  return code ? `${message} ${code}` : message;
 }
 
 export const OrderTermsMutationPanel: FC<OrderTermsMutationPanelProps> = (props) => {

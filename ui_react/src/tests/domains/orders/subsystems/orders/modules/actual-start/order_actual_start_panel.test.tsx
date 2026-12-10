@@ -5,7 +5,7 @@ import { OrderActualStartPanel } from '../../../../../../../components/OrderActu
 import { ordersQueryClient } from '../../../../../../../api/orders/order_query_client';
 import { orderActualStartClient } from '../../../../../../../api/orders/order_actual_start_client';
 import { ordersMutationClient } from '../../../../../../../api/orders/order_mutation_client';
-import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
+import { ApiDecodeError, ApiHttpError } from '../../../../../../../api/shared/typed_errors';
 import { orderMutationFlowStore } from '../../../../../../../adapters/orders/order_mutation_flow_store';
 import { UnsavedChangesProvider, useUnsavedNavigation } from '../../../../../../../components/UnsavedChanges';
 
@@ -145,6 +145,17 @@ it('requires explicit date-only reset confirmation and waits for canonical dates
   expect(apply).toHaveBeenCalledExactlyOnceWith(caseNo, expect.objectContaining({
     operation: 'date_only', reset_service_date_adjustments: true,
   }), { idempotencyKey: expect.any(String) });
+});
+
+it('explains an unreadable preview without showing the raw decoder message', async () => {
+  const { apply } = setupDateOnly('PREVIEW-DECODE');
+  vi.mocked(orderActualStartClient.preview).mockRejectedValue(new ApiDecodeError('Unrecognized key: internal_field'));
+  render(<OrderActualStartPanel caseNo="PREVIEW-DECODE" />);
+  await startSave();
+  const alert = await screen.findByRole('alert');
+  expect(alert).toHaveTextContent('無法讀取實際開始日的預覽，本次未儲存');
+  expect(alert).not.toHaveTextContent('internal_field');
+  expect(apply).not.toHaveBeenCalled();
 });
 
 it('unlocks after a definite database constraint rejection', async () => {

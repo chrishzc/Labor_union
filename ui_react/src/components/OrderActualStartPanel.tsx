@@ -9,7 +9,7 @@ import { shiftCalendarDate } from '../../../line/static/service-date-calendar.js
 import type { ActualStart } from '../api/orders/order_query_schemas';
 import { orderActualStartClient, type ActualStartPreview } from '../api/orders/order_actual_start_client';
 import { OrderMutationError } from '../api/orders/order_mutation_errors';
-import { ApiHttpError } from '../api/shared/typed_errors';
+import { ApiDecodeError, ApiHttpError } from '../api/shared/typed_errors';
 import { orderMutationFlowStore, type ActualStartCommand } from '../adapters/orders/order_mutation_flow_store';
 import { actualStartPreviewInputDate, saveServiceDateReset } from '../adapters/orders/service_date_start_flow';
 
@@ -26,13 +26,23 @@ interface Props {
 type Phase = 'idle' | 'loading' | 'previewing' | 'applying' | 'outcome_unknown' | 'observation_failed' | 'observed';
 const subscribeActualStart = (listener: () => void) => orderMutationFlowStore.subscribe(listener);
 const actualStartErrorMessage = (caught: unknown, fallback: string) => {
-  if (caught instanceof OrderMutationError) {
-    const fields = caught.fieldErrors.map((item) => item.field).join('、');
-    const suffix = fields ? `${caught.code}：${fields}` : caught.code;
-    return `${caught.message}（${suffix}）`;
-  }
-  if (caught instanceof ApiHttpError) {
-    return `${caught.message}（${caught.code}）`;
+  if (caught instanceof ApiDecodeError) return fallback;
+  if (caught instanceof OrderMutationError || caught instanceof ApiHttpError) {
+    switch (caught.code) {
+      case 'service_time_terms_incomplete':
+        return '本案缺少每日服務時段。請先到「服務條件」補齊起訖時間，再預覽實際開始日。';
+      case 'actual_start_staff_schedule_conflict':
+        return '新排班與月嫂的其他班次重疊。請調整日期或時段後，再預覽排班。';
+      case 'actual_start_staff_ineligible_blocked':
+        return '目前的月嫂不符合這次排班條件。請先核對案件的月嫂指派，再預覽排班。';
+      case 'scheduling_service_dates_invalid':
+      case 'actual_start_confirmed_dates_invalid':
+        return '正式服務日期不完整或與新班表不符。請先核對「服務日期」，再預覽排班。';
+      case 'service_data_locked':
+        return '服務資料已鎖定，不能從這裡更改實際開始日。請先確認案件狀態或使用可用的正式更正入口。';
+    }
+    const code = /^[a-z][a-z0-9_]{0,95}$/.test(caught.code) ? `（原因代碼：${caught.code}）` : '';
+    return `${caught.message}${code}`;
   }
   return caught instanceof Error ? caught.message : fallback;
 };
@@ -173,7 +183,7 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
         setMissingAssignments(missingAssignments);
         setError(missingAssignments
           ? '目前缺少可接續的正式或歷史服務安排，本次未變更日期。請回服務日期入口輸入此次開始日並核對；歷史案件若仍缺少既定人員或排休資料，須先補齊該項資料。'
-          : actualStartErrorMessage(caught, '實際開始日確認失敗。'));
+          : actualStartErrorMessage(caught, '無法讀取實際開始日的預覽，本次未儲存。請重新開啟案件再試；若仍失敗，請回報管理員。'));
         setPhase('idle');
       }
     }
@@ -198,7 +208,7 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
       setCheckedDates(selectedDates);
       setPreview(data);
     } catch (caught) {
-      if (isActive(request, caseNo)) setError(actualStartErrorMessage(caught, '排班預覽失敗。'));
+      if (isActive(request, caseNo)) setError(actualStartErrorMessage(caught, '無法讀取排班預覽，本次未儲存。請重新開啟案件再試。'));
     } finally {
       if (isActive(request, caseNo)) setPhase('idle');
     }
@@ -296,12 +306,12 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
         orderMutationFlowStore.setActualStart(caseNo, { status: 'outcome_unknown', command, receipt: null,
           error: recoveringUnknown
             ? '實際開始日結果仍未確認；請恢復權限後以原操作重新確認。'
-            : `實際開始日套用結果未明；保留原操作，只能使用相同內容與原冪等鍵重新確認：${caught instanceof Error ? caught.message : '未知錯誤'}` });
+            : '實際開始日是否儲存尚未確認。請點「以原操作重新確認實際開始日」，不要另外送一筆。' });
         if (isActive(request, caseNo)) {
           setPhase('outcome_unknown');
           setError(recoveringUnknown
             ? '實際開始日結果仍未確認；請恢復權限後以原操作重新確認。'
-            : `實際開始日套用結果未明；保留原操作，只能使用相同內容與原冪等鍵重新確認：${caught instanceof Error ? caught.message : '未知錯誤'}`);
+            : '實際開始日是否儲存尚未確認。請點「以原操作重新確認實際開始日」，不要另外送一筆。');
         }
       }
       inFlight.current.delete(caseNo);
@@ -399,6 +409,7 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
       {preview && (
         <>
           <p>實際開始：{preview.before_actual_start_date ?? '未確認'} → {preview.after_actual_start_date}</p>
+          {preview.accounting_freeze_reminder && <p role="status">{preview.accounting_freeze_reminder}</p>}
           {reset && <p>重排後為 {reset.service_dates.length} 天，每天 {reset.contracted_daily_hours} 小時。</p>}
           {reset && preview.operation === 'date_only' && <OrderReadOnlyServiceDateCalendar dates={reset.service_dates} />}
           {preview.operation === 'date_only'
