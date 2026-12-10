@@ -1,0 +1,146 @@
+name: Frontend full suite and API contract
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frontend-full-and-contract-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  openapi-zod-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OPENAPI_SCHEMA_PATH: /tmp/openapi.json
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - uses: astral-sh/setup-uv@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui_react/package-lock.json
+      - name: Export current backend OpenAPI without starting services
+        run: uv run --locked --no-dev python -m scripts.export_openapi_schema --output "$OPENAPI_SCHEMA_PATH"
+      - name: Install frontend dependencies
+        working-directory: ui_react
+        run: npm ci --ignore-scripts
+      - name: Check generated OpenAPI contracts with production Zod decoders
+        working-directory: ui_react
+        run: |
+          npm test -- src/tests/contracts/openapi_zod_contract.test.ts --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/openapi-vitest.json"
+          jq -e '.numTotalTests > 0 and .numPendingTests == 0 and .numTodoTests == 0' "$RUNNER_TEMP/openapi-vitest.json"
+
+  frontend-full-vitest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # Six existing Vitest cases consume real, same-run MySQL HTTP responses.
+    services:
+      mysql:
+        image: mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+          MYSQL_ROOT_HOST: "%"
+        ports: ["127.0.0.1:3307:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping --silent"
+          --health-interval=10s --health-timeout=5s --health-retries=10
+    env:
+      OPENAPI_SCHEMA_PATH: /tmp/openapi.json
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - uses: astral-sh/setup-uv@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui_react/package-lock.json
+      - name: Export current backend OpenAPI for the full frontend suite
+        run: uv run --locked --no-dev python -m scripts.export_openapi_schema --output "$OPENAPI_SCHEMA_PATH"
+      - name: Install frontend dependencies
+        working-directory: ui_react
+        run: npm ci --ignore-scripts
+      - name: Generate real API fixtures consumed by the frontend suite
+        env:
+          APP_ENV: development
+          ACCESS_CONTROL_PROFILE: local_auth
+          ENABLE_ADMIN_AUTH: "true"
+          DB_HOST: 127.0.0.1
+          DB_PORT: "3307"
+          DB_USER: root
+          DB_PASSWORD: ""
+          DB_SSL_MODE: disabled
+          HISTORICAL_ACCOUNTING_CONTRACT_PATH: ${{ runner.temp }}/finance-contract/historical-accounting.json
+          SUBSIDY_COVERAGE_CONTRACT_PATH: ${{ runner.temp }}/finance-contract/subsidy-coverage.json
+        run: |
+          set -euo pipefail
+          export PRICING_MYSQL=1
+          export DB_DATABASE="lu_test_frontend_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          uv run --locked python -m pytest -vv tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_pricing_mysql.py \
+            -k 'test_historical_accounting_query_http_reads_real_eligibility_without_writing or test_historical_accounting_conflicts_preserve_original_identity_cash_dates_and_balances or test_historical_accounting_requires_unique_assignment_end_for_missing_installment_date'
+
+          export SUBSIDY_CONFIRMATION_MYSQL=1
+          export DB_DATABASE="lu_test_subsidy_b_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          uv run --locked python - <<'PYSETUP'
+          import os
+          from argparse import Namespace
+
+          from scripts.bootstrap_disposable_mysql_schema import bootstrap
+
+          database = os.environ["DB_DATABASE"]
+          bootstrap(Namespace(host=os.environ["DB_HOST"], port=int(os.environ["DB_PORT"]),
+                              user=os.environ["DB_USER"], password=os.environ["DB_PASSWORD"],
+                              database=database, confirm_database=database))
+          PYSETUP
+          uv run --locked python -m pytest -vv tests/domains/finance-import/subsystems/finance-import/integration/test_subsidy_confirmation_mysql.py::test_subsidy_coverage_written_by_last_original_entry
+
+          export DB_DATABASE="lu_test_frontend_fi_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          export LABOR_UNION_TEST_MYSQL_DATABASE="$DB_DATABASE"
+          export LABOR_UNION_TEST_MYSQL_HOST="$DB_HOST" LABOR_UNION_TEST_MYSQL_PORT="$DB_PORT"
+          export LABOR_UNION_TEST_MYSQL_USER="$DB_USER" LABOR_UNION_TEST_MYSQL_PASSWORD="$DB_PASSWORD"
+          # The source-review case initializes the isolated schema before exercising the real routes.
+          uv run --locked python -m pytest -vv --basetemp "$RUNNER_TEMP/finance-exchange" \
+            tests/test_finance_source_review_mysql_e2e.py::test_t11_source_review_query_apply_and_replay \
+            tests/test_finance_import_staging_persistent_mysql_e2e.py::test_workbook_api_preview_reaches_react_without_formal_posting
+          mapfile -t preview < <(find "$RUNNER_TEMP/finance-exchange" -type f -name preview-exchange.json)
+          mapfile -t review < <(find "$RUNNER_TEMP/finance-exchange" -type f -name review-exchange.json)
+          test "${#preview[@]}" -eq 1
+          test "${#review[@]}" -eq 1
+          for evidence in "${preview[0]}" "${review[0]}" "$HISTORICAL_ACCOUNTING_CONTRACT_PATH" \
+            "$SUBSIDY_COVERAGE_CONTRACT_PATH" "${SUBSIDY_COVERAGE_CONTRACT_PATH%.json}"-{multi,ambiguous}.json; do
+            test -s "$evidence"
+          done
+          {
+            echo "FI_PREVIEW_EXCHANGE=${preview[0]}"
+            echo "FI_REVIEW_EXCHANGE=${review[0]}"
+            echo "HISTORICAL_ACCOUNTING_CONTRACT_PATH=$HISTORICAL_ACCOUNTING_CONTRACT_PATH"
+            echo "SUBSIDY_COVERAGE_CONTRACT_PATH=$SUBSIDY_COVERAGE_CONTRACT_PATH"
+          } >> "$GITHUB_ENV"
+      - name: Run every frontend test
+        working-directory: ui_react
+        run: |
+          npm test -- --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/full-vitest.json"
+          jq -e '.numTotalTests > 0 and .numPendingTests == 0 and .numTodoTests == 0' "$RUNNER_TEMP/full-vitest.json"
+      - name: Build
+        working-directory: ui_react
+        run: npm run build
+      - name: Lint
+        working-directory: ui_react
+        run: npm run lint

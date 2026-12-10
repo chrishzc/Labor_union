@@ -16,7 +16,7 @@ const AssignmentSchema = z.object({
   service_dates: z.array(DateSchema),
 });
 
-const QuerySchema = z.object({
+export const OfficialServiceDateQuerySchema = z.object({
   case_no: z.string(),
   order_version: z.number().int(),
   scheduling_version: z.number().int(),
@@ -43,7 +43,7 @@ const QuerySchema = z.object({
   })),
 });
 
-const PreviewSchema = QuerySchema.extend({
+export const OfficialServiceDatePreviewSchema = OfficialServiceDateQuerySchema.extend({
   proposed_assignments: z.array(z.object({
     assignment_id: z.number().int().positive(),
     service_dates: z.array(DateSchema),
@@ -53,7 +53,7 @@ const PreviewSchema = QuerySchema.extend({
   preview_fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
 });
 
-const ReceiptSchema = z.object({
+export const OfficialServiceDateReceiptSchema = z.object({
   case_no: z.string(),
   order_version: z.number().int(),
   scheduling_version: z.number().int(),
@@ -67,7 +67,7 @@ const ReceiptSchema = z.object({
   accounting_freeze_reminder: z.string().nullable().optional(),
 });
 
-const AttributionPreviewSchema = z.object({
+export const HistoricalServiceAttributionPreviewSchema = z.object({
   case_no: z.string(),
   order_version: z.number().int(),
   scheduling_version: z.number().int(),
@@ -84,12 +84,12 @@ const AttributionPreviewSchema = z.object({
     paid_ntd: z.number().int(), recovery_increase_ntd: z.number().int(),
   })),
 });
-export type AttributionPreview = z.infer<typeof AttributionPreviewSchema>;
+export type AttributionPreview = z.infer<typeof HistoricalServiceAttributionPreviewSchema>;
 const FundingSourceSchema = z.object({
   staff_id: z.number().int(), kind: z.enum(['client', 'subsidy', 'unsplit']),
   amount_ntd: z.number().int(), settled_ntd: z.number().int().nullable(),
 });
-const FundingReviewSchema = z.discriminatedUnion('pending', [
+export const HistoricalServiceFundingReviewSchema = z.discriminatedUnion('pending', [
   z.object({ pending: z.literal(false) }),
   z.object({
     pending: z.literal(true), preview_fingerprint: z.string(), subsidy_ntd: z.number().int(),
@@ -100,7 +100,7 @@ const FundingReviewSchema = z.discriminatedUnion('pending', [
     installments: z.array(FundingSourceSchema.extend({ payable_ntd: z.number().int(), recovery_ntd: z.number().int() })),
   }),
 ]);
-export type AttributionFundingReview = Extract<z.infer<typeof FundingReviewSchema>, { pending: true }>;
+export type AttributionFundingReview = Extract<z.infer<typeof HistoricalServiceFundingReviewSchema>, { pending: true }>;
 export type AttributionFundingInput = { selections: { assignment_id: number; subsidy_ntd: number }[]; evidence: string };
 export type AttributionMove = {
   source_assignment_id: number;
@@ -124,8 +124,8 @@ export type AttributionChange = {
   expected_substitute_request_version?: number;
 };
 
-export type OfficialDateQuery = z.infer<typeof QuerySchema>;
-export type OfficialDatePreview = z.infer<typeof PreviewSchema>;
+export type OfficialDateQuery = z.infer<typeof OfficialServiceDateQuerySchema>;
+export type OfficialDatePreview = z.infer<typeof OfficialServiceDatePreviewSchema>;
 export type OfficialDateSelection = { assignment_id: number; service_dates: string[] };
 
 function options(headers: Record<string, string> = {}) {
@@ -138,28 +138,28 @@ function path(caseNo: string) {
 
 export const officialServiceDateCorrectionClient = {
   async queryFundingReview(caseNo: string, signal: AbortSignal) {
-    return decodeEnvelope(FundingReviewSchema, await transport.get(
+    return decodeEnvelope(HistoricalServiceFundingReviewSchema, await transport.get(
       `/api/v1/orders/${encodeURIComponent(caseNo)}/service-attribution/funding-review`, { ...options(), signal },
     ));
   },
   async previewFundingReview(caseNo: string, input: AttributionFundingInput) {
-    return decodeEnvelope(FundingReviewSchema, await transport.post(
+    return decodeEnvelope(HistoricalServiceFundingReviewSchema, await transport.post(
       `/api/v1/orders/${encodeURIComponent(caseNo)}/service-attribution/funding-review/preview`, input, options(),
     ));
   },
   async applyFundingReview(caseNo: string, input: AttributionFundingInput, fingerprint: string, key: string) {
-    return decodeEnvelope(FundingReviewSchema, await transport.post(
+    return decodeEnvelope(HistoricalServiceFundingReviewSchema, await transport.post(
       `/api/v1/orders/${encodeURIComponent(caseNo)}/service-attribution/funding-review/apply`,
       { ...input, preview_fingerprint: fingerprint }, options({ 'Idempotency-Key': key, 'X-Correlation-ID': key }),
     ));
   },
   async previewAttribution(caseNo: string, change: AttributionChange) {
-    return decodeEnvelope(AttributionPreviewSchema, await transport.post(
+    return decodeEnvelope(HistoricalServiceAttributionPreviewSchema, await transport.post(
       `/api/v1/orders/${encodeURIComponent(caseNo)}/service-attribution/preview`, change, options(),
     ));
   },
   async applyAttribution(caseNo: string, change: AttributionChange, preview: AttributionPreview, reason: string, key: string, adoptCalculatedAmounts = false) {
-    return decodeEnvelope(ReceiptSchema, await transport.post(
+    return decodeEnvelope(OfficialServiceDateReceiptSchema, await transport.post(
       `/api/v1/orders/${encodeURIComponent(caseNo)}/service-attribution/apply`,
       { ...change, expected_order_version: preview.order_version, expected_scheduling_version: preview.scheduling_version,
         preview_fingerprint: preview.preview_fingerprint, reason, adopt_calculated_amounts: adoptCalculatedAmounts },
@@ -167,7 +167,7 @@ export const officialServiceDateCorrectionClient = {
     ));
   },
   async query(caseNo: string, request?: { signal?: AbortSignal }) {
-    return decodeEnvelope(QuerySchema, await transport.get(path(caseNo), { ...options(), signal: request?.signal }));
+    return decodeEnvelope(OfficialServiceDateQuerySchema, await transport.get(path(caseNo), { ...options(), signal: request?.signal }));
   },
   async preview(caseNo: string, assignments: OfficialDateSelection[]) {
     for (const assignment of assignments) {
@@ -177,12 +177,12 @@ export const officialServiceDateCorrectionClient = {
         }
       }
     }
-    return decodeEnvelope(PreviewSchema, await transport.post(
+    return decodeEnvelope(OfficialServiceDatePreviewSchema, await transport.post(
       `${path(caseNo)}/preview`, { assignments }, options(),
     ));
   },
   async apply(caseNo: string, preview: OfficialDatePreview, reason: string, idempotencyKey: string) {
-    return decodeEnvelope(ReceiptSchema, await transport.post(
+    return decodeEnvelope(OfficialServiceDateReceiptSchema, await transport.post(
       `${path(caseNo)}/apply`, {
         assignments: preview.proposed_assignments,
         expected_order_version: preview.order_version,

@@ -140,6 +140,9 @@ function verify(data: CaseAccounting, caseNo: string) {
   if(data.subsidy_plan)verifyPlan(data.subsidy_plan,caseNo);
   return data;
 }
+export const SubsidyPlanApplySchema = z.strictObject({case_no:z.string(),applied_version:z.number().int().positive(),plan:subsidyPlanSchema,manual_adjustment_reminder:z.string().nullable().optional()});
+export const ArrangementApplySchema = z.strictObject({case_no:z.string(),applied_version:z.number().int().positive(),arrangement:arrangementSchema});
+export const CaseAccountingWarningsSchema = z.array(caseDetail);
 export const financeAccountingClient = {
   async queryCaseList(request: FinanceCaseListRequest, signal?: AbortSignal): Promise<FinanceCaseListPage> {
     const params = new URLSearchParams();
@@ -158,16 +161,16 @@ export const financeAccountingClient = {
   },
   async previewSubsidyPlan(caseNo:string,command:SubsidyPlanCommand,signal?:AbortSignal){const result=decodePayload(envelope(subsidyPlanPreviewSchema),await transport.post(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting/subsidy-plan/preview`,command,options(signal))).data;if(result.case_no!==caseNo||result.scheme!==command.scheme||result.plan_version!==command.expected_version)throw new ApiDecodeError('補助方案預檢與目前案件或版本不一致。');return result;},
   async subsidyPlan(caseNo:string,signal?:AbortSignal){return verifyPlan(decodePayload(envelope(subsidyPlanSchema),await transport.get(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting/subsidy-plan`,options(signal))).data,caseNo);},
-  async saveSubsidyPlan(caseNo:string,command:SubsidyPlanCommand,key:string){const result=decodePayload(envelope(z.strictObject({case_no:z.string(),applied_version:z.number().int().positive(),plan:subsidyPlanSchema,manual_adjustment_reminder:z.string().nullable().optional()})),await transport.post(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting/subsidy-plan`,command,{...options(),headers:{'Idempotency-Key':key}})).data;if(result.case_no!==caseNo||result.applied_version!==command.expected_version+1||result.applied_version>result.plan.version)throw new ApiDecodeError('方案儲存結果與原操作不一致。');verifyPlan(result.plan,caseNo);return result;},
+  async saveSubsidyPlan(caseNo:string,command:SubsidyPlanCommand,key:string){const result=decodePayload(envelope(SubsidyPlanApplySchema),await transport.post(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting/subsidy-plan`,command,{...options(),headers:{'Idempotency-Key':key}})).data;if(result.case_no!==caseNo||result.applied_version!==command.expected_version+1||result.applied_version>result.plan.version)throw new ApiDecodeError('方案儲存結果與原操作不一致。');verifyPlan(result.plan,caseNo);return result;},
 
   async arrangement(caseNo:string,signal?:AbortSignal){return verifyArrangement(decodePayload(envelope(arrangementSchema),await transport.get(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting/arrangement`,options(signal))).data,caseNo);},
   async confirmArrangement(caseNo:string,command:ArrangementCommand,key:string){
-   const result=decodePayload(envelope(z.strictObject({case_no:z.string(),applied_version:z.number().int().positive(),arrangement:arrangementSchema})),await transport.post(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting/arrangement`,command,{...options(),headers:{'Idempotency-Key':key}})).data;
+   const result=decodePayload(envelope(ArrangementApplySchema),await transport.post(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting/arrangement`,command,{...options(),headers:{'Idempotency-Key':key}})).data;
    if(result.case_no!==caseNo||result.applied_version!==command.expected_version+1||result.applied_version>result.arrangement.version)throw new ApiDecodeError('安排儲存結果與原操作不一致。');
    verifyArrangement(result.arrangement,caseNo);return result;
   },
   async query(caseNo: string, signal?: AbortSignal, cache?: RequestCache) { return verify(decodePayload(envelope(caseDetail), await transport.get(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting`, options(signal, cache))).data, caseNo); },
-  async warnings(signal?: AbortSignal) { return decodePayload(envelope(z.array(caseDetail)), await transport.get('/api/v1/finance-import/accounting/warnings', options(signal))).data.map(row => verify(row, row.case_no)); },
+  async warnings(signal?: AbortSignal) { return decodePayload(envelope(CaseAccountingWarningsSchema), await transport.get('/api/v1/finance-import/accounting/warnings', options(signal))).data.map(row => verify(row, row.case_no)); },
   async dismiss(caseNo: string, source: AccountingWarning) {
     const { item_identity, kind, expected_ntd, actual_ntd, difference_ntd, source_version } = source;
     return verify(decodePayload(envelope(caseDetail), await transport.post(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/accounting/dismiss`, { item_identity, kind, expected_ntd, actual_ntd, difference_ntd, source_version }, options())).data, caseNo);
@@ -181,3 +184,5 @@ export const financeAccountingClient = {
     return verify(decodePayload(envelope(caseDetail), await transport.post(`/api/v1/finance-import/cases/${encodeURIComponent(caseNo)}/manual-supplement`, command, { ...options(), headers: { 'Idempotency-Key': key } })).data, caseNo);
   },
 };
+
+export { arrangementSchema as CaseArrangementSchema, subsidyPlanSchema as CaseSubsidyPlanSchema, subsidyPlanPreviewSchema as SubsidyPlanPreviewSchema, caseDetail as CaseAccountingSchema, receipt as StatementCommandReceiptSchema };

@@ -1,0 +1,201 @@
+// @vitest-environment node
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { beforeAll, expect, it } from 'vitest';
+import type { ZodType } from 'zod';
+import { orderContractBindings } from './openapi_orders_bindings';
+import { financeContractBindings } from './openapi_finance_bindings';
+import { responseSamples } from './openapi_response_samples';
+
+type Binding = {
+  method: string;
+  path: string;
+  status: string;
+  schemaName: string;
+  schema: ZodType;
+  envelope: 'data' | 'whole';
+};
+
+type Sample = ReturnType<typeof responseSamples>[number];
+type Schema = Record<string, unknown>;
+
+const repo = fileURLToPath(new URL('../../../../', import.meta.url));
+const venvPython = process.platform === 'win32'
+  ? join(repo, '.venv', 'Scripts', 'python.exe')
+  : join(repo, '.venv', 'bin', 'python');
+const python = process.env.OPENAPI_PYTHON ?? (existsSync(venvPython) ? venvPython : 'python');
+const bindings: readonly Binding[] = [...orderContractBindings, ...financeContractBindings];
+const label = (binding: Binding) => `${binding.method.toUpperCase()} ${binding.path} ${binding.status} → ${binding.schemaName}`;
+
+function record(value: unknown, context: string): Schema {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${context}: missing or invalid schema object`);
+  }
+  return value as Schema;
+}
+
+function resolveRef(document: Schema, schema: Schema, context: string): Schema {
+  const observed = new Set<string>();
+  while (typeof schema.$ref === 'string') {
+    const ref = schema.$ref;
+    if (!ref.startsWith('#/') || observed.has(ref)) throw new Error(`${context}: invalid local reference ${ref}`);
+    observed.add(ref);
+    schema = record(ref.slice(2).split('/').reduce<unknown>((current, key) => {
+      const name = decodeURIComponent(key).replaceAll('~1', '/').replaceAll('~0', '~');
+      return record(current, context)[name];
+    }, document), ref);
+  }
+  return schema;
+}
+
+function responseSchema(document: Schema, binding: Binding): Schema {
+  const context = label(binding);
+  const paths = record(document.paths, 'OpenAPI paths');
+  const path = record(paths[binding.path], context);
+  const operation = record(path[binding.method], context);
+  const responses = record(operation.responses, context);
+  const response = resolveRef(document, record(responses[binding.status], context), context);
+  const content = record(response.content, context);
+  const json = record(content['application/json'], context);
+  const schema = record(json.schema, context);
+  if (binding.envelope === 'whole') return schema;
+  const properties = record(resolveRef(document, schema, context).properties, context);
+  return record(properties.data, `${context} data`);
+}
+
+function schemaNames(schema: Schema): string {
+  if (typeof schema.$ref === 'string') return schema.$ref.split('/').at(-1) ?? schema.$ref;
+  const alternatives = schema.oneOf ?? schema.anyOf ?? schema.allOf;
+  if (Array.isArray(alternatives)) {
+    const names = alternatives.flatMap(value => {
+      const nested = record(value, 'OpenAPI schema branch');
+      return nested.type === 'null' ? [] : [schemaNames(nested)];
+    });
+    return [...new Set(names)].join(' | ') || 'inline schema';
+  }
+  return typeof schema.title === 'string' ? schema.title : 'inline schema';
+}
+
+function loadDocument(): Schema {
+  const dir = mkdtempSync(join(tmpdir(), 'union-openapi-'));
+  try {
+    const generated = join(dir, 'openapi.json');
+    const run = spawnSync(python, ['-m', 'scripts.export_openapi_schema', '--output', generated], {
+      cwd: repo,
+      encoding: 'utf8',
+      timeout: 45_000,
+    });
+    if (run.status !== 0) throw new Error(`OpenAPI export failed: ${run.error?.message ?? run.stderr}`);
+    const document: unknown = JSON.parse(readFileSync(generated, 'utf8'));
+    const suppliedPath = process.env.OPENAPI_SCHEMA_PATH;
+    if (suppliedPath && existsSync(resolve(suppliedPath))) {
+      const supplied: unknown = JSON.parse(readFileSync(resolve(suppliedPath), 'utf8'));
+      if (!isDeepStrictEqual(document, supplied)) {
+        console.warn('OPENAPI_SCHEMA_PATH is stale; using the new export from this checkout.');
+      }
+    }
+    return record(document, 'OpenAPI');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const validateProducerSamples = `
+import json
+import sys
+from jsonschema import Draft202012Validator
+
+payload = json.load(sys.stdin)
+errors = {}
+for group in payload["groups"]:
+    schema = {**group["schema"], "components": payload["components"]}
+    validator = Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
+    group_errors = []
+    for sample in group["samples"]:
+        problem = next(validator.iter_errors(sample["value"]), None)
+        if problem is not None:
+            path = ".".join(map(str, problem.absolute_path))
+            group_errors.append(f'{sample["label"]} at {path or "$"}: {problem.message}')
+    if group_errors:
+        errors[group["name"]] = group_errors
+json.dump(errors, sys.stdout, ensure_ascii=False)
+`;
+
+let document: Schema;
+const samplesByRoute = new Map<string, readonly Sample[]>();
+const producerFailures = new Map<string, string[]>();
+const preparationFailures = new Map<string, string>();
+const producerNames = new Map<string, string>();
+
+beforeAll(() => {
+  document = loadDocument();
+  if (bindings.length === 0 || new Set(bindings.map(label)).size !== bindings.length) {
+    throw new Error('OpenAPI decoder bindings must be nonempty and unique.');
+  }
+  const groups = bindings.flatMap(binding => {
+    const name = label(binding);
+    try {
+      const schema = responseSchema(document, binding);
+      producerNames.set(name, schemaNames(schema));
+      // BaseResponse.data may be null for errors; these bindings are the
+      // production decoders for the successful body after envelope handling.
+      const samples = responseSamples(document, schema).filter(sample => binding.envelope !== 'data' || sample.value !== null);
+      if (!samples.length) throw new Error('no usable successful response sample');
+      samplesByRoute.set(name, samples);
+      return [{ name, schema, samples }];
+    } catch (error) {
+      preparationFailures.set(name, error instanceof Error ? error.message : String(error));
+      return [];
+    }
+  });
+  const run = spawnSync(python, ['-c', validateProducerSamples], {
+    cwd: repo,
+    input: JSON.stringify({ components: document.components, groups }),
+    encoding: 'utf8',
+    timeout: 45_000,
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  if (run.status !== 0) throw new Error(`OpenAPI sample verification failed: ${run.error?.message ?? run.stderr}`);
+  const failures = record(JSON.parse(run.stdout), 'producer validation');
+  for (const [name, errors] of Object.entries(failures)) {
+    if (!Array.isArray(errors) || errors.some(error => typeof error !== 'string')) throw new Error('Invalid producer validation result');
+    producerFailures.set(name, errors);
+  }
+}, 120_000);
+
+function consumerIssues(binding: Binding, sample: Sample): string[] {
+  const result = binding.schema.safeParse(sample.value);
+  return result.success ? [] : result.error.issues.map(issue =>
+    `${sample.label} at ${issue.path.join('.') || '$'}: ${issue.message}`,
+  );
+}
+
+for (const binding of bindings) {
+  it(label(binding), () => {
+    const name = label(binding);
+    const context = `${name}; OpenAPI ${producerNames.get(name) ?? 'unresolved'} → Zod ${binding.schemaName}`;
+    expect(preparationFailures.get(name), context).toBeUndefined();
+    expect(producerFailures.get(name), `${context}: generator produced out-of-contract samples`).toBeUndefined();
+    const samples = samplesByRoute.get(name);
+    if (!samples) throw new Error(`${name}: samples were not generated`);
+    expect(samples.flatMap(sample => consumerIssues(binding, sample)).slice(0, 24), context).toEqual([]);
+  });
+}
+
+it('rejects an injected unknown field in the actual-start production decoder', () => {
+  const binding = orderContractBindings.find(item => item.path.endsWith('/actual-start/preview'));
+  if (!binding) throw new Error('Actual-start preview binding is required');
+  const samples = samplesByRoute.get(label(binding));
+  const sample = samples?.find(item => item.value !== null && typeof item.value === 'object'
+    && 'operation' in item.value && item.value.operation === 'date_only');
+  if (!sample) throw new Error('Actual-start date-only preview sample was not generated');
+  expect(consumerIssues(binding, sample)).toEqual([]);
+  const mutated = { ...record(sample.value, 'date-only sample'), __undeclared_contract_field: true };
+  expect(consumerIssues(binding, { label: 'injected field', value: mutated }).join('\n'))
+    .toContain('__undeclared_contract_field');
+});
+

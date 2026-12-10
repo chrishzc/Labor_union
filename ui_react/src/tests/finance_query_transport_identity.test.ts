@@ -137,15 +137,20 @@ describe('Finance query transport identity', () => {
     });
   });
 
-  it('preserves the caller AbortSignal on a Finance Import GET', async () => {
+  it('aborts an in-flight Finance Import GET when its only caller cancels', async () => {
     const controller = new AbortController();
-    globalThis.fetch = vi.fn().mockResolvedValueOnce(response(FINANCE_BATCH_RESPONSE));
+    globalThis.fetch = vi.fn().mockImplementation((_url, init?: RequestInit) => (
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      })
+    ));
 
-    await financeImportQueryClient.listBatches({}, { signal: controller.signal });
-
+    const result = financeImportQueryClient.listBatches({}, { signal: controller.signal });
+    const cancelled = expect(result).rejects.toMatchObject({ code: 'FINANCE_IMPORT_ABORTED' });
     const fetchSignal = vi.mocked(globalThis.fetch).mock.calls[0]?.[1]?.signal;
     expect(fetchSignal?.aborted).toBe(false);
     controller.abort();
     expect(fetchSignal?.aborted).toBe(true);
+    await cancelled;
   });
 });

@@ -179,24 +179,27 @@ describe('staff directory client', () => {
     expect(globalThis.fetch).toHaveBeenCalledTimes(2);
   });
 
-  it('isolates concurrent list and search cursors while retaining duplicate protection per query', async () => {
-    let finishFirst!: (value: ReturnType<typeof response>) => void;
-    const delayed = new Promise<ReturnType<typeof response>>((resolve) => { finishFirst = resolve; });
-    globalThis.fetch = vi.fn().mockReturnValueOnce(delayed)
-      .mockResolvedValueOnce(response(STAFF_RESPONSE_ONE))
-      .mockResolvedValueOnce(response(STAFF_RESPONSE_TWO))
-      .mockResolvedValueOnce(response(STAFF_RESPONSE_TWO));
+  it('isolates concurrent pagination state per caller even when identical GETs share a fetch', async () => {
+    globalThis.fetch = vi.fn().mockImplementation(async (url: string) => (
+      response(url.includes('after_id=12') ? STAFF_RESPONSE_TWO : STAFF_RESPONSE_ONE)
+    ));
     const client = createStaffDirectoryClient();
     const list = { signal: new AbortController().signal };
     const search = { signal: new AbortController().signal };
-    const listRequest = client.queryPage({}, list);
-    await expect(client.queryPage({}, search)).resolves.toEqual(STAFF_RESPONSE_ONE.data);
-    finishFirst(response(STAFF_RESPONSE_ONE));
-    await expect(listRequest).resolves.toEqual(STAFF_RESPONSE_ONE.data);
-    await expect(client.queryPage({ afterId: 12 }, list)).resolves.toEqual(STAFF_RESPONSE_TWO.data);
-    await expect(client.queryPage({ afterId: 12 }, search)).resolves.toEqual(STAFF_RESPONSE_TWO.data);
+
+    await expect(Promise.all([
+      client.queryPage({}, list),
+      client.queryPage({}, search),
+    ])).resolves.toEqual([STAFF_RESPONSE_ONE.data, STAFF_RESPONSE_ONE.data]);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    await expect(Promise.all([
+      client.queryPage({ afterId: 12 }, list),
+      client.queryPage({ afterId: 12 }, search),
+    ])).resolves.toEqual([STAFF_RESPONSE_TWO.data, STAFF_RESPONSE_TWO.data]);
     await expect(client.queryPage({ afterId: 12 }, list)).rejects.toBeInstanceOf(StaffDirectoryValidationError);
-    expect(globalThis.fetch).toHaveBeenCalledTimes(4);
+    await expect(client.queryPage({ afterId: 12 }, search)).rejects.toBeInstanceOf(StaffDirectoryValidationError);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(globalThis.fetch).mock.calls[1][0]).toBe('/api/v1/staff/summaries?page_size=200&after_id=12');
   });
 
   it('validates bounds and supports an empty page', async () => {

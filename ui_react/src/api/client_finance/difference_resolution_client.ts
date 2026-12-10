@@ -30,3 +30,5 @@ export const differenceResolutionClient={
     return res.data;
   },
 };
+
+export { clientView as ClientDifferenceSchema, payrollView as PayrollAmountSchema, staffView as StaffRecoveryDispositionSchema };

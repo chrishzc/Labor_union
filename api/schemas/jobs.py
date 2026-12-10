@@ -6,6 +6,7 @@ Description: 定義背景工作狀態與安全觀察的公開傳輸契約。
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
 from shared_kernel.errors import ErrorCategory
 
 _JobCommandType = Literal[
@@ -58,7 +59,7 @@ JobTerminalOutcomeView = Annotated[
 class JobResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    job_id: str
+    job_id: str = Field(min_length=1, max_length=191)
     status: _JobStatus
     command_type: _JobCommandType
     attempt_count: int = Field(ge=0)
@@ -68,13 +69,13 @@ class JobResponse(BaseModel):
 class JobAcceptedResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    job_id: str
-    status_url: str
+    job_id: str = Field(min_length=1, max_length=191)
+    status_url: str = Field(min_length=1)
 
 class JobStatusResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    job_id: str
+    job_id: str = Field(min_length=1, max_length=191)
     status: _JobStatus
 
 
