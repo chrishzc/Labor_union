@@ -16,3 +16,22 @@
 2. 同一合法檔案由兩位管理員匯入，`DataImportPage.tsx:116–122,199–205` 為月嫂檔案以 digest 產生同一鍵。若第一筆仍持鎖，第二筆等待超過 repository 的 5 秒上限，採納服務回 `staff_historical_workbook_lock_timeout`；同一個全域 fallback 會換成通用 503，沒有 Retry-After 時 retryable 為 false。mapper 原碼的 `_lock_timeout` 分支因此進不去，`DataImportPage.tsx:38–46,237–245` 也不會進同鍵續查。這不是已證實重複入帳；問題是 UI 誤把尚未確認當一般失敗，和 503 文案所說的原操作續查不一致。
 
 修復時先用具名業務錯誤回正式信封，再讓生產 mapper 保留已知錯誤原因及 lock timeout 的待確認語意；不得把所有 422 當可重試。隔離驗收：錯工作簿得到明確工作表原因且零 Apply；同鍵持鎖時可保留原鍵續查，釋鎖後讀到原收據且不重複採納；正常合法檔案仍可依原流程匯入。測試用同回合真 HTTP 回應，不用手填已被全域邊界消去的 code。完整驗證待修復階段執行。
+
+
+## 帳號權限：五個 Root 寫入入口
+
+固定同一 main。導覽只向 Root 顯示（`MasterLayout.tsx:106–112`），五條正式 API 各自使用 `require_root`（`account_center.py:74–167`）。以既有正常工作人員帳號及 Root 合法管理流程核對，未操作任何帳號。
+
+| 實際操作 | 固定版證據 |
+| --- | --- |
+| 建立工作人員帳號 | `AccountManagementPage.tsx:133–144,231–263`；`authentication_session.py:446–510` 先查原收據，正式建帳與收據同交易。正常同名重複輸入無法辨識實際拒絕理由，見下。 |
+| 停權／啟用同一個狀態切換 | `AccountManagementPage.tsx:146–154,371–380` 對既有非 Root 帳號取反、帶預期版本；`authentication_session.py:533–558` 停權同交易撤銷工作階段。 |
+| 重設密碼 | 畫面確認且至少十字元（`AccountManagementPage.tsx:265–301`），`authentication_session.py:563–589` 只對非 Root 目標，改密碼雜湊、撤銷工作階段與寫受保護收據同交易。 |
+| 重設 MFA | `AccountManagementPage.tsx:228,354–362`；`authentication_session.py:623–652` 撤銷因素與既有工作階段、保留同鍵收據，未實測登入後重新綁定。 |
+| 強制登出 | `AccountManagementPage.tsx:228,363–370`；`authentication_session.py:594–618` 版本遞增與工作階段撤銷同交易，同鍵先讀收據；未實測舊工作階段失效。 |
+
+**確認缺口：重複帳號已被拒絕，畫面卻建議當成結果未明重試。** 以 Root 重建一個既有非 Root 使用者名稱，是正常表單可達的拒絕路徑。DB 唯一鍵衝突在 `authentication_session.py:483–507` 映射為具體原因，`account_center.py:92–95,195–205` 卻回通用 `admin_account_conflict`，而 `AccountManagementPage.tsx:38–44,115–130` 又把任何 `CONFLICT` 說成「資料已更新，請重新整理後再操作」。實際應提示換一個帳號名稱，不能歸類為舊版本或不明結果。
+
+**確認缺口：清冊刷新不能更新已開抽屜的版本。** 兩個合法 Root 操作頁在同非 Root 帳號上操作，A 已完成狀態變更、B 再送時由 `authentication_session.py:678–687` 明確安全拒絕。B 的抽屜仍保留舊 `commandTarget.user`（`AccountManagementPage.tsx:65,81–88,146–154,225–301`），刷新只換清冊（:98–113,215–221），不會更新該抽屜的操作版本或目標狀態。關閉再開可復原；否則同一抽屜再送仍衝突。不能為了解卡而自動重送或悄悄反轉停權／啟用的意圖。
+
+回歸：隔離帳號透過正常 API 建立後，以 Root 重送同名但不同意圖，驗證 409 具名原因、沒有第二帳號／收據；以兩個合法表單製造並行版本變更並用真 HTTP 回應驗證拒絕後的同頁讀回、重新確認及下一次成功。另保留真正未知結果使用原鍵，以及非 Root 帳號管理被拒絕的反例。未跑瀏覽器、MySQL 或 CI；只存證，不改程式。
