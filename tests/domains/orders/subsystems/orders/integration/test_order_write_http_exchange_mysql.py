@@ -49,7 +49,9 @@ from infrastructure.mysql.service_date_confirmation_repository import MySqlServi
 from infrastructure.mysql.service_start_repository import MySqlServiceStartRepository
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from scripts.bootstrap_disposable_mysql_schema import bootstrap
+from scripts.migrate_preserved_database_additive_schema import _normalize_check_contract, split_sql
 from shared_kernel.clock import FixedBusinessClock, TAIPEI_TIME_ZONE
+from shared_kernel.migration_release import load_migration_release_manifest
 from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.jobs.command_application import DurableJobCommandApplication
 from subsystems.jobs.durable_job_worker import DurableJobWorker
@@ -355,11 +357,17 @@ def _assignment(exchange: _Exchange, connection, open_connection, monkeypatch: p
     assert exchange.record("assignment_queued_readback", path) == query
     connection.rollback()
 
+    balances_before = _assignment_accounting_snapshot(connection)
+    connection.rollback()
+    _upgrade_assignment_receipt_check(connection)
     handler_tracebacks: list[str] = []
+    applied: list[tuple[dict[str, Any], dict[str, Any]]] = []
 
     def run_assignment(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
         try:
-            return assignment_plan_apply_handler(payload)
+            result, reference = assignment_plan_apply_handler(payload)
+            applied.append((deepcopy(payload), result))
+            return result, reference
         except Exception:
             handler_tracebacks.append(traceback.format_exc())
             raise
@@ -376,6 +384,22 @@ def _assignment(exchange: _Exchange, connection, open_connection, monkeypatch: p
         assert completed is not None
         assert completed.status == "succeeded", (completed.error_payload, "\n".join(handler_tracebacks))
         assert completed.result_reference == f"assignment_plan:{_ASSIGNMENT_CASE}"
+        (command, result), = applied
+        persisted = _assignment_apply_receipt(worker_connection, command["idempotency_key"])
+        assert persisted["case_no"] == _ASSIGNMENT_CASE
+        assert persisted["preview_fingerprint"] == preview["preview_fingerprint"]
+        assert persisted["expected_order_version"] == query["order_version"]
+        assert persisted["resulting_order_version"] == query["order_version"] + 1
+        assert persisted["expected_scheduling_version"] == query["scheduling_version"]
+        assert persisted["resulting_scheduling_version"] == query["scheduling_version"] + 1
+        for owner in ("client_finance", "payroll"):
+            key = f"{owner}_version"
+            assert persisted[f"expected_{key}"] == persisted[f"resulting_{key}"] == query[key]
+        worker_connection.rollback()
+        replay, reference = assignment_plan_apply_handler(command)
+        assert (replay, reference) == (result, completed.result_reference)
+        assert _assignment_apply_receipt(worker_connection, command["idempotency_key"]) == persisted
+        worker_connection.rollback()
 
     readback = exchange.client.get(path)
     assert readback.status_code == 200, readback.text
@@ -384,7 +408,105 @@ def _assignment(exchange: _Exchange, connection, open_connection, monkeypatch: p
     current, = updated["assignments"]
     assert current["assignment_id"] != old["assignment_id"]
     assert {key: current[key] for key in body["segments"][0]} == body["segments"][0]
+    assert _assignment_accounting_snapshot(connection) == balances_before
     connection.rollback()
+    _assert_assignment_receipt_check_matrix(connection, persisted)
+
+
+def _assignment_accounting_snapshot(connection):
+    with connection.cursor() as cursor:
+        snapshot = []
+        for table, key in (
+            ("client_finance_accounts", "case_no"),
+            ("payroll_case_accounts", "case_no"),
+            ("client_obligations", "obligation_identity"),
+            ("staff_obligations", "obligation_identity"),
+            ("client_finance_amount_controls", "obligation_identity"),
+        ):
+            cursor.execute(f"SELECT * FROM {table} WHERE case_no=%s ORDER BY {key}", (_ASSIGNMENT_CASE,))
+            snapshot.append(cursor.fetchall())
+        return tuple(snapshot)
+
+
+def _assignment_apply_receipt(connection, key):
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT * FROM assignment_plan_apply_receipts WHERE idempotency_key=%s", (key,))
+        rows = cursor.fetchall()
+    (receipt,) = rows
+    return receipt
+
+
+def _upgrade_assignment_receipt_check(connection):
+    # Exercise the preserve-data artifact against the actual predecessor shape.
+    # This connection belongs solely to _disposable_mysql's generated schema.
+    root = Path(__file__).resolve().parents[6]
+    part = root / "db/schema_parts"
+    source = (part / "119_assignment_plan_workflow.sql").read_text(encoding="utf-8")
+    check = "chk_assignment_plan_receipt_versions"
+    old_check = source.split(f"CONSTRAINT {check}", 1)[1].split(",\n    CONSTRAINT", 1)[0].strip()
+    artifact = "1093_assignment_plan_receipt_versions.sql"
+    release_path = root / "db/migration_releases/labor_union_2026_12_10_assignment_plan_receipt_versions_v1.json"
+    release = load_migration_release_manifest(release_path, root)
+    (upgrade,) = split_sql((part / artifact).read_text(encoding="utf-8"))
+    expected = release.owned_object_descriptors(root)[artifact]["checks"][("assignment_plan_apply_receipts", check)]
+    def current_check(cursor):
+        cursor.execute(
+            "SELECT c.CHECK_CLAUSE AS clause FROM information_schema.CHECK_CONSTRAINTS c "
+            "JOIN information_schema.TABLE_CONSTRAINTS t "
+            "USING (CONSTRAINT_SCHEMA, CONSTRAINT_NAME) "
+            "WHERE t.CONSTRAINT_SCHEMA=DATABASE() AND t.TABLE_NAME='assignment_plan_apply_receipts' "
+            "AND t.CONSTRAINT_NAME=%s AND t.CONSTRAINT_TYPE='CHECK' AND t.ENFORCED='YES'",
+            (check,),
+        )
+        return _normalize_check_contract(cursor.fetchone()["clause"])
+
+    with connection.cursor() as cursor:
+        expected = _normalize_check_contract(expected)
+        assert current_check(cursor) == expected
+        cursor.execute(
+            f"ALTER TABLE assignment_plan_apply_receipts DROP CHECK {check}, ADD CONSTRAINT {check} {old_check}"
+        )
+        assert current_check(cursor) != expected
+        cursor.execute(upgrade)
+        assert current_check(cursor) == expected
+
+
+def _assert_assignment_receipt_check_matrix(connection, receipt):
+    columns = tuple(key for key in receipt if key not in {"id", "created_at"})
+    template = dict(receipt)
+    for key in ("cancelled_assignment_ids", "created_assignment_keys"):
+        if not isinstance(template[key], str):
+            template[key] = json.dumps(template[key])
+    insert = (
+        f"INSERT INTO assignment_plan_apply_receipts ({','.join(columns)}) "
+        f"VALUES ({','.join(['%s'] * len(columns))})"
+    )
+    # Same real FK anchors, independent expected outcomes, rolled back after each probe.
+    cases = (
+        ((1, 1, 0, 0), True),
+        ((1, 1, 1, 0), True),
+        ((1, 1, 0, 1), True),
+        ((1, 1, 1, 1), True),
+        ((0, 1, 0, 0), False),
+        ((1, 0, 0, 0), False),
+        ((1, 1, 2, 0), False),
+        ((1, 1, 0, 2), False),
+    )
+    for index, (deltas, allowed) in enumerate(cases):
+        row = {**template, "idempotency_key": f"assignment-check-probe-{index}"}
+        for owner, delta in zip(("order", "scheduling", "client_finance", "payroll"), deltas, strict=True):
+            row[f"resulting_{owner}_version"] = row[f"expected_{owner}_version"] + delta
+        with connection.cursor() as cursor:
+            try:
+                if allowed:
+                    cursor.execute(insert, tuple(row[key] for key in columns))
+                    assert cursor.rowcount == 1
+                else:
+                    with pytest.raises(pymysql.MySQLError) as error:
+                        cursor.execute(insert, tuple(row[key] for key in columns))
+                    assert error.value.args[0] == 3819
+            finally:
+                connection.rollback()
 
 
 def _seed_manual_accounting(connection, *, case_no: str = _TERMS_CASE) -> None:

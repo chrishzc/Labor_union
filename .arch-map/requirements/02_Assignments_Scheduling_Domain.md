@@ -169,6 +169,7 @@
   5. Schedules / waiting locks / buffer facts（日期與 row id 排序）
   6. Payroll / Client Finance obligations（aggregate identity 排序）
 - 複雜排班變更（如 `ApplyAssignmentPlan`、`ApplyLeaveSubstitutionBatch`）可回 `202 Accepted` 與工作識別。這只表示受理，不表示班表已生效。以工作識別查詢結果，取得成功收據並重新讀到同次正式班表，才算完成。若工作仍待處理或結果不明，不顯示已生效；若最終拒絕，依原錯誤判斷，班表不留部分寫入。背景工作仍在同一交易完成全部鎖定與提交。
+- **正式指派收據**：Apply 的新班表、訂單與 `assignment_plan_apply_receipts` 在同一交易提交。訂單與排班版本各遞增一版；客戶帳務與月嫂薪資版本各自只允許維持原版（未寫入該側）或遞增一版（該側有更新）。帳務凍結不改原應收、應付或核銷證據。同鍵同命令重播原收據，不重寫班表；同鍵異命令依原契約拒絕。
 - **異常決策矩陣（`SCHEDULE-002 / 003 / 006`）**：只以 `Preview/ApplyAssignmentPlan`（尚未有實際服務日時）或 `Preview/ApplyLeaveSubstitutionBatch`（已有實際服務日時）修復 lineage 斷裂、同月嫂重疊或日數總量違規；成功後於同交易寫入 `anomaly.recheck` intent 並在 fresh authoritative readback 後刪除異常。
 
 ### 3.6 Typed Commands、Ports、Errors 與 Writer Exit
