@@ -42,7 +42,10 @@ const actualStartErrorMessage = (caught: unknown, fallback: string) => {
         return '服務資料已鎖定，不能從這裡更改實際開始日。請先確認案件狀態或使用可用的正式更正入口。';
     }
     const code = /^[a-z][a-z0-9_]{0,95}$/.test(caught.code) ? `（原因代碼：${caught.code}）` : '';
-    return `${caught.message}${code}`;
+    const fields = caught instanceof OrderMutationError
+      ? caught.fieldErrors.map(field => `${field.field}：${field.message}`).join('；')
+      : '';
+    return `${caught.message}${code}${fields ? `。請核對：${fields}` : ''}`;
   }
   return caught instanceof Error ? caught.message : fallback;
 };

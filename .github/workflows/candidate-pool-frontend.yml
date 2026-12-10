@@ -56,6 +56,7 @@ jobs:
           src/tests/domains/orders/subsystems/orders/modules/operational-stage-projection/order_workbench_v2_candidate_pool_refresh.test.tsx
           src/tests/domains/orders/subsystems/orders/modules/operational-stage-projection/order_workbench_v2_historical.test.tsx
           src/tests/domains/orders/subsystems/orders/modules/actual-start/order_actual_start_panel.test.tsx
+          src/tests/order_workbench_v2_actual_start.test.tsx
           src/tests/domains/orders/subsystems/orders/modules/actual-start/order_actual_start_client.test.ts
           src/tests/domains/orders/subsystems/orders/modules/operational-stage-projection/order_workbench_v2_terms_mutation.test.tsx
           src/tests/domains/orders/subsystems/orders/modules/operational-stage-projection/order_workbench_v2_formal_recommendation.test.tsx
