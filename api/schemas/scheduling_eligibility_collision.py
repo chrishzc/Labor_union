@@ -18,7 +18,7 @@ from subsystems.scheduling.eligibility_collision_query import (
 
 
 class SchedulingQualificationCheckView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
     code: str = Field(min_length=1, max_length=100)
     status: QualificationCheckState
@@ -29,7 +29,7 @@ class SchedulingQualificationCheckView(BaseModel):
 
 
 class SchedulingCollisionView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
     kind: CollisionKind
     severity: CollisionSeverity
@@ -49,7 +49,7 @@ class SchedulingCollisionView(BaseModel):
 
 
 class SchedulingCoverageView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
     start_date: date | None = None
     end_date: date | None = None
@@ -73,7 +73,7 @@ class SchedulingStaffEligibilityCollisionView(BaseModel):
 
 
 class SchedulingEligibilityCollisionProjectionView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
     case_no: str = Field(min_length=1, max_length=50)
     case_status: str = Field(min_length=1, max_length=50)

@@ -14,7 +14,7 @@ const IsoDateTimeSchema = z.string().refine(
   { message: '預期有效 ISO 日期時間' },
 );
 const FingerprintSchema = z.string().regex(/^[0-9a-f]{64}$/);
-const PreviewSchema = z.strictObject({
+export const PreviewSchema = z.strictObject({
   case_no: z.string().min(1).max(50),
   expected_order_version: z.number().int().nonnegative(),
   resulting_order_version: z.number().int().positive(),
@@ -24,7 +24,7 @@ const PreviewSchema = z.strictObject({
   official_service_dates: z.array(IsoDateSchema).min(1),
   fingerprint: FingerprintSchema,
 });
-const ReceiptSchema = z.strictObject({
+export const ReceiptSchema = z.strictObject({
   case_no: z.string().min(1).max(50),
   idempotency_key: z.string().min(1),
   order_version: z.number().int().positive(),

@@ -2,8 +2,7 @@ import { orderMutationFlowStore } from '../adapters/orders/order_mutation_flow_s
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { OrderActualStartPanel } from '../components/OrderActualStartPanel';
-import { ApiHttpError } from '../api/shared/typed_errors';
-import { OrderMutationValidationError } from '../api/orders/order_mutation_errors';
+import { OrderMutationConflictError, OrderMutationValidationError } from '../api/orders/order_mutation_errors';
 import type { ActualStart } from '../api/orders/order_query_schemas';
 import type { ActualStartReceipt } from '../api/orders/order_actual_start_client';
 const mocks = vi.hoisted(() => ({ query: vi.fn(), preview: vi.fn(), apply: vi.fn() }));
@@ -159,7 +158,7 @@ describe('Beta 實際開始日正式操作', () => {
   });
 
   it('409 清除預覽，不以其他版本重送', async () => {
-    mocks.apply.mockRejectedValue(new ApiHttpError(409, 'stale_preview', '版本過期'));
+    mocks.apply.mockRejectedValue(new OrderMutationConflictError({ code: 'stale_preview', message: '版本過期' }));
     render(<OrderActualStartPanel caseNo={CASE} />); await open(); await save();
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('實際開始日未通過檢查，請重新讀取並預覽：版本過期');

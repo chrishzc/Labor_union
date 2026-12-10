@@ -300,7 +300,8 @@ describe('服務日期自動讀取與單次儲存流程', () => {
     fireEvent.click(saveSchedule);
 
     await waitFor(() => expect(mocks.getServiceDates).toHaveBeenCalledWith(CASE, expect.anything()));
-    expect(await screen.findByText(message)).toBeVisible();
+    expect(await screen.findByRole('alert')).toHaveTextContent(message);
+    expect(screen.getByRole('alert')).toHaveTextContent('historical_arrangement_occupancy_conflict');
   });
 
   it('歷史案件帶入已保存日期，依月嫂選好日期後才能一次儲存', async () => {
@@ -446,7 +447,7 @@ describe('服務日期自動讀取與單次儲存流程', () => {
 
   it('多月嫂儲存受拒後可取消並重新讀取原日期', async () => {
     currentQuery = { ...currentQuery, current_version: 2, current_dates: initialDates };
-    mocks.saveHistoricalSchedule.mockRejectedValue(new ApiHttpError(409, 'office_schedule_assignment_ownership_blocked', '請核對原指派'));
+    mocks.saveHistoricalSchedule.mockRejectedValue(new OrderMutationConflictError({ code: 'office_schedule_assignment_ownership_blocked', message: '請核對原指派' }));
     render(<OrderServiceDatesPanel caseNo={CASE} coordinatedStart
       officeScheduleStaff={[{ staff_id: 12, staff_name: '王月嫂' }]} />);
     fireEvent.click(await screen.findByRole('button', { name: '多月嫂排班' }));
@@ -468,7 +469,7 @@ describe('服務日期自動讀取與單次儲存流程', () => {
   it('多月嫂模式完成交錯日期分配後直接儲存，補上必要原因後保留原分配再送出', async () => {
     currentQuery = { ...currentQuery, current_version: 2, current_dates: initialDates };
     mocks.saveHistoricalSchedule
-      .mockRejectedValueOnce(new ApiHttpError(409, 'office_schedule_reallocation_reason_required', '請填寫調整原因及協調依據'))
+      .mockRejectedValueOnce(new OrderMutationConflictError({ code: 'office_schedule_reallocation_reason_required', message: '請填寫調整原因及協調依據' }))
       .mockImplementation(async () => {
         currentQuery = { ...currentQuery, order_version: 12, scheduling_version: 8 };
         return { case_no: CASE, scheduling_version: 8, generation_number: 2, assignment_ids: [5, 6] };

@@ -5,7 +5,7 @@
     "path": "db/schema.sql",
     "sha256": "b9cd84ae5a09a46949b5d4c131659f7f114480306f94e0af1246833d021b1bfb"
   },
-  "active_artifacts_sha256": "cccad5fd02979e5be3a32238bae1499a3d78db5deb58dcb4e8ef61a7fa3a1600",
+  "active_artifacts_sha256": "b0d3a405c1d4bdde55cdc58364cc5e1b26b812c9226f0e48c6bb29385e04aaf1",
   "active_bootstrap": [
     "db/schema_parts/202_scheduling_staff_leave_intake.sql",
     "db/schema_parts/20_staff_monthly_settlements.sql",
@@ -221,7 +221,8 @@
     "db/schema_parts/1089_contract_signback_rematch.sql",
     "db/schema_parts/1090_contract_signback_existing_sources.sql",
     "db/schema_parts/1091_client_district.sql",
-    "db/schema_parts/1092_optional_reason_checks.sql"
+    "db/schema_parts/1092_optional_reason_checks.sql",
+    "db/schema_parts/1093_assignment_plan_receipt_versions.sql"
   ],
   "classifications": {
     "db/schema_parts/1012_service_before_replacement.sql": "migration-only",

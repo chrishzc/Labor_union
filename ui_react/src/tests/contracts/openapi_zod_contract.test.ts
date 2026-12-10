@@ -9,6 +9,7 @@ import { beforeAll, expect, it } from 'vitest';
 import type { ZodType } from 'zod';
 import { orderContractBindings } from './openapi_orders_bindings';
 import { financeContractBindings } from './openapi_finance_bindings';
+import { GlobalTypedErrorResponseSchema } from '../../api/shared/typed_errors';
 import { responseSamples } from './openapi_response_samples';
 
 type Binding = {
@@ -28,7 +29,18 @@ const venvPython = process.platform === 'win32'
   ? join(repo, '.venv', 'Scripts', 'python.exe')
   : join(repo, '.venv', 'bin', 'python');
 const python = process.env.OPENAPI_PYTHON ?? (existsSync(venvPython) ? venvPython : 'python');
-const bindings: readonly Binding[] = [...orderContractBindings, ...financeContractBindings];
+const bindings: readonly Binding[] = [
+  ...orderContractBindings,
+  ...financeContractBindings,
+  {
+    method: 'post',
+    path: '/api/v1/orders/{case_no}/service-before-replacement/preview',
+    status: '409',
+    schemaName: 'GlobalTypedErrorResponseSchema',
+    schema: GlobalTypedErrorResponseSchema,
+    envelope: 'whole',
+  },
+];
 const label = (binding: Binding) => `${binding.method.toUpperCase()} ${binding.path} ${binding.status} → ${binding.schemaName}`;
 
 function record(value: unknown, context: string): Schema {

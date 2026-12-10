@@ -93,18 +93,18 @@ const SendCandidateInformationEnvelopeSchema = z.strictObject({
   error: z.string().nullable(),
 });
 
-const AddCandidatesResultSchema = z.strictObject({
+export const AddCandidatesResultSchema = z.strictObject({
   pool_id: z.number().int().positive(),
   candidate_ids: z.array(z.number().int().positive()).min(1).max(50),
   status: z.literal('recorded'),
 });
 
-const CandidateWillingnessResultSchema = z.strictObject({
+export const CandidateWillingnessResultSchema = z.strictObject({
   status: z.enum(['recorded', 'idempotent_replay']),
   event_id: z.number().int().positive(),
 });
 
-const ManualInformationPreviewSchema = z.strictObject({
+export const ManualInformationPreviewSchema = z.strictObject({
   case_no: z.string().min(1).max(50),
   pool_id: z.number().int().positive(),
   candidate_id: z.number().int().positive(),
@@ -119,7 +119,7 @@ const ManualInformationPreviewSchema = z.strictObject({
   apply_allowed: z.literal(true),
 });
 
-const ManualInformationReceiptSchema = z.strictObject({
+export const ManualInformationReceiptSchema = z.strictObject({
   status: z.enum(['recorded', 'idempotent_replay']),
   event_id: z.number().int().positive(),
   pool_version: z.number().int().positive(),

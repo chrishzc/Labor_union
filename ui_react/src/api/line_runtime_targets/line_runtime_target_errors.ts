@@ -3,8 +3,17 @@
  * Description: 將 LINE runtime target 認證、衝突、outcome unknown 與契約錯誤型別化。
  */
 
-import { z } from 'zod';
-import { ApiAbortError, ApiError, ApiHttpError, ApiNetworkError, ApiTimeoutError, extractErrorMessage } from '../shared/typed_errors';
+import {
+  ApiAbortError,
+  ApiError,
+  ApiHttpError,
+  ApiNetworkError,
+  ApiTimeoutError,
+  extractErrorMessage,
+  formatApiMutationError,
+  isDefinitiveApiMutationRejection,
+  type GlobalTypedError,
+} from '../shared/typed_errors';
 
 export type LineRuntimeTargetErrorCode =
   | 'LINE_RUNTIME_TARGET_UNAUTHENTICATED'
@@ -21,29 +30,24 @@ export type LineRuntimeTargetErrorCode =
 
 export type LineRuntimeTargetOperation = 'list' | 'candidates' | 'add' | 'reset' | 'toggle';
 
-const RuntimeTargetTypedErrorSchema = z.strictObject({
-  detail: z.strictObject({
-    error: z.strictObject({
-      category: z.enum(['validation', 'not_found', 'conflict', 'idempotency_mismatch', 'unavailable', 'internal']),
-      code: z.string().min(1),
-      message: z.string().min(1),
-      correlation_id: z.string().min(1),
-      field_errors: z.array(z.never()),
-      domain_blockers: z.array(z.never()),
-      retryable: z.boolean(),
-    }),
-  }),
-});
+type LineRuntimeTargetErrorOptions = {
+  status?: number;
+  retryable?: boolean;
+  outcomeUnknown?: boolean;
+  publicCode?: string;
+  originalError?: unknown;
+  typedError?: GlobalTypedError;
+};
 
 export class LineRuntimeTargetError extends ApiError {
   public readonly name = 'LineRuntimeTargetError';
   public readonly code: LineRuntimeTargetErrorCode;
-  public readonly options: { status?: number; retryable?: boolean; outcomeUnknown?: boolean; publicCode?: string; originalError?: unknown };
+  public readonly options: LineRuntimeTargetErrorOptions;
 
   constructor(
     code: LineRuntimeTargetErrorCode,
     message: string,
-    options: { status?: number; retryable?: boolean; outcomeUnknown?: boolean; publicCode?: string; originalError?: unknown } = {},
+    options: LineRuntimeTargetErrorOptions = {},
   ) {
     super(message);
     this.code = code;
@@ -68,18 +72,29 @@ export function mapLineRuntimeTargetError(error: unknown, operation: LineRuntime
     return new LineRuntimeTargetError(unknown ? 'LINE_RUNTIME_TARGET_OUTCOME_UNKNOWN' : 'LINE_RUNTIME_TARGET_NETWORK', error.message, { retryable: true, outcomeUnknown: unknown, originalError: error });
   }
   if (error instanceof ApiHttpError) {
-    const parsed = RuntimeTargetTypedErrorSchema.safeParse(error.raw);
-    const serverError = parsed.success ? parsed.data.detail.error : null;
+    const serverError = error.typedError;
     const publicCode = serverError?.code ?? error.code;
-    const options = { status: error.status, retryable: serverError?.retryable ?? error.retryable, publicCode, originalError: error };
-    if (isMutation(operation) && [502, 503, 504].includes(error.status)) return new LineRuntimeTargetError('LINE_RUNTIME_TARGET_OUTCOME_UNKNOWN', error.message, { ...options, retryable: true, outcomeUnknown: true });
-    if (error.status === 401) return new LineRuntimeTargetError('LINE_RUNTIME_TARGET_UNAUTHENTICATED', error.message, options);
-    if (error.status === 403) return new LineRuntimeTargetError('LINE_RUNTIME_TARGET_FORBIDDEN', error.message, options);
-    if (error.status === 404) return new LineRuntimeTargetError('LINE_RUNTIME_TARGET_NOT_FOUND', error.message, options);
-    if (error.status === 409 && publicCode.includes('idempotency')) return new LineRuntimeTargetError('LINE_RUNTIME_TARGET_IDEMPOTENCY_MISMATCH', error.message, options);
-    if (error.status === 409) return new LineRuntimeTargetError('LINE_RUNTIME_TARGET_CONFLICT', error.message, options);
-    if ([502, 503, 504].includes(error.status)) return new LineRuntimeTargetError('LINE_RUNTIME_TARGET_UNAVAILABLE', error.message, { ...options, retryable: true });
-    return new LineRuntimeTargetError('LINE_RUNTIME_TARGET_VALIDATION', error.message, options);
+    const options = { status: error.status, retryable: serverError?.retryable ?? error.retryable,
+      publicCode, originalError: error, typedError: serverError };
+    // The retired runtime target is an explicit backend 410, not a lost reply.
+    const retired = error.status === 410 && serverError?.category === 'conflict'
+      && serverError.code === 'line_admin_push_retired';
+    if (isMutation(operation) && !retired && !isDefinitiveApiMutationRejection(error)) {
+      return new LineRuntimeTargetError('LINE_RUNTIME_TARGET_OUTCOME_UNKNOWN', error.message, {
+        ...options, retryable: true, outcomeUnknown: true,
+      });
+    }
+
+    const message = formatApiMutationError(error) ?? error.message;
+    if (error.status === 401) return new LineRuntimeTargetError('LINE_RUNTIME_TARGET_UNAUTHENTICATED', message, options);
+    if (error.status === 403) return new LineRuntimeTargetError('LINE_RUNTIME_TARGET_FORBIDDEN', message, options);
+    if (error.status === 404) return new LineRuntimeTargetError('LINE_RUNTIME_TARGET_NOT_FOUND', message, options);
+    if (error.status === 409 && serverError?.category === 'idempotency_mismatch') {
+      return new LineRuntimeTargetError('LINE_RUNTIME_TARGET_IDEMPOTENCY_MISMATCH', message, options);
+    }
+    if (error.status === 409 || retired) return new LineRuntimeTargetError('LINE_RUNTIME_TARGET_CONFLICT', message, options);
+    if (error.status >= 500) return new LineRuntimeTargetError('LINE_RUNTIME_TARGET_UNAVAILABLE', message, { ...options, retryable: true });
+    return new LineRuntimeTargetError('LINE_RUNTIME_TARGET_VALIDATION', message, options);
   }
   return new LineRuntimeTargetError(
     isMutation(operation) ? 'LINE_RUNTIME_TARGET_OUTCOME_UNKNOWN' : 'LINE_RUNTIME_TARGET_NETWORK',

@@ -53,7 +53,7 @@ class UsageView(BaseModel):
 
 class RouteView(BaseModel):
     case_no: str
-    staff_id: int
+    staff_id: int = Field(gt=0)
     event_key: str
     status: Literal["ready", "no_route", "failed", "unknown", "already_requested"]
     distance_meters: int | None
@@ -65,7 +65,7 @@ class RouteView(BaseModel):
 class HistoryRecordView(BaseModel):
     record_id: str
     queried_at: str
-    staff_id: int
+    staff_id: int = Field(gt=0)
     staff_name: str | None
     status: Literal["succeeded", "failed", "unknown"]
     message: str

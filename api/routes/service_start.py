@@ -6,7 +6,7 @@ from api.dependencies.admin_auth import require_line_matching_override
 from api.dependencies.service_start import get_service_start_application
 from api.error_contracts import typed_http_error
 from api.schemas.base import BaseResponse
-from api.schemas.service_start import ServiceStartCommand, ServiceStartInquiry, ServiceStartDates, ServiceStartPage, ServiceStartView
+from api.schemas.service_start import ServiceStartCommand, ServiceStartInquiry, ServiceStartDates, ServiceStartPage, ServiceStartStaffOptionsView, ServiceStartView
 from domains.scheduling.service_start import ServiceStartConflict
 from domains.scheduling.leave_result import LeaveDateChange
 from api.schemas.service_start import LeaveDeferDates, HandoverContext, HandoverInquiry
@@ -38,7 +38,7 @@ def todos(page:int=Query(1,ge=1),page_size:int=Query(25,ge=1,le=100),case_no:str
     return BaseResponse(data={'items':[asdict(item) for item in items],'total':total,'page':page,'page_size':page_size})
 
 
-@router.get('/staff-options')
+@router.get('/staff-options',response_model=BaseResponse[ServiceStartStaffOptionsView])
 def staff_options(keyword:str=Query('',max_length=50),principal=Depends(require_line_matching_override),app=Depends(get_service_start_application)):
     return BaseResponse(data={'items':app.repository.staff_options(keyword)})
 

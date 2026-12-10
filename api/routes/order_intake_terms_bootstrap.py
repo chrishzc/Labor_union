@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from datetime import date, time
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, Path
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, WithJsonSchema, model_validator
 from pymysql.err import OperationalError
 
 from api.dependencies.admin_auth import require_persisted_admin
@@ -39,10 +39,15 @@ _IdempotencyHeader = Annotated[
 ]
 
 
+_IntakeWireTime = Annotated[time, WithJsonSchema({"type": "string", "pattern": r"^\d{2}:\d{2}:\d{2}$"}, mode="serialization")]
+_ChangedTerm = Literal["start_date", "service_days", "service_time"]
+_MissingIntakeField = Literal["client_name", "start_date", "service_days"]
+
+
 class IntakeServiceTimeBody(BaseModel):
     service_hours_per_day: float = Field(gt=0, le=24, multiple_of=0.5)
-    start_time: time
-    end_time: time
+    start_time: _IntakeWireTime
+    end_time: _IntakeWireTime
     end_day_offset: int = Field(ge=0, le=1)
 
     def to_domain(self):
@@ -83,11 +88,11 @@ class OrderIntakeTermsBootstrapPreviewView(BaseModel):
     before_start_date: date | None
     before_service_days: int | None
     after_start_date: date
-    after_service_days: int
-    changed_fields: list[str]
+    after_service_days: int = Field(gt=0)
+    changed_fields: list[_ChangedTerm]
     blockers: list[str]
     apply_allowed: bool
-    preview_fingerprint: str
+    preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     before_service_time: IntakeServiceTimeSnapshotView | None = None
     after_service_time: IntakeServiceTimeBody | None = None
 
@@ -97,9 +102,9 @@ class OrderIntakeTermsBootstrapReceiptView(BaseModel):
     case_no: str
     lifecycle_version: int
     start_date: date
-    service_days: int
-    changed_fields: list[str]
-    preview_fingerprint: str
+    service_days: int = Field(gt=0)
+    changed_fields: list[_ChangedTerm]
+    preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     replayed: bool
     service_time: IntakeServiceTimeBody | None = None
 
@@ -125,7 +130,7 @@ class OrderIntakeClientNamePreviewView(BaseModel):
     after_client_name: str
     blockers: list[str]
     apply_allowed: bool
-    preview_fingerprint: str
+    preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class OrderIntakeClientNameReceiptView(BaseModel):
@@ -133,7 +138,7 @@ class OrderIntakeClientNameReceiptView(BaseModel):
     case_no: str
     lifecycle_version: int
     client_name: str
-    preview_fingerprint: str
+    preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     replayed: bool
 
 
@@ -144,10 +149,10 @@ class OrderIntakeCompletionPreviewView(BaseModel):
     target_status: str
     current_start_date: date | None
     current_service_days: int | None
-    missing_fields: list[str]
+    missing_fields: list[_MissingIntakeField]
     blockers: list[str]
     apply_allowed: bool
-    preview_fingerprint: str
+    preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     current_service_time: IntakeServiceTimeSnapshotView | None = None
 
 
@@ -166,7 +171,7 @@ class OrderIntakeCompletionReceiptView(BaseModel):
     case_no: str
     lifecycle_version: int
     status: str
-    preview_fingerprint: str
+    preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     replayed: bool
 
 

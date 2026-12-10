@@ -8,7 +8,7 @@ import { OrderReadOnlyServiceDateCalendar, OrderServiceDateCalendar } from './Or
 import { shiftCalendarDate } from '../../../line/static/service-date-calendar.js';
 import type { ActualStart } from '../api/orders/order_query_schemas';
 import { orderActualStartClient, type ActualStartPreview } from '../api/orders/order_actual_start_client';
-import { OrderMutationError } from '../api/orders/order_mutation_errors';
+import { OrderMutationError, formatOrderMutationError, isDefinitiveOrderMutationRejection } from '../api/orders/order_mutation_errors';
 import { ApiDecodeError, ApiHttpError } from '../api/shared/typed_errors';
 import { orderMutationFlowStore, type ActualStartCommand } from '../adapters/orders/order_mutation_flow_store';
 import { actualStartPreviewInputDate, saveServiceDateReset } from '../adapters/orders/service_date_start_flow';
@@ -25,8 +25,7 @@ interface Props {
 }
 type Phase = 'idle' | 'loading' | 'previewing' | 'applying' | 'outcome_unknown' | 'observation_failed' | 'observed';
 const subscribeActualStart = (listener: () => void) => orderMutationFlowStore.subscribe(listener);
-const actualStartErrorMessage = (caught: unknown, fallback: string) => {
-  if (caught instanceof ApiDecodeError) return fallback;
+function actualStartFriendlyMessage(caught: unknown): string | undefined {
   if (caught instanceof OrderMutationError || caught instanceof ApiHttpError) {
     switch (caught.code) {
       case 'service_time_terms_incomplete':
@@ -41,14 +40,15 @@ const actualStartErrorMessage = (caught: unknown, fallback: string) => {
       case 'service_data_locked':
         return '服務資料已鎖定，不能從這裡更改實際開始日。請先確認案件狀態或使用可用的正式更正入口。';
     }
-    const code = /^[a-z][a-z0-9_]{0,95}$/.test(caught.code) ? `（原因代碼：${caught.code}）` : '';
-    const fields = caught instanceof OrderMutationError
-      ? caught.fieldErrors.map(field => `${field.field}：${field.message}`).join('；')
-      : '';
-    return `${caught.message}${code}${fields ? `。請核對：${fields}` : ''}`;
   }
-  return caught instanceof Error ? caught.message : fallback;
-};
+  return undefined;
+}
+
+function actualStartErrorMessage(caught: unknown, fallback: string): string {
+  if (caught instanceof ApiDecodeError) return `${formatOrderMutationError(caught)}${fallback}`;
+  return formatOrderMutationError(caught, { friendlyMessage: actualStartFriendlyMessage(caught) })
+    ?? (caught instanceof Error ? caught.message : fallback);
+}
 
 export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyChange, onOpenServiceDates, onLeavePending, autoLoad = false, staffNames = {}, onEditStateChange }) => {
   const staffIdentity = useStaffIdentityLabels();
@@ -295,26 +295,26 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
       const receipt = await orderActualStartClient.apply(caseNo, command.payload, { idempotencyKey: command.idempotencyKey });
       orderMutationFlowStore.setActualStart(caseNo, { status: 'observation_failed', command, receipt, error: null });
     } catch (caught) {
-      const rejected = (caught instanceof ApiHttpError || caught instanceof OrderMutationError)
-        && caught.status >= 400 && caught.status < 500 && caught.status !== 408 && caught.status !== 429;
+      const rejected = isDefinitiveOrderMutationRejection(caught);
       const rolledBack = (caught instanceof ApiHttpError || caught instanceof OrderMutationError)
         && caught.code === 'actual_start_persistence_constraint_violation';
       if (rejected && (!recoveringUnknown || rolledBack)) {
         orderMutationFlowStore.clearActualStart(caseNo);
         if (isActive(request, caseNo)) {
           setPreview(null); setQuery(null); setPhase('idle'); onBusyChange?.(false);
-          setError(`實際開始日未通過檢查，請重新讀取並預覽：${actualStartErrorMessage(caught, caught.message)}`);
+          setError(`實際開始日未通過檢查，請重新讀取並預覽：${actualStartErrorMessage(caught, '實際開始日未儲存。')}`);
         }
       } else {
-        orderMutationFlowStore.setActualStart(caseNo, { status: 'outcome_unknown', command, receipt: null,
-          error: recoveringUnknown
-            ? '實際開始日結果仍未確認；請恢復權限後以原操作重新確認。'
-            : '實際開始日是否儲存尚未確認。請點「以原操作重新確認實際開始日」，不要另外送一筆。' });
+        const recovery = recoveringUnknown
+          ? '實際開始日結果仍未確認；請恢復權限後以原操作重新確認。'
+          : '實際開始日是否儲存尚未確認。請點「以原操作重新確認實際開始日」，不要另外送一筆。';
+        const message = caught instanceof ApiDecodeError
+          ? `${formatOrderMutationError(caught)}${recovery}`
+          : recovery;
+        orderMutationFlowStore.setActualStart(caseNo, { status: 'outcome_unknown', command, receipt: null, error: message });
         if (isActive(request, caseNo)) {
           setPhase('outcome_unknown');
-          setError(recoveringUnknown
-            ? '實際開始日結果仍未確認；請恢復權限後以原操作重新確認。'
-            : '實際開始日是否儲存尚未確認。請點「以原操作重新確認實際開始日」，不要另外送一筆。');
+          setError(message);
         }
       }
       inFlight.current.delete(caseNo);

@@ -18,8 +18,7 @@ import {
   type OrderTermsApplyPayload,
 } from '../api/orders/order_terms_mutation_client';
 import { schedulePrecisionClient, type SchedulePrecisionRequest } from '../api/scheduling/schedule_precision_client';
-import { ApiHttpError } from '../api/shared/typed_errors';
-import { OrderMutationError } from '../api/orders/order_mutation_errors';
+import { formatOrderMutationError, isDefinitiveOrderMutationRejection } from '../api/orders/order_mutation_errors';
 import type { OrderTerms } from '../api/orders/order_query_schemas';
 
 interface OrderTermsMutationPanelProps {
@@ -174,7 +173,8 @@ function draftFromQuery(query: OrderTerms): OrderTermsDraft {
 const timeWithSeconds = (value: string) => value.length === 5 ? `${value}:00` : value;
 
 function errorMessage(error: unknown, fallback: string): string {
-  return error instanceof Error && error.message.trim() ? error.message.trim() : fallback;
+  return formatOrderMutationError(error, { friendlyMessage: conflictMessage(error) ?? undefined })
+    ?? (error instanceof Error && error.message.trim() ? error.message.trim() : fallback);
 }
 
 function conflictMessage(error: unknown): string | null {
@@ -217,14 +217,8 @@ function conflictMessage(error: unknown): string | null {
 }
 
 function definiteTermsRejectionMessage(error: unknown): string | null {
-  const known = conflictMessage(error);
-  if (known !== null) return known;
-  if (!(error instanceof OrderMutationError) || ![400, 401, 403, 404, 409, 422].includes(error.status)) return null;
-  const code = /^[a-z][a-z0-9_]{0,95}$/.test(error.code) ? `（原因代碼：${error.code}）` : '';
-  const message = error.isBackendGap || error.message === 'Orders Terms request was rejected.'
-    ? '服務條件未儲存，系統沒有指出要修正哪一欄。請聯絡管理員查核。'
-    : error.message;
-  return code ? `${message} ${code}` : message;
+  if (!isDefinitiveOrderMutationRejection(error)) return null;
+  return formatOrderMutationError(error, { friendlyMessage: conflictMessage(error) ?? undefined });
 }
 
 export const OrderTermsMutationPanel: FC<OrderTermsMutationPanelProps> = (props) => {
@@ -584,6 +578,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
   const applyTerms = async (calculatedPreview = preview, proposedPayload = proposedTermsPayload()) => {
     const preview = calculatedPreview;
     if (!preview || (closedService && !proposedPayload.floor_fee_correction && !cookingOnlyChange)) return;
+    const recovering = outcomeUnknown && pendingCommand.current !== null;
     setStatus('applying');
     setError(null);
     setReadback(null);
@@ -623,9 +618,10 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
       await observeReceipt(nextReceipt);
     } catch (caught) {
       if (!mounted.current || activeCase.current !== caseNo) return;
-      const conflict = definiteTermsRejectionMessage(caught) ?? (caught instanceof ApiHttpError && [400, 401, 403, 404, 409, 422].includes(caught.status)
-        ? '本次條款未通過檢查，請核對目前資料、帳務限制及登入權限後重新檢查。' : null);
-      if (conflict) {
+      const conflict = definiteTermsRejectionMessage(caught);
+      if (conflict && recovering) {
+        setError(`${conflict} 原操作結果仍未確認；請保留同一筆提交並重新讀取正式條款。`);
+      } else if (conflict) {
         pendingCommand.current = null; setOutcomeUnknown(false);
         setPreview(null);
         setError(conflict);

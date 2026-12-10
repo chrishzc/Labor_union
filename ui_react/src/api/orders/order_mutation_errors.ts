@@ -1,8 +1,7 @@
 /**
  * File: order_mutation_errors.ts
- * Description: 解析 Orders 安全變更端點之 Typed Error 信封，並正規化 FastAPI 401/403/422 差距。
+ * Description: 將共用 Global typed error 對應至訂單變更錯誤型別。
  */
-import { z } from 'zod';
 import {
   ApiError,
   ApiHttpError,
@@ -11,6 +10,13 @@ import {
   ApiTimeoutError,
   ApiAbortError,
   isApiError,
+  type GlobalFieldError,
+  type GlobalTypedError,
+  type MutationErrorMessageOptions,
+  formatApiMutationError,
+  formatMutationErrorDetails,
+  isBusinessRejection,
+  isDefinitiveApiMutationRejection,
 } from '../shared/typed_errors';
 
 export {
@@ -23,41 +29,13 @@ export {
   isApiError,
 };
 
-export const MutationFieldErrorSchema = z
-  .object({
-    field: z.string(),
-    code: z.string(),
-    message: z.string(),
-  })
-  .strict();
+export {
+  GlobalFieldErrorSchema as MutationFieldErrorSchema,
+  GlobalTypedErrorSchema as OrderMutationTypedErrorPayloadSchema,
+} from '../shared/typed_errors';
 
-export type MutationFieldError = z.infer<typeof MutationFieldErrorSchema>;
-
-export const OrderMutationTypedErrorPayloadSchema = z
-  .object({
-    category: z.enum([
-      'validation',
-      'forbidden',
-      'not_found',
-      'domain_blocked',
-      'conflict',
-      'idempotency_mismatch',
-      'unavailable',
-      'internal',
-    ]),
-    code: z.string(),
-    message: z.string(),
-    correlation_id: z.string(),
-    field_errors: z.array(MutationFieldErrorSchema),
-    domain_blockers: z.array(z.string()),
-    retryable: z.boolean(),
-    current_version: z.number().int().nullable(),
-  })
-  .strict();
-
-export type OrderMutationTypedErrorPayload = z.infer<
-  typeof OrderMutationTypedErrorPayloadSchema
->;
+export type MutationFieldError = GlobalFieldError;
+export type OrderMutationTypedErrorPayload = GlobalTypedError;
 
 export interface OrderMutationErrorParams {
   status: number;
@@ -230,51 +208,38 @@ export function decodeMutationError(
   }
 
   if (err instanceof ApiHttpError) {
-    const raw = err.raw;
-    if (typeof raw === 'object' && raw !== null) {
-      const record = raw as Record<string, unknown>;
-      const detail = record.detail;
-      if (typeof detail === 'object' && detail !== null) {
-        const detailRecord = detail as Record<string, unknown>;
-        const rawError = detailRecord.error;
-        if (rawError !== undefined && rawError !== null) {
-          const parseResult = OrderMutationTypedErrorPayloadSchema.safeParse(rawError);
-          if (parseResult.success) {
-            const payload = parseResult.data;
-            const params: OrderMutationErrorParams = {
-              status: err.status,
-              category: payload.category,
-              code: payload.code,
-              message: payload.message,
-              correlationId: payload.correlation_id,
-              retryable: payload.retryable,
-              fieldErrors: payload.field_errors,
-              domainBlockers: payload.domain_blockers,
-              currentVersion: payload.current_version,
-              isBackendGap: false,
-              rawPayload: raw,
-            };
+    const payload = err.typedError;
+    if (payload) {
+      const params: OrderMutationErrorParams = {
+        status: err.status,
+        category: payload.category,
+        code: payload.code,
+        message: payload.message,
+        correlationId: payload.correlation_id,
+        retryable: payload.retryable,
+        fieldErrors: payload.field_errors,
+        domainBlockers: payload.domain_blockers,
+        currentVersion: payload.current_version,
+        rawPayload: err.raw,
+      };
 
-            switch (payload.category) {
-              case 'validation':
-                return new OrderMutationValidationError(params);
-              case 'forbidden':
-                return new OrderMutationForbiddenError(params);
-              case 'not_found':
-                return new OrderMutationNotFoundError(params);
-              case 'domain_blocked':
-                return new OrderMutationDomainBlockedError(params);
-              case 'conflict':
-                return new OrderMutationConflictError(params);
-              case 'idempotency_mismatch':
-                return new OrderMutationIdempotencyMismatchError(params);
-              case 'unavailable':
-                return new OrderMutationUnavailableError(params);
-              case 'internal':
-                return new OrderMutationInternalError(params);
-            }
-          }
-        }
+      switch (payload.category) {
+        case 'validation':
+          return new OrderMutationValidationError(params);
+        case 'forbidden':
+          return new OrderMutationForbiddenError(params);
+        case 'not_found':
+          return new OrderMutationNotFoundError(params);
+        case 'domain_blocked':
+          return new OrderMutationDomainBlockedError(params);
+        case 'conflict':
+          return new OrderMutationConflictError(params);
+        case 'idempotency_mismatch':
+          return new OrderMutationIdempotencyMismatchError(params);
+        case 'unavailable':
+          return new OrderMutationUnavailableError(params);
+        case 'internal':
+          return new OrderMutationInternalError(params);
       }
     }
 
@@ -313,4 +278,21 @@ export function decodeMutationError(
     isBackendGap: true,
     rawPayload: err,
   });
+}
+
+export function isDefinitiveOrderMutationRejection(error: unknown): boolean {
+  if (error instanceof OrderMutationError) {
+    return !error.isBackendGap && isBusinessRejection(error.status, error.category);
+  }
+  return isDefinitiveApiMutationRejection(error);
+}
+
+export function formatOrderMutationError(
+  error: unknown,
+  options: MutationErrorMessageOptions = {},
+): string | null {
+  if (error instanceof OrderMutationError && isDefinitiveOrderMutationRejection(error)) {
+    return formatMutationErrorDetails(error, options);
+  }
+  return formatApiMutationError(error, options);
 }

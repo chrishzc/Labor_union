@@ -281,10 +281,12 @@ export const LeaveSubstitutionReceiptSchema = z.strictObject({
   linked_request: LinkedLeaveRequestSchema.nullable(),
 });
 
+export const LeaveSubstitutionAssignmentsSchema = z.array(LeaveSubstitutionAssignmentSchema);
+
 export const LeaveSubstitutionAssignmentsResponseSchema = z.strictObject({
   success: z.boolean(),
   message: z.string(),
-  data: z.array(LeaveSubstitutionAssignmentSchema).nullable(),
+  data: LeaveSubstitutionAssignmentsSchema.nullable(),
   error: z.string().nullable().optional(),
 });
 

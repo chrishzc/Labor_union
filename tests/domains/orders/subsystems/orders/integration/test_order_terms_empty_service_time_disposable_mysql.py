@@ -88,7 +88,7 @@ def _drop_database() -> None:
         connection.close()
 
 
-def _intent(service_days: int = 5) -> CaseImportIntent:
+def _intent(service_days: int = 5, *, case_no: str = _CASE_NO) -> CaseImportIntent:
     start_date = date(2026, 10, 1)
     payment_terms = ClientPaymentTermsRootFacts(
         "issue337-client-policy-v1",
@@ -99,7 +99,7 @@ def _intent(service_days: int = 5) -> CaseImportIntent:
     )
     attributes = tuple(sorted(
         (
-            ClientImportAttribute("case_no", _CASE_NO),
+            ClientImportAttribute("case_no", case_no),
             ClientImportAttribute("created_at", datetime(2026, 9, 1, 9, 0)),
             ClientImportAttribute("identity_status", "一般市民"),
             ClientImportAttribute("name", "Issue 337 合成客戶"),
@@ -108,7 +108,7 @@ def _intent(service_days: int = 5) -> CaseImportIntent:
         key=lambda attribute: attribute.name,
     ))
     order = ImportedOrderRootFacts(
-        _CASE_NO,
+        case_no,
         service_days,
         8,
         start_date,
@@ -119,26 +119,30 @@ def _intent(service_days: int = 5) -> CaseImportIntent:
         False,
     )
     return CaseImportIntent(
-        _CASE_NO,
+        case_no,
         attributes,
         order,
         CaseArchitectureBootstrapIntent(
-            _CASE_NO,
+            case_no,
             payment_terms,
             "issue337-approved-rates-v1",
         ),
     )
 
 
-def _seed(connection, service_days: int = 5, *, empty_service_time: bool = True) -> None:
+def _seed(
+    connection, service_days: int = 5, *, empty_service_time: bool = True, case_no: str = _CASE_NO,
+) -> None:
     with connection.cursor() as cursor:
         cursor.execute(
             "INSERT INTO payroll_rate_policies "
             "(policy_version,policy_kind,hourly_rate_ntd,effective_from) "
-            "VALUES ('issue337-approved-rates-v1','citizen',300,'2026-01-01')"
+            "SELECT 'issue337-approved-rates-v1','citizen',300,'2026-01-01' "
+            "WHERE NOT EXISTS (SELECT 1 FROM payroll_rate_policies "
+            "WHERE policy_version='issue337-approved-rates-v1')"
         )
     connection.commit()
-    intent = _intent(service_days)
+    intent = _intent(service_days, case_no=case_no)
     workflow = CaseImportWorkflow(
         MySqlCaseImportRepository(connection),
         lambda: CaseImportMySqlUnitOfWork(connection),
@@ -148,7 +152,7 @@ def _seed(connection, service_days: int = 5, *, empty_service_time: bool = True)
         intent,
         ExpectedVersion(0),
         preview.fingerprint,
-        IdempotencyKey("issue337-import"),
+        IdempotencyKey("issue337-import" if case_no == _CASE_NO else f"issue337-import:{case_no}"),
         ActorContext("issue337-acceptance"),
         "create isolated acceptance roots",
         CorrelationId("issue337-import"),
@@ -159,13 +163,15 @@ def _seed(connection, service_days: int = 5, *, empty_service_time: bool = True)
         cursor.execute(
             "UPDATE orders SET service_start_time=NULL,service_end_time=NULL,"
             "service_end_day_offset=NULL WHERE case_no=%s",
-            (_CASE_NO,),
+            (case_no,),
         )
         assert cursor.rowcount == 1
     connection.commit()
 
 
-def _seed_effective_assignment(connection, service_days: int = 5) -> int:
+def _seed_effective_assignment(
+    connection, service_days: int = 5, *, case_no: str = _CASE_NO,
+) -> int:
     service_dates = tuple(date(2026, 10, 1) + timedelta(days=day) for day in range(service_days))
     with connection.cursor() as cursor:
         cursor.execute(
@@ -177,13 +183,13 @@ def _seed_effective_assignment(connection, service_days: int = 5) -> int:
             "INSERT INTO scheduling_generations "
             "(case_no,generation_number,resulting_aggregate_version,status,effective_marker,"
             "created_by,change_reason) VALUES (%s,1,1,'effective',1,%s,%s)",
-            (_CASE_NO, "issue338-acceptance", "initial effective assignment"),
+            (case_no, "issue338-acceptance", "initial effective assignment"),
         )
         generation_id = int(cursor.lastrowid)
         cursor.execute(
             "UPDATE scheduling_aggregates SET aggregate_version=1,generation_counter=1,"
             "effective_generation_id=%s WHERE case_no=%s",
-            (generation_id, _CASE_NO),
+            (generation_id, case_no),
         )
         assert cursor.rowcount == 1
         cursor.execute(
@@ -192,9 +198,9 @@ def _seed_effective_assignment(connection, service_days: int = 5) -> int:
             "assigned_start_date,assigned_end_date,floor_fee_allocated,status) "
             "VALUES (%s,%s,%s,%s,1,%s,%s,0,'planned')",
             (
-                _CASE_NO,
+                case_no,
                 generation_id,
-                f"{_CASE_NO}:g1:a1",
+                f"{case_no}:g1:a1",
                 staff_id,
                 service_dates[0],
                 service_dates[-1],
@@ -206,7 +212,7 @@ def _seed_effective_assignment(connection, service_days: int = 5) -> int:
                 "INSERT INTO staff_schedule "
                 "(case_no,staff_id,assignment_id,generation_id,work_date,is_work_day,"
                 "is_double_pay,effective_marker) VALUES (%s,%s,%s,%s,%s,1,0,1)",
-                (_CASE_NO, staff_id, assignment_id, generation_id, service_date),
+                (case_no, staff_id, assignment_id, generation_id, service_date),
             )
             cursor.execute(
                 "INSERT INTO scheduling_effective_occupancy "

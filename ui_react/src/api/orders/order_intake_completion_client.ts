@@ -25,7 +25,7 @@ const ServiceTimeSnapshotSchema = z.strictObject({
 });
 export type IntakeServiceTime = z.infer<typeof ServiceTimeSchema>;
 
-const TermsPreviewSchema = z.strictObject({
+export const TermsPreviewSchema = z.strictObject({
   case_no: z.string().min(1),
   lifecycle_version: VersionSchema,
   before_start_date: DateSchema.nullable(),
@@ -40,7 +40,7 @@ const TermsPreviewSchema = z.strictObject({
   after_service_time: ServiceTimeSchema.nullable().optional(),
 });
 
-const TermsReceiptSchema = z.strictObject({
+export const TermsReceiptSchema = z.strictObject({
   receipt_key: z.string().min(1),
   case_no: z.string().min(1),
   lifecycle_version: VersionSchema,
@@ -52,7 +52,7 @@ const TermsReceiptSchema = z.strictObject({
   service_time: ServiceTimeSchema.nullable().optional(),
 });
 
-const ClientNamePreviewSchema = z.strictObject({
+export const ClientNamePreviewSchema = z.strictObject({
   case_no: z.string().min(1),
   lifecycle_version: VersionSchema,
   before_client_name: z.string().nullable(),
@@ -62,7 +62,7 @@ const ClientNamePreviewSchema = z.strictObject({
   preview_fingerprint: FingerprintSchema,
 });
 
-const ClientNameReceiptSchema = z.strictObject({
+export const ClientNameReceiptSchema = z.strictObject({
   receipt_key: z.string().min(1),
   case_no: z.string().min(1),
   lifecycle_version: VersionSchema,
@@ -71,7 +71,7 @@ const ClientNameReceiptSchema = z.strictObject({
   replayed: z.boolean(),
 });
 
-const CompletionPreviewSchema = z.strictObject({
+export const CompletionPreviewSchema = z.strictObject({
   case_no: z.string().min(1),
   lifecycle_version: VersionSchema,
   current_status: z.string().min(1),
@@ -85,7 +85,7 @@ const CompletionPreviewSchema = z.strictObject({
   current_service_time: ServiceTimeSnapshotSchema.nullable().optional(),
 });
 
-const CompletionReceiptSchema = z.strictObject({
+export const CompletionReceiptSchema = z.strictObject({
   receipt_key: z.string().min(1),
   case_no: z.string().min(1),
   lifecycle_version: VersionSchema,

@@ -3,14 +3,14 @@ File: order_auto_completion.py
 Description: 定義 Orders 服務完成 Preview 與 Apply receipt 的 typed HTTP view。
 """
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 
 class OrderAutoCompletionStatusView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
     case_no: str
     current_status: str
     completion_instant: datetime | None
@@ -42,7 +42,7 @@ class OrderAutoCompletionPreviewView(BaseModel):
     current_status: str
     completion_instant: datetime
     evaluation_at: datetime
-    official_service_dates: tuple[str, ...]
+    official_service_dates: tuple[date, ...] = Field(min_length=1)
     fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 

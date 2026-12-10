@@ -4,7 +4,7 @@ import type { ActualStart } from '../../api/orders/order_query_schemas';
 import { ordersMutationClient } from '../../api/orders/order_mutation_client';
 import type { ServiceDateConfirmationQueryView } from '../../api/orders/order_mutation_schemas';
 import { ApiHttpError } from '../../api/shared/typed_errors';
-import { OrderMutationError } from '../../api/orders/order_mutation_errors';
+import { OrderMutationError, isDefinitiveOrderMutationRejection } from '../../api/orders/order_mutation_errors';
 import { orderMutationFlowStore, type ActualStartCommand } from './order_mutation_flow_store';
 
 export function serviceDatesNeedCompletion(caseNo: string): boolean {
@@ -156,8 +156,7 @@ export async function saveServiceDateReset(
     orderMutationFlowStore.setActualStart(caseNo, { status: 'observed', command, receipt, error: null });
     return observed;
   } catch (error) {
-    const rejected = (error instanceof ApiHttpError || error instanceof OrderMutationError)
-      && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429;
+    const rejected = isDefinitiveOrderMutationRejection(error);
     if (!receipt && !recovering && rejected) orderMutationFlowStore.clearActualStart(caseNo);
     else orderMutationFlowStore.setActualStart(caseNo, {
       status: receipt ? 'observation_failed' : 'outcome_unknown', command, receipt,
@@ -196,8 +195,7 @@ export async function saveServiceDatesStart(caseNo: string, preview: ActualStart
       flow = { status: 'observation_failed', command, receipt, error: null };
       orderMutationFlowStore.setActualStart(caseNo, flow);
     } catch (error) {
-      const rejected = (error instanceof ApiHttpError || error instanceof OrderMutationError)
-        && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429;
+      const rejected = isDefinitiveOrderMutationRejection(error);
       if (rejected && !wasUnknown) orderMutationFlowStore.clearActualStart(caseNo);
       else orderMutationFlowStore.setActualStart(caseNo, {
         status: 'outcome_unknown', command, receipt: null, error: '開始日保存結果尚未確認，請先讀取結果後接續。',

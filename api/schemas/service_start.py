@@ -100,3 +100,14 @@ class ServiceStartPage(BaseModel):
 class ServiceStartStaffOption(BaseModel):
     staff_id: int
     name: str
+
+
+class ServiceStartStaffOptionView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    staff_id: int
+    name: str
+
+
+class ServiceStartStaffOptionsView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[ServiceStartStaffOptionView]

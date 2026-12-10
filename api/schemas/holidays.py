@@ -115,6 +115,8 @@ class HolidayPreviewView(BaseModel):
 
 
 class HolidayCaseRepricingView(BaseModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
     case_total_amount: int | None = None
     missing_mapping: list[str] = Field(default_factory=list)
     reason_code: str | None = None

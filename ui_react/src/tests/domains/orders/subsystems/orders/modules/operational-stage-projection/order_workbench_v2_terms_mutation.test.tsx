@@ -14,7 +14,7 @@ import {
   validateServiceTimeWindow,
 } from '../../../../../../../components/OrderTermsMutationPanel';
 
-import { OrderMutationValidationError } from '../../../../../../../api/orders/order_mutation_errors';
+import { OrderMutationValidationError, OrderMutationConflictError } from '../../../../../../../api/orders/order_mutation_errors';
 import { schedulePrecisionClient } from '../../../../../../../api/scheduling/schedule_precision_client';
 
 const mocks = vi.hoisted(() => ({
@@ -344,8 +344,9 @@ describe('名冊沿用訂單條款操作', () => {
   });
 
   it('已有正式日期的天數變更受阻時導向服務安排且不套用', async () => {
-    mocks.previewTerms.mockRejectedValue(Object.assign(new Error('Orders Terms request was rejected.'), {
+    mocks.previewTerms.mockRejectedValue(new OrderMutationValidationError({
       code: 'confirmed_service_dates_reconfirmation_required',
+      message: '須先核對正式服務日期。',
     }));
     const panel = await openTermsPanel();
     fireEvent.click(within(panel).getByRole('button', { name: '儲存服務條件' }));
@@ -359,13 +360,17 @@ describe('名冊沿用訂單條款操作', () => {
     const reject = stage === 'preview' ? mocks.previewTerms : mocks.applyTerms;
     reject.mockRejectedValueOnce(new OrderMutationValidationError({
       code: 'order_terms_unclassified_validation',
-      message: 'Orders Terms request was rejected.',
+      message: '請核對本案服務時段。',
+      fieldErrors: [{ field: 'service_time', code: 'incomplete', message: '未填結束時間' }],
+      domainBlockers: ['service_time_recheck'],
     }));
     const panel = await openTermsPanel();
     fireEvent.click(within(panel).getByRole('button', { name: '儲存服務條件' }));
     const alert = await within(panel).findByRole('alert');
     expect(alert).toHaveTextContent('原因代碼：order_terms_unclassified_validation');
-    expect(alert).not.toHaveTextContent('Orders Terms request was rejected.');
+    expect(alert).toHaveTextContent('請核對本案服務時段。');
+    expect(alert).toHaveTextContent('service_time：未填結束時間');
+    expect(alert).toHaveTextContent('service_time_recheck');
     expect(mocks.applyTerms).toHaveBeenCalledTimes(stage === 'preview' ? 0 : 1);
     expect(within(panel).queryByRole('button', { name: '重播同一筆條款提交' })).not.toBeInTheDocument();
   });
@@ -382,10 +387,9 @@ describe('名冊沿用訂單條款操作', () => {
   });
 
   it('預覽 fingerprint 不匹配時顯示可辨識錯誤並要求重新預覽', async () => {
-    mocks.applyTerms.mockRejectedValueOnce(Object.assign(
-      new Error('The business facts changed after Preview.'),
-      { code: 'stale_preview' },
-    ));
+    mocks.applyTerms.mockRejectedValueOnce(new OrderMutationConflictError({
+      code: 'stale_preview', message: 'The business facts changed after Preview.',
+    }));
     const panel = await openTermsPanel();
 
     await previewAndApply(panel);
@@ -398,10 +402,9 @@ describe('名冊沿用訂單條款操作', () => {
   });
 
   it('版本不匹配時顯示可辨識錯誤並要求重新預覽', async () => {
-    mocks.applyTerms.mockRejectedValueOnce(Object.assign(
-      new Error('The order version changed before Apply.'),
-      { code: 'order_version_conflict' },
-    ));
+    mocks.applyTerms.mockRejectedValueOnce(new OrderMutationConflictError({
+      code: 'order_version_conflict', message: 'The order version changed before Apply.',
+    }));
     const panel = await openTermsPanel();
 
     await previewAndApply(panel);

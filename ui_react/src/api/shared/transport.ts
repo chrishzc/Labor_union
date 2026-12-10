@@ -8,8 +8,10 @@ import {
   ApiHttpError,
   ApiNetworkError,
   ApiTimeoutError,
+  parseGlobalTypedError,
 } from './typed_errors';
-import { z } from 'zod';
+
+export { GlobalTypedErrorSchema } from './typed_errors';
 
 export interface RequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -27,38 +29,6 @@ export interface RequestOptions {
 const DEFAULT_TIMEOUT_MS = 10000;
 export const UPLOAD_TIMEOUT_MS = 120000;
 export const ADMIN_SESSION_UNAUTHORIZED_EVENT = 'union-admin-session-unauthorized';
-
-const GlobalFieldErrorSchema = z.strictObject({
-  field: z.string(),
-  code: z.string(),
-  message: z.string(),
-});
-
-export const GlobalTypedErrorSchema = z.strictObject({
-  category: z.enum([
-    'validation',
-    'forbidden',
-    'not_found',
-    'domain_blocked',
-    'conflict',
-    'idempotency_mismatch',
-    'unavailable',
-    'internal',
-  ]),
-  code: z.string(),
-  message: z.string(),
-  field_errors: z.array(GlobalFieldErrorSchema),
-  domain_blockers: z.array(z.string()),
-  retryable: z.boolean(),
-  correlation_id: z.string(),
-  current_version: z.number().int().nullable(),
-});
-
-const GlobalTypedErrorResponseSchema = z.strictObject({
-  detail: z.strictObject({
-    error: GlobalTypedErrorSchema,
-  }),
-});
 
 function readProperty(value: unknown, key: string): unknown {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -248,11 +218,11 @@ async function fetchResponse(
       let message = response.statusText || `請求失敗 (${response.status})`;
       let retryable = response.status === 503 || response.status === 502 || response.status === 504;
 
-      const typedError = GlobalTypedErrorResponseSchema.safeParse(responseData);
-      if (typedError.success) {
-        code = typedError.data.detail.error.code;
-        message = typedError.data.detail.error.message;
-        retryable = typedError.data.detail.error.retryable;
+      const typedError = parseGlobalTypedError(responseData);
+      if (typedError) {
+        code = typedError.code;
+        message = typedError.message;
+        retryable = typedError.retryable;
       } else {
         const detail = readProperty(responseData, 'detail');
         if (detail !== undefined) {
@@ -306,7 +276,8 @@ async function fetchResponse(
         code,
         message,
         retryable,
-        responseData
+        responseData,
+        typedError,
       );
     }
 
