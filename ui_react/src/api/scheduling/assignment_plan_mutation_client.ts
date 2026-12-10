@@ -4,6 +4,7 @@
  */
 import { z } from 'zod';
 import { sessionClient } from '../auth/session_client';
+import { JobResponseSchema } from '../jobs/job_response_schemas';
 import { transport, type RequestOptions } from '../shared/transport';
 import { ApiDecodeError, ApiHttpError } from '../shared/typed_errors';
 
@@ -22,7 +23,7 @@ const PreviewAssignmentSchema = SegmentInputSchema.extend({
   actual_hours: z.number().nonnegative().multipleOf(0.5).nullable(),
   lineage_source_assignment_ids: z.array(z.number().int().positive()),
 });
-const PreviewSchema = z.object({
+export const AssignmentPlanPreviewSchema = z.object({
   case_no: z.string().min(1).max(50),
   order_version: z.number().int().nonnegative(),
   scheduling_version: z.number().int().nonnegative(),
@@ -36,27 +37,16 @@ const PreviewSchema = z.object({
   payroll_impact: z.record(z.string(), z.unknown()),
   orders_impact: z.record(z.string(), z.unknown()),
   preview_fingerprint: FingerprintSchema,
+  accounting_freeze_reminder: z.string().nullish(),
 }).strict();
-const AcceptedSchema = z.strictObject({ job_id: z.string().min(1).max(191), status_url: z.string().min(1) });
-const FailureSchema = z.strictObject({
-  kind: z.literal('failure'), schema_version: z.literal(1),
-  error: z.strictObject({
-    category: z.enum(['validation', 'forbidden', 'not_found', 'conflict', 'domain_blocked', 'idempotency_mismatch', 'unavailable', 'internal']),
-    code: z.string().min(1), message: z.string().min(1), retryable: z.boolean(),
-    correlation_id: z.string().nullable(), domain_blockers: z.array(z.string()),
-  }),
-});
-const SuccessSchema = z.strictObject({ kind: z.literal('success'), schema_version: z.literal(1), result_reference: z.string().min(1) });
-const JobSchema = z.strictObject({
-  job_id: z.string().min(1), status: z.enum(['queued', 'running', 'succeeded', 'failed', 'cancelled']),
-  command_type: z.literal('assignment_plan_apply'), attempt_count: z.number().int().nonnegative(),
-  max_attempts: z.number().int().nonnegative(), outcome: z.union([SuccessSchema, FailureSchema]).nullable(),
-});
+export const AssignmentPlanApplyAcceptedSchema = z.strictObject({ job_id: z.string().min(1).max(191), status_url: z.string().min(1) });
 const envelope = <T extends z.ZodTypeAny>(schema: T) => z.object({ success: z.boolean(), message: z.string(), data: schema.nullable(), error: z.string().nullable().optional() }).passthrough();
 
 export type AssignmentPlanSegmentInput = z.infer<typeof SegmentInputSchema>;
-export type AssignmentPlanPreview = z.infer<typeof PreviewSchema>;
-export type AssignmentPlanJob = z.infer<typeof JobSchema>;
+export type AssignmentPlanPreview = z.infer<typeof AssignmentPlanPreviewSchema>;
+export type AssignmentPlanJob = z.infer<typeof JobResponseSchema> & {
+  command_type: 'assignment_plan_apply';
+};
 export interface AssignmentPlanCommandIdentity {
   idempotencyKey: string;
   correlationId: string;
@@ -80,7 +70,7 @@ function decode<T>(schema: z.ZodType<T>, raw: unknown, operation: string): T {
 export const assignmentPlanMutationClient = {
   async preview(caseNo: string, segments: AssignmentPlanSegmentInput[], signal?: AbortSignal): Promise<AssignmentPlanPreview> {
     const raw = await transport.post<unknown>(`/api/v1/orders/${encodeURIComponent(caseNo)}/assignment-plan/preview`, { segments: SegmentInputSchema.array().min(1).max(4).parse(segments) }, { ...options(), ...(signal ? { signal } : {}) });
-    const result = decode(PreviewSchema, raw, 'Preview');
+    const result = decode(AssignmentPlanPreviewSchema, raw, 'Preview');
     if (result.case_no !== caseNo) throw new ApiDecodeError('正式排班 Preview 案件 identity 不一致。');
     return result;
   },
@@ -94,12 +84,13 @@ export const assignmentPlanMutationClient = {
       preview_fingerprint: preview.preview_fingerprint,
       reason: reason.trim(),
     }, options(command));
-    return decode(AcceptedSchema, raw, 'Apply');
+    return decode(AssignmentPlanApplyAcceptedSchema, raw, 'Apply');
   },
   async queryJob(jobId: string): Promise<AssignmentPlanJob> {
     const raw = await transport.get<unknown>(`/api/v1/jobs/${encodeURIComponent(jobId)}`, options());
-    const result = decode(JobSchema, raw, '工作結果');
+    const result = decode(JobResponseSchema, raw, '工作結果');
+    if (result.command_type !== 'assignment_plan_apply') throw new ApiDecodeError('正式排班 Job 類型不一致。');
     if (result.job_id !== jobId) throw new ApiDecodeError('正式排班 Job identity 不一致。');
-    return result;
+    return { ...result, command_type: result.command_type };
   },
 };

@@ -1,6 +1,7 @@
 """One Client Finance transaction per human-confirmed difference command."""
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
+
 from domains.client_finance.difference_resolution import ClientDifferenceConflict
 
 
@@ -26,7 +27,7 @@ class ClientDifferenceItem:
     actual_ntd: int
     remaining_ntd: int
     noncash_ntd: int
-    mode: str
+    mode: Literal["automatic", "manual"]
     computed_ntd: int
     effective_ntd: int
     status: str

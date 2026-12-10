@@ -9,7 +9,7 @@ import { sessionClient } from '../../../../../../../api/auth/session_client';
 import { FinanceWorkbookSnapshot, financeImportMutationClient, type FinanceImportBatchPreview, type FinanceImportBatchOutcome } from '../../../../../../../api/finance_import/finance_import_mutation_client';
 import { ordersQueryClient } from '../../../../../../../api/orders/order_query_client';
 import { orderCoreStageProjectionClient } from '../../../../../../../api/orders/order_core_stage_projection_client';
-import { OrderCoreStageTimelinePageSchema, CORE_STAGE_CODES } from '../../../../../../../api/orders/order_core_stage_projection_schemas';
+import { financeAccountingClient, type FinanceCaseListPage } from '../../../../../../../api/finance_import/finance_accounting_client';
 import { monthlyAccountingClient, type MonthlyAccountingReport } from '../../../../../../../api/finance_import/monthly_accounting_client';
 import { financeImportQueryClient } from '../../../../../../../api/finance_import/finance_import_query_client';
 import { accountsPayableQueryClient } from '../../../../../../../api/accounts_payable/accounts_payable_query_client';
@@ -32,20 +32,36 @@ const monthlyReport: MonthlyAccountingReport = {
   }],
 };
 
+function caseListPage(caseNo: string, clientName: string, nextCursor: string | null = null, totalCount = 1): FinanceCaseListPage {
+  return {
+    items: [{
+      order: {
+        case_no: caseNo, client_name: clientName, order_status: '服務中', staff_name: null,
+        identity_status: null, start_date: null, end_date: null, actual_start_date: null,
+        actual_end_date: null, service_days: null, total_employer_self_pay_payable: null,
+      },
+      accounting_read_failed: false,
+      accounting: null,
+      client_line_bound: false,
+      client_line_name: null,
+    }],
+    next_cursor: nextCursor,
+    total_count: totalCount,
+    unknown_timeline_count: 0,
+    unresolved_accounting_count: 0,
+  };
+}
+
 describe('FinancePage query and guarded import presentation', () => {
   afterEach(() => { cleanup(); window.history.replaceState(null, '', '#finance'); vi.unstubAllGlobals(); });
   beforeEach(() => {
     vi.restoreAllMocks();
     window.history.replaceState(null, '', '#finance?subtab=all');
-    vi.spyOn(orderCoreStageProjectionClient, 'getCoreStageTimelines').mockResolvedValue(OrderCoreStageTimelinePageSchema.parse({
-      items: [], next_cursor: null, etag: 'c'.repeat(64),
-      stage_counts: Object.fromEntries(CORE_STAGE_CODES.map(code => [code, 0])),
-      substatus_counts: {},
-      historical_lifecycle_counts: { unserved: 0, in_service: 0, service_completed: 0, accounting_completed: 0 },
-    }));
+    vi.spyOn(orderCoreStageProjectionClient, 'getCoreStageTimelines');
+    vi.spyOn(ordersQueryClient, 'getOrderSummaries');
+    vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue(caseListPage('CASE-FIN-001', '去敏客戶'));
     vi.spyOn(monthlyAccountingClient, 'query').mockResolvedValue(monthlyReport);
     vi.spyOn(financeImportQueryClient, 'listBankTransactions').mockResolvedValue({ items: [], pending_count: 0, next_before_row_id: null });
-    vi.spyOn(ordersQueryClient, 'getOrderSummaries').mockResolvedValue({ items: [{ case_no: 'CASE-FIN-001', client_name: '去敏客戶', order_status: '服務中', staff_name: null, identity_status: null, start_date: null, end_date: null, actual_start_date: null, actual_end_date: null, service_days: null, total_employer_self_pay_payable: null }], next_cursor: null, etag: 'c'.repeat(64) });
     vi.spyOn(accountsPayableQueryClient, 'query');
   });
 
@@ -102,8 +118,9 @@ describe('FinancePage query and guarded import presentation', () => {
   it('loads only the active tab and requires a selected workbook before import controls appear', async () => {
     render(<FinancePage />);
     await screen.findByText('CASE-FIN-001');
-    expect(ordersQueryClient.getOrderSummaries).toHaveBeenCalledTimes(1);
-    expect(orderCoreStageProjectionClient.getCoreStageTimelines).toHaveBeenCalledTimes(1);
+    expect(financeAccountingClient.queryCaseList).toHaveBeenCalledTimes(1);
+    expect(ordersQueryClient.getOrderSummaries).not.toHaveBeenCalled();
+    expect(orderCoreStageProjectionClient.getCoreStageTimelines).not.toHaveBeenCalled();
     expect(monthlyAccountingClient.query).not.toHaveBeenCalled();
     expect(financeImportQueryClient.listBankTransactions).not.toHaveBeenCalled();
 
@@ -132,33 +149,52 @@ describe('FinancePage query and guarded import presentation', () => {
     expect(screen.getByLabelText('選擇出款月份')).toHaveValue('2026-11');
   });
 
-  it('searches all server pages so a new case can be selected for receipt review', async () => {
+  it('sends an all-cases search to the server instead of filtering only the current page', async () => {
+    vi.mocked(financeAccountingClient.queryCaseList).mockImplementation(async request => (
+      request.query_text === '116990824'
+        ? caseListPage('116990824', '搜尋命中客戶')
+        : caseListPage('CASE-FIN-001', '去敏客戶')
+    ));
     render(<FinancePage />);
     await screen.findByText('CASE-FIN-001');
 
     fireEvent.change(screen.getByLabelText('搜尋案件或對象'), { target: { value: '116990824' } });
     fireEvent.click(screen.getByRole('button', { name: '查詢案件' }));
 
-    await waitFor(() => expect(ordersQueryClient.getOrderSummaries).toHaveBeenLastCalledWith(
-      { page_size: 100, query_text: '116990824' },
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    ));
+    const result = await screen.findByRole('row', { name: /116990824/ });
+    expect(within(result).getByText('搜尋命中客戶')).toBeVisible();
+    expect(within(result).getByRole('button', { name: '查看案件' })).toBeEnabled();
+    expect(screen.queryByText('CASE-FIN-001')).not.toBeInTheDocument();
+    expect(financeAccountingClient.queryCaseList).toHaveBeenLastCalledWith(
+      { sub_tab: 'all', timing: 'all', page_size: 20, query_text: '116990824' },
+      expect.any(AbortSignal),
+    );
   });
 
-  it('accumulates every case page for the all-cases workspace', async () => {
-    const orderItem = {
-      case_no: 'CASE-FIN-001', client_name: '去敏客戶', order_status: '服務中', staff_name: null,
-      identity_status: null, start_date: null, end_date: null, actual_start_date: null,
-      actual_end_date: null, service_days: null, total_employer_self_pay_payable: null,
-    };
-    vi.mocked(ordersQueryClient.getOrderSummaries)
-      .mockResolvedValueOnce({ items: [orderItem], next_cursor: orderItem.case_no, etag: 'a'.repeat(64) })
-      .mockResolvedValueOnce({ items: [{ ...orderItem, case_no: 'CASE-FIN-002', client_name: '第二頁客戶' }], next_cursor: null, etag: 'b'.repeat(64) });
+  it('loads the next server page only when requested and preserves the first page on back', async () => {
+    const items = Array.from({ length: 20 }, (_, index) => (
+      caseListPage(`CASE-FIN-${String(index + 1).padStart(3, '0')}`, '去敏客戶').items[0]
+    ));
+    vi.mocked(financeAccountingClient.queryCaseList).mockImplementation(async request => (
+      request.after_case_no === 'CASE-FIN-020'
+        ? caseListPage('CASE-FIN-021', '第二頁客戶', null, 21)
+        : { ...caseListPage('CASE-FIN-001', '去敏客戶', 'CASE-FIN-020', 21), items }
+    ));
     render(<FinancePage />);
     expect(await screen.findByText('CASE-FIN-001')).toBeVisible();
-    expect(screen.getByText('CASE-FIN-002')).toBeVisible();
+    expect(screen.queryByText('CASE-FIN-021')).not.toBeInTheDocument();
+    expect(financeAccountingClient.queryCaseList).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: '下一頁' }));
+    expect(await screen.findByText('CASE-FIN-021')).toBeVisible();
     expect(screen.getByText('第二頁客戶')).toBeVisible();
-    expect(ordersQueryClient.getOrderSummaries).toHaveBeenCalledTimes(2);
+    expect(financeAccountingClient.queryCaseList).toHaveBeenLastCalledWith(
+      { sub_tab: 'all', timing: 'all', page_size: 20, after_case_no: 'CASE-FIN-020' },
+      expect.any(AbortSignal),
+    );
+    fireEvent.click(screen.getByRole('button', { name: '上一頁' }));
+    expect(await screen.findByText('CASE-FIN-001')).toBeVisible();
+    expect(financeAccountingClient.queryCaseList).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -293,15 +329,6 @@ async function importWorkbook(file = IMPORT_FILE): Promise<void> {
   await expect(preview.mock.results[previousCalls].value).resolves.toMatchObject({ batch_identity: expect.any(String) });
 }
 
-function assertPreviewCounts(plan: Pick<FinanceImportBatchPreview, 'counts'>, reviewCount: number): void {
-  const summary = document.querySelector('.finance-scope-note');
-  expect(summary).toHaveTextContent(`可自動入帳 ${plan.counts.ready_dispatch}`);
-  expect(summary).toHaveTextContent(`已存在 ${plan.counts.existing}`);
-  expect(summary).toHaveTextContent(`需人工處理 ${reviewCount}`);
-  expect(summary).toHaveTextContent(`待業務配對 ${plan.counts.business_pending}`);
-  expect(summary).toHaveTextContent(`阻擋 ${plan.counts.blocked}`);
-}
-
 describe('Finance import preview and replay boundary', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -343,8 +370,8 @@ describe('Finance import preview and replay boundary', () => {
     if (policy === 'blocked') { plan.apply_allowed = false; plan.blocking_codes = ['fingerprint_collision']; plan.counts.blocked = 2; }
     else plan.counts.ready_dispatch = 0;
     const { applyRequests } = installImportHttp([plan]);
+    window.history.replaceState(null, '', '#finance?tab=finance-import');
     render(<FinancePage />);
-    fireEvent.click(screen.getByRole('button', { name: '銀行對帳' }));
     await importWorkbook();
     await screen.findByText(/本次自動核銷 0 筆/);
     if (policy === 'blocked') expect(screen.getByText(/自動核銷受阻：存在可能重複的銀行交易/)).toBeVisible();
@@ -353,8 +380,8 @@ describe('Finance import preview and replay boundary', () => {
 
   it('retries a lost response with the same command and locks the original file', async () => {
     const { applyRequests } = installImportHttp([await importPreview()], { loseFirstApply: true });
+    window.history.replaceState(null, '', '#finance?tab=finance-import');
     render(<FinancePage />);
-    fireEvent.click(screen.getByRole('button', { name: '銀行對帳' }));
     await importWorkbook();
     const retry = await screen.findByRole('button', { name: '以原操作確認匯入結果' });
     expect(screen.getByLabelText('選擇銀行交易明細工作簿')).toBeDisabled();
@@ -381,8 +408,8 @@ describe('Finance import preview and replay boundary', () => {
         reference: 'S-001', counterparty_name: null, cases: [],
       }],
     });
+    window.history.replaceState(null, '', '#finance?tab=finance-import');
     render(<FinancePage />);
-    fireEvent.click(screen.getByRole('button', { name: '銀行對帳' }));
     await importWorkbook();
     await screen.findByText(/早於本筆正式到期日/);
     expect(applyRequests).toHaveLength(0);
@@ -391,8 +418,8 @@ describe('Finance import preview and replay boundary', () => {
   it('allows a new workbook only after the previous result is known', async () => {
     const other = new File(['other finance fixture'], 'other.xlsx');
     const { applyRequests } = installImportHttp([await importPreview(), await importPreview('c'.repeat(64), other)]);
+    window.history.replaceState(null, '', '#finance?tab=finance-import');
     render(<FinancePage />);
-    fireEvent.click(screen.getByRole('button', { name: '銀行對帳' }));
     await importWorkbook();
     await screen.findByText(/本次自動核銷 3 筆/);
     expect(screen.getByLabelText('選擇銀行交易明細工作簿')).toBeEnabled();
@@ -406,8 +433,8 @@ describe('Finance import preview and replay boundary', () => {
 
   it('does not show completion while queued or running', async () => {
     const { applyRequests, fetchSpy } = installImportHttp([await importPreview()], { statuses: ['queued', 'running', 'succeeded'] });
+    window.history.replaceState(null, '', '#finance?tab=finance-import');
     render(<FinancePage />);
-    fireEvent.click(screen.getByRole('button', { name: '銀行對帳' }));
     await importWorkbook();
     await waitFor(() => expect(fetchSpy.mock.calls.filter(([path]) => String(path).endsWith('/batch-outcome'))).toHaveLength(1));
     expect(screen.queryByText(/本次自動核銷 3 筆/)).not.toBeInTheDocument();
@@ -418,8 +445,8 @@ describe('Finance import preview and replay boundary', () => {
 
   it.each(['failed', 'cancelled'] as const)('%s never becomes a successful receipt', async status => {
     installImportHttp([await importPreview()], { statuses: [status] });
+    window.history.replaceState(null, '', '#finance?tab=finance-import');
     render(<FinancePage />);
-    fireEvent.click(screen.getByRole('button', { name: '銀行對帳' }));
     await importWorkbook();
     await screen.findByText('未完成銷帳，請查看未銷帳明細與原因。');
     expect(screen.getByRole('region', { name: '銀行對帳總表' })).toBeVisible();
@@ -428,8 +455,8 @@ describe('Finance import preview and replay boundary', () => {
 
   it.each([{ batch_identity: 'another-batch' }, { preview_fingerprint: 'f'.repeat(64) }])('rejects a terminal receipt with mismatched identity %j', async outcomeReceiptOverride => {
     installImportHttp([await importPreview()], { outcomeReceiptOverride });
+    window.history.replaceState(null, '', '#finance?tab=finance-import');
     render(<FinancePage />);
-    fireEvent.click(screen.getByRole('button', { name: '銀行對帳' }));
     await importWorkbook();
     await screen.findByText('查到的結果和原批次預覽不一致。請用本次匯入的結果查詢按鈕重查，避免重複提交。');
     expect(screen.queryByText(/本次自動核銷 3 筆/)).not.toBeInTheDocument();
@@ -437,8 +464,8 @@ describe('Finance import preview and replay boundary', () => {
 
   it('queries an uncertain outcome without submitting another Apply', async () => {
     const { applyRequests } = installImportHttp([await importPreview()], { loseFirstOutcome: true });
+    window.history.replaceState(null, '', '#finance?tab=finance-import');
     render(<FinancePage />);
-    fireEvent.click(screen.getByRole('button', { name: '銀行對帳' }));
     await importWorkbook();
     fireEvent.click(await screen.findByRole('button', { name: '重新查詢匯入結果' }));
     await screen.findByText(/本次自動核銷 3 筆/);
@@ -448,7 +475,7 @@ describe('Finance import preview and replay boundary', () => {
   // Supplied only by the append-only Python test; normal React CI does not claim MySQL coverage.
   it.skipIf(!process.env.FI_PREVIEW_EXCHANGE)('same-run MySQL Preview reaches the real client and rendered panel unchanged', async () => {
     const exchange = JSON.parse(readFileSync(process.env.FI_PREVIEW_EXCHANGE!, 'utf8')) as {
-      workbook_path: string; ingestion_response: { data: unknown };
+      workbook_path: string; ingestion_response: { data: { canonical_created_count: number; duplicate_occurrence_count: number } };
       preview_response: { data: FinanceImportBatchPreview };
       manifest_response: { data: { review_count: number } }; review_response: { data: { items: unknown[] } };
       expected: Pick<FinanceImportBatchPreview, 'batch_version' | 'preview_fingerprint' | 'counts' | 'blocking_codes'>;
@@ -464,32 +491,31 @@ describe('Finance import preview and replay boundary', () => {
       if (path === '/api/v1/staff/summaries?page_size=200') return importResponse({ items: [], next_cursor: null });
       if (path.endsWith('/workbooks/ingest')) return importResponse(exchange.ingestion_response.data);
       if (path.endsWith('/batches/preview')) return importResponse(exchange.preview_response.data);
-      if (path.includes('/manifest')) return importResponse(exchange.manifest_response.data);
-      if (path.includes('/review-rows')) return importResponse(exchange.review_response.data);
       throw new Error(`Unexpected request in Preview-only proof: ${path}`);
     }));
-    vi.spyOn(financeImportMutationClient, 'apply').mockResolvedValue({ job_id: 'preview-proof', status_url: '/api/v1/jobs/preview-proof', replayed: false });
-    vi.spyOn(financeImportMutationClient, 'queryBatchOutcome').mockResolvedValue({ job_id: 'preview-proof', status: 'cancelled', attempt_count: 0, max_attempts: 1, result_reference: null, receipt: null });
+    const applySpy = vi.spyOn(financeImportMutationClient, 'apply');
     const previewSpy = vi.spyOn(financeImportMutationClient, 'preview');
+    window.history.replaceState(null, '', '#finance?tab=finance-import');
     render(<FinancePage />);
-    fireEvent.click(screen.getByRole('button', { name: '銀行對帳' }));
     await importWorkbook(file);
     expect(previewSpy).toHaveBeenCalledOnce();
     const decoded = await previewSpy.mock.results[0].value;
     expect(decoded).toEqual(exchange.preview_response.data);
     expect(decoded).toMatchObject(exchange.expected);
-    // The worklist excludes unmatched bank facts; the untouched Preview still
-    // describes every staged row. Read the displayed count from the real query.
+    // The API manifest and review endpoint agree independently of presentation.
     expect(exchange.review_response.data.items).toHaveLength(exchange.manifest_response.data.review_count);
-    assertPreviewCounts(exchange.expected, exchange.manifest_response.data.review_count);
+    expect(decoded.counts.ready_dispatch).toBe(0);
+    const ingestion = exchange.ingestion_response.data;
+    const summary = await screen.findByText(/本次自動核銷 0 筆/);
+    expect(summary).toHaveTextContent(`新增流水 ${ingestion.canonical_created_count} 筆`);
+    expect(summary).toHaveTextContent(`重複來源列 ${ingestion.duplicate_occurrence_count} 筆`);
     if (!exchange.preview_response.data.apply_allowed) {
-      expect(screen.getByText(new RegExp(financeImportBlockerMessage(exchange.expected.blocking_codes)))).toBeInTheDocument();
+      expect(await screen.findByText(/自動核銷受阻/)).toHaveTextContent(financeImportBlockerMessage(exchange.expected.blocking_codes));
     }
-    const importRequests = requests.filter((path) => path.startsWith('/api/v1/finance-import/'));
-    expect(requests.filter((path) => !path.startsWith('/api/v1/finance-import/'))).toEqual(['/api/v1/staff/summaries?page_size=200']);
-    expect(importRequests.slice(0, 2)).toEqual(['/api/v1/finance-import/workbooks/ingest', '/api/v1/finance-import/batches/preview']);
-    const batchPath = `/api/v1/finance-import/batches/${encodeURIComponent(exchange.preview_response.data.batch_identity)}`;
-    expect(importRequests.slice(2, 4)).toEqual([`${batchPath}/manifest`, `${batchPath}/review-rows?limit=50`]);
+    expect(requests.filter((path) => path.startsWith('/api/v1/finance-import/'))).toEqual([
+      '/api/v1/finance-import/workbooks/ingest', '/api/v1/finance-import/batches/preview',
+    ]);
+    expect(applySpy).not.toHaveBeenCalled();
     expect(screen.queryByText(/匯入完成：核銷/)).not.toBeInTheDocument();
   });
 });

@@ -15,17 +15,25 @@ from api.dependencies.official_service_date_correction import (
 )
 from api.error_contracts import typed_http_error
 from api.schemas.base import BaseResponse
+from api.schemas.official_service_date_correction import (
+    AttributionFundingNotPendingView,
+    AttributionFundingReviewView,
+    AttributionPreviewView,
+    OfficialDatePreviewView,
+    OfficialDateQueryView,
+    OfficialDateReceiptView,
+)
 from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.orders.official_service_date_correction_workflow import (
-    AttributionFundingChange,
     AttributionDayMove,
+    AttributionFundingChange,
     OfficialDateMonetaryImpactBlocked,
     OfficialDateOccupancyConflict,
     OfficialDateSelection,
+    OfficialServiceDateCorrectionWorkflow,
     ServiceAttributionChange,
     SubstituteRequestLink,
 )
-
 
 router = APIRouter(prefix="/api/v1/orders", tags=["Official Service Date Correction"])
 
@@ -128,33 +136,33 @@ class AttributionFundingApplyBody(AttributionFundingPreviewBody):
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
-@router.get("/{case_no}/service-attribution/funding-review", response_model=BaseResponse[dict[str, Any]])
+@router.get("/{case_no}/service-attribution/funding-review", response_model=BaseResponse[AttributionFundingReviewView])
 def query_attribution_funding_review(
-    case_no: str = Path(..., min_length=1, max_length=50),
-    principal: AdminPrincipal = Depends(require_system_admin),
-    workflow=Depends(get_official_service_date_correction_workflow),
+    case_no: Annotated[str, Path(min_length=1, max_length=50)],
+    principal: Annotated[AdminPrincipal, Depends(require_system_admin)],
+    workflow: Annotated[OfficialServiceDateCorrectionWorkflow, Depends(get_official_service_date_correction_workflow)],
 ):
     return _call(lambda: _funding_payload(workflow.query_funding_review(case_no)))
 
 
-@router.post("/{case_no}/service-attribution/funding-review/preview", response_model=BaseResponse[dict[str, Any]])
+@router.post("/{case_no}/service-attribution/funding-review/preview", response_model=BaseResponse[AttributionFundingReviewView])
 def preview_attribution_funding_review(
     body: AttributionFundingPreviewBody,
-    case_no: str = Path(..., min_length=1, max_length=50),
-    principal: AdminPrincipal = Depends(require_system_admin),
-    workflow=Depends(get_official_service_date_correction_workflow),
+    case_no: Annotated[str, Path(min_length=1, max_length=50)],
+    principal: Annotated[AdminPrincipal, Depends(require_system_admin)],
+    workflow: Annotated[OfficialServiceDateCorrectionWorkflow, Depends(get_official_service_date_correction_workflow)],
 ):
     return _call(lambda: _funding_payload(workflow.preview_funding_review(case_no, body.changes(), body.evidence)))
 
 
-@router.post("/{case_no}/service-attribution/funding-review/apply", response_model=BaseResponse[dict[str, Any]])
+@router.post("/{case_no}/service-attribution/funding-review/apply", response_model=BaseResponse[AttributionFundingNotPendingView])
 def apply_attribution_funding_review(
     body: AttributionFundingApplyBody,
-    case_no: str = Path(..., min_length=1, max_length=50),
-    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=191)] = ...,
-    correlation_id: Annotated[str, Header(alias="X-Correlation-ID", min_length=1, max_length=191)] = ...,
-    principal: AdminPrincipal = Depends(require_system_admin),
-    workflow=Depends(get_official_service_date_correction_workflow),
+    case_no: Annotated[str, Path(min_length=1, max_length=50)],
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=191)],
+    correlation_id: Annotated[str, Header(alias="X-Correlation-ID", min_length=1, max_length=191)],
+    principal: Annotated[AdminPrincipal, Depends(require_system_admin)],
+    workflow: Annotated[OfficialServiceDateCorrectionWorkflow, Depends(get_official_service_date_correction_workflow)],
 ):
     def apply():
         workflow.apply_funding_review(case_no, body.changes(), body.evidence, body.preview_fingerprint,
@@ -185,25 +193,25 @@ def _funding_payload(review):
     }
 
 
-@router.post("/{case_no}/service-attribution/preview", response_model=BaseResponse[dict[str, Any]])
+@router.post("/{case_no}/service-attribution/preview", response_model=BaseResponse[AttributionPreviewView])
 def preview_service_attribution(
     body: AttributionPreviewBody | AttributionBatchPreviewBody,
-    case_no: str = Path(..., min_length=1, max_length=50),
-    principal: AdminPrincipal = Depends(require_system_admin),
-    workflow=Depends(get_official_service_date_correction_workflow),
+    case_no: Annotated[str, Path(min_length=1, max_length=50)],
+    principal: Annotated[AdminPrincipal, Depends(require_system_admin)],
+    workflow: Annotated[OfficialServiceDateCorrectionWorkflow, Depends(get_official_service_date_correction_workflow)],
 ):
     del principal
     return _call(lambda: _attribution_payload(workflow.preview_attribution(case_no, body.change())))
 
 
-@router.post("/{case_no}/service-attribution/apply", response_model=BaseResponse[dict[str, Any]])
+@router.post("/{case_no}/service-attribution/apply", response_model=BaseResponse[OfficialDateReceiptView])
 def apply_service_attribution(
     body: AttributionApplyBody | AttributionBatchApplyBody,
-    case_no: str = Path(..., min_length=1, max_length=50),
-    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=191)] = ...,
-    correlation_id: Annotated[str, Header(alias="X-Correlation-ID", min_length=1, max_length=191)] = ...,
-    principal: AdminPrincipal = Depends(require_system_admin),
-    workflow=Depends(get_official_service_date_correction_workflow),
+    case_no: Annotated[str, Path(min_length=1, max_length=50)],
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=191)],
+    correlation_id: Annotated[str, Header(alias="X-Correlation-ID", min_length=1, max_length=191)],
+    principal: Annotated[AdminPrincipal, Depends(require_system_admin)],
+    workflow: Annotated[OfficialServiceDateCorrectionWorkflow, Depends(get_official_service_date_correction_workflow)],
 ):
     return _call(lambda: _receipt_payload(workflow.apply_attribution(
         case_no, body.change(), expected_order_version=body.expected_order_version,
@@ -241,35 +249,35 @@ def _attribution_payload(preview):
     }
 
 
-@router.get("/{case_no}/official-service-dates", response_model=BaseResponse[dict[str, Any]])
+@router.get("/{case_no}/official-service-dates", response_model=BaseResponse[OfficialDateQueryView])
 def query_official_service_dates(
-    case_no: str = Path(..., min_length=1, max_length=50),
-    principal: AdminPrincipal = Depends(require_system_admin),
-    workflow=Depends(get_official_service_date_correction_workflow),
+    case_no: Annotated[str, Path(min_length=1, max_length=50)],
+    principal: Annotated[AdminPrincipal, Depends(require_system_admin)],
+    workflow: Annotated[OfficialServiceDateCorrectionWorkflow, Depends(get_official_service_date_correction_workflow)],
 ):
     del principal
     return _call(lambda: _facts_payload(workflow.query(case_no)))
 
 
-@router.post("/{case_no}/official-service-dates/preview", response_model=BaseResponse[dict[str, Any]])
+@router.post("/{case_no}/official-service-dates/preview", response_model=BaseResponse[OfficialDatePreviewView])
 def preview_official_service_dates(
     body: PreviewBody,
-    case_no: str = Path(..., min_length=1, max_length=50),
-    principal: AdminPrincipal = Depends(require_system_admin),
-    workflow=Depends(get_official_service_date_correction_workflow),
+    case_no: Annotated[str, Path(min_length=1, max_length=50)],
+    principal: Annotated[AdminPrincipal, Depends(require_system_admin)],
+    workflow: Annotated[OfficialServiceDateCorrectionWorkflow, Depends(get_official_service_date_correction_workflow)],
 ):
     del principal
     return _call(lambda: _preview_payload(workflow.preview(case_no, _selections(body))))
 
 
-@router.post("/{case_no}/official-service-dates/apply", response_model=BaseResponse[dict[str, Any]])
+@router.post("/{case_no}/official-service-dates/apply", response_model=BaseResponse[OfficialDateReceiptView])
 def apply_official_service_dates(
     body: ApplyBody,
-    case_no: str = Path(..., min_length=1, max_length=50),
-    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=191)] = ...,
-    correlation_id: Annotated[str, Header(alias="X-Correlation-ID", min_length=1, max_length=191)] = ...,
-    principal: AdminPrincipal = Depends(require_system_admin),
-    workflow=Depends(get_official_service_date_correction_workflow),
+    case_no: Annotated[str, Path(min_length=1, max_length=50)],
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=191)],
+    correlation_id: Annotated[str, Header(alias="X-Correlation-ID", min_length=1, max_length=191)],
+    principal: Annotated[AdminPrincipal, Depends(require_system_admin)],
+    workflow: Annotated[OfficialServiceDateCorrectionWorkflow, Depends(get_official_service_date_correction_workflow)],
 ):
     return _call(lambda: _receipt_payload(workflow.apply(
         case_no, _selections(body),

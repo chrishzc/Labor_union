@@ -10,7 +10,7 @@ const money = z.number().int().positive();
 const rates = z.strictObject({ covered: z.number().int().nonnegative(), excess: money });
 export const PricingTermsSchema = z.strictObject({ identity_name: z.string().min(1).max(100),
   rule: z.enum(['citizen', 'social', 'non_citizen']), subsidy_hours: z.number().nonnegative().multipleOf(0.5),
-  daily_subsidy_hours: z.number().min(0).max(24).multipleOf(0.5).optional(),
+  daily_subsidy_hours: z.number().min(0).max(24).multipleOf(0.5).nullish(),
   client: rates, payroll: rates });
 const depositDays = z.number().int().min(0).max(2147483647).nullable().optional();
 const policyIdentity = PricingTermsSchema.extend({ deposit_service_days: depositDays });
@@ -180,3 +180,5 @@ export const accountingPricingClient = {
     return result;
   },
 };
+
+export { catalog as PricingCatalogSchema, caseView as CasePricingSchema, preview as CasePricingPreviewSchema, receipt as PricingReceiptSchema };

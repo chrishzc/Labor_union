@@ -20,3 +20,5 @@ export const clientReceiptReconciliationClient={
   async preview(caseNo:string,selection:ReceiptSelection,action:ReceiptAction,signal?:AbortSignal){return decodePayload(envelope(preview),await transport.post(base(caseNo)+prefix(action)+'/preview',selection,options(signal))).data;},
   async apply(caseNo:string,command:ReceiptCommand){const {selection,expected_account_version,preview_fingerprint,reason,key,action}=command;const result=decodePayload(envelope(receipt),await transport.post(base(caseNo)+prefix(action)+'/apply',{...selection,expected_account_version,preview_fingerprint,reason},{...options(),headers:{'Idempotency-Key':key,'X-Correlation-ID':key}})).data;if(result.case_no!==caseNo)throw new ApiDecodeError('核銷結果案件不符。');return result;},
 };
+
+export { preview as ClientReceiptPreviewSchema, receipt as ClientReceiptReceiptSchema };

@@ -263,6 +263,8 @@ class StaffPayoutAllocationPreviewView(_StrictModel):
 
 
 class StaffPayoutLedgerEventPreviewView(_StrictModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
     identity: str
     event_type: Literal["payout", "return", "reversal"]
     status: Literal["succeeded"]
@@ -287,6 +289,8 @@ class StaffOverpaymentRecoveryCandidateView(_StrictModel):
 
 
 class StaffPayoutCandidatePreviewView(_StrictModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
     staff_id: int = Field(gt=0)
     bank_total: StaffPayoutMoneyView
     obligation_total: StaffPayoutMoneyView
@@ -317,7 +321,7 @@ class StaffPayablesQueryView(_StrictModel):
 
 class StaffSubsidySplitPreviewView(_StrictModel):
     case_no: str
-    total_ntd: int
+    total_ntd: int = Field(json_schema_extra={"minimum": 1})
     subsidy_ntd: int
     client_remaining_ntd: int
     subsidy_remaining_ntd: int
@@ -331,7 +335,7 @@ class StaffCombinedSubsidySplitPreviewView(StaffSubsidySplitPreviewView):
 
 
 class StaffSubsidyRefundPreviewView(_StrictModel):
-    amount_ntd: int
+    amount_ntd: int = Field(json_schema_extra={"minimum": 1})
     due_date: date
 
 
@@ -456,36 +460,6 @@ class HistoricalStaffPayoutReadbackView(_StrictModel):
 
 
 __all__ = [
-    "PayoutApplyBody",
-    "PayoutDifferenceApplyBody",
-    "PayoutDifferencePreviewBody",
-    "PayoutPreviewBody",
-    "ReturnApplyBody",
-    "ReturnPreviewBody",
-    "ReversalApplyBody",
-    "ReversalPreviewBody",
-    "StaffPayablesQueryView",
-    "StaffPayoutPreviewView",
-    "StaffPayoutCandidatePreviewView",
-    "StaffPayoutReopenCandidatePreviewView",
-    "StaffPayoutDifferenceSourceView",
-    "StaffPayoutReceiptView",
-    "StaffPayoutTypedErrorView",
-    "StaffOverpaymentRecoveryApplyBody",
-    "StaffOverpaymentRecoveryMatchedApplyBody",
-    "StaffOverpaymentRecoveryMatchedPreviewBody",
-    "StaffOverpaymentRecoveryMatchingApplyBody",
-    "StaffOverpaymentRecoveryMatchingPreviewBody",
-    "StaffOverpaymentRecoveryMatchingPreviewView",
-    "StaffOverpaymentRecoveryMatchingReceiptView",
-    "StaffOverpaymentRecoveryAdjustmentApplyBody",
-    "StaffOverpaymentRecoveryAdjustmentPreviewBody",
-    "StaffOverpaymentRecoveryAdjustmentPreviewView",
-    "StaffOverpaymentRecoveryPreviewBody",
-    "StaffOverpaymentRecoveryPreviewView",
-    "StaffOverpaymentRecoveryReceiptView",
-    "StaffOverpaymentRecoveryMatchingQueryView",
-    "StaffOverpaymentRecoveryQueryView",
     "HistoricalStaffObligationView",
     "HistoricalStaffPayoutApplyBody",
     "HistoricalStaffPayoutIntentBody",
@@ -494,4 +468,34 @@ __all__ = [
     "HistoricalStaffPayoutQueryView",
     "HistoricalStaffPayoutReadbackView",
     "HistoricalStaffPayoutReceiptView",
+    "PayoutApplyBody",
+    "PayoutDifferenceApplyBody",
+    "PayoutDifferencePreviewBody",
+    "PayoutPreviewBody",
+    "ReturnApplyBody",
+    "ReturnPreviewBody",
+    "ReversalApplyBody",
+    "ReversalPreviewBody",
+    "StaffOverpaymentRecoveryAdjustmentApplyBody",
+    "StaffOverpaymentRecoveryAdjustmentPreviewBody",
+    "StaffOverpaymentRecoveryAdjustmentPreviewView",
+    "StaffOverpaymentRecoveryApplyBody",
+    "StaffOverpaymentRecoveryMatchedApplyBody",
+    "StaffOverpaymentRecoveryMatchedPreviewBody",
+    "StaffOverpaymentRecoveryMatchingApplyBody",
+    "StaffOverpaymentRecoveryMatchingPreviewBody",
+    "StaffOverpaymentRecoveryMatchingPreviewView",
+    "StaffOverpaymentRecoveryMatchingQueryView",
+    "StaffOverpaymentRecoveryMatchingReceiptView",
+    "StaffOverpaymentRecoveryPreviewBody",
+    "StaffOverpaymentRecoveryPreviewView",
+    "StaffOverpaymentRecoveryQueryView",
+    "StaffOverpaymentRecoveryReceiptView",
+    "StaffPayablesQueryView",
+    "StaffPayoutCandidatePreviewView",
+    "StaffPayoutDifferenceSourceView",
+    "StaffPayoutPreviewView",
+    "StaffPayoutReceiptView",
+    "StaffPayoutReopenCandidatePreviewView",
+    "StaffPayoutTypedErrorView",
 ]

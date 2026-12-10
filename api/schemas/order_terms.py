@@ -2,18 +2,38 @@
 
 from __future__ import annotations
 
-from datetime import date, time
-from typing import Any, Literal
+from datetime import date, datetime
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from domains.orders.lifecycle import OrderLifecycleStatus
 
-class ServiceTimeTermsView(BaseModel):
+_PositiveId = Annotated[int, Field(gt=0)]
+_Fingerprint = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+_LocalTime = Annotated[str, Field(
+    pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:[.][0-9]{1,6})?$",
+    examples=["09:00:00"],
+)]
+
+
+class UnconfirmedServiceTimeTermsView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    start_time: time | None
-    end_time: time | None
-    end_day_offset: int | None = Field(ge=0, le=1)
+    start_time: None
+    end_time: None
+    end_day_offset: None
+
+
+class ConfirmedServiceTimeTermsView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    start_time: _LocalTime
+    end_time: _LocalTime
+    end_day_offset: Literal[0, 1]
+
+
+ServiceTimeTermsView = UnconfirmedServiceTimeTermsView | ConfirmedServiceTimeTermsView
 
 
 class OrderTermsView(BaseModel):
@@ -28,16 +48,16 @@ class OrderTermsView(BaseModel):
 
 
 class TermsAssignmentView(BaseModel):
-    assignment_id: int
-    staff_id: int
-    service_days: int
+    assignment_id: _PositiveId
+    staff_id: _PositiveId
+    service_days: int = Field(gt=0)
     service_dates: list[date] = Field(default_factory=list)
 
 
 class OrderTermsQueryView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    case_no: str
+    case_no: str = Field(min_length=1)
     order_version: int = Field(ge=0)
     scheduling_version: int = Field(ge=0)
     scheduling_generation: int = Field(ge=0)
@@ -51,8 +71,24 @@ class OrderTermsQueryView(BaseModel):
     historical_accounting_pending: list[str] = Field(default_factory=list)
     terms: OrderTermsView
     confirmed_service_dates: list[date] = Field(default_factory=list)
-    confirmed_service_date_version: int | None = None
+    confirmed_service_date_version: int | None = Field(default=None, ge=0)
     assignments: list[TermsAssignmentView] = Field(default_factory=list)
+
+
+class OrderTermsLifecycleImpactView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    case_no: str
+    before_status: OrderLifecycleStatus
+    after_status: OrderLifecycleStatus
+    actual_end_date: date | None
+    completion_instant: datetime | None
+    business_date: date
+    service_completion_reached: bool
+    service_data_lock_was_present: bool
+    service_data_lock_should_exist: bool
+    alert_codes: list[str]
+    fingerprint: _Fingerprint
 
 
 class OrderTermsPreviewView(BaseModel):
@@ -68,7 +104,7 @@ class OrderTermsPreviewView(BaseModel):
     scheduling: dict[str, Any]
     client_finance_impact: dict[str, Any] | None
     payroll_impact: dict[str, Any] | None
-    lifecycle_impact: dict[str, Any]
+    lifecycle_impact: OrderTermsLifecycleImpactView
     requires_formal_apply: bool
     historical_accounting_pending: list[str] = Field(default_factory=list)
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -78,16 +114,16 @@ class OrderTermsPreviewView(BaseModel):
 class OrderTermsReceiptView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    case_no: str
+    case_no: str = Field(min_length=1)
     order_version: int = Field(ge=0)
     scheduling_version: int = Field(ge=0)
     scheduling_generation: int = Field(ge=0)
     client_finance_version: int | None = Field(ge=0)
     payroll_version: int | None = Field(ge=0)
-    lifecycle_status: str
+    lifecycle_status: OrderLifecycleStatus
     service_data_lock_formed: bool
-    cancelled_assignment_ids: list[int]
-    created_assignment_keys: list[str]
+    cancelled_assignment_ids: list[_PositiveId]
+    created_assignment_keys: list[Annotated[str, Field(min_length=1)]]
     official_service_day_count: int = Field(ge=0)
     official_service_hours: float = Field(ge=0, multiple_of=0.5)
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")

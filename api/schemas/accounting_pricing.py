@@ -1,13 +1,18 @@
 """Closed public contracts for policy versions and individual case pricing."""
 
-from datetime import date
 from dataclasses import replace
+from datetime import date
 from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
+from domains.client_finance.pricing_policy import (
+    CasePricingTerms,
+    HourlyRates,
+    IdentityRule,
+    PricingPolicy,
+)
 
 
 class PricingModel(BaseModel):
@@ -55,7 +60,7 @@ class PricingPolicyBody(PricingModel):
 
 
 class PolicyVersionView(PricingModel):
-    revision: int
+    revision: int = Field(json_schema_extra={"minimum": 1})
     policy: PricingPolicyBody
     actor: str
     reason: str
@@ -87,7 +92,7 @@ class PricingImpactView(PricingModel):
 
 class HistoricalPersonPricingView(PricingModel):
     assignment_identity: str
-    staff_id: int
+    staff_id: int = Field(json_schema_extra={"minimum": 1})
     staff_name: str
     hours: float | None
     before_amount: int | None
@@ -101,7 +106,7 @@ class HistoricalPersonPricingView(PricingModel):
 class CasePricingView(PricingModel):
     case_no: str
     revision: int
-    source: str
+    source: str = Field(json_schema_extra={"enum": ["legacy", "policy", "manual"]})
     terms: CasePricingTermsBody
     impact: PricingImpactView
     historical: bool = False
@@ -151,11 +156,11 @@ class CasePricingPreviewView(PricingModel):
     candidate: CasePricingTermsBody
     before: PricingImpactView
     after: PricingImpactView
-    preview_fingerprint: str
+    preview_fingerprint: str = Field(json_schema_extra={"pattern": r"^[0-9a-f]{64}$"})
     historical_plan: HistoricalRepricingPlanView | None = None
     full_subsidy_cash_settlement: FullSubsidyCashSettlementView | None = None
 
 
 class PricingReceiptView(PricingModel):
-    revision: int
+    revision: int = Field(json_schema_extra={"minimum": 1})
     accounting_pending: list[str] = Field(default_factory=list)

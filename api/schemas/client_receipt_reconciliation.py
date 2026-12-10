@@ -1,12 +1,13 @@
 """Typed HTTP contracts for Client Receipt reconciliation."""
 
 from __future__ import annotations
-from api.schemas.base import ExactNtd
 
 from datetime import date
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from api.schemas.base import ExactNtd
 
 ReceiptStage = Literal["deposit", "first", "second", "adjustment"]
 
@@ -84,7 +85,7 @@ class ClientReceiptPreviewView(_StrictModel):
 class ClientReceiptReceiptView(_StrictModel):
     case_no: str
     account_version: int = Field(ge=0)
-    status: str
+    status: str = Field(json_schema_extra={"enum": ["exact", "partial", "overage"]})
     settlement_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
     ledger_entry_count: int = Field(ge=0)
     allocation_count: int = Field(ge=0)

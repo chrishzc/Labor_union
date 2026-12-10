@@ -1,6 +1,7 @@
 """Human Payroll correction, with Staff Payables coordination in the same UoW."""
 from dataclasses import dataclass
 from datetime import date
+from typing import Literal
 
 
 @dataclass(frozen=True)
@@ -32,7 +33,7 @@ class HistoricalUnpaidPayableCommand:
 class PayrollAmountItem:
     identity: str
     party: str
-    mode: str
+    mode: Literal["automatic", "manual"]
     computed_ntd: int
     effective_ntd: int
     actual_ntd: int

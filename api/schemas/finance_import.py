@@ -7,16 +7,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
+
 from api.schemas.base import ExactNtd
 from api.schemas.order_summary import OrderSummaryItemView
 from api.schemas.staff_payout import StaffFundingPortionView
 from subsystems.finance_import.accounting_workspace import AccountingBankFact
 from subsystems.finance_import.monthly_accounting import (
-    AccountingRecognition, MonthlyAccountingItem, MonthlyAccountingReport, MonthlyAccountingRow, ReceivableAccountingList,
+    AccountingRecognition,
+    MonthlyAccountingItem,
+    MonthlyAccountingReport,
+    MonthlyAccountingRow,
+    ReceivableAccountingList,
 )
+
+_DateString = Annotated[str, Field(json_schema_extra={"format": "date"})]
 
 
 @dataclass(frozen=True)
@@ -150,7 +157,7 @@ class AccountingBankFactView(_StrictModel):
     identity: str
     occurred_on: str
     direction: Literal["in", "out"]
-    amount_ntd: int
+    amount_ntd: int = Field(json_schema_extra={"minimum": 1})
     cases: list[str]
     bank: str | None = None
     cash_flow: Literal["C", "G", "PS", "PT", "RS", "RT"] | None = None
@@ -183,6 +190,8 @@ class ArrangementEventView(_StrictModel):
 
 
 class CaseArrangementView(_StrictModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
     case_no: str
     version: int = Field(ge=0)
     events: list[ArrangementEventView] = Field(default_factory=list)
@@ -204,13 +213,15 @@ class SubsidyPlanEventView(_StrictModel):
     version: int = Field(gt=0)
     scheme: Literal["split", "advance", "direct"]
     actor: str
-    created_at: str
+    created_at: str = Field(json_schema_extra={"format": "date-time"})
     source: Literal['manual', 'bank', 'receipt'] = 'manual'
     bank_row_identity: str | None = None
     receipt_identity: str | None = None
 
 
 class CaseSubsidyPlanView(_StrictModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
     case_no: str
     version: int = Field(ge=0)
     events: list[SubsidyPlanEventView] = Field(default_factory=list)
@@ -238,7 +249,7 @@ class SubsidyPlanPreviewView(_StrictModel):
     confirmation_only: bool
     payables: list[SubsidyPlanPayableView]
     blocker: str | None
-    preview_fingerprint: str
+    preview_fingerprint: str = Field(json_schema_extra={"pattern": r"^[0-9a-f]{64}$"})
     manual_adjustment_reminder: str | None = None
 
 
@@ -250,6 +261,8 @@ class SubsidyPlanApplyView(_StrictModel):
 
 
 class CollectionProgressView(_StrictModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
     stage: Literal["deposit", "first", "second", "scheme"]
     sources_complete: bool
     expected_ntd: int | None = None
@@ -281,8 +294,8 @@ class CaseBankMemoView(_StrictModel):
 
 class ManualSupplementReceiptView(_StrictModel):
     case_no: str
-    row_id: int
-    entry_id: int
+    row_id: int = Field(json_schema_extra={"minimum": 1})
+    entry_id: int = Field(json_schema_extra={"minimum": 1})
     direction: str
     target_item: str
     amount_ntd: ExactNtd
@@ -298,6 +311,8 @@ class SubsidyPaymentView(_StrictModel):
 
 
 class StaffAccountingAvailabilityView(_StrictModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
     assignment_id: int | None
     staff_id: int | None
     party: str
@@ -340,6 +355,15 @@ class FinanceCaseListPageView(_StrictModel):
     next_cursor: str | None
 
 
+class CashByFlowView(_StrictModel):
+    C: int
+    G: int
+    PS: int
+    PT: int
+    RS: int
+    RT: int
+
+
 class CaseAccountingView(_StrictModel):
     manual_supplement_receipt: ManualSupplementReceiptView | None = None
     case_no: str
@@ -363,7 +387,7 @@ class CaseAccountingView(_StrictModel):
     customer_fully_received: bool | None = None
     subsidy_ntd: int | None = None
     scheme: Literal["unknown", "waiting", "split", "advance", "direct"] = "unknown"
-    cash_by_flow: dict[Literal["C", "G", "PS", "PT", "RS", "RT"], int] | None = None
+    cash_by_flow: CashByFlowView | None = None
     cash_net_ntd: int | None = None
     customer_burden_ntd: int | None = None
     arrangement: CaseArrangementView | None = None
@@ -399,6 +423,8 @@ class FinanceImportBatchPreviewBody(_StrictModel):
 
 
 class FinanceImportBatchSummaryView(_StrictModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
     batch_id: int = Field(gt=0)
     batch_identity: str | None
     format_id: str
@@ -459,6 +485,8 @@ class FinanceImportSourceReviewSummaryView(_StrictModel):
 
 
 class FinanceImportReviewRowPageView(_StrictModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
     batch_identity: str
     source_reviews: list[FinanceImportSourceReviewSummaryView]
     next_after_source_review_id: int | None = Field(default=None, gt=0)
@@ -467,6 +495,8 @@ class FinanceImportReviewRowPageView(_StrictModel):
 
 
 class FinanceBankReconciliationTargetView(_StrictModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
     case_no: str
     obligation_identities: list[str]
     staff_id: int | None = Field(default=None, gt=0)
@@ -476,7 +506,7 @@ class FinanceBankReconciliationTargetView(_StrictModel):
 class FinanceBankClientReceiptReviewCandidateView(_StrictModel):
     obligation_identity: str
     obligation_type: str
-    due_date: str | None
+    due_date: _DateString | None
 
 
 class FinanceBankClientReceiptReviewView(_StrictModel):
@@ -496,10 +526,10 @@ class FinanceBankPairingUnavailableAmountView(_StrictModel):
 class FinanceBankPairingCandidateView(_StrictModel):
     case_no: str
     purpose: Literal["staff_salary", "client_refund", "client_subsidy_return"]
-    person_id: int
+    person_id: int = Field(json_schema_extra={"minimum": 1})
     person_name: str | None = None
-    estimated_subsidy_payment_date: str | None = None
-    estimated_self_funded_staff_due_date: str | None = None
+    estimated_subsidy_payment_date: _DateString | None = None
+    estimated_self_funded_staff_due_date: _DateString | None = None
     outstanding_amount: FinanceBankPairingKnownAmountView | FinanceBankPairingUnavailableAmountView | None = None
 
 
@@ -510,12 +540,12 @@ class FinanceBankPurposeReviewView(_StrictModel):
 
 class FinanceBankReconciliationRecordView(_StrictModel):
     owning_domain: Literal['client_finance', 'staff_payables']
-    amount_ntd: int
+    amount_ntd: int = Field(json_schema_extra={"minimum": 1})
     recorded_at: str
 
 
 class FinanceBankTransactionView(_StrictModel):
-    row_id: int
+    row_id: int = Field(json_schema_extra={"minimum": 1})
     bank_memo: str | None = None
     service_end_receipt_case_no: str | None = None
     service_end_receipt_new_refund_ntd: int | None = None
@@ -530,7 +560,7 @@ class FinanceBankTransactionView(_StrictModel):
     transaction_date: str | None
     bank: Literal["sinopac", "taishin"]
     direction: Literal["incoming", "outgoing", "unknown"]
-    amount_ntd: int
+    amount_ntd: int = Field(json_schema_extra={"minimum": 1})
     classification_type: str
     status: Literal["pending", "posted"]
     disposition: str
@@ -549,13 +579,15 @@ class FinanceBankTransactionView(_StrictModel):
 class FinanceBankTransactionPageView(_StrictModel):
     items: list[FinanceBankTransactionView]
     pending_count: int | None
-    next_before_row_id: int | None
+    next_before_row_id: Annotated[int, Field(json_schema_extra={"minimum": 1})] | None
 
 
 class FinanceExcludedBankTransactionView(_StrictModel):
-    row_id: int
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
+    row_id: int = Field(json_schema_extra={"minimum": 1})
     row_identity: str
-    batch_id: int | None = None
+    batch_id: Annotated[int, Field(json_schema_extra={"minimum": 1})] | None = None
     bank: Literal["sinopac", "taishin"]
     transaction_date: str | None = None
     direction: Literal["incoming", "outgoing", "unknown"]
@@ -565,7 +597,7 @@ class FinanceExcludedBankTransactionView(_StrictModel):
     counterparty_name: str | None = None
     source_file: str | None = None
     sheet_name: str | None = None
-    source_row: int | None = None
+    source_row: Annotated[int, Field(json_schema_extra={"minimum": 1})] | None = None
     raw_reference: str | None = None
     excluded_at: str
     excluded_by: str
@@ -573,8 +605,10 @@ class FinanceExcludedBankTransactionView(_StrictModel):
 
 
 class FinanceExcludedBankTransactionPageView(_StrictModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
     items: list[FinanceExcludedBankTransactionView]
-    next_before_row_id: int | None = None
+    next_before_row_id: Annotated[int, Field(json_schema_extra={"minimum": 1})] | None = None
 
 
 class FinanceImportHistoryEntryView(_StrictModel):
@@ -612,6 +646,8 @@ class FinanceImportReprocessRunSummaryView(_StrictModel):
 
 
 class FinanceImportReprocessRunPageView(_StrictModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
     items: list[FinanceImportReprocessRunSummaryView]
     next_before_run_id: int | None = Field(default=None, gt=0)
 
@@ -939,13 +975,13 @@ __all__ = [
     "FinanceImportHistoricalReprocessPreviewBody",
     "FinanceImportHistoricalReprocessReceiptView",
     "FinanceImportJobAcceptedView",
-    "HistoricalOwnerSelectionBody",
     "FinanceImportReprocessRunPageView",
     "FinanceImportReprocessRunSummaryView",
     "FinanceImportReviewRowPageView",
     "FinanceImportReviewRowSummaryView",
     "FinanceImportTypedErrorView",
     "FinanceWorkbookIngestionReceiptView",
+    "HistoricalOwnerSelectionBody",
     "RefundReturnReviewApplyBody",
     "RefundReturnReviewPreviewBody",
     "RefundReturnReviewPreviewView",
