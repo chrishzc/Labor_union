@@ -34,6 +34,7 @@ from api.schemas.service_date_confirmation import (
     ServiceDateConfirmationReceiptView,
     HistoricalArrangementPreviewView,
     HistoricalArrangementReceiptView,
+    OfficeScheduleQuoteView,
     ServiceDateAdjustmentPreviewView,
     ServiceDateAdjustmentReceiptView,
 )
@@ -267,7 +268,7 @@ def save_historical_restart_schedule(
     )
 
 
-@router.post("/{case_no}/service-dates/office-schedule/preview", response_model=BaseResponse[dict[str, Any]])
+@router.post("/{case_no}/service-dates/office-schedule/preview", response_model=BaseResponse[OfficeScheduleQuoteView])
 def preview_office_schedule(
     body: HistoricalScheduleSaveBody,
     case_no: str = Path(..., min_length=1, max_length=50),

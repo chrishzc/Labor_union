@@ -1,9 +1,29 @@
 """Typed views for confirmed planned service dates."""
 
 from datetime import date
-from typing import Literal
+from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
 from api.schemas.holidays import HolidayCaseRepricingView
+
+
+class OfficeScheduleFundingPortionView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["client", "subsidy"]
+    amount_ntd: int
+
+
+class OfficeScheduleStaffEntitlementView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    staff_id: int
+    amount_ntd: int
+    funding: list[OfficeScheduleFundingPortionView]
+
+
+class OfficeScheduleQuoteView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    actual_start_date: date
+    staff_entitlements: list[OfficeScheduleStaffEntitlementView]
 
 
 class ServiceWeekView(BaseModel):
@@ -23,7 +43,7 @@ class BoundServiceStaffView(BaseModel):
 
 class AdjustableServiceDayView(BaseModel):
     service_date: date
-    staff_id: int | None
+    staff_id: int | None = Field(gt=0)
     hours_override: Literal[4, 8] | None
     service_hours: float
 
@@ -47,8 +67,8 @@ class ServiceDateAdjustmentQueryView(BaseModel):
 class ServiceDateAdjustmentPreviewView(BaseModel):
     order_version: int
     scheduling_version: int
-    confirmed_version: int | None
-    preview_fingerprint: str
+    confirmed_version: int | None = Field(gt=0)
+    preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     removed: list[AdjustableServiceDayView]
     inserted: list[AdjustableServiceDayView]
 
@@ -57,18 +77,18 @@ class ServiceDateAdjustmentReceiptView(BaseModel):
     case_result: HolidayCaseRepricingView | None = None
     receipt_id: int = Field(gt=0)
     scheduling_version: int
-    confirmed_version: int | None
+    confirmed_version: int | None = Field(gt=0)
 
 
 class ServiceDateConfirmationQueryView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
     case_no: str
     order_version: int = Field(ge=0)
     scheduling_version: int = Field(ge=0)
     contracted_service_days: int = Field(gt=0)
     suggested_dates: list[date]
     selectable_dates: list[date]
-    current_version: int | None = None
+    current_version: int | None = Field(default=None, gt=0)
     current_dates: list[date]
     effective_service_dates: list[date] = Field(
         description="Dates from the complete effective Scheduling generation",
@@ -93,7 +113,7 @@ class HistoricalArrangementPreviewView(BaseModel):
     order_version: int = Field(ge=0)
     scheduling_version: int = Field(ge=0)
     confirmed_version: int = Field(gt=0)
-    segments: list[HistoricalArrangementSegmentView]
+    segments: list[HistoricalArrangementSegmentView] = Field(min_length=1)
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
@@ -102,16 +122,16 @@ class HistoricalArrangementReceiptView(BaseModel):
     case_no: str
     scheduling_version: int = Field(ge=0)
     generation_number: int = Field(gt=0)
-    assignment_ids: list[int]
+    assignment_ids: list[Annotated[int, Field(gt=0)]] = Field(min_length=1)
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class ServiceDateConfirmationPreviewView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
     case_no: str
     order_version: int = Field(ge=0)
     scheduling_version: int = Field(ge=0)
-    current_version: int | None = None
+    current_version: int | None = Field(default=None, gt=0)
     service_dates: list[date]
     weeks: list[ServiceWeekView]
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")

@@ -6,7 +6,7 @@ Description: 定義Scheduling請假代班assignment query、command、Preview與
 from __future__ import annotations
 
 from datetime import date
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -110,8 +110,8 @@ class LeaveCalendarDayView(BaseModel):
     before_kind: str
     after_kind: str
     change_kind: str
-    before_staff_id: int | None
-    after_staff_id: int | None
+    before_staff_id: int | None = Field(gt=0)
+    after_staff_id: int | None = Field(gt=0)
 
 
 class LeaveCalendarCandidateView(BaseModel):
@@ -201,7 +201,7 @@ class HandoverAccountingView(BaseModel):
 
 
 class LinkedLeaveRequestView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
     request_id: int = Field(gt=0)
     expected_version: int = Field(ge=1)
@@ -220,7 +220,7 @@ class LeaveSubstitutionPreviewView(BaseModel):
     scheduling_generation: int = Field(ge=0)
     client_finance_version: int = Field(ge=0)
     payroll_version: int = Field(ge=0)
-    cancelled_assignment_ids: list[int]
+    cancelled_assignment_ids: list[Annotated[int, Field(gt=0)]]
     assignments: list[AssignmentPlanSegmentView]
     outcomes: list[LeaveSubstitutionOutcomeView]
     client_finance_impact: LeaveImpactSummaryView
@@ -251,13 +251,13 @@ class LeaveSubstitutionReceiptView(BaseModel):
     scheduling_version: int = Field(ge=0)
     client_finance_version: int = Field(ge=0)
     payroll_version: int = Field(ge=0)
-    outcome_event_ids: list[int]
+    outcome_event_ids: list[Annotated[int, Field(gt=0)]]
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     linked_request: LinkedLeaveRequestView | None
 
 
 class StaffPayablesEvidenceView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
     obligation_identity: str
     assignment_id: int = Field(gt=0)
@@ -277,7 +277,7 @@ class StaffPayablesEvidenceView(BaseModel):
 
 
 class SubstitutionPayablesLineageItemView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
     item_index: int = Field(ge=0)
     outcome_event_id: int = Field(gt=0)

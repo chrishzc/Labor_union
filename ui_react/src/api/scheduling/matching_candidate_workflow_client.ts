@@ -110,7 +110,7 @@ const AvailabilitySchema = z.strictObject({
   candidate_options: z.array(CandidateOptionSchema),
   conflicts: z.array(AvailabilityConflictSchema),
 });
-const FormalPlanSchema = z.strictObject({
+export const FormalPlanSchema = z.strictObject({
   plan_id: z.number().int().positive(),
   case_no: z.string().min(1).max(50),
   version: z.number().int().positive(),

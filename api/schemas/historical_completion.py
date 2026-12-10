@@ -116,8 +116,8 @@ class HistoricalCompletionPreviewView(_StrictModel):
     expected_order_version: str = Field(pattern=r"^(0|[1-9][0-9]*)$")
     resulting_order_version: str = Field(pattern=r"^[1-9][0-9]*$")
     expected_client_finance_version: str = Field(pattern=r"^(0|[1-9][0-9]*)$")
-    expected_source_versions: list[HistoricalCompletionApplySourceVersionBody]
-    business_date: str
+    expected_source_versions: list[HistoricalCompletionApplySourceVersionBody] = Field(min_length=1)
+    business_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 

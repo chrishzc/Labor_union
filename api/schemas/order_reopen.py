@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from domains.orders.lifecycle import OrderLifecycleStatus
 
 
 class OrderReopenPreviewView(BaseModel):
@@ -15,12 +17,12 @@ class OrderReopenPreviewView(BaseModel):
     client_finance_version: int | None = Field(ge=0)
     payroll_version: int | None = Field(ge=0)
     cancellation_event_id: int = Field(gt=0)
-    before_status: str
-    after_status: str
-    requires_fresh_scheduling_preview: bool
-    restored_assignment_ids: list[int]
-    restored_schedule_ids: list[int]
-    restored_lock_ids: list[int]
+    before_status: Literal[OrderLifecycleStatus.CANCELLED]
+    after_status: Literal[OrderLifecycleStatus.DISCUSSION, OrderLifecycleStatus.ESTABLISHED, OrderLifecycleStatus.IN_SERVICE]
+    requires_fresh_scheduling_preview: Literal[True]
+    restored_assignment_ids: list[int] = Field(max_length=0)
+    restored_schedule_ids: list[int] = Field(max_length=0)
+    restored_lock_ids: list[int] = Field(max_length=0)
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
@@ -29,9 +31,9 @@ class OrderReopenReceiptView(BaseModel):
 
     case_no: str
     order_version: int = Field(ge=0)
-    lifecycle_status: str
+    lifecycle_status: Literal[OrderLifecycleStatus.DISCUSSION, OrderLifecycleStatus.ESTABLISHED, OrderLifecycleStatus.IN_SERVICE]
     cancellation_event_id: int = Field(gt=0)
-    requires_fresh_scheduling_preview: bool
+    requires_fresh_scheduling_preview: Literal[True]
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 

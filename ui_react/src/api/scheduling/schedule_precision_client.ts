@@ -22,7 +22,7 @@ export const SchedulePrecisionRequestSchema = z.strictObject({
     context.addIssue({ code: z.ZodIssueCode.custom, path: ['custom_rest_weekdays'], message: '請人工選定休假星期。' });
   }
 });
-const SchedulePrecisionResultSchema = z.strictObject({
+export const SchedulePrecisionResultSchema = z.strictObject({
   actual_start_date: DateText,
   actual_end_date: DateText,
   target_service_days: z.number().int().positive(),

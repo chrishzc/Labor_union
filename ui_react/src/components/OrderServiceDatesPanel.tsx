@@ -26,7 +26,7 @@ import {
 } from '../adapters/orders/order_mutation_adapter';
 import { orderMutationFlowStore } from '../adapters/orders/order_mutation_flow_store';
 import { ApiHttpError } from '../api/shared/typed_errors';
-import { OrderMutationError } from '../api/orders/order_mutation_errors';
+import { formatOrderMutationError, isDefinitiveOrderMutationRejection } from '../api/orders/order_mutation_errors';
 import { orderActualStartClient, type ActualStartPreview } from '../api/orders/order_actual_start_client';
 import type { ActualStart } from '../api/orders/order_query_schemas';
 import { actualStartPreviewInputDate, assertStartDates, isServiceDateConflict, refreshServiceDatesAfterStart, sameServiceDates, saveServiceDateReset, saveServiceDatesStart, serviceDateRange } from '../adapters/orders/service_date_start_flow';
@@ -69,9 +69,8 @@ const REST_WEEKDAYS = [
 ];
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error && error.message.trim()
-    ? error.message.trim()
-    : '服務日期操作失敗';
+  return formatOrderMutationError(error)
+    ?? (error instanceof Error && error.message.trim() ? error.message.trim() : '服務日期操作失敗');
 }
 
 function recoveryFromServiceDatesDraft(caseNo: string): ServiceDatesRecovery | null {
@@ -819,8 +818,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
       setOfficeStaff(null);
       onObserved?.();
     } catch (caught) {
-      const rejected = !request.receipt && (caught instanceof OrderMutationError || caught instanceof ApiHttpError)
-        && caught.status >= 400 && caught.status < 500;
+      const rejected = !request.receipt && isDefinitiveOrderMutationRejection(caught);
       if (rejected) {
         scheduleRequests.current.delete(caseNo);
       }

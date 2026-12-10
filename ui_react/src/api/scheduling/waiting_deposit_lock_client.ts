@@ -8,7 +8,7 @@ import { transport, type RequestOptions } from '../shared/transport';
 import { ApiDecodeError, ApiHttpError } from '../shared/typed_errors';
 
 const Fingerprint = z.string().regex(/^[0-9a-f]{64}$/);
-const ActivePlanSchema = z.object({
+export const ActivePlanSchema = z.object({
   plan: z.object({ id: z.number().int().positive(), case_no: z.string().min(1), status: z.enum(['proposed', 'accepted']), version: z.number().int().nonnegative() }).passthrough(),
   segments: z.array(z.object({
     segment_id: z.number().int().positive(),
@@ -19,14 +19,14 @@ const ActivePlanSchema = z.object({
   }).passthrough()).min(1).max(4),
   availability_lock: z.object({ lock_id: z.number().int().positive(), status: z.string() }).passthrough().nullable(),
 }).passthrough();
-const PreviewSchema = z.strictObject({
+export const PreviewSchema = z.strictObject({
   case_no: z.string().min(1), plan_id: z.number().int().positive(), service_day_count: z.number().int().nonnegative(),
   buffer_day_count: z.number().int().nonnegative(),
   occupancy: z.array(z.strictObject({ segment_id: z.number().int().positive(), staff_id: z.number().int().positive(), occupancy_date: z.string(), kind: z.enum(['service', 'buffer']) })),
   conflicts: z.array(z.strictObject({ staff_id: z.number().int().positive(), lock_date: z.string(), source_type: z.enum(['assignment', 'schedule', 'active_lock', 'buffer', 'staff_unavailability', 'historical_reservation']), source_id: z.number().int().positive() })),
   apply_allowed: z.boolean(), preview_fingerprint: Fingerprint,
 });
-const ReceiptSchema = z.strictObject({
+export const ReceiptSchema = z.strictObject({
   result: z.enum(['created', 'existing']), lock_id: z.number().int().positive(), plan_id: z.number().int().positive(),
   case_no: z.string().min(1), lock_rows: z.array(z.strictObject({ segment_id: z.number().int().positive(), staff_id: z.number().int().positive(), lock_date: z.string() })),
 });

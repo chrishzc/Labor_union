@@ -18,7 +18,7 @@ import {
   type OrderTermsApplyPayload,
 } from '../api/orders/order_terms_mutation_client';
 import { schedulePrecisionClient, type SchedulePrecisionRequest } from '../api/scheduling/schedule_precision_client';
-import { ApiHttpError } from '../api/shared/typed_errors';
+import { formatOrderMutationError, isDefinitiveOrderMutationRejection } from '../api/orders/order_mutation_errors';
 import type { OrderTerms } from '../api/orders/order_query_schemas';
 
 interface OrderTermsMutationPanelProps {
@@ -173,7 +173,8 @@ function draftFromQuery(query: OrderTerms): OrderTermsDraft {
 const timeWithSeconds = (value: string) => value.length === 5 ? `${value}:00` : value;
 
 function errorMessage(error: unknown, fallback: string): string {
-  return error instanceof Error && error.message.trim() ? error.message.trim() : fallback;
+  return formatOrderMutationError(error, { friendlyMessage: conflictMessage(error) ?? undefined })
+    ?? (error instanceof Error && error.message.trim() ? error.message.trim() : fallback);
 }
 
 function conflictMessage(error: unknown): string | null {
@@ -185,6 +186,9 @@ function conflictMessage(error: unknown): string | null {
   }
   if (code === 'confirmed_service_dates_reconfirmation_required') {
     return '本案已有服務日期；變更服務天數前，請在本面板精算完整替代日期並填寫人員分配；本次未儲存任何變更。';
+  }
+  if (code === 'service_time_terms_required' || code === 'service_time_terms_incomplete') {
+    return '缺少每日服務時段，這次沒有儲存。請補齊開始與結束時間，若隔天才結束，請將「結束時間是否跨日」設為「隔日」後再儲存。';
   }
   if (code === 'scheduling_reallocation_required') return '請填寫每個既有指派的新服務天數，合計須等於新合約天數，再重新檢查。';
   if (code === 'service_data_locked') return '服務條件已鎖定，本次未儲存；請保留已完成服務與帳務歷史。';
@@ -210,6 +214,11 @@ function conflictMessage(error: unknown): string | null {
     return '版本已變更：正式資料已更新，請重新檢查條款變更後再套用。';
   }
   return null;
+}
+
+function definiteTermsRejectionMessage(error: unknown): string | null {
+  if (!isDefinitiveOrderMutationRejection(error)) return null;
+  return formatOrderMutationError(error, { friendlyMessage: conflictMessage(error) ?? undefined });
 }
 
 export const OrderTermsMutationPanel: FC<OrderTermsMutationPanelProps> = (props) => {
@@ -557,7 +566,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
     } catch (caught) {
       if (!isCurrentPreview() || controller.signal.aborted) return;
       setPreview(null);
-      setError(conflictMessage(caught) ?? errorMessage(caught, '無法檢查訂單條款變更影響。'));
+      setError(definiteTermsRejectionMessage(caught) ?? errorMessage(caught, '無法檢查訂單條款變更影響。'));
     } finally {
       if (isCurrentPreview()) {
         previewAbort.current = null;
@@ -608,8 +617,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
       await observeReceipt(nextReceipt);
     } catch (caught) {
       if (!mounted.current || activeCase.current !== caseNo) return;
-      const conflict = conflictMessage(caught) ?? (caught instanceof ApiHttpError && [400, 401, 403, 404, 409, 422].includes(caught.status)
-        ? '本次條款未通過檢查，請核對目前資料、帳務限制及登入權限後重新檢查。' : null);
+      const conflict = definiteTermsRejectionMessage(caught);
       if (conflict) {
         pendingCommand.current = null; setOutcomeUnknown(false);
         setPreview(null);

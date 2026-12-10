@@ -254,16 +254,17 @@ describe('LINE runtime alert target successor', () => {
       .rejects.toMatchObject({ outcomeUnknown: true, retryable: true });
   });
 
-  it('current 409 typed error 即使沒有 current_version 仍保留 server idempotency code', async () => {
+  it('保留 Global 409 的 idempotency code、欄位原因及阻擋條件', async () => {
     globalThis.fetch = vi.fn().mockResolvedValue(response({
       detail: { error: {
         category: 'idempotency_mismatch',
         code: 'line_alert_target_idempotency_mismatch',
         message: '相同 key 已用於不同命令。',
         correlation_id: 'runtime-conflict',
-        field_errors: [],
-        domain_blockers: [],
+        field_errors: [{ field: 'body.expected_version', code: 'stale', message: '請重查版本' }],
+        domain_blockers: ['runtime_target_version_changed'],
         retryable: false,
+        current_version: null,
       } },
     }, 409));
     await expect(lineRuntimeTargetClient.resetGroup({ expected_version: 'version-1', reason: '重設', idempotency_key: 'runtime-conflict', correlation_id: 'runtime-conflict', preview_fingerprint: 'e'.repeat(64) }))
@@ -271,7 +272,32 @@ describe('LINE runtime alert target successor', () => {
         code: 'LINE_RUNTIME_TARGET_IDEMPOTENCY_MISMATCH',
         publicCode: 'line_alert_target_idempotency_mismatch',
         outcomeUnknown: false,
+        message: '相同 key 已用於不同命令。 body.expected_version：請重查版本 阻擋原因：runtime_target_version_changed （原因代碼：line_alert_target_idempotency_mismatch）',
+        options: { typedError: { current_version: null, correlation_id: 'runtime-conflict' } },
       });
+  });
+
+  it.each([
+    [409, {
+      detail: { error: {
+        category: 'idempotency_mismatch',
+        code: 'line_alert_target_idempotency_mismatch',
+        message: '相同 key 已用於不同命令。',
+        correlation_id: 'runtime-unknown',
+        field_errors: [],
+        domain_blockers: [],
+        retryable: false,
+      } },
+    }],
+    [500, { detail: 'Relay error' }],
+  ])('不符 Global 契約的 %i 不代表寫入遭拒', async (status, body) => {
+    const mutation = { expected_version: 'version-1', reason: '重設', idempotency_key: 'runtime-unknown', correlation_id: 'runtime-unknown', preview_fingerprint: 'e'.repeat(64) };
+    const fetchMock = vi.fn().mockResolvedValueOnce(response(body, status));
+    globalThis.fetch = fetchMock;
+    await expect(lineRuntimeTargetClient.resetGroup(mutation)).rejects.toMatchObject({
+      code: 'LINE_RUNTIME_TARGET_OUTCOME_UNKNOWN', outcomeUnknown: true,
+    });
+    expect(new Headers(fetchMock.mock.calls[0][1]?.headers).get('Idempotency-Key')).toBe('runtime-unknown');
   });
 
   it('getPreferences 與 updatePreferences 呼叫封閉路由並驗證 typed 偏好設定', async () => {

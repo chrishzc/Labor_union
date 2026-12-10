@@ -215,6 +215,72 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
     });
   });
 
+  it('重新讀到已延後的案件期間時，不以舊同意日期建立推薦方案', async () => {
+    mocks.getDetail.mockResolvedValue({ case_no: CASE, order_status: '訂單成立',
+      start_date: '2026-09-03', end_date: '2026-09-07' });
+    const openCandidates = vi.fn();
+    render(<OrderFormalRecommendationPanel caseNo={CASE} onOpenCandidates={openCandidates} />);
+    await loadCandidates();
+    fireEvent.click(screen.getByRole('button', { name: '以 月嫂甲 建立正式媒合方案' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('2026-09-01 ～ 2026-09-05');
+    expect(alert).toHaveTextContent('2026-09-03 ～ 2026-09-07');
+    expect(mocks.createSingleCaregiverPlan).not.toHaveBeenCalled();
+    expect(orderMutationFlowStore.getFormalPlanCreation(CASE, 'single')).toBeUndefined();
+    fireEvent.click(screen.getByRole('button', { name: '返回尋找人選' }));
+    expect(openCandidates).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['2026-09-01', '2026-09-05'],
+    ['2026-09-03', '2026-09-07'],
+  ])('重排後已有實際服務日期，候選同意 %s ～ %s 均不可從推薦另開方案', async (start, end) => {
+    const original = pool();
+    mocks.query.mockResolvedValue({ ...original, candidates: original.candidates.map(candidate => ({
+      ...candidate, service_start_date: start, service_end_date: end,
+    })) });
+    mocks.getDetail.mockResolvedValue({
+      case_no: CASE, order_status: '訂單成立',
+      start_date: '2026-09-01', end_date: '2026-09-05',
+      actual_start_date: '2026-09-03', actual_end_date: '2026-09-07',
+    });
+    render(<OrderFormalRecommendationPanel caseNo={CASE} />);
+    await loadCandidates();
+    fireEvent.click(screen.getByRole('button', { name: '以 月嫂甲 建立正式媒合方案' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('本案已有正式服務紀錄');
+    expect(mocks.createSingleCaregiverPlan).not.toHaveBeenCalled();
+    expect(orderMutationFlowStore.getFormalPlanCreation(CASE, 'single')).toBeUndefined();
+  });
+
+  it('候選面板載入後已有正式指派時，重新讀取並拒絕建立推薦', async () => {
+    render(<OrderFormalRecommendationPanel caseNo={CASE} />);
+    await loadCandidates();
+    mocks.getAssignmentPlan.mockResolvedValue({ service_started: false, assignments: [{ assignment_id: 1 }] });
+    fireEvent.click(screen.getByRole('button', { name: '以 月嫂甲 建立正式媒合方案' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('本案已有正式指派');
+    expect(mocks.createSingleCaregiverPlan).not.toHaveBeenCalled();
+  });
+
+  it('已回讀正式班表的推薦面板顯示排班入口，不開候選清單', async () => {
+    const openServiceDates = vi.fn();
+    render(<OrderFormalRecommendationPanel caseNo={CASE} actualServiceRecorded onOpenServiceDates={openServiceDates} />);
+    fireEvent.click(await screen.findByRole('button', { name: '前往服務日期與排班' }));
+    expect(openServiceDates).toHaveBeenCalledOnce();
+    expect(screen.queryByRole('heading', { name: '選定推薦月嫂' })).not.toBeInTheDocument();
+    expect(mocks.query).not.toHaveBeenCalled();
+  });
+
+  it('依最新約定服務期間建立推薦時仍送出原同意日期', async () => {
+    mocks.getDetail.mockResolvedValue({ case_no: CASE, order_status: '訂單成立',
+      start_date: '2026-09-01', end_date: '2026-09-05' });
+    render(<OrderFormalRecommendationPanel caseNo={CASE} />);
+    await loadCandidates();
+    fireEvent.click(screen.getByRole('button', { name: '以 月嫂甲 建立正式媒合方案' }));
+    await waitFor(() => expect(mocks.createSingleCaregiverPlan).toHaveBeenCalledWith(expect.objectContaining({
+      segments: [{ staff_id: 8892, start_date: '2026-09-01', end_date: '2026-09-05' }],
+    })));
+  });
+
   it.each([409, 422])('建立方案明確拒絕 %s 時顯示原因並保留修正入口，不鎖成結果未明', async status => {
     mocks.createSingleCaregiverPlan.mockRejectedValue(new ApiHttpError(status, 'matching_candidate_no_longer_available', '候選月嫂或檔期已變更，請重新選擇。'));
     render(<OrderFormalRecommendationPanel caseNo={CASE} onOpenCandidates={vi.fn()} />);

@@ -782,6 +782,8 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
                   caseNo={caseNo}
                   revision={refreshRevision}
                   assignmentExists={assignmentPlan.status === 'ready' && assignmentPlan.data.assignments.length > 0}
+                  actualServiceRecorded={(detail.status === 'ready' && Boolean(detail.data.actual_start_date || detail.data.actual_end_date))
+                    || (assignmentPlan.status === 'ready' && assignmentPlan.data.service_started)}
                   initialCandidateId={recommendedCandidateId}
                   onOpenCandidates={() => openGroup('matching')}
                   onEditStateChange={setRecommendationState}

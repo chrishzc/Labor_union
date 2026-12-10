@@ -8,6 +8,7 @@ import {
   type OfficialDateQuery,
   type OfficialDateSelection,
 } from '../api/orders/official_service_date_correction_client';
+import { formatOrderMutationError } from '../api/orders/order_mutation_errors';
 import { ordersMutationClient } from '../api/orders/order_mutation_client';
 import type { ServiceDateConfirmationQueryView } from '../api/orders/order_mutation_schemas';
 import { assertServiceDateAdjustmentObserved, OrderServiceDateAdjustment } from './OrderServiceDateAdjustment';
@@ -73,7 +74,7 @@ export const OrderOfficialDateCorrectionPanel: FC<Props> = ({ caseNo, revision, 
         service_dates: [...item.service_dates],
       })));
     }).catch((error: unknown) => {
-      if (active) setMessage(error instanceof Error ? error.message : '排班讀取失敗');
+      if (active) setMessage(formatOrderMutationError(error) ?? (error instanceof Error ? error.message : '排班讀取失敗'));
     });
     return () => { active = false; };
   }, [caseNo, revision, reload]);
@@ -102,7 +103,7 @@ export const OrderOfficialDateCorrectionPanel: FC<Props> = ({ caseNo, revision, 
       setAdjustmentView(result);
       setAdjustmentCase(caseNo);
     } catch (error) {
-      if (currentCase.current === caseNo) setAdjustmentStatus({ caseNo, message: error instanceof Error ? error.message : '無法讀取可調整的服務日期。' });
+      if (currentCase.current === caseNo) setAdjustmentStatus({ caseNo, message: formatOrderMutationError(error) ?? (error instanceof Error ? error.message : '無法讀取可調整的服務日期。') });
     } finally {
       setAdjustmentBusy(false);
     }
@@ -129,7 +130,7 @@ export const OrderOfficialDateCorrectionPanel: FC<Props> = ({ caseNo, revision, 
       setKey(operationKey);
       await apply(result, operationKey);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : '更正預覽失敗');
+      setMessage(formatOrderMutationError(error) ?? (error instanceof Error ? error.message : '更正預覽失敗'));
     } finally {
       setBusy(false);
     }
@@ -160,7 +161,7 @@ export const OrderOfficialDateCorrectionPanel: FC<Props> = ({ caseNo, revision, 
       observedSave.current = { caseNo, revision };
       onObserved?.();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : '更正提交或回讀失敗；請重新查詢');
+      setMessage(formatOrderMutationError(error) ?? (error instanceof Error ? error.message : '更正提交或回讀失敗；請重新查詢'));
     } finally {
       setBusy(false);
     }

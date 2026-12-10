@@ -3,12 +3,12 @@ import { sessionClient } from '../auth/session_client';
 import { transport } from '../shared/transport';
 import { ApiDecodeError, ApiHttpError } from '../shared/typed_errors';
 
-const arrangementSchema = z.strictObject({
+export const arrangementSchema = z.strictObject({
   case_no: z.string().min(1), plan_id: z.number().int().positive(),
   state: z.enum(['awaiting_service_start', 'awaiting_conditions', 'ready', 'queued', 'running', 'effective', 'failed']),
   blockers: z.array(z.string()), job_id: z.string().nullable(), assignment_count: z.number().int().nonnegative(),
 });
-const completionSchema = z.strictObject({
+export const completionSchema = z.strictObject({
   case_no: z.string().min(1), current_status: z.string(),
   completion_instant: z.string().refine(value => !Number.isNaN(Date.parse(value))).nullable(),
   state: z.enum(['awaiting_schedule', 'awaiting_service', 'waiting', 'due', 'blocked', 'completed', 'cancelled']),
@@ -20,6 +20,7 @@ const completionSchema = z.strictObject({
   completion_date_sync_fingerprint: z.string().nullable(),
   background_job_failed: z.boolean(),
 });
+export const CompletionDateSyncReceiptSchema = z.strictObject({ case_no: z.string(), order_version: z.number(), previous_actual_end_date: z.string().nullable(), actual_end_date: z.string(), changed: z.boolean() });
 export type AutomaticArrangementStatus = z.infer<typeof arrangementSchema>;
 export type AutomaticCompletionStatus = z.infer<typeof completionSchema>;
 
@@ -47,7 +48,7 @@ export const serviceArrangementStatusClient = {
     const token = sessionClient.getToken();
     if (!token) throw new ApiHttpError(401, 'UNAUTHENTICATED', '請先登入。');
     const raw = await transport.post<unknown>(`/api/v1/orders/${encodeURIComponent(caseNo)}/service-completion/sync-date`, { expected_order_version: expectedOrderVersion, preview_fingerprint: previewFingerprint }, { token });
-    const result = z.strictObject({ success: z.boolean(), message: z.string(), data: z.strictObject({ case_no: z.string(), order_version: z.number(), previous_actual_end_date: z.string().nullable(), actual_end_date: z.string(), changed: z.boolean() }).nullable(), error: z.string().nullable() }).safeParse(raw);
+    const result = z.strictObject({ success: z.boolean(), message: z.string(), data: CompletionDateSyncReceiptSchema.nullable(), error: z.string().nullable() }).safeParse(raw);
     if (!result.success) throw new ApiDecodeError('同步完工日期回應結構異常。');
     if (!result.data.success || result.data.data === null) throw new ApiHttpError(422, 'COMPLETION_DATE_SYNC_UNAVAILABLE', result.data.error ?? result.data.message);
     return result.data.data;

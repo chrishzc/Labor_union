@@ -133,6 +133,44 @@ jobs:
             echo "HISTORICAL_ACCOUNTING_CONTRACT_PATH=$HISTORICAL_ACCOUNTING_CONTRACT_PATH"
             echo "SUBSIDY_COVERAGE_CONTRACT_PATH=$SUBSIDY_COVERAGE_CONTRACT_PATH"
           } >> "$GITHUB_ENV"
+      - name: Capture the actual core order write exchanges on disposable MySQL
+        env:
+          APP_ENV: development
+          ACCESS_CONTROL_PROFILE: local_auth
+          ENABLE_ADMIN_AUTH: "true"
+          DB_HOST: 127.0.0.1
+          DB_PORT: "3307"
+          DB_USER: root
+          DB_PASSWORD: disposable-labor-union-ci-only
+          DB_SSL_MODE: disabled
+        run: |
+          set -euo pipefail
+          export DB_DATABASE="lu_test_orders_exchange_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          export LABOR_UNION_TEST_MYSQL_DATABASE="$DB_DATABASE"
+          export LABOR_UNION_TEST_MYSQL_HOST="$DB_HOST" LABOR_UNION_TEST_MYSQL_PORT="$DB_PORT"
+          export LABOR_UNION_TEST_MYSQL_USER="$DB_USER" LABOR_UNION_TEST_MYSQL_PASSWORD="$DB_PASSWORD"
+          work="$(mktemp -d "$RUNNER_TEMP/order-write-XXXXXX")"
+          export ORDERS_EXCHANGE_PATH="$work/http.json"
+          export ORDERS_EXCHANGE_RUN_ID="${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}"
+          export ORDERS_EXCHANGE_COMMIT="$(git rev-parse HEAD)"
+          uv run --locked python -m pytest -vv --junitxml="$work/pytest.xml" \
+            tests/domains/orders/subsystems/orders/integration/test_order_write_http_exchange_mysql.py::test_capture_order_write_http_exchange
+          python - "$work/pytest.xml" <<'PYTESTREPORT'
+          import sys
+          from xml.etree.ElementTree import parse
+
+          cases = parse(sys.argv[1]).findall(".//testcase")
+          assert cases and all(
+              not any(case.find(kind) is not None for kind in ("skipped", "failure", "error"))
+              for case in cases
+          ), "Order write exchange must execute without skips"
+          PYTESTREPORT
+          test -s "$ORDERS_EXCHANGE_PATH"
+          {
+            echo "ORDERS_EXCHANGE_PATH=$ORDERS_EXCHANGE_PATH"
+            echo "ORDERS_EXCHANGE_RUN_ID=$ORDERS_EXCHANGE_RUN_ID"
+            echo "ORDERS_EXCHANGE_COMMIT=$ORDERS_EXCHANGE_COMMIT"
+          } >> "$GITHUB_ENV"
       - name: Run every frontend test
         working-directory: ui_react
         run: |

@@ -5,7 +5,8 @@ import { OrderActualStartPanel } from '../../../../../../../components/OrderActu
 import { ordersQueryClient } from '../../../../../../../api/orders/order_query_client';
 import { orderActualStartClient } from '../../../../../../../api/orders/order_actual_start_client';
 import { ordersMutationClient } from '../../../../../../../api/orders/order_mutation_client';
-import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
+import { OrderMutationValidationError } from '../../../../../../../api/orders/order_mutation_errors';
+import { ApiDecodeError, ApiHttpError } from '../../../../../../../api/shared/typed_errors';
 import { orderMutationFlowStore } from '../../../../../../../adapters/orders/order_mutation_flow_store';
 import { UnsavedChangesProvider, useUnsavedNavigation } from '../../../../../../../components/UnsavedChanges';
 
@@ -147,9 +148,20 @@ it('requires explicit date-only reset confirmation and waits for canonical dates
   }), { idempotencyKey: expect.any(String) });
 });
 
+it('explains an unreadable preview without showing the raw decoder message', async () => {
+  const { apply } = setupDateOnly('PREVIEW-DECODE');
+  vi.mocked(orderActualStartClient.preview).mockRejectedValue(new ApiDecodeError('Unrecognized key: internal_field'));
+  render(<OrderActualStartPanel caseNo="PREVIEW-DECODE" />);
+  await startSave();
+  const alert = await screen.findByRole('alert');
+  expect(alert).toHaveTextContent('無法讀取實際開始日的預覽，本次未儲存');
+  expect(alert).not.toHaveTextContent('internal_field');
+  expect(apply).not.toHaveBeenCalled();
+});
+
 it('unlocks after a definite database constraint rejection', async () => {
   const { apply } = setupDateOnly('CONSTRAINT-REJECT');
-  apply.mockRejectedValue(new ApiHttpError(422, 'actual_start_persistence_constraint_violation', '本次未套用'));
+  apply.mockRejectedValue(new OrderMutationValidationError({ code: 'actual_start_persistence_constraint_violation', message: '本次未套用' }));
   const onBusyChange = vi.fn();
   render(<OrderActualStartPanel caseNo="CONSTRAINT-REJECT" onBusyChange={onBusyChange} />);
   await startSave();
@@ -162,7 +174,7 @@ it('unlocks after a definite database constraint rejection', async () => {
 it('releases an old unknown operation when same-key recovery confirms a constraint rejection', async () => {
   const { apply } = setupDateOnly('CONSTRAINT-RECOVER');
   apply.mockRejectedValueOnce(new Error('connection lost'))
-    .mockRejectedValueOnce(new ApiHttpError(422, 'actual_start_persistence_constraint_violation', '本次未套用'));
+    .mockRejectedValueOnce(new OrderMutationValidationError({ code: 'actual_start_persistence_constraint_violation', message: '本次未套用' }));
   render(<OrderActualStartPanel caseNo="CONSTRAINT-RECOVER" />);
   await startSave();
   fireEvent.click(await screen.findByRole('button', { name: '以原操作重新確認實際開始日' }));

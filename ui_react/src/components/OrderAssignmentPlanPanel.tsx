@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FC } from 'react';
 import type { AssignmentPlan } from '../api/orders/order_query_schemas';
 import { ordersQueryClient } from '../api/orders/order_query_client';
-import { ApiHttpError } from '../api/shared/typed_errors';
+import { ApiHttpError, formatApiMutationError } from '../api/shared/typed_errors';
 import { waitingDepositLockClient, type ActiveWaitingDepositPlan } from '../api/scheduling/waiting_deposit_lock_client';
 import { MatchingScheduleAndAssignmentActions } from './MatchingScheduleAndAssignmentActions';
 import { createStaffDirectoryClient } from '../api/staff_directory/staff_directory_client';
@@ -28,9 +28,8 @@ type ReadState =
   | { status: 'error'; message: string };
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error && error.message.trim()
-    ? error.message.trim()
-    : '正式指派與排班資料讀取失敗';
+  return formatApiMutationError(error)
+    ?? (error instanceof Error && error.message.trim() ? error.message.trim() : '正式指派與排班資料讀取失敗');
 }
 
 export const OrderAssignmentPlanPanel: FC<OrderAssignmentPlanPanelProps> = ({ caseNo, onObserved, revision, historicalBinding = false, historicalArrangementPending = false, showScheduleActions = true, onEditStateChange, contractReady, depositReady, onOpenDates, onOpenRecommendation }) => {

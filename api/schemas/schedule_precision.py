@@ -33,6 +33,8 @@ class ScheduleDayView(_ClosedModel):
 
 
 class SchedulePrecisionResultView(_ClosedModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
     actual_start_date: date
     actual_end_date: date
     target_service_days: int = Field(gt=0)

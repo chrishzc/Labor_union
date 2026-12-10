@@ -20,10 +20,12 @@ const StaffAssignmentOptionSchema = z.strictObject({
   staff_name: z.string().min(1).max(200),
 });
 
+export const StaffAssignmentOptionsSchema = z.strictObject({ assignments: z.array(StaffAssignmentOptionSchema) });
+
 const StaffAssignmentOptionsEnvelopeSchema = z.strictObject({
   success: z.boolean(),
   message: z.string(),
-  data: z.strictObject({ assignments: z.array(StaffAssignmentOptionSchema) }),
+  data: StaffAssignmentOptionsSchema,
   error: z.string().nullable(),
 });
 
