@@ -361,6 +361,9 @@ def _assignment(exchange: _Exchange, connection, open_connection, monkeypatch: p
     balances_before = _assignment_accounting_snapshot(connection)
     connection.rollback()
     _upgrade_assignment_receipt_check(connection)
+    # End the fixture connection's metadata read transaction before the worker
+    # commits on a separate connection. The next API GET must read fresh state.
+    connection.rollback()
     handler_tracebacks: list[str] = []
     applied: list[tuple[dict[str, Any], dict[str, Any]]] = []
 
