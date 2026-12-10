@@ -387,8 +387,8 @@ describe('Finance import preview and replay boundary', () => {
 
   it('retries a lost response with the same command and locks the original file', async () => {
     const { applyRequests } = installImportHttp([await importPreview()], { loseFirstApply: true });
+    window.history.replaceState(null, '', '#finance?tab=finance-import');
     render(<FinancePage />);
-    fireEvent.click(screen.getByRole('button', { name: '銀行對帳' }));
     await importWorkbook();
     const retry = await screen.findByRole('button', { name: '以原操作確認匯入結果' });
     expect(screen.getByLabelText('選擇銀行交易明細工作簿')).toBeDisabled();
@@ -415,8 +415,8 @@ describe('Finance import preview and replay boundary', () => {
         reference: 'S-001', counterparty_name: null, cases: [],
       }],
     });
+    window.history.replaceState(null, '', '#finance?tab=finance-import');
     render(<FinancePage />);
-    fireEvent.click(screen.getByRole('button', { name: '銀行對帳' }));
     await importWorkbook();
     await screen.findByText(/早於本筆正式到期日/);
     expect(applyRequests).toHaveLength(0);
@@ -425,8 +425,8 @@ describe('Finance import preview and replay boundary', () => {
   it('allows a new workbook only after the previous result is known', async () => {
     const other = new File(['other finance fixture'], 'other.xlsx');
     const { applyRequests } = installImportHttp([await importPreview(), await importPreview('c'.repeat(64), other)]);
+    window.history.replaceState(null, '', '#finance?tab=finance-import');
     render(<FinancePage />);
-    fireEvent.click(screen.getByRole('button', { name: '銀行對帳' }));
     await importWorkbook();
     await screen.findByText(/本次自動核銷 3 筆/);
     expect(screen.getByLabelText('選擇銀行交易明細工作簿')).toBeEnabled();
@@ -440,8 +440,8 @@ describe('Finance import preview and replay boundary', () => {
 
   it('does not show completion while queued or running', async () => {
     const { applyRequests, fetchSpy } = installImportHttp([await importPreview()], { statuses: ['queued', 'running', 'succeeded'] });
+    window.history.replaceState(null, '', '#finance?tab=finance-import');
     render(<FinancePage />);
-    fireEvent.click(screen.getByRole('button', { name: '銀行對帳' }));
     await importWorkbook();
     await waitFor(() => expect(fetchSpy.mock.calls.filter(([path]) => String(path).endsWith('/batch-outcome'))).toHaveLength(1));
     expect(screen.queryByText(/本次自動核銷 3 筆/)).not.toBeInTheDocument();
@@ -452,8 +452,8 @@ describe('Finance import preview and replay boundary', () => {
 
   it.each(['failed', 'cancelled'] as const)('%s never becomes a successful receipt', async status => {
     installImportHttp([await importPreview()], { statuses: [status] });
+    window.history.replaceState(null, '', '#finance?tab=finance-import');
     render(<FinancePage />);
-    fireEvent.click(screen.getByRole('button', { name: '銀行對帳' }));
     await importWorkbook();
     await screen.findByText('未完成銷帳，請查看未銷帳明細與原因。');
     expect(screen.getByRole('region', { name: '銀行對帳總表' })).toBeVisible();
@@ -462,8 +462,8 @@ describe('Finance import preview and replay boundary', () => {
 
   it.each([{ batch_identity: 'another-batch' }, { preview_fingerprint: 'f'.repeat(64) }])('rejects a terminal receipt with mismatched identity %j', async outcomeReceiptOverride => {
     installImportHttp([await importPreview()], { outcomeReceiptOverride });
+    window.history.replaceState(null, '', '#finance?tab=finance-import');
     render(<FinancePage />);
-    fireEvent.click(screen.getByRole('button', { name: '銀行對帳' }));
     await importWorkbook();
     await screen.findByText('查到的結果和原批次預覽不一致。請用本次匯入的結果查詢按鈕重查，避免重複提交。');
     expect(screen.queryByText(/本次自動核銷 3 筆/)).not.toBeInTheDocument();
@@ -471,8 +471,8 @@ describe('Finance import preview and replay boundary', () => {
 
   it('queries an uncertain outcome without submitting another Apply', async () => {
     const { applyRequests } = installImportHttp([await importPreview()], { loseFirstOutcome: true });
+    window.history.replaceState(null, '', '#finance?tab=finance-import');
     render(<FinancePage />);
-    fireEvent.click(screen.getByRole('button', { name: '銀行對帳' }));
     await importWorkbook();
     fireEvent.click(await screen.findByRole('button', { name: '重新查詢匯入結果' }));
     await screen.findByText(/本次自動核銷 3 筆/);
@@ -505,8 +505,8 @@ describe('Finance import preview and replay boundary', () => {
     vi.spyOn(financeImportMutationClient, 'apply').mockResolvedValue({ job_id: 'preview-proof', status_url: '/api/v1/jobs/preview-proof', replayed: false });
     vi.spyOn(financeImportMutationClient, 'queryBatchOutcome').mockResolvedValue({ job_id: 'preview-proof', status: 'cancelled', attempt_count: 0, max_attempts: 1, result_reference: null, receipt: null });
     const previewSpy = vi.spyOn(financeImportMutationClient, 'preview');
+    window.history.replaceState(null, '', '#finance?tab=finance-import');
     render(<FinancePage />);
-    fireEvent.click(screen.getByRole('button', { name: '銀行對帳' }));
     await importWorkbook(file);
     expect(previewSpy).toHaveBeenCalledOnce();
     const decoded = await previewSpy.mock.results[0].value;
