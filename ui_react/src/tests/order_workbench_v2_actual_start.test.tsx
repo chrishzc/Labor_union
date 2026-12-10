@@ -151,16 +151,19 @@ describe('Beta 實際開始日正式操作', () => {
     }));
     render(<OrderActualStartPanel caseNo={CASE} />); await open(); await save();
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      '請求欄位不符合契約（request_validation_error：body.expected_scheduling_version）',
-    );
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('請求欄位不符合契約');
+    expect(alert).toHaveTextContent('request_validation_error');
+    expect(alert).toHaveTextContent('body.expected_scheduling_version：欄位格式不符合契約');
     expect(mocks.apply).not.toHaveBeenCalled();
   });
 
   it('409 清除預覽，不以其他版本重送', async () => {
     mocks.apply.mockRejectedValue(new ApiHttpError(409, 'stale_preview', '版本過期'));
     render(<OrderActualStartPanel caseNo={CASE} />); await open(); await save();
-    await screen.findByText('實際開始日未通過檢查，請重新讀取並預覽：版本過期（stale_preview）');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('實際開始日未通過檢查，請重新讀取並預覽：版本過期');
+    expect(alert).toHaveTextContent('stale_preview');
     expect(screen.queryByLabelText('更正實際開始日期')).not.toBeInTheDocument();
     expect(mocks.apply).toHaveBeenCalledTimes(1);
   });

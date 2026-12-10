@@ -14,6 +14,7 @@ import {
   validateServiceTimeWindow,
 } from '../../../../../../../components/OrderTermsMutationPanel';
 
+import { OrderMutationValidationError } from '../../../../../../../api/orders/order_mutation_errors';
 import { schedulePrecisionClient } from '../../../../../../../api/scheduling/schedule_precision_client';
 
 const mocks = vi.hoisted(() => ({
@@ -351,6 +352,32 @@ describe('名冊沿用訂單條款操作', () => {
     expect(await within(panel).findByRole('alert')).toHaveTextContent('本案已有服務日期');
     expect(within(panel).getByRole('alert')).toHaveTextContent('本面板精算完整替代日期');
     expect(within(panel).getByRole('alert')).toHaveTextContent('本次未儲存任何變更');
+    expect(mocks.applyTerms).not.toHaveBeenCalled();
+  });
+
+  it.each(['preview', 'apply'] as const)('服務條款 %s 被拒時保留原因代碼，不顯示結果未明', async stage => {
+    const reject = stage === 'preview' ? mocks.previewTerms : mocks.applyTerms;
+    reject.mockRejectedValueOnce(new OrderMutationValidationError({
+      code: 'order_terms_unclassified_validation',
+      message: 'Orders Terms request was rejected.',
+    }));
+    const panel = await openTermsPanel();
+    fireEvent.click(within(panel).getByRole('button', { name: '儲存服務條件' }));
+    const alert = await within(panel).findByRole('alert');
+    expect(alert).toHaveTextContent('原因代碼：order_terms_unclassified_validation');
+    expect(alert).not.toHaveTextContent('Orders Terms request was rejected.');
+    expect(mocks.applyTerms).toHaveBeenCalledTimes(stage === 'preview' ? 0 : 1);
+    expect(within(panel).queryByRole('button', { name: '重播同一筆條款提交' })).not.toBeInTheDocument();
+  });
+
+  it('服務時段不完整時說明應補哪些欄位', async () => {
+    mocks.previewTerms.mockRejectedValueOnce(new OrderMutationValidationError({
+      code: 'service_time_terms_required',
+      message: 'Orders Terms request was rejected.',
+    }));
+    const panel = await openTermsPanel();
+    fireEvent.click(within(panel).getByRole('button', { name: '儲存服務條件' }));
+    expect(await within(panel).findByRole('alert')).toHaveTextContent('請補齊開始與結束時間');
     expect(mocks.applyTerms).not.toHaveBeenCalled();
   });
 

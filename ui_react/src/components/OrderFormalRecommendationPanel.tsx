@@ -36,6 +36,7 @@ interface OrderFormalRecommendationPanelProps {
   includeMultiCaregiver?: boolean;
   onOpenCandidates?: () => void;
   assignmentExists?: boolean;
+  actualServiceRecorded?: boolean;
 }
 
 type ReadState<T> =
@@ -94,6 +95,9 @@ function errorMessage(error: unknown): string {
   return error instanceof Error && error.message.trim() ? error.message.trim() : '正式媒合操作失敗';
 }
 
+const serviceRecordedMessage = '本案已有正式服務紀錄，不能重新建立推薦方案。若要換人，請到服務日期與排班辦理服務中換人或代班。';
+const assignmentPresentMessage = '本案已有正式指派，不能重新建立推薦方案。若要換人，請到服務日期與排班辦理服務前更換月嫂。';
+
 function isDefinitivePlanRejection(error: unknown): boolean {
   return error instanceof ApiHttpError && error.status >= 400 && error.status < 500
     && error.status !== 408 && error.status !== 429 && !error.retryable;
@@ -118,7 +122,7 @@ async function readCurrentPlan(caseNo: string, expectedPlanId?: number): Promise
   return { plan, contact };
 }
 
-export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelProps> = ({ caseNo, onObserved, onOpenServiceDates, revision = 0, onEditStateChange, initialCandidateId, includeMultiCaregiver = false, onOpenCandidates, openReplacementRequest = 0, assignmentExists = false }) => {
+export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelProps> = ({ caseNo, onObserved, onOpenServiceDates, revision = 0, onEditStateChange, initialCandidateId, includeMultiCaregiver = false, onOpenCandidates, openReplacementRequest = 0, assignmentExists = false, actualServiceRecorded = false }) => {
   const staffIdentity = useStaffIdentityLabels();
   const [candidates, setCandidates] = useState<ReadState<CandidateContactPool>>({ status: 'idle' });
   const [active, setActive] = useState<ReadState<CurrentPlan | null>>({ status: 'loading' });
@@ -339,7 +343,8 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
 
   const current = replacementFlow ? { plan: replacementFlow.command.originalPlan, contact: replacementFlow.command.originalContact } : active.status === 'ready' ? active.data : null;
   const currentSegments = current?.plan.segments ?? [];
-  const canCreate = active.status === 'ready' && (current === null
+  const createBlocker = actualServiceRecorded ? serviceRecordedMessage : assignmentExists ? assignmentPresentMessage : null;
+  const canCreate = createBlocker === null && active.status === 'ready' && (current === null
     || (current.plan.activeLockId === null && current.plan.status === 'proposed' && current.contact.customer_decision !== 'accepted'));
   useEffect(() => {
     if (canCreate && current === null && candidates.status === 'idle') void loadCandidates();
@@ -570,12 +575,28 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
       let command: FormalPlanCreationFlowState['command'] | null = null;
       try {
     if (!canCreate || candidate.status !== 'active' || candidate.willingness !== 'willing') return;
-    const [existing, detail] = await Promise.all([readCurrentPlan(caseNo), ordersQueryClient.getOrderDetail(caseNo)]);
+    const [existing, detail, assignment] = await Promise.all([
+      readCurrentPlan(caseNo),
+      ordersQueryClient.getOrderDetail(caseNo),
+      ordersQueryClient.getAssignmentPlan(caseNo),
+    ]);
     if (activeCase.current !== caseNo || sequence.current !== request) return;
-    if (detail.case_no !== caseNo || !['洽談中', '訂單成立'].includes(detail.order_status)
+    if (detail.case_no !== caseNo) throw new Error('案件識別不一致。');
+    if (detail.actual_start_date || detail.actual_end_date || detail.order_status === '服務中'
+      || detail.order_status === '訂單完成' || assignment.service_started) {
+      throw new Error(serviceRecordedMessage);
+    }
+    if (assignment.assignments.length > 0) throw new Error(assignmentPresentMessage);
+    if (!['洽談中', '訂單成立'].includes(detail.order_status)
       || (existing !== null && (existing.plan.activeLockId !== null || existing.plan.status === 'accepted'
         || existing.contact.customer_decision === 'accepted'))) {
       throw new Error('目前案件或正式方案已鎖定，不可重新建立媒合方案。');
+    }
+    if (detail.start_date && detail.end_date
+      && (candidate.service_start_date < detail.start_date || candidate.service_end_date > detail.end_date)) {
+      throw new Error(
+        `月嫂同意承接的日期 ${candidate.service_start_date} ～ ${candidate.service_end_date} 超出案件目前的約定服務期間 ${detail.start_date} ～ ${detail.end_date}。請返回尋找人選，按新的日期重新詢問；系統不會沿用舊日期或自動改動同意紀錄。`,
+      );
     }
     const segments = [{
       staff_id: candidate.staff_id,
@@ -811,7 +832,11 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
           </div>
         </>}
       </section>
-      {active.status === 'ready' && current === null && <section className="formal-recommendation-selection">
+      {active.status === 'ready' && current === null && createBlocker !== null && <section className="formal-recommendation-selection">
+        <p role="status">{createBlocker}</p>
+        {onOpenServiceDates && <button type="button" disabled={protectedOperation} onClick={onOpenServiceDates}>前往服務日期與排班</button>}
+      </section>}
+      {active.status === 'ready' && current === null && createBlocker === null && <section className="formal-recommendation-selection">
         <header className="formal-recommendation-summary"><div><h3>選定推薦月嫂</h3><p>只列出已願意承接的人選；選定後即可準備客戶確認資訊。</p></div><button type="button" disabled={protectedOperation || candidates.status === 'loading'} onClick={() => void loadCandidates()}>更新人選</button></header>
         {candidates.status === 'loading' && <p role="status">讀取候選人中…</p>}
         {candidates.status === 'error' && <div role="alert">{candidates.message}</div>}
