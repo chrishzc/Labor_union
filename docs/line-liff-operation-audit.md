@@ -54,3 +54,9 @@
 - `api/routes/line_notification_rules.py:184–207` 在寫入前檢查 `payment-first-reminder` 必要變數，缺一即 422；該分支的原始原因列出 `{case_no}`、`{amount_ntd}`、`{due_date}`。須以同回合真 HTTP 確認全域錯誤信封是否保留此訊息。
 - `ui_react/src/components/LineNotificationWorkbench.tsx:107–115,290–324,461–463`：編輯器會提示模板可用的變數，但儲存結果把一切 422 統一顯示為「內容不完整，請確認文字與必要變數後再試」，沒有指出哪幾個必須保留。草稿仍保留；未見變更正式通知內容或實際發送。
 - 固定版程式碼證據，未跑 HTTP 或瀏覽器。回歸以有權限承辦、隔離的正式通知模板，移除必要變數→真 422、原版本不變、草稿保留並顯示必填變數；補回後儲存及重讀。另驗共用 revision 已變的 409，避免把兩種原因混成同一提醒。
+
+## 補充驗收：runtime-config 與 AI 事件的權限
+
+runtime-config 覆蓋未設定的 null 及已設定的字串，將 GET 與生產 strict decoder 加入 OpenAPI/Zod 契約。AI 事件的別名重複等正式 4xx 驗證共用 formatter 保留後端原因，並檢查未寫入。
+
+`admin_auth.py:225–226` 有 CONFIG_READ／CONFIG_MANAGE 兩個依賴；但 `authentication_session.py:163–166,231–234` 把所有既有真人角色映射到同一 capability 集合。只換依賴不足以證明真人唯讀角色得到 403；測試不得用覆寫 dependency 或新造無法登入的角色充當正式正反例。先確認專案的角色契約與合法唯讀主體；若沒有，回報未建立此權限邊界，不自行重定義全站角色。
