@@ -20,6 +20,7 @@ import pytest
 
 from api.dependencies.admin_auth import require_admin, require_line_matching_override, require_system_admin
 from api.dependencies.assignment_plan import get_assignment_plan_application, build_assignment_plan_application
+from api.dependencies.durable_job_handlers import assignment_plan_apply_handler
 from api.dependencies.jobs import get_durable_job_application
 from api.dependencies.official_service_date_correction import get_official_service_date_correction_workflow
 from api.dependencies.order_actual_start import ActualStartApplication, get_actual_start_application
@@ -36,6 +37,7 @@ from api.schemas.errors import (
 )
 from domains.orders.service_date_confirmation import ConfirmedServiceDateCandidate
 from domains.scheduling.service_start import ServiceStartDecision, ServiceStartSubmission
+from infrastructure.mysql import mysql_adapter
 from infrastructure.mysql.background_job_repository import BackgroundJobRepository
 from infrastructure.mysql.nas_mutations import ensure_nas_procedures
 from infrastructure.mysql.official_service_date_correction_repository import MySqlOfficialServiceDateCorrectionRepository
@@ -49,6 +51,7 @@ from scripts.bootstrap_disposable_mysql_schema import bootstrap
 from shared_kernel.clock import FixedBusinessClock, TAIPEI_TIME_ZONE
 from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.jobs.command_application import DurableJobCommandApplication
+from subsystems.jobs.durable_job_worker import DurableJobWorker
 from subsystems.orders.actual_start_workflow import ActualStartWorkflow
 from subsystems.orders.official_service_date_correction_workflow import OfficialServiceDateCorrectionWorkflow
 from subsystems.orders.service_date_confirmation_workflow import _command_fingerprint
@@ -315,7 +318,7 @@ def _seed_confirmed_assignment_execution(
     connection.commit()
 
 
-def _assignment(exchange: _Exchange, connection) -> None:
+def _assignment(exchange: _Exchange, connection, open_connection, monkeypatch: pytest.MonkeyPatch) -> None:
     _seed_terms_case(connection, empty_service_time=False, case_no=_ASSIGNMENT_CASE)
     _seed_effective_assignment(connection, case_no=_ASSIGNMENT_CASE)
     _seed_manual_accounting(connection, case_no=_ASSIGNMENT_CASE)
@@ -349,6 +352,29 @@ def _assignment(exchange: _Exchange, connection) -> None:
         cursor.execute("SELECT status,command_type FROM background_jobs WHERE job_id=%s", (job_id,))
         assert cursor.fetchone() == {"status": "queued", "command_type": "assignment_plan_apply"}
     assert exchange.record("assignment_queued_readback", path) == query
+    connection.rollback()
+
+    with monkeypatch.context() as worker_environment, open_connection() as worker_connection:
+        worker_environment.setattr(mysql_adapter, "get_connection", open_connection)
+        jobs = BackgroundJobRepository(worker_connection)
+        worker = DurableJobWorker(
+            jobs, worker_connection, {"assignment_plan_apply": assignment_plan_apply_handler},
+            "orders-exchange-assignment-worker",
+        )
+        assert worker.recover_and_run_once()
+        completed = jobs.get_job(job_id)
+        assert completed is not None
+        assert completed.status == "succeeded", completed.error_payload
+        assert completed.result_reference == f"assignment_plan:{_ASSIGNMENT_CASE}"
+
+    readback = exchange.client.get(path)
+    assert readback.status_code == 200, readback.text
+    updated = readback.json()["data"]
+    assert updated["scheduling_version"] == query["scheduling_version"] + 1
+    current, = updated["assignments"]
+    assert current["assignment_id"] != old["assignment_id"]
+    assert {key: current[key] for key in body["segments"][0]} == body["segments"][0]
+    connection.rollback()
 
 
 def _seed_manual_accounting(connection, *, case_no: str = _TERMS_CASE) -> None:
@@ -469,7 +495,7 @@ def test_capture_order_write_http_exchange(monkeypatch: pytest.MonkeyPatch) -> N
         _terms(exchange, connection)
         _seed_effective_assignment(connection)
         _seed_manual_accounting(connection)
-        _assignment(exchange, connection)
+        _assignment(exchange, connection, open_connection, monkeypatch)
         _reschedule(exchange, connection)
         _official(exchange, connection)
         error = exchange.record(

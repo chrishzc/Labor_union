@@ -293,7 +293,9 @@ class MySqlAssignmentPlanRepository:
                 include_completed=True,
             )
             facts = self._execution_facts(cursor, source, occupancy, lock_ids, lock=False)
-            if not self._automatic_first_schedule and (self._office_execution is not None or not facts.assignment_plan.effective_assignments):
+            if self._needs_precontract_commitment(
+                has_effective_assignments=bool(facts.assignment_plan.effective_assignments)
+            ):
                 _require_exact_commitment_days(cursor, case_no, tuple(
                     ExecutionServiceDay(segment.staff_id, service_date)
                     for segment in intent.segments for service_date in segment.official_service_dates
@@ -417,6 +419,11 @@ class MySqlAssignmentPlanRepository:
             row = cursor.fetchone()
         return None if row is None else _stored_receipt(row)
 
+    def _needs_precontract_commitment(self, *, has_effective_assignments: bool) -> bool:
+        return not self._automatic_first_schedule and (
+            self._office_execution is not None or not has_effective_assignments
+        )
+
     def replace_scheduling_generation(
         self,
         candidate,
@@ -435,6 +442,7 @@ class MySqlAssignmentPlanRepository:
             actual_start_date=min((day for item in candidate.assignments for day in item.service_dates), default=None),
         )
         with self._connection.cursor() as cursor:
+            commitment_id = None
             if self._automatic_first_schedule:
                 intent = AssignmentPlanIntent(tuple(
                     AssignmentPlanSegmentIntent(assignment.staff_id, assignment.assigned_start_date,
@@ -443,8 +451,9 @@ class MySqlAssignmentPlanRepository:
                 ), office_day_allocation=True)
                 self._require_automatic_source(cursor, candidate.case_no, intent, lock=True,
                                                correlation_id=context.correlation_id)
-                commitment_id = None
-            else:
+            elif self._needs_precontract_commitment(
+                has_effective_assignments=bool(candidate.cancelled_assignment_ids)
+            ):
                 commitment_id = _require_exact_commitment_execution(
                     cursor, command.candidate, context.waiting_lock_ids, execution_reader=self._office_execution,
                 )
