@@ -266,6 +266,10 @@ it('decodes real official date correction and finds the persisted result through
   const receipt = await officialServiceDateCorrectionClient.apply(caseNo, plan, reason, 'frontend-official-exchange');
   const persisted = await officialServiceDateCorrectionClient.query(caseNo);
   expect(receipt.order_version).toBeGreaterThan(original.order_version);
-  expect(persisted.assignments).toMatchObject(assignments);
+  expect(persisted.generation_id).toBe(receipt.generation_id);
+  expect(persisted.assignments.map(({ assignment_id, service_dates }) => ({ assignment_id, service_dates })))
+    .toEqual(receipt.effective_assignments);
+  expect(persisted.assignments.map(({ service_dates }) => service_dates))
+    .toEqual(assignments.map(({ service_dates }) => service_dates));
   fixture.assertConsumed();
 });
