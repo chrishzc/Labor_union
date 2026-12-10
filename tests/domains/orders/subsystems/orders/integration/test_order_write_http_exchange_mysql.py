@@ -51,6 +51,7 @@ from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from scripts.bootstrap_disposable_mysql_schema import bootstrap
 from scripts.migrate_preserved_database_additive_schema import _normalize_check_contract, split_sql
 from shared_kernel.clock import FixedBusinessClock, TAIPEI_TIME_ZONE
+from shared_kernel.durable_job_queue import TerminalDurableJobError
 from shared_kernel.migration_release import load_migration_release_manifest
 from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.jobs.command_application import DurableJobCommandApplication
@@ -398,6 +399,9 @@ def _assignment(exchange: _Exchange, connection, open_connection, monkeypatch: p
         worker_connection.rollback()
         replay, reference = assignment_plan_apply_handler(command)
         assert (replay, reference) == (result, completed.result_reference)
+        with pytest.raises(TerminalDurableJobError) as reused:
+            assignment_plan_apply_handler({**command, "reason": "different command"})
+        assert reused.value.error.code == "idempotency_mismatch"
         assert _assignment_apply_receipt(worker_connection, command["idempotency_key"]) == persisted
         worker_connection.rollback()
 

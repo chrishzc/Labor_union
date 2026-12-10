@@ -145,7 +145,7 @@ class StoredAssignmentPlanReceipt:
 
 @dataclass(frozen=True, slots=True)
 class AssignmentPlanApplyEvidence:
-    facts: AssignmentPlanWorkflowFacts
+    facts: AssignmentPlanWorkflowFacts | None
     claim_state: "CommandClaimState"
     receipt: StoredAssignmentPlanReceipt | None
 
@@ -262,7 +262,7 @@ class AssignmentPlanWorkflow:
         replay = self._find_replay(request, command_fingerprint, evidence.receipt)
         if replay is not None:
             return replay
-        if evidence.claim_state is CommandClaimState.MATCHED:
+        if evidence.claim_state is CommandClaimState.MATCHED or evidence.facts is None:
             raise _workflow_error(request.correlation_id, ErrorCategory.INTERNAL, "idempotency_evidence_incomplete", "The command claim exists without its receipt.")
         return self._apply_fresh(request, command_fingerprint, preflight, evidence.facts)
 

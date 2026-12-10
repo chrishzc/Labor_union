@@ -52,6 +52,7 @@ from subsystems.scheduling.assignment_plan_workflow import (
 
 from .order_terms_read_model import (
     load_locked_facts,
+    lock_terms_facts_for_apply,
     load_preview_facts,
     preflight_staff_ids,
     select_order,
@@ -320,36 +321,36 @@ class MySqlAssignmentPlanRepository:
         preflight_staff_ids: tuple[int, ...],
         command_fingerprint: PreviewFingerprint,
     ) -> AssignmentPlanApplyEvidence:
-        occupancy = ()
-        waiting_lock_ids = ()
-        claim_state = CommandClaimState.CREATED
-        stored_receipt = None
-
-        def load_replay(cursor):
-            nonlocal claim_state, stored_receipt
-            claim_state = _claim_command(cursor, request, command_fingerprint)
-            stored_receipt = _locked_receipt(cursor, request.idempotency_key)
-
         with self._connection.cursor() as cursor:
             ensure_scheduling_aggregate(cursor, request.case_no)
+            # The original claim and receipt commit together under this case's
+            # scheduling lock. A replay must not require today's business facts.
+            cursor.execute(_RECEIPT_SELECT_SQL, (request.idempotency_key.value,))
+            receipt_row = cursor.fetchone()
+            if receipt_row is not None and str(receipt_row["case_no"]) == request.case_no:
+                claim = _locked_claim(cursor, request.idempotency_key)
+                return AssignmentPlanApplyEvidence(
+                    None, _claim_state(request, command_fingerprint, claim), _stored_receipt(receipt_row),
+                )
             if not self._automatic_first_schedule:
                 _require_schedule_confirmation_gate(
                     cursor, request.case_no, request.intent, lock=True, execution_reader=self._office_execution,
                 )
-            source = load_locked_facts(
+            assemble = lock_terms_facts_for_apply(
                 cursor,
                 request.case_no,
                 preflight_staff_ids,
-                load_replay,
-                **({"office_first_schedule": True} if self._office_execution or self._automatic_first_schedule else {}),
+                office_first_schedule=bool(self._office_execution or self._automatic_first_schedule),
             )
-            if stored_receipt is None:
-                if self._automatic_first_schedule:
-                    self._require_automatic_source(cursor, request.case_no, request.intent, lock=True,
-                                                   correlation_id=request.correlation_id)
-                _require_retired_staff_assignment_preservation(
-                    cursor, source, request.intent, lock=True
-                )
+            claim_state = _claim_command(cursor, request, command_fingerprint)
+            stored_receipt = _locked_receipt(cursor, request.idempotency_key)
+            if claim_state is not CommandClaimState.CREATED or stored_receipt is not None:
+                return AssignmentPlanApplyEvidence(None, claim_state, stored_receipt)
+            source = assemble()
+            if self._automatic_first_schedule:
+                self._require_automatic_source(cursor, request.case_no, request.intent, lock=True,
+                                               correlation_id=request.correlation_id)
+            _require_retired_staff_assignment_preservation(cursor, source, request.intent, lock=True)
             try:
                 occupancy, waiting_lock_ids = load_occupancy_snapshot(
                     cursor,
@@ -359,12 +360,12 @@ class MySqlAssignmentPlanRepository:
                     actual_start_date=min(
                         (day for item in request.intent.segments for day in item.official_service_dates), default=None,
                     ),
-                    include_completed=claim_state is CommandClaimState.CREATED,
+                    include_completed=True,
                 )
             except CompletedOccupancyReadConflict as error:
                 raise _completed_occupancy_conflict(request.correlation_id) from error
             facts = self._execution_facts(cursor, source, occupancy, waiting_lock_ids, lock=True)
-        return AssignmentPlanApplyEvidence(facts, claim_state, stored_receipt)
+        return AssignmentPlanApplyEvidence(facts, claim_state, None)
 
     def _execution_facts(
         self, cursor: Any, source: TermsWorkflowFacts, occupancy: tuple[StaffOccupancyFact, ...],

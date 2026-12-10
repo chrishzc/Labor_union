@@ -425,12 +425,32 @@ def load_locked_facts(
     after_staff_lock: Callable[[Any], None] | None = None,
     *, office_first_schedule=False,
 ) -> TermsWorkflowFacts:
+    assemble = lock_terms_facts_for_apply(
+        cursor, case_no, preflight_staff_ids, office_first_schedule=office_first_schedule,
+    )
+    if after_staff_lock is not None:
+        after_staff_lock(cursor)
+    return assemble()
+
+
+def lock_terms_facts_for_apply(
+    cursor: Any,
+    case_no: str,
+    preflight_staff_ids: tuple[int, ...],
+    *,
+    office_first_schedule: bool = False,
+) -> Callable[[], TermsWorkflowFacts]:
+    """Keep the lock order while separating it from downstream fact assembly."""
     order_row = select_order(cursor, case_no, lock=True)
     aggregate_row = select_scheduling_aggregate(cursor, case_no, lock=True)
     lock_staff_mutexes(cursor, preflight_staff_ids)
-    if after_staff_lock is not None:
-        after_staff_lock(cursor)
-    return _assemble_facts(cursor, order_row, aggregate_row, lock=True, office_first_schedule=office_first_schedule)
+
+    def assemble() -> TermsWorkflowFacts:
+        return _assemble_facts(
+            cursor, order_row, aggregate_row, lock=True, office_first_schedule=office_first_schedule,
+        )
+
+    return assemble
 
 
 def load_actual_start_locked_facts(
