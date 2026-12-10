@@ -167,6 +167,7 @@ const ActualStartDateOnlyPreviewSchema = z.strictObject({
   client_finance_version: NonnegativeIntegerSchema.nullable(),
   payroll_version: NonnegativeIntegerSchema.nullable(),
   service_date_adjustment_reset: ServiceDateAdjustmentResetSchema.nullish(),
+  accounting_freeze_reminder: z.string().nullish(),
   preview_fingerprint: FingerprintSchema,
 });
 

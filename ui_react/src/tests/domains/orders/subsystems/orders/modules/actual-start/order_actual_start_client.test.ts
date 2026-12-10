@@ -170,7 +170,7 @@ describe('orderActualStartClient', () => {
     await expect(apply()).rejects.toBeInstanceOf(ApiDecodeError);
   });
 
-  it('accepts a date-only preview and result without downstream versions', async () => {
+  it.each([undefined, null, '帳務凍結提醒'])('accepts a date-only preview and result with reminder %s', async reminder => {
     const dateOnlyPreview = {
       operation: 'date_only',
       case_no: 'CASE/1',
@@ -182,6 +182,7 @@ describe('orderActualStartClient', () => {
       client_finance_version: null,
       payroll_version: null,
       preview_fingerprint: fingerprint('2'),
+      ...(reminder === undefined ? {} : { accounting_freeze_reminder: reminder }),
     } as const;
     const dateOnlyResult = {
       operation: 'date_only',
