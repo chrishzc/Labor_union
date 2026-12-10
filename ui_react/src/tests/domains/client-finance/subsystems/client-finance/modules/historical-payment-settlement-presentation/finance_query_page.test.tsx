@@ -42,6 +42,8 @@ function caseListPage(caseNo: string, clientName: string, nextCursor: string | n
       },
       accounting_read_failed: false,
       accounting: null,
+      client_line_bound: false,
+      client_line_name: null,
     }],
     next_cursor: nextCursor,
     total_count: totalCount,

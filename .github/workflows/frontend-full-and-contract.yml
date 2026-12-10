@@ -51,7 +51,7 @@ jobs:
       mysql:
         image: mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
         env:
-          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+          MYSQL_ROOT_PASSWORD: disposable-labor-union-ci-only
           MYSQL_ROOT_HOST: "%"
         ports: ["127.0.0.1:3307:3306"]
         options: >-
@@ -85,7 +85,7 @@ jobs:
           DB_HOST: 127.0.0.1
           DB_PORT: "3307"
           DB_USER: root
-          DB_PASSWORD: ""
+          DB_PASSWORD: disposable-labor-union-ci-only
           DB_SSL_MODE: disabled
           HISTORICAL_ACCOUNTING_CONTRACT_PATH: ${{ runner.temp }}/finance-contract/historical-accounting.json
           SUBSIDY_COVERAGE_CONTRACT_PATH: ${{ runner.temp }}/finance-contract/subsidy-coverage.json
