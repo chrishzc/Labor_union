@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
 import os
+from decimal import Decimal
 from uuid import uuid4
 
 import pytest
-
 
 DATABASE = os.getenv("LABOR_UNION_TEST_MYSQL_DATABASE")
 pytestmark = pytest.mark.skipif(
@@ -62,8 +61,11 @@ def _normalized_row(token: str, source_row: int) -> dict[str, object]:
 
 
 def _assert_staged_result(first: dict[str, object], second: dict[str, object], fingerprint: str) -> None:
-    first_row = first["staged_rows"][0]
-    second_row = second["staged_rows"][0]
+    first_rows = first["staged_rows"]
+    second_rows = second["staged_rows"]
+    assert isinstance(first_rows, list) and isinstance(second_rows, list)
+    first_row, = first_rows
+    second_row, = second_rows
     assert first_row["result"] == "inserted"
     assert second_row["result"] == "skipped_existing"
     assert first_row["dedup_fingerprint"] == second_row["dedup_fingerprint"] == fingerprint
@@ -94,12 +96,12 @@ def _formal_output_counts(connection) -> tuple[int, int, int]:
 
 def test_workbook_api_preview_reaches_react_without_formal_posting(tmp_path) -> None:
     """One append-only run: real workbook/API/MySQL, then replay its output through React."""
-    from dataclasses import asdict
     import hashlib
     import json
-    from pathlib import Path
     import shutil
     import subprocess
+    from dataclasses import asdict
+    from pathlib import Path
 
     import pandas as pd
     from fastapi import FastAPI
@@ -108,7 +110,9 @@ def test_workbook_api_preview_reaches_react_without_formal_posting(tmp_path) -> 
     from api.dependencies.admin_auth import require_admin
     from api.dependencies.finance_import import build_finance_import_application
     from api.routes.finance_import import router
-    from infrastructure.mysql.finance_import_owning_domain_composite import MySqlFinanceImportOwningDomainComposite
+    from infrastructure.mysql.finance_import_owning_domain_composite import (
+        MySqlFinanceImportOwningDomainComposite,
+    )
     from infrastructure.mysql.mysql_adapter import get_connection
     from shared_kernel.identities import CorrelationId
     from subsystems.access.authentication_session import AdminPrincipal
@@ -126,7 +130,8 @@ def test_workbook_api_preview_reaches_react_without_formal_posting(tmp_path) -> 
         try:
             with connection.cursor() as cursor:
                 cursor.execute("SELECT DATABASE() AS name")
-                assert cursor.fetchone()["name"] == DATABASE
+                row = cursor.fetchone()
+                assert row is not None and row["name"] == DATABASE
             return _formal_output_counts(connection)
         finally:
             connection.close()
@@ -138,7 +143,10 @@ def test_workbook_api_preview_reaches_react_without_formal_posting(tmp_path) -> 
     pd.DataFrame([
         ["合成銀行流水驗證"],
         ["序號", "交易日期", "交易時間", "帳務日期", "摘要", "支出金額", "存入金額", "帳戶餘額", "備註"],
-        [token, "2026/08/10", "09:08:07", "2026/08/10", "轉帳", amount, "", amount + 9000, f"NO-MATCH-{token}"],
+        # Unidentified Taishin outgoing transfers are intentionally excluded.
+        # Use a recognized, unmatched subsidy receipt to exercise the real preview.
+        [token, "2026/08/10", "09:08:07", "2026/08/10", "政府補助", "", amount, amount + 9000,
+         f"新竹市政府補助入款 {token}"],
     ]).to_excel(workbook, sheet_name="交易明細", index=False, header=False)
     workbook_bytes = workbook.read_bytes()
     workbook_digest = hashlib.sha256(workbook_bytes).hexdigest()

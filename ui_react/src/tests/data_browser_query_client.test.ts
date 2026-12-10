@@ -57,7 +57,7 @@ describe('Data Browser query client', () => {
     expect(globalThis.fetch).toHaveBeenCalledTimes(1);
   });
 
-  it('coalesces only the same no-signal in-flight GET', async () => {
+  it('coalesces equivalent in-flight GETs but keeps different queries separate', async () => {
     globalThis.fetch = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
@@ -78,20 +78,27 @@ describe('Data Browser query client', () => {
     expect(globalThis.fetch).toHaveBeenCalledTimes(3);
   });
 
-  it('does not coalesce caller-owned AbortSignal requests', async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({
+  it('coalesces identical GETs with caller signals without cancelling the remaining caller', async () => {
+    const reply = {
       ok: true,
       status: 200,
       headers: new Headers({ 'content-type': 'application/json' }),
       json: async () => VALID_DATA_BROWSER_ENVELOPE,
-    });
+    };
+    let finish!: (value: typeof reply) => void;
+    globalThis.fetch = vi.fn().mockReturnValue(new Promise<typeof reply>((resolve) => { finish = resolve; }));
     const first = new AbortController();
     const second = new AbortController();
-    await Promise.all([
-      queryDataBrowserSource({ sourceId: 'orders' }, { signal: first.signal }),
-      queryDataBrowserSource({ sourceId: 'orders' }, { signal: second.signal }),
-    ]);
-    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    const firstRequest = queryDataBrowserSource({ sourceId: 'orders' }, { signal: first.signal });
+    const secondRequest = queryDataBrowserSource({ sourceId: 'orders' }, { signal: second.signal });
+    const firstAborted = expect(firstRequest).rejects.toMatchObject({ code: 'aborted' });
+
+    first.abort();
+    finish(reply);
+
+    await firstAborted;
+    await expect(secondRequest).resolves.toEqual(VALID_DATA_BROWSER_ENVELOPE.data);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
   });
 
   it('maps malformed runtime source and cursor inputs to typed invalid errors before fetch', async () => {

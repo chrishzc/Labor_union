@@ -40,6 +40,7 @@ const LifecycleStatusSchema = z.enum([
   '服務中',
   '訂單完成',
   '訂單取消',
+  '成立後未服務',
   '歷史訂單－未服務',
   '歷史訂單－服務中',
   '歷史訂單－服務完成',
@@ -157,6 +158,7 @@ export const ActualStartApplyPayloadSchema = z.discriminatedUnion('operation', [
 ]);
 
 const ActualStartDateOnlyPreviewSchema = z.strictObject({
+  accounting_freeze_reminder: z.string().nullish(),
   operation: z.literal('date_only'),
   case_no: z.string().min(1),
   before_actual_start_date: IsoDateSchema.nullable(),
@@ -167,11 +169,11 @@ const ActualStartDateOnlyPreviewSchema = z.strictObject({
   client_finance_version: NonnegativeIntegerSchema.nullable(),
   payroll_version: NonnegativeIntegerSchema.nullable(),
   service_date_adjustment_reset: ServiceDateAdjustmentResetSchema.nullish(),
-  accounting_freeze_reminder: z.string().nullish(),
   preview_fingerprint: FingerprintSchema,
 });
 
 const ActualStartReschedulePreviewSchema = z.strictObject({
+  accounting_freeze_reminder: z.string().nullish(),
   operation: z.literal('reschedule'),
   before_actual_start_date: IsoDateSchema.nullable(),
   after_actual_start_date: IsoDateSchema,
@@ -183,7 +185,6 @@ const ActualStartReschedulePreviewSchema = z.strictObject({
   scheduling: SchedulingGenerationSchema,
   lifecycle_impact: LifecycleImpactSchema,
   service_date_adjustment_reset: ServiceDateAdjustmentResetSchema.nullish(),
-  accounting_freeze_reminder: z.string().nullish(),
   preview_fingerprint: FingerprintSchema,
 });
 
@@ -207,6 +208,7 @@ const ActualStartDateOnlyResultSchema = z.strictObject({
 });
 
 const ActualStartRescheduleReceiptSchema = z.strictObject({
+  accounting_freeze_reminder: z.string().nullish(),
   operation: z.literal('reschedule'),
   case_no: z.string().min(1),
   order_version: NonnegativeIntegerSchema,
@@ -219,7 +221,6 @@ const ActualStartRescheduleReceiptSchema = z.strictObject({
   official_service_day_count: NonnegativeIntegerSchema,
   official_service_hours: z.number().nonnegative().multipleOf(0.5),
   service_date_adjustment_reset: ServiceDateAdjustmentResetSchema.nullish(),
-  accounting_freeze_reminder: z.string().nullish(),
   preview_fingerprint: FingerprintSchema,
 });
 

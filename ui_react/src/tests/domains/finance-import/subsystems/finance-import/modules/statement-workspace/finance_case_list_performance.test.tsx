@@ -17,7 +17,8 @@ const digest = 'a'.repeat(64);
 const stages = ['deposit', 'first', 'second', 'scheme'] satisfies NonNullable<CaseAccounting['collection_progress']>['stage'][];
 const reminderPath = '/api/v1/line/payment-overdue-reminders/cases/';
 const listPath = '/api/v1/finance-import/accounting/case-list';
-const usesList = process.env.FINANCE_SIDE === 'candidate';
+// Only the historical benchmark explicitly selects the pre-case-list API.
+const usesList = process.env.FINANCE_SIDE !== 'baseline';
 const batchPath = `${reminderPath}batch`;
 const batchRequest = z.object({ case_nos: z.array(z.string()).min(1).max(100) });
 let fixture: Fixture;
