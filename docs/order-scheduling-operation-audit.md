@@ -15,3 +15,15 @@
 ## 已確認：請假／代班凍結與收據契約不一致
 
 詳見 [請假代班凍結與收據回歸](./leave-substitution-accounting-freeze-regression.md)。
+
+## 掃描一．五個真實入口（固定版 `e4afe4ab21b51fee8996aa3000e7e4839b83a25c`）
+
+| 入口 | 固定版結果 |
+| --- | --- |
+| 排班月曆 → 重試月曆查詢 | `SchedulingPage.tsx:2141–2150,2473–2483` 只標記目前範圍的失敗列再查；月檔期生產 client 使用 GET。未見寫入風險；斷線逐列復原待隔離瀏覽器重驗。 |
+| 服務中換人 → 儲存交接日並更新排班與帳務 | 已追到可達入口：`ServiceStartSubstituteWorkbench.tsx:125–151,218–219` → `service_start.py:74–76` → `service_start_workflow.py:233–253` → `service_start_arrangement.py:105–152`。接任月嫂加入後，合法交接沿同交易呼叫共用請假工作流，接著仍無條件呼叫 `synchronize_client_charges`，它可走政府補助與客戶應收同步。既有 blocker/no-op 不是凍結判定；目前未實跑證明金額被覆寫。正式交接受既有已付權益/追回規則約束，後續不能只加總開關跳過合法調整。先確認 owner 邊界、同表收據以及各真實分支。 |
+| 一般取消案 → 重開訂單 | `OrderControlledReopenPanel.tsx:38–86,106–126` 先預覽，套用後比對同案、指紋與正式狀態。已收據的觀察失敗走 GET，結果未明走原重試。未發現可確認新缺口；尚待操作相容及版本態實跑。 |
+| 一般案件 → 預覽取消帳務 | 生產前端用嚴格解碼，後端以 dataclass 序列化 `scheduling`／`payroll`，Pydantic 層部分嵌套仍是 dict，契約確實只綁 apply 收據。四項候選欄位以合法可達性為門檻：一般實際服務非空會被 `cancellation_workflow.py:395–408` 導往改條款，普通零服務取消的排班依確認日重新產生（可能是空陣列），不能用硬塞半小時或已取消歷史案當作本輪實證。各欄位需從合法案件確認實際 wire 是否包含，未證明前不列確診。 |
+| 一般案件 → 確認取消 | `OrderCancellationPanel.tsx:229–304,535–546` 使用原指紋及各版本、未明先讀原收據、已收到收據只讀，不見同指令生成新 key。現有契約只驗 apply 收據結構；凍結、部分款、同鍵及 reopening 隔離情境須分開驗。 |
+
+範圍排除：前 UI 仍有 `StorageManagementPage` 源碼，但 `d02557d9` 已正式退役頁面、導航及荷載，舊 hash 回到待辦看板。其 409 大小寫問題不列待修；備份頁是另一入口。
