@@ -60,3 +60,21 @@
 runtime-config 覆蓋未設定的 null 及已設定的字串，將 GET 與生產 strict decoder 加入 OpenAPI/Zod 契約。AI 事件的別名重複等正式 4xx 驗證共用 formatter 保留後端原因，並檢查未寫入。
 
 `admin_auth.py:225–226` 有 CONFIG_READ／CONFIG_MANAGE 兩個依賴；但 `authentication_session.py:163–166,231–234` 把所有既有真人角色映射到同一 capability 集合。只換依賴不足以證明真人唯讀角色得到 403；測試不得用覆寫 dependency 或新造無法登入的角色充當正式正反例。先確認專案的角色契約與合法唯讀主體；若沒有，回報未建立此權限邊界，不自行重定義全站角色。
+
+## 第 9 批：圖文選單與寄送失敗處理
+
+固定 `e4afe4ab21b51fee8996aa3000e7e4839b83a25c`。以下為正常入口的源碼查核，沒有呼叫正式 LINE、寫資料或執行隔離瀏覽器／MySQL。
+
+| 實際操作 | 固定版結果 |
+| --- | --- |
+| 圖文選單 → 發布至 LINE | `LineRichMenuPublicationActions.tsx:104–136,190` 先預覽再送原命令；`line_rich_menus.py:646–774` 核對草稿、操作者及指紋後回 202。不能把 202 算作已改動 LINE 選單；待驗 worker 終態與切換頁面後的同鍵續查。 |
+| 圖文選單 → 重試發布 | 同元件 :140–168,199–224，只對可重試的發布顯示；後端 :616–643 呼叫原使用案例並喚醒 worker。待以隔離 provider 驗證失敗後重試的下一次結果。 |
+| 寄送工作 → 重送訊息 | `LineDeliveryTaskActions.tsx:55–77,96` 以 GET 的可用動作及狀態判斷入口，呼叫 `line_tasks.py:448–481` 後顯示已受理而非已送達。確定拒絕仍使用結果未明文案，待核狀態競態及重送後讀回失敗，未驗證重複送達。 |
+| 通知異常 → 確認結清原通知 | 已確認固定版的過期預覽恢復缺口，見下節。 |
+| 通知異常 → 補送通知 | `LineNotificationFailureActions.tsx:76–93,117` 檢查原來源資格、保留重送 key、核對回執來源；`line_notification_rules.py:262–299` 回傳明確的業務衝突及原因。未確認新缺口；待驗實際工作終態及 409、timeout 分流。 |
+
+### 已確認：預覽後範圍變更，通知結清無法再預覽
+
+- 正常的兩位承辦或原通知任務更新可使待結清範圍在預覽與確認間變動。後端 `notification_manual_replay_application.py:64–76,98–110` 將來源快照及各寄送狀態納入指紋，會在取消任務及寫收據前拒絕 `line_warning_skip_stale`；`line_notification_rules.py:92–103` 以 409 要求重新查詢。
+- 前端 `LineNotificationFailureActions.tsx:28–46,59–73,104–112` 把此確定拒絕留作未確認指令，禁止新預覽。重新核對只讀 detail；同頁重開會從 session storage 恢復舊快照；再確認仍送同一個必然過期的指紋，且畫面要求照原操作重送。
+- 修復期驗收：用同回合隔離後端在預覽後改變合法相關工作，再透過真實面板送出，驗舊指紋 409 不結清、不新增收據；若新 scope 仍可結清，畫面須能重讀、產新預覽並再確認。另驗同鍵有收據的精確重播及 timeout 保存原指令，不能把所有 409 都丟棄。
