@@ -3,11 +3,11 @@
   "profile_id": "labor-union-compact-fresh-2026-10-15-v1",
   "release_id": "labor-union-validation-schema-contract-signback-existing-sources-v1",
   "source_bindings": {
-    "assembly_sha256": "eb2b2e8a1558acc3acd5e21f822d72853dfdadd7c04f929fee09b6b57d176a0d",
-    "validation_manifest_sha256": "7f752f745d54cbb5abafcf1436a1da6da62930f94f1d536bb91e33dcf4542dc3",
+    "assembly_sha256": "4c9800242c03e73940316afc1afb317068b9a1af62846d746fe67e33fb7b33bd",
+    "validation_manifest_sha256": "77197d63232690af67ae73f423b3b00e6f7191ab83c01dc48512b2e2e3a438fa",
     "retirement_policy_sha256": "7c4bb6a731bdac3e08b028fa09dad016dffff33668c375ef8f38a506a8836e14"
   },
-  "sql_sha256": "230ef0259239eee4e975f5559817623b542a3de3f7e3cd5cab484967b8085b59",
+  "sql_sha256": "89e7f52035ac7879ed5a7b4c48dee1ed53dcb04af51c77dce01fe9303a3e3e14",
   "objects": {
     "tables": 408,
     "views": 2,

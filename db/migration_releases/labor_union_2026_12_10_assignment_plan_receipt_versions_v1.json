@@ -1,0 +1,79 @@
+{
+  "contract": "migration-release-manifest/v1",
+  "release_id": "labor-union-assignment-plan-receipt-versions-2026-12-10-v1",
+  "release_metadata": {
+    "release_name": "Assignment plan receipt version CHECK",
+    "application_version": "assignment-plan-receipt-versions-v1",
+    "published_at": "2026-12-10",
+    "description": "Keep Orders and Scheduling version increments; allow each accounting version to remain unchanged for a frozen owner. Preserve existing receipts."
+  },
+  "source_baseline": {
+    "minimum_mysql_version": "8.0",
+    "required_character_set": "utf8mb4",
+    "allowed_owned_object_states": [
+      "absent",
+      "exact"
+    ],
+    "forbidden_owned_object_states": [
+      "partial",
+      "drift"
+    ],
+    "source_must_be_read_only": true,
+    "maintenance_token_required": true,
+    "baseline_id": "labor-union-optional-reason-checks-2026-12-08-v1"
+  },
+  "artifacts": [
+    {
+      "name": "1093_assignment_plan_receipt_versions.sql",
+      "relative_path": "db/schema_parts/1093_assignment_plan_receipt_versions.sql",
+      "sha256": "780469cfb6a05fe4e83553313c75a4eb06250afdbd87348fe19bc658251f6a3e",
+      "dependencies": [],
+      "data_effect": "schema_only",
+      "rollback_policy": "discard-isolated-candidate-before-switch; keep-protected-source-backup",
+      "resumable_boundary_policy": "statement-sha256-with-durable-receipt"
+    }
+  ],
+  "backfills": [],
+  "verification_contracts": [
+    {
+      "verification_id": "assignment-plan-receipt-versions-exact",
+      "phase": "post-schema",
+      "policy": "Verify the exact enforced successor CHECK without rewriting existing receipts or accounting rows.",
+      "read_only": true,
+      "blocking": true
+    }
+  ],
+  "application_compatibility": {
+    "minimum_api_contract": "typed-api-v1",
+    "compatible_contracts": [
+      "assignment-plan-receipt-versions-v1"
+    ],
+    "required_restart_targets": [
+      "api"
+    ],
+    "watcher_worker_compatibility": "same-release-required",
+    "post_cutover_smoke_ids": [
+      "assignment-plan-receipt-versions-exact"
+    ]
+  },
+  "descriptor_artifact": {
+    "name": "labor_union_2026_12_10_assignment_plan_receipt_versions_v1.descriptors.json",
+    "relative_path": "db/migration_releases/labor_union_2026_12_10_assignment_plan_receipt_versions_v1.descriptors.json",
+    "sha256": "4b99a7f0160b993a3d67b17856013ce65926a1f0ed9a7a7d00bc31a73fd02712",
+    "dependencies": []
+  },
+  "tool_archive_policy": {
+    "artifact_hash_algorithm": "sha256",
+    "backup_archive_policy": "permanent-release-archive",
+    "journal_archive_policy": "append-only-per-operation",
+    "mysqldump_required_options": [
+      "--single-transaction",
+      "--routines",
+      "--events",
+      "--triggers",
+      "--hex-blob"
+    ],
+    "receipt_archive_policy": "permanent-release-archive",
+    "restore_required_mode": "new-absent-candidate-only"
+  }
+}

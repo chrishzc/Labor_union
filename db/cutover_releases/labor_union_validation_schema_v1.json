@@ -8,13 +8,13 @@
   },
   "schema_parts": {
     "selection": "schema_assembly_active_bootstrap",
-    "expected_count": 215,
-    "ordered_digest_sha256": "cccad5fd02979e5be3a32238bae1499a3d78db5deb58dcb4e8ef61a7fa3a1600",
-    "terminal_artifact": "1092_optional_reason_checks.sql"
+    "expected_count": 216,
+    "ordered_digest_sha256": "b0d3a405c1d4bdde55cdc58364cc5e1b26b812c9226f0e48c6bb29385e04aaf1",
+    "terminal_artifact": "1093_assignment_plan_receipt_versions.sql"
   },
   "schema_assembly": {
     "path": "db/schema_assembly/labor_union_fresh_schema_v1.json",
-    "sha256": "eb2b2e8a1558acc3acd5e21f822d72853dfdadd7c04f929fee09b6b57d176a0d"
+    "sha256": "4c9800242c03e73940316afc1afb317068b9a1af62846d746fe67e33fb7b33bd"
   },
   "full_release": {
     "path": "scratch/validation-schema/labor_union_validation_schema.sql",

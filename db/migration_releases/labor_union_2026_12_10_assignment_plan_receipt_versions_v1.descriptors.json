@@ -1,0 +1,68 @@
+{
+  "contract": "migration-owned-object-descriptors/v1",
+  "release_id": "labor-union-assignment-plan-receipt-versions-2026-12-10-v1",
+  "descriptors": {
+    "1093_assignment_plan_receipt_versions.sql": {
+      "tables": {},
+      "parent_columns": {
+        "assignment_plan_apply_receipts": {
+          "expected_order_version": {
+            "column_type": "bigint unsigned",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "resulting_order_version": {
+            "column_type": "bigint unsigned",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "expected_scheduling_version": {
+            "column_type": "bigint unsigned",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "resulting_scheduling_version": {
+            "column_type": "bigint unsigned",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "expected_client_finance_version": {
+            "column_type": "bigint unsigned",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "resulting_client_finance_version": {
+            "column_type": "bigint unsigned",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "expected_payroll_version": {
+            "column_type": "bigint unsigned",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "resulting_payroll_version": {
+            "column_type": "bigint unsigned",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          }
+        }
+      },
+      "indexes": {},
+      "foreign_keys": {},
+      "checks": {
+        "assignment_plan_apply_receipts.chk_assignment_plan_receipt_versions": "and(atom(resulting_order_version=expected_order_version+1),atom(resulting_scheduling_version=expected_scheduling_version+1),or(atom(resulting_client_finance_version=expected_client_finance_version),atom(resulting_client_finance_version=expected_client_finance_version+1)),or(atom(resulting_payroll_version=expected_payroll_version),atom(resulting_payroll_version=expected_payroll_version+1)))"
+      },
+      "triggers": [],
+      "views": {}
+    }
+  }
+}
