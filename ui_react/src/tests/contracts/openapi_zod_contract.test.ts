@@ -198,4 +198,3 @@ it('rejects an injected unknown field in the actual-start production decoder', (
   expect(consumerIssues(binding, { label: 'injected field', value: mutated }).join('\n'))
     .toContain('__undeclared_contract_field');
 });
-

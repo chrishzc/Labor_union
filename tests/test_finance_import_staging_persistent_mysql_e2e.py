@@ -138,7 +138,10 @@ def test_workbook_api_preview_reaches_react_without_formal_posting(tmp_path) -> 
     pd.DataFrame([
         ["合成銀行流水驗證"],
         ["序號", "交易日期", "交易時間", "帳務日期", "摘要", "支出金額", "存入金額", "帳戶餘額", "備註"],
-        [token, "2026/08/10", "09:08:07", "2026/08/10", "轉帳", amount, "", amount + 9000, f"NO-MATCH-{token}"],
+        # Unidentified Taishin outgoing transfers are intentionally excluded.
+        # Use a recognized, unmatched subsidy receipt to exercise the real preview.
+        [token, "2026/08/10", "09:08:07", "2026/08/10", "政府補助", "", amount, amount + 9000,
+         f"新竹市政府補助入款 {token}"],
     ]).to_excel(workbook, sheet_name="交易明細", index=False, header=False)
     workbook_bytes = workbook.read_bytes()
     workbook_digest = hashlib.sha256(workbook_bytes).hexdigest()
