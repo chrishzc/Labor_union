@@ -1,6 +1,6 @@
 # 核心訂單寫入的真實回放與 4xx 契約（Phase 3 + 4）
 
-本提交只建立工單。實作前，確認 #532 與 #533 均已進 main，將本分支對齊該最新基線並記錄 SHA。不得放寬任何 `z.strictObject`、用手寫 mock JSON 代替後端回應、跳過或停用測試。沿用 `.github/workflows/frontend-full-and-contract.yml` 同回合 FastAPI／Disposable MySQL 產出與 Vitest 回放機制，不接觸正式資料。
+本檔保存工單與驗收條件。實作基線已包含 #532 與 #533，固定版本見下方。不得放寬任何 `z.strictObject`、用手寫 mock JSON 代替後端回應、跳過或停用測試。沿用 `.github/workflows/frontend-full-and-contract.yml` 同回合 FastAPI／Disposable MySQL 產出與 Vitest 回放機制，不接觸正式資料。
 
 ## Phase 3：四條真實寫入流程
 

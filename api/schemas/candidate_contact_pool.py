@@ -3,7 +3,7 @@ Description: 定義候選聯繫池 API 的 closed request 與 response schemas�
 """
 
 from datetime import date, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -229,14 +229,8 @@ class AddCandidatesResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     pool_id: int = Field(gt=0)
-    candidate_ids: list[int] = Field(min_length=1, max_length=50)
+    candidate_ids: list[Annotated[int, Field(gt=0)]] = Field(min_length=1, max_length=50)
     status: Literal["recorded"]
-
-    @model_validator(mode="after")
-    def validate_candidate_ids(self) -> "AddCandidatesResult":
-        if any(item <= 0 for item in self.candidate_ids):
-            raise ValueError("candidate_ids must contain only positive integers")
-        return self
 
 
 class SendCandidateInformationResult(BaseModel):
@@ -261,7 +255,7 @@ class CandidateWillingnessResult(BaseModel):
 
 
 class ManualCandidateInformationPreview(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
     case_no: str = Field(min_length=1, max_length=50)
     pool_id: int = Field(gt=0)

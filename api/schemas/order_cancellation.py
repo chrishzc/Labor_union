@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from api.schemas.base import ExactNtd
@@ -166,18 +166,18 @@ class OrderCancellationPreviewView(BaseModel):
 class OrderCancellationReceiptView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    case_no: str
+    case_no: str = Field(min_length=1)
     order_version: int = Field(ge=0)
     scheduling_version: int | None = Field(ge=0)
     scheduling_generation: int | None = Field(ge=0)
     client_finance_version: int | None = Field(ge=0)
     payroll_version: int | None = Field(ge=0)
-    lifecycle_status: OrderLifecycleStatus
+    lifecycle_status: Literal[OrderLifecycleStatus.CANCELLED, OrderLifecycleStatus.ESTABLISHED_UNSERVED]
     actual_end_date: date | None
     official_service_day_count: int = Field(ge=0)
     official_service_hours: float = Field(ge=0, multiple_of=0.5)
-    cancelled_assignment_ids: list[int]
-    created_assignment_keys: list[str]
+    cancelled_assignment_ids: list[Annotated[int, Field(gt=0)]]
+    created_assignment_keys: list[Annotated[str, Field(min_length=1)]]
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 

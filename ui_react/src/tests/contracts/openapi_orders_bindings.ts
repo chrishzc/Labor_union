@@ -88,8 +88,16 @@ import {
   optionsSchema as ServiceStartStaffOptionsSchema,
 } from '../../api/scheduling/service_start_client';
 
+import { OrderCancellationReceiptSchema } from '../../api/orders/order_cancellation_client';
+import {
+  AddCandidatesResultSchema,
+  CandidateWillingnessResultSchema,
+  ManualInformationPreviewSchema,
+  ManualInformationReceiptSchema,
+} from '../../api/scheduling/candidate_contact_pool_client';
+
 function response(
-  method: 'get' | 'post',
+  method: 'get' | 'post' | 'put',
   path: string,
   schemaName: string,
   schema: ZodType,
@@ -311,4 +319,14 @@ export const orderContractBindings = [
     'StaffAssignmentOptionsSchema', StaffAssignmentOptionsSchema),
   response('get', '/api/v1/scheduling/service-start/staff-options',
     'ServiceStartStaffOptionsSchema', ServiceStartStaffOptionsSchema),
+  response('post', '/api/v1/orders/{case_no}/cancellation/apply',
+    'OrderCancellationReceiptSchema', OrderCancellationReceiptSchema),
+  response('post', '/api/v1/orders/{case_no}/candidate-contact-pool/candidates',
+    'AddCandidatesResultSchema', AddCandidatesResultSchema),
+  response('put', '/api/v1/orders/{case_no}/candidate-contact-pool/candidates/{candidate_id}/willingness',
+    'CandidateWillingnessResultSchema', CandidateWillingnessResultSchema),
+  response('post', '/api/v1/orders/{case_no}/candidate-contact-pool/candidates/{candidate_id}/information/manual-confirmation/preview',
+    'ManualInformationPreviewSchema', ManualInformationPreviewSchema),
+  response('post', '/api/v1/orders/{case_no}/candidate-contact-pool/candidates/{candidate_id}/information/manual-confirmation',
+    'ManualInformationReceiptSchema', ManualInformationReceiptSchema),
 ] as const;
