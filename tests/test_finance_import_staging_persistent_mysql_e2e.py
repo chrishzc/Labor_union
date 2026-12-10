@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
 import os
+from decimal import Decimal
 from uuid import uuid4
 
 import pytest
-
 
 DATABASE = os.getenv("LABOR_UNION_TEST_MYSQL_DATABASE")
 pytestmark = pytest.mark.skipif(
@@ -62,8 +61,11 @@ def _normalized_row(token: str, source_row: int) -> dict[str, object]:
 
 
 def _assert_staged_result(first: dict[str, object], second: dict[str, object], fingerprint: str) -> None:
-    first_row = first["staged_rows"][0]
-    second_row = second["staged_rows"][0]
+    first_rows = first["staged_rows"]
+    second_rows = second["staged_rows"]
+    assert isinstance(first_rows, list) and isinstance(second_rows, list)
+    first_row, = first_rows
+    second_row, = second_rows
     assert first_row["result"] == "inserted"
     assert second_row["result"] == "skipped_existing"
     assert first_row["dedup_fingerprint"] == second_row["dedup_fingerprint"] == fingerprint
@@ -94,12 +96,12 @@ def _formal_output_counts(connection) -> tuple[int, int, int]:
 
 def test_workbook_api_preview_reaches_react_without_formal_posting(tmp_path) -> None:
     """One append-only run: real workbook/API/MySQL, then replay its output through React."""
-    from dataclasses import asdict
     import hashlib
     import json
-    from pathlib import Path
     import shutil
     import subprocess
+    from dataclasses import asdict
+    from pathlib import Path
 
     import pandas as pd
     from fastapi import FastAPI
@@ -108,7 +110,9 @@ def test_workbook_api_preview_reaches_react_without_formal_posting(tmp_path) -> 
     from api.dependencies.admin_auth import require_admin
     from api.dependencies.finance_import import build_finance_import_application
     from api.routes.finance_import import router
-    from infrastructure.mysql.finance_import_owning_domain_composite import MySqlFinanceImportOwningDomainComposite
+    from infrastructure.mysql.finance_import_owning_domain_composite import (
+        MySqlFinanceImportOwningDomainComposite,
+    )
     from infrastructure.mysql.mysql_adapter import get_connection
     from shared_kernel.identities import CorrelationId
     from subsystems.access.authentication_session import AdminPrincipal
@@ -126,7 +130,8 @@ def test_workbook_api_preview_reaches_react_without_formal_posting(tmp_path) -> 
         try:
             with connection.cursor() as cursor:
                 cursor.execute("SELECT DATABASE() AS name")
-                assert cursor.fetchone()["name"] == DATABASE
+                row = cursor.fetchone()
+                assert row is not None and row["name"] == DATABASE
             return _formal_output_counts(connection)
         finally:
             connection.close()

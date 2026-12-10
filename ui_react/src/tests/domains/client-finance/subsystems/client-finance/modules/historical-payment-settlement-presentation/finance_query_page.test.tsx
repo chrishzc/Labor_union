@@ -329,15 +329,6 @@ async function importWorkbook(file = IMPORT_FILE): Promise<void> {
   await expect(preview.mock.results[previousCalls].value).resolves.toMatchObject({ batch_identity: expect.any(String) });
 }
 
-function assertPreviewCounts(plan: Pick<FinanceImportBatchPreview, 'counts'>, reviewCount: number): void {
-  const summary = document.querySelector('.finance-scope-note');
-  expect(summary).toHaveTextContent(`可自動入帳 ${plan.counts.ready_dispatch}`);
-  expect(summary).toHaveTextContent(`已存在 ${plan.counts.existing}`);
-  expect(summary).toHaveTextContent(`需人工處理 ${reviewCount}`);
-  expect(summary).toHaveTextContent(`待業務配對 ${plan.counts.business_pending}`);
-  expect(summary).toHaveTextContent(`阻擋 ${plan.counts.blocked}`);
-}
-
 describe('Finance import preview and replay boundary', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -484,7 +475,7 @@ describe('Finance import preview and replay boundary', () => {
   // Supplied only by the append-only Python test; normal React CI does not claim MySQL coverage.
   it.skipIf(!process.env.FI_PREVIEW_EXCHANGE)('same-run MySQL Preview reaches the real client and rendered panel unchanged', async () => {
     const exchange = JSON.parse(readFileSync(process.env.FI_PREVIEW_EXCHANGE!, 'utf8')) as {
-      workbook_path: string; ingestion_response: { data: unknown };
+      workbook_path: string; ingestion_response: { data: { canonical_created_count: number; duplicate_occurrence_count: number } };
       preview_response: { data: FinanceImportBatchPreview };
       manifest_response: { data: { review_count: number } }; review_response: { data: { items: unknown[] } };
       expected: Pick<FinanceImportBatchPreview, 'batch_version' | 'preview_fingerprint' | 'counts' | 'blocking_codes'>;
@@ -500,12 +491,9 @@ describe('Finance import preview and replay boundary', () => {
       if (path === '/api/v1/staff/summaries?page_size=200') return importResponse({ items: [], next_cursor: null });
       if (path.endsWith('/workbooks/ingest')) return importResponse(exchange.ingestion_response.data);
       if (path.endsWith('/batches/preview')) return importResponse(exchange.preview_response.data);
-      if (path.includes('/manifest')) return importResponse(exchange.manifest_response.data);
-      if (path.includes('/review-rows')) return importResponse(exchange.review_response.data);
       throw new Error(`Unexpected request in Preview-only proof: ${path}`);
     }));
-    vi.spyOn(financeImportMutationClient, 'apply').mockResolvedValue({ job_id: 'preview-proof', status_url: '/api/v1/jobs/preview-proof', replayed: false });
-    vi.spyOn(financeImportMutationClient, 'queryBatchOutcome').mockResolvedValue({ job_id: 'preview-proof', status: 'cancelled', attempt_count: 0, max_attempts: 1, result_reference: null, receipt: null });
+    const applySpy = vi.spyOn(financeImportMutationClient, 'apply');
     const previewSpy = vi.spyOn(financeImportMutationClient, 'preview');
     window.history.replaceState(null, '', '#finance?tab=finance-import');
     render(<FinancePage />);
@@ -514,18 +502,20 @@ describe('Finance import preview and replay boundary', () => {
     const decoded = await previewSpy.mock.results[0].value;
     expect(decoded).toEqual(exchange.preview_response.data);
     expect(decoded).toMatchObject(exchange.expected);
-    // The worklist excludes unmatched bank facts; the untouched Preview still
-    // describes every staged row. Read the displayed count from the real query.
+    // The API manifest and review endpoint agree independently of presentation.
     expect(exchange.review_response.data.items).toHaveLength(exchange.manifest_response.data.review_count);
-    assertPreviewCounts(exchange.expected, exchange.manifest_response.data.review_count);
+    expect(decoded.counts.ready_dispatch).toBe(0);
+    const ingestion = exchange.ingestion_response.data;
+    const summary = await screen.findByText(/本次自動核銷 0 筆/);
+    expect(summary).toHaveTextContent(`新增流水 ${ingestion.canonical_created_count} 筆`);
+    expect(summary).toHaveTextContent(`重複來源列 ${ingestion.duplicate_occurrence_count} 筆`);
     if (!exchange.preview_response.data.apply_allowed) {
-      expect(screen.getByText(new RegExp(financeImportBlockerMessage(exchange.expected.blocking_codes)))).toBeInTheDocument();
+      expect(await screen.findByText(/自動核銷受阻/)).toHaveTextContent(financeImportBlockerMessage(exchange.expected.blocking_codes));
     }
-    const importRequests = requests.filter((path) => path.startsWith('/api/v1/finance-import/'));
-    expect(requests.filter((path) => !path.startsWith('/api/v1/finance-import/'))).toEqual(['/api/v1/staff/summaries?page_size=200']);
-    expect(importRequests.slice(0, 2)).toEqual(['/api/v1/finance-import/workbooks/ingest', '/api/v1/finance-import/batches/preview']);
-    const batchPath = `/api/v1/finance-import/batches/${encodeURIComponent(exchange.preview_response.data.batch_identity)}`;
-    expect(importRequests.slice(2, 4)).toEqual([`${batchPath}/manifest`, `${batchPath}/review-rows?limit=50`]);
+    expect(requests.filter((path) => path.startsWith('/api/v1/finance-import/'))).toEqual([
+      '/api/v1/finance-import/workbooks/ingest', '/api/v1/finance-import/batches/preview',
+    ]);
+    expect(applySpy).not.toHaveBeenCalled();
     expect(screen.queryByText(/匯入完成：核銷/)).not.toBeInTheDocument();
   });
 });
