@@ -19,6 +19,7 @@ import {
 } from '../api/orders/order_terms_mutation_client';
 import { schedulePrecisionClient, type SchedulePrecisionRequest } from '../api/scheduling/schedule_precision_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
+import { OrderMutationError } from '../api/orders/order_mutation_errors';
 import type { OrderTerms } from '../api/orders/order_query_schemas';
 
 interface OrderTermsMutationPanelProps {
@@ -210,6 +211,17 @@ function conflictMessage(error: unknown): string | null {
     return '版本已變更：正式資料已更新，請重新檢查條款變更後再套用。';
   }
   return null;
+}
+
+function definiteTermsRejectionMessage(error: unknown): string | null {
+  const known = conflictMessage(error);
+  if (known !== null) return known;
+  if (!(error instanceof OrderMutationError) || ![400, 401, 403, 404, 409, 422].includes(error.status)) return null;
+  const code = /^[a-z][a-z0-9_]{0,95}$/.test(error.code) ? `（原因代碼：${error.code}）` : '';
+  const message = error.isBackendGap || error.message === 'Orders Terms request was rejected.'
+    ? '服務條件未通過檢查，請核對填寫內容及目前案件狀態。'
+    : error.message;
+  return `${message}${code}`;
 }
 
 export const OrderTermsMutationPanel: FC<OrderTermsMutationPanelProps> = (props) => {
@@ -557,7 +569,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
     } catch (caught) {
       if (!isCurrentPreview() || controller.signal.aborted) return;
       setPreview(null);
-      setError(conflictMessage(caught) ?? errorMessage(caught, '無法檢查訂單條款變更影響。'));
+      setError(definiteTermsRejectionMessage(caught) ?? errorMessage(caught, '無法檢查訂單條款變更影響。'));
     } finally {
       if (isCurrentPreview()) {
         previewAbort.current = null;
@@ -608,7 +620,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
       await observeReceipt(nextReceipt);
     } catch (caught) {
       if (!mounted.current || activeCase.current !== caseNo) return;
-      const conflict = conflictMessage(caught) ?? (caught instanceof ApiHttpError && [400, 401, 403, 404, 409, 422].includes(caught.status)
+      const conflict = definiteTermsRejectionMessage(caught) ?? (caught instanceof ApiHttpError && [400, 401, 403, 404, 409, 422].includes(caught.status)
         ? '本次條款未通過檢查，請核對目前資料、帳務限制及登入權限後重新檢查。' : null);
       if (conflict) {
         pendingCommand.current = null; setOutcomeUnknown(false);

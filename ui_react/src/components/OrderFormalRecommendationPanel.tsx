@@ -577,6 +577,12 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
         || existing.contact.customer_decision === 'accepted'))) {
       throw new Error('目前案件或正式方案已鎖定，不可重新建立媒合方案。');
     }
+    if (detail.start_date && detail.end_date
+      && (candidate.service_start_date < detail.start_date || candidate.service_end_date > detail.end_date)) {
+      throw new Error(
+        `月嫂同意承接的日期 ${candidate.service_start_date} ～ ${candidate.service_end_date} 超出案件目前的約定服務期間 ${detail.start_date} ～ ${detail.end_date}。請返回尋找人選，按新的日期重新詢問；系統不會沿用舊日期或自動改動同意紀錄。`,
+      );
+    }
     const segments = [{
       staff_id: candidate.staff_id,
       start_date: candidate.service_start_date,
