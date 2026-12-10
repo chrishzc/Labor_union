@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import traceback
 from typing import Any
 from uuid import uuid4
 
@@ -354,17 +355,26 @@ def _assignment(exchange: _Exchange, connection, open_connection, monkeypatch: p
     assert exchange.record("assignment_queued_readback", path) == query
     connection.rollback()
 
+    handler_tracebacks: list[str] = []
+
+    def run_assignment(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        try:
+            return assignment_plan_apply_handler(payload)
+        except Exception:
+            handler_tracebacks.append(traceback.format_exc())
+            raise
+
     with monkeypatch.context() as worker_environment, open_connection() as worker_connection:
         worker_environment.setattr(mysql_adapter, "get_connection", open_connection)
         jobs = BackgroundJobRepository(worker_connection)
         worker = DurableJobWorker(
-            jobs, worker_connection, {"assignment_plan_apply": assignment_plan_apply_handler},
+            jobs, worker_connection, {"assignment_plan_apply": run_assignment},
             "orders-exchange-assignment-worker",
         )
         assert worker.recover_and_run_once()
         completed = jobs.get_job(job_id)
         assert completed is not None
-        assert completed.status == "succeeded", completed.error_payload
+        assert completed.status == "succeeded", (completed.error_payload, "\n".join(handler_tracebacks))
         assert completed.result_reference == f"assignment_plan:{_ASSIGNMENT_CASE}"
 
     readback = exchange.client.get(path)
