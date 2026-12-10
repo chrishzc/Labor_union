@@ -169,7 +169,8 @@ export const OrderOfficialDateCorrectionPanel: FC<Props> = ({ caseNo, revision, 
       setMonth(fresh.assignments[0]?.service_dates[0]?.slice(0, 7) ?? '');
       setLocalView('dates');
       onOpenDates?.();
-      setMessage('排班日期已更正；重新查詢週報即可看到新週的服務工時。');
+      const reminder = receipt.accounting_freeze_reminder?.trim() || operation.preview.accounting_freeze_reminder?.trim();
+      setMessage(['排班日期已更正；重新查詢週報即可看到新週的服務工時。', reminder].filter(Boolean).join(' '));
       observedSave.current = { caseNo, revision };
       onObserved?.();
     } catch (error) {
