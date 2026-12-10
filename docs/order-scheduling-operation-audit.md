@@ -27,3 +27,9 @@
 | 一般案件 → 確認取消 | `OrderCancellationPanel.tsx:229–304,535–546` 使用原指紋及各版本、未明先讀原收據、已收到收據只讀，不見同指令生成新 key。現有契約只驗 apply 收據結構；凍結、部分款、同鍵及 reopening 隔離情境須分開驗。 |
 
 範圍排除：前 UI 仍有 `StorageManagementPage` 源碼，但 `d02557d9` 已正式退役頁面、導航及荷載，舊 hash 回到待辦看板。其 409 大小寫問題不列待修；備份頁是另一入口。
+
+## 追加驗收：取消預覽與正式指派提醒
+
+取消預覽的四個候選漂移分開記：`covered_holiday_salary`、`double_pay_hours` 的 0.5 倍數、`service_hours_overrides`、`tiered.daily_subsidy_hours`。若正式狀態機不允許單一正常案例同時帶齊四個值，拆成各自合法的 API 回應案例；若某一值從所有合法入口均不可達，記證據並排除，不改資料庫偽造案例。確認合法序列化後，用具名 Pydantic 模型取代對應寬鬆欄位但保持 wire 語意，加入預覽契約、維持既有套用契約，測真回應進生產 strict decoder；不能只靠自動樣本證明業務可達。
+
+`OrderAssignmentPlanPanel` 掛載的 `MatchingScheduleAndAssignmentActions` 在固定版本也只顯示排班結果文字，未提交指派。先追真正使用 mutation client 的操作入口；沒有可達入口就不向唯讀面板補假提醒。正式日期更正則已證實有可達寫入入口，驗預覽／完成顯示非空提醒與帳務不變。
