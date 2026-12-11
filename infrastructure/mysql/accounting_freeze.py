@@ -97,6 +97,7 @@ def is_subsidy_plan_accounting_frozen(cursor: DictCursor, case_no: str, *, lock:
             cursor, case_no,
             "SELECT 1 FROM order_terms_apply_receipts "
             "WHERE case_no=%s AND JSON_EXTRACT(result_snapshot,'$.accounting_freeze_reminder') IS NOT NULL "
+            "AND NOT JSON_CONTAINS_PATH(result_snapshot,'one','$.split_shortening_coverage_target') "
             "LIMIT 1",
             lock=lock,
         )

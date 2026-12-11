@@ -5,7 +5,7 @@ import { FinanceCaseList } from '../../../../../../../components/FinanceCaseList
 
 function result(caseNos: string[], total: number, next: string | null, failures = 0): FinanceCaseListPage {
   return {
-    total_count: total, next_cursor: next, unknown_timeline_count: 0, unresolved_accounting_count: failures,
+    total_count: total, next_cursor: next, unknown_timeline_count: 0, unresolved_accounting_count: failures, unresolved_accounting_case_nos: [],
     items: caseNos.map(case_no => ({
       order: {
         case_no, client_name: '同名客戶', order_status: '成立後未服務', staff_name: null,

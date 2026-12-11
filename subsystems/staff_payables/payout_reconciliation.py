@@ -188,6 +188,14 @@ class StaffPayoutReconciliationError(Exception):
         self.error = error
 
 
+class StaffSubsidySplitAmountConflict(ValueError):
+    """Keep the public code while carrying a specific verified blocker."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__("staff_subsidy_split_amount_conflict")
+        self.reason = reason
+
+
 class StaffPayoutReconciliationWorkflow:
     def __init__(self, repository: StaffPayoutReconciliationRepository, unit_of_work_factory: Callable[[], UnitOfWork]) -> None:
         self._repository = repository
@@ -199,7 +207,9 @@ class StaffPayoutReconciliationWorkflow:
         try:
             facts = self._repository.load(selection, for_update=for_update)
         except ValueError as error:
-            raise _domain_error(correlation_id, str(error)) from error
+            raise _domain_error(correlation_id, str(error), reason=(
+                error.reason if isinstance(error, StaffSubsidySplitAmountConflict) else None
+            )) from error
         return _build_typed_preview(selection, facts, correlation_id)
 
     def apply(self, request: StaffPayoutApplyRequest) -> StaffPayoutReceipt:
@@ -443,16 +453,24 @@ def _reopen_fact_payload(reopen_fact):
     return {"identity": reopen_fact.identity, "event_type": reopen_fact.event_type.value, "staff_id": reopen_fact.staff_id, "amount_ntd": reopen_fact.amount.amount, "source_payout_event_identity": reopen_fact.source_payout_event_identity, "succeeded": reopen_fact.succeeded, "blocking_anomalies": reopen_fact.blocking_anomalies}
 
 
-def _domain_error(correlation_id, code):
+def _domain_error(correlation_id, code, *, reason: str | None = None):
     category = _domain_error_category(code)
-    blockers = (code,) if category is ErrorCategory.DOMAIN_BLOCKED else ()
-    message = _SUBSIDY_PAYOUT_BLOCKER_MESSAGES.get(code, "Staff payout facts do not permit a formal ledger event.")
+    blockers = (reason or code,) if category is ErrorCategory.DOMAIN_BLOCKED else ()
+    message = _SUBSIDY_PAYOUT_BLOCKER_MESSAGES.get(
+        reason or code, "Staff payout facts do not permit a formal ledger event.",
+    )
     return StaffPayoutReconciliationError(
         TypedError(category, code, message, correlation_id, domain_blockers=blockers)
     )
 
 
 _SUBSIDY_PAYOUT_BLOCKER_MESSAGES = {
+    "staff_subsidy_split_total_mismatch": "本案月嫂總應付與所選義務的金額不一致，請核對正式應付。",
+    "staff_subsidy_split_subsidy_out_of_range": "正式補助與本次銀行的可核銷範圍不符；免自備案件請核對台新補助款。",
+    "staff_subsidy_split_scheme_evidence_conflict": "既有補助方案與收付款證據互相衝突，請核對本案方案。",
+    "staff_subsidy_split_customer_self_pay_exceeded": "客戶實收超過方案一的自備款，請核對已收款與一般退款。",
+    "staff_subsidy_split_prior_allocation_mismatch": "原已核銷金額不符合自備款或補助款分期，請核對原出款。",
+
     "staff_payout_subsidy_scheme_conflict": "案件已確認其他補助方案，不能在核銷時改選。",
     "staff_payout_subsidy_scheme_selection_invalid": "請選擇一筆永豐出款與一筆月嫂應付，且只能同時確認一種補助方案。",
     "staff_payout_subsidy_scheme_bank_source_unconfirmed": "只有永豐出款才能在月嫂核銷時同時確認補助方案。",

@@ -9,6 +9,7 @@ import { subsidyReportExportClient } from '../api/reports/subsidy_report_export_
 import { weeklyOperationsReportExportClient } from '../api/reports/weekly_operations_report_export_client';
 import { weeklyOperationsReportQueryClient } from '../api/reports/weekly_operations_report_query_client';
 import { weeklyReportMetricsClient } from '../api/reports/weekly_report_metrics_client';
+import { UnsavedChangesProvider } from '../components/UnsavedChanges';
 import { ReportsPage } from '../pages/ReportsPage';
 import { FinanceGovernmentSubsidyList } from '../components/FinanceGovernmentSubsidyList';
 import { SUBSIDY_REPORT_RESPONSE } from './fixtures/reports/subsidy_report_query_contract_fixtures';
@@ -232,6 +233,109 @@ describe('ReportsPage query-only presentation', () => {
     expect(screen.queryByLabelText('報表範圍')).not.toBeInTheDocument();
     expect(screen.getByRole('link', {name:'前往政府補助清單 →'})).toBeInTheDocument();
     expect(screen.queryByText('下載核銷含印領清冊 (雙分頁)')).not.toBeInTheDocument();
+  });
+  it('reads back the saved week without losing an unsubmitted change to a different week', async () => {
+    const query = vi.mocked(weeklyOperationsReportQueryClient.query);
+    const readReport = query.getMockImplementation()!;
+    let stored = WEEKLY_OPERATIONS_REPORT.weekly_metrics;
+    query.mockImplementation(async (...args) => ({ ...await readReport(...args), weekly_metrics: stored }));
+    vi.mocked(weeklyReportMetricsClient.save).mockImplementation(async (week, values) => {
+      const saved = { ...stored.find(row => row.week_start_date === week)!, ...values };
+      stored = stored.map(row => row.week_start_date === week ? saved : row);
+      return saved;
+    });
+
+    render(<ReportsPage />);
+    const first = await screen.findByRole('group', { name: '2026-08-17～2026-08-23' });
+    const nextWeek = () => screen.getByRole('group', { name: '2026-08-24～2026-08-30' });
+    fireEvent.change(within(first).getByLabelText('推廣次數'), { target: { value: '15' } });
+    fireEvent.change(within(nextWeek()).getByLabelText('詢問人次'), { target: { value: '42' } });
+    fireEvent.click(within(first).getByRole('button', { name: '儲存此週' }));
+
+    expect(await screen.findByRole('cell', { name: '推廣次數：15' })).toBeInTheDocument();
+    expect(within(nextWeek()).getByLabelText('詢問人次')).toHaveValue(42);
+    expect(weeklyReportMetricsClient.save).toHaveBeenCalledTimes(1);
+    expect(stored[1].inquiry_count).toBe(0);
+    fireEvent.click(within(nextWeek()).getByRole('button', { name: '儲存此週' }));
+    await waitFor(() => expect(weeklyReportMetricsClient.save).toHaveBeenLastCalledWith('2026-08-24', { promotion_count: null, inquiry_count: 42 }));
+    expect(stored.map(row => [row.promotion_count, row.inquiry_count])).toEqual([[15, 8], [null, 42]]);
+  });
+
+  it('keeps the acknowledged week and other drafts visible if refreshing the report fails', async () => {
+    render(<ReportsPage />);
+    const first = await screen.findByRole('group', { name: '2026-08-17～2026-08-23' });
+    const next = screen.getByRole('group', { name: '2026-08-24～2026-08-30' });
+    fireEvent.change(within(first).getByLabelText('推廣次數'), { target: { value: '15' } });
+    fireEvent.change(within(next).getByLabelText('詢問人次'), { target: { value: '42' } });
+    vi.mocked(weeklyOperationsReportQueryClient.query).mockRejectedValueOnce(new Error('目前無法重讀週報'));
+    fireEvent.click(within(first).getByRole('button', { name: '儲存此週' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('目前無法重讀週報');
+    expect(within(first).getByLabelText('推廣次數')).toHaveValue(15);
+    expect(within(next).getByLabelText('詢問人次')).toHaveValue(42);
+    const nextSave = within(next).getByRole('button', { name: '儲存此週' });
+    expect(nextSave).toBeDisabled();
+    fireEvent.click(nextSave);
+    expect(weeklyReportMetricsClient.save).toHaveBeenCalledTimes(1);
+
+    const query = vi.mocked(weeklyOperationsReportQueryClient.query);
+    const read = query.getMockImplementation()!;
+    query.mockImplementationOnce(async (...args) => ({
+      ...await read(...args),
+      weekly_metrics: WEEKLY_OPERATIONS_REPORT.weekly_metrics.map((row, index) =>
+        index === 0 ? { ...row, promotion_count: 15 } : { ...row, promotion_count: 7 }),
+    }));
+    fireEvent.click(screen.getByRole('button', { name: '重試' }));
+    await waitFor(() => expect(nextSave).toBeEnabled());
+    expect(within(next).getByLabelText('推廣次數')).toHaveValue(7);
+    expect(within(next).getByLabelText('詢問人次')).toHaveValue(42);
+    fireEvent.click(nextSave);
+    await waitFor(() => expect(weeklyReportMetricsClient.save).toHaveBeenLastCalledWith('2026-08-24', { promotion_count: 7, inquiry_count: 42 }));
+  });
+  it('preserves a weekly draft across disjoint date ranges without saving or discarding', async () => {
+    const query = vi.mocked(weeklyOperationsReportQueryClient.query);
+    const existing = query.getMockImplementation()!;
+    const [weekA, weekB] = WEEKLY_OPERATIONS_REPORT.weekly_metrics;
+    query.mockImplementation(async (...args) => ({
+      ...await existing(...args),
+      weekly_metrics: [args[0] === weekB.week_start_date ? weekB : weekA],
+    }));
+    render(<UnsavedChangesProvider><ReportsPage /></UnsavedChangesProvider>);
+    const group = (week: typeof weekA) => ({ name: `${week.week_start_date}～${week.week_end_date}` });
+    const setRange = (week: typeof weekA) => {
+      fireEvent.change(screen.getByLabelText('起日'), { target: { value: week.week_start_date } });
+      const end = screen.getByLabelText('迄日');
+      fireEvent.change(end, { target: { value: week.week_end_date } });
+      fireEvent.blur(end);
+    };
+
+    setRange(weekA);
+    await waitFor(() => expect(query).toHaveBeenLastCalledWith(weekA.week_start_date, weekA.week_end_date, expect.anything()));
+    const first = await screen.findByRole('group', group(weekA));
+    fireEvent.change(within(first).getByLabelText('推廣次數'), { target: { value: '157' } });
+    setRange(weekB);
+    expect(screen.queryByRole('dialog', { name: '尚有未儲存的變更' })).not.toBeInTheDocument();
+    expect(await screen.findByRole('group', group(weekB))).toBeInTheDocument();
+    expect(screen.queryByRole('group', group(weekA))).not.toBeInTheDocument();
+    setRange(weekA);
+    const again = await screen.findByRole('group', group(weekA));
+    expect(within(again).getByLabelText('推廣次數')).toHaveValue(157);
+    expect(weeklyReportMetricsClient.save).not.toHaveBeenCalled();
+  });
+  it('asks before discarding a weekly metrics draft on manual reload', async () => {
+    render(<UnsavedChangesProvider><ReportsPage /></UnsavedChangesProvider>);
+    const input = (await screen.findAllByLabelText('推廣次數'))[0];
+    const queries = vi.mocked(weeklyOperationsReportQueryClient.query).mock.calls.length;
+    fireEvent.change(input, { target: { value: '15' } });
+    fireEvent.click(screen.getByRole('button', { name: '重新載入' }));
+    const dialog = await screen.findByRole('dialog', { name: '尚有未儲存的變更' });
+    expect(weeklyOperationsReportQueryClient.query).toHaveBeenCalledTimes(queries);
+    fireEvent.click(within(dialog).getByRole('button', { name: '繼續編輯' }));
+    expect(input).toHaveValue(15);
+    fireEvent.click(screen.getByRole('button', { name: '重新載入' }));
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: /捨棄/ }));
+    expect((await screen.findAllByLabelText('推廣次數'))[0]).toHaveValue(12);
+    expect(weeklyReportMetricsClient.save).not.toHaveBeenCalled();
   });
   it('same report filters retain ready data and case refresh preserves the selected year and quarter', async () => {
     const onCase=vi.fn();

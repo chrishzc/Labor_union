@@ -34,7 +34,8 @@ from domains.staff_payables.reconciliation import (
 from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from infrastructure.mysql.staff_payable_correction_sql import (
-    effective_staff_obligation_amount, selectable_staff_obligation, staff_obligation_funding_not_held,
+    effective_staff_obligation_amount, effective_staff_obligation_balance,
+    selectable_staff_obligation, staff_obligation_funding_not_held,
 )
 from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.identities import IdempotencyKey
@@ -48,6 +49,7 @@ from subsystems.staff_payables.payout_reconciliation import (
     StaffPayoutSelection,
     StaffSubsidyConfirmation,
     StaffSubsidySplit,
+    StaffSubsidySplitAmountConflict,
     StoredStaffPayoutReceipt,
 )
 
@@ -56,6 +58,7 @@ _PAYOUT_CLASSIFICATIONS = frozenset(
     {"staff_payout", "staff_salary", "staff_legacy_subsidy"}
 )
 _SINOPAC_PAYOUT_FORMATS = frozenset({"sinopac", "legacy"})
+_SUBSIDY_PAYOUT_FORMATS = _SINOPAC_PAYOUT_FORMATS | {"taishin"}
 _RETURN_CLASSIFICATIONS = frozenset({"staff_payout_return", "staff_salary_return", "non_business_review"})
 _RETURN_IDENTITY = re.compile(r"^return:row:(\d+):source:(\d+)$")
 _REVERSAL_IDENTITY = re.compile(
@@ -125,7 +128,7 @@ class MySqlStaffPayoutRepository:
                 cursor.execute('SELECT format_id FROM finance_import_rows WHERE id=%s',
                     (int(request.selection.bank_fact_identities[0]),))
                 bank = cursor.fetchone()
-            if bank and bank['format_id'] == 'sinopac':
+            if bank and bank['format_id'] in _SINOPAC_PAYOUT_FORMATS:
                 MySqlAccountingWorkspaceState(self._connection).append_subsidy_plan(
                     split.case_no, split.plan_version + 1, 'split', request.actor.actor_id,
                     request.idempotency_key.value)
@@ -572,7 +575,7 @@ class MySqlStaffPayoutRepository:
                         raise ValueError('staff_installment_funding_unconfirmed')
                     continue
                 formats = {source['format_id'] for source in bank_rows}
-                if len(formats) != 1 or not formats <= (_SINOPAC_PAYOUT_FORMATS | {'taishin'}):
+                if len(formats) != 1 or not formats <= _SUBSIDY_PAYOUT_FORMATS:
                     raise ValueError('staff_installment_funding_ambiguous')
                 funding = 'client' if formats <= _SINOPAC_PAYOUT_FORMATS else 'subsidy'
                 payable = next(item for item in obligations if item.obligation_identity == row['obligation_identity'])
@@ -674,15 +677,15 @@ class MySqlStaffPayoutRepository:
     def _prepare_subsidy_split(self, cursor, bank_rows, obligation_rows, obligations, lock, *, combined=False):
         from domains.payroll.installments import confirmed_subsidy_installments, PayrollInstallment
         from domains.staff_payables.reconciliation import project_staff_payable
-        from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace, MySqlAccountingWorkspaceState
+        from infrastructure.mysql.accounting_workspace_repository import (
+            build_accounting_workspace, MySqlAccountingWorkspaceState, proven_split_customer_self_pay_ntd,
+        )
         from infrastructure.mysql.payroll_installments import query_subsidy_completion_date
         from subsystems.staff_payables.payout_reconciliation import StaffSubsidySplit
         if len(obligation_rows) != 1 or len(bank_rows) != 1:
             raise ValueError('staff_subsidy_split_selection_invalid')
-        if bank_rows[0]['format_id'] not in {'sinopac', 'taishin'} and not (
-            bank_rows[0]['format_id'] in _SINOPAC_PAYOUT_FORMATS
-            and obligation_rows[0].get('requires_funding_split')
-        ):
+        if (bank_rows[0].get('format_id') not in _SUBSIDY_PAYOUT_FORMATS
+                or bank_rows[0].get('direction') != 'outgoing'):
             raise ValueError('staff_subsidy_split_bank_source_unconfirmed')
         root, payable = obligation_rows[0], obligations[0]
         case_no = root['case_no']
@@ -701,13 +704,20 @@ class MySqlStaffPayoutRepository:
         total, subsidy = case.staff_receivable_ntd, case.subsidy_ntd
         if subsidy is None:
             raise ValueError('staff_subsidy_split_amount_missing')
+        if total is None or total != payable.amount_due.amount:
+            raise StaffSubsidySplitAmountConflict('staff_subsidy_split_total_mismatch')
         valid_subsidy = 0 <= subsidy <= total if bank_rows[0]['format_id'] == 'taishin' else 0 <= subsidy < total
-        if total != payable.amount_due.amount or not valid_subsidy or case.scheme_conflict:
-            raise ValueError('staff_subsidy_split_amount_conflict')
+        if not valid_subsidy:
+            raise StaffSubsidySplitAmountConflict('staff_subsidy_split_subsidy_out_of_range')
+        if case.scheme_conflict:
+            raise StaffSubsidySplitAmountConflict('staff_subsidy_split_scheme_evidence_conflict')
         if bank_rows[0]['format_id'] in _SINOPAC_PAYOUT_FORMATS and (
             case.customer_paid_ntd is not None and case.customer_paid_ntd > total - subsidy
         ):
-            raise ValueError('staff_subsidy_split_amount_conflict')
+            corrected_cash = (proven_split_customer_self_pay_ntd(self._connection, case)
+                              if plan.selected_scheme == 'split' else None)
+            if corrected_cash is None or corrected_cash > total - subsidy:
+                raise StaffSubsidySplitAmountConflict('staff_subsidy_split_customer_self_pay_exceeded')
         _verify_no_customer_subsidy_refund(cursor, case_no)
         existing = query_staff_funding_portions(cursor, root['obligation_identity'], lock=lock,
             settled_total=project_staff_payable(payable).net_paid.amount, amount_total=total)
@@ -725,7 +735,7 @@ class MySqlStaffPayoutRepository:
             if unconfirmed or sum(paid.values()) != project_staff_payable(payable).net_paid.amount:
                 raise ValueError('staff_installment_funding_unconfirmed')
             if any(paid[p.funding_kind] > p.amount or paid[p.funding_kind] < 0 for p in installments):
-                raise ValueError('staff_subsidy_split_amount_conflict')
+                raise StaffSubsidySplitAmountConflict('staff_subsidy_split_prior_allocation_mismatch')
             remaining = {p.funding_kind: p.amount - paid[p.funding_kind] for p in installments}
         actual = next(item.actual_ntd for item in case.staff_items if item.identity == root['obligation_identity'])
         if actual != project_staff_payable(payable).net_paid.amount:
@@ -1875,8 +1885,7 @@ def _query_obligation_rows(cursor, staff_id):
         + effective_staff_obligation_amount() + " AS amount_due_ntd,"
         "obligations.due_date AS due_date,"
         "COALESCE(projection.net_paid_ntd,0) AS net_paid_ntd,"
-        "COALESCE(projection.balance_ntd,obligations.amount_due_ntd) "
-        "AS balance_ntd,"
+        + effective_staff_obligation_balance() + " AS balance_ntd,"
         "COALESCE(projection.status,'payable') AS payout_status "
         "FROM staff_obligations obligations "
         "LEFT JOIN staff_payable_projections projection "

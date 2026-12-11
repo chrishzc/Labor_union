@@ -313,7 +313,7 @@ class HistoricalServiceAccountingRepository(Protocol):
     ) -> tuple[
         HistoricalServiceAccountingFacts, PayrollTermsSourceFacts, int, dict[int, str],
         tuple[tuple[int, int], ...], tuple[tuple[str, int, int, int], ...],
-        tuple[tuple[int, StaffFundingPortion], ...], tuple[str, ...],
+        tuple[tuple[int, StaffFundingPortion], ...], tuple[str, ...], HistoricalFundingSchedule | None,
     ]: ...
 
     def persist_attribution(
@@ -390,7 +390,7 @@ class HistoricalServiceAccountingWorkflow:
         attribution = self._repository.load_attribution(
             intent.case_no, tuple(sorted(days)), for_update=lock, initial_completed_on=initial_completed_on,
         )
-        facts, source, current_days, people, payable_versions, manual_amounts, previous_funding, pending = attribution
+        facts, source, current_days, people, payable_versions, manual_amounts, previous_funding, pending, replacement_split = attribution
         if "historical_attribution_funding_review_required" in pending and intent.service_dates_by_staff is None:
             raise ValueError("historical_attribution_funding_review_required")
         schedule_facts = facts.formal_schedule
@@ -443,7 +443,7 @@ class HistoricalServiceAccountingWorkflow:
             }}
         initial_funding_rows: list[tuple[int, str, int, int, date | None]] = []
         initial_accounting_payload: dict[str, object] = {}
-        if not pending and not source.existing_obligations:
+        if not pending and (not source.existing_obligations or replacement_split is not None):
             completed_on = (max(item.service_dates[-1] for item in schedule.assignments)
                             if schedule is not None else facts.completed_on)
             if completed_on is None:
@@ -451,12 +451,16 @@ class HistoricalServiceAccountingWorkflow:
             comparison, initial_funding = self._repository.price_initial_historical_attribution(
                 comparison, completed_on, for_update=lock,
             )
+            if replacement_split is not None and (
+                not initial_funding.portions or initial_funding.pending_reason is not None
+            ):
+                pending = ("historical_attribution_funding_review_required",)
             initial_accounting_payload["initial_accounting"] = {
                 "completed_on": completed_on.isoformat(),
                 "due_date": initial_funding.due_date.isoformat() if initial_funding.due_date else None,
                 "pending_reason": initial_funding.pending_reason,
             }
-            if initial_funding.due_date is None or initial_funding.pending_reason == "historical_payroll_funding_conflict":
+            if pending or initial_funding.due_date is None or initial_funding.pending_reason == "historical_payroll_funding_conflict":
                 pending = ("historical_attribution_funding_review_required",)
             else:
                 source = replace(source, staff_payment_due_date=initial_funding.due_date)

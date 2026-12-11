@@ -8,6 +8,8 @@ from __future__ import annotations
 from datetime import date
 from dataclasses import asdict
 from typing import Literal
+import logging
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
@@ -38,6 +40,7 @@ from subsystems.reporting.staff_performance_export import export_staff_performan
 from api.schemas.staff_performance import StaffPerformanceReportView
 
 
+_logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/operations-reports", tags=["Operations Reports"])
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -371,10 +374,14 @@ def _performance_candidate(request, query, year, period, month, quarter, staff_i
     return query.query(year, period, month, quarter, staff_id)
 
 
-def _performance_error(exc):
+def _performance_error(request: Request, exc: Exception, *, exporting: bool = False):
+    correlation_id = getattr(request.state, "correlation_id", None) or uuid4().hex
     if isinstance(exc, ValueError) and str(exc) in {"staff_performance_period_invalid", "staff_performance_sort_invalid", "staff_performance_staff_not_found"}:
-        return typed_http_error(400, "validation", str(exc), "請確認統計期間及月嫂篩選。", "staff-performance")
-    return internal_query_error("staff_performance_query_failed", "月嫂表現分析載入失敗，請重新查詢。", "staff-performance")
+        return typed_http_error(400, "validation", str(exc), "請確認統計期間及月嫂篩選。", correlation_id)
+    operation = "export" if exporting else "query"
+    _logger.exception("Staff performance %s failed; correlation_id=%s", operation, correlation_id)
+    message = "月嫂表現分析匯出失敗，請重試。" if exporting else "月嫂表現分析載入失敗，請重新查詢。"
+    return internal_query_error(f"staff_performance_{operation}_failed", message, correlation_id)
 
 
 @router.get("/staff-performance", response_model=BaseResponse[StaffPerformanceReportView])
@@ -393,7 +400,7 @@ def query_staff_performance(
         report = _performance_candidate(request, query, year, period, month, quarter, staff_id)
         return BaseResponse(data=StaffPerformanceReportView.model_validate(asdict(report)))
     except Exception as exc:
-        raise _performance_error(exc) from exc
+        raise _performance_error(request, exc) from exc
 
 
 @router.get("/staff-performance/export")
@@ -413,7 +420,7 @@ def export_staff_performance_xlsx(
         report = _performance_candidate(request, query, year, period, month, quarter, staff_id)
         content = export_staff_performance(report, sort_by)
     except Exception as exc:
-        raise _performance_error(exc) from exc
+        raise _performance_error(request, exc, exporting=True) from exc
     return StreamingResponse(iter([content]), media_type=XLSX_MEDIA_TYPE, headers={
         "Content-Disposition": f'attachment; filename="staff-performance-{report.start_date}_{report.end_date}.xlsx"',
         "X-Staff-Performance-Version": report.schema_version,

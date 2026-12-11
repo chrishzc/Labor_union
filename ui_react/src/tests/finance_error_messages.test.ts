@@ -57,4 +57,19 @@ describe('finance and reconciliation Traditional Chinese error mappings (v2)', (
     expect(mapped.message).not.toContain('subsidy_scheme_selection_required');
     expect(mapped.message).not.toContain('方案二');
   });
+  it('shows the specific server-side split conflict while preserving the shared public code', () => {
+    const code = 'staff_subsidy_split_amount_conflict';
+    const mapped = mapStaffPayoutRemediationError(new ApiHttpError(422, code, 'generic transport fallback', false, {
+      detail: {error: {
+        code, category: 'domain_blocked', message: '客戶實收超過方案一的自備款，請核對已收款與一般退款。',
+        field_errors: [], domain_blockers: ['staff_subsidy_split_customer_self_pay_exceeded'],
+        retryable: false, correlation_id: 'split-preview', current_version: null,
+      }},
+    }));
+    expect(mapped.code).toBe(code);
+    expect(mapped.message).toContain('客戶實收超過');
+    expect(mapped.message).not.toContain('月嫂總應付');
+    expect(mapStaffPayoutRemediationError(new ApiHttpError(422, code, 'fallback')).message).toContain('月嫂總應付');
+  });
+
 });

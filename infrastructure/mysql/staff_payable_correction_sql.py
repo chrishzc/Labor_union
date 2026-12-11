@@ -17,6 +17,16 @@ def effective_staff_obligation_amount(alias="obligations"):
     )
 
 
+def effective_staff_obligation_balance(alias="obligations", projection="projection"):
+    """Remaining payable against the effective owner amount and net actual payouts."""
+    # SUM over handover deltas returns DECIMAL in MySQL. Keep the NTD
+    # wire value an integer for callers that compare it before serialization.
+    return (
+        f"CAST(GREATEST(0, {effective_staff_obligation_amount(alias)}"
+        f" - COALESCE({projection}.net_paid_ntd, 0)) AS SIGNED)"
+    )
+
+
 def selectable_staff_obligation(alias="obligations"):
     return f"{alias}.obligation_identity NOT LIKE 'staff-handover:%%'"
 

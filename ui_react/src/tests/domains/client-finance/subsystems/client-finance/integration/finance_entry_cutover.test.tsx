@@ -159,7 +159,7 @@ function installFetchStub(options: FetchStubOptions = {}): RequestRecord[] {
     if (path === SYSTEM_STATUS_ENDPOINT) return response(systemStatusResponse());
     if (path === CASE_LIST_ENDPOINT) return options.stageUnavailable ? response(typedUnavailableResponse(), 503) : response({
       success: true, message: 'ok', error: null, data: {
-        items: [], next_cursor: null, total_count: 0, unknown_timeline_count: 0, unresolved_accounting_count: 0,
+        items: [], next_cursor: null, total_count: 0, unknown_timeline_count: 0, unresolved_accounting_count: 0, unresolved_accounting_case_nos: [],
       },
     });
     if (path === ORDERS_SUMMARY_ENDPOINT) return response(ordersSummaryResponse(Boolean(options.emptyCases)));

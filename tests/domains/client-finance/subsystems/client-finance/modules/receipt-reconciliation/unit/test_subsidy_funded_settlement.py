@@ -17,6 +17,7 @@ from domains.client_finance.subsidy_funded_settlement import (
     InvalidatedCoverageSource,
     PayoutAllocation,
     ReceivableCoverageProof,
+    SettledGeneralRefund,
     plan_subsidy_coverage_reversal,
     plan_subsidy_funded_settlement,
 )
@@ -54,6 +55,50 @@ def test_subsidy_credit_is_the_proven_receivable_portion_not_cash_or_nominal_pri
     assert adjusted.targets[0].covered_ntd == 12_000
     assert adjusted.targets[0].remaining_ntd - adjusted.targets[0].covered_ntd == 3_000
     assert adjusted.source_key == credit.source_key
+
+
+def test_verified_general_refund_explains_only_the_non_receivable_subsidy_portion():
+    refund = SettledGeneralRefund("client:21", 2400)
+    target = replace(TARGET, covered_ntd=9600, remaining_ntd=9600)
+    facts = split_facts(
+        total_ntd=15600, cash=CustomerCash("A", ("client:20",), 6000, refund), targets=(target,),
+    )
+    plan = plan_subsidy_funded_settlement(facts)
+    assert plan.status == CoverageStatus.READY
+    credit, = plan.credits
+    assert credit.targets == (target,)
+    assert credit.settled_general_refund == refund
+    assert credit.targets[0].covered_ntd + refund.amount_ntd == facts.subsidy_ntd
+    assert not plan_subsidy_funded_settlement(replace(facts, applied=(credit,), targets=())).credits
+
+    for source in (None, replace(refund, amount_ntd=2399), replace(refund, ledger_entry_id="client:20")):
+        assert plan_subsidy_funded_settlement(replace(
+            facts, cash=replace(facts.cash, settled_general_refund=source),
+        )).status == CoverageStatus.PENDING
+    assert plan_subsidy_funded_settlement(replace(facts, targets=(TARGET,))).status == CoverageStatus.PENDING
+
+
+def test_coverage_receipt_proves_exact_ordinary_refund_and_preserves_prior_payload_version():
+    import json
+    from infrastructure.mysql.client_subsidy_coverage_receipt_repository import (
+        CoverageReceiptLineage, CoverageReceiptPayload, CoverageReceiptTarget, CoverageTargetProof,
+        _decode, _fingerprint, _key, _snapshot,
+    )
+
+    standard = CoverageReceiptLineage("A", (20,), "c" * 64, (CoverageTargetProof("receivable:30", 99),))
+    original = CoverageReceiptPayload("A", 10, 50, (CoverageReceiptTarget("receivable:30", 9600),), "test", "", lineage=standard)
+    for version, proof in ((2, standard), (3, replace(standard, general_refund_ledger_id=21, general_refund_ntd=2400))):
+        payload = replace(original, lineage=proof)
+        snapshot = _snapshot(payload)
+        data = json.loads(snapshot)
+        assert data["operation"] == f"subsidy_coverage_apply.v{version}"
+        assert ("general_refund_ntd" in data["lineage"]) is (version == 3)
+        stored = _decode({
+            "id": 999, "case_no": "A", "idempotency_key": _key("A", 10, False),
+            "resulting_account_version": 3, "result_snapshot": snapshot,
+            "command_fingerprint": _fingerprint(snapshot),
+        }, "A")
+        assert stored.payload == payload
 
 
 def test_subsidy_credit_waits_for_last_formal_source_in_either_order_and_does_not_recredit():
@@ -243,6 +288,8 @@ def test_obligation_projection_repricing_keeps_full_coverage_pending_without_ref
     ("customer_receipt", 101, (8,)),
     ("customer_receipt", 102, (10,)),
     ("customer_receipt", 999, ()),
+    ("general_refund", 103, (10,)),
+    ("general_refund", 101, ()),
 ])
 def test_original_subsidy_source_reversal_targets_active_case_receipts_across_pages(
     monkeypatch, kind, source, ids,
@@ -255,7 +302,9 @@ def test_original_subsidy_source_reversal_targets_active_case_receipts_across_pa
 
     def original(receipt_id, allocation, government, cash):
         proof = CoverageTargetProof("receivable:30", 20)
-        lineage = CoverageReceiptLineage("A", (cash,), "a" * 64, (proof,))
+        lineage = CoverageReceiptLineage(
+            "A", (cash,), "a" * 64, (proof,), 103 if receipt_id == 10 else None, 200 if receipt_id == 10 else None,
+        )
         payload = CoverageReceiptPayload(
             "A", allocation, government, (CoverageReceiptTarget(proof.obligation_identity, 1000),),
             "tester", "synthetic", lineage=lineage,

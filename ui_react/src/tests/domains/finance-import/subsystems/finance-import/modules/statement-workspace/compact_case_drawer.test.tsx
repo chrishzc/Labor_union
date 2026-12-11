@@ -128,6 +128,63 @@ it.each([
   expect(section?.querySelector('.finance-refund-summary-bar')).toHaveTextContent('補助退款待結：NT$ 11,000');
  }
 });
+async function omitRefundAccount() {
+ const registry = await clientRegistryClient.query(caseNo);
+ const values = registry.beclass?.values;
+ if (!values) throw new Error('Missing registration fixture');
+ vi.mocked(clientRegistryClient.query).mockResolvedValue({
+  ...registry,beclass:{...registry.beclass,values:{...values,refund_bank_code:null,refund_account_no:null}},
+ });
+}
+
+it.each([
+ {confirmation_only:true,blocker:'月嫂分期金額需要重新核對。',message:'月嫂分期金額需要重新核對。'},
+ {confirmation_only:true,manual_adjustment_reminder:'已凍結的月嫂帳務須人工調整。',message:'已凍結的月嫂帳務須人工調整。'},
+ {confirmation_only:true,message:'服務尚未結束，完工後才會建立正式補助分期；目前僅保留方案設定。'},
+ {confirmation_only:false,payables:[{identity:'staff-subsidy',recipient:'staff',amount_ntd:12000,due_date:null}],
+  message:'已符合建立正式補助分期條件，可於上方「02 補助退款方案」重新確認以補建分期。'},
+])('方案一沒有正式分期時唯讀查明原因：$message',async({message,...preview})=>{
+ await omitRefundAccount();
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),scheme:'split',subsidy_payments:[],
+  subsidy_plan:{...plan,version:1,events:[{version:1,scheme:'split',actor:'synthetic',created_at:'2026-10-01T00:00:00Z'}]}});
+ vi.mocked(financeAccountingClient.previewSubsidyPlan).mockResolvedValue({case_no:caseNo,scheme:'split',plan_version:1,
+  subsidy_ntd:12000,total_ntd:30000,payables:[],blocker:null,preview_fingerprint:'b'.repeat(64),...preview});
+ wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+ const staff=await screen.findByRole('region',{name:'補助款轉付月嫂'});
+ expect(await within(staff).findByText(text=>text.includes(message))).toBeVisible();
+ expect(staff).toHaveTextContent('尚無正式補助分期明細');
+ expect(within(staff).getByText('預估補助給付 NT$ 12,000')).toBeVisible();
+ const section=staff.closest('details');
+ expect(section).toHaveTextContent('請見上方「03 月嫂薪資」');
+ expect(section?.querySelector('table')).not.toBeInTheDocument();
+ expect(financeAccountingClient.previewSubsidyPlan).toHaveBeenCalledOnce();
+ expect(financeAccountingClient.previewSubsidyPlan).toHaveBeenCalledWith(caseNo,{scheme:'split',expected_version:1},expect.any(AbortSignal));
+ expect(financeAccountingClient.saveSubsidyPlan).not.toHaveBeenCalled();
+});
+
+it.each([false,true])('方案三補助金額唯讀且無空表（全額免自備 %s）',async(full_subsidy)=>{
+ await omitRefundAccount();
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),scheme:'direct',full_subsidy,
+  subsidy_plan:{...plan,version:1,events:[{version:1,scheme:'direct',actor:'synthetic',created_at:'2026-10-01T00:00:00Z'}]}});
+ wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+ const section=(await screen.findByText(full_subsidy?'政府直撥月嫂':'政府直退／工會不經手')).closest('details');
+ expect(section).toHaveTextContent('本案補助 NT$ 12,000');
+ expect(section).toHaveTextContent('本案補助由政府直接給付，不經工會退款核銷。');
+ expect(section).not.toHaveTextContent(/補助款退還客戶|政府補助款|政府款待入/);
+ expect(section?.querySelector('table')).not.toBeInTheDocument();
+ expect(financeAccountingClient.previewSubsidyPlan).not.toHaveBeenCalled();
+});
+
+it('方案二尚無正式退款時，顯示唯讀補助金額與待結說明，不顯示空表',async()=>{
+ await omitRefundAccount();
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),scheme:'advance',subsidy_payments:[],
+  subsidy_plan:{...plan,version:1,events:[{version:1,scheme:'advance',actor:'synthetic',created_at:'2026-10-01T00:00:00Z'}]}});
+ wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+ const section=(await screen.findByText('預估補助給付 NT$ 12,000')).closest('details');
+ expect(section).toHaveTextContent('補助退款待結：尚無正式退款');
+ expect(section?.querySelector('table')).not.toBeInTheDocument();
+});
+
 it.each(['2027-02-15',null])('方案未定的補助預估唯讀（日期 %s），候選資料不變成正式款項',async(date)=>{
  vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),scheme:'unknown',
   scheme_pending_reason:null,estimated_subsidy_payment_date:date,
@@ -2342,4 +2399,20 @@ it.skipIf(!subsidyCoverageContractPath)('隔離 MySQL 期別歧義由正式 API 
   expect(drawer.getAllByText('待收 NT$ 6,000')).toHaveLength(2);
   expect(drawer.queryByText(/補助抵充 NT\$/)).not.toBeInTheDocument();
  }finally{request.mockRestore();token.mockRestore();}
+});
+
+
+it.each([false, true])('retains all caregivers in the related-caregiver header with partial payroll %s', async (hasPayroll) => {
+  const base = facts();
+  vi.mocked(financeAccountingClient.query).mockResolvedValue({
+    ...base,
+    staff_items: hasPayroll ? [{...base.staff_items[0], party: '甲月嫂'}] : [],
+  });
+  vi.mocked(ordersQueryClient.getOrderDetail).mockResolvedValue({
+    case_no: caseNo, staff_name: '甲月嫂、乙月嫂', order_status: hasPayroll ? '訂單成立' : '洽談中',
+  } as never);
+  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+  const names = await screen.findByText('甲月嫂、乙月嫂');
+  expect(names).toHaveProperty('tagName', 'DD');
+  expect(names.previousElementSibling).toHaveTextContent('相關月嫂');
 });

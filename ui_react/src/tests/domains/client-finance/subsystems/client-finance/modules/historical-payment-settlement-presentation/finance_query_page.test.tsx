@@ -48,7 +48,7 @@ function caseListPage(caseNo: string, clientName: string, nextCursor: string | n
     next_cursor: nextCursor,
     total_count: totalCount,
     unknown_timeline_count: 0,
-    unresolved_accounting_count: 0,
+    unresolved_accounting_count: 0, unresolved_accounting_case_nos: [],
   };
 }
 

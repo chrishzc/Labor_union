@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { StaffPerformancePanel } from '../../../../../../../components/reports/StaffPerformancePanel';
 import { staffPerformanceClient, type StaffPerformanceReport } from '../../../../../../../api/reports/staff_performance_client';
+import { ApiDecodeError, ApiHttpError, ApiNetworkError } from '../../../../../../../api/shared/typed_errors';
 import { performanceFixture } from './staff_performance_fixture';
 
 beforeEach(() => {
@@ -29,6 +30,38 @@ describe('staff performance accepted UI', () => {
     await waitFor(() => expect(staffPerformanceClient.query).toHaveBeenLastCalledWith(expect.objectContaining({ staff_id: 2 }), expect.any(AbortSignal)));
     const table = await screen.findByRole('table', { name: '月嫂表現比較' });
     expect(within(table).getByRole('button', { name: '乙月嫂' })).toBeInTheDocument();
+  });
+
+  it('keeps cohort ranks for all staff but does not invent first place for filtered staff', async () => {
+    render(<StaffPerformancePanel />);
+    const all = await screen.findByRole('table', { name: '月嫂表現比較' });
+    const row = within(all).getByRole('button', { name: '乙月嫂' }).closest('tr')!;
+    expect(within(row).getAllByRole('cell')[0]).toHaveTextContent('2');
+    fireEvent.change(screen.getByRole('combobox', { name: '月嫂' }), { target: { value: '2' } });
+    const filtered = await screen.findByRole('table', { name: '月嫂表現比較' });
+    expect(screen.queryByRole('heading', { name: '月嫂表現排行' })).not.toBeInTheDocument();
+    expect(within(filtered).queryByRole('columnheader', { name: '排名' })).not.toBeInTheDocument();
+    fireEvent.click(within(filtered).getByRole('button', { name: '乙月嫂' }));
+    const detail = screen.getByRole('dialog', { name: 'U10 乙月嫂' });
+    expect(within(detail).queryByText(/第 \d+ 名/)).not.toBeInTheDocument();
+    expect(within(detail).getByRole('cell', { name: '8' })).toBeInTheDocument();
+  });
+
+  it('does not rank the only effective caregiver among all staff', async () => {
+    const report = performanceFixture();
+    const [primary, inactive] = report.rows;
+    const totals = { case_count: 1, service_hours: 16, total_amount_ntd: 5600 };
+    vi.mocked(staffPerformanceClient.query).mockResolvedValueOnce({
+      ...report, service_staff_count: 1, totals,
+      rows: [{ ...primary, totals }, { ...inactive, totals: { case_count: 0, service_hours: 0, total_amount_ntd: 0 } }],
+    });
+    render(<StaffPerformancePanel />);
+    const table = await screen.findByRole('table', { name: '月嫂表現比較' });
+    expect(screen.queryByRole('heading', { name: '月嫂表現排行' })).not.toBeInTheDocument();
+    expect(within(table).queryByRole('columnheader', { name: '排名' })).not.toBeInTheDocument();
+    expect(within(table).getByRole('cell', { name: 'NT$ 5,600' })).toBeInTheDocument();
+    fireEvent.click(within(table).getByRole('button', { name: primary.staff_name }));
+    expect(within(screen.getByRole('dialog')).queryByText(/第 \d+ 名/)).not.toBeInTheDocument();
   });
 
   it('switches periods, opens case details and exports the selected metric', async () => {
@@ -71,6 +104,38 @@ describe('staff performance accepted UI', () => {
     expect(await screen.findByRole('table', { name: '月嫂表現比較' })).toBeInTheDocument();
   });
 
+  it('shows a safe typed query and export failure with their correlation IDs', async () => {
+    const failure = (operation: 'query' | 'export') => new ApiHttpError(
+      500, `staff_performance_${operation}_failed`, 'do not display the raw message', false, undefined,
+      { category: 'internal', code: `staff_performance_${operation}_failed`,
+        message: operation === 'query' ? '月嫂表現分析載入失敗，請重新查詢。' : '月嫂表現分析匯出失敗，請重試。',
+        field_errors: [], domain_blockers: [], retryable: false, current_version: null, correlation_id: `report-${operation}-7` },
+    );
+    vi.mocked(staffPerformanceClient.query).mockRejectedValueOnce(failure('query'));
+    vi.mocked(staffPerformanceClient.download).mockRejectedValueOnce(failure('export'));
+    render(<StaffPerformancePanel />);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('staff_performance_query_failed');
+    expect(alert).toHaveTextContent('report-query-7');
+    expect(alert).not.toHaveTextContent('raw message');
+    fireEvent.click(within(alert).getByRole('button', { name: '重新查詢' }));
+    await screen.findByRole('table', { name: '月嫂表現比較' });
+    fireEvent.click(screen.getByRole('button', { name: '匯出 XLSX' }));
+    expect(await screen.findByText(/staff_performance_export_failed/)).toHaveTextContent('report-export-7');
+    expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [new ApiDecodeError('raw data'), '回應格式異常'],
+    [new ApiNetworkError('raw transport detail'), '連線失敗'],
+  ])('distinguishes non-HTTP failures without exposing private details (%s)', async (cause, label) => {
+    vi.mocked(staffPerformanceClient.query).mockRejectedValueOnce(cause);
+    render(<StaffPerformancePanel />);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(label);
+    expect(alert).not.toHaveTextContent('raw');
+  });
+
   it('keeps a continuing worker in the hours ranking and shows original versus recognized amounts', async () => {
     render(<StaffPerformancePanel />);
     const table = await screen.findByRole('table', { name: '月嫂表現比較' });
@@ -104,7 +169,8 @@ describe('staff performance accepted UI', () => {
     render(<StaffPerformancePanel initialStaffId={2} />);
     await screen.findByRole('table', { name: '月嫂表現比較' });
     fireEvent.click(screen.getByRole('button', { name: '本期認列金額', pressed: false }));
-    expect(screen.getByText('本期沒有可排名的資料。')).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '月嫂表現排行' })).not.toBeInTheDocument();
+    expect(screen.getByRole('img', { name: '本期認列金額趨勢' })).toBeInTheDocument();
     expect(screen.queryByText('本期沒有服務資料。')).not.toBeInTheDocument();
   });
 });
