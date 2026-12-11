@@ -369,6 +369,7 @@ jobs:
           tests/domains/global/subsystems/reporting/modules/weekly-operations-report/test_weekly_operations_report_totals.py
           tests/test_weekly_operations_report_api_versions.py
           tests/domains/global/subsystems/reporting/modules/staff-performance/test_staff_performance.py
+          tests/domains/global/subsystems/reporting/modules/staff-performance/test_staff_performance_aggregation.py
           tests/test_global_typed_error_boundary.py
       - name: Run session-authenticated API and export against MySQL
         id: weekly_mysql

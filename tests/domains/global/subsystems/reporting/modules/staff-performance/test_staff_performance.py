@@ -102,12 +102,13 @@ def test_current_period_excludes_future_and_compares_equal_elapsed_days():
     assert future.totals.case_count == 0 and future.trend == ()
 
 
-def test_missing_values_propagate_and_staff_selection_keeps_options():
+def test_missing_values_keep_confirmed_subtotals_and_staff_selection_keeps_options():
     facts = Facts()
     facts.days = tuple(replace(day, hours=None) if day.case_no == "B" else day for day in facts.days)
     facts.amounts["B"] = None
     report = query(facts).query(2026, "month", 10)
-    assert report.totals.service_hours is None and report.totals.total_amount_ntd is None
+    assert report.totals.service_hours == 22.5 and report.totals.total_amount_ntd == 0
+    assert report.totals.missing_hours_case_count == report.totals.missing_amount_case_count == 1
     selected = query(facts).query(2026, "month", 10, staff_id=2)
     assert len(selected.staff_options) == 3 and len(selected.rows) == 1
     assert selected.totals.total_amount_ntd == 0 and selected.totals.service_hours == 6
@@ -125,7 +126,7 @@ def test_xlsx_contains_same_totals_and_forces_text_cells():
     report = query(facts).query(2026, "month", 10)
     book = load_workbook(BytesIO(export_staff_performance(report)))
     assert book.sheetnames == ["期間摘要", "月嫂表現比較", "服務案件", "期間趨勢"]
-    assert tuple(cell.value for cell in book["期間摘要"][7]) == ("2026年10月", 2, 1, 32.5, 20000)
+    assert tuple(cell.value for cell in book["期間摘要"][7][:5]) == ("2026年10月", 2, 1, 32.5, 20000)
     assert book["月嫂表現比較"]["B7"].data_type == "s"
     assert book["月嫂表現比較"]["C7"].data_type == "s"
     assert book["服務案件"].max_row == 9
@@ -144,13 +145,13 @@ def test_authenticated_api_and_export_reject_mismatched_parameters():
         response = client.get("/api/v1/operations-reports/staff-performance?year=2026&period=month&month=10")
         assert response.status_code == 200
         data = response.json()["data"]
-        assert data["schema_version"] == "staff-performance.v2"
+        assert data["schema_version"] == response.headers["X-Staff-Performance-Version"] == "staff-performance.v3"
         assert data["totals"]["total_amount_ntd"] == 20000
         assert client.get("/api/v1/operations-reports/staff-performance?year=2026&period=year&month=10").status_code == 400
         assert client.get("/api/v1/operations-reports/staff-performance?year=2026&period=year&sort_by=invalid").status_code == 400
         assert client.get("/api/v1/operations-reports/staff-performance?year=2026&period=month&month=10&staff_id=999").status_code == 400
         export = client.get("/api/v1/operations-reports/staff-performance/export?year=2026&period=month&month=10&sort_by=case_count")
-        assert export.status_code == 200 and export.headers["X-Staff-Performance-Version"] == "staff-performance.v2"
+        assert export.status_code == 200 and export.headers["X-Staff-Performance-Version"] == "staff-performance.v3"
         assert load_workbook(BytesIO(export.content))["月嫂表現比較"].max_row == 9
     def deny_admin():
         raise HTTPException(status_code=401)
@@ -200,7 +201,7 @@ def test_assigned_case_total_does_not_require_payroll_policy(monkeypatch):
         response = client.get("/api/v1/operations-reports/staff-performance",
                               params={"year": 2026, "period": "month", "month": 10})
     assert response.status_code == 200
-    assert response.json()["data"]["totals"] == {
+    assert response.json()["data"]["totals"]["formal"] == {
         "case_count": 1, "service_hours": 16, "total_amount_ntd": 6900,
     }
 
@@ -243,6 +244,7 @@ def test_case_pricing_query_preserves_known_terms_after_bootstrap_failure(monkey
     "payroll_bootstrap_required", "payroll_case_policy_bootstrap_required", "case_pricing_bound_policy_missing",
     "case_pricing_override_missing", "case_pricing_rate_authority_invalid",
     "order_terms_start_date_required", "order_terms_service_days_required", "assignment_service_days_required",
+    "unlisted_case_pricing_issue", "lookup_error",
 ])
 def test_missing_pricing_source_preserves_valid_case_and_hours_in_api_and_excel(monkeypatch, caplog, source):
     from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
@@ -263,6 +265,8 @@ def test_missing_pricing_source_preserves_valid_case_and_hours_in_api_and_excel(
             policy.for_case("原住民")
         if source == "birth_source_ambiguous":
             _twins_from_source(None, ambiguous=True)
+        if source == "lookup_error":
+            raise LookupError(source)
         raise ValueError(source)
 
     monkeypatch.setattr(adapter.MySqlPricingConfigurationRepository, "reporting_case_total_amount", read_case_total)
@@ -281,7 +285,10 @@ def test_missing_pricing_source_preserves_valid_case_and_hours_in_api_and_excel(
         response = client.get(url, params=params)
         assert response.status_code == 200
         data = response.json()["data"]
-        assert data["totals"] == {"case_count": 2, "service_hours": 32.5, "total_amount_ntd": None}
+        totals = data["totals"]
+        assert (totals["case_count"], totals["service_hours"], totals["total_amount_ntd"]) == (2, 32.5, 20000)
+        assert totals["formal"] == {"case_count": 2, "service_hours": 32.5, "total_amount_ntd": 20000}
+        assert totals["missing_amount_case_count"] == 1
         cases = data["rows"][0]["cases"]
         assert {case["case_no"]: (case["total_amount_ntd"], case["recognized_amount_ntd"]) for case in cases} == {
             "A": (None, None), "B": (20000, 20000),
@@ -289,14 +296,14 @@ def test_missing_pricing_source_preserves_valid_case_and_hours_in_api_and_excel(
         response = client.get(url + "/export", params=params)
         assert response.status_code == 200
         book = load_workbook(BytesIO(response.content))
-        assert book["期間摘要"]["E7"].value == "待確認"
+        assert book["期間摘要"]["E7"].value == 20000
         assert book["服務案件"]["L7"].value == "待確認"
         assert book["服務案件"]["L8"].value == 20000
         reason = {
             "bound_identity_missing": "pricing_identity_not_in_bound_policy",
             "birth_source_ambiguous": "case_pricing_birth_source_ambiguous",
         }.get(source, source)
-        assert any(f"case_no=A reason={reason}" in line for line in caplog.messages)
+        assert any("case_no=A" in line and reason in line for line in caplog.messages)
 
 
 @pytest.mark.parametrize(("suffix", "error_code"), [
@@ -339,17 +346,22 @@ def test_adapter_reads_effective_work_days_without_writes():
         def __exit__(self, *args): pass
         def execute(self, sql, params):
             assert "SELECT DISTINCT" in sql
+            assert "COALESCE(ss.service_hours_override,o.service_hours_per_day) AS effective_hours" in sql
             assert "g.effective_marker=1" in sql and "ss.is_work_day=1" in sql and "ss.effective_marker=1" in sql
             assert "'cancelled','replaced'" in sql
             assert params == (date(2026, 10, 1), date(2026, 10, 31))
         def fetchall(self):
-            return [{"staff_id": 1, "case_no": "A", "work_date": date(2026, 10, 1), "service_hours_per_day": Decimal("8.5")}]
+            return [
+                {"staff_id": 1, "case_no": "A", "work_date": date(2026, 10, index), "effective_hours": value}
+                for index, value in enumerate((4, Decimal("8"), Decimal("NaN"), Decimal("8.2")), 1)
+            ]
 
     class Connection:
         def cursor(self): return Cursor()
 
     days = MySqlStaffPerformanceQueryRepository(Connection()).list_service_days(date(2026, 10, 1), date(2026, 10, 31))
-    assert days[0].hours == 8.5
+    assert [day.hours for day in days] == [4.0, 8.0, None, None]
+    assert all(day.data_source == "formal" for day in days)
 
 
 def test_case_amount_adapter_borrows_full_owner_pricing_facts(monkeypatch):
@@ -443,10 +455,11 @@ def test_missing_actual_start_keeps_hours_and_marks_credit_unknown():
     facts.openings["A"] = replace(facts.openings["A"], actual_start_date=None)
     report = query(facts).query(2026, "month", 10)
     assert report.totals.service_hours == 16
-    assert report.totals.case_count is None and report.totals.total_amount_ntd is None
+    assert report.totals.case_count == report.totals.total_amount_ntd == 0
+    assert report.totals.pending_opening_case_count == 1
     assert report.rows[0].cases[0].recognized_case_count is None
     book = load_workbook(BytesIO(export_staff_performance(report)))
-    assert book["期間摘要"]["C7"].value == book["期間摘要"]["E7"].value == "待確認"
+    assert book["期間摘要"]["C7"].value == book["期間摘要"]["E7"].value == 0
     assert book["服務案件"]["D7"].value == "待確認"
 
 
@@ -515,7 +528,7 @@ def test_real_xlsx_response_has_no_rank_for_only_one_effective_staff(metric):
         response = client.get(f"{base}/export?{filters}&sort_by={metric}")
     assert response.status_code == 200
     book = load_workbook(BytesIO(response.content))
-    assert [cell.value for cell in book["期間摘要"][7]][1:] == [1, 1, 16, 5600]
+    assert [cell.value for cell in book["期間摘要"][7]][1:5] == [1, 1, 16, 5600]
     assert all(row[0] is None for row in book["月嫂表現比較"].iter_rows(min_row=7, values_only=True))
     assert book["月嫂表現比較"]["D3"].value == "本期可比較人數不足"
 
@@ -620,7 +633,7 @@ def test_historical_hours_follow_rest_mode_and_confirmed_days_across_months(monk
         CREATE TABLE staff (id INT, union_no TEXT, name TEXT);
         CREATE TABLE scheduling_generations (id INT, case_no TEXT, effective_marker INT);
         CREATE TABLE staff_schedule (assignment_id INT, generation_id INT, effective_marker INT,
-            is_work_day INT, work_date DATE);
+            is_work_day INT, work_date DATE, service_hours_override INT);
         CREATE TABLE case_staff_assignments (id INT, case_no TEXT, staff_id INT, generation_id INT,
             status TEXT, assignment_sequence INT, assigned_start_date DATE, assigned_end_date DATE);
         CREATE TABLE historical_order_adoption_receipts (id INT, case_no TEXT, outcome TEXT);
@@ -660,7 +673,7 @@ def test_historical_hours_follow_rest_mode_and_confirmed_days_across_months(monk
             (4,NULL,NULL,'2024-10-03','2024-10-05'),(5,2,5,'2024-10-01','2024-10-05'),
             (6,2,6,'2024-10-20','2024-10-25');
         INSERT INTO scheduling_generations VALUES (1,'S',1);
-        INSERT INTO staff_schedule VALUES (7,1,1,1,'2024-10-20');
+        INSERT INTO staff_schedule VALUES (7,1,1,1,'2024-10-20',NULL);
     """)
 
     class Cursor:
@@ -707,11 +720,12 @@ def test_historical_hours_follow_rest_mode_and_confirmed_days_across_months(monk
     assert (historical_case.case_no, historical_case.recognized_amount_ntd, historical_case.service_hours) == ("H", 12800, 24)
     assert historical_case.work_days == 3
     assert (november.totals.case_count, november.totals.service_hours, november.service_staff_count) == (0, 48, 2)
-    assert continuing_openings == (PerformanceCaseOpening("H", date(2024, 10, 30), 1),)
+    assert continuing_openings == (PerformanceCaseOpening("H", date(2024, 10, 30), 1, data_source="historical_estimate"),)
     assert november.rows[1].cases[0].service_hours == 16
     assert missing_amount.rows[1].cases[0].service_hours == 32
     assert missing_amount.rows[1].cases[0].service_start == date(2023, 11, 2)
-    assert (missing_amount.totals.case_count, missing_amount.totals.total_amount_ntd) == (1, None)
+    assert (missing_amount.totals.case_count, missing_amount.totals.total_amount_ntd) == (1, 0)
+    assert missing_amount.totals.missing_amount_case_count == 1
     assert quarter.totals.case_count == 2
     assert quarter.totals.service_hours == 80
     assert [point.totals.service_hours for point in quarter.trend] == [32, 48, 0]
@@ -789,7 +803,7 @@ def test_historical_multiple_workers_use_adopted_customer_price_in_api_and_xlsx(
     monkeypatch.setattr(pricing, "load_historical_pricing_facts", missing_payroll_policy)
     facts = Facts()
     facts.days = ()
-    facts.openings = {"H": PerformanceCaseOpening("H", date(2024, 10, 1), 1)}
+    facts.openings = {"H": PerformanceCaseOpening("H", date(2024, 10, 1), 1, data_source="historical_estimate")}
     assignments = (
         PerformanceHistoricalAssignment(1, "H", date(2024, 10, 1), date(2024, 10, 1), "週休二日", 8, 4, 1),
         PerformanceHistoricalAssignment(2, "H", date(2024, 10, 2), date(2024, 10, 2), "週休二日", 8, 4, 1),
@@ -809,12 +823,15 @@ def test_historical_multiple_workers_use_adopted_customer_price_in_api_and_xlsx(
             assert response.status_code == 200
             body = response.json()["data"]
             assert body["totals"]["case_count"] == 1
-            assert body["totals"]["total_amount_ntd"] == expected
-            assert body["rows"][0]["totals"] == {
-                "case_count": 1, "service_hours": 8, "total_amount_ntd": expected,
+            assert body["totals"]["total_amount_ntd"] == (expected or 0)
+            assert body["totals"]["missing_amount_case_count"] == int(expected is None)
+            assert body["rows"][0]["totals"]["historical_estimate"] == {
+                "case_count": 1, "service_hours": 8, "total_amount_ntd": expected or 0,
             }
             if not single_adopted:
-                assert body["rows"][1]["totals"] == {"case_count": 0, "service_hours": 8, "total_amount_ntd": 0}
+                assert body["rows"][1]["totals"]["historical_estimate"] == {
+                    "case_count": 0, "service_hours": 8, "total_amount_ntd": 0,
+                }
             exported = client.get(url + "/export", params=params)
             assert exported.status_code == 200
             workbook = load_workbook(BytesIO(exported.content))
@@ -824,3 +841,95 @@ def test_historical_multiple_workers_use_adopted_customer_price_in_api_and_xlsx(
                 assert details[7][11] == 0
     finally:
         database.close()
+
+
+def test_workbook_uses_missing_staff_fallback_without_claiming_reassignment():
+    report = query().query(2026, "month", 10)
+    first = report.rows[0]
+    updated = replace(first, cases=(replace(first.cases[0], primary_staff_id=9001), *first.cases[1:]))
+    book = load_workbook(BytesIO(export_staff_performance(replace(report, rows=(updated, *report.rows[1:])))))
+    assert book["服務案件"]["E7"].value == "未登錄月嫂 #9001"
+    for sheet in book:
+        headers = {cell.value for cell in sheet[6]}
+        assert "資料來源" in headers
+        assert any("正式" in str(name) for name in headers)
+        assert any("歷史" in str(name) for name in headers)
+        assert any("待補" in str(name) for name in headers)
+
+
+def test_sql_mixed_effective_days_preserve_12_hours_and_isolate_invalid_value(caplog):
+    from infrastructure.mysql.staff_performance_query_repository import MySqlStaffPerformanceQueryRepository
+
+    database = sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_DECLTYPES)
+    database.row_factory = sqlite3.Row
+    database.executescript("""
+        CREATE TABLE orders (case_no TEXT, service_hours_per_day REAL);
+        CREATE TABLE scheduling_generations (id INT, effective_marker INT);
+        CREATE TABLE case_staff_assignments (id INT, staff_id INT, case_no TEXT, generation_id INT, status TEXT);
+        CREATE TABLE staff_schedule (assignment_id INT, generation_id INT, effective_marker INT, is_work_day INT,
+            work_date DATE, service_hours_override REAL);
+        INSERT INTO orders VALUES ('A',8),('B',8);
+        INSERT INTO scheduling_generations VALUES (1,1),(2,1);
+        INSERT INTO case_staff_assignments VALUES (1,1,'A',1,'active'),(2,1,'B',2,'active');
+        INSERT INTO staff_schedule VALUES (1,1,1,1,'2026-10-01',4),(1,1,1,1,'2026-10-01',4),
+            (1,1,1,1,'2026-10-02',NULL),(1,1,1,1,'2026-10-03',5.1),(2,2,1,1,'2026-10-04',NULL);
+    """)
+
+    class Cursor:
+        def __enter__(self):
+            return self
+        def __exit__(self, *_):
+            return False
+        def execute(self, sql, params):
+            self.rows = database.execute(sql.replace("%s", "?"), params).fetchall()
+        def fetchall(self):
+            return self.rows
+
+    class Connection:
+        def cursor(self):
+            return Cursor()
+
+    try:
+        facts = Facts()
+        facts.days = MySqlStaffPerformanceQueryRepository(Connection()).list_service_days(date(2026, 10, 1), date(2026, 10, 31))
+        facts.openings["A"] = replace(facts.openings["A"], actual_start_date=date(2026, 10, 1))
+        report = query(facts).query(2026, "month", 10)
+        assert report.totals.formal.service_hours == 20
+        assert report.totals.missing_hours_case_count == 1
+        assert report.totals.total_amount_ntd == 120000
+        assert sum(day.hours for day in facts.days if day.case_no == "A" and day.hours is not None) == 12
+        assert any("case_no=A" in line and "staff_performance_hours_invalid" in line for line in caplog.messages)
+    finally:
+        database.close()
+
+
+def test_bad_opening_lineage_uses_current_assignment_and_warns(caplog):
+    from infrastructure.mysql.staff_performance_query_repository import MySqlStaffPerformanceQueryRepository
+
+    class Cursor:
+        def __enter__(self):
+            return self
+        def __exit__(self, *_):
+            return False
+        def execute(self, _sql, _params):
+            pass
+        def fetchall(self):
+            return responses.pop(0)
+
+    class Connection:
+        def cursor(self):
+            return Cursor()
+
+    opening_day = date(2026, 10, 1)
+    responses = [
+        [{"case_no": "A", "actual_start_date": opening_day, "first_assignment_id": 1}],
+        [{"case_no": "A", "id": 1, "staff_id": 7, "assignment_sequence": 1, "first_service_date": opening_day}],
+        [{"case_no": "A", "old_assignment_identity": "missing-identity", "new_assignment_id": 1}],
+        [],
+    ]
+    adapter = MySqlStaffPerformanceQueryRepository(Connection())
+    assert adapter._list_scheduled_openings(opening_day, opening_day, ()) == (
+        PerformanceCaseOpening("A", opening_day, 7),
+    )
+    assert adapter.excluded_anomaly_count == 1
+    assert any("case_no=A" in line and "opening_assignment_lineage_invalid" in line for line in caplog.messages)

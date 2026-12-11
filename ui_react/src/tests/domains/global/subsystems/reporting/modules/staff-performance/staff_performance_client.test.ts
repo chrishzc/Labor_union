@@ -19,11 +19,22 @@ describe('staff performance strict transport', () => {
     expect(transport.get).toHaveBeenCalledWith('/api/v1/operations-reports/staff-performance', expect.objectContaining({ params: filters, token: 'synthetic-session', cache: 'no-store' }));
   });
   it('rejects wrong versions and a mismatched request period', async () => {
-    vi.mocked(transport.get).mockResolvedValueOnce({ success: true, message: 'Success', data: { ...performanceFixture(filters), schema_version: 'old' } });
+    vi.mocked(transport.get).mockResolvedValueOnce({ success: true, message: 'Success', data: { ...performanceFixture(filters), schema_version: 'staff-performance.v2' } });
     await expect(staffPerformanceClient.query(filters)).rejects.toThrow('格式');
     vi.mocked(transport.get).mockResolvedValueOnce({ success: true, message: 'Success', data: { ...performanceFixture(filters), selected_staff_id: 9 } });
     await expect(staffPerformanceClient.query(filters)).rejects.toThrow('篩選不一致');
   });
+  it('rejects unknown source values and missing source totals', async () => {
+    const data = performanceFixture(filters);
+    const row = data.rows[0];
+    vi.mocked(transport.get).mockResolvedValueOnce({ success: true, message: 'Success',
+      data: { ...data, rows: [{ ...row, cases: [{ ...row.cases[0], data_source: 'unknown' }] }] } });
+    await expect(staffPerformanceClient.query(filters)).rejects.toThrow('格式');
+    vi.mocked(transport.get).mockResolvedValueOnce({ success: true, message: 'Success',
+      data: { ...data, totals: { ...data.totals, historical_estimate: undefined } } });
+    await expect(staffPerformanceClient.query(filters)).rejects.toThrow('格式');
+  });
+
   it('blocks unauthenticated query and download with a login message before making requests', async () => {
     vi.mocked(sessionClient.getToken).mockReturnValue(null);
     const fetch = vi.spyOn(globalThis, 'fetch');
