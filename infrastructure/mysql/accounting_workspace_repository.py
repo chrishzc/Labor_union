@@ -490,6 +490,11 @@ def query_subsidy_payable_handoff(
         )
     )
     full_subsidy_eligibility = False if historical_paid_advance else case.full_subsidy_eligibility
+    if (confirmed_scheme == "split" and proposed_scheme in (None, "split")
+            and status in {"訂單完成", "訂單取消", "歷史訂單－服務完成"}):
+        split_cash = proven_split_customer_self_pay_ntd(connection, case)
+        if split_cash is not None:
+            customer_paid = split_cash
     if proposed_scheme is not None and not (bank_candidate and full_subsidy_eligibility is True):
         confirmed_scheme = proposed_scheme
     return decide_subsidy_handoff(SubsidyHandoffFacts(
@@ -556,6 +561,23 @@ def _load_existing_advance_correction(connection, case_no):
     paid = int(row['open_subsidy_return_paid'] or 0)
     total = remaining + paid + int(row['open_subsidy_return_noncash'] or 0)
     return 1, total, remaining, paid, _proven_correction_refund_ntd(connection, case_no)
+
+
+def proven_split_customer_self_pay_ntd(connection, case) -> int | None:
+    """A saved split can net verified Terms refunds, not arbitrary liabilities.
+
+    This is a payout eligibility reading only. Coverage writer separately
+    requires an actual, unreversed original bank refund before crediting a bill.
+    """
+    evidence = case.reconciled_subsidy_evidence
+    if (case.scheme != "split" or case.scheme_conflict or evidence is None
+            or evidence.ambiguous or evidence.customer_refunds or not evidence.receipts
+            or case.subsidy_plan is None or case.subsidy_plan.selected_scheme != "split"):
+        return None
+    pending_or_paid = _proven_correction_refund_ntd(connection, case.case_no)
+    if pending_or_paid is None or not 0 < pending_or_paid <= evidence.customer_received:
+        return None
+    return evidence.customer_received - pending_or_paid
 
 
 def _proven_correction_refund_ntd(connection, case_no):

@@ -17,6 +17,7 @@ from domains.client_finance.subsidy_funded_settlement import (
     CoveragePlan,
     CoverageStatus,
     CustomerCash,
+    SettledGeneralRefund,
     GovernmentFunding,
     PayoutAllocation,
     ReceivableCoverageProof,
@@ -213,7 +214,7 @@ def reverse_subsidy_coverage_for_source(
     connection: Any,
     *,
     case_no: str,
-    source_kind: Literal["staff_allocation", "government_receipt", "customer_receipt"],
+    source_kind: Literal["staff_allocation", "government_receipt", "customer_receipt", "general_refund"],
     source_id: int,
     source_event_identity: str,
     actor: str,
@@ -295,7 +296,10 @@ def _prepare_subsidy_coverage(connection, cursor, repository, case_no: str, *, l
     if state.arrangement(case_no, for_update=lock).direct_confirmed:
         return None
     evidence = query_reconciled_subsidy_evidence(connection, case_no, for_update=lock)
-    customer_cash = _coverage_customer_cash(case_no, evidence, balances)
+    refund_needed = subsidy - (total - evidence.customer_received)
+    ordinary_refund = (_verified_coverage_general_refunds(cursor, (case_no,), lock=lock).get(case_no)
+                       if 0 < refund_needed < subsidy else None)
+    customer_cash = _coverage_customer_cash(case_no, evidence, balances, ordinary_refund)
     if customer_cash is None:
         return None
     government_id = _coverage_government_receipt(cursor, case_no, subsidy, lock=lock)
@@ -335,8 +339,48 @@ def _coverage_total_matches(rows: dict[str, dict[str, Any]], total: int) -> bool
     return sum(int(row["nominal"]) for row in rows.values()) == total
 
 
+def _verified_coverage_general_refunds(
+    cursor: Any, case_nos: tuple[str, ...], *, lock: bool = False,
+) -> dict[str, SettledGeneralRefund]:
+    """Prove one fully paid same-case refund from a formal Terms correction."""
+    marks = ",".join("%s" for _ in case_nos)
+    cursor.execute(
+        "SELECT l.case_no,l.id,l.amount_ntd, ("
+        "bank.format_id IN ('sinopac','legacy') AND bank.direction='outgoing' "
+        "AND COALESCE(bank.summary,'')<>'人工補登' AND l.reversal_of_entry_id IS NULL "
+        "AND NOT EXISTS (SELECT 1 FROM client_ledger_entries r WHERE r.reversal_of_entry_id=l.id) "
+        "AND EXISTS (SELECT 1 FROM client_ledger_obligation_allocations a "
+        "JOIN client_obligations o ON o.obligation_identity=a.obligation_identity "
+        "JOIN client_obligations source ON source.obligation_identity=o.source_obligation_identity "
+        "JOIN order_terms_apply_receipts terms ON terms.case_no=l.case_no "
+        "AND o.obligation_identity=CONCAT('client-correction:',"
+        "SHA2(CONCAT(terms.case_no,':',terms.idempotency_key,':merged-refund'),256)) "
+        "WHERE a.ledger_entry_id=l.id AND a.amount_ntd=l.amount_ntd "
+        "AND o.case_no=l.case_no AND source.case_no=l.case_no "
+        "AND o.obligation_type='refund' AND o.direction='payable_to_client' AND o.status='settled' "
+        "AND source.obligation_type IN ('deposit','first','second') "
+        "AND NOT EXISTS (SELECT 1 FROM client_receipt_overage_dispositions overage "
+        "WHERE overage.refund_obligation_identity=o.obligation_identity)) "
+        "AND (SELECT COUNT(*) FROM client_ledger_obligation_allocations a WHERE a.ledger_entry_id=l.id)=1"
+        ") AS verified "
+        "FROM client_ledger_entries l LEFT JOIN finance_import_rows bank ON bank.id=l.finance_import_row_id "
+        f"WHERE l.case_no IN ({marks}) AND l.entry_type='refund' ORDER BY l.case_no,l.id"
+        + (" FOR UPDATE" if lock else ""),
+        case_nos,
+    )
+    by_case: dict[str, list[dict[str, Any]]] = {}
+    for row in cursor.fetchall():
+        by_case.setdefault(str(row["case_no"]), []).append(row)
+    return {
+        case_no: SettledGeneralRefund(f"client:{rows[0]['id']}", int(rows[0]["amount_ntd"]))
+        for case_no, rows in by_case.items()
+        if len(rows) == 1 and rows[0]["verified"] and int(rows[0]["amount_ntd"]) > 0
+    }
+
+
 def _coverage_customer_cash(
     case_no: str, evidence: ReconciledSubsidyEvidence, balances: tuple[ObligationBalance, ...],
+    general_refund: SettledGeneralRefund | None = None,
 ) -> CustomerCash | None:
     if evidence.ambiguous or evidence.customer_refunds or not evidence.receipts:
         return None
@@ -344,7 +388,7 @@ def _coverage_customer_cash(
     amount = evidence.customer_received
     if amount <= 0 or sum(balance.facts.cash_received.amount for balance in balances) != amount:
         return None
-    return CustomerCash(case_no, tuple(f"client:{receipt_id}" for receipt_id in receipt_ids), amount)
+    return CustomerCash(case_no, tuple(f"client:{receipt_id}" for receipt_id in receipt_ids), amount, general_refund)
 
 
 def _plan_verified_coverage(
@@ -356,9 +400,14 @@ def _plan_verified_coverage(
         return None
     applied_ids = {int(item.payout_allocation_id) for item in applied}
     unapplied = tuple(item for item in staff_allocations if item[0] not in applied_ids)
-    if sum(balance.due.amount for balance in balances) != sum(amount for _, amount in unapplied):
+    refund = customer_cash.settled_general_refund
+    if refund is not None and len(staff_allocations) != 1:
         return None
-    targets = _coverage_targets(rows, {balance.facts.identity: balance for balance in balances}, unapplied)
+    creditable = tuple((allocation_id, amount - (refund.amount_ntd if refund else 0))
+                       for allocation_id, amount in unapplied)
+    if sum(balance.due.amount for balance in balances) != sum(amount for _, amount in creditable):
+        return None
+    targets = _coverage_targets(rows, {balance.facts.identity: balance for balance in balances}, creditable)
     plan = plan_subsidy_funded_settlement(CoverageFacts(
         case_no, total, subsidy,
         customer_cash,
@@ -423,12 +472,17 @@ def query_subsidy_coverage_pending_reason_batch(
             return result
 
         allocation_rows = _group_coverage_rows(cursor, _BATCH_ALLOCATION_SQL, tuple(stages))
+        refund_cases = tuple(case_no for case_no in stages if (
+            (total := totals[case_no]) is not None and (subsidy := subsidies[case_no]) is not None
+            and 0 < subsidy - (total - evidence[case_no].customer_received) < subsidy
+        ))
+        refunds = _verified_coverage_general_refunds(cursor, refund_cases) if refund_cases else {}
         pending: dict[str, _PendingCoverageFacts] = {}
         for case_no, rows in stages.items():
             try:
                 facts = _read_pending_coverage_facts(
                     case_no, rows, allocation_rows.get(case_no, ()), receipts[case_no],
-                    totals[case_no], subsidies[case_no], arrangements[case_no], evidence[case_no],
+                    totals[case_no], subsidies[case_no], arrangements[case_no], evidence[case_no], refunds.get(case_no),
                 )
                 if facts is not None:
                     pending[case_no] = facts
@@ -474,6 +528,7 @@ def _read_pending_coverage_facts(
     case_no: str, rows: dict[str, dict[str, Any]], allocation_rows: Iterable[dict[str, Any]],
     receipts: CoverageReceipts, total: int | None, subsidy: int | None,
     arrangement: CaseArrangement, evidence: ReconciledSubsidyEvidence,
+    general_refund: SettledGeneralRefund | None = None,
 ) -> _PendingCoverageFacts | None:
     cash_rows: dict[str, list[dict[str, Any]]] = {}
     relief_rows: dict[str, list[dict[str, Any]]] = {}
@@ -493,7 +548,7 @@ def _read_pending_coverage_facts(
         return None
     if total is None or subsidy is None or not _coverage_total_matches(rows, total) or arrangement.direct_confirmed:
         return None
-    customer_cash = _coverage_customer_cash(case_no, evidence, balances)
+    customer_cash = _coverage_customer_cash(case_no, evidence, balances, general_refund)
     if customer_cash is None:
         return None
     return _PendingCoverageFacts(balances, total, subsidy, customer_cash)
@@ -530,6 +585,9 @@ def attempt_subsidy_coverage(
     applied_receipts: list[StoredCoverageReceipt] = []
     for credit in credits:
         allocation_id = int(credit.payout_allocation_id)
+        refund = credit.settled_general_refund
+        refund_metadata = ({'general_refund_ledger_id': int(refund.ledger_entry_id.split(':', 1)[1]),
+                            'general_refund_ntd': refund.amount_ntd} if refund else {})
         with connection.cursor() as cursor:
             _lock_case_account(cursor, case_no)
             current_rows = _lock_case_receivables(cursor, case_no)
@@ -557,6 +615,7 @@ def attempt_subsidy_coverage(
                 "case_no": case_no, "payout_allocation_id": allocation_id,
                 "government_period_receipt_id": government_id,
                 "customer_receipt_ids": receipt_ids,
+                **refund_metadata,
                 "targets": [(target.obligation_id, target.covered_ntd,
                              int(current_rows[target.obligation_id]["current_event_id"]))
                             for target in credit.targets],
@@ -564,7 +623,7 @@ def attempt_subsidy_coverage(
             payload = CoverageReceiptPayload(
                 case_no, allocation_id, government_id, tuple(payload_targets), actor,
                 reason or "Subsidy coverage from reconciled formal sources",
-                lineage=CoverageReceiptLineage(case_no, receipt_ids, fingerprint, tuple(proofs)),
+                lineage=CoverageReceiptLineage(case_no, receipt_ids, fingerprint, tuple(proofs), **refund_metadata),
             )
             command = PreparedCoverageWrite(
                 payload,
@@ -693,13 +752,16 @@ def _coverage_applied_from_receipts(
         payload = receipt.payload
         if payload.lineage is None:
             return None
+        lineage = payload.lineage
+        refund = (SettledGeneralRefund(f"client:{lineage.general_refund_ledger_id}", lineage.general_refund_ntd)
+                  if lineage.general_refund_ledger_id is not None and lineage.general_refund_ntd is not None else None)
         applied.append(AppliedCoverage(
             case_no, str(allocation_id), str(payload.government_period_receipt_id),
             tuple(f"client:{receipt_id}" for receipt_id in payload.lineage.customer_receipt_ids),
             tuple(ReceivableCoverageProof(
                 case_no, str(allocation_id), target.obligation_identity,
                 f"coverage-receipt:{receipt.id}", target.amount_ntd, target.amount_ntd,
-            ) for target in payload.targets),
+            ) for target in payload.targets), refund,
         ))
     return tuple(applied)
 

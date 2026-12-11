@@ -690,6 +690,10 @@ def _assemble_facts(
     if office_first_schedule:
         dated_assignments = _service_dates_by_assignment(schedule_rows)
         assignment_rows = tuple(row for row in assignment_rows if row["id"] in dated_assignments)
+    if (omit_preassignment_downstream and assignment_rows and not omit_payroll_details
+            and client_finance is not None and proposed_terms is not None
+            and proposed_terms.service_days < int(order_row["service_days"])):
+        client_finance = load_confirmed_split_cash_for_service_change(cursor, client_finance, lock=lock)
     facts = _facts_from_rows(
         order_row,
         aggregate_row,
@@ -1005,6 +1009,44 @@ def _load_client_finance(cursor, order_row, lock, *, historical_registry=False):
         source = replace(source, full_subsidy_client_cash=cash)
     return replace(source, effective_start_date=order_row.get('actual_start_date'),
                    double_pay_dates=_enabled_holiday_dates(cursor, order_row, lock))
+
+
+def load_confirmed_split_cash_for_service_change(
+    cursor: Any, source: ClientFinanceTermsSourceFacts, *, lock: bool,
+) -> ClientFinanceTermsSourceFacts:
+    """Only an unfrozen, formally confirmed split can narrow the cash freeze."""
+    if (source.pricing is None or source.existing_subsidy_return_count
+            or any(item.manual_amount is not None for item in source.existing_obligations)
+            or not any(item.net_receipt_amount and item.net_receipt_amount.amount > 0 for item in source.existing_obligations)):
+        return source
+    from infrastructure.mysql.accounting_freeze import (
+        is_staff_payroll_accounting_frozen, is_subsidy_plan_accounting_frozen,
+    )
+    from infrastructure.mysql.accounting_workspace_repository import (
+        MySqlAccountingWorkspaceState, query_reconciled_subsidy_evidence,
+    )
+    from infrastructure.mysql.full_subsidy_client_cash import load_full_subsidy_client_cash
+    from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
+
+    case_no = source.case_no
+    state = MySqlAccountingWorkspaceState(cursor.connection)
+    if state.subsidy_plan(case_no, for_update=lock).selected_scheme != "split":
+        return source
+    cursor.execute("SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s"
+                   + (" FOR UPDATE" if lock else ""), (case_no,))
+    if (cursor.fetchone() is not None or is_staff_payroll_accounting_frozen(cursor, case_no, lock=lock)
+            or is_subsidy_plan_accounting_frozen(cursor, case_no, lock=lock)):
+        return source
+    cash = load_full_subsidy_client_cash(cursor, (case_no,)).get(case_no)
+    if cash is None or not cash.can_settle:
+        return source
+    evidence = query_reconciled_subsidy_evidence(cursor.connection, case_no, for_update=lock)
+    if evidence.ambiguous or evidence.customer_refunds or evidence.staff_payouts or evidence.customer_received != cash.net_received_ntd:
+        return source
+    subsidy = query_case_subsidy_amount(cursor.connection, case_no, lock=lock).amount_ntd
+    if subsidy is None or subsidy <= 0:
+        return source
+    return replace(source, full_subsidy_client_cash=cash, confirmed_split_subsidy_ntd=subsidy)
 
 
 def _with_client_pricing(
@@ -1678,7 +1720,7 @@ _CLIENT_OBLIGATIONS_SQL = (
 
 _STAFF_OBLIGATIONS_SQL = (
     "SELECT o.obligation_identity,o.assignment_id,o.staff_id,"
-    "o.obligation_kind,o.direction,o.amount_due_ntd,o.due_date,o.source_obligation_identity,"
+    "o.obligation_kind,o.direction,o.amount_due_ntd,o.due_date,o.source_obligation_identity,o.status,"
     "(o.payout_history_exists OR EXISTS(SELECT 1 FROM staff_payout_obligation_links history "
     "WHERE history.obligation_identity=o.obligation_identity)) AS payout_history_exists,"
     "e.after_amount_ntd AS contracted_amount_ntd,"

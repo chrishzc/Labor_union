@@ -1,4 +1,5 @@
 """Read stage-local canonical remaining balances, never sum across payment stages."""
+from infrastructure.mysql.split_shortening_coverage_sql import payment_not_awaiting_split_shortening_coverage
 from subsystems.client_finance.overdue_payment_query import OverdueClientPayment
 from infrastructure.mysql.order_notification_continuation_query_repository import (
     historical_case_sql, notification_continuation_eligible_sql,
@@ -15,6 +16,7 @@ _FROM = (
     + historical_case_sql('orders_root') + ') AND '
     + notification_continuation_eligible_sql('orders_root') + ' '
     + "AND o.status='open' AND o.amount_due_ntd>0 AND e.after_amount_ntd>0 AND o.due_date IS NOT NULL"
+    + " AND " + payment_not_awaiting_split_shortening_coverage() + " "
 )
 _SELECT = ('SELECT o.case_no,o.obligation_type,o.obligation_identity,o.projection_version,'
            'o.current_event_id,o.due_date,o.amount_due_ntd')

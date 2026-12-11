@@ -106,3 +106,149 @@ def test_case_list_keeps_case_when_accounting_needs_review(database, monkeypatch
         assert _scenarios["cash_snapshot"](database, original) == initial_cash
     finally:
         database.rollback()
+
+
+def test_first_ongoing_page_identifies_accounting_anomaly_on_second_page(database):
+    first_case, failed_case = "115980741", "115980742"
+    for number in (first_case, failed_case):
+        _scenarios["create_historical_scenario"](database, number, legacy_identity=True)
+
+    with database.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO finance_case_accounting_markers"
+            "(case_no,reason,actor,source_versions,operation_key,accounting_snapshot) "
+            "VALUES(%s,'synthetic old marker','synthetic','{}',%s,'{}')",
+            (failed_case, failed_case + "-marker"),
+        )
+    database.commit()
+
+    filters = CaseListFilter("ongoing", None, "all", date(2026, 12, 8))
+
+    def read_page(after_case_no):
+        return query_finance_case_list_page(
+            OrderSummaryQueryService(MySqlOrderSummaryQueryRepository(database)).query,
+            build_orders_stage_projection_application(database).query,
+            partial(query_case_list_accounting_batch, database),
+            filters, query_text="11598074", after_case_no=after_case_no, page_size=1,
+        )
+
+    with database.cursor() as cursor:
+        cursor.execute("START TRANSACTION READ ONLY")
+    try:
+        first = read_page(None)
+        assert first.total_count == 2
+        assert first.next_cursor == first_case
+        assert tuple(entry.order.case_no for entry in first.items) == (first_case,)
+        assert not first.items[0].accounting_read_failed
+        assert first.unresolved_accounting_count == 1
+        assert first.unresolved_accounting_case_nos == (failed_case,)
+
+        second = read_page(first.next_cursor)
+        assert tuple(entry.order.case_no for entry in second.items) == (failed_case,)
+        assert second.items[0].accounting_read_failed
+        assert second.unresolved_accounting_case_nos == (failed_case,)
+    finally:
+        database.rollback()
+
+
+@pytest.mark.parametrize("scheduled", [False, True], ids=["recommendation-only", "scheduled-with-partial-payroll"])
+def test_finance_and_order_detail_include_all_related_caregivers(database, scheduled):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from api.dependencies.admin_auth import require_system_admin
+    from api.dependencies.order_detail import OrderDetailApplication, get_order_detail_application
+    from api.routes.orders import router
+    from infrastructure.mysql.order_detail_query_repository import MySqlOrderDetailQueryRepository
+    from subsystems.orders.detail_query import OrderDetailQueryService
+    from subsystems.orders.stage_projection_query import OrderOperationalTimelinePage
+
+    case_no = "115980753" if scheduled else "115980752"
+    if scheduled:
+        original = _scenarios["create_historical_scenario"](database, case_no, legacy_identity=True, paid=0)
+        first_staff, first_assignment = original.staff_id, original.assignment_id
+        first_name = f"合成歷史月嫂 {case_no}"
+    else:
+        first_name = "合成推薦月嫂甲"
+        with database.cursor() as cursor:
+            cursor.execute("INSERT INTO clients(case_no,name,identity_status) VALUES (%s,'合成客戶','一般市民')", (case_no,))
+            cursor.execute(
+                "INSERT INTO orders(case_no,client_id,status,start_date,end_date,service_days,service_hours_per_day)"
+                " VALUES (%s,%s,'洽談中','2027-01-01','2027-01-02',2,4)",
+                (case_no, cursor.lastrowid),
+            )
+            cursor.execute("INSERT INTO staff(name) VALUES (%s)", (first_name,))
+            first_staff = cursor.lastrowid
+    second_name = "合成第二月嫂"
+    with database.cursor() as cursor:
+        cursor.execute("INSERT INTO staff(name) VALUES (%s)", (second_name,))
+        second_staff = cursor.lastrowid
+        if scheduled:
+            cursor.execute(
+                "INSERT INTO scheduling_generations(case_no,generation_number,resulting_aggregate_version,status,"
+                "effective_marker,created_by,change_reason) VALUES (%s,1,1,'effective',1,'test','fixture')",
+                (case_no,),
+            )
+            generation = cursor.lastrowid
+            cursor.execute(
+                "UPDATE scheduling_aggregates SET effective_generation_id=%s,aggregate_version=1,generation_counter=1 WHERE case_no=%s",
+                (generation, case_no),
+            )
+            cursor.execute("UPDATE case_staff_assignments SET generation_id=%s WHERE id=%s", (generation, first_assignment))
+            cursor.execute(
+                "INSERT INTO case_staff_assignments(case_no,generation_id,staff_id,assignment_sequence,assigned_start_date,"
+                "assigned_end_date,status) VALUES (%s,%s,%s,2,'2025-01-31','2025-01-31','completed')",
+                (case_no, generation, second_staff),
+            )
+            second_assignment = cursor.lastrowid
+            cursor.execute("SELECT COUNT(*) AS count FROM staff_schedule WHERE case_no=%s", (case_no,))
+            # The adopted historic fixture has no formal calendar; this test adds
+            # only read-model facts. Do not manufacture a second payroll root.
+            assert cursor.fetchone()["count"] == 0
+            cursor.executemany(
+                "INSERT INTO staff_schedule(case_no,staff_id,assignment_id,generation_id,work_date) VALUES (%s,%s,%s,%s,%s)",
+                [(case_no, first_staff, first_assignment, generation, "2025-01-02"),
+                 (case_no, second_staff, second_assignment, generation, "2025-01-31")],
+            )
+        else:
+            cursor.execute(
+                "INSERT INTO caregiver_matching_plans(case_no,status,is_active,start_date,end_date,created_by)"
+                " VALUES (%s,'proposed',1,'2027-01-01','2027-01-02','test')",
+                (case_no,),
+            )
+            plan = cursor.lastrowid
+            cursor.executemany(
+                "INSERT INTO caregiver_matching_plan_segments(plan_id,segment_order,staff_id,assigned_start_date,"
+                "assigned_end_date) VALUES (%s,%s,%s,%s,%s)",
+                [(plan, 1, first_staff, "2027-01-01", "2027-01-01"),
+                 (plan, 2, second_staff, "2027-01-02", "2027-01-02")],
+            )
+        cursor.execute("SELECT staff_id FROM staff_obligations WHERE case_no=%s", (case_no,))
+        assert [row["staff_id"] for row in cursor.fetchall()] == ([first_staff] if scheduled else [])
+    database.commit()
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_system_admin] = lambda: object()
+    app.dependency_overrides[get_order_detail_application] = lambda: OrderDetailApplication(
+        OrderDetailQueryService(MySqlOrderDetailQueryRepository(database)),
+    )
+    response = TestClient(app).get(f"/api/v1/orders/{case_no}")
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["staff_name"] == f"{first_name}、{second_name}"
+
+    # All-cases membership doesn't need timeline facts. Keep all staff/display
+    # facts on the real summary and accounting repository queries.
+    page = query_finance_case_list_page(
+        OrderSummaryQueryService(MySqlOrderSummaryQueryRepository(database)).query,
+        lambda _query: OrderOperationalTimelinePage((), {}, None, ""),
+        partial(query_case_list_accounting_batch, database),
+        CaseListFilter("all", None, "all", date(2027, 1, 1)),
+        query_text=case_no, after_case_no=None, page_size=20,
+    )
+    (entry,) = page.items
+    labels = entry.order.staff_display_label
+    assert labels is not None
+    assert labels.split("、") == (
+        [first_name, second_name] if scheduled else [f"未設定 {first_name}", f"未設定 {second_name}"]
+    )

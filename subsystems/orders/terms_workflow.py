@@ -282,6 +282,7 @@ class OrderTermsReceiptPersistenceCommand:
     scheduling_receipt_id: int | None
     lifecycle_event_id: int
     correlation_id: Any
+    split_shortening_coverage_target: tuple[str, int, int] | None = None
 
 
 class CommandClaimState(StrEnum):
@@ -607,17 +608,24 @@ class OrderTermsWorkflow:
                 finance_facts = replace(finance_facts, effective_start_date=actual_start)
             if facts.accounting_frozen and not floor_fee_correction:
                 client_finance = None
+                payroll = None
                 if (
                     allow_started_service_change and facts.order.terms.service_days > effective_schedule_terms.service_days
                     and finance_facts.full_subsidy_client_cash is not None
                 ):
                     settlement = build_client_finance_terms_impact(
                         finance_facts, effective_schedule_terms, scheduling, change_identity,
-                        settle_full_subsidy=True,
+                        settle_full_subsidy=True, settle_split_shortening=True,
                     )
                     if settlement.full_subsidy_cash_settlement is not None:
                         client_finance = settlement
-                payroll = None
+                    elif settlement.split_shortening_refund_ntd is not None:
+                        payroll_builder = (
+                            build_payroll_rate_correction_impact if reuses_assignments else build_payroll_terms_impact
+                        )
+                        candidate_payroll = payroll_builder(facts.payroll, scheduling, effective_schedule_terms, change_identity)
+                        if not candidate_payroll.blockers:
+                            client_finance, payroll = settlement, candidate_payroll
                 lifecycle = build_terms_lifecycle_impact(
                     lifecycle_facts,
                     effective_schedule_terms,
@@ -626,7 +634,8 @@ class OrderTermsWorkflow:
                     self._clock.now(),
                 )
                 accounting_freeze_reminder = (
-                    "既有核銷與月嫂帳務維持原紀錄，未收期款與一般退款依預覽調整。"
+                    "已保留既有核銷，原未收期款、一般退款與未付月嫂薪資依本次縮短重算。"
+                    if payroll is not None else "既有核銷與月嫂帳務維持原紀錄，未收期款與一般退款依預覽調整。"
                     if client_finance is not None else ACCOUNTING_FREEZE_REMINDER
                 )
             else:
@@ -704,6 +713,7 @@ class OrderTermsWorkflow:
                         request.allow_started_service_change
                         and request.replacement_service_dates is not None
                         and preview.accounting_freeze_reminder is not None
+                        and preview.payroll_impact is None
                     ),
                 )
             )
@@ -785,6 +795,9 @@ class OrderTermsWorkflow:
                 scheduling_receipt_id=scheduling_receipt_id,
                 lifecycle_event_id=lifecycle_event_id,
                 correlation_id=request.correlation_id,
+                split_shortening_coverage_target=getattr(
+                    preview.client_finance_impact, "split_shortening_coverage_target", None,
+                ),
             )
         )
 

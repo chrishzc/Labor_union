@@ -489,14 +489,15 @@ def test_shared_name_with_suffix_can_manually_reconcile_cross_month(connection, 
         assert cursor.fetchone()['reconciliation_status'] == 'reconciled'
 
 
-def test_cross_month_client_refund_candidates_are_sorted_and_pairing_stays_manual(connection, tmp_path):
+@pytest.mark.parametrize('close_older', (False, True), ids=('dates-only', 'exclude-root-closed'))
+def test_cross_month_client_refund_candidates_are_sorted_and_pairing_stays_manual(connection, tmp_path, close_older):
     from contextlib import closing
     from api.dependencies.finance_import import get_finance_import_query_service
     from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
     from subsystems.finance_import.import_workflow import PendingReconciliationRequest
 
     name = '合成跨月群組' + uuid4().hex[:8].translate(str.maketrans('0123456789', 'qrstuvwxyz'))
-    older, _, _ = seed(connection, False, 'advance', client_name=name)
+    older, _, _ = seed(connection, close_older, 'advance', client_name=name)
     closer, _, _ = seed(connection, False, 'advance', client_name=name, actual_end=date(2026, 10, 20))
     ineligible, _, _ = seed(connection, False, 'advance', client_name=name, completed=False)
     workspace = build_accounting_workspace(connection)
@@ -506,6 +507,26 @@ def test_cross_month_client_refund_candidates_are_sorted_and_pairing_stays_manua
         workspace.save_subsidy_plan(case_no, 'advance', 0, 'refund-fixture:' + uuid4().hex,
                                     'synthetic', preview.fingerprint.value)
     connection.commit()
+    if close_older:
+        from infrastructure.mysql.subsidy_confirmation_repository import match_client_subsidy_month
+        from subsystems.finance_import.staging import dated_subsidy_refund_candidates
+
+        current = workspace.query(older)
+        versions = {item.identity: item.version for item in (*current.client_items, *current.staff_items)}
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT case_no,client_id FROM orders WHERE case_no IN (%s,%s)', (older, closer))
+            client_ids = {row['case_no']: row['client_id'] for row in cursor.fetchall()}
+        old_due = date(2026, 11, 15)
+        with connection.cursor() as cursor:
+            assert match_client_subsidy_month(connection, cursor, old_due, tuple(client_ids.values())) == older
+        workspace.mark_historical(older, '', versions, 'root-close-cross-month:'+older, 'synthetic',
+                                  allow_existing_bank_evidence=True)
+        with connection.cursor() as cursor:
+            with pytest.raises(ValueError, match='^outgoing_client_refund_month_no_match$'):
+                match_client_subsidy_month(connection, cursor, old_due, tuple(client_ids.values()))
+            candidates = tuple({'case_no': case, 'person_id': person, 'purpose': 'client_subsidy_return'}
+                               for case, person in client_ids.items())
+            assert [row['case_no'] for row in dated_subsidy_refund_candidates(cursor, candidates, old_due)] == [closer]
     app = application(connection)
     monthly = bank_workbook(connection, tmp_path, [(date(2027, 1, 5), 11970, name + ' GB,轉入0000000000000003')])
     correlation = CorrelationId('taishin-refund-cross-month-candidates')
@@ -524,7 +545,7 @@ def test_cross_month_client_refund_candidates_are_sorted_and_pairing_stays_manua
     listed = query_row()
     assert listed['reconciliation_target'] is None
     candidates = listed.get('pairing_candidates', ())
-    assert tuple(candidate['case_no'] for candidate in candidates) == (closer, older)
+    assert tuple(candidate['case_no'] for candidate in candidates) == ((closer,) if close_older else (closer, older))
     actor = ActorContext('synthetic')
     assert app.workflow.pair_unreconciled_bank_row(row_id, closer, 'client_subsidy_return', candidates[0]['person_id'], actor) == 'paired'
     listed = query_row()

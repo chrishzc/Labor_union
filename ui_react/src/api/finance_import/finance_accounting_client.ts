@@ -108,6 +108,7 @@ export const financeCaseListSchema = z.strictObject({
   total_count: money.nonnegative(),
   unknown_timeline_count: money.nonnegative(),
   unresolved_accounting_count: money.nonnegative(),
+  unresolved_accounting_case_nos: z.array(z.string()).default([]),
   next_cursor: z.string().nullable(),
 });
 export type FinanceCaseListPage = z.infer<typeof financeCaseListSchema>;

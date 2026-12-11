@@ -156,6 +156,57 @@ def test_cancellation_settlement_applies_cash_to_rendered_service_before_fee():
     assert adjustment.direction_amount_ntd == 500
 
 
+def test_confirmed_split_shortening_and_cancellation_preserve_original_deposit():
+    from datetime import time
+    from decimal import Decimal
+
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+
+    case_no = "CASE-SPLIT-SHORTENING"
+    start = date(2026, 10, 1)
+    dates = tuple(start + timedelta(days=index) for index in range(13))
+    assignment = AssignmentCandidate(f"{case_no}:g2:a1", 1, 7, 1, start, dates[-1], dates, 4)
+    schedule = SchedulingGenerationCandidate(case_no, 2, 1, 2, (1,), (assignment,), ())
+    terms = OrderTerms(start, 15, 4, MoneyNTD(0), ServiceTimeTerms(time(9), time(13), 0))
+    cash = FullSubsidyClientCash(12000, 6000, 0, 0, False)
+    rates = HourlyRates(300, 300)
+    source = ClientFinanceTermsSourceFacts(
+        case_no, 5, ClientPaymentTerms(5, MoneyNTD(300), start, start, None), (),
+        (ExistingClientStageObligation("paid-deposit", PaymentStage.DEPOSIT, MoneyNTD(6000),
+             MoneyNTD(6000), start, True, net_receipt_amount=MoneyNTD(6000)),
+         ExistingClientStageObligation("open-first", PaymentStage.FIRST, MoneyNTD(12000), MoneyNTD(0), start, False)),
+        pricing=CasePricingTerms("一般市民", IdentityRule.CITIZEN, Decimal(40), rates, rates),
+        full_subsidy_client_cash=cash, confirmed_split_subsidy_ntd=12000,
+    )
+    shortened = build_client_finance_terms_impact(
+        source, replace(terms, service_days=13), schedule, "split-shortening", settle_split_shortening=True,
+    )
+    assert shortened.split_shortening_refund_ntd == 2400
+    assert shortened.split_shortening_coverage_target == ("open-first", 9600, 3600)
+    assert sum(stage.amount.amount for stage in shortened.stage_plans) == 15600
+    assert shortened.actions[0].action is ClientObligationActionKind.UNCHANGED
+
+    cancelled = build_client_finance_cancellation_impact(
+        source, terms, schedule, "split-cancellation", net_cash_received=MoneyNTD(6000),
+    )
+    summary = cancelled.cancellation_settlement
+    assert summary is not None
+    assert (summary.service_due_ntd, summary.net_received_ntd) == (3600, 6000)
+    assert (summary.refund_due_ntd, summary.additional_charge_due_ntd) == (2400, 0)
+    [refund] = [action for action in cancelled.actions if action.action is ClientObligationActionKind.CREATE_REFUND]
+    assert refund.source_obligation_identity == "paid-deposit" and refund.obligation_amount == MoneyNTD(2400)
+    unresolved = replace(source, confirmed_split_subsidy_ntd=None)
+    control = build_client_finance_cancellation_impact(
+        unresolved, terms, schedule, "split-unconfirmed-cancellation", net_cash_received=MoneyNTD(6000),
+    ).cancellation_settlement
+    assert control is not None
+    assert (control.refund_due_ntd, control.additional_charge_due_ntd) == (0, 9600)
+    assert build_client_finance_terms_impact(
+        unresolved, replace(terms, service_days=13), schedule, "split-unconfirmed", settle_split_shortening=True,
+    ).split_shortening_coverage_target is None
+
+
 def test_rate_correction_before_matching_advances_version_without_obligations():
     candidate = build_client_finance_rate_correction_candidate(
         _rate_correction_facts(0), "beclass-rate-correction:9",

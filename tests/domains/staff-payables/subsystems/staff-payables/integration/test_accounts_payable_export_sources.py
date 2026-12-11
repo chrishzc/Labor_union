@@ -268,7 +268,6 @@ def test_partially_paid_staff_exports_only_the_remaining_balance():
     assert fact.status is StaffPayableStatus.PARTIALLY_PAID
     assert fact.amount.amount == 1500
     assert "IN ('payable', 'partially_paid')" in _STAFF_PAYABLES_SQL
-    assert "COALESCE(projection.balance_ntd, obligations.amount_due_ntd) > 0" in _STAFF_PAYABLES_SQL
 
 
 def test_partially_paid_case_audit_preserves_original_amount_and_current_balance():

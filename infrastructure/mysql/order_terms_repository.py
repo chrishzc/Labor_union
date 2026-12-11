@@ -368,6 +368,12 @@ def _order_update_values(command) -> tuple[object, ...]:
 def _receipt_insert_values(command) -> tuple[object, ...]:
     stored_receipt = command.stored_receipt
     receipt = stored_receipt.receipt
+    payload = _receipt_payload(receipt)
+    if command.split_shortening_coverage_target is not None:
+        identity, amount, self_pay = command.split_shortening_coverage_target
+        payload["split_shortening_coverage_target"] = {
+            "obligation_identity": identity, "remaining_ntd": amount, "self_pay_ntd": self_pay,
+        }
     return (
         command.key.value,
         stored_receipt.command_fingerprint.value,
@@ -384,7 +390,7 @@ def _receipt_insert_values(command) -> tuple[object, ...]:
         receipt.lifecycle_status.value,
         int(receipt.service_data_lock_formed),
         command.correlation_id.value,
-        _canonical_json(_receipt_payload(receipt)),
+        _canonical_json(payload),
     )
 
 
@@ -486,8 +492,15 @@ def _validate_receipt_columns(row, receipt) -> None:
 
 def _require_exact_receipt_keys(payload: Mapping[str, Any]) -> None:
     keys = set(payload)
-    if keys != _RECEIPT_PAYLOAD_KEYS and keys != (_RECEIPT_PAYLOAD_KEYS | {"accounting_freeze_reminder"}):
+    optional = {"accounting_freeze_reminder", "split_shortening_coverage_target"}
+    if not _RECEIPT_PAYLOAD_KEYS <= keys <= (_RECEIPT_PAYLOAD_KEYS | optional):
         raise ValueError("order_terms_receipt_integrity_violation")
+    if "split_shortening_coverage_target" in keys:
+        target = payload["split_shortening_coverage_target"]
+        if (not isinstance(target, Mapping) or set(target) != {"obligation_identity", "remaining_ntd", "self_pay_ntd"}
+                or not _required_text(target, "obligation_identity") or _required_integer(target, "remaining_ntd") <= 0
+                or _required_integer(target, "self_pay_ntd") <= 0):
+            raise ValueError("order_terms_receipt_integrity_violation")
 
 
 def _required_text(payload, key) -> str:

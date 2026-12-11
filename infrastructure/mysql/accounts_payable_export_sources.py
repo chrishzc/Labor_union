@@ -18,7 +18,9 @@ from infrastructure.mysql.root_obligation_settlement import root_obligation_is_o
 from infrastructure.mysql.order_terms_read_model import select_current_assignments, select_scheduling_aggregate
 from infrastructure.mysql.payroll_installments import installment_export_sql
 from infrastructure.mysql.payroll_amount_correction_repository import historical_payable_case_has_payment_history
-from infrastructure.mysql.staff_payable_correction_sql import staff_obligation_funding_not_held
+from infrastructure.mysql.staff_payable_correction_sql import (
+    effective_staff_obligation_amount, effective_staff_obligation_balance, staff_obligation_funding_not_held,
+)
 
 
 class MySqlReadOnlySnapshot:
@@ -460,8 +462,8 @@ SELECT obligations.obligation_identity,
        staff.name AS recipient_name,
        staff.union_no,
        staff.identity_card,
-       obligations.amount_due_ntd,
-       COALESCE(projection.balance_ntd, obligations.amount_due_ntd) AS export_amount_ntd,
+       {effective_staff_obligation_amount()} AS amount_due_ntd,
+       {effective_staff_obligation_balance()} AS export_amount_ntd,
        obligations.due_date,
        COALESCE(projection.status, 'payable') AS payout_status,
        COUNT(bank_accounts.id) AS primary_account_count,
@@ -485,7 +487,7 @@ WHERE obligations.due_date = %s
   AND obligations.status <> 'cancelled'
   AND obligations.amount_due_ntd > 0
   AND COALESCE(projection.status, 'payable') IN ('payable', 'partially_paid')
-  AND COALESCE(projection.balance_ntd, obligations.amount_due_ntd) > 0
+  AND {effective_staff_obligation_balance()} > 0
   AND historical_confirmation.obligation_identity IS NULL
   AND {root_obligation_is_open_sql("obligations.case_no", "obligations.obligation_identity", include_legacy=True)}
 GROUP BY obligations.obligation_identity,
@@ -496,13 +498,13 @@ GROUP BY obligations.obligation_identity,
          staff.identity_card,
          obligations.amount_due_ntd,
          obligations.due_date,
-         projection.balance_ntd,
+         projection.net_paid_ntd,
          projection.status
 ORDER BY obligations.staff_id, obligations.obligation_identity
 """
 
 
-_STAFF_PAYABLE_CASE_AUDIT_SQL = """
+_STAFF_PAYABLE_CASE_AUDIT_SQL = f"""
 SELECT obligations.obligation_identity,
        obligations.current_event_id,
        obligations.case_no,
@@ -510,8 +512,8 @@ SELECT obligations.obligation_identity,
        staff.name AS recipient_name,
        staff.union_no,
        staff.identity_card,
-       COALESCE(projection.obligation_amount_ntd, obligations.amount_due_ntd) AS amount_due_ntd,
-       COALESCE(projection.balance_ntd, obligations.amount_due_ntd) AS export_amount_ntd,
+       {effective_staff_obligation_amount()} AS amount_due_ntd,
+       {effective_staff_obligation_balance()} AS export_amount_ntd,
        obligations.due_date,
        COALESCE(orders.staff_payment_due_date, obligations.due_date) AS order_due_date,
        COALESCE(projection.status, 'payable') AS payout_status,
@@ -544,10 +546,9 @@ GROUP BY obligations.obligation_identity,
           staff.union_no,
          staff.identity_card,
          obligations.amount_due_ntd,
-         projection.obligation_amount_ntd,
          obligations.due_date,
          orders.staff_payment_due_date,
-         projection.balance_ntd,
+         projection.net_paid_ntd,
          projection.status,
          historical_confirmation.confirmation_kind
 ORDER BY obligations.staff_id, obligations.obligation_identity

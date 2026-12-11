@@ -194,22 +194,22 @@ def persist_payroll_installments(cursor, case_no, candidate, identities=None, *,
 
 def installment_export_sql(statement):
     """Select funding candidates; the payout owner's projection supplies balances."""
-    original_balance = "COALESCE(projection.balance_ntd, obligations.amount_due_ntd)"
-    from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_amount
-    effective=effective_staff_obligation_amount('obligations')
-    controlled_balance=f'COALESCE(projection.balance_ntd,{effective})'
-    remaining = ("CASE WHEN installments.obligation_identity IS NULL THEN " + original_balance +
+    from infrastructure.mysql.staff_payable_correction_sql import (
+        effective_staff_obligation_amount, effective_staff_obligation_balance,
+    )
+    effective = effective_staff_obligation_amount()
+    balance = effective_staff_obligation_balance()
+    remaining = ("CASE WHEN installments.obligation_identity IS NULL THEN " + balance +
         " ELSE installments.amount_ntd END")
     amount = f"CASE WHEN installments.obligation_identity IS NULL THEN {effective} ELSE installments.amount_ntd END"
     due = "CASE WHEN installments.obligation_identity IS NULL THEN obligations.due_date ELSE installments.due_date END"
     # Replace complete select expressions before their component columns.
     select, separator, grouped = statement.partition('GROUP BY')
-    select = select.replace("COALESCE(projection.obligation_amount_ntd, obligations.amount_due_ntd) AS amount_due_ntd", amount + " AS amount_due_ntd")
-    select = select.replace("       obligations.amount_due_ntd,", "       " + amount + " AS amount_due_ntd,", 1)
+    select = select.replace(f"{effective} AS amount_due_ntd", f"{amount} AS amount_due_ntd", 1)
     select = select.replace("       obligations.due_date,", "       __INSTALLMENT_DUE__ AS due_date,", 1)
     statement = (select + separator + grouped).replace('obligations.due_date', due)
     statement = statement.replace('__INSTALLMENT_DUE__', due)
-    statement = statement.replace(original_balance, remaining.replace(original_balance,controlled_balance))
+    statement = statement.replace(balance, remaining)
     statement = statement.replace("FROM staff_obligations obligations", "FROM staff_obligations obligations LEFT JOIN staff_obligation_installments installments ON installments.obligation_identity=obligations.obligation_identity AND installments.amount_ntd>0")
     statement = statement.replace("GROUP BY obligations.obligation_identity,", "GROUP BY installments.funding_kind,installments.amount_ntd,installments.due_date,obligations.obligation_identity,")
     statement = statement.replace("SELECT obligations.obligation_identity,", "SELECT installments.funding_kind AS installment_funding,"

@@ -22,3 +22,16 @@ NOT EXISTS (
       )
 )
 """
+
+
+def root_accounting_is_closed(connection, case_no: str) -> bool:
+    """Use the same aggregate closure as the accounting list for a known marker."""
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+
+    workspace = build_accounting_workspace(connection, include_staff_availability=False)
+    marker = workspace.state.marker(case_no)
+    return marker is not None and workspace.root_close_balances_cleared(marker)
+
+
+def has_root_accounting_marker_sql(case_no: str) -> str:
+    return f"EXISTS (SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no={case_no})"

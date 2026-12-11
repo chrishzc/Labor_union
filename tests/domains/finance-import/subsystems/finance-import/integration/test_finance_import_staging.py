@@ -31,7 +31,7 @@ class FakeCursor:
             owners = self.staff_cases if "staff_id=%s" in statement else self.client_cases
             self._fetchall = tuple({"case_no": case} for case in owners.get(params[0], ()))
             return
-        if statement.startswith(("SELECT case_no,staff_id AS person_id FROM orders", "SELECT case_no,client_id AS person_id FROM orders")):
+        if statement.startswith(("SELECT candidate.*", "SELECT case_no,client_id AS person_id,")):
             owners = self.staff_cases if "staff_id AS person_id" in statement else self.client_cases
             self._fetchall = tuple({"case_no": case, "person_id": owner} for owner in dict.fromkeys(params)
                                    for case in owners.get(owner, ()))
@@ -1015,5 +1015,5 @@ def test_taishin_subsidy_refund_manual_candidates_exclude_nonopen_and_sort_cross
     assert [row['case_no'] for row in staging.dated_subsidy_refund_candidates(cursor, candidates, '2026-09-05')] == [
         'august', 'october', 'july',
     ]
-    assert "status='open' AND amount_due_ntd>0" in cursor.executed[0][0]
+    assert "o.status='open' AND o.amount_due_ntd>0" in cursor.executed[0][0]
     assert "due_date IS NOT NULL" in cursor.executed[0][0]

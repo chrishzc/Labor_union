@@ -43,6 +43,8 @@ class CoverageReceiptLineage:
     customer_receipt_ids: tuple[int, ...]
     review_preview_fingerprint: str
     target_proofs: tuple[CoverageTargetProof, ...]
+    general_refund_ledger_id: int | None = None
+    general_refund_ntd: int | None = None
 
     def __post_init__(self) -> None:
         ids, proofs = self.customer_receipt_ids, self.target_proofs
@@ -58,6 +60,11 @@ class CoverageReceiptLineage:
                     and _positive_bigint(p.original_event_id) for p in proofs)
             and len({p.obligation_identity for p in proofs}) == len(proofs)
             and len({p.original_event_id for p in proofs}) == len(proofs)
+            and (
+                (self.general_refund_ledger_id is None and self.general_refund_ntd is None)
+                or (_positive_bigint(self.general_refund_ledger_id) and _positive_bigint(self.general_refund_ntd)
+                    and self.general_refund_ledger_id not in ids)
+            )
         ):
             raise SubsidyCoverageReceiptConflict("invalid_subsidy_coverage_source_lineage")
         object.__setattr__(self, "customer_receipt_ids", tuple(sorted(ids)))
@@ -137,13 +144,22 @@ def _key(case_no: str, allocation_id: int, reversal: bool) -> str:
     return f"{_prefix(case_no)}{allocation_id}:{'reverse' if reversal else 'apply'}"
 
 
+def _snapshot_version(payload: CoverageReceiptPayload) -> int:
+    if payload.lineage is None:
+        return 1
+    return 3 if payload.lineage.general_refund_ledger_id is not None else 2
+
+
 def _snapshot(payload: CoverageReceiptPayload) -> str:
     operation = "reverse" if payload.reversal else "apply"
     data = asdict(payload)
-    version = 2 if payload.lineage is not None else 1
+    version = _snapshot_version(payload)
+    # Preserve the immutable bytes/fingerprints of preceding versions.
     if version == 1:
-        # Preserve the immutable bytes/fingerprint of existing v1 receipts.
         del data["lineage"]
+    elif version == 2:
+        del data["lineage"]["general_refund_ledger_id"]
+        del data["lineage"]["general_refund_ntd"]
     return json.dumps(
         {"operation": f"subsidy_coverage_{operation}.v{version}", **data},
         ensure_ascii=False, sort_keys=True, separators=(",", ":"),
@@ -261,13 +277,13 @@ class MySqlClientSubsidyCoverageReceipts:
         self,
         case_no: str,
         *,
-        source_kind: Literal["staff_allocation", "government_receipt", "customer_receipt"],
+        source_kind: Literal["staff_allocation", "government_receipt", "customer_receipt", "general_refund"],
         source_id: int,
         lock: bool = False,
     ) -> tuple[StoredCoverageReceipt, ...]:
         """Resolve only this source's unreversed credits under the caller's case snapshot/lock."""
         if not _positive_bigint(source_id) or source_kind not in (
-            "staff_allocation", "government_receipt", "customer_receipt",
+            "staff_allocation", "government_receipt", "customer_receipt", "general_refund",
         ):
             raise SubsidyCoverageReceiptConflict("invalid_subsidy_coverage_source")
         originals: list[StoredCoverageReceipt] = []
@@ -294,6 +310,8 @@ class MySqlClientSubsidyCoverageReceipts:
                 matches = payload.payout_allocation_id == source_id
             elif source_kind == "government_receipt":
                 matches = payload.government_period_receipt_id == source_id
+            elif source_kind == "general_refund":
+                matches = payload.lineage is not None and payload.lineage.general_refund_ledger_id == source_id
             else:
                 if payload.lineage is None:
                     # Legacy unproven coverage cannot tell us which cash receipt funded it.
@@ -354,6 +372,15 @@ class MySqlClientSubsidyCoverageReceipts:
                     or any((row["case_no"], row["entry_type"], row["reversal_of_entry_id"])
                            != (lineage.case_no, "receipt", None) for row in rows)):
                 raise SubsidyCoverageReceiptConflict("subsidy_coverage_customer_receipt_scope_mismatch")
+            if lineage.general_refund_ledger_id is not None:
+                cursor.execute(
+                    "SELECT id,case_no,entry_type,amount_ntd,reversal_of_entry_id FROM client_ledger_entries "
+                    "WHERE id=%s FOR UPDATE", (lineage.general_refund_ledger_id,),
+                )
+                refund = cursor.fetchone()
+                if (refund is None or (refund["case_no"], refund["entry_type"], refund["amount_ntd"],
+                        refund["reversal_of_entry_id"]) != (lineage.case_no, "refund", lineage.general_refund_ntd, None)):
+                    raise SubsidyCoverageReceiptConflict("subsidy_coverage_general_refund_scope_mismatch")
             marks = ",".join("%s" for _ in events)
             cursor.execute(
                 "SELECT id,case_no,obligation_identity FROM client_obligation_events "
@@ -391,7 +418,7 @@ def _decode(row: dict[str, Any], case_no: str) -> StoredCoverageReceipt:
             snapshot["lineage"] = CoverageReceiptLineage(**lineage)
         payload = CoverageReceiptPayload(**snapshot)
         operation_expected = "reverse" if payload.reversal else "apply"
-        version = 2 if payload.lineage is not None else 1
+        version = _snapshot_version(payload)
         key = _key(case_no, payload.payout_allocation_id, payload.reversal is not None)
         if (row["case_no"] != case_no or payload.case_no != case_no
                 or row["idempotency_key"] != key

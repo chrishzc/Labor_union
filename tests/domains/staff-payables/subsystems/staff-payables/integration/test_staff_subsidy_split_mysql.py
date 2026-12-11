@@ -148,8 +148,8 @@ def counts(c, data):
     return result
 
 
-@pytest.mark.parametrize('existing,prior', [(False,0), (True,0), (False,5000)])
-def test_confirm_missing_plan_and_schedule_atomically_then_subsidy_settles_original(connection, existing, prior):
+@pytest.mark.parametrize('existing,prior,bank', [(False,0,'sinopac'), (True,0,'sinopac'), (False,5000,'sinopac'), (False,0,'legacy')])
+def test_confirm_missing_plan_and_schedule_atomically_then_subsidy_settles_original(connection, existing, prior, bank):
     c = connection
     data = seed(c, installments=existing, customer_terms=True)
     application = build_staff_payout_application(c)
@@ -157,7 +157,7 @@ def test_confirm_missing_plan_and_schedule_atomically_then_subsidy_settles_origi
         old = selected(data, source(c, data, prior), split=False, mode=StaffPayoutDifferenceMode.UNDERPAYMENT)
         checked = application.preview(old, CorrelationId('prior'))
         application.apply(request(old, checked))
-    selection = selected(data, source(c, data, 17935-prior))
+    selection = selected(data, source(c, data, 17935-prior, bank=bank))
     before = counts(c, data)
     checked = application.preview(selection, CorrelationId('preview'))
     assert checked.subsidy_split.subsidy_ntd == 12000
@@ -263,6 +263,8 @@ def test_unsafe_or_stale_split_cannot_partially_save(connection,kind):
             application.preview(selection, CorrelationId('blocked'))
         if kind == 'customer_amount_conflict':
             assert failure.value.error.code == 'staff_subsidy_split_amount_conflict'
+            assert failure.value.error.domain_blockers == ('staff_subsidy_split_customer_self_pay_exceeded',)
+            assert '客戶實收超過' in failure.value.error.message
     else:
         checked=application.preview(selection,CorrelationId('stale'))
         if kind=='subsidy_changed':

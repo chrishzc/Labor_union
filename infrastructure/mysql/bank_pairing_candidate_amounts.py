@@ -1,5 +1,7 @@
 from collections import defaultdict
 
+from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
+
 from infrastructure.mysql.staff_payable_correction_sql import (
     effective_staff_obligation_amount,
     selectable_staff_obligation,
@@ -68,6 +70,7 @@ def _staff_rows(cursor, keys):
             + " AND h.obligation_payroll_version=o.payroll_version "
             "WHERE o.direction='payable_to_staff' AND o.obligation_kind='service_pay' "
             "AND " + selectable_staff_obligation("o")
+            + " AND " + root_obligation_is_open_sql("o.case_no", "o.obligation_identity", include_legacy=True)
             + f" AND (o.case_no,o.staff_id) IN ({placeholders})",
             params,
         )
@@ -84,7 +87,8 @@ def _client_rows(cursor, keys):
             "FROM client_obligations o JOIN orders ON orders.case_no=o.case_no "
             "WHERE o.direction='payable_to_client' "
             "AND o.obligation_type IN ('refund','adjustment','subsidy_return') "
-            + f"AND (o.case_no,orders.client_id) IN ({placeholders})",
+            + "AND " + root_obligation_is_open_sql("o.case_no", "o.obligation_identity", include_legacy=True)
+            + f" AND (o.case_no,orders.client_id) IN ({placeholders})",
             params,
         )
         for row in cursor.fetchall():

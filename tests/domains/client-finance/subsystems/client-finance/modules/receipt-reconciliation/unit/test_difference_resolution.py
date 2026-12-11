@@ -195,15 +195,15 @@ class _ReconcileCursor:
 
 
 @pytest.mark.parametrize(('scheme', 'conflict', 'expected'), (
-    ('unknown', False, None), ('split', True, None), ('split', False, -9600),
-    ('advance', False, 2400),
+    ('unknown', False, None), ('split', True, None), ('split', False, (2400, True)),
+    ('advance', False, (14400, False)), ('direct', False, (14400, False)),
 ))
 def test_completed_refund_waits_for_effective_scheme(
-    monkeypatch: pytest.MonkeyPatch, scheme: str, conflict: bool, expected: int | None,
+    monkeypatch: pytest.MonkeyPatch, scheme: str, conflict: bool, expected: tuple[int, bool] | None,
 ) -> None:
     from types import SimpleNamespace
     from infrastructure.mysql import accounting_workspace_repository as workspace_owner
-    from infrastructure.mysql.client_difference_repository import _completed_refund_balance
+    from infrastructure.mysql.client_difference_repository import query_completed_refund_payable
 
     cursor = _ReconcileCursor((), {})
     cursor.subsidy = 12000
@@ -215,8 +215,10 @@ def test_completed_refund_waits_for_effective_scheme(
     monkeypatch.setattr(workspace_owner, 'build_accounting_workspace',
                         lambda *args, **kwargs: SimpleNamespace(query=query))
 
-    assert _completed_refund_balance(cursor, 'case', [(14400, 12000, 0)], 2400, unallocated_cash=0) == expected
-    assert _completed_refund_balance(cursor, 'case', [(14400, 0, 12000)], 2400, unallocated_cash=0) == 0
+    payable = query_completed_refund_payable(cursor, 'case', 14400)
+    assert (None if payable is None else (payable.amount_ntd, payable.uses_split_self_pay)) == expected
+    if scheme == 'split' and not conflict:
+        assert query_completed_refund_payable(cursor, 'case', 2399) is None
 
 
 def _stage(identity, kind, effective):

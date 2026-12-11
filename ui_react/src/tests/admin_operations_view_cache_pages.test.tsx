@@ -52,7 +52,7 @@ const sampleCaseListPage: FinanceCaseListPage = {
   total_count: 1,
   next_cursor: null,
   unknown_timeline_count: 0,
-  unresolved_accounting_count: 0,
+  unresolved_accounting_count: 0, unresolved_accounting_case_nos: [],
 };
 
 describe('AdminOperationsViewProvider cache & SWR behavior', () => {
