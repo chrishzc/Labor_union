@@ -53,7 +53,10 @@ def client(database):
     app.include_router(pricing_router)
     app.include_router(bootstrap_router)
     from api.routes.historical_service_accounting import router as historical_router
+    from api.routes.order_terms import router as terms_router
+
     app.include_router(historical_router)
+    app.include_router(terms_router)
     app.dependency_overrides[require_system_admin] = lambda: AdminPrincipal(id=None, username="pricing-test", display_name="Synthetic pricing test", role="system_admin")
     with TestClient(app) as client:
         yield client
@@ -86,6 +89,76 @@ def seed_case(case_no, identity="補助市民"):
         connection.commit()
     finally:
         connection.close()
+
+
+
+@pytest.mark.parametrize(('survey_count', 'corrections', 'hourly_rate'), [
+    (None, {}, 300),
+    (None, {'multi_birth_count': None}, 300),
+    ('雙胞胎', {'multi_birth_count': ' \t '}, 450),
+    ('單胞胎', {'multi_birth_count': '雙胞胎'}, 450),
+], ids=['missing', 'null', 'blank-inherits-twins', 'explicit-twins'])
+def test_historical_accounting_terms_pricing_with_unrecorded_birth_count(
+    client, survey_count, corrections, hourly_rate,
+):
+    from infrastructure.mysql.pricing_configuration_repository import load_case_pricing
+    from infrastructure.mysql.order_terms_read_model import select_order
+    from tests.domains.orders.subsystems.orders.integration.test_order_terms_empty_service_time_disposable_mysql import _seed
+
+    revision = client.get('/api/v1/accounting-pricing').json()['data']['revision']
+    case_no = 'terms-birth-' + uuid4().hex[:12]
+    bound = post(client, '/api/v1/accounting-pricing/policies', {
+        'policy': policy(), 'expected_revision': revision,
+    }, case_no + ':policy')['revision']
+    survey = {} if survey_count is None else {'特殊計費:胎數': survey_count}
+    with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+        _seed(connection, empty_service_time=False, case_no=case_no)
+        cursor.execute("UPDATE clients SET service_type='連續服務' WHERE case_no=%s", (case_no,))
+        cursor.execute('UPDATE orders SET pricing_policy_id=%s WHERE case_no=%s', (bound, case_no))
+        cursor.execute(
+            "INSERT INTO beclass_records(bound_case_no,record_origin,survey_details) VALUES(%s,'admin_manual',%s)",
+            (case_no, json.dumps(survey)),
+        )
+        if corrections:
+            cursor.execute(
+                "INSERT INTO beclass_record_correction_states "
+                "(beclass_record_id,aggregate_version,effective_values_json,updated_by) VALUES(%s,1,%s,'synthetic')",
+                (cursor.lastrowid, json.dumps(corrections)),
+            )
+        connection.commit()
+
+    path = f'/api/v1/orders/{case_no}/terms'
+    queried = client.get(path)
+    assert queried.status_code == 200, queried.text
+    query = queried.json()['data']
+    proposed = {
+        **query['terms'],
+        'service_time': {'start_time': '09:00:00', 'end_time': '17:30:00', 'end_day_offset': 0},
+    }
+    preview = post(client, path + '/preview', {'proposed_terms': proposed}, case_no + ':preview')
+    receipt = post(client, path + '/apply', {
+        'proposed_terms': proposed,
+        'expected_order_version': query['order_version'],
+        'expected_scheduling_version': query['scheduling_version'],
+        'expected_client_finance_version': preview['client_finance_version'],
+        'expected_payroll_version': preview['payroll_version'],
+        'preview_fingerprint': preview['preview_fingerprint'],
+        'requires_formal_apply': preview['requires_formal_apply'],
+    }, case_no + ':apply')
+    assert receipt['order_version'] == query['order_version'] + 1
+    assert client.get(path).json()['data']['terms'] == proposed
+    with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+        terms = load_case_pricing(cursor, select_order(cursor, case_no))
+        assert terms.client.covered == terms.payroll.covered == hourly_rate
+        cursor.execute(
+            "SELECT b.survey_details,s.effective_values_json FROM beclass_records b "
+            "LEFT JOIN beclass_record_correction_states s ON s.beclass_record_id=b.id WHERE b.bound_case_no=%s",
+            (case_no,),
+        )
+        row = cursor.fetchone()
+        assert json.loads(row['survey_details']) == survey
+        stored = row['effective_values_json']
+        assert (json.loads(stored) if stored else {}) == corrections
 
 
 def seed_historical_accounting_case(case_no, identity, hours, cap, *, with_staff=False):
@@ -3282,8 +3355,12 @@ def test_historical_accounting_completed_pricing_settled_subsidy_is_pending_with
         connection.close()
 
 
-@pytest.mark.parametrize(('explicit_manual', 'bound_policy'), [(False, True), (True, True), (True, False)])
-def test_historical_accounting_completed_birth_forward_reverse_uses_bound_policy_and_preserves_sources(client, explicit_manual, bound_policy):
+@pytest.mark.parametrize(('explicit_manual', 'bound_policy', 'before_missing'), [
+    (False, True, False), (True, True, False), (True, False, False), (False, True, True),
+])
+def test_historical_accounting_completed_birth_forward_reverse_uses_bound_policy_and_preserves_sources(
+    client, explicit_manual, bound_policy, before_missing,
+):
     from infrastructure.mysql.beclass_correction_repository import MySqlBeClassCorrectionRepository
     from infrastructure.mysql.beclass_financial_sync import MySqlBeClassFinancialSync
     from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
@@ -3302,6 +3379,8 @@ def test_historical_accounting_completed_birth_forward_reverse_uses_bound_policy
             cursor.execute('UPDATE orders SET pricing_policy_id=%s WHERE case_no=%s', (bound if bound_policy else None, case_no))
             if not explicit_manual:
                 cursor.execute('UPDATE orders SET pricing_override_event_id=NULL WHERE case_no=%s', (case_no,))
+            if before_missing:
+                cursor.execute("UPDATE beclass_records SET survey_details='{}' WHERE bound_case_no=%s", (case_no,))
             cursor.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,debit,direction,"
                            "currency,classification_type,bank_references,warnings,raw_payload) "
                            "VALUES(%s,'taishin','2026-11-15',14000,'outgoing','TWD','staff_payout','{}','[]','{}')", (uuid4().hex * 2,))
@@ -3328,6 +3407,9 @@ def test_historical_accounting_completed_birth_forward_reverse_uses_bound_policy
         for version, birth_count, amount in ((0, '雙胞胎', 14000 if explicit_manual else 18000), (1, '單胞胎', 14000)):
             changes = {'multi_birth_count': birth_count}
             preview = workflow.preview(case_no, changes, ExpectedVersion(version))
+            if before_missing and version == 0:
+                assert preview.before['multi_birth_count'] is None
+                assert 'historical_pricing_birth_original_value_required' not in preview.historical_pricing.impact.pending
             assert [person.after_amount for person in preview.historical_pricing.impact.persons] == [amount, amount]
             assert historical_completed_immutable_snapshot(case_no) == immutable
             key = IdempotencyKey(case_no + ':birth:' + str(version))

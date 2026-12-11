@@ -22,7 +22,10 @@ _CORRECTED_BIRTH_COUNT = "JSON_UNQUOTE(JSON_EXTRACT(bcs.effective_values_json, '
 _SOURCE_BIRTH_COUNT = """TRIM(JSON_UNQUOTE(JSON_EXTRACT(br.survey_details, '$."特殊計費:胎數"')))"""
 _BIRTH_COUNT_VALUE = (
     "COALESCE("
-    f"CASE WHEN JSON_VALID(bcs.effective_values_json) THEN {_CORRECTED_BIRTH_COUNT} END,"
+    "CASE WHEN JSON_VALID(bcs.effective_values_json) "
+    "AND JSON_TYPE(JSON_EXTRACT(bcs.effective_values_json, '$.multi_birth_count')) <> 'NULL' "
+    f"AND NOT REGEXP_LIKE({_CORRECTED_BIRTH_COUNT}, '^[[:space:]]*$') "
+    f"THEN {_CORRECTED_BIRTH_COUNT} END,"
     f"CASE WHEN JSON_VALID(br.survey_details) THEN {_SOURCE_BIRTH_COUNT} END)"
 )
 BIRTH_COUNT_SQL = (
@@ -98,7 +101,7 @@ def load_explicit_case_service_rate(
 
 def _explicit_birth_count(payload: object) -> str | None:
     value = _mapping(payload).get("multi_birth_count")
-    return str(value) if value in {"單胞胎", "雙胞胎"} else None
+    return value if isinstance(value, str) and value in {"單胞胎", "雙胞胎"} else None
 
 
 def _resolved_case_service_rate(

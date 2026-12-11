@@ -196,8 +196,16 @@ describe('AccountingParametersBar component', () => {
 
     rerender(<AccountingParametersBar caseNo={mockPricing.case_no}
       pricing={mockPricing} multiBirthCount={null} onOpenEdit={vi.fn()} />);
-    expect(screen.getByText(/胎數待確認/)).toBeVisible();
-    expect(screen.queryByText(/單胞胎|雙胞胎/)).not.toBeInTheDocument();
+    expect(screen.getByText('單胞胎（預設）')).toBeVisible();
+    expect(screen.queryByText('雙胞胎')).not.toBeInTheDocument();
+  });
+});
+
+describe('AccountingParametersCard birth count', () => {
+  it('displays the singleton default without claiming a registered birth count', () => {
+    render(<AccountingParametersCard caseNo={mockPricing.case_no} pricing={mockPricing} multiBirthCount={null} />);
+    expect(screen.getByText('單胞胎（預設）')).toBeVisible();
+    expect(screen.queryByText('胎數待確認')).not.toBeInTheDocument();
   });
 });
 
@@ -426,10 +434,13 @@ describe('AccountingParametersDrawer component', () => {
       mockPricing.revision, expect.any(String), expect.any(String));
   });
 
+  const editableUnrecorded = registryBirthCount('單胞胎');
+  editableUnrecorded.beclass.values!.multi_birth_count = null;
   it.each([
-    ['服務開始後胎數鎖定', registryBirthCount('單胞胎', false)],
-    ['正式胎數待確認', registryBirthCount(null)],
-  ])('單改費率不更正胎數（%s）', async (_scenario, detail) => {
+    ['服務開始後胎數鎖定', registryBirthCount('單胞胎', false), false],
+    ['未綁定問卷，仍依單胞胎計價', registryBirthCount(null), false],
+    ['已綁定問卷，尚未正式登錄胎數', editableUnrecorded, true],
+  ] as const)('單改費率不更正胎數（%s）', async (_scenario, detail, birthEditable) => {
     vi.mocked(clientRegistryClient.query).mockResolvedValue(detail);
     vi.mocked(accountingPricingClient.queryCase).mockResolvedValue(mockPricing);
     vi.mocked(accountingPricingClient.applyCase).mockResolvedValue({ revision: 2 });
@@ -437,7 +448,10 @@ describe('AccountingParametersDrawer component', () => {
     render(<AccountingParametersDrawer caseNo={mockPricing.case_no} isOpen
       onClose={handleClose} onCommitted={vi.fn()} />);
 
-    expect(await screen.findByRole('button', { name: /雙胞胎/ })).toBeDisabled();
+    const twins = await screen.findByRole('button', { name: /雙胞胎/ });
+    if (birthEditable) expect(twins).toBeEnabled();
+    else expect(twins).toBeDisabled();
+    expect(screen.getByRole('button', { name: /單胞胎/, pressed: true })).toBeVisible();
     expect(screen.queryByRole('button', { name: /雙胞胎/, pressed: true })).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('補助用盡後月嫂時薪'), { target: { value: '420' } });
     fireEvent.click(screen.getByRole('button', { name: '儲存本案帳務參數並重算' }));

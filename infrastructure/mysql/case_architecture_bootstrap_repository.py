@@ -21,7 +21,7 @@ from domains.bootstrap.case_architecture import (
     RatePolicyFacts,
     payroll_policy_kind_for_case,
 )
-from domains.case_import.order_information import project_order_information
+from domains.case_import.order_information import is_unset_multi_birth_count, project_order_information
 from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.identities import IdempotencyKey
 from shared_kernel.money import MoneyNTD
@@ -342,9 +342,10 @@ def _effective_multi_birth_count(row) -> str | None:
         raise ValueError("beclass_correction_state_invalid")
     if isinstance(corrections, Mapping) and "multi_birth_count" in corrections:
         value = corrections["multi_birth_count"]
-        if value not in {"單胞胎", "雙胞胎"}:
-            raise ValueError("beclass_multi_birth_count_invalid")
-        return value
+        if not is_unset_multi_birth_count(value):
+            if not isinstance(value, str) or value not in {"單胞胎", "雙胞胎"}:
+                raise ValueError("beclass_multi_birth_count_invalid")
+            return value
     return _multi_birth_count(row.get("survey_details"))
 
 
