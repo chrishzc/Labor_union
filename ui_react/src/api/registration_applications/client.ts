@@ -77,6 +77,21 @@ export const registrationApplicationsClient = {
     if (result.registration_id !== id) throw new Error('申請回應編號不一致。');
     return result;
   },
+
+  async passbookImage(id: number, imagePath: string, signal: AbortSignal): Promise<Blob> {
+    const expectedPath = `${path}/${id}/passbook-image`;
+    if (!Number.isSafeInteger(id) || id <= 0 || imagePath !== expectedPath) {
+      throw new Error('存摺封面連結與申請不一致。');
+    }
+    const image = await transport.get<Blob>(expectedPath, {
+      ...options(), signal, responseType: 'blob', cache: 'no-store',
+      headers: { Accept: 'image/jpeg, image/png, image/webp' },
+    });
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(image.type) || image.size === 0) {
+      throw new Error('存摺封面格式無法讀取。');
+    }
+    return image;
+  },
   async reject(application: RegistrationApplication): Promise<RegistrationApplication> {
     const result = decodePayload(envelope(view), await transport.post(`${path}/${application.registration_id}/reject`,
       { expected_version: application.version }, options())).data;
