@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { notificationOptions, notificationFailure } from '../api/line_notifications/notification_tasks_client';
 import { transport } from '../api/shared/transport';
+import { ApiDecodeError, formatApiMutationError, isDefinitiveApiMutationRejection } from '../api/shared/typed_errors';
 import { useUnsavedDraft } from './UnsavedChanges';
 import './TaskOperation.css';
 import { lineDeliveryQueryClient } from '../api/line_delivery/line_delivery_query_client';
-import type { LineDeliveryDetail } from '../api/line_delivery/line_delivery_query_schemas';
+import { LineDeliveryStatusSchema, type LineDeliveryDetail } from '../api/line_delivery/line_delivery_query_schemas';
 import { LineNotificationFailureActions } from './LineNotificationFailureActions';
 import { formatTaipeiDateTime } from '../shared/taipeiTime';
 import { z } from 'zod';
@@ -14,7 +15,7 @@ const sourceLabel=(source:string)=>({finance:'帳務通知',identity:'身分通�
 
 const actionResultSchema = z.object({
   task_id: z.number().int().positive(),
-  status: z.string(),
+  status: LineDeliveryStatusSchema,
 });
 
 export function LineDeliveryTaskActions({id,onCommitted,surface='detail'}:{
@@ -29,6 +30,7 @@ export function LineDeliveryTaskActions({id,onCommitted,surface='detail'}:{
   const locked=useRef(false);
   const [recoveryError,setRecoveryError]=useState('');
   const [notice,setNotice]=useState('');
+  const [operationError,setOperationError]=useState('');
   const storageKey=`line-delivery-close:${id}`;
   const retryStorageKey=`line-delivery-retry:${id}`;
   useEffect(()=>{
@@ -59,27 +61,64 @@ export function LineDeliveryTaskActions({id,onCommitted,surface='detail'}:{
       : view?.handling.allowed_actions.some(item => item === 'cancel' || item === 'close') || intent.current?.action === 'cancel';
     if(locked.current || recoveryError || !allowed)return;
     if(intent.current && intent.current.action!==action){setError('前次操作結果尚未確認，請重新核對原操作。');return;}
-    locked.current=true;setBusy(true);setError('');setNotice('');
-    intent.current??={action,key:crypto.randomUUID(),reason:reason.trim()};
+    locked.current=true;setBusy(true);setError('');setOperationError('');setNotice('');
+    const priorIntent = intent.current;
+    const operation = priorIntent ?? { action, key: crypto.randomUUID(), reason: reason.trim() };
+    intent.current = operation;
+    const operationStorageKey = action === 'cancel' ? storageKey : retryStorageKey;
+    const marker = action === 'cancel' ? JSON.stringify({...operation,task_id:id}) : operation.key;
+    const clearOperation = () => {
+      if (sessionStorage.getItem(operationStorageKey) === marker) sessionStorage.removeItem(operationStorageKey);
+      if (intent.current === operation) intent.current = null;
+      setReview(false);
+    };
+    const refresh = () => { setView(null); setRevision(value=>value+1); };
     try {
-      if(action==='cancel')sessionStorage.setItem(storageKey,JSON.stringify({...intent.current,task_id:id}));
-      else sessionStorage.setItem(retryStorageKey,intent.current.key);
-      const raw = await transport.post<{data:unknown}>(`/api/v1/line/tasks/${id}/${action}`,{
-        reason:intent.current.reason,idempotency_key:intent.current.key,correlation_id:intent.current.key,
-      },notificationOptions());
-      const result = actionResultSchema.parse(raw.data);
-      if(result.task_id !== id || (action === 'cancel' && result.status !== 'cancelled')) throw new Error('scope mismatch');
-      sessionStorage.removeItem(action === 'cancel' ? storageKey : retryStorageKey);
-      intent.current=null;setReview(false);setReason('');
+      try {
+        sessionStorage.setItem(operationStorageKey, marker);
+      } catch {
+        intent.current = priorIntent;
+        setOperationError(priorIntent
+          ? '無法保存原操作識別，未送出核對請求；前次操作結果仍待確認。'
+          : '無法保留本次操作識別，未送出請求。請重新核對後再操作。');
+        return;
+      }
+      try {
+        const path = `/api/v1/line/tasks/${id}/${action}`;
+        const raw = await transport.post<{data:unknown}>(path,{
+          reason:operation.reason,idempotency_key:operation.key,correlation_id:operation.key,
+        },notificationOptions());
+        const result = actionResultSchema.safeParse(raw?.data);
+        if(!result.success || result.data.task_id !== id || (action === 'cancel' && result.data.status !== 'cancelled')) {
+          throw new ApiDecodeError(path, [{path:'data',message:'LINE delivery action response does not match the request'}]);
+        }
+      } catch (error) {
+        // A refusal on replay can precede receipt lookup (e.g. auth, validation, or a missing task).
+        // It does not tell us whether the earlier request committed.
+        if (!priorIntent && isDefinitiveApiMutationRejection(error)) {
+          clearOperation();
+          setOperationError(`本次操作未套用。${formatApiMutationError(error)}請核對重新查詢的寄送狀態，再決定是否操作。`);
+          refresh();
+        } else {
+          setOperationError(`${formatApiMutationError(error) ?? ''}尚未確認操作完成；重新確認會沿用原操作識別。`);
+        }
+        return;
+      }
+      clearOperation();
+      setReason('');
       setNotice(action === 'retry' ? '已受理重送，請核對最新寄送狀態。' : '已受理停止寄送。');
-      setRevision(value=>value+1);
-      await onCommitted();
-    }catch(error){setError('尚未確認操作完成，請重新核對；重送會沿用原操作識別。'+notificationFailure(error));}
-    finally{locked.current=false;setBusy(false);}
+      refresh();
+      try {
+        await onCommitted();
+      } catch {
+        setOperationError('操作已受理，但未能更新相關畫面。請重新核對寄送狀態，不必重送原操作。');
+      }
+    } finally {locked.current=false;setBusy(false);}
   };
   const handling=view?.handling;
   return <section aria-label="寄送工作處理"><h3>{view ? sourceLabel(view.task.source_type) : '核對寄送狀態'}</h3>
     {error && <p role="alert">{error}</p>}
+    {operationError && <p role="alert">{operationError}</p>}
     {recoveryError && <p role="alert">{recoveryError}</p>}
     {notice && <p role="status">{notice}</p>}
     {intent.current?.action==='cancel' && <button className="np-button" disabled={busy || !!recoveryError} onClick={()=>void control('cancel')}>核對前次結清結果</button>}

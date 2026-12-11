@@ -1650,6 +1650,19 @@ const identityReviewTypeLabels = {
   admin_binding: "工會人員綁定異常",
 };
 
+const reviewStatusLabels = {
+  pending: "待審核",
+  approved: "已核准",
+  rejected: "已退回",
+  cancelled: "已取消",
+  expired: "已逾期",
+};
+
+const reviewOutcomeLabels = {
+  created: "審核結果已保存",
+  existing: "已讀回原審核結果，未重複處理。",
+};
+
 function reviewCard(review) {
   const card = document.createElement("div");
   card.className = "card";
