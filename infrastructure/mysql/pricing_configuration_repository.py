@@ -524,13 +524,14 @@ def _current_pricing_total(
         return None
     if shortening is not None:
         start, end = order.get("actual_start_date"), order.get("actual_end_date")
-        if start is None or end is None or len(days) != order["service_days"]:
+        if (start is None or end is None
+                or sum((day.hours(daily_hours) for day in days), Decimal(0)) != int(order["service_days"]) * daily_hours):
             return None
         if any(not start <= day.service_date <= end for day in days):
             return None
-    gross = calculate_case_total_amount(pricing, tuple((daily_hours, day.is_double_pay) for day in days), floor)
+    gross = calculate_case_total_amount(pricing, tuple((day.hours(daily_hours), day.is_double_pay) for day in days), floor)
     return gross + calculate_holiday_premium(pricing, tuple(
-        (daily_hours, day.holiday_hour_segments or ((Decimal(0), day.holiday_hours),)) for day in days
+        (day.hours(daily_hours), day.holiday_hour_segments or ((Decimal(0), day.holiday_hours),)) for day in days
     ))
 
 
@@ -1693,7 +1694,7 @@ class MySqlPricingConfigurationRepository:
             frozen = load_frozen_holiday_amounts(cursor, case_no, lock=lock)
             shortening = find_service_shortening_pricing_basis(cursor, order, lock=lock) if frozen is not None else None
             frozen_total = load_frozen_holiday_case_total(cursor, case_no, shortening=shortening) if frozen is not None else None
-            days = tuple(PricingServiceDay(day.service_date, Decimal(str(finance.service_hours_per_day)), day.is_double_pay,
+            days = tuple(PricingServiceDay(day.service_date, day.hours(finance.service_hours_per_day), day.is_double_pay,
                 day.holiday_hours, day.holiday_hour_segments) for day in finance.charge_days)
             if not include_payroll:
                 return CasePricingFacts(

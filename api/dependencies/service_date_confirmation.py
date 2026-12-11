@@ -36,6 +36,14 @@ def get_service_date_adjustment_workflow():
         connection.close()
 
 
+def get_service_date_adjustment_history():
+    connection = get_connection()
+    try:
+        yield MySqlServiceDateAdjustmentRepository(connection).history
+    finally:
+        connection.close()
+
+
 def get_service_date_confirmation_workflow():
     connection = get_connection()
     try:

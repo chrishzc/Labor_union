@@ -519,6 +519,8 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
   const attributionOpen = attributionOpenOverride ?? (openUpcomingStaffing || autoOpenAttribution);
   const attributionPanel = attributionOpen && currentServiceSegments.length > 0
     ? <OrderServiceAttributionPanel key={caseNo} caseNo={caseNo} segments={currentServiceSegments}
+        schedulingVersion={assignmentPlan.status === 'ready' ? assignmentPlan.data.scheduling_version : undefined}
+        defaultDayHours={detail.status === 'ready' ? detail.data.service_hours_per_day ?? undefined : undefined}
         completed={completedService} upcomingOnly={!completedService && (intakeOrderStatus === '訂單成立' || openUpcomingStaffing)}
         onBusyChange={onOperationBusyChange} onSaved={() => {
           setAttributionOpenOverride(false);

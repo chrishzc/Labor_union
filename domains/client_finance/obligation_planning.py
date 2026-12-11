@@ -15,8 +15,9 @@ from domains.client_finance.reconciliation import PaymentStage
 from domains.orders.terms import OrderTerms
 from domains.orders.floor_fee import prorate_floor_fee
 from domains.client_finance.subsidy_advance import subsidy_advance_due_date
-from domains.client_finance.pricing_policy import CasePricingTerms
+from domains.client_finance.pricing_policy import CasePricingTerms, calculate_holiday_premium
 from domains.client_finance.subsidy_coverage import (
+    DailyScheduleVolume,
     FullSubsidyCashSettlement,
     FullSubsidyClientCash,
     derive_subsidy_coverage,
@@ -59,6 +60,7 @@ class ClientChargeDay:
     is_double_pay: bool
     holiday_hours: Decimal = Decimal(0)
     holiday_hour_segments: tuple[tuple[Decimal, Decimal], ...] = ()
+    service_hours: Decimal | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.service_date, date):
@@ -67,6 +69,13 @@ class ClientChargeDay:
             raise ValueError("client_holiday_hours_invalid")
         if not isinstance(self.is_double_pay, bool):
             raise TypeError("client charge double-pay marker must be bool")
+        if self.service_hours is not None and (
+            not isinstance(self.service_hours, Decimal) or not self.service_hours.is_finite() or self.service_hours <= 0
+        ):
+            raise ValueError("client_charge_service_hours_invalid")
+
+    def hours(self, default_hours: float | int | Decimal) -> Decimal:
+        return self.service_hours if self.service_hours is not None else Decimal(str(default_hours))
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +144,15 @@ class ClientFinanceTermsFacts:
     confirmed_subsidy_amount: MoneyNTD | None = None
     full_subsidy_client_cash: FullSubsidyClientCash | None = None
     actual_end_date: date | None = None
+
+    @property
+    def charge_volume(self) -> DailyScheduleVolume:
+        return DailyScheduleVolume(tuple((day.hours(self.service_hours_per_day), day.is_double_pay)
+                                         for day in self.charge_days))
+
+    @property
+    def total_charge_hours(self) -> Decimal:
+        return sum((hours for hours, _ in self.charge_volume.days), Decimal(0))
 
     def __post_init__(self) -> None:
         _validate_identity(self.case_no, "case number")
@@ -727,7 +745,7 @@ def build_client_finance_cancellation_impact(
         cancellation_source,
         cancellation_terms,
         service_dates,
-        candidate,
+        facts,
     )
     if plan is None:
         return candidate
@@ -750,9 +768,7 @@ def _earned_confirmed_split_subsidy(source: ClientFinanceTermsSourceFacts, facts
     if (confirmed is None or confirmed <= 0 or not facts.charge_days
             or facts.pricing is None or any(day.is_double_pay for day in facts.charge_days)):
         return None
-    days = len(facts.charge_days)
-    daily_hours = Decimal(str(facts.service_hours_per_day))
-    earned = facts.pricing.subsidy_return(daily_hours * days, service_days=days, daily_hours=daily_hours)
+    earned = facts.pricing.subsidy_return_for_volume(facts.charge_volume)
     return min(confirmed, earned) if earned > 0 else None
 
 
@@ -851,7 +867,7 @@ def _cancellation_subsidy_return_plan(
     source_facts,
     order_terms,
     service_dates,
-    candidate,
+    facts: ClientFinanceTermsFacts,
 ):
     if not source_facts.existing_subsidy_return_count:
         return None  # Cancellation does not prove that subsidy is payable to the customer.
@@ -861,9 +877,9 @@ def _cancellation_subsidy_return_plan(
                 subsidy_advance_due_date(order_terms.planned_start_date))
         return None
     if source_facts.pricing is not None:
-        amount = source_facts.pricing.subsidy_return(
-            Decimal(len(service_dates)) * Decimal(str(order_terms.service_hours_per_day))
-        )
+        amount = (source_facts.pricing.subsidy_return_for_volume(facts.charge_volume)
+                  if any(day.service_hours is not None for day in facts.charge_days)
+                  else source_facts.pricing.subsidy_return(facts.total_charge_hours))
         if amount == 0 and not source_facts.existing_subsidy_return_count:
             return None
         return ClientSubsidyReturnPlan(
@@ -878,9 +894,7 @@ def _cancellation_subsidy_return_plan(
     }.get(identity_status)
     if hour_cap is None:
         return None
-    actual_hours = Decimal(len(service_dates)) * Decimal(
-        str(order_terms.service_hours_per_day)
-    )
+    actual_hours = facts.total_charge_hours
     amount = min(hour_cap, actual_hours) * Decimal(
         source_facts.payment_terms.client_hourly_rate.amount
     )
@@ -927,18 +941,24 @@ def _materialize_terms_facts(source_facts, order_terms, scheduling):
     if source_facts.case_no != scheduling.case_no:
         raise ValueError("Client Finance and Scheduling case numbers must match")
     service_dates = _scheduling_service_dates(scheduling)
-    return _terms_facts_from_service_dates(source_facts, order_terms, service_dates)
+    overrides = {
+        day: Decimal(hours)
+        for assignment in scheduling.assignments
+        for day, hours in assignment.service_hours_overrides
+    }
+    return _terms_facts_from_service_dates(source_facts, order_terms, service_dates, overrides=overrides)
 
 
-def _terms_facts_from_service_dates(source_facts, order_terms, service_dates):
-    charge_days = tuple(replace(day, is_double_pay=day.service_date in source_facts.double_pay_dates)
+def _terms_facts_from_service_dates(source_facts, order_terms, service_dates, *, overrides=None):
+    charge_days = tuple(replace(day, is_double_pay=day.service_date in source_facts.double_pay_dates,
+                                service_hours=(overrides or {}).get(day.service_date))
                         for day in _charge_days(service_dates))
     client_service_charge_waived = False
     if source_facts.identity_status is not None and source_facts.pricing is None:
         coverage = derive_subsidy_coverage(
             source_facts.identity_status,
-            Decimal(str(order_terms.service_days))
-            * Decimal(str(order_terms.service_hours_per_day)),
+            sum((day.hours(order_terms.service_hours_per_day) for day in charge_days), Decimal(0))
+            if overrides else Decimal(str(order_terms.service_days)) * Decimal(str(order_terms.service_hours_per_day)),
             Decimal(order_terms.floor_fee.amount),
         )
         client_service_charge_waived = coverage.is_full_subsidy_order
@@ -982,11 +1002,13 @@ def confirmed_zero_payment_stages(facts: ClientFinanceTermsFacts) -> frozenset[P
 def _build_stage_plans(
     facts: ClientFinanceTermsFacts,
 ) -> tuple[ClientStagePlan, ...]:
-    deposit_days, first_days, second_days = _split_charge_days(facts)
+    full_subsidy = _full_subsidy(facts)
+    charges = _daily_charges(facts)
+    deposit_days, first_days, second_days = _split_charge_days(facts, charges)
     return (
-        _stage_plan(facts, PaymentStage.DEPOSIT, deposit_days, facts.floor_fee),
-        _stage_plan(facts, PaymentStage.FIRST, first_days, MoneyNTD(0)),
-        _stage_plan(facts, PaymentStage.SECOND, second_days, MoneyNTD(0)),
+        _stage_plan(facts, PaymentStage.DEPOSIT, deposit_days, facts.floor_fee, charges, full_subsidy),
+        _stage_plan(facts, PaymentStage.FIRST, first_days, MoneyNTD(0), charges, full_subsidy),
+        _stage_plan(facts, PaymentStage.SECOND, second_days, MoneyNTD(0), charges, full_subsidy),
     )
 
 
@@ -1015,7 +1037,7 @@ def _validate_precontract_deposit_action(action: ClientObligationAction) -> None
         raise ValueError("precontract_deposit_obligation_conflict")
 
 
-def _split_charge_days(facts):
+def _split_charge_days(facts, charges: dict[date, MoneyNTD]):
     deposit_count = facts.payment_terms.deposit_service_days
     if deposit_count and not facts.charge_days:
         raise ValueError("deposit service days exceed official service days")
@@ -1028,7 +1050,20 @@ def _split_charge_days(facts):
         and normalize_subsidy_policy_identity(facts.identity_status or "") == "補助市民"
     ) or (facts.pricing is not None and facts.pricing.deposit_service_days is not None)
     if uses_payable_days:
-        charge_days = tuple(day for day in charge_days if not _daily_charge(facts, day).is_zero)
+        charge_days = tuple(day for day in charge_days if not charges[day.service_date].is_zero)
+    if any(day.service_hours is not None for day in facts.charge_days):
+        # Date adjustments can split one contracted service day across multiple
+        # calendar dates. Keep the original stage capacity in service hours.
+        agreed_daily_hours = Decimal(str(facts.service_hours_per_day))
+        deposit_limit = deposit_count * agreed_daily_hours
+        first_limit = deposit_limit + _FIRST_PAYMENT_MAXIMUM_DAYS * agreed_daily_hours
+        stages: tuple[list[ClientChargeDay], list[ClientChargeDay], list[ClientChargeDay]] = ([], [], [])
+        consumed = Decimal(0)
+        for day in charge_days:
+            stage = 0 if consumed < deposit_limit else 1 if consumed < first_limit else 2
+            stages[stage].append(day)
+            consumed += day.hours(agreed_daily_hours)
+        return tuple(stages[0]), tuple(stages[1]), tuple(stages[2])
     first_end = deposit_count + _FIRST_PAYMENT_MAXIMUM_DAYS
     return (
         charge_days[:deposit_count],
@@ -1037,11 +1072,10 @@ def _split_charge_days(facts):
     )
 
 
-def _stage_plan(facts, payment_stage, charge_days, floor_fee):
-    full_subsidy = _full_subsidy(facts)
+def _stage_plan(facts, payment_stage, charge_days, floor_fee, charges: dict[date, MoneyNTD], full_subsidy: bool):
     amount = MoneyNTD(0)
     if not full_subsidy:
-        amount = MoneyNTD(sum(_daily_charge(facts, item).amount for item in charge_days)) + floor_fee
+        amount = MoneyNTD(sum(charges[item.service_date].amount for item in charge_days)) + floor_fee
     due_date = _stage_due_date(facts.payment_terms, payment_stage, amount)
     if full_subsidy:
         prior = next((item for item in facts.existing_obligations if item.payment_stage is payment_stage), None)
@@ -1058,8 +1092,9 @@ def _stage_plan(facts, payment_stage, charge_days, floor_fee):
 def _full_subsidy(facts: ClientFinanceTermsFacts) -> bool:
     if facts.pricing is None:
         return facts.client_service_charge_waived
-    hours = Decimal(len(facts.charge_days)) * Decimal(str(facts.service_hours_per_day))
-    return facts.pricing.is_full_subsidy(hours, floor_fee=facts.floor_fee.amount) is True
+    if any(day.service_hours is not None for day in facts.charge_days):
+        return facts.pricing.is_full_subsidy_for_schedule(facts.charge_volume, floor_fee=facts.floor_fee.amount) is True
+    return facts.pricing.is_full_subsidy(facts.total_charge_hours, floor_fee=facts.floor_fee.amount) is True
 
 
 def _holiday_funding_pending(facts: ClientFinanceTermsFacts) -> bool:
@@ -1069,32 +1104,32 @@ def _holiday_funding_pending(facts: ClientFinanceTermsFacts) -> bool:
     return normalize_subsidy_policy_identity(facts.identity_status or "") in {"補助市民", "原住民"}
 
 
-def _daily_charge(facts: ClientFinanceTermsFacts, charge_day: ClientChargeDay) -> MoneyNTD:
-    hours = Decimal(str(facts.service_hours_per_day))
-    premium = hours if charge_day.is_double_pay else charge_day.holiday_hours
-    if facts.pricing is None and _holiday_funding_pending(facts):
-        premium = Decimal(0)
-    if facts.pricing is not None:
-        daily_cap = facts.pricing.daily_subsidy_hours if facts.pricing.daily_subsidy_hours is not None else hours
-        consumed = Decimal(facts.charge_days.index(charge_day)) * min(hours, daily_cap)
-        segments = charge_day.holiday_hour_segments or ((Decimal(0), premium),)
-        from domains.client_finance.pricing_policy import calculate_holiday_premium
-        premium_inputs = ((consumed, ()), (hours, segments))
-        return MoneyNTD(facts.pricing.client_charge(hours, consumed)
-                        + calculate_holiday_premium(facts.pricing, premium_inputs))
-    if normalize_subsidy_policy_identity(facts.identity_status or '') == '補助市民':
-        index = facts.charge_days.index(charge_day)
-        remaining = max(Decimal(0), Decimal(120) - index * hours)
-        billed = max(Decimal(0), hours - remaining)
-        return MoneyNTD(_whole_ntd((billed + premium) * facts.payment_terms.client_hourly_rate.amount))
-    if facts.client_service_charge_waived:
-        return MoneyNTD(0)
-    return (
-        MoneyNTD(_whole_ntd(
-            facts.payment_terms.client_hourly_rate.amount
-            * (hours + premium)
-        ))
-    )
+def _daily_charges(facts: ClientFinanceTermsFacts) -> dict[date, MoneyNTD]:
+    charges: dict[date, MoneyNTD] = {}
+    consumed = Decimal(0)
+    pricing = facts.pricing
+    unbound_social = pricing is None and normalize_subsidy_policy_identity(facts.identity_status or "") == "補助市民"
+    skip_unbound_holiday_premium = pricing is None and _holiday_funding_pending(facts)
+    for day in facts.charge_days:
+        hours = day.hours(facts.service_hours_per_day)
+        premium = hours if day.is_double_pay else day.holiday_hours
+        if pricing is not None:
+            segments = day.holiday_hour_segments or ((Decimal(0), premium),)
+            amount = pricing.client_charge(hours, consumed) + calculate_holiday_premium(
+                pricing, ((hours, segments),), consumed=consumed,
+            )
+            daily_cap = pricing.daily_subsidy_hours if pricing.daily_subsidy_hours is not None else hours
+            consumed = min(pricing.subsidy_hours, consumed + min(hours, daily_cap))
+        else:
+            if skip_unbound_holiday_premium:
+                premium = Decimal(0)
+            billed = hours
+            if unbound_social:
+                billed = max(Decimal(0), hours - max(Decimal(0), Decimal(120) - consumed))
+                consumed += hours
+            amount = _whole_ntd((billed + premium) * facts.payment_terms.client_hourly_rate.amount)
+        charges[day.service_date] = MoneyNTD(amount)
+    return charges
 
 
 def _whole_ntd(value: Decimal | float | int) -> int:

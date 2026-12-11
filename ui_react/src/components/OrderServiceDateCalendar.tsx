@@ -19,16 +19,18 @@ interface Props {
   monthRange?: readonly [string, string];
   dayLabel?: (date: string) => string;
   dayDetails?: (date: string) => { holidayName?: string | null; rest?: boolean; laterSegment?: boolean; annotation?: string };
+  dayHours?: Readonly<Record<string, number>>;
+  defaultDayHours?: number;
   staffSchedule?: { staffId: number; caseNo: string; actualStartDate?: string | null };
 }
 
 type StaffScheduleRequest = SchedulingCurrentQuery & { caseNo: string; actualStartDate?: string | null; firstDate: string };
 type StaffScheduleResult =
-  | { request: StaffScheduleRequest; status: 'loaded'; days: Map<string, CalendarOccupancyDetail[]> }
+  | { request: StaffScheduleRequest; status: 'loaded'; days: Map<string, CalendarOccupancyDetail[]>; ownHours: Map<string, number> }
   | { request: StaffScheduleRequest; status: 'failed'; message: string };
 
 // The same case calendar is used before service and for audited corrections after completion.
-export const OrderServiceDateCalendar: FC<Props> = ({ month, onMonthChange, selectedDates, isDateDisabled, onToggle, hint, showHolidaySelectionHint, showHolidays = true, monthRange, dayLabel, dayDetails, staffSchedule }) => {
+export const OrderServiceDateCalendar: FC<Props> = ({ month, onMonthChange, selectedDates, isDateDisabled, onToggle, hint, showHolidaySelectionHint, showHolidays = true, monthRange, dayLabel, dayDetails, dayHours, defaultDayHours, staffSchedule }) => {
   const { year, monthNumber, leadingDays, firstDate, lastDate, dates } = buildCalendarMonth(month);
   const [holidayNames, setHolidayNames] = useState<Record<string, string>>({});
   const [holidayLoading, setHolidayLoading] = useState(true);
@@ -60,7 +62,14 @@ export const OrderServiceDateCalendar: FC<Props> = ({ month, onMonthChange, sele
         actualStartDate: entry.actual_start_date, serviceStartAt: entry.service_start_at, serviceEndAt: entry.service_end_at,
         serviceHoursOverride: entry.service_hours_override,
       }))), { caseNo, actualStartDate, firstDate, lastDate: query.rangeEnd });
-      setScheduleResult({ request: scheduleRequest, status: 'loaded', days });
+      const ownHours = new Map<string, number>();
+      for (const day of projection.days) {
+        const values = new Set(day.entries.flatMap(entry =>
+          entry.case_no === caseNo && entry.occupancy_kind === 'official_workday' && entry.service_hours_override != null
+            ? [entry.service_hours_override] : []));
+        if (values.size === 1) ownHours.set(day.calendar_date, [...values][0]);
+      }
+      setScheduleResult({ request: scheduleRequest, status: 'loaded', days, ownHours });
     }).catch((error: unknown) => {
       if (controller.signal.aborted) return;
       const hasConflict = error instanceof SchedulingCurrentError
@@ -110,6 +119,8 @@ export const OrderServiceDateCalendar: FC<Props> = ({ month, onMonthChange, sele
         {Array.from({ length: leadingDays }, (_, index) => <div key={`calendar-leading-${index}`} aria-hidden="true" />)}
         {dates.map(date => {
           const selected = selectedDates.includes(date);
+          const ownOverride = visibleSchedule?.status === 'loaded' ? visibleSchedule.ownHours.get(date) : undefined;
+          const serviceHours = selected ? (dayHours?.[date] ?? ownOverride ?? defaultDayHours) : undefined;
           const details = dayDetails?.(date);
           const holidayName = showHolidays ? holidayNames[date] : undefined;
           const occupancy = occupancyDays?.get(date);
@@ -122,6 +133,9 @@ export const OrderServiceDateCalendar: FC<Props> = ({ month, onMonthChange, sele
             className={occupied ? 'service-date-select' : cellClass}
             disabled={isDateDisabled(date)} onClick={() => onToggle(date)}>
             <time dateTime={date} title={date}>{Number(date.slice(8))}</time>
+            {serviceHours !== undefined && Number.isFinite(serviceHours) && serviceHours > 0 &&
+              <small className={`service-date-hour-tag ${serviceHours === 4 ? 'half' : 'standard'}`}
+                title={`服務 ${serviceHours} 小時`}>{serviceHours}h</small>}
             {holidayName && <small className="service-date-holiday" aria-label={holidayName} title={holidayName}>{holidayName}</small>}
             {!holidayName && details?.rest && !selected && <small>休</small>}
             {details?.annotation && <small>{details.annotation}</small>}
@@ -164,7 +178,7 @@ export const OrderServiceDateCalendar: FC<Props> = ({ month, onMonthChange, sele
   </div>;
 };
 
-export function OrderReadOnlyServiceDateCalendar({ dates }: { dates: readonly string[] }) {
+export function OrderReadOnlyServiceDateCalendar({ dates, dayHours }: { dates: readonly string[]; dayHours?: Readonly<Record<string, number>> }) {
   const [viewedMonth, setViewedMonth] = useState('');
   const sortedDates = [...dates].sort();
   const firstMonth = sortedDates[0]?.slice(0, 7);
@@ -173,6 +187,6 @@ export function OrderReadOnlyServiceDateCalendar({ dates }: { dates: readonly st
 
   const month = viewedMonth >= firstMonth && viewedMonth <= lastMonth ? viewedMonth : firstMonth;
   return <OrderServiceDateCalendar month={month} onMonthChange={setViewedMonth}
-    selectedDates={dates} monthRange={[firstMonth, lastMonth]} showHolidays={false}
+    selectedDates={dates} dayHours={dayHours} monthRange={[firstMonth, lastMonth]} showHolidays={false}
     isDateDisabled={() => true} onToggle={() => {}} />;
 }
