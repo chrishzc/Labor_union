@@ -89,7 +89,7 @@ function listReply(url: URL, orders: Fixture['orders'], timelines: Fixture['time
   }
   const above = matching.filter(item => !cursor || item.order.case_no > cursor);
   const items = above.slice(0, limit);
-  return { items, total_count: matching.length, unknown_timeline_count: unknown, unresolved_accounting_count: unresolved,
+  return { items, total_count: matching.length, unknown_timeline_count: unknown, unresolved_accounting_count: unresolved, unresolved_accounting_case_nos: [],
     next_cursor: above.length > limit ? items.at(-1)?.order.case_no ?? null : null };
 }
 function reply(url: URL, init?: RequestInit): unknown {

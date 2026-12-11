@@ -147,7 +147,9 @@ def finance_case_list(
             CaseListFilter(sub_tab, stage, timing, SystemBusinessClock().today()),
             query_text=query_text, after_case_no=after_case_no, page_size=page_size,
         )
-        return BaseResponse(data=FinanceCaseListPageView.model_validate(asdict(page)), message="成功取得案件帳務清單")
+        payload = asdict(page)
+        payload["unresolved_accounting_case_nos"] = list(page.unresolved_accounting_case_nos)
+        return BaseResponse(data=FinanceCaseListPageView.model_validate(payload), message="成功取得案件帳務清單")
     except (ValueError, MySQLError) as error:
         raise _error(error) from None
 

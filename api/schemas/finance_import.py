@@ -353,6 +353,7 @@ class FinanceCaseListPageView(_StrictModel):
     unknown_timeline_count: int
     unresolved_accounting_count: int
     next_cursor: str | None
+    unresolved_accounting_case_nos: list[str] = Field(default_factory=list)
 
 
 class CashByFlowView(_StrictModel):

@@ -106,3 +106,46 @@ def test_case_list_keeps_case_when_accounting_needs_review(database, monkeypatch
         assert _scenarios["cash_snapshot"](database, original) == initial_cash
     finally:
         database.rollback()
+
+
+def test_first_ongoing_page_identifies_accounting_anomaly_on_second_page(database):
+    first_case, failed_case = "115980741", "115980742"
+    for number in (first_case, failed_case):
+        _scenarios["create_historical_scenario"](database, number, legacy_identity=True)
+
+    with database.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO finance_case_accounting_markers"
+            "(case_no,reason,actor,source_versions,operation_key,accounting_snapshot) "
+            "VALUES(%s,'synthetic old marker','synthetic','{}',%s,'{}')",
+            (failed_case, failed_case + "-marker"),
+        )
+    database.commit()
+
+    filters = CaseListFilter("ongoing", None, "all", date(2026, 12, 8))
+
+    def read_page(after_case_no):
+        return query_finance_case_list_page(
+            OrderSummaryQueryService(MySqlOrderSummaryQueryRepository(database)).query,
+            build_orders_stage_projection_application(database).query,
+            partial(query_case_list_accounting_batch, database),
+            filters, query_text="11598074", after_case_no=after_case_no, page_size=1,
+        )
+
+    with database.cursor() as cursor:
+        cursor.execute("START TRANSACTION READ ONLY")
+    try:
+        first = read_page(None)
+        assert first.total_count == 2
+        assert first.next_cursor == first_case
+        assert tuple(entry.order.case_no for entry in first.items) == (first_case,)
+        assert not first.items[0].accounting_read_failed
+        assert first.unresolved_accounting_count == 1
+        assert first.unresolved_accounting_case_nos == (failed_case,)
+
+        second = read_page(first.next_cursor)
+        assert tuple(entry.order.case_no for entry in second.items) == (failed_case,)
+        assert second.items[0].accounting_read_failed
+        assert second.unresolved_accounting_case_nos == (failed_case,)
+    finally:
+        database.rollback()

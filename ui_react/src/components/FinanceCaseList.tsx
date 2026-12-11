@@ -101,6 +101,7 @@ export function FinanceCaseList({
   const totalCount = pageData?.total_count ?? 0;
   const unknownScope = pageData?.unknown_timeline_count ?? 0;
   const unresolvedAccounting = pageData?.unresolved_accounting_count ?? 0;
+  const unresolvedCases = pageData?.unresolved_accounting_case_nos ?? [];
   const nextCursor = pageData?.next_cursor ?? null;
   const hasNextPage = nextCursor !== null;
   const shown = rows;
@@ -179,7 +180,17 @@ export function FinanceCaseList({
       {loading && <p role="status">正在讀取{subTab === 'ongoing' ? '進行中案件' : '所有案件'}與正式帳務…</p>}
       {error && <p role="alert">{error}</p>}
       {!loading && !error && unresolvedAccounting > 0 && (
-        <p role="status">有 {unresolvedAccounting} 案帳務異常待查核，已保留於清單中，請點擊該案查看</p>
+        <div>
+          <p role="status">有 {unresolvedAccounting} 案帳務異常待查核，已保留於清單中，請點擊該案查看</p>
+          {unresolvedCases.length > 0 && <div role="group" aria-label="帳務異常案號">
+            {unresolvedCases.map(caseNo => (
+              <button key={caseNo} type="button" className="finance-btn-link" onClick={() => onCase(caseNo)}>
+                {caseNo}
+              </button>
+            ))}
+            {unresolvedAccounting > unresolvedCases.length && <span>…等共 {unresolvedAccounting} 案</span>}
+          </div>}
+        </div>
       )}
       {!loading && !error && unknownScope > 0 && (
         <p role="status">有 {unknownScope} 案暫時無法確認進度，{subTab === 'ongoing' ? '未列入此清單。請到「待辦看板」核對案件進度。' : '可在全部階段與全部狀態中查看。請到「待辦看板」核對案件進度。'}</p>

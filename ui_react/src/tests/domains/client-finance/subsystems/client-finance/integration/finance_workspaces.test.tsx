@@ -85,7 +85,7 @@ beforeEach(() => {
   vi.spyOn(monthlyAccountingClient, 'query').mockImplementation(async range => report(range));
   vi.spyOn(financeAccountingClient, 'query').mockImplementation(async case_no => detail(case_no));
   vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue({
-    items: [], total_count: 0, unknown_timeline_count: 0, unresolved_accounting_count: 0, next_cursor: null,
+    items: [], total_count: 0, unknown_timeline_count: 0, unresolved_accounting_count: 0, unresolved_accounting_case_nos: [], next_cursor: null,
   });
   vi.spyOn(financeImportQueryClient, 'listBankTransactions').mockResolvedValue({ items: [governmentRow], pending_count: 1, next_before_row_id: null });
   vi.spyOn(weeklyOperationsReportQueryClient, 'query').mockResolvedValue(WEEKLY_OPERATIONS_REPORT);
@@ -159,7 +159,7 @@ function caseListFixture() {
           has_formal_obligations: false, historical_stages: false, full_subsidy: false, estimate_stage: null,
         } : null,
       }] : [],
-      total_count: visible ? 1 : 0, unresolved_accounting_count: accountingReadFailed ? 1 : 0,
+      total_count: visible ? 1 : 0, unresolved_accounting_count: accountingReadFailed ? 1 : 0, unresolved_accounting_case_nos: [],
       unknown_timeline_count: 0, next_cursor: null,
     };
   });

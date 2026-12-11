@@ -65,7 +65,7 @@ describe('Finance query request lifecycle', () => {
     vi.spyOn(orderCoreStageProjectionClient, 'getCoreStageTimelines').mockResolvedValue(emptyTimelines);
     vi.spyOn(financeAccountingClient, 'query').mockImplementation(async caseNo => caseAccounting(caseNo));
     vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue({
-      items: [], total_count: 0, unknown_timeline_count: 0, unresolved_accounting_count: 0, next_cursor: null,
+      items: [], total_count: 0, unknown_timeline_count: 0, unresolved_accounting_count: 0, unresolved_accounting_case_nos: [], next_cursor: null,
     });
     vi.spyOn(monthlyAccountingClient, 'query').mockResolvedValue(monthly);
     vi.spyOn(financeImportQueryClient, 'listBankTransactions').mockResolvedValue({ items: [], pending_count: 0, next_before_row_id: null });
@@ -107,7 +107,7 @@ describe('Finance query request lifecycle', () => {
     view.unmount();
     expect(signal?.aborted).toBe(true);
     await act(async () => { live.resolve({
-      items: [], total_count: 0, unknown_timeline_count: 0, unresolved_accounting_count: 0, next_cursor: null,
+      items: [], total_count: 0, unknown_timeline_count: 0, unresolved_accounting_count: 0, unresolved_accounting_case_nos: [], next_cursor: null,
     }); });
     expect(financeAccountingClient.queryCaseList).toHaveBeenCalledTimes(1);
     expect(financeAccountingClient.query).not.toHaveBeenCalled();
