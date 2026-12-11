@@ -769,14 +769,6 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_confirmed_s
     [staff] = [item for item in corrected.staff_items if item.direction == 'payable' and item.summary_included]
     assert (staff.expected_ntd, staff.actual_ntd, staff.remaining_ntd) == (15600, 0, 15600)
     assert {part.funding_kind: part.amount_ntd for part in staff.funding_portions} == {'client': 3600, 'subsidy': 12000}
-    from infrastructure.mysql.accounts_payable_export_sources import MySqlStaffPayableExportSource
-    export = MySqlStaffPayableExportSource(connection)
-    for due_date in {part.due_date for part in staff.funding_portions}:
-        assert due_date is not None
-        actual = sorted((row.outgoing_bank, row.amount.amount) for row in export.load(due_date) if row.case_no == _CASE_NO)
-        expected = sorted(('31' if part.funding_kind == 'client' else '633', part.amount_ntd)
-                          for part in staff.funding_portions if part.due_date == due_date)
-        assert actual == expected
     assert cash_snapshot(connection) == before_cash
 
     if scenario == 'shorten-again':
@@ -788,6 +780,19 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_confirmed_s
         return
 
     _finish_service_via_durable_worker(connection, monkeypatch, date(2026, 10, 13))
+    # Route the coverage with the same authoritative scheme lookup as the
+    # production export; without it, the raw source intentionally flags the
+    # subsidy installment as unknown instead of selecting Taishin.
+    from infrastructure.mysql.accounts_payable_export_sources import MySqlStaffPayableExportSource
+    from infrastructure.mysql.accounting_workspace_repository import query_subsidy_payable_handoff
+
+    export = MySqlStaffPayableExportSource(connection, case_query=lambda case: query_subsidy_payable_handoff(connection, case))
+    for due_date in {part.due_date for part in staff.funding_portions}:
+        assert due_date is not None
+        actual = sorted((row.outgoing_bank, row.amount.amount) for row in export.load(due_date) if row.case_no == _CASE_NO)
+        expected = sorted(('31' if part.funding_kind == 'client' else '633', part.amount_ntd)
+                          for part in staff.funding_portions if part.due_date == due_date)
+        assert actual == expected
     refund_owner = MySqlClientRefundReversalRepository(connection)
     refund_workflow = ClientRefundReversalWorkflow(refund_owner, lambda: ClientRefundReversalMySqlUnitOfWork(connection))
     refund_app = ClientRefundReversalApplication(refund_owner, refund_workflow)
