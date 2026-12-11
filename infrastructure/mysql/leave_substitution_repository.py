@@ -4,6 +4,7 @@ Description: 查詢正式assignment schedule，並在單一MySQL交易保存請�
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, timedelta
 import json
 from typing import Any, Mapping
@@ -14,6 +15,7 @@ from domains.scheduling.leave_substitution import (
     LeaveSubstitutionFacts,
     OfficialScheduleFact,
 )
+from infrastructure.mysql.accounting_freeze import is_case_accounting_intervened
 from infrastructure.mysql.assignment_plan_repository import (
     build_assignment_plan_workflow_facts,
     ensure_scheduling_aggregate,
@@ -179,14 +181,14 @@ class MySqlLeaveSubstitutionRepository:
                         approved_holiday_work_dates,
                     ),
                 )
-        return _workflow_facts(
-            source,
-            occupancy,
-            lock_ids,
-            schedules,
-            fixed_rest_weekdays,
-            approved_holiday_work_dates,
-        )
+            return _workflow_facts(
+                source, occupancy, lock_ids, schedules, fixed_rest_weekdays,
+                approved_holiday_work_dates,
+                accounting_frozen=(
+                    intent.handover_date is None
+                    and is_case_accounting_intervened(cursor, case_no)
+                ),
+            )
 
     def list_effective_assignments(self, case_no):
         with self._connection.cursor() as cursor:
@@ -290,14 +292,14 @@ class MySqlLeaveSubstitutionRepository:
                 schedules,
                 lock=True,
             )
-        facts = _workflow_facts(
-            source,
-            occupancy,
-            lock_ids,
-            schedules,
-            fixed_rest_weekdays,
-            approved_holiday_work_dates,
-        )
+            facts = _workflow_facts(
+                source, occupancy, lock_ids, schedules, fixed_rest_weekdays,
+                approved_holiday_work_dates,
+                accounting_frozen=(
+                    request.intent.handover_date is None
+                    and is_case_accounting_intervened(cursor, request.case_no, lock=True)
+                ),
+            )
         return _apply_evidence(facts, claim_state, evidence_rows), linked_request
 
     def replace_scheduling_generation(self, candidate, context):
@@ -357,6 +359,8 @@ def _workflow_facts(
     schedules,
     fixed_rest_weekdays,
     approved_holiday_work_dates,
+    *,
+    accounting_frozen: bool,
 ):
     impact_facts = build_assignment_plan_workflow_facts(
         source,
@@ -364,7 +368,7 @@ def _workflow_facts(
         lock_ids,
     )
     return LeaveSubstitutionWorkflowFacts(
-        impact_facts,
+        replace(impact_facts, accounting_frozen=accounting_frozen),
         schedules,
         fixed_rest_weekdays=fixed_rest_weekdays,
         approved_holiday_work_dates=approved_holiday_work_dates,
@@ -836,14 +840,14 @@ def _receipt_values(stored, scheduling_result, context):
         stored.command_fingerprint.value,
         receipt.preview_fingerprint.value,
         receipt.case_no,
-        receipt.order_version - 1,
+        context.expected_order_version,
         receipt.order_version,
-        receipt.scheduling_version - 1,
+        context.expected_scheduling_version,
         receipt.scheduling_version,
         receipt.scheduling_generation,
-        receipt.client_finance_version - 1,
+        context.expected_client_finance_version,
         receipt.client_finance_version,
-        receipt.payroll_version - 1,
+        context.expected_payroll_version,
         receipt.payroll_version,
         scheduling_result.scheduling_receipt_id,
         _canonical_json(receipt.outcome_event_ids),

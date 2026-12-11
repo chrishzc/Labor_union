@@ -113,6 +113,7 @@
 
 - **雙方合意延期（`leave-v1`）**。適用於已正式排班、尚未完工的案件。月嫂與客戶協調原服務日及延期補班日，總服務天數與政府補助時數守恆。月嫂依 [LIFF 選日與群組確認流程](20_LINE客服與月嫂自助服務正式規格.md#42-雙方合意延期leave-v1) 提議。預檢唯讀。客戶同意後，於單一 UoW 重讀檔期並以 `leave-v1` 的 `execution_dates` 更新正式班表。正式確認時的檔期衝突依 [§3.3 衝突處理](#service-start-and-substitution) 辦理。
 - **批次重播與 AutoComplete 競爭**：`batch_key` 加鎖檢查 header／item_count／連續 ordinal／snapshot／fingerprint（同鍵異內容回 `batch_key_request_identity_conflict`）；Apply 與 [Orders AutoComplete](01_Orders_Domain.md#32-autocompleteorderservice-與完工後日期更正) **皆須先鎖定同一 Orders lifecycle aggregate 驗證 expected version**，先提交者勝出、後到者以 stale 失敗零寫入。
+- **請假代班凍結及收據（不含正式換人交接）**：已有正式收付或人工改額時，沿用共用帳務凍結判定，只更新合法的排班及 Orders 投影，不重寫客戶應收或月嫂薪資。收據記實際前後版本：Orders／Scheduling 各加一，Client Finance／Payroll 各依操作是否寫入維持不變或加一。凍結與未凍結使用同一收據表，同鍵重播不再寫入。正式換人交接保留下列專屬差額與追償契約。
 - **服務中換人（`handover-v1`）**：針對已開工、仍有剩餘服務日且未鎖定之案件指定原 segment：選定接任月嫂詢問意願（附全部剩餘日）→ 願意後單人邀請並取得真實入群 membership → 工會填入交接日（`>= 今日` Taipei 時鐘，不得遺漏或改動已服務日與原薪資）→ 委派 `LeaveSubstitutionBatchIntent.handover_date` Preview／Apply 於單一 UoW 更新排班、原月嫂保留已付／匯出段與 Payroll handover 差額（見 [Payroll §3.5](03_Payroll_Domain.md#35-服務中換人付款承接staff-handover)）＋發送無按鈕群組結果表（維持最多 4 個有效 segments）。
 
 <a id="multi-caregiver-service-correction"></a>

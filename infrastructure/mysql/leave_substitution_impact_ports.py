@@ -28,6 +28,7 @@ from subsystems.orders.terms_workflow import (
 )
 from subsystems.scheduling.assignment_plan_impacts import (
     AssignmentPlanDomainImpact,
+    FrozenClientFinanceAssignmentPayload,
     OrdersAssignmentImpactPayload,
     build_client_finance_assignment_impact,
     build_orders_assignment_impact,
@@ -48,6 +49,8 @@ class MySqlClientFinanceLeaveImpactPort:
 
     def persist_leave_substitution(self, candidate, context, scheduling_result):
         impact = _domain_impact(candidate)
+        if impact.payload is None or isinstance(impact.payload, FrozenClientFinanceAssignmentPayload):
+            return
         command = ClientFinanceImpactPersistenceCommand(
             candidate=impact.payload,
             idempotency_key=context.idempotency_key,
@@ -75,6 +78,8 @@ class MySqlPayrollLeaveImpactPort:
 
     def persist_leave_substitution(self, candidate, context, scheduling_result):
         impact = _domain_impact(candidate)
+        if impact.payload is None:
+            return
         command = PayrollImpactPersistenceCommand(
             candidate=impact.payload,
             assignment_resolution=scheduling_result.assignment_resolution,

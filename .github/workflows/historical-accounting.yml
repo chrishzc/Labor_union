@@ -219,7 +219,7 @@ jobs:
               with connection.cursor() as cursor:
                   cursor.execute("CREATE USER 'lu_due_fixture'@'%%' IDENTIFIED BY %s",
                                  (os.environ['LABOR_UNION_TEST_MYSQL_PASSWORD'],))
-                  for suffix in ('leave', 'historical'):
+                  for suffix in ('leave', 'frozen_leave', 'historical'):
                       cursor.execute(f"GRANT ALL PRIVILEGES ON `{base}_{suffix}`.* TO 'lu_due_fixture'@'%'")
           PY
           set_fixture_trust() {
@@ -244,6 +244,7 @@ jobs:
               python -m pytest -vv "tests/test_order_auto_completion_disposable_mysql_e2e.py::$scenario"
           }
           run_scenario leave test_real_leave_apply_stales_old_completion_then_recomputed_completion_succeeds
+          run_scenario frozen_leave test_frozen_leave_updates_schedule_and_replays_without_accounting_writes
           run_scenario historical test_unrestarted_historical_order_is_not_discovered_until_normal_service
       - name: Verify refunds from confirmed service shortening
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}

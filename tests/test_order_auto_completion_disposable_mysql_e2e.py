@@ -111,6 +111,135 @@ def test_real_leave_apply_stales_old_completion_then_recomputed_completion_succe
     _assert_auto_delta(after_leave, after_completion, status="訂單完成", actual_end="2026-08-05")
 
 
+def test_frozen_leave_updates_schedule_and_replays_without_accounting_writes():
+    from infrastructure.mysql.mysql_adapter import get_connection
+
+    bootstrap(_arguments())
+    _seed_case()
+    first = _leave_intent()
+    _leave_apply(first, _leave_preview(first), key="g05-normal-before-freeze")
+    _verify_leave_receipt_upgrade_preserves_rows()
+
+    # A supported staff workflow has established the receivable. Seed the same
+    # manual control shape a case worker may apply to that open receivable.
+    with get_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO client_finance_amount_controls"
+                "(obligation_identity,case_no,amount_mode,computed_ntd,effective_ntd) "
+                "SELECT obligation_identity,case_no,'manual',amount_due_ntd,amount_due_ntd "
+                "FROM client_obligations WHERE case_no=%s AND status='open' "
+                "ON DUPLICATE KEY UPDATE amount_mode='manual'",
+                (_CASE_NO,),
+            )
+            assert cursor.rowcount > 0
+        connection.commit()
+
+    intent = _leave_intent(day=5, replacement_day=6)
+    preview = _leave_preview(intent)
+    before = _snapshot()
+    accounting_before = _frozen_accounting_rows()
+    assert preview.client_finance_impact.resulting_version == before["client_version"]
+    assert preview.payroll_impact.resulting_version == before["payroll_version"]
+
+    key = "g05-frozen"
+    receipt = _leave_apply(intent, preview, key=key)
+    assert receipt.client_finance_version == preview.client_finance_version
+    assert receipt.payroll_version == preview.payroll_version
+    assert receipt.order_version == preview.order_version + 1
+    assert receipt.scheduling_version == preview.scheduling_version + 1
+    after = _snapshot()
+    assert after["order"] == ("服務中", preview.order_version + 1, "2026-08-06")
+    assert _frozen_accounting_rows() == accounting_before
+    for key_without_write in ("client_events", "client_outbox", "staff_events", "payroll_outbox"):
+        assert after[key_without_write] == before[key_without_write]
+    assert after["leave_receipts"] == before["leave_receipts"] + 1
+    with get_connection() as connection, connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT expected_order_version,resulting_order_version,"
+            "expected_scheduling_version,resulting_scheduling_version,"
+            "expected_client_finance_version,resulting_client_finance_version,"
+            "expected_payroll_version,resulting_payroll_version "
+            "FROM scheduling_leave_substitution_receipts WHERE batch_key=%s",
+            (key,),
+        )
+        (versions,) = cursor.fetchall()
+        assert tuple(versions.values()) == (
+            preview.order_version, receipt.order_version,
+            preview.scheduling_version, receipt.scheduling_version,
+            preview.client_finance_version, receipt.client_finance_version,
+            preview.payroll_version, receipt.payroll_version,
+        )
+        cursor.execute(
+            "SELECT work_date FROM staff_schedule WHERE case_no=%s AND effective_marker=1 AND is_work_day=1",
+            (_CASE_NO,),
+        )
+        assert cursor.fetchall() == [{"work_date": date(2026, 8, 6)}]
+    assert _leave_apply(intent, preview, key=key) == receipt
+    assert _snapshot() == after
+    assert _frozen_accounting_rows() == accounting_before
+
+
+def _verify_leave_receipt_upgrade_preserves_rows():
+    from pathlib import Path
+    from infrastructure.mysql.mysql_adapter import get_connection
+    from scripts.migrate_preserved_database_additive_schema import _normalize_check_contract, split_sql
+    from shared_kernel.migration_release import load_migration_release_manifest
+
+    root = Path(__file__).resolve().parents[1]
+    check = "chk_scheduling_leave_receipt_versions"
+    table = "scheduling_leave_substitution_receipts"
+    artifact = "1094_leave_substitution_receipt_versions.sql"
+    predecessor = (root / "db/schema_parts/120_leave_substitution_workflow.sql").read_text(encoding="utf-8")
+    old_clause = predecessor.split(f"CONSTRAINT {check}", 1)[1].split(",\n    CONSTRAINT", 1)[0].strip()
+    manifest = load_migration_release_manifest(
+        root / "db/migration_releases/labor_union_2026_12_11_leave_substitution_receipt_versions_v1.json",
+        root,
+    )
+    expected = manifest.owned_object_descriptors(root)[artifact]["checks"][(table, check)]
+    (upgrade,) = split_sql((root / "db/schema_parts" / artifact).read_text(encoding="utf-8"))
+
+    def current_clause(cursor):
+        cursor.execute(
+            "SELECT c.CHECK_CLAUSE AS clause FROM information_schema.CHECK_CONSTRAINTS c "
+            "JOIN information_schema.TABLE_CONSTRAINTS t USING (CONSTRAINT_SCHEMA, CONSTRAINT_NAME) "
+            "WHERE t.CONSTRAINT_SCHEMA=DATABASE() AND t.TABLE_NAME=%s "
+            "AND t.CONSTRAINT_NAME=%s AND t.CONSTRAINT_TYPE='CHECK' AND t.ENFORCED='YES'",
+            (table, check),
+        )
+        return _normalize_check_contract(cursor.fetchone()["clause"])
+
+    with get_connection() as connection, connection.cursor() as cursor:
+        assert current_clause(cursor) == expected
+        cursor.execute(f"SELECT * FROM {table} ORDER BY batch_key")
+        before = cursor.fetchall()
+        assert len(before) == 1
+        cursor.execute(f"ALTER TABLE {table} DROP CHECK {check}, ADD CONSTRAINT {check} {old_clause}")
+        assert current_clause(cursor) != expected
+        cursor.execute(upgrade)
+        assert current_clause(cursor) == expected
+        cursor.execute(f"SELECT * FROM {table} ORDER BY batch_key")
+        assert cursor.fetchall() == before
+
+
+def _frozen_accounting_rows():
+    from infrastructure.mysql.mysql_adapter import get_connection
+
+    result = {}
+    with get_connection() as connection, connection.cursor() as cursor:
+        for table, key in (
+            ("client_finance_accounts", "case_no"),
+            ("payroll_case_accounts", "case_no"),
+            ("client_payment_terms", "case_no"),
+            ("client_finance_amount_controls", "obligation_identity"),
+            ("client_obligations", "obligation_identity"),
+            ("staff_obligations", "obligation_identity"),
+        ):
+            cursor.execute(f"SELECT * FROM {table} WHERE case_no=%s ORDER BY {key}", (_CASE_NO,))
+            result[table] = cursor.fetchall()
+    return result
+
+
 def test_unrestarted_historical_order_is_not_discovered_until_normal_service():
     from infrastructure.mysql.mysql_adapter import get_connection
     from infrastructure.mysql.order_auto_completion_job_repository import MySqlDueOrderAutoCompletionRepository
@@ -268,7 +397,7 @@ def _leave_apply_request(
     )
 
 
-def _leave_intent() -> LeaveSubstitutionBatchIntent:
+def _leave_intent(*, day: int = 4, replacement_day: int = 5) -> LeaveSubstitutionBatchIntent:
     from domains.scheduling.leave_substitution import (
         LeaveResolutionType,
         LeaveSubstitutionBatchIntent,
@@ -281,9 +410,9 @@ def _leave_intent() -> LeaveSubstitutionBatchIntent:
         (
             LeaveSubstitutionItem(
                 schedule_id,
-                date(2026, 8, 4),
+                date(2026, 8, day),
                 LeaveResolutionType.DEFER_FOLLOWING_ASSIGNMENTS,
-                replacement_work_date=date(2026, 8, 5),
+                replacement_work_date=date(2026, 8, replacement_day),
             ),
         ),
     )
@@ -297,7 +426,7 @@ def _official_schedule_identity():
         with connection.cursor() as cursor:
             cursor.execute(
                 "SELECT assignment_id,id FROM staff_schedule "
-                "WHERE case_no=%s AND is_work_day=1 ORDER BY id LIMIT 1",
+                "WHERE case_no=%s AND is_work_day=1 AND effective_marker=1 ORDER BY id LIMIT 1",
                 (_CASE_NO,),
             )
             row = cursor.fetchone()
