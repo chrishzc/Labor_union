@@ -5,7 +5,8 @@ Description: 提供服務日期確認的 Query、Preview 與 Apply HTTP 端點�
 
 from __future__ import annotations
 
-from dataclasses import fields, is_dataclass
+from collections.abc import Callable
+from dataclasses import asdict, fields, is_dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
 from enum import Enum
@@ -24,6 +25,7 @@ from api.dependencies.service_date_confirmation import (
     get_office_schedule_preview,
     get_service_date_confirmation_workflow,
     get_service_date_adjustment_workflow,
+    get_service_date_adjustment_history,
 )
 from api.schemas.base import BaseResponse
 from domains.scheduling.service_start import ServiceStartConflict
@@ -35,13 +37,16 @@ from api.schemas.service_date_confirmation import (
     HistoricalArrangementPreviewView,
     HistoricalArrangementReceiptView,
     OfficeScheduleQuoteView,
+    ServiceDateAdjustmentHistoryView,
     ServiceDateAdjustmentPreviewView,
     ServiceDateAdjustmentReceiptView,
 )
 from subsystems.orders.historical_restart_arrangement import ArrangementSegmentIntent
 from subsystems.orders.actual_start_workflow import ActualStartWorkflowError
 from subsystems.scheduling.assignment_plan_workflow import AssignmentPlanWorkflowError
-from subsystems.scheduling.service_date_adjustment import ServiceDateAdjustmentIntent, service_day_payload
+from subsystems.scheduling.service_date_adjustment import (
+    ServiceDateAdjustmentHistoryEntry, ServiceDateAdjustmentIntent, service_day_payload,
+)
 from shared_kernel.errors import ErrorCategory, TypedError
 from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.identities import (
@@ -138,6 +143,52 @@ class ServiceDateAdjustmentApplyBody(ServiceDateAdjustmentBody):
     expected_scheduling_version: int = Field(ge=0)
     expected_confirmed_version: int | None = Field(ge=1)
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+def _adjustment_history_payload(entries: tuple[ServiceDateAdjustmentHistoryEntry, ...]) -> dict:
+    by_id = {entry.receipt_id: entry for entry in entries}
+    basis = {"merge": (4, 8), "split": (8, 4)}
+    rows = []
+    for entry in entries:
+        if entry.operation == "reverse":
+            original = by_id.get(entry.reverse_receipt_id) if entry.reverse_receipt_id is not None else None
+            before, after = basis.get(original.operation, (None, None)) if original else (None, None)
+            before, after = after, before
+        else:
+            before, after = basis[entry.operation]
+        row = asdict(entry)
+        # Original contractual defaults can change later. Merge/split
+        # receipts prove the duration required by the original command,
+        # independent of today's contract; a reversal inherits its receipt.
+        row["source"] = [
+            {**payload, "service_hours": day.hours_override or before}
+            for day, payload in zip(entry.source, row["source"], strict=True)
+        ]
+        row["target"] = [
+            {**payload, "service_hours": day.hours_override or after}
+            for day, payload in zip(entry.target, row["target"], strict=True)
+        ]
+        rows.append(row)
+    return {"service_date_adjustment_history": rows}
+
+
+@router.get(
+    "/{case_no}/service-dates/adjustment/history",
+    response_model=BaseResponse[ServiceDateAdjustmentHistoryView],
+)
+def query_service_date_adjustment_history(
+    case_no: Annotated[str, Path(min_length=1, max_length=50)],
+    principal: Annotated[AdminPrincipal, Depends(require_line_matching_override)],
+    read_history: Annotated[
+        Callable[[str], tuple[ServiceDateAdjustmentHistoryEntry, ...]],
+        Depends(get_service_date_adjustment_history),
+    ],
+):
+    del principal
+    return _call_endpoint(
+        lambda: _adjustment_history_payload(read_history(case_no)),
+        "成功取得服務日期調整紀錄", CorrelationId(f"service-date-adjustment-history:{case_no}"),
+    )
 
 
 @router.post("/{case_no}/service-dates/adjustment/preview", response_model=BaseResponse[ServiceDateAdjustmentPreviewView])

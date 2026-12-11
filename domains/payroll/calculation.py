@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from enum import StrEnum
 
 from domains.orders.floor_fee import (
@@ -53,6 +53,7 @@ class OfficialAssignmentServiceFacts:
     effective: bool = True
     financial_assignment_identity: str | None = None
     holiday_hour_segments: tuple[tuple[date, Decimal, Decimal], ...] = ()
+    service_hours_overrides: tuple[tuple[date, int], ...] = ()
 
     def __post_init__(self) -> None:
         _validate_identity(self.assignment_identity, "assignment identity")
@@ -70,6 +71,9 @@ class OfficialAssignmentServiceFacts:
             if offset < previous_end_by_date.get(service_date, Decimal(0)):
                 raise ValueError("payroll_holiday_segments_overlap")
             previous_end_by_date[service_date] = offset + hours
+        if (len(dict(self.service_hours_overrides)) != len(self.service_hours_overrides)
+                or any(day not in self.service_dates or hours not in (4, 8) for day, hours in self.service_hours_overrides)):
+            raise ValueError("payroll_service_hours_override_invalid")
         if not isinstance(self.effective, bool):
             raise TypeError("effective must be bool")
 
@@ -161,7 +165,7 @@ def build_case_payroll_candidate(
     rates = _index_rates(rate_snapshots, effective_facts)
     adjustment_totals = _index_adjustments(adjustments, effective_facts)
     earned_floor_fee = _earned_floor_fee(terms, effective_facts)
-    floor_allocations = _allocate_floor_fee(earned_floor_fee, effective_facts)
+    floor_allocations = _allocate_floor_fee(earned_floor_fee, effective_facts, terms)
     assignments = _build_assignment_candidates(
         effective_facts,
         rates,
@@ -228,7 +232,19 @@ def _index_adjustments(adjustments, service_facts):
     return totals
 
 
+def _hours_by_date(facts, default_hours):
+    overrides = dict(facts.service_hours_overrides)
+    return {day: Decimal(str(overrides.get(day, default_hours))) for day in facts.service_dates}
+
+
 def _earned_floor_fee(terms, facts) -> MoneyNTD:
+    if any(item.service_hours_overrides for item in facts):
+        actual_hours = sum(sum(_hours_by_date(item, terms.service_hours_per_day).values()) for item in facts)
+        contracted_hours = Decimal(str(terms.service_hours_per_day)) * terms.contracted_service_days
+        if actual_hours > contracted_hours:
+            raise ValueError("actual service days exceed contracted service days")
+        fee = Decimal(terms.floor_fee.amount) * actual_hours / contracted_hours
+        return MoneyNTD(int(fee.to_integral_value(rounding=ROUND_HALF_UP)))
     actual_service_days = sum(len(item.service_dates) for item in facts)
     return prorate_floor_fee(
         terms.floor_fee,
@@ -244,15 +260,18 @@ def assignment_floor_fee_order(identity: str) -> tuple[int, int, str]:
     return (1, 0, identity)
 
 
-def _allocate_floor_fee(earned_floor_fee, facts):
+def _allocate_floor_fee(earned_floor_fee, facts, terms):
     ordered = sorted(facts, key=lambda item: (
         assignment_floor_fee_order(item.financial_assignment_identity or item.assignment_identity),
         assignment_floor_fee_order(item.assignment_identity),
     ))
     width = len(str(len(ordered)))
     indexed = tuple((str(index).zfill(width), item) for index, item in enumerate(ordered))
+    by_hours = any(item.service_hours_overrides for item in facts)
     service_days = {
-        key: len(item.service_dates) for key, item in indexed
+        key: (int(sum(_hours_by_date(item, terms.service_hours_per_day).values()) * 2)
+              if by_hours else len(item.service_dates))
+        for key, item in indexed
     }
     allocations = allocate_largest_remainder(earned_floor_fee, service_days)
     return {item.assignment_identity: allocations[key] for key, item in indexed}
@@ -264,12 +283,13 @@ def _build_assignment_candidate(
     consumed_by_date: dict[date, Decimal] | None = None,
 ) -> AssignmentPayrollCandidate:
     service_day_count = len(facts.service_dates)
-    hours_per_day = Decimal(str(terms.service_hours_per_day))
-    actual_hours = service_day_count * terms.service_hours_per_day
+    hours_by_date = _hours_by_date(facts, terms.service_hours_per_day)
+    actual_hours = (sum(hours_by_date.values(), Decimal(0)) if facts.service_hours_overrides
+                    else service_day_count * terms.service_hours_per_day)
     segments = facts.holiday_hour_segments or tuple(
-        (day, Decimal(0), hours_per_day) for day in facts.service_dates if day in facts.double_pay_dates
+        (day, Decimal(0), hours_by_date[day]) for day in facts.service_dates if day in facts.double_pay_dates
     )
-    if any(offset + hours > hours_per_day for _, offset, hours in segments):
+    if any(offset + hours > hours_by_date[day] for day, offset, hours in segments):
         raise ValueError("payroll_holiday_hours_exceed_service_hours")
     double_pay_hours = sum((hours for _, _, hours in segments), Decimal(0))
     service_salary = MoneyNTD(_whole_ntd(
@@ -279,7 +299,7 @@ def _build_assignment_candidate(
     if rate.tiered is not None:
         consumed = consumed_by_date or {}
         for day in facts.service_dates:
-            covered, excess = price_hours(((hours_per_day, False),), rate.tiered, consumed.get(day, Decimal(0)))
+            covered, excess = price_hours(((hours_by_date[day], False),), rate.tiered, consumed.get(day, Decimal(0)))
             covered_salary += covered
             excess_salary += excess
         for day, offset, hours in segments:
@@ -315,8 +335,12 @@ def _whole_ntd(value: Decimal | int) -> int:
 
 
 def _build_assignment_candidates(facts, rates, terms, floor_fees, adjustments):
-    ordered_days = sorted(day for item in facts for day in item.service_dates)
-    consumed = {day: Decimal(index) * Decimal(str(terms.service_hours_per_day)) for index, day in enumerate(ordered_days)}
+    ordered_days = sorted(pair for item in facts for pair in _hours_by_date(item, terms.service_hours_per_day).items())
+    consumed = {}
+    running = Decimal(0)
+    for day, hours in ordered_days:
+        consumed[day] = running
+        running += hours
     return tuple(
         _build_assignment_candidate(
             item,
@@ -372,6 +396,8 @@ def _facts_payload(item, rates) -> dict[str, object]:
             value.isoformat() for value in item.double_pay_dates
         ),
         "holiday_hour_segments": tuple((day.isoformat(), offset, hours) for day, offset, hours in item.holiday_hour_segments),
+        **({"service_hours_overrides": tuple((day.isoformat(), hours) for day, hours in item.service_hours_overrides)}
+           if item.service_hours_overrides else {}),
         "policy_version": rate.policy_version,
         "policy_kind": rate.policy_kind.value,
     }

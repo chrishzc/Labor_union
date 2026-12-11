@@ -196,7 +196,7 @@ def _materialize_contract_client_finance_facts(
     if source.identity_status is not None and source.pricing is None:
         coverage = derive_subsidy_coverage(
             source.identity_status,
-            Decimal(len(charge_days)) * Decimal(str(service_hours_per_day)),
+            sum((day.hours(service_hours_per_day) for day in charge_days), Decimal(0)),
             Decimal(floor_fee.amount),
         )
         client_service_charge_waived = coverage.is_full_subsidy_order
@@ -217,12 +217,30 @@ def _materialize_contract_client_finance_facts(
     )
 
 
-def _contract_charge_days(cursor, case_no, schedule_rows, lock):
-    scheduled_days = tuple(
-        ClientChargeDay(row["work_date"], False)
-        for row in schedule_rows
-        if bool(row["is_work_day"])
+def _effective_charge_days(schedule_rows: Sequence[Mapping[str, Any]]) -> tuple[ClientChargeDay, ...]:
+    return tuple(
+        ClientChargeDay(row["work_date"], False, service_hours=Decimal(str(override)) if (
+            override := row.get("service_hours_override")) is not None else None)
+        for row in schedule_rows if row["is_work_day"]
     )
+
+
+def _charge_days_with_holiday_provenance(
+    effective: tuple[ClientChargeDay, ...], financial: Sequence[Mapping[str, Any]],
+) -> tuple[ClientChargeDay, ...]:
+    # Holiday replay owns split/merge attribution in original financial hours.
+    # A generation without premium does not need that original date projection.
+    if effective and not any(row["holiday_hours"] for row in financial):
+        return effective
+    return tuple(
+        ClientChargeDay(row["work_date"], False, row["holiday_hours"], row["holiday_hour_segments"],
+                        Decimal(str(override)) if (override := row.get("service_hours_override")) is not None else None)
+        for row in financial
+    )
+
+
+def _contract_charge_days(cursor, case_no, schedule_rows, lock):
+    scheduled_days = _effective_charge_days(schedule_rows)
     if scheduled_days:
         return scheduled_days
     return _committed_charge_days(cursor, case_no, lock)
@@ -275,8 +293,7 @@ def load_client_pricing_charge_days(cursor, order_row, *, lock: bool, allow_plan
     generation = _select_generation(cursor, aggregate, lock)
     schedules = _select_schedules(cursor, generation, lock)
     days = (_contract_charge_days(cursor, case_no, schedules, lock) if allow_planned else
-            tuple(ClientChargeDay(row["work_date"], False)
-                  for row in schedules if bool(row["is_work_day"])))
+            _effective_charge_days(schedules))
     if not days and not allow_planned:
         return ()
     if not days:
@@ -289,7 +306,7 @@ def load_client_pricing_charge_days(cursor, order_row, *, lock: bool, allow_plan
             cursor, int(generation["id"]), assignments, int(order_row["service_days"]),
             Decimal(str(order_row["service_hours_per_day"])), lock=lock,
         )
-        days = tuple(ClientChargeDay(row["work_date"], False, row["holiday_hours"], row["holiday_hour_segments"]) for row in financial_days)
+        days = _charge_days_with_holiday_provenance(days, financial_days)
     return days
 
 
@@ -382,7 +399,7 @@ def client_pricing_charge_days_from_batch(
     generation_id = order["effective_generation_id"]
     if generation_id is not None and order["valid_generation_id"] is None:
         raise ValueError("scheduling_effective_generation_invalid")
-    days = tuple(ClientChargeDay(row["work_date"], False) for row in source.effective if row["is_work_day"])
+    days = _effective_charge_days(source.effective)
     if not days:
         if not allow_planned:
             return ()
@@ -395,9 +412,7 @@ def client_pricing_charge_days_from_batch(
             int(generation_id), int(order["service_days"]),
             Decimal(str(order["service_hours_per_day"])), source.effective,
         )
-        days = tuple(ClientChargeDay(
-            row["work_date"], False, row["holiday_hours"], row["holiday_hour_segments"],
-        ) for row in rows)
+        days = _charge_days_with_holiday_provenance(days, rows)
     return days
 
 

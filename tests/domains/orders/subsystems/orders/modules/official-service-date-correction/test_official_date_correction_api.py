@@ -585,3 +585,28 @@ def test_date_blockers_explain_the_cause_and_next_action(code, reason):
     assert error['code'] == code
     assert reason in error['message']
     assert '請' in error['message']
+
+
+def test_official_date_correction_moves_half_day_without_changing_mixed_hours():
+    from dataclasses import replace
+
+    from subsystems.orders.official_service_date_correction_workflow import (
+        OfficialDateSelection, _candidate, _preview,
+    )
+
+    days = tuple(date(2026, 9, day) for day in range(1, 18))
+    replacement = date(2026, 9, 18)
+    assignment = OfficialAssignmentDates(
+        13, 7, 1, "completed", days,
+        service_hours_overrides=tuple((day, 4) for day in days[-4:]),
+    )
+    facts = replace(
+        _Workflow().query("CASE-MIXED"), service_days=15, hours_per_day=8,
+        actual_start_date=days[0], actual_end_date=days[-1], assignments=(assignment,),
+    )
+    selected = (*days[:-1], replacement)
+    candidate = _candidate(_preview(facts, (OfficialDateSelection(13, selected),)))
+    item, = candidate.assignments
+    assert item.actual_hours == 120
+    assert item.service_dates == selected
+    assert dict(item.service_hours_overrides) == {day: 4 for day in (*days[-4:-1], replacement)}

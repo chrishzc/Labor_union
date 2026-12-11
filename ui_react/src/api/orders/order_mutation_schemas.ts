@@ -111,6 +111,25 @@ export const ServiceDateAdjustmentReceiptSchema = z.object({
   confirmed_version: z.number().int().positive().nullable(),
 }).strict();
 
+const ServiceDateAdjustmentHistoryDaySchema = z.strictObject({
+  service_date: IsoDateSchema,
+  staff_id: z.number().int().positive().nullable(),
+  hours_override: z.union([z.literal(4), z.literal(8)]).nullable(),
+  service_hours: z.union([z.literal(4), z.literal(8)]).nullable(),
+});
+export const ServiceDateAdjustmentHistoryViewSchema = z.strictObject({
+  service_date_adjustment_history: z.array(z.strictObject({
+    receipt_id: z.number().int().positive(),
+    operation: z.enum(['merge', 'split', 'reverse']),
+    created_at: z.string().datetime({ offset: true }),
+    actor: z.string(),
+    source: z.array(ServiceDateAdjustmentHistoryDaySchema),
+    target: z.array(ServiceDateAdjustmentHistoryDaySchema),
+    reverse_receipt_id: z.number().int().positive().nullable(),
+  })),
+});
+export type ServiceDateAdjustmentHistoryView = z.infer<typeof ServiceDateAdjustmentHistoryViewSchema>;
+
 export const ServiceDateAdjustmentPayloadSchema = z.object({
   source_dates: z.array(IsoDateSchema).min(1).max(2),
   targets: z.array(z.object({ service_date: IsoDateSchema, staff_id: z.number().int().positive() })).max(2),

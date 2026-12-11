@@ -633,6 +633,7 @@ jobs:
         run: >-
           python -m pytest -q
           tests/test_scheduling_eligibility_collision.py
+          tests/domains/orders/subsystems/orders/integration/test_service_date_confirmation_router.py
           tests/domains/scheduling/subsystems/scheduling/modules/attendance-schedule-precision/test_actual_start_eligibility.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/unit/test_segmented_availability_coverage.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/unit/test_formal_plan_willing_candidate.py

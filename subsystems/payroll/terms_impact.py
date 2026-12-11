@@ -512,6 +512,7 @@ def _service_facts(facts):
         OfficialAssignmentServiceFacts(
             item.candidate_key, item.staff_id, item.service_dates,
             double_pay_dates=item.double_pay_dates,
+            service_hours_overrides=item.service_hours_overrides,
             financial_assignment_identity=(
                 sources[item.source_assignment_id].financial_assignment_identity
                 if item.source_assignment_id in sources
