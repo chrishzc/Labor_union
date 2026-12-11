@@ -1173,14 +1173,25 @@ async function loadCalendarMonth(
     try {
       const monthly = await staffMonthlyScheduleClient.query(staff.id, year, month, { signal });
       const overlays = adaptHistoricalAssignmentOverlays(monthly);
-      const caseNos = new Set(monthly.days.flatMap(day => (
-        (day.status === 'historical_assignment' || day.status === 'historical_reservation') && day.case_no ? [day.case_no] : []
-      )));
-      for (const caseNo of caseNos) {
-        if (signal.aborted) break;
-        ranges.set(caseNo, await loadHistoricalCaseRanges(caseNo, signal));
+      const legacyCases = new Set<string>();
+      for (const day of monthly.days) {
+        if ((day.status !== 'historical_assignment' && day.status !== 'historical_reservation') || !day.case_no) continue;
+        const { order_start_date: start, order_end_date: end,
+          order_actual_start_date: actualStart, order_actual_end_date: actualEnd } = day;
+        if (start === undefined || end === undefined || actualStart === undefined || actualEnd === undefined) {
+          legacyCases.add(day.case_no);
+          continue;
+        }
+        ranges.set(day.case_no, {
+          planned: orderServiceRange(start, end),
+          service: orderServiceRange(actualStart ?? start, actualEnd ?? end),
+        });
       }
-      return { monthly, overlays, ranges, historicalError: [...ranges.values()].some(value => value === null) ? '整案日期載入失敗，可重試。' : null };
+      for (const caseNo of legacyCases) {
+        if (signal.aborted) break;
+        if (!ranges.has(caseNo)) ranges.set(caseNo, await loadHistoricalCaseRanges(caseNo, signal));
+      }
+      return { monthly, overlays, ranges, historicalError: null };
     } catch (caught) {
       return {
         overlays: [], ranges,
@@ -1370,7 +1381,9 @@ function monthlyShiftSpans(
       ? `${shift.service_hours_override} 小時・${coordinatedServiceTime}`
       : shift.starts_at && shift.ends_at
       ? `${continuation ? '00:00' : shift.starts_at.slice(11, 16)}–${shift.ends_at.slice(0, 10) > shift.work_date ? '翌日' : ''}${shift.ends_at.slice(11, 16)}${continuation ? ' 續班' : ''}`
-      : ['working', 'historical_assignment', 'waiting_deposit_lock'].includes(shift.status) ? '時段未確認' : '';
+      : shift.status === 'working' || shift.status === 'historical_assignment'
+        ? '未設定每日時段'
+        : shift.status === 'waiting_deposit_lock' ? '時段未確認' : '';
 
     const key = [shift.case_no, shift.assignment_id, shift.lock_id, shift.unavailability_block_id, shift.status, statusLabel, lane, time].join(':');
     const prior = previous.get(key);

@@ -41,6 +41,9 @@ def _repository_facts(monkeypatch, *, start_date="2026-09-01", end_date="2026-09
     ):
         monkeypatch.setattr(repository, name, load_window)
 
+    for name in ("_load_recommended_plan_rows", "_load_candidate_contact_rows"):
+        monkeypatch.setattr(repository, name, lambda cursor, _case, start, end: load_window(cursor, start, end))
+
     monkeypatch.setattr(
         "infrastructure.mysql.segmented_availability_repository.load_historical_reservation_rows",
         lambda _cursor, **_kwargs: [],
@@ -231,3 +234,113 @@ def test_official_search_accepts_the_full_orders_selectable_range(monkeypatch):
 
     assert captured["planned_start_date"] == "2026-12-01"
     assert captured["planned_end_date"] == "2027-02-03"
+
+
+def _inquiry(facts):
+    class Facts:
+        def load_case_facts(self, _case_no):
+            return facts
+
+    return query.search_candidate_inquiry_availability(
+        "CASE-RECONTACT", [], "2026-08-31", facts_port=Facts(),
+        include_assignment_dates=True,
+        filter_policy={"preferred_service_days": False, "daily_service_hours": False},
+    )
+
+
+def _negotiation(case_no, start="2026-09-01", end="2026-09-03"):
+    return {"case_no": case_no, "staff_id": 12, "assigned_start_date": start, "assigned_end_date": end}
+
+
+def test_inquiry_advisories_are_nonblocking_and_deduplicate_same_case_day(monkeypatch):
+    facts, _ = _repository_facts(monkeypatch, candidate_inquiry=True)
+    baseline = _inquiry(facts)
+    facts["recommended_plan_rows"] = [_negotiation("RECOMMENDED"), _negotiation("CASE-RECONTACT")]
+    facts["candidate_contact_rows"] = [_negotiation(case) for case in
+                                      ("RECOMMENDED", "LOCKED", "INQUIRY", "CASE-RECONTACT")]
+    facts["active_lock_rows"] = [
+        {"case_no": "LOCKED", "staff_id": 12, "lock_date": "2026-09-02", "active_marker": 1},
+    ]
+    result = _inquiry(facts)
+    assert result["candidate_options"] == baseline["candidate_options"]
+    assert result["complete_combinations"] == baseline["complete_combinations"]
+    seen = {(row.get("case_no"), row["work_date"], row["reason_code"]) for row in result["conflicts"]}
+    assert seen == {
+        *(("RECOMMENDED", day, "recommended_pending_deposit") for day in ("2026-09-01", "2026-09-02", "2026-09-03")),
+        *(("INQUIRY", day, "candidate_contact_active") for day in ("2026-09-01", "2026-09-02", "2026-09-03")),
+        ("LOCKED", "2026-09-01", "candidate_contact_active"),
+        ("LOCKED", "2026-09-02", "active_lock"),
+        ("LOCKED", "2026-09-03", "candidate_contact_active"),
+    }
+
+
+@pytest.mark.parametrize(("field", "extra", "reason"), [
+    ("schedule_rows", {"assignment_id": 3, "source_confirmed": False}, "schedule"),
+    ("schedule_rows", {"assignment_id": None, "source_confirmed": False}, "schedule"),
+    ("schedule_rows", {"assignment_id": 3, "service_hours_override": 4}, "requires_review"),
+    ("legacy_schedule_rows", {}, "legacy_schedule"),
+    ("assignments", {"id": 3}, "assignment"),
+])
+def test_inquiry_missing_times_keep_real_conflicts_without_blanket_downgrade(monkeypatch, field, extra, reason):
+    facts, _ = _repository_facts(monkeypatch, candidate_inquiry=True)
+    assert _inquiry(facts)["conflicts"] == []
+    facts[field] = [{
+        **_negotiation("OTHER", "2026-09-02", "2026-09-02"), "work_date": "2026-09-02", **extra,
+    }]
+    conflicts = _inquiry(facts)["conflicts"]
+    assert [(row["work_date"], row["reason_code"]) for row in conflicts if row.get("case_no") == "OTHER"] == [
+        ("2026-09-02", reason),
+    ]
+
+
+def test_database_advisory_readers_filter_case_status_period_and_active_lock():
+    import sqlite3
+
+    data = sqlite3.connect(":memory:")
+    data.row_factory = sqlite3.Row
+    data.executescript("""
+        CREATE TABLE orders (case_no TEXT, status TEXT, service_start_time TEXT,
+                             service_end_time TEXT, service_end_day_offset INTEGER);
+        CREATE TABLE caregiver_matching_plans (id INTEGER, case_no TEXT, status TEXT, is_active INTEGER);
+        CREATE TABLE caregiver_matching_plan_segments (plan_id INTEGER, staff_id INTEGER,
+                                                       assigned_start_date TEXT, assigned_end_date TEXT);
+        CREATE TABLE caregiver_availability_locks (plan_id INTEGER, status TEXT, is_active INTEGER);
+        CREATE TABLE caregiver_candidate_contact_pools (id INTEGER, case_no TEXT);
+        CREATE TABLE caregiver_candidate_contact_entries (pool_id INTEGER, staff_id INTEGER, status TEXT,
+            active_marker INTEGER, service_start_date TEXT, service_end_date DATE);
+        INSERT INTO orders (case_no,status) VALUES
+            ('CURRENT','洽談中'),('PROPOSED','洽談中'),('LOCKED','洽談中'),('PAST','洽談中'),
+            ('INACTIVE','洽談中'),('CONFIRMED','訂單成立'),('CONTACT','洽談中');
+        INSERT INTO caregiver_matching_plans VALUES
+            (1,'CURRENT','draft',1),(2,'PROPOSED','proposed',1),(3,'LOCKED','proposed',1),
+            (4,'PAST','draft',1),(5,'INACTIVE','proposed',0),(6,'CONFIRMED','proposed',1);
+        INSERT INTO caregiver_matching_plan_segments
+            SELECT id,12,CASE id WHEN 4 THEN '2026-08-01' ELSE '2026-09-03' END,
+                         CASE id WHEN 4 THEN '2026-08-03' ELSE '2026-09-05' END
+            FROM caregiver_matching_plans;
+        INSERT INTO caregiver_availability_locks VALUES (2,'released',NULL),(3,'active',1);
+        INSERT INTO caregiver_candidate_contact_pools VALUES
+            (1,'CURRENT'),(2,'CONTACT'),(3,'INACTIVE'),(4,'CONFIRMED'),(5,'PAST');
+        INSERT INTO caregiver_candidate_contact_entries VALUES
+            (1,12,'active',1,'2026-09-01','2026-09-03'),(2,12,'selected',1,'2026-09-01','2026-09-03'),
+            (3,12,'withdrawn',NULL,'2026-09-01','2026-09-03'),(4,12,'active',1,'2026-09-01','2026-09-03'),
+            (5,12,'active',1,'2026-08-01','2026-08-03');
+    """)
+
+    class Cursor:
+        def execute(self, sql, params):
+            self.rows = data.execute(sql.replace("%s", "?"), params).fetchall()
+
+        def fetchall(self):
+            return [dict(row) for row in self.rows]
+
+    repo = MySqlSegmentedAvailabilityFactsRepository(lambda: None)
+    try:
+        assert [row["case_no"] for row in repo._load_recommended_plan_rows(
+            Cursor(), "CURRENT", "2026-09-01", "2026-09-03",
+        )] == ["PROPOSED"]
+        assert [row["case_no"] for row in repo._load_candidate_contact_rows(
+            Cursor(), "CURRENT", "2026-09-01", "2026-09-03",
+        )] == ["CONTACT"]
+    finally:
+        data.close()

@@ -3,8 +3,8 @@ import type { MatchingAvailability, MatchingCandidateOption } from '../../api/sc
 type CandidateConflict = MatchingAvailability['conflicts'][number];
 export type CandidateDateStatus = 'clear' | 'advisory' | 'conflict' | 'unverified';
 
-const ADVISORY_REASONS: ReadonlySet<string> = new Set(['active_lock', 'buffer', 'historical_reservation']);
-const BLOCKING_REASONS: ReadonlySet<string> = new Set(['assignment', 'schedule', 'staff_unavailability', 'outside_case_period', 'draft_overlap']);
+const ADVISORY_REASONS: ReadonlySet<string> = new Set(['active_lock', 'buffer', 'historical_reservation', 'recommended_pending_deposit', 'candidate_contact_active']);
+const BLOCKING_REASONS: ReadonlySet<string> = new Set(['assignment', 'schedule', 'staff_unavailability', 'outside_case_period', 'draft_overlap', 'legacy_schedule']);
 
 export function isCandidateDateAdvisory(reason: string): boolean {
   return ADVISORY_REASONS.has(reason);
@@ -41,4 +41,25 @@ export function candidateAssignmentDateRange({ reason_code, assignment_start_dat
   if (reason_code !== 'assignment' && reason_code !== 'schedule') return null;
   if (!assignment_start_date || !assignment_end_date) return null;
   return `${assignment_start_date} ～ ${assignment_end_date}`;
+}
+
+export function isCandidateDateBlocking(reason: string): boolean {
+  return BLOCKING_REASONS.has(reason) || reason === 'coverage_gap';
+}
+
+export function compressDateRanges(dates: readonly string[]): string[] {
+  const sorted = [...new Set(dates)].sort();
+  const ranges: string[] = [];
+  let start: string | undefined;
+  let end: string | undefined;
+  for (const date of sorted) {
+    if (start && end && Date.parse(date) - Date.parse(end) !== 86_400_000) {
+      ranges.push(start === end ? start : `${start} ～ ${end}`);
+      start = undefined;
+    }
+    start ??= date;
+    end = date;
+  }
+  if (start && end) ranges.push(start === end ? start : `${start} ～ ${end}`);
+  return ranges;
 }

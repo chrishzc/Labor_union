@@ -238,8 +238,6 @@ def _search_availability(
     evidence: dict[tuple[int, str, str], list[dict[str, Any]]] = {}
 
     def record(item, row, interval=None):
-        if item["reason_code"] in {"assignment", "schedule"} and item["assignment_id"] is None:
-            item["reason_code"] = "requires_review"
         key = (int(item["staff_id"]), item["work_date"], item["reason_code"])
         detail = {
             "case_no": row.get("case_no"),
@@ -247,7 +245,7 @@ def _search_availability(
             "service_start_at": interval[0].isoformat() if interval else None,
             "service_end_at": interval[1].isoformat() if interval else None,
         }
-        if include_assignment_dates and item["reason_code"] in {"assignment", "schedule"}:
+        if include_assignment_dates:
             start, end = row.get("assigned_start_date"), row.get("assigned_end_date")
             if start is not None and end is not None:
                 detail["assignment_start_date"] = _as_optional_date(start, "assigned_start_date").isoformat()
@@ -266,7 +264,7 @@ def _search_availability(
     for assignment in assignments:
         if assignment.get("case_no") != case_no:
             for item in _expand_assignment_days(assignment, planned_start, planned_end):
-                record({**item, "reason_code": "requires_review"}, assignment)
+                record({**item, "reason_code": "assignment"}, assignment)
     wanted_time = order_row.get("service_time")
     for row in loaded_facts["schedule_rows"]:
         if row.get("case_no") == case_no and row.get("source_confirmed"):
@@ -282,20 +280,14 @@ def _search_availability(
             if include_occupancy_periods and interval is not None:
                 add_period(row["staff_id"], day.isoformat(), reason, *map(_format_shift_time, interval))
     for row in loaded_facts["legacy_schedule_rows"]:
+        if row.get("case_no") == case_no:
+            continue
         for day, _, _ in _matching_shifts(row, "work_date", wanted_time, planned_start, planned_end):
             record({
                 "staff_id": row["staff_id"],
                 "work_date": day.isoformat(),
-                "reason_code": "requires_review",
+                "reason_code": "legacy_schedule",
             }, row)
-    if inquiry and include_assignment_dates and (wanted_time is None or wanted_time.service_interval(planned_start) is None):
-        for staff_id in candidate_staff_ids:
-            for offset in range((planned_end - planned_start).days + 1):
-                record({
-                    "staff_id": staff_id,
-                    "work_date": (planned_start + timedelta(days=offset)).isoformat(),
-                    "reason_code": "requires_review",
-                }, {})
     for row in loaded_facts["buffer_rows"]:
         assignment_schedule_days.append(
             {
@@ -354,6 +346,35 @@ def _search_availability(
             loaded_facts["waiting_buffer_rows"], planned_start, planned_end
         )
     )
+
+    # Higher-priority negotiation evidence suppresses only the same person's
+    # same-case, same-date advisory; it never removes another case's evidence.
+    represented_negotiations = {
+        (staff_id, detail["case_no"], day)
+        for (staff_id, day, reason), details in evidence.items()
+        if reason == "active_lock"
+        for detail in details
+    }
+    for rows_key, reason in (
+        ("recommended_plan_rows", "recommended_pending_deposit"),
+        ("candidate_contact_rows", "candidate_contact_active"),
+    ):
+        for row in loaded_facts.get(rows_key, ()):
+            if row["case_no"] == case_no:
+                continue
+            first = _as_optional_date(row["assigned_start_date"], "assigned_start_date")
+            last = _as_optional_date(row["assigned_end_date"], "assigned_end_date")
+            start, end = max(first, planned_start), min(last, planned_end)
+            terms = row.get("service_time")
+            staff_id = int(row["staff_id"])
+            for offset in range((end - start).days + 1):
+                day = start + timedelta(days=offset)
+                key = (staff_id, row["case_no"], day.isoformat())
+                if key in represented_negotiations:
+                    continue
+                represented_negotiations.add(key)
+                record({"staff_id": staff_id, "work_date": key[2], "reason_code": reason},
+                       row, terms.service_interval(day) if terms else None)
 
     if official_dates:
         demand_days = {day.isoformat() for day in official_dates}
@@ -437,7 +458,7 @@ def _matching_shifts(
     interval = fact.service_time.service_interval(service_date) if fact.service_time else None
     for offset in (-1, 0, 1):
         day = service_date + timedelta(days=offset)
-        if first <= day <= last and (conflict := shift_occupancy_conflict(day, wanted_time, fact)) is not None:
+        if first <= day <= last and (conflict := shift_occupancy_conflict(day, wanted_time, fact, block_unknown_shift=True)) is not None:
             yield day, interval, conflict
 
 

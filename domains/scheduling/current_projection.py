@@ -8,7 +8,7 @@ from __future__ import annotations
 from domains.scheduling.assignment_plan import StaffOccupancyFact, service_shift_may_overlap
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from enum import StrEnum
 
 from domains.orders.terms import ServiceTimeTerms
@@ -72,7 +72,7 @@ class EffectiveAssignmentCurrentFact:
     official_service_dates: tuple[date, ...]
     active_buffer_dates: tuple[date, ...]
     service_hours_per_day: float | int
-    service_time_terms: ServiceTimeTerms
+    service_time_terms: ServiceTimeTerms | None = None
     actual_start_date: date | None = None
     daily_projection: bool = False
     hours_overrides: tuple[tuple[date, int], ...] = ()
@@ -204,6 +204,7 @@ class SchedulingDayEntry:
             self.unavailability_reason,
             "staff unavailability entry reason",
             500,
+            allow_empty=True,
         )
 
 
@@ -329,16 +330,22 @@ def project_service_period_status(
     *,
     first_service_date: date,
     last_service_date: date,
-    service_time_terms: ServiceTimeTerms,
+    service_time_terms: ServiceTimeTerms | None,
     evaluated_at: datetime,
 ) -> AssignmentLifecycleStatus:
     _require_date(first_service_date, "first service date")
     _require_date(last_service_date, "last service date")
     if last_service_date < first_service_date:
         raise ValueError("service period is inverted")
+    _validate_evaluation_instant(evaluated_at)
+    if service_time_terms is None:
+        if evaluated_at.date() < first_service_date:
+            return AssignmentLifecycleStatus.PLANNED
+        if evaluated_at.date() <= last_service_date:
+            return AssignmentLifecycleStatus.ACTIVE
+        return AssignmentLifecycleStatus.COMPLETED
     if not isinstance(service_time_terms, ServiceTimeTerms):
         raise ValueError("service time terms are invalid")
-    _validate_evaluation_instant(evaluated_at)
     first_service_at = service_time_terms.service_start_instant(first_service_date)
     if evaluated_at < first_service_at:
         return AssignmentLifecycleStatus.PLANNED
@@ -491,7 +498,8 @@ def _append_assignment_interval_entry(
         else SchedulingOccupancyKind.ASSIGNMENT_REST
     )
     hours = dict(assignment.hours_overrides).get(occupied_date)
-    interval = assignment.service_time_terms.service_interval(occupied_date) if hours is None else None
+    terms = assignment.service_time_terms
+    interval = terms.service_interval(occupied_date) if hours is None and terms is not None else None
     entry = SchedulingDayEntry(
         kind,
         assignment.case_no,
@@ -505,7 +513,7 @@ def _append_assignment_interval_entry(
     if hours is not None:
         entries.setdefault(occupied_date, []).append(entry)
     else:
-        _claim_entry(entries, occupied_dates, occupied_date, entry, assignment.service_time_terms, assignment.staff_id)
+        _claim_entry(entries, occupied_dates, occupied_date, entry, terms, assignment.staff_id)
 
 
 def _append_assignment_buffer_entry(
@@ -566,7 +574,10 @@ def _append_staff_unavailability_entries(
 
 
 def _claim_entry(entries, occupied_dates, occupied_date, entry, service_time=None, staff_id=None):
+    # Read-only calendar keeps every recorded absence alongside existing service.
+    # It does not decide whether a new shift is allowed to overlap an absence.
     if entry.occupancy_kind in {
+        SchedulingOccupancyKind.STAFF_UNAVAILABILITY,
         SchedulingOccupancyKind.ASSIGNMENT_BUFFER,
         SchedulingOccupancyKind.WAITING_DEPOSIT_BUFFER,
         SchedulingOccupancyKind.WAITING_DEPOSIT_SERVICE,
@@ -600,8 +611,7 @@ def _claim_entry(entries, occupied_dates, occupied_date, entry, service_time=Non
 
 
 def _entry_occupancy_fact(day, entry, service_time, staff_id):
-    all_day = (entry.occupancy_kind is SchedulingOccupancyKind.STAFF_UNAVAILABILITY
-               or entry.occupancy_kind is SchedulingOccupancyKind.HISTORICAL_RESERVATION and service_time is None)
+    all_day = service_time is None
     return StaffOccupancyFact(staff_id, day, entry.case_no or "staff", service_time, all_day, day if all_day else None)
 
 
@@ -794,10 +804,12 @@ def _validate_assignment_service_facts(assignment):
         assignment.service_hours_per_day,
         "service hours per day",
     )
-    if not isinstance(assignment.service_time_terms, ServiceTimeTerms):
-        raise TypeError("service time terms are invalid")
-    if not assignment.service_time_terms.complete:
-        raise ValueError("service_time_terms_incomplete")
+    terms = assignment.service_time_terms
+    if terms is not None:
+        if not isinstance(terms, ServiceTimeTerms):
+            raise TypeError("service time terms are invalid")
+        if not terms.complete:
+            raise ValueError("service_time_terms_incomplete")
     buffers = assignment.active_buffer_dates
     if not assignment.daily_projection and buffers and buffers != _expected_buffer_dates(
         assignment.assigned_end_date
@@ -868,22 +880,27 @@ def _validate_evaluation_instant(value):
         raise ValueError("evaluation instant must use Asia/Taipei")
 
 
+def _service_start_at(assignment, day):
+    terms = assignment.service_time_terms
+    if terms is None:
+        return datetime.combine(day, time.min, tzinfo=TAIPEI_TIME_ZONE)
+    return terms.service_start_instant(day)
+
+
 def _first_service_at(assignment):
-    return assignment.service_time_terms.service_start_instant(
-        assignment.official_service_dates[0]
-    )
+    return _service_start_at(assignment, assignment.official_service_dates[0])
 
 
 def _case_first_service_at(assignment):
-    return assignment.service_time_terms.service_start_instant(
-        assignment.case_first_service_date
-    )
+    return _service_start_at(assignment, assignment.case_first_service_date)
 
 
 def _completion_at(assignment):
-    return assignment.service_time_terms.completion_instant(
-        assignment.official_service_dates[-1]
-    )
+    day = assignment.official_service_dates[-1]
+    terms = assignment.service_time_terms
+    if terms is None:
+        return datetime.combine(day, time(23, 59, 59), tzinfo=TAIPEI_TIME_ZONE)
+    return terms.completion_instant(day)
 
 
 def _expected_buffer_dates(end_date):

@@ -72,6 +72,7 @@ from subsystems.scheduling.matching_notification_contracts import (
     RequestCaregiverInformationCommand,
     RequestCustomerProfilesCommand,
 )
+from subsystems.scheduling.segmented_availability import NEGOTIATION_ADVISORY_REASONS
 from subsystems.scheduling.segmented_availability_query import (
     search_segmented_caregiver_availability,
 )
@@ -93,6 +94,7 @@ class MatchingOccupancyTimePendingError(ValueError):
 _OCCUPANCY_LABELS = {
     "assignment": "正式排班",
     "schedule": "服務班次",
+    "legacy_schedule": "舊制排班",
     "active_lock": "其他案件保留",
     "staff_unavailability": "不可服務期間",
     "historical_reservation": "歷史預定",
@@ -1087,7 +1089,7 @@ def _validate_availability(
             "daily_service_hours": False,
         },
     )
-    conflicts = tuple(item for item in result.get("conflicts", ()) if item.get("reason_code") not in {"historical_reservation", "active_lock"})
+    conflicts = tuple(item for item in result.get("conflicts", ()) if item.get("reason_code") not in NEGOTIATION_ADVISORY_REASONS | {"historical_reservation", "active_lock"})
     reasons = {item.get("reason_code") for item in conflicts}
     if reasons & _OCCUPANCY_LABELS.keys():
         periods = result.get("occupancy_periods", {})
@@ -1107,6 +1109,16 @@ def _validate_availability(
         if details:
             raise MatchingOccupancyConflictError(
                 f"正式方案中的月嫂目前檔期已有衝突：{'；'.join(details)}。請重新確認。"
+            )
+        # Treat undated clock evidence as a conservative block without claiming
+        # a precise shift overlap in the formal send/confirm error.
+        if any(
+            item["reason_code"] in {"assignment", "schedule", "legacy_schedule"}
+            and "service_start_at" in item and item["service_start_at"] is None
+            for item in conflicts
+        ):
+            raise MatchingOccupancyTimePendingError(
+                "時段待確認：既有占用缺少可追溯的服務時段，請核對月嫂檔期。"
             )
         raise MatchingDecisionNotReadyError("matching plan is no longer fully available")
     if "requires_review" in reasons:
