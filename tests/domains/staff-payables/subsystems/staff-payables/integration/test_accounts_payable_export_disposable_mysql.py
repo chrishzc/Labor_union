@@ -192,6 +192,7 @@ def test_payable_readers_and_export_use_adjusted_amount_with_or_without_a_prior_
                 assert (int(rows[0]['amount_due_ntd']), rows[0]['balance_ntd']) == (15600, expected)
                 cursor.execute(_OBLIGATIONS_SQL, (7,))
                 row = cursor.fetchone()
+                assert row is not None
                 assert (row['total_payable_ntd'], row['balance_ntd']) == (15600, expected)
         with connection.cursor() as cursor:
             cursor.execute("SELECT amount_due_ntd FROM staff_obligations WHERE obligation_identity='rate-adjusted'")

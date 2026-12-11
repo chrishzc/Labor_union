@@ -3219,18 +3219,6 @@ def test_historical_accounting_confirmed_split_rebuilds_unpaid_unsplit_payable(
         if scenario == 'root-closed':
             _mark_single_historical_closed(cursor, case_no)
             connection.commit()
-        elif scenario == 'manual-override':
-            from infrastructure.mysql.payroll_amount_correction_repository import MySqlPayrollAmountRepository
-            from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
-            from subsystems.payroll.amount_correction import PayrollAmountApplication, PayrollAmountCommand
-
-            owner = PayrollAmountApplication(MySqlPayrollAmountRepository(connection), lambda: MySqlUnitOfWork(connection))
-            version = owner.query(case_no).version
-            adjusted = owner.apply(PayrollAmountCommand(
-                case_no, old_identity, 'manual_amount', 72100, 'Preserve an operator-confirmed wage',
-                version, case_no + ':manual', 'fixture',
-            ))
-            assert adjusted.items[0].effective_ntd == 72100 and adjusted.items[0].mode == 'manual'
 
     path = f'/api/v1/orders/{case_no}/historical-service-accounting/attribution'
     body = {
@@ -3253,6 +3241,29 @@ def test_historical_accounting_confirmed_split_rebuilds_unpaid_unsplit_payable(
         assert rejected.json()['detail']['error']['code'] == 'historical_accounting_already_marked'
         return
     if scenario == 'manual-override':
+        from infrastructure.mysql.payroll_amount_correction_repository import MySqlPayrollAmountRepository
+        from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+        from subsystems.payroll.amount_correction import PayrollAmountApplication, PayrollAmountCommand
+
+        all_dates = [f'2026-10-{day:02d}' for day in range(1, 31)]
+        single = {
+            **body, 'caregivers': [{'staff_id': original_staff, 'actual_service_days': 30}],
+            'service_dates_by_staff': [{'staff_id': original_staff, 'service_dates': all_dates}],
+        }
+        calendar = post(client, path + '/preview', single, case_no + ':single-preview')
+        assert calendar['accounting_pending'] == ['historical_attribution_funding_review_required'], calendar
+        result = post(client, path + '/apply', {
+            **single, 'preview_fingerprint': calendar['preview_fingerprint'], 'reason': 'Adopt original service days',
+        }, case_no + ':single-apply')
+        assert result['accounting_pending'] == calendar['accounting_pending']
+        with mysql_adapter.get_connection() as connection:
+            owner = PayrollAmountApplication(MySqlPayrollAmountRepository(connection), lambda: MySqlUnitOfWork(connection))
+            version = owner.query(case_no).version
+            adjusted = owner.apply(PayrollAmountCommand(
+                case_no, old_identity, 'manual_amount', 72100, 'Preserve an operator-confirmed wage',
+                version, case_no + ':manual', 'fixture',
+            ))
+            assert adjusted.items[0].effective_ntd == 72100 and adjusted.items[0].mode == 'manual'
         preview = post(client, path + '/preview', body, case_no + ':manual-preview')
         assert preview['accounting_pending'] == ['historical_attribution_funding_review_required'], preview
         assert apply(preview, case_no + ':manual-apply')['accounting_pending'] == preview['accounting_pending']

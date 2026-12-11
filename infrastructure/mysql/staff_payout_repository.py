@@ -128,7 +128,7 @@ class MySqlStaffPayoutRepository:
                 cursor.execute('SELECT format_id FROM finance_import_rows WHERE id=%s',
                     (int(request.selection.bank_fact_identities[0]),))
                 bank = cursor.fetchone()
-            if bank and bank['format_id'] == 'sinopac':
+            if bank and bank['format_id'] in _SINOPAC_PAYOUT_FORMATS:
                 MySqlAccountingWorkspaceState(self._connection).append_subsidy_plan(
                     split.case_no, split.plan_version + 1, 'split', request.actor.actor_id,
                     request.idempotency_key.value)
