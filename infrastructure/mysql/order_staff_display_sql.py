@@ -97,6 +97,16 @@ _SCHEDULED_STAFF_LABELS_SQL = """
        )
 """
 
+RECOMMENDED_STAFF_SOURCE_SQL = """
+             FROM caregiver_matching_plans plan
+             JOIN caregiver_matching_plan_segments segment ON segment.plan_id = plan.id
+             JOIN staff recommended_staff ON recommended_staff.id = segment.staff_id
+            WHERE plan.case_no = o.case_no
+              AND plan.is_active = 1
+              AND plan.status IN ('proposed', 'accepted')
+"""
+
+
 def _recommended_staff_sql(display: str) -> str:
     return f"""
        (
@@ -105,20 +115,12 @@ def _recommended_staff_sql(display: str) -> str:
                       ORDER BY segment.segment_order
                       SEPARATOR '、'
                   )
-             FROM caregiver_matching_plans plan
-             JOIN caregiver_matching_plan_segments segment ON segment.plan_id = plan.id
-             JOIN staff recommended_staff ON recommended_staff.id = segment.staff_id
-            WHERE plan.case_no = o.case_no
-              AND plan.is_active = 1
-              AND plan.status IN ('proposed', 'accepted')
+             {RECOMMENDED_STAFF_SOURCE_SQL}
        )
 """
 
-_RECOMMENDED_STAFF_NAMES_SQL = _recommended_staff_sql("recommended_staff.name")
-_RECOMMENDED_STAFF_LABELS_SQL = _recommended_staff_sql(
-    "CONCAT(COALESCE(recommended_staff.union_no, '未設定'), ' ', COALESCE(recommended_staff.name, '姓名未設定'))",
-)
 
+_RECOMMENDED_STAFF_NAMES_SQL = _recommended_staff_sql("recommended_staff.name")
 # Use the same source precedence whether a display includes union numbers or not.
 _ASSIGNED_STAFF_LABELS_SQL = _ASSIGNED_STAFF_NAMES_SQL.replace(
     "assigned_staff.name", "CONCAT(COALESCE(assigned_staff.union_no, '未設定'), ' ', COALESCE(assigned_staff.name, '姓名未設定'))",
@@ -130,7 +132,6 @@ _HISTORICAL_STAFF_LABELS_SQL = _HISTORICAL_STAFF_NAMES_SQL.replace(
 STAFF_NAMES_SQL = f"COALESCE({_ASSIGNED_STAFF_NAMES_SQL}, {_HISTORICAL_STAFF_NAMES_SQL})"
 STAFF_LABELS_SQL = f"COALESCE({_ASSIGNED_STAFF_LABELS_SQL}, {_HISTORICAL_STAFF_LABELS_SQL})"
 SCHEDULED_STAFF_LABELS_SQL = _SCHEDULED_STAFF_LABELS_SQL
-RECOMMENDED_STAFF_LABELS_SQL = _RECOMMENDED_STAFF_LABELS_SQL
 DETAIL_STAFF_NAMES_SQL = (
     f"COALESCE({_ASSIGNED_STAFF_NAMES_SQL}, {_RECOMMENDED_STAFF_NAMES_SQL}, s.name, {_HISTORICAL_STAFF_NAMES_SQL})"
 )

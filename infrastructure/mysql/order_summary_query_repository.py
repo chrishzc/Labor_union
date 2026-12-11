@@ -13,11 +13,23 @@ from domains.orders.lifecycle import OrderLifecycleScope, OrderLifecycleStatus
 from shared_kernel.performance import MAXIMUM_PAGE_SIZE
 
 from infrastructure.mysql.order_staff_display_sql import (
-    RECOMMENDED_STAFF_LABELS_SQL,
+    RECOMMENDED_STAFF_SOURCE_SQL,
     SCHEDULED_STAFF_LABELS_SQL,
     STAFF_LABELS_SQL,
     STAFF_NAMES_SQL,
 )
+
+_RECOMMENDED_STAFF_LABELS_SQL = f"""
+       (
+           SELECT GROUP_CONCAT(
+                      CONCAT(COALESCE(recommended_staff.union_no, '未設定'), ' ',
+                             COALESCE(recommended_staff.name, '姓名未設定'))
+                      ORDER BY segment.segment_order
+                      SEPARATOR '、'
+                  )
+             {RECOMMENDED_STAFF_SOURCE_SQL}
+       )
+"""
 
 _ORDER_SUMMARY_PAGE_SQL = f"""
 SELECT o.case_no,
@@ -75,7 +87,7 @@ SELECT o.case_no,
        {STAFF_NAMES_SQL} AS staff_name,
        {STAFF_LABELS_SQL} AS staff_display_label,
        {SCHEDULED_STAFF_LABELS_SQL} AS scheduled_staff_display_label,
-       {RECOMMENDED_STAFF_LABELS_SQL} AS recommended_staff_display_label
+       {_RECOMMENDED_STAFF_LABELS_SQL} AS recommended_staff_display_label
   FROM orders o FORCE INDEX (PRIMARY)
   JOIN clients c ON c.id = o.client_id
   JOIN v_order_details order_details ON order_details.case_no = o.case_no
