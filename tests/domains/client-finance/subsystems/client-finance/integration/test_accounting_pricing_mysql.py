@@ -3180,7 +3180,7 @@ def test_historical_accounting_multi_calendar_rebuilds_unpaid_baseline_before_fu
         assert {row.staff_id for row in statuses if row.status == 'formal'} == set(dates)
 
 
-@pytest.mark.parametrize('scenario', ['first-save', 'recover-saved-calendar', 'manual-override', 'root-closed'])
+@pytest.mark.parametrize('scenario', ['first-save', 'recover-saved-calendar', 'manual-override', 'root-closed', 'paid'])
 def test_historical_accounting_confirmed_split_rebuilds_unpaid_unsplit_payable(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, scenario: str,
 ) -> None:
@@ -3219,6 +3219,38 @@ def test_historical_accounting_confirmed_split_rebuilds_unpaid_unsplit_payable(
         if scenario == 'root-closed':
             _mark_single_historical_closed(cursor, case_no)
             connection.commit()
+        elif scenario == 'manual-override':
+            cursor.execute(
+                "INSERT INTO payroll_amount_controls(obligation_identity,case_no,amount_mode,computed_ntd,effective_ntd) "
+                "VALUES(%s,%s,'manual',72000,72100)", (old_identity, case_no),
+            )
+            connection.commit()
+        elif scenario == 'paid':
+            from domains.staff_payables.historical_payout import (
+                HistoricalStaffConfirmationKind, HistoricalStaffPayoutIntent, HistoricalStaffSourceAvailability,
+            )
+            from infrastructure.mysql.historical_staff_payout_repository import (
+                HistoricalStaffPayoutMySqlUnitOfWork, MySqlHistoricalStaffPayoutRepository,
+            )
+            from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+            from subsystems.staff_payables.historical_payment_settlement import (
+                ApplyHistoricalStaffPayout, HistoricalStaffPayoutWorkflow,
+            )
+
+            repository = MySqlHistoricalStaffPayoutRepository(connection)
+            workflow = HistoricalStaffPayoutWorkflow(repository, lambda: HistoricalStaffPayoutMySqlUnitOfWork(connection))
+            intent = HistoricalStaffPayoutIntent(
+                case_no, original_staff, HistoricalStaffConfirmationKind.PAID, (old_identity,), date(2026, 11, 15), None,
+                HistoricalStaffSourceAvailability.UNRECOVERABLE, case_no + ':historical-evidence',
+            )
+            candidate = workflow.preview(intent).candidate
+            assert candidate.can_apply and candidate.adoption_receipt_id is not None
+            key = case_no + ':historical-payout'
+            workflow.apply(ApplyHistoricalStaffPayout(
+                intent, ExpectedVersion(candidate.staff_payables_version), candidate.adoption_receipt_id,
+                candidate.fingerprint, IdempotencyKey(key), ActorContext('synthetic'),
+                'Keep the original historical payout', CorrelationId(key),
+            ))
 
     path = f'/api/v1/orders/{case_no}/historical-service-accounting/attribution'
     body = {
@@ -3241,29 +3273,6 @@ def test_historical_accounting_confirmed_split_rebuilds_unpaid_unsplit_payable(
         assert rejected.json()['detail']['error']['code'] == 'historical_accounting_already_marked'
         return
     if scenario == 'manual-override':
-        from infrastructure.mysql.payroll_amount_correction_repository import MySqlPayrollAmountRepository
-        from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
-        from subsystems.payroll.amount_correction import PayrollAmountApplication, PayrollAmountCommand
-
-        all_dates = [f'2026-10-{day:02d}' for day in range(1, 31)]
-        single = {
-            **body, 'caregivers': [{'staff_id': original_staff, 'actual_service_days': 30}],
-            'service_dates_by_staff': [{'staff_id': original_staff, 'service_dates': all_dates}],
-        }
-        calendar = post(client, path + '/preview', single, case_no + ':single-preview')
-        assert calendar['accounting_pending'] == ['historical_attribution_funding_review_required'], calendar
-        result = post(client, path + '/apply', {
-            **single, 'preview_fingerprint': calendar['preview_fingerprint'], 'reason': 'Adopt original service days',
-        }, case_no + ':single-apply')
-        assert result['accounting_pending'] == calendar['accounting_pending']
-        with mysql_adapter.get_connection() as connection:
-            owner = PayrollAmountApplication(MySqlPayrollAmountRepository(connection), lambda: MySqlUnitOfWork(connection))
-            version = owner.query(case_no).version
-            adjusted = owner.apply(PayrollAmountCommand(
-                case_no, old_identity, 'manual_amount', 72100, 'Preserve an operator-confirmed wage',
-                version, case_no + ':manual', 'fixture',
-            ))
-            assert adjusted.items[0].effective_ntd == 72100 and adjusted.items[0].mode == 'manual'
         preview = post(client, path + '/preview', body, case_no + ':manual-preview')
         assert preview['accounting_pending'] == ['historical_attribution_funding_review_required'], preview
         assert apply(preview, case_no + ':manual-apply')['accounting_pending'] == preview['accounting_pending']
@@ -3276,6 +3285,19 @@ def test_historical_accounting_confirmed_split_rebuilds_unpaid_unsplit_payable(
             assert tuple(cursor.fetchall()) == ({'obligation_identity': old_identity, 'effective_ntd': 72100},)
             cursor.execute('SELECT 1 FROM staff_obligation_installments WHERE obligation_identity=%s', (old_identity,))
             assert not cursor.fetchall()
+        return
+
+    if scenario == 'paid':
+        preview = post(client, path + '/preview', body, case_no + ':paid-preview')
+        assert 'historical_attribution_actual_payout_evidence_missing' in preview['accounting_pending'], preview
+        assert apply(preview, case_no + ':paid-apply')['accounting_pending'] == preview['accounting_pending']
+        with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+            cursor.execute('SELECT obligation_identity,amount_due_ntd FROM staff_obligations WHERE case_no=%s', (case_no,))
+            assert tuple(cursor.fetchall()) == ({'obligation_identity': old_identity, 'amount_due_ntd': 72000},)
+            cursor.execute('SELECT 1 FROM staff_obligation_installments WHERE obligation_identity=%s', (old_identity,))
+            assert not cursor.fetchall()
+            cursor.execute('SELECT 1 FROM historical_staff_payout_events WHERE case_no=%s', (case_no,))
+            assert len(cursor.fetchall()) == 1
         return
 
     if scenario == 'recover-saved-calendar':

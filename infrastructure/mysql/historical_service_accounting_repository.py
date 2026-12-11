@@ -543,7 +543,8 @@ class MySqlHistoricalServiceAccountingRepository:
                     and len(staff_ids) > 1 and funding.pending_reason is None
                     and bool(funding.portions)
                     and all(row["status"] == "open" for row in obligation_rows)
-                    and all(item.obligation_kind.value == "service_pay" for item in obligations)
+                    and all(item.obligation_kind.value == "service_pay"
+                            and item.direction.value == "payable_to_staff" for item in obligations)
                 )
                 if ((can_separate_unconfirmed or can_rebuild_confirmed_split)
                         and not pending and not funded and not historical_payouts and not manual_amounts
@@ -551,12 +552,12 @@ class MySqlHistoricalServiceAccountingRepository:
                         and all(not item.payout_history_exists and not item.historically_settled
                                 and item.paid_net_amount.is_zero for item in obligations)):
                     from infrastructure.mysql.accounting_freeze import (
-                        is_case_accounting_intervened, is_subsidy_plan_accounting_frozen,
+                        has_staff_payout_history, is_case_accounting_intervened, is_subsidy_plan_accounting_frozen,
                     )
                     if (not is_case_accounting_intervened(cursor, case_no, lock=for_update)
                             and not is_subsidy_plan_accounting_frozen(cursor, case_no, lock=for_update)):
                         separate_unconfirmed_funding = can_separate_unconfirmed
-                        if can_rebuild_confirmed_split:
+                        if can_rebuild_confirmed_split and not has_staff_payout_history(cursor, case_no, lock=for_update):
                             replacement_split = funding
                 if ((funding.pending_reason is not None and not separate_unconfirmed_funding)
                         or (funding.portions and replacement_split is None)):
