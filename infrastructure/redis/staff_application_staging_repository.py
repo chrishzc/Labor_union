@@ -70,6 +70,15 @@ local function expire(m)
  if m and m.status=='pending' and m.expires_ms<=now then terminal(m,'expired') end
  return m
 end
+-- Intake relies on expiring content/active keys. Project elapsed receipts
+-- without mutating indexes; only the admin maintenance lane owns deletions.
+local function visible(m)
+ if m and m.status=='pending' and m.expires_ms<=now then
+  m.status='expired'
+  m.version=m.version+1
+ end
+ return m
+end
 local function content(m)
  if m.status~='pending' and m.status~='approving' then return '' end
  return redis.call('GET',prefix..'content:'..m.id)
@@ -81,7 +90,7 @@ local subject, submission, id, fingerprint, payload = ARGV[3],ARGV[4],ARGV[5],AR
 local key=prefix..'submission:'..submission
 local original=redis.call('GET',key)
 if original then
- local old=expire(metadata(original))
+ local old=visible(metadata(original))
  if not old then return {'receipt_unavailable'} end
  if old.subject~=subject or old.fingerprint~=fingerprint then return {'submission_conflict'} end
  return {'ok',cjson.encode(old)}
@@ -89,7 +98,7 @@ end
 local key_active=prefix..'active:'..subject
 local active=redis.call('GET',key_active)
 if active then
- local old=expire(metadata(active))
+ local old=visible(metadata(active))
  if not old then return {'receipt_unavailable'} end
  if old.status=='pending' or old.status=='approving' then
   -- Never acknowledge a different idempotency key without a receipt. An
@@ -121,12 +130,8 @@ elseif scope=='current' then
  id=redis.call('GET',prefix..'active:'..subject) or ''
 end
 if id=='' then return {'missing'} end
-local m=metadata(id)
+local m=visible(metadata(id))
 if not m or (scope~='admin' and m.subject~=subject) then return {'missing'} end
-if m.status=='pending' and m.expires_ms<=now then
- m.status='expired'
- m.version=m.version+1
-end
 if with_content~='none' then
  local body=content(m)
  if not body then return {'content_missing'} end

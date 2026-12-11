@@ -1,10 +1,13 @@
 import json
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
 from redis import Redis
+from redis.exceptions import ResponseError
 
 from infrastructure.redis.staff_application_staging_repository import (
     MAX_PAYLOAD_BYTES,
@@ -189,3 +192,41 @@ def test_payload_limit_uses_utf8_bytes(staging, payload):
     with pytest.raises(StaffApplicationStagingError, match="payload_too_large"):
         staging.submit("U-large", str(uuid4()), large)
     assert staging.list() == ()
+
+
+
+def test_intake_acl_can_replay_elapsed_receipt_without_delete_permission(staging, payload, monkeypatch):
+    from redis.connection import ConnectionPool
+
+    import infrastructure.redis.staff_application_staging_repository as module
+
+    config = Path("deploy/registration/redis-entrypoint.sh").read_text(encoding="utf-8")
+    line = next(line for line in config.splitlines() if line.startswith("user registration-intake "))
+    rules = re.findall(r"\([^)]*\)|\S+", line.removeprefix("user registration-intake "))
+    username, secret = "test-staff-intake-" + uuid4().hex, uuid4().hex
+    rules = [f">{secret}" if rule == "#${intake_hash}" else rule for rule in rules]
+    staging.redis.execute_command("ACL", "SETUSER", username, *rules)
+    root_pool = staging.redis.connection_pool
+    intake_connection = Redis.from_pool(ConnectionPool(
+        connection_class=root_pool.connection_class,
+        **(root_pool.connection_kwargs | {"username": username, "password": secret}),
+    ))
+    try:
+        monkeypatch.setattr(module, "RETENTION_MS", 250)
+        public = StaffApplicationStagingRepository(intake_connection)
+        subject, key = "U-test-acl-staff", str(uuid4())
+        saved = public.submit(subject, key, payload)
+        assert saved.status == "pending"
+        meta_key = f"{PREFIX}meta:{saved.id}"
+        raw = json.loads(staging.redis.get(meta_key))
+        raw["expires_ms"] = 1
+        staging.redis.set(meta_key, json.dumps(raw), px=10_000)
+        replay = public.submit(subject, key, payload)
+        assert replay.status == "expired" and replay.version == saved.version + 1
+        assert json.loads(staging.redis.get(meta_key))["status"] == "pending"
+        for key_to_check in (f"{PREFIX}content:{saved.id}", "registration:passbook:data:test"):
+            with pytest.raises(ResponseError, match="permission"):
+                staging.redis.execute_command("ACL", "DRYRUN", username, "DEL", key_to_check)
+    finally:
+        intake_connection.close()
+        staging.redis.execute_command("ACL", "DELUSER", username)
