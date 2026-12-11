@@ -69,7 +69,7 @@ def _unavailability_blocks(cursor, query):
             None
             if row["end_date"] is None
             else _as_date(row["end_date"], "availability end date"),
-            row["reason"],
+            row["reason"] or "",
         )
         for row in _mapping_rows(cursor.fetchall(), "staff unavailability")
     )

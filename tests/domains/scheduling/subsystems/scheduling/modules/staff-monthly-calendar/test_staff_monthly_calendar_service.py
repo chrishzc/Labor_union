@@ -276,7 +276,9 @@ def test_historical_overnight_assignment_preserves_each_service_date(monkeypatch
     assert set(result["schedule_map"]) == set(range(1, 31))
     assert result["schedule_map"][2]["status"] == "red"
     assert result["schedule_map"][4]["status"] == "historical"
-    assert connection.cursor_obj.executed[2][1] == (7, date(2026, 11, 30), date(2026, 10, 31))
+    assert connection.cursor_obj.executed[2][1] == (
+        7, "訂單取消", "成立後未服務", date(2026, 11, 30), date(2026, 10, 31),
+    )
 
 
 def test_get_staff_monthly_calendar_schedule_projects_effective_unavailability(monkeypatch):
@@ -479,3 +481,41 @@ def test_get_staff_monthly_calendar_schedule_cross_month_and_mix(monkeypatch):
     day_31_items = [d for d in result["days"] if d["work_date"] == "2026-07-31"]
     assert any(d["status"] == "working" and d["assignment_id"] == 20 for d in day_31_items)
     assert result["schedule_map"][31]["status"] == "red"
+
+
+def test_monthly_http_emits_order_date_fields_for_both_historical_statuses(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from api.routes import staff_monthly_schedule as route
+
+    assignment = dict(
+        assignment_id=18, case_no="HIS-A", staff_id=7, client_name="客戶甲", staff_name="月嫂甲",
+        order_status="歷史訂單－服務完成", assigned_start_date=date(2026, 7, 2),
+        assigned_end_date=date(2026, 7, 3), start_date=date(2026, 6, 27), end_date=date(2026, 7, 10),
+        actual_start_date=date(2026, 7, 2), actual_end_date=date(2026, 7, 8),
+    )
+    reservation = dict(
+        case_no="HIS-R", staff_id=7, client_name="客戶乙", staff_name="月嫂甲",
+        order_status="歷史訂單－未服務", start_date=date(2026, 7, 9), end_date=date(2026, 8, 1),
+        actual_start_date=None, actual_end_date=None,
+    )
+    connection = FakeConnection([{"id": 7}, [], [assignment], [], [], []], [reservation])
+    monkeypatch.setattr(staff_monthly_calendar_schedule_service, "get_connection", lambda: connection)
+    app = FastAPI()
+    app.include_router(route.router)
+    app.dependency_overrides[route.require_system_admin] = lambda: object()
+    with TestClient(app) as client:
+        response = client.get("/api/v1/staff/7/monthly-schedule?year=2026&month=7")
+    assert response.status_code == 200, response.text
+
+    data = response.json()["data"]
+    fields = ("order_start_date", "order_end_date", "order_actual_start_date", "order_actual_end_date")
+    assigned = next(day for day in data["days"] if day["status"] == "historical_assignment")
+    reserved = next(day for day in data["days"] if day["status"] == "historical_reservation")
+    open_day = next(day for day in data["days"] if day["status"] == "available")
+    assert tuple(assigned[field] for field in fields) == ("2026-06-27", "2026-07-10", "2026-07-02", "2026-07-08")
+    assert tuple(reserved[field] for field in fields) == ("2026-07-09", "2026-08-01", None, None)
+    assert not any(field in open_day for field in fields)
+    assert "o.start_date,o.end_date,o.actual_start_date,o.actual_end_date" in connection.cursor_obj.executed[2][0]
+    assert "o.start_date,o.end_date,o.actual_start_date,o.actual_end_date" in connection.cursor_obj.executed[-1][0]

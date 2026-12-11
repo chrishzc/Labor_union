@@ -633,6 +633,7 @@ jobs:
         run: >-
           python -m pytest -q
           tests/test_scheduling_current_projection_workflow.py
+          tests/domains/scheduling/subsystems/scheduling/modules/staff-monthly-calendar/test_staff_monthly_calendar_service.py
           tests/domains/scheduling/subsystems/scheduling/modules/current-service-projection/test_scheduling_current_projection.py
           tests/test_scheduling_eligibility_collision.py
           tests/domains/scheduling/subsystems/scheduling/modules/attendance-schedule-precision/test_actual_start_eligibility.py

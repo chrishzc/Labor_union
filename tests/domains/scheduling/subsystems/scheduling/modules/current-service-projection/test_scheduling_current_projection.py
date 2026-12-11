@@ -102,19 +102,10 @@ def test_hard_occupancy_integrity_remains_required(drift):
     assert captured.value.code is SchedulingCurrentErrorCode.DATA_INTEGRITY
 
 
-@pytest.mark.parametrize("conflict", ["assignment", "unavailability"])
-def test_actual_occupancy_conflicts_remain_blocked(conflict):
-    assignments = (_assignment(),)
-    locks = ()
-    blocks = ()
-    if conflict == "assignment":
-        assignments += (_assignment(2, date(2026, 9, 4)),)
-    elif conflict == "lock":
-        locks = (WaitingDepositLockCurrentFact(1, 1, "LOCK-CASE", 7, date(2026, 9, 4), date(2026, 9, 4), (date(2026, 9, 4),)),)
-    else:
-        blocks = (StaffUnavailabilityCurrentFact(1, 7, "long_leave", date(2026, 9, 4), date(2026, 9, 4), "leave"),)
+def test_confirmed_assignment_overlap_remains_blocked():
+    assignments = (_assignment(), _assignment(2, date(2026, 9, 4)))
     with pytest.raises(SchedulingCurrentDomainError) as captured:
-        _query(SchedulingCurrentFacts(7, assignments, _occupancy(assignments), locks, blocks))
+        _query(SchedulingCurrentFacts(7, assignments, _occupancy(assignments), ()))
     assert captured.value.code is SchedulingCurrentErrorCode.OCCUPANCY_CONFLICT
 
 
@@ -207,7 +198,8 @@ def test_current_calendar_http_reads_adopted_history_without_requiring_an_assign
     assert entry["service_end_at"] == "2026-09-04T09:00:00+08:00"
 
 
-def test_current_calendar_http_keeps_formal_legacy_workday_with_no_daily_time():
+@pytest.mark.parametrize("leave_reasons", [(), ("",), (None,), ("", None), ("歸鄉", "另次請假")])
+def test_current_calendar_http_keeps_legacy_workday_and_overlapping_leave(leave_reasons):
     from types import SimpleNamespace
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -245,6 +237,12 @@ def test_current_calendar_http_keeps_formal_legacy_workday_with_no_daily_time():
                 return [{"assignment_id": 8, "work_date": service_day}]
             if "AS first_service_date" in self.sql:
                 return [{"generation_id": 9, "first_service_date": service_day}]
+            if "FROM scheduling_staff_unavailability_blocks " in self.sql:
+                return [
+                    {"id": index, "staff_id": 7, "block_kind": "long_leave", "start_date": service_day,
+                     "end_date": service_day, "reason": reason}
+                    for index, reason in enumerate(leave_reasons, 1)
+                ]
             if "FROM scheduling_effective_occupancy " in self.sql:
                 return [{
                     "assignment_id": 8, "generation_id": 9, "staff_id": 7, "occupancy_date": service_day,
@@ -268,7 +266,11 @@ def test_current_calendar_http_keeps_formal_legacy_workday_with_no_daily_time():
     assert assignment["status"] == "active"
     assert assignment["actual_hours"] == 8
     day, = data["days"]
-    entry, = day["entries"]
+    entry, = [row for row in day["entries"] if row["occupancy_kind"] == "official_workday"]
+    assert sorted(
+        (row["availability_block_id"], row["unavailability_reason"])
+        for row in day["entries"] if row["occupancy_kind"] == "staff_unavailability"
+    ) == [(index, value or "") for index, value in enumerate(leave_reasons, 1)]
     assert entry["case_no"] == "LEGACY" and entry["occupancy_kind"] == "official_workday"
     assert not day["available"]
     assert entry["service_start_at"] is None and entry["service_end_at"] is None

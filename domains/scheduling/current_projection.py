@@ -204,6 +204,7 @@ class SchedulingDayEntry:
             self.unavailability_reason,
             "staff unavailability entry reason",
             500,
+            allow_empty=True,
         )
 
 
@@ -573,7 +574,10 @@ def _append_staff_unavailability_entries(
 
 
 def _claim_entry(entries, occupied_dates, occupied_date, entry, service_time=None, staff_id=None):
+    # Read-only calendar keeps every recorded absence alongside existing service.
+    # It does not decide whether a new shift is allowed to overlap an absence.
     if entry.occupancy_kind in {
+        SchedulingOccupancyKind.STAFF_UNAVAILABILITY,
         SchedulingOccupancyKind.ASSIGNMENT_BUFFER,
         SchedulingOccupancyKind.WAITING_DEPOSIT_BUFFER,
         SchedulingOccupancyKind.WAITING_DEPOSIT_SERVICE,
