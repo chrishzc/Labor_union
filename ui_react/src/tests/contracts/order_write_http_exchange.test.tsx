@@ -14,10 +14,15 @@ import {
   orderTermsMutationClient,
 } from '../../api/orders/order_terms_mutation_client';
 import { ordersQueryClient } from '../../api/orders/order_query_client';
-import { officialServiceDateCorrectionClient } from '../../api/orders/official_service_date_correction_client';
+import {
+  officialServiceDateCorrectionClient,
+  OfficialServiceDateQuerySchema,
+  OfficialServiceDateReceiptSchema,
+} from '../../api/orders/official_service_date_correction_client';
 import { assignmentPlanMutationClient } from '../../api/scheduling/assignment_plan_mutation_client';
 import { GlobalTypedErrorResponseSchema } from '../../api/shared/typed_errors';
 import { OrderActualStartPanel } from '../../components/OrderActualStartPanel';
+import { OrderOfficialDateCorrectionPanel } from '../../components/OrderOfficialDateCorrectionPanel';
 import { OrderTermsMutationPanel } from '../../components/OrderTermsMutationPanel';
 
 const exchangeSchema = z.strictObject({
@@ -272,5 +277,52 @@ it('decodes real official date correction and finds the persisted result through
     .toEqual(receipt.effective_assignments);
   expect(persisted.assignments.map(({ service_dates }) => service_dates))
     .toEqual(assignments.map(({ service_dates }) => service_dates));
+  fixture.assertConsumed();
+});
+
+it('shows the same-run official correction freeze reminder only after the persisted schedule is read', async () => {
+  const auxiliary = entry('official_service_dates_auxiliary', 200);
+  const before = entry('official_query', 200);
+  const preview = entry('official_preview', 200);
+  const apply = entry('official_apply', 200);
+  const readback = entry('official_readback', 200);
+  // Return the captured pre-write read once to model a stale projection, then
+  // use the actual persisted read. Neither response body is built by the test.
+  const fixture = replay(
+    { response: auxiliary }, { response: before }, { response: preview }, { response: apply },
+    { response: before }, { response: readback },
+  );
+  const original = z.object({ data: OfficialServiceDateQuerySchema }).parse(JSON.parse(before.raw_body)).data;
+  const receipt = z.object({ data: OfficialServiceDateReceiptSchema }).parse(JSON.parse(apply.raw_body)).data;
+  const { assignments } = z.object({ assignments: z.tuple([z.object({
+    assignment_id: z.number().int().positive(),
+    service_dates: z.array(z.string()),
+  })]) }).parse(preview.request_json);
+  const { reason } = z.object({ reason: z.string() }).parse(apply.request_json);
+  expect(original.assignments).toHaveLength(1);
+  expect(original.assignments[0].assignment_id).toBe(assignments[0].assignment_id);
+  const beforeDates = original.assignments[0].service_dates;
+  const nextDates = assignments[0].service_dates;
+  const removed = beforeDates.filter(date => !nextDates.includes(date));
+  const added = nextDates.filter(date => !beforeDates.includes(date));
+  expect(removed).toHaveLength(1);
+  expect(added).toHaveLength(1);
+  const reminder = z.string().min(1).parse(receipt.accounting_freeze_reminder);
+  const onObserved = vi.fn();
+  render(<OrderOfficialDateCorrectionPanel caseNo={caseFrom(before)} onObserved={onObserved} />);
+  fireEvent.click(await screen.findByRole('button', { name: `服務日期 ${removed[0]}` }));
+  fireEvent.click(screen.getByRole('button', { name: `服務日期 ${added[0]}` }));
+  fireEvent.change(screen.getByLabelText('更正原因（選填）'), { target: { value: reason } });
+  fireEvent.click(screen.getByRole('button', { name: '儲存更正' }));
+
+  const retry = await screen.findByRole('button', { name: '只重新讀取更正結果' });
+  expect(screen.queryByText(text => text.includes(reminder))).not.toBeInTheDocument();
+  expect(onObserved).not.toHaveBeenCalled();
+  fireEvent.click(retry);
+  expect(await screen.findByText(text => text.includes(reminder))).toBeVisible();
+  expect(screen.getByRole('button', { name: `服務日期 ${added[0]}` })).toHaveAttribute('aria-pressed', 'true');
+  expect(screen.getByRole('button', { name: `服務日期 ${removed[0]}` })).toHaveAttribute('aria-pressed', 'false');
+  expect(onObserved).toHaveBeenCalledTimes(1);
+  expect(fixture.visited.filter(path => path === apply.path)).toHaveLength(1);
   fixture.assertConsumed();
 });
