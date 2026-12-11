@@ -210,9 +210,16 @@ class MySqlStaffPerformanceQueryRepository:
             try:
                 result[case_no] = repository.reporting_case_total_amount(case_no)
             except ValueError as exc:
-                if str(exc) not in {
+                code = str(exc)
+                if code not in {
                     "case_pricing_service_facts_required",
                     "case_pricing_payroll_snapshot_required",
+                    "payroll_rate_policy_not_found",
+                    "payroll_bootstrap_required",
+                    "payroll_case_policy_bootstrap_required",
+                    "case_pricing_bound_policy_missing",
+                    "case_pricing_override_missing",
+                    "case_pricing_rate_authority_invalid",
                     "case_pricing_identity_not_confirmed",
                     # Legal legacy bindings can lack a later identity or have
                     # multiple imported birth-count sources. Do not guess the rate.
@@ -225,6 +232,6 @@ class MySqlStaffPerformanceQueryRepository:
                     "historical_order_completion_date_missing",
                 }:
                     raise
-                _logger.warning("Staff performance case total unavailable: %s", str(exc))
+                _logger.warning("Staff performance case total unavailable: case_no=%s code=%s", case_no, code)
                 result[case_no] = None
         return result

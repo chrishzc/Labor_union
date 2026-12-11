@@ -1548,21 +1548,20 @@ class MySqlPricingConfigurationRepository:
 
     def reporting_case_total_amount(self, case_no: str) -> int | None:
         """Read customer pricing without the repricing writer's payroll prerequisites."""
-        from domains.client_finance.pricing_policy import calculate_case_total_amount
         from infrastructure.mysql.order_terms_read_model import select_order
-        from subsystems.client_finance.pricing_configuration import case_total_amount
 
         with self.connection.cursor() as cursor:
             order = select_order(cursor, case_no, lock=False)
             if str(order["status"]) not in {
                 "歷史訂單－服務中", "歷史訂單－服務完成", "歷史訂單－帳務完成",
             }:
-                return case_total_amount(self.case(case_no))
+                return self._reporting_scheduled_customer_total(cursor, order)
             cursor.execute("SELECT current_event_id FROM historical_service_day_projections WHERE case_no=%s", (case_no,))
             projection = cursor.fetchone()
             if projection is None:
-                # Preserve the original single-assignment baseline and its protections.
-                return case_total_amount(self.case(case_no))
+                if order["status"] == OrderLifecycleStatus.HISTORICAL_IN_SERVICE:
+                    return self._reporting_scheduled_customer_total(cursor, order)
+                return self._reporting_adopted_customer_total(cursor, order)
             cursor.execute(
                 "SELECT i.actual_service_days FROM historical_service_day_projections p "
                 "JOIN historical_service_day_items i ON i.event_id=p.current_event_id "
@@ -1595,6 +1594,53 @@ class MySqlPricingConfigurationRepository:
             hours = Decimal(str(order["service_hours_per_day"])) * days
             floor = prorate_historical_floor_fee(MoneyNTD(int(order["floor_fee"])), int(order["service_days"]), days)
             return terms.calculate_total_for_volume(HistoricalAggregateVolume(hours), floor.amount)
+
+    @staticmethod
+    def _reporting_adopted_customer_total(cursor: DictCursor, order: Mapping[str, Any]) -> int | None:
+        # With no projected attribution, a single adopted assignment is the
+        # evidence for interpreting the contractual volume as delivered.
+        cursor.execute(
+            "SELECT COUNT(DISTINCT a.id) AS assignment_count FROM case_staff_assignments a "
+            "JOIN historical_order_pairing_evidence e ON e.assignment_id=a.id AND e.staff_id=a.staff_id "
+            "WHERE a.case_no=%s AND a.generation_id IS NULL AND a.status IN ('planned','active','completed') "
+            "AND e.receipt_id=(SELECT MAX(r.id) FROM historical_order_adoption_receipts r "
+            "WHERE r.case_no=a.case_no AND r.outcome='adopted')",
+            (order["case_no"],),
+        )
+        count = cursor.fetchone()
+        if count is None or int(count["assignment_count"]) != 1:
+            raise ValueError("historical_pricing_unique_assignment_required")
+        terms = load_case_pricing(cursor, order)
+        if terms is None:
+            terms = load_legacy_case_pricing(cursor, str(order["case_no"]), str(order["client_identity_status"]))
+            if terms is None:
+                raise ValueError("historical_client_payment_terms_missing")
+        return _historical_pricing_total(order, terms, volume=None, adopted=True)
+
+    @staticmethod
+    def _reporting_scheduled_customer_total(cursor: DictCursor, order: Mapping[str, Any]) -> int | None:
+        from infrastructure.mysql.holiday_repricing import load_frozen_holiday_amounts, load_frozen_holiday_case_total
+        from infrastructure.mysql.order_terms_read_model import load_calculable_client_finance_facts
+
+        finance, _ = load_calculable_client_finance_facts(cursor, order, lock=False)
+        if finance is None:
+            raise ValueError("case_pricing_service_facts_required")
+        terms = load_case_pricing(cursor, order, lock=False)
+        if terms is None:
+            identity = str(order["client_identity_status"])
+            rule, cap = _legacy_rule_and_cap(identity)
+            terms = _legacy_pricing_from_rate(identity, rule, cap, finance.payment_terms.client_hourly_rate.amount)
+        case_no = str(order["case_no"])
+        if load_frozen_holiday_amounts(cursor, case_no, lock=False) is not None:
+            shortening = find_service_shortening_pricing_basis(cursor, order, lock=False)
+            frozen = load_frozen_holiday_case_total(cursor, case_no, shortening=shortening)
+            if frozen is not None:
+                return frozen
+        if not finance.charge_days:
+            return finance.floor_fee.amount
+        return _current_pricing_total(
+            order, terms, None, tuple(sorted(finance.charge_days, key=lambda day: day.service_date)), False,
+        )
 
     def case_for_query(self, case_no: str) -> CasePricingFacts | CasePricingKnownTerms:
         from infrastructure.mysql.order_terms_read_model import select_order

@@ -159,8 +159,58 @@ def test_authenticated_api_and_export_reject_mismatched_parameters():
         assert client.get("/api/v1/operations-reports/staff-performance?year=2026&period=year").status_code in {401, 403}
 
 
-@pytest.mark.parametrize("source", ["bound_identity_missing", "birth_source_ambiguous"])
-def test_missing_pricing_source_preserves_valid_case_and_hours_in_api_and_excel(monkeypatch, source):
+def test_assigned_case_total_does_not_require_payroll_policy(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from domains.client_finance.obligation_planning import ClientChargeDay
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from infrastructure.mysql import holiday_repricing, order_terms_read_model, pricing_configuration_repository
+    from infrastructure.mysql.staff_performance_query_repository import MySqlStaffPerformanceQueryRepository
+    from shared_kernel.money import MoneyNTD
+
+    order = {"case_no": "A", "status": "服務中", "service_hours_per_day": 8, "floor_fee": 500,
+             "client_identity_status": "一般市民"}
+    days = (ClientChargeDay(date(2026, 10, 1), False), ClientChargeDay(date(2026, 10, 2), False))
+    finance = SimpleNamespace(charge_days=days, floor_fee=MoneyNTD(500))
+    terms = CasePricingTerms("一般市民", IdentityRule.CITIZEN, Decimal(40),
+                             HourlyRates(400, 400), HourlyRates(300, 300))
+
+    def missing_payroll_policy(*args, **kwargs):
+        raise ValueError("payroll_rate_policy_not_found")
+
+    monkeypatch.setattr(order_terms_read_model, "select_order", lambda *args, **kwargs: order)
+    monkeypatch.setattr(order_terms_read_model, "preflight_staff_ids", lambda *args: (1,))
+    monkeypatch.setattr(order_terms_read_model, "load_preview_facts", missing_payroll_policy)
+    monkeypatch.setattr(order_terms_read_model, "load_calculable_client_finance_facts",
+                        lambda *args, **kwargs: (finance, None))
+    monkeypatch.setattr(pricing_configuration_repository, "load_case_pricing", lambda *args, **kwargs: terms)
+    monkeypatch.setattr(holiday_repricing, "load_frozen_holiday_amounts", lambda *args, **kwargs: None)
+
+    facts = Facts()
+    facts.days = tuple(PerformanceServiceDay(1, "A", day.service_date, 8) for day in days)
+    facts.openings = {"A": PerformanceCaseOpening("A", date(2026, 10, 1), 1)}
+    connection = SimpleNamespace(cursor=lambda: nullcontext(object()))
+    facts.case_amounts = MySqlStaffPerformanceQueryRepository(connection).case_amounts
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_admin] = lambda: object()
+    app.dependency_overrides[get_staff_performance_query] = lambda: query(facts)
+    with TestClient(app) as client:
+        response = client.get("/api/v1/operations-reports/staff-performance",
+                              params={"year": 2026, "period": "month", "month": 10})
+    assert response.status_code == 200
+    assert response.json()["data"]["totals"] == {
+        "case_count": 1, "service_hours": 16, "total_amount_ntd": 6900,
+    }
+
+
+@pytest.mark.parametrize("source", [
+    "bound_identity_missing", "birth_source_ambiguous", "payroll_rate_policy_not_found",
+    "payroll_bootstrap_required", "payroll_case_policy_bootstrap_required", "case_pricing_bound_policy_missing",
+    "case_pricing_override_missing", "case_pricing_rate_authority_invalid",
+])
+def test_missing_pricing_source_preserves_valid_case_and_hours_in_api_and_excel(monkeypatch, caplog, source):
     from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
     from infrastructure.mysql import staff_performance_query_repository as adapter
     from infrastructure.mysql.pricing_configuration_repository import _twins_from_source
@@ -177,9 +227,9 @@ def test_missing_pricing_source_preserves_valid_case_and_hours_in_api_and_excel(
             return 20000
         if source == "bound_identity_missing":
             policy.for_case("原住民")
-        else:
+        if source == "birth_source_ambiguous":
             _twins_from_source(None, ambiguous=True)
-        pytest.fail("fixture must hit an actual pricing source rejection")
+        raise ValueError(source)
 
     monkeypatch.setattr(adapter.MySqlPricingConfigurationRepository, "reporting_case_total_amount", read_case_total)
     facts = Facts()
@@ -208,6 +258,7 @@ def test_missing_pricing_source_preserves_valid_case_and_hours_in_api_and_excel(
         assert book["期間摘要"]["E7"].value == "待確認"
         assert book["服務案件"]["L7"].value == "待確認"
         assert book["服務案件"]["L8"].value == 20000
+        assert any("case_no=A code=" in line for line in caplog.messages)
 
 
 @pytest.mark.parametrize(("suffix", "error_code"), [
@@ -598,6 +649,9 @@ def test_historical_multiple_workers_use_adopted_customer_price_in_api_and_xlsx(
         CREATE TABLE historical_service_day_projections (case_no TEXT, current_event_id INT);
         CREATE TABLE historical_service_day_items (event_id INT, assignment_id INT, actual_service_days INT);
         CREATE TABLE client_payment_terms (case_no TEXT, client_hourly_rate_ntd INT);
+        CREATE TABLE case_staff_assignments (id INT, staff_id INT, case_no TEXT, generation_id INT, status TEXT);
+        CREATE TABLE historical_order_pairing_evidence (assignment_id INT, staff_id INT, receipt_id INT);
+        CREATE TABLE historical_order_adoption_receipts (id INT, case_no TEXT, outcome TEXT);
         INSERT INTO historical_service_day_projections VALUES ('H',1);
         INSERT INTO historical_service_day_items VALUES (1,2,1),(1,10,1),(9,2,99);
         INSERT INTO client_payment_terms VALUES ('H',400);
