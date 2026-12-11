@@ -195,11 +195,13 @@ def match_client_subsidy_month(connection, cursor, transaction_date, client_ids,
                        + (' FOR UPDATE' if lock else ''), (case_no,))
         refunds = tuple(cursor.fetchall())
         if refunds:
+            dates = [row['due_date'] for row in refunds
+                     if row['open_by_root'] and row['status'] == 'open' and row['amount_due_ntd'] > 0]
+            if not dates:
+                continue
             handoff = query_subsidy_payable_handoff(connection, case_no, proposed_scheme='advance', bank_candidate=True)
             if not handoff.service_completed or handoff.client_subsidy_reason:
                 continue
-            dates = [row['due_date'] for row in refunds
-                     if row['open_by_root'] and row['status'] == 'open' and row['amount_due_ntd'] > 0]
         else:
             preview = preview_manual_subsidy_plan(connection, case_no, 'advance', plan.version, for_update=lock, bank_candidate=True)
             missing_due_date |= preview.blocker == 'subsidy_service_end_missing'
