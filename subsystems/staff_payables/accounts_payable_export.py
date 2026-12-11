@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
-import hashlib
 from io import BytesIO
-from typing import Callable, Literal, Protocol
+from typing import Literal, Protocol
 
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
@@ -14,6 +15,9 @@ from openpyxl.styles import Font, PatternFill
 from domains.staff_payables.reconciliation import StaffPayableStatus
 from shared_kernel.money import MoneyNTD
 from shared_kernel.validation import require_canonical_text, require_positive_integer
+from subsystems.staff_payables.accounts_payable_preflight import (
+    AccountsPayablePreflight,
+)
 
 _TEXT_MAXIMUM_LENGTH = 191
 _HEADERS = (
@@ -179,12 +183,14 @@ class ReadSnapshot(Protocol):
 
 
 class AccountsPayableExportWorkflow:
-    def __init__(self, staff_source: StaffPayableExportSource, refund_source: ClientRefundExportSource, archive: WorkbookArchivePort, read_snapshot_factory: Callable[[], ReadSnapshot], clock: Callable[[], datetime]) -> None:
+    def __init__(self, staff_source: StaffPayableExportSource, refund_source: ClientRefundExportSource, archive: WorkbookArchivePort, read_snapshot_factory: Callable[[], ReadSnapshot], clock: Callable[[], datetime],
+                 preflight_source: Callable[[date], AccountsPayablePreflight] | None = None) -> None:
         self._staff_source = staff_source
         self._refund_source = refund_source
         self._archive = archive
         self._read_snapshot_factory = read_snapshot_factory
         self._clock = clock
+        self._preflight_source = preflight_source
 
     def export(self, target_payment_date: date) -> AccountsPayableExportReceipt:
         rows = self._load_rows(target_payment_date)
@@ -198,6 +204,13 @@ class AccountsPayableExportWorkflow:
 
     def query(self, target_payment_date: date) -> tuple[AccountsPayableRow, ...]:
         return self._load_rows(target_payment_date)
+
+    def preview(self, target_payment_date: date) -> tuple[tuple[AccountsPayableRow, ...], AccountsPayablePreflight]:
+        with self._read_snapshot_factory():
+            staff = self._staff_source.load(target_payment_date)
+            refunds = self._refund_source.load(target_payment_date)
+            preflight = self._preflight_source(target_payment_date) if self._preflight_source else AccountsPayablePreflight()
+        return aggregate_accounts_payable_rows(staff, refunds), preflight
 
     def query_case(
         self, case_no: str, target_payment_date: date

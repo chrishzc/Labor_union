@@ -10,9 +10,9 @@ const blockingPlanReasons = new Set([
  'full_subsidy_direct_not_ready', 'direct_arrangement_confirmation_required',
  'direct_arrangement_subsidy_cash_conflict',
 ]);
-export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[],subsidyAmount,arrangement,fullSubsidy=false,reconfirmationRequired=false,confirmationEvidenceChanged=false}:{
+export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[],subsidyAmount,arrangement,fullSubsidy=false,reconfirmationRequired=false,confirmationEvidenceChanged=false,exportPreflight=false}:{
  caseNo:string;source:CaseSubsidyPlan;onSaved:(source:CaseSubsidyPlan|CaseArrangement)=>void;onBack:()=>void;bankMemos?:CaseBankMemo[];
- subsidyAmount?:number|null;arrangement?:CaseArrangement|null;fullSubsidy?:boolean;reconfirmationRequired?:boolean;confirmationEvidenceChanged?:boolean;
+ subsidyAmount?:number|null;arrangement?:CaseArrangement|null;fullSubsidy?:boolean;reconfirmationRequired?:boolean;confirmationEvidenceChanged?:boolean;exportPreflight?:boolean;
 }){
  const[plan,setPlan]=useState(source),[choice,setChoice]=useState<SubsidyPlanCommand['scheme']|''>(source.events.at(-1)?.scheme??''),[busy,setBusy]=useState(false),[unknown,setUnknown]=useState(false),[error,setError]=useState('');
  const original=useRef<{command:SubsidyPlanCommand;key:string}|null>(null);
@@ -23,7 +23,7 @@ export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[
  const recoveryOnly = reconfirming && !confirmationEvidenceChanged;
 
  const[preview,setPreview]=useState<SubsidyPlanPreview|null>(null),[checking,setChecking]=useState(false);
- const selectionBlocked = preview?.blocker != null && blockingPlanReasons.has(preview.blocker);
+ const selectionBlocked = preview?.blocker != null && (exportPreflight || blockingPlanReasons.has(preview.blocker));
  useEffect(()=>{
   setPreview(null);
   if (!validChoice || (choice === baseline && !reconfirming)) {
@@ -47,7 +47,7 @@ export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[
   : recoveryOnly && choice === 'advance' ? '確認補建退款'
   : recoveryOnly && choice === 'split' ? '確認補建分期'
   : reconfirming ? '重新確認方案'
-  : '儲存方案';
+  : exportPreflight ? '套用並加入清冊' : '儲存方案';
  const form=useUnsavedDraft('人工補助退款方案',{'補助方案':choice},{baseline:{'補助方案':baseline},busy:busy||unknown,discard:()=>{setChoice(baseline);original.current=null;}});
  async function execute(command:SubsidyPlanCommand,key:string){setBusy(true);setError('');try{const result=await financeAccountingClient.saveSubsidyPlan(caseNo,command,key);setPlan(result.plan);setChoice(result.plan.events.at(-1)?.scheme??'');setUnknown(false);original.current=null;onSaved(result.plan);}catch(failure){const status=failure instanceof ApiHttpError?failure.status:0;const uncertain=status===0||status>=500||status===408;setUnknown(uncertain);setError(uncertain?'保存結果尚未確認，請查回原操作結果，勿另建新次操作。':status===409?'方案版本已變更；選擇已保留，請重新讀取後核對。':(status===401||status===403)?'目前沒有儲存補助方案的權限，請確認登入狀態或權限。':(failure instanceof ApiHttpError&&hasAccountingReason(failure.code))?accountingReason(failure.code):(failure instanceof ApiHttpError&&isChineseUserMessage(failure.message))?failure.message:'目前無法儲存補助方案，請重新核對本案資料。');}finally{setBusy(false);}}
  async function submit(){if(!canSubmit||!preview)return;const command={scheme:preview.scheme,expected_version:plan.version,preview_fingerprint:preview.preview_fingerprint};const pending={command,key:crypto.randomUUID()};original.current=pending;await execute(pending.command,pending.key);}
@@ -60,10 +60,10 @@ export function FinanceSubsidyPlanForm({caseNo,source,onSaved,onBack,bankMemos=[
     <FinanceDirectArrangement caseNo={caseNo} version={arrangement.version} onSaved={onSaved} />
   ) : <>
   <form ref={form} onSubmit={e=>{e.preventDefault();void submit();}}>
-   <fieldset className="finance-manual-plan-options" disabled={busy||unknown}><legend>補助款歸屬</legend>{options.map(scheme=><label key={scheme}><input type="radio" name="subsidy-plan" value={scheme} checked={choice===scheme} onChange={()=>setChoice(scheme)}/><span><strong>{fullSubsidy && scheme !== 'advance' ? fullSubsidyPlanLabels[scheme] : subsidyPlanLabels[scheme]}</strong><small>{fullSubsidy && scheme === 'direct' ? fullSubsidyDirectTarget : subsidyPlanTargets[scheme]}</small></span></label>)}</fieldset>
+   <fieldset className="finance-manual-plan-options" disabled={busy||unknown}><legend>補助款歸屬</legend>{exportPreflight ? <select aria-label="選擇補助方案" value={choice} onChange={event=>setChoice(options.find(scheme=>scheme===event.target.value)??'')}><option value="">請選擇方案</option>{options.map((scheme,index)=><option key={scheme} value={scheme}>{scheme==='direct'?'方案三':index===0?'方案一':'方案二'}：{subsidyPlanLabels[scheme]}</option>)}</select> : options.map(scheme=><label key={scheme}><input type="radio" name="subsidy-plan" value={scheme} checked={choice===scheme} onChange={()=>setChoice(scheme)}/><span><strong>{fullSubsidy && scheme !== 'advance' ? fullSubsidyPlanLabels[scheme] : subsidyPlanLabels[scheme]}</strong><small>{fullSubsidy && scheme === 'direct' ? fullSubsidyDirectTarget : subsidyPlanTargets[scheme]}</small></span></label>)}</fieldset>
    {checking&&<p role="status">正在確認補助給付條件…</p>}
    {preview&&<div aria-label="方案保存前預檢">
-    {preview.blocker?<p role="alert">{selectionBlocked ? formatAccountingReasonForUser(preview.blocker, '本案目前不符合此補助方案條件，請先核對本案帳務。') : `${formatAccountingReasonForUser(preview.blocker, isChineseUserMessage(preview.blocker) ? preview.blocker : '本案給付條件尚待核對').replace(/。$/, '')}；仍可儲存補助方案，給付金額待核對。`}</p>:preview.manual_adjustment_reminder?<p role="status">{preview.manual_adjustment_reminder}</p>:preview.confirmation_only?<p>服務尚未結束。本次只確認補助方案，給付金額仍待確認。</p>:preview.payables.length>0?<p>儲存方案時會記錄下列給付金額。付款與核銷另行辦理。</p>:<p>本次只確認補助方案。付款與核銷另行辦理。</p>}
+    {preview.blocker?<p role="alert">{selectionBlocked ? formatAccountingReasonForUser(preview.blocker, isChineseUserMessage(preview.blocker) ? preview.blocker : '本案目前不符合此補助方案條件，請先核對本案帳務。') : `${formatAccountingReasonForUser(preview.blocker, isChineseUserMessage(preview.blocker) ? preview.blocker : '本案給付條件尚待核對').replace(/。$/, '')}；仍可儲存補助方案，給付金額待核對。`}</p>:preview.manual_adjustment_reminder?<p role="status">{preview.manual_adjustment_reminder}</p>:preview.confirmation_only?<p>服務尚未結束。本次只確認補助方案，給付金額仍待確認。</p>:preview.payables.length>0?<p>儲存方案時會記錄下列給付金額。付款與核銷另行辦理。</p>:<p>本次只確認補助方案。付款與核銷另行辦理。</p>}
     {preview.payables.length>0&&<ul>{preview.payables.map((item,i)=><li key={item.identity+':'+i}>{item.recipient==='client'?'應退客戶補助':item.recipient==='staff:subsidy'?'應付月嫂補助':'應付月嫂自備款'}：{new Intl.NumberFormat('zh-TW').format(item.amount_ntd)} 元，日期 {item.due_date??'待確認'}</li>)}</ul>}
    </div>}
    {error&&<p role="alert">{error}</p>}

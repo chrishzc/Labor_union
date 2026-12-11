@@ -3,9 +3,22 @@
  * Description: 定義Accounts Payable server-canonical preview的嚴格Zod契約。
  */
 import { z } from 'zod';
-const DateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+const DateSchema = z.iso.date();
+const nonnegative = z.number().int().nonnegative();
+const UnselectedSubsidyCaseSchema = z.strictObject({
+  case_no: z.string(), client_name: z.string(), identity_status: z.string(), full_subsidy: z.boolean(),
+  case_total_ntd: nonnegative, client_paid_ntd: nonnegative, client_unpaid_ntd: nonnegative, subsidy_ntd: nonnegative,
+  staff_names: z.array(z.string()), plan_version: nonnegative,
+});
+export type UnselectedSubsidyCase = z.infer<typeof UnselectedSubsidyCaseSchema>;
+const PreflightSchema = z.strictObject({
+  needs_refresh_count: nonnegative, refresh_breakdown: z.string(),
+  blocked_settlement_cases: z.array(z.strictObject({ case_no: z.string(), reason: z.string() })),
+  unselected_scheme_cases: z.array(UnselectedSubsidyCaseSchema),
+});
 export const AccountsPayablePreviewSchema = z.strictObject({
   target_payment_date: DateSchema,
+  preflight: PreflightSchema,
   row_count: z.number().int().nonnegative(),
   total_amount_ntd: z.number().int().nonnegative(),
   rows: z.array(z.strictObject({

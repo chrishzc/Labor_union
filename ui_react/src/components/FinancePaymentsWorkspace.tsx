@@ -2,6 +2,7 @@ import { useStaffIdentityLabels } from './StaffIdentityProvider';
 /** Owner payment status is independent of whether an amount is confirmed. */
 import { useEffect, useRef, useState } from 'react';
 import { cashRequirementsQueryClient, type CashRequirementRow } from '../api/accounts_payable/cash_requirements_query_client';
+import { AccountsPayableExportPreflight } from './AccountsPayableExportPreflight';
 import { accountsPayableExportClient } from '../api/accounts_payable/accounts_payable_export_client';
 import { financeMoney } from './FinanceReceiptsWorkspace';
 import { caseCategoriesClient, type FinanceCaseCategory, type FinanceCaseFilter } from '../api/client_finance/case_categories_client';
@@ -75,6 +76,8 @@ export function FinancePaymentsWorkspace({pendingOnly=false, revision, targetMon
       {month && <p className="subsidy-refund-note">付款日期尚未確認的項目仍列出，供後續核對。</p>}
     </>}
     <div className="finance-export-bar"><label>會計清冊月份<input type="month" className="finance-input" value={targetMonth} onChange={event => { if (event.target.value) onMonthChange(event.target.value); }} /></label><button type="button" className="finance-btn-primary" data-control-id="finance.accounts-payable.export-xlsx" disabled={downloading} onClick={() => void exportXlsx()}>{downloading ? '正在準備下載…' : '下載應付帳款 Excel'}</button><p>依既有付款條件匯出正式清冊；預估、待確認款項及畫面篩選不會改變匯出條件。</p></div>
+    <AccountsPayableExportPreflight month={targetMonth} revision={revision} onOpenCase={onOpenCase}
+      onChanged={() => setRefresh(value => value + 1)} />
     {download && <p role="status">{download}</p>}
     <div className="finance-footer-note">已付與沖正紀錄可在案件、人員明細查閱。<button type="button" onClick={onOpenBank}>前往銀行對帳</button></div>
   </section>;

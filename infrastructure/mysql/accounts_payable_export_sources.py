@@ -2,25 +2,39 @@
 
 from __future__ import annotations
 
+import logging
+from calendar import monthrange
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import date
-from calendar import monthrange
 from decimal import Decimal
 from typing import Any
 
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.staff_payables.reconciliation import StaffPayableStatus
 from domains.staff_payables.subsidy_handoff import subsidy_refund_amount_reason
-from shared_kernel.money import MoneyNTD
-from subsystems.staff_payables.accounts_payable_export import CaseStaffPayableAuditItem, ClientRefundExportFact, StaffPayableExportFact
-from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
-from infrastructure.mysql.order_terms_read_model import select_current_assignments, select_scheduling_aggregate
-from infrastructure.mysql.payroll_installments import installment_export_sql
-from infrastructure.mysql.payroll_amount_correction_repository import historical_payable_case_has_payment_history
-from infrastructure.mysql.staff_payable_correction_sql import (
-    effective_staff_obligation_amount, effective_staff_obligation_balance, staff_obligation_funding_not_held,
+from infrastructure.mysql.order_terms_read_model import (
+    select_current_assignments,
+    select_scheduling_aggregate,
 )
+from infrastructure.mysql.payroll_amount_correction_repository import (
+    historical_payable_case_has_payment_history,
+)
+from infrastructure.mysql.payroll_installments import installment_export_sql
+from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
+from infrastructure.mysql.staff_payable_correction_sql import (
+    effective_staff_obligation_amount,
+    effective_staff_obligation_balance,
+    staff_obligation_funding_not_held,
+)
+from shared_kernel.money import MoneyNTD
+from subsystems.staff_payables.accounts_payable_export import (
+    CaseStaffPayableAuditItem,
+    ClientRefundExportFact,
+    StaffPayableExportFact,
+)
+
+_logger = logging.getLogger(__name__)
 
 
 class MySqlReadOnlySnapshot:
@@ -56,15 +70,24 @@ class MySqlStaffPayableExportSource:
             cursor.execute(installment_export_sql(_STAFF_PAYABLES_SQL), (target_payment_date,))
             rows = _staff_funding_rows(cursor, tuple(cursor.fetchall()))
         cases = {}
+        failed_cases = set()
         routed = []
         for row in rows:
             if row.get('installment_funding') is not None and row['export_amount_ntd'] == 0:
                 continue
             case = None
             if self._case_query is not None:
-                if row['case_no'] not in cases:
-                    cases[row['case_no']] = self._case_query(row['case_no'])
-                case = cases[row['case_no']]
+                case_no = row['case_no']
+                if case_no in failed_cases:
+                    continue
+                if case_no not in cases:
+                    try:
+                        cases[case_no] = self._case_query(case_no)
+                    except (ValueError, LookupError) as error:
+                        _logger.warning("Accounts payable case unavailable: case_no=%s reason=%s", case_no, error)
+                        failed_cases.add(case_no)
+                        continue
+                case = cases[case_no]
             routed.append(_staff_fact(_staff_payment_route(row, case)))
         facts = tuple(routed)
         return tuple(sorted(facts, key=lambda item: (item.staff_id, item.obligation_identity)))
@@ -117,7 +140,9 @@ class MySqlStaffPayableExportSource:
             OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
         } and ((missing_items and not history_blocks_creation)
                or any(item.payment_status in unpaid_statuses for item in items)):
-            from subsystems.payroll.historical_baseline_obligation_sync import synchronize_historical_payroll
+            from subsystems.payroll.historical_baseline_obligation_sync import (
+                synchronize_historical_payroll,
+            )
 
             outcome = synchronize_historical_payroll(self._connection, case_no, dry_run=True)
             item_outcomes: list[Mapping[str, Any]] | None = outcome.get("items")
@@ -218,8 +243,14 @@ class MySqlClientRefundExportSource:
             fact = _refund_fact(row)
             if fact.refund_type == 'subsidy_return' and self._case_query is not None:
                 if fact.case_no not in cases:
-                    cases[fact.case_no] = self._case_query(fact.case_no)
+                    try:
+                        cases[fact.case_no] = self._case_query(fact.case_no)
+                    except (ValueError, LookupError) as error:
+                        _logger.warning("Accounts payable refund unavailable: case_no=%s reason=%s", fact.case_no, error)
+                        cases[fact.case_no] = None
                 handoff = cases[fact.case_no]
+                if handoff is None:
+                    continue
                 if handoff.client_subsidy_reason is not None or (handoff.confirmed and
                     subsidy_refund_amount_reason(handoff.subsidy_ntd, fact.amount.amount, int(row['net_refunded_ntd'])) is not None):
                     from dataclasses import replace
@@ -230,7 +261,9 @@ class MySqlClientRefundExportSource:
 
 def _staff_funding_rows(cursor, rows):
     """Reuse the payout owner's bank-specific settlement/fee/reopen projection."""
-    from infrastructure.mysql.staff_payout_repository import query_staff_funding_portions
+    from infrastructure.mysql.staff_payout_repository import (
+        query_staff_funding_portions,
+    )
     cache, projected = {}, []
     for row in rows:
         if row.get('installment_funding') is None:

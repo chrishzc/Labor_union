@@ -10,6 +10,7 @@ from decimal import Decimal
 from typing import Any
 
 from domains.client_finance.obligation_planning import refund_due_date
+from domains.client_finance.subsidy_advance import subsidy_advance_due_date
 from domains.payroll.tiered_rates import funding_due_date
 
 
@@ -84,7 +85,10 @@ def _cancellation_anchor(cursor: Any, case_no: str, refund_identity: str) -> dat
 
 
 def _formal_staff_date(cursor: Any, order: Mapping[str, Any], end: date) -> date:
-    from domains.client_finance.subsidy_coverage import default_subsidy_hour_cap, is_full_subsidy_case
+    from domains.client_finance.subsidy_coverage import (
+        default_subsidy_hour_cap,
+        is_full_subsidy_case,
+    )
     from infrastructure.mysql.pricing_configuration_repository import load_case_pricing
 
     identity = order.get("client_identity_status")
@@ -108,6 +112,8 @@ class DueDateChanges:
     staff_obligations: int = 0
     installments: int = 0
     refunds: int = 0
+    rebalanced_installments: int = 0
+    synced_projections: int = 0
 
 
 _STAFF_ACTIVE = frozenset({
@@ -127,7 +133,7 @@ def sync_unpaid_case_due_dates(
     cursor: Any, case_no: str, *, completed: bool = False, only_missing: bool = False,
     projected_root_due: date | None = None, actor: str = "schedule-due-date",
     dry_run: bool = False, include_staff: bool = True, include_refunds: bool = True,
-    include_cancelled_refunds: bool = False,
+    include_cancelled_refunds: bool = False, include_subsidy_refunds: bool = False, refresh_payable_projections: bool = False,
 ) -> DueDateChanges:
     """Reschedule only unpaid dates inside the caller's transaction.
 
@@ -155,17 +161,27 @@ def sync_unpaid_case_due_dates(
     open_case = status in _STAFF_ACTIVE
     completed_case = (completed or only_missing) and status in _COMPLETED_SERVICE
     cancelled_refund = (only_missing or include_cancelled_refunds) and status in _CANCELLED_SERVICE
-    orders = staff = installments = refunds = 0
+    orders = staff = installments = refunds = rebalanced = projections = 0
     if include_staff and end is not None and (open_case or completed_case):
-        orders, staff, installments = _sync_staff_dates(
-            cursor, order, end, projected_root_due, only_missing=only_missing, dry_run=dry_run,
-        )
+        if refresh_payable_projections:
+            from infrastructure.mysql.open_staff_payable_refresh import (
+                refresh_open_staff_payables,
+            )
+
+            orders, staff, installments, rebalanced, projections = refresh_open_staff_payables(
+                cursor, order, end, _formal_staff_date(cursor, order, end), dry_run=dry_run,
+            )
+        else:
+            orders, staff, installments = _sync_staff_dates(
+                cursor, order, end, projected_root_due, only_missing=only_missing, dry_run=dry_run,
+            )
     if include_refunds and (cancelled_refund or ((open_case or completed_case) and end is not None)):
         refunds = _sync_general_refunds(
             cursor, case_no, end, cancelled=cancelled_refund,
             only_missing=only_missing, actor=actor, dry_run=dry_run,
+            include_subsidy_refunds=include_subsidy_refunds,
         )
-    return DueDateChanges(orders, staff, installments, refunds)
+    return DueDateChanges(orders, staff, installments, refunds, rebalanced, projections)
 
 
 def _sync_staff_dates(
@@ -181,7 +197,9 @@ def _sync_staff_dates(
         (case_no,),
     )
     roots = tuple(cursor.fetchall())
-    from infrastructure.mysql.accounting_freeze import is_staff_payroll_accounting_frozen
+    from infrastructure.mysql.accounting_freeze import (
+        is_staff_payroll_accounting_frozen,
+    )
 
     if (any(row["paid"] for row in roots)
             or is_staff_payroll_accounting_frozen(cursor, case_no, lock=True)):
@@ -229,21 +247,24 @@ def _sync_staff_dates(
 def _sync_general_refunds(
     cursor: Any, case_no: str, end: date | None, *,
     cancelled: bool, only_missing: bool, actor: str, dry_run: bool,
+    include_subsidy_refunds: bool,
 ) -> int:
     cursor.execute("SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s FOR UPDATE", (case_no,))
     account = cursor.fetchone()
     if account is None:
         return 0
+    refund_types = "('refund', 'subsidy_return')" if include_subsidy_refunds else "('refund')"
     cursor.execute(
-        "SELECT r.obligation_identity,r.source_obligation_identity,r.due_date,r.current_event_id,"
+        "SELECT r.obligation_identity,r.source_obligation_identity,r.due_date,r.current_event_id,r.obligation_type,"
         "e.after_amount_ntd, EXISTS(SELECT 1 FROM client_finance_apply_receipts received "
         "WHERE received.case_no=r.case_no AND JSON_UNQUOTE(JSON_EXTRACT(received.result_snapshot,"
         "'$.cancellation_settlement.obligation_identity'))=r.obligation_identity) AS cancellation_refund "
         "FROM client_obligations r JOIN client_obligation_events e ON e.id=r.current_event_id "
-        "WHERE r.case_no=%s AND r.obligation_type='refund' AND r.direction='payable_to_client' "
+        f"WHERE r.case_no=%s AND r.obligation_type IN {refund_types} AND r.direction='payable_to_client' "
         "AND r.status='open' AND NOT EXISTS (SELECT 1 FROM client_ledger_obligation_allocations a "
         "JOIN client_ledger_entries cash ON cash.id=a.ledger_entry_id "
-        "WHERE a.obligation_identity=r.obligation_identity AND cash.entry_type IN ('refund','refund_reversal')) "
+        "WHERE a.obligation_identity=r.obligation_identity AND cash.entry_type IN "
+        "('refund','refund_reversal','subsidy_return','subsidy_return_reversal')) "
         "ORDER BY r.obligation_identity FOR UPDATE",
         (case_no,),
     )
@@ -251,10 +272,16 @@ def _sync_general_refunds(
     changes = 0
     for row in rows:
         key = row["obligation_identity"]
-        refund_end = _cancellation_anchor(cursor, case_no, key) if cancelled or row["cancellation_refund"] else end
-        if refund_end is None:
-            continue
-        due = refund_due_date(refund_end)
+        obligation_type = row["obligation_type"]
+        if obligation_type == "subsidy_return":
+            if end is None:
+                continue
+            due = subsidy_advance_due_date(end)
+        else:
+            refund_end = _cancellation_anchor(cursor, case_no, key) if cancelled or row["cancellation_refund"] else end
+            if refund_end is None:
+                continue
+            due = refund_due_date(refund_end)
         if not _needs_due_date(row["due_date"], due, only_missing=only_missing):
             continue
         changes += 1
@@ -267,8 +294,8 @@ def _sync_general_refunds(
             "(obligation_identity, case_no, obligation_type, direction,event_type,before_amount_ntd,"
             "after_amount_ntd,before_due_date,after_due_date,source_event_identity,"
             "source_obligation_identity,expected_account_version,idempotency_key,actor,reason) "
-            "VALUES (%s,%s,'refund','payable_to_client','recalculated',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-            (key, case_no, amount, amount, row["due_date"], due, event_key, row["source_obligation_identity"],
+            "VALUES (%s,%s,%s,'payable_to_client','recalculated',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (key, case_no, obligation_type, amount, amount, row["due_date"], due, event_key, row["source_obligation_identity"],
              int(account["aggregate_version"]), event_key, actor, "服務日期更新，重算未付退款預計日"),
         )
         cursor.execute(
