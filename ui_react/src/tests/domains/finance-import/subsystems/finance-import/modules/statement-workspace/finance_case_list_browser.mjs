@@ -421,7 +421,7 @@ window.financeRefresh=()=>{revision++;render();};
         await current.page.getByLabel('時效篩選', { exact: true }).selectOption('all');
         await current.settled();
         assert.equal((await current.rows()).length, 16, 'Double reset shows only the latest all/all filter');
-        await current.page.getByPlaceholder('案件編號、客戶、月嫂姓名或工會編號').fill('SYN-0004');
+        await current.page.getByPlaceholder(usesList ? '案件編號、客戶、月嫂姓名或工會編號' : '案件編號、客戶或月嫂').fill('SYN-0004');
         await current.page.getByRole('button', { name: '查詢案件', exact: true }).click();
         await current.settled();
         assert.deepEqual((await current.rows()).map(row => row.caseNo), ['SYN-0004']);

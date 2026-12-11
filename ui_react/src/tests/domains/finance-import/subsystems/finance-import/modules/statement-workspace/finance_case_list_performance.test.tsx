@@ -346,7 +346,7 @@ describe('Finance case list synthetic behavior and latency', () => {
     fireEvent.change(screen.getByLabelText('目前階段'), { target: { value: 'all' } });
     fireEvent.change(screen.getByLabelText('時效篩選'), { target: { value: 'all' } });
     await loaded();
-    fireEvent.change(screen.getByPlaceholderText('案件編號、客戶、月嫂姓名或工會編號'), { target: { value: 'SYN-0004' } });
+    fireEvent.change(screen.getByPlaceholderText(usesList ? '案件編號、客戶、月嫂姓名或工會編號' : '案件編號、客戶或月嫂'), { target: { value: 'SYN-0004' } });
     fireEvent.click(screen.getByRole('button', { name: '查詢案件' }));
     await loaded();
     expect(rowIds()).toEqual(['SYN-0004']);
@@ -402,7 +402,7 @@ describe('Finance case list synthetic behavior and latency', () => {
     view.rerender(<FinanceCaseList onCase={() => undefined} revision={1} />);
     await loaded();
     expect(traces.some(trace => trace.outcome === 'abort')).toBe(true);
-    fireEvent.change(screen.getByPlaceholderText('案件編號、客戶、月嫂姓名或工會編號'), { target: { value: 'SYN-0004' } });
+    fireEvent.change(screen.getByPlaceholderText(usesList ? '案件編號、客戶、月嫂姓名或工會編號' : '案件編號、客戶或月嫂'), { target: { value: 'SYN-0004' } });
     fireEvent.click(screen.getByRole('button', { name: '查詢案件' }));
     await loaded();
     expect(rowIds()).toEqual(['SYN-0004']);

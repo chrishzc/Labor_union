@@ -194,8 +194,10 @@ def test_finance_and_order_detail_include_all_related_caregivers(database, sched
             cursor.execute("INSERT INTO staff(name) VALUES (%s)", (first_name,))
             first_staff = cursor.lastrowid
     second_name = "合成第二月嫂"
+    first_union, second_union = f"T{case_no}A", f"T{case_no}B"
     with database.cursor() as cursor:
-        cursor.execute("INSERT INTO staff(name) VALUES (%s)", (second_name,))
+        cursor.execute("UPDATE staff SET union_no=%s WHERE id=%s", (first_union, first_staff))
+        cursor.execute("INSERT INTO staff(name,union_no) VALUES (%s,%s)", (second_name, second_union))
         second_staff = cursor.lastrowid
         if scheduled:
             cursor.execute(
@@ -237,9 +239,6 @@ def test_finance_and_order_detail_include_all_related_caregivers(database, sched
                 [(plan, 1, first_staff, "2027-01-01", "2027-01-01"),
                  (plan, 2, second_staff, "2027-01-02", "2027-01-02")],
             )
-        first_union_no, second_union_no = ("54731", "54732") if scheduled else ("54721", "54722")
-        cursor.execute("UPDATE staff SET union_no=%s WHERE id=%s", (first_union_no, first_staff))
-        cursor.execute("UPDATE staff SET union_no=%s WHERE id=%s", (second_union_no, second_staff))
         cursor.execute("SELECT staff_id FROM staff_obligations WHERE case_no=%s", (case_no,))
         assert [row["staff_id"] for row in cursor.fetchall()] == ([first_staff] if scheduled else [])
     database.commit()
@@ -253,10 +252,12 @@ def test_finance_and_order_detail_include_all_related_caregivers(database, sched
     response = TestClient(app).get(f"/api/v1/orders/{case_no}")
     assert response.status_code == 200, response.text
     assert response.json()["data"]["staff_name"] == f"{first_name}、{second_name}"
+    expected_labels = [f"{first_union} {first_name}", f"{second_union} {second_name}"]
+    assert response.json()["data"]["staff_display_label"] == "、".join(expected_labels)
 
     # All-cases membership doesn't need timeline facts. Keep all staff/display
     # facts on the real summary and accounting repository queries.
-    for query_text in (case_no, second_union_no):
+    for query_text in (case_no, second_union):
         page = query_finance_case_list_page(
             OrderSummaryQueryService(MySqlOrderSummaryQueryRepository(database, search_staff=True)).query,
             lambda _query: OrderOperationalTimelinePage((), {}, None, ""),
@@ -266,4 +267,4 @@ def test_finance_and_order_detail_include_all_related_caregivers(database, sched
         )
         (entry,) = page.items
         assert entry.order.case_no == case_no
-        assert entry.order.staff_display_label == f"{first_union_no} {first_name}、{second_union_no} {second_name}"
+        assert entry.order.staff_display_label == "、".join(expected_labels)

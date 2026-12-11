@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from api.dependencies.admin_auth import require_contract_evidence_reader
 from api.dependencies.contract_context import get_contract_context_service
-from api.error_contracts import internal_query_error
+from api.error_contracts import internal_query_error, query_correlation_id
 from api.schemas.base import BaseResponse
 from api.schemas.contract_context import ContractContextView
 from subsystems.contract_integration.contract_context import (
@@ -21,6 +21,7 @@ router = APIRouter(prefix="/api/v1/contracts", tags=["Contracts"])
 
 @router.get("/staff/{case_no}", response_model=BaseResponse[ContractContextView])
 def get_staff_contract_by_case_no(
+    request: Request,
     case_no: str,
     assignment_id: int | None = Query(default=None, ge=1),
     _=Depends(require_contract_evidence_reader),
@@ -36,7 +37,7 @@ def get_staff_contract_by_case_no(
         raise internal_query_error(
             "contract_context_projection_invalid",
             "契約內容查詢資料無效。",
-            case_no,
+            query_correlation_id(request),
         ) from error
     return BaseResponse(
         data=ContractContextView.from_projection(result),
