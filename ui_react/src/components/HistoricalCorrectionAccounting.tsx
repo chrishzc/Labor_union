@@ -1,3 +1,4 @@
+import { useStaffIdentityLabels } from './StaffIdentityProvider';
 import { historicalPendingLabel, type HistoricalRepricingPlan } from '../api/client_finance/accounting_pricing_client';
 import { FullSubsidyCashSettlementPreview } from './FullSubsidyCashSettlementPreview';
 
@@ -7,6 +8,7 @@ export function HistoricalTwinsPayroll({ people, preview = false }: {
   people: HistoricalRepricingPlan['persons'];
   preview?: boolean;
 }) {
+  const staffIdentity = useStaffIdentityLabels();
   if (!people.length) return null;
   return <table className="pricing-table">
     <caption>歷史雙胞胎月嫂應付</caption>
@@ -14,7 +16,7 @@ export function HistoricalTwinsPayroll({ people, preview = false }: {
       <th>基準應付試算</th><th>{preview ? '預覽更正後應付' : '已入帳應付'}</th>
       <th>{preview ? '預覽差額' : '正式差額'}</th></tr></thead>
     <tbody>{people.map(person => <tr key={person.assignment_identity}>
-      <th scope="row">{person.staff_name}</th>
+      <th scope="row">{staffIdentity.label(person.staff_id, person.staff_name)}</th>
       <td>{person.hours ?? '待核對'}</td>
       <td>{amount(person.snapshot_hourly_rate ?? null)}</td>
       <td>{amount(person.effective_hourly_rate ?? null)}</td>
@@ -33,6 +35,7 @@ export function HistoricalAccountingPending({ pending }: { pending: readonly str
 }
 
 export function HistoricalCorrectionAccounting({ impact }: { impact: HistoricalRepricingPlan }) {
+  const staffIdentity = useStaffIdentityLabels();
   const confirmedUpdates = [...impact.client_updates, ...impact.staff_updates].filter(update => update.before_effective !== update.effective);
   const hasEffectiveRate = impact.persons.some(person => person.effective_hourly_rate != null);
   return <section aria-label="帳務影響">
@@ -46,7 +49,7 @@ export function HistoricalCorrectionAccounting({ impact }: { impact: HistoricalR
     {!hasEffectiveRate && !!impact.persons.length && <table className="pricing-table">
       <thead><tr><th>月嫂</th><th>服務時數</th><th>更正前應付計算額</th><th>更正後應付計算額</th><th>差額</th></tr></thead>
       <tbody>{impact.persons.map(person => <tr key={person.assignment_identity}>
-        <th scope="row">{person.staff_name}</th>
+        <th scope="row">{staffIdentity.label(person.staff_id, person.staff_name)}</th>
         <td>{person.hours ?? '待核對'}</td>
         <td>{amount(person.before_amount)}</td>
         <td>{amount(person.after_amount)}</td>

@@ -94,6 +94,25 @@ def test_mysql_repository_strips_hc_prefix_for_case_number_matching() -> None:
     assert "HC115000003" in params
 
 
+@pytest.mark.parametrize("search", ["E019", "陳月嫂"])
+def test_finance_summary_search_includes_formal_staff_identity(search):
+    from infrastructure.mysql.order_summary_query_repository import MySqlOrderSummaryQueryRepository
+
+    from unittest.mock import MagicMock
+
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.fetchall.return_value = ()
+    repo = MySqlOrderSummaryQueryRepository(connection, search_staff=True)
+    repo.fetch_page(after_case_no=None, page_size=50, query_text=search)
+    sql, params = cursor.execute.call_args.args
+    assert "LOCATE(%s, CONCAT_WS(' ', person.union_no, person.name))" in sql
+    assert "JOIN caregiver_matching_plan_segments" in sql
+    assert "FROM staff_obligations obligation" in sql
+    assert params[8:11] == (search, search, search)
+    assert sql.count("%s") == len(params)
+
+
 def test_query_passes_unfinished_lifecycle_scope_to_repository() -> None:
     captured = {}
     service = OrderSummaryQueryService(

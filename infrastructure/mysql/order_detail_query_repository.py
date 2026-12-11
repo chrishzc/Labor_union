@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from infrastructure.mysql.order_staff_display_sql import DETAIL_STAFF_NAMES_SQL
+from infrastructure.mysql.order_staff_display_sql import DETAIL_STAFF_LABELS_SQL, DETAIL_STAFF_NAMES_SQL
 
 
 _ORDER_DETAIL_SQL = f"""
 SELECT o.case_no, o.client_id, o.staff_id, c.name AS client_name,
-       {DETAIL_STAFF_NAMES_SQL} AS staff_name, o.status AS order_status, c.identity_status,
+       {DETAIL_STAFF_NAMES_SQL} AS staff_name, {DETAIL_STAFF_LABELS_SQL} AS staff_display_label, o.status AS order_status, c.identity_status,
        o.cancel_reason, binding.group_id AS line_group_id, o.contract_identity,
        o.actual_start_date,
        o.actual_end_date, o.deposit_date, o.start_date, o.end_date,

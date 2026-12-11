@@ -1,3 +1,4 @@
+import { useStaffIdentityLabels } from './StaffIdentityProvider';
 import {differenceResolutionClient,type StaffRecoveryView} from '../api/client_finance/difference_resolution_client';
 import {StaffOverpaymentRecoveryActions} from './StaffOverpaymentRecoveryActions';
 /**
@@ -72,10 +73,11 @@ function SubsidyEstimateCard({amountNtd, estimate}: {
  amountNtd: number | bigint | null;
  estimate: NonNullable<CaseAccounting['subsidy_payments']>[number] | undefined;
 }) {
+ const staffIdentity = useStaffIdentityLabels();
  if (amountNtd === null) return null;
  return <div className="finance-subsidy-summary-card">
    <strong>預估補助給付 {money(amountNtd)}
-    {estimate && <> · {estimate.party || '收款對象待確認'} · {estimate.due_date ?? '日期待確認'}</>}
+    {estimate && <> · {(estimate.recipient === 'staff' && estimate.staff_id != null ? staffIdentity.label(estimate.staff_id, estimate.party, estimate.staff_union_no) : estimate.party) || '收款對象待確認'} · {estimate.due_date ?? '日期待確認'}</>}
    </strong>
  </div>;
 }
@@ -118,6 +120,7 @@ function receiptSource(bank:string|null):string {
 }
 
 export function AccountingWarningList({ data, onChange }: { data: CaseAccounting; onChange: (data: CaseAccounting) => void }) {
+  const staffIdentity = useStaffIdentityLabels();
   const [showDismissed, setShowDismissed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -132,7 +135,11 @@ export function AccountingWarningList({ data, onChange }: { data: CaseAccounting
     <div className="finance-section-heading"><h3>帳務警示 · 待檢查 {data.pending_warning_count}</h3><label><input type="checkbox" checked={showDismissed} onChange={event => setShowDismissed(event.target.checked)} /> 顯示已解除</label></div>
     {error && <p role="alert">{error}</p>}
     {data.warnings.filter(row => showDismissed || !row.dismissed).map(row => <div className="case-accounting-warning" key={`${row.item_identity}:${row.kind}:${row.difference_ntd}`}>
-      <div><strong>{labels[row.kind]}</strong><p>{[...data.client_items, ...data.staff_items].find(item => item.identity === row.item_identity)?.label} · {[...data.client_items, ...data.staff_items].find(item => item.identity === row.item_identity)?.party} · 應收／應付 {money(row.expected_ntd)}，實收／實付 {money(row.actual_ntd)}；差額 {money(row.difference_ntd)}</p></div>
+      <div><strong>{labels[row.kind]}</strong><p>{[...data.client_items, ...data.staff_items].find(item => item.identity === row.item_identity)?.label} · {(() => {
+        const staffItem = data.staff_items.find(item => item.identity === row.item_identity);
+        return staffItem ? staffIdentity.label(staffItem.staff_id, staffItem.party, staffItem.staff_union_no)
+          : data.client_items.find(item => item.identity === row.item_identity)?.party;
+      })()} · 應收／應付 {money(row.expected_ntd)}，實收／實付 {money(row.actual_ntd)}；差額 {money(row.difference_ntd)}</p></div>
       {row.dismissed ? <span>已解除 · {row.dismissed_by} · {row.dismissed_at}</span> : <button className="finance-btn-secondary" disabled={busy} type="button" onClick={() => void dismiss(row)}>解除警示</button>}
     </div>)}
     {!data.warnings.some(row => showDismissed || !row.dismissed) && <p className="finance-state">目前沒有{showDismissed ? '' : '待檢查'}帳務警示。</p>}
@@ -637,6 +644,7 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
 }
 
 export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,onIdentity,bankReconciliation,reviewObligation,settlementFocus,onOpenGovernmentList}: {initialCase?:string;embedded?:boolean;onChanged?:(mode?:'snapshot')=>void;onIdentity?:(caseNo:string,name:string)=>void;onBank?:()=>void;onSubsidy?:(caseNo:string)=>void;onLegacy?:(caseNo:string)=>void;bankReconciliation?:{row:FinanceBankTransaction;onPosted:()=>void;onBusyChange:(busy:boolean)=>void;onViewCase?:()=>void;externalPurposeReview?:boolean;previewRefundOnMount?:boolean};reviewObligation?:string;settlementFocus?:'client_settlement'|'staff_payout';onOpenGovernmentList?:()=>void}){
+ const staffIdentity = useStaffIdentityLabels();
  const views=useAdminOperationsViews();
  const {requestLeave}=useUnsavedNavigation();
  const[state,setState]=useState<{caseNo:string;data?:CaseAccounting;order?:OrderDetail;registry?:ClientRegistryDetail;accountView?:CaseVirtualAccountView;pricing?:CasePricing;error?:string;loading?:boolean}>({caseNo:initialCase,loading:true});
@@ -768,9 +776,18 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
      });
  const unallocatedClientTransactions=data?.transactions.filter(row=>row.item_identity==='unallocated')??[];
  const staffItems=data?.staff_items.filter(row=>row.direction==='payable')??[];
+ const staffLabel = (person: { staff_id?: number | null; party: string; staff_union_no?: string | null }) =>
+  person.party || person.staff_id != null ? staffIdentity.label(person.staff_id, person.party, person.staff_union_no) : '';
+ const staffPeople = [...staffItems, ...(data?.staff_accounting_availability ?? [])];
+ const orderLabels = state.order?.staff_display_label?.split('、') ?? [];
+ const labelled = new Set([
+  ...staffPeople.filter(person => person.staff_id != null).map(person => person.party),
+  ...orderLabels.map(label => label.slice(label.indexOf(' ') + 1)),
+ ]);
  const staff = [...new Set([
-  ...staffItems.map(row => row.party),
-  ...(state.order?.staff_name?.split('、') ?? []),
+  ...staffPeople.map(person => person.staff_id != null || !labelled.has(person.party) ? staffLabel(person) : ''),
+  ...orderLabels,
+  ...(state.order?.staff_name?.split('、').filter(name => !labelled.has(name)) ?? []),
  ].map(name => name.trim()).filter(Boolean))].join('、');
  const pricingTotal=state.pricing?.case_no===initialCase ? state.pricing.impact.case_total_amount : null;
  const staffTransactions=data?.transactions.filter(row=>row.kind==='payout'||staffItems.some(s=>s.identity===row.item_identity))??[];
@@ -1182,7 +1199,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  <details className="finance-case-block" open><summary>03　月嫂薪資</summary><div className="finance-case-block-body">
   {data.staff_accounting_availability&&data.staff_accounting_availability.length>0&&<section aria-label="歷史月嫂應付依據">
     {data.staff_accounting_availability.map((item,index)=><div key={`${item.assignment_id??'unknown'}:${item.staff_id??'unknown'}:${index}`}>
-      <strong>{item.party||'月嫂歸屬待確認'}</strong>
+      <strong>{staffLabel(item) || '月嫂歸屬待確認'}</strong>
       {item.status==='not_established'&&item.estimated_amount_ntd!=null&&<p>薪資試算 {money(item.estimated_amount_ntd)}，尚未建帳。</p>}
       {item.estimated_self_pay_date&&<p>自備款預計付款日 {item.estimated_self_pay_date}</p>}
       {item.estimated_subsidy_date&&<p>補助款預計付款日 {item.estimated_subsidy_date}</p>}
@@ -1248,7 +1265,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
             return (
               <tr key={item.identity}>
                 <td>
-                  <strong>{item.party}</strong>
+                  <strong>{staffLabel(item)}</strong>
                   <small>{item.label || '月嫂服務費'}</small>
                   {selected === 'split' && !item.funding_portions?.length && <small>自備款／補助款分配待確認，可由原永豐流水選擇「補助方案一：核銷自備款，補助款保留待付」預覽確認。</small>}
                   {item.funding_portions?.map(p => <small key={p.funding_kind}>
@@ -1340,7 +1357,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
   </div>
   {recoveries?.case_no===initialCase?recoveries.items.filter(item=>item.remaining_ntd>0).map(recovery=>{
     const located=recovery.has_source_cash_evidence&&recovery.source_obligation_identities?.some(identity=>staffItems.some(item=>item.identity===identity));
-    return <div key={recovery.identity}><span>{recovery.party} · 正式未解除追償 {money(recovery.remaining_ntd)}</span>{located?<button type="button" className="finance-btn-secondary" onClick={()=>setRecoveryTarget({staffId:recovery.staff_id,identity:recovery.identity})}>核對追償</button>:<span>差額待查</span>}</div>;
+    return <div key={recovery.identity}><span>{staffLabel(recovery)} · 正式未解除追償 {money(recovery.remaining_ntd)}</span>{located?<button type="button" className="finance-btn-secondary" onClick={()=>setRecoveryTarget({staffId:recovery.staff_id,identity:recovery.identity})}>核對追償</button>:<span>差額待查</span>}</div>;
   }):recoveryError?<p>差額待查</p>:null}
   {recoveryTarget&&<StaffOverpaymentRecoveryActions staffId={recoveryTarget.staffId} recoveryIdentity={recoveryTarget.identity} onCommitted={refreshAfterAccountingChange}/>}
  </div></details>
@@ -1358,7 +1375,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
     </div>
     <ul>
       {staffSubsidyPortions.map(({item, portion}) => <li key={item.identity}>
-        {item.party || '月嫂待確認'} · {item.label || '月嫂服務費'} · 正式補助分期 {money(portion.amount_ntd)}
+        {staffLabel(item) || '月嫂待確認'} · {item.label || '月嫂服務費'} · 正式補助分期 {money(portion.amount_ntd)}
         {' · '}{portion.due_date ?? '日期待確認'}
         {' · '}{portion.remaining_ntd === 0 ? '已結清' : `待付 ${money(portion.remaining_ntd)}`}
         {portion.settled_ntd != null && portion.settled_ntd > 0 && <> · 已核銷 {money(portion.settled_ntd)}</>}

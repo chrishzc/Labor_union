@@ -107,6 +107,8 @@ class AccountingWarningView(AccountingWarningBody):
 
 
 class AccountingItemView(_StrictModel):
+    staff_id: int | None = None
+    staff_union_no: str | None = None
     identity: str
     direction: Literal["receivable", "payable"]
     label: str
@@ -303,6 +305,8 @@ class ManualSupplementReceiptView(_StrictModel):
 
 
 class SubsidyPaymentView(_StrictModel):
+    staff_id: int | None = None
+    staff_union_no: str | None = None
     recipient: Literal["staff", "client"]
     party: str
     amount_ntd: ExactNtd
@@ -311,6 +315,7 @@ class SubsidyPaymentView(_StrictModel):
 
 
 class StaffAccountingAvailabilityView(_StrictModel):
+    staff_union_no: str | None = None
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
 
     assignment_id: int | None
@@ -572,6 +577,8 @@ class FinanceBankTransactionView(_StrictModel):
     available_actions: list[str]
     reference: str
     counterparty_name: str | None
+    staff_id: int | None = None
+    staff_union_no: str | None = None
     cases: list[str]
     reconciliation_target: FinanceBankReconciliationTargetView | None = None
     reconciliation_unavailable_reason: str | None = None
