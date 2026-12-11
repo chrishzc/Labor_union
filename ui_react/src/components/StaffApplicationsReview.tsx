@@ -39,7 +39,7 @@ function ApplicationInformation({ detail }: { detail: StaffApplicationDetail }) 
     ]} />
     <Details title="薪資收款帳戶" fields={[
       ['金融機構與分行代碼', bank.bank_code + bank.branch_code],
-      ['銀行帳號', <span className="staff-application-account">{revealed ? bank.account_no : detail.bank_account_masked ?? '已遮罩'}{' '}
+      ['銀行帳號', <span key="bank-account" className="staff-application-account">{revealed ? bank.account_no : detail.bank_account_masked ?? '已遮罩'}{' '}
         <button type="button" className="staff-secondary-btn" aria-pressed={revealed}
           onClick={() => setRevealed(current => !current)}>{revealed ? '隱藏完整帳號' : '顯示完整帳號'}</button></span>],
       ['帳戶戶名', bank.account_holder],

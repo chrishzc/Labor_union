@@ -6,6 +6,8 @@ from collections.abc import Callable
 from typing import Annotated, Literal, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 
 from api.dependencies.admin_auth import (
     AdminPrincipal,
@@ -44,11 +46,54 @@ from subsystems.staff.onboarding_application_workflow import (
     normalize_union_no,
 )
 
-public_router = APIRouter(prefix="/api/v1/line/staff-applications", tags=["Staff applications"])
+
+class StaffApplicationRoute(APIRoute):
+    """Bound intake size and never echo sensitive input on validation failures."""
+
+    def get_route_handler(self):
+        original = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            try:
+                if request.method == "POST":
+                    body = bytearray()
+                    async for part in request.stream():
+                        body.extend(part)
+                        if len(body) > 300 * 1024:
+                            raise typed_http_error(
+                                413, "validation", "staff_application_payload_too_large",
+                                "申請資料超出可接受大小。", _correlation(request),
+                            )
+
+                    async def receive():
+                        return {"type": "http.request", "body": bytes(body), "more_body": False}
+
+                    request = Request(request.scope, receive=receive)
+                response = await original(request)
+                response.headers["Cache-Control"] = "no-store"
+                return response
+            except RequestValidationError:
+                problem = typed_http_error(
+                    422, "validation", "staff_application_input_invalid",
+                    "申請資料未通過驗證，請確認欄位。", _correlation(request),
+                )
+                problem.headers = {"Cache-Control": "no-store"}
+                raise problem from None
+            except HTTPException as problem:
+                problem.headers = {**(problem.headers or {}), "Cache-Control": "no-store"}
+                raise
+
+        return handle
+
+
+public_router = APIRouter(
+    prefix="/api/v1/line/staff-applications", tags=["Staff applications"], route_class=StaffApplicationRoute,
+)
 admin_router = APIRouter(
     prefix="/api/v1/admin/staff-applications",
     tags=["Staff applications"],
     dependencies=[Depends(require_registry_writer)],
+    route_class=StaffApplicationRoute,
 )
 
 _Identity = Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")]

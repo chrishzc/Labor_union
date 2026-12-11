@@ -140,7 +140,10 @@ def _submit(client, **extra):
 
 def test_public_intake_uses_verified_subject_and_never_accepts_client_subject(routes):
     client, _, staging, _, _ = routes
-    assert _submit(client, line_user_id="wrong").status_code == 422
+    rejected = _submit(client, line_user_id="must-not-echo", id_token="secret-test-token")
+    assert rejected.status_code == 422
+    assert rejected.headers["cache-control"] == "no-store"
+    assert "must-not-echo" not in rejected.text and "secret-test-token" not in rejected.text
     assert staging.calls == 0
     response = _submit(client)
     assert response.status_code == 200
@@ -209,3 +212,19 @@ def test_liff_html_routes_serve_production_pages_without_cache():
             assert response.status_code == 200
             assert response.headers["cache-control"] == "no-cache, no-store, must-revalidate"
             assert copy in response.text
+
+
+
+def test_public_runtime_mounts_only_intake_endpoints_and_caps_request_size(routes):
+    from api.nas_apps import line_app
+
+    public = line_app()
+    _, source, staging, _, _ = routes
+    public.dependency_overrides[staff_application_intake] = source.dependency_overrides[staff_application_intake]
+    client = TestClient(public)
+    preflight = client.post("/api/v1/line/staff-applications/preflight", json={"id_token": _SUBJECT})
+    assert preflight.json()["data"]["status"] == "eligible"
+    assert client.get("/api/v1/admin/staff-applications").status_code == 404
+    response = _submit(client, excessive="a" * (310 * 1024))
+    assert response.status_code == 413
+    assert staging.calls == 0
