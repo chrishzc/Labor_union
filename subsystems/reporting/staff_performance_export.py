@@ -18,9 +18,11 @@ def export_staff_performance(report: StaffPerformanceReport, sort_by: str = "ser
     def staff_label(staff_id):
         staff = staff_index[staff_id]
         return f"{staff.union_no or '未設定'} {staff.staff_name}"
-    show_ranking = report.selected_staff_id is None
+    values = [getattr(row.totals, sort_by) for row in report.rows]
+    show_ranking = report.selected_staff_id is None and sum(value is not None and value > 0 for value in values) >= 2
     scope_label = "全部月嫂" if report.selected_staff_id is None else staff_label(report.selected_staff_id)
     metric_label = {"service_hours": "服務工時（含歷史估算）", "case_count": "接案數", "total_amount_ntd": "本期認列金額"}[sort_by]
+    ranking_label = metric_label if show_ranking else "未比較全體" if report.selected_staff_id is not None else "本期可比較人數不足"
     def numeric(value):
         return "待確認" if value is None else value
 
@@ -28,7 +30,7 @@ def export_staff_performance(report: StaffPerformanceReport, sort_by: str = "ser
         sheet.append((title,))
         sheet.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(headers))
         sheet.append(("統計期間", period_label, "資料截至", str(report.through_date)))
-        sheet.append(("月嫂範圍", scope_label, "排名依據", metric_label if show_ranking else "未比較全體"))
+        sheet.append(("月嫂範圍", scope_label, "排名依據", ranking_label))
         previous_label = f"{report.previous_start_date} ～ {report.previous_end_date}" if report.previous_start_date <= report.previous_end_date else "尚無比較期間"
         sheet.append(("前期比較期間", previous_label))
         sheet.append(())

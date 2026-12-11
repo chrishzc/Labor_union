@@ -13,9 +13,14 @@ interface WeeklyMetricsEditorProps {
   metrics: WeeklyReportMetric[];
   canSave: boolean;
   onSaved: (saved: WeeklyReportMetric) => void;
+  visible: boolean;
+  savingWeek: string | null;
+  setSavingWeek: (week: string | null) => void;
 }
 
 type Draft = { promotion: string; inquiry: string };
+type DraftChange = { before: string; after: string };
+const draftLabels = { promotion: '推廣次數', inquiry: '詢問人次' } as const;
 
 function draftOf(metric: WeeklyReportMetric): Draft {
   return {
@@ -28,21 +33,29 @@ function nullableCount(value: string): number | null {
   return value.trim() === '' ? null : Number(value);
 }
 
-export const WeeklyMetricsEditor: React.FC<WeeklyMetricsEditorProps> = ({ metrics, canSave, onSaved }) => {
-  const [drafts, setDrafts] = useState<Record<string, Partial<Draft>>>({});
-  const [savingWeek, setSavingWeek] = useState<string | null>(null);
+export const WeeklyMetricsEditor: React.FC<WeeklyMetricsEditorProps> = ({ metrics, canSave, onSaved, visible, savingWeek, setSavingWeek }) => {
+  const [drafts, setDrafts] = useState<Record<string, Partial<Record<keyof Draft, DraftChange>>>>({});
   const [message, setMessage] = useState<string | null>(null);
 
-  const displayedDraft = (metric: WeeklyReportMetric): Draft => ({ ...draftOf(metric), ...drafts[metric.week_start_date] });
-  const draftFields = (read: (metric: WeeklyReportMetric) => Draft) => Object.fromEntries(metrics.flatMap(metric => {
-    const values = read(metric);
-    return [[`${metric.week_start_date} 推廣次數`, values.promotion], [`${metric.week_start_date} 詢問人次`, values.inquiry]];
-  }));
-  const draftGuard = useUnsavedDraft('每週推廣與詢問數值', draftFields(displayedDraft), {
-    baseline: draftFields(draftOf),
-    busy: savingWeek !== null,
-    discard: () => setDrafts({}),
+  const displayedDraft = (metric: WeeklyReportMetric): Draft => {
+    const saved = draftOf(metric);
+    const draft = drafts[metric.week_start_date];
+    return { promotion: draft?.promotion?.after ?? saved.promotion, inquiry: draft?.inquiry?.after ?? saved.inquiry };
+  };
+  const fieldChanges = Object.entries(drafts).flatMap(([week, draft]) => {
+    const metric = metrics.find(row => row.week_start_date === week);
+    const current = metric ? draftOf(metric) : null;
+    return (Object.keys(draftLabels) as (keyof Draft)[]).flatMap(field => {
+      const change = draft[field];
+      return change ? [[`${week} ${draftLabels[field]}`, current?.[field] ?? change.before, change.after] as const] : [];
+    });
   });
+  const draftGuard = useUnsavedDraft('每週推廣與詢問數值',
+    Object.fromEntries(fieldChanges.map(([label, , after]) => [label, after])), {
+      baseline: Object.fromEntries(fieldChanges.map(([label, before]) => [label, before])),
+      busy: savingWeek !== null,
+      discard: () => setDrafts({}),
+    });
 
   const change = (metric: WeeklyReportMetric, field: keyof Draft, value: string) => {
     setMessage(null);
@@ -50,7 +63,7 @@ export const WeeklyMetricsEditor: React.FC<WeeklyMetricsEditorProps> = ({ metric
     setDrafts((current) => {
       const draft = { ...current[week] };
       if (value === draftOf(metric)[field]) delete draft[field];
-      else draft[field] = value;
+      else draft[field] = { before: draftOf(metric)[field], after: value };
       return { ...current, [week]: draft };
     });
   };
@@ -80,6 +93,7 @@ export const WeeklyMetricsEditor: React.FC<WeeklyMetricsEditorProps> = ({ metric
     }
   };
 
+  if (!visible) return null;
   return <section ref={draftGuard} className="reports-metrics-editor" aria-labelledby="weekly-metrics-title">
     <div>
       <h2 id="weekly-metrics-title">每週推廣與詢問數值</h2>

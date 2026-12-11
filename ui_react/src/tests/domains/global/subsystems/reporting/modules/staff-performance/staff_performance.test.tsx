@@ -47,6 +47,23 @@ describe('staff performance accepted UI', () => {
     expect(within(detail).getByRole('cell', { name: '8' })).toBeInTheDocument();
   });
 
+  it('does not rank the only effective caregiver among all staff', async () => {
+    const report = performanceFixture();
+    const [primary, inactive] = report.rows;
+    const totals = { case_count: 1, service_hours: 16, total_amount_ntd: 5600 };
+    vi.mocked(staffPerformanceClient.query).mockResolvedValueOnce({
+      ...report, service_staff_count: 1, totals,
+      rows: [{ ...primary, totals }, { ...inactive, totals: { case_count: 0, service_hours: 0, total_amount_ntd: 0 } }],
+    });
+    render(<StaffPerformancePanel />);
+    const table = await screen.findByRole('table', { name: '月嫂表現比較' });
+    expect(screen.queryByRole('heading', { name: '月嫂表現排行' })).not.toBeInTheDocument();
+    expect(within(table).queryByRole('columnheader', { name: '排名' })).not.toBeInTheDocument();
+    expect(within(table).getByRole('cell', { name: 'NT$ 5,600' })).toBeInTheDocument();
+    fireEvent.click(within(table).getByRole('button', { name: primary.staff_name }));
+    expect(within(screen.getByRole('dialog')).queryByText(/第 \d+ 名/)).not.toBeInTheDocument();
+  });
+
   it('switches periods, opens case details and exports the selected metric', async () => {
     render(<StaffPerformancePanel />);
     await screen.findByRole('table', { name: '月嫂表現比較' });

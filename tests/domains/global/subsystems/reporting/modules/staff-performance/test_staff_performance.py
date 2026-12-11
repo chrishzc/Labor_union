@@ -401,7 +401,34 @@ def test_xlsx_recognized_detail_and_monthly_trend_reconcile():
     assert book["服務案件"]["L7"].value == 100000
     november = load_workbook(BytesIO(export_staff_performance(query(cross_month_facts()).query(2026, "month", 11))))
     assert november["服務案件"]["J7"].value == 100000 and november["服務案件"]["L7"].value == 0
-    assert november["月嫂表現比較"]["A7"].value == 1
+    assert november["月嫂表現比較"]["A7"].value is None
+
+
+@pytest.mark.parametrize("metric", ["case_count", "service_hours", "total_amount_ntd"])
+def test_real_xlsx_response_has_no_rank_for_only_one_effective_staff(metric):
+    facts = Facts()
+    facts.days = (
+        PerformanceServiceDay(1, "A", date(2026, 10, 1), 8),
+        PerformanceServiceDay(1, "A", date(2026, 10, 2), 8),
+    )
+    facts.amounts = {"A": 5600}
+    facts.openings = {"A": PerformanceCaseOpening("A", date(2026, 10, 1), 1)}
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_admin] = lambda: object()
+    app.dependency_overrides[get_staff_performance_query] = lambda: query(facts)
+    base = "/api/v1/operations-reports/staff-performance"
+    filters = "year=2026&period=month&month=10"
+    with TestClient(app) as client:
+        result = client.get(f"{base}?{filters}")
+        assert result.status_code == 200
+        assert len(result.json()["data"]["rows"]) == 3
+        response = client.get(f"{base}/export?{filters}&sort_by={metric}")
+    assert response.status_code == 200
+    book = load_workbook(BytesIO(response.content))
+    assert [cell.value for cell in book["期間摘要"][7]][1:] == [1, 1, 16, 5600]
+    assert all(row[0] is None for row in book["月嫂表現比較"].iter_rows(min_row=7, values_only=True))
+    assert book["月嫂表現比較"]["D3"].value == "本期可比較人數不足"
 
 
 def test_single_staff_xlsx_does_not_imply_a_cohort_ranking():

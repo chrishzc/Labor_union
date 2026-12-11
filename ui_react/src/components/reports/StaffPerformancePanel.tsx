@@ -17,6 +17,9 @@ function initialFilters(): PerformanceFilters {
   const month = Number(parts.find(p => p.type === 'month')?.value);
   return { year, month, quarter: Math.ceil(month / 3), period: 'month' };
 }
+function hasComparableCohort(rows: StaffPerformanceRow[], metric: PerformanceMetric) {
+  return rows.filter(row => (row.totals[metric] ?? 0) > 0).length >= 2;
+}
 function rank(row: StaffPerformanceRow, rows: StaffPerformanceRow[], metric: PerformanceMetric) {
   const value = row.totals[metric];
   return value === null || value <= 0 ? null : 1 + rows.filter(item => item.totals[metric] !== null && item.totals[metric]! > value).length;
@@ -56,7 +59,7 @@ function StaffDetail({ row, rankingRows, period, staffOptions, onClose }: { row:
   }, []);
   return <dialog ref={dialog} className="performance-drawer" aria-labelledby="performance-detail-title" onCancel={event => { event.preventDefault(); onClose(); }} onClick={event => { if (event.target === event.currentTarget) { const bounds = event.currentTarget.getBoundingClientRect(); if (event.clientX < bounds.left || event.clientX > bounds.right) onClose(); } }}>
     <header className="performance-drawer-header"><div><span className="performance-pill">個人表現分析</span><h2 id="performance-detail-title">{staffDisplayLabel(row.union_no, row.staff_name)}</h2><p>{period}</p></div><button type="button" className="performance-close" aria-label="關閉個人分析" onClick={onClose}><X size={20} /></button></header>
-    <div className="performance-drawer-body"><div className="performance-person-kpis">{(['case_count', 'service_hours', 'total_amount_ntd'] as const).map(key => <article key={key}><span>{labels[key]}</span><strong>{display(row.totals[key], key)}</strong>{rankingRows && <small>{rank(row, rankingRows, key) === null ? '—' : `第 ${rank(row, rankingRows, key)} 名`}</small>}</article>)}</div>
+    <div className="performance-drawer-body"><div className="performance-person-kpis">{(['case_count', 'service_hours', 'total_amount_ntd'] as const).map(key => <article key={key}><span>{labels[key]}</span><strong>{display(row.totals[key], key)}</strong>{rankingRows && hasComparableCohort(rankingRows, key) && <small>{rank(row, rankingRows, key) === null ? '—' : `第 ${rank(row, rankingRows, key)} 名`}</small>}</article>)}</div>
       <section className="performance-panel"><h3>個人服務趨勢</h3><MetricButtons value={metric} onChange={setMetric} /><Trend points={row.trend} metric={metric} /></section>
       <section className="performance-panel performance-table-panel"><div className="performance-table-heading"><h3>案件明細 <small>{row.cases.length} 件</small></h3></div><div className="performance-table-scroll" role="region" aria-label="個人服務案件，可左右捲動" tabIndex={0}><table><thead><tr><th>案件／開案主責</th><th>本期服務日期</th><th className="numeric">{labels.service_hours}</th><th className="numeric">整案總額</th><th className="numeric">本期認列金額</th></tr></thead><tbody>{row.cases.map(item => {
         const primary = staffOptions.find(staff => staff.staff_id === item.primary_staff_id);
@@ -91,7 +94,8 @@ export function StaffPerformancePanel({ initialStaffId }: { initialStaffId?: num
       || compareStaffUnionNumbers({ id: a.staff_id, unionNo: a.union_no }, { id: b.staff_id, unionNo: b.union_no });
   }), [report, metric]);
   const sortedOptions = useMemo(() => [...options].sort((a, b) => compareStaffUnionNumbers({ id: a.staff_id, unionNo: a.union_no }, { id: b.staff_id, unionNo: b.union_no })), [options]);
-  const showRanking = filters.staff_id === undefined;
+  const allStaff = report?.selected_staff_id === null;
+  const showRanking = allStaff && hasComparableCohort(rows, metric);
   const top = rows.filter(row => row.totals[metric] !== null && row.totals[metric]! > 0).slice(0, 5);
   const max = Math.max(1, ...top.map(row => row.totals[metric] ?? 0));
   const selected = rows.find(row => row.staff_id === selectedId);
@@ -119,7 +123,7 @@ export function StaffPerformancePanel({ initialStaffId }: { initialStaffId?: num
       <div className="performance-charts">{showRanking && <section className="performance-panel"><div className="performance-panel-heading"><div><h2>月嫂表現排行</h2><p>依{labels[metric]}排序</p></div><span className="performance-pill">前 5 名</span></div><MetricButtons value={metric} onChange={setMetric} /><div className="performance-bars">{top.map(row => <div key={row.staff_id} className="performance-bar-row"><span className={`performance-rank ${rank(row, rows, metric) === 1 ? 'first' : ''}`}>{rank(row, rows, metric)}</span><button type="button" className="performance-name" onClick={() => setSelectedId(row.staff_id)}>{row.staff_name}<small>{row.union_no ?? '未設定'}</small></button><div className="performance-bar-track"><div style={{ width: `${(row.totals[metric] ?? 0) / max * 100}%` }} /></div><span className="performance-bar-value">{metric === 'total_amount_ntd' ? `${number((row.totals[metric] ?? 0) / 10000)}萬` : number(row.totals[metric])}</span></div>)}{!top.length && <p className="performance-empty">本期沒有可排名的資料。</p>}</div></section>}
         <section className="performance-panel"><div className="performance-panel-heading"><div><h2>本期服務趨勢</h2><p>每月{labels[metric]}</p></div><span className="performance-pill">{labels[metric]}</span></div>{!showRanking && <MetricButtons value={metric} onChange={setMetric} />}<Trend points={report.trend} metric={metric} /></section></div>
       <section className="performance-panel performance-table-panel"><div className="performance-table-heading"><h2>月嫂表現比較 <small>{rows.length} 位月嫂</small></h2><span>依{labels[metric]}由高至低</span></div><div className="performance-table-scroll" role="region" aria-label="月嫂表現比較，可左右捲動" tabIndex={0}><table aria-label="月嫂表現比較"><thead><tr>{showRanking && <th>排名</th>}<th>月嫂</th>{(['case_count', 'service_hours', 'total_amount_ntd'] as const).map(key => <th key={key} className="numeric" aria-sort={metric === key ? 'descending' : undefined}><button type="button" className={metric === key ? 'selected' : ''} onClick={() => setMetric(key)}>{labels[key]}{metric === key ? ' ↓' : ''}</button></th>)}<th className="numeric">較前期</th><th>個人分析</th></tr></thead><tbody>{rows.map(row => <tr key={row.staff_id}>{showRanking && <td><span className={`performance-rank ${rank(row, rows, metric) === 1 ? 'first' : ''}`}>{rank(row, rows, metric) ?? '—'}</span></td>}<td><button type="button" className="performance-name" onClick={() => setSelectedId(row.staff_id)}>{row.staff_name}</button><small className="performance-staff-number">{row.union_no ?? '未設定'}</small></td><td className="numeric">{number(row.totals.case_count)}</td><td className="numeric">{number(row.totals.service_hours)}</td><td className="numeric">{money(row.totals.total_amount_ntd)}</td><td className="numeric">{change(row, metric)}</td><td><button type="button" className="performance-detail-button" onClick={() => setSelectedId(row.staff_id)}>查看明細 →</button></td></tr>)}</tbody></table>{!rows.length && <p className="performance-empty">沒有符合條件的月嫂。</p>}</div></section>
-      {selected && <StaffDetail row={selected} rankingRows={showRanking ? rows : null} period={periodLabel} staffOptions={report.staff_options} onClose={() => setSelectedId(null)} />}
+      {selected && <StaffDetail row={selected} rankingRows={allStaff ? rows : null} period={periodLabel} staffOptions={report.staff_options} onClose={() => setSelectedId(null)} />}
     </>}
   </div>;
 }

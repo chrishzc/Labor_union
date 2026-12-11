@@ -292,6 +292,36 @@ describe('ReportsPage query-only presentation', () => {
     fireEvent.click(nextSave);
     await waitFor(() => expect(weeklyReportMetricsClient.save).toHaveBeenLastCalledWith('2026-08-24', { promotion_count: 7, inquiry_count: 42 }));
   });
+  it('preserves a weekly draft across disjoint date ranges without saving or discarding', async () => {
+    const query = vi.mocked(weeklyOperationsReportQueryClient.query);
+    const existing = query.getMockImplementation()!;
+    const [weekA, weekB] = WEEKLY_OPERATIONS_REPORT.weekly_metrics;
+    query.mockImplementation(async (...args) => ({
+      ...await existing(...args),
+      weekly_metrics: [args[0] === weekB.week_start_date ? weekB : weekA],
+    }));
+    render(<UnsavedChangesProvider><ReportsPage /></UnsavedChangesProvider>);
+    const group = (week: typeof weekA) => ({ name: `${week.week_start_date}～${week.week_end_date}` });
+    const setRange = (week: typeof weekA) => {
+      fireEvent.change(screen.getByLabelText('起日'), { target: { value: week.week_start_date } });
+      const end = screen.getByLabelText('迄日');
+      fireEvent.change(end, { target: { value: week.week_end_date } });
+      fireEvent.blur(end);
+    };
+
+    setRange(weekA);
+    await waitFor(() => expect(query).toHaveBeenLastCalledWith(weekA.week_start_date, weekA.week_end_date, expect.anything()));
+    const first = await screen.findByRole('group', group(weekA));
+    fireEvent.change(within(first).getByLabelText('推廣次數'), { target: { value: '157' } });
+    setRange(weekB);
+    expect(screen.queryByRole('dialog', { name: '尚有未儲存的變更' })).not.toBeInTheDocument();
+    expect(await screen.findByRole('group', group(weekB))).toBeInTheDocument();
+    expect(screen.queryByRole('group', group(weekA))).not.toBeInTheDocument();
+    setRange(weekA);
+    const again = await screen.findByRole('group', group(weekA));
+    expect(within(again).getByLabelText('推廣次數')).toHaveValue(157);
+    expect(weeklyReportMetricsClient.save).not.toHaveBeenCalled();
+  });
   it('asks before discarding a weekly metrics draft on manual reload', async () => {
     render(<UnsavedChangesProvider><ReportsPage /></UnsavedChangesProvider>);
     const input = (await screen.findAllByLabelText('推廣次數'))[0];

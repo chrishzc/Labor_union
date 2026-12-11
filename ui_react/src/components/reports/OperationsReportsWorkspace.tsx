@@ -313,6 +313,8 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
   const [quarter, setQuarter] = useState(() => (!subsidyOnly && views.reports.selection.quarter) || period.quarter);
   const [state, setState] = useState<ReportState>({ kind: 'idle' });
   const [editorMetrics, setEditorMetrics] = useState<WeeklyReportMetric[] | null>(null);
+  const [savingWeek, setSavingWeek] = useState<string | null>(null);
+  const [editorEpoch, setEditorEpoch] = useState(0);
   const [reload, setReload] = useState(0);
   const prevRevisionRef = useRef(revision);
   const [exportState, setExportState] = useState<'idle' | 'loading' | 'success' | { error: string }>('idle');
@@ -349,15 +351,16 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
   const changeDateRange = (nextStartDate: string, nextEndDate: string) => {
     if (!validDate(nextStartDate) || !validDate(nextEndDate) || nextStartDate > nextEndDate) return;
     if (nextStartDate === startDate && nextEndDate === endDate) return;
-    setDateDraft({ startDate, endDate });
-    requestLeave(() => {
-      clearExportState();
-      setDateDraft({ startDate: nextStartDate, endDate: nextEndDate });
-      setEditorMetrics(null);
-      setState({ kind: 'loading' });
-      setStartDate(nextStartDate);
-      setEndDate(nextEndDate);
-    });
+    if (savingWeek !== null) {
+      setDateDraft({ startDate, endDate });
+      return;
+    }
+    clearExportState();
+    setDateDraft({ startDate: nextStartDate, endDate: nextEndDate });
+    setEditorMetrics(null);
+    setState({ kind: 'loading' });
+    setStartDate(nextStartDate);
+    setEndDate(nextEndDate);
   };
 
   const changeYear = (next: number) => {
@@ -489,6 +492,7 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
           if (isViewAccessDenied(error)) {
             views.reset();
             setEditorMetrics(null);
+            setEditorEpoch(value => value + 1);
           }
           setState({ kind: 'error', message: error instanceof Error ? error.message : '報表查詢失敗' });
         });
@@ -559,9 +563,9 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
           </select>
         </label>}
         {reportKind === 'weekly' ? <><label>起日
-          <input type="date" value={dateDraft.startDate} onChange={(event) => {clearExportState(); setDateDraft(value => ({...value,startDate:event.target.value}));}} onBlur={() => changeDateRange(dateDraft.startDate, dateDraft.endDate)} onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} />
+          <input type="date" disabled={savingWeek !== null} value={dateDraft.startDate} onChange={(event) => {clearExportState(); setDateDraft(value => ({...value,startDate:event.target.value}));}} onBlur={() => changeDateRange(dateDraft.startDate, dateDraft.endDate)} onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} />
         </label><label>迄日
-          <input type="date" value={dateDraft.endDate} onChange={(event) => {clearExportState(); setDateDraft(value => ({...value,endDate:event.target.value}));}} onBlur={() => changeDateRange(dateDraft.startDate, dateDraft.endDate)} onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} />
+          <input type="date" disabled={savingWeek !== null} value={dateDraft.endDate} onChange={(event) => {clearExportState(); setDateDraft(value => ({...value,endDate:event.target.value}));}} onBlur={() => changeDateRange(dateDraft.startDate, dateDraft.endDate)} onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} />
         </label></> : <label>年度
           <input aria-label="年度" type="number" min="1912" value={year} onChange={(event) => changeYear(Number(event.target.value))} />
         </label>}
@@ -592,8 +596,12 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
         >{label}</button>)}
       </nav>}
 
-      {!subsidyOnly && reportKind === 'weekly' && editorMetrics && <WeeklyMetricsEditor
-        metrics={editorMetrics}
+      {!subsidyOnly && <WeeklyMetricsEditor
+        key={editorEpoch}
+        visible={reportKind === 'weekly' && editorMetrics !== null}
+        savingWeek={savingWeek}
+        setSavingWeek={setSavingWeek}
+        metrics={editorMetrics ?? []}
         canSave={state.kind === 'weekly-ready'}
         onSaved={onWeekSaved}
       />}
