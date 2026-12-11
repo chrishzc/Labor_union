@@ -627,7 +627,7 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
 
 
 @pytest.mark.parametrize('connection', (15,), indirect=True)
-@pytest.mark.parametrize('scenario', ('refund-first', 'staff-first', 'shorten-again', 'cancel'))
+@pytest.mark.parametrize('scenario', ('refund-first', 'staff-first', 'shorten-again', 'cancel-blocked'))
 def test_early_end_creates_refund_only_for_formally_received_surplus_confirmed_split(
     connection, monkeypatch, scenario,
 ):
@@ -723,10 +723,10 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_confirmed_s
                                 replacement_assignment_dates=((assignment_id, days),), allow_started_service_change=True),
         )
 
-    if scenario == 'cancel':
+    if scenario == 'cancel-blocked':
         from domains.orders.cancellation import ConfirmedServiceDay
         from infrastructure.mysql.order_cancellation_repository import MySqlOrderCancellationRepository
-        from subsystems.orders.cancellation_workflow import OrderCancellationApplyRequest, OrderCancellationWorkflow
+        from subsystems.orders.cancellation_workflow import CancellationWorkflowError, OrderCancellationWorkflow
 
         with connection.cursor() as cursor:
             cursor.execute('SELECT staff_id FROM staff_obligations WHERE obligation_identity=%s', (old_salary.identity,))
@@ -738,22 +738,11 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_confirmed_s
             MySqlOrderCancellationRepository(connection), lambda: MySqlUnitOfWork(connection),
             FixedBusinessClock(datetime(2026, 10, 14, 9, tzinfo=TAIPEI_TIME_ZONE)),
         )
-        preview = cancellation.preview(_CASE_NO, served)
-        assert preview.client_finance_impact is not None
-        expected = preview.client_finance_impact.cancellation_settlement
-        assert expected is not None
-        assert (expected.service_due_ntd, expected.refund_due_ntd, expected.additional_charge_due_ntd) == (3600, 2400, 0)
-        def version(number):
-            return None if number is None else ExpectedVersion(number)
-        command = OrderCancellationApplyRequest(
-            _CASE_NO, served, ExpectedVersion(preview.order_version), version(preview.scheduling_version),
-            version(preview.client_finance_version), version(preview.payroll_version), preview.fingerprint,
-            IdempotencyKey('split-golden-cancellation'), actor, '取消並保留已服務十三天', CorrelationId('split-golden-cancellation'),
-        )
-        result = cancellation.apply(command)
-        assert cancellation.apply(command) == result
-        refunds = [item for item in workspace.query(_CASE_NO).client_items if item.obligation_type == 'refund']
-        assert [(item.expected_ntd, item.actual_ntd, item.remaining_ntd) for item in refunds] == [(2400, 0, 2400)]
+        # Formal active service must use the shortening command exercised
+        # by the three positive scenarios. Direct cancellation must not rewrite it.
+        with pytest.raises(CancellationWorkflowError) as caught:
+            cancellation.preview(_CASE_NO, served)
+        assert caught.value.error.code == 'order_cancellation_has_actual_service'
         assert cash_snapshot(connection) == before_cash
         return
 
