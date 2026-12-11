@@ -770,9 +770,12 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_confirmed_s
     assert {part.funding_kind: part.amount_ntd for part in staff.funding_portions} == {'client': 3600, 'subsidy': 12000}
     from infrastructure.mysql.accounts_payable_export_sources import MySqlStaffPayableExportSource
     export = MySqlStaffPayableExportSource(connection)
-    for part in staff.funding_portions:
-        assert part.due_date is not None
-        assert [row.amount.amount for row in export.load(part.due_date) if row.case_no == _CASE_NO] == [part.amount_ntd]
+    for due_date in {part.due_date for part in staff.funding_portions}:
+        assert due_date is not None
+        actual = sorted((row.outgoing_bank, row.amount.amount) for row in export.load(due_date) if row.case_no == _CASE_NO)
+        expected = sorted(('31' if part.funding_kind == 'client' else '633', part.amount_ntd)
+                          for part in staff.funding_portions if part.due_date == due_date)
+        assert actual == expected
     assert cash_snapshot(connection) == before_cash
 
     if scenario == 'shorten-again':
