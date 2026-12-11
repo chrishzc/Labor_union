@@ -125,6 +125,7 @@ class AccountingItemView(_StrictModel):
     root_settled_ntd: int = 0
     payment_stage: Literal["deposit", "first", "second"] | None = None
     funding_portions: list[StaffFundingPortionView] = Field(default_factory=list)
+    service_days: int | None = None
 
 
 class ClientAccountingItemView(AccountingItemView):
@@ -140,6 +141,8 @@ class ClientAccountingItemView(AccountingItemView):
     recognized_ntd: ExactNtd = 0
     root_settled_ntd: ExactNtd = 0
     subsidy_covered_ntd: ExactNtd = 0
+    collection_expected_ntd: ExactNtd | None = None
+    collection_remaining_ntd: ExactNtd | None = None
 
 
 class AccountingTransactionView(_StrictModel):
@@ -151,6 +154,9 @@ class AccountingTransactionView(_StrictModel):
     bank: str | None
     bank_amount_ntd: int | None = None
     transfer_fee_ntd: int | None = None
+    funding_kind: Literal["client", "subsidy"] | None = None
+    combined_payout: bool = False
+    payout_event_identity: str | None = None
 
 
 class AccountingBankFactView(_StrictModel):
@@ -269,6 +275,7 @@ class CollectionProgressView(_StrictModel):
     received_ntd: int | None = None
     remaining_ntd: int | None = None
     due_date: str | None = None
+    customer_subsidy_cleared: bool = False
 
 
 class CaseCancellationSettlementView(_StrictModel):
@@ -323,6 +330,7 @@ class StaffAccountingAvailabilityView(_StrictModel):
     estimated_subsidy_date: str | None = None
     recorded_due_date: str | None = None
     estimated_amount_ntd: ExactNtd | None = None
+    service_days: int | None = None
 
 
 class FinanceCaseListAccountingView(_StrictModel):
@@ -383,6 +391,7 @@ class CaseAccountingView(_StrictModel):
     remaining_in_ntd: ExactNtd | None = None
     remaining_out_ntd: ExactNtd | None = None
     case_total_ntd: ExactNtd | None = None
+    client_net_payable_ntd: ExactNtd | None = None
     staff_receivable_ntd: int | None = None
     customer_amount_ntd: int | None = None
     customer_fully_received: bool | None = None

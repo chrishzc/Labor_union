@@ -1,5 +1,5 @@
 """Read-only month cohorts and unique, committed bank cash facts."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from shared_kernel.clock import TAIPEI_TIME_ZONE
 from typing import Literal, Protocol
@@ -159,10 +159,13 @@ class MonthlyAccountingQuery:
         dated, undated = [], []
         for case_no in sorted(selected & set(self.source.reporting_cases(start, end))):
             case: CaseAccounting = self.case_query(case_no)
+            projected_collection = {row.identity: row for row in getattr(case, "customer_collection", ())}
             for item in (*case.client_items, *case.staff_items):
                 if not getattr(item, "summary_included", True):
                     continue
                 for projected in _project_items(case_no, case.client_name, item):
+                    if item.direction == "receivable" and (amount := projected_collection.get(item.identity)) is not None:
+                        projected = replace(projected, expected_ntd=amount.expected_ntd, remaining_ntd=amount.remaining_ntd)
                     (undated if projected.due_date is None else dated).append(projected)
         return selected, excluded, dated, undated
 

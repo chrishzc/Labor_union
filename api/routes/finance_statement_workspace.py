@@ -93,6 +93,7 @@ def _case_view(case):
     payload.pop("reconciled_subsidy_evidence")
     payload.pop("full_subsidy_client_cash")
     payload["case_total_ntd"] = payload.pop("scheme_case_total_ntd")
+    customer_collection = {row["identity"]: row for row in payload.pop("customer_collection")}
     payload["scheme_evidence_identities"] = list(payload["scheme_evidence_identities"])
     payload["zero_stages"] = list(payload["zero_stages"])
     payload["accounting_pending_reasons"] = list(payload["accounting_pending_reasons"])
@@ -108,6 +109,9 @@ def _case_view(case):
             projected.update(remaining_ntd=item.remaining_ntd, noncash_ntd=item.noncash_ntd)
             if field == "staff_items":
                 projected["funding_portions"] = list(projected["funding_portions"])
+            elif amount := customer_collection.get(item.identity):
+                projected.update(collection_expected_ntd=amount["expected_ntd"],
+                                 collection_remaining_ntd=amount["remaining_ntd"])
     payload["bank_facts"] = [
         {**bank, "cases": list(bank["cases"])} for bank in payload["bank_facts"]
     ]

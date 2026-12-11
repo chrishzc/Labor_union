@@ -222,6 +222,7 @@ export function FinanceCaseList({
                 const isCompleted = Boolean(a?.ongoing_completed);
                 const progress = a?.collection_progress;
                 const current = progress?.stage;
+                const customerNetCleared = progress?.customer_subsidy_cleared === true;
                 const state = dateStatus(row, today);
                 const needsReview = row.accounting_read_failed;
                 const canWriteOff = !needsReview && !isCompleted && progress?.sources_complete === true
@@ -233,12 +234,12 @@ export function FinanceCaseList({
                 const mainStatusLabel = a?.historical_marked ? '歷史人工核銷（無佐證結案）'
                   : isCompleted ? '已結清'
                   : canWriteOff ? '可以銷帳'
-                  : current === 'scheme' ? '待設定補助方案'
+                  : current === 'scheme' ? (customerNetCleared ? '客戶自備款已結清' : '待設定補助方案')
                   : pendingReasons.length > 0 ? '資料待核對'
                   : estimateLabel ?? '資料待核對';
                 const badgeLabel = canWriteOff ? `${stageLabels[progress.stage]} · ${state}`
                   : isCompleted ? null
-                  : current === 'scheme' ? (a?.full_subsidy ? '僅限方案 1／3' : '待設定方案')
+                  : current === 'scheme' ? (customerNetCleared ? '待補助款核銷' : a?.full_subsidy ? '僅限方案 1／3' : '待設定方案')
                   : current ? stageLabels[current] : null;
                 const badgeTone = canWriteOff ? (state === '未到期' ? 'future' : 'overdue') : 'completed';
                 const reasonTexts = pendingReasons.map(accountingReason);

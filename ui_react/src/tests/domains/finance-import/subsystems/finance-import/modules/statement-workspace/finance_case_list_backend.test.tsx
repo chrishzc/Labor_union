@@ -73,6 +73,22 @@ describe('original finance case list with the backend page', () => {
     expect(within(open.closest('tr')!).getByText('甲月嫂、乙月嫂')).toBeVisible();
   });
 
+  it('does not call confirmed split subsidy pending government settlement a customer arrear', async () => {
+    const data = result(['CASE-045'], 1, null);
+    const accounting = data.items[0].accounting!;
+    accounting.case_total_ntd = 36000;
+    accounting.collection_progress = {
+      stage: 'scheme', sources_complete: true, customer_subsidy_cleared: true, expected_ntd: null,
+      received_ntd: null, remaining_ntd: 0, due_date: null,
+    };
+    vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue(data);
+    render(<FinanceCaseList onCase={vi.fn()} />);
+    const row = (await screen.findByRole('button', {name: 'CASE-045'})).closest('tr')!;
+    expect(within(row).getByText('客戶自備款已結清')).toBeVisible();
+    expect(within(row).getByText('待補助款核銷')).toBeVisible();
+    expect(row).not.toHaveTextContent(/逾期|待收|待設定補助方案|可以銷帳/);
+  });
+
   it('keeps a failed accounting row visible, counted, and openable', async () => {
     const data = result(['115000027'], 1, null, 1);
     data.items[0] = { ...data.items[0], accounting: null, accounting_read_failed: true };
