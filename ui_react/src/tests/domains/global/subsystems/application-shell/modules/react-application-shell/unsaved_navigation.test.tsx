@@ -154,7 +154,7 @@ describe('App 未儲存變更導航', () => {
       },
     });
     const list = vi.spyOn(lineOrderGroupQueryClient, 'workspaceList').mockImplementation(async request => {
-      const items = request.search === caseNo ? [{
+      const items = request?.search === caseNo ? [{
         case_no: caseNo, status: 'attention' as const, binding_version: 0, can_unbind: false,
         can_delete_history: false, customer_name: null, bound_at: null, last_invitation_at: null,
         members: [], latest_event: null,
@@ -178,7 +178,7 @@ describe('App 未儲存變更導航', () => {
       fireEvent.click(within(warning()).getByRole('button', { name: '繼續編輯' }));
       expect(reason).toHaveValue('尚未儲存的隔離測試草稿');
       expect(screen.getByRole('searchbox', { name: '搜尋案件編號' })).toHaveValue('OLD');
-      expect(list.mock.calls.some(([request]) => request.search === caseNo)).toBe(false);
+      expect(list.mock.calls.some(([request]) => request?.search === caseNo)).toBe(false);
 
       fireEvent.click(link);
       await screen.findByRole('dialog', { name: '尚有未儲存的變更' });
