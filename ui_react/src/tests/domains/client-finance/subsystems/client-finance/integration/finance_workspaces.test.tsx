@@ -427,7 +427,7 @@ describe('current finance workspaces', () => {
   it('opens the same exact-case subsidy and refund facts from the report and monthly payable', async () => {
     vi.mocked(financeAccountingClient.query).mockResolvedValue(detail(caseNo, {
       subsidy_ntd: 12000, bank_facts: [bank(caseNo, 'G', 12000)],
-      client_items: [{ ...item(caseNo, 'payable', 8000, 0, 8000), label: '補助退款', version: '1', has_payment: false }],
+      client_items: [{ ...item(caseNo, 'payable', 8000, 0, 8000), label: '一般退款', version: '1', has_payment: false }],
     }));
     vi.mocked(monthlyAccountingClient.query).mockImplementation(async range => report(range, [item(caseNo, 'payable', 8000, 0, 8000)]));
     const recovery = vi.spyOn(subsidyAdvanceSettlementClient, 'apply');
@@ -440,7 +440,11 @@ describe('current finance workspaces', () => {
     const fromPayable = await openCase(await monthDetails(), caseNo);
     expect(await fromPayable.findByText('本案補助 NT$ 12,000')).toBeVisible();
     expect(fromPayable.queryByText('實撥 NT$ 12,000')).not.toBeInTheDocument();
-    expect(fromPayable.getByRole('columnheader', { name: '預計給付／退款日' })).toBeVisible();
+    const refunds = within(fromPayable.getByRole('region', { name: '一般退款明細，可左右捲動' }));
+    expect(refunds.getByRole('columnheader', { name: '預計退款日' })).toBeVisible();
+    const refund = within(refunds.getByRole('row', { name: /一般退款/ }));
+    expect(refund.getByText(date, { exact: true })).toBeVisible();
+    expect(refund.getByText('待退 NT$ 8,000')).toBeVisible();
     expect(fromPayable.getByText('一般退款待結：', { exact: false })).toHaveTextContent('NT$ 8,000');
     expect(vi.mocked(financeAccountingClient.query).mock.calls.map(([selected]) => selected)).toEqual([caseNo, caseNo]);
     expect(recovery).not.toHaveBeenCalled();
