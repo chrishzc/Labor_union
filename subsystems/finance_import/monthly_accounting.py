@@ -27,6 +27,8 @@ class MonthlyAccountingItem:
     noncash_ntd: int
     remaining_ntd: int
     payout_account: PayoutAccount | None = None
+    staff_id: int | None = None
+    staff_union_no: str | None = None
 
 
 @dataclass(frozen=True)
@@ -122,7 +124,7 @@ def _project_items(case_no: str, client_name: str, item: FundingItem) -> tuple[M
                 case_no, client_name, f"{item.identity}:portion:{portion.funding_kind}", item.direction,
                 f"{item.label}・{'補助段' if account == 'taishin' else '自付段'}", item.party,
                 portion.due_date.isoformat() if portion.due_date is not None else None,
-                portion.amount_ntd, settled, other, remaining, account,
+                portion.amount_ntd, settled, other, remaining, account, item.staff_id, item.staff_union_no,
             ))
         if (
             portions and len(projected) == len(portions)
@@ -143,6 +145,8 @@ def _project_items(case_no: str, client_name: str, item: FundingItem) -> tuple[M
     return (MonthlyAccountingItem(
         case_no, client_name, item.identity, item.direction, item.label, item.party, item.due_date,
         item.expected_ntd, item.actual_ntd, item.noncash_ntd, item.remaining_ntd, account,
+        item.staff_id if isinstance(item, StaffAccountingItem) else None,
+        item.staff_union_no if isinstance(item, StaffAccountingItem) else None,
     ),)
 
 

@@ -13,6 +13,7 @@ class OrderDetailView(BaseModel):
     staff_id: int | None = Field(default=None, gt=0)
     client_name: str
     staff_name: str | None
+    staff_display_label: str | None = None
     order_status: str
     identity_status: str | None
     cancel_reason: str | None

@@ -17,6 +17,7 @@ class StaffAccountingAvailability:
     recorded_due_date: str | None = None
     estimated_amount_ntd: int | None = None
     service_days: int | None = None
+    staff_union_no: str | None = None
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,8 @@ class StaffAccountingItem:
 
     root_settled_ntd: int = 0
     service_days: int | None = None
+    staff_id: int | None = None
+    staff_union_no: str | None = None
 
     @property
     def remaining_ntd(self):

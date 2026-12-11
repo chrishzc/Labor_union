@@ -320,7 +320,7 @@ def get_finance_case_list_query():
 
         yield partial(
             query_finance_case_list_page,
-            OrderSummaryQueryService(MySqlOrderSummaryQueryRepository(connection)).query,
+            OrderSummaryQueryService(MySqlOrderSummaryQueryRepository(connection, search_staff=True)).query,
             build_orders_stage_projection_application(connection).query,
             read_cases,
             client_line_names=read_client_line_names,

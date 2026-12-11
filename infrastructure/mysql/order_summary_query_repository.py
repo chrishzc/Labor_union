@@ -31,7 +31,16 @@ _RECOMMENDED_STAFF_LABELS_SQL = f"""
        )
 """
 
-_ORDER_SUMMARY_PROJECTION_SQL = f"""
+_FINANCE_STAFF_LABELS_SQL = f"""COALESCE(
+    {STAFF_LABELS_SQL},
+    {_RECOMMENDED_STAFF_LABELS_SQL},
+    (SELECT CONCAT(COALESCE(person.union_no, '未設定'), ' ', COALESCE(person.name, '姓名未設定'))
+       FROM staff person WHERE person.id = o.staff_id)
+)"""
+
+
+def _order_summary_projection_sql(staff_display_sql: str) -> str:
+    return f"""
 SELECT o.case_no,
        c.name AS client_name,
        o.status AS order_status,
@@ -85,7 +94,7 @@ SELECT o.case_no,
        o.service_days,
        order_details.total_employer_self_pay_payable,
        {STAFF_NAMES_SQL} AS staff_name,
-       {STAFF_LABELS_SQL} AS staff_display_label,
+       {staff_display_sql} AS staff_display_label,
        {SCHEDULED_STAFF_LABELS_SQL} AS scheduled_staff_display_label,
        {_RECOMMENDED_STAFF_LABELS_SQL} AS recommended_staff_display_label
   FROM orders o FORCE INDEX (PRIMARY)
@@ -98,15 +107,30 @@ SELECT o.case_no,
        OR o.case_no LIKE CONCAT('%%', %s, '%%')
        OR o.case_no LIKE CONCAT('%%', %s, '%%')
        OR c.name LIKE CONCAT('%%', %s, '%%')
-   )
 """
+_ORDER_SUMMARY_PROJECTION_SQL = _order_summary_projection_sql(STAFF_LABELS_SQL)
+_FINANCE_ORDER_SUMMARY_PROJECTION_SQL = _order_summary_projection_sql(_FINANCE_STAFF_LABELS_SQL)
+_FINANCE_STAFF_SEARCH_SQL = f"""
+       OR LOCATE(%s,{STAFF_LABELS_SQL}) > 0
+       OR LOCATE(%s,{_RECOMMENDED_STAFF_LABELS_SQL}) > 0
+       OR EXISTS (
+           SELECT 1 FROM staff person
+           WHERE (person.id = o.staff_id OR EXISTS (
+               SELECT 1 FROM staff_obligations obligation
+               WHERE obligation.case_no = o.case_no AND obligation.staff_id = person.id
+                 AND obligation.status <> 'cancelled' AND obligation.direction = 'payable_to_staff'
+           )) AND LOCATE(%s, CONCAT_WS(' ', person.union_no, person.name)) > 0
+       )
+"""
+_CLOSE_SEARCH_SQL = "   )\n"
 _ORDER_SUMMARY_PAGE_TAIL_SQL = " ORDER BY o.case_no LIMIT %s"
-_ORDER_SUMMARY_PAGE_SQL = _ORDER_SUMMARY_PROJECTION_SQL + _ORDER_SUMMARY_PAGE_TAIL_SQL
+_ORDER_SUMMARY_PAGE_SQL = _ORDER_SUMMARY_PROJECTION_SQL + _CLOSE_SEARCH_SQL + _ORDER_SUMMARY_PAGE_TAIL_SQL
 
 
 class MySqlOrderSummaryQueryRepository:
-    def __init__(self, connection: Any) -> None:
+    def __init__(self, connection: Any, *, search_staff: bool = False) -> None:
         self._connection = connection
+        self._search_staff = search_staff
 
     def fetch_page(
         self,
@@ -120,10 +144,15 @@ class MySqlOrderSummaryQueryRepository:
         cursor_case_no = _cursor_case_no(after_case_no)
         result_limit = _result_limit(page_size)
         clean_query = re.sub(r"^(?:HC|hc)\s*", "", query_text).strip() if query_text else None
-        sql = _ORDER_SUMMARY_PAGE_SQL
+        projection = _FINANCE_ORDER_SUMMARY_PROJECTION_SQL if self._search_staff else _ORDER_SUMMARY_PROJECTION_SQL
+        staff_query = (query_text,) * 3 if self._search_staff and query_text else ()
+        if staff_query:
+            projection += _FINANCE_STAFF_SEARCH_SQL
+        projection += _CLOSE_SEARCH_SQL
+        sql = projection + _ORDER_SUMMARY_PAGE_TAIL_SQL
         if case_nos is not None:
             markers = ", ".join(("%s",) * len(case_nos))
-            sql = _ORDER_SUMMARY_PROJECTION_SQL + f" AND o.case_no IN ({markers})" + _ORDER_SUMMARY_PAGE_TAIL_SQL
+            sql = projection + f" AND o.case_no IN ({markers})" + _ORDER_SUMMARY_PAGE_TAIL_SQL
         with self._connection.cursor() as cursor:
             cursor.execute(
                 sql,
@@ -136,6 +165,7 @@ class MySqlOrderSummaryQueryRepository:
                     query_text,
                     clean_query or query_text,
                     query_text,
+                    *staff_query,
                     *(case_nos or ()),
                     result_limit,
                 ),

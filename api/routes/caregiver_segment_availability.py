@@ -9,12 +9,12 @@ import re
 from datetime import date, datetime
 from typing import Any, Literal, NoReturn
 
-from fastapi import APIRouter, Depends, Path
+from fastapi import APIRouter, Depends, Path, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from api.dependencies.admin_auth import require_system_admin
 from api.candidate_matching_errors import candidate_matching_http_error
-from api.error_contracts import internal_query_error, typed_http_error
+from api.error_contracts import internal_query_error, query_correlation_id, typed_http_error
 from domains.scheduling.matching_communication import CandidateMatchingError
 from api.schemas.base import BaseResponse
 from subsystems.access.authentication_session import AdminPrincipal
@@ -287,6 +287,7 @@ def _response_from_service(
     response_model=BaseResponse[CaregiverSegmentAvailabilityResponse],
 )
 def search_candidate_inquiry(
+    http_request: Request,
     request: CandidateInquiryAvailabilityRequest,
     case_no: str = Path(..., min_length=1),
     principal: AdminPrincipal = Depends(require_system_admin),
@@ -309,7 +310,7 @@ def search_candidate_inquiry(
         _raise_availability_value_error(exc, "預計服務期間候選查詢未通過。", "candidate-inquiry-availability")
     except Exception as exc:
         raise internal_query_error(
-            "candidate_inquiry_availability_internal_error", "候選詢問檔期查詢失敗。", "candidate-inquiry-availability"
+            "candidate_inquiry_availability_internal_error", "候選詢問檔期查詢失敗。", query_correlation_id(http_request)
         ) from exc
 
 
@@ -318,6 +319,7 @@ def search_candidate_inquiry(
     response_model=BaseResponse[CaregiverSegmentAvailabilityResponse],
 )
 def check_single_caregiver_eligibility(
+    http_request: Request,
     request: SingleCaregiverEligibilityRequest,
     case_no: str = Path(..., min_length=1),
     principal: AdminPrincipal = Depends(require_system_admin),
@@ -359,7 +361,7 @@ def check_single_caregiver_eligibility(
         raise internal_query_error(
             "caregiver_single_eligibility_internal_error",
             "月嫂單人檔期資格查詢失敗。",
-            "caregiver-single-eligibility",
+            query_correlation_id(http_request),
         ) from exc
 
 
@@ -368,6 +370,7 @@ def check_single_caregiver_eligibility(
     response_model=BaseResponse[CaregiverSegmentAvailabilityResponse],
 )
 def search_caregiver_segment_availability(
+    http_request: Request,
     request: CaregiverSegmentAvailabilitySearchRequest,
     case_no: str = Path(..., min_length=1),
     principal: AdminPrincipal = Depends(require_system_admin),
@@ -397,5 +400,5 @@ def search_caregiver_segment_availability(
         raise internal_query_error(
             "caregiver_segment_availability_internal_error",
             "月嫂分段檔期查詢失敗。",
-            "caregiver-segment-availability",
+            query_correlation_id(http_request),
         ) from exc

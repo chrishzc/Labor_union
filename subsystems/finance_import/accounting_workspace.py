@@ -119,6 +119,8 @@ class SubsidyPayment:
     amount_ntd: int
     due_date: str | None
     source: str
+    staff_id: int | None = None
+    staff_union_no: str | None = None
 
 
 def _subsidy_payments(scheme, subsidy, service_end, client_name, client_items, staff_items):
@@ -126,7 +128,8 @@ def _subsidy_payments(scheme, subsidy, service_end, client_name, client_items, s
 
     formal = (
         *(SubsidyPayment("staff", item.party, portion.amount_ntd,
-                         portion.due_date.isoformat() if portion.due_date else None, "formal")
+                         portion.due_date.isoformat() if portion.due_date else None, "formal",
+                         item.staff_id, item.staff_union_no)
           for item in staff_items for portion in item.funding_portions if portion.funding_kind == "subsidy"),
         *(SubsidyPayment("client", item.party, item.expected_ntd, item.due_date, "formal")
           for item in client_items if item.obligation_type == "subsidy_return" and item.direction == "payable"),
@@ -138,8 +141,14 @@ def _subsidy_payments(scheme, subsidy, service_end, client_name, client_items, s
     date = subsidy_advance_due_date(service_end).isoformat() if service_end else None
     if scheme == "advance":
         return (SubsidyPayment("client", client_name, subsidy, date, "estimate"),)
-    staff = "、".join(dict.fromkeys(item.party for item in staff_items if item.party))
-    return (SubsidyPayment("staff", staff, subsidy, date, "estimate"),)
+    staff = {(item.staff_id, item.party): item.staff_union_no for item in staff_items if item.party}
+    if len(staff) == 1:
+        (staff_id, party), union_no = next(iter(staff.items()))
+        return (SubsidyPayment("staff", party, subsidy, date, "estimate", staff_id, union_no),)
+    return (SubsidyPayment("staff", "、".join(
+        f"{union_no or '未設定'} {party}" if staff_id is not None else party
+        for (staff_id, party), union_no in staff.items()
+    ), subsidy, date, "estimate"),)
 
 
 @dataclass(frozen=True)

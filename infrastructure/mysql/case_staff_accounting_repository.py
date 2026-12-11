@@ -37,7 +37,7 @@ def query_case_staff_accounting_availability(
             return ()
         if root["day_event_id"] is not None:
             cursor.execute(
-                "SELECT item.assignment_id,item.staff_id,item.actual_service_days AS service_days,s.name AS staff_name,"
+                "SELECT item.assignment_id,item.staff_id,item.actual_service_days AS service_days,s.name AS staff_name,s.union_no AS staff_union_no,"
                 "a.id IS NOT NULL AS assignment_valid,"
                 "(SELECT CASE WHEN COUNT(*)=1 THEN MIN(evidence.source_end_date) END "
                 "FROM historical_order_pairing_evidence evidence "
@@ -68,7 +68,7 @@ def query_case_staff_accounting_availability(
             )
         else:
             cursor.execute(
-                "SELECT evidence.assignment_id,evidence.staff_id,NULL AS service_days,s.name AS staff_name,"
+                "SELECT evidence.assignment_id,evidence.staff_id,NULL AS service_days,s.name AS staff_name,s.union_no AS staff_union_no,"
                 "a.id IS NOT NULL AS assignment_valid,evidence.source_end_date,1 AS pairing_evidence_count "
                 "FROM historical_order_pairing_evidence evidence "
                 "JOIN historical_order_adoption_receipts receipt ON receipt.id=evidence.receipt_id "
@@ -81,7 +81,7 @@ def query_case_staff_accounting_availability(
         sources = tuple(cursor.fetchall())
         amount = effective_staff_obligation_amount("o")
         cursor.execute(
-            "SELECT o.assignment_id,o.staff_id,s.name AS staff_name,o.obligation_identity,o.due_date,"
+            "SELECT o.assignment_id,o.staff_id,s.name AS staff_name,s.union_no AS staff_union_no,o.obligation_identity,o.due_date,"
             + amount + " AS expected_ntd,"
             "(COALESCE(p.status='completed',0) OR COALESCE(h.confirmation_kind IN ('paid','settled'),0)) AS settled,"
             "EXISTS(SELECT 1 FROM staff_obligation_installments part "
@@ -124,7 +124,9 @@ def query_case_staff_accounting_availability(
         source = person_sources[0] if len(person_sources) == 1 else None
         service_days = source.get("service_days") if source is not None else None
         formal = tuple(row for row in obligations if (row["assignment_id"], row["staff_id"]) == (assignment_id, staff_id))
-        party = str((source or (formal[0] if formal else {})).get("staff_name") or "")
+        person = source or (formal[0] if formal else {})
+        party = str(person.get("staff_name") or "")
+        staff_union_no = person.get("staff_union_no")
         pairing_evidence_count = int(source["pairing_evidence_count"]) if source is not None else 0
         official_end_date = _availability_date(source.get("official_end_date")) if source is not None else None
         source_is_unique = source is not None and bool(source["assignment_valid"]) and (
@@ -191,6 +193,7 @@ def query_case_staff_accounting_availability(
                 "formal", tuple(reasons), estimated_self_pay, estimated_subsidy,
                 recorded_due_date=recorded_due.isoformat() if recorded_due is not None else None,
                 service_days=int(service_days) if service_days is not None else None,
+                staff_union_no=staff_union_no,
             ))
             continue
         if not person_sources or (source is not None and not source_is_unique):
@@ -223,6 +226,7 @@ def query_case_staff_accounting_availability(
             assignment_id, staff_id, party, (), "not_established" if estimated_amount is not None else "needs_review",
             tuple(reasons), estimated_amount_ntd=estimated_amount,
             service_days=int(service_days) if service_days is not None else None,
+            staff_union_no=staff_union_no,
         ))
     return tuple(result)
 
@@ -275,7 +279,7 @@ def query_case_staff_accounting(connection, case_no, *, for_update=False):
             cursor.fetchall()
         amount = effective_staff_obligation_amount("o")
         cursor.execute(
-            "SELECT o.obligation_identity,o.due_date,o.payroll_version,s.name AS staff_name,"
+            "SELECT o.obligation_identity,o.staff_id,o.due_date,o.payroll_version,s.name AS staff_name,s.union_no AS staff_union_no,"
             "(SELECT COUNT(DISTINCT day.work_date) FROM staff_schedule day "
             "WHERE day.case_no=o.case_no AND day.staff_id=o.staff_id AND day.assignment_id=o.assignment_id "
             "AND day.effective_marker=1 AND day.is_work_day=1) AS service_days,"
@@ -381,6 +385,7 @@ def query_case_staff_accounting(connection, case_no, *, for_update=False):
             settled=settled,
             funding_portions=funding[identity],
             service_days=int(row["service_days"]) if row.get("service_days") else None,
+            staff_id=row.get("staff_id"), staff_union_no=row.get("staff_union_no"),
         ))
     seen = set()
     for row in overages:
@@ -395,6 +400,7 @@ def query_case_staff_accounting(connection, case_no, *, for_update=False):
             counterpart.party, int(row["obligation_total_ntd"]), int(row["bank_total_ntd"]), True,
             counterpart.version, None, False,
             int(row["bank_total_ntd"]) - int(row["obligation_total_ntd"]) if related == [case_no] else 0,
+            staff_id=counterpart.staff_id, staff_union_no=counterpart.staff_union_no,
         ))
     from infrastructure.mysql.staff_recovery_disposition_repository import query_case_staff_recoveries
     recoveries,recovery_cash=query_case_staff_recoveries(connection,case_no)

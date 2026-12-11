@@ -40,6 +40,7 @@ export type OrderSummaryPage = DecodedOrderSummaryPage & {
 };
 
 export const OrderDetailSchema = z.strictObject({
+  staff_display_label: z.string().nullish(),
   case_no: z.string().min(1),
   client_id: z.number().int().positive(),
   staff_id: z.number().int().positive().nullable(),
