@@ -2,6 +2,7 @@
 File: test_subsidy_reconciliation_register.py
 Description: 驗證政府補助季度、年度核銷與營運報表三軌分區之唯讀公式契約。
 """
+import sqlite3
 from datetime import date
 from decimal import Decimal
 from io import BytesIO
@@ -559,3 +560,90 @@ def test_register_daily_subsidy_hours_cap_acceptance_cases(
     assert row["補助時數"] == expected_hours
     assert row["補助款金額"] == expected_amount
     assert row["補助天數"] == expected_days
+
+
+class _SqliteReportConnection:
+    def __init__(self):
+        self.connection = sqlite3.connect(":memory:")
+        self.connection.row_factory = lambda cursor, row: dict(zip(
+            (column[0] for column in cursor.description), row, strict=True,
+        ))
+
+    def cursor(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def execute(self, sql, params):
+        self.result = self.connection.execute(
+            sql.replace("%s", "?"), tuple(value.isoformat() if isinstance(value, date) else value for value in params),
+        )
+
+    def fetchall(self):
+        return self.result.fetchall()
+
+    def close(self):
+        pass  # Combined reports reopen the same isolated source for both periods.
+
+
+@pytest.fixture
+def report_source(monkeypatch):
+    source = _SqliteReportConnection()
+    source.connection.executescript("""
+        CREATE TABLE orders (case_no TEXT, status TEXT, client_id INT, staff_id INT,
+            actual_start_date TEXT, actual_end_date TEXT, start_date TEXT, end_date TEXT,
+            service_days INT, service_hours_per_day INT, floor_fee INT);
+        CREATE TABLE clients (id INT, case_no TEXT, identity_status TEXT, name TEXT, district TEXT, address TEXT);
+        CREATE TABLE staff (id INT, name TEXT, union_no TEXT);
+        CREATE TABLE scheduling_aggregates (case_no TEXT, effective_generation_id INT);
+        CREATE TABLE scheduling_generations (id INT, case_no TEXT, status TEXT, effective_marker INT);
+        CREATE TABLE staff_schedule (assignment_id INT, generation_id INT, effective_marker INT, is_work_day INT,
+            work_date TEXT);
+        CREATE TABLE case_staff_assignments (id INT, case_no TEXT, staff_id INT, status TEXT,
+            assignment_sequence INT, generation_id INT);
+        CREATE TABLE beclass_records (id INT, bound_case_no TEXT, query_no TEXT, survey_details TEXT);
+        CREATE TABLE beclass_record_correction_states (beclass_record_id INT, effective_values_json TEXT);
+        CREATE TABLE case_payroll_rate_policy_snapshots (case_no TEXT, hourly_rate_ntd INT);
+        CREATE TABLE historical_service_day_projections (case_no TEXT, current_event_id INT,
+            total_actual_service_days INT, total_actual_service_hours INT);
+        CREATE TABLE historical_service_day_events (id INT, case_no TEXT, historical_floor_fee_ntd INT);
+        INSERT INTO staff VALUES (1,'指派月嫂','E012'),(2,'已取消月嫂','E099'),(3,'缺編號月嫂',NULL),
+            (4,'較舊指派','E013');
+        INSERT INTO orders VALUES
+            ('115000001','訂單完成',1,NULL,'2026-01-01','2026-01-10',NULL,NULL,10,4,0),
+            ('115000002','訂單完成',2,3,'2026-01-01','2026-01-10',NULL,NULL,10,4,0);
+        INSERT INTO clients VALUES (1,'115000001','一般市民','客戶甲','東區',''),
+            (2,'115000002','一般市民','客戶乙','東區','');
+        INSERT INTO case_staff_assignments VALUES
+            (1,'115000001',4,'completed',2,NULL), (2,'115000001',1,'completed',2,NULL),
+            (3,'115000001',2,'cancelled',3,NULL), (4,'115000002',1,'completed',1,NULL);
+        INSERT INTO case_payroll_rate_policy_snapshots VALUES ('115000001',300), ('115000002',300);
+    """)
+    # Only the unrelated pricing inputs are substituted; all staff selection,
+    # filters and report builders run their production SQL and Python.
+    monkeypatch.setattr(register, "CASE_PRICING_FACTS_SQL", """
+        SELECT case_no, 0 AS pricing_active, NULL AS pricing_rule, NULL AS pricing_subsidy_hours,
+            NULL AS pricing_daily_subsidy_hours, 0 AS pricing_override_active,
+            NULL AS pricing_payroll_covered, NULL AS pricing_twins_payroll_covered FROM orders
+    """)
+    monkeypatch.setattr(register, "_CASE_PAYROLL_RATE_SQL", "payroll_policy.hourly_rate_ntd")
+    yield lambda: source
+    source.connection.close()
+
+
+def test_subsidy_registers_keep_number_and_name_from_same_caregiver(report_source):
+    quarterly = register.build_quarterly_subsidy_register(2026, 1, report_source)
+    annual = register.build_annual_subsidy_summary(2026, report_source)
+    combined = register.build_combined_subsidy_register(2026, 1, report_source)
+    completed = register.build_year_to_date_subsidy_rows(2026, date(2026, 1, 31), report_source)
+    for rows in (
+        quarterly["general_citizen_rows"], annual["general_citizen_rows"],
+        combined["quarterly_general_rows"], combined["annual_general_rows"], completed["general_citizen_rows"],
+    ):
+        assert [(row["服務人員"], row["公會編號"]) for row in rows] == [
+            ("指派月嫂", "E012"), ("缺編號月嫂", None),
+        ]

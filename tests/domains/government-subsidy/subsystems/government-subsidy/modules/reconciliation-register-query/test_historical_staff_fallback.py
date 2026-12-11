@@ -43,9 +43,9 @@ def test_established_case_staff_falls_back_to_latest_effective_assignment():
 
     sql, _params = connection.cursor_instance.executed[0]
     assert "LEFT JOIN staff s ON s.id = o.staff_id" in sql
-    assert "SELECT assigned_staff.name FROM case_staff_assignments csa" in sql
-    assert "JOIN staff assigned_staff ON assigned_staff.id = csa.staff_id" in sql
+    assert "LEFT JOIN staff assigned_staff ON assigned_staff.id = (" in sql
+    assert "SELECT csa.staff_id FROM case_staff_assignments csa" in sql
     assert "csa.case_no = o.case_no" in sql
     assert "csa.status IN ('planned', 'active', 'completed')" in sql
-    assert "ORDER BY csa.assignment_sequence DESC LIMIT 1" in sql
+    assert "ORDER BY csa.assignment_sequence DESC, csa.id DESC LIMIT 1" in sql
     assert connection.closed is True
