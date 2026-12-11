@@ -127,7 +127,7 @@ describe('案件帳務及成功明細', () => {
     const onCase = vi.fn();
     render(<FinanceCaseList onCase={onCase}/>);
     await screen.findByRole('button', { name: 'A115001' });
-    fireEvent.change(screen.getByPlaceholderText('案件編號、客戶或月嫂'), { target: { value: '1150007' } });
+    fireEvent.change(screen.getByPlaceholderText('案件編號、客戶、月嫂姓名或工會編號'), { target: { value: '1150007' } });
     fireEvent.click(screen.getByRole('button', { name: '查詢案件' }));
     await screen.findByRole('button', { name: '115000703' });
     expect(page).toHaveBeenLastCalledWith(expect.objectContaining({ query_text: '1150007', page_size: 20 }), expect.any(AbortSignal));
@@ -231,7 +231,7 @@ it('filters the complete ongoing scope before displaying a cursor page with six 
  });
  render(<FinanceCaseList onCase={vi.fn()}/>);
  await screen.findByText(/搜尋範圍共 21 案/);
- expect(screen.getAllByRole('columnheader').map(cell=>cell.textContent)).toEqual(['案件／客戶','實際開始／結束日','相關月嫂','案件總額','應操作／目前狀態','操作']);
+ expect(screen.getAllByRole('columnheader').map(cell=>cell.textContent)).toEqual(['案件／客戶','案件狀態','服務開始／結束日','相關月嫂','案件總額','應操作／目前狀態','操作']);
  expect(screen.queryByRole('button',{name:cases[20]})).not.toBeInTheDocument();
  expect(screen.getAllByRole('button',{name:/^115\d{6}$/})).toHaveLength(20);
  fireEvent.click(screen.getByRole('button',{name:'下一頁'}));
@@ -261,7 +261,7 @@ it('shows the server-selected eligible case without a second order or accounting
  expect(screen.queryByRole('button',{name:'115000701'})).not.toBeInTheDocument();
  expect(financeAccountingClient.query).not.toHaveBeenCalled();
  expect(ordersQueryClient.getOrderSummaries).not.toHaveBeenCalled();
- expect(screen.getByText('可以銷帳')).toBeInTheDocument();
+ expect(screen.queryByText('可以銷帳')).not.toBeInTheDocument();
  expect(screen.getByText(/訂金 · 未到期/)).toBeInTheDocument();
 });
 
@@ -337,16 +337,18 @@ describe('案件免繳唯讀 API 解碼契約', () => {
   });
 });
 
-it('清單移除發出提醒按鈕並顯示客戶綁定 LINE 名稱',async()=>{
+it('清單保留客戶姓名，無須顯示 LINE 綁定資料或發出提醒',async()=>{
  const page = listPage(['115000701']);
  page.items[0].accounting = listAccounting('first');
  page.items[0].client_line_bound = true;
  page.items[0].client_line_name = '王小美LINE';
  vi.mocked(financeAccountingClient.queryCaseList).mockResolvedValue(page);
  const open=vi.fn();render(<FinanceCaseList onCase={open}/>);
- await screen.findByText('LINE：王小美LINE');
+ await screen.findByRole('button',{name:'115000701'});
+ expect(screen.queryByText(/LINE：/)).not.toBeInTheDocument();
+ expect(screen.getByText(/^第一期 · /)).toBeVisible();
  expect(screen.queryByRole('button',{name:'發出提醒'})).not.toBeInTheDocument();
- expect(screen.getByText('可以銷帳')).toBeInTheDocument();
+ expect(screen.queryByText('可以銷帳')).not.toBeInTheDocument();
  fireEvent.click(screen.getByRole('button',{name:'查看案件'}));
  expect(open).toHaveBeenCalledWith('115000701');
 });

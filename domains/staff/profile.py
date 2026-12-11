@@ -28,7 +28,11 @@ _MAXIMUMS = {
     "emergency_contact_phone": 30,
     "admin_notes": 2000,
 }
-_IDENTITY_CARD = re.compile(r"^[A-Z][12][0-9]{8}$")
+_IDENTITY_CARD = re.compile(r"^[A-Z0-9]{6,20}$")
+_FULLWIDTH_ALPHANUMERIC = str.maketrans(
+    "０１２３４５６７８９ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ",
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+)
 
 
 class StaffProfileValidationError(ValueError):
@@ -64,9 +68,10 @@ def normalize_staff_profile_changes(changes: Mapping[str, object]) -> dict[str, 
         if len(value) > _MAXIMUMS[field]:
             raise StaffProfileValidationError("staff_profile_value_too_long", field)
         if field == "identity_card":
-            value = value.upper()
-            if not _IDENTITY_CARD.fullmatch(value):
+            value = value.translate(_FULLWIDTH_ALPHANUMERIC)
+            if not value.isascii() or not _IDENTITY_CARD.fullmatch(value.upper()):
                 raise StaffProfileValidationError("staff_profile_identity_card_invalid", field)
+            value = value.upper()
         if field == "email" and ("@" not in value or value.startswith("@") or value.endswith("@")):
             raise StaffProfileValidationError("staff_profile_email_invalid", field)
         result[field] = value

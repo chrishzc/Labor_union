@@ -103,11 +103,19 @@ describe('人工指定多月嫂服務日期', () => {
 
   it.each([2, 3, 4])('%i 段一次儲存人工指定人選與日期，並核對正式回讀', async (count) => {
     const onObserved = vi.fn();
+    let finishCreate: (() => void) | undefined;
+    mocks.create.mockImplementationOnce((command) => new Promise((resolve) => {
+      finishCreate = () => resolve(planReceipt(command));
+    }));
     render(<OrderMultiCaregiverPlanPanel caseNo={CASE} filters={filters} onObserved={onObserved} />);
     const save = await fillForm(count);
     expect(mocks.create).not.toHaveBeenCalled();
     expect(screen.queryByRole('button', { name: /完整組合/ })).not.toBeInTheDocument();
     fireEvent.click(save);
+    await waitFor(() => expect(finishCreate).toBeDefined());
+    expect(screen.getByText('建立並回讀正式多月嫂方案中…')).toBeInTheDocument();
+    expect(mocks.search).toHaveBeenCalledTimes(1);
+    await act(async () => finishCreate?.());
     await screen.findByText(new RegExp(`正式 ${count} 段多月嫂方案 #51 已建立並完成回讀`));
     expect(mocks.search).toHaveBeenCalledTimes(1);
     expect(mocks.search).toHaveBeenCalledWith(CASE, 1, [], filters, expect.objectContaining({ signal: expect.any(AbortSignal) }));
@@ -117,6 +125,24 @@ describe('人工指定多月嫂服務日期', () => {
     expect(mocks.queryPlan).toHaveBeenCalledTimes(2);
     expect(onObserved).toHaveBeenCalledTimes(1);
     expect(save).toBeDisabled();
+  });
+
+  it('儲存途中收到檔期異動，回讀後重查一次但不再送出儲存', async () => {
+    let finishCreate: (() => void) | undefined;
+    mocks.create.mockImplementationOnce((command) => new Promise((resolve) => {
+      finishCreate = () => resolve(planReceipt(command));
+    }));
+    render(<OrderMultiCaregiverPlanPanel caseNo={CASE} filters={filters} />);
+    const save = await fillForm();
+    fireEvent.click(save);
+    await waitFor(() => expect(finishCreate).toBeDefined());
+    act(() => publishStaffAvailabilityChange(100));
+    expect(mocks.search).toHaveBeenCalledTimes(1);
+    await act(async () => finishCreate?.());
+    await screen.findByText(/正式 2 段多月嫂方案 #51 已建立並完成回讀/);
+    await waitFor(() => expect(mocks.search).toHaveBeenCalledTimes(2));
+    expect(mocks.create).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText('第 1 段月嫂')).toHaveValue('100');
   });
 
   it('日期未填完、起訖顛倒或人選重複不能儲存', async () => {

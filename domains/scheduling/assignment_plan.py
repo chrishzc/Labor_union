@@ -517,20 +517,26 @@ def shift_occupancy_conflict(
     service_date: date,
     service_time: ServiceTimeTerms | None,
     occupied: StaffOccupancyFact,
+    *,
+    block_unknown_shift: bool = False,
 ) -> ShiftOccupancyConflict | None:
     if occupied.reservation_only:
         return None
     comparable = replace(occupied, coordinated=False) if occupied.coordinated else occupied
     if not service_shift_may_overlap(service_date, service_time, comparable):
         return None
-    if not occupied.source_confirmed:
-        return ShiftOccupancyConflict.REQUIRES_REVIEW
     wanted = service_time.service_interval(service_date) if service_time else None
     if occupied.all_day:
+        if not occupied.source_confirmed:
+            return ShiftOccupancyConflict.REQUIRES_REVIEW
         if wanted is not None or occupied.occupancy_date <= service_date <= (occupied.block_end or date.max):
             return ShiftOccupancyConflict.BLOCKING
         return ShiftOccupancyConflict.REQUIRES_REVIEW
-    if wanted is None or occupied.coordinated or occupied.service_time is None:
+    if occupied.coordinated:
+        return ShiftOccupancyConflict.REQUIRES_REVIEW
+    if block_unknown_shift:
+        return ShiftOccupancyConflict.BLOCKING
+    if not occupied.source_confirmed or wanted is None or occupied.service_time is None:
         return ShiftOccupancyConflict.REQUIRES_REVIEW
     if occupied.service_time.service_interval(occupied.occupancy_date) is None:
         return ShiftOccupancyConflict.REQUIRES_REVIEW

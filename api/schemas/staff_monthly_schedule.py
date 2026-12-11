@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, model_serializer
 
 
 class _ClosedModel(BaseModel):
@@ -39,6 +39,21 @@ class MonthlyScheduleDayView(_ClosedModel):
     unavailability_block_id: int | None = Field(default=None, gt=0)
     unavailability_kind: Literal["long_leave", "paused_service"] | None = None
     unavailability_reason: str | None = None
+
+    order_start_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    order_end_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    order_actual_start_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    order_actual_end_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+    @model_serializer(mode="wrap")
+    def _preserve_known_missing_order_dates(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        if self.status in {"historical_assignment", "historical_reservation"}:
+            # Explicit null tells older-date fallback apart from a missing wire field.
+            for key in ("order_start_date", "order_end_date", "order_actual_start_date", "order_actual_end_date"):
+                if key in self.model_fields_set:
+                    data.setdefault(key, getattr(self, key))
+        return data
 
 
 class MonthlyScheduleSummaryView(_ClosedModel):

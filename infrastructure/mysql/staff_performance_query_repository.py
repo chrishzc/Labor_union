@@ -1,11 +1,11 @@
 """MySQL read adapter for performance; roots and pricing remain with their owners."""
 from datetime import date
-from decimal import Decimal
 import logging
 
 from infrastructure.mysql.pricing_configuration_repository import MySqlPricingConfigurationRepository
-from subsystems.reporting.staff_performance_query import (
+from subsystems.reporting.staff_performance_models import (
     PerformanceCaseOpening, PerformanceHistoricalAssignment, PerformanceServiceDay, PerformanceStaff,
+    normalized_performance_hours,
 )
 from domains.scheduling.assignment_plan import (
     OpeningAssignmentIdentity, OpeningAssignmentLineage,
@@ -59,7 +59,7 @@ JOIN case_staff_assignments a ON a.case_no=h.case_no AND a.generation_id IS NULL
 LEFT JOIN historical_service_day_projections d ON d.case_no=h.case_no
 LEFT JOIN historical_service_day_items i ON i.event_id=d.current_event_id
     AND i.assignment_id=a.id AND i.staff_id=a.staff_id
-WHERE h.service_hours_per_day>0 AND a.assigned_end_date>=a.assigned_start_date
+WHERE a.assigned_end_date>=a.assigned_start_date
 AND (i.actual_service_days>0 OR (d.current_event_id IS NULL AND EXISTS (
     SELECT 1 FROM historical_order_pairing_evidence p
     WHERE p.receipt_id=opening.receipt_id AND p.assignment_id=a.id AND p.staff_id=a.staff_id
@@ -67,9 +67,35 @@ AND (i.actual_service_days>0 OR (d.current_event_id IS NULL AND EXISTS (
 """
 
 
+def _safe_reporting_case_amount(repository: MySqlPricingConfigurationRepository, case_no: str) -> int | None:
+    try:
+        amount = repository.reporting_case_total_amount(case_no)
+        if amount is not None and (type(amount) is not int or amount < 0):
+            raise ValueError("staff_performance_case_amount_invalid")
+        return amount
+    except (ValueError, LookupError) as exc:
+        # Only case-local facts fall back. Database/transport failures retain
+        # the route's typed 500 and request correlation.
+        _logger.warning("Staff performance case total unavailable: case_no=%s exception=%s reason=%s",
+                        case_no, type(exc).__name__, exc)
+        return None
+
+
+def _safe_service_hours(value, *, case_no: str, source: str) -> float | None:
+    if value is None:
+        return None
+    hours = normalized_performance_hours(value)
+    if hours is not None:
+        return hours
+    _logger.warning("Staff performance hours unavailable: case_no=%s source=%s reason=staff_performance_hours_invalid",
+                    case_no, source)
+    return None
+
+
 class MySqlStaffPerformanceQueryRepository:
     def __init__(self, connection):
         self._connection = connection
+        self.excluded_anomaly_count = 0
 
     def list_staff(self):
         with self._connection.cursor() as cursor:
@@ -100,7 +126,8 @@ class MySqlStaffPerformanceQueryRepository:
                 (start, end, *service_cases),
             )
             historical = tuple(
-                PerformanceCaseOpening(str(row["case_no"]), row["actual_start_date"], int(row["primary_staff_id"]))
+                PerformanceCaseOpening(str(row["case_no"]), row["actual_start_date"], int(row["primary_staff_id"]),
+                                       data_source="historical_estimate")
                 for row in cursor.fetchall()
             )
         return scheduled + historical
@@ -152,34 +179,55 @@ class MySqlStaffPerformanceQueryRepository:
         result = []
         for case in cases:
             case_no = str(case["case_no"])
-            assignments = tuple(OpeningAssignmentIdentity(int(row["id"]), int(row["staff_id"]), int(row["assignment_sequence"]), row["first_service_date"])
-                                for row in assignment_rows if row["case_no"] == case_no)
-            lineage = []
-            for row in lineage_rows:
-                if row["case_no"] != case_no:
-                    continue
-                prefix, separator, identity = str(row["old_assignment_identity"]).partition(":")
-                if prefix != "assignment" or not separator or not identity.isdecimal():
-                    raise ValueError("opening_assignment_lineage_invalid")
-                lineage.append(OpeningAssignmentLineage(int(identity), int(row["new_assignment_id"])))
-            substitutions = tuple(OpeningSubstitutionIdentity(int(row["original_assignment_id"]), row["original_work_date"],
-                int(row["resulting_assignment_id"]), row["resulting_service_date"]) for row in outcome_rows if row["case_no"] == case_no)
-            primary_staff_id = resolve_opening_primary_staff(int(case["first_assignment_id"]), assignments, tuple(lineage), substitutions)
+            try:
+                assignments = tuple(
+                    OpeningAssignmentIdentity(int(row["id"]), int(row["staff_id"]), int(row["assignment_sequence"]),
+                                              row["first_service_date"])
+                    for row in assignment_rows if row["case_no"] == case_no
+                )
+                lineage = []
+                for row in lineage_rows:
+                    if row["case_no"] != case_no:
+                        continue
+                    prefix, separator, identity = str(row["old_assignment_identity"]).partition(":")
+                    if prefix != "assignment" or not separator or not identity.isdecimal() or int(identity) <= 0:
+                        self.excluded_anomaly_count += 1
+                        _logger.warning("Staff performance lineage ignored: case_no=%s reason=opening_assignment_lineage_invalid",
+                                        case_no)
+                        continue
+                    lineage.append(OpeningAssignmentLineage(int(identity), int(row["new_assignment_id"])))
+                substitutions = tuple(
+                    OpeningSubstitutionIdentity(int(row["original_assignment_id"]), row["original_work_date"],
+                                                int(row["resulting_assignment_id"]), row["resulting_service_date"])
+                    for row in outcome_rows if row["case_no"] == case_no
+                )
+                primary_staff_id = resolve_opening_primary_staff(
+                    int(case["first_assignment_id"]), assignments, tuple(lineage), substitutions,
+                )
+            except (TypeError, ValueError, LookupError) as exc:
+                # Query counts the unresolved opening. Do not guess the
+                # primary caregiver if remaining evidence conflicts.
+                _logger.warning("Staff performance opening unavailable: case_no=%s exception=%s reason=%s",
+                                case_no, type(exc).__name__, exc)
+                primary_staff_id = None
             result.append(PerformanceCaseOpening(case_no, case["actual_start_date"], primary_staff_id))
         return tuple(result)
 
     def list_service_days(self, start: date, end: date):
         with self._connection.cursor() as cursor:
-            cursor.execute("SELECT DISTINCT a.staff_id,a.case_no,ss.work_date,o.service_hours_per_day " + _SERVICE_FROM
-                + " AND ss.work_date BETWEEN %s AND %s ORDER BY ss.work_date,a.staff_id,a.case_no", (start, end))
-            result = []
-            for row in cursor.fetchall():
-                value = row["service_hours_per_day"]
-                hours = None if value is None else Decimal(str(value))
-                if hours is not None and (not hours.is_finite() or hours <= 0 or hours * 2 != (hours * 2).to_integral_value()):
-                    raise ValueError("staff_performance_hours_invalid")
-                result.append(PerformanceServiceDay(int(row["staff_id"]), str(row["case_no"]), row["work_date"], None if hours is None else float(hours)))
-            return tuple(result)
+            cursor.execute(
+                "SELECT DISTINCT a.staff_id,a.case_no,ss.work_date,"
+                "COALESCE(ss.service_hours_override,o.service_hours_per_day) AS effective_hours " + _SERVICE_FROM
+                + " AND ss.work_date BETWEEN %s AND %s ORDER BY ss.work_date,a.staff_id,a.case_no,effective_hours",
+                (start, end),
+            )
+            return tuple(
+                PerformanceServiceDay(
+                    int(row["staff_id"]), str(row["case_no"]), row["work_date"],
+                    _safe_service_hours(row["effective_hours"], case_no=str(row["case_no"]), source="formal"),
+                )
+                for row in cursor.fetchall()
+            )
 
     def list_historical_assignments(self, start: date, end: date):
         with self._connection.cursor() as cursor:
@@ -198,7 +246,8 @@ class MySqlStaffPerformanceQueryRepository:
                 PerformanceHistoricalAssignment(
                     int(row["staff_id"]), str(row["case_no"]),
                     max(row["assigned_start_date"], row["actual_start_date"]), row["assigned_end_date"],
-                    row["service_type"], float(row["service_hours_per_day"]), int(row["service_days"] or 0),
+                    row["service_type"], _safe_service_hours(row["service_hours_per_day"], case_no=str(row["case_no"]),
+                                                           source="historical_estimate"), int(row["service_days"] or 0),
                     None if row["actual_service_days"] is None else int(row["actual_service_days"]),
                 )
                 for row in cursor.fetchall() if row["assigned_end_date"] >= row["actual_start_date"]
@@ -206,36 +255,4 @@ class MySqlStaffPerformanceQueryRepository:
 
     def case_amounts(self, case_nos: tuple[str, ...]):
         repository = MySqlPricingConfigurationRepository(self._connection)
-        result = {}
-        for case_no in case_nos:
-            try:
-                result[case_no] = repository.reporting_case_total_amount(case_no)
-            except ValueError as exc:
-                code = str(exc)
-                if code not in {
-                    "case_pricing_service_facts_required",
-                    "case_pricing_payroll_snapshot_required",
-                    "payroll_rate_policy_not_found",
-                    "payroll_bootstrap_required",
-                    "payroll_case_policy_bootstrap_required",
-                    "case_pricing_bound_policy_missing",
-                    "case_pricing_override_missing",
-                    "case_pricing_rate_authority_invalid",
-                    "order_terms_start_date_required",
-                    "order_terms_service_days_required",
-                    "assignment_service_days_required",
-                    "case_pricing_identity_not_confirmed",
-                    # Legal legacy bindings can lack a later identity or have
-                    # multiple imported birth-count sources. Do not guess the rate.
-                    "pricing_identity_not_in_bound_policy",
-                    "case_pricing_birth_source_ambiguous",
-                    "client_finance_bootstrap_required",
-                    "historical_pricing_unique_assignment_required",
-                    "historical_client_payment_terms_missing",
-                    "historical_payroll_rate_policy_missing",
-                    "historical_order_completion_date_missing",
-                }:
-                    raise
-                _logger.warning("Staff performance case total unavailable: case_no=%s reason=%s", case_no, code)
-                result[case_no] = None
-        return result
+        return {case_no: _safe_reporting_case_amount(repository, case_no) for case_no in case_nos}

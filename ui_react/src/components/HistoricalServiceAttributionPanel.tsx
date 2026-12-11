@@ -196,6 +196,14 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
         onSaved('案件資料已變動。請重新開啟「更正排班與薪資」核對最新資料。');
         return;
       }
+      if (pending && failure instanceof ApiHttpError && failure.status === 409
+        && failure.code === 'historical_attribution_preview_stale') {
+        // The server checks for an existing receipt before checking the fingerprint.
+        // This conflict means the stored preview can no longer be applied.
+        setPending(null);
+        setSubmitted(false);
+        setAdoptCalculatedAmounts(false);
+      }
       setError(failure instanceof Error ? failure.message : '歷史服務歸屬未儲存。');
     } finally {
       setBusy(false);

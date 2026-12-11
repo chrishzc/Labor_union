@@ -186,6 +186,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
   const schedulePending = arrangementPending || officeSchedule;
   const displayedDates = effectiveServiceDates ?? selectedDates;
   const adjustment = queryView?.case_no === caseNo ? queryView.date_adjustment : null;
+  const scheduledDayHours = adjustment ? Object.fromEntries(adjustment.days.map(day => [day.service_date, day.service_hours])) : undefined;
   const adjustmentEditing = adjustmentCase === caseNo;
   const hasAdjustedDays = adjustment?.days.some(day => day.hours_override !== null) ?? false;
   const reset = startPreview?.service_date_adjustment_reset
@@ -1056,6 +1057,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
           {!multiCaregiverEditing && !adjustmentEditing && <div ref={dateSelectionRef} tabIndex={-1} aria-label="服務日期選擇">
           <OrderServiceDateCalendar
             month={calendarMonth || startDate.slice(0, 7)} onMonthChange={setCalendarMonth} selectedDates={displayedDates}
+            dayHours={scheduledDayHours} defaultDayHours={adjustment?.contracted_daily_hours}
             staffSchedule={calendarStaffId ? { staffId: calendarStaffId, caseNo, actualStartDate: actualStart?.current_actual_start_date } : undefined}
             isDateDisabled={date => effectiveServiceDates !== null || !!scheduleRecovery || !queryView.selectable_dates.includes(date) || working !== null || isRecoveryActive || needsBasisUpdate || inputInvalid || startUnresolved || Boolean(actualStart?.service_data_locked)}
             onToggle={date => {
@@ -1086,6 +1088,8 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
               actualStartDate={actualStart?.current_actual_start_date}
               blocks={selectedOfficeStaff.map(person => ({ key: person.staff_id, staffId: person.staff_id, name: person.staff_name }))}
               dates={scheduleDates}
+              dayHours={scheduledDayHours}
+              defaultDayHours={adjustment?.contracted_daily_hours}
               allocation={selectedOfficeStaff.length === 1
                 ? Object.fromEntries(scheduleDates.map(date => [date, selectedOfficeStaff[0].staff_id])) : scheduleAllocation}
               onSelect={(date, id) => setAllocation(current => {

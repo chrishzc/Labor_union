@@ -12,6 +12,7 @@ from threading import Event, Thread
 def registration_maintenance_runtime():
     from api.dependencies.registration_applications import get_registration_review_application, get_registration_staging_repository
     from api.dependencies.line_identity import get_line_identity_application
+    from api.dependencies.staff_applications import staff_application_review
     from infrastructure.redis.registration_maintenance import RegistrationAofMaintenance
     from subsystems.case_import.registration_maintenance import RegistrationMaintenanceRunner
     from api.dependencies.line_runtime import publish_line_wakeup_best_effort
@@ -31,6 +32,11 @@ def registration_maintenance_runtime():
             except Exception as e:
                 # Registration fails closed while unrelated management functions stay available.
                 logging.getLogger(__name__).warning("registration_maintenance_unavailable: %s", e)
+            try:
+                if staff_application_review().maintain():
+                    publish_line_wakeup_best_effort()
+            except Exception:
+                logging.getLogger(__name__).warning("staff_application_maintenance_unavailable")
             stopped.wait(60)
     thread = Thread(target=maintain, name="registration-maintenance", daemon=True)
     thread.start()

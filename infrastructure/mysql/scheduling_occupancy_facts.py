@@ -117,7 +117,7 @@ def load_historical_reservation_rows(cursor, *, staff_ids=None, window_start=Non
         params.append(window_end)
     cursor.execute(
         "SELECT receipt.id AS source_id,pairing.staff_id,o.case_no,o.status AS order_status,"
-        "o.start_date,o.end_date,o.actual_start_date,o.service_start_time,o.service_end_time,o.service_end_day_offset,c.name AS client_name,s.name AS staff_name "
+        "o.start_date,o.end_date,o.actual_start_date,o.actual_end_date,o.service_start_time,o.service_end_time,o.service_end_day_offset,c.name AS client_name,s.name AS staff_name "
         "FROM orders o "
         "JOIN historical_order_adoption_receipts receipt ON receipt.case_no=o.case_no AND receipt.outcome='adopted' "
         "LEFT JOIN historical_order_adoption_receipts newer ON newer.case_no=receipt.case_no "

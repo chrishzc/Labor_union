@@ -37,7 +37,8 @@ describe('Order Workbench V2 parity reconciliation', () => {
     expect(layoutSource).not.toContain("'orders'");
     expect(appSource).not.toContain("currentPage === 'order-tracker'");
     expect(appSource).not.toContain("currentPage === 'orders'");
-    expect(schedulingSource).toContain('#order-workbench-v2?case_no=');
+    expect(schedulingSource).toContain('#order-workbench-v2?case=');
+    expect(schedulingSource).not.toContain('#order-workbench-v2?case_no=');
     expect(schedulingSource).not.toContain('#orders?case_no=');
   });
 

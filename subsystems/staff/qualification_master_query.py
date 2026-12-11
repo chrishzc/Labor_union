@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Protocol
 
+from domains.staff.case_preference_manual import holiday_display_label
 from shared_kernel.validation import require_canonical_text, require_positive_integer
 
 
@@ -254,12 +255,25 @@ def _service_profile(source: StaffQualificationSourceRecord) -> StaffServiceProf
     def pairs(values: tuple[tuple[str, str | None], ...]) -> tuple[StaffServiceProfileItem, ...]:
         return tuple(StaffServiceProfileItem(value, detail) for value, detail in values)
 
+    holiday_details: dict[str, list[str]] = {}
+    for value, detail in source.holiday_availability:
+        details = holiday_details.setdefault(holiday_display_label(value), [])
+        if detail and detail not in details:
+            details.append(detail)
+
+    def holiday_detail(details: list[str]) -> str | None:
+        text = "；".join(details)
+        return f"{text[:199].rstrip()}…" if len(text) > 200 else text or None
+
+    combined_holidays = tuple(
+        (label, holiday_detail(details)) for label, details in holiday_details.items()
+    )
     return StaffServiceProfile(
         care_babies=source.care_babies,
         service_regions=pairs(source.service_regions),
         service_time_slots=pairs(source.service_time_slots),
         transportation=tuple(StaffServiceProfileItem(value) for value in source.transportation),
-        holiday_availability=pairs(source.holiday_availability),
+        holiday_availability=pairs(combined_holidays),
         weekly_rest=pairs(source.weekly_rest),
         baby_types=pairs(source.baby_types),
     )

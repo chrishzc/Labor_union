@@ -839,7 +839,7 @@ def test_monthly_query_retains_genuine_receivables_and_staff_scope(monthly_sql_c
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("lineage", [False, True])
 def test_floor_fee_numeric_assignment_ties_survive_order_and_rebuild(reverse, lineage):
-    from domains.payroll.calculation import _allocate_floor_fee
+    from domains.payroll.calculation import PayrollTerms, _allocate_floor_fee
 
     facts = tuple(OfficialAssignmentServiceFacts(
         identity, staff, (date(2026, 10, staff),),
@@ -850,19 +850,19 @@ def test_floor_fee_numeric_assignment_ties_survive_order_and_rebuild(reverse, li
     ))
     if reverse:
         facts = tuple(reversed(facts))
-    amounts = _allocate_floor_fee(MoneyNTD(1), facts)
+    amounts = _allocate_floor_fee(MoneyNTD(1), facts, PayrollTerms(3, 8, MoneyNTD(1)))
     assert amounts[facts[0].assignment_identity].amount + amounts[facts[1].assignment_identity].amount == 1
     assert amounts["assignment:30" if lineage else "assignment:2"] == MoneyNTD(1)
 
 
 def test_floor_fee_remainder_precedes_numeric_assignment_id():
-    from domains.payroll.calculation import _allocate_floor_fee
+    from domains.payroll.calculation import PayrollTerms, _allocate_floor_fee
 
     facts = (
         OfficialAssignmentServiceFacts("assignment:2", 1, (date(2026, 10, 1),)),
         OfficialAssignmentServiceFacts("assignment:10", 2, (date(2026, 10, 2), date(2026, 10, 3))),
     )
-    assert _allocate_floor_fee(MoneyNTD(1), facts) == {
+    assert _allocate_floor_fee(MoneyNTD(1), facts, PayrollTerms(3, 8, MoneyNTD(1))) == {
         "assignment:2": MoneyNTD(0), "assignment:10": MoneyNTD(1),
     }
 

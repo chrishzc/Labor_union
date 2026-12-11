@@ -111,6 +111,234 @@ def test_real_leave_apply_stales_old_completion_then_recomputed_completion_succe
     _assert_auto_delta(after_leave, after_completion, status="訂單完成", actual_end="2026-08-05")
 
 
+def test_frozen_leave_updates_schedule_and_replays_without_accounting_writes(monkeypatch):
+    from infrastructure.mysql.mysql_adapter import get_connection
+
+    bootstrap(_arguments())
+    _seed_case()
+    first = _leave_intent()
+    _leave_apply(first, _leave_preview(first), key="g05-normal-before-freeze")
+    _verify_leave_receipt_upgrade_preserves_rows()
+
+    # Freeze via the production owner command used by the manual amount API;
+    # the ordinary first leave has already established an open receivable.
+    _correct_open_client_receivable()
+
+    intent = _leave_intent(day=5, replacement_day=6)
+    preview = _leave_preview(intent)
+    before = _snapshot()
+    accounting_before = _frozen_accounting_rows()
+    assert preview.client_finance_impact.resulting_version == before["client_version"]
+    assert preview.payroll_impact.resulting_version == before["payroll_version"]
+
+    key = "g05-frozen"
+    receipt = _leave_apply(intent, preview, key=key)
+    assert receipt.client_finance_version == preview.client_finance_version
+    assert receipt.payroll_version == preview.payroll_version
+    assert receipt.order_version == preview.order_version + 1
+    assert receipt.scheduling_version == preview.scheduling_version + 1
+    after = _snapshot()
+    assert after["order"] == ("服務中", preview.order_version + 1, "2026-08-06")
+    assert _frozen_accounting_rows() == accounting_before
+    for key_without_write in ("client_events", "client_outbox", "staff_events", "payroll_outbox"):
+        assert after[key_without_write] == before[key_without_write]
+    assert after["leave_receipts"] == before["leave_receipts"] + 1
+    with get_connection() as connection, connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT expected_order_version,resulting_order_version,"
+            "expected_scheduling_version,resulting_scheduling_version,"
+            "expected_client_finance_version,resulting_client_finance_version,"
+            "expected_payroll_version,resulting_payroll_version "
+            "FROM scheduling_leave_substitution_receipts WHERE batch_key=%s",
+            (key,),
+        )
+        (versions,) = cursor.fetchall()
+        assert tuple(versions.values()) == (
+            preview.order_version, receipt.order_version,
+            preview.scheduling_version, receipt.scheduling_version,
+            preview.client_finance_version, receipt.client_finance_version,
+            preview.payroll_version, receipt.payroll_version,
+        )
+        cursor.execute(
+            "SELECT work_date FROM staff_schedule WHERE case_no=%s AND effective_marker=1 AND is_work_day=1",
+            (_CASE_NO,),
+        )
+        assert cursor.fetchall() == [{"work_date": date(2026, 8, 6)}]
+    assert _leave_apply(intent, preview, key=key) == receipt
+    assert _snapshot() == after
+    assert _frozen_accounting_rows() == accounting_before
+
+    _apply_agreed_service_start_defer(monkeypatch, receipt)
+    assert _snapshot()["order"] == ("服務中", receipt.order_version + 1, "2026-08-07")
+    assert _frozen_accounting_rows() == accounting_before
+
+    from domains.scheduling.leave_substitution import (
+        LeaveResolutionType, LeaveSubstitutionBatchIntent, LeaveSubstitutionItem,
+    )
+
+    with get_connection() as connection, connection.cursor() as cursor:
+        cursor.execute("INSERT INTO staff(name,status) VALUES ('G05 Substitute','active')")
+        substitute_staff_id = int(cursor.lastrowid)
+        connection.commit()
+    assignment_id, schedule_id = _official_schedule_identity()
+    substitute = LeaveSubstitutionBatchIntent(assignment_id, (
+        LeaveSubstitutionItem(schedule_id, date(2026, 8, 7), LeaveResolutionType.SUBSTITUTE,
+                              substitute_staff_id),
+    ))
+    substitution = _leave_apply(substitute, _leave_preview(substitute), key="g05-real-substitute")
+    assert _frozen_accounting_rows() == accounting_before
+
+    def assert_substitute_without_rate(expected_day):
+        with get_connection() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT d.staff_id,d.work_date,r.assignment_id AS rate_assignment "
+                "FROM staff_schedule d LEFT JOIN assignment_payroll_rate_snapshots r ON r.assignment_id=d.assignment_id "
+                "WHERE d.case_no=%s AND d.effective_marker=1 AND d.is_work_day=1",
+                (_CASE_NO,),
+            )
+            assert cursor.fetchall() == [{
+                "staff_id": substitute_staff_id, "work_date": expected_day, "rate_assignment": None,
+            }]
+
+    assert_substitute_without_rate(date(2026, 8, 7))
+    before_defer = _snapshot()
+    _apply_agreed_service_start_defer(
+        monkeypatch, substitution, before_day=7, after_day=10, key="g05-defer-real-substitute",
+    )
+    assert _snapshot()["order"] == ("服務中", substitution.order_version + 1, "2026-08-10")
+    assert _snapshot()["leave_receipts"] == before_defer["leave_receipts"] + 1
+    assert_substitute_without_rate(date(2026, 8, 10))
+    assert _frozen_accounting_rows() == accounting_before
+
+
+def _correct_open_client_receivable():
+    from api.routes.accounting_differences import get_client_application
+    from contextlib import closing
+    from subsystems.client_finance.difference_resolution import ClientDifferenceCommand
+
+    with closing(get_client_application()) as applications:
+        application = next(applications)
+        before = application.query(_CASE_NO)
+        item = next(
+            item for item in before.items
+            if item.direction == "receivable_from_client" and item.remaining_ntd > 1
+        )
+        updated = application.apply(ClientDifferenceCommand(
+            _CASE_NO, item.identity, "manual_amount", item.effective_ntd - 1,
+            "承辦核對後手動更正應收", before.version, "g05-manual-client", "g05-e2e",
+        ))
+        changed = next(candidate for candidate in updated.items if candidate.identity == item.identity)
+        assert updated.version == before.version + 1
+        assert (changed.mode, changed.effective_ntd, changed.remaining_ntd) == (
+            "manual", item.effective_ntd - 1, item.remaining_ntd - 1,
+        )
+
+
+def _apply_agreed_service_start_defer(monkeypatch, receipt, *, before_day=6, after_day=7, key="g05-agreed-defer"):
+    from unittest.mock import Mock
+    from api.dependencies import leave_substitution as leave_dependencies
+    from api.dependencies.service_start import build_service_start_application
+    from domains.scheduling.leave_result import LeaveDateChange, LeaveResultSubmission
+    from infrastructure.mysql import leave_result_repository, service_start_arrangement
+    from infrastructure.mysql.mysql_adapter import get_connection
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+    from shared_kernel.clock import FixedBusinessClock, TAIPEI_TIME_ZONE
+    from subsystems.scheduling import leave_substitution_workflow
+
+    clock = FixedBusinessClock(datetime(2026, 8, 4, 9, tzinfo=TAIPEI_TIME_ZONE))
+    for module in (
+        leave_dependencies, leave_result_repository, leave_substitution_workflow, service_start_arrangement,
+    ):
+        monkeypatch.setattr(module, "SystemBusinessClock", lambda: clock)
+    charge_reconciliation = Mock(wraps=service_start_arrangement.synchronize_client_charges)
+    monkeypatch.setattr(service_start_arrangement, "synchronize_client_charges", charge_reconciliation)
+
+    with get_connection() as connection:
+        application = build_service_start_application(connection)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT staff_id FROM staff_schedule WHERE case_no=%s AND effective_marker=1 AND is_work_day=1",
+                (_CASE_NO,),
+            )
+            staff_id = int(cursor.fetchone()["staff_id"])
+        (subject,) = application.leave_cases(staff_id)
+        submission = LeaveResultSubmission(
+            _CASE_NO, staff_id, subject.assignment_id, "defer",
+            (LeaveDateChange(date(2026, 8, before_day), date(2026, 8, after_day)),),
+            receipt.order_version, receipt.scheduling_version, key,
+        )
+        # This is the real application entry after the group handler has
+        # verified that both parties consent to postponement.
+        with MySqlUnitOfWork(connection) as unit:
+            result = application.submit_leave_in_current_unit_of_work(submission, enqueue_group_schedule=False)
+            assert result.status == "applied"
+            assert result.result["assignments"][0]["service_dates"] == [date(2026, 8, after_day).isoformat()]
+            unit.commit()
+    charge_reconciliation.assert_not_called()
+
+
+def _verify_leave_receipt_upgrade_preserves_rows():
+    from pathlib import Path
+    from infrastructure.mysql.mysql_adapter import get_connection
+    from scripts.migrate_preserved_database_additive_schema import _normalize_check_contract, split_sql
+    from shared_kernel.migration_release import load_migration_release_manifest
+
+    root = Path(__file__).resolve().parents[1]
+    check = "chk_scheduling_leave_receipt_versions"
+    table = "scheduling_leave_substitution_receipts"
+    artifact = "1094_leave_substitution_receipt_versions.sql"
+    predecessor = (root / "db/schema_parts/120_leave_substitution_workflow.sql").read_text(encoding="utf-8")
+    old_clause = predecessor.split(f"CONSTRAINT {check}", 1)[1].split(",\n    CONSTRAINT", 1)[0].strip()
+    manifest = load_migration_release_manifest(
+        root / "db/migration_releases/labor_union_2026_12_11_leave_substitution_receipt_versions_v1.json",
+        root,
+    )
+    expected = manifest.owned_object_descriptors(root)[artifact]["checks"][(table, check)]
+    (upgrade,) = split_sql((root / "db/schema_parts" / artifact).read_text(encoding="utf-8"))
+
+    def current_clause(cursor):
+        cursor.execute(
+            "SELECT c.CHECK_CLAUSE AS clause FROM information_schema.CHECK_CONSTRAINTS c "
+            "JOIN information_schema.TABLE_CONSTRAINTS t USING (CONSTRAINT_SCHEMA, CONSTRAINT_NAME) "
+            "WHERE t.CONSTRAINT_SCHEMA=DATABASE() AND t.TABLE_NAME=%s "
+            "AND t.CONSTRAINT_NAME=%s AND t.CONSTRAINT_TYPE='CHECK' AND t.ENFORCED='YES'",
+            (table, check),
+        )
+        return _normalize_check_contract(cursor.fetchone()["clause"])
+
+    with get_connection() as connection, connection.cursor() as cursor:
+        assert current_clause(cursor) == expected
+        cursor.execute(f"SELECT * FROM {table} ORDER BY batch_key")
+        before = cursor.fetchall()
+        assert len(before) == 1
+        cursor.execute(f"ALTER TABLE {table} DROP CHECK {check}, ADD CONSTRAINT {check} {old_clause}")
+        assert current_clause(cursor) != expected
+        cursor.execute(upgrade)
+        assert current_clause(cursor) == expected
+        cursor.execute(f"SELECT * FROM {table} ORDER BY batch_key")
+        assert cursor.fetchall() == before
+
+
+def _frozen_accounting_rows():
+    from infrastructure.mysql.mysql_adapter import get_connection
+
+    result = {}
+    with get_connection() as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT staff_payment_due_date FROM orders WHERE case_no=%s", (_CASE_NO,))
+        result["stored_staff_payment_due_date"] = cursor.fetchone()["staff_payment_due_date"]
+        for table, key in (
+            ("client_finance_accounts", "case_no"),
+            ("payroll_case_accounts", "case_no"),
+            ("client_payment_terms", "case_no"),
+            ("client_finance_amount_controls", "obligation_identity"),
+            ("client_obligations", "obligation_identity"),
+            ("staff_obligations", "obligation_identity"),
+        ):
+            cursor.execute(f"SELECT * FROM {table} WHERE case_no=%s ORDER BY {key}", (_CASE_NO,))
+            result[table] = cursor.fetchall()
+    return result
+
+
 def test_unrestarted_historical_order_is_not_discovered_until_normal_service():
     from infrastructure.mysql.mysql_adapter import get_connection
     from infrastructure.mysql.order_auto_completion_job_repository import MySqlDueOrderAutoCompletionRepository
@@ -268,7 +496,7 @@ def _leave_apply_request(
     )
 
 
-def _leave_intent() -> LeaveSubstitutionBatchIntent:
+def _leave_intent(*, day: int = 4, replacement_day: int = 5) -> LeaveSubstitutionBatchIntent:
     from domains.scheduling.leave_substitution import (
         LeaveResolutionType,
         LeaveSubstitutionBatchIntent,
@@ -281,9 +509,9 @@ def _leave_intent() -> LeaveSubstitutionBatchIntent:
         (
             LeaveSubstitutionItem(
                 schedule_id,
-                date(2026, 8, 4),
+                date(2026, 8, day),
                 LeaveResolutionType.DEFER_FOLLOWING_ASSIGNMENTS,
-                replacement_work_date=date(2026, 8, 5),
+                replacement_work_date=date(2026, 8, replacement_day),
             ),
         ),
     )
@@ -297,7 +525,7 @@ def _official_schedule_identity():
         with connection.cursor() as cursor:
             cursor.execute(
                 "SELECT assignment_id,id FROM staff_schedule "
-                "WHERE case_no=%s AND is_work_day=1 ORDER BY id LIMIT 1",
+                "WHERE case_no=%s AND is_work_day=1 AND effective_marker=1 ORDER BY id LIMIT 1",
                 (_CASE_NO,),
             )
             row = cursor.fetchone()

@@ -9,7 +9,7 @@ from datetime import date
 from dataclasses import asdict
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from api.dependencies.admin_auth import require_admin
@@ -389,6 +389,7 @@ def _performance_error(request: Request, exc: Exception, *, exporting: bool = Fa
 @router.get("/staff-performance", response_model=BaseResponse[StaffPerformanceReportView])
 def query_staff_performance(
     request: Request,
+    response: Response,
     year: int = Query(..., ge=2, le=9998),
     period: Literal["month", "quarter", "year"] = Query("month"),
     month: int | None = Query(None, ge=1, le=12),
@@ -400,6 +401,7 @@ def query_staff_performance(
     del principal
     try:
         report = _performance_candidate(request, query, year, period, month, quarter, staff_id)
+        response.headers["X-Staff-Performance-Version"] = report.schema_version
         return BaseResponse(data=StaffPerformanceReportView.model_validate(asdict(report)))
     except Exception as exc:
         raise _performance_error(request, exc) from exc

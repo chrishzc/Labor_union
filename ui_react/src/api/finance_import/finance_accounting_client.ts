@@ -113,9 +113,11 @@ export const financeCaseListSchema = z.strictObject({
 });
 export type FinanceCaseListPage = z.infer<typeof financeCaseListSchema>;
 export type FinanceCaseListStage = 'deposit' | 'first' | 'second' | 'scheme';
+export type FinanceCaseListOrderStatus = 'in_service' | 'not_started' | 'completed' | 'terminated_without_service' | 'cancelled';
 type FinanceCaseListRequest = {
   sub_tab: 'ongoing' | 'all';
   stage?: FinanceCaseListStage;
+  order_status?: FinanceCaseListOrderStatus;
   timing: 'all' | 'action' | 'future';
   page_size: number;
   query_text?: string;

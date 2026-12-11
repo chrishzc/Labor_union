@@ -1,0 +1,990 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>新月嫂申請｜新竹市到宅月子工會</title>
+  <style>
+    :root {
+      --bg: #f3ede6;
+      --paper: #fffdfa;
+      --text: #3e2723;
+      --muted: #74593f;
+      --accent: #ab421f;
+      --accent-hover: #883314;
+      --border: #e8cec2;
+      --input-border: #b89484;
+      --soft: #fff2ec;
+      --soft-blue: #eff6ff;
+      --blue: #2b6cb0;
+      --green-bg: #ecfdf5;
+      --green: #047857;
+      --danger-bg: #fef2f2;
+      --danger: #b91c1c;
+      --radius: 16px;
+      --shadow: 0 8px 28px rgba(84, 42, 24, 0.08);
+    }
+
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Noto Sans TC", -apple-system, BlinkMacSystemFont, "Microsoft JhengHei", sans-serif;
+      font-size: 16px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+
+    .page-header,
+    .section-card,
+    .submit-panel {
+      background: var(--paper);
+      border: 1.5px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px 18px;
+      box-shadow: 0 2px 10px rgba(84, 42, 24, 0.04);
+    }
+
+    .page-header {
+      border-top: 5px solid var(--accent);
+      box-shadow: var(--shadow);
+      margin-bottom: 16px;
+    }
+
+    .brand {
+      color: var(--accent);
+      font-size: 14px;
+      font-weight: 800;
+      letter-spacing: 0.03em;
+      margin: 0 0 6px;
+    }
+
+    h1 {
+      font-size: 24px;
+      font-weight: 800;
+      line-height: 1.25;
+      margin: 0 0 8px;
+      color: var(--text);
+    }
+
+    .subtitle {
+      font-size: 14px;
+      color: var(--muted);
+      margin: 0;
+      line-height: 1.6;
+    }
+
+    .back-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      border: 0;
+      background: transparent;
+      color: var(--accent);
+      font: inherit;
+      font-size: 14px;
+      font-weight: 700;
+      padding: 4px 0 12px;
+      cursor: pointer;
+    }
+
+    .back-link:hover {
+      text-decoration: underline;
+    }
+
+    /* Form Elements (matching staff_profile_update.html) */
+    form.staff-form {
+      display: grid;
+      gap: 16px;
+    }
+
+    .section-title {
+      font-size: 19px;
+      font-weight: 800;
+      color: var(--text);
+      margin: 0 0 12px;
+      padding-bottom: 8px;
+      border-bottom: 1.5px solid #f2e6dc;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .section-tag {
+      font-size: 12px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--soft);
+      color: var(--accent);
+    }
+
+    .field-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 14px;
+    }
+
+    .field-row-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    .field {
+      display: block;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .field-label-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .req {
+      color: var(--danger);
+      margin-left: 2px;
+    }
+
+    .field-help {
+      display: block;
+      font-size: 12.5px;
+      font-weight: 400;
+      color: var(--muted);
+      margin-top: 4px;
+      line-height: 1.45;
+    }
+
+    .field-error {
+      display: block;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--danger);
+      margin-top: 4px;
+    }
+
+    input[type="text"],
+    input[type="tel"],
+    input[type="email"],
+    input[type="date"],
+    select,
+    textarea {
+      display: block;
+      width: 100%;
+      min-height: 48px;
+      margin-top: 6px;
+      padding: 10px 13px;
+      border: 1.5px solid var(--input-border);
+      border-radius: 12px;
+      color: var(--text);
+      background: #ffffff;
+      font: inherit;
+      font-size: 16px;
+      font-weight: 500;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    textarea {
+      min-height: 82px;
+      resize: vertical;
+    }
+
+    input:focus,
+    select:focus,
+    textarea:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(171, 66, 31, 0.16);
+    }
+
+    input.invalid,
+    select.invalid {
+      border-color: var(--danger);
+      background: #fffafa;
+    }
+
+    .bank-split-preview {
+      margin-top: 6px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--green);
+      background: var(--green-bg);
+      border: 1px solid #a7f3d0;
+      padding: 6px 10px;
+      border-radius: 8px;
+    }
+
+    /* Multi-select Pill Checkboxes */
+    .pref-group {
+      margin-bottom: 16px;
+    }
+
+    .pref-group:last-child {
+      margin-bottom: 0;
+    }
+
+    .pref-label {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text);
+      margin-bottom: 8px;
+      display: block;
+    }
+
+    .pill-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .pill-item {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .pill-item input {
+      position: absolute;
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+
+    .pill-text {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 8px 12px;
+      min-height: 44px;
+      border-radius: 10px;
+      border: 1.5px solid var(--border);
+      background: #fff;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+      transition: all 0.15s ease;
+    }
+
+    .pill-item input:focus-visible + .pill-text { outline: 3px solid var(--accent); outline-offset: 3px; }
+
+    .pill-item input:checked + .pill-text {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    /* Buttons */
+    .primary-btn {
+      width: 100%;
+      min-height: 52px;
+      border: 0;
+      border-radius: 13px;
+      background: var(--accent);
+      color: #fff;
+      font: inherit;
+      font-size: 17px;
+      font-weight: 800;
+      cursor: pointer;
+      transition: background 0.16s ease, transform 0.1s ease;
+    }
+
+    .primary-btn:hover {
+      background: var(--accent-hover);
+    }
+
+    .primary-btn:active {
+      transform: scale(0.99);
+    }
+
+    .secondary-btn {
+      width: 100%;
+      min-height: 46px;
+      border: 1.5px solid var(--border);
+      border-radius: 12px;
+      background: #fff;
+      color: var(--text);
+      font: inherit;
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .secondary-btn:hover {
+      background: var(--soft);
+    }
+
+    .form-alert {
+      background: var(--danger-bg);
+      border: 1.5px solid #fecaca;
+      color: var(--danger);
+      border-radius: 12px;
+      padding: 12px 14px;
+      font-size: 14px;
+      font-weight: 600;
+      margin-bottom: 12px;
+    }
+
+    /* Confirmation Modal */
+    .modal-card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--paper);
+      border-radius: 18px;
+      border: 1.5px solid var(--border);
+      padding: 20px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.25);
+      max-height: 85vh;
+      overflow-y: auto;
+    }
+
+    .modal-card h2 {
+      margin: 0 0 8px;
+      font-size: 20px;
+      font-weight: 800;
+    }
+
+    .summary-list {
+      margin: 12px 0 16px;
+      padding: 12px;
+      background: #f9f4ef;
+      border-radius: 12px;
+      display: grid;
+      gap: 6px;
+      font-size: 13.5px;
+    }
+
+    .summary-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      border-bottom: 1px dashed #e5d4c8;
+      padding-bottom: 5px;
+    }
+
+    .summary-row:last-child {
+      border-bottom: 0;
+      padding-bottom: 0;
+    }
+
+    .summary-row span:first-child {
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+
+    .summary-row span:last-child {
+      font-weight: 700;
+      text-align: right;
+      word-break: break-all;
+    }
+
+    .modal-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    /* Receipt Screen */
+    .receipt-box {
+      text-align: center;
+      padding: 26px 18px;
+    }
+
+    .receipt-icon {
+      width: 58px;
+      height: 58px;
+      margin: 0 auto 12px;
+      border-radius: 50%;
+      background: var(--green-bg);
+      color: var(--green);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 28px;
+      font-weight: 800;
+    }
+
+    .receipt-code {
+      display: inline-block;
+      margin: 10px 0 14px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: var(--soft);
+      color: var(--accent);
+      font-weight: 800;
+      font-size: 14px;
+      letter-spacing: 0.04em;
+    }
+
+
+    .confirm-dialog { border: 0; padding: 0; width: min(420px, calc(100% - 28px)); background: transparent; }
+    .confirm-dialog::backdrop { background: rgb(62 39 35 / .55); }
+    .copy-name { display:flex; align-items:center; min-height:44px; gap:.5rem; cursor:pointer; }
+    .back-link { display:inline-flex; align-items:center; min-height:44px; }
+    button:disabled { cursor:wait; opacity:.65; }
+
+    main { width: 100%; max-width: 480px; margin: auto; padding: 18px 16px 28px; }
+    :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+    [role="alert"]:not([hidden]), .identity-status { margin: 12px 0; }
+    @media (max-width: 480px) { .field-row-2 { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+<main>
+      <section id="screen-registration" class="screen" aria-label="新月嫂詳細資訊申請表單">
+        <a class="back-link" href="/line-staff-gateway">← 返回月嫂入口分流</a>
+
+        <div class="page-header">
+          <p class="brand">新竹市到宅月子工會</p>
+          <h1>新月嫂申請</h1>
+          <p class="subtitle">請填寫完整基本資料、收款帳戶與接案偏好。送出後由工會審核並填入公會編號，核准後系統將自動完成 LINE 綁定。</p>
+        </div>
+
+        <p id="identity-status" class="identity-status" role="status">正在確認 LINE 身分…</p>
+        <button id="retry-identity" type="button" class="secondary-btn" hidden>重新確認</button>
+        <form id="staff-reg-form" class="staff-form" novalidate hidden>
+          <!-- 區塊 1：基本身分資料 -->
+          <div class="section-card">
+            <h2 class="section-title">1. 基本身分與聯絡資料 <span class="section-tag">必填</span></h2>
+            <div class="field-grid">
+              <label class="field">
+                姓名<span class="req">*</span>
+                <input type="text" id="f-name" maxlength="100" placeholder="請輸入真實姓名" required>
+                <span class="field-error" id="err-name" hidden></span>
+              </label>
+
+              <div class="field-row-2">
+                <label class="field">
+                  身分證／居留證字號<span class="req">*</span>
+                  <input type="text" id="f-identity-card" maxlength="20" autocapitalize="characters" placeholder="A223456789" required>
+                  <span class="field-error" id="err-identity-card" hidden></span>
+                </label>
+
+                <label class="field">
+                  出生日期<span class="req">*</span>
+                  <input type="date" id="f-birthday" required>
+                  <span class="field-error" id="err-birthday" hidden></span>
+                </label>
+              </div>
+
+              <label class="field">
+                手機號碼<span class="req">*</span>
+                <input type="tel" id="f-phone" inputmode="numeric" maxlength="20" placeholder="0912-345-678" required>
+                <span class="field-error" id="err-phone" hidden></span>
+              </label>
+
+              <div class="field-row-2">
+                <label class="field">
+                  市話
+                  <input type="tel" id="f-tel" maxlength="20" placeholder="選填">
+                </label>
+                <label class="field">
+                  分機
+                  <input type="text" id="f-tel-ext" maxlength="10" placeholder="選填">
+                </label>
+              </div>
+
+              <label class="field">
+                Email<span class="req">*</span>
+                <input type="email" id="f-email" maxlength="100" placeholder="example@email.com" required>
+                <span class="field-error" id="err-email" hidden></span>
+              </label>
+
+              <div class="field-row-2">
+                <label class="field">
+                  縣市<span class="req">*</span>
+                  <select id="f-city" required>
+                    <option value="">請選擇縣市</option>
+                    <option value="新竹市">新竹市</option>
+                    <option value="新竹縣">新竹縣</option>
+                    <option value="苗栗縣">苗栗縣</option>
+                    <option value="桃園市">桃園市</option>
+                    <option value="其他">其他</option>
+                  </select>
+                  <span class="field-error" id="err-city" hidden></span>
+                </label>
+                <label class="field">
+                  郵遞區號
+                  <input type="text" id="f-zip" inputmode="numeric" maxlength="10" placeholder="例如：300">
+                </label>
+              </div>
+
+              <label class="field">
+                詳細地址<span class="req">*</span>
+                <input type="text" id="f-address" maxlength="255" placeholder="請輸入完整聯絡地址" required>
+                <span class="field-error" id="err-address" hidden></span>
+              </label>
+
+              <label class="field">
+                學歷
+                <input type="text" id="f-education" maxlength="255" placeholder="例如：專科／大學（選填）">
+              </label>
+
+              <div class="field-row-2">
+                <label class="field">
+                  緊急聯絡人姓名
+                  <input type="text" id="f-emergency-name" maxlength="100" placeholder="選填">
+                </label>
+                <label class="field">
+                  緊急聯絡人電話
+                  <input type="tel" id="f-emergency-phone" inputmode="numeric" maxlength="30" placeholder="選填">
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- 區塊 2：收款帳戶（必填） -->
+          <div class="section-card">
+            <h2 class="section-title">2. 薪資收款帳戶 <span class="section-tag">必填</span></h2>
+            <p class="field-help" style="margin: 0 0 12px;">請填寫月嫂本人銀行帳戶，核准後將作為月嫂薪資與補助撥款帳戶；帳號前導零會完整保留。</p>
+            <div class="field-grid">
+              <label class="field">
+                金融機構與分行代碼（共 7 碼）<span class="req">*</span>
+                <input type="text" id="f-bank-branch" inputmode="numeric" maxlength="7" placeholder="例如：8070123（3碼銀行＋4碼分行）" required>
+                <span id="bank-split-preview" class="bank-split-preview" hidden></span>
+                <span class="field-error" id="err-bank-branch" hidden></span>
+              </label>
+
+              <label class="field">
+                銀行帳號（純數字，保留前導零）<span class="req">*</span>
+                <input type="text" id="f-account-no" inputmode="numeric" maxlength="20" placeholder="請輸入完整帳號" required>
+                <span class="field-error" id="err-account-no" hidden></span>
+              </label>
+
+              <label class="field">
+                <span>帳戶戶名<span class="req">*</span></span>
+                <input type="text" id="f-account-name" maxlength="100" placeholder="請輸入存摺戶名" required>
+                <span class="field-error" id="err-account-name" hidden></span>
+              </label>
+              <label class="copy-name"><input type="checkbox" id="copy-name"> 同月嫂姓名</label>
+            </div>
+          </div>
+
+          <!-- 區塊 3：接案條件與偏好 -->
+          <div class="section-card">
+            <h2 class="section-title">3. 接案條件與偏好 <span class="section-tag">媒合依據</span></h2>
+
+            <div class="pref-group">
+              <span class="pref-label">可承接服務地區（選填，可複選）</span>
+              <div id="group-regions" class="pill-grid"></div>
+            </div>
+
+            <div class="pref-group">
+              <span class="pref-label">可承接服務時數與開始時間（選填，可複選）</span>
+              <div id="group-hours" class="pill-grid" style="margin-bottom: 8px;"></div>
+              <div id="group-starts" class="pill-grid"></div>
+            </div>
+
+            <div class="pref-group">
+              <span class="pref-label">可承接天數範圍（選填）</span>
+              <div class="field-row-2">
+                <label class="field">最少天數<input type="number" min="1" step="1" id="f-min-days"><span class="field-error" id="err-min-days" hidden></span></label>
+                <label class="field">最多天數<input type="number" min="1" step="1" id="f-max-days"><span class="field-error" id="err-max-days" hidden></span></label>
+              </div>
+            </div>
+
+            <div class="pref-group">
+              <span class="pref-label">週間排休方式（可複選）<span class="req">*</span></span>
+              <div id="group-rest" class="pill-grid"></div>
+              <span class="field-error" id="err-rest" hidden></span>
+            </div>
+
+            <div class="pref-group">
+              <span class="pref-label">可承接胎數（可複選）<span class="req">*</span></span>
+              <div id="group-babies" class="pill-grid"></div>
+              <span class="field-error" id="err-babies" hidden></span>
+            </div>
+
+            <div class="pref-group">
+              <span class="pref-label">特殊節日可接案意願<span class="req">*</span></span>
+              <span class="field-help" style="margin: 0 0 8px;">可複選願意接案的節日，或選擇「國定假日必休」。</span>
+              <div id="group-holidays-yes" class="pill-grid" style="margin-bottom: 8px;"></div>
+              <div id="group-holidays-no" class="pill-grid"></div>
+              <span class="field-error" id="err-holidays" hidden></span>
+            </div>
+
+            <div class="pref-group">
+              <span class="pref-label">交通方式（可複選）</span>
+              <div id="group-transport" class="pill-grid"></div>
+            </div>
+
+            <div class="pref-group">
+              <label class="field">
+                其他補充說明
+                <textarea id="f-notes" maxlength="500" placeholder="選填"></textarea>
+              </label>
+            </div>
+          </div>
+
+          <!-- 送出區 -->
+          <div class="submit-panel">
+            <div id="form-alert" class="form-alert" role="alert" hidden></div>
+            <button type="submit" class="primary-btn">送出新月嫂申請</button>
+            <p class="field-help" style="text-align: center; margin-top: 8px;">送出後將暫存於待審清單，待工會核准後正式建檔並綁定 LINE。</p>
+          </div>
+        </form>
+      </section>
+
+
+<section id="screen-receipt" class="section-card receipt-box" aria-labelledby="receipt-title" hidden>
+  <div class="receipt-icon" aria-hidden="true">✓</div>
+  <h1 id="receipt-title">新月嫂申請已送出</h1>
+  <p id="receipt-app-id" class="receipt-code"></p>
+  <p id="receipt-message">工會審核通過後會自動完成 LINE 綁定並通知您。</p>
+  <a class="back-link" href="/line-staff-gateway">返回月嫂入口分流</a>
+</section>
+
+</main>
+  <dialog id="confirm-modal" class="confirm-dialog" aria-labelledby="confirm-title">
+    <div class="modal-card">
+      <h2 id="confirm-title">確認送出新月嫂申請</h2>
+      <p class="subtitle">請核對以下核心資料，確認無誤後將送交工會審核。</p>
+      <div id="confirm-summary" class="summary-list"></div>
+      <p id="confirm-error" class="form-alert" role="alert" hidden></p>
+      <div class="modal-actions">
+        <button id="btn-cancel-confirm" type="button" class="secondary-btn">返回修改</button>
+        <button id="btn-final-submit" type="button" class="primary-btn" style="min-height: 46px; font-size: 15px;">確認送出</button>
+      </div>
+    </div>
+  </dialog>
+
+<script>
+'use strict';
+
+async function loadIdentity(configKey) {
+  const [response, sdk] = await Promise.all([
+    fetch('/api/v1/line/identity/runtime-config', { cache: 'no-store' }),
+    new Promise((resolve, reject) => {
+      if (window.liff) { resolve(window.liff); return; }
+      const script = document.createElement('script');
+      script.src = 'https://static.line-scdn.net/liff/edge/2/sdk.js';
+      script.onload = () => resolve(window.liff);
+      script.onerror = () => reject(new Error('無法載入 LINE 登入，請從 LINE 重新開啟。'));
+      document.head.append(script);
+    }),
+  ]);
+  const config = response.ok ? (await response.json()).data : null;
+  const liffId = config?.[configKey] || config?.liff_id;
+  if (!sdk || !liffId) throw new Error('目前無法使用 LINE 登入，請聯絡工會。');
+  await sdk.init({ liffId });
+  if (!sdk.isLoggedIn()) {
+    sdk.login({ redirectUri: window.location.href });
+    return null;
+  }
+  const token = sdk.getIDToken();
+  if (!token) throw new Error('無法確認 LINE 身分，請從 LINE 重新開啟。');
+  return token;
+}
+const $ = id => document.getElementById(id);
+const form = $('staff-reg-form');
+const dialog = $('confirm-modal');
+const identityStatus = $('identity-status');
+const retryIdentity = $('retry-identity');
+const submitButton = $('btn-final-submit');
+const saveKey = 'staff-onboarding.submission-id.v1';
+
+const options = {
+  regions: ['東區', '北區', '香山區', '竹北市', '竹東鎮', '新埔鎮', '關西鎮', '湖口鄉',
+    '新豐鄉', '芎林鄉', '橫山鄉', '北埔鄉', '寶山鄉', '峨眉鄉', '尖石鄉', '五峰鄉'],
+  hours: ['4小時', '8小時'],
+  starts: ['8:00', '8:30', '9:00', '9:30'],
+  rest: ['週休一日', '週休二日', '連續服務'],
+  babies: ['單胞胎', '雙胞胎'],
+  'holidays-yes': ['國定假日', '農曆春節', '中秋', '端午'],
+  'holidays-no': ['國定假日必休'],
+  transport: ['機車', '自用小客車', '公車/客運', '步行/自行車', '家人接送'],
+};
+for (const [name, values] of Object.entries(options)) {
+  for (const value of values) {
+    const label = document.createElement('label');
+    label.className = 'pill-item';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.name = name;
+    input.value = value;
+    const caption = document.createElement('span');
+    caption.className = 'pill-text';
+    caption.textContent = value;
+    label.append(input, caption);
+    $('group-' + name).append(label);
+  }
+}
+const choices = name => [...form.querySelectorAll('input[name="' + name + '"]:checked')];
+const picked = name => choices(name).map(input => input.value);
+const value = id => $('f-' + id).value.trim();
+const halfWidth = text => text.replace(/[\uFF01-\uFF5E]/g, char =>
+  String.fromCharCode(char.charCodeAt(0) - 0xFEE0));
+const normalizedId = text => halfWidth(text).toUpperCase();
+
+function readId() {
+  for (const key of ['sessionStorage', 'localStorage']) {
+    try {
+      const saved = window[key].getItem(saveKey);
+      if (saved && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(saved)) return saved;
+    } catch (_) { /* Browser storage can be disabled. */ }
+  }
+  return null;
+}
+function writeId(id) {
+  for (const key of ['sessionStorage', 'localStorage']) {
+    try {
+      window[key].setItem(saveKey, id);
+    } catch (_) { /* The current page still keeps the ID in memory. */ }
+  }
+}
+let submissionId = readId();
+let idToken = null;
+let previewPayload = null;
+let initializing = false;
+let submitting = false;
+let receiptVisible = false;
+
+const statuses = new Set(['eligible', 'already_bound', 'pending', 'approving', 'approved', 'rejected', 'expired']);
+const receiptStatuses = new Set(['pending', 'approving', 'approved', 'rejected', 'expired']);
+async function requestApplication(action, body) {
+  const response = await fetch('/api/v1/line/staff-applications/' + action, {
+    method: 'POST', cache: 'no-store',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const payload = await response.json();
+  if (!response.ok) {
+    const error = payload?.detail?.error;
+    throw new Error(typeof error?.message === 'string' ? error.message : '目前無法確認申請，請稍後再試。');
+  }
+  const result = payload.data;
+  if (!statuses.has(result?.status) ||
+      (receiptStatuses.has(result.status) && (typeof result.application_id !== 'string' || !result.application_id))) {
+    throw new Error('無法讀取申請回執，請以原申請重新確認。');
+  }
+  return result;
+}
+
+function updateScreen(result) {
+  if (result.status === 'eligible') {
+    identityStatus.hidden = true;
+    form.hidden = false;
+    return;
+  }
+  form.hidden = true;
+  if (result.status === 'already_bound') {
+    identityStatus.hidden = false;
+    identityStatus.textContent = '此 LINE 帳號已綁定工會月嫂資料，不需重新申請。';
+    return;
+  }
+  receiptVisible = true;
+  if (dialog.open) dialog.close();
+  previewPayload = null;
+  form.reset();
+  $('screen-registration').hidden = true;
+  $('screen-receipt').hidden = false;
+  const messages = {
+    pending: ['新月嫂申請已送出', '工會審核通過後會自動完成 LINE 綁定並通知您。'],
+    approving: ['申請審核中', '工會審核通過後會自動完成 LINE 綁定並通知您。'],
+    approved: ['新月嫂申請已核准', '此 LINE 帳號已完成綁定。'],
+    rejected: ['此申請未獲核准', '如需確認原因，請聯絡工會。'],
+    expired: ['此申請已逾期', '如仍需提出申請，請聯絡工會。'],
+  };
+  const [title, message] = messages[result.status];
+  $('receipt-title').textContent = title;
+  $('receipt-app-id').textContent = '#' + result.application_id;
+  $('receipt-message').textContent = message;
+  window.scrollTo(0, 0);
+}
+
+async function initialize() {
+  if (initializing || submitting || receiptVisible) return;
+  initializing = true;
+  identityStatus.hidden = false;
+  identityStatus.textContent = '正在確認 LINE 身分…';
+  retryIdentity.hidden = true;
+  try {
+    idToken = await loadIdentity('staff_application_liff_id');
+    if (!idToken) return;
+    const body = { id_token: idToken };
+    if (submissionId) body.submission_id = submissionId;
+    updateScreen(await requestApplication('preflight', body));
+  } catch (error) {
+    identityStatus.textContent = error instanceof Error ? error.message : '無法確認 LINE 身分。';
+    retryIdentity.hidden = false;
+  } finally {
+    initializing = false;
+  }
+}
+
+function syncName() {
+  const copy = $('copy-name').checked;
+  $('f-account-name').readOnly = copy;
+  if (copy) $('f-account-name').value = $('f-name').value;
+}
+$('copy-name').addEventListener('change', syncName);
+$('f-name').addEventListener('input', syncName);
+$('f-identity-card').addEventListener('blur', event => {
+  event.target.value = normalizedId(event.target.value.trim());
+});
+$('f-bank-branch').addEventListener('input', () => {
+  const digits = value('bank-branch');
+  const box = $('bank-split-preview');
+  box.hidden = !/^\d{7}$/.test(digits);
+  box.textContent = box.hidden ? '' : '銀行 ' + digits.slice(0, 3) + '、分行 ' + digits.slice(3);
+});
+form.addEventListener('change', event => {
+  const input = event.target;
+  if (!input.checked) return;
+  if (input.name === 'holidays-yes') choices('holidays-no').forEach(item => { item.checked = false; });
+  if (input.name === 'holidays-no') choices('holidays-yes').forEach(item => { item.checked = false; });
+});
+retryIdentity.addEventListener('click', initialize);
+
+function validateForm() {
+  form.querySelectorAll('.field-error').forEach(node => { node.hidden = true; });
+  form.querySelectorAll('[aria-invalid]').forEach(node => {
+    node.removeAttribute('aria-invalid');
+    node.removeAttribute('aria-describedby');
+  });
+  $('form-alert').hidden = true;
+  let firstError = null;
+  const fail = (input, errorId, message) => {
+    const node = $(errorId);
+    node.textContent = message;
+    node.hidden = false;
+    input.setAttribute('aria-invalid', 'true');
+    input.setAttribute('aria-describedby', errorId);
+    firstError ||= input;
+  };
+  const check = (id, valid, message) => {
+    if (!valid) fail($('f-' + id), 'err-' + id, message);
+  };
+  const identity = normalizedId(value('identity-card'));
+  $('f-identity-card').value = identity;
+  check('name', !!value('name'), '請填寫姓名。');
+  check('identity-card', /^[A-Z0-9]{6,20}$/.test(identity), '請填寫 6 至 20 碼英數字。');
+  check('birthday', !!value('birthday') && $('f-birthday').validity.valid, '請填寫出生日期。');
+  check('phone', !!value('phone'), '請填寫手機號碼。');
+  check('email', !!value('email') && $('f-email').validity.valid, '請填寫有效 Email。');
+  check('city', !!value('city'), '請選擇縣市。');
+  check('address', !!value('address'), '請填寫詳細地址。');
+  const bankBranch = value('bank-branch');
+  check('bank-branch', /^\d{7}$/.test(bankBranch), '請填寫 7 碼銀行及分行代碼。');
+  check('account-no', /^\d{6,20}$/.test(value('account-no')), '請填寫 6 至 20 碼純數字。');
+  check('account-name', !!value('account-name'), '請填寫帳戶戶名。');
+  const min = value('min-days') ? Number(value('min-days')) : null;
+  const max = value('max-days') ? Number(value('max-days')) : null;
+  check('min-days', $('f-min-days').validity.valid, '最少天數須為正整數。');
+  check('max-days', $('f-max-days').validity.valid && (min === null || max === null || min <= max),
+    '最多天數須為不小於最少天數的正整數。');
+  const rest = picked('rest');
+  if (!rest.length) fail($('group-rest').querySelector('input'), 'err-rest', '請至少選一種週間排休方式。');
+  const babies = picked('babies');
+  if (!babies.length) fail($('group-babies').querySelector('input'), 'err-babies', '請至少選一種可承接胎數。');
+  const holidays = [...picked('holidays-yes'), ...picked('holidays-no')];
+  if (!holidays.length) fail($('group-holidays-yes').querySelector('input'), 'err-holidays', '請選擇可接案節日或國定假日必休。');
+  if (firstError) {
+    $('form-alert').textContent = '有欄位需要補填或修正。';
+    $('form-alert').hidden = false;
+    firstError.focus({ preventScroll: true });
+    firstError.closest('label').scrollIntoView({ block: 'center' });
+    return null;
+  }
+
+  return {
+    profile: { name: value('name'), identity_card: identity, birthday: value('birthday'),
+      phone: value('phone'), tel: value('tel'), tel_ext: value('tel-ext'), email: value('email'),
+      city: value('city'), zip_code: value('zip'), address: value('address'),
+      education: value('education'), emergency_contact_name: value('emergency-name'),
+      emergency_contact_phone: value('emergency-phone') },
+    bank: { bank_code: bankBranch.slice(0, 3), branch_code: bankBranch.slice(3),
+      account_no: value('account-no'), account_holder: value('account-name') },
+    preferences: { service_regions: picked('regions'), service_hours: picked('hours').map(x => parseInt(x, 10)),
+      preferred_start_times: picked('starts').map(x => x.padStart(5, '0')), min_days: min, max_days: max,
+      rest_schedule: rest, baby_types: babies, holiday_availability: holidays,
+      transportation: picked('transport'), notes: value('notes') },
+  };
+}
+
+function renderSummary(payload) {
+  const rows = [
+    ['申請人', payload.profile.name],
+    ['手機', payload.profile.phone],
+    ['Email', payload.profile.email],
+    ['收款銀行與分行', payload.bank.bank_code + ' ' + payload.bank.branch_code],
+    ['銀行帳號', '•••• ' + payload.bank.account_no.slice(-4)],
+    ['帳戶戶名', payload.bank.account_holder],
+    ['週間排休', payload.preferences.rest_schedule.join('、')],
+    ['可承接胎數', payload.preferences.baby_types.join('、')],
+    ['特殊節日', payload.preferences.holiday_availability.join('、')],
+  ];
+  const summary = $('confirm-summary');
+  summary.replaceChildren();
+  for (const [label, content] of rows) {
+    const row = document.createElement('div');
+    row.className = 'summary-row';
+    const left = document.createElement('span');
+    const right = document.createElement('span');
+    left.textContent = label;
+    right.textContent = content;
+    row.append(left, right);
+    summary.append(row);
+  }
+}
+form.addEventListener('submit', event => {
+  event.preventDefault();
+  if (!idToken || initializing || submitting || form.hidden || receiptVisible) return;
+  previewPayload = validateForm();
+  if (!previewPayload) return;
+  $('confirm-error').hidden = true;
+  renderSummary(previewPayload);
+  dialog.showModal();
+});
+$('btn-cancel-confirm').addEventListener('click', () => { if (!submitting) dialog.close(); });
+dialog.addEventListener('cancel', event => { if (submitting) event.preventDefault(); });
+dialog.addEventListener('close', () => {
+  previewPayload = null;
+  $('confirm-summary').replaceChildren();
+});
+submitButton.addEventListener('click', async () => {
+  if (!idToken || !previewPayload || submitting || receiptVisible) return;
+  submitting = true;
+  submitButton.disabled = true;
+  $('btn-cancel-confirm').disabled = true;
+  $('confirm-error').hidden = true;
+  try {
+    submissionId ||= crypto.randomUUID();
+    writeId(submissionId);
+    const result = await requestApplication('submit', {
+      id_token: idToken, submission_id: submissionId, ...previewPayload,
+    });
+    if (result.status === 'eligible') throw new Error('尚未取得申請回執，請以原申請重新確認。');
+    if (result.status === 'already_bound') dialog.close();
+    updateScreen(result);
+  } catch (error) {
+    $('confirm-error').textContent = error instanceof Error ? error.message : '目前無法確認申請，請用原申請重試。';
+    $('confirm-error').hidden = false;
+  } finally {
+    submitting = false;
+    submitButton.disabled = false;
+    $('btn-cancel-confirm').disabled = false;
+  }
+});
+window.addEventListener('pageshow', event => {
+  if (!event.persisted || submitting || receiptVisible) return;
+  if (dialog.open) dialog.close();
+  form.hidden = true;
+  initialize();
+});
+initialize();
+
+</script>
+</body>
+</html>

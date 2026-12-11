@@ -30,6 +30,7 @@ from api.routes import (
     admin_entry_targets,
     account_center,
     registration_applications,
+    staff_applications,
     anomaly_necessity_migration,
     anomaly_recovery,
     anomaly_registry,
@@ -277,6 +278,8 @@ app.include_router(admin_auth.router)
 app.include_router(admin_setup.router)
 app.include_router(account_center.router)
 app.include_router(registration_applications.router)
+app.include_router(staff_applications.admin_router)
+app.include_router(staff_applications.public_router)
 app.include_router(admin_audit.router)
 app.include_router(database_backup.router)
 app.include_router(capability_grants.router)

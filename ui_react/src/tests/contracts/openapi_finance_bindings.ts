@@ -1,3 +1,4 @@
+import { StaffPerformanceSchema } from '../../api/reports/staff_performance_client';
 import type { z } from 'zod';
 import { AccountsPayablePreviewSchema } from '../../api/accounts_payable/accounts_payable_query_schemas';
 import { MonthlyAccountingReportSchema, OpenAccountingRefreshSchema } from '../../api/finance_import/monthly_accounting_client';
@@ -42,6 +43,10 @@ function response(
 
 export const financeContractBindings = [
   response('get', '/api/v1/finance-reports/accounts-payable', 'AccountsPayablePreviewView', AccountsPayablePreviewSchema),
+  {
+    method: 'get', path: '/api/v1/operations-reports/staff-performance', status: '200',
+    schemaName: 'StaffPerformanceSchema', schema: StaffPerformanceSchema, envelope: 'data',
+  },
   response('get', pricing, 'PricingCatalogView', PricingCatalogSchema),
   response('post', pricing + '/policies', 'PricingReceiptView', PricingReceiptSchema),
   response('get', pricing + '/cases/{case_no}', 'CasePricingView', CasePricingSchema),

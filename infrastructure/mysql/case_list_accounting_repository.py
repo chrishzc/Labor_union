@@ -11,7 +11,9 @@ from typing import Any, Literal, Protocol, TypeVar
 from pydantic import BaseModel
 from pymysql.cursors import DictCursor
 
-from domains.client_finance.obligation_balance_projection import BalanceReconciliationNeeded, ObligationBalance, ObligationBalanceFacts
+from domains.client_finance.obligation_balance_projection import (
+    BalanceReconciliationNeeded, ObligationBalance, ObligationBalanceFacts, ReconciliationReason,
+)
 from domains.finance_import.statement_archive import CaseArrangement, CaseSubsidyPlan, ReconciledSubsidyEvidence
 from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState, build_accounting_workspace
 from infrastructure.mysql.client_payments_query_repository import ClientCoverageReconciliationRequired, query_case_payment_terms
@@ -30,6 +32,18 @@ from subsystems.finance_import.case_list_query import CaseListAccounting, CaseLi
 
 
 logger = logging.getLogger(__name__)
+
+# Only domain-owned reason tags may cross the list boundary. Validation
+# exceptions can include a raw input value (a name, bank ID, or receipt data).
+_CASE_LIST_ERROR_DETAILS = {
+    *(reason.value for reason in ReconciliationReason),
+    "subsidy_coverage_projection_stale",
+    "staff_payment_projection_missing",
+    "case_pricing_birth_source_ambiguous",
+    "case_pricing_bound_policy_missing",
+    "case_pricing_override_missing",
+    "case_pricing_rate_authority_invalid",
+}
 
 
 class _CursorConnection(Protocol):
@@ -679,13 +693,17 @@ def _query_case_list_chunk(
     errors: dict[str, list[str]] = defaultdict(list)
 
     def record_error(case_no: str, reason: str, error: Exception, *, traceback: bool = False) -> None:
-        logger.warning("case list case_no=%s reason=%s error_type=%s",
-            case_no, reason, type(error).__name__, exc_info=traceback)
+        detail = str(error)
+        known_detail = detail if detail in _CASE_LIST_ERROR_DETAILS else None
+        logger.warning("case list case_no=%s reason=%s detail=%s error_type=%s",
+            case_no, reason, known_detail, type(error).__name__, exc_info=traceback)
         errors[case_no].append(reason)
+        if known_detail is not None:
+            errors[case_no].append(known_detail)
 
-    def fallback(case_no: str, reason: str) -> CaseListSource:
+    def fallback(case_no: str) -> CaseListSource:
         return CaseListSource(CaseListAccounting(
-            None, None, False, accounting_pending_reasons=(reason,),
+            None, None, False, accounting_pending_reasons=tuple(errors[case_no]),
             historical_stages=cases[case_no].startswith("歷史訂單"),
         ), accounting_read_failed=True)
 
@@ -714,7 +732,7 @@ def _query_case_list_chunk(
             except (LookupError, ValueError) as error:
                 reason = "case_list_evidence_unavailable"
                 record_error(case_no, reason, error)
-                result[case_no] = fallback(case_no, reason)
+                result[case_no] = fallback(case_no)
         cross_case = _batch_evidence_links(cursor, evidence_rows)
 
     receipt_reader = MySqlClientSubsidyCoverageReceipts(connection)
@@ -739,12 +757,14 @@ def _query_case_list_chunk(
     split: dict[str, tuple[CaseArrangement, ReconciledSubsidyEvidence, int | None]] = {}
     historical_mismatches: set[str] = set()
     for case_no, (ledger_rows, staff_rows) in evidence_rows.items():
+        step = "case_list_client_balance_unavailable"
         try:
             obligation_rows = tuple(_ClientObligation.model_validate(row) for row in obligations[case_no])
             items = _assemble_client_items(
                 obligation_rows, tuple(_Recovery.model_validate(row) for row in recoveries[case_no]),
                 project_case_obligation_balances(case_no, _balance_facts(case_no, obligation_rows), receipts[case_no]),
             )
+            step = "case_list_staff_payables_unavailable"
             staff_total, staff_names = _assemble_staff_total(
                 _StaffTotal.model_validate(totals[case_no][0]) if totals[case_no] else _StaffTotal(
                     total_ntd=None, missing_projection=0,
@@ -752,16 +772,21 @@ def _query_case_list_chunk(
                 tuple(_Amount.model_validate(row) for row in overages[case_no]),
                 tuple(_Party.model_validate(row).staff_name for row in parties[case_no]),
             )
+            step = "case_list_subsidy_plan_unavailable"
             plan, arrangement = _value(workspace[case_no])
+            step = "case_list_payment_terms_unavailable"
             case_terms = _value(terms[case_no])
             try:
                 gross_total = _value(_value(pricing[case_no])[0])
             except (LookupError, ValueError) as error:
                 gross_total = None
                 record_error(case_no, "case_list_pricing_unavailable", error)
+            step = "case_list_subsidy_unavailable"
             subsidy_detail = _value(subsidies[case_no])
             subsidy = subsidy_detail.amount_ntd
+            step = "case_list_evidence_unavailable"
             evidence = _assemble_evidence(ledger_rows, staff_rows, case_no in government, case_no in cross_case)
+            step = "case_list_collection_unavailable"
             collection = resolve_case_collection(
                 items, case_terms, has_client_cash=case_no in cash, staff_total=staff_total,
                 subsidy=subsidy, gross_total=gross_total, evidence=evidence, arrangement=arrangement, plan=plan,
@@ -774,13 +799,11 @@ def _query_case_list_chunk(
             if plan.selected_scheme == "split":
                 split[case_no] = (arrangement, evidence, subsidy)
         except ClientCoverageReconciliationRequired as error:
-            reason = str(error)
-            record_error(case_no, reason, error)
-            result[case_no] = fallback(case_no, reason)
+            record_error(case_no, "case_list_client_balance_unavailable", error)
+            result[case_no] = fallback(case_no)
         except (LookupError, ValueError) as error:
-            reason = "case_list_accounting_unavailable"
-            record_error(case_no, reason, error)
-            result[case_no] = fallback(case_no, reason)
+            record_error(case_no, step, error)
+            result[case_no] = fallback(case_no)
 
     cancellation_cases = tuple(
         case_no for case_no, projection in projections.items()

@@ -426,6 +426,29 @@ describe('待辦看板 唯讀工作 Drawer', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: /尋找月嫂與詢問意願/ })).toHaveAttribute('aria-current', 'page'));
   });
 
+  it('keeps an explicitly opened recommendation when the suggested work changes underneath it', async () => {
+    const caseNo = 'CASE-KEEP-RECOMMENDATION';
+    const { getCoreStageTimelines } = clientMocks;
+    getCoreStageTimelines.mockResolvedValue(page([timeline(caseNo, 'intake_validation', { lifecycle: '洽談中' })]));
+    setOwnerFacts(caseNo);
+    render(<OrderWorkbenchV2Drawer caseNo={caseNo} branchType="normal" onClose={vi.fn()} />);
+    await screen.findByRole('region', { name: '正式補件入口' });
+    const refresh = screen.getByRole('button', { name: '模擬補件回讀' });
+    const showRecommendation = () => screen.getByRole('button', { name: /推薦月嫂給客戶確認/ });
+
+    getCoreStageTimelines.mockResolvedValue(page([timeline(caseNo, 'formal_recommendation', { lifecycle: '洽談中' })]));
+    fireEvent.click(refresh);
+    await waitFor(() => expect(showRecommendation()).toHaveAttribute('aria-current', 'page'));
+    fireEvent.click(showRecommendation());
+
+    getCoreStageTimelines.mockResolvedValue(page([timeline(caseNo, 'matching_pool', { lifecycle: '洽談中' })]));
+    fireEvent.click(refresh);
+    await screen.findByRole('button', { name: '回到目前待辦' });
+    expect(showRecommendation()).toHaveAttribute('aria-current', 'page');
+    fireEvent.click(screen.getByRole('button', { name: '回到目前待辦' }));
+    expect(screen.getByRole('button', { name: /尋找月嫂與詢問意願/ })).toHaveAttribute('aria-current', 'page');
+  });
+
   it('顯示未填每日時數的正式查詢阻塞，不以空白條件或進度推進掩蓋缺件', async () => {
     const caseNo = 'CASE-MISSING-HOURS';
     clientMocks.getCoreStageTimelines.mockResolvedValue(page([timeline(caseNo, 'intake_validation', {
