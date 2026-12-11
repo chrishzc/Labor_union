@@ -695,6 +695,7 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_confirmed_s
     with connection.cursor() as cursor:
         establish_confirmed_subsidy_installments(
             cursor, old_salary.identity, confirmed_subsidy_installments(18000, 12000, None, date(2026, 10, 15)),
+            replace_unpaid_client_only=True,
         )
         cursor.execute("UPDATE orders SET status='服務中',actual_start_date='2026-10-01' WHERE case_no=%s", (_CASE_NO,))
         cursor.execute(
