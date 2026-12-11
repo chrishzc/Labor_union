@@ -3721,7 +3721,11 @@ def test_historical_accounting_case_list_current_route_returns_client_gross_not_
         assert original['case_total_ntd'] == 56800
         payee, = (item for item in original['staff_items'] if item['direction'] == 'payable')
         assert (payee['party'], payee['expected_ntd']) == ('Synthetic Formal Payee', 54000)
-        assert page['items'][0]['order']['staff_display_label'] == payee['party']
+        # The case list names all related caregivers, even when the newer
+        # scheduled caregiver does not yet have a formal payroll obligation.
+        assert set(page['items'][0]['order']['staff_display_label'].split('、')) == {
+            'Synthetic Formal Payee', 'Synthetic Effective Schedule Staff',
+        }
 
 
 def test_historical_accounting_subsidy_coverage_receipts_keep_exact_lineage_and_outer_rollback(database):
