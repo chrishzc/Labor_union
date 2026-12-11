@@ -119,9 +119,10 @@ class MySqlStaffPerformanceQueryRepository:
                 JOIN scheduling_generations g ON g.case_no=o.case_no AND g.effective_marker=1
                 JOIN case_staff_assignments a ON a.generation_id=g.id AND a.case_no=o.case_no
                 WHERE a.status NOT IN ('cancelled','replaced')
-                AND a.assignment_sequence=(SELECT MIN(first.assignment_sequence)
-                    FROM case_staff_assignments first WHERE first.generation_id=g.id
-                    AND first.status NOT IN ('cancelled','replaced'))
+                AND a.id=(SELECT first.id FROM case_staff_assignments first
+                    WHERE first.generation_id=g.id AND first.case_no=o.case_no
+                    AND first.status NOT IN ('cancelled','replaced')
+                    ORDER BY first.assignment_sequence,first.id LIMIT 1)
                 AND ((o.actual_start_date BETWEEN %s AND %s)""" + service_filter + """ )
                 AND EXISTS (SELECT 1 FROM staff_schedule d WHERE d.generation_id=g.id
                     AND d.effective_marker=1 AND d.is_work_day=1 AND d.work_date<=%s)
@@ -220,6 +221,9 @@ class MySqlStaffPerformanceQueryRepository:
                     "case_pricing_bound_policy_missing",
                     "case_pricing_override_missing",
                     "case_pricing_rate_authority_invalid",
+                    "order_terms_start_date_required",
+                    "order_terms_service_days_required",
+                    "assignment_service_days_required",
                     "case_pricing_identity_not_confirmed",
                     # Legal legacy bindings can lack a later identity or have
                     # multiple imported birth-count sources. Do not guess the rate.
@@ -232,6 +236,6 @@ class MySqlStaffPerformanceQueryRepository:
                     "historical_order_completion_date_missing",
                 }:
                     raise
-                _logger.warning("Staff performance case total unavailable: case_no=%s code=%s", case_no, code)
+                _logger.warning("Staff performance case total unavailable: case_no=%s reason=%s", case_no, code)
                 result[case_no] = None
         return result

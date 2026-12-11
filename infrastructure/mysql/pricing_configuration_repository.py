@@ -198,6 +198,10 @@ def _legacy_pricing_from_rate(identity: str, rule: IdentityRule, cap: Decimal, r
     return CasePricingTerms(identity, rule, cap, rates, rates)
 
 
+def _case_pricing_source(order: Mapping[str, Any]) -> str:
+    return "manual" if order.get("pricing_override_event_id") else "policy" if order.get("pricing_policy_id") else "legacy"
+
+
 def _is_twins(cursor, case_no, lock):
     cursor.execute("SELECT b.survey_details,s.effective_values_json FROM beclass_records b "
         "LEFT JOIN beclass_record_correction_states s ON s.beclass_record_id=b.id "
@@ -1548,98 +1552,58 @@ class MySqlPricingConfigurationRepository:
 
     def reporting_case_total_amount(self, case_no: str) -> int | None:
         """Read customer pricing without the repricing writer's payroll prerequisites."""
-        from infrastructure.mysql.order_terms_read_model import select_order
+        from subsystems.client_finance.pricing_configuration import case_total_amount
 
-        with self.connection.cursor() as cursor:
-            order = select_order(cursor, case_no, lock=False)
-            if str(order["status"]) not in {
-                "歷史訂單－服務中", "歷史訂單－服務完成", "歷史訂單－帳務完成",
-            }:
-                return self._reporting_scheduled_customer_total(cursor, order)
-            cursor.execute("SELECT current_event_id FROM historical_service_day_projections WHERE case_no=%s", (case_no,))
-            projection = cursor.fetchone()
-            if projection is None:
-                if order["status"] == OrderLifecycleStatus.HISTORICAL_IN_SERVICE:
-                    return self._reporting_scheduled_customer_total(cursor, order)
-                return self._reporting_adopted_customer_total(cursor, order)
+        return case_total_amount(self.case(case_no, include_payroll=False))
+
+    @staticmethod
+    def _reporting_historical_customer_facts(
+        cursor: DictCursor, order: Mapping[str, Any],
+    ) -> CasePricingFacts | None:
+        case_no = str(order["case_no"])
+        cursor.execute("SELECT current_event_id FROM historical_service_day_projections WHERE case_no=%s", (case_no,))
+        projection = cursor.fetchone()
+        if projection is None and order["status"] == OrderLifecycleStatus.HISTORICAL_IN_SERVICE:
+            return None
+        if (order["service_hours_per_day"] is None or order["floor_fee"] is None
+                or order["service_days"] is None or int(order["service_days"]) <= 0):
+            raise ValueError("case_pricing_service_facts_required")
+        contracted_days = int(order["service_days"])
+        if projection is None:
+            # Only a single adopted assignment authorizes using contracted
+            # volume in the absence of a service-day attribution.
+            cursor.execute(
+                "SELECT COUNT(DISTINCT a.id) AS assignment_count FROM case_staff_assignments a "
+                "JOIN historical_order_pairing_evidence e ON e.assignment_id=a.id AND e.staff_id=a.staff_id "
+                "WHERE a.case_no=%s AND a.generation_id IS NULL AND a.status IN ('planned','active','completed') "
+                "AND e.receipt_id=(SELECT MAX(r.id) FROM historical_order_adoption_receipts r "
+                "WHERE r.case_no=a.case_no AND r.outcome='adopted')",
+                (case_no,),
+            )
+            count = cursor.fetchone()
+            if count is None or int(count["assignment_count"]) != 1:
+                raise ValueError("historical_pricing_unique_assignment_required")
+            days = contracted_days
+        else:
             cursor.execute(
                 "SELECT i.actual_service_days FROM historical_service_day_projections p "
                 "JOIN historical_service_day_items i ON i.event_id=p.current_event_id "
                 "WHERE p.case_no=%s", (case_no,),
             )
             items = tuple(cursor.fetchall())
-            if not items:
+            if not items or any(int(item["actual_service_days"]) <= 0 for item in items):
                 raise ValueError("case_pricing_service_facts_required")
             days = sum(int(item["actual_service_days"]) for item in items)
-            if days <= 0 or any(int(item["actual_service_days"]) <= 0 for item in items):
-                raise ValueError("case_pricing_service_facts_required")
-            terms = load_case_pricing(cursor, order, lock=False)
-            if terms is None:
-                cursor.execute(
-                    "SELECT client_hourly_rate_ntd FROM client_payment_terms WHERE case_no=%s",
-                    (case_no,),
-                )
-                payment_terms = cursor.fetchone()
-                if payment_terms is None or payment_terms["client_hourly_rate_ntd"] is None:
-                    raise ValueError("historical_client_payment_terms_missing")
-                rate = int(payment_terms["client_hourly_rate_ntd"])
-                if rate <= 0:
-                    raise ValueError("historical_client_payment_terms_missing")
-                rule, cap = _legacy_rule_and_cap(str(order["client_identity_status"]))
-                rates = HourlyRates(rate, rate)
-                terms = CasePricingTerms(str(order["client_identity_status"]), rule, cap, rates, rates)
-            if (order["service_hours_per_day"] is None or order["floor_fee"] is None
-                    or order["service_days"] is None or int(order["service_days"]) <= 0):
-                raise ValueError("case_pricing_service_facts_required")
-            hours = Decimal(str(order["service_hours_per_day"])) * days
-            floor = prorate_historical_floor_fee(MoneyNTD(int(order["floor_fee"])), int(order["service_days"]), days)
-            return terms.calculate_total_for_volume(HistoricalAggregateVolume(hours), floor.amount)
-
-    @staticmethod
-    def _reporting_adopted_customer_total(cursor: DictCursor, order: Mapping[str, Any]) -> int | None:
-        # With no projected attribution, a single adopted assignment is the
-        # evidence for interpreting the contractual volume as delivered.
-        cursor.execute(
-            "SELECT COUNT(DISTINCT a.id) AS assignment_count FROM case_staff_assignments a "
-            "JOIN historical_order_pairing_evidence e ON e.assignment_id=a.id AND e.staff_id=a.staff_id "
-            "WHERE a.case_no=%s AND a.generation_id IS NULL AND a.status IN ('planned','active','completed') "
-            "AND e.receipt_id=(SELECT MAX(r.id) FROM historical_order_adoption_receipts r "
-            "WHERE r.case_no=a.case_no AND r.outcome='adopted')",
-            (order["case_no"],),
-        )
-        count = cursor.fetchone()
-        if count is None or int(count["assignment_count"]) != 1:
-            raise ValueError("historical_pricing_unique_assignment_required")
         terms = load_case_pricing(cursor, order)
         if terms is None:
-            terms = load_legacy_case_pricing(cursor, str(order["case_no"]), str(order["client_identity_status"]))
-            if terms is None:
+            terms = load_legacy_case_pricing(cursor, case_no, str(order["client_identity_status"]))
+            if terms is None or terms.client.covered <= 0:
                 raise ValueError("historical_client_payment_terms_missing")
-        return _historical_pricing_total(order, terms, volume=None, adopted=True)
-
-    @staticmethod
-    def _reporting_scheduled_customer_total(cursor: DictCursor, order: Mapping[str, Any]) -> int | None:
-        from infrastructure.mysql.holiday_repricing import load_frozen_holiday_amounts, load_frozen_holiday_case_total
-        from infrastructure.mysql.order_terms_read_model import load_calculable_client_finance_facts
-
-        finance, _ = load_calculable_client_finance_facts(cursor, order, lock=False)
-        if finance is None:
-            raise ValueError("case_pricing_service_facts_required")
-        terms = load_case_pricing(cursor, order, lock=False)
-        if terms is None:
-            identity = str(order["client_identity_status"])
-            rule, cap = _legacy_rule_and_cap(identity)
-            terms = _legacy_pricing_from_rate(identity, rule, cap, finance.payment_terms.client_hourly_rate.amount)
-        case_no = str(order["case_no"])
-        if load_frozen_holiday_amounts(cursor, case_no, lock=False) is not None:
-            shortening = find_service_shortening_pricing_basis(cursor, order, lock=False)
-            frozen = load_frozen_holiday_case_total(cursor, case_no, shortening=shortening)
-            if frozen is not None:
-                return frozen
-        if not finance.charge_days:
-            return finance.floor_fee.amount
-        return _current_pricing_total(
-            order, terms, None, tuple(sorted(finance.charge_days, key=lambda day: day.service_date)), False,
+        hours = Decimal(str(order["service_hours_per_day"])) * days
+        floor = prorate_historical_floor_fee(MoneyNTD(int(order["floor_fee"])), contracted_days, days)
+        return CasePricingFacts(
+            case_no, int(order.get("pricing_revision", 0)), (), terms, _case_pricing_source(order),
+            (), floor.amount, historical_service_hours=hours, historical=True,
         )
 
     def case_for_query(self, case_no: str) -> CasePricingFacts | CasePricingKnownTerms:
@@ -1648,7 +1612,12 @@ class MySqlPricingConfigurationRepository:
         try:
             return self.case(case_no)
         except ValueError as error:
-            if str(error) != 'client_finance_bootstrap_required':
+            if str(error) not in {
+                "client_finance_bootstrap_required",
+                "payroll_rate_policy_not_found",
+                "payroll_bootstrap_required",
+                "payroll_case_policy_bootstrap_required",
+            }:
                 raise
             with self.connection.cursor() as cursor:
                 order = select_order(cursor, case_no, lock=False)
@@ -1666,43 +1635,71 @@ class MySqlPricingConfigurationRepository:
                 accounting_pending=(str(error),),
             )
 
-    def case(self, case_no, *, lock=False):
+    def case(self, case_no, *, lock=False, include_payroll=True):
+        if lock and not include_payroll:
+            raise ValueError("customer_only_pricing_read_cannot_lock")
         from infrastructure.mysql.order_terms_read_model import load_calculable_client_finance_facts, select_order
         with self.connection.cursor() as cursor:
             order = select_order(cursor, case_no, lock=lock)
-            historical = load_historical_pricing_facts(self.connection, case_no, lock=lock, order=order,
-                readback=True)
-            if historical is not None:
-                return historical
-            from infrastructure.mysql.order_terms_read_model import load_locked_facts, load_preview_facts, preflight_staff_ids
-            staff_ids = preflight_staff_ids(cursor, case_no)
-            payroll_source = (load_locked_facts(cursor, case_no, staff_ids) if lock else load_preview_facts(cursor, case_no)) if staff_ids else None
+            if include_payroll:
+                historical = load_historical_pricing_facts(self.connection, case_no, lock=lock, order=order,
+                    readback=True)
+                if historical is not None:
+                    return historical
+                from infrastructure.mysql.order_terms_read_model import load_locked_facts, load_preview_facts, preflight_staff_ids
+                staff_ids = preflight_staff_ids(cursor, case_no)
+                if staff_ids:
+                    if lock:
+                        load_locked_facts(cursor, case_no, staff_ids)
+                    else:
+                        load_preview_facts(cursor, case_no)
+            elif order["status"] in {
+                OrderLifecycleStatus.HISTORICAL_IN_SERVICE,
+                OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+                OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
+            }:
+                historical = self._reporting_historical_customer_facts(cursor, order)
+                if historical is not None:
+                    return historical
             finance, _ = load_calculable_client_finance_facts(cursor, order, lock=lock)
             if finance is None:
                 raise ValueError("case_pricing_service_facts_required")
             terms = load_case_pricing(cursor, order, lock=lock)
             legacy_amount = None
             if terms is None:
-                terms = self._legacy_terms(cursor, order, finance)
-                from domains.client_finance.obligation_planning import build_client_finance_terms_candidate
-                legacy_amount = sum(stage.amount.amount for stage in build_client_finance_terms_candidate(finance, 'pricing-read').stage_plans)
-            cursor.execute("SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s" + (" FOR UPDATE" if lock else ""), (case_no,))
-            payroll = cursor.fetchone()
-            cursor.execute("SELECT aggregate_version FROM scheduling_aggregates WHERE case_no=%s" + (" FOR UPDATE" if lock else ""), (case_no,))
-            scheduling = cursor.fetchone()
+                if include_payroll:
+                    terms = self._legacy_terms(cursor, order, finance)
+                    from domains.client_finance.obligation_planning import build_client_finance_terms_candidate
+                    legacy_amount = sum(stage.amount.amount for stage in
+                        build_client_finance_terms_candidate(finance, 'pricing-read').stage_plans)
+                else:
+                    identity = str(order["client_identity_status"])
+                    rule, cap = _legacy_rule_and_cap(identity)
+                    terms = _legacy_pricing_from_rate(identity, rule, cap, finance.payment_terms.client_hourly_rate.amount)
+            payroll = scheduling = None
+            if include_payroll:
+                cursor.execute("SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s" + (" FOR UPDATE" if lock else ""), (case_no,))
+                payroll = cursor.fetchone()
+                cursor.execute("SELECT aggregate_version FROM scheduling_aggregates WHERE case_no=%s" + (" FOR UPDATE" if lock else ""), (case_no,))
+                scheduling = cursor.fetchone()
             from infrastructure.mysql.holiday_repricing import load_frozen_holiday_amounts, load_frozen_holiday_case_total
             frozen = load_frozen_holiday_amounts(cursor, case_no, lock=lock)
             shortening = find_service_shortening_pricing_basis(cursor, order, lock=lock) if frozen is not None else None
             frozen_total = load_frozen_holiday_case_total(cursor, case_no, shortening=shortening) if frozen is not None else None
+            days = tuple(PricingServiceDay(day.service_date, Decimal(str(finance.service_hours_per_day)), day.is_double_pay,
+                day.holiday_hours, day.holiday_hour_segments) for day in finance.charge_days)
+            if not include_payroll:
+                return CasePricingFacts(
+                    case_no, int(order.get("pricing_revision", 0)), (), terms, _case_pricing_source(order), days,
+                    finance.floor_fee.amount, frozen_amounts=frozen, frozen_case_total=frozen_total,
+                )
             from infrastructure.mysql.payroll_rebuild_repository import _load_obligations
             staff_obligations = _load_obligations(cursor, case_no, lock)
             formal_staff = sum(int(row["effective_contractual_amount_ntd"]) for row in staff_obligations) if staff_obligations else None
         return CasePricingFacts(case_no, int(order.get("pricing_revision", 0)),
             (int(order["lifecycle_version"]), finance.account_version, int(payroll["aggregate_version"]) if payroll else -1,
                 int(scheduling["aggregate_version"]) if scheduling else -1), terms,
-            "manual" if order.get("pricing_override_event_id") else "policy" if order.get("pricing_policy_id") else "legacy",
-            tuple(PricingServiceDay(day.service_date, Decimal(str(finance.service_hours_per_day)), day.is_double_pay,
-                day.holiday_hours, day.holiday_hour_segments) for day in finance.charge_days),
+            _case_pricing_source(order), days,
             finance.floor_fee.amount,
             0,
             legacy_amount, frozen_amounts=frozen, frozen_case_total=frozen_total, formal_staff_amount=formal_staff,

@@ -10,7 +10,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from api.dependencies.admin_auth import require_admin
@@ -20,7 +20,7 @@ from api.dependencies.accounts_payable_export import (
     CashRequirementsApplication,
     get_cash_requirements_application,
 )
-from api.error_contracts import internal_query_error, typed_http_error
+from api.error_contracts import internal_query_error, query_correlation_id, typed_http_error
 from api.schemas.base import BaseResponse
 from api.dependencies.client_subsidy_return_query import get_subsidy_return_query_repository
 from api.schemas.client_subsidy_return_query import ClientSubsidyReturnPageView
@@ -49,6 +49,7 @@ XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.s
 
 @router.get("/accounts-payable/cash-requirements", response_model=BaseResponse[CashRequirementsPageView])
 def query_accounts_payable_cash_requirements(
+    request: Request,
     page_size: int = Query(100, ge=1, le=200),
     after_case_no: str | None = Query(None, min_length=1, max_length=50),
     principal: AdminPrincipal = Depends(require_admin),
@@ -67,11 +68,12 @@ def query_accounts_payable_cash_requirements(
             "預估資金需求查詢條件或來源資料無效。", "cash-requirements-query") from exc
     except Exception as exc:
         raise internal_query_error("cash_requirements_query_failed",
-            "預估資金需求暫時無法取得。", "cash-requirements-query") from exc
+            "預估資金需求暫時無法取得。", query_correlation_id(request)) from exc
 
 
 @router.get('/client-subsidy-returns', response_model=BaseResponse[ClientSubsidyReturnPageView])
 def query_client_subsidy_returns(
+    request: Request,
     page_size: int = Query(100, ge=1, le=200),
     after_case_no: str | None = Query(None, min_length=1, max_length=50),
     case_no: str | None = Query(None, min_length=1, max_length=50),
@@ -95,7 +97,7 @@ def query_client_subsidy_returns(
                                '補助退款查詢條件或案件資料無效。', 'client-subsidy-return-query') from exc
     except Exception as exc:
         raise internal_query_error('client_subsidy_return_query_failed',
-                                   '補助退款查詢暫時無法取得。', 'client-subsidy-return-query') from exc
+                                   '補助退款查詢暫時無法取得。', query_correlation_id(request)) from exc
 
 
 class XlsxStreamingResponse(StreamingResponse):
@@ -114,6 +116,7 @@ def _xlsx_response(workbook_bytes: bytes, filename: str) -> XlsxStreamingRespons
     response_model=BaseResponse[AccountsPayablePreviewView],
 )
 def preview_accounts_payable(
+    request: Request,
     target_month: str = Query(..., pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
     view: str = Query("summary", pattern=r"^(summary|export)$"),
     principal: AdminPrincipal = Depends(require_admin),
@@ -143,7 +146,7 @@ def preview_accounts_payable(
         raise internal_query_error(
             "accounts_payable_query_internal_error",
             "應付帳款查詢失敗。",
-            "accounts-payable-query",
+            query_correlation_id(request),
         ) from exc
 
 
@@ -152,6 +155,7 @@ def preview_accounts_payable(
     response_model=BaseResponse[list[HistoricalStaffPayableAuditItemView]],
 )
 def query_historical_staff_payables(
+    request: Request,
     keyword: str = Query(..., min_length=1, max_length=50),
     target_month: str = Query(..., pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
     principal: AdminPrincipal = Depends(require_admin),
@@ -187,6 +191,7 @@ def query_historical_staff_payables(
     response_model=BaseResponse[CaseStaffPayableAuditView],
 )
 def query_case_staff_payables(
+    request: Request,
     case_no: str,
     target_month: str = Query(..., pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
     principal: AdminPrincipal = Depends(require_admin),
@@ -233,7 +238,7 @@ def query_case_staff_payables(
         raise internal_query_error(
             "case_staff_payables_query_internal_error",
             "本案月嫂應付款查核失敗。",
-            "case-staff-payables-query",
+            query_correlation_id(request),
         ) from exc
 
 
@@ -252,6 +257,7 @@ def preview_accounts_payable_summary(
 
 @router.get("/accounts-payable/export", response_class=XlsxStreamingResponse)
 def export_accounts_payable(
+    request: Request,
     target_month: str = Query(..., pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
     principal: AdminPrincipal = Depends(require_admin),
     application: AccountsPayableExportApplication = Depends(
@@ -283,7 +289,7 @@ def export_accounts_payable(
         raise internal_query_error(
             "accounts_payable_export_internal_error",
             "應付帳款匯出失敗。",
-            "accounts-payable-export",
+            query_correlation_id(request),
         ) from exc
     return _xlsx_response(receipt.workbook_bytes, receipt.filename)
 
@@ -293,6 +299,7 @@ def export_accounts_payable(
     response_model=BaseResponse[AccountsPayableArchiveView],
 )
 def query_accounts_payable_archive(
+    request: Request,
     year: int = Query(..., ge=2000, le=9999),
     principal: AdminPrincipal = Depends(require_admin),
     application: AccountsPayableExportApplication = Depends(
@@ -310,7 +317,7 @@ def query_accounts_payable_archive(
         raise internal_query_error(
             "accounts_payable_archive_query_internal_error",
             "應付帳款封存檔查詢失敗。",
-            "accounts-payable-archive-query",
+            query_correlation_id(request),
         ) from exc
 
 
@@ -421,6 +428,7 @@ def _subsidy_report_view(report, application_year, quarter):
     response_model=BaseResponse[GovernmentSubsidyReportPreviewView],
 )
 def preview_quarterly_reconciliation(
+    request: Request,
     application_year: int = Query(..., ge=1912),
     quarter: int = Query(..., ge=1, le=4),
     principal: AdminPrincipal = Depends(require_admin),
@@ -439,7 +447,7 @@ def preview_quarterly_reconciliation(
             raise internal_query_error(
                 "quarterly_subsidy_report_source_invalid",
                 "季度補助核銷來源資料不完整。",
-                "quarterly-subsidy-report",
+                query_correlation_id(request),
             ) from exc
         raise typed_http_error(
             400,
@@ -452,7 +460,7 @@ def preview_quarterly_reconciliation(
         raise internal_query_error(
             "quarterly_subsidy_report_internal_error",
             "季度補助核銷查詢失敗。",
-            "quarterly-subsidy-report",
+            query_correlation_id(request),
         ) from exc
     return BaseResponse(
         data=_subsidy_report_view(report, application_year, quarter),
@@ -462,6 +470,7 @@ def preview_quarterly_reconciliation(
 
 @router.get("/subsidy-reconciliation/quarterly/export", response_class=XlsxStreamingResponse)
 def export_quarterly_reconciliation(
+    request: Request,
     application_year: int = Query(..., ge=1912),
     quarter: int = Query(..., ge=1, le=4),
     principal: AdminPrincipal = Depends(require_admin),
@@ -480,7 +489,7 @@ def export_quarterly_reconciliation(
             raise internal_query_error(
                 "quarterly_subsidy_export_source_invalid",
                 "季度補助核銷來源資料不完整。",
-                "quarterly-subsidy-export",
+                query_correlation_id(request),
             ) from exc
         raise typed_http_error(
             400,
@@ -493,7 +502,7 @@ def export_quarterly_reconciliation(
         raise internal_query_error(
             "quarterly_subsidy_export_internal_error",
             "季度補助核銷匯出失敗。",
-            "quarterly-subsidy-export",
+            query_correlation_id(request),
         ) from exc
     return _xlsx_response(report["xlsx_bytes"], f"subsidy-reconciliation-{application_year}-Q{quarter}.xlsx")
 
@@ -503,6 +512,7 @@ def export_quarterly_reconciliation(
     response_model=BaseResponse[GovernmentSubsidyReportPreviewView],
 )
 def preview_annual_reconciliation(
+    request: Request,
     application_year: int = Query(..., ge=1912),
     principal: AdminPrincipal = Depends(require_admin),
 ):
@@ -517,7 +527,7 @@ def preview_annual_reconciliation(
             raise internal_query_error(
                 "annual_subsidy_report_source_invalid",
                 "年度補助核銷來源資料不完整。",
-                "annual-subsidy-report",
+                query_correlation_id(request),
             ) from exc
         raise typed_http_error(
             400,
@@ -530,7 +540,7 @@ def preview_annual_reconciliation(
         raise internal_query_error(
             "annual_subsidy_report_internal_error",
             "年度補助核銷查詢失敗。",
-            "annual-subsidy-report",
+            query_correlation_id(request),
         ) from exc
     return BaseResponse(
         data=_subsidy_report_view(report, application_year, None),
@@ -540,6 +550,7 @@ def preview_annual_reconciliation(
 
 @router.get("/subsidy-reconciliation/annual/export", response_class=XlsxStreamingResponse)
 def export_annual_reconciliation(
+    request: Request,
     application_year: int = Query(..., ge=1912),
     principal: AdminPrincipal = Depends(require_admin),
 ):
@@ -554,7 +565,7 @@ def export_annual_reconciliation(
             raise internal_query_error(
                 "annual_subsidy_export_source_invalid",
                 "年度補助核銷來源資料不完整。",
-                "annual-subsidy-export",
+                query_correlation_id(request),
             ) from exc
         raise typed_http_error(
             400,
@@ -567,13 +578,14 @@ def export_annual_reconciliation(
         raise internal_query_error(
             "annual_subsidy_export_internal_error",
             "年度補助核銷匯出失敗。",
-            "annual-subsidy-export",
+            query_correlation_id(request),
         ) from exc
     return _xlsx_response(report["xlsx_bytes"], f"subsidy-reconciliation-{application_year}.xlsx")
 
 
 @router.get("/subsidy-reconciliation/combined/export", response_class=XlsxStreamingResponse)
 def export_combined_reconciliation(
+    request: Request,
     application_year: int = Query(..., ge=1912),
     quarter: int = Query(..., ge=1, le=4),
     principal: AdminPrincipal = Depends(require_admin),
@@ -592,7 +604,7 @@ def export_combined_reconciliation(
             raise internal_query_error(
                 "combined_subsidy_export_source_invalid",
                 "核銷清冊來源資料不完整。",
-                "combined-subsidy-export",
+                query_correlation_id(request),
             ) from exc
         raise typed_http_error(
             400,
@@ -605,7 +617,7 @@ def export_combined_reconciliation(
         raise internal_query_error(
             "combined_subsidy_export_internal_error",
             "核銷清冊匯出失敗。",
-            "combined-subsidy-export",
+            query_correlation_id(request),
         ) from exc
     filename = f"reconciliation-and-register-{application_year}-Q{quarter}.xlsx"
     return _xlsx_response(report["xlsx_bytes"], filename)

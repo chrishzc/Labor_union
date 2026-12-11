@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Header, Path, Query, Request, Response
 from fastapi.routing import APIRoute
 from fastapi.exceptions import RequestValidationError
 from pymysql.err import OperationalError, ProgrammingError
@@ -24,7 +24,7 @@ from api.dependencies.client_registry import (
     get_client_registry_query_application,
 )
 from api.dependencies.order_terms import get_order_terms_application
-from api.error_contracts import internal_query_error, typed_http_error
+from api.error_contracts import internal_query_error, query_correlation_id, typed_http_error
 from api.schemas.accounting_pricing import HistoricalRepricingPlanView
 from api.schemas.base import BaseResponse
 from api.routes.registry_deletion import case_router as _case_deletion_router
@@ -120,6 +120,7 @@ assert set(_FIELD_OPTIONS["client_beclass"]["multi_birth_count"]) == VALID_MULTI
 
 @router.get("", response_model=BaseResponse[ClientRegistryPageView])
 def list_client_registry(
+    request: Request,
     query: str | None = Query(default=None, max_length=100),
     multi_birth_count: Literal["單胞胎", "雙胞胎"] | None = Query(default=None),
     order_status: str | None = Query(default=None, min_length=1, max_length=50),
@@ -157,12 +158,13 @@ def list_client_registry(
         raise internal_query_error(
             "client_registry_query_internal_error",
             "客戶名冊查詢失敗。",
-            uuid4().hex,
+            query_correlation_id(request),
         ) from error
 
 
 @router.get("/filter-options", response_model=BaseResponse[ClientRegistryFilterOptionsView])
 def client_registry_filter_options(
+    request: Request,
     field: RegistryFilterField,
     search: Annotated[str | None, Query(max_length=100)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 100,
@@ -171,7 +173,7 @@ def client_registry_filter_options(
     application: ClientRegistryQueryApplication = Depends(get_client_registry_query_application),
 ):
     del principal
-    correlation = uuid4().hex
+    correlation = query_correlation_id(request)
     try:
         result = application.filter_options(field=field, search=search, limit=limit, offset=offset)
         return BaseResponse(data=ClientRegistryFilterOptionsView.model_validate(result, from_attributes=True), message="成功取得篩選選項")
@@ -183,6 +185,7 @@ def client_registry_filter_options(
 
 def _export_registry_xlsx(
     *,
+    correlation: str,
     application: ClientRegistryOrderAccountingExportApplication | ClientRegistryCaseInspectionExportApplication,
     query: str | None,
     multi_birth_count: Literal["單胞胎", "雙胞胎"] | None,
@@ -195,7 +198,6 @@ def _export_registry_xlsx(
     error_code: str,
     error_message: str,
 ) -> Response:
-    correlation = uuid4().hex
     try:
         selection = _normalize_export_query(OrderAccountingExportQuery(
             query=query,
@@ -225,6 +227,7 @@ def _export_registry_xlsx(
     responses={200: {"content": {XLSX_MEDIA_TYPE: {}}}},
 )
 def export_client_registry_order_accounting(
+    request: Request,
     query: str | None = Query(default=None, max_length=100),
     multi_birth_count: Literal["單胞胎", "雙胞胎"] | None = Query(default=None),
     order_status: str | None = Query(default=None, min_length=1, max_length=50),
@@ -239,6 +242,7 @@ def export_client_registry_order_accounting(
 ):
     del principal
     return _export_registry_xlsx(
+        correlation=query_correlation_id(request),
         application=application,
         query=query,
         multi_birth_count=multi_birth_count,
@@ -259,6 +263,7 @@ def export_client_registry_order_accounting(
     responses={200: {"content": {XLSX_MEDIA_TYPE: {}}}},
 )
 def export_client_registry_case_inspection(
+    request: Request,
     query: str | None = Query(default=None, max_length=100),
     multi_birth_count: Literal["單胞胎", "雙胞胎"] | None = Query(default=None),
     order_status: str | None = Query(default=None, min_length=1, max_length=50),
@@ -271,6 +276,7 @@ def export_client_registry_case_inspection(
 ):
     del principal
     return _export_registry_xlsx(
+        correlation=query_correlation_id(request),
         application=application,
         query=query,
         multi_birth_count=multi_birth_count,
@@ -293,12 +299,13 @@ def export_client_registry_case_inspection(
     response_model=BaseResponse[tuple[ClientRegistryChangeHistoryItemView, ...]],
 )
 def get_client_registry_change_history(
+    request: Request,
     case_no: str = Path(..., min_length=1, max_length=50),
     principal: AdminPrincipal = Depends(require_registry_reader),
     application: ClientRegistryQueryApplication = Depends(get_client_registry_query_application),
 ):
     del principal
-    correlation = uuid4().hex
+    correlation = query_correlation_id(request)
     try:
         history = application.history(case_no)
         return BaseResponse(
@@ -320,6 +327,7 @@ def get_client_registry_change_history(
 
 @router.get("/{case_no}", response_model=BaseResponse[ClientRegistryDetailView])
 def get_client_registry(
+    request: Request,
     response: Response,
     case_no: str = Path(..., min_length=1, max_length=50),
     include_refund_account: bool = False,
@@ -328,7 +336,7 @@ def get_client_registry(
     order_terms=Depends(get_order_terms_application),
 ):
     full_account = include_refund_account and has_required_capability(principal, "data_browser.write")
-    correlation = uuid4().hex
+    correlation = query_correlation_id(request)
     try:
         detail = application.query(case_no, include_refund_account=True) if full_account else application.query(case_no)
         if full_account or detail.beclass.values and detail.beclass.values.get("id_number"):
