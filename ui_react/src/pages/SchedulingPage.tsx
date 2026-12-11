@@ -1530,7 +1530,7 @@ const SchedulingWorkbench: React.FC = () => {
   const [caseEligibilityRows, setCaseEligibilityRows] = useState<Record<number, CaseEligibilityRowState>>({});
   const [caseOptionsRetryGeneration, setCaseOptionsRetryGeneration] = useState(0);
   const [candidatePoolAdding, setCandidatePoolAdding] = useState<boolean>(false);
-  const [candidatePoolSuccess, setCandidatePoolSuccess] = useState<string | null>(null);
+  const [candidatePoolSuccess, setCandidatePoolSuccess] = useState<{ caseNo: string; message: string } | null>(null);
   const [candidatePoolError, setCandidatePoolError] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
@@ -2121,7 +2121,7 @@ const SchedulingWorkbench: React.FC = () => {
       ]);
       views.invalidateWorkbench();
       const staffObj = staffList.find((s) => s.id === selectedStaffId);
-      setCandidatePoolSuccess(`🎉 已成功將 ${staffDisplayLabel(staffObj?.unionNo, staffObj?.displayName ?? '姓名未設定')} 加入案件 #${caseNo} 的候選人聯繫名冊！`);
+      setCandidatePoolSuccess({ caseNo, message: `🎉 已成功將 ${staffDisplayLabel(staffObj?.unionNo, staffObj?.displayName ?? '姓名未設定')} 加入案件 #${caseNo} 的候選人聯繫名冊！` });
     } catch (caught) {
       setCandidatePoolError(
         caught instanceof ApiHttpError
@@ -2877,16 +2877,13 @@ const SchedulingWorkbench: React.FC = () => {
 
             {candidatePoolSuccess && (
               <div className="leave-substitution-notice success" style={{ flexBasis: '100%', marginTop: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-                <span>{candidatePoolSuccess}</span>
+                <span>{candidatePoolSuccess.message}</span>
                 <button
                   type="button"
                   className="scheduling-action"
                   onClick={() => {
                     setCollisionDrawerOpen(false);
-                    const targetCase = eligibilityCaseNo.trim() || selectedCaseNo.trim();
-                    window.location.hash = targetCase
-                      ? `#order-workbench-v2?case_no=${encodeURIComponent(targetCase)}`
-                      : '#order-workbench-v2';
+                    window.location.hash = `#order-workbench-v2?case=${encodeURIComponent(candidatePoolSuccess.caseNo)}&work=matching`;
                   }}
                   style={{ padding: '5px 12px', fontSize: '0.82rem', border: 'none', borderRadius: '6px', cursor: 'pointer', fontWeight: 700 }}
                 >
