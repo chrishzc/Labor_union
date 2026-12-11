@@ -403,6 +403,7 @@ DEFAULT_RELEASE_MANIFESTS = (
     "labor_union_2026_12_02_client_district_v1.json",
     "labor_union_2026_12_08_optional_reason_checks_v1.json",
     "labor_union_2026_12_10_assignment_plan_receipt_versions_v1.json",
+    "labor_union_2026_12_11_leave_substitution_receipt_versions_v1.json",
 )
 _STAFF_WEB_PROFILE_ARTIFACT = "1083_staff_web_profile.sql"
 _STAFF_WEB_FILE_MANAGEMENT_ARTIFACT = "1085_staff_web_file_management.sql"
@@ -3102,6 +3103,7 @@ def _metadata_state_for_artifact(
         "1072_case_architecture_bootstrap_reason_optional.sql": "124_case_architecture_bootstrap.sql",
         "1076_staff_availability_optional_reason.sql": "188_matching_preferences_and_staff_availability.sql",
         "1093_assignment_plan_receipt_versions.sql": "119_assignment_plan_workflow.sql",
+        "1094_leave_substitution_receipt_versions.sql": "120_leave_substitution_workflow.sql",
     }
     if artifact in check_predecessors:
         parent = {**descriptor, "checks": {}}
@@ -4571,7 +4573,7 @@ def _local_classify_statement(statement: str) -> str:
                 (sql,) = split_sql(canonical.read_text(encoding="utf-8"))
                 if normalized.rstrip(";") == re.sub(r"\s+", " ", sql.strip()).casefold().rstrip(";"):
                     return "alter_add_only"
-        for artifact in ("1092_optional_reason_checks.sql", "1093_assignment_plan_receipt_versions.sql"):
+        for artifact in ("1092_optional_reason_checks.sql", "1093_assignment_plan_receipt_versions.sql", "1094_leave_substitution_receipt_versions.sql"):
             canonical = ROOT / "db/schema_parts" / artifact
             if normalized.rstrip(";") in {
                 re.sub(r"\s+", " ", statement.strip()).casefold().rstrip(";")
@@ -6758,9 +6760,11 @@ def _canonical_artifact_descriptor(part_name: str) -> dict[str, Any]:
         opening = re.search(r"ADD\s+CONSTRAINT\s+chk_scheduling_staff_unavailability_reason\s+CHECK\s*\(", sql, re.I).end() - 1
         clause, _ = _extract_parenthesized(sql, opening)
         descriptor["checks"][(table, check)] = _normalize_sql_contract(clause)
-    if part_name == "1093_assignment_plan_receipt_versions.sql":
-        table = "assignment_plan_apply_receipts"
-        check = "chk_assignment_plan_receipt_versions"
+    if part_name in ("1093_assignment_plan_receipt_versions.sql", "1094_leave_substitution_receipt_versions.sql"):
+        if part_name == "1093_assignment_plan_receipt_versions.sql":
+            table, check = "assignment_plan_apply_receipts", "chk_assignment_plan_receipt_versions"
+        else:
+            table, check = "scheduling_leave_substitution_receipts", "chk_scheduling_leave_receipt_versions"
         descriptor["parent_columns"][table] = {
             f"{phase}_{owner}_version": _column_contract("bigint unsigned", "NO")
             for owner in ("order", "scheduling", "client_finance", "payroll")
@@ -7801,6 +7805,7 @@ def _release_descriptor_metadata_state(
         "1091_client_district.sql",
         "1092_optional_reason_checks.sql",
         "1093_assignment_plan_receipt_versions.sql",
+        "1094_leave_substitution_receipt_versions.sql",
     }:
         if released.get("parent_columns") != canonical.get("parent_columns"):
             raise UpgradeBlocked(
@@ -7899,6 +7904,7 @@ def _release_descriptor_metadata_state(
         "1076_staff_availability_optional_reason.sql",
         "1092_optional_reason_checks.sql",
         "1093_assignment_plan_receipt_versions.sql",
+        "1094_leave_substitution_receipt_versions.sql",
     }:
         return _metadata_state_for_artifact(snapshot, canonical, part_name, defer_missing_triggers=defer_missing_triggers)
     predecessor_state = _modified_parent_predecessor_absent_state(
@@ -9253,6 +9259,11 @@ def _allowed_later_artifact_checks(
         path.name == "1093_assignment_plan_receipt_versions.sql" for path in SCHEMA_PARTS
     ):
         successor = _canonical_artifact_descriptor("1093_assignment_plan_receipt_versions.sql")
+        return {key: (clause,) for key, clause in successor["checks"].items()}
+    if part_name == "120_leave_substitution_workflow.sql" and any(
+        path.name == "1094_leave_substitution_receipt_versions.sql" for path in SCHEMA_PARTS
+    ):
+        successor = _canonical_artifact_descriptor("1094_leave_substitution_receipt_versions.sql")
         return {key: (clause,) for key, clause in successor["checks"].items()}
     if part_name == "111_client_finance_ledger.sql":
         successor = _canonical_artifact_descriptor(
