@@ -1144,6 +1144,8 @@ def _sinopac_outgoing_case_info(connection, row_identity, *, taishin_staff=False
 def _load_client_refund_targets(
     connection, client_id, case_no=None, *, subsidy_return=False, for_update=False
 ):
+    from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
+
     scope_predicates = []
     parameters = []
     if client_id is not None:
@@ -1166,6 +1168,7 @@ def _load_client_refund_targets(
             "JOIN orders order_row ON order_row.case_no=obligation.case_no "
             "WHERE obligation.direction='payable_to_client' "
             "AND obligation.status='open' AND obligation.amount_due_ntd>0 "
+            + "AND " + root_obligation_is_open_sql("obligation.case_no", "obligation.obligation_identity", include_legacy=True) + " "
             + type_predicate
             + "".join(scope_predicates)
             + "ORDER BY obligation.case_no,obligation.due_date,obligation.obligation_identity"
