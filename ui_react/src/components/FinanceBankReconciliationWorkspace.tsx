@@ -3,6 +3,7 @@
  * Description: 銀行對帳工作台（WF-03/04），整合雙銀行匯入、待核對與已核銷總表、待核對統計與共用核對入口。
  */
 
+import { useStaffIdentityLabels } from './StaffIdentityProvider';
 import { useEffect, useRef, useState } from 'react';
 import './FinanceBankReconciliationWorkspace.css';
 import { Drawer } from './Drawer';
@@ -43,7 +44,13 @@ const bankShortNameMap: Record<string, string> = {
   taishin: '台新',
 };
 
+function bankCounterparty(row: FinanceBankTransaction, staffIdentity: ReturnType<typeof useStaffIdentityLabels>) {
+  return row.staff_id != null ? staffIdentity.label(row.staff_id, row.counterparty_name, row.staff_union_no) : row.counterparty_name;
+}
+
 export function BankTransactionFacts({ row }: { row: FinanceBankTransaction }) {
+  const staffIdentity = useStaffIdentityLabels();
+  const counterparty = bankCounterparty(row, staffIdentity);
   const memo = row.bank_memo ?? row.pairing_memo;
   return <section className="bank-fact-card bank-fact-card--prominent" aria-label="銀行原始交易事實">
     <span className="eyebrow">銀行原始交易事實</span>
@@ -53,7 +60,7 @@ export function BankTransactionFacts({ row }: { row: FinanceBankTransaction }) {
     </h3>
     <p className="bank-fact-meta">
       <span>交易日期：{row.transaction_date ?? '日期待確認'}</span>
-      {row.counterparty_name && <span>交易對象：{row.counterparty_name}</span>}
+      {counterparty && <span>交易對象：{counterparty}</span>}
       <span>識別：{row.reference}</span>
     </p>
     {memo && <p className="bank-fact-memo">{memo}</p>}
@@ -78,6 +85,7 @@ export function BankTransactionReviewActions({ row, offerPairing, disabled, onBu
   onPaired: () => void;
   onExcluded: () => void;
 }) {
+  const staffIdentity = useStaffIdentityLabels();
   type Candidate = NonNullable<FinanceBankTransaction['pairing_candidates']>[number];
   const [reviewPurpose, setReviewPurpose] = useState(false);
   const [selected, setSelected] = useState<Candidate | null>(null);
@@ -173,7 +181,7 @@ export function BankTransactionReviewActions({ row, offerPairing, disabled, onBu
                 const isSelected = currentSelection === candidate;
                 const amountStatus = candidate.outstanding_amount?.status;
                 const person = candidate.purpose === 'staff_salary'
-                  ? candidate.person_name ?? `月嫂編號 ${candidate.person_id}` : null;
+                  ? staffIdentity.label(candidate.person_id, candidate.person_name) : null;
                 const choice = [candidate.case_no, purposeLabels[candidate.purpose], person].filter(Boolean).join(' ');
                 return <tr
                   key={`${candidate.case_no}:${candidate.purpose}:${candidate.person_id}`}
@@ -531,6 +539,7 @@ export function FinanceBankReconciliationWorkspace({
   confirmedImportReceipt,
   submittedFinanceCommand,
 }: FinanceBankReconciliationWorkspaceProps) {
+  const staffIdentity = useStaffIdentityLabels();
   const [dates, setDates] = useState({ start: '', end: '' });
   const [filterBank, setFilterBank] = useState<'all' | 'sinopac' | 'taishin'>('all');
   const [filterDir, setFilterDir] = useState<'all' | 'in' | 'out'>('all');
@@ -930,7 +939,7 @@ export function FinanceBankReconciliationWorkspace({
                         {financeMoney(row.amount_ntd)}
                       </td>
                       <td>
-                        {row.counterparty_name || (row.classification_type === 'government_subsidy' ? '新竹市政府' : '對象待確認')}
+                        {bankCounterparty(row, staffIdentity) || (row.classification_type === 'government_subsidy' ? '新竹市政府' : '對象待確認')}
                       </td>
                       <td>
                         {row.cases.length > 0 ? (
@@ -992,7 +1001,7 @@ export function FinanceBankReconciliationWorkspace({
                     <td style={{ textAlign: 'right', fontWeight: 700, fontSize: '0.95rem' }}>
                       {financeMoney(row.amount_ntd)}
                     </td>
-                    <td>{row.counterparty_name || (row.cases.length > 0 ? '已確認對象' : '對象待確認')}</td>
+                    <td>{bankCounterparty(row, staffIdentity) || (row.cases.length > 0 ? '已確認對象' : '對象待確認')}</td>
                     <td>
                       {row.cases.map((caseNo: string) => (
                         <button

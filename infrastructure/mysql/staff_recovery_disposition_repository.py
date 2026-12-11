@@ -23,7 +23,7 @@ class MySqlStaffRecoveryDispositionRepository:
 
     def query(self,case_no):
         with self.connection.cursor() as cursor:
-            cursor.execute('SELECT r.*,s.name party,COALESCE((SELECT SUM(n.amount_ntd) FROM staff_recovery_noncash_events n WHERE n.recovery_identity=r.recovery_identity),0) noncash '
+            cursor.execute('SELECT r.*,s.name party,s.union_no AS staff_union_no,COALESCE((SELECT SUM(n.amount_ntd) FROM staff_recovery_noncash_events n WHERE n.recovery_identity=r.recovery_identity),0) noncash '
                 'FROM staff_overpayment_recoveries r JOIN staff s ON s.id=r.staff_id '
                 'WHERE EXISTS(SELECT 1 FROM staff_obligations o WHERE o.case_no=%s AND JSON_CONTAINS(r.source_obligation_identities,JSON_QUOTE(o.obligation_identity))) ORDER BY r.recovery_identity',(case_no,))
             rows=cursor.fetchall()
@@ -65,7 +65,7 @@ class MySqlStaffRecoveryDispositionRepository:
                         and {f"finance-import-row:{row['finance_import_row_id']}" for row in source_rows} == set(banks)
                         and len(payouts) == len(set(payouts)) and len(banks) == len(set(banks)))
                 items.append(StaffRecoveryDispositionItem(r['recovery_identity'],int(r['staff_id']),r['party'],int(r['original_amount_ntd']),int(r['remaining_amount_ntd']),int(r['noncash']),int(r['aggregate_version']),status,cases,
-                    source_obligation_identities=source_obligations, has_source_cash_evidence=has_sources))
+                    source_obligation_identities=source_obligations, has_source_cash_evidence=has_sources, staff_union_no=r.get("staff_union_no")))
                 events.extend(StaffRecoveryDispositionEvent(f'staff-noncash:{x["id"]}',x['recovery_identity'],x['action'],int(x['amount_ntd']),x['reason'],x['actor'],str(x['confirmed_on'])) for x in history)
         return StaffRecoveryDispositionView(case_no,tuple(items),tuple(events))
 
@@ -115,6 +115,7 @@ def query_case_staff_recoveries(connection,case_no):
                 "WHERE e.recovery_identity=%s AND e.event_type='cash_recovered' ORDER BY e.id",(item.identity,))
             cash=cursor.fetchall();actual=sum(int(r['amount']) for r in cash)
             items.append(StaffAccountingItem(item.identity,'receivable','薪資超付追償',item.party,item.original_ntd,actual,actual>0,f'recovery:{item.version}',None,
-                summary_included=len(item.related_cases)==1,settled=item.remaining_ntd==0,recognized_ntd=item.noncash_ntd))
+                summary_included=len(item.related_cases)==1,settled=item.remaining_ntd==0,recognized_ntd=item.noncash_ntd,
+                staff_id=item.staff_id,staff_union_no=item.staff_union_no))
             transactions.extend(StaffAccountingTransaction(f"staff-recovery:{r['id']}",item.identity,str(r['transaction_date']),'receipt',int(r['amount']),r['format_id']) for r in cash)
     return tuple(items),tuple(transactions)

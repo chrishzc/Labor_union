@@ -16,6 +16,7 @@ class StaffAccountingAvailability:
     estimated_subsidy_date: str | None = None
     recorded_due_date: str | None = None
     estimated_amount_ntd: int | None = None
+    staff_union_no: str | None = None
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,8 @@ class StaffAccountingItem:
     funding_portions: tuple[StaffFundingPortion, ...] = ()
 
     root_settled_ntd: int = 0
+    staff_id: int | None = None
+    staff_union_no: str | None = None
 
     @property
     def remaining_ntd(self):

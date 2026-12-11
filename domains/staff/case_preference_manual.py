@@ -38,16 +38,16 @@ READ_ONLY_RELATION_SPECS = {
 }
 ALL_RELATION_KEYS = (*RELATION_KEYS, "transportation")
 
+HOLIDAY_AVAILABILITY_OPTIONS = ("國定假日", "農曆春節", "中秋", "端午", "國定假日必休")
+
+
 # Staff-owned manual choices. Regions are Hsinchu City's three districts and
 # Hsinchu County's thirteen townships/cities; unchanged imported facts stay valid.
 RELATION_OPTIONS: dict[RelationKey, tuple[str, ...]] = {
     "service_regions": ("東區", "北區", "香山區", "竹北市", "竹東鎮", "新埔鎮", "關西鎮", "湖口鄉", "新豐鄉", "芎林鄉", "橫山鄉", "北埔鄉", "寶山鄉", "峨眉鄉", "尖石鄉", "五峰鄉"),
     "service_periods": ("4小時", "8小時"),
     "cooking_skills": ("葷食", "素食", "其他"),
-    "holiday_availability": (
-        "國定假日", "農曆春節", "中秋", "端午", "國定假日必休",
-        "年節農曆過年初一", "年節農曆過年初二", "年節農曆過年初三", "端午節", "中秋節", "其他",
-    ),
+    "holiday_availability": HOLIDAY_AVAILABILITY_OPTIONS,
     "rest_schedule": ("週休一日", "週休二日", "連續服務"),
     "baby_types": ("單胞胎", "雙胞胎", "其他"),
 }
@@ -232,6 +232,6 @@ __all__ = [
     "CasePreferenceManualSnapshot", "READ_ONLY_RELATION_SPECS", "RELATION_KEYS",
     "RELATION_SPECS", "RelationKey", "RelationValue", "Relations",
     "normalize_relations", "preview_fingerprint", "snapshot_fingerprint",
-    "RELATION_OPTIONS", "validate_proposed_relations",
+    "RELATION_OPTIONS", "HOLIDAY_AVAILABILITY_OPTIONS", "validate_proposed_relations",
     "canonical_service_period", "holiday_display_label", "service_period_fields",
 ]

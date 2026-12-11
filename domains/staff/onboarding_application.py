@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, fields
 from typing import TypeVar
 
 from domains.staff.bank_account import StaffBankAccountValidationError, normalize_bank_command
-from domains.staff.case_preference_manual import RELATION_OPTIONS
+from domains.staff.case_preference_manual import HOLIDAY_AVAILABILITY_OPTIONS, RELATION_OPTIONS
 from domains.staff.profile import StaffProfileValidationError, normalize_staff_profile_changes
 
 
@@ -16,7 +16,6 @@ _CITIES = ("新竹市", "新竹縣", "苗栗縣", "桃園市", "其他")
 _HOURS = (4, 8)
 _START_TIMES = ("08:00", "08:30", "09:00", "09:30")
 _BABY_TYPES = ("單胞胎", "雙胞胎")
-_HOLIDAYS = ("國定假日", "農曆春節", "中秋", "端午", "國定假日必休")
 _TRANSPORTATION = ("機車", "自用小客車", "公車/客運", "步行/自行車", "家人接送")
 _EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 _REQUIRED_PROFILE = ("name", "identity_card", "birthday", "phone", "email", "city", "address")
@@ -190,7 +189,7 @@ def _days(raw: object, field: str) -> int | None:
 
 def _preferences(raw: Mapping[str, object]) -> StaffOnboardingPreferences:
     holidays = _choices(
-        raw.get("holiday_availability"), "preferences.holiday_availability", _HOLIDAYS, required=True,
+        raw.get("holiday_availability"), "preferences.holiday_availability", HOLIDAY_AVAILABILITY_OPTIONS, required=True,
     )
     if "國定假日必休" in holidays and len(holidays) != 1:
         raise StaffOnboardingValidationError("staff_application_holidays_conflict", "preferences.holiday_availability")

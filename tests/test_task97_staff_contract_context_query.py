@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+from fastapi import Request
+
 from api.routes import contracts
 from api.schemas.base import BaseResponse
 from api.schemas.contract_context import ContractContextView
@@ -90,6 +92,7 @@ def test_staff_contract_query_returns_typed_owner_projection():
 def test_staff_contract_route_declares_closed_typed_response_and_projects_result():
     projection = ContractContextQueryService(_Repository()).query("115000001")
     response = contracts.get_staff_contract_by_case_no(
+        request=Request({"type": "http"}),
         case_no="115000001",
         service=SimpleNamespace(query=lambda case_no, assignment_id: projection),
     )
