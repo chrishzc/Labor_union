@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { DatabaseBackupPage } from '../../../../../../../pages/DatabaseBackupPage';
 import { UnsavedChangesProvider } from '../../../../../../../components/UnsavedChanges';
 import { databaseBackupClient as client } from '../../../../../../../api/database_backup_client';
+import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
 import { NAV_ITEMS, PAGE_SECTION_MAP } from '../../../../../../../components/MasterLayout';
 
 vi.mock('../../../../../../../api/database_backup_client', () => ({ databaseBackupClient: { read: vi.fn(), save: vi.fn() } }));
@@ -43,6 +44,32 @@ describe('資料庫備份時間', () => {
     await waitFor(() => expect(screen.getByText(/備份時間已由其他人修改/)).toBeInTheDocument());
     expect(client.save).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(/已設定每天/)).not.toBeInTheDocument();
+  });
+  it('reads the new backup schedule after a typed stale conflict without retrying the write', async () => {
+    vi.mocked(client.save)
+      .mockRejectedValueOnce(new ApiHttpError(409, 'backup_schedule_stale', '備份時間已由其他人修改，請重新載入後再儲存。'))
+      .mockResolvedValueOnce({ ...initial, time: '17:30', version: 5 });
+    vi.mocked(client.read).mockResolvedValueOnce(initial)
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ ...initial, time: '20:00', version: 4 });
+    show();
+    const input = await screen.findByLabelText('每天執行時間');
+    fireEvent.change(input, { target: { value: '17:30' } });
+    const save = screen.getByRole('button', { name: '儲存時間' });
+    fireEvent.click(save);
+    const reload = await screen.findByRole('button', { name: '重新載入備份排程' });
+    expect(save).toBeDisabled();
+    fireEvent.click(reload);
+    expect(await screen.findByRole('alert')).toHaveTextContent('無法讀取最新備份排程');
+    expect(input).toHaveValue('17:30');
+    expect(save).toBeDisabled();
+    fireEvent.click(reload);
+    expect(await screen.findByText('每天 20:00')).toBeInTheDocument();
+    expect(input).toHaveValue('17:30');
+    expect(client.save).toHaveBeenCalledTimes(1);
+    fireEvent.click(save);
+    await screen.findByText('已設定每天 17:30 自動備份。');
+    expect(client.save).toHaveBeenLastCalledWith('17:30', 4);
   });
   it('NAS離線時停止啟用，顯示不回存本機與待復原演練狀態', async () => {
     vi.mocked(client.read).mockResolvedValue({ ...initial, enabled: false, storage_ready: false,

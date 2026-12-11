@@ -11,7 +11,7 @@ import {
 
 interface WeeklyMetricsEditorProps {
   metrics: WeeklyReportMetric[];
-  refreshing: boolean;
+  canSave: boolean;
   onSaved: (saved: WeeklyReportMetric) => void;
 }
 
@@ -28,7 +28,7 @@ function nullableCount(value: string): number | null {
   return value.trim() === '' ? null : Number(value);
 }
 
-export const WeeklyMetricsEditor: React.FC<WeeklyMetricsEditorProps> = ({ metrics, refreshing, onSaved }) => {
+export const WeeklyMetricsEditor: React.FC<WeeklyMetricsEditorProps> = ({ metrics, canSave, onSaved }) => {
   const [drafts, setDrafts] = useState<Record<string, Partial<Draft>>>({});
   const [savingWeek, setSavingWeek] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -56,6 +56,7 @@ export const WeeklyMetricsEditor: React.FC<WeeklyMetricsEditorProps> = ({ metric
   };
 
   const save = async (metric: WeeklyReportMetric) => {
+    if (!canSave || savingWeek !== null) return;
     const draft = displayedDraft(metric);
     setSavingWeek(metric.week_start_date);
     setMessage(null);
@@ -87,11 +88,11 @@ export const WeeklyMetricsEditor: React.FC<WeeklyMetricsEditorProps> = ({ metric
     <div className="reports-metrics-grid">
       {metrics.map((metric) => {
         const draft = displayedDraft(metric);
-        return <fieldset key={metric.week_start_date} disabled={savingWeek !== null || refreshing}>
+        return <fieldset key={metric.week_start_date} disabled={savingWeek !== null}>
           <legend>{metric.week_start_date}～{metric.week_end_date}</legend>
           <label>推廣次數<input type="number" min="0" step="1" value={draft.promotion} onChange={(event) => change(metric, 'promotion', event.target.value)} /></label>
           <label>詢問人次<input type="number" min="0" step="1" value={draft.inquiry} onChange={(event) => change(metric, 'inquiry', event.target.value)} /></label>
-          <button type="button" onClick={() => void save(metric)}>{savingWeek === metric.week_start_date ? '儲存中…' : '儲存此週'}</button>
+          <button type="button" disabled={!canSave} onClick={() => void save(metric)}>{savingWeek === metric.week_start_date ? '儲存中…' : '儲存此週'}</button>
         </fieldset>;
       })}
     </div>

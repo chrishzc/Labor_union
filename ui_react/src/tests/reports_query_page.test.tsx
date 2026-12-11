@@ -273,7 +273,24 @@ describe('ReportsPage query-only presentation', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('目前無法重讀週報');
     expect(within(first).getByLabelText('推廣次數')).toHaveValue(15);
     expect(within(next).getByLabelText('詢問人次')).toHaveValue(42);
+    const nextSave = within(next).getByRole('button', { name: '儲存此週' });
+    expect(nextSave).toBeDisabled();
+    fireEvent.click(nextSave);
     expect(weeklyReportMetricsClient.save).toHaveBeenCalledTimes(1);
+
+    const query = vi.mocked(weeklyOperationsReportQueryClient.query);
+    const read = query.getMockImplementation()!;
+    query.mockImplementationOnce(async (...args) => ({
+      ...await read(...args),
+      weekly_metrics: WEEKLY_OPERATIONS_REPORT.weekly_metrics.map((row, index) =>
+        index === 0 ? { ...row, promotion_count: 15 } : { ...row, promotion_count: 7 }),
+    }));
+    fireEvent.click(screen.getByRole('button', { name: '重試' }));
+    await waitFor(() => expect(nextSave).toBeEnabled());
+    expect(within(next).getByLabelText('推廣次數')).toHaveValue(7);
+    expect(within(next).getByLabelText('詢問人次')).toHaveValue(42);
+    fireEvent.click(nextSave);
+    await waitFor(() => expect(weeklyReportMetricsClient.save).toHaveBeenLastCalledWith('2026-08-24', { promotion_count: 7, inquiry_count: 42 }));
   });
   it('asks before discarding a weekly metrics draft on manual reload', async () => {
     render(<UnsavedChangesProvider><ReportsPage /></UnsavedChangesProvider>);

@@ -594,7 +594,7 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
 
       {!subsidyOnly && reportKind === 'weekly' && editorMetrics && <WeeklyMetricsEditor
         metrics={editorMetrics}
-        refreshing={state.kind === 'loading'}
+        canSave={state.kind === 'weekly-ready'}
         onSaved={onWeekSaved}
       />}
 
