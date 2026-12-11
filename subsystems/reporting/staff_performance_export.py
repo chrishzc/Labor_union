@@ -5,6 +5,7 @@ import re
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.properties import PageSetupProperties
 
 from subsystems.reporting.staff_performance_models import DATA_SOURCE_LABELS, PerformanceTotals, StaffPerformanceReport
 
@@ -67,6 +68,7 @@ def export_staff_performance(report: StaffPerformanceReport, sort_by: str = "ser
         return sheet
 
     summary = workbook.active
+    assert summary is not None  # a fresh Workbook always has its default sheet
     summary.title = "期間摘要"
     prepare(summary, "期間摘要｜所選期間合計", ("統計期間", "服務月嫂數", "接案數", "服務工時（小時，含歷史估算）", "本期認列金額（元）", *_source_headers(), "排除異常筆數"))
     summary.append((period_label, report.service_staff_count, numeric(report.totals.case_count), numeric(report.totals.service_hours), numeric(report.totals.total_amount_ntd), *_source_values(report.totals), report.excluded_anomaly_count))
@@ -105,7 +107,7 @@ def export_staff_performance(report: StaffPerformanceReport, sort_by: str = "ser
         trend.append((f"{point.start_date.year}年{point.start_date.month}月", numeric(point.totals.case_count), numeric(point.totals.service_hours), numeric(point.totals.total_amount_ntd), *_source_values(point.totals)))
     for sheet in workbook:
         sheet.auto_filter.ref = f"A6:{get_column_letter(sheet.max_column)}{sheet.max_row}"
-        sheet.sheet_properties.pageSetUpPr.fitToPage = True
+        sheet.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
         sheet.page_setup.orientation = "landscape"
         sheet.page_setup.fitToWidth = 1
         sheet.page_setup.fitToHeight = 0
@@ -114,13 +116,13 @@ def export_staff_performance(report: StaffPerformanceReport, sort_by: str = "ser
             cell.font = Font(bold=True, color="9A3412")
             cell.fill = PatternFill("solid", fgColor="FFF0E8")
             cell.alignment = Alignment(wrap_text=True, vertical="center")
-        for column in sheet.columns:
-            sheet.column_dimensions[get_column_letter(column[0].column)].width = 22
+        for column_index, column in enumerate(sheet.columns, 1):
+            sheet.column_dimensions[get_column_letter(column_index)].width = 22
             for cell in column:
                 if isinstance(cell.value, str):
                     cell.data_type = "s"
                 elif isinstance(cell.value, (int, float)):
-                    header = sheet.cell(6, cell.column).value or ""
+                    header = sheet.cell(6, column_index).value or ""
                     cell.number_format = "#,##0.0#" if "工時" in header else "#,##0"
     output = BytesIO()
     workbook.save(output)
