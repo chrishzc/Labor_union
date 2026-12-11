@@ -622,7 +622,7 @@ def test_confirmed_split_replacement_never_allocates_more_subsidy_than_a_caregiv
     staff_due = date(2026, 5, 15)
     # A real case-pricing override allows a different, positive excess rate.
     # The first assignment consumes the 40 covered hours; the second works
-    # only at the excess rate although both have ten service days.
+    # only at the excess rate. Give it the most hours in the capacity counterexample.
     hourly = HourlyRates(300, excess_rate)
     policy = CasePricingTerms("一般市民", IdentityRule.CITIZEN, Decimal(40), hourly, hourly)
     policy.validate_subsidy_rates()
@@ -692,16 +692,17 @@ def test_confirmed_split_replacement_never_allocates_more_subsidy_than_a_caregiv
             pass
 
     workflow = HistoricalServiceAccountingWorkflow(Repository(), Unit)
+    first_days = 9 if excess_rate == 20 else 10
     intent = HistoricalAttributionIntent(
-        facts.case_no, ((3, 10), (4, 10)), "逐日紀錄與已核定費率",
+        facts.case_no, ((3, first_days), (4, 20 - first_days)), "逐日紀錄與已核定費率",
         service_dates_by_staff=(
-            HistoricalStaffServiceDates(3, tuple(date(2026, 4, day) for day in range(1, 11))),
-            HistoricalStaffServiceDates(4, tuple(date(2026, 4, day) for day in range(11, 21))),
+            HistoricalStaffServiceDates(3, tuple(date(2026, 4, day) for day in range(1, first_days + 1))),
+            HistoricalStaffServiceDates(4, tuple(date(2026, 4, day) for day in range(first_days + 1, 21))),
         ),
     )
     preview = workflow.preview_attribution(intent)
     assert {item.staff_id: item.total_payable.amount for item in preview.comparison.payroll.assignments} == {
-        3: 12000 + 40 * excess_rate, 4: 80 * excess_rate,
+        3: 12000 + (8 * first_days - 40) * excess_rate, 4: 8 * (20 - first_days) * excess_rate,
     }
     assert not financial_writes and not calendar_writes
     applied = workflow.apply_attribution(intent, preview.fingerprint, actor=request.actor, reason=request.reason,
@@ -716,6 +717,8 @@ def test_confirmed_split_replacement_never_allocates_more_subsidy_than_a_caregiv
         assert applied.accounting_pending == ()
         assert preview.payroll is not None
         assert financial_writes == [preview.payroll]
+        assert [(staff, amount) for staff, kind, amount, _, _ in preview.funding
+                if kind == "subsidy" and amount] == [(3, 12000)]
 
 
 @pytest.mark.parametrize("selected_staff", [3, 4])

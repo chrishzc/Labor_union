@@ -44,7 +44,9 @@ from shared_kernel.money import MoneyNTD
 from shared_kernel.ports import UnitOfWork
 from subsystems.staff_payables.case_accounting_query import StaffFundingPortion
 from shared_kernel.validation import require_canonical_text, require_nonnegative_integer
-from domains.payroll.installments import allocate_historical_subsidy, confirmed_subsidy_installments
+from domains.payroll.installments import (
+    allocate_historical_subsidy, allocate_primary_staff_subsidy, confirmed_subsidy_installments,
+)
 from subsystems.payroll.terms_impact import (
     HistoricalPayrollAllocation, HistoricalPayrollAssignment, PayrollTermsImpactCandidate, PayrollTermsSourceFacts,
     build_historical_payroll_attribution_impact,
@@ -469,20 +471,24 @@ class HistoricalServiceAccountingWorkflow:
                     initial_funding_rows.extend((staff_id, part.funding_kind, part.amount, 0, part.due_date)
                                                 for part in initial_funding.portions)
                 elif initial_funding.portions:
-                    subsidy = allocate_historical_subsidy(
-                        sum(part.amount for part in initial_funding.portions if part.funding_kind == "subsidy"), days,
-                    )
-                    for person in comparison.payroll.assignments:
-                        total = person.total_payable.amount
-                        if subsidy[person.staff_id] > total:
-                            pending = ("historical_attribution_funding_review_required",)
-                            break
-                        if total <= 0:
-                            continue
-                        for part in confirmed_subsidy_installments(
-                            total, subsidy[person.staff_id], initial_funding.due_date, completed_on,
-                        ):
-                            initial_funding_rows.append((person.staff_id, part.funding_kind, part.amount, 0, part.due_date))
+                    people = comparison.payroll.assignments
+                    try:
+                        subsidy = allocate_primary_staff_subsidy(
+                            sum(part.amount for part in initial_funding.portions if part.funding_kind == "subsidy"),
+                            {person.staff_id: (_decimal_hours(person.actual_hours), days[person.staff_id]) for person in people},
+                            {person.staff_id: person.total_payable.amount for person in people},
+                        )
+                    except ValueError:
+                        pending = ("historical_attribution_funding_review_required",)
+                    else:
+                        for person in people:
+                            total = person.total_payable.amount
+                            if total <= 0:
+                                continue
+                            for part in confirmed_subsidy_installments(
+                                total, subsidy[person.staff_id], initial_funding.due_date, completed_on,
+                            ):
+                                initial_funding_rows.append((person.staff_id, part.funding_kind, part.amount, 0, part.due_date))
         if pending:
             if schedule is None and "historical_attribution_funding_review_required" in pending:
                 raise ValueError("historical_attribution_funding_review_required")
@@ -940,7 +946,7 @@ def _candidate(
     )
 
 
-def _decimal_hours(value: Decimal | int) -> Decimal:
+def _decimal_hours(value: Decimal | float | int) -> Decimal:
     return value if isinstance(value, Decimal) else Decimal(str(value))
 
 

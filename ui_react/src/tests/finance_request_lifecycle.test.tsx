@@ -3,7 +3,7 @@ vi.mock('../api/client_finance/difference_resolution_client',()=>({differenceRes
  * File: finance_request_lifecycle.test.tsx
  * Description: 驗證帳務查詢在 StrictMode 與工作區切換時取消過期請求。
  */
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { financeImportQueryClient } from '../api/finance_import/finance_import_query_client';
@@ -85,6 +85,12 @@ describe('Finance query request lifecycle', () => {
   });
 
   it('keeps the historical case in the shared accounting drawer without an independent history card', async () => {
+    const accounting = caseAccounting('CASE-FIN-001');
+    vi.mocked(financeAccountingClient.query).mockResolvedValue({
+      ...accounting,
+      historical_stages: true,
+      client_items: accounting.client_items.map(item => ({ ...item, payment_stage: 'deposit' })),
+    });
     vi.spyOn(ordersQueryClient, 'getOrderDetail').mockResolvedValue({
       ...realisticOrderDetail,
       case_no: 'CASE-FIN-001',
@@ -92,7 +98,10 @@ describe('Finance query request lifecycle', () => {
     });
     render(<FinancePage />);
     await waitFor(() => expect(financeAccountingClient.query).toHaveBeenCalledWith('CASE-FIN-001', expect.any(AbortSignal)));
-    expect(await screen.findByRole('region', { name: /各期繳款明細/ })).toBeVisible();
+    const clientPayments = await screen.findByRole('region', { name: '客戶收款與補助退款明細' });
+    const deposit = within(within(clientPayments).getByRole('row', { name: /訂金/ }));
+    expect(deposit.getByText('2026-08-01', { exact: true })).toBeVisible();
+    expect(deposit.getByText('待收 NT$ 5,000', { exact: true })).toBeVisible();
     expect(screen.queryByText('歷史收付款與既有查證工具')).not.toBeInTheDocument();
   });
 

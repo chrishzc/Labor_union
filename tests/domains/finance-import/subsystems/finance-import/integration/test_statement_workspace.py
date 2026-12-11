@@ -1605,7 +1605,7 @@ def test_full_subsidy_manual_plan_validates_preview_and_apply(monkeypatch, schem
             assert not preview.payables
 
 
-@pytest.mark.parametrize("allocation", ["missing", "mismatched", "allocated", "fully_funded"])
+@pytest.mark.parametrize("allocation", ["missing", "mismatched", "allocated", "fully_funded", "primary", "primary_without_capacity"])
 def test_manual_split_validates_each_staff_allocation_with_mock_db(monkeypatch, allocation):
     from contextlib import nullcontext
     from datetime import date
@@ -1623,8 +1623,8 @@ def test_manual_split_validates_each_staff_allocation_with_mock_db(monkeypatch, 
         StaffAccountingItem("staff:second", "payable", "service_pay", "Second", 12000, paid, bool(paid), "2", "2026-10-15"),
     )
     case = SimpleNamespace(
-        full_subsidy_eligibility=full, full_subsidy=full, staff_receivable_ntd=30000,
-        subsidy_ntd=30000 if full else 12000, reconciled_subsidy_evidence=None,
+        case_no="PLAN-CASE", full_subsidy_eligibility=full, full_subsidy=full, staff_receivable_ntd=30000,
+        subsidy_ntd=30000 if full else 13000 if allocation == "primary_without_capacity" else 12000, reconciled_subsidy_evidence=None,
         staff_items=staff_items, client_items=(),
     )
     first_share = 6000 if allocation == "mismatched" else 7000
@@ -1647,6 +1647,11 @@ def test_manual_split_validates_each_staff_allocation_with_mock_db(monkeypatch, 
                     "obligation_identity": item.identity, "due_date": dates["client"],
                     "has_installments": item.identity in existing,
                 } for item in staff_items)
+            elif "AS service_days" in sql:
+                self.rows = (
+                    {"obligation_identity": "staff:first", "staff_id": 1, "service_days": 10, "service_hours": 40},
+                    {"obligation_identity": "staff:second", "staff_id": 2, "service_days": 8, "service_hours": 64},
+                ) if allocation in {"primary", "primary_without_capacity"} else ()
             elif "FROM staff_obligation_installments" in sql:
                 self.rows = existing.get(identity, ())
             elif "FROM staff_payout_obligation_links" in sql:
@@ -1690,14 +1695,21 @@ def test_manual_split_validates_each_staff_allocation_with_mock_db(monkeypatch, 
 
     preview = workspace.preview_subsidy_plan("PLAN-CASE", "split", 0)
     assert existing == before
-    if allocation in {"missing", "mismatched"}:
-        assert "指定各自的補助分攤" in preview.blocker
+    if allocation in {"missing", "mismatched", "primary_without_capacity"}:
+        if allocation == "missing":
+            assert preview.blocker == "staff_subsidy_primary_service_missing"
+        elif allocation == "primary_without_capacity":
+            assert preview.blocker == "staff_subsidy_primary_capacity_insufficient"
+        else:
+            assert "指定各自的補助分攤" in preview.blocker
         assert not preview.payables
         return
 
     assert preview.blocker is None
     assert {p.identity: p.amount_ntd for p in preview.payables if p.recipient == "staff:subsidy"} == (
-        {"staff:first": 18000, "staff:second": 12000} if full else {"staff:first": 7000, "staff:second": 5000}
+        {"staff:first": 18000, "staff:second": 12000} if full
+        else {"staff:first": 0, "staff:second": 12000} if allocation == "primary"
+        else {"staff:first": 7000, "staff:second": 5000}
     )
     workspace.save_subsidy_plan("PLAN-CASE", "split", 0, "operation", "admin:1", preview.fingerprint.value)
     assert state.subsidy_plan("PLAN-CASE").selected_scheme == "split"
@@ -2410,6 +2422,135 @@ def test_finance_case_list_keeps_related_caregivers_before_and_after_payroll(
         query_text=None, after_case_no=None, page_size=20,
     )
     assert page.items[0].order.staff_display_label == expected
+
+
+@pytest.mark.parametrize(
+    "scheme, received, covered, customer_due, month_expected, remaining",
+    [
+        ("split", 24000, 0, 24000, 24000, 0),
+        ("split", 24000, 4000, 24000, 24000, 0),
+        ("split", 24000, 12000, 24000, 24000, 0),
+        ("split", 20000, 4000, 24000, 24000, 4000),
+        ("direct", 24000, 0, 24000, 24000, 0),
+        ("advance", 24000, 0, 24000, 36000, 12000),
+    ],
+)
+def test_confirmed_scheme_projects_customer_collection_across_list_drawer_and_monthly(
+    scheme, received, covered, customer_due, month_expected, remaining,
+):
+    from types import SimpleNamespace
+
+    from domains.finance_import.statement_archive import CaseSubsidyPlan, ReconciledSubsidyEvidence, SubsidyPlanEvent
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientCasePaymentTerms
+    from subsystems.finance_import.accounting_workspace import AccountingWorkspace
+    from subsystems.finance_import.case_list_accounting import resolve_case_collection
+    from subsystems.finance_import.monthly_accounting import MonthlyAccountingQuery
+
+    case_no = "SPLIT-COLLECTION"
+    items = tuple(
+        ClientAccountingItem(
+            stage, "receivable", stage, "Customer", expected, paid, bool(paid),
+            "1", "2026-10-01", payment_stage=stage, subsidy_covered_ntd=formal,
+        ) for stage, expected, paid, formal in (
+            ("deposit", 8000, 8000, 0),
+            ("first", 22000, received - 8000, 0),
+            ("second", 6000, 0, min(covered, 6000)),
+        )
+    )
+    if covered > 6000:
+        from dataclasses import replace
+        items = (items[0], replace(items[1], subsidy_covered_ntd=covered - 6000), items[2])
+    plan = CaseSubsidyPlan(case_no, 1, (SubsidyPlanEvent(1, scheme, "fixture", "2026-10-02"),))
+    evidence = ReconciledSubsidyEvidence((("client:1", received),))
+    terms = ClientCasePaymentTerms()
+    collection = resolve_case_collection(
+        items, terms, has_client_cash=True, staff_total=36000, subsidy=12000,
+        gross_total=36000, evidence=evidence, arrangement=None, plan=plan,
+    )
+    assert collection.collection_progress.remaining_ntd == (6000 if scheme == "advance" else remaining)
+    assert collection.collection_progress.stage == ("first" if remaining else "scheme")
+    if scheme == "split":
+        assert collection.ongoing_completed is (covered == 12000)
+    if scheme == "direct":
+        assert collection.ongoing_completed
+    state = SimpleNamespace(case_client=lambda _: "Customer", dismissed=lambda *args, **kwargs: {})
+    workspace = AccountingWorkspace(
+        state, lambda *args, **kwargs: (items, ()), lambda *args, **kwargs: ((), ()),
+        plan=lambda _: plan, subsidy=lambda _: 12000, case_total=lambda _: 36000,
+        payment_terms=lambda _: terms, subsidy_evidence=lambda *args, **kwargs: evidence,
+    )
+    case = workspace.query(case_no)
+    assert case.customer_amount_ntd == 36000
+    assert case.client_items == items and case.received_ntd == received
+    assert case.client_net_payable_ntd == customer_due and case.remaining_in_ntd == remaining
+    source = SimpleNamespace(
+        case_categories=lambda: {case_no: "subsidy"}, historical_markers=lambda: (),
+        reporting_cases=lambda *args: (case_no,),
+        prior_receivable_cases=lambda _: (case_no,),
+        bank_facts=lambda *_: (), recognitions=lambda *_: (),
+    )
+    from datetime import date
+
+    query = MonthlyAccountingQuery(source, workspace.query)
+    monthly = query.receivables("2026-10", "all")
+    assert sum(row.expected_ntd for row in monthly.items) == month_expected
+    assert sum(row.remaining_ntd for row in monthly.items) == remaining
+    assert sum(row.actual_ntd for row in monthly.items) == received
+
+    prior = query.query("2026-11", "2026-11", "all", today=date(2026, 11, 1))
+    assert prior.prior_overdue_receivable_ntd == remaining
+    if remaining == 0:
+        assert prior.prior_overdue_receivable_count == 0
+        assert prior.earliest_prior_overdue_month is None
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_admin] = lambda: object()
+    app.dependency_overrides[get_accounting_workspace] = lambda: workspace
+    with TestClient(app) as client:
+        response = client.get(f"/cases/{case_no}/accounting")
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["case_total_ntd"] == 36000 and data["subsidy_ntd"] == 12000
+    assert data["client_net_payable_ntd"] == customer_due
+    assert data["client_items"][1]["remaining_ntd"] == items[1].remaining_ntd
+    assert data["client_items"][1]["collection_remaining_ntd"] == (None if scheme == "advance" else remaining)
+
+
+def test_projection_respects_existing_net_billing_and_switches_on_committed_scheme_only():
+    from domains.client_finance.obligation_balance_projection import CustomerCollectionStage, project_customer_subsidy_collection
+    from domains.finance_import.statement_archive import CaseSubsidyPlan, ReconciledSubsidyEvidence, SubsidyPlanEvent
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientCasePaymentTerms
+    from subsystems.finance_import.accounting_workspace import AccountingWorkspace
+    from types import SimpleNamespace
+
+    net = (CustomerCollectionStage("first", "first", 24000, 4000, 0),)
+    projected, = project_customer_subsidy_collection(net, case_total_ntd=36000, subsidy_ntd=12000)
+    assert (projected.expected_ntd, projected.remaining_ntd) == (24000, 4000)
+    items = tuple(
+        ClientAccountingItem(stage, "receivable", stage, "Customer", expected, actual, bool(actual),
+                             "1", "2026-10-01", payment_stage=stage)
+        for stage, expected, actual in (("deposit", 0, 0), ("first", 36000, 24000), ("second", 0, 0))
+    )
+    case_no = "SWITCH"
+    events = []
+    evidence = ReconciledSubsidyEvidence((("receipt:1", 24000),))
+    state = SimpleNamespace(case_client=lambda _: "Customer", dismissed=lambda *args, **kwargs: {})
+    workspace = AccountingWorkspace(
+        state, lambda *args, **kwargs: (items, ()), lambda *args, **kwargs: ((), ()),
+        plan=lambda _: CaseSubsidyPlan(case_no, len(events), tuple(events)),
+        subsidy=lambda _: 12000, case_total=lambda _: 36000,
+        payment_terms=lambda _: ClientCasePaymentTerms(),
+        subsidy_evidence=lambda *args, **kwargs: evidence,
+    )
+    assert workspace.query(case_no).remaining_in_ntd == 12000
+    for version, scheme, expected in ((1, "split", 0), (2, "advance", 12000), (3, "direct", 0)):
+        events.append(SubsidyPlanEvent(version, scheme, "fixture", "2026-10-02"))
+        result = workspace.query(case_no)
+        assert result.remaining_in_ntd == expected and result.client_items == items
+    evidence = ReconciledSubsidyEvidence((("receipt:1", 24000),), staff_payouts=("payout:1",))
+    blocked = workspace.query(case_no)
+    assert blocked.scheme_conflict and blocked.remaining_in_ntd == 12000
 
 
 def test_finance_case_list_status_filter_is_applied_before_pagination_and_failures(monkeypatch):

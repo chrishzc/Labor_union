@@ -76,6 +76,9 @@ const accountingReasons: Record<string,string> = {
  subsidy_service_end_missing: '缺少正式服務結束日，無法推算補助到期日。',
  subsidy_return_lineage_ambiguous: '本案存在多筆補助退款紀錄，請先核對原退款項目。',
  staff_subsidy_split_selection_invalid: '缺少月嫂應付總額或分期依據，無法拆分自備款與補助款。',
+ staff_subsidy_primary_service_missing: '缺少可核對的月嫂服務日或時數，無法確認由哪位月嫂承接補助。',
+ staff_subsidy_primary_capacity_insufficient: '服務最多的月嫂應付不足以承接全額補助，請先核對各月嫂薪資與補助。',
+
  direct_arrangement_confirmation_required: '請先確認政府直接發放補助安排。',
  staff_subsidy_purpose_unconfirmed: '台新出款備註未標示補助用途且無對應方案紀錄，請先核對原交易。',
  subsidy_case_not_unique: '同筆補助流水對應到多筆案件，請人工確認歸屬案件。',

@@ -134,3 +134,56 @@ def project_obligation_balances(
             obligation, coverage, MoneyNTD(max(0, projected)),
         ))
     return tuple(balances)
+
+
+@dataclass(frozen=True, slots=True)
+class CustomerCollectionStage:
+    identity: str
+    stage: str
+    nominal_ntd: int
+    remaining_ntd: int
+    formally_covered_ntd: int
+
+
+@dataclass(frozen=True, slots=True)
+class CustomerCollectionAmount:
+    identity: str
+    expected_ntd: int
+    remaining_ntd: int
+
+
+def project_customer_subsidy_collection(
+    stages: tuple[CustomerCollectionStage, ...], *,
+    case_total_ntd: int, subsidy_ntd: int,
+) -> tuple[CustomerCollectionAmount, ...]:
+    """Project who owes the open stage balances; never alter cash or formal receipts.
+
+    Limit expected relief to the subsidy not yet formally applied and to the
+    part of the obligation schedule still above the customer's net liability.
+    The latter avoids deducting again when legacy obligations were opened net.
+    """
+    priority = {"deposit": 0, "first": 1, "second": 2}
+    if (
+        not 0 < subsidy_ntd <= case_total_ntd
+        or len({row.identity for row in stages}) != len(stages)
+        or len({row.stage for row in stages}) != len(stages)
+        or any(
+            row.stage not in priority or min(row.nominal_ntd, row.remaining_ntd, row.formally_covered_ntd) < 0
+            or row.remaining_ntd + row.formally_covered_ntd > row.nominal_ntd
+            for row in stages
+        )
+    ):
+        return ()
+    formal = sum(row.formally_covered_ntd for row in stages)
+    if formal > subsidy_ntd:
+        return ()
+    excess = sum(row.nominal_ntd for row in stages) - (case_total_ntd - subsidy_ntd) - formal
+    budget = min(subsidy_ntd - formal, max(0, excess))
+    by_identity = {}
+    for row in sorted(stages, key=lambda row: priority[row.stage], reverse=True):
+        projected = min(budget, row.remaining_ntd)
+        budget -= projected
+        by_identity[row.identity] = CustomerCollectionAmount(
+            row.identity, row.nominal_ntd - row.formally_covered_ntd - projected, row.remaining_ntd - projected,
+        )
+    return tuple(by_identity[row.identity] for row in stages)

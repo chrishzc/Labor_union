@@ -1809,11 +1809,17 @@ def _funding_settlements(cursor, identity):
     return project_staff_funding_settlements(cursor.fetchall())
 
 
+def staff_funding_kind_for_bank(format_id: str | None) -> Literal["client", "subsidy"] | None:
+    if format_id in _SINOPAC_PAYOUT_FORMATS:
+        return "client"
+    return "subsidy" if format_id == "taishin" else None
+
+
 def project_staff_funding_settlements(rows):
     paid = {'client': 0, 'subsidy': 0}
     unconfirmed = False
     for row in rows:
-        kind = 'client' if row['format_id'] in _SINOPAC_PAYOUT_FORMATS else {'taishin': 'subsidy'}.get(row['format_id'])
+        kind = staff_funding_kind_for_bank(row['format_id'])
         if kind is None and int(row['settled_ntd']) != 0:
             unconfirmed = True
         if kind:

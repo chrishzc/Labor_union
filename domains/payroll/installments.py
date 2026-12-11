@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
+from collections.abc import Mapping
 
 from domains.payroll.calculation import AssignmentPayrollCandidate
 from domains.payroll.tiered_rates import funding_due_date
@@ -44,6 +46,30 @@ def confirmed_subsidy_installments(total: int, subsidy: int, client_due: date | 
     client_due_date = client_due if client_due is not None else funding_due_date(completed_on, directly_subsidized=False)
     return (PayrollInstallment('client', total - subsidy, client_due_date),
             PayrollInstallment('subsidy', subsidy, funding_due_date(completed_on, directly_subsidized=True)))
+
+
+def allocate_primary_staff_subsidy(
+    subsidy: int, service: Mapping[int, tuple[Decimal, int]], amounts: Mapping[int, int],
+) -> dict[int, int]:
+    """Allocate a new partial split to the longest-serving staff member.
+
+    Preserve fully funded payroll without inventing a self-pay segment. For
+    partial funding do not silently fall back to the next staff member or
+    overdraw the primary owner's entitlement.
+    """
+    total = sum(amounts.values())
+    if subsidy < 0 or subsidy > total:
+        raise ValueError("staff_subsidy_split_amount_conflict")
+    if subsidy == 0:
+        return dict.fromkeys(amounts, 0)
+    if subsidy == total:
+        return dict(amounts)
+    if set(service) != set(amounts) or any(hours <= 0 or days <= 0 for hours, days in service.values()):
+        raise ValueError("staff_subsidy_primary_service_missing")
+    primary = min(service, key=lambda staff_id: (-service[staff_id][0], -service[staff_id][1], staff_id))
+    if amounts[primary] < subsidy:
+        raise ValueError("staff_subsidy_primary_capacity_insufficient")
+    return {staff_id: subsidy if staff_id == primary else 0 for staff_id in amounts}
 
 
 def allocate_historical_subsidy(subsidy: int, days: dict[int, int]) -> dict[int, int]:
