@@ -153,6 +153,8 @@ def test_partial_staff_balance_is_included_by_mysql_without_relisting_paid_or_bl
 
 
 def test_payable_readers_and_export_use_adjusted_amount_with_or_without_a_prior_projection():
+    from infrastructure.mysql.finance_import_repository import _load_client_and_staff_obligations
+    from subsystems.finance_import.identity_maps import _staff_payout_candidates
     from infrastructure.mysql.staff_payout_repository import _query_obligation_rows
     from infrastructure.mysql.staff_payout_self_service_query_repository import _OBLIGATIONS_SQL
 
@@ -160,6 +162,7 @@ def test_payable_readers_and_export_use_adjusted_amount_with_or_without_a_prior_
     connection = _connection()
     try:
         _create_minimum_schema(connection)
+        _create_client_refund_schema(connection)
         with connection.cursor() as cursor:
             cursor.execute("INSERT INTO staff(id,name,identity_card) VALUES (7,'月嫂甲','A123456789')")
             cursor.execute("INSERT INTO orders(case_no,staff_payment_due_date) VALUES ('CASE-RATE','2026-10-15')")
@@ -194,7 +197,15 @@ def test_payable_readers_and_export_use_adjusted_amount_with_or_without_a_prior_
                 row = cursor.fetchone()
                 assert row is not None
                 assert (row['total_payable_ntd'], row['balance_ntd']) == (15600, expected)
+                assert [candidate['amount_due_ntd'] for candidate in _staff_payout_candidates(cursor)] == [expected]
+                [target] = _load_client_and_staff_obligations(cursor, ('rate-adjusted',), False)
+                assert target.remaining_amount == MoneyNTD(expected)
         with connection.cursor() as cursor:
+            # Original projections may still show a balance after a valid owner
+            # amount change. Zero effective amount is not selectable, even then.
+            cursor.execute("UPDATE staff_payable_projections SET net_paid_ntd=15600 WHERE obligation_identity='rate-adjusted'")
+            assert _staff_payout_candidates(cursor) == ()
+            assert _load_client_and_staff_obligations(cursor, ('rate-adjusted',), False) == ()
             cursor.execute("SELECT amount_due_ntd FROM staff_obligations WHERE obligation_identity='rate-adjusted'")
             assert cursor.fetchone() == {"amount_due_ntd": 18000}
     finally:

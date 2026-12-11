@@ -33,7 +33,7 @@ from domains.client_finance.refund_return_review import (
     RefundReturnReviewSelection,
 )
 from infrastructure.mysql.staff_payable_correction_sql import (
-    effective_staff_obligation_amount,
+    effective_staff_obligation_balance,
     selectable_staff_obligation,
 )
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
@@ -1201,12 +1201,12 @@ _CLIENT_OBLIGATIONS_SQL = (
 )
 _STAFF_OBLIGATIONS_SQL = (
     "SELECT obligation.obligation_identity,"
-    "COALESCE(projection.balance_ntd," + effective_staff_obligation_amount("obligation") + ") AS remaining_amount_ntd "
+    f"{effective_staff_obligation_balance('obligation')} AS remaining_amount_ntd "
     "FROM staff_obligations obligation "
     "LEFT JOIN staff_payable_projections projection "
     "ON projection.obligation_identity=obligation.obligation_identity "
     "WHERE obligation.direction='payable_to_staff' AND obligation.status='open' "
-    "AND obligation.amount_due_ntd>0 "
+    f"AND {effective_staff_obligation_balance('obligation')}>0 "
     "AND COALESCE(projection.status,'payable') IN ('payable','partially_paid') "
     "AND " + selectable_staff_obligation("obligation") + " "
     "AND obligation.obligation_identity IN ({}) ORDER BY obligation.obligation_identity"

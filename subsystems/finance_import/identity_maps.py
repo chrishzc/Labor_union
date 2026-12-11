@@ -234,10 +234,13 @@ def _staff_name_identities(cursor: Any) -> dict[str, tuple[int, ...]]:
 
 
 def _staff_payout_candidates(cursor: Any) -> tuple[dict[str, Any], ...]:
+    from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_balance
+
+    balance = effective_staff_obligation_balance("obligation")
     cursor.execute(
-        """SELECT obligation.staff_id, staff.name, obligation.case_no,
+        f"""SELECT obligation.staff_id, staff.name, obligation.case_no,
                   obligation.obligation_identity,
-                  COALESCE(projection.balance_ntd, obligation.amount_due_ntd) AS amount_due_ntd,
+                  {balance} AS amount_due_ntd,
                   obligation.due_date
            FROM staff_obligations obligation
            JOIN staff staff ON staff.id=obligation.staff_id
@@ -245,7 +248,7 @@ def _staff_payout_candidates(cursor: Any) -> tuple[dict[str, Any], ...]:
              ON projection.obligation_identity=obligation.obligation_identity
            WHERE obligation.direction='payable_to_staff'
              AND obligation.status<>'cancelled'
-             AND obligation.amount_due_ntd>0
+             AND {balance}>0
              AND (projection.status IS NULL OR projection.status IN ('payable','partially_paid'))
            ORDER BY obligation.staff_id, obligation.obligation_identity"""
     )
