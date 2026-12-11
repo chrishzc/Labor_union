@@ -948,12 +948,13 @@ def test_historical_payroll_via_real_browser(mysql_connection, monkeypatch, tmp_
                 close_case = page.get_by_role("button", name="關閉案件", exact=True)
                 if close_case.count():
                     close_case.first.click()
-                # "進階查詢" and "查未列入原因" are toggles whose open state
-                # survives the hash-only navigation; only open them when closed.
-                advanced_toggle = page.get_by_role("button", name="進階查詢")
-                if advanced_toggle.get_attribute("aria-expanded") != "true":
-                    advanced_toggle.click()
-                    expect(page.get_by_text("查未列入原因", exact=True)).to_be_visible(timeout=20000)
+                # The monthly workspace shows historical lookup in the cash tab.
+                # On hash-only navigation the tab and lookup may already be active.
+                cash_tab = page.get_by_role("tab", name="已核銷收付款", exact=True)
+                if cash_tab.get_attribute("aria-selected") != "true":
+                    cash_tab.click()
+                expect(cash_tab).to_have_attribute("aria-selected", "true")
+                expect(page.get_by_text("查未列入原因", exact=True)).to_be_visible(timeout=20000)
                 keyword = page.get_by_label("案號、月嫂完整姓名或公會編號")
                 if not keyword.is_visible():
                     page.get_by_text("查未列入原因", exact=True).click()

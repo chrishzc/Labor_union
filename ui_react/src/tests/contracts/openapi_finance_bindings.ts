@@ -1,5 +1,6 @@
 import { StaffPerformanceSchema } from '../../api/reports/staff_performance_client';
 import type { z } from 'zod';
+import { OpenAccountingRefreshSchema } from '../../api/finance_import/monthly_accounting_client';
 import {
   CasePricingPreviewSchema, CasePricingSchema, PricingCatalogSchema, PricingReceiptSchema,
 } from '../../api/client_finance/accounting_pricing_client';
@@ -58,6 +59,7 @@ export const financeContractBindings = [
     response('post', receipts + action + '/preview', 'ClientReceiptPreviewView', ClientReceiptPreviewSchema),
     response('post', receipts + action + '/apply', 'ClientReceiptReceiptView', ClientReceiptReceiptSchema),
   ]),
+  response('post', '/api/v1/finance/accounting/refresh-open', 'OpenAccountingRefreshView', OpenAccountingRefreshSchema),
   response('get', imports + '/accounting/case-list', 'FinanceCaseListPageView', financeCaseListSchema),
   response('get', caseAccounting + '/subsidy-plan', 'CaseSubsidyPlanView', CaseSubsidyPlanSchema),
   response('post', caseAccounting + '/subsidy-plan/preview', 'SubsidyPlanPreviewView', SubsidyPlanPreviewSchema),

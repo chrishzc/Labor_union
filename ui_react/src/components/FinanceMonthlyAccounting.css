@@ -15,7 +15,7 @@
 
 .finance-monthly{grid-template-columns:minmax(0,1fr)}
 .finance-monthly .finance-month-summary-due{grid-template-columns:repeat(2,minmax(0,1fr))}
-.finance-monthly .finance-month-summary-cash{grid-template-columns:repeat(3,minmax(0,1fr))}
+.finance-monthly .finance-month-summary-cash{grid-template-columns:repeat(2,minmax(0,1fr))}
 .finance-heading-actions{display:flex;align-items:center;gap:10px;margin-left:auto}
 .finance-modal-backdrop{position:fixed;inset:0;background-color:rgba(30,27,25,0.45);backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;z-index:1000}
 .finance-modal-card{width:100%;max-width:440px;background-color:#ffffff;border-radius:16px;padding:24px 28px;box-shadow:0 16px 36px rgba(74,69,67,0.16);border:1px solid #f2e2dc;display:flex;flex-direction:column;gap:16px;text-align:left}
@@ -26,27 +26,27 @@
 .finance-modal-actions{display:flex;justify-content:flex-end;gap:12px;margin-top:8px}
 @media(max-width:560px){.finance-monthly .finance-month-summary{grid-template-columns:1fr}}
 
-.finance-forecast-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: end;
-  justify-content: space-between;
+.finance-month-controls {
+  display: grid;
   gap: 12px;
 }
+.finance-month-controls-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid #f3e9de;
+}
+.finance-month-controls-footer small { color: #74593f; }
+.finance-forecast-list .finance-month-controls-footer { margin-bottom: 12px; }
 .finance-forecast-months { display: flex; flex-wrap: wrap; gap: 8px; }
 .finance-forecast-months button { border-radius: 999px; white-space: nowrap; }
 .finance-forecast-months button[aria-pressed="true"] {
   background: #fff0e8;
   border-color: #ab482d;
   color: #923d23;
-}
-.finance-forecast-controls label { display: grid; gap: 6px; font-size: .875rem; }
-.finance-forecast-controls select {
-  font: inherit;
-  background: #fff;
-  border: 1px solid #dec8bd;
-  border-radius: 8px;
-  padding: 9px 12px;
 }
 .finance-monthly .finance-forecast-summary {
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -59,18 +59,13 @@
 .finance-forecast-summary strong { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .finance-forecast-list .finance-section-heading { flex-wrap: wrap; }
 .finance-forecast-table { min-width: 520px; white-space: nowrap; }
-.finance-forecast-table .finance-forecast-selected > th,
-.finance-forecast-table .finance-forecast-selected > td { background: #fff8f4; }
+.finance-forecast-table tfoot { background: #fff8f4; font-weight: 700; }
 .finance-forecast-detail-table { min-width: 620px; }
 .finance-forecast-detail-table small { display: block; margin-top: 2px; }
 .finance-forecast-disclosure > summary { cursor: pointer; color: #74593f; }
-.finance-forecast-disclosure > summary:focus-visible,
-.finance-forecast-disclosure-toggle:focus-visible { outline: 3px solid #b66d49; outline-offset: 3px; }
+.finance-forecast-disclosure > summary:focus-visible { outline: 3px solid #b66d49; outline-offset: 3px; }
 .finance-forecast-disclosure[open] > summary { margin-bottom: 12px; }
-.finance-forecast-disclosure-toggle { display: inline-flex; align-items: center; gap: 8px; }
-.finance-forecast-disclosure-toggle::before { content: '▸'; }
-.finance-forecast-disclosure-toggle[aria-expanded="true"]::before { content: '▾'; }
-.finance-monthly-advanced { display: grid; gap: 12px; margin-top: 12px; }
+.finance-monthly-progress { display: grid; gap: 12px; }
 @media (max-width: 680px) {
   .finance-monthly .finance-forecast-summary { grid-template-columns: 1fr; }
   .finance-forecast-list .finance-heading-actions { margin-left: 0; }

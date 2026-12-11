@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Literal, Protocol
 
 
 class TransactionConnection(Protocol):
@@ -23,7 +23,7 @@ class MySqlUnitOfWork:
         self._connection.begin()
         return self
 
-    def __exit__(self, exception_type, exception, traceback) -> bool:
+    def __exit__(self, exception_type, exception, traceback) -> Literal[False]:
         if exception_type is not None or not self._committed:
             self.rollback()
         return False

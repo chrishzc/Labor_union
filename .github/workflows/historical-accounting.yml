@@ -60,6 +60,7 @@ jobs:
         run: >-
           python -m pytest -vv
           tests/domains/finance-import/subsystems/finance-import/integration/test_statement_workspace.py
+          tests/domains/finance-import/subsystems/finance-import/integration/test_open_accounting_refresh.py
           tests/domains/finance-import/subsystems/finance-import/integration/test_finance_import_query.py
           tests/domains/finance-import/subsystems/finance-import/integration/test_finance_import_staging.py
           tests/domains/staff-payables/subsystems/staff-payables/integration/test_staff_payout_repository_recovery.py
@@ -262,6 +263,7 @@ jobs:
         run: >-
           python -m pytest -vv
           tests/domains/orders/subsystems/orders/integration/test_accounting_change_reconciliation_mysql.py::test_unpaid_due_date_backfill_is_repeatable_and_never_changes_amounts
+          tests/domains/orders/subsystems/orders/integration/test_accounting_change_reconciliation_mysql.py::test_refresh_open_http_repairs_dates_but_never_writes_root_closed_paid_or_inactive_rows
           tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounting_due_date_sql.py
           tests/domains/payroll/subsystems/payroll/integration/test_projected_payroll_terms_due_dates.py
       - name: Verify historical completed correction against whole-case cash

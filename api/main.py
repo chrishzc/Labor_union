@@ -59,6 +59,7 @@ from api.routes import (
     file_settings,
     data_browser_admin,
     finance_import,
+    open_accounting_refresh,
     hcm_import,
     historical_order_adoption,
     historical_calendar_assignment_remediation,
@@ -400,6 +401,7 @@ app.include_router(contracts.router)
 app.include_router(controlled_files.router)
 app.include_router(file_settings.router)
 app.include_router(finance_import.router)
+app.include_router(open_accounting_refresh.router)
 app.include_router(hcm_import.router)
 app.include_router(client_beclass_import.router)
 app.include_router(import_field_issues.router)

@@ -127,6 +127,7 @@ def sync_unpaid_case_due_dates(
     cursor: Any, case_no: str, *, completed: bool = False, only_missing: bool = False,
     projected_root_due: date | None = None, actor: str = "schedule-due-date",
     dry_run: bool = False, include_staff: bool = True, include_refunds: bool = True,
+    include_cancelled_refunds: bool = False,
 ) -> DueDateChanges:
     """Reschedule only unpaid dates inside the caller's transaction.
 
@@ -153,15 +154,15 @@ def sync_unpaid_case_due_dates(
     end = order["effective_end_date"]
     open_case = status in _STAFF_ACTIVE
     completed_case = (completed or only_missing) and status in _COMPLETED_SERVICE
-    cancelled_backfill = only_missing and status in _CANCELLED_SERVICE
+    cancelled_refund = (only_missing or include_cancelled_refunds) and status in _CANCELLED_SERVICE
     orders = staff = installments = refunds = 0
     if include_staff and end is not None and (open_case or completed_case):
         orders, staff, installments = _sync_staff_dates(
             cursor, order, end, projected_root_due, only_missing=only_missing, dry_run=dry_run,
         )
-    if include_refunds and (cancelled_backfill or ((open_case or completed_case) and end is not None)):
+    if include_refunds and (cancelled_refund or ((open_case or completed_case) and end is not None)):
         refunds = _sync_general_refunds(
-            cursor, case_no, end, cancelled=cancelled_backfill,
+            cursor, case_no, end, cancelled=cancelled_refund,
             only_missing=only_missing, actor=actor, dry_run=dry_run,
         )
     return DueDateChanges(orders, staff, installments, refunds)

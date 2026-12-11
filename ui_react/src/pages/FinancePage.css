@@ -1,3 +1,10 @@
+.finance-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+}
+
 /**
  * File: FinancePage.css
  * Description: 定義 財務查詢與對帳工作台 Nurture Core 蜜桃珊瑚暖色系視覺樣式、KPI 網格、資料清冊與對帳流水線。

@@ -88,10 +88,14 @@ describe('FinancePage query and guarded import presentation', () => {
     const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     window.history.replaceState(null, '', '#finance?tab=monthly');
     render(<FinancePage />);
-    fireEvent.click(await screen.findByRole('button', { name: '進階查詢' }));
-    fireEvent.click(await screen.findByRole('button', { name: '展開明細' }));
+    fireEvent.change(screen.getByLabelText('起始月份'), { target: { value: '2026-09' } });
+    fireEvent.change(screen.getByLabelText('結束月份'), { target: { value: '2026-09' } });
+    fireEvent.click(screen.getByRole('button', { name: '查詢' }));
+    fireEvent.click(screen.getByRole('tab', { name: '到期款進度' }));
+    await screen.findByText('去敏人員');
     expect(screen.getByText('去敏人員')).toBeVisible();
     expect(screen.queryByText(/000012345678|MOCK-ID-001/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('tab', { name: '帳戶備款明細' }));
     fireEvent.click(screen.getByRole('button', { name: '匯出應付帳款 Excel（會計十欄版）' }));
     fireEvent.change(screen.getByLabelText('選擇出款月份'), { target: { value: '2026-09' } });
     fireEvent.click(screen.getByRole('button', { name: '確認匯出 Excel' }));

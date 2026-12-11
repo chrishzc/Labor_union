@@ -1278,6 +1278,16 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_advance_ref
         assert refund_app.apply(request) == receipt
         assert cash_snapshot(connection) == settled_snapshot
 
+        if sinopac_first and staff_payout_at == 'last':
+            from infrastructure.mysql.open_accounting_refresh_repository import MySqlOpenAccountingRefreshRepository
+            from subsystems.finance_import.open_accounting_refresh import refresh_open_accounting
+
+            report = refresh_open_accounting(MySqlOpenAccountingRefreshRepository(connection), actor="test-admin")
+            assert report.failed_cases == 0
+            general = next(item for item in workspace.query(_CASE_NO).client_items if item.identity == refund_identity)
+            assert (general.due_date, general.actual_ntd, general.remaining_ntd) == ('2026-11-15', 2400, 0)
+            assert cash_snapshot(connection) == settled_snapshot
+
     def apply_taishin():
         plan = app.preview_batch(batch, CorrelationId('advance-taishin-payout'))
         assert len(plan.dispatchable_rows) == 1, (
@@ -1914,4 +1924,85 @@ def test_unpaid_due_date_backfill_is_repeatable_and_never_changes_amounts(connec
         assert guarded.orders == guarded.staff_obligations == guarded.installments == 0
         cursor.execute("SELECT due_date,amount_due_ntd FROM staff_obligations WHERE obligation_identity=%s", (identity,))
         assert cursor.fetchone() == {"due_date": None, "amount_due_ntd": original}
+    assert cash_snapshot(connection) == cash
+
+
+def test_refresh_open_http_repairs_dates_but_never_writes_root_closed_paid_or_inactive_rows(connection):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from api.dependencies.admin_auth import AdminPrincipal, require_admin
+    from api.routes.open_accounting_refresh import get_open_accounting_refresh_repository, router
+    from infrastructure.mysql.open_accounting_refresh_repository import MySqlOpenAccountingRefreshRepository
+
+    change_fee(connection, 1500, "initialize-payroll-for-open-refresh")
+    cash = cash_snapshot(connection)
+    with connection.cursor() as cursor:
+        cursor.execute("UPDATE orders SET staff_payment_due_date=NULL WHERE case_no=%s", (_CASE_NO,))
+        cursor.execute(
+            "UPDATE staff_obligations SET due_date=NULL WHERE case_no=%s AND status='open'", (_CASE_NO,),
+        )
+    connection.commit()
+    repo = MySqlOpenAccountingRefreshRepository(connection)
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_admin] = lambda: AdminPrincipal(
+        None, "acceptance", "Acceptance", "viewer", capabilities=frozenset({"system.administration"}),
+    )
+    app.dependency_overrides[get_open_accounting_refresh_repository] = lambda: repo
+
+    def dates():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT o.staff_payment_due_date,s.due_date,s.amount_due_ntd,s.status FROM orders o "
+                "JOIN staff_obligations s ON s.case_no=o.case_no WHERE o.case_no=%s ORDER BY s.obligation_identity",
+                (_CASE_NO,),
+            )
+            return cursor.fetchall()
+
+    with TestClient(app) as client:
+        def refresh():
+            response = client.post("/api/v1/finance/accounting/refresh-open")
+            assert response.status_code == 200, response.text
+            return response.json()["data"]
+
+        assert refresh()["updated_cases"] == 1
+        assert {row["staff_payment_due_date"] for row in dates()} == {date(2026, 11, 15)}
+        assert any(row["due_date"] == date(2026, 11, 15) for row in dates() if row["status"] == "open")
+        assert refresh()["updated_cases"] == 0
+
+        with connection.cursor() as cursor:
+            # Simulate the stored representation of historical payout evidence.
+            # Leave the obligation open, as it would be after a partial payout.
+            cursor.execute(
+                "UPDATE staff_obligations SET payout_history_exists=1,due_date='2026-10-15' "
+                "WHERE case_no=%s AND status='open'", (_CASE_NO,),
+            )
+            cursor.execute("UPDATE orders SET staff_payment_due_date='2026-10-15' WHERE case_no=%s", (_CASE_NO,))
+        connection.commit()
+        paid_before = dates()
+        assert refresh()["updated_cases"] == 0
+        assert dates() == paid_before
+
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE staff_obligations SET payout_history_exists=0 WHERE case_no=%s", (_CASE_NO,))
+            # A valid legacy Root accounting close retains historic balances as evidence.
+            cursor.execute(
+                "INSERT INTO finance_case_accounting_markers "
+                "(case_no,reason,actor,source_versions,accounting_snapshot,operation_key) "
+                "VALUES(%s,'歷史核銷已確認','root','{}',%s,'test-refresh-root-close')",
+                (_CASE_NO, json.dumps({"amounts": []})),
+            )
+        connection.commit()
+        assert refresh()["skipped_root_settled_cases"] == 1
+        assert dates() == paid_before
+        with connection.cursor() as cursor:
+            cursor.execute("DELETE FROM finance_case_accounting_markers WHERE case_no=%s", (_CASE_NO,))
+            cursor.execute("UPDATE orders SET staff_payment_due_date=NULL WHERE case_no=%s", (_CASE_NO,))
+            cursor.execute("UPDATE staff_obligations SET status='cancelled',amount_due_ntd=0 WHERE case_no=%s", (_CASE_NO,))
+            cursor.execute("UPDATE client_obligations SET status='cancelled',amount_due_ntd=0 WHERE case_no=%s", (_CASE_NO,))
+        connection.commit()
+        closed_before = dates()
+        assert refresh()["scanned_open_cases"] == 0
+        assert dates() == closed_before
     assert cash_snapshot(connection) == cash
