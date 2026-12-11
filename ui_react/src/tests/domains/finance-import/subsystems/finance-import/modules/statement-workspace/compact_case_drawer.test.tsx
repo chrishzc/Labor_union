@@ -2295,7 +2295,10 @@ it.skipIf(!historicalContractPath)('隔離 MySQL 帳務 API 原回應經 strict 
     expect(formal.expected_ntd).toBe(28000);
     expect(formal.due_date).toBe('2026-11-05');
     const drawer=within(screen.getByRole('region',{name:'月嫂薪資與核銷明細'}));
-    const original=drawer.getByText(formal.party,{exact:true}).closest('tbody');
+    expect(formal.staff_union_no).toBeNull();
+    const owner=drawer.getByText(`未設定 ${formal.party}`,{exact:true});
+    expect(owner).toHaveAttribute('scope','rowgroup');
+    const original=owner.closest('tbody');
     expect(original).toHaveTextContent('NT$ 28,000');
     expect(original).toHaveTextContent('2026-11-03');
     expect(registry.getByText(`已建立應付 · ${formal.party}／${formal.label}：28,000 元，應付日 2026-11-05 · 已核銷 0 元／剩餘 28,000 元`)).toBeVisible();
@@ -2397,8 +2400,19 @@ it.skipIf(!subsidyCoverageContractPath)('隔離 MySQL 期別歧義由正式 API 
   wrapper(<FinanceCaseAccounting initialCase={currentCase} embedded/>);
   expect(await screen.findByText('本案已有多筆補助出款，原紀錄無法確認各筆抵充哪些款項。')).toBeVisible();
   const drawer=within(screen.getByRole('region',{name:'客戶收款與補助退款明細'}));
-  expect(drawer.getAllByText('待收 NT$ 6,000')).toHaveLength(2);
-  expect(drawer.queryByText(/補助抵充 NT\$/)).not.toBeInTheDocument();
+  // 正式抵充還沒分配，但方案一不能把補助算成客戶欠款。
+  const incoming=decoded.client_items.filter(item=>item.direction==='receivable');
+  expect(decoded.client_net_payable_ntd).toBe(36000);
+  expect(incoming.reduce((total,item)=>total+Number(item.actual_ntd),0)).toBe(36000);
+  const formalOpen=incoming.filter(item=>Number(item.remaining_ntd)>0);
+  expect(formalOpen.map(item=>[item.payment_stage,item.remaining_ntd,item.subsidy_covered_ntd]))
+   .toEqual([['first',6000,0],['second',6000,0]]);
+  for(const [stage,cash] of [['第一期','4,000'],['第二期','27,000']] as const){
+   const row=drawer.getByRole('row',{name:new RegExp(`^${stage}`)});
+   expect(row).toHaveTextContent(`已收 NT$ ${cash}`);
+   expect(row).toHaveTextContent('自備款已繳齊');
+  }
+  expect(drawer.queryByText(/待收 NT\$|補助抵充 NT\$/)).not.toBeInTheDocument();
  }finally{request.mockRestore();token.mockRestore();}
 });
 
