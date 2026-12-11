@@ -2,6 +2,7 @@
 from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Callable, Protocol, cast
+from domains.client_finance.obligation_balance_projection import CustomerCollectionAmount
 from domains.client_finance.obligation_planning import ClientSubsidyReturnPlan
 from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
 from domains.payroll.installments import PayrollInstallment
@@ -203,6 +204,8 @@ class CaseAccounting:
     subsidy_pending_reason: str | None = None
     staff_accounting_availability: tuple[StaffAccountingAvailability, ...] = ()
     full_subsidy_client_cash: FullSubsidyClientCash | None = None
+    client_net_payable_ntd: int | None = None
+    customer_collection: tuple[CustomerCollectionAmount, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -541,6 +544,7 @@ class AccountingWorkspace:
             subsidy_advance_due_date(terms.service_end_date).isoformat()
             if include_sources and subsidy and subsidy > 0 and terms.service_end_date else None
         )
+        projected_collection = {row.identity: row for row in collection.customer_collection}
         return CaseAccounting(
             case_no, client_name,
             sum(item.expected_ntd for item in incoming) if incoming else None,
@@ -551,7 +555,8 @@ class AccountingWorkspace:
             (*client_transactions, *staff_transactions), tuple(warnings),
             banks,
             marker if include_sources else None,
-            sum(item.remaining_ntd for item in incoming) if incoming else None,
+            sum(projected_collection[item.identity].remaining_ntd if item.identity in projected_collection
+                else item.remaining_ntd for item in incoming) if incoming else None,
             sum(item.remaining_ntd for item in outgoing) if outgoing else None,
             collection.staff_total, collection.customer_amount, collection.fully_received, collection.subsidy, scheme, cash_flows, cash_net,
             0 if full_subsidy and not conflict else (
@@ -561,6 +566,8 @@ class AccountingWorkspace:
             scheme_pending_reason=collection.scheme_reason, scheme_evidence_identities=collection.scheme_sources,
             reconciled_subsidy_evidence=evidence if include_sources else None,
             scheme_case_total_ntd=collection.scheme_total,
+            client_net_payable_ntd=collection.client_net_payable_ntd,
+            customer_collection=collection.customer_collection,
             full_subsidy_client_cash=collection.full_subsidy_client_cash,
             customer_paid_ntd=collection.customer_paid, funding=funding,
             cancellation_settlement=cancellation_settlement,

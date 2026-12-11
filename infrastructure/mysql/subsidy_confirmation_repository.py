@@ -8,6 +8,7 @@ owner; public manual commands cannot claim that source namespace.
 from dataclasses import dataclass, replace
 from collections.abc import Mapping
 from datetime import date
+from decimal import Decimal
 from typing import Any, cast
 
 from pymysql.cursors import Cursor, DictCursor
@@ -17,12 +18,15 @@ from domains.finance_import.planning import (
     STAFF_FUNDING_SEGMENT_SUBSIDY_EVIDENCE, StaffSubsidyCaseCandidate, SubsidyConfirmationPreflight,
 )
 from domains.finance_import.transaction_classifier import TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON
-from domains.payroll.installments import PayrollInstallment, confirmed_subsidy_installments
+from domains.payroll.installments import (
+    PayrollInstallment, allocate_primary_staff_subsidy, confirmed_subsidy_installments,
+)
 from shared_kernel.fingerprints import fingerprint_payload
 from shared_kernel.identities import CorrelationId, IdempotencyKey
 from shared_kernel.money import MoneyNTD
 from subsystems.finance_import.accounting_workspace import CaseAccounting, SubsidyPlanPreview, SubsidyPlanStaffInstallments
 from subsystems.finance_import.query import StaffSubsidyManualReviewQualification, StaffSubsidyReviewTarget
+from subsystems.staff_payables.case_accounting_query import StaffAccountingItem, StaffFundingPortion
 
 
 def qualify_staff_subsidy_manual_review(
@@ -506,6 +510,64 @@ def persist_confirmed_refund(connection, case_no, plan, actor, key, correlation,
             persist_subsidy_return_plan(cursor, command)
 
 
+def _preview_unpaid_primary_installments(
+    cursor: DictCursor,
+    roots: tuple[Mapping[str, Any], ...],
+    case: CaseAccounting,
+    completed_on: date,
+    items: dict[str, StaffAccountingItem],
+    schedules: dict[str, tuple[StaffFundingPortion, ...]],
+    *,
+    for_update: bool,
+) -> tuple[tuple[SubsidyPlanStaffInstallments, ...], str | None]:
+    from infrastructure.mysql.payroll_installments import is_unpaid_client_only_installment
+
+    cursor.execute(
+        "SELECT p.obligation_identity,p.staff_id,"
+        "(SELECT COUNT(DISTINCT d.work_date) FROM staff_schedule d "
+        "WHERE d.case_no=p.case_no AND d.staff_id=p.staff_id AND d.assignment_id=p.assignment_id "
+        "AND d.effective_marker=1 AND d.is_work_day=1) AS service_days,"
+        "(SELECT SUM(COALESCE(d.service_hours_override,o.service_hours_per_day)) FROM staff_schedule d "
+        "WHERE d.case_no=p.case_no AND d.staff_id=p.staff_id AND d.assignment_id=p.assignment_id "
+        "AND d.effective_marker=1 AND d.is_work_day=1) AS service_hours "
+        "FROM staff_obligations p JOIN orders o ON o.case_no=p.case_no "
+        "WHERE p.case_no=%s AND p.obligation_kind='service_pay' AND p.status='open'",
+        (case.case_no,),
+    )
+    by_identity = {str(row["obligation_identity"]): row for row in cursor.fetchall()}
+    if set(items) != set(by_identity) or any(item.settled or item.expected_ntd <= 0 for item in items.values()):
+        return (), "staff_subsidy_primary_service_missing"
+    totals: dict[int, int] = {}
+    measures: dict[int, tuple[Decimal, int]] = {}
+    for identity, item in items.items():
+        row = by_identity[identity]
+        staff = int(row["staff_id"])
+        hours, days = measures.get(staff, (Decimal(0), 0))
+        count, duration = row["service_days"], row["service_hours"]
+        if not count or not duration:
+            return (), "staff_subsidy_primary_service_missing"
+        measures[staff] = (hours + Decimal(str(duration)), days + int(count))
+        totals[staff] = totals.get(staff, 0) + item.expected_ntd
+        if schedules[identity] and not is_unpaid_client_only_installment(
+            cursor, identity, item.expected_ntd, for_update=for_update,
+        ):
+            return (), "staff_installment_funding_unconfirmed"
+    try:
+        allocations = allocate_primary_staff_subsidy(int(case.subsidy_ntd or 0), measures, totals)
+    except ValueError as error:
+        return (), str(error)
+    result = []
+    for root in roots:
+        identity = str(root["obligation_identity"])
+        staff = int(by_identity[identity]["staff_id"])
+        total = items[identity].expected_ntd
+        share = min(total, allocations[staff])
+        allocations[staff] -= share
+        portions = confirmed_subsidy_installments(total, share, root["due_date"], completed_on)
+        result.append(SubsidyPlanStaffInstallments(identity, portions, bool(schedules[identity])))
+    return tuple(result), None
+
+
 def _preview_multi_staff_installments(
     cursor: Cursor,
     roots: tuple[Mapping[str, Any], ...],
@@ -526,14 +588,25 @@ def _preview_multi_staff_installments(
 
     plans = []
     fully_funded = case.full_subsidy and case.subsidy_ntd == case.staff_receivable_ntd
+    schedules = {
+        identity: query_staff_funding_portions(
+            cursor, identity, lock=for_update, settled_total=item.actual_ntd, amount_total=item.expected_ntd,
+        )
+        for identity, item in items.items()
+    }
+    if any(portion.remaining_ntd is None for schedule in schedules.values() for portion in schedule):
+        return (), 'staff_installment_funding_unconfirmed'
+    if (not bank_candidate and not fully_funded and case.subsidy_ntd and case.subsidy_ntd > 0
+            and all(not item.has_payment and item.actual_ntd == 0 for item in items.values())
+            and not any(p.funding_kind == 'subsidy' and p.amount_ntd > 0
+                        for schedule in schedules.values() for p in schedule)):
+        return _preview_unpaid_primary_installments(
+            cast(DictCursor, cursor), roots, case, completed_on, items, schedules, for_update=for_update,
+        )
     for root in roots:
         identity = str(root['obligation_identity'])
         item = items[identity]
-        existing = query_staff_funding_portions(
-            cursor, identity, lock=for_update, settled_total=item.actual_ntd, amount_total=item.expected_ntd,
-        )
-        if any(portion.remaining_ntd is None for portion in existing):
-            return (), 'staff_installment_funding_unconfirmed'
+        existing = schedules[identity]
         replace_client_only = (
             fully_funded and bool(existing) and not bank_candidate
             and is_unpaid_client_only_installment(cursor, identity, item.expected_ntd, for_update=for_update)

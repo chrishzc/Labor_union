@@ -16,6 +16,7 @@ class StaffAccountingAvailability:
     estimated_subsidy_date: str | None = None
     recorded_due_date: str | None = None
     estimated_amount_ntd: int | None = None
+    service_days: int | None = None
     staff_union_no: str | None = None
 
 
@@ -46,6 +47,7 @@ class StaffAccountingItem:
     funding_portions: tuple[StaffFundingPortion, ...] = ()
 
     root_settled_ntd: int = 0
+    service_days: int | None = None
     staff_id: int | None = None
     staff_union_no: str | None = None
 
@@ -68,3 +70,6 @@ class StaffAccountingTransaction:
     bank: str | None
     bank_amount_ntd: int | None = None
     transfer_fee_ntd: int | None = None
+    funding_kind: Literal["client", "subsidy"] | None = None
+    combined_payout: bool = False
+    payout_event_identity: str | None = None

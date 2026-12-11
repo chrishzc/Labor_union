@@ -1,8 +1,11 @@
 """Canonical collection and confirmed subsidy decisions shared by list and drawer."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+from domains.client_finance.obligation_balance_projection import (
+    CustomerCollectionAmount, CustomerCollectionStage, project_customer_subsidy_collection,
+)
 from domains.client_finance.subsidy_coverage import FullSubsidyClientCash, is_full_subsidy_case
 from domains.finance_import.statement_archive import (
     CaseArrangement, CaseSubsidyPlan, CollectionProgress, CollectionStageSource,
@@ -32,6 +35,8 @@ class CaseCollectionAccounting:
     collection_progress: CollectionProgress
     ongoing_completed: bool
     full_subsidy_client_cash: FullSubsidyClientCash | None = None
+    client_net_payable_ntd: int | None = None
+    customer_collection: tuple[CustomerCollectionAmount, ...] = ()
 
 
 def resolve_case_collection(
@@ -167,6 +172,9 @@ def resolve_case_collection(
         funding_conflict
         or (direct and (not direct_ready or saved_scheme not in (None, "direct")))
         or (full_subsidy and saved_scheme == "direct" and not full_direct_ready)
+        or (saved_scheme == "direct" and bool(
+            evidence.ambiguous or evidence.government_received or evidence.staff_payouts or evidence.customer_refunds
+        ))
     )
     scheme, scheme_reason, scheme_sources = "unknown", None, ()
     if conflict:
@@ -188,8 +196,57 @@ def resolve_case_collection(
         else:
             scheme_reason = "subsidy_confirmation_evidence_changed"
             conflict = True
-    progress = (CollectionProgress("scheme", True) if full_subsidy and not funding_conflict
-                else current_collection_progress(collection_sources, historical=terms.historical_stages))
+    legacy_customer_clear = fully_received is True or coverage_settles_collection
+    net_payable = (
+        scheme_total - subsidy
+        if scheme_total is not None and subsidy is not None and 0 <= subsidy <= scheme_total
+        else None
+    )
+    # Only the effective saved scheme may change collection. In particular, a
+    # guessed split from customer cash alone never excuses an unpaid stage.
+    projection: tuple[CustomerCollectionAmount, ...] = ()
+    # A verified gross stage schedule can consist of a single obligation.
+    # For incomplete schedules without that gross proof, do not assume that a
+    # missing customer stage has no balance.
+    stages_prove_total = scheme_total is not None and sum(item.expected_ntd for item in stages) == scheme_total
+    if (scheme in {"split", "direct"} and (saved_scheme == scheme or direct)
+            and (complete_terms or stages_prove_total)
+            and scheme_total is not None and subsidy is not None and not evidence.ambiguous):
+        projection = project_customer_subsidy_collection(
+            tuple(CustomerCollectionStage(
+                item.identity, item.payment_stage, item.expected_ntd, item.remaining_ntd, item.subsidy_covered_ntd,
+            ) for item in stages if item.direction == "receivable" and item.payment_stage is not None),
+            case_total_ntd=scheme_total, subsidy_ntd=subsidy,
+        )
+    projected_sources = collection_sources
+    if projection:
+        by_identity = {row.identity: row for row in projection}
+        by_stage = {item.payment_stage: by_identity[item.identity] for item in stages if item.identity in by_identity}
+        projected_sources = tuple(
+            replace(source, expected_ntd=amount.expected_ntd, collection_remaining_ntd=amount.remaining_ntd)
+            if (amount := by_stage.get(source.stage)) is not None else source for source in collection_sources
+        )
+        fully_received = all(
+            by_identity[item.identity].remaining_ntd == 0 if item.identity in by_identity else item.remaining_ntd == 0
+            for item in customer_items
+        )
+    # A split's collection can be clear while the original, formal government
+    # / staff settlement still must be tracked on the ongoing list.
+    split_formally_covered = (
+        fully_received is True and bool(projection) and subsidy is not None
+        and sum(item.subsidy_covered_ntd for item in stages) == subsidy
+    )
+    ongoing_customer_clear = (
+        (legacy_customer_clear or split_formally_covered) if scheme == "split" else fully_received is True
+    )
+    progress = (
+        CollectionProgress("scheme", True) if full_subsidy and not funding_conflict
+        else current_collection_progress(
+            projected_sources, historical=terms.historical_stages or (bool(projection) and stages_prove_total),
+        )
+    )
+    if (projection or (full_subsidy and scheme in {"split", "direct"})) and progress.stage == "scheme" and progress.sources_complete:
+        progress = replace(progress, remaining_ntd=0, customer_subsidy_cleared=True)
     if not progress.sources_complete and not pending_reasons:
         if terms.historical_stages and not customer_items:
             pending_reasons.append("historical_client_period_evidence_missing")
@@ -201,10 +258,10 @@ def resolve_case_collection(
         scheme_total, scheme, scheme_reason, scheme_sources, conflict, direct_ready,
         tuple(pending_reasons),
         progress,
-        (fully_received is True or (scheme == "split" and coverage_settles_collection)) and (
+        ongoing_customer_clear and (
             (direct and scheme == "direct") or (saved_scheme is not None and scheme == saved_scheme)
         ),
-        cash,
+        cash, net_payable, projection,
     )
 
 
@@ -221,6 +278,8 @@ def historical_obligations_mismatch(
     scheme, subsidy = collection.scheme, collection.subsidy
     if net_client_billed > gross_total:
         return True
-    if subsidy == 0 or (subsidy is not None and subsidy > 0 and scheme in {"advance", "direct"}):
+    if subsidy == 0 or (subsidy is not None and subsidy > 0 and scheme == "advance"):
         return net_client_billed != gross_total
-    return subsidy is not None and subsidy > 0 and scheme == "split" and net_client_billed != max(0, gross_total - subsidy)
+    if subsidy is not None and subsidy > 0 and scheme in {"split", "direct"}:
+        return net_client_billed not in (gross_total, max(0, gross_total - subsidy))
+    return False

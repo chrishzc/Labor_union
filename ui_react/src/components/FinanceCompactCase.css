@@ -555,3 +555,23 @@
 
 .finance-subsidy-summary-card{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 14px;padding:12px 16px;margin:0 0 12px;border:1px solid var(--md-sys-color-outline-variant,#e8ded3);border-radius:8px;background:#faf7f2;color:var(--md-sys-color-on-surface,#1e1b19)}
 .finance-subsidy-summary-card strong{font-size:1rem}
+
+/* Case accounting drawer: keep all three sections within the desktop panel. */
+.finance-accounting-equation{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr) auto minmax(0,1fr);gap:8px;align-items:center;margin-bottom:16px}
+.finance-compact-case .finance-case-periods{width:100%;min-width:0}
+.finance-compact-case .finance-case-periods :is(th,td){overflow-wrap:anywhere;padding:10px 7px}
+.finance-compact-case .finance-case-periods button{white-space:normal}
+.finance-plan-summary-line,.finance-compact-plan>.finance-plan-summary-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.finance-compact-plan>.finance-plan-summary-line{display:flex;flex-wrap:wrap}
+.finance-plan-summary-line p{margin:0}
+.finance-subsidy-refund-row{background:#fff7e9}
+.finance-payroll-owner th{background:#f6f0e9;text-align:left}
+.finance-payroll-owner small{margin-inline-start:8px}
+.finance-payroll-table th:nth-child(1){width:17%}
+.finance-payroll-table th:nth-child(2){width:14%}
+.finance-payroll-table th:nth-child(3){width:11%}
+.finance-payroll-table th:nth-child(4){width:17%}
+.finance-payroll-table th:nth-child(5){width:25%}
+.finance-payroll-table th:nth-child(6){width:16%}
+.finance-payroll-transfer+.finance-payroll-transfer{margin-top:8px}
+@media(max-width:650px){.finance-accounting-equation{grid-template-columns:1fr}.finance-accounting-equation>span{text-align:center}}

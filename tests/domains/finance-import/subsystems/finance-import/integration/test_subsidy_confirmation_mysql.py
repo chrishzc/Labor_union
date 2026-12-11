@@ -2061,7 +2061,10 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
     assert {row.obligation_identity: row.amount_ntd for row in receipts[0].payload.targets} == expected_targets
 
     response = read_case_response()
-    assert "subsidy_coverage_stage_ambiguous" not in response.json()["data"]["accounting_pending_reasons"]
+    data = response.json()["data"]
+    assert "subsidy_coverage_stage_ambiguous" not in data["accounting_pending_reasons"]
+    assert (data["case_total_ntd"], data["subsidy_ntd"], data["client_net_payable_ntd"]) == (48000, 12000, 36000)
+    assert data["remaining_in_ntd"] == data["collection_progress"]["remaining_ntd"] == 0
     covered_items = {row["identity"]: row for row in response.json()["data"]["client_items"]
                      if row["subsidy_covered_ntd"] > 0}
     assert {identity: row["subsidy_covered_ntd"] for identity, row in covered_items.items()} == expected_targets
@@ -2122,7 +2125,9 @@ def _seed_coverage_lock_case(connection, *, with_government, with_staff_payout=T
                       "VALUES(%s,%s,'2026-09-10',12000)", (government_id, case))
             initialize_balance(q, government_id, 12000, 12000)
     if not with_staff_payout:
-        connection.commit()
+        # Confirming the plan is independent of either formal coverage source.
+        # Keep the payout genuinely absent when testing projected collection.
+        _save_manual_plan(connection, case, 'split', event_only=True)
         return case
     with connection.cursor() as q:
         q.execute('SELECT staff_id FROM staff_obligations WHERE obligation_identity=%s', (staff_identity,))
@@ -2263,6 +2268,16 @@ def test_subsidy_coverage_missing_source_does_not_block_client_entry(connection,
         assert [row['amount_ntd'] for row in q.fetchall()] == [36000]
         q.execute("SELECT COUNT(*) AS refund_count FROM client_obligations WHERE case_no=%s AND obligation_type='refund'", (case,))
         assert q.fetchone()['refund_count'] == 0
+    assert MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts == ()
+
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+
+    # The original gross obligation stays open for the future evidence chain,
+    # but the customer does not owe any of the unposted subsidy.
+    before_coverage = build_accounting_workspace(connection).query(case)
+    assert before_coverage.scheme == "split" and not before_coverage.ongoing_completed
+    assert before_coverage.client_net_payable_ntd == 36000
+    assert before_coverage.remaining_in_ntd == before_coverage.collection_progress.remaining_ntd == 0
     assert MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts == ()
 
 
