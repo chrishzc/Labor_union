@@ -367,6 +367,11 @@ _VALIDATION_MESSAGES = {
     'service_attribution_status_blocked': '本案目前無法更正已服務紀錄，請重新核對案件狀態。',
     'service_attribution_evidence_required': '請填寫可核對的實際服務依據。',
     'service_attribution_unperformed_date_blocked': '請選擇已服務的日期。後續服務請使用換人或代班。',
+    'actual_start_leave_outcome_conflict': (
+        '這次調整會移動既有請假或代班的補班日，班表未變更。'
+        '若要再延期，請從原案件 LINE 群組的小幫手選「雙方合意延期」；'
+        '其他更正請先核對原請假或代班紀錄。'
+    ),
     'service_attribution_upcoming_date_blocked': '後續排班只能調整今天起的服務日期。',
     'service_attribution_assignment_conflict': '所選日期或月嫂與目前指派不符，請重新讀取排班。',
     'service_attribution_substitute_request_retired': '請從原案件的多月嫂排班調整。',

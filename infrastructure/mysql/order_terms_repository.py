@@ -248,6 +248,9 @@ class MySqlOrderTermsRepository:
                 _RECEIPT_INSERT_SQL,
                 _receipt_insert_values(command),
             )
+            from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
+
+            sync_unpaid_case_due_dates(cursor, command.stored_receipt.receipt.case_no)
 
 
 def _insert_command_claim(cursor, request, command_fingerprint) -> bool:

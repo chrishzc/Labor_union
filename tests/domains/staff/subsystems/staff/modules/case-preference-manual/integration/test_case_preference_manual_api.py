@@ -35,6 +35,9 @@ def test_manual_options_are_authenticated_and_are_not_shadowed_by_staff_id_route
     response = client.get('/api/v1/staff/case-preference-manual/options')
     assert response.status_code == 200
     assert response.json()['data']['options'] == {key: list(values) for key, values in RELATION_OPTIONS.items()}
+    assert response.json()["data"]["options"]["holiday_availability"] == [
+        "國定假日", "農曆春節", "中秋", "端午", "國定假日必休",
+    ]
 
 
 def test_service_window_transport_preserves_typed_clocks_without_extra_fields_on_other_topics():
@@ -60,3 +63,28 @@ def test_manual_apply_notes_are_optional_and_keep_length_limit():
     assert ManualApplyBody.model_validate({**body, "reason": ""}).reason == ""
     with pytest.raises(ValidationError):
         ManualApplyBody.model_validate({**body, "reason": "x" * 501})
+
+
+def test_profile_change_form_lists_only_canonical_holidays_but_preserves_saved_identity():
+    from types import SimpleNamespace
+
+    from domains.staff.case_preference_manual import RELATION_KEYS, RelationValue
+    from subsystems.staff.profile_change_approval import StaffProfileChangeApproval
+
+    relations = {key: () for key in RELATION_KEYS}
+    relations["holiday_availability"] = (RelationValue("端午節"),)
+    approval = StaffProfileChangeApproval(
+        lambda: None,
+        SimpleNamespace(query=lambda _: SimpleNamespace(values={}, version=0)),
+        SimpleNamespace(query=lambda _: SimpleNamespace(accounts=(), version=0)),
+        SimpleNamespace(query=lambda _: SimpleNamespace(
+            relations=relations, snapshot_fingerprint=SimpleNamespace(value="a" * 64),
+        )),
+        SimpleNamespace(query=lambda _: {"before": {"transportation": []}, "snapshot_fingerprint": "b" * 64}),
+        SimpleNamespace(query_profile=lambda _: SimpleNamespace(after={}, version=0)),
+    )
+    form = approval.form(7)
+    assert form["relation_options"]["holiday_availability"] == (
+        "國定假日", "農曆春節", "中秋", "端午", "國定假日必休",
+    )
+    assert form["relations"]["holiday_availability"] == [{"value": "端午節", "detail": None}]

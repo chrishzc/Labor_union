@@ -139,8 +139,12 @@ def test_sync_completion_date_rolls_back_date_and_job_when_enqueue_fails(
         observation.close()
 
 
-@pytest.mark.parametrize(("floor_fee", "expected_ntd"), [(0, 2400), (300, 2700)])
-def test_auto_completion_worker_creates_one_formal_payable_without_bank_rematch(floor_fee, expected_ntd):
+@pytest.mark.parametrize(("floor_fee", "expected_ntd", "projected_due_date"), [
+    (0, 2400, None), (300, 2700, None), (0, 2400, date(2026, 8, 15)),
+])
+def test_auto_completion_worker_creates_one_formal_payable_without_bank_rematch(
+    floor_fee, expected_ntd, projected_due_date,
+):
     from api.dependencies.durable_job_handlers import default_job_handlers
     from infrastructure.mysql.background_job_repository import BackgroundJobRepository
     from infrastructure.mysql.case_staff_accounting_repository import query_case_staff_accounting
@@ -151,7 +155,7 @@ def test_auto_completion_worker_creates_one_formal_payable_without_bank_rematch(
     from subsystems.orders.auto_completion_job_dispatch import build_auto_completion_job_command
 
     case_no = f"OAC-{uuid4().hex[:16]}"
-    _seed_in_service_completion_roots(case_no, staff_due_date=None, floor_fee=floor_fee)
+    _seed_in_service_completion_roots(case_no, staff_due_date=projected_due_date, floor_fee=floor_fee)
     connection = get_connection()
     try:
         before, _ = query_case_staff_accounting(connection, case_no)
@@ -188,6 +192,15 @@ def test_auto_completion_worker_creates_one_formal_payable_without_bank_rematch(
         with observation.cursor() as cursor:
             cursor.execute("SELECT status FROM background_jobs WHERE job_id=%s", (command.job_id,))
             assert cursor.fetchone() == {"status": "succeeded"}
+            if projected_due_date is not None:
+                cursor.execute(
+                    "SELECT o.staff_payment_due_date, p.due_date FROM orders o "
+                    "JOIN staff_obligations p ON p.case_no=o.case_no "
+                    "WHERE o.case_no=%s AND p.obligation_kind='service_pay' AND p.status='open'", (case_no,),
+                )
+                assert cursor.fetchone() == {
+                    "staff_payment_due_date": date(2026, 9, 15), "due_date": date(2026, 9, 15),
+                }
             cursor.execute(
                 "SELECT assignment_id,staff_id FROM staff_obligations "
                 "WHERE case_no=%s AND obligation_kind='service_pay' "
@@ -202,7 +215,7 @@ def test_auto_completion_worker_creates_one_formal_payable_without_bank_rematch(
 
 
 @pytest.mark.parametrize("scenario", [
-    "first", "missing-date", "client-portion", "dated", "paid", "manual", "root", "missing-rate", "unknown-funding",
+    "first", "missing-date", "client-portion", "prefilled-portion", "dated", "paid", "manual", "root", "missing-rate", "unknown-funding",
 ])
 def test_completion_after_client_receipt_only_fills_payroll_gaps(scenario):
     from infrastructure.mysql.case_manual_supplement_repository import MySqlCaseManualSupplementRepository
@@ -214,7 +227,10 @@ def test_completion_after_client_receipt_only_fills_payroll_gaps(scenario):
     from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
 
     case_no = f"115{int(uuid4().hex[:10], 16) % 1_000_000:06d}"
-    original_date = date(2026, 9, 15) if scenario in {"dated", "paid"} else None
+    original_date = (
+        date(2026, 8, 15) if scenario in {"prefilled-portion", "paid"}
+        else date(2026, 9, 15) if scenario == "dated" else None
+    )
     _seed_in_service_completion_roots(case_no, staff_due_date=original_date)
     service, connection = _service()
     request = _request(case_no, 0, "complete-after-receipt", "2026-08-04T17:00:00+08:00")
@@ -238,7 +254,7 @@ def test_completion_after_client_receipt_only_fills_payroll_gaps(scenario):
                 "VALUES(%s,%s,'deposit','receivable_from_client',600,'2026-08-01','open',%s,0)",
                 (deposit, case_no, cursor.lastrowid),
             )
-        if scenario in {"missing-date", "client-portion", "dated", "paid", "manual"}:
+        if scenario in {"missing-date", "client-portion", "prefilled-portion", "dated", "paid", "manual"}:
             payroll = PayrollRebuildWorkflow(
                 MySqlPayrollRebuildRepository(connection), lambda: MySqlUnitOfWork(connection),
             )
@@ -247,16 +263,23 @@ def test_completion_after_client_receipt_only_fills_payroll_gaps(scenario):
                 correlation_id=request.correlation_id,
             )
         with connection.cursor() as cursor:
+            if scenario in {"missing-date", "client-portion", "manual"}:
+                # Reproduce a persisted legacy gap: today's rebuild already projects these dates.
+                cursor.execute("UPDATE orders SET staff_payment_due_date=NULL WHERE case_no=%s", (case_no,))
+                cursor.execute(
+                    "UPDATE staff_obligations SET due_date=NULL WHERE case_no=%s AND obligation_kind='service_pay'",
+                    (case_no,),
+                )
             cursor.execute("SELECT obligation_identity,due_date FROM staff_obligations WHERE case_no=%s", (case_no,))
             old = cursor.fetchone()
             if scenario in {"missing-date", "client-portion", "manual"}:
                 assert old is not None and old["due_date"] is None
                 cursor.execute("UPDATE clients SET identity_status='非市民' WHERE case_no=%s", (case_no,))
-            if scenario == "client-portion":
-                assert old is not None
+            if scenario in {"client-portion", "prefilled-portion"}:
+                assert old is not None and old["due_date"] == original_date
                 cursor.execute(
                     "INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
-                    "VALUES(%s,'client',2400,NULL)", (old["obligation_identity"],),
+                    "VALUES(%s,'client',2400,%s)", (old["obligation_identity"], original_date),
                 )
         connection.commit()
         supplement = CaseManualSupplementService(MySqlCaseManualSupplementRepository(connection))
@@ -349,7 +372,10 @@ def test_completion_after_client_receipt_only_fills_payroll_gaps(scenario):
             "WHERE case_no=%s AND obligation_kind='service_pay'", (case_no,),
         )
         payables = cursor.fetchall()
-        expected_due = None if scenario in {"unknown-funding", "manual", "root", "missing-rate"} else date(2026, 9, 15)
+        expected_due = (
+            None if scenario in {"manual", "root", "missing-rate"}
+            else original_date if scenario == "paid" else date(2026, 9, 15)
+        )
         if scenario in {"root", "missing-rate"}:
             assert not payables
         else:
@@ -379,7 +405,7 @@ def test_completion_after_client_receipt_only_fills_payroll_gaps(scenario):
             "JOIN staff_obligations o ON o.obligation_identity=i.obligation_identity WHERE o.case_no=%s", (case_no,),
         )
         portions = cursor.fetchall()
-        if scenario == "client-portion":
+        if scenario in {"client-portion", "prefilled-portion"}:
             assert list(portions) == [{"funding_kind": "client", "amount_ntd": 2400, "due_date": expected_due}]
         else:
             assert not any(row["funding_kind"] == "subsidy" for row in portions)

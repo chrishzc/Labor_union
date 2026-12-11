@@ -327,8 +327,8 @@ def test_formal_completion_forms_baseline_payment_date_without_a_subsidy_plan(mo
         def persist_rebuild(self, persistence):
             persisted_payroll.append(persistence)
 
-    def make_payroll_repository(caller_connection):
-        assert caller_connection is connection
+    def make_payroll_repository(caller_connection, *, finalize_projected_due_date):
+        assert caller_connection is connection and finalize_projected_due_date
         return PayrollRepository()
 
     class CompletionRepository(_ReplayRepository):
@@ -364,12 +364,11 @@ def test_formal_completion_forms_baseline_payment_date_without_a_subsidy_plan(mo
     assert action.assignment_identity == assignment_identity
     assert action.after_amount == MoneyNTD(2400)
     assert action.due_date == date(2026, 9, 15)
-    assert connection.cursor_value.statements == [
-        (
-            "UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s AND staff_payment_due_date IS NULL",
-            (date(2026, 9, 15), "G05-CASE"),
-        ),
-    ]
+    (statement, parameters), = connection.cursor_value.statements
+    assert statement.startswith("UPDATE orders SET staff_payment_due_date=%s")
+    assert "status='訂單完成'" in statement and "DAY(staff_payment_due_date)=15" in statement
+    assert "NOT EXISTS" in statement and "historical_staff_payout_projections" in statement
+    assert parameters == (date(2026, 9, 15), "G05-CASE")
 
 
 def test_formal_completion_repairs_only_payroll_gaps_when_case_intervened(monkeypatch):

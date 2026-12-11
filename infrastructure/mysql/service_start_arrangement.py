@@ -27,6 +27,7 @@ from domains.scheduling.generation import AssignmentCandidate, SchedulingGenerat
 from domains.payroll.installments import payroll_installments
 from domains.scheduling.leave_substitution import LeaveResolutionType, LeaveSubstitutionBatchIntent, LeaveSubstitutionItem
 from domains.scheduling.service_start import ServiceStartConflict
+from infrastructure.mysql.accounting_freeze import is_case_accounting_intervened
 from infrastructure.mysql.automatic_client_accounting import synchronize_client_charges
 from infrastructure.mysql.contract_full_preview_repository import _special_holiday_dates
 from infrastructure.mysql.assignment_plan_repository import (
@@ -118,8 +119,9 @@ class MySqlServiceStartArrangement:
             if not self._initial(request, start_date, who, cid, key):
                 return None
         with self.connection.cursor() as c:
-            synchronize_client_charges(c, request['case_no'], actor=who, key=IdempotencyKey('start-finance:'+key),
-                correlation_id=cid, source_family='service_start', source_id=str(request_id))
+            if not is_case_accounting_intervened(c, request['case_no'], lock=True):
+                synchronize_client_charges(c, request['case_no'], actor=who, key=IdempotencyKey('start-finance:'+key),
+                    correlation_id=cid, source_family='service_start', source_id=str(request_id))
         return self.repository.effective_schedule_result(request["case_no"])
 
     def _handover(self, request, candidate, start, actor, cid, key):

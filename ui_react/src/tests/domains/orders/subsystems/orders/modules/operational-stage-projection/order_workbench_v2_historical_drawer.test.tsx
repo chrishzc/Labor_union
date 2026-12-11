@@ -983,6 +983,33 @@ describe('historical Drawer immutable evidence boundary', () => {
     expect(mocks.attributionApply).toHaveBeenCalledTimes(1);
   });
 
+  it('正式班表儲存被舊預覽 409 明確拒絕後，保留已選日期並可重新預覽', async () => {
+    const { editor, serviceDates } = await openHistoricalDateDraft();
+    const earlier = attributionPreview({ official_service_dates: serviceDates });
+    const latest = attributionPreview({ official_service_dates: serviceDates, preview_fingerprint: 'b'.repeat(64) });
+    mocks.attributionPreview.mockResolvedValueOnce(earlier).mockResolvedValueOnce(latest);
+    mocks.attributionApply
+      .mockRejectedValueOnce(new ApiHttpError(409, 'historical_attribution_preview_stale', '案件或帳務已變動，請重新預覽。'))
+      .mockRejectedValueOnce(new Error('請求逾時，結果待確認'));
+
+    fireEvent.click(within(editor).getByRole('button', { name: '預覽班表與薪資' }));
+    await within(editor).findByRole('heading', { name: '核對月嫂應付' });
+    fireEvent.click(within(editor).getByRole('button', { name: '確認儲存班表與薪資' }));
+    expect(await within(editor).findByRole('alert')).toHaveTextContent('案件或帳務已變動，請重新預覽。');
+    expect(within(editor).queryByRole('button', { name: '以原操作重新確認' })).not.toBeInTheDocument();
+    expect(mocks.attributionApply).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(within(editor).getByRole('button', { name: '預覽班表與薪資' }));
+    await within(editor).findByRole('heading', { name: '核對月嫂應付' });
+    expect(mocks.attributionPreview.mock.calls[1]).toEqual(mocks.attributionPreview.mock.calls[0]);
+    expect(mocks.attributionApply).toHaveBeenCalledTimes(1);
+    fireEvent.click(within(editor).getByRole('button', { name: '確認儲存班表與薪資' }));
+    await within(editor).findByRole('alert');
+    expect(mocks.attributionApply).toHaveBeenCalledTimes(2);
+    expect(mocks.attributionApply.mock.calls[1][2]).toBe(latest);
+    expect(mocks.attributionApply.mock.calls[1][4]).not.toBe(mocks.attributionApply.mock.calls[0][4]);
+  });
+
   it('確認逾時保留原預覽與原操作鍵，重新確認不重建預覽或改命令', async () => {
     const { editor, serviceDates } = await openHistoricalDateDraft();
     mocks.attributionPreview.mockResolvedValue(attributionPreview({ official_service_dates: serviceDates }));

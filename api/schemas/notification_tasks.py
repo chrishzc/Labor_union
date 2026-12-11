@@ -54,6 +54,7 @@ class NotificationSource(StrEnum):
     CUSTOMER_BINDING = 'customer_binding'
     STAFF_BINDING = 'staff_binding'
     STAFF_PROFILE = 'staff_profile'
+    STAFF_APPLICATION = 'staff_application'
     IMPORT_FIELDS = 'import_fields'
     FOLLOWUP = 'followup'
     RECOMMENDATION = 'recommendation'

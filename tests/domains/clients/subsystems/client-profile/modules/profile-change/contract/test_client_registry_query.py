@@ -646,6 +646,7 @@ def test_registry_list_and_filter_use_clients_district_column(monkeypatch):
     sqlite_conn.executescript("""
         CREATE TABLE clients(id INTEGER,name TEXT,phone TEXT,city TEXT,district TEXT,address TEXT,service_type TEXT,identity_status TEXT);
         CREATE TABLE orders(case_no TEXT,client_id INTEGER,service_days INTEGER,requires_cooking INTEGER,start_date TEXT,status TEXT,staff_payment_due_date TEXT,actual_end_date TEXT,end_date TEXT);
+        CREATE TABLE staff_schedule(case_no TEXT,work_date TEXT,effective_marker INTEGER,is_work_day INTEGER);
         CREATE TABLE beclass_records(id INTEGER,bound_case_no TEXT,survey_details TEXT);
         CREATE TABLE beclass_record_correction_states(beclass_record_id INTEGER,effective_values_json TEXT);
     """)

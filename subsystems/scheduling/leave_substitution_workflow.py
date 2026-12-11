@@ -4,7 +4,7 @@ Description: 編排請假代班 Preview、跨域單一交易 Apply、linked requ
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from enum import Enum
 from typing import Callable, Mapping, Protocol
@@ -144,6 +144,7 @@ class LeaveSubstitutionApplyRequest:
 @dataclass(frozen=True, slots=True)
 class LeaveSubstitutionPersistenceContext(AssignmentPlanPersistenceContext):
     handover_date: date | None = None
+    expected_scheduling_version: int = field(kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -420,7 +421,20 @@ class LeaveSubstitutionWorkflow:
         return client_finance, payroll, orders
 
     def _persist(self, request, preview, command_fingerprint, linked):
-        context = LeaveSubstitutionPersistenceContext(request.idempotency_key, request.actor, request.reason, request.correlation_id, preview.fingerprint, command_fingerprint, preview.order_version, (), request.intent.handover_date)
+        context = LeaveSubstitutionPersistenceContext(
+            idempotency_key=request.idempotency_key,
+            actor=request.actor,
+            reason=request.reason,
+            correlation_id=request.correlation_id,
+            preview_fingerprint=preview.fingerprint,
+            command_fingerprint=command_fingerprint,
+            expected_order_version=preview.order_version,
+            waiting_lock_ids=(),
+            expected_client_finance_version=preview.client_finance_version,
+            expected_payroll_version=preview.payroll_version,
+            handover_date=request.intent.handover_date,
+            expected_scheduling_version=preview.scheduling_version,
+        )
         scheduling_result = self._repository.replace_scheduling_generation(preview.candidate.scheduling, context)
         event_ids = self._repository.append_batch_outcomes(request, preview, command_fingerprint, scheduling_result)
         self._client_finance_port.persist_leave_substitution(preview.client_finance_impact, context, scheduling_result)

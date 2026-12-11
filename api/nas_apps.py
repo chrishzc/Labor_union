@@ -60,7 +60,7 @@ def line_app():
         line_mobile_admin, line_mobile_staff_leave_coordination, line_order_change,
         line_service_help, line_staff_self_service, line_system_config,
         line_table_images, matches, notification_task_actions, private_operations,
-        staff_leave_intake,
+        staff_applications, staff_leave_intake,
     )
     app = FastAPI(title="LINE public service", docs_url=None, redoc_url=None, openapi_url=None,
                   lifespan=_line_lifespan)
@@ -87,6 +87,7 @@ def line_app():
     )
     for router in (
         line_order_change.router,
+        staff_applications.public_router,
         line_staff_self_service.router,
         line_deposit_payment.router,
         line_service_help.public_router,

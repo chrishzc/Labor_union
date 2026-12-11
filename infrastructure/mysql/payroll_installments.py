@@ -1,12 +1,13 @@
 """Current installment projection derived from canonical Payroll obligations."""
 
 from domains.payroll.installments import PayrollInstallment, payroll_installments, rebalance_unpaid_installments
+from infrastructure.mysql.accounting_due_date import effective_end_date_sql, select_effective_end_date, staff_payout_evidence_sql
 
 
 def query_subsidy_completion_date(cursor, case_no, *, for_update=False):
     """Read the completion date used by subsidy confirmation after its lifecycle check."""
     cursor.execute(
-        "SELECT COALESCE(actual_end_date, end_date) AS completed_on FROM orders WHERE case_no=%s"
+        f"SELECT {effective_end_date_sql()} AS completed_on FROM orders o WHERE o.case_no=%s"
         + (" FOR UPDATE" if for_update else ""),
         (case_no,),
     )
@@ -137,22 +138,14 @@ def persist_payroll_installments(cursor, case_no, candidate, identities=None, *,
             normalize_subsidy_policy_identity(str(order["client_identity_status"])) in {"補助市民", "原住民"})
         if funding_pending:
             return
-    # Scheduling has already saved this generation; Orders' end-date projection
-    # is persisted later in the same outer transaction.
-    cursor.execute("SELECT COALESCE((SELECT MAX(day.work_date) FROM scheduling_aggregates schedule "
-        "JOIN staff_schedule day ON day.generation_id=schedule.effective_generation_id "
-        "WHERE schedule.case_no=o.case_no AND day.effective_marker=1 AND day.is_work_day=1),"
-        "o.actual_end_date) AS actual_end_date FROM orders o WHERE o.case_no=%s", (case_no,))
-    row = cursor.fetchone()
-    completed_on = row["actual_end_date"] if row else None
+    completed_on = select_effective_end_date(cursor, case_no)
     confirmed_split = has_confirmed_payroll_split(cursor, case_no)
     for item in tiered:
         assignment_id = int(item.assignment_identity.rsplit(":", 1)[-1]) if identities is None else identities[item.assignment_identity]
         cursor.execute(
-            "SELECT obligation_identity,"
-            "(payout_history_exists OR EXISTS(SELECT 1 FROM staff_payout_obligation_links l "
-            "WHERE l.obligation_identity=staff_obligations.obligation_identity)) AS has_payout "
-            "FROM staff_obligations WHERE case_no=%s AND assignment_id=%s "
+            "SELECT p.obligation_identity,"
+            f"{staff_payout_evidence_sql('p')} AS has_payout "
+            "FROM staff_obligations p WHERE p.case_no=%s AND p.assignment_id=%s "
             "AND obligation_kind='service_pay' AND direction='payable_to_staff' AND status<>'cancelled' FOR UPDATE",
             (case_no, assignment_id),
         )
@@ -180,7 +173,8 @@ def persist_payroll_installments(cursor, case_no, candidate, identities=None, *,
                     for kind in ('client', 'subsidy'):
                         cursor.execute(
                             "UPDATE staff_obligation_installments SET due_date=%s "
-                            "WHERE obligation_identity=%s AND funding_kind=%s",
+                            "WHERE obligation_identity=%s AND funding_kind=%s "
+                            "AND (due_date IS NULL OR DAYOFMONTH(due_date)=15)",
                             (funding_due_date(completed_on, directly_subsidized=kind == 'subsidy'), identity, kind),
                         )
                 continue
@@ -188,7 +182,8 @@ def persist_payroll_installments(cursor, case_no, candidate, identities=None, *,
         for kind in ("client", "subsidy"):
             portion = portions.get(kind)
             cursor.execute("INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
-                "VALUES(%s,%s,%s,%s) ON DUPLICATE KEY UPDATE amount_ntd=VALUES(amount_ntd),due_date=VALUES(due_date)",
+                "VALUES(%s,%s,%s,%s) ON DUPLICATE KEY UPDATE amount_ntd=VALUES(amount_ntd),"
+                "due_date=CASE WHEN due_date IS NULL OR DAYOFMONTH(due_date)=15 THEN VALUES(due_date) ELSE due_date END",
                 (identity, kind, portion.amount if portion else 0, portion.due_date if portion else None))
 
 

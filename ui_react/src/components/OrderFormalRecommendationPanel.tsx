@@ -5,7 +5,7 @@ import { useStaffIdentityLabels } from './StaffIdentityProvider';
 import { loadActiveStaffIds } from '../api/staff_directory/staff_directory_client';
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type FC } from 'react';
 import { candidateContactPoolClient, type CandidateContactPool } from '../api/scheduling/candidate_contact_pool_client';
-import { matchingCandidateWorkflowClient, defaultMatchingFilterPolicy } from '../api/scheduling/matching_candidate_workflow_client';
+import { matchingCandidateWorkflowClient, defaultMatchingFilterPolicy, type MatchingAvailability } from '../api/scheduling/matching_candidate_workflow_client';
 import { matchingPlanCommunicationClient, type CustomerConfirmationPreview, type FormalPlanContactState } from '../api/scheduling/matching_plan_communication_client';
 import { waitingDepositLockClient, type ActiveWaitingDepositPlan } from '../api/scheduling/waiting_deposit_lock_client';
 import { ordersQueryClient } from '../api/orders/order_query_client';
@@ -45,6 +45,17 @@ type ReadState<T> =
   | { status: 'error'; message: string };
 type CurrentPlan = { plan: ActiveWaitingDepositPlan; contact: FormalPlanContactState };
 type CandidateContact = CandidateContactPool['candidates'][number];
+
+type InquiryPeriod = Pick<MatchingAvailability, 'planned_start_date' | 'planned_end_date'>;
+type RecommendationCandidates = CandidateContactPool & InquiryPeriod;
+
+function isCurrentInquiryPeriod(candidate: CandidateContact, period: InquiryPeriod): boolean {
+  return candidate.service_start_date === period.planned_start_date
+    && candidate.service_end_date === period.planned_end_date;
+}
+
+const staleInquiryPeriodMessage = '原期間（與案件最新期間不符，請先回詢問清單更新詢問期間）';
+
 const subscribeFormalManualResponse = (listener: () => void) => orderMutationFlowStore.subscribe(listener);
 const subscribeFormalPlanCreation = (listener: () => void) => orderMutationFlowStore.subscribe(listener);
 const subscribeReplacement = (listener: () => void) => orderMutationFlowStore.subscribe(listener);
@@ -124,7 +135,7 @@ async function readCurrentPlan(caseNo: string, expectedPlanId?: number): Promise
 
 export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelProps> = ({ caseNo, onObserved, onOpenServiceDates, revision = 0, onEditStateChange, initialCandidateId, includeMultiCaregiver = false, onOpenCandidates, openReplacementRequest = 0, assignmentExists = false, actualServiceRecorded = false }) => {
   const staffIdentity = useStaffIdentityLabels();
-  const [candidates, setCandidates] = useState<ReadState<CandidateContactPool>>({ status: 'idle' });
+  const [candidates, setCandidates] = useState<ReadState<RecommendationCandidates>>({ status: 'idle' });
   const [active, setActive] = useState<ReadState<CurrentPlan | null>>({ status: 'loading' });
   const [busy, setBusy] = useState(false);
   const [multiBusy, setMultiBusy] = useState(false);
@@ -328,12 +339,13 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
     const request = sequence.current;
     setCandidates({ status: 'loading' });
     try {
-      const [data, activeStaffIds] = await Promise.all([
+      const [data, activeStaffIds, inquiry] = await Promise.all([
         candidateContactPoolClient.query(caseNo, { signal: controller.signal }),
         loadActiveStaffIds({ signal: controller.signal }),
+        matchingCandidateWorkflowClient.searchInquiryCandidates(caseNo, defaultMatchingFilterPolicy, { signal: controller.signal }),
       ]);
-      if (data.case_no !== caseNo) throw new Error('候選池案件識別不一致。');
-      if (!controller.signal.aborted && sequence.current === request) setCandidates({ status: 'ready', data: { ...data, candidates: data.candidates.filter((candidate) => activeStaffIds.has(candidate.staff_id)) } });
+      if (data.case_no !== caseNo || inquiry.case_no !== caseNo) throw new Error('候選池案件識別不一致。');
+      if (!controller.signal.aborted && sequence.current === request) setCandidates({ status: 'ready', data: { ...data, planned_start_date: inquiry.planned_start_date, planned_end_date: inquiry.planned_end_date, candidates: data.candidates.filter((candidate) => activeStaffIds.has(candidate.staff_id)) } });
     } catch (caught) {
       if (!controller.signal.aborted && sequence.current === request) setCandidates({ status: 'error', message: errorMessage(caught) });
     } finally {
@@ -575,6 +587,9 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
       let command: FormalPlanCreationFlowState['command'] | null = null;
       try {
     if (!canCreate || candidate.status !== 'active' || candidate.willingness !== 'willing') return;
+    if (candidates.status !== 'ready' || !isCurrentInquiryPeriod(candidate, candidates.data)) {
+      throw new Error(staleInquiryPeriodMessage);
+    }
     const [existing, detail, assignment] = await Promise.all([
       readCurrentPlan(caseNo),
       ordersQueryClient.getOrderDetail(caseNo),
@@ -592,10 +607,11 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
         || existing.contact.customer_decision === 'accepted'))) {
       throw new Error('目前案件或正式方案已鎖定，不可重新建立媒合方案。');
     }
-    if (detail.start_date && detail.end_date
-      && (candidate.service_start_date < detail.start_date || candidate.service_end_date > detail.end_date)) {
+    const inquiry = await matchingCandidateWorkflowClient.searchInquiryCandidates(caseNo, defaultMatchingFilterPolicy);
+    if (activeCase.current !== caseNo || sequence.current !== request) return;
+    if (inquiry.case_no !== caseNo || !isCurrentInquiryPeriod(candidate, inquiry)) {
       throw new Error(
-        `月嫂同意承接的日期 ${candidate.service_start_date} ～ ${candidate.service_end_date} 超出案件目前的約定服務期間 ${detail.start_date} ～ ${detail.end_date}。請返回尋找人選，按新的日期重新詢問；系統不會沿用舊日期或自動改動同意紀錄。`,
+        `月嫂同意承接的日期 ${candidate.service_start_date} ～ ${candidate.service_end_date} 與案件最新期間 ${inquiry.planned_start_date} ～ ${inquiry.planned_end_date} 不符。請先回詢問清單更新詢問期間。`,
       );
     }
     const segments = [{
@@ -840,12 +856,15 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
         <header className="formal-recommendation-summary"><div><h3>選定推薦月嫂</h3><p>只列出已願意承接的人選；選定後即可準備客戶確認資訊。</p></div><button type="button" disabled={protectedOperation || candidates.status === 'loading'} onClick={() => void loadCandidates()}>更新人選</button></header>
         {candidates.status === 'loading' && <p role="status">讀取候選人中…</p>}
         {candidates.status === 'error' && <div role="alert">{candidates.message}</div>}
-        {candidates.status === 'ready' && candidates.data.candidates.filter(candidate => candidate.status === 'active' && candidate.willingness === 'willing').sort((left, right) => compareStaffUnionNumbers({ id: left.staff_id, unionNo: left.staff_union_no }, { id: right.staff_id, unionNo: right.staff_union_no })).map(candidate => <article className={`formal-recommendation-candidate${candidate.id === initialCandidateId ? ' highlighted' : ''}`} key={candidate.id}>
-          <div><strong>{staffDisplayLabel(candidate.staff_union_no, candidate.staff_name)}</strong>{candidate.id === initialCandidateId && <small>從詢問清單帶入的人選</small>}<span>{candidate.service_start_date} ～ {candidate.service_end_date}</span><span>已願意承接</span></div>
-          <button className="formal-recommendation-primary" type="button" aria-label={`以 ${candidate.staff_name} 建立正式媒合方案`} disabled={protectedOperation || !canCreate} onClick={() => void createPlan(candidate)}>選定為推薦月嫂</button>
-        </article>)}
+        {candidates.status === 'ready' && candidates.data.candidates.filter(candidate => candidate.status === 'active' && candidate.willingness === 'willing').sort((left, right) => compareStaffUnionNumbers({ id: left.staff_id, unionNo: left.staff_union_no }, { id: right.staff_id, unionNo: right.staff_union_no })).map(candidate => {
+          const stale = !isCurrentInquiryPeriod(candidate, candidates.data);
+          return <article className={`formal-recommendation-candidate${candidate.id === initialCandidateId ? ' highlighted' : ''}`} key={candidate.id}>
+            <div><strong>{staffDisplayLabel(candidate.staff_union_no, candidate.staff_name)}</strong>{candidate.id === initialCandidateId && <small>從詢問清單帶入的人選</small>}<span>{candidate.service_start_date} ～ {candidate.service_end_date}</span><span>{stale ? staleInquiryPeriodMessage : '已願意承接'}</span></div>
+            <button className="formal-recommendation-primary" type="button" aria-label={`以 ${candidate.staff_name} 建立正式媒合方案`} disabled={protectedOperation || !canCreate || stale} onClick={() => void createPlan(candidate)}>選定為推薦月嫂</button>
+          </article>;
+        })}
         {candidates.status === 'ready' && !candidates.data.candidates.some(candidate => candidate.status === 'active' && candidate.willingness === 'willing') && <p>目前沒有已願意承接的候選月嫂，請先回到「尋找月嫂與詢問意願」完成詢問。</p>}
-        <p className="formal-recommendation-hint">接案同意沿用前一步紀錄，無須再次人工確認。</p>
+        <p className="formal-recommendation-hint">同一詢問期間的接案同意沿用前一步紀錄；期間變更後須重新確認。</p>
         {onOpenCandidates && <button type="button" disabled={protectedOperation} onClick={onOpenCandidates}>返回尋找人選</button>}
       </section>}
       {current !== null && <div className="formal-recommendation-plan">

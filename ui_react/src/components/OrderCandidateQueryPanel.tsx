@@ -14,6 +14,7 @@ import {
   type MatchingCandidateOption,
 } from '../api/scheduling/matching_candidate_workflow_client';
 import { ApiHttpError, ApiNetworkError, ApiTimeoutError } from '../api/shared/typed_errors';
+import { readCandidatePoolAdd } from '../adapters/orders/candidate_pool_add_readback';
 import { orderMutationFlowStore } from '../adapters/orders/order_mutation_flow_store';
 import { OrderMultiCaregiverPlanPanel } from './OrderMultiCaregiverPlanPanel';
 import { CaregiverCommuteQuery, CommuteUsagePanel } from './CaregiverCommute';
@@ -158,13 +159,6 @@ function groupWorkbenchCandidates(
   })).filter(group => group.entries.length > 0);
 }
 
-function sameStaffIds(expected: readonly number[], actual: readonly number[]): boolean {
-  if (expected.length !== actual.length) return false;
-  const expectedSorted = [...expected].sort((left, right) => left - right);
-  const actualSorted = [...actual].sort((left, right) => left - right);
-  return expectedSorted.every((staffId, index) => staffId === actualSorted[index]);
-}
-
 const subscribeCandidatePoolAdd = (listener: () => void) => orderMutationFlowStore.subscribe(listener);
 
 export const OrderCandidateQueryPanel: FC<OrderCandidateQueryPanelProps> = (props) => (
@@ -243,28 +237,13 @@ const CandidateQueryForCase: FC<OrderCandidateQueryPanelProps> = ({ caseNo, onPo
   };
 
   const observeCandidatePoolAdd = async (command: CandidateAddCommand, data: AddCandidatesResult) => {
+    const periodRefreshCandidateId = orderMutationFlowStore.getCandidatePoolAdd(command.caseNo)?.periodRefreshCandidateId;
     orderMutationFlowStore.setCandidatePoolAdd(command.caseNo, {
-      status: 'observing', command, receipt: data, readbackStaff: [], error: null,
+      status: 'observing', command, periodRefreshCandidateId, receipt: data, readbackStaff: [], error: null,
     });
-    const pool = await candidateContactPoolClient.query(command.caseNo);
-    const expectedStaffIds = command.candidates.map((candidate) => candidate.staff_id);
-    const insertedIds = new Set(data.candidate_ids);
-    const readbackCandidates = pool.candidates.filter((candidate) => insertedIds.has(candidate.id));
-    if (pool.case_no !== command.caseNo || pool.pool_id !== data.pool_id
-      || !sameStaffIds(expectedStaffIds, readbackCandidates.map((candidate) => candidate.staff_id))
-      || !command.candidates.every((input) => readbackCandidates.some((candidate) => (
-        candidate.staff_id === input.staff_id
-        && candidate.service_start_date === input.start_date
-        && candidate.service_end_date === input.end_date
-      )))) {
-      throw new Error('候選池回讀與本次寫入選擇不一致。');
-    }
-    const readbackStaff = readbackCandidates.map((candidate) => ({
-      staffId: candidate.staff_id,
-      staffName: staffDisplayLabel(candidate.staff_union_no, candidate.staff_name),
-    }));
+    const { pool, readbackStaff } = await readCandidatePoolAdd(command, data, periodRefreshCandidateId);
     orderMutationFlowStore.setCandidatePoolAdd(command.caseNo, {
-      status: 'observed', command, receipt: data, readbackStaff, error: null,
+      status: 'observed', command, periodRefreshCandidateId, receipt: data, readbackStaff, error: null,
     });
     if (!mounted.current || command.caseNo !== caseNo) return;
     if (presentation === 'workbench') {
@@ -297,10 +276,11 @@ const CandidateQueryForCase: FC<OrderCandidateQueryPanelProps> = ({ caseNo, onPo
     if (addInFlight.current) return;
     const current = orderMutationFlowStore.getCandidatePoolAdd(command.caseNo);
     const recoveringUnknown = current?.status === 'outcome_unknown';
+    const periodRefreshCandidateId = recoveringUnknown ? current.periodRefreshCandidateId : undefined;
     addInFlight.current = true;
     setAddState({ status: 'saving' });
     orderMutationFlowStore.setCandidatePoolAdd(command.caseNo, {
-      status: 'applying', command, receipt: null, readbackStaff: [], error: null,
+      status: 'applying', command, periodRefreshCandidateId, receipt: null, readbackStaff: [], error: null,
     });
     let data: AddCandidatesResult;
     try {
@@ -310,7 +290,7 @@ const CandidateQueryForCase: FC<OrderCandidateQueryPanelProps> = ({ caseNo, onPo
         && error.status !== 408 && error.status !== 429;
       if (rejected && !recoveringUnknown) orderMutationFlowStore.clearCandidatePoolAdd(command.caseNo);
       else orderMutationFlowStore.setCandidatePoolAdd(command.caseNo, {
-        status: 'outcome_unknown', command, receipt: null, readbackStaff: [],
+        status: 'outcome_unknown', command, periodRefreshCandidateId, receipt: null, readbackStaff: [],
         error: recoveringUnknown
           ? '候選池寫入結果仍未確認；請恢復權限後使用原操作重新確認結果。'
           : '候選池寫入結果尚未確認；請使用原操作重新確認結果。',
@@ -326,7 +306,7 @@ const CandidateQueryForCase: FC<OrderCandidateQueryPanelProps> = ({ caseNo, onPo
       return;
     }
     orderMutationFlowStore.setCandidatePoolAdd(command.caseNo, {
-      status: 'observation_failed', command, receipt: data, readbackStaff: [], error: null,
+      status: 'observation_failed', command, periodRefreshCandidateId, receipt: data, readbackStaff: [], error: null,
     });
     try {
       await observeCandidatePoolAdd(command, data);

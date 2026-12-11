@@ -39,8 +39,8 @@ def test_first_assignment_installment_uses_saved_schedule_before_order_projectio
             if sql.startswith('INSERT INTO staff_obligation_installments'):
                 self.installments.append(params)
         def fetchone(self):
-            if 'AS actual_end_date' in self.sql:
-                return {'actual_end_date': service_dates[-1] if 'staff_schedule' in self.sql else None}
+            if 'AS effective_end_date' in self.sql:
+                return {'effective_end_date': service_dates[-1] if 'staff_schedule' in self.sql else None}
             return None
         def fetchall(self): return [{'obligation_identity': 'salary:CASE:1'}]
     cursor = Cursor()

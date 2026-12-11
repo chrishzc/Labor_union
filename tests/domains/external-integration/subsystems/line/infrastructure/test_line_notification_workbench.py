@@ -306,7 +306,7 @@ def test_pending_manual_replay_is_a_typed_state_conflict(monkeypatch):
 
 @pytest.mark.parametrize('source',[source for source in NotificationSource if source not in {
     NotificationSource.LEAVE, NotificationSource.LOG, NotificationSource.STAFF_PROFILE, NotificationSource.IMPORT_FIELDS,
-    NotificationSource.CUSTOMER_SERVICE,
+    NotificationSource.CUSTOMER_SERVICE, NotificationSource.STAFF_APPLICATION,
 }])
 def test_desktop_and_verified_liff_use_same_projection_and_cursor(monkeypatch,source):
     cursor='original-owner-cursor' if source == NotificationSource.NOTIFICATION_FAILURE else 1
@@ -328,9 +328,9 @@ def test_desktop_and_verified_liff_use_same_projection_and_cursor(monkeypatch,so
     assert verified==[('synthetic-verified-token',query.SOURCES[source][2])]
 
 
-def test_staff_profile_review_reminder_is_desktop_only(monkeypatch):
+@pytest.mark.parametrize("source", [NotificationSource.STAFF_PROFILE, NotificationSource.STAFF_APPLICATION])
+def test_staff_review_reminders_are_desktop_only(monkeypatch, source):
     monkeypatch.setattr(query, 'has_required_capability', lambda principal, cap: cap == 'data_browser.write')
-    source = NotificationSource.STAFF_PROFILE
     assert source in {item.source for item in query._catalog(PRINCIPAL)}
     assert source not in {item.source for item in query._catalog(PRINCIPAL, mobile=True)}
     with pytest.raises(HTTPException) as failure:
@@ -562,7 +562,7 @@ def test_catalog_includes_delivery_issues_on_desktop_and_preserves_mobile(monkey
 def test_work_categories_share_order_and_keep_legacy_groups(monkeypatch):
     monkeypatch.setattr(query, 'has_required_capability', lambda *_: True)
     expected = {
-        'applications': ('申請與資料', 'review', ('registration', 'staff_profile', 'import_fields')),
+        'applications': ('申請與資料', 'review', ('registration', 'staff_application', 'staff_profile', 'import_fields')),
         'identity': ('LINE 身分', 'review', ('identity', 'customer_binding', 'staff_binding')),
         'coordination': ('媒合、簽約與交接', 'review', ('followup', 'recommendation', 'service_start')),
         'payments': ('款項', 'reminder', ('payment_receipt',)),
@@ -578,7 +578,7 @@ def test_work_categories_share_order_and_keep_legacy_groups(monkeypatch):
         catalog = query._catalog(PRINCIPAL, mobile=mobile)
         assert [(r.source.value, r.category_id, r.category_label, r.group) for r in catalog] == [
             row for row in desktop
-            if not mobile or row[0] not in {'staff_profile', 'import_fields', 'delivery', 'notification_failure'}
+            if not mobile or row[0] not in {'staff_application', 'staff_profile', 'import_fields', 'delivery', 'notification_failure'}
         ]
 
 
@@ -1219,3 +1219,23 @@ def test_deposit_missing_details_share_exact_readonly_reason_between_desktop_and
     for label in ('客戶尚未綁定 LINE','繳費到期日','案件虛擬帳號','銀行代碼','LINE 繳費頁面設定'):
         assert label in desktop.unavailable_reason
     assert mobile.ready is False
+
+
+
+def test_staff_application_todo_exposes_only_opaque_review_identity(monkeypatch):
+    source = NotificationSource.STAFF_APPLICATION
+    application = SimpleNamespace(
+        id="a" * 32, version=1, submitted_at=datetime(2026, 12, 11, tzinfo=UTC),
+        name="TEST PRIVATE", bank_account_masked="****0000", line_user_id="DO NOT EXPOSE",
+    )
+    monkeypatch.setattr(query, "staff_application_review", lambda: SimpleNamespace(
+        staging=SimpleNamespace(list=lambda status: (application,) if status == "pending" else ()),
+    ))
+    monkeypatch.setattr(query, "has_required_capability", lambda _, cap: cap == "data_browser.write")
+    page = query.query_source(source, 0, PRINCIPAL)
+    assert page.total == 1 and page.next_cursor is None
+    item = page.items[0]
+    assert item.id == f"staff_application:{application.id}"
+    assert not item.can_dismiss and item.person == "" and item.recipient is None
+    assert "TEST PRIVATE" not in item.model_dump_json()
+    assert "DO NOT EXPOSE" not in item.model_dump_json()

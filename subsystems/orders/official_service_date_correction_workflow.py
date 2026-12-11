@@ -15,7 +15,12 @@ from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from subsystems.orders.terms_workflow import SchedulingReplacementCommand
-from subsystems.payroll.terms_impact import PayrollTermsImpactCandidate, build_payroll_handover_impact
+from subsystems.payroll.terms_impact import (
+    PayrollTermsImpactCandidate,
+    build_payroll_handover_impact,
+    projected_staff_payment_due_date,
+    staff_terms_has_payout_evidence,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +85,7 @@ class OfficialDateFacts:
     payroll_version: int | None = None
     monetary_blockers: tuple[MonetaryBlocker, ...] = ()
     history: tuple[OfficialDateHistoryRecord, ...] = ()
+    accounting_frozen: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +101,10 @@ class OfficialDatePreview:
     fingerprint: PreviewFingerprint
     finance_impact: str = "no_op"
     payroll_impact: str = "no_op"
+
+    @property
+    def accounting_freeze_reminder(self) -> str | None:
+        return ACCOUNTING_FREEZE_REMINDER if self.facts.accounting_frozen else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -532,6 +542,7 @@ def _attribution_preview(facts, terms, payable_versions, change, manual_amounts=
     review_roots = ()
     payroll_facts = _payroll_facts_with_recalculated_due_date(
         terms.payroll, max(official_days), max(resulting_dates),
+        order_terms=terms.order.terms, service_day_count=len(set(resulting_dates)),
     )
     payroll = build_payroll_handover_impact(
         payroll_facts, scheduling, terms.order.terms,
@@ -575,30 +586,39 @@ def _attribution_preview(facts, terms, payable_versions, change, manual_amounts=
     )
 
 
-def _payroll_facts_with_recalculated_due_date(payroll_facts, old_service_end, new_service_end):
-    """Shift the formal expected payment date by its proven funding offset.
-
-    The existing formal due date already encodes whether this case pays one
-    or two months after the service-end month. A schedule correction that
-    moves the service-end month keeps that offset; without a proven formal
-    reference date the facts stay unchanged instead of guessing.
-    """
-    current = getattr(payroll_facts, "staff_payment_due_date", None)
+def _payroll_facts_with_recalculated_due_date(
+    payroll_facts, old_service_end, new_service_end, *, order_terms=None, service_day_count=None,
+):
+    """Carry the proven funding offset or project the first unpaid due date."""
+    payroll_facts = replace(payroll_facts, project_due_dates=False) if payroll_facts.project_due_dates else payroll_facts
+    if staff_terms_has_payout_evidence(payroll_facts):
+        return payroll_facts
+    current = payroll_facts.staff_payment_due_date
     reference = current
     if reference is None:
         candidates = {
-            item.due_date for item in getattr(payroll_facts, "existing_obligations", ())
-            if getattr(item.obligation_kind, "value", item.obligation_kind) == "service_pay"
-            and not item.payout_history_exists and item.due_date is not None
+            item.due_date for item in payroll_facts.existing_obligations
+            if item.obligation_kind == "service_pay" and item.due_date is not None
         }
+        # Do not override an independently set off-cycle date, including
+        # when another obligation already has a standard schedule.
+        if any(item.day != 15 for item in candidates):
+            return payroll_facts
         reference = candidates.pop() if len(candidates) == 1 else None
-    if reference is None or reference.day != 15:
-        return payroll_facts
-    offset = (reference.year - old_service_end.year) * 12 + reference.month - old_service_end.month
-    if offset not in (1, 2):
-        return payroll_facts
-    month_index = new_service_end.month - 1 + offset
-    recalculated = date(new_service_end.year + month_index // 12, month_index % 12 + 1, 15)
+    if reference is None:
+        recalculated = projected_staff_payment_due_date(
+            new_service_end,
+            identity_status=payroll_facts.identity_status,
+            subsidy_hour_cap=payroll_facts.subsidy_hour_cap,
+            service_days=service_day_count if service_day_count is not None else getattr(order_terms, "service_days", None),
+            hours_per_day=getattr(order_terms, "service_hours_per_day", None),
+            floor_fee=order_terms.floor_fee.amount if order_terms is not None else None,
+        )
+    else:
+        offset = (reference.year - old_service_end.year) * 12 + reference.month - old_service_end.month
+        if reference.day != 15 or offset not in (1, 2):
+            return payroll_facts
+        recalculated = funding_due_date(new_service_end, directly_subsidized=offset == 2)
     if recalculated == current:
         return payroll_facts
     return replace(payroll_facts, staff_payment_due_date=recalculated)
@@ -766,6 +786,7 @@ def _preview(facts: OfficialDateFacts, selections: tuple[OfficialDateSelection, 
         "monetary_change_blocker": facts.monetary_change_blocker,
         "client_finance_version": facts.client_finance_version,
         "payroll_version": facts.payroll_version,
+        **({"accounting_frozen": True} if facts.accounting_frozen else {}),
     }))
 
 

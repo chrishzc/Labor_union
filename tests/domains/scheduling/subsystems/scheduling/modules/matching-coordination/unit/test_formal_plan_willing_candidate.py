@@ -457,6 +457,18 @@ def test_waiting_deposit_reservation_is_visible_but_does_not_block_single_recomm
     assert all(item.reason_code != 'active_lock' for item in caught.value.conflicts)
 
 
+def test_single_recommendation_rejects_old_period_contained_in_current_inquiry():
+    case_no = "CASE-2026-S05"
+    current = {"staff_id": 1, "assigned_start_date": "2026-12-01", "assigned_end_date": "2026-12-20"}
+    old = {**current, "assigned_end_date": "2026-12-18"}
+    facts_port = _FormalPlanFacts()
+
+    with pytest.raises(matching_plan_workflow.MatchingPlanAvailabilityConflict) as blocked:
+        matching_plan_workflow._validate_current_availability(case_no, [old], "2026-11-30", facts_port, True)
+    assert {item.reason_code for item in blocked.value.conflicts} == {"coverage_gap"}
+    matching_plan_workflow._validate_current_availability(case_no, [current], "2026-11-30", facts_port, True)
+
+
 def test_current_willing_candidate_creates_plan_without_candidate_display_dates(monkeypatch):
     candidate = SimpleNamespace(
         status="active",
