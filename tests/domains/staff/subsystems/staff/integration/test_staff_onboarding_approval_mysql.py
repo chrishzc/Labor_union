@@ -134,3 +134,92 @@ def test_duplicate_aborts_before_binding_and_approval_notification(onboarding_da
         assert cursor.fetchone()["n"] == 0
         cursor.execute("SELECT COUNT(*) AS n FROM line_delivery_tasks WHERE source_aggregate_identity=%s", (ids[0],))
         assert cursor.fetchone()["n"] == 0
+
+
+def test_manual_apply_preserves_unchanged_legacy_holiday_in_real_mysql(onboarding_database):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from api.dependencies.admin_auth import AdminPrincipal, require_admin
+    from api.dependencies.staff_case_preference_manual import (
+        StaffCasePreferenceManualApplication,
+        get_staff_case_preference_manual_application,
+    )
+    from api.routes.staff_case_preference_manual import router
+    from infrastructure.mysql.staff_case_preference_manual_repository import MySqlStaffCasePreferenceManualRepository
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+    from subsystems.staff.case_preference_manual_workflow import StaffCasePreferenceManualWorkflow
+
+    # These bytes represent a saved pre-standardization choice. Only the test
+    # fixture writes the old label directly; all edits go through preview/apply.
+    legacy = "端午節"
+    with pymysql.connect(**onboarding_database) as seed, seed.cursor() as cursor:
+        repository = MySqlStaffOnboardingApplicationRepository(lambda: pymysql.connect(**onboarding_database))
+        union_no = _approve(repository, _facts())
+        cursor.execute("SELECT id FROM staff WHERE union_no=%s", (union_no,))
+        staff_id = cursor.fetchone()["id"]
+        cursor.execute(
+            "UPDATE staff_holiday_availability SET holiday_name=%s "
+            "WHERE staff_id=%s AND holiday_name='農曆春節'", (legacy, staff_id),
+        )
+        assert cursor.rowcount == 1
+        seed.commit()
+
+    def preferences():
+        with pymysql.connect(**onboarding_database) as connection:
+            yield StaffCasePreferenceManualApplication(
+                StaffCasePreferenceManualWorkflow(
+                    MySqlStaffCasePreferenceManualRepository(connection),
+                    lambda: MySqlUnitOfWork(connection),
+                )
+            )
+
+    def database_holidays():
+        with pymysql.connect(**onboarding_database) as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT BINARY holiday_name AS label,custom_holiday_detail "
+                "FROM staff_holiday_availability WHERE staff_id=%s ORDER BY holiday_name", (staff_id,),
+            )
+            return cursor.fetchall()
+
+    original = database_holidays()
+    assert list(original) == [{"label": legacy.encode(), "custom_holiday_detail": None}]
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_admin] = lambda: AdminPrincipal(7, "test", "測試管理員", "admin")
+    app.dependency_overrides[get_staff_case_preference_manual_application] = preferences
+    path = f"/api/v1/staff/case-preference-manual/{staff_id}"
+    key = "legacy-holiday-" + uuid4().hex
+    with TestClient(app) as client:
+        options = client.get("/api/v1/staff/case-preference-manual/options").json()["data"]["options"]
+        assert legacy not in options["holiday_availability"]
+        before_response = client.get(path)
+        assert before_response.status_code == 200
+        before = before_response.json()["data"]
+        proposed = {
+            **before["after"],
+            "service_regions": [*before["after"]["service_regions"], {"value": "東區", "detail": None}],
+        }
+        preview = client.post(path + "/preview", json=proposed)
+        assert preview.status_code == 200, preview.text
+        command = {
+            **proposed,
+            "expected_snapshot_fingerprint": before["snapshot_fingerprint"],
+            "preview_fingerprint": preview.json()["data"]["preview_fingerprint"],
+            "reason": "只新增服務區域",
+        }
+        result = client.post(path + "/apply", json=command, headers={"Idempotency-Key": key, "X-Correlation-ID": key})
+        assert result.status_code == 200, result.text
+        assert result.json()["data"]["replayed"] is False
+        latest = client.get(path)
+        assert latest.status_code == 200
+        assert {"value": "東區", "detail": None} in latest.json()["data"]["after"]["service_regions"]
+        assert latest.json()["data"]["after"]["holiday_availability"] == before["after"]["holiday_availability"]
+        invalid = client.post(path + "/preview", json={
+            **latest.json()["data"]["after"],
+            "holiday_availability": [{"value": legacy}, {"value": "中秋節"}],
+        })
+        assert invalid.status_code == 422
+        assert invalid.json()["detail"]["error"]["code"] == "staff_case_preference_option_invalid"
+
+    assert database_holidays() == original

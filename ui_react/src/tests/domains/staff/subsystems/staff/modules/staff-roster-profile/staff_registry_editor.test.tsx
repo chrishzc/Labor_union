@@ -95,10 +95,12 @@ describe('Staff registry owner editing', () => {
     fireEvent.change(within(section).getByLabelText('公會編號'), { target: { value: 'Ab0007' } });
     fireEvent.click(save);
     await within(section).findByText(/草稿已保留/);
-    expect(onUpdated).toHaveBeenCalledOnce();
-    expect(mocks.applyProfile).toHaveBeenCalledTimes(1);
-    expect(within(section).getByLabelText('公會編號')).toHaveValue('Ab0007');
-    expect(within(section).getByLabelText('手機')).toHaveValue('0900000000');
+    await waitFor(() => {
+      expect(onUpdated).toHaveBeenCalledOnce();
+      expect(mocks.applyProfile).toHaveBeenCalledTimes(1);
+      expect(within(section).getByLabelText('公會編號')).toHaveValue('Ab0007');
+      expect(within(section).getByLabelText('手機')).toHaveValue('0900000000');
+    });
     fireEvent.click(save);
     await waitFor(() => expect(mocks.applyProfile).toHaveBeenCalledTimes(2));
     expect(mocks.previewProfile.mock.calls[1][2]).toBe(STAFF_PROFILE.profile_version + 1);
