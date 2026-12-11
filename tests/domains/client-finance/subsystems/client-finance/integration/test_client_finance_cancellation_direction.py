@@ -771,12 +771,12 @@ def test_precision_restart_source_excludes_holidays_after_establishment(lock, mo
 
 
 def test_legacy_social_without_effective_limit_defers_holiday_premium():
-    from domains.client_finance.obligation_planning import ClientChargeDay, ClientFinanceTermsFacts, _daily_charge
+    from domains.client_finance.obligation_planning import ClientChargeDay, ClientFinanceTermsFacts, _daily_charges
     day = date(2026, 1, 1)
     facts = ClientFinanceTermsFacts("legacy-social", 0, 8, MoneyNTD(0),
         (ClientChargeDay(day, True),), ClientPaymentTerms(0, MoneyNTD(350), day, day, None), (),
         identity_status="社福")
-    assert _daily_charge(facts, facts.charge_days[0]) == MoneyNTD(0)
+    assert _daily_charges(facts) == {day: MoneyNTD(0)}
 
 
 @pytest.mark.parametrize("identity", ["補助市民", "原住民"])
