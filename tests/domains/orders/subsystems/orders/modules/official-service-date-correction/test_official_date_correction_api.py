@@ -36,6 +36,7 @@ def test_repository_ignores_legacy_pay_marker_but_keeps_payroll_adjustment_block
     from infrastructure.mysql import official_service_date_correction_repository as repository
 
     day = date(2026, 9, 19)
+    monkeypatch.setattr(repository, "is_case_accounting_intervened", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(repository, "select_order", lambda *_args, **_kwargs: {
         "lifecycle_version": 1, "status": "訂單完成", "actual_start_date": day,
         "service_data_locked": True, "service_days": 1, "service_hours_per_day": 8,
@@ -85,18 +86,21 @@ class _Workflow:
     ("服務中", 1, "official_date_completed_assignment_required"),
     ("訂單完成", 0, "official_date_version_conflict"),
 ])
+@pytest.mark.parametrize("frozen", [False, True])
 def test_date_only_repository_requires_completed_order_and_projected_row(
-    status, rowcount, error, monkeypatch,
+    status, rowcount, error, frozen, monkeypatch,
 ):
     from unittest.mock import MagicMock, Mock
+    import json
     from domains.scheduling.generation import AssignmentIdentityResolution
+    from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
     from infrastructure.mysql import official_service_date_correction_repository as repository
     from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
     from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
     from subsystems.orders.official_service_date_correction_workflow import OfficialDateSelection, _candidate, _preview
     from subsystems.orders.terms_workflow import SchedulingReplacementCommand, SchedulingReplacementResult
 
-    facts = _Workflow().query("CASE-1")
+    facts = replace(_Workflow().query("CASE-1"), accounting_frozen=frozen)
     corrected_end = date(2026, 9, 21)
     preview = _preview(facts, (OfficialDateSelection(13, (date(2026, 9, 19), corrected_end)),))
     candidate = _candidate(preview)
@@ -129,6 +133,11 @@ def test_date_only_repository_requires_completed_order_and_projected_row(
         connection.commit.assert_called_once()
         assert receipt.order_version == 2
         assert receipt.effective_dates[0].service_dates[-1] == corrected_end
+        reminder = ACCOUNTING_FREEZE_REMINDER if frozen else None
+        assert receipt.accounting_freeze_reminder == reminder
+        (event,) = [call.args[1] for call in cursor.execute.call_args_list
+                    if call.args[0].startswith("INSERT INTO order_lifecycle_state_events ")]
+        assert json.loads(event[-1]).get("accounting_freeze_reminder") == reminder
 
     order_updates = [call.args[1] for call in cursor.execute.call_args_list
                      if call.args[0].startswith("UPDATE orders ")]

@@ -62,10 +62,15 @@ if TYPE_CHECKING:
     from infrastructure.mysql.service_date_adjustment_repository import BatchHolidayServiceDates
 
 
-def load_preview_facts(cursor: Any, case_no: str, *, office_first_schedule=False) -> TermsWorkflowFacts:
+def load_preview_facts(
+    cursor: Any, case_no: str, *, office_first_schedule=False, freeze_payroll_if_intervened: bool = False,
+) -> TermsWorkflowFacts:
     order_row = select_order(cursor, case_no, lock=False)
     aggregate_row = select_scheduling_aggregate(cursor, case_no, lock=False)
-    return _assemble_facts(cursor, order_row, aggregate_row, lock=False, office_first_schedule=office_first_schedule)
+    return _assemble_facts(
+        cursor, order_row, aggregate_row, lock=False, office_first_schedule=office_first_schedule,
+        freeze_payroll_if_intervened=freeze_payroll_if_intervened,
+    )
 
 
 def load_actual_start_preview_facts(cursor: Any, case_no: str) -> TermsWorkflowFacts:
@@ -423,10 +428,11 @@ def load_locked_facts(
     case_no: str,
     preflight_staff_ids: tuple[int, ...],
     after_staff_lock: Callable[[Any], None] | None = None,
-    *, office_first_schedule=False,
+    *, office_first_schedule=False, freeze_payroll_if_intervened: bool = False,
 ) -> TermsWorkflowFacts:
     assemble = lock_terms_facts_for_apply(
         cursor, case_no, preflight_staff_ids, office_first_schedule=office_first_schedule,
+        freeze_payroll_if_intervened=freeze_payroll_if_intervened,
     )
     if after_staff_lock is not None:
         after_staff_lock(cursor)
@@ -439,6 +445,7 @@ def lock_terms_facts_for_apply(
     preflight_staff_ids: tuple[int, ...],
     *,
     office_first_schedule: bool = False,
+    freeze_payroll_if_intervened: bool = False,
 ) -> Callable[[], TermsWorkflowFacts]:
     """Keep the lock order while separating it from downstream fact assembly."""
     order_row = select_order(cursor, case_no, lock=True)
@@ -448,6 +455,7 @@ def lock_terms_facts_for_apply(
     def assemble() -> TermsWorkflowFacts:
         return _assemble_facts(
             cursor, order_row, aggregate_row, lock=True, office_first_schedule=office_first_schedule,
+            freeze_payroll_if_intervened=freeze_payroll_if_intervened,
         )
 
     return assemble
@@ -578,6 +586,7 @@ def _assemble_facts(
     lock: bool,
     omit_preassignment_downstream: bool = False,
     omit_payroll_details: bool = False,
+    freeze_payroll_if_intervened: bool = False,
     proposed_terms: OrderTerms | None = None,
     office_first_schedule: bool = False,
     floor_fee_correction: bool = False,
@@ -648,6 +657,7 @@ def _assemble_facts(
     confirmed_service_date_version, confirmed_service_dates = (
         _select_confirmed_service_dates(cursor, str(order_row["case_no"]), lock)
     )
+    accounting_frozen = False
     if omit_preassignment_downstream and not assignment_rows:
         client_finance = None
         payroll = None
@@ -674,9 +684,11 @@ def _assemble_facts(
                 client_finance = _load_client_finance(cursor, order_row, lock)
     else:
         client_finance = _load_client_finance(cursor, order_row, lock)
+        case_no = str(order_row["case_no"])
+        accounting_frozen = freeze_payroll_if_intervened and _is_accounting_frozen(cursor, case_no, lock)
         payroll = (
-            _load_actual_start_payroll_version(cursor, str(order_row["case_no"]))
-            if omit_payroll_details
+            _load_payroll_version(cursor, case_no, lock=lock and accounting_frozen)
+            if omit_payroll_details or accounting_frozen
             else _load_payroll(cursor, order_row, assignment_rows, lock)
         )
     lifecycle = _load_lifecycle(cursor, order_row, lock)
@@ -703,9 +715,8 @@ def _assemble_facts(
         confirmed_service_dates,
     )
     if omit_preassignment_downstream and assignment_rows and not omit_payroll_details:
-        if _is_accounting_frozen(cursor, str(order_row["case_no"]), lock):
-            facts = replace(facts, accounting_frozen=True)
-    return facts
+        accounting_frozen = _is_accounting_frozen(cursor, str(order_row["case_no"]), lock)
+    return replace(facts, accounting_frozen=True) if accounting_frozen else facts
 
 
 def _is_accounting_frozen(cursor: Any, case_no: str, lock: bool) -> bool:
@@ -714,9 +725,9 @@ def _is_accounting_frozen(cursor: Any, case_no: str, lock: bool) -> bool:
     return is_case_accounting_intervened(cursor, case_no, lock=lock)
 
 
-def _load_actual_start_payroll_version(cursor, case_no):
+def _load_payroll_version(cursor, case_no, *, lock: bool):
     cursor.execute(
-        "SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s",
+        "SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s" + (" FOR UPDATE" if lock else ""),
         (case_no,),
     )
     row = cursor.fetchone()

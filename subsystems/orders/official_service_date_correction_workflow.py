@@ -78,6 +78,7 @@ class OfficialDateFacts:
     payroll_version: int | None = None
     monetary_blockers: tuple[MonetaryBlocker, ...] = ()
     history: tuple[OfficialDateHistoryRecord, ...] = ()
+    accounting_frozen: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +94,10 @@ class OfficialDatePreview:
     fingerprint: PreviewFingerprint
     finance_impact: str = "no_op"
     payroll_impact: str = "no_op"
+
+    @property
+    def accounting_freeze_reminder(self) -> str | None:
+        return ACCOUNTING_FREEZE_REMINDER if self.facts.accounting_frozen else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -728,6 +733,7 @@ def _preview(facts: OfficialDateFacts, selections: tuple[OfficialDateSelection, 
         "monetary_change_blocker": facts.monetary_change_blocker,
         "client_finance_version": facts.client_finance_version,
         "payroll_version": facts.payroll_version,
+        **({"accounting_frozen": True} if facts.accounting_frozen else {}),
     }))
 
 

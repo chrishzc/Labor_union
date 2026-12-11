@@ -172,6 +172,44 @@ def test_frozen_leave_updates_schedule_and_replays_without_accounting_writes(mon
     assert _snapshot()["order"] == ("服務中", receipt.order_version + 1, "2026-08-07")
     assert _frozen_accounting_rows() == accounting_before
 
+    from domains.scheduling.leave_substitution import (
+        LeaveResolutionType, LeaveSubstitutionBatchIntent, LeaveSubstitutionItem,
+    )
+
+    with get_connection() as connection, connection.cursor() as cursor:
+        cursor.execute("INSERT INTO staff(name,status) VALUES ('G05 Substitute','active')")
+        substitute_staff_id = int(cursor.lastrowid)
+        connection.commit()
+    assignment_id, schedule_id = _official_schedule_identity()
+    substitute = LeaveSubstitutionBatchIntent(assignment_id, (
+        LeaveSubstitutionItem(schedule_id, date(2026, 8, 7), LeaveResolutionType.SUBSTITUTE,
+                              substitute_staff_id),
+    ))
+    substitution = _leave_apply(substitute, _leave_preview(substitute), key="g05-real-substitute")
+    assert _frozen_accounting_rows() == accounting_before
+
+    def assert_substitute_without_rate(expected_day):
+        with get_connection() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT d.staff_id,d.work_date,r.assignment_id AS rate_assignment "
+                "FROM staff_schedule d LEFT JOIN assignment_payroll_rate_snapshots r ON r.assignment_id=d.assignment_id "
+                "WHERE d.case_no=%s AND d.effective_marker=1 AND d.is_work_day=1",
+                (_CASE_NO,),
+            )
+            assert cursor.fetchall() == [{
+                "staff_id": substitute_staff_id, "work_date": expected_day, "rate_assignment": None,
+            }]
+
+    assert_substitute_without_rate(date(2026, 8, 7))
+    before_defer = _snapshot()
+    _apply_agreed_service_start_defer(
+        monkeypatch, substitution, before_day=7, after_day=10, key="g05-defer-real-substitute",
+    )
+    assert _snapshot()["order"] == ("服務中", substitution.order_version + 1, "2026-08-10")
+    assert _snapshot()["leave_receipts"] == before_defer["leave_receipts"] + 1
+    assert_substitute_without_rate(date(2026, 8, 10))
+    assert _frozen_accounting_rows() == accounting_before
+
 
 def _correct_open_client_receivable():
     from api.routes.accounting_differences import get_client_application
@@ -196,7 +234,7 @@ def _correct_open_client_receivable():
         )
 
 
-def _apply_agreed_service_start_defer(monkeypatch, receipt):
+def _apply_agreed_service_start_defer(monkeypatch, receipt, *, before_day=6, after_day=7, key="g05-agreed-defer"):
     from unittest.mock import Mock
     from api.dependencies import leave_substitution as leave_dependencies
     from api.dependencies.service_start import build_service_start_application
@@ -226,15 +264,15 @@ def _apply_agreed_service_start_defer(monkeypatch, receipt):
         (subject,) = application.leave_cases(staff_id)
         submission = LeaveResultSubmission(
             _CASE_NO, staff_id, subject.assignment_id, "defer",
-            (LeaveDateChange(date(2026, 8, 6), date(2026, 8, 7)),),
-            receipt.order_version, receipt.scheduling_version, "g05-agreed-defer",
+            (LeaveDateChange(date(2026, 8, before_day), date(2026, 8, after_day)),),
+            receipt.order_version, receipt.scheduling_version, key,
         )
         # This is the real application entry after the group handler has
         # verified that both parties consent to postponement.
         with MySqlUnitOfWork(connection) as unit:
             result = application.submit_leave_in_current_unit_of_work(submission, enqueue_group_schedule=False)
             assert result.status == "applied"
-            assert result.result["assignments"][0]["service_dates"] == ["2026-08-07"]
+            assert result.result["assignments"][0]["service_dates"] == [date(2026, 8, after_day).isoformat()]
             unit.commit()
     charge_reconciliation.assert_not_called()
 

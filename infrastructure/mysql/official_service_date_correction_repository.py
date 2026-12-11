@@ -147,6 +147,7 @@ class MySqlOfficialServiceDateCorrectionRepository:
                 (case_no,),
             )
             payroll = cursor.fetchone()
+            accounting_frozen = is_case_accounting_intervened(cursor, case_no, lock=lock)
         # Completed service has no active buffer under Scheduling lifecycle rules.
         # A stale persistence marker is neither service occupancy nor monetary impact.
         blocker_facts: tuple[tuple[MonetaryBlocker, bool | int], ...] = (
@@ -173,6 +174,7 @@ class MySqlOfficialServiceDateCorrectionRepository:
             client_finance_version=int(finance["aggregate_version"]) if finance else None,
             payroll_version=int(payroll["aggregate_version"]) if payroll else None,
             monetary_blockers=monetary_blockers,
+            accounting_frozen=accounting_frozen,
         )
 
     def load_attribution(self, case_no: str, change, *, lock: bool):
@@ -603,6 +605,8 @@ class MySqlOfficialServiceDateCorrectionRepository:
                         "reason": command.reason,
                         "finance_impact": "no_op",
                         "payroll_impact": "no_op",
+                        **({"accounting_freeze_reminder": preview.accounting_freeze_reminder}
+                           if preview.accounting_freeze_reminder is not None else {}),
                     }, ensure_ascii=False, sort_keys=True),
                 ),
             )
@@ -620,4 +624,5 @@ class MySqlOfficialServiceDateCorrectionRepository:
             command.candidate.case_no, preview.facts.order_version + 1,
             result.scheduling_version, result.generation_id, effective_dates,
             preview.fingerprint,
+            accounting_freeze_reminder=preview.accounting_freeze_reminder,
         )

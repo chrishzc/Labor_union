@@ -596,6 +596,18 @@ def _official(exchange: _Exchange, connection) -> None:
         "integration.test_official_service_date_correction_disposable_mysql"
     )
     assignment_id, _, _ = fixture._seed(connection)
+    from infrastructure.mysql.client_difference_repository import MySqlClientDifferenceRepository
+    from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
+    from subsystems.client_finance.difference_resolution import ClientDifferenceApplication, ClientDifferenceCommand
+
+    differences = ClientDifferenceApplication(MySqlClientDifferenceRepository(connection), lambda: MySqlUnitOfWork(connection))
+    view = differences.query(_OFFICIAL_CASE)
+    (item,) = view.items
+    frozen = differences.apply(ClientDifferenceCommand(
+        _OFFICIAL_CASE, item.identity, "manual_amount", item.effective_ntd - 1,
+        "Confirm the manually adjusted receivable", view.version, "official-manual-amount", _ACTOR.username,
+    ))
+    assert frozen.items[0].mode == "manual"
     path = f"/api/v1/orders/{_OFFICIAL_CASE}/official-service-dates"
     query = exchange.record("official_query", path)
     dates = ["2026-09-19", "2026-09-21"]
@@ -604,14 +616,23 @@ def _official(exchange: _Exchange, connection) -> None:
     money_before = fixture._monetary_snapshot(connection)
     preview = exchange.record("official_preview", f"{path}/preview", body=body)
     assert fixture._snapshot(connection) == before
-    receipt = exchange.record("official_apply", f"{path}/apply", body={
+    apply_body = {
         **body,
         "expected_order_version": query["order_version"],
         "expected_scheduling_version": query["scheduling_version"],
         "preview_fingerprint": preview["preview_fingerprint"],
         "reason": "Synthetic service date correction",
-    }, apply=True)
+    }
+    receipt = exchange.record("official_apply", f"{path}/apply", body=apply_body, apply=True)
     assert receipt["order_version"] == query["order_version"] + 1
+    assert receipt["accounting_freeze_reminder"] == ACCOUNTING_FREEZE_REMINDER
+    replay = exchange.client.post(f"{path}/apply", json=apply_body, headers={
+        "Idempotency-Key": "orders-exchange-official_apply",
+        "X-Correlation-ID": "orders-exchange-official-replay",
+    })
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["data"] == receipt
+    assert differences.query(_OFFICIAL_CASE) == frozen
     assert [row["service_dates"] for row in receipt["effective_assignments"]] == [dates]
     assert exchange.record("official_readback", path)["actual_end_date"] == dates[-1]
     assert fixture._monetary_snapshot(connection) == money_before
