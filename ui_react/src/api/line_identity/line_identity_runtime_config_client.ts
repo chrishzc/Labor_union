@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { transport } from '../shared/transport';
 import { extractErrorMessage } from '../shared/typed_errors';
 
-const LineIdentityRuntimeConfigSchema = z.strictObject({
+export const LineIdentityRuntimeConfigSchema = z.strictObject({
   liff_id: z.string().trim().min(1),
   public_base_url: z.string().url().nullable(),
   staff_schedule_liff_id: z.string().trim().min(1).nullish(),

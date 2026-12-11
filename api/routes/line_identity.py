@@ -13,6 +13,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import AnyHttpUrl
 from pymysql import MySQLError
 
 from api.dependencies.admin_auth import (
@@ -243,7 +244,11 @@ def _safe_line_public_base_url() -> str | None:
     ).rstrip("/")
     if not value:
         return None
-    parsed = urlsplit(value)
+    try:
+        AnyHttpUrl(value)
+        parsed = urlsplit(value)
+    except ValueError:
+        return None
     is_loopback_http = parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"}
     if (
         (parsed.scheme != "https" and not is_loopback_http)

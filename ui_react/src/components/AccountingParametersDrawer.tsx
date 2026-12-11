@@ -58,13 +58,17 @@ type PendingSave =
   | { stage: 'confirm' | 'retry'; command: SaveCommand }
   | { stage: 'readback'; command: HistoricalSave; accountingPending: readonly string[] };
 
-type RegistryBirthState = { value: BirthCount | null; version: number | null; locked: boolean; historical: boolean };
+type RegistryBirthState = { value: BirthCount | null; defaulted: boolean; version: number | null; locked: boolean; historical: boolean };
+
+const birthDraftValue = (state: RegistryBirthState | null): BirthCount | null =>
+  state?.value ?? (state?.defaulted ? '單胞胎' : null);
 
 function registryBirthState(beclass: ClientRegistryDetail['beclass']): RegistryBirthState {
   const value = beclass.values?.multi_birth_count;
   const capability = beclass.field_capabilities.multi_birth_count;
   return {
     value: value === '單胞胎' || value === '雙胞胎' ? value : null,
+    defaulted: beclass.status !== 'duplicate_binding' && (value == null || value.trim() === ''),
     version: beclass.status === 'ready' && capability?.editable ? beclass.version : null,
     locked: capability?.reason === 'multi_birth_count_locked_after_service_start',
     historical: beclass.birth_count_correction_mode === 'historical_service_completed',
@@ -95,11 +99,11 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
   const inFlight = useRef<boolean>(false);
   const birthVersion = birth?.version ?? null;
   const historicalBirth = birth?.historical === true;
-  const birthChanged = birthCount !== null && birthCount !== birth?.value;
+  const birthChanged = birthCount !== null && birthCount !== birthDraftValue(birth);
   const saveUncertain = pendingSave?.stage === 'retry' || pendingSave?.stage === 'readback';
   const fieldsDisabled = saving || pendingSave !== null;
   const pricingFieldsDisabled = fieldsDisabled || (historicalBirth && birthChanged);
-  const savedBirthLabel = birth?.value ?? '待確認';
+  const savedBirthLabel = birth?.defaulted ? '單胞胎（預設）' : birth?.value ?? '待確認';
   const birthDraftChanges = isOpen && birthChanged ? [{ label: '胎數', before: savedBirthLabel, after: birthCount }] : [];
   const pricingDraftChanges = isOpen && current && draft ? [
     { label: '補助上限', before: String(current.terms.subsidy_hours), after: String(draft.subsidy_hours) },
@@ -150,7 +154,7 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
       }
       if (registry.status === 'fulfilled') {
         const registered = registryBirthState(registry.value.beclass);
-        setBirthCount(registered.value);
+        setBirthCount(birthDraftValue(registered));
         setBirth(registered);
       }
       setLoading(false);
@@ -263,7 +267,7 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
         const [registry, pricing] = await Promise.all([clientRegistryClient.query(caseNo), accountingPricingClient.queryCase(caseNo)]);
         const registered = registryBirthState(registry.beclass);
         setBirth(registered);
-        setBirthCount(registered.value);
+        setBirthCount(birthDraftValue(registered));
         setCurrent({ ...pricing, accounting_pending: pricing.accounting_pending ?? [...accountingPending] });
         setDraft(structuredClone(pricing.terms));
         setReason('');
@@ -330,7 +334,7 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
             <div className="case-banner-note">
               <p>{confirmedBirth.preview.before.multi_birth_count === confirmedBirth.value
                 ? '正式胎數為雙胞胎，請確認下列帳務更正。'
-                : `胎數將由${confirmedBirth.preview.before.multi_birth_count ?? '待確認'}更正為${confirmedBirth.value}。`}</p>
+                : `胎數將由${confirmedBirth.preview.before.multi_birth_count ?? '單胞胎（預設）'}更正為${confirmedBirth.value}。`}</p>
               {confirmedBirth.preview.historical_impact && <HistoricalCorrectionAccounting impact={confirmedBirth.preview.historical_impact} />}
             </div>
           )}
@@ -367,7 +371,11 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
                     : historicalBirth ? '胎數更正沿用本案的帳務資料。'
                     : '胎數更正會套用本案適用費率。'}
                 </p>
-                {birthCount === null && <p className="accounting-drawer-hint">正式胎數待確認。</p>}
+                {birth?.defaulted
+                  ? <p className="accounting-drawer-hint">{birthVersion !== null
+                    ? '尚未正式登錄胎數，目前依單胞胎計價；如需改為雙胞胎請直接切換。'
+                    : '尚未正式登錄胎數，目前依單胞胎計價。'}</p>
+                  : birthCount === null && <p className="accounting-drawer-hint">正式胎數待確認。</p>}
                 {historicalBirth && birthCount === '雙胞胎' && !birthChanged && birthVersion !== null
                   && current?.historical_payroll?.some(person => person.delta === null) && (
                   <button type="button" className="finance-btn-secondary"

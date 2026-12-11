@@ -83,7 +83,7 @@ export const AccountingParametersCard: React.FC<AccountingParametersCardProps> =
           <dt>胎數類別</dt>
           <dd>
             <span className={isTwins ? 'chip-twins-multi' : 'chip-twins-single'}>
-              {isTwins ? '雙胞胎 (2位)' : multiBirthCount === '單胞胎' ? '單胞胎 (1位)' : '胎數待確認'}
+              {isTwins ? '雙胞胎 (2位)' : multiBirthCount === '單胞胎' ? '單胞胎 (1位)' : !multiBirthCount?.trim() ? '單胞胎（預設）' : '胎數待確認'}
             </span>
           </dd>
         </div>
