@@ -31,6 +31,21 @@ describe('staff performance accepted UI', () => {
     expect(within(table).getByRole('button', { name: '乙月嫂' })).toBeInTheDocument();
   });
 
+  it('keeps cohort ranks for all staff but does not invent first place for filtered staff', async () => {
+    render(<StaffPerformancePanel />);
+    const all = await screen.findByRole('table', { name: '月嫂表現比較' });
+    const row = within(all).getByRole('button', { name: '乙月嫂' }).closest('tr')!;
+    expect(within(row).getAllByRole('cell')[0]).toHaveTextContent('2');
+    fireEvent.change(screen.getByRole('combobox', { name: '月嫂' }), { target: { value: '2' } });
+    const filtered = await screen.findByRole('table', { name: '月嫂表現比較' });
+    expect(screen.queryByRole('heading', { name: '月嫂表現排行' })).not.toBeInTheDocument();
+    expect(within(filtered).queryByRole('columnheader', { name: '排名' })).not.toBeInTheDocument();
+    fireEvent.click(within(filtered).getByRole('button', { name: '乙月嫂' }));
+    const detail = screen.getByRole('dialog', { name: 'U10 乙月嫂' });
+    expect(within(detail).queryByText(/第 \d+ 名/)).not.toBeInTheDocument();
+    expect(within(detail).getByRole('cell', { name: '8' })).toBeInTheDocument();
+  });
+
   it('switches periods, opens case details and exports the selected metric', async () => {
     render(<StaffPerformancePanel />);
     await screen.findByRole('table', { name: '月嫂表現比較' });
@@ -104,7 +119,8 @@ describe('staff performance accepted UI', () => {
     render(<StaffPerformancePanel initialStaffId={2} />);
     await screen.findByRole('table', { name: '月嫂表現比較' });
     fireEvent.click(screen.getByRole('button', { name: '本期認列金額', pressed: false }));
-    expect(screen.getByText('本期沒有可排名的資料。')).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '月嫂表現排行' })).not.toBeInTheDocument();
+    expect(screen.getByRole('img', { name: '本期認列金額趨勢' })).toBeInTheDocument();
     expect(screen.queryByText('本期沒有服務資料。')).not.toBeInTheDocument();
   });
 });

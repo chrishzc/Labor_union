@@ -320,6 +320,18 @@ def test_xlsx_recognized_detail_and_monthly_trend_reconcile():
     assert november["月嫂表現比較"]["A7"].value == 1
 
 
+def test_single_staff_xlsx_does_not_imply_a_cohort_ranking():
+    service = query()
+    all_staff = load_workbook(BytesIO(export_staff_performance(service.query(2026, "quarter", quarter=4))))
+    assert all_staff["月嫂表現比較"]["A8"].value == 2
+    filtered = service.query(2026, "quarter", quarter=4, staff_id=2)
+    book = load_workbook(BytesIO(export_staff_performance(filtered)))
+    assert book["月嫂表現比較"]["A6"].value == "排名"
+    assert book["月嫂表現比較"]["A7"].value is None
+    assert book["月嫂表現比較"]["D3"].value == "未比較全體"
+    assert book["月嫂表現比較"]["E7"].value == filtered.rows[0].totals.service_hours
+
+
 def test_opening_repository_resolves_first_day_substitution_after_rebuild():
     from infrastructure.mysql.staff_performance_query_repository import MySqlStaffPerformanceQueryRepository
     responses = [

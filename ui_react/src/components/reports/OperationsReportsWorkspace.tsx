@@ -21,6 +21,8 @@ import {
   displayWeeklyValue,
 } from '../../adapters/reports/weekly_operations_report_adapter';
 import { WeeklyOperationsReportError } from '../../api/reports/weekly_operations_report_errors';
+import { useUnsavedNavigation } from '../UnsavedChanges';
+import type { WeeklyReportMetric } from '../../api/reports/weekly_report_metrics_client';
 import { WeeklyMetricsEditor } from './WeeklyMetricsEditor';
 import { isFresh, isViewAccessDenied, useAdminOperationsViews } from '../../pages/admin_operations_view_cache';
 
@@ -295,6 +297,7 @@ function ReportCase({caseNo,onCase}: {caseNo: string; onCase?: (caseNo: string) 
 
 export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsidy'; onCase?: (caseNo: string) => void; revision?: number }> = ({mode, onCase, revision = 0}) => {
   const views = useAdminOperationsViews();
+  const { requestLeave } = useUnsavedNavigation();
   const subsidyOnly = mode === 'subsidy';
   const period = currentPeriod();
   const [reportKind, setReportKind] = useState<ReportKind>(() => subsidyOnly ? 'weekly' : views.reports.selection.reportKind);
@@ -309,6 +312,7 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
   const [year, setYear] = useState(() => (!subsidyOnly && views.reports.selection.year) || period.year);
   const [quarter, setQuarter] = useState(() => (!subsidyOnly && views.reports.selection.quarter) || period.quarter);
   const [state, setState] = useState<ReportState>({ kind: 'idle' });
+  const [editorMetrics, setEditorMetrics] = useState<WeeklyReportMetric[] | null>(null);
   const [reload, setReload] = useState(0);
   const prevRevisionRef = useRef(revision);
   const [exportState, setExportState] = useState<'idle' | 'loading' | 'success' | { error: string }>('idle');
@@ -345,10 +349,15 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
   const changeDateRange = (nextStartDate: string, nextEndDate: string) => {
     if (!validDate(nextStartDate) || !validDate(nextEndDate) || nextStartDate > nextEndDate) return;
     if (nextStartDate === startDate && nextEndDate === endDate) return;
-    clearExportState();
-    setState({ kind: 'loading' });
-    setStartDate(nextStartDate);
-    setEndDate(nextEndDate);
+    setDateDraft({ startDate, endDate });
+    requestLeave(() => {
+      clearExportState();
+      setDateDraft({ startDate: nextStartDate, endDate: nextEndDate });
+      setEditorMetrics(null);
+      setState({ kind: 'loading' });
+      setStartDate(nextStartDate);
+      setEndDate(nextEndDate);
+    });
   };
 
   const changeYear = (next: number) => {
@@ -366,9 +375,9 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
     setQuarter(next);
   };
 
-  const reloadReport = () => {
+  const reloadReport = (refreshAppliedRange = false) => {
     clearExportState();
-    if (!validQuery || draftPending) return;
+    if (!refreshAppliedRange && (!validQuery || draftPending)) return;
     annualPreview.current = null;
     if (subsidyOnly) views.finance.subsidy.invalidate();
     else {
@@ -377,6 +386,11 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
     }
     setState({kind: 'loading'});
     setReload((value) => value + 1);
+  };
+
+  const onWeekSaved = (saved: WeeklyReportMetric) => {
+    setEditorMetrics(metrics => metrics?.map(metric => metric.week_start_date === saved.week_start_date ? saved : metric) ?? null);
+    reloadReport(true);
   };
 
   useEffect(() => {
@@ -413,6 +427,7 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
     if (reportKind === 'weekly') {
       const cached = subsidyOnly ? views.finance.subsidy.read(cacheKey) : views.reports.weekly.read(cacheKey);
       if (isFresh(cached) && cached && 'caseRows' in cached.data) {
+        if (!subsidyOnly) setEditorMetrics(cached.data.weeklyMetrics);
         setState({ kind: 'weekly-ready', data: cached.data });
         return;
       }
@@ -454,7 +469,10 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
           if (reportKind === 'weekly' && 'schema_version' in result) {
             const data = adaptWeeklyOperationsReport(result);
             if (subsidyOnly) views.finance.subsidy.write(cacheKey, data, weeklyCacheRevision);
-            else views.reports.weekly.write(cacheKey, data, weeklyCacheRevision);
+            else {
+              views.reports.weekly.write(cacheKey, data, weeklyCacheRevision);
+              setEditorMetrics(data.weeklyMetrics);
+            }
             setState({ kind: 'weekly-ready', data });
           } else if ('total_row_count' in result) {
             const data = adaptSubsidyReport(result);
@@ -468,7 +486,10 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
         })
         .catch((error: unknown) => {
           if (controller.signal.aborted || sequence !== sequenceRef.current) return;
-          if (isViewAccessDenied(error)) views.reset();
+          if (isViewAccessDenied(error)) {
+            views.reset();
+            setEditorMetrics(null);
+          }
           setState({ kind: 'error', message: error instanceof Error ? error.message : '報表查詢失敗' });
         });
     });
@@ -549,7 +570,7 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
             {[1, 2, 3, 4].map((value) => <option key={value} value={value}>Q{value}</option>)}
           </select>
         </label>}
-        <button type="button" disabled={!validQuery || draftPending} onClick={reloadReport}>重新載入</button>
+        <button type="button" disabled={!validQuery || draftPending} onClick={() => requestLeave(reloadReport)}>重新載入</button>
         <button type="button" data-control-id={exportControlId} disabled={exportState === 'loading' || !readyToExport} onClick={() => void downloadXlsx()}>
           {exportState === 'loading' ? '正在產生 XLSX…' : reportKind === 'weekly' ? '下載營運報表 XLSX' : '匯出 XLSX'}
         </button>
@@ -571,16 +592,17 @@ export const OperationsReportsWorkspace: React.FC<{ mode: 'operations' | 'subsid
         >{label}</button>)}
       </nav>}
 
-      {!subsidyOnly && reportKind === 'weekly' && state.kind === 'weekly-ready' && <WeeklyMetricsEditor
-        metrics={state.data.weeklyMetrics}
-        onSaved={reloadReport}
+      {!subsidyOnly && reportKind === 'weekly' && editorMetrics && <WeeklyMetricsEditor
+        metrics={editorMetrics}
+        refreshing={state.kind === 'loading'}
+        onSaved={onWeekSaved}
       />}
 
       {exportState === 'success' && <div className="reports-state" role="status">XLSX 已產生並開始下載。</div>}
       {typeof exportState === 'object' && <div className="reports-state error" role="alert">{exportState.error}</div>}
       {state.kind === 'loading' && validQuery && <div className="reports-state" role="status">正在載入報表…</div>}
       {state.kind === 'error' && <div className="reports-state error" role="alert">
-        <span>{state.message}</span><button type="button" onClick={reloadReport}>重試</button>
+        <span>{state.message}</span><button type="button" onClick={() => reloadReport(true)}>重試</button>
       </div>}
 
       {state.kind === 'weekly-ready' && <>
