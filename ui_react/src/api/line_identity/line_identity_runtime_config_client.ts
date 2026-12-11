@@ -10,6 +10,9 @@ import { extractErrorMessage } from '../shared/typed_errors';
 const LineIdentityRuntimeConfigSchema = z.strictObject({
   liff_id: z.string().trim().min(1),
   public_base_url: z.string().url().nullable(),
+  staff_schedule_liff_id: z.string().trim().min(1).nullish(),
+  staff_entry_liff_id: z.string().trim().min(1).nullish(),
+  staff_application_liff_id: z.string().trim().min(1).nullish(),
 });
 
 const LineIdentityRuntimeConfigEnvelopeSchema = z.strictObject({

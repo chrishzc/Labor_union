@@ -193,6 +193,16 @@ def staff_payout_page():
     return FileResponse(_STAFF_PAYOUT_PAGE, headers=_NO_CACHE_HEADERS)
 
 
+@page_router.get("/line-staff-gateway", include_in_schema=False)
+def staff_gateway_page():
+    return FileResponse(_STAFF_PROFILE_UPDATE_PAGE.with_name("staff_gateway.html"), headers=_NO_CACHE_HEADERS)
+
+
+@page_router.get("/line-staff-application", include_in_schema=False)
+def staff_application_page():
+    return FileResponse(_STAFF_PROFILE_UPDATE_PAGE.with_name("staff_application.html"), headers=_NO_CACHE_HEADERS)
+
+
 @page_router.get("/line-staff-profile-update")
 def staff_profile_update_page():
     return FileResponse(_STAFF_PROFILE_UPDATE_PAGE, headers=_NO_CACHE_HEADERS)
@@ -211,14 +221,17 @@ def identity_runtime_config():
     liff_id = os.getenv("LINE_LIFF_ID", "").strip()
     if not liff_id or liff_id == "your_liff_id_here":
         raise HTTPException(status_code=503, detail="LIFF 尚未完成設定")
-    staff_schedule_liff_id = os.getenv("LINE_STAFF_SCHEDULE_LIFF_ID", "").strip()
-    if not staff_schedule_liff_id or staff_schedule_liff_id == "your_liff_id_here":
-        staff_schedule_liff_id = None
+    def optional_liff_id(key: str) -> str | None:
+        value = os.getenv(key, "").strip()
+        return value if value and value != "your_liff_id_here" else None
+
     return BaseResponse(
         data=LineIdentityRuntimeConfigResponse(
             liff_id=liff_id,
             public_base_url=_safe_line_public_base_url(),
-            staff_schedule_liff_id=staff_schedule_liff_id,
+            staff_schedule_liff_id=optional_liff_id("LINE_STAFF_SCHEDULE_LIFF_ID"),
+            staff_entry_liff_id=optional_liff_id("LINE_STAFF_ENTRY_LIFF_ID"),
+            staff_application_liff_id=optional_liff_id("LINE_STAFF_APPLICATION_LIFF_ID"),
         )
     )
 

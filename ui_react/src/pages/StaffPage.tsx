@@ -14,6 +14,8 @@ import {
   useRosterTableLayout,
   type RosterColumnDefinition,
 } from '../components/RosterTableLayout';
+import { StaffApplicationsReview } from '../components/StaffApplicationsReview';
+import { staffApplicationsClient } from '../api/staff/staff_applications_client';
 import { StaffRegistryEditor } from '../components/StaffRegistryEditor';
 import { StaffProfileChangeReview } from '../components/StaffProfileChangeReview';
 import { StaffWebProfileManagement } from '../components/StaffWebProfileManagement';
@@ -568,6 +570,8 @@ function isEligibleEndPauseBlock(
     && block.endDate === null;
 }
 
+type StaffRosterTab = 'active' | 'retired' | 'web' | 'applications';
+
 const StaffRosterPage: React.FC = () => {
   const views = useAdminOperationsViews();
   const [searchQuery, setSearchQuery] = useState(() => views.staff.selection.search);
@@ -578,7 +582,25 @@ const StaffRosterPage: React.FC = () => {
       : { status: 'loading', items: [] };
   });
   const [rosterLifecycle, setRosterLifecycle] = useState<'active' | 'retired'>(() => views.staff.selection.lifecycle);
-  const [showWebProfiles, setShowWebProfiles] = useState(() => staffHashQuery().get('tab') === 'web');
+  const canReviewStaff = sessionClient.getUser()?.capabilities.includes('data_browser.write') === true;
+  const [specialTab, setSpecialTab] = useState<'applications' | 'web' | null>(() => {
+    const tab = staffHashQuery().get('tab');
+    return tab === 'web' || (tab === 'applications' && canReviewStaff) ? tab : null;
+  });
+  const [applicationId, setApplicationId] = useState(() => staffHashQuery().get('id'));
+  const [pendingApplicationCount, setPendingApplicationCount] = useState<number | null>(null);
+  const showWebProfiles = specialTab === 'web';
+  const showApplications = canReviewStaff && specialTab === 'applications';
+  useEffect(() => {
+    if (!canReviewStaff || showApplications) return;
+    const controller = new AbortController();
+    void staffApplicationsClient.list('pending', controller.signal).then(page => {
+      if (!controller.signal.aborted) setPendingApplicationCount(page.pending_count);
+    }, () => {
+      if (!controller.signal.aborted) setPendingApplicationCount(null);
+    });
+    return () => controller.abort();
+  }, [canReviewStaff, showApplications]);
   const rosterTabsId = useId();
   const staffTableRef = useRef<HTMLTableElement>(null);
   const staffTableLayout = useRosterTableLayout({
@@ -590,7 +612,6 @@ const StaffRosterPage: React.FC = () => {
   const drawerStaffId = selectedStaff?.id ?? null;
   const [openAtStatus, setOpenAtStatus] = useState(false);
   const statusSectionRef = useRef<HTMLElement>(null);
-  const [resumeContainer, setResumeContainer] = useState<HTMLElement | null>(null);
   const [selectedStaffId, setSelectedStaffId] = useState<number | null>(null);
   const [availability, setAvailability] = useState<QueryState<StaffAvailabilityBlockViewModel[]>>({ status: 'idle' });
   const [availabilityKind, setAvailabilityKind] = useState<'create_long_leave' | 'create_pause'>('create_long_leave');
@@ -715,6 +736,11 @@ const StaffRosterPage: React.FC = () => {
       });
     }
   }, [rosterLifecycle, views]);
+  const refreshApprovedStaff = useCallback(() => {
+    views.invalidateStaff();
+    notifyStaffDirectoryChanged();
+    void loadInitialDirectory();
+  }, [loadInitialDirectory, views]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1147,26 +1173,49 @@ const StaffRosterPage: React.FC = () => {
 
 
   const { requestLeave } = useUnsavedNavigation();
-  const rosterTabs = [
+  const rosterTabs: Array<{ id: StaffRosterTab; label: string }> = [
     { id: 'active', label: '現役月嫂' },
     { id: 'retired', label: '已退役月嫂' },
     { id: 'web', label: '履歷網頁' },
-  ] as const;
-  const selectedRosterTab = showWebProfiles ? 'web' : rosterLifecycle;
-  function selectRosterTab(id: typeof selectedRosterTab, focus?: () => void) {
+  ];
+  if (canReviewStaff) rosterTabs.push({ id: 'applications', label: '新月嫂申請' });
+  const selectedRosterTab: StaffRosterTab = showApplications ? 'applications' : showWebProfiles ? 'web' : rosterLifecycle;
+
+  useEffect(() => {
+    const openApplicationLink = () => {
+      if (!canReviewStaff || window.location.hash.split('?')[0] !== '#staff') return;
+      const query = staffHashQuery();
+      if (query.get('tab') === 'applications') {
+        requestLeave(() => { setApplicationId(query.get('id')); setSpecialTab('applications'); });
+      }
+    };
+    window.addEventListener('hashchange', openApplicationLink);
+    return () => window.removeEventListener('hashchange', openApplicationLink);
+  }, [canReviewStaff, requestLeave]);
+
+  function selectRosterTab(id: StaffRosterTab, focus?: () => void) {
     if (id === selectedRosterTab) return;
     const select = () => {
-      setShowWebProfiles(id === 'web');
-      if (id !== 'web' && id !== rosterLifecycle) {
-        activeControllerRef.current?.abort();
-        searchControllerRef.current?.abort();
-        setDirectory({ status: 'loading', items: [] });
-        setDirectorySearch({ status: 'idle', items: [] });
-        setRosterLifecycle(id);
+      if (id === 'applications' || id === 'web') {
+        setApplicationId(null);
+        setSpecialTab(id);
+      } else {
+        setSpecialTab(null);
+        if (id !== rosterLifecycle) {
+          activeControllerRef.current?.abort();
+          searchControllerRef.current?.abort();
+          setDirectory({ status: 'loading', items: [] });
+          setDirectorySearch({ status: 'idle', items: [] });
+          setRosterLifecycle(id);
+        }
+      }
+      // A previously opened notification can target the same exact hash again.
+      if (staffHashQuery().get('tab') === 'applications' && window.location.hash.split('?')[0] === '#staff') {
+        window.history.replaceState(window.history.state, '', '#staff');
       }
       focus?.();
     };
-    if (id === 'web' || showWebProfiles) requestLeave(select);
+    if (id === 'web' || id === 'applications' || showWebProfiles || showApplications) requestLeave(select);
     else select();
   }
   const openStaffDetail = (staff: StaffDirectoryCardViewModel) => {
@@ -1312,7 +1361,7 @@ const StaffRosterPage: React.FC = () => {
               type="button"
               role="tab"
               aria-selected={selectedRosterTab === id}
-              aria-controls={`${rosterTabsId}-${id === 'web' ? 'web-panel' : 'panel'}`}
+              aria-controls={`${rosterTabsId}-${id === 'web' || id === 'applications' ? `${id}-panel` : 'panel'}`}
               tabIndex={selectedRosterTab === id ? 0 : -1}
               className={`staff-filter-pill ${selectedRosterTab === id ? 'active' : ''}`}
               disabled={interactionLocked}
@@ -1320,17 +1369,17 @@ const StaffRosterPage: React.FC = () => {
               onKeyDown={(event) => {
                 if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
                 event.preventDefault();
-                const next = event.key === 'Home' ? 0 : event.key === 'End' ? 2
-                  : (index + (event.key === 'ArrowLeft' ? 2 : 1)) % rosterTabs.length;
+                const next = event.key === 'Home' ? 0 : event.key === 'End' ? rosterTabs.length - 1
+                  : (index + (event.key === 'ArrowLeft' ? rosterTabs.length - 1 : 1)) % rosterTabs.length;
                 const target = rosterTabs[next];
                 if (!target) return;
                 const tab = event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next];
                 selectRosterTab(target.id, () => tab?.focus());
               }}
-            >{label}</button>
+            >{label}{id === 'applications' && pendingApplicationCount !== null && <span className="staff-application-count" aria-label={`${pendingApplicationCount} 件待審核`}> {pendingApplicationCount}</span>}</button>
           ))}
         </div>
-        {!showWebProfiles && <>
+        {!showWebProfiles && !showApplications && <>
         <div className="staff-search-input-row">
           <div className="staff-search-input-box">
             <span className="search-icon" aria-hidden="true">🔍</span>
@@ -1368,7 +1417,10 @@ const StaffRosterPage: React.FC = () => {
         </>}
       </div>
 
-      {showWebProfiles ? <section id={`${rosterTabsId}-web-panel`} role="tabpanel" aria-labelledby={`${rosterTabsId}-web`}>
+      {showApplications ? <section id={`${rosterTabsId}-applications-panel`} role="tabpanel" aria-labelledby={`${rosterTabsId}-applications`}>
+        <StaffApplicationsReview key={applicationId ?? ''} initialId={applicationId} onPendingCount={setPendingApplicationCount}
+          onApproved={refreshApprovedStaff} />
+      </section> : showWebProfiles ? <section id={`${rosterTabsId}-web-panel`} role="tabpanel" aria-labelledby={`${rosterTabsId}-web`}>
         <StaffWebProfileManagement initialTab={staffHashQuery().get('view') === 'review' ? 'review' : 'templates'} />
       </section> : <>
         <section data-surface-id="staff.directory" role="tabpanel" id={`${rosterTabsId}-panel`} aria-labelledby={`${rosterTabsId}-${rosterLifecycle}`}>
@@ -1560,7 +1612,7 @@ const StaffRosterPage: React.FC = () => {
                 )}
                 {profile.status === 'ready' && (
                   <div data-surface-id="staff.profile-detail" data-testid="staff-profile-detail">
-                    <StaffRegistryEditor profile={profile.data} resumeContainer={resumeContainer} onUpdated={() => refreshProfile(profile.data.staff_id, sliceGenerationRef.current, sliceControllerRef.current?.signal)} />
+                    <StaffRegistryEditor profile={profile.data} onUpdated={() => refreshProfile(profile.data.staff_id, sliceGenerationRef.current, sliceControllerRef.current?.signal)} />
                   </div>
                 )}
 
@@ -1773,7 +1825,6 @@ const StaffRosterPage: React.FC = () => {
 
 
               </section>
-              {profile.status === 'ready' && <section className="staff-drawer-section" data-surface-id="staff.resume" aria-label="月嫂履歷 PDF" ref={setResumeContainer} />}
           </div>
         )}
       </Drawer>
