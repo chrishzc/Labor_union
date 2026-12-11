@@ -2125,7 +2125,9 @@ def _seed_coverage_lock_case(connection, *, with_government, with_staff_payout=T
                       "VALUES(%s,%s,'2026-09-10',12000)", (government_id, case))
             initialize_balance(q, government_id, 12000, 12000)
     if not with_staff_payout:
-        connection.commit()
+        # Confirming the plan is independent of either formal coverage source.
+        # Keep the payout genuinely absent when testing projected collection.
+        _save_manual_plan(connection, case, 'split', event_only=True)
         return case
     with connection.cursor() as q:
         q.execute('SELECT staff_id FROM staff_obligations WHERE obligation_identity=%s', (staff_identity,))

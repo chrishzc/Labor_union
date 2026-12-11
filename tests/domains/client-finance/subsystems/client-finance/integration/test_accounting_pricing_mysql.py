@@ -3398,8 +3398,12 @@ def test_historical_accounting_confirmed_split_rebuilds_unpaid_unsplit_payable(
             "FROM staff_obligations o JOIN staff_obligation_installments i USING(obligation_identity) "
             "WHERE o.case_no=%s AND o.status='open' ORDER BY o.staff_id,i.funding_kind", (case_no,),
         )
+        # Both caregivers served the same hours and days; the lower staff ID
+        # is the deterministic owner of the entire new partial subsidy.
         expected = []
-        for staff, share in ((original_staff, (subsidy + 1) // 2), (substitute, subsidy // 2)):
+        primary = min(original_staff, substitute)
+        for staff in sorted((original_staff, substitute)):
+            share = subsidy if staff == primary else 0
             expected.extend([
                 {'staff_id': staff, 'amount_due_ntd': 36000, 'funding_kind': 'client', 'amount_ntd': 36000 - share},
                 {'staff_id': staff, 'amount_due_ntd': 36000, 'funding_kind': 'subsidy', 'amount_ntd': share},

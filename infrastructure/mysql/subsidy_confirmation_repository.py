@@ -511,7 +511,7 @@ def persist_confirmed_refund(connection, case_no, plan, actor, key, correlation,
 
 
 def _preview_unpaid_primary_installments(
-    cursor: Cursor,
+    cursor: DictCursor,
     roots: tuple[Mapping[str, Any], ...],
     case: CaseAccounting,
     completed_on: date,
@@ -601,7 +601,7 @@ def _preview_multi_staff_installments(
             and not any(p.funding_kind == 'subsidy' and p.amount_ntd > 0
                         for schedule in schedules.values() for p in schedule)):
         return _preview_unpaid_primary_installments(
-            cursor, roots, case, completed_on, items, schedules, for_update=for_update,
+            cast(DictCursor, cursor), roots, case, completed_on, items, schedules, for_update=for_update,
         )
     for root in roots:
         identity = str(root['obligation_identity'])

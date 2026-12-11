@@ -946,7 +946,7 @@ def _candidate(
     )
 
 
-def _decimal_hours(value: Decimal | int) -> Decimal:
+def _decimal_hours(value: Decimal | float | int) -> Decimal:
     return value if isinstance(value, Decimal) else Decimal(str(value))
 
 
