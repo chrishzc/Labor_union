@@ -20,9 +20,28 @@ BIRTH_COUNT_JOINS = (
 )
 _CORRECTED_BIRTH_COUNT = "JSON_UNQUOTE(JSON_EXTRACT(bcs.effective_values_json, '$.multi_birth_count'))"
 _SOURCE_BIRTH_COUNT = """TRIM(JSON_UNQUOTE(JSON_EXTRACT(br.survey_details, '$."特殊計費:胎數"')))"""
+# Keep the blank check equivalent to Python str.strip(), including tabs and
+# full-width spaces. CHAR and REPLACE also work in the SQLite read-model contract.
+_BIRTH_COUNT_WHITESPACE = (
+    "\t\n\v\f\r\x1c\x1d\x1e\x1f\x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+def _without_birth_count_whitespace(expression: str) -> str:
+    for value in _BIRTH_COUNT_WHITESPACE:
+        sql_character = f"CHAR({ord(value)})" if value.isascii() else f"'{value}'"
+        expression = f"REPLACE({expression}, {sql_character}, '')"
+    return f"TRIM({expression})"
+
+
 _BIRTH_COUNT_VALUE = (
     "COALESCE("
-    f"CASE WHEN JSON_VALID(bcs.effective_values_json) THEN {_CORRECTED_BIRTH_COUNT} END,"
+    "CASE WHEN JSON_VALID(bcs.effective_values_json) "
+    "AND JSON_TYPE(JSON_EXTRACT(bcs.effective_values_json, '$.multi_birth_count')) <> 'NULL' "
+    f"AND LENGTH({_without_birth_count_whitespace(_CORRECTED_BIRTH_COUNT)}) > 0 "
+    f"THEN {_CORRECTED_BIRTH_COUNT} END,"
     f"CASE WHEN JSON_VALID(br.survey_details) THEN {_SOURCE_BIRTH_COUNT} END)"
 )
 BIRTH_COUNT_SQL = (
@@ -98,7 +117,7 @@ def load_explicit_case_service_rate(
 
 def _explicit_birth_count(payload: object) -> str | None:
     value = _mapping(payload).get("multi_birth_count")
-    return str(value) if value in {"單胞胎", "雙胞胎"} else None
+    return value if isinstance(value, str) and value in {"單胞胎", "雙胞胎"} else None
 
 
 def _resolved_case_service_rate(

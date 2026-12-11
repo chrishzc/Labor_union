@@ -8,6 +8,7 @@ from enum import StrEnum
 from typing import Any, Callable, Protocol
 
 from domains.case_import.beclass_correction import normalize_beclass_changes
+from domains.case_import.order_information import is_unset_multi_birth_count
 from domains.orders.lifecycle import OrderLifecycleStatus
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
@@ -250,7 +251,10 @@ class BeClassCorrectionWorkflow:
         if snapshot.version != expected_version.value:
             raise BeClassCorrectionConflict("beclass_correction_stale_version")
         historical_pricing = None
-        before = {field: snapshot.effective.get(field) for field in normalized}
+        before = {
+            field: _birth_count_before(snapshot) if field == "multi_birth_count" else snapshot.effective.get(field)
+            for field in normalized
+        }
         mode = snapshot.birth_count_correction_mode
         review_existing_twins = (
             mode is BeClassBirthCountCorrectionMode.HISTORICAL_SERVICE_COMPLETED
@@ -323,6 +327,11 @@ def _snapshot(row: Mapping[str, Any]) -> BeClassCorrectionSnapshot:
     )
 
 
+def _birth_count_before(snapshot: BeClassCorrectionSnapshot) -> str | bool | int | float | None:
+    value = snapshot.effective.get("multi_birth_count")
+    return snapshot.original.get("multi_birth_count") if is_unset_multi_birth_count(value) else value
+
+
 def _birth_count_changed(
     snapshot: BeClassCorrectionSnapshot,
     normalized: Mapping[str, str | bool | int | float | None],
@@ -330,7 +339,7 @@ def _birth_count_changed(
     return (
         "multi_birth_count" in normalized
         and normalized["multi_birth_count"]
-        != snapshot.effective.get("multi_birth_count")
+        != _birth_count_before(snapshot)
     )
 
 

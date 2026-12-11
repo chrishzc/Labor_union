@@ -1441,9 +1441,12 @@ def preview_historical_birth_correction(connection, *, case_no: str, before_birt
         order = select_order(cursor, case_no, lock=for_update)
         policy_id = order.get('pricing_policy_id')
         terms = facts.terms
+        # A missing source already prices as a singleton. Keep the raw before-value
+        # in the preview and fingerprint so the default is not recorded as a fact.
+        effective_before = '單胞胎' if before_birth_count is None else before_birth_count
         if before_birth_count == after_birth_count and facts.historical_payroll_rate is None:
             raise PricingConflict('historical_pricing_birth_repair_not_required')
-        if facts.source == 'policy' and policy_id is not None and before_birth_count in {'單胞胎', '雙胞胎'}:
+        if facts.source == 'policy' and policy_id is not None and effective_before in {'單胞胎', '雙胞胎'}:
             cursor.execute('SELECT policy_json FROM accounting_pricing_policies WHERE id=%s' +
                 (' FOR UPDATE' if for_update else ''), (policy_id,))
             policy = policy_from_payload(cursor.fetchone()['policy_json'])
@@ -1463,7 +1466,7 @@ def preview_historical_birth_correction(connection, *, case_no: str, before_birt
         if before_birth_count == after_birth_count and not plan.payroll_changed and all(
                 person.delta is not None for person in plan.persons):
             raise PricingConflict('historical_pricing_birth_repair_not_required')
-        if standard_rate is None and before_birth_count not in {'單胞胎', '雙胞胎'}:
+        if standard_rate is None and effective_before not in {'單胞胎', '雙胞胎'}:
             code = 'historical_pricing_birth_original_value_required'
             bases = {(item.component, item.identity): item for item in (*facts.accounting_carry, *plan.carry)}
             before = pricing_impact(facts.terms, facts)

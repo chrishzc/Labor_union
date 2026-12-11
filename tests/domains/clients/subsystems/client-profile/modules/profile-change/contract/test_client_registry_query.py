@@ -1153,3 +1153,61 @@ def test_client_profile_district_derives_on_address_change_and_rejects_non_citiz
     repo.row["identity_status"] = "非市民"
     with pytest.raises(ClientProfileValidationError, match="profile_district_non_citizen_not_allowed"):
         app.preview_admin("CASE-001", {"district": "東區"}, ExpectedVersion(4))
+
+
+@pytest.mark.parametrize(
+    ("correction", "expected"),
+    [(None, "雙胞胎"), ("", "雙胞胎"), (" \t\r\n\u3000", "雙胞胎"),
+     ("單胞胎", "單胞胎"), ("null", None), ("不是胎數", None)],
+)
+def test_registry_birth_count_sql_distinguishes_unset_and_invalid_corrections(correction, expected):
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    from infrastructure.mysql.effective_case_service_rate import BIRTH_COUNT_SQL
+
+    # Model the MySQL JSON functions used by the query; the blank predicate
+    # itself must run using SQLite's real built-in string functions.
+    def extract(value, path):
+        key = path.removeprefix("$.").strip('"')
+        source = json.loads(value)
+        return json.dumps(source[key], ensure_ascii=False) if key in source else None
+
+    def json_type(value):
+        return "NULL" if value == "null" else "STRING" if value is not None else None
+
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.create_function("JSON_EXTRACT", 2, extract)
+        connection.create_function("JSON_TYPE", 1, json_type)
+        connection.create_function("JSON_UNQUOTE", 1, lambda value: json.loads(value) if value is not None else None)
+        result = connection.execute(
+            f"SELECT {BIRTH_COUNT_SQL} FROM (SELECT ? AS effective_values_json) bcs "
+            "CROSS JOIN (SELECT ? AS survey_details) br",
+            (json.dumps({"multi_birth_count": correction}), json.dumps({"特殊計費:胎數": "雙胞胎"})),
+        ).fetchone()
+    assert result == (expected,)
+
+
+@pytest.mark.parametrize(
+    ("correction", "expected"),
+    [(None, "雙胞胎"), ("", "雙胞胎"), (" \t\u3000 ", "雙胞胎"), ("單胞胎", "單胞胎"), ("三胞胎", "三胞胎")],
+)
+def test_mysql_registry_detail_preserves_survey_birth_count_when_correction_is_unset(correction, expected):
+    import json
+
+    connection = _SqlConnection([
+        {
+            "client_id": 7, "case_no": "CASE-001", "order_status": "訂單成立", "client_profile_version": 2,
+            "name": "王小明", "gender": None, "phone": "0912345678", "email": "hcm@example.com", "city": "新竹市",
+            "address": None, "residence_type": None, "delivery_type": None,
+            "baby_info": None, "notes": None,
+        },
+        ({"beclass_record_id": 12, "record_origin": "admin_manual", "survey_details": '{"特殊計費:胎數":"雙胞胎"}', "name": "王小明", "email": None, "phone": "0912345678", "tel": None, "ext": None, "city": None, "zip_code": None, "address": None, "admin_notes": None},),
+        {"aggregate_version": 1, "effective_values_json": json.dumps({"multi_birth_count": correction})},
+    ])
+
+    detail = MySqlClientRegistryQueryRepository(connection).load_detail("CASE-001")
+
+    assert detail["beclass_values"]["multi_birth_count"] == expected
+    assert detail["order_information_values"]["multi_birth_count"] == expected
