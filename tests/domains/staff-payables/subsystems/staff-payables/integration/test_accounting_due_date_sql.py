@@ -42,3 +42,22 @@ def test_paid_evidence_covers_all_independent_sources():
         """)
         rows = dict(db.execute(f"SELECT p.obligation_identity,{staff_payout_evidence_sql('p')} FROM staff_obligations p"))
         assert rows == {"unpaid": 0, "settled": 1, "flagged": 1, "linked": 1, "historical": 1, "frozen": 1}
+
+
+
+def test_unknown_subsidy_does_not_block_scheduling_or_leave_projected_due_empty():
+    from types import SimpleNamespace
+
+    from infrastructure.mysql.payroll_rebuild_repository import _payment_due_date
+    from subsystems.scheduling.assignment_plan_impacts import _staff_payment_due_date
+
+    end = date(2026, 11, 2)
+    expected = date(2026, 12, 15)
+    assert _payment_due_date({"end_date": end, "identity_status": None}) == expected
+    facts = SimpleNamespace(
+        client_finance=SimpleNamespace(pricing=None, identity_status=None),
+        order_terms=SimpleNamespace(floor_fee=SimpleNamespace(amount=0)),
+    )
+    schedule = SimpleNamespace(assignments=(SimpleNamespace(service_dates=(end,), actual_hours=4),))
+    finance = SimpleNamespace(payload=SimpleNamespace(stage_plans=()))
+    assert _staff_payment_due_date(facts, schedule, finance) == expected

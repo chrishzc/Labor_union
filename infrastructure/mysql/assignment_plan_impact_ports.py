@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
 from infrastructure.mysql.client_finance_terms_writer import (
     persist_client_finance_terms_impact,
 )
@@ -119,6 +120,10 @@ class MySqlOrdersAssignmentImpactPort:
         with self._connection.cursor() as cursor:
             persist_order_lifecycle_impact(cursor, command)
             persist_order_lifecycle_projection(cursor, command)
+            sync_unpaid_case_due_dates(
+                cursor, payload.lifecycle.case_no, completed=True,
+                projected_root_due=payload.staff_payment_due_date, actor=context.actor.actor_id,
+            )
 
 
 def _lifecycle_command(impact, payload, context):
@@ -134,7 +139,7 @@ def _lifecycle_command(impact, payload, context):
         reason=context.reason,
         correlation_id=context.correlation_id,
         trigger_event="assignment_plan_applied",
-        staff_payment_due_date=payload.staff_payment_due_date,
+        staff_payment_due_date=None,
         actual_start_date=payload.actual_start_date,
     )
 

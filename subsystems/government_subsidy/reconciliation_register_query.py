@@ -26,6 +26,7 @@ from domains.client_finance.subsidy_coverage import (
     normalize_subsidy_policy_identity,
 )
 from domains.orders.lifecycle import OrderLifecycleStatus
+from infrastructure.mysql.accounting_due_date import effective_end_date_sql
 from infrastructure.mysql.pricing_configuration_repository import CASE_PRICING_FACTS_SQL
 
 QUARTERLY_HEADERS = (
@@ -218,9 +219,9 @@ def _select_established_cases(
     period_clause = ""
     period_params: tuple[date, ...] = ()
     if period_start is not None and period_end is not None:
-        period_clause = """
-                  AND COALESCE(o.actual_end_date, o.end_date) >= %s
-                  AND COALESCE(o.actual_end_date, o.end_date) < %s"""
+        period_clause = f"""
+                  AND {effective_end_date_sql('o')} >= %s
+                  AND {effective_end_date_sql('o')} < %s"""
         period_params = (period_start, period_end)
     with conn.cursor() as cursor:
         cursor.execute(
@@ -230,7 +231,7 @@ def _select_established_cases(
                        pricing.pricing_daily_subsidy_hours,
                        pricing.pricing_override_active,pricing.pricing_payroll_covered,pricing.pricing_twins_payroll_covered,
                        COALESCE(o.actual_start_date, o.start_date) AS actual_start_date,
-                       COALESCE(o.actual_end_date, o.end_date) AS actual_end_date,
+                       {effective_end_date_sql('o')} AS actual_end_date,
                        o.service_days, o.service_hours_per_day, o.floor_fee,
                        (current_schedule.effective_generation_id IS NOT NULL
                         AND (current_generation.id IS NULL

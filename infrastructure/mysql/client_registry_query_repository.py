@@ -18,6 +18,7 @@ from subsystems.client_profile.registry_filters import (
 
 from domains.case_import.order_information import ORDER_INFORMATION_KEYS, project_order_information
 from domains.clients.profile import can_reclassify_client
+from infrastructure.mysql.accounting_due_date import effective_end_date_sql
 from infrastructure.mysql.effective_case_service_rate import BIRTH_COUNT_JOINS, BIRTH_COUNT_SQL
 from subsystems.case_import.beclass_correction_workflow import (
     allows_manual_beclass_source,
@@ -45,9 +46,6 @@ from subsystems.client_profile.order_accounting_export import (
     OrderAccountingExportQuery,
     OrderAccountingExportRow,
 )
-from subsystems.government_subsidy.reconciliation_register_query import (
-    build_operations_report_subsidy_rows_by_case,
-)
 
 
 _CLIENT_FIELDS = (
@@ -66,11 +64,8 @@ _SORT_COLUMNS = {
 
 
 class MySqlClientRegistryQueryRepository:
-    def __init__(self, connection: Any, subsidy_projection_loader=None) -> None:
+    def __init__(self, connection: Any) -> None:
         self._connection = connection
-        self._subsidy_projection_loader = (
-            subsidy_projection_loader or build_operations_report_subsidy_rows_by_case
-        )
 
     def list_page(
         self,
@@ -109,7 +104,8 @@ class MySqlClientRegistryQueryRepository:
                 + BIRTH_COUNT_SQL + " AS multi_birth_count,"
                 "o.service_days,o.requires_cooking,c.service_type,"
                 "o.start_date AS planned_start_date,o.status AS order_status,"
-                "o.staff_payment_due_date,o.actual_end_date,o.end_date AS planned_end_date,c.identity_status "
+                "o.staff_payment_due_date,o.actual_end_date,o.end_date AS planned_end_date,"
+                f"{effective_end_date_sql('o')} AS effective_end_date,c.identity_status "
                 "FROM orders o JOIN clients c ON c.id=o.client_id "
                 + BIRTH_COUNT_JOINS + "WHERE "
                 + " AND ".join(where)
@@ -194,6 +190,7 @@ class MySqlClientRegistryQueryRepository:
                 "o.service_days,o.service_hours_per_day,o.requires_cooking,o.floor_fee,"
                 "o.start_date AS planned_start_date,o.end_date AS planned_end_date,"
                 "o.actual_start_date,o.actual_end_date,o.staff_payment_due_date,"
+                f"{effective_end_date_sql('o')} AS effective_end_date,"
                 "terms.deposit_due_date,terms.first_payment_due_date,terms.second_payment_due_date,"
                 "deposit_ledger.occurred_on AS deposit_settled_on "
                 "FROM orders o JOIN clients c ON c.id=o.client_id "
@@ -211,19 +208,9 @@ class MySqlClientRegistryQueryRepository:
             case_nos = tuple(str(row["case_no"]) for row in base_rows)
             imported_virtual_accounts = _load_imported_virtual_accounts(cursor, case_nos)
             formula_accounts = _load_registry_formula_accounts(cursor, case_nos)
-        try:
-            subsidy_rows = self._subsidy_projection_loader(case_nos, self._connection)
-        except ValueError:
-            subsidy_rows = {}
-            for case_no in case_nos:
-                try:
-                    subsidy_rows.update(self._subsidy_projection_loader((case_no,), self._connection))
-                except ValueError:
-                    continue
         return tuple(
             self._order_accounting_row(
                 row,
-                subsidy_rows.get(str(row["case_no"])),
                 imported_virtual_accounts[str(row["case_no"])],
                 formula_accounts[str(row["case_no"])],
             )
@@ -233,7 +220,6 @@ class MySqlClientRegistryQueryRepository:
     def _order_accounting_row(
         self,
         row: Mapping[str, Any],
-        subsidy_row: Mapping[str, Any] | None,
         imported_virtual_accounts: tuple[str, ...],
         formula_account: str | None,
     ) -> OrderAccountingExportRow:
@@ -242,9 +228,7 @@ class MySqlClientRegistryQueryRepository:
         values = finance if finance_status == "ready" and finance is not None else {}
         from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
         subsidy_amount = query_case_subsidy_amount(self._connection, case_no).amount_ntd
-        subsidy_service_end = (
-            subsidy_row.get("服務結束") if subsidy_row is not None else None
-        )
+        service_end = row.get("effective_end_date")
         order_status_text = str(row.get("order_status") or "")
         cancelled_or_unserved = (
             "取消" in order_status_text
@@ -256,7 +240,7 @@ class MySqlClientRegistryQueryRepository:
         if (
             not cancelled_or_unserved
             and staff_payment_due_date is None
-            and isinstance(subsidy_service_end, date)
+            and isinstance(service_end, date)
             and customer_payable is not None
         ):
             payable_amount = Decimal(str(customer_payable))
@@ -267,7 +251,7 @@ class MySqlClientRegistryQueryRepository:
             )
             if payable_amount > 0 or is_full_subsidy:
                 estimated_staff_payment_due_date = calculate_staff_payment_due_date(
-                    subsidy_service_end,
+                    service_end,
                     customer_payable,
                     is_full_subsidy,
                 )
@@ -669,7 +653,8 @@ def load_registry_payment_estimates(cursor, case_nos: tuple[str, ...]) -> dict[s
     placeholders = ",".join("%s" for _ in case_nos)
     cursor.execute(
         "SELECT o.case_no,o.status AS order_status,o.actual_end_date,"
-        "o.end_date AS planned_end_date,c.identity_status "
+        "o.end_date AS planned_end_date,"
+        f"{effective_end_date_sql('o')} AS effective_end_date,c.identity_status "
         "FROM orders o JOIN clients c ON c.id=o.client_id "
         f"WHERE o.case_no IN ({placeholders})",
         case_nos,
@@ -679,7 +664,7 @@ def load_registry_payment_estimates(cursor, case_nos: tuple[str, ...]) -> dict[s
 
 def _registry_payment_estimates(row) -> dict[str, date | None]:
     cancelled = "取消" in str(row.get("order_status") or "")
-    service_end = row.get("actual_end_date") or row.get("planned_end_date")
+    service_end = row.get("effective_end_date")
     if cancelled or not isinstance(service_end, date):
         return {"estimated_self_funded_staff_due_date": None, "estimated_subsidy_payment_date": None}
     eligible = normalize_subsidy_policy_identity(
@@ -697,7 +682,7 @@ def _claim_application_month(row) -> dict[str, int | None]:
     ) in {"一般市民", "補助市民"}
     service_end = row.get("actual_end_date")
     if service_end is None and "取消" not in str(row.get("order_status") or ""):
-        service_end = row.get("planned_end_date")
+        service_end = row.get("effective_end_date")
     schedule = _claim_schedule(service_end if eligible else None)
     return {
         "claim_application_year": schedule["claim_application_year"],

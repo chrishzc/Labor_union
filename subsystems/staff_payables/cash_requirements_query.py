@@ -136,11 +136,16 @@ def _case_rows(case: CashRequirementCase) -> tuple[CashRequirementRow, ...]:
     if case.has_subsidy_return or not case.has_arrangement or case.order_status == '訂單取消':
         return tuple(rows)
     if case.confirmation_required:
-        if not case.service_completed or case.subsidy_ntd == 0:
+        if case.subsidy_ntd == 0:
             return tuple(rows)
         if not case.confirmed_subsidy_plan:
+            # Ongoing cases may be planned, but they still do not authorize a refund.
+            planned_due = (
+                subsidy_advance_due_date(case.planned_end_date)
+                if not case.service_completed and case.planned_end_date is not None else None
+            )
             rows.append(CashRequirementRow(f"{case.case_no}:subsidy:pending", case.case_no, None,
-                'client_subsidy_return', 'estimated', 'subsidy_estimate', None, None, None, False,
+                'client_subsidy_return', 'estimated', 'subsidy_estimate', None, None, planned_due, planned_due is not None,
                 (case.subsidy_refund_reason or '補助方案尚未正式確認，請由人工或銀行明細確認補助歸屬。',)))
             return tuple(rows)
         if case.confirmed_scheme != 'advance':

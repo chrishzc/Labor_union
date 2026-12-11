@@ -938,7 +938,7 @@ def test_completed_full_subsidy_rebuild_updates_entitlement_without_funding_assi
     monkeypatch.setattr(mysql_rebuild, "_rate_snapshots", lambda *args: (rate_snapshot("assignment:8", "v1", PayrollPolicyKind.SUBSIDIZED_CITIZEN),))
     monkeypatch.setattr(mysql_rebuild, "_existing_obligations", lambda *args: ())
     monkeypatch.setattr(mysql_rebuild, "_payroll_adjustments", lambda *args: ())
-    monkeypatch.setattr(mysql_rebuild, "_payment_due_date", lambda *args: day)
+    monkeypatch.setattr(mysql_rebuild, "_payment_due_date", lambda *args, finalize_projected_due_date=False: day)
     pricing = CasePricingTerms("補助市民", IdentityRule.SOCIAL, Decimal(120), HourlyRates(350, 350), HourlyRates(350, 350))
     facts = mysql_rebuild._rebuild_facts({"case_no": "CASE-1", "aggregate_version": 0,
         "service_days": 1, "service_hours_per_day": 8, "floor_fee": floor, "identity_status": identity}, (), (), (), (), (), pricing if bound else None)
@@ -979,3 +979,37 @@ def test_baseline_counts_holiday_addition_once_and_ignores_adjustments():
     assert candidate.assignments[0].service_salary == MoneyNTD(4800)
     assert candidate.assignments[0].effective_adjustments == MoneyNTD(0)
     assert candidate.total_payable == MoneyNTD(5800)
+
+
+def test_completion_rebases_unpaid_root_and_split_portions_together():
+    class Cursor:
+        def __init__(self):
+            self.statements = []
+            self.rowcount = 1
+
+        def execute(self, statement, parameters):
+            self.statements.append((statement, parameters))
+
+        def fetchall(self):
+            if "FROM staff_obligations o WHERE" in self.statements[-1][0]:
+                return ({"obligation_identity": "root", "assignment_id": 6, "amount_due_ntd": 2400,
+                         "due_date": date(2026, 11, 15), "payout_evidence": False},)
+            return (
+                {"funding_kind": "client", "amount_ntd": 1800, "due_date": date(2026, 11, 15)},
+                {"funding_kind": "subsidy", "amount_ntd": 600, "due_date": date(2026, 12, 15)},
+            )
+
+    cursor = Cursor()
+    facts = SimpleNamespace(
+        case_no="completion-rebase", payroll_version=4, existing_obligations=(),
+        service_facts=(SimpleNamespace(assignment_identity="assignment:6", effective=True),),
+    )
+    assert mysql_rebuild._complete_unpaid_service_dates(
+        cursor, facts, (), date(2026, 12, 15), "split", date(2026, 11, 4), advance_version=True,
+    )
+    root, client, subsidy, version = tuple((sql, params) for sql, params in cursor.statements if sql.startswith("UPDATE"))
+    assert root[1] == (date(2026, 12, 15), "root", "completion-rebase")
+    assert client[1] == (date(2026, 12, 15), "root", "client")
+    assert subsidy[1] == (date(2027, 1, 15), "root", "subsidy")
+    assert version[1] == ("completion-rebase", 4)
+    assert all("historical_staff_payout_projections" in sql for sql, _ in (root, client, subsidy))

@@ -16,6 +16,7 @@ from domains.client_finance.obligation_planning import (
     ClientObligationActionKind, build_client_finance_terms_candidate,
 )
 from infrastructure.mysql.accounting_freeze import is_case_accounting_intervened
+from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
 from infrastructure.mysql.client_finance_terms_writer import persist_client_finance_terms_impact
 from infrastructure.mysql.order_terms_read_model import (
     load_calculable_client_finance_facts,
@@ -535,30 +536,16 @@ class MySqlOfficialServiceDateCorrectionRepository:
                          "obligation_ids": preview.funding_review_roots}} if preview.funding_review_staff else {}),
                  }, ensure_ascii=False)),
             )
-            establish_due_dates = {
-                action.due_date for action in preview.payroll.actions
-                if action.action.value == "establish" and action.due_date is not None
-            }
-            recalculated_due_date = (
-                establish_due_dates.pop()
-                if preview.accounting_freeze_reminder is None and dates_changed and len(establish_due_dates) == 1
-                else None
+            cursor.execute(
+                "UPDATE orders SET actual_start_date=%s,actual_end_date=%s,lifecycle_version=lifecycle_version+1 "
+                "WHERE case_no=%s AND lifecycle_version=%s AND status=%s",
+                (start, end, facts.case_no, facts.order_version, facts.order_status),
             )
-            if recalculated_due_date is not None:
-                cursor.execute(
-                    "UPDATE orders SET actual_start_date=%s,actual_end_date=%s,staff_payment_due_date=%s,"
-                    "lifecycle_version=lifecycle_version+1 "
-                    "WHERE case_no=%s AND lifecycle_version=%s AND status=%s",
-                    (start, end, recalculated_due_date, facts.case_no, facts.order_version, facts.order_status),
-                )
-            else:
-                cursor.execute(
-                    "UPDATE orders SET actual_start_date=%s,actual_end_date=%s,lifecycle_version=lifecycle_version+1 "
-                    "WHERE case_no=%s AND lifecycle_version=%s AND status=%s",
-                    (start, end, facts.case_no, facts.order_version, facts.order_status),
-                )
             if cursor.rowcount != 1:
                 raise ValueError("official_date_version_conflict")
+            sync_unpaid_case_due_dates(
+                cursor, command.candidate.case_no, completed=True, actor=command.actor.actor_id,
+            )
         return OfficialDateReceipt(
             facts.case_no, facts.order_version + 1, result.scheduling_version, result.generation_id,
             tuple(OfficialDateSelection(
@@ -616,6 +603,9 @@ class MySqlOfficialServiceDateCorrectionRepository:
             )
             if cursor.rowcount != 1:
                 raise ValueError("official_date_version_conflict")
+            sync_unpaid_case_due_dates(
+                cursor, command.candidate.case_no, completed=True, actor=command.actor.actor_id,
+            )
         return OfficialDateReceipt(
             command.candidate.case_no, preview.facts.order_version + 1,
             result.scheduling_version, result.generation_id, effective_dates,

@@ -68,6 +68,23 @@ def test_unarranged_case_has_no_estimate_and_arrangement_enables_capped_refund_b
     assert "客戶服務費尚未收齊" not in estimate.pending_reasons
 
 
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_nonfinal_case_has_estimated_subsidy_payment_date_but_no_formal_refund(confirmed):
+    original = case(
+        confirmation_required=True, confirmed_subsidy_plan=confirmed,
+        confirmed_scheme="advance" if confirmed else "unknown",
+        planned_end_date=date(2026, 11, 30), staff_items=(),
+    )
+    before, = query(original).rows
+    after, = query(replace(original, planned_end_date=date(2026, 12, 1))).rows
+    assert before.payment_date == date(2027, 1, 15)
+    assert after.payment_date == date(2027, 2, 15)
+    assert after.certainty == "estimated" and after.date_is_estimate
+    assert after.unpaid_amount_ntd == (12000 if confirmed else None)
+    assert original.refunds == ()
+    assert query(replace(original, confirmed_subsidy_plan=True, confirmed_scheme="direct")).rows == ()
+
+
 def test_staff_amounts_preserve_each_owner_balance_and_show_paid_or_settled():
     rows = query(case(identity_status="非市民", confirmed_scheme="unknown", staff_items=(
         staff(amount=24000, balance=15000, payment_status="partially_paid"), staff("staff:2", amount=18000, balance=18000),
