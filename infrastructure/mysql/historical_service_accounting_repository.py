@@ -536,6 +536,8 @@ class MySqlHistoricalServiceAccountingRepository:
                     and funding.pending_reason == "historical_payroll_funding_pending"
                     and not funding.portions
                 )
+                # The funding planner emits installments only for a valid, positive
+                # confirmed split. Empty or pending funding is not that authority.
                 can_rebuild_confirmed_split = (
                     facts.lifecycle_status is OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED
                     and len(staff_ids) > 1 and funding.pending_reason is None

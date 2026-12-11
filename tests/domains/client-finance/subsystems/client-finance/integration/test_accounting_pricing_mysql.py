@@ -52,8 +52,14 @@ def client(database):
     app = FastAPI()
     app.include_router(pricing_router)
     app.include_router(bootstrap_router)
+    from api.dependencies.admin_auth import require_admin
+    from api.routes.finance_statement_workspace import router as statement_router
     from api.routes.historical_service_accounting import router as historical_router
+    app.include_router(statement_router, prefix="/api/v1/finance-import")
     app.include_router(historical_router)
+    app.dependency_overrides[require_admin] = lambda: AdminPrincipal(
+        id=None, username="pricing-test", display_name="Synthetic pricing test", role="system_admin",
+    )
     app.dependency_overrides[require_system_admin] = lambda: AdminPrincipal(id=None, username="pricing-test", display_name="Synthetic pricing test", role="system_admin")
     with TestClient(app) as client:
         yield client
@@ -3173,13 +3179,13 @@ def test_historical_accounting_multi_calendar_rebuilds_unpaid_baseline_before_fu
         assert {row.staff_id for row in statuses if row.status == 'formal'} == set(dates)
 
 
-@pytest.mark.parametrize('prior_save', [False, True], ids=['first-save', 'recover-saved-calendar'])
+@pytest.mark.parametrize('scenario', ['first-save', 'recover-saved-calendar', 'manual-override', 'root-closed'])
 def test_historical_accounting_confirmed_split_rebuilds_unpaid_unsplit_payable(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, prior_save: bool,
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, scenario: str,
 ) -> None:
     from infrastructure.mysql import accounting_freeze
     from infrastructure.mysql.accounting_workspace_repository import (
-        MySqlAccountingWorkspaceState, build_accounting_workspace, query_subsidy_payable_handoff,
+        MySqlAccountingWorkspaceState, query_subsidy_payable_handoff,
     )
     from infrastructure.mysql.nas_mutations import ensure_nas_procedures
     from subsystems.payroll.historical_baseline_obligation_sync import synchronize_historical_payroll
@@ -3203,6 +3209,21 @@ def test_historical_accounting_confirmed_split_rebuilds_unpaid_unsplit_payable(
         subsidy = handoff.subsidy_ntd
         assert handoff.scheme == 'split' and handoff.staff_subsidy_reason is None and subsidy and 0 < subsidy < 72000
         connection.commit()
+        if scenario == 'root-closed':
+            _mark_single_historical_closed(cursor, case_no)
+            connection.commit()
+        elif scenario == 'manual-override':
+            from infrastructure.mysql.payroll_amount_correction_repository import MySqlPayrollAmountRepository
+            from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+            from subsystems.payroll.amount_correction import PayrollAmountApplication, PayrollAmountCommand
+
+            owner = PayrollAmountApplication(MySqlPayrollAmountRepository(connection), lambda: MySqlUnitOfWork(connection))
+            version = owner.query(case_no).version
+            adjusted = owner.apply(PayrollAmountCommand(
+                case_no, old_identity, 'manual_amount', 72100, 'Preserve an operator-confirmed wage',
+                version, case_no + ':manual', 'fixture',
+            ))
+            assert adjusted.items[0].effective_ntd == 72100 and adjusted.items[0].mode == 'manual'
 
     path = f'/api/v1/orders/{case_no}/historical-service-accounting/attribution'
     body = {
@@ -3219,7 +3240,27 @@ def test_historical_accounting_confirmed_split_rebuilds_unpaid_unsplit_payable(
             **body, 'preview_fingerprint': preview['preview_fingerprint'], 'reason': 'Confirmed the historical calendar',
         }, key)
 
-    if prior_save:
+    if scenario == 'root-closed':
+        rejected = client.post(path + '/preview', json=body)
+        assert rejected.status_code == 422, rejected.text
+        assert rejected.json()['detail']['error']['code'] == 'historical_accounting_already_marked'
+        return
+    if scenario == 'manual-override':
+        preview = post(client, path + '/preview', body, case_no + ':manual-preview')
+        assert preview['accounting_pending'] == ['historical_attribution_funding_review_required'], preview
+        assert apply(preview, case_no + ':manual-apply')['accounting_pending'] == preview['accounting_pending']
+        with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT o.obligation_identity,c.effective_ntd FROM staff_obligations o "
+                "JOIN payroll_amount_controls c USING(obligation_identity) "
+                "WHERE o.case_no=%s AND o.status='open'", (case_no,),
+            )
+            assert tuple(cursor.fetchall()) == ({'obligation_identity': old_identity, 'effective_ntd': 72100},)
+            cursor.execute('SELECT 1 FROM staff_obligation_installments WHERE obligation_identity=%s', (old_identity,))
+            assert not cursor.fetchall()
+        return
+
+    if scenario == 'recover-saved-calendar':
         with monkeypatch.context() as old_rule:
             old_rule.setattr(accounting_freeze, 'is_case_accounting_intervened', lambda *_args, **_kwargs: True)
             prior = post(client, path + '/preview', body, case_no + ':old-preview')
@@ -3249,10 +3290,12 @@ def test_historical_accounting_confirmed_split_rebuilds_unpaid_unsplit_payable(
                 {'staff_id': staff, 'amount_due_ntd': 36000, 'funding_kind': 'subsidy', 'amount_ntd': share},
             ])
         assert list(cursor.fetchall()) == expected
-        case = build_accounting_workspace(connection).query(case_no)
-        payables = [item for item in case.staff_items if item.summary_included and item.direction == 'payable']
-        assert [item.expected_ntd for item in payables] == [36000, 36000]
-        assert sum(item.remaining_ntd for item in payables) == 72000
+    readback = client.get(f'/api/v1/finance-import/cases/{case_no}/accounting')
+    assert readback.status_code == 200, readback.text
+    case = readback.json()['data']
+    payables = [item for item in case['staff_items'] if item['summary_included'] and item['direction'] == 'payable']
+    assert [item['expected_ntd'] for item in payables] == [36000, 36000]
+    assert sum(item['remaining_ntd'] for item in payables) == 72000
 
 
 def test_historical_accounting_multi_calendar_preserves_payout_without_bank_evidence_mysql(client: TestClient) -> None:
