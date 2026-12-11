@@ -44,11 +44,27 @@ RELATION_OPTIONS: dict[RelationKey, tuple[str, ...]] = {
     "service_regions": ("東區", "北區", "香山區", "竹北市", "竹東鎮", "新埔鎮", "關西鎮", "湖口鄉", "新豐鄉", "芎林鄉", "橫山鄉", "北埔鄉", "寶山鄉", "峨眉鄉", "尖石鄉", "五峰鄉"),
     "service_periods": ("4小時", "8小時"),
     "cooking_skills": ("葷食", "素食", "其他"),
-    "holiday_availability": ("年節農曆過年初一", "年節農曆過年初二", "年節農曆過年初三", "端午節", "中秋節", "國定假日必休", "其他"),
+    "holiday_availability": (
+        "國定假日", "農曆春節", "中秋", "端午", "國定假日必休",
+        "年節農曆過年初一", "年節農曆過年初二", "年節農曆過年初三", "端午節", "中秋節", "其他",
+    ),
     "rest_schedule": ("週休一日", "週休二日", "連續服務"),
     "baby_types": ("單胞胎", "雙胞胎", "其他"),
 }
 RELATION_OPTIONS = {key: tuple(value for value in values if value != "其他") for key, values in RELATION_OPTIONS.items()}
+
+_HOLIDAY_DISPLAY_ALIASES = {
+    "年節農曆過年初一": "農曆春節",
+    "年節農曆過年初二": "農曆春節",
+    "年節農曆過年初三": "農曆春節",
+    "端午節": "端午",
+    "中秋節": "中秋",
+}
+
+
+def holiday_display_label(value: str) -> str:
+    """Read legacy labels without changing their persisted identities."""
+    return _HOLIDAY_DISPLAY_ALIASES.get(value, value)
 
 
 def canonical_service_period(hours: int, start: str, end: str, end_day_offset: int) -> str:
@@ -217,5 +233,5 @@ __all__ = [
     "RELATION_SPECS", "RelationKey", "RelationValue", "Relations",
     "normalize_relations", "preview_fingerprint", "snapshot_fingerprint",
     "RELATION_OPTIONS", "validate_proposed_relations",
-    "canonical_service_period", "service_period_fields",
+    "canonical_service_period", "holiday_display_label", "service_period_fields",
 ]
