@@ -112,3 +112,16 @@
     white-space: nowrap;
   }
 }
+
+.service-date-hour-tag {
+  display: inline-block;
+  justify-self: center;
+  padding: 1px 5px;
+  border-radius: 6px;
+  font-size: .72rem;
+  font-weight: 700;
+  line-height: 1.35;
+  background: #fff0df;
+  color: #7e4620;
+}
+.service-date-hour-tag.half { background: #dfeeff; color: #1c4f86; }

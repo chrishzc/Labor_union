@@ -2,9 +2,9 @@
 
 from subsystems.scheduling.holiday_maintenance import HolidayCaseRepricingResult
 from dataclasses import dataclass, replace
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
-from typing import Callable, Protocol
+from typing import Callable, Literal, Protocol
 
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.scheduling.service_date_adjustment import (
@@ -68,6 +68,17 @@ class ServiceDateAdjustmentReceipt:
     scheduling_version: int
     confirmed_version: int | None
     case_result: HolidayCaseRepricingResult | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceDateAdjustmentHistoryEntry:
+    receipt_id: int
+    operation: Literal["merge", "split", "reverse"]
+    created_at: datetime
+    actor: str
+    source: tuple[ServiceDay, ...]
+    target: tuple[ServiceDay, ...]
+    reverse_receipt_id: int | None
 
 
 class ServiceDateAdjustmentRepository(Protocol):

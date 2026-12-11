@@ -3,6 +3,7 @@
 from datetime import date
 from decimal import Decimal
 
+from infrastructure.mysql.accounting_due_date import effective_end_date_sql
 from infrastructure.mysql.accounts_payable_export_sources import MySqlStaffPayableExportSource
 from subsystems.staff_payables.cash_requirements_query import CashRefundFact, CashRequirementCase
 
@@ -55,7 +56,7 @@ class MySqlCashRequirementsRepository:
         )
 
 
-_CASES_SQL = """
+_CASES_SQL = f"""
 SELECT o.case_no,c.name AS client_name,o.status AS order_status,c.identity_status,
        o.service_hours_per_day,
        CASE WHEN o.status IN ('歷史訂單－服務完成','歷史訂單－帳務完成')
@@ -66,9 +67,7 @@ SELECT o.case_no,c.name AS client_name,o.status AS order_status,c.identity_statu
        EXISTS(SELECT 1 FROM case_staff_assignments a
               WHERE a.case_no=o.case_no AND a.status IN ('planned','active','completed')
                 AND (a.generation_id=aggregate.effective_generation_id OR a.generation_id IS NULL)) AS has_arrangement,
-       (SELECT MAX(a.assigned_end_date) FROM case_staff_assignments a
-         WHERE a.case_no=o.case_no AND a.status IN ('planned','active','completed')
-           AND (a.generation_id=aggregate.effective_generation_id OR a.generation_id IS NULL)) AS planned_end_date,
+       {effective_end_date_sql("o")} AS planned_end_date,
        (SELECT COUNT(*) FROM staff_schedule s JOIN case_staff_assignments a ON a.id=s.assignment_id
          WHERE s.case_no=o.case_no AND s.effective_marker=1 AND s.is_work_day=1
            AND a.status IN ('planned','active','completed')

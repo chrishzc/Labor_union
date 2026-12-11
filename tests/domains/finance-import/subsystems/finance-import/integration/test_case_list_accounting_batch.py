@@ -237,6 +237,14 @@ class _CountingCursor:
             return []
         if "AS allocation_count" in sql:
             return [row for case in cases for row in case.obligations()]
+        if sql.startswith("WITH cash AS ") and " AS unsupported_history " in sql:
+            return [
+                {"case_no": case.number, "unpaid": 0,
+                 "net_received": sum(int(row["amount_ntd"]) for row in case.ledger()),
+                 "open_refund": 0, "net_refunded": 0, "subsidy_conflict": 0,
+                 "unsupported_history": bool(case.ledger())}
+                for case in cases if case.kind != "missing"
+            ]
         if "AS collected_ntd" in sql and "FROM client_over_refund_recoveries " in sql:
             return [{"case_no": case.number, "recovery_identity": f"{case.number}:recovery", "status": "recovered",
                      "original_ntd": 50, "collected_ntd": 50, "recognized_ntd": 0}
@@ -394,10 +402,14 @@ def test_batch_case_list_matches_single_case_for_mixed_states(_lookup_error_case
 
     _assert_healthy_parity(before, after)
     by_kind = {case.kind: after[case.number] for case in fixtures[:len(_KINDS)]}
-    for kind in ("invalid", "missing", "lookup"):
+    for kind, reasons in {
+        "invalid": ("case_list_staff_payables_unavailable", "staff_payment_projection_missing"),
+        "missing": ("case_list_payment_terms_unavailable",),
+        "lookup": ("case_list_subsidy_unavailable",),
+    }.items():
         unavailable = by_kind[kind]
         assert unavailable is not None and unavailable.accounting_read_failed
-        assert unavailable.accounting.accounting_pending_reasons
+        assert unavailable.accounting.accounting_pending_reasons == reasons
         assert not unavailable.accounting.ongoing_completed
     active, full, indigenous, historical, substitute, refund, cancelled, cross_bank, split = (
         by_kind[kind] for kind in (

@@ -460,9 +460,6 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
     ? 'service' : terminalStatus ? 'intake' : WORK_GROUPS.find((group) => (group.stages as readonly string[]).includes(currentStageCode ?? ''))?.id ?? 'intake';
   const activeGroup = selectedGroup ?? suggestedGroup;
   useEffect(() => {
-    if (timeline.status === 'ready') setSelectedGroup((previous) => previous === suggestedGroup ? null : previous);
-  }, [timeline.status, suggestedGroup]);
-  useEffect(() => {
     if (timeline.status === 'ready') setVisitedGroups((previous) => previous.includes(activeGroup) ? previous : [...previous, activeGroup]);
   }, [timeline.status, activeGroup]);
   const groupDefinition = WORK_GROUPS.find((group) => group.id === activeGroup)!;
@@ -472,7 +469,9 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
   const groupTitle = showCompletion && activeGroup === 'service' && !editingCompletedDates ? '服務完工' : groupDefinition.title;
   const openGroup = (group: WorkGroup) => {
     setVisitedGroups((previous) => Array.from(new Set([...previous, activeGroup, group])));
-    setSelectedGroup(group === suggestedGroup ? null : group);
+    // A direct click remains explicit even when it happens to match the current
+    // suggestion. Only "回到目前待辦" returns to following the timeline.
+    setSelectedGroup(group);
   };
   const openServiceBeforeRematch = () => requestLeave(() => {
     setMatchingView('candidates');
@@ -520,6 +519,8 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
   const attributionOpen = attributionOpenOverride ?? (openUpcomingStaffing || autoOpenAttribution);
   const attributionPanel = attributionOpen && currentServiceSegments.length > 0
     ? <OrderServiceAttributionPanel key={caseNo} caseNo={caseNo} segments={currentServiceSegments}
+        schedulingVersion={assignmentPlan.status === 'ready' ? assignmentPlan.data.scheduling_version : undefined}
+        defaultDayHours={detail.status === 'ready' ? detail.data.service_hours_per_day ?? undefined : undefined}
         completed={completedService} upcomingOnly={!completedService && (intakeOrderStatus === '訂單成立' || openUpcomingStaffing)}
         onBusyChange={onOperationBusyChange} onSaved={() => {
           setAttributionOpenOverride(false);
@@ -693,7 +694,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
         </aside>
         <div className="order-case-task-body">
           <div className="order-case-work-heading"><div><p className="order-case-eyebrow">{terminalStatus ? '案件紀錄' : activeGroup === suggestedGroup ? '目前待辦' : '其他辦理事項'}</p><h2>{groupTitle}</h2>{activeGroup !== 'intake' && !showCompletion && groupDefinition.description && <p>{groupDefinition.description}</p>}</div>
-            {activeGroup !== suggestedGroup && <button type="button" disabled={navigationLocked} onClick={() => openGroup(suggestedGroup)}>{showCompletion ? '返回服務完工' : '回到目前待辦'}</button>}
+            {activeGroup !== suggestedGroup && <button type="button" disabled={navigationLocked} onClick={() => setSelectedGroup(null)}>{showCompletion ? '返回服務完工' : '回到目前待辦'}</button>}
           </div>
           {showCompletion && activeGroup !== 'service' && <section className="order-case-review-note" aria-label="完工案件操作說明">
             <p role="status">本案服務已完成，「{groupDefinition.title}」已結束，不能從此重新辦理。</p>

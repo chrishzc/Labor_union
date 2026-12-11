@@ -157,7 +157,7 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
 
   async function rows() {
     return page.locator('[data-accounting-case]').evaluateAll(elements => elements.map(row => ({
-      caseNo: row.getAttribute('data-accounting-case'), amount: row.querySelectorAll('td')[3]?.textContent ?? null,
+      caseNo: row.getAttribute('data-accounting-case'), amount: row.querySelector('td.finance-num')?.textContent ?? null,
       status: Array.from(row.querySelector('.finance-ongoing-item')?.children ?? []).map(element => element.textContent),
       actions: Array.from(row.querySelectorAll('.finance-ongoing-actions button')).map(element => element.textContent),
     })));
@@ -421,7 +421,7 @@ window.financeRefresh=()=>{revision++;render();};
         await current.page.getByLabel('時效篩選', { exact: true }).selectOption('all');
         await current.settled();
         assert.equal((await current.rows()).length, 16, 'Double reset shows only the latest all/all filter');
-        await current.page.getByPlaceholder('案件編號、客戶或月嫂').fill('SYN-0004');
+        await current.page.getByPlaceholder(usesList ? '案件編號、客戶、月嫂姓名或工會編號' : '案件編號、客戶或月嫂').fill('SYN-0004');
         await current.page.getByRole('button', { name: '查詢案件', exact: true }).click();
         await current.settled();
         assert.deepEqual((await current.rows()).map(row => row.caseNo), ['SYN-0004']);

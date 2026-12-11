@@ -278,6 +278,8 @@ class LineIdentityRuntimeConfigResponse(BaseModel):
     liff_id: str
     public_base_url: Annotated[str, Field(json_schema_extra={"format": "uri"})] | None
     staff_schedule_liff_id: str | None = None
+    staff_entry_liff_id: str | None = None
+    staff_application_liff_id: str | None = None
 
 
 class CanonicalLineReviewDecisionPreviewRequest(BaseModel):

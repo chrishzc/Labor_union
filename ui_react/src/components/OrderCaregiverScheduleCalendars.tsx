@@ -21,6 +21,8 @@ interface Props {
   actualStartDate?: string | null;
   blocks: CaregiverScheduleBlock[];
   dates: string[];
+  dayHours?: Readonly<Record<string, number>>;
+  defaultDayHours?: number;
   selectablePeriod?: readonly [string, string];
   historicalDates?: { initialDate: string; through: string };
   totalServiceDays?: number;
@@ -29,7 +31,7 @@ interface Props {
   management?: CaregiverScheduleManagement;
 }
 
-export function OrderCaregiverScheduleCalendars({ caseNo, actualStartDate, blocks, dates, selectablePeriod, historicalDates, totalServiceDays, allocation, onSelect, management }: Props) {
+export function OrderCaregiverScheduleCalendars({ caseNo, actualStartDate, blocks, dates, dayHours, defaultDayHours, selectablePeriod, historicalDates, totalServiceDays, allocation, onSelect, management }: Props) {
   const staff = useStaffIdentityLabels();
   const headingId = useId();
   const [adding, setAdding] = useState(false);
@@ -47,6 +49,13 @@ export function OrderCaregiverScheduleCalendars({ caseNo, actualStartDate, block
   const label = (block: CaregiverScheduleBlock) => staff.label(block.staffId, block.name);
   const assigned = dates.filter(date => allocation[date] !== undefined).length;
   const missing = dates.length - assigned;
+  const totalHours = (days: readonly string[]) => {
+    const values = days.map(day => dayHours?.[day] ?? defaultDayHours);
+    return values.length > 0 && values.every((value): value is number => value !== undefined && Number.isFinite(value) && value > 0)
+      ? values.reduce((sum, value) => sum + value, 0) : undefined;
+  };
+  const assignedHours = totalHours(dates.filter(date => allocation[date] !== undefined));
+
 
   return <section className="caregiver-schedule-calendars" aria-labelledby={headingId}>
     <header>
@@ -60,24 +69,25 @@ export function OrderCaregiverScheduleCalendars({ caseNo, actualStartDate, block
         onClick={() => setAdding(true)}>＋ 新增月嫂</button>}
     </header>
     <p aria-live="polite">{totalServiceDays !== undefined ? `已分配 ${assigned}／全案 ${totalServiceDays} 天` : selectablePeriod ? `已選 ${assigned} 個服務日` : `已分配 ${assigned}／${dates.length} 日`}
-      {` · ${blocks.length} 個月嫂區塊`}{!selectablePeriod && missing > 0 && ` · 尚有 ${missing} 日未分配`}</p>
+      {assignedHours !== undefined && ` · 總計 ${assignedHours} 小時`}{` · ${blocks.length} 個月嫂區塊`}{!selectablePeriod && missing > 0 && ` · 尚有 ${missing} 日未分配`}</p>
     {!selectablePeriod && !historicalDates && !dates.length && <p>目前沒有可分配的服務日。</p>}
     <div className="caregiver-schedule-blocks">
       {blocks.map(block => {
         const selected = sorted.filter(date => allocation[date] === block.key);
+        const hours = totalHours(selected);
         const month = months[block.key] ?? firstMonth;
         const visibleMonth = canBrowseAllMonths ? month
           : month && firstMonth && lastMonth ? [firstMonth, month, lastMonth].sort()[1] : null;
         const duplicates = blocks.filter(item => item.staffId === block.staffId);
         const name = label(block) + (duplicates.length > 1 ? ` · 區段 ${duplicates.indexOf(block) + 1}` : '');
         return <section key={block.key} className="caregiver-schedule-block" aria-label={name}>
-          <header><h4>{name}</h4><span>負責 {selected.length} 日</span>
+          <header><h4>{name}</h4><span>負責 {selected.length} 日{hours !== undefined && ` · ${hours} 小時`}</span>
             {management?.onRemove && (management.canRemove?.(block.key) ?? true) &&
               <button type="button" onClick={() => management.onRemove?.(block.key)}>移除該月嫂</button>}
           </header>
           {visibleMonth && firstMonth && lastMonth && <OrderServiceDateCalendar month={visibleMonth}
             onMonthChange={value => setMonths(current => ({ ...current, [block.key]: value }))}
-            selectedDates={selected} showHolidays={false} monthRange={canBrowseAllMonths ? undefined : [firstMonth, lastMonth]}
+            selectedDates={selected} dayHours={dayHours} defaultDayHours={defaultDayHours} showHolidays={false} monthRange={canBrowseAllMonths ? undefined : [firstMonth, lastMonth]}
             staffSchedule={caseNo ? { caseNo, staffId: block.staffId, actualStartDate } : undefined}
             isDateDisabled={date => !selectable(date)}
             dayLabel={date => {

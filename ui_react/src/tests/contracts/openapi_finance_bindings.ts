@@ -1,3 +1,4 @@
+import { StaffPerformanceSchema } from '../../api/reports/staff_performance_client';
 import type { z } from 'zod';
 import {
   CasePricingPreviewSchema, CasePricingSchema, PricingCatalogSchema, PricingReceiptSchema,
@@ -39,6 +40,10 @@ function response(
 }
 
 export const financeContractBindings = [
+  {
+    method: 'get', path: '/api/v1/operations-reports/staff-performance', status: '200',
+    schemaName: 'StaffPerformanceSchema', schema: StaffPerformanceSchema, envelope: 'data',
+  },
   response('get', pricing, 'PricingCatalogView', PricingCatalogSchema),
   response('post', pricing + '/policies', 'PricingReceiptView', PricingReceiptSchema),
   response('get', pricing + '/cases/{case_no}', 'CasePricingView', CasePricingSchema),

@@ -62,6 +62,27 @@ describe('staff monthly schedule client', () => {
     ]);
   });
 
+  it('preserves explicit null historical order dates and distinguishes an older omitted field', async () => {
+    const history = {
+      order_start_date: '2026-07-31', order_end_date: '2026-08-04',
+      order_actual_start_date: '2026-08-01', order_actual_end_date: null,
+    };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({
+      ...monthlyResponse,
+      data: {
+        ...monthlyResponse.data,
+        days: monthlyResponse.data.days.map((day, index) => index === 0 ? { ...day, ...history }
+          : index === 1 ? { ...day, ...history, status: 'historical_reservation', assignment_id: null,
+            order_actual_start_date: null } : day),
+      },
+    }));
+
+    const result = await staffMonthlyScheduleClient.query(11, 2026, 8);
+    expect(result.days[0]).toMatchObject(history);
+    expect(result.days[1]).toMatchObject({ ...history, order_actual_start_date: null });
+    expect(result.days[3]).not.toHaveProperty('order_start_date');
+  });
+
   it('fails closed on unknown historical-day fields instead of accepting a drifting response', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({
       ...monthlyResponse,

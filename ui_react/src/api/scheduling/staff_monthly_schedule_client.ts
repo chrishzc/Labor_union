@@ -12,6 +12,10 @@ const DaySchema = z.strictObject({
   staff_id: z.number().int().positive(),
   client_name: z.string().nullable().optional(),
   order_status: z.string().nullable().optional(),
+  order_start_date: DateSchema.nullable().optional(),
+  order_end_date: DateSchema.nullable().optional(),
+  order_actual_start_date: DateSchema.nullable().optional(),
+  order_actual_end_date: DateSchema.nullable().optional(),
   staff_name: z.string().nullable().optional(),
   is_work_day: z.boolean(),
   is_double_pay: z.boolean(),
@@ -39,15 +43,16 @@ const SummarySchema = z.strictObject({
   unavailability_kind: z.enum(['long_leave', 'paused_service']).nullable().optional(),
   unavailability_reason: z.string().nullable().optional(),
 });
+export const StaffMonthlyScheduleSchema = z.strictObject({
+  staff_id: z.number().int().positive(),
+  year: z.number().int().min(1900).max(2100),
+  month: z.number().int().min(1).max(12),
+  days: z.array(DaySchema).min(28),
+  schedule_map: z.record(z.string(), SummarySchema),
+});
 const ResponseSchema = z.strictObject({
   success: z.boolean(), message: z.string(),
-  data: z.strictObject({
-    staff_id: z.number().int().positive(),
-    year: z.number().int().min(1900).max(2100),
-    month: z.number().int().min(1).max(12),
-    days: z.array(DaySchema).min(28),
-    schedule_map: z.record(z.string(), SummarySchema),
-  }),
+  data: StaffMonthlyScheduleSchema,
   error: z.string().nullable().optional(),
 });
 export type StaffMonthlySchedule = z.infer<typeof ResponseSchema>['data'];

@@ -1,6 +1,6 @@
 """Typed views for confirmed planned service dates."""
 
-from datetime import date
+from datetime import date, datetime
 from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
 from api.schemas.holidays import HolidayCaseRepricingView
@@ -62,6 +62,33 @@ class ServiceDateAdjustmentQueryView(BaseModel):
     total_hours: float
     contracted_daily_hours: float
     first_schedule_days: list[AdjustableServiceDayView]
+
+
+class ServiceDateAdjustmentHistoryDayView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    service_date: date
+    staff_id: int | None = Field(gt=0)
+    hours_override: Literal[4, 8] | None
+    service_hours: Literal[4, 8] | None
+
+
+class ServiceDateAdjustmentHistoryEntryView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    receipt_id: int = Field(gt=0)
+    operation: Literal["merge", "split", "reverse"]
+    created_at: datetime
+    actor: str
+    source: list[ServiceDateAdjustmentHistoryDayView]
+    target: list[ServiceDateAdjustmentHistoryDayView]
+    reverse_receipt_id: int | None = Field(gt=0)
+
+
+class ServiceDateAdjustmentHistoryView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    service_date_adjustment_history: list[ServiceDateAdjustmentHistoryEntryView]
 
 
 class ServiceDateAdjustmentPreviewView(BaseModel):

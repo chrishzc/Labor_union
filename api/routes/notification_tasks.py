@@ -11,6 +11,8 @@ from api.dependencies.admin_auth import require_admin, admin_actor_context, has_
 from api.dependencies.import_field_issues import build_import_field_issues_query
 from api.dependencies.line_identity import get_line_identity_review_application
 from api.dependencies.registration_applications import get_registration_review_query_application
+from api.dependencies.staff_applications import staff_application_review
+from infrastructure.redis.staff_application_staging_repository import StaffApplicationStagingError
 from api.dependencies.staff_profile_change import staff_profile_change_staging
 from api.dependencies.line_runtime import get_line_order_group_query_application, get_line_delivery_task_admin_application
 from api.dependencies.service_start import get_service_start_application
@@ -67,6 +69,7 @@ SOURCES = {
     Source.CUSTOMER_BINDING: ('客戶綁定人工提醒', 'review', Cap.IDENTITY_BINDING_READ),
     Source.STAFF_BINDING: ('月嫂綁定人工提醒', 'review', Cap.IDENTITY_BINDING_READ),
     Source.STAFF_PROFILE: ('月嫂資料異動', 'review', 'data_browser.write'),
+    Source.STAFF_APPLICATION: ('新月嫂申請待審核', 'review', 'data_browser.write'),
     Source.IMPORT_FIELDS: ('進件資料待修正', 'review', 'data_browser.read'),
     Source.FOLLOWUP: ('月嫂回覆待跟進', 'review', Cap.MATCHING_READ),
     Source.RECOMMENDATION: ('推薦確認與簽約', 'review', Cap.MATCHING_READ),
@@ -87,14 +90,14 @@ def _allowed(principal, source):
 
 
 _WORK_CATEGORIES: tuple[tuple[NotificationCategory, str, tuple[Source, ...]], ...] = (
-    ('applications', '申請與資料', (Source.REGISTRATION, Source.STAFF_PROFILE, Source.IMPORT_FIELDS)),
+    ('applications', '申請與資料', (Source.REGISTRATION, Source.STAFF_APPLICATION, Source.STAFF_PROFILE, Source.IMPORT_FIELDS)),
     ('identity', 'LINE 身分', (Source.IDENTITY, Source.CUSTOMER_BINDING, Source.STAFF_BINDING)),
     ('coordination', '媒合、簽約與交接', (Source.FOLLOWUP, Source.RECOMMENDATION, Source.SERVICE_START)),
     ('payments', '款項', (Source.RECEIPT,)),
     ('groups', '案件群組', (Source.GROUP,)),
     ('delivery_issues', '通知寄送異常', (Source.DELIVERY, Source.NOTIFICATION_FAILURE)),
 )
-_DESKTOP_ONLY_SOURCES = frozenset({Source.STAFF_PROFILE, Source.IMPORT_FIELDS})
+_DESKTOP_ONLY_SOURCES = frozenset({Source.STAFF_APPLICATION, Source.STAFF_PROFILE, Source.IMPORT_FIELDS})
 _DESKTOP_ONLY_CATALOG_SOURCES = _DESKTOP_ONLY_SOURCES | {Source.DELIVERY, Source.NOTIFICATION_FAILURE}
 REMINDER_MANAGEMENT_CAPABILITIES: dict[Source, str] = {
     Source.REGISTRATION: Cap.REVIEW_DECIDE,
@@ -294,6 +297,19 @@ def _read_source(source, cursor, principal):
                       message='請加入工會 LINE 官方帳號並完成月嫂身分綁定。月嫂請核對姓名、身分證字號與生日。')
                 for row in result.items
             ]
+    elif source == Source.STAFF_APPLICATION:
+        try:
+            rows = staff_application_review().staging.list("pending")
+        except StaffApplicationStagingError as exc:
+            raise typed_http_error(503, "unavailable", exc.code,
+                                   "新月嫂申請暫時無法查詢。", "staff-application-notifications",
+                                   retryable=True) from None
+        current = rows[cursor * SIZE:(cursor + 1) * SIZE]
+        items = [_item(source, row.id, "新月嫂申請待審核", "已送出新月嫂申請。",
+                       "請到月嫂名冊核對申請內容。", time=row.submitted_at.isoformat(),
+                       expected_version=row.version) for row in current]
+        return NotificationPage(items=items, total=len(rows),
+                                next_cursor=cursor + 1 if (cursor + 1) * SIZE < len(rows) else None)
     elif source == Source.STAFF_PROFILE:
         rows, next_cursor = staff_profile_change_staging().pending(cursor, SIZE)
         items = [_item(source, row['id'], '月嫂資料異動待審核', '月嫂已提出資料異動。',

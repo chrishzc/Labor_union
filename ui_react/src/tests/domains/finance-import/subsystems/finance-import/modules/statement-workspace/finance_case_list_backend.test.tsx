@@ -53,7 +53,7 @@ describe('original finance case list with the backend page', () => {
     expect(within(row).getByText('NT$ 0')).toBeVisible();
     expect(readPage).toHaveBeenLastCalledWith(expect.objectContaining({ after_case_no: 'CASE-020', page_size: 20 }), expect.any(AbortSignal));
 
-    fireEvent.change(screen.getByPlaceholderText('案件編號、客戶或月嫂'), { target: { value: 'CASE-021' } });
+    fireEvent.change(screen.getByPlaceholderText('案件編號、客戶、月嫂姓名或工會編號'), { target: { value: 'CASE-021' } });
     fireEvent.click(screen.getByRole('button', { name: '查詢案件' }));
     await screen.findByText(/搜尋範圍共 1 案/);
     expect(readPage).toHaveBeenLastCalledWith(expect.objectContaining({ query_text: 'CASE-021' }), expect.any(AbortSignal));
@@ -87,6 +87,69 @@ describe('original finance case list with the backend page', () => {
     expect(within(row).getByText('客戶自備款已結清')).toBeVisible();
     expect(within(row).getByText('待補助款核銷')).toBeVisible();
     expect(row).not.toHaveTextContent(/逾期|待收|待設定補助方案|可以銷帳/);
+  });
+
+  it('shares one server-side status filter between the quick buttons and select, resetting pagination', async () => {
+    const keys = Array.from({ length: 21 }, (_, index) => `CASE-${String(index + 1).padStart(3, '0')}`);
+    const read = vi.spyOn(financeAccountingClient, 'queryCaseList').mockImplementation(async request => {
+      if (!request.order_status) {
+        return request.after_case_no ? result(keys.slice(-1), 21, null) : result(keys.slice(0, 20), 21, keys[19]);
+      }
+      const data = result(request.order_status === 'in_service' ? ['CASE-ACTIVE'] : ['CASE-DONE'], 1, null);
+      Object.assign(data.items[0].order, {
+        order_status: request.order_status === 'in_service' ? '歷史訂單－服務中' : '訂單完成',
+        staff_name: '郭淑慧', staff_display_label: '105 郭淑慧',
+        start_date: '2026-10-01', actual_start_date: '2026-10-02', end_date: '2026-10-05',
+      });
+      return data;
+    });
+    render(<FinanceCaseList onCase={vi.fn()} />);
+    await screen.findByRole('button', {name: 'CASE-020'});
+    fireEvent.click(screen.getByRole('button', {name: '下一頁'}));
+    await screen.findByRole('button', {name: 'CASE-021'});
+
+    const filters = within(screen.getByRole('group', {name: '案件狀態快速篩選'}));
+    const select = screen.getByRole('combobox', {name: '案件狀態'});
+    fireEvent.click(filters.getByRole('button', {name: '服務中'}));
+    const row = (await screen.findByRole('button', {name: 'CASE-ACTIVE'})).closest('tr')!;
+    expect(select).toHaveValue('in_service');
+    expect(filters.getByRole('button', {name: '服務中'})).toHaveAttribute('aria-pressed', 'true');
+    expect(read.mock.lastCall?.[0]).toMatchObject({order_status: 'in_service'});
+    expect(read.mock.lastCall?.[0]).not.toHaveProperty('after_case_no');
+    expect(within(row).getByText('歷史訂單－服務中')).toHaveClass('in-service');
+    expect(within(row).getByText('實際開始')).toBeVisible();
+    expect(within(row).getByText('2026-10-02')).toBeVisible();
+    expect(within(row).queryByText('2026-10-01')).not.toBeInTheDocument();
+    expect(within(row).getByText('預計結束')).toBeVisible();
+    expect(within(row).getByText('2026-10-05')).toBeVisible();
+    expect(within(row).getByText('105 郭淑慧')).toBeVisible();
+    expect(await screen.findByText(/搜尋範圍共 1 案/)).toBeVisible();
+
+    fireEvent.change(select, { target: { value: 'completed' } });
+    await screen.findByRole('button', { name: 'CASE-DONE' });
+    expect(filters.getByRole('button', {name: '服務中'})).toHaveAttribute('aria-pressed', 'false');
+    expect(filters.getByRole('button', {name: '服務完成'})).toHaveAttribute('aria-pressed', 'true');
+    expect(read.mock.lastCall?.[0]).toMatchObject({order_status: 'completed'});
+  });
+
+  it('shows a mapped Chinese error source and reason and never echoes unknown error codes', async () => {
+    const data = result(['CASE-REVIEW'], 1, null, 1);
+    data.items[0].accounting_read_failed = true;
+    data.items[0].accounting!.accounting_pending_reasons = [
+      'case_list_coverage_unavailable', 'subsidy_coverage_projection_stale', 'unknown_error_sample',
+    ];
+    vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue(data);
+    const onCase = vi.fn();
+    render(<FinanceCaseList onCase={onCase} />);
+
+    const review = await screen.findByRole('button', {name: '帳務待查核（點擊開啟）'});
+    const row = review.closest('tr')!;
+    expect(within(row).getByText('錯誤來源：客戶補助核銷／期款餘額異常')).toBeVisible();
+    expect(within(row).getByText('期款目前的應收餘額與原補助核銷紀錄不一致。')).toBeVisible();
+    expect(row).not.toHaveTextContent(/case_list_|subsidy_coverage_|unknown_error/);
+    expect(within(row).queryByText(/LINE：|可以銷帳/)).not.toBeInTheDocument();
+    fireEvent.click(review);
+    expect(onCase).toHaveBeenCalledExactlyOnceWith('CASE-REVIEW');
   });
 
   it('keeps a failed accounting row visible, counted, and openable', async () => {
@@ -241,8 +304,8 @@ describe('original finance case list with the backend page', () => {
     expect(within(row2).queryByText('未建帳')).not.toBeInTheDocument();
 
     const row3 = screen.getByRole('button', { name: '115000003' }).closest('tr')!;
-    expect(within(row3).getByText('可以銷帳')).toBeVisible();
-    expect(within(row3).getByText(/第一期/)).toBeVisible();
+    expect(within(row3).queryByText('可以銷帳')).not.toBeInTheDocument();
+    expect(within(row3).getByText(/^第一期 · /)).toBeVisible();
 
     const row4 = screen.getByRole('button', { name: '115000004' }).closest('tr')!;
     expect(within(row4).getAllByText('已結清').length).toBeGreaterThanOrEqual(1);

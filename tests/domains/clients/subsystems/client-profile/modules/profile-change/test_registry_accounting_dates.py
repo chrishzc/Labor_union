@@ -28,7 +28,9 @@ class _Cursor:
     def execute(self, sql, parameters):
         assert sql.lstrip().upper().startswith("SELECT "), sql
         self.connection.statements.append((sql, parameters))
-        self.cursor.execute(sql.replace("%s", "?"), parameters)
+        self.cursor.execute(
+            sql.replace("%s", "?").replace('AS effective_end_date', 'AS "effective_end_date [DATE]"'), parameters
+        )
 
     def fetchall(self):
         return tuple(dict(row) for row in self.cursor.fetchall())
@@ -36,7 +38,7 @@ class _Cursor:
 
 class _Connection:
     def __init__(self):
-        self.db = sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_DECLTYPES)
+        self.db = sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES)
         self.db.row_factory = sqlite3.Row
         self.db.create_function("JSON_UNQUOTE", 1, lambda value: value)
         self.db.create_function("CONCAT_WS", -1, lambda separator, *values: separator.join(str(value) for value in values if value is not None))
@@ -53,7 +55,8 @@ def connection(monkeypatch):
         CREATE TABLE orders (case_no TEXT, client_id INTEGER, service_days INTEGER,
             requires_cooking INTEGER, start_date DATE, status TEXT,
             staff_payment_due_date DATE, actual_end_date DATE, end_date DATE);
-        CREATE TABLE clients (id INTEGER, name TEXT, phone TEXT, city TEXT,
+        CREATE TABLE staff_schedule (case_no TEXT, work_date DATE, effective_marker INTEGER, is_work_day INTEGER);
+        CREATE TABLE clients (id INTEGER, name TEXT, phone TEXT, city TEXT, district TEXT,
             address TEXT, identity_status TEXT, service_type TEXT);
         CREATE TABLE beclass_records (id INTEGER, bound_case_no TEXT, survey_details TEXT);
         CREATE TABLE beclass_record_correction_states (beclass_record_id INTEGER, effective_values_json TEXT);
@@ -64,8 +67,8 @@ def connection(monkeypatch):
         CREATE TABLE staff_obligation_installments (obligation_identity TEXT, due_date DATE, amount_ntd INTEGER);
         CREATE TABLE staff (id INTEGER, name TEXT);
         CREATE TABLE client_legacy_virtual_accounts (case_no TEXT, virtual_account TEXT);
-        INSERT INTO clients VALUES (1,'客戶甲',NULL,'新竹市','東區','一般市民','週休2日');
-        INSERT INTO clients VALUES (2,'客戶乙',NULL,NULL,NULL,'補助市民',NULL);
+        INSERT INTO clients VALUES (1,'客戶甲',NULL,'新竹市','東區',NULL,'一般市民','週休2日');
+        INSERT INTO clients VALUES (2,'客戶乙',NULL,NULL,NULL,NULL,'補助市民',NULL);
         INSERT INTO orders VALUES ('115000101',1,20,1,'2026-07-01','訂單完成','2026-09-15','2026-08-20','2026-12-01');
         INSERT INTO orders VALUES ('115000102',2,40,0,'2026-12-01','歷史訂單－服務完成',NULL,NULL,'2026-12-31');
         INSERT INTO staff VALUES (7,'月嫂甲');
@@ -132,7 +135,31 @@ def test_stored_values_survive_query_and_http_serialization(connection):
     assert historical["estimated_subsidy_payment_date"] == "2027-02-15"
     assert len(connection.statements) == 4
     assert sum("FROM client_legacy_virtual_accounts" in sql for sql, _ in connection.statements) == 1
-    assert not any("v_order_details" in sql or "staff_schedule" in sql for sql, _ in connection.statements)
+    assert not any("v_order_details" in sql for sql, _ in connection.statements)
+    assert sum("staff_schedule" in sql for sql, _ in connection.statements) == 1
+
+
+def test_registry_dates_follow_last_effective_workday_and_keep_formal_due_dates(connection):
+    connection.db.execute(
+        "UPDATE orders SET status='服務中',actual_end_date=NULL,end_date='2026-08-31' WHERE case_no='115000101'"
+    )
+    connection.db.executemany("INSERT INTO staff_schedule VALUES ('115000101', ?, ?, ?)", [
+        ('2026-08-31', 1, 1),
+        ('2026-09-01', 1, 1),
+        ('2026-10-31', 1, 0),
+        ('2026-11-01', 0, 1),
+    ])
+    item = _page(connection).items[0]
+    assert item.staff_payment_due_date == date(2026, 9, 15)
+    assert item.estimated_self_funded_staff_due_date == date(2026, 10, 15)
+    assert item.estimated_subsidy_payment_date == date(2026, 11, 15)
+    assert (item.claim_application_year, item.claim_application_month) == (2026, 10)
+
+    connection.db.execute("UPDATE orders SET actual_end_date='2026-10-01' WHERE case_no='115000101'")
+    item = _page(connection).items[0]
+    assert item.estimated_self_funded_staff_due_date == date(2026, 11, 15)
+    assert item.estimated_subsidy_payment_date == date(2026, 12, 15)
+    assert (item.claim_application_year, item.claim_application_month) == (2027, 1)
 
 
 def test_staff_due_dates_follow_positive_formal_funding_installments(connection):

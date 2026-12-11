@@ -1,3 +1,4 @@
+import './OrderCandidateAvailabilityDates.css';
 import { useUnsavedDraft } from './UnsavedChanges';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type FC } from 'react';
 import { subscribeStaffAvailabilityChanges } from '../api/staff_availability/staff_availability_changes';
@@ -14,11 +15,12 @@ import {
   type MatchingCandidateOption,
 } from '../api/scheduling/matching_candidate_workflow_client';
 import { ApiHttpError, ApiNetworkError, ApiTimeoutError } from '../api/shared/typed_errors';
+import { readCandidatePoolAdd } from '../adapters/orders/candidate_pool_add_readback';
 import { orderMutationFlowStore } from '../adapters/orders/order_mutation_flow_store';
 import { OrderMultiCaregiverPlanPanel } from './OrderMultiCaregiverPlanPanel';
 import { CaregiverCommuteQuery, CommuteUsagePanel } from './CaregiverCommute';
-import { candidateAssignmentDateRange, candidateDateStatus, type CandidateDateStatus } from '../adapters/scheduling/candidate_date_status';
-import { CandidateAvailabilityNotice } from './CandidateAvailabilityNotice';
+import { candidateDateStatus, type CandidateDateStatus } from '../adapters/scheduling/candidate_date_status';
+import { CandidateAvailabilityNotice, CandidateConflictDateGroups } from './CandidateAvailabilityNotice';
 import { compareStaffUnionNumbers, staffDisplayLabel } from '../adapters/staff/staff_directory_adapter';
 
 interface OrderCandidateQueryPanelProps {
@@ -121,21 +123,6 @@ function preferencePriority({ matching_conditions }: MatchingCandidateOption): n
   return weekly + region;
 }
 
-function candidateConflictCaseSummary(evidence: MatchingAvailability['conflicts']): string {
-  const rangesByCase = new Map<string, Set<string>>();
-  for (const conflict of evidence) {
-    const { case_no, reason_code } = conflict;
-    if (!case_no || (reason_code !== 'assignment' && reason_code !== 'schedule')) continue;
-    const ranges = rangesByCase.get(case_no) ?? new Set<string>();
-    const range = candidateAssignmentDateRange(conflict);
-    if (range) ranges.add(range);
-    rangesByCase.set(case_no, ranges);
-  }
-  return Array.from(rangesByCase, ([caseNo, ranges]) =>
-    `案件 ${caseNo}${ranges.size ? `（${[...ranges].sort().join('、')}）` : ''}`,
-  ).join('；');
-}
-
 function groupWorkbenchCandidates(
   candidates: readonly MatchingCandidateOption[],
   conflicts: MatchingAvailability['conflicts'],
@@ -156,13 +143,6 @@ function groupWorkbenchCandidates(
     ...group,
     entries: observed.filter(entry => entry.status === group.status),
   })).filter(group => group.entries.length > 0);
-}
-
-function sameStaffIds(expected: readonly number[], actual: readonly number[]): boolean {
-  if (expected.length !== actual.length) return false;
-  const expectedSorted = [...expected].sort((left, right) => left - right);
-  const actualSorted = [...actual].sort((left, right) => left - right);
-  return expectedSorted.every((staffId, index) => staffId === actualSorted[index]);
 }
 
 const subscribeCandidatePoolAdd = (listener: () => void) => orderMutationFlowStore.subscribe(listener);
@@ -243,28 +223,13 @@ const CandidateQueryForCase: FC<OrderCandidateQueryPanelProps> = ({ caseNo, onPo
   };
 
   const observeCandidatePoolAdd = async (command: CandidateAddCommand, data: AddCandidatesResult) => {
+    const periodRefreshCandidateId = orderMutationFlowStore.getCandidatePoolAdd(command.caseNo)?.periodRefreshCandidateId;
     orderMutationFlowStore.setCandidatePoolAdd(command.caseNo, {
-      status: 'observing', command, receipt: data, readbackStaff: [], error: null,
+      status: 'observing', command, periodRefreshCandidateId, receipt: data, readbackStaff: [], error: null,
     });
-    const pool = await candidateContactPoolClient.query(command.caseNo);
-    const expectedStaffIds = command.candidates.map((candidate) => candidate.staff_id);
-    const insertedIds = new Set(data.candidate_ids);
-    const readbackCandidates = pool.candidates.filter((candidate) => insertedIds.has(candidate.id));
-    if (pool.case_no !== command.caseNo || pool.pool_id !== data.pool_id
-      || !sameStaffIds(expectedStaffIds, readbackCandidates.map((candidate) => candidate.staff_id))
-      || !command.candidates.every((input) => readbackCandidates.some((candidate) => (
-        candidate.staff_id === input.staff_id
-        && candidate.service_start_date === input.start_date
-        && candidate.service_end_date === input.end_date
-      )))) {
-      throw new Error('候選池回讀與本次寫入選擇不一致。');
-    }
-    const readbackStaff = readbackCandidates.map((candidate) => ({
-      staffId: candidate.staff_id,
-      staffName: staffDisplayLabel(candidate.staff_union_no, candidate.staff_name),
-    }));
+    const { pool, readbackStaff } = await readCandidatePoolAdd(command, data, periodRefreshCandidateId);
     orderMutationFlowStore.setCandidatePoolAdd(command.caseNo, {
-      status: 'observed', command, receipt: data, readbackStaff, error: null,
+      status: 'observed', command, periodRefreshCandidateId, receipt: data, readbackStaff, error: null,
     });
     if (!mounted.current || command.caseNo !== caseNo) return;
     if (presentation === 'workbench') {
@@ -297,10 +262,11 @@ const CandidateQueryForCase: FC<OrderCandidateQueryPanelProps> = ({ caseNo, onPo
     if (addInFlight.current) return;
     const current = orderMutationFlowStore.getCandidatePoolAdd(command.caseNo);
     const recoveringUnknown = current?.status === 'outcome_unknown';
+    const periodRefreshCandidateId = recoveringUnknown ? current.periodRefreshCandidateId : undefined;
     addInFlight.current = true;
     setAddState({ status: 'saving' });
     orderMutationFlowStore.setCandidatePoolAdd(command.caseNo, {
-      status: 'applying', command, receipt: null, readbackStaff: [], error: null,
+      status: 'applying', command, periodRefreshCandidateId, receipt: null, readbackStaff: [], error: null,
     });
     let data: AddCandidatesResult;
     try {
@@ -310,7 +276,7 @@ const CandidateQueryForCase: FC<OrderCandidateQueryPanelProps> = ({ caseNo, onPo
         && error.status !== 408 && error.status !== 429;
       if (rejected && !recoveringUnknown) orderMutationFlowStore.clearCandidatePoolAdd(command.caseNo);
       else orderMutationFlowStore.setCandidatePoolAdd(command.caseNo, {
-        status: 'outcome_unknown', command, receipt: null, readbackStaff: [],
+        status: 'outcome_unknown', command, periodRefreshCandidateId, receipt: null, readbackStaff: [],
         error: recoveringUnknown
           ? '候選池寫入結果仍未確認；請恢復權限後使用原操作重新確認結果。'
           : '候選池寫入結果尚未確認；請使用原操作重新確認結果。',
@@ -326,7 +292,7 @@ const CandidateQueryForCase: FC<OrderCandidateQueryPanelProps> = ({ caseNo, onPo
       return;
     }
     orderMutationFlowStore.setCandidatePoolAdd(command.caseNo, {
-      status: 'observation_failed', command, receipt: data, readbackStaff: [], error: null,
+      status: 'observation_failed', command, periodRefreshCandidateId, receipt: data, readbackStaff: [], error: null,
     });
     try {
       await observeCandidatePoolAdd(command, data);
@@ -446,7 +412,6 @@ const CandidateQueryForCase: FC<OrderCandidateQueryPanelProps> = ({ caseNo, onPo
                   <section key={group.status} className="candidate-date-group" aria-label={group.label}>
                     <h3>{group.label}（{group.entries.length}）</h3>
                     {group.entries.map(({ candidate, evidence }) => {
-                      const conflictSummary = group.status === 'conflict' ? candidateConflictCaseSummary(evidence) : '';
                       return <div key={candidate.staff_id} className="candidate-add-row">
                         <div className="candidate-add-details">
                           <div className="candidate-name-and-preferences">
@@ -456,12 +421,7 @@ const CandidateQueryForCase: FC<OrderCandidateQueryPanelProps> = ({ caseNo, onPo
                           <CandidateServicePreferences candidate={candidate} />
                           {(group.status === 'clear' || (group.status === 'conflict' && candidate.supported_day_count < candidate.required_day_count)) &&
                             <div>空閒 {candidate.supported_day_count}/{candidate.required_day_count} 天</div>}
-                          {group.status !== 'clear' && (
-                            <p className={`candidate-date-summary${group.status === 'advisory' ? ' candidate-date-advisory' : ''}`}>
-                              {conflictSummary && <span>已有正式排班：{conflictSummary}。 </span>}
-                              {conflictSummary ? <span>詳細檔期請查看排班日曆。</span> : '詳細檔期請查看排班日曆。'}
-                            </p>
-                          )}
+                          <CandidateConflictDateGroups option={candidate} conflicts={evidence} />
                           <CaregiverCommuteQuery caseNo={caseNo} staffId={candidate.staff_id} staffName={candidate.staff_name} />
                         </div>
                         {outdatedStaffIds.has(candidate.staff_id) && <p role="status">原詢問期間與本次不同；更新後須重新記錄接案意願。</p>}

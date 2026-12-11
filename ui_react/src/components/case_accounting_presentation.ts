@@ -100,6 +100,30 @@ const accountingReasons: Record<string,string> = {
  historical_payable_requires_owner_review: '本筆應付已有拆期、核銷或人工異動，請先人工查核。',
  historical_payable_target_changed: '應付版本已更新，請重新讀取後再試。',
  historical_payable_unchanged: '金額與付款日皆未變更，無須重複儲存。',
+ case_list_accounting_unavailable: '無法讀取這筆案件的正式帳務，請開啟案件核對原紀錄。',
+ case_list_evidence_unavailable: '無法核對原入出款憑證或銀行流水。',
+ case_list_pricing_unavailable: '缺少可用的案件費率或計價條件。',
+ case_list_schedule_unavailable: '缺少可辨識的正式班表或服務日期。',
+ case_list_marker_unreadable: '無法辨識原結案標記，請核對案件的結清紀錄。',
+ case_list_coverage_unavailable: '客戶應收與已登錄的補助核銷不一致，請核對期款與抵充金額。',
+ case_list_client_balance_unavailable: '無法確認應收期款的金額、歸屬或未收餘額。',
+ case_list_staff_payables_unavailable: '無法核對月嫂應付、加班薪資或指派人員。',
+ case_list_subsidy_unavailable: '缺少可用的補助資格、服務時數或補助金額。',
+ case_list_subsidy_plan_unavailable: '無法辨識本案補助方案或其確認紀錄。',
+ case_list_collection_unavailable: '無法確認目前應收期別、實收或剩餘待收。',
+ case_list_payment_terms_unavailable: '無法核對付款條件或原期款安排。',
+ subsidy_coverage_projection_stale: '期款目前的應收餘額與原補助核銷紀錄不一致。',
+ invalid_obligation_facts: '原應收款的期別或金額不完整，請核對正式期款。',
+ invalid_coverage_lineage: '補助核銷紀錄無法對回原應收期款。',
+ target_not_found: '補助核銷所對應的期款已找不到。',
+ gross_basis_not_verified: '尚無可核對的原應收金額，無法確認補助抵充。',
+ coverage_exceeds_available: '補助抵充金額已超過該期未收餘額。',
+ case_pricing_birth_source_ambiguous: '原問卷與更正紀錄的胎數互相衝突，無法選用費率。',
+ case_pricing_bound_policy_missing: '找不到這筆案件已綁定的計價政策。',
+ case_pricing_override_missing: '找不到本案正式的人工計價更正紀錄。',
+ case_pricing_rate_authority_invalid: '本案費率來源與正式計價規則不符。',
+ staff_payment_projection_missing: '缺少月嫂出款或未付餘額的正式紀錄。',
+
 };
 export function hasAccountingReason(reason:string):boolean {
  return Object.prototype.hasOwnProperty.call(accountingReasons, reason);
@@ -110,10 +134,41 @@ export function isChineseUserMessage(message:string | null | undefined):boolean 
  return /[\u4e00-\u9fff]/.test(trimmed) && !/^[a-z0-9_.:-]+$/i.test(trimmed);
 }
 export function formatAccountingReasonForUser(reason:string, fallback = '帳務來源待核對。'):string {
- return accountingReasons[reason] ?? fallback;
+ return hasAccountingReason(reason) ? accountingReasons[reason] : fallback;
 }
 export function accountingReason(reason:string):string {
  return accountingReasons[reason] ?? `帳務來源待核對（${reason}）。`;
+}
+
+// Only known codes may be translated. Unexpected exception text is never
+// treated as user-facing copy, even when it contains Chinese.
+const caseListReviewSources: Readonly<Record<string, string>> = {
+ case_list_evidence_unavailable: '原憑證與銀行流水',
+ case_list_pricing_unavailable: '訂單價格與費率',
+ case_list_schedule_unavailable: '正式班表與服務日期',
+ case_list_marker_unreadable: '歷史結案標記',
+ case_list_coverage_unavailable: '客戶補助核銷／期款餘額異常',
+ case_list_client_balance_unavailable: '客戶期款與帳務餘額',
+ case_list_staff_payables_unavailable: '月嫂應付、加班與指派人員',
+ case_list_subsidy_unavailable: '補助資格與金額',
+ case_list_subsidy_plan_unavailable: '補助方案確認',
+ case_list_collection_unavailable: '收款進度統整',
+ case_list_payment_terms_unavailable: '付款條件與原期款',
+};
+
+export function caseListAccountingReview(reasons: readonly string[]) {
+ const category = reasons.find(reason => Object.hasOwn(caseListReviewSources, reason));
+ const source = category ? caseListReviewSources[category] : '案件帳務';
+ const details = reasons
+  .filter(reason => !Object.hasOwn(caseListReviewSources, reason) && reason !== 'case_list_accounting_unavailable')
+  .map(reason => formatAccountingReasonForUser(reason, ''))
+  .filter(Boolean);
+ return {
+  source,
+  details: details.length
+   ? [...new Set(details)]
+   : [formatAccountingReasonForUser(category ?? 'case_list_accounting_unavailable')],
+ };
 }
 
 export function unallocatedPaymentLabel(kind:string):string {

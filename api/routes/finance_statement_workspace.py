@@ -30,6 +30,7 @@ from domains.finance_import.statement_archive import STATEMENT_COLUMNS
 from subsystems.finance_import.accounting_workspace import AccountingConflict, AccountingWarning, ArrangementNotReady
 from subsystems.finance_import.accounting_workspace import HistoricalAccountingMarker
 from api.schemas.finance_import import SubsidyPlanPayableView, SubsidyPlanPreviewView
+from subsystems.finance_import.case_list_query import CaseListFilter, OrderStatusFilter
 from subsystems.finance_import.monthly_accounting import MonthlyAccountingUnavailable
 from subsystems.finance_import.statement_archive import StatementCommandConflict
 
@@ -140,15 +141,15 @@ def finance_case_list(
     page_size: int = Query(20, ge=1, le=100),
     query_text: str | None = Query(None, min_length=1, max_length=100),
     after_case_no: str | None = Query(None, min_length=1, max_length=50),
+    order_status: OrderStatusFilter | None = None,
     principal=Depends(require_system_admin), application=Depends(get_finance_case_list_query),
 ):
     from shared_kernel.clock import SystemBusinessClock
-    from subsystems.finance_import.case_list_query import CaseListFilter
 
     del principal
     try:
         page = application(
-            CaseListFilter(sub_tab, stage, timing, SystemBusinessClock().today()),
+            CaseListFilter(sub_tab, stage, timing, SystemBusinessClock().today(), order_status),
             query_text=query_text, after_case_no=after_case_no, page_size=page_size,
         )
         payload = asdict(page)

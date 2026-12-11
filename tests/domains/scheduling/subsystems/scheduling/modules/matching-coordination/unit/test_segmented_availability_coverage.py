@@ -207,7 +207,7 @@ def test_disjoint_same_day_shift_and_reservation_keep_recommendation_available()
         _validate_availability(_recommendation(), facts)
 
 
-def test_buffer_is_advisory_but_unowned_schedule_is_not_reported_as_proven_occupancy():
+def test_buffer_is_advisory_but_legacy_schedule_blocks_without_claiming_known_time():
     facts = _ExtendedDates()
     facts.facts["buffer_rows"] = [{"assignment_id": 90, "staff_id": 7, "buffer_date": "2026-12-02"}]
     _validate_availability(_recommendation(), facts)
@@ -286,7 +286,7 @@ def test_effective_shifts_block_matching_on_overlap_even_before_actual_start(cur
 
 
 @pytest.mark.parametrize("source", ["unknown_source_time", "unknown_requested_time", "unknown_source", "assignment_without_shift"])
-def test_schedule_review_retains_known_case_and_shift_evidence(source):
+def test_schedule_block_retains_known_case_and_shift_evidence(source):
     class Facts(_Facts):
         def load_case_facts(self, case_no):
             facts = super().load_case_facts(case_no)
@@ -309,7 +309,8 @@ def test_schedule_review_retains_known_case_and_shift_evidence(source):
 
     result = search_segmented_caregiver_availability("CASE-68", 1, [{"staff_id": 7}], "2026-08-01", Facts())
     assert result["feasibility"] == "partial"
-    conflict, = [item for item in result["conflicts"] if item["reason_code"] == "requires_review"]
+    reason = "assignment" if source == "assignment_without_shift" else "schedule"
+    conflict, = [item for item in result["conflicts"] if item["reason_code"] == reason]
     assert conflict["case_no"] == "OTHER"
     assert conflict["actual_start_date"] == "2026-08-01"
     if source in {"unknown_requested_time", "unknown_source"}:

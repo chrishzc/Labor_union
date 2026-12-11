@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, NotRequired, TypedDict
 from pymysql.cursors import DictCursor
-from datetime import date
+from datetime import UTC, date
 from decimal import Decimal
 
 from pymysql.err import IntegrityError
@@ -19,6 +19,7 @@ from infrastructure.mysql.order_terms_read_model import lock_staff_mutexes, sele
 from infrastructure.mysql.scheduling_occupancy_facts import load_case_service_time, load_occupancy_snapshot
 from subsystems.scheduling.service_date_adjustment import (
     ServiceDateAdjustmentFacts,
+    ServiceDateAdjustmentHistoryEntry,
     ServiceDateAdjustmentPair,
     ServiceDateAdjustmentReceipt,
     service_day_payload,
@@ -80,6 +81,19 @@ class MySqlServiceDateAdjustmentRepository:
             actual_start_date=order["actual_start_date"],
             order_status=order["status"],
         )
+
+    def history(self, case_no: str) -> tuple[ServiceDateAdjustmentHistoryEntry, ...]:
+        """Read the receipt trail independently of the active generation and active pairs."""
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT r.id,r.actor_id,r.created_at_utc,r.reverse_receipt_id,r.result_snapshot "
+                "FROM orders o LEFT JOIN service_date_adjustment_receipts r ON r.case_no=o.case_no "
+                "WHERE o.case_no=%s ORDER BY r.created_at_utc DESC,r.id DESC", (case_no,),
+            )
+            rows = cursor.fetchall()
+        if not rows:
+            raise ValueError("service_date_adjustment_case_not_found")
+        return tuple(_history_entry(row) for row in rows if row["id"] is not None)
 
     def lock_case_and_staff(self, case_no, staff_ids):
         with self._connection.cursor() as cursor:
@@ -709,6 +723,31 @@ def _parse_snapshot(raw):
 
 def _snapshot_days(rows):
     return tuple(ServiceDay(date.fromisoformat(row["service_date"]), row["staff_id"], row["hours_override"]) for row in rows)
+
+
+def _history_entry(row) -> ServiceDateAdjustmentHistoryEntry:
+    snapshot = _parse_snapshot(row["result_snapshot"])
+    source = _snapshot_days(snapshot["removed"])
+    target = _snapshot_days(snapshot["inserted"])
+    reverse_receipt_id = row["reverse_receipt_id"]
+    operation: Literal["merge", "split", "reverse"]
+    if reverse_receipt_id is not None:
+        operation = "reverse"
+    elif (len(source), len(target)) == (2, 1):
+        operation = "merge"
+    elif (len(source), len(target)) == (1, 2):
+        operation = "split"
+    else:
+        raise RuntimeError("service_date_adjustment_receipt_shape_invalid")
+    return ServiceDateAdjustmentHistoryEntry(
+        receipt_id=int(row["id"]),
+        operation=operation,
+        created_at=row["created_at_utc"].replace(tzinfo=UTC),
+        actor=row["actor_id"],
+        source=source,
+        target=target,
+        reverse_receipt_id=int(reverse_receipt_id) if reverse_receipt_id is not None else None,
+    )
 
 
 def _load_receipts(cursor, case_no, suffix):

@@ -142,6 +142,8 @@ class MySqlSegmentedAvailabilityFactsRepository:
             "legacy_schedule_rows": self._load_legacy_schedule_rows(cursor, shift_start, shift_end),
             "buffer_rows": self._load_buffer_rows(cursor, window_start, window_end),
             "active_lock_rows": self._load_active_lock_rows(cursor, shift_start, shift_end),
+            "recommended_plan_rows": self._load_recommended_plan_rows(cursor, order["case_no"], window_start, window_end),
+            "candidate_contact_rows": self._load_candidate_contact_rows(cursor, order["case_no"], window_start, window_end),
             "waiting_buffer_rows": self._load_waiting_buffer_rows(cursor, window_start, window_end),
             "staff_unavailability_rows": self._load_staff_unavailability_rows(
                 cursor, shift_start, shift_end
@@ -222,7 +224,7 @@ class MySqlSegmentedAvailabilityFactsRepository:
 
     def _load_legacy_schedule_rows(self, cursor: Any, window_start: str, window_end: str) -> list[dict[str, Any]]:
         cursor.execute(
-            "SELECT staff_id, work_date FROM staff_schedule "
+            "SELECT staff_id, case_no, work_date FROM staff_schedule "
             "WHERE assignment_id IS NULL AND is_work_day=1 AND effective_marker=1 AND work_date BETWEEN %s AND %s",
             (window_start, window_end),
         )
@@ -246,6 +248,36 @@ class MySqlSegmentedAvailabilityFactsRepository:
             (window_start, window_end),
         )
         return [{**row, "service_time": read_service_time_terms(row)} for row in cursor.fetchall() or ()]
+
+    def _load_recommended_plan_rows(
+        self, cursor: Any, case_no: str, window_start: str, window_end: str,
+    ) -> list[dict[str, Any]]:
+        cursor.execute(
+            "SELECT s.staff_id,p.case_no,s.assigned_start_date,s.assigned_end_date,"
+            "o.service_start_time,o.service_end_time,o.service_end_day_offset "
+            "FROM caregiver_matching_plans p JOIN caregiver_matching_plan_segments s ON s.plan_id=p.id "
+            "JOIN orders o ON o.case_no=p.case_no "
+            "WHERE p.is_active=1 AND p.status IN ('draft','proposed') AND o.status='洽談中' "
+            "AND p.case_no<>%s AND s.assigned_start_date<=%s AND s.assigned_end_date>=%s "
+            "AND NOT EXISTS (SELECT 1 FROM caregiver_availability_locks l "
+            "WHERE l.plan_id=p.id AND l.status='active' AND l.is_active=1)",
+            (case_no, window_end, window_start),
+        )
+        return [{**row, "service_time": read_service_time_terms(row)} for row in cursor.fetchall() or ()]
+
+    def _load_candidate_contact_rows(
+        self, cursor: Any, case_no: str, window_start: str, window_end: str,
+    ) -> list[dict[str, Any]]:
+        cursor.execute(
+            "SELECT e.staff_id,p.case_no,e.service_start_date AS assigned_start_date,"
+            "e.service_end_date AS assigned_end_date "
+            "FROM caregiver_candidate_contact_entries e JOIN caregiver_candidate_contact_pools p ON p.id=e.pool_id "
+            "JOIN orders o ON o.case_no=p.case_no "
+            "WHERE e.active_marker=1 AND e.status IN ('active','selected') AND o.status='洽談中' "
+            "AND p.case_no<>%s AND e.service_start_date<=%s AND e.service_end_date>=%s",
+            (case_no, window_end, window_start),
+        )
+        return cursor.fetchall() or []
 
     def _load_waiting_buffer_rows(self, cursor: Any, window_start: str, window_end: str) -> list[dict[str, Any]]:
         cursor.execute(

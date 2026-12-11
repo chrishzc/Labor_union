@@ -73,6 +73,7 @@ jobs:
           tests/domains/payroll/subsystems/payroll/modules/historical-service-accounting/unit/test_historical_baseline_obligation_sync.py
           tests/domains/staff-payables/subsystems/staff-payables/modules/historical-payment-settlement/contract/test_historical_completion_read_adapter.py
           tests/domains/orders/subsystems/orders/modules/historical-service-accounting/unit/test_historical_service_accounting_mysql_repository.py
+          tests/domains/orders/subsystems/orders/integration/test_order_terms_read_model_guards.py
           tests/domains/orders/subsystems/orders/modules/historical-precision-restart/unit/test_historical_precision_restart_repository_contract.py
           tests/domains/case-import/subsystems/case-import/modules/pairing-current-facts/test_beclass_correction_workflow.py
           tests/domains/clients/subsystems/client-profile/modules/profile-change/contract/test_client_registry_query.py
@@ -94,7 +95,7 @@ jobs:
       - name: Verify isolated MySQL query to accounting API and read-only snapshots
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: |
-          python -m pytest -vv tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_pricing_mysql.py -k "historical_accounting or staff_coverage_reversal"
+          python -m pytest -vv tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_pricing_mysql.py -k "historical_accounting or staff_coverage_reversal or holiday_merge_and_restore"
           python -m pytest -vv tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py
       - name: Verify case-list visibility when accounting needs review
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
@@ -219,7 +220,7 @@ jobs:
               with connection.cursor() as cursor:
                   cursor.execute("CREATE USER 'lu_due_fixture'@'%%' IDENTIFIED BY %s",
                                  (os.environ['LABOR_UNION_TEST_MYSQL_PASSWORD'],))
-                  for suffix in ('leave', 'historical'):
+                  for suffix in ('leave', 'frozen_leave', 'historical'):
                       cursor.execute(f"GRANT ALL PRIVILEGES ON `{base}_{suffix}`.* TO 'lu_due_fixture'@'%'")
           PY
           set_fixture_trust() {
@@ -244,6 +245,7 @@ jobs:
               python -m pytest -vv "tests/test_order_auto_completion_disposable_mysql_e2e.py::$scenario"
           }
           run_scenario leave test_real_leave_apply_stales_old_completion_then_recomputed_completion_succeeds
+          run_scenario frozen_leave test_frozen_leave_updates_schedule_and_replays_without_accounting_writes
           run_scenario historical test_unrestarted_historical_order_is_not_discovered_until_normal_service
       - name: Verify refunds from confirmed service shortening
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
@@ -253,6 +255,15 @@ jobs:
           python -m pytest -vv
           tests/domains/orders/subsystems/orders/integration/test_accounting_change_reconciliation_mysql.py
           -k 'test_early_end_creates_refund_only_for_formally_received_surplus or test_early_end_settles_paid_deposit_on_full_subsidy'
+      - name: Verify unpaid date repair against real MySQL
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        env:
+          ACCOUNTING_SYNC_MYSQL: "1"
+        run: >-
+          python -m pytest -vv
+          tests/domains/orders/subsystems/orders/integration/test_accounting_change_reconciliation_mysql.py::test_unpaid_due_date_backfill_is_repeatable_and_never_changes_amounts
+          tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounting_due_date_sql.py
+          tests/domains/payroll/subsystems/payroll/integration/test_projected_payroll_terms_due_dates.py
       - name: Verify historical completed correction against whole-case cash
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         env:

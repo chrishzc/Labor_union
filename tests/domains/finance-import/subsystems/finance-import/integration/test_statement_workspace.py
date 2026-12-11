@@ -1679,6 +1679,16 @@ def test_manual_split_validates_each_staff_allocation_with_mock_db(monkeypatch, 
                         lambda *a, **kw: SimpleNamespace(service_completed=True, staff_subsidy_reason=None))
     monkeypatch.setattr(client_difference_repository, "reconcile_refund_at_service_completion", lambda *a, **kw: None)
     monkeypatch.setattr(subsidy_confirmation_repository, "_subsidy_plan_freeze_state", lambda *a, **kw: False)
+
+    # The independent date-sync owner is exercised against disposable MySQL.
+    from infrastructure.mysql import accounting_due_date
+
+    def sync_dates(cursor, case_no, *, completed, actor):
+        assert isinstance(cursor, Cursor)
+        assert case_no == "PLAN-CASE" and completed and actor
+        return accounting_due_date.DueDateChanges()
+
+    monkeypatch.setattr(accounting_due_date, "sync_unpaid_case_due_dates", sync_dates)
     workspace.subsidy_plan_preview = partial(preview_manual_subsidy_plan, connection)
     workspace.subsidy_plan_apply = partial(apply_manual_subsidy_plan, connection)
 
@@ -2381,6 +2391,7 @@ def test_finance_case_list_ongoing_prefilter_preserves_reopened_unknown_and_curs
     ("staff_name", "staff_parties", "scheduled_label", "recommended_label", "expected"),
     [
         (None, None, None, "U01 甲、U02 乙", "U01 甲、U02 乙"),
+        ("甲、乙", "甲", "U01 甲、U02 乙", None, "U01 甲、U02 乙"),
         ("甲、乙", "U01 甲", "U01 甲、U02 乙", None, "U01 甲、U02 乙"),
         ("同名", "U01 同名", "U01 同名、U02 同名", None, "U01 同名、U02 同名"),
         ("乙、甲", "甲、丙", None, None, "甲、丙、乙"),
@@ -2528,3 +2539,97 @@ def test_projection_respects_existing_net_billing_and_switches_on_committed_sche
     evidence = ReconciledSubsidyEvidence((("receipt:1", 24000),), staff_payouts=("payout:1",))
     blocked = workspace.query(case_no)
     assert blocked.scheme_conflict and blocked.remaining_in_ntd == 12000
+
+
+def test_finance_case_list_status_filter_is_applied_before_pagination_and_failures(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+
+    from api.dependencies.admin_auth import require_system_admin
+    from api.dependencies.finance_import import get_finance_case_list_query
+    from domains.finance_import.statement_archive import CollectionProgress
+    from domains.orders.lifecycle import OrderLifecycleStatus as Status
+    from subsystems.finance_import import case_list_query as case_list
+    from subsystems.orders.stage_projection_query import OrderOperationalTimelinePage
+    from subsystems.orders.summary_query import OrderSummaryItem, OrderSummaryPage
+
+    statuses = (
+        Status.CANCELLED, Status.ESTABLISHED_UNSERVED, Status.IN_SERVICE, Status.ESTABLISHED,
+        Status.HISTORICAL_IN_SERVICE, Status.HISTORICAL_UNSERVED, Status.HISTORICAL_SERVICE_COMPLETED,
+    )
+    orders = tuple(
+        OrderSummaryItem(
+            f"CASE-{number:03}", "合成客戶", status.value, None, None, None, None, None, None, None, None,
+        )
+        for number, status in enumerate(statuses, 1)
+    )
+    bad_in_service, bad_outside_filter = "CASE-005", "CASE-001"
+    examined = []
+    monkeypatch.setattr(case_list, "_deposit_entered", lambda _item: True)
+
+    def read_orders(request):
+        if request.after_case_no is None:
+            return OrderSummaryPage(orders[:4], "CASE-004", "fixture")
+        assert request.after_case_no == "CASE-004"
+        return OrderSummaryPage(orders[4:], None, "fixture")
+
+    def read_timelines(request):
+        return OrderOperationalTimelinePage(
+            tuple(SimpleNamespace(case_no=case_no) for case_no in request.case_nos), {}, None, "",
+        )
+
+    def read_accounting(cases):
+        examined.extend(cases)
+        return {
+            case_no: case_list.CaseListSource(
+                case_list.CaseListAccounting(
+                    36000, CollectionProgress("first", True), False,
+                    accounting_pending_reasons=("case_list_client_balance_unavailable",) if failed else (),
+                ),
+                accounting_read_failed=failed,
+            )
+            for case_no in cases
+            for failed in (case_no in {bad_in_service, bad_outside_filter},)
+        }
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_system_admin] = lambda: object()
+    app.dependency_overrides[get_finance_case_list_query] = (
+        lambda: lambda filters, **kwargs: case_list.query_finance_case_list_page(
+            read_orders, read_timelines, read_accounting, filters, **kwargs,
+        )
+    )
+
+    with TestClient(app) as client:
+        base = "/accounting/case-list?page_size=1&order_status=in_service"
+        first = client.get(base)
+        assert first.status_code == 200
+        page = first.json()["data"]
+        assert page["total_count"] == 2
+        assert page["next_cursor"] == "CASE-003"
+        assert page["unresolved_accounting_case_nos"] == [bad_in_service]
+        assert page["items"][0]["order"]["case_no"] == "CASE-003"
+        assert examined == ["CASE-003", "CASE-005"]
+
+        second = client.get(f"{base}&after_case_no={page['next_cursor']}").json()["data"]
+        assert second["total_count"] == 2
+        assert second["next_cursor"] is None
+        assert second["items"][0]["order"]["case_no"] == bad_in_service
+        assert second["items"][0]["accounting_read_failed"]
+        assert second["items"][0]["accounting"]["accounting_pending_reasons"] == [
+            "case_list_client_balance_unavailable",
+        ]
+
+        for status, numbers in {
+            "terminated_without_service": ["CASE-002", "CASE-006"],
+            "cancelled": ["CASE-001"],
+            "not_started": ["CASE-004"],
+            "completed": ["CASE-007"],
+        }.items():
+            response = client.get(f"/accounting/case-list?sub_tab=all&order_status={status}")
+            assert response.status_code == 200
+            page = response.json()["data"]
+            assert page["total_count"] == len(numbers)
+            assert [entry["order"]["case_no"] for entry in page["items"]] == numbers
+        assert client.get("/accounting/case-list?order_status=bogus").status_code == 422

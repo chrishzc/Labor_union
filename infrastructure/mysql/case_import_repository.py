@@ -456,6 +456,10 @@ def _insert_order(cursor, candidate, client_id) -> None:
     )
     if int(cursor.rowcount) != 1:
         raise RuntimeError("case_import_order_insert_failed")
+    if order.planned_end_date is not None:
+        from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
+
+        sync_unpaid_case_due_dates(cursor, candidate.case_no, include_refunds=False)
 
 
 def _load_claim_state(cursor, command, fingerprint):

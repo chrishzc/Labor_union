@@ -21,6 +21,7 @@ from domains.scheduling.current_projection import (
 )
 from domains.orders.terms import ServiceTimeTerms
 from infrastructure.mysql.scheduling_current_projection_repository import (
+    _assignment_fact,
     _assignments,
     _unavailability_blocks,
     _waiting_lock_fact,
@@ -99,6 +100,52 @@ def test_current_projection_marks_long_leave_as_unavailable():
     assert result.days[0].entries[0].occupancy_kind is SchedulingOccupancyKind.STAFF_UNAVAILABILITY
     assert result.days[0].entries[0].unavailability_reason == "返鄉休息"
     assert result.days[2].available is True
+
+
+def _legacy_assignment_row():
+    return {
+        "assignment_id": 31, "case_no": "LEGACY-31", "generation_id": 41,
+        "scheduling_version": 3, "staff_id": 11, "daily_projection": True,
+        "service_hours_per_day": 8, "service_start_time": None,
+        "service_end_time": None, "service_end_day_offset": None,
+    }
+
+
+@pytest.mark.parametrize(("day", "expected"), (
+    (9, AssignmentLifecycleStatus.PLANNED),
+    (10, AssignmentLifecycleStatus.ACTIVE),
+    (11, AssignmentLifecycleStatus.COMPLETED),
+))
+def test_calendar_projects_formal_workday_with_missing_legacy_service_times(day, expected):
+    service_day = date(2026, 8, 10)
+    assignment = _assignment_fact(_legacy_assignment_row(), service_day, ((service_day, None),), ())
+    occupancy = (StoredEffectiveOccupancyFact(11, service_day, 41, 31, "assignment_interval"),)
+    facts = SchedulingCurrentFacts(11, (assignment,), occupancy, ())
+    clock = FixedBusinessClock(datetime(2026, 8, day, 23, 59, 59, tzinfo=TAIPEI_TIME_ZONE))
+    result = SchedulingCurrentProjectionWorkflow(_FactsRepository(facts), clock).query(
+        SchedulingCurrentQuery(11, service_day, service_day)
+    )
+
+    assert assignment.service_time_terms is None
+    assert result.assignments[0].status is expected
+    assert result.assignments[0].first_service_at.hour == 0
+    assert result.assignments[0].completion_at.time() == time(23, 59, 59)
+    workday = result.days[0].entries[0]
+    assert workday.occupancy_kind is SchedulingOccupancyKind.OFFICIAL_WORKDAY
+    assert not result.days[0].available
+    assert workday.service_start_at is None
+    assert workday.service_end_at is None
+
+
+@pytest.mark.parametrize("times", (
+    {"service_start_time": time(9)},
+    {"service_start_time": "bad", "service_end_time": time(17), "service_end_day_offset": 0},
+    {"service_start_time": time(9), "service_end_time": time(17), "service_end_day_offset": 2},
+))
+def test_calendar_does_not_treat_partial_or_malformed_service_times_as_missing(times):
+    service_day = date(2026, 8, 10)
+    with pytest.raises(ValueError, match="^service_time_terms_incomplete$"):
+        _assignment_fact(_legacy_assignment_row() | times, service_day, ((service_day, None),), ())
 
 
 def test_current_projection_repository_reads_unavailability_reason():

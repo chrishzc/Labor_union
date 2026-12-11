@@ -39,8 +39,8 @@ def test_first_assignment_installment_uses_saved_schedule_before_order_projectio
             if sql.startswith('INSERT INTO staff_obligation_installments'):
                 self.installments.append(params)
         def fetchone(self):
-            if 'AS actual_end_date' in self.sql:
-                return {'actual_end_date': service_dates[-1] if 'staff_schedule' in self.sql else None}
+            if 'AS effective_end_date' in self.sql:
+                return {'effective_end_date': service_dates[-1] if 'staff_schedule' in self.sql else None}
             return None
         def fetchall(self): return [{'obligation_identity': 'salary:CASE:1'}]
     cursor = Cursor()
@@ -159,3 +159,16 @@ def test_holiday_covered_premium_does_not_increase_government_funding_portion():
     assert result.total_payable.amount == 8400
     assert result.covered_holiday_salary == 2800
     assert portions == {"client": 5600, "subsidy": 2800}
+
+
+def test_mixed_calendar_preserves_full_salary_and_contractual_floor_fee():
+    dates = tuple(date(2026, 9, day) for day in range(1, 18))
+    person = OfficialAssignmentServiceFacts(
+        "assignment:1", 1, dates, service_hours_overrides=tuple((day, 4) for day in dates[-4:]),
+    )
+    rate = AssignmentRateSnapshot("assignment:1", "policy", PayrollPolicyKind.CITIZEN, MoneyNTD(300))
+    payroll = build_case_payroll_candidate((person,), (rate,), PayrollTerms(15, 8, MoneyNTD(750)))
+    payment, = payroll.assignments
+    assert payment.actual_hours == 120
+    assert payment.service_salary.amount == 36000
+    assert payment.floor_fee_allocated.amount == 750

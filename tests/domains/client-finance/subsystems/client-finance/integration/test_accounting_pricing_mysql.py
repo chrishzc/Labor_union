@@ -975,7 +975,7 @@ def test_direct_case_save_without_preview_or_reason_commits_once(client):
         connection.close()
 
 
-def seed_assignment(case_no):
+def seed_assignment(case_no, *, service_days=20):
     """Fixture-only official service facts; salary still goes through its owner writer."""
     connection = mysql_adapter.get_connection()
     try:
@@ -986,11 +986,11 @@ def seed_assignment(case_no):
             cursor.execute("INSERT INTO scheduling_generations(case_no,generation_number,resulting_aggregate_version,status,effective_marker,created_by,change_reason) VALUES(%s,1,1,'effective',1,'pricing-test','synthetic fixture')", (case_no,))
             generation_id = cursor.lastrowid
             cursor.execute("UPDATE scheduling_aggregates SET aggregate_version=1,generation_counter=1,effective_generation_id=%s WHERE case_no=%s", (generation_id, case_no))
-            cursor.execute("INSERT INTO case_staff_assignments(case_no,generation_id,staff_id,assignment_sequence,assigned_start_date,assigned_end_date,status) VALUES(%s,%s,%s,1,'2026-10-01','2026-10-20','active')", (case_no, generation_id, staff_id))
+            cursor.execute("INSERT INTO case_staff_assignments(case_no,generation_id,staff_id,assignment_sequence,assigned_start_date,assigned_end_date,status) VALUES(%s,%s,%s,1,'2026-10-01',%s,'active')", (case_no, generation_id, staff_id, date(2026, 10, service_days)))
             assignment_id = cursor.lastrowid
             cursor.execute("INSERT INTO assignment_payroll_rate_snapshots(assignment_id,policy_version,policy_kind,hourly_rate_ntd,source_identity_status) SELECT %s,policy_version,policy_kind,hourly_rate_ntd,source_identity_status FROM case_payroll_rate_policy_snapshots WHERE case_no=%s", (assignment_id, case_no))
-            cursor.executemany("INSERT INTO staff_schedule(case_no,generation_id,assignment_id,staff_id,work_date,is_work_day,effective_marker) VALUES(%s,%s,%s,%s,%s,1,1)", [(case_no,generation_id,assignment_id,staff_id,date(2026,10,day)) for day in range(1,21)])
-            cursor.execute("UPDATE orders SET actual_end_date='2026-10-20' WHERE case_no=%s", (case_no,))
+            cursor.executemany("INSERT INTO staff_schedule(case_no,generation_id,assignment_id,staff_id,work_date,is_work_day,effective_marker) VALUES(%s,%s,%s,%s,%s,1,1)", [(case_no,generation_id,assignment_id,staff_id,date(2026,10,day)) for day in range(1, service_days + 1)])
+            cursor.execute("UPDATE orders SET actual_end_date=%s WHERE case_no=%s", (date(2026, 10, service_days), case_no))
         connection.commit()
     finally:
         connection.close()
@@ -1597,6 +1597,87 @@ def test_holiday_toggle_reprices_both_or_preserves_both_real_mysql(client, cash,
         application.apply(off, preview_off.calendar.holiday_version, preview_off.preview_fingerprint,
             case_no + ":disable", "pricing-test", "synthetic holiday")
         assert snapshot() == before
+    finally:
+        connection.close()
+
+
+def test_historical_accounting_current_split_workdays_preserve_case_amount_and_zero_stage(client):
+    from domains.client_finance.reconciliation import PaymentStage
+    from domains.scheduling.service_date_adjustment import AdjustmentTarget
+    from infrastructure.mysql.client_payments_query_repository import (
+        query_case_payment_terms, query_case_payment_terms_batch,
+    )
+    from infrastructure.mysql.pricing_configuration_repository import (
+        query_case_pricing_total, query_case_pricing_total_batch,
+    )
+    from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
+    from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
+    from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
+    from infrastructure.mysql.service_date_adjustment_repository import MySqlServiceDateAdjustmentRepository
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+    from subsystems.scheduling.service_date_adjustment import ServiceDateAdjustmentIntent, ServiceDateAdjustmentWorkflow
+
+    case_no = "current-split-preserves-client-zero-stage"
+    seed_case(case_no, identity="非市民")
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE orders SET service_days=15 WHERE case_no=%s", (case_no,))
+        connection.commit()
+        bootstrap_case(client, case_no)
+        staff_id = seed_assignment(case_no, service_days=15)
+        with MySqlUnitOfWork(connection) as unit:
+            PayrollRebuildWorkflow(MySqlPayrollRebuildRepository(connection), None).synchronize_in_unit_of_work(
+                case_no, actor=ActorContext("pricing-test"), key=IdempotencyKey(f"{case_no}:salary"),
+                correlation_id=CorrelationId(f"{case_no}:salary"),
+            )
+            unit.commit()
+        path = f"/api/v1/accounting-pricing/cases/{case_no}"
+        current = client.get(path).json()["data"]
+        terms = {**current["terms"],
+                 "client": {"covered": 0, "excess": 300}, "payroll": {"covered": 0, "excess": 270}}
+        post(client, path + "/apply", {"terms": terms, "expected_revision": current["revision"]}, case_no + ":rates")
+        connection.commit()
+
+        def snapshot():
+            connection.rollback()
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT obligation_identity,obligation_type,amount_due_ntd,due_date FROM client_obligations "
+                               "WHERE case_no=%s AND status<>'cancelled' ORDER BY obligation_identity", (case_no,))
+                client_rows = tuple(cursor.fetchall())
+                cursor.execute("SELECT obligation_identity,amount_due_ntd,due_date FROM staff_obligations "
+                               "WHERE case_no=%s AND status<>'cancelled' ORDER BY obligation_identity", (case_no,))
+                staff_rows = tuple(cursor.fetchall())
+            return client_rows, staff_rows
+
+        before = snapshot()
+        assert sorted(row["amount_due_ntd"] for row in before[0]) == [12_000, 24_000]
+        assert [row["amount_due_ntd"] for row in before[1]] == [32_400]
+        assert PaymentStage.SECOND in query_case_payment_terms(connection, case_no).zero_stages
+        connection.rollback()
+
+        workflow = ServiceDateAdjustmentWorkflow(MySqlServiceDateAdjustmentRepository(connection), lambda: MySqlUnitOfWork(connection))
+        for original, first, second in ((14, 14, 16), (15, 15, 17)):
+            targets = tuple(AdjustmentTarget(date(2026, 10, day), staff_id) for day in (first, second))
+            intent = ServiceDateAdjustmentIntent((date(2026, 10, original),), targets)
+            preview = workflow.preview(case_no, intent)
+            connection.rollback()
+            workflow.apply(case_no, intent, versions=preview.facts.versions, preview_fingerprint=preview.fingerprint,
+                           key=f"{case_no}:split:{original}", actor="pricing-test")
+
+        assert snapshot() == before
+        assert client.get(path).json()["data"]["impact"]["case_total_amount"] == 36_000
+        assert query_case_pricing_total(connection, case_no) == 36_000
+        assert query_case_pricing_total_batch(connection, (case_no,))[case_no] == (36_000, 36_000)
+        single_payment = query_case_payment_terms(connection, case_no)
+        assert single_payment == query_case_payment_terms_batch(connection, (case_no,))[case_no]
+        assert single_payment.funding is not None
+        assert single_payment.funding.service_hours == Decimal(120)
+        assert single_payment.zero_stages == frozenset({PaymentStage.SECOND})
+        accounting = client.get(f"/api/v1/finance-import/cases/{case_no}/accounting")
+        assert accounting.status_code == 200, accounting.text
+        data = accounting.json()["data"]
+        assert data["unallocated_service_difference_ntd"] in (None, 0)
     finally:
         connection.close()
 

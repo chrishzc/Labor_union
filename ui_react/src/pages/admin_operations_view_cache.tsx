@@ -10,7 +10,7 @@ import { subscribeCaseAccountingChanges } from '../api/shared/case_accounting_ch
 import { subscribeClientRegistryChanges } from '../api/shared/client_registry_changes';
 import { subscribeStaffDirectoryChanges } from '../api/shared/staff_directory_changes';
 import { ADMIN_SESSION_UNAUTHORIZED_EVENT } from '../api/shared/transport';
-import type { FinanceCaseListPage } from '../api/finance_import/finance_accounting_client';
+import type { FinanceCaseListOrderStatus, FinanceCaseListPage } from '../api/finance_import/finance_accounting_client';
 import type { AccountingRange, MonthlyAccountingReport } from '../api/finance_import/monthly_accounting_client';
 import type {
   ClientRegistryColumnFilter,
@@ -99,6 +99,7 @@ export type FinanceListSelection = {
   subTab: 'ongoing' | 'all';
   query: string;
   stage: string;
+  orderStatus: FinanceCaseListOrderStatus | 'all';
   timing: 'all' | 'action' | 'future';
   cursorHistory: (string | null)[];
   monthlyRange: AccountingRange | null;
@@ -159,6 +160,7 @@ class AdminOperationsViews {
       subTab: 'ongoing' as 'ongoing' | 'all',
       query: '',
       stage: 'all',
+      orderStatus: 'all' as FinanceListSelection['orderStatus'],
       timing: 'all' as 'all' | 'action' | 'future',
       cursorHistory: [null] as (string | null)[],
       monthlyRange: null as AccountingRange | null,
@@ -265,7 +267,7 @@ class AdminOperationsViews {
     this.scheduling.holidays.clear();
     this.scheduling.months.clear();
     this.finance.selection = {
-      activeTab: null, subTab: 'ongoing', query: '', stage: 'all', timing: 'all', cursorHistory: [null], monthlyRange: null,
+      activeTab: null, subTab: 'ongoing', query: '', stage: 'all', orderStatus: 'all', timing: 'all', cursorHistory: [null], monthlyRange: null,
     };
     this.finance.caseList.clear();
     this.finance.monthly.clear();

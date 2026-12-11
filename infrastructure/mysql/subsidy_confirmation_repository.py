@@ -811,3 +811,8 @@ def apply_manual_subsidy_plan(connection: Any, preview: SubsidyPlanPreview, acto
         with connection.cursor() as cursor:
             reconcile_refund_at_service_completion(cursor, preview.case_no, key='subsidy-plan:' + key,
                 actor=actor, reason='正式確認補助方案後重算一般退款')
+    from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
+
+    if not preview.blocker:
+        with connection.cursor() as cursor:
+            sync_unpaid_case_due_dates(cursor, preview.case_no, completed=True, actor=actor)
