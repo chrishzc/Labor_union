@@ -8,6 +8,7 @@ from decimal import Decimal
 
 from infrastructure.mysql.staff_payable_correction_sql import (
     effective_staff_obligation_amount,
+    effective_staff_obligation_balance,
 )
 from subsystems.staff_payables.staff_payout_self_service_query import (
     StaffPayoutItemView,
@@ -213,9 +214,9 @@ SELECT obligations.assignment_id,
        obligations.staff_id,
        obligations.obligation_identity,
        obligations.due_date,
-       COALESCE(projection.obligation_amount_ntd, obligations.amount_due_ntd) AS total_payable_ntd,
+       {effective_staff_obligation_amount()} AS total_payable_ntd,
        COALESCE(projection.net_paid_ntd, 0) AS net_paid_ntd,
-       COALESCE(projection.balance_ntd, obligations.amount_due_ntd) AS balance_ntd,
+       {effective_staff_obligation_balance()} AS balance_ntd,
        COALESCE(projection.status, 'payable') AS projection_status,
        {effective_staff_obligation_amount("obligations")} AS effective_total_ntd,
        EXISTS(SELECT 1 FROM staff_obligation_installments installments

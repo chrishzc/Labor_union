@@ -17,6 +17,11 @@ def effective_staff_obligation_amount(alias="obligations"):
     )
 
 
+def effective_staff_obligation_balance(alias="obligations", projection="projection"):
+    """Remaining payable against the effective owner amount and net actual payouts."""
+    return f"GREATEST(0, {effective_staff_obligation_amount(alias)} - COALESCE({projection}.net_paid_ntd, 0))"
+
+
 def selectable_staff_obligation(alias="obligations"):
     return f"{alias}.obligation_identity NOT LIKE 'staff-handover:%%'"
 

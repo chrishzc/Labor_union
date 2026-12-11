@@ -13,6 +13,7 @@ from infrastructure.mysql.accounts_payable_export_sources import (
     _staff_fact,
 )
 from scripts.bootstrap_disposable_mysql_schema import PROJECT_ROOT
+from shared_kernel.money import MoneyNTD
 from subsystems.staff_payables.accounts_payable_export import aggregate_accounts_payable_rows
 
 
@@ -121,8 +122,8 @@ def test_partial_staff_balance_is_included_by_mysql_without_relisting_paid_or_bl
                     "due_date,direction,status,payroll_version) VALUES (%s,'CASE-P',%s,20000,%s,'payable_to_staff',%s,1)",
                     (identity, staff_id, due, state),
                 )
-                cursor.execute("INSERT INTO staff_payable_projections(obligation_identity,balance_ntd,status) VALUES (%s,%s,%s)",
-                               (identity, balance, payout_status))
+                cursor.execute("INSERT INTO staff_payable_projections(obligation_identity,balance_ntd,status,net_paid_ntd) VALUES (%s,%s,%s,%s)",
+                               (identity, balance, payout_status, 20000 - balance))
             cursor.execute(_STAFF_PAYABLES_SQL, (date(2026, 10, 15),))
             result = cursor.fetchall()
             assert {row["obligation_identity"] for row in result} == {"partial", "missing-account", "payable"}
@@ -131,13 +132,13 @@ def test_partial_staff_balance_is_included_by_mysql_without_relisting_paid_or_bl
             assert exported[0].amount.amount == 2500
             assert exported[0].obligation_identities == ("partial", "payable")
 
-            cursor.execute("UPDATE staff_payable_projections SET balance_ntd=500 WHERE obligation_identity='partial'")
+            cursor.execute("UPDATE staff_payable_projections SET balance_ntd=500,net_paid_ntd=19500 WHERE obligation_identity='partial'")
             cursor.execute(_STAFF_PAYABLES_SQL, (date(2026, 10, 15),))
             result = cursor.fetchall()
             exported = aggregate_accounts_payable_rows(tuple(_staff_fact(row) for row in result), ())
             assert exported[0].amount.amount == 1500
 
-            cursor.execute("UPDATE staff_payable_projections SET balance_ntd=0,status='completed' WHERE obligation_identity='partial'")
+            cursor.execute("UPDATE staff_payable_projections SET balance_ntd=0,net_paid_ntd=20000,status='completed' WHERE obligation_identity='partial'")
             cursor.execute(_STAFF_PAYABLES_SQL, (date(2026, 10, 15),))
             result = cursor.fetchall()
             exported = aggregate_accounts_payable_rows(tuple(_staff_fact(row) for row in result), ())
@@ -146,6 +147,55 @@ def test_partial_staff_balance_is_included_by_mysql_without_relisting_paid_or_bl
             cursor.execute("SELECT amount_due_ntd FROM staff_obligations WHERE obligation_identity='partial'")
             obligation = cursor.fetchone()
             assert obligation is not None and obligation["amount_due_ntd"] == 20_000
+    finally:
+        connection.close()
+        _drop_database()
+
+
+def test_payable_readers_and_export_use_adjusted_amount_with_or_without_a_prior_projection():
+    from infrastructure.mysql.staff_payout_repository import _query_obligation_rows
+    from infrastructure.mysql.staff_payout_self_service_query_repository import _OBLIGATIONS_SQL
+
+    _create_database()
+    connection = _connection()
+    try:
+        _create_minimum_schema(connection)
+        with connection.cursor() as cursor:
+            cursor.execute("INSERT INTO staff(id,name,identity_card) VALUES (7,'月嫂甲','A123456789')")
+            cursor.execute("INSERT INTO orders(case_no,staff_payment_due_date) VALUES ('CASE-RATE','2026-10-15')")
+            cursor.execute(
+                "INSERT INTO staff_bank_accounts(id,staff_id,is_primary,bank_code,account_no) "
+                "VALUES(1,7,1,'012','TEST-ACCOUNT')"
+            )
+            cursor.execute(
+                "INSERT INTO staff_obligations(obligation_identity,case_no,staff_id,amount_due_ntd,"
+                "due_date,direction,status,payroll_version) VALUES "
+                "('rate-adjusted','CASE-RATE',7,18000,'2026-10-15','payable_to_staff','open',1)"
+            )
+            cursor.execute("INSERT INTO payroll_amount_controls VALUES ('rate-adjusted',NULL,15600)")
+        due = date(2026, 10, 15)
+        source = MySqlStaffPayableExportSource(connection)
+        for paid, expected in ((0, 15600), (3000, 12600)):
+            if paid:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "INSERT INTO staff_payable_projections VALUES ('rate-adjusted',15000,'partially_paid',18000,3000)"
+                    )
+            assert [row.amount.amount for row in source.load(due)] == [expected]
+            audit = source.load_case("CASE-RATE", due)
+            assert len(audit) == 1
+            assert audit[0].amount_due == MoneyNTD(15600)
+            assert audit[0].balance == MoneyNTD(expected)
+            with connection.cursor() as cursor:
+                rows = _query_obligation_rows(cursor, 7)
+                assert len(rows) == 1
+                assert (rows[0]['amount_due_ntd'], rows[0]['balance_ntd']) == (15600, expected)
+                cursor.execute(_OBLIGATIONS_SQL, (7,))
+                row = cursor.fetchone()
+                assert (row['total_payable_ntd'], row['balance_ntd']) == (15600, expected)
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT amount_due_ntd FROM staff_obligations WHERE obligation_identity='rate-adjusted'")
+            assert cursor.fetchone() == {"amount_due_ntd": 18000}
     finally:
         connection.close()
         _drop_database()
@@ -275,7 +325,7 @@ def _create_minimum_schema(connection):
         "CREATE TABLE order_lifecycle_state_events(id BIGINT PRIMARY KEY,case_no VARCHAR(50),"
         "trigger_event VARCHAR(100),facts_snapshot JSON)",
         "CREATE TABLE staff_obligations("
-        "obligation_identity VARCHAR(191) PRIMARY KEY,case_no VARCHAR(50),staff_id BIGINT,"
+        "obligation_identity VARCHAR(191) PRIMARY KEY,case_no VARCHAR(50),staff_id BIGINT,assignment_id BIGINT,"
         "amount_due_ntd INT,due_date DATE,direction VARCHAR(50),status VARCHAR(30),"
         "payroll_version INT,current_event_id BIGINT,source_obligation_identity VARCHAR(191))",
         "CREATE TABLE staff_obligation_installments(obligation_identity VARCHAR(191),"

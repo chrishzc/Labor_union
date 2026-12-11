@@ -34,7 +34,8 @@ from domains.staff_payables.reconciliation import (
 from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from infrastructure.mysql.staff_payable_correction_sql import (
-    effective_staff_obligation_amount, selectable_staff_obligation, staff_obligation_funding_not_held,
+    effective_staff_obligation_amount, effective_staff_obligation_balance,
+    selectable_staff_obligation, staff_obligation_funding_not_held,
 )
 from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.identities import IdempotencyKey
@@ -1875,8 +1876,7 @@ def _query_obligation_rows(cursor, staff_id):
         + effective_staff_obligation_amount() + " AS amount_due_ntd,"
         "obligations.due_date AS due_date,"
         "COALESCE(projection.net_paid_ntd,0) AS net_paid_ntd,"
-        "COALESCE(projection.balance_ntd,obligations.amount_due_ntd) "
-        "AS balance_ntd,"
+        + effective_staff_obligation_balance() + " AS balance_ntd,"
         "COALESCE(projection.status,'payable') AS payout_status "
         "FROM staff_obligations obligations "
         "LEFT JOIN staff_payable_projections projection "
