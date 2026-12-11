@@ -518,7 +518,7 @@ def test_official_schedule_can_form_missing_payment_date_without_waiting_for_com
     ("補助市民", 500, 5, date(2026, 12, 15)),
     ("原住民", 0, 6, date(2026, 11, 15)),
     ("補助市民", None, 6, date(2026, 11, 15)),
-    (None, None, 5, None),
+    (None, None, 5, date(2026, 11, 15)),
 ])
 def test_bound_pricing_uses_effective_cap_independent_of_client_amount(
     identity, client_payable, days, expected_due_date,
