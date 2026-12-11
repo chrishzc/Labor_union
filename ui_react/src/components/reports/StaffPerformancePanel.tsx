@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { X, Download } from 'lucide-react';
 import { compareStaffUnionNumbers, staffDisplayLabel } from '../../adapters/staff/staff_directory_adapter';
-import { staffPerformanceClient, type PerformanceFilters, type PerformanceMetric, type StaffPerformanceReport, type StaffPerformanceRow } from '../../api/reports/staff_performance_client';
+import { formatStaffPerformanceError, staffPerformanceClient, type PerformanceFilters, type PerformanceMetric, type StaffPerformanceReport, type StaffPerformanceRow } from '../../api/reports/staff_performance_client';
 import './StaffPerformancePanel.css';
 
 const labels: Record<PerformanceMetric, string> = { case_count: '接案數', service_hours: '服務工時（含歷史估算）', total_amount_ntd: '本期認列金額' };
@@ -80,7 +80,7 @@ export function StaffPerformancePanel({ initialStaffId }: { initialStaffId?: num
     const controller = new AbortController(), request = ++sequence.current;
     void staffPerformanceClient.query(filters, controller.signal).then(value => {
       if (!controller.signal.aborted && request === sequence.current) { setReport(value); setOptions(value.staff_options); setYears(value.available_years); }
-    }).catch(() => { if (!controller.signal.aborted && request === sequence.current) setError('暫時無法讀取月嫂表現分析。請按「重新查詢」。'); });
+    }).catch((cause: unknown) => { if (!controller.signal.aborted && request === sequence.current) setError(formatStaffPerformanceError(cause, 'query')); });
     return () => controller.abort();
   }, [filters, reload]);
   useEffect(() => () => exportController.current?.abort(), []);
@@ -100,7 +100,7 @@ export function StaffPerformancePanel({ initialStaffId }: { initialStaffId?: num
     setExporting(true); setExportMessage('');
     try { const result = await staffPerformanceClient.download(filters, metric, controller.signal); if (controller.signal.aborted) return;
       const url = URL.createObjectURL(result.blob), link = document.createElement('a'); link.href = url; link.download = result.filename; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); setExportMessage('XLSX 已開始下載。');
-    } catch { if (!controller.signal.aborted) setExportMessage('月嫂表現分析匯出失敗。請核對所選期間，再按「匯出 XLSX」重試。'); }
+    } catch (cause) { if (!controller.signal.aborted) setExportMessage(formatStaffPerformanceError(cause, 'export')); }
     finally { if (!controller.signal.aborted) setExporting(false); }
   };
   const periodLabel = `${filters.year}年${filters.period === 'month' ? `${filters.month}月` : filters.period === 'quarter' ? `第${filters.quarter}季` : '全年'}`;
@@ -115,7 +115,7 @@ export function StaffPerformancePanel({ initialStaffId }: { initialStaffId?: num
     </section>
     {exportMessage && <p className="performance-state" role="status">{exportMessage}</p>}
     {error ? <div className="performance-state" role="alert">{error}<button type="button" className="performance-button" onClick={() => { setError(''); setReport(null); setReload(value => value + 1); }}>重新查詢</button></div> : !report ? <p className="performance-state" role="status">正在載入月嫂表現分析…</p> : <>
-      <section className="performance-kpis" aria-label="本期摘要"><article><span>本期服務月嫂數</span><strong>{number(report.service_staff_count)}<small>位</small></strong></article>{(['case_count', 'service_hours', 'total_amount_ntd'] as const).map(key => <article key={key} className={metric === key ? 'active' : ''}><span>{labels[key]}</span><strong>{number(report.totals[key])}<small>{units[key]}</small></strong></article>)}</section>
+      <section className="performance-kpis" aria-label="本期摘要"><article><span>本期服務月嫂數</span><strong>{number(report.service_staff_count)}<small>位</small></strong></article>{(['case_count', 'service_hours', 'total_amount_ntd'] as const).map(key => <article key={key} className={metric === key ? 'active' : ''}><span>{labels[key]}</span><strong>{key === 'total_amount_ntd' && report.totals[key] === null ? '待確認' : <>{number(report.totals[key])}<small>{units[key]}</small></>}</strong></article>)}</section>
       <div className="performance-charts">{showRanking && <section className="performance-panel"><div className="performance-panel-heading"><div><h2>月嫂表現排行</h2><p>依{labels[metric]}排序</p></div><span className="performance-pill">前 5 名</span></div><MetricButtons value={metric} onChange={setMetric} /><div className="performance-bars">{top.map(row => <div key={row.staff_id} className="performance-bar-row"><span className={`performance-rank ${rank(row, rows, metric) === 1 ? 'first' : ''}`}>{rank(row, rows, metric)}</span><button type="button" className="performance-name" onClick={() => setSelectedId(row.staff_id)}>{row.staff_name}<small>{row.union_no ?? '未設定'}</small></button><div className="performance-bar-track"><div style={{ width: `${(row.totals[metric] ?? 0) / max * 100}%` }} /></div><span className="performance-bar-value">{metric === 'total_amount_ntd' ? `${number((row.totals[metric] ?? 0) / 10000)}萬` : number(row.totals[metric])}</span></div>)}{!top.length && <p className="performance-empty">本期沒有可排名的資料。</p>}</div></section>}
         <section className="performance-panel"><div className="performance-panel-heading"><div><h2>本期服務趨勢</h2><p>每月{labels[metric]}</p></div><span className="performance-pill">{labels[metric]}</span></div>{!showRanking && <MetricButtons value={metric} onChange={setMetric} />}<Trend points={report.trend} metric={metric} /></section></div>
       <section className="performance-panel performance-table-panel"><div className="performance-table-heading"><h2>月嫂表現比較 <small>{rows.length} 位月嫂</small></h2><span>依{labels[metric]}由高至低</span></div><div className="performance-table-scroll" role="region" aria-label="月嫂表現比較，可左右捲動" tabIndex={0}><table aria-label="月嫂表現比較"><thead><tr>{showRanking && <th>排名</th>}<th>月嫂</th>{(['case_count', 'service_hours', 'total_amount_ntd'] as const).map(key => <th key={key} className="numeric" aria-sort={metric === key ? 'descending' : undefined}><button type="button" className={metric === key ? 'selected' : ''} onClick={() => setMetric(key)}>{labels[key]}{metric === key ? ' ↓' : ''}</button></th>)}<th className="numeric">較前期</th><th>個人分析</th></tr></thead><tbody>{rows.map(row => <tr key={row.staff_id}>{showRanking && <td><span className={`performance-rank ${rank(row, rows, metric) === 1 ? 'first' : ''}`}>{rank(row, rows, metric) ?? '—'}</span></td>}<td><button type="button" className="performance-name" onClick={() => setSelectedId(row.staff_id)}>{row.staff_name}</button><small className="performance-staff-number">{row.union_no ?? '未設定'}</small></td><td className="numeric">{number(row.totals.case_count)}</td><td className="numeric">{number(row.totals.service_hours)}</td><td className="numeric">{money(row.totals.total_amount_ntd)}</td><td className="numeric">{change(row, metric)}</td><td><button type="button" className="performance-detail-button" onClick={() => setSelectedId(row.staff_id)}>查看明細 →</button></td></tr>)}</tbody></table>{!rows.length && <p className="performance-empty">沒有符合條件的月嫂。</p>}</div></section>

@@ -12,6 +12,7 @@ from openpyxl import load_workbook
 
 from api.dependencies.admin_auth import require_admin
 from api.dependencies.operations_reports import get_staff_performance_query
+from api.exception_handlers import CorrelationBoundaryMiddleware, install_typed_error_handlers
 from api.routes.operations_reports import router
 from subsystems.reporting.staff_performance_query import (
     PerformanceCaseOpening, PerformanceHistoricalAssignment, PerformanceServiceDay, PerformanceStaff,
@@ -156,6 +157,89 @@ def test_authenticated_api_and_export_reject_mismatched_parameters():
     app.dependency_overrides[require_admin] = deny_admin
     with TestClient(app) as client:
         assert client.get("/api/v1/operations-reports/staff-performance?year=2026&period=year").status_code in {401, 403}
+
+
+@pytest.mark.parametrize("source", ["bound_identity_missing", "birth_source_ambiguous"])
+def test_missing_pricing_source_preserves_valid_case_and_hours_in_api_and_excel(monkeypatch, source):
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
+    from infrastructure.mysql import staff_performance_query_repository as adapter
+    from infrastructure.mysql.pricing_configuration_repository import _twins_from_source
+
+    rates = HourlyRates(350, 350)
+    policy = PricingPolicy(date(2024, 1, 1), (
+        CasePricingTerms("一般市民", IdentityRule.CITIZEN, Decimal(40), rates, rates),
+        CasePricingTerms("補助市民", IdentityRule.SOCIAL, Decimal(120), rates, rates),
+        CasePricingTerms("非市民", IdentityRule.NON_CITIZEN, Decimal(0), rates, rates),
+    ), rates, rates)
+
+    def read_case_total(self, case_no):
+        if case_no == "B":
+            return 20000
+        if source == "bound_identity_missing":
+            policy.for_case("原住民")
+        else:
+            _twins_from_source(None, ambiguous=True)
+        pytest.fail("fixture must hit an actual pricing source rejection")
+
+    monkeypatch.setattr(adapter.MySqlPricingConfigurationRepository, "reporting_case_total_amount", read_case_total)
+    facts = Facts()
+    facts.days = facts.days[1:]
+    facts.openings["A"] = PerformanceCaseOpening("A", date(2026, 10, 1), 1)
+    facts.case_amounts = adapter.MySqlStaffPerformanceQueryRepository(object()).case_amounts
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_admin] = lambda: object()
+    app.dependency_overrides[get_staff_performance_query] = lambda: query(facts)
+    url = "/api/v1/operations-reports/staff-performance"
+    params = {"year": 2026, "period": "month", "month": 10}
+
+    with TestClient(app) as client:
+        response = client.get(url, params=params)
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["totals"] == {"case_count": 2, "service_hours": 32.5, "total_amount_ntd": None}
+        cases = data["rows"][0]["cases"]
+        assert {case["case_no"]: (case["total_amount_ntd"], case["recognized_amount_ntd"]) for case in cases} == {
+            "A": (None, None), "B": (20000, 20000),
+        }
+        response = client.get(url + "/export", params=params)
+        assert response.status_code == 200
+        book = load_workbook(BytesIO(response.content))
+        assert book["期間摘要"]["E7"].value == "待確認"
+        assert book["服務案件"]["L7"].value == "待確認"
+        assert book["服務案件"]["L8"].value == 20000
+
+
+@pytest.mark.parametrize(("suffix", "error_code"), [
+    ("", "staff_performance_query_failed"), ("/export", "staff_performance_export_failed"),
+])
+def test_staff_performance_infrastructure_failure_keeps_typed_500_and_logs_correlation(monkeypatch, caplog, suffix, error_code):
+    from infrastructure.mysql import staff_performance_query_repository as adapter
+    from pymysql.err import OperationalError
+
+    def broken_pricing_read(self, case_no):
+        raise OperationalError(1054, "PRIVATE_SQL_DETAIL")
+
+    monkeypatch.setattr(adapter.MySqlPricingConfigurationRepository, "reporting_case_total_amount", broken_pricing_read)
+    facts = Facts()
+    facts.case_amounts = adapter.MySqlStaffPerformanceQueryRepository(object()).case_amounts
+    app = FastAPI()
+    app.add_middleware(CorrelationBoundaryMiddleware)
+    install_typed_error_handlers(app)
+    app.include_router(router)
+    app.dependency_overrides[require_admin] = lambda: object()
+    app.dependency_overrides[get_staff_performance_query] = lambda: query(facts)
+    url = "/api/v1/operations-reports/staff-performance" + suffix
+
+    with TestClient(app) as client:
+        response = client.get(url, params={"year": 2026, "period": "month", "month": 10})
+    assert response.status_code == 500
+    error = response.json()["detail"]["error"]
+    assert error["code"] == error_code
+    assert error["correlation_id"] == response.headers["x-correlation-id"]
+    assert error["correlation_id"] != "staff-performance"
+    assert "PRIVATE_SQL_DETAIL" not in response.text
+    assert any(rec.exc_info and error["correlation_id"] in rec.getMessage() for rec in caplog.records)
 
 
 def test_adapter_reads_effective_work_days_without_writes():

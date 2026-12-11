@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { StaffPerformancePanel } from '../../../../../../../components/reports/StaffPerformancePanel';
 import { staffPerformanceClient, type StaffPerformanceReport } from '../../../../../../../api/reports/staff_performance_client';
+import { ApiDecodeError, ApiHttpError, ApiNetworkError } from '../../../../../../../api/shared/typed_errors';
 import { performanceFixture } from './staff_performance_fixture';
 
 beforeEach(() => {
@@ -84,6 +85,38 @@ describe('staff performance accepted UI', () => {
     expect(screen.getByRole('button', { name: '匯出 XLSX' })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: '重新查詢' }));
     expect(await screen.findByRole('table', { name: '月嫂表現比較' })).toBeInTheDocument();
+  });
+
+  it('shows a safe typed query and export failure with their correlation IDs', async () => {
+    const failure = (operation: 'query' | 'export') => new ApiHttpError(
+      500, `staff_performance_${operation}_failed`, 'do not display the raw message', false, undefined,
+      { category: 'internal', code: `staff_performance_${operation}_failed`,
+        message: operation === 'query' ? '月嫂表現分析載入失敗，請重新查詢。' : '月嫂表現分析匯出失敗，請重試。',
+        field_errors: [], domain_blockers: [], retryable: false, current_version: null, correlation_id: `report-${operation}-7` },
+    );
+    vi.mocked(staffPerformanceClient.query).mockRejectedValueOnce(failure('query'));
+    vi.mocked(staffPerformanceClient.download).mockRejectedValueOnce(failure('export'));
+    render(<StaffPerformancePanel />);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('staff_performance_query_failed');
+    expect(alert).toHaveTextContent('report-query-7');
+    expect(alert).not.toHaveTextContent('raw message');
+    fireEvent.click(within(alert).getByRole('button', { name: '重新查詢' }));
+    await screen.findByRole('table', { name: '月嫂表現比較' });
+    fireEvent.click(screen.getByRole('button', { name: '匯出 XLSX' }));
+    expect(await screen.findByText(/staff_performance_export_failed/)).toHaveTextContent('report-export-7');
+    expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [new ApiDecodeError('raw data'), '回應格式異常'],
+    [new ApiNetworkError('raw transport detail'), '連線失敗'],
+  ])('distinguishes non-HTTP failures without exposing private details (%s)', async (cause, label) => {
+    vi.mocked(staffPerformanceClient.query).mockRejectedValueOnce(cause);
+    render(<StaffPerformancePanel />);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(label);
+    expect(alert).not.toHaveTextContent('raw');
   });
 
   it('keeps a continuing worker in the hours ranking and shows original versus recognized amounts', async () => {

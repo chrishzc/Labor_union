@@ -358,6 +358,7 @@ jobs:
           tests/domains/government-subsidy/subsystems/government-subsidy/modules/reconciliation-register-query/test_subsidy_reconciliation_register.py
           tests/domains/global/subsystems/reporting/modules/weekly-operations-report/test_weekly_operations_report_totals.py
           tests/test_weekly_operations_report_api_versions.py
+          tests/domains/global/subsystems/reporting/modules/staff-performance/test_staff_performance.py
       - name: Run session-authenticated API and export against MySQL
         id: weekly_mysql
         if: ${{ !cancelled() && steps.database.outcome == 'success' }}
