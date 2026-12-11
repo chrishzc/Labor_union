@@ -65,6 +65,7 @@ def persist_client_finance_terms_impact(cursor, command, *, synchronize_governme
                 "amount_correction", require_complete=False,
             )
     if formal_end is not None:
+        split = getattr(command.candidate, "split_shortening_coverage_target", None)
         reconcile_completed_case_refund(
             cursor, command.candidate.case_no, before_effective=before_effective,
             frozen_identities=frozen_identities, key=command.idempotency_key.value,
@@ -72,6 +73,7 @@ def persist_client_finance_terms_impact(cursor, command, *, synchronize_governme
             version=command.candidate.resulting_account_version,
             formal_end_date=formal_end, require_amount_change=full_subsidy_settlement is None,
             force_zero_client_payable=full_subsidy_settlement is not None,
+            verified_split_self_pay_ntd=split[2] if split is not None else None,
         )
     changed = False
     if getattr(command.candidate, "subsidy_return_plan", None) is not None:

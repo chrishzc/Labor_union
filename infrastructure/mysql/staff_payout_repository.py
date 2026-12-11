@@ -677,7 +677,9 @@ class MySqlStaffPayoutRepository:
     def _prepare_subsidy_split(self, cursor, bank_rows, obligation_rows, obligations, lock, *, combined=False):
         from domains.payroll.installments import confirmed_subsidy_installments, PayrollInstallment
         from domains.staff_payables.reconciliation import project_staff_payable
-        from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace, MySqlAccountingWorkspaceState
+        from infrastructure.mysql.accounting_workspace_repository import (
+            build_accounting_workspace, MySqlAccountingWorkspaceState, proven_split_customer_self_pay_ntd,
+        )
         from infrastructure.mysql.payroll_installments import query_subsidy_completion_date
         from subsystems.staff_payables.payout_reconciliation import StaffSubsidySplit
         if len(obligation_rows) != 1 or len(bank_rows) != 1:
@@ -702,9 +704,9 @@ class MySqlStaffPayoutRepository:
         total, subsidy = case.staff_receivable_ntd, case.subsidy_ntd
         if subsidy is None:
             raise ValueError('staff_subsidy_split_amount_missing')
-        valid_subsidy = 0 <= subsidy <= total if bank_rows[0]['format_id'] == 'taishin' else 0 <= subsidy < total
-        if total != payable.amount_due.amount:
+        if total is None or total != payable.amount_due.amount:
             raise StaffSubsidySplitAmountConflict('staff_subsidy_split_total_mismatch')
+        valid_subsidy = 0 <= subsidy <= total if bank_rows[0]['format_id'] == 'taishin' else 0 <= subsidy < total
         if not valid_subsidy:
             raise StaffSubsidySplitAmountConflict('staff_subsidy_split_subsidy_out_of_range')
         if case.scheme_conflict:
@@ -712,7 +714,10 @@ class MySqlStaffPayoutRepository:
         if bank_rows[0]['format_id'] in _SINOPAC_PAYOUT_FORMATS and (
             case.customer_paid_ntd is not None and case.customer_paid_ntd > total - subsidy
         ):
-            raise StaffSubsidySplitAmountConflict('staff_subsidy_split_customer_self_pay_exceeded')
+            corrected_cash = (proven_split_customer_self_pay_ntd(self._connection, case)
+                              if plan.selected_scheme == 'split' else None)
+            if corrected_cash is None or corrected_cash > total - subsidy:
+                raise StaffSubsidySplitAmountConflict('staff_subsidy_split_customer_self_pay_exceeded')
         _verify_no_customer_subsidy_refund(cursor, case_no)
         existing = query_staff_funding_portions(cursor, root['obligation_identity'], lock=lock,
             settled_total=project_staff_payable(payable).net_paid.amount, amount_total=total)

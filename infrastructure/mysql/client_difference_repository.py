@@ -390,6 +390,7 @@ def _unallocated_completed_receipt_cash(cursor: DictCursor, case_no: str) -> int
 def reconcile_completed_case_refund(
     cursor, case_no, *, before_effective, frozen_identities, key, actor, reason, version,
     formal_end_date, require_amount_change=False, force_zero_client_payable: bool = False,
+    verified_split_self_pay_ntd: int | None = None,
 ):
     """Once-per-case general refund reconciliation for completed cases.
 
@@ -470,8 +471,23 @@ def reconcile_completed_case_refund(
     zero_client_payable = force_zero_client_payable and sum(stage[0] for stage in after_stages) == 0
     if force_zero_client_payable and not zero_client_payable:
         return False
-    refund_balance = (-cash_received if zero_client_payable else
-        _completed_refund_balance(cursor, case_no, after_stages, merged_after, unallocated_cash))
+    payable = (
+        CompletedRefundPayable(verified_split_self_pay_ntd, uses_split_self_pay=True)
+        if verified_split_self_pay_ntd is not None
+        else query_completed_refund_payable(cursor, case_no, sum(stage[0] for stage in after_stages))
+        if not zero_client_payable and cash_received > 0 else None
+    )
+    split_refund = payable is not None and payable.uses_split_self_pay
+    if zero_client_payable:
+        refund_balance = -cash_received
+    elif cash_received <= 0:
+        refund_balance = 0
+    elif payable is None:
+        refund_balance = None
+    elif payable.uses_split_self_pay:
+        refund_balance = payable.amount_ntd - cash_received
+    else:
+        refund_balance = merged_after - unallocated_cash
     # Manual close_refund intentionally leaves the nominal event untouched
     # and writes no cash or noncash disposition, so the waived principal is
     # the gap nominal - due - cash - noncash. Settlement, reversal, noncash
@@ -490,7 +506,7 @@ def reconcile_completed_case_refund(
     waived = sum(int(row['waived_ntd']) for row in cursor.fetchall())
     desired_pending = current_pending if refund_balance is None else max(0, -refund_balance - refunded - waived)
     reconciled = False
-    if desired_pending > current_pending and zero_client_payable:
+    if desired_pending > current_pending and (zero_client_payable or split_refund):
         candidate = pending_rows[0] if len(pending_rows) == 1 else None
         if not pending_rows:
             cursor.execute(
@@ -665,23 +681,9 @@ def query_completed_refund_payable(
     return CompletedRefundPayable(self_pay, uses_split_self_pay=True)
 
 
-def _completed_refund_balance(
-    cursor: _ConnectionCursor, case_no: str, stages: list[tuple[int, int, int]],
-    stage_balance: int, unallocated_cash: int,
-) -> int | None:
-    cash = sum(stage[1] for stage in stages) + unallocated_cash
-    if cash <= 0:
-        return 0
-    payable = query_completed_refund_payable(cursor, case_no, sum(stage[0] for stage in stages))
-    if payable is None:
-        return None
-    if not payable.uses_split_self_pay:
-        return stage_balance - unallocated_cash
-    return merged_same_purpose_balance(((payable.amount_ntd, cash, 0),))
-
-
 def reconcile_refund_at_service_completion(
     cursor, case_no, *, key, actor, reason, force_zero_client_payable: bool = False,
+    verified_split_self_pay_ntd: int | None = None,
 ):
     """Reconcile the general refund when the completion owner persists.
 
@@ -704,6 +706,7 @@ def reconcile_refund_at_service_completion(
         cursor, case_no, before_effective=before_effective,
         frozen_identities=frozen_identities, key=key, actor=actor, reason=reason,
         version=version, formal_end_date=formal_end, force_zero_client_payable=force_zero_client_payable,
+        verified_split_self_pay_ntd=verified_split_self_pay_ntd,
     )
     if not reconciled:
         return False

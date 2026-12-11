@@ -399,6 +399,8 @@ def test_prepare_subsidy_split_allows_uncredited_customer_gross_and_blocks_overp
 
     def run_prepare(customer_paid_ntd: int):
         case_view = SimpleNamespace(
+            case_no="CASE-36K", scheme="split", subsidy_plan=SimpleNamespace(selected_scheme="split"),
+            reconciled_subsidy_evidence=None,
             staff_receivable_ntd=36000,
             subsidy_ntd=12000,
             scheme_conflict=False,

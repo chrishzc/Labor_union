@@ -22,6 +22,7 @@ def synchronize_client_refund_at_completion(
 
     terms = query_case_payment_terms(cursor.connection, case_no)
     full_subsidy = terms.full_subsidy_eligibility is True
+    verified_split: tuple[str, int] | None = None
     if full_subsidy:
         cash = terms.full_subsidy_client_cash
         if cash is None or not cash.can_settle:
@@ -30,11 +31,25 @@ def synchronize_client_refund_at_completion(
         if settlement.after_open_general_refund_ntd == settlement.before_open_general_refund_ntd:
             return
     elif accounting_intervened:
-        return
-    reconcile_refund_at_service_completion(
-        cursor, case_no, key=key, actor=actor, reason=reason,
-        force_zero_client_payable=full_subsidy,
-    )
+        from infrastructure.mysql.accounting_freeze import is_subsidy_plan_accounting_frozen
+        from infrastructure.mysql.split_shortening_coverage_sql import load_current_split_shortening_refund_basis
+
+        if is_subsidy_plan_accounting_frozen(cursor, case_no, lock=True):
+            return
+        verified_split = load_current_split_shortening_refund_basis(cursor, case_no)
+        if verified_split is None:
+            return
+    if verified_split is not None:
+        terms_key, self_pay = verified_split
+        reconcile_refund_at_service_completion(
+            cursor, case_no, key=terms_key, actor=actor, reason=reason,
+            verified_split_self_pay_ntd=self_pay,
+        )
+    else:
+        reconcile_refund_at_service_completion(
+            cursor, case_no, key=key, actor=actor, reason=reason,
+            force_zero_client_payable=full_subsidy,
+        )
 
 
 def synchronize_client_charges(cursor, case_no, *, actor, key, correlation_id, source_family, source_id):

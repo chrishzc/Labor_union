@@ -171,6 +171,7 @@ class ClientFinanceTermsSourceFacts:
     effective_start_date: date | None = None
     pricing: CasePricingTerms | None = None
     full_subsidy_client_cash: FullSubsidyClientCash | None = None
+    confirmed_split_subsidy_ntd: int | None = None
 
     def __post_init__(self) -> None:
         _validate_identity(self.case_no, "case number")
@@ -249,6 +250,8 @@ class ClientFinanceTermsCandidate:
     cancellation_obligation_identity: str | None = None
     cancellation_cash_difference_requires_review: bool = False
     full_subsidy_cash_settlement: FullSubsidyCashSettlement | None = None
+    split_shortening_refund_ntd: int | None = None
+    split_shortening_coverage_target: tuple[str, int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -525,13 +528,45 @@ def build_client_finance_terms_impact(
     order_terms: OrderTerms,
     scheduling: SchedulingGenerationCandidate,
     change_identity: str,
-    *, settle_full_subsidy: bool = False,
+    *, settle_full_subsidy: bool = False, settle_split_shortening: bool = False,
 ) -> ClientFinanceTermsCandidate:
     source_facts = replace(source_facts, payment_terms=_payment_terms_for_order(
         source_facts.payment_terms, order_terms, source_facts.effective_start_date,
     ))
     facts = _materialize_terms_facts(source_facts, order_terms, scheduling)
-    return build_client_finance_terms_candidate(facts, change_identity, settle_full_subsidy=settle_full_subsidy)
+    candidate = build_client_finance_terms_candidate(facts, change_identity, settle_full_subsidy=settle_full_subsidy)
+    if not settle_split_shortening or _full_subsidy(facts) or candidate.blockers:
+        return candidate
+    cash = source_facts.full_subsidy_client_cash
+    subsidy = _earned_confirmed_split_subsidy(source_facts, facts)
+    if cash is None or not cash.can_settle or subsidy is None or subsidy != source_facts.confirmed_split_subsidy_ntd:
+        return candidate
+    total = sum(stage.amount.amount for stage in candidate.stage_plans)
+    before = sum(stage.contracted_amount.amount for stage in facts.existing_obligations)
+    self_pay = total - subsidy
+    if not 0 < self_pay < cash.net_received_ntd or total >= before:
+        return candidate
+    refund = cash.net_received_ntd - cash.net_general_refunded_ntd - self_pay
+    if refund < 0:
+        return candidate
+    by_stage = {existing.payment_stage: existing for existing in facts.existing_obligations}
+    unpaid = tuple(
+        (by_stage[stage.payment_stage].obligation_identity,
+         stage.amount.amount - by_stage[stage.payment_stage].net_settled_amount.amount)
+        for stage in candidate.stage_plans
+        if stage.payment_stage in by_stage and stage.amount.amount > by_stage[stage.payment_stage].net_settled_amount.amount
+    )
+    # Only one exact remaining obligation may be deferred from dunning:
+    # expected subsidy minus the customer cash ultimately returned.
+    if len(unpaid) != 1 or unpaid[0][1] != subsidy - (cash.net_received_ntd - self_pay):
+        return candidate
+    return replace(candidate, split_shortening_refund_ntd=refund,
+                   split_shortening_coverage_target=(*unpaid[0], self_pay),
+                   fingerprint=fingerprint_payload({
+        "terms": candidate.fingerprint.value, "split_earned_subsidy": subsidy,
+        "customer_receipts": cash.net_received_ntd, "already_refunded": cash.net_general_refunded_ntd,
+        "open_refund": cash.open_general_refund_ntd, "split_shortening_refund": refund, "split_coverage_target": unpaid[0],
+    }))
 
 
 def payment_terms_inputs_changed(before: OrderTerms, after: OrderTerms) -> bool:
@@ -670,7 +705,7 @@ def build_client_finance_cancellation_impact(
     candidate = build_client_finance_terms_candidate(facts, change_identity)
     candidate = _settle_cancellation(
         candidate, source_facts, change_identity, net_cash_received, fee, fee_reason, processed_on,
-        prior_balance, confirmed_zero_service,
+        prior_balance, confirmed_zero_service, earned_split_subsidy=_earned_confirmed_split_subsidy(source_facts, facts),
     )
     plan = _cancellation_subsidy_return_plan(
         cancellation_source,
@@ -694,13 +729,24 @@ def build_client_finance_cancellation_impact(
     )
 
 
+def _earned_confirmed_split_subsidy(source: ClientFinanceTermsSourceFacts, facts: ClientFinanceTermsFacts) -> int | None:
+    confirmed = source.confirmed_split_subsidy_ntd
+    if (confirmed is None or confirmed <= 0 or not facts.charge_days
+            or facts.pricing is None or any(day.is_double_pay for day in facts.charge_days)):
+        return None
+    days = len(facts.charge_days)
+    daily_hours = Decimal(str(facts.service_hours_per_day))
+    earned = facts.pricing.subsidy_return(daily_hours * days, service_days=days, daily_hours=daily_hours)
+    return min(confirmed, earned) if earned > 0 else None
+
+
 def _settle_cancellation(candidate, source, change_identity, net_cash_received, fee, fee_reason, processed_on,
-                         prior_balance, confirmed_zero_service):
+                         prior_balance, confirmed_zero_service, *, earned_split_subsidy=None):
     stages = source.existing_obligations
     received = net_cash_received.amount if net_cash_received is not None else sum(
         item.net_settled_amount.amount for item in stages
     )
-    service_due = sum(item.amount.amount for item in candidate.stage_plans)
+    service_due = max(0, sum(item.amount.amount for item in candidate.stage_plans) - (earned_split_subsidy or 0))
     additional_charge, refund_due = _client_cash_balance(service_due, fee.amount, received)
     net_due = additional_charge - refund_due
     summary = ClientCancellationSettlement(
