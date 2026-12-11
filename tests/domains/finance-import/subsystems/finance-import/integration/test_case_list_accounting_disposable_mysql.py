@@ -44,6 +44,7 @@ def database() -> Iterator[Any]:
     ("115980732", "marker"),
     ("115980733", "pricing"),
     ("115980734", "legacy_evidence"),
+    ("115980735", "pricing_invalid"),
 ])
 def test_case_list_keeps_case_when_accounting_needs_review(database, monkeypatch, caplog, number, fault):
     # The normal fixture includes real customer receipts and staff payouts.
@@ -65,8 +66,10 @@ def test_case_list_keeps_case_when_accounting_needs_review(database, monkeypatch
                 "VALUES(%s,'synthetic old marker','synthetic','{}',%s,'{}')",
                 (number, number + "-marker"),
             )
-        elif fault == "pricing":
+        elif fault in {"pricing", "pricing_invalid"}:
             def missing_pricing(*_args, **_kwargs):
+                if fault == "pricing_invalid":
+                    raise ValueError("case_pricing_override_missing")
                 raise LookupError("synthetic_case_list_pricing_error")
 
             monkeypatch.setattr(pricing_configuration_repository, "_historical_pricing_total", missing_pricing)
@@ -83,10 +86,21 @@ def test_case_list_keeps_case_when_accounting_needs_review(database, monkeypatch
             assert not accounting.ongoing_completed
             assert accounting.accounting_pending_reasons
             assert number in caplog.text
-            if fault in {"coverage", "pricing"}:
+            if fault in {"coverage", "pricing", "pricing_invalid"}:
                 assert accounting.case_total_ntd is None
             if fault == "coverage":
                 assert accounting.collection_progress is None
+                assert accounting.accounting_pending_reasons == (
+                    "case_list_client_balance_unavailable", "invalid_coverage_lineage",
+                )
+            elif fault == "marker":
+                assert "case_list_marker_unreadable" in accounting.accounting_pending_reasons
+            elif fault == "pricing":
+                assert "case_list_pricing_unavailable" in accounting.accounting_pending_reasons
+                assert "synthetic_case_list_pricing_error" not in accounting.accounting_pending_reasons
+            elif fault == "pricing_invalid":
+                assert "case_list_pricing_unavailable" in accounting.accounting_pending_reasons
+                assert "case_pricing_override_missing" in accounting.accounting_pending_reasons
         else:
             assert accounting.collection_progress is not None
             assert accounting.case_total_ntd == 72000
@@ -243,14 +257,14 @@ def test_finance_and_order_detail_include_all_related_caregivers(database, sched
 
     # All-cases membership doesn't need timeline facts. Keep all staff/display
     # facts on the real summary and accounting repository queries.
-    page = query_finance_case_list_page(
-        OrderSummaryQueryService(MySqlOrderSummaryQueryRepository(database)).query,
-        lambda _query: OrderOperationalTimelinePage((), {}, None, ""),
-        partial(query_case_list_accounting_batch, database),
-        CaseListFilter("all", None, "all", date(2027, 1, 1)),
-        query_text=case_no, after_case_no=None, page_size=20,
-    )
-    (entry,) = page.items
-    labels = entry.order.staff_display_label
-    assert labels is not None
-    assert labels.split("、") == expected_labels
+    for query_text in (case_no, second_union):
+        page = query_finance_case_list_page(
+            OrderSummaryQueryService(MySqlOrderSummaryQueryRepository(database, search_staff=True)).query,
+            lambda _query: OrderOperationalTimelinePage((), {}, None, ""),
+            partial(query_case_list_accounting_batch, database),
+            CaseListFilter("all", None, "all", date(2027, 1, 1)),
+            query_text=query_text, after_case_no=None, page_size=20,
+        )
+        (entry,) = page.items
+        assert entry.order.case_no == case_no
+        assert entry.order.staff_display_label == "、".join(expected_labels)

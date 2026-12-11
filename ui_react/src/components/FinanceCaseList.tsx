@@ -1,10 +1,9 @@
 /** Ongoing and all cases list; owner queries supply stages and accounting amounts. */
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { useAdminOperationsViews } from '../pages/admin_operations_view_cache';
-import { useOperationsQuery } from '../pages/admin_operations_view_cache';
+import { useAdminOperationsViews, useOperationsQuery } from '../pages/admin_operations_view_cache';
 import './FinanceCaseAccounting.css';
-import { financeAccountingClient, type FinanceCaseListPage, type FinanceCaseListStage } from '../api/finance_import/finance_accounting_client';
-import { accountingReason } from './case_accounting_presentation';
+import { financeAccountingClient, type FinanceCaseListOrderStatus, type FinanceCaseListPage, type FinanceCaseListStage } from '../api/finance_import/finance_accounting_client';
+import { caseListAccountingReview, formatAccountingReasonForUser } from './case_accounting_presentation';
 import { financeMoney } from './FinanceReceiptsWorkspace';
 
 type Row = FinanceCaseListPage['items'][number] & {
@@ -12,6 +11,32 @@ type Row = FinanceCaseListPage['items'][number] & {
 };
 const casePageSize = 20;
 const stageLabels = { deposit: '訂金', first: '第一期', second: '第二期', scheme: '設定補助退款方案' };
+type StatusFilter = FinanceCaseListOrderStatus | 'all';
+const quickStatuses = [
+  ['all', '全部狀態'],
+  ['in_service', '服務中'],
+  ['not_started', '未服務'],
+  ['completed', '服務完成'],
+  ['terminated_without_service', '成立後未服務'],
+] as const satisfies readonly (readonly [StatusFilter, string])[];
+
+function orderStatusTone(status: string) {
+  if (['服務中', '歷史訂單－服務中'].includes(status)) return 'in-service';
+  if (['訂單成立', '待補件', '洽談中'].includes(status)) return 'not-started';
+  if (['訂單完成', '歷史訂單－服務完成', '歷史訂單－帳務完成'].includes(status)) return 'completed';
+  return 'neutral';
+}
+
+function ServiceDate({ actual, planned, edge }: { actual: string | null; planned: string | null; edge: '開始' | '結束' }) {
+  const date = actual ?? planned;
+  return (
+    <span className="finance-ongoing-date">
+      <span className={`finance-date-tag ${actual ? 'actual' : 'planned'}`}>{actual ? '實際' : '預計'}{edge}</span>{' '}
+      {date ? <time dateTime={date}>{date}</time> : <span>待確認</span>}
+    </span>
+  );
+}
+
 const money = (value: number | bigint | null | undefined) => financeMoney(value ?? 0);
 function taipeiDate() {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
@@ -40,6 +65,7 @@ export function FinanceCaseList({
   const [input, setInput] = useState(() => savedSelection.query);
   const [query, setQuery] = useState(() => savedSelection.query);
   const [stage, setStage] = useState<FinanceCaseListStage | 'all'>(() => savedSelection.stage as FinanceCaseListStage | 'all');
+  const [orderStatus, setOrderStatus] = useState<StatusFilter>(() => savedSelection.orderStatus);
   const [timing, setTiming] = useState<'all' | 'action' | 'future'>(() => savedSelection.timing);
   const [request, setRequest] = useState(0);
   const [cursorHistory, setCursorHistory] = useState<Array<string | null>>(() => (
@@ -53,9 +79,10 @@ export function FinanceCaseList({
     views.finance.selection.subTab = subTab;
     views.finance.selection.query = query;
     views.finance.selection.stage = stage;
+    views.finance.selection.orderStatus = orderStatus;
     views.finance.selection.timing = timing;
     views.finance.selection.cursorHistory = [...cursorHistory];
-  }, [views, subTab, query, stage, timing, cursorHistory]);
+  }, [views, subTab, query, stage, orderStatus, timing, cursorHistory]);
 
   if (prevRevisionRef.current !== revision) {
     prevRevisionRef.current = revision;
@@ -63,15 +90,16 @@ export function FinanceCaseList({
   }
 
   const cursor = cursorHistory.at(-1) ?? null;
-  const queryKey = JSON.stringify([query, subTab, stage, timing, cursor]);
+  const queryKey = JSON.stringify([query, subTab, stage, orderStatus, timing, cursor]);
   const read = useCallback((signal: AbortSignal) => financeAccountingClient.queryCaseList({
     sub_tab: subTab,
     ...(stage === 'all' ? {} : { stage }),
+    ...(orderStatus === 'all' ? {} : { order_status: orderStatus }),
     timing,
     page_size: casePageSize,
     ...(query ? { query_text: query } : {}),
     ...(cursor ? { after_case_no: cursor } : {}),
-  }, signal), [query, subTab, stage, timing, cursor]);
+  }, signal), [query, subTab, stage, orderStatus, timing, cursor]);
   const { snapshot, status } = useOperationsQuery({
     cache: views.finance.caseList,
     queryKey,
@@ -108,29 +136,43 @@ export function FinanceCaseList({
   const membershipNeedsAccounting = subTab === 'ongoing' || stage !== 'all' || timing !== 'all';
   const incompleteResults = membershipNeedsAccounting && unknownScope > 0;
 
+  function selectOrderStatus(value: StatusFilter) {
+    setOrderStatus(value);
+    setCursorHistory([null]);
+  }
+
   return (
     <section className="case-accounting finance-ongoing-list" aria-label={subTab === 'ongoing' ? '進行中案件清單' : '所有案件清單'}>
-      <div className="finance-case-subtabs" role="tablist" aria-label="案件帳務分類">
-        <button
-          type="button"
-          role="tab"
-          id="tab-ongoing-cases"
-          aria-selected={subTab === 'ongoing'}
-          className={`finance-case-subtab ${subTab === 'ongoing' ? 'active' : ''}`}
-          onClick={() => { setSubTab('ongoing'); setCursorHistory([null]); }}
-        >
-          進行中案件
-        </button>
-        <button
-          type="button"
-          role="tab"
-          id="tab-all-cases"
-          aria-selected={subTab === 'all'}
-          className={`finance-case-subtab ${subTab === 'all' ? 'active' : ''}`}
-          onClick={() => { setSubTab('all'); setCursorHistory([null]); }}
-        >
-          所有案件
-        </button>
+      <div className="finance-case-navigation">
+        <div className="finance-case-subtabs" role="tablist" aria-label="案件帳務分類">
+          <button
+            type="button"
+            role="tab"
+            id="tab-ongoing-cases"
+            aria-selected={subTab === 'ongoing'}
+            className={`finance-case-subtab ${subTab === 'ongoing' ? 'active' : ''}`}
+            onClick={() => { setSubTab('ongoing'); setCursorHistory([null]); }}
+          >
+            進行中案件
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="tab-all-cases"
+            aria-selected={subTab === 'all'}
+            className={`finance-case-subtab ${subTab === 'all' ? 'active' : ''}`}
+            onClick={() => { setSubTab('all'); setCursorHistory([null]); }}
+          >
+            所有案件
+          </button>
+        </div>
+        <div className="finance-case-status-filters" role="group" aria-label="案件狀態快速篩選">
+          {quickStatuses.map(([value, label]) => (
+            <button key={value} type="button" aria-pressed={orderStatus === value} onClick={() => selectOrderStatus(value)}>
+              {label}
+            </button>
+          ))}
+        </div>
       </div>
 
       <form
@@ -149,9 +191,18 @@ export function FinanceCaseList({
             data-ongoing-focus
             value={input}
             onChange={event => setInput(event.target.value)}
-            placeholder="案件編號、客戶或月嫂"
+            placeholder="案件編號、客戶、月嫂姓名或工會編號"
             maxLength={50}
           />
+        </label>
+        <label>
+          案件狀態
+          <select value={orderStatus} onChange={event => selectOrderStatus(event.target.value as StatusFilter)}>
+            {quickStatuses.map(([value, label]) => (
+              <option key={value} value={value}>{value === 'all' ? '全部案件狀態' : label}</option>
+            ))}
+            <option value="cancelled">訂單取消</option>
+          </select>
         </label>
         <label>
           目前階段
@@ -202,13 +253,14 @@ export function FinanceCaseList({
           aria-busy={loading}
           tabIndex={0}
           role="region"
-          aria-label={subTab === 'ongoing' ? '進行中案件六欄，可左右捲動' : '所有案件六欄，可左右捲動'}
+          aria-label={subTab === 'ongoing' ? '進行中案件七欄，可左右捲動' : '所有案件七欄，可左右捲動'}
         >
           <table className="finance-table finance-ongoing-table">
             <thead>
               <tr>
                 <th>案件／客戶</th>
-                <th>實際開始／結束日</th>
+                <th>案件狀態</th>
+                <th>服務開始／結束日</th>
                 <th>相關月嫂</th>
                 <th className="finance-num">案件總額</th>
                 <th>應操作／目前狀態</th>
@@ -232,7 +284,6 @@ export function FinanceCaseList({
                   : a?.estimate_stage === 'detailed' ? '細估階段' : null;
                 const mainStatusLabel = a?.historical_marked ? '歷史人工核銷（無佐證結案）'
                   : isCompleted ? '已結清'
-                  : canWriteOff ? '可以銷帳'
                   : current === 'scheme' ? '待設定補助方案'
                   : pendingReasons.length > 0 ? '資料待核對'
                   : estimateLabel ?? '資料待核對';
@@ -240,14 +291,10 @@ export function FinanceCaseList({
                   : isCompleted ? null
                   : current === 'scheme' ? (a?.full_subsidy ? '僅限方案 1／3' : '待設定方案')
                   : current ? stageLabels[current] : null;
-                const badgeTone = canWriteOff ? (state === '未到期' ? 'future' : 'overdue') : 'completed';
-                const reasonTexts = pendingReasons.map(accountingReason);
-                const schemeReasonText = schemeReason ? accountingReason(schemeReason) : null;
-                const clientLineLabel = row.client_line_name
-                  ? `LINE：${row.client_line_name}`
-                  : row.client_line_bound
-                  ? 'LINE：已綁定（名稱未取得）'
-                  : 'LINE：未綁定';
+                const badgeTone = canWriteOff ? (state === '逾期' ? 'overdue' : state === '今日到期' ? 'today' : 'future') : 'completed';
+                const reasonTexts = pendingReasons.map(reason => formatAccountingReasonForUser(reason));
+                const schemeReasonText = schemeReason ? formatAccountingReasonForUser(schemeReason) : null;
+                const review = needsReview ? caseListAccountingReview(pendingReasons) : null;
                 const staleId = row.freshness === 'stale' ? `${staleDescriptionId}-${order.case_no}` : undefined;
                 return (
                   <tr
@@ -259,16 +306,22 @@ export function FinanceCaseList({
                     } : undefined}
                   >
                     <td>
-                      <button className="finance-btn-link" aria-describedby={staleId} onClick={() => onCase(order.case_no)}>
+                      <button type="button" className="finance-btn-link finance-ongoing-case-no" aria-describedby={staleId} onClick={() => onCase(order.case_no)}>
                         {order.case_no}
                       </button>
-                      <small>{order.client_name}</small>
-                      <small>{clientLineLabel}</small>
+                      <span className="finance-ongoing-customer">{order.client_name}</span>
                       {staleId && <small id={staleId}>更新中，顯示上次資料</small>}
                     </td>
                     <td>
-                      <span>實際開始 {order.actual_start_date ?? '待確認'}</span>
-                      <small>實際結束 {order.actual_end_date ?? '待確認'}</small>
+                      <span className={`finance-order-status ${orderStatusTone(order.order_status)}`}>
+                        {order.order_status === '訂單成立' ? '訂單成立（未服務）' : order.order_status}
+                      </span>
+                    </td>
+                    <td>
+                      <div className="finance-ongoing-dates">
+                        <ServiceDate edge="開始" actual={order.actual_start_date} planned={order.start_date ?? order.historical_source_start_date ?? null} />
+                        <ServiceDate edge="結束" actual={order.actual_end_date} planned={order.end_date ?? order.historical_source_end_date ?? null} />
+                      </div>
                     </td>
                     <td>{order.staff_display_label ?? order.staff_name ?? order.scheduled_staff_display_label ?? order.recommended_staff_display_label ?? '待確認'}</td>
                     <td className="finance-num">{caseTotal == null ? '—' : money(caseTotal)}</td>
@@ -278,11 +331,16 @@ export function FinanceCaseList({
                           <button type="button" className="finance-btn-link" onClick={() => onCase(order.case_no)}>
                             <strong>帳務待查核（點擊開啟）</strong>
                           </button>
-                        ) : <strong>{mainStatusLabel}</strong>}
+                        ) : !canWriteOff && <strong>{mainStatusLabel}</strong>}
                         {!needsReview && badgeLabel && <span className={`finance-ongoing-status ${badgeTone}`}>
                           {badgeLabel}
                         </span>}
-                        {needsReview ? null : isCompleted ? (
+                        {review ? (
+                          <div className="finance-ongoing-review">
+                            <strong>錯誤來源：{review.source}</strong>
+                            {review.details.map(detail => <span key={detail}>{detail}</span>)}
+                          </div>
+                        ) : isCompleted ? (
                           <small>客戶款已齊 · 方案已設定</small>
                         ) : current === 'scheme' ? (
                           (schemeReasonText || reasonTexts[0]) && <small>{schemeReasonText || reasonTexts[0]}</small>
