@@ -634,6 +634,7 @@ jobs:
           tests/domains/scheduling/subsystems/scheduling/modules/attendance-schedule-precision/test_actual_start_eligibility.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/unit/test_segmented_availability_coverage.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/unit/test_formal_plan_willing_candidate.py
+          tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/unit/test_candidate_information_current_period.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-schedule-confirmation/unit/test_actual_start_occupancy.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-schedule-confirmation/unit/test_assignment_plan_conflict_apply.py
       - name: Verify holiday pricing and historical exclusions

@@ -12,7 +12,7 @@ import { CORE_STAGE_CODES, SUBSTATUS_BY_STAGE_STATUS } from '../../../../../../.
 import { staffWebProfileClient } from '../../../../../../../api/staff/staff_web_profile_client';
 
 const mocks = vi.hoisted(() => ({
-  query: vi.fn(), createSingleCaregiverPlan: vi.fn(), queryMatchingPlanReceipt: vi.fn(), queryContactState: vi.fn(),
+  query: vi.fn(), searchInquiryCandidates: vi.fn(), createSingleCaregiverPlan: vi.fn(), queryMatchingPlanReceipt: vi.fn(), queryContactState: vi.fn(),
   recordCustomerDecision: vi.fn(), queryPlan: vi.fn(), getDetail: vi.fn(), getAssignmentPlan: vi.fn(),
   sendCustomerConfirmation: vi.fn(), previewCustomerConfirmation: vi.fn(), recordFormalPlanWillingness: vi.fn(),
   registryQuery: vi.fn(), registryPreview: vi.fn(), registryApply: vi.fn(),
@@ -34,7 +34,7 @@ vi.mock('../../../../../../../api/scheduling/candidate_contact_pool_client', () 
 vi.mock('../../../../../../../api/scheduling/matching_candidate_workflow_client', async importOriginal => ({
   ...await importOriginal<typeof import('../../../../../../../api/scheduling/matching_candidate_workflow_client')>(), matchingCandidateWorkflowClient: {
   createSingleCaregiverPlan: mocks.createSingleCaregiverPlan, queryMatchingPlanReceipt: mocks.queryMatchingPlanReceipt,
-  searchInquiryCandidates: vi.fn(async (caseNo: string) => ({ case_no: caseNo, conflicts: [], candidate_options: [] })),
+  searchInquiryCandidates: mocks.searchInquiryCandidates,
 } }));
 vi.mock('../../../../../../../api/scheduling/matching_plan_communication_client', () => ({ matchingPlanCommunicationClient: {
   queryContactState: mocks.queryContactState, recordCustomerDecision: mocks.recordCustomerDecision,
@@ -48,6 +48,9 @@ vi.mock('../../../../../../../api/client_registry/client_registry_client', () =>
 } }));
 
 const CASE = '115000285';
+const inquiryPeriod = (caseNo: string, start = '2026-09-01', end = '2026-09-05') => ({
+  case_no: caseNo, planned_start_date: start, planned_end_date: end, conflicts: [], candidate_options: [],
+});
 const profilePreview = (staffId: number, staffName: string) => ({
   staff_id: staffId, staff_name: staffName, admin_preview_url: `/api/v1/admin/staff-web-profile/${staffId}/preview`,
 });
@@ -171,6 +174,7 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
       };
     });
     mocks.query.mockResolvedValue(pool());
+    mocks.searchInquiryCandidates.mockImplementation(async (caseNo: string) => inquiryPeriod(caseNo));
     mocks.getDetail.mockResolvedValue({ case_no: CASE, order_status: '訂單成立' });
     mocks.getAssignmentPlan.mockResolvedValue({ service_started: false, assignments: [] });
     mocks.queryPlan.mockImplementation(async () => {
@@ -221,6 +225,7 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
     const openCandidates = vi.fn();
     render(<OrderFormalRecommendationPanel caseNo={CASE} onOpenCandidates={openCandidates} />);
     await loadCandidates();
+    mocks.searchInquiryCandidates.mockResolvedValue(inquiryPeriod(CASE, '2026-09-03', '2026-09-07'));
     fireEvent.click(screen.getByRole('button', { name: '以 月嫂甲 建立正式媒合方案' }));
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('2026-09-01 ～ 2026-09-05');
@@ -231,6 +236,37 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
     expect(openCandidates).toHaveBeenCalledOnce();
   });
 
+  it('舊期間仍在最新期間範圍內也不可推薦，更新並重新同意後才送出新期間', async () => {
+    const planned = inquiryPeriod(CASE, '2026-09-01', '2026-09-07');
+    mocks.searchInquiryCandidates.mockResolvedValue(planned);
+    render(<OrderFormalRecommendationPanel caseNo={CASE} />);
+    await loadCandidates();
+    const create = () => screen.getByRole('button', { name: '以 月嫂甲 建立正式媒合方案' });
+    expect(screen.getByText(/原期間（與案件最新期間不符/)).toBeVisible();
+    expect(create()).toBeDisabled();
+    fireEvent.click(create());
+    expect(mocks.createSingleCaregiverPlan).not.toHaveBeenCalled();
+
+    const withWillingness = (willingness: string) => {
+      const original = pool();
+      return { ...original, candidates: [{ ...original.candidates[0],
+        service_start_date: planned.planned_start_date, service_end_date: planned.planned_end_date, willingness }] };
+    };
+    mocks.query.mockResolvedValue(withWillingness('pending'));
+    fireEvent.click(screen.getByRole('button', { name: '更新人選' }));
+    await screen.findByText(/目前沒有已願意承接/);
+    expect(screen.queryByRole('button', { name: '以 月嫂甲 建立正式媒合方案' })).not.toBeInTheDocument();
+
+    mocks.query.mockResolvedValue(withWillingness('willing'));
+    fireEvent.click(screen.getByRole('button', { name: '更新人選' }));
+    await loadCandidates();
+    expect(create()).toBeEnabled();
+    fireEvent.click(create());
+    await waitFor(() => expect(mocks.createSingleCaregiverPlan).toHaveBeenCalledWith(expect.objectContaining({
+      segments: [{ staff_id: 8892, start_date: '2026-09-01', end_date: '2026-09-07' }],
+    })));
+  });
+
   it.each([
     ['2026-09-01', '2026-09-05'],
     ['2026-09-03', '2026-09-07'],
@@ -239,6 +275,7 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
     mocks.query.mockResolvedValue({ ...original, candidates: original.candidates.map(candidate => ({
       ...candidate, service_start_date: start, service_end_date: end,
     })) });
+    mocks.searchInquiryCandidates.mockResolvedValue(inquiryPeriod(CASE, start, end));
     mocks.getDetail.mockResolvedValue({
       case_no: CASE, order_status: '訂單成立',
       start_date: '2026-09-01', end_date: '2026-09-05',
@@ -408,6 +445,7 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
       service_end_date: '2026-12-20',
     };
     mocks.query.mockResolvedValue({ pool_id: 9, case_no: CASE, candidates: [candidate] });
+    mocks.searchInquiryCandidates.mockResolvedValue(inquiryPeriod(CASE, '2026-12-01', '2026-12-20'));
 
     render(<OrderFormalRecommendationPanel caseNo={CASE} />);
     await openCandidatePicker();
