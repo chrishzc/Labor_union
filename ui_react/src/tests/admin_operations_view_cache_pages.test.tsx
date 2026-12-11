@@ -75,7 +75,7 @@ describe('AdminOperationsViewProvider cache & SWR behavior', () => {
       return { success: true, message: 'OK', data: {
         scanned_open_cases: 3, updated_cases: 1, skipped_root_settled_cases: 1,
         updated_order_due_dates: 1, updated_staff_obligations: 1, updated_installments: 0,
-        updated_refunds: 0, failed_cases: 0,
+        updated_refunds: 0, failed_cases: 0, rebalanced_installments: 0, synced_projections: 0, blocked_settlement_cases: [],
       } };
     });
     let release: () => void = () => undefined;

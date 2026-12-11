@@ -8,30 +8,35 @@ from __future__ import annotations
 from dataclasses import asdict
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
-from api.dependencies.admin_auth import require_admin
 from api.dependencies.accounts_payable_export import (
     AccountsPayableExportApplication,
-    get_accounts_payable_export_application,
     CashRequirementsApplication,
+    get_accounts_payable_export_application,
     get_cash_requirements_application,
 )
-from api.error_contracts import internal_query_error, query_correlation_id, typed_http_error
-from api.schemas.base import BaseResponse
-from api.dependencies.client_subsidy_return_query import get_subsidy_return_query_repository
-from api.schemas.client_subsidy_return_query import ClientSubsidyReturnPageView
-from subsystems.client_finance.subsidy_return_query import query_subsidy_returns, SubsidyReturnQueryRepository
+from api.dependencies.admin_auth import require_admin
+from api.dependencies.client_subsidy_return_query import (
+    get_subsidy_return_query_repository,
+)
+from api.error_contracts import (
+    internal_query_error,
+    query_correlation_id,
+    typed_http_error,
+)
 from api.schemas.accounts_payable_export import (
     AccountsPayableArchiveView,
+    AccountsPayablePreflightView,
     AccountsPayablePreviewView,
     CaseStaffPayableAuditView,
-    HistoricalStaffPayableAuditItemView,
     CashRequirementsPageView,
+    HistoricalStaffPayableAuditItemView,
 )
+from api.schemas.base import BaseResponse
+from api.schemas.client_subsidy_return_query import ClientSubsidyReturnPageView
 from api.schemas.government_subsidy_report import (
     GovernmentSubsidyReportPartitionView,
     GovernmentSubsidyReportPreviewView,
@@ -40,8 +45,11 @@ from api.schemas.government_subsidy_report import (
 from infrastructure.mysql.mysql_adapter import get_connection
 from shared_kernel.clock import TAIPEI_TIME_ZONE
 from subsystems.access.authentication_session import AdminPrincipal
+from subsystems.client_finance.subsidy_return_query import (
+    SubsidyReturnQueryRepository,
+    query_subsidy_returns,
+)
 from subsystems.government_subsidy import reconciliation_register_query
-
 
 router = APIRouter(prefix="/api/v1/finance-reports", tags=["Finance Reports"])
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -128,8 +136,8 @@ def preview_accounts_payable(
     del view, principal
     try:
         target_payment_date = _target_payment_date(target_month)
-        rows = application.query(target_payment_date)
-        preview = _accounts_payable_preview(target_payment_date, rows)
+        rows, preflight = application.preview(target_payment_date)
+        preview = _accounts_payable_preview(target_payment_date, rows, preflight)
         return BaseResponse(
             data=preview,
             message="Accounts payable export preview",
@@ -339,12 +347,13 @@ def _target_payment_date(target_month: str) -> date:
     return date.fromisoformat(f"{target_month}-15")
 
 
-def _accounts_payable_preview(target_payment_date, rows):
+def _accounts_payable_preview(target_payment_date, rows, preflight):
     return AccountsPayablePreviewView(
         target_payment_date=target_payment_date,
         row_count=len(rows),
         total_amount_ntd=sum(row.amount.amount for row in rows),
         rows=[_accounts_payable_row(row) for row in rows],
+        preflight=AccountsPayablePreflightView.model_validate(asdict(preflight)),
     )
 
 

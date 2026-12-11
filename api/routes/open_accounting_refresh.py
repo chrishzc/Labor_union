@@ -2,22 +2,30 @@
 
 from collections.abc import Iterator
 from dataclasses import asdict
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel, NonNegativeInt
+from pydantic import BaseModel, ConfigDict, NonNegativeInt
 from pymysql import MySQLError
 
 from api.dependencies.admin_auth import AdminPrincipal, require_system_admin
 from api.error_contracts import internal_query_error, query_correlation_id
 from api.schemas.base import BaseResponse
 from infrastructure.mysql.mysql_adapter import get_connection
-from infrastructure.mysql.open_accounting_refresh_repository import MySqlOpenAccountingRefreshRepository
-from subsystems.finance_import.open_accounting_refresh import OpenAccountingRefreshPort, refresh_open_accounting
+from infrastructure.mysql.open_accounting_refresh_repository import (
+    MySqlOpenAccountingRefreshRepository,
+)
+from subsystems.finance_import.open_accounting_refresh import (
+    OpenAccountingRefreshPort,
+    refresh_open_accounting,
+)
 
 router = APIRouter(prefix="/api/v1/finance", tags=["Finance Accounting"])
 
 
 class OpenAccountingRefreshView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     scanned_open_cases: NonNegativeInt
     updated_cases: NonNegativeInt
     skipped_root_settled_cases: NonNegativeInt
@@ -26,6 +34,9 @@ class OpenAccountingRefreshView(BaseModel):
     updated_installments: NonNegativeInt
     updated_refunds: NonNegativeInt
     failed_cases: NonNegativeInt
+    rebalanced_installments: NonNegativeInt
+    synced_projections: NonNegativeInt
+    blocked_settlement_cases: tuple[str, ...]
 
 
 def get_open_accounting_refresh_repository() -> Iterator[OpenAccountingRefreshPort]:
@@ -40,8 +51,8 @@ def get_open_accounting_refresh_repository() -> Iterator[OpenAccountingRefreshPo
 def refresh_open(
     request: Request,
     response: Response,
-    principal: AdminPrincipal = Depends(require_system_admin),
-    repository: OpenAccountingRefreshPort = Depends(get_open_accounting_refresh_repository),
+    principal: Annotated[AdminPrincipal, Depends(require_system_admin)],
+    repository: Annotated[OpenAccountingRefreshPort, Depends(get_open_accounting_refresh_repository)],
 ) -> BaseResponse[OpenAccountingRefreshView]:
     response.headers["Cache-Control"] = "no-store"
     actor = f"admin_user_id:{principal.id}" if principal.id is not None else principal.username

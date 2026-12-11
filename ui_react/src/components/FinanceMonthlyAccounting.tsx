@@ -4,6 +4,7 @@ import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { useAdminOperationsViews, useOperationsQuery } from '../pages/admin_operations_view_cache';
 import { monthlyAccountingClient, type AccountingRange, type MonthlyAccountingReport } from '../api/finance_import/monthly_accounting_client';
 import { financeMoney } from './FinanceReceiptsWorkspace';
+import { AccountsPayableExportPreflight } from './AccountsPayableExportPreflight';
 import { accountsPayableExportClient } from '../api/accounts_payable/accounts_payable_export_client';
 import type { HistoricalPayableAuditItem } from '../api/accounts_payable/accounts_payable_query_schemas';
 import { HistoricalPayableLookup } from './HistoricalPayableReview';
@@ -333,6 +334,8 @@ export function FinanceMonthlyAccounting({ onCase, onPayableReview, initialRange
                   ))}
                 </div>
               )}
+              <AccountsPayableExportPreflight month={payablesTargetMonth} revision={revision}
+                onOpenCase={caseNo => { setShowPayablesModal(false); onCase(caseNo); }} onChanged={reload} />
             </div>
             <div className="finance-modal-actions">
               <button

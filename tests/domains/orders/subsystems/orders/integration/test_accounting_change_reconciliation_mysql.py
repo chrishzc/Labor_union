@@ -2006,3 +2006,45 @@ def test_refresh_open_http_repairs_dates_but_never_writes_root_closed_paid_or_in
         assert refresh()["scanned_open_cases"] == 0
         assert dates() == closed_before
     assert cash_snapshot(connection) == cash
+
+
+def test_refresh_rebalances_existing_unpaid_funding_without_rewriting_obligation(connection):
+    from infrastructure.mysql.open_accounting_refresh_repository import MySqlOpenAccountingRefreshRepository
+
+    change_fee(connection, 1500, "initialize-unpaid-rebalance")
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT obligation_identity,amount_due_ntd FROM staff_obligations "
+            "WHERE case_no=%s AND obligation_kind='service_pay' AND status='open'", (_CASE_NO,),
+        )
+        root = cursor.fetchone()
+        key, original = root["obligation_identity"], root["amount_due_ntd"]
+        cursor.execute(
+            "INSERT INTO staff_obligation_installments (obligation_identity,funding_kind,amount_ntd,due_date) "
+            "VALUES (%s,'client',%s,'2026-11-15'),(%s,'subsidy',1000,'2026-12-15') "
+            "ON DUPLICATE KEY UPDATE amount_ntd=VALUES(amount_ntd),due_date=VALUES(due_date)",
+            (key, original - 1000, key),
+        )
+        cursor.execute(
+            "INSERT INTO payroll_amount_controls (obligation_identity,case_no,amount_mode,computed_ntd,effective_ntd) "
+            "VALUES(%s,%s,'manual',%s,%s) ON DUPLICATE KEY UPDATE effective_ntd=VALUES(effective_ntd)",
+            (key, _CASE_NO, original, original + 500),
+        )
+    connection.commit()
+    repository = MySqlOpenAccountingRefreshRepository(connection)
+    result = repository.refresh_case(_CASE_NO, actor="test-refresh")
+    assert result.rebalanced_installments == 1
+    assert not repository.refresh_case(_CASE_NO, actor="test-refresh").changed
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT amount_due_ntd FROM staff_obligations WHERE obligation_identity=%s", (key,),
+        )
+        assert cursor.fetchone()["amount_due_ntd"] == original
+        cursor.execute(
+            "SELECT funding_kind,amount_ntd FROM staff_obligation_installments "
+            "WHERE obligation_identity=%s ORDER BY funding_kind", (key,),
+        )
+        assert [(row["funding_kind"], row["amount_ntd"]) for row in cursor.fetchall()] == [
+            ("client", original - 500), ("subsidy", 1000),
+        ]

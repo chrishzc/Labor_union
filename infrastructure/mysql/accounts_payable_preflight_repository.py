@@ -1,0 +1,185 @@
+"""Read the selected month's repair and scheme candidates in the export snapshot."""
+
+import logging
+from datetime import date
+from typing import Any
+
+from infrastructure.mysql.accounting_due_date import (
+    _formal_staff_date,
+    _needs_due_date,
+    effective_end_date_sql,
+    staff_payout_evidence_sql,
+)
+from infrastructure.mysql.staff_payable_correction_sql import (
+    effective_staff_obligation_amount,
+    selectable_staff_obligation,
+    staff_obligation_funding_not_held,
+)
+from subsystems.staff_payables.accounts_payable_preflight import (
+    AccountsPayablePreflight,
+    BlockedSettlementCase,
+    UnselectedSubsidyCase,
+)
+
+_logger = logging.getLogger(__name__)
+
+
+def load_export_preflight(connection: Any, target: date) -> AccountsPayablePreflight:
+    from domains.payroll.installment_reconciliation import (
+        NeedsOverpaymentOrReview,
+        reconcile_obligation_installments_and_balance,
+    )
+    from domains.payroll.installments import PayrollInstallment
+    from domains.payroll.tiered_rates import funding_due_date
+    from infrastructure.mysql.accounting_workspace_repository import (
+        build_accounting_workspace,
+    )
+    from infrastructure.mysql.full_subsidy_client_cash import (
+        load_full_subsidy_client_cash,
+    )
+    from infrastructure.mysql.staff_payout_repository import _funding_settlements
+
+    started = target.replace(day=1)
+    query = f"""
+        WITH candidates AS (
+            SELECT o.case_no,o.status AS order_status,o.staff_payment_due_date,o.service_days,
+                   o.service_hours_per_day,o.floor_fee,o.pricing_policy_id,o.pricing_override_event_id,
+                   (SELECT SUM(COALESCE(d.service_hours_override,o.service_hours_per_day)) FROM staff_schedule d
+                    WHERE d.case_no=o.case_no AND d.effective_marker=1 AND d.is_work_day=1) AS work_hours,
+                   {effective_end_date_sql()} AS end_date,
+                   c.identity_status,
+                   (SELECT pl.scheme FROM finance_case_subsidy_plan_events pl
+                    WHERE pl.case_no=o.case_no ORDER BY pl.version DESC LIMIT 1) AS scheme
+            FROM orders o LEFT JOIN clients c ON c.id=o.client_id
+            WHERE NOT EXISTS (SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no=o.case_no)
+        )
+        SELECT c.*,c.identity_status AS client_identity_status,
+               p.obligation_identity,p.due_date AS obligation_due,
+               {effective_staff_obligation_amount('p')} AS effective_total,
+               {staff_payout_evidence_sql('p')} AS has_payment,
+               {staff_obligation_funding_not_held('p')} AS funding_not_held,
+               pr.status AS projection_status,pr.net_paid_ntd,pr.obligation_amount_ntd,pr.balance_ntd,
+               (ctrl.settlement_base_ntd IS NOT NULL OR EXISTS(
+                   SELECT 1 FROM historical_staff_payout_projections hist
+                   WHERE hist.obligation_identity=p.obligation_identity
+               )) AS frozen_obligation
+        FROM candidates c JOIN staff_obligations p ON p.case_no=c.case_no
+        LEFT JOIN staff_payable_projections pr ON pr.obligation_identity=p.obligation_identity
+        LEFT JOIN payroll_amount_controls ctrl ON ctrl.obligation_identity=p.obligation_identity
+        WHERE c.order_status IN ('待補件','洽談中','訂單成立','服務中','歷史訂單－服務中','訂單完成','歷史訂單－服務完成')
+          AND p.status='open' AND p.direction='payable_to_staff' AND {selectable_staff_obligation('p')}
+          AND (p.due_date=%s OR EXISTS (SELECT 1 FROM staff_obligation_installments dated
+                 WHERE dated.obligation_identity=p.obligation_identity AND dated.amount_ntd>0 AND dated.due_date=%s)
+               OR (p.due_date IS NULL AND (c.staff_payment_due_date=%s OR
+                    PERIOD_DIFF(EXTRACT(YEAR_MONTH FROM %s), EXTRACT(YEAR_MONTH FROM c.end_date)) IN (1,2))))
+        ORDER BY c.case_no,p.obligation_identity
+    """
+    refresh_by_case: dict[str, list[str]] = {}
+    root_dates: dict[str, date] = {}
+    blocked: dict[str, str] = {}
+    unselected: dict[str, str] = {}
+    with connection.cursor() as cursor:
+        cursor.execute(query, (target, target, target, started))
+        for row in cursor.fetchall():
+            case_no = row["case_no"]
+
+            key = row["obligation_identity"]
+            cursor.execute(
+                "SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments "
+                "WHERE obligation_identity=%s ORDER BY funding_kind", (key,),
+            )
+            portions = tuple(PayrollInstallment(p["funding_kind"], int(p["amount_ntd"]), p["due_date"])
+                             for p in cursor.fetchall())
+            end = row["end_date"]
+            root_due = row["staff_payment_due_date"]
+            if end is not None and case_no not in root_dates:
+                root_dates[case_no] = _formal_staff_date(cursor, row, end)
+            inferred = root_due or root_dates.get(case_no)
+            in_export_month = row["obligation_due"] == target or any(
+                portion.amount and portion.due_date == target for portion in portions
+            ) or (row["obligation_due"] is None and inferred == target)
+            if not in_export_month:
+                continue
+            if row["scheme"] is None and row["order_status"] in {"訂單完成", "歷史訂單－服務完成"}:
+                unselected[case_no] = row["identity_status"] or ""
+            if not row["funding_not_held"]:
+                blocked[case_no] = "有分期付款來源待確認，請先核對案件帳務。"
+                continue
+            if row["frozen_obligation"] or row["projection_status"] == "completed":
+                continue
+            net = int(row["net_paid_ntd"] or 0)
+            if row["projection_status"] in {"anomaly", "recovery_required"}:
+                blocked[case_no] = "已有待查核的超付或追償，請先處理原帳務。"
+                continue
+            if row["has_payment"] and not net:
+                continue
+            paid, uncertain = _funding_settlements(cursor, key) if net else ({}, False)
+            total = int(row["effective_total"])
+            decision = reconcile_obligation_installments_and_balance(
+                total, portions, net_paid=net, settled_by_kind=paid, unconfirmed_payout=uncertain,
+                funding_held=not row["funding_not_held"],
+            )
+            if isinstance(decision, NeedsOverpaymentOrReview):
+                blocked[case_no] = "分期或付款證據尚待核對，請先確認差額或超付追償。"
+                continue
+            target_root = root_dates.get(case_no)
+            root_changes = not row["has_payment"] and target_root is not None and _needs_due_date(
+                row["obligation_due"], target_root, only_missing=False,
+            )
+            portion_changes = end is not None and any(
+                portion.amount > paid.get(portion.funding_kind, 0) and _needs_due_date(
+                    portion.due_date, funding_due_date(end, directly_subsidized=portion.funding_kind == "subsidy"),
+                    only_missing=False,
+                ) for portion in portions
+            )
+            if root_changes or portion_changes:
+                refresh_by_case.setdefault(case_no, []).append("date")
+            elif (portions and sum(p.amount for p in portions) != total) or (
+                row["projection_status"] is not None and row["obligation_amount_ntd"] != total
+            ):
+                refresh_by_case.setdefault(case_no, []).append("amount")
+            elif row["scheme"] == "split" and not portions and not row["has_payment"]:
+                refresh_by_case.setdefault(case_no, []).append("scheme")
+
+        names: dict[str, list[str]] = {}
+        cash = load_full_subsidy_client_cash(cursor, tuple(unselected))
+        if unselected:
+            marks = ",".join("%s" for _ in unselected)
+            cursor.execute(
+                "SELECT DISTINCT a.case_no,s.id,s.union_no,s.name FROM case_staff_assignments a "
+                "JOIN staff s ON s.id=a.staff_id WHERE a.status IN ('planned','active','completed') "
+                f"AND a.case_no IN ({marks}) ORDER BY a.case_no,s.id", tuple(unselected),
+            )
+            for row in cursor.fetchall():
+                label = " ".join(str(value) for value in (row["union_no"], row["name"]) if value)
+                names.setdefault(row["case_no"], []).append(label)
+    cases = []
+    if unselected:
+        workspace = build_accounting_workspace(connection, include_staff_availability=False)
+        for case_no, identity in unselected.items():
+            try:
+                case = workspace.query(case_no)
+                if case.subsidy_plan is not None and case.subsidy_plan.selected_scheme is not None:
+                    continue
+                if case.subsidy_ntd is None:
+                    raise ValueError("accounts_payable_subsidy_facts_incomplete")
+                if case.subsidy_ntd <= 0:
+                    continue
+                total = case.scheme_case_total_ntd
+                if total is None or case.subsidy_ntd > total or case_no not in cash:
+                    raise ValueError("accounts_payable_subsidy_facts_incomplete")
+                paid = max(0, cash[case_no].net_received_ntd - cash[case_no].net_general_refunded_ntd)
+                cases.append(UnselectedSubsidyCase(
+                    case_no, case.client_name or "", identity, case.full_subsidy_eligibility is True,
+                    total, paid, max(0, total - paid), case.subsidy_ntd,
+                    tuple(names.get(case_no, ())), case.subsidy_plan.version if case.subsidy_plan else 0,
+                ))
+            except (ValueError, LookupError) as error:
+                _logger.warning("Accounts payable preflight case unavailable: case_no=%s reason=%s", case_no, error)
+                blocked.setdefault(case_no, "正式計價或收款資料不完整，請先核對案件帳務。")
+    categories = [kind for case_no, kinds in refresh_by_case.items() if case_no not in blocked for kind in kinds]
+    refresh = {kind: categories.count(kind) for kind in ("date", "amount", "scheme")}
+    return AccountsPayablePreflight(
+        sum(refresh.values()), f"待補日期 {refresh['date']} 筆、待重算金額 {refresh['amount']} 筆、待確認分期 {refresh['scheme']} 筆。",
+        tuple(BlockedSettlementCase(key, reason) for key, reason in sorted(blocked.items())), tuple(cases),
+    )

@@ -16,6 +16,14 @@ class CaseRefreshResult:
     staff_obligations: int = 0
     installments: int = 0
     refunds: int = 0
+    rebalanced_installments: int = 0
+    synced_projections: int = 0
+    settlement_blocked: bool = False
+
+    @property
+    def changed(self) -> bool:
+        return any((self.orders, self.staff_obligations, self.installments, self.refunds,
+                    self.rebalanced_installments, self.synced_projections))
 
 
 class CaseRefreshFailed(Exception):
@@ -37,6 +45,9 @@ class OpenAccountingRefreshResult:
     updated_installments: int
     updated_refunds: int
     failed_cases: int
+    rebalanced_installments: int = 0
+    synced_projections: int = 0
+    blocked_settlement_cases: tuple[str, ...] = ()
 
 
 def refresh_open_accounting(
@@ -45,6 +56,8 @@ def refresh_open_accounting(
     if batch_size < 1:
         raise ValueError("accounting_refresh_invalid_batch_size")
     scanned = updated = skipped = orders = obligations = installments = refunds = failed = 0
+    rebalanced = projections = 0
+    blocked: list[str] = []
     after = ""
     while candidates := repository.candidates(after, batch_size):
         for case_no in candidates:
@@ -56,10 +69,18 @@ def refresh_open_accounting(
                 _logger.warning("Open accounting date refresh failed: case_no=%s", case_no, exc_info=True)
                 continue
             skipped += int(result.root_settled)
-            updated += int(any((result.orders, result.staff_obligations, result.installments, result.refunds)))
+            if result.settlement_blocked:
+                blocked.append(case_no)
+                continue
+            updated += int(result.changed)
+            rebalanced += result.rebalanced_installments
+            projections += result.synced_projections
             orders += result.orders
             obligations += result.staff_obligations
             installments += result.installments
             refunds += result.refunds
         after = candidates[-1]
-    return OpenAccountingRefreshResult(scanned, updated, skipped, orders, obligations, installments, refunds, failed)
+    return OpenAccountingRefreshResult(
+        scanned, updated, skipped, orders, obligations, installments, refunds, failed,
+        rebalanced, projections, tuple(blocked),
+    )

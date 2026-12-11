@@ -136,10 +136,10 @@ describe('existing payable composition', () => {
     fireEvent.change(screen.getByLabelText('付款狀態'), { target: { value: 'partially_paid' } });
     expect(screen.queryByText('月嫂甲')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '下載應付帳款 Excel' })).toBeEnabled();
-    expect(forecast).toHaveBeenCalledTimes(1); expect(confirmed).not.toHaveBeenCalled(); expect(download).not.toHaveBeenCalled();
+    expect(forecast).toHaveBeenCalledTimes(1); expect(confirmed).toHaveBeenCalledExactlyOnceWith('2026-11', expect.objectContaining({ signal: expect.any(AbortSignal) })); expect(download).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: '重新整理' }));
     await waitFor(() => expect(forecast).toHaveBeenCalledTimes(2));
-    expect(confirmed).not.toHaveBeenCalled(); expect(download).not.toHaveBeenCalled();
+    expect(confirmed).toHaveBeenCalledTimes(1); expect(download).not.toHaveBeenCalled();
   });
 });
 

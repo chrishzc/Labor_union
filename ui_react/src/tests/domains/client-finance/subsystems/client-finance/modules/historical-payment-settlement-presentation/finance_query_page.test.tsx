@@ -78,10 +78,17 @@ describe('FinancePage query and guarded import presentation', () => {
       rows: [{ ...monthlyReport.rows[0], items: [item] }],
     });
     vi.spyOn(sessionClient, 'getToken').mockReturnValue('mock-download-token');
-    const fetchMock = vi.fn().mockResolvedValue(new Response(new Blob(['mock-xlsx-bytes']), {
-      headers: { 'content-type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        'content-disposition': 'attachment; filename="mock-payables.xlsx"' },
-    }));
+    vi.mocked(accountsPayableQueryClient.query).mockResolvedValue({
+      target_payment_date: '2026-09-15', row_count: 0, total_amount_ntd: 0, rows: [],
+      preflight: { needs_refresh_count: 0, refresh_breakdown: '', blocked_settlement_cases: [], unselected_scheme_cases: [] },
+    });
+    const fetchMock = vi.fn(async (url: string) => {
+      if (!url.includes('/accounts-payable/export?')) throw new Error(`Unexpected request: ${url}`);
+      return new Response(new Blob(['mock-xlsx-bytes']), {
+        headers: { 'content-type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'content-disposition': 'attachment; filename="mock-payables.xlsx"' },
+      });
+    });
     vi.stubGlobal('fetch', fetchMock);
     const createUrl = vi.fn().mockReturnValue('blob:mock-payables');
     vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: createUrl, revokeObjectURL: vi.fn() }));
@@ -98,6 +105,10 @@ describe('FinancePage query and guarded import presentation', () => {
     fireEvent.click(screen.getByRole('tab', { name: '帳戶備款明細' }));
     fireEvent.click(screen.getByRole('button', { name: '匯出應付帳款 Excel（會計十欄版）' }));
     fireEvent.change(screen.getByLabelText('選擇出款月份'), { target: { value: '2026-09' } });
+    const preflight = screen.getByRole('region', { name: '應付帳款匯出預檢' });
+    expect(await within(preflight).findByText('0 筆', { selector: 'span:first-child > strong' })).toBeVisible();
+    expect(accountsPayableQueryClient.query).toHaveBeenLastCalledWith('2026-09', expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(fetchMock.mock.calls.some(([url]) => url.includes('/accounts-payable/export?'))).toBe(false);
     fireEvent.click(screen.getByRole('button', { name: '確認匯出 Excel' }));
     expect(await screen.findByText('已送出下載：mock-payables.xlsx')).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('/accounts-payable/export?target_month='),

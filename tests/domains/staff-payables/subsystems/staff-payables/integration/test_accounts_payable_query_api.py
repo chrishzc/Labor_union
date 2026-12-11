@@ -1,12 +1,11 @@
 """Partial staff payouts expose the same remaining amount in query, audit and XLSX."""
 
+import hashlib
 from datetime import date, datetime, timezone
 from io import BytesIO
-import hashlib
 from pathlib import Path
 
 import pytest
-
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
@@ -20,12 +19,12 @@ from api.dependencies.admin_auth import require_admin
 from api.routes.finance_reports import router
 from domains.orders.lifecycle import OrderLifecycleStatus
 from infrastructure.mysql.accounts_payable_export_sources import (
+    _CLIENT_REFUNDS_SQL,
+    _STAFF_PAYABLE_CASE_AUDIT_SQL,
+    _STAFF_PAYABLE_CASE_ORDER_FACTS_SQL,
+    _STAFF_PAYABLES_SQL,
     MySqlClientRefundExportSource,
     MySqlStaffPayableExportSource,
-    _CLIENT_REFUNDS_SQL,
-    _STAFF_PAYABLE_CASE_ORDER_FACTS_SQL,
-    _STAFF_PAYABLE_CASE_AUDIT_SQL,
-    _STAFF_PAYABLES_SQL,
 )
 from infrastructure.mysql.payroll_installments import installment_export_sql
 from subsystems.access.authentication_session import AdminPrincipal
@@ -251,3 +250,25 @@ def test_composed_export_does_not_download_when_archive_is_unwritable(tmp_path, 
     assert "accounts_payable_archive_failed" in response.text
     assert "content-disposition" not in response.headers
     assert blocked_root.read_bytes() == b"existing file"
+
+
+def test_missing_case_pricing_does_not_hide_other_valid_payables(caplog):
+    from domains.staff_payables.subsidy_handoff import SubsidyPayableHandoff
+
+    conn = _Connection()
+    good = dict(conn.row)
+
+    class TwoCases(_Connection):
+        def execute(self, statement, parameters=None):
+            super().execute(statement, parameters)
+            if statement == installment_export_sql(_STAFF_PAYABLES_SQL):
+                self.rows = ({**good, "case_no": "CASE-BAD"}, good)
+
+    def lookup(case_no):
+        if case_no == "CASE-BAD":
+            raise ValueError("case_pricing_bound_policy_missing")
+        return SubsidyPayableHandoff("direct", True, True, 0, False)
+
+    rows = MySqlStaffPayableExportSource(TwoCases(), case_query=lookup).load(date(2026, 3, 15))
+    assert [(row.case_no, row.amount.amount) for row in rows] == [("CASE-P", 1500)]
+    assert "case_no=CASE-BAD reason=case_pricing_bound_policy_missing" in caplog.text

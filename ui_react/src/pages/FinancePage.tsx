@@ -222,9 +222,12 @@ export const FinancePage: React.FC = () => {
       views.invalidateFinance();
       setReload(value => value + 1);
       const summary = `已掃描 ${result.scanned_open_cases} 筆案件，更新 ${result.updated_cases} 筆，略過 ${result.skipped_root_settled_cases} 筆 Root 核銷案件。`;
+      const blocked = result.blocked_settlement_cases;
       setOpenAccountingNotice({
-        message: result.failed_cases ? `${summary}另有 ${result.failed_cases} 筆未完成，請由管理員核對。` : summary,
-        error: result.failed_cases > 0,
+        message: summary + (result.rebalanced_installments ? `已整理 ${result.rebalanced_installments} 筆分期。` : '')
+          + (blocked.length ? `待核對退款、分期或追償：${blocked.join('、')}。` : '')
+          + (result.failed_cases ? `另有 ${result.failed_cases} 筆未完成，請由管理員核對。` : ''),
+        error: result.failed_cases > 0 || blocked.length > 0,
       });
     } catch (error) {
       setOpenAccountingNotice({

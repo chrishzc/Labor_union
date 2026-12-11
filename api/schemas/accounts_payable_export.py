@@ -4,10 +4,9 @@ Description: 定義應付帳款canonical preview與封存清單的嚴格HTTP vie
 """
 
 from datetime import date
-
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt
 
 
 class AccountsPayableRowView(BaseModel):
@@ -18,19 +17,48 @@ class AccountsPayableRowView(BaseModel):
     recipient_name: str
     bank_code: str
     bank_account: str
-    amount_ntd: int = Field(description="目前未付款金額；月嫂部分付款只列剩餘款，不列原始應付總額。")
+    amount_ntd: PositiveInt = Field(description="目前未付款金額；月嫂部分付款只列剩餘款，不列原始應付總額。")
     obligation_identities: list[str]
     case_numbers: list[str]
     recipient_identity_card: str
+
+
+class BlockedSettlementCaseView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    case_no: str
+    reason: str
+
+
+class UnselectedSubsidyCaseView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    case_no: str
+    client_name: str
+    identity_status: str
+    full_subsidy: bool
+    case_total_ntd: NonNegativeInt
+    client_paid_ntd: NonNegativeInt
+    client_unpaid_ntd: NonNegativeInt
+    subsidy_ntd: NonNegativeInt
+    staff_names: list[str]
+    plan_version: NonNegativeInt
+
+
+class AccountsPayablePreflightView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    needs_refresh_count: NonNegativeInt
+    refresh_breakdown: str
+    blocked_settlement_cases: list[BlockedSettlementCaseView]
+    unselected_scheme_cases: list[UnselectedSubsidyCaseView]
 
 
 class AccountsPayablePreviewView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     target_payment_date: date
-    row_count: int
-    total_amount_ntd: int = Field(description="本次清冊各列未付款金額的合計。")
+    row_count: NonNegativeInt
+    total_amount_ntd: NonNegativeInt = Field(description="本次清冊各列未付款金額的合計。")
     rows: list[AccountsPayableRowView]
+    preflight: AccountsPayablePreflightView
 
 
 class CashRequirementRowView(BaseModel):
