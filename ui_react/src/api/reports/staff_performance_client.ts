@@ -38,16 +38,21 @@ function params(filters: PerformanceFilters) {
 
 export function formatStaffPerformanceError(error: unknown, operation: 'query' | 'export'): string {
   const label = operation === 'query' ? '查詢' : '匯出';
+  const authMessage = error instanceof ApiHttpError
+    ? error.status === 401 ? '請先登入，再查詢或匯出月嫂表現分析。'
+      : error.status === 403 ? '目前帳號沒有使用月嫂表現分析的權限。' : null
+    : null;
   if (error instanceof ApiHttpError && error.typedError) {
     const failure = error.typedError;
     return formatMutationErrorDetails({
-      message: failure.message,
+      message: authMessage ? `${authMessage} ${failure.message}` : failure.message,
       code: failure.code,
       fieldErrors: failure.field_errors,
       domainBlockers: failure.domain_blockers,
       correlationId: failure.correlation_id,
     }, { includeCorrelationId: true });
   }
+  if (authMessage) return authMessage;
   if (error instanceof ApiHttpError) return `月嫂表現分析${label}失敗（HTTP ${error.status}），請重試。`;
   if (error instanceof ApiDecodeError) return `月嫂表現分析${label}的回應格式異常，請通知維護人員。`;
   if (error instanceof ApiTimeoutError) return `月嫂表現分析${label}逾時，請重試。`;
@@ -58,7 +63,7 @@ export function formatStaffPerformanceError(error: unknown, operation: 'query' |
 export const staffPerformanceClient = {
   async query(filters: PerformanceFilters, signal?: AbortSignal): Promise<StaffPerformanceReport> {
     const token = sessionClient.getToken();
-    if (!token) throw new Error('請先登入。');
+    if (!token) throw new ApiHttpError(401, 'staff_performance_session_required', '請先登入。');
     const raw = await transport.get<unknown>('/api/v1/operations-reports/staff-performance', { params: params(filters), token, signal, cache: 'no-store' });
     const decoded = response.safeParse(raw);
     if (!decoded.success) throw new ApiDecodeError('月嫂表現分析回應格式不正確。');
@@ -70,7 +75,7 @@ export const staffPerformanceClient = {
   },
   async download(filters: PerformanceFilters, sortBy: PerformanceMetric, signal?: AbortSignal) {
     const token = sessionClient.getToken();
-    if (!token) throw new Error('請先登入。');
+    if (!token) throw new ApiHttpError(401, 'staff_performance_session_required', '請先登入。');
     const query = new URLSearchParams(Object.entries({ ...params(filters), sort_by: sortBy }).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)]));
     let result: Response;
     try {
