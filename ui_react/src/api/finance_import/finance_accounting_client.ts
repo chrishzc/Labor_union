@@ -23,7 +23,7 @@ export type SubsidyPlanCommand={scheme:'split'|'advance'|'direct';expected_versi
 const subsidyPlanPreviewSchema=z.strictObject({case_no:z.string(),scheme:z.enum(['split','advance','direct']),plan_version:z.number().int().nonnegative(),subsidy_ntd:exactNtd.nullable(),total_ntd:exactNtd.nullable(),confirmation_only:z.boolean(),payables:z.array(z.strictObject({identity:z.string(),recipient:z.string(),amount_ntd:exactNtd,due_date:z.string().nullable()})),blocker:z.string().nullable(),preview_fingerprint:z.string().regex(/^[0-9a-f]{64}$/),manual_adjustment_reminder:z.string().nullable().optional()});
 export type SubsidyPlanPreview=z.infer<typeof subsidyPlanPreviewSchema>;
 function verifyPlan(plan:CaseSubsidyPlan,caseNo:string){if(plan.case_no!==caseNo||plan.version!==plan.events.length||plan.events.some((row,index)=>row.version!==index+1))throw new ApiDecodeError('人工方案來源或版本不一致。');return plan;}
-const item = z.strictObject({ collection_expected_ntd: exactNtd.nullable().optional(), collection_remaining_ntd: exactNtd.nullable().optional(), service_days: z.number().int().nullable().optional(), funding_portions: z.array(StaffFundingPortionSchema).optional(), identity: z.string(), direction: z.enum(['receivable', 'payable']), label: z.string(), party: z.string(), expected_ntd: money, actual_ntd: money, has_payment: z.boolean(), version: z.string(), due_date: z.string().nullable(), summary_included: z.boolean().optional(), unallocated_surplus_ntd: money.optional(), remaining_ntd: money.nullable().optional(), noncash_ntd: money.optional(), root_settled_ntd: money.optional(), settled: z.boolean().optional(), recognized_ntd: money.optional(), payment_stage: z.enum(['deposit','first','second']).nullable().optional() });
+const item = z.strictObject({ staff_id:z.number().int().nullish(), staff_union_no:z.string().nullish(), collection_expected_ntd: exactNtd.nullable().optional(), collection_remaining_ntd: exactNtd.nullable().optional(), service_days: z.number().int().nullable().optional(), funding_portions: z.array(StaffFundingPortionSchema).optional(), identity: z.string(), direction: z.enum(['receivable', 'payable']), label: z.string(), party: z.string(), expected_ntd: money, actual_ntd: money, has_payment: z.boolean(), version: z.string(), due_date: z.string().nullable(), summary_included: z.boolean().optional(), unallocated_surplus_ntd: money.optional(), remaining_ntd: money.nullable().optional(), noncash_ntd: money.optional(), root_settled_ntd: money.optional(), settled: z.boolean().optional(), recognized_ntd: money.optional(), payment_stage: z.enum(['deposit','first','second']).nullable().optional() });
 const warning = z.strictObject({ item_identity: z.string(), kind: z.enum(['over_received', 'over_paid', 'under_paid']), expected_ntd: money, actual_ntd: money, difference_ntd: money, source_version: z.string(), dismissed: z.boolean(), dismissed_by: z.string().nullable(), dismissed_at: z.string().nullable() });
 const bankMemoSchema=z.strictObject({identity:z.string(),occurred_on:z.string().nullable(),memo:z.string()});
 export type CaseBankMemo=z.infer<typeof bankMemoSchema>;
@@ -43,7 +43,7 @@ const caseDetail = detail.extend({
   pending_bank_row_identities: z.array(z.string()).optional(),
   subsidy_pending_reason: z.string().nullable().optional(),
   staff_accounting_availability: z.array(z.strictObject({
-    assignment_id: z.number().int().nullable(), staff_id: z.number().int().nullable(), party: z.string(),
+    staff_union_no: z.string().nullish(), assignment_id: z.number().int().nullable(), staff_id: z.number().int().nullable(), party: z.string(),
     obligation_identities: z.array(z.string()), status: z.enum(['formal','not_established','needs_review']),
     pending_reasons: z.array(z.string()), estimated_self_pay_date: z.string().nullable(), estimated_subsidy_date: z.string().nullable(),
     recorded_due_date: z.string().nullable().optional(),
@@ -52,7 +52,7 @@ const caseDetail = detail.extend({
   })).optional(),
   estimated_subsidy_payment_date: z.string().nullable().optional(),
   subsidy_payments: z.array(z.strictObject({
-    recipient: z.enum(['staff', 'client']), party: z.string(), amount_ntd: exactNtd,
+    staff_id:z.number().int().nullish(), staff_union_no:z.string().nullish(), recipient: z.enum(['staff', 'client']), party: z.string(), amount_ntd: exactNtd,
     due_date: z.string().nullable(), source: z.enum(['estimate', 'formal']),
   })).optional(),
   manual_supplement_receipt: z.strictObject({case_no:z.string(),row_id:money.positive(),entry_id:money.positive(),direction:z.string(),target_item:z.string(),amount_ntd:exactNtd,reconciled:z.boolean()}).nullable().optional(),

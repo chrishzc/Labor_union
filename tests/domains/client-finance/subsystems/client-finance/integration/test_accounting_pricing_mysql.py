@@ -3754,12 +3754,12 @@ def test_historical_accounting_case_list_current_route_returns_client_gross_not_
                 "pricing_policy_id=NULL,pricing_override_event_id=%s,pricing_revision=1 WHERE case_no=%s",
                 (cursor.lastrowid, case_no),
             )
-            cursor.execute("INSERT INTO staff(name) VALUES('Synthetic Effective Schedule Staff')")
+            cursor.execute("INSERT INTO staff(name,union_no) VALUES('Synthetic Effective Schedule Staff',%s)", (case_no + "-S",))
             scheduled_staff = int(cursor.lastrowid)
             _seed_current_financial_generation(cursor, case_no, 1, (scheduled_staff,), tuple(
                 (0, date(2048, 2, 1) + timedelta(days=day), None, True) for day in range(20)
             ))
-            cursor.execute("INSERT INTO staff(name) VALUES('Synthetic Formal Payee')")
+            cursor.execute("INSERT INTO staff(name,union_no) VALUES('Synthetic Formal Payee',%s)", (case_no + "-P",))
             formal_staff = int(cursor.lastrowid)
             cursor.execute(
                 "INSERT INTO case_staff_assignments(case_no,staff_id,assignment_sequence,status) "
@@ -3805,11 +3805,17 @@ def test_historical_accounting_case_list_current_route_returns_client_gross_not_
         assert original['case_total_ntd'] == 56800
         payee, = (item for item in original['staff_items'] if item['direction'] == 'payable')
         assert (payee['party'], payee['expected_ntd']) == ('Synthetic Formal Payee', 54000)
+        assert (payee['staff_id'], payee['staff_union_no']) == (formal_staff, case_no + '-P')
         # The case list names all related caregivers, even when the newer
         # scheduled caregiver does not yet have a formal payroll obligation.
         assert set(page['items'][0]['order']['staff_display_label'].split('、')) == {
-            'Synthetic Formal Payee', 'Synthetic Effective Schedule Staff',
+            f'{case_no}-P Synthetic Formal Payee', f'{case_no}-S Synthetic Effective Schedule Staff',
         }
+        for staff_search in (case_no + '-P', case_no + '-S', 'Synthetic Effective Schedule Staff'):
+            matching = http.get('/api/v1/finance-import/accounting/case-list',
+                                params={'sub_tab': 'all', 'query_text': staff_search})
+            assert matching.status_code == 200, matching.text
+            assert case_no in {item['order']['case_no'] for item in matching.json()['data']['items']}
 
 
 def test_historical_accounting_subsidy_coverage_receipts_keep_exact_lineage_and_outer_rollback(database):

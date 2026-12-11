@@ -27,6 +27,7 @@ class StaffRecoveryDispositionItem:
     related_cases: tuple[str,...]
     source_obligation_identities: tuple[str, ...] = ()
     has_source_cash_evidence: bool = False
+    staff_union_no: str | None = None
 
 
 @dataclass(frozen=True)

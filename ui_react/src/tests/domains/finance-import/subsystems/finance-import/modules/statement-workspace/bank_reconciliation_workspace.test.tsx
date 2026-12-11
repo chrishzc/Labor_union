@@ -6,7 +6,7 @@
 import { readFileSync } from 'node:fs';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { FinanceBankReconciliationWorkspace } from '../../../../../../../components/FinanceBankReconciliationWorkspace';
+import { BankTransactionFacts, FinanceBankReconciliationWorkspace } from '../../../../../../../components/FinanceBankReconciliationWorkspace';
 import { financeBankReviewPresentation, financeImportReviewReason } from '../../../../../../../adapters/finance/finance_import_query_adapter';
 import { financeImportQueryClient } from '../../../../../../../api/finance_import/finance_import_query_client';
 import type { FinanceBankTransaction } from '../../../../../../../api/finance_import/finance_import_query_schemas';
@@ -67,6 +67,18 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     reconciliation_records: [{ owning_domain: 'client_finance', amount_ntd: 6000, recorded_at: '2026-01-09T10:00:00Z' }],
     purpose_review: { classification_version: 1, candidates: [{ case_no: 'DEMO-08', purpose: 'client_refund', person_id: 17 }] },
   };
+
+  it('shows union numbers only for verified staff counterparties', () => {
+    render(<>
+      <BankTransactionFacts row={{...sinopac, classification_type: 'staff_payout', staff_id: 19,
+        staff_union_no: 'E019', counterparty_name: '陳月嫂'}} />
+      <BankTransactionFacts row={sinopac} />
+      <BankTransactionFacts row={taishin} />
+    </>);
+    expect(screen.getByText('交易對象：E019 陳月嫂')).toBeVisible();
+    expect(screen.getByText('交易對象：林小美')).toBeVisible();
+    expect(screen.getByText('交易對象：新竹市政府')).toBeVisible();
+  });
 
   beforeEach(() => {
     vi.clearAllMocks();

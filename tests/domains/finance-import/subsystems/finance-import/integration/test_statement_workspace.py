@@ -536,7 +536,7 @@ def test_monthly_projects_complete_staff_portions_by_due_month_and_keeps_undated
     query, today = _monthly_query()
     original_query = query.case_query
     funded = StaffAccountingItem("payroll:1", "payable", "薪資", "staff", 48000, 10000, True, "1",
-        "2026-09-15", funding_portions=(
+        "2026-09-15", staff_id=7, staff_union_no="E007", funding_portions=(
             StaffFundingPortion("client", 36000, date(2026, 9, 15), 10000, 26000),
             StaffFundingPortion("subsidy", 12000, date(2026, 10, 15), 0, 12000),
         ))
@@ -557,6 +557,10 @@ def test_monthly_projects_complete_staff_portions_by_due_month_and_keeps_undated
     assert october.cash_in_ntd == 100000 and october.cash_out_ntd == 0
     october_only = query.query("2026-10", "2026-10", "subsidy", today=today)
     assert {item.identity for item in october_only.rows[0].items} == {"payroll:1:portion:subsidy", "refund:2"}
+    assert {row.identity: (row.staff_id, row.staff_union_no) for row in october.items} == {
+        "payroll:1:portion:subsidy": (7, "E007"), "refund:2": (None, None),
+    }
+    assert october_only.undated_items[0].staff_union_no == "E007"
     assert october_only.undated_payable_ntd == 2000
     assert [(item.identity, item.due_date) for item in october_only.undated_items] == [("payroll:2", None)]
 
@@ -2377,7 +2381,8 @@ def test_finance_case_list_ongoing_prefilter_preserves_reopened_unknown_and_curs
     ("staff_name", "staff_parties", "scheduled_label", "recommended_label", "expected"),
     [
         (None, None, None, "U01 甲、U02 乙", "U01 甲、U02 乙"),
-        ("甲、乙", "甲", "U01 甲、U02 乙", None, "甲、乙"),
+        ("甲、乙", "U01 甲", "U01 甲、U02 乙", None, "U01 甲、U02 乙"),
+        ("同名", "U01 同名", "U01 同名、U02 同名", None, "U01 同名、U02 同名"),
         ("乙、甲", "甲、丙", None, None, "甲、丙、乙"),
         (None, None, "U01 甲、U02 乙", "U03 丙", "U01 甲、U02 乙"),
     ],
