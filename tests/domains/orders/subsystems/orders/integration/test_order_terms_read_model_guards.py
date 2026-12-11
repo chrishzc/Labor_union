@@ -81,12 +81,52 @@ def test_payment_family_rejects_cycles_without_treating_database_identity_order_
 
 
 def test_payment_history_uses_canonical_links_even_when_cached_flag_is_not_set_or_net_payment_was_fully_returned():
+    from contextlib import closing
+    import sqlite3
+
     from infrastructure.mysql.order_terms_read_model import _STAFF_OBLIGATIONS_SQL
     from infrastructure.mysql.payroll_rebuild_repository import _EXISTING_OBLIGATION_SELECT_SQL
 
-    for query in (_STAFF_OBLIGATIONS_SQL, _EXISTING_OBLIGATION_SELECT_SQL):
-        assert "OR EXISTS(SELECT 1 FROM staff_payout_obligation_links history" in query
-        assert ")) AS payout_history_exists" in query
+    # Exercise both production projections instead of coupling the guard to an SQL alias.
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE staff_obligations (
+                obligation_identity TEXT PRIMARY KEY, assignment_id INTEGER, staff_id INTEGER,
+                obligation_kind TEXT, direction TEXT, amount_due_ntd INTEGER, due_date TEXT,
+                source_obligation_identity TEXT, status TEXT, payout_history_exists INTEGER,
+                current_event_id INTEGER, payroll_version INTEGER, case_no TEXT
+            );
+            CREATE TABLE staff_obligation_events (id INTEGER, after_amount_ntd INTEGER);
+            CREATE TABLE staff_payout_obligation_links (
+                obligation_identity TEXT, payout_event_id INTEGER, allocated_amount_ntd INTEGER
+            );
+            CREATE TABLE staff_payout_events (id INTEGER, event_type TEXT);
+            CREATE TABLE historical_staff_payout_projections (
+                obligation_identity TEXT, amount_snapshot_ntd INTEGER, obligation_payroll_version INTEGER
+            );
+            CREATE TABLE payroll_amount_controls (
+                obligation_identity TEXT, amount_mode TEXT, settlement_base_ntd INTEGER, effective_ntd INTEGER
+            );
+            CREATE TABLE finance_case_subsidy_plan_events (case_no TEXT, scheme TEXT, version INTEGER);
+            CREATE TABLE staff_obligation_installments (obligation_identity TEXT, funding_kind TEXT, amount_ntd INTEGER);
+            INSERT INTO staff_obligation_events VALUES (1,3000),(2,3000),(3,3000);
+            INSERT INTO staff_obligations VALUES
+                ('unpaid',1,7,'service_pay','payable_to_staff',3000,NULL,NULL,'open',0,1,1,'CASE'),
+                ('paid',2,7,'service_pay','payable_to_staff',3000,NULL,NULL,'open',0,2,1,'CASE'),
+                ('returned',3,7,'service_pay','payable_to_staff',3000,NULL,NULL,'open',0,3,1,'CASE');
+            INSERT INTO staff_payout_events VALUES (2,'payout'),(3,'payout'),(4,'return');
+            INSERT INTO staff_payout_obligation_links VALUES ('paid',2,1000),('returned',3,3000),('returned',4,3000);
+        """)
+        for query in (_STAFF_OBLIGATIONS_SQL, _EXISTING_OBLIGATION_SELECT_SQL):
+            rows = db.execute(query.replace("%s", "?").replace("%%", "%"), ("CASE",)).fetchall()
+            assert {row["obligation_identity"]: row["payout_history_exists"] for row in rows} == {
+                "unpaid": 0, "paid": 1, "returned": 1,
+            }
+            if query == _STAFF_OBLIGATIONS_SQL:
+                assert {row["obligation_identity"]: row["paid_net_amount_ntd"] for row in rows} == {
+                    "unpaid": 0, "paid": 1000, "returned": 0,
+                }
 
 
 def test_accounting_frozen_assignment_inherits_the_unique_latest_rate_in_its_payment_family():
