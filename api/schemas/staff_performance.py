@@ -9,10 +9,18 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class PerformanceTotalsView(_Strict):
-    case_count: int | None = Field(ge=0)
-    service_hours: float | None = Field(ge=0)
-    total_amount_ntd: int | None = Field(ge=0)
+class SourceTotalsView(_Strict):
+    case_count: int = Field(ge=0)
+    service_hours: float = Field(ge=0, allow_inf_nan=False)
+    total_amount_ntd: int = Field(ge=0)
+
+
+class PerformanceTotalsView(SourceTotalsView):
+    formal: SourceTotalsView
+    historical_estimate: SourceTotalsView
+    missing_amount_case_count: int = Field(ge=0)
+    missing_hours_case_count: int = Field(ge=0)
+    pending_opening_case_count: int = Field(ge=0)
 
 
 class PerformanceStaffView(_Strict):
@@ -36,9 +44,10 @@ class PerformanceCaseView(_Strict):
     service_hours: float | None = Field(ge=0)
     total_amount_ntd: int | None = Field(ge=0)
     actual_start_date: date | None
-    primary_staff_id: int = Field(gt=0)
+    primary_staff_id: int | None = Field(gt=0)
     recognized_case_count: int | None = Field(ge=0, le=1)
     recognized_amount_ntd: int | None = Field(ge=0)
+    data_source: Literal["formal", "historical_estimate"]
 
 
 class StaffPerformanceRowView(PerformanceStaffView):
@@ -49,7 +58,7 @@ class StaffPerformanceRowView(PerformanceStaffView):
 
 
 class StaffPerformanceReportView(_Strict):
-    schema_version: Literal["staff-performance.v2"]
+    schema_version: Literal["staff-performance.v3"]
     period: Literal["month", "quarter", "year"]
     year: int
     month: int | None
@@ -60,10 +69,11 @@ class StaffPerformanceReportView(_Strict):
     previous_start_date: date
     previous_end_date: date
     generated_at: datetime
-    selected_staff_id: int | None
+    selected_staff_id: int | None = Field(gt=0)
     available_years: tuple[int, ...]
     staff_options: tuple[PerformanceStaffView, ...]
     service_staff_count: int = Field(ge=0)
+    excluded_anomaly_count: int = Field(ge=0)
     totals: PerformanceTotalsView
     rows: tuple[StaffPerformanceRowView, ...]
     trend: tuple[PerformanceTrendView, ...]

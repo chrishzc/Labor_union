@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { StaffPerformancePanel } from '../../../../../../../components/reports/StaffPerformancePanel';
 import { staffPerformanceClient, type StaffPerformanceReport } from '../../../../../../../api/reports/staff_performance_client';
 import { ApiDecodeError, ApiHttpError, ApiNetworkError } from '../../../../../../../api/shared/typed_errors';
-import { performanceFixture } from './staff_performance_fixture';
+import { performanceFixture, sourceTotals } from './staff_performance_fixture';
 
 beforeEach(() => {
   vi.restoreAllMocks();
@@ -50,16 +50,16 @@ describe('staff performance accepted UI', () => {
   it('does not rank the only effective caregiver among all staff', async () => {
     const report = performanceFixture();
     const [primary, inactive] = report.rows;
-    const totals = { case_count: 1, service_hours: 16, total_amount_ntd: 5600 };
+    const totals = sourceTotals(1, 16, 5600);
     vi.mocked(staffPerformanceClient.query).mockResolvedValueOnce({
       ...report, service_staff_count: 1, totals,
-      rows: [{ ...primary, totals }, { ...inactive, totals: { case_count: 0, service_hours: 0, total_amount_ntd: 0 } }],
+      rows: [{ ...primary, totals }, { ...inactive, totals: sourceTotals(0, 0, 0) }],
     });
     render(<StaffPerformancePanel />);
     const table = await screen.findByRole('table', { name: '月嫂表現比較' });
     expect(screen.queryByRole('heading', { name: '月嫂表現排行' })).not.toBeInTheDocument();
     expect(within(table).queryByRole('columnheader', { name: '排名' })).not.toBeInTheDocument();
-    expect(within(table).getByRole('cell', { name: 'NT$ 5,600' })).toBeInTheDocument();
+    expect(within(table).getByRole('cell', { name: /^NT\$ 5,600/ })).toBeInTheDocument();
     fireEvent.click(within(table).getByRole('button', { name: primary.staff_name }));
     expect(within(screen.getByRole('dialog')).queryByText(/第 \d+ 名/)).not.toBeInTheDocument();
   });
@@ -140,7 +140,10 @@ describe('staff performance accepted UI', () => {
     render(<StaffPerformancePanel />);
     const table = await screen.findByRole('table', { name: '月嫂表現比較' });
     const secondary = within(table).getByRole('button', { name: '乙月嫂' }).closest('tr')!;
-    expect(within(secondary).getAllByRole('cell').map(cell => cell.textContent)).toEqual(['2', '乙月嫂U10', '0', '8', 'NT$ 0', '+100.0%', '查看明細 →']);
+    const cells = within(secondary).getAllByRole('cell');
+    expect(cells.map(cell => cell.firstChild?.textContent)).toEqual(['2', '乙月嫂', '0', '8', 'NT$ 0', '+100.0%', '查看明細 →']);
+    expect(cells[2]).toHaveTextContent('粗估 0 件');
+    expect(cells[3]).toHaveTextContent('細算 8 小時');
     expect(screen.getAllByRole('button', { name: /乙月嫂/ })).toHaveLength(2);
     fireEvent.click(within(secondary).getByRole('button', { name: '乙月嫂' }));
     const dialog = screen.getByRole('dialog', { name: 'U10 乙月嫂' });
@@ -163,6 +166,32 @@ describe('staff performance accepted UI', () => {
     const detail = screen.getByRole('link', { name: 'PERF-001' }).closest('tr')!;
     expect(within(detail).getAllByText('待確認')).toHaveLength(2);
     expect(within(detail).getByText('16.5')).toBeInTheDocument();
+  });
+
+  it('adds both sources while exposing a pending historical amount across the summary and drilldown', async () => {
+    const report = performanceFixture();
+    const primary = report.rows[0];
+    const historical = { case_count: 1, service_hours: 4, total_amount_ntd: 0 };
+    for (const totals of [report.totals, primary.totals]) {
+      totals.case_count += 1;
+      totals.service_hours += 4;
+      totals.historical_estimate = historical;
+      totals.missing_amount_case_count = 1;
+    }
+    primary.cases.push({ ...primary.cases[0], case_no: 'HIST-002', data_source: 'historical_estimate',
+      work_days: 1, service_hours: 4, total_amount_ntd: null, recognized_amount_ntd: null });
+    vi.mocked(staffPerformanceClient.query).mockResolvedValueOnce(report);
+    render(<StaffPerformancePanel />);
+    const summary = await screen.findByRole('region', { name: '本期摘要' });
+    expect(within(summary).getByText('另 1 件待補')).toBeVisible();
+    expect(within(summary).getByText(/細算 NT\$ 99,000｜粗估 NT\$ 0/)).toBeVisible();
+    expect(screen.getByText('查看各期拆源數字')).toBeVisible();
+    expect(screen.queryByRole('button', { name: /只看.*細算|只看.*粗估/ })).not.toBeInTheDocument();
+    const table = screen.getByRole('table', { name: '月嫂表現比較' });
+    fireEvent.click(within(table).getByRole('button', { name: '甲月嫂' }));
+    const detail = screen.getByRole('link', { name: 'HIST-002' }).closest('tr')!;
+    expect(within(detail).getByText('歷史粗估')).toBeVisible();
+    expect(within(detail).getAllByText('待確認')).toHaveLength(2);
   });
 
   it('does not label continuing service as no service when new-case recognition is zero', async () => {

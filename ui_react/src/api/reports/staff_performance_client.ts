@@ -7,21 +7,25 @@ import { ApiDecodeError, ApiHttpError, ApiNetworkError, ApiTimeoutError, formatM
 
 const count = z.number().int().nonnegative();
 const date = z.iso.date();
-const totals = z.strictObject({ case_count: count.nullable(), service_hours: z.number().nonnegative().nullable(), total_amount_ntd: count.nullable() });
+const sourceMetrics = { case_count: count, service_hours: z.number().nonnegative(), total_amount_ntd: count };
+const sourceTotals = z.strictObject(sourceMetrics);
+const totals = z.strictObject({ ...sourceMetrics, formal: sourceTotals, historical_estimate: sourceTotals,
+  missing_amount_case_count: count, missing_hours_case_count: count, pending_opening_case_count: count });
+const dataSource = z.enum(['formal', 'historical_estimate']);
 const identity = { staff_id: z.number().int().positive(), union_no: z.string().nullable(), staff_name: z.string() };
 const trend = z.strictObject({ start_date: date, end_date: date, label: z.string(), totals });
 const row = z.strictObject({ ...identity, totals, previous_totals: totals,
   cases: z.array(z.strictObject({ case_no: z.string(), service_start: date.nullable(), service_end: date.nullable(),
     work_days: count, service_hours: z.number().nonnegative().nullable(), total_amount_ntd: count.nullable(),
-    actual_start_date: date.nullable(), primary_staff_id: z.number().int().positive(),
+    actual_start_date: date.nullable(), primary_staff_id: z.number().int().positive().nullable(), data_source: dataSource,
     recognized_case_count: z.number().int().min(0).max(1).nullable(), recognized_amount_ntd: count.nullable() })), trend: z.array(trend) });
 export const StaffPerformanceSchema = z.strictObject({
-  schema_version: z.literal('staff-performance.v2'), period: z.enum(['month', 'quarter', 'year']),
+  schema_version: z.literal('staff-performance.v3'), period: z.enum(['month', 'quarter', 'year']),
   year: z.number().int(), month: z.number().int().nullable(), quarter: z.number().int().nullable(),
   start_date: date, end_date: date, through_date: date, previous_start_date: date, previous_end_date: date,
   generated_at: z.iso.datetime({ offset: true }), selected_staff_id: z.number().int().positive().nullable(),
   available_years: z.array(z.number().int()), staff_options: z.array(z.strictObject(identity)),
-  service_staff_count: count, totals, rows: z.array(row), trend: z.array(trend),
+  service_staff_count: count, excluded_anomaly_count: count, totals, rows: z.array(row), trend: z.array(trend),
 });
 const response = z.strictObject({ success: z.literal(true), message: z.string(), data: StaffPerformanceSchema, error: z.null().optional() });
 export type StaffPerformanceReport = z.infer<typeof StaffPerformanceSchema>;
@@ -89,7 +93,7 @@ export const staffPerformanceClient = {
       throw new ApiHttpError(result.status, typed?.code ?? `HTTP_${result.status}`, typed?.message ?? '月嫂表現分析匯出失敗，請重試。', typed?.retryable, raw, typed);
     }
     if (!result.headers.get('content-type')?.includes('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-      || result.headers.get('X-Staff-Performance-Version') !== 'staff-performance.v2') throw new ApiDecodeError('匯出檔案格式不正確。');
+      || result.headers.get('X-Staff-Performance-Version') !== 'staff-performance.v3') throw new ApiDecodeError('匯出檔案格式不正確。');
     const blob = await result.blob().catch((error: unknown) => { throw new ApiNetworkError('月嫂表現分析匯出下載中斷。', error); });
     if (!blob.size) throw new ApiDecodeError('匯出檔案為空。');
     return { blob, filename: `staff-performance-${filters.year}-${filters.period}.xlsx` };
