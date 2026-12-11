@@ -62,3 +62,9 @@ A 儲存政策 N+1；B 合法重新載入 N+1 並儲存 N+2；之後 A 的儲存
 `FinanceImportCorrectionForm.tsx:122–144` 沒有取消或序號判斷：合法承辦先選 A 期再選 B 期，A 回得比較晚就能把表單的資料換回 A。:158–176 從目前下拉選取 unit/year/index，卻從畫面資料帶 version、balance identity、coverage 和金額推導。已確認前端能組出「B 期搭 A 資料」；後端可能拒絕，尚未定論會實際錯帳。與既有政策儲存的版本錯配屬不同入口，不開新 PR。
 
 隔離驗收：讓真合法 A/B 期 response 依反序回來，覆蓋政府入款／退回款既有合法路徑，斷言最後選的是 B、請求只能帶 B 的 identity 與 version；切換中／舊回應或取消時不能送出。真正拒絕不得記作已核銷，真正未知結果不擅自生成新鍵反覆送。先以舊版紅、新版綠證明畫面狀態及 POST 對得上，再驗 DB 無錯配。
+
+## 前端實際操作回報：銀行重新配對核銷後跨頁讀回
+
+固定 main `e4afe4ab21b51fee8996aa3000e7e4839b83a25c`。`FinanceBankReconciliationWorkspace.tsx:543–557` 成功後只有本頁翻頁清單重抓。 `finance_import_mutation_client.ts:93–100` 解碼已確認結果，沒有送出案件異動通知；`admin_operations_view_cache.tsx:28,84,213–233,307–308` 有 30 秒 freshness 與共用失效方法。差額或薪資補建已成功、其他頁仍可讀到舊快照，跟寫入本身失敗分開。
+
+在既有成功事件橋接確認 `reconciled_count>0` 或 `payroll_backfilled_count>0` 再精準失效；不要因單純重讀或確定沒有異動而全站刷新。隔離驗收先暖三頁快取，走正常配對，以真回執後的同案件應收／應付讀回驗 30 秒內不回到舊畫面；另驗零異動不誤報，以及結果未明提示不能宣稱成功。未實跑資料庫或正式對帳。
