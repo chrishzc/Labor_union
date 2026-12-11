@@ -6,7 +6,7 @@ Description: 驗證料理需求不排除候選，正式服務日期不足仍拒�
 from datetime import date
 
 import pytest
-from fastapi import HTTPException
+from fastapi import Request, HTTPException
 
 from api.routes import caregiver_segment_availability as route
 from subsystems.scheduling import segmented_availability_query as query
@@ -135,6 +135,7 @@ def test_route_maps_unknown_cooking_requirement_to_typed_conflict(monkeypatch):
 
     with pytest.raises(HTTPException) as captured:
         route.search_caregiver_segment_availability(
+            http_request=Request({"type": "http"}),
             request=request,
             case_no="116990823",
             principal=None,
@@ -164,6 +165,7 @@ def test_route_maps_missing_exact_service_dates_to_typed_conflict(monkeypatch):
 
     with pytest.raises(HTTPException) as captured:
         route.search_caregiver_segment_availability(
+            http_request=Request({"type": "http"}),
             request=request,
             case_no="116990823",
             principal=None,
