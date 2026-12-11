@@ -194,7 +194,7 @@ _STAFF_OVERAGES_SQL = (
 )
 
 _STAFF_PARTIES_SQL = (
-    "SELECT o.case_no,s.name AS staff_name FROM staff_obligations o JOIN staff s ON s.id=o.staff_id "
+    "SELECT o.case_no,CONCAT(COALESCE(s.union_no, '未設定'), ' ', s.name) AS staff_name FROM staff_obligations o JOIN staff s ON s.id=o.staff_id "
     "WHERE o.case_no{case_filter} AND o.direction='payable_to_staff' AND o.status<>'cancelled' AND "
     "{selectable} ORDER BY o.obligation_identity"
 )

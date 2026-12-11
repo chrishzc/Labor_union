@@ -54,6 +54,7 @@ class OrderDetail:
     deposit_service_days: int | None
     floor_fee: int
     custom_rest_dates: str | None
+    staff_display_label: str | None = None
 
 
 class OrderDetailQueryService:
@@ -69,7 +70,7 @@ class OrderDetailQueryService:
 
 
 def _detail(row: object) -> OrderDetail:
-    if not isinstance(row, Mapping) or set(row) != _DETAIL_FIELDS:
+    if not isinstance(row, Mapping) or set(row) - {"staff_display_label"} != _DETAIL_FIELDS:
         raise OrderDetailContractError("repository row fields are not canonical")
     return OrderDetail(
         case_no=_text(row, "case_no", 50), client_id=_positive_id(row, "client_id"),
@@ -82,6 +83,7 @@ def _detail(row: object) -> OrderDetail:
         end_date=_optional_date(row, "end_date"), service_days=_nonnegative_integer(row, "service_days"),
         service_hours_per_day=_nonnegative_half_hour(row, "service_hours_per_day"),
         deposit_service_days=_optional_nonnegative_integer(row, "deposit_service_days"),
+        staff_display_label=_optional_text({**row, "staff_display_label": row.get("staff_display_label")}, "staff_display_label", 2000),
         floor_fee=_nonnegative_integer(row, "floor_fee"), custom_rest_dates=_optional_text(row, "custom_rest_dates", 10000),
     )
 

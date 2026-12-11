@@ -5,7 +5,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
-from fastapi import Response
+from fastapi import Request, Response
 
 
 @pytest.fixture(autouse=True)
@@ -40,6 +40,10 @@ from subsystems.client_profile.registry_query import (
     ClientRegistryContractError,
     ClientRegistryQueryApplication,
 )
+
+
+def _http_request() -> Request:
+    return Request({"type": "http", "state": {"correlation_id": "registry-query-test"}})
 
 
 class _Repository:
@@ -117,6 +121,7 @@ def test_registry_change_history_keeps_repository_order_and_assigns_visible_step
 
 def test_registry_change_history_route_exposes_saved_reasons_with_utc_timestamps():
     response = get_client_registry_change_history(
+        request=_http_request(),
         case_no="CASE-001",
         principal=AdminPrincipal(9, "registry-reader", "Registry Reader", "system_admin"),
         application=ClientRegistryQueryApplication(_Repository()),
@@ -165,6 +170,7 @@ def test_registry_list_route_preserves_optional_false_and_returns_roster_fields(
 
     repository = _RouteRepository()
     response = list_client_registry(
+        request=_http_request(),
         query=None, multi_birth_count="雙胞胎", order_status="洽談中", requires_cooking=False,
         sort_by="case_no", sort_order="asc", limit=25, after=None, offset=0,
         principal=AdminPrincipal(9, "registry-reader", "Registry Reader", "system_admin"),
@@ -271,6 +277,7 @@ def test_registry_http_composition_identifies_each_field_owner_and_editability(v
         historical_accounting_pending=(),
     )
     response = get_client_registry(
+        request=_http_request(),
         response=Response(),
         case_no="CASE-001",
         principal=AdminPrincipal(9, "registry-reader", "Registry Reader", "system_admin"),
@@ -320,6 +327,7 @@ def test_registry_historical_birth_preview_serializes_person_amounts_and_pending
     )
 
     response = preview_beclass_correction(
+        request=_http_request(),
         body=BeClassCorrectionPreviewRequest.model_validate({"changes": changes, "expected_version": 3}),
         case_no="CASE-001",
         principal=AdminPrincipal(9, "registry-writer", "Registry Writer", "system_admin"),
@@ -364,6 +372,7 @@ def test_registry_http_composition_allows_preassignment_terms_without_downstream
     )
 
     response = get_client_registry(
+        request=_http_request(),
         response=Response(),
         case_no="CASE-001",
         principal=AdminPrincipal(9, "registry-reader", "Registry Reader", "system_admin"),
@@ -441,6 +450,7 @@ def test_registry_refund_account_requires_edit_capability_and_detail_opt_in(monk
         raise ValueError("order_terms_incomplete")
 
     result = get_client_registry(
+        request=_http_request(),
         response=response, case_no="SYNTH-REFUND", principal=principal, include_refund_account=include,
         application=ClientRegistryQueryApplication(MySqlClientRegistryQueryRepository(connection)),
         order_terms=SimpleNamespace(query_registry=unavailable_terms),
@@ -466,7 +476,7 @@ def test_registration_identity_is_full_only_on_single_detail_and_overlay_null_do
     def unavailable(_):
         raise ValueError('order_terms_incomplete')
     response = Response()
-    result = get_client_registry(response=response, case_no='CASE-IDENTITY', principal=principal,
+    result = get_client_registry(request=_http_request(), response=response, case_no='CASE-IDENTITY', principal=principal,
         include_refund_account=False,
         application=ClientRegistryQueryApplication(MySqlClientRegistryQueryRepository(connection)),
         order_terms=SimpleNamespace(query_registry=unavailable)).data
@@ -521,6 +531,7 @@ def test_mysql_detail_to_http_exposes_service_type_for_direct_intake_repair(monk
         raise ValueError("order_terms_incomplete")
 
     response = get_client_registry(
+        request=_http_request(),
         response=Response(),
         case_no="SYNTH-REPAIR",
         principal=AdminPrincipal(9, "registry-reader", "Registry Reader", "system_admin"),
@@ -1007,7 +1018,7 @@ def test_change_history_preserves_optional_note_without_losing_actor_and_time(no
         def load_change_history(self, case_no):
             return ({'event_type': 'client_profile', 'label': '客戶資料更新', 'reason': note,
                      'actor': 'admin-1', 'occurred_at': datetime(2026, 10, 17, 8)},)
-    response = get_client_registry_change_history(case_no='CASE-001',
+    response = get_client_registry_change_history(request=_http_request(), case_no='CASE-001',
         principal=AdminPrincipal(9, 'registry-reader', 'Registry Reader', 'system_admin'),
         application=ClientRegistryQueryApplication(Repository()))
     assert response.data[0].reason == note.strip()

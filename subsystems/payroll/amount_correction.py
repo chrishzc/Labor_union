@@ -38,6 +38,8 @@ class PayrollAmountItem:
     effective_ntd: int
     actual_ntd: int
     remaining_ntd: int
+    staff_id: int | None = None
+    staff_union_no: str | None = None
 
 
 @dataclass(frozen=True)

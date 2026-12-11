@@ -8,8 +8,6 @@ from __future__ import annotations
 from datetime import date
 from dataclasses import asdict
 from typing import Literal
-import logging
-from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
@@ -20,7 +18,7 @@ from api.dependencies.operations_reports import (
     get_weekly_report_metrics_service,
     get_staff_performance_query,
 )
-from api.error_contracts import internal_query_error, typed_http_error
+from api.error_contracts import internal_query_error, query_correlation_id, typed_http_error
 from api.schemas.base import BaseResponse
 from api.schemas.operations_reports import (
     CaseStatisticsView,
@@ -40,7 +38,6 @@ from subsystems.reporting.staff_performance_export import export_staff_performan
 from api.schemas.staff_performance import StaffPerformanceReportView
 
 
-_logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/operations-reports", tags=["Operations Reports"])
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -64,9 +61,13 @@ def query_case_statistics(
     except ValueError as exc:
         if str(exc) == "case_statistics_period_invalid":
             raise typed_http_error(400, "validation", "case_statistics_period_invalid", "年度、季度或月份篩選無效。", "case-statistics") from exc
-        raise internal_query_error("case_statistics_source_invalid", "案件統計來源資料不完整。", "case-statistics") from exc
+        raise internal_query_error(
+            "case_statistics_source_invalid", "案件統計來源資料不完整。", query_correlation_id(request),
+        ) from exc
     except Exception as exc:
-        raise internal_query_error("case_statistics_query_failed", "案件統計查詢失敗。", "case-statistics") from exc
+        raise internal_query_error(
+            "case_statistics_query_failed", "案件統計查詢失敗。", query_correlation_id(request),
+        ) from exc
     return BaseResponse(data=view, message="Case intake statistics")
 
 
@@ -104,13 +105,13 @@ def query_weekly_operations_report(
         raise internal_query_error(
             "weekly_operations_report_source_invalid",
             "營運報表來源資料不完整。",
-            "weekly-operations-report",
+            query_correlation_id(request),
         ) from exc
     except Exception as exc:
         raise internal_query_error(
             "weekly_operations_report_internal_error",
             "營運報表查詢失敗。",
-            "weekly-operations-report",
+            query_correlation_id(request),
         ) from exc
     return BaseResponse(data=view, message="Weekly operations report")
 
@@ -143,13 +144,13 @@ def export_weekly_operations_report_xlsx(
         raise internal_query_error(
             "weekly_operations_report_export_source_invalid",
             "營運報表來源資料不完整。",
-            "weekly-operations-report-export",
+            query_correlation_id(request),
         ) from exc
     except Exception as exc:
         raise internal_query_error(
             "weekly_operations_report_export_internal_error",
             "營運報表匯出失敗。",
-            "weekly-operations-report-export",
+            query_correlation_id(request),
         ) from exc
     filename = f"operations-report-{report.start_date}_{report.end_date}.xlsx"
     return StreamingResponse(
@@ -305,6 +306,7 @@ def _slots_dict(value) -> dict[str, object]:
     response_model=BaseResponse[list[WeeklyReportMetricView]],
 )
 def list_weekly_report_metrics(
+    request: Request,
     start_date: date = Query(...),
     end_date: date = Query(...),
     principal: AdminPrincipal = Depends(require_admin),
@@ -327,7 +329,7 @@ def list_weekly_report_metrics(
         raise internal_query_error(
             "weekly_report_metrics_query_failed",
             "每週推廣與詢問數值查詢失敗。",
-            "weekly-report-metrics",
+            query_correlation_id(request),
         ) from exc
 
 
@@ -336,6 +338,7 @@ def list_weekly_report_metrics(
     response_model=BaseResponse[WeeklyReportMetricView],
 )
 def save_weekly_report_metric(
+    request: Request,
     week_start_date: date,
     payload: SaveWeeklyReportMetricRequest,
     principal: AdminPrincipal = Depends(require_admin),
@@ -361,7 +364,7 @@ def save_weekly_report_metric(
         raise internal_query_error(
             "weekly_report_metric_save_failed",
             "每週推廣與詢問數值儲存失敗。",
-            "weekly-report-metrics",
+            query_correlation_id(request),
         ) from exc
 
 
@@ -375,11 +378,10 @@ def _performance_candidate(request, query, year, period, month, quarter, staff_i
 
 
 def _performance_error(request: Request, exc: Exception, *, exporting: bool = False):
-    correlation_id = getattr(request.state, "correlation_id", None) or uuid4().hex
+    correlation_id = query_correlation_id(request)
     if isinstance(exc, ValueError) and str(exc) in {"staff_performance_period_invalid", "staff_performance_sort_invalid", "staff_performance_staff_not_found"}:
         return typed_http_error(400, "validation", str(exc), "請確認統計期間及月嫂篩選。", correlation_id)
     operation = "export" if exporting else "query"
-    _logger.exception("Staff performance %s failed; correlation_id=%s", operation, correlation_id)
     message = "月嫂表現分析匯出失敗，請重試。" if exporting else "月嫂表現分析載入失敗，請重新查詢。"
     return internal_query_error(f"staff_performance_{operation}_failed", message, correlation_id)
 

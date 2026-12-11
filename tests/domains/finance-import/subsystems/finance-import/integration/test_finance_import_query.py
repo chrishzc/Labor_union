@@ -305,6 +305,8 @@ def test_bank_transactions_search_matches_associated_case_and_variants() -> None
 
     assert len(cursor.queries) >= 1
     sql, params = cursor.queries[0]
+    assert "CONCAT_WS(' ', s.union_no, s.name)" in sql
+    assert "e.finance_import_row_id=bank_rows.row_id AND e.staff_id=s.id" in sql
     assert "proofs.case_no" in sql
     assert "classification_evidence" in sql
     assert "target_identities" in sql
@@ -616,8 +618,8 @@ class _EnrichCursor:
         sql = " ".join(statement.split())
         if "SELECT name FROM clients WHERE id=%s" in sql:
             self._one = {"name": "林小美"} if params == (7,) else None
-        elif "SELECT name FROM staff WHERE id=%s" in sql:
-            self._one = {"name": "陳月嫂"} if params == (19,) else None
+        elif "SELECT name,union_no FROM staff WHERE id=%s" in sql:
+            self._one = {"name": "陳月嫂", "union_no": "E019"} if params == (19,) else None
         elif "SELECT c.name FROM orders o JOIN clients c" in sql:
             self._one = {"name": "林小美"} if params == ("115000001",) else None
         elif "FROM client_legacy_virtual_accounts mapping" in sql:
@@ -1235,6 +1237,9 @@ def test_enrich_bank_transactions_populates_counterparty_and_cases_for_pending_r
     assert cross_month["reconciliation_unavailable_reason"] == "no_same_month_items"
 
 
+    assert [(item["staff_id"], item["staff_union_no"]) for item in items] == [
+        (None, None), (None, None), (19, "E019"),
+    ]
     assert [(item["counterparty_name"], item["cases"]) for item in items] == [
         ("新竹市政府", []),
         ("林小美", ["115000001"]),
@@ -1264,8 +1269,8 @@ def test_bank_transactions_populates_purpose_review_for_outgoing_rows() -> None:
                 return {"total": 1}
             if "SELECT client_id,staff_id,EXISTS" in self.last_sql:
                 return {"client_id": 7, "staff_id": 19}
-            if "SELECT name FROM staff WHERE id=%s" in self.last_sql:
-                return {"name": "陳月嫂"}
+            if "SELECT name,union_no FROM staff WHERE id=%s" in self.last_sql:
+                return {"name": "陳月嫂", "union_no": "E019"}
             if "SELECT name FROM clients WHERE id=%s" in self.last_sql:
                 return {"name": "林小美"}
             if "SELECT c.name FROM orders o JOIN clients c" in self.last_sql:

@@ -45,7 +45,7 @@ export const FinanceBankTransactionPageSchema = z.strictObject({
     dispatch_reason: z.string().nullish(),
     recorded_client_receipt_review: FinanceClientReceiptReviewSchema.nullish(),
     recorded_pending_reason: z.string().nullish(),
-    reference: z.string(), counterparty_name: z.string().nullable(), cases: z.array(z.string()),
+    staff_id:z.number().int().nullish(), staff_union_no:z.string().nullish(), reference: z.string(), counterparty_name: z.string().nullable(), cases: z.array(z.string()),
     reconciliation_target: z.strictObject({
       case_no: z.string(), obligation_identities: z.array(z.string()), staff_id: z.number().int().positive().nullable(),
       requires_selection: z.boolean().optional(),

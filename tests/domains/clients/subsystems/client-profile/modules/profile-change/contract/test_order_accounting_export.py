@@ -3,6 +3,7 @@
 from datetime import date
 from io import BytesIO
 
+from fastapi import Request
 from openpyxl import load_workbook
 import pytest
 
@@ -156,6 +157,7 @@ def test_export_keeps_fixed_hcm_columns_and_native_excel_value_types():
 
 def test_export_route_returns_authenticated_xlsx_download():
     response = export_client_registry_order_accounting(
+        request=Request({"type": "http"}),
         query=None,
         multi_birth_count=None,
         order_status=None,
@@ -367,7 +369,7 @@ def test_order_accounting_workbook_forces_string_data_type_on_formula_prefix_tex
 
 
 def test_registry_export_routes_distinguish_input_422_from_repository_500():
-    from fastapi import FastAPI
+    from fastapi import Request, FastAPI
     from fastapi.testclient import TestClient
     from api.dependencies.admin_auth import require_registry_reader
     from api.dependencies.client_registry import (

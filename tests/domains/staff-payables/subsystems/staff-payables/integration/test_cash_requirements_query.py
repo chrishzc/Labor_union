@@ -5,6 +5,7 @@ from datetime import date
 from decimal import Decimal
 
 import pytest
+from fastapi import Request
 
 from shared_kernel.money import MoneyNTD
 from subsystems.staff_payables.accounts_payable_export import CaseStaffPayableAuditItem
@@ -132,7 +133,7 @@ def test_cash_response_preserves_owner_payment_status():
         staff("paid", balance=0, disposition="paid_or_settled", payment_status="paid"),
         staff("settled", balance=0, disposition="paid_or_settled", payment_status="settled"),
     )))
-    response = query_accounts_payable_cash_requirements(page_size=100, after_case_no=None,
+    response = query_accounts_payable_cash_requirements(request=Request({"type": "http"}), page_size=100, after_case_no=None,
         principal=SimpleNamespace(), application=SimpleNamespace(query=lambda **_: page))
     rows = response.model_dump()["data"]["rows"]
     assert [row["payment_status"] for row in rows] == ["pending", "partially_paid", "paid", "settled"]
