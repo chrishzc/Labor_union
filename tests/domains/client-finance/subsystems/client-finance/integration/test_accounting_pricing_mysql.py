@@ -2818,12 +2818,13 @@ def test_historical_accounting_saves_initial_partial_service_facts_without_inven
 
 def _seed_single_historical_accounting_correction(
     case_no: str, *, original_hours_per_day: int, identity: str = '一般市民', subsidy_cap: int | None = None,
+    client_hourly_rate: int = 200,
 ) -> tuple[int, int]:
     person = seed_historical_accounting_case(case_no, identity, 96, subsidy_cap, with_staff=True)
     assert person is not None
     staff_id, assignment_id = map(int, person)
     with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
-        _seed_historical_total_original_rate(cursor, case_no)
+        _seed_historical_total_original_rate(cursor, case_no, hourly_rate=client_hourly_rate)
         cursor.execute(
             "UPDATE orders SET actual_start_date='2026-10-01',service_hours_per_day=%s,"
             "service_end_time=%s WHERE case_no=%s",
@@ -3191,7 +3192,9 @@ def test_historical_accounting_confirmed_split_rebuilds_unpaid_unsplit_payable(
     from subsystems.payroll.historical_baseline_obligation_sync import synchronize_historical_payroll
 
     case_no = 'hist-split-rebuild-' + uuid4().hex[:12]
-    original_staff, _ = _seed_single_historical_accounting_correction(case_no, original_hours_per_day=8)
+    original_staff, _ = _seed_single_historical_accounting_correction(
+        case_no, original_hours_per_day=8, client_hourly_rate=300,
+    )
     with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
         ensure_nas_procedures(connection)
         cursor.execute("UPDATE orders SET service_days=30,actual_end_date='2026-10-30' WHERE case_no=%s", (case_no,))
@@ -3204,6 +3207,10 @@ def test_historical_accounting_confirmed_split_rebuilds_unpaid_unsplit_payable(
         old_identity = cursor.fetchone()['obligation_identity']
         cursor.execute('SELECT 1 FROM staff_obligation_installments WHERE obligation_identity=%s', (old_identity,))
         assert not cursor.fetchall()
+        _historical_original_obligation(
+            cursor, case_no, case_no + ':gross-first', obligation_type='first',
+            amount=72000, original_amount=72000,
+        )
         MySqlAccountingWorkspaceState(connection).append_subsidy_plan(case_no, 1, 'split', 'test', case_no + ':split')
         handoff = query_subsidy_payable_handoff(connection, case_no)
         subsidy = handoff.subsidy_ntd
@@ -3507,19 +3514,19 @@ def test_historical_accounting_completed_birth_forward_reverse_uses_bound_policy
         connection.close()
 
 
-def _seed_historical_total_original_rate(cursor, case_no):
+def _seed_historical_total_original_rate(cursor, case_no, *, hourly_rate=200):
     source = case_no + ':original-terms'
     cursor.execute(
         "INSERT INTO client_payment_terms_events(case_no,policy_version,client_hourly_rate_ntd,"
         "deposit_service_days,deposit_due_date,first_payment_due_date,expected_account_version,"
         "source_event_identity,idempotency_key,actor,reason) "
-        "VALUES(%s,'historical-total-fixture',200,0,'2026-09-29','2026-09-30',0,%s,%s,"
-        "'synthetic','historical T parity')", (case_no, source, source))
+        "VALUES(%s,'historical-total-fixture',%s,0,'2026-09-29','2026-09-30',0,%s,%s,"
+        "'synthetic','historical T parity')", (case_no, hourly_rate, source, source))
     cursor.execute(
         "INSERT INTO client_payment_terms(case_no,policy_version,client_hourly_rate_ntd,"
         "deposit_service_days,deposit_due_date,first_payment_due_date,current_event_id) "
-        "VALUES(%s,'historical-total-fixture',200,0,'2026-09-29','2026-09-30',%s)",
-        (case_no, cursor.lastrowid))
+        "VALUES(%s,'historical-total-fixture',%s,0,'2026-09-29','2026-09-30',%s)",
+        (case_no, hourly_rate, cursor.lastrowid))
 
 
 def _seed_current_financial_generation(
