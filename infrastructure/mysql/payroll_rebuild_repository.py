@@ -293,11 +293,7 @@ def fill_completed_payroll_gaps(connection, case_no, *, actor, key, correlation_
         due_date = projected_due
         actual_end = order["actual_end_date"]
         if actual_end is not None and _is_projectable_due_date(due_date):
-            if (due_date is not None or identity == "非市民" or full_subsidy is False
-                    or (scheme == "split" and full_subsidy is True)):
-                due_date = funding_due_date(
-                    actual_end, directly_subsidized=full_subsidy is True,
-                )
+            due_date = funding_due_date(actual_end, directly_subsidized=full_subsidy is True)
         workflow = PayrollRebuildWorkflow(repository, lambda: MySqlUnitOfWork(connection))
         result = workflow.backfill_completed_in_unit_of_work(
             replace(facts, staff_payment_due_date=due_date), owners,

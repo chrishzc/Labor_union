@@ -387,3 +387,32 @@ def test_faq_delete_route_requires_manage_and_returns_owner_conflict(
         assert result.json()["detail"]["code"] == "knowledge_faq_delete_published"
     else:
         assert result.json()["item_id"] == 41
+
+
+def test_faq_publish_stale_version_preserves_conflict_through_global_boundary(monkeypatch) -> None:
+    from api.exception_handlers import install_typed_error_handlers
+
+    def publish(command):
+        assert command.expected_version == ExpectedVersion(3)
+        raise RuntimeError("knowledge_item_version_conflict")
+
+    monkeypatch.setattr(
+        knowledge_routes, "get_knowledge_application",
+        lambda: SimpleNamespace(publish_and_request_index=publish),
+    )
+    app = FastAPI()
+    app.include_router(knowledge_routes.router)
+    install_typed_error_handlers(app)
+    app.dependency_overrides[require_admin] = lambda: AdminPrincipal(7, "fixture", "fixture", "line_agent")
+    with TestClient(app) as client:
+        result = client.post(
+            "/api/v1/knowledge/items/41/publish",
+            json={"expected_version": 3, "reason": "fixture publication"},
+            headers={"Idempotency-Key": "publish-41", "X-Correlation-ID": "publish-41-correlation"},
+        )
+    assert result.status_code == 409, result.text
+    error = result.json()["detail"]["error"]
+    assert error["code"] == "knowledge_item_version_conflict"
+    assert error["category"] == "conflict"
+    assert error["retryable"] is False
+    assert "其他人更新" in error["message"]

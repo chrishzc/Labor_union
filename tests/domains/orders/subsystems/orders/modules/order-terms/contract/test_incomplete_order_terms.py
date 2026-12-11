@@ -157,7 +157,9 @@ class _QueryCursor(_OrderCursor):
     def execute(self, sql, parameters):
         assert sql.startswith("SELECT ")
         assert "FOR UPDATE" not in sql
-        if "FROM scheduling_aggregates " in sql and self.row.get("scheduled"):
+        if "FROM orders o JOIN clients" in sql:
+            super().execute(sql, parameters)
+        elif "FROM scheduling_aggregates " in sql and self.row.get("scheduled"):
             self.current = {
                 "case_no": self.row["case_no"], "aggregate_version": 3,
                 "generation_counter": 1, "effective_generation_id": 20,
@@ -266,3 +268,25 @@ def test_mutation_facts_use_lifecycle_for_started_schedule(order_row, status, st
 
     assert result.scheduling.segments
     assert result.scheduling.service_started is started
+
+
+@pytest.mark.parametrize('override', [None, '', ' \t '])
+@pytest.mark.parametrize('survey', [None, '單胞胎', '雙胞胎'])
+def test_missing_birth_override_inherits_survey_without_inventing_formal_data(override, survey):
+    from infrastructure.mysql.case_architecture_bootstrap_repository import _effective_multi_birth_count
+    from infrastructure.mysql.pricing_configuration_repository import _twins_from_source
+
+    row = {
+        'effective_values_json': {'multi_birth_count': override},
+        'survey_details': {'特殊計費:胎數': survey} if survey else {},
+    }
+    assert _effective_multi_birth_count(row) == survey
+    assert _twins_from_source(row, ambiguous=False) is (survey == '雙胞胎')
+
+
+@pytest.mark.parametrize('value', ['三胞胎', 2, ['雙胞胎']])
+def test_a_nonempty_invalid_birth_override_is_not_treated_as_missing(value):
+    from infrastructure.mysql.case_architecture_bootstrap_repository import _effective_multi_birth_count
+
+    with pytest.raises(ValueError, match='beclass_multi_birth_count_invalid'):
+        _effective_multi_birth_count({'effective_values_json': {'multi_birth_count': value}})

@@ -1899,4 +1899,19 @@ def test_unpaid_due_date_backfill_is_repeatable_and_never_changes_amounts(connec
             "staff_payment_due_date": date(2026, 11, 15),
         }
         assert not any(vars(sync_unpaid_case_due_dates(cursor, _CASE_NO, only_missing=True)).values())
+
+        # Missing dates alone are repairable, but a staff owner's manual
+        # override also protects dates from later automatic maintenance.
+        cursor.execute(
+            "INSERT INTO payroll_amount_controls "
+            "(obligation_identity,case_no,amount_mode,computed_ntd,effective_ntd) "
+            "VALUES(%s,%s,'manual',%s,%s) ON DUPLICATE KEY UPDATE amount_mode='manual'",
+            (identity, _CASE_NO, original, original),
+        )
+        cursor.execute("UPDATE orders SET staff_payment_due_date=NULL WHERE case_no=%s", (_CASE_NO,))
+        cursor.execute("UPDATE staff_obligations SET due_date=NULL WHERE obligation_identity=%s", (identity,))
+        guarded = sync_unpaid_case_due_dates(cursor, _CASE_NO, only_missing=True)
+        assert guarded.orders == guarded.staff_obligations == guarded.installments == 0
+        cursor.execute("SELECT due_date,amount_due_ntd FROM staff_obligations WHERE obligation_identity=%s", (identity,))
+        assert cursor.fetchone() == {"due_date": None, "amount_due_ntd": original}
     assert cash_snapshot(connection) == cash

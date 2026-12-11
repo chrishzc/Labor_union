@@ -1670,6 +1670,16 @@ def test_manual_split_validates_each_staff_allocation_with_mock_db(monkeypatch, 
                         lambda *a, **kw: SimpleNamespace(service_completed=True, staff_subsidy_reason=None))
     monkeypatch.setattr(client_difference_repository, "reconcile_refund_at_service_completion", lambda *a, **kw: None)
     monkeypatch.setattr(subsidy_confirmation_repository, "_subsidy_plan_freeze_state", lambda *a, **kw: False)
+
+    # The independent date-sync owner is exercised against disposable MySQL.
+    from infrastructure.mysql import accounting_due_date
+
+    def sync_dates(cursor, case_no, *, completed, actor):
+        assert isinstance(cursor, Cursor)
+        assert case_no == "PLAN-CASE" and completed and actor
+        return accounting_due_date.DueDateChanges()
+
+    monkeypatch.setattr(accounting_due_date, "sync_unpaid_case_due_dates", sync_dates)
     workspace.subsidy_plan_preview = partial(preview_manual_subsidy_plan, connection)
     workspace.subsidy_plan_apply = partial(apply_manual_subsidy_plan, connection)
 

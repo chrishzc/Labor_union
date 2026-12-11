@@ -19,13 +19,14 @@ function response(payload: unknown): Response {
 }
 
 describe('line identity runtime config client', () => {
-  it('接受封閉 envelope 並只回傳 origin', async () => {
+  it.each(['1234567890-schedule', null])('接受排班 LIFF id %s 並正規化公開 origin', async staffScheduleLiffId => {
     vi.stubGlobal('fetch', vi.fn(async () => response({
       success: true,
       message: 'Success',
       data: {
         liff_id: '1234567890-example',
         public_base_url: 'https://line-test.example.dev/',
+        staff_schedule_liff_id: staffScheduleLiffId,
       },
       error: null,
     })));
@@ -33,14 +34,18 @@ describe('line identity runtime config client', () => {
     await expect(getLineIdentityRuntimeConfig()).resolves.toEqual({
       liff_id: '1234567890-example',
       public_base_url: 'https://line-test.example.dev',
+      staff_schedule_liff_id: staffScheduleLiffId,
     });
   });
 
-  it('拒絕缺欄位或多欄位的 runtime config', async () => {
+  it.each([
+    { public_base_url: 'https://line-test.example.dev', staff_schedule_liff_id: null },
+    { liff_id: '1234567890-example', public_base_url: null, staff_schedule_liff_id: null, unexpected: true },
+  ])('拒絕缺必要欄位或多欄位的 runtime config %#', async data => {
     vi.stubGlobal('fetch', vi.fn(async () => response({
       success: true,
       message: 'Success',
-      data: { public_base_url: 'https://line-test.example.dev', unexpected: true },
+      data,
       error: null,
     })));
 

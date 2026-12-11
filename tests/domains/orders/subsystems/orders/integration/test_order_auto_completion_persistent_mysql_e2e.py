@@ -263,6 +263,13 @@ def test_completion_after_client_receipt_only_fills_payroll_gaps(scenario):
                 correlation_id=request.correlation_id,
             )
         with connection.cursor() as cursor:
+            if scenario in {"missing-date", "client-portion", "manual"}:
+                # Reproduce a persisted legacy gap: today's rebuild already projects these dates.
+                cursor.execute("UPDATE orders SET staff_payment_due_date=NULL WHERE case_no=%s", (case_no,))
+                cursor.execute(
+                    "UPDATE staff_obligations SET due_date=NULL WHERE case_no=%s AND obligation_kind='service_pay'",
+                    (case_no,),
+                )
             cursor.execute("SELECT obligation_identity,due_date FROM staff_obligations WHERE case_no=%s", (case_no,))
             old = cursor.fetchone()
             if scenario in {"missing-date", "client-portion", "manual"}:
@@ -366,7 +373,7 @@ def test_completion_after_client_receipt_only_fills_payroll_gaps(scenario):
         )
         payables = cursor.fetchall()
         expected_due = (
-            None if scenario in {"unknown-funding", "manual", "root", "missing-rate"}
+            None if scenario in {"manual", "root", "missing-rate"}
             else original_date if scenario == "paid" else date(2026, 9, 15)
         )
         if scenario in {"root", "missing-rate"}:

@@ -180,9 +180,12 @@ def _sync_staff_dates(
         (case_no,),
     )
     roots = tuple(cursor.fetchall())
-    if any(row["paid"] for row in roots):
-        # Do not move the aggregate payment date after any part of Staff's
-        # payable history has been posted.
+    from infrastructure.mysql.accounting_freeze import is_staff_payroll_accounting_frozen
+
+    if (any(row["paid"] for row in roots)
+            or is_staff_payroll_accounting_frozen(cursor, case_no, lock=True)):
+        # Client receipts alone do not freeze payroll dates; staff-side
+        # overrides, frozen holiday totals and payout evidence do.
         return 0, 0, 0
     client_due = funding_due_date(end, directly_subsidized=False)
     subsidy_due = funding_due_date(end, directly_subsidized=True)

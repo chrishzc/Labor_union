@@ -128,6 +128,10 @@ def project_order_information(raw_payload: object, corrections: object = None) -
     )
 
 
+def is_unset_multi_birth_count(value: object) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
 def _with_corrections(
     projection: OrderInformationProjection,
     corrections: object,
@@ -140,6 +144,8 @@ def _with_corrections(
         if field not in effective:
             continue
         value = effective[field]
+        if field == "multi_birth_count" and is_unset_multi_birth_count(value):
+            continue
         if field == "multi_birth_count" and (not isinstance(value, str) or value not in VALID_MULTI_BIRTH_COUNTS):
             values[field] = None
             issues[field] = "invalid"

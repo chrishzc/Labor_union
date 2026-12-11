@@ -5,7 +5,8 @@ import { notificationTasksClient, type NotificationItem } from '../../../../../.
 import { lineDeliveryQueryClient } from '../../../../../../api/line_delivery/line_delivery_query_client';
 import type { LineDeliveryDetail } from '../../../../../../api/line_delivery/line_delivery_query_schemas';
 import { mapLineDeliveryQueryError } from '../../../../../../api/line_delivery/line_delivery_query_errors';
-import { ApiHttpError } from '../../../../../../api/shared/typed_errors';
+import { LineDeliveryTaskActions } from '../../../../../../components/LineDeliveryTaskActions';
+import { ApiHttpError, ApiTimeoutError, type GlobalTypedError } from '../../../../../../api/shared/typed_errors';
 import { transport } from '../../../../../../api/shared/transport';
 import { sessionClient } from '../../../../../../api/auth/session_client';
 
@@ -121,4 +122,130 @@ it('舊通知異常連結核對原通知，待補齊時提供修正入口而非�
   expect(screen.getByRole('link', { name: '本案案件群組設定' })).toHaveAttribute('href', expect.stringContaining('116000001'));
   expect(screen.queryByRole('button', { name: '補送通知' })).not.toBeInTheDocument();
   expect(post).not.toHaveBeenCalled();
+});
+
+function typedRejection(status: number, category: GlobalTypedError['category'], code: string, message: string) {
+  return new ApiHttpError(status, code, message, false, undefined, {
+    category, code, message, field_errors: [], domain_blockers: [], retryable: false,
+    correlation_id: 'request-correlation', current_version: null,
+  });
+}
+
+it.each([
+  [409, 'conflict', 'conflict', '資料版本或目前狀態發生衝突'],
+  [422, 'validation', 'request_validation_error', '請求欄位不符合契約'],
+  [404, 'not_found', 'resource_not_found', '找不到要求的資源'],
+] as const)('重送確定被拒 %s 時先讀回，只有承辦再次操作才使用新鍵', async (status, category, code, message) => {
+  const read = vi.spyOn(lineDeliveryQueryClient, 'detail').mockResolvedValue(taskDetail());
+  const onCommitted = vi.fn().mockResolvedValue(undefined);
+  const post = vi.spyOn(transport, 'post')
+    .mockRejectedValueOnce(typedRejection(status, category, code, message))
+    .mockResolvedValue({ data: { task_id: 7, status: 'pending' } });
+  render(<LineDeliveryTaskActions id={7} onCommitted={onCommitted} />);
+  fireEvent.click(await screen.findByRole('button', { name: '重送訊息' }));
+  const alert = await screen.findByRole('alert');
+  expect(alert).toHaveTextContent('本次操作未套用');
+  expect(alert).toHaveTextContent(message);
+  expect(alert).toHaveTextContent(code);
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+  expect(sessionStorage.getItem('line-delivery-retry:7')).toBeNull();
+  expect(post).toHaveBeenCalledTimes(1);
+  expect(onCommitted).not.toHaveBeenCalled();
+  fireEvent.click(await screen.findByRole('button', { name: '重送訊息' }));
+  await waitFor(() => expect(post).toHaveBeenCalledTimes(2));
+  expect(post.mock.calls[1][1]).not.toEqual(post.mock.calls[0][1]);
+});
+
+it('確認結清遭寄送中衝突，保留原因但不得用舊識別重放', async () => {
+  const pending = taskDetail('pending');
+  pending.handling.allowed_actions = ['cancel'];
+  const processing = taskDetail('processing');
+  processing.handling.allowed_actions = [];
+  const read = vi.spyOn(lineDeliveryQueryClient, 'detail').mockResolvedValueOnce(pending).mockResolvedValue(processing);
+  const post = vi.spyOn(transport, 'post')
+    .mockRejectedValue(typedRejection(409, 'conflict', 'conflict', '資料版本或目前狀態發生衝突'));
+  render(<LineDeliveryTaskActions id={7} onCommitted={vi.fn()} />);
+  fireEvent.click(await screen.findByRole('button', { name: '不再寄送／結清' }));
+  fireEvent.change(screen.getByRole('textbox', { name: '結清原因（選填）' }), {target:{value:'已電話通知'}});
+  fireEvent.click(screen.getByRole('button', { name: '確認結清寄送工作' }));
+  expect(await screen.findByText('寄送中')).toBeVisible();
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(sessionStorage.getItem('line-delivery-close:7')).toBeNull();
+  expect(screen.queryByRole('button', { name: '核對前次結清結果' })).not.toBeInTheDocument();
+  expect(post).toHaveBeenCalledTimes(1);
+});
+
+it('重送已受理但摘要讀回失敗時，重新核對只讀取、不重送', async () => {
+  const pending = taskDetail('pending');
+  pending.handling.allowed_actions = [];
+  const read = vi.spyOn(lineDeliveryQueryClient, 'detail').mockResolvedValueOnce(taskDetail()).mockResolvedValue(pending);
+  const post = vi.spyOn(transport, 'post').mockResolvedValue({ data: { task_id: 7, status: 'pending' } });
+  const onCommitted = vi.fn().mockRejectedValue(new Error('summary reload'));
+  render(<LineDeliveryTaskActions id={7} onCommitted={onCommitted} />);
+  fireEvent.click(await screen.findByRole('button', { name: '重送訊息' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('操作已受理，但未能更新相關畫面');
+  expect(screen.getByText(/已受理重送/)).toBeVisible();
+  expect(await screen.findByText('待寄送')).toBeVisible();
+  expect(sessionStorage.getItem('line-delivery-retry:7')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '重新核對寄送工作' }));
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+  expect(post).toHaveBeenCalledTimes(1);
+});
+
+it.each([408, 429, 503, 'decode'] as const)('重送 %s 的結果未明時保留同鍵跨掛載重試', async (failure) => {
+  vi.spyOn(lineDeliveryQueryClient, 'detail').mockResolvedValue(taskDetail());
+  const post = vi.spyOn(transport, 'post');
+  if (failure === 'decode') post.mockResolvedValueOnce({ data: { task_id: 999, status: 'pending' } });
+  else post.mockRejectedValueOnce(new ApiHttpError(failure, 'unavailable', 'unknown', true));
+  post.mockResolvedValue({ data: { task_id: 7, status: 'pending' } });
+  const onCommitted = vi.fn().mockResolvedValue(undefined);
+  const first = render(<LineDeliveryTaskActions id={7} onCommitted={onCommitted} />);
+  const retry = () => screen.findByRole('button', { name: '重送訊息' });
+  fireEvent.click(await retry());
+  expect(await screen.findByRole('alert')).toHaveTextContent('尚未確認操作完成');
+  expect(onCommitted).not.toHaveBeenCalled();
+  const key = sessionStorage.getItem('line-delivery-retry:7');
+  expect(key).toBeTruthy();
+  first.unmount();
+  render(<LineDeliveryTaskActions id={7} onCommitted={onCommitted} />);
+  fireEvent.click(await retry());
+  await waitFor(() => expect(post).toHaveBeenCalledTimes(2));
+  expect(post.mock.calls[1][1]).toEqual(post.mock.calls[0][1]);
+  expect(post.mock.calls[1][1]).toMatchObject({ idempotency_key: key });
+});
+
+it.each([
+  [403, 'forbidden', 'permission_denied', '沒有權限核對寄送工作'],
+  [404, 'not_found', 'resource_not_found', '找不到要求的資源'],
+  [409, 'idempotency_mismatch', 'idempotency_mismatch', '操作識別不符'],
+] as const)('逾時後重新開頁遇 %s，不把原操作當成未套用，也不換鍵', async (status, category, code, message) => {
+  vi.spyOn(lineDeliveryQueryClient, 'detail').mockResolvedValue(taskDetail());
+  const onCommitted = vi.fn().mockResolvedValue(undefined);
+  const post = vi.spyOn(transport, 'post')
+    .mockRejectedValueOnce(new ApiTimeoutError(1000, '逾時'))
+    .mockRejectedValueOnce(typedRejection(status, category, code, message))
+    .mockResolvedValue({ data: { task_id: 7, status: 'pending' } });
+  const first = render(<LineDeliveryTaskActions id={7} onCommitted={onCommitted} />);
+  const retry = () => screen.findByRole('button', { name: '重送訊息' });
+  fireEvent.click(await retry());
+  expect(await screen.findByRole('alert')).toHaveTextContent('尚未確認操作完成');
+  const key = sessionStorage.getItem('line-delivery-retry:7');
+  expect(key).toBeTruthy();
+  first.unmount();
+
+  render(<LineDeliveryTaskActions id={7} onCommitted={onCommitted} />);
+  fireEvent.click(await retry());
+  const alert = await screen.findByRole('alert');
+  expect(alert).toHaveTextContent(message);
+  expect(alert).toHaveTextContent('尚未確認操作完成');
+  expect(alert).not.toHaveTextContent('本次操作未套用');
+  expect(onCommitted).not.toHaveBeenCalled();
+  expect(sessionStorage.getItem('line-delivery-retry:7')).toBe(key);
+  expect(post.mock.calls[1][1]).toEqual(post.mock.calls[0][1]);
+
+  fireEvent.click(await retry());
+  await waitFor(() => expect(onCommitted).toHaveBeenCalledTimes(1));
+  expect(post).toHaveBeenCalledTimes(3);
+  expect(post.mock.calls[2][1]).toEqual(post.mock.calls[0][1]);
+  expect(sessionStorage.getItem('line-delivery-retry:7')).toBeNull();
 });

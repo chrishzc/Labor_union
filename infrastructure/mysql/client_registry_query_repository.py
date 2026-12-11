@@ -16,7 +16,11 @@ from subsystems.client_profile.registry_filters import (
     FIELD_KINDS, RegistryColumnFilter, RegistryFilterField, RegistryFilterOptions,
 )
 
-from domains.case_import.order_information import ORDER_INFORMATION_KEYS, project_order_information
+from domains.case_import.order_information import (
+    ORDER_INFORMATION_KEYS,
+    is_unset_multi_birth_count,
+    project_order_information,
+)
 from domains.clients.profile import can_reclassify_client
 from infrastructure.mysql.accounting_due_date import effective_end_date_sql
 from infrastructure.mysql.effective_case_service_rate import BIRTH_COUNT_JOINS, BIRTH_COUNT_SQL
@@ -369,6 +373,8 @@ class MySqlClientRegistryQueryRepository:
             )
             for field in order_information_values:
                 if field in effective_values:
+                    if field == "multi_birth_count" and is_unset_multi_birth_count(effective_values[field]):
+                        continue
                     order_information_values[field] = effective_values[field]
                     order_information_issues.pop(field, None)
             beclass_values["multi_birth_count"] = order_information_values.get("multi_birth_count")
