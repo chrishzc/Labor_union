@@ -18,6 +18,9 @@ class Repository:
         self.calls: list[tuple[str, str]] = []
         self.pages: list[str] = []
 
+    def count_root_or_settled(self) -> int:
+        return 3
+
     def candidates(self, after: str, limit: int) -> tuple[str, ...]:
         self.pages.append(after)
         return tuple(case for case in ("A", "B", "C", "D") if case > after)[:limit]
@@ -63,8 +66,10 @@ def test_production_route_requires_finance_write_permission_and_returns_no_store
         assert response.status_code == 200
         assert response.headers["Cache-Control"] == "no-store"
         assert response.json()["success"] is True
-        assert response.json()["data"] == {
-            "scanned_open_cases": 4, "updated_cases": 1, "skipped_root_settled_cases": 1,
+        data = response.json()["data"]
+        assert data.pop("as_of")
+        assert data == {
+            "scanned_open_cases": 4, "scanned_cases": 4, "skipped_root_or_settled_cases": 3, "updated_cases": 1, "skipped_root_settled_cases": 1,
             "updated_order_due_dates": 1, "updated_staff_obligations": 2, "updated_installments": 2,
             "updated_refunds": 1, "failed_cases": 1,
             "rebalanced_installments": 0, "synced_projections": 0, "blocked_settlement_cases": [],

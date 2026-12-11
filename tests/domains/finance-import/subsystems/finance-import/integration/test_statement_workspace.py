@@ -501,6 +501,7 @@ def _monthly_query():
         def recognitions(self,start,end):return ()
         def case_categories(self): return {"S1":"subsidy", "S2":"subsidy", "N1":"non_citizen", "H1":"subsidy"}
         def reporting_cases(self, start, end): return tuple(items)
+        def prior_receivable_cases(self, before): return tuple(items)
         def historical_markers(self): return ("H1",)
         def bank_facts(self, start, end): return (
             AccountingBankFact("bank:1", "2026-10-10", "in", 9000, ("S1",)),
@@ -2485,11 +2486,22 @@ def test_confirmed_scheme_projects_customer_collection_across_list_drawer_and_mo
     source = SimpleNamespace(
         case_categories=lambda: {case_no: "subsidy"}, historical_markers=lambda: (),
         reporting_cases=lambda *args: (case_no,),
+        prior_receivable_cases=lambda _: (case_no,),
+        bank_facts=lambda *_: (), recognitions=lambda *_: (),
     )
-    monthly = MonthlyAccountingQuery(source, workspace.query).receivables("2026-10", "all")
+    from datetime import date
+
+    query = MonthlyAccountingQuery(source, workspace.query)
+    monthly = query.receivables("2026-10", "all")
     assert sum(row.expected_ntd for row in monthly.items) == month_expected
     assert sum(row.remaining_ntd for row in monthly.items) == remaining
     assert sum(row.actual_ntd for row in monthly.items) == received
+
+    prior = query.query("2026-11", "2026-11", "all", today=date(2026, 11, 1))
+    assert prior.prior_overdue_receivable_ntd == remaining
+    if remaining == 0:
+        assert prior.prior_overdue_receivable_count == 0
+        assert prior.earliest_prior_overdue_month is None
 
     app = FastAPI()
     app.include_router(router)
@@ -2633,3 +2645,30 @@ def test_finance_case_list_status_filter_is_applied_before_pagination_and_failur
             assert page["total_count"] == len(numbers)
             assert [entry["order"]["case_no"] for entry in page["items"]] == numbers
         assert client.get("/accounting/case-list?order_status=bogus").status_code == 422
+
+
+def test_monthly_prior_overdue_excludes_paid_root_category_and_today():
+    from dataclasses import replace
+    from datetime import date
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem
+
+    query, _ = _monthly_query()
+    original_query = query.case_query
+
+    def case_query(case_no):
+        original = original_query(case_no)
+        due = ClientAccountingItem("older", "receivable", "訂金", "客戶", 5000, 1400, True, "1", "2026-08-15")
+        current = replace(due, identity="current", due_date="2026-10-15", expected_ntd=2500, actual_ntd=0)
+        today = replace(due, identity="today", due_date="2026-09-30")
+        return replace(original, client_items=(due, current, today)) if case_no != "S2" else original
+
+    query.case_query = case_query
+    results = query.query("2026-10", "2026-10", "subsidy", today=date(2026, 9, 30))
+    assert results.prior_overdue_receivable_count == 1
+    assert results.prior_overdue_receivable_ntd == 3600
+    assert results.earliest_prior_overdue_month == "2026-08"
+    assert results.rows[0].expected_in_ntd == results.rows[0].remaining_in_ntd == 2500
+    assert [item.identity for item in results.rows[0].items] == ["current"]
+    expanded = query.query("2026-08", "2026-10", "subsidy", today=date(2026, 9, 30))
+    assert expanded.prior_overdue_receivable_count == 0
+    assert expanded.rows[0].remaining_in_ntd == 3600

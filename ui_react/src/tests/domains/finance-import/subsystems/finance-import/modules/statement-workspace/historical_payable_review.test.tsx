@@ -444,18 +444,21 @@ it('DS-02 回清冊改選同案同名的乙，沿用同一次未知同步且查�
   vi.spyOn(accountsPayableQueryClient, 'lookupHistorical').mockResolvedValue([pending, secondRow]);
   vi.spyOn(monthlyAccountingClient, 'query').mockResolvedValue({
     start_month: '2026-10', end_month: '2026-10', category: 'all', as_of: '2026-10-31',
-    excluded_cases: [], undated_item_count: 0, rows: [],
+    excluded_cases: [], undated_item_count: 0, prior_overdue_receivable_count: 0, prior_overdue_receivable_ntd: 0, earliest_prior_overdue_month: null, rows: [],
+  });
+  vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue({
+    items: [], total_count: 0, unknown_timeline_count: 0, unresolved_accounting_count: 0,
+    unresolved_accounting_case_nos: [], next_cursor: null,
   });
   const post = vi.spyOn(transport, 'post').mockRejectedValue(new ApiTimeoutError(10_000));
   const get = vi.spyOn(transport, 'get').mockResolvedValue({
     success: true, message: '已查詢', data: bothFormalAccounting,
   });
   const previousUrl = window.location.href;
-  window.history.replaceState(null, '', '#finance?tab=monthly');
+  window.history.replaceState(null, '', '#finance?tab=case-accounting');
   try {
     render(<FinancePage />);
 
-    fireEvent.click(screen.getByRole('tab', { name: '已核銷收付款' }));
     fireEvent.click(screen.getByText('查未列入原因'));
     fireEvent.change(screen.getByLabelText('案號、月嫂完整姓名或公會編號'), {
       target: { value: pending.recipient_name },

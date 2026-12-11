@@ -34,7 +34,7 @@ describe('accounts payable export preflight', () => {
       .mockResolvedValueOnce(result('2026-12', { needs_refresh_count: 1, refresh_breakdown: '待補日期 1 筆' }))
       .mockResolvedValueOnce(result('2026-12'));
     const refresh = vi.spyOn(monthlyAccountingClient, 'refreshOpenAccounting').mockResolvedValue({
-      scanned_open_cases: 3, updated_cases: 1, skipped_root_settled_cases: 0, updated_order_due_dates: 0,
+      scanned_open_cases: 3, scanned_cases: 3, skipped_root_or_settled_cases: 1, as_of: "2026-11-01T00:00:00Z", updated_cases: 1, skipped_root_settled_cases: 0, updated_order_due_dates: 0,
       updated_staff_obligations: 0, updated_installments: 0, updated_refunds: 0, failed_cases: 0,
       rebalanced_installments: 1, synced_projections: 1, blocked_settlement_cases: ['CASE-BLOCKED'],
     });

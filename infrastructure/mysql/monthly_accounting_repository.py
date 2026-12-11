@@ -24,7 +24,7 @@ _CASH_FACT_COLUMNS = """b.id,b.transaction_date,b.direction,b.credit,b.debit,b.f
 def _cash_flow(row):
     bank = row.get("format_id") if row.get("format_id") in {"sinopac", "taishin"} else None
     proofs = [name for name in ("receipt", "refund", "subsidy_return", "staff", "government") if row.get(name + "_proof")]
-    if len(proofs) != 1:
+    if bank is None or len(proofs) != 1:
         return bank, None
     owner = proofs[0]
     incoming = row["direction"] == "incoming"
@@ -37,6 +37,7 @@ def _cash_flow(row):
 def _cancellation_fee_recognitions(rows, start, end):
     events = []
     last = None
+    net_cash = collected = 0
     for row in rows:
         settlement_id = row["settlement_id"]
         cases = (row["case_no"],)
@@ -125,6 +126,15 @@ class MySqlMonthlyAccountingSource:
                 "AND (part.due_date BETWEEN %s AND %s OR part.due_date IS NULL) "
                 "UNION SELECT case_no FROM client_over_refund_recoveries WHERE status<>'cancelled' "
                 "UNION SELECT o.case_no FROM staff_overpayment_recoveries r JOIN staff_obligations o ON JSON_CONTAINS(r.source_obligation_identities,JSON_QUOTE(o.obligation_identity))", (start, end_date, start, end_date, start, end_date))
+            return tuple(row["case_no"] for row in cursor.fetchall())
+
+    def prior_receivable_cases(self, before: date) -> tuple[str, ...]:
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT DISTINCT case_no FROM client_obligations WHERE status='open' "
+                "AND direction='receivable_from_client' AND due_date<%s ORDER BY case_no",
+                (before,),
+            )
             return tuple(row["case_no"] for row in cursor.fetchall())
 
     def bank_facts(self, start: date, end: date):

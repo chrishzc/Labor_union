@@ -940,20 +940,15 @@ def test_historical_payroll_via_real_browser(mysql_connection, monkeypatch, tmp_
             assert session_status == 200
 
             def open_review(case_no, recipient, before_ready):
-                # The case drawer no longer embeds the historical-payable lookup
-                # (PR #514); open it from the monthly accounting page instead.
-                # A hash-only navigation does not reload the page, so close the
-                # previous case drawer first or it keeps covering the page.
-                page.goto(f"{base}/admin/#finance?tab=monthly", wait_until="domcontentloaded")
+                # The dedicated lookup moved out of the monthly report to the case workspace.
+                page.goto(f"{base}/admin/#finance?tab=case-accounting", wait_until="domcontentloaded")
                 close_case = page.get_by_role("button", name="關閉案件", exact=True)
                 if close_case.count():
                     close_case.first.click()
-                # The monthly workspace shows historical lookup in the cash tab.
-                # On hash-only navigation the tab and lookup may already be active.
-                cash_tab = page.get_by_role("tab", name="已核銷收付款", exact=True)
-                if cash_tab.get_attribute("aria-selected") != "true":
-                    cash_tab.click()
-                expect(cash_tab).to_have_attribute("aria-selected", "true")
+                tab = page.get_by_role("button", name="案件帳務", exact=True)
+                if tab.get_attribute("aria-current") != "page":
+                    tab.click()
+                expect(tab).to_have_attribute("aria-current", "page")
                 expect(page.get_by_text("查未列入原因", exact=True)).to_be_visible(timeout=20000)
                 keyword = page.get_by_label("案號、月嫂完整姓名或公會編號")
                 if not keyword.is_visible():

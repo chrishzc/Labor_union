@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator
 from dataclasses import asdict
+from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -27,6 +28,9 @@ class OpenAccountingRefreshView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     scanned_open_cases: NonNegativeInt
+    scanned_cases: NonNegativeInt
+    skipped_root_or_settled_cases: NonNegativeInt
+    as_of: datetime
     updated_cases: NonNegativeInt
     skipped_root_settled_cases: NonNegativeInt
     updated_order_due_dates: NonNegativeInt
@@ -64,4 +68,4 @@ def refresh_open(
             "未能確認整批帳務是否已整理完成，請稍後重新查詢帳務。",
             query_correlation_id(request),
         ) from None
-    return BaseResponse(data=OpenAccountingRefreshView(**asdict(result)), message="未結清帳務整理完成")
+    return BaseResponse(data=OpenAccountingRefreshView(**asdict(result), scanned_cases=result.scanned_open_cases), message="未結清帳務整理完成")

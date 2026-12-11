@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from dataclasses import dataclass
 from typing import Protocol
+
+from shared_kernel.business_time import current_business_instant
 
 _logger = logging.getLogger(__name__)
 
@@ -31,6 +34,7 @@ class CaseRefreshFailed(Exception):
 
 
 class OpenAccountingRefreshPort(Protocol):
+    def count_root_or_settled(self) -> int: ...
     def candidates(self, after: str, limit: int) -> tuple[str, ...]: ...
     def refresh_case(self, case_no: str, *, actor: str) -> CaseRefreshResult: ...
 
@@ -48,6 +52,8 @@ class OpenAccountingRefreshResult:
     rebalanced_installments: int = 0
     synced_projections: int = 0
     blocked_settlement_cases: tuple[str, ...] = ()
+    skipped_root_or_settled_cases: int = 0
+    as_of: datetime | None = None
 
 
 def refresh_open_accounting(
@@ -55,6 +61,8 @@ def refresh_open_accounting(
 ) -> OpenAccountingRefreshResult:
     if batch_size < 1:
         raise ValueError("accounting_refresh_invalid_batch_size")
+    as_of = current_business_instant()
+    skipped_at_start = repository.count_root_or_settled()
     scanned = updated = skipped = orders = obligations = installments = refunds = failed = 0
     rebalanced = projections = 0
     blocked: list[str] = []
@@ -82,5 +90,5 @@ def refresh_open_accounting(
         after = candidates[-1]
     return OpenAccountingRefreshResult(
         scanned, updated, skipped, orders, obligations, installments, refunds, failed,
-        rebalanced, projections, tuple(blocked),
+        rebalanced, projections, tuple(blocked), skipped_at_start, as_of,
     )

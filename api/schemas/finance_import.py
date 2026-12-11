@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, StrictInt
 
 from api.schemas.base import ExactNtd
 from api.schemas.order_summary import OrderSummaryItemView
@@ -18,16 +18,20 @@ from subsystems.finance_import.accounting_workspace import AccountingBankFact
 from subsystems.finance_import.monthly_accounting import (
     AccountingRecognition,
     MonthlyAccountingItem,
-    MonthlyAccountingReport,
-    MonthlyAccountingRow,
     ReceivableAccountingList,
 )
 
 _DateString = Annotated[str, Field(json_schema_extra={"format": "date"})]
+_PositiveExactNtd = Annotated[int, Field(gt=0), PlainSerializer(
+    lambda amount: amount if amount <= 9_007_199_254_740_991 else str(amount),
+    return_type=Annotated[int, Field(gt=0)] | Annotated[str, Field(pattern=r"^[1-9][0-9]*$")],
+    when_used="json",
+)]
 
 
 @dataclass(frozen=True)
 class MonthlyAccountingItemView(MonthlyAccountingItem):
+    direction: Literal["receivable", "payable"]
     expected_ntd: ExactNtd
     actual_ntd: ExactNtd
     noncash_ntd: ExactNtd
@@ -36,16 +40,30 @@ class MonthlyAccountingItemView(MonthlyAccountingItem):
 
 @dataclass(frozen=True)
 class AccountingRecognitionView(AccountingRecognition):
-    amount_ntd: ExactNtd
+    amount_ntd: _PositiveExactNtd
 
 
 @dataclass(frozen=True)
 class MonthlyAccountingBankFactView(AccountingBankFact):
-    amount_ntd: ExactNtd
+    direction: Literal["in", "out"]
+    amount_ntd: _PositiveExactNtd
+    bank: Literal["sinopac", "taishin"] | None = None
+    cash_flow: Literal["C", "G", "PS", "PT", "RS", "RT"] | None = None
+
+
+class MonthlyCashByFlowView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    C: ExactNtd
+    G: ExactNtd
+    PS: ExactNtd
+    PT: ExactNtd
+    RS: ExactNtd
+    RT: ExactNtd
 
 
 @dataclass(frozen=True)
-class MonthlyAccountingRowView(MonthlyAccountingRow):
+class MonthlyAccountingRowView:
+    month: str
     expected_in_ntd: ExactNtd
     received_ntd: ExactNtd
     remaining_in_ntd: ExactNtd
@@ -56,16 +74,27 @@ class MonthlyAccountingRowView(MonthlyAccountingRow):
     cash_out_ntd: ExactNtd | None
     items: tuple[MonthlyAccountingItemView, ...]
     bank_facts: tuple[MonthlyAccountingBankFactView, ...]
-    other_in_ntd: ExactNtd = 0
-    other_out_ntd: ExactNtd = 0
-    cash_by_flow: dict[str, ExactNtd] | None = None
+    other_in_ntd: ExactNtd
+    other_out_ntd: ExactNtd
+    cash_by_flow: MonthlyCashByFlowView | None = None
     sinopac_out_ntd: ExactNtd = 0
     taishin_out_ntd: ExactNtd = 0
 
 
 @dataclass(frozen=True)
-class MonthlyAccountingReportView(MonthlyAccountingReport):
+class MonthlyAccountingReportView:
+    start_month: str
+    end_month: str
+    as_of: str
+    excluded_cases: tuple[str, ...]
+    undated_item_count: int
     rows: tuple[MonthlyAccountingRowView, ...]
+    category: Literal["all", "subsidy", "non_citizen"]
+    prior_overdue_receivable_count: Annotated[int, Field(ge=0)]
+    prior_overdue_receivable_ntd: ExactNtd
+    earliest_prior_overdue_month: Annotated[str, Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")] | None
+    cash_unavailable_reason: Literal["mixed_accounting_bank_scope"] | None = None
+    recognition_unavailable_reason: Literal["mixed_accounting_recognition_scope"] | None = None
     recognitions: tuple[AccountingRecognitionView, ...] = ()
     undated_payable_ntd: ExactNtd = 0
     undated_items: tuple[MonthlyAccountingItemView, ...] = ()

@@ -18,7 +18,8 @@ import { FinanceCaseList } from '../components/FinanceCaseList';
 import { FinanceGovernmentSubsidyList } from '../components/FinanceGovernmentSubsidyList';
 import { FinanceMonthlyAccounting } from '../components/FinanceMonthlyAccounting';
 import type { HistoricalPayableAuditItem } from '../api/accounts_payable/accounts_payable_query_schemas';
-import { HistoricalPayableEditor } from '../components/HistoricalPayableReview';
+import { HistoricalPayableEditor, HistoricalPayableLookup } from '../components/HistoricalPayableReview';
+import { taipeiDate } from '../shared/taipeiTime';
 import { monthlyAccountingClient, type AccountingRange } from '../api/finance_import/monthly_accounting_client';
 import type { FinanceBankTransaction } from '../api/finance_import/finance_import_query_schemas';
 import { financeImportQueryClient } from '../api/finance_import/finance_import_query_client';
@@ -221,7 +222,7 @@ export const FinancePage: React.FC = () => {
       const result = await monthlyAccountingClient.refreshOpenAccounting();
       views.invalidateFinance();
       setReload(value => value + 1);
-      const summary = `已掃描 ${result.scanned_open_cases} 筆案件，更新 ${result.updated_cases} 筆，略過 ${result.skipped_root_settled_cases} 筆 Root 核銷案件。`;
+      const summary = `已掃描 ${result.scanned_cases} 筆案件，更新 ${result.updated_cases} 筆，略過 ${result.skipped_root_or_settled_cases} 筆 Root 核銷或已結清案件。`;
       const blocked = result.blocked_settlement_cases;
       setOpenAccountingNotice({
         message: summary + (result.rebalanced_installments ? `已整理 ${result.rebalanced_installments} 筆分期。` : '')
@@ -589,11 +590,14 @@ export const FinancePage: React.FC = () => {
       {entry.receiptNotice && <PaymentReceiptNoticeWorkbench revision={reload} />}
 
       {activeTab === 'case-accounting' && (
-        <FinanceCaseList
-          revision={reload}
-          initialSubTab={entry.hasExplicitSubTab ? entry.subTab : undefined}
-          onCase={openCase}
-        />
+        <>
+          <FinanceCaseList revision={reload} initialSubTab={entry.hasExplicitSubTab ? entry.subTab : undefined} onCase={openCase} />
+          <HistoricalPayableLookup revision={reload} month={monthlyRange?.start_month ?? taipeiDate().slice(0, 7)}
+            onCase={item => {
+              openCase(item.case_no);
+              setPayableReview(item);
+            }} />
+        </>
       )}
 
       {activeTab === 'finance-import' && (
@@ -647,10 +651,6 @@ export const FinancePage: React.FC = () => {
             setMonthlyRange(next);
           }}
           onCase={openCase}
-          onPayableReview={item => {
-            openCase(item.case_no);
-            setPayableReview(item);
-          }}
         />
       )}
 

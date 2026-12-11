@@ -73,7 +73,7 @@ describe('AdminOperationsViewProvider cache & SWR behavior', () => {
     const post = vi.spyOn(transport, 'post').mockImplementation(async () => {
       await new Promise<void>(resolve => { release = resolve; });
       return { success: true, message: 'OK', data: {
-        scanned_open_cases: 3, updated_cases: 1, skipped_root_settled_cases: 1,
+        scanned_open_cases: 3, scanned_cases: 3, skipped_root_or_settled_cases: 1, as_of: "2026-11-01T00:00:00Z", updated_cases: 1, skipped_root_settled_cases: 1,
         updated_order_due_dates: 1, updated_staff_obligations: 1, updated_installments: 0,
         updated_refunds: 0, failed_cases: 0, rebalanced_installments: 0, synced_projections: 0, blocked_settlement_cases: [],
       } };

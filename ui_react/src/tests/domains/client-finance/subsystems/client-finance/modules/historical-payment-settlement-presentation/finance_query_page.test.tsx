@@ -19,7 +19,7 @@ import { FinancePage } from '../../../../../../../pages/FinancePage';
 
 const monthlyReport: MonthlyAccountingReport = {
   start_month: '2026-09', end_month: '2026-09', category: 'subsidy', as_of: '2026-09-30',
-  excluded_cases: [], undated_item_count: 0,
+  excluded_cases: [], undated_item_count: 0, prior_overdue_receivable_count: 0, prior_overdue_receivable_ntd: 0, earliest_prior_overdue_month: null,
   rows: [{
     month: '2026-09', expected_in_ntd: 0, received_ntd: 0, remaining_in_ntd: 0,
     expected_out_ntd: 42000, paid_ntd: 0, remaining_out_ntd: 42000,
@@ -98,11 +98,10 @@ describe('FinancePage query and guarded import presentation', () => {
     fireEvent.change(screen.getByLabelText('起始月份'), { target: { value: '2026-09' } });
     fireEvent.change(screen.getByLabelText('結束月份'), { target: { value: '2026-09' } });
     fireEvent.click(screen.getByRole('button', { name: '查詢' }));
-    fireEvent.click(screen.getByRole('tab', { name: '到期款進度' }));
-    await screen.findByText('去敏人員');
-    expect(screen.getByText('去敏人員')).toBeVisible();
+    fireEvent.click(await screen.findByRole('tab', { name: '待撥款明細（出）' }));
+    const payables = screen.getByRole('tabpanel', { name: '待撥款明細（出）' });
+    expect(await within(payables).findByText('去敏人員')).toBeVisible();
     expect(screen.queryByText(/000012345678|MOCK-ID-001/)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('tab', { name: '帳戶備款明細' }));
     fireEvent.click(screen.getByRole('button', { name: '匯出應付帳款 Excel（會計十欄版）' }));
     fireEvent.change(screen.getByLabelText('選擇出款月份'), { target: { value: '2026-09' } });
     const preflight = screen.getByRole('region', { name: '應付帳款匯出預檢' });

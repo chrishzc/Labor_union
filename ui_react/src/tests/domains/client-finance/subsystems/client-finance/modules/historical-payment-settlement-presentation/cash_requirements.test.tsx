@@ -113,7 +113,7 @@ describe('existing payable composition', () => {
   it('keeps the accounting export available when the retired payment-destination link opens monthly accounting', async () => {
     window.location.hash = '#finance?tab=payment-destination';
     vi.spyOn(monthlyAccountingClient, 'query').mockImplementation(async range => ({
-      ...range, as_of: '2026-11-17', excluded_cases: [], undated_item_count: 0, rows: [],
+      ...range, as_of: '2026-11-17', excluded_cases: [], undated_item_count: 0, prior_overdue_receivable_count: 0, prior_overdue_receivable_ntd: 0, earliest_prior_overdue_month: null, rows: [],
     }));
     const download = vi.spyOn(accountsPayableExportClient, 'download');
     render(<FinancePage />);
