@@ -400,13 +400,14 @@ def get_client_registry(
 
 @router.post("/{case_no}/profile/preview", response_model=BaseResponse[RegistryMutationPreviewView])
 def preview_client_profile(
+    request: Request,
     body: ClientProfileAdminPreviewRequest,
     case_no: str = Path(..., min_length=1, max_length=50),
     principal: AdminPrincipal = Depends(require_registry_writer),
     application: ClientProfileApplication = Depends(get_client_profile_application),
 ):
     del principal
-    correlation = uuid4().hex
+    correlation = query_correlation_id(request)
     try:
         preview = application.preview_admin(
             case_no,
@@ -461,13 +462,14 @@ def apply_client_profile(
 
 @router.post("/{case_no}/beclass/preview", response_model=BaseResponse[RegistryMutationPreviewView])
 def preview_beclass_correction(
+    request: Request,
     body: BeClassCorrectionPreviewRequest,
     case_no: str = Path(..., min_length=1, max_length=50),
     principal: AdminPrincipal = Depends(require_registry_writer),
     workflow: BeClassCorrectionWorkflow = Depends(get_beclass_correction_workflow),
 ):
     del principal
-    correlation = uuid4().hex
+    correlation = query_correlation_id(request)
     try:
         preview = workflow.preview(
             case_no,

@@ -591,31 +591,49 @@ def test_internal_query_error_logs_the_active_traceback_once(caplog):
 
 
 @pytest.mark.parametrize("correlation_id", ["report-query-fixture", None])
-def test_cash_requirements_500_joins_response_and_traceback(caplog, correlation_id):
-    class FailedCashRequirements:
+@pytest.mark.parametrize(
+    ("path", "dependency", "error_code"),
+    [
+        (
+            "/accounts-payable/cash-requirements",
+            finance_reports.get_cash_requirements_application,
+            "cash_requirements_query_failed",
+        ),
+        (
+            "/accounts-payable/historical-lookup?keyword=test&target_month=2026-12",
+            finance_reports.get_accounts_payable_export_application,
+            "historical_payable_lookup_internal_error",
+        ),
+    ],
+)
+def test_finance_report_500_joins_response_and_traceback(caplog, correlation_id, path, dependency, error_code):
+    class FailedReport:
         def query(self, **_kwargs):
+            raise RuntimeError("fixture report dependency failed")
+
+        def query_historical_cases(self, *_args):
             raise RuntimeError("fixture report dependency failed")
 
     app = _admin_app()
     app.include_router(finance_reports.router)
     app.dependency_overrides[finance_reports.require_admin] = lambda: PRINCIPAL
-    app.dependency_overrides[finance_reports.get_cash_requirements_application] = FailedCashRequirements
+    app.dependency_overrides[dependency] = FailedReport
     headers = {"X-Correlation-ID": correlation_id} if correlation_id is not None else {}
 
     with caplog.at_level(logging.ERROR, logger="uvicorn.error"):
-        response = TestClient(app).get("/api/v1/finance-reports/accounts-payable/cash-requirements", headers=headers)
+        response = TestClient(app).get(f"/api/v1/finance-reports{path}", headers=headers)
 
     assert response.status_code == 500
     error = _error(response)
     response_id = response.headers["X-Correlation-ID"]
-    assert error["code"] == "cash_requirements_query_failed"
+    assert error["code"] == error_code
     assert error["correlation_id"] == response_id
     assert SAFE_CORRELATION.fullmatch(response_id)
     if correlation_id is not None:
         assert response_id == correlation_id
     records = [
         record for record in caplog.records
-        if record.name == "uvicorn.error" and "cash_requirements_query_failed" in record.getMessage()
+        if record.name == "uvicorn.error" and error_code in record.getMessage()
     ]
     assert len(records) == 1
     assert response_id in records[0].getMessage()

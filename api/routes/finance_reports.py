@@ -178,11 +178,11 @@ def query_historical_staff_payables(
     except ValueError as exc:
         raise typed_http_error(
             400, "validation", "historical_payable_lookup_invalid",
-            "請確認案號或月嫂完整姓名。若結果過多，請改用案號或公會編號。", "historical-payable-lookup",
+            "請確認案號或月嫂完整姓名。若結果過多，請改用案號或公會編號。", query_correlation_id(request),
         ) from exc
     except Exception as exc:
         raise internal_query_error(
-            "historical_payable_lookup_internal_error", "暫時無法查核未列入原因。", "historical-payable-lookup",
+            "historical_payable_lookup_internal_error", "暫時無法查核未列入原因。", query_correlation_id(request),
         ) from exc
 
 
