@@ -149,7 +149,12 @@ def test_quarterly_register_includes_established_orders_without_claim_batch():
     assert "LEFT JOIN case_payroll_rate_policy_snapshots" in connection.cursor_instance.executed[0][0]
     assert "LEFT JOIN historical_service_day_projections" in connection.cursor_instance.executed[0][0]
     assert "o.status IN (%s, %s, %s, %s, %s, %s, %s, %s)" in connection.cursor_instance.executed[0][0]
-    assert "COALESCE(o.actual_end_date, o.end_date)" in connection.cursor_instance.executed[0][0]
+    from infrastructure.mysql.accounting_due_date import effective_end_date_sql
+
+    end_sql = effective_end_date_sql("o")
+    sql = connection.cursor_instance.executed[0][0]
+    assert f"{end_sql} AS actual_end_date" in sql
+    assert f"{end_sql} >= %s" in sql and f"{end_sql} < %s" in sql
     assert connection.cursor_instance.executed[0][1] == (
         "訂單成立", "服務中", "訂單完成", "訂單取消",
         "歷史訂單－未服務", "歷史訂單－服務中",
@@ -562,6 +567,54 @@ def test_register_daily_subsidy_hours_cap_acceptance_cases(
     assert row["補助天數"] == expected_days
 
 
+
+def test_government_candidate_end_dates_keep_status_filter_and_follow_formal_calendar():
+    from contextlib import closing, contextmanager
+    import sqlite3
+    from infrastructure.mysql.government_subsidy_period_repository import MySqlGovernmentSubsidyPeriodRepository
+
+    class Connection:
+        def __init__(self, db):
+            self.db = db
+
+        @contextmanager
+        def cursor(self):
+            with closing(self.db.cursor()) as cursor:
+                class Adapter:
+                    def execute(self, statement, args):
+                        cursor.execute(statement.replace("%s", "?").replace(
+                            'AS service_end_date', 'AS "service_end_date [DATE]"'
+                        ), args)
+
+                    def fetchall(self):
+                        return cursor.fetchall()
+
+                yield Adapter()
+
+    with closing(sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_COLNAMES)) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE orders (case_no TEXT, status TEXT, actual_end_date DATE, end_date DATE);
+            CREATE TABLE staff_schedule (case_no TEXT, work_date DATE, effective_marker INTEGER, is_work_day INTEGER);
+            INSERT INTO orders VALUES
+                ('actual', '訂單完成', '2026-08-31', '2026-09-20'),
+                ('schedule', '服務中', NULL, '2026-08-31'),
+                ('agreed', '訂單成立', NULL, '2026-09-02'),
+                ('excluded', '成立後未服務', NULL, '2026-09-03');
+            INSERT INTO staff_schedule VALUES
+                ('actual', '2026-09-10', 1, 1),
+                ('schedule', '2026-09-01', 1, 1),
+                ('schedule', '2026-09-15', 0, 1),
+                ('schedule', '2026-09-16', 1, 0),
+                ('excluded', '2026-09-04', 1, 1);
+        """)
+        owner = MySqlGovernmentSubsidyPeriodRepository(Connection(db))
+        assert owner.candidate_end_dates(date(2026, 8, 31)) == (date(2026, 8, 31),)
+        assert owner.candidate_end_dates(date(2026, 9, 30)) == (
+            date(2026, 8, 31), date(2026, 9, 1), date(2026, 9, 2),
+        )
+
+
 class _SqliteReportConnection:
     def __init__(self):
         self.connection = sqlite3.connect(":memory:")
@@ -601,8 +654,8 @@ def report_source(monkeypatch):
         CREATE TABLE staff (id INT, name TEXT, union_no TEXT);
         CREATE TABLE scheduling_aggregates (case_no TEXT, effective_generation_id INT);
         CREATE TABLE scheduling_generations (id INT, case_no TEXT, status TEXT, effective_marker INT);
-        CREATE TABLE staff_schedule (assignment_id INT, generation_id INT, effective_marker INT, is_work_day INT,
-            work_date TEXT);
+        CREATE TABLE staff_schedule (case_no TEXT, assignment_id INT, generation_id INT, effective_marker INT,
+            is_work_day INT, work_date TEXT);
         CREATE TABLE case_staff_assignments (id INT, case_no TEXT, staff_id INT, status TEXT,
             assignment_sequence INT, generation_id INT);
         CREATE TABLE beclass_records (id INT, bound_case_no TEXT, query_no TEXT, survey_details TEXT);

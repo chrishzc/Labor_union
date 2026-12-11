@@ -83,8 +83,9 @@ class PayrollRebuildMySqlUnitOfWork(MySqlUnitOfWork):
 
 
 class MySqlPayrollRebuildRepository:
-    def __init__(self, connection) -> None:
+    def __init__(self, connection, *, finalize_projected_due_date: bool = False) -> None:
         self._connection = connection
+        self._finalize_projected_due_date = finalize_projected_due_date
 
     def synchronize_installments(self, case_no, payroll):
         from infrastructure.mysql.payroll_installments import persist_payroll_installments
@@ -105,6 +106,11 @@ class MySqlPayrollRebuildRepository:
             )
             adjustments = _load_adjustments(cursor, assignments, for_update)
             obligations = _load_obligations(cursor, case_no, for_update)
+            finalize = self._finalize_projected_due_date
+            if finalize:
+                from infrastructure.mysql.accounting_due_date import case_has_staff_payout
+
+                finalize = not case_has_staff_payout(cursor, case_no, for_update=for_update)
             from infrastructure.mysql.pricing_configuration_repository import load_case_pricing, payroll_tiers
             pricing = load_case_pricing(cursor, root, lock=for_update)
         facts = _rebuild_facts(
@@ -115,6 +121,7 @@ class MySqlPayrollRebuildRepository:
             adjustments,
             obligations,
             pricing,
+            finalize_projected_due_date=finalize,
         )
         return facts
 
@@ -271,22 +278,22 @@ def fill_completed_payroll_gaps(connection, case_no, *, actor, key, correlation_
         if any(item.payout_history_exists or item.handover_corrections_exist for item in facts.existing_obligations):
             return CompletedPayrollBackfillResult("skipped", "payroll_completion_existing_accounting_protected")
         owners = lock_service_pay_owners(connection, case_no)
-        # The schedule is not a decision about which entity pays the caregiver.
-        # Retain an already established case date; otherwise derive only a proven source.
+        # Completion may replace an estimate, but does not confirm a funding source.
         scheme = MySqlAccountingWorkspaceState(connection).subsidy_plan(case_no, for_update=True).selected_scheme
         identity = normalize_subsidy_policy_identity(order["identity_status"] or "")
+        projected_due = order["staff_payment_due_date"]
         full_subsidy = (
             query_case_payment_terms(connection, case_no).full_subsidy_eligibility
-            if scheme in {"advance", "direct", "split"} else None
+            if scheme in {"advance", "direct", "split"}
+            or (projected_due is not None and _is_projectable_due_date(projected_due) and identity != "非市民")
+            else None
         )
         if scheme in {"advance", "direct"} and full_subsidy is not False:
             return CompletedPayrollBackfillResult("skipped", "payroll_completion_funding_conflict")
-        due_date = order["staff_payment_due_date"]
-        if due_date is None and order["actual_end_date"] is not None:
-            if identity == "非市民" or full_subsidy is False or (scheme == "split" and full_subsidy is True):
-                due_date = funding_due_date(
-                    order["actual_end_date"], directly_subsidized=scheme == "split" and full_subsidy is True,
-                )
+        due_date = projected_due
+        actual_end = order["actual_end_date"]
+        if actual_end is not None and _is_projectable_due_date(due_date):
+            due_date = funding_due_date(actual_end, directly_subsidized=full_subsidy is True)
         workflow = PayrollRebuildWorkflow(repository, lambda: MySqlUnitOfWork(connection))
         result = workflow.backfill_completed_in_unit_of_work(
             replace(facts, staff_payment_due_date=due_date), owners,
@@ -298,8 +305,7 @@ def fill_completed_payroll_gaps(connection, case_no, *, actor, key, correlation_
                 cursor, facts, owners, due_date, scheme, order["actual_end_date"],
                 advance_version=result.action != "created",
             ):
-                cursor.execute("UPDATE orders SET staff_payment_due_date=%s "
-                               "WHERE case_no=%s AND staff_payment_due_date IS NULL", (due_date, case_no))
+                sync_unpaid_completed_order_due_date(cursor, case_no, due_date)
             else:
                 return replace(result, reason="payroll_completion_due_date_conflict")
         elif result.reason is None:
@@ -307,10 +313,32 @@ def fill_completed_payroll_gaps(connection, case_no, *, actor, key, correlation_
         return result
 
 
+def sync_unpaid_completed_order_due_date(cursor, case_no: str, due_date: date) -> None:
+    from infrastructure.mysql.accounting_due_date import staff_payout_evidence_sql
+
+    cursor.execute(
+        "UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s AND status='訂單完成' "
+        "AND (staff_payment_due_date IS NULL OR DAY(staff_payment_due_date)=15) "
+        "AND NOT EXISTS(SELECT 1 FROM staff_obligations evidence WHERE evidence.case_no=orders.case_no "
+        f"AND ({staff_payout_evidence_sql('evidence')}))",
+        (due_date, case_no),
+    )
+
+
+def _is_projectable_due_date(due_date: date | None) -> bool:
+    # Existing service-date correction also recognizes the contractual 15th
+    # convention; the obligation has no separate estimate/manual origin field.
+    return due_date is None or due_date.day == 15
+
+
 def _complete_unpaid_service_dates(
     cursor, facts, owners, due_date, scheme, completed_on, *, advance_version: bool,
 ) -> bool:
+    from infrastructure.mysql.accounting_due_date import staff_payout_evidence_sql
+
     assignments = {item.assignment_identity for item in facts.service_facts if item.effective}
+    if any(item.payout_history_exists or item.handover_corrections_exist for item in facts.existing_obligations):
+        return False
     if not assignments or any(
         owner.cancelled or f"assignment:{owner.assignment_id}" not in assignments for owner in owners
     ):
@@ -318,7 +346,8 @@ def _complete_unpaid_service_dates(
     # Preflight every active payable before writing any date. A split with an
     # unconfirmed source or a conflicting prior date belongs to its owner flow.
     cursor.execute(
-        "SELECT o.obligation_identity,o.assignment_id,o.amount_due_ntd,o.due_date "
+        "SELECT o.obligation_identity,o.assignment_id,o.amount_due_ntd,o.due_date,"
+        f"({staff_payout_evidence_sql('o')}) AS payout_evidence "
         "FROM staff_obligations o WHERE o.case_no=%s AND o.obligation_kind='service_pay' "
         "AND o.direction='payable_to_staff' AND o.status='open' AND o.amount_due_ntd>0 "
         "ORDER BY o.assignment_id,o.obligation_identity FOR UPDATE", (facts.case_no,),
@@ -329,7 +358,8 @@ def _complete_unpaid_service_dates(
     pending_roots = []
     pending_portions = []
     for row in obligations:
-        if f"assignment:{row['assignment_id']}" not in assignments or row["due_date"] not in (None, due_date):
+        if (row["payout_evidence"] or f"assignment:{row['assignment_id']}" not in assignments
+                or (row["due_date"] != due_date and not _is_projectable_due_date(row["due_date"]))):
             return False
         identity = row["obligation_identity"]
         cursor.execute(
@@ -349,18 +379,24 @@ def _complete_unpaid_service_dates(
                 funding_due_date(completed_on, directly_subsidized=kind == "subsidy")
                 if completed_on is not None else None
             )
-            if portion_due is None or part["due_date"] not in (None, portion_due):
+            if portion_due is None:
                 return False
-            if part["due_date"] is None:
+            if part["due_date"] != portion_due:
+                if not _is_projectable_due_date(part["due_date"]):
+                    return False
                 pending_portions.append((identity, kind, portion_due))
-        if row["due_date"] is None:
+        if row["due_date"] != due_date:
             pending_roots.append(identity)
     for identity in pending_roots:
-        _fill_open_payable_due_date(cursor, facts.case_no, identity, due_date)
+        _update_unpaid_completion_payable_due_date(cursor, facts.case_no, identity, due_date)
     for identity, kind, portion_due in pending_portions:
-        cursor.execute("UPDATE staff_obligation_installments SET due_date=%s "
-                       "WHERE obligation_identity=%s AND funding_kind=%s AND due_date IS NULL",
-                       (portion_due, identity, kind))
+        cursor.execute(
+            "UPDATE staff_obligation_installments i JOIN staff_obligations o "
+            "ON o.obligation_identity=i.obligation_identity SET i.due_date=%s "
+            "WHERE i.obligation_identity=%s AND i.funding_kind=%s AND o.status='open' "
+            "AND (i.due_date IS NULL OR DAY(i.due_date)=15) "
+            f"AND NOT ({staff_payout_evidence_sql('o')})", (portion_due, identity, kind),
+        )
         if cursor.rowcount != 1:
             raise ValueError("staff_obligation_frozen")
     if advance_version and (pending_roots or pending_portions):
@@ -525,6 +561,8 @@ def _rebuild_facts(
     adjustments,
     obligations,
     pricing=None,
+    *,
+    finalize_projected_due_date: bool = False,
 ):
     schedules_by_assignment = _schedule_index(assignments, schedules)
     adjustments_by_assignment = _amount_index(adjustments)
@@ -539,6 +577,15 @@ def _rebuild_facts(
         OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
         OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
     }
+    finalize = (
+        finalize_projected_due_date and root.get("order_status") == OrderLifecycleStatus.COMPLETED
+        and root.get("actual_end_date") is not None
+        and _is_projectable_due_date(root.get("staff_payment_due_date"))
+        and all(
+            not row["payout_history_exists"] and not row.get("handover_corrections_exist")
+            and _is_projectable_due_date(row["due_date"]) for row in obligations
+        )
+    )
     return PayrollRebuildFacts(
         case_no=str(root["case_no"]),
         payroll_version=int(root["aggregate_version"]),
@@ -549,18 +596,22 @@ def _rebuild_facts(
         existing_obligations=_existing_obligations(obligations),
         staff_payment_due_date=_payment_due_date(
             root, pricing, len(set(service_dates)) if service_dates else None, service_end_date,
+            finalize_projected_due_date=finalize,
         ),
         order_status=OrderLifecycleStatus(root["order_status"]) if root.get("order_status") else None,
-        recalculate_projected_due_date=service_end_date is not None and not completed,
+        recalculate_projected_due_date=finalize or (service_end_date is not None and not completed),
     )
 
 
-def _payment_due_date(root, pricing=None, service_day_count=None, service_end_date=None):
+def _payment_due_date(
+    root, pricing=None, service_day_count=None, service_end_date=None, *, finalize_projected_due_date=False,
+):
     existing = root.get("staff_payment_due_date")
     actual_end_date = root.get("actual_end_date")
-    if existing is not None and (service_end_date is None or actual_end_date is not None):
+    if (existing is not None and not finalize_projected_due_date
+            and (service_end_date is None or actual_end_date is not None)):
         return existing
-    completed_on = actual_end_date or service_end_date
+    completed_on = actual_end_date or service_end_date or root.get("end_date")
     if completed_on is None:
         return existing
     identity = root.get("identity_status", root.get("client_identity_status"))
@@ -569,7 +620,7 @@ def _payment_due_date(root, pricing=None, service_day_count=None, service_end_da
     hours = Decimal(str(days)) * Decimal(str(hours_per_day)) if days and hours_per_day else None
     limit = pricing.subsidy_hours if pricing is not None else default_subsidy_hour_cap(identity or "")
     full_subsidy = is_full_subsidy_case(identity, hours, limit, floor_fee=root.get("floor_fee"))
-    return existing if full_subsidy is None else funding_due_date(completed_on, directly_subsidized=full_subsidy)
+    return funding_due_date(completed_on, directly_subsidized=full_subsidy is True)
 
 
 def _schedule_index(assignments, schedules):
@@ -769,6 +820,20 @@ def _set_historical_missing_due_date(cursor, persistence, action):
     if owner["due_date"] is not None:
         raise ValueError("staff_obligation_due_date_already_established")
     _fill_open_payable_due_date(cursor, persistence.request.case_no, action.obligation_identity, action.due_date)
+
+
+def _update_unpaid_completion_payable_due_date(cursor, case_no, obligation_identity, due_date):
+    from infrastructure.mysql.accounting_due_date import staff_payout_evidence_sql
+
+    cursor.execute(
+        "UPDATE staff_obligations SET due_date=%s "
+        "WHERE obligation_identity=%s AND case_no=%s AND status='open' "
+        "AND (due_date IS NULL OR DAY(due_date)=15) "
+        f"AND NOT ({staff_payout_evidence_sql('staff_obligations')})",
+        (due_date, obligation_identity, case_no),
+    )
+    if int(cursor.rowcount) != 1:
+        raise ValueError("staff_obligation_frozen")
 
 
 def _fill_open_payable_due_date(cursor, case_no, obligation_identity, due_date):
@@ -1219,7 +1284,7 @@ def _lock_clause(lock):
 
 _ROOT_SELECT_SQL = (
     "SELECT o.case_no,o.service_days,o.service_hours_per_day,o.floor_fee,"
-    "o.status AS order_status,o.actual_end_date,o.pricing_policy_id,o.pricing_override_event_id,o.pricing_revision,c.identity_status,"
+    "o.status AS order_status,o.actual_end_date,o.end_date,o.pricing_policy_id,o.pricing_override_event_id,o.pricing_revision,c.identity_status,"
     "o.staff_payment_due_date,account.aggregate_version,"
     "aggregate.case_no AS scheduling_case_no,aggregate.effective_generation_id,generation.status AS generation_status "
     "FROM orders o JOIN clients c ON c.case_no=o.case_no "

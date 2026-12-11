@@ -87,7 +87,7 @@ def test_second_due_date_is_absent_when_no_second_payment_is_due():
 
 
 @pytest.mark.parametrize('original_due', [date(2026, 10, 16), None])
-def test_paid_second_stage_refund_preserves_its_source_due_date(original_due):
+def test_paid_second_stage_refund_uses_effective_service_end_not_its_source_due_date(original_due):
     facts = replace(_rate_correction_facts(5), existing_obligations=(
         ExistingClientStageObligation('paid-second', PaymentStage.SECOND,
             MoneyNTD(36000), MoneyNTD(36000), original_due, True),
@@ -97,7 +97,25 @@ def test_paid_second_stage_refund_preserves_its_source_due_date(original_due):
     assert action.action is ClientObligationActionKind.CREATE_REFUND
     assert action.direction is ClientFinanceDirection.REFUND_DUE
     assert action.direction_amount_ntd == 36000
-    assert action.after_due_date == original_due
+    assert action.after_due_date == date(2026, 11, 15)
+    assert facts.existing_obligations[0].due_date == original_due
+
+
+def test_cancellation_refund_date_uses_cancellation_facts_instead_of_service_or_payment_date():
+    facts = _rate_correction_facts(5)
+    source = ClientFinanceTermsSourceFacts(
+        facts.case_no, facts.account_version, facts.payment_terms, (),
+        (ExistingClientStageObligation("paid-second", PaymentStage.SECOND,
+             MoneyNTD(36000), MoneyNTD(36000), date(2026, 10, 16), True),),
+    )
+    terms = OrderTerms(date(2026, 10, 1), 5, 8, MoneyNTD(0), ServiceTimeTerms(None, None, None))
+    candidate = build_client_finance_cancellation_impact(
+        source, terms, None, "year-end-cancellation",
+        net_cash_received=MoneyNTD(36000), processed_on=date(2026, 12, 31),
+    )
+    [refund] = [action for action in candidate.actions if action.action is ClientObligationActionKind.CREATE_REFUND]
+    assert refund.after_due_date == date(2027, 1, 15)
+    assert refund.source_obligation_identity == "paid-second"
 
 
 @pytest.mark.parametrize("before_amount", [0, 5000])
@@ -522,6 +540,89 @@ class _Cursor:
         if ' recovered ' in self.statements[-1][0]:return {'recovered':0}
         if 'SELECT COALESCE(SUM(' in self.statements[-1][0]:return {'amount':0}
         return None
+
+
+@pytest.mark.parametrize(
+    ("actual_end", "include_new_schedule", "expected"),
+    [
+        (None, True, date(2026, 11, 15)),
+        (None, False, date(2026, 12, 15)),
+        (date(2026, 12, 3), True, date(2027, 1, 15)),
+    ],
+)
+def test_terms_writer_forwards_payable_date_without_changing_payment_stage_due(
+    monkeypatch, actual_end, include_new_schedule, expected,
+):
+    import infrastructure.mysql.client_difference_repository as controlled
+    import infrastructure.mysql.client_finance_terms_writer as writer
+
+    original_due = date(2026, 10, 16)
+    facts = replace(_rate_correction_facts(5), existing_obligations=(
+        ExistingClientStageObligation("paid-second", PaymentStage.SECOND,
+            MoneyNTD(36000), MoneyNTD(36000), original_due, True),
+    ))
+    candidate = build_client_finance_terms_candidate(facts, "in-service-refund")
+    if not include_new_schedule:
+        candidate = replace(candidate, actions=tuple(
+            replace(action, after_due_date=None) for action in candidate.actions
+        ))
+    writes = []
+    monkeypatch.setattr(controlled, "persist_controlled_client_amount",
+                        lambda *args, **kwargs: (writes.append((args, kwargs)) or (True, True)))
+    monkeypatch.setattr(writer, "_persist_payment_terms", lambda *_: None)
+    monkeypatch.setattr(writer, "_advance_account_version", lambda *_: None)
+    monkeypatch.setattr(writer, "_append_outbox", lambda *_: None)
+
+    class EffectiveEndCursor(_Cursor):
+        def fetchone(self):
+            return {"actual_end_date": actual_end, "service_end": actual_end or date(2026, 11, 20)}
+
+    command = ClientFinanceImpactPersistenceCommand(
+        candidate, IdempotencyKey("refund-date-sync"), ActorContext("admin"),
+        "service date change", CorrelationId("refund-date-sync"), "orders_terms", 9,
+    )
+    persist_client_finance_terms_impact(EffectiveEndCursor(), command, synchronize_government=False)
+
+    args, kwargs = next((args, kwargs) for args, kwargs in writes if args[2] == "second")
+    assert args[4] is None  # The no-longer-due collection stage is unchanged by refund scheduling.
+    assert kwargs["projected_refund_due_date"] == expected
+    assert kwargs["create_linked_refund"] is True
+    assert facts.existing_obligations[0].due_date == original_due
+
+
+def test_controlled_refund_writes_the_projected_due_to_child_event_and_row(monkeypatch):
+    import infrastructure.mysql.client_difference_repository as controlled
+    import infrastructure.mysql.client_payments_query_repository as payments
+
+    origin_due, refund_due = date(2026, 10, 16), date(2026, 12, 15)
+    parent = {
+        "case_no": "CASE-REFUND", "obligation_identity": "paid-stage", "obligation_type": "second",
+        "direction": "receivable_from_client", "amount_due_ntd": 0, "due_date": origin_due,
+        "nominal": 36_000, "status": "settled",
+    }
+
+    class ParentCursor(_Cursor):
+        connection = None
+
+        def fetchone(self):
+            return parent
+
+    cursor = ParentCursor()
+    monkeypatch.setattr(payments, "query_case_accounting", lambda *_args, **_kwargs: ((), None))
+    monkeypatch.setattr(controlled, "_cash", lambda *_: 36_000)
+    monkeypatch.setattr(controlled, "_noncash", lambda *_: 0)
+    monkeypatch.setattr(controlled, "_correct_unpaid_opposite", lambda *args: args[3])
+    controlled._set_client_amount(
+        cursor, "CASE-REFUND", "paid-stage", 0, 36_000, "change", "admin", "refund test", 2,
+        cash_refund_only=True, projected_refund_due_date=refund_due,
+    )
+
+    event, = [args for sql, args in cursor.statements if "INSERT INTO client_obligation_events" in sql]
+    child, = [args for sql, args in cursor.statements if "INSERT INTO client_obligations(" in sql]
+    assert event[2:4] == ("refund", "payable_to_client") and event[7:9] == (None, refund_due)
+    assert child[4:7] == ("paid-stage", 36_000, refund_due)
+    assert not any("UPDATE client_obligations" in sql for sql, _ in cursor.statements)
+    assert parent["due_date"] == origin_due
 
 
 class _PaymentTermsCursor(_Cursor):

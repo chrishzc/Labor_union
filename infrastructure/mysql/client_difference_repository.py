@@ -16,6 +16,7 @@ from domains.client_finance.difference_resolution import (
     client_difference_options, client_stage_balance, merged_same_purpose_balance,
     require_client_disposition, plan_client_amount_change,
 )
+from domains.client_finance.obligation_planning import refund_due_date
 from subsystems.client_finance.difference_resolution import (
     ClientDifferenceItem, ClientDifferenceView, ClientDifferenceEvent,
 )
@@ -358,10 +359,7 @@ def _stage_snapshot(cursor, case_no):
 
 
 def _refund_due_date(formal_end_date):
-    """Formal service end, next month on the 15th."""
-    year = formal_end_date.year + (1 if formal_end_date.month == 12 else 0)
-    month = 1 if formal_end_date.month == 12 else formal_end_date.month + 1
-    return date(year, month, 15)
+    return refund_due_date(formal_end_date)
 
 
 _COMPLETED_TERMINAL_RECEIPT = (
@@ -719,7 +717,7 @@ def reconcile_refund_at_service_completion(
     return True
 
 
-def _set_client_amount(cursor,case_no,identity,effective,before,key,actor,reason,version, *, cash_refund_only: bool = False, defer_case_refund: bool = False):
+def _set_client_amount(cursor,case_no,identity,effective,before,key,actor,reason,version, *, cash_refund_only: bool = False, defer_case_refund: bool = False, projected_refund_due_date: date | None = None):
     cursor.execute('SELECT o.*,e.after_amount_ntd nominal FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id WHERE o.obligation_identity=%s AND o.case_no=%s FOR UPDATE',(identity,case_no))
     row=cursor.fetchone()
     if not row:
@@ -756,6 +754,9 @@ def _set_client_amount(cursor,case_no,identity,effective,before,key,actor,reason
             return
         child='client-correction:'+sha256((identity+':'+key).encode()).hexdigest()
         kind='refund' if plan.separate_direction=='payable_to_client' else 'adjustment'
+        if kind == 'refund' and projected_refund_due_date is not None:
+            # The child is a new payable; do not inherit the settled receivable date.
+            row = {**row, 'due_date': projected_refund_due_date}
         event=_obligation_event(cursor,row,child,kind,plan.separate_direction,0,amount,key,actor,reason,version,identity)
         cursor.execute('INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,source_obligation_identity,amount_due_ntd,due_date,status,current_event_id,projection_version) '
             "VALUES(%s,%s,%s,%s,%s,%s,%s,'open',%s,%s)",(child,case_no,kind,plan.separate_direction,identity,amount,row['due_date'],event,version))
@@ -808,7 +809,8 @@ def persist_controlled_client_stage(cursor, command, stage):
     return persist_controlled_client_amount(cursor,command,stage.payment_stage.value,stage.amount.amount,stage.due_date)[0]
 
 
-def persist_controlled_client_amount(cursor,command,kind,computed,due_date=None, *, create_linked_refund: bool = False, defer_case_refund: bool = False):
+def persist_controlled_client_amount(cursor,command,kind,computed,due_date=None, *, create_linked_refund: bool = False, defer_case_refund: bool = False,
+                                     projected_refund_due_date: date | None = None):
     cursor.execute('SELECT o.obligation_identity,o.status,c.amount_mode,c.computed_ntd,c.effective_ntd FROM client_obligations o '
         'LEFT JOIN client_finance_amount_controls c ON c.obligation_identity=o.obligation_identity '
         'WHERE o.case_no=%s AND o.obligation_type=%s FOR UPDATE',(command.candidate.case_no,kind))
@@ -831,7 +833,8 @@ def persist_controlled_client_amount(cursor,command,kind,computed,due_date=None,
         _set_client_amount(cursor,command.candidate.case_no,identity,effective,int(row['effective_ntd']),key,
             command.actor.actor_id,command.reason,command.candidate.resulting_account_version,
             cash_refund_only=kind in {'deposit', 'first', 'second'},
-            defer_case_refund=defer_case_refund and kind in {'deposit', 'first', 'second'})
+            defer_case_refund=defer_case_refund and kind in {'deposit', 'first', 'second'},
+            projected_refund_due_date=projected_refund_due_date)
         _amount_event(cursor,identity,'source_update',int(row['effective_ntd']),effective,computed,key,sha256(key.encode()).hexdigest(),command.actor.actor_id,command.reason)
         cursor.execute('UPDATE client_finance_amount_controls SET computed_ntd=%s,effective_ntd=%s WHERE obligation_identity=%s',(computed,effective,identity))
         changed=True

@@ -157,7 +157,9 @@ class _QueryCursor(_OrderCursor):
     def execute(self, sql, parameters):
         assert sql.startswith("SELECT ")
         assert "FOR UPDATE" not in sql
-        if "FROM scheduling_aggregates " in sql and self.row.get("scheduled"):
+        if "FROM orders o JOIN clients" in sql:
+            super().execute(sql, parameters)
+        elif "FROM scheduling_aggregates " in sql and self.row.get("scheduled"):
             self.current = {
                 "case_no": self.row["case_no"], "aggregate_version": 3,
                 "generation_counter": 1, "effective_generation_id": 20,

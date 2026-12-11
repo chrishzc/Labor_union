@@ -10,6 +10,7 @@ from datetime import date
 from decimal import Decimal
 from enum import StrEnum
 
+from domains.client_finance.subsidy_coverage import default_subsidy_hour_cap, is_full_subsidy_case
 from domains.orders.terms import OrderTerms
 from domains.payroll.calculation import (
     AssignmentRateSnapshot,
@@ -21,7 +22,7 @@ from domains.payroll.calculation import (
     build_case_payroll_candidate,
     rate_snapshot,
 )
-from domains.payroll.tiered_rates import TieredPayrollRate
+from domains.payroll.tiered_rates import TieredPayrollRate, funding_due_date
 from domains.scheduling.generation import SchedulingGenerationCandidate
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.money import MoneyNTD
@@ -124,6 +125,9 @@ class PayrollTermsSourceFacts:
     recovery_balances: tuple["PayrollRecoveryBalance", ...] = ()
     double_pay_dates: tuple[date, ...] = ()
     identity_status: str | None = None
+    project_due_dates: bool = False
+    actual_service_end: date | None = None
+    subsidy_hour_cap: Decimal | None = None
 
     def __post_init__(self) -> None:
         require_canonical_text(self.case_no, "case number", _IDENTITY_MAXIMUM_LENGTH)
@@ -148,6 +152,7 @@ class PayrollTermsImpactFacts:
     source_terms: tuple[SourceAssignmentPayrollTerms, ...]
     existing_obligations: tuple[ExistingStaffObligationTermsFact, ...]
     staff_payment_due_date: date | None
+    projected_order_due_date: date | None = None
 
     def __post_init__(self) -> None:
         require_canonical_text(self.case_no, "case number", _IDENTITY_MAXIMUM_LENGTH)
@@ -214,6 +219,7 @@ class PayrollTermsImpactCandidate:
     special_pay_events: tuple[PayrollSpecialPayEventCandidate, ...] = ()
     frozen_settlements: tuple[PayrollFrozenSettlement, ...] = ()
     rate_source_assignments: tuple[tuple[str, int | None], ...] = ()
+    projected_order_due_date: date | None = None
 
 
 def build_payroll_terms_impact_candidate(facts: PayrollTermsImpactFacts, change_identity: str) -> PayrollTermsImpactCandidate:
@@ -288,7 +294,7 @@ def build_preassignment_payroll_noop(
 def build_payroll_cancellation_impact(source_facts: PayrollTermsSourceFacts, scheduling: SchedulingGenerationCandidate, order_terms: OrderTerms, change_identity: str) -> PayrollTermsImpactCandidate:
     if _has_handover_corrections(source_facts):
         return build_payroll_handover_impact(source_facts, scheduling, order_terms, change_identity)
-    facts = _impact_facts(source_facts, scheduling, order_terms)
+    facts = _impact_facts(replace(source_facts, project_due_dates=False), scheduling, order_terms)
     payroll, rates = _calculate_cancellation_payroll(facts, source_facts.case_policy)
     if any(item.payout_history_exists for item in facts.existing_obligations):
         # Preserve paid roots and adjust their legal entitlement, rather than
@@ -468,7 +474,54 @@ def _impact_facts(source: PayrollTermsSourceFacts, scheduling: SchedulingGenerat
         replace(item, double_pay_dates=tuple(day for day in item.service_dates if day in enabled_dates))
         for item in scheduling.assignments
     ))
-    return PayrollTermsImpactFacts(source.case_no, source.payroll_version, scheduling, _payroll_terms(order_terms), source.source_terms, source.existing_obligations, source.staff_payment_due_date)
+    service_dates = {day for assignment in scheduling.assignments for day in assignment.service_dates}
+    ends_on = source.actual_service_end or max(service_dates, default=None)
+    due_date = source.staff_payment_due_date
+    projected = None
+    if source.project_due_dates and ends_on is not None and can_project_unpaid_due_date(source):
+        projected = projected_staff_payment_due_date(
+            ends_on, identity_status=source.identity_status, subsidy_hour_cap=source.subsidy_hour_cap,
+            service_days=len(service_dates) or order_terms.service_days,
+            hours_per_day=order_terms.service_hours_per_day, floor_fee=order_terms.floor_fee.amount,
+        )
+        due_date = projected
+    return PayrollTermsImpactFacts(
+        source.case_no, source.payroll_version, scheduling, _payroll_terms(order_terms),
+        source.source_terms, source.existing_obligations, due_date, projected,
+    )
+
+
+def staff_terms_has_payout_evidence(source: PayrollTermsSourceFacts) -> bool:
+    return any(
+        item.payout_history_exists or item.historically_settled or not item.paid_net_amount.is_zero
+        for item in source.existing_obligations
+    )
+
+
+def can_project_unpaid_due_date(source: PayrollTermsSourceFacts) -> bool:
+    # Off-cycle dates may be intentional. Only rewrite the normal funding schedule.
+    return not staff_terms_has_payout_evidence(source) and (
+        source.staff_payment_due_date is None or source.staff_payment_due_date.day == 15
+    ) and all(
+        item.due_date is None or item.due_date.day == 15
+        for item in source.existing_obligations
+        if item.obligation_kind is StaffObligationKind.SERVICE_PAY
+    )
+
+
+def projected_staff_payment_due_date(
+    ends_on: date,
+    *,
+    identity_status: str | None,
+    subsidy_hour_cap: Decimal | None,
+    service_days: int | None,
+    hours_per_day: Decimal | float | int | None,
+    floor_fee: int | None,
+) -> date:
+    hours = Decimal(str(service_days)) * Decimal(str(hours_per_day)) if service_days and hours_per_day else None
+    cap = subsidy_hour_cap if subsidy_hour_cap is not None else default_subsidy_hour_cap(identity_status or "")
+    directly_subsidized = is_full_subsidy_case(identity_status, hours, cap, floor_fee=floor_fee) is True
+    return funding_due_date(ends_on, directly_subsidized=directly_subsidized)
 
 
 def _payroll_terms(order_terms: OrderTerms) -> PayrollTerms:
@@ -667,6 +720,7 @@ def _removed_frozen_reversal(facts, existing, change_identity):
 
 
 def _candidate(facts, payroll, rate_snapshots, actions):
+    projected_due = getattr(facts, "projected_order_due_date", None)
     payload = {
         "case_no": facts.case_no,
         "payroll_version": facts.payroll_version,
@@ -676,6 +730,7 @@ def _candidate(facts, payroll, rate_snapshots, actions):
                               for item in facts.scheduling.assignments),
         "actions": tuple(_action_payload(item) for item in actions),
         "special_pay_events": (),
+        **({"projected_order_due_date": projected_due.isoformat()} if projected_due is not None else {}),
     }
     return PayrollTermsImpactCandidate(
         facts.case_no,
@@ -688,6 +743,7 @@ def _candidate(facts, payroll, rate_snapshots, actions):
         fingerprint_payload(payload),
         rate_source_assignments=tuple((item.candidate_key, getattr(item, "source_assignment_id", None))
                                       for item in facts.scheduling.assignments),
+        projected_order_due_date=projected_due,
     )
 
 

@@ -8,6 +8,7 @@ from domains.government_subsidy.period_reconciliation import (
     GovernmentPeriodBalance, PeriodReconciliationConflict, SubsidyPeriod,
     require_government_initial_receipt, require_government_balance_action,
 )
+from infrastructure.mysql.accounting_due_date import effective_end_date_sql
 from subsystems.government_subsidy.period_reconciliation import GovernmentAmountItem, GovernmentPeriodOperation
 
 
@@ -54,7 +55,7 @@ def apply_amount_controls(cursor,lines):
 def recorded_case_amount_control(connection,cursor,line):
     """A moved case can still be corrected from its original frozen period."""
     from subsystems.government_subsidy.reconciliation_register_query import _select_established_cases,project_receivable_estimate
-    cursor.execute('SELECT status,COALESCE(actual_end_date,end_date) end_date FROM orders WHERE case_no=%s',(line.case_no,))
+    cursor.execute(f"SELECT status,{effective_end_date_sql('o')} end_date FROM orders o WHERE case_no=%s",(line.case_no,))
     row=cursor.fetchone();end=row['end_date'] if row else None
     computed=None
     if row and row['status']=='成立後未服務':
@@ -197,7 +198,7 @@ def synchronize_government_case_amount(cursor,case_no,key,actor,reason):
     if not control and not frozen:
         return
     from subsystems.government_subsidy.reconciliation_register_query import _select_established_cases,project_receivable_estimate
-    cursor.execute('SELECT status,COALESCE(actual_end_date,end_date) end_date FROM orders WHERE case_no=%s',(case_no,))
+    cursor.execute(f"SELECT status,{effective_end_date_sql('o')} end_date FROM orders o WHERE case_no=%s",(case_no,))
     order=cursor.fetchone()
     end=order['end_date']
     zero_service=order['status']=='成立後未服務'

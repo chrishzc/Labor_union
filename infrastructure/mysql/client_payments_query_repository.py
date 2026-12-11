@@ -84,7 +84,7 @@ def query_case_payment_terms_batch(
                 raise ValueError("order_not_found")
             order = source.order
             status = str(order["status"])
-            service_end_date = order["actual_end_date"] or order["end_date"]
+            service_end_date = order.get("effective_end_date", order["actual_end_date"] or order["end_date"])
             if status.startswith("歷史"):
                 terms = _historical_terms_from_facts(
                     order, service_end_date, source.pricing(), source.volume, source.adopted, source.legacy_pricing,
@@ -172,7 +172,7 @@ def _query_current_case_payment_terms(
     from infrastructure.mysql.order_terms_read_model import load_calculable_client_finance_facts
     case_no = str(order["case_no"])
     status = str(order['status'])
-    service_end_date = order["actual_end_date"] or order["end_date"]
+    service_end_date = order.get("effective_end_date", order["actual_end_date"] or order["end_date"])
     if status.startswith('歷史'):
         # Historical obligations retain their original legal period grain.
         return _historical_payment_terms(cursor, order, service_end_date)

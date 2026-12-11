@@ -5,6 +5,7 @@ Description: 政府補助整期核銷 MySQL repository，由上層單一交易�
 from collections import defaultdict
 from dataclasses import replace
 from typing import Any
+from infrastructure.mysql.accounting_due_date import effective_end_date_sql
 from domains.government_subsidy.period_reconciliation import (
     PeriodReconciliationConflict, SubsidyPeriod, SubsidyPeriodLine,
 )
@@ -74,8 +75,8 @@ class MySqlGovernmentSubsidyPeriodRepository:
         placeholders = ",".join("%s" for _ in ESTABLISHED_ORDER_STATUSES)
         with self.connection.cursor() as cursor:
             cursor.execute(
-                "SELECT COALESCE(actual_end_date,end_date) AS service_end_date FROM orders "
-                f"WHERE status IN ({placeholders}) AND COALESCE(actual_end_date,end_date)<=%s "
+                f"SELECT {effective_end_date_sql('o')} AS service_end_date FROM orders o "
+                f"WHERE status IN ({placeholders}) AND {effective_end_date_sql('o')}<=%s "
                 "ORDER BY case_no" + (" FOR UPDATE" if lock else ""),
                 (*ESTABLISHED_ORDER_STATUSES, paid_on),
             )
@@ -123,8 +124,8 @@ class MySqlGovernmentSubsidyPeriodRepository:
             # Preserved legacy cash is evidence of payment, never permission to collect it again.
             cursor.execute("SELECT DISTINCT item.case_no FROM subsidy_claim_batch_items item "
                 "JOIN government_subsidy_allocations allocation ON allocation.claim_item_id=item.id "
-                "JOIN orders o ON o.case_no=item.case_no WHERE COALESCE(o.actual_end_date,o.end_date)>=%s "
-                "AND COALESCE(o.actual_end_date,o.end_date)<%s GROUP BY item.case_no "
+                f"JOIN orders o ON o.case_no=item.case_no WHERE {effective_end_date_sql('o')}>=%s "
+                f"AND {effective_end_date_sql('o')}<%s GROUP BY item.case_no "
                 "HAVING SUM(CASE WHEN allocation.allocation_type='receipt' THEN allocation.allocated_amount ELSE -allocation.allocated_amount END)>0",
                 (period.start, period.end))
             blocked.extend(row['case_no'] for row in cursor.fetchall())
@@ -225,7 +226,7 @@ class MySqlGovernmentSubsidyPeriodRepository:
 
     def case_coverage(self, case_no: str) -> CasePeriodCoverage:
         with self.connection.cursor() as cursor:
-            cursor.execute('SELECT COALESCE(actual_end_date,end_date) service_end_date FROM orders WHERE case_no=%s',(case_no,))
+            cursor.execute(f"SELECT {effective_end_date_sql('o')} service_end_date FROM orders o WHERE case_no=%s",(case_no,))
             row = cursor.fetchone()
             if row is None:
                 raise PeriodReconciliationConflict('subsidy_case_not_found')

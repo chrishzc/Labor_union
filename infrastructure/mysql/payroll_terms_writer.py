@@ -96,6 +96,11 @@ def persist_payroll_terms_impact(cursor, command) -> None:
                               if item.candidate_assignment_key is not None}
         persist_payroll_installments(cursor, command.candidate.case_no, command.candidate.payroll, resolution,
                                      unchanged_paid=frozen_assignments, staff_ids=command.installment_staff_ids)
+        projected_due = getattr(command.candidate, "projected_order_due_date", None)
+        if projected_due is not None and not command.candidate.frozen_settlements:
+            from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
+
+            sync_unpaid_case_due_dates(cursor, command.candidate.case_no, projected_root_due=projected_due, include_refunds=False)
 
 
 def persist_scheduling_assignment_rate_snapshots(cursor, scheduling_command, result) -> None:
