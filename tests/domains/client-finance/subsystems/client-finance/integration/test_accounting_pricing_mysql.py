@@ -53,10 +53,8 @@ def client(database):
     app.include_router(pricing_router)
     app.include_router(bootstrap_router)
     from api.routes.historical_service_accounting import router as historical_router
-    from api.routes.order_terms import router as terms_router
 
     app.include_router(historical_router)
-    app.include_router(terms_router)
     app.dependency_overrides[require_system_admin] = lambda: AdminPrincipal(id=None, username="pricing-test", display_name="Synthetic pricing test", role="system_admin")
     with TestClient(app) as client:
         yield client
@@ -91,7 +89,6 @@ def seed_case(case_no, identity="補助市民"):
         connection.close()
 
 
-
 @pytest.mark.parametrize(('survey_count', 'corrections', 'hourly_rate'), [
     (None, {}, 300),
     (None, {'multi_birth_count': None}, 300),
@@ -103,7 +100,10 @@ def test_historical_accounting_terms_pricing_with_unrecorded_birth_count(
 ):
     from infrastructure.mysql.pricing_configuration_repository import load_case_pricing
     from infrastructure.mysql.order_terms_read_model import select_order
-    from tests.domains.orders.subsystems.orders.integration.test_order_terms_empty_service_time_disposable_mysql import _seed
+    from tests.domains.orders.subsystems.orders.integration.test_order_terms_empty_service_time_disposable_mysql import (
+        _client,
+        _seed,
+    )
 
     revision = client.get('/api/v1/accounting-pricing').json()['data']['revision']
     case_no = 'terms-birth-' + uuid4().hex[:12]
@@ -127,28 +127,30 @@ def test_historical_accounting_terms_pricing_with_unrecorded_birth_count(
             )
         connection.commit()
 
-    path = f'/api/v1/orders/{case_no}/terms'
-    queried = client.get(path)
-    assert queried.status_code == 200, queried.text
-    query = queried.json()['data']
-    proposed = {
-        **query['terms'],
-        'service_time': {'start_time': '09:00:00', 'end_time': '17:30:00', 'end_day_offset': 0},
-    }
-    preview = post(client, path + '/preview', {'proposed_terms': proposed}, case_no + ':preview')
-    receipt = post(client, path + '/apply', {
-        'proposed_terms': proposed,
-        'expected_order_version': query['order_version'],
-        'expected_scheduling_version': query['scheduling_version'],
-        'expected_client_finance_version': preview['client_finance_version'],
-        'expected_payroll_version': preview['payroll_version'],
-        'preview_fingerprint': preview['preview_fingerprint'],
-        'requires_formal_apply': preview['requires_formal_apply'],
-    }, case_no + ':apply')
-    assert receipt['order_version'] == query['order_version'] + 1
-    assert client.get(path).json()['data']['terms'] == proposed
+    with mysql_adapter.get_connection() as connection, _client(connection) as terms_client:
+        path = f'/api/v1/orders/{case_no}/terms'
+        queried = terms_client.get(path)
+        assert queried.status_code == 200, queried.text
+        query = queried.json()['data']
+        proposed = {
+            **query['terms'],
+            'service_time': {'start_time': '09:30:00', 'end_time': '17:30:00', 'end_day_offset': 0},
+        }
+        preview = post(terms_client, path + '/preview', {'proposed_terms': proposed}, case_no + ':preview')
+        receipt = post(terms_client, path + '/apply', {
+            'proposed_terms': proposed,
+            'expected_order_version': query['order_version'],
+            'expected_scheduling_version': query['scheduling_version'],
+            'expected_client_finance_version': preview['client_finance_version'],
+            'expected_payroll_version': preview['payroll_version'],
+            'preview_fingerprint': preview['preview_fingerprint'],
+            'requires_formal_apply': preview['requires_formal_apply'],
+            'reason': 'Change the service time without recording a birth count',
+        }, case_no + ':apply')
+        assert receipt['order_version'] == query['order_version'] + 1
+        assert terms_client.get(path).json()['data']['terms'] == proposed
     with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
-        terms = load_case_pricing(cursor, select_order(cursor, case_no))
+        terms = load_case_pricing(cursor, select_order(cursor, case_no, lock=False))
         assert terms.client.covered == terms.payroll.covered == hourly_rate
         cursor.execute(
             "SELECT b.survey_details,s.effective_values_json FROM beclass_records b "
