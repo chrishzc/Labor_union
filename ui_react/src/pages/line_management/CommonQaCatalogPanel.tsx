@@ -1,3 +1,4 @@
+import { parseGlobalTypedError } from '../../api/shared/typed_errors';
 import { applicationFetch } from '../../api/shared/application_fetch';
 import { useUnsavedDraft, useUnsavedNavigation } from '../../components/UnsavedChanges';
 /** Governed Knowledge workflow for LINE common questions and approved answers. */
@@ -100,8 +101,10 @@ function newQaId(): string {
 }
 
 async function apiError(response: Response): Promise<string> {
+  if (response.status >= 500) return '無法確認問答操作結果。請重新整理題庫並核對目前狀態。';
   const payload = await response.json().catch(() => ({})) as { detail?: string | { code?: string } };
-  const code = typeof payload.detail === 'string' ? payload.detail : payload.detail?.code;
+  const typed = parseGlobalTypedError(payload);
+  const code = typed?.code ?? (typeof payload.detail === 'string' ? payload.detail : payload.detail?.code);
   const messages: Record<string, string> = {
     knowledge_qa_answer_required: '標準回答尚未完成，請補上回答再發布。',
     knowledge_qa_line_reply_too_long: '答案原文超過 LINE 上限，請縮短答案再發布。',
@@ -111,7 +114,14 @@ async function apiError(response: Response): Promise<string> {
     knowledge_review_required: '目前狀態不能執行這個動作，請重新整理確認。',
     knowledge_state_conflict: '目前狀態不能執行這個動作，請重新整理確認。',
   };
-  return (code && messages[code]) || '無法確認問答操作結果。請重新整理題庫並核對目前狀態。';
+  const message = (code && messages[code]) || typed?.message || '問答操作未獲接受。請重新讀取題庫後再試。';
+  if (!typed) return message;
+  return [
+    message,
+    ...typed.field_errors.map(error => `${error.field}：${error.message}`),
+    ...typed.domain_blockers,
+    typed.code,
+  ].join('\n');
 }
 
 function decodeQa(item: KnowledgeItem): ManagedQa | null {

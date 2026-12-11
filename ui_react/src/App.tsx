@@ -124,6 +124,7 @@ const AppContent: React.FC = () => {
   const [isLoggedIn, setIsLoggedIn] = useState<boolean>(() => sessionClient.isAuthenticated());
   const sessionScope = useSyncExternalStore(subscribeAdminSessionScope, getAdminSessionScopeRevision);
   const [requestedPage, setRequestedPage] = useState<PageType>(getPageFromHash);
+  const [lineManagementNavigation, setLineManagementNavigation] = useState(0);
   const [notificationNavigation, setNotificationNavigation] = useState(0);
   const [notificationTasksNavigation, setNotificationTasksNavigation] = useState(0);
   const [workbenchHomeRequest, setWorkbenchHomeRequest] = useState(0);
@@ -137,7 +138,7 @@ const AppContent: React.FC = () => {
     const handleHashChange = (event: HashChangeEvent) => {
       const nextHash = window.location.hash;
       const page = getPageFromHash();
-      if ((page === 'line-notifications' || page === 'notifications') && event.newURL && new URL(event.newURL).hash !== nextHash) return;
+      if ((page === 'line-management' || page === 'line-notifications' || page === 'notifications') && event.newURL && new URL(event.newURL).hash !== nextHash) return;
       const previousHash = event.oldURL ? new URL(event.oldURL).hash : committedHash.current;
       if (nextHash === committedHash.current && (page !== 'line-notifications' || nextHash === previousHash)) return;
       window.history.replaceState(null, '', previousHash || '#order-workbench-v2');
@@ -145,6 +146,7 @@ const AppContent: React.FC = () => {
         committedHash.current = nextHash;
         window.history.replaceState(null, '', nextHash);
         setRequestedPage(page);
+        if (page === 'line-management') setLineManagementNavigation(value => value + 1);
         if (page === 'line-notifications') setNotificationNavigation(value => value + 1);
         if (page === 'notifications' && new URLSearchParams(nextHash.split('?')[1]).get('tab') === 'delivery') {
           setNotificationTasksNavigation(value => value + 1);
@@ -255,7 +257,7 @@ const AppContent: React.FC = () => {
         {currentPage === 'reports' && <ReportsPage />}
 
         {/* LINE Hub Section */}
-        {currentPage === 'line-management' && <LineManagementPage scope="service" />}
+        {currentPage === 'line-management' && <LineManagementPage key={lineManagementNavigation} scope="service" />}
         {currentPage === 'line-notifications' && <LineManagementPage key={notificationNavigation} scope="notifications" />}
         {currentPage === 'line-interface' && <LineManagementPage scope="interface" />}
         {currentPage === 'line-faq' && <LineFaqStudioPage />}

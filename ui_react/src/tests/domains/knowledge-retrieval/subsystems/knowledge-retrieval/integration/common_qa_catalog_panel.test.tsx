@@ -99,6 +99,28 @@ describe('正式 Knowledge QA 管理 panel', () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/v1/knowledge/indexes', expect.objectContaining({ method: 'POST' })));
   });
 
+  it('題目被其他人先更新時顯示明確版本衝突而非結果未明', async () => {
+    const requests = mockKnowledgeApi();
+    const fallback = requests.getMockImplementation()!;
+    requests.mockImplementation((url, init) => String(url).endsWith('/knowledge/items/1/publish')
+      ? Promise.resolve(Response.json({ detail: { error: {
+        category: 'conflict', code: 'knowledge_item_version_conflict',
+        message: '內容已被其他人更新，請重新整理後再操作。',
+        field_errors: [], domain_blockers: [], retryable: false,
+        correlation_id: 'catalog-test', current_version: null,
+      } } }, { status: 409 }))
+      : fallback(url, init));
+    render(<CommonQaCatalogPanel />);
+    const item = await screen.findByText('QA-001 的標準問題');
+    fireEvent.click(item);
+    const row = within(item.closest('article')!);
+    fireEvent.click(row.getByRole('button', { name: '發布' }));
+    fireEvent.click(row.getByRole('button', { name: '確認發布' }));
+    expect(await screen.findByText(/knowledge_item_version_conflict/)).toHaveTextContent('內容已被其他人更新');
+    expect(screen.queryByText(/無法確認問答操作結果/)).not.toBeInTheDocument();
+    expect(screen.queryByText('已讀回正式答案。')).not.toBeInTheDocument();
+  });
+
   it('重新整理找不到原題目時，仍可查看未儲存內容並取消編輯', async () => {
     const requests = mockKnowledgeApi();
     const read = requests.getMockImplementation()!;

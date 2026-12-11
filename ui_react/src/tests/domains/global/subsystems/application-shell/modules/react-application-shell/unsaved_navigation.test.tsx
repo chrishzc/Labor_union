@@ -19,6 +19,12 @@ vi.mock('../../../../../../../pages/ClientRegistryPage', () => ({ ClientRegistry
 vi.mock('../../../../../../../pages/OrderWorkbenchV2Page', () => ({ OrderWorkbenchV2Page: () => <EditablePage /> }));
 vi.mock('../../../../../../../pages/StaffPage', () => ({ StaffPage: () => <h1>月嫂頁面</h1> }));
 vi.mock('../../../../../../../pages/FinancePage', () => ({ FinancePage: () => <h1>帳務頁面</h1> }));
+vi.mock('../../../../../../../pages/LineManagementPage', () => ({
+  LineManagementPage: function LineManagementPageFixture() {
+    const [tab] = useState(() => new URLSearchParams(window.location.hash.split('?')[1]).get('tab'));
+    return <><h1>{tab}</h1><EditablePage /></>;
+  },
+}));
 vi.mock('../../../../../../../pages/LoginPage', () => ({ LoginPage: () => <h1>登入頁面</h1> }));
 
 function EditablePage() {
@@ -66,6 +72,29 @@ describe('App 未儲存變更導航', () => {
     expect(screen.getByLabelText('編輯欄位')).toHaveValue('尚未儲存');
     fireEvent.click(within(warning()).getByRole('button', { name: '捨棄變更並離開' }));
     await screen.findByRole('heading', { name: '帳務頁面' });
+  });
+
+  it('LINE 服務管理同頁連結只在守衛確認後載入新分頁參數', async () => {
+    const previous = '#line-management?tab=order_groups&group_q=OLD';
+    const next = '#line-management?tab=binding&binding_q=NEW';
+    window.history.replaceState(null, '', previous);
+    render(<App />);
+    await screen.findByRole('heading', { name: 'order_groups' });
+    await edit();
+    const followLink = () => act(() => {
+      const oldURL = window.location.href;
+      window.history.replaceState(null, '', next);
+      window.dispatchEvent(new HashChangeEvent('hashchange', { oldURL, newURL: window.location.href }));
+    });
+    followLink();
+    expect(window.location.hash).toBe(previous);
+    fireEvent.click(within(warning()).getByRole('button', { name: '繼續編輯' }));
+    expect(screen.getByLabelText('編輯欄位')).toHaveValue('尚未儲存');
+    followLink();
+    fireEvent.click(within(warning()).getByRole('button', { name: '捨棄變更並離開' }));
+    await screen.findByRole('heading', { name: 'binding' });
+    expect(window.location.hash).toBe(next);
+    expect(screen.getByLabelText('編輯欄位')).toHaveValue('原始值');
   });
 
   it('登出不會先清除會話；確認捨棄後才呼叫原登出流程', async () => {
