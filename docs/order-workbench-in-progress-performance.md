@@ -1,12 +1,12 @@
 # 待辦看板：首次統計、進行中摘要與階段快取
 
-基線：e4afe4ab21b51fee8996aa3000e7e4839b83a25c（`origin/main`）。本文件只記錄目標、已定位的限制與驗收；尚未改產品或執行測試。
+基線：e4afe4ab21b51fee8996aa3000e7e4839b83a25c（原草稿的 `origin/main`）。實作納入較新的 `origin/main`，維持下列範圍與驗收。
 
 ## 不可用 unfinished 代替進行中
 
 `core_stage_filter_query.py::_matches_workbench_scope` 將已完工、目前仍在 client_settlement 或 staff_payout 的正式案件保留在進行中。既有 `order_summary_query_repository.py` 的 unfinished 會排除所有「訂單完成」。直接把摘要從 all 改 unfinished 會讓原本合法的待結案件失去客戶、期間與月嫂資料，也不能以客戶姓名搜尋。
 
-採能沿用既有摘要欄位投影的最小方案：按核心階段實際回傳的唯一案號批次取摘要，或讓同一權威 projection 回傳摘要欄位，保持既有 clientName／約定期間／正式指派月嫂及姓名搜尋。若新增摘要請求範圍或欄位，保持既有契約與授權、以有界批次查詢，不新增逐案請求、不複製進行中業務判定，更新 OpenAPI/Zod 並補實際回讀。
+看板沿用現有摘要欄位投影，以核心階段回傳的唯一案號，最多每批 100 筆呼叫原摘要查詢。已確認的抽屜深連結可另帶該案。摘要端驗證並以參數化案號限制 SQL，不逐案讀取、不複製進行中業務判定。原摘要呼叫者可省略 `case_nos`，授權與回應欄位不變。
 
 ## 回歸
 

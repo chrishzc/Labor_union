@@ -289,3 +289,58 @@ describe('saved demand application review', () => {
     expect(create.mock.calls[0][0]).not.toHaveProperty('virtual_account');
   });
 });
+
+describe('protected passbook preview', () => {
+  const imagePath = '/api/v1/admin/registration-applications/5/passbook-image';
+
+  it('loads the private image with the admin session and revokes the displayed URL on close', async () => {
+    const blob = new Blob(['test-image'], { type: 'image/png' });
+    const createUrl = vi.fn(() => 'blob:test-passbook');
+    const revokeUrl = vi.fn();
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = createUrl;
+      static revokeObjectURL = revokeUrl;
+    });
+    const fetch = vi.fn(async (input: string, _init: RequestInit) => {
+      if (input.endsWith(imagePath)) return new Response(blob, {headers: {'Content-Type': 'image/png'}});
+      if (input.endsWith('/5')) return response({...application, passbook_image_url: imagePath});
+      return response([]);
+    });
+    vi.stubGlobal('fetch', fetch);
+    const { unmount } = render(<RegistrationApplications initialId={5} onEditStateChange={vi.fn()} />);
+
+    const picture = await screen.findByRole('img', {name: '申請 5 存摺封面'});
+    expect(picture).toHaveAttribute('src', 'blob:test-passbook');
+    expect(picture.closest('a')).toHaveAttribute('href', 'blob:test-passbook');
+    const [, init] = fetch.mock.calls.find(([input]) => input.endsWith(imagePath)) ?? [];
+    expect(init).toMatchObject({headers: {Authorization: 'Bearer test-session'}, cache: 'no-store'});
+    unmount();
+    expect(revokeUrl).toHaveBeenCalledWith('blob:test-passbook');
+  });
+
+
+  it('shows a read failure instead of mounting a naked image when the server denies access', async () => {
+    const fetch = vi.fn(async (input: string) => {
+      if (input.endsWith(imagePath)) return new Response(null, {status: 403});
+      if (input.endsWith('/5')) return response({...application, passbook_image_url: imagePath});
+      return response([]);
+    });
+    vi.stubGlobal('fetch', fetch);
+    render(<RegistrationApplications initialId={5} onEditStateChange={vi.fn()} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('存摺封面暫時無法讀取');
+    expect(fetch.mock.calls.some(([url]) => url.endsWith(imagePath))).toBe(true);
+    expect(screen.queryByRole('img')).not.toBeInTheDocument();
+  });
+
+  it('does not load or render a server-provided path outside this application', async () => {
+    const fetch = vi.fn(async (input: string) => input.endsWith('/5')
+      ? response({...application, passbook_image_url: '/api/v1/admin/registration-applications/6/passbook-image'})
+      : response([]));
+    vi.stubGlobal('fetch', fetch);
+    render(<RegistrationApplications initialId={5} onEditStateChange={vi.fn()} />);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('存摺封面暫時無法讀取');
+    expect(screen.queryByRole('img')).not.toBeInTheDocument();
+    expect(fetch.mock.calls.some(([url]) => url.includes('/passbook-image'))).toBe(false);
+  });
+});

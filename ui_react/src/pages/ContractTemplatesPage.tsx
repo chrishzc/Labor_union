@@ -26,6 +26,7 @@ function cellStyle(cell: TemplateCell): CSSProperties {
 
 export function ContractTemplatesPage() {
   const [key, setKey] = useState<TemplateKey>(() => initialPending()?.key ?? 'contract_client_copy');
+  const [catalogStale, setCatalogStale] = useState(false);
   const [catalog, setCatalog] = useState<TemplateCatalog | null>(null), [preview, setPreview] = useState<TemplatePreview | null>(null);
   const [sourceVersionId, setSourceVersionId] = useState<string | null>(null), [file, setFile] = useState<File | null>(null);
   const [assignments, setAssignments] = useState<Record<string, string>>({}), [baseline, setBaseline] = useState<Record<string, unknown>>({});
@@ -65,7 +66,7 @@ export function ContractTemplatesPage() {
   }
   useEffect(() => {
     const controller = new AbortController(); let live = true;
-    setBusy(true); setError(''); setCatalog(null); setPreview(null);
+    setBusy(true); setError(''); setCatalog(null); setPreview(null); setCatalogStale(false);
     void (async () => { const value = await client.query(key, controller.signal); const content = await client.read(key, value.active_version_id, controller.signal); if (live) { setCatalog(value); acceptPreview(content, value.active_version_id, null); } })()
       .catch(reason => { if (live) setError(errorText(reason)); }).finally(() => { if (live) setBusy(false); });
     return () => { live = false; controller.abort(); };
@@ -119,18 +120,31 @@ export function ContractTemplatesPage() {
     } else setMessage(result.catalog.active_version_id === result.version_id ? '指定模板已啟用，後續產製使用此版本；既有契約保留原版本。' : '原啟用操作已完成；目前啟用版本已再變更，請查看版本清單。');
   }
   async function runMutation(operation: Pending) {
+    if (catalogStale) return;
     persistPending(operation); setPending(operation); setBusy(true); setError(''); setActivateConfirmation(false);
+    let mutationReturned = false;
     try {
       const result = operation.action === 'save' && operation.save ? await client.save(operation.key, operation.save)
         : await client.activate(operation.key, operation.versionId!, operation.expectedVersion, operation.id);
+      mutationReturned = true;
       await acknowledge(result, operation);
     } catch (reason) {
+      if (!mutationReturned && reason instanceof ApiHttpError && reason.status === 409 && reason.code === 'contract_template_catalog_stale') {
+        persistPending(null); setPending(null); setCatalogStale(true); setMessage('');
+        try {
+          await loadCatalog();
+          setMessage('版本清單已更新。未儲存的修改仍保留，請核對後再操作。');
+        } catch (readError) {
+          setError(`未儲存或啟用模板。最新版本清單讀取失敗：${errorText(readError)}`);
+        }
+        return;
+      }
       if (reason instanceof ApiHttpError && reason.code !== 'contract_template_idempotency_mismatch' && [400, 401, 403, 404, 409, 422].includes(reason.status)) { persistPending(null); setPending(null); }
       setError(errorText(reason));
     } finally { setBusy(false); }
   }
   async function save() {
-    if (!catalog || !preview || locked || unavailableMappings.length) return;
+    if (!catalog || catalogStale || !preview || locked || unavailableMappings.length) return;
     const id = crypto.randomUUID();
     const saved: TemplateSave = { ...source, assignments: { ...assignments }, expectedVersion: catalog.catalog_version, commandId: id };
     setBusy(true);
@@ -149,7 +163,19 @@ export function ContractTemplatesPage() {
     try { const result = await client.receipt(pending.key, pending.id); if (result) await acknowledge(result, pending); else setError('尚未查到原操作的完成紀錄。請保留此頁，可重送同一筆原操作，不要另建新操作。'); }
     catch (reason) { setError(errorText(reason)); } finally { setBusy(false); }
   }
-  async function refreshCatalog() { setBusy(true); try { setCatalog(await client.query(key)); setMessage(preview ? '版本清單已更新，你的 Excel 與未保存映射仍保留。' : '版本清單已更新。請從「版本清單」開啟要查看的模板。'); } catch (reason) { setError(errorText(reason)); } finally { setBusy(false); } }
+  async function loadCatalog() {
+    setCatalog(await client.query(key));
+    setCatalogStale(false);
+  }
+  async function refreshCatalog() {
+    setBusy(true);
+    try {
+      await loadCatalog();
+      setError('');
+      setMessage(preview ? '版本清單已更新，你的 Excel 與未保存映射仍保留。' : '版本清單已更新。請從「版本清單」開啟要查看的模板。');
+    } catch (reason) { setError(errorText(reason)); }
+    finally { setBusy(false); }
+  }
   async function download() {
     if (!sourceVersionId || !preview) return;
     try { const blob = await client.download(key, sourceVersionId); const url = URL.createObjectURL(blob), link = document.createElement('a'); link.href = url; link.download = preview.filename; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
@@ -195,7 +221,7 @@ export function ContractTemplatesPage() {
         <div className="ctm-settings-footer"><FileSpreadsheet />條文、欄寬與合併格由 Excel 決定；此處設定資料位置。</div></div>
         <div className="ctm-summary"><h3><ShieldCheck />映射設定進度</h3><p><span>已設定映射</span><strong>{Object.keys(assignments).length} 個位置</strong></p><p><span>必要資料待設定</span><strong className={missing.length ? 'pending' : ''}>{missing.length} 項</strong></p>{missing.length > 0 && <details><summary>查看尚未設定的必要資料</summary><ul>{missing.map(field => <li key={field.key}>{label(field.label)}</li>)}</ul></details>}{preview.sheet.formula_cells.length > 0 && <p className="ctm-warning">公式不執行；保存前須將公式格設為映射，或在 Excel 轉為固定內容。</p>}</div>
       </aside></div>}
-    <div className="ctm-bottom"><div><ShieldCheck /><span>目前啟用：{activeVersion ? activeVersion.number === 0 ? '內建模板' : `版本 ${activeVersion.number}` : '讀取中'}<small>新模板另存版本，既有契約保持原版本。</small></span></div><div className="ctm-bottom-actions"><button className="ctm-btn" disabled={locked || !catalog} onClick={() => setShowVersions(true)}><List />版本清單</button><button className="ctm-btn" disabled={locked || !dirty || !preview || missing.length > 0 || unavailableMappings.length > 0} onClick={save}><Save />保存版本</button><button className="ctm-btn primary" disabled={locked || dirty || !sourceVersionId || sourceVersionId === catalog?.active_version_id} onClick={() => setActivateConfirmation(true)}>啟用此版本<ArrowRight /></button></div></div>
+    <div className="ctm-bottom"><div><ShieldCheck /><span>目前啟用：{activeVersion ? activeVersion.number === 0 ? '內建模板' : `版本 ${activeVersion.number}` : '讀取中'}<small>新模板另存版本，既有契約保持原版本。</small></span></div><div className="ctm-bottom-actions"><button className="ctm-btn" disabled={locked || !catalog} onClick={() => setShowVersions(true)}><List />版本清單</button><button className="ctm-btn" disabled={locked || catalogStale || !dirty || !preview || missing.length > 0 || unavailableMappings.length > 0} onClick={save}><Save />保存版本</button><button className="ctm-btn primary" disabled={locked || catalogStale || dirty || !sourceVersionId || sourceVersionId === catalog?.active_version_id} onClick={() => setActivateConfirmation(true)}>啟用此版本<ArrowRight /></button></div></div>
     <dialog ref={versionsDialog} aria-labelledby="ctm-versions-title" className="ctm-dialog" onCancel={() => setShowVersions(false)}><div className="ctm-dialog-head"><h2 id="ctm-versions-title">模板版本清單</h2><button aria-label="關閉版本清單" onClick={() => setShowVersions(false)}><X /></button></div><p className="ctm-dialog-note">{templateName(key)} · 保存不會自動啟用，歷史版本持續保留。</p>{catalog?.versions.slice().reverse().map(version => <div className="ctm-version-row" key={version.version_id}><div><strong>{version.number === 0 ? '內建模板' : `版本 ${version.number}`} {version.version_id === catalog.active_version_id && <span>使用中</span>}</strong><p>{version.filename}</p><small>{version.created_at ? new Date(version.created_at).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' }) : '系統隨附'} · {actorLabel(version.created_by)}</small></div><button className="ctm-btn" onClick={() => { setShowVersions(false); requestLeave(() => void openVersion(version.version_id)); }}>查看</button></div>)}</dialog>
     <dialog ref={activationDialog} aria-labelledby="ctm-activate-title" className="ctm-dialog" onCancel={() => setActivateConfirmation(false)}><div className="ctm-dialog-head"><h2 id="ctm-activate-title">啟用此模板版本？</h2><button aria-label="關閉啟用確認" onClick={() => setActivateConfirmation(false)}><X /></button></div><p className="ctm-dialog-note">{currentVersion?.filename} · 版本 {currentVersion?.number ?? ''}</p><p className="ctm-dialog-copy">啟用後，新產製的契約會使用這版模板與欄位對應。已儲存的契約、PDF 及簽回文件保留原版本。</p><div className="ctm-dialog-actions"><button className="ctm-btn" onClick={() => setActivateConfirmation(false)}><ArrowLeft />繼續檢查</button><button className="ctm-btn primary" onClick={() => { if (catalog && sourceVersionId) void runMutation({ key, id: crypto.randomUUID(), action: 'activate', versionId: sourceVersionId, expectedVersion: catalog.catalog_version }); }}>確認啟用</button></div></dialog>
     </div>

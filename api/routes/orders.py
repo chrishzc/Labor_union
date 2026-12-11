@@ -2,6 +2,7 @@ from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Response
 from pymysql.err import OperationalError, ProgrammingError
+from pydantic import TypeAdapter
 from infrastructure.mysql import mysql_adapter as db_service
 from infrastructure.mysql.admin_command_repository import AdminCommandRepository
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
@@ -81,6 +82,7 @@ from subsystems.orders.lifecycle_control_read_projection import (
 
 
 router = APIRouter(prefix="/api/v1/orders", tags=["Orders 訂單管理"])
+_SUMMARY_CASE_NOS = TypeAdapter(list[str])
 
 
 @router.get("")
@@ -107,6 +109,7 @@ def get_order_summaries(
     after_case_no: str | None = Query(None, min_length=1, max_length=50),
     query_text: str | None = Query(None, min_length=1, max_length=100),
     lifecycle_scope: OrderLifecycleScope = Query(OrderLifecycleScope.ALL),
+    case_nos: str | None = Query(None, max_length=4000, description="JSON 陣列：精確比對 1 至 100 個案號"),
     if_none_match: str | None = Header(None, alias="If-None-Match"),
     principal: AdminPrincipal = Depends(require_system_admin),
     application: OrderSummaryApplication = Depends(
@@ -115,8 +118,9 @@ def get_order_summaries(
 ):
     del principal
     try:
+        exact_cases = tuple(_SUMMARY_CASE_NOS.validate_json(case_nos, strict=True)) if case_nos is not None else None
         page = application.query(
-            OrderSummaryQueryRequest(page_size, after_case_no, query_text, lifecycle_scope)
+            OrderSummaryQueryRequest(page_size, after_case_no, query_text, lifecycle_scope, exact_cases)
         )
     except OrderSummaryContractError as error:
         raise typed_http_error(

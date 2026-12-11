@@ -92,9 +92,10 @@ describe('待辦看板依目前狀態整合歷史訂單', () => {
     expect(screen.queryByRole('button', { name: '歷史訂單' })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /9 待服務 1/ }));
     await waitFor(() => expect(mocks.core).toHaveBeenLastCalledWith(
-      expect.objectContaining({ workbench_scope: 'in_progress', stage: 'confirmed_service_dates' }), expect.any(Object),
+      expect.objectContaining({ workbench_scope: 'in_progress', stage: undefined }), expect.any(Object),
     ));
-    expect(await screen.findByText('CASE-FUTURE')).toBeInTheDocument();
+    expect(screen.getByText('CASE-FUTURE')).toBeInTheDocument();
+    expect(mocks.core).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('button', { name: '完成訂單' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '取消訂單' })).not.toBeInTheDocument();
     expect(screen.getByRole('region', { name: '13 個核心訂單階段' })).toBeInTheDocument();
