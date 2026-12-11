@@ -1187,3 +1187,27 @@ def test_registry_birth_count_sql_distinguishes_unset_and_invalid_corrections(co
             (json.dumps({"multi_birth_count": correction}), json.dumps({"特殊計費:胎數": "雙胞胎"})),
         ).fetchone()
     assert result == (expected,)
+
+
+@pytest.mark.parametrize(
+    ("correction", "expected"),
+    [(None, "雙胞胎"), ("", "雙胞胎"), (" \t\u3000 ", "雙胞胎"), ("單胞胎", "單胞胎"), ("三胞胎", "三胞胎")],
+)
+def test_mysql_registry_detail_preserves_survey_birth_count_when_correction_is_unset(correction, expected):
+    import json
+
+    connection = _SqlConnection([
+        {
+            "client_id": 7, "case_no": "CASE-001", "order_status": "訂單成立", "client_profile_version": 2,
+            "name": "王小明", "gender": None, "phone": "0912345678", "email": "hcm@example.com", "city": "新竹市",
+            "address": None, "residence_type": None, "delivery_type": None,
+            "baby_info": None, "notes": None,
+        },
+        ({"beclass_record_id": 12, "record_origin": "admin_manual", "survey_details": '{"特殊計費:胎數":"雙胞胎"}', "name": "王小明", "email": None, "phone": "0912345678", "tel": None, "ext": None, "city": None, "zip_code": None, "address": None, "admin_notes": None},),
+        {"aggregate_version": 1, "effective_values_json": json.dumps({"multi_birth_count": correction})},
+    ])
+
+    detail = MySqlClientRegistryQueryRepository(connection).load_detail("CASE-001")
+
+    assert detail["beclass_values"]["multi_birth_count"] == expected
+    assert detail["order_information_values"]["multi_birth_count"] == expected
