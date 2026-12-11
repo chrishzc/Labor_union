@@ -2299,8 +2299,15 @@ it.skipIf(!historicalContractPath)('隔離 MySQL 帳務 API 原回應經 strict 
     const owner=drawer.getByText(`未設定 ${formal.party}`,{exact:true});
     expect(owner).toHaveAttribute('scope','rowgroup');
     const original=owner.closest('tbody');
-    expect(original).toHaveTextContent('NT$ 28,000');
-    expect(original).toHaveTextContent('2026-11-03');
+    if(!original)throw new Error('缺少歷史月嫂分期');
+    const selfPayRow=within(original).getByText('自備款',{exact:true}).closest('tr');
+    const subsidyRow=within(original).getByText('補助款',{exact:true}).closest('tr');
+    expect(selfPayRow).toHaveTextContent('永豐');
+    expect(selfPayRow).toHaveTextContent('2026-11-03');
+    expect(selfPayRow).toHaveTextContent('待付 NT$ 14,000');
+    expect(subsidyRow).toHaveTextContent('台新');
+    expect(subsidyRow).toHaveTextContent('待付 NT$ 14,000');
+    expect(subsidyRow).not.toHaveTextContent('2026-11-03');
     expect(registry.getByText(`已建立應付 · ${formal.party}／${formal.label}：28,000 元，應付日 2026-11-05 · 已核銷 0 元／剩餘 28,000 元`)).toBeVisible();
     await waitFor(()=>expect(screen.getAllByRole('region',{name:'歷史月嫂應付依據'})).toHaveLength(2));
     for(const region of screen.getAllByRole('region',{name:'歷史月嫂應付依據'})){
