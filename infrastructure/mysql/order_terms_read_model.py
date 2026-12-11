@@ -1129,11 +1129,11 @@ def _load_payroll(cursor, order_row, assignment_rows, lock, *, allow_missing_pay
     )
     assignment_ids = tuple(int(row["id"]) for row in assignment_rows)
     ancestry = _select_payroll_assignment_ancestry(cursor, case_no, assignment_rows, lock)
-    rate_rows = _select_assignment_rates(cursor, assignment_ids, lock)
-    adjustment_ids = tuple(sorted(set(assignment_ids) | {
+    payroll_lineage_ids = tuple(sorted(set(assignment_ids) | {
         ancestor for same_staff in ancestry.values() for ancestor in same_staff
     }))
-    adjustments = _select_payroll_adjustments(cursor, adjustment_ids, lock)
+    rate_rows = _select_assignment_rates(cursor, payroll_lineage_ids, lock)
+    adjustments = _select_payroll_adjustments(cursor, payroll_lineage_ids, lock)
     obligations = _select_staff_obligations(cursor, case_no, lock)
     rate_override = load_explicit_case_service_rate(cursor, case_no, lock=lock)
     source = _payroll_source(
@@ -1253,8 +1253,12 @@ def _select_case_payroll_policy(cursor, case_no, lock, *, required):
 def _select_assignment_rates(cursor, assignment_ids, lock):
     return _select_for_assignment_ids(
         cursor,
-        "SELECT assignment_id,policy_version,policy_kind,hourly_rate_ntd "
-        "FROM assignment_payroll_rate_snapshots WHERE assignment_id IN ({})",
+        "SELECT rate.assignment_id,rate.policy_version,rate.policy_kind,rate.hourly_rate_ntd,"
+        "generation.generation_number "
+        "FROM assignment_payroll_rate_snapshots rate "
+        "JOIN case_staff_assignments assignment ON assignment.id=rate.assignment_id "
+        "JOIN scheduling_generations generation ON generation.id=assignment.generation_id "
+        "WHERE rate.assignment_id IN ({})",
         assignment_ids,
         lock,
     )
@@ -1317,16 +1321,22 @@ def _payroll_source(
         else case_policy
     )
     rates = {int(row["assignment_id"]): row for row in rate_rows}
+    source_terms = []
+    for row in assignment_rows:
+        assignment_id = int(row["id"])
+        same_staff_ancestors = (ancestry or {}).get(assignment_id, ())
+        rate = _resolve_assignment_rate(assignment_id, rates, same_staff_ancestors)
+        if rate is None:
+            if allow_missing_payroll_rates:
+                continue
+            raise ValueError("payroll_rate_policy_not_found")
+        source_terms.append(_source_assignment_terms(
+            row, rate, adjustments, effective_case_policy, same_staff_ancestors,
+        ))
     return PayrollTermsSourceFacts(
         case_no=str(order_row["case_no"]),
         payroll_version=int(account_row["aggregate_version"]),
-        source_terms=tuple(
-            _source_assignment_terms(
-                row, rates, adjustments, effective_case_policy, ancestry
-            )
-            for row in assignment_rows
-            if not allow_missing_payroll_rates or int(row["id"]) in rates
-        ),
+        source_terms=tuple(source_terms),
         existing_obligations=tuple(
             _staff_obligation(row) for row in obligations
         ),
@@ -1336,13 +1346,24 @@ def _payroll_source(
     )
 
 
+def _resolve_assignment_rate(assignment_id, rates, same_staff_ancestors):
+    direct = rates.get(assignment_id)
+    if direct is not None:
+        return direct
+    # An accounting-frozen schedule replacement deliberately writes no Payroll
+    # snapshot. Inherit only a unique latest snapshot from this payment family.
+    inherited = [rates[ancestor] for ancestor in same_staff_ancestors if ancestor in rates]
+    if not inherited:
+        return None
+    latest_generation = max(int(rate["generation_number"]) for rate in inherited)
+    latest = [rate for rate in inherited if int(rate["generation_number"]) == latest_generation]
+    return latest[0] if len(latest) == 1 else None
+
+
 def _source_assignment_terms(
-    row, rates, adjustments, rate_override=None, ancestry=None
+    row, rate, adjustments, rate_override, same_staff_ancestors,
 ):
     assignment_id = int(row["id"])
-    rate = rates.get(assignment_id)
-    if not isinstance(rate, Mapping):
-        raise ValueError("payroll_rate_policy_not_found")
     return SourceAssignmentPayrollTerms(
         assignment_id,
         int(row["staff_id"]),
@@ -1358,8 +1379,8 @@ def _source_assignment_terms(
         ),
         (),
         MoneyNTD(sum(adjustments.get(identity, MoneyNTD(0)).amount
-                     for identity in (assignment_id,) + (ancestry or {}).get(assignment_id, ()))),
-        (ancestry or {}).get(assignment_id, ()),
+                     for identity in (assignment_id,) + same_staff_ancestors)),
+        same_staff_ancestors,
         rate_override.hourly_rate if rate_override else (
             MoneyNTD(_integer_ntd(rate["hourly_rate_ntd"])) if rate.get("hourly_rate_ntd") is not None else None
         ),

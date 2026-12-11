@@ -120,20 +120,9 @@ def test_frozen_leave_updates_schedule_and_replays_without_accounting_writes(mon
     _leave_apply(first, _leave_preview(first), key="g05-normal-before-freeze")
     _verify_leave_receipt_upgrade_preserves_rows()
 
-    # A supported staff workflow has established the receivable. Seed the same
-    # manual control shape a case worker may apply to that open receivable.
-    with get_connection() as connection:
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "INSERT INTO client_finance_amount_controls"
-                "(obligation_identity,case_no,amount_mode,computed_ntd,effective_ntd) "
-                "SELECT obligation_identity,case_no,'manual',amount_due_ntd,amount_due_ntd "
-                "FROM client_obligations WHERE case_no=%s AND status='open' "
-                "ON DUPLICATE KEY UPDATE amount_mode='manual'",
-                (_CASE_NO,),
-            )
-            assert cursor.rowcount > 0
-        connection.commit()
+    # Freeze via the production owner command used by the manual amount API;
+    # the ordinary first leave has already established an open receivable.
+    _correct_open_client_receivable()
 
     intent = _leave_intent(day=5, replacement_day=6)
     preview = _leave_preview(intent)
@@ -182,6 +171,29 @@ def test_frozen_leave_updates_schedule_and_replays_without_accounting_writes(mon
     _apply_agreed_service_start_defer(monkeypatch, receipt)
     assert _snapshot()["order"] == ("服務中", receipt.order_version + 1, "2026-08-07")
     assert _frozen_accounting_rows() == accounting_before
+
+
+def _correct_open_client_receivable():
+    from api.routes.accounting_differences import get_client_application
+    from contextlib import closing
+    from subsystems.client_finance.difference_resolution import ClientDifferenceCommand
+
+    with closing(get_client_application()) as applications:
+        application = next(applications)
+        before = application.query(_CASE_NO)
+        item = next(
+            item for item in before.items
+            if item.direction == "receivable_from_client" and item.remaining_ntd > 1
+        )
+        updated = application.apply(ClientDifferenceCommand(
+            _CASE_NO, item.identity, "manual_amount", item.effective_ntd - 1,
+            "承辦核對後手動更正應收", before.version, "g05-manual-client", "g05-e2e",
+        ))
+        changed = next(candidate for candidate in updated.items if candidate.identity == item.identity)
+        assert updated.version == before.version + 1
+        assert (changed.mode, changed.effective_ntd, changed.remaining_ntd) == (
+            "manual", item.effective_ntd - 1, item.remaining_ntd - 1,
+        )
 
 
 def _apply_agreed_service_start_defer(monkeypatch, receipt):

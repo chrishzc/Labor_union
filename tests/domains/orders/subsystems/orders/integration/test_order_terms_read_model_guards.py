@@ -4,6 +4,7 @@ import pytest
 
 from infrastructure.mysql.order_terms_read_model import (
     _historical_precision_restarted,
+    _resolve_assignment_rate,
     lock_staff_mutexes,
     _select_payroll_assignment_ancestry,
 )
@@ -85,3 +86,21 @@ def test_payment_history_uses_canonical_links_even_when_cached_flag_is_not_set_o
     for query in (_STAFF_OBLIGATIONS_SQL, _EXISTING_OBLIGATION_SELECT_SQL):
         assert "OR EXISTS(SELECT 1 FROM staff_payout_obligation_links history" in query
         assert ")) AS payout_history_exists" in query
+
+
+def test_accounting_frozen_assignment_inherits_the_unique_latest_rate_in_its_payment_family():
+    older = {"generation_number": 1, "hourly_rate_ntd": 300}
+    latest = {"generation_number": 2, "hourly_rate_ntd": 450}
+    direct = {"generation_number": 3, "hourly_rate_ntd": 600}
+
+    assert _resolve_assignment_rate(3, {70: older, 20: latest}, (20, 70)) is latest
+    assert _resolve_assignment_rate(3, {3: direct, 20: latest}, (20,)) is direct
+
+
+def test_missing_or_ambiguous_lineage_never_guesses_a_payroll_rate():
+    latest = {"generation_number": 2, "hourly_rate_ntd": 450}
+    sibling = {"generation_number": 2, "hourly_rate_ntd": 300}
+
+    assert _resolve_assignment_rate(3, {20: latest}, ()) is None
+    assert _resolve_assignment_rate(3, {20: latest}, (10,)) is None
+    assert _resolve_assignment_rate(3, {20: latest, 21: sibling}, (20, 21)) is None
