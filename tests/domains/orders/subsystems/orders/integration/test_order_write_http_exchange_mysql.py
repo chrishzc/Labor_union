@@ -619,6 +619,9 @@ def _official(exchange: _Exchange, connection) -> None:
     path = f"/api/v1/orders/{_OFFICIAL_CASE}/official-service-dates"
     exchange.record("official_service_dates_auxiliary", f"/api/v1/orders/{_OFFICIAL_CASE}/service-dates")
     query = exchange.record("official_query", path)
+    exchange.record(
+        "official_panel_holidays", "/api/v1/holidays?from_date=2026-09-01&to_date=2026-09-30",
+    )
     dates = ["2026-09-19", "2026-09-21"]
     body = {"assignments": [{"assignment_id": assignment_id, "service_dates": dates}]}
     before = fixture._snapshot(connection)

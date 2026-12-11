@@ -283,13 +283,15 @@ it('decodes real official date correction and finds the persisted result through
 it('shows the same-run official correction freeze reminder only after the persisted schedule is read', async () => {
   const auxiliary = entry('official_service_dates_auxiliary', 200);
   const before = entry('official_query', 200);
+  const holidays = entry('official_panel_holidays', 200);
   const preview = entry('official_preview', 200);
   const apply = entry('official_apply', 200);
   const readback = entry('official_readback', 200);
   // Return the captured pre-write read once to model a stale projection, then
   // use the actual persisted read. Neither response body is built by the test.
   const fixture = replay(
-    { response: auxiliary }, { response: before }, { response: preview }, { response: apply },
+    { response: auxiliary }, { response: before }, { response: holidays },
+    { response: preview }, { response: apply },
     { response: before }, { response: readback },
   );
   const original = z.object({ data: OfficialServiceDateQuerySchema }).parse(JSON.parse(before.raw_body)).data;
