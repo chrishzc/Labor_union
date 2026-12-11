@@ -1132,7 +1132,18 @@ def _load_payroll(cursor, order_row, assignment_rows, lock, *, allow_missing_pay
     payroll_lineage_ids = tuple(sorted(set(assignment_ids) | {
         ancestor for same_staff in ancestry.values() for ancestor in same_staff
     }))
-    rate_rows = _select_assignment_rates(cursor, payroll_lineage_ids, lock)
+    rate_rows = _select_assignment_rates(cursor, assignment_ids, lock)
+    directly_rated = {int(row["assignment_id"]) for row in rate_rows}
+    frozen_leave_ids = _select_frozen_leave_rate_inheritance(
+        cursor,
+        tuple(assignment_id for assignment_id in assignment_ids
+              if assignment_id not in directly_rated and ancestry.get(assignment_id)),
+        lock,
+    )
+    inherited_rate_ids = tuple(sorted({
+        ancestor for assignment_id in frozen_leave_ids for ancestor in ancestry[assignment_id]
+    } - directly_rated))
+    rate_rows += _select_assignment_rates(cursor, inherited_rate_ids, lock)
     adjustments = _select_payroll_adjustments(cursor, payroll_lineage_ids, lock)
     obligations = _select_staff_obligations(cursor, case_no, lock)
     rate_override = load_explicit_case_service_rate(cursor, case_no, lock=lock)
@@ -1147,6 +1158,7 @@ def _load_payroll(cursor, order_row, assignment_rows, lock, *, allow_missing_pay
         rate_override,
         ancestry,
         allow_missing_payroll_rates=allow_missing_payroll_rates,
+        frozen_leave_ids=frozen_leave_ids,
     )
     from infrastructure.mysql.pricing_configuration_repository import load_case_pricing, payroll_tiers
     pricing = load_case_pricing(cursor, order_row, lock=lock)
@@ -1250,6 +1262,23 @@ def _select_case_payroll_policy(cursor, case_no, lock, *, required):
     )
 
 
+def _select_frozen_leave_rate_inheritance(cursor, assignment_ids, lock):
+    rows = _select_for_assignment_ids(
+        cursor,
+        "SELECT assignment.id FROM case_staff_assignments assignment "
+        "JOIN scheduling_generations generation ON generation.id=assignment.generation_id "
+        "JOIN scheduling_leave_substitution_receipts receipt "
+        "ON receipt.case_no=generation.case_no "
+        "AND receipt.resulting_generation_number=generation.generation_number "
+        "AND receipt.resulting_scheduling_version=generation.resulting_aggregate_version "
+        "AND receipt.resulting_payroll_version=receipt.expected_payroll_version "
+        "WHERE assignment.id IN ({}) ORDER BY assignment.id",
+        assignment_ids,
+        lock,
+    )
+    return frozenset(int(row["id"]) for row in rows)
+
+
 def _select_assignment_rates(cursor, assignment_ids, lock):
     return _select_for_assignment_ids(
         cursor,
@@ -1310,6 +1339,7 @@ def _payroll_source(
     ancestry=None,
     *,
     allow_missing_payroll_rates: bool = False,
+    frozen_leave_ids: frozenset[int] = frozenset(),
 ):
     effective_case_policy = (
         CasePayrollPolicyTerms(
@@ -1325,7 +1355,10 @@ def _payroll_source(
     for row in assignment_rows:
         assignment_id = int(row["id"])
         same_staff_ancestors = (ancestry or {}).get(assignment_id, ())
-        rate = _resolve_assignment_rate(assignment_id, rates, same_staff_ancestors)
+        rate = _resolve_assignment_rate(
+            assignment_id, rates, same_staff_ancestors,
+            inheritance_confirmed=assignment_id in frozen_leave_ids,
+        )
         if rate is None:
             if allow_missing_payroll_rates:
                 continue
@@ -1346,9 +1379,9 @@ def _payroll_source(
     )
 
 
-def _resolve_assignment_rate(assignment_id, rates, same_staff_ancestors):
+def _resolve_assignment_rate(assignment_id, rates, same_staff_ancestors, *, inheritance_confirmed: bool):
     direct = rates.get(assignment_id)
-    if direct is not None:
+    if direct is not None or not inheritance_confirmed:
         return direct
     # An accounting-frozen schedule replacement deliberately writes no Payroll
     # snapshot. Inherit only a unique latest snapshot from this payment family.

@@ -5,6 +5,7 @@ import pytest
 from infrastructure.mysql.order_terms_read_model import (
     _historical_precision_restarted,
     _resolve_assignment_rate,
+    _select_frozen_leave_rate_inheritance,
     lock_staff_mutexes,
     _select_payroll_assignment_ancestry,
 )
@@ -93,14 +94,35 @@ def test_accounting_frozen_assignment_inherits_the_unique_latest_rate_in_its_pay
     latest = {"generation_number": 2, "hourly_rate_ntd": 450}
     direct = {"generation_number": 3, "hourly_rate_ntd": 600}
 
-    assert _resolve_assignment_rate(3, {70: older, 20: latest}, (20, 70)) is latest
-    assert _resolve_assignment_rate(3, {3: direct, 20: latest}, (20,)) is direct
+    assert _resolve_assignment_rate(3, {70: older, 20: latest}, (20, 70), inheritance_confirmed=True) is latest
+    assert _resolve_assignment_rate(3, {3: direct, 20: latest}, (20,), inheritance_confirmed=True) is direct
 
 
 def test_missing_or_ambiguous_lineage_never_guesses_a_payroll_rate():
     latest = {"generation_number": 2, "hourly_rate_ntd": 450}
     sibling = {"generation_number": 2, "hourly_rate_ntd": 300}
 
-    assert _resolve_assignment_rate(3, {20: latest}, ()) is None
-    assert _resolve_assignment_rate(3, {20: latest}, (10,)) is None
-    assert _resolve_assignment_rate(3, {20: latest, 21: sibling}, (20, 21)) is None
+    assert _resolve_assignment_rate(3, {20: latest}, (), inheritance_confirmed=True) is None
+    assert _resolve_assignment_rate(3, {20: latest}, (10,), inheritance_confirmed=True) is None
+    assert _resolve_assignment_rate(3, {20: latest, 21: sibling}, (20, 21), inheritance_confirmed=True) is None
+
+
+def test_normal_assignment_without_a_snapshot_cannot_inherit_from_lineage():
+    rate = {"generation_number": 2, "hourly_rate_ntd": 450}
+    assert _resolve_assignment_rate(3, {20: rate}, (20,), inheritance_confirmed=False) is None
+    assert _resolve_assignment_rate(3, {3: rate}, (), inheritance_confirmed=False) is rate
+
+
+def test_rate_inheritance_requires_receipt_for_this_generation_and_unchanged_payroll_version():
+    class Cursor(_RestartCursor):
+        def fetchall(self):
+            return ({"id": 3},)
+
+    cursor = Cursor(None)
+    assert _select_frozen_leave_rate_inheritance(cursor, (3,), True) == frozenset({3})
+    assert "receipt.case_no=generation.case_no" in cursor.statement
+    assert "receipt.resulting_generation_number=generation.generation_number" in cursor.statement
+    assert "receipt.resulting_scheduling_version=generation.resulting_aggregate_version" in cursor.statement
+    assert "receipt.resulting_payroll_version=receipt.expected_payroll_version" in cursor.statement
+    assert cursor.statement.endswith("FOR UPDATE")
+    assert cursor.parameters == (3,)
