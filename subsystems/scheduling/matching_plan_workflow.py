@@ -14,6 +14,7 @@ from subsystems.scheduling.ports import (
     SegmentedAvailabilityFactsPort,
     unconfigured_connection_factory,
 )
+from subsystems.scheduling.segmented_availability import NEGOTIATION_ADVISORY_REASONS
 from subsystems.scheduling.segmented_availability_query import (
     search_candidate_inquiry_availability,
     search_segmented_caregiver_availability,
@@ -368,7 +369,7 @@ def _validate_current_availability(
         raise ValueError("availability result malformed")
     hard_conflicts = tuple(
         MatchingPlanOccupancyConflict(**item)
-        for item in conflicts if item.get('reason_code') not in {'buffer', 'historical_reservation', 'active_lock'}
+        for item in conflicts if item.get('reason_code') not in NEGOTIATION_ADVISORY_REASONS | {'buffer', 'historical_reservation', 'active_lock'}
     )
     if hard_conflicts:
         raise MatchingPlanAvailabilityConflict(hard_conflicts)

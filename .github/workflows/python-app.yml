@@ -632,8 +632,11 @@ jobs:
       - name: Verify scheduling occupancy and fresh Apply
         run: >-
           python -m pytest -q
+          tests/test_scheduling_current_projection_workflow.py
+          tests/domains/scheduling/subsystems/scheduling/modules/current-service-projection/test_scheduling_current_projection.py
           tests/test_scheduling_eligibility_collision.py
           tests/domains/scheduling/subsystems/scheduling/modules/attendance-schedule-precision/test_actual_start_eligibility.py
+          tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/regression/test_candidate_inquiry_planning_window.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/unit/test_segmented_availability_coverage.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/unit/test_formal_plan_willing_candidate.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-schedule-confirmation/unit/test_actual_start_occupancy.py

@@ -205,3 +205,70 @@ def test_current_calendar_http_reads_adopted_history_without_requiring_an_assign
     assert entry["case_no"] == "HISTORY" and entry["assignment_id"] is None
     assert entry["actual_start_date"] is None
     assert entry["service_end_at"] == "2026-09-04T09:00:00+08:00"
+
+
+def test_current_calendar_http_keeps_formal_legacy_workday_with_no_daily_time():
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from api.routes import scheduling_current as route
+    from infrastructure.mysql.scheduling_current_projection_repository import MySqlSchedulingCurrentProjectionRepository
+    from shared_kernel.clock import FixedBusinessClock
+    from subsystems.scheduling.current_projection_workflow import SchedulingCurrentProjectionWorkflow
+
+    service_day = date(2026, 9, 3)
+
+    class Cursor:
+        sql = ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def execute(self, sql, _params):
+            self.sql = sql
+
+        def fetchone(self):
+            assert self.sql.startswith("SELECT id FROM staff ")
+            return {"id": 7}
+
+        def fetchall(self):
+            if "JOIN scheduling_aggregates sa" in self.sql:
+                return [{
+                    "assignment_id": 8, "generation_id": 9, "staff_id": 7, "scheduling_version": 3,
+                    "case_no": "LEGACY", "daily_projection": 1, "service_hours_per_day": 8,
+                    "service_start_time": None, "service_end_time": None, "service_end_day_offset": None,
+                }]
+            if self.sql.startswith("SELECT assignment_id,work_date,service_hours_override "):
+                return [{"assignment_id": 8, "work_date": service_day}]
+            if "AS first_service_date" in self.sql:
+                return [{"generation_id": 9, "first_service_date": service_day}]
+            if "FROM scheduling_effective_occupancy " in self.sql:
+                return [{
+                    "assignment_id": 8, "generation_id": 9, "staff_id": 7, "occupancy_date": service_day,
+                    "occupancy_type": "assignment_interval",
+                }]
+            return []
+
+    workflow = SchedulingCurrentProjectionWorkflow(MySqlSchedulingCurrentProjectionRepository(SimpleNamespace(cursor=Cursor)),
+        FixedBusinessClock(datetime(2026, 9, 3, 23, 59, 59, tzinfo=ZoneInfo("Asia/Taipei"))))
+    app = FastAPI()
+    app.include_router(route.router)
+    app.dependency_overrides[route.require_admin] = lambda: object()
+    app.dependency_overrides[route.get_scheduling_current_application] = lambda: workflow
+
+    with TestClient(app) as client:
+        response = client.get("/api/v1/scheduling/staff/7/current-calendar?range_start=2026-09-03&range_end=2026-09-03", headers={"X-Correlation-ID": "legacy-current-calendar"})
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assignment, = data["assignments"]
+    assert assignment["status"] == "active"
+    assert assignment["actual_hours"] == 8
+    day, = data["days"]
+    entry, = day["entries"]
+    assert entry["case_no"] == "LEGACY" and entry["occupancy_kind"] == "official_workday"
+    assert not day["available"]
+    assert entry["service_start_at"] is None and entry["service_end_at"] is None

@@ -89,6 +89,9 @@ def _normalise_interval_start_end(
     )
 
 
+NEGOTIATION_ADVISORY_REASONS = frozenset({"recommended_pending_deposit", "candidate_contact_active"})
+
+
 def _extract_blocked_days(
     assignment_schedule_days: Any,
     active_lock_days: Any,
@@ -128,9 +131,12 @@ def _extract_blocked_days(
         work_date = _as_strict_date(row.get("work_date"), "assignment_schedule_days.work_date")
         assignment_id = row.get("assignment_id")
         reason_code = row.get("reason_code", "schedule")
-        if reason_code not in {"assignment", "schedule", "staff_unavailability", "buffer", "historical_reservation", "requires_review"}:
+        if reason_code not in {
+            "assignment", "schedule", "legacy_schedule", "staff_unavailability", "buffer", "historical_reservation",
+            "requires_review", "recommended_pending_deposit", "candidate_contact_active",
+        }:
             raise ValueError("assignment_schedule_days.reason_code is invalid")
-        if reason_code in {"buffer", "historical_reservation"}:
+        if reason_code in NEGOTIATION_ADVISORY_REASONS or reason_code in {"buffer", "historical_reservation"}:
             requires_review.append((staff_id_int, work_date, reason_code))
             continue
 
@@ -141,16 +147,12 @@ def _extract_blocked_days(
                 "assignment_schedule_days.availability_block_id",
             )
             reason_code = "staff_unavailability"
-        elif assignment_id is None and reason_code != "historical_reservation":
-            reason_code = "requires_review"
         elif assignment_id is not None:
             _as_positive_int(assignment_id, "assignment_schedule_days.assignment_id")
             reason_code = str(reason_code)
 
         staff_blocked = blocked.setdefault(staff_id_int, {})
         staff_blocked.setdefault(work_date, set()).add(reason_code)
-        if reason_code == "requires_review":
-            requires_review.append((staff_id_int, work_date, reason_code))
 
     for row in active_lock_days:
         if not isinstance(row, dict):

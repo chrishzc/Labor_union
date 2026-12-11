@@ -1,3 +1,4 @@
+import { compressDateRanges } from '../adapters/scheduling/candidate_date_status';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useState } from 'react';
@@ -254,6 +255,11 @@ describe('待辦看板 Beta 第 2 階正式候選查詢、候選池寫入與回�
       { ...partial, staff_id: 7, staff_name: '來源待核對', staff_union_no: 'A7', supported_day_count: 4, uncovered_segment_dates: ['2026-09-04'] },
     ], conflicts: [
       { segment_index: 0, staff_id: 4, work_date: '2026-09-01', reason_code: 'active_lock', case_no: null },
+      { segment_index: 0, staff_id: 4, work_date: '2026-09-03', reason_code: 'recommended_pending_deposit', case_no: '115000301' },
+      { segment_index: 0, staff_id: 4, work_date: '2026-09-02', reason_code: 'recommended_pending_deposit', case_no: '115000301' },
+      { segment_index: 0, staff_id: 4, work_date: '2026-09-02', reason_code: 'recommended_pending_deposit', case_no: '115000301' },
+      { segment_index: 0, staff_id: 4, work_date: '2026-09-05', reason_code: 'candidate_contact_active', case_no: '115000302' },
+      { segment_index: 0, staff_id: 6, work_date: '2026-09-05', reason_code: 'legacy_schedule', case_no: '115000303' },
       { segment_index: 0, staff_id: 5, work_date: '2026-09-02', reason_code: 'buffer', case_no: null },
       { segment_index: 0, staff_id: 5, work_date: '2026-09-03', reason_code: 'schedule', case_no: '115000205',
         assignment_start_date: '2026-08-25', assignment_end_date: '2026-09-10' },
@@ -264,7 +270,7 @@ describe('待辦看板 Beta 第 2 階正式候選查詢、候選池寫入與回�
 
     render(<OrderCandidateQueryPanel caseNo="115000204" includeMultiCaregiver={false} presentation="workbench" />);
     const list = await screen.findByLabelText('可詢問月嫂');
-    const groups = within(list).getAllByRole('region');
+    const groups = within(list).getAllByRole('region', { name: /^(無日期衝突|有日期警示|有日期衝突|檔期待核對)$/ });
     expect(groups.map(group => group.getAttribute('aria-label'))).toEqual(['無日期衝突', '有日期警示', '有日期衝突', '檔期待核對']);
     expect(within(groups[0]).getByRole('heading')).toHaveTextContent('無日期衝突（5）');
     const buttons = within(list).getAllByRole('button', { name: /^加入候選池/ });
@@ -273,14 +279,19 @@ describe('待辦看板 Beta 第 2 階正式候選查詢、候選池寫入與回�
       '加入候選池（兩項未符合）', '加入候選池（等待訂金警示）', '加入候選池（有正式排班）', '加入候選池（未覆蓋服務日）', '加入候選池（來源待核對）',
     ]);
     expect(within(groups[2]).getByText('空閒 4/5 天')).toBeVisible();
-    expect(within(groups[0]).queryByText('詳細檔期請查看排班日曆。')).not.toBeInTheDocument();
-    expect(within(groups[1]).getAllByText('詳細檔期請查看排班日曆。')).toHaveLength(1);
-    expect(within(groups[2]).getAllByText('詳細檔期請查看排班日曆。')).toHaveLength(2);
-    expect(within(groups[3]).getAllByText('詳細檔期請查看排班日曆。')).toHaveLength(1);
-    expect(groups[1]).not.toHaveTextContent(/空閒|查看等待訂金保留日期/);
-    expect(groups[3]).not.toHaveTextContent(/空閒/);
+    expect(within(groups[0]).queryByRole('region', { name: /日期$/ })).not.toBeInTheDocument();
+    const yellow = within(groups[1]).getByRole('region', { name: '黃色警示日期' });
+    expect(yellow).toHaveTextContent('已推薦未付訂金 2026-09-02 ～ 2026-09-03（共 2 天）案件 115000301');
+    expect(yellow).toHaveTextContent('他案候選聯繫中 2026-09-05（共 1 天）案件 115000302');
+    expect(within(yellow).getByText('09-03')).not.toBeVisible();
+    fireEvent.click(within(yellow).getByText('展開逐日日期（2 天）'));
+    expect(within(yellow).getByText('09-03')).toBeVisible();
+    expect(within(groups[2]).getAllByRole('region', { name: '紅色衝突日期' })).toHaveLength(2);
+    expect(groups[2]).toHaveTextContent('舊制排班（缺每日時段） 2026-09-05（共 1 天）案件 115000303');
+    expect(within(groups[3]).getByRole('region', { name: '檔期待核對日期' })).toHaveTextContent('2026-09-04');
+    expect(groups[3]).not.toHaveTextContent(/空閒|所需服務日未覆蓋/);
     expect(groups[2]).toHaveTextContent('案件 115000205（2026-08-25 ～ 2026-09-10）');
-    expect(list).not.toHaveTextContent(/115000206|重疊日|2026-09-04/);
+    expect(list).not.toHaveTextContent(/115000206|詳細檔期請查看排班日曆/);
     for (const button of buttons) expect(button).toBeEnabled();
     expect(mocks.addCandidates).not.toHaveBeenCalled();
     expect(mocks.sendInformation).not.toHaveBeenCalled();
@@ -553,4 +564,10 @@ describe('待辦看板 Beta 第 2 階正式候選查詢、候選池寫入與回�
     expect(onLeave).toHaveBeenCalledOnce();
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
+});
+
+it('壓縮衝突日期跨月連續區間，保留不連續的單日並去重', () => {
+  expect(compressDateRanges(['2026-03-02', '2026-03-05', '2026-02-28', '2026-03-01', '2026-03-01']))
+    .toEqual(['2026-02-28 ～ 2026-03-02', '2026-03-05']);
+  expect(compressDateRanges([])).toEqual([]);
 });

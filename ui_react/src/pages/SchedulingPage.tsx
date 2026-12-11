@@ -1370,7 +1370,9 @@ function monthlyShiftSpans(
       ? `${shift.service_hours_override} 小時・${coordinatedServiceTime}`
       : shift.starts_at && shift.ends_at
       ? `${continuation ? '00:00' : shift.starts_at.slice(11, 16)}–${shift.ends_at.slice(0, 10) > shift.work_date ? '翌日' : ''}${shift.ends_at.slice(11, 16)}${continuation ? ' 續班' : ''}`
-      : ['working', 'historical_assignment', 'waiting_deposit_lock'].includes(shift.status) ? '時段未確認' : '';
+      : shift.status === 'working' || shift.status === 'historical_assignment'
+        ? '未設定每日時段'
+        : shift.status === 'waiting_deposit_lock' ? '時段未確認' : '';
 
     const key = [shift.case_no, shift.assignment_id, shift.lock_id, shift.unavailability_block_id, shift.status, statusLabel, lane, time].join(':');
     const prior = previous.get(key);

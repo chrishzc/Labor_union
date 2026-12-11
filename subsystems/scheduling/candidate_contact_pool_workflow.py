@@ -886,6 +886,8 @@ def preview_weekly_service(case_no: str, candidate_id: int, service_dates: tuple
             message = {
                 "buffer": "七天緩衝期重疊，僅提醒",
                 "historical_reservation": "歷史或暫定檔期重疊，僅提醒，可繼續排班",
+                "recommended_pending_deposit": "他案已推薦未付訂金，僅提醒，可繼續詢問",
+                "candidate_contact_active": "他案候選聯繫中，僅提醒，可繼續詢問",
             }.get(conflict["reason_code"], "服務檔期衝突，請協調日期；正式排班禁止重疊寫入")
             warning = f'{conflict["work_date"]}：{message}。'
             if warning not in warnings:

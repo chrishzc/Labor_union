@@ -9,10 +9,9 @@ from infrastructure.mysql.order_terms_read_model import read_service_time_terms
 from infrastructure.mysql.scheduling_occupancy_facts import historical_reservation_occupancy, load_historical_reservation_rows
 
 from collections.abc import Mapping
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
-from domains.orders.terms import ServiceTimeTerms
 from domains.scheduling.current_projection import (
     EffectiveAssignmentCurrentFact,
     SchedulingCurrentFacts,
@@ -280,13 +279,12 @@ def _service_time_terms(row):
         row["service_end_time"],
         row["service_end_day_offset"],
     )
-    if any(value is None for value in values):
+    if all(value is None for value in values):
+        return None
+    terms = read_service_time_terms(row)
+    if terms is None or terms.service_interval(date.min) is None:
         raise ValueError("service_time_terms_incomplete")
-    return ServiceTimeTerms(
-        _as_time(values[0], "service start time"),
-        _as_time(values[1], "service end time"),
-        int(values[2]),
-    )
+    return terms
 
 
 def _waiting_lock_fact(row, locked_dates):
@@ -316,22 +314,6 @@ def _as_date(value, label):
         return value.date()
     if type(value) is date:
         return value
-    raise ValueError(f"{label} is invalid")
-
-
-def _as_time(value, label):
-    if isinstance(value, datetime):
-        return value.time()
-    if isinstance(value, time):
-        return value
-    if isinstance(value, timedelta):
-        seconds = int(value.total_seconds())
-        if 0 <= seconds < 86_400:
-            return time(
-                seconds // 3_600,
-                seconds % 3_600 // 60,
-                seconds % 60,
-            )
     raise ValueError(f"{label} is invalid")
 
 

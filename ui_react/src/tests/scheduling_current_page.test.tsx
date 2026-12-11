@@ -1263,6 +1263,28 @@ describe('SchedulingPage query-only presentation', () => {
     expect(header.scrollLeft).toBe(720);
   });
 
+  it('保留缺每日時段的正式班表且不將該月嫂標記為查詢失敗', async () => {
+    vi.mocked(schedulingCurrentClient.queryCurrentCalendar).mockImplementation(async query => ({
+      ...SCHEDULING_PROJECTION_READY, staff_id: query.staffId,
+      range_start: query.rangeStart, range_end: query.rangeEnd,
+      assignments: SCHEDULING_PROJECTION_READY.assignments.map(assignment => ({
+        ...assignment,
+        first_service_at: '2026-08-01T00:00:00+08:00',
+        completion_at: '2026-08-02T23:59:59+08:00',
+      })),
+      days: SCHEDULING_PROJECTION_READY.days.map(day => ({ ...day, entries: day.entries.map(entry => ({
+        ...entry, service_start_at: null, service_end_at: null,
+      })) })),
+    }));
+    render(<SchedulingPage />);
+
+    const orderBar = (await screen.findAllByTitle(/CASE-SCH-001.*未設定每日時段/))[0];
+    expect(orderBar).toBeEnabled();
+    expect(orderBar).toHaveTextContent('未設定每日時段');
+    expect(orderBar).not.toHaveAttribute('title', expect.stringContaining('00:00–23:59'));
+    expect(screen.queryByText(/位服務人員的排班資料載入失敗/)).not.toBeInTheDocument();
+  });
+
   it('將同案服務與排休日合併為單一連續訂單條，並完整顯示客戶姓名、案件編號、起訖日期與每日時段', async () => {
     vi.mocked(schedulingCurrentClient.queryCurrentCalendar).mockImplementation(async query => ({
       ...SCHEDULING_PROJECTION_READY, staff_id: query.staffId,

@@ -17,8 +17,8 @@ import { ApiHttpError, ApiNetworkError, ApiTimeoutError } from '../api/shared/ty
 import { orderMutationFlowStore } from '../adapters/orders/order_mutation_flow_store';
 import { OrderMultiCaregiverPlanPanel } from './OrderMultiCaregiverPlanPanel';
 import { CaregiverCommuteQuery, CommuteUsagePanel } from './CaregiverCommute';
-import { candidateAssignmentDateRange, candidateDateStatus, type CandidateDateStatus } from '../adapters/scheduling/candidate_date_status';
-import { CandidateAvailabilityNotice } from './CandidateAvailabilityNotice';
+import { candidateDateStatus, type CandidateDateStatus } from '../adapters/scheduling/candidate_date_status';
+import { CandidateAvailabilityNotice, CandidateConflictDateGroups } from './CandidateAvailabilityNotice';
 import { compareStaffUnionNumbers, staffDisplayLabel } from '../adapters/staff/staff_directory_adapter';
 
 interface OrderCandidateQueryPanelProps {
@@ -119,21 +119,6 @@ function preferencePriority({ matching_conditions }: MatchingCandidateOption): n
   const region = matching_conditions.region.status === 'matched' ? 1 : 0;
   const weekly = matching_conditions.preferred_service_days.status === 'matched' ? 2 : 0;
   return weekly + region;
-}
-
-function candidateConflictCaseSummary(evidence: MatchingAvailability['conflicts']): string {
-  const rangesByCase = new Map<string, Set<string>>();
-  for (const conflict of evidence) {
-    const { case_no, reason_code } = conflict;
-    if (!case_no || (reason_code !== 'assignment' && reason_code !== 'schedule')) continue;
-    const ranges = rangesByCase.get(case_no) ?? new Set<string>();
-    const range = candidateAssignmentDateRange(conflict);
-    if (range) ranges.add(range);
-    rangesByCase.set(case_no, ranges);
-  }
-  return Array.from(rangesByCase, ([caseNo, ranges]) =>
-    `案件 ${caseNo}${ranges.size ? `（${[...ranges].sort().join('、')}）` : ''}`,
-  ).join('；');
 }
 
 function groupWorkbenchCandidates(
@@ -446,7 +431,6 @@ const CandidateQueryForCase: FC<OrderCandidateQueryPanelProps> = ({ caseNo, onPo
                   <section key={group.status} className="candidate-date-group" aria-label={group.label}>
                     <h3>{group.label}（{group.entries.length}）</h3>
                     {group.entries.map(({ candidate, evidence }) => {
-                      const conflictSummary = group.status === 'conflict' ? candidateConflictCaseSummary(evidence) : '';
                       return <div key={candidate.staff_id} className="candidate-add-row">
                         <div className="candidate-add-details">
                           <div className="candidate-name-and-preferences">
@@ -456,12 +440,7 @@ const CandidateQueryForCase: FC<OrderCandidateQueryPanelProps> = ({ caseNo, onPo
                           <CandidateServicePreferences candidate={candidate} />
                           {(group.status === 'clear' || (group.status === 'conflict' && candidate.supported_day_count < candidate.required_day_count)) &&
                             <div>空閒 {candidate.supported_day_count}/{candidate.required_day_count} 天</div>}
-                          {group.status !== 'clear' && (
-                            <p className={`candidate-date-summary${group.status === 'advisory' ? ' candidate-date-advisory' : ''}`}>
-                              {conflictSummary && <span>已有正式排班：{conflictSummary}。 </span>}
-                              {conflictSummary ? <span>詳細檔期請查看排班日曆。</span> : '詳細檔期請查看排班日曆。'}
-                            </p>
-                          )}
+                          <CandidateConflictDateGroups option={candidate} conflicts={evidence} />
                           <CaregiverCommuteQuery caseNo={caseNo} staffId={candidate.staff_id} staffName={candidate.staff_name} />
                         </div>
                         {outdatedStaffIds.has(candidate.staff_id) && <p role="status">原詢問期間與本次不同；更新後須重新記錄接案意願。</p>}

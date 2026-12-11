@@ -56,8 +56,8 @@ it.each(['workbench', 'legacy'] as const)('shows the waiting-deposit advisory wi
     const warningGroup = screen.getByRole('region', { name: '有日期警示' });
     expect(warningGroup).toBeVisible();
     expect(warningGroup).not.toHaveTextContent(/查看檔期日期與原因|影響日期/);
-    expect(within(warningGroup).getAllByText('詳細檔期請查看排班日曆。')).toHaveLength(1);
-    expect(warningGroup).not.toHaveTextContent(/CASE-DEPOSIT|20:00|04:00/);
+    expect(within(warningGroup).getByRole('region', { name: '黃色警示日期' })).toHaveTextContent('待收訂金鎖定 2026-09-01（共 1 天）案件 CASE-DEPOSIT');
+    expect(warningGroup).not.toHaveTextContent(/20:00|04:00/);
     expect(screen.getByRole('button', { name: '加入候選池（月嫂甲）' })).toBeEnabled();
   } else {
     expect(screen.getByText('其他案件等待訂金保留，僅提醒。')).toBeVisible();
@@ -70,7 +70,7 @@ it.each(['workbench', 'legacy'] as const)('shows the waiting-deposit advisory wi
   }
 });
 
-it('keeps each conflicting case and known range once, without daily or advisory detail', async () => {
+it('groups red dates by reason and case while retaining yellow warnings separately', async () => {
   mocks.query.mockResolvedValue(pool([]));
   mocks.search.mockResolvedValueOnce({ case_no: 'CASE-ADD', planned_start_date: '2026-09-01', planned_end_date: '2026-09-05',
     candidate_options: [{ ...option(11, '月嫂甲'), supported_day_count: 4, coverage_day_count: 4,
@@ -95,10 +95,14 @@ it('keeps each conflicting case and known range once, without daily or advisory 
   await search();
   const conflictGroup = screen.getByRole('region', { name: '有日期衝突' });
   expect(conflictGroup).toBeVisible();
-  expect(within(conflictGroup).getAllByText('詳細檔期請查看排班日曆。')).toHaveLength(1);
-  expect(conflictGroup).toHaveTextContent('案件 115000205（2026-08-25 ～ 2026-09-10）；案件 115000208');
-  expect(conflictGroup.textContent?.match(/115000205/g)).toHaveLength(1);
-  expect(conflictGroup).not.toHaveTextContent(/CASE-DEPOSIT|2026-09-02|重疊日|09:00|17:00/);
+  const red = within(conflictGroup).getByRole('region', { name: '紅色衝突日期' });
+  expect(within(red).getAllByRole('listitem')).toHaveLength(3);
+  expect(red.textContent?.match(/案件 115000205（2026-08-25 ～ 2026-09-10）/g)).toHaveLength(2);
+  expect(red).toHaveTextContent('2026-09-02（共 1 天）案件 115000208');
+  expect(red).not.toHaveTextContent(/CASE-DEPOSIT|09:00|17:00/);
+  const yellow = within(conflictGroup).getByRole('region', { name: '黃色警示日期' });
+  expect(yellow).toHaveTextContent('案件 CASE-DEPOSIT');
+  expect(yellow).not.toHaveTextContent('115000205');
   expect(screen.getByRole('button', { name: '加入候選池（月嫂甲）' })).toBeEnabled();
 });
 
@@ -112,8 +116,7 @@ it('groups a historical reservation as a date advisory without blocking candidat
   await search();
   const warningGroup = screen.getByRole('region', { name: '有日期警示' });
   expect(warningGroup).toBeVisible();
-  expect(warningGroup).toHaveTextContent('詳細檔期請查看排班日曆。');
-  expect(warningGroup).not.toHaveTextContent('CASE-HISTORY');
+  expect(within(warningGroup).getByRole('region', { name: '黃色警示日期' })).toHaveTextContent('2026-09-01（共 1 天）案件 CASE-HISTORY');
   expect(warningGroup).not.toHaveTextContent(/空閒|查看等待訂金保留日期/);
   expect(screen.queryByRole('region', { name: '有日期衝突' })).not.toBeInTheDocument();
   expect(screen.getByRole('button', { name: '加入候選池（月嫂甲）' })).toBeEnabled();

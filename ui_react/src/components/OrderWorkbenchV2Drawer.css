@@ -1283,3 +1283,37 @@
 .candidate-date-badge.unverified { color: #41484c; background: #eceff0; }
 .candidate-date-summary { margin: 4px 0; }
 .candidate-date-advisory { color: #684500; }
+
+.candidate-conflict-dates {
+  --candidate-date-border: #d5d1ce;
+  --candidate-date-background: #f7f5f3;
+  --candidate-date-ink: #514841;
+  background: var(--candidate-date-background);
+  border: 1px solid var(--candidate-date-border);
+  border-radius: .5rem;
+  color: var(--candidate-date-ink);
+  margin-block: .45rem;
+  padding: .5rem .65rem;
+}
+.candidate-conflict-dates.conflict {
+  --candidate-date-border: #f7c5c2;
+  --candidate-date-background: #fdecec;
+  --candidate-date-ink: #8f2118;
+}
+.candidate-conflict-dates.advisory {
+  --candidate-date-border: #f5d0a9;
+  --candidate-date-background: #fff4e5;
+  --candidate-date-ink: #864005;
+}
+.candidate-conflict-dates h4 { margin: 0 0 .35rem; }
+.candidate-conflict-dates ul { display: grid; gap: .45rem; margin: 0; padding: 0; list-style: none; }
+.candidate-conflict-dates small { display: block; }
+.candidate-conflict-dates summary { cursor: pointer; text-decoration: underline; }
+.candidate-conflict-pill, .candidate-date-chips time {
+  border: 1px solid var(--candidate-date-border);
+  border-radius: 1rem;
+  background: white;
+  display: inline-block;
+  padding: .05rem .4rem;
+}
+.candidate-date-chips { display: flex; flex-wrap: wrap; gap: .25rem; margin-top: .25rem; }
