@@ -1,6 +1,7 @@
 """MySQL read adapter for performance; roots and pricing remain with their owners."""
 from datetime import date
 from decimal import Decimal
+import logging
 
 from infrastructure.mysql.pricing_configuration_repository import MySqlPricingConfigurationRepository
 from subsystems.reporting.staff_performance_query import (
@@ -10,6 +11,9 @@ from domains.scheduling.assignment_plan import (
     OpeningAssignmentIdentity, OpeningAssignmentLineage,
     OpeningSubstitutionIdentity, resolve_opening_primary_staff,
 )
+
+
+_logger = logging.getLogger(__name__)
 
 
 _SERVICE_FROM = """
@@ -210,6 +214,10 @@ class MySqlStaffPerformanceQueryRepository:
                     "case_pricing_service_facts_required",
                     "case_pricing_payroll_snapshot_required",
                     "case_pricing_identity_not_confirmed",
+                    # Legal legacy bindings can lack a later identity or have
+                    # multiple imported birth-count sources. Do not guess the rate.
+                    "pricing_identity_not_in_bound_policy",
+                    "case_pricing_birth_source_ambiguous",
                     "client_finance_bootstrap_required",
                     "historical_pricing_unique_assignment_required",
                     "historical_client_payment_terms_missing",
@@ -217,5 +225,6 @@ class MySqlStaffPerformanceQueryRepository:
                     "historical_order_completion_date_missing",
                 }:
                     raise
+                _logger.warning("Staff performance case total unavailable: %s", str(exc))
                 result[case_no] = None
         return result
