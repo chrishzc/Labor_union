@@ -35,7 +35,7 @@ import { bankReconciliationUnavailableReason, financeImportReviewReason, isTaish
 import { AccountingParametersCard } from './AccountingParametersCard';
 import { AccountingParametersDrawer } from './AccountingParametersDrawer';
 import { accountingPricingClient, type CasePricing } from '../api/client_finance/accounting_pricing_client';
-import {accountingReason,formatAccountingReasonForUser,isChineseUserMessage,fullSubsidyPlanLabels,fullSubsidyDirectTarget,isDirectSubsidyArrangement,unallocatedPaymentLabel} from './case_accounting_presentation';
+import {formatAccountingReasonForUser,isChineseUserMessage,fullSubsidyPlanLabels,fullSubsidyDirectTarget,isDirectSubsidyArrangement,unallocatedPaymentLabel} from './case_accounting_presentation';
 import './FinanceCaseAccounting.css';
 import { OrderAttributionFundingReview } from './OrderAttributionFundingReview';
 import './FinanceCompactCase.css';
@@ -56,7 +56,7 @@ function SubsidyPayablesPending({caseNo, version, scheme}: {caseNo: string; vers
        ? '服務尚未結束，完工後才會建立正式補助分期；目前僅保留方案設定。'
        : '服務尚未正式結束。')
      : preview.payables.length ? (scheme === 'split'
-       ? '已符合建立正式補助分期條件，可於上方「02 補助退款方案」重新確認以補建分期。'
+       ? '已符合建立正式補助分期條件，可於上方「02 補助方案」重新確認以補建分期。'
        : '已符合條件，可到補助方案重新確認並補建退款。')
      : scheme === 'split' ? '請確認本案補助金額及現有月嫂應付明細。'
      : '請確認本案補助金額及現有退款明細。'));
@@ -114,7 +114,7 @@ type Stage='deposit'|'first'|'second';
 const stageNames:Record<Stage,string>={deposit:'訂金',first:'第一期',second:'第二期'};
 const stages:Stage[]=['deposit','first','second'];
 function receiptSource(bank:string|null):string {
- return bank==='manual'?'人工補登':bank==='sinopac'?'永豐':bank==='taishin'?'台新':bank==='legacy'?'歷史來源':'原來源';
+ return bank==='manual'?'人工補登':bank==='sinopac'?'永豐':bank==='taishin'?'台新':bank==='legacy'?'歷史匯入':'原來源';
 }
 
 export function AccountingWarningList({ data, onChange }: { data: CaseAccounting; onChange: (data: CaseAccounting) => void }) {
@@ -768,12 +768,30 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
      });
  const unallocatedClientTransactions=data?.transactions.filter(row=>row.item_identity==='unallocated')??[];
  const staffItems=data?.staff_items.filter(row=>row.direction==='payable')??[];
+ const staffPayrollGroups = new Map<string, typeof staffItems>();
+ const availabilityByObligation = new Map(data?.staff_accounting_availability?.flatMap(entry =>
+  entry.obligation_identities.map(identity => [identity, entry] as const)));
+ for (const item of staffItems) {
+  const staffId = availabilityByObligation.get(item.identity)?.staff_id;
+  const key = staffId != null ? `staff:${staffId}` : `obligation:${item.identity}`;
+  const group = staffPayrollGroups.get(key);
+  if (group) group.push(item);
+  else staffPayrollGroups.set(key, [item]);
+ }
  const staff = [...new Set([
   ...staffItems.map(row => row.party),
   ...(state.order?.staff_name?.split('、') ?? []),
  ].map(name => name.trim()).filter(Boolean))].join('、');
  const pricingTotal=state.pricing?.case_no===initialCase ? state.pricing.impact.case_total_amount : null;
  const staffTransactions=data?.transactions.filter(row=>row.kind==='payout'||staffItems.some(s=>s.identity===row.item_identity))??[];
+ const firstPayoutRecordByEvent = new Map<string, string>();
+ for (const item of staffItems) {
+  for (const transaction of staffTransactions.filter(row=>row.item_identity===item.identity)) {
+   if (transaction.payout_event_identity && !firstPayoutRecordByEvent.has(transaction.payout_event_identity)) {
+    firstPayoutRecordByEvent.set(transaction.payout_event_identity, transaction.identity);
+   }
+  }
+ }
  const staffPayableTotal=staffItems.reduce((sum,item)=>sum+item.expected_ntd,0);
  const staffPaidTotal=staffItems.reduce((sum,item)=>sum+item.actual_ntd,0);
  const staffRemainingTotal=staffItems.reduce((sum,item)=>sum+(item.remaining_ntd??Math.max(0,item.expected_ntd-item.actual_ntd)),0);
@@ -803,7 +821,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  };
 
  const staffSubsidyPortions = selected === 'split' ? staffItems.flatMap(item =>
-  (item.funding_portions ?? []).filter(portion => portion.funding_kind === 'subsidy')
+  (item.funding_portions ?? []).filter(portion => portion.funding_kind === 'subsidy' && portion.amount_ntd > 0)
    .map(portion => ({item, portion})),
  ) : [];
  const hasFormalSubsidyRefund = subsidyRefundItems.length > 0;
@@ -834,15 +852,15 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  const refundName=state.registry?.beclass?.values?.name??state.registry?.client?.values?.name??data?.client_name??'';
  const contactPhone=state.registry?.beclass?.values?.phone??state.registry?.client?.values?.phone??null;
  const showRefundAccountRow = refundItems.length === 0 && Boolean(refundBankCode || refundAccountNo);
- const showSubsidyDetails = showUnassignedSubsidyEstimate || subsidyRefundItems.length > 0 || showRefundAccountRow;
  const multiBirthCount=state.registry?.beclass?.status==='ready'?state.registry.beclass.values?.multi_birth_count:null;
  const renderRefundRows = (items: typeof refundItems) => items.map(({row, remaining, isSettled, rootSettled}) => {
             const isSubsidyReturn = row.obligation_type === 'subsidy_return';
             const itemTransactions = (data?.transactions ?? []).filter(transaction => transaction.item_identity === row.identity);
             const isOriginalSubsidyRefund = isSubsidyReturn && (directArrangement || selected === 'split');
             return (
-              <tr key={row.identity}>
+              <tr key={row.identity} className={isSubsidyReturn ? 'finance-subsidy-refund-row' : undefined}>
                 <td>
+                  {isSubsidyReturn && <span className="finance-tag-imported">退款</span>}
                   <strong>{isOriginalSubsidyRefund ? '原補助退款紀錄' : isSubsidyReturn ? '補助款退還客戶' : '客戶退款'}</strong>
                   <small>{row.party || refundName} · {row.label}</small>
                 </td>
@@ -862,7 +880,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
                 <td>
                   {itemTransactions.length > 0 ? (
                     <>
-                      <span>{itemTransactions[0].occurred_on} · {itemTransactions[0].bank === 'manual' ? '人工補登' : itemTransactions[0].bank === 'taishin' ? '台新銀行' : itemTransactions[0].bank === 'sinopac' ? '永豐銀行' : (itemTransactions[0].bank ?? '銀行退款')}</span>
+                      <span>{itemTransactions[0].occurred_on} · {itemTransactions[0].bank === 'manual' ? '人工補登' : itemTransactions[0].bank === 'taishin' ? '台新銀行' : itemTransactions[0].bank === 'sinopac' ? '永豐銀行' : receiptSource(itemTransactions[0].bank)}</span>
                       {itemTransactions[0].bank_amount_ntd != null && <small>整筆銀行實付 {money(itemTransactions[0].bank_amount_ntd)}；內扣手續費 {money(itemTransactions[0].transfer_fee_ntd)}</small>}
                       {(itemTransactions.length > 1 || (isSubsidyReturn && selected === 'advance')) && (
                         <details>
@@ -913,7 +931,6 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  {state.error&&<p role="alert">{state.error}</p>}{state.loading&&<p role="status">正在讀取案件資料…</p>}{state.error&&<button type="button" className="finance-btn-secondary finance-case-retry" onClick={()=>setRevision(v=>v+1)}>重新讀取案件</button>}
  {data&&!isSubsidyRefundReview&&<div className="finance-case-action-bar" aria-label="案件主要操作">
    <button type="button" className="finance-btn-primary" aria-expanded={editingOpen} disabled={accountingBusy} onClick={()=>editingOpen?requestLeave(()=>setEditingOpen(false)):setEditingOpen(true)}>調整服務與計價參數</button>
-   {(!bankReconciliation||showFullCase)&&data.subsidy_plan&&<button type="button" className="finance-btn-secondary" onClick={()=>open('plan')}>設定補助方案</button>}
    {(!bankReconciliation||showFullCase)&&!settlementFocus&&<button type="button" className="finance-btn-secondary" aria-expanded={showDifferencePanel} onClick={()=>setShowDifferencePanel(open=>!open)}>{showDifferencePanel?'收合差額調整':'差額調整'}</button>}
    {(!bankReconciliation||showFullCase)&&<button type="button" className="finance-btn-secondary" aria-expanded={showSupplement} onClick={()=>setShowSupplement(open=>!open)}>{showSupplement?'收合補登':'手動補登款項'}</button>}
  </div>}
@@ -1109,77 +1126,108 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
      onClose={() => setShowSupplement(false)}
    />
  )}
- <details className="finance-case-block" open><summary>01　客戶繳款</summary><div className="finance-case-block-body">
+ <details className="finance-case-block" aria-label="客戶帳務" open><summary>01　客戶帳務（收款與補助退還）</summary><div className="finance-case-block-body">
+ <div className="finance-accounting-equation" aria-label="客戶應付與補助對帳">
+   <div className="finance-staff-summary-card">
+     <small>客戶實質應付（淨負擔）</small><strong>{money(data.client_net_payable_ntd)}</strong>
+     {selected==='advance'&&<small>代墊 − 補助退還</small>}
+   </div>
+   <span aria-hidden="true">＋</span>
+   <div className="finance-staff-summary-card">
+     <small>本案補助金額</small><strong>{money(data.subsidy_ntd)}</strong>
+     {selected&&<small>{{split:'由台新轉付月嫂',advance:'由台新退還客戶',direct:'政府直接發放'}[selected]}</small>}
+   </div>
+   <span aria-hidden="true">＝</span>
+   <div className="finance-staff-summary-card"><small>案件總金額</small><strong>{money(data.case_total_ntd)}</strong></div>
+ </div>
  {data.accounting_pending_reasons?.filter(reason=>data.historical_stages||reason==='subsidy_coverage_stage_ambiguous')
-  .map(reason=><p key={reason} role="status">{accountingReason(reason)}</p>)}
+  .map(reason=><p key={reason} role="status">{formatAccountingReasonForUser(reason)}</p>)}
  {data.historical_stages&&<>
   {data.full_subsidy&&!data.scheme_conflict&&<p>全額補助／免自備，客戶應付 {money(data.customer_amount_ntd)}</p>}
   {!!data.pending_bank_row_identities?.length&&<section aria-label="本案銀行收付款待核對"><p>原銀行來源待核對，尚未認列本案實收或實付。</p><p>共 {data.pending_bank_row_identities.length} 筆待核對。</p></section>}
   {!!data.stale_payment_evidence_identities?.length&&<section aria-label="歷史付款證據待核對"><p>歷史付款證據已過期待核對</p><p>共 {data.stale_payment_evidence_identities.length} 筆待核對。</p></section>}
   {clientRows.length===0&&<p>{data.full_subsidy&&!data.scheme_conflict?'尚無期款資料；免自備判定不代表原款已付或帳務結清。':'尚無期款資料，原期款與收付仍待核對。'}</p>}
  </>}
- {clientRows.length>0&&<div className="finance-table-container" tabIndex={0} role="region" aria-label="各期繳款明細，可左右捲動"><table className="finance-table finance-case-periods"><thead><tr><th>期款</th><th>原到期日</th><th>應繳</th><th>已收／待收</th><th>入帳資訊</th></tr></thead><tbody>{clientRows.map(({item,stage})=>{
+ {(clientRows.length>0||subsidyRefundItems.length>0)&&<div className="finance-table-container" tabIndex={0} role="region" aria-label="客戶收款與補助退款明細"><table className="finance-table finance-case-periods"><thead><tr><th>項目</th><th>到期／退款日</th><th>應繳／應退</th><th>實收／實退・餘額</th><th>入出款紀錄</th><th>核銷狀態</th><th>操作</th></tr></thead><tbody>{clientRows.map(({item,stage})=>{
  const exempt=stage!==null&&!data.scheme_conflict&&(data.full_subsidy===true||data.zero_stages?.includes(stage)===true);
- const expected=item?.expected_ntd??(exempt?0:null),actual=item?.actual_ntd??(exempt?0:null),remaining=item?item.remaining_ntd:exempt?0:null;
+ const expected=item?.collection_expected_ntd??item?.expected_ntd??(exempt?0:null),actual=item?.actual_ntd??(exempt?0:null),remaining=item?(item.collection_remaining_ntd??item.remaining_ntd):exempt?0:null;
  const exemptZero=expected===0&&remaining===0&&(actual??0)===0;
+ const projectedZero=item?.collection_remaining_ntd===0&&item.remaining_ntd!=null&&item.remaining_ntd>0;
  const receipts=item?data.transactions.filter(row=>row.item_identity===item.identity).slice().sort((a,b)=>b.occurred_on.localeCompare(a.occurred_on)):[];
  const name=stage===null?item?.label??'期別待確認':stageNames[stage];
  return <tr key={item?.identity??stage} data-payment-stage={stage??undefined} data-payment-identity={item?.identity} className={stage!==null&&data.collection_progress?.stage===stage?'is-current':''}>
   <td><strong>{name}</strong>{stage==='deposit'&&<small>含樓層／其他費用</small>}{data.historical_stages&&item&&stage===null&&<small>期別待確認</small>}</td>
   <td>{item?.due_date??(!data.historical_stages&&expected===0?'不需繳納':item?'日期待確認':'尚未建帳')}{remaining!=null&&remaining>0&&item?.due_date&&<small>{item.due_date>today?'未到期':item.due_date===today?'今日到期':'逾期'}</small>}</td>
-  <td>{money(expected)}</td><td>{exemptZero?<span>免繳</span>:<><span>已收 {money(actual)}</span>{remaining===0?<small className="finance-paid">{expected===0?'免繳':(item?.root_settled_ntd??0)>0?'Root 已結清':item?.payment_evidence?'依歷史證據結清':item?.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0?'已結清':'已繳齊'}</small>:<small>待收 {money(remaining)}</small>}{item?.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0&&<small>補助抵充 {money(item.subsidy_covered_ntd)}</small>}{item?.noncash_ntd!=null&&item.noncash_ntd>0&&<small>非現金結清 {money(item.noncash_ntd)}</small>}</>}</td>
+  <td>{money(expected)}</td><td>{exemptZero?<span>免繳</span>:<><span>已收 {money(actual)}</span>{remaining===0?<small className="finance-paid">{expected===0?'免繳':(item?.root_settled_ntd??0)>0?'Root 已結清':item?.payment_evidence?'依歷史證據結清':projectedZero?'自備款已繳齊':item?.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0?'已結清':'已繳齊'}</small>:<small>待收 {money(remaining)}</small>}{item?.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0&&<small>補助抵充 {money(item.subsidy_covered_ntd)}</small>}{item?.noncash_ntd!=null&&item.noncash_ntd>0&&<small>非現金結清 {money(item.noncash_ntd)}</small>}</>}</td>
   <td>{receipts.length?<>{receipts.map(row=><p key={row.identity}><span>{row.occurred_on} · {receiptSource(row.bank)}</span> · {row.kind==='reversal'||row.amount_ntd<0?'沖正':'入帳'} · {money(row.amount_ntd)}</p>)}</>:<span>{item?.payment_evidence==='historical_paid'?'歷史已付證據，非銀行入帳':item?.payment_evidence==='historical_settled'?'歷史結清證據，非銀行入帳':expected===0?'免繳':item||exempt?'尚無已核銷入帳':'尚未建帳'}</span>}{item?.payment_date&&<small>歷史付款證據日期 {item.payment_date}</small>}</td>
+  <td>{remaining===0?(exemptZero?'—':(item?.subsidy_covered_ntd??0)>0||(item?.noncash_ntd??0)>0?'已結清':'款項已結清'):remaining!=null?'待收款':'待確認'}</td><td>—</td>
  </tr>;
- })}</tbody></table></div>}
+ })}{renderRefundRows(subsidyRefundItems)}</tbody></table></div>}
  {unallocatedClientTransactions.length>0&&<section aria-label="期別待確認的原收付款"><p>以下原收付款尚未分配到期款，保留原來源供核對。</p>{unallocatedClientTransactions.map(row=><p key={row.identity}>{row.occurred_on} · {receiptSource(row.bank)} · {unallocatedPaymentLabel(row.kind)} · {money(row.amount_ntd)}</p>)}</section>}
- </div></details>
- <section className="finance-case-block" aria-label="一般退款">
-  <div className="finance-case-block-body">
-   <div className="finance-refund-summary-bar"><span>一般退款待結：<strong>{generalRefundSummary}</strong></span></div>
-   {generalRefundItems.length > 0 && <div className="finance-table-container" tabIndex={0} role="region" aria-label="一般退款明細，可左右捲動">
+ {subsidyRefundPending && <>
+   <div className="finance-refund-summary-bar">補助退款待結：<strong>{subsidyRefundSummary}</strong></div>
+   <SubsidyPayablesPending key={`advance:${initialCase}:${subsidyPlanVersion}`} caseNo={initialCase} version={subsidyPlanVersion} scheme="advance"/>
+   {selected === 'advance' && <SubsidyEstimateCard amountNtd={estimatedSubsidyNtd} estimate={subsidyEstimate}/>}
+ </>}
+ {subsidyRefundItems.length > 0 && <div className="finance-refund-summary-bar"><span>補助退款待結：<strong>{subsidyRefundSummary}</strong></span></div>}
+ {generalRefundItems.length > 0 && <section aria-label="一般退款">
+   <div className="finance-refund-summary-bar">
+    {generalRefundItems.length > 0 && <span>一般退款待結：<strong>{generalRefundSummary}</strong></span>}
+   </div>
+   <div className="finance-table-container" tabIndex={0} role="region" aria-label="一般退款明細，可左右捲動">
     <table className="finance-table finance-case-periods">
-     <thead><tr><th>項目</th><th>預計退款日</th><th>應退</th><th>已退／待退</th><th>出款資訊</th><th>核銷狀態</th><th>操作</th></tr></thead>
-     <tbody>{renderRefundRows(generalRefundItems)}</tbody>
+      <thead><tr><th>項目</th><th>預計退款日</th><th>應退</th><th>已退／待退</th><th>出款紀錄</th><th>核銷狀態</th><th>操作</th></tr></thead>
+      <tbody>{renderRefundRows(generalRefundItems)}</tbody>
     </table>
-   </div>}
-  </div>
- </section>
- <details className="finance-case-block" open>
-  <summary>02　補助退款方案</summary>
+   </div>
+ </section>}
+ {showRefundAccountRow && <p>退款帳戶備查：{refundBankCode ? formatBankDisplay(refundBankCode) : '未填銀行'} {refundAccountNo && '(' + refundAccountNo + ')'}</p>}
+ </div></details>
+ <details className="finance-case-block" aria-label="補助方案" open>
+  <summary>02　補助方案</summary>
   <div className="finance-case-block-body">
     <div className="finance-compact-plan">
-      <div>
+      <div className="finance-plan-summary-line">
         <small>本案補助 {data.subsidy_ntd == null ? '金額待確認' : money(data.subsidy_ntd)}</small>
         <strong>{selected ? (data.full_subsidy && selected !== 'advance' ? fullSubsidyPlanLabels[selected] : subsidyPlanLabels[selected]) : '補助方案待確認'}</strong>
         {selected && <p className="finance-plan-target">{data.full_subsidy && selected === 'direct' ? fullSubsidyDirectTarget : subsidyPlanTargets[selected]}</p>}
-        {schemeSource && <p>{schemeSource}</p>}
-        {data.scheme_pending_reason && <p role="status">{accountingReason(data.scheme_pending_reason)}</p>}
+        {data.scheme_pending_reason && <p role="status">{formatAccountingReasonForUser(data.scheme_pending_reason)}</p>}
         {data.scheme_conflict && !data.scheme_pending_reason && <p role="status">補助安排與收款來源衝突，待核對</p>}
-        {data.subsidy_pending_reason && <p>{accountingReason(data.subsidy_pending_reason)}</p>}
+        {data.subsidy_pending_reason && <p>{formatAccountingReasonForUser(data.subsidy_pending_reason)}</p>}
       </div>
+      <div className="finance-plan-summary-actions">
+      {onOpenGovernmentList && <button type="button" className="finance-btn-link" disabled={accountingBusy}
+        onClick={onOpenGovernmentList}>前往政府補助清單 →</button>}
       <button type="button" className="finance-btn-primary" disabled={!data.subsidy_plan || !!state.loading}
         onClick={() => open('plan')}>
-        {planConfirmed ? '修改補助退款方案' : '設定補助退款方案'}
+        {planConfirmed ? '修改補助方案' : '設定補助方案'}
       </button>
+      </div>
     </div>
+    {showUnassignedSubsidyEstimate && <div aria-label="政府補助款預估">
+      <strong>政府補助款預估 {money(data.subsidy_ntd)}</strong><small>補助歸屬待確認</small>
+      <small>{!orderStatus?.includes('取消') && data.estimated_subsidy_payment_date
+        ? `預估 ${data.estimated_subsidy_payment_date}` : '日期待確認'}</small>
+    </div>}
     {data.full_subsidy && !data.scheme_conflict && !data.historical_stages && <p>全額補助，三期免繳</p>}
-    {selected && !!data.scheme_evidence_identities?.length && <details>
-      <summary>正式確認來源</summary>
-      <ul>{data.scheme_evidence_identities.map(identity => {
+    {(schemeSource || (selected && !!data.scheme_evidence_identities?.length)) && <details>
+      <summary>查看正式確認來源</summary>
+      {schemeSource && <p>{schemeSource}</p>}
+      {!!data.scheme_evidence_identities?.length && <ul>{data.scheme_evidence_identities.map(identity => {
         const bankFact = data.bank_facts?.find(row => row.identity === identity);
         const receiptPrefix = identity.startsWith('client:') ? `client-entry:${identity.slice('client:'.length)}:` : null;
         const receipt = data.transactions.find(row => row.identity === identity
           || (receiptPrefix !== null && row.identity.startsWith(receiptPrefix)));
-        return <li key={identity}>{identity}{bankFact
-          ? <> · {bankFact.occurred_on} · {money(bankFact.amount_ntd)}</>
-          : receipt && <> · {receipt.occurred_on} · 客戶入款</>}</li>;
-      })}</ul>
+        return <li key={identity}>{bankFact
+          ? <>銀行紀錄 · {bankFact.occurred_on} · {money(bankFact.amount_ntd)}</>
+          : receipt ? <>客戶入款 · {receipt.occurred_on}</> : '已保存確認依據，原紀錄請至帳務明細查看'}</li>;
+      })}</ul>}
     </details>}
     <FinanceCaseBankMemos notes={data.bank_memos ?? []}/>
   </div>
  </details>
  {data.unallocated_service_difference_ntd != null && <p className="finance-unallocated-service-difference">待人工對帳服務費差額 {money(data.unallocated_service_difference_ntd)}，負擔歸屬待確認。</p>}
- <details className="finance-case-block" open><summary>03　月嫂薪資</summary><div className="finance-case-block-body">
+ <details className="finance-case-block" aria-label="月嫂薪資" open><summary>03　月嫂薪資</summary><div className="finance-case-block-body">
   {data.staff_accounting_availability&&data.staff_accounting_availability.length>0&&<section aria-label="歷史月嫂應付依據">
     {data.staff_accounting_availability.map((item,index)=><div key={`${item.assignment_id??'unknown'}:${item.staff_id??'unknown'}:${index}`}>
       <strong>{item.party||'月嫂歸屬待確認'}</strong>
@@ -1210,134 +1258,91 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
     </div>
   </div>
 
-  <div className="finance-table-container" tabIndex={0} role="region" aria-label="月嫂薪資與核銷明細，可左右捲動">
-    <table className="finance-table finance-case-periods">
-      <thead>
-        <tr>
-          <th>服務項目</th>
-          <th>預計撥款日</th>
-          <th>應付</th>
-          <th>已核銷／待付</th>
-          <th>銀行手續費</th>
-          <th>出款資訊</th>
-          <th>核銷狀態</th>
-          <th>操作</th>
-        </tr>
-      </thead>
-      <tbody>
-        {staffItems.length > 0 ? (
-          staffItems.map(item => {
-            const itemTransactions = staffTransactions.filter(t => t.item_identity === item.identity);
-            const noPayable = item.expected_ntd === 0 && (item.actual_ntd ?? 0) === 0 && itemTransactions.length === 0;
-            const hasConfirmedFee = itemTransactions.some(t => (t.transfer_fee_ntd ?? 0) > 0);
-            const isSettled = item.settled || item.remaining_ntd === 0 || (item.actual_ntd >= item.expected_ntd && item.has_payment);
-            const isFeeSettled = isSettled && hasConfirmedFee;
-            const availability = data.staff_accounting_availability?.find(entry => entry.obligation_identities.includes(item.identity));
-            const arrangementPendingReasons = new Set([
-              'historical_payroll_due_date_missing',
-              'historical_payroll_funding_source_missing',
-              'historical_payroll_end_date_missing',
-              'historical_payroll_installment_date_pending',
-              'historical_payroll_funding_pending',
-              'historical_payroll_funding_conflict',
-            ]);
-            const paymentArrangementPending = !isSettled && (
-              (item.funding_portions?.length ? item.funding_portions.some(portion => portion.due_date === null) : item.due_date === null)
-              || Boolean(availability?.pending_reasons.some(reason => arrangementPendingReasons.has(reason)))
-            );
-            return (
-              <tr key={item.identity}>
-                <td>
-                  <strong>{item.party}</strong>
-                  <small>{item.label || '月嫂服務費'}</small>
-                  {selected === 'split' && !item.funding_portions?.length && <small>自備款／補助款分配待確認，可由原永豐流水選擇「補助方案一：核銷自備款，補助款保留待付」預覽確認。</small>}
-                  {item.funding_portions?.map(p => <small key={p.funding_kind}>
-                    {p.funding_kind === 'client' ? '自備款（永豐）' : '補助款（台新）'}：應付 {money(p.amount_ntd)} · 待付 {money(p.remaining_ntd)} · {p.due_date ?? '日期待確認'}
-                  </small>)}
-                  {item.funding_portions?.some(p => p.funding_kind === 'subsidy' && p.remaining_ntd !== null && p.remaining_ntd > 0) &&
-                    <small>方案一剩餘補助待付，由台新補助款轉付月嫂。</small>}
-                </td>
-                <td>
-                  {item.funding_portions?.length?item.funding_portions.map(portion=><span key={portion.funding_kind}>{portion.funding_kind==='client'?'自備款':'補助款'}：{portion.due_date??'日期待確認'}</span>):<span>{item.due_date??'日期待確認'}</span>}
-                  {item.due_date && (
-                    <small>{item.due_date > today ? '未到期' : item.due_date === today ? '今日到期' : '已屆撥款日'}</small>
-                  )}
-                </td>
-                <td>{money(item.expected_ntd)}</td>
-                <td>
-                  <span>已核銷 {money(item.actual_ntd)}</span>
-                  {isFeeSettled ? (
-                    <small className="finance-paid">手續費內扣結清</small>
-                  ) : isSettled ? (
-                    <small className="finance-paid">已結清</small>
-                  ) : item.remaining_ntd != null && item.remaining_ntd > 0 ? (
-                    <small>待付 {money(item.remaining_ntd)}</small>
-                  ) : (
-                    <small>{money(item.remaining_ntd)}</small>
-                  )}
-                </td>
-                <td>
-                  {itemTransactions.length ? itemTransactions.map(t => <small key={t.identity}>
-                    {t.transfer_fee_ntd == null ? '手續費未留存' : `${t.occurred_on} · ${money(t.transfer_fee_ntd)}（本筆銀行出款，含合併款）`}
-                  </small>) : (noPayable ? '無需出款' : '尚無已核銷出款')}
-                </td>
-                <td>
-                  {itemTransactions.length > 0 ? (
-                    <>
-                      <span>{itemTransactions[0].bank_amount_ntd != null && `銀行實付 ${money(itemTransactions[0].bank_amount_ntd)} · `}{itemTransactions[0].occurred_on} · {itemTransactions[0].bank === 'manual' ? '人工補登' : itemTransactions[0].bank === 'taishin' ? '台新銀行' : itemTransactions[0].bank === 'sinopac' ? '永豐銀行' : (itemTransactions[0].bank ?? '銀行出款')}</span>
-                      {itemTransactions.length > 1 && (
-                        <details>
-                          <summary>{itemTransactions.length} 筆出款</summary>
-                          {itemTransactions.map(t => (
-                            <p key={t.identity}>{t.occurred_on} · {t.bank === 'manual' ? '人工補登' : t.bank === 'taishin' ? '台新' : '銀行'} · {money(t.amount_ntd)}</p>
-                          ))}
-                        </details>
-                      )}
-                    </>
-                  ) : (
-                    <span>{noPayable ? '無需出款' : '尚無已核銷出款'}</span>
-                  )}
-                </td>
-                <td>
-                  {isFeeSettled ? (
-                    <span className="finance-tag-imported" title="跨行轉帳 100 元以內手續費由收款方負擔並結清">手續費內扣結清</span>
-                  ) : isSettled && (item.root_settled_ntd ?? 0) > 0 ? (
-                    <span className="finance-paid">Root 已結清（非銀行核銷）</span>
-                  ) : isSettled ? (
-                    <span className="finance-paid">{item.has_payment && item.actual_ntd > 0 ? '出款已結清' : '應付已結清'}</span>
-                  ) : item.has_payment ? (
-                    <span>{paymentArrangementPending ? '部分出款 · 付款安排待確認' : '部分出款'}</span>
-                  ) : (
-                    <span>{paymentArrangementPending ? '付款安排待確認' : '待排程出款'}</span>
-                  )}
-                </td>
-                <td>
-                  <div className="finance-case-period-actions">
-                    <button
-                      type="button"
-                      className="finance-btn-primary finance-case-notice-button"
-                      disabled
-                      title="月嫂撥款通知由系統排程批次發送"
-                    >
-                      通知
-                    </button>
-                  </div>
-                </td>
-              </tr>
-            );
-          })
-        ) : (
-          <tr>
-            <td colSpan={8} className="finance-state">
-              <div className="finance-empty-payroll-container" style={{ padding: '12px 8px', textAlign: 'center' }}>
-                <p>尚未建立月嫂應付明細。原因、預計撥款日、已核銷與待出款金額待確認。</p>
-              </div>
-            </td>
-          </tr>
-        )}
-      </tbody>
-    </table>
-  </div>
+  {selected === 'direct' && <p className="finance-direct-payroll-note">{data.full_subsidy ? '政府直撥月嫂' : '政府直退／工會不經手'}。本案補助由政府直接給付，不經工會退款核銷。下列僅列工會經手的月嫂薪資。</p>}
+  {selected === 'split' && staffSubsidyPortions.length === 0 && <section aria-label="補助款轉付月嫂">
+    <SubsidyEstimateCard amountNtd={estimatedSubsidyNtd} estimate={subsidyEstimate}/>
+    <p>尚無正式補助分期明細</p>
+    {(data.subsidy_ntd == null || hasPositiveSubsidy) &&
+      <SubsidyPayablesPending key={`split:${initialCase}:${subsidyPlanVersion}`} caseNo={initialCase} version={subsidyPlanVersion} scheme="split"/>}
+  </section>}
+
+  {staffItems.length > 0 ? (
+    <div className="finance-table-container" tabIndex={0} role="region" aria-label="月嫂薪資與核銷明細">
+      <table className="finance-table finance-case-periods finance-payroll-table">
+        <thead>
+          <tr><th>款項段</th><th>預計撥款日</th><th>應付</th><th>已核銷／待付</th><th>出款紀錄</th><th>狀態</th></tr>
+        </thead>
+        {[...staffPayrollGroups].map(([key, items]) => {
+          const [first] = items;
+          const serviceDays = first.service_days ?? availabilityByObligation.get(first.identity)?.service_days;
+          const hostsSubsidy = staffPayrollGroups.size > 1 && staffSubsidyPortions.length === 1
+            && items.some(item => item.identity === staffSubsidyPortions[0].item.identity)
+            && staffSubsidyPortions[0].portion.amount_ntd > 0;
+          return <tbody key={key}>
+            <tr className="finance-payroll-owner"><th colSpan={6} scope="rowgroup">
+              {first.party}
+              {serviceDays != null && <small>服務 {serviceDays} 天</small>}
+              {hostsSubsidy && <small className="finance-tag-imported">{serviceDays == null ? '承接本案補助' : '服務最多・承接本案補助'}</small>}
+            </th></tr>
+            {items.flatMap(item => {
+              const transactions = staffTransactions.filter(row => row.item_identity === item.identity);
+              const portions = item.funding_portions?.filter(portion => portion.amount_ntd > 0) ?? [];
+              const availability = availabilityByObligation.get(item.identity);
+              return (portions.length ? portions : [null]).map((portion, position) => {
+                const due = portion ? portion.due_date : item.due_date;
+                const amount = portion ? portion.amount_ntd : item.expected_ntd;
+                const paid = portion ? portion.settled_ntd : item.actual_ntd;
+                const left = portion ? portion.remaining_ntd : item.remaining_ntd;
+                const settled = left === 0 || (!portion && Boolean(item.settled));
+                const noPaymentNeeded = amount === 0 && !transactions.length;
+                const rootSettled = (item.root_settled_ntd ?? 0) > 0;
+                const records = transactions.filter(transaction => {
+                  const fundingKnown = portions.some(value => value.funding_kind === transaction.funding_kind);
+                  return fundingKnown ? transaction.funding_kind === portion?.funding_kind : position === 0;
+                });
+                const needsArrangement = !due || availability?.pending_reasons.some(reason => [
+                  'historical_payroll_due_date_missing', 'historical_payroll_funding_source_missing',
+                  'historical_payroll_end_date_missing', 'historical_payroll_installment_date_pending',
+                  'historical_payroll_funding_pending', 'historical_payroll_funding_conflict',
+                ].includes(reason));
+                const state = noPaymentNeeded ? '無需出款' : settled ? (rootSettled ? 'Root 已結清（非銀行核銷）' : !portion && transactions.some(tx => (tx.transfer_fee_ntd ?? 0) > 0) ? '手續費內扣結清' : '已結清')
+                  : needsArrangement ? '付款安排待確認' : due < today ? '已屆撥款日・待出款'
+                  : due === today ? '今日到期・待出款' : (paid ?? 0) > 0 ? '部分出款' : '待出款';
+                return (
+                  <tr key={`${item.identity}:${portion?.funding_kind ?? 'total'}`}>
+                    <td><strong>{portion ? (portion.funding_kind === 'client' ? '自備款' : '補助款') : '月嫂服務費'}</strong>
+                      {portion && <small className="finance-tag-imported">{portion.funding_kind === 'client' ? '永豐' : '台新'}</small>}
+                      {!portion && selected === 'split' && <small>分期來源待確認</small>}</td>
+                    <td>{due ?? '日期待確認'}</td>
+                    <td>{money(amount)}</td>
+                    <td><span>已核銷 {money(paid)}</span>{!settled && <small>待付 {money(left)}</small>}</td>
+                    <td>
+                      {records.length ? records.map(transaction => {
+                        const sharedRecord = transaction.payout_event_identity != null
+                          && firstPayoutRecordByEvent.get(transaction.payout_event_identity) !== transaction.identity;
+                        const unassigned = portions.length > 1
+                          && !portions.some(value => value.funding_kind === transaction.funding_kind);
+                        return <div key={transaction.identity} className="finance-payroll-transfer">
+                          <span>{transaction.occurred_on} · {receiptSource(transaction.bank)}
+                            {!sharedRecord && transaction.bank_amount_ntd != null && <> · 銀行實付 {money(transaction.bank_amount_ntd)}</>}</span>
+                          {!sharedRecord && transaction.transfer_fee_ntd != null && transaction.transfer_fee_ntd > 0 && <small>內扣手續費 {money(transaction.transfer_fee_ntd)}</small>}
+                          {transaction.combined_payout && <small className="finance-tag-imported">合併匯款</small>}
+                          {sharedRecord && <small>本款項核銷 {money(transaction.amount_ntd)}</small>}
+                          {unassigned && <small>整筆應付的出款紀錄，未按款項段分配</small>}
+                        </div>;
+                      }) : noPaymentNeeded ? '無需出款' : transactions.length && portions.length > 1
+                        && transactions.some(value => !value.funding_kind) ? '另有未分段出款紀錄' : '尚無已核銷出款'}
+                    </td>
+                    <td className={settled ? 'finance-paid' : due && due < today ? 'finance-diff-under' : ''}>{state}</td>
+                  </tr>
+                );
+              });
+            })}
+          </tbody>;
+        })}
+      </table>
+    </div>
+  ) : <div role="region" aria-label="月嫂薪資與核銷明細"><p className="finance-empty-payroll-container">尚未建立月嫂應付明細。原因、預計撥款日、已核銷與待出款金額待確認。</p></div>}
   {recoveries?.case_no===initialCase?recoveries.items.filter(item=>item.remaining_ntd>0).map(recovery=>{
     const located=recovery.has_source_cash_evidence&&recovery.source_obligation_identities?.some(identity=>staffItems.some(item=>item.identity===identity));
     return <div key={recovery.identity}><span>{recovery.party} · 正式未解除追償 {money(recovery.remaining_ntd)}</span>{located?<button type="button" className="finance-btn-secondary" onClick={()=>setRecoveryTarget({staffId:recovery.staff_id,identity:recovery.identity})}>核對追償</button>:<span>差額待查</span>}</div>;
@@ -1345,77 +1350,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
   {recoveryTarget&&<StaffOverpaymentRecoveryActions staffId={recoveryTarget.staffId} recoveryIdentity={recoveryTarget.identity} onCommitted={refreshAfterAccountingChange}/>}
  </div></details>
 
- <details className="finance-case-block" open><summary>04　補助退款與核銷</summary><div className="finance-case-block-body">
-  {selected === 'direct' && <div className="finance-subsidy-summary-card">
-    <span>{data.full_subsidy ? '政府直撥月嫂' : '政府直退／工會不經手'}</span>
-    {data.subsidy_ntd != null && <strong>本案補助 {money(data.subsidy_ntd)}</strong>}
-  </div>}
-  {selected === 'split' && <section aria-label="補助款轉付月嫂">
-    {staffSubsidyPortions.length > 0 ? <>
-    <div className="finance-subsidy-summary-card">
-      <span>補助款轉付月嫂</span>
-      <strong>正式補助分期 {money(allocatedSubsidy)}</strong>
-    </div>
-    <ul>
-      {staffSubsidyPortions.map(({item, portion}) => <li key={item.identity}>
-        {item.party || '月嫂待確認'} · {item.label || '月嫂服務費'} · 正式補助分期 {money(portion.amount_ntd)}
-        {' · '}{portion.due_date ?? '日期待確認'}
-        {' · '}{portion.remaining_ntd === 0 ? '已結清' : `待付 ${money(portion.remaining_ntd)}`}
-        {portion.settled_ntd != null && portion.settled_ntd > 0 && <> · 已核銷 {money(portion.settled_ntd)}</>}
-      </li>)}
-    </ul>
-    {showSubsidyDetails && <p>原出款與核銷明細見月嫂薪資。</p>}
-    </> : <>
-      <SubsidyEstimateCard amountNtd={estimatedSubsidyNtd} estimate={subsidyEstimate}/>
-      <p>尚無正式補助分期明細</p>
-      {(data.subsidy_ntd == null || hasPositiveSubsidy) &&
-        <SubsidyPayablesPending key={`split:${initialCase}:${subsidyPlanVersion}`} caseNo={initialCase} version={subsidyPlanVersion} scheme="split"/>}
-    </>}
-  </section>}
-  {subsidyRefundPending && <>
-    <SubsidyPayablesPending key={`advance:${initialCase}:${subsidyPlanVersion}`} caseNo={initialCase} version={subsidyPlanVersion} scheme="advance"/>
-    {selected === 'advance' && <SubsidyEstimateCard amountNtd={estimatedSubsidyNtd} estimate={subsidyEstimate}/>}
-  </>}
-  <div className="finance-refund-summary-bar"><span>補助退款待結：<strong>{subsidyRefundSummary}</strong></span></div>
-  {!showSubsidyDetails && selected === 'split' && <p>本案補助採轉付月嫂，正式補助分期與實際出款核銷請見上方「03 月嫂薪資」。</p>}
-  {!showSubsidyDetails && selected === 'direct' && <p>本案補助由政府直接給付，不經工會退款核銷。</p>}
-  {showSubsidyDetails && <div className="finance-table-container" tabIndex={0} role="region" aria-label="補助退款與政府核銷明細，可左右捲動">
-    <table className="finance-table finance-case-periods">
-      <thead>
-        <tr>
-          <th>項目</th>
-          <th>預計給付／退款日</th>
-          <th>應付／應退／應收</th>
-          <th>已退(收)／待退(收)</th>
-          <th>出款／入帳資訊</th>
-          <th>核銷狀態</th>
-          <th>操作</th>
-        </tr>
-      </thead>
-      <tbody>
-        {showUnassignedSubsidyEstimate && <tr>
-          <td><strong>政府補助款預估</strong><small>補助歸屬待確認</small></td>
-          <td>{!orderStatus?.includes('取消') && data.estimated_subsidy_payment_date
-            ? `預估 ${data.estimated_subsidy_payment_date}` : '日期待確認'}</td>
-          <td colSpan={5}>{money(data.subsidy_ntd)}</td>
-        </tr>}
-        {renderRefundRows(subsidyRefundItems)}
-        {showRefundAccountRow && (
-          <tr>
-            <td>退款帳戶備查</td>
-            <td colSpan={3}>尚未建立退款款項</td>
-            <td>{refundBankCode ? formatBankDisplay(refundBankCode) : '未填銀行'} {refundAccountNo ? '(' + refundAccountNo + ')' : ''}</td>
-            <td colSpan={2}>—</td>
-          </tr>
-        )}
 
-      </tbody>
-    </table>
-  </div>}
-
-  {onOpenGovernmentList && <button type="button" className="finance-btn-link" disabled={accountingBusy}
-    onClick={onOpenGovernmentList}>前往政府補助清單</button>}
- </div></details>
  </div>{view==='plan'&&data.subsidy_plan&&<FinanceSubsidyPlanForm key={initialCase} caseNo={initialCase} source={data.subsidy_plan} subsidyAmount={data.subsidy_ntd} bankMemos={data.bank_memos??[]} arrangement={data.arrangement} reconfirmationRequired={reconfirmationRequired} confirmationEvidenceChanged={confirmationEvidenceChanged} fullSubsidy={fullSubsidy} onBack={back} onSaved={()=>{setView(null);refreshAfterAccountingChange();}}/>}
  </>}
  </section>;
