@@ -192,6 +192,33 @@ describe('Staff registry owner editing', () => {
     expect(screen.queryByDisplayValue('1234567890')).not.toBeInTheDocument();
   });
 
+
+  it.each([true, false])('retains sibling drafts when a bank save succeeds=%s and rereads the same staff', async success => {
+    if (success) mocks.applyBank.mockResolvedValue({});
+    else mocks.applyBank.mockRejectedValue(new Error('銀行更正尚未確認'));
+    function Harness() {
+      const [profile, setProfile] = useState(STAFF_PROFILE);
+      return <StaffRegistryEditor profile={profile} onUpdated={() => setProfile({
+        ...STAFF_PROFILE, bank_accounts_version: STAFF_PROFILE.bank_accounts_version + (success ? 1 : 0),
+      })} />;
+    }
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByLabelText('選擇 PDF')).toBeEnabled());
+    const selectedPdf = new File(['%PDF-1.7\npreview'], 'selected-resume.pdf', { type: 'application/pdf' });
+    fireEvent.change(screen.getByLabelText('選擇 PDF'), { target: { files: [selectedPdf] } });
+    fireEvent.change(screen.getByLabelText('公會編號'), { target: { value: 'A-draft' } });
+    const bank = screen.getByRole('heading', { name: /管理銀行帳戶/ }).closest('section')!;
+    fireEvent.change(within(bank).getByLabelText('銀行代碼'), { target: { value: '812' } });
+    fireEvent.change(within(bank).getByLabelText('分行代碼'), { target: { value: '0012' } });
+    fireEvent.change(within(bank).getByLabelText('完整新帳號'), { target: { value: '1234567890' } });
+    fireEvent.click(within(bank).getByRole('button', { name: '儲存' }));
+    await within(bank).findByText(/完整帳號已/);
+    expect(within(bank).getByLabelText('完整新帳號')).toHaveValue('');
+    await waitFor(() => expect(screen.getByLabelText('公會編號')).toHaveValue('A-draft'));
+    expect(screen.getByRole('button', { name: /上傳(?:新版)?履歷/ })).toBeEnabled();
+    expect(mocks.uploadResume).not.toHaveBeenCalled();
+  });
+
   it('shows the current resume and uploads a new PDF version with one stable operation identity', async () => {
     mocks.currentResume.mockResolvedValue({ file_id: 'cf_11111111111111111111111111111111', filename: 'resume-v2.pdf', version: 2 });
     mocks.uploadResume.mockResolvedValue({ file_id: 'cf_22222222222222222222222222222222', filename: 'resume-v3.pdf', version: 3 });
