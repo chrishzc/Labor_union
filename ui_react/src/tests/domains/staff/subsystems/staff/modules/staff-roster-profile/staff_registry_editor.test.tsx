@@ -1,3 +1,4 @@
+import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
 import { UnsavedChangesProvider, useUnsavedNavigation } from '../../../../../../../components/UnsavedChanges';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
@@ -82,6 +83,54 @@ describe('Staff registry owner editing', () => {
     expect(mocks.applyProfile).toHaveBeenCalledWith(11, { union_no: 'Ab0007' }, 2, 'a'.repeat(64), note.trim(), expect.any(String));
     expect(window.alert).not.toHaveBeenCalled();
     expect(onUpdated).toHaveBeenCalledOnce();
+  });
+
+
+  it('reloads a profile after a stale apply and preserves its draft', async () => {
+    const onUpdated = vi.fn();
+    mocks.previewProfile.mockImplementation(async (_staffId, after, version) => ({
+      staff_id: STAFF_PROFILE.staff_id, current_version: version, before: {}, after, preview_fingerprint: String(version).repeat(64),
+    }));
+    mocks.applyProfile.mockRejectedValueOnce(new ApiHttpError(409, 'staff_profile_stale_version', '月嫂資料版本已更新。')).mockResolvedValue({});
+    function Harness() {
+      const [profile, setProfile] = useState(STAFF_PROFILE);
+      return <StaffRegistryEditor profile={profile} showResume={false} onUpdated={() => {
+        onUpdated();
+        setProfile({ ...STAFF_PROFILE, profile_version: STAFF_PROFILE.profile_version + 1, phone: '0900000000' });
+      }} />;
+    }
+    render(<Harness />);
+    const section = screen.getByRole('heading', { name: /編輯個人與聯絡資料/ }).closest('section')!;
+    const save = within(section).getByRole('button', { name: '儲存' });
+    fireEvent.change(within(section).getByLabelText('公會編號'), { target: { value: 'Ab0007' } });
+    fireEvent.click(save);
+    await within(section).findByText(/草稿已保留/);
+    expect(onUpdated).toHaveBeenCalledOnce();
+    expect(mocks.applyProfile).toHaveBeenCalledTimes(1);
+    expect(within(section).getByLabelText('公會編號')).toHaveValue('Ab0007');
+    expect(within(section).getByLabelText('手機')).toHaveValue('0900000000');
+    fireEvent.click(save);
+    await waitFor(() => expect(mocks.applyProfile).toHaveBeenCalledTimes(2));
+    expect(mocks.previewProfile.mock.calls[1][2]).toBe(STAFF_PROFILE.profile_version + 1);
+    expect(mocks.applyProfile.mock.calls[1][5]).not.toBe(mocks.applyProfile.mock.calls[0][5]);
+  });
+
+
+  it('reuses the same profile operation after an uncertain connection failure', async () => {
+    const onUpdated = vi.fn();
+    mocks.previewProfile.mockResolvedValue({ staff_id: 11, current_version: 2, before: {}, after: { union_no: 'Ab0007' }, preview_fingerprint: 'a'.repeat(64) });
+    mocks.applyProfile.mockRejectedValueOnce(new Error('連線逾時')).mockResolvedValue({});
+    render(<StaffRegistryEditor profile={STAFF_PROFILE} showResume={false} onUpdated={onUpdated} />);
+    const section = screen.getByRole('heading', { name: /編輯個人與聯絡資料/ }).closest('section')!;
+    const save = within(section).getByRole('button', { name: '儲存' });
+    fireEvent.change(within(section).getByLabelText('公會編號'), { target: { value: 'Ab0007' } });
+    fireEvent.click(save);
+    expect(await within(section).findByRole('alert')).toHaveTextContent('連線逾時');
+    expect(onUpdated).not.toHaveBeenCalled();
+    fireEvent.click(save);
+    await within(section).findByText('個人資料已儲存。');
+    expect(mocks.previewProfile).toHaveBeenCalledOnce();
+    expect(mocks.applyProfile.mock.calls[1]).toEqual(mocks.applyProfile.mock.calls[0]);
   });
 
   it('keeps the draft and prevents apply when the union number is duplicated', async () => {
