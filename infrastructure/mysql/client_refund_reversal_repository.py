@@ -156,7 +156,14 @@ class MySqlClientRefundReversalRepository:
             else:
                 _reopen_receivable_obligations(cursor, candidate, totals, resulting_version)
             _advance_account_version(cursor, request, resulting_version)
-        if candidate.correction_type is ClientFinanceCorrectionType.REVERSAL and candidate.reversal_entry_type in {"receipt", "refund"}:
+        coverage_source_reversed = (
+            candidate.correction_type is ClientFinanceCorrectionType.REVERSAL
+            and candidate.reversal_entry_type in {"receipt", "refund"}
+        ) or (
+            candidate.correction_type is ClientFinanceCorrectionType.REFUND_RETURN
+            and candidate.reversal_entry_type == "refund"
+        )
+        if coverage_source_reversed:
             from infrastructure.mysql.client_subsidy_obligation_writer import reverse_subsidy_coverage_for_source
 
             for entry in candidate.entries:

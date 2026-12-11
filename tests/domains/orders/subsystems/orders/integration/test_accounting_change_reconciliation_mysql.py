@@ -627,7 +627,7 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
 
 
 @pytest.mark.parametrize('connection', (15,), indirect=True)
-@pytest.mark.parametrize('scenario', ('refund-first', 'staff-first', 'shorten-again'))
+@pytest.mark.parametrize('scenario', ('refund-first', 'staff-first', 'shorten-again', 'cancel'))
 def test_early_end_creates_refund_only_for_formally_received_surplus_confirmed_split(
     connection, monkeypatch, scenario,
 ):
@@ -722,6 +722,40 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_confirmed_s
                                 replacement_assignment_dates=((assignment_id, days),), allow_started_service_change=True),
         )
 
+    if scenario == 'cancel':
+        from domains.orders.cancellation import ConfirmedServiceDay
+        from infrastructure.mysql.order_cancellation_repository import MySqlOrderCancellationRepository
+        from subsystems.orders.cancellation_workflow import OrderCancellationApplyRequest, OrderCancellationWorkflow
+
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT staff_id FROM staff_obligations WHERE obligation_identity=%s', (old_salary.identity,))
+            row = cursor.fetchone()
+            assert row is not None
+        served = tuple(ConfirmedServiceDay(date(2026, 10, 1) + timedelta(days=index), int(row['staff_id']))
+                       for index in range(13))
+        cancellation = OrderCancellationWorkflow(
+            MySqlOrderCancellationRepository(connection), lambda: MySqlUnitOfWork(connection),
+            FixedBusinessClock(datetime(2026, 10, 14, 9, tzinfo=TAIPEI_TIME_ZONE)),
+        )
+        preview = cancellation.preview(_CASE_NO, served)
+        assert preview.client_finance_impact is not None
+        expected = preview.client_finance_impact.cancellation_settlement
+        assert expected is not None
+        assert (expected.service_due_ntd, expected.refund_due_ntd, expected.additional_charge_due_ntd) == (3600, 2400, 0)
+        def version(number):
+            return None if number is None else ExpectedVersion(number)
+        command = OrderCancellationApplyRequest(
+            _CASE_NO, served, ExpectedVersion(preview.order_version), version(preview.scheduling_version),
+            version(preview.client_finance_version), version(preview.payroll_version), preview.fingerprint,
+            IdempotencyKey('split-golden-cancellation'), actor, '取消並保留已服務十三天', CorrelationId('split-golden-cancellation'),
+        )
+        result = cancellation.apply(command)
+        assert cancellation.apply(command) == result
+        refunds = [item for item in workspace.query(_CASE_NO).client_items if item.obligation_type == 'refund']
+        assert [(item.expected_ntd, item.actual_ntd, item.remaining_ntd) for item in refunds] == [(2400, 0, 2400)]
+        assert cash_snapshot(connection) == before_cash
+        return
+
     preview = shorten(13)
     assert preview.payroll_impact is not None
     assert preview.client_finance_impact.split_shortening_refund_ntd == 2400
@@ -734,6 +768,11 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_confirmed_s
     [staff] = [item for item in corrected.staff_items if item.direction == 'payable' and item.summary_included]
     assert (staff.expected_ntd, staff.actual_ntd, staff.remaining_ntd) == (15600, 0, 15600)
     assert {part.funding_kind: part.amount_ntd for part in staff.funding_portions} == {'client': 3600, 'subsidy': 12000}
+    from infrastructure.mysql.accounts_payable_export_sources import MySqlStaffPayableExportSource
+    export = MySqlStaffPayableExportSource(connection)
+    for part in staff.funding_portions:
+        assert part.due_date is not None
+        assert [row.amount.amount for row in export.load(part.due_date) if row.case_no == _CASE_NO] == [part.amount_ntd]
     assert cash_snapshot(connection) == before_cash
 
     if scenario == 'shorten-again':
@@ -823,6 +862,33 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_confirmed_s
     assert coverage.payload.lineage is not None
     assert coverage.payload.lineage.general_refund_ntd == 2400
     assert coverage.payload.targets[0].amount_ntd == 9600
+    if scenario == 'refund-first':
+        refund_entry_id = coverage.payload.lineage.general_refund_ledger_id
+        assert refund_entry_id is not None
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,credit,direction,"
+                "currency,bank_references,warnings,raw_payload,classification_type) "
+                "VALUES(%s,'legacy','2026-12-16',2400,'incoming','TWD','{}','[]','{}','client_refund_return')",
+                (uuid4().hex + uuid4().hex,),
+            )
+            returned = str(cursor.lastrowid)
+        connection.commit()
+        selection = ClientRefundReversalSelection(
+            _CASE_NO, ClientFinanceCorrectionType.REFUND_RETURN,
+            bank_fact_identities=(returned,), reversal_target_identities=(str(refund_entry_id),),
+        )
+        plan = refund_app.preview(selection, CorrelationId('split-golden-refund-return'))
+        command = ClientRefundReversalApplyRequest(
+            selection, ExpectedVersion(plan.account_version), plan.fingerprint, IdempotencyKey('split-golden-refund-return'),
+            actor, '確認原一般退款退匯', CorrelationId('split-golden-refund-return'),
+        )
+        refund_returned = refund_app.apply(command)
+        assert refund_app.apply(command) == refund_returned
+        reopened = workspace.query(_CASE_NO)
+        assert next(item for item in reopened.client_items if item.identity == refund.identity).remaining_ntd == 2400
+        assert next(item for item in reopened.client_items if item.identity == first).remaining_ntd == 9600
+        assert next(item for item in reopened.staff_items if item.identity == staff.identity).remaining_ntd == 0
 
 
 @pytest.mark.parametrize('connection', (10,), indirect=True)
