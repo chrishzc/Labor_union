@@ -4,6 +4,7 @@ import { useEffect, useId, useRef, useState, type FC } from 'react';
 import { z } from 'zod';
 import {
   candidateContactPoolClient,
+  createCandidateAddCommand,
   createCandidateInformationSendCommand,
   createCandidateWillingnessCommand,
   type CandidateContactPool,
@@ -16,7 +17,8 @@ import { ApiHttpError } from '../api/shared/typed_errors';
 import { sessionClient } from '../api/auth/session_client';
 import { defaultMatchingFilterPolicy, matchingCandidateWorkflowClient, type MatchingAvailability } from '../api/scheduling/matching_candidate_workflow_client';
 import { subscribeStaffAvailabilityChanges } from '../api/staff_availability/staff_availability_changes';
-import { orderMutationFlowStore } from '../adapters/orders/order_mutation_flow_store';
+import { readCandidatePoolAdd } from '../adapters/orders/candidate_pool_add_readback';
+import { orderMutationFlowStore, type CandidatePoolAddFlowState } from '../adapters/orders/order_mutation_flow_store';
 import { CandidateInformationPages, CandidateWeeklyServiceTable, CANDIDATE_INFORMATION_LABELS } from './OrderCandidateInformationPanel';
 import { CandidatePlannedServiceDates } from './CandidatePlannedServiceDates';
 import { compareStaffUnionNumbers, staffDisplayLabel } from '../adapters/staff/staff_directory_adapter';
@@ -141,7 +143,9 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
   const pendingStatus = (status: string) => ['applying', 'observing', 'outcome_unknown', 'observation_failed'].includes(status);
   const mutationPending = candidateInformationFlows.some((flow) => pendingStatus(flow.status))
     || orderMutationFlowStore.getCandidateWillingnessForCase(caseNo).some((flow) => pendingStatus(flow.status));
-  const protectedOperation = mutationPending;
+  const poolAdd = orderMutationFlowStore.getCandidatePoolAdd(caseNo);
+  const refreshFlow = poolAdd?.periodRefreshCandidateId === undefined ? undefined : poolAdd;
+  const protectedOperation = mutationPending || (workbench && poolAdd !== undefined && pendingStatus(poolAdd.status));
   const hasDraft = Object.values(reasonDrafts).some((value) => value.trim().length > 0);
   const datesDirty = dateEdit?.dirty ?? false;
   const datesBusy = dateEdit?.busy ?? false;
@@ -295,6 +299,87 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
   const loadStatus = () => {
     setInformationRevision(value => value + 1);
     startStatusQuery(caseNo);
+  };
+
+  const observePeriodRefresh = async (flow: CandidatePoolAddFlowState) => {
+    if (!flow.receipt) return;
+    const { command, receipt, periodRefreshCandidateId } = flow;
+    orderMutationFlowStore.setCandidatePoolAdd(command.caseNo, { ...flow, status: 'observing', error: null });
+    const generation = ++poolPresentationGeneration.current;
+    try {
+      const { pool, readbackStaff } = await readCandidatePoolAdd(command, receipt, periodRefreshCandidateId);
+      orderMutationFlowStore.setCandidatePoolAdd(command.caseNo, {
+        ...flow, status: 'observed', readbackStaff, error: null,
+      });
+      if (!mounted.current || activeCaseNo.current !== command.caseNo) return;
+      if (generation === poolPresentationGeneration.current) {
+        setState({ status: 'ready', data: pool });
+      }
+      setResponseTarget(null);
+      setReasonDrafts(drafts => {
+        const next = { ...drafts };
+        if (periodRefreshCandidateId !== undefined) delete next[periodRefreshCandidateId];
+        return next;
+      });
+      onObserved?.();
+    } catch (error) {
+      orderMutationFlowStore.setCandidatePoolAdd(command.caseNo, {
+        ...flow, status: 'observation_failed', error: errorMessage(error),
+      });
+    }
+  };
+
+  const applyPeriodRefresh = async (flow: CandidatePoolAddFlowState) => {
+    const { command } = flow;
+    const retrying = flow.status === 'outcome_unknown';
+    orderMutationFlowStore.setCandidatePoolAdd(command.caseNo, { ...flow, status: 'applying', error: null });
+    let receipt;
+    try {
+      receipt = await candidateContactPoolClient.addCandidates(command);
+    } catch (error) {
+      const rejected = error instanceof ApiHttpError && error.status >= 400 && error.status < 500
+        && error.status !== 408 && error.status !== 429;
+      if (rejected && !retrying) {
+        orderMutationFlowStore.clearCandidatePoolAdd(command.caseNo);
+        if (mounted.current && activeCaseNo.current === command.caseNo) {
+          setMutationError(errorMessage(error));
+        }
+      } else {
+        orderMutationFlowStore.setCandidatePoolAdd(command.caseNo, {
+          ...flow, status: 'outcome_unknown', error: '詢問期間更新結果尚未確認，請用原操作重新確認。',
+        });
+      }
+      return;
+    }
+    await observePeriodRefresh({ ...flow, receipt });
+  };
+
+  const refreshInquiryPeriod = (candidate: CandidateContact) => {
+    const existing = orderMutationFlowStore.getCandidatePoolAdd(caseNo);
+    if (protectedOperation || (existing && pendingStatus(existing.status)) || !currentAvailability
+      || candidate.status !== 'active'
+      || (candidate.service_start_date === currentAvailability.planned_start_date
+        && candidate.service_end_date === currentAvailability.planned_end_date)) return;
+    setMutationError(null);
+    try {
+      const command = createCandidateAddCommand(caseNo, [{
+        staff_id: candidate.staff_id,
+        start_date: currentAvailability.planned_start_date,
+        end_date: currentAvailability.planned_end_date,
+      }]);
+      void applyPeriodRefresh({
+        status: 'applying', command, periodRefreshCandidateId: candidate.id, receipt: null, readbackStaff: [], error: null,
+      });
+    } catch (error) {
+      setMutationError(errorMessage(error));
+    }
+  };
+
+  const recoverPeriodRefresh = () => {
+    const current = orderMutationFlowStore.getCandidatePoolAdd(caseNo);
+    if (current?.periodRefreshCandidateId === undefined) return;
+    if (current.status === 'outcome_unknown') void applyPeriodRefresh(current);
+    if (current.status === 'observation_failed') void observePeriodRefresh(current);
   };
 
   const observeInformation = async (command: CandidateInformationSendCommand) => {
@@ -735,6 +820,12 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
         </div>
       )}
 
+      {workbench && refreshFlow?.error && <p role="alert">{refreshFlow.error}</p>}
+      {workbench && mutationError && responseTarget === null && <p role="alert">{mutationError}</p>}
+      {workbench && refreshFlow?.status === 'outcome_unknown' &&
+        <button type="button" onClick={recoverPeriodRefresh}>以原操作重新確認期間更新</button>}
+      {workbench && refreshFlow?.status === 'observation_failed' &&
+        <button type="button" onClick={recoverPeriodRefresh}>只重新讀取詢問期間</button>}
       {presentation === 'workbench' && datesReady === false &&
         <p>請先保存每週服務說明的日期。</p>}
       {presentation === 'workbench' && state.status === 'loading' && <p role="status">正在讀取人選…</p>}
@@ -761,19 +852,25 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
               );
               if (presentation === 'workbench') return <article className="order-candidate-card compact" key={candidate.id} id={`candidate-inquiry-${caseNo}-${candidate.id}`} tabIndex={-1}>
                 <div className="candidate-card-identity"><h4>{staffDisplayLabel(candidate.staff_union_no, candidate.staff_name)}</h4><p>
-                  {plannedPeriod ? `預計服務期間：${plannedPeriod.planned_start_date} ～ ${plannedPeriod.planned_end_date}`
+                  {inquiryPeriodChanged && plannedPeriod ? `原詢問期間：${candidate.service_start_date} ～ ${candidate.service_end_date}`
+                    : plannedPeriod ? `預計服務期間：${plannedPeriod.planned_start_date} ～ ${plannedPeriod.planned_end_date}`
                     : `詢問期間：${candidate.service_start_date} ～ ${candidate.service_end_date}`}
                 </p>
+                  {inquiryPeriodChanged && plannedPeriod &&
+                    <p>案件最新期間：{plannedPeriod.planned_start_date} ～ {plannedPeriod.planned_end_date}</p>}
                   <div className="candidate-card-actions">
+                  {inquiryPeriodChanged && <button type="button" disabled={protectedOperation}
+                    onClick={() => refreshInquiryPeriod(candidate)}>更新詢問期間</button>}
+
                   <button type="button" aria-label={`手動記錄接案意願（${candidate.staff_name}）`} aria-expanded={responseTarget?.id === candidate.id}
-                    aria-controls={`candidate-willingness-${caseNo}-${candidate.id}`} disabled={candidate.status !== 'active' || protectedOperation} onClick={() => {
+                    aria-controls={`candidate-willingness-${caseNo}-${candidate.id}`} disabled={candidate.status !== 'active' || protectedOperation || inquiryPeriodChanged} onClick={() => {
                     if (responseTarget?.id === candidate.id) { setResponseTarget(null); return; }
                     setResponseTarget({ id: candidate.id, name: staffDisplayLabel(candidate.staff_union_no, candidate.staff_name) });
                     setResponseChoice(candidate.willingness === 'pending' ? '' : candidate.willingness);
-                    setReasonDrafts(drafts => ({ ...drafts, [candidate.id]: drafts[candidate.id] ?? candidate.reason ?? '' }));
+                    setReasonDrafts(drafts => ({ ...drafts, [candidate.id]: drafts[candidate.id] ?? (candidate.willingness === 'pending' ? '' : candidate.reason ?? '') }));
                     setMutationError(null);
                   }}>手動記錄接案意願</button>
-                  <span className={`order-candidate-willingness ${candidate.willingness}`}>{inquiryPeriodChanged && candidate.willingness !== 'pending' && '原期間・'}{candidate.status === 'withdrawn' ? '已退出' : candidate.status === 'selected' ? '已選定' : candidate.willingness === 'pending' && !candidate.information.package && !candidate.information['1'] && !candidate.information['2'] ? '尚未詢問' : ({ pending: '待回覆', willing: '願意承接', unwilling: '無意願' })[candidate.willingness]}</span>
+                  <span className={`order-candidate-willingness ${candidate.willingness}`}>{inquiryPeriodChanged && candidate.willingness !== 'pending' && '原期間・'}{candidate.status === 'withdrawn' ? '已退出' : candidate.status === 'selected' ? '已選定' : candidate.willingness === 'pending' && candidate.latest_willingness_event_id == null && !candidate.information.package && !candidate.information['1'] && !candidate.information['2'] ? '尚未詢問' : ({ pending: '待回覆', willing: '願意承接', unwilling: '無意願' })[candidate.willingness]}</span>
                   </div>
                 </div>
                 {plannedPeriod && <CandidateAvailabilityNotice availability={plannedPeriod} staffId={candidate.staff_id} showAdvisories={false} />}
@@ -782,24 +879,27 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
                   <div className="candidate-card-footer">
                     {candidate.information.package && <p>{deliveryStatus(candidate.information.package)}</p>}
                     {candidate.status === 'active' && candidate.willingness === 'willing' && (
-                      <button type="button" className="candidate-confirmation-link" disabled={protectedOperation} onClick={() => onOpenCustomerConfirmation?.(candidate.id)}>前往客戶確認準備 →</button>
+                      <button type="button" className="candidate-confirmation-link" disabled={protectedOperation || !plannedPeriod || inquiryPeriodChanged} onClick={() => onOpenCustomerConfirmation?.(candidate.id)}>前往客戶確認準備 →</button>
                     )}
                     {candidate.information.package?.status !== 'failed' && renderSendButton(candidate)}
                   </div>
                 </div>
+                {refreshFlow?.status === 'observed' && refreshFlow.periodRefreshCandidateId === candidate.id
+                  && candidate.willingness === 'pending' && !inquiryPeriodChanged &&
+                  <p role="status">詢問期間已更新，請重新記錄接案意願（線下確認可直接按手動記錄接案意願）。</p>}
                 {renderDeliveryAlert(candidate)}
                 {renderInformationHistory(candidate)}
                 {candidate.reason && <p>詢問備註：{candidate.reason}</p>}
                 {responseTarget?.id === candidate.id && <form noValidate className="candidate-willingness-form" id={`candidate-willingness-${caseNo}-${candidate.id}`}
                   aria-label={`手動記錄接案意願（${candidate.staff_name}）`} onSubmit={event => {
                     event.preventDefault();
-                    if (protectedOperation || !saveValidation.validate([
+                    if (protectedOperation || inquiryPeriodChanged || !saveValidation.validate([
                       { value: responseChoice, label: '初步接案意願', ref: responseChoiceRef },
                     ]) || !responseChoice) return;
                     void submitWillingness(candidate.id, responseChoice, reasonDrafts[candidate.id] ?? '').then(saved => { if (saved) setResponseTarget(null); });
                   }}>
                   <h4>手動記錄接案意願</h4>
-                  <fieldset disabled={protectedOperation}><legend>初步接案意願</legend>
+                  <fieldset disabled={protectedOperation || inquiryPeriodChanged}><legend>初步接案意願</legend>
                     <label><input ref={responseChoiceRef} type="radio" name="candidate-response" value="willing" required checked={responseChoice === 'willing'} onChange={() => setResponseChoice('willing')} />願意承接</label>
                     <label><input type="radio" name="candidate-response" value="unwilling" required checked={responseChoice === 'unwilling'} onChange={() => setResponseChoice('unwilling')} />無意願</label>
                     <label className="candidate-willingness-note">詢問結果備註<textarea ref={responseReasonRef} rows={3} maxLength={500} value={reasonDrafts[candidate.id] ?? ''}

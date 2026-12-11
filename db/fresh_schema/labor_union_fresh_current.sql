@@ -6886,7 +6886,7 @@ CREATE TABLE `scheduling_leave_substitution_receipts` (
   CONSTRAINT `fk_scheduling_leave_receipt_scheduling` FOREIGN KEY (`scheduling_receipt_id`) REFERENCES `scheduling_command_receipts` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT,
   CONSTRAINT `chk_scheduling_leave_receipt_fingerprints` CHECK ((regexp_like(`command_fingerprint`,_utf8mb4'^[0-9a-f]{64}$') and regexp_like(`preview_fingerprint`,_utf8mb4'^[0-9a-f]{64}$'))),
   CONSTRAINT `chk_scheduling_leave_receipt_snapshots` CHECK (((json_type(`outcome_event_ids`) = _utf8mb4'ARRAY') and (json_type(`result_snapshot`) = _utf8mb4'OBJECT') and (char_length(trim(`correlation_id`)) > 0))),
-  CONSTRAINT `chk_scheduling_leave_receipt_versions` CHECK (((`resulting_order_version` = (`expected_order_version` + 1)) and (`resulting_scheduling_version` = (`expected_scheduling_version` + 1)) and (`resulting_client_finance_version` = (`expected_client_finance_version` + 1)) and (`resulting_payroll_version` = (`expected_payroll_version` + 1))))
+  CONSTRAINT `chk_scheduling_leave_receipt_versions` CHECK (((`resulting_order_version` = (`expected_order_version` + 1)) and (`resulting_scheduling_version` = (`expected_scheduling_version` + 1)) and ((`resulting_client_finance_version` = `expected_client_finance_version`) or (`resulting_client_finance_version` = (`expected_client_finance_version` + 1))) and ((`resulting_payroll_version` = `expected_payroll_version`) or (`resulting_payroll_version` = (`expected_payroll_version` + 1)))))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE `scheduling_rebuild_events` (

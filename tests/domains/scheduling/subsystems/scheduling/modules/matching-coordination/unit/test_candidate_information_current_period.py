@@ -26,7 +26,9 @@ class Cursor:
 
     def execute(self, statement, parameters):
         self.statements.append((statement, parameters))
-        if "SELECT p.id AS pool_id" in statement:
+        if "AS blocker FROM orders WHERE orders.case_no=" in statement:
+            self.current = {"blocker": None}
+        elif "SELECT p.id AS pool_id" in statement:
             self.current = self.entry
         elif "SELECT id,pool_id,candidate_id,event_type" in statement:
             self.current = self.existing
@@ -110,3 +112,65 @@ def test_existing_receipt_replays_without_refreshing_or_sending(ports):
     assert receipt["status"] == "idempotent_replay"
     assert ports == []
     assert all(sql.startswith("SELECT") for sql, _ in cursor.statements)
+
+
+def test_offline_willing_candidate_refreshes_period_then_records_willingness(ports, monkeypatch):
+    class OfflineCursor(Cursor):
+        def __init__(self):
+            super().__init__()
+            self.entry.update(id=17, status="active", line_user_id=None)
+            self.events = [
+                {"id": 5, "event_type": "willingness_changed",
+                 "payload": {"willingness": "willing", "reason": "old period"}},
+            ]
+
+        def execute(self, statement, parameters):
+            super().execute(statement, parameters)
+            if statement.startswith("SELECT case_no,status FROM orders"):
+                self.current = {"case_no": "CASE-1", "status": "洽談中"}
+            elif statement.startswith("SELECT id FROM caregiver_candidate_contact_pools"):
+                self.current = {"id": 3}
+            elif statement.startswith("SELECT id,status,service_start_date"):
+                self.current = self.entry
+            elif statement.startswith("UPDATE caregiver_candidate_contact_entries"):
+                start, end, coverage, candidate = parameters
+                assert candidate == self.entry["id"]
+                self.entry.update(service_start_date=date.fromisoformat(str(start)),
+                                  service_end_date=date.fromisoformat(str(end)), coverage_fingerprint=coverage)
+            elif "'willingness_changed'" in statement and statement.startswith("INSERT"):
+                self.lastrowid += 1
+                self.events.append({
+                    "id": self.lastrowid, "event_type": "willingness_changed",
+                    "payload": json.loads(parameters[-1]),
+                })
+            elif "'candidates_added'" in statement and statement.startswith("INSERT"):
+                self.existing = {"pool_id": 3, "candidate_id": None, "event_type": "candidates_added",
+                                 "actor": parameters[-2], "payload": parameters[-1]}
+
+    cursor = OfflineCursor()
+    monkeypatch.setattr(workflow, "lock_active_candidate_staff", lambda *_: None)
+    monkeypatch.setattr(workflow, "_run_in_application_uow", lambda operation: operation(object(), cursor))
+    def coverage(case, staff, start, end):
+        ports.append(("coverage", start, end))
+        assert case == "CASE-1" and staff == 7
+        return {"staff_id": staff, "case_period_start": start, "case_period_end": end}
+    monkeypatch.setattr(workflow, "_require_current_candidate", coverage)
+    update = [{"staff_id": 7, "start_date": "2026-11-20", "end_date": "2026-12-19"}]
+    receipt = workflow.add_candidates("CASE-1", update, "admin", "offline-refresh")
+    assert receipt == {"pool_id": 3, "candidate_ids": [17], "status": "recorded"}
+    assert cursor.entry["line_user_id"] is None
+    assert cursor.entry["service_start_date"] == date(2026, 11, 20)
+    assert cursor.entry["service_end_date"] == date(2026, 12, 19)
+    assert cursor.entry["coverage_fingerprint"] == "current-coverage"
+    assert cursor.events[-1]["payload"]["response_kind"] == "candidate_period_refreshed"
+    assert cursor.events[-1]["payload"]["before_start_date"] == "2026-09-01"
+    assert cursor.events[-1]["payload"]["after_end_date"] == "2026-12-19"
+    assert workflow._candidate_projection(cursor.events)[0] == "pending"
+    assert workflow.add_candidates("CASE-1", update, "admin", "offline-refresh") == receipt
+    assert len(cursor.events) == 2
+    cursor.existing = None
+    response = workflow.record_willingness("CASE-1", 17, "willing", "new period", "admin", "offline-response")
+    assert response == {"status": "recorded", "event_id": cursor.events[-1]["id"]}
+    assert workflow._candidate_projection(cursor.events)[0] == "willing"
+    assert cursor.events[0]["payload"]["reason"] == "old period"
+    assert not any("enqueue" in call for call in ports)

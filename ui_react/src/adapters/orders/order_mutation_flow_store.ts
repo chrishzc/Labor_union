@@ -169,6 +169,7 @@ export interface CancellationFlowState {
 }
 
 export interface CandidatePoolAddFlowState {
+  periodRefreshCandidateId?: number;
   status: 'applying' | 'outcome_unknown' | 'observation_failed' | 'observing' | 'observed';
   command: CandidateAddCommand;
   receipt: AddCandidatesResult | null;

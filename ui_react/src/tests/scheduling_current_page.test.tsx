@@ -14,6 +14,7 @@ import { holidayClient } from '../api/scheduling/holiday_client';
 import { staffMonthlyScheduleClient } from '../api/scheduling/staff_monthly_schedule_client';
 import { schedulingEligibilityCollisionClient } from '../api/scheduling/eligibility_collision_client';
 import { staffAssignmentOptionsClient } from '../api/scheduling/staff_assignment_options_client';
+import { candidateContactPoolClient } from '../api/scheduling/candidate_contact_pool_client';
 import { staffLeaveInboxClient } from '../api/scheduling/staff_leave_inbox_client';
 import { leaveSubstitutionClient } from '../api/scheduling/leave_substitution_client';
 import { sessionClient } from '../api/auth/session_client';
@@ -603,6 +604,27 @@ describe('SchedulingPage query-only presentation', () => {
     const select = await screen.findByRole('combobox', { name: '資格查詢案件編號' });
     await waitFor(() => expect(select).toBeEnabled());
     expect(screen.getByRole('option', { name: /115000003.*排查客戶乙/ })).toBeInTheDocument();
+  });
+
+  it('joins an eligible case from the calendar and opens its matching work in the workbench', async () => {
+    const addCandidates = vi.spyOn(candidateContactPoolClient, 'addCandidates').mockResolvedValue({
+      pool_id: 81, candidate_ids: [82], status: 'recorded',
+    });
+    render(<SchedulingPage />);
+    const select = await screen.findByRole('combobox', { name: '資格查詢案件編號' });
+    await waitFor(() => expect(select).toBeEnabled());
+    fireEvent.change(select, { target: { value: '115000003' } });
+    fireEvent.click(await screen.findByRole('button', { name: '檢查 去敏人員乙 的資格與檔期' }));
+    const add = await screen.findByRole('button', { name: /立即加入該訂單的候選池/ });
+    await waitFor(() => expect(add).toBeEnabled());
+    fireEvent.click(add);
+    const open = await screen.findByRole('button', { name: /前往「待辦看板」開啟媒合工作/ });
+    expect(addCandidates).toHaveBeenCalledOnce();
+    expect(addCandidates).toHaveBeenCalledWith('115000003', [{
+      staff_id: 12, start_date: '2026-08-23', end_date: '2026-08-24',
+    }]);
+    fireEvent.click(open);
+    expect(window.location.hash).toBe('#order-workbench-v2?case=115000003&work=matching');
   });
 
   it('loads all bounded staff pages and sorts union labels before rendering the complete month axis', async () => {

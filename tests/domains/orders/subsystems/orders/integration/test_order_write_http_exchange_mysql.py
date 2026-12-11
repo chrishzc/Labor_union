@@ -26,9 +26,13 @@ from api.dependencies.jobs import get_durable_job_application
 from api.dependencies.official_service_date_correction import get_official_service_date_correction_workflow
 from api.dependencies.order_actual_start import ActualStartApplication, get_actual_start_application
 from api.dependencies.order_terms import OrderTermsApplication, get_order_terms_application
+from api.dependencies import service_date_confirmation as service_date_confirmation_dependencies
 from api.exception_handlers import CorrelationBoundaryMiddleware, install_typed_error_handlers
 from api.routes import holidays
-from api.routes import assignment_plan, matches, official_service_date_correction, order_actual_start, order_terms
+from api.routes import (
+    assignment_plan, matches, official_service_date_correction, order_actual_start, order_terms,
+    service_date_confirmation,
+)
 from api.schemas.errors import (
     GlobalErrorCategory,
     GlobalFieldErrorView,
@@ -132,11 +136,15 @@ def _client(connection, open_connection, monkeypatch) -> TestClient:
     app = FastAPI()
     app.add_middleware(CorrelationBoundaryMiddleware)
     install_typed_error_handlers(app)
-    for route in (order_actual_start, order_terms, assignment_plan, official_service_date_correction, matches, holidays):
+    for route in (
+        order_actual_start, order_terms, assignment_plan, official_service_date_correction,
+        service_date_confirmation, matches, holidays,
+    ):
         app.include_router(route.router)
     app.dependency_overrides[require_system_admin] = lambda: _ACTOR
     app.dependency_overrides[require_admin] = lambda: _ACTOR
     monkeypatch.setattr(holidays, "get_connection", open_connection)
+    monkeypatch.setattr(service_date_confirmation_dependencies, "get_connection", open_connection)
     app.dependency_overrides[require_line_matching_override] = lambda: _ACTOR
     monkeypatch.setattr(matching_plan_workflow, "get_connection", open_connection)
     monkeypatch.setattr(matches, "_matching_facts_port", MySqlSegmentedAvailabilityFactsRepository(open_connection))
@@ -596,22 +604,47 @@ def _official(exchange: _Exchange, connection) -> None:
         "integration.test_official_service_date_correction_disposable_mysql"
     )
     assignment_id, _, _ = fixture._seed(connection)
+    from infrastructure.mysql.client_difference_repository import MySqlClientDifferenceRepository
+    from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
+    from subsystems.client_finance.difference_resolution import ClientDifferenceApplication, ClientDifferenceCommand
+
+    differences = ClientDifferenceApplication(MySqlClientDifferenceRepository(connection), lambda: MySqlUnitOfWork(connection))
+    view = differences.query(_OFFICIAL_CASE)
+    (item,) = view.items
+    frozen = differences.apply(ClientDifferenceCommand(
+        _OFFICIAL_CASE, item.identity, "manual_amount", item.effective_ntd - 1,
+        "Confirm the manually adjusted receivable", view.version, "official-manual-amount", _ACTOR.username,
+    ))
+    assert frozen.items[0].mode == "manual"
     path = f"/api/v1/orders/{_OFFICIAL_CASE}/official-service-dates"
+    exchange.record("official_service_dates_auxiliary", f"/api/v1/orders/{_OFFICIAL_CASE}/service-dates")
     query = exchange.record("official_query", path)
+    exchange.record(
+        "official_panel_holidays", "/api/v1/holidays?from_date=2026-09-01&to_date=2026-09-30",
+    )
     dates = ["2026-09-19", "2026-09-21"]
     body = {"assignments": [{"assignment_id": assignment_id, "service_dates": dates}]}
     before = fixture._snapshot(connection)
     money_before = fixture._monetary_snapshot(connection)
     preview = exchange.record("official_preview", f"{path}/preview", body=body)
     assert fixture._snapshot(connection) == before
-    receipt = exchange.record("official_apply", f"{path}/apply", body={
+    apply_body = {
         **body,
         "expected_order_version": query["order_version"],
         "expected_scheduling_version": query["scheduling_version"],
         "preview_fingerprint": preview["preview_fingerprint"],
         "reason": "Synthetic service date correction",
-    }, apply=True)
+    }
+    receipt = exchange.record("official_apply", f"{path}/apply", body=apply_body, apply=True)
     assert receipt["order_version"] == query["order_version"] + 1
+    assert receipt["accounting_freeze_reminder"] == ACCOUNTING_FREEZE_REMINDER
+    replay = exchange.client.post(f"{path}/apply", json=apply_body, headers={
+        "Idempotency-Key": "orders-exchange-official_apply",
+        "X-Correlation-ID": "orders-exchange-official-replay",
+    })
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["data"] == receipt
+    assert differences.query(_OFFICIAL_CASE) == frozen
     assert [row["service_dates"] for row in receipt["effective_assignments"]] == [dates]
     assert exchange.record("official_readback", path)["actual_end_date"] == dates[-1]
     assert fixture._monetary_snapshot(connection) == money_before
