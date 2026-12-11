@@ -390,6 +390,7 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
   refundAccountNo: string | null;
   refundName: string;
 }) {
+  const staffIdentity = useStaffIdentityLabels();
   const target = row.reconciliation_target;
   const [chosenIds, setChosenIds] = useState<string[]>([]);
   const [selectionBusy, setSelectionBusy] = useState(false);
@@ -541,7 +542,8 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
                 />
                 <span>
                   {candidate.case_no} · {candidate.purpose === 'client_refund' ? '客戶退款' : candidate.purpose === 'staff_salary' ? '月嫂薪資' : candidate.purpose}
-                  {candidate.person_name ? ` · ${candidate.person_name}` : ''}
+                  {candidate.purpose === 'staff_salary' ? ` · ${staffIdentity.label(candidate.person_id, candidate.person_name)}`
+                    : candidate.person_name ? ` · ${candidate.person_name}` : ''}
                 </span>
               </label>
             );
@@ -622,7 +624,9 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
     ) : isStaff && !staffTarget ? (
       <p className="finance-selection-hint">請先選擇核銷款項，再檢查核銷影響。</p>
     ) : staffTarget ? (
-      <StaffPayoutRemediationWorkbench key={selectedIds.join('|')} target={staffTarget} financeImportRowId={row.row_id} sourceBank={row.bank} bankSource={row}
+      <StaffPayoutRemediationWorkbench key={selectedIds.join('|')} target={staffTarget} financeImportRowId={row.row_id} sourceBank={row.bank} bankSource={row.staff_id == null ? row : {
+        ...row, counterparty_name: staffIdentity.label(row.staff_id, row.counterparty_name, row.staff_union_no),
+      }}
         requiresFundingSplit={data.scheme === 'split'} confirmPreview onPosted={onPosted} onBusyChange={reportBusy} />
     ) : (
       <CaseRefundReconciliation

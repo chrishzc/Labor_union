@@ -85,6 +85,7 @@ export function BankTransactionReviewActions({ row, offerPairing, disabled, onBu
   onPaired: () => void;
   onExcluded: () => void;
 }) {
+  const staffIdentity = useStaffIdentityLabels();
   type Candidate = NonNullable<FinanceBankTransaction['pairing_candidates']>[number];
   const [reviewPurpose, setReviewPurpose] = useState(false);
   const [selected, setSelected] = useState<Candidate | null>(null);
@@ -180,7 +181,7 @@ export function BankTransactionReviewActions({ row, offerPairing, disabled, onBu
                 const isSelected = currentSelection === candidate;
                 const amountStatus = candidate.outstanding_amount?.status;
                 const person = candidate.purpose === 'staff_salary'
-                  ? candidate.person_name ?? `月嫂編號 ${candidate.person_id}` : null;
+                  ? staffIdentity.label(candidate.person_id, candidate.person_name) : null;
                 const choice = [candidate.case_no, purposeLabels[candidate.purpose], person].filter(Boolean).join(' ');
                 return <tr
                   key={`${candidate.case_no}:${candidate.purpose}:${candidate.person_id}`}
