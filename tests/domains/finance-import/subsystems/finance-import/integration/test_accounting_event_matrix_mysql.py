@@ -756,6 +756,7 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
     # The same client and caregiver can still have another open case. A
     # committed memo for the closed case must not redirect to that live case.
     from infrastructure.mysql.bank_pairing_candidate_amounts import load_bank_pairing_candidate_amounts
+    from infrastructure.mysql.finance_import_repository import _load_client_and_staff_obligations
     from subsystems.finance_import.query import BankPairingAmountScope
     from subsystems.finance_import.staging import bank_case_candidates, sinopac_purpose_candidates
 
@@ -763,6 +764,8 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
     live_case, _ = new_case(identity='非市民', days=6, pricing_policy_id=policy_id)
     write('UPDATE orders SET staff_id=%s,client_id=%s WHERE case_no=%s', (staff_id, client_id, live_case))
     with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+        old_salary = next(item['identity'] for item in current['staff_items'] if item['remaining_ntd'] > 0)
+        assert _load_client_and_staff_obligations(cursor, (refund, old_salary), False) == ()
         for bank_name in ('sinopac', 'taishin'):
             bank_row = {'direction': 'outgoing', 'format_id': bank_name, 'memo': '跨行轉出'}
             purpose = 'client_refund' if bank_name == 'sinopac' else 'client_subsidy_return'
