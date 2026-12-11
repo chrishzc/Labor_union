@@ -396,7 +396,7 @@ class MySqlHistoricalServiceAccountingRepository:
     ) -> tuple[
         HistoricalServiceAccountingFacts, PayrollTermsSourceFacts, int, dict[int, str],
         tuple[tuple[int, int], ...], tuple[tuple[str, int, int, int], ...],
-        tuple[tuple[int, StaffFundingPortion], ...], tuple[str, ...],
+        tuple[tuple[int, StaffFundingPortion], ...], tuple[str, ...], HistoricalFundingSchedule | None,
     ]:
         suffix = " FOR UPDATE" if for_update else ""
         with _cursor(self._connection) as cursor:
@@ -431,7 +431,8 @@ class MySqlHistoricalServiceAccountingRepository:
                 raise ValueError("historical_attribution_staff_missing")
             cursor.execute("SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s" + suffix, (case_no,))
             account = cursor.fetchone()
-            obligations = tuple(_staff_obligation(row) for row in _select_staff_obligations(cursor, case_no, for_update))
+            obligation_rows = _select_staff_obligations(cursor, case_no, for_update)
+            obligations = tuple(_staff_obligation(row) for row in obligation_rows)
             cursor.execute(
                 "SELECT p.obligation_identity FROM historical_staff_payout_projections p "
                 "JOIN staff_obligations o ON o.obligation_identity=p.obligation_identity "
@@ -507,6 +508,7 @@ class MySqlHistoricalServiceAccountingRepository:
             cursor.execute("SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s" + suffix, (case_no,))
             if cursor.fetchone() is not None:
                 raise ValueError("historical_accounting_already_marked")
+            replacement_split = None
             if not obligations:
                 cursor.execute(
                     "SELECT EXISTS(SELECT 1 FROM historical_staff_payout_projections WHERE case_no=%s) "
@@ -529,26 +531,40 @@ class MySqlHistoricalServiceAccountingRepository:
                     sum(item.contractual_amount.amount for item in obligations) or 1,
                 )
                 separate_unconfirmed_funding = False
-                if (initial_completed_on is not None and bool(obligations) and not pending
-                        and not funded and not historical_payouts and not manual_amounts and funding.pending_reason == "historical_payroll_funding_pending"
-                        and funding.due_date is not None and not funding.portions
+                can_separate_unconfirmed = (
+                    initial_completed_on is not None
+                    and funding.pending_reason == "historical_payroll_funding_pending"
+                    and not funding.portions
+                )
+                can_rebuild_confirmed_split = (
+                    facts.lifecycle_status is OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED
+                    and len(staff_ids) > 1 and funding.pending_reason is None
+                    and bool(funding.portions)
+                    and all(row["status"] == "open" for row in obligation_rows)
+                    and all(item.obligation_kind.value == "service_pay" for item in obligations)
+                )
+                if ((can_separate_unconfirmed or can_rebuild_confirmed_split)
+                        and not pending and not funded and not historical_payouts and not manual_amounts
+                        and funding.due_date is not None
                         and all(not item.payout_history_exists and not item.historically_settled
                                 and item.paid_net_amount.is_zero for item in obligations)):
                     from infrastructure.mysql.accounting_freeze import (
                         is_case_accounting_intervened, is_subsidy_plan_accounting_frozen,
                     )
-                    separate_unconfirmed_funding = (
-                        not is_case_accounting_intervened(cursor, case_no, lock=for_update)
-                        and not is_subsidy_plan_accounting_frozen(cursor, case_no, lock=for_update)
-                    )
-                if (funding.pending_reason is not None and not separate_unconfirmed_funding) or funding.portions:
+                    if (not is_case_accounting_intervened(cursor, case_no, lock=for_update)
+                            and not is_subsidy_plan_accounting_frozen(cursor, case_no, lock=for_update)):
+                        separate_unconfirmed_funding = can_separate_unconfirmed
+                        if can_rebuild_confirmed_split:
+                            replacement_split = funding
+                if ((funding.pending_reason is not None and not separate_unconfirmed_funding)
+                        or (funding.portions and replacement_split is None)):
                     pending = tuple(dict.fromkeys((*pending, "historical_attribution_funding_review_required")))
                 elif source.staff_payment_due_date is None:
                     source = replace(source, staff_payment_due_date=funding.due_date)
             cursor.execute("SELECT total_actual_service_days FROM historical_service_day_projections WHERE case_no=%s" + suffix, (case_no,))
             projection = cursor.fetchone()
         return (facts, source, int(projection["total_actual_service_days"]) if projection else facts.contracted_service_days,
-                people, payable_versions, manual_amounts, tuple(previous_funding), pending)
+                people, payable_versions, manual_amounts, tuple(previous_funding), pending, replacement_split)
 
     def price_initial_historical_attribution(
         self, comparison: HistoricalServiceAccountingCandidate, completed_on: date, *, for_update: bool,

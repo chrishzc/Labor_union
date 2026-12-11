@@ -446,7 +446,7 @@ def test_historical_formal_schedule_uses_only_selected_dates_and_rejects_duplica
         ):
             assert case_no == facts.case_no
             assert staff_ids == (3, 4)
-            return facts, None, 5, {}, (), (), (), ("historical_attribution_actual_payout_evidence_missing",)
+            return facts, None, 5, {}, (), (), (), ("historical_attribution_actual_payout_evidence_missing",), None
 
         def validate_formal_schedule(self, schedule, schedule_facts, *, for_update):
             assert schedule_facts == facts.formal_schedule

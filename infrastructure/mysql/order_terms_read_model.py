@@ -1678,7 +1678,7 @@ _CLIENT_OBLIGATIONS_SQL = (
 
 _STAFF_OBLIGATIONS_SQL = (
     "SELECT o.obligation_identity,o.assignment_id,o.staff_id,"
-    "o.obligation_kind,o.direction,o.amount_due_ntd,o.due_date,o.source_obligation_identity,"
+    "o.obligation_kind,o.direction,o.amount_due_ntd,o.due_date,o.source_obligation_identity,o.status,"
     "(o.payout_history_exists OR EXISTS(SELECT 1 FROM staff_payout_obligation_links history "
     "WHERE history.obligation_identity=o.obligation_identity)) AS payout_history_exists,"
     "e.after_amount_ntd AS contracted_amount_ntd,"
