@@ -111,7 +111,7 @@ def test_real_leave_apply_stales_old_completion_then_recomputed_completion_succe
     _assert_auto_delta(after_leave, after_completion, status="訂單完成", actual_end="2026-08-05")
 
 
-def test_frozen_leave_updates_schedule_and_replays_without_accounting_writes():
+def test_frozen_leave_updates_schedule_and_replays_without_accounting_writes(monkeypatch):
     from infrastructure.mysql.mysql_adapter import get_connection
 
     bootstrap(_arguments())
@@ -178,6 +178,53 @@ def test_frozen_leave_updates_schedule_and_replays_without_accounting_writes():
     assert _leave_apply(intent, preview, key=key) == receipt
     assert _snapshot() == after
     assert _frozen_accounting_rows() == accounting_before
+
+    _apply_agreed_service_start_defer(monkeypatch, receipt)
+    assert _snapshot()["order"] == ("服務中", receipt.order_version + 1, "2026-08-07")
+    assert _frozen_accounting_rows() == accounting_before
+
+
+def _apply_agreed_service_start_defer(monkeypatch, receipt):
+    from unittest.mock import Mock
+    from api.dependencies import leave_substitution as leave_dependencies
+    from api.dependencies.service_start import build_service_start_application
+    from domains.scheduling.leave_result import LeaveDateChange, LeaveResultSubmission
+    from infrastructure.mysql import leave_result_repository, service_start_arrangement
+    from infrastructure.mysql.mysql_adapter import get_connection
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+    from shared_kernel.clock import FixedBusinessClock, TAIPEI_TIME_ZONE
+    from subsystems.scheduling import leave_substitution_workflow
+
+    clock = FixedBusinessClock(datetime(2026, 8, 4, 9, tzinfo=TAIPEI_TIME_ZONE))
+    for module in (
+        leave_dependencies, leave_result_repository, leave_substitution_workflow, service_start_arrangement,
+    ):
+        monkeypatch.setattr(module, "SystemBusinessClock", lambda: clock)
+    charge_reconciliation = Mock(wraps=service_start_arrangement.synchronize_client_charges)
+    monkeypatch.setattr(service_start_arrangement, "synchronize_client_charges", charge_reconciliation)
+
+    with get_connection() as connection:
+        application = build_service_start_application(connection)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT staff_id FROM staff_schedule WHERE case_no=%s AND effective_marker=1 AND is_work_day=1",
+                (_CASE_NO,),
+            )
+            staff_id = int(cursor.fetchone()["staff_id"])
+        (subject,) = application.leave_cases(staff_id)
+        submission = LeaveResultSubmission(
+            _CASE_NO, staff_id, subject.assignment_id, "defer",
+            (LeaveDateChange(date(2026, 8, 6), date(2026, 8, 7)),),
+            receipt.order_version, receipt.scheduling_version, "g05-agreed-defer",
+        )
+        # This is the real application entry after the group handler has
+        # verified that both parties consent to postponement.
+        with MySqlUnitOfWork(connection) as unit:
+            result = application.submit_leave_in_current_unit_of_work(submission, enqueue_group_schedule=False)
+            assert result.status == "applied"
+            assert result.result["assignments"][0]["service_dates"] == ["2026-08-07"]
+            unit.commit()
+    charge_reconciliation.assert_not_called()
 
 
 def _verify_leave_receipt_upgrade_preserves_rows():
