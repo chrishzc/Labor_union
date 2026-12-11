@@ -122,7 +122,7 @@ def export_staff_performance(report: StaffPerformanceReport, sort_by: str = "ser
                 if isinstance(cell.value, str):
                     cell.data_type = "s"
                 elif isinstance(cell.value, (int, float)):
-                    header = sheet.cell(6, column_index).value or ""
+                    header = str(sheet.cell(6, column_index).value or "")
                     cell.number_format = "#,##0.0#" if "工時" in header else "#,##0"
     output = BytesIO()
     workbook.save(output)
