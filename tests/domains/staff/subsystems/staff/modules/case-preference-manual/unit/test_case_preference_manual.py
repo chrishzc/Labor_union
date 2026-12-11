@@ -234,3 +234,19 @@ def test_optional_notes_preserve_actor_and_exact_replay(note):
     assert first.relations == workflow.query(531).relations
     assert workflow.apply(531, proposed, request).replayed
     assert repo.writes == 1
+
+
+def test_legacy_holiday_can_stay_but_cannot_be_added_as_new_choice():
+    from domains.staff.case_preference_manual import (
+        RELATION_KEYS,
+        CasePreferenceManualError,
+        RelationValue,
+        validate_proposed_relations,
+    )
+
+    empty = {key: () for key in RELATION_KEYS}
+    old = {**empty, "holiday_availability": (RelationValue("端午節"), RelationValue("年節農曆過年初一"))}
+    validate_proposed_relations(old, {**old, "service_regions": (RelationValue("北區"),)})
+    validate_proposed_relations(old, {**old, "holiday_availability": (RelationValue("端午"),)})
+    with pytest.raises(CasePreferenceManualError, match="staff_case_preference_option_invalid"):
+        validate_proposed_relations(empty, old)

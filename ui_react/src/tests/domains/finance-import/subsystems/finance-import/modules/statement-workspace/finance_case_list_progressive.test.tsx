@@ -97,7 +97,7 @@ describe('Finance case list server-page generation and notice authority', () => 
     await screen.findByRole('button', { name: 'CASE-001' });
     expect(within(row('CASE-001')).queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
     expect(within(row('CASE-021')).queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
-    expect(within(row('CASE-021')).getByText('可以銷帳')).toBeVisible();
+    expect(within(row('CASE-021')).getByText(/^(訂金|第一期|第二期) · /)).toBeVisible();
     expect(select).not.toHaveBeenCalled();
   });
 });

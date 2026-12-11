@@ -76,6 +76,7 @@ export const OrderMultiCaregiverPlanPanel: FC<Props> = ({ caseNo, filters, onObs
   const [error, setError] = useState<string | null>(null);
   const sequence = useRef(0);
   const choicesController = useRef<AbortController | null>(null);
+  const readyChoicesKey = useRef<string | null>(null);
   const filterKey = JSON.stringify(filters);
   const formalPlanCreation = useSyncExternalStore(
     subscribeFormalPlanCreation,
@@ -90,6 +91,10 @@ export const OrderMultiCaregiverPlanPanel: FC<Props> = ({ caseNo, filters, onObs
 
   useEffect(() => {
     if (saving || creationProtected) return;
+    // Resuming after a write is not itself a change to the candidate search.
+    const requestKey = JSON.stringify([caseNo, filterKey, choicesRetry, availabilityRevision]);
+    if (readyChoicesKey.current === requestKey) return;
+    readyChoicesKey.current = null;
     const controller = new AbortController();
     choicesController.current = controller;
     setStaffChoices({ status: 'loading' });
@@ -101,6 +106,7 @@ export const OrderMultiCaregiverPlanPanel: FC<Props> = ({ caseNo, filters, onObs
           .filter((candidate) => candidate.segment_index === 0)
           .map((candidate) => ({ id: candidate.staff_id, name: staffDisplayLabel(candidate.staff_union_no, candidate.staff_name), unionNo: candidate.staff_union_no }))
           .sort(compareStaffUnionNumbers);
+        readyChoicesKey.current = requestKey;
         setStaffChoices({ status: 'ready', caseNo, filterKey, periodStart: data.planned_start_date, periodEnd: data.planned_end_date, staff });
       })
       .catch((caught) => {

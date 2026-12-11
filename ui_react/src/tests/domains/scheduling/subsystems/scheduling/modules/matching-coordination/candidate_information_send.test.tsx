@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { OrderCandidateContactStatusPanel } from '../../../../../../../components/OrderCandidateContactStatusPanel';
 import { OrderInformationSheets } from '../../../../../../../components/OrderInformationSheets';
 import { candidateContactPoolClient as client } from '../../../../../../../api/scheduling/candidate_contact_pool_client';
@@ -11,10 +11,11 @@ import { sessionClient } from '../../../../../../../api/auth/session_client';
 import { orderMutationFlowStore } from '../../../../../../../adapters/orders/order_mutation_flow_store';
 
 const { createInformationCommand, createWillingnessCommand } = vi.hoisted(() => ({ createInformationCommand: vi.fn(), createWillingnessCommand: vi.fn() }));
-vi.mock('../../../../../../../api/scheduling/candidate_contact_pool_client', () => ({
+vi.mock('../../../../../../../api/scheduling/candidate_contact_pool_client', async importOriginal => ({
+  ...await importOriginal<typeof import('../../../../../../../api/scheduling/candidate_contact_pool_client')>(),
   createCandidateInformationSendCommand: createInformationCommand,
   createCandidateWillingnessCommand: createWillingnessCommand,
-  candidateContactPoolClient: { query: vi.fn(), previewInformation: vi.fn(), previewInformationPackage: vi.fn(), previewWeeklyService: vi.fn(), previewCaseInformation: vi.fn(), previewCaseWeeklyService: vi.fn(), sendInformation: vi.fn(), recordWillingness: vi.fn() },
+  candidateContactPoolClient: { addCandidates: vi.fn(), query: vi.fn(), previewInformation: vi.fn(), previewInformationPackage: vi.fn(), previewWeeklyService: vi.fn(), previewCaseInformation: vi.fn(), previewCaseWeeklyService: vi.fn(), sendInformation: vi.fn(), recordWillingness: vi.fn() },
 }));
 vi.mock('../../../../../../../api/scheduling/matching_candidate_workflow_client', async importOriginal => {
   const original = await importOriginal<typeof import('../../../../../../../api/scheduling/matching_candidate_workflow_client')>();
@@ -50,6 +51,7 @@ const inquiryAvailability: MatchingAvailability = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(client.addCandidates).mockReset();
   vi.mocked(matchingCandidateWorkflowClient.searchInquiryCandidates).mockReset().mockResolvedValue(inquiryAvailability);
   orderMutationFlowStore.clearAll();
   let sent = false;
@@ -106,6 +108,8 @@ beforeEach(() => {
   HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); };
 });
 
+afterEach(() => sessionClient.clearSession());
+
 async function openSharedPreview() {
   const panel = screen.getByRole('region', { name: '預覽案件資訊' });
   const previewButton = within(panel).getByRole('button', { name: '展開案件資訊預覽' });
@@ -147,7 +151,7 @@ it('shows current reservations before LINE inquiry or manual willingness and ref
     { staff_id: 2, segment_index: 0, work_date: '2026-10-03', reason_code: 'buffer' },
   ] });
   publishStaffAvailabilityChange(2);
-  expect(await card.findByText('預計服務期間：2026-10-02 ～ 2026-10-03')).toBeVisible();
+  expect(await card.findByText('案件最新期間：2026-10-02 ～ 2026-10-03')).toBeVisible();
   expect(card.getByText('七天緩衝期重疊，僅提醒：2026-10-03')).toBeInTheDocument();
   expect(card.queryByText('有日期警示', { exact: true })).not.toBeInTheDocument();
   expect(card.queryByText('七天緩衝期重疊，僅提醒', { exact: true })).not.toBeInTheDocument();
@@ -155,6 +159,78 @@ it('shows current reservations before LINE inquiry or manual willingness and ref
   expect(card.getByText(/案件 CASE-2，.*重疊日 2026-10-02，排班期間 2026-09-25 ～ 2026-10-10/)).toBeInTheDocument();
   expect(card.getByText(/案件 CASE-3，2026-10-01 20:00 至 2026-10-02 04:00，重疊日 2026-10-02/)).toBeInTheDocument();
   expect(card.queryByText('其他案件等待訂金保留，僅提醒。')).not.toBeInTheDocument();
+});
+
+it('無 LINE 綁定的舊期間同意須先更新，回讀待回覆後才可線下重記', async () => {
+  sessionClient.setSession('synthetic-token', { id: 1, username: 'operator-1', display_name: 'Fixture', role: 'system_admin' });
+  const original = await client.query('CASE-1');
+  const prior = { ...original.candidates[0], line_recipient_ready: false, willingness: 'willing' as const,
+    latest_willingness_event_id: 20, service_start_date: '2026-09-30' };
+  const latest = { ...prior, service_start_date: '2026-10-01', willingness: 'pending' as const,
+    latest_willingness_event_id: 21 };
+  vi.mocked(client.query).mockResolvedValue({ ...original, candidates: [prior] });
+  vi.mocked(client.addCandidates).mockImplementation(async () => {
+    vi.mocked(client.query).mockResolvedValue({ ...original, candidates: [latest] });
+    return { status: 'recorded', candidate_ids: [3], pool_id: 1 };
+  });
+  vi.mocked(client.recordWillingness).mockImplementation(async () => {
+    vi.mocked(client.query).mockResolvedValue({ ...original, candidates: [{
+      ...latest, willingness: 'willing', reason: '', latest_willingness_event_id: 22,
+    }] });
+    return { status: 'recorded', event_id: 22 };
+  });
+  const openConfirmation = vi.fn();
+  render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" onOpenCustomerConfirmation={openConfirmation} />);
+  const card = within(await screen.findByRole('article'));
+  expect(await card.findByText('原詢問期間：2026-09-30 ～ 2026-10-02')).toBeVisible();
+  expect(card.getByText('案件最新期間：2026-10-01 ～ 2026-10-02')).toBeVisible();
+  expect(card.getByRole('button', { name: '寄送通知（測試月嫂）' })).toBeDisabled();
+  expect(card.getByRole('button', { name: /前往客戶確認準備/ })).toBeDisabled();
+  fireEvent.click(card.getByRole('button', { name: /前往客戶確認準備/ }));
+  expect(openConfirmation).not.toHaveBeenCalled();
+  fireEvent.click(card.getByRole('button', { name: '更新詢問期間' }));
+  expect(await card.findByText(/詢問期間已更新，請重新記錄接案意願/)).toBeVisible();
+  expect(client.addCandidates).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    caseNo: 'CASE-1', actor: 'operator-1', eventKey: expect.any(String),
+    candidates: [{ staff_id: 2, start_date: '2026-10-01', end_date: '2026-10-02' }],
+  }));
+  expect(card.getByText('待回覆')).toBeVisible();
+  expect(card.queryByRole('button', { name: /前往客戶確認準備/ })).not.toBeInTheDocument();
+  fireEvent.click(card.getByRole('button', { name: '手動記錄接案意願（測試月嫂）' }));
+  const current = card.getByRole('radio', { name: '願意承接' });
+  expect(current).not.toBeChecked();
+  fireEvent.click(current);
+  fireEvent.submit(card.getByRole('form', { name: /手動記錄接案意願/ }));
+  await waitFor(() => expect(client.recordWillingness).toHaveBeenCalledOnce());
+  await waitFor(() => expect(card.getByRole('button', { name: /前往客戶確認準備/ })).toBeEnabled());
+  expect(client.sendInformation).not.toHaveBeenCalled();
+});
+
+it('未知更新保留同一操作鍵，收到回條後的回讀失敗只重讀', async () => {
+  sessionClient.setSession('synthetic-token', { id: 1, username: 'operator-1', display_name: 'Fixture', role: 'system_admin' });
+  const original = await client.query('CASE-1');
+  const prior = { ...original.candidates[0], line_recipient_ready: false, willingness: 'willing' as const,
+    service_end_date: '2026-10-01' };
+  const latest = { ...prior, service_end_date: '2026-10-02', willingness: 'pending' as const,
+    latest_willingness_event_id: 21 };
+  const saved = { ...original, candidates: [latest] };
+  vi.mocked(client.query).mockResolvedValue({ ...original, candidates: [prior] });
+  vi.mocked(client.addCandidates).mockRejectedValueOnce(new Error('timeout')).mockResolvedValue({
+    status: 'recorded', pool_id: 1, candidate_ids: [3],
+  });
+  render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" />);
+  fireEvent.click(await screen.findByRole('button', { name: '更新詢問期間' }));
+  const replay = await screen.findByRole('button', { name: '以原操作重新確認期間更新' });
+  expect(screen.getByRole('button', { name: '更新詢問期間' })).toBeDisabled();
+  fireEvent.click(replay);
+  const readOnly = await screen.findByRole('button', { name: '只重新讀取詢問期間' });
+  const calls = vi.mocked(client.addCandidates).mock.calls;
+  expect(calls).toHaveLength(2);
+  expect(calls[1][0]).toEqual(calls[0][0]);
+  vi.mocked(client.query).mockResolvedValue(saved);
+  fireEvent.click(readOnly);
+  expect(await screen.findByText(/詢問期間已更新，請重新記錄接案意願/)).toBeVisible();
+  expect(client.addCandidates).toHaveBeenCalledTimes(2);
 });
 
 it('shows review dates in the joined candidate without treating unverified service as a red conflict', async () => {

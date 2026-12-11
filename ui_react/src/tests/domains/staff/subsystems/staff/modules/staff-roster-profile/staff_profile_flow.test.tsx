@@ -10,10 +10,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { staffDirectoryClient } from '../../../../../../../api/staff_directory/staff_directory_client';
 import { staffLifecycleClient } from '../../../../../../../api/staff_lifecycle/staff_lifecycle_client';
 import { staffProfileClient } from '../../../../../../../api/staff_profile/staff_profile_client';
-import { staffResumeClient } from '../../../../../../../api/staff_profile/staff_resume_client';
 import { staffQualificationMasterClient } from '../../../../../../../api/staff/qualification_master_client';
 import { staffCasePreferenceManualClient } from '../../../../../../../api/staff_case_preferences/staff_case_preferences_client';
 import { STAFF_MANUAL_OPTIONS } from '../../integration/fixtures/staff_manual_options';
+import { sessionClient } from '../../../../../../../api/auth/session_client';
+import { staffApplicationsClient } from '../../../../../../../api/staff/staff_applications_client';
 import { StaffPage } from '../../../../../../../pages/StaffPage';
 import { STAFF_PAGE_ONE } from '../../../../../../fixtures/staff/staff_directory_contract_fixtures';
 import { STAFF_LIFECYCLE_VIEW } from '../../../../../../fixtures/staff/staff_lifecycle_contract_fixtures';
@@ -27,8 +28,6 @@ describe('Staff roster profile flow', () => {
     vi.spyOn(staffDirectoryClient, 'resetPagination').mockImplementation(() => undefined);
     vi.spyOn(staffLifecycleClient, 'query').mockResolvedValue(STAFF_LIFECYCLE_VIEW);
     vi.spyOn(staffProfileClient, 'query').mockResolvedValue(STAFF_PROFILE);
-    vi.spyOn(staffResumeClient, 'current').mockResolvedValue(null);
-    vi.spyOn(staffResumeClient, 'settings').mockResolvedValue({photo_max_bytes:10485760,resume_max_bytes:20971520,timeout_seconds:300});
     const relations = {
       service_regions: [{ value: '北區', detail: 'T01 six region final' }],
       service_periods: [], cooking_skills: [], holiday_availability: [], rest_schedule: [], baby_types: [],
@@ -63,6 +62,31 @@ describe('Staff roster profile flow', () => {
           : section
       )),
     });
+  });
+
+  it('opens the exact notification-linked staff application for a registry writer', async () => {
+    const prev = window.location.href;
+    window.history.replaceState(null, '', '#staff?tab=applications&id=1042');
+    const session = vi.spyOn(sessionClient, 'getUser').mockReturnValue({
+      id: 11, username: 'reviewer', display_name: '檢核承辦', role: 'admin', is_root: false,
+      capabilities: ['data_browser.write'], access_control_version: 1,
+    });
+    const list = vi.spyOn(staffApplicationsClient, 'list').mockResolvedValue({ items: [], pending_count: 1 });
+    const detail = vi.spyOn(staffApplicationsClient, 'detail').mockResolvedValue({
+      id: '1042', status: 'rejected', version: 2, name: null, bank_account_masked: null,
+      submitted_at: '2026-12-03T02:30:00Z', application: null, suggested_union_no: null,
+      approved_union_no: null, reason: null,
+    });
+    const view = render(<UnsavedChangesProvider><StaffPage /></UnsavedChangesProvider>);
+    try {
+      expect(await screen.findByRole('heading', { name: '申請 #1042' })).toBeInTheDocument();
+      expect(screen.getByRole('tab', { name: /新月嫂申請/ })).toHaveAttribute('aria-selected', 'true');
+      expect(detail).toHaveBeenCalledWith('1042', expect.any(AbortSignal));
+    } finally {
+      view.unmount();
+      session.mockRestore(); list.mockRestore(); detail.mockRestore();
+      window.history.replaceState(null, '', prev);
+    }
   });
 
   it('opens and closes fully loaded Staff details without changes, and recognizes restored input', async () => {
@@ -205,13 +229,8 @@ describe('Staff roster profile flow', () => {
     const statusSection = screen.getByRole('region', { name: '接案狀態管理' });
     expect(masterSection.compareDocumentPosition(statusSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(within(statusSection).getByRole('heading', { name: '🏖️ 接案狀態管理' })).toBeInTheDocument();
-    expect(await screen.findByRole('heading', { name: '月嫂履歷 PDF' })).toBeInTheDocument();
-    const resumeSection = screen.getByRole('region', { name: '月嫂履歷 PDF' });
-    expect(statusSection.compareDocumentPosition(resumeSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(resumeSection).toBe(document.querySelector('.staff-drawer-content')?.lastElementChild);
-    expect(within(masterSection).queryByRole('heading', { name: '月嫂履歷 PDF' })).not.toBeInTheDocument();
-    await waitFor(() => expect(screen.getByLabelText('選擇 PDF')).toBeEnabled());
-    expect(staffResumeClient.current).toHaveBeenCalledExactlyOnceWith(11);
+    expect(screen.queryByRole('region', { name: '月嫂履歷 PDF' })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('選擇 PDF')).not.toBeInTheDocument();
 
     const profile = await screen.findByTestId('staff-profile-detail');
     expect(within(profile).getByRole('textbox', { name: '身分證' })).toHaveValue('A123456789');
@@ -233,7 +252,6 @@ describe('Staff roster profile flow', () => {
     expect(within(screen.getByRole('table', { name: '月嫂名冊清單' })).getByText(/T01 six region final/)).toBeInTheDocument();
     expect(within(masterSection).queryByRole('heading', { name: /資格狀態與來源摘要/ })).not.toBeInTheDocument();
     expect(within(masterSection).queryByRole('group', { name: '證照' })).not.toBeInTheDocument();
-
   });
 
   it('supports shared Excel-style column visibility, freeze, resizer drag, and reset layout', async () => {

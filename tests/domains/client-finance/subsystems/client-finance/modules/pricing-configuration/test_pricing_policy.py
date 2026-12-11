@@ -850,3 +850,121 @@ def test_shared_volume_abstraction_aligns_historical_total_and_unscheduled_agree
     # 2. 一般案尚未排班粗估：5 天 x 8h -> 20h 補助內 (6,000) + 20h 超額 (8,000) = 14,000（不被截成單日 4h）
     agreed_total = citizen.calculate_total_for_volume(AgreedVolume(5, Decimal(8)), 0)
     assert agreed_total == 14000
+
+
+def _current_charge_facts(pricing, days):
+    from domains.client_finance.obligation_planning import ClientFinanceTermsFacts, ClientPaymentTerms
+    from shared_kernel.money import MoneyNTD
+
+    return ClientFinanceTermsFacts(
+        'test', 0, 8, MoneyNTD(0), days,
+        ClientPaymentTerms(0, MoneyNTD(300), date(2027, 1, 1), date(2027, 1, 2), date(2027, 2, 1)),
+        (), identity_status=pricing.identity_name, pricing=pricing,
+    )
+
+
+@pytest.mark.parametrize("identity,rule,cap,zero_stages", [
+    ("非市民", IdentityRule.NON_CITIZEN, 0, {"deposit", "second"}),
+    ("補助市民", IdentityRule.SOCIAL, 120, {"deposit", "first", "second"}),
+])
+def test_adjusted_current_schedule_preserves_zero_payment_stages(identity, rule, cap, zero_stages):
+    from datetime import timedelta
+
+    from domains.client_finance.reconciliation import PaymentStage
+    from domains.client_finance.obligation_planning import ExistingClientStageObligation
+    from shared_kernel.money import MoneyNTD
+    from infrastructure.mysql.client_payments_query_repository import _current_terms_from_facts
+    from infrastructure.mysql.order_terms_read_model import BatchClientPricingService, client_pricing_charge_days_from_batch
+    from infrastructure.mysql.pricing_configuration_repository import _current_pricing_total
+
+    days = tuple(date(2027, 1, 1) + timedelta(days=index) for index in range(17))
+    rows = tuple({"work_date": day, "is_work_day": 1, "service_hours_override": 4 if index >= 13 else None}
+                 for index, day in enumerate(days))
+    order = {"case_no": "test", "status": "服務中", "service_days": 15, "service_hours_per_day": 8, "floor_fee": 0,
+             "scheduling_case_no": "test", "effective_generation_id": 1, "valid_generation_id": 1,
+             "scheduling_installed": 1, "schedule_close_status": "open", "scheduling_version": 1}
+    price = CasePricingTerms(identity, rule, Decimal(cap), HourlyRates(300, 300), HourlyRates(300, 300))
+    actual = client_pricing_charge_days_from_batch(order, BatchClientPricingService(rows, (), (), None), allow_planned=False)
+    facts = _current_charge_facts(price, actual)
+    if rule is IdentityRule.NON_CITIZEN:
+        facts = replace(facts, existing_obligations=(
+            ExistingClientStageObligation("current-first", PaymentStage.FIRST, MoneyNTD(36_000),
+                                          MoneyNTD(0), days[0], False),
+        ))
+    payment_terms = _current_terms_from_facts(order, days[-1], facts)
+
+    assert payment_terms.funding is not None
+    assert payment_terms.funding.service_hours == Decimal(120)
+    assert payment_terms.zero_stages == frozenset(map(PaymentStage, zero_stages))
+    assert _current_pricing_total(order, price, None, actual, False) == 36_000
+
+    incomplete = replace(facts, charge_days=actual[:-1])
+    assert _current_terms_from_facts(order, days[-1], incomplete).zero_stages == frozenset()
+
+
+def test_client_stage_subsidy_cap_and_premium_follow_chronological_actual_hours():
+    from domains.client_finance.obligation_planning import ClientChargeDay, build_client_finance_terms_candidate
+    from domains.client_finance.reconciliation import PaymentStage
+
+    rates = HourlyRates(300, 500)
+    pricing = CasePricingTerms("一般市民", IdentityRule.CITIZEN, Decimal(9), rates, rates,
+                               daily_subsidy_hours=Decimal(6))
+    facts = _current_charge_facts(pricing, (
+        ClientChargeDay(date(2027, 1, 1), False, service_hours=Decimal(4)),
+        ClientChargeDay(date(2027, 1, 2), False),
+        ClientChargeDay(date(2027, 1, 3), True, service_hours=Decimal(4)),
+    ))
+    plan = build_client_finance_terms_candidate(facts, "mixed-hours")
+    first = next(stage for stage in plan.stage_plans if stage.payment_stage is PaymentStage.FIRST)
+    # 4h covered, then 5h covered/3h excess, then 4h excess at double rate.
+    assert first.amount.amount == 8_200
+
+
+@pytest.mark.parametrize("hours", [Decimal(0), Decimal(-4), Decimal("NaN"), Decimal("Infinity")])
+def test_invalid_explicit_client_charge_hours_fail_closed(hours):
+    from domains.client_finance.obligation_planning import ClientChargeDay
+
+    with pytest.raises(ValueError, match="client_charge_service_hours_invalid"):
+        ClientChargeDay(date(2027, 1, 1), False, service_hours=hours)
+
+
+def test_mixed_hours_below_case_cap_still_owe_daily_excess_for_social_pricing():
+    from domains.client_finance.obligation_planning import ClientChargeDay, build_client_finance_terms_candidate
+
+    rates = HourlyRates(300, 300)
+    pricing = CasePricingTerms("補助市民", IdentityRule.SOCIAL, Decimal(12), rates, rates,
+                               daily_subsidy_hours=Decimal(4))
+    facts = _current_charge_facts(pricing, (
+        ClientChargeDay(date(2027, 1, 1), False),
+        ClientChargeDay(date(2027, 1, 2), False, service_hours=Decimal(4)),
+    ))
+    # Total 12h reaches but doesn't exceed the case cap. The first day still
+    # has 4h excess because the following day cannot lend it unused daily cap.
+    plan = build_client_finance_terms_candidate(facts, "daily-cap")
+    assert sum(stage.amount.amount for stage in plan.stage_plans) == 1_200
+
+
+@pytest.mark.parametrize(("overrides", "expected"), [((), 4_800), (((date(2027, 1, 1), 4),), 2_400)])
+def test_cancellation_return_keeps_uniform_basis_but_caps_mixed_schedule(overrides, expected):
+    from domains.client_finance.obligation_planning import (
+        ClientFinanceTermsSourceFacts, build_client_finance_cancellation_impact,
+    )
+    from domains.orders.terms import OrderTerms, ServiceTimeTerms
+    from domains.scheduling.generation import AssignmentCandidate, SchedulingGenerationCandidate
+    from shared_kernel.money import MoneyNTD
+
+    dates = (date(2027, 1, 1), date(2027, 1, 2))
+    rates = HourlyRates(300, 300)
+    pricing = CasePricingTerms("一般市民", IdentityRule.CITIZEN, Decimal(40), rates, rates,
+                               daily_subsidy_hours=Decimal(4))
+    source = ClientFinanceTermsSourceFacts(
+        "test", 0, _current_charge_facts(pricing, ()).payment_terms, (), (),
+        existing_subsidy_return_count=1, pricing=pricing,
+    )
+    order = OrderTerms(dates[0], 2, 8, MoneyNTD(0), ServiceTimeTerms(None, None, None))
+    assignment = AssignmentCandidate("salary", None, 1, 1, dates[0], dates[-1], dates,
+                                     12 if overrides else 16, service_hours_overrides=overrides)
+    generated = SchedulingGenerationCandidate("test", 1, 0, 1, (), (assignment,), ())
+    impact = build_client_finance_cancellation_impact(source, order, generated, "cancel")
+    assert impact.subsidy_return_plan is not None
+    assert impact.subsidy_return_plan.amount.amount == expected

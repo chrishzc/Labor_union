@@ -19,6 +19,8 @@ import {
   ServiceDateAdjustmentPayloadSchema,
   ServiceDateAdjustmentPreviewSchema,
   ServiceDateAdjustmentReceiptSchema,
+  ServiceDateAdjustmentHistoryViewSchema,
+  type ServiceDateAdjustmentHistoryView,
   type ServiceDateAdjustmentPayload,
   type ServiceDateAdjustmentPreview,
   HistoricalArrangementPreviewPayloadSchema,
@@ -58,6 +60,11 @@ export interface OrdersMutationClient {
     caseNo: string,
     options?: OrderMutationRequestOptions
   ): Promise<ServiceDateConfirmationQueryView>;
+
+  getServiceDateAdjustmentHistory(
+    caseNo: string,
+    options?: OrderMutationRequestOptions,
+  ): Promise<ServiceDateAdjustmentHistoryView>;
 
   previewServiceDates(
     caseNo: string,
@@ -174,6 +181,21 @@ export async function getServiceDates(
     );
   } catch (err) {
     throw decodeMutationError(err, { caseNo, endpoint });
+  }
+}
+
+export async function getServiceDateAdjustmentHistory(
+  caseNo: string,
+  options?: OrderMutationRequestOptions,
+): Promise<ServiceDateAdjustmentHistoryView> {
+  const endpoint = `/api/v1/orders/${encodeURIComponent(caseNo)}/service-dates/adjustment/history`;
+  try {
+    return decodeOrderMutationEnvelope(
+      ServiceDateAdjustmentHistoryViewSchema,
+      await transport.get(endpoint, resolveTransportOptions(options)),
+    );
+  } catch (error) {
+    throw decodeMutationError(error, { caseNo, endpoint });
   }
 }
 
@@ -451,6 +473,13 @@ export class DefaultOrdersMutationClient implements OrdersMutationClient {
     options?: OrderMutationRequestOptions
   ): Promise<ServiceDateConfirmationQueryView> {
     return getServiceDates(caseNo, this.mergeOptions(options));
+  }
+
+  public getServiceDateAdjustmentHistory(
+    caseNo: string,
+    options?: OrderMutationRequestOptions,
+  ): Promise<ServiceDateAdjustmentHistoryView> {
+    return getServiceDateAdjustmentHistory(caseNo, this.mergeOptions(options));
   }
 
   public previewServiceDates(

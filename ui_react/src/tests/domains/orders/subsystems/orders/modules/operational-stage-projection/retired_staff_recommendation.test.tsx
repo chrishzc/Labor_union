@@ -6,6 +6,7 @@ import { OrderRecommendationReplacementPanel } from '../../../../../../../compon
 import * as staffDirectory from '../../../../../../../api/staff_directory/staff_directory_client';
 import { candidateContactPoolClient } from '../../../../../../../api/scheduling/candidate_contact_pool_client';
 import { waitingDepositLockClient } from '../../../../../../../api/scheduling/waiting_deposit_lock_client';
+import { matchingCandidateWorkflowClient } from '../../../../../../../api/scheduling/matching_candidate_workflow_client';
 import { ordersQueryClient } from '../../../../../../../api/orders/order_query_client';
 import { sessionClient } from '../../../../../../../api/auth/session_client';
 import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
@@ -25,6 +26,10 @@ describe('Retired staff in saved candidate history', () => {
     vi.spyOn(staffDirectory, 'loadActiveStaffIds').mockResolvedValue(new Set([1, 3]));
     vi.spyOn(candidateContactPoolClient, 'query').mockResolvedValue(pool as never);
     vi.spyOn(waitingDepositLockClient, 'queryPlan').mockRejectedValue(new ApiHttpError(404, 'not_found', 'No current plan'));
+    vi.spyOn(matchingCandidateWorkflowClient, 'searchInquiryCandidates').mockResolvedValue({
+      case_no: CASE, planned_start_date: '2026-11-16', planned_end_date: '2026-11-20',
+      feasibility: 'complete', complete_combinations: [], segment_candidates: [], candidate_options: [], conflicts: [],
+    });
     vi.spyOn(ordersQueryClient, 'getAssignmentPlan').mockResolvedValue({ case_no: CASE, assignments: [], service_started: false } as never);
     vi.spyOn(sessionClient, 'getUser').mockReturnValue({ username: 'test-operator' } as never);
   });

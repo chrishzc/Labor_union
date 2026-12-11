@@ -109,6 +109,15 @@ class CasePricingTerms:
             floor_fee=floor_fee, customer_self_pay_ntd=customer_self_pay_ntd,
         )
 
+    def is_full_subsidy_for_schedule(self, volume: DailyScheduleVolume, *, floor_fee: int) -> bool | None:
+        allocation = allocate_subsidy_hours(
+            volume, subsidy_limit=self.subsidy_hours, daily_subsidy_limit=self.daily_subsidy_hours,
+        )
+        return self.is_full_subsidy(
+            allocation.covered_hours + allocation.excess_hours, floor_fee=floor_fee,
+            customer_self_pay_ntd=int(allocation.excess_hours > 0),
+        )
+
     def client_charge(self, hours: Decimal, consumed: Decimal = Decimal(0), *, apply_daily_cap: bool = True) -> int:
         volume: ServiceVolumeBasis = (
             DailyScheduleVolume(((Decimal(str(hours)), False),))
@@ -139,6 +148,9 @@ class CasePricingTerms:
             if service_days is not None and daily_hours is not None
             else HistoricalAggregateVolume(Decimal(str(total_hours)))
         )
+        return self.subsidy_return_for_volume(volume)
+
+    def subsidy_return_for_volume(self, volume: ServiceVolumeBasis) -> int:
         allocation = allocate_subsidy_hours(
             volume,
             subsidy_limit=self.subsidy_hours,
@@ -267,10 +279,11 @@ def whole_ntd(value: Decimal) -> int:
 def calculate_holiday_premium(
     terms: CasePricingTerms,
     service_hours: tuple[tuple[Decimal, tuple[tuple[Decimal, Decimal], ...]], ...],
-    *, payroll: bool = False,
+    *,
+    payroll: bool = False,
+    consumed: Decimal = Decimal(0),
 ) -> int:
     rates = terms.payroll if payroll else terms.client
-    consumed = Decimal(0)
     amount = Decimal(0)
     daily_cap = terms.daily_subsidy_hours if terms.daily_subsidy_hours is not None else terms.subsidy_hours
     for hours, segments in service_hours:

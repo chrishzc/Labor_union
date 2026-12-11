@@ -603,3 +603,69 @@ def test_service_dates_requires_auth(monkeypatch):
 
     res = client.get("/api/v1/orders/CASE-SD-001/service-dates")
     assert res.status_code in {401, 403}
+
+
+def test_adjustment_history_reads_only_case_receipts_and_preserves_audit_facts():
+    import json
+    from unittest.mock import MagicMock
+
+    from api.dependencies.service_date_confirmation import (
+        get_service_date_adjustment_history,
+    )
+    from infrastructure.mysql.service_date_adjustment_repository import (
+        MySqlServiceDateAdjustmentRepository,
+    )
+
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    originals = [
+        {"service_date": "2026-08-03", "staff_id": 11, "hours_override": None},
+        {"service_date": "2026-08-04", "staff_id": 22, "hours_override": 4},
+    ]
+    merged = [{"service_date": "2026-08-05", "staff_id": 22, "hours_override": 8}]
+    split = [
+        {"service_date": "2026-08-06", "staff_id": 22, "hours_override": 4},
+        {"service_date": "2026-08-07", "staff_id": 11, "hours_override": 4},
+    ]
+    moment = datetime(2026, 8, 1, 12, 0)
+    cursor.fetchall.return_value = [
+        {"id": receipt_id, "actor_id": actor, "created_at_utc": moment, "reverse_receipt_id": reversed_id,
+         "result_snapshot": json.dumps({"removed": source, "inserted": target, "case_result": {"ignored": True}})}
+        for receipt_id, actor, reversed_id, source, target in [
+            (3, "reversal-actor", 2, split, merged),
+            (2, "split-actor", None, merged, split),
+            (1, "merge-actor", None, originals, merged),
+        ]
+    ]
+    app = _create_app(InMemoryServiceDateConfirmationRepository(), InMemorySchedulingSnapshotInvalidationPort())
+    app.dependency_overrides[get_service_date_adjustment_history] = (
+        lambda: MySqlServiceDateAdjustmentRepository(connection).history
+    )
+    client = TestClient(app)
+    path = "/api/v1/orders/CASE-SD-001/service-dates/adjustment/history"
+    response = client.get(path)
+    assert response.status_code == 200, response.text
+    entries = response.json()["data"]["service_date_adjustment_history"]
+    assert [(row["receipt_id"], row["operation"], row["actor"]) for row in entries] == [
+        (3, "reverse", "reversal-actor"), (2, "split", "split-actor"), (1, "merge", "merge-actor"),
+    ]
+    assert entries[0] == {
+        "receipt_id": 3, "operation": "reverse", "actor": "reversal-actor", "created_at": "2026-08-01T12:00:00Z",
+        "source": [{**day, "service_hours": 4} for day in split],
+        "target": [{**day, "service_hours": 8} for day in merged], "reverse_receipt_id": 2,
+    }
+    assert entries[-1]["source"] == [{**day, "service_hours": 4} for day in originals]
+    sql, params = cursor.execute.call_args.args
+    assert sql.startswith("SELECT ") and "WHERE o.case_no=%s" in sql
+    assert "ORDER BY r.created_at_utc DESC,r.id DESC" in sql
+    assert params == ("CASE-SD-001",)
+    connection.commit.assert_not_called()
+    cursor.fetchall.return_value = [{"id": None}]
+    assert client.get(path).json()["data"] == {"service_date_adjustment_history": []}
+    cursor.fetchall.return_value = []
+    assert client.get(path).status_code == 404
+
+    app.dependency_overrides.pop(require_line_matching_override)
+    cursor.execute.reset_mock()
+    assert client.get(path).status_code == 401
+    cursor.execute.assert_not_called()

@@ -1,27 +1,31 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   officialServiceDateCorrectionClient as client,
   type AttributionChange,
   type AttributionMove,
   type AttributionPreview,
 } from '../api/orders/official_service_date_correction_client';
+import { ordersMutationClient } from '../api/orders/order_mutation_client';
 import type { AssignmentSegment } from '../api/orders/order_query_schemas';
 import { ordersQueryClient } from '../api/orders/order_query_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { useStaffIdentityDirectory, useStaffIdentityLabels } from './StaffIdentityProvider';
 
+import { OrderServiceDateAdjustmentHistory } from './OrderServiceDateAdjustmentHistory';
 import { OrderCaregiverScheduleCalendars } from './OrderCaregiverScheduleCalendars';
 
 interface Props {
   caseNo: string;
   segments: AssignmentSegment[];
+  schedulingVersion?: number;
+  defaultDayHours?: number;
   onSaved: () => void;
   onBusyChange: (busy: boolean) => void;
   completed?: boolean;
   upcomingOnly?: boolean;
 }
 
-export function OrderServiceAttributionPanel({ caseNo, segments, onSaved, onBusyChange, completed = false, upcomingOnly = false }: Props) {
+export function OrderServiceAttributionPanel({ caseNo, segments, schedulingVersion, defaultDayHours, onSaved, onBusyChange, completed = false, upcomingOnly = false }: Props) {
   const directory = useStaffIdentityDirectory();
   const staff = useStaffIdentityLabels();
   const [addedStaff, setAddedStaff] = useState<number[]>([]);
@@ -38,6 +42,21 @@ export function OrderServiceAttributionPanel({ caseNo, segments, onSaved, onBusy
   const [busy, setBusy] = useState(false);
   const submissionInProgress = useRef(false);
   const [message, setMessage] = useState('');
+  const [scheduleHours, setScheduleHours] = useState<{ caseNo: string; version: number | undefined; days: Record<string, number> } | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    void Promise.resolve().then(() => ordersMutationClient.getServiceDates(caseNo, { signal: controller.signal }))
+      .then(view => {
+        if (controller.signal.aborted || view.case_no !== caseNo
+            || (schedulingVersion !== undefined && view.scheduling_version !== schedulingVersion)) return;
+        const days = Object.fromEntries(view.date_adjustment?.days.map(day => [day.service_date, day.service_hours]) ?? []);
+        setScheduleHours({ caseNo, version: schedulingVersion, days });
+      }).catch(() => {
+        // The schedule calendar can still display the staff's own verified day overrides.
+      });
+    return () => controller.abort();
+  }, [caseNo, schedulingVersion]);
+  const currentHours = scheduleHours?.caseNo === caseNo && scheduleHours.version === schedulingVersion ? scheduleHours.days : undefined;
   const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Taipei' }).format(new Date());
   const original = new Map(segments.flatMap(segment => segment.official_service_dates.map(date => [date, segment] as const)));
   const availableDays = [...original.keys()].filter(day => {
@@ -120,6 +139,7 @@ export function OrderServiceAttributionPanel({ caseNo, segments, onSaved, onBusy
         setAddedStaff([]); setRemovedBlocks([]); setOverrides({}); setReplacements({}); setEditDates(false);
       }}><option value="served">更正已服務紀錄</option><option value="upcoming">調整後續排班</option></select></label>}
       <OrderCaregiverScheduleCalendars key={scope} caseNo={caseNo} blocks={blocks} dates={availableDays} allocation={allocation}
+        dayHours={currentHours} defaultDayHours={currentHours && !Object.keys(currentHours).length ? defaultDayHours : undefined}
         onSelect={(day, key) => setOverrides(current => ({ ...current, [day]: allocation[day] === key ? null : key }))}
         management={{
           options: [...(directory?.people.values() ?? [])].map(person => ({ staffId: person.id, name: person.name ?? undefined })),
@@ -137,6 +157,7 @@ export function OrderServiceAttributionPanel({ caseNo, segments, onSaved, onBusy
             else setRemovedBlocks(current => [...current, key]);
           },
         }} />
+      <OrderServiceDateAdjustmentHistory caseNo={caseNo} />
       {availableDays.length > 0 && <label><input type="checkbox" checked={editDates} onChange={event => {
         setEditDates(event.target.checked);
         if (!event.target.checked) setReplacements({});

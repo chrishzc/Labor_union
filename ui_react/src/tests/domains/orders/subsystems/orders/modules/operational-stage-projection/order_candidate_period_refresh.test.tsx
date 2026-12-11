@@ -27,7 +27,7 @@ it('offers an explicit period update for an existing candidate and verifies the 
   expect(await screen.findByRole('button', { name: '已加入候選池（測試月嫂）' })).toBeDisabled();
 });
 
-it('shows one advisory line and keeps the candidate eligible', async () => {
+it('shows independent advisory dates and keeps the candidate eligible', async () => {
   orderMutationFlowStore.clearAll();
   mocks.pool.mockReset().mockResolvedValue({ case_no: 'CONFLICT', pool_id: 1, candidates: [] });
   mocks.search.mockResolvedValue({ case_no: 'CONFLICT', planned_start_date: '2026-11-15', planned_end_date: '2026-12-05',
@@ -40,10 +40,9 @@ it('shows one advisory line and keeps the candidate eligible', async () => {
   await waitFor(() => expect(mocks.search).toHaveBeenCalled());
   const advisoryGroup = within(await screen.findByRole('region', { name: '有日期警示' }));
   expect(advisoryGroup.getByText('未設定 檔期提醒測試月嫂')).toBeVisible();
-  const reminders = advisoryGroup.getAllByText('詳細檔期請查看排班日曆。');
-  expect(reminders).toHaveLength(1);
-  expect(reminders[0]).toHaveClass('candidate-date-advisory');
-  expect(advisoryGroup.queryByText(/2026-11-15|2026-12-01/)).not.toBeInTheDocument();
+  const reminders = advisoryGroup.getByRole('region', { name: '黃色警示日期' });
+  expect(reminders).toHaveTextContent('待收訂金鎖定 2026-11-15（共 1 天）');
+  expect(reminders).toHaveTextContent('緩衝期 2026-12-01（共 1 天）');
   expect(advisoryGroup.queryByText(/空閒/)).not.toBeInTheDocument();
   expect(advisoryGroup.getByRole('button', { name: '加入候選池（檔期提醒測試月嫂）' })).toBeEnabled();
 });

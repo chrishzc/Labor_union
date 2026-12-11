@@ -96,7 +96,7 @@ class MySqlOfficialServiceDateCorrectionRepository:
                 raise ValueError("official_date_completed_assignment_required")
             special_pay_column = ",is_double_pay" if include_special_pay else ""
             cursor.execute(
-                f"SELECT assignment_id,staff_id,work_date,is_work_day{special_pay_column} "
+                f"SELECT assignment_id,staff_id,work_date,is_work_day,service_hours_override{special_pay_column} "
                 "FROM staff_schedule WHERE generation_id=%s AND effective_marker=1 "
                 "ORDER BY work_date,assignment_id" + suffix,
                 (generation_id,),
@@ -104,11 +104,14 @@ class MySqlOfficialServiceDateCorrectionRepository:
             schedule = tuple(cursor.fetchall())
             by_assignment = {int(row["id"]): [] for row in rows}
             double_pay_by_assignment = {int(row["id"]): [] for row in rows}
+            overrides_by_assignment: dict[int, list[tuple[date, int]]] = {int(row["id"]): [] for row in rows}
             for day in schedule:
                 assignment_id = int(day["assignment_id"])
                 if assignment_id not in by_assignment or not bool(day["is_work_day"]):
                     raise ValueError("official_date_schedule_ownership_invalid")
                 by_assignment[assignment_id].append(day["work_date"])
+                if (hours_override := day.get("service_hours_override")) is not None:
+                    overrides_by_assignment[assignment_id].append((day["work_date"], int(hours_override)))
                 if day.get("is_double_pay"):
                     double_pay_by_assignment[assignment_id].append(day["work_date"])
             if any(not dates for dates in by_assignment.values()):
@@ -117,6 +120,7 @@ class MySqlOfficialServiceDateCorrectionRepository:
                 int(row["id"]), int(row["staff_id"]), int(row["assignment_sequence"]),
                 str(row["status"]), tuple(by_assignment[int(row["id"])]), str(row["staff_name"]),
                 tuple(double_pay_by_assignment[int(row["id"])]),
+                tuple(overrides_by_assignment[int(row["id"])]),
             ) for row in rows)
             cursor.execute("SELECT actual_end_date FROM orders WHERE case_no=%s" + suffix, (case_no,))
             actual_end_date = cursor.fetchone()["actual_end_date"]
@@ -148,6 +152,7 @@ class MySqlOfficialServiceDateCorrectionRepository:
                 (case_no,),
             )
             payroll = cursor.fetchone()
+            accounting_frozen = is_case_accounting_intervened(cursor, case_no, lock=lock)
         # Completed service has no active buffer under Scheduling lifecycle rules.
         # A stale persistence marker is neither service occupancy nor monetary impact.
         blocker_facts: tuple[tuple[MonetaryBlocker, bool | int], ...] = (
@@ -174,6 +179,7 @@ class MySqlOfficialServiceDateCorrectionRepository:
             client_finance_version=int(finance["aggregate_version"]) if finance else None,
             payroll_version=int(payroll["aggregate_version"]) if payroll else None,
             monetary_blockers=monetary_blockers,
+            accounting_frozen=accounting_frozen,
         )
 
     def load_attribution(self, case_no: str, change, *, lock: bool):
@@ -590,6 +596,8 @@ class MySqlOfficialServiceDateCorrectionRepository:
                         "reason": command.reason,
                         "finance_impact": "no_op",
                         "payroll_impact": "no_op",
+                        **({"accounting_freeze_reminder": preview.accounting_freeze_reminder}
+                           if preview.accounting_freeze_reminder is not None else {}),
                     }, ensure_ascii=False, sort_keys=True),
                 ),
             )
@@ -610,4 +618,5 @@ class MySqlOfficialServiceDateCorrectionRepository:
             command.candidate.case_no, preview.facts.order_version + 1,
             result.scheduling_version, result.generation_id, effective_dates,
             preview.fingerprint,
+            accounting_freeze_reminder=preview.accounting_freeze_reminder,
         )

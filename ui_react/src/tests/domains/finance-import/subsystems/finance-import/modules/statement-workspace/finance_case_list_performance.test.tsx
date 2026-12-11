@@ -183,7 +183,7 @@ function expectedRows(size: number, updatedAmount?: number): VisibleRow[] {
     const status = usesList
       ? (scheme ? ['待設定補助方案', '待設定方案']
         : !known ? ['資料待核對', label, '期款來源待確認。']
-        : ['可以銷帳', `${label} · ${state}`, '待收 NT$ 4,000', date ? `原到期日 ${date}` : '到期日待確認', '部分已收 NT$ 1,000'])
+        : [`${label} · ${state}`, '待收 NT$ 4,000', date ? `原到期日 ${date}` : '到期日待確認', '部分已收 NT$ 1,000'])
       : (!known ? [`${label}來源待確認`, scheme ? '未設定' : '來源待確認']
         : scheme ? ['設定補助退款方案', '未設定']
         : [`待收${label}`, state, '待收 NT$ 4,000', date ? `原到期日 ${date}` : '到期日待確認', '部分已收 NT$ 1,000', '尚無成功通知紀錄']);
@@ -194,7 +194,7 @@ function expectedRows(size: number, updatedAmount?: number): VisibleRow[] {
 function visibleRows(): VisibleRow[] {
   return Array.from(document.querySelectorAll('[data-accounting-case]')).map(row => ({
     caseNo: row.getAttribute('data-accounting-case') ?? '',
-    amount: row.querySelectorAll('td')[3]?.textContent ?? null,
+    amount: row.querySelector('td.finance-num')?.textContent ?? null,
     status: Array.from(row.querySelector('.finance-ongoing-item')?.children ?? []).map(element => element.textContent),
     actions: Array.from(row.querySelectorAll('.finance-ongoing-actions button')).map(element => element.textContent),
   }));
@@ -346,7 +346,7 @@ describe('Finance case list synthetic behavior and latency', () => {
     fireEvent.change(screen.getByLabelText('目前階段'), { target: { value: 'all' } });
     fireEvent.change(screen.getByLabelText('時效篩選'), { target: { value: 'all' } });
     await loaded();
-    fireEvent.change(screen.getByPlaceholderText('案件編號、客戶或月嫂'), { target: { value: 'SYN-0004' } });
+    fireEvent.change(screen.getByPlaceholderText(usesList ? '案件編號、客戶、月嫂姓名或工會編號' : '案件編號、客戶或月嫂'), { target: { value: 'SYN-0004' } });
     fireEvent.click(screen.getByRole('button', { name: '查詢案件' }));
     await loaded();
     expect(rowIds()).toEqual(['SYN-0004']);
@@ -354,7 +354,8 @@ describe('Finance case list synthetic behavior and latency', () => {
     expect(row.getByText('NT$ 10,004')).toBeVisible();
     if (usesList) {
       expect(row.queryByText('尚無成功通知紀錄')).not.toBeInTheDocument();
-      expect(row.getByText('可以銷帳')).toBeVisible();
+      expect(row.getByText(/^訂金 · /)).toBeVisible();
+      expect(row.queryByText('可以銷帳')).not.toBeInTheDocument();
       expect(row.queryByRole('button', { name: '發出提醒' })).not.toBeInTheDocument();
     } else {
       expect(row.getByText('尚無成功通知紀錄')).toBeVisible();
@@ -401,7 +402,7 @@ describe('Finance case list synthetic behavior and latency', () => {
     view.rerender(<FinanceCaseList onCase={() => undefined} revision={1} />);
     await loaded();
     expect(traces.some(trace => trace.outcome === 'abort')).toBe(true);
-    fireEvent.change(screen.getByPlaceholderText('案件編號、客戶或月嫂'), { target: { value: 'SYN-0004' } });
+    fireEvent.change(screen.getByPlaceholderText(usesList ? '案件編號、客戶、月嫂姓名或工會編號' : '案件編號、客戶或月嫂'), { target: { value: 'SYN-0004' } });
     fireEvent.click(screen.getByRole('button', { name: '查詢案件' }));
     await loaded();
     expect(rowIds()).toEqual(['SYN-0004']);

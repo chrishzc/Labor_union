@@ -1,3 +1,4 @@
+import { StaffMonthlyScheduleSchema } from '../../api/scheduling/staff_monthly_schedule_client';
 import type { ZodType } from 'zod';
 import { JobResponseSchema } from '../../api/jobs/job_response_schemas';
 import {
@@ -35,6 +36,7 @@ import {
   ServiceDateConfirmationReceiptViewSchema,
   ServiceDateAdjustmentPreviewSchema,
   ServiceDateAdjustmentReceiptSchema,
+  ServiceDateAdjustmentHistoryViewSchema,
   HistoricalArrangementPreviewViewSchema,
   HistoricalArrangementReceiptViewSchema,
   OrderReopenPreviewViewSchema,
@@ -252,6 +254,8 @@ export const orderContractBindings = [
     'ServiceDateAdjustmentPreviewSchema', ServiceDateAdjustmentPreviewSchema),
   response('post', '/api/v1/orders/{case_no}/service-dates/adjustment/apply',
     'ServiceDateAdjustmentReceiptSchema', ServiceDateAdjustmentReceiptSchema),
+  response('get', '/api/v1/orders/{case_no}/service-dates/adjustment/history',
+    'ServiceDateAdjustmentHistoryViewSchema', ServiceDateAdjustmentHistoryViewSchema),
   response('post', '/api/v1/orders/{case_no}/service-dates/arrangement/preview',
     'HistoricalArrangementPreviewViewSchema', HistoricalArrangementPreviewViewSchema),
   response('post', '/api/v1/orders/{case_no}/service-dates/arrangement/apply',
@@ -315,6 +319,8 @@ export const orderContractBindings = [
     'WaitingDepositAcquirePreviewSchema', WaitingDepositAcquirePreviewSchema),
   response('post', '/api/v1/orders/{case_no}/matching-plans/{plan_id}/waiting-deposit-lock/acquire/apply',
     'WaitingDepositAcquireReceiptSchema', WaitingDepositAcquireReceiptSchema),
+  response('get', '/api/v1/staff/{staff_id}/monthly-schedule',
+    'StaffMonthlyScheduleSchema', StaffMonthlyScheduleSchema),
   response('get', '/api/v1/staff/{staff_id}/assignment-schedules',
     'StaffAssignmentOptionsSchema', StaffAssignmentOptionsSchema),
   response('get', '/api/v1/scheduling/service-start/staff-options',

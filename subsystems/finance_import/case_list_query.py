@@ -16,6 +16,22 @@ from subsystems.orders.summary_query import OrderSummaryItem, OrderSummaryPage, 
 CollectionStage: TypeAlias = Literal["deposit", "first", "second", "scheme"]
 SubTab: TypeAlias = Literal["ongoing", "all"]
 TimingFilter: TypeAlias = Literal["all", "action", "future"]
+OrderStatusFilter: TypeAlias = Literal["in_service", "not_started", "completed", "terminated_without_service", "cancelled"]
+
+_ORDER_STATUS_FILTERS: dict[OrderStatusFilter, frozenset[str]] = {
+    "in_service": frozenset({OrderLifecycleStatus.IN_SERVICE, OrderLifecycleStatus.HISTORICAL_IN_SERVICE}),
+    "not_started": frozenset({
+        OrderLifecycleStatus.ESTABLISHED, OrderLifecycleStatus.PENDING_COMPLETION, OrderLifecycleStatus.DISCUSSION,
+    }),
+    "completed": frozenset({
+        OrderLifecycleStatus.COMPLETED, OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+        OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
+    }),
+    "terminated_without_service": frozenset({
+        OrderLifecycleStatus.ESTABLISHED_UNSERVED, OrderLifecycleStatus.HISTORICAL_UNSERVED,
+    }),
+    "cancelled": frozenset({OrderLifecycleStatus.CANCELLED}),
+}
 
 
 @dataclass(frozen=True)
@@ -39,6 +55,7 @@ class CaseListFilter:
     stage: CollectionStage | None
     timing: TimingFilter
     today: date
+    order_status: OrderStatusFilter | None = None
 
 
 def _is_match(row: CaseListFact, filters: CaseListFilter) -> bool:
@@ -176,10 +193,12 @@ def query_finance_case_list_page(
             failed,
         )
 
-    for order_batch in _walk_order_summaries(orders, query_text):
+    allowed_statuses = _ORDER_STATUS_FILTERS[filters.order_status] if filters.order_status is not None else None
+    for owner_batch in _walk_order_summaries(orders, query_text):
+        order_batch = tuple(order for order in owner_batch
+                            if allowed_statuses is None or order.order_status in allowed_statuses)
         if not order_batch:
             continue
-        case_nos = tuple(order.case_no for order in order_batch)
         skipped_historical_settled = {
             item.case_no.casefold(): False
             for item in order_batch

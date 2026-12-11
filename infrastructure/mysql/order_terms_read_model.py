@@ -65,10 +65,15 @@ if TYPE_CHECKING:
     from infrastructure.mysql.service_date_adjustment_repository import BatchHolidayServiceDates
 
 
-def load_preview_facts(cursor: Any, case_no: str, *, office_first_schedule=False) -> TermsWorkflowFacts:
+def load_preview_facts(
+    cursor: Any, case_no: str, *, office_first_schedule=False, freeze_payroll_if_intervened: bool = False,
+) -> TermsWorkflowFacts:
     order_row = select_order(cursor, case_no, lock=False)
     aggregate_row = select_scheduling_aggregate(cursor, case_no, lock=False)
-    return _assemble_facts(cursor, order_row, aggregate_row, lock=False, office_first_schedule=office_first_schedule)
+    return _assemble_facts(
+        cursor, order_row, aggregate_row, lock=False, office_first_schedule=office_first_schedule,
+        freeze_payroll_if_intervened=freeze_payroll_if_intervened,
+    )
 
 
 def load_actual_start_preview_facts(cursor: Any, case_no: str) -> TermsWorkflowFacts:
@@ -199,7 +204,7 @@ def _materialize_contract_client_finance_facts(
     if source.identity_status is not None and source.pricing is None:
         coverage = derive_subsidy_coverage(
             source.identity_status,
-            Decimal(len(charge_days)) * Decimal(str(service_hours_per_day)),
+            sum((day.hours(service_hours_per_day) for day in charge_days), Decimal(0)),
             Decimal(floor_fee.amount),
         )
         client_service_charge_waived = coverage.is_full_subsidy_order
@@ -221,12 +226,30 @@ def _materialize_contract_client_finance_facts(
     )
 
 
-def _contract_charge_days(cursor, case_no, schedule_rows, lock):
-    scheduled_days = tuple(
-        ClientChargeDay(row["work_date"], False)
-        for row in schedule_rows
-        if bool(row["is_work_day"])
+def _effective_charge_days(schedule_rows: Sequence[Mapping[str, Any]]) -> tuple[ClientChargeDay, ...]:
+    return tuple(
+        ClientChargeDay(row["work_date"], False, service_hours=Decimal(str(override)) if (
+            override := row.get("service_hours_override")) is not None else None)
+        for row in schedule_rows if row["is_work_day"]
     )
+
+
+def _charge_days_with_holiday_provenance(
+    effective: tuple[ClientChargeDay, ...], financial: Sequence[Mapping[str, Any]],
+) -> tuple[ClientChargeDay, ...]:
+    # Holiday replay owns split/merge attribution in original financial hours.
+    # A generation without premium does not need that original date projection.
+    if effective and not any(row["holiday_hours"] for row in financial):
+        return effective
+    return tuple(
+        ClientChargeDay(row["work_date"], False, row["holiday_hours"], row["holiday_hour_segments"],
+                        Decimal(str(override)) if (override := row.get("service_hours_override")) is not None else None)
+        for row in financial
+    )
+
+
+def _contract_charge_days(cursor, case_no, schedule_rows, lock):
+    scheduled_days = _effective_charge_days(schedule_rows)
     if scheduled_days:
         return scheduled_days
     return _committed_charge_days(cursor, case_no, lock)
@@ -279,8 +302,7 @@ def load_client_pricing_charge_days(cursor, order_row, *, lock: bool, allow_plan
     generation = _select_generation(cursor, aggregate, lock)
     schedules = _select_schedules(cursor, generation, lock)
     days = (_contract_charge_days(cursor, case_no, schedules, lock) if allow_planned else
-            tuple(ClientChargeDay(row["work_date"], False)
-                  for row in schedules if bool(row["is_work_day"])))
+            _effective_charge_days(schedules))
     if not days and not allow_planned:
         return ()
     if not days:
@@ -293,7 +315,7 @@ def load_client_pricing_charge_days(cursor, order_row, *, lock: bool, allow_plan
             cursor, int(generation["id"]), assignments, int(order_row["service_days"]),
             Decimal(str(order_row["service_hours_per_day"])), lock=lock,
         )
-        days = tuple(ClientChargeDay(row["work_date"], False, row["holiday_hours"], row["holiday_hour_segments"]) for row in financial_days)
+        days = _charge_days_with_holiday_provenance(days, financial_days)
     return days
 
 
@@ -386,7 +408,7 @@ def client_pricing_charge_days_from_batch(
     generation_id = order["effective_generation_id"]
     if generation_id is not None and order["valid_generation_id"] is None:
         raise ValueError("scheduling_effective_generation_invalid")
-    days = tuple(ClientChargeDay(row["work_date"], False) for row in source.effective if row["is_work_day"])
+    days = _effective_charge_days(source.effective)
     if not days:
         if not allow_planned:
             return ()
@@ -399,9 +421,7 @@ def client_pricing_charge_days_from_batch(
             int(generation_id), int(order["service_days"]),
             Decimal(str(order["service_hours_per_day"])), source.effective,
         )
-        days = tuple(ClientChargeDay(
-            row["work_date"], False, row["holiday_hours"], row["holiday_hour_segments"],
-        ) for row in rows)
+        days = _charge_days_with_holiday_provenance(days, rows)
     return days
 
 
@@ -427,10 +447,11 @@ def load_locked_facts(
     case_no: str,
     preflight_staff_ids: tuple[int, ...],
     after_staff_lock: Callable[[Any], None] | None = None,
-    *, office_first_schedule=False,
+    *, office_first_schedule=False, freeze_payroll_if_intervened: bool = False,
 ) -> TermsWorkflowFacts:
     assemble = lock_terms_facts_for_apply(
         cursor, case_no, preflight_staff_ids, office_first_schedule=office_first_schedule,
+        freeze_payroll_if_intervened=freeze_payroll_if_intervened,
     )
     if after_staff_lock is not None:
         after_staff_lock(cursor)
@@ -443,6 +464,7 @@ def lock_terms_facts_for_apply(
     preflight_staff_ids: tuple[int, ...],
     *,
     office_first_schedule: bool = False,
+    freeze_payroll_if_intervened: bool = False,
 ) -> Callable[[], TermsWorkflowFacts]:
     """Keep the lock order while separating it from downstream fact assembly."""
     order_row = select_order(cursor, case_no, lock=True)
@@ -452,6 +474,7 @@ def lock_terms_facts_for_apply(
     def assemble() -> TermsWorkflowFacts:
         return _assemble_facts(
             cursor, order_row, aggregate_row, lock=True, office_first_schedule=office_first_schedule,
+            freeze_payroll_if_intervened=freeze_payroll_if_intervened,
         )
 
     return assemble
@@ -582,6 +605,7 @@ def _assemble_facts(
     lock: bool,
     omit_preassignment_downstream: bool = False,
     omit_payroll_details: bool = False,
+    freeze_payroll_if_intervened: bool = False,
     proposed_terms: OrderTerms | None = None,
     office_first_schedule: bool = False,
     floor_fee_correction: bool = False,
@@ -652,6 +676,7 @@ def _assemble_facts(
     confirmed_service_date_version, confirmed_service_dates = (
         _select_confirmed_service_dates(cursor, str(order_row["case_no"]), lock)
     )
+    accounting_frozen = False
     if omit_preassignment_downstream and not assignment_rows:
         client_finance = None
         payroll = None
@@ -678,9 +703,14 @@ def _assemble_facts(
                 client_finance = _load_client_finance(cursor, order_row, lock)
     else:
         client_finance = _load_client_finance(cursor, order_row, lock)
+        case_no = str(order_row["case_no"])
+        accounting_frozen = freeze_payroll_if_intervened and _is_accounting_frozen(cursor, case_no, lock)
         payroll = (
-            _load_actual_start_payroll_version(cursor, str(order_row["case_no"]))
-            if omit_payroll_details
+            _load_payroll_version(
+                cursor, case_no, staff_payment_due_date=order_row.get("staff_payment_due_date"),
+                lock=lock and accounting_frozen,
+            )
+            if omit_payroll_details or accounting_frozen
             else _load_payroll(cursor, order_row, assignment_rows, lock)
         )
     lifecycle = _load_lifecycle(cursor, order_row, lock)
@@ -711,9 +741,8 @@ def _assemble_facts(
         confirmed_service_dates,
     )
     if omit_preassignment_downstream and assignment_rows and not omit_payroll_details:
-        if _is_accounting_frozen(cursor, str(order_row["case_no"]), lock):
-            facts = replace(facts, accounting_frozen=True)
-    return facts
+        accounting_frozen = _is_accounting_frozen(cursor, str(order_row["case_no"]), lock)
+    return replace(facts, accounting_frozen=True) if accounting_frozen else facts
 
 
 def _is_accounting_frozen(cursor: Any, case_no: str, lock: bool) -> bool:
@@ -722,15 +751,20 @@ def _is_accounting_frozen(cursor: Any, case_no: str, lock: bool) -> bool:
     return is_case_accounting_intervened(cursor, case_no, lock=lock)
 
 
-def _load_actual_start_payroll_version(cursor, case_no):
+@dataclass(frozen=True, slots=True)
+class _UnchangedPayrollFacts(ActualStartPayrollVersionFacts):
+    staff_payment_due_date: date | None
+
+
+def _load_payroll_version(cursor, case_no, *, staff_payment_due_date: date | None, lock: bool):
     cursor.execute(
-        "SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s",
+        "SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s" + (" FOR UPDATE" if lock else ""),
         (case_no,),
     )
     row = cursor.fetchone()
     if not isinstance(row, Mapping):
         raise ValueError("payroll_bootstrap_required")
-    return ActualStartPayrollVersionFacts(int(row["aggregate_version"]))
+    return _UnchangedPayrollFacts(int(row["aggregate_version"]), staff_payment_due_date)
 
 
 def _validate_preassignment_downstream_state(
@@ -1176,11 +1210,22 @@ def _load_payroll(cursor, order_row, assignment_rows, lock, *, allow_missing_pay
     )
     assignment_ids = tuple(int(row["id"]) for row in assignment_rows)
     ancestry = _select_payroll_assignment_ancestry(cursor, case_no, assignment_rows, lock)
-    rate_rows = _select_assignment_rates(cursor, assignment_ids, lock)
-    adjustment_ids = tuple(sorted(set(assignment_ids) | {
+    payroll_lineage_ids = tuple(sorted(set(assignment_ids) | {
         ancestor for same_staff in ancestry.values() for ancestor in same_staff
     }))
-    adjustments = _select_payroll_adjustments(cursor, adjustment_ids, lock)
+    rate_rows = _select_assignment_rates(cursor, assignment_ids, lock)
+    directly_rated = {int(row["assignment_id"]) for row in rate_rows}
+    frozen_leave_ids = _select_frozen_leave_rate_inheritance(
+        cursor,
+        tuple(assignment_id for assignment_id in assignment_ids
+              if assignment_id not in directly_rated and ancestry.get(assignment_id)),
+        lock,
+    )
+    inherited_rate_ids = tuple(sorted({
+        ancestor for assignment_id in frozen_leave_ids for ancestor in ancestry[assignment_id]
+    } - directly_rated))
+    rate_rows += _select_assignment_rates(cursor, inherited_rate_ids, lock)
+    adjustments = _select_payroll_adjustments(cursor, payroll_lineage_ids, lock)
     obligations = _select_staff_obligations(cursor, case_no, lock)
     rate_override = load_explicit_case_service_rate(cursor, case_no, lock=lock)
     from infrastructure.mysql.pricing_configuration_repository import load_case_pricing, payroll_tiers
@@ -1196,6 +1241,7 @@ def _load_payroll(cursor, order_row, assignment_rows, lock, *, allow_missing_pay
         rate_override,
         ancestry,
         allow_missing_payroll_rates=allow_missing_payroll_rates,
+        frozen_leave_ids=frozen_leave_ids,
         subsidy_hour_cap=pricing.subsidy_hours if pricing is not None else None,
     )
     if pricing is not None:
@@ -1298,11 +1344,32 @@ def _select_case_payroll_policy(cursor, case_no, lock, *, required):
     )
 
 
+def _select_frozen_leave_rate_inheritance(cursor, assignment_ids, lock):
+    rows = _select_for_assignment_ids(
+        cursor,
+        "SELECT assignment.id FROM case_staff_assignments assignment "
+        "JOIN scheduling_generations generation ON generation.id=assignment.generation_id "
+        "JOIN scheduling_leave_substitution_receipts receipt "
+        "ON receipt.case_no=generation.case_no "
+        "AND receipt.resulting_generation_number=generation.generation_number "
+        "AND receipt.resulting_scheduling_version=generation.resulting_aggregate_version "
+        "AND receipt.resulting_payroll_version=receipt.expected_payroll_version "
+        "WHERE assignment.id IN ({}) ORDER BY assignment.id",
+        assignment_ids,
+        lock,
+    )
+    return frozenset(int(row["id"]) for row in rows)
+
+
 def _select_assignment_rates(cursor, assignment_ids, lock):
     return _select_for_assignment_ids(
         cursor,
-        "SELECT assignment_id,policy_version,policy_kind,hourly_rate_ntd "
-        "FROM assignment_payroll_rate_snapshots WHERE assignment_id IN ({})",
+        "SELECT rate.assignment_id,rate.policy_version,rate.policy_kind,rate.hourly_rate_ntd,"
+        "generation.generation_number "
+        "FROM assignment_payroll_rate_snapshots rate "
+        "JOIN case_staff_assignments assignment ON assignment.id=rate.assignment_id "
+        "JOIN scheduling_generations generation ON generation.id=assignment.generation_id "
+        "WHERE rate.assignment_id IN ({})",
         assignment_ids,
         lock,
     )
@@ -1354,6 +1421,7 @@ def _payroll_source(
     ancestry=None,
     *,
     allow_missing_payroll_rates: bool = False,
+    frozen_leave_ids: frozenset[int] = frozenset(),
     subsidy_hour_cap: Decimal | None = None,
 ):
     effective_case_policy = (
@@ -1366,16 +1434,25 @@ def _payroll_source(
         else case_policy
     )
     rates = {int(row["assignment_id"]): row for row in rate_rows}
+    source_terms = []
+    for row in assignment_rows:
+        assignment_id = int(row["id"])
+        same_staff_ancestors = (ancestry or {}).get(assignment_id, ())
+        rate = _resolve_assignment_rate(
+            assignment_id, rates, same_staff_ancestors,
+            inheritance_confirmed=assignment_id in frozen_leave_ids,
+        )
+        if rate is None:
+            if allow_missing_payroll_rates:
+                continue
+            raise ValueError("payroll_rate_policy_not_found")
+        source_terms.append(_source_assignment_terms(
+            row, rate, adjustments, effective_case_policy, same_staff_ancestors,
+        ))
     source = PayrollTermsSourceFacts(
         case_no=str(order_row["case_no"]),
         payroll_version=int(account_row["aggregate_version"]),
-        source_terms=tuple(
-            _source_assignment_terms(
-                row, rates, adjustments, effective_case_policy, ancestry
-            )
-            for row in assignment_rows
-            if not allow_missing_payroll_rates or int(row["id"]) in rates
-        ),
+        source_terms=tuple(source_terms),
         existing_obligations=tuple(
             _staff_obligation(row) for row in obligations
         ),
@@ -1400,13 +1477,24 @@ def _payroll_source(
     return source
 
 
+def _resolve_assignment_rate(assignment_id, rates, same_staff_ancestors, *, inheritance_confirmed: bool):
+    direct = rates.get(assignment_id)
+    if direct is not None or not inheritance_confirmed:
+        return direct
+    # An accounting-frozen schedule replacement deliberately writes no Payroll
+    # snapshot. Inherit only a unique latest snapshot from this payment family.
+    inherited = [rates[ancestor] for ancestor in same_staff_ancestors if ancestor in rates]
+    if not inherited:
+        return None
+    latest_generation = max(int(rate["generation_number"]) for rate in inherited)
+    latest = [rate for rate in inherited if int(rate["generation_number"]) == latest_generation]
+    return latest[0] if len(latest) == 1 else None
+
+
 def _source_assignment_terms(
-    row, rates, adjustments, rate_override=None, ancestry=None
+    row, rate, adjustments, rate_override, same_staff_ancestors,
 ):
     assignment_id = int(row["id"])
-    rate = rates.get(assignment_id)
-    if not isinstance(rate, Mapping):
-        raise ValueError("payroll_rate_policy_not_found")
     return SourceAssignmentPayrollTerms(
         assignment_id,
         int(row["staff_id"]),
@@ -1422,8 +1510,8 @@ def _source_assignment_terms(
         ),
         (),
         MoneyNTD(sum(adjustments.get(identity, MoneyNTD(0)).amount
-                     for identity in (assignment_id,) + (ancestry or {}).get(assignment_id, ()))),
-        (ancestry or {}).get(assignment_id, ()),
+                     for identity in (assignment_id,) + same_staff_ancestors)),
+        same_staff_ancestors,
         rate_override.hourly_rate if rate_override else (
             MoneyNTD(_integer_ntd(rate["hourly_rate_ntd"])) if rate.get("hourly_rate_ntd") is not None else None
         ),

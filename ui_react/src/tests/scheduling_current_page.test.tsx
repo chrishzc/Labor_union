@@ -14,6 +14,7 @@ import { holidayClient } from '../api/scheduling/holiday_client';
 import { staffMonthlyScheduleClient } from '../api/scheduling/staff_monthly_schedule_client';
 import { schedulingEligibilityCollisionClient } from '../api/scheduling/eligibility_collision_client';
 import { staffAssignmentOptionsClient } from '../api/scheduling/staff_assignment_options_client';
+import { candidateContactPoolClient } from '../api/scheduling/candidate_contact_pool_client';
 import { staffLeaveInboxClient } from '../api/scheduling/staff_leave_inbox_client';
 import { leaveSubstitutionClient } from '../api/scheduling/leave_substitution_client';
 import { sessionClient } from '../api/auth/session_client';
@@ -605,6 +606,27 @@ describe('SchedulingPage query-only presentation', () => {
     expect(screen.getByRole('option', { name: /115000003.*排查客戶乙/ })).toBeInTheDocument();
   });
 
+  it('joins an eligible case from the calendar and opens its matching work in the workbench', async () => {
+    const addCandidates = vi.spyOn(candidateContactPoolClient, 'addCandidates').mockResolvedValue({
+      pool_id: 81, candidate_ids: [82], status: 'recorded',
+    });
+    render(<SchedulingPage />);
+    const select = await screen.findByRole('combobox', { name: '資格查詢案件編號' });
+    await waitFor(() => expect(select).toBeEnabled());
+    fireEvent.change(select, { target: { value: '115000003' } });
+    fireEvent.click(await screen.findByRole('button', { name: '檢查 去敏人員乙 的資格與檔期' }));
+    const add = await screen.findByRole('button', { name: /立即加入該訂單的候選池/ });
+    await waitFor(() => expect(add).toBeEnabled());
+    fireEvent.click(add);
+    const open = await screen.findByRole('button', { name: /前往「待辦看板」開啟媒合工作/ });
+    expect(addCandidates).toHaveBeenCalledOnce();
+    expect(addCandidates).toHaveBeenCalledWith('115000003', [{
+      staff_id: 12, start_date: '2026-08-23', end_date: '2026-08-24',
+    }]);
+    fireEvent.click(open);
+    expect(window.location.hash).toBe('#order-workbench-v2?case=115000003&work=matching');
+  });
+
   it('loads all bounded staff pages and sorts union labels before rendering the complete month axis', async () => {
     vi.mocked(staffDirectoryClient.queryPage)
       .mockResolvedValueOnce({
@@ -673,12 +695,15 @@ describe('SchedulingPage query-only presentation', () => {
   });
 
   it('renders a historical interval as a display-only overlay when the canonical calendar is empty', async () => {
+    const orderDetail = vi.spyOn(ordersQueryClient, 'getOrderDetail').mockRejectedValue(new Error('not required'));
     vi.mocked(schedulingCurrentClient.queryCurrentCalendar).mockResolvedValue(SCHEDULING_PROJECTION_EMPTY);
     vi.mocked(staffMonthlyScheduleClient.query).mockImplementation(async (staffId, year, month) => ({
       staff_id: staffId, year, month,
       days: [
-        { work_date: `${year}-${String(month).padStart(2, '0')}-04`, status: 'historical_assignment', assignment_id: 81, case_no: 'HIS-081', client_name: '歷史客戶', staff_id: staffId, order_status: 'completed', is_work_day: false, is_double_pay: false },
-        { work_date: `${year}-${String(month).padStart(2, '0')}-05`, status: 'historical_assignment', assignment_id: 81, case_no: 'HIS-081', client_name: '歷史客戶', staff_id: staffId, order_status: 'completed', is_work_day: false, is_double_pay: false },
+        { work_date: `${year}-${String(month).padStart(2, '0')}-04`, status: 'historical_assignment', assignment_id: 81, case_no: 'HIS-081', client_name: '歷史客戶', staff_id: staffId, order_status: 'completed', is_work_day: false, is_double_pay: false,
+          order_start_date: null, order_end_date: null, order_actual_start_date: null, order_actual_end_date: null },
+        { work_date: `${year}-${String(month).padStart(2, '0')}-05`, status: 'historical_assignment', assignment_id: 81, case_no: 'HIS-081', client_name: '歷史客戶', staff_id: staffId, order_status: 'completed', is_work_day: false, is_double_pay: false,
+          order_start_date: null, order_end_date: null, order_actual_start_date: null, order_actual_end_date: null },
       ],
       schedule_map: {},
     }));
@@ -691,6 +716,9 @@ describe('SchedulingPage query-only presentation', () => {
     expect(overlay).toHaveAttribute('data-end-day', '5');
     expect(overlay).toHaveTextContent('歷史指派區間（不計入工時）');
     expect(overlay).toHaveTextContent('整案日期不可用');
+    expect(orderDetail).not.toHaveBeenCalled();
+    expect(screen.queryByText(/歷史指派區間未載入/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/位服務人員的排班資料載入失敗/)).not.toBeInTheDocument();
     expect(overlay).not.toHaveClass('span-ghost-clickable');
     if (overlay) fireEvent.click(overlay);
     expect(window.location.hash).toBe('#order-workbench-v2?case=HIS-081&work=service');
@@ -741,6 +769,8 @@ describe('SchedulingPage query-only presentation', () => {
           work_date: date, status, assignment_id: status === 'historical_assignment' ? 82 : null,
           case_no: 'HIS-082', client_name: '歷史月曆客戶', staff_id: staffId,
           order_status: orderStatus, is_work_day: false, is_double_pay: false,
+          order_start_date: plannedStart, order_end_date: plannedEnd,
+          order_actual_start_date: actualStart, order_actual_end_date: actualEnd,
           ...(hasTime && {
             service_date: date, starts_at: `${date}T09:00:00+08:00`, ends_at: `${date}T18:00:00+08:00`,
           }),
@@ -769,7 +799,29 @@ describe('SchedulingPage query-only presentation', () => {
     expect(parseFloat(bar.style.width)).toBeCloseTo((endColumn - startColumn) / 36 * 100, 5);
     fireEvent.click(bar);
     expect(window.location.hash).toContain('&work=service');
+    expect(orderDetail).not.toHaveBeenCalled();
+  });
+
+  it('falls back once per historical case only when an older monthly response omits date fields', async () => {
+    const orderDetail = vi.spyOn(ordersQueryClient, 'getOrderDetail')
+      .mockRejectedValue(new Error('older detail inaccessible'));
+    vi.mocked(schedulingCurrentClient.queryCurrentCalendar).mockResolvedValue(SCHEDULING_PROJECTION_EMPTY);
+    vi.mocked(staffMonthlyScheduleClient.query).mockImplementation(async (staffId, year, month) => ({
+      staff_id: staffId, year, month,
+      days: staffId !== 11 ? [] : [4, 5].map(day => ({
+        work_date: `${year}-${String(month).padStart(2, '0')}-0${day}`,
+        status: 'historical_assignment', assignment_id: 81, case_no: 'HIS-OLD',
+        client_name: '舊版客戶', staff_id: staffId, is_work_day: false, is_double_pay: false,
+      })),
+      schedule_map: {},
+    }));
+
+    render(<SchedulingPage />);
+
+    expect(await screen.findByRole('button', { name: /HIS-OLD.*整案日期不可用/ })).toBeInTheDocument();
     expect(orderDetail).toHaveBeenCalledTimes(1);
+    expect(orderDetail.mock.calls[0][0]).toBe('HIS-OLD');
+    expect(screen.queryByText(/歷史指派區間未載入/)).not.toBeInTheDocument();
   });
 
   it('keeps a historical overnight continuation separate from formal shifts for the same assignment', async () => {
@@ -1261,6 +1313,28 @@ describe('SchedulingPage query-only presentation', () => {
     fireEvent.change(slider, { target: { value: '720' } });
     expect(grid.scrollLeft).toBe(720);
     expect(header.scrollLeft).toBe(720);
+  });
+
+  it('保留缺每日時段的正式班表且不將該月嫂標記為查詢失敗', async () => {
+    vi.mocked(schedulingCurrentClient.queryCurrentCalendar).mockImplementation(async query => ({
+      ...SCHEDULING_PROJECTION_READY, staff_id: query.staffId,
+      range_start: query.rangeStart, range_end: query.rangeEnd,
+      assignments: SCHEDULING_PROJECTION_READY.assignments.map(assignment => ({
+        ...assignment,
+        first_service_at: '2026-08-01T00:00:00+08:00',
+        completion_at: '2026-08-02T23:59:59+08:00',
+      })),
+      days: SCHEDULING_PROJECTION_READY.days.map(day => ({ ...day, entries: day.entries.map(entry => ({
+        ...entry, service_start_at: null, service_end_at: null,
+      })) })),
+    }));
+    render(<SchedulingPage />);
+
+    const orderBar = (await screen.findAllByTitle(/CASE-SCH-001.*未設定每日時段/))[0];
+    expect(orderBar).toBeEnabled();
+    expect(orderBar).toHaveTextContent('未設定每日時段');
+    expect(orderBar).not.toHaveAttribute('title', expect.stringContaining('00:00–23:59'));
+    expect(screen.queryByText(/位服務人員的排班資料載入失敗/)).not.toBeInTheDocument();
   });
 
   it('將同案服務與排休日合併為單一連續訂單條，並完整顯示客戶姓名、案件編號、起訖日期與每日時段', async () => {

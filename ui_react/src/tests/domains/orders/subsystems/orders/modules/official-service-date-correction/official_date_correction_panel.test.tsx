@@ -263,7 +263,28 @@ describe('official date correction panel', () => {
       preview_fingerprint: 'a'.repeat(64),
     }), '原正式日期登錄錯誤', 'issue346-key');
     expect(mocks.query).toHaveBeenCalledTimes(2);
-    expect(screen.getByRole('status')).toHaveTextContent('排班日期已更正');
+    expect(screen.getByRole('status')).toHaveTextContent('排班日期已更正；重新查詢週報即可看到新週的服務工時。');
+  });
+
+  it('keeps the confirmed accounting freeze reminder after reopening the saved schedule readback', async () => {
+    const reminder = '已凍結帳務，排班日期已更新但未重算金額。';
+    mocks.query.mockReset().mockResolvedValueOnce(original)
+      .mockRejectedValueOnce(new Error('連線中斷')).mockResolvedValueOnce(changed);
+    mocks.apply.mockResolvedValueOnce({
+      case_no: 'ISSUE-346', order_version: 2, scheduling_version: 2, generation_id: 12,
+      effective_assignments: [{ assignment_id: 14, service_dates: ['2026-09-19', '2026-09-21'] }],
+      preview_fingerprint: 'a'.repeat(64),
+      accounting_freeze_reminder: reminder,
+    });
+    render(<OrderOfficialDateCorrectionPanel caseNo="ISSUE-346" />);
+    fireEvent.click(await screen.findByRole('button', { name: '服務日期 2026-09-20' }));
+    fireEvent.click(screen.getByRole('button', { name: '服務日期 2026-09-21' }));
+    fireEvent.click(screen.getByRole('button', { name: '儲存更正' }));
+    const retryRead = await screen.findByRole('button', { name: '只重新讀取更正結果' });
+    expect(screen.queryByText(/已凍結帳務/)).not.toBeInTheDocument();
+    fireEvent.click(retryRead);
+    expect(await screen.findByText(/已凍結帳務，排班日期已更新但未重算金額/)).toBeVisible();
+    expect(mocks.apply).toHaveBeenCalledTimes(1);
   });
 
   it('reuses the original correction when the response was lost', async () => {

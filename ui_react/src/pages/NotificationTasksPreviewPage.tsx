@@ -39,7 +39,7 @@ const DELIVERY_LABELS: Record<string, string> = {
 };
 const PRIMARY:Record<NotificationSource,string> = {
   registration:'查看申請',identity:'審核身分綁定',
-  staff_profile:'審核月嫂資料異動',import_fields:'前往客戶名冊修正',
+  staff_application:'審核新月嫂申請',staff_profile:'審核月嫂資料異動',import_fields:'前往客戶名冊修正',
   customer_binding:'查看人工提醒方式',staff_binding:'查看人工提醒方式',
   followup:'查看月嫂回覆',recommendation:'開啟案件工作區',service_start:'處理換人交接',
   deposit:'發送繳費提醒',payment_receipt:'前往帳務確認',group:'查看建群指令',overdue:'發送提醒',

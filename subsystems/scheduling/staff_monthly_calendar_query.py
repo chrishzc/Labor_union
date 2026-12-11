@@ -31,6 +31,13 @@ def _as_date(value: Any) -> date | None:
     return None
 
 
+def _historical_order_dates(row: dict) -> dict[str, str | None]:
+    return {
+        f"order_{key}": value.isoformat() if (value := _as_date(row.get(key))) else None
+        for key in ("start_date", "end_date", "actual_start_date", "actual_end_date")
+    }
+
+
 def _coerce_bool(value: Any) -> bool:
     if value is None:
         return False
@@ -208,6 +215,7 @@ def get_staff_monthly_calendar_schedule(
                 """
                 SELECT csa.id AS assignment_id,csa.case_no,csa.staff_id,
                        csa.assigned_start_date,csa.assigned_end_date,
+                       o.start_date,o.end_date,o.actual_start_date,o.actual_end_date,
                        c.name AS client_name,o.status AS order_status,s.name AS staff_name,
                        (SELECT JSON_EXTRACT(receipt.result_snapshot,'$.historical_service_time')
                         FROM historical_order_pairing_evidence evidence
@@ -271,6 +279,7 @@ def get_staff_monthly_calendar_schedule(
                         "is_work_day": False,
                         "is_double_pay": False,
                         "notes": "歷史指派區段",
+                        **_historical_order_dates(row),
                     }
                     _append_shift(grouped_rows, item, terms_row, service_date, month_start, month_end)
 
@@ -454,7 +463,7 @@ def get_staff_monthly_calendar_schedule(
                     str(row["block_kind"]),
                     start_date,
                     end_date,
-                    row["reason"],
+                    row["reason"] or "",
                 )
                 current_date = max(fact.start_date, month_start)
                 final_date = min(fact.end_date or month_end, month_end)
@@ -516,6 +525,7 @@ def get_staff_monthly_calendar_schedule(
                         "staff_id": staff_id,
                         "staff_name": reservation["staff_name"],
                         "order_status": reservation["order_status"],
+                        **_historical_order_dates(reservation),
                     })
                     schedule_map.setdefault(day.day, summary)
 

@@ -209,18 +209,21 @@ def _current_terms_from_facts(
     funding = None
     eligibility = None
     if pricing is not None:
-        hours = Decimal(str(facts.service_hours_per_day))
-        funding = ClientCaseFunding(str(order["case_no"]), facts.identity_status, hours * len(facts.charge_days),
+        funding = ClientCaseFunding(str(order["case_no"]), facts.identity_status, facts.total_charge_hours,
             pricing.subsidy_hours, calculate_case_total_amount(pricing,
-                tuple((hours, False) for day in facts.charge_days), facts.floor_fee.amount),
+                tuple((day.hours(facts.service_hours_per_day), False) for day in facts.charge_days), facts.floor_fee.amount),
             facts.existing_subsidy_return_count > 0, facts.floor_fee.amount)
-        eligibility = pricing.is_full_subsidy(funding.service_hours, floor_fee=facts.floor_fee.amount)
+        if any(day.service_hours is not None for day in facts.charge_days):
+            eligibility = pricing.is_full_subsidy_for_schedule(facts.charge_volume, floor_fee=facts.floor_fee.amount)
+        else:
+            eligibility = pricing.is_full_subsidy(funding.service_hours, floor_fee=facts.floor_fee.amount)
 
     cash = cash if cash is not None else facts.full_subsidy_client_cash
 
     # Cancellation has separate actual-service terms. An incomplete service
     # schedule or inconsistent amounts cannot establish a zero stage.
-    if str(order["status"]) in ('訂單取消', '成立後未服務') or len(facts.charge_days) != int(order['service_days']):
+    agreed_hours = Decimal(str(order["service_hours_per_day"])) * int(order["service_days"])
+    if str(order["status"]) in ('訂單取消', '成立後未服務') or facts.total_charge_hours != agreed_hours:
         return ClientCasePaymentTerms(funding, service_end_date=service_end_date, full_subsidy_eligibility=eligibility,
                                       full_subsidy_client_cash=cash)
     return ClientCasePaymentTerms(funding, confirmed_zero_payment_stages(facts), service_end_date=service_end_date,

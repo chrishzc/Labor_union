@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 from typing import Callable, Literal, Protocol
 
@@ -31,6 +32,7 @@ class OfficialAssignmentDates:
     service_dates: tuple[date, ...]
     staff_name: str = ""
     double_pay_dates: tuple[date, ...] = ()
+    service_hours_overrides: tuple[tuple[date, int], ...] = ()
 
 
 MonetaryBlocker = Literal[
@@ -83,6 +85,7 @@ class OfficialDateFacts:
     payroll_version: int | None = None
     monetary_blockers: tuple[MonetaryBlocker, ...] = ()
     history: tuple[OfficialDateHistoryRecord, ...] = ()
+    accounting_frozen: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +101,10 @@ class OfficialDatePreview:
     fingerprint: PreviewFingerprint
     finance_impact: str = "no_op"
     payroll_impact: str = "no_op"
+
+    @property
+    def accounting_freeze_reminder(self) -> str | None:
+        return ACCOUNTING_FREEZE_REMINDER if self.facts.accounting_frozen else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -400,6 +407,32 @@ class OfficialServiceDateCorrectionWorkflow:
             return receipt
 
 
+def _service_hours_for_dates(dates, overrides, default_hours) -> float | int:
+    return sum(overrides.get(day, default_hours) for day in dates)
+
+
+def _official_service_day_count(facts: OfficialDateFacts) -> int:
+    days = tuple(day for item in facts.assignments for day in item.service_dates)
+    if len(days) != len(set(days)):
+        raise ValueError("official_date_schedule_incomplete")
+    if any(item.service_hours_overrides for item in facts.assignments):
+        actual = sum(Decimal(str(_service_hours_for_dates(
+            item.service_dates, dict(item.service_hours_overrides), facts.hours_per_day,
+        ))) for item in facts.assignments)
+        if actual != Decimal(str(facts.hours_per_day)) * facts.service_days:
+            raise ValueError("official_date_schedule_incomplete")
+        return len(days)
+    if len(days) != facts.service_days:
+        raise ValueError("official_date_schedule_incomplete")
+    return facts.service_days
+
+
+def _moved_service_hours(source: OfficialAssignmentDates, new_dates: tuple[date, ...]):
+    shared = set(source.service_dates) & set(new_dates)
+    replace_days = dict(zip(sorted(set(source.service_dates) - shared), sorted(set(new_dates) - shared), strict=True))
+    return tuple(sorted((replace_days.get(day, day), hours) for day, hours in source.service_hours_overrides))
+
+
 def _attribution_preview(facts, terms, payable_versions, change, manual_amounts=(), funding=AttributionFundingFacts()):
     if facts.order_status not in {"訂單成立", "服務中", "訂單完成"} or facts.actual_start_date is None:
         raise ValueError("service_attribution_status_blocked")
@@ -408,8 +441,7 @@ def _attribution_preview(facts, terms, payable_versions, change, manual_amounts=
     if facts.service_data_locked and facts.order_status != "訂單完成":
         raise ValueError("service_attribution_status_blocked")
     official_days = tuple(day for item in facts.assignments for day in item.service_dates)
-    if len(official_days) != facts.service_days or len(set(official_days)) != facts.service_days:
-        raise ValueError("official_date_schedule_incomplete")
+    day_count = _official_service_day_count(facts)
     if "source_rate_snapshot_missing_or_ambiguous" in facts.monetary_blockers:
         raise ValueError("service_attribution_source_rate_required")
     selected = tuple(move.source_date for move in change.moves) if change.moves else change.service_dates
@@ -443,13 +475,17 @@ def _attribution_preview(facts, terms, payable_versions, change, manual_amounts=
         day_moves = tuple(AttributionDayMove(change.source_assignment_id, change.staff_id, old, new, target_id)
                           for old, new in zip(selected, replacement))
     resulting_dates = (set(official_days) - set(selected)) | set(replacement)
-    if len(resulting_dates) != facts.service_days:
+    if len(resulting_dates) != day_count:
         raise ValueError("official_date_service_days_changed")
     if change.scope == "upcoming" and facts.order_status == "服務中" and min(resulting_dates) != min(official_days):
         raise ValueError("official_date_actual_start_change_unsupported")
     if terms.payroll is None:
         raise ValueError("service_attribution_payroll_required")
     segment_days = {(item.assignment_id, item.staff_id): set(item.service_dates) for item in facts.assignments}
+    original_hours = {day: hours for item in facts.assignments for day, hours in item.service_hours_overrides}
+    overrides = {day: hours for day, hours in original_hours.items() if day not in selected}
+    overrides.update({move.replacement_date: original_hours[move.source_date] for move in day_moves
+                      if move.source_date in original_hours})
     affected = set(funding.pending_staff)
     changed = False
     for move in day_moves:
@@ -481,8 +517,9 @@ def _attribution_preview(facts, terms, payable_versions, change, manual_amounts=
         AssignmentCandidate(
             f"service-attribution:{facts.case_no}:{facts.scheduling_version + 1}:{index}",
             assignment_id, staff_id, index, days[0], days[-1], days,
-            len(days) * facts.hours_per_day,
+            _service_hours_for_dates(days, overrides, facts.hours_per_day),
             double_pay_dates=tuple(day for day in days if day in effective_flags),
+            service_hours_overrides=tuple((day, overrides[day]) for day in days if day in overrides),
         )
         for index, (assignment_id, staff_id, days) in enumerate(
             sorted(segments, key=lambda item: (item[2][0], item[1])), start=1,
@@ -619,7 +656,8 @@ def _funding_review(facts, terms, versions, manual_amounts, accounting, *, selec
     assignments = tuple(AssignmentCandidate(
         str(item.assignment_id), item.assignment_id, item.staff_id, item.sequence,
         item.service_dates[0], item.service_dates[-1], item.service_dates,
-        len(item.service_dates) * facts.hours_per_day, double_pay_dates=item.double_pay_dates,
+        _service_hours_for_dates(item.service_dates, dict(item.service_hours_overrides), facts.hours_per_day),
+        double_pay_dates=item.double_pay_dates, service_hours_overrides=item.service_hours_overrides,
     ) for item in facts.assignments)
     scheduling = SchedulingGenerationCandidate(facts.case_no, facts.generation_number, facts.scheduling_version,
                                                facts.scheduling_version, (), assignments, ())
@@ -720,7 +758,8 @@ def _preview(facts: OfficialDateFacts, selections: tuple[OfficialDateSelection, 
         if len(dates) != len(source[assignment_id].service_dates):
             raise ValueError("official_date_service_days_changed")
         all_dates.extend(dates)
-    if len(set(all_dates)) != facts.service_days or len(all_dates) != facts.service_days:
+    day_count = _official_service_day_count(facts)
+    if len(set(all_dates)) != day_count or len(all_dates) != day_count:
         raise ValueError("official_date_service_days_changed")
     if facts.actual_start_date is None or min(all_dates) != min(
         day for item in facts.assignments for day in item.service_dates
@@ -738,11 +777,16 @@ def _preview(facts: OfficialDateFacts, selections: tuple[OfficialDateSelection, 
         "generation_id": facts.generation_id,
         "source": _selection_payload(tuple(OfficialDateSelection(a.assignment_id, a.service_dates) for a in facts.assignments)),
         "proposed": _selection_payload(ordered),
+        **({"effective_service_hours": tuple(
+            (item.assignment_id, tuple((day.isoformat(), hours) for day, hours in item.service_hours_overrides))
+            for item in facts.assignments
+        )} if any(item.service_hours_overrides for item in facts.assignments) else {}),
         "service_data_locked": facts.service_data_locked,
         "actual_end_date": facts.actual_end_date.isoformat() if facts.actual_end_date else None,
         "monetary_change_blocker": facts.monetary_change_blocker,
         "client_finance_version": facts.client_finance_version,
         "payroll_version": facts.payroll_version,
+        **({"accounting_frozen": True} if facts.accounting_frozen else {}),
     }))
 
 
@@ -763,7 +807,8 @@ def _candidate(preview: OfficialDatePreview) -> SchedulingGenerationCandidate:
             assigned_start_date=selected[a.assignment_id][0],
             assigned_end_date=selected[a.assignment_id][-1],
             service_dates=selected[a.assignment_id],
-            actual_hours=len(selected[a.assignment_id]) * facts.hours_per_day,
+            actual_hours=_service_hours_for_dates(a.service_dates, dict(a.service_hours_overrides), facts.hours_per_day),
+            service_hours_overrides=_moved_service_hours(a, selected[a.assignment_id]),
         ) for a in facts.assignments),
         buffers=(),
     )

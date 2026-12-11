@@ -207,6 +207,23 @@ def test_assignment_plan_frozen_skips_downstream_ports_and_preserves_zero_versio
     )
     assert orders_cand.payload.staff_payment_due_date == due_day
 
+    from infrastructure.mysql.order_terms_read_model import _load_payroll_version
+    from types import SimpleNamespace
+
+    def read_locked_version(statement, params):
+        assert statement.endswith(" FOR UPDATE")
+        assert params == ("CASE-1",)
+
+    cursor = SimpleNamespace(execute=read_locked_version, fetchone=lambda: {"aggregate_version": 0})
+    unchanged_payroll = _load_payroll_version(cursor, "CASE-1", staff_payment_due_date=due_day, lock=True)
+    frozen_schedule_only = replace(frozen_facts, payroll=unchanged_payroll)
+    schedule = SimpleNamespace(case_no="CASE-1", generation_number=3,
+                               assignments=(SimpleNamespace(service_dates=(service_day,), actual_hours=8.0),))
+    orders_with_unchanged_payroll = build_orders_assignment_impact(
+        frozen_schedule_only, schedule, candidate, datetime(2026, 8, 1, 12, tzinfo=TAIPEI_TIME_ZONE),
+    )
+    assert orders_with_unchanged_payroll == orders_cand
+
     # Verify _receipt_values + _stored_receipt round-trip with expected=resulting=0
     receipt = AssignmentPlanReceipt("CASE-1", 4, 3, 5, 0, 0, (), ("assignment:1",), fingerprint_payload({"p": 1}), accounting_freeze_reminder=ACCOUNTING_FREEZE_REMINDER)
     context = AssignmentPlanPersistenceContext(

@@ -36,6 +36,7 @@ def test_repository_ignores_legacy_pay_marker_but_keeps_payroll_adjustment_block
     from infrastructure.mysql import official_service_date_correction_repository as repository
 
     day = date(2026, 9, 19)
+    monkeypatch.setattr(repository, "is_case_accounting_intervened", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(repository, "select_order", lambda *_args, **_kwargs: {
         "lifecycle_version": 1, "status": "訂單完成", "actual_start_date": day,
         "service_data_locked": True, "service_days": 1, "service_hours_per_day": 8,
@@ -85,18 +86,21 @@ class _Workflow:
     ("服務中", 1, "official_date_completed_assignment_required"),
     ("訂單完成", 0, "official_date_version_conflict"),
 ])
+@pytest.mark.parametrize("frozen", [False, True])
 def test_date_only_repository_requires_completed_order_and_projected_row(
-    status, rowcount, error, monkeypatch,
+    status, rowcount, error, frozen, monkeypatch,
 ):
     from unittest.mock import MagicMock, Mock
+    import json
     from domains.scheduling.generation import AssignmentIdentityResolution
+    from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
     from infrastructure.mysql import official_service_date_correction_repository as repository
     from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
     from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
     from subsystems.orders.official_service_date_correction_workflow import OfficialDateSelection, _candidate, _preview
     from subsystems.orders.terms_workflow import SchedulingReplacementCommand, SchedulingReplacementResult
 
-    facts = _Workflow().query("CASE-1")
+    facts = replace(_Workflow().query("CASE-1"), accounting_frozen=frozen)
     corrected_end = date(2026, 9, 21)
     preview = _preview(facts, (OfficialDateSelection(13, (date(2026, 9, 19), corrected_end)),))
     candidate = _candidate(preview)
@@ -129,6 +133,11 @@ def test_date_only_repository_requires_completed_order_and_projected_row(
         connection.commit.assert_called_once()
         assert receipt.order_version == 2
         assert receipt.effective_dates[0].service_dates[-1] == corrected_end
+        reminder = ACCOUNTING_FREEZE_REMINDER if frozen else None
+        assert receipt.accounting_freeze_reminder == reminder
+        (event,) = [call.args[1] for call in cursor.execute.call_args_list
+                    if call.args[0].startswith("INSERT INTO order_lifecycle_state_events ")]
+        assert json.loads(event[-1]).get("accounting_freeze_reminder") == reminder
 
     order_updates = [call.args[1] for call in cursor.execute.call_args_list
                      if call.args[0].startswith("UPDATE orders ")]
@@ -151,6 +160,7 @@ def _client():
 def test_batch_attribution_previews_and_commits_one_generation_for_four_staff(monkeypatch):
     from unittest.mock import MagicMock
     from subsystems.orders import official_service_date_correction_workflow as module
+    from subsystems.payroll.terms_impact import PayrollTermsSourceFacts
 
     days = tuple(date(2026, 9, day) for day in range(14, 20))
     facts = replace(_Workflow().query("ISSUE-346"), service_days=6, actual_start_date=days[0],
@@ -163,7 +173,10 @@ def test_batch_attribution_previews_and_commits_one_generation_for_four_staff(mo
     monkeypatch.setattr(module, "build_payroll_handover_impact", lambda *_args, **_kwargs: payroll)
     monkeypatch.setattr(module, "_scope_attribution_payroll", lambda value, _affected: value)
     repository = MagicMock()
-    terms = SimpleNamespace(payroll=SimpleNamespace(source_terms=()), order=SimpleNamespace(terms=None))
+    terms = SimpleNamespace(
+        payroll=PayrollTermsSourceFacts(facts.case_no, 0, (), (), date(2026, 10, 15)),
+        order=SimpleNamespace(terms=None),
+    )
     repository.load_attribution.return_value = facts, terms, (), (), module.AttributionFundingFacts()
     repository.replay_attribution.return_value = None
     unit_of_work = MagicMock()
@@ -585,3 +598,56 @@ def test_date_blockers_explain_the_cause_and_next_action(code, reason):
     assert error['code'] == code
     assert reason in error['message']
     assert '請' in error['message']
+
+
+def test_official_date_correction_moves_half_day_without_changing_mixed_hours():
+    from dataclasses import replace
+
+    from subsystems.orders.official_service_date_correction_workflow import (
+        OfficialDateSelection, _candidate, _preview,
+    )
+
+    days = tuple(date(2026, 9, day) for day in range(1, 18))
+    replacement = date(2026, 9, 18)
+    assignment = OfficialAssignmentDates(
+        13, 7, 1, "completed", days,
+        service_hours_overrides=tuple((day, 4) for day in days[-4:]),
+    )
+    facts = replace(
+        _Workflow().query("CASE-MIXED"), service_days=15, hours_per_day=8,
+        actual_start_date=days[0], actual_end_date=days[-1], assignments=(assignment,),
+    )
+    selected = (*days[:-1], replacement)
+    candidate = _candidate(_preview(facts, (OfficialDateSelection(13, selected),)))
+    item, = candidate.assignments
+    assert item.actual_hours == 120
+    assert item.service_dates == selected
+    assert dict(item.service_hours_overrides) == {day: 4 for day in (*days[-4:-1], replacement)}
+
+
+def test_attribution_apply_keeps_leave_conflict_and_explains_the_defer_entry():
+    def blocked(*_args, **_kwargs):
+        raise ValueError("actual_start_leave_outcome_conflict")
+
+    with _client() as client:
+        client.app.dependency_overrides[get_official_service_date_correction_workflow] = lambda: SimpleNamespace(
+            apply_attribution=blocked,
+        )
+        response = client.post(
+            "/api/v1/orders/ISSUE-346/service-attribution/apply",
+            headers={"Idempotency-Key": "confirmed-leave", "X-Correlation-ID": "test-confirmed-leave"},
+            json={
+                "scope": "upcoming", "evidence": "延期", "moves": [{
+                    "source_assignment_id": 13, "source_date": "2026-12-21",
+                    "staff_id": 7, "replacement_date": "2026-12-22",
+                }],
+                "expected_order_version": 1, "expected_scheduling_version": 1,
+                "preview_fingerprint": "a" * 64,
+            },
+        )
+    assert response.status_code == 409
+    error = response.json()["detail"]["error"]
+    assert error["category"] == "conflict"
+    assert error["code"] == "actual_start_leave_outcome_conflict"
+    assert "既有請假或代班的補班日" in error["message"]
+    assert "雙方合意延期" in error["message"]
