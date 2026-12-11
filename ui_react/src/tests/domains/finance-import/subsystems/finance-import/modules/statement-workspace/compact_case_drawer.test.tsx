@@ -2400,3 +2400,19 @@ it.skipIf(!subsidyCoverageContractPath)('隔離 MySQL 期別歧義由正式 API 
   expect(drawer.queryByText(/補助抵充 NT\$/)).not.toBeInTheDocument();
  }finally{request.mockRestore();token.mockRestore();}
 });
+
+
+it.each([false, true])('retains all caregivers in the related-caregiver header with partial payroll %s', async (hasPayroll) => {
+  const base = facts();
+  vi.mocked(financeAccountingClient.query).mockResolvedValue({
+    ...base,
+    staff_items: hasPayroll ? [{...base.staff_items[0], party: '甲月嫂'}] : [],
+  });
+  vi.mocked(ordersQueryClient.getOrderDetail).mockResolvedValue({
+    case_no: caseNo, staff_name: '甲月嫂、乙月嫂', order_status: hasPayroll ? '訂單成立' : '洽談中',
+  } as never);
+  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+  const names = await screen.findByText('甲月嫂、乙月嫂');
+  expect(names).toHaveProperty('tagName', 'DD');
+  expect(names.previousElementSibling).toHaveTextContent('相關月嫂');
+});

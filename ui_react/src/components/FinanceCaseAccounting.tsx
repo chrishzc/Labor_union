@@ -767,8 +767,11 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
       return (items.length?items:[undefined]).map(item=>({item,stage}));
      });
  const unallocatedClientTransactions=data?.transactions.filter(row=>row.item_identity==='unallocated')??[];
- const staff=data?[...new Set(data.staff_items.filter(row=>row.direction==='payable').map(row=>row.party))].join('、'):'';
  const staffItems=data?.staff_items.filter(row=>row.direction==='payable')??[];
+ const staff = [...new Set([
+  ...staffItems.map(row => row.party),
+  ...(state.order?.staff_name?.split('、') ?? []),
+ ].map(name => name.trim()).filter(Boolean))].join('、');
  const pricingTotal=state.pricing?.case_no===initialCase ? state.pricing.impact.case_total_amount : null;
  const staffTransactions=data?.transactions.filter(row=>row.kind==='payout'||staffItems.some(s=>s.identity===row.item_identity))??[];
  const staffPayableTotal=staffItems.reduce((sum,item)=>sum+item.expected_ntd,0);
@@ -1015,7 +1018,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  />
  <dl className="finance-compact-facts" aria-label="案件精簡摘要">
    <div><dt>客戶姓名</dt><dd>{data.client_name||'待確認'}</dd></div>
-   <div><dt>相關月嫂</dt><dd>{staff||state.order?.staff_name||'待確認'}</dd></div>
+   <div><dt>相關月嫂</dt><dd>{staff||'待確認'}</dd></div>
    <div><dt>實際開始</dt><dd>{state.order?.actual_start_date??'待確認'}</dd></div>
    <div><dt>實際結束</dt><dd>{state.order?.actual_end_date??'待確認'}</dd></div>
    <div><dt>聯絡電話</dt><dd>{contactPhone||'未留存'}</dd></div>

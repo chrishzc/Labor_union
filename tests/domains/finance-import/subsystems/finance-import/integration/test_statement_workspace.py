@@ -2359,3 +2359,37 @@ def test_finance_case_list_ongoing_prefilter_preserves_reopened_unknown_and_curs
     failed_numbers = tuple(o.case_no for o in orders if o.case_no not in done | {"CASE-013"})
     assert bounded.unresolved_accounting_count == len(failed_numbers) == 26
     assert bounded.unresolved_accounting_case_nos == failed_numbers[:20]
+
+
+@pytest.mark.parametrize(
+    ("staff_name", "staff_parties", "scheduled_label", "recommended_label", "expected"),
+    [
+        (None, None, None, "U01 甲、U02 乙", "U01 甲、U02 乙"),
+        ("甲、乙", "甲", "U01 甲、U02 乙", None, "甲、乙"),
+        ("乙、甲", "甲、丙", None, None, "甲、丙、乙"),
+        (None, None, "U01 甲、U02 乙", "U03 丙", "U01 甲、U02 乙"),
+    ],
+)
+def test_finance_case_list_keeps_related_caregivers_before_and_after_payroll(
+    staff_name, staff_parties, scheduled_label, recommended_label, expected,
+):
+    from datetime import date
+
+    from subsystems.finance_import.case_list_query import (
+        CaseListAccounting, CaseListFilter, CaseListSource, query_finance_case_list_page,
+    )
+    from subsystems.orders.stage_projection_query import OrderOperationalTimelinePage
+    from subsystems.orders.summary_query import OrderSummaryItem, OrderSummaryPage
+
+    order = OrderSummaryItem(
+        "CASE-001", "合成客戶", "訂單成立", staff_name, None, None, None, None, None, None, None,
+        scheduled_staff_display_label=scheduled_label, recommended_staff_display_label=recommended_label,
+    )
+    page = query_finance_case_list_page(
+        lambda _request: OrderSummaryPage((order,), None, "fixture"),
+        lambda _query: OrderOperationalTimelinePage((), {}, None, ""),
+        lambda _cases: {"CASE-001": CaseListSource(CaseListAccounting(54000, None, False), staff_parties)},
+        CaseListFilter("all", None, "all", date(2026, 12, 2)),
+        query_text=None, after_case_no=None, page_size=20,
+    )
+    assert page.items[0].order.staff_display_label == expected

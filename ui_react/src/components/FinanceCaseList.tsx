@@ -270,7 +270,7 @@ export function FinanceCaseList({
                       <span>實際開始 {order.actual_start_date ?? '待確認'}</span>
                       <small>實際結束 {order.actual_end_date ?? '待確認'}</small>
                     </td>
-                    <td>{order.staff_display_label ?? order.staff_name ?? '待確認'}</td>
+                    <td>{order.staff_display_label ?? order.staff_name ?? order.scheduled_staff_display_label ?? order.recommended_staff_display_label ?? '待確認'}</td>
                     <td className="finance-num">{caseTotal == null ? '—' : money(caseTotal)}</td>
                     <td>
                       <div className="finance-ongoing-item">

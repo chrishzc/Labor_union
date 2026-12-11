@@ -158,7 +158,14 @@ def query_finance_case_list_page(
     unresolved_case_nos: dict[str, None] = {}
 
     def entry(order: OrderSummaryItem, source: CaseListSource | None, failed: bool) -> CaseListEntry:
-        label = (source.staff_parties if source is not None else None) or order.staff_name
+        names = dict.fromkeys(
+            name
+            for value in (source.staff_parties if source is not None else None, order.staff_name)
+            if value
+            for part in value.split("、")
+            if (name := part.strip())
+        )
+        label = "、".join(names) or order.scheduled_staff_display_label or order.recommended_staff_display_label
         return CaseListEntry(
             replace(order, staff_display_label=label),
             source.accounting if source is not None else None,
