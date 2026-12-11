@@ -114,6 +114,11 @@ export function mapStaffPayoutRemediationError(error: unknown): StaffPayoutRemed
   if (error instanceof ApiTimeoutError) return new StaffPayoutRemediationError('STAFF_PAYOUT_TIMEOUT', error.message, true);
   if (error instanceof ApiNetworkError) return new StaffPayoutRemediationError('STAFF_PAYOUT_NETWORK', error.message, true);
   if (error instanceof ApiDecodeError) return new StaffPayoutRemediationError('STAFF_PAYOUT_SCHEMA_MISMATCH', error.message);
-  if (error instanceof ApiHttpError) return new StaffPayoutRemediationError(error.code, staffPayoutBlockerMessage(error.code) ?? error.message, error.retryable, error.status);
+  if (error instanceof ApiHttpError) {
+    const splitReason = error.code === 'staff_subsidy_split_amount_conflict'
+      && error.typedError?.domain_blockers.some(reason => reason !== error.code);
+    const message = splitReason ? error.typedError?.message : staffPayoutBlockerMessage(error.code);
+    return new StaffPayoutRemediationError(error.code, message ?? error.message, error.retryable, error.status);
+  }
   return new StaffPayoutRemediationError('STAFF_PAYOUT_UNKNOWN', extractErrorMessage(error));
 }

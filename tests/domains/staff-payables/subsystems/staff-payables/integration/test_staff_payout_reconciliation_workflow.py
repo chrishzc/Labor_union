@@ -435,7 +435,7 @@ def test_prepare_subsidy_split_allows_uncredited_customer_gross_and_blocks_overp
             "requires_funding_split": 1,
         }]
         obligations = [StaffPayableFacts("obligation:1", 1, MoneyNTD(36000))]
-        bank_rows = [{"id": 1, "format_id": "sinopac"}]
+        bank_rows = [{"id": 1, "format_id": "sinopac", "direction": "outgoing"}]
         return repo._prepare_subsidy_split(_FakeCursor(), bank_rows, obligation_rows, obligations, False)
 
     # 正例：總額 36,000、補助 12,000、客戶應收總額仍為 36,000、已實收自備款 24,000（第二期尚未抵充）

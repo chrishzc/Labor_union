@@ -49,6 +49,7 @@ from subsystems.staff_payables.payout_reconciliation import (
     StaffPayoutSelection,
     StaffSubsidyConfirmation,
     StaffSubsidySplit,
+    StaffSubsidySplitAmountConflict,
     StoredStaffPayoutReceipt,
 )
 
@@ -57,6 +58,7 @@ _PAYOUT_CLASSIFICATIONS = frozenset(
     {"staff_payout", "staff_salary", "staff_legacy_subsidy"}
 )
 _SINOPAC_PAYOUT_FORMATS = frozenset({"sinopac", "legacy"})
+_SUBSIDY_PAYOUT_FORMATS = _SINOPAC_PAYOUT_FORMATS | {"taishin"}
 _RETURN_CLASSIFICATIONS = frozenset({"staff_payout_return", "staff_salary_return", "non_business_review"})
 _RETURN_IDENTITY = re.compile(r"^return:row:(\d+):source:(\d+)$")
 _REVERSAL_IDENTITY = re.compile(
@@ -573,7 +575,7 @@ class MySqlStaffPayoutRepository:
                         raise ValueError('staff_installment_funding_unconfirmed')
                     continue
                 formats = {source['format_id'] for source in bank_rows}
-                if len(formats) != 1 or not formats <= (_SINOPAC_PAYOUT_FORMATS | {'taishin'}):
+                if len(formats) != 1 or not formats <= _SUBSIDY_PAYOUT_FORMATS:
                     raise ValueError('staff_installment_funding_ambiguous')
                 funding = 'client' if formats <= _SINOPAC_PAYOUT_FORMATS else 'subsidy'
                 payable = next(item for item in obligations if item.obligation_identity == row['obligation_identity'])
@@ -680,10 +682,8 @@ class MySqlStaffPayoutRepository:
         from subsystems.staff_payables.payout_reconciliation import StaffSubsidySplit
         if len(obligation_rows) != 1 or len(bank_rows) != 1:
             raise ValueError('staff_subsidy_split_selection_invalid')
-        if bank_rows[0]['format_id'] not in {'sinopac', 'taishin'} and not (
-            bank_rows[0]['format_id'] in _SINOPAC_PAYOUT_FORMATS
-            and obligation_rows[0].get('requires_funding_split')
-        ):
+        if (bank_rows[0].get('format_id') not in _SUBSIDY_PAYOUT_FORMATS
+                or bank_rows[0].get('direction') != 'outgoing'):
             raise ValueError('staff_subsidy_split_bank_source_unconfirmed')
         root, payable = obligation_rows[0], obligations[0]
         case_no = root['case_no']
@@ -703,12 +703,16 @@ class MySqlStaffPayoutRepository:
         if subsidy is None:
             raise ValueError('staff_subsidy_split_amount_missing')
         valid_subsidy = 0 <= subsidy <= total if bank_rows[0]['format_id'] == 'taishin' else 0 <= subsidy < total
-        if total != payable.amount_due.amount or not valid_subsidy or case.scheme_conflict:
-            raise ValueError('staff_subsidy_split_amount_conflict')
+        if total != payable.amount_due.amount:
+            raise StaffSubsidySplitAmountConflict('staff_subsidy_split_total_mismatch')
+        if not valid_subsidy:
+            raise StaffSubsidySplitAmountConflict('staff_subsidy_split_subsidy_out_of_range')
+        if case.scheme_conflict:
+            raise StaffSubsidySplitAmountConflict('staff_subsidy_split_scheme_evidence_conflict')
         if bank_rows[0]['format_id'] in _SINOPAC_PAYOUT_FORMATS and (
             case.customer_paid_ntd is not None and case.customer_paid_ntd > total - subsidy
         ):
-            raise ValueError('staff_subsidy_split_amount_conflict')
+            raise StaffSubsidySplitAmountConflict('staff_subsidy_split_customer_self_pay_exceeded')
         _verify_no_customer_subsidy_refund(cursor, case_no)
         existing = query_staff_funding_portions(cursor, root['obligation_identity'], lock=lock,
             settled_total=project_staff_payable(payable).net_paid.amount, amount_total=total)
@@ -726,7 +730,7 @@ class MySqlStaffPayoutRepository:
             if unconfirmed or sum(paid.values()) != project_staff_payable(payable).net_paid.amount:
                 raise ValueError('staff_installment_funding_unconfirmed')
             if any(paid[p.funding_kind] > p.amount or paid[p.funding_kind] < 0 for p in installments):
-                raise ValueError('staff_subsidy_split_amount_conflict')
+                raise StaffSubsidySplitAmountConflict('staff_subsidy_split_prior_allocation_mismatch')
             remaining = {p.funding_kind: p.amount - paid[p.funding_kind] for p in installments}
         actual = next(item.actual_ntd for item in case.staff_items if item.identity == root['obligation_identity'])
         if actual != project_staff_payable(payable).net_paid.amount:

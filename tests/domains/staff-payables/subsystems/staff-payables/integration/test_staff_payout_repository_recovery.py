@@ -38,7 +38,8 @@ from subsystems.staff_payables.payout_reconciliation import (
 
 
 @pytest.mark.parametrize("rows,obligations,code", [
-    ([{"format_id": "legacy"}], [{}], "staff_subsidy_split_bank_source_unconfirmed"),
+    ([{"format_id": "legacy", "direction": "incoming"}], [{}], "staff_subsidy_split_bank_source_unconfirmed"),
+    ([{"format_id": "unknown", "direction": "outgoing"}], [{}], "staff_subsidy_split_bank_source_unconfirmed"),
     ([{"format_id": "sinopac"}, {"format_id": "taishin"}], [{}], "staff_subsidy_split_selection_invalid"),
     ([{"format_id": "sinopac"}], [{}, {}], "staff_subsidy_split_selection_invalid"),
 ])
