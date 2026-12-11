@@ -690,6 +690,10 @@ def _assemble_facts(
     if office_first_schedule:
         dated_assignments = _service_dates_by_assignment(schedule_rows)
         assignment_rows = tuple(row for row in assignment_rows if row["id"] in dated_assignments)
+    if (omit_preassignment_downstream and assignment_rows and not omit_payroll_details
+            and client_finance is not None and proposed_terms is not None
+            and proposed_terms.service_days < int(order_row["service_days"])):
+        client_finance = load_confirmed_split_cash_for_service_change(cursor, client_finance, lock=lock)
     facts = _facts_from_rows(
         order_row,
         aggregate_row,
@@ -704,11 +708,7 @@ def _assemble_facts(
     )
     if omit_preassignment_downstream and assignment_rows and not omit_payroll_details:
         if _is_accounting_frozen(cursor, str(order_row["case_no"]), lock):
-            finance = facts.client_finance
-            if (finance is not None and proposed_terms is not None
-                    and proposed_terms.service_days < int(order_row["service_days"])):
-                finance = load_confirmed_split_cash_for_service_change(cursor, finance, lock=lock)
-            facts = replace(facts, accounting_frozen=True, client_finance=finance)
+            facts = replace(facts, accounting_frozen=True)
     return facts
 
 
