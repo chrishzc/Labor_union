@@ -19,7 +19,7 @@ import { FinancePage } from '../../../../../../../pages/FinancePage';
 
 const monthlyReport: MonthlyAccountingReport = {
   start_month: '2026-09', end_month: '2026-09', category: 'subsidy', as_of: '2026-09-30',
-  excluded_cases: [], undated_item_count: 0,
+  excluded_cases: [], undated_item_count: 0, prior_overdue_receivable_count: 0, prior_overdue_receivable_ntd: 0, earliest_prior_overdue_month: null,
   rows: [{
     month: '2026-09', expected_in_ntd: 0, received_ntd: 0, remaining_in_ntd: 0,
     expected_out_ntd: 42000, paid_ntd: 0, remaining_out_ntd: 42000,

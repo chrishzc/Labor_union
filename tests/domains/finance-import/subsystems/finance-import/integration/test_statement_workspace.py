@@ -501,6 +501,7 @@ def _monthly_query():
         def recognitions(self,start,end):return ()
         def case_categories(self): return {"S1":"subsidy", "S2":"subsidy", "N1":"non_citizen", "H1":"subsidy"}
         def reporting_cases(self, start, end): return tuple(items)
+        def prior_receivable_cases(self, before): return tuple(items)
         def historical_markers(self): return ("H1",)
         def bank_facts(self, start, end): return (
             AccountingBankFact("bank:1", "2026-10-10", "in", 9000, ("S1",)),
@@ -2408,3 +2409,29 @@ def test_finance_case_list_keeps_related_caregivers_before_and_after_payroll(
         query_text=None, after_case_no=None, page_size=20,
     )
     assert page.items[0].order.staff_display_label == expected
+
+def test_monthly_prior_overdue_excludes_paid_root_category_and_today():
+    from dataclasses import replace
+    from datetime import date
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem
+
+    query, _ = _monthly_query()
+    original_query = query.case_query
+
+    def case_query(case_no):
+        original = original_query(case_no)
+        due = ClientAccountingItem("older", "receivable", "訂金", "客戶", 5000, 1400, True, "1", "2026-08-15")
+        current = replace(due, identity="current", due_date="2026-10-15", expected_ntd=2500, actual_ntd=0)
+        today = replace(due, identity="today", due_date="2026-09-30")
+        return replace(original, client_items=(due, current, today)) if case_no != "S2" else original
+
+    query.case_query = case_query
+    results = query.query("2026-10", "2026-10", "subsidy", today=date(2026, 9, 30))
+    assert results.prior_overdue_receivable_count == 1
+    assert results.prior_overdue_receivable_ntd == 3600
+    assert results.earliest_prior_overdue_month == "2026-08"
+    assert results.rows[0].expected_in_ntd == results.rows[0].remaining_in_ntd == 2500
+    assert [item.identity for item in results.rows[0].items] == ["current"]
+    expanded = query.query("2026-08", "2026-10", "subsidy", today=date(2026, 9, 30))
+    assert expanded.prior_overdue_receivable_count == 0
+    assert expanded.rows[0].remaining_in_ntd == 3600

@@ -45,7 +45,7 @@ const ORDER_PAGE = {
 };
 
 function caseAccounting(caseNo:string):CaseAccounting{return {case_no:caseNo,client_name:'去敏客戶',receivable_ntd:5000,received_ntd:0,payable_ntd:8000,paid_ntd:0,remaining_in_ntd:5000,remaining_out_ntd:8000,pending_warning_count:0,warnings:[],transactions:[],staff_items:[{identity:'OBL-S-1',direction:'payable',label:'月嫂薪資',party:'去敏人員',expected_ntd:8000,actual_ntd:0,remaining_ntd:8000,has_payment:false,version:'3',due_date:null}],client_items:[{identity:caseNo.endsWith('002')?'OBL-C-2':'OBL-C-1',direction:'receivable',label:'訂金',party:'去敏客戶',expected_ntd:5000,actual_ntd:0,remaining_ntd:5000,has_payment:false,version:'2',due_date:'2026-08-01'}]};}
-const monthly:MonthlyAccountingReport={start_month:'2026-08',end_month:'2026-08',category:'subsidy',as_of:'2026-08-31',rows:[],excluded_cases:[],undated_item_count:0};
+const monthly:MonthlyAccountingReport={start_month:'2026-08',end_month:'2026-08',category:'subsidy',as_of:'2026-08-31',rows:[],excluded_cases:[],undated_item_count:0, prior_overdue_receivable_count: 0, prior_overdue_receivable_ntd: 0, earliest_prior_overdue_month: null};
 
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;

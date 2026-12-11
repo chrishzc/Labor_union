@@ -74,6 +74,9 @@ class MonthlyAccountingReport:
     recognition_unavailable_reason: str | None = None
     undated_payable_ntd: int = 0
     undated_items: tuple[MonthlyAccountingItem, ...] = ()
+    prior_overdue_receivable_count: int = 0
+    prior_overdue_receivable_ntd: int = 0
+    earliest_prior_overdue_month: str | None = None
 
 
 @dataclass(frozen=True)
@@ -89,6 +92,7 @@ class MonthlyAccountingSource(Protocol):
     def bank_facts(self, start: date, end: date) -> tuple[AccountingBankFact, ...]: ...
     def historical_markers(self) -> tuple[str, ...]: ...
     def reporting_cases(self, start: date, end: date) -> tuple[str, ...]: ...
+    def prior_receivable_cases(self, before: date) -> tuple[str, ...]: ...
     def recognitions(self, start: date, end: date) -> tuple[AccountingRecognition,...]: ...
 
 
@@ -154,25 +158,32 @@ class MonthlyAccountingQuery:
     def __init__(self, source: MonthlyAccountingSource, case_query):
         self.source, self.case_query = source, case_query
 
-    def _items(self, start: date, end: date, category: str):
+    def _items(self, start: date, end: date, category: str, *, prior_before: date | None = None):
         if category not in {"all", "subsidy", "non_citizen"}:
             raise ValueError("invalid_accounting_category")
         categories = self.source.case_categories()
         excluded = frozenset(self.source.historical_markers())
         selected = {case for case, group in categories.items() if case not in excluded and (category == "all" or category == group)}
-        dated, undated = [], []
-        for case_no in sorted(selected & set(self.source.reporting_cases(start, end))):
+        dated, undated, prior = [], [], []
+        current_cases = selected & set(self.source.reporting_cases(start, end))
+        prior_cases = selected & set(self.source.prior_receivable_cases(prior_before)) if prior_before else set()
+        for case_no in sorted(current_cases | prior_cases):
             case: CaseAccounting = self.case_query(case_no)
             for item in (*case.client_items, *case.staff_items):
                 if not getattr(item, "summary_included", True):
                     continue
                 for projected in _project_items(case_no, case.client_name, item):
-                    (undated if projected.due_date is None else dated).append(projected)
-        return selected, excluded, dated, undated
+                    due = projected.due_date
+                    if prior_before and due is not None and projected.direction == "receivable" and projected.remaining_ntd > 0:
+                        if date.fromisoformat(due) < prior_before:
+                            prior.append(projected)
+                    if case_no in current_cases:
+                        (undated if due is None else dated).append(projected)
+        return selected, excluded, dated, undated, prior
 
     def receivables(self, due_month: str | None, category: str, *, undated_only: bool = False):
         month = month_start(due_month) if due_month else None
-        _, _, dated, undated = self._items(month or date.min, month or date(9999, 12, 1), category)
+        _, _, dated, undated, _ = self._items(month or date.min, month or date(9999, 12, 1), category)
         rows = undated if undated_only else [item for item in dated if not due_month or item.due_date[:7] == due_month]
         return ReceivableAccountingList(due_month, category,
             tuple(sorted((item for item in rows if item.direction == "receivable"), key=lambda item: (item.due_date or "", item.case_no, item.identity))),
@@ -183,7 +194,7 @@ class MonthlyAccountingQuery:
         if start > end or category not in {"all", "subsidy", "non_citizen"}:
             raise ValueError("invalid_accounting_range")
         today = today or datetime.now(TAIPEI_TIME_ZONE).date()
-        selected, excluded, items, undated = self._items(start, end, category)
+        selected, excluded, items, undated, prior = self._items(start, end, category, prior_before=min(start, today))
         banks, seen, cash_unavailable = [], set(), None
         for bank in self.source.bank_facts(start, end):
             if bank.identity in seen:
@@ -237,4 +248,8 @@ class MonthlyAccountingQuery:
         return MonthlyAccountingReport(start_month, end_month, category, today.isoformat(), tuple(months),
             tuple(sorted(excluded)), len(undated), cash_unavailable, tuple(recognitions), recognition_unavailable,
             undated_payable_ntd=sum(item.remaining_ntd for item in undated_payables),
-            undated_items=undated_payables)
+            undated_items=undated_payables,
+            prior_overdue_receivable_count=len(prior),
+            prior_overdue_receivable_ntd=sum(item.remaining_ntd for item in prior),
+            earliest_prior_overdue_month=min((item.due_date[:7] for item in prior if item.due_date is not None), default=None),
+        )

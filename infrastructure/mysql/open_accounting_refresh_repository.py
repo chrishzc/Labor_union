@@ -40,6 +40,23 @@ class MySqlOpenAccountingRefreshRepository:
     def __init__(self, connection: _Connection) -> None:
         self.connection = connection
 
+    def count_root_or_settled(self) -> int:
+        # Aggregate only for the receipt; excluded cases are not loaded or locked for refresh.
+        with MySqlUnitOfWork(self.connection), self.connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT COUNT(*) AS skipped FROM orders o
+                WHERE EXISTS (SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no=o.case_no)
+                   OR (
+                       (EXISTS (SELECT 1 FROM client_obligations c WHERE c.case_no=o.case_no AND c.status='settled')
+                        OR EXISTS (SELECT 1 FROM staff_obligations s WHERE s.case_no=o.case_no AND s.status='settled'))
+                       AND NOT EXISTS (SELECT 1 FROM client_obligations c WHERE c.case_no=o.case_no AND c.status='open')
+                       AND NOT EXISTS (SELECT 1 FROM staff_obligations s WHERE s.case_no=o.case_no AND s.status='open')
+                   )
+                """
+            )
+            return int(cursor.fetchone()["skipped"])
+
     def candidates(self, after: str, limit: int) -> tuple[str, ...]:
         with MySqlUnitOfWork(self.connection), self.connection.cursor() as cursor:
             cursor.execute(

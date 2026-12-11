@@ -70,3 +70,57 @@
   .finance-monthly .finance-forecast-summary { grid-template-columns: 1fr; }
   .finance-forecast-list .finance-heading-actions { margin-left: 0; }
 }
+
+.monthly-flow-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+  gap: .875rem;
+  margin-block: 1rem;
+}
+.monthly-flow-summary {
+  border-radius: .75rem;
+  border: 1px solid #ebded3;
+  padding: 1rem;
+  background: #fff5e9;
+}
+.monthly-flow-summary-receivable {
+  background: #edf8ef;
+  border-color: #d7e9dc;
+}
+.monthly-flow-values {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: .75rem;
+}
+.monthly-flow-values > div {
+  display: grid;
+  gap: .25rem;
+  background: #ffffffba;
+  border-radius: .5rem;
+  padding: .65rem;
+}
+.monthly-flow-summary h3 {
+  margin-top: 0;
+}
+.monthly-flow-summary p {
+  margin-bottom: 0;
+}
+.monthly-flow-overdue {
+  color: #9c3030;
+}
+.monthly-prior-overdue {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .5rem;
+  background: #fff1f1;
+  border-radius: .5rem;
+  padding: .75rem;
+  margin-block: .75rem;
+}
+.monthly-period-pills {
+  margin-block: .75rem;
+}
+.monthly-open-details {
+  margin-block: 1rem;
+}
