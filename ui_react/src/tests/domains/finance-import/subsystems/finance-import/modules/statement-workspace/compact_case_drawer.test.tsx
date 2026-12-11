@@ -1833,7 +1833,7 @@ it('有逐人薪資試算時仍無正式應付，逐人顯示應付狀態',async
  vi.mocked(financeAccountingClient.query).mockResolvedValue({
   ...facts(), historical_stages:true, scheme:'waiting', staff_items:[],
   staff_accounting_availability:[{
-   assignment_id:1,staff_id:7,party:'合成月嫂甲',obligation_identities:[],status:'not_established',
+   assignment_id:1,staff_id:7,staff_union_no:'E007',party:'合成月嫂甲',obligation_identities:[],status:'not_established',
    estimated_amount_ntd:48000,pending_reasons:['historical_payroll_funding_pending'],
    estimated_self_pay_date:null,estimated_subsidy_date:null,
   },{
@@ -1844,13 +1844,13 @@ it('有逐人薪資試算時仍無正式應付，逐人顯示應付狀態',async
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
  const availabilityEl=await screen.findByRole('region',{name:'歷史月嫂應付依據'});
  const availability=within(availabilityEl);
- expect(availability.getByText('合成月嫂甲')).toBeVisible();
+ expect(availability.getByText('E007 合成月嫂甲')).toBeVisible();
  expect(availabilityEl).not.toHaveTextContent('可建帳，尚未同步');
- expect(availability.getByText('合成月嫂甲').parentElement).toHaveTextContent('薪資試算 NT$ 48,000，尚未建帳');
- expect(availability.getByText('合成月嫂乙')).toBeVisible();
+ expect(availability.getByText('E007 合成月嫂甲').parentElement).toHaveTextContent('薪資試算 NT$ 48,000，尚未建帳');
+ expect(availability.getByText('未設定 合成月嫂乙')).toBeVisible();
  expect(availabilityEl).not.toHaveTextContent('應付來源待核對');
  expect(availabilityEl).not.toHaveTextContent('缺少本人的有效計薪費率');
- expect(availability.getByText('合成月嫂乙').parentElement).not.toHaveTextContent('NT$ 48,000');
+ expect(availability.getByText('未設定 合成月嫂乙').parentElement).not.toHaveTextContent('NT$ 48,000');
  const table=screen.getByRole('region',{name:'月嫂薪資與核銷明細，可左右捲動'});
  expect(table).toHaveTextContent('尚未建立月嫂應付明細');
  expect(table).not.toHaveTextContent('NT$ 48,000');
@@ -2045,7 +2045,7 @@ it('多人中一位來源缺項仍保留他人正式應付與原日期',async()=
   ]});
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
  const source=within(await screen.findByRole('region',{name:'歷史月嫂應付依據'}));
- expect(source.getByText('缺項月嫂')).toBeVisible();expect(source.getByText('已確認月嫂')).toBeVisible();
+ expect(source.getByText('未設定 缺項月嫂')).toBeVisible();expect(source.getByText('未設定 已確認月嫂')).toBeVisible();
  expect(source.queryByText('已有正式應付')).not.toBeInTheDocument();
  expect(source.queryByText('應付來源待核對')).not.toBeInTheDocument();
  expect(source.queryByText('缺少歷史服務量依據。')).not.toBeInTheDocument();
@@ -2076,8 +2076,8 @@ it.each([false,true])('兩入口對唯一結束日來源 %s 保留正式應付�
  await waitFor(()=>expect(screen.getAllByRole('region',{name:'歷史月嫂應付依據'})).toHaveLength(2));
  for(const region of screen.getAllByRole('region',{name:'歷史月嫂應付依據'})){
   const source=within(region);
-  expect(source.getByText('來源待核對月嫂')).toBeVisible();
-  expect(source.getByText('其他正式月嫂')).toBeVisible();
+  expect(source.getByText(/來源待核對月嫂$/)).toBeVisible();
+  expect(source.getByText(/其他正式月嫂$/)).toBeVisible();
   expect(source.queryByText(/自備款預計付款日/)).not.toBeInTheDocument();
   if(unique)expect(source.getByText('補助款預計付款日 2027-02-15')).toBeVisible();
   else{
@@ -2406,13 +2406,13 @@ it.each([false, true])('retains all caregivers in the related-caregiver header w
   const base = facts();
   vi.mocked(financeAccountingClient.query).mockResolvedValue({
     ...base,
-    staff_items: hasPayroll ? [{...base.staff_items[0], party: '甲月嫂'}] : [],
+    staff_items: hasPayroll ? [{...base.staff_items[0], party: '甲月嫂', staff_id: 71, staff_union_no: 'E071'}] : [],
   });
   vi.mocked(ordersQueryClient.getOrderDetail).mockResolvedValue({
-    case_no: caseNo, staff_name: '甲月嫂、乙月嫂', order_status: hasPayroll ? '訂單成立' : '洽談中',
+    case_no: caseNo, staff_name: '甲月嫂、乙月嫂', staff_display_label: 'E071 甲月嫂、E072 乙月嫂', order_status: hasPayroll ? '訂單成立' : '洽談中',
   } as never);
   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
-  const names = await screen.findByText('甲月嫂、乙月嫂');
+  const names = await screen.findByText('E071 甲月嫂、E072 乙月嫂');
   expect(names).toHaveProperty('tagName', 'DD');
   expect(names.previousElementSibling).toHaveTextContent('相關月嫂');
 });
