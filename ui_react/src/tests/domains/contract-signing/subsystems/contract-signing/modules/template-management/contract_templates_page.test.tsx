@@ -127,6 +127,61 @@ describe('ContractTemplatesPage', () => {
     expect(client.save).toHaveBeenCalledTimes(1);
     expect(sessionStorage.getItem('contract-template-pending-command')).toBeNull();
   });
+
+  it('reads the current catalog after a stale activation, then requires a new confirmation', async () => {
+    const competing = { ...nextVersion, version_id: 'v_' + '2'.repeat(32), number: 2, filename: '另位承辦啟用.xlsx' };
+    const current = { ...savedCatalog, catalog_version: 3, active_version_id: competing.version_id, versions: [...savedCatalog.versions, competing] };
+    vi.mocked(client.query).mockResolvedValueOnce(savedCatalog).mockResolvedValueOnce(current);
+    vi.mocked(client.read).mockResolvedValueOnce(original).mockResolvedValueOnce({ ...original, filename: nextVersion.filename });
+    vi.mocked(client.activate).mockRejectedValueOnce(new ApiHttpError(409, 'contract_template_catalog_stale', '模板目錄已更新'))
+      .mockResolvedValueOnce({ catalog: { ...current, active_version_id: nextVersion.version_id, catalog_version: 4 }, version_id: nextVersion.version_id, replayed: false });
+    page(); await ready();
+    fireEvent.click(screen.getAllByRole('button', { name: '版本清單' })[0]!);
+    const history = screen.getByRole('dialog', { name: '模板版本清單' });
+    fireEvent.click(within(history).getAllByRole('button', {name: '查看'})[0]!);
+    await screen.findByText(nextVersion.filename, {selector: '.ctm-file strong'});
+
+    const activate = () => {
+      fireEvent.click(screen.getByRole('button', { name: '啟用此版本' }));
+      fireEvent.click(within(screen.getByRole('dialog', { name: '啟用此模板版本？' })).getByRole('button', { name: '確認啟用' }));
+    };
+    activate();
+    await screen.findByText(/目前啟用：版本 2/);
+    expect(client.query).toHaveBeenCalledTimes(2);
+    expect(client.activate).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.getItem('contract-template-pending-command')).toBeNull();
+    expect(screen.getByText(nextVersion.filename, {selector: '.ctm-file strong'})).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole('button', { name: '啟用此版本' })).toBeEnabled());
+    activate();
+    await screen.findByText(/指定模板已啟用/);
+    const [first, retry] = vi.mocked(client.activate).mock.calls;
+    expect(first?.slice(0, 3)).toEqual([key, nextVersion.version_id, 1]);
+    expect(retry?.slice(0, 3)).toEqual([key, nextVersion.version_id, 3]);
+    expect(first?.[3]).not.toBe(retry?.[3]);
+  });
+
+
+  it('keeps the workbook and mappings when catalog refresh fails after a stale save', async () => {
+    vi.mocked(client.query).mockResolvedValueOnce(catalog).mockRejectedValueOnce(new ApiNetworkError()).mockResolvedValueOnce(savedCatalog);
+    vi.mocked(client.save).mockRejectedValueOnce(new ApiHttpError(409, 'contract_template_catalog_stale', '模板目錄已更新'))
+      .mockResolvedValueOnce({ catalog: savedCatalog, version_id: nextVersion.version_id, replayed: false });
+    page(); await ready(); await uploadAndMap();
+    fireEvent.click(screen.getByRole('button', { name: '保存版本' }));
+    await screen.findByText(/最新版本清單讀取失敗/);
+    expect(screen.getByRole('button', { name: '保存版本' })).toBeDisabled();
+    expect(screen.getByRole('cell', { name: 'B1 客戶姓名' })).toBeInTheDocument();
+    expect(sessionStorage.getItem('contract-template-pending-command')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '重新讀取版本清單' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '保存版本' })).toBeEnabled());
+    expect(client.save).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: '保存版本' }));
+    await screen.findByText(/模板版本已保存/);
+    const [first, retry] = vi.mocked(client.save).mock.calls;
+    expect(retry?.[1]).toMatchObject({ expectedVersion: 1, assignments: first?.[1].assignments });
+    expect(retry?.[1].file).toBe(first?.[1].file);
+    expect(retry?.[1].commandId).not.toBe(first?.[1].commandId);
+  });
+
   it('keeps the loaded template when server rejects a damaged upload', async () => {
     page(); await ready();
     vi.mocked(client.inspect).mockRejectedValue(new ApiHttpError(422, 'contract_template_workbook_invalid', '無法讀取 Excel'));

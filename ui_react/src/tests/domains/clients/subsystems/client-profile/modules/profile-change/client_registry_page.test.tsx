@@ -263,6 +263,40 @@ describe('Client registry owner editing', () => {
     await waitFor(() => expect(screen.getByLabelText('待辦快取版本')).toHaveTextContent('1'));
   });
 
+
+  it('refreshes a stale customer profile without resending or losing the draft', async () => {
+    const initial = ClientRegistryDetailSchema.parse(detail);
+    const latest = { ...initial, client: { ...initial.client, version: initial.client.version + 1, values: { ...initial.client.values, phone: '0900000000' } } };
+    const onRefresh = vi.fn().mockResolvedValue(latest);
+    mocks.preview.mockImplementation(async (_case, _owner, submitted, version) => ({
+      owner: 'client_profile', aggregate_identity: 'CASE-001', current_version: version, before: {}, after: submitted,
+      preview_fingerprint: String(version).repeat(64),
+    }));
+    mocks.apply.mockRejectedValueOnce(new ApiHttpError(409, 'client_profile_version_stale', '客戶資料版本已更新。')).mockResolvedValue({});
+    function Harness() {
+      const [current, setCurrent] = useState(initial);
+      return <ClientRegistryDetailEditor detail={current} onRefresh={async () => {
+        const updated = await onRefresh();
+        setCurrent(updated);
+        return updated;
+      }} onStateChange={() => undefined} />;
+    }
+    render(<AdminOperationsViewProvider><Harness /></AdminOperationsViewProvider>);
+    const profile = screen.getByRole('region', { name: '客戶主檔' });
+    const save = within(profile).getByRole('button', { name: '儲存' });
+    fireEvent.change(within(profile).getByLabelText('姓名'), { target: { value: '待儲存姓名' } });
+    fireEvent.click(save);
+    await within(profile).findByText(/草稿已保留/);
+    expect(onRefresh).toHaveBeenCalledOnce();
+    expect(mocks.apply).toHaveBeenCalledTimes(1);
+    expect(within(profile).getByLabelText('姓名')).toHaveValue('待儲存姓名');
+    await waitFor(() => expect(within(profile).getByLabelText('電話（手機／市話）')).toHaveValue('0900000000'));
+    fireEvent.click(save);
+    await waitFor(() => expect(mocks.apply).toHaveBeenCalledTimes(2));
+    expect(mocks.preview.mock.calls[1].slice(2)).toEqual([{ name: '待儲存姓名' }, latest.client.version]);
+    expect(mocks.apply.mock.calls[1][6]).not.toBe(mocks.apply.mock.calls[0][6]);
+  });
+
   it('opens the customer roster when an old profile review link is used', () => {
     window.location.hash = '#clients?tab=profile-requests&request=73';
     render(<ClientRegistryPage />);
