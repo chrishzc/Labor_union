@@ -9,6 +9,7 @@ export function notificationHref(item:NotificationItem):string | null {
   const caseNo = encodeURIComponent(item.case_no ?? '');
   switch(item.source) {
     case 'registration': return `#clients?tab=applications&registration=${item.reference_id}`;
+    case 'staff_application': return `#staff?tab=applications&id=${encodeURIComponent(item.id.slice('staff_application:'.length))}`;
     case 'staff_profile': return `#staff?profile_request=${item.reference_id}`;
     case 'import_fields': return item.case_no ? importFieldIssueHref(item.case_no, item.import_field_issues?.[0]) : null;
     case 'service_start': return `#scheduling?tab=coordination&case_no=${caseNo}&request=${item.reference_id}`;

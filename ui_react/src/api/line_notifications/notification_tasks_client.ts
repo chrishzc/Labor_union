@@ -9,7 +9,7 @@ import { LineDeliveryQueryError } from '../line_delivery/line_delivery_query_err
 import { sessionClient } from '../auth/session_client';
 import { ImportFieldIssueSchema } from '../case_import/import_field_issues';
 
-export const sourceSchema = z.enum(['registration','identity','customer_binding','staff_binding','staff_profile','import_fields','followup','recommendation',
+export const sourceSchema = z.enum(['registration','identity','customer_binding','staff_binding','staff_profile','staff_application','import_fields','followup','recommendation',
   'service_start','deposit','payment_receipt','group','overdue','delivery','notification_failure','runtime']);
 export type NotificationSource = z.infer<typeof sourceSchema>;
 const groupSchema = z.enum(['review','reminder','support']);

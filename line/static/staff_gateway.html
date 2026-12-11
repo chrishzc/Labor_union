@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>月嫂服務入口｜新竹市到宅月子工會</title>
+  <style>
+    :root {
+      --bg: #f3ede6;
+      --paper: #fffdfa;
+      --text: #3e2723;
+      --muted: #74593f;
+      --accent: #ab421f;
+      --accent-hover: #883314;
+      --border: #e8cec2;
+      --input-border: #b89484;
+      --soft: #fff2ec;
+      --soft-blue: #eff6ff;
+      --blue: #2b6cb0;
+      --green-bg: #ecfdf5;
+      --green: #047857;
+      --danger-bg: #fef2f2;
+      --danger: #b91c1c;
+      --radius: 16px;
+      --shadow: 0 8px 28px rgba(84, 42, 24, 0.08);
+    }
+
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Noto Sans TC", -apple-system, BlinkMacSystemFont, "Microsoft JhengHei", sans-serif;
+      font-size: 16px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+
+    .page-header,
+    .section-card,
+    .submit-panel {
+      background: var(--paper);
+      border: 1.5px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px 18px;
+      box-shadow: 0 2px 10px rgba(84, 42, 24, 0.04);
+    }
+
+    .page-header {
+      border-top: 5px solid var(--accent);
+      box-shadow: var(--shadow);
+      margin-bottom: 16px;
+    }
+
+    .brand {
+      color: var(--accent);
+      font-size: 14px;
+      font-weight: 800;
+      letter-spacing: 0.03em;
+      margin: 0 0 6px;
+    }
+
+    h1 {
+      font-size: 24px;
+      font-weight: 800;
+      line-height: 1.25;
+      margin: 0 0 8px;
+      color: var(--text);
+    }
+
+    .subtitle {
+      font-size: 14px;
+      color: var(--muted);
+      margin: 0;
+      line-height: 1.6;
+    }
+
+
+    .route-stack {
+      display: grid;
+      gap: 14px;
+    }
+
+    .option-card {
+      width: 100%;
+      text-align: left;
+      font: inherit;
+      background: var(--paper);
+      border: 2px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      cursor: pointer;
+      transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+      display: grid;
+      gap: 8px;
+      color: var(--text);
+    }
+
+    .option-card:hover {
+      transform: translateY(-2px);
+      border-color: var(--accent);
+      box-shadow: 0 8px 22px rgba(171, 66, 31, 0.12);
+    }
+
+    .option-card.primary-option {
+      background: linear-gradient(180deg, #fffdfa 0%, #fff6f1 100%);
+      border-color: #dfb29f;
+    }
+
+    .option-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .option-title {
+      font-size: 19px;
+      font-weight: 800;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .option-badge {
+      font-size: 12px;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--soft);
+      color: var(--accent);
+      border: 1px solid #f0c9b9;
+      white-space: nowrap;
+    }
+
+    .option-badge.secondary {
+      background: var(--soft-blue);
+      color: var(--blue);
+      border-color: #bfdbfe;
+    }
+
+    .option-desc {
+      font-size: 14px;
+      color: var(--muted);
+      margin: 0;
+      line-height: 1.55;
+    }
+
+    .option-cta {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--accent);
+      margin-top: 2px;
+    }
+
+    .option-card:disabled { cursor: wait; opacity: .65; }
+
+    main { width: 100%; max-width: 480px; margin: auto; padding: 18px 16px 28px; }
+    :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+    [role="alert"]:not([hidden]), .identity-status { margin: 12px 0; }
+    @media (max-width: 480px) { .field-row-2 { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+<main>
+      <section id="screen-gateway" class="screen" aria-label="月嫂身分分流頁">
+        <div class="page-header">
+          <p class="brand">新竹市到宅月子工會</p>
+          <h1>月嫂服務入口</h1>
+          <p class="subtitle">請依您目前的狀態選擇項目。新加入月嫂請先送出申請，待工會審核通過後會自動完成 LINE 帳號綁定。</p>
+        </div>
+
+        <div class="route-stack">
+          <button id="go-new-staff" type="button" class="option-card primary-option" aria-disabled="true" disabled>
+            <span class="option-top">
+              <span class="option-title">新月嫂申請</span>
+              <span class="option-badge">首次加入</span>
+            </span>
+            <span class="option-desc">尚未建立工會月嫂資料。填寫基本身分、收款帳戶與接案偏好，送交工會審核並配發公會編號。</span>
+            <span class="option-cta">前往填寫申請表單 →</span>
+          </button>
+
+          <button id="go-existing-bind" type="button" class="option-card" aria-disabled="true" disabled>
+            <span class="option-top">
+              <span class="option-title">舊月嫂身分綁定</span>
+              <span class="option-badge secondary">已有工會資料</span>
+            </span>
+            <span class="option-desc">已經是工會登記月嫂。輸入姓名、身分證字號與出生日期，核對通過後綁定 LINE 帳號。</span>
+            <span class="option-cta">前往身分核對綁定 →</span>
+          </button>
+        </div>
+
+
+      </section>
+
+
+<p id="identity-status" class="identity-status" role="status">正在確認 LINE 身分…</p>
+</main>
+<script>
+'use strict';
+
+async function loadIdentity(configKey) {
+  const [response, sdk] = await Promise.all([
+    fetch('/api/v1/line/identity/runtime-config', { cache: 'no-store' }),
+    new Promise((resolve, reject) => {
+      if (window.liff) { resolve(window.liff); return; }
+      const script = document.createElement('script');
+      script.src = 'https://static.line-scdn.net/liff/edge/2/sdk.js';
+      script.onload = () => resolve(window.liff);
+      script.onerror = () => reject(new Error('無法載入 LINE 登入，請從 LINE 重新開啟。'));
+      document.head.append(script);
+    }),
+  ]);
+  const config = response.ok ? (await response.json()).data : null;
+  const liffId = config?.[configKey] || config?.liff_id;
+  if (!sdk || !liffId) throw new Error('目前無法使用 LINE 登入，請聯絡工會。');
+  await sdk.init({ liffId });
+  if (!sdk.isLoggedIn()) {
+    sdk.login({ redirectUri: window.location.href });
+    return null;
+  }
+  const token = sdk.getIDToken();
+  if (!token) throw new Error('無法確認 LINE 身分，請從 LINE 重新開啟。');
+  return token;
+}
+
+const status = document.getElementById('identity-status');
+const routes = {
+  'go-new-staff': '/line-staff-application',
+  'go-existing-bind': '/line-identity?target=staff_verification',
+};
+let ready = false;
+for (const [id, path] of Object.entries(routes)) {
+  document.getElementById(id).addEventListener('click', () => {
+    if (ready) window.location.assign(path);
+  });
+}
+async function initialize() {
+  status.textContent = '正在確認 LINE 身分…';
+  try {
+    if (!await loadIdentity('staff_entry_liff_id')) return;
+    ready = true;
+    for (const id of Object.keys(routes)) {
+      const button = document.getElementById(id);
+      button.disabled = false;
+      button.setAttribute('aria-disabled', 'false');
+    }
+    status.hidden = true;
+  } catch (error) {
+    status.textContent = error instanceof Error ? error.message : '無法確認 LINE 身分。';
+  }
+}
+window.addEventListener('pageshow', event => {
+  if (event.persisted && !ready) status.textContent = '請從 LINE 重新開啟以確認身分。';
+});
+initialize();
+
+</script>
+</body>
+</html>

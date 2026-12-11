@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
+from domains.staff.case_preference_manual import holiday_display_label
 from shared_kernel.validation import require_positive_integer
 
 
@@ -64,11 +65,10 @@ _SERVICE_PERIOD_ORDER = (
 _REST_SCHEDULE_ORDER = ("連續服務", "週休1日", "週休2日")
 _BABY_COUNT_ORDER = ("單胞胎", "雙胞胎")
 _HOLIDAY_AVAILABILITY_ORDER = (
-    "年節農曆過年初一",
-    "年節農曆過年初二",
-    "年節農曆過年初三",
-    "端午節",
-    "中秋節",
+    "國定假日",
+    "農曆春節",
+    "端午",
+    "中秋",
     "國定假日必休",
 )
 _TRANSPORTATION_ORDER = ("機車", "轎車")
@@ -96,7 +96,14 @@ class StaffCasePreferenceSummaryQueryApplication:
             rest_schedule=_topic(facts.rest_schedule, _REST_SCHEDULE_ORDER),
             baby_counts=_topic(facts.baby_counts, _BABY_COUNT_ORDER),
             holiday_availability=_topic(
-                facts.holiday_availability,
+                PreferenceTopicFacts(
+                    tuple(
+                        holiday_display_label(clean)
+                        for value in facts.holiday_availability.values
+                        if (clean := _clean_text(value)) is not None
+                    ),
+                    facts.holiday_availability.other_details,
+                ),
                 _HOLIDAY_AVAILABILITY_ORDER,
             ),
             transportation=_topic(
