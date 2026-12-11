@@ -1,6 +1,6 @@
 """Keyset candidates and case-scoped transactions for unpaid due dates."""
 
-from typing import Any, Literal, Protocol
+from typing import Any, Protocol
 
 from pymysql import MySQLError
 
@@ -25,7 +25,7 @@ _CANDIDATE = """
 
 class _CursorContext(Protocol):
     def __enter__(self) -> Any: ...
-    def __exit__(self, *exc_info: object) -> Literal[False] | None: ...
+    def __exit__(self, *exc_info: object) -> None: ...
 
 
 class _Connection(TransactionConnection, Protocol):
