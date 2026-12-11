@@ -602,6 +602,122 @@ def test_formal_dates_continue_through_repository_funding_review(monkeypatch, du
         assert resolved.fingerprint != preview.fingerprint
 
 
+@pytest.mark.parametrize("excess_rate", [20, 200], ids=["overallocated", "fits-each-caregiver"])
+def test_confirmed_split_replacement_never_allocates_more_subsidy_than_a_caregiver_earned(monkeypatch, excess_rate):
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from infrastructure.mysql import historical_service_accounting_repository as mysql
+    from infrastructure.mysql import pricing_configuration_repository as pricing
+    from domains.payroll.installments import confirmed_subsidy_installments
+    from subsystems.orders.historical_service_accounting_workflow import (
+        HistoricalServiceAccountingReceipt,
+    )
+    from subsystems.payroll import historical_baseline_obligation_sync as baseline
+    from subsystems.payroll.terms_impact import (
+        CasePayrollPolicyTerms, ExistingStaffObligationTermsFact, PayrollTermsSourceFacts,
+        StaffObligationDirection, StaffObligationKind,
+    )
+
+    candidate, request = _candidate_and_request()
+    completed_on = date(2026, 4, 20)
+    staff_due = date(2026, 5, 15)
+    # A real case-pricing override allows a different, positive excess rate.
+    # The first assignment consumes the 40 covered hours; the second works
+    # only at the excess rate although both have ten service days.
+    hourly = HourlyRates(300, excess_rate)
+    policy = CasePricingTerms("一般市民", IdentityRule.CITIZEN, Decimal(40), hourly, hourly)
+    policy.validate_subsidy_rates()
+    total = 12000 + 120 * excess_rate
+    old = ExistingStaffObligationTermsFact(
+        "original:19", 19, 3, StaffObligationKind.SERVICE_PAY, StaffObligationDirection.PAYABLE_TO_STAFF,
+        MoneyNTD(total), MoneyNTD(total), MoneyNTD(0), False, staff_due,
+    )
+    facts = replace(
+        candidate.facts, contracted_service_days=20, service_hours_per_day=8,
+        contractual_floor_fee=MoneyNTD(0), completed_on=completed_on, staff_payment_due_date=staff_due,
+        formal_schedule=HistoricalFormalScheduleFacts(
+            date(2026, 4, 1), completed_on, ServiceTimeTerms(time(9), time(17), 0), 4, 3, (), (), True,
+        ),
+    )
+    source = PayrollTermsSourceFacts(
+        facts.case_no, 4, (), (old,), staff_due,
+        CasePayrollPolicyTerms("policy:1", PayrollPolicyKind.CITIZEN, MoneyNTD(300)),
+    )
+    funding = baseline.HistoricalFundingSchedule(staff_due,
+        confirmed_subsidy_installments(total, 12000, staff_due, completed_on))
+    mysql_owner = MySqlHistoricalServiceAccountingRepository(_LoadConnection())
+    monkeypatch.setattr(mysql, "select_order", lambda *args, **kwargs: {"pricing_override_event_id": 19})
+    monkeypatch.setattr(pricing, "load_case_pricing", lambda *args, **kwargs: policy)
+    monkeypatch.setattr(baseline, "_funding_schedule", lambda *args: funding)
+    financial_writes = []
+    calendar_writes = []
+
+    class Repository:
+        price_initial_historical_attribution = mysql_owner.price_initial_historical_attribution
+
+        def load_attribution(self, case_no, staff_ids, *, for_update, initial_completed_on):
+            assert (case_no, staff_ids, initial_completed_on) == (facts.case_no, (3, 4), completed_on)
+            return facts, source, 20, {4: "月嫂乙"}, (), (), (), (), funding
+
+        def validate_formal_schedule(self, schedule, schedule_facts, *, for_update):
+            assert schedule_facts == facts.formal_schedule
+
+        def lock_attribution_order(self, case_no):
+            assert case_no == facts.case_no
+
+        def lock_formal_schedule_for_apply(self, case_no):
+            assert case_no == facts.case_no
+
+        def find_receipt(self, key):
+            return None
+
+        def persist_attribution(self, _intent, preview, _command, **kwargs):
+            calendar_writes.append(preview.formal_schedule)
+            if preview.payroll is not None:
+                financial_writes.append(preview.payroll)
+            return HistoricalServiceAccountingReceipt(
+                facts.case_no, 1, 2, 4, 5,
+                preview.comparison.client_finance.total_receivable.amount,
+                preview.comparison.payroll.total_payable.amount, preview.fingerprint,
+                accounting_pending=preview.accounting_pending,
+            )
+
+    class Unit:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def commit(self):
+            pass
+
+    workflow = HistoricalServiceAccountingWorkflow(Repository(), Unit)
+    intent = HistoricalAttributionIntent(
+        facts.case_no, ((3, 10), (4, 10)), "逐日紀錄與已核定費率",
+        service_dates_by_staff=(
+            HistoricalStaffServiceDates(3, tuple(date(2026, 4, day) for day in range(1, 11))),
+            HistoricalStaffServiceDates(4, tuple(date(2026, 4, day) for day in range(11, 21))),
+        ),
+    )
+    preview = workflow.preview_attribution(intent)
+    assert {item.staff_id: item.total_payable.amount for item in preview.comparison.payroll.assignments} == {
+        3: 12000 + 40 * excess_rate, 4: 80 * excess_rate,
+    }
+    assert not financial_writes and not calendar_writes
+    applied = workflow.apply_attribution(intent, preview.fingerprint, actor=request.actor, reason=request.reason,
+                                         key=request.idempotency_key, correlation=request.correlation_id)
+    assert calendar_writes == [preview.formal_schedule]
+    assert source.existing_obligations == (old,)
+    if excess_rate == 20:
+        assert preview.payroll is None
+        assert applied.accounting_pending == ("historical_attribution_funding_review_required",)
+        assert financial_writes == []
+    else:
+        assert applied.accounting_pending == ()
+        assert preview.payroll is not None
+        assert financial_writes == [preview.payroll]
+
+
 @pytest.mark.parametrize("selected_staff", [3, 4])
 @pytest.mark.parametrize("with_baseline", [False, True])
 def test_partial_completed_facts_preview_keeps_unknown_sibling_and_dates_separate_from_days(selected_staff, with_baseline):
