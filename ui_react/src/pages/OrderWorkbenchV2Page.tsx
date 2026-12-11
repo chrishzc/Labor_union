@@ -50,6 +50,25 @@ import {
 const EMPTY_SUMMARIES: ReadonlyMap<string, OrderSummaryCardViewModel> = new Map();
 const EMPTY_INTAKE: ReadonlyMap<string, ImportFieldIssueCase> = new Map();
 
+// Keep exact case batches below both the server limit and typical request-target limits.
+function summaryCaseBatches(caseNos: readonly string[]): string[][] {
+  const batches: string[][] = [];
+  let batch: string[] = [];
+  let encodedSize = 6; // JSON array brackets after URI encoding
+  for (const caseNo of caseNos) {
+    const itemSize = encodeURIComponent(JSON.stringify(caseNo)).length + 3;
+    if (batch.length === 100 || encodedSize + itemSize > 4000) {
+      batches.push(batch);
+      batch = [];
+      encodedSize = 6;
+    }
+    batch.push(caseNo);
+    encodedSize += itemSize;
+  }
+  if (batch.length > 0) batches.push(batch);
+  return batches;
+}
+
 function summaryUnavailableMessage(summaryLoading: boolean, summaryQueryFailed: boolean): string {
   if (summaryLoading) return '正式案件摘要載入中。';
   if (summaryQueryFailed) return '案件摘要暫時無法載入，仍可查看辦理階段。';
@@ -62,6 +81,7 @@ export const OrderWorkbenchV2Page: FC<{ homeNavigationRequest?: number }> = ({ h
   const cache = views.workbench;
   const [selectedStage, setSelectedStage] = useState<CoreStageCode | null>(() => cache.selection.stage);
   const [search, setSearch] = useState(() => cache.selection.search);
+  const [statisticsOpened, setStatisticsOpened] = useState(false);
   const [returnCheck, setReturnCheck] = useState(0);
   const [selectedDrawer, setSelectedDrawer] = useState<{
     caseNo: string;
@@ -163,47 +183,61 @@ export const OrderWorkbenchV2Page: FC<{ homeNavigationRequest?: number }> = ({ h
     return () => controller.abort();
   }, [requestedCase, requestedSubstitute, openUpcomingStaffing]);
 
-  const queryKey = selectedStage ?? 'all';
+  const sourceStage = isFresh(cache.core.read('all')) ? null : selectedStage;
+  const queryKey = sourceStage ?? 'all';
   const readCore = useCallback(async (signal: AbortSignal) => {
     const query: OrderCoreStageProjectionQueryParams = {
       page_size: 200,
       lifecycle_scope: 'all',
       workbench_scope: 'in_progress',
-      stage: selectedStage ?? undefined,
+      stage: sourceStage ?? undefined,
     };
     return adaptOrderCoreStageTimelinePage(await loadAllCoreStageTimelines(query, { signal }), query);
-  }, [selectedStage]);
+  }, [sourceStage]);
   const core = useOperationsQuery({ cache: cache.core, queryKey, read: readCore, refreshKey: cache.core.revision + returnCheck });
-  const view = core.snapshot?.data ?? null;
+  const coreAccessDenied = core.status.kind === 'failed' && isViewAccessDenied(core.status.error);
+  const projectionSnapshot = coreAccessDenied ? undefined
+    : core.snapshot ?? (selectedStage === null ? undefined : cache.core.read('all'));
+  const view = projectionSnapshot?.data ?? null;
   const loading = view === null && core.status.kind === 'loading';
   const refreshing = view !== null && core.status.kind === 'loading';
-  const coreAccessDenied = core.status.kind === 'failed' && isViewAccessDenied(core.status.error);
   const error = core.status.kind === 'failed'
     ? (coreAccessDenied ? '目前帳號無法查看案件清單。請聯絡系統管理員確認權限。' : '暫時無法讀取案件清單。請按「重試」。')
     : null;
   useLayoutEffect(() => {
-    if (coreAccessDenied) clearDrawer();
-  }, [coreAccessDenied, clearDrawer]);
+    if (!coreAccessDenied) return;
+    cache.core.forget('all');
+    clearDrawer();
+  }, [cache.core, coreAccessDenied, clearDrawer]);
 
+  const summaryCaseNos = new Set((view?.items ?? []).map(item => item.id));
+  if (selectedDrawer !== null) summaryCaseNos.add(selectedDrawer.caseNo);
+  const summaryKey = JSON.stringify([...summaryCaseNos].sort());
   const readSummaries = useCallback(async (signal: AbortSignal) => {
-    const data = await loadAllOrderSummaries(
-      ordersQueryClient.getOrderSummaries.bind(ordersQueryClient),
-      { lifecycle_scope: 'all', page_size: 200 },
-      { signal },
-    );
-    const summaries = adaptOrderSummaryPage(data).items;
-    return new Map(summaries.map(item => [item.id, item]));
-  }, []);
+    const caseNos: string[] = JSON.parse(summaryKey);
+    const index = new Map<string, OrderSummaryCardViewModel>();
+    for (const batch of summaryCaseBatches(caseNos)) {
+      signal.throwIfAborted();
+      const data = await loadAllOrderSummaries(
+        ordersQueryClient.getOrderSummaries.bind(ordersQueryClient),
+        { case_nos: batch, page_size: batch.length },
+        { signal },
+      );
+      for (const item of adaptOrderSummaryPage(data).items) index.set(item.id, item);
+    }
+    return index;
+  }, [summaryKey]);
   const summaries = useOperationsQuery({
-    cache: cache.summaries, queryKey: 'all', read: readSummaries, refreshKey: cache.summaries.revision + returnCheck,
+    cache: cache.summaries, queryKey: summaryKey, read: readSummaries, refreshKey: cache.summaries.revision + returnCheck,
+    enabled: summaryCaseNos.size > 0 && (core.status.kind === 'ready' || selectedDrawer !== null),
   });
   const summaryIndex = summaries.snapshot?.data ?? EMPTY_SUMMARIES;
-  const summaryLoading = summaries.status.kind === 'loading';
+  const summaryLoading = summaryCaseNos.size > 0 && summaries.status.kind === 'loading';
   const summaryQueryFailed = summaries.status.kind === 'failed';
 
-  const intakeKey = JSON.stringify([queryKey, ...(view?.items ?? []).map(item => item.id)]);
+  const intakeKey = JSON.stringify((view?.items ?? []).map(item => item.id));
   const readIntake = useCallback(async (signal: AbortSignal) => {
-    const itemIds = (JSON.parse(intakeKey) as string[]).slice(1);
+    const itemIds: string[] = JSON.parse(intakeKey);
     const reviews = await loadCurrentImportFieldIssuesForCases(itemIds, { signal });
     return new Map(reviews.map(review => [review.case_no, review]));
   }, [intakeKey]);
@@ -215,6 +249,7 @@ export const OrderWorkbenchV2Page: FC<{ homeNavigationRequest?: number }> = ({ h
   const intakeReviewsError = intake.status.kind === 'failed';
 
   const displayedItems = (view?.items ?? []).filter((item) => {
+    if (selectedStage !== null && item.currentStage?.code !== selectedStage) return false;
     if (!normalizedSearch) return true;
     if (item.id.toLocaleLowerCase().includes(normalizedSearch)) return true;
     const clientName = summaryIndex.get(item.id)?.clientName ?? '';
@@ -224,7 +259,7 @@ export const OrderWorkbenchV2Page: FC<{ homeNavigationRequest?: number }> = ({ h
   const selectedDefinition = selectedStage === null ? null : coreStageDefinition(selectedStage);
   const selectedStageCount = selectedStage === null ? view?.items.length ?? 0 : view?.stageCounts[selectedStage] ?? 0;
   const displayedCount = displayedItems.length;
-  const previewOnly = refreshing || error !== null;
+  const previewOnly = core.status.kind !== 'ready';
   const nameSearchIncomplete = normalizedSearch !== '' && view !== null && view.items.length > 0
     && (summaryLoading || summaryQueryFailed);
   const showEmpty = view !== null && !previewOnly && !nameSearchIncomplete && displayedCount === 0;
@@ -243,7 +278,7 @@ export const OrderWorkbenchV2Page: FC<{ homeNavigationRequest?: number }> = ({ h
     <>
       {error !== null && <div role="alert"><p>案件清單更新失敗，請重新整理後繼續。</p><button type="button" onClick={refreshProjection}>重新整理</button></div>}
       {caseLinkError && <p role="alert">{caseLinkError}</p>}
-      <fieldset disabled={refreshing || error !== null} style={{ border: 0, padding: 0, margin: 0, minWidth: 0, width: '100%' }}>
+      <fieldset disabled={previewOnly} style={{ border: 0, padding: 0, margin: 0, minWidth: 0, width: '100%' }}>
         <OrderWorkbenchV2Drawer
           key={`${selectedDrawer.caseNo}:${selectedDrawer.openUpcomingStaffing ?? false}`}
           homeNavigationRequest={homeNavigationRequest}
@@ -264,10 +299,14 @@ export const OrderWorkbenchV2Page: FC<{ homeNavigationRequest?: number }> = ({ h
       <ManagementPageHeader className="orders-page-header" title="待辦看板" />
       {caseLinkError && <p role="alert">{caseLinkError}</p>}
 
-      <details className="order-v2-overview-details">
+      <details className="order-v2-overview-details" onToggle={event => {
+        if (event.currentTarget.open) setStatisticsOpened(true);
+      }}>
         <summary>案件受理統計</summary>
-        <WorkbenchCaseStatistics viewCache={cache} refreshKey={cache.statistics.revision + returnCheck} />
-        <WorkbenchCaseStatistics viewCache={cache} refreshKey={cache.statistics.revision + returnCheck} caseCategory="non_citizen" />
+        {statisticsOpened && <>
+          <WorkbenchCaseStatistics viewCache={cache} refreshKey={cache.statistics.revision + returnCheck} />
+          <WorkbenchCaseStatistics viewCache={cache} refreshKey={cache.statistics.revision + returnCheck} caseCategory="non_citizen" />
+        </>}
       </details>
 
       <div className="order-v2-overview-details order-v2-stage-overview">
@@ -335,7 +374,7 @@ export const OrderWorkbenchV2Page: FC<{ homeNavigationRequest?: number }> = ({ h
       {loading && <div className="order-v2-empty">正在查詢訂單資料…</div>}
       {error && <div id="workbench-list-error" className="order-v2-error" role="alert">
         {error}
-        {core.snapshot && <> 顯示 {viewTimestamp(core.snapshot.updatedAt)} 的資料，重新讀取成功後可處理案件。</>}
+        {projectionSnapshot && <> 顯示 {viewTimestamp(projectionSnapshot.updatedAt)} 的資料，重新讀取成功後可處理案件。</>}
         {' '}<button type="button" onClick={refreshProjection}>重試</button>
       </div>}
       {refreshing && (

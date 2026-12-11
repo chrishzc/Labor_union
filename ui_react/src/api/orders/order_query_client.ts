@@ -42,6 +42,7 @@ export interface OrderSummaryQueryParams {
   after_case_no?: string;
   query_text?: string;
   lifecycle_scope?: 'all' | 'unfinished';
+  case_nos?: string[];
 }
 
 export interface OrderSummarySnapshot {
@@ -78,6 +79,7 @@ const SummaryParamsSchema = z.strictObject({
   after_case_no: z.string().optional(),
   query_text: z.string().optional(),
   lifecycle_scope: z.enum(['all', 'unfinished']).optional(),
+  case_nos: z.array(z.string().min(1).max(50)).min(1).max(100).optional(),
 });
 
 export class OrderSummaryContinuationError extends Error {
@@ -235,6 +237,7 @@ export function getOrderSummaries(
   const queryText = parsed.query_text?.trim();
   if (queryText) queryParams.query_text = queryText;
   if (parsed.lifecycle_scope) queryParams.lifecycle_scope = parsed.lifecycle_scope;
+  if (parsed.case_nos) queryParams.case_nos = JSON.stringify(parsed.case_nos);
   const resolvedOptions = requestOptions(options);
   if (resolvedOptions.signal) {
     return readResolved(

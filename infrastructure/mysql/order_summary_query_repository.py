@@ -118,7 +118,7 @@ _RECOMMENDED_STAFF_LABELS_SQL = """
        )
 """
 
-_ORDER_SUMMARY_PAGE_SQL = f"""
+_ORDER_SUMMARY_PROJECTION_SQL = f"""
 SELECT o.case_no,
        c.name AS client_name,
        o.status AS order_status,
@@ -186,9 +186,9 @@ SELECT o.case_no,
        OR o.case_no LIKE CONCAT('%%', %s, '%%')
        OR c.name LIKE CONCAT('%%', %s, '%%')
    )
- ORDER BY o.case_no
- LIMIT %s
 """
+_ORDER_SUMMARY_PAGE_TAIL_SQL = " ORDER BY o.case_no LIMIT %s"
+_ORDER_SUMMARY_PAGE_SQL = _ORDER_SUMMARY_PROJECTION_SQL + _ORDER_SUMMARY_PAGE_TAIL_SQL
 
 
 class MySqlOrderSummaryQueryRepository:
@@ -202,13 +202,18 @@ class MySqlOrderSummaryQueryRepository:
         page_size: int,
         query_text: str | None,
         lifecycle_scope: OrderLifecycleScope = OrderLifecycleScope.ALL,
+        case_nos: tuple[str, ...] | None = None,
     ) -> tuple[Mapping[str, object], ...]:
         cursor_case_no = _cursor_case_no(after_case_no)
         result_limit = _result_limit(page_size)
         clean_query = re.sub(r"^(?:HC|hc)\s*", "", query_text).strip() if query_text else None
+        sql = _ORDER_SUMMARY_PAGE_SQL
+        if case_nos is not None:
+            markers = ", ".join(("%s",) * len(case_nos))
+            sql = _ORDER_SUMMARY_PROJECTION_SQL + f" AND o.case_no IN ({markers})" + _ORDER_SUMMARY_PAGE_TAIL_SQL
         with self._connection.cursor() as cursor:
             cursor.execute(
-                _ORDER_SUMMARY_PAGE_SQL,
+                sql,
                 (
                     cursor_case_no,
                     lifecycle_scope.value,
@@ -218,6 +223,7 @@ class MySqlOrderSummaryQueryRepository:
                     query_text,
                     clean_query or query_text,
                     query_text,
+                    *(case_nos or ()),
                     result_limit,
                 ),
             )

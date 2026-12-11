@@ -187,12 +187,14 @@ describe('待辦看板 Beta 候選池回讀後刷新正式投影', () => {
     expect(originalSignal.aborted).toBe(true);
     expect(mocks.loadSummaries).toHaveBeenLastCalledWith(
       expect.any(Function),
-      { lifecycle_scope: 'all', page_size: 200 },
+      { case_nos: ['CASE-READBACK'], page_size: 1 },
       { signal: expect.any(AbortSignal) },
     );
   });
 
   it('服務日期正式回讀完成後刷新清單上的服務期間', async () => {
+    mocks.getCoreStageTimelines.mockImplementation(async ({ stage }: OrderCoreStageProjectionQueryParams) =>
+      page(stage, [timeline('confirmed_service_dates')]));
     mocks.loadSummaries.mockResolvedValueOnce(summaries()).mockResolvedValue(summaries(true));
     render(<OrderWorkbenchV2Page />);
     await screen.findByText('回讀前測試客戶');
