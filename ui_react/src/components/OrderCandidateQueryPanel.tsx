@@ -1,3 +1,4 @@
+import './OrderCandidateAvailabilityDates.css';
 import { useUnsavedDraft } from './UnsavedChanges';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type FC } from 'react';
 import { subscribeStaffAvailabilityChanges } from '../api/staff_availability/staff_availability_changes';
