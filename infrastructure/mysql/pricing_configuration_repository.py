@@ -533,12 +533,12 @@ def _current_pricing_total(
 def query_case_pricing_total_batch(
     connection: Any, case_nos: tuple[str, ...], *,
     preloaded: Mapping[str, CaseListPricingFacts] | None = None,
-) -> dict[str, tuple[int | None, int | None] | LookupError]:
+) -> dict[str, tuple[int | None, int | None] | LookupError | ValueError]:
     """Return the strict amount and the amount that allows an agreed estimate."""
     from infrastructure.mysql.order_terms_read_model import client_pricing_charge_days_from_batch
 
     sources = load_case_list_pricing_facts(connection, case_nos) if preloaded is None else preloaded
-    results: dict[str, tuple[int | None, int | None] | LookupError] = {}
+    results: dict[str, tuple[int | None, int | None] | LookupError | ValueError] = {}
     for case_no in case_nos:
         try:
             source = sources.get(case_no)
@@ -567,9 +567,9 @@ def query_case_pricing_total_batch(
                 total = _current_pricing_total(order, pricing, shortening, days, False)
                 estimate = total if days else _current_pricing_total(order, pricing, shortening, days, True)
                 results[case_no] = (total, estimate)
-        except ValueError:
-            results[case_no] = (None, None)
-        except LookupError as error:
+        except (LookupError, ValueError) as error:
+            # Absent data above stays an ordinary estimate gap. Invalid facts
+            # keep the exception type so the case list can identify its source.
             results[case_no] = error
     return results
 
