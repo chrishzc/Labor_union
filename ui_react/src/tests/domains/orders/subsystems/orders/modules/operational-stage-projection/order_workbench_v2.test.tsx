@@ -192,6 +192,13 @@ function orderSummary(
   };
 }
 
+function openStatistics(open = true) {
+  const details = screen.getByText('案件受理統計', { selector: 'summary' }).closest('details');
+  if (!(details instanceof HTMLDetailsElement)) throw new Error('找不到案件受理統計折疊區');
+  details.open = open;
+  fireEvent(details, new Event('toggle'));
+}
+
 function summaryPage(items: unknown[]) {
   return { items, next_cursor: null, etag: 'c'.repeat(64) };
 }
@@ -438,16 +445,13 @@ describe('待辦看板 Beta 正式十三階段 contract', () => {
       },
     ]));
     clientMocks.getCoreStageTimelines.mockImplementation(async (params: OrderCoreStageProjectionQueryParams) => {
-      if (params.stage === 'formal_service') {
-        return formalServicePage(params.substatus_code);
-      }
+      if (params.stage === 'formal_service') return formalServicePage();
+      const serviceItems = formalServicePage().items;
       return corePage([
+        ...serviceItems.slice(0, 4),
         timeline('CASE-INTAKE', 'intake_validation', 'not_started'),
-      ], {
-        selectedStage: params.stage,
-        stageCounts: { intake_validation: 2, formal_service: 7 },
-        substatusCounts: { intake_pending: 2 },
-      });
+        ...serviceItems.slice(4),
+      ], { stageCounts: { intake_validation: 2, formal_service: 7 } });
     });
 
     render(<OrderWorkbenchV2Page />);
@@ -471,16 +475,22 @@ describe('待辦看板 Beta 正式十三階段 contract', () => {
       expect(within(cardFor('CASE-PLAN-2')).getByText('A005 已排班月嫂')).toBeInTheDocument();
     });
 
-    await waitFor(() => expect(clientMocks.getCoreStageTimelines).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        workbench_scope: 'in_progress',
-        stage: 'formal_service',
-      }),
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    ));
-    await waitFor(() => expect(screen.getByText('CASE-PLAN-1')).toBeInTheDocument());
+    const coreCalls = clientMocks.getCoreStageTimelines.mock.calls.length;
+    const intakeCalls = vi.mocked(loadCurrentImportFieldIssuesForCases).mock.calls.length;
+    expect(coreCalls).toBe(1);
+    expect(screen.queryByText('CASE-INTAKE')).not.toBeInTheDocument();
+    expect(within(cardFor('CASE-ACTIVE-1')).getByRole('button', { name: /處理/ })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: /1 進件 2/ }));
+    expect(screen.getByText('CASE-INTAKE')).toBeInTheDocument();
+    expect(screen.queryByText('CASE-ACTIVE-1')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '全部進行中' }));
     expect(screen.getByText('CASE-ACTIVE-1')).toBeInTheDocument();
-    expect(clientMocks.getCoreStageTimelines.mock.calls.at(-1)![0]).not.toHaveProperty('substatus_code');
+    expect(clientMocks.getCoreStageTimelines).toHaveBeenCalledTimes(coreCalls);
+    expect(loadCurrentImportFieldIssuesForCases).toHaveBeenCalledTimes(intakeCalls);
+    fireEvent.click(screen.getByRole('button', { name: '重新整理' }));
+    await waitFor(() => expect(clientMocks.getCoreStageTimelines).toHaveBeenCalledTimes(coreCalls + 1));
+    await waitFor(() => expect(loadCurrentImportFieldIssuesForCases).toHaveBeenCalledTimes(intakeCalls + 1));
+
   });
 
   it('客戶尚未確認時顯示現行推薦人選，重新整理後顯示替換方案', async () => {
@@ -498,6 +508,39 @@ describe('待辦看板 Beta 正式十三階段 contract', () => {
     fireEvent.click(screen.getByRole('button', { name: '重新整理' }));
     expect(await screen.findByText('A020 林月嫂')).toBeInTheDocument();
     expect(screen.queryByText('A010 陳月嫂')).not.toBeInTheDocument();
+  });
+
+  it('先載入案件、首次展開才查兩類統計，收合重開不重查', async () => {
+    clientMocks.getCoreStageTimelines.mockResolvedValue(corePage([]));
+    render(<OrderWorkbenchV2Page />);
+    await waitFor(() => expect(clientMocks.getCoreStageTimelines).toHaveBeenCalledTimes(1));
+    expect(caseStatisticsQueryClient.query).not.toHaveBeenCalled();
+    openStatistics();
+    await waitFor(() => expect(caseStatisticsQueryClient.query).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(caseStatisticsQueryClient.query).mock.calls.map(call => call[3]?.caseCategory))
+      .toEqual(['subsidy', 'non_citizen']);
+    openStatistics(false);
+    openStatistics();
+    expect(caseStatisticsQueryClient.query).toHaveBeenCalledTimes(2);
+  });
+
+  it('只讀看板回傳案號，已完工待出款案仍可用客戶姓名搜尋', async () => {
+    clientMocks.getCoreStageTimelines.mockResolvedValue(corePage([
+      timeline('CASE-DUE', 'staff_payout', 'in_progress', { lifecycle: '訂單完成' }),
+    ], { stageCounts: { staff_payout: 1 } }));
+    clientMocks.loadSummaries.mockResolvedValue(summaryPage([{
+      ...orderSummary('CASE-DUE', '尚待出款的客戶', '王月嫂', '2026-08-01', '2026-08-20'),
+      order_status: '訂單完成',
+      scheduled_staff_display_label: 'A003 王月嫂',
+    }]));
+    render(<OrderWorkbenchV2Page />);
+    await screen.findByText('尚待出款的客戶');
+    expect(clientMocks.loadSummaries).toHaveBeenCalledWith(expect.any(Function),
+      { case_nos: ['CASE-DUE'], page_size: 1 }, expect.any(Object));
+    fireEvent.change(screen.getByRole('textbox', { name: '搜尋案件編號或姓名' }),
+      { target: { value: '尚待出款的客戶' } });
+    expect(within(cardFor('CASE-DUE')).getByText('A003 王月嫂')).toBeVisible();
+    expect(within(cardFor('CASE-DUE')).getByText(/2026-08-01.*2026-08-20/)).toBeVisible();
   });
 
   it('只查詢進行中案件，統計期間只查 Reporting、不改變待辦搜尋', async () => {
@@ -533,6 +576,7 @@ describe('待辦看板 Beta 正式十三階段 contract', () => {
 
     expect(screen.queryByRole('button', { name: '完成訂單' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '取消訂單' })).not.toBeInTheDocument();
+    openStatistics();
     const statistics = screen.getByRole('region', { name: '案件受理統計' });
     expect(within(statistics).queryByText('UI 預覽・示意數據')).not.toBeInTheDocument();
     expect(statistics.querySelectorAll('dt')).toHaveLength(10);
@@ -561,6 +605,7 @@ describe('待辦看板 Beta 正式十三階段 contract', () => {
     clientMocks.getCoreStageTimelines.mockResolvedValue(corePage([]));
     vi.mocked(caseStatisticsQueryClient.query).mockRejectedValueOnce(new Error('unavailable'));
     render(<OrderWorkbenchV2Page />);
+    openStatistics();
     const retry = await screen.findByRole('button', { name: '統計讀取失敗・重試' });
     const statistics = screen.getByRole('region', { name: '案件受理統計' });
     expect(statistics.querySelector('.workbench-statistics-total strong')).toHaveTextContent('—');

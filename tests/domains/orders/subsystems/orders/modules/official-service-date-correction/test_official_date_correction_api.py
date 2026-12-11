@@ -160,6 +160,7 @@ def _client():
 def test_batch_attribution_previews_and_commits_one_generation_for_four_staff(monkeypatch):
     from unittest.mock import MagicMock
     from subsystems.orders import official_service_date_correction_workflow as module
+    from subsystems.payroll.terms_impact import PayrollTermsSourceFacts
 
     days = tuple(date(2026, 9, day) for day in range(14, 20))
     facts = replace(_Workflow().query("ISSUE-346"), service_days=6, actual_start_date=days[0],
@@ -172,7 +173,10 @@ def test_batch_attribution_previews_and_commits_one_generation_for_four_staff(mo
     monkeypatch.setattr(module, "build_payroll_handover_impact", lambda *_args, **_kwargs: payroll)
     monkeypatch.setattr(module, "_scope_attribution_payroll", lambda value, _affected: value)
     repository = MagicMock()
-    terms = SimpleNamespace(payroll=SimpleNamespace(source_terms=()), order=SimpleNamespace(terms=None))
+    terms = SimpleNamespace(
+        payroll=PayrollTermsSourceFacts(facts.case_no, 0, (), (), date(2026, 10, 15)),
+        order=SimpleNamespace(terms=None),
+    )
     repository.load_attribution.return_value = facts, terms, (), (), module.AttributionFundingFacts()
     repository.replay_attribution.return_value = None
     unit_of_work = MagicMock()
@@ -594,3 +598,31 @@ def test_date_blockers_explain_the_cause_and_next_action(code, reason):
     assert error['code'] == code
     assert reason in error['message']
     assert '請' in error['message']
+
+
+def test_attribution_apply_keeps_leave_conflict_and_explains_the_defer_entry():
+    def blocked(*_args, **_kwargs):
+        raise ValueError("actual_start_leave_outcome_conflict")
+
+    with _client() as client:
+        client.app.dependency_overrides[get_official_service_date_correction_workflow] = lambda: SimpleNamespace(
+            apply_attribution=blocked,
+        )
+        response = client.post(
+            "/api/v1/orders/ISSUE-346/service-attribution/apply",
+            headers={"Idempotency-Key": "confirmed-leave", "X-Correlation-ID": "test-confirmed-leave"},
+            json={
+                "scope": "upcoming", "evidence": "延期", "moves": [{
+                    "source_assignment_id": 13, "source_date": "2026-12-21",
+                    "staff_id": 7, "replacement_date": "2026-12-22",
+                }],
+                "expected_order_version": 1, "expected_scheduling_version": 1,
+                "preview_fingerprint": "a" * 64,
+            },
+        )
+    assert response.status_code == 409
+    error = response.json()["detail"]["error"]
+    assert error["category"] == "conflict"
+    assert error["code"] == "actual_start_leave_outcome_conflict"
+    assert "既有請假或代班的補班日" in error["message"]
+    assert "雙方合意延期" in error["message"]

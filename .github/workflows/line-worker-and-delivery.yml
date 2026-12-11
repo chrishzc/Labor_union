@@ -6,6 +6,7 @@ on:
       - '.github/workflows/line-worker-and-delivery.yml'
       - 'api/dependencies/line_worker_operation.py'
       - 'api/routes/line_*.py'
+      - 'line/static/mobile_admin.html'
       - 'domains/line/**'
       - 'subsystems/line/**'
       - 'infrastructure/line/**'
@@ -30,8 +31,15 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
       - name: Install dependencies
         run: python -m pip install -r requirements.txt pytest httpx2==2.10.0
+      - name: Verify mobile admin work surfaces
+        run: >-
+          python -m pytest -q
+          tests/domains/external-integration/subsystems/line/infrastructure/test_line_mobile_admin_work_surfaces.py
       - name: Install the CJK font used by table images
         run: |
           sudo apt-get -qq update

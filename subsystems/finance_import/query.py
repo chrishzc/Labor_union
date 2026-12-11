@@ -436,8 +436,10 @@ class FinanceImportQueryService:
                       OR ({case_sql})
                       OR (bank_rows.classification_type IN ('staff_payout','staff_salary','staff_legacy_subsidy')
                           AND EXISTS (SELECT 1 FROM staff s
-                               WHERE JSON_CONTAINS(COALESCE(bank_rows.matched_identity_ids,JSON_ARRAY()),CAST(s.id AS JSON))
-                                 AND LOCATE(%s,s.name)>0))
+                               WHERE (JSON_CONTAINS(COALESCE(bank_rows.matched_identity_ids,JSON_ARRAY()),CAST(s.id AS JSON))
+                                      OR EXISTS (SELECT 1 FROM staff_payout_events e
+                                           WHERE e.finance_import_row_id=bank_rows.row_id AND e.staff_id=s.id))
+                                 AND LOCATE(%s,CONCAT_WS(' ', s.union_no, s.name))>0))
                       OR (bank_rows.classification_type IN ('client_receipt','client_refund','client_subsidy_return')
                           AND EXISTS (SELECT 1 FROM clients c
                                WHERE JSON_CONTAINS(COALESCE(bank_rows.matched_identity_ids,JSON_ARRAY()),CAST(c.id AS JSON))
@@ -1179,9 +1181,9 @@ def _enrich_bank_transactions(
     if not page:
         return []
     client_name_cache: dict[int, str | None] = {}
-    staff_name_cache: dict[int, str | None] = {}
+    staff_identity_cache: dict[int, tuple[str | None, str | None]] = {}
     case_client_name_cache: dict[str, str | None] = {}
-    case_staff_name_cache: dict[str, str | None] = {}
+    case_staff_id_cache: dict[str, int | None] = {}
     va_cache: dict[str, str | None] = {}
     suffix_cache: dict[str, str | None] = {}
     receipt_obligations: dict[str, Sequence[Mapping[str, Any]]] = {}
@@ -1195,12 +1197,15 @@ def _enrich_bank_transactions(
             client_name_cache[client_id] = str(found["name"]).strip() if found and found.get("name") else None
         return client_name_cache[client_id]
 
-    def staff_name_by_id(staff_id: int) -> str | None:
-        if staff_id not in staff_name_cache:
-            cursor.execute("SELECT name FROM staff WHERE id=%s", (staff_id,))
+    def staff_identity_by_id(staff_id: int) -> tuple[str | None, str | None]:
+        if staff_id not in staff_identity_cache:
+            cursor.execute("SELECT name,union_no FROM staff WHERE id=%s", (staff_id,))
             found = cursor.fetchone()
-            staff_name_cache[staff_id] = str(found["name"]).strip() if found and found.get("name") else None
-        return staff_name_cache[staff_id]
+            staff_identity_cache[staff_id] = (
+                str(found["name"]).strip() if found and found.get("name") else None,
+                str(found["union_no"]) if found and found.get("union_no") else None,
+            )
+        return staff_identity_cache[staff_id]
 
     def client_name_by_case(case_no: str) -> str | None:
         if case_no not in case_client_name_cache:
@@ -1212,25 +1217,25 @@ def _enrich_bank_transactions(
             case_client_name_cache[case_no] = str(found["name"]).strip() if found and found.get("name") else None
         return case_client_name_cache[case_no]
 
-    def staff_name_by_case(case_no: str) -> str | None:
-        if case_no not in case_staff_name_cache:
+    def staff_id_by_case(case_no: str) -> int | None:
+        if case_no not in case_staff_id_cache:
             cursor.execute(
-                "SELECT s.name FROM orders o JOIN staff s ON s.id=o.staff_id WHERE o.case_no=%s",
+                "SELECT s.id AS staff_id FROM orders o JOIN staff s ON s.id=o.staff_id WHERE o.case_no=%s",
                 (case_no,),
             )
             found = cursor.fetchone()
-            if not (found and found.get("name")):
+            if found and found.get("staff_id"):
+                case_staff_id_cache[case_no] = int(found["staff_id"])
+            else:
                 cursor.execute(
-                    "SELECT DISTINCT s.name FROM staff_obligations o "
+                    "SELECT DISTINCT s.id AS staff_id FROM staff_obligations o "
                     "JOIN staff s ON s.id=o.staff_id "
                     "WHERE o.case_no=%s AND o.status<>'cancelled'",
                     (case_no,),
                 )
-                names = [str(r["name"]).strip() for r in cursor.fetchall() if r.get("name")]
-                case_staff_name_cache[case_no] = names[0] if len(set(names)) == 1 else None
-            else:
-                case_staff_name_cache[case_no] = str(found["name"]).strip()
-        return case_staff_name_cache[case_no]
+                people = {int(r["staff_id"]) for r in cursor.fetchall() if r.get("staff_id")}
+                case_staff_id_cache[case_no] = next(iter(people)) if len(people) == 1 else None
+        return case_staff_id_cache[case_no]
 
     def resolve_va(code: str) -> str | None:
         if code not in va_cache:
@@ -1257,7 +1262,8 @@ def _enrich_bank_transactions(
         review_reason = row["review_reason"]
         target = None
         target_rows = ()
-        target_staff_id = None
+        target_staff_id = display_staff_id = None
+        staff_union_no = None
         cases = list(dict.fromkeys(posted_cases_by_id.get(row_id, [])))
         paired_case = next((item.removeprefix("bank-paired-case:") for item in _text_tuple(row.get("classification_evidence") or [])
                             if item.startswith("bank-paired-case:")), None)
@@ -1433,19 +1439,20 @@ def _enrich_bank_transactions(
                         order_cases = {str(r["case_no"]) for r in cursor.fetchall() if r.get("case_no")}
                         if len(order_cases) == 1:
                             cases = [next(iter(order_cases))]
-            if not cp_name:
-                if staff_id is None and status == "posted":
-                    cursor.execute(
-                        "SELECT staff_id FROM staff_payout_events WHERE finance_import_row_id=%s LIMIT 1",
-                        (row_id,),
-                    )
-                    posted_staff = cursor.fetchone()
-                    if posted_staff and posted_staff.get("staff_id"):
-                        staff_id = int(posted_staff["staff_id"])
-                if staff_id is not None:
-                    cp_name = staff_name_by_id(staff_id)
-                if not cp_name and len(cases) == 1:
-                    cp_name = staff_name_by_case(cases[0])
+            if staff_id is None and status == "posted":
+                cursor.execute(
+                    "SELECT DISTINCT staff_id FROM staff_payout_events WHERE finance_import_row_id=%s LIMIT 2",
+                    (row_id,),
+                )
+                posted_staff = tuple(r for r in cursor.fetchall() if r.get("staff_id"))
+                if len(posted_staff) == 1:
+                    staff_id = int(posted_staff[0]["staff_id"])
+            if staff_id is None and len(cases) == 1 and not cp_name:
+                staff_id = staff_id_by_case(cases[0])
+            if staff_id is not None:
+                formal_name, staff_union_no = staff_identity_by_id(staff_id)
+                display_staff_id = staff_id
+                cp_name = formal_name or cp_name
         elif c_type in {"client_refund", "client_subsidy_return", "client_refund_return"}:
             client_id = _single_entity_id(row, "client:")
             if status == "pending" and not cases:
@@ -1643,7 +1650,8 @@ def _enrich_bank_transactions(
                     "requires_selection": True,
                 }
 
-        enriched.append(_bank_transaction({**row, "counterparty_name": cp_name, "review_reason": review_reason}, cases, target, unavailable))
+        enriched.append(_bank_transaction({**row, "counterparty_name": cp_name, "review_reason": review_reason,
+                                           "staff_id": display_staff_id, "staff_union_no": staff_union_no}, cases, target, unavailable))
     return enriched
 
 
@@ -1707,6 +1715,8 @@ def _bank_transaction(row, cases, reconciliation_target=None, reconciliation_una
         "available_actions": _text_tuple(row["available_actions"]),
         "reference": reference,
         "counterparty_name": row["counterparty_name"],
+        "staff_id": row.get("staff_id"),
+        "staff_union_no": row.get("staff_union_no"),
         "cases": cases,
         "reconciliation_target": reconciliation_target,
         "reconciliation_unavailable_reason": reconciliation_unavailable_reason,

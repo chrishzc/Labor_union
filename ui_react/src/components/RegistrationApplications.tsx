@@ -41,7 +41,7 @@ const defaultForm: ManualCaseForm = {
   service_type: '連續服務',
   delivery_type: '自然產',
   residence_type: '電梯大樓',
-  baby_info: '',
+  baby_info: '單胞胎',
   city: '',
   address: '',
   due_month: '',
@@ -78,10 +78,43 @@ function formFromSource(detail: ClientRegistryDetail): ManualCaseForm {
     startTime: terms?.service_time.start_time?.slice(0, 5) ?? '',
     endTime: terms?.service_time.end_time?.slice(0, 5) ?? '',
     requires_cooking: terms?.requires_cooking ?? false,
-    baby_info: birthCount === '單胞胎' || birthCount === '雙胞胎' ? birthCount : '',
+    baby_info: birthCount === '雙胞胎' ? '雙胞胎' : '單胞胎',
     refund_bank_code: detail.beclass.full_refund_account_visible ? survey?.refund_bank_code ?? '' : '',
     refund_account_no: detail.beclass.full_refund_account_visible ? survey?.refund_account_no ?? '' : '',
   };
+}
+
+
+function PassbookPreview({ registrationId, imagePath }: { registrationId: number; imagePath: string }) {
+  const [preview, setPreview] = useState<{ status: 'loading' | 'failed' } | { status: 'ready'; url: string }>({ status: 'loading' });
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let objectUrl: string | undefined;
+    void client.passbookImage(registrationId, imagePath, controller.signal).then(image => {
+      if (controller.signal.aborted) return;
+      objectUrl = URL.createObjectURL(image);
+      setPreview({ status: 'ready', url: objectUrl });
+    }).catch(() => {
+      if (!controller.signal.aborted) setPreview({ status: 'failed' });
+    });
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [registrationId, imagePath]);
+
+  return <div className="registration-applications__passbook">
+    <h4>存摺封面（供核對銀行帳號與分行代碼）</h4>
+    {preview.status === 'loading' && <p role="status">正在讀取存摺封面…</p>}
+    {preview.status === 'failed' && <p role="alert">存摺封面暫時無法讀取。請重新開啟此筆申請。</p>}
+    {preview.status === 'ready' && (
+      <a href={preview.url} target="_blank" rel="noopener noreferrer">
+        <img src={preview.url} alt={`申請 ${registrationId} 存摺封面`}
+          style={{ maxWidth: '100%', maxHeight: '280px', borderRadius: '6px', border: '1px solid #d1d5db' }} />
+      </a>
+    )}
+  </div>;
 }
 
 export function RegistrationApplications({ onEditStateChange, initialId, sourceCaseNo, onCommitted }: { onEditStateChange: (state: RegistryEditState) => void; initialId?: number; sourceCaseNo?: string; onCommitted?: () => Promise<void> }) {
@@ -307,16 +340,11 @@ export function RegistrationApplications({ onEditStateChange, initialId, sourceC
           </div>)}
         </dl>
         {selected.passbook_image_url && (
-          <div className="registration-applications__passbook">
-            <h4>存摺封面（供核對銀行帳號與分行代碼）</h4>
-            <a href={selected.passbook_image_url} target="_blank" rel="noopener noreferrer">
-              <img
-                src={selected.passbook_image_url}
-                alt={`申請 ${selected.registration_id} 存摺封面`}
-                style={{ maxWidth: '100%', maxHeight: '280px', borderRadius: '6px', border: '1px solid #d1d5db' }}
-              />
-            </a>
-          </div>
+          <PassbookPreview
+            key={`${selected.registration_id}:${selected.version}:${selected.passbook_image_url}`}
+            registrationId={selected.registration_id}
+            imagePath={selected.passbook_image_url}
+          />
         )}
         <footer className="registration-applications__actions">
           {selected.status === 'pending' && !unknown && <>

@@ -178,7 +178,7 @@ class MySqlPayrollAmountRepository:
             root=cursor.fetchone()
             if not root:
                 return PayrollAmountView(case_no,0,(),())
-            cursor.execute('SELECT o.obligation_identity,o.amount_due_ntd,o.assignment_id,s.name party,c.amount_mode,c.computed_ntd,c.effective_ntd,'
+            cursor.execute('SELECT o.obligation_identity,o.amount_due_ntd,o.assignment_id,o.staff_id,s.union_no AS staff_union_no,s.name party,c.amount_mode,c.computed_ntd,c.effective_ntd,'
                 'COALESCE(p.net_paid_ntd,0) paid FROM staff_obligations o JOIN staff s ON s.id=o.staff_id '
                 'LEFT JOIN payroll_amount_controls c ON c.obligation_identity=o.obligation_identity '
                 'LEFT JOIN staff_payable_projections p ON p.obligation_identity=o.obligation_identity '
@@ -188,7 +188,7 @@ class MySqlPayrollAmountRepository:
             items=tuple(PayrollAmountItem(r['obligation_identity'],r['party'],r['amount_mode'] or 'automatic',
                 computed.get(int(r['assignment_id']),int(r['computed_ntd'] if r['computed_ntd'] is not None else r['amount_due_ntd'])),
                 int(r['effective_ntd'] if r['effective_ntd'] is not None else r['amount_due_ntd']),int(r['paid']),
-                max(0,int(r['effective_ntd'] if r['effective_ntd'] is not None else r['amount_due_ntd'])-int(r['paid']))) for r in rows)
+                max(0,int(r['effective_ntd'] if r['effective_ntd'] is not None else r['amount_due_ntd'])-int(r['paid'])),staff_id=r.get('staff_id'),staff_union_no=r.get('staff_union_no')) for r in rows)
             cursor.execute('SELECT a.* FROM payroll_amount_changes a JOIN staff_obligations o ON o.obligation_identity=a.obligation_identity WHERE o.case_no=%s ORDER BY a.id',(case_no,))
             events=tuple(PayrollAmountEvent(f'payroll-amount:{r["id"]}',r['obligation_identity'],r['action'],int(r['before_ntd']),int(r['after_ntd']),int(r['computed_ntd']),r['reason'],r['actor'],str(r['confirmed_on'])) for r in cursor.fetchall())
         return PayrollAmountView(case_no,int(root['aggregate_version']),items,events)

@@ -16,6 +16,7 @@ from domains.client_finance.difference_resolution import (
     client_difference_options, client_stage_balance, merged_same_purpose_balance,
     require_client_disposition, plan_client_amount_change,
 )
+from domains.client_finance.obligation_planning import refund_due_date
 from subsystems.client_finance.difference_resolution import (
     ClientDifferenceItem, ClientDifferenceView, ClientDifferenceEvent,
 )
@@ -358,10 +359,7 @@ def _stage_snapshot(cursor, case_no):
 
 
 def _refund_due_date(formal_end_date):
-    """Formal service end, next month on the 15th."""
-    year = formal_end_date.year + (1 if formal_end_date.month == 12 else 0)
-    month = 1 if formal_end_date.month == 12 else formal_end_date.month + 1
-    return date(year, month, 15)
+    return refund_due_date(formal_end_date)
 
 
 _COMPLETED_TERMINAL_RECEIPT = (
@@ -390,6 +388,7 @@ def _unallocated_completed_receipt_cash(cursor: DictCursor, case_no: str) -> int
 def reconcile_completed_case_refund(
     cursor, case_no, *, before_effective, frozen_identities, key, actor, reason, version,
     formal_end_date, require_amount_change=False, force_zero_client_payable: bool = False,
+    verified_split_self_pay_ntd: int | None = None,
 ):
     """Once-per-case general refund reconciliation for completed cases.
 
@@ -470,8 +469,23 @@ def reconcile_completed_case_refund(
     zero_client_payable = force_zero_client_payable and sum(stage[0] for stage in after_stages) == 0
     if force_zero_client_payable and not zero_client_payable:
         return False
-    refund_balance = (-cash_received if zero_client_payable else
-        _completed_refund_balance(cursor, case_no, after_stages, merged_after, unallocated_cash))
+    payable = (
+        CompletedRefundPayable(verified_split_self_pay_ntd, uses_split_self_pay=True)
+        if verified_split_self_pay_ntd is not None
+        else query_completed_refund_payable(cursor, case_no, sum(stage[0] for stage in after_stages))
+        if not zero_client_payable and cash_received > 0 else None
+    )
+    split_refund = payable is not None and payable.uses_split_self_pay
+    if zero_client_payable:
+        refund_balance = -cash_received
+    elif cash_received <= 0:
+        refund_balance = 0
+    elif payable is None:
+        refund_balance = None
+    elif payable.uses_split_self_pay:
+        refund_balance = payable.amount_ntd - cash_received
+    else:
+        refund_balance = merged_after - unallocated_cash
     # Manual close_refund intentionally leaves the nominal event untouched
     # and writes no cash or noncash disposition, so the waived principal is
     # the gap nominal - due - cash - noncash. Settlement, reversal, noncash
@@ -490,7 +504,7 @@ def reconcile_completed_case_refund(
     waived = sum(int(row['waived_ntd']) for row in cursor.fetchall())
     desired_pending = current_pending if refund_balance is None else max(0, -refund_balance - refunded - waived)
     reconciled = False
-    if desired_pending > current_pending and zero_client_payable:
+    if desired_pending > current_pending and (zero_client_payable or split_refund):
         candidate = pending_rows[0] if len(pending_rows) == 1 else None
         if not pending_rows:
             cursor.execute(
@@ -665,23 +679,9 @@ def query_completed_refund_payable(
     return CompletedRefundPayable(self_pay, uses_split_self_pay=True)
 
 
-def _completed_refund_balance(
-    cursor: _ConnectionCursor, case_no: str, stages: list[tuple[int, int, int]],
-    stage_balance: int, unallocated_cash: int,
-) -> int | None:
-    cash = sum(stage[1] for stage in stages) + unallocated_cash
-    if cash <= 0:
-        return 0
-    payable = query_completed_refund_payable(cursor, case_no, sum(stage[0] for stage in stages))
-    if payable is None:
-        return None
-    if not payable.uses_split_self_pay:
-        return stage_balance - unallocated_cash
-    return merged_same_purpose_balance(((payable.amount_ntd, cash, 0),))
-
-
 def reconcile_refund_at_service_completion(
     cursor, case_no, *, key, actor, reason, force_zero_client_payable: bool = False,
+    verified_split_self_pay_ntd: int | None = None,
 ):
     """Reconcile the general refund when the completion owner persists.
 
@@ -704,6 +704,7 @@ def reconcile_refund_at_service_completion(
         cursor, case_no, before_effective=before_effective,
         frozen_identities=frozen_identities, key=key, actor=actor, reason=reason,
         version=version, formal_end_date=formal_end, force_zero_client_payable=force_zero_client_payable,
+        verified_split_self_pay_ntd=verified_split_self_pay_ntd,
     )
     if not reconciled:
         return False
@@ -716,7 +717,7 @@ def reconcile_refund_at_service_completion(
     return True
 
 
-def _set_client_amount(cursor,case_no,identity,effective,before,key,actor,reason,version, *, cash_refund_only: bool = False, defer_case_refund: bool = False):
+def _set_client_amount(cursor,case_no,identity,effective,before,key,actor,reason,version, *, cash_refund_only: bool = False, defer_case_refund: bool = False, projected_refund_due_date: date | None = None):
     cursor.execute('SELECT o.*,e.after_amount_ntd nominal FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id WHERE o.obligation_identity=%s AND o.case_no=%s FOR UPDATE',(identity,case_no))
     row=cursor.fetchone()
     if not row:
@@ -753,6 +754,9 @@ def _set_client_amount(cursor,case_no,identity,effective,before,key,actor,reason
             return
         child='client-correction:'+sha256((identity+':'+key).encode()).hexdigest()
         kind='refund' if plan.separate_direction=='payable_to_client' else 'adjustment'
+        if kind == 'refund' and projected_refund_due_date is not None:
+            # The child is a new payable; do not inherit the settled receivable date.
+            row = {**row, 'due_date': projected_refund_due_date}
         event=_obligation_event(cursor,row,child,kind,plan.separate_direction,0,amount,key,actor,reason,version,identity)
         cursor.execute('INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,source_obligation_identity,amount_due_ntd,due_date,status,current_event_id,projection_version) '
             "VALUES(%s,%s,%s,%s,%s,%s,%s,'open',%s,%s)",(child,case_no,kind,plan.separate_direction,identity,amount,row['due_date'],event,version))
@@ -805,7 +809,8 @@ def persist_controlled_client_stage(cursor, command, stage):
     return persist_controlled_client_amount(cursor,command,stage.payment_stage.value,stage.amount.amount,stage.due_date)[0]
 
 
-def persist_controlled_client_amount(cursor,command,kind,computed,due_date=None, *, create_linked_refund: bool = False, defer_case_refund: bool = False):
+def persist_controlled_client_amount(cursor,command,kind,computed,due_date=None, *, create_linked_refund: bool = False, defer_case_refund: bool = False,
+                                     projected_refund_due_date: date | None = None):
     cursor.execute('SELECT o.obligation_identity,o.status,c.amount_mode,c.computed_ntd,c.effective_ntd FROM client_obligations o '
         'LEFT JOIN client_finance_amount_controls c ON c.obligation_identity=o.obligation_identity '
         'WHERE o.case_no=%s AND o.obligation_type=%s FOR UPDATE',(command.candidate.case_no,kind))
@@ -828,7 +833,8 @@ def persist_controlled_client_amount(cursor,command,kind,computed,due_date=None,
         _set_client_amount(cursor,command.candidate.case_no,identity,effective,int(row['effective_ntd']),key,
             command.actor.actor_id,command.reason,command.candidate.resulting_account_version,
             cash_refund_only=kind in {'deposit', 'first', 'second'},
-            defer_case_refund=defer_case_refund and kind in {'deposit', 'first', 'second'})
+            defer_case_refund=defer_case_refund and kind in {'deposit', 'first', 'second'},
+            projected_refund_due_date=projected_refund_due_date)
         _amount_event(cursor,identity,'source_update',int(row['effective_ntd']),effective,computed,key,sha256(key.encode()).hexdigest(),command.actor.actor_id,command.reason)
         cursor.execute('UPDATE client_finance_amount_controls SET computed_ntd=%s,effective_ntd=%s WHERE obligation_identity=%s',(computed,effective,identity))
         changed=True

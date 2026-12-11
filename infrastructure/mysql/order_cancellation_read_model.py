@@ -21,6 +21,7 @@ from .original_deposit_read_model import confirm_zero_deposit_before_cancellatio
 
 from .order_terms_read_model import (
     _load_client_finance,
+    load_confirmed_split_cash_for_service_change,
     _load_payroll,
     _load_lifecycle,
     _order_facts,
@@ -189,6 +190,8 @@ def _assemble_cancellation_facts(
     if aggregate_row is None and payroll_present and historical_unserved_evidence is None:
         raise ValueError("cancellation_scheduling_facts_inconsistent")
     finance = _load_client_finance(cursor, order_row, lock) if finance_present else None
+    if finance is not None and order_row.get("actual_start_date") is not None:
+        finance = load_confirmed_split_cash_for_service_change(cursor, finance, lock=lock)
     net_cash_received = MoneyNTD(query_case_net_cash(cursor, case_no)) if finance is not None else None
     payroll = _load_payroll(
         cursor, order_row, assignment_rows, lock,

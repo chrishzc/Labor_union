@@ -178,14 +178,14 @@ class MySqlOrderAutoCompletionRepository:
             synchronize_terminal_subsidy_outcomes,
         )
         from infrastructure.mysql.payroll_rebuild_repository import (
-            MySqlPayrollRebuildRepository, fill_completed_payroll_gaps,
+            MySqlPayrollRebuildRepository, fill_completed_payroll_gaps, sync_unpaid_completed_order_due_date,
         )
         from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
         with self._connection.cursor() as cursor:
             intervened = _is_accounting_intervened(cursor, request.case_no)
             if not intervened:
                 payroll = PayrollRebuildWorkflow(
-                    MySqlPayrollRebuildRepository(self._connection),
+                    MySqlPayrollRebuildRepository(self._connection, finalize_projected_due_date=True),
                     lambda: MySqlUnitOfWork(self._connection),
                 )
                 try:
@@ -208,8 +208,7 @@ class MySqlOrderAutoCompletionRepository:
                         domain_blockers=(code,),
                     )) from error
                 if due_date is not None:
-                    cursor.execute("UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s AND staff_payment_due_date IS NULL",
-                                   (due_date, request.case_no))
+                    sync_unpaid_completed_order_due_date(cursor, request.case_no, due_date)
             else:
                 result = fill_completed_payroll_gaps(
                     self._connection, request.case_no, actor=request.actor,

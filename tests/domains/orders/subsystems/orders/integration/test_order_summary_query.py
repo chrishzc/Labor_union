@@ -94,6 +94,25 @@ def test_mysql_repository_strips_hc_prefix_for_case_number_matching() -> None:
     assert "HC115000003" in params
 
 
+@pytest.mark.parametrize("search", ["E019", "陳月嫂"])
+def test_finance_summary_search_includes_formal_staff_identity(search):
+    from infrastructure.mysql.order_summary_query_repository import MySqlOrderSummaryQueryRepository
+
+    from unittest.mock import MagicMock
+
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.fetchall.return_value = ()
+    repo = MySqlOrderSummaryQueryRepository(connection, search_staff=True)
+    repo.fetch_page(after_case_no=None, page_size=50, query_text=search)
+    sql, params = cursor.execute.call_args.args
+    assert "LOCATE(%s, CONCAT_WS(' ', person.union_no, person.name))" in sql
+    assert "JOIN caregiver_matching_plan_segments" in sql
+    assert "FROM staff_obligations obligation" in sql
+    assert params[8:11] == (search, search, search)
+    assert sql.count("%s") == len(params)
+
+
 def test_query_passes_unfinished_lifecycle_scope_to_repository() -> None:
     captured = {}
     service = OrderSummaryQueryService(
@@ -216,3 +235,87 @@ def test_workbench_staff_labels_are_separate_from_historical_summary_and_partici
     assert changed.items[0].staff_display_label == first.items[0].staff_display_label
     assert getattr(changed.items[0], field) == staff_label
     assert changed.etag != first.etag
+
+
+@pytest.mark.parametrize("case_nos", [(), (" ",), ("same", "same"), ("case",) * 101])
+def test_summary_rejects_invalid_or_unbounded_case_nos(case_nos: tuple[str, ...]) -> None:
+    with pytest.raises(ValueError, match="case_no"):
+        OrderSummaryQueryRequest(20, None, case_nos=case_nos)
+
+
+def test_summary_preserves_completed_row_for_requested_case() -> None:
+    captured = {}
+    row = {**_row("CASE-DUE"), "order_status": "訂單完成", "scheduled_staff_display_label": "A003 王月嫂"}
+    service = OrderSummaryQueryService(
+        SimpleNamespace(fetch_page=lambda **arguments: captured.update(arguments) or (row,))
+    )
+    page = service.query(OrderSummaryQueryRequest(1, None, case_nos=("CASE-DUE",)))
+    assert captured["case_nos"] == ("CASE-DUE",)
+    assert captured["lifecycle_scope"] is OrderLifecycleScope.ALL
+    assert page.items[0].order_status == "訂單完成"
+    assert page.items[0].scheduled_staff_display_label == "A003 王月嫂"
+    assert page.next_cursor is None
+
+
+def test_summary_rejects_result_outside_requested_case_numbers() -> None:
+    with pytest.raises(OrderSummaryContractError, match="unrequested case number"):
+        _service((_row("CASE-OTHER"),)).query(OrderSummaryQueryRequest(1, None, case_nos=("CASE-DUE",)))
+
+
+def test_mysql_summary_binds_exact_case_numbers_in_one_query() -> None:
+    from infrastructure.mysql.order_summary_query_repository import MySqlOrderSummaryQueryRepository
+
+    captured = []
+
+    class Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def execute(self, sql, params):
+            captured.append((sql, params))
+
+        def fetchall(self):
+            return ()
+
+    repo = MySqlOrderSummaryQueryRepository(SimpleNamespace(cursor=Cursor))
+    repo.fetch_page(after_case_no=None, page_size=2, query_text=None, case_nos=("CASE-1", "CASE-2"))
+    sql, params = captured[0]
+    assert len(captured) == 1
+    assert "AND o.case_no IN (%s, %s)" in sql
+    assert params[-3:] == ("CASE-1", "CASE-2", 3)
+    assert "CASE-1" not in sql
+
+
+def test_summaries_route_deserializes_exact_case_numbers_and_rejects_invalid() -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from api.dependencies.admin_auth import require_system_admin
+    from api.dependencies.order_summary import OrderSummaryApplication, get_order_summary_application
+    from api.routes.orders import router
+
+    captured = []
+    row = {**_row("CASE-DUE"), "order_status": "訂單完成"}
+
+    def fetch(**arguments):
+        captured.append(arguments)
+        return (row,)
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_system_admin] = lambda: None
+    app.dependency_overrides[get_order_summary_application] = lambda: OrderSummaryApplication(
+        OrderSummaryQueryService(SimpleNamespace(fetch_page=fetch))
+    )
+    with TestClient(app) as client:
+        response = client.get("/api/v1/orders/summaries", params={"case_nos": '["CASE-DUE"]'})
+        assert response.status_code == 200
+        assert [item["case_no"] for item in response.json()["data"]["items"]] == ["CASE-DUE"]
+        assert captured[0]["case_nos"] == ("CASE-DUE",)
+        for invalid in ('[]', '[1]', '{"case_no":"CASE-DUE"}'):
+            rejected = client.get("/api/v1/orders/summaries", params={"case_nos": invalid})
+            assert rejected.status_code == 422
+        assert len(captured) == 1

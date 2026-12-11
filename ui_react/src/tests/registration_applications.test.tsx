@@ -51,10 +51,10 @@ describe('saved demand application review', () => {
     ['雙胞胎', '舊寶寶文字', '雙胞胎', null],
     [null, '單胞胎', '單胞胎', null],
     [null, '雙胞胎', '雙胞胎', null],
-    ['第一胎', '單胞胎', '', null],
-    ['', '單胞胎', '', null],
-    [null, '初生兒', '', null],
-    [null, '單胞胎', '', 'multi_birth_count_invalid'],
+    ['第一胎', '單胞胎', '單胞胎', null],
+    ['', '單胞胎', '單胞胎', null],
+    [null, '初生兒', '單胞胎', null],
+    [null, '單胞胎', '單胞胎', 'multi_birth_count_invalid'],
   ])('prefills survey %j and legacy value %j as %j when source issue is %j', async (surveyBirthCount, legacyBirthCount, expected, sourceIssue) => {
     vi.spyOn(client, 'pending').mockResolvedValue([]);
     vi.spyOn(client, 'nextNonCitizenNumber').mockResolvedValue({ case_no: 'A115001', virtual_account: '99781699115501' });
@@ -64,17 +64,12 @@ describe('saved demand application review', () => {
       beclass: { ...sourceDetail.beclass, values: { ...sourceDetail.beclass.values!, multi_birth_count: surveyBirthCount } },
       order_information: { ...sourceDetail.order_information, field_issues: sourceIssue ? { multi_birth_count: sourceIssue } : {} },
     });
-    const create = vi.spyOn(client, 'createManualNonCitizen');
     render(<RegistrationApplications sourceCaseNo="115000001" onEditStateChange={vi.fn()} />);
     await screen.findByText(/資料來源案件：115000001/);
     expect(screen.getByLabelText('胎數')).toHaveValue(expected);
     expect(screen.getByLabelText('胎數')).toHaveTextContent('單胞胎');
     expect(screen.getByLabelText('胎數')).toHaveTextContent('雙胞胎');
     expect(screen.queryByLabelText('寶寶資訊')).not.toBeInTheDocument();
-    if (!expected) {
-      fireEvent.click(screen.getByRole('button', { name: '確認建立新案' }));
-      expect(create).not.toHaveBeenCalled();
-    }
   });
 
   it('ignores a late response after changing source cases', async () => {
@@ -254,7 +249,7 @@ describe('saved demand application review', () => {
     fireEvent.change(screen.getByLabelText(/每日服務時數/), { target: { value: '08:30-16:30 (8小時)' } });
     const babyInfo = screen.getByRole('combobox', { name: '胎數' });
     expect(babyInfo).toBeRequired();
-    expect(babyInfo).toHaveValue('');
+    expect(babyInfo).toHaveValue('單胞胎');
     const holidayPreference = screen.getByRole('combobox', { name: /^三節假日雙薪意願/ });
     expect(holidayPreference).not.toBeRequired();
     expect(holidayPreference).toHaveValue('');
@@ -287,5 +282,60 @@ describe('saved demand application review', () => {
     });
     expect(create.mock.calls[0][0]).not.toHaveProperty('case_no');
     expect(create.mock.calls[0][0]).not.toHaveProperty('virtual_account');
+  });
+});
+
+describe('protected passbook preview', () => {
+  const imagePath = '/api/v1/admin/registration-applications/5/passbook-image';
+
+  it('loads the private image with the admin session and revokes the displayed URL on close', async () => {
+    const blob = new Blob(['test-image'], { type: 'image/png' });
+    const createUrl = vi.fn(() => 'blob:test-passbook');
+    const revokeUrl = vi.fn();
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = createUrl;
+      static revokeObjectURL = revokeUrl;
+    });
+    const fetch = vi.fn(async (input: string, _init: RequestInit) => {
+      if (input.endsWith(imagePath)) return new Response(blob, {headers: {'Content-Type': 'image/png'}});
+      if (input.endsWith('/5')) return response({...application, passbook_image_url: imagePath});
+      return response([]);
+    });
+    vi.stubGlobal('fetch', fetch);
+    const { unmount } = render(<RegistrationApplications initialId={5} onEditStateChange={vi.fn()} />);
+
+    const picture = await screen.findByRole('img', {name: '申請 5 存摺封面'});
+    expect(picture).toHaveAttribute('src', 'blob:test-passbook');
+    expect(picture.closest('a')).toHaveAttribute('href', 'blob:test-passbook');
+    const [, init] = fetch.mock.calls.find(([input]) => input.endsWith(imagePath)) ?? [];
+    expect(init).toMatchObject({headers: {Authorization: 'Bearer test-session'}, cache: 'no-store'});
+    unmount();
+    expect(revokeUrl).toHaveBeenCalledWith('blob:test-passbook');
+  });
+
+
+  it('shows a read failure instead of mounting a naked image when the server denies access', async () => {
+    const fetch = vi.fn(async (input: string) => {
+      if (input.endsWith(imagePath)) return new Response(null, {status: 403});
+      if (input.endsWith('/5')) return response({...application, passbook_image_url: imagePath});
+      return response([]);
+    });
+    vi.stubGlobal('fetch', fetch);
+    render(<RegistrationApplications initialId={5} onEditStateChange={vi.fn()} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('存摺封面暫時無法讀取');
+    expect(fetch.mock.calls.some(([url]) => url.endsWith(imagePath))).toBe(true);
+    expect(screen.queryByRole('img')).not.toBeInTheDocument();
+  });
+
+  it('does not load or render a server-provided path outside this application', async () => {
+    const fetch = vi.fn(async (input: string) => input.endsWith('/5')
+      ? response({...application, passbook_image_url: '/api/v1/admin/registration-applications/6/passbook-image'})
+      : response([]));
+    vi.stubGlobal('fetch', fetch);
+    render(<RegistrationApplications initialId={5} onEditStateChange={vi.fn()} />);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('存摺封面暫時無法讀取');
+    expect(screen.queryByRole('img')).not.toBeInTheDocument();
+    expect(fetch.mock.calls.some(([url]) => url.includes('/passbook-image'))).toBe(false);
   });
 });

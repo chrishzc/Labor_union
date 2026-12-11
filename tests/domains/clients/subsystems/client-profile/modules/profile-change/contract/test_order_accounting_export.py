@@ -3,6 +3,7 @@
 from datetime import date
 from io import BytesIO
 
+from fastapi import Request
 from openpyxl import load_workbook
 import pytest
 
@@ -156,6 +157,7 @@ def test_export_keeps_fixed_hcm_columns_and_native_excel_value_types():
 
 def test_export_route_returns_authenticated_xlsx_download():
     response = export_client_registry_order_accounting(
+        request=Request({"type": "http"}),
         query=None,
         multi_birth_count=None,
         order_status=None,
@@ -188,6 +190,7 @@ def test_mysql_export_uses_one_unbounded_base_join_and_current_finance_projectio
         "floor_fee": 0,
         "planned_start_date": date(2026, 10, 1),
         "planned_end_date": date(2026, 10, 31),
+        "effective_end_date": date(2026, 11, 1),
         "actual_start_date": None,
         "actual_end_date": None,
         "staff_payment_due_date": None,
@@ -217,16 +220,7 @@ def test_mysql_export_uses_one_unbounded_base_join_and_current_finance_projectio
         lambda _connection, case_no: ("ready", None, finance) if case_no == "115000001" else None,
     )
 
-    rows = MySqlClientRegistryQueryRepository(
-        connection,
-        subsidy_projection_loader=lambda case_nos, _connection: {
-                "115000001": {
-                    "市府訂單號碼": "115000001",
-                "補助款金額": 36000,
-                "服務結束": date(2026, 10, 31),
-            }
-        },
-    ).query_order_accounting_rows(
+    rows = MySqlClientRegistryQueryRepository(connection).query_order_accounting_rows(
         OrderAccountingExportQuery(
             query="王",
             multi_birth_count="雙胞胎",
@@ -262,7 +256,7 @@ def test_mysql_export_uses_one_unbounded_base_join_and_current_finance_projectio
     assert rows[0].subsidy_return_due_date is None
     assert rows[0].subsidy_return_status is None
     assert rows[0].staff_payment_due_date is None
-    assert rows[0].estimated_staff_payment_due_date == date(2026, 11, 15)
+    assert rows[0].estimated_staff_payment_due_date == date(2026, 12, 15)
     assert (rows[0].claim_application_year, rows[0].claim_application_month) == (2027, 1)
 
 
@@ -301,7 +295,7 @@ def test_subsidized_citizen_over_120_hours_with_float_hours_per_day_computes_wit
     assert sum(plan.amount.amount for plan in candidate.stage_plans) == 12000
 
 
-def test_mysql_export_isolates_incomplete_subsidy_cases_and_handles_indigenous_and_cancelled_zero_payable(monkeypatch):
+def test_mysql_export_handles_indigenous_and_cancelled_zero_payable_without_subsidy_report(monkeypatch):
     def base_row(case_no: str, identity_status: str, order_status: str) -> dict[str, object]:
         return {
             "seq_num": 1,
@@ -319,6 +313,7 @@ def test_mysql_export_isolates_incomplete_subsidy_cases_and_handles_indigenous_a
             "floor_fee": 0,
             "planned_start_date": date(2026, 10, 1),
             "planned_end_date": date(2026, 10, 10),
+            "effective_end_date": date(2026, 10, 10),
             "actual_start_date": None,
             "actual_end_date": None,
             "staff_payment_due_date": None,
@@ -351,18 +346,7 @@ def test_mysql_export_isolates_incomplete_subsidy_cases_and_handles_indigenous_a
         lambda _connection, _case_no: ("ready", None, zero_finance),
     )
 
-    def loader(case_nos, _connection):
-        if "115000002" in case_nos:
-            raise ValueError("pricing_policy_source_missing")
-        return {
-            case_no: {"市府訂單號碼": case_no, "服務結束": date(2026, 10, 10)}
-            for case_no in case_nos
-        }
-
-    rows = MySqlClientRegistryQueryRepository(
-        connection,
-        subsidy_projection_loader=loader,
-    ).query_order_accounting_rows(OrderAccountingExportQuery())
+    rows = MySqlClientRegistryQueryRepository(connection).query_order_accounting_rows(OrderAccountingExportQuery())
 
     by_case = {row.case_no: row for row in rows}
     assert set(by_case) == {"115000001", "115000002", "115000003"}
@@ -385,7 +369,7 @@ def test_order_accounting_workbook_forces_string_data_type_on_formula_prefix_tex
 
 
 def test_registry_export_routes_distinguish_input_422_from_repository_500():
-    from fastapi import FastAPI
+    from fastapi import Request, FastAPI
     from fastapi.testclient import TestClient
     from api.dependencies.admin_auth import require_registry_reader
     from api.dependencies.client_registry import (

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 from domains.client_finance.obligation_planning import (
     ClientObligationAction,
     ClientObligationActionKind,
+    refund_due_date,
 )
 from domains.client_finance.reconciliation import PaymentStage
 from shared_kernel.fingerprints import fingerprint_payload
@@ -31,21 +32,25 @@ def persist_client_finance_terms_impact(cursor, command, *, synchronize_governme
     before_effective, frozen_identities = (
         _stage_snapshot(cursor, command.candidate.case_no) if formal_end is not None else ({}, set())
     )
-    refund_stages = {
-        action.payment_stage for action in command.candidate.actions
+    actions = command.candidate.actions
+    if not cancellation and not defer_refund:
+        actions = _refund_actions_with_effective_end(cursor, command.candidate.case_no, actions)
+    refund_dates = {
+        action.payment_stage: action.after_due_date for action in actions
         if action.action is ClientObligationActionKind.CREATE_REFUND
     }
     results = {} if cancellation else {
         stage.payment_stage: persist_controlled_client_amount(
             cursor, command, stage.payment_stage.value, stage.amount.amount, stage.due_date,
-            create_linked_refund=stage.payment_stage in refund_stages,
+            create_linked_refund=stage.payment_stage in refund_dates,
+            projected_refund_due_date=refund_dates.get(stage.payment_stage),
             defer_case_refund=defer_refund,
         )
         for stage in command.candidate.stage_plans
     }
     controlled={stage for stage,result in results.items() if result[0]}
     controlled_changed=any(result[1] for result in results.values())
-    for ordinal, action in enumerate(command.candidate.actions, start=1):
+    for ordinal, action in enumerate(actions, start=1):
         if action.payment_stage in controlled:
             continue
         if action.action is ClientObligationActionKind.UNCHANGED:
@@ -65,6 +70,7 @@ def persist_client_finance_terms_impact(cursor, command, *, synchronize_governme
                 "amount_correction", require_complete=False,
             )
     if formal_end is not None:
+        split = getattr(command.candidate, "split_shortening_coverage_target", None)
         reconcile_completed_case_refund(
             cursor, command.candidate.case_no, before_effective=before_effective,
             frozen_identities=frozen_identities, key=command.idempotency_key.value,
@@ -72,6 +78,7 @@ def persist_client_finance_terms_impact(cursor, command, *, synchronize_governme
             version=command.candidate.resulting_account_version,
             formal_end_date=formal_end, require_amount_change=full_subsidy_settlement is None,
             force_zero_client_payable=full_subsidy_settlement is not None,
+            verified_split_self_pay_ntd=split[2] if split is not None else None,
         )
     changed = False
     if getattr(command.candidate, "subsidy_return_plan", None) is not None:
@@ -89,6 +96,29 @@ def persist_client_finance_terms_impact(cursor, command, *, synchronize_governme
         synchronize_government_case_amount(cursor,command.candidate.case_no,command.idempotency_key.value,command.actor.actor_id,command.reason)
     # Cancellation borrows this writer before Orders saves its terminal facts.
     # The Orders writer synchronizes Government once those final facts exist.
+
+
+def _refund_actions_with_effective_end(cursor, case_no, actions):
+    if not any(action.action is ClientObligationActionKind.CREATE_REFUND for action in actions):
+        return actions
+    from infrastructure.mysql.accounting_due_date import effective_end_date_sql
+
+    cursor.execute(
+        f"SELECT o.actual_end_date,{effective_end_date_sql('o')} AS service_end FROM orders o WHERE o.case_no=%s",
+        (case_no,),
+    )
+    row = cursor.fetchone()
+    if not row or row["service_end"] is None:
+        return actions
+    due = refund_due_date(row["service_end"])
+    # The candidate carries the new schedule, which may not have been
+    # persisted yet. An already-recorded actual end remains authoritative.
+    return tuple(
+        replace(action, after_due_date=due)
+        if action.action is ClientObligationActionKind.CREATE_REFUND
+        and (row["actual_end_date"] is not None or action.after_due_date is None)
+        else action for action in actions
+    )
 
 
 def _save_cancellation_settlement(cursor, command, settlement):

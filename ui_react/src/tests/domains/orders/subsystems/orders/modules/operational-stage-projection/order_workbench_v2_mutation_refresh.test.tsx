@@ -74,13 +74,17 @@ async function selectStage(code: CoreStageCode) {
 }
 
 describe('Beta owner mutation 到清單與階段的完整 callback 接線', () => {
+  let authoritativeStage: CoreStageCode;
   beforeEach(() => {
     mocks.core.mockReset(); mocks.summaries.mockReset(); mocks.statistics.mockReset();
     mocks.summaries.mockResolvedValue({ items: [], next_cursor: null, etag: 'c'.repeat(64) });
     mocks.statistics.mockImplementation(async (year: number) => ({ year, quarter: null, month: null, available_years: [year] }));
+    authoritativeStage = 'matching_pool';
     mocks.core.mockImplementation(async (query: OrderCoreStageProjectionQueryParams) => {
-      const result = page(query.stage ?? 'matching_pool');
-      if (query.stage === undefined) result.substatus_counts = {};
+      const result = page(authoritativeStage);
+      result.substatus_counts = query.stage === undefined ? {}
+        : Object.fromEntries(substatusCodesForStage(query.stage).map(code => [code, 0]));
+      if (query.stage && query.stage !== authoritativeStage) result.items = [];
       return result;
     });
   });
@@ -150,6 +154,7 @@ describe('Beta owner mutation 到清單與階段的完整 callback 接線', () =
   });
 
   it('唯讀返回和目前頁導覽共用有效清單，抽屜開啟到過期則重查', async () => {
+    authoritativeStage = 'formal_service';
     const now = vi.spyOn(Date, 'now');
     const start = now();
     now.mockReturnValue(start);
@@ -184,7 +189,13 @@ describe('Beta owner mutation 到清單與階段的完整 callback 接線', () =
   it('開工日期正式回讀只重查受影響的清單與摘要，結果未確認返回仍刷新所有看板查詢', async () => {
     const intake = vi.spyOn(intakeClient, 'loadCurrentImportFieldIssuesForCases').mockResolvedValue([]);
     try {
+      authoritativeStage = 'formal_service';
       render(<OrderWorkbenchV2Page />);
+      const overview = screen.getByText('案件受理統計', { selector: 'summary' }).closest('details');
+      if (!(overview instanceof HTMLDetailsElement)) throw new Error('找不到案件受理統計折疊區');
+      overview.open = true;
+      fireEvent(overview, new Event('toggle'));
+      await waitFor(() => expect(mocks.statistics).toHaveBeenCalledTimes(2));
       await selectStage('formal_service');
       await act(async () => {});
       const before = [mocks.core.mock.calls.length, mocks.summaries.mock.calls.length, intake.mock.calls.length, mocks.statistics.mock.calls.length];
@@ -276,6 +287,7 @@ describe('Beta owner mutation 到清單與階段的完整 callback 接線', () =
     'matching_pool', 'caregiver_line_delivery', 'caregiver_willingness_reply', 'formal_recommendation',
     'external_signing_dispatch', 'external_signing_completion', 'confirmed_service_dates', 'formal_service',
   ])('%s 完成正式回讀後重查目前條件與摘要，刷新期間保留同一面板', async (code) => {
+    authoritativeStage = code;
     render(<OrderWorkbenchV2Page />);
     const input = await selectStage(code);
     fireEvent.change(input, { target: { value: '保留操作內容' } });
@@ -294,6 +306,7 @@ describe('Beta owner mutation 到清單與階段的完整 callback 接線', () =
   });
 
   it('刷新失敗不遺失面板，但禁止舊資料操作；重新查詢成功才恢復', async () => {
+    authoritativeStage = 'formal_recommendation';
     render(<OrderWorkbenchV2Page />); const input = await selectStage('formal_recommendation');
     fireEvent.change(input, { target: { value: '不可因錯誤遺失' } });
     mocks.core.mockRejectedValueOnce(new Error('owner temporarily unavailable'));
@@ -306,6 +319,7 @@ describe('Beta owner mutation 到清單與階段的完整 callback 接線', () =
   });
 
   it('面板回讀收到拒絕存取時清除案件，重試成功後回到清單', async () => {
+    authoritativeStage = 'formal_recommendation';
     render(<OrderWorkbenchV2Page />);
     await selectStage('formal_recommendation');
     mocks.core.mockRejectedValueOnce(new ApiHttpError(403, 'forbidden', '權限不足'));

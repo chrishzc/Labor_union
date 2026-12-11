@@ -1,6 +1,7 @@
 """MySQL read adapter for performance; roots and pricing remain with their owners."""
 from datetime import date
 from decimal import Decimal
+import logging
 
 from infrastructure.mysql.pricing_configuration_repository import MySqlPricingConfigurationRepository
 from subsystems.reporting.staff_performance_query import (
@@ -10,6 +11,9 @@ from domains.scheduling.assignment_plan import (
     OpeningAssignmentIdentity, OpeningAssignmentLineage,
     OpeningSubstitutionIdentity, resolve_opening_primary_staff,
 )
+
+
+_logger = logging.getLogger(__name__)
 
 
 _SERVICE_FROM = """
@@ -115,9 +119,10 @@ class MySqlStaffPerformanceQueryRepository:
                 JOIN scheduling_generations g ON g.case_no=o.case_no AND g.effective_marker=1
                 JOIN case_staff_assignments a ON a.generation_id=g.id AND a.case_no=o.case_no
                 WHERE a.status NOT IN ('cancelled','replaced')
-                AND a.assignment_sequence=(SELECT MIN(first.assignment_sequence)
-                    FROM case_staff_assignments first WHERE first.generation_id=g.id
-                    AND first.status NOT IN ('cancelled','replaced'))
+                AND a.id=(SELECT first.id FROM case_staff_assignments first
+                    WHERE first.generation_id=g.id AND first.case_no=o.case_no
+                    AND first.status NOT IN ('cancelled','replaced')
+                    ORDER BY first.assignment_sequence,first.id LIMIT 1)
                 AND ((o.actual_start_date BETWEEN %s AND %s)""" + service_filter + """ )
                 AND EXISTS (SELECT 1 FROM staff_schedule d WHERE d.generation_id=g.id
                     AND d.effective_marker=1 AND d.is_work_day=1 AND d.work_date<=%s)
@@ -206,10 +211,24 @@ class MySqlStaffPerformanceQueryRepository:
             try:
                 result[case_no] = repository.reporting_case_total_amount(case_no)
             except ValueError as exc:
-                if str(exc) not in {
+                code = str(exc)
+                if code not in {
                     "case_pricing_service_facts_required",
                     "case_pricing_payroll_snapshot_required",
+                    "payroll_rate_policy_not_found",
+                    "payroll_bootstrap_required",
+                    "payroll_case_policy_bootstrap_required",
+                    "case_pricing_bound_policy_missing",
+                    "case_pricing_override_missing",
+                    "case_pricing_rate_authority_invalid",
+                    "order_terms_start_date_required",
+                    "order_terms_service_days_required",
+                    "assignment_service_days_required",
                     "case_pricing_identity_not_confirmed",
+                    # Legal legacy bindings can lack a later identity or have
+                    # multiple imported birth-count sources. Do not guess the rate.
+                    "pricing_identity_not_in_bound_policy",
+                    "case_pricing_birth_source_ambiguous",
                     "client_finance_bootstrap_required",
                     "historical_pricing_unique_assignment_required",
                     "historical_client_payment_terms_missing",
@@ -217,5 +236,6 @@ class MySqlStaffPerformanceQueryRepository:
                     "historical_order_completion_date_missing",
                 }:
                     raise
+                _logger.warning("Staff performance case total unavailable: case_no=%s reason=%s", case_no, code)
                 result[case_no] = None
         return result

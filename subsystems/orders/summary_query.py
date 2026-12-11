@@ -17,6 +17,7 @@ from shared_kernel.validation import require_canonical_text, require_positive_in
 
 
 MAXIMUM_PAGE_SIZE = 200
+MAXIMUM_SUMMARY_CASE_NOS = 100
 _MAXIMUM_CASE_NO_LENGTH = 50
 _MAXIMUM_QUERY_TEXT_LENGTH = 100
 _SUMMARY_FIELDS = frozenset({
@@ -48,7 +49,7 @@ class OrderSummaryContractError(ValueError):
 class OrderSummaryRepository(Protocol):
     def fetch_page(
         self, *, after_case_no: str | None, page_size: int, query_text: str | None,
-        lifecycle_scope: OrderLifecycleScope,
+        lifecycle_scope: OrderLifecycleScope, case_nos: tuple[str, ...] | None = None,
     ) -> tuple[Mapping[str, object], ...]: ...
 
 
@@ -58,6 +59,7 @@ class OrderSummaryQueryRequest:
     after_case_no: str | None
     query_text: str | None = None
     lifecycle_scope: OrderLifecycleScope = OrderLifecycleScope.ALL
+    case_nos: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         require_positive_integer(self.page_size, "page_size")
@@ -73,6 +75,13 @@ class OrderSummaryQueryRequest:
             )
         if not isinstance(self.lifecycle_scope, OrderLifecycleScope):
             raise TypeError("lifecycle_scope must be an OrderLifecycleScope")
+        if self.case_nos is not None:
+            if not isinstance(self.case_nos, tuple) or not 1 <= len(self.case_nos) <= MAXIMUM_SUMMARY_CASE_NOS:
+                raise ValueError("case_nos must contain 1 to 100 case numbers")
+            for case_no in self.case_nos:
+                require_canonical_text(case_no, "case_no", _MAXIMUM_CASE_NO_LENGTH)
+            if len(set(self.case_nos)) != len(self.case_nos):
+                raise ValueError("case_nos must not contain duplicates")
 
 
 @dataclass(frozen=True)
@@ -112,10 +121,15 @@ class OrderSummaryQueryService:
             page_size=request.page_size,
             query_text=request.query_text,
             lifecycle_scope=request.lifecycle_scope,
+            case_nos=request.case_nos,
         )
         _validate_repository_page(rows, request)
         items = tuple(_summary_item(row) for row in rows[: request.page_size])
         _validate_item_identity(items)
+        if request.case_nos is not None:
+            requested = frozenset(request.case_nos)
+            if any(item.case_no not in requested for item in items):
+                raise OrderSummaryContractError("summary returned an unrequested case number")
         next_cursor = items[-1].case_no if len(rows) > request.page_size else None
         return OrderSummaryPage(items, next_cursor, _page_etag(items, next_cursor))
 

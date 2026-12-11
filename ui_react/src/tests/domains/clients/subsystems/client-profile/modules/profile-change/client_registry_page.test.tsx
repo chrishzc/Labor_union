@@ -263,6 +263,40 @@ describe('Client registry owner editing', () => {
     await waitFor(() => expect(screen.getByLabelText('待辦快取版本')).toHaveTextContent('1'));
   });
 
+
+  it('refreshes a stale customer profile without resending or losing the draft', async () => {
+    const initial = ClientRegistryDetailSchema.parse(detail);
+    const latest = { ...initial, client: { ...initial.client, version: initial.client.version + 1, values: { ...initial.client.values, phone: '0900000000' } } };
+    const onRefresh = vi.fn().mockResolvedValue(latest);
+    mocks.preview.mockImplementation(async (_case, _owner, submitted, version) => ({
+      owner: 'client_profile', aggregate_identity: 'CASE-001', current_version: version, before: {}, after: submitted,
+      preview_fingerprint: String(version).repeat(64),
+    }));
+    mocks.apply.mockRejectedValueOnce(new ApiHttpError(409, 'client_profile_version_stale', '客戶資料版本已更新。')).mockResolvedValue({});
+    function Harness() {
+      const [current, setCurrent] = useState(initial);
+      return <ClientRegistryDetailEditor detail={current} onRefresh={async () => {
+        const updated = await onRefresh();
+        setCurrent(updated);
+        return updated;
+      }} onStateChange={() => undefined} />;
+    }
+    render(<AdminOperationsViewProvider><Harness /></AdminOperationsViewProvider>);
+    const profile = screen.getByRole('region', { name: '客戶主檔' });
+    const save = within(profile).getByRole('button', { name: '儲存' });
+    fireEvent.change(within(profile).getByLabelText('姓名'), { target: { value: '待儲存姓名' } });
+    fireEvent.click(save);
+    await within(profile).findByText(/草稿已保留/);
+    expect(onRefresh).toHaveBeenCalledOnce();
+    expect(mocks.apply).toHaveBeenCalledTimes(1);
+    expect(within(profile).getByLabelText('姓名')).toHaveValue('待儲存姓名');
+    await waitFor(() => expect(within(profile).getByLabelText('電話（手機／市話）')).toHaveValue('0900000000'));
+    fireEvent.click(save);
+    await waitFor(() => expect(mocks.apply).toHaveBeenCalledTimes(2));
+    expect(mocks.preview.mock.calls[1].slice(2)).toEqual([{ name: '待儲存姓名' }, latest.client.version]);
+    expect(mocks.apply.mock.calls[1][6]).not.toBe(mocks.apply.mock.calls[0][6]);
+  });
+
   it('opens the customer roster when an old profile review link is used', () => {
     window.location.hash = '#clients?tab=profile-requests&request=73';
     render(<ClientRegistryPage />);
@@ -767,16 +801,20 @@ describe('Client registry owner editing', () => {
     expect(within(savedProfile).getByRole('textbox', { name: '縣市' })).toHaveValue('北區');
   });
 
-  it('previews an edited birth count without changing other BeClass answers', async () => {
+  it.each([['雙胞胎', '單胞胎'], [null, '雙胞胎']] as const)(
+    'previews an edited birth count (%s → %s) without changing other BeClass answers', async (before, after) => {
+    if (before === null) mocks.query.mockResolvedValue({
+      ...detail, beclass: { ...detail.beclass, values: { ...detail.beclass.values, multi_birth_count: null } },
+    });
     render(<ClientRegistryPage />);
     fireEvent.click(await screen.findByRole('row', { name: '開啟案件 CASE-001 詳細資料' }));
 
     const beclass = (await screen.findByRole('heading', { name: '報名問卷資料（BeClass）' })).closest('section') as HTMLElement;
-    const birthCount = within(beclass).getByRole('combobox', { name: '胎數（單胞胎／雙胞胎）' });
-    expect(birthCount).toHaveValue('雙胞胎');
-    fireEvent.change(birthCount, { target: { value: '單胞胎' } });
+    const birthCount = within(beclass).getByRole('combobox', { name: /胎數（單胞胎／雙胞胎）/ });
+    expect(birthCount).toHaveValue(before ?? '單胞胎');
+    fireEvent.change(birthCount, { target: { value: after } });
     fireEvent.click(within(beclass).getByRole('button', { name: '儲存' }));
-    await waitFor(() => expect(mocks.preview).toHaveBeenCalledWith('CASE-001', 'beclass', { multi_birth_count: '單胞胎' }, 3));
+    await waitFor(() => expect(mocks.preview).toHaveBeenCalledWith('CASE-001', 'beclass', { multi_birth_count: after }, 3));
     const information = (await screen.findByRole('heading', { name: 'BeClass 照護與特殊計費' })).closest('section') as HTMLElement;
     expect(within(information).getByText('飲食習慣與中藥接受度')).toBeInTheDocument();
     expect(within(information).getByLabelText('飲食習慣與中藥接受度')).toHaveValue('不吃牛肉');
@@ -853,8 +891,8 @@ describe('Client registry owner editing', () => {
     expect(mocks.preview).not.toHaveBeenCalled();
   });
 
-  it('shows editable blank fields for any case without imported BeClass data', async () => {
-    mocks.query.mockResolvedValue({
+  it('defaults an unrecorded birth count without posting it with an unrelated BeClass edit', async () => {
+    const initial = ClientRegistryDetailSchema.parse({
       ...detail,
       beclass: {
         ...detail.beclass,
@@ -868,14 +906,27 @@ describe('Client registry owner editing', () => {
         values: Object.fromEntries(Object.keys(detail.order_information.values).map((field) => [field, null])),
       },
     });
-    render(<ClientRegistryPage />);
-    fireEvent.click(await screen.findByRole('row', { name: '開啟案件 CASE-001 詳細資料' }));
+    const onStateChange = vi.fn();
+    render(<ClientRegistryDetailEditor detail={initial} onRefresh={async () => initial} onStateChange={onStateChange} />);
 
     const beclass = (await screen.findByRole('heading', { name: '報名問卷資料（BeClass）' })).closest('section') as HTMLElement;
     expect(within(beclass).getByText('資料來源：後台人工補登（無 BeClass 匯入紀錄）')).toBeInTheDocument();
     expect(within(beclass).queryByRole('textbox', { name: '報名姓名' })).not.toBeInTheDocument();
     expect(within(beclass).getByRole('textbox', { name: '報名註記' })).toHaveValue('');
-    expect(within(beclass).getByRole('combobox', { name: '胎數（單胞胎／雙胞胎）' })).toHaveValue('');
+    const birth = within(beclass).getByRole('combobox', { name: /胎數（單胞胎／雙胞胎）/ });
+    const save = within(beclass).getByRole('button', { name: '儲存' });
+    expect(birth).toHaveValue('單胞胎');
+    expect(within(beclass).getByText('未登錄，目前依單胞胎計價')).toBeVisible();
+    expect(onStateChange).toHaveBeenLastCalledWith({ dirty: false, busy: false });
+    fireEvent.change(birth, { target: { value: '雙胞胎' } });
+    expect(onStateChange).toHaveBeenLastCalledWith({ dirty: true, busy: false });
+    fireEvent.change(birth, { target: { value: '單胞胎' } });
+    expect(onStateChange).toHaveBeenLastCalledWith({ dirty: false, busy: false });
+    fireEvent.change(within(beclass).getByRole('textbox', { name: '報名註記' }), { target: { value: '只更正備註' } });
+    fireEvent.click(save);
+    await waitFor(() => expect(mocks.preview).toHaveBeenCalledExactlyOnceWith(
+      'CASE-001', 'beclass', { admin_notes: '只更正備註' }, 0,
+    ));
     expect(screen.queryByText(/尚未綁定 BeClass/)).not.toBeInTheDocument();
   });
 

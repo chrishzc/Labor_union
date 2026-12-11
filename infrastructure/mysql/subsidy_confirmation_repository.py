@@ -173,6 +173,8 @@ def match_client_subsidy_month(connection, cursor, transaction_date, client_ids,
     from domains.finance_import.transaction_classifier import _is_same_month
     from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState, query_subsidy_payable_handoff
 
+    from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
+
     if transaction_date is None:
         raise ValueError('bank_transaction_date_missing')
     placeholders = ','.join(['%s'] * len(client_ids))
@@ -186,15 +188,20 @@ def match_client_subsidy_month(connection, cursor, transaction_date, client_ids,
         plan = state.subsidy_plan(case_no, for_update=lock)
         if state.arrangement(case_no, for_update=lock).direct_confirmed or plan.selected_scheme not in (None, 'advance'):
             continue
-        cursor.execute("SELECT status,amount_due_ntd,due_date FROM client_obligations "
-                       "WHERE case_no=%s AND direction='payable_to_client' AND obligation_type='subsidy_return'"
+        cursor.execute("SELECT o.status,o.amount_due_ntd,o.due_date,"
+                       + root_obligation_is_open_sql("o.case_no", "o.obligation_identity", include_legacy=True)
+                       + " AS open_by_root FROM client_obligations o "
+                       "WHERE o.case_no=%s AND o.direction='payable_to_client' AND o.obligation_type='subsidy_return'"
                        + (' FOR UPDATE' if lock else ''), (case_no,))
         refunds = tuple(cursor.fetchall())
         if refunds:
+            dates = [row['due_date'] for row in refunds
+                     if row['open_by_root'] and row['status'] == 'open' and row['amount_due_ntd'] > 0]
+            if not dates:
+                continue
             handoff = query_subsidy_payable_handoff(connection, case_no, proposed_scheme='advance', bank_candidate=True)
             if not handoff.service_completed or handoff.client_subsidy_reason:
                 continue
-            dates = [row['due_date'] for row in refunds if row['status'] == 'open' and row['amount_due_ntd'] > 0]
         else:
             preview = preview_manual_subsidy_plan(connection, case_no, 'advance', plan.version, for_update=lock, bank_candidate=True)
             missing_due_date |= preview.blocker == 'subsidy_service_end_missing'
@@ -731,3 +738,8 @@ def apply_manual_subsidy_plan(connection: Any, preview: SubsidyPlanPreview, acto
         with connection.cursor() as cursor:
             reconcile_refund_at_service_completion(cursor, preview.case_no, key='subsidy-plan:' + key,
                 actor=actor, reason='正式確認補助方案後重算一般退款')
+    from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
+
+    if not preview.blocker:
+        with connection.cursor() as cursor:
+            sync_unpaid_case_due_dates(cursor, preview.case_no, completed=True, actor=actor)

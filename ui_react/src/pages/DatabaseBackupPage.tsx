@@ -2,6 +2,7 @@ import { ManagementPageHeader } from '../components/ManagementPageHeader';
 import { useEffect, useState } from 'react';
 import { Database, Save } from 'lucide-react';
 import { databaseBackupClient as client, type DatabaseBackupStatus } from '../api/database_backup_client';
+import { ApiHttpError } from '../api/shared/typed_errors';
 import { useUnsavedDraft } from '../components/UnsavedChanges';
 import './DatabaseBackupPage.css';
 
@@ -12,6 +13,7 @@ export function DatabaseBackupPage() {
   const [time, setTime] = useState('18:00');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [stale, setStale] = useState(false);
   const [notice, setNotice] = useState('');
   useUnsavedDraft('每日資料庫備份時間', { '備份時間': time }, { baseline: { '備份時間': status?.time ?? '18:00' }, enabled: !!status, busy });
 
@@ -23,14 +25,31 @@ export function DatabaseBackupPage() {
   }, []);
 
   async function save() {
-    if (!status || busy) return;
+    if (!status || busy || stale || !status.configured || !status.storage_ready) return;
     setBusy(true); setError(''); setNotice('');
     try {
       const data = await client.save(time, status.version);
       setStatus(data); setTime(data.time); setNotice(`已設定每天 ${data.time} 自動備份。`);
     } catch (cause) {
+      if (cause instanceof ApiHttpError && cause.status === 409 && cause.code === 'backup_schedule_stale') setStale(true);
       setError(cause instanceof Error ? cause.message : '無法確認備份時間是否已儲存，請重新開啟此頁核對排程。');
     } finally { setBusy(false); }
+  }
+
+  async function reloadLatestSchedule() {
+    if (busy || !stale) return;
+    setBusy(true);
+    try {
+      const data = await client.read();
+      setStatus(data);
+      setStale(false);
+      setError('');
+      setNotice('已讀取目前排程，未變更備份時間。請確認你輸入的時間後再儲存。');
+    } catch {
+      setError('無法讀取最新備份排程。請重試，原輸入已保留。');
+    } finally {
+      setBusy(false);
+    }
   }
 
   return <>
@@ -60,8 +79,9 @@ export function DatabaseBackupPage() {
         <form onSubmit={event => { event.preventDefault(); void save(); }}>
           <label htmlFor="daily-backup-time">每天執行時間</label>
           <div className="backup-time-row"><input id="daily-backup-time" type="time" required value={time} disabled={busy || !status.configured || !status.storage_ready} onChange={event => setTime(event.target.value)} />
-            <button type="submit" disabled={busy || !status.configured || !status.storage_ready || !time}><Save size={17} aria-hidden="true" />{busy ? '儲存中…' : status.enabled ? '儲存時間' : '啟用每日備份'}</button></div>
+            <button type="submit" disabled={busy || stale || !status.configured || !status.storage_ready || !time}><Save size={17} aria-hidden="true" />{busy ? '儲存中…' : status.enabled ? '儲存時間' : '啟用每日備份'}</button></div>
         </form>
+        {stale && <button type="button" disabled={busy} onClick={() => void reloadLatestSchedule()}>重新載入備份排程</button>}
       </section>
       <section className="backup-card"><h2>需要升級或復原時</h2><p>請先停止工會系統，使用電腦上的「資料庫安全升級」或「復原資料庫備份」腳本，依中文提示操作。這兩項操作需要人工確認。</p>
         <p>備份包含資料庫資料。照片、附件及登入驗證金鑰，請依正式電腦的備份安排一併保存。</p></section>

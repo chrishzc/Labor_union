@@ -88,6 +88,8 @@ def _review_unresolved_outgoing(cursor, row, identity_maps):
 
 
 def bank_case_candidates(cursor, row, identity_maps, *, recipient_evidence=None):
+    from infrastructure.mysql.root_obligation_settlement import has_root_accounting_marker_sql, root_accounting_is_closed
+
     if row["direction"] != "outgoing":
         return ()
     suffixes = sinopac_memo_case_suffixes(row.get("memo"))
@@ -105,6 +107,8 @@ def bank_case_candidates(cursor, row, identity_maps, *, recipient_evidence=None)
         elif resolution.get("reason") != "case_not_found":
             return ()
     candidates = []
+    closed_by_root: dict[str, bool] = {}
+    marker = has_root_accounting_marker_sql("candidate.case_no")
     if recipient_evidence is None:
         recipient_evidence = bank_case_name_evidence(row, identity_maps)
     for kind, ids in recipient_evidence:
@@ -117,29 +121,39 @@ def bank_case_candidates(cursor, row, identity_maps, *, recipient_evidence=None)
                 "UNION SELECT case_no,staff_id FROM staff_obligations WHERE staff_id IN (" + placeholders + ") "
                 "AND direction='payable_to_staff' AND status<>'cancelled'"
             )
-            cursor.execute(sql, (*ids, *ids, *ids))
+            cursor.execute(f"SELECT candidate.*, {marker} AS has_root_marker FROM ({sql}) candidate", (*ids, *ids, *ids))
         else:
             cursor.execute(
-                "SELECT case_no,client_id AS person_id FROM orders WHERE client_id IN (" + placeholders + ")", ids,
+                f"SELECT case_no,client_id AS person_id,{has_root_accounting_marker_sql('orders.case_no')} AS has_root_marker "
+                "FROM orders WHERE client_id IN (" + placeholders + ")", ids,
             )
         for candidate in cursor.fetchall():
-            case_no = candidate["case_no"]
-            if not scoped_cases or case_no in scoped_cases:
-                candidates.append({"case_no": str(case_no), "purpose": kind, "person_id": int(candidate["person_id"])})
+            case_no = str(candidate["case_no"])
+            if scoped_cases and case_no not in scoped_cases:
+                continue
+            if candidate.get("has_root_marker"):
+                if case_no not in closed_by_root:
+                    closed_by_root[case_no] = root_accounting_is_closed(cursor.connection, case_no)
+                if closed_by_root[case_no]:
+                    continue
+            candidates.append({"case_no": case_no, "purpose": kind, "person_id": int(candidate["person_id"])})
     return tuple(sorted(candidates, key=lambda item: (item["case_no"], item["purpose"], item["person_id"])))
 
 
 def dated_subsidy_refund_candidates(cursor, candidates, transaction_date):
     """Rank open, dated subsidy refunds for manual pairing, never for auto-dispatch."""
+    from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
+
     if not transaction_date or not candidates:
         return ()
     cases = tuple(dict.fromkeys(candidate['case_no'] for candidate in candidates))
     placeholders = ','.join('%s' for _ in cases)
     cursor.execute(
-        "SELECT case_no,due_date FROM client_obligations "
-        f"WHERE case_no IN ({placeholders}) AND direction='payable_to_client' "
-        "AND obligation_type='subsidy_return' AND status='open' AND amount_due_ntd>0 "
-        "AND due_date IS NOT NULL", cases,
+        "SELECT o.case_no,o.due_date FROM client_obligations o "
+        f"WHERE o.case_no IN ({placeholders}) AND o.direction='payable_to_client' "
+        "AND o.obligation_type='subsidy_return' AND o.status='open' AND o.amount_due_ntd>0 "
+        "AND o.due_date IS NOT NULL AND "
+        + root_obligation_is_open_sql("o.case_no", "o.obligation_identity", include_legacy=True), cases,
     )
     distance_by_case = {}
     for item in cursor.fetchall():
@@ -156,6 +170,8 @@ def _bank_due_date(value):
 
 
 def sinopac_purpose_candidates(cursor, row, classification_type, evidence, target_identities, *, case_no=None):
+    from infrastructure.mysql.root_obligation_settlement import has_root_accounting_marker_sql, root_accounting_is_closed
+
     if row["format_id"] not in {"sinopac", "taishin"} or row["direction"] != "outgoing":
         return ()
     if classification_type not in {"staff_payout", "staff_salary", "client_refund", "non_business_review"}:
@@ -191,9 +207,10 @@ def sinopac_purpose_candidates(cursor, row, classification_type, evidence, targe
             if len(cases) != 1:
                 return ()
             case_no = cases.pop()
-    cursor.execute("SELECT client_id, staff_id FROM orders WHERE case_no=%s", (case_no,))
+    marker = has_root_accounting_marker_sql("orders.case_no")
+    cursor.execute(f"SELECT client_id,staff_id,{marker} AS has_root_marker FROM orders WHERE case_no=%s", (case_no,))
     order = cursor.fetchone()
-    if order is None:
+    if order is None or (order.get("has_root_marker") and root_accounting_is_closed(cursor.connection, case_no)):
         return ()
     candidates = []
     if classification_type != "client_refund" and order.get("client_id") is not None:

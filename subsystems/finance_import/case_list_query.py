@@ -113,6 +113,10 @@ class FinanceCaseListPage:
     unknown_timeline_count: int
     unresolved_accounting_count: int
     next_cursor: str | None
+    unresolved_accounting_case_nos: tuple[str, ...] = ()
+
+
+_UNRESOLVED_CASE_LIMIT = 20
 
 
 def _walk_order_summaries(
@@ -151,9 +155,21 @@ def query_finance_case_list_page(
     rows: list[CaseListEntry] = []
     page_sources: dict[str, str] = {}
     total = unknown_timeline = unresolved_accounting = 0
+    unresolved_case_nos: dict[str, None] = {}
 
     def entry(order: OrderSummaryItem, source: CaseListSource | None, failed: bool) -> CaseListEntry:
-        label = (source.staff_parties if source is not None else None) or order.staff_name
+        primary = order.staff_display_label or order.scheduled_staff_display_label
+        if not primary and not order.staff_name:
+            primary = order.recommended_staff_display_label
+        names = dict.fromkeys(
+            name
+            for value in (source.staff_parties if source is not None else None, primary, order.staff_name)
+            if value
+            for part in value.split("、")
+            if (name := part.strip())
+        )
+        labelled = {name.partition(" ")[2] for name in names if " " in name}
+        label = "、".join(name for name in names if name not in labelled) or order.recommended_staff_display_label
         return CaseListEntry(
             replace(order, staff_display_label=label),
             source.accounting if source is not None else None,
@@ -221,7 +237,10 @@ def query_finance_case_list_page(
             )
             if not _is_match(fact, filters):
                 continue
-            unresolved_accounting += failed
+            if failed:
+                unresolved_accounting += 1
+                if len(unresolved_case_nos) < _UNRESOLVED_CASE_LIMIT:
+                    unresolved_case_nos[order.case_no] = None
             total += 1
             if after_case_no is not None and order.case_no.casefold() <= after_case_no.casefold():
                 continue
@@ -238,7 +257,11 @@ def query_finance_case_list_page(
         def source_failed(source: CaseListSource | None) -> bool:
             return source is None or source.accounting_read_failed
 
-        unresolved_accounting = sum(source_failed(sources.get(case_no)) for case_no in page_sources)
+        for case_no in page_sources:
+            if source_failed(sources.get(case_no)):
+                unresolved_accounting += 1
+                if len(unresolved_case_nos) < _UNRESOLVED_CASE_LIMIT:
+                    unresolved_case_nos[case_no] = None
         shown = [
             entry(row.order, source, source_failed(source))
             for row in shown
@@ -254,4 +277,7 @@ def query_finance_case_list_page(
             )
             for row in shown
         ]
-    return FinanceCaseListPage(tuple(shown), total, unknown_timeline, unresolved_accounting, next_cursor)
+    return FinanceCaseListPage(
+        tuple(shown), total, unknown_timeline, unresolved_accounting, next_cursor,
+        tuple(unresolved_case_nos),
+    )

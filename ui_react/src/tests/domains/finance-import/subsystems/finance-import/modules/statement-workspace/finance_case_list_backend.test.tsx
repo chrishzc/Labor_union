@@ -6,7 +6,7 @@ import { FinanceCaseList } from '../../../../../../../components/FinanceCaseList
 
 function result(caseNos: string[], total: number, next: string | null, failures = 0): FinanceCaseListPage {
   return {
-    total_count: total, next_cursor: next, unknown_timeline_count: 0, unresolved_accounting_count: failures,
+    total_count: total, next_cursor: next, unknown_timeline_count: 0, unresolved_accounting_count: failures, unresolved_accounting_case_nos: [],
     items: caseNos.map(case_no => ({
       order: {
         case_no, client_name: '同名客戶', order_status: '成立後未服務', staff_name: null,
@@ -61,6 +61,18 @@ describe('original finance case list with the backend page', () => {
     expect(reminders).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { staff_name: null, recommended_staff_display_label: '甲月嫂、乙月嫂' },
+    { staff_name: '甲月嫂、乙月嫂', staff_display_label: '甲月嫂、乙月嫂' },
+  ])('shows all related caregivers in the case row (%j)', async (staffFields) => {
+    const data = result(['CARE-001'], 1, null);
+    Object.assign(data.items[0].order, staffFields);
+    vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue(data);
+    render(<FinanceCaseList onCase={vi.fn()}/>);
+    const open = await screen.findByRole('button', { name: 'CARE-001' });
+    expect(within(open.closest('tr')!).getByText('甲月嫂、乙月嫂')).toBeVisible();
+  });
+
   it('keeps a failed accounting row visible, counted, and openable', async () => {
     const data = result(['115000027'], 1, null, 1);
     data.items[0] = { ...data.items[0], accounting: null, accounting_read_failed: true };
@@ -83,6 +95,29 @@ describe('original finance case list with the backend page', () => {
     expect(onCase).toHaveBeenCalledTimes(2);
     expect(onCase).toHaveBeenLastCalledWith('115000027');
 
+  });
+
+  it('opens an off-page accounting anomaly directly from the notice', async () => {
+    const data = result(['CASE-001'], 24, 'CASE-001', 21);
+    const caseNos = Array.from({ length: 20 }, (_, index) => `CASE-${String(index + 2).padStart(3, '0')}`);
+    data.unresolved_accounting_case_nos = caseNos;
+    const readPage = vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue(data);
+    const onCase = vi.fn();
+    render(<FinanceCaseList onCase={onCase}/>);
+
+    const link = await screen.findByRole('button', { name: 'CASE-021' });
+    expect(link.closest('tr')).toBeNull();
+    expect(screen.getByText('有 21 案帳務異常待查核，已保留於清單中，請點擊該案查看')).toBeVisible();
+    expect(screen.getByText('…等共 21 案')).toBeVisible();
+    fireEvent.click(link);
+    expect(onCase).toHaveBeenCalledExactlyOnceWith('CASE-021');
+    expect(readPage).toHaveBeenCalledTimes(1);
+  });
+
+  it('defaults missing accounting anomaly IDs while decoding older wire responses', () => {
+    const data = result([], 0, null);
+    const legacyResponse = { ...data, unresolved_accounting_case_nos: undefined };
+    expect(financeCaseListSchema.parse(legacyResponse).unresolved_accounting_case_nos).toEqual([]);
   });
 
   it('renders blocking reasons, pending scheme, write-off, completed, and strict schema defaults accurately', async () => {

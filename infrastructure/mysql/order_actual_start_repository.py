@@ -667,6 +667,9 @@ class MySqlOrderActualStartRepository:
 
         with self._connection.cursor() as cursor:
             if is_case_accounting_intervened(cursor, request.case_no, lock=True):
+                from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
+
+                sync_unpaid_case_due_dates(cursor, request.case_no, actor=request.actor.actor_id)
                 return
             synchronize_client_charges(
                 cursor,
@@ -689,6 +692,10 @@ class MySqlOrderActualStartRepository:
                 key=IdempotencyKey(f"actual-start-payroll:{request.idempotency_key.value}"),
                 correlation_id=request.correlation_id,
             )
+        from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
+
+        with self._connection.cursor() as cursor:
+            sync_unpaid_case_due_dates(cursor, request.case_no, actor=request.actor.actor_id)
 
 
 def _select_actual_start_order(cursor, case_no, for_update):

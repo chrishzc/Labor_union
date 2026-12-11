@@ -536,7 +536,7 @@ def test_monthly_projects_complete_staff_portions_by_due_month_and_keeps_undated
     query, today = _monthly_query()
     original_query = query.case_query
     funded = StaffAccountingItem("payroll:1", "payable", "薪資", "staff", 48000, 10000, True, "1",
-        "2026-09-15", funding_portions=(
+        "2026-09-15", staff_id=7, staff_union_no="E007", funding_portions=(
             StaffFundingPortion("client", 36000, date(2026, 9, 15), 10000, 26000),
             StaffFundingPortion("subsidy", 12000, date(2026, 10, 15), 0, 12000),
         ))
@@ -557,6 +557,10 @@ def test_monthly_projects_complete_staff_portions_by_due_month_and_keeps_undated
     assert october.cash_in_ntd == 100000 and october.cash_out_ntd == 0
     october_only = query.query("2026-10", "2026-10", "subsidy", today=today)
     assert {item.identity for item in october_only.rows[0].items} == {"payroll:1:portion:subsidy", "refund:2"}
+    assert {row.identity: (row.staff_id, row.staff_union_no) for row in october.items} == {
+        "payroll:1:portion:subsidy": (7, "E007"), "refund:2": (None, None),
+    }
+    assert october_only.undated_items[0].staff_union_no == "E007"
     assert october_only.undated_payable_ntd == 2000
     assert [(item.identity, item.due_date) for item in october_only.undated_items] == [("payroll:2", None)]
 
@@ -1670,6 +1674,16 @@ def test_manual_split_validates_each_staff_allocation_with_mock_db(monkeypatch, 
                         lambda *a, **kw: SimpleNamespace(service_completed=True, staff_subsidy_reason=None))
     monkeypatch.setattr(client_difference_repository, "reconcile_refund_at_service_completion", lambda *a, **kw: None)
     monkeypatch.setattr(subsidy_confirmation_repository, "_subsidy_plan_freeze_state", lambda *a, **kw: False)
+
+    # The independent date-sync owner is exercised against disposable MySQL.
+    from infrastructure.mysql import accounting_due_date
+
+    def sync_dates(cursor, case_no, *, completed, actor):
+        assert isinstance(cursor, Cursor)
+        assert case_no == "PLAN-CASE" and completed and actor
+        return accounting_due_date.DueDateChanges()
+
+    monkeypatch.setattr(accounting_due_date, "sync_unpaid_case_due_dates", sync_dates)
     workspace.subsidy_plan_preview = partial(preview_manual_subsidy_plan, connection)
     workspace.subsidy_plan_apply = partial(apply_manual_subsidy_plan, connection)
 
@@ -1842,6 +1856,7 @@ def test_finance_case_list_page_filters_before_page_and_preserves_unknown_owner_
         query_text='CASE-101', after_case_no=None, page_size=20,
     )
     assert filtered.total_count == 1 and filtered.unresolved_accounting_count == 0
+    assert filtered.unresolved_accounting_case_nos == ()
     assert filtered.items == result.items[1:] and seen_order_queries[-1] == 'CASE-101'
     assert timeline_batches[-1] == ('CASE-101',)
 
@@ -1863,6 +1878,7 @@ def test_finance_case_list_page_filters_before_page_and_preserves_unknown_owner_
     assert accounting_sizes == [2]
     assert incomplete_page.total_count == 101
     assert incomplete_page.unresolved_accounting_count == 1
+    assert incomplete_page.unresolved_accounting_case_nos == ('CASE-100',)
     assert incomplete_page.items[0].accounting_read_failed and incomplete_page.items[0].accounting is None
     assert incomplete_page.items[1].accounting is not None
 
@@ -2253,6 +2269,8 @@ def test_finance_case_list_ongoing_prefilter_preserves_reopened_unknown_and_curs
     from datetime import date
     from types import SimpleNamespace
 
+    from api.dependencies.admin_auth import require_system_admin
+    from api.dependencies.finance_import import get_finance_case_list_query
     from domains.finance_import.statement_archive import CollectionProgress
     from domains.orders.lifecycle import OrderLifecycleStatus
     from subsystems.finance_import import case_list_query as case_list
@@ -2290,7 +2308,7 @@ def test_finance_case_list_ongoing_prefilter_preserves_reopened_unknown_and_curs
     def read_accounting(cases):
         seen_accounting.append(tuple(cases))
         return {
-            case_no: None if case_no == "CASE-021" else case_list.CaseListSource(
+            case_no: None if case_no == "CASE-031" else case_list.CaseListSource(
                 case_list.CaseListAccounting(
                     36000, CollectionProgress("first", True), case_no == "CASE-027",
                 ),
@@ -2314,6 +2332,8 @@ def test_finance_case_list_ongoing_prefilter_preserves_reopened_unknown_and_curs
     assert first.next_cursor == expected[19]
     assert first.unknown_timeline_count == 1
     assert first.unresolved_accounting_count == 1
+    assert 'CASE-031' not in {row.order.case_no for row in first.items}
+    assert first.unresolved_accounting_case_nos == ('CASE-031',)
     assert seen_timelines == [tuple(o.case_no for o in orders if o.case_no not in done)]
     assert len(seen_timelines[0]) == 27
     assert seen_accounting == [tuple(c for c in seen_timelines[0] if c != "CASE-013")]
@@ -2328,3 +2348,63 @@ def test_finance_case_list_ongoing_prefilter_preserves_reopened_unknown_and_curs
     assert tuple(row.order.case_no for row in second.items) == expected[20:]
     assert second.total_count == 25
     assert second.next_cursor is None
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_system_admin] = lambda: object()
+    app.dependency_overrides[get_finance_case_list_query] = lambda: (
+        lambda filters, **kwargs: case_list.query_finance_case_list_page(
+            read_orders, read_timelines, read_accounting, filters, **kwargs,
+        )
+    )
+    with TestClient(app) as client:
+        response = client.get('/accounting/case-list?page_size=20')
+    assert response.status_code == 200
+    data = response.json()['data']
+    assert data['unresolved_accounting_count'] == 1
+    assert data['unresolved_accounting_case_nos'] == ['CASE-031']
+    assert data['next_cursor'] == expected[19]
+
+    bounded = case_list.query_finance_case_list_page(
+        read_orders, read_timelines, lambda cases: dict.fromkeys(cases),
+        case_list.CaseListFilter("ongoing", None, "all", date(2026, 12, 3)),
+        query_text=None, after_case_no=None, page_size=1,
+    )
+    failed_numbers = tuple(o.case_no for o in orders if o.case_no not in done | {"CASE-013"})
+    assert bounded.unresolved_accounting_count == len(failed_numbers) == 26
+    assert bounded.unresolved_accounting_case_nos == failed_numbers[:20]
+
+
+@pytest.mark.parametrize(
+    ("staff_name", "staff_parties", "scheduled_label", "recommended_label", "expected"),
+    [
+        (None, None, None, "U01 甲、U02 乙", "U01 甲、U02 乙"),
+        ("甲、乙", "U01 甲", "U01 甲、U02 乙", None, "U01 甲、U02 乙"),
+        ("同名", "U01 同名", "U01 同名、U02 同名", None, "U01 同名、U02 同名"),
+        ("乙、甲", "甲、丙", None, None, "甲、丙、乙"),
+        (None, None, "U01 甲、U02 乙", "U03 丙", "U01 甲、U02 乙"),
+    ],
+)
+def test_finance_case_list_keeps_related_caregivers_before_and_after_payroll(
+    staff_name, staff_parties, scheduled_label, recommended_label, expected,
+):
+    from datetime import date
+
+    from subsystems.finance_import.case_list_query import (
+        CaseListAccounting, CaseListFilter, CaseListSource, query_finance_case_list_page,
+    )
+    from subsystems.orders.stage_projection_query import OrderOperationalTimelinePage
+    from subsystems.orders.summary_query import OrderSummaryItem, OrderSummaryPage
+
+    order = OrderSummaryItem(
+        "CASE-001", "合成客戶", "訂單成立", staff_name, None, None, None, None, None, None, None,
+        scheduled_staff_display_label=scheduled_label, recommended_staff_display_label=recommended_label,
+    )
+    page = query_finance_case_list_page(
+        lambda _request: OrderSummaryPage((order,), None, "fixture"),
+        lambda _query: OrderOperationalTimelinePage((), {}, None, ""),
+        lambda _cases: {"CASE-001": CaseListSource(CaseListAccounting(54000, None, False), staff_parties)},
+        CaseListFilter("all", None, "all", date(2026, 12, 2)),
+        query_text=None, after_case_no=None, page_size=20,
+    )
+    assert page.items[0].order.staff_display_label == expected

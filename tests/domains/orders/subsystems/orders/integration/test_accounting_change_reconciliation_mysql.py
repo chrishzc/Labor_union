@@ -626,6 +626,269 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     assert cash_snapshot(connection) == cash_before
 
 
+@pytest.mark.parametrize('connection', (15,), indirect=True)
+@pytest.mark.parametrize('scenario', ('refund-first', 'staff-first', 'shorten-again', 'cancel-blocked'))
+def test_early_end_creates_refund_only_for_formally_received_surplus_confirmed_split(
+    connection, monkeypatch, scenario,
+):
+    """Use the existing workflow owners to settle 6000 receipt, 2400 refund, 3600 self-pay, 12000 subsidy."""
+    from datetime import time
+    from decimal import Decimal
+    from api.dependencies.client_refund_reversal import ClientRefundReversalApplication
+    from api.dependencies.staff_payout import build_staff_payout_application
+    from domains.client_finance.client_refund_reversal import ClientFinanceCorrectionType, ClientRefundPurpose
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from domains.government_subsidy.period_reconciliation import SubsidyPeriod, SubsidyPeriodLine
+    from domains.orders.terms import ServiceTimeTerms
+    from domains.payroll.installments import confirmed_subsidy_installments
+    from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
+    from infrastructure.mysql.client_payment_reminder_query_repository import MySqlClientPaymentReminderQueryRepository
+    from infrastructure.mysql.client_refund_reversal_repository import ClientRefundReversalMySqlUnitOfWork, MySqlClientRefundReversalRepository
+    from infrastructure.mysql.client_subsidy_coverage_receipt_repository import MySqlClientSubsidyCoverageReceipts
+    from infrastructure.mysql.government_subsidy_period_repository import MySqlGovernmentSubsidyPeriodRepository
+    from infrastructure.mysql.payroll_installments import establish_confirmed_subsidy_installments
+    from infrastructure.mysql.pricing_configuration_repository import MySqlPricingConfigurationRepository
+    from subsystems.client_finance.client_refund_reversal_workflow import (
+        ClientRefundReversalApplyRequest, ClientRefundReversalSelection, ClientRefundReversalWorkflow,
+    )
+    from subsystems.client_finance.pricing_configuration import PricingConfigurationApplication
+    from subsystems.government_subsidy.period_reconciliation import SubsidyPeriodView
+
+    repository = MySqlOrderTermsRepository(connection)
+    workspace = build_accounting_workspace(connection)
+    workflow = terms_workflow(connection, now=datetime(2026, 10, 16, 9, tzinfo=TAIPEI_TIME_ZONE))
+    actor = ActorContext('synthetic-accounting')
+
+    def save_terms(proposed, key, replacement=None):
+        replacement = replacement or {}
+        preview = workflow.preview(_CASE_NO, proposed, **replacement)
+        command = OrderTermsApplyRequest(
+            _CASE_NO, proposed, ExpectedVersion(preview.order_version),
+            ExpectedVersion(preview.scheduling_version), ExpectedVersion(preview.client_finance_version),
+            ExpectedVersion(preview.payroll_version), preview.fingerprint, IdempotencyKey(key), actor,
+            '確認實際服務條件', CorrelationId(key), **replacement,
+        )
+        receipt = workflow.apply(command)
+        assert workflow.apply(command) == receipt
+        return preview
+
+    original = repository.load_for_query(_CASE_NO).registry.order.terms
+    save_terms(replace(original, service_hours_per_day=4, service_time=ServiceTimeTerms(time(9), time(13), 0)),
+               'split-golden-original-clock')
+    price = PricingConfigurationApplication(MySqlPricingConfigurationRepository(connection), lambda: MySqlUnitOfWork(connection))
+    facts, _ = price.query_case(_CASE_NO)
+    price.apply_case(_CASE_NO, CasePricingTerms('一般市民', IdentityRule.CITIZEN, Decimal(40),
+        HourlyRates(300, 300), HourlyRates(300, 300)), facts.revision, None,
+        'synthetic-accounting', '一般市民補助 40 小時', 'split-golden-policy')
+
+    original = {item['payment_stage']: item for item in receipt_facts(connection)['obligations']}
+    deposit = original['deposit']['obligation_identity']
+    first = original['first']['obligation_identity']
+    assert (original['deposit']['amount_due_ntd'], original['first']['amount_due_ntd']) == (6000, 12000)
+    # Adopt an already-confirmed split with its original unpaid funding allocation,
+    # not an inferred selection after the first receipt.
+    old_salary = next(item for item in workspace.query(_CASE_NO).staff_items if item.summary_included)
+    assert (old_salary.expected_ntd, old_salary.actual_ntd) == (18000, 0)
+    MySqlAccountingWorkspaceState(connection).append_subsidy_plan(
+        _CASE_NO, 1, 'split', actor.actor_id, 'split-golden-existing-selection',
+    )
+    with connection.cursor() as cursor:
+        establish_confirmed_subsidy_installments(
+            cursor, old_salary.identity, confirmed_subsidy_installments(18000, 12000, None, date(2026, 10, 15)),
+            replace_unpaid_client_only=True,
+        )
+        cursor.execute("UPDATE orders SET status='服務中',actual_start_date='2026-10-01' WHERE case_no=%s", (_CASE_NO,))
+        cursor.execute(
+            "INSERT INTO beclass_records(bound_case_no,record_origin,refund_bank_code,refund_account_no) "
+            "VALUES(%s,'admin_manual','0040000','000001')", (_CASE_NO,),
+        )
+        cursor.execute(
+            "INSERT INTO staff_bank_accounts(staff_id,bank_code,account_no,is_primary) "
+            "SELECT staff_id,'000','9876543210',1 FROM staff_obligations WHERE obligation_identity=%s", (old_salary.identity,),
+        )
+    connection.commit()
+    receive(connection, bank_source(connection, 6000, (deposit,)), (deposit,), 'split-golden-original-deposit')
+    before_cash = cash_snapshot(connection)
+
+    def shorten(count):
+        current = repository.load_for_query(_CASE_NO).registry.order.terms
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT a.id FROM case_staff_assignments a JOIN scheduling_aggregates s '
+                           'ON s.case_no=a.case_no AND s.effective_generation_id=a.generation_id WHERE a.case_no=%s', (_CASE_NO,))
+            assignment_id = cursor.fetchone()['id']
+        days = tuple(date(2026, 10, 1) + timedelta(days=index) for index in range(count))
+        return save_terms(
+            replace(current, service_days=count), f'split-golden-shorten-{count}',
+            _ServiceReplacement(replacement_service_dates=days, replacement_allocations=((assignment_id, count),),
+                                replacement_assignment_dates=((assignment_id, days),), allow_started_service_change=True),
+        )
+
+    if scenario == 'cancel-blocked':
+        from domains.orders.cancellation import ConfirmedServiceDay
+        from infrastructure.mysql.order_cancellation_repository import MySqlOrderCancellationRepository
+        from subsystems.orders.cancellation_workflow import CancellationWorkflowError, OrderCancellationWorkflow
+
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT staff_id FROM staff_obligations WHERE obligation_identity=%s', (old_salary.identity,))
+            row = cursor.fetchone()
+            assert row is not None
+        served = tuple(ConfirmedServiceDay(date(2026, 10, 1) + timedelta(days=index), int(row['staff_id']))
+                       for index in range(13))
+        cancellation = OrderCancellationWorkflow(
+            MySqlOrderCancellationRepository(connection), lambda: MySqlUnitOfWork(connection),
+            FixedBusinessClock(datetime(2026, 10, 14, 9, tzinfo=TAIPEI_TIME_ZONE)),
+        )
+        # Formal active service must use the shortening command exercised
+        # by the three positive scenarios. Direct cancellation must not rewrite it.
+        with pytest.raises(CancellationWorkflowError) as caught:
+            cancellation.preview(_CASE_NO, served)
+        assert caught.value.error.code == 'order_cancellation_has_actual_service'
+        assert cash_snapshot(connection) == before_cash
+        return
+
+    preview = shorten(13)
+    assert preview.payroll_impact is not None
+    assert preview.client_finance_impact.split_shortening_refund_ntd == 2400
+    corrected = workspace.query(_CASE_NO)
+    [refund] = [item for item in corrected.client_items if item.obligation_type == 'refund' and item.remaining_ntd]
+    assert (refund.expected_ntd, refund.actual_ntd, refund.remaining_ntd) == (2400, 0, 2400)
+    assert next(item for item in corrected.client_items if item.identity == first).remaining_ntd == 9600
+    assert not any(facts.payment.obligation_identity == first for facts in
+                   MySqlClientPaymentReminderQueryRepository(connection).for_case(_CASE_NO))
+    [staff] = [item for item in corrected.staff_items if item.direction == 'payable' and item.summary_included]
+    assert (staff.expected_ntd, staff.actual_ntd, staff.remaining_ntd) == (15600, 0, 15600)
+    assert {part.funding_kind: part.amount_ntd for part in staff.funding_portions} == {'client': 3600, 'subsidy': 12000}
+    assert cash_snapshot(connection) == before_cash
+
+    if scenario == 'shorten-again':
+        assert shorten(12).client_finance_impact.split_shortening_refund_ntd == 3600
+        refunds = [item for item in workspace.query(_CASE_NO).client_items
+                   if item.obligation_type == 'refund' and item.remaining_ntd]
+        assert [(item.identity, item.remaining_ntd) for item in refunds] == [(refund.identity, 3600)]
+        assert cash_snapshot(connection) == before_cash
+        return
+
+    _finish_service_via_durable_worker(connection, monkeypatch, date(2026, 10, 13))
+    # Route the coverage with the same authoritative scheme lookup as the
+    # production export; without it, the raw source intentionally flags the
+    # subsidy installment as unknown instead of selecting Taishin.
+    from infrastructure.mysql.accounts_payable_export_sources import MySqlStaffPayableExportSource
+    from infrastructure.mysql.accounting_workspace_repository import query_subsidy_payable_handoff
+
+    export = MySqlStaffPayableExportSource(connection, case_query=lambda case: query_subsidy_payable_handoff(connection, case))
+    for due_date in {part.due_date for part in staff.funding_portions}:
+        assert due_date is not None
+        actual = sorted((row.outgoing_bank, row.amount.amount) for row in export.load(due_date) if row.case_no == _CASE_NO)
+        expected = sorted(('31' if part.funding_kind == 'client' else '633', part.amount_ntd)
+                          for part in staff.funding_portions if part.due_date == due_date)
+        assert actual == expected
+    refund_owner = MySqlClientRefundReversalRepository(connection)
+    refund_workflow = ClientRefundReversalWorkflow(refund_owner, lambda: ClientRefundReversalMySqlUnitOfWork(connection))
+    refund_app = ClientRefundReversalApplication(refund_owner, refund_workflow)
+
+    def settle_customer_refund():
+        source = _sinopac_refund_bank_fact(connection, 2400)
+        selection = ClientRefundReversalSelection(
+            _CASE_NO, ClientFinanceCorrectionType.REFUND, ClientRefundPurpose.CUSTOMER_REFUND,
+            bank_fact_identities=(str(source),), obligation_identities=(refund.identity,),
+        )
+        plan = refund_app.preview(selection, CorrelationId('split-golden-refund'))
+        command = ClientRefundReversalApplyRequest(
+            selection, ExpectedVersion(plan.account_version), plan.fingerprint,
+            IdempotencyKey('split-golden-refund'), actor, '確認一般溢繳退款', CorrelationId('split-golden-refund'),
+        )
+        result = refund_app.apply(command)
+        assert refund_app.apply(command) == result
+
+    from domains.staff_payables.reconciliation import StaffPayoutEventType
+    from subsystems.staff_payables.payout_reconciliation import StaffPayoutApplyRequest, StaffPayoutSelection
+    staff_fixture = runpy.run_path(str(Path(__file__).resolve().parents[4] /
+        'staff-payables/subsystems/staff-payables/integration/test_staff_subsidy_split_mysql.py'))
+
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT o.staff_id,s.name,b.account_no FROM staff_obligations o JOIN staff s ON s.id=o.staff_id "
+                       "JOIN staff_bank_accounts b ON b.staff_id=s.id AND b.is_primary=1 WHERE o.obligation_identity=%s", (staff.identity,))
+        person = cursor.fetchone()
+        assert person is not None
+    staff_app = build_staff_payout_application(connection)
+
+    def settle_staff(bank, value):
+        source = staff_fixture['source'](connection, {
+            'name': person['name'], 'account': person['account_no'], 'staff': person['staff_id'],
+        }, value, bank=bank, occurred_on='2026-11-15' if bank == 'sinopac' else '2026-12-15')
+        selection = StaffPayoutSelection(StaffPayoutEventType.PAYOUT, (source,), (staff.identity,),
+                                         confirm_subsidy_split=bank == 'sinopac')
+        plan = staff_app.preview(selection, CorrelationId('split-golden-staff-' + bank))
+        command = StaffPayoutApplyRequest(
+            selection, ExpectedVersion(plan.staff_payables_version), ExpectedVersion(plan.bank_facts_version),
+            plan.fingerprint, IdempotencyKey('split-golden-staff-' + bank), actor,
+            '確認方案一分期', CorrelationId('split-golden-staff-' + bank),
+        )
+        result = staff_app.apply(command)
+        assert staff_app.apply(command) == result
+
+    if scenario == 'refund-first':
+        settle_customer_refund()
+        settle_staff('sinopac', 3600)
+    else:
+        settle_staff('sinopac', 3600)
+        settle_customer_refund()
+
+    period = SubsidyPeriod('month', 2026, 10)
+    with connection.cursor() as cursor:
+        cursor.execute("INSERT IGNORE INTO government_subsidy_period_years(period_year) VALUES(2026)")
+        cursor.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,direction,credit,debit,"
+                       "currency,bank_references,warnings,raw_payload,classification_type) "
+                       "VALUES(%s,'legacy','2026-11-20','incoming',12000,0,'TWD','{}','[]','{}','government_subsidy')",
+                       (uuid4().hex + uuid4().hex,))
+        bank_id = int(cursor.lastrowid)
+    connection.commit()
+    view = SubsidyPeriodView(period, 0, (SubsidyPeriodLine(_CASE_NO, date(2026, 10, 13), 12000, None),), 12000,
+                             (), (), (), (), True)
+    with MySqlUnitOfWork(connection) as work:
+        MySqlGovernmentSubsidyPeriodRepository(connection).save(view, bank_id, 'split-golden-government', actor.actor_id)
+        work.commit()
+
+    settle_staff('taishin', 12000)
+    final = workspace.query(_CASE_NO)
+    assert next(item for item in final.staff_items if item.identity == staff.identity).remaining_ntd == 0
+    assert next(item for item in final.client_items if item.identity == refund.identity).remaining_ntd == 0
+    settled_first = next(item for item in final.client_items if item.identity == first)
+    assert (settled_first.actual_ntd, settled_first.subsidy_covered_ntd, settled_first.remaining_ntd) == (0, 9600, 0)
+    assert all(row in cash_snapshot(connection)[table] for table, rows in before_cash.items() for row in rows)
+    [coverage] = list(MySqlClientSubsidyCoverageReceipts(connection).iter_for_case(_CASE_NO))
+    assert coverage.payload.lineage is not None
+    assert coverage.payload.lineage.general_refund_ntd == 2400
+    assert coverage.payload.targets[0].amount_ntd == 9600
+    if scenario == 'refund-first':
+        refund_entry_id = coverage.payload.lineage.general_refund_ledger_id
+        assert refund_entry_id is not None
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,credit,direction,"
+                "currency,bank_references,warnings,raw_payload,classification_type) "
+                "VALUES(%s,'legacy','2026-12-16',2400,'incoming','TWD','{}','[]','{}','client_refund_return')",
+                (uuid4().hex + uuid4().hex,),
+            )
+            returned = str(cursor.lastrowid)
+        connection.commit()
+        selection = ClientRefundReversalSelection(
+            _CASE_NO, ClientFinanceCorrectionType.REFUND_RETURN,
+            bank_fact_identities=(returned,), reversal_target_identities=(str(refund_entry_id),),
+        )
+        plan = refund_app.preview(selection, CorrelationId('split-golden-refund-return'))
+        command = ClientRefundReversalApplyRequest(
+            selection, ExpectedVersion(plan.account_version), plan.fingerprint, IdempotencyKey('split-golden-refund-return'),
+            actor, '確認原一般退款退匯', CorrelationId('split-golden-refund-return'),
+        )
+        refund_returned = refund_app.apply(command)
+        assert refund_app.apply(command) == refund_returned
+        reopened = workspace.query(_CASE_NO)
+        assert next(item for item in reopened.client_items if item.identity == refund.identity).remaining_ntd == 2400
+        assert next(item for item in reopened.client_items if item.identity == first).remaining_ntd == 9600
+        assert next(item for item in reopened.staff_items if item.identity == staff.identity).remaining_ntd == 0
+
+
 @pytest.mark.parametrize('connection', (10,), indirect=True)
 @pytest.mark.parametrize('subsidy_paid_first', (False, True))
 def test_early_end_creates_refund_only_for_formally_received_surplus_advance_correction(
@@ -1602,3 +1865,53 @@ def test_unpaid_confirmed_split_survives_formal_terms_and_completion(connection,
     assert_split(15900)
     _finish_service_via_durable_worker(connection, monkeypatch, date(2026, 10, 6))
     assert_split(15900)
+
+
+def test_unpaid_due_date_backfill_is_repeatable_and_never_changes_amounts(connection):
+    from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
+
+    change_fee(connection, 1500, "initialize-payroll-for-date-backfill")
+    cash = cash_snapshot(connection)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT obligation_identity,amount_due_ntd FROM staff_obligations WHERE case_no=%s "
+            "AND obligation_kind='service_pay' AND status='open'",
+            (_CASE_NO,),
+        )
+        payable = cursor.fetchone()
+        assert payable is not None
+        identity = payable["obligation_identity"]
+        original = payable["amount_due_ntd"]
+        cursor.execute("UPDATE orders SET staff_payment_due_date=NULL WHERE case_no=%s", (_CASE_NO,))
+        cursor.execute("UPDATE staff_obligations SET due_date=NULL WHERE obligation_identity=%s", (identity,))
+        projected = sync_unpaid_case_due_dates(cursor, _CASE_NO, only_missing=True, dry_run=True)
+        assert projected.orders == 1 and projected.staff_obligations == 1
+        cursor.execute("SELECT staff_payment_due_date FROM orders WHERE case_no=%s", (_CASE_NO,))
+        assert cursor.fetchone()["staff_payment_due_date"] is None
+        assert sync_unpaid_case_due_dates(cursor, _CASE_NO, only_missing=True) == projected
+        cursor.execute(
+            "SELECT p.due_date,p.amount_due_ntd,o.staff_payment_due_date FROM staff_obligations p "
+            "JOIN orders o ON o.case_no=p.case_no WHERE p.obligation_identity=%s",
+            (identity,),
+        )
+        assert cursor.fetchone() == {
+            "due_date": date(2026, 11, 15), "amount_due_ntd": original,
+            "staff_payment_due_date": date(2026, 11, 15),
+        }
+        assert not any(vars(sync_unpaid_case_due_dates(cursor, _CASE_NO, only_missing=True)).values())
+
+        # Missing dates alone are repairable, but a staff owner's manual
+        # override also protects dates from later automatic maintenance.
+        cursor.execute(
+            "INSERT INTO payroll_amount_controls "
+            "(obligation_identity,case_no,amount_mode,computed_ntd,effective_ntd) "
+            "VALUES(%s,%s,'manual',%s,%s) ON DUPLICATE KEY UPDATE amount_mode='manual'",
+            (identity, _CASE_NO, original, original),
+        )
+        cursor.execute("UPDATE orders SET staff_payment_due_date=NULL WHERE case_no=%s", (_CASE_NO,))
+        cursor.execute("UPDATE staff_obligations SET due_date=NULL WHERE obligation_identity=%s", (identity,))
+        guarded = sync_unpaid_case_due_dates(cursor, _CASE_NO, only_missing=True)
+        assert guarded.orders == guarded.staff_obligations == guarded.installments == 0
+        cursor.execute("SELECT due_date,amount_due_ntd FROM staff_obligations WHERE obligation_identity=%s", (identity,))
+        assert cursor.fetchone() == {"due_date": None, "amount_due_ntd": original}
+    assert cash_snapshot(connection) == cash

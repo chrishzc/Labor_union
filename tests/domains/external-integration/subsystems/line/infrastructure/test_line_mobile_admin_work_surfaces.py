@@ -154,6 +154,86 @@ assert.equal(get('reviewTotal').textContent,'0');
     subprocess.run(['node', '--input-type=module', '-e', script], cwd=ROOT, check=True, capture_output=True, text=True, timeout=20)
 
 
+def test_mobile_identity_review_card_and_decision_render_canonical_labels() -> None:
+    import subprocess
+
+    script = r'''
+import fs from 'node:fs';
+import vm from 'node:vm';
+import assert from 'node:assert/strict';
+
+const source = fs.readFileSync('line/static/mobile_admin.html', 'utf8').replace(/\r\n/g, '\n');
+const slice = (start, end) => {
+  const from = source.indexOf(start);
+  const to = source.indexOf(end, from);
+  assert(from >= 0 && to > from);
+  return source.slice(from, to);
+};
+const nodes = new Map();
+class Element {
+  constructor(tag) {
+    Object.assign(this, {tag, children: [], style: {}, dataset: {}, value: '', listeners: {}});
+  }
+  set id(value) { nodes.set(value, this); }
+  append(...children) { this.children.push(...children); }
+  addEventListener(event, callback) { this.listeners[event] = callback; }
+}
+const requests = [];
+const statuses = [];
+const context = vm.createContext({
+  document: {
+    createElement: tag => new Element(tag),
+    getElementById: id => nodes.get(id),
+  },
+  crypto: {randomUUID: () => 'test-command'},
+  requests, statuses,
+});
+vm.runInContext(`
+  const reviewPreviews = new Map();
+  const notificationViewCurrent = () => () => true;
+  const notificationSequence = 1;
+  const notificationSelection = null;
+  const reviewPageState = {page: 2};
+  const showStatus = (message, isError = false) => statuses.push({message, isError});
+  const loadIdentityReviews = async () => {};
+  const postJson = async (url, body) => {
+    requests.push({url, body});
+    if (url.endsWith('/preview')) {
+      return {request_id: 7, decision: 'approve', expected_version: 3, resulting_version: 4,
+        before_status: 'pending', after_status: 'approved', preview_fingerprint: 'a'.repeat(64)};
+    }
+    return {request_id: 7, status: 'approved', version: 4, outcome: 'created', receipt_identity: 'id:7'};
+  };
+  const review = {request_id: 7, status: 'pending', version: 3,
+    review_type: 'client_rebind', display_name: '測試申請', line_user_id_masked: '***'};
+`, context);
+vm.runInContext(slice('function businessLabel(', 'function requireSchedulingQuery('), context);
+vm.runInContext(slice('const identityReviewTypeLabels', 'function validDateTime('), context);
+const card = vm.runInContext('reviewCard(review)', context);
+assert.equal(card.children[0].children[1].textContent, '待審核');
+const [approve, reject] = card.children[3].children;
+assert.equal(approve.textContent, '核准身分綁定');
+assert.equal(reject.textContent, '退回身分申請');
+await approve.listeners.click();
+assert.equal(requests.length, 2);
+assert(requests[0].url.endsWith('/decision/preview'));
+assert(requests[1].url.endsWith('/decision/apply'));
+assert.equal(requests[1].body.expected_version, 3);
+assert.equal(requests[1].body.idempotency_key, 'mobile-review:7:test-command');
+assert.equal(statuses.length, 1);
+assert.equal(statuses[0].isError, false);
+assert.match(statuses[0].message, /已核准/);
+assert.match(statuses[0].message, /審核結果已保存/);
+const completed = vm.runInContext("reviewCard({...review, status: 'approved'})", context);
+assert.equal(completed.children[0].children[1].textContent, '已核准');
+assert.equal(completed.children.length, 3);
+assert.match(completed.children[2].textContent, /僅供查閱/);
+'''
+    subprocess.run(
+        ['node', '--input-type=module', '-e', script], cwd=ROOT, check=True, text=True, timeout=20,
+    )
+
+
 def test_mobile_group_todo_guides_binding_and_copies_each_reply() -> None:
     import subprocess
 

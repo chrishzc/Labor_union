@@ -9,6 +9,7 @@ import { beforeAll, expect, it } from 'vitest';
 import type { ZodType } from 'zod';
 import { orderContractBindings } from './openapi_orders_bindings';
 import { financeContractBindings } from './openapi_finance_bindings';
+import { LineIdentityRuntimeConfigSchema } from '../../api/line_identity/line_identity_runtime_config_client';
 import { GlobalTypedErrorResponseSchema } from '../../api/shared/typed_errors';
 import { responseSamples } from './openapi_response_samples';
 
@@ -32,6 +33,14 @@ const python = process.env.OPENAPI_PYTHON ?? (existsSync(venvPython) ? venvPytho
 const bindings: readonly Binding[] = [
   ...orderContractBindings,
   ...financeContractBindings,
+  {
+    method: 'get',
+    path: '/api/v1/line/identity/runtime-config',
+    status: '200',
+    schemaName: 'LineIdentityRuntimeConfigSchema',
+    schema: LineIdentityRuntimeConfigSchema,
+    envelope: 'data',
+  },
   {
     method: 'post',
     path: '/api/v1/orders/{case_no}/service-before-replacement/preview',

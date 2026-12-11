@@ -1,3 +1,4 @@
+import { parseGlobalTypedError } from '../../api/shared/typed_errors';
 import { applicationFetch } from '../../api/shared/application_fetch';
 import { useUnsavedDraft, useUnsavedNavigation } from '../../components/UnsavedChanges';
 /** Governed Knowledge workflow for LINE common questions and approved answers. */
@@ -99,9 +100,15 @@ function newQaId(): string {
   return 'QA-' + Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('').toUpperCase();
 }
 
-async function apiError(response: Response): Promise<string> {
+class ConfirmedQaRejection extends Error {}
+
+async function apiError(response: Response): Promise<Error> {
+  if (response.status < 400 || response.status >= 500 || [408, 429].includes(response.status)) {
+    return new Error('無法確認問答操作結果。請重新整理題庫並核對目前狀態。');
+  }
   const payload = await response.json().catch(() => ({})) as { detail?: string | { code?: string } };
-  const code = typeof payload.detail === 'string' ? payload.detail : payload.detail?.code;
+  const typed = parseGlobalTypedError(payload);
+  const code = typed?.code ?? (typeof payload.detail === 'string' ? payload.detail : payload.detail?.code);
   const messages: Record<string, string> = {
     knowledge_qa_answer_required: '標準回答尚未完成，請補上回答再發布。',
     knowledge_qa_line_reply_too_long: '答案原文超過 LINE 上限，請縮短答案再發布。',
@@ -111,7 +118,14 @@ async function apiError(response: Response): Promise<string> {
     knowledge_review_required: '目前狀態不能執行這個動作，請重新整理確認。',
     knowledge_state_conflict: '目前狀態不能執行這個動作，請重新整理確認。',
   };
-  return (code && messages[code]) || '無法確認問答操作結果。請重新整理題庫並核對目前狀態。';
+  const message = (code && messages[code]) || typed?.message || '問答操作未獲接受。請重新讀取題庫後再試。';
+  if (!typed) return new ConfirmedQaRejection(message);
+  return new ConfirmedQaRejection([
+    message,
+    ...typed.field_errors.map(error => `${error.field}：${error.message}`),
+    ...typed.domain_blockers,
+    typed.code,
+  ].join('\n'));
 }
 
 function decodeQa(item: KnowledgeItem): ManagedQa | null {
@@ -157,8 +171,8 @@ export const CommonQaCatalogPanel: React.FC<{ initialQaId?: string; initialQuest
         applicationFetch('/api/v1/knowledge/items?limit=500', { headers: requestHeaders(), credentials: 'include' }),
         applicationFetch('/api/v1/knowledge/indexes?limit=20', { headers: requestHeaders(), credentials: 'include' }),
       ]);
-      if (!itemsResponse.ok) throw new Error(await apiError(itemsResponse));
-      if (!indexesResponse.ok) throw new Error(await apiError(indexesResponse));
+      if (!itemsResponse.ok) throw await apiError(itemsResponse);
+      if (!indexesResponse.ok) throw await apiError(indexesResponse);
       const rawItems = await itemsResponse.json() as KnowledgeItem[];
       const indexes = await indexesResponse.json() as KnowledgeIndex[];
       setItems(rawItems.map(decodeQa).filter((item): item is ManagedQa => item !== null));
@@ -194,7 +208,7 @@ export const CommonQaCatalogPanel: React.FC<{ initialQaId?: string; initialQuest
     setBusy(true);
     try {
       const response = await operation();
-      if (!response.ok) throw new Error(await apiError(response));
+      if (!response.ok) throw await apiError(response);
       await verify?.(response);
       if (await loadState()) {
         setNotice(success);
@@ -223,7 +237,7 @@ export const CommonQaCatalogPanel: React.FC<{ initialQaId?: string; initialQuest
         headers: { ...requestHeaders(), 'Idempotency-Key': identity, 'X-Correlation-ID': identity },
         credentials: 'include',
       });
-      if (!response.ok) throw new Error(await apiError(response));
+      if (!response.ok) throw await apiError(response);
       const result = await response.json() as BuiltinCatalogImportResult;
       await loadState();
       const indexMessage = result.index_job_id === null ? '目前不需更新問答搜尋資料。' : '問答搜尋資料更新工作已建立。';
@@ -374,7 +388,7 @@ export const CommonQaCatalogPanel: React.FC<{ initialQaId?: string; initialQuest
           credentials: 'include',
           body: JSON.stringify({ expected_version: item.current_version, reason: `永久刪除 LINE 常見問答 ${item.qa.id}` }),
         });
-        if (!response.ok) throw new Error(await apiError(response));
+        if (!response.ok) throw await apiError(response);
         const readback = await applicationFetch(path, { headers: requestHeaders(), credentials: 'include' });
         if (readback.status !== 404) throw new Error('無法確認刪除結果，請重新整理題庫。');
         setItems((current) => current.filter((row) => row.id !== item.id));
@@ -392,7 +406,7 @@ export const CommonQaCatalogPanel: React.FC<{ initialQaId?: string; initialQuest
               expected_version: source.previous?.version,
             }),
           });
-          if (!response.ok) throw new Error(await apiError(response));
+          if (!response.ok) throw await apiError(response);
           const saved = await response.json() as { item_id?: number; created?: boolean };
           if (saved.created !== true || typeof saved.item_id !== 'number' || !Number.isSafeInteger(saved.item_id) || saved.item_id < 1
               || (source.previous && saved.item_id !== source.previous.itemId)) {
@@ -410,7 +424,7 @@ export const CommonQaCatalogPanel: React.FC<{ initialQaId?: string; initialQuest
             credentials: 'include',
             body: JSON.stringify({ expected_version: target.version, reason: `LINE 常見問答：publish ${qa.id}` }),
           });
-          if (!response.ok) throw new Error(await apiError(response));
+          if (!response.ok) throw await apiError(response);
           const result = await response.json() as { version?: number };
           if (result.version !== target.version + 1) throw new Error('發布回應的版本與這次操作不同。');
           publishedVersion = result.version;
@@ -430,7 +444,10 @@ export const CommonQaCatalogPanel: React.FC<{ initialQaId?: string; initialQuest
         setNoticeKind('success');
       }
     } catch (error) {
-      setConfirmation({ action, revision, publishedVersion, error: errorPrefix + (error instanceof Error ? error.message : '操作失敗。') });
+      const prefix = error instanceof ConfirmedQaRejection
+        ? (action.kind === 'publish' && action.source.kind === 'edit' && revision ? '修訂已儲存，正式發布被拒絕。' : '')
+        : errorPrefix;
+      setConfirmation({ action, revision, publishedVersion, error: prefix + (error instanceof Error ? error.message : '操作失敗。') });
     } finally {
       setBusy(false);
     }

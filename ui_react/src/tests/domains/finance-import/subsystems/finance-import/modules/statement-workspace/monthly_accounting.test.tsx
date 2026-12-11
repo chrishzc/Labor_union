@@ -64,7 +64,7 @@ describe('每月帳務',()=>{
     const data = report();
     const [september, october] = data.rows;
     const payable = { ...september.items[0], identity:'staff:subsidy', direction:'payable' as const,
-      label:'薪資・補助段', due_date:'2026-10-15', expected_ntd:12000, actual_ntd:0, remaining_ntd:12000, payout_account:'taishin' as const };
+      label:'薪資・補助段', staff_id:19, staff_union_no:'E019', party:'陳月嫂', due_date:'2026-10-15', expected_ntd:12000, actual_ntd:0, remaining_ntd:12000, payout_account:'taishin' as const };
     vi.mocked(monthlyAccountingClient.query).mockResolvedValue({
       ...data, undated_payable_ntd:2000, undated_items:[{...payable,identity:'staff:undated',due_date:null,expected_ntd:2000,remaining_ntd:2000}],
       rows:[{...september,sinopac_out_ntd:0,taishin_out_ntd:0},
@@ -88,6 +88,7 @@ describe('每月帳務',()=>{
     expect(monthlyAccountingClient.query).toHaveBeenCalledTimes(1);
 
     fireEvent.click(table.getByRole('button',{name:'查看 2026-10 待付明細'}));
+    expect(screen.getAllByText('E019 陳月嫂').length).toBeGreaterThan(0);
     const detail = within(screen.getByRole('table',{name:'2026-10 待付明細'}));
     expect(detail.getByRole('row',{name:/S1.*台新.*薪資/})).toHaveTextContent('NT$ 12,000');
     expect(detail.getByRole('row',{name:/UNCLASSIFIED.*未分配/})).toHaveTextContent('NT$ 1,000');

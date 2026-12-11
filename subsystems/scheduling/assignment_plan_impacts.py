@@ -14,6 +14,7 @@ from domains.client_finance.obligation_planning import (
 )
 from domains.client_finance.subsidy_coverage import default_subsidy_hour_cap, is_full_subsidy_case
 from domains.payroll.payment_due_date import calculate_staff_payment_due_date
+from domains.payroll.tiered_rates import funding_due_date
 from domains.orders.lifecycle import build_terms_lifecycle_impact
 from domains.scheduling.generation import SchedulingGenerationCandidate
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
@@ -214,7 +215,9 @@ def _staff_payment_due_date(
         identity = facts.client_finance.identity_status
         full_subsidy = is_full_subsidy_case(
             identity, hours, default_subsidy_hour_cap(identity or ""), floor_fee=floor_fee,
-        ) is True
+        )
+    if full_subsidy is None:
+        return funding_due_date(service_end, directly_subsidized=False)
     return calculate_staff_payment_due_date(service_end, client_payable, full_subsidy)
 
 

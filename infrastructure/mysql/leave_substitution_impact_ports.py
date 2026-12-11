@@ -6,6 +6,7 @@ from dataclasses import replace
 from typing import Any
 
 from domains.orders.lifecycle import OrderLifecycleStatus
+from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
 from infrastructure.mysql.client_finance_terms_writer import (
     persist_client_finance_terms_impact,
 )
@@ -132,7 +133,7 @@ class MySqlOrdersLeaveImpactPort:
             reason=context.reason,
             correlation_id=context.correlation_id,
             trigger_event="leave_substitution_applied",
-            staff_payment_due_date=payload.staff_payment_due_date,
+            staff_payment_due_date=None,
             actual_start_date=payload.actual_start_date,
         )
         with self._connection.cursor() as cursor:
@@ -150,6 +151,10 @@ class MySqlOrdersLeaveImpactPort:
             persist_order_lifecycle_impact(cursor, command)
             try:
                 persist_order_lifecycle_projection(cursor, command)
+                sync_unpaid_case_due_dates(
+                    cursor, payload.lifecycle.case_no, completed=True,
+                    projected_root_due=payload.staff_payment_due_date, actor=context.actor.actor_id,
+                )
             except RuntimeError as error:
                 if str(error) != "order_version_conflict":
                     raise

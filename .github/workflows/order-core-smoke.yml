@@ -16,6 +16,7 @@ on:
       - 'subsystems/**'
       - 'tests/conftest.py'
       - 'tests/domains/orders/subsystems/orders/modules/operational-stage-projection/**'
+      - 'tests/domains/orders/subsystems/orders/integration/test_order_summary_query.py'
       - 'ui_react/**'
       - 'validation/datasets/dataset_v1_foundation.json'
       - 'pyproject.toml'
@@ -48,6 +49,7 @@ jobs:
           python -m pytest -q
           tests/domains/orders/subsystems/orders/modules/operational-stage-projection/test_core_stage_projection.py
           tests/domains/orders/subsystems/orders/modules/operational-stage-projection/test_core_stage_filter_query.py::test_completed_service_with_open_client_settlement_remains_in_progress_step_twelve
+          tests/domains/orders/subsystems/orders/integration/test_order_summary_query.py
 
   browser:
     name: Multi-caregiver recommendation smoke

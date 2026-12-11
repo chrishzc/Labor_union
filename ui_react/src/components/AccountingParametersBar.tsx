@@ -33,7 +33,7 @@ export const AccountingParametersBar: React.FC<AccountingParametersBarProps> = (
       <div className="bank-params-summary-text">
         <span>⚡ <strong>本案計價依據：</strong></span>
         <span className={isTwins ? 'chip-twins-multi' : 'chip-twins-single'}>
-          {isTwins ? '雙胞胎' : multiBirthCount === '單胞胎' ? '單胞胎' : '胎數待確認'}
+          {isTwins ? '雙胞胎' : multiBirthCount === '單胞胎' ? '單胞胎' : !multiBirthCount?.trim() ? '單胞胎（預設）' : '胎數待確認'}
         </span>
         <span className="chip-subsidy">
           {identityName} ({subsidyHours}h)

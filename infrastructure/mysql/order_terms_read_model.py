@@ -39,6 +39,7 @@ from domains.scheduling.generation import (
     SchedulingGenerationFacts,
 )
 from shared_kernel.money import MoneyNTD
+from infrastructure.mysql.accounting_due_date import effective_end_date_sql, staff_payout_evidence_sql
 from infrastructure.mysql.effective_case_service_rate import (
     load_explicit_case_service_rate,
 )
@@ -56,6 +57,8 @@ from subsystems.payroll.terms_impact import (
     SourceAssignmentPayrollTerms,
     StaffObligationDirection,
     StaffObligationKind,
+    can_project_unpaid_due_date,
+    projected_staff_payment_due_date,
 )
 
 if TYPE_CHECKING:
@@ -219,6 +222,7 @@ def _materialize_contract_client_finance_facts(
         pricing=source.pricing,
         existing_subsidy_return_count=source.existing_subsidy_return_count,
         full_subsidy_client_cash=source.full_subsidy_client_cash,
+        actual_end_date=source.actual_end_date,
     )
 
 
@@ -705,6 +709,10 @@ def _assemble_facts(
     if office_first_schedule:
         dated_assignments = _service_dates_by_assignment(schedule_rows)
         assignment_rows = tuple(row for row in assignment_rows if row["id"] in dated_assignments)
+    if (omit_preassignment_downstream and assignment_rows and not omit_payroll_details
+            and client_finance is not None and proposed_terms is not None
+            and proposed_terms.service_days < int(order_row["service_days"])):
+        client_finance = load_confirmed_split_cash_for_service_change(cursor, client_finance, lock=lock)
     facts = _facts_from_rows(
         order_row,
         aggregate_row,
@@ -1010,7 +1018,7 @@ def _load_client_finance(cursor, order_row, lock, *, historical_registry=False):
         cursor, str(order_row["case_no"]), lock=lock, use_bound_policy_without_start=True,
     )
     source = _client_finance_source(
-        terms_row, obligation_rows, rate_override
+        terms_row, obligation_rows, rate_override, actual_end_date=order_row.get('actual_end_date'),
     )
     from infrastructure.mysql.pricing_configuration_repository import load_case_pricing
     pricing = load_case_pricing(cursor, order_row, lock=lock)
@@ -1024,6 +1032,44 @@ def _load_client_finance(cursor, order_row, lock, *, historical_registry=False):
         source = replace(source, full_subsidy_client_cash=cash)
     return replace(source, effective_start_date=order_row.get('actual_start_date'),
                    double_pay_dates=_enabled_holiday_dates(cursor, order_row, lock))
+
+
+def load_confirmed_split_cash_for_service_change(
+    cursor: Any, source: ClientFinanceTermsSourceFacts, *, lock: bool,
+) -> ClientFinanceTermsSourceFacts:
+    """Only an unfrozen, formally confirmed split can narrow the cash freeze."""
+    if (source.pricing is None or source.existing_subsidy_return_count
+            or any(item.manual_amount is not None for item in source.existing_obligations)
+            or not any(item.net_receipt_amount and item.net_receipt_amount.amount > 0 for item in source.existing_obligations)):
+        return source
+    from infrastructure.mysql.accounting_freeze import (
+        is_staff_payroll_accounting_frozen, is_subsidy_plan_accounting_frozen,
+    )
+    from infrastructure.mysql.accounting_workspace_repository import (
+        MySqlAccountingWorkspaceState, query_reconciled_subsidy_evidence,
+    )
+    from infrastructure.mysql.full_subsidy_client_cash import load_full_subsidy_client_cash
+    from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
+
+    case_no = source.case_no
+    state = MySqlAccountingWorkspaceState(cursor.connection)
+    if state.subsidy_plan(case_no, for_update=lock).selected_scheme != "split":
+        return source
+    cursor.execute("SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s"
+                   + (" FOR UPDATE" if lock else ""), (case_no,))
+    if (cursor.fetchone() is not None or is_staff_payroll_accounting_frozen(cursor, case_no, lock=lock)
+            or is_subsidy_plan_accounting_frozen(cursor, case_no, lock=lock)):
+        return source
+    cash = load_full_subsidy_client_cash(cursor, (case_no,)).get(case_no)
+    if cash is None or not cash.can_settle:
+        return source
+    evidence = query_reconciled_subsidy_evidence(cursor.connection, case_no, for_update=lock)
+    if evidence.ambiguous or evidence.customer_refunds or evidence.staff_payouts or evidence.customer_received != cash.net_received_ntd:
+        return source
+    subsidy = query_case_subsidy_amount(cursor.connection, case_no, lock=lock).amount_ntd
+    if subsidy is None or subsidy <= 0:
+        return source
+    return replace(source, full_subsidy_client_cash=cash, confirmed_split_subsidy_ntd=subsidy)
 
 
 def _with_client_pricing(
@@ -1081,10 +1127,11 @@ def _select_client_obligations(cursor, case_no, lock):
 
 
 def _client_finance_source(
-    terms_row, obligation_rows, rate_override=None
+    terms_row, obligation_rows, rate_override=None, *, actual_end_date=None,
 ):
     return ClientFinanceTermsSourceFacts(
         case_no=str(terms_row["case_no"]),
+        actual_end_date=actual_end_date,
         account_version=int(terms_row["aggregate_version"]),
         payment_terms=ClientPaymentTerms(
             int(terms_row["deposit_service_days"]),
@@ -1166,6 +1213,8 @@ def _load_payroll(cursor, order_row, assignment_rows, lock, *, allow_missing_pay
     adjustments = _select_payroll_adjustments(cursor, payroll_lineage_ids, lock)
     obligations = _select_staff_obligations(cursor, case_no, lock)
     rate_override = load_explicit_case_service_rate(cursor, case_no, lock=lock)
+    from infrastructure.mysql.pricing_configuration_repository import load_case_pricing, payroll_tiers
+    pricing = load_case_pricing(cursor, order_row, lock=lock)
     source = _payroll_source(
         order_row,
         account_row,
@@ -1178,9 +1227,8 @@ def _load_payroll(cursor, order_row, assignment_rows, lock, *, allow_missing_pay
         ancestry,
         allow_missing_payroll_rates=allow_missing_payroll_rates,
         frozen_leave_ids=frozen_leave_ids,
+        subsidy_hour_cap=pricing.subsidy_hours if pricing is not None else None,
     )
-    from infrastructure.mysql.pricing_configuration_repository import load_case_pricing, payroll_tiers
-    pricing = load_case_pricing(cursor, order_row, lock=lock)
     if pricing is not None:
         tiers = payroll_tiers(pricing)
         source = replace(source,
@@ -1359,6 +1407,7 @@ def _payroll_source(
     *,
     allow_missing_payroll_rates: bool = False,
     frozen_leave_ids: frozenset[int] = frozenset(),
+    subsidy_hour_cap: Decimal | None = None,
 ):
     effective_case_policy = (
         CasePayrollPolicyTerms(
@@ -1385,7 +1434,7 @@ def _payroll_source(
         source_terms.append(_source_assignment_terms(
             row, rate, adjustments, effective_case_policy, same_staff_ancestors,
         ))
-    return PayrollTermsSourceFacts(
+    source = PayrollTermsSourceFacts(
         case_no=str(order_row["case_no"]),
         payroll_version=int(account_row["aggregate_version"]),
         source_terms=tuple(source_terms),
@@ -1394,8 +1443,23 @@ def _payroll_source(
         ),
         staff_payment_due_date=order_row["staff_payment_due_date"],
         case_policy=effective_case_policy,
-        identity_status=str(order_row["client_identity_status"]),
+        identity_status=order_row["client_identity_status"],
+        project_due_dates=order_row.get("status") in {
+            OrderLifecycleStatus.PENDING_COMPLETION, OrderLifecycleStatus.DISCUSSION,
+            OrderLifecycleStatus.ESTABLISHED, OrderLifecycleStatus.IN_SERVICE,
+            OrderLifecycleStatus.HISTORICAL_IN_SERVICE,
+        },
+        actual_service_end=order_row.get("actual_end_date"),
+        subsidy_hour_cap=subsidy_hour_cap,
     )
+    ends_on = order_row.get("effective_end_date") or source.actual_service_end or order_row.get("end_date")
+    if source.project_due_dates and ends_on is not None and can_project_unpaid_due_date(source):
+        return replace(source, staff_payment_due_date=projected_staff_payment_due_date(
+            ends_on, identity_status=source.identity_status, subsidy_hour_cap=subsidy_hour_cap,
+            service_days=order_row.get("service_days"), hours_per_day=order_row.get("service_hours_per_day"),
+            floor_fee=order_row.get("floor_fee"),
+        ))
+    return source
 
 
 def _resolve_assignment_rate(assignment_id, rates, same_staff_ancestors, *, inheritance_confirmed: bool):
@@ -1663,7 +1727,8 @@ _ORDER_SELECT = (
     "o.service_end_time,o.service_end_day_offset,o.actual_start_date,"
     "o.staff_payment_due_date,o.pricing_policy_id,o.pricing_override_event_id,o.pricing_revision,clients.identity_status AS client_identity_status,"
     "EXISTS(SELECT 1 FROM order_service_data_locks l "
-    "WHERE l.case_no=o.case_no) AS service_data_locked"
+    "WHERE l.case_no=o.case_no) AS service_data_locked,"
+    f"{effective_end_date_sql('o')} AS effective_end_date"
 )
 _ORDER_FROM = " FROM orders o JOIN clients ON clients.case_no=o.case_no"
 _ORDER_SQL = _ORDER_SELECT + _ORDER_FROM + " WHERE o.case_no=%s"
@@ -1751,9 +1816,8 @@ _CLIENT_OBLIGATIONS_SQL = (
 
 _STAFF_OBLIGATIONS_SQL = (
     "SELECT o.obligation_identity,o.assignment_id,o.staff_id,"
-    "o.obligation_kind,o.direction,o.amount_due_ntd,o.due_date,o.source_obligation_identity,"
-    "(o.payout_history_exists OR EXISTS(SELECT 1 FROM staff_payout_obligation_links history "
-    "WHERE history.obligation_identity=o.obligation_identity)) AS payout_history_exists,"
+    "o.obligation_kind,o.direction,o.amount_due_ntd,o.due_date,o.source_obligation_identity,o.status,"
+    f"({staff_payout_evidence_sql('o')}) AS payout_history_exists,"
     "e.after_amount_ntd AS contracted_amount_ntd,"
     "CASE WHEN (SELECT plan.scheme FROM finance_case_subsidy_plan_events plan "
     "WHERE plan.case_no=o.case_no ORDER BY plan.version DESC LIMIT 1)='split' THEN "

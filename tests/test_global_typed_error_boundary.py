@@ -6,6 +6,7 @@ Description: 以真 FastAPI TestClient 驗證 Global error、correlation 與去�
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 import re
 
 import pytest
@@ -15,9 +16,10 @@ from pydantic import ValidationError
 
 from api.dependencies.admin_auth import require_system_admin
 from api.dependencies.anomaly_registry import get_current_issue_query_application
+from api.error_contracts import internal_query_error
 from api.exception_handlers import CorrelationBoundaryMiddleware, install_typed_error_handlers
 from api.main import app as production_app
-from api.routes import admin_auth, anomaly_registry, data_browser_admin
+from api.routes import admin_auth, anomaly_registry, data_browser_admin, finance_reports
 from api.schemas.errors import GlobalTypedErrorView
 from domains.orders.lifecycle import OrderLifecycleStatus
 from subsystems.access.authentication_session import (
@@ -567,3 +569,74 @@ def test_k_cors_exposes_only_approved_error_headers_without_wildcards():
     assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
     assert "*" not in response.headers.get("access-control-allow-methods", "")
     assert response.headers["access-control-expose-headers"] == "X-Correlation-ID, Retry-After, WWW-Authenticate"
+
+
+def test_internal_query_error_logs_the_active_traceback_once(caplog):
+    with caplog.at_level(logging.ERROR, logger="uvicorn.error"):
+        try:
+            raise RuntimeError("fixture query failed")
+        except RuntimeError:
+            error = internal_query_error("query_test_failed", "查詢失敗。", "trace-test")
+
+        quiet_error = internal_query_error("query_without_exception", "查詢失敗。", "quiet-test")
+
+    records = [record for record in caplog.records if record.name == "uvicorn.error"]
+    assert len(records) == 1
+    assert records[0].getMessage() == "Internal query error code=query_test_failed correlation_id=trace-test"
+    assert "Traceback (most recent call last)" in caplog.text
+    assert "RuntimeError: fixture query failed" in caplog.text
+    assert error.status_code == quiet_error.status_code == 500
+    assert error.detail["error"]["correlation_id"] == "trace-test"
+    _assert_no_sensitive_values(error.detail, ("fixture query failed", "Traceback"))
+
+
+@pytest.mark.parametrize("correlation_id", ["report-query-fixture", None])
+@pytest.mark.parametrize(
+    ("path", "dependency", "error_code"),
+    [
+        (
+            "/accounts-payable/cash-requirements",
+            finance_reports.get_cash_requirements_application,
+            "cash_requirements_query_failed",
+        ),
+        (
+            "/accounts-payable/historical-lookup?keyword=test&target_month=2026-12",
+            finance_reports.get_accounts_payable_export_application,
+            "historical_payable_lookup_internal_error",
+        ),
+    ],
+)
+def test_finance_report_500_joins_response_and_traceback(caplog, correlation_id, path, dependency, error_code):
+    class FailedReport:
+        def query(self, **_kwargs):
+            raise RuntimeError("fixture report dependency failed")
+
+        def query_historical_cases(self, *_args):
+            raise RuntimeError("fixture report dependency failed")
+
+    app = _admin_app()
+    app.include_router(finance_reports.router)
+    app.dependency_overrides[finance_reports.require_admin] = lambda: PRINCIPAL
+    app.dependency_overrides[dependency] = FailedReport
+    headers = {"X-Correlation-ID": correlation_id} if correlation_id is not None else {}
+
+    with caplog.at_level(logging.ERROR, logger="uvicorn.error"):
+        response = TestClient(app).get(f"/api/v1/finance-reports{path}", headers=headers)
+
+    assert response.status_code == 500
+    error = _error(response)
+    response_id = response.headers["X-Correlation-ID"]
+    assert error["code"] == error_code
+    assert error["correlation_id"] == response_id
+    assert SAFE_CORRELATION.fullmatch(response_id)
+    if correlation_id is not None:
+        assert response_id == correlation_id
+    records = [
+        record for record in caplog.records
+        if record.name == "uvicorn.error" and error_code in record.getMessage()
+    ]
+    assert len(records) == 1
+    assert response_id in records[0].getMessage()
+    assert records[0].exc_info
+    assert "RuntimeError: fixture report dependency failed" in caplog.text
+    _assert_no_sensitive_values(response.json(), ("fixture report dependency failed", "Traceback"))

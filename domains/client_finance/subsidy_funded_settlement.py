@@ -14,10 +14,17 @@ class GovernmentFunding:
 
 
 @dataclass(frozen=True, slots=True)
+class SettledGeneralRefund:
+    ledger_entry_id: str
+    amount_ntd: int
+
+
+@dataclass(frozen=True, slots=True)
 class CustomerCash:
     case_no: str
     receipt_ids: tuple[str, ...]
     amount_ntd: int
+    settled_general_refund: SettledGeneralRefund | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +51,7 @@ class AppliedCoverage:
     government_member_id: str
     customer_receipt_ids: tuple[str, ...]
     targets: tuple[ReceivableCoverageProof, ...]
+    settled_general_refund: SettledGeneralRefund | None = None
 
     @property
     def source_key(self) -> str:
@@ -110,10 +118,18 @@ def plan_subsidy_funded_settlement(facts: CoverageFacts) -> CoveragePlan:
     if sum(p.allocated_ntd for p in payouts) != subsidy:
         return _pending("subsidy_payout_amount_mismatch")
 
+    general_refund = cash.settled_general_refund
+    if general_refund is not None and (
+        not general_refund.ledger_entry_id or general_refund.ledger_entry_id in cash.receipt_ids
+        or not 0 < general_refund.amount_ntd < min(subsidy, cash.amount_ntd)
+        or facts.billing_basis != "gross" or facts.customer_refunds or len(payouts) != 1
+    ):
+        return _pending("subsidy_evidence_conflict")
     if facts.customer_refunds:
         return (CoveragePlan(CoverageStatus.RETAIN_EXISTING_REFUND)
                 if cash.amount_ntd == total else _pending("subsidy_recipient_mismatch"))
-    if total - cash.amount_ntd != subsidy:
+    refunded = general_refund.amount_ntd if general_refund else 0
+    if total - (cash.amount_ntd - refunded) != subsidy:
         return _pending("subsidy_recipient_mismatch")
     if facts.billing_basis == "net":
         return CoveragePlan(CoverageStatus.NO_COVERAGE_REQUIRED)
@@ -122,7 +138,8 @@ def plan_subsidy_funded_settlement(facts: CoverageFacts) -> CoveragePlan:
 
     if any(a.case_no != facts.case_no or a.payout_allocation_id not in payout_ids
            or a.government_member_id != government.member_id
-           or not set(a.customer_receipt_ids).issubset(cash.receipt_ids) for a in facts.applied):
+           or not set(a.customer_receipt_ids).issubset(cash.receipt_ids)
+           or a.settled_general_refund != general_refund for a in facts.applied):
         return _pending("subsidy_evidence_conflict")
     applied_ids = {a.payout_allocation_id for a in facts.applied}
     if len(applied_ids) != len(facts.applied):
@@ -148,7 +165,7 @@ def plan_subsidy_funded_settlement(facts: CoverageFacts) -> CoveragePlan:
         if payout.allocation_id in applied_ids:
             continue
         per_payout = targets.get(payout.allocation_id, {})
-        if not per_payout or sum(t.covered_ntd for t in per_payout.values()) != payout.allocated_ntd:
+        if not per_payout or sum(t.covered_ntd for t in per_payout.values()) != payout.allocated_ntd - refunded:
             return _pending("receivable_coverage_unverified")
         for target in per_payout.values():
             used, remaining = reserved.get(target.obligation_id, (0, target.remaining_ntd))
@@ -157,7 +174,7 @@ def plan_subsidy_funded_settlement(facts: CoverageFacts) -> CoveragePlan:
             reserved[target.obligation_id] = (used + target.covered_ntd, remaining)
         credits.append(AppliedCoverage(
             facts.case_no, payout.allocation_id, government.member_id,
-            tuple(sorted(cash.receipt_ids)), tuple(per_payout[k] for k in sorted(per_payout)),
+            tuple(sorted(cash.receipt_ids)), tuple(per_payout[k] for k in sorted(per_payout)), general_refund,
         ))
     return CoveragePlan(CoverageStatus.READY, credits=tuple(credits))
 

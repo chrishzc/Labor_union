@@ -26,6 +26,7 @@ from domains.client_finance.subsidy_coverage import (
     normalize_subsidy_policy_identity,
 )
 from domains.orders.lifecycle import OrderLifecycleStatus
+from infrastructure.mysql.accounting_due_date import effective_end_date_sql
 from infrastructure.mysql.pricing_configuration_repository import CASE_PRICING_FACTS_SQL
 
 QUARTERLY_HEADERS = (
@@ -127,6 +128,21 @@ _CASE_PAYROLL_RATE_SQL = """CASE WHEN LEFT(o.status,2)='歷史' THEN COALESCE(
     ELSE payroll_policy.hourly_rate_ntd END"""
 
 
+_ORDER_REGISTER_STAFF_JOINS = """
+                LEFT JOIN staff s ON s.id = o.staff_id
+                LEFT JOIN staff assigned_staff ON assigned_staff.id = (
+                    SELECT csa.staff_id
+                    FROM case_staff_assignments csa
+                    WHERE csa.case_no = o.case_no
+                      AND csa.status IN ('planned', 'active', 'completed')
+                    ORDER BY csa.assignment_sequence DESC, csa.id DESC
+                    LIMIT 1
+                ) AND s.id IS NULL
+"""
+_ORDER_REGISTER_STAFF_COLUMNS = """COALESCE(s.name, assigned_staff.name, '') AS staff_name,
+                       CASE WHEN s.id IS NULL THEN assigned_staff.union_no ELSE s.union_no END AS staff_union_no"""
+
+
 def _fetch_completed_cases(connection_factory: Callable[[], Any]) -> list[dict]:
     conn = connection_factory()
     try:
@@ -139,7 +155,7 @@ def _fetch_completed_cases(connection_factory: Callable[[], Any]) -> list[dict]:
                        pricing.pricing_override_active,pricing.pricing_payroll_covered,pricing.pricing_twins_payroll_covered,
                        o.actual_end_date, o.service_days, o.service_hours_per_day,
                        c.name AS employer_name, c.district AS employer_district, c.address AS employer_address,
-                       s.name AS staff_name, s.union_no AS staff_union_no, br.survey_details,
+                       {_ORDER_REGISTER_STAFF_COLUMNS}, br.survey_details,
                        correction.effective_values_json AS beclass_effective_values,
                        {_CASE_PAYROLL_RATE_SQL} AS payroll_hourly_rate_ntd,
                        historical_service.total_actual_service_days AS historical_actual_service_days,
@@ -158,7 +174,7 @@ def _fetch_completed_cases(connection_factory: Callable[[], Any]) -> list[dict]:
                 LEFT JOIN scheduling_aggregates current_schedule ON current_schedule.case_no=o.case_no
                 LEFT JOIN scheduling_generations current_generation
                     ON current_generation.id=current_schedule.effective_generation_id
-                LEFT JOIN staff s ON s.id = o.staff_id
+                {_ORDER_REGISTER_STAFF_JOINS}
                 LEFT JOIN beclass_records br ON br.bound_case_no = o.case_no
                     OR (br.bound_case_no IS NULL AND br.query_no = o.case_no)
                 LEFT JOIN beclass_record_correction_states correction
@@ -218,9 +234,9 @@ def _select_established_cases(
     period_clause = ""
     period_params: tuple[date, ...] = ()
     if period_start is not None and period_end is not None:
-        period_clause = """
-                  AND COALESCE(o.actual_end_date, o.end_date) >= %s
-                  AND COALESCE(o.actual_end_date, o.end_date) < %s"""
+        period_clause = f"""
+                  AND {effective_end_date_sql('o')} >= %s
+                  AND {effective_end_date_sql('o')} < %s"""
         period_params = (period_start, period_end)
     with conn.cursor() as cursor:
         cursor.execute(
@@ -230,26 +246,14 @@ def _select_established_cases(
                        pricing.pricing_daily_subsidy_hours,
                        pricing.pricing_override_active,pricing.pricing_payroll_covered,pricing.pricing_twins_payroll_covered,
                        COALESCE(o.actual_start_date, o.start_date) AS actual_start_date,
-                       COALESCE(o.actual_end_date, o.end_date) AS actual_end_date,
+                       {effective_end_date_sql('o')} AS actual_end_date,
                        o.service_days, o.service_hours_per_day, o.floor_fee,
                        (current_schedule.effective_generation_id IS NOT NULL
                         AND (current_generation.id IS NULL
                              OR current_generation.case_no<>o.case_no
                              OR current_generation.status<>'effective')) AS scheduling_source_invalid,
                        c.name AS employer_name, c.district AS employer_district, c.address AS employer_address,
-                       COALESCE(
-                           s.name,
-                           (
-                               SELECT assigned_staff.name
-                               FROM case_staff_assignments csa
-                               JOIN staff assigned_staff ON assigned_staff.id = csa.staff_id
-                               WHERE csa.case_no = o.case_no
-                                 AND csa.status IN ('planned', 'active', 'completed')
-                               ORDER BY csa.assignment_sequence DESC
-                               LIMIT 1
-                           ),
-                           ''
-                       ) AS staff_name,
+                       {_ORDER_REGISTER_STAFF_COLUMNS},
                        br.survey_details,
                        correction.effective_values_json AS beclass_effective_values,
                         {_CASE_PAYROLL_RATE_SQL} AS payroll_hourly_rate_ntd,
@@ -270,7 +274,7 @@ def _select_established_cases(
                 LEFT JOIN scheduling_aggregates current_schedule ON current_schedule.case_no=o.case_no
                 LEFT JOIN scheduling_generations current_generation
                     ON current_generation.id=current_schedule.effective_generation_id
-                LEFT JOIN staff s ON s.id = o.staff_id
+                {_ORDER_REGISTER_STAFF_JOINS}
                 LEFT JOIN beclass_records br
                     ON (br.query_no = o.case_no OR br.bound_case_no = o.case_no)
                 LEFT JOIN beclass_record_correction_states correction

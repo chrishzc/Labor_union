@@ -3,9 +3,9 @@ File: data_browser_admin.py
 Description: 提供 bounded 唯讀 Data Browser archive query，不提供原始資料表入口。
 """
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from api.dependencies.admin_auth import require_system_admin
-from api.error_contracts import internal_query_error, typed_http_error
+from api.error_contracts import internal_query_error, query_correlation_id, typed_http_error
 from api.schemas.base import BaseResponse
 from api.schemas.errors import GlobalTypedErrorResponseView
 from api.schemas.data_browser import DataBrowserPageView
@@ -33,6 +33,7 @@ _ERROR_RESPONSES = {
     responses=_ERROR_RESPONSES,
 )
 def get_data_browser_source(
+    request: Request,
     source_id: str = Path(..., min_length=1, max_length=50, pattern=r"^[a-z][a-z0-9_]*$"),
     limit: int = Query(25, ge=1, le=100),
     after: str | None = Query(None, min_length=1, max_length=191),
@@ -76,7 +77,7 @@ def get_data_browser_source(
         raise internal_query_error(
             "data_browser_query_internal_error",
             "資料來源查詢失敗。",
-            f"data-browser-source:{source_id}",
+            query_correlation_id(request),
         ) from error
     finally:
         connection.close()

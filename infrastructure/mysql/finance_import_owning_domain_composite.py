@@ -1144,6 +1144,8 @@ def _sinopac_outgoing_case_info(connection, row_identity, *, taishin_staff=False
 def _load_client_refund_targets(
     connection, client_id, case_no=None, *, subsidy_return=False, for_update=False
 ):
+    from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
+
     scope_predicates = []
     parameters = []
     if client_id is not None:
@@ -1166,6 +1168,7 @@ def _load_client_refund_targets(
             "JOIN orders order_row ON order_row.case_no=obligation.case_no "
             "WHERE obligation.direction='payable_to_client' "
             "AND obligation.status='open' AND obligation.amount_due_ntd>0 "
+            + "AND " + root_obligation_is_open_sql("obligation.case_no", "obligation.obligation_identity", include_legacy=True) + " "
             + type_predicate
             + "".join(scope_predicates)
             + "ORDER BY obligation.case_no,obligation.due_date,obligation.obligation_identity"
@@ -1245,8 +1248,10 @@ def _confirmed_split_segment(connection, candidate, row, funding, *, for_update:
 
 
 def _resolve_staff_payout(connection, candidate, *, for_update: bool = False):
+    from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
     from infrastructure.mysql.staff_payable_correction_sql import (
-        effective_staff_obligation_amount, selectable_staff_obligation, staff_obligation_funding_not_held,
+        effective_staff_obligation_amount, effective_staff_obligation_balance,
+        selectable_staff_obligation, staff_obligation_funding_not_held,
     )
     staff_id = _single_prefixed_identity(candidate, "staff:")
     if staff_id is None:
@@ -1280,8 +1285,7 @@ def _resolve_staff_payout(connection, candidate, *, for_update: bool = False):
             "(SELECT plan.scheme FROM finance_case_subsidy_plan_events plan WHERE plan.case_no=obligation.case_no ORDER BY plan.version DESC LIMIT 1) AS split_plan_scheme,"
             "COALESCE((SELECT plan.version FROM finance_case_subsidy_plan_events plan WHERE plan.case_no=obligation.case_no ORDER BY plan.version DESC LIMIT 1),0) AS split_plan_version,"
             + effective_staff_obligation_amount('obligation') + " AS full_amount_ntd,COALESCE(projection.net_paid_ntd,0) AS settled_total_ntd,"
-            "COALESCE(projection.balance_ntd,obligation.amount_due_ntd) "
-            "AS amount_due_ntd "
+            + effective_staff_obligation_balance("obligation") + " AS amount_due_ntd "
             "FROM staff_obligations obligation "
             "LEFT JOIN staff_payable_projections projection "
             "ON projection.obligation_identity=obligation.obligation_identity "
@@ -1290,6 +1294,8 @@ def _resolve_staff_payout(connection, candidate, *, for_update: bool = False):
             "AND obligation.status<>'cancelled' "
             "AND obligation.amount_due_ntd>0 "
             "AND (projection.status IS NULL OR projection.status IN ('payable','partially_paid')) "
+            + "AND " + effective_staff_obligation_balance("obligation") + ">0 "
+            + "AND " + root_obligation_is_open_sql("obligation.case_no", "obligation.obligation_identity", include_legacy=True) + " "
             + "AND " + selectable_staff_obligation("obligation") + " "
             + "AND " + staff_obligation_funding_not_held("obligation") + " "
             + case_predicate +
