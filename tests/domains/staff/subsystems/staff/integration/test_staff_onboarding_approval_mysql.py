@@ -10,6 +10,7 @@ import pymysql
 import pytest
 
 from domains.staff.onboarding_application import normalize_staff_onboarding_application
+from infrastructure.mysql.nas_mutations import ensure_nas_procedures
 from infrastructure.mysql.staff_onboarding_application_repository import (
     MySqlStaffOnboardingApplicationRepository,
 )
@@ -19,6 +20,14 @@ nc_database = import_module(
     "tests.domains.case-import.subsystems.case-import.integration.test_non_citizen_registration_mysql"
 ).nc_database
 pytestmark = pytest.mark.skipif(os.getenv("NON_CITIZEN_MYSQL") != "1", reason="explicit isolated localhost MySQL opt-in")
+
+
+@pytest.fixture(scope="module")
+def onboarding_database(nc_database):
+    # Production installs these canonical routines separately from the table schema.
+    with pymysql.connect(**nc_database) as connection:
+        ensure_nas_procedures(connection)
+    return nc_database
 
 
 def _facts(**overrides):
@@ -49,8 +58,8 @@ def _approve(repository, facts, *, ids=None, union=None):
     )
 
 
-def test_concurrent_same_claim_commits_staff_identity_preferences_and_notification_once(nc_database):
-    repository = MySqlStaffOnboardingApplicationRepository(lambda: pymysql.connect(**nc_database))
+def test_concurrent_same_claim_commits_staff_identity_preferences_and_notification_once(onboarding_database):
+    repository = MySqlStaffOnboardingApplicationRepository(lambda: pymysql.connect(**onboarding_database))
     facts = _facts()
     application_id, claim_id, user = uuid4().hex, uuid4().hex, "U-test-" + uuid4().hex
     ids = application_id, claim_id, user
@@ -62,7 +71,7 @@ def test_concurrent_same_claim_commits_staff_identity_preferences_and_notificati
     assert repository.is_staff_bound(user)
     assert not repository.union_no_available(union_no)
 
-    with pymysql.connect(**nc_database) as connection, connection.cursor() as cursor:
+    with pymysql.connect(**onboarding_database) as connection, connection.cursor() as cursor:
         cursor.execute("SELECT id,status,line_user_id,care_babies FROM staff WHERE union_no=%s", (union_no,))
         staff = cursor.fetchone()
         staff_id = staff["id"]
@@ -99,15 +108,15 @@ def test_concurrent_same_claim_commits_staff_identity_preferences_and_notificati
     ("identity", "staff_application_identity_conflict"),
     ("bank", "staff_application_account_conflict"),
 ])
-def test_duplicate_aborts_before_binding_and_approval_notification(nc_database, duplicate, code):
-    repository = MySqlStaffOnboardingApplicationRepository(lambda: pymysql.connect(**nc_database))
+def test_duplicate_aborts_before_binding_and_approval_notification(onboarding_database, duplicate, code):
+    repository = MySqlStaffOnboardingApplicationRepository(lambda: pymysql.connect(**onboarding_database))
     base = _facts()
     union_no = _approve(repository, base)
     new = _facts()
     attempted_union_no = "onboarding-test-" + uuid4().hex[:20]
     if duplicate == "union":
         # An inactive or retired record still owns its number.
-        with pymysql.connect(**nc_database) as connection, connection.cursor() as cursor:
+        with pymysql.connect(**onboarding_database) as connection, connection.cursor() as cursor:
             cursor.execute("UPDATE staff SET status='inactive' WHERE union_no=%s", (union_no,))
             connection.commit()
         attempted_union_no = union_no
@@ -120,7 +129,7 @@ def test_duplicate_aborts_before_binding_and_approval_notification(nc_database, 
         _approve(repository, new, ids=ids, union=attempted_union_no)
     assert raised.value.code == code
     assert not repository.is_staff_bound(ids[2])
-    with pymysql.connect(**nc_database) as connection, connection.cursor() as cursor:
+    with pymysql.connect(**onboarding_database) as connection, connection.cursor() as cursor:
         cursor.execute("SELECT COUNT(*) AS n FROM application_command_claims WHERE idempotency_key=%s", (f"staff-onboarding:{ids[0]}",))
         assert cursor.fetchone()["n"] == 0
         cursor.execute("SELECT COUNT(*) AS n FROM line_delivery_tasks WHERE source_aggregate_identity=%s", (ids[0],))

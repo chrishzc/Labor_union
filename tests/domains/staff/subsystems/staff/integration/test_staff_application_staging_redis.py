@@ -195,10 +195,8 @@ def test_payload_limit_uses_utf8_bytes(staging, payload):
 
 
 
-def test_intake_acl_can_replay_elapsed_receipt_without_delete_permission(staging, payload, monkeypatch):
+def test_intake_acl_can_replay_elapsed_receipt_without_delete_permission(staging, payload):
     from redis.connection import ConnectionPool
-
-    import infrastructure.redis.staff_application_staging_repository as module
 
     config = Path("deploy/registration/redis-entrypoint.sh").read_text(encoding="utf-8")
     line = next(line for line in config.splitlines() if line.startswith("user registration-intake "))
@@ -212,7 +210,6 @@ def test_intake_acl_can_replay_elapsed_receipt_without_delete_permission(staging
         **(root_pool.connection_kwargs | {"username": username, "password": secret}),
     ))
     try:
-        monkeypatch.setattr(module, "RETENTION_MS", 250)
         public = StaffApplicationStagingRepository(intake_connection)
         subject, key = "U-test-acl-staff", str(uuid4())
         saved = public.submit(subject, key, payload)
@@ -224,9 +221,9 @@ def test_intake_acl_can_replay_elapsed_receipt_without_delete_permission(staging
         replay = public.submit(subject, key, payload)
         assert replay.status == "expired" and replay.version == saved.version + 1
         assert json.loads(staging.redis.get(meta_key))["status"] == "pending"
-        for key_to_check in (f"{PREFIX}content:{saved.id}", "registration:passbook:data:test"):
+        for key_to_check in (f"{PREFIX}content:{saved.id}", f"registration:passbook:data:test-{uuid4().hex}"):
             with pytest.raises(ResponseError, match="permission"):
-                staging.redis.execute_command("ACL", "DRYRUN", username, "DEL", key_to_check)
+                intake_connection.delete(key_to_check)
     finally:
         intake_connection.close()
         staging.redis.execute_command("ACL", "DELUSER", username)
