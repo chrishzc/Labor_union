@@ -687,7 +687,10 @@ def _assemble_facts(
         case_no = str(order_row["case_no"])
         accounting_frozen = freeze_payroll_if_intervened and _is_accounting_frozen(cursor, case_no, lock)
         payroll = (
-            _load_payroll_version(cursor, case_no, lock=lock and accounting_frozen)
+            _load_payroll_version(
+                cursor, case_no, staff_payment_due_date=order_row.get("staff_payment_due_date"),
+                lock=lock and accounting_frozen,
+            )
             if omit_payroll_details or accounting_frozen
             else _load_payroll(cursor, order_row, assignment_rows, lock)
         )
@@ -725,7 +728,12 @@ def _is_accounting_frozen(cursor: Any, case_no: str, lock: bool) -> bool:
     return is_case_accounting_intervened(cursor, case_no, lock=lock)
 
 
-def _load_payroll_version(cursor, case_no, *, lock: bool):
+@dataclass(frozen=True, slots=True)
+class _UnchangedPayrollFacts(ActualStartPayrollVersionFacts):
+    staff_payment_due_date: date | None
+
+
+def _load_payroll_version(cursor, case_no, *, staff_payment_due_date: date | None, lock: bool):
     cursor.execute(
         "SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s" + (" FOR UPDATE" if lock else ""),
         (case_no,),
@@ -733,7 +741,7 @@ def _load_payroll_version(cursor, case_no, *, lock: bool):
     row = cursor.fetchone()
     if not isinstance(row, Mapping):
         raise ValueError("payroll_bootstrap_required")
-    return ActualStartPayrollVersionFacts(int(row["aggregate_version"]))
+    return _UnchangedPayrollFacts(int(row["aggregate_version"]), staff_payment_due_date)
 
 
 def _validate_preassignment_downstream_state(

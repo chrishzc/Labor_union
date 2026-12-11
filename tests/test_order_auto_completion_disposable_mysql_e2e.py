@@ -324,6 +324,8 @@ def _frozen_accounting_rows():
 
     result = {}
     with get_connection() as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT staff_payment_due_date FROM orders WHERE case_no=%s", (_CASE_NO,))
+        result["stored_staff_payment_due_date"] = cursor.fetchone()["staff_payment_due_date"]
         for table, key in (
             ("client_finance_accounts", "case_no"),
             ("payroll_case_accounts", "case_no"),
