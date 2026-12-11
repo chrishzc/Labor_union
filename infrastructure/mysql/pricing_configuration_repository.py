@@ -1596,9 +1596,13 @@ class MySqlPricingConfigurationRepository:
             days = sum(int(item["actual_service_days"]) for item in items)
         terms = load_case_pricing(cursor, order)
         if terms is None:
-            terms = load_legacy_case_pricing(cursor, case_no, str(order["client_identity_status"]))
-            if terms is None or terms.client.covered <= 0:
+            cursor.execute("SELECT client_hourly_rate_ntd FROM client_payment_terms WHERE case_no=%s", (case_no,))
+            payment = cursor.fetchone()
+            if payment is None or payment["client_hourly_rate_ntd"] is None or int(payment["client_hourly_rate_ntd"]) <= 0:
                 raise ValueError("historical_client_payment_terms_missing")
+            identity = str(order["client_identity_status"])
+            rule, cap = _legacy_rule_and_cap(identity)
+            terms = _legacy_pricing_from_rate(identity, rule, cap, payment["client_hourly_rate_ntd"])
         hours = Decimal(str(order["service_hours_per_day"])) * days
         floor = prorate_historical_floor_fee(MoneyNTD(int(order["floor_fee"])), contracted_days, days)
         return CasePricingFacts(

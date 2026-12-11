@@ -725,7 +725,8 @@ def test_historical_hours_follow_rest_mode_and_confirmed_days_across_months(monk
 
 
 @pytest.mark.parametrize("missing", [
-    None, "price", "volume", "items", "contracted_days_missing", "contracted_days_zero", "single_adopted_without_projection",
+    None, "price", "invalid_legacy_price", "volume", "items", "contracted_days_missing", "contracted_days_zero",
+    "single_adopted_without_projection",
 ])
 def test_historical_multiple_workers_use_adopted_customer_price_in_api_and_xlsx(monkeypatch, missing):
     from infrastructure.mysql import pricing_configuration_repository as pricing
@@ -750,6 +751,8 @@ def test_historical_multiple_workers_use_adopted_customer_price_in_api_and_xlsx(
     """)
     if missing == "price":
         database.execute("DELETE FROM client_payment_terms")
+    if missing == "invalid_legacy_price":
+        database.execute("UPDATE client_payment_terms SET client_hourly_rate_ntd=-1")
     if missing in {"volume", "single_adopted_without_projection"}:
         database.execute("DELETE FROM historical_service_day_projections")
     single_adopted = missing == "single_adopted_without_projection"
