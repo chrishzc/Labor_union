@@ -327,7 +327,7 @@ def _snapshot(row: Mapping[str, Any]) -> BeClassCorrectionSnapshot:
     )
 
 
-def _birth_count_before(snapshot: BeClassCorrectionSnapshot) -> object:
+def _birth_count_before(snapshot: BeClassCorrectionSnapshot) -> str | bool | int | float | None:
     value = snapshot.effective.get("multi_birth_count")
     return snapshot.original.get("multi_birth_count") if is_unset_multi_birth_count(value) else value
 

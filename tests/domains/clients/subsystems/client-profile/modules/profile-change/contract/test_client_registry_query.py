@@ -1153,3 +1153,37 @@ def test_client_profile_district_derives_on_address_change_and_rejects_non_citiz
     repo.row["identity_status"] = "非市民"
     with pytest.raises(ClientProfileValidationError, match="profile_district_non_citizen_not_allowed"):
         app.preview_admin("CASE-001", {"district": "東區"}, ExpectedVersion(4))
+
+
+@pytest.mark.parametrize(
+    ("correction", "expected"),
+    [(None, "雙胞胎"), ("", "雙胞胎"), (" \t\r\n\u3000", "雙胞胎"),
+     ("單胞胎", "單胞胎"), ("null", None), ("不是胎數", None)],
+)
+def test_registry_birth_count_sql_distinguishes_unset_and_invalid_corrections(correction, expected):
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    from infrastructure.mysql.effective_case_service_rate import BIRTH_COUNT_SQL
+
+    # Model the MySQL JSON functions used by the query; the blank predicate
+    # itself must run using SQLite's real built-in string functions.
+    def extract(value, path):
+        key = path.removeprefix("$.").strip('"')
+        source = json.loads(value)
+        return json.dumps(source[key], ensure_ascii=False) if key in source else None
+
+    def json_type(value):
+        return "NULL" if value == "null" else "STRING" if value is not None else None
+
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.create_function("JSON_EXTRACT", 2, extract)
+        connection.create_function("JSON_TYPE", 1, json_type)
+        connection.create_function("JSON_UNQUOTE", 1, lambda value: json.loads(value) if value is not None else None)
+        result = connection.execute(
+            f"SELECT {BIRTH_COUNT_SQL} FROM (SELECT ? AS effective_values_json) bcs "
+            "CROSS JOIN (SELECT ? AS survey_details) br",
+            (json.dumps({"multi_birth_count": correction}), json.dumps({"特殊計費:胎數": "雙胞胎"})),
+        ).fetchone()
+    assert result == (expected,)
