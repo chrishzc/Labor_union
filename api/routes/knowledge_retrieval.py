@@ -14,7 +14,7 @@ from api.dependencies.knowledge_retrieval import (
     get_knowledge_application,
     import_builtin_knowledge_catalog,
 )
-from api.schemas.errors import GlobalErrorCategory, GlobalTypedErrorView
+from api.error_contracts import typed_http_error
 from api.schemas.knowledge_retrieval import (
     KnowledgeIngestBody,
     KnowledgeQuestionBody,
@@ -262,17 +262,10 @@ def _call_knowledge(command):
         raise HTTPException(404, {"code": str(error)}) from error
     except RuntimeError as error:
         if str(error) == "knowledge_item_version_conflict":
-            typed = GlobalTypedErrorView(
-                category=GlobalErrorCategory.CONFLICT,
-                code="knowledge_item_version_conflict",
-                message="內容已被其他人更新，請重新整理後再操作。",
-                field_errors=[],
-                domain_blockers=[],
-                retryable=False,
-                correlation_id="",
-                current_version=None,
-            )
-            raise HTTPException(409, {"error": typed.model_dump(mode="json")}) from error
+            raise typed_http_error(
+                409, "conflict", "knowledge_item_version_conflict",
+                "內容已被其他人更新，請重新整理後再操作。", "",
+            ) from error
         raise HTTPException(409, {"code": str(error)}) from error
     except ValueError as error:
         raise HTTPException(422, {"code": str(error)}) from error
