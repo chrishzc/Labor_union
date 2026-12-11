@@ -753,6 +753,31 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
     assert rows('SELECT * FROM client_ledger_entries WHERE id=%s', (ledger_id,)) == original_ledger
     assert rows('SELECT * FROM client_ledger_obligation_allocations WHERE ledger_entry_id=%s', (ledger_id,)) == original_allocation
     assert checked(http.get(ongoing_url))['items'] == []
+    # The same client and caregiver can still have another open case. A
+    # committed memo for the closed case must not redirect to that live case.
+    from infrastructure.mysql.bank_pairing_candidate_amounts import load_bank_pairing_candidate_amounts
+    from subsystems.finance_import.query import BankPairingAmountScope
+    from subsystems.finance_import.staging import bank_case_candidates, sinopac_purpose_candidates
+
+    client_id = rows('SELECT client_id FROM orders WHERE case_no=%s', (case,))[0]['client_id']
+    live_case, _ = new_case(identity='非市民', days=6, pricing_policy_id=policy_id)
+    write('UPDATE orders SET staff_id=%s,client_id=%s WHERE case_no=%s', (staff_id, client_id, live_case))
+    with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+        for bank_name in ('sinopac', 'taishin'):
+            bank_row = {'direction': 'outgoing', 'format_id': bank_name, 'memo': '跨行轉出'}
+            purpose = 'client_refund' if bank_name == 'sinopac' else 'client_subsidy_return'
+            matching = bank_case_candidates(cursor, bank_row, {}, recipient_evidence=(
+                ('staff_salary', (staff_id,)), (purpose, (client_id,)),
+            ))
+            assert {(row['case_no'], row['purpose']) for row in matching} >= {(live_case, 'staff_salary'), (live_case, purpose)}
+            assert not any(row['case_no'] == case for row in matching)
+            assert sinopac_purpose_candidates(cursor, bank_row, 'staff_payout', (f'bank-paired-case:{case}',), ()) == ()
+            assert sinopac_purpose_candidates(cursor, bank_row, 'staff_payout', (), (), case_no=case) == ()
+            staff_scope = BankPairingAmountScope(case, 'staff_salary', staff_id, bank_name)
+            client_scope = BankPairingAmountScope(case, purpose, client_id, bank_name)
+            assert load_bank_pairing_candidate_amounts(cursor, (staff_scope, client_scope)) == {
+                staff_scope: {'status': 'not_established'}, client_scope: {'status': 'not_established'},
+            }
     assert checked(http.get(all_url))['items'][0]['order']['case_no'] == case
     after_month, = checked(http.get(monthly_url))['rows']
     assert not any(item['case_no'] == case for item in after_month['items'])

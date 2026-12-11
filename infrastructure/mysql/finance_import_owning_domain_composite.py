@@ -1245,6 +1245,7 @@ def _confirmed_split_segment(connection, candidate, row, funding, *, for_update:
 
 
 def _resolve_staff_payout(connection, candidate, *, for_update: bool = False):
+    from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
     from infrastructure.mysql.staff_payable_correction_sql import (
         effective_staff_obligation_amount, effective_staff_obligation_balance,
         selectable_staff_obligation, staff_obligation_funding_not_held,
@@ -1291,6 +1292,7 @@ def _resolve_staff_payout(connection, candidate, *, for_update: bool = False):
             "AND obligation.amount_due_ntd>0 "
             "AND (projection.status IS NULL OR projection.status IN ('payable','partially_paid')) "
             + "AND " + effective_staff_obligation_balance("obligation") + ">0 "
+            + "AND " + root_obligation_is_open_sql("obligation.case_no", "obligation.obligation_identity", include_legacy=True) + " "
             + "AND " + selectable_staff_obligation("obligation") + " "
             + "AND " + staff_obligation_funding_not_held("obligation") + " "
             + case_predicate +

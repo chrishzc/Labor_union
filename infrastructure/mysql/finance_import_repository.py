@@ -32,6 +32,7 @@ from domains.client_finance.refund_return_review import (
     RefundReturnReviewFacts,
     RefundReturnReviewSelection,
 )
+from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from infrastructure.mysql.staff_payable_correction_sql import (
     effective_staff_obligation_balance,
     selectable_staff_obligation,
@@ -1209,6 +1210,7 @@ _STAFF_OBLIGATIONS_SQL = (
     f"AND {effective_staff_obligation_balance('obligation')}>0 "
     "AND COALESCE(projection.status,'payable') IN ('payable','partially_paid') "
     "AND " + selectable_staff_obligation("obligation") + " "
+    "AND " + root_obligation_is_open_sql("obligation.case_no", "obligation.obligation_identity", include_legacy=True) + " "
     "AND obligation.obligation_identity IN ({}) ORDER BY obligation.obligation_identity"
 )
 _GOVERNMENT_SUBSIDY_OBLIGATIONS_SQL = (

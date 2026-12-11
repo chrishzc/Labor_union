@@ -1262,7 +1262,7 @@ def test_bank_transactions_populates_purpose_review_for_outgoing_rows() -> None:
         def fetchone(self) -> dict[str, object] | None:
             if "COUNT(*) AS total" in self.last_sql:
                 return {"total": 1}
-            if "SELECT client_id, staff_id FROM orders" in self.last_sql:
+            if "SELECT client_id,staff_id,EXISTS" in self.last_sql:
                 return {"client_id": 7, "staff_id": 19}
             if "SELECT name FROM staff WHERE id=%s" in self.last_sql:
                 return {"name": "陳月嫂"}
