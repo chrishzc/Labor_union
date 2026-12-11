@@ -5,7 +5,7 @@ import { FinanceReceivableItems } from '../../../../../../../components/FinanceR
 import { monthlyAccountingClient, type MonthlyAccountingReport } from '../../../../../../../api/finance_import/monthly_accounting_client';
 vi.mock(import('../../../../../../../api/finance_import/monthly_accounting_client'), async importOriginal => ({
   ...await importOriginal(),
-  monthlyAccountingClient: { query:vi.fn(), receivables:vi.fn(), download:vi.fn(), marker:vi.fn(), mark:vi.fn() },
+  monthlyAccountingClient: { refreshOpenAccounting:vi.fn(), query:vi.fn(), receivables:vi.fn(), download:vi.fn(), marker:vi.fn(), mark:vi.fn() },
 }));
 
 function report(): MonthlyAccountingReport {
@@ -15,8 +15,8 @@ function report(): MonthlyAccountingReport {
   ]};
 }
 afterEach(() => vi.useRealTimers());
-function openAdvanced() {
-  fireEvent.click(screen.getByRole('button', { name: '進階查詢' }));
+function openDue() {
+  fireEvent.click(screen.getByRole('tab', { name: '到期款進度' }));
 }
 beforeEach(()=>{vi.clearAllMocks();vi.mocked(monthlyAccountingClient.query).mockResolvedValue(report());});
 describe('每月帳務',()=>{
@@ -36,31 +36,80 @@ describe('每月帳務',()=>{
     await waitFor(()=>expect(monthlyAccountingClient.receivables).toHaveBeenLastCalledWith(null,'subsidy',true,expect.any(AbortSignal)));
     expect(screen.queryByLabelText('到期月份')).not.toBeInTheDocument();
   });
-  it('defaults to three months across the year boundary and only shows advanced tools after opening', async () => {
+  it('defaults to Taipei current month and reuses one report across the three tabs', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-12-01T00:00:00+08:00'));
     vi.mocked(monthlyAccountingClient.query).mockImplementation(async range => {
       const empty = { ...report().rows[1], cash_in_ntd: 0, bank_facts: [] };
-      return { ...report(), ...range, rows: ['2026-12', '2027-01', '2027-02'].map(month => ({ ...empty, month })) };
+      return { ...report(), ...range, rows: ['2026-11', '2026-12', '2027-01', '2027-02']
+        .filter(month => month >= range.start_month && month <= range.end_month).map(month => ({ ...empty, month })) };
     });
     render(<FinanceMonthlyAccounting onCase={vi.fn()} onPayableReview={vi.fn()} />);
     await waitFor(() => expect(monthlyAccountingClient.query).toHaveBeenCalledWith(
-      { start_month: '2026-12', end_month: '2027-02', category: 'all' }, expect.any(AbortSignal),
+      { start_month: '2026-12', end_month: '2026-12', category: 'all' }, expect.any(AbortSignal),
     ));
-    const pills = within(screen.getByRole('group', { name: '選擇備款月份' }));
-    expect(pills.getAllByRole('button').map(button => button.textContent)).toEqual(['2026-12', '2027-01', '2027-02']);
-    expect(pills.getByRole('button', { name: '2026-12' })).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.queryByRole('tab', { name: '已核銷收付款' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('heading', { name: '差額認列 · 依確認處理月份' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '下載每月摘要 Excel' })).not.toBeInTheDocument();
+    expect(screen.getByLabelText('起始月份')).toHaveValue('2026-12');
+    expect(screen.getByLabelText('結束月份')).toHaveValue('2026-12');
+    const pills = within(screen.getByRole('group', { name: '快速區間' }));
+    expect(pills.getAllByRole('button').map(button => button.textContent)).toEqual(['本月', '上個月', '近三個月']);
+    expect(pills.getByRole('button', { name: '本月' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('tab', { name: '帳戶備款明細' })).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByRole('button', { name: '匯出應付帳款 Excel（會計十欄版）' })).toBeVisible();
-    openAdvanced();
-    expect(screen.getByRole('tab', { name: '已核銷收付款' })).toBeVisible();
+
+    openDue();
+    expect(await screen.findByRole('button', { name: '下載每月摘要 Excel' })).toBeVisible();
+    expect(screen.queryByRole('heading', { name: '差額認列 · 依確認處理月份' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('tab', { name: '已核銷收付款' }));
     expect(screen.getByRole('heading', { name: '差額認列 · 依確認處理月份' })).toBeVisible();
-    expect(screen.getByRole('button', { name: '下載每月摘要 Excel' })).toBeVisible();
     expect(monthlyAccountingClient.query).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(pills.getByRole('button', { name: '上個月' }));
+    await waitFor(() => expect(monthlyAccountingClient.query).toHaveBeenLastCalledWith(
+      { start_month: '2026-11', end_month: '2026-11', category: 'all' }, expect.any(AbortSignal),
+    ));
+    fireEvent.change(screen.getByLabelText('案件類別'), { target: { value: 'non_citizen' } });
+    fireEvent.click(pills.getByRole('button', { name: '近三個月' }));
+    await waitFor(() => expect(monthlyAccountingClient.query).toHaveBeenLastCalledWith(
+      { start_month: '2026-12', end_month: '2027-02', category: 'non_citizen' }, expect.any(AbortSignal),
+    ));
+    fireEvent.click(screen.getByRole('tab', { name: '帳戶備款明細' }));
+    const table = within(await screen.findByRole('table', { name: '各月帳戶備款一覽表' }));
+    expect(table.getAllByRole('rowheader').map(row => row.textContent)).toEqual(['2026-12', '2027-01', '2027-02', '區間合計']);
+    expect(monthlyAccountingClient.query).toHaveBeenCalledTimes(3);
+    fireEvent.click(pills.getByRole('button', { name: '本月' }));
+    await waitFor(() => expect(monthlyAccountingClient.query).toHaveBeenLastCalledWith(
+      { start_month: '2026-12', end_month: '2026-12', category: 'non_citizen' }, expect.any(AbortSignal),
+    ));
   });
-  it('shows three selected-month cards and only positive payables in forecast detail', async () => {
+  it('opens single-month payout details and totals the selected bank locally', async () => {
+    const data = report(), item = data.rows[0].items[0];
+    const sinopac = { ...item, case_no: 'CLIENT', direction: 'payable' as const, remaining_ntd: 3000,
+      label: '自備段', payout_account: 'sinopac' as const };
+    const taishin = { ...sinopac, case_no: 'SUBSIDY', remaining_ntd: 12000,
+      label: '補助段', payout_account: 'taishin' as const };
+    const range = { start_month: '2026-10', end_month: '2026-10', category: 'all' as const };
+    vi.mocked(monthlyAccountingClient.query).mockResolvedValue({ ...data, ...range, rows: [
+      { ...data.rows[1], items: [sinopac, taishin], remaining_out_ntd: 15000, sinopac_out_ntd: 3000, taishin_out_ntd: 12000 },
+    ] });
+    render(<FinanceMonthlyAccounting initialRange={range} onCase={vi.fn()} />);
+    const table = within(await screen.findByRole('table', { name: '2026-10 待付明細' }));
+    expect(table.getByRole('row', { name: /CLIENT/ })).toBeVisible();
+    expect(table.getByRole('row', { name: /SUBSIDY/ })).toBeVisible();
+    expect(screen.getByText('小計 2 筆 · NT$ 15,000')).toBeVisible();
+    expect(screen.queryByRole('table', { name: '各月帳戶備款一覽表' })).not.toBeInTheDocument();
+    expect(screen.queryByText(/尚未確定撥款日/)).not.toBeInTheDocument();
+    const filters = within(screen.getByRole('group', { name: '撥款帳戶' }));
+    fireEvent.click(filters.getByRole('button', { name: '台新' }));
+    expect(table.queryByRole('row', { name: /CLIENT/ })).not.toBeInTheDocument();
+    expect(screen.getByText('小計 1 筆 · NT$ 12,000')).toBeVisible();
+    fireEvent.click(filters.getByRole('button', { name: '永豐' }));
+    expect(table.queryByRole('row', { name: /SUBSIDY/ })).not.toBeInTheDocument();
+    expect(screen.getByText('小計 1 筆 · NT$ 3,000')).toBeVisible();
+    expect(monthlyAccountingClient.query).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: '匯出應付帳款 Excel（會計十欄版）' }));
+    expect(screen.getByLabelText('選擇出款月份')).toHaveValue('2026-10');
+  });
+  it('shows three interval cards and only positive payables in forecast detail', async () => {
     const data = report();
     const [september, october] = data.rows;
     const payable = { ...september.items[0], identity:'staff:subsidy', direction:'payable' as const,
@@ -74,17 +123,16 @@ describe('每月帳務',()=>{
     });
     const open = vi.fn();
     render(<FinanceMonthlyAccounting initialRange={{start_month:'2026-09',end_month:'2026-10',category:'subsidy'}} onCase={open}/>);
-    const table = within(await screen.findByRole('table',{name:'近三個月帳戶備款一覽表'}));
+    const table = within(await screen.findByRole('table',{name:'各月帳戶備款一覽表'}));
     expect(table.getAllByRole('columnheader').map(cell => cell.textContent)).toEqual(['撥款月份','永豐需準備','台新需準備','合計需準備','明細']);
-    expect(screen.queryByText(/另有 NT\$ 1,000 的待付未分配出款銀行/)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button',{name:/^2026-10$/}));
-    const summary = within(screen.getByLabelText('2026-10 備款摘要'));
+    const summary = within(screen.getByLabelText('2026-09 ～ 2026-10 備款摘要'));
     expect(summary.getAllByRole('article')).toHaveLength(3);
-    expect(summary.getByText('2026-10 總計需準備').parentElement).toHaveTextContent('NT$ 13,000');
+    expect(summary.getByText('2026-09 ～ 2026-10 總計需準備').parentElement).toHaveTextContent('NT$ 13,000');
     expect(summary.getByText('永豐帳戶需準備').parentElement).toHaveTextContent('NT$ 0');
     expect(summary.getByText('台新帳戶需準備').parentElement).toHaveTextContent('NT$ 12,000');
     expect(summary.getByText('待撥款 2 筆')).toBeVisible();
     expect(screen.getByText(/另有 NT\$ 1,000 的待付未分配出款銀行/)).toBeVisible();
+    expect(table.getByRole('row', { name: /區間合計/ })).toHaveTextContent('NT$ 13,000');
     expect(monthlyAccountingClient.query).toHaveBeenCalledTimes(1);
 
     fireEvent.click(table.getByRole('button',{name:'查看 2026-10 待付明細'}));
@@ -109,7 +157,7 @@ describe('每月帳務',()=>{
     const data={...report(),cash_unavailable_reason:'mixed_accounting_bank_scope' as const,rows:report().rows.map(row=>({...row,cash_in_ntd:null,cash_out_ntd:null,bank_facts:[]}))};
     vi.mocked(monthlyAccountingClient.query).mockResolvedValue(data);
     render(<FinanceMonthlyAccounting initialRange={{start_month:'2026-09',end_month:'2026-10',category:'subsidy'}} onCase={vi.fn()}/>);
-    openAdvanced();
+    openDue();
     expect(await screen.findByText('每月到期款進度')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('tab',{name:'已核銷收付款'}));
     expect(screen.getByRole('status')).toHaveTextContent('無法正確拆分已核銷收付款');
@@ -118,7 +166,7 @@ describe('每月帳務',()=>{
   });
   it('shows monthly rows, switches cash basis and expands individual bank sources',async()=>{
     render(<FinanceMonthlyAccounting initialRange={{start_month:'2026-09',end_month:'2026-10',category:'subsidy'}} onCase={vi.fn()}/>);
-    openAdvanced();
+    openDue();
     expect(await screen.findByText('每月到期款進度')).toBeInTheDocument();
     expect(screen.getByText(/歷史人工核銷案件 1 案/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('tab',{name:'已核銷收付款'}));
@@ -129,23 +177,24 @@ describe('每月帳務',()=>{
     fireEvent.keyDown(screen.getByRole('tab',{name:'已核銷收付款'}),{key:'ArrowLeft'});
     expect(screen.getByRole('tab',{name:'到期款進度'})).toHaveAttribute('aria-selected','true');
   });
-  it('hides old results for an invalid range and disables download when empty',async()=>{
+  it('keeps the last valid result for an invalid range and disables download when empty',async()=>{
     render(<FinanceMonthlyAccounting initialRange={{start_month:'2026-09',end_month:'2026-10',category:'subsidy'}} onCase={vi.fn()}/>);
-    openAdvanced();
+    openDue();
     await screen.findByText('每月到期款進度');fireEvent.change(screen.getByLabelText('起始月份'),{target:{value:'2026-11'}});fireEvent.click(screen.getByRole('button',{name:'查詢'}));
-    expect(screen.getByRole('alert')).toHaveTextContent('起始月份不可晚於');expect(screen.queryByText('每月到期款進度')).not.toBeInTheDocument();
-    expect(screen.getByRole('table',{name:'近三個月帳戶備款一覽表'})).toBeVisible();
+    expect(screen.getByRole('alert')).toHaveTextContent('起始月份不可晚於');expect(screen.getByText('每月到期款進度')).toBeVisible();
+    expect(monthlyAccountingClient.query).toHaveBeenCalledTimes(1);
     vi.mocked(monthlyAccountingClient.query).mockResolvedValue({...report(),rows:[]});
     fireEvent.change(screen.getByLabelText('結束月份'),{target:{value:'2026-12'}});fireEvent.click(screen.getByRole('button',{name:'查詢'}));
     expect(await screen.findByText('所選月份沒有資料，請調整月份或案件類別。')).toBeInTheDocument();expect(screen.getByRole('button',{name:'下載每月摘要 Excel'})).toBeDisabled();
-    expect(screen.getByRole('group',{name:'選擇備款月份'})).toHaveTextContent('2026-09');
+    expect(monthlyAccountingClient.query).toHaveBeenLastCalledWith(
+      { start_month: '2026-11', end_month: '2026-12', category: 'subsidy' }, expect.any(AbortSignal));
   });
 });
 
 it('retains each monthly mode expansion across mode switches and refreshes',async()=>{
  const open=vi.fn(),range={start_month:'2026-09',end_month:'2026-10',category:'subsidy' as const};
  const view=render(<FinanceMonthlyAccounting initialRange={range} onCase={open}/>);
- openAdvanced();
+ openDue();
  await screen.findByText('每月到期款進度');
  fireEvent.click(screen.getAllByRole('button',{name:'展開明細'})[0]);
  fireEvent.click(within(screen.getByRole('region',{name:'2026-09明細'})).getByRole('button',{name:'處理案件'}));expect(open).toHaveBeenCalledWith('S1');

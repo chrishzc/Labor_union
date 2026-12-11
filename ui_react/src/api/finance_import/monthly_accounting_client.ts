@@ -20,7 +20,22 @@ const receivables = z.strictObject({due_month:z.string().nullable(),category:z.e
 export type ReceivableAccountingList = z.infer<typeof receivables>;
 export type AccountingRange = { start_month: string; end_month: string; category: 'subsidy' | 'non_citizen' | 'all' };
 function options(signal?: AbortSignal) { const token = sessionClient.getToken(); if (!token) throw new ApiHttpError(401, 'UNAUTHENTICATED', '請先登入。'); return { token, signal }; }
+export const OpenAccountingRefreshSchema = z.strictObject({
+  scanned_open_cases: amount.nonnegative(),
+  updated_cases: amount.nonnegative(),
+  skipped_root_settled_cases: amount.nonnegative(),
+  updated_order_due_dates: amount.nonnegative(),
+  updated_staff_obligations: amount.nonnegative(),
+  updated_installments: amount.nonnegative(),
+  updated_refunds: amount.nonnegative(),
+  failed_cases: amount.nonnegative(),
+});
 export const monthlyAccountingClient = {
+  async refreshOpenAccounting(signal?: AbortSignal) {
+    return decodePayload(envelope(OpenAccountingRefreshSchema), await transport.post(
+      '/api/v1/finance/accounting/refresh-open', undefined, { ...options(signal), timeoutMs: 60000 },
+    )).data;
+  },
   async receivables(dueMonth:string|null,category:AccountingRange['category'],undatedOnly=false,signal?:AbortSignal){return decodePayload(envelope(receivables),await transport.get('/api/v1/finance-import/accounting/receivables',{...options(signal),params:{category,undated_only:String(undatedOnly),...(dueMonth?{due_month:dueMonth}:{})}})).data;},
   async query(range: AccountingRange, signal?: AbortSignal) {
     return decodePayload(envelope(report), await transport.get('/api/v1/finance-import/accounting/monthly', { ...options(signal), params: range })).data;

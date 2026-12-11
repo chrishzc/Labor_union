@@ -10,6 +10,7 @@ import { notifyCaseAccountingChanged, subscribeCaseAccountingChanges } from '../
 import { useAdminOperationsViews } from './admin_operations_view_cache';
 import { Drawer } from '../components/Drawer';
 import './FinancePage.css';
+import { ApiHttpError, extractErrorMessage } from '../api/shared/typed_errors';
 import { FinanceWorkbookSnapshot, financeImportMutationClient, type FinanceImportBatchOutcome, type FinanceImportBatchPreview, type FinanceImportJobAccepted, type FinanceWorkbookIngestionReceipt } from '../api/finance_import/finance_import_mutation_client';
 import { FinanceImportQueryError } from '../api/finance_import/finance_import_query_errors';
 
@@ -18,7 +19,7 @@ import { FinanceGovernmentSubsidyList } from '../components/FinanceGovernmentSub
 import { FinanceMonthlyAccounting } from '../components/FinanceMonthlyAccounting';
 import type { HistoricalPayableAuditItem } from '../api/accounts_payable/accounts_payable_query_schemas';
 import { HistoricalPayableEditor } from '../components/HistoricalPayableReview';
-import type { AccountingRange } from '../api/finance_import/monthly_accounting_client';
+import { monthlyAccountingClient, type AccountingRange } from '../api/finance_import/monthly_accounting_client';
 import type { FinanceBankTransaction } from '../api/finance_import/finance_import_query_schemas';
 import { financeImportQueryClient } from '../api/finance_import/finance_import_query_client';
 import { bankReconciliationUnavailableReason, bankReviewRoute, isBlockedTerminalReceipt, isTaishinStaffSubsidy } from '../adapters/finance/finance_import_query_adapter';
@@ -208,6 +209,34 @@ export const FinancePage: React.FC = () => {
   const [applyJob, setApplyJob] = useState<LoadState<FinanceImportJobAccepted>>({ kind: 'idle' });
   const [batchOutcome, setBatchOutcome] = useState<LoadState<FinanceImportBatchOutcome>>({ kind: 'idle' });
   const [reload, setReload] = useState(0);
+  const [openAccountingBusy, setOpenAccountingBusy] = useState(false);
+  const openAccountingInFlight = useRef(false);
+  const [openAccountingNotice, setOpenAccountingNotice] = useState<{ message: string; error: boolean } | null>(null);
+  const refreshOpenAccounting = async () => {
+    if (openAccountingInFlight.current) return;
+    openAccountingInFlight.current = true;
+    setOpenAccountingBusy(true);
+    setOpenAccountingNotice(null);
+    try {
+      const result = await monthlyAccountingClient.refreshOpenAccounting();
+      views.invalidateFinance();
+      setReload(value => value + 1);
+      const summary = `已掃描 ${result.scanned_open_cases} 筆案件，更新 ${result.updated_cases} 筆，略過 ${result.skipped_root_settled_cases} 筆 Root 核銷案件。`;
+      setOpenAccountingNotice({
+        message: result.failed_cases ? `${summary}另有 ${result.failed_cases} 筆未完成，請由管理員核對。` : summary,
+        error: result.failed_cases > 0,
+      });
+    } catch (error) {
+      setOpenAccountingNotice({
+        message: error instanceof ApiHttpError ? extractErrorMessage(error) : '無法確認帳務整理是否完成。現有資料仍保留，請稍後重新查詢。',
+        error: true,
+      });
+    } finally {
+      openAccountingInFlight.current = false;
+      setOpenAccountingBusy(false);
+    }
+  };
+
   const onCaseAccountingChanged = (mode?: 'snapshot') => {
     if (mode === 'snapshot') deferredCaseListRefresh.current = true;
     else setReload(value => value + 1);
@@ -518,12 +547,21 @@ export const FinancePage: React.FC = () => {
         title="帳務中心"
         description="查看案件帳務、銀行對帳、政府補助及每月帳務。"
       >
-        {entry.fromWorkbench && entry.caseNo && (
-          <a className="finance-case-return" href={`#order-workbench-v2?case=${encodeURIComponent(entry.caseNo)}`}>
-            ← 返回案件處理
-          </a>
-        )}
+        <div className="finance-header-actions">
+          {entry.fromWorkbench && entry.caseNo && (
+            <a className="finance-case-return" href={`#order-workbench-v2?case=${encodeURIComponent(entry.caseNo)}`}>
+              ← 返回案件處理
+            </a>
+          )}
+          <button type="button" className="finance-btn-secondary" disabled={openAccountingBusy}
+            onClick={() => void refreshOpenAccounting()}>
+            {openAccountingBusy ? '重新整理中…' : '↻ 重新整理未結清帳務'}
+          </button>
+        </div>
       </ManagementPageHeader>
+      {openAccountingNotice && (
+        <p role={openAccountingNotice.error ? 'alert' : 'status'}>{openAccountingNotice.message}</p>
+      )}
 
       <nav className="finance-tab-bar finance-primary-tabs" aria-label="帳務工作區">
         {([

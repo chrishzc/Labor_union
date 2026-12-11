@@ -1,0 +1,65 @@
+"""Refresh date projections one case at a time without changing settlement facts."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Protocol
+
+_logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class CaseRefreshResult:
+    root_settled: bool = False
+    orders: int = 0
+    staff_obligations: int = 0
+    installments: int = 0
+    refunds: int = 0
+
+
+class CaseRefreshFailed(Exception):
+    """A case did not finish; the repository has already rolled it back."""
+
+
+class OpenAccountingRefreshPort(Protocol):
+    def candidates(self, after: str, limit: int) -> tuple[str, ...]: ...
+    def refresh_case(self, case_no: str, *, actor: str) -> CaseRefreshResult: ...
+
+
+@dataclass(frozen=True)
+class OpenAccountingRefreshResult:
+    scanned_open_cases: int
+    updated_cases: int
+    skipped_root_settled_cases: int
+    updated_order_due_dates: int
+    updated_staff_obligations: int
+    updated_installments: int
+    updated_refunds: int
+    failed_cases: int
+
+
+def refresh_open_accounting(
+    repository: OpenAccountingRefreshPort, *, actor: str, batch_size: int = 100,
+) -> OpenAccountingRefreshResult:
+    if batch_size < 1:
+        raise ValueError("accounting_refresh_invalid_batch_size")
+    scanned = updated = skipped = orders = obligations = installments = refunds = failed = 0
+    after = ""
+    while candidates := repository.candidates(after, batch_size):
+        for case_no in candidates:
+            scanned += 1
+            try:
+                result = repository.refresh_case(case_no, actor=actor)
+            except CaseRefreshFailed:
+                failed += 1
+                _logger.warning("Open accounting date refresh failed: case_no=%s", case_no, exc_info=True)
+                continue
+            skipped += int(result.root_settled)
+            updated += int(any((result.orders, result.staff_obligations, result.installments, result.refunds)))
+            orders += result.orders
+            obligations += result.staff_obligations
+            installments += result.installments
+            refunds += result.refunds
+        after = candidates[-1]
+    return OpenAccountingRefreshResult(scanned, updated, skipped, orders, obligations, installments, refunds, failed)

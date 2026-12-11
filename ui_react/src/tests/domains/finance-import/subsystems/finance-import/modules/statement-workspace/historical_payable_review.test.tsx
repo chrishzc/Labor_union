@@ -455,7 +455,7 @@ it('DS-02 回清冊改選同案同名的乙，沿用同一次未知同步且查�
   try {
     render(<FinancePage />);
 
-    fireEvent.click(screen.getByRole('button', { name: '進階查詢' }));
+    fireEvent.click(screen.getByRole('tab', { name: '已核銷收付款' }));
     fireEvent.click(screen.getByText('查未列入原因'));
     fireEvent.change(screen.getByLabelText('案號、月嫂完整姓名或公會編號'), {
       target: { value: pending.recipient_name },

@@ -7,7 +7,9 @@ import { NotificationTasksPage } from '../pages/NotificationTasksPreviewPage';
 import { financeAccountingClient, type FinanceCaseListPage } from '../api/finance_import/finance_accounting_client';
 import { notificationTasksClient } from '../api/line_notifications/notification_tasks_client';
 import { notifyCaseAccountingChanged, subscribeCaseAccountingChanges } from '../api/shared/case_accounting_changes';
-import { ADMIN_SESSION_UNAUTHORIZED_EVENT } from '../api/shared/transport';
+import { ADMIN_SESSION_UNAUTHORIZED_EVENT, transport } from '../api/shared/transport';
+import { FinancePage } from '../pages/FinancePage';
+import { sessionClient } from '../api/auth/session_client';
 import { UnsavedChangesProvider } from '../components/UnsavedChanges';
 
 const sampleCaseListPage: FinanceCaseListPage = {
@@ -63,6 +65,38 @@ describe('AdminOperationsViewProvider cache & SWR behavior', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('runs the shared finance refresh command once and re-queries the current list after commit', async () => {
+    const read = vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue(sampleCaseListPage);
+    vi.spyOn(sessionClient, 'getToken').mockReturnValue('test-finance-session');
+    const post = vi.spyOn(transport, 'post').mockImplementation(async () => {
+      await new Promise<void>(resolve => { release = resolve; });
+      return { success: true, message: 'OK', data: {
+        scanned_open_cases: 3, updated_cases: 1, skipped_root_settled_cases: 1,
+        updated_order_due_dates: 1, updated_staff_obligations: 1, updated_installments: 0,
+        updated_refunds: 0, failed_cases: 0,
+      } };
+    });
+    let release: () => void = () => undefined;
+    render(<UnsavedChangesProvider><AdminOperationsViewProvider><FinancePage /></AdminOperationsViewProvider></UnsavedChangesProvider>);
+    await screen.findByText('CASE-CACHE-001');
+    const refresh = screen.getByRole('button', { name: /重新整理未結清帳務/ });
+    fireEvent.click(refresh);
+    fireEvent.click(refresh);
+    expect(refresh).toBeDisabled();
+    expect(post).toHaveBeenCalledExactlyOnceWith(
+      '/api/v1/finance/accounting/refresh-open', undefined, expect.objectContaining({ token: 'test-finance-session' }),
+    );
+    expect(read).toHaveBeenCalledTimes(1);
+    await act(async () => release());
+    expect(await screen.findByText(/更新 1 筆，略過 1 筆 Root/)).toHaveAttribute('role', 'status');
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    post.mockRejectedValueOnce(new Error('connection lost'));
+    fireEvent.click(refresh);
+    expect(await screen.findByRole('alert')).toHaveTextContent('現有資料仍保留');
+    expect(screen.getByText('CASE-CACHE-001')).toBeInTheDocument();
+    expect(read).toHaveBeenCalledTimes(2);
   });
 
   it('reuses 30s FinanceCaseList cache across remount, invalidates on case accounting change, and resets on 401', async () => {
