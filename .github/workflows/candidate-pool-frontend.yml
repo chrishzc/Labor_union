@@ -90,7 +90,7 @@ jobs:
               matched = [case for case in cases if name in case.get('name', '')]
               assert matched, f'Required case did not run: {name}'
               assert all(case.find(tag) is None for case in matched for tag in ('failure', 'error', 'skipped')), name
-          print(f'{len(required)} required signed-PDF scenarios passed; {len(cases)} total reported cases')
+          print(f'{len(required)} required contract PDF scenarios passed; {len(cases)} total reported cases')
           PY
       - name: Preserve signed PDF frontend cases
         if: ${{ !cancelled() }}
@@ -162,12 +162,23 @@ jobs:
           python - <<'PY'
           from xml.etree import ElementTree
           cases = ElementTree.parse("signed-pdf-api.xml").findall('.//testcase')
-          required = ["test_signed_archive_result_reads_only_the_case_and_original_receipt","test_signed_archive_result_requires_persisted_admin_and_original_key","test_signed_archive_multipart_does_not_require_unsigned_version_or_signing_session","test_signed_archive_requires_only_the_existing_case_and_selected_pdf_files"]
+          required = [
+              "test_signed_archive_result_reads_only_the_case_and_original_receipt",
+              "test_signed_archive_result_requires_persisted_admin_and_original_key",
+              "test_signed_archive_multipart_does_not_require_unsigned_version_or_signing_session",
+              "test_signed_archive_requires_only_the_existing_case_and_selected_pdf_files",
+          ]
           for name in required:
               matched = [case for case in cases if name in case.get('name', '')]
               assert matched, f'Required case did not run: {name}'
               assert all(case.find(tag) is None for case in matched for tag in ('failure', 'error', 'skipped')), name
-          print(f'{len(required)} required signed-PDF scenarios passed; {len(cases)} total reported cases')
+          retired_paths = ("client-prepare", "staff-prepare", "download")
+          for path in retired_paths:
+              name = f"test_retired_unsigned_pdf_returns_typed_410_without_signing_composition[{path}]"
+              matched = [case for case in cases if case.get("name") == name]
+              assert len(matched) == 1, f'Required case did not run exactly once: {name}'
+              assert all(matched[0].find(tag) is None for tag in ('failure', 'error', 'skipped')), name
+          print(f'{len(required) + len(retired_paths)} required contract PDF scenarios passed; {len(cases)} total reported cases')
           PY
       - name: Verify current specification hygiene and governance
         run: |
