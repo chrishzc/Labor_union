@@ -7,10 +7,10 @@ import './PaymentReminderSchedulePanel.css';
 
 type Stage='deposit'|'first'|'second';
 const names={deposit:'訂金',first:'第一期',second:'第二期'};
-const copyError=(error:unknown,saving=false)=>error instanceof ApiHttpError&&error.status===409
+const copyError=(error:unknown,saving=false,hasSchedule=false)=>error instanceof ApiHttpError&&error.status===409
   ?'排程已由其他人更新。你的修改仍在畫面上，請按「重新讀取」核對最新排程。'
   :error instanceof ApiHttpError&&error.status===403?'目前帳號沒有維護提醒排程的權限。請聯絡系統管理員確認權限。'
-  :saving?'儲存結果尚未確認。請按「儲存提醒排程」重試同一筆修改。':'提醒排程暫時無法取得，請按「重新載入提醒排程」。';
+  :saving?'儲存結果尚未確認。請按「儲存提醒排程」重試同一筆修改。':hasSchedule?'提醒排程暫時無法取得，請按「重新讀取」。':'提醒排程暫時無法取得，請按「重新載入提醒排程」。';
 
 function minutes(value:string){const [hour,minute]=value.split(':').map(Number);return hour*60+minute;}
 function day(value:string){const [year,month,date]=value.split('-').map(Number);return Date.UTC(year,month-1,date);}
@@ -31,12 +31,13 @@ export function PaymentReminderSchedulePanel({client=paymentReminderScheduleClie
   const [draft,setDraft]=useState<PaymentReminderSchedule|null>(null);
   const [error,setError]=useState('');const [notice,setNotice]=useState('');
   const [loading,setLoading]=useState(true);const [busy,setBusy]=useState(false);const [reload,setReload]=useState(0);
-  const operation=useRef<string|null>(null);const sending=useRef(false);
+  const operation=useRef<string|null>(null);const sending=useRef(false);const loaded=useRef(false);
   const [stage,setStage]=useState<Stage>('first');const [dueDate,setDueDate]=useState('2026-11-05');const [sentDate,setSentDate]=useState('2026-11-05');
   const [sentTime,setSentTime]=useState('14:30');const [reply,setReply]=useState('none');
   useEffect(()=>{const controller=new AbortController();setLoading(true);setError('');
-    void client.get(controller.signal).then(value=>{if(!controller.signal.aborted){setCurrent(value);setDraft({...value.schedule});operation.current=null;}})
-      .catch(error=>{if(!controller.signal.aborted)setError(copyError(error));}).finally(()=>{if(!controller.signal.aborted)setLoading(false);});
+    const isReload=loaded.current;
+    void client.get(controller.signal).then(value=>{if(!controller.signal.aborted){loaded.current=true;setCurrent(value);setDraft({...value.schedule});operation.current=null;}})
+      .catch(error=>{if(!controller.signal.aborted)setError(copyError(error,false,isReload));}).finally(()=>{if(!controller.signal.aborted)setLoading(false);});
     return()=>controller.abort();},[client,reload]);
   const valid=draft!==null&&PaymentReminderScheduleSchema.safeParse(draft).success;
   const dirty=current!==null&&draft!==null&&JSON.stringify(current.schedule)!==JSON.stringify(draft);
@@ -55,9 +56,20 @@ export function PaymentReminderSchedulePanel({client=paymentReminderScheduleClie
     '逾期補寄檢查時間': schedule.overdue_time,
   } : {};
   const guard=useUnsavedDraft('繳款提醒排程',scheduleDraft(draft), {baseline:current?scheduleDraft(current.schedule):null,enabled:!!draft,busy,save,discard:()=>{if(current)setDraft({...current.schedule});operation.current=null;}});
-  function change<K extends keyof PaymentReminderSchedule>(field:K,value:PaymentReminderSchedule[K]){setDraft(previous=>previous?{...previous,[field]:value}:null);operation.current=null;setNotice('');}
+  function change<K extends keyof PaymentReminderSchedule>(field:K,value:PaymentReminderSchedule[K]){
+    setDraft(previous=>{
+      if(!previous)return null;
+      const next={...previous,[field]:value};
+      if(field==='deposit_mode'&&value==='immediate'&&current
+        &&!PaymentReminderScheduleSchema.shape.deposit_time.safeParse(next.deposit_time).success){
+        next.deposit_time=current.schedule.deposit_time;
+      }
+      return next;
+    });
+    operation.current=null;setNotice('');
+  }
   if(loading)return <p role="status">正在讀取提醒排程…</p>;
-  if(!draft||!current)return <div><p role="alert">{error}</p><button type="button" className="finance-btn-secondary" onClick={()=>setReload(value=>value+1)}>重新載入提醒排程</button></div>;
+  if(!draft||!current)return <div><p role="alert">{error}</p><button type="button" className="reminder-action" onClick={()=>setReload(value=>value+1)}>重新載入提醒排程</button></div>;
   const sampleTime=stage==='deposit'&&draft.deposit_mode==='immediate'?sentTime:draft[`${stage}_time`];
   const preview=valid&&dueDate&&sentDate&&/^\d{2}:\d{2}$/.test(sampleTime)?paymentReminderPreview(dueDate,sentDate,sampleTime,draft.overdue_time):null;
   const replied=reply==='message'||reply==='button',settled=reply==='settled';
@@ -87,7 +99,7 @@ export function PaymentReminderSchedulePanel({client=paymentReminderScheduleClie
         <div className="reminder-timeline" aria-live="polite">{preview&&Number.isFinite(preview.next)?<><div><span>原繳費提醒</span><strong>{stamp(preview.original)}</strong><small>{stage === 'first' ? '隨開工問候寄送至案件群組' : '寄送至客戶私人聊天室'}</small></div><div><span>補寄最早門檻</span><strong>{stamp(preview.earliest)}</strong><small>到期隔天起，且距原提醒滿 24 小時</small></div><div className={replied||settled?'reminder-timeline-stop':'reminder-timeline-next'}><span>{replied?'已停止自動補寄':settled?'提醒已結束':'預計自動補寄'}</span><strong>{replied?'改由人員手動提醒':settled?'已結清，不再催繳':stamp(preview.next)}</strong><small>{replied?'未核銷款項保留待辦':settled?'依正式核銷結果移除該期待辦':'在設定時段私訊客戶，最多一次'}</small></div></>:<p>請補齊有效日期與時間。</p>}</div>
         <p className="reminder-preview-note"><Info size={16}/>回覆不等於入帳；款項依正式核銷結清。</p>
       </div></aside></div>
-    <footer className="reminder-settings-actions"><p>儲存後套用於新建提醒；已提交的工作保留原快照。</p><div><button type="button" className="finance-btn-secondary" disabled={busy} onClick={()=>requestLeave(()=>setReload(value=>value+1))}>重新讀取</button><button type="button" className="finance-btn-secondary" disabled={busy||!dirty} onClick={()=>{setDraft({...current.schedule});operation.current=null;setError('');}}>還原已儲存設定</button><button type="button" className="finance-btn-primary" disabled={busy||!valid||!dirty} onClick={()=>void save()}>{busy?'儲存中…':'儲存提醒排程'}</button></div></footer>
+    <footer className="reminder-settings-actions"><p>儲存後套用於新建提醒；已提交的工作保留原快照。</p><div><button type="button" className="reminder-action" disabled={busy} onClick={()=>requestLeave(()=>setReload(value=>value+1))}>重新讀取</button><button type="button" className="reminder-action" disabled={busy||!dirty} onClick={()=>{setDraft({...current.schedule});operation.current=null;setError('');}}>還原已儲存設定</button><button type="button" className="reminder-action reminder-action-primary" disabled={busy||!valid||!dirty} onClick={()=>void save()}>{busy?'儲存中…':'儲存提醒排程'}</button></div></footer>
     {!valid&&<p role="alert">請填寫完整且有效的提醒時間。</p>}
   </section>;
 }

@@ -10,6 +10,8 @@ import './AccountManagementPage.css';
 import { Drawer } from '../components/Drawer';
 import { accountDirectoryClient } from '../api/access/account_directory_client';
 import { accountCenterClient } from '../api/access/account_center_client';
+import { ApiHttpError, isDefinitiveApiMutationRejection } from '../api/shared/typed_errors';
+import { ZodError } from 'zod';
 import type { AccountMutationReceipt } from '../api/access/account_center_schemas';
 import {
   adaptAccountDirectory,
@@ -42,6 +44,33 @@ function errorMessage(error: unknown, fallback: string): string {
   if (code.includes('STALE') || code.includes('CONFLICT')) return '資料已更新，請重新整理後再操作。';
   if (code.includes('UNAVAILABLE') || code.includes('NETWORK') || code.includes('TIMEOUT')) return '服務暫時無法使用，請稍後再試。';
   return fallback;
+}
+
+function commandFailure(error: unknown, creating: boolean): { message: string; unknown: boolean; replayBlocked?: boolean } {
+  if (error instanceof ZodError || error instanceof ApiHttpError && error.status === 422) {
+    return { message: '請確認帳號操作的必填欄位與格式。原輸入已保留。', unknown: false };
+  }
+  if (error instanceof ApiHttpError) {
+    if (error.status === 401) return { message: '請先完成管理員登入後再操作。', unknown: false };
+    if (error.status === 403) return { message: '僅限最高權限管理員使用。請核對登入權限。', unknown: false };
+    if (error.status === 409) {
+      switch (error.code) {
+        case 'admin_version_conflict': return { message: '帳號版本已變更，請重新整理清冊後再操作。', unknown: false };
+        case 'admin_account_conflict':
+          if (creating) return { message: '帳號可能已存在，請重新整理清冊確認帳號名稱或改用其他名稱。', unknown: false };
+          break;
+        case 'admin_idempotency_mismatch':
+          return { message: '此操作識別已用於其他命令。請先核對帳號清冊，不要重新送出這筆命令。', unknown: true, replayBlocked: true };
+      }
+    }
+    if (isDefinitiveApiMutationRejection(error)) {
+      return { message: '無法套用這項帳號操作。請先核對清冊、目標與輸入。', unknown: false };
+    }
+  }
+  if (error instanceof Error && error.message === 'ACCOUNT_CENTER_UNAUTHENTICATED') {
+    return { message: '請先完成管理員登入後再操作。', unknown: false };
+  }
+  return { message: '無法確認帳號操作結果。請先重新查詢帳號清冊，不要直接送出新的操作。', unknown: true };
 }
 
 function isAbortError(error: unknown): boolean {
@@ -78,10 +107,21 @@ export const AccountManagementPage: React.FC = () => {
   const usersGeneration = useRef(0);
   const usersController = useRef<AbortController | null>(null);
   const commandKeys = useRef(new Map<string, string>());
-  const openCommand = (target: NonNullable<typeof commandTarget>) => {
-    setCommandReason('');
-    setCommandPassword('');
+  const createPasswordRevision = useRef(0);
+  const resetPasswordRevision = useRef(0);
+  const pendingCreates = useRef(new Map<string, { identity: string; canReplay: boolean; replayBlocked: boolean }>());
+  const commandInFlight = useRef(false);
+  const clearDraft = useCallback(() => {
+    setCreateUsername('');
+    setCreateDisplayName('');
     setCreatePassword('');
+    setCommandPassword('');
+    setCommandReason('');
+    createPasswordRevision.current += 1;
+    resetPasswordRevision.current += 1;
+  }, []);
+  const openCommand = (target: NonNullable<typeof commandTarget>) => {
+    clearDraft();
     setCommandState(initialCommandState);
     setActiveTab('users');
     setCommandTarget(target);
@@ -103,49 +143,83 @@ export const AccountManagementPage: React.FC = () => {
     setUsersState({ status: 'loading', data: null, error: null });
     try {
       const items = await accountDirectoryClient.query({ signal: controller.signal });
-      if (generation !== usersGeneration.current) return;
+      if (generation !== usersGeneration.current) return null;
       const rows = adaptAccountDirectory(items);
       setUsersState({ status: rows.length > 0 ? 'ready' : 'empty', data: rows, error: null });
+      return rows;
     } catch (error) {
-      if (generation !== usersGeneration.current || isAbortError(error)) return;
+      if (generation !== usersGeneration.current || isAbortError(error)) return null;
       setUsersState({ status: 'error', data: null, error: errorMessage(error, '帳號列表暫時無法取得，請稍後重試。') });
+      return null;
     }
   }, []);
 
   const runAccountCommand = useCallback(async (
     identity: string,
     operation: (idempotencyKey: string) => Promise<AccountMutationReceipt>,
+    createUsernameForCommand?: string,
   ) => {
+    if (commandInFlight.current) return;
+    commandInFlight.current = true;
     setCommandState({ status: 'loading', data: null, error: null });
     try {
       const receipt = await operation(commandKey(identity));
       commandKeys.current.delete(identity);
-      setCommandPassword('');
-      setCreatePassword('');
+      if (createUsernameForCommand) pendingCreates.current.delete(createUsernameForCommand);
+      clearDraft();
       await loadUsers();
       setCommandState({ status: 'ready', data: receipt, error: null });
       setCommandTarget(null);
     } catch (error) {
-      setCommandState({ status: 'error', data: null, error: errorMessage(error, '無法確認帳號操作結果。請核對帳號與操作項目，再重試原操作。') });
+      const failure = commandFailure(error, createUsernameForCommand !== undefined);
+      if (createUsernameForCommand) {
+        if (failure.unknown) pendingCreates.current.set(createUsernameForCommand, { identity, canReplay: false, replayBlocked: failure.replayBlocked ?? false });
+        else pendingCreates.current.delete(createUsernameForCommand);
+      }
+      setCommandState({ status: 'error', data: null, error: failure.message });
+    } finally {
+      commandInFlight.current = false;
     }
-  }, [loadUsers]);
+  }, [clearDraft, loadUsers]);
 
   const createAccount = useCallback(() => {
     const reason = commandReason.trim();
-    const identity = `create:${createUsername}:${createDisplayName}:${reason}`;
+    const username = createUsername.trim().toLowerCase();
+    const displayName = createDisplayName.trim();
+    // The revision tracks password edits without copying the password into operation keys.
+    const identity = JSON.stringify(['create', username, displayName, reason, createPasswordRevision.current]);
+    const pending = pendingCreates.current.get(username);
+    if (pending && (!pending.canReplay || pending.identity !== identity)) {
+      setCommandState({ status: 'error', data: null, error: '原建立結果仍未確認。請先重新查詢帳號清冊，不要送出不同內容。' });
+      return;
+    }
     return runAccountCommand(identity, (idempotencyKey) => accountCenterClient.create({
-      username: createUsername.trim(),
-      display_name: createDisplayName.trim(),
+      username,
+      display_name: displayName,
       password: createPassword,
       linked_line_user_id: null,
       reason,
       idempotency_key: idempotencyKey,
-    }));
+    }), username);
   }, [commandReason, createDisplayName, createPassword, createUsername, runAccountCommand]);
+
+  const checkPendingCreate = async (username: string) => {
+    const previous = pendingCreates.current.get(username);
+    if (!previous) return;
+    const rows = await loadUsers();
+    if (pendingCreates.current.get(username) !== previous) return;
+    const found = rows?.some(row => row.username.toLowerCase() === username);
+    pendingCreates.current.set(username, { ...previous, canReplay: Boolean(rows && !found && !previous.replayBlocked) });
+    setCommandState({ status: 'error', data: null, error: !rows
+      ? '無法查詢帳號清冊，尚不能核對原操作。'
+      : found ? '清冊已有同名帳號。請核對該帳號，不要再建立同名帳號。'
+        : previous.replayBlocked ? '清冊尚無同名帳號，但此操作識別已用於其他命令。請聯絡維護人員核對，不要重送。'
+          : '清冊尚無同名帳號，原操作尚未確認。僅可重送內容不變的原操作。' });
+  };
 
   const mutateAccount = useCallback((user: AccountDirectoryRow, action: 'enabled' | 'password' | 'mfa' | 'sessions', note = commandReason) => {
     const reason = note.trim();
-    const identity = `${action}:${user.id}:${user.accessControlVersion}:${reason}:${action === 'password' ? commandPassword : ''}`;
+    const identity = `${action}:${user.id}:${user.accessControlVersion}:${reason}:${action === 'password' ? resetPasswordRevision.current : ''}`;
     return runAccountCommand(identity, (idempotencyKey) => {
       const common = { reason, expected_version: user.accessControlVersion, idempotency_key: idempotencyKey };
       if (action === 'enabled') return accountCenterClient.setEnabled(user.id, { ...common, enabled: !user.enabled });
@@ -166,7 +240,11 @@ export const AccountManagementPage: React.FC = () => {
   }, [loadUsers]);
 
   const userRows = usersState.data ?? [];
-  useUnsavedDraft('帳號權限', { '帳號': createUsername, '顯示名稱': createDisplayName, '原因': commandReason, '新密碼已輸入（不顯示內容）': !!createPassword || !!commandPassword }, { enabled: !!commandTarget, busy: commandState.status === 'loading', resetKey: commandTarget });
+  const pendingCreateUsername = createUsername.trim().toLowerCase();
+  useUnsavedDraft('帳號權限', { '帳號': createUsername, '顯示名稱': createDisplayName, '原因': commandReason, '新密碼已輸入（不顯示內容）': !!createPassword || !!commandPassword }, {
+    baseline: { '帳號': '', '顯示名稱': '', '原因': '', '新密碼已輸入（不顯示內容）': false },
+    enabled: !!commandTarget, busy: commandState.status === 'loading', discard: clearDraft,
+  });
 
 
   return (
@@ -176,7 +254,6 @@ export const AccountManagementPage: React.FC = () => {
           type="button"
           className="account-primary-btn"
           data-control-id="account.user.create"
-          aria-describedby="account-command-disabled-reason"
           onClick={() => openCommand('create')}
           disabled={commandState.status === 'loading' || !['ready', 'empty'].includes(usersState.status)}
         >
@@ -210,7 +287,7 @@ export const AccountManagementPage: React.FC = () => {
       {activeTab === 'users' && (
         <section aria-label="帳號列表" data-surface-id="account.users.list">
           <div className="account-query-panel">
-            <span>💡 帳號列表顯示工作人員帳號、啟用狀態與管理權限；安全操作皆須填寫原因。</span>
+            <span>💡 帳號列表顯示工作人員帳號、啟用狀態與管理權限；安全操作的備註可留白。</span>
             <button
               type="button"
               className="account-secondary-btn"
@@ -222,7 +299,7 @@ export const AccountManagementPage: React.FC = () => {
             </button>
           </div>
 
-          <Drawer isOpen={commandTarget !== null} onClose={() => { setCommandTarget(null); setCommandPassword(''); setCreatePassword(''); }} closeDisabled={commandState.status === 'loading'} closeLabel="關閉帳號操作" title={commandTarget === 'create' ? '建立工作人員帳號' : '帳號安全操作'}>
+          <Drawer isOpen={commandTarget !== null} onClose={() => { setCommandTarget(null); clearDraft(); }} closeDisabled={commandState.status === 'loading'} closeLabel="關閉帳號操作" title={commandTarget === 'create' ? '建立工作人員帳號' : '帳號安全操作'}>
             <div className="account-form-panel-header">
               <h3 className="account-form-panel-title">{commandTarget === 'create' ? '新帳號資料' : commandTarget ? `${commandTarget.user.displayName}（${commandTarget.user.username}）` : ''}</h3>
               {commandTarget && commandTarget !== 'create' && <p>本次操作：{({ password: '重設密碼', mfa: '重設驗證器', sessions: '強制登出', enabled: commandTarget.user.enabled ? '停權' : '啟用' })[commandTarget.action]}</p>}
@@ -255,7 +332,7 @@ export const AccountManagementPage: React.FC = () => {
                   id="account-create-password" ref={createPasswordRef} aria-required="true"
                   type="password"
                   value={createPassword}
-                  onChange={(event) => setCreatePassword(event.target.value)}
+                  onChange={(event) => { createPasswordRevision.current += 1; setCreatePassword(event.target.value); }}
                   maxLength={256}
                   autoComplete="new-password"
                   placeholder="建立帳號密碼 (至少 10 個字元)"
@@ -268,7 +345,7 @@ export const AccountManagementPage: React.FC = () => {
                   id="account-command-password" ref={commandPasswordRef} aria-required="true"
                   type="password"
                   value={commandPassword}
-                  onChange={(event) => setCommandPassword(event.target.value)}
+                  onChange={(event) => { resetPasswordRevision.current += 1; setCommandPassword(event.target.value); }}
                   maxLength={256}
                   autoComplete="new-password"
                   placeholder="重設密碼使用 (至少 10 個字元)"
@@ -290,7 +367,11 @@ export const AccountManagementPage: React.FC = () => {
             </p>
             {saveValidation.feedback}
             {commandState.status === 'error' && <div role="alert">{commandState.error}</div>}
-            <button type="button" className="account-primary-btn" disabled={commandState.status === 'loading'} onClick={() => {
+            {commandTarget === 'create' && pendingCreates.current.has(pendingCreateUsername) && (
+              <button type="button" className="account-secondary-btn" disabled={usersState.status === 'loading' || commandState.status === 'loading'}
+                onClick={() => void checkPendingCreate(pendingCreateUsername)}>核對帳號清冊</button>
+            )}
+            <button type="button" className="account-primary-btn" aria-describedby="account-command-disabled-reason" disabled={commandState.status === 'loading'} onClick={() => {
               if (!saveValidation.validate([
                 ...(commandTarget === 'create' ? [
                   { value: createUsername, label: '新帳號', ref: usernameRef },
@@ -345,7 +426,6 @@ export const AccountManagementPage: React.FC = () => {
                     <button
                       type="button"
                       data-control-id="account.user.password-reset"
-                      aria-describedby="account-command-disabled-reason"
                       onClick={() => openCommand({ user, action: 'password' })}
                       disabled={commandState.status === 'loading'}
                     >
@@ -354,7 +434,6 @@ export const AccountManagementPage: React.FC = () => {
                     <button
                       type="button"
                       data-control-id="account.mfa.reset"
-                      aria-describedby="account-command-disabled-reason"
                       onClick={() => void mutateAccount(user, 'mfa', '')}
                       disabled={commandState.status === 'loading'}
                     >
@@ -363,7 +442,6 @@ export const AccountManagementPage: React.FC = () => {
                     <button
                       type="button"
                       data-control-id="account.user.session-revoke"
-                      aria-describedby="account-command-disabled-reason"
                       onClick={() => void mutateAccount(user, 'sessions', '')}
                       disabled={commandState.status === 'loading'}
                     >
@@ -372,7 +450,6 @@ export const AccountManagementPage: React.FC = () => {
                     <button
                       type="button"
                       data-control-id={user.enabled ? 'account.user.disable' : 'account.user.enable'}
-                      aria-describedby="account-command-disabled-reason"
                       onClick={() => void mutateAccount(user, 'enabled', '')}
                       disabled={commandState.status === 'loading'}
                     >
