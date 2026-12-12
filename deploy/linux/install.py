@@ -1,0 +1,507 @@
+"""Prepare a native Ubuntu install without changing an existing Windows deployment."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import secrets
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, build_opener
+
+HERE = Path(__file__).resolve().parent
+CORE_UNITS = (
+    "mysql.service", "redis-server@main.service", "redis-server@registration.service",
+    "union-app.service", "union-worker.service", "union-reg-verifier.service", "union-reg-intake.service",
+)
+FIXED_PORTS = (3306, 6379, 6380, 8000, 8080, 8081)
+HOSTNAME = re.compile(
+    r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+)
+VERSION = re.compile(r"v?((?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8}))")
+VALUE = re.compile(r"[A-Za-z0-9_.:/?=%@,+~-]*")
+EXTERNAL_VALUES = {
+    "ALLOWED_ORIGINS", "LINE_PUBLIC_BASE_URL", "LINE_CHANNEL_SECRET", "LINE_CHANNEL_ACCESS_TOKEN",
+    "LINE_LIFF_ID", "LINE_LOGIN_CHANNEL_ID", "CLIENT_DEPOSIT_BANK_CODE", "GOOGLE_MAPS_ROUTES_API_KEY",
+}
+PINNED_PACKAGES = ("mysql-server", "redis-server", "cloudflared")
+HTTP = build_opener(ProxyHandler({}))
+DB_SQL = """
+SELECT SCHEMA_NAME FROM information_schema.SCHEMATA
+WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys');
+SELECT COUNT(*) FROM mysql.user WHERE User='union_app' AND Host='127.0.0.1';
+"""
+
+
+class InstallBlocked(RuntimeError):
+    """Operator-facing phase error; never include a secret or subprocess output."""
+
+
+def local_path(root: Path, name: str) -> Path:
+    """Reject shifted directories, even when a stale prefix contains a symlink."""
+    current = root
+    for piece in Path(name).parts:
+        current /= piece
+        if current.is_symlink():
+            raise InstallBlocked("filesystem：部署路徑含符號連結，未套用。")
+    return current
+
+
+def bound_mkdir(root: Path, name: str, mode: int) -> Path:
+    path = local_path(root, name)
+    try:
+        path.mkdir(mode=mode, parents=True)
+    except FileExistsError:
+        pass
+    else:
+        path.chmod(mode)
+    info = path.stat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise InstallBlocked("filesystem：部署目錄須由執行者管理，不可由其他帳號寫入。")
+    if mode == 0o755 and info.st_mode & 0o055 != 0o055:
+        raise InstallBlocked("filesystem：部署目錄必須允許非特權服務帳號讀取與穿越。")
+    return path
+
+
+def create_file(root: Path, name: str, contents: bytes, mode: int, *, preserve=False) -> Path:
+    path = local_path(root, name)
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    except FileExistsError:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != mode
+                or (not preserve and path.read_bytes() != contents)):
+            raise InstallBlocked(f"filesystem：已有不同的 {path.name}，不會覆寫。") from None
+    else:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(contents)
+    return path
+
+
+def parse_config(path: Path | None) -> dict[str, str]:
+    if path is None:
+        return {}
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+        raise InstallBlocked("configuration：--config 必須是非 symlink 的私有檔案（0600）。")
+    values = {}
+    for original in path.read_text(encoding="utf-8").splitlines():
+        if not original or original.startswith("#"):
+            continue
+        key, sep, value = original.partition("=")
+        if not sep or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key) or key in values or not VALUE.fullmatch(value):
+            raise InstallBlocked("configuration：只接受單行 KEY=VALUE、無 shell 展開或重複鍵。")
+        values[key] = value
+    return values
+
+
+def origin(value: str) -> str:
+    parts = urlsplit(value)
+    if (parts.scheme != "https" or not parts.hostname or not HOSTNAME.fullmatch(parts.hostname)
+            or parts.netloc != parts.hostname or parts.path not in {"", "/"} or parts.query or parts.fragment):
+        raise InstallBlocked("configuration：公開端只能填 HTTPS hostname，不含路徑、查詢或帳密。")
+    return value.rstrip("/")
+
+
+def external_config(values: dict[str, str]) -> dict[str, str]:
+    if values.keys() - EXTERNAL_VALUES:
+        raise InstallBlocked("configuration：匯入檔不得覆寫資料庫、本機綁定、認證或服務設定。")
+    values = values.copy()
+    if values.get("LINE_PUBLIC_BASE_URL"):
+        values["LINE_PUBLIC_BASE_URL"] = origin(values["LINE_PUBLIC_BASE_URL"])
+    if values.get("ALLOWED_ORIGINS"):
+        values["ALLOWED_ORIGINS"] = ",".join(dict.fromkeys(
+            origin(item) for item in values["ALLOWED_ORIGINS"].split(",")
+        ))
+    if values.get("CLIENT_DEPOSIT_BANK_CODE") and not re.fullmatch(r"[0-9]{3}", values["CLIENT_DEPOSIT_BANK_CODE"]):
+        raise InstallBlocked("configuration：銀行代碼須為三位數。")
+    return values
+
+
+def secret(root: Path, name: str) -> str:
+    path = create_file(root, "etc/union/secrets/" + name, secrets.token_urlsafe(32).encode(), 0o600, preserve=True)
+    result = path.read_text(encoding="ascii")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", result):
+        raise InstallBlocked("configuration：既有秘密格式有誤，保留原檔並停止。")
+    return result
+
+
+def write_env(root: Path, name: str, values: dict[str, str], mode: int) -> None:
+    if any(not VALUE.fullmatch(value) for value in values.values()):
+        raise InstallBlocked("configuration：環境設定含不支援的字元。")
+    contents = "".join(f"{name}={value}\n" for name, value in values.items())
+    create_file(root, "etc/union/" + name, contents.encode(), mode)
+
+
+def prepare(root: Path, external: dict[str, str]) -> None:
+    for name, mode in (
+        ("etc/union", 0o750), ("etc/union/secrets", 0o700), ("opt/union", 0o755),
+        ("opt/union/releases", 0o755), ("opt/union/bin", 0o755), ("var/lib/union", 0o755),
+        ("var/lib/union/storage", 0o750), ("var/lib/union/runtime", 0o750),
+        ("var/lib/union/backups", 0o700), ("var/lib/redis-main", 0o750), ("var/lib/redis-registration", 0o750),
+    ):
+        bound_mkdir(root, name, mode)
+    names = ("db-password", "reg-intake-redis-pass", "reg-admin-redis-pass",
+             "internal-shared-key", "totp-key", "account-receipt-hmac-key")
+    private = {name: secret(root, name) for name in names}
+    values = {
+        "APP_ENV": "production", "ACCESS_CONTROL_PROFILE": "production", "ENABLE_ADMIN_AUTH": "true",
+        "LIFF_REQUIRE_ID_TOKEN": "true",
+        "DB_HOST": "127.0.0.1", "DB_PORT": "3306", "DB_USER": "union_app",
+        "DB_DATABASE": "union_db", "DB_PASSWORD": private["db-password"],
+        "DB_POOL_MAX_IDLE": "10", "DB_POOL_MAX_AGE_SECONDS": "300", "DB_POOL_PING_IDLE_SECONDS": "15",
+        "REDIS_PORT": "6379", "REDIS_URL": "redis://127.0.0.1:6379/0",
+        "REGISTRATION_REDIS_HOST": "127.0.0.1", "REGISTRATION_REDIS_PORT": "6380",
+        "REGISTRATION_INTAKE_PORT": "8080",
+        "INTERNAL_API_BASE_URL": "http://127.0.0.1:8000", "INTERNAL_SERVICE_AUTH_MODE": "local_shared_key",
+        "INTERNAL_SERVICE_SHARED_KEY": private["internal-shared-key"],
+        "ACCESS_CONTROL_TOTP_KEYRING": "v1:" + private["totp-key"] + "=",
+        "ACCESS_CONTROL_TOTP_ACTIVE_KEY_VERSION": "v1",
+        "ACCESS_CONTROL_ACCOUNT_RECEIPT_HMAC_KEY": private["account-receipt-hmac-key"] + "=",
+        "CONTROLLED_FILE_STORAGE_ROOT": "/var/lib/union/storage",
+        "ADMIN_ENTRY_TARGET_STATE_PATH": "/var/lib/union/runtime/admin-entry-targets.json",
+        "REACT_ADMIN_CURRENT_ARTIFACT_DIR": "/opt/union/current/ui_react/dist",
+        "REACT_ADMIN_PREVIOUS_ARTIFACT_DIR": "/opt/union/previous/ui_react/dist",
+        "REACT_ADMIN_ACTIVE_SELECTOR": "current",
+        "KNOWLEDGE_RETRIEVAL_RUNTIME_ENABLED": "false", "UNION_ENABLE_LINE_WORKER": "false",
+        "CLIENT_DEPOSIT_BANK_CODE": "807",
+        **external,
+    }
+    write_env(root, "union.env", values, 0o600)
+    write_env(root, "worker.env", {
+        "APP_ENV": "production", "INTERNAL_API_BASE_URL": "http://127.0.0.1:8000",
+        "UI_HEALTH_URL": "http://127.0.0.1:8000/admin/",
+        "INTERNAL_SERVICE_AUTH_MODE": "local_shared_key", "UNION_ENABLE_LINE_WORKER": "false",
+        "KNOWLEDGE_RETRIEVAL_RUNTIME_ENABLED": "false",
+    }, 0o600)
+    write_env(root, "registration.env", {
+        "APP_ENV": "production", "LINE_LOGIN_CHANNEL_ID": external.get("LINE_LOGIN_CHANNEL_ID", ""),
+        "REGISTRATION_REDIS_HOST": "127.0.0.1", "REGISTRATION_REDIS_PORT": "6380",
+    }, 0o640)
+    for name, destination in (
+        ("99-union-mysql.cnf", "etc/mysql/mysql.conf.d/99-union-mysql.cnf"),
+        ("redis-main.conf", "etc/redis/redis-main.conf"),
+        ("journald-union.conf", "etc/systemd/journald.conf.d/80-union.conf"),
+        ("registration-hosts", "etc/union/registration-hosts"),
+    ):
+        create_file(root, destination, (HERE / "configs" / name).read_bytes(), 0o644)
+    acl = hashlib.sha256
+    acl_source = HERE / "configs/redis-registration-users.acl.tmpl"
+    acl_text = acl_source.read_text().replace("@INTAKE@", acl(private["reg-intake-redis-pass"].encode()).hexdigest()
+        ).replace("@ADMIN@", acl(private["reg-admin-redis-pass"].encode()).hexdigest())
+    create_file(root, "etc/redis/union-registration-users.acl", acl_text.encode(), 0o640)
+    config = (HERE / "configs/redis-registration.conf").read_bytes()
+    create_file(root, "etc/redis/redis-registration.conf", config + b"aclfile /etc/redis/union-registration-users.acl\n", 0o644)
+    for source in sorted((HERE / "systemd").iterdir()):
+        create_file(root, "etc/systemd/system/" + source.name, source.read_bytes(), 0o644)
+    for name in ("unionctl", "union-runtime"):
+        create_file(root, "opt/union/bin/" + name, (HERE / "bin" / name).read_bytes(), 0o755)
+    if external.get("LINE_PUBLIC_BASE_URL"):
+        host = urlsplit(external["LINE_PUBLIC_BASE_URL"]).hostname
+        template = (HERE / "configs/cloudflared.yml.tmpl").read_text()
+        create_file(root, "etc/union/cloudflared.yml.review", template.replace("@LINE_HOST@", host).encode(), 0o640)
+
+
+def run(phase: str, args, *, cwd=None, env=None, capture=False, input_text=None) -> str:
+    child_env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "HOME") if key in os.environ}
+    if env is not None:
+        child_env.update(env)
+    try:
+        proc = subprocess.run(args, input=input_text, text=True, stdout=subprocess.PIPE if capture else None,
+                             stderr=subprocess.PIPE, cwd=cwd, env=child_env, timeout=300, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        raise InstallBlocked(phase + "：無法執行或逾時。") from None
+    if proc.returncode:
+        raise InstallBlocked(f"{phase}：失敗（exit {proc.returncode}），請先檢查本機權限、日誌及設定。")
+    return proc.stdout if capture else ""
+
+
+def host_preflight() -> None:
+    system = Path("/etc/os-release").read_text()
+    if os.geteuid() != 0 or not re.search(r'^ID="?ubuntu"?$', system, re.M) or "LTS" not in system:
+        raise InstallBlocked("host preflight：只支援 Ubuntu LTS 上由 root 明確執行。")
+    if shutil.disk_usage("/").free < 2 * 1024**3:
+        raise InstallBlocked("host preflight：根檔案系統可用空間須至少有 2 GiB。")
+    ram = re.search(r"^MemTotal:\s+(\d+) kB", Path("/proc/meminfo").read_text(), re.M)
+    if not ram or int(ram[1]) < 2 * 1024 * 1024:
+        raise InstallBlocked("host preflight：實體記憶體須至少有 2 GiB（僅前置檢查，非效能保證）。")
+    for tool in ("systemctl", "mysql", "mysqld", "redis-server", "getent", "useradd", "ss", "openssl"):
+        if not shutil.which(tool):
+            raise InstallBlocked(f"host preflight：缺少 {tool}；先從已信任套件庫安裝必要套件。")
+    version = run("mysql version", ["mysqld", "--version"], capture=True)
+    if not re.search(r"\b8\.0\.\d+\b", version) or "mariadb" in version.lower():
+        raise InstallBlocked("host preflight：需要 MySQL 8.0；不支援 MariaDB 或未核可版本。")
+    listeners = run("loopback ports", ["ss", "-ltnH"], capture=True)
+    for row in listeners.splitlines():
+        fields = row.split()
+        if len(fields) < 5:
+            raise InstallBlocked("host preflight：無法解析監聽狀態，拒絕接管。")
+        address = fields[3]
+        port = address.rsplit(":", 1)[-1]
+        if port.isdecimal() and int(port) in FIXED_PORTS and address != "127.0.0.1:3306":
+            raise InstallBlocked(f"host preflight：埠 {port} 已佔用；不接管既有服務。")
+    schemas = run("mysql existing database inventory",
+                  ["mysql", "--protocol=socket", "--batch", "--skip-column-names", "--user=root"],
+                  capture=True, input_text=DB_SQL).splitlines()
+    if schemas != ["0"]:
+        raise InstallBlocked("host preflight：MySQL 已有其他業務 schema 或 union_app；不接管、不重新初始化。")
+
+
+def release_directory_name(version: object) -> str:
+    match = VERSION.fullmatch(version) if isinstance(version, str) else None
+    if match is None:
+        raise InstallBlocked("release：無法核對 VERSION。")
+    return "v" + match[1]
+
+
+def get_version(release: Path) -> str:
+    return release_directory_name((release / "VERSION").read_text().strip())
+
+
+def stage_release(path: Path, pubkey: Path, stage: Path) -> tuple[str, Path]:
+    manifest = path / "manifest.json"
+    with manifest.open("rb") as signed_manifest:
+        encoded = signed_manifest.read(65537)
+    if len(encoded) > 65536:
+        raise InstallBlocked("release：manifest 大小超過上限。")
+    metadata = json.loads(encoded)
+    if not isinstance(metadata, dict):
+        raise InstallBlocked("release：manifest 內容不符。")
+    candidate = release_directory_name(metadata.get("version"))
+    # The unsigned name is used only to select a safe staging path. The
+    # verify helper checks the manifest's exact bytes before opening a package.
+    new_dir = stage / candidate
+    tarballs = list(path.glob("*.tar.gz"))
+    if len(tarballs) != 1 or not (HERE / "bin/union-update").is_file():
+        raise InstallBlocked("release：需要已簽章的 manifest.json、manifest.json.sig 與單一 .tar.gz；缺少驗證工具時停止。")
+    run("signed release verification", [
+        sys.executable, str(HERE / "bin/union-update"), "verify", "--manifest", str(path / "manifest.json"),
+        "--signature", str(path / "manifest.json.sig"), "--artifact", str(tarballs[0]),
+        "--public-key", str(pubkey), "--prepare-dir", str(new_dir),
+    ])
+    if get_version(new_dir) != candidate:
+        raise InstallBlocked("release：套件與 manifest 的版本不相符。")
+    return candidate, new_dir
+
+
+def passwd_account(name: str) -> pwd.struct_passwd:
+    try:
+        record = pwd.getpwnam(name)
+    except KeyError:
+        run("dedicated service user", ["useradd", "--system", "--user-group", "--no-create-home",
+            "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin", name])
+        record = pwd.getpwnam(name)
+    if record.pw_uid == 0 or not record.pw_shell.endswith("/nologin"):
+        raise InstallBlocked("systemd：服務專用帳號具有登入權限，未啟動。")
+    return record
+
+
+def set_runtime_ownership() -> None:
+    app = passwd_account("union-app")
+    passwd_account("union-worker")
+    passwd_account("union-intake")
+    passwd_account("union-verifier")
+    redis = pwd.getpwnam("redis")
+    for path in ("/var/lib/union/storage", "/var/lib/union/runtime"):
+        os.chown(path, app.pw_uid, app.pw_gid)
+    for path in ("/var/lib/redis-main", "/var/lib/redis-registration", "/etc/redis/union-registration-users.acl"):
+        os.chown(path, redis.pw_uid if path.startswith("/var") else 0, redis.pw_gid)
+
+
+def install_database(release: Path, values: dict[str, str]) -> None:
+    # Use the release's canonical initializer through the existing MySQL root
+    # socket. The owner checks that the schema is absent under its SQL lock.
+    bootstrap = (
+        "from scripts.initialize_nas_schema import initialize, schema_plan;"
+        "cfg=dict(host='localhost',port=3306,user='root',unix_socket='/run/mysqld/mysqld.sock',"
+        "database='union_db',charset='utf8mb4');"
+        "res=initialize(cfg,schema_plan(),apply=True,create_missing=True,confirm_create=lambda _: True);"
+        "assert res['status']=='passed'"
+    )
+    python = str(release / "runtime/bin/python3")
+    env = {**values, "PYTHONPATH": f"{release}:{release}/vendor", "PYTHONDONTWRITEBYTECODE": "1"}
+    run("canonical fresh schema", [python, "-c", bootstrap], cwd=release, env=env, capture=True)
+    # Quote-safe generated tokens only; never pass a password in argv or stdout.
+    password = values["DB_PASSWORD"]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", password):
+        raise InstallBlocked("database：資料庫密碼格式不符，未建立應用帳號。")
+    sql = (
+        f"CREATE USER 'union_app'@'127.0.0.1' IDENTIFIED BY '{password}';"
+        "GRANT SELECT,INSERT,UPDATE,DELETE,SHOW VIEW,TRIGGER,EXECUTE,CREATE ROUTINE,ALTER ROUTINE "
+        "ON `union_db`.* TO 'union_app'@'127.0.0.1';"
+    )
+    run("scoped application DB grants", ["mysql", "--protocol=socket", "--user=root", "--batch"],
+        input_text=sql, capture=True)
+    run("canonical read-only schema gate", [python, "-m", "scripts.check_runtime_database", "--windows-production"],
+        cwd=release, env=env, capture=True)
+
+
+def probe_redis(port: int, *commands: tuple[bytes, ...]) -> None:
+    with socket.create_connection(("127.0.0.1", port), timeout=2) as connection:
+        with connection.makefile("rb") as reply:
+            for command in commands:
+                wire = b"*%d\r\n" % len(command)
+                wire += b"".join(b"$%d\r\n" % len(item) + item + b"\r\n" for item in command)
+                connection.sendall(wire)
+                expected = b"+OK\r\n" if command[0] == b"AUTH" else b"+PONG\r\n"
+                if reply.readline(256) != expected:
+                    raise InstallBlocked("readiness：本機 Redis 驗證或回應異常。")
+
+
+def probe_core() -> None:
+    for unit in CORE_UNITS:
+        run("systemd local units", ["systemctl", "is-active", "--quiet", unit])
+    probe_redis(6379, (b"PING",))
+    for user, filename in (
+        (b"registration-intake", "reg-intake-redis-pass"),
+        (b"registration-admin", "reg-admin-redis-pass"),
+    ):
+        password = (Path("/etc/union/secrets") / filename).read_bytes()
+        probe_redis(6380, (b"AUTH", user, password), (b"PING",))
+    with socket.create_connection(("127.0.0.1", 8081), timeout=2):
+        pass
+    with HTTP.open("http://127.0.0.1:8000/health", timeout=2) as response:
+        if response.status != 200:
+            raise InstallBlocked("readiness：主站健康端點異常。")
+    with HTTP.open("http://127.0.0.1:8080/health", timeout=2) as response:
+        if response.status != 200:
+            raise InstallBlocked("readiness：登記服務健康端點異常。")
+    with HTTP.open("http://127.0.0.1:8000/admin/", timeout=2) as response:
+        if response.status != 200 or b'id="root"' not in response.read(262144):
+            raise InstallBlocked("readiness：管理入口沒有有效 React 內容。")
+
+
+def apply(arguments, values) -> None:
+    if not arguments.release or not arguments.previous_release or not arguments.public_key:
+        raise InstallBlocked("release：現行正式 gate 需要兩個不同的已簽版本及離線信任公鑰。")
+    if arguments.confirm_fresh != "INSTALL union_db":
+        raise InstallBlocked("database：明確確認 --confirm-fresh 'INSTALL union_db' 才允許空庫寫入。")
+    host_preflight()
+    opt = Path("/opt/union")
+    if any((opt / name).exists() or (opt / name).is_symlink() for name in ("current", "previous")):
+        raise InstallBlocked("release：已有 current/previous，不適用首次安裝；改由 unionctl update 或受控復原處理。")
+    bound_mkdir(Path("/"), "opt/union", 0o755)
+    releases = bound_mkdir(Path("/"), "opt/union/releases", 0o755)
+    with tempfile.TemporaryDirectory(dir=releases, prefix=".bootstrap-") as tmp:
+        folder = Path(tmp)
+        cv, package = stage_release(arguments.release, arguments.public_key, folder)
+        pv, previous = stage_release(arguments.previous_release, arguments.public_key, folder)
+        if cv == pv or any((opt / "releases" / v).exists() for v in (cv, pv)):
+            raise InstallBlocked("release：兩版本必須不同，且不覆寫已存在的版本。")
+        test_env = {
+            "APP_ENV": "production", "ACCESS_CONTROL_PROFILE": "production", "ENABLE_ADMIN_AUTH": "true",
+            "REACT_ADMIN_ACTIVE_SELECTOR": "current", "PYTHONPATH": f"{package}:{package}/vendor",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "REACT_ADMIN_CURRENT_ARTIFACT_DIR": str(package / "ui_react/dist"),
+            "REACT_ADMIN_PREVIOUS_ARTIFACT_DIR": str(previous / "ui_react/dist"),
+        }
+        run("dual artifact manifest gate", [
+            str(package / "runtime/bin/python3"), "-c",
+            "from infrastructure.runtime.react_admin_artifact import load_react_admin_runtime_from_environment; "
+            "assert load_react_admin_runtime_from_environment() is not None",
+        ], cwd=package, env=test_env, capture=True)
+        prepare(Path("/"), values)
+        prod = parse_config(Path("/etc/union/union.env"))
+        set_runtime_ownership()
+        run("mysql native configuration", ["systemctl", "restart", "mysql.service"])
+        install_database(package, prod)
+        for source, version in ((package, cv), (previous, pv)):
+            source.rename(opt / "releases" / version)
+        (opt / "previous").symlink_to("releases/" + pv)
+        (opt / "current").symlink_to("releases/" + cv)
+    if not Path("/usr/local/bin/unionctl").exists() and not Path("/usr/local/bin/unionctl").is_symlink():
+        Path("/usr/local/bin/unionctl").symlink_to("/opt/union/bin/unionctl")
+    run("systemd reload", ["systemctl", "daemon-reload"])
+    try:
+        run("local core start", ["systemctl", "start", *CORE_UNITS])
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                probe_core()
+                break
+            except (InstallBlocked, OSError):
+                if time.monotonic() >= deadline:
+                    raise InstallBlocked("readiness：本機服務未在限時內通過探測；未啟用開機自動啟動。") from None
+                time.sleep(1)
+    except InstallBlocked:
+        try:
+            # Only services admitted by this fresh deployment, never the host
+            # MySQL or another instance. Preserve the DB and signed releases.
+            run("stop unready local deployment", ["systemctl", "stop", *CORE_UNITS[1:]])
+        except InstallBlocked:
+            print("readiness：受管服務停機未確認，請用 unionctl status 查核。", file=sys.stderr)
+        raise
+    run("local core boot registration", ["systemctl", "enable", *CORE_UNITS])
+    print("本機核心就緒：http://127.0.0.1:8000/admin/。未啟用公開 Tunnel、SSH 變更或維運排程。")
+    print("請將 /etc/union/secrets 中的 TOTP／回執金鑰安全離線保存；不會列印值。")
+
+
+def cli(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prepare-only", action="store_true", help="populate a disposable FHS prefix without using systemd")
+    mode.add_argument("--apply", action="store_true", help="explicitly provision a newly prepared dedicated Ubuntu host")
+    mode.add_argument("--restore", action="store_true", help="reserved for the reviewed recovery workflow")
+    parser.add_argument("--root", type=Path, help="existing isolated prefix; only used by --prepare-only")
+    config_mode = parser.add_mutually_exclusive_group()
+    config_mode.add_argument("--config", type=Path, help="private KEY=VALUE file; never a shell script")
+    config_mode.add_argument("--wizard", action="store_true", help="prompt for HTTPS origins without logging credentials")
+    parser.add_argument("--release", type=Path, help="signed local release bundle directory")
+    parser.add_argument("--previous-release", type=Path, help="distinct previous signed bundle directory")
+    parser.add_argument("--public-key", type=Path, help="operator's established offline trust anchor")
+    parser.add_argument("--confirm-fresh")
+    args = parser.parse_args(argv)
+    try:
+        if args.restore:
+            raise InstallBlocked("restore：未以安裝器執行復原；請使用已審閱的復原工具與離線金鑰。")
+        supplied = parse_config(args.config)
+        if args.wizard:
+            if not (args.prepare_only or args.apply):
+                raise InstallBlocked("wizard：需選擇 --prepare-only 或 --apply；未開始安裝。")
+            try:
+                admin = input("管理端 HTTPS origin（可空白，保留本機）：").strip()
+                line = input("LINE HTTPS origin（可空白，不配置公開登記）：").strip()
+            except (EOFError, KeyboardInterrupt):
+                raise InstallBlocked("wizard：未完成輸入；未開始安裝。") from None
+            if admin:
+                supplied["ALLOWED_ORIGINS"] = admin
+            if line:
+                supplied["LINE_PUBLIC_BASE_URL"] = line
+        values = external_config(supplied)
+        if args.prepare_only:
+            if args.root is None or args.root.is_symlink() or not args.root.is_dir() or args.root.resolve() == Path("/"):
+                raise InstallBlocked("plan：--prepare-only 需要非系統根目錄的獨立資料夾。")
+            prepare(args.root.resolve(), values)
+            print("已準備隔離配置；未安裝系統套件、未連線、未啟服務。")
+        elif args.apply:
+            if args.root is not None:
+                raise InstallBlocked("apply：不接受 prefix；測試請用 --prepare-only。")
+            apply(args, values)
+        else:
+            print("計畫：Ubuntu LTS + MySQL 8.0、雙 Redis、包內 Python/React、systemd；不使用 Docker、Node、uv。")
+            print("必要套件：" + ", ".join(PINNED_PACKAGES))
+            print("驗收端口：" + ", ".join(map(str, FIXED_PORTS)) + "，限本機。")
+            print("正式啟動前需要兩個不同已簽版本、可信公鑰、專用空 MySQL 與明確 apply 確認。")
+            print("此模式零變更，沒有連線、部署、發送告警或啟用排程。")
+    except (InstallBlocked, OSError, ValueError) as error:
+        print(str(error) if isinstance(error, InstallBlocked) else "本機檔案、設定或連線無法核對；已停止。", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli())

@@ -6,6 +6,8 @@ import ast
 from collections import defaultdict
 from pathlib import Path
 
+import yaml
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_ROOTS = (
@@ -93,11 +95,47 @@ def _module_name(path: Path) -> str:
 def _static_callers(module_paths: dict[Path, str]) -> dict[str, set[str]]:
     callers: dict[str, set[str]] = defaultdict(set)
     known_modules = set(module_paths.values())
+    for module in _compose_uvicorn_modules(ROOT):
+        if module in known_modules:
+            callers[module].add("docker-compose.yml")
     for path, module in module_paths.items():
         _record_imports(path, _package_name(path, module), known_modules, callers)
     for path in (ROOT / "tests").rglob("*.py"):
         _record_imports(path, "", known_modules, callers)
     return callers
+
+
+def _compose_uvicorn_modules(root: Path) -> set[str]:
+    manifest = root / "docker-compose.yml"
+    if not manifest.is_file():
+        return set()
+    services = yaml.safe_load(manifest.read_text(encoding="utf-8"))["services"]
+    modules = set()
+    for service in services.values():
+        command = service.get("command")
+        if not (isinstance(command, list) and len(command) >= 2 and command[0] == "uvicorn"):
+            continue
+        target = command[1]
+        if isinstance(target, str):
+            module, separator, application = target.partition(":")
+            if separator and application == "app":
+                modules.add(module)
+    return modules
+
+
+def test_registration_verifier_is_a_declared_compose_entrypoint() -> None:
+    assert "api.registration_token_verification" in _compose_uvicorn_modules(ROOT)
+
+
+def test_compose_entrypoint_requires_an_explicit_uvicorn_application(tmp_path: Path) -> None:
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n"
+        "  active:\n    command: [uvicorn, 'api.active:app']\n"
+        "  unrelated:\n    command: [echo, 'api.unrelated:app']\n"
+        "  wrong_target:\n    command: [uvicorn, 'api.wrong_target:run']\n",
+        encoding="utf-8",
+    )
+    assert _compose_uvicorn_modules(tmp_path) == {"api.active"}
 
 
 def _package_name(path: Path, module: str) -> str:

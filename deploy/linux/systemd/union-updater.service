@@ -1,0 +1,10 @@
+[Unit]
+Description=Labor Union verified release updater
+ConditionPathExists=/etc/union/updater.conf
+OnFailure=union-alert@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/union/bin/unionctl update --auto
+PrivateTmp=true
+NoNewPrivileges=yes

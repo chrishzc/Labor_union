@@ -1,0 +1,140 @@
+#!/bin/bash
+# Fixed FHS entrypoint; no shell expansion from service names or config files.
+set -euo pipefail
+units=(union-app.service union-worker.service union-reg-intake.service union-reg-verifier.service mysql.service redis-server@main.service redis-server@registration.service cloudflared.service union-updater.service union-backup.service)
+app_units=(union-app.service union-worker.service union-reg-intake.service union-reg-verifier.service)
+target_unit() {
+  case "$1" in
+    app) echo union-app.service ;;
+    worker) echo union-worker.service ;;
+    intake) echo union-reg-intake.service ;;
+    verifier) echo union-reg-verifier.service ;;
+    mysql) echo mysql.service ;;
+    redis) echo redis-server@main.service ;;
+    reg-redis) echo redis-server@registration.service ;;
+    tunnel) echo cloudflared.service ;;
+    updater) echo union-updater.service ;;
+    backup) echo union-backup.service ;;
+    *) echo "未知服務名稱" >&2; exit 2 ;;
+  esac
+}
+delegate() {
+  local name=$1
+  shift
+  local tool="/opt/union/current/deploy/linux/bin/union-$name"
+  local runtime=/opt/union/current/runtime/bin/python3
+  [[ -x "$tool" && -x "$runtime" ]] || { echo "目前版本缺少 union-$name 或套件內 Python；未執行。" >&2; exit 1; }
+  export PYTHONPATH=/opt/union/current:/opt/union/current/vendor PYTHONDONTWRITEBYTECODE=1
+  exec "$runtime" "$tool" "$@"
+}
+show_status() {
+  for version in current previous; do
+    if [[ -L "/opt/union/$version" && -r "/opt/union/$version/VERSION" ]]; then
+      printf '%s: ' "$version"; head -n1 "/opt/union/$version/VERSION"
+    else
+      printf '%s: 未安裝\n' "$version"
+    fi
+  done
+  for unit in "${units[@]}"; do
+    printf '%s: ' "$unit"; systemctl is-active "$unit" || true
+  done
+  free -m
+  df -h /opt/union /var/lib/union
+  systemctl list-timers --all union-updater.timer union-backup.timer
+}
+check_configuration() {
+  local config=/etc/union/union.env
+  [[ -f "$config" && ! -L "$config" && "$(stat -c '%a:%u' "$config")" == "600:0" ]] || {
+    echo "缺少受保護的 /etc/union/union.env（須為 root 0600）。" >&2; return 1;
+  }
+  grep -Fxq 'APP_ENV=production' "$config" &&
+    grep -Fxq 'ACCESS_CONTROL_PROFILE=production' "$config" &&
+    grep -Fxq 'ENABLE_ADMIN_AUTH=true' "$config" &&
+    grep -Fxq 'LIFF_REQUIRE_ID_TOKEN=true' "$config" &&
+    grep -Fxq 'DB_HOST=127.0.0.1' "$config" &&
+    grep -Eq '^ACCESS_CONTROL_TOTP_KEYRING=v1:[A-Za-z0-9_-]{43}=$' "$config" &&
+    grep -Eq '^ACCESS_CONTROL_ACCOUNT_RECEIPT_HMAC_KEY=[A-Za-z0-9_-]{43}=$' "$config" ||
+    { echo "認證或 loopback 配置不符。" >&2; return 1; }
+  echo "本機設定檢查通過；未顯示環境變數內容。"
+}
+action="${1:-}"
+if [[ $# -gt 0 ]]; then shift; fi
+case "$action" in
+  status) [[ $# -eq 0 ]]; show_status ;;
+  logs)
+    [[ $# -ge 1 ]] || { echo "用法：unionctl logs <target> [-n 200] [-f]" >&2; exit 2; }
+    unit=$(target_unit "$1"); shift
+    num=200; follow=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -n) [[ "${2:-}" =~ ^[1-9][0-9]{0,3}$ ]] || exit 2; num=$2; shift 2 ;;
+        -f) follow=(--follow); shift ;;
+        *) exit 2 ;;
+      esac
+    done
+    exec journalctl --no-pager --unit="$unit" --lines="$num" "${follow[@]}" ;;
+  restart)
+    [[ $# -le 1 ]]
+    if [[ "${1:-all}" == all ]]; then
+      exec systemctl restart "${app_units[@]}"
+    fi
+    unit=$(target_unit "$1")
+    case "$unit" in union-app.service|union-worker.service|union-reg-intake.service|union-reg-verifier.service) ;; *) exit 2 ;; esac
+    exec systemctl restart "$unit" ;;
+  update) delegate update update "$@" ;;
+  rollback) [[ $# -eq 0 ]]; delegate update rollback ;;
+  backup)
+    if [[ "${1:-}" == upload ]]; then shift; delegate backup-upload "$@"; fi
+    if [[ $# -eq 0 ]]; then delegate backup list; else delegate backup "$@"; fi ;;
+  schedule)
+    case "${1:-status}" in
+      status) [[ $# -le 1 ]]; exec systemctl list-timers --all union-updater.timer union-backup.timer ;;
+      off) [[ $# -eq 1 ]]; exec systemctl disable --now union-updater.timer ;;
+      on)
+        [[ $# -eq 1 && -f /etc/union/updater.conf && -x /opt/union/current/deploy/linux/bin/union-update ]] ||
+          { echo "先完成更新驗簽及備份設定；目前未啟用排程。" >&2; exit 1; }
+        /opt/union/bin/unionctl update --check
+        exec systemctl enable --now union-updater.timer ;;
+      set)
+        [[ $# -eq 2 && "$2" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ && $EUID -eq 0 ]] || exit 2
+        path=/etc/systemd/system/union-updater.timer.d
+        [[ ! -L "$path" && ! -L "$path/10-schedule.conf" ]] || exit 1
+        install -d -m 0755 "$path"
+        temporary=$(mktemp "$path/.schedule.XXXXXX")
+        trap 'rm -f -- "$temporary"' EXIT
+        printf '[Timer]\nOnCalendar=\nOnCalendar=*-*-* %s:00 Asia/Taipei\n' "$2" >"$temporary"
+        chmod 0644 "$temporary"
+        mv -T -- "$temporary" "$path/10-schedule.conf"
+        systemctl daemon-reload
+        if systemctl is-active --quiet union-updater.timer; then systemctl restart union-updater.timer; fi ;;
+      *) exit 2 ;;
+    esac ;;
+  config)
+    case "${1:-check}" in
+      check) [[ $# -le 1 ]]; check_configuration ;;
+      edit)
+        [[ $# -eq 1 && $EUID -ne 0 ]] || { echo "請由操作者帳號使用 sudoedit，不能從 root 交給任意 editor。" >&2; exit 2; }
+        sudoedit /etc/union/union.env
+        echo "設定尚未套用；先以適當權限執行 unionctl config check，再明確重啟。" ;;
+      *) exit 2 ;;
+    esac ;;
+  doctor)
+    case "${1:-}" in
+      '') [[ $# -eq 0 ]]; show_status; check_configuration ;;
+      --bundle)
+        [[ $# -eq 1 ]]
+        umask 077
+        # Only allowlisted state, no raw journals, environment values or secrets.
+        out=$(mktemp ./union-doctor.XXXXXX)
+        payload=$(mktemp -d)
+        trap 'rm -f -- "$payload/status.txt"; rmdir -- "$payload"' EXIT
+        for unit in "${units[@]}"; do
+          printf '%s: ' "$unit"; systemctl is-active "$unit" || true
+        done >"$payload/status.txt"
+        tar -C "$payload" -czf "$out" status.txt
+        printf '已寫入 %s（服務狀態，不含原始日誌或機密）。\n' "$out" ;;
+      *) exit 2 ;;
+    esac ;;
+  --help|-h|'') printf '%s\n' 'unionctl {status,logs,restart,update,rollback,schedule,backup,config,doctor}' ;;
+  *) exit 2 ;;
+esac

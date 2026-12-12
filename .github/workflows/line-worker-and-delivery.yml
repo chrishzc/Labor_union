@@ -56,6 +56,7 @@ jobs:
         run: |
           sudo apt-get -qq update
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+          test -r /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
       - name: Verify LINE order images and shared case-information replies
         run: |
           python -m pytest -q \
@@ -82,11 +83,6 @@ jobs:
           tests/domains/external-integration/subsystems/line/subsystems/test_line_rich_menu_binding.py
           tests/domains/external-integration/subsystems/line/subsystems/test_line_rich_menu_publication_public_contract.py
           tests/domains/external-integration/subsystems/line/subsystems/test_line_rich_menu_publication_snapshot.py
-      - name: Install CJK font for table-image contracts
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
-          test -r /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
       - name: Verify LINE push and delivery contracts
         run: >-
           python -m pytest -q

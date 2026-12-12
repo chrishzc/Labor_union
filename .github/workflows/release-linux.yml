@@ -1,0 +1,160 @@
+name: Native Linux package and contracts
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - deploy/linux/**
+      - .github/workflows/release-linux.yml
+      - infrastructure/knowledge/chroma_gateway.py
+      - tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_*linux*.py
+      - tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_ubuntu_runtime.py
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version without leading v
+        required: true
+        type: string
+      min_compatible_version:
+        description: Minimum installed version eligible for this update
+        required: true
+        type: string
+      publish:
+        description: Publish exact tagged release to configured R2 (protected environment)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: union-linux-${{ github.event_name == 'workflow_dispatch' && inputs.publish && 'production' || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and verify native Linux bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # Publication is never enabled by a PR, an automatic tag, or a missing secret.
+    environment: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && 'linux-release' || 'linux-test' }}
+    env:
+      RELEASE_VERSION: ${{ inputs.version || '1.0.0' }}
+      MIN_COMPATIBLE_VERSION: ${{ inputs.min_compatible_version || '1.0.0' }}
+      TAG_REF: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+      PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - uses: astral-sh/setup-uv@v7
+      - name: Prepare slim runtime with managed Python
+        shell: bash
+        run: |
+          set -euo pipefail
+          export UV_PYTHON_INSTALL_DIR="$RUNNER_TEMP/union-python"
+          uv python install 3.14
+          portable="$(uv python find --managed-python 3.14)"
+          runtime="$(dirname "$(dirname "$(realpath "$portable")")")"
+          printf 'PYTHON_BIN=%s\nPYTHON_RUNTIME=%s\n' "$portable" "$runtime" >> "$GITHUB_ENV"
+          grep -Ev '^(chromadb|playwright|pytest|pyyaml|schemathesis)==' requirements.txt > "$RUNNER_TEMP/union-linux-pins.txt"
+          uv pip install --python "$portable" --target "$RUNNER_TEMP/union-vendor" -r "$RUNNER_TEMP/union-linux-pins.txt"
+          uv pip install --python "$portable" --target "$RUNNER_TEMP/union-test-deps" --constraint requirements.txt pytest
+      - name: Build checked React artifact
+        shell: bash
+        env:
+          VITE_ACCESS_CONTROL_PROFILE: production
+        run: |
+          set -euo pipefail
+          npm ci --prefix ui_react --ignore-scripts
+          revision="$("$PYTHON_BIN" -c 'import json; print(json.load(open("config/react_admin_api_compatibility.registry.json"))["active_revision"])')"
+          export PYTHONPATH="$RUNNER_TEMP/union-vendor"
+          "$PYTHON_BIN" -m scripts.build_react_admin_artifact --build --output "$RUNNER_TEMP/union-frontend" \
+            --source-ref "$GITHUB_SHA" --api-compatibility-revision "$revision"
+      - name: Run Linux release and installer contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$RUNNER_TEMP/union-vendor:$RUNNER_TEMP/union-test-deps"
+          bash -n deploy/linux/install.sh
+          "$PYTHON_BIN" -m pytest -vv \
+            tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_ubuntu_runtime.py \
+            tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_union_linux_package.py \
+            tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_union_linux_release.py \
+            tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_union_linux_backup.py \
+            tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_union_linux_gcs_upload.py
+      - name: Assemble package and verify signature, contents, and relocatable entrypoint
+        shell: bash
+        env:
+          RELEASE_ORIGIN: ${{ vars.UNION_LINUX_RELEASE_ORIGIN }}
+          SIGNING_KEY: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && secrets.RELEASE_SIGNING_PRIVATE_KEY || '' }}
+          TRUST_KEY: ${{ vars.UNION_LINUX_RELEASE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$TAG_REF" && "$PUBLISH" != true ]]; then RELEASE_VERSION="${TAG_REF#v}"; fi
+          keydir="$(mktemp -d "$RUNNER_TEMP/union-keys.XXXXXX")"
+          trap 'rm -f -- "$keydir/private.pem" "$keydir/public.pem"; rmdir -- "$keydir"' EXIT
+          umask 077
+          if [[ "$PUBLISH" == true ]]; then
+            [[ "$TAG_REF" == "v$RELEASE_VERSION" && -n "$SIGNING_KEY" && -n "$TRUST_KEY" && -n "$RELEASE_ORIGIN" ]]
+            printf '%s\n' "$SIGNING_KEY" > "$keydir/private.pem"
+            printf '%s\n' "$TRUST_KEY" > "$keydir/public.pem"
+          else
+            openssl genpkey -algorithm Ed25519 -out "$keydir/private.pem"
+            openssl pkey -in "$keydir/private.pem" -pubout -out "$keydir/public.pem"
+            RELEASE_ORIGIN=https://updates.example.invalid
+          fi
+          unset SIGNING_KEY TRUST_KEY
+          "$PYTHON_BIN" deploy/linux/package_release.py --runtime "$PYTHON_RUNTIME" \
+            --vendor "$RUNNER_TEMP/union-vendor" --frontend "$RUNNER_TEMP/union-frontend" \
+            --output "$RUNNER_TEMP/union-release" --version "$RELEASE_VERSION" \
+            --min-compatible-version "$MIN_COMPATIBLE_VERSION" --origin "$RELEASE_ORIGIN" \
+            --signing-key "$keydir/private.pem"
+          mkdir -m 700 "$RUNNER_TEMP/union-verified"
+          deploy/linux/bin/union-update verify \
+            --manifest "$RUNNER_TEMP/union-release/manifest.json" \
+            --signature "$RUNNER_TEMP/union-release/manifest.json.sig" \
+            --artifact "$RUNNER_TEMP/union-release/union-v$RELEASE_VERSION-linux-x64.tar.gz" \
+            --public-key "$keydir/public.pem" --prepare-dir "$RUNNER_TEMP/union-verified/v$RELEASE_VERSION"
+          cd "$RUNNER_TEMP/union-verified/v$RELEASE_VERSION"
+          APP_ENV=development KNOWLEDGE_RETRIEVAL_RUNTIME_ENABLED=false PYTHONPATH="$PWD:$PWD/vendor" \
+            runtime/bin/python3 -c 'from api.main import app; assert "/health" in app.openapi()["paths"]'
+      - name: Upload non-deploying build evidence
+        if: env.PUBLISH != 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: linux-bundle-test-key-not-for-installation
+          path: ${{ runner.temp }}/union-release
+          if-no-files-found: error
+          retention-days: 3
+      - name: Publish verified immutable archive, then signed manifest to R2
+        if: env.PUBLISH == 'true'
+        shell: bash
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          set -euo pipefail
+          [[ "$R2_ENDPOINT" =~ ^https://[0-9a-f]+\.r2\.cloudflarestorage\.com$ &&
+             "$R2_BUCKET" =~ ^[a-z0-9][a-z0-9-]*[a-z0-9]$ &&
+             -n "$AWS_ACCESS_KEY_ID" && -n "$AWS_SECRET_ACCESS_KEY" ]]
+          root="$RUNNER_TEMP/union-release"
+          shopt -s nullglob
+          packages=("$root"/union-*.tar.gz)
+          [[ "${#packages[@]}" == 1 ]]
+          artifact="${packages[0]}"
+          aws --endpoint-url "$R2_ENDPOINT" s3api put-object --if-none-match '*' \
+            --bucket "$R2_BUCKET" --key "releases/$(basename "$artifact")" --body "$artifact"
+          # Readers reject mixed manifest and signature; a mismatch never activates a release.
+          aws --endpoint-url "$R2_ENDPOINT" s3 cp --no-progress --cache-control no-store \
+            "$root/manifest.json.sig" "s3://$R2_BUCKET/stable/manifest.json.sig"
+          aws --endpoint-url "$R2_ENDPOINT" s3 cp --no-progress --cache-control no-store \
+            "$root/manifest.json" "s3://$R2_BUCKET/stable/manifest.json"

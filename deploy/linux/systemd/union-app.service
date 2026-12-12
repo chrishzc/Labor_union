@@ -1,0 +1,32 @@
+[Unit]
+Description=Labor Union API and verified React artifact
+Requires=mysql.service redis-server@main.service redis-server@registration.service
+After=mysql.service redis-server@main.service redis-server@registration.service
+ConditionPathIsExecutable=/opt/union/current/runtime/bin/python3
+OnFailure=union-alert@%n.service
+StartLimitIntervalSec=300s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=union-app
+Group=union-app
+WorkingDirectory=/opt/union/current
+EnvironmentFile=/etc/union/union.env
+Environment=PYTHONPATH=/opt/union/current:/opt/union/current/vendor
+Environment=PYTHONDONTWRITEBYTECODE=1
+LoadCredential=reg-admin-redis-pass:/etc/union/secrets/reg-admin-redis-pass
+ExecStartPre=/opt/union/bin/union-runtime schema-check
+ExecStart=/opt/union/bin/union-runtime app
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/union
+MemoryMax=512M
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,39 @@
+#!/bin/bash
+set -euo pipefail
+python=/opt/union/current/runtime/bin/python3
+case "${1:-}" in
+  schema-check)
+    # Use the existing read-only canonical schema gate, not a migration.
+    # Its production checks are named for Windows but cover only APP_ENV and same-host DB.
+    exec "$python" -m scripts.check_runtime_database --windows-production ;;
+  app)
+    export REGISTRATION_REDIS_ADMIN_PASSWORD_FILE="$CREDENTIALS_DIRECTORY/reg-admin-redis-pass"
+    exec "$python" -m uvicorn api.main:app --host 127.0.0.1 --port 8000 --no-access-log ;;
+  intake)
+    export REGISTRATION_REDIS_INTAKE_PASSWORD_FILE="$CREDENTIALS_DIRECTORY/reg-intake-redis-pass"
+    exec "$python" -m uvicorn api.registration_intake:app --host 127.0.0.1 --port 8080 --no-access-log ;;
+  verifier)
+    exec "$python" -m uvicorn api.registration_token_verification:app --host 127.0.0.1 --port 8081 --no-access-log ;;
+  worker)
+    export INTERNAL_SERVICE_SHARED_KEY="$(cat -- "$CREDENTIALS_DIRECTORY/internal-shared-key")"
+    (( ${#INTERNAL_SERVICE_SHARED_KEY} >= 32 )) || exit 2
+    # Fail together. systemd restarts and stops only this cgroup.
+    owned=()
+    cleanup() {
+      if (( ${#owned[@]} )); then kill "${owned[@]}" 2>/dev/null || true; wait "${owned[@]}" || true; fi
+    }
+    trap cleanup EXIT
+    trap 'exit 0' TERM INT
+    for module in run_durable_job_worker run_service_monitor run_incident_worker run_order_auto_completion_scheduler; do
+      "$python" -m "scripts.$module" &
+      owned+=("$!")
+    done
+    # A LAN or production credential does not itself authorize LINE dispatch.
+    if [[ "${UNION_ENABLE_LINE_WORKER:-false}" == true ]]; then
+      "$python" -m scripts.run_line_worker &
+      owned+=("$!")
+    fi
+    wait -n "${owned[@]}"
+    exit 1 ;;
+  *) exit 2 ;;
+esac

@@ -17,6 +17,8 @@ from api.dependencies.admin_auth import require_persisted_admin
 from api.dependencies.contract_external_signing import _preview_token_secret
 from api.dependencies.contract_external_signing import ContractExternalSigningApplication
 from api.dependencies import contract_external_signing as dependencies
+from api.dependencies.contract_signing import get_client_contract_signing_application
+from api.exception_handlers.typed_errors import CorrelationBoundaryMiddleware, install_typed_error_handlers
 from api.routes import contract_external_signing as route
 from domains.contract_signing.external_signing import (
     ExternalSigningSessionFacts,
@@ -424,42 +426,55 @@ def test_full_contract_preview_has_exact_targets_and_typed_values_without_locato
     assert all(term not in client_preview.text.lower() for term in ("locator", "url", "path", "storage"))
 
 
-def test_prepare_client_unsigned_pdf_requires_headers_and_uses_current_actor() -> None:
+@pytest.mark.parametrize(("method", "suffix"), [
+    pytest.param("POST", "/client/unsigned-pdf", id="client-prepare"),
+    pytest.param("POST", "/staff-segments/71/unsigned-pdf", id="staff-prepare"),
+    pytest.param("GET", "/unsigned-pdf", id="download"),
+])
+def test_retired_unsigned_pdf_returns_typed_410_without_signing_composition(method, suffix):
     application = FakeApplication()
-    calls = []
-    def prepare(case_no, documents, actor, key, correlation):
-        calls.append((case_no, actor.actor_id, key.value))
-        return {'document_version_id': 92, 'filename': 'client.pdf', 'mime_type': 'application/pdf', 'size_bytes': 100, 'replayed': False}
-    application.prepare_client_unsigned = prepare
-    client = _client(application)
-    client.app.dependency_overrides[route.get_client_contract_signing_application] = lambda: object()
-    path = f'/api/v1/orders/{CASE_NO}/contract-external-signing/client/unsigned-pdf'
-    assert client.post(path).status_code == 422
-    assert not calls
-    response = client.post(path, headers={'Idempotency-Key': KEY, 'X-Correlation-ID': 'client-test:1'})
-    assert response.status_code == 200
-    assert response.json()['data']['document_version_id'] == 92
-    assert calls == [(CASE_NO, 'admin:7', KEY)]
-
-
-def test_prepare_staff_unsigned_pdf_uses_exact_segment_and_returns_safe_metadata() -> None:
-    response = _client(FakeApplication()).post(
-        f"/api/v1/orders/{CASE_NO}/contract-external-signing/staff-segments/71/unsigned-pdf",
-        headers={
-            "Idempotency-Key": KEY,
-            "X-Correlation-ID": "corr-prepare-staff-001",
-        },
-    )
-
-    assert response.status_code == 200
-    assert response.json()["data"] == {
-        "document_version_id": 91,
-        "filename": "staff-contract.pdf",
-        "mime_type": "application/pdf",
-        "size_bytes": 1234,
-        "replayed": False,
+    application.prepare_client_unsigned = lambda *args: {
+        "document_version_id": 92, "filename": "client.pdf",
+        "mime_type": "application/pdf", "size_bytes": 100, "replayed": False,
     }
-    assert all(term not in response.text.lower() for term in ("locator", "path", "storage"))
+    client = _client(application)
+    install_typed_error_handlers(client.app)
+    client.app.add_middleware(CorrelationBoundaryMiddleware)
+    composed = []
+    def compose_signing():
+        composed.append("signing")
+        return application
+    def compose_client_documents():
+        composed.append("client_documents")
+        return object()
+    client.app.dependency_overrides[route._application] = compose_signing
+    client.app.dependency_overrides[get_client_contract_signing_application] = compose_client_documents
+    path = f"/api/v1/orders/{CASE_NO}/contract-external-signing{suffix}"
+    headers = {
+        "Idempotency-Key": KEY,
+        "X-Expected-Document-Version": "81",
+        "X-Correlation-ID": "unsigned-retired:1",
+    }
+    response = client.request(method, path, headers=headers)
+    assert response.status_code == 410
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["x-correlation-id"] == "unsigned-retired:1"
+    assert "content-disposition" not in response.headers
+    assert response.json()["detail"]["error"] == {
+        "category": "not_found",
+        "code": "resource_retired",
+        "message": "未簽契約 PDF 產生及下載已停用，請使用瀏覽器列印。",
+        "correlation_id": "unsigned-retired:1",
+        "field_errors": [], "domain_blockers": [], "retryable": False,
+        "current_version": None,
+    }
+    assert client.request(method, path).status_code == 410
+    def require_login():
+        raise route.HTTPException(status_code=401, detail="login required")
+    client.app.dependency_overrides[require_persisted_admin] = require_login
+    assert client.request(method, path, headers=headers).status_code == 401
+    assert composed == []
 
 
 def test_full_contract_preview_preserves_not_found_target_and_blocker_mapping() -> None:
@@ -815,46 +830,6 @@ def test_receipt_identity_mismatch_fails_before_workflow() -> None:
 
     assert response.status_code == 422
     assert application.reports.command is None
-
-
-def test_unsigned_download_is_pdf_and_no_store() -> None:
-    response = _client(FakeApplication()).get(
-        f"/api/v1/orders/{CASE_NO}/contract-external-signing/unsigned-pdf",
-        headers={
-            "X-Expected-Document-Version": "81",
-            "X-Correlation-ID": "corr-download",
-        },
-    )
-
-    assert response.status_code == 200
-    assert response.headers["content-type"] == "application/pdf"
-    assert response.headers["cache-control"] == "no-store"
-    assert response.headers["x-contract-document-version"] == "81"
-    assert response.headers["x-correlation-id"] == "corr-download"
-
-
-def test_unsigned_download_encodes_non_ascii_filename_in_content_disposition() -> None:
-    application = FakeApplication()
-    application.download_unsigned = lambda *args: SimpleNamespace(
-        document_version_id=81,
-        content=b"%PDF-1.4\n%%EOF",
-        filename="服務人員契約.pdf",
-    )
-
-    response = _client(application).get(
-        f"/api/v1/orders/{CASE_NO}/contract-external-signing/unsigned-pdf",
-        headers={
-            "X-Expected-Document-Version": "81",
-            "X-Correlation-ID": "corr-download-nonascii-1",
-        },
-    )
-
-    assert response.status_code == 200
-    disposition = response.headers["content-disposition"]
-    assert disposition.startswith('attachment; filename="unsigned-contract.pdf"; ')
-    assert "filename*=UTF-8''%E6%9C%8D%E5%8B%99%E4%BA%BA%E5%93%A1%E5%A5%91%E7%B4%84.pdf" in disposition
-    assert response.headers["x-contract-document-version"] == "81"
-    assert response.headers["x-correlation-id"] == "corr-download-nonascii-1"
 
 
 @pytest.mark.parametrize(

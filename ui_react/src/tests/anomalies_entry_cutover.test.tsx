@@ -1,4 +1,4 @@
-/** Retired Anomalies page: no navigation, render branch or issue requests. */
+/** Retired entries must keep the default workbench without querying retired data. */
 import type { ReactNode } from 'react';
 import { render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -53,7 +53,8 @@ describe('Anomalies page retirement', () => {
     await waitFor(() => expect(fetch).toHaveBeenCalled());
   });
 
-  it.each(['#anomalies', '#/anomalies'])('uses the existing default workbench for retired hash %s without querying anomalies', async (hash) => {
+  it.each(['#anomalies', '#/anomalies', '#file-settings', '#storage-management', '#line-security'])(
+    'uses the existing default workbench for retired hash %s without requesting retired data', async (hash) => {
     window.history.replaceState(null, '', hash);
     sessionClient.setSession('retired-page-test-session', { id: 7, username: 'retired-page-test',
       display_name: '測試管理員', role: 'system_admin', capabilities: ['system.administration'], is_root: true, access_control_version: 1 });

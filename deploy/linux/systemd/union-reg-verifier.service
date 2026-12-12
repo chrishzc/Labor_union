@@ -1,0 +1,26 @@
+[Unit]
+Description=Labor Union LINE registration token verifier
+After=network-online.target
+Wants=network-online.target
+ConditionPathIsExecutable=/opt/union/current/runtime/bin/python3
+
+[Service]
+Type=simple
+User=union-verifier
+Group=union-verifier
+WorkingDirectory=/opt/union/current
+EnvironmentFile=/etc/union/registration.env
+Environment=PYTHONPATH=/opt/union/current:/opt/union/current/vendor
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/union/bin/union-runtime verifier
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+MemoryMax=128M
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

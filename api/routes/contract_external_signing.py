@@ -14,7 +14,7 @@ import re
 from typing import Annotated, Any, Literal, Mapping
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Path as ApiPath, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Path as ApiPath, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.datastructures import Headers
@@ -26,10 +26,8 @@ from api.dependencies.contract_external_signing import (
     get_full_contract_preview_application,
     testing_signing_skip_allowed,
 )
-from api.error_contracts import typed_http_error
+from api.error_contracts import query_correlation_id, typed_http_error
 from api.schemas.base import BaseResponse
-from api.dependencies.contract_signing import get_client_contract_signing_application
-from subsystems.contract_signing.client_contract_application import ClientContractSigningApplication
 from api.schemas.full_contract_preview import FullContractPreviewView
 from domains.contract_signing.external_signing import ExternalSigningRuleError, SignedContractDocumentTarget
 from shared_kernel.fingerprints import PreviewFingerprint
@@ -304,10 +302,6 @@ class UnsignedDocumentView(BaseModel):
     filename: str = Field(min_length=1, max_length=255)
     mime_type: Literal["application/pdf"]
     size_bytes: int = Field(ge=1)
-
-
-class PreparedUnsignedDocumentView(UnsignedDocumentView):
-    replayed: bool
 
 
 class StaffTargetView(BaseModel):
@@ -654,79 +648,39 @@ def apply_legacy_recovery(
     return _call(action, correlation_id)
 
 
-@router.post("/{case_no}/contract-external-signing/client/unsigned-pdf", response_model=BaseResponse[PreparedUnsignedDocumentView])
-def prepare_client_unsigned_pdf(
+def _retired_unsigned_pdf(request: Request) -> HTTPException:
+    error = typed_http_error(
+        410,
+        "not_found",
+        "resource_retired",
+        "未簽契約 PDF 產生及下載已停用，請使用瀏覽器列印。",
+        query_correlation_id(request),
+    )
+    error.headers = {"Cache-Control": "no-store"}
+    return error
+
+
+@router.post("/{case_no}/contract-external-signing/client/unsigned-pdf", include_in_schema=False)
+@router.get("/{case_no}/contract-external-signing/unsigned-pdf", include_in_schema=False)
+def retired_client_prepare_or_unsigned_download(
+    request: Request,
     case_no: str = ApiPath(pattern=_CASE),
-    idempotency_key: str = Header(alias="Idempotency-Key", pattern=_IDEMPOTENCY),
-    correlation_id: str = Header(alias="X-Correlation-ID", pattern=_CORRELATION),
-    principal: AdminPrincipal = Depends(require_persisted_admin),
-    application: ContractExternalSigningApplication = Depends(_application),
-    client_documents: ClientContractSigningApplication = Depends(get_client_contract_signing_application),
-):
-    return _call(lambda: BaseResponse(data=application.prepare_client_unsigned(case_no, client_documents,
-        admin_actor_context(principal), IdempotencyKey(idempotency_key), CorrelationId(correlation_id))), correlation_id)
-
-
-@router.get("/{case_no}/contract-external-signing/unsigned-pdf")
-def download_unsigned_pdf(
-    case_no: str = ApiPath(pattern=_CASE),
-    expected_document_version: int = Header(
-        alias="X-Expected-Document-Version", ge=1
-    ),
-    correlation_id: str = Header(alias="X-Correlation-ID", pattern=_CORRELATION),
-    principal: AdminPrincipal = Depends(require_persisted_admin),
-    application: ContractExternalSigningApplication = Depends(_application),
-):
-    def action():
-        result = application.download_unsigned(
-            case_no,
-            expected_document_version,
-            admin_actor_context(principal),
-            CorrelationId(correlation_id),
-        )
-        filename = Path(result.filename).name.replace('"', "")
-        encoded_filename = quote(filename, safe="")
-        return Response(
-            content=result.content,
-            media_type="application/pdf",
-            headers={
-                "Cache-Control": "no-store",
-                "Content-Disposition": (
-                    "attachment; filename=\"unsigned-contract.pdf\"; "
-                    f"filename*=UTF-8''{encoded_filename}"
-                ),
-                "X-Contract-Document-Version": str(result.document_version_id),
-                "X-Correlation-ID": correlation_id,
-            },
-        )
-
-    return _call(action, correlation_id)
+    _: AdminPrincipal = Depends(require_persisted_admin),
+) -> None:
+    raise _retired_unsigned_pdf(request)
 
 
 @router.post(
     "/{case_no}/contract-external-signing/staff-segments/{segment_id}/unsigned-pdf",
-    response_model=BaseResponse[PreparedUnsignedDocumentView],
+    include_in_schema=False,
 )
-def prepare_staff_unsigned_pdf(
+def retired_staff_unsigned_pdf(
+    request: Request,
     case_no: str = ApiPath(pattern=_CASE),
     segment_id: int = ApiPath(ge=1),
-    idempotency_key: str = Header(alias="Idempotency-Key", pattern=_IDEMPOTENCY),
-    correlation_id: str = Header(alias="X-Correlation-ID", pattern=_CORRELATION),
-    principal: AdminPrincipal = Depends(require_persisted_admin),
-    application: ContractExternalSigningApplication = Depends(_application),
-):
-    return _call(
-        lambda: BaseResponse(
-            data=application.prepare_staff_unsigned(
-                case_no,
-                segment_id,
-                admin_actor_context(principal),
-                IdempotencyKey(idempotency_key),
-                CorrelationId(correlation_id),
-            )
-        ),
-        correlation_id,
-    )
+    _: AdminPrincipal = Depends(require_persisted_admin),
+) -> None:
+    raise _retired_unsigned_pdf(request)
 
 
 @router.post("/{case_no}/contract-external-signing/staff-segments/{segment_id}/completion-reports")

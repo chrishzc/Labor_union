@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Stage and verify a local encrypted recovery set; never import or switch a DB."""
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+from uuid import uuid4
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT))
+MAGIC = b"UNION-BACKUP-v1\n"
+CHUNK = 1024 * 1024
+MAX_MANIFEST = 1024 * 1024
+BACKUP_NAME = re.compile(r"union-\d{8}T\d{6}Z-[0-9a-f]{12}\.backup\Z")
+SAFE_DB = re.compile(r"[A-Za-z0-9_]{1,64}\Z")
+TEST_DB = re.compile(r"lu_test_[A-Za-z0-9_]{1,56}\Z")
+
+
+class Blocked(Exception):
+    """Expected safe refusal."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise Blocked(reason)
+
+
+def checked_path(path, *, directory=False):
+    path = path.absolute()
+    require(".." not in path.parts, "路徑不能含上層跳轉")
+    require(not any(p.is_symlink() for p in (path, *path.parents)), "路徑不能經符號連結")
+    require(path.is_dir() if directory else path.is_file(), "缺少指定的檔案或資料夾")
+    return path
+
+
+@contextmanager
+def readonly(path):
+    path = checked_path(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        require(stat.S_ISREG(before.st_mode), "來源不是普通檔")
+        yield stream
+        after = path.stat(follow_symlinks=False)
+        require(
+            (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+            == (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns),
+            "來源在備份期間改變；未發布",
+        )
+
+
+def read_key(path):
+    with readonly(path) as stream:
+        info = os.fstat(stream.fileno())
+        require(info.st_uid == os.geteuid() and not info.st_mode & 0o077, "備份密鑰必須由執行者持有且禁止群組及其他人讀取")
+        key = stream.read(4097).rstrip(b"\r\n")
+    require(32 <= len(key) <= 4096, "備份密鑰須為至少 32 bytes 的獨立高強度隨機值")
+    return key
+
+
+def aes_key(passphrase, salt):
+    return hashlib.scrypt(passphrase, salt=salt, n=2**15, r=8, p=1, maxmem=64 * 1024 * 1024, dklen=32)
+
+
+def check_sql(path):
+    from scripts.nas_database_maintenance import MaintenanceBlocked, validate_backup
+
+    require(path.suffix == ".zip", "須提供包含內部成功回執的 canonical SQL ZIP")
+    try:
+        receipt = validate_backup(path)
+    except MaintenanceBlocked:
+        raise Blocked("SQL 備份未通過 canonical 回執、內容與檢查碼驗證") from None
+    database = receipt.get("database")
+    require(isinstance(database, str) and SAFE_DB.fullmatch(database), "SQL 備份來源資料庫無效")
+    require(receipt.get("host") in {"127.0.0.1", "::1", "localhost"}, "僅接受本機 SQL 備份")
+    return database, receipt["bundle_sha256"]
+
+
+def check_rdb(snapshot):
+    with readonly(snapshot) as stream:
+        require(re.fullmatch(rb"REDIS[0-9]{4}", stream.read(9)), "需要已完成的 Redis RDB，非執行中的 AOF")
+        # Stream the validated copy through a private open fd, not a mutable path.
+        result = subprocess.run(
+            ["redis-check-rdb", f"/proc/self/fd/{stream.fileno()}"],
+            pass_fds=(stream.fileno(),), stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300, check=False,
+        )
+        require(result.returncode == 0, "Redis RDB 完整性檢查失敗")
+        stream.seek(0)
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def storage_files(root):
+    entries = {}
+    for parent, dirs, files in os.walk(root, followlinks=False):
+        parent = Path(parent)
+        for name in sorted((*dirs, *files)):
+            item = parent / name
+            require(not item.is_symlink(), "受控檔案快照含符號連結")
+            if item.is_dir():
+                continue
+            require(item.is_file(), "受控檔案快照含非普通檔")
+            relative = item.relative_to(root)
+            require(
+                all(not part.startswith(".") and part.casefold() not in {"secrets", "_staging", "union.env", "registration.env",
+                        "backup-passphrase", "internal-shared-key", "access_control_totp_keyring",
+                        "access_control_account_receipt_hmac_key"} for part in relative.parts),
+                "受控檔案快照含隱藏或安全設定目錄；請提供純業務快照",
+            )
+            entries["storage/" + relative.as_posix()] = item
+    return entries
+
+
+class HashReader:
+    def __init__(self, stream):
+        self.stream = stream
+        self.sha = hashlib.sha256()
+
+    def read(self, size):
+        block = self.stream.read(size)
+        self.sha.update(block)
+        return block
+
+
+class EncryptWriter:
+    def __init__(self, stream, cipher):
+        self.stream, self.cipher = stream, cipher
+
+    def write(self, data):
+        self.stream.write(self.cipher.update(data))
+        return len(data)
+
+
+def archive_name_is_safe(name):
+    path = PurePosixPath(name)
+    return (
+        not path.is_absolute() and "\\" not in name
+        and all(part not in {".", ".."} for part in path.parts)
+        and str(path) == name
+        and (name in {"mysql.zip", "registration.rdb"} or (name.startswith("storage/") and len(path.parts) > 1))
+    )
+
+
+def create(args, root, key):
+    require(args.quiesced, "須先停止寫入並準備穩定的三份快照，才可加上 --quiesced")
+    sql = checked_path(args.mysql_backup)
+    storage = checked_path(args.storage, directory=True)
+    rdb = checked_path(args.redis_rdb)
+    require(not root.is_relative_to(storage) and not storage.is_relative_to(root), "備份目錄與受控業務檔案須分離")
+    require(not sql.is_relative_to(storage) and not rdb.is_relative_to(storage), "資料庫快照不可混入受控業務檔案")
+    certified_db, sql_sha = check_sql(sql)
+    rdb_sha = check_rdb(rdb)
+    storage_snapshot = storage_files(storage)
+    require(not args.key_file.absolute().is_relative_to(storage), "備份密鑰不可位於受控業務快照")
+    key_info = args.key_file.stat(follow_symlinks=False)
+    for file in storage_snapshot.values():
+        info = file.stat(follow_symlinks=False)
+        require((info.st_dev, info.st_ino) != (key_info.st_dev, key_info.st_ino), "不可備份密鑰的硬連結")
+    sources = {"mysql.zip": sql, "registration.rdb": rdb, **storage_snapshot}
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = root / f"union-{stamp}-{uuid4().hex[:12]}.backup"
+    salt, nonce = os.urandom(16), os.urandom(12)
+    header = MAGIC + salt + nonce
+    cipher = Cipher(algorithms.AES(aes_key(key, salt)), modes.GCM(nonce)).encryptor()
+    cipher.authenticate_additional_data(header)
+    manifest = {"format": "union-linux-backup/v1", "source_database": certified_db, "files": {}}
+    descriptor, temporary = tempfile.mkstemp(prefix=".pending-", dir=root)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(header)
+            with tarfile.open(mode="w|gz", fileobj=EncryptWriter(output, cipher)) as archive:
+                for name, file in sorted(sources.items()):
+                    require(archive_name_is_safe(name), "快照內含不安全的檔名")
+                    with readonly(file) as stream:
+                        info = tarfile.TarInfo(name)
+                        info.size = os.fstat(stream.fileno()).st_size
+                        info.mode = 0o600
+                        source = HashReader(stream)
+                        archive.addfile(info, source)
+                        digest = source.sha.hexdigest()
+                        if name == "mysql.zip":
+                            require(digest == sql_sha, "SQL 快照與已驗證的回執不符")
+                        if name == "registration.rdb":
+                            require(digest == rdb_sha, "Redis RDB 與已驗證快照不符")
+                        manifest["files"][name] = {"bytes": info.size, "sha256": digest}
+                require(storage_files(storage) == storage_snapshot, "受控檔案快照目錄在備份期間改變")
+                data = json.dumps(manifest, sort_keys=True).encode()
+                require(len(data) <= MAX_MANIFEST, "清單超出目前支援範圍")
+                info = tarfile.TarInfo("manifest.json")
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+            output.write(cipher.finalize())
+            output.write(cipher.tag)
+            output.flush()
+            os.fsync(output.fileno())
+        require(verify(Path(temporary), key) == manifest, "加密備份讀回不一致")
+        os.link(temporary, dest, follow_symlinks=False)
+        try:
+            with directory_fd(root) as fd:
+                os.fsync(fd)
+        except OSError:
+            dest.unlink(missing_ok=True)
+            raise
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return dest
+
+
+@contextmanager
+def directory_fd(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def verify(path, key):
+    with readonly(path) as source, tempfile.TemporaryFile(dir=path.parent) as plaintext:
+        header = source.read(len(MAGIC) + 28)
+        size = os.fstat(source.fileno()).st_size
+        require(header.startswith(MAGIC) and len(header) == len(MAGIC) + 28 and size > len(header) + 16,
+                "加密備份格式不正確")
+        source.seek(-16, os.SEEK_END)
+        tag = source.read(16)
+        cipher = Cipher(algorithms.AES(aes_key(key, header[len(MAGIC):-12])), modes.GCM(header[-12:], tag)).decryptor()
+        cipher.authenticate_additional_data(header)
+        source.seek(len(header))
+        remaining = size - len(header) - 16
+        while remaining:
+            block = source.read(min(remaining, CHUNK))
+            require(block, "加密備份長度不符")
+            plaintext.write(cipher.update(block))
+            remaining -= len(block)
+        plaintext.write(cipher.finalize())
+        plaintext.seek(0)
+        return read_manifest(plaintext)
+
+
+def read_manifest(plaintext):
+    actual, manifest, seen = {}, None, set()
+    with tarfile.open(fileobj=plaintext, mode="r|gz") as archive:
+        for member in archive:
+            name = member.name
+            require(member.isfile() and name not in seen, "備份內含非法或重複項目")
+            seen.add(name)
+            stream = archive.extractfile(member)
+            if name == "manifest.json":
+                require(member.size <= MAX_MANIFEST, "備份清單太大")
+                manifest = json.load(stream)
+            else:
+                require(archive_name_is_safe(name), "備份內含不安全路徑")
+                actual[name] = {"bytes": member.size, "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
+    require(
+        isinstance(manifest, dict) and manifest.get("format") == "union-linux-backup/v1"
+        and isinstance(manifest.get("source_database"), str) and SAFE_DB.fullmatch(manifest["source_database"])
+        and {"mysql.zip", "registration.rdb"} <= actual.keys() and manifest.get("files") == actual,
+        "備份內容或檢查碼不符",
+    )
+    return manifest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path("/var/lib/union/backups"))
+    parser.add_argument("--key-file", type=Path, default=Path("/etc/union/secrets/backup-passphrase"))
+    commands = parser.add_subparsers(dest="mode", required=True)
+    now = commands.add_parser("now", help="封裝已完成的本機快照（不操作線上 DB）")
+    now.add_argument("--mysql-backup", type=Path, required=True)
+    now.add_argument("--storage", type=Path, required=True)
+    now.add_argument("--redis-rdb", type=Path, required=True)
+    now.add_argument("--quiesced", action="store_true")
+    commands.add_parser("list")
+    for mode in ("verify", "restore-plan"):
+        sub = commands.add_parser(mode)
+        sub.add_argument("archive")
+        if mode == "restore-plan":
+            sub.add_argument("--target-db", required=True)
+    args = parser.parse_args()
+    try:
+        root = checked_path(args.root, directory=True)
+        info = root.stat()
+        require(info.st_uid == os.geteuid() and not info.st_mode & 0o077, "備份根目錄必須由執行者持有且權限為 0700")
+        if args.mode == "list":
+            print(json.dumps({"candidates": sorted(p.name for p in root.iterdir()
+                               if BACKUP_NAME.fullmatch(p.name) and p.is_file() and not p.is_symlink())}))
+            return 0
+        key = read_key(args.key_file)
+        if args.mode == "now":
+            path = create(args, root, key)
+            print(json.dumps({"status": "verified_local", "archive": path.name}))
+        else:
+            require(BACKUP_NAME.fullmatch(args.archive), "僅接受備份根目錄內的完整檔名")
+            manifest = verify(root / args.archive, key)
+            output = {"status": "verified_local", "source_database": manifest["source_database"]}
+            if args.mode == "restore-plan":
+                target = args.target_db
+                require(TEST_DB.fullmatch(target) and target.casefold() != manifest["source_database"].casefold(),
+                        "還原預檢須使用不同名稱的 lu_test_* 隔離目標")
+                output = {"status": "verified_preflight_only", "source_database": manifest["source_database"],
+                          "target_database": target, "database_checked": False, "restored": False}
+            print(json.dumps(output))
+        return 0
+    except Blocked as error:
+        print(f"備份已停止：{error}", file=sys.stderr)
+    except (InvalidTag, ValueError, EOFError, OSError, tarfile.TarError, subprocess.SubprocessError) as error:
+        print(f"備份已停止：{type(error).__name__}；未完成", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

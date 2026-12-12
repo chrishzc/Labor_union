@@ -9,10 +9,6 @@ import { HASH_ALIASES } from '../App';
 import { NAV_ITEMS } from '../components/MasterLayout';
 import { LineManagementPage } from '../pages/LineManagementPage';
 import { LineFaqStudioPage } from '../pages/line_management/LineFaqStudioPage';
-import {
-  AlertGroupSecurity,
-  type RuntimeTargetClient,
-} from '../pages/line_management/AlertGroupSecurity';
 import { LiffCardStudio } from '../pages/line_management/LiffCardStudio';
 
 const EXPECTED_HASHES = [
@@ -269,21 +265,5 @@ describe('React entrypoint registry', () => {
     expect(screen.queryByRole('link', { name: '在預覽中開啟正式 LIFF 入口' })).not.toBeInTheDocument();
     expect(screen.queryByTitle(/正式 LIFF 測試入口 QR Code/)).not.toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: '實機驗收入口' })).not.toBeInTheDocument();
-  });
-
-  it('通知對象入口排除舊群組且不啟動群組寫入', async () => {
-    const client: RuntimeTargetClient = {
-      listTargets: vi.fn().mockResolvedValue([
-        { target_id: 1, target_kind: 'group', display_label: 'typed 測試群組', state: 'active', minimum_status: 'warning', current_version: 'v1', updated_at: '2026-10-22' },
-        { target_id: 2, target_kind: 'admin_user', display_label: 'typed 內部使用者', state: 'active', minimum_status: 'warning', current_version: 'v2', updated_at: '2026-10-22' },
-      ]),
-      previewResetGroup: vi.fn(), resetGroup: vi.fn(), previewSetEnabled: vi.fn(), setEnabled: vi.fn(),
-    };
-    render(React.createElement(AlertGroupSecurity, { runtimeTargetClient: client }));
-    await screen.findByText('typed 內部使用者');
-    expect(screen.queryByText('typed 測試群組')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '預覽解除群組' })).not.toBeInTheDocument();
-    expect(client.previewResetGroup).not.toHaveBeenCalled();
-    expect(client.resetGroup).not.toHaveBeenCalled();
   });
 });

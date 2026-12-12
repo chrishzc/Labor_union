@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""Signed Ubuntu release client; never invokes a migration implicitly."""
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+MANIFEST_LIMIT = 64 * 1024
+ARCHIVE_LIMIT = 2 * 1024**3
+EXTRACT_LIMIT = 4 * 1024**3
+VERSION = re.compile(r"v?(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
+
+
+class UpdateError(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise UpdateError(message)
+
+
+def parse_version(value):
+    m = VERSION.fullmatch(value) if isinstance(value, str) else None
+    require(m is not None, "invalid release version")
+    return tuple(map(int, m.groups()))
+
+
+def version_name(value):
+    return "v" + ".".join(map(str, parse_version(value)))
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def load_json(raw):
+    try:
+        value = json.loads(raw, object_pairs_hook=unique_object)
+    except (ValueError, UnicodeError) as exc:
+        raise UpdateError("invalid JSON") from exc
+    require(isinstance(value, dict), "expected a JSON object")
+    return value
+
+
+def read_small(path, limit):
+    with path.open("rb") as data:
+        content = data.read(limit + 1)
+    require(len(content) <= limit, "file exceeds size limit")
+    return content
+
+
+def origin(url):
+    u = urlsplit(url)
+    require(u.scheme == "https" and u.hostname and not u.username and u.password is None
+            and not u.fragment and not u.query and not any(ord(c) <= 32 for c in url),
+            "download URL must use a clean HTTPS origin")
+    return u.scheme, u.hostname, u.port or 443
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise UpdateError("download redirect denied")
+
+
+class ReleaseSource:
+    def __init__(self, config):
+        self.directory = Path(config["source_directory"]).resolve() if config.get("source_directory") else None
+        self.https = config.get("base_url")
+        require(bool(self.directory) != bool(self.https), "configure one release source")
+        self.key = None
+        if self.https:
+            self.https = self.https.rstrip("/")
+            self.origin = origin(self.https)
+            require(not urlsplit(self.https).path, "base_url must be an HTTPS origin")
+            if config.get("download_key_file"):
+                path = Path(config["download_key_file"])
+                secure_file(path, secret=True)
+                self.key = read_small(path, 1024).decode("ascii").strip()
+                require(bool(re.fullmatch(r"[!-~]+", self.key)), "invalid download credential")
+
+    def open(self, path):
+        require(not path.startswith("/") and ".." not in PurePosixPath(path).parts,
+                "invalid release object path")
+        if self.directory:
+            file = (self.directory / path).resolve()
+            require(file.is_relative_to(self.directory), "release object escaped source directory")
+            return file.open("rb")
+        url = self.https + "/" + path
+        require(origin(url) == self.origin, "release object origin mismatch")
+        headers = {"X-Union-Update-Key": self.key} if self.key else {}
+        return build_opener(NoRedirect()).open(Request(url, headers=headers), timeout=15)
+
+    def metadata(self, name, limit):
+        with self.open("stable/" + name) as stream:
+            raw = stream.read(limit + 1)
+        require(len(raw) <= limit, "release metadata exceeds size limit")
+        return raw
+
+    def artifact_path(self, url, version):
+        expected = f"releases/union-{version_name(version)}-linux-x64.tar.gz"
+        if self.directory:
+            require(url == expected or (url.startswith("https://")
+                    and urlsplit(url).path == "/" + expected and origin(url)),
+                    "manifest artifact path does not match its version")
+        else:
+            require(origin(url) == self.origin and urlsplit(url).path == "/" + expected,
+                    "manifest artifact origin or path does not match its version")
+        return expected
+
+
+def secure_file(path, *, secret=False):
+    s = path.lstat()
+    require(stat.S_ISREG(s.st_mode) and s.st_uid == os.geteuid()
+            and not s.st_mode & (0o077 if secret else 0o022),
+            "untrusted file ownership or permissions")
+
+
+def verify_signature(raw, signature, pubkey):
+    secure_file(pubkey)
+    der = subprocess.run(
+        ["/usr/bin/openssl", "pkey", "-pubin", "-in", str(pubkey), "-outform", "DER"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=10, check=False,
+    )
+    # Ed25519 SubjectPublicKeyInfo: OID 1.3.101.112 and a raw 32-byte key.
+    require(der.returncode == 0 and len(der.stdout) == 44
+            and der.stdout.startswith(bytes.fromhex("302a300506032b6570032100")),
+            "trust anchor must be an Ed25519 public key")
+    require(len(signature) == 64, "invalid Ed25519 signature length")
+    with tempfile.TemporaryDirectory(prefix="union-verify-") as work:
+        msg, sig = Path(work) / "manifest", Path(work) / "sig"
+        msg.write_bytes(raw)
+        sig.write_bytes(signature)
+        # Verify using only the configured trust anchor before parsing the manifest.
+        result = subprocess.run(
+            ["/usr/bin/openssl", "pkeyutl", "-verify", "-pubin", "-rawin",
+             "-inkey", str(pubkey), "-in", str(msg), "-sigfile", str(sig)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=10, check=False,
+        )
+    require(result.returncode == 0, "manifest signature verification failed")
+
+
+def manifest_fields(raw):
+    doc = load_json(raw)
+    for key in ("version", "min_compatible_version", "artifact_url", "sha256", "released_at"):
+        require(isinstance(doc.get(key), str), "manifest missing a required string")
+    require(parse_version(doc["min_compatible_version"]) <= parse_version(doc["version"]),
+            "invalid release compatibility bounds")
+    require(re.fullmatch(r"[0-9a-f]{64}", doc["sha256"]), "invalid artifact SHA-256")
+    try:
+        released = datetime.fromisoformat(doc["released_at"].replace("Z", "+00:00"))
+        require(released.utcoffset() is not None, "release timestamp requires a timezone")
+    except ValueError as exc:
+        raise UpdateError("invalid release timestamp") from exc
+    return doc
+
+
+def verify_manifest(source, pubkey):
+    raw = source.metadata("manifest.json", MANIFEST_LIMIT)
+    verify_signature(raw, source.metadata("manifest.json.sig", 64), pubkey)
+    doc = manifest_fields(raw)
+    return doc, source.artifact_path(doc["artifact_url"], doc["version"])
+
+
+def copy_verified(src, target, digest):
+    h = hashlib.sha256()
+    size = 0
+    with target.open("xb") as dst:
+        while chunk := src.read(1024 * 1024):
+            size += len(chunk)
+            require(size <= ARCHIVE_LIMIT, "release artifact exceeds size limit")
+            h.update(chunk)
+            dst.write(chunk)
+    require(h.hexdigest() == digest, "release artifact SHA-256 mismatch")
+
+
+def download(source, path, target, digest):
+    with source.open(path) as src:
+        copy_verified(src, target, digest)
+
+
+def extract_archive(archive, folder):
+    with tarfile.open(archive, "r:gz") as tf:
+        seen, total = set(), 0
+        for member in tf:
+            pieces = member.name.rstrip("/").split("/")
+            # Reject links and special files; a release packager must dereference
+            # portable runtime symlinks within its staging root.
+            require(all(p not in ("", ".", "..") for p in pieces)
+                    and not any(ord(c) < 32 or c == "\\" for c in member.name)
+                    and not member.issparse() and (member.isdir() or member.isreg()),
+                    "unsafe release archive member")
+            key = tuple(pieces)
+            require(key not in seen and len(seen) < 250_000, "duplicate or excessive archive members")
+            seen.add(key)
+            total += member.size
+            require(total <= EXTRACT_LIMIT, "extracted release exceeds size limit")
+            target = folder.joinpath(*pieces)
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                handle = tf.extractfile(member)
+                require(handle is not None, "cannot read release member")
+                with handle, target.open("xb") as dst:
+                    shutil.copyfileobj(handle, dst)
+                target.chmod(0o755 if member.mode & 0o111 else 0o644)
+    # The verified payload is staged under a private parent but will be
+    # traversed by independent, unprivileged service users after the move.
+    for directory, _, _ in os.walk(folder):
+        Path(directory).chmod(0o755)
+
+
+def guarded_dir(path):
+    s = path.lstat()
+    require(stat.S_ISDIR(s.st_mode) and s.st_uid == os.geteuid() and not s.st_mode & 0o022,
+            "untrusted managed release directory")
+
+
+def release_version(directory):
+    return read_small(directory / "VERSION", 80).decode("ascii").strip()
+
+
+def validate_payload(directory, version):
+    require(version_name(release_version(directory)) == version_name(version), "artifact VERSION mismatch")
+    for name in ("api/main.py", "ui_react/dist/index.html", "runtime/bin/python3"):
+        path = directory / name
+        require(path.is_file() and path.stat().st_size, "release payload is incomplete")
+    require((directory / "runtime/bin/python3").stat().st_mode & 0o111,
+            "portable Python entry is not executable")
+
+
+def active(root, label):
+    path = root / label
+    if not path.is_symlink() and not path.exists():
+        return None
+    require(path.is_symlink(), "release pointer must be a symlink")
+    target = Path(os.readlink(path))
+    if target.is_absolute():
+        require(target.parent == root / "releases", "release pointer escaped releases")
+        target = Path("releases") / target.name
+    require(target.parent == Path("releases") and target.name == version_name(target.name),
+            "release pointer escaped releases")
+    guarded_dir(root / target)
+    require(version_name(release_version(root / target)) == target.name, "active VERSION mismatch")
+    return target
+
+
+def select(root, label, target):
+    pointer = root / label
+    if target is None:
+        pointer.unlink(missing_ok=True)
+    else:
+        # Temporary name is private and on the same filesystem as the pointer.
+        with tempfile.TemporaryDirectory(dir=root) as work:
+            temp = Path(work) / "pointer"
+            temp.symlink_to(target)
+            os.replace(temp, pointer)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def exclusive_lock(root):
+    fd = os.open(root / ".update.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        s = os.fstat(fd)
+        require(stat.S_ISREG(s.st_mode) and s.st_uid == os.geteuid() and not s.st_mode & 0o077,
+                "untrusted update lock")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise UpdateError("another release operation is running") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def hook(config, name):
+    cmd = config.get(name)
+    require(isinstance(cmd, list) and cmd and all(isinstance(c, str) and c for c in cmd),
+            f"missing required {name} command")
+    executable = Path(cmd[0])
+    require(executable.is_absolute(), f"{name} executable must be absolute")
+    # Hooks are administrator-owned configuration. Never execute one from an artifact.
+    require(not executable.is_relative_to(config["root"]), f"{name} must not come from a release")
+    secure_file(executable.resolve())
+    return cmd
+
+
+def run_hook(cmd, old, candidate, timeout):
+    env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
+           "UNION_OLD_RELEASE": str(old), "UNION_CANDIDATE_RELEASE": str(candidate)}
+    try:
+        process = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return process.returncode == 0
+
+
+def switch_and_check(root, current, previous, candidate, commands):
+    target = root / candidate
+    origin_path = root / current
+    try:
+        select(root, "previous", current)
+        select(root, "current", candidate)
+        require(run_hook(commands["restart"], origin_path, target, 30), "restart failed")
+        deadline = time.monotonic() + 30
+        while True:
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, "new release readiness timeout")
+            if run_hook(commands["readiness"], origin_path, target, min(5, remaining)):
+                break
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+    except (UpdateError, KeyboardInterrupt, OSError) as exc:
+        select(root, "current", current)
+        select(root, "previous", previous)
+        restarted = run_hook(commands["restart"], target, origin_path, 30)
+        healthy = restarted and run_hook(commands["readiness"], target, origin_path, 10)
+        if not healthy:
+            raise UpdateError("previous pointer restored; previous service recovery did not pass") from exc
+        raise UpdateError("candidate failed; previous release restored and healthy") from exc
+
+
+def execute(args, config):
+    root = Path(args.root).resolve()
+    config["root"] = root
+    guarded_dir(root)
+    guarded_dir(root / "releases")
+
+    def get_active():
+        current = active(root, "current")
+        require(current is not None, "no installed release; bootstrap with the installer")
+        return current, active(root, "previous")
+
+    require(not (args.check and args.auto), "--check and --auto are mutually exclusive")
+    if args.action == "rollback":
+        require(not (args.check or args.auto or args.version), "rollback does not accept update flags")
+    if args.action == "update":
+        source = ReleaseSource(config)
+        data, object_path = verify_manifest(source, Path(config["public_key"]))
+        version = parse_version(data["version"])
+        if args.version:
+            require(parse_version(args.version) == version, "requested version is not in the signed manifest")
+        if args.check or (args.auto and config.get("mode", "notify") != "auto"):
+            current, _ = get_active()
+            installed = parse_version(current.name)
+            if version <= installed:
+                print("no newer signed release")
+                return
+            require(installed >= parse_version(data["min_compatible_version"]), "installed release is below compatibility floor")
+            print(f"signed release available: {version_name(data['version'])}")
+            return
+
+    with exclusive_lock(root):
+        current, previous = get_active()
+        if args.action == "update":
+            installed = parse_version(current.name)
+            if version <= installed:
+                print("no newer signed release")
+                return
+            require(installed >= parse_version(data["min_compatible_version"]), "installed release is below compatibility floor")
+        else:
+            require(previous is not None and previous != current, "no distinct previous release")
+
+        commands = {name: hook(config, name) for name in
+                    ("snapshot", "schema_gate", "restart", "readiness")}
+        if args.action == "update":
+            candidate = Path("releases") / version_name(data["version"])
+            require(not (root / candidate).exists() and not (root / candidate).is_symlink(),
+                    "candidate directory already exists; refusing to overwrite")
+            with tempfile.TemporaryDirectory(prefix=".update-", dir=root) as temp:
+                stage = Path(temp)
+                archive = stage / "release.tar.gz"
+                download(source, object_path, archive, data["sha256"])
+                payload = stage / "payload"
+                payload.mkdir()
+                extract_archive(archive, payload)
+                validate_payload(payload, data["version"])
+                require(run_hook(commands["snapshot"], root / current, payload, 600),
+                        "snapshot failed; no release switched")
+                # An explicit, read-only schema gate is required; updates never
+                # infer or execute a database migration from the archive.
+                require(run_hook(commands["schema_gate"], root / current, payload, 60),
+                        "schema gate failed; no release switched")
+                os.rename(payload, root / candidate)
+            # Keep an immutable rejected version for operator inspection;
+            # a failed publisher must not overwrite the signed version.
+            switch_and_check(root, current, previous, candidate, commands)
+        else:
+            candidate = previous
+            validate_payload(root / candidate, candidate.name)
+            require(run_hook(commands["snapshot"], root / current, root / candidate, 600),
+                    "snapshot failed; no release switched")
+            require(run_hook(commands["schema_gate"], root / current, root / candidate, 60),
+                    "schema gate failed; no release switched")
+            switch_and_check(root, current, previous, candidate, commands)
+        print(f"release active and healthy: {candidate.name}")
+
+
+def verify_offline(args):
+    raw = read_small(Path(args.manifest), MANIFEST_LIMIT)
+    verify_signature(raw, read_small(Path(args.signature), 64), Path(args.public_key))
+    manifest = manifest_fields(raw)
+    destination = Path(args.prepare_dir).absolute() if args.prepare_dir else None
+    if destination is not None:
+        guarded_dir(destination.parent)
+        # This is an explicitly requested, new staging path, never a current pointer.
+        require(destination.name == version_name(manifest["version"]),
+                "prepare path must name the signed version")
+        require(not destination.exists() and not destination.is_symlink(),
+                "prepare directory already exists")
+    with tempfile.TemporaryDirectory(prefix=".verified-", dir=destination.parent if destination else None) as temp:
+        stage = Path(temp)
+        archive = stage / "release.tar.gz"
+        with Path(args.artifact).open("rb") as data:
+            copy_verified(data, archive, manifest["sha256"])
+        payload = stage / "payload"
+        payload.mkdir()
+        extract_archive(archive, payload)
+        validate_payload(payload, manifest["version"])
+        if destination is not None:
+            os.rename(payload, destination)
+    print(f"verified signed release: {version_name(manifest['version'])}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("update", "rollback", "verify"))
+    parser.add_argument("--config", default="/etc/union/updater.conf")
+    parser.add_argument("--root", default="/opt/union")
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--auto", action="store_true")
+    parser.add_argument("--version")
+    parser.add_argument("--manifest")
+    parser.add_argument("--signature")
+    parser.add_argument("--artifact")
+    parser.add_argument("--public-key")
+    parser.add_argument("--prepare-dir")
+    args = parser.parse_args()
+    try:
+        verify_args = (args.manifest, args.signature, args.artifact, args.public_key)
+        if args.action == "verify":
+            require(all(verify_args) and not (args.check or args.auto or args.version),
+                    "verify requires --manifest --signature --artifact --public-key")
+            verify_offline(args)
+        else:
+            require(not any(verify_args) and not args.prepare_dir, "offline inputs require verify")
+            config = Path(args.config)
+            secure_file(config)
+            execute(args, load_json(read_small(config, MANIFEST_LIMIT)))
+    except UpdateError as exc:
+        print(f"union-update: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError):
+        # Do not leak service output, header credentials, or document contents.
+        print("union-update: release operation failed; check configuration and local service state",
+              file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -33,11 +33,15 @@
 | 後台承辦 | 月嫂應付核銷完成後的已結清總覽與雙期出款紀錄 | [月嫂薪資核銷完成](01_admin_desktop/25_finance_staff_payable_reconcile_result.png) |
 | 後台承辦 | 政府補助整期核銷完成後的已核銷摘要與本期原款結清 | [政府補助整期核銷完成](01_admin_desktop/26_finance_government_subsidy_reconcile_result.png) |
 | 後台承辦 | 案件處理 5 大辦理事項（對應 11 步）與服務完成結案確認 | [案件處理完整步驟與結案](01_admin_desktop/27_order_sop_completion_steps.png) |
+| 後台承辦 | 月嫂名冊「新月嫂申請」分頁、待審核與已處理清單 | [新月嫂申請審核清單](01_admin_desktop/28_staff_application_review.png) |
+| 後台承辦 | 申請明細、收款帳戶欄位及核准／拒絕入口 | [新月嫂申請審核明細](01_admin_desktop/29_staff_application_detail.png) |
 | LINE 客戶 | 服務入口的「新竹市民／非新竹市民」選擇 | [服務入口](02_line_liff_customer/01_customer_gateway.png) |
 | LINE 客戶 | 需求調查從哪裡開始填 | [需求調查首屏](02_line_liff_customer/02_customer_register.png) |
 | LINE 客戶 | 需求調查的各段落與填寫欄位 | [需求調查完整空白表單](02_line_liff_customer/02b_customer_register_full.png) |
 | LINE 客戶 | 已申請市府平台、尚未申請和非市民的分流入口 | [申請服務或連結 LINE](02_line_liff_customer/03_customer_identity_bind.png) |
 | LINE 客戶 | 訂金繳費畫面的狀態、繳費期限與複製帳號按鈕 | [訂金繳費](02_line_liff_customer/04_deposit_payment.png) |
+| LINE 月嫂 | 分辨新月嫂申請與舊月嫂身分綁定 | [月嫂服務入口](03_line_liff_staff/01_staff_liff_gateway.png) |
+| LINE 月嫂 | 新月嫂申請的身分資料、收款帳戶及接案偏好欄位 | [新月嫂申請表單](03_line_liff_staff/02_staff_liff_application.png) |
 
 要補新圖時，請使用可公開的測試資料或空白表單拍攝，再更新本表。
 
@@ -58,4 +62,4 @@
 | 低 | 訂單進度 11 步 SOP 畫面 | 案件進度到哪一步 |
 | 低 | 權限帳號管理畫面 | 帳號開通與權限 |
 
-另註：LINE 客戶版 5 張屬用戶端（產婦）畫面，與後台承辦（工會行政）客服範圍分開使用，引用時勿混淆對象。
+另註：LINE 客戶版 5 張屬用戶端（產婦）畫面，與 LINE 月嫂版及後台承辦（工會行政）客服範圍分開使用，引用時勿混淆對象。
