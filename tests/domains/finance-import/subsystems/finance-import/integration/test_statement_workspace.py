@@ -582,6 +582,7 @@ def test_monthly_undated_payables_include_only_positive_remaining_balances():
     query.case_query = case_query
     report = query.query("2026-09", "2026-10", "subsidy", today=today)
     assert report.undated_payable_ntd == 2000
+    assert report.undated_item_count == 1
     assert [(item.identity, item.remaining_ntd) for item in report.undated_items] == [("unpaid-without-date", 2000)]
     assert all(row.remaining_out_ntd == 0 for row in report.rows)
 
@@ -651,7 +652,10 @@ def test_monthly_does_not_invent_a_split_for_mixed_historical_bank_sources():
     report = query.query("2026-09", "2026-10", "all", today=today)
     assert report.cash_unavailable_reason == 'mixed_accounting_bank_scope'
     assert report.rows[0].expected_in_ntd == 10000
-    assert all(row.cash_in_ntd is None and row.cash_out_ntd is None for row in report.rows)
+    assert (report.rows[0].cash_in_ntd, report.rows[0].cash_out_ntd) == (0, 0)
+    assert report.rows[0].cash_by_flow == dict.fromkeys(("C", "G", "PS", "PT", "RS", "RT"), 0)
+    assert report.rows[1].cash_in_ntd is None and report.rows[1].cash_out_ntd is None
+    assert not report.rows[1].bank_facts
 
 
 def test_shared_bank_scope_does_not_block_due_export_or_publish_zero_cash_totals():
@@ -666,10 +670,43 @@ def test_shared_bank_scope_does_not_block_due_export_or_publish_zero_cash_totals
     with TestClient(app) as client:
         params={'start_month':'2026-09','end_month':'2026-10','category':'all'}
         response=client.get('/accounting/monthly',params=params)
-        assert response.status_code==200 and response.json()['data']['rows'][0]['cash_in_ntd'] is None
+        assert response.status_code == 200
+        rows = response.json()['data']['rows']
+        assert rows[0]['cash_in_ntd'] == 0 and rows[1]['cash_in_ntd'] is None
         assert client.get('/accounting/monthly/export',params={**params,'basis':'due'}).status_code==200
         assert client.get('/accounting/monthly/export',params={**params,'basis':'cash'}).status_code==503
 
+
+
+def test_monthly_mixed_recognition_keeps_clean_month_without_splitting_mixed_month():
+    from datetime import date
+    from subsystems.finance_import.monthly_accounting import AccountingRecognition
+
+    query, _ = _monthly_query()
+    query.source.recognitions = lambda *_: (
+        AccountingRecognition("clean:1", ("S1",), "loss", 99, "2026-10-02"),
+        AccountingRecognition("same-month:1", ("S1",), "loss", 100, "2026-11-01"),
+        AccountingRecognition("mixed:1", ("S1", "H1"), "loss", 101, "2026-11-02"),
+    )
+    report = query.query("2026-10", "2026-11", "all", today=date(2026, 11, 30))
+    assert report.recognition_unavailable_reason == "mixed_accounting_recognition_scope"
+    assert [(event.identity, event.amount_ntd) for event in report.recognitions] == [("clean:1", 99)]
+
+
+def test_all_month_receivables_use_supported_mysql_date_lower_bound():
+    from datetime import date
+
+    query, _ = _monthly_query()
+    reporting_cases = query.source.reporting_cases
+    bounds = []
+
+    def record_reporting_range(start, end):
+        bounds.append((start, end))
+        return reporting_cases(start, end)
+
+    query.source.reporting_cases = record_reporting_range
+    assert {item.identity for item in query.receivables(None, "all").items} == {"s1", "n1"}
+    assert bounds == [(date(1000, 1, 1), date(9999, 12, 1))]
 
 def test_receivable_items_use_due_month_and_keep_unknown_dates_out_of_monthly_money():
     from dataclasses import replace
