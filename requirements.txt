@@ -1,12 +1,10 @@
 # Direct runtime and focused-test pins for the React + FastAPI application.
 # pyproject.toml is the dependency authority; pip resolves transitive packages.
 # Pins match uv.lock and the current environment; no legacy Streamlit UI packages.
-cachecontrol==0.14.4
 certifi==2026.10.19
 chromadb==1.5.9
 cryptography==50.0.1
 fastapi==0.141.1
-google-auth==2.57.0
 jsonschema==4.26.0
 openpyxl==3.1.5
 xlrd==2.0.2
@@ -18,7 +16,6 @@ pymysql==1.2.0
 pypdfium2==5.15.2
 python-dotenv==1.2.3
 python-multipart==0.0.32
-pyyaml==6.0.3
 redis==8.1.0
 requests==2.34.2
 starlette==1.6.0
@@ -26,4 +23,5 @@ uvicorn==0.52.4
 
 # Focused test dependencies from the pyproject.toml dev group.
 pytest==9.1.1
+pyyaml==6.0.3
 schemathesis==4.24.3

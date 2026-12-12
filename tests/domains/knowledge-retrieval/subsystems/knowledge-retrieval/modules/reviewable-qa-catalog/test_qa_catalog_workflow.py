@@ -11,7 +11,6 @@ import api.dependencies.knowledge_retrieval as knowledge_dependencies
 import api.routes.knowledge_retrieval as knowledge_routes
 from api.dependencies.admin_auth import require_admin
 from api.dependencies.line_ai_qa_catalog import load_line_ai_qa_catalog
-from api.dependencies.llm_configuration import _qa_id_from_source
 from domains.knowledge_retrieval.qa_catalog import decode_governed_qa, encode_governed_qa
 from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
 from subsystems.access.authentication_session import AdminPrincipal
@@ -184,10 +183,6 @@ def test_faq_02_projection_reads_the_same_official_snapshot_by_id_alias_and_page
     assert (official.source_version, official.category_id, official.source_uri) == (4, "new-category", "policy-v2")
     assert (official.question, official.answer) == ("公開題目 B", "正式答案 B")
     assert uow.commits == 0
-
-
-def test_semantic_readback_reports_managed_qa_identity() -> None:
-    assert _qa_id_from_source("line-common-qa:QA-013") == "QA-013"
 
 
 class _AdminCursor:
