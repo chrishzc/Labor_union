@@ -348,3 +348,122 @@ def test_missing_or_ambiguous_customer_account_stays_pending_without_inventing_a
     with pytest.raises(ValueError,match='client_refund_recipient_snapshot_missing'):
         _insert_refund_recipient_snapshot(cursor,'refund:1','CASE-1','receipt_overage')
     assert cursor.inserts == []
+
+
+def test_preflight_reports_every_anomalous_candidate_without_exporting_it():
+    from contextlib import nullcontext
+    from datetime import datetime, timezone
+    from io import BytesIO
+    from openpyxl import load_workbook
+
+    from infrastructure.mysql.accounts_payable_export_sources import MySqlClientRefundExportSource
+    from infrastructure.mysql.payroll_installments import installment_export_sql
+    from subsystems.staff_payables.accounts_payable_export import AccountsPayableExportWorkflow, ArchivedWorkbook
+
+    class Connection:
+        def cursor(self):
+            return nullcontext(self)
+
+        def execute(self, sql, _params):
+            if sql == installment_export_sql(_STAFF_PAYABLES_SQL):
+                self.rows = (
+                    _partially_paid_staff_row(case_no="STAFF-NO-ACCOUNT", primary_account_count=0),
+                    _partially_paid_staff_row(case_no="STAFF-LOOKUP", obligation_identity="staff:2"),
+                )
+            elif sql == _CLIENT_REFUNDS_SQL:
+                self.rows = (
+                    {**_row(obligation_type="refund"), "case_no": "REFUND-NO-ACCOUNT", "refund_account_no": None},
+                    {**_row(), "case_no": "REFUND-LOOKUP"},
+                    {**_row(obligation_type="refund"), "case_no": "HEALTHY"},
+                )
+            else:
+                raise AssertionError(f"unexpected statement {sql}")
+
+        def fetchall(self):
+            return self.rows
+
+    class Archive:
+        def save(self, _year, filename, _payload, digest):
+            return ArchivedWorkbook(f"/test/{filename}", digest)
+
+    def lookup(case_no):
+        if case_no.endswith("LOOKUP"):
+            raise LookupError("diagnostic-not-for-export")
+        return SubsidyPayableHandoff("direct", True, True, 0, False)
+
+    connection = Connection()
+    workflow = AccountsPayableExportWorkflow(
+        MySqlStaffPayableExportSource(connection, case_query=lookup),
+        MySqlClientRefundExportSource(connection, case_query=lookup),
+        Archive(), nullcontext, lambda: datetime(2026, 3, 1, tzinfo=timezone.utc),
+    )
+    target = date(2026, 3, 15)
+    eligible, preflight = workflow.preview(target)
+    reasons = {row.case_no: row.reason for row in preflight.blocked_settlement_cases}
+    assert set(reasons) == {"STAFF-NO-ACCOUNT", "STAFF-LOOKUP", "REFUND-NO-ACCOUNT", "REFUND-LOOKUP"}
+    assert "主帳戶" in reasons["STAFF-NO-ACCOUNT"]
+    assert "帳戶" in reasons["REFUND-NO-ACCOUNT"]
+    assert all("diagnostic-not-for-export" not in reason for reason in reasons.values())
+    assert [row.case_numbers for row in eligible] == [("HEALTHY",)]
+    receipt = workflow.export(target)
+    assert receipt.row_count == 1
+    book = load_workbook(BytesIO(receipt.workbook_bytes), read_only=True)
+    try:
+        cells = [value for page in book for row in page.values for value in row]
+        assert "HEALTHY" in cells
+        assert not set(reasons).intersection(cells)
+    finally:
+        book.close()
+
+
+def test_preflight_only_offers_recompute_for_missing_splits_the_apply_path_can_create(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from infrastructure.mysql.accounts_payable_preflight_repository import load_export_preflight
+    from infrastructure.mysql import subsidy_confirmation_repository
+
+    target = date(2026, 3, 15)
+    cases = ("ELIGIBLE", "INELIGIBLE", "CONFIRM-CASH", "FROZEN", "NO-PORTION")
+    candidate = {"order_status": "訂單完成", "projection_status": "payable", "net_paid_ntd": 0,
+        "effective_total": 1500, "has_payment": False, "funding_not_held": True,
+        "end_date": None, "staff_payment_due_date": target, "obligation_due": target,
+        "scheme": "split", "scheme_version": 7, "obligation_amount_ntd": 1500}
+
+    class Connection:
+        def cursor(self):
+            return nullcontext(self)
+
+        def execute(self, sql, _params):
+            if "WITH candidates AS" in sql:
+                self.rows = [
+                    {**candidate, "case_no": case, "obligation_identity": f"obligation-{case}",
+                     "frozen_obligation": case == "FROZEN"} for case in cases
+                ]
+            elif "FROM staff_obligation_installments" in sql:
+                self.rows = []
+            else:
+                raise AssertionError(f"unexpected statement {sql}")
+
+        def fetchall(self):
+            return self.rows
+
+    calls = []
+
+    def preview(_connection, case, scheme, version, *, require_effective_scheme):
+        calls.append((case, scheme, version, require_effective_scheme))
+        return SimpleNamespace(
+            blocker="blocked" if case == "INELIGIBLE" else None,
+            confirmation_only=case == "CONFIRM-CASH",
+            installments=() if case == "NO-PORTION" else (
+                SimpleNamespace(identity=f"obligation-{case}", replace_unpaid_client_only=False,
+                                portions=(object(),)),
+            ),
+        )
+
+    monkeypatch.setattr(subsidy_confirmation_repository, "preview_manual_subsidy_plan", preview)
+    result = load_export_preflight(Connection(), target)
+    assert result.needs_refresh_count == 1
+    assert "待確認分期 1 筆" in result.refresh_breakdown
+    assert {item.case_no for item in result.blocked_settlement_cases} == set(cases[1:])
+    assert calls == [(case, "split", 7, True) for case in cases if case != "FROZEN"]

@@ -38,6 +38,7 @@ def load_export_preflight(connection: Any, target: date) -> AccountsPayablePrefl
         load_full_subsidy_client_cash,
     )
     from infrastructure.mysql.staff_payout_repository import _funding_settlements
+    from infrastructure.mysql.subsidy_confirmation_repository import preview_manual_subsidy_plan
 
     started = target.replace(day=1)
     query = f"""
@@ -49,7 +50,9 @@ def load_export_preflight(connection: Any, target: date) -> AccountsPayablePrefl
                    {effective_end_date_sql()} AS end_date,
                    c.identity_status,
                    (SELECT pl.scheme FROM finance_case_subsidy_plan_events pl
-                    WHERE pl.case_no=o.case_no ORDER BY pl.version DESC LIMIT 1) AS scheme
+                    WHERE pl.case_no=o.case_no ORDER BY pl.version DESC LIMIT 1) AS scheme,
+                   (SELECT pl.version FROM finance_case_subsidy_plan_events pl
+                    WHERE pl.case_no=o.case_no ORDER BY pl.version DESC LIMIT 1) AS scheme_version
             FROM orders o LEFT JOIN clients c ON c.id=o.client_id
             WHERE NOT EXISTS (SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no=o.case_no)
         )
@@ -78,6 +81,7 @@ def load_export_preflight(connection: Any, target: date) -> AccountsPayablePrefl
     root_dates: dict[str, date] = {}
     blocked: dict[str, str] = {}
     unselected: dict[str, str] = {}
+    establishable_splits: dict[str, frozenset[str]] = {}
     with connection.cursor() as cursor:
         cursor.execute(query, (target, target, target, started))
         for row in cursor.fetchall():
@@ -105,7 +109,12 @@ def load_export_preflight(connection: Any, target: date) -> AccountsPayablePrefl
             if not row["funding_not_held"]:
                 blocked[case_no] = "有分期付款來源待確認，請先核對案件帳務。"
                 continue
-            if row["frozen_obligation"] or row["projection_status"] == "completed":
+            missing_split = row["scheme"] == "split" and not portions and not row["has_payment"]
+            if row["projection_status"] == "completed":
+                continue
+            if row["frozen_obligation"]:
+                if missing_split:
+                    blocked[case_no] = "帳務已凍結，不能由一鍵重算建立分期。"
                 continue
             net = int(row["net_paid_ntd"] or 0)
             if row["projection_status"] in {"anomaly", "recovery_required"}:
@@ -122,6 +131,22 @@ def load_export_preflight(connection: Any, target: date) -> AccountsPayablePrefl
             if isinstance(decision, NeedsOverpaymentOrReview):
                 blocked[case_no] = "分期或付款證據尚待核對，請先確認差額或超付追償。"
                 continue
+            if missing_split:
+                if case_no not in establishable_splits:
+                    try:
+                        plan = preview_manual_subsidy_plan(
+                            connection, case_no, "split", int(row["scheme_version"]), require_effective_scheme=True,
+                        )
+                        establishable_splits[case_no] = frozenset(
+                            item.identity for item in plan.installments
+                            if not item.replace_unpaid_client_only and bool(item.portions)
+                        ) if plan.blocker is None and not plan.confirmation_only else frozenset()
+                    except (ValueError, LookupError) as error:
+                        _logger.warning("Accounts payable split unavailable: case_no=%s reason=%s", case_no, error)
+                        establishable_splits[case_no] = frozenset()
+                if key not in establishable_splits[case_no]:
+                    blocked[case_no] = "正式計價、既有付款或分期資料待核對，無法由一鍵重算建立分期。"
+                    continue
             target_root = root_dates.get(case_no)
             root_changes = not row["has_payment"] and target_root is not None and _needs_due_date(
                 row["obligation_due"], target_root, only_missing=False,
@@ -138,7 +163,7 @@ def load_export_preflight(connection: Any, target: date) -> AccountsPayablePrefl
                 row["projection_status"] is not None and row["obligation_amount_ntd"] != total
             ):
                 refresh_by_case.setdefault(case_no, []).append("amount")
-            elif row["scheme"] == "split" and not portions and not row["has_payment"]:
+            elif missing_split:
                 refresh_by_case.setdefault(case_no, []).append("scheme")
 
         names: dict[str, list[str]] = {}

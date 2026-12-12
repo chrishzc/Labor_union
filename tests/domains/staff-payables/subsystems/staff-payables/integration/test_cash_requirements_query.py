@@ -159,19 +159,23 @@ def test_refund_sql_reads_paid_partial_reversed_and_exact_historical_evidence():
                 ('C-01','paid','refund','payable_to_client','settled',0,NULL,1),
                 ('C-01','partial','refund','payable_to_client','open',2000,NULL,1),
                 ('C-01','reversed','refund','payable_to_client','open',6000,NULL,1),
+                ('C-01','advance-reversed','subsidy_return','payable_to_client','open',6000,NULL,1),
                 ('C-01','historical','subsidy_return','payable_to_client','open',6000,NULL,1),
                 ('C-01','stale','subsidy_return','payable_to_client','open',6000,NULL,2),
                 ('C-01','cancelled','refund','payable_to_client','cancelled',6000,NULL,1);
             INSERT INTO historical_client_payment_projections VALUES ('historical','paid',6000,1),('stale','paid',6000,1);
             INSERT INTO client_ledger_entries VALUES (1,'C-01','refund',NULL),(2,'C-01','refund',NULL),
-                (3,'C-01','refund',NULL),(4,'C-01','reversal',3);
+                (3,'C-01','refund',NULL),(4,'C-01','reversal',3),
+                (5,'C-01','subsidy_advance',NULL),(6,'C-01','subsidy_advance_reversal',5);
             INSERT INTO client_ledger_obligation_allocations VALUES
-                (1,'paid',6000),(2,'partial',4000),(3,'reversed',6000),(4,'reversed',6000);
+                (1,'paid',6000),(2,'partial',4000),(3,'reversed',6000),(4,'reversed',6000),
+                (5,'advance-reversed',6000),(6,'advance-reversed',6000);
         """)
         rows = {row["obligation_identity"]: row for row in connection.execute(_REFUNDS_SQL.replace("%s", "?"), ("C-01", "C-01"))}
         assert rows["paid"]["net_paid_ntd"] == 6000
         assert rows["partial"]["net_paid_ntd"] == 4000
         assert rows["reversed"]["net_paid_ntd"] == 0
+        assert rows["advance-reversed"]["net_paid_ntd"] == 0
         assert rows["historical"]["confirmation_kind"] == "paid"
         assert rows["stale"]["confirmation_kind"] is None
         assert "cancelled" not in rows

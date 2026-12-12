@@ -2745,3 +2745,23 @@ def test_monthly_prior_overdue_excludes_paid_root_category_and_today():
     expanded = query.query("2026-08", "2026-10", "subsidy", today=date(2026, 9, 30))
     assert expanded.prior_overdue_receivable_count == 0
     assert expanded.rows[0].remaining_in_ntd == 3600
+
+
+@pytest.mark.parametrize(("entry_kind", "obligation_kind", "expected"), [
+    ("refund_reversal", "refund", "客戶退匯"),
+    ("subsidy_advance_reversal", "subsidy_return", "客戶退匯"),
+    ("refund", "refund", "客戶退款"),
+    ("subsidy_advance", "subsidy_return", "退客戶先墊補助"),
+])
+def test_archive_purpose_renders_reversal_instead_of_original_payout(entry_kind, obligation_kind, expected):
+    from unittest.mock import Mock
+
+    from infrastructure.mysql.finance_statement_archive_repository import _load_row_purposes
+
+    cursor = Mock()
+    cursor.fetchall.return_value = [{
+        "row_id": 123, "proof_source": "client_ledger", "entry_type": entry_kind,
+        "obligation_type": obligation_kind, "item_identity": "refund:case-1", "ordinal": 1,
+    }]
+
+    assert _load_row_purposes(cursor, (123,), {123: {"bank": "sinopac"}}) == {123: expected}

@@ -14,7 +14,11 @@ from typing import Any, Callable, Iterator, Mapping, TYPE_CHECKING
 
 from pymysql.err import OperationalError
 from pymysql.cursors import DictCursor
-from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+from domains.client_finance.ledger_entry_types import (
+    CLIENT_ALLOCATION_ENTRY_TYPES, CLIENT_ALLOCATION_INCREASE_TYPES, CLIENT_ALLOCATION_REVERSAL_TYPES,
+    CLIENT_LEDGER_ENTRY_TYPES,
+)
+from domains.client_finance.subsidy_coverage import FullSubsidyClientCash, normalize_subsidy_policy_identity
 from infrastructure.mysql.full_subsidy_client_cash import load_full_subsidy_client_cash
 from infrastructure.mysql.case_category_query import CASE_CATEGORY_SQL
 from subsystems.client_finance.client_payments_query import FinanceCaseCategory
@@ -70,7 +74,7 @@ def query_case_payment_terms_batch(
     evidence, candidates = _historical_evidence_batch(connection, historical)
     cash_cases = tuple(case_no for case_no in (*historical, *current)
         if sources[case_no].order["has_client_ledger"]
-        and sources[case_no].order["client_identity_status"] in {"補助市民", "原住民"})
+        and normalize_subsidy_policy_identity(sources[case_no].order["client_identity_status"] or "") in {"補助市民", "原住民"})
     with connection.cursor() as cursor:
         full_subsidy_cash = load_full_subsidy_client_cash(cursor, cash_cases)
     obligations = load_client_stage_obligations_batch(connection, tuple(current))
@@ -447,7 +451,7 @@ def _ledger_entries(rows) -> tuple[ClientFinanceLedgerEntryFact, ...]:
     for row in rows:
         entry_id = _positive(row["entry_id"], "entry_id")
         entry_type = str(row["entry_type"])
-        if entry_type not in {"receipt", "refund", "adjustment", "reversal", "subsidy_return", "subsidy_advance"}:
+        if entry_type not in CLIENT_LEDGER_ENTRY_TYPES:
             raise ValueError("client_finance_ledger_entry_invalid")
         if entry_id not in entries:
             entries[entry_id] = ClientFinanceLedgerEntryFact(
@@ -881,12 +885,12 @@ def query_case_accounting(
         ))
     for row in allocations:
         kind = row["entry_type"]
-        if kind not in {"receipt", "refund", "subsidy_return", "subsidy_advance", "reversal", "refund_reversal", "subsidy_return_reversal"}:
+        if kind not in CLIENT_ALLOCATION_ENTRY_TYPES:
             continue
-        if kind in {"reversal", "refund_reversal", "subsidy_return_reversal"} and row["reversed_type"] not in {"receipt", "refund", "subsidy_return", "subsidy_advance"}:
+        if kind in CLIENT_ALLOCATION_REVERSAL_TYPES and row["reversed_type"] not in CLIENT_ALLOCATION_INCREASE_TYPES:
             continue
         identity = row["obligation_identity"]
-        amount = int(row["amount_ntd"]) * (-1 if kind in {"reversal", "refund_reversal", "subsidy_return_reversal"} else 1)
+        amount = int(row["amount_ntd"]) * (-1 if kind in CLIENT_ALLOCATION_REVERSAL_TYPES else 1)
         sums[identity] = sums.get(identity, 0) + amount
         bank = "manual" if ((row.get("reconciliation_reference") or "").startswith("manual") or row.get("summary") == "人工補登") else row["format_id"]
         transactions.append(ClientAccountingTransaction(

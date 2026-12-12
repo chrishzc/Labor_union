@@ -11,6 +11,10 @@ from domains.client_finance.obligation_planning import (
     refund_due_date,
 )
 from domains.client_finance.reconciliation import PaymentStage
+from infrastructure.mysql.client_ledger_allocation_sql import (
+    ALLOCATION_REVERSAL_TYPES_SQL,
+    SUBSIDY_PAYOUT_TYPES_SQL,
+)
 from shared_kernel.fingerprints import fingerprint_payload
 from subsystems.orders.terms_workflow import (
     ClientFinanceImpactPersistenceCommand,
@@ -220,10 +224,14 @@ def persist_subsidy_return_plan(cursor, command):
         'subsidy_return_supplement', require_complete=False) if current and int(current['amount_due_ntd']) > 0 and plan.amount.amount > 0 else False)
     if handled:
         return changed or snapshot_changed
-    cursor.execute('SELECT COALESCE(SUM(CASE WHEN ledger.entry_type IN (\'subsidy_return\',\'subsidy_advance\') '
-        'THEN allocation.amount_ntd WHEN ledger.entry_type IN (\'reversal\',\'subsidy_return_reversal\') THEN -allocation.amount_ntd ELSE 0 END),0) paid '
-        'FROM client_ledger_obligation_allocations allocation JOIN client_ledger_entries ledger ON ledger.id=allocation.ledger_entry_id '
-        'WHERE allocation.obligation_identity=%s', (identity,))
+    cursor.execute(
+        f"SELECT COALESCE(SUM(CASE WHEN ledger.entry_type IN ({SUBSIDY_PAYOUT_TYPES_SQL}) "
+        f"THEN allocation.amount_ntd WHEN ledger.entry_type IN ({ALLOCATION_REVERSAL_TYPES_SQL}) "
+        "THEN -allocation.amount_ntd ELSE 0 END),0) paid "
+        "FROM client_ledger_obligation_allocations allocation JOIN client_ledger_entries ledger "
+        "ON ledger.id=allocation.ledger_entry_id WHERE allocation.obligation_identity=%s",
+        (identity,),
+    )
     paid = int(cursor.fetchone()['paid'])
     cursor.execute('SELECT COALESCE(SUM(CASE WHEN ledger.entry_type=\'receipt\' THEN allocation.amount_ntd '
         'WHEN ledger.entry_type=\'reversal\' THEN -allocation.amount_ntd ELSE 0 END),0) recovered '

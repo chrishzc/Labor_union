@@ -14,7 +14,7 @@ const summary = z.strictObject({
   obligation_count: amount, ledger_entry_count: amount, receipt_entry_count: amount,
   receipt_status: z.enum(['pending', 'unpaid', 'partially_received', 'received', 'settled']),
 });
-const detail = z.strictObject({
+export const ClientFinanceHistorySchema = z.strictObject({
   case_no: z.string().min(1), account_version: version,
   obligations: z.array(z.strictObject({
     obligation_identity: z.string().min(1), obligation_type: z.enum(['deposit', 'first', 'second', 'refund', 'subsidy_return', 'adjustment']),
@@ -22,14 +22,14 @@ const detail = z.strictObject({
     due_date: date.nullable(), status: z.enum(['open', 'settled', 'cancelled']), projection_version: version,
   })),
   ledger_entries: z.array(z.strictObject({
-    entry_id: z.number().int().positive(), entry_type: z.enum(['receipt', 'refund', 'adjustment', 'reversal', 'subsidy_return', 'subsidy_advance']),
+    entry_id: z.number().int().positive(), entry_type: z.enum(['receipt', 'refund', 'adjustment', 'reversal', 'subsidy_return', 'subsidy_advance', 'refund_reversal', 'subsidy_return_reversal', 'subsidy_advance_reversal']),
     amount_ntd: z.number().int().positive(), occurred_on: date, reconciliation_reference: z.string().min(1),
     reversal_of_entry_id: z.number().int().positive().nullable(), created_at: z.string(),
     allocations: z.array(z.strictObject({ obligation_identity: z.string().min(1), amount_ntd: z.number().int().positive() })),
   })),
 });
 const envelope = <T extends z.ZodTypeAny>(schema: T) => z.strictObject({ success: z.literal(true), message: z.string(), data: schema, error: z.string().nullable().optional() });
-export type ClientFinanceHistory = z.infer<typeof detail>;
+export type ClientFinanceHistory = z.infer<typeof ClientFinanceHistorySchema>;
 export type ClientFinanceSummary = z.infer<typeof summary>;
 
 export const clientFinanceHistoryClient = {
@@ -39,7 +39,7 @@ export const clientFinanceHistoryClient = {
     return data;
   },
   async query(caseNo: string, signal?: AbortSignal): Promise<ClientFinanceHistory> {
-    const data = decodePayload(envelope(detail), await transport.get(`/api/v1/client-payments/${encodeURIComponent(caseNo)}`, { token: token(), signal })).data;
+    const data = decodePayload(envelope(ClientFinanceHistorySchema), await transport.get(`/api/v1/client-payments/${encodeURIComponent(caseNo)}`, { token: token(), signal })).data;
     if (data.case_no !== caseNo || new Set(data.ledger_entries.map(row => row.entry_id)).size !== data.ledger_entries.length
       || new Set(data.obligations.map(row => row.obligation_identity)).size !== data.obligations.length) throw new ApiDecodeError('案件帳務明細不一致。');
     return data;

@@ -270,5 +270,6 @@ def test_missing_case_pricing_does_not_hide_other_valid_payables(caplog):
         return SubsidyPayableHandoff("direct", True, True, 0, False)
 
     rows = MySqlStaffPayableExportSource(TwoCases(), case_query=lookup).load(date(2026, 3, 15))
-    assert [(row.case_no, row.amount.amount) for row in rows] == [("CASE-P", 1500)]
+    assert [(row.case_no, row.amount.amount) for row in rows if row.block_reason is None] == [("CASE-P", 1500)]
+    assert [row.case_no for row in rows if row.block_reason is not None] == ["CASE-BAD"]
     assert "case_no=CASE-BAD reason=case_pricing_bound_policy_missing" in caplog.text

@@ -1,4 +1,8 @@
 """Finance-owned balances with read-only Orders contract/start-date evidence."""
+from infrastructure.mysql.client_reminder_collection import (
+    effective_locked_reminder_row, effective_reminder_rows,
+    read_collection_fence, reminder_subsidy_candidate_sql,
+)
 from infrastructure.mysql.split_shortening_coverage_sql import payment_not_awaiting_split_shortening_coverage
 from infrastructure.mysql.overdue_payment_query_repository import _payment
 from infrastructure.mysql.order_notification_continuation_query_repository import (
@@ -11,7 +15,8 @@ _SELECT = (
     'o.current_event_id,o.due_date,o.amount_due_ntd,r.actual_start_date,r.status case_status,'
     "EXISTS (SELECT 1 FROM order_contract_flow_events f WHERE f.case_no=r.case_no "
     "AND f.event_type='contract_completed' AND f.contract_identity=r.contract_identity) contract_completed,"
-    + notification_continuation_columns('r') + ' '
+    + notification_continuation_columns('r') + ', '
+    + reminder_subsidy_candidate_sql('r') + ' AS subsidy_candidate '
 )
 _FROM = (
     'FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id '
@@ -34,18 +39,36 @@ class MySqlClientPaymentReminderQueryRepository:
         self.connection = connection
 
     def candidates(self, day, after='', limit=100):
-        with self.connection.cursor() as cursor:
-            cursor.execute(_SELECT+_FROM+
-                "AND (o.obligation_type='deposit' OR o.due_date<=%s OR r.actual_start_date=%s) "
-                'AND o.obligation_identity>%s ORDER BY o.obligation_identity LIMIT %s', (day,day,after,limit))
-            return tuple(_facts(row) for row in cursor.fetchall())
+        eligible = []
+        while len(eligible) < limit:
+            with self.connection.cursor() as cursor:
+                cursor.execute(_SELECT+_FROM+
+                    "AND (o.obligation_type='deposit' OR o.due_date<=%s OR r.actual_start_date=%s) "
+                    'AND o.obligation_identity>%s ORDER BY o.obligation_identity LIMIT %s', (day, day, after, limit))
+                rows = cursor.fetchall()
+            if not rows:
+                break
+            effective = effective_reminder_rows(self.connection, rows)
+            eligible.extend(
+                _facts(row) for raw, row in zip(rows, effective, strict=True)
+                if not row.get('collection_unavailable') and (raw['amount_due_ntd'] <= 0 or row['amount_due_ntd'] > 0)
+            )
+            if len(rows) < limit:
+                break
+            after = rows[-1]['obligation_identity']
+        return tuple(eligible[:limit])
 
     def for_case(self, case_no):
         with self.connection.cursor() as cursor:
             cursor.execute(_SELECT+_FROM+'AND o.case_no=%s ORDER BY o.obligation_identity',(case_no,))
-            return tuple(_facts(row) for row in cursor.fetchall())
+            rows = cursor.fetchall()
+        return tuple(
+            _facts(row) for row in effective_reminder_rows(self.connection, rows)
+            if not row.get("collection_unavailable")
+        )
 
     def get(self, identity, *, lock=False):
+        fence = None
         with self.connection.cursor() as cursor:
             if lock:
                 cursor.execute('SELECT case_no FROM client_obligations WHERE obligation_identity=%s',(identity,))
@@ -54,11 +77,16 @@ class MySqlClientPaymentReminderQueryRepository:
                     return None
                 cursor.execute('SELECT case_no FROM orders WHERE case_no=%s FOR UPDATE',(row['case_no'],))
                 cursor.fetchone()
-                cursor.execute('SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s FOR UPDATE',(row['case_no'],))
-                cursor.fetchone()
+                fence = read_collection_fence(cursor, row['case_no'], lock=True)
             cursor.execute(_SELECT+_FROM+'AND o.obligation_identity=%s'+(' FOR UPDATE' if lock else ''),(identity,))
             row=cursor.fetchone()
-        return _facts(row) if row else None
+        if row is None:
+            return None
+        if fence is None:
+            (effective,) = effective_reminder_rows(self.connection, (row,))
+        else:
+            effective = effective_locked_reminder_row(self.connection, row, fence)
+        return _facts(effective) if effective is not None and not effective.get('collection_unavailable') else None
 
 
 def _facts(row):

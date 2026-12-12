@@ -4,6 +4,7 @@ from datetime import date
 from decimal import Decimal
 
 from infrastructure.mysql.accounting_due_date import effective_end_date_sql
+from infrastructure.mysql.client_ledger_allocation_sql import ALLOCATION_REVERSAL_TYPES_SQL
 from infrastructure.mysql.accounts_payable_export_sources import MySqlStaffPayableExportSource
 from subsystems.staff_payables.cash_requirements_query import CashRefundFact, CashRequirementCase
 
@@ -102,7 +103,7 @@ WHERE (%s IS NULL OR o.case_no>%s)
 ORDER BY o.case_no LIMIT %s
 """
 
-_REFUNDS_SQL = """
+_REFUNDS_SQL = f"""
 SELECT b.obligation_identity,b.obligation_type,b.amount_due_ntd,b.due_date,
        historical.confirmation_kind,historical.amount_snapshot_ntd,
        COALESCE(paid.net_paid_ntd,0) AS net_paid_ntd,
@@ -117,7 +118,7 @@ LEFT JOIN historical_client_payment_projections historical
 LEFT JOIN (
     SELECT allocation.obligation_identity,
            SUM(CASE WHEN ledger.entry_type IN ('refund','subsidy_return','subsidy_advance') THEN allocation.amount_ntd
-                    WHEN ledger.entry_type IN ('reversal','subsidy_return_reversal') AND target.entry_type IN ('refund','subsidy_return','subsidy_advance') THEN -allocation.amount_ntd
+                    WHEN ledger.entry_type IN ({ALLOCATION_REVERSAL_TYPES_SQL}) AND target.entry_type IN ('refund','subsidy_return','subsidy_advance') THEN -allocation.amount_ntd
                     ELSE 0 END) AS net_paid_ntd
     FROM client_ledger_obligation_allocations allocation
     JOIN client_ledger_entries ledger ON ledger.id=allocation.ledger_entry_id

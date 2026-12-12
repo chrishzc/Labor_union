@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { clientFinanceHistoryClient, type ClientFinanceHistory } from '../api/client_finance/client_finance_history_client';
 import { financeMoney } from './FinanceReceiptsWorkspace';
-export const financeEntryLabels: Record<string, string> = { receipt: '客戶收款', refund: '客戶退款', adjustment: '調整', reversal: '沖正', subsidy_return: '補助退款', subsidy_advance: '工會代墊補助' };
+export const financeEntryLabels: Record<string, string> = { receipt: '客戶收款', refund: '客戶退款', adjustment: '調整', reversal: '沖正', subsidy_return: '補助退款', subsidy_advance: '工會代墊補助', refund_reversal: '客戶退款沖正', subsidy_return_reversal: '補助退款沖正', subsidy_advance_reversal: '代墊補助沖正' };
 export function FinanceCaseHistory({ caseNo, revision }: { caseNo: string; revision: number }) {
   const [data, setData] = useState<ClientFinanceHistory | null>(null);
   const [error, setError] = useState(false);

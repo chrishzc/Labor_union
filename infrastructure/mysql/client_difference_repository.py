@@ -17,6 +17,7 @@ from domains.client_finance.difference_resolution import (
     require_client_disposition, plan_client_amount_change,
 )
 from domains.client_finance.obligation_planning import refund_due_date
+from infrastructure.mysql.client_ledger_allocation_sql import ALLOCATION_ENTRY_TYPES_SQL, ALLOCATION_REVERSAL_TYPES_SQL
 from subsystems.client_finance.difference_resolution import (
     ClientDifferenceItem, ClientDifferenceView, ClientDifferenceEvent,
 )
@@ -32,10 +33,10 @@ def _digest(command):
 
 
 def _cash(cursor, identity):
-    cursor.execute("SELECT COALESCE(SUM(CASE WHEN l.entry_type IN ('reversal','refund_reversal','subsidy_return_reversal') "
+    cursor.execute(f"SELECT COALESCE(SUM(CASE WHEN l.entry_type IN ({ALLOCATION_REVERSAL_TYPES_SQL}) "
                    "THEN -a.amount_ntd ELSE a.amount_ntd END),0) amount FROM client_ledger_obligation_allocations a "
                    "JOIN client_ledger_entries l ON l.id=a.ledger_entry_id WHERE a.obligation_identity=%s "
-                   "AND l.entry_type IN ('receipt','refund','subsidy_return','subsidy_advance','reversal','refund_reversal','subsidy_return_reversal')",(identity,))
+                   f"AND l.entry_type IN ({ALLOCATION_ENTRY_TYPES_SQL})", (identity,))
     return int(cursor.fetchone()['amount'])
 
 

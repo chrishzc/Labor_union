@@ -3,20 +3,20 @@
 from typing import Any
 
 from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+from infrastructure.mysql.client_ledger_allocation_sql import ALLOCATION_ENTRY_TYPES_SQL, ALLOCATION_REVERSAL_TYPES_SQL
 
 # Aliases o and e denote the refund obligation and its current event.
 # close_refund preserves nominal principal but records neither cash nor noncash.
-REFUND_WAIVED_PRINCIPAL_SQL = """
+REFUND_WAIVED_PRINCIPAL_SQL = f"""
     GREATEST(0, e.after_amount_ntd - o.amount_due_ntd
         - COALESCE((
             SELECT SUM(CASE
-                WHEN l.entry_type IN ('reversal','refund_reversal','subsidy_return_reversal')
+                WHEN l.entry_type IN ({ALLOCATION_REVERSAL_TYPES_SQL})
                 THEN -a.amount_ntd ELSE a.amount_ntd END)
             FROM client_ledger_obligation_allocations a
             JOIN client_ledger_entries l ON l.id=a.ledger_entry_id
             WHERE a.obligation_identity=o.obligation_identity
-            AND l.entry_type IN ('receipt','refund','subsidy_return','subsidy_advance',
-                'reversal','refund_reversal','subsidy_return_reversal')
+            AND l.entry_type IN ({ALLOCATION_ENTRY_TYPES_SQL})
         ), 0)
         - COALESCE((
             SELECT SUM(n.amount_ntd) FROM client_finance_noncash_events n

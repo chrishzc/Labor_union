@@ -16,6 +16,7 @@ from domains.client_finance.obligation_balance_projection import (
 )
 from domains.finance_import.statement_archive import CaseArrangement, CaseSubsidyPlan, ReconciledSubsidyEvidence
 from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState, build_accounting_workspace
+from infrastructure.mysql.client_ledger_allocation_sql import ALLOCATION_REVERSAL_TYPES_SQL
 from infrastructure.mysql.client_payments_query_repository import ClientCoverageReconciliationRequired, query_case_payment_terms
 from infrastructure.mysql.client_subsidy_obligation_writer import query_subsidy_coverage_pending_reason
 from infrastructure.mysql.client_subsidy_coverage_receipt_repository import MySqlClientSubsidyCoverageReceipts
@@ -101,9 +102,9 @@ class _StaffEvidence(BaseModel):
     finance_import_row_id: int
 
 
-_ALLOCATION_KINDS = """(
+_ALLOCATION_KINDS = f"""(
     l.entry_type IN ('receipt','refund','subsidy_return','subsidy_advance') OR
-    (l.entry_type IN ('reversal','refund_reversal','subsidy_return_reversal')
+    (l.entry_type IN ({ALLOCATION_REVERSAL_TYPES_SQL})
      AND base.entry_type IN ('receipt','refund','subsidy_return','subsidy_advance'))
 )"""
 
@@ -129,7 +130,7 @@ _CLIENT_OBLIGATIONS_SQL = (
     "AND h.case_no=o.case_no AND h.amount_snapshot_ntd=o.amount_due_ntd "
     "AND h.obligation_projection_version=o.projection_version AND h.account_version=COALESCE(a.aggregate_version,0) "
     "LEFT JOIN (SELECT l.case_no,x.obligation_identity,COUNT(*) AS allocation_count,"
-    "SUM(CASE WHEN l.entry_type IN ('reversal','refund_reversal','subsidy_return_reversal') "
+    f"SUM(CASE WHEN l.entry_type IN ({ALLOCATION_REVERSAL_TYPES_SQL}) "
     "THEN -x.amount_ntd ELSE x.amount_ntd END) AS allocated_ntd "
     "FROM client_ledger_entries l JOIN client_ledger_obligation_allocations x ON x.ledger_entry_id=l.id "
     "LEFT JOIN client_ledger_entries base ON base.id=l.reversal_of_entry_id "
@@ -597,6 +598,7 @@ class _CaseListProjection:
                 historical_marker_reason=marker.reason if marker is not None else None,
             ),
             self.parties, accounting_read_failed=bool(read_errors),
+            customer_collection=collection.customer_collection,
         )
 
 

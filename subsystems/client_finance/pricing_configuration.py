@@ -6,7 +6,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Callable, ContextManager, Literal, Protocol
 
-from domains.client_finance.pricing_policy import CasePricingTerms, PricingPolicy, calculate_case_total_amount, calculate_holiday_premium, whole_ntd
+from domains.client_finance.pricing_policy import CasePricingTerms, PricingPolicy, calculate_case_total_amount, calculate_holiday_premium, calculate_holiday_premium_amounts, whole_ntd
 from domains.payroll.tiered_rates import TieredPayrollRate, price_hours, price_volume
 from domains.payroll.calculation import AssignmentRateSnapshot
 from domains.payroll.historical_calculation import historical_service_salary
@@ -376,13 +376,13 @@ def _base_pricing_impact(terms: CasePricingTerms, facts: CasePricingFacts, *,
         terms.subsidy_return(covered))
 
 
-def _holiday_premium(terms: CasePricingTerms, facts: CasePricingFacts, *, payroll: bool = False) -> int:
+def _holiday_schedule(facts: CasePricingFacts) -> tuple[tuple[Decimal, tuple[tuple[Decimal, Decimal], ...]], ...]:
     if facts.historical_service_hours is not None:
-        return 0
-    return calculate_holiday_premium(terms, tuple(
+        return ()
+    return tuple(
         (day.hours, day.holiday_hour_segments or ((Decimal(0), day.holiday_hours),))
         for day in sorted(facts.days, key=lambda item: item.occurred_on)
-    ), payroll=payroll)
+    )
 
 
 def case_total_amount(facts: CasePricingFacts) -> int | None:
@@ -396,7 +396,7 @@ def case_total_amount(facts: CasePricingFacts) -> int | None:
         )
     return calculate_case_total_amount(facts.terms,
         tuple((day.hours, day.double_pay) for day in sorted(facts.days, key=lambda item: item.occurred_on)), facts.floor_fee
-    ) + _holiday_premium(facts.terms, facts)
+    ) + calculate_holiday_premium(facts.terms, _holiday_schedule(facts))
 
 
 def pricing_impact(terms: CasePricingTerms, facts: CasePricingFacts, *,
@@ -406,8 +406,10 @@ def pricing_impact(terms: CasePricingTerms, facts: CasePricingFacts, *,
     if terms != facts.terms:
         facts = replace(facts, frozen_amounts=None, frozen_case_total=None)
     base = _base_pricing_impact(terms, facts, use_legacy_person_rates=use_legacy_person_rates)
-    client_premium = _holiday_premium(terms, facts)
-    staff_premium = _holiday_premium(terms, facts, payroll=True)
+    holiday_schedule = _holiday_schedule(facts)
+    client_premium = calculate_holiday_premium(terms, holiday_schedule)
+    staff_covered, staff_excess = calculate_holiday_premium_amounts(terms, holiday_schedule, payroll=True)
+    staff_premium = whole_ntd(staff_covered + staff_excess)
     total = case_total_amount(replace(facts, terms=terms))
     hours = facts.historical_service_hours if facts.historical_service_hours is not None else sum((day.hours for day in facts.days), Decimal(0))
     full_subsidy = terms.is_full_subsidy(hours, floor_fee=facts.floor_fee,
@@ -423,14 +425,7 @@ def pricing_impact(terms: CasePricingTerms, facts: CasePricingFacts, *,
             staff_covered_amount=None, staff_excess_amount=None,
             case_total_amount=total, subsidy_amount=subsidy,
             union_income_amount=total - staff_total + facts.payroll_adjustment if total is not None else None)
-    covered_premium_amount = Decimal(0)
-    consumed = Decimal(0)
-    for day in sorted(facts.days, key=lambda item: item.occurred_on):
-        for offset, premium_hours in day.holiday_hour_segments or ((Decimal(0), day.holiday_hours),):
-            covered = min(premium_hours, max(Decimal(0), terms.subsidy_hours - consumed - offset))
-            covered_premium_amount += covered * terms.payroll.covered
-        consumed += day.hours
-    staff_covered_premium = whole_ntd(covered_premium_amount)
+    staff_covered_premium = whole_ntd(staff_covered)
     return replace(base, client_amount=base.client_amount + (0 if full_subsidy else client_premium) if base.client_amount is not None else None,
         staff_covered_amount=base.staff_covered_amount + staff_covered_premium if base.staff_covered_amount is not None else None,
         staff_excess_amount=base.staff_excess_amount + staff_premium - staff_covered_premium if base.staff_excess_amount is not None else None,
