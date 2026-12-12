@@ -10,6 +10,7 @@ from subsystems.staff_payables.case_accounting_query import StaffAccountingItem
 
 PayoutAccount = Literal["sinopac", "taishin"]
 FundingItem = ClientAccountingItem | StaffAccountingItem
+_MYSQL_MIN_DATE = date(1000, 1, 1)
 _PAYOUT_ACCOUNT: dict[str, PayoutAccount] = {"client": "sinopac", "subsidy": "taishin"}
 
 
@@ -186,7 +187,7 @@ class MonthlyAccountingQuery:
 
     def receivables(self, due_month: str | None, category: str, *, undated_only: bool = False):
         month = month_start(due_month) if due_month else None
-        _, _, dated, undated, _ = self._items(month or date.min, month or date(9999, 12, 1), category)
+        _, _, dated, undated, _ = self._items(month or _MYSQL_MIN_DATE, month or date(9999, 12, 1), category)
         rows = undated if undated_only else [item for item in dated if not due_month or item.due_date[:7] == due_month]
         return ReceivableAccountingList(due_month, category,
             tuple(sorted((item for item in rows if item.direction == "receivable"), key=lambda item: (item.due_date or "", item.case_no, item.identity))),
@@ -198,7 +199,9 @@ class MonthlyAccountingQuery:
             raise ValueError("invalid_accounting_range")
         today = today or datetime.now(TAIPEI_TIME_ZONE).date()
         selected, excluded, items, undated, prior = self._items(start, end, category, prior_before=min(start, today))
-        banks, seen, cash_unavailable = [], set(), None
+        banks = []
+        seen: set[str] = set()
+        mixed_cash_months: set[str] = set()
         for bank in self.source.bank_facts(start, end):
             if bank.identity in seen:
                 raise MonthlyAccountingUnavailable("duplicate_accounting_bank_identity")
@@ -210,26 +213,25 @@ class MonthlyAccountingQuery:
                 continue
             # A bank amount is counted once. Never fabricate a per-case split.
             if set(bank.cases) - selected:
-                cash_unavailable = "mixed_accounting_bank_scope"
+                mixed_cash_months.add(bank.occurred_on[:7])
                 continue
             banks.append(bank)
-        if cash_unavailable:
-            banks = []
-        recognitions=[];recognition_unavailable=None
+        recognitions = []
+        mixed_recognition_months: set[str] = set()
         for event in self.source.recognitions(start,end):
             if date.fromisoformat(event.confirmed_on)>today or not set(event.cases)&selected:
                 continue
             if set(event.cases)-selected:
-                recognition_unavailable='mixed_accounting_recognition_scope'
+                mixed_recognition_months.add(event.confirmed_on[:7])
                 continue
             recognitions.append(event)
-        if recognition_unavailable:
-            recognitions=[]
+        recognitions = [event for event in recognitions if event.confirmed_on[:7] not in mixed_recognition_months]
         months, current = [], start
         while current <= end:
             key = current.strftime("%Y-%m")
             cohort = tuple(item for item in items if item.due_date[:7] == key)
-            cash = tuple(bank for bank in banks if bank.occurred_on[:7] == key)
+            cash_unavailable = key in mixed_cash_months
+            cash = () if cash_unavailable else tuple(bank for bank in banks if bank.occurred_on[:7] == key)
             incoming = tuple(item for item in cohort if item.direction == "receivable")
             outgoing = tuple(item for item in cohort if item.direction == "payable")
             months.append(MonthlyAccountingRow(key,
@@ -241,7 +243,10 @@ class MonthlyAccountingQuery:
                 None if cash_unavailable else sum(b.amount_ntd for b in cash if b.direction == "out"), cohort, cash,
                 sum(i.noncash_ntd for i in incoming), sum(i.noncash_ntd for i in outgoing),
                 None if cash_unavailable or any(bank.cash_flow is None for bank in cash) else
-                {flow: sum(bank.amount_ntd for bank in cash if bank.cash_flow == flow) for flow in ("C", "G", "PS", "PT", "RS", "RT")},
+                {flow: sum(
+                    bank.amount_ntd if (bank.direction == "in") == (flow in {"C", "G"}) else -bank.amount_ntd
+                    for bank in cash if bank.cash_flow == flow
+                ) for flow in ("C", "G", "PS", "PT", "RS", "RT")},
                 sinopac_out_ntd=sum(item.remaining_ntd for item in outgoing if item.payout_account == "sinopac"),
                 taishin_out_ntd=sum(item.remaining_ntd for item in outgoing if item.payout_account == "taishin")))
             if current == end:
@@ -249,7 +254,9 @@ class MonthlyAccountingQuery:
             current = date(current.year + (current.month == 12), current.month % 12 + 1, 1)
         undated_payables = tuple(item for item in undated if item.direction == "payable" and item.remaining_ntd > 0)
         return MonthlyAccountingReport(start_month, end_month, category, today.isoformat(), tuple(months),
-            tuple(sorted(excluded)), len(undated), cash_unavailable, tuple(recognitions), recognition_unavailable,
+            tuple(sorted(excluded)), len(undated_payables),
+            "mixed_accounting_bank_scope" if mixed_cash_months else None, tuple(recognitions),
+            "mixed_accounting_recognition_scope" if mixed_recognition_months else None,
             undated_payable_ntd=sum(item.remaining_ntd for item in undated_payables),
             undated_items=undated_payables,
             prior_overdue_receivable_count=len(prior),

@@ -121,6 +121,25 @@ describe('每月帳務',()=>{
     );
   });
 
+  it('shows loaded prior arrears for a month slice and reuses the same query', async () => {
+    const data = report(), [sep, oct] = data.rows;
+    const prior = { ...sep.items[0], case_no: 'PRIOR-FROM-RANGE', actual_ntd: 0, remaining_ntd: 10000 };
+    vi.mocked(monthlyAccountingClient.query).mockResolvedValue({ ...data, rows: [
+      { ...sep, received_ntd: 0, remaining_in_ntd: 10000, items: [prior] }, oct,
+    ] });
+    render(<FinanceMonthlyAccounting initialRange={{ start_month: '2026-09', end_month: '2026-10', category: 'subsidy' }}
+      onCase={vi.fn()} />);
+    expect(screen.queryByText(/另有前期/)).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole('button', { name: '2026-10' }));
+    expect(screen.getByText(/另有前期.*未計入本期應收/)).toHaveTextContent('2026-10 以前');
+    expect(screen.getByText(/另有前期.*未計入本期應收/)).toHaveTextContent('NT$ 10,000');
+    expect(screen.getByLabelText('收支總覽')).not.toHaveTextContent('NT$ 10,000');
+    fireEvent.click(screen.getByRole('button', { name: '拉進區間查看' }));
+    expect(screen.getByRole('row', { name: /PRIOR-FROM-RANGE.*已逾期/ })).toBeVisible();
+    expect(screen.getByRole('button', { name: '已逾期' })).toHaveAttribute('aria-pressed', 'true');
+    expect(monthlyAccountingClient.query).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps the last valid overview when an invalid range is entered', async () => {
     render(<FinanceMonthlyAccounting initialRange={{start_month:'2026-09',end_month:'2026-10',category:'subsidy'}} onCase={vi.fn()} />);
     await screen.findByLabelText('收支總覽');
