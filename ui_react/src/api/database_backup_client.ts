@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { request } from './shared/transport';
+import { decodePayload } from './shared/runtime_decoder';
 import { sessionClient } from './auth/session_client';
 
 const statusSchema = z.object({
@@ -13,10 +14,10 @@ export type DatabaseBackupStatus = z.infer<typeof statusSchema>;
 
 export const databaseBackupClient = {
   async read(): Promise<DatabaseBackupStatus> {
-    return responseSchema.parse(await request('/api/v1/system/database-backup', { token: sessionClient.getToken() })).data;
+    return decodePayload(responseSchema, await request('/api/v1/system/database-backup', { token: sessionClient.getToken() })).data;
   },
   async save(time: string, expectedVersion: number): Promise<DatabaseBackupStatus> {
-    return responseSchema.parse(await request('/api/v1/system/database-backup/schedule', {
+    return decodePayload(responseSchema, await request('/api/v1/system/database-backup/schedule', {
       method: 'PUT', token: sessionClient.getToken(), timeoutMs: 45000,
       body: { time, expected_version: expectedVersion },
     })).data;

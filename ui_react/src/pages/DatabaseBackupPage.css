@@ -15,3 +15,6 @@
 .backup-time-row button { display: flex; align-items: center; gap: 8px; border: 0; border-radius: 8px; padding: 10px 18px; background: var(--md-sys-color-primary, #b44e0d); color: var(--md-sys-color-on-primary, #fff); font: inherit; cursor: pointer; }
 .backup-time-row button:disabled { opacity: .5; cursor: default; }
 @media (max-width: 600px) { .database-backup-page { padding: 18px; } .backup-card { padding: 18px; } .backup-card dl { grid-template-columns: 1fr; } }
+
+.backup-schedule-reload { margin-top: 12px; }
+.backup-time-row button:focus-visible { outline: 3px solid var(--md-sys-color-focus, #b44e0d); outline-offset: 3px; }
