@@ -53,28 +53,6 @@ import { lineDeliveryQueryClient } from '../api/line_delivery/line_delivery_quer
 import { LineDeliveryQueryError } from '../api/line_delivery/line_delivery_query_errors';
 import { LineOrderGroupWorkbench } from '../components/LineOrderGroupWorkbench';
 import type { LineOrderGroupStatus } from '../api/line_order_groups/line_order_group_query_schemas';
-import {
-  adaptLineSafeConfig,
-  type LineSafeConfigModel,
-} from '../adapters/line_safe_config/line_safe_config_adapter';
-import { lineSafeConfigClient } from '../api/line_safe_config/line_safe_config_client';
-import { LineSafeConfigError } from '../api/line_safe_config/line_safe_config_errors';
-import type { LineSafeConfigKind } from '../api/line_safe_config/line_safe_config_schemas';
-import {
-  adaptLineRuntimeAdminCandidate,
-  adaptLineRuntimeTarget,
-  adaptLineRuntimeTargetReceipt,
-  type LineRuntimeAdminCandidateModel,
-  type LineRuntimeTargetModel,
-  type LineRuntimeTargetReceiptModel,
-} from '../adapters/line_runtime_targets/line_runtime_target_adapter';
-import { lineRuntimeTargetClient } from '../api/line_runtime_targets/line_runtime_target_client';
-import { LineRuntimeTargetError } from '../api/line_runtime_targets/line_runtime_target_errors';
-import type {
-  LineRuntimeAdminTargetRequest,
-  LineRuntimeTargetEnabledRequest,
-  LineRuntimeTargetPreview,
-} from '../api/line_runtime_targets/line_runtime_target_schemas';
 import { LineIdentityWorkbench } from '../components/LineIdentityWorkbench';
 import { LineNotificationWorkbench } from '../components/LineNotificationWorkbench';
 import type { LineNotificationTemplateClient } from '../api/line_notification_rules/line_notification_template_client';
@@ -85,8 +63,6 @@ import {
 } from '../api/line_rich_menu_publication/line_rich_menu_publication_client';
 import { LineRichMenuDraftActionEditor } from '../components/LineRichMenuDraftActionEditor';
 import { LineRichMenuDraftAppearanceEditor } from '../components/LineRichMenuDraftAppearanceEditor';
-import { SafeReviewLinkWorkbench } from '../components/SafeReviewLinkWorkbench';
-import { safeReviewLinkClient, type SafeReviewLinkClient } from '../api/line_safe_review_link/line_safe_review_link_client';
 import type {
   RichMenuDraft,
   RichMenuDraftDefinition,
@@ -96,7 +72,7 @@ import { AiEventStudio } from './line_management/AiEventStudio';
 import './LineManagementPage.css';
 import './line_management/LineRichMenuWorkspace.css';
 
-type LineTab = 'richmenu' | 'liff' | 'binding' | 'push_queue' | 'guidance' | 'order_groups' | 'payment_overdue' | 'runtime';
+type LineTab = 'richmenu' | 'liff' | 'binding' | 'push_queue' | 'guidance' | 'order_groups' | 'payment_overdue';
 /** 依責任邊界切分的頁面範圍：客服受理、通知寄送、LINE 介面設定。 */
 export type LineScope = 'service' | 'notifications' | 'interface';
 const LiffCardStudio = lazy(() => import('./line_management/LiffCardStudio').then((m) => ({ default: m.LiffCardStudio })));
@@ -123,27 +99,18 @@ interface LineManagementPageProps {
   richMenuDraft?: LineRichMenuDraftClient;
   richMenuPublication?: LineRichMenuPublicationClient;
   richMenuPublicationPollIntervalMs?: number;
-  runtimeTarget?: typeof lineRuntimeTargetClient;
   delivery?: typeof lineDeliveryQueryClient;
-  safeReviewLink?: SafeReviewLinkClient;
   notificationTemplateClient?: LineNotificationTemplateClient;
-  /** Render only the safety workspace inside the canonical Group & Security page. */
-  runtimeOnly?: boolean;
   /** 此頁面承載的責任範圍；預設為客服受理。 */
   scope?: LineScope;
 }
 
 type QueryStatus = 'idle' | 'loading' | 'loaded' | 'error';
-type MutationStatus = 'idle' | 'loading' | 'success' | 'error';
 interface QueryState<T> {
   status: QueryStatus;
   value: T | null;
   error: string | null;
 }
-
-type RuntimePendingOperation =
-  | { kind: 'add'; request: LineRuntimeAdminTargetRequest; preview: LineRuntimeTargetPreview }
-  | { kind: 'toggle'; targetId: number; request: LineRuntimeTargetEnabledRequest; preview: LineRuntimeTargetPreview };
 
 function idleState<T>(): QueryState<T> {
   return { status: 'idle', value: null, error: null };
@@ -161,17 +128,10 @@ function errorState<T>(error: string): QueryState<T> {
   return { status: 'error', value: null, error };
 }
 
-function operationIdentity(prefix: string): string {
-  const suffix = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-  return `${prefix}-${suffix}`;
-}
-
 function displayQueryError(error: unknown, fallback: string): string {
   if (error instanceof LineIdentityClientError) return `${error.code}：${error.message}`;
   if (error instanceof LineConfigurationQueryError) return `${error.code}：${error.message}`;
   if (error instanceof LineDeliveryQueryError) return `${error.code}：${error.message}`;
-  if (error instanceof LineSafeConfigError) return `${error.code}：${error.message}`;
-  if (error instanceof LineRuntimeTargetError) return `${error.code}：${error.message}`;
   return fallback;
 }
 
@@ -189,11 +149,6 @@ const SCOPE_VIEWS: Record<LineScope, { title: string; subtitle: string; tabs: re
   notifications: { title: '通知與發送', subtitle: '維護通知文案及公版預覽。', tabs: ['push_queue'], fallback: 'push_queue' },
   interface: { title: 'LINE 介面設定', subtitle: '維護圖文選單、表單與引導動作。', tabs: ['richmenu', 'liff', 'guidance'], fallback: 'richmenu' },
 };
-
-const SAFE_CONFIGURATION_KINDS: readonly LineSafeConfigKind[] = [
-  'message_templates', 'message_schedules', 'rich_menus', 'liff',
-  'notification_rules',
-];
 
 function LineErrorMessage({ error }: { error?: string | null }) {
   const errorText = error ?? '資料讀取失敗，請重新整理後再試。';
@@ -264,15 +219,11 @@ export const LineManagementPage: React.FC<LineManagementPageProps> = ({
   richMenuDraft = lineRichMenuDraftClient,
   richMenuPublication = lineRichMenuPublicationClient,
   richMenuPublicationPollIntervalMs = 1500,
-  runtimeTarget = lineRuntimeTargetClient,
-  safeReviewLink = safeReviewLinkClient,
-  runtimeOnly = false,
   scope = 'service',
 }) => {
   const view = SCOPE_VIEWS[scope];
   const initialHashParams = useRef(currentHashParams()).current;
   const [activeTab, setActiveTab] = useState<LineTab>(() => {
-    if (runtimeOnly) return 'runtime';
     const initialRoute = window.location.hash.replace(/^#\/?/, '').split('?', 1)[0];
     if (scope === 'interface' && (initialRoute === 'line-liff-studio' || initialRoute === 'line-studio')) return 'liff';
     return hashChoice<LineTab>(initialHashParams, 'tab', [...view.tabs, 'payment_overdue'], view.fallback);
@@ -284,20 +235,6 @@ export const LineManagementPage: React.FC<LineManagementPageProps> = ({
   const [orderGroupPageNumber, setOrderGroupPageNumber] = useState(hashPage(initialHashParams, 'group_page'));
   const [orderGroupSearch, setOrderGroupSearch] = useState((initialHashParams.get('group_q') ?? '').slice(0, 50));
   const [orderGroupStatus, setOrderGroupStatus] = useState<LineOrderGroupStatus | 'all'>(hashChoice<LineOrderGroupStatus | 'all'>(initialHashParams, 'group_state', ['all', 'unbound', 'bound', 'inviting', 'active', 'attention', 'replaced', 'released'], 'all'));
-
-  const [safeConfigurations, setSafeConfigurations] = useState<QueryState<LineSafeConfigModel[]>>(idleState);
-  const [runtimeTargets, setRuntimeTargets] = useState<QueryState<LineRuntimeTargetModel[]>>(idleState);
-  const [runtimeCandidates, setRuntimeCandidates] = useState<QueryState<LineRuntimeAdminCandidateModel[]>>(idleState);
-  const [runtimeReload, setRuntimeReload] = useState(0);
-  const [runtimeReason, setRuntimeReason] = useState('');
-  const [selectedRuntimeCandidate, setSelectedRuntimeCandidate] = useState<number | null>(null);
-  const [runtimeReceipt, setRuntimeReceipt] = useState<LineRuntimeTargetReceiptModel | null>(null);
-  const [runtimeMutation, setRuntimeMutation] = useState<MutationStatus>('idle');
-  const [runtimeError, setRuntimeError] = useState<string | null>(null);
-  const runtimePreviewController = useRef<AbortController | null>(null);
-  const runtimePreviewGeneration = useRef(0);
-  const runtimeIdentity = useRef<{ signature: string; correlationId: string; idempotencyKey: string } | null>(null);
-
 
   const [richMenuConfiguration, setRichMenuConfiguration] = useState<QueryState<LineRichMenuConfigurationModel>>(idleState);
   const [richMenuDraftSnapshot, setRichMenuDraftSnapshot] = useState<RichMenuDraft | null>(null);
@@ -333,7 +270,6 @@ export const LineManagementPage: React.FC<LineManagementPageProps> = ({
   const [richMenuReloadRequired, setRichMenuReloadRequired] = useState(false);
 
   useEffect(() => {
-    if (runtimeOnly) return;
     const route = window.location.hash.replace(/^#\/?/, '').split('?', 1)[0];
     const hubRoute = route === 'line-management' || route === 'line' || route === 'line-notifications' || route === 'line-interface';
     const legacyFormRoute = (route === 'line-liff-studio' || route === 'line-studio') && activeTab !== 'liff';
@@ -374,7 +310,6 @@ export const LineManagementPage: React.FC<LineManagementPageProps> = ({
     orderGroupPageNumber,
     orderGroupSearch,
     orderGroupStatus,
-    runtimeOnly,
   ]);
 
 
@@ -488,114 +423,6 @@ export const LineManagementPage: React.FC<LineManagementPageProps> = ({
     }
   }
 
-
-
-  useEffect(() => {
-    if (activeTab !== 'runtime') return;
-    const controller = new AbortController();
-    let cancelled = false;
-    const correlationId = operationIdentity('line-runtime-query');
-    setSafeConfigurations(loadingState());
-    setRuntimeTargets(loadingState());
-    setRuntimeCandidates(loadingState());
-    const timer = window.setTimeout(() => {
-      void Promise.allSettled([
-        Promise.all(SAFE_CONFIGURATION_KINDS.map((kind) => lineSafeConfigClient.getSafe(kind, { correlationId, signal: controller.signal }))),
-        runtimeTarget.listTargets({ correlationId, signal: controller.signal }),
-        runtimeTarget.listAdminCandidates({ correlationId, signal: controller.signal }),
-      ]).then(([configResult, targetResult, candidateResult]) => {
-        if (cancelled) return;
-        if (configResult.status === 'fulfilled') setSafeConfigurations(loadedState(configResult.value.map(adaptLineSafeConfig)));
-        else setSafeConfigurations(errorState(displayQueryError(configResult.reason, 'LINE 安全設定載入失敗')));
-        if (targetResult.status === 'fulfilled') setRuntimeTargets(loadedState(targetResult.value.filter((target) => target.target_kind === 'admin_user').map(adaptLineRuntimeTarget)));
-        else setRuntimeTargets(errorState(displayQueryError(targetResult.reason, '異常通知對象載入失敗')));
-        if (candidateResult.status === 'fulfilled') setRuntimeCandidates(loadedState(candidateResult.value.map(adaptLineRuntimeAdminCandidate)));
-        else setRuntimeCandidates(errorState(displayQueryError(candidateResult.reason, '管理員候選載入失敗')));
-      });
-    }, 0);
-    return () => { cancelled = true; window.clearTimeout(timer); controller.abort(); };
-  }, [activeTab, runtimeReload, runtimeTarget]);
-
-  useEffect(() => {
-
-    if (activeTab !== 'runtime') {
-      runtimePreviewController.current?.abort();
-      runtimePreviewController.current = null;
-      runtimePreviewGeneration.current += 1;
-      }
-  }, [activeTab]);
-
-  useEffect(() => () => {
-    runtimePreviewController.current?.abort();
-    runtimePreviewGeneration.current += 1;
-  }, []);
-
-  const refreshRuntime = () => setRuntimeReload((value) => value + 1);
-
-  const previewRuntimeMutation = async (operation: 'add' | 'toggle', target?: LineRuntimeTargetModel) => {
-    if (operation === 'add' && selectedRuntimeCandidate === null) return;
-    if (operation !== 'add' && target?.targetKind !== 'admin_user') return;
-    runtimePreviewController.current?.abort();
-    const controller = new AbortController();
-    runtimePreviewController.current = controller;
-    const generation = runtimePreviewGeneration.current + 1;
-    runtimePreviewGeneration.current = generation;
-    const signature = JSON.stringify([operation, target?.targetId, target?.currentVersion, target?.state, selectedRuntimeCandidate, runtimeReason.trim()]);
-    if (runtimeIdentity.current?.signature !== signature) runtimeIdentity.current = {
-      signature, correlationId: operationIdentity(`line-runtime-${operation}`), idempotencyKey: operationIdentity(`line-runtime-${operation}-apply`),
-    };
-    const { correlationId, idempotencyKey } = runtimeIdentity.current;
-    setRuntimeMutation('loading');
-    setRuntimeError(null);
-    setRuntimeReceipt(null);
-    try {
-      let pending: RuntimePendingOperation;
-      if (operation === 'add') {
-        if (selectedRuntimeCandidate === null) return;
-        const request = { admin_user_id: selectedRuntimeCandidate, minimum_status: 'warning' as const, reason: runtimeReason.trim(), correlation_id: correlationId, idempotency_key: idempotencyKey };
-        const preview = await runtimeTarget.previewAddAdminTarget(request, { signal: controller.signal });
-        pending = { kind: 'add', request, preview };
-      } else {
-        if (!target) return;
-        const request = { expected_version: target.currentVersion, enabled: target.state !== 'active', reason: runtimeReason.trim(), correlation_id: correlationId, idempotency_key: idempotencyKey };
-        const preview = await runtimeTarget.previewSetEnabled(target.targetId, request, { signal: controller.signal });
-        pending = { kind: 'toggle', targetId: target.targetId, request, preview };
-      }
-      if (controller.signal.aborted || generation !== runtimePreviewGeneration.current) return;
-      await applyRuntimeMutation(pending);
-    } catch (error: unknown) {
-      if (controller.signal.aborted || generation !== runtimePreviewGeneration.current) return;
-      setRuntimeMutation('error');
-      setRuntimeError(displayQueryError(error, '異常通知對象 Preview 失敗'));
-    }
-  };
-
-  const applyRuntimeMutation = async (runtimePending: RuntimePendingOperation) => {
-    setRuntimeMutation('loading');
-    setRuntimeError(null);
-    try {
-      let receipt;
-      if (runtimePending.kind === 'add') {
-        receipt = await runtimeTarget.addAdminTarget({
-          ...runtimePending.request,
-          preview_fingerprint: runtimePending.preview.preview_fingerprint,
-        });
-      } else {
-        receipt = await runtimeTarget.setEnabled(runtimePending.targetId, {
-          ...runtimePending.request,
-          preview_fingerprint: runtimePending.preview.preview_fingerprint,
-        });
-      }
-      runtimeIdentity.current = null;
-      setRuntimeReceipt(adaptLineRuntimeTargetReceipt(receipt));
-      setRuntimeMutation('success');
-      refreshRuntime();
-    } catch (error: unknown) {
-      setRuntimeMutation('error');
-      setRuntimeError(displayQueryError(error, '異常通知對象 Apply 失敗'));
-    }
-  };
-
   const { requestLeave } = useUnsavedNavigation();
   const localRichMenuConfiguration = richMenuDraftSnapshot && richMenuLocalDefinition
     ? adaptLineRichMenuDraft({ ...richMenuDraftSnapshot, definition: richMenuLocalDefinition })
@@ -611,15 +438,15 @@ export const LineManagementPage: React.FC<LineManagementPageProps> = ({
   }, [richMenuDirty]);
 
   return (
-    <div className={`line-page-wrapper${runtimeOnly ? ' line-runtime-embedded' : ''}${activeTab === 'richmenu' ? ' line-richmenu-active' : ''}`} data-control-id="line.page">
-      {!runtimeOnly && <ManagementPageHeader className="line-page-header" title={view.title} description={view.subtitle}>
+    <div className={`line-page-wrapper${activeTab === 'richmenu' ? ' line-richmenu-active' : ''}`} data-control-id="line.page">
+      <ManagementPageHeader className="line-page-header" title={view.title} description={view.subtitle}>
         <span className="line-hub-eyebrow">LINE 專區</span>
-      </ManagementPageHeader>}
-      {!runtimeOnly && <nav className="line-tab-bar" aria-label={view.title}>
+      </ManagementPageHeader>
+      <nav className="line-tab-bar" aria-label={view.title}>
         {[view.title].map((group) => <div key={group} className="line-nav-group" role="group" aria-label={group}>
           {TABS.filter(([tab]) => view.tabs.includes(tab)).map(([tab, label, id]) => <button key={tab} type="button" data-control-id={id} className={`line-tab-btn ${activeTab === tab ? 'active' : ''}`} disabled={richMenuBusy} aria-current={activeTab === tab ? 'page' : undefined} onClick={() => { if (activeTab !== tab) requestLeave(() => { if (activeTab === 'richmenu') setRichMenuLocalDefinition(null); setActiveTab(tab); }); }}>{label}</button>)}
         </div>)}
-      </nav>}
+      </nav>
 
       {activeTab === 'payment_overdue' && <a href="#finance?tab=receipts&view=overdue">前往帳務作業的逾期提醒</a>}
 
@@ -1108,173 +935,6 @@ export const LineManagementPage: React.FC<LineManagementPageProps> = ({
         onSearchChange={setOrderGroupSearch}
         onStatusChange={setOrderGroupStatus}
       />}
-
-      {activeTab === 'runtime' && (
-        <div className="line-runtime-workspace">
-          {/* 1. 安全去敏設定 */}
-          <section className="line-workspace-card">
-            <div className="line-section-heading">
-              <div>
-                <h2>LINE 安全狀態</h2>
-                <p>只顯示六種安全設定的使用狀態；敏感定義與 LINE 密鑰不傳送到前端。</p>
-              </div>
-              <button
-                type="button"
-                className="line-secondary-btn"
-                onClick={refreshRuntime}
-              >
-                <RefreshCw aria-hidden="true" />重新整理
-              </button>
-            </div>
-
-            <LoadingOrError state={safeConfigurations} loadingText="正在載入 LINE 設定狀態…" />
-
-            {safeConfigurations.value && (
-              <div className="line-kpi-grid">
-                {safeConfigurations.value.map((config) => (
-                  <div key={config.kind}>
-                    <span>{config.kindLabel}</span>
-                    <strong>{config.stateLabel}</strong>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-
-          {/* 2. 異常通知對象 */}
-          <section className="line-workspace-card">
-            <div className="line-section-heading">
-              <div>
-                <h3>管理員個人異常通知對象</h3>
-                <p>查詢並調整管理員個人通知對象；儲存時會自動核對最新狀態並避免重複處理。</p>
-              </div>
-            </div>
-
-            <div className="line-field-stack line-section-bottom">
-              <label htmlFor="runtime-reason" className="line-field-label">
-                調整原因說明（選填）
-              </label>
-              <input
-                id="runtime-reason"
-                className="line-search-input line-full-width"
-                value={runtimeReason}
-                onChange={(event) => {
-                  setRuntimeReason(event.target.value);
-                  setRuntimeReceipt(null);
-                }}
-                maxLength={500}
-              />
-            </div>
-
-            <LoadingOrError state={runtimeTargets} loadingText="正在載入異常通知對象…" />
-
-            {runtimeTargets.value && (
-              runtimeTargets.value.length === 0 ? (
-                <div className="line-empty-state">
-                  <h4>目前沒有異常通知對象</h4>
-                  <p>通知對象會由已完成 LINE 綁定的管理員，或正式群組登錄流程建立。</p>
-                </div>
-              ) : (
-                <div className="line-table-scroll">
-                  <table className="line-data-table">
-                    <caption className="sr-only">LINE 安全設定狀態</caption>
-                    <thead>
-                      <tr>
-                        <th scope="col">類型</th>
-                        <th scope="col">顯示名稱</th>
-                        <th scope="col">狀態</th>
-                        <th scope="col">觸發門檻</th>
-                        <th scope="col" className="line-align-end">操作</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {runtimeTargets.value.map((target) => (
-                        <tr key={target.targetId}>
-                          <td>
-                            <span className="line-category-badge category-service_flow">
-                              {target.targetKindLabel}
-                            </span>
-                          </td>
-                          <td><strong>{target.displayLabel}</strong></td>
-                          <td>
-                            <span className={`line-status line-status-${target.state}`}>
-                              {target.stateLabel}
-                            </span>
-                          </td>
-                          <td>{target.minimumStatusLabel}</td>
-                          <td className="line-align-end">
-                            <div className="line-row-actions line-actions-end">
-                              <button
-                                type="button"
-                                className="line-secondary-btn line-compact-button"
-                                disabled={runtimeMutation === 'loading'}
-                                onClick={() => void previewRuntimeMutation('toggle', target)}
-                              >
-                                {target.state === 'active' ? '停用' : '啟用'}
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )
-            )}
-
-            <LoadingOrError state={runtimeCandidates} loadingText="正在載入管理員候選…" />
-
-            {runtimeCandidates.value && (
-              runtimeCandidates.value.some((candidate) => candidate.lineLinked) ? (
-              <div className="line-row-actions runtime-candidate-row">
-                <label htmlFor="runtime-candidate" className="line-field-label">
-                  新增管理員對象：
-                </label>
-                <select
-                  id="runtime-candidate"
-                  className="line-filter-select"
-                  value={selectedRuntimeCandidate ?? ''}
-                  onChange={(event) => {
-                    setSelectedRuntimeCandidate(event.target.value ? Number(event.target.value) : null);
-                    setRuntimeReceipt(null);
-                  }}
-                >
-                  <option value="">請選擇已連結 LINE 的管理員</option>
-                  {runtimeCandidates.value.filter((candidate) => candidate.lineLinked).map((candidate) => (
-                    <option key={candidate.candidateId} value={candidate.candidateId}>
-                      {candidate.displayLabel}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  className="line-primary-btn line-compact-button"
-                  disabled={selectedRuntimeCandidate === null || runtimeMutation === 'loading'}
-                  onClick={() => void previewRuntimeMutation('add')}
-                >
-                  新增通知對象
-                </button>
-              </div>
-              ) : (
-                <div className="line-scope-note line-block-spacing" role="status">
-                  目前沒有已連結 LINE 且可加入的管理員。
-                </div>
-              )
-            )}
-
-            {runtimeReceipt && <div className="line-success line-block-spacing-12" role="status">{runtimeReceipt.operationLabel}已完成並回讀最新狀態。</div>}
-            {runtimeError && <div className="line-error line-block-spacing-12" role="alert">{runtimeError}</div>}
-          </section>
-
-          <SafeReviewLinkWorkbench client={safeReviewLink} />
-
-        </div>
-      )}
-
-
-
-
-
 
     </div>
   );
