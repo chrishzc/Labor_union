@@ -7,6 +7,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from domains.client_finance.ledger_entry_types import ClientLedgerEntryType
+
 
 class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -31,11 +33,11 @@ class ClientFinanceObligationView(_StrictModel):
 
 class ClientFinanceLedgerEntryView(_StrictModel):
     entry_id: int = Field(gt=0)
-    entry_type: Literal["receipt", "refund", "adjustment", "reversal", "subsidy_return", "subsidy_advance"]
+    entry_type: ClientLedgerEntryType
     amount_ntd: int = Field(gt=0)
     occurred_on: date
     reconciliation_reference: str = Field(min_length=1, max_length=191)
-    reversal_of_entry_id: int | None = Field(default=None, gt=0)
+    reversal_of_entry_id: int | None = Field(gt=0)
     created_at: datetime
     allocations: list[ClientFinanceAllocationView]
 

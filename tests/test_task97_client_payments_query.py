@@ -148,3 +148,44 @@ def test_payment_terms_load_full_subsidy_cash_for_policy_aliases(monkeypatch):
     monkeypatch.setattr(repository, "_historical_terms_from_facts", lambda *args: args[-1])
     actual = repository.query_case_payment_terms_batch(_Connection([]), tuple(sources), preloaded=sources)
     assert [actual[key] for key in sources] == [sentinel] * 7 + [None] * 3
+
+
+@pytest.mark.parametrize(
+    ("original", "reversal"),
+    [("refund", "refund_reversal"), ("subsidy_return", "subsidy_return_reversal"),
+     ("subsidy_advance", "subsidy_advance_reversal")],
+)
+def test_case_history_keeps_named_reversal_and_original_link(original, reversal):
+    from types import SimpleNamespace
+
+    paid = {
+        "entry_id": 7, "entry_type": original, "amount_ntd": 1000,
+        "occurred_on": date(2026, 7, 1), "reconciliation_reference": "payment-7",
+        "reversal_of_entry_id": None, "created_at": datetime(2026, 7, 1, 12),
+        "allocation_obligation_identity": "refund-C-1", "allocation_amount_ntd": 1000,
+    }
+    undone = {**paid, "entry_id": 8, "entry_type": reversal, "reversal_of_entry_id": 7,
+              "reconciliation_reference": "payment-reversal-8"}
+    connection = _Connection([
+        ("FROM client_finance_accounts WHERE", [{"case_no": "C-1", "aggregate_version": 3}]),
+        ("FROM client_obligations", []),
+        ("FROM client_ledger_entries", [paid, undone]),
+    ])
+    repository = MySqlClientFinanceQueryRepository(connection)
+    result = client_payments.get_client_payment_by_case_no("C-1", SimpleNamespace(), repository).data
+    assert [(row.entry_id, row.entry_type, row.reversal_of_entry_id) for row in result.ledger_entries] == [
+        (7, original, None), (8, reversal, 7),
+    ]
+    assert [row.allocations[0].amount_ntd for row in result.ledger_entries] == [1000, 1000]
+
+
+def test_client_ledger_view_does_not_accept_unknown_entry_type():
+    from pydantic import ValidationError
+    from api.schemas.client_payments import ClientFinanceLedgerEntryView
+
+    with pytest.raises(ValidationError, match="entry_type"):
+        ClientFinanceLedgerEntryView(
+            entry_id=1, entry_type="unrecognized", amount_ntd=1000,
+            occurred_on=date(2026, 7, 1), reconciliation_reference="unknown",
+            reversal_of_entry_id=None, created_at=datetime(2026, 7, 1, 12), allocations=[],
+        )
